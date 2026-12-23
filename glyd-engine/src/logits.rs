@@ -3703,6 +3703,52 @@ pub fn mistral_vl_random(out: &Path) -> Result<()> {
     manifest_random(&m.to_string(), out, MISTRAL_SEED, true, "Mistral Large vision-language model")
 }
 
+/// Nemotron 3.5 Embed's small model (`logitsmodel retrieval-vl`, not a case of the logits checks): Mistral 3's wrapper saved as its base model
+/// (`Mistral3Model`: no name begins with `model.`) over a dense text model that reads both ways (four layers 512 wide, 4 query and 2 key-value heads of
+/// 128, the release's YaRN rotary, a vocabulary of 4096, the head the embedding), beside a small Pixtral tower by transformers' names (two layers 640 wide
+/// of ten heads of 64, wider than a patch's 588 values as the release's is, an MLP of 1,280, patches of 14 in blocks of 2 x 2) and the projector into the
+/// text's width.
+pub fn retrieval_vl_random(out: &Path) -> Result<()> {
+    let (d, inter, layers, vocab, heads, kv, head) = (512u64, 1024u64, 4, 4096u64, 4u64, 2u64, 128u64);
+    let text = json!({"architectures": ["Ministral3Model"], "model_type": "ministral3", "hidden_size": d, "intermediate_size": inter,
+        "num_hidden_layers": layers, "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": head, "hidden_act": "silu", "is_causal": false,
+        "pooling": "avg", "rms_norm_eps": 1e-5, "vocab_size": vocab, "max_position_embeddings": 262_144, "tie_word_embeddings": true,
+        "sliding_window": null, "attention_dropout": 0.0,
+        "rope_parameters": {"apply_yarn_scaling": false, "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "llama_4_scaling_beta": 0.1, "mscale": 1.0,
+            "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384, "rope_theta": 1_000_000.0, "rope_type": "yarn", "type": "yarn"}});
+    let vision = json!({"model_type": "pixtral", "hidden_size": 640, "intermediate_size": 1280, "num_hidden_layers": 2, "num_attention_heads": 10,
+        "head_dim": 64, "hidden_act": "silu", "patch_size": 14, "image_size": 1540, "num_channels": 3, "attention_dropout": 0.0,
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}});
+    let config = json!({"architectures": ["Mistral3Model"], "model_type": "mistral3", "dtype": "bfloat16", "image_token_index": 4090, "is_causal": false,
+        "pooling": "avg", "multimodal_projector_bias": false, "projector_hidden_act": "gelu", "spatial_merge_size": 2, "vision_feature_layer": -1,
+        "tie_word_embeddings": true, "rope_theta": 1_000_000.0, "text_config": text, "vision_config": vision});
+    let t = |n: String, shape: Vec<u64>| json!([n, "BF16", shape]);
+    let mut tensors = vec![t("language_model.embed_tokens.weight".into(), vec![vocab, d]), t("language_model.norm.weight".into(), vec![d])];
+    for l in 0..layers {
+        let p = format!("language_model.layers.{l}");
+        for n in ["input_layernorm", "post_attention_layernorm"] {
+            tensors.push(t(format!("{p}.{n}.weight"), vec![d]));
+        }
+        for (n, shape) in [
+            ("self_attn.q_proj", vec![heads * head, d]),
+            ("self_attn.k_proj", vec![kv * head, d]),
+            ("self_attn.v_proj", vec![kv * head, d]),
+            ("self_attn.o_proj", vec![d, heads * head]),
+            ("mlp.gate_proj", vec![inter, d]),
+            ("mlp.up_proj", vec![inter, d]),
+            ("mlp.down_proj", vec![d, inter]),
+        ] {
+            tensors.push(t(format!("{p}.{n}.weight"), shape));
+        }
+    }
+    let m = json!({"config": config.to_string(), "tensors": tensors});
+    manifest_random(&m.to_string(), out, RETRIEVAL_VL_SEED, true, "retrieval model")?;
+    with_tower(out, &config, RETRIEVAL_VL_SEED ^ 1)
+}
+
+/// The seed of `retrieval_vl_random`'s draw.
+pub const RETRIEVAL_VL_SEED: u64 = 0x2026_1007_0000_0035;
+
 /// Nemotron 3.5's small vision-language model (the `nemotron-vl` case): `kcheck_nh::random`'s text model (four layers "M*ME", 2,688 wide) under the
 /// omni wrapper beside a small RADIO tower of the release's layout and names (patches of 16 in blocks of 2 x 2, a table of 32 x 32 rows resized and cut
 /// to the image, ten rows before the patches, two layers 256 wide of four heads of 64 and an MLP of 512, the tower's final LayerNorm, the projector's RMS
@@ -6895,12 +6941,13 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "docling-vl" | "cosmos-vl" | "inkling2-vl" | "step5-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "docling-vl" | "cosmos-vl" | "inkling2-vl" | "step5-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl"
+            | "retrieval-vl" => {
                 return write_seeing_files(dir, base)
             }
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, glm-vl, ling-vl, intern-vl, docling-vl, cosmos-vl, inkling2-vl, step5-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, glm-vl, ling-vl, intern-vl, docling-vl, cosmos-vl, inkling2-vl, step5-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl, retrieval-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -6997,6 +7044,33 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
                 "image_processor_type": "PixtralImageProcessor", "patch_size": tower("patch_size")?, "resample": 3, "rescale_factor": 1.0 / 255.0,
                 "size": {"longest_edge": 224}}),
         ),
+        // (Nemotron 3.5 Embed's: the release's template, each image's `[IMG]` before the texts; Pixtral's processor in the release's form with a longest
+        // side of 224; sentence-transformers' files, the mean over the prompt too and the normalisation, and the release's two prompts)
+        "retrieval-vl" => {
+            let marks = vec![("[IMG]", id("image_token_index")?), ("[IMG_BREAK]", 4091), ("[IMG_END]", 4092)];
+            write_serving_files_at(dir, include_str!("../tests/fixtures/embed_nemotron.jinja"), &marks)?;
+            let text = |k: &str| c.get("text_config").and_then(|t| t.get(k)).cloned().ok_or_else(|| Error(format!("{case}: text_config has no {k}")));
+            let module =
+                |i: usize, path: &str, ty: &str| json!({"idx": i, "name": i.to_string(), "path": path, "type": format!("sentence_transformers.models.{ty}")});
+            io(std::fs::create_dir_all(dir.join("1_Pooling")))?;
+            for (name, v) in [
+                (
+                    "processor_config.json",
+                    json!({"image_break_token": "[IMG_BREAK]", "image_end_token": "[IMG_END]", "image_token": "[IMG]", "patch_size": tower("patch_size")?,
+                        "processor_class": "PixtralProcessor", "spatial_merge_size": c["spatial_merge_size"],
+                        "image_processor": {"data_format": "channels_first", "do_convert_rgb": true, "do_normalize": true, "do_rescale": true,
+                            "do_resize": true, "image_mean": [0.48145466, 0.4578275, 0.40821073], "image_std": [0.26862954, 0.26130258, 0.27577711],
+                            "image_processor_type": "PixtralImageProcessor", "patch_size": tower("patch_size")?, "resample": 3,
+                            "rescale_factor": 1.0 / 255.0, "size": {"longest_edge": 224}}}),
+                ),
+                ("modules.json", json!([module(0, "", "Transformer"), module(1, "1_Pooling", "Pooling"), module(2, "2_Normalize", "Normalize")])),
+                ("1_Pooling/config.json", json!({"embedding_dimension": text("hidden_size")?, "pooling_mode": "mean", "include_prompt": true})),
+                ("config_sentence_transformers.json", json!({"prompts": {"query": "query: ", "document": "passage: "}, "default_prompt_name": null})),
+            ] {
+                io(std::fs::write(dir.join(name), v.to_string()))?;
+            }
+            return Ok(());
+        }
         // (GLM-5.3's: the release's template, which writes an image part as its two marks around `<|image|>`; the release's processor settings)
         "glm-vl" => (
             include_str!("../tests/fixtures/chat_glm53_tools.jinja"),
@@ -10900,6 +10974,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "hy4" => hy4_random(dir),
         "hy4-vl" => hy4_vl_random(dir),
         "nemotron-vl" => nemotron_vl_random(dir),
+        "retrieval-vl" => retrieval_vl_random(dir),
         "muse" => crate::muse_ref::random(dir),
         "kimi" => crate::kimi_ref::random(dir, 1, true, 8),
         "kimi-dsa" => crate::kimi_ref::random_dsa(dir),

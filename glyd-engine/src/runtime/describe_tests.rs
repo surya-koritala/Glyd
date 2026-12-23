@@ -5627,6 +5627,55 @@ fn mistral_larges_vision_tower_is_described_from_its_config() {
     assert!(describe(&c).map(|_| ()).unwrap_err().msg.contains("vision_feature_layer"));
 }
 
+/// Pixtral's tower and Mistral 3's projector by transformers' names, in a retrieval release that reads both ways (Nemotron-3.5-Rerank-1B-BF16's config and
+/// header): 24 layers over 1024, heads of 64 turned by the axial rotary in `rotate_half`'s pairs, gated SiLU MLPs of 4096, patches of 14 in blocks of
+/// 2 x 2, the projector into the text's 2048 at the text's own epsilon. Every tensor the description names is the release's, at its shape and bf16;
+/// the score head alone is left by name. The wrapper's base model saved alone (`Mistral3Model`, Nemotron 3.5 Embed's) names them with no `model.` before; a
+/// copy with no tower, or a config that says nothing of it, is the text model alone.
+#[test]
+fn a_retrieval_releases_vision_tower_is_described_from_its_config() {
+    use super::kinds::{ImagePositions, TowerLayer, TowerMixer, TowerOut};
+    let h = fixture("headers/Nemotron-3.5-Rerank-1B-BF16.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let t = d.tower.as_ref().expect("its tower");
+    let layer = TowerLayer { mixer: TowerMixer::Axial { heads: 16, theta: 10_000.0, interleaved: false }, inter: 4096, eps: 1e-5 };
+    assert_eq!((t.hidden, t.head_dim(), &t.layers), (1024, 64, &vec![layer; 24]));
+    let TowerOut::Mlp(p) = &t.projector else { panic!("{:?}", t.projector) };
+    assert_eq!((p.hidden, p.out, p.bias, p.merging, p.norm_eps), (2048, 2048, false, true, 1e-5));
+    assert_eq!((t.splice.image_token, t.splice.place, t.splice.positions), (10, "[IMG]", ImagePositions::Lines));
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    let named = |d: &super::describe::Described| -> std::collections::BTreeSet<String> {
+        let roles = d.vision.as_ref().expect("its roles");
+        let name = |s: &super::describe::Source| match s {
+            super::describe::Source::Tensor(n) => n.clone(),
+            other => panic!("{other:?}"),
+        };
+        roles.own.iter().chain(roles.blocks.iter().flatten()).map(|(_, s)| name(s)).collect()
+    };
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let image = ["model.vision_tower.", "model.multi_modal_projector."];
+    let released: std::collections::BTreeSet<String> =
+        table.rows.iter().filter(|r| image.iter().any(|p| r.name.starts_with(p))).map(|r| r.name.clone()).collect();
+    assert_eq!((named(&d).len(), &named(&d)), (2 + 24 * 9 + 4, &released));
+    for r in table.rows.iter().filter(|r| released.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!((d.shapes.get(&r.name), r.dtype.as_str()), (Some(&want), "BF16"), "{}", r.name);
+    }
+    assert_eq!(d.unread, ["language_model.score."]);
+    let mut alone = base.clone();
+    alone["architectures"] = serde_json::json!(["Mistral3Model"]);
+    let d = describe(&alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(named(&d), released.iter().map(|n| n.trim_start_matches("model.").to_string()).collect());
+    let mut blind = base.clone();
+    blind.as_object_mut().unwrap().remove("vision_config");
+    let d = describe(&blind).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(d.tower.is_none() && d.vision.is_none() && d.unread.iter().any(|u| u == "model.vision_tower."), "{:?}", d.unread);
+    let mut other = base.clone();
+    other["vision_config"]["model_type"] = "siglip_vision_model".into();
+    assert!(describe(&other).map(|_| ()).unwrap_err().msg.contains("model_type"));
+}
+
 /// The Mistral Large builder reads a config as transformers' config class does: the layers without positions from the list or from the interval; each
 /// layer's latents its own or an earlier layer's; the indexers' types from the list or the schedule; the dense layers from the list or the count;
 /// the class's defaults where a key is absent; a quantization_config's FP8 products named with Mistral's scales. What the builder does not support,

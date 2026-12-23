@@ -939,15 +939,19 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         return mistral_large4(c);
     }
     // (Ministral 3 inside Mistral 3's vision-language wrapper: its retrieval releases', which read both ways (Nemotron 3.5 Rerank's and Embed's), the text
-    // model alone, its tower, projector and score head left by name; one that writes text is refused as Ministral 3 alone is)
+    // model with its Pixtral tower, its score head left by name; one that writes text is refused as Ministral 3 alone is)
     if c.nested && c.text_type == "ministral3" {
         if c.model_type != "mistral3" {
             return err(format!("{}: Ministral 3 inside a wrapper other than Mistral 3's (mistral3) is not read", c.model_type));
         }
         let tied_top = c.top.get("tie_word_embeddings").and_then(|v| v.as_bool());
         // (the wrapper's base model saved alone, `Mistral3Model` with no head, as Nemotron 3.5 Embed is released: its names have no `model.` before them)
-        let prefix = if c.arch == "Mistral3Model" { "language_model." } else { prefix };
-        return llama_in(tc, prefix, "ministral3", tied_top, &names::MISTRAL3_RETRIEVAL);
+        let (prefix, at) = if c.arch == "Mistral3Model" { ("language_model.", "") } else { (prefix, "model.") };
+        let d = llama_in(tc, prefix, "ministral3", tied_top, &names::MISTRAL3_RETRIEVAL)?;
+        // (a copy that holds the text model alone, or a config that says nothing of the tower: the text model, its tower left by name)
+        let patch = format!("{at}{}.patch_conv.weight", part::PIXTRAL_AT);
+        let told = c.top.get("vision_config").and_then(Value::as_object).is_some_and(|v| !v.is_empty());
+        return if told && have.is_none_or(|h| h.contains(&patch)) { pixtral_tower(d, c, PixtralNames::Hf(at)) } else { Ok(d) };
     }
     match c.model_type.as_str() {
         "muse_spark" => return muse(c),
@@ -13023,25 +13027,34 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
     (out.shapes, out.scales) = (shapes, scales);
     out.fp8_block = fp8.map(|f| f.block);
     if c.nested {
-        return pixtral_tower(out, c);
+        return pixtral_tower(out, c, PixtralNames::Native);
     }
     Ok(out)
 }
 
+/// How a checkpoint names Pixtral's tower and its projector (`pixtral_tower`).
+#[derive(Clone, Copy, PartialEq)]
+enum PixtralNames {
+    /// Mistral's own names, q and k in the pairs its code turns.
+    Native,
+    /// transformers', after this prefix.
+    Hf(&'static str),
+}
+
 /// Mistral Large's vision tower and projector (`kinds::TowerDesc`; transformers' `PixtralVisionModel` and `MistralLarge4MultiModalProjector`, which is
 /// Mistral 3's) added to its text model's description `d`, read from the wrapper's `vision_config` (`pixtral`) and keys, as the release's consolidated
-/// checkpoint names them (`names::part::PIXTRAL_NATIVE`, `MISTRAL_PROJECTOR`): an image resized whole (Pixtral's processor: its longest side at most
+/// checkpoint names them (`form`: `names::part::PIXTRAL_NATIVE`, `MISTRAL_PROJECTOR`, or transformers' `PIXTRAL_LAYER`, `MISTRAL3_PROJECTOR`): an image resized whole (Pixtral's processor: its longest side at most
 /// the processor's `longest_edge`, each side up to whole blocks of `spatial_merge_size` x `spatial_merge_size` patches of `patch_size` pixels, bicubic),
 /// a patch's pixels a channel after a channel; the patch stage a product with no bias and an RMS norm (`ln_pre`, 1e-5: `PatchEmbed::LinearRms`);
 /// `num_hidden_layers` layers of RMS norms (1e-5), Pixtral's attention of `num_attention_heads` heads of `head_dim` over the whole image
-/// (`TowerMixer::Axial`, its rotary's base `rope_parameters.rope_theta`; the release keeps q and k in the pairs Mistral's code turns: `interleaved`)
+/// (`TowerMixer::Axial`, its rotary's base `rope_parameters.rope_theta`; Mistral's own names keep q and k in the pairs its code turns: `interleaved`)
 /// and a gated SiLU MLP of `intermediate_size`; the projector (`Projector::merging`): an RMS norm at the text's `rms_norm_eps`, each block of patches
 /// through the merging product, then `linear_1` into the text's width, `projector_hidden_act`, `linear_2`, biases as `multimodal_projector_bias`
 /// says. An image's tokens are `image_token_index` a block, a row of blocks ended by `[IMG_BREAK]` and the last by `[IMG_END]`
 /// (`ImagePositions::Lines`); its place in a chat the template's `[IMG]`. Refused in words: a tower other than Pixtral's, a feature layer other than
 /// the last, an MLP other than SiLU's, a projector's activation other than a GELU, a rotary other than the axial one. `d` as it is where the config
 /// says no vision tower.
-fn pixtral_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
+fn pixtral_tower(mut d: Described, c: &ModelConfig, form: PixtralNames) -> Result<Described> {
     use crate::runtime::kinds::{ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
     let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
     let Some(v) = top("vision_config") else { return Ok(d) };
@@ -13065,8 +13078,21 @@ fn pixtral_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         None => k.opt_f64("rope_theta")?.unwrap_or(10_000.0),
     };
     // (settings that change nothing the tower computes)
-    for key in ["attention_dropout", "initializer_range", "_name_or_path", "architectures", "dtype", "output_attentions", "output_hidden_states", "return_dict"]
-    {
+    for key in [
+        "attention_dropout",
+        "initializer_range",
+        "_name_or_path",
+        "architectures",
+        "dtype",
+        "output_attentions",
+        "output_hidden_states",
+        "return_dict",
+        "chunk_size_feed_forward",
+        "is_encoder_decoder",
+        "problem_type",
+        "id2label",
+        "label2id",
+    ] {
         k.raw(key);
     }
     k.finish()?;
@@ -13091,8 +13117,14 @@ fn pixtral_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     };
     let eps_text = c.text.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-5) as f32;
     let mut shapes = std::mem::take(&mut d.shapes);
-    let mut own = names::roles(part::PIXTRAL_NATIVE, part::PIXTRAL_NATIVE_AT, 0, all);
-    own.extend(names::roles(part::MISTRAL_PROJECTOR, "", 0, |r: &str| bias || !r.ends_with("_bias")));
+    let (tower_at, layer_names, projector, projector_at) = match form {
+        PixtralNames::Native => (part::PIXTRAL_NATIVE_AT.to_string(), part::PIXTRAL_NATIVE_LAYER, part::MISTRAL_PROJECTOR, String::new()),
+        PixtralNames::Hf(at) => {
+            (format!("{at}{}", part::PIXTRAL_AT), part::PIXTRAL_LAYER, part::MISTRAL3_PROJECTOR, format!("{at}{}", part::MISTRAL3_PROJECTOR_AT))
+        }
+    };
+    let mut own = names::roles(part::PIXTRAL_NATIVE, &tower_at, 0, all);
+    own.extend(names::roles(projector, &projector_at, 0, |r: &str| bias || !r.ends_with("_bias")));
     let m = hidden * merge * merge;
     let mut want: Vec<(&str, Vec<usize>)> = vec![
         ("patch", vec![hidden, channels, patch, patch]),
@@ -13108,7 +13140,7 @@ fn pixtral_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     shape_roles(&mut shapes, &own, &want);
     let roles: Vec<Vec<(String, Source)>> = (0..n)
         .map(|l| {
-            let r = names::roles(part::PIXTRAL_NATIVE_LAYER, &format!("{}.transformer.layers.{l}", part::PIXTRAL_NATIVE_AT), 0, all);
+            let r = names::roles(layer_names, &format!("{tower_at}.transformer.layers.{l}"), 0, all);
             shape_roles(
                 &mut shapes,
                 &r,
@@ -13128,7 +13160,7 @@ fn pixtral_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         })
         .collect();
     d.shapes = shapes;
-    let layer = TowerLayer { mixer: TowerMixer::Axial { heads, theta, interleaved: true }, inter, eps: 1e-5 };
+    let layer = TowerLayer { mixer: TowerMixer::Axial { heads, theta, interleaved: form == PixtralNames::Native }, inter, eps: 1e-5 };
     d.tower = Some(TowerDesc {
         patches: Patches { channels, patch, frames: 1, merge, frame_major: false, channel_last: false },
         hidden,
@@ -13151,7 +13183,10 @@ fn pixtral_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         crops: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
-    d.unread.retain(|u| !["vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter."].contains(&u.as_str()));
+    // (what the text model's names leave of the tower and its projector is read now)
+    const TOWER: [&str; 6] =
+        ["vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter.", "vision_tower.", "multi_modal_projector."];
+    d.unread.retain(|u| !TOWER.contains(&u.strip_prefix("model.").unwrap_or(u)));
     Ok(d)
 }
 

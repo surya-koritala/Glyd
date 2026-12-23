@@ -351,6 +351,14 @@ pub struct Image {
     pub page: Option<Page>,
 }
 
+#[cfg(test)]
+impl Image {
+    /// A made-up image of `gh` x `gw` patches in blocks of 2 x 2, its key `key`, with no patches: what a test of the text's side of an image needs.
+    pub fn made_up(key: u64, gh: usize, gw: usize) -> Image {
+        Image { gh, gw, patches: Vec::new(), merge: 2, key, tiles: None, slices: None, marks: None, clip: None, newline: false, lines: false, page: None }
+    }
+}
+
 /// The tiles of an image read as tiles (`kinds::Tiles`), beside its base tile: the grid's `rows` x `cols` tiles, the rows of the text a side a tile
 /// gives (`per`), and the part of the grid's rows x cols x per x per rows that is the image and not its black padding (`keep`: rows [0]..[1],
 /// columns [2]..[3]).
@@ -1695,6 +1703,13 @@ impl Prep {
             page: None,
         })
     }
+}
+
+/// The most pixels a longest side `size.longest_edge` lets an image have, as the image processor of the release in `dir` says it (Pixtral's): None where
+/// there is no processor or it bounds an image another way.
+pub fn longest_edge_pixels(dir: &Path) -> Option<usize> {
+    let edge = settings(dir).ok()?.1.get("size")?.get("longest_edge")?.as_u64()? as usize;
+    edge.checked_mul(edge).filter(|&n| n > 0).map(|n| n.min(crate::pixels::MAX_PIXELS))
 }
 
 /// The image processor's settings of the model in `dir`: preprocessor_config.json, else processor_config.json's `image_processor` (LFM3-VL's and
@@ -4451,6 +4466,7 @@ mod tests {
             ("cosmos-vl", "<|vision_start|><|image_pad|><|vision_end|>", 192),
             ("inkling2-vl", "<|message_user|><|content_image|><|unused_200054|><|end_message|>", 130),
             ("step5-vl", "<im_patch>", 5 * 4 * 4 + 16),
+            ("retrieval-vl", "[IMG]", 8 * 6),
             ("muse", "<|patch|>", 221),
         ] {
             let dir = std::env::temp_dir().join(format!("glyd-seeing-{}-{case}", std::process::id()));
@@ -4466,6 +4482,7 @@ mod tests {
                 "cosmos-vl" => crate::logits::cosmos_vl_random(&dir),
                 "inkling2-vl" => crate::logits::inkling2_vl_random(&dir),
                 "step5-vl" => crate::logits::step5_vl_random(&dir),
+                "retrieval-vl" => crate::logits::retrieval_vl_random(&dir),
                 "muse" => crate::muse_ref::random(&dir),
                 _ => crate::logits::granite_vision_random(&dir),
             }
@@ -4488,7 +4505,7 @@ mod tests {
             assert_eq!(ids.iter().filter(|&&i| i == prep.image_token).count(), 1, "{case}: {ids:?}");
             assert!(!ids.contains(&0), "{case}: {ids:?}");
             // (an image of slices' place has its marks too: its number's three and the thumbnail's two; Muse Spark's its two; a page's each tile's two, a
-            // newline a row of tiles, the last mark; an image of crops' each square's two and one after each row of crops but the last)
+            // newline a row of tiles, the last mark; an image of crops' each square's two and one after each row of crops but the last; an image of lines' one a row)
             let marks = if let Some(p) = &img.page {
                 2 * p.tiles() + p.rows + 1
             } else if let (Some(_), Some(g)) = (&prep.crops, &img.slices) {
@@ -4497,6 +4514,8 @@ mod tests {
                 5
             } else if img.marks.is_some() {
                 2
+            } else if img.lines {
+                img.gh / img.merge
             } else {
                 0
             };

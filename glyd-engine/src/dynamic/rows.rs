@@ -1895,14 +1895,15 @@ impl Dyn {
     /// Why an input read both ways may not be longer than a pass on this engine (`hidden_long`), or None: it may, up to the context. Each layer is one
     /// attention that writes its keys, after operations that read no other layer's keys (the products of the block's input), and each attention's ring
     /// holds every position (a window's too: EmbeddingGemma 2's two-sided rings, `lower::gemma4`), so that every chunk's keys of a layer are there before
-    /// any of its rows reads them; its keys and values in bf16 (12-bit pages unpack a pass's rows alone), no images, one GPU.
+    /// any of its rows reads them; its keys and values in bf16 (12-bit pages unpack a pass's rows alone); images' rows at their places in the sequence, one GPU.
     pub(super) fn long_both_not(&self) -> Option<String> {
         let d = &self.big.d;
         if self.lossless.is_some() {
             return Some("its keys and values in 12-bit pages".into());
         }
-        if self.vis.is_some() {
-            return Some("a model with an image tower".into());
+        // (images whose rows are written over their tokens' at their places are staged a chunk at a time; positions and rows added at later layers are not)
+        if self.vis.as_ref().is_some_and(|v| !v.in_place()) {
+            return Some("an image tower whose rows turn by positions of their own or go in after the first layer".into());
         }
         for (l, ops) in d.layers.iter().enumerate() {
             let attns: Vec<&super::attn::AttnOp> = ops.iter().filter_map(|o| if let Op::Attn(a) = o { Some(a) } else { None }).collect();
@@ -1931,46 +1932,29 @@ impl Dyn {
         let last = Buf::new(4 * total)?;
         last.write(0, &vec![(total - 1) as i32; total])?;
         let chunks: Vec<(usize, usize)> = (0..total).step_by(ch).map(|a| (a, ch.min(total - a))).collect();
-        let p = &self.big;
         let at = |a: usize| (pos.ptr + 4 * a as u64, last.ptr + 4 * a as u64);
-        let s = self.dev.stream;
-        // (a chunk's handed slots kept, or put back)
-        let save = |a: usize, n: usize| -> Result<()> {
-            for (sl, w, b) in &keep {
-                // SAFETY: the slot holds a pass's rows, n of them here; the buffer the input's.
-                unsafe { copy_d2d_async(b.ptr + (a * w * 2) as u64, p.slot(*sl), n * w * 2, s)? };
-            }
-            Ok(())
-        };
-        let put = |a: usize, n: usize| -> Result<()> {
-            for (sl, w, b) in &keep {
-                // SAFETY: as `save`.
-                unsafe { copy_d2d_async(p.slot(*sl), b.ptr + (a * w * 2) as u64, n * w * 2, s)? };
-            }
-            Ok(())
-        };
         self.both.set(true);
         self.exact_pass.set(true);
         self.dec.set(0);
-        let run = (|| -> Result<Vec<f32>> {
-            for &(a, n) in &chunks {
-                self.start.set(a);
-                self.dev.sync()?;
-                // SAFETY: live buffers of the engine, a chunk's rows; `at` holds a position and a last key for each of the input's rows.
-                unsafe {
-                    self.embed(&tokens[a..a + n])?;
-                    self.pass_prepare(p, n, at(a))?;
-                    self.op(p, 0, 0, &p.d.first, n, at(a), 0)?;
-                }
-                save(a, n)?;
+        // (each chunk's embedding rows, an image's written over its tokens', and the first operation)
+        let mut first = Ok(());
+        for &(a, n) in &chunks {
+            first = self.long_first(slot, &tokens[a..a + n], a, at(a)).and_then(|_| self.long_rows(&keep, a, n, false));
+            if first.is_err() {
+                break;
             }
+        }
+        let p = &self.big;
+        let save = |a: usize, n: usize| self.long_rows(&keep, a, n, false);
+        let put = |a: usize, n: usize| self.long_rows(&keep, a, n, true);
+        let run = first.and_then(|_| {
             for (l, ops) in p.d.layers.iter().enumerate() {
                 let ai = ops.iter().position(|o| matches!(o, Op::Attn(_))).ok_or_else(|| crate::ffi::Error(format!("layer {l}: no attention")))?;
                 let Op::Attn(attn) = &ops[ai] else { unreachable!() };
                 for &(a, n) in &chunks {
                     self.start.set(a);
                     put(a, n)?;
-                    // SAFETY: as above.
+                    // SAFETY: live buffers of the engine, a chunk's rows; `at` holds a position and a last key for each of the input's rows.
                     unsafe {
                         self.pass_prepare(p, n, at(a))?;
                         for (i, op) in ops[..ai].iter().enumerate() {
@@ -1998,7 +1982,7 @@ impl Dyn {
                 out.extend(self.final_rows(n)?);
             }
             Ok(out)
-        })();
+        });
         self.both.set(false);
         self.exact_pass.set(false);
         self.dec.set(usize::MAX);
@@ -2008,6 +1992,35 @@ impl Dyn {
         self.kv12_stepped();
         self.end_expert_step()?;
         Ok(out)
+    }
+
+    /// `hidden_long`'s first part of the chunk `tokens` at `a` of the input in slot `slot`: its embedding rows, its images' staged over them, and the
+    /// operation before the first layer; `at` a position and a last key for each of its rows.
+    fn long_first(&mut self, slot: usize, tokens: &[u32], a: usize, at: (u64, u64)) -> Result<()> {
+        let n = tokens.len();
+        self.start.set(a);
+        self.dev.sync()?;
+        // SAFETY: live buffers of the engine, sized for a chunk.
+        unsafe { self.embed(tokens)? };
+        self.stage_images(&[(slot, 0, a, n)])?;
+        let p = &self.big;
+        // SAFETY: as above; `at` holds a position and a last key for each of the chunk's rows.
+        unsafe {
+            self.pass_prepare(p, n, at)?;
+            self.op(p, 0, 0, &p.d.first, n, at, 0)
+        }
+    }
+
+    /// The slots a layer hands the next (`hidden_long`'s `keep`: a slot, its width, a buffer of the input's rows) of the chunk of `n` rows at `a`: kept, or
+    /// put `back` for the operations that read them.
+    fn long_rows(&self, keep: &[(super::Slot, usize, Buf)], a: usize, n: usize, back: bool) -> Result<()> {
+        for (sl, w, b) in keep {
+            let (slot, kept) = (self.big.slot(*sl), b.ptr + (a * w * 2) as u64);
+            let (to, from) = if back { (slot, kept) } else { (kept, slot) };
+            // SAFETY: the slot holds a pass's rows, n of them here; the buffer the input's.
+            unsafe { copy_d2d_async(to, from, n * w * 2, self.dev.stream)? };
+        }
+        Ok(())
     }
 
     /// `hidden_of`'s passes over the input in slot `slot`.
@@ -2037,6 +2050,7 @@ impl Dyn {
             self.start.set(self.n);
             // SAFETY: live buffers of the engine, sized for a chunk; `last` holds a position for each of the pass's rows.
             unsafe { self.embed(chunk)? };
+            self.stage_images(&[(slot, 0, self.n, n)])?;
             self.dec.set(0);
             self.both.set(both_ways);
             self.exact_pass.set(true);
@@ -3662,6 +3676,15 @@ impl ModelStep for Dyn {
     }
     fn hidden(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
         self.hidden_of(tokens, both_ways)
+    }
+    /// The input's images set on slot 0, which `hidden_of` runs it in, and forgotten after it, whatever its passes did.
+    fn hidden_seen(&mut self, tokens: &[u32], images: &[std::sync::Arc<crate::vision::Image>], both_ways: bool) -> Result<Vec<f32>> {
+        ModelStep::images(self, 0, tokens, images)?;
+        let rows = self.hidden_of(tokens, both_ways);
+        if let Some(v) = self.vis.as_mut() {
+            v.forget(0);
+        }
+        rows
     }
     fn hidden_batch(&mut self, inputs: &[Vec<u32>], both_ways: bool) -> Result<Vec<Vec<f32>>> {
         self.hidden_batch_of(inputs, both_ways)

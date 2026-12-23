@@ -3323,6 +3323,10 @@ fn embedding_of(model: &str, dir: &Path, served: &str) -> Done<()> {
         });
     }
     let _ = crate::runtime::context::Context::current().embedding.set(spec);
+    // (its images at the release's own size where `--image-pixels` says none: a vector is held against others made at that size)
+    if let Some(n) = crate::vision::longest_edge_pixels(&source) {
+        let _ = crate::dynamic::images::MAX_PIXELS.set(n);
+    }
     Ok(())
 }
 

@@ -808,18 +808,20 @@ embedding model where its files say how its token rows become one vector: senten
 folder's `config.json` gives the mode, and a Normalize module after it, as `1_Pooling/config.json` and `config_sentence_transformers.json` hold them), or a
 `pooling` key in its `config.json`. The modes are sentence-transformers' (`cls`, `mean`, `max`, `mean_sqrt_len_tokens`, `weightedmean`, `lasttoken`); a
 `default_prompt_name` puts its prompt before every input. A model whose config says `is_causal: false` reads every token of an input from every other, after
-it too: such an input runs in one pass of at most the prompt chunk's tokens on a GPU, and up to the context where each layer is one attention over a cache of every position (EmbeddingGemma 2, and the plain dense kind with its keys and values in bf16): a longer input then runs layer by layer over its chunks, every chunk's keys of a layer written before any of its rows reads them (on the CPU backend, `--device cpu`, of up to the context's). The inputs of the requests that wait share the GPU's passes, several to a pass (a sequence's place each, a prompt chunk's tokens in all), each input's vector the same bits as it gives alone (an embedding pass multiplies as exact replies do); the inputs that came while a pass ran share the next, and an input may be told to wait for others to fill a pass, at most `--embed-batch-wait` (0 ms by default: on an L4 a 2 ms wait took a lone request from 4.6 ms to 6.8 ms and eight clients at once from 16.7 ms to 15.4 ms), and the passes take turns with the replies of a model that writes text. The engine gives each token's final normed hidden state; the pooling, the
+it too: such an input runs in one pass of at most the prompt chunk's tokens on a GPU, and up to the context where each layer is one attention over a cache of every position (EmbeddingGemma 2, and the plain dense kind with its keys and values in bf16): a longer input then runs layer by layer over its chunks, every chunk's keys of a layer written before any of its rows reads them (on the CPU backend, `--device cpu`, of up to the context's). An input may hold images where the release has a vision tower this engine runs (Nemotron 3.5 Embed's, Pixtral's inside Mistral 3's wrapper; on an NVIDIA GPU): an image is resized and normalized as the release's own processor does, at the release's own longest side unless `--image-pixels N` sets another bound (a vector is compared with others made at the release's size), its rows take the places of its tokens in the chat template's text, and an input that holds one runs in passes of its own. The inputs of the requests that wait share the GPU's passes, several to a pass (a sequence's place each, a prompt chunk's tokens in all), each input's vector the same bits as it gives alone (an embedding pass multiplies as exact replies do); the inputs that came while a pass ran share the next, and an input may be told to wait for others to fill a pass, at most `--embed-batch-wait` (0 ms by default: on an L4 a 2 ms wait took a lone request from 4.6 ms to 6.8 ms and eight clients at once from 16.7 ms to 15.4 ms), and the passes take turns with the replies of a model that writes text. The engine gives each token's final normed hidden state; the pooling, the
 normalisation and a cut are made on the host in f32. sentence-transformers' Dense modules after the pooling are read too (each its folder's `config.json`
 and `model.safetensors`: `in_features`, `out_features`, `bias`, `activation_function` Identity, Tanh (its default) or Sigmoid), run on the host in f32 with
 f64 sums; the vector's width is the last one's outputs. Releases read: the plain dense kind (Llama, Mistral, Qwen layouts, and Ministral 3 alone or inside
-Mistral 3's wrapper, its text model alone, where it reads both ways), and EmbeddingGemma 2 (an encoder by its type: every token read
+Mistral 3's wrapper, where it reads both ways: its texts, and its images by the wrapper's Pixtral tower), and EmbeddingGemma 2 (an encoder by its type: every token read
 from every other, its sliding layers' window on both sides of a token, its per-layer inputs, and its projection after the final norm made after the mean
 pooling, before the Normalize module; its text alone). A Pooling module that says `include_prompt: false` leaves an input's first tokens out of the pooling, as many as sentence-transformers leaves out (its prompt's tokens alone, less a special token the tokenizer adds after a text, where it adds one: sentence-transformers' count); a prompt a chat template renders (`/v2/embed`'s `inputs`) is then refused in words. ModernBERT's class is read too (an encoder by its
 type: every token read from every other, its sliding layers' window on both sides of a token, no position past the rotary's), stored in bf16, float16 or
 32-bit floats (the last two rounded to bf16 as they are read); its text is tokenized whole up to the model's own length, whatever truncation its
 tokenizer.json was saved with. Not read yet: several modes side by side, and encoders of the older BERT class (learned positions, a norm after each block).
 
-- `/v1/embeddings`: `input` a string, a list of strings, a list of token ids or a list of such lists; `encoding_format` `float` (the default) or `base64`
+- `/v1/embeddings`: `input` a string, a list of strings, a list of token ids or a list of such lists; or vLLM's chat form in its place, `messages`: one
+  conversation of at most 64 messages, each a string or text and `image_url` parts (at most 64), rendered by the model's chat template into one input, so
+  one vector (a prompt is its system message: `input_type` beside it is 400); `encoding_format` `float` (the default) or `base64`
   (each vector's little-endian f32 bytes); `dimensions` where the release says its vector may be cut (`matryoshka_dimensions` or `is_matryoshka` in
   config.json, as vLLM reads them; the first dimensions, normalised again), refused in vLLM's words otherwise; `add_special_tokens` (vLLM's, true unless
   set); `input_type`, the name of one of the release's prompts (`config_sentence_transformers.json`'s `prompts`, as vLLM's `/v2/embed` reads them), put
@@ -828,14 +830,18 @@ tokenizer.json was saved with. Not read yet: several modes side by side, and enc
   `model`, `usage` with `prompt_tokens` and `total_tokens`). An input past what the model takes is 400 with the count.
 - `/v2/embed` (Cohere's form, as vLLM serves it): `texts` (a list of strings) or `inputs` (a list of `{"content": [{"type": "text", "text": ...}, ...]}`,
   at most 64 parts an input, rendered by the model's chat template as a user message, with a system message of the named prompt, then the tokenizer's
-  special tokens where the template wrote none of its own); `images` and image parts are 400 (no embedding model here reads images). `input_type` names one
+  special tokens where the template wrote none of its own); or `images` (a list of
+  data: or http(s) URLs, each an input of the one image). An image part is `{"type": "image_url", "image_url": {"url": ...}}`, read as a chat's is (the
+  same limits on its size, its count an input and where it may be fetched from: see Requests); a model that reads text alone refuses `images` and image
+  parts, 400 in words. `input_type` names one
   of the release's prompts as above: with `texts`, the prompt is typed before each text and the tokenizer's special tokens added, as `/v1/embeddings` and
   the release's sentence-transformers recipe make it, so a text's vector is the same on both routes (vLLM renders the chat template there, which gives
   EmbeddingGemma 2's prompt and text without its `<bos>` and `<eos>`). `embedding_types`, at most four of `float` (the default),
   `base64`, `binary` and `ubinary` (one bit a dimension, 1 where the value is not negative, eight to a byte from the highest bit; `binary` each byte less
   128; the width a multiple of 8); `output_dimension` as `dimensions` above; `truncate` `END` (the default: the first tokens kept), `START` (the last kept)
-  or `NONE` (400 past what the model takes, or past `max_tokens`); `max_tokens` the most tokens kept. The answer is `{"id", "embeddings": {TYPE: [...]},
-  "texts" (with `texts`), "meta": {"api_version": {"version": "2"}, "billed_units": {"input_tokens", "image_tokens": 0}}, "response_type":
+  or `NONE` (400 past what the model takes, or past `max_tokens`); `max_tokens` the most tokens kept (a cut that would leave part of an image out is 400:
+  a text is cut, an image is not). The answer is `{"id", "embeddings": {TYPE: [...]},
+  "texts" (with `texts`), "meta": {"api_version": {"version": "2"}, "billed_units": {"input_tokens", "image_tokens"}} (the tokens that are images' rows apart from the others), "response_type":
   "embeddings_by_type"}`. The inputs of a request are bounded as `/v1/embeddings`' are (413).
 - `/api/embed`: `input` a string or a list; `truncate` (true unless set: an input past what the model takes is cut to it, else 400); `dimensions`. Every vector
   is normalised, as Ollama's are. The answer has `model`, `embeddings`, `total_duration`, `load_duration` and `prompt_eval_count`.
@@ -855,7 +861,8 @@ softmax for more, as sentence-transformers and vLLM take them) unless a request 
 where its Transformer module takes messages (`sentence_bert_config.json`'s `message` modality), a `query` message and a `document` message are rendered by
 the release's chat template and tokenized with no special tokens added, as its transformers recipe does; the pair is one input, read in one pass where the
 model reads both ways, pooled, and scored on the host in f32. Releases read: the layouts of Embeddings above, Ministral 3 inside Mistral 3's wrapper among
-them (its vision tower, its projector and the class's own copy of the score head are left unread: the head is the Dense module's). A
+them (its vision tower and projector stay closed, as a pair is two texts here, and the class's own copy of the score head is left unread: the head is
+the Dense module's). A
 release with no `message` modality takes its tokenizer's two texts: the query and the document in the tokenizer's own template for a pair, special tokens
 and all; cut (`truncate`), the longer of the two loses its last tokens first. A score head that is the checkpoint's own is read where the config's class is a
 `*ForSequenceClassification` and no module says a pooling: ModernBERT's (`head.dense`, its activation, `head.norm` and `classifier`, after the pooling

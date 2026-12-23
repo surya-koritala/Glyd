@@ -385,6 +385,11 @@ impl Images {
         }
     }
 
+    /// The images' rows are written over their tokens' embedding rows alone: no position of their own turns a row, and none goes in after a later layer.
+    pub(super) fn in_place(&self) -> bool {
+        !self.mrope && self.deep.is_none()
+    }
+
     /// The sequence in `slot` gone: its images forgotten.
     pub fn forget(&mut self, slot: usize) {
         self.seqs.remove(&slot);

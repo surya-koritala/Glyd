@@ -1,14 +1,17 @@
 //! The embedding routes (#175): OpenAI's `POST /v1/embeddings` (`input` a string, a list of strings, a list of token ids or a list of such lists;
 //! `encoding_format` float or base64; `dimensions` where the release says its vector may be cut; vLLM's `add_special_tokens`; `input_type`, the name of
 //! one of the release's prompts put before each text, as vLLM's and Cohere's embedding requests name it), Cohere's `POST /v2/embed` as vLLM serves it
-//! (`texts` or `inputs` of text parts, `input_type`, `embedding_types` float, base64, binary and ubinary, `output_dimension`, `truncate` and `max_tokens`), Ollama's `POST /api/embed`
+//! (`texts`, `images`, or `inputs` of text and image parts, `input_type`, `embedding_types` float, base64, binary and ubinary, `output_dimension`, `truncate` and `max_tokens`), Ollama's `POST /api/embed`
 //! (`input` a string or a list; `truncate`, `dimensions`; every vector normalised, as Ollama's are) and its older `POST /api/embeddings` (`prompt`: one
 //! vector, the model's own). The inputs are tokenized here (the tokenizer's special tokens added, as sentence-transformers' tokenizer call adds them, the
 //! release's default prompt before the text), run on the engine's thread (`Job::Embed`: each input's final hidden states, `sched::ModelStep::hidden`) and
-//! pooled here as the release says (src/embed.rs). A model that writes text is refused in words: its hidden states are not made into vectors for it.
+//! pooled here as the release says (src/embed.rs). Images, where the model has a vision tower (`vision::PREP`): `/v2/embed`'s `images` and image parts, and
+//! vLLM's chat form of `/v1/embeddings` and `/pooling` (`messages`, one conversation, one vector), each rendered by the release's chat template and read as a
+//! chat's images are (`media::image`). A model that writes text is refused in words: its hidden states are not made into vectors for it.
 
 use super::*;
 use crate::embed::{base64, json_floats, normalize, push_floats, Spec, FLOAT_BYTES};
+use crate::vision::Image;
 
 /// Why `name`, a model that writes text, gives no vectors.
 pub(crate) fn not_embedding(name: &str) -> String {
@@ -96,7 +99,7 @@ fn tokens_of(sh: &Shared, spec: &Spec, inputs: Vec<Input>, prompt: &str, special
 /// scores).
 pub(super) fn vectors(sh: &Shared, tx: &Sender<Job>, spec: &Spec, inputs: Vec<Vec<u32>>) -> std::result::Result<Vec<Vec<f32>>, (u16, String)> {
     let none = vec![0; inputs.len()];
-    vectors_after(sh, tx, spec, inputs, &none)
+    vectors_after(sh, tx, spec, inputs, Vec::new(), &none)
 }
 
 /// How many of each text input's first tokens the pooling leaves out (`Spec::prompt_skip`: its prompt's, where the release's pooling does not read a
@@ -115,8 +118,16 @@ fn skips_of(sh: &Shared, spec: &Spec, texts: &[bool], prompt: &str, special: boo
     Ok(texts.iter().map(|&t| if t { skip } else { 0 }).collect())
 }
 
-/// `vectors` with each input's first `skips` tokens left out of the pooling (`Spec::pool_after`); an input of no token past them is 400.
-fn vectors_after(sh: &Shared, tx: &Sender<Job>, spec: &Spec, inputs: Vec<Vec<u32>>, skips: &[usize]) -> std::result::Result<Vec<Vec<f32>>, (u16, String)> {
+/// `vectors` with each input's first `skips` tokens left out of the pooling (`Spec::pool_after`); an input of no token past them is 400. `images`: each
+/// input's, in the order of their places in it (none where no input has any).
+fn vectors_after(
+    sh: &Shared,
+    tx: &Sender<Job>,
+    spec: &Spec,
+    inputs: Vec<Vec<u32>>,
+    images: Vec<Vec<Arc<Image>>>,
+    skips: &[usize],
+) -> std::result::Result<Vec<Vec<f32>>, (u16, String)> {
     for (t, &k) in inputs.iter().zip(skips) {
         if k > 0 && k >= t.len() && !matches!(spec.pooling, crate::embed::Pooling::Cls | crate::embed::Pooling::LastToken) {
             return Err((
@@ -137,7 +148,7 @@ fn vectors_after(sh: &Shared, tx: &Sender<Job>, spec: &Spec, inputs: Vec<Vec<u32
         let spec = own.as_ref().or(rt.embedding.get()).ok_or_else(|| crate::ffi::Error(format!("{POOL_FAILED}the model's pooling is not set")))?;
         spec.pool_after(&rows, skips.get(i).copied().unwrap_or(0)).map_err(|e| crate::ffi::Error(format!("{POOL_FAILED}{}", e.msg)))
     });
-    tx.send(Job::Embed(crate::sched::Embed { inputs, both_ways: spec.both_ways, out, pool: Some(pool) }))
+    tx.send(Job::Embed(crate::sched::Embed { inputs, images, both_ways: spec.both_ways, out, pool: Some(pool) }))
         .map_err(|_| (503, "the engine is not running".to_string()))?;
     match back.recv() {
         Ok(Ok(vectors)) => Ok(vectors),
@@ -298,7 +309,7 @@ fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
     let body = json_body(req)?;
     let v = super::read_json(req, body).filter(|v| matches!(v, Value::Object(_)));
     let v = v.ok_or((400, "the body is not a JSON object".to_string()))?;
-    let inputs = openai_inputs(v.get("input")).map_err(|m| (400, m))?;
+    let (inputs, images) = given_inputs(sh, &v)?;
     let b64 = match v.get("encoding_format") {
         None | Some(Value::Null) => false,
         Some(f) => match f.as_str() {
@@ -326,7 +337,7 @@ fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
     let width = dims.unwrap_or_else(|| spec.dims());
     let each = ITEM + vector_bytes(width, b64);
     let c = count_answer(sh, req, tokens.len().saturating_mul(each), tokens.len().saturating_mul(spec.dims() * 4))?;
-    let found = vectors_after(sh, tx, spec, tokens, &skips)?;
+    let found = vectors_after(sh, tx, spec, tokens, images, &skips)?;
     let mut out = String::with_capacity(found.len() * each + ENVELOPE);
     out.push_str("{\"object\":\"list\",\"data\":[");
     for (i, e) in found.into_iter().enumerate() {
@@ -348,8 +359,8 @@ fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
 
 /// vLLM's `POST /pooling` (#1089): an embedding model's pooled vectors under vLLM's pooling answer (`{"id": "pool-...", "object": "list", "data":
 /// [{"index", "object": "pooling", "data": [...]}], "usage"}`). The request is the embeddings route's (`input`, `dimensions`, `input_type`,
-/// `add_special_tokens`); `task` is `embed` or not given. vLLM's other tasks (a vector a token, a class a token, a plugin's) and its chat form
-/// (`messages`) are refused in words: Glyd pools an input to one vector.
+/// `add_special_tokens`, or its chat form's `messages`); `task` is `embed` or not given. vLLM's other tasks (a vector a token, a class a token, a
+/// plugin's) are refused in words: Glyd pools an input to one vector.
 pub(super) fn pooling(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     send_answer(s, req.cors.as_str(), pooling_answer(sh, tx, req));
 }
@@ -369,7 +380,7 @@ fn pooled_of(
     req: &Req,
     spec: &Spec,
     v: &Value,
-    inputs: Vec<Input>,
+    (inputs, images): Given,
     each: &dyn Fn(usize) -> usize,
 ) -> std::result::Result<Pooled, (u16, String)> {
     let dims = match v.get("dimensions") {
@@ -389,7 +400,7 @@ fn pooled_of(
     let counts: Vec<usize> = tokens.iter().map(Vec::len).collect();
     let width = dims.unwrap_or_else(|| spec.dims());
     let counted = count_answer(sh, req, tokens.len().saturating_mul(each(width)), tokens.len().saturating_mul(spec.dims() * 4))?;
-    let found = vectors_after(sh, tx, spec, tokens, &skips)?;
+    let found = vectors_after(sh, tx, spec, tokens, images, &skips)?;
     let vectors = found.into_iter().map(|e| dims.map_or(e.clone(), |d| spec.cut(e, d))).collect();
     Ok(Pooled { vectors, used: counts.iter().sum(), counts, counted })
 }
@@ -415,11 +426,8 @@ fn pooling_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resu
             ))
         }
     }
-    if v.get("messages").is_some_and(|m| !matches!(m, Value::Null)) {
-        return Err((400, "messages: the pooling of a chat is not served; send the texts as \"input\"".to_string()));
-    }
-    let inputs = openai_inputs(v.get("input")).map_err(|m| (400, m))?;
-    let p = pooled_of(sh, tx, req, spec, &v, inputs, &|width| ITEM + vector_bytes(width, false))?;
+    let given = given_inputs(sh, &v)?;
+    let p = pooled_of(sh, tx, req, spec, &v, given, &|width| ITEM + vector_bytes(width, false))?;
     // (the room the answer was counted at: each vector at the width the request asked for)
     let width = p.vectors.first().map_or(0, Vec::len);
     let mut out = String::with_capacity(p.vectors.len() * (ITEM + vector_bytes(width, false)) + ENVELOPE);
@@ -468,7 +476,7 @@ fn encode_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
     if text.is_some() && inputs.iter().any(|i| !matches!(i, Input::Text(_))) {
         return Err((400, "'text' must be a string or a list of strings".to_string()));
     }
-    let p = pooled_of(sh, tx, req, spec, &v, inputs, &|width| ITEM + vector_bytes(width, false))?;
+    let p = pooled_of(sh, tx, req, spec, &v, (inputs, Vec::new()), &|width| ITEM + vector_bytes(width, false))?;
     let id = next_embed_id();
     let one = |i: usize, e: &[f32]| {
         let mut o = String::with_capacity(vector_bytes(e.len(), false) + ITEM);
@@ -488,8 +496,8 @@ pub(super) fn cohere(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     send_answer(s, req.cors.as_str(), cohere_answer(sh, tx, req));
 }
 
-/// The most content parts one input of `/v2/embed`'s `inputs` may have (a bound on a loop over what a client sends; Cohere's inputs have a text and an
-/// image or two).
+/// The most content parts one input of `/v2/embed`'s `inputs`, or one message of the chat form, may have, and the most messages (a bound on a loop over
+/// what a client sends; Cohere's inputs have a text and an image or two).
 pub(super) const MOST_PARTS: usize = 64;
 
 /// The forms of a vector Cohere's `embedding_types` asks for, as vLLM gives them: `float`, `base64` (little-endian f32 bytes), `binary` and `ubinary` (one
@@ -512,36 +520,118 @@ pub(crate) fn packed_bits(v: &[f32], signed: bool) -> String {
     format!("[{}]", bytes.join(","))
 }
 
-/// One input's text parts of `inputs` (Cohere's `{"content": [{"type": "text", "text": ...}, ...]}`) as a chat's user content; an image is refused.
-fn content_of(x: &Value, i: usize) -> std::result::Result<Value, String> {
+/// Why an image is refused where the model has no vision tower this engine runs (or `--exact-replies` leaves it off).
+const TEXT_ALONE: &str = "this embedding model reads text alone here";
+
+/// The parts of `x`'s `content` (`at`: how the request names `x`), text and images (Cohere's and OpenAI's `{"type": "text", "text": ...}` and
+/// `{"type": "image_url", "image_url": {"url": ...}}`), as a chat template reads them: an image's part `{"type": "image"}`, its URL pushed to `urls`, or
+/// refused where the model reads none (`sees` false).
+fn content_of(x: &Value, at: &str, sees: bool, urls: &mut Vec<String>) -> std::result::Result<Value, String> {
     let parts = x.get("content").and_then(Value::as_array).filter(|a| !a.is_empty());
-    let parts = parts.ok_or_else(|| format!("inputs[{i}]: \"content\" must be a non-empty list of parts"))?;
+    let parts = parts.ok_or_else(|| format!("{at}: \"content\" must be a non-empty list of parts"))?;
     if parts.len() > MOST_PARTS {
-        return Err(format!("inputs[{i}]: {} parts, where the server takes {MOST_PARTS} an input", parts.len()));
+        return Err(format!("{at}: {} parts, where the server takes {MOST_PARTS} an input", parts.len()));
     }
     let mut out = Vec::with_capacity(parts.len());
     for (j, p) in parts.iter().enumerate() {
         match (p.get("type").and_then(Value::as_str), p.get("text")) {
             (Some("text"), Some(Value::String(t))) => out.push(json::parse(&format!("{{\"type\":\"text\",\"text\":{}}}", jstr(t))).map_err(|e| e.to_string())?),
-            (Some("text"), _) => return Err(format!("inputs[{i}].content[{j}]: a text part needs \"text\", a string")),
-            (Some("image_url"), _) => return Err(format!("inputs[{i}].content[{j}]: an image: this server's embedding models read text alone")),
-            _ => return Err(format!("inputs[{i}].content[{j}]: \"type\" must be \"text\" (or \"image_url\", which is not read here)")),
+            (Some("text"), _) => return Err(format!("{at}.content[{j}]: a text part needs \"text\", a string")),
+            (Some("image_url"), _) if !sees => return Err(format!("{at}.content[{j}]: an image: {TEXT_ALONE}")),
+            (Some("image_url"), _) => {
+                let url = p.get("image_url").and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str))).filter(|u| !u.is_empty());
+                urls.push(url.ok_or_else(|| format!("{at}.content[{j}]: an image part needs \"image_url\", {{\"url\": ...}}"))?.to_string());
+                out.push(json::parse("{\"type\":\"image\"}").map_err(|e| e.to_string())?);
+            }
+            _ => return Err(format!("{at}.content[{j}]: \"type\" must be \"text\" or \"image_url\"")),
         }
     }
     Ok(Value::Array(out))
 }
 
-/// The tokens of one input of `/v2/embed`'s `inputs`: `user` (a chat's user content) after a system message of `prompt` where one is named, rendered by
-/// the model's chat template, as vLLM renders Cohere's inputs; then the tokenizer's special tokens where the template wrote none of its own
-/// (`template_specials`): a release's tokenizer adds them to every text its own recipe embeds (EmbeddingGemma 2's `<bos>` and `<eos>`, which its
-/// template, a system message's text and the user's parts typed one after another, leaves out). vLLM adds none here.
-fn chat_tokens(sh: &Shared, prompt: Option<&str>, user: Value) -> std::result::Result<Vec<u32>, (u16, String)> {
-    let chat = sh.chat.as_ref().ok_or((400, format!("{} has no chat template to render an input's parts by: send \"texts\"", sh.name)))?;
+/// One input made ready: its tokens, and the images in them in the order of their places.
+type Seen = (Vec<u32>, Vec<Arc<Image>>);
+/// A request's inputs, and each one's images (none where no input has any).
+type Given = (Vec<Input>, Vec<Vec<Arc<Image>>>);
+
+/// The inputs of an embeddings request: OpenAI's `input`, or vLLM's chat form (`messages`: one conversation of text and image parts, one input), whose
+/// tokens are its chat template's.
+fn given_inputs(sh: &Shared, v: &Value) -> std::result::Result<Given, (u16, String)> {
+    let has = |k: &str| v.get(k).is_some_and(|x| !matches!(x, Value::Null));
+    if !has("messages") {
+        return Ok((openai_inputs(v.get("input")).map_err(|m| (400, m))?, Vec::new()));
+    }
+    if has("input") || has("input_type") {
+        return Err((400, "messages: a conversation is the input whole, with no 'input' beside it; a prompt ('input_type') is its system message".to_string()));
+    }
+    let list = v.get("messages").and_then(Value::as_array).filter(|a| !a.is_empty() && a.len() <= MOST_PARTS);
+    let list = list.ok_or((400, format!("messages must be a list of 1 to {MOST_PARTS} messages")))?;
+    let (sees, mut urls, mut out) = (crate::vision::PREP.get().is_some(), Vec::new(), Vec::with_capacity(list.len()));
+    for (i, m) in list.iter().enumerate() {
+        let at = format!("messages[{i}]");
+        let role = m.get("role").and_then(Value::as_str).ok_or((400, format!("{at}: \"role\" must be a string")))?;
+        let content = match m.get("content") {
+            Some(t @ Value::String(_)) => t.clone(),
+            _ => content_of(m, &at, sees, &mut urls).map_err(|e| (400, e))?,
+        };
+        out.push(format!("{{\"role\":{},\"content\":{}}}", jstr(role), json::to_compact(&content)));
+    }
+    let (tokens, images) = seen_of(sh, chat_tokens(sh, &out)?, &urls)?;
+    if tokens.len() > sh.rt.embedding.get().map_or(usize::MAX, Spec::most) && !images.is_empty() {
+        return Err((400, images_too_long(tokens.len(), sh.rt.embedding.get().map_or(0, Spec::most))));
+    }
+    Ok((vec![Input::Ids(tokens)], vec![images]))
+}
+
+/// Why an input that holds images is refused past what the model takes, `most` tokens: an image is not cut.
+fn images_too_long(tokens: usize, most: usize) -> String {
+    format!("an input of {tokens} tokens with images, where it may have {most}: a text is cut, an image is not; send smaller or fewer images")
+}
+
+/// The input `ids` with the images `urls` name read as a chat's are (`media::image`: fetched as the operator lets them be, within the memory for decoding
+/// media, as many an input as `--limit-mm-per-prompt`), each one's place made as long as its tokens.
+fn seen_of(sh: &Shared, ids: Vec<u32>, urls: &[String]) -> std::result::Result<Seen, (u16, String)> {
+    if urls.is_empty() {
+        return Ok((ids, Vec::new()));
+    }
+    let Some(prep) = crate::vision::PREP.get() else { return Err((400, format!("an image: {TEXT_ALONE}"))) };
+    let made = || -> Result<Seen> {
+        let media = crate::vision::media();
+        crate::vision::within(urls.len(), &media)?;
+        let images = urls.iter().map(|u| media::image(prep, u, &media)).collect::<Result<Vec<_>>>()?;
+        routed(sh, &images, None)?;
+        crate::vision::expand_media(&ids, prep.image_token, None, &images, &[])
+    };
+    made().map_err(|e| (prompt_status(&e), e.msg))
+}
+
+/// Whether `t`, a token `image` an image's place, may be cut to `keep` tokens (its last where `start`, else its first) with every image whole: the tokens
+/// between the first image's first and the last one's last, and the mark on either side where one is, are kept.
+fn cut_keeps_images(t: &[u32], image: u32, keep: usize, start: bool) -> bool {
+    let (Some(first), Some(last)) = (t.iter().position(|&x| x == image), t.iter().rposition(|&x| x == image)) else { return true };
+    match start {
+        true => t.len().saturating_sub(keep) <= first.saturating_sub(1),
+        false => keep >= (last + 2).min(t.len()),
+    }
+}
+
+/// The messages of one input of `/v2/embed`: `user` (a chat's user content) after a system message of `prompt` where one is named, as vLLM lays Cohere's
+/// inputs.
+fn cohere_messages(prompt: Option<&str>, user: &Value) -> Vec<String> {
     let mut m = Vec::with_capacity(2);
     if let Some(p) = prompt {
         m.push(format!("{{\"role\":\"system\",\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}", jstr(p)));
     }
-    m.push(format!("{{\"role\":\"user\",\"content\":{}}}", json::to_compact(&user)));
+    m.push(format!("{{\"role\":\"user\",\"content\":{}}}", json::to_compact(user)));
+    m
+}
+
+/// The tokens of one input given as a chat's messages, `m` (each its JSON), rendered by
+/// the model's chat template, as vLLM renders them; then the tokenizer's special tokens where the template wrote none of its own
+/// (`template_specials`): a release's tokenizer adds them to every text its own recipe embeds (EmbeddingGemma 2's `<bos>` and `<eos>`, which its
+/// template, a system message's text and the user's parts typed one after another, leaves out). vLLM adds none here.
+fn chat_tokens(sh: &Shared, m: &[String]) -> std::result::Result<Vec<u32>, (u16, String)> {
+    let chat = sh.chat.as_ref().ok_or((400, format!("{} has no chat template to render an input's parts by: send texts", sh.name)))?;
     let m = json::parse(&format!("[{}]", m.join(","))).map_err(|e| (500, e.to_string()))?;
     let text = chat.render_json(&m, &crate::chat::Options::new(false)).map_err(|e| (400, e.msg))?;
     let plain = sh.tok.encode_with(&text, false).map_err(|e| (400, e.msg))?;
@@ -572,8 +662,9 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
         _ => None,
     };
     let (kind, list) = list.ok_or((400, "Exactly one of texts, images, or inputs must be provided, and it must be a non-empty list".to_string()))?;
-    if kind == "images" {
-        return Err((400, "images: this server's embedding models read text alone".to_string()));
+    let sees = crate::vision::PREP.get().is_some();
+    if kind == "images" && !sees {
+        return Err((400, format!("images: {TEXT_ALONE}")));
     }
     // (the bound on inputs before any is read: the same as the tokens' bound below, --max-client-batch-size)
     let a = sh.rt.admission();
@@ -628,8 +719,8 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
     if types.iter().any(|t| t.ends_with("binary")) && width % 8 != 0 {
         return Err((400, format!("Embedding dimension must be a multiple of 8 for binary embedding types, but got {width}.")));
     }
-    let mut tokens = Vec::with_capacity(list.len());
-    let mut texts = Vec::new();
+    let mut tokens: Vec<Vec<u32>> = Vec::with_capacity(list.len());
+    let (mut texts, mut images) = (Vec::new(), Vec::new());
     // (a prompt the release's pooling leaves out: its tokens before a text's typed after it; one a template renders is not found among the input's)
     let skip = skips_of(sh, spec, &[true], prompt, true)?[0];
     let rendered = || {
@@ -658,12 +749,32 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
                     }
                 }
             }
-            _ => chat_tokens(sh, named_prompt, content_of(x, i).map_err(|m| (400, m))?)?,
+            _ => {
+                let mut urls = Vec::new();
+                let user = match kind {
+                    // (an image alone: an input of the one part, as vLLM makes it)
+                    "images" => {
+                        urls.push(
+                            x.as_str().filter(|u| !u.is_empty()).ok_or((400, format!("images[{i}] must be a string: a data: or http(s) URL")))?.to_string(),
+                        );
+                        json::parse("[{\"type\":\"image\"}]").map_err(|e| (500, e.to_string()))?
+                    }
+                    _ => content_of(x, &format!("inputs[{i}]"), sees, &mut urls).map_err(|m| (400, m))?,
+                };
+                let (t, seen) = seen_of(sh, chat_tokens(sh, &cohere_messages(named_prompt, &user))?, &urls)?;
+                images.push(seen);
+                t
+            }
         };
         tokens.push(t);
+        // (the bound on a request's tokens, before its next input's images are read)
+        if images.last().is_some_and(|s| !s.is_empty()) {
+            held_tokens(a, tokens.iter().map(Vec::len).sum())?;
+        }
     }
+    let image = crate::vision::PREP.get().map(|p| p.image_token);
     let most = spec.most();
-    for (t, skip) in tokens.iter_mut().zip(skips.iter_mut()) {
+    for (i, (t, skip)) in tokens.iter_mut().zip(skips.iter_mut()).enumerate() {
         if t.is_empty() {
             return Err((400, "an input of no tokens".to_string()));
         }
@@ -689,6 +800,11 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
             (side, m) => {
                 let keep = m.unwrap_or(most).min(most);
                 if n > keep {
+                    if let (Some(image), Some([_, ..])) = (image, images.get(i).map(Vec::as_slice)) {
+                        if !cut_keeps_images(t, image, keep, side == "START") {
+                            return Err((400, images_too_long(n, keep)));
+                        }
+                    }
                     match side {
                         "START" => drop(t.drain(..n - keep)),
                         _ => t.truncate(keep),
@@ -697,12 +813,17 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
             }
         }
     }
-    let used: usize = tokens.iter().map(Vec::len).sum();
+    // (the tokens that are an image's rows, of the inputs with images; the others the text's and the marks')
+    let of_images: usize = match image {
+        Some(x) => tokens.iter().zip(&images).filter(|(_, s)| !s.is_empty()).map(|(t, _)| t.iter().filter(|&&y| y == x).count()).sum(),
+        None => 0,
+    };
+    let used: usize = tokens.iter().map(Vec::len).sum::<usize>() - of_images;
     // (each type's form of every vector, at its longest, and the texts as they are echoed; the vectors as f32s beside them while it is made)
     let each = cohere_each(width, &types);
     let echoed: usize = texts.iter().map(|t| t.len() + 1).sum();
     let c = count_answer(sh, req, tokens.len().saturating_mul(each).saturating_add(echoed), tokens.len().saturating_mul(spec.dims() * 4))?;
-    let found: Vec<Vec<f32>> = vectors_after(sh, tx, spec, tokens, &skips)?.into_iter().map(|e| dims.map_or(e.clone(), |d| spec.cut(e, d))).collect();
+    let found: Vec<Vec<f32>> = vectors_after(sh, tx, spec, tokens, images, &skips)?.into_iter().map(|e| dims.map_or(e.clone(), |d| spec.cut(e, d))).collect();
     let mut out = String::with_capacity(found.len() * each + echoed + ENVELOPE);
     out.push_str(&format!("{{\"id\":{},\"embeddings\":{{", jstr(&next_embed_id())));
     for (k, t) in types.iter().enumerate() {
@@ -728,7 +849,7 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
         out.push_str(&format!(",\"texts\":[{}]", texts.join(",")));
     }
     out.push_str(&format!(
-        ",\"meta\":{{\"api_version\":{{\"version\":\"2\"}},\"billed_units\":{{\"input_tokens\":{used},\"image_tokens\":0}}}},\"response_type\":\"embeddings_by_type\"}}"
+        ",\"meta\":{{\"api_version\":{{\"version\":\"2\"}},\"billed_units\":{{\"input_tokens\":{used},\"image_tokens\":{of_images}}}}},\"response_type\":\"embeddings_by_type\"}}"
     ));
     Ok((out, c))
 }
@@ -790,7 +911,7 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
         let skips = skips_of(sh, spec, &[true], &spec.prompt, true)?;
         let tokens = tokens_of(sh, spec, vec![Input::Text(text.to_string())], &spec.prompt, true, true)?;
         let c = count_answer(sh, req, vector_bytes(spec.dims(), false), spec.dims() * 4)?;
-        let e = vectors_after(sh, tx, spec, tokens, &skips)?.pop().unwrap_or_default();
+        let e = vectors_after(sh, tx, spec, tokens, Vec::new(), &skips)?.pop().unwrap_or_default();
         return Ok((format!("{{\"embedding\":{}}}", json_floats(&e)), Some(c)));
     }
     let inputs: Vec<Input> = match v.get("input") {
@@ -814,7 +935,7 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
     let each = vector_bytes(dims.unwrap_or_else(|| spec.dims()), false) + 1;
     let model = jstr(&model);
     let c = count_answer(sh, req, tokens.len().saturating_mul(each).saturating_add(model.len()), tokens.len().saturating_mul(spec.dims() * 4))?;
-    let found = if tokens.is_empty() { Vec::new() } else { vectors_after(sh, tx, spec, tokens, &skips)? };
+    let found = if tokens.is_empty() { Vec::new() } else { vectors_after(sh, tx, spec, tokens, Vec::new(), &skips)? };
     let mut out = String::with_capacity(found.len() * each + model.len() + ENVELOPE);
     out.push_str(&format!("{{\"model\":{model},\"embeddings\":["));
     for (i, mut e) in found.into_iter().enumerate() {
@@ -1047,7 +1168,7 @@ pub(super) mod tests {
         assert_eq!(floats(at(&json::parse(&b).unwrap(), &["data", "0", "data"])), want(&[3, 5, 7]));
         for (body, words) in [
             (r#"{"input":"w3","task":"token_embed"}"#, "one vector an input"),
-            (r#"{"messages":[{"role":"user","content":"w3"}]}"#, "the pooling of a chat is not served"),
+            (r#"{"messages":[{"role":"user","content":"w3"}]}"#, "has no chat template"),
             (r#"{}"#, "'input' is required"),
         ] {
             let (st, b) = call(addr, "/pooling", body);
@@ -1216,7 +1337,7 @@ pub(super) mod tests {
             (r#"{"texts":["w1"],"max_tokens":0}"#, 400, "max_tokens must be a positive integer"),
             (r#"{"texts":[]}"#, 400, "Exactly one of texts, images, or inputs"),
             (r#"{"texts":["w1"],"inputs":[{"content":[{"type":"text","text":"w1"}]}]}"#, 400, "Exactly one of texts, images, or inputs"),
-            (r#"{"images":["data:image/png;base64,AA=="]}"#, 400, "read text alone"),
+            (r#"{"images":["data:image/png;base64,AA=="]}"#, 400, "reads text alone"),
             (r#"{"texts":[1]}"#, 400, "texts[0] must be a string"),
             (r#"{"texts":["w1"],"embedding_types":["int8"]}"#, 400, "is none of"),
             (r#"{"texts":["w1"],"embedding_types":["binary"]}"#, 400, "multiple of 8 for binary embedding types, but got 4"),
@@ -1255,7 +1376,7 @@ pub(super) mod tests {
         assert_eq!(vector(r#"{"inputs":[{"content":[{"type":"text","text":"w3"}]}]}"#), expected(Pooling::Mean, &toks(" w3"), false, true));
         let many: Vec<String> = (0..=MOST_PARTS).map(|_| r#"{"type":"text","text":"w1"}"#.to_string()).collect();
         for (body, code, said) in [
-            (r#"{"inputs":[{"content":[{"type":"image_url","image_url":{"url":"x"}}]}]}"#.to_string(), 400, "read text alone".to_string()),
+            (r#"{"inputs":[{"content":[{"type":"image_url","image_url":{"url":"x"}}]}]}"#.to_string(), 400, "reads text alone".to_string()),
             (r#"{"inputs":[{"content":[]}]}"#.to_string(), 400, "non-empty list of parts".to_string()),
             (format!(r#"{{"inputs":[{{"content":[{}]}}]}}"#, many.join(",")), 400, format!("where the server takes {MOST_PARTS} an input")),
             (r#"{"texts":["w1","w2","w3"]}"#.to_string(), 413, "3 inputs in one request, where the server takes 2".to_string()),
@@ -1264,6 +1385,63 @@ pub(super) mod tests {
             let m = at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().unwrap_or("").to_string();
             assert!(st == code && m.contains(&said), "{body}: {st} {b}");
         }
+    }
+
+    /// vLLM's chat form of `/v1/embeddings` and `/pooling`: one conversation, its messages through the model's chat template (a message's content a string or
+    /// a list of parts), one vector; the same vector as `/v2/embed`'s input of those parts and that prompt. Refused in words: an `input` or an `input_type`
+    /// beside it, no message, a message with no role, an image where the model reads none.
+    #[test]
+    fn an_embeddings_request_of_messages_is_one_input() {
+        let template = "{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %} {{ p.text }}{% endfor %}{% endif %}{% endfor %}";
+        let addr = serve_embedding_chat(Pooling::Mean, true, false, None, 32, crate::runtime::context::Context::new(), Fake::new(64, 32), Some(template));
+        let want = expected(Pooling::Mean, &toks(" w7 w3 w5"), false, true);
+        let body = r#"{"messages":[{"role":"system","content":" w7"},{"role":"user","content":[{"type":"text","text":"w3"},{"type":"text","text":"w5"}]}]}"#;
+        let (st, b) = call(addr, "/v1/embeddings", body);
+        assert_eq!(st, 200, "{b}");
+        let v = json::parse(&b).unwrap();
+        assert_eq!((at(&v, &["data"]).as_array().unwrap().len(), f64_of(at(&v, &["usage", "prompt_tokens"]))), (1, 3.0));
+        assert_eq!(floats(at(&v, &["data", "0", "embedding"])), want);
+        let (st, b) = call(addr, "/pooling", body);
+        assert_eq!(st, 200, "{b}");
+        assert_eq!(floats(at(&json::parse(&b).unwrap(), &["data", "0", "data"])), want);
+        for (body, said) in [
+            (r#"{"messages":[{"role":"user","content":"w3"}],"input":"w3"}"#, "no 'input' beside it"),
+            (r#"{"messages":[{"role":"user","content":"w3"}],"input_type":"query"}"#, "is its system message"),
+            (r#"{"messages":[]}"#, "a list of 1 to"),
+            (r#"{"messages":[{"content":"w3"}]}"#, "messages[0]: \"role\" must be a string"),
+            (r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}"#, "reads text alone"),
+        ] {
+            let (st, b) = call(addr, "/v1/embeddings", body);
+            let m = at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().unwrap_or("").to_string();
+            assert!(st == 400 && m.contains(said), "{body}: {st} {b}");
+        }
+    }
+
+    /// An input's parts as a chat template reads them: an image's part in its place, its URL (`{"url": ...}`, or a string) taken in order; an image part
+    /// with no URL refused, and any image where the model reads none.
+    #[test]
+    fn an_inputs_parts_give_their_images_in_order() {
+        let x = json::parse(r#"{"content":[{"type":"image_url","image_url":{"url":"a"}},{"type":"text","text":"w3"},{"type":"image_url","image_url":"b"}]}"#)
+            .unwrap();
+        let mut urls = Vec::new();
+        let v = content_of(&x, "inputs[0]", true, &mut urls).unwrap();
+        assert_eq!(json::to_compact(&v), r#"[{"type":"image"},{"type":"text","text":"w3"},{"type":"image"}]"#);
+        assert_eq!(urls, ["a", "b"]);
+        assert!(content_of(&x, "inputs[0]", false, &mut Vec::new()).unwrap_err().contains("inputs[0].content[0]: an image"));
+        let x = json::parse(r#"{"content":[{"type":"image_url","image_url":{}}]}"#).unwrap();
+        assert!(content_of(&x, "inputs[0]", true, &mut Vec::new()).unwrap_err().contains("needs \"image_url\""));
+    }
+
+    /// A text is cut and an image is not: a cut that leaves every image's tokens and the marks beside them is taken, any other refused.
+    #[test]
+    fn a_cut_leaves_every_image_whole() {
+        // (two rows of an image of lines, 10 a token, 12 and 13 their marks, between texts)
+        let t = [5, 10, 10, 12, 10, 10, 13, 6, 7];
+        let cut = |keep, start| cut_keeps_images(&t, 10, keep, start);
+        assert_eq!([9, 8, 7, 6, 5].map(|k| cut(k, false)), [true, true, true, false, false]);
+        assert_eq!([9, 8, 7].map(|k| cut(k, true)), [true, false, false]);
+        assert!(cut_keeps_images(&[5, 6, 7], 10, 1, false) && cut_keeps_images(&[5, 6, 7], 10, 1, true));
+        assert!(cut_keeps_images(&[5, 5, 11, 10, 10], 10, 3, true) && !cut_keeps_images(&[5, 5, 11, 10, 10], 10, 2, true));
     }
 
     /// A rendered template's tokens take the tokenizer's special tokens where the template wrote none of its own: EmbeddingGemma 2's (`<bos>` 2 and

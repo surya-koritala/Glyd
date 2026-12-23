@@ -3177,8 +3177,11 @@ impl Dyn {
     /// The images of the model in `dir`, where its description has a vision tower (src/dynamic/images.rs): its tower opened on the stage that stages the image
     /// rows (the first, or the model on this GPU whole; a stage after it turns its rows by the same positions), the images' bounds and token set for the
     /// requests' threads (`vision::PREP`), the step graph captured again to read the rows' positions. A tower this engine cannot run leaves the model served
-    /// for text, the reason said.
+    /// for text, the reason said. A reranker's tower is left closed: its pairs are texts here (src/server/rerank.rs).
     fn see_with(&mut self, dir: &Path, m: &ModelConfig) -> Result<()> {
+        if crate::runtime::context::Context::current().embedding.get().is_some_and(|s| s.rank.is_some()) {
+            return Ok(());
+        }
         match images::Images::open(dir, m, &self.big.d, self.chunk.max(VERIFY_ROWS), &self.dev, self.stage.first) {
             // (exact replies: a prompt's image and clip rows are not held to the bit beside other requests', so the towers are left off and the model is
             // served for text, exactly; a request with an image or a clip is refused 400 in words, `rows::media_off_note`)

@@ -126,9 +126,9 @@ pub const GRANITE_SPEECH: Convention =
 
 /// Mistral 3's (its wrapper `mistral3`) as its retrieval releases have it (Nemotron 3.5 Rerank's and Embed's, whose text model reads both ways): Hugging
 /// Face's, the text model under `model.language_model.` (under `language_model.` where the wrapper's base model is saved alone, `Mistral3Model`: Nemotron
-/// 3.5 Embed's), its head the embedding; the Pixtral vision tower and its projector into the text model's width, under either, which a text input does not
-/// run, and the score head the release's own class keeps beside them (`language_model.score.`), which the engine does not run: the reranker's scores are its
-/// sentence-transformers Dense module's (src/embed.rs), the same matrix.
+/// 3.5 Embed's), its head the embedding; the Pixtral vision tower and its projector into the text model's width, under either, read as a tower where the
+/// config describes one (`describe::pixtral_tower`), and the score head the release's own class keeps beside them (`language_model.score.`), which the
+/// engine does not run: the reranker's scores are its sentence-transformers Dense module's (src/embed.rs), the same matrix.
 pub const MISTRAL3_RETRIEVAL: Convention = Convention {
     name: "Mistral 3 (retrieval)",
     unread: &["model.vision_tower.", "model.multi_modal_projector.", "vision_tower.", "multi_modal_projector.", "language_model.score."],
@@ -1575,6 +1575,29 @@ pub mod part {
         ("down", "feed_forward.w2.weight"),
     ];
     pub const PIXTRAL_NATIVE_AT: &str = "vision_encoder";
+    /// The same tower and projector by transformers' names (`Mistral3Model`'s: under `vision_tower` and `multi_modal_projector`, `model.` before them in
+    /// a class with a head): the tower's own two tensors are `PIXTRAL_NATIVE`'s.
+    pub const PIXTRAL_LAYER: Roles = &[
+        ("norm_in", "attention_norm.weight"),
+        ("q", "attention.q_proj.weight"),
+        ("k", "attention.k_proj.weight"),
+        ("v", "attention.v_proj.weight"),
+        ("o", "attention.o_proj.weight"),
+        ("norm_ffn", "ffn_norm.weight"),
+        ("gate", "feed_forward.gate_proj.weight"),
+        ("up", "feed_forward.up_proj.weight"),
+        ("down", "feed_forward.down_proj.weight"),
+    ];
+    pub const PIXTRAL_AT: &str = "vision_tower";
+    pub const MISTRAL3_PROJECTOR: Roles = &[
+        ("proj_norm", "norm.weight"),
+        ("proj_merge", "patch_merger.merging_layer.weight"),
+        ("proj_up", "linear_1.weight"),
+        ("proj_up_bias", "linear_1.bias"),
+        ("proj_down", "linear_2.weight"),
+        ("proj_down_bias", "linear_2.bias"),
+    ];
+    pub const MISTRAL3_PROJECTOR_AT: &str = "multi_modal_projector";
     pub const MISTRAL_PROJECTOR: Roles = &[
         ("proj_norm", "pre_mm_projector_norm.weight"),
         ("proj_merge", "patch_merger.merging_layer.weight"),

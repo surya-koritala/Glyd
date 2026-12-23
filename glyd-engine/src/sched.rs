@@ -715,6 +715,14 @@ pub trait ModelStep {
     fn hidden(&mut self, _tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
         self.embeds(both_ways).and_then(|_| Err(Error("this engine gives no hidden states".into())))
     }
+    /// `hidden` of an input with images in it, in the order of their places (each one's place in `tokens` as long as its rows: `vision::expand_media`):
+    /// their rows are the vision tower's, read as a prompt's are. Refused by a step that reads none.
+    fn hidden_seen(&mut self, tokens: &[u32], images: &[Arc<crate::vision::Image>], both_ways: bool) -> Result<Vec<f32>> {
+        match images.is_empty() {
+            true => self.hidden(tokens, both_ways),
+            false => Err(Error("this engine reads no images in an embedding input".into())),
+        }
+    }
     /// The most tokens an input read both ways may have (`hidden`): by default one pass's (`chunk`); a step that runs such an input whole however long
     /// (the CPU backend's reference) says its context.
     fn both_most(&self) -> usize {
@@ -1159,6 +1167,9 @@ impl ModelStep for &mut dyn ModelStep {
     fn hidden(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
         (**self).hidden(tokens, both_ways)
     }
+    fn hidden_seen(&mut self, tokens: &[u32], images: &[Arc<crate::vision::Image>], both_ways: bool) -> Result<Vec<f32>> {
+        (**self).hidden_seen(tokens, images, both_ways)
+    }
     fn both_most(&self) -> usize {
         (**self).both_most()
     }
@@ -1179,8 +1190,10 @@ impl ModelStep for &mut dyn ModelStep {
 /// An embedding request's inputs for the engine's thread (`Sched::embed`): each input's tokens, whether the model reads both ways, and where the hidden
 /// states of each go (f32 [tokens, width] an input, in order), or the error that stopped them. With `pool`, what goes is what it makes of each input's
 /// rows as soon as their pass gives them (#1443): a request of many inputs then holds a vector for each while the others run, not every token's row.
+/// `images`: each input's, in the order of their places in it (none where no input has any); an input with images runs alone (`ModelStep::hidden_seen`).
 pub struct Embed {
     pub inputs: Vec<Vec<u32>>,
+    pub images: Vec<Vec<Arc<crate::vision::Image>>>,
     pub both_ways: bool,
     pub out: Sender<Result<Vec<Vec<f32>>>>,
     pub pool: Option<Pool>,
@@ -1188,6 +1201,13 @@ pub struct Embed {
 
 /// An input's rows made into what is kept of them (`Embed::pool`): its number in the request, its rows. An error ends the request.
 pub type Pool = Box<dyn Fn(usize, Vec<f32>) -> Result<Vec<f32>> + Send>;
+
+impl Embed {
+    /// The images of input `i`.
+    fn seen(&self, i: usize) -> &[Arc<crate::vision::Image>] {
+        self.images.get(i).map_or(&[], |x| x.as_slice())
+    }
+}
 
 /// An embedding request in the scheduler's queue (`Sched::embed`): when it came, its inputs' rows as their passes give them, and its next input to run.
 struct Queued {
@@ -2436,19 +2456,22 @@ impl<B: ModelStep> Sched<B> {
                 break;
             }
             for i in q.next..q.e.inputs.len() {
-                let len = q.e.inputs[i].len();
-                if !take.is_empty() && (take.len() >= most || tokens + len > rows) {
+                let (len, sees) = (q.e.inputs[i].len(), !q.e.seen(i).is_empty());
+                if !take.is_empty() && (take.len() >= most || tokens + len > rows || sees) {
                     break 'fill;
                 }
                 take.push((k, i));
                 tokens += len;
-                if len > rows {
+                if len > rows || sees {
                     break 'fill;
                 }
             }
         }
         let inputs: Vec<Vec<u32>> = take.iter().map(|&(k, i)| self.embeds[k].e.inputs[i].clone()).collect();
-        let r = if inputs.len() == 1 { self.be.hidden(&inputs[0], both).map(|v| vec![v]) } else { self.be.hidden_batch(&inputs, both) };
+        let r = match (&inputs[..], take[0]) {
+            ([one], (k, i)) => self.be.hidden_seen(one, self.embeds[k].e.seen(i), both).map(|v| vec![v]),
+            _ => self.be.hidden_batch(&inputs, both),
+        };
         // (each input's rows, or the error of its own pass: where a pass of several fails, each of its inputs is run once more alone, so that the error goes
         // to the request whose input fails alone and to no other; an input is tried in one pass of several and one of its own at most, so a failing input
         // costs the others one pass of their own each, and an engine that fails every pass ends them all with its error)
@@ -5661,6 +5684,10 @@ pub(crate) mod tests {
             }
             Ok(hidden_of(tokens, both_ways))
         }
+        /// An input with images: `hidden`'s rows, the images' count added to each value, so that an answer says they came with it.
+        fn hidden_seen(&mut self, tokens: &[u32], images: &[Arc<crate::vision::Image>], both_ways: bool) -> Result<Vec<f32>> {
+            Ok(self.hidden(tokens, both_ways)?.into_iter().map(|x| x + images.len() as f32).collect())
+        }
         /// Several inputs in one pass that takes `decode_delay`, each its rows alone (`hidden_of`).
         fn hidden_batch(&mut self, inputs: &[Vec<u32>], both_ways: bool) -> Result<Vec<Vec<f32>>> {
             let n: usize = inputs.iter().map(Vec::len).sum();
@@ -6647,7 +6674,7 @@ pub(crate) mod tests {
         s.set_context(rt);
         let ask = |s: &mut Sched<Fake>, inputs: Vec<Vec<u32>>| {
             let (out, back) = std::sync::mpsc::channel();
-            s.embed(Embed { inputs, both_ways: true, out, pool: None });
+            s.embed(Embed { inputs, images: Vec::new(), both_ways: true, out, pool: None });
             back
         };
         let input = |k: u32, n: usize| (0..n as u32).map(|i| (k * 7 + i) % 50 + 1).collect::<Vec<u32>>();
@@ -6656,6 +6683,16 @@ pub(crate) mod tests {
         assert_eq!(s.embed_due(), Some(std::time::Duration::ZERO));
         assert!(s.embed_round() && s.embed_round() && !s.embed_round());
         assert_eq!(s.be.embed_passes, vec![4, 2]);
+        // (an input with images runs in a pass of its own, its images with it; the inputs before and after it share theirs)
+        let picture = Arc::new(crate::vision::Image::made_up(1, 4, 4));
+        let (out, back) = std::sync::mpsc::channel();
+        let five = [&reqs[1][..], &reqs[0][..]].concat();
+        s.be.embed_passes.clear();
+        s.embed(Embed { inputs: five.clone(), images: vec![vec![], vec![], vec![picture.clone(), picture], vec![], vec![]], both_ways: true, out, pool: None });
+        while s.embed_round() {}
+        assert_eq!(s.be.embed_passes, vec![2, 1, 2]);
+        let seen = |i: usize| hidden_of(&five[i], true).into_iter().map(|x| if i == 2 { x + 2.0 } else { x }).collect::<Vec<_>>();
+        assert_eq!(back.try_recv().unwrap().unwrap(), (0..5).map(seen).collect::<Vec<_>>());
         for (r, b) in reqs.iter().zip(&backs) {
             let rows = b.try_recv().unwrap().unwrap();
             assert_eq!(rows, r.iter().map(|t| hidden_of(t, true)).collect::<Vec<_>>());
@@ -6674,7 +6711,7 @@ pub(crate) mod tests {
                     Ok(vec![i as f32, rows.len() as f32])
                 }
             });
-            s.embed(Embed { inputs, both_ways: true, out, pool: Some(pool) });
+            s.embed(Embed { inputs, images: Vec::new(), both_ways: true, out, pool: Some(pool) });
             back
         };
         let (good, bad, plain) = (pooled(&mut s, reqs[1].clone(), None), pooled(&mut s, reqs[0].clone(), Some(1)), ask(&mut s, reqs[2].clone()));
@@ -6725,7 +6762,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|t| {
                     let (out, back) = std::sync::mpsc::channel();
-                    s.embed(Embed { inputs: vec![t.clone()], both_ways: true, out, pool: None });
+                    s.embed(Embed { inputs: vec![t.clone()], images: Vec::new(), both_ways: true, out, pool: None });
                     back
                 })
                 .collect();
@@ -6758,7 +6795,7 @@ pub(crate) mod tests {
         let mut waiting = std::collections::VecDeque::new();
         for k in 0..60u32 {
             let (out, back) = std::sync::mpsc::channel();
-            s.embed(Embed { inputs: vec![vec![k % 40 + 1, 5], vec![7, k % 30 + 2], vec![9]], both_ways: false, out, pool: None });
+            s.embed(Embed { inputs: vec![vec![k % 40 + 1, 5], vec![7, k % 30 + 2], vec![9]], images: Vec::new(), both_ways: false, out, pool: None });
             waiting.push_back(back);
             s.embed_round();
             s.tick().unwrap();
