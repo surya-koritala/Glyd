@@ -1519,6 +1519,13 @@ mod tests {
             let e = on_half(&format!("{{% set ns = namespace(x=0) %}}{{%- set ns.x = {value} -%}}{print}")).unwrap_err();
             assert!(e.contains("holds a namespace"), "{value}: {e}");
         }
+        // (the input a nightly fuzz run ended on, #664)
+        let e = on_half(concat!(
+            "{% set ns = namespace(n=0) %}s\u{18}\0\0\0% for m in messag %}{% set ns.n = ns %}{{ ns.n }}{{ range(2) | list }},",
+            "{{ 'a bDDDDDDDDDDDDDDDD\0\0\0\0\0\0 \0DD\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\u{1}\0\0\0\t\tI\tFndfor %}@@@\0\0\0\0\0\0e_th '.split(mac) | j}}}-"
+        ))
+        .unwrap_err();
+        assert!(e.contains("holds a namespace"), "{e}");
         let e = on_half("{% set ns = namespace(x=0) %}{% for i in range(100000) %}{% set ns.x = [ns.x] %}{% endfor %}{{ ns }}").unwrap_err();
         assert!(e.contains("deep"), "{e}");
         let e = on_half("{% macro f(x) %}{{ f(x) | trim }}{% endmacro %}{{ f(1) }}").unwrap_err();
