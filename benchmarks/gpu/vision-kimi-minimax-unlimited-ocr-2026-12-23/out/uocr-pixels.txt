@@ -1,0 +1,16 @@
+shapes: RGB (500, 375), 0 crops (1, 1), 273 tokens: 3145728 of 3145728 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+one: RGB (500, 500), 0 crops (1, 1), 273 tokens: 3145728 of 3145728 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+tall: RGB (300, 900), 3 crops (1, 3), 603 tokens: 6832128 of 6832128 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+photo: RGB (1024, 683), 6 crops (3, 2), 893 tokens: 10518528 of 10518528 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+shapes-photo: RGB (1500, 1125), 12 crops (4, 3), 1503 tokens: 17891328 of 17891328 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+docling_technical_report_p1: RGB (1224, 1584), 12 crops (3, 4), 1513 tokens: 17891328 of 17891328 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+dense2: RGB (1700, 2200), 12 crops (3, 4), 1513 tokens: 17891328 of 17891328 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+letter: RGB (1700, 2200), 12 crops (3, 4), 1513 tokens: 17891328 of 17891328 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+shapes: RGB (500, 375), 0 crops (1, 1), 273 tokens: 3145728 of 3145728 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+one: RGB (500, 500), 0 crops (1, 1), 273 tokens: 3145728 of 3145728 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+tall: RGB (300, 900), 3 crops (1, 3), 603 tokens: 6832128 of 6832128 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+photo: RGB (1024, 683), 6 crops (3, 2), 893 tokens: 10518528 of 10518528 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+shapes-photo: RGB (1500, 1125), 12 crops (4, 3), 1503 tokens: 17891328 of 17891328 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+docling_technical_report_p1: RGB (1224, 1584), 12 crops (3, 4), 1513 tokens: 17891328 of 17891328 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+dense2: RGB (1700, 2200), 12 crops (3, 4), 1513 tokens: 17891328 of 17891328 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+letter: RGB (1700, 2200), 12 crops (3, 4), 1513 tokens: 17891328 of 17891328 values the processor's rounded to bf16; largest difference from its f32 values 0.001930

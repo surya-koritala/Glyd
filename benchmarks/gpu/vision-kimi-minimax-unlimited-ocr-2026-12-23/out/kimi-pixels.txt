@@ -1,0 +1,6 @@
+shapes: RGB (500, 375), grid [1, 28, 36], 252 tokens: 592704 of 592704 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+tall: RGB (300, 900), grid [1, 66, 22], 363 tokens: 853776 of 853776 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+photo: RGB (1024, 683), grid [1, 50, 74], 925 tokens: 2175600 of 2175600 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+shapes-photo: RGB (1500, 1125), grid [1, 82, 108], 2214 tokens: 5207328 of 5207328 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+one: RGB (500, 500), grid [1, 36, 36], 324 tokens: 762048 of 762048 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+clear: RGBA (431, 287), grid [1, 22, 32], 176 tokens: 413952 of 413952 values the processor's rounded to bf16; largest difference from its f32 values 0.001808

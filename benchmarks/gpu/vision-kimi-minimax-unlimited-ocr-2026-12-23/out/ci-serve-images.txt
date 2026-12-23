@@ -1,0 +1,113 @@
+== kimi-vl
+img/wide.png: 18 x 24 patches, 108 tokens; each stage on the engine's own input within its bound, the nearest 0.37 of it (the projector 3.676e-3 (bound 1e-2)); the whole tower 7.353e-3 from the reference (8240 of 27648 values the same bits) and 6.685e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 6.816e-3; the tower 1 ms, the reference 59 ms
+img/tall.png: 30 x 12 patches, 90 tokens; each stage on the engine's own input within its bound, the nearest 0.45 of it (the projector 4.484e-3 (bound 1e-2)); the whole tower 9.009e-3 from the reference (6887 of 23040 values the same bits) and 9.629e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.671e-3; the tower 1 ms, the reference 51 ms
+PASS towercheck
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS a_page_is_marked_once
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS a_pages_route_is_the_requests_where_it_says_one
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   kimi-vl with --exact-replies: text served exactly, images and clips refused in words
+== minimax-vl
+img/wide.png: 16 x 22 patches, 88 tokens; each stage on the engine's own input within its bound, the nearest 0.56 of it (the projector 5.556e-3 (bound 1e-2)); the whole tower 7.682e-3 from the reference (5695 of 22528 values the same bits) and 7.662e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.634e-3; the tower 41 ms, the reference 2493 ms
+img/tall.png: 30 x 10 patches, 75 tokens; each stage on the engine's own input within its bound, the nearest 0.45 of it (layer 0 (attention over the image turned by three axes; the reference's own noise 5.1e-3) 9.050e-3 (bound 2e-2)); the whole tower 8.876e-3 from the reference (4636 of 19200 values the same bits) and 8.482e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.188e-3; the tower 35 ms, the reference 2076 ms
+PASS towercheck
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS a_page_is_marked_once
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS a_pages_route_is_the_requests_where_it_says_one
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   minimax-vl with --exact-replies: text served exactly, images and clips refused in words
+== unlimited-vl
+img/wide.png: 4096 x 1 patches, 273 tokens; each stage on the engine's own input within its bound, the nearest 0.47 of it (layer 1 (plain; the reference's own noise 5.7e-3) 9.346e-3 (bound 2e-2)); the whole tower 8.333e-3 from the reference (37886 of 139776 values the same bits) and 8.334e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.360e-3; the tower 32 ms, the reference 1368 ms
+img/tall.png: 4096 x 1 patches, 273 tokens; each stage on the engine's own input within its bound, the nearest 0.47 of it (layer 1 (plain; the reference's own noise 5.3e-3) 9.390e-3 (bound 2e-2)); the whole tower 8.464e-3 from the reference (38485 of 139776 values the same bits) and 9.437e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.327e-3; the tower 29 ms, the reference 1410 ms
+PASS towercheck
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS a_page_is_marked_once
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS a_pages_route_is_the_requests_where_it_says_one
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   unlimited-vl with --exact-replies: text served exactly, images and clips refused in words
+== unlimited2-vl
+img/wide.png: 4096 x 1 patches, 273 tokens; each stage on the engine's own input within its bound, the nearest 0.48 of it (layer 1 (plain; the reference's own noise 5.7e-3) 9.524e-3 (bound 2e-2)); the whole tower 8.841e-3 from the reference (36640 of 139776 values the same bits) and 8.211e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 7.990e-3; the tower 32 ms, the reference 1381 ms
+img/tall.png: 4096 x 1 patches, 273 tokens; each stage on the engine's own input within its bound, the nearest 0.36 of it (the first tower's neck (the reference's own noise 4.8e-3) 7.299e-3 (bound 2e-2)); the whole tower 8.883e-3 from the reference (37386 of 139776 values the same bits) and 8.211e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 7.946e-3; the tower 33 ms, the reference 1418 ms
+PASS towercheck
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS a_page_is_marked_once
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS a_pages_route_is_the_requests_where_it_says_one
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   unlimited2-vl with --exact-replies: text served exactly, images and clips refused in words
+== granite (text alone)
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   images through towercheck and serve on the small models
