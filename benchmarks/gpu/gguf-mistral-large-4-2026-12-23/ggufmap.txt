@@ -1,0 +1,74 @@
+ggml-org/Mistral-Large-4-1T-A52B-GGUF@7d4f13b8/BF16/Mistral-Large-4-1T-A52B-BF16-00001-of-00043.gguf: GGUF architecture mistral-large4, 1602 tensors; release mistralai/Mistral-Large-4-1T-A52B at 6c0166e1
+tensors: 1244 aligned (294 by the shared names), 1244 the release's bit for bit, 0 near (a quantized type's rounding, or another copy of the weights), 0 not compared, 0 matching nothing; 357 aligned to nothing; 0 of the release joined from parts
+
+The row's exceptions (gguf_arch::ROWS):
+    Row {
+        archs: &["mistral-large4"],
+        when: None,
+        family: "...",
+        architecture: "MistralLarge4ForConditionalGeneration",
+        model_type: "mistral_large4",
+        keys: &[&[
+            ("multimodal_projector_bias", Get::Lit("false")), // the release's key; the description is still not the release's with all of them
+            ("projector_hidden_act", Get::Lit("\"gelu\"")), // the release's key; the description is still not the release's with all of them
+            ("spatial_merge_size", Get::Lit("2")), // the release's key; the description is still not the release's with all of them
+            ("text_config.attention_bias", Get::Lit("false")), // the release's key; the description is still not the release's with all of them
+            ("text_config.final_logit_softcapping", Get::F("final_logit_softcapping")), // the release's key; the description is still not the release's with all of them
+            ("text_config.head_dim", Get::U("attention.head_count")), // the release's key; the description is still not the release's with all of them
+            ("text_config.hidden_act", Get::Lit("\"silu\"")), // the release's key; the description is still not the release's with all of them
+            ("text_config.index_head_dim", Get::U("attention.indexer.key_length")), // the release's key; the description is still not the release's with all of them
+            ("text_config.index_n_heads", Get::U("attention.indexer.head_count")), // the release's key; the description is still not the release's with all of them
+            ("text_config.index_topk", Get::U("attention.indexer.top_k")), // the release's key; the description is still not the release's with all of them
+            ("text_config.indexer_types", Get::Kinds("attention.indexer.types", "full", "shared")), // the release's key; the description is still not the release's with all of them
+            ("text_config.kv_source_layers", Get::Lit("[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,35,40,41,42,35,44,45,46,35,48,49,50,35,52,53,54,35,56,57,58,35,60,61,62,35,64,65,66,35,68,69,70,35]")), // the release's key; the description is still not the release's with all of them
+            ("text_config.layer_types", Get::Lit("[\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention\",\"indexed_attention
+            ("text_config.mlp_layer_types", Get::Kinds("attention.kv_source_map", "sparse", "dense")), // the release's key; the description is still not the release's with all of them
+            ("text_config.n_routed_experts", Get::U("expert_count")), // the release's key; the description is still not the release's with all of them
+            ("text_config.no_rope_layer_interval", Get::U("expert_used_count")), // the release's key; the description is still not the release's with all of them
+            ("text_config.no_rope_layers", Get::Lit("[1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0,1,1,1,0]")), // the release's key; the description is still not the release's with all of them
+            ("text_config.num_key_value_heads", Get::U("attention.head_count")), // the release's key; the description is still not the release's with all of them
+            ("text_config.qk_head_dim", Get::U("expert_count")), // the release's key; the description is still not the release's with all of them
+            ("text_config.qk_nope_head_dim", Get::U("attention.head_count")), // the release's key; the description is still not the release's with all of them
+            ("text_config.qk_rope_head_dim", Get::U("rope.dimension_count")), // the release's key; the description is still not the release's with all of them
+            ("text_config.rope_parameters.attention_factor", Get::F("rope.scaling.yarn_beta_slow")), // the release's key; the description is still not the release's with all of them
+            ("text_config.rope_parameters.beta_fast", Get::F("rope.scaling.yarn_beta_fast")), // the release's key; the description is still not the release's with all of them
+            ("text_config.rope_parameters.beta_slow", Get::F("rope.scaling.yarn_beta_slow")), // the release's key; the description is still not the release's with all of them
+            ("text_config.rope_parameters.factor", Get::F("rope.scaling.factor")), // the release's key; the description is still not the release's with all of them
+            ("text_config.rope_parameters.original_max_position_embeddings", Get::U("rope.scaling.original_context_length")), // the release's key; the description is still not the release's with all of them
+            ("text_config.rope_parameters.rope_theta", Get::F("rope.freq_base")), // the release's key; the description is still not the release's with all of them
+            ("text_config.rope_parameters.rope_type", Get::S("rope.scaling.type")), // the release's key; the description is still not the release's with all of them
+            ("text_config.v_head_dim", Get::U("expert_count")), // the release's key; the description is still not the release's with all of them
+            ("transformers_weights", Get::Lit("\"consolidated.safetensors.index.json\"")), // the release's key; the description is still not the release's with all of them
+            ("vision_feature_layer", Get::Lit("-1")), // the release's key; the description is still not the release's with all of them
+        ]],
+        splits: &[],
+        tensors: &[&[
+            ("blk.{L}.indexer.attn_q_b.weight", "layers.{L}.attention.indexer.wq_b.weight", &[]), // 44 tensors, three layers' compared: equal (shape)
+            ("blk.{L}.ffn_gate_shexp.weight", "layers.{L}.shared_experts.w1.weight", &[]), // 71 tensors, three layers' compared: equal (shape and values)
+            ("blk.{L}.ffn_down_shexp.weight", "layers.{L}.shared_experts.w2.weight", &[]), // 71 tensors, three layers' compared: equal (shape and values)
+            ("blk.{L}.ffn_up_shexp.weight", "layers.{L}.shared_experts.w3.weight", &[]), // 71 tensors, three layers' compared: equal (shape and values)
+            ("blk.{L}.indexer.k_norm.bias", "layers.{L}.attention.indexer.k_norm.bias", &[]), // 44 tensors, three layers' compared: equal (shape and values)
+            ("blk.{L}.indexer.k_norm.weight", "layers.{L}.attention.indexer.k_norm.weight", &[]), // 44 tensors, three layers' compared: equal (shape)
+            ("blk.{L}.indexer.q_norm.bias", "layers.{L}.attention.indexer.q_input_norm.bias", &[]), // 44 tensors, three layers' compared: equal (shape and values)
+            ("blk.{L}.indexer.q_norm.weight", "layers.{L}.attention.indexer.q_input_norm.weight", &[]), // 44 tensors, three layers' compared: equal (shape)
+            ("blk.{L}.indexer.ssmax.bias", "layers.{L}.attention.indexer.ssmax_scaling.b", &[]), // 44 tensors, three layers' compared: equal (shape and values)
+            ("blk.{L}.indexer.ssmax.weight", "layers.{L}.attention.indexer.ssmax_scaling.s", &[]), // 44 tensors, three layers' compared: equal (shape)
+            ("blk.{L}.indexer.proj.weight", "layers.{L}.attention.indexer.weights_proj.weight", &[]), // 44 tensors, three layers' compared: equal (shape)
+            ("blk.{L}.indexer.attn_k.weight", "layers.{L}.attention.indexer.wk.weight", &[]), // 44 tensors, three layers' compared: equal (shape and values); equal (shape)
+            ("blk.{L}.attn_kv_a_norm.weight", "layers.{L}.attention.kv_a_norm.weight", &[]), // 63 tensors, three layers' compared: equal (shape)
+            ("blk.{L}.attn_ssmax.bias", "layers.{L}.attention.ssmax_scaling.b", &[]), // 72 tensors, three layers' compared: equal (shape and values)
+            ("blk.{L}.attn_ssmax.weight", "layers.{L}.attention.ssmax_scaling.s", &[]), // 72 tensors, three layers' compared: equal (shape)
+            ("blk.{L}.attn_kv_a_mqa.weight", "layers.{L}.attention.wkv_a_with_mqa.weight", &[]), // 63 tensors, three layers' compared: equal (shape)
+            ("blk.{L}.ffn_gate_inp.weight", "layers.{L}.gate.weight", &[]), // 71 tensors, three layers' compared: equal (shape)
+            ("rope_freqs.weight", "", &[]), // made by the converter (a rotary's table): no tensor of the release
+        ]],
+        refuse: &[],
+        ints: &[],
+    },
+
+Stored tensors no name or shape aligns (357): blk.1.ffn_down_exps.weight, blk.1.ffn_gate_exps.weight, blk.1.ffn_up_exps.weight, blk.10.ffn_down_exps.weight, blk.10.ffn_gate_exps.weight, blk.10.ffn_up_exps.weight, blk.11.ffn_down_exps.weight, blk.11.ffn_gate_exps.weight, blk.11.ffn_up_exps.weight, blk.12.ffn_down_exps.weight, blk.12.ffn_gate_exps.weight, blk.12.ffn_up_exps.weight, blk.13.ffn_down_e
+
+The description's tensors nothing gave (27337): layers.0.attention.wkv_b.weight, layers.1.attention.wkv_b.weight, layers.1.experts.0.w1.weight, layers.1.experts.0.w2.weight, layers.1.experts.0.w3.weight, layers.1.experts.1.w1.weight, layers.1.experts.1.w2.weight, layers.1.experts.1.w3.weight, layers.1.experts.10.w1.weight, layers.1.experts.10.w2.weight, layers.1.experts.10.w3.weight, layers.1.expe
+
+Verdict: these tensors match nothing the tool knows: a row needs what it cannot find (an Op not listed, a tensor joined, split or spread) by hand (33 keys, 10 of them values the file does not hold; 17 tensor exceptions).
+MAP3-DONE rc=0 in 676 s
