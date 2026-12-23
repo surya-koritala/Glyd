@@ -828,6 +828,7 @@ pub const LAYERS: &[&str] = &[
     "cohere2_moe",
     "cohere_compass",
     "kolibri1",
+    "bienenelfe1",
     "apertus1p5",
     "ricursive",
     "beam",
@@ -1022,7 +1023,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "lfm3" => lfm3(tc, prefix, mt, tied_top, &names::LFM),
         "flint" => flint(tc, prefix, mt, tied_top),
         "cohere2_moe" => cohere2_moe(tc, prefix, mt, tied_top),
-        "kolibri1" => kolibri1(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
+        // (Bienenelfe: Kolibri renamed by its maker, the same layers under the new model type and class, as Bienenelfe-Mini is published)
+        "kolibri1" | "bienenelfe1" => kolibri1(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "mimo_v2" => mimo_v2(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "glm_moe_dsa" | "glm5_next_text" | "glm5_next" => {
             // (the tower where the checkpoint holds it, or where no checkpoint is said: a conversion of the text model alone, a GGUF's, reads text)
@@ -5933,7 +5935,7 @@ fn apertus1p5(c: &ModelConfig) -> Result<Described> {
     Ok(o)
 }
 
-/// Kolibri-1 (`kolibri1`, Kolibri1ForCausalLM): EXAONE-4's attention and DeepSeek-V3's block of experts, each part between two norms (GLM-4's sandwich:
+/// Kolibri-1 (`kolibri1`, Kolibri1ForCausalLM) and, under its maker's newer name, Bienenelfe (`bienenelfe1`, Bienenelfe1ForCausalLM): EXAONE-4's attention and DeepSeek-V3's block of experts, each part between two norms (GLM-4's sandwich:
 /// `x + norm_after(part(norm_before(x)))`), every layer a mixture of experts.
 ///  - the attention's queries and keys are normed a head, each norm with a weight, before the rotation; the scores scaled by 1 / sqrt(head_dim);
 ///    `layer_types` says a layer "sliding_attention" (its query sees `sliding_window` positions, its own among them, and turns by the rotary) or

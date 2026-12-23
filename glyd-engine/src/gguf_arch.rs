@@ -913,10 +913,10 @@ pub const ROWS: &[Row] = &[
         floats: &[],
         merged: "",
     },
-    // Bienenelfe (its maker's name since December 2026; the architecture is still `kolibri1`): a norm after each part besides the one before it,
+    // Bienenelfe (its maker's name since December 2026; the converter writes `kolibri1` or, since the rename, `bienenelfe1`, the same form): a norm after each part besides the one before it,
     // sliding layers, its experts (stacked) with a shared expert, sigmoid-routed with a choice bias.
     Row {
-        archs: &["kolibri1"],
+        archs: &["kolibri1", "bienenelfe1"],
         when: None,
         family: "Bienenelfe",
         architecture: "Kolibri1ForCausalLM",
@@ -5015,14 +5015,16 @@ mod tests {
     #[test]
     fn a_kolibri_gguf_is_its_release() {
         round_trip("kolibri1", manifest("kolibri"), &[], &[], false);
+        round_trip("bienenelfe1", manifest("kolibri"), &[], &[], false);
     }
 
-    /// The family's maker renamed it Bienenelfe (#944): the words a user reads name it so, while the architecture, model type and class stay the
-    /// Hub's and llama.cpp's own.
+    /// The family's maker renamed it Bienenelfe (#944): the words a user reads name it so, and the converter's two names of its architecture are one row,
+    /// whose config is written under the first release's model type and class.
     #[test]
     fn the_kolibri1_row_is_said_as_bienenelfe() {
         let r = row("kolibri1").unwrap();
         assert_eq!((family_of(r, "kolibri1"), r.architecture, r.model_type), ("Bienenelfe", "Kolibri1ForCausalLM", "kolibri1"));
+        assert_eq!(row("bienenelfe1").unwrap().archs, r.archs);
     }
 
     #[test]

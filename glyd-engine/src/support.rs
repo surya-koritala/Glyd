@@ -751,7 +751,7 @@ pub static GGUF: [GgufForms; 38] = [
     gguf("Flint", &["flint"], &[]),
     gguf("Cosmos", &[], &[]),
     gguf("Cohere", &["cohere2moe"], &[]),
-    gguf("Bienenelfe", &["kolibri1"], &[]),
+    gguf("Bienenelfe", &["kolibri1", "bienenelfe1"], &[]),
     gguf("Beam", &["beam"], &[]),
     gguf("A.X", &["axk2"], &[]),
     gguf("AliceAI", &["alice_ai"], &["aliceai"]),
@@ -1220,6 +1220,11 @@ mod tests {
         // (the Hub renamed the repository Bienenelfe-1 in December 2026, its config.json, files and header the same: the row is by model type, never by the
         // repository's name, so the old id and the new are the one row, and the Hub's redirect from the old id to the new one reaches the same files)
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Bienenelfe-1", "Bienenelfe-1", l).is_ok()));
+        // (Bienenelfe-Mini, published under the new name's model type and class: the same row)
+        let mini: Value = json::parse(&fixture("headers/Bienenelfe-Mini.json")).unwrap();
+        let text = mini.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "m").unwrap(), Family::Layers);
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Bienenelfe-Mini", "Bienenelfe-Mini", l).is_ok()));
         // (Ripple by its model type, Ricursive's: a family of described layers too)
         let ripple: Value = json::parse(&fixture("headers/Ripple-65B-Preview.json")).unwrap();
         let text = ripple.get("config").and_then(Value::as_str).unwrap();
