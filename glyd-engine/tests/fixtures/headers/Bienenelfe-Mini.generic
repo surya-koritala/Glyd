@@ -1,0 +1,2 @@
+outcome: refused: config key head_dtype is not understood by the generic reading
+why: a head of its own type (head_dtype); the release's matrices are FP8 blocks

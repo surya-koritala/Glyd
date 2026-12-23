@@ -247,6 +247,14 @@
     "plan": "734633de4db01699",
     "family": "Layers"
   },
+  "headers/Bienenelfe-Mini.json": {
+    "blocks": 100,
+    "tensors": 116303,
+    "kinds": "7cedfe788be7892f",
+    "weights": "f4e5f9b82dde35db",
+    "plan": "c39dafcffbdd6954",
+    "family": "Layers"
+  },
   "headers/Cosmos3-Edge-FP8.json": {
     "blocks": 56,
     "tensors": 227,
