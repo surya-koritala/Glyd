@@ -14,6 +14,7 @@ Milestones in execution order. A milestone is not a version: releases are number
 | in progress (Helm chart, TLS, watchdog, batch runner, SBOMs released) | [M6 Stable and operable](https://github.com/surya-koritala/Glyd/milestone/7) | [#125](https://github.com/surya-koritala/Glyd/issues/125) | 36 (3) | Stable CLI/API/packs, Helm/LWS, `llm-d`/GAIE/Dynamo/SMG, deterministic mode, SBOM, published vLLM/SGLang comparison |
 | after 1.0 | [Later: datacenter scale](https://github.com/surya-koritala/Glyd/milestone/8) | [#210](https://github.com/surya-koritala/Glyd/issues/210) | 21 (21) | P/D disaggregation, NIXL RDMA, wide EP/NVL72, custom compressed `tcgen05`, RL weight updates, Vulkan, MCP |
 | not set | [Optimization: performance across families](https://github.com/surya-koritala/Glyd/milestone/10) | none | 52 (52) | Speed and memory tuning once the families run: kernels, CUDA graphs, kernel libraries, measured rates, published benchmarks |
+| after the speed work | [Open-source ecosystem](https://github.com/surya-koritala/Glyd/milestone/12) | [#1678](https://github.com/surya-koritala/Glyd/issues/1678) | 10 (10) | Coding agents, chat apps, frameworks, gateways, evaluation harnesses and fine-tuned models proven end to end; a public table made from the runs; moving to Glyd |
 
 ## Why this order (guidance for agents and contributors)
 
@@ -448,6 +449,26 @@ Speed and memory tuning once the families run: kernels, CUDA graphs, kernel libr
 - [ ] Draft heads: where each drafter takes its input ([#612](https://github.com/surya-koritala/Glyd/issues/612))
 - [ ] First token of a short prompt is 0.2 ms slower than v0.34.2 on the Qwen3.5 layout (L4) ([#616](https://github.com/surya-koritala/Glyd/issues/616))
 - [ ] Nemotron 3.5 Lightning decodes 4% to 7% slower than v0.34.2 on an RTX 4080 SUPER ([#619](https://github.com/surya-koritala/Glyd/issues/619))
+
+## Open-source ecosystem
+
+[Milestone](https://github.com/surya-koritala/Glyd/milestone/12) · [Epic #1678](https://github.com/surya-koritala/Glyd/issues/1678)
+
+The open-source tools people already use work with Glyd end to end, and moving to Glyd is easy. Glyd connects to these tools and builds none of its own. It starts after the speed work.
+
+- [ ] E1 Coding agents finish a real task ([#1679](https://github.com/surya-koritala/Glyd/issues/1679))
+- [ ] E2 Chat apps, on a desktop and self-hosted ([#1680](https://github.com/surya-koritala/Glyd/issues/1680))
+- [ ] E3 Agent frameworks and gateways ([#1681](https://github.com/surya-koritala/Glyd/issues/1681))
+- [ ] E4 Evaluation harnesses ([#1682](https://github.com/surya-koritala/Glyd/issues/1682))
+- [ ] E5 Models fine-tuned elsewhere run in Glyd ([#1683](https://github.com/surya-koritala/Glyd/issues/1683))
+- [ ] E6 One public table of what works, kept true by tests ([#1684](https://github.com/surya-koritala/Glyd/issues/1684))
+- [ ] E7 `glyd connect` sets up every tool that passes ([#1685](https://github.com/surya-koritala/Glyd/issues/1685))
+- [ ] E8 Moving to Glyd, and the first ten minutes ([#1687](https://github.com/surya-koritala/Glyd/issues/1687))
+- [ ] E9 Listed where people look, and easy to help ([#1688](https://github.com/surya-koritala/Glyd/issues/1688))
+
+Gate: every tool named has a row in the public table with a run behind it, at least five coding agents finish a real task, and on a clean computer two commands lead from an installed Glyd to a working agent.
+
+---
 
 ## Always
 

@@ -4129,6 +4129,7 @@ impl Dyn {
 
     /// The tokens' raw embedding rows into the big model's X.
     unsafe fn embed(&self, tokens: &[u32]) -> Result<()> {
+        tp::pass_begun();
         // (the pass's rows' adapters, where the engine serves adapters: every adapted product of the pass reads them)
         self.lora_rows(tokens.len())?;
         // (a profile's first event: the embedding is timed by the pass's own first, `forward`'s; and a served step's first work, `Gaps`)
