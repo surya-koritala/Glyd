@@ -65,13 +65,17 @@ fn the_cpu_backend_plans_in_the_computers_memory() {
     let f = cpu_fit(&sh, 64 * gib, None, 32768).unwrap();
     assert_eq!((f.context, f.weights, f.kv, f.own, f.margin), (8192, 2_000_000_000, 2 * 1000 * 8192, host_own(f.weights), host_margin()));
     // (a lossy level: its packs decoded to bf16, two bytes a parameter even of a release in f32, and held twice while they load)
-    let l = cpu_fit_at(&sh, 64 * gib, None, 32768, true, 1).unwrap();
+    let l = cpu_fit_at(&sh, 64 * gib, None, 32768, HostWeights::Decoded, 1).unwrap();
     assert_eq!((l.weights, l.decoding, l.need()), (2_000_000_000, 2_000_000_000, f.need() + 2_000_000_000));
     assert!(l.text().contains("more while its packs are decoded"), "{}", l.text());
-    assert_eq!(cpu_fit_at(&Shape { release_bits: 32.0, ..sh.clone() }, 64 * gib, None, 32768, true, 1).unwrap().weights, 2_000_000_000);
+    let wide = Shape { release_bits: 32.0, ..sh.clone() };
+    assert_eq!(cpu_fit_at(&wide, 64 * gib, None, 32768, HostWeights::Decoded, 1).unwrap().weights, 2_000_000_000);
+    // (a Mac's GPU holds the packs as they are: kestrel's 6.5 bits a parameter and its scales', held once)
+    let k = cpu_fit_at(&sh, 64 * gib, None, 32768, HostWeights::Packed(crate::weights::Layout::Int6), 1).unwrap();
+    assert_eq!((k.weights, k.decoding), ((1e9 * sizing::bits(crate::weights::Layout::Int6) / 8.0) as u64, 0));
     assert_eq!(f.decoding, 0);
     // (four users: four sequences' keys and values)
-    assert_eq!(cpu_fit_at(&sh, 64 * gib, None, 32768, false, 4).unwrap().kv, 4 * f.kv);
+    assert_eq!(cpu_fit_at(&sh, 64 * gib, None, 32768, HostWeights::Stored, 4).unwrap().kv, 4 * f.kv);
     // (room for 4,096 tokens and not 8,192: the shorter context; asked for 8,192: refused)
     let tight = f.need() - f.kv + cpu_bytes(&sh, 4096).1;
     assert_eq!(cpu_fit(&sh, tight, None, 32768).unwrap().context, 4096);
@@ -885,9 +889,9 @@ fn intake_says_what_fit_says() {
     assert!(refused.iter().any(|r| r == "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 hummingbird"), "{refused:?}");
 }
 
-/// The Apple GPU runs a dense model the Metal backend runs, at the lossless level, where a Mac has one: `--device cpu` and `gpu` never take it, a lossy
-/// level or a kind it does not run leaves the CPU backend's plan (and `--device metal` refuses them in words), and a computer with no Apple GPU refuses
-/// `--device metal`.
+/// The Apple GPU runs a dense model the Metal backend runs, at penguin from the release's files and at the lossy levels from their packs, where a Mac has
+/// one: `--device cpu` and `gpu` never take it, hummingbird and a save of penguin's packs leave the CPU backend's plan (and `--device metal` refuses them
+/// in words), and a computer with no Apple GPU refuses `--device metal`.
 #[test]
 fn the_apple_gpu_takes_the_dense_models_its_backend_runs() {
     let dense = crate::runtime::config::ModelConfig::parse(
@@ -901,21 +905,46 @@ fn the_apple_gpu_takes_the_dense_models_its_backend_runs() {
         w.extend(v.map(|v| ["--device", v]).into_iter().flatten());
         crate::args::Args::from(w.into_iter().map(String::from))
     };
+    use crate::weights::Layout;
+    let penguin = HostWeights::of(Layout::Tiered, false, true);
     for d in ["cpu", "gpu"] {
-        assert!(metal_choice(&a(Some(d)), &dense, true).unwrap().is_none());
+        assert!(metal_choice(&a(Some(d)), &dense, penguin).unwrap().is_none());
     }
     match crate::runtime::metal::probe() {
         Some(g) => {
-            assert_eq!(metal_choice(&a(None), &dense, true).unwrap().map(|g| g.name), Some(g.name.clone()));
-            assert_eq!(metal_choice(&a(Some("metal")), &dense, true).unwrap().map(|g| g.name), Some(g.name));
-            assert!(metal_choice(&a(None), &dense, false).unwrap().is_none());
-            assert!(metal_choice(&a(Some("metal")), &dense, false).unwrap_err().what.contains("lossless level"));
+            for held in [penguin].into_iter().chain([Layout::Int6, Layout::Int5, Layout::Int4].map(|l| HostWeights::of(l, false, true))) {
+                assert_eq!(metal_choice(&a(None), &dense, held).unwrap().map(|g| g.name), Some(g.name.clone()), "{held:?}");
+                assert_eq!(metal_choice(&a(Some("metal")), &dense, held).unwrap().map(|g| g.name), Some(g.name.clone()), "{held:?}");
+            }
+            for (held, why) in [(HostWeights::Packed(Layout::Hummingbird), "hummingbird"), (HostWeights::of(Layout::Tiered, true, true), "a save of its packs")]
+            {
+                assert!(metal_choice(&a(None), &dense, held).unwrap().is_none());
+                assert!(metal_choice(&a(Some("metal")), &dense, held).unwrap_err().what.contains(why));
+            }
         }
         None => {
-            assert!(metal_choice(&a(None), &dense, true).unwrap().is_none());
-            assert!(metal_choice(&a(Some("metal")), &dense, true).unwrap_err().what.contains("Metal names no GPU"));
+            assert!(metal_choice(&a(None), &dense, penguin).unwrap().is_none());
+            assert!(metal_choice(&a(Some("metal")), &dense, penguin).unwrap_err().what.contains("Metal names no GPU"));
         }
     }
+}
+
+/// A Mac's GPU plans each level it runs in the memory it shares with the CPU, at the level's own size: the most faithful that fits is chosen, so a model
+/// too large for the GPU at penguin runs at kestrel; hummingbird is listed with why.
+#[test]
+fn a_macs_gpu_plans_every_level_it_runs() {
+    let g = crate::runtime::metal::AppleGpu { name: "Apple M4".into(), unified: true, working_set: 18 << 30, allocated: 0, max_buffer: 14 << 30 };
+    let sh = Shape { embed: 1e8, dense: 3.4e9, kv_full: 1000.0, release_bits: 16.0, max_ctx: 32768, ..Default::default() };
+    let on = |free: u64| host_plan(&sh, &Machine { ram_free: free, ram_total: 24 << 30, ..Machine::cpu_only() }, Ask::default(), Some(&g));
+    let p = on(18 << 30);
+    let c = chosen(&p);
+    assert_eq!((c.level, c.placement.clone(), c.unmodelled), ("penguin", Some(Placement::Metal), Some(METAL_UNMODELLED)));
+    let sizes: Vec<u64> = p.options.iter().filter(|o| o.why.is_none()).map(|o| o.weights).collect();
+    assert_eq!(sizes.len(), 4);
+    assert!(sizes.windows(2).all(|w| w[1] < w[0]), "each level smaller than the one before: {sizes:?}");
+    assert_eq!(p.options.iter().find(|o| o.level == "hummingbird").and_then(|o| o.why.as_deref()), Some(METAL_NO_HUMMINGBIRD));
+    let tight = on(sizes[0] + host_margin());
+    assert_eq!(chosen(&tight).level, "kestrel");
 }
 
 /// The Metal backend's plan counts what it holds: a bf16 release's weights at two bytes, an f16 release's at four (held as f32), an f32 release's at four;

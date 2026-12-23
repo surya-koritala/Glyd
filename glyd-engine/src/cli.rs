@@ -3081,8 +3081,9 @@ pub(crate) fn no_gpu_here() -> bool {
     }
 }
 
-/// MODEL on the CPU backend (src/runtime/cpu.rs), where no GPU was found or `--device cpu` asks for it: the release's own files read as stored, at the
-/// lossless level alone (a lossy level's packs are made for the GPU's kernels: refused, naming the run that loads it). Planned in the computer's memory
+/// MODEL in the computer's memory: on a Mac's GPU where the Metal backend runs it (src/runtime/metal), else on the CPU backend (src/runtime/cpu.rs),
+/// where no GPU was found or `--device` asks for it. At penguin the release's own files as stored; at a lossy level its packs, multiplied as they are on
+/// the Mac's GPU, decoded to bf16 on the CPU (hummingbird is an NVIDIA GPU's: refused, naming the run that loads it). Planned in the computer's memory
 /// before anything is downloaded (`plan::cpu_fit`: its weights, a sequence's keys and values in f32, the server's own and the margin kept for the system),
 /// and refused where it does not fit; a model whose description the reference does not run is refused in its loader's words. The engine, its tokenizer,
 /// chat template and sampling defaults, its vocabulary, the line that says it is ready, and what /v1/glyd/info says of it served as `served`.
@@ -3134,16 +3135,17 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     };
     crate::support::context_check(&name, fam, sh.max_ctx, asked)?;
     let most = sh.max_ctx.min(fam.max_ctx.unwrap_or(usize::MAX));
-    // (a Mac's GPU where it runs the model, at the lossless level: the Metal backend, planned within the GPU's working-set limit)
-    let metal = crate::plan::metal_choice(a, &c, !packed)?;
+    // (a Mac's GPU where it runs the model at the level: the Metal backend, planned within the GPU's working-set limit)
+    let metal = crate::plan::metal_choice(a, &c, crate::plan::HostWeights::of(layout, saved.is_some(), true))?;
+    let held = crate::plan::HostWeights::of(layout, saved.is_some(), metal.is_some());
     let free = crate::offload::host_memory().unwrap_or(8 << 30);
     let free = metal.as_ref().map_or(free, |g| crate::runtime::metal::budget(g, free));
     // (`serve --users N`: N sequences at once, a slot each, their keys and values each their own; `run` has one)
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
     // (an MLX checkpoint read as stored: its codes' bytes; another directory's tensors are looked at below, once its files are here)
-    let native = Some(Path::new(&base)).filter(|p| metal.is_some() && crate::quantized::native_held(p).is_some());
+    let native = Some(Path::new(&base)).filter(|p| metal.is_some() && !packed && crate::quantized::native_held(p).is_some());
     let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, native) } else { sh };
-    let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, packed, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
+    let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
     let why = match crate::plan::device_asked(a)? {
         Some(crate::plan::RunsOn::Cpu) => "--device cpu".to_string(),
         // (a driver without a GPU may be a GPU that is lost: its words are said)
@@ -3153,16 +3155,17 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
         },
     };
     match &metal {
-        Some(g) => {
-            ui.borrow_mut().line(&format!("{name} runs on the Metal backend of the {} (its own kernels, correct first: nothing on it is tuned yet).", g.name))
-        }
+        Some(g) => ui.borrow_mut().line(&format!("{name} runs on the Metal backend of the {} (its own kernels).", g.name)),
         None => ui.borrow_mut().line(&format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS)),
     }
     // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)
     let line = match packed {
         _ if metal.is_some() => {
             let fit = fit.text().replace("the computer's memory", "the unified memory");
-            host_plan_line(crate::quantized::lossy_source(&base).as_ref(), "the Metal backend", native.is_some(), &fit)
+            match packed {
+                true => format!("Plan: {} on the Metal backend, its packs multiplied as they are: {fit}.", level_name(layout)),
+                false => host_plan_line(crate::quantized::lossy_source(&base).as_ref(), "the Metal backend", native.is_some(), &fit),
+            }
         }
         true => cpu_level_line(level_name(layout), &fit.text()),
         // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)
@@ -3205,15 +3208,15 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     // (an embedding model or a reranker: its pooling from the release's files, its inputs run whole by the reference, read both ways where it reads so)
     embedding_of(&model, &dir, served)?;
     let cd = dir_config(&dir, &name)?;
-    ui.borrow_mut().status(&loading_status(&name, false));
+    ui.borrow_mut().status(&loading_status(&name, packed));
     crate::runtime::reference::set_threads(threads);
     // (the Apple GPU: the model's weights on it, a slot's keys and values for each user)
     if let Some(g) = &metal {
         // (the release's own tensors: a matrix stored F16 or F32 is held as f32, twice what a config that said bf16 was planned at: planned again, and
         // refused where it no longer fits)
-        if sh.release_bits <= 16.0 && crate::runtime::metal::wide_matrices(&dir) == Some(true) {
+        if !packed && sh.release_bits <= 16.0 && crate::runtime::metal::wide_matrices(&dir) == Some(true) {
             let wide = crate::plan::Shape { release_bits: 32.0, ..sh.clone() };
-            crate::plan::cpu_fit_at(&wide, free, Some(fit.context), most, packed, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
+            crate::plan::cpu_fit_at(&wide, free, Some(fit.context), most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
         }
         let e = crate::runtime::metal::load(&dir, &cd, fit.context, users)
             .map_err(|e| Refusal::unsupported(format!("{name} on the Metal backend: {}", e.msg), "Run it on the CPU backend: --device cpu"))?;
@@ -3230,12 +3233,16 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
             fit.context,
             match users {
                 1 => "one user at a time".to_string(),
-                n => format!("{n} users at once (each step runs their tokens one after another)"),
+                n => format!("{n} users at once (their steps share the GPU's passes)"),
             }
         );
         let info = (!served.is_empty()).then(|| {
-            let weights = "penguin level: the release's weights as stored (lossless), on the Metal backend".to_string();
-            let mut about = about(served, &dir, requested(served, a.has("lossy")), level_name(layout), true, &weights, held.as_ref(), None);
+            let level = level_name(layout);
+            let weights = match packed {
+                false => "penguin level: the release's weights as stored (lossless), on the Metal backend".to_string(),
+                true => format!("{level} level: its packs as saved, on the Metal backend"),
+            };
+            let mut about = about(served, &dir, requested(served, a.has("lossy")), level, !packed, &weights, held.as_ref(), None);
             on_metal(&mut about, &g.name);
             server::Info { about, gpu: None, held, concurrency: users, window: fit.context, refused: &[], started }
         });

@@ -97,6 +97,7 @@ fn predict(model: &str, a: &Args, users: usize, loads: &[(String, usize)]) -> Re
         Some(plan::Placement::Gpu(i)) => format!("gpu {i}"),
         Some(plan::Placement::Split(g)) => format!("split {g:?}"),
         Some(plan::Placement::Cpu) => "cpu".into(),
+        Some(plan::Placement::Metal) => "metal".into(),
         Some(plan::Placement::DenseInRam { gpu, layers, bytes }) => format!("gpu {gpu}, {layers} dense layers in RAM ({} MiB)", mib(*bytes)),
         Some(plan::Placement::ExpertsInRam { cache, .. }) => format!("experts in RAM, {} MiB of them on the GPU", mib(*cache)),
         None => "none".into(),

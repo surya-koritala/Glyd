@@ -1,6 +1,5 @@
-// The Metal backend's kernels of a mixture of experts and of the attention it is run with (#187): the router's choice and weights, the gated
-// activation of the gathered experts' rows, the weighted sum, and causal attention under a window with a learned sink a head. The experts' products
-// are formats.metal's gq_gather. Correct first: every kernel is one SIMD group of 32 threads a group, f32 throughout; nothing is tuned.
+// The Metal backend's kernels of a mixture of experts (#187): the router's choice and weights, the gated activation of the gathered experts' rows, the
+// weighted sum. The experts' products are formats.metal's gq_gather. Correct first: every kernel is one SIMD group of 32 threads a group, f32 throughout; nothing is tuned.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -69,45 +68,4 @@ kernel void moe_sum(device const float* y [[buffer(0)]], device const float* w [
     for (uint j = 0; j < topk; j++) a = fma(w[(ulong)t * topk + j], y[((ulong)t * topk + j) * D + d], a);
     if (shared != 0) a += sh[(ulong)t * D + d];
     o[(ulong)t * D + d] = a;
-}
-
-// Causal attention as kernels.metal's `attention`, a query at position p reading the positions of its window (p - W + 1 ..= p; all where W is 0), and
-// where `sink` a learned logit a head (sinks [H]) taking part in the softmax and attending to nothing. q [T, H, hd], keys [ctx, KV, hd], values [ctx, KV,
-// vd], out [T, H, vd]. Groups (H, T). vd at most 256 (larger reads none); a position at or past ctx reads the cache's ctx rows alone.
-kernel void attention_ws(device const float* q [[buffer(0)]], device const float* kc [[buffer(1)]], device const float* vc [[buffer(2)]],
-                         device float* out [[buffer(3)]], device const uint* pos [[buffer(4)]], constant uint& H [[buffer(5)]],
-                         constant uint& KV [[buffer(6)]], constant uint& hd [[buffer(7)]], constant uint& vd [[buffer(8)]], constant float& scale [[buffer(9)]],
-                         constant uint& W [[buffer(10)]], device const float* sinks [[buffer(11)]], constant uint& sink [[buffer(12)]],
-                         constant uint& ctx [[buffer(13)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
-    // (as `attention`: the key head, the position and the values' width clamped to what the buffers hold, whatever the launch was given; the host
-    // refuses such a launch first)
-    uint group = max(H / max(KV, 1u), 1u);
-    uint h = g.x, t = g.y, kvh = min(h / group, max(KV, 1u) - 1), p = min(pos[t], max(ctx, 1u) - 1);
-    if (vd > 256 || ctx == 0) return;
-    uint j0 = (W == 0 || p + 1 <= W) ? 0 : p + 1 - W;
-    device const float* qr = q + ((ulong)t * H + h) * hd;
-    float m = -INFINITY, s = 0.0f;
-    float acc[256];
-    for (uint d = 0; d < vd; d++) acc[d] = 0.0f;
-    for (uint j = j0 + l; j <= p; j += 32) {
-        device const float* kr = kc + ((ulong)j * KV + kvh) * hd;
-        float z = 0.0f;
-        for (uint d = 0; d < hd; d++) z = fma(qr[d], kr[d], z);
-        z *= scale;
-        float mn = max(m, z), c = exp(m - mn), e = exp(z - mn);
-        s = s * c + e;
-        device const float* vr = vc + ((ulong)j * KV + kvh) * vd;
-        for (uint d = 0; d < vd; d++) acc[d] = fma(e, vr[d], acc[d] * c);
-        m = mn;
-    }
-    float M = simd_max(m);
-    float sk = sink != 0 ? sinks[h] : -INFINITY;
-    float Mt = max(M, sk);
-    float c = m == -INFINITY ? 0.0f : exp(m - Mt);
-    float S = simd_sum(s * c) + (sink != 0 ? exp(sk - Mt) : 0.0f);
-    device float* o = out + ((ulong)t * H + h) * vd;
-    for (uint d = 0; d < vd; d++) {
-        float v = simd_sum(acc[d] * c);
-        if (l == 0) o[d] = v / S;
-    }
 }

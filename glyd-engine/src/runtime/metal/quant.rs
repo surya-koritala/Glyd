@@ -257,6 +257,17 @@ impl QMat {
         p.gq_gather(x, &self.pack(), ids, y, pairs, topk, experts)
     }
 
+    /// Whether the pack is in a block layout: every weight's code and scale at a place its row and column give.
+    pub fn in_blocks(&self) -> bool {
+        matches!(self.fmt, Fmt::Int6 | Fmt::Int5 | Fmt::Int4 | Fmt::Int4H | Fmt::Int3)
+    }
+
+    /// The rows of this embedding, a pack in a block layout, of the `n` tokens in `tokens`, each times `scale`: x [n, cols], in `p`.
+    pub fn embed(&self, p: &mut Pass, tokens: &Buf, x: &Buf, n: usize, scale: f32) -> Result<()> {
+        self.held()?;
+        p.gq_embed(tokens, &self.pack(), x, n, scale)
+    }
+
     /// The matrix decoded to bf16, row-major, into `out` (at least rows x cols u16s), in `p`; a row layout as stored (the pack [inputs, outputs]).
     pub fn unpack(&self, p: &mut Pass, out: &Buf) -> Result<()> {
         self.held()?;
@@ -278,7 +289,7 @@ impl QMat {
             };
         }
         let steps = self.steps();
-        let scales = matches!(self.fmt, Fmt::Int6 | Fmt::Int5 | Fmt::Int4 | Fmt::Int4H | Fmt::Int3);
+        let scales = self.in_blocks();
         let ok = self.data.bytes() >= steps * self.fmt.step_bytes()
             && (!scales || self.aux.bytes() >= steps / 2 * 128)
             && (scales || self.base.bytes() >= 4 * (steps + 1));
@@ -343,21 +354,9 @@ impl AfMat {
         }
     }
 
-    /// Row `r`'s weights in f32, read by the CPU from the memory both share (an embedding's row).
-    pub fn row(&self, r: usize) -> Result<Vec<f32>> {
-        if r >= self.rows {
-            return no(format!("of {} rows has no row {r}", self.rows));
-        }
-        let (w, n) = (self.cols / 32 * self.bits as usize * 4, self.cols / self.group);
-        let run = |b: &Buf| -> Vec<f32> {
-            match self.dt {
-                0 => b.read::<u16>()[r * n..(r + 1) * n].iter().map(|&h| f32::from_bits((h as u32) << 16)).collect(),
-                1 => b.read::<u16>()[r * n..(r + 1) * n].iter().map(|&h| crate::gguf::f16_to_f32(h)).collect(),
-                _ => b.read::<f32>()[r * n..(r + 1) * n].to_vec(),
-            }
-        };
-        crate::quantized::mlx_affine(&self.codes.read::<u8>()[r * w..(r + 1) * w], &run(&self.scales), &run(&self.biases), self.bits, self.group, 1, self.cols)
-            .map_err(crate::ffi::Error)
+    /// The rows of this embedding of the `n` tokens in `tokens`, each times `scale`: x [n, cols], in `p`.
+    pub fn embed(&self, p: &mut Pass, tokens: &Buf, x: &Buf, n: usize, scale: f32) -> Result<()> {
+        p.gq_affine_embed(tokens, &self.af_ref(), x, n, scale)
     }
 }
 
@@ -435,6 +434,8 @@ impl CbMat {
 
 #[cfg(test)]
 mod tests {
+    use super::super::saved::Lin;
+    use super::super::seam::Mat;
     use super::*;
     use crate::runtime::reference::testing::{fill, rel};
 
@@ -472,6 +473,15 @@ mod tests {
         (out.read::<u16>()[..m.rows * m.cols].to_vec(), yb.read::<f32>()[..tokens * m.rows].to_vec())
     }
 
+    /// The rows of `tokens` that `launch` embeds, [tokens, cols].
+    fn embedded(g: &Gpu, cols: usize, tokens: &[u32], launch: impl Fn(&mut Pass, &Buf, &Buf) -> Result<()>) -> Vec<f32> {
+        let (t, x) = (g.upload(tokens).unwrap(), g.buffer(4 * tokens.len() * cols).unwrap());
+        let mut p = g.pass().unwrap();
+        launch(&mut p, &t, &x).unwrap();
+        p.wait().unwrap();
+        x.read::<f32>()[..tokens.len() * cols].to_vec()
+    }
+
     /// `w` [rows, cols] (the CPU's decode) times `tokens` rows of x, by the reference (f64 sums).
     fn want(w: &[u16], cols: usize, x: &[f32]) -> Vec<f32> {
         let wf: Vec<f32> = w.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
@@ -492,23 +502,31 @@ mod tests {
     }
 
     /// Each pack's decode on the GPU against the CPU's (bit for bit) and its product against the reference's on the CPU's weights (1e-5 of the
-    /// largest magnitude), for 1, 5 and 13 tokens (a group's 8 and past it).
+    /// largest magnitude), for 1 to 47 tokens (each of the products' kernels, and what is left between them).
     fn check(g: &Gpu, m: &QMat, cpu: &[u16], what: &str) {
-        for tokens in [1, 5, 13] {
+        for tokens in [1, 2, 5, 13, 47] {
             let x = fill(&format!("{what} x"), tokens * m.cols, -1.0, 1.0);
             let (got_w, got_y) = on_gpu(g, m, &x, tokens);
             let bad = got_w.iter().zip(cpu).filter(|(a, b)| a != b).count();
             assert_eq!(bad, 0, "{what}: {bad} of {} weights decode to other bits than the CPU's", cpu.len());
             let r = rel(&got_y, &want(cpu, m.cols, &x));
             assert!(r <= 1e-5, "{what}, {tokens} tokens: the product off the reference by {r:.2e}");
-            if tokens == 13 {
+            if tokens == 47 {
                 println!("{what} [{}, {}]: decode bit for bit, product off the reference by {r:.2e}", m.rows, m.cols);
             }
         }
     }
 
+    /// The rows of a block layout's pack read as an embedding's, times a factor, against the CPU's decode: the same f32 values.
+    fn check_rows(g: &Gpu, m: &QMat, cpu: &[u16], what: &str) {
+        let tokens: Vec<u32> = [0, 1, 9, 63, m.rows - 1, m.rows / 2].map(|r| r as u32).to_vec();
+        let got = embedded(g, m.cols, &tokens, |p, t, x| m.embed(p, t, x, tokens.len(), 12.0));
+        let want = tokens.iter().flat_map(|&r| &cpu[r as usize * m.cols..(r as usize + 1) * m.cols]).map(|&h| f32::from_bits((h as u32) << 16) * 12.0);
+        assert!(got.iter().copied().eq(want), "{what}: an embedding's rows are the CPU's decode");
+    }
+
     /// The block layouts of the lossy levels (kestrel's six bits, linnet's five, wren's four) and the exact four-bit layout: every weight the kernel
-    /// decodes is the CPU's, bit for bit, and the product is the reference's to 1e-5.
+    /// decodes is the CPU's, bit for bit, the product is the reference's to 1e-5, and an embedding's rows are the decode's.
     #[test]
     fn the_block_layouts_on_metal_are_the_cpus_decode() {
         let g = Gpu::open().unwrap();
@@ -523,6 +541,7 @@ mod tests {
                 let p = p.unwrap();
                 let m = QMat::of_tiered(&g, &p).unwrap();
                 check(&g, &m, &cpu_unpack(&p), what);
+                check_rows(&g, &m, &cpu_unpack(&p), what);
             }
         }
         // (an exact four-bit pack: weights that are four-bit codes times a bf16 scale of each run, as a release trained to four bits holds them; the
@@ -545,6 +564,7 @@ mod tests {
         let cpu = cpu_unpack(&p);
         assert_eq!(cpu, w, "the exact four-bit layout holds its weights");
         check(&g, &m, &cpu, "int4h");
+        check_rows(&g, &m, &cpu, "int4h");
     }
 
     /// Penguin's two lossless layouts: the kernel's decode is the matrix itself, bit for bit (and the CPU's), the product the reference's to 1e-5. The
@@ -566,8 +586,8 @@ mod tests {
         }
     }
 
-    /// The experts' gather: a pack of 6 experts' [128, 256] matrices end to end in each format, 5 tokens with 3 experts each (one pair's expert past
-    /// the last): each pair's rows are its token times its expert's matrix as the CPU decodes it (1e-5 of the largest magnitude), the stray pair's zeros;
+    /// The experts' gather: 6 experts' [128, 256] matrices end to end in each format and as 16- and 32-bit values, 5 tokens with 3 experts each (one
+    /// pair's expert past the last): each pair's rows are its token times its expert's matrix (1e-5 of the largest magnitude), the stray pair's zeros;
     /// a gather whose ids or output are short, or whose experts do not divide the pack's rows, is refused.
     #[test]
     fn the_experts_gather_on_metal_is_each_experts_product() {
@@ -583,9 +603,13 @@ mod tests {
         let ids: Vec<u32> = (0..tokens * topk).map(|j| if j == 7 { e as u32 + 3 } else { ((j * 5 + 1) % e) as u32 }).collect();
         let x = fill("experts x", tokens * k, -1.0, 1.0);
         let (xb, ib) = (g.upload(&x).unwrap(), g.upload(&ids).unwrap());
-        let mut all: Vec<(String, QMat, Vec<u16>)> = packs.iter().map(|(n, p)| (n.to_string(), QMat::of_tiered(&g, p).unwrap(), cpu_unpack(p))).collect();
+        let whole = |m: QMat| Lin::Packed { row0: 0, rows: m.rows, m: std::sync::Arc::new(m) };
+        let mut all: Vec<(&str, Lin, Vec<u16>)> = packs.iter().map(|(n, p)| (*n, whole(QMat::of_tiered(&g, p).unwrap()), cpu_unpack(p))).collect();
         let tw = pack::pack_twelve_checked(&w, e * o, k).unwrap();
-        all.push(("12-bit".into(), QMat::of_twelve(&g, &tw).unwrap(), w.clone()));
+        all.push(("12-bit", whole(QMat::of_twelve(&g, &tw).unwrap()), w.clone()));
+        let values: Vec<f32> = w.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+        all.push(("bf16", Lin::Dense(Mat::new(&g, e * o, k, &values).unwrap()), w.clone()));
+        all.push(("f32", Lin::Dense(Mat { buf: g.upload(&values).unwrap(), rows: e * o, cols: k, bf16: false }), w.clone()));
         for (what, m, cpu) in &all {
             let yb = g.buffer(4 * tokens * topk * o).unwrap();
             let mut p = g.pass().unwrap();
@@ -719,7 +743,7 @@ mod tests {
     }
 
     /// MLX's affine matrices at every width of a code, in groups of 32, 64 and 128, their scales in each float type: the kernel's product is the
-    /// reference's over the CPU's decode (`mlx_affine`) to 1e-5, for one token and for more than a group's eight; a row read by the CPU is the decode's; the
+    /// reference's over the CPU's decode (`mlx_affine`) to 1e-5, for one token and for more than a group's eight; an embedding's row is the decode's to 1e-6; the
     /// experts' gather over a stack is each chosen expert's own product, written where it is asked, an expert past the last zeros; and what is not a
     /// matrix of its shape is refused before the GPU sees it.
     #[test]
@@ -744,8 +768,8 @@ mod tests {
                     assert!(r <= 1e-5, "{bits} bits, groups of {group}, {dtype}, {tokens} tokens: off the reference by {r:.2e}");
                 }
                 let w = a.decoded().unwrap();
-                assert_eq!(m.row(rows - 1).unwrap(), w[(rows - 1) * cols..]);
-                assert!(m.row(rows).is_err());
+                let last = embedded(&g, cols, &[rows as u32 - 1], |p, t, x| m.embed(p, t, x, 1, 1.0));
+                assert!(rel(&last, &w[(rows - 1) * cols..]) <= 1e-6, "{bits} bits, groups of {group}: an embedding's row");
             }
         }
         // (the experts' gather: 3 experts of [40, 64] at 6 bits, two a token, into columns 8 to 48 of 50)

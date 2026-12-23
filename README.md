@@ -78,7 +78,7 @@ one with a tag: `glyd run granite4.2:3b:wren`. The KV cache is bf16 pages; `GLYD
 | NVIDIA | Linux&nbsp;aarch64 | GH200, GB200, DGX Spark, Jetson Thor | Built, not&nbsp;measured |
 | NVIDIA | Windows&nbsp;x86_64 | The same GPUs as Linux x86_64 | Preview |
 | AMD | Linux&nbsp;x86_64 | RDNA 3 and 4 | Development&nbsp;build |
-| Apple | macOS | M-series Macs | Preview: dense models at penguin on the Mac's GPU, the others on the CPU&nbsp;backend (slow) |
+| Apple | macOS | M-series Macs | Preview: dense models and plain mixtures of experts on the Mac's GPU, at penguin, kestrel, linnet and wren; the others on the CPU&nbsp;backend (slow) |
 | None (CPU&nbsp;only) | x86_64, arm64 | | CPU&nbsp;backend (slow) |
 
 NVIDIA GPUs need driver R535 or newer (R570 for Blackwell). The AMD build is made from source with `GLYD_HIP=1`. Where no GPU is found, for a model the Mac's GPU does not run yet, or

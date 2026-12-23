@@ -112,7 +112,7 @@ pub fn held(dir: &Path, d: &Described) -> Result<Held, String> {
     let prefix = layer_prefix(d).ok_or("the description names no layer's tensors")?;
     // (a role's tensor by its name, or a save's pack of it: `model.embed_tokens.weight` is packed as `model.embed_tokens.glyd_data` and its kin)
     let of = |name: &str, role: &str| name == role || name.strip_prefix(role.strip_suffix(".weight").unwrap_or(role)).is_some_and(|r| r.starts_with(".glyd_"));
-    let (mut embed, mut rest, mut packed_embed) = (0u64, 0u64, false);
+    let (mut embed, mut rest) = (0u64, 0u64);
     for name in ck.names().map(str::to_string).collect::<Vec<_>>() {
         let Some((_, t)) = ck.get(&name) else { continue };
         let bytes = held_bytes(&t.dtype, &t.shape, t.bytes);
@@ -120,14 +120,13 @@ pub fn held(dir: &Path, d: &Described) -> Result<Held, String> {
             Some(l) if l < nl => layers[l].0 += bytes,
             // (draft layers past the model's, and towers named otherwise: no stage loads them)
             Some(_) => {}
-            None if name == d.embed => embed += bytes,
-            None if of(&name, &d.embed) => packed_embed = true,
+            None if of(&name, &d.embed) => embed += bytes,
             None if d.head.as_ref().is_some_and(|h| of(&name, h)) || of(&name, &d.final_norm) => rest += bytes,
             None => {}
         }
     }
-    // (a save's packed embedding is decoded once as the model loads and held as bf16 rows, `MetalModel::load_cut`: the vocabulary's at least)
-    if packed_embed {
+    // (a penguin save's embedding is decoded once as the model loads and held as bf16 rows, `Lin::as_embedding`: the vocabulary's at least)
+    if ck.get(&d.embed).is_none() && matches!(crate::weights::v7_manifest(dir), Ok(Some((crate::weights::Layout::Tiered, _)))) {
         embed = 2 * (d.desc.vocab as u64) * (d.desc.hidden as u64);
     }
     if embed == 0 {

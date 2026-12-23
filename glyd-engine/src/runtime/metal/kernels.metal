@@ -1,34 +1,59 @@
-// The Metal backend's kernels (src/runtime/metal): compiled from this source when the GPU is opened (gpu.rs). Correct first: every kernel is one SIMD
-// group of 32 threads a group, activations and sums in f32, weights read as the release stores them (bf16, else f32). Nothing here is tuned.
+// The Metal backend's kernels (src/runtime/metal): compiled from this source when the GPU is opened (gpu.rs). The plain ones: every kernel is one
+// SIMD group of 32 threads a group, activations and sums in f32, weights read as the release stores them (bf16, else f32). Where a step's time is spent,
+// products.metal and attention.metal have the kernels made for speed.
 #include <metal_stdlib>
 using namespace metal;
 
-// A bf16 value (its 16 bits) as f32: exact.
-inline float bf(ushort h) { return as_type<float>(uint(h) << 16); }
+// A stored weight as f32, exact: a bf16 value (its 16 bits), or an f32 one. The kernels over a dense matrix are written once for both (`Weight` the
+// stored type) and named for each.
+inline float weight(ushort h) { return as_type<float>(uint(h) << 16); }
+inline float weight(float v) { return v; }
 
-// y[t, n] = sum_k x[t, k] w[n, k]: x [T, K] f32, w [N, K] bf16, y [T, N] f32. Groups (N, T): one SIMD group a value, its lanes over k.
-kernel void matmul_bf16(device const float* x [[buffer(0)]], device const ushort* w [[buffer(1)]], device float* y [[buffer(2)]],
-                        constant uint& K [[buffer(3)]], constant uint& N [[buffer(4)]],
-                        uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+// y[t, n] = sum_k x[t, k] w[n, k]: x [T, K] f32, w [N, K], y [T, N] f32. Groups (N, T): one SIMD group a value, its lanes over k.
+template <typename Weight>
+kernel void matmul(device const float* x [[buffer(0)]], device const Weight* w [[buffer(1)]], device float* y [[buffer(2)]],
+                   constant uint& K [[buffer(3)]], constant uint& N [[buffer(4)]],
+                   uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
     device const float* xr = x + (ulong)g.y * K;
-    device const ushort* wr = w + (ulong)g.x * K;
+    device const Weight* wr = w + (ulong)g.x * K;
     float s = 0.0f;
-    for (uint k = l; k < K; k += 32) s = fma(xr[k], bf(wr[k]), s);
+    for (uint k = l; k < K; k += 32) s = fma(xr[k], weight(wr[k]), s);
     s = simd_sum(s);
     if (l == 0) y[(ulong)g.y * N + g.x] = s;
 }
+template [[host_name("matmul_bf16")]] kernel decltype(matmul<ushort>) matmul<ushort>;
+template [[host_name("matmul_f32")]] kernel decltype(matmul<float>) matmul<float>;
 
-// matmul_bf16 of f32 weights.
-kernel void matmul_f32(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]],
-                       constant uint& K [[buffer(3)]], constant uint& N [[buffer(4)]],
-                       uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
-    device const float* xr = x + (ulong)g.y * K;
-    device const float* wr = w + (ulong)g.x * K;
+// The experts' gather over a stack of E experts' [O, K] matrices end to end: y[j, o] = sum_k x[j / topk, k] W_e[o, k] for each pair j (a token and one
+// of its `topk` experts, e = ids[j]), y [pairs, O]. An expert past the last (ids are a router's output) gives zeros and reads no weight. Groups (O, pairs).
+template <typename Weight>
+kernel void gather(device const float* x [[buffer(0)]], device const Weight* w [[buffer(1)]], device float* y [[buffer(2)]],
+                   device const uint* ids [[buffer(3)]], constant uint& K [[buffer(4)]], constant uint& O [[buffer(5)]], constant uint& E [[buffer(6)]],
+                   constant uint& topk [[buffer(7)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    uint e = ids[g.y];
+    device const float* xr = x + (ulong)(g.y / topk) * K;
     float s = 0.0f;
-    for (uint k = l; k < K; k += 32) s = fma(xr[k], wr[k], s);
+    if (e < E) {
+        device const Weight* wr = w + ((ulong)e * O + g.x) * K;
+        for (uint k = l; k < K; k += 32) s = fma(xr[k], weight(wr[k]), s);
+    }
     s = simd_sum(s);
-    if (l == 0) y[(ulong)g.y * N + g.x] = s;
+    if (l == 0) y[(ulong)g.y * O + g.x] = s;
 }
+template [[host_name("gather_bf16")]] kernel decltype(gather<ushort>) gather<ushort>;
+template [[host_name("gather_f32")]] kernel decltype(gather<float>) gather<float>;
+
+// The embedding's rows of T tokens: x[t, k] = w[token[t], k] times `scale`, w [V, K] (a token past the last row reads the last: the host refuses it
+// first). Groups (ceil(K / 32), T).
+template <typename Weight>
+kernel void embed(device const uint* token [[buffer(0)]], device const Weight* w [[buffer(1)]], device float* x [[buffer(2)]],
+                  constant uint& K [[buffer(3)]], constant uint& V [[buffer(4)]], constant float& scale [[buffer(5)]],
+                  uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    uint k = 32 * g.x + l;
+    if (k < K) x[(ulong)g.y * K + k] = weight(w[(ulong)min(token[g.y], V - 1) * K + k]) * scale;
+}
+template [[host_name("embed_bf16")]] kernel decltype(embed<ushort>) embed<ushort>;
+template [[host_name("embed_f32")]] kernel decltype(embed<float>) embed<float>;
 
 // The RMS norm of each row of D values of x into y (in place where they are one buffer): x / sqrt(mean(x^2) + eps), times w (mode 0), times 1 + w
 // (mode 1), or as it is (mode 2). Groups (rows).
@@ -93,38 +118,50 @@ kernel void kv_store(device const float* src [[buffer(0)]], device float* cache 
     for (uint i = l; i < W; i += 32) d[i] = s[i];
 }
 
-// Causal attention of each query head of each token over the cache: q [T, H, hd], keys [ctx, KV, hd], values [ctx, KV, vd], out [T, H, vd]; the query
-// at position pos[t] reads positions 0 ..= pos[t] of its KV head (h / (H / KV)); scores times `scale`, softmax in f32. Each lane keeps a running
-// softmax of the positions it reads (j = lane, lane + 32, ...), and the 32 are joined at the end. Groups (H, T). vd at most 256 (larger reads
-// none); a position at or past ctx reads the cache's ctx rows alone (the host refuses it first).
-kernel void attention(device const float* q [[buffer(0)]], device const float* kc [[buffer(1)]], device const float* vc [[buffer(2)]],
-                      device float* out [[buffer(3)]], device const uint* pos [[buffer(4)]], constant uint& H [[buffer(5)]],
-                      constant uint& KV [[buffer(6)]], constant uint& hd [[buffer(7)]], constant uint& vd [[buffer(8)]], constant float& scale [[buffer(9)]],
-                      constant uint& ctx [[buffer(10)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
-    uint group = max(H / max(KV, 1u), 1u);
-    uint h = g.x, t = g.y, kvh = min(h / group, max(KV, 1u) - 1), p = min(pos[t], max(ctx, 1u) - 1);
-    if (vd > 256 || ctx == 0) return;
-    device const float* qr = q + ((ulong)t * H + h) * hd;
-    float m = -INFINITY, s = 0.0f;
-    float acc[256];
-    for (uint d = 0; d < vd; d++) acc[d] = 0.0f;
-    for (uint j = l; j <= p; j += 32) {
-        device const float* kr = kc + ((ulong)j * KV + kvh) * hd;
-        float z = 0.0f;
-        for (uint d = 0; d < hd; d++) z = fma(qr[d], kr[d], z);
-        z *= scale;
-        float mn = max(m, z), c = exp(m - mn), e = exp(z - mn);
-        s = s * c + e;
-        device const float* vr = vc + ((ulong)j * KV + kvh) * vd;
-        for (uint d = 0; d < vd; d++) acc[d] = fma(e, vr[d], acc[d] * c);
-        m = mn;
+// The tokens of a batch that an earlier pass chose: token[i] = chosen[after[i]] where after[i] is one of that pass's `rows` head rows; the others stay as the
+// host wrote them. Groups of 32 of the batch's T tokens.
+kernel void take_chosen(device uint* token [[buffer(0)]], device const uint* after [[buffer(1)]], device const uint* chosen [[buffer(2)]],
+                        constant uint& T [[buffer(3)]], constant uint& rows [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i < T && after[i] < rows) token[i] = chosen[after[i]];
+}
+
+// The largest logit of each row of a head's products z [rows, width] over its first V entries, and the first entry that has it. A logit is the product, rounded
+// to bf16 where `rounds` is 1 or 2, times `scale`, rounded again where it is 2; entries from..to are `masked`. Groups (rows) of up to 8 SIMD groups: each
+// lane walks every (threads)-th entry, then the lanes and the SIMD groups agree.
+kernel void largest(device const float* z [[buffer(0)]], device uint* chosen [[buffer(1)]], device float* logit [[buffer(2)]],
+                    constant uint& width [[buffer(3)]], constant uint& V [[buffer(4)]], constant uint& rounds [[buffer(5)]],
+                    constant float& scale [[buffer(6)]], constant uint& from [[buffer(7)]], constant uint& to [[buffer(8)]],
+                    constant float& masked [[buffer(9)]], uint row [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],
+                    uint l [[thread_index_in_simdgroup]], uint me [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float tops[8];
+    threadgroup uint firsts[8];
+    device const float* r = z + (ulong)row * width;
+    float top = -FLT_MAX;
+    uint first = UINT_MAX;
+    for (uint v = i; v < V; v += 32 * groups) {
+        float x = rounds > 0 ? float(bfloat(r[v])) : r[v];
+        x *= scale;
+        if (rounds > 1) x = float(bfloat(x));
+        if (v >= from && v < to) x = masked;
+        if (x > top) {
+            top = x;
+            first = v;
+        }
     }
-    float M = simd_max(m);
-    float c = m == -INFINITY ? 0.0f : exp(m - M);
-    float S = simd_sum(s * c);
-    device float* o = out + ((ulong)t * H + h) * vd;
-    for (uint d = 0; d < vd; d++) {
-        float v = simd_sum(acc[d] * c);
-        if (l == 0) o[d] = v / S;
+    float most = simd_max(top);
+    first = simd_min(top == most ? first : UINT_MAX);
+    if (l == 0) {
+        tops[me] = most;
+        firsts[me] = first;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i != 0) return;
+    for (uint g = 1; g < groups; g++) {
+        if (tops[g] > most || (tops[g] == most && firsts[g] < first)) {
+            most = tops[g];
+            first = firsts[g];
+        }
+    }
+    chosen[row] = first < V ? first : 0;
+    logit[row] = most;
 }
