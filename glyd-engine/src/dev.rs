@@ -383,11 +383,14 @@ impl Dev {
 
     /// The work queued on this stream from now on captured, not run, until `end_capture` (relaxed mode: other threads' calls are not refused).
     pub fn begin_capture(&self) -> Result<()> {
-        D::begin_capture(self.stream)
+        D::begin_capture(self.stream)?;
+        crate::launches::capture_begins();
+        Ok(())
     }
 
     /// The work captured since `begin_capture`, as a graph to launch; the stream runs what is queued again (also where the capture failed: an error then).
     pub fn end_capture(&self) -> Result<Graph> {
+        let kernels = crate::launches::capture_ends();
         let g = D::end_capture(self.stream)?;
         // SAFETY: a captured graph.
         let x = match unsafe { D::instantiate(g) } {
@@ -398,7 +401,7 @@ impl Dev {
                 return Err(e);
             }
         };
-        Ok(Graph { graph: g, exec: x })
+        Ok(Graph { graph: g, exec: x, kernels })
     }
 }
 
@@ -473,7 +476,14 @@ impl Kernel {
             }
             r
         };
-        if !KPROF.load(std::sync::atomic::Ordering::Relaxed) {
+        let watch = WATCH.load(std::sync::atomic::Ordering::Relaxed);
+        if watch == 0 {
+            return go();
+        }
+        if watch & W_COUNTED != 0 {
+            crate::launches::launched();
+        }
+        if watch & W_TIMED == 0 {
             return go();
         }
         // (the census: the launch timed alone on its stream)
@@ -514,8 +524,12 @@ impl Kernel {
     pub unsafe fn launch_clusters(&self, grid: u32, threads: u32, smem: u32, cluster: u32, stream: Stream, args: &mut [*mut c_void]) -> Result<()> {
         // SAFETY: the caller's arguments (its contract).
         unsafe { D::launch_clusters(self.0, grid, threads, smem, cluster, stream, args)? };
+        let watch = WATCH.load(std::sync::atomic::Ordering::Relaxed);
+        if watch & W_COUNTED != 0 {
+            crate::launches::launched();
+        }
         // (the census counts it; it is not timed)
-        if KPROF.load(std::sync::atomic::Ordering::Relaxed) {
+        if watch & W_TIMED != 0 {
             if let Some(x) = kprof_table().lock().ok().as_mut().and_then(|m| m.get_mut(&(self.0 as usize))) {
                 x.1 += 1;
             }
@@ -1105,8 +1119,11 @@ pub unsafe fn memset_async(dst: u64, v: u8, bytes: usize, s: Stream) -> Result<(
     unsafe { D::memset_async(dst, v, bytes, s) }
 }
 
-// A development census of the kernels' launches (`kprof_start`, `kprof_stop`): each launch timed alone on its stream, by kernel. Off, it costs a launch an atomic load.
-static KPROF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// What is watched of every launch, bits of one word, so that a launch with nothing watched costs one atomic load: a development census of the kernels (`kprof_start`,
+// `kprof_stop`: each launch timed alone on its stream, by kernel), and the count the profile prints (`count_launches`: src/launches.rs).
+static WATCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const W_TIMED: u8 = 1;
+const W_COUNTED: u8 = 2;
 thread_local!(static KTIMER: std::cell::OnceCell<Timer> = const { std::cell::OnceCell::new() });
 
 type KTable = std::sync::Mutex<std::collections::HashMap<usize, (String, u64, f64)>>;
@@ -1121,16 +1138,21 @@ pub fn kprof_start() {
     if let Ok(mut m) = kprof_table().lock() {
         m.values_mut().for_each(|x| (x.1, x.2) = (0, 0.0));
     }
-    KPROF.store(true, std::sync::atomic::Ordering::Relaxed);
+    WATCH.fetch_or(W_TIMED, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn kprof_on() -> bool {
-    KPROF.load(std::sync::atomic::Ordering::Relaxed)
+    WATCH.load(std::sync::atomic::Ordering::Relaxed) & W_TIMED != 0
+}
+
+/// Every launch from here on counted (src/launches.rs), those captured into a graph for its replays: called before the graphs are captured (GLYD_PROF=1's first reading).
+pub fn count_launches() {
+    WATCH.fetch_or(W_COUNTED, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The census ended: (kernel, launches, microseconds in all), the most time first.
 pub fn kprof_stop() -> Vec<(String, u64, f64)> {
-    KPROF.store(false, std::sync::atomic::Ordering::Relaxed);
+    WATCH.fetch_and(!W_TIMED, std::sync::atomic::Ordering::Relaxed);
     let mut v: Vec<(String, u64, f64)> = kprof_table().lock().map(|m| m.values().filter(|x| x.1 > 0).cloned().collect()).unwrap_or_default();
     v.sort_by(|a, b| b.2.total_cmp(&a.2));
     v
@@ -1140,6 +1162,8 @@ pub fn kprof_stop() -> Vec<(String, u64, f64)> {
 pub struct Graph {
     graph: CuGraph,
     exec: CuGraphExec,
+    /// The kernels captured in it (0 where launches are not counted: `count_launches`), which each replay launches.
+    kernels: u32,
 }
 
 impl Graph {
@@ -1148,6 +1172,9 @@ impl Graph {
     /// # Safety
     /// Every buffer, table and kernel the capture used is still alive and still holds what the captured work expects there (the graph holds none of them).
     pub unsafe fn launch(&self, s: Stream) -> Result<()> {
+        if self.kernels > 0 {
+            crate::launches::replayed(self.kernels);
+        }
         // SAFETY: an instantiated graph; what it reads and writes is alive (the caller's contract).
         unsafe { D::graph_launch(self.exec, s) }
     }
@@ -1340,6 +1367,11 @@ impl Ev {
             D::event_sync(self.0)?;
             D::elapsed(earlier.0, self.0)
         }
+    }
+
+    /// Milliseconds from this event to `later` (`since`, as the profile reads them).
+    pub fn ms_to(&self, later: &Ev) -> Result<f64> {
+        Ok(later.since(self)? as f64)
     }
 }
 
