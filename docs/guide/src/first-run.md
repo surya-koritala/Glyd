@@ -104,7 +104,7 @@ form mapped (such a file is refused as an architecture of no family).
 | Flint | read: `flint` |
 | Cosmos | no GGUF form mapped |
 | Cohere | read: `cohere2moe` |
-| Bienenelfe | read: `kolibri1` |
+| Bienenelfe | read: `kolibri1`, `bienenelfe1` |
 | Beam | read: `beam` |
 | A.X | read: `axk2` |
 | AliceAI | read: `alice_ai`; refused: `aliceai` |
