@@ -1,18 +1,31 @@
 //! The Apple GPU through Metal: the device, its queue, the engine's kernels (`kernels.metal`, compiled from source when the GPU is opened), buffers in the
-//! memory the CPU and the GPU share, and a pass: one command buffer whose kernels run in order, committed and waited for once.
+//! memory the CPU and the GPU share, and a pass: one command buffer whose kernels run in order (those launched `beside` one another together), committed and
+//! waited for once, at once (`Pass::wait`) or later (`Pass::commit`, `Flying::wait`).
 use crate::ffi::{err, Error, Result};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
+    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 use std::collections::HashMap;
+use std::ops::Range;
 use std::ptr::NonNull;
 
-/// The engine's Metal kernels, in the Metal shading language: the dense ones, those of Glyd's own weight formats (`quant`) and of a mixture of experts.
-pub const SOURCE: &str = concat!(include_str!("kernels.metal"), "\n", include_str!("formats.metal"), "\n", include_str!("moe.metal"));
+/// The engine's Metal kernels, in the Metal shading language: the dense ones, those of Glyd's own weight formats (`quant`), of a mixture of experts, the products
+/// made for speed and attention.
+pub const SOURCE: &str = concat!(
+    include_str!("kernels.metal"),
+    "\n",
+    include_str!("formats.metal"),
+    "\n",
+    include_str!("moe.metal"),
+    "\n",
+    include_str!("products.metal"),
+    "\n",
+    include_str!("attention.metal")
+);
 
 /// The kernels' threads in a group: one SIMD group of 32 (each kernel's reductions are a SIMD group's).
 pub const LANES: usize = 32;
@@ -36,25 +49,65 @@ unsafe impl Sync for Gpu {}
 pub const KERNELS: &[&str] = &[
     "matmul_bf16",
     "matmul_f32",
+    "gather_bf16",
+    "gather_f32",
+    "embed_bf16",
+    "embed_f32",
     "rms_norm",
     "silu_mul",
     "add_scaled",
     "rope",
+    "take_chosen",
+    "largest",
     "kv_store",
-    "attention",
+    "attention_few_1",
+    "attention_few_2",
+    "attention_few_3",
+    "attention_few_4",
+    "attention_few_5",
+    "attention_few_8",
+    "attention_many_8_1",
+    "attention_many_8_2",
+    "attention_many_16_1",
+    "attention_many_16_2",
     "gq_unpack",
+    "gq_embed",
     "gq_product",
     "gq_gather",
     "gq_rows_unpack",
     "gq_rows_product",
     "gq_cb_decode",
     "gq_cb_product",
+    "gq_affine_embed",
     "gq_affine_product",
     "gq_affine_gather",
     "moe_route",
     "silu_halves",
     "moe_sum",
-    "attention_ws",
+    "gq_few_6_1",
+    "gq_few_6_2",
+    "gq_few_6_4",
+    "gq_few_5_1",
+    "gq_few_5_2",
+    "gq_few_5_4",
+    "gq_few_4_1",
+    "gq_few_4_2",
+    "gq_few_4_4",
+    "dense_few_1",
+    "dense_few_2",
+    "dense_few_4",
+    "many_6_1",
+    "many_6_2",
+    "many_6_4",
+    "many_5_1",
+    "many_5_2",
+    "many_5_4",
+    "many_4_1",
+    "many_4_2",
+    "many_4_4",
+    "many_16_1",
+    "many_16_2",
+    "many_16_4",
 ];
 
 impl Gpu {
@@ -99,8 +152,8 @@ impl Gpu {
     /// A pass: kernels put in one command buffer, run in order when it is waited for.
     pub fn pass(&self) -> Result<Pass<'_>> {
         let cmd = self.queue.commandBuffer().ok_or_else(|| Error("Metal: no command buffer".into()))?;
-        let enc = cmd.computeCommandEncoder().ok_or_else(|| Error("Metal: no compute encoder".into()))?;
-        Ok(Pass { gpu: self, cmd, enc, ended: false })
+        let enc = cmd.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent).ok_or_else(|| Error("Metal: no compute encoder".into()))?;
+        Ok(Pass { gpu: self, cmd, enc, ended: false, beside: false })
     }
 
     /// The bytes this process holds on the GPU now.
@@ -165,6 +218,45 @@ pub struct AttnShape {
     pub scale: f32,
 }
 
+/// A matrix as the products made for speed read it: `bits` 6, 5 or 4 a block layout's codes and their scales, 16 dense bf16 values (no scales: any
+/// buffer); the bytes its first row is at in each; `rows` a multiple of 64, written into rows of y of `stride` values.
+struct Fast<'a> {
+    bits: u32,
+    data: &'a Buf,
+    data_at: usize,
+    scales: &'a Buf,
+    scales_at: usize,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+}
+
+/// How a head makes a logit of its product, as `largest` applies it: the product rounded to bf16 (`rounds` 1 and 2), times `scale`, rounded again (2); the
+/// entries `masked.0..masked.1` are `Head::MASKED`.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadRule {
+    pub rounds: u32,
+    pub scale: f32,
+    pub masked: (u32, u32),
+}
+
+/// The rows a SIMD group of `dense_few` takes (products.metal's ROWS), and the most SIMD groups of a group of `many` (its TILES) and of the products of a
+/// few tokens (its GQ_PARTS).
+const DENSE_ROWS: usize = 8;
+const TILES: usize = 4;
+const PARTS: usize = 8;
+
+/// The SIMD groups a product of a few tokens gives the GPU at least, where its matrix has the columns for them. Measured on an Apple M4 (10 cores), six-bit
+/// codes: [2560, 8192] in 40 groups of one reads 50 GB/s, of two 83, of four 101; [8192, 2560] in 128 of one 97, of four 103; [512, 2560] in 8 of one
+/// 10, of eight 48 to 60; the memory alone gives 114.
+const GROUPS_AT_ONCE: usize = 256;
+
+/// The parts a product of a few tokens cuts its columns in, by the number of its groups of rows alone: a matrix of few rows hands out too few groups to keep
+/// the GPU's cores reading, and one cut along its columns too gives each core more of them at once.
+fn parts_of(groups: usize) -> usize {
+    (GROUPS_AT_ONCE / groups.max(1)).next_power_of_two().clamp(1, PARTS)
+}
+
 /// Groups of 32 threads over `n` values.
 pub fn over(n: usize) -> (usize, usize, usize) {
     (n.div_ceil(LANES), 1, 1)
@@ -190,13 +282,49 @@ fn need(kernel: &str, bufs: &[(&Buf, usize, usize, &str)]) -> Result<()> {
     Ok(())
 }
 
-/// Each of the first `n` positions in `pos` below `ctx` (read on the CPU from the buffer the kernel reads, written before the pass).
-fn below(pos: &Buf, n: usize, ctx: usize, kernel: &str) -> Result<()> {
-    match pos.read::<u32>()[..n].iter().find(|&&p| p as usize >= ctx) {
+/// The rows a cache of `ctx` positions is made of: a multiple of 8, which is how many positions the attention of a prompt reads at once.
+pub fn cache_rows(ctx: usize) -> usize {
+    ctx.next_multiple_of(8)
+}
+
+/// Each of the positions `run` in `pos` below `ctx` (read on the CPU from the buffer the kernel reads, written before the pass).
+fn below(pos: &Buf, run: Range<usize>, ctx: usize, kernel: &str) -> Result<()> {
+    match pos.read::<u32>()[run].iter().find(|&&p| p as usize >= ctx) {
         Some(p) => err(format!("Metal {kernel}: position {p}, where the cache holds {ctx}")),
         None => Ok(()),
     }
 }
+
+/// A dense matrix [rows, cols] of bf16 or f32 values as its kernels read it.
+#[derive(Clone, Copy)]
+pub struct DenseRef<'a> {
+    pub buf: &'a Buf,
+    pub bf16: bool,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl DenseRef<'_> {
+    /// Its buffer held to its shape.
+    fn reach(&self, kernel: &str) -> Result<()> {
+        if self.rows == 0 || self.cols == 0 {
+            return err(format!("Metal {kernel}: a matrix of [{}, {}]", self.rows, self.cols));
+        }
+        need(kernel, &[(self.buf, 0, sz(&[if self.bf16 { 2 } else { 4 }, self.rows, self.cols]), "weights")])
+    }
+}
+
+/// The rows of one expert's matrix in a stack of `rows` rows holding `experts` of them, gathered for `pairs` pairs, `topk` a token; or the refusal of
+/// numbers that do not divide.
+fn expert_rows(kernel: &str, rows: usize, pairs: usize, topk: usize, experts: usize) -> Result<usize> {
+    match experts > 0 && rows > 0 && rows % experts == 0 && topk > 0 && pairs % topk == 0 {
+        true => Ok(rows / experts),
+        false => err(format!("Metal {kernel}: {pairs} pairs, {topk} a token, over {experts} experts of a stack of {rows} rows")),
+    }
+}
+
+/// The block layouts' numbers (`PackRef::fmt`): six-, five-, four- and three-bit codes, and the exact four-bit ones.
+pub const BLOCK_LAYOUTS: [u32; 5] = [6, 5, 4, 3, 13];
 
 /// A pack as the format kernels read it (formats.metal): its three buffers, its format's number (GQ_*: 6, 5, 4, 3 and 13 the block layouts, 2 the
 /// tiered layout, 14 the compact one, 12 the 12-bit one), its words, and its shape [rows, cols].
@@ -293,8 +421,43 @@ pub struct Pass<'g> {
     gpu: &'g Gpu,
     cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     enc: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
-    /// Its encoding ended (`wait`): a pass dropped before (a launch refused, an error on the way) ends it and commits nothing.
+    /// Its encoding ended (`commit`): a pass dropped before (a launch refused, an error on the way) ends it and commits nothing.
     ended: bool,
+    /// Its launches run together now (`beside`).
+    beside: bool,
+}
+
+/// A pass the GPU was given (`Pass::commit`): it runs after those given before it, while the host goes on.
+pub struct Flying {
+    cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    /// The most it is waited for (`Gpu::set_deadline`).
+    most: std::time::Duration,
+}
+
+// SAFETY: a committed command buffer is read alone (its status, its error), which Metal allows from any thread.
+unsafe impl Send for Flying {}
+unsafe impl Sync for Flying {}
+
+impl Flying {
+    /// Its end waited for: every kernel's writes are in its buffers when this returns. The status is read until the buffer is done or has failed, or
+    /// `within` is over. A pass that failed or did not end in time is a lost device (`lost`): its kernels may still write what it was given, so nothing
+    /// that ran it is to be used again.
+    pub fn wait(&self, within: std::time::Duration) -> Result<()> {
+        let (t0, deadline) = (std::time::Instant::now(), within.min(self.most));
+        loop {
+            match self.cmd.status() {
+                MTLCommandBufferStatus::Completed => return Ok(()),
+                MTLCommandBufferStatus::Error => {
+                    let why = self.cmd.error().map_or_else(|| "no error said".to_string(), |e| e.localizedDescription().to_string());
+                    return Err(lost(format!("a pass failed: {why}")));
+                }
+                _ if t0.elapsed() >= deadline => {
+                    return Err(lost(format!("a pass did not end within {:.3} s (a kernel that does not finish)", deadline.as_secs_f64())));
+                }
+                _ => std::thread::sleep(std::time::Duration::from_micros(50)),
+            }
+        }
+    }
 }
 
 /// The longest a pass is waited for: past it the pass is an error (a kernel that does not end), never a hang.
@@ -323,11 +486,47 @@ impl Drop for Pass<'_> {
 }
 
 impl Pass<'_> {
+    /// The launches `f` makes run together: none of them reads or writes what another writes. What is launched after them reads what they all wrote.
+    pub fn beside(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        if self.beside {
+            return f(self);
+        }
+        self.enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        self.beside = true;
+        let r = f(self);
+        self.beside = false;
+        r
+    }
+
     /// Kernel `name` on `groups` (x, y, z) groups of `LANES` threads, its arguments bound at indices 0, 1, ... in order. Kernels of a pass run one after
-    /// another (a compute encoder's dispatches are serial unless it says otherwise), so each reads what the ones before it wrote. Private: a Metal kernel
-    /// checks no bound, so every launch goes through one of the checked launchers below, which hold each buffer to the sizes the kernel's loops reach.
+    /// another (a barrier before each, but for those `beside` one another), so each reads what the ones before it wrote. Private: a Metal kernel checks
+    /// no bound, so every launch goes through one of the checked launchers below, which hold each buffer to the sizes the kernel's loops reach.
     fn run(&mut self, name: &str, args: &[Arg], groups: (usize, usize, usize)) -> Result<()> {
+        self.run_wide(name, args, groups, 1)
+    }
+
+    /// `run` with groups of `wide` SIMD groups of `LANES` threads each.
+    fn run_wide(&mut self, name: &str, args: &[Arg], groups: (usize, usize, usize), wide: usize) -> Result<()> {
+        self.run_with(name, args, groups, wide, 0)
+    }
+
+    /// `run_wide` with `shared` bytes of threadgroup memory a group of the launch's own size, where the kernel takes some.
+    fn run_with(&mut self, name: &str, args: &[Arg], groups: (usize, usize, usize), wide: usize, shared: usize) -> Result<()> {
         let p = self.gpu.pipes.get(name).ok_or_else(|| Error(format!("Metal: no kernel {name}")))?;
+        let (x, y, z) = groups;
+        if x == 0 || y == 0 || z == 0 {
+            return Ok(());
+        }
+        if p.maxTotalThreadsPerThreadgroup() < wide * LANES {
+            return err(format!("Metal: kernel {name} takes {} threads in a group, fewer than {}", p.maxTotalThreadsPerThreadgroup(), wide * LANES));
+        }
+        let (shared, own, most) = (shared.next_multiple_of(16), p.staticThreadgroupMemoryLength(), self.gpu.device.maxThreadgroupMemoryLength());
+        if own.saturating_add(shared) > most {
+            return err(format!("Metal: kernel {name} takes {} bytes of threadgroup memory in a group, where the GPU has {most}", own.saturating_add(shared)));
+        }
+        if !self.beside {
+            self.enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
         self.enc.setComputePipelineState(p);
         for (i, a) in args.iter().enumerate() {
             // SAFETY: the buffers outlive the pass (the command buffer holds its own reference to each until it completes); the constants are copied
@@ -341,27 +540,89 @@ impl Pass<'_> {
                 }
             }
         }
-        let (x, y, z) = groups;
-        if x == 0 || y == 0 || z == 0 {
-            return Ok(());
+        if shared > 0 {
+            // SAFETY: index 0 is the one threadgroup argument of the kernels that take one.
+            unsafe { self.enc.setThreadgroupMemoryLength_atIndex(shared, 0) };
         }
-        self.enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: x, height: y, depth: z }, MTLSize { width: LANES, height: 1, depth: 1 });
+        self.enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: x, height: y, depth: z }, MTLSize { width: wide * LANES, height: 1, depth: 1 });
         Ok(())
+    }
+
+    /// The products made for speed (products.metal) of `m`'s whole blocks of 64 rows: y [tokens, m.rows] = x [tokens, m.cols] times m turned. The tokens in
+    /// eights go by the kernel of many tokens, the most of them in the largest groups, and what is left by that of a few. The caller has held every buffer to
+    /// these numbers.
+    fn fast_product(&mut self, x: &Buf, m: &Fast, y: &Buf, tokens: usize) -> Result<()> {
+        // (each launch: its kernel, the tokens before it, its tokens, its groups and their SIMD groups)
+        let (blocks, mut at, mut launches) = (m.rows / 64, 0, Vec::new());
+        for (eights, wide) in [(4, TILES), (2, TILES), (1, TILES), (1, 2), (1, 1)] {
+            let group = 8 * eights * wide;
+            let n = (tokens - at) / group * group;
+            launches.push((format!("many_{}_{eights}", m.bits), at, n, (blocks, n / group), wide));
+            at += n;
+        }
+        let left = tokens - at;
+        let at_once = left.clamp(1, 4).next_power_of_two();
+        let (few, groups) = match m.bits {
+            16 => (format!("dense_few_{at_once}"), m.rows / DENSE_ROWS),
+            b => (format!("gq_few_{b}_{at_once}"), blocks),
+        };
+        launches.push((few, at, left, (groups, left.div_ceil(at_once)), parts_of(groups)));
+        self.beside(|p| {
+            launches.iter().filter(|l| l.2 > 0).try_for_each(|&(ref kernel, at, n, groups, wide)| {
+                let a = [
+                    Arg::At(x, 4 * at * m.cols),
+                    Arg::At(m.data, m.data_at),
+                    Arg::At(m.scales, m.scales_at),
+                    Arg::At(y, 4 * at * m.stride),
+                    Arg::U32(u(m.cols)?),
+                    Arg::U32(u(m.stride)?),
+                    Arg::U32(u(n)?),
+                ];
+                p.run_wide(kernel, &a, (groups.0, groups.1, 1), wide)
+            })
+        })
     }
 
     /// y [tokens, rows] = x [tokens, cols] w^T, w [rows, cols] of bf16 (`bf16`) or f32 values.
     pub fn matmul(&mut self, x: &Buf, w: &Buf, bf16: bool, y: &Buf, rows: usize, cols: usize, tokens: usize) -> Result<()> {
         let e = if bf16 { 2 } else { 4 };
         need("matmul", &[(x, 0, sz(&[4, tokens, cols]), "input"), (w, 0, sz(&[e, rows, cols]), "weights"), (y, 0, sz(&[4, tokens, rows]), "output")])?;
+        // (the rows in whole blocks of 64 by the products made for speed, where the columns are theirs: the rows left, every row otherwise, by the plain one)
+        let fast = if bf16 && cols % 16 == 0 { rows / 64 * 64 } else { 0 };
+        if fast > 0 {
+            self.fast_product(x, &Fast { bits: 16, data: w, data_at: 0, scales: w, scales_at: 0, rows: fast, cols, stride: rows }, y, tokens)?;
+        }
+        if fast == rows {
+            return Ok(());
+        }
         let k = if bf16 { "matmul_bf16" } else { "matmul_f32" };
-        self.run(k, &[Arg::B(x), Arg::B(w), Arg::B(y), Arg::U32(u(cols)?), Arg::U32(u(rows)?)], (rows, tokens, 1))
+        self.run(k, &[Arg::B(x), Arg::At(w, e * fast * cols), Arg::At(y, 4 * fast), Arg::U32(u(cols)?), Arg::U32(u(rows)?)], (rows - fast, tokens, 1))
     }
 
-    /// The RMS norm of `rows` rows of `dim` values of x (from byte `at`) into y, weight w [dim], mode as the kernel's.
+    /// The experts' gather over a dense stack w [experts O, cols] of bf16 or f32 values: y [pairs, O], pair j the row j / topk of x times expert ids[j]'s
+    /// matrix turned (an id past the last gives zeros).
     #[allow(clippy::too_many_arguments)]
-    pub fn rms_norm(&mut self, x: &Buf, at: usize, w: &Buf, y: &Buf, dim: usize, rows: usize, eps: f32, mode: u32) -> Result<()> {
-        need("rms_norm", &[(x, at, sz(&[4, dim, rows]), "input"), (w, 0, sz(&[4, dim]), "weight"), (y, 0, sz(&[4, dim, rows]), "output")])?;
-        self.run("rms_norm", &[Arg::At(x, at), Arg::B(w), Arg::B(y), Arg::U32(u(dim)?), Arg::F32(eps), Arg::U32(mode)], (rows, 1, 1))
+    pub fn gather(&mut self, x: &Buf, w: &DenseRef, ids: &Buf, y: &Buf, pairs: usize, topk: usize, experts: usize) -> Result<()> {
+        let o = expert_rows("gather", w.rows, pairs, topk, experts)?;
+        w.reach("gather")?;
+        need("gather", &[(x, 0, sz(&[4, pairs / topk, w.cols]), "input"), (ids, 0, sz(&[4, pairs]), "experts"), (y, 0, sz(&[4, pairs, o]), "output")])?;
+        let a = [Arg::B(x), Arg::B(w.buf), Arg::B(y), Arg::B(ids), Arg::U32(u(w.cols)?), Arg::U32(u(o)?), Arg::U32(u(experts)?), Arg::U32(u(topk)?)];
+        self.run(if w.bf16 { "gather_bf16" } else { "gather_f32" }, &a, (o, pairs, 1))
+    }
+
+    /// The rows of the dense embedding w [rows, cols] of the `n` tokens in `tokens`, each times `scale`: x [n, cols].
+    pub fn embed(&mut self, tokens: &Buf, w: &DenseRef, x: &Buf, n: usize, scale: f32) -> Result<()> {
+        w.reach("embed")?;
+        need("embed", &[(tokens, 0, sz(&[4, n]), "tokens"), (x, 0, sz(&[4, n, w.cols]), "output")])?;
+        let a = [Arg::B(tokens), Arg::B(w.buf), Arg::B(x), Arg::U32(u(w.cols)?), Arg::U32(u(w.rows)?), Arg::F32(scale)];
+        self.run(if w.bf16 { "embed_bf16" } else { "embed_f32" }, &a, (w.cols.div_ceil(LANES), n, 1))
+    }
+
+    /// The RMS norm of `rows` rows of `dim` values of x (from byte `at`) into y (from byte `to`), weight w [dim], mode as the kernel's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm(&mut self, x: &Buf, at: usize, w: &Buf, y: &Buf, to: usize, dim: usize, rows: usize, eps: f32, mode: u32) -> Result<()> {
+        need("rms_norm", &[(x, at, sz(&[4, dim, rows]), "input"), (w, 0, sz(&[4, dim]), "weight"), (y, to, sz(&[4, dim, rows]), "output")])?;
+        self.run("rms_norm", &[Arg::At(x, at), Arg::B(w), Arg::At(y, to), Arg::U32(u(dim)?), Arg::F32(eps), Arg::U32(mode)], (rows, 1, 1))
     }
 
     /// out = silu(g) u, n values.
@@ -387,25 +648,50 @@ impl Pass<'_> {
         self.run("rope", &a, (heads, tokens, 1))
     }
 
-    /// Rows of `width` values of src (one a token) into a cache of `ctx` rows at the tokens' positions (`pos`, each held below `ctx`).
-    pub fn kv_store(&mut self, src: &Buf, cache: &Buf, pos: &Buf, width: usize, tokens: usize, ctx: usize) -> Result<()> {
-        need("kv_store", &[(src, 0, sz(&[4, tokens, width]), "rows"), (cache, 0, sz(&[4, ctx, width]), "cache"), (pos, 0, sz(&[4, tokens]), "positions")])?;
-        below(pos, tokens, ctx, "kv_store")?;
-        self.run("kv_store", &[Arg::B(src), Arg::B(cache), Arg::B(pos), Arg::U32(u(width)?), Arg::U32(u(ctx)?)], (tokens, 1, 1))
+    /// The tokens of a batch of `n` that an earlier pass chose, taken on the GPU: token[i] = chosen[after[i]] where after[i] is one of that pass's `rows`
+    /// head rows; the others stay the host's.
+    pub fn take_chosen(&mut self, token: &Buf, after: &Buf, n: usize, chosen: &Buf, rows: usize) -> Result<()> {
+        need("take_chosen", &[(token, 0, sz(&[4, n]), "tokens"), (after, 0, sz(&[4, n]), "rows"), (chosen, 0, sz(&[4, rows]), "choices")])?;
+        self.run("take_chosen", &[Arg::B(token), Arg::B(after), Arg::B(chosen), Arg::U32(u(n)?), Arg::U32(u(rows)?)], over(n))
     }
 
-    /// `kv_store` of one row of a batch: row `row` of `src` and of `pos` into its own sequence's cache (a step of several sequences, a token each).
-    pub fn kv_store_row(&mut self, src: &Buf, cache: &Buf, pos: &Buf, width: usize, row: usize, ctx: usize) -> Result<()> {
-        let (sa, pa) = (sz(&[4, row, width]), sz(&[4, row]));
-        need("kv_store", &[(src, sa, sz(&[4, width]), "rows"), (cache, 0, sz(&[4, ctx, width]), "cache"), (pos, pa, 4, "positions")])?;
-        below(pos, row + 1, ctx, "kv_store")?;
-        self.run("kv_store", &[Arg::At(src, sa), Arg::B(cache), Arg::At(pos, pa), Arg::U32(u(width)?), Arg::U32(u(ctx)?)], (1, 1, 1))
+    /// The largest logit of each of `rows` rows of a head's products z [rows, width] over its first `vocab` entries, and the first entry that has it, by the
+    /// head's rule (`HeadRule`).
+    pub fn largest(&mut self, z: &Buf, chosen: &Buf, logit: &Buf, rows: usize, width: usize, vocab: usize, rule: HeadRule) -> Result<()> {
+        if vocab > width {
+            return err(format!("Metal largest: {vocab} entries of rows of {width}"));
+        }
+        need("largest", &[(z, 0, sz(&[4, rows, width]), "logits"), (chosen, 0, sz(&[4, rows]), "choices"), (logit, 0, sz(&[4, rows]), "largest")])?;
+        let HeadRule { rounds, scale, masked } = rule;
+        let a = [
+            Arg::B(z),
+            Arg::B(chosen),
+            Arg::B(logit),
+            Arg::U32(u(width)?),
+            Arg::U32(u(vocab)?),
+            Arg::U32(rounds),
+            Arg::F32(scale),
+            Arg::U32(masked.0),
+            Arg::U32(masked.1),
+            Arg::F32(crate::runtime::kinds::Head::MASKED),
+        ];
+        self.run_wide("largest", &a, (rows, 1, 1), PARTS)
     }
 
-    /// `attention` (or `attention_ws`, with a window or sinks) of one row of a batch: the queries, the output and the position of row `row`, over its
-    /// own sequence's caches.
+    /// Rows of `width` values of src (one a token, the tokens `run` of the batch) into their sequence's cache of `ctx` rows at the tokens' positions (`pos`,
+    /// each held below `ctx`).
+    pub fn kv_store(&mut self, src: &Buf, cache: &Buf, pos: &Buf, width: usize, run: Range<usize>, ctx: usize) -> Result<()> {
+        let (n, sa, pa) = (run.len(), sz(&[4, run.start, width]), sz(&[4, run.start]));
+        need("kv_store", &[(src, sa, sz(&[4, n, width]), "rows"), (cache, 0, sz(&[4, ctx, width]), "cache"), (pos, pa, sz(&[4, n]), "positions")])?;
+        below(pos, run, ctx, "kv_store")?;
+        self.run("kv_store", &[Arg::At(src, sa), Arg::B(cache), Arg::At(pos, pa), Arg::U32(u(width)?), Arg::U32(u(ctx)?)], (n, 1, 1))
+    }
+
+    /// Causal attention of the tokens `run` of the batch, at rising positions of one sequence, over its caches of `ctx` positions (each token's below it): `heads`
+    /// query heads over `kv` key heads (heads a multiple of kv), heads of `hd` (values `vd`, at most 256), under a window (0: every position) and with a
+    /// learned sink a head where given. The tokens in eights go by the kernel of a prompt's, what is left of them by that of a few.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_row(
+    pub fn attention(
         &mut self,
         q: &Buf,
         kc: &Buf,
@@ -413,7 +699,7 @@ impl Pass<'_> {
         out: &Buf,
         pos: &Buf,
         shape: AttnShape,
-        row: usize,
+        run: Range<usize>,
         ctx: usize,
         window: usize,
         sinks: Option<&Buf>,
@@ -422,130 +708,83 @@ impl Pass<'_> {
         if heads == 0 || kv == 0 || hd == 0 || vd == 0 || heads % kv != 0 || vd > 256 {
             return err(format!("Metal attention: {heads} query heads over {kv} key heads of {hd} (values {vd})"));
         }
-        let (qa, oa, pa) = (sz(&[4, row, heads, hd]), sz(&[4, row, heads, vd]), sz(&[4, row]));
+        let (n, at) = (run.len(), run.start);
+        let (qa, oa, pa) = (sz(&[4, at, heads, hd]), sz(&[4, at, heads, vd]), sz(&[4, at]));
+        // (the kernel of a prompt's tokens reads eight positions at a time: a cache that ends inside eight holds them all, `cache_rows`)
+        let eights = if super::in_eights(hd, vd) { n / 8 * 8 } else { 0 };
+        let width = if hd.max(vd) <= 64 { 8 } else { 16 };
+        let rows = if eights > 0 { cache_rows(ctx) } else { ctx };
         need(
             "attention",
             &[
-                (q, qa, sz(&[4, heads, hd]), "queries"),
-                (kc, 0, sz(&[4, ctx, kv, hd]), "keys"),
-                (vc, 0, sz(&[4, ctx, kv, vd]), "values"),
-                (out, oa, sz(&[4, heads, vd]), "output"),
-                (pos, pa, 4, "positions"),
+                (q, qa, sz(&[4, n, heads, hd]), "queries"),
+                (kc, 0, sz(&[4, rows, kv, hd]), "keys"),
+                (vc, 0, sz(&[4, rows, kv, vd]), "values"),
+                (out, oa, sz(&[4, n, heads, vd]), "output"),
+                (pos, pa, sz(&[4, n]), "positions"),
                 (sinks.unwrap_or(pos), 0, if sinks.is_some() { sz(&[4, heads]) } else { 0 }, "sinks"),
             ],
         )?;
-        below(pos, row + 1, ctx, "attention")?;
-        let head = [Arg::At(q, qa), Arg::B(kc), Arg::B(vc), Arg::At(out, oa), Arg::At(pos, pa)];
-        let dims = [Arg::U32(u(heads)?), Arg::U32(u(kv)?), Arg::U32(u(hd)?), Arg::U32(u(vd)?), Arg::F32(scale)];
-        match (window, sinks) {
-            (0, None) => {
-                let a: Vec<Arg> = head.into_iter().chain(dims).chain([Arg::U32(u(ctx)?)]).collect();
-                self.run("attention", &a, (heads, 1, 1))
-            }
-            _ => {
-                let tail = [Arg::U32(u(window)?), Arg::B(sinks.unwrap_or(pos)), Arg::U32(sinks.is_some() as u32), Arg::U32(u(ctx)?)];
-                let a: Vec<Arg> = head.into_iter().chain(dims).chain(tail).collect();
-                self.run("attention_ws", &a, (heads, 1, 1))
-            }
+        below(pos, run, ctx, "attention")?;
+        if pos.read::<u32>()[at..at + n].windows(2).any(|w| w[1] <= w[0]) {
+            return err("Metal attention: a run of tokens whose positions do not rise");
         }
-    }
-
-    /// Causal attention of `heads` query heads over `kv` key heads (heads a multiple of kv), heads of `hd` (values `vd`, at most 256), the caches of `ctx`
-    /// positions, each token's position (`pos`) below `ctx`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn attention(&mut self, q: &Buf, kc: &Buf, vc: &Buf, out: &Buf, pos: &Buf, shape: AttnShape, tokens: usize, ctx: usize) -> Result<()> {
-        let AttnShape { heads, kv, hd, vd, scale } = shape;
-        if heads == 0 || kv == 0 || hd == 0 || vd == 0 || heads % kv != 0 || vd > 256 {
-            return err(format!("Metal attention: {heads} query heads over {kv} key heads of {hd} (values {vd})"));
-        }
-        need(
-            "attention",
-            &[
-                (q, 0, sz(&[4, tokens, heads, hd]), "queries"),
-                (kc, 0, sz(&[4, ctx, kv, hd]), "keys"),
-                (vc, 0, sz(&[4, ctx, kv, vd]), "values"),
-                (out, 0, sz(&[4, tokens, heads, vd]), "output"),
-                (pos, 0, sz(&[4, tokens]), "positions"),
-            ],
-        )?;
-        below(pos, tokens, ctx, "attention")?;
-        let a = [
-            Arg::B(q),
-            Arg::B(kc),
-            Arg::B(vc),
-            Arg::B(out),
-            Arg::B(pos),
-            Arg::U32(u(heads)?),
-            Arg::U32(u(kv)?),
-            Arg::U32(u(hd)?),
-            Arg::U32(u(vd)?),
-            Arg::F32(scale),
-            Arg::U32(u(ctx)?),
+        let sizes = [heads, kv, hd, vd].map(u);
+        let [h, k, hdw, vdw] = sizes;
+        let (h, k, hdw, vdw) = (h?, k?, hdw?, vdw?);
+        // (each launch: its kernel, the tokens before it, its groups, their SIMD groups and memory, the query heads of each key head before its own)
+        let pairs = eights / 16 * 16;
+        let mut launches = vec![
+            (format!("attention_many_{width}_2"), 0, (pairs / 16, heads), 1, 0, 0),
+            (format!("attention_many_{width}_1"), pairs, ((eights - pairs) / 8, heads), 1, 0, 0),
         ];
-        self.run("attention", &a, (heads, tokens, 1))
-    }
-
-    /// Causal attention as `attention`, a query reading the last `window` positions of the cache (0: all of them) and, where `sinks` is given, a learned
-    /// logit a head (sinks [heads]) in its softmax.
-    #[allow(clippy::too_many_arguments)]
-    pub fn attention_ws(
-        &mut self,
-        q: &Buf,
-        kc: &Buf,
-        vc: &Buf,
-        out: &Buf,
-        pos: &Buf,
-        shape: AttnShape,
-        tokens: usize,
-        ctx: usize,
-        window: usize,
-        sinks: Option<&Buf>,
-    ) -> Result<()> {
-        let AttnShape { heads, kv, hd, vd, scale } = shape;
-        if heads == 0 || kv == 0 || hd == 0 || vd == 0 || heads % kv != 0 || vd > 256 {
-            return err(format!("Metal attention_ws: {heads} query heads over {kv} key heads of {hd} (values {vd})"));
+        let (last, a_key) = (pos.read::<u32>()[at..at + n].last().map_or(0, |&p| p as usize), heads / kv);
+        let mut skip = 0;
+        while skip < a_key {
+            let some = super::HEADS_AT_ONCE.into_iter().find(|&h| h <= a_key - skip).unwrap_or(1);
+            let wide = super::attention_parts(kv, some, vd, if window == 0 { last + 1 } else { window.min(last + 1) });
+            launches.push((format!("attention_few_{some}"), eights, (kv, n - eights), wide, 4 * wide * some * vd, skip));
+            skip += some;
         }
-        need(
-            "attention_ws",
-            &[
-                (q, 0, sz(&[4, tokens, heads, hd]), "queries"),
-                (kc, 0, sz(&[4, ctx, kv, hd]), "keys"),
-                (vc, 0, sz(&[4, ctx, kv, vd]), "values"),
-                (out, 0, sz(&[4, tokens, heads, vd]), "output"),
-                (pos, 0, sz(&[4, tokens]), "positions"),
-                (sinks.unwrap_or(pos), 0, if sinks.is_some() { sz(&[4, heads]) } else { 0 }, "sinks"),
-            ],
-        )?;
-        below(pos, tokens, ctx, "attention_ws")?;
-        let a = [
-            Arg::B(q),
-            Arg::B(kc),
-            Arg::B(vc),
-            Arg::B(out),
-            Arg::B(pos),
-            Arg::U32(u(heads)?),
-            Arg::U32(u(kv)?),
-            Arg::U32(u(hd)?),
-            Arg::U32(u(vd)?),
-            Arg::F32(scale),
-            Arg::U32(u(window)?),
-            Arg::B(sinks.unwrap_or(pos)),
-            Arg::U32(sinks.is_some() as u32),
-            Arg::U32(u(ctx)?),
-        ];
-        self.run("attention_ws", &a, (heads, tokens, 1))
+        self.beside(|p| {
+            launches.iter().filter(|l| l.2 .0 > 0 && l.2 .1 > 0).try_for_each(|&(ref kernel, from, groups, wide, shared, skip)| {
+                let a = [
+                    Arg::At(q, qa + sz(&[4, from, heads, hd])),
+                    Arg::B(kc),
+                    Arg::B(vc),
+                    Arg::At(out, oa + sz(&[4, from, heads, vd])),
+                    Arg::At(pos, pa + 4 * from),
+                    Arg::U32(h),
+                    Arg::U32(k),
+                    Arg::U32(hdw),
+                    Arg::U32(vdw),
+                    Arg::F32(scale),
+                    Arg::U32(u(ctx)?),
+                    Arg::U32(u(window)?),
+                    Arg::B(sinks.unwrap_or(pos)),
+                    Arg::U32(sinks.is_some() as u32),
+                    Arg::U32(u(skip)?),
+                ];
+                p.run_with(kernel, &a, (groups.0, groups.1, 1), wide, shared)
+            })
+        })
     }
 
     /// The format kernels' launches (formats.metal): each holds the pack's buffers to the bytes its shape's steps reach (`pack_reach`), the
     /// activations and the output to the rows, columns and tokens, before the kernel runs. A tiered block or a 12-bit run is read only below the aux
     /// buffer's own length, which the launch passes (not a number from the file).
     pub fn gq_product(&mut self, x: &Buf, p: &PackRef, y: &Buf, tokens: usize, row0: usize, n: usize) -> Result<()> {
-        let steps = pack_reach("gq_product", p)?;
+        pack_reach("gq_product", p)?;
         if row0 % 64 != 0 || n % 64 != 0 || row0.checked_add(n).is_none_or(|e| e > p.rows) {
             return err(format!("Metal gq_product: rows {row0} to {} of a pack of {}", row0.saturating_add(n), p.rows));
         }
         need("gq_product", &[(x, 0, sz(&[4, tokens, p.cols]), "input"), (y, 0, sz(&[4, tokens, n]), "output")])?;
-        let _ = steps;
+        if matches!(p.fmt, 4..=6) {
+            // (a step's bytes and a pair of steps' scales, by which a part's first row is found)
+            let (step, first) = (128 * p.fmt as usize, row0 / 64 * (p.cols / 16));
+            let m = Fast { bits: p.fmt, data: p.data, data_at: first * step, scales: p.aux, scales_at: first / 2 * 128, rows: n, cols: p.cols, stride: n };
+            return self.fast_product(x, &m, y, tokens);
+        }
         let a = [
             Arg::B(x),
             Arg::B(p.data),
@@ -563,6 +802,27 @@ impl Pass<'_> {
             Arg::U32(u(row0 / 64)?),
         ];
         self.run("gq_product", &a, (n / 64, tokens.div_ceil(8), 1))
+    }
+
+    /// The rows of the embedding `p`, a pack in a block layout, of the `n` tokens in `tokens`, each times `scale`: x [n, cols].
+    pub fn gq_embed(&mut self, tokens: &Buf, p: &PackRef, x: &Buf, n: usize, scale: f32) -> Result<()> {
+        pack_reach("gq_embed", p)?;
+        if !BLOCK_LAYOUTS.contains(&p.fmt) {
+            return err("Metal gq_embed: an embedding in a layout that is not a block one");
+        }
+        need("gq_embed", &[(tokens, 0, sz(&[4, n]), "tokens"), (x, 0, sz(&[4, n, p.cols]), "output")])?;
+        let a = [
+            Arg::B(tokens),
+            Arg::B(p.data),
+            Arg::B(p.aux),
+            Arg::B(x),
+            Arg::U32(u(p.cols)?),
+            Arg::U32(u(p.rows)?),
+            Arg::U32(p.fmt),
+            Arg::U32(p.words[0]),
+            Arg::F32(scale),
+        ];
+        self.run("gq_embed", &a, (p.cols / 32, n, 1))
     }
 
     /// The pack decoded to bf16 into out [rows, cols].
@@ -589,9 +849,9 @@ impl Pass<'_> {
     #[allow(clippy::too_many_arguments)]
     pub fn gq_gather(&mut self, x: &Buf, p: &PackRef, ids: &Buf, y: &Buf, pairs: usize, topk: usize, experts: usize) -> Result<()> {
         pack_reach("gq_gather", p)?;
-        let o = if experts > 0 && p.rows % experts == 0 { p.rows / experts } else { 0 };
-        if o == 0 || o % 64 != 0 || topk == 0 || pairs % topk != 0 {
-            return err(format!("Metal gq_gather: {pairs} pairs, {topk} a token, over {experts} experts of a pack of {} rows", p.rows));
+        let o = expert_rows("gq_gather", p.rows, pairs, topk, experts)?;
+        if o % 64 != 0 {
+            return err(format!("Metal gq_gather: an expert of {o} rows, not whole row blocks of 64"));
         }
         need("gq_gather", &[(x, 0, sz(&[4, pairs / topk, p.cols]), "input"), (ids, 0, sz(&[4, pairs]), "experts"), (y, 0, sz(&[4, pairs, o]), "output")])?;
         let a = [
@@ -661,6 +921,26 @@ impl Pass<'_> {
         Ok(())
     }
 
+    /// The rows of the MLX affine embedding `p` of the `n` tokens in `tokens`, each times `scale`: x [n, cols].
+    pub fn gq_affine_embed(&mut self, tokens: &Buf, p: &AfRef, x: &Buf, n: usize, scale: f32) -> Result<()> {
+        affine_reach("gq_affine_embed", p)?;
+        need("gq_affine_embed", &[(tokens, 0, sz(&[4, n]), "tokens"), (x, 0, sz(&[4, n, p.cols]), "output")])?;
+        let a = [
+            Arg::B(tokens),
+            Arg::B(p.codes),
+            Arg::B(p.scales),
+            Arg::B(p.biases),
+            Arg::B(x),
+            Arg::U32(u(p.cols)?),
+            Arg::U32(u(p.rows)?),
+            Arg::U32(p.bits),
+            Arg::U32(u(p.group)?),
+            Arg::U32(p.dt),
+            Arg::F32(scale),
+        ];
+        self.run("gq_affine_embed", &a, (p.cols / 32, n, 1))
+    }
+
     /// y [tokens, rows] = x [tokens, cols] times the MLX affine matrix `p` turned.
     pub fn gq_affine_product(&mut self, x: &Buf, p: &AfRef, y: &Buf, tokens: usize) -> Result<()> {
         affine_reach("gq_affine_product", p)?;
@@ -696,9 +976,9 @@ impl Pass<'_> {
         (width, at): (usize, usize),
     ) -> Result<()> {
         affine_reach("gq_affine_gather", p)?;
-        let o = if experts > 0 && p.rows % experts == 0 { p.rows / experts } else { 0 };
-        if o == 0 || topk == 0 || pairs % topk != 0 || at.checked_add(o).is_none_or(|e| e > width) {
-            return err(format!("Metal gq_affine_gather: {pairs} pairs, {topk} a token, over {experts} experts of {} rows, at {at} of {width}", p.rows));
+        let o = expert_rows("gq_affine_gather", p.rows, pairs, topk, experts)?;
+        if at.checked_add(o).is_none_or(|e| e > width) {
+            return err(format!("Metal gq_affine_gather: an expert's {o} rows at {at} of {width}"));
         }
         need(
             "gq_affine_gather",
@@ -773,35 +1053,34 @@ impl Pass<'_> {
         self.run("moe_sum", &a, (d.div_ceil(LANES), tokens, 1))
     }
 
-    /// The pass committed and waited for: every kernel's writes are in its buffers when this returns. A wait has the GPU's deadline (`DEADLINE`): the
-    /// status is read until the buffer is done or has failed. A pass that failed or did not end in time is a lost device (`lost`): its kernels may still
-    /// write what it was given, so nothing that ran it is to be used again.
-    pub fn wait(self) -> Result<()> {
-        self.wait_within(DEADLINE)
-    }
-
-    /// `wait` with the deadline `within` (a model's pass: from its expected time, `PassCost::deadline`).
-    pub fn wait_within(mut self, within: std::time::Duration) -> Result<()> {
+    /// The pass given to the GPU, not waited for.
+    pub fn commit(mut self) -> Flying {
         self.ended = true;
         self.enc.endEncoding();
         self.cmd.commit();
-        let t0 = std::time::Instant::now();
-        let deadline = within.min(std::time::Duration::from_micros(self.gpu.deadline_us.load(std::sync::atomic::Ordering::Relaxed)));
-        loop {
-            match self.cmd.status() {
-                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error => break,
-                _ if t0.elapsed() >= deadline => {
-                    return Err(lost(format!("a pass did not end within {:.3} s (a kernel that does not finish)", deadline.as_secs_f64())));
-                }
-                _ => std::thread::sleep(std::time::Duration::from_micros(50)),
-            }
-        }
-        match self.cmd.status() {
-            MTLCommandBufferStatus::Completed => Ok(()),
-            s => Err(lost(format!(
-                "a pass ended {s:?}: {}",
-                self.cmd.error().map_or_else(|| "no error said".to_string(), |e| e.localizedDescription().to_string())
-            ))),
-        }
+        Flying { cmd: self.cmd.clone(), most: std::time::Duration::from_micros(self.gpu.deadline_us.load(std::sync::atomic::Ordering::Relaxed)) }
+    }
+
+    /// The pass given to the GPU and waited for (`Flying::wait`), at most `DEADLINE`.
+    pub fn wait(self) -> Result<()> {
+        self.commit().wait(DEADLINE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Gpu;
+    use objc2_metal::MTLDevice;
+
+    /// A launch whose arrays and memory of its own size are together past the GPU's threadgroup memory is refused by name, with both numbers, before
+    /// anything is encoded: four query heads of 128 values in 16 parts, 32 KiB beside the kernel's own 512 bytes.
+    #[test]
+    fn a_metal_launch_past_the_threadgroup_memory_is_refused() {
+        let g = Gpu::open().unwrap();
+        let most = g.device.maxThreadgroupMemoryLength();
+        let mut p = g.pass().unwrap();
+        let e = p.run_with("attention_few_4", &[], (1, 1, 1), 16, most).unwrap_err();
+        assert!(e.msg.contains("attention_few_4") && e.msg.contains(&format!("{} bytes", most + 512)) && e.msg.contains(&format!("has {most}")), "{}", e.msg);
+        p.wait().unwrap();
     }
 }

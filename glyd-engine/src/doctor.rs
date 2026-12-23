@@ -321,16 +321,16 @@ pub const NO_GPU: &str = "none found: models run on the CPU backend here (correc
 pub const MAC_GPU: &str = "none the engine runs on: on a Mac whose GPU Metal does not name, models run on the CPU backend (correct and slow)";
 
 /// The GPU line's fix on a Mac: nothing to install (no NVIDIA driver is for it); where the Metal backend stands.
-pub const MAC_GPU_FIX: &str = "Nothing to install: a model of dense attention and MLP blocks runs on the Apple GPU (the Metal backend: correct first, not tuned yet); the other kinds run on the CPU backend, and --device cpu runs any model there";
+pub const MAC_GPU_FIX: &str = "Nothing to install: a dense model, or a plain mixture of experts, runs on the Apple GPU (the Metal backend) at penguin, kestrel, linnet and wren; the other kinds run on the CPU backend, and --device cpu runs any model there";
 
 /// The GPU line's words where no GPU is usable, and its fix, on the system `os` (`std::env::consts::OS`): a Mac's say the CPU backend runs the models
-/// and Metal runs the dense ones, never an NVIDIA driver to install, with the Apple GPU Metal found (its unified memory of `total` bytes and its working-set
+/// and Metal runs those it can, never an NVIDIA driver to install, with the Apple GPU Metal found (its unified memory of `total` bytes and its working-set
 /// limit); elsewhere the failure matrix's (`MATRIX[0]`).
 pub fn no_gpu_words(os: &str, found: String, apple: Option<&crate::runtime::metal::AppleGpu>, total: Option<u64>) -> (String, &'static str) {
     match (os == "macos", apple) {
         (true, Some(g)) => (
             format!(
-                "{}; dense models run on it (the Metal backend: correct first, not tuned yet), the other kinds on the CPU backend (correct and slow)",
+                "{}; dense models and plain mixtures of experts run on it (the Metal backend), the other kinds on the CPU backend (correct and slow)",
                 g.line(total)
             ),
             MAC_GPU_FIX,
@@ -611,7 +611,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     });
     let metal = match (f.os == "macos", &f.apple) {
         (true, Some(g)) => format!(
-            "detected ({}, working-set limit {}), built: it runs models of dense attention and MLP blocks at the lossless level (correct first, not tuned yet); {}",
+            "detected ({}, working-set limit {}), built: it runs dense models and plain mixtures of experts at penguin, kestrel, linnet and wren; {}",
             g.name,
             crate::ui::gib(g.working_set),
             crate::runtime::metal::RAISE
@@ -1358,7 +1358,9 @@ mod tests {
             Some(crate::runtime::metal::AppleGpu { name: "Apple M1 Max".into(), unified: true, working_set: 22 << 30, allocated: 0, max_buffer: 16 << 30 });
         let m = get(&checks(&f), "backend-metal")[0].found.clone();
         assert!(
-            m.starts_with("detected (Apple M1 Max, working-set limit 22") && m.contains("built: it runs models of dense") && m.contains("iogpu.wired_limit_mb"),
+            m.starts_with("detected (Apple M1 Max, working-set limit 22")
+                && m.contains("built: it runs dense models and plain mixtures of experts at penguin")
+                && m.contains("iogpu.wired_limit_mb"),
             "{m}"
         );
     }
@@ -1458,7 +1460,7 @@ mod tests {
             g.status == Status::Note && g.found.starts_with("Apple M1 Max (Metal): unified memory (64") && g.found.contains("working-set limit 22"),
             "{g:?}"
         );
-        assert!(g.found.contains("CPU backend") && g.found.contains("dense models run on it (the Metal backend"), "{g:?}");
+        assert!(g.found.contains("CPU backend") && g.found.contains("dense models and plain mixtures of experts run on it (the Metal backend)"), "{g:?}");
         let mut f = healthy();
         f.gpus = Ok(Vec::new());
         let g = get(&checks(&f), "gpu")[0].clone();

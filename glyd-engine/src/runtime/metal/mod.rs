@@ -61,17 +61,19 @@ pub fn runs(c: &crate::runtime::config::ModelConfig) -> crate::ffi::Result<()> {
     }
 }
 
-/// The model in `dir` on the Apple GPU (`model::MetalModel`), for sequences of up to `ctx` tokens, `users` at once; a Mac's build alone. A directory that
-/// stands for an MLX checkpoint (`quantized::Native::open`) is the checkpoint's own matrices as its files store them.
+/// The model in `dir` on the Apple GPU (`model::MetalModel`), for sequences of up to `ctx` tokens, `users` at once; a Mac's build alone: a release's own
+/// tensors, a save's packs where it is one (glyd.json: a lossy level's), or, of a directory that stands for an MLX checkpoint (`quantized::Native::open`),
+/// the checkpoint's own matrices as its files store them.
 pub fn load(dir: &std::path::Path, c: &crate::runtime::config::ModelConfig, ctx: usize, users: usize) -> crate::ffi::Result<Box<dyn crate::conv::Gen>> {
     #[cfg(target_os = "macos")]
     {
         let gpu = std::sync::Arc::new(gpu::Gpu::open()?);
         let mut m = match crate::quantized::Native::open(dir).map_err(|r| crate::ffi::Error(r.what))? {
             Some(n) => model::MetalModel::load_native(gpu, dir, &n, c, ctx)?.0,
+            None if dir.join("glyd.json").exists() => model::MetalModel::load_saved(gpu, dir, c, ctx)?.0,
             None => model::MetalModel::load(gpu, dir, c, ctx)?,
         };
-        m.set_users(users);
+        m.set_users(users)?;
         Ok(Box::new(m))
     }
     #[cfg(not(target_os = "macos"))]
@@ -89,21 +91,50 @@ pub fn budget(g: &AppleGpu, free: u64) -> u64 {
 
 /// What one pass of the Metal backend costs, so that a pass is bounded by construction: its prompt chunk is sized from it when the model loads, a pass
 /// is waited for a generous multiple of it, and a model and context whose smallest pass is too long are refused at load (`chunk`). The figures are an
-/// Apple M4's (10-core GPU) with the backend's kernels as they are (untuned): a 512-token chunk's products took about 4.7 s per billion parameters, and
-/// its attention 1.4 s a layer of 2,560 query widths at 8,192 positions and 8.3 s at 32,768 (the larger rate is taken). A slower Apple GPU is held by the
-/// deadline's factor.
+/// Apple M4's (10-core GPU), each kernel alone; a slower Apple GPU is held by the deadline's factor.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PassCost {
-    /// The parameters a token's products read (every matrix but the embedding's; of a mixture of experts the chosen experts').
+    /// The parameters a token's products read (every matrix but the embedding's; of a mixture of experts the chosen experts'), those that go by a plain
+    /// kernel counted `PLAIN` or `PLAIN_PACK` times.
     pub params: f64,
-    /// Each attention layer's query width (heads times a head's width) and its window (0: every position).
+    /// Each attention layer's query width (heads times a head's width; `attn_width`) and its window (0: every position).
     pub attn: Vec<(f64, usize)>,
 }
 
-/// Seconds a token's product takes per parameter (4.7 s / (512 tokens x 1e9)).
-pub const PRODUCT_S: f64 = 9.2e-12;
-/// Seconds a token's attention takes per position per query width (8.3 s / (512 tokens x 32,768 positions x 2,560)).
-pub const ATTN_S: f64 = 1.95e-10;
+/// Seconds a prompt token's product takes per parameter by the kernels made for speed (products.metal): 512 tokens x [8192, 2560] in 6.6 to 6.9 ms.
+pub const PRODUCT_S: f64 = 6.5e-13;
+/// How many times that a parameter costs by the plain kernels: a dense matrix of f32 values, or of columns not in sixteens (4.7 s for 512 tokens x 1e9);
+/// a pack of a layout with no kernel of its own, or experts gathered (0.85 s for 8 tokens x 3.7e9).
+pub const PLAIN: f64 = 14.0;
+pub const PLAIN_PACK: f64 = 45.0;
+/// Seconds a prompt token's attention takes per position per query width (110.5 ms for 512 tokens x 32,768 positions x 2,560), and how many times that
+/// where the heads are not of the prompt's kernel (90.8 ms for 512 tokens x 3,728 positions x 2,560).
+pub const ATTN_S: f64 = 2.6e-12;
+pub const PLAIN_ATTN: f64 = 7.0;
+/// A pass of fewer tokens costs no more than one of this many: it waits for the memory, not for the arithmetic (one token x [8192, 2560] in bf16: 0.40 ms).
+pub const FEW: usize = 32;
+/// Whether heads of `hd` values (their values' `vd`) are those of the attention made for a prompt's tokens: whole eights, at most 128.
+pub fn in_eights(hd: usize, vd: usize) -> bool {
+    hd % 8 == 0 && vd % 8 == 0 && hd.max(vd) <= 128
+}
+
+/// The query heads of one key head that a launch of attention.metal's `attention_few` takes together, the most first: each reads the key head's rows once.
+pub const HEADS_AT_ONCE: [usize; 6] = [8, 5, 4, 3, 2, 1];
+/// The most parts of `attention_few` (its AT_PARTS), and the threadgroup memory every Apple GPU has at least: the parts are counted by this and not by
+/// the machine's, so that their sums are added in one order on all of them.
+const ATTENTION_PARTS: usize = 16;
+const THREADGROUP_BYTES: usize = 32 << 10;
+
+/// The parts `attention_few` cuts `positions` in, for `heads` query heads taken together on each of `kv` key heads, their values `vd` wide: enough SIMD
+/// groups that the GPU's cores keep reading (128 in all), each of at least 32 positions, whose sums (heads x vd values a part) fit beside the kernel's own
+/// two values a head and part. Measured on an Apple M4 for 8 key heads of 5 query heads of 64 values at 3,728 positions: 4 parts read 49 GB/s, 8 parts 73,
+/// 16 parts 92; at 256 positions 8 parts take 0.028 ms and 16 0.036.
+pub fn attention_parts(kv: usize, heads: usize, vd: usize, positions: usize) -> usize {
+    let fit = (THREADGROUP_BYTES - 4 * 2 * ATTENTION_PARTS * heads) / (4 * heads * vd).max(1);
+    let most = fit.min(positions / 32).clamp(1, ATTENTION_PARTS);
+    128usize.div_ceil(kv).next_power_of_two().min(1 << most.ilog2())
+}
+
 /// The time a prompt chunk's pass is sized to stay under.
 pub const PASS_TARGET_S: f64 = 10.0;
 /// A pass is waited for this many times its expected time, and never less than `DEADLINE_FLOOR_S`.
@@ -116,7 +147,13 @@ impl PassCost {
     /// The expected seconds of a pass of `tokens` tokens whose last position is `positions` (each token's attention read as the last's: an upper bound).
     pub fn seconds(&self, tokens: usize, positions: usize) -> f64 {
         let attn: f64 = self.attn.iter().map(|&(w, win)| w * (if win > 0 { positions.min(win) } else { positions }) as f64).sum();
-        tokens as f64 * (PRODUCT_S * self.params + ATTN_S * attn)
+        tokens.max(FEW) as f64 * (PRODUCT_S * self.params + ATTN_S * attn)
+    }
+
+    /// The query width `attn` counts of `heads` heads of `hd` values (their values' `vd`).
+    pub fn attn_width(heads: usize, hd: usize, vd: usize) -> f64 {
+        let eights = in_eights(hd, vd);
+        (heads * hd.max(vd)) as f64 * if eights { 1.0 } else { PLAIN_ATTN }
     }
 
     /// How long a pass of `tokens` tokens up to position `positions` is waited for before the GPU is taken as lost.
@@ -148,11 +185,11 @@ impl PassCost {
             .blocks
             .iter()
             .filter_map(|b| match &b.body {
-                Body::Mixer(Mixer::Attention(a)) => Some(((a.heads * a.head_dim.max(a.v_head_dim)) as f64, a.window.unwrap_or(0))),
+                Body::Mixer(Mixer::Attention(a)) => Some((Self::attn_width(a.heads, a.head_dim, a.v_head_dim), a.window.unwrap_or(0))),
                 _ => None,
             })
             .collect();
-        PassCost { params: sh.dense + sh.head + routed, attn }
+        PassCost { params: sh.dense + sh.head + PLAIN_PACK * routed, attn }
     }
 }
 
@@ -236,31 +273,50 @@ mod tests {
     use super::PassCost;
 
     /// The cost of a pass against the M4's measurements (Granite 4.2 3B: 3.7e9 parameters, 40 attention layers of 2,560 query widths): a 512-token chunk's
-    /// pass at 8,192 positions measured about 73 s (4.7 s x 3.7 + 40 x 1.4) and at 32,768 about 349 s (4.7 x 3.7 + 40 x 8.3); the estimate is at or above
-    /// each, by at most half. The chunk is sized so its pass is under the target: 512 tokens would pass the old 120-second constant at 32,768 positions,
-    /// and the chunk there is a few tokens, its deadline the floor. A 27B model of 64 layers of 5,120 passes 120 s on its first 512-token chunk; its chunk is
-    /// smaller. A context whose one-token pass is past the most is refused in words.
+    /// products take about 1.2 s, its attention 40 x 11.4 ms at 3,728 positions and 40 x 110.5 ms at 32,768; the estimate is at or above their sum, by at
+    /// most half. The chunk is sized so its pass is under the target: whole for Granite in a context of 32,768 tokens, less for a model whose matrices go by
+    /// the plain kernels, and for a 27B model of 64 layers of 5,120 in a long context. A context whose one-token pass is past the most is refused in words.
     #[test]
     fn a_pass_is_sized_under_its_deadline_by_the_measured_rates() {
         let granite = PassCost { params: 3.7e9, attn: vec![(2560.0, 0); 40] };
-        for (positions, measured) in [(8192, 4.7 * 3.7 + 40.0 * 1.4), (32768, 4.7 * 3.7 + 40.0 * 8.3)] {
+        for (positions, measured) in [(3728, 1.2 + 40.0 * 0.0114), (32768, 1.2 + 40.0 * 0.1105)] {
             let e = granite.seconds(512, positions);
-            assert!(e >= measured * 0.95 && e <= measured * 1.5, "{positions}: {e:.0} s against {measured:.0} s");
+            assert!(e >= measured * 0.95 && e <= measured * 1.5, "{positions}: {e:.2} s against {measured:.2} s");
         }
-        assert!(granite.seconds(512, 32768) > 120.0, "the old constant would trip");
-        let t = granite.chunk(32768, 512).unwrap();
-        assert!(t < 512 && granite.seconds(t, 32768) <= super::PASS_TARGET_S, "{t}");
-        assert_eq!(granite.deadline(t, 32768), std::time::Duration::from_secs_f64(super::DEADLINE_FLOOR_S));
-        assert_eq!(granite.chunk(512, 512).unwrap(), 128);
-        assert_eq!(PassCost { params: 1e8, attn: vec![(1024.0, 0); 12] }.chunk(4096, 512).unwrap(), 512);
+        // (a token alone: about 0.070 s in bf16, by the memory's rate)
+        assert!(granite.seconds(1, 64) >= 0.070 && granite.seconds(1, 64) == granite.seconds(super::FEW, 64));
+        assert_eq!(granite.chunk(32768, 512).unwrap(), 512);
+        assert_eq!(granite.deadline(512, 512), std::time::Duration::from_secs_f64(super::DEADLINE_FLOOR_S));
+        let plain = PassCost { params: super::PLAIN_PACK * 3.7e9, ..granite.clone() };
+        let t = plain.chunk(512, 512).unwrap();
+        assert!(t < 512 && plain.seconds(t, 512) <= super::PASS_TARGET_S, "{t}");
+        assert!(plain.deadline(512, 512).as_secs_f64() > super::DEADLINE_FLOOR_S);
         let big = PassCost { params: 27e9, attn: vec![(5120.0, 0); 64] };
-        assert!(big.seconds(512, 512) > 120.0);
-        assert!(big.chunk(512, 512).unwrap() < 512);
+        assert!(big.chunk(512, 512).unwrap() == 512 && big.chunk(32768, 512).unwrap() < 512);
         let e = granite.chunk(1 << 23, 512).unwrap_err();
         assert!(e.msg.contains("a shorter context"), "{}", e.msg);
         // (a sliding window's attention reads its window, not the context)
         let windowed = PassCost { params: 3.7e9, attn: vec![(2560.0, 4096); 40] };
         assert_eq!(windowed.seconds(1, 1 << 20), windowed.seconds(1, 4096));
+        // (heads the prompt's attention does not take)
+        assert_eq!(PassCost::attn_width(8, 256, 256), super::PLAIN_ATTN * PassCost::attn_width(16, 128, 128));
+    }
+
+    /// The parts of a token's attention keep their sums in the threadgroup memory with the kernel's own arrays, whatever the shape: four query heads a key
+    /// head of 128 values at 512 positions and more would fill all of it by the sums of 16 parts alone, so they are 8. Granite's (five of 64) are 16.
+    #[test]
+    fn the_parts_of_attention_fit_the_threadgroup_memory() {
+        for positions in [512, 4096, 1 << 20] {
+            assert_eq!(super::attention_parts(2, 4, 128, positions), 8, "{positions}");
+            assert_eq!(super::attention_parts(8, 5, 64, positions), 16, "{positions}");
+        }
+        for (heads, vd) in super::HEADS_AT_ONCE.iter().flat_map(|&h| (1..=256).map(move |vd| (h, vd))) {
+            for (kv, positions) in [(1, 1), (1, 31), (1, 512), (2, 4096), (8, 1 << 20), (96, 1 << 20)] {
+                let parts = super::attention_parts(kv, heads, vd, positions);
+                let bytes = (4 * parts * heads * vd).next_multiple_of(16) + 4 * 2 * super::ATTENTION_PARTS * heads;
+                assert!(parts.is_power_of_two() && parts <= 16 && bytes <= 32 << 10, "{heads} heads of {vd} over {kv}, {positions}: {parts} parts, {bytes}");
+            }
+        }
     }
 
     /// A release whose matrices are stored F16 is held wide; one stored BF16 is not; a directory with no checkpoint says nothing.

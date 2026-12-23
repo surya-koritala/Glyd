@@ -37,7 +37,7 @@ fit. [Serving](serve.md) and [connecting tools](tools.md) to use it from other p
 - NVIDIA Turing or newer (RTX 20 series and up, T4, A10, A100, L4, L40S, H100), Linux x86_64, driver 535 or newer (570 for Blackwell).
 - The families are on the [Models](models.md) page, generated from the code.
 - A 180B mixture of experts on one 12-16 GB GPU: [Ibis](ibis.md).
-- Apple silicon: dense models on the Mac's GPU, a preview ([Install](install.md#on-a-mac)).
+- Apple silicon: dense models and plain mixtures of experts on the Mac's GPU, a preview ([Install](install.md#on-a-mac)).
 - A machine with no GPU: every family on the CPU backend, correct and slow.
 
 Windows is a preview and aarch64 is built but not yet measured. AMD is a development build.

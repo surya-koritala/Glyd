@@ -3,7 +3,7 @@
 //! and values; the MLP's gate and up) is one pack on the GPU, each tensor a part of its rows. glyd.json and the safetensors are read as a file from
 //! anywhere: every number in them is checked before it sizes a read or a buffer.
 use super::gpu::{Buf, Gpu, Pass};
-use super::quant::{AfMat, QMat};
+use super::quant::{AfMat, Fmt, QMat};
 use super::seam::Mat;
 use crate::ffi::{err, Error, Result};
 use glyd_gpu::pack::{self, Tiered, Twelve};
@@ -48,6 +48,58 @@ impl Lin {
         }
     }
 
+    /// Its values.
+    pub fn weights(&self) -> usize {
+        self.rows() * self.cols()
+    }
+
+    /// Its weights as a pass's cost counts them (`PassCost::params`): more of a matrix that goes by a plain kernel.
+    pub fn work(&self) -> f64 {
+        let times = match self {
+            Lin::Dense(m) if m.bf16 && m.cols % 16 == 0 => 1.0,
+            Lin::Packed { m, .. } if matches!(m.fmt, Fmt::Int6 | Fmt::Int5 | Fmt::Int4) => 1.0,
+            Lin::Dense(_) => super::PLAIN,
+            _ => super::PLAIN_PACK,
+        };
+        times * self.weights() as f64
+    }
+
+    /// The matrix as an embedding, whose rows `embed` reads: as it is held, but for a pack whose rows are not at a place their number gives (penguin's
+    /// layouts, whose steps point into their blocks), which is decoded once on the GPU to bf16 (`QMat::unpack`, the CPU's bits).
+    pub fn as_embedding(self, gpu: &Gpu) -> Result<Lin> {
+        match self {
+            Lin::Packed { m, row0, rows } if row0 != 0 || rows != m.rows => err("a pack of the embedding that is not its own rows"),
+            Lin::Packed { m, .. } if !m.in_blocks() => {
+                let buf = gpu.buffer(2 * m.rows * m.cols)?;
+                let mut p = gpu.pass()?;
+                m.unpack(&mut p, &buf)?;
+                p.wait()?;
+                Ok(Lin::Dense(Mat { buf, rows: m.rows, cols: m.cols, bf16: true }))
+            }
+            l => Ok(l),
+        }
+    }
+
+    /// The embedding's rows (`as_embedding`) of the `n` tokens in `tokens`, each times `scale`: x [n, cols].
+    pub fn embed(&self, p: &mut Pass, tokens: &Buf, x: &Buf, n: usize, scale: f32) -> Result<()> {
+        match self {
+            Lin::Dense(m) => p.embed(tokens, &m.dense_ref(), x, n, scale),
+            Lin::Packed { m, .. } => m.embed(p, tokens, x, n, scale),
+            Lin::Affine(m) => m.embed(p, tokens, x, n, scale),
+        }
+    }
+
+    /// The experts' gather over this stack of `experts` matrices end to end, whole (`Pass::gather`): y [pairs, rows / experts].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather(&self, p: &mut Pass, x: &Buf, ids: &Buf, y: &Buf, pairs: usize, topk: usize, experts: usize) -> Result<()> {
+        match self {
+            Lin::Dense(m) => p.gather(x, &m.dense_ref(), ids, y, pairs, topk, experts),
+            Lin::Packed { m, row0: 0, rows } if *rows == m.rows => m.gather(p, x, ids, y, pairs, topk, experts),
+            Lin::Packed { .. } => err("experts in a part of a pack"),
+            Lin::Affine(m) => m.gather(p, x, ids, y, pairs, topk, experts, (m.rows / experts.max(1), 0)),
+        }
+    }
+
     /// The bytes it holds on the GPU (a merged pack's part: its share of the pack's bytes, by rows).
     pub fn bytes(&self) -> usize {
         match self {
@@ -74,21 +126,20 @@ fn i32s(b: &[u8]) -> Result<Vec<i32>> {
     Ok(b.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
-/// Every pack of the save in `dir` on the GPU, by the tensor names it holds; the layouts read and how many packs of each. Refused, in words: a pack of a
-/// layout the kernels do not take (the row and codebook layouts, the three-bit and compact ones, hummingbird's), an experts' pack, and any pack whose
-/// entry or buffers are not its shape's.
-pub fn packs(gpu: &Gpu, dir: &Path, ck: &Checkpoint) -> Result<(HashMap<String, Lin>, Vec<(String, usize)>)> {
-    packs_of(gpu, dir, ck, &|_| true)
-}
+/// Where an expert's pack goes, by the name of the first tensor it holds: the stack of every expert's packs of that matrix, and the expert's place in it.
+pub type Places = HashMap<String, (String, usize)>;
 
-/// `packs`, of the tensors `keep` keeps alone (a stage's own layers': `model::keeps`); the others are not read.
-pub fn packs_of(gpu: &Gpu, dir: &Path, ck: &Checkpoint, keep: &dyn Fn(&str) -> bool) -> Result<(HashMap<String, Lin>, Vec<(String, usize)>)> {
+/// The packs of the save in `dir` on the GPU, by the tensor names they hold, an expert's packs joined into the stack `places` puts them in; the layouts
+/// read and how many packs of each. Only the tensors `keep` keeps (a stage's own layers': `model::keeps`); the others are not read. Refused, in words: a
+/// pack of a layout the kernels do not take (the row and codebook layouts, the three-bit and compact ones, hummingbird's), a layer's experts in one pack
+/// of several expert's rows (`experts`), and any pack whose entry or buffers are not its shape's.
+pub fn packs_of(gpu: &Gpu, dir: &Path, ck: &Checkpoint, places: &Places, keep: &dyn Fn(&str) -> bool) -> Result<(HashMap<String, Lin>, Vec<(String, usize)>)> {
     let text = std::fs::read_to_string(dir.join("glyd.json")).map_err(|e| Error(format!("{}: {e}", dir.join("glyd.json").display())))?;
     let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error(format!("glyd.json: {e}")))?;
     let entries = m.get("packs").and_then(|p| p.as_object()).ok_or_else(|| Error("glyd.json: no packs".into()))?;
     let (mut out, mut layouts) = (HashMap::new(), Vec::<(String, usize)>::new());
-    // (a stack's packs, one an expert's rows: `NAME[r0..r1]`, a layer's experts saved a pack an expert; joined below into one pack of the stack)
-    let mut members: HashMap<String, Vec<(usize, usize, Tiered)>> = HashMap::new();
+    // (each stack's packs, an expert's each, with its place; joined below into one pack of the stack)
+    let mut stacks: HashMap<&str, Vec<(usize, Tiered)>> = HashMap::new();
     for (name, e) in entries {
         // (kept by its own name, a stack's member by its stack's (`NAME[r0..r1]`), or by a tensor it holds: the embedding's pack is `model.embed_tokens`,
         // its tensor `model.embed_tokens.weight`)
@@ -99,7 +150,7 @@ pub fn packs_of(gpu: &Gpu, dir: &Path, ck: &Checkpoint, keep: &dyn Fn(&str) -> b
         let what = |why: &str| Error(format!("glyd.json: {name}: {why}"));
         let layout = e.get("layout").and_then(|v| v.as_str()).ok_or_else(|| what("no layout"))?;
         if e.get("experts").is_some() {
-            return Err(what("an experts' pack: the Metal backend runs dense models (the experts' gather is to come)"));
+            return Err(what("several experts in one pack: the Metal backend reads a pack an expert"));
         }
         let shape: Vec<u64> = e.get("shape").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
         let [rows, cols] = shape[..] else { return Err(what("no shape [rows, cols]")) };
@@ -133,11 +184,9 @@ pub fn packs_of(gpu: &Gpu, dir: &Path, ck: &Checkpoint, keep: &dyn Fn(&str) -> b
                     block_base: i32s(&buffer(ck, &format!("{key}block_base"), "I32")?)?,
                     tiers,
                 };
-                if let Some((stack, r0, r1)) = crate::weights::member_rows(name) {
-                    if r1.checked_sub(r0) != Some(rows) {
-                        return Err(what("rows of its stack that are not its own"));
-                    }
-                    members.entry(stack.to_string()).or_default().push((r0, r1, p));
+                // (an expert's: by its first tensor, or by the entry's own name where it holds rows of a stack, `STACK[r0..r1]`)
+                if let Some((stack, at)) = held.first().copied().into_iter().chain([name.as_str()]).find_map(|n| places.get(n)) {
+                    stacks.entry(stack).or_default().push((*at, p));
                     match layouts.iter_mut().find(|(l, _)| l == layout) {
                         Some((_, n)) => *n += 1,
                         None => layouts.push((layout.to_string(), 1)),
@@ -184,44 +233,45 @@ pub fn packs_of(gpu: &Gpu, dir: &Path, ck: &Checkpoint, keep: &dyn Fn(&str) -> b
             None => layouts.push((layout.to_string(), 1)),
         }
     }
-    for (stack, mut parts) in members {
-        out.insert(stack.clone(), Lin::Packed { m: Arc::new(joined(gpu, &stack, &mut parts)?), row0: 0, rows: parts.iter().map(|p| p.2.rows).sum() });
+    for (stack, mut parts) in stacks {
+        let experts = places.values().filter(|(s, _)| s == stack).count();
+        if parts.len() != experts {
+            return err(format!("{stack}: {} packs for {experts} experts", parts.len()));
+        }
+        let m = joined(gpu, stack, &mut parts)?;
+        out.insert(stack.to_string(), Lin::Packed { row0: 0, rows: m.rows, m: Arc::new(m) });
     }
     Ok((out, layouts))
 }
 
-/// The packs of a stack's rows (each `[r0..r1]` of it, a layer's experts a pack an expert) as one pack of the stack on the GPU: their rows from 0 on
-/// without a gap or an overlap, each of the same columns and block layout (the same words: an exact four-bit pack's scales' base), joined by their steps
-/// and scales (a block layout's steps and scales are a row block's own, so packs of whole row blocks end to end are the pack of their rows), then held
-/// to its shape as any pack (`QMat::of_tiered`). Penguin's layouts, whose steps point into blocks of their own, are refused here.
-fn joined(gpu: &Gpu, stack: &str, parts: &mut [(usize, usize, Tiered)]) -> Result<QMat> {
+/// The packs of a stack (each with its place in it, a layer's experts a pack an expert) as one pack on the GPU: their places 0 on without a gap or a
+/// second of one, each of the same shape and block layout (the same words: an exact four-bit pack's scales' base), joined by their steps and scales (a
+/// block layout's steps and scales are a row block's own, so packs of whole row blocks end to end are the pack of their rows), then held to its shape as
+/// any pack (`QMat::of_tiered`). Penguin's layouts, whose steps point into blocks of their own, are refused here.
+fn joined(gpu: &Gpu, stack: &str, parts: &mut [(usize, Tiered)]) -> Result<QMat> {
     parts.sort_by_key(|p| p.0);
-    let first = &parts[0].2;
-    let (cols, tiers) = (first.cols, first.tiers);
-    if !matches!(tiers[0] >> 24, pack::INT6_TAG | pack::INT5_TAG | pack::INT4_TAG | pack::INT4H_TAG) {
-        return err(format!("{stack}: an expert's packs in penguin's layout: the Metal backend joins the block layouts' alone"));
-    }
-    let mut at = 0;
-    for (r0, r1, p) in parts.iter() {
-        if *r0 != at || p.cols != cols || p.tiers != tiers || p.rows % 64 != 0 || cols % 32 != 0 {
-            return err(format!("{stack}: its packs' rows {r0}..{r1} do not follow on from {at} in one layout and width"));
+    let first = &parts[0].1;
+    let (each, cols, tiers) = (first.rows, first.cols, first.tiers);
+    let sb = match tiers[0] >> 24 {
+        pack::INT6_TAG => pack::INT6_STEP_BYTES,
+        pack::INT5_TAG => pack::INT5_STEP_BYTES,
+        pack::INT4_TAG | pack::INT4H_TAG => pack::INT4_STEP_BYTES,
+        _ => return err(format!("{stack}: an expert's packs in penguin's layout: the Metal backend joins the block layouts' alone")),
+    };
+    // (each part's buffers its own rows', so that every part's steps and scales stay where the joined pack reads them)
+    let steps = each / 64 * (cols / 16);
+    for (at, (place, p)) in parts.iter().enumerate() {
+        if *place != at || (p.rows, p.cols, p.tiers) != (each, cols, tiers) || each % 64 != 0 || cols % 32 != 0 {
+            return err(format!("{stack}: its packs do not follow on from one another in one shape and layout: expert {place} at place {at}"));
         }
-        // (each part's buffers its own rows', so that every part's steps and scales stay where the joined pack reads them)
-        let steps = p.rows / 64 * (cols / 16);
-        let sb = match tiers[0] >> 24 {
-            pack::INT6_TAG => pack::INT6_STEP_BYTES,
-            pack::INT5_TAG => pack::INT5_STEP_BYTES,
-            _ => pack::INT4_STEP_BYTES,
-        };
         if p.data.len() != steps * sb || p.blocks.len() != steps / 2 * 128 {
-            return err(format!("{stack}: its pack of rows {r0}..{r1} has buffers that are not its shape's"));
+            return err(format!("{stack}: expert {place}'s pack has buffers that are not its shape's"));
         }
-        at = *r1;
     }
-    let rows = at;
-    let mut data = Vec::with_capacity(parts.iter().map(|p| p.2.data.len()).sum());
-    let mut blocks = Vec::with_capacity(parts.iter().map(|p| p.2.blocks.len()).sum());
-    for (_, _, p) in parts.iter_mut() {
+    let rows = each * parts.len();
+    let mut data = Vec::with_capacity(parts.iter().map(|p| p.1.data.len()).sum());
+    let mut blocks = Vec::with_capacity(parts.iter().map(|p| p.1.blocks.len()).sum());
+    for (_, p) in parts.iter_mut() {
         data.append(&mut p.data);
         blocks.append(&mut p.blocks);
     }
