@@ -819,7 +819,8 @@ pub fn now_chosen() -> Option<String> {
 /// The package `GLYD_BACKEND` names, held to a GPU before a model is planned or downloaded for it: refused in words where this program has no such package or
 /// the GPU does not run it.
 pub fn named_runs(ordinal: i32) -> Result<()> {
-    if std::env::var("GLYD_BACKEND").map_or(true, |n| n.trim().is_empty()) {
+    let named = std::env::var("GLYD_BACKEND").is_ok_and(|n| !n.trim().is_empty());
+    if !named {
         return Ok(());
     }
     let on = crate::dev::Dev::seen(ordinal)?;
