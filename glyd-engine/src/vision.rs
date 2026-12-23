@@ -26,7 +26,9 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+mod crops;
 mod pages;
+pub use crops::{CropCut, CropPlan};
 pub use pages::{nearest_grid, Dense, Marks, Page, PageCut};
 
 /// The widest head the tower's attention kernel takes (kernels/vision.cu VHD: a head's channels padded to it).
@@ -142,6 +144,8 @@ pub struct Prep {
     /// Inkling 2's processor's: the image as it is, not resized, padded on the right and the bottom to whole blocks (`Prep::image_padded`), a
     /// transparent one laid on gray squares first; one whose blocks are past `max_pixels` is shrunk to them. False: as the fields above say.
     pub padded: bool,
+    /// The image read as crops and an overview (`CropCut`, a tower of `kinds::Crops`); None: as the fields above say.
+    pub crops: Option<CropCut>,
 }
 
 /// An image as GLM-5.3's processor reads it (transformers' `Glm5NextImageProcessor`): the canvas its `smart_resize` gives (`glm_canvas`: sides whole
@@ -288,8 +292,8 @@ pub struct Numbered {
     pub digits: [u32; 10],
 }
 
-/// An image read as a thumbnail and slices (`kinds::Slices`): each crop's patches (rows, columns), the thumbnail first, then the slices in row order;
-/// the grid of slices (rows, columns; (0, 0) for the thumbnail alone); the image's tokens as the text has them (its marks and its tokens), and its
+/// An image read as a thumbnail and slices (`kinds::Slices`), or as crops and an overview (`kinds::Crops`): each crop's patches (rows, columns) in the
+/// order the text has them, the thumbnail first and then the slices in row order, or the crops in row order and then the overview; the grid of slices (rows, columns; (0, 0) for the thumbnail alone); the image's tokens as the text has them (its marks and its tokens), and its
 /// number's tokens where the processor writes one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SliceGrid {
@@ -622,6 +626,9 @@ impl Prep {
         if let Some(s) = &t.slices {
             return Prep::load_slices(dir, t, s);
         }
+        if let Some(c) = &t.crops {
+            return Prep::load_crops(dir, t, c);
+        }
         if let (Some(tiles), Some(r)) = (&t.tiles, t.projector.routes()) {
             return Prep::load_pages(dir, t, tiles.side, r);
         }
@@ -701,6 +708,7 @@ impl Prep {
             pages: None,
             channel_last: true,
             padded: true,
+            crops: None,
         })
     }
 
@@ -814,6 +822,7 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         })
     }
 
@@ -887,6 +896,7 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         })
     }
 
@@ -994,6 +1004,7 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         })
     }
 
@@ -1160,6 +1171,7 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         })
     }
 
@@ -1225,6 +1237,7 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         })
     }
 
@@ -1299,6 +1312,7 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         })
     }
 
@@ -1366,6 +1380,7 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         })
     }
 
@@ -1602,6 +1617,9 @@ impl Prep {
     pub fn image(&self, bytes: &[u8]) -> Result<Image> {
         if let Some(cut) = &self.pages {
             return self.image_page(bytes, cut);
+        }
+        if let Some(cut) = self.crops {
+            return self.image_crops(bytes, cut);
         }
         if self.padded {
             return self.image_padded(bytes);
@@ -2128,9 +2146,11 @@ pub fn py_set_order(pairs: &[(i64, i64)]) -> Vec<(i64, i64)> {
     table.into_iter().flatten().collect()
 }
 
-/// A resize's filter: bicubic (a = -0.5, two pixels either side) or Lanczos (a = 3, three either side), each widened by the scale where it shrinks.
+/// A resize's filter: bicubic (a = -0.5, two pixels either side), Lanczos (a = 3, three either side) or bilinear (a triangle, one either side), each
+/// widened by the scale where it shrinks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Resample {
+    Bilinear,
     Bicubic,
     Lanczos,
 }
@@ -2184,6 +2204,7 @@ fn taps_f64(inp: usize, out: usize, f: Resample) -> Vec<(usize, Vec<f64>)> {
     let (half, filter): (f64, &dyn Fn(f64) -> f64) = match f {
         Resample::Bicubic => (2.0, &cubic),
         Resample::Lanczos => (3.0, &lanczos),
+        Resample::Bilinear => (1.0, &|x: f64| (1.0 - x.abs()).max(0.0)),
     };
     let scale = inp as f64 / out as f64;
     let support = if scale >= 1.0 { half * scale } else { half };
@@ -2214,34 +2235,39 @@ fn resize(rgb: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
 /// width first, then the height, each a pass of its taps in f32 (`taps_f32`), the f32 sum of each tap's value times its weight in order; a side that
 /// keeps its length is not resampled. No rounding to 8 bits (the release's processor resizes the image as f32 values).
 pub(crate) fn resize_f32(rgb: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<f32> {
-    let pass = |src: &[f32], inp: usize, out: usize, lines: usize, (si, ti): (usize, usize), (so, to): (usize, usize)| -> Vec<f32> {
-        let taps = taps_f32(inp, out);
+    resize_f32_by(|i| rgb[i] as f32, w, h, nw, nh, Resample::Bicubic)
+}
+
+/// `resize_f32` of an image whose f32 values [h, w, 3] `at` gives by their place, by the filter `f` (bicubic or bilinear): no copy of them is held.
+fn resize_f32_by(at: impl Fn(usize) -> f32, w: usize, h: usize, nw: usize, nh: usize, f: Resample) -> Vec<f32> {
+    fn pass<S: Fn(usize) -> f32>(src: S, taps: &[(usize, Vec<f32>)], lines: usize, (si, ti): (usize, usize), (so, to): (usize, usize)) -> Vec<f32> {
+        let out = taps.len();
         let mut dst = vec![0f32; lines * out * 3];
         for line in 0..lines {
             for (o, (x0, wt)) in taps.iter().enumerate() {
                 for c in 0..3 {
-                    let v = |j: usize| src[line * si + (x0 + j) * ti + c];
+                    let v = |j: usize| src(line * si + (x0 + j) * ti + c);
                     let acc = (1..wt.len()).fold(v(0) * wt[0], |a, j| a + v(j) * wt[j]);
                     dst[line * so + o * to + c] = acc;
                 }
             }
         }
         dst
+    }
+    let cur = match nw != w {
+        true => pass(at, &taps_f32(w, nw, f), h, (w * 3, 3), (nw * 3, 3)),
+        false => (0..w * h * 3).map(at).collect(),
     };
-    let mut cur: Vec<f32> = rgb.iter().map(|&b| b as f32).collect();
-    if nw != w {
-        cur = pass(&cur, w, nw, h, (w * 3, 3), (nw * 3, 3));
+    match nh != h {
+        true => pass(|i| cur[i], &taps_f32(h, nh, f), nw, (3, nw * 3), (3, nw * 3)),
+        false => cur,
     }
-    if nh != h {
-        cur = pass(&cur, h, nh, nw, (3, nw * 3), (3, nw * 3));
-    }
-    cur
 }
 
 /// The taps of each output pixel of an axis `inp` long resized to `out` (`resize_f32`), torch's antialiased bicubic's (a = -0.5, two pixels either
-/// side, widened by the scale where it shrinks) in f32: the scale inp / out; a pixel's centre the scale times its index + 0.5; its first input pixel
+/// side) or bilinear's (one either side), widened by the scale where it shrinks, in f32: the scale inp / out; a pixel's centre the scale times its index + 0.5; its first input pixel
 /// and count from the centre and the support; each weight the filter of the distance times 1 / the scale where it shrinks, the weights over their sum.
-fn taps_f32(inp: usize, out: usize) -> Vec<(usize, Vec<f32>)> {
+fn taps_f32(inp: usize, out: usize, f: Resample) -> Vec<(usize, Vec<f32>)> {
     let cubic = |x: f32| -> f32 {
         let (a, x) = (-0.5f32, x.abs());
         if x < 1.0 {
@@ -2253,7 +2279,9 @@ fn taps_f32(inp: usize, out: usize) -> Vec<(usize, Vec<f32>)> {
         }
     };
     let scale = inp as f32 / out as f32;
-    let support = if scale >= 1.0 { 2.0 * scale } else { 2.0 };
+    let linear = |x: f32| (1.0 - x.abs()).max(0.0);
+    let (half, filter): (f32, &dyn Fn(f32) -> f32) = if f == Resample::Bilinear { (1.0, &linear) } else { (2.0, &cubic) };
+    let support = if scale >= 1.0 { half * scale } else { half };
     let most = support.ceil() as i64 * 2 + 1;
     let invscale = if scale >= 1.0 { (1.0f64 / scale as f64) as f32 } else { 1.0 };
     (0..out)
@@ -2261,7 +2289,7 @@ fn taps_f32(inp: usize, out: usize) -> Vec<(usize, Vec<f32>)> {
             let center = (scale as f64 * (i as f64 + 0.5)) as f32;
             let xmin = (((center - support) as f64 + 0.5) as i64).max(0);
             let xsize = ((((center + support) as f64 + 0.5) as i64).min(inp as i64) - xmin).clamp(0, most);
-            let mut wt: Vec<f32> = (0..xsize).map(|j| cubic(((((j + xmin) as f32 - center) as f64 + 0.5) * invscale as f64) as f32)).collect();
+            let mut wt: Vec<f32> = (0..xsize).map(|j| filter(((((j + xmin) as f32 - center) as f64 + 0.5) * invscale as f64) as f32)).collect();
             let total: f32 = wt.iter().fold(0f32, |a, &x| a + x);
             if total != 0.0 {
                 wt.iter_mut().for_each(|x| *x /= total);
@@ -2278,9 +2306,12 @@ fn resize_with(rgb: &[u8], w: usize, h: usize, nw: usize, nh: usize, f: Resample
 
 /// `resize` as Pillow resizes an RGB image (bicubic): the same taps, their weights in fixed point of 22 bits whatever the largest is.
 fn resize_pillow(rgb: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
-    resize_taps(rgb, w, h, nw, nh, |inp, out| {
-        (taps_f64(inp, out, Resample::Bicubic).into_iter().map(|(x0, w)| (x0, w.iter().map(|&v| fixed(v, 22)).collect())).collect(), 22)
-    })
+    resize_pillow_by(rgb, w, h, nw, nh, Resample::Bicubic)
+}
+
+/// `resize_pillow` by the filter `f`.
+fn resize_pillow_by(rgb: &[u8], w: usize, h: usize, nw: usize, nh: usize, f: Resample) -> Vec<u8> {
+    resize_taps(rgb, w, h, nw, nh, |inp, out| (taps_f64(inp, out, f).into_iter().map(|(x0, w)| (x0, w.iter().map(|&v| fixed(v, 22)).collect())).collect(), 22))
 }
 
 /// RGB8 rows (w x h) resized to nw x nh by the taps of each axis (`taps(input, output)`: each output pixel's first input pixel and weights in fixed point,
@@ -2307,14 +2338,14 @@ fn resize_taps<W: Copy + Into<i64>>(
         }
         dst
     };
-    let mut cur = rgb.to_vec();
+    let mut cur = std::borrow::Cow::Borrowed(rgb);
     if nw != w {
-        cur = pass(&cur, w, nw, h, (w * 3, 3), (nw * 3, 3));
+        cur = pass(&cur, w, nw, h, (w * 3, 3), (nw * 3, 3)).into();
     }
     if nh != h {
-        cur = pass(&cur, h, nh, nw, (3, nw * 3), (3, nw * 3));
+        cur = pass(&cur, h, nh, nw, (3, nw * 3), (3, nw * 3)).into();
     }
-    cur
+    cur.into_owned()
 }
 
 // ---- positions in the text ------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -3374,6 +3405,7 @@ mod tests {
             splice: Splice { image_token: 7, place: "<s><i><e>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
             tiles: None,
             slices: None,
+            crops: None,
         };
         let dir = std::env::temp_dir().join(format!("glyd-prep-stages-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3459,6 +3491,7 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         };
         assert_eq!(prep.most_tokens(), 1 + 2 * 2);
         let mut png = vec![0u8; 0];
@@ -3527,6 +3560,7 @@ mod tests {
             splice: Splice { image_token: 7, place: "<image>\n", positions: ImagePositions::Sequence, marks: None, after_norm: false },
             tiles: Some(Tiles { side: 64, grids: vec![(64, 64), (64, 128)] }),
             slices: None,
+            crops: None,
         };
         let dir = std::env::temp_dir().join(format!("glyd-prep-tiles-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3665,6 +3699,7 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         };
         let tokens = Prep { min_pixels: 28 * 28, max_pixels: 16 * 28 * 28, patch: 14, tokens: Some(TokenCut { most: 16, marks: Some([5, 6]) }), ..plain(0, 0) };
         let pixtral = Prep {
@@ -3857,6 +3892,7 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (26, 34, 2, 221, 26 * 34 * 1176));
@@ -3968,6 +4004,7 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (24, 32, 2, 192, 1_179_648));
@@ -4011,6 +4048,7 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.patches.len()), (72, 24, 1, 1_327_104));
@@ -4044,6 +4082,7 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         }
     }
 
@@ -4378,6 +4417,7 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            crops: None,
         };
         let last = Prep { channel_last: true, ..first.clone() };
         let (a, b) = (first.image(SHAPES).unwrap(), last.image(SHAPES).unwrap());
@@ -4394,7 +4434,8 @@ mod tests {
     /// family's arithmetic says for the small tower (LFM3-VL's: 512 x 384 pixels in blocks of 32; Granite Vision's: tiles of 64 pixels, two rows a
     /// side a tile, the base tile and the kept part of a grid of 1 x 2 tiles with a newline a row; MiniCPM-V 4.7's: the release's thumbnail of 28 x
     /// 36 patches; MiniCPM-OCR's: the same thumbnail, a token a block of 2 x 2 patches; GLM-5.3's: the canvas of 392 x 504 pixels, a token a block of 28; Ling 3's, Intern-S2-Mobius's and Cosmos3-Edge's: blocks of 32; Granite Docling's: a page of 6 x 8 tiles
-    /// of 64 pixels and the whole page as one more, four tokens each by the coarse route; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
+    /// of 64 pixels and the whole page as one more, four tokens each by the coarse route; Step 5's: 5 x 4 crops of 112 pixels, four tokens each, and the
+    /// overview's 16; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
     #[cfg(feature = "dev")]
     #[test]
     fn the_small_models_that_read_images_are_servable() {
@@ -4409,6 +4450,7 @@ mod tests {
             ("docling-vl", "<image>", (6 * 8 + 1) * 4),
             ("cosmos-vl", "<|vision_start|><|image_pad|><|vision_end|>", 192),
             ("inkling2-vl", "<|message_user|><|content_image|><|unused_200054|><|end_message|>", 130),
+            ("step5-vl", "<im_patch>", 5 * 4 * 4 + 16),
             ("muse", "<|patch|>", 221),
         ] {
             let dir = std::env::temp_dir().join(format!("glyd-seeing-{}-{case}", std::process::id()));
@@ -4423,6 +4465,7 @@ mod tests {
                 "docling-vl" => crate::logits::docling_vl_random(&dir),
                 "cosmos-vl" => crate::logits::cosmos_vl_random(&dir),
                 "inkling2-vl" => crate::logits::inkling2_vl_random(&dir),
+                "step5-vl" => crate::logits::step5_vl_random(&dir),
                 "muse" => crate::muse_ref::random(&dir),
                 _ => crate::logits::granite_vision_random(&dir),
             }
@@ -4445,9 +4488,11 @@ mod tests {
             assert_eq!(ids.iter().filter(|&&i| i == prep.image_token).count(), 1, "{case}: {ids:?}");
             assert!(!ids.contains(&0), "{case}: {ids:?}");
             // (an image of slices' place has its marks too: its number's three and the thumbnail's two; Muse Spark's its two; a page's each tile's two, a
-            // newline a row of tiles, the last mark)
+            // newline a row of tiles, the last mark; an image of crops' each square's two and one after each row of crops but the last)
             let marks = if let Some(p) = &img.page {
                 2 * p.tiles() + p.rows + 1
+            } else if let (Some(_), Some(g)) = (&prep.crops, &img.slices) {
+                2 * g.crops.len() + g.grid.0 - 1
             } else if img.slices.is_some() {
                 5
             } else if img.marks.is_some() {

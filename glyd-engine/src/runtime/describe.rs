@@ -622,6 +622,7 @@ pub(crate) fn act(name: &str) -> Result<Act> {
         "silu" | "swish" => Act::Silu,
         "gelu_pytorch_tanh" | "gelu_tanh" => Act::GeluTanh,
         "gelu" => Act::Gelu,
+        "quick_gelu" => Act::QuickGelu,
         "relu2" => Act::Relu2,
         "sigmoid" => Act::Sigmoid,
         a => return err(format!("activation {a} is not supported")),
@@ -999,7 +1000,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         // (LFM3-VL by its wrapper's type, its text model the LFM layout's)
         "lfm3_vl" => return lfm3_vl(c),
         // (Step5 by its wrapper's type or its text model's alone)
-        "step5_vl" | "step5" => return step5(c),
+        "step5_vl" | "step5" => return step5(c).and_then(|d| step5_tower(d, c, have)),
         _ => {}
     }
     let mt = c.text_type.as_str();
@@ -2518,6 +2519,132 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
     Ok(out)
 }
 
+/// Step 5's vision tower and its way into the text (`kinds::TowerDesc`; the release's own `Step5VisionEncoder` and `Step5ForConditionalGeneration`) added
+/// to its text model's description `d`: an image read as crops of 504 pixels and an overview of `image_size` (`kinds::Crops`: vLLM's processor of the
+/// family, the crops' side by the tokens the wrapper says a crop is, `patch_token_len`), each alone; the patch product with no bias plus the learned
+/// table of the overview's grid resized to the square's, a LayerNorm (`PatchEmbed::LinearEdgeTable`, no class row); `layers` layers with layer scales
+/// over the square, the queries', keys' and values' product one tensor, turned by a 2-D rotary at the patches' places from 0, whose angles are made in
+/// f32 and rounded to bf16 before their cos and sin (`TowerMixer::Scaled`); no norm after them; two convolutions of stride 2 and a product into the
+/// text's width (`TowerOut::Convs`). The rows at their places in the sequence, as `image_token_id` (128,001 where the config does not say it). `d` as it is
+/// where the config says no tower, or the checkpoint of the tensors `have` holds none. Video is not read.
+fn step5_tower(mut d: Described, c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
+    use crate::runtime::kinds::{Angles, Convs, Crops, ImagePositions, PatchEmbed, Patches, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
+    let said = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let Some(v) = said("vision_config") else { return Ok(d) };
+    // (a copy of the text model alone: the tower's names stay left, `names::STEP5`)
+    if !c.nested || have.is_some_and(|h| !h.contains(part::STEP5_TOWER[0].1)) {
+        return Ok(d);
+    }
+    let Value::Object(v) = v else { return err(format!("vision_config {v}: not an object")) };
+    let k = Keys::new(v, "vision_config");
+    let one = |key: &str, default: usize| -> Result<usize> { Ok(k.opt_usize(key)?.unwrap_or(default)) };
+    let (hidden, n, heads, channels) = (one("width", 1536)?, one("layers", 47)?, one("heads", 16)?, one("num_channels", 3)?);
+    let (whole, patch) = (one("image_size", 728)?, one("patch_size", 14)?);
+    // (the release's class cuts the product to a whole number of neurons)
+    let inter = (hidden as f64 * k.opt_f64("mlp_ratio")?.unwrap_or(8960.0 / 1536.0)) as usize;
+    let eps = k.opt_f64("layer_norm_eps")?.unwrap_or(1e-5) as f32;
+    let tower_act = act(k.str("hidden_act")?.unwrap_or("quick_gelu"))?;
+    let theta = k.opt_f64("rope_theta")?.unwrap_or(10_000.0);
+    k.expect("model_type", &Value::from("perception_encoder"))?;
+    for key in ["use_ln_pre", "use_abs_posemb", "use_rope2d"] {
+        k.expect(key, &Value::Bool(true))?;
+    }
+    for key in ["use_cls_token", "ues_cls_token", "use_ln_post"] {
+        k.expect(key, &Value::Bool(false))?;
+    }
+    k.expect("pool_type", &Value::from("none"))?;
+    k.expect("rope_theta_rescale_factor", &Value::from(1.0))?;
+    k.expect("rope_freqs_for", &Value::from("lang"))?;
+    // (the width a pool that is not there would give; a scale's first value, before it is learned)
+    k.raw("output_dim");
+    k.opt_f64("ls_init_value")?;
+    k.finish()?;
+    let top = Keys::new(&c.top, "step5_vl");
+    top.expect("understand_projector_stride", &Value::from(2))?;
+    top.expect("vision_select_layer", &Value::from(-1))?;
+    if top.bool("projector_bias", false)? {
+        return err("projector_bias true: a vision tower whose last product has a bias, which no release of the family has");
+    }
+    // (the two convolutions bring a square of patches down 4 times a side: a block of 4 x 4 patches a token)
+    let merge = 4;
+    let block = patch * merge;
+    let (image_len, crop_len) = (top.opt_usize("image_token_len")?.unwrap_or(169), top.opt_usize("patch_token_len")?.unwrap_or(81));
+    let root = |len: usize| (1..=len).find(|r| r * r >= len).filter(|r| r * r == len);
+    let side = root(crop_len).map(|r| r * block);
+    if [hidden, inter, n, heads, patch, whole].contains(&0) || hidden % heads != 0 || (hidden / heads) % 4 != 0 || channels != 3 || theta <= 0.0 {
+        return err(format!(
+            "vision_config: a tower of {n} layers of {heads} heads over {hidden}, patches of {patch} pixels of {channels} channels in a square of {whole}, a rotary at {theta}: not a tower of this kind"
+        ));
+    }
+    let Some(side) = side.filter(|&s| s <= whole && whole % block == 0 && (whole / block).pow(2) == image_len) else {
+        return err(format!(
+            "vision_config: image_size {whole} in patches of {patch}, image_token_len {image_len} and patch_token_len {crop_len}: an overview is its blocks of {block} pixels, and a crop a smaller square of them"
+        ));
+    };
+    if tower_act != Act::QuickGelu && !matches!(tower_act, Act::Gelu | Act::GeluTanh) {
+        return err(format!("vision_config: hidden_act {tower_act:?}, where the tower's MLP takes a GELU"));
+    }
+    let image_token = match said("image_token_id").map_or(Some(128_001), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("image_token_id {t:?}: an image's token must be one of the vocabulary's {}", d.desc.vocab)),
+    };
+    let (grid, out) = (whole / patch, d.desc.hidden);
+    let convs = Convs { mid: 2 * hidden, wide: 4 * hidden, out };
+    let mut shapes = std::mem::take(&mut d.shapes);
+    let own = names::roles(part::STEP5_TOWER, "", 0, |r| r != "proj_down_bias");
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![hidden, channels, patch, patch]),
+            ("pos", vec![grid * grid, hidden]),
+            ("embed_norm", vec![hidden]),
+            ("embed_norm_bias", vec![hidden]),
+            ("conv1", vec![convs.mid, hidden, 3, 3]),
+            ("conv1_bias", vec![convs.mid]),
+            ("conv2", vec![convs.wide, convs.mid, 3, 3]),
+            ("conv2_bias", vec![convs.wide]),
+            ("proj_down", vec![out, convs.wide]),
+        ],
+    );
+    let roles: Vec<Vec<(String, Source)>> = (0..n)
+        .map(|l| {
+            let r = names::roles(part::STEP5_TOWER_LAYER, &format!("vision_model.transformer.resblocks.{l}"), 0, all);
+            let mut want: Vec<(&str, Vec<usize>)> = vec![
+                ("qkv", vec![3 * hidden, hidden]),
+                ("qkv_bias", vec![3 * hidden]),
+                ("o", vec![hidden, hidden]),
+                ("up", vec![inter, hidden]),
+                ("up_bias", vec![inter]),
+                ("down", vec![hidden, inter]),
+            ];
+            for (role, _) in part::STEP5_TOWER_LAYER {
+                if !want.iter().any(|(w, _)| w == role) {
+                    want.push((role, vec![hidden]));
+                }
+            }
+            shape_roles(&mut shapes, &r, &want);
+            r
+        })
+        .collect();
+    d.shapes = shapes;
+    d.unread.retain(|u| !["vision_model.", "vit_large_projector."].contains(&u.as_str()));
+    let layer = TowerLayer { mixer: TowerMixer::Scaled { heads, act: tower_act, theta, first: 0, angles: Angles::Rounded }, inter, eps };
+    d.tower = Some(TowerDesc {
+        patches: Patches { channels, patch, frames: 1, merge, frame_major: false, channel_last: false },
+        hidden,
+        embed: PatchEmbed::LinearEdgeTable { side: grid, eps, class: false },
+        layers: vec![layer; n],
+        projector: TowerOut::Convs(convs),
+        splice: Splice { image_token, place: "<im_patch>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
+        tiles: None,
+        slices: None,
+        crops: Some(Crops { whole, side }),
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    Ok(d)
+}
+
 /// Step5's sparse indexer (`sparse_config`), as vLLM's reader of the section takes it (its `models/step5/common/config.py`): the indexer of a full
 /// layer, for an attention of `kv` key-value heads under the norm form `qn` at `eps`.
 ///  - `enabled` (true where unsaid) must be true; `apply_to_layer_types` ["full_attention"] (the full layers alone);
@@ -2631,8 +2758,8 @@ fn step5_sparse(o: &Map<String, Value>, mt: &str, kv: usize, qn: Norm, eps: f32)
 /// blocks of `weight_block_size`): a layer's stacks are FP8 with an fp32 scale a block of each expert's matrix (`weight_scale_inv`), but the layers
 /// whose stacks `modules_to_not_convert` names, by vLLM's names of them (`moe.experts.w13_weight` the gate and the up, `moe.experts.w2_weight`
 /// the down); every other product is bf16 as released, whatever the list leaves unsaid.
-/// Left unread, by name: the vision encoder and its projector (`vision_config` and the wrapper's keys: it reads no images), the vector
-/// `self_attn.ssmax_s` of a full layer, and the `num_nextn_predict_layers` draft layers after the model's (`model.layers.{layers + j}.`).
+/// Left unread, by name: the vector `self_attn.ssmax_s` of a full layer, and the `num_nextn_predict_layers` draft layers after the model's
+/// (`model.layers.{layers + j}.`); and the vision encoder and its projector, which `step5_tower` reads where the release has them.
 fn step5(c: &ModelConfig) -> Result<Described> {
     let (mt, tc, prefix) = ("step5", &c.text, "model.");
     if c.nested {
@@ -2652,6 +2779,7 @@ fn step5(c: &ModelConfig) -> Result<Described> {
                 "use_im_start_end",
                 "vision_select_layer",
                 "projector_bias",
+                "image_token_id",
             ],
         )?;
     }
@@ -4458,6 +4586,7 @@ fn docling_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         splice: Splice { image_token, place: "<image>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
         tiles: Some(Tiles { side, grids: Vec::new() }),
         slices: None,
+        crops: None,
     });
     d.vision = Some(VisionRoles { own, blocks });
     // (read from here on: the encoder and its connector, and the router where the config has one)
@@ -4693,6 +4822,7 @@ fn granite_vision_tower(mut d: Described, c: &ModelConfig) -> Result<Described> 
         splice: Splice { image_token, place: "<image>\n", positions: ImagePositions::Sequence, marks: None, after_norm: false },
         tiles: Some(Tiles { side, grids }),
         slices: None,
+        crops: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread = vec![format!("{at}.head."), format!("{at}.post_layernorm.")];
@@ -6728,6 +6858,7 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         splice: Splice { image_token, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
         tiles: None,
         slices: None,
+        crops: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|p| p != &format!("{at}.") && p != &format!("{pat}."));
@@ -7324,6 +7455,7 @@ fn inkling2_tower(mut d: Described, c: &ModelConfig, have: Option<&BTreeSet<Stri
         splice: Splice { image_token, place: INKLING2_IMAGE_PLACE, positions: ImagePositions::Sequence, marks: None, after_norm: true },
         tiles: None,
         slices: None,
+        crops: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| u != "model.visual.");
@@ -7440,6 +7572,7 @@ fn cosmos_tower(mut d: Described, top: &Map<String, Value>, at: &str, have: Opti
         splice: Splice { image_token, place: "<|vision_start|><|image_pad|><|vision_end|>", positions: ImagePositions::Grid, marks: None, after_norm: false },
         tiles: None,
         slices: None,
+        crops: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     let left = [format!("{at}.visual."), format!("{at}.projector.")];
@@ -8696,6 +8829,7 @@ fn minicpm_v_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         splice: Splice { image_token, place: "<|image_pad|>\n", positions, marks: None, after_norm: false },
         tiles: None,
         slices: Some(Slices { scale, most: 9, block: patch * if window { 4 } else { 2 }, marks: slice_marks }),
+        crops: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| u != "model.vision_tower." && u != "model.merger.");
@@ -8842,6 +8976,7 @@ fn glm_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         },
         tiles: None,
         slices: None,
+        crops: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| u != "model.visual.");
@@ -13013,6 +13148,7 @@ fn pixtral_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         splice: Splice { image_token, place: "[IMG]", positions: ImagePositions::Lines, marks: Some(["[IMG_BREAK]", "[IMG_END]"]), after_norm: false },
         tiles: None,
         slices: None,
+        crops: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| !["vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter."].contains(&u.as_str()));
@@ -13401,6 +13537,7 @@ fn muse_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         },
         tiles: None,
         slices: None,
+        crops: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| !["model.vision_tower.", "model.vision_adapter.", "model.vision_projection."].contains(&u.as_str()));
@@ -15773,6 +15910,7 @@ fn hy4_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         },
         tiles: None,
         slices: None,
+        crops: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| u != "vit.");
@@ -15935,6 +16073,7 @@ fn radio_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         splice: Splice { image_token, place: "<image>", positions: ImagePositions::Sequence, marks: Some(["<img>", "</img>"]), after_norm: false },
         tiles: None,
         slices: None,
+        crops: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| !["vision_model.", "vision_projector.", "mlp1."].contains(&u.as_str()));

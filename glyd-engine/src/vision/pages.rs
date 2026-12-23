@@ -333,6 +333,7 @@ impl Prep {
             pages: Some(cut),
             channel_last: false,
             padded: false,
+            crops: None,
         })
     }
 
@@ -446,6 +447,7 @@ impl Prep {
             pages: Some(cut),
             channel_last: false,
             padded: false,
+            crops: None,
         }
     }
 }

@@ -135,6 +135,8 @@ pub struct RefTower {
     glm: Option<Box<GlmProj>>,
     /// The connector of routes and its router (`TowerOut::Routes`).
     routes: Option<Box<RouteWeights>>,
+    /// Step 5's two convolutions, each with its bias (`TowerOut::Convs`; `proj_down` the product after them).
+    convs: Option<Box<[Wb; 2]>>,
 }
 
 /// What `RefTower::run` gives: the rows of the image's tokens (f32 values, bf16 where the rounding is), and the patches' rows after the patch stage and
@@ -315,6 +317,7 @@ impl RefTower {
                     prefix: Vec::new(),
                     glm: Some(Box::new(glm)),
                     routes: None,
+                    convs: None,
                 });
             }
             TowerOut::Routes(g) => {
@@ -335,6 +338,29 @@ impl RefTower {
                     prefix: Vec::new(),
                     glm: None,
                     routes: Some(Box::new(RouteWeights::load(g, h, &|r, size| get(None, r, size))?)),
+                    convs: None,
+                });
+            }
+            TowerOut::Convs(g) => {
+                let wb = |r: &str, rows: usize, cols: usize| -> Result<Wb> { Ok((get(None, r, rows * cols)?, get(None, &format!("{r}_bias"), rows)?)) };
+                return Ok(RefTower {
+                    t: t.clone(),
+                    patch,
+                    embed_norm,
+                    embed_bias,
+                    pos,
+                    layers,
+                    proj_norm: (Vec::new(), Vec::new()),
+                    proj_merged: None,
+                    post_norm: None,
+                    proj_up: (Vec::new(), None),
+                    proj_mid: Vec::new(),
+                    proj_down: (get(None, "proj_down", g.out * g.wide)?, None),
+                    windows: Vec::new(),
+                    prefix: Vec::new(),
+                    glm: None,
+                    routes: None,
+                    convs: Some(Box::new([wb("conv1", g.mid, 9 * h)?, wb("conv2", g.wide, 9 * g.mid)?])),
                 });
             }
             TowerOut::Shuffle(g) => {
@@ -360,6 +386,7 @@ impl RefTower {
                     prefix: if pre > 0 { get(None, "prefix", pre * h)? } else { Vec::new() },
                     glm: None,
                     routes: None,
+                    convs: None,
                 });
             }
             TowerOut::Merger(g) => {
@@ -381,6 +408,7 @@ impl RefTower {
                     prefix: Vec::new(),
                     glm: None,
                     routes: None,
+                    convs: None,
                 });
             }
             TowerOut::Adapter(a) => {
@@ -402,6 +430,7 @@ impl RefTower {
                     prefix: Vec::new(),
                     glm: None,
                     routes: None,
+                    convs: None,
                 });
             }
             TowerOut::Windows(w) => {
@@ -451,6 +480,7 @@ impl RefTower {
                     prefix: Vec::new(),
                     glm: None,
                     routes: None,
+                    convs: None,
                 });
             }
         };
@@ -485,6 +515,7 @@ impl RefTower {
                 prefix: Vec::new(),
                 glm: None,
                 routes: None,
+                convs: None,
             });
         }
         Ok(RefTower {
@@ -511,6 +542,7 @@ impl RefTower {
             },
             glm: None,
             routes: None,
+            convs: None,
         })
     }
 
@@ -524,6 +556,10 @@ impl RefTower {
     /// `kinds::Slices`; for the other patch stages one crop of all the patches): the patches' rows after it, rounded at `r`'s points.
     pub fn embed_crops(&self, patches: &[f32], crops: &[(usize, usize)], r: Rounding) -> Result<Vec<f32>> {
         let (pd, h) = (self.t.patches.dim(), self.t.hidden);
+        // (Step 5's: each crop an image of its own to the resized table)
+        if self.t.crops.is_some() {
+            return self.each(crops, patches, pd, |part, gh, gw| self.embed_grid(part, gh, gw, r));
+        }
         let n = patches.len() / pd;
         let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
         // (each patch's row of the learned table: its place in its tile, or its bucketed place in its crop)
@@ -639,8 +675,34 @@ impl RefTower {
         Ok(class.into_iter().chain(patches.concat()).collect())
     }
 
-    /// A token's patches a side of a tower of slices (`kinds::Slices::cell`; 4 where the description says no slices, the first tower of slices').
+    /// `f` of each crop's rows of `x` ([patches, wide], a crop after a crop) with its patches' rows and columns, one after another.
+    fn each(&self, crops: &[(usize, usize)], x: &[f32], wide: usize, f: impl Fn(&[f32], usize, usize) -> Result<Vec<f32>>) -> Result<Vec<f32>> {
+        if crops.iter().map(|&(gh, gw)| gh * gw).sum::<usize>() * wide != x.len() {
+            return err(format!("{} values for crops of {crops:?} patches of {wide}", x.len()));
+        }
+        let (mut out, mut at) = (Vec::new(), 0);
+        for &(gh, gw) in crops {
+            let n = gh * gw * wide;
+            out.extend(f(&x[at..at + n], gh, gw)?);
+            at += n;
+        }
+        Ok(out)
+    }
+
+    /// The rows of an image of crops through the projector (`project_grid`), a crop after a crop.
+    pub fn project_crops(&self, x: &[f32], crops: &[(usize, usize)], r: Rounding) -> Result<Vec<f32>> {
+        match self.t.crops {
+            Some(_) => self.each(crops, x, self.t.hidden, |part, _, gw| Ok(self.project_grid(part, gw, r))),
+            None => Ok(self.project_at(x, r)),
+        }
+    }
+
+    /// A token's patches a side of a tower of slices (`kinds::Slices::cell`; 4 where the description says no slices, the first tower of slices'), or
+    /// of a tower of crops, its blocks'.
     fn cell(&self) -> usize {
+        if self.t.crops.is_some() {
+            return self.t.patches.merge;
+        }
         self.t.slices.as_ref().map_or(4, |s| s.cell(self.t.patches.patch))
     }
 
@@ -659,10 +721,10 @@ impl RefTower {
             x = self.layer_at_crops(l, &x, crops, r)?;
             after.push(x.clone());
         }
-        Ok(TowerRows { out: self.project_at(&x, r), embedded, after })
+        Ok(TowerRows { out: self.project_crops(&x, crops, r)?, embedded, after })
     }
 
-    /// Layer `l` of a tower of slices on the patches' rows `x` of an image of `crops` (each crop's patches at the patch stage, rows and columns; the
+    /// Layer `l` of a tower of slices or crops on the patches' rows `x` of an image of `crops` (each crop's patches at the patch stage, rows and columns; the
     /// rows as the layers before it left them, a window merge's grid the smaller), rounded at `r`'s points: its rows after it.
     pub fn layer_at_crops(&self, l: usize, x: &[f32], crops: &[(usize, usize)], r: Rounding) -> Result<Vec<f32>> {
         let layer = self.layers.get(l).ok_or_else(|| Error(format!("the tower has no layer {l}")))?;
@@ -674,6 +736,7 @@ impl RefTower {
         match &layer.mix {
             Mix::Plain(p) => self.plain_at(p, self.t.layers[l], x, &units, r),
             Mix::Merge(p) => self.merge_at(p, self.t.layers[l], x, r),
+            Mix::Windowed(p) => self.each(crops, x, self.t.hidden, |part, gh, gw| self.windowed_at(p, self.t.layers[l], part, gh, gw, r)),
             _ => err(format!("the tower's layer {l} is not a layer of a tower of slices")),
         }
     }
@@ -720,7 +783,9 @@ impl RefTower {
             after.push(x.clone());
         }
         let out = match &t.projector {
-            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) => self.project_grid(&x, gw, r),
+            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) | TowerOut::Convs(_) => {
+                self.project_grid(&x, gw, r)
+            }
             TowerOut::Routes(_) => self.routed(&after, &embedded, None, r)?,
             TowerOut::Windows(w) => {
                 let mut out = Vec::new();
@@ -1251,13 +1316,36 @@ impl RefTower {
 
 impl RefTower {
     /// `project_at` on the rows of an image `gw` patches wide; a merger's rows with its newline row after each row of blocks (`with_newlines`).
+    /// Step 5's two convolutions (`TowerOut::Convs`), which read the rows by their places in the image, then their product.
     pub fn project_grid(&self, x: &[f32], gw: usize, r: Rounding) -> Vec<f32> {
+        if let Some(c) = &self.convs {
+            let h = self.t.hidden;
+            let gh = x.len() / h / gw.max(1);
+            // (the patches' rows in the image's row order, then each convolution's as it makes them)
+            let picture: Vec<f32> = index(gh, gw, self.t.patches.merge).iter().flat_map(|&i| x[i * h..(i + 1) * h].iter().copied()).collect();
+            let first = conv_rows(&c[0], &picture, gh, gw, r);
+            let second = conv_rows(&c[1], &first, gh.div_ceil(2), gw.div_ceil(2), r);
+            let wide = c[1].1.len();
+            return rows(second.len() / wide, |i| product(&self.proj_down.0, None, &second[i * wide..(i + 1) * wide], r)).concat();
+        }
         let out = self.project_at(x, r);
         match self.t.projector.merger() {
             Some(_) => with_newlines(&out, &self.proj_mid, gw / self.t.patches.merge),
             None => out,
         }
     }
+}
+
+/// A convolution of 3 x 3, stride 2 and a border of one row of zeros (`kinds::Convs`; its weight [out, in, 3, 3] and its bias) over the picture `x` of
+/// `gh` x `gw` rows in row order: its rows in row order, each sum and the bias rounded once at `r`'s points.
+fn conv_rows(c: &Wb, x: &[f32], gh: usize, gw: usize, r: Rounding) -> Vec<f32> {
+    let inp = x.len() / (gh * gw).max(1);
+    let taps = crate::runtime::kinds::conv_taps(gh, gw);
+    rows(taps.len(), |i| {
+        let row: Vec<f32> = (0..inp * 9).map(|j| taps[i][j % 9].map_or(0.0, |(y, col)| x[(y * gw + col) * inp + j / 9])).collect();
+        product(&c.0, Some(&c.1), &row, r)
+    })
+    .concat()
 }
 
 /// The rows `rows` (each `newline.len()` wide) of an image `cols` blocks wide in its blocks' row order, with the row `newline` after each row of blocks
@@ -1392,6 +1480,7 @@ pub(crate) mod tests {
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
             tiles: None,
             slices: None,
+            crops: None,
         };
         let mut own = roles(part::TOWER, "t", 0, |_| true);
         own.extend(roles(part::TOWER_PROJECTOR, "p", 0, |_| true));
@@ -1484,6 +1573,7 @@ pub(crate) mod tests {
             splice: Splice { image_token: 9, place: "[IMG]", positions: ImagePositions::Lines, marks: Some(["[B]", "[E]"]), after_norm: false },
             tiles: None,
             slices: None,
+            crops: None,
         };
         let mut own = roles(part::PIXTRAL_NATIVE, part::PIXTRAL_NATIVE_AT, 0, |_| true);
         own.extend(roles(part::MISTRAL_PROJECTOR, "", 0, |r| !r.ends_with("_bias")));
@@ -1621,6 +1711,7 @@ pub(crate) mod tests {
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
             tiles: Some(Tiles { side: 8, grids: vec![(8, 8), (8, 16)] }),
             slices: None,
+            crops: None,
         };
         let mut own = roles(part::TILE_TOWER, "t", 0, |_| true);
         for k in 0..3 {
@@ -1745,6 +1836,7 @@ pub(crate) mod tests {
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Canvas, marks: None, after_norm: false },
             tiles: None,
             slices: Some(Slices { scale: 8, most: 4, block: 8, marks: Some(SliceMarks { image: [1, 2], slice: [3, 4], newline: 5 }) }),
+            crops: None,
         };
         let mut own = roles(part::TILE_TOWER, "t", 0, |_| true);
         own.extend(roles(part::SLICE_TOWER_NORM, "t", 0, |_| true));
@@ -1871,6 +1963,31 @@ pub(crate) mod tests {
         assert_eq!(differ, [1, 4]);
     }
 
+    /// Step 5's convolution read as a product (`conv_rows`) is the convolution written out: 3 x 3 weights over a picture with a border of zeros, stride 2,
+    /// a place every second row and column; over a picture whose sides are odd too (52 patches a side are 26, then 13, then 7).
+    #[test]
+    fn a_convolution_read_as_a_product_is_the_convolution() {
+        let (inp, out) = (3usize, 2usize);
+        for (gh, gw) in [(4usize, 6usize), (5, 3), (2, 2)] {
+            let x: Vec<f32> = (0..gh * gw * inp).map(|i| ((i * 37) % 11) as f32 - 5.0).collect();
+            let w: Vec<f32> = (0..out * inp * 9).map(|i| ((i * 13) % 7) as f32 - 3.0).collect();
+            let b = vec![0.5f32, -1.5];
+            let got = conv_rows(&(w.clone(), b.clone()), &x, gh, gw, Rounding::F32);
+            let (oh, ow) = ((gh + 2 - 3) / 2 + 1, (gw + 2 - 3) / 2 + 1);
+            assert_eq!(got.len(), oh * ow * out, "{gh} x {gw}");
+            for (r, c, o) in (0..oh).flat_map(|r| (0..ow).flat_map(move |c| (0..out).map(move |o| (r, c, o)))) {
+                let mut want = b[o];
+                for (ch, y, z) in (0..inp).flat_map(|ch| (0..3).flat_map(move |y| (0..3).map(move |z| (ch, y, z)))) {
+                    let (py, pz) = (2 * r as i64 + y as i64 - 1, 2 * c as i64 + z as i64 - 1);
+                    if (0..gh as i64).contains(&py) && (0..gw as i64).contains(&pz) {
+                        want += w[((o * inp + ch) * 3 + y) * 3 + z] * x[(py as usize * gw + pz as usize) * inp + ch];
+                    }
+                }
+                assert_eq!(got[(r * ow + c) * out + o], want, "{gh} x {gw}: ({r}, {c}) channel {o}");
+            }
+        }
+    }
+
     /// A small tower of windowed layers (Muse Spark's kind: patches of 2 x 2 pixels two frames deep, a frame's channels in turn, in blocks of 2 x 2; a
     /// table of 2 x 2; a layer over windows of 2 x 2 patches, one over the image and one over windows again, heads of 16; an adapter) and its roles.
     pub(crate) fn tiny_windowed() -> (TowerDesc, VisionRoles) {
@@ -1886,6 +2003,7 @@ pub(crate) mod tests {
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence, marks: Some(["<s>", "<e>"]), after_norm: false },
             tiles: None,
             slices: None,
+            crops: None,
         };
         let mut own = roles(part::MUSE_TOWER, "t", 0, |_| true);
         own.extend(roles(part::MUSE_ADAPTER, "m", 0, |_| true));

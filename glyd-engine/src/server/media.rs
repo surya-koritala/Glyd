@@ -231,7 +231,7 @@ pub(crate) fn stop_asked() -> bool {
 
 /// An image part's picture, as the tower reads it (`Prep::image`), within the budget: its URL fetched (`vision::fetch_with`), its cost read from its
 /// header (`pixels::cost`: the decoder's peak, the resize's two copies of its RGB rows, the most patches the processor makes; a page's by its own grid of
-/// tiles, `vision::PageCut::room`), then decoded.
+/// tiles, `vision::PageCut::room`; crops' by their own sizes, `vision::CropCut::room`), then decoded.
 pub(crate) fn image(prep: &Prep, url: &str, m: &Media) -> Result<Arc<Image>> {
     read(&BUDGET, ("image", url), || crate::vision::fetch_with(url, m), |b| image_cost(prep, b), |b| prep.image(b))
 }
@@ -241,6 +241,10 @@ pub(crate) fn image_cost(prep: &Prep, b: &[u8]) -> Result<usize> {
     let (w, h, peak) = crate::pixels::cost(b).map_err(Error)?;
     // (a page's tiles, resized to a shape of their own: what its own grid holds)
     if let Some(cut) = &prep.pages {
+        return Ok(peak.saturating_add(6usize.saturating_mul(w).saturating_mul(h)).saturating_add(cut.room(h, w)));
+    }
+    // (crops and an overview: what its own sizes hold)
+    if let Some(cut) = &prep.crops {
         return Ok(peak.saturating_add(6usize.saturating_mul(w).saturating_mul(h)).saturating_add(cut.room(h, w)));
     }
     // (an image that is not resized, but padded: its alpha beside its rows, and its own blocks at most)

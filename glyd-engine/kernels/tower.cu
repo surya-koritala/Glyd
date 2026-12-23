@@ -146,6 +146,16 @@ extern "C" __global__ void tw_bias32(const float* y32, const bf16* b, bf16* y, b
     }
 }
 
+// The rows a convolution of 3 x 3 reads (Step 5's downsamplers), gathered so that it is a product: y [m, 9 C], channel c of the k-th of place i's nine rows
+// at 9 c + k, the row idx [m, 9] of x [n, C], zeros where the index is under 0 (past the border). Block a place.
+extern "C" __global__ void tw_nine(const bf16* x, const int* idx, bf16* y, int C) {
+    const int i = blockIdx.x;
+    for (int j = threadIdx.x; j < 9 * C; j += blockDim.x) {
+        const int at = idx[(size_t)i * 9 + j % 9];
+        y[(size_t)i * 9 * C + j] = at < 0 ? f2b(0.f) : x[(size_t)at * C + j / 9];
+    }
+}
+
 // x [rows, C] = bf16(x + bf16(bf16(y32 + b) * g)) (g [C]): a product's f32 sums with its bias rounded once, times a learned number a channel, added (a layer scale,
 // kinds::TowerMixer::Scaled). total = rows C.
 extern "C" __global__ void tw_scale32(const float* y32, const bf16* b, const bf16* g, bf16* x, int C, long long total) {

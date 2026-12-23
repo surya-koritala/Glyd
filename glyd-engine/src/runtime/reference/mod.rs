@@ -182,6 +182,7 @@ pub fn act(a: Act, x: f32) -> f32 {
         Act::Silu => silu(x),
         Act::GeluTanh => 0.5 * x * (1.0 + ((2.0 / std::f32::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).ltanh()),
         Act::Gelu => (0.5 * x as f64 * (1.0 + erf(x as f64 / std::f64::consts::SQRT_2))) as f32,
+        Act::QuickGelu => x * sigmoid(1.702 * x),
         Act::Relu2 => {
             let r = x.max(0.0);
             r * r

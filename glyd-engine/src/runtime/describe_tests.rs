@@ -10144,9 +10144,34 @@ fn step5_describes_its_layers_and_leaves_its_towers() {
     assert_eq!(d.shapes["model.layers.3.self_attn.sparse_indexer_w.weight"], vec![16, 4096]);
     // (what is left, by name)
     let left: Vec<&String> = have.iter().filter(|n| !read.contains(*n)).collect();
-    let parts = ["vision_model.", "vit_large_projector.", "model.layers.92.", "model.layers.93.", "model.layers.94."];
+    let parts = ["model.layers.92.", "model.layers.93.", "model.layers.94."];
     assert!(left.iter().all(|n| parts.iter().any(|p| n.starts_with(p)) || n.ends_with(".self_attn.ssmax_s")), "{left:?}");
-    assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [666, 1, 17, 17, 17]);
+    assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [17, 17, 17]);
+    step5_tower_is(&d);
+    assert_eq!(have.iter().filter(|n| n.starts_with("vision_model.") || n.starts_with("vit_large_projector.")).count(), 667);
+    // (a checkpoint of the text model's tensors alone, the wrapper's config: no tower, its names left)
+    let text: BTreeSet<String> = have.iter().filter(|n| n.starts_with("model.") || n.starts_with("lm_head.")).cloned().collect();
+    let m = crate::runtime::config::ModelConfig::from_value(&cfg).unwrap();
+    let bare = super::describe::describe_config_in(&m, Some(&text)).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(bare.tower.is_none() && bare.vision.is_none() && bare.unread.contains(&"vision_model.".to_string()));
+    // (a tower of another kind is refused in words)
+    let refused = |at: &str, key: &str, v: serde_json::Value, want: &str| {
+        let mut c = cfg.clone();
+        match at {
+            "" => c[key] = v,
+            at => c[at][key] = v,
+        }
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(want), "{key}: {e}");
+    };
+    refused("vision_config", "use_cls_token", true.into(), "use_cls_token");
+    refused("vision_config", "use_ln_post", true.into(), "use_ln_post");
+    refused("vision_config", "hidden_act", "relu2".into(), "hidden_act");
+    refused("vision_config", "image_size", 700.into(), "image_token_len 169");
+    refused("vision_config", "window_size", 14.into(), "window_size");
+    refused("", "patch_token_len", 80.into(), "patch_token_len 80");
+    refused("", "projector_bias", true.into(), "projector_bias");
+    refused("", "understand_projector_stride", 1.into(), "understand_projector_stride");
     assert_eq!(left.iter().filter(|n| n.ends_with(".self_attn.ssmax_s")).count(), 23);
     // (its type is the described layers' row's, for the row's words: every lowering refuses it by the indexer's name, `plan.rs` holds what `fit` says)
     assert_eq!(crate::runtime::config::ModelConfig::from_value(&cfg).unwrap().family(), Some(crate::support::Family::Layers));
@@ -10155,6 +10180,28 @@ fn step5_describes_its_layers_and_leaves_its_towers() {
     let alone = describe(&cfg["text_config"]).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(format!("{:?}", alone.desc), format!("{:?}", d.desc));
     assert!(alone.scales.is_empty() && alone.blocks.len() == d.blocks.len());
+}
+
+/// What Step 5's image tower is in its release (`describe::step5_tower`): 47 layers 1,536 wide of 16 heads and 8,960 neurons of quick GELU, each half's
+/// output times its scale, patches of 14 pixels, the overview's table of 52 x 52 places read bilinearly, a LayerNorm before the layers and none after,
+/// the pairwise rotary from place 0 of angles rounded first, an overview of 728 pixels and crops of 504, and the two convolutions into 3,072 and 6,144
+/// channels before the product into the text's 4,096. The kernels run it.
+fn step5_tower_is(d: &super::describe::Described) {
+    use super::kinds::{Act, Angles, Convs, Crops, ImagePositions, PatchEmbed, Patches, Splice, TowerLayer, TowerMixer, TowerOut};
+    let t = d.tower.as_ref().expect("no tower");
+    assert_eq!((t.hidden, t.patches), (1536, Patches { channels: 3, patch: 14, frames: 1, merge: 4, frame_major: false, channel_last: false }));
+    assert_eq!(t.embed, PatchEmbed::LinearEdgeTable { side: 52, eps: 1e-5, class: false });
+    let mixer = TowerMixer::Scaled { heads: 16, act: Act::QuickGelu, theta: 10_000.0, first: 0, angles: Angles::Rounded };
+    assert_eq!(t.layers, vec![TowerLayer { mixer, inter: 8960, eps: 1e-5 }; 47]);
+    assert_eq!(t.projector, TowerOut::Convs(Convs { mid: 3072, wide: 6144, out: 4096 }));
+    assert_eq!(t.crops, Some(Crops { whole: 728, side: 504 }));
+    assert_eq!(t.splice, Splice { image_token: 128_001, place: "<im_patch>", positions: ImagePositions::Sequence, marks: None, after_norm: false });
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    assert_eq!((roles.own.len(), roles.blocks.len()), (9, 47));
+    assert!(!d.unread.iter().any(|u| ["vision_model.", "vit_large_projector."].contains(&u.as_str())), "{:?}", d.unread);
+    assert_eq!(roles.tensor(None, "conv2_bias").unwrap(), "vision_model.vit_downsampler2.bias");
+    assert_eq!(roles.tensor(Some(46), "qkv_bias").unwrap(), "vision_model.transformer.resblocks.46.attn.in_proj_bias");
 }
 
 /// The small Step5 model's config (the logits checks' random one's, tests/fixtures/step5_tiny_manifest.json) with `text` over its text model's keys,

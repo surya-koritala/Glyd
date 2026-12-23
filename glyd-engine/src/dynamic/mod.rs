@@ -3189,6 +3189,17 @@ impl Dyn {
             }
             Ok(Some(v)) => {
                 match (&v.prep.tiles, &v.prep.slices) {
+                    _ if v.prep.crops.is_some() => {
+                        let c = v.prep.crops.expect("matched");
+                        eprintln!(
+                            "images: as an overview of {} x {} pixels and crops of {} x {}, up to {} tokens an image",
+                            c.whole,
+                            c.whole,
+                            c.side,
+                            c.side,
+                            v.prep.most_tokens()
+                        )
+                    }
                     _ if v.prep.pages.is_some() => {
                         let cut = v.prep.pages.as_ref().expect("matched");
                         eprintln!(

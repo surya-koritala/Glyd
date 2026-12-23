@@ -25,6 +25,7 @@ __device__ __forceinline__ float vis_act(float x, int act) {
         const float r = fmaxf(x, 0.f);
         return r * r;
     }
+    if (act == 4) return x / (1.f + expf(-1.702f * x));                                                      // quick_gelu
     return x;
 }
 

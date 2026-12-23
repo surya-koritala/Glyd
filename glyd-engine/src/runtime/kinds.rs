@@ -234,6 +234,8 @@ pub enum Act {
     Silu,
     GeluTanh,
     Gelu,
+    /// x sigmoid(1.702 x), the GELU's first approximation (transformers' "quick_gelu": Step 5's vision tower's MLP).
+    QuickGelu,
     Relu2,
     /// Kimi-K3's situ, a gated pair's act(g, u) = beta tanh(g / beta) sigmoid(g) linear tanh(u / linear); as a single activation, its
     /// gate factor.
@@ -271,6 +273,7 @@ impl Act {
             Act::Silu => "silu",
             Act::GeluTanh => "gelu_pytorch_tanh",
             Act::Gelu => "gelu",
+            Act::QuickGelu => "quick_gelu",
             Act::Relu2 => "relu2",
             Act::Situ { .. } => "situ",
             Act::SwigluOai { .. } => "swigluoai",
@@ -2478,6 +2481,8 @@ pub struct TowerDesc {
     pub tiles: Option<Tiles>,
     /// The image read as a thumbnail and slices (None: as `tiles` says).
     pub slices: Option<Slices>,
+    /// The image read as crops and an overview (None: as `tiles` and `slices` say).
+    pub crops: Option<Crops>,
 }
 
 impl std::fmt::Debug for TowerDesc {
@@ -2495,7 +2500,30 @@ impl std::fmt::Debug for TowerDesc {
         if let Some(s) = &self.slices {
             d.field("slices", s);
         }
+        if let Some(c) = &self.crops {
+            d.field("crops", c);
+        }
         d.finish()
+    }
+}
+
+/// An image read as crops and an overview (Step 5's processor, vLLM's `Step3VLImageProcessor`; `vision::CropCut` has its arithmetic): the overview the
+/// whole image resized to a square of `whole` pixels with no regard for its shape; before it, where the image is large or long enough, its crops, windows
+/// of a grid laid over it, each resized to a square of `side` pixels. The tower reads each of them alone, its patches in the row order of
+/// `Patches::merge` x `Patches::merge` blocks, a block a token.
+///
+/// In the text an image is its crops in row order, each between the tokenizer's two marks of a crop, a mark of its own after each row of the grid but the
+/// last; then the overview's tokens between the two marks of an image. A square's tokens are its blocks, each `Splice::image_token`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crops {
+    pub whole: usize,
+    pub side: usize,
+}
+
+impl Crops {
+    /// The most patches the tower has on the GPU at once, of patches of `patch` pixels: two overviews' (an image of more is read some squares at a time).
+    pub fn at_once(&self, patch: usize) -> usize {
+        2 * (self.whole / patch.max(1)).pow(2)
     }
 }
 
@@ -2901,6 +2929,8 @@ pub enum TowerOut {
     Downsample(Downsample),
     /// Rows for several of the text model's layers, a row a block of patches, of one of two sizes of block that a router picks (`Routes`).
     Routes(Routes),
+    /// One row a block of 4 x 4 patches, through two convolutions of stride 2 and a product (`Convs`).
+    Convs(Convs),
 }
 
 impl std::fmt::Debug for TowerOut {
@@ -2913,6 +2943,7 @@ impl std::fmt::Debug for TowerOut {
             TowerOut::Shuffle(m) => m.fmt(f),
             TowerOut::Downsample(m) => m.fmt(f),
             TowerOut::Routes(m) => m.fmt(f),
+            TowerOut::Convs(m) => m.fmt(f),
         }
     }
 }
@@ -2928,6 +2959,7 @@ impl TowerOut {
             TowerOut::Shuffle(m) => m.out,
             TowerOut::Downsample(m) => m.out,
             TowerOut::Routes(m) => m.out,
+            TowerOut::Convs(m) => m.out,
         }
     }
 
@@ -2979,6 +3011,14 @@ impl TowerOut {
         }
     }
 
+    /// The two convolutions and their product, where it is those.
+    pub fn convs(&self) -> Option<&Convs> {
+        match self {
+            TowerOut::Convs(m) => Some(m),
+            _ => None,
+        }
+    }
+
     /// The connector of two routes, where it is one.
     pub fn routes(&self) -> Option<&Routes> {
         match self {
@@ -2986,6 +3026,33 @@ impl TowerOut {
             _ => None,
         }
     }
+}
+
+/// Step 5's way into the text (the release's `vit_downsampler1`, `vit_downsampler2` and `vit_large_projector`; no norm before them and no activation
+/// between): the patches' rows of a square as a picture of `hidden` channels, a convolution of 3 x 3 with a bias, stride 2 and a border of one row of
+/// zeros on each side, into `mid` channels (roles `conv1`, `conv1_bias`); another into `wide` (`conv2`, `conv2_bias`); then each of its places, in row
+/// order, through a product with no bias into the text model's width `out` (`proj_down`). A convolution is read as a product: an output row the weight's
+/// [channels, 9] a filter over the nine rows about its place, channel c of the k-th at 9 c + k, a row past the border zero (`conv_taps`). Each
+/// convolution's sums and its bias are rounded once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Convs {
+    pub mid: usize,
+    pub wide: usize,
+    pub out: usize,
+}
+
+/// The rows a convolution of 3 x 3, stride 2 and a border of 1 (`Convs`) reads at each of its places over a picture of `gh` x `gw` rows: its places in row
+/// order, ceil(gh / 2) x ceil(gw / 2) of them, nine (row, column)s each in the kernel's row order, None past the border.
+pub fn conv_taps(gh: usize, gw: usize) -> Vec<[Option<(usize, usize)>; 9]> {
+    let (oh, ow) = (gh.div_ceil(2), gw.div_ceil(2));
+    (0..oh * ow)
+        .map(|i| {
+            std::array::from_fn(|k| {
+                let at = |o: usize, d: usize, most: usize| (2 * o + d).checked_sub(1).filter(|&x| x < most);
+                Some((at(i / ow, k / 3, gh)?, at(i % ow, k % 3, gw)?))
+            })
+        })
+        .collect()
 }
 
 /// Granite Docling's way into the text (transformers' `GraniteDoclingVisionModel`'s `post_layernorm`, `GraniteDoclingConnector` and

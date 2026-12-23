@@ -412,7 +412,12 @@ pub fn run(a: &Args) -> Result<()> {
                 judge("the router's route against the reference's (0: the same)".into(), f32::from(u8::from(fine != picked)), 0.5);
             }
         } else if taps.is_empty() {
-            judge("the projector".into(), far(&rows, &reference.project_grid(&f32s(&stages[ran]), img.gw, Rounding::Once)), PRODUCT_BOUND);
+            let x = f32s(&stages[ran]);
+            let want = match &crops {
+                Some(c) => reference.project_crops(&x, c, Rounding::Once)?,
+                None => reference.project_grid(&x, img.gw, Rounding::Once),
+            };
+            judge("the projector".into(), far(&rows, &want), PRODUCT_BOUND);
         }
         for (k, tap) in taps.iter().enumerate() {
             let want = reference.window_at(k, &f32s(&stages[tap.after]), Rounding::Once)?;

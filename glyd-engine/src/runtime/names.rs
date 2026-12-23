@@ -1278,6 +1278,36 @@ pub mod part {
         ("down_bias", "mlp.c_proj.bias"),
         ("scale_ffn", "ls_2.gamma"),
     ];
+    // ---- Step 5's tower (`kinds::PatchEmbed::LinearEdgeTable` with no class row, `kinds::TowerMixer::Scaled`) under `vision_model`, its layers under
+    // `vision_model.transformer.resblocks.{l}`; its two convolutions there and the product after them at the top (`kinds::Convs`)
+    pub const STEP5_TOWER: Roles = &[
+        ("patch", "vision_model.conv1.weight"),
+        ("pos", "vision_model.positional_embedding"),
+        ("embed_norm", "vision_model.ln_pre.weight"),
+        ("embed_norm_bias", "vision_model.ln_pre.bias"),
+        ("conv1", "vision_model.vit_downsampler1.weight"),
+        ("conv1_bias", "vision_model.vit_downsampler1.bias"),
+        ("conv2", "vision_model.vit_downsampler2.weight"),
+        ("conv2_bias", "vision_model.vit_downsampler2.bias"),
+        ("proj_down", "vit_large_projector.weight"),
+        ("proj_down_bias", "vit_large_projector.bias"),
+    ];
+    pub const STEP5_TOWER_LAYER: Roles = &[
+        ("norm_in", "ln_1.weight"),
+        ("norm_in_bias", "ln_1.bias"),
+        ("qkv", "attn.in_proj_weight"),
+        ("qkv_bias", "attn.in_proj_bias"),
+        ("o", "attn.out_proj.weight"),
+        ("o_bias", "attn.out_proj.bias"),
+        ("scale_in", "ls_1.gamma"),
+        ("norm_ffn", "ln_2.weight"),
+        ("norm_ffn_bias", "ln_2.bias"),
+        ("up", "mlp.c_fc.weight"),
+        ("up_bias", "mlp.c_fc.bias"),
+        ("down", "mlp.c_proj.weight"),
+        ("down_bias", "mlp.c_proj.bias"),
+        ("scale_ffn", "ls_2.gamma"),
+    ];
     /// A window Q-Former projector.
     pub const WINDOW: Roles = &[
         ("norm", "norm.weight"),

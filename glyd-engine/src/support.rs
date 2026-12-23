@@ -179,8 +179,8 @@ pub enum Family {
     /// attention: their indexer over closed regions keeps, a key-value head, the best regions by their summaries' scores and the query's own
     /// (`dynamic::picked::IdxRegions`), and the attention reads the masks of them. The release's routed experts, stacks in FP8 with an fp32 scale a block of each expert's matrix, are held as
     /// released at penguin (`dynamic::experts::F8`), and a block level of them is refused in words
-    /// (`dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY`). Its vision encoder, its projector and its draft layers are left by
-    /// name: it reads no images.
+    /// (`dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY`). Its vision encoder and its projector are read (`describe::step5_tower`): it reads images. Its
+    /// draft layers are left by name.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
