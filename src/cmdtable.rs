@@ -941,6 +941,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("encode"),
     DevFlag::value("engine").but(&["packcheck"]),
     DevFlag::value("engines"),
+    DevFlag::switch("errors"),
     DevFlag::value("evals"),
     DevFlag::value("evals-script"),
     DevFlag::switch("exact"),

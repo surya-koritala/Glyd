@@ -1473,6 +1473,17 @@ extern "C" __global__ void __launch_bounds__(256, 1) gemm3f_256x128_s3(const bf1
 extern "C" __global__ void __launch_bounds__(256, 1) gemm3f_128x256_b64_s2(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K) { gemm3_nt_t<128, 256, 64, 2, 4, 2, 8, true>(X, W, Y, M, N, K); }
 extern "C" __global__ void __launch_bounds__(256, 1) gemm3f_128x256_s3(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K) { gemm3_nt_t<128, 256, 32, 2, 4, 3, 8, true>(X, W, Y, M, N, K); }
 
+// A line of 128 bytes asked into L2, to be read soon.
+__device__ __forceinline__ void ask_l2(const void* a) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void)a;  // (RDNA has no prefetch into L2)
+#elif defined(GLYD_TURING)
+    glyd_ask_l2(a);
+#else
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
+#endif
+}
+
 // ---- the next product's bytes into L2 (every kind's small kernels: a norm, the attention's preparation, an activation) -----------------------------------------------------------------------------------------
 // The memory is idle while a small kernel (a norm, the q/k/v preparation and the attention after it, gelu) runs; its spare blocks (blockIdx.y or .z above 0) ask L2 for
 // the start of each first-wave block of the skinny product that comes next (kernels/skinny.cu: block r's steps at data + r dstride, its scales at scales + r sstride),
