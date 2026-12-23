@@ -229,7 +229,7 @@ mod tests {
 
     /// Attention of a run of a batch's tokens over their sequence's caches is the sum its definition gives (in f64), to 1e-5 of the largest value: heads of
     /// 32 to 128 values and of 36 (no whole eights: the kernel of a few tokens alone), values of another width than the keys, one to eight query heads
-    /// a key head (of 128 values at 1,003 positions too, where the parts' sums are bounded by the threadgroup memory), a window and learned sinks; runs of 1 to 29 tokens that begin inside the batch, at positions whose blocks are not whole.
+    /// a key head (at 1,003 positions too, where the parts are bounded by the threadgroup memory or by the largest group this GPU gives the kernel), a window and learned sinks; runs of 1 to 29 tokens that begin inside the batch, at positions whose blocks are not whole.
     #[test]
     fn attention_on_metal_is_the_softmax_of_its_scores() {
         use crate::runtime::metal::gpu::{cache_rows, AttnShape};
@@ -243,6 +243,8 @@ mod tests {
             (2, 2, 64, 128, 7, true, 203),
             (8, 2, 128, 128, 0, false, 1003),
             (16, 2, 128, 128, 0, false, 1003),
+            (16, 2, 32, 32, 0, false, 1003),
+            (40, 8, 64, 64, 0, false, 1003),
         ] {
             let shape = AttnShape { heads, kv, hd, vd, scale: 0.125 };
             let (k, v) = (fill("keys", ctx * kv * hd, -2.0, 2.0), fill("values", ctx * kv * vd, -2.0, 2.0));

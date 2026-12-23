@@ -120,8 +120,8 @@ pub fn in_eights(hd: usize, vd: usize) -> bool {
 
 /// The query heads of one key head that a launch of attention.metal's `attention_few` takes together, the most first: each reads the key head's rows once.
 pub const HEADS_AT_ONCE: [usize; 6] = [8, 5, 4, 3, 2, 1];
-/// The most parts of `attention_few` (its AT_PARTS), and the threadgroup memory every Apple GPU has at least: the parts are counted by this and not by
-/// the machine's, so that their sums are added in one order on all of them.
+/// The most parts of `attention_few` (its AT_PARTS), and the threadgroup memory every Apple GPU has at least. (An older GPU may give the kernel smaller
+/// groups than these parts ask for: gpu.rs, `widest`. It then has fewer parts, whose sums are added in another order.)
 const ATTENTION_PARTS: usize = 16;
 const THREADGROUP_BYTES: usize = 32 << 10;
 

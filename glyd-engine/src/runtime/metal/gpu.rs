@@ -131,6 +131,13 @@ impl Gpu {
         Ok(Gpu { device, queue, pipes, name, deadline_us: std::sync::atomic::AtomicU64::new(u64::MAX) })
     }
 
+    /// The most SIMD groups this GPU gives a group of `kernel`, as a power of two: a kernel that holds much in registers gets fewer on an older GPU (the
+    /// attention of four query heads: 12 on an Apple M1 Max, so 8 here; 16 on an M4).
+    fn widest(&self, kernel: &str) -> Result<usize> {
+        let p = self.pipes.get(kernel).ok_or_else(|| Error(format!("Metal: no kernel {kernel}")))?;
+        Ok(1 << (p.maxTotalThreadsPerThreadgroup() / LANES).max(1).ilog2())
+    }
+
     /// A buffer of `bytes` (zeroed) in the memory the CPU and the GPU share.
     pub fn buffer(&self, bytes: usize) -> Result<Buf> {
         let raw = self
@@ -742,8 +749,9 @@ impl Pass<'_> {
         let mut skip = 0;
         while skip < a_key {
             let some = super::HEADS_AT_ONCE.into_iter().find(|&h| h <= a_key - skip).unwrap_or(1);
-            let wide = super::attention_parts(kv, some, vd, if window == 0 { last + 1 } else { window.min(last + 1) });
-            launches.push((format!("attention_few_{some}"), eights, (kv, n - eights), wide, 4 * wide * some * vd, skip));
+            let name = format!("attention_few_{some}");
+            let wide = super::attention_parts(kv, some, vd, if window == 0 { last + 1 } else { window.min(last + 1) }).min(self.gpu.widest(&name)?);
+            launches.push((name, eights, (kv, n - eights), wide, 4 * wide * some * vd, skip));
             skip += some;
         }
         self.beside(|p| {
@@ -1070,17 +1078,34 @@ impl Pass<'_> {
 #[cfg(test)]
 mod tests {
     use super::Gpu;
-    use objc2_metal::MTLDevice;
+    use objc2_metal::{MTLComputePipelineState, MTLDevice};
 
     /// A launch whose arrays and memory of its own size are together past the GPU's threadgroup memory is refused by name, with both numbers, before
-    /// anything is encoded: four query heads of 128 values in 16 parts, 32 KiB beside the kernel's own 512 bytes.
+    /// anything is encoded: all of that memory (32 KiB on most) beside the kernel's own 512 bytes.
     #[test]
     fn a_metal_launch_past_the_threadgroup_memory_is_refused() {
         let g = Gpu::open().unwrap();
         let most = g.device.maxThreadgroupMemoryLength();
         let mut p = g.pass().unwrap();
-        let e = p.run_with("attention_few_4", &[], (1, 1, 1), 16, most).unwrap_err();
+        let e = p.run_with("attention_few_4", &[], (1, 1, 1), 1, most).unwrap_err();
         assert!(e.msg.contains("attention_few_4") && e.msg.contains(&format!("{} bytes", most + 512)) && e.msg.contains(&format!("has {most}")), "{}", e.msg);
         p.wait().unwrap();
+    }
+
+    /// The products' and the largest value's kernels, whose groups are of one size on every GPU, get those groups on this one: only the attention of a few
+    /// tokens asks how large they may be (`widest`).
+    #[test]
+    fn the_kernels_of_fixed_groups_get_them_on_this_gpu() {
+        let g = Gpu::open().unwrap();
+        for (kernel, p) in &g.pipes {
+            let wide = if kernel.starts_with("many_") { super::TILES } else { [1, super::PARTS][(*kernel == "largest") as usize] };
+            assert!(
+                p.maxTotalThreadsPerThreadgroup() >= wide * super::LANES,
+                "{kernel}: {} threads of {}",
+                p.maxTotalThreadsPerThreadgroup(),
+                wide * super::LANES
+            );
+        }
+        assert!(super::super::HEADS_AT_ONCE.iter().all(|h| g.widest(&format!("attention_few_{h}")).unwrap() >= 1));
     }
 }
