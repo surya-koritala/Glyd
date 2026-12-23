@@ -23,15 +23,56 @@ use crate::hub::{self, Hub};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Where the GGUF's bytes are: a file mapped, or a file of the Hub read by ranges.
 enum Bytes {
     Local(gguf::File),
-    Hub { hub: Hub, parts: Vec<(String, u64, u64)> },
+    /// The file's parts on the Hub, each with where its tensors' data begins.
+    Hub {
+        files: Files,
+        parts: Vec<(hub::Entry, u64)>,
+    },
+}
+
+/// A storage address of the Hub's and when it was given.
+type Address = Arc<Mutex<(String, Instant)>>;
+
+/// A repo's files read by ranges. An address of the storage is good for about an hour and a comparison of a large model takes longer: the Hub is asked for
+/// a new one where the storage refuses it or it is ten minutes old (`Hub::range_into`).
+struct Files {
+    hub: Hub,
+    remote: hub::Remote,
+    at: Mutex<BTreeMap<String, Address>>,
+}
+
+impl Files {
+    fn new(hub: Hub, remote: hub::Remote) -> Files {
+        Files { hub, remote, at: Mutex::new(BTreeMap::new()) }
+    }
+
+    /// Bytes `a .. b` of `e`, or to its end where that comes first.
+    fn read(&self, e: &hub::Entry, a: u64, b: u64) -> Result<Vec<u8>> {
+        let known = self.at.lock().unwrap_or_else(|e| e.into_inner()).get(&e.path).cloned();
+        let address = match known {
+            Some(x) => x,
+            None => {
+                let x = Arc::new(Mutex::new((patiently(|| self.hub.location(&self.remote, e))?, Instant::now())));
+                self.at.lock().unwrap_or_else(|e| e.into_inner()).insert(e.path.clone(), x.clone());
+                x
+            }
+        };
+        let mut out = vec![0u8; b.min(e.size).saturating_sub(a) as usize];
+        if !out.is_empty() {
+            patiently(|| self.hub.range_into(&self.remote, e, &address, a, &mut out))?;
+        }
+        Ok(out)
+    }
 }
 
 /// `f` again after a wait where the Hub says too many requests were asked (429), up to six times, the waits doubling from two seconds.
-fn patiently<T, E: std::fmt::Display>(f: impl Fn() -> std::result::Result<T, E>) -> Result<T>
+fn patiently<T, E: std::fmt::Display>(mut f: impl FnMut() -> std::result::Result<T, E>) -> Result<T>
 where
     Error: From<E>,
 {
@@ -88,14 +129,14 @@ impl Source {
                     Err(x) => return err(format!("{p}: {x}")),
                 }
             };
-            parts.push((hub.location(&remote, &e)?, g.data_offset, e.size));
+            parts.push((e, g.data_offset));
             headers.push((p.clone(), g));
         }
         let g = gguf::merge(headers)?;
         Ok(Source {
             name: format!("{org}/{repo}@{}/{path}", remote.commit.get(..8).unwrap_or(&remote.commit)),
             g,
-            bytes: Bytes::Hub { hub: Hub::from_env(), parts },
+            bytes: Bytes::Hub { files: Files::new(Hub::from_env(), remote), parts },
         })
     }
 
@@ -107,10 +148,10 @@ impl Source {
                 let (a, b) = (at as usize, (at + len) as usize);
                 d.get(a..b).map(<[u8]>::to_vec).ok_or_else(|| Error(format!("{}: past its bytes", t.name)))
             }
-            Bytes::Hub { hub, parts } => {
-                let (url, data, size) = &parts[t.part];
+            Bytes::Hub { files, parts } => {
+                let (e, data) = &parts[t.part];
                 let a = data + t.offset + at;
-                patiently(|| hub.range_at(url, a, (a + len).min(*size)))
+                files.read(e, a, a + len)
             }
         }
     }
@@ -137,12 +178,9 @@ impl Source {
 
 /// The release: its config and its tensors (by name: the file, dtype, shape and where their bytes are).
 struct Release {
-    hub: Hub,
-    remote: hub::Remote,
+    files: Files,
     cfg: Value,
     tensors: BTreeMap<String, (usize, String, Vec<u64>, u64)>,
-    /// Each file's storage address, once asked of the Hub.
-    at: std::sync::Mutex<BTreeMap<usize, String>>,
 }
 
 impl Release {
@@ -159,7 +197,7 @@ impl Release {
         if tensors.is_empty() {
             return err(format!("{repo}: no safetensors"));
         }
-        Ok(Release { hub: Hub::from_env(), remote, cfg, tensors, at: std::sync::Mutex::new(BTreeMap::new()) })
+        Ok(Release { files: Files::new(Hub::from_env(), remote), cfg, tensors })
     }
 
     /// Rows `r0 .. r0 + n` of the release's tensor `name` as f32 (seen as rows of its last dimension): BF16, F16, F32, and FP8 with its block scales
@@ -173,22 +211,8 @@ impl Release {
             "F8_E4M3" => 1,
             d => return Err(d.to_string()),
         };
-        let e = &self.remote.files[*i];
-        let url = {
-            let known = self.at.lock().map(|m| m.get(i).cloned()).unwrap_or(None);
-            match known {
-                Some(u) => u,
-                None => {
-                    let u = patiently(|| self.hub.location(&self.remote, e)).map_err(|x| x.to_string())?;
-                    if let Ok(mut m) = self.at.lock() {
-                        m.insert(*i, u.clone());
-                    }
-                    u
-                }
-            }
-        };
         let a = at + r0 * cols * w;
-        let b = patiently(|| self.hub.range_at(&url, a, (a + n * cols * w).min(e.size))).map_err(|e| e.to_string())?;
+        let b = self.files.read(&self.files.remote.files[*i], a, a + n * cols * w).map_err(|e| e.to_string())?;
         Ok(match dt.as_str() {
             "BF16" => b.chunks_exact(2).map(|x| f32::from_bits((u16::from_le_bytes([x[0], x[1]]) as u32) << 16)).collect(),
             "F16" => b.chunks_exact(2).map(|x| gguf::f16_to_f32(u16::from_le_bytes([x[0], x[1]]))).collect(),
@@ -754,7 +778,9 @@ fn map(src: &Source, rel: &Release, rows: u64) -> Result<Report> {
             (None, None) => true,
             _ => false,
         };
-        let open: Vec<&String> = t.names.iter().filter(at_layer).filter(|n| !given.contains(*n)).collect();
+        // (of a layer's experts the first alone: the file stores them stacked, and each candidate is read; a layer of Mistral Large 4 has 384 of one shape)
+        let later_expert = |n: &&String| n.split_once(".experts.").is_some_and(|(_, e)| !e.starts_with("0."));
+        let open: Vec<&String> = t.names.iter().filter(at_layer).filter(|n| !given.contains(*n) && !later_expert(n)).collect();
         let turned: Vec<u64> = shape.iter().rev().copied().collect();
         // (shapes the same but for dimensions of 1: a convolution the converter stores [C, K] for the release's [C, 1, K], a [1, H] stored as [H])
         let squeezed = |s: &[u64]| s.iter().copied().filter(|&d| d != 1).collect::<Vec<u64>>();
@@ -1191,7 +1217,7 @@ fn render(src: &Source, rel_name: &str, rel: &Release, r: &Report) -> String {
         "{}: GGUF architecture {arch}, {} tensors; release {rel_name} at {}\n",
         src.name,
         src.g.tensors.len(),
-        rel.remote.commit.get(..8).unwrap_or("")
+        rel.files.remote.commit.get(..8).unwrap_or("")
     );
     // the tensors
     let same = r.pairs.iter().filter(|p| matches!(p.found, Found::Same { .. })).count();
@@ -1327,7 +1353,7 @@ pub fn run(a: &Args) -> Result<()> {
         let mut v = src.g.record(&format!("{name}.gguf"), &data);
         // (a split file's tensors are at offsets in their own parts: the record's data is as long as the longest part's, so that each is in it)
         if let Bytes::Hub { parts, .. } = &src.bytes {
-            if let Some(longest) = parts.iter().map(|(_, at, size)| size.saturating_sub(*at)).max() {
+            if let Some(longest) = parts.iter().map(|(e, at)| e.size.saturating_sub(*at)).max() {
                 v["bytes"] = serde_json::json!(src.g.data_offset + longest);
             }
         }
