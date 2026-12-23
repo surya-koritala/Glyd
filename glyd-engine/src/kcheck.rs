@@ -378,6 +378,53 @@ pub fn draw_queries(k: &Kern, dev: &Dev, row: u64, f32: bool, maxv: u64, host: &
     Ok((asked, bad))
 }
 
+/// The draws a step makes itself (`Kern::draw_rows`) on the `rows` of v bf16 values at `logits`, all rows in one launch as a step's are: for every sampling with a temperature
+/// (`sampler::emu::samplings`) and five seeds each row's token is the one the host draws from the row (`Sampler::sample`), and a row nobody draws for keeps its own. Rows with a
+/// value that is not a number or +inf are left out. The draws made and those that differ (each said).
+fn step_draws(k: &Kern, dev: &Dev, logits: u64, v: usize, rows: &[(String, Vec<u16>)], name: &str) -> Result<(usize, usize)> {
+    use crate::sampler::{emu, Params, Sampler};
+    let host: Vec<Vec<f32>> = rows.iter().map(|r| r.1.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect()).collect();
+    let first: Vec<(u32, f32)> = host.iter().map(|h| emu::top(h)[0]).collect();
+    let of: Vec<usize> = (0..rows.len()).filter(|&i| !host[i].iter().any(|x| x.is_nan() || *x == f32::INFINITY)).collect();
+    let (maxv, tok, room) = (Buf::new(4 * rows.len())?, Buf::new(4 * rows.len())?, Buf::new(32 * rows.len())?);
+    maxv.write(0, &first.iter().map(|x| x.1).collect::<Vec<f32>>())?;
+    let (mut made, mut bad) = (0, 0);
+    for (n, base) in emu::samplings().into_iter().enumerate().filter(|(_, p)| p.temperature > 0.0) {
+        for seed in 0..5u64 {
+            tok.write(0, &first.iter().map(|x| x.0 as i32).collect::<Vec<i32>>())?;
+            // (one row of them, another each time, takes its largest logit)
+            let kept = of[(n + seed as usize) % of.len()];
+            let mut who: Vec<(usize, Sampler)> =
+                of.iter().filter(|&&i| i != kept).map(|&i| (i, Sampler::new(Params { seed: seed * 1000 + i as u64, ..base.clone() }, &[]))).collect();
+            let draws: Vec<crate::sampler::Draw> = who.iter().map(|(i, s)| crate::sampler::Draw { row: *i as i32, ..s.step_draw(0) }).collect();
+            if draws.is_empty() {
+                continue;
+            }
+            room.write(0, &draws)?;
+            // SAFETY: the n rows of v values, their largest and tokens, and a draw for each of some of the rows, no two of one; synchronized before the tokens are read.
+            unsafe { k.draw_rows(dev.stream, logits, v, room.ptr, draws.len(), maxv.ptr, tok.ptr)? };
+            dev.sync()?;
+            let mut got = vec![0i32; rows.len()];
+            tok.read(0, &mut got)?;
+            for (i, s) in who.iter_mut() {
+                let want = s.sample(&host[*i]) as i32;
+                made += 1;
+                if got[*i] != want {
+                    bad += 1;
+                    if bad <= 20 {
+                        println!("DIFFERENT: {name}, {}, {base:?}, seed {seed}: the step drew token {}, the host {want}", rows[*i].0, got[*i]);
+                    }
+                }
+            }
+            if got[kept] != first[kept].0 as i32 {
+                bad += 1;
+                println!("DIFFERENT: {name}, {}: a row nobody draws for has token {} for {}", rows[kept].0, got[kept], first[kept].0);
+            }
+        }
+    }
+    Ok((made, bad))
+}
+
 /// Every float from -0 down to -32 weighed on the GPU (`Kern::draw_weight_sums`) against the host's `sampler::weight`: the sums of the weights, and of each times its float's bits,
 /// the same (mod 2^64; 1.1 billion floats). False where they differ.
 pub fn weights_check(dev: &Dev) -> Result<bool> {
@@ -449,6 +496,7 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
     let mut checked = 0usize;
     let (mut sums, mut off, mut worst) = (0usize, 0usize, 0f64);
     let (mut pchecked, mut pbad, mut psums, mut poff, mut pworst) = (0usize, 0usize, 0usize, 0usize, 0f64);
+    let (mut made, mut unlike) = (0usize, 0usize);
     for (v, name) in [(151_936usize, "a vocabulary"), (64, "64 values"), (72, "72 values"), (4096, "4,096 values")] {
         let mut rows: Vec<(String, Vec<u16>)> = Vec::new();
         // a spread of values (the sum of three uniforms: roughly a bell)
@@ -477,6 +525,8 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
         r[v - 1] = 0x7f80;
         rows.push(("infinities".into(), r));
         rows.push(("small and negative".into(), (0..v).map(|_| bf(-100.0 - (rnd() % 64) as f32)).collect()));
+        // a third of them taken out (-inf)
+        rows.push(("a third taken out".into(), (0..v).map(|_| if rnd() % 3 == 0 { 0xff80 } else { bf((rnd() % 2000) as f32 / 100.0 - 10.0) }).collect()));
         let n = rows.len();
         let data: Vec<u16> = rows.iter().flat_map(|r| r.1.iter().copied()).collect();
         let logits = Buf::new(2 * data.len())?;
@@ -542,6 +592,9 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
                 (psums, poff) = (psums + c, poff + o);
             }
         }
+        // the draws a step makes itself, on all the rows at once
+        let (c, o) = step_draws(&k, dev, logits.ptr, v, &rows, name)?;
+        (made, unlike) = (made + c, unlike + o);
         // the sum of the exponentials, on the rows with no infinity, at three temperatures (each row's largest, as the argmax leaves it, given)
         let at = |b: u16| f32::from_bits((b as u32) << 16);
         let maxes: Vec<f32> = rows.iter().map(|r| r.1.iter().map(|&b| at(b)).fold(f32::NEG_INFINITY, f32::max)).collect();
@@ -586,8 +639,40 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
     };
     println!(
         "top-64 kernel: {checked} rows of {} shapes checked against the host's order, {bad} differ; {ms:.3} ms for a step's {rows} rows of {v} logits",
-        10
+        11
     );
+    // the time of a step's 16 draws of a vocabulary of 262,144, a spread of values: a plain one, and one with a top-k and a top-p
+    {
+        let (v, rows) = (262_144usize, 16usize);
+        let data: Vec<u16> = (0..v * rows).map(|_| bf(((rnd() % 1000 + rnd() % 1000 + rnd() % 1000) as f32 / 75.0) - 20.0)).collect();
+        let logits = Buf::new(2 * data.len())?;
+        logits.write(0, &data)?;
+        let (maxv, tok, room) = (Buf::new(4 * rows)?, Buf::zeroed(4 * rows)?, Buf::new(32 * rows)?);
+        let mut ms = [0f32; 2];
+        for (i, (top_k, top_p)) in [(0, 1.0), (64, 0.95)].into_iter().enumerate() {
+            let p = crate::sampler::Params { temperature: 1.0, top_k, top_p, ..Default::default() };
+            let draw = |r: usize| crate::sampler::Draw {
+                row: r as i32,
+                ..crate::sampler::Sampler::new(crate::sampler::Params { seed: r as u64, ..p.clone() }, &[]).step_draw(0)
+            };
+            room.write(0, &(0..rows).map(draw).collect::<Vec<_>>())?;
+            let t = crate::dev::Timer::new()?;
+            // SAFETY: live buffers of the sizes the kernels read and write: 16 rows of v values, their largest and tokens, a draw a row.
+            ms[i] = unsafe {
+                k.argmax_rows(dev.stream, logits.ptr, v as i32, rows as u32, tok.ptr, maxv.ptr)?;
+                k.draw_rows(dev.stream, logits.ptr, v, room.ptr, rows, maxv.ptr, tok.ptr)?;
+                t.start(dev.stream)?;
+                for _ in 0..50 {
+                    k.draw_rows(dev.stream, logits.ptr, v, room.ptr, rows, maxv.ptr, tok.ptr)?;
+                }
+                t.stop(dev.stream)? / 50.0
+            };
+        }
+        println!(
+            "a step's own draws: {made} against the host's, {unlike} differ; {rows} rows of {v} logits take {:.3} ms, with a top-k and a top-p {:.3} ms",
+            ms[0], ms[1]
+        );
+    }
     // the sum of the exponentials: a row of Nemotron 3 Super's vocabulary and of Qwen3.5's
     let mut times = Vec::new();
     for v in [131_072usize, 248_320] {
@@ -634,7 +719,7 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
         "the rows the draws see: {pchecked} rows with changes of {CHANGES} kinds (masks, penalties, biases, ends put back, each change alone) checked against the host's, {pbad} differ (the row bit for bit, its 64 largest); \
          {psums} draw's questions of those rows and the model's (totals, bins, tokens) checked, {poff} not the host's bit for bit; {ms:.3} ms to make a step's {rows} rows of {v} and their candidates"
     );
-    Ok(bad == 0 && off == 0 && pbad == 0 && poff == 0)
+    Ok(bad == 0 && off == 0 && pbad == 0 && poff == 0 && unlike == 0)
 }
 
 #[cfg(test)]

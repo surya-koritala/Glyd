@@ -2514,6 +2514,8 @@ pub struct Dyn {
     /// What the next step's sampled rows' draws put on their rows (`ModelStep::procs`): the rows the draws see, made on the GPU before their candidates (`procg`); and the room for
     /// a row's sum of exponentials (`ModelStep::mass`).
     row_procs: Vec<Option<crate::sampler::Proc>>,
+    /// The draws the next launched step makes itself, one for each of its sampled rows (`ModelStep::draw_rows`).
+    row_draws: Vec<Option<crate::sampler::Draw>>,
     procg: Option<crate::kern::ProcGpu>,
     sums: Option<Buf>,
     /// The room a draw's query of a row answers in (src/dynamic/rows.rs `query_room`: its bins, or its tokens).
@@ -3798,6 +3800,7 @@ impl Dyn {
             draws: Vec::new(),
             status_from: None,
             row_procs: Vec::new(),
+            row_draws: Vec::new(),
             procg: None,
             sums: None,
             qroom: None,

@@ -14409,8 +14409,10 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         _ => e.desc().vocab as u32,
     };
     let prompts: Vec<Vec<u32>> = (0..users).map(|k| user_prompt(k, len(k), vocab)).collect();
+    // (--temperature T: every reply drawn, at T and a top-p of 0.95, which the steps make themselves where they are launched ahead: `ModelStep::draw_rows`)
+    let temperature: f32 = a.num("temperature", 0.0f32)?;
     let reply = Reply {
-        params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+        params: crate::sampler::Params { temperature, top_p: if temperature > 0.0 { 0.95 } else { 1.0 }, seed: 7, ..Default::default() },
         max_new: tokens,
         ignore_eos: true,
         logprobs: None,
@@ -14887,6 +14889,10 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     let ahead = crate::sched::ModelStep::overlaps(&e);
     if crate::sched::overlap_asked() {
         println!("steps launched before the step before lands: {}", if ahead { "yes" } else { "no, this model's steps land first" });
+        if temperature > 0.0 {
+            let own = crate::sched::ModelStep::draws_rows(&e);
+            println!("tokens drawn by the steps themselves: {}", if own { "yes" } else { "no, on the host as each lands" });
+        }
     }
     let graphs = e.rows_graphs() && !(one_a_pass && !e.rows_exact());
     // (where the engine computes experts on the host the runs above recorded every row's logits and traced the routers' choices, for the kind's bound (`recording_rows`), and a
