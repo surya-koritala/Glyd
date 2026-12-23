@@ -588,6 +588,7 @@ impl Hearing {
             newline: false,
             lines: false,
             page: None,
+            named: None,
         })
     }
 }

@@ -52,10 +52,10 @@ pub(super) fn grid_of(total: usize) -> [u32; 3] {
 
 /// The activation as vis_bias takes it.
 pub(super) fn code(a: Act) -> i32 {
-    if a == Act::GeluTanh {
-        1
-    } else {
-        2
+    match a {
+        Act::GeluTanh => 1,
+        Act::QuickGelu => 4,
+        _ => 2,
     }
 }
 

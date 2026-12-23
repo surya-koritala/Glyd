@@ -985,10 +985,13 @@ fn sound_of(p: &Value, ty: &str) -> Result<Sound, String> {
 /// The text of the content parts of a message, joined by a new line as vLLM joins them for a template that reads a string; a part that is not text is refused (the model reads text).
 /// Where the model reads images (`media`'s `sees`), an image part (`image_url`: a URL, or an object with one) is the template's place for an image, its URL pushed to the images; where
 /// it reads audio (`hears`), an `input_audio` or `audio_url` part is the place for a clip (`audio_place`), its source pushed to the clips; a message with either has its parts joined as
-/// the template joins a list of them (with nothing between).
+/// the template joins a list of them (with nothing between). A message whose text has the places for its images already, as many as its image parts (`<PAGE><image>` as Unlimited
+/// OCR 2's readers have a client write it), keeps them where it wrote them, as vLLM adds the missing ones alone.
 fn parts_text(parts: &[Value], mut media: Option<&mut Media>) -> Result<String, String> {
     let mut texts = Vec::new();
     let mut saw_media = false;
+    // (the image parts, by their place among the texts)
+    let mut images = Vec::new();
     for p in parts {
         match p {
             Value::String(s) => texts.push(s.as_str()),
@@ -1001,6 +1004,7 @@ fn parts_text(parts: &[Value], mut media: Option<&mut Media>) -> Result<String, 
                             .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str)))
                             .ok_or("an image_url part with no url")?;
                         m.images.push(url.to_string());
+                        images.push(texts.len());
                         texts.push(image_place());
                         saw_media = true;
                         continue;
@@ -1025,6 +1029,10 @@ fn parts_text(parts: &[Value], mut media: Option<&mut Media>) -> Result<String, 
             }
             _ => return Err("a message part that is not an object".to_string()),
         }
+    }
+    let own: Vec<&str> = texts.iter().enumerate().filter(|(i, _)| !images.contains(i)).map(|(_, t)| *t).collect();
+    if !images.is_empty() && own.iter().map(|t| t.matches(image_place()).count()).sum::<usize>() == images.len() {
+        return Ok(own.join(if own.contains(&audio_place()) { "" } else { "\n" }));
     }
     Ok(texts.join(if saw_media { "" } else { "\n" }))
 }
@@ -1998,6 +2006,19 @@ pub(crate) mod tests {
         let m = template_messages_with(&v(r#"{"messages":[{"role":"user","content":[{"type":"text","text":"Look: "},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}},{"type":"image_url","image_url":"http://x/b.jpg"},{"type":"text","text":"which?"}]}]}"#), Some(&mut urls)).unwrap();
         assert_eq!(m[0].get("content").and_then(Value::as_str), Some(format!("Look: {IMAGE_PLACE}{IMAGE_PLACE}which?").as_str()));
         assert_eq!(urls.images, ["data:image/png;base64,AA", "http://x/b.jpg"]);
+        // (a message whose text has its images' places already keeps them where it wrote them; with fewer than its images, each part is its own place)
+        let own = |text: &str| {
+            let parts = format!(
+                r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":"http://x/a"}},{{"type":"image_url","image_url":"http://x/b"}},{{"type":"text","text":"{text}"}}]}}]}}"#
+            );
+            let mut urls = Media { sees: true, ..Media::default() };
+            let m = template_messages_with(&v(&parts), Some(&mut urls)).unwrap();
+            assert_eq!(urls.images, ["http://x/a", "http://x/b"]);
+            m[0].get("content").and_then(Value::as_str).unwrap().to_string()
+        };
+        let p = IMAGE_PLACE;
+        assert_eq!(own(&format!("one {p} two {p} read")), format!("one {p} two {p} read"));
+        assert_eq!(own(&format!("one {p} read")), format!("{p}{p}one {p} read"));
         assert!(template_messages_with(&v(r#"{"messages":[{"role":"system","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}"#), Some(&mut urls))
             .unwrap_err()
             .contains("System message"));

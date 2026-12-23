@@ -58,7 +58,8 @@ pub struct IdxRegions {
 /// DASH's router (`runtime::kinds::IndexForm::Dash`) as `Op::IdxDash` runs it on the router's product's rows in Qr (`row` wide: the query, then the token's
 /// key, `dim` each, then the zero rows the product is padded with): each by the RMS norm at `eps` times one plus the small tensor `q_norm` or `k_norm`
 /// (bf16 [dim]), held to +-1e4 and rounded to bf16, and turned in bf16 arithmetic at the token's position by the attention's rotary (`theta`, its first `turned` pairs at exponents over
-/// `freq_dim`; the pairs after them, the page's, not turned: every token of a prompt of text is in page 0); the query into Iq (fp32, `dim` a row), the key
+/// `freq_dim`; the pairs after them, the page's, turned at `pages` by the token's page where the model reads images as pages (`Dyn::rope3`), and else not
+/// turned: every token of a prompt of text is in page 0); the query into Iq (fp32, `dim` a row), the key
 /// into ring `keys` (its bf16 values in fp32: 2 `dim` bf16 values' room a token), and the summary of each block of `block` positions the call's rows close (its keys' mean
 /// weighed by the softmax of their products with the small tensor `cls`) into ring `sums`: `dim` fp32 a block, held in the rows of the block's last `span`
 /// positions (`kern::qwen4x::dash_span`), `dim` / `span` fp32 each, which one block of the sequence's pages holds.
@@ -74,6 +75,8 @@ pub struct IdxDash {
     pub theta: f64,
     pub freq_dim: usize,
     pub turned: usize,
+    /// The theta of the page's pairs (`kinds::PageAxis::theta`).
+    pub pages: f64,
     pub eps: f32,
     pub keys: usize,
     pub sums: usize,
@@ -532,7 +535,19 @@ impl Dyn {
         let qr = p.slot(Slot::Qr) + self.rows_before(x.row);
         let iq = p.slot(Slot::Iq) + self.rows_before(2 * x.dim);
         let (tk, sm) = ((self.cache(x.keys).0, self.table(x.keys), 0), (self.cache(x.sums).0, self.table(x.sums), 0));
-        k.ds_prep_at(s, (qr, x.row), (p.small[x.q_norm].ptr, p.small[x.k_norm].ptr), (x.theta, x.freq_dim, x.turned), pos, iq, tk, n, x.dim, x.eps)?;
+        k.ds_prep_at(
+            s,
+            (qr, x.row),
+            (p.small[x.q_norm].ptr, p.small[x.k_norm].ptr),
+            (x.theta, x.freq_dim, x.turned),
+            pos,
+            iq,
+            tk,
+            n,
+            x.dim,
+            x.eps,
+            (x.pages, self.rope3(p).0),
+        )?;
         k.ds_sum_at(s, tk, p.small[x.cls].ptr, sm, pos, (n, 1), x.dim, (x.block, x.span))?;
         self.mark("indexer: the router's queries, keys and blocks")
     }
@@ -544,7 +559,19 @@ impl Dyn {
         let s = self.dev.stream;
         let (tk, sm) = (self.lead_ring(x.keys), self.lead_ring(x.sums));
         let small = (p.small[x.q_norm].ptr, p.small[x.k_norm].ptr);
-        k.ds_prep_at(s, (p.slot(Slot::Qr), x.row), small, (x.theta, x.freq_dim, x.turned), pos, p.slot(Slot::Iq), tk, rows, x.dim, x.eps)?;
+        k.ds_prep_at(
+            s,
+            (p.slot(Slot::Qr), x.row),
+            small,
+            (x.theta, x.freq_dim, x.turned),
+            pos,
+            p.slot(Slot::Iq),
+            tk,
+            rows,
+            x.dim,
+            x.eps,
+            (x.pages, self.rope3(p).0),
+        )?;
         k.ds_sum_at(s, tk, p.small[x.cls].ptr, sm, pos, (1, rows), x.dim, (x.block, x.span))?;
         self.mark("indexer: the router's queries, keys and blocks")
     }
@@ -591,6 +618,7 @@ impl Dyn {
             prompt,
             (route.by, route.floor, route.sigma),
             (at.nb, at.words),
+            self.rope3(p).0,
         )?;
         self.trace_dash(p, l, x, &at, n, pos, iq, told)?;
         self.mark("indexer: picks")
@@ -624,6 +652,7 @@ impl Dyn {
                 prompt,
                 (route.by, route.floor, route.sigma),
                 (at.nb, at.words),
+                self.rope3(p).0,
             )?;
         }
         self.trace_dash(p, l, x, &at, rows, pos, iq, told)?;

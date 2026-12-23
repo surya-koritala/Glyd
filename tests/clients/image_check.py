@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|docling-vl|cosmos-vl|inkling2-vl|step5-vl|dots-vl|minicpm-v|minicpm-ocr|glm-vl|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|docling-vl|cosmos-vl|inkling2-vl|step5-vl|dots-vl|kimi-vl|minimax-vl|unlimited-vl|unlimited2-vl|minicpm-v|minicpm-ocr|glm-vl|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
 refusal of an image by a model that reads text alone; clips of audio on the one whose family reads them too (Muse Spark's). The models' words are random
 characters: what is checked is what a client can rely on whatever the weights write. Each picture and clip is made here and sent as base64 or a data:
 URL, so nothing is fetched.
@@ -114,12 +114,29 @@ class Settings:
     def __init__(self, directory):
         config = json.load(open(f"{directory}/config.json"))
         tower = config["vision_config"]
-        self.patch = tower["native_patch_size"] if tower.get("model_type") == "inkling2_vision" else tower["patch_size"]
+        # (Unlimited OCR's two towers each say their own: no use is made of one here)
+        self.patch = tower["native_patch_size"] if tower.get("model_type") == "inkling2_vision" else tower.get("patch_size")
         self.marks = lambda w, h: 0
         # (the marks a picture's own grid adds to the prompt, beside its tokens: Pixtral's, a row's end each)
         self.row_marks = lambda w, h: 0
         # (a page read by two routes: its tokens by the coarse one and by the fine one)
         self.routes = None
+        # (a picture's tokens beside another picture in its prompt, where that is another count)
+        self.among = None
+        # (whether each picture is a page behind a marker of its own, `<PAGE>`)
+        self.paged = config.get("model_type") == "unlimited-ocr"
+        if config.get("model_type") in ("unlimited_ocr", "unlimited-ocr"):
+            # (Unlimited OCR's processor: a picture past 640 pixels a side as the grid of crops nearest its shape, a token a block of 4 x 4 patches and one a
+            # line of the grid's; then the whole picture in a square, 16 lines of 16 tokens and one, and a last one. Beside another picture: no crops, but in
+            # the second release, whose pictures are each a page of its own crops, half as many at the most)
+            self.image_token = (config["sparse_attention_config"] if self.paged else config)["image_token_id"]
+            whole, most = 16 * 17 + 1, 16 if self.paged else 32
+            self.tokens = lambda w, h: (lambda r, c: (10 * r * (10 * c + 1) if r else 0) + whole)(*self.cut(w, h, most))
+            if self.paged:
+                self.marks = lambda w, h: 1
+            else:
+                self.among = lambda w, h: whole
+            return
         if config.get("model_type") in ("minicpmv4_7", "minicpm_ocr"):
             # (a thumbnail and slices, MiniCPM-V's processor's arithmetic: its settings in preprocessor_config.json, the class's 448 a side; a token a
             # block of 4 x 4 patches in the "16x" mode (MiniCPM-V's), of 2 x 2 in the "4x" mode (MiniCPM-OCR's))
@@ -143,6 +160,24 @@ class Settings:
         ip = json.load(open(f"{directory}/processor_config.json"))["image_processor"]
         # (dots3.note's processor keeps its image settings a level down)
         ip = ip.get("vision_config", ip)
+        if config.get("model_type") in ("kimi_k3", "kimi_k31"):
+            # (Kimi's processor: the picture as it is, padded to whole blocks of patches, a token each; shrunk only past its limits, which none of the
+            # pictures here is. Its size is written before its tokens, `image WxH`, a token a character here, among three marks)
+            self.image_token = config["media_placeholder_token_id"]
+            self.block = self.patch * ip["media_proc_cfg"]["merge_kernel_size"]
+            self.tokens = lambda w, h: math.ceil(w / self.block) * math.ceil(h / self.block)
+            self.marks = lambda w, h: 3 + len(f"image {w}x{h}")
+            self.row_marks = self.marks
+            return
+        if config.get("model_type") == "minimax_m3_vl":
+            # (MiniMax's processor: the picture resized whole to blocks of patches within the class's bounds, which its settings leave unsaid; two marks
+            # beside its tokens)
+            self.image_token = config["image_token_index"]
+            self.block = self.patch * ip["img_token_compression_config"]["spatial_merge_size"]
+            self.low, self.high = 4 * 28 * 28, ip.get("max_pixels", 451584)
+            self.tokens = self.whole
+            self.marks = lambda w, h: 2
+            return
         if tower.get("model_type") == "inkling2_vision":
             # (Inkling 2's processor: the picture as it is, padded to whole squares, a token each; the template writes an image part as a turn of its own,
             # three marks beside its tokens. None of the pictures here is past the server's 1,048,576 pixels, where it is shrunk)
@@ -236,6 +271,18 @@ class Settings:
         more, scale, low, high = self.dense
         plain = nearest(self.most)
         return nearest(more) if low < w / h <= high and plain[1] * self.side / w < scale else plain
+
+    def cut(self, w, h, most):
+        """Unlimited OCR's processor's grid of at most `most` crops (rows, columns): none for a picture within a crop's side."""
+        if w <= 640 and h <= 640:
+            return 0, 0
+        grids = sorted({(c, r) for c in range(1, most + 1) for r in range(1, most + 1) if 2 <= c * r <= most}, key=lambda g: g[0] * g[1])
+        best, off = (1, 1), math.inf
+        for c, r in grids:
+            d = abs(w / h - c / r)
+            if d < off or (d == off and w * h > 0.5 * 640 * 640 * c * r):
+                best, off = (r, c), d
+        return best
 
     def windows(self, w, h):
         """Step 5's processor's grid of crops (rows, columns): none for a picture under the overview's side and not long."""
@@ -433,6 +480,7 @@ def chat(messages, **more):
 def see(url, directory):
     s = Settings(directory)
     count = {name: s.tokens(*size) for name, size in SIZES.items()}
+    beside = {name: s.among(*size) for name, size in SIZES.items()} if s.among else count
     print(f"an image's tokens by its size and the model's settings: {count}")
     one = [{"role": "user", "content": [image_part("wide"), text_part("What is in the picture?")]}]
 
@@ -509,9 +557,17 @@ def see(url, directory):
     @check
     def two_images_in_a_message():
         messages = [{"role": "user", "content": [image_part("wide"), image_part("tall"), text_part("Which is taller?")]}]
-        assert places(messages) == count["wide"] + count["tall"], (places(messages), count)
+        assert places(messages) == beside["wide"] + beside["tall"], (places(messages), beside)
         d = ask(messages)
         assert d["usage"]["prompt_tokens"] == len(prompt_of(messages)) and d["usage"]["completion_tokens"] >= 1, d["usage"]
+
+    @check
+    def a_page_is_marked_once():
+        # (a marker with no picture behind it beside a picture: refused in words, nothing run)
+        if s.paged:
+            messages = [{"role": "user", "content": [text_part("<PAGE>What is this?"), image_part("wide")]}]
+            status, d = post(url, "/v1/chat/completions", chat(messages))
+            assert status == 400 and "<PAGE> marker" in d["error"]["message"], (status, d)
 
     @check
     def an_image_in_a_later_turn():
@@ -525,7 +581,7 @@ def see(url, directory):
         assert d["usage"]["prompt_tokens"] == len(prompt_of(messages)) and d["usage"]["completion_tokens"] >= 1, d["usage"]
         # (the conversation goes on: the picture of the turn before is still in the prompt, and a new one beside it)
         messages += [{"role": "assistant", "content": "Yes."}, {"role": "user", "content": [image_part("wide"), text_part("And in this one?")]}]
-        assert places(messages) == count["tall"] + count["wide"], (places(messages), count)
+        assert places(messages) == beside["tall"] + beside["wide"], (places(messages), beside)
         assert ask(messages)["usage"]["prompt_tokens"] == len(prompt_of(messages))
 
     @check

@@ -594,8 +594,9 @@ pub enum IndexForm {
 /// after a `<PAGE>` marker; and where `image_only`, a query's remote blocks are those that hold an image token of the query's own page where any does.
 /// A prompt of text alone has no page: every token is in page 0 and its position within it is its position in the sequence (SGLang's reader, which
 /// says so and warns that such coordinates are not the training's; vLLM's refuses such a prompt), so the page pairs do not turn (the attention's
-/// `Rope` gives them no frequency) and every remote block is a candidate. That is the whole of what the CPU reference computes: the page coordinates
-/// of a prompt with images are the vision towers' work, and an image is refused until they are read.
+/// `Rope` gives them no frequency) and every remote block is a candidate. That is the whole of what the CPU reference computes. A prompt with images,
+/// beside a tower whose images are pages (`ImagePositions::Pages`), is the executor's alone: each token's place, page and the image tokens of the page it
+/// reads are the sequence's walk's (`vision::walk`), the kernels turn both axes by them and route by the blocks of those tokens.
 ///
 /// On the executor the dense lowering runs it (`dynamic::picked`: `Op::IdxDash`, `IdxKeys::Dash`, the attention over the pick's masks and biases,
 /// `AttnOp::dash`); no other lowering does (`Dash::NOT_RUN`).
@@ -2483,6 +2484,8 @@ pub struct TowerDesc {
     pub slices: Option<Slices>,
     /// The image read as crops and an overview (None: as `tiles` and `slices` say).
     pub crops: Option<Crops>,
+    /// The image read as crops and an overview laid out as lines (None: as the fields above say).
+    pub views: Option<Views>,
 }
 
 impl std::fmt::Debug for TowerDesc {
@@ -2503,8 +2506,27 @@ impl std::fmt::Debug for TowerDesc {
         if let Some(c) = &self.crops {
             d.field("crops", c);
         }
+        if let Some(v) = &self.views {
+            d.field("views", v);
+        }
         d.finish()
     }
+}
+
+/// An image read as crops and an overview whose rows are laid out as lines (Unlimited OCR's processor, vLLM's `DeepseekOCRProcessor`; `vision::ViewCut` has
+/// its arithmetic): the overview the whole image fitted into a square of `whole` pixels keeping its shape, the rest gray; before it, where a side of the
+/// image is over `side` pixels, its crops, the squares of `side` pixels of a grid of 2 to `most` of them the image is resized to with no regard for its
+/// shape. With `each` every image of a prompt is so read; without, only an image alone in its prompt has crops, and each of several is first resized to
+/// one square of `side`. The tower reads each square alone, its patches in row order.
+///
+/// In the text an image is one run of `Splice::image_token`: the crops' tokens as one picture, each row of it ended by the learned row of a line's end
+/// (role `newline`), then the overview's likewise, then a learned row that closes the image (role `closing`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Views {
+    pub whole: usize,
+    pub side: usize,
+    pub most: usize,
+    pub each: bool,
 }
 
 /// An image read as crops and an overview (Step 5's processor, vLLM's `Step3VLImageProcessor`; `vision::CropCut` has its arithmetic): the overview the
@@ -2671,9 +2693,14 @@ pub enum PatchEmbed {
     /// Inkling 2's (transformers' `Inkling2VisionEmbeddings`) and Step 5's: one product with no bias (role `patch`), the product rounded; plus the learned
     /// table of `side` x `side` rows (role `pos`) resized to the image's grid of patches, bilinear, corners not aligned, a tap past the table's edge the
     /// edge's row (`edge_taps`), the four taps' weighted sum in f32 rounded; the sum of the two rounded. With `class`, one row before the patches': the
-    /// sum of two learned rows (roles `class`, `class_pos`), rounded, which the layers read with them and the last stage drops. Then a LayerNorm with a
-    /// bias of every row (roles `embed_norm`, `embed_norm_bias`, eps `eps`: the tower's `ln_pre`).
-    LinearEdgeTable { side: usize, eps: f32, class: bool },
+    /// sum of two learned rows (roles `class`, `class_pos`), rounded, which the layers read with them and the last stage drops. Then, where `eps` says
+    /// one, a LayerNorm with a bias of every row (roles `embed_norm`, `embed_norm_bias`, this eps: the tower's `ln_pre`); none in Kimi-K3's.
+    LinearEdgeTable { side: usize, eps: Option<f32>, class: bool },
+    /// MiniMax-M3.1's (transformers' `MiniMaxM3VLVisionEmbeddings` and the tower's `pre_layrnorm`): one product with no bias (role `patch`, a convolution of
+    /// a patch's stride over its frames), the product rounded; then a LayerNorm with a bias (roles `embed_norm`, `embed_norm_bias`, eps `eps`). No table.
+    LinearNorm { eps: f32 },
+    /// Unlimited OCR's: a tower of its own before this one's layers, whose rows are these layers' patches (`DeepStem`).
+    Deep(DeepStem),
     /// dots3.note's (transformers' `Dots3NoteVisionPatchEmbed`): one product with a bias (roles `patch`, `patch_bias`: the convolution of a patch's
     /// stride), the f32 sums and the bias rounded once, then `LinearRms`'s norm (role `embed_norm`, eps `eps`).
     BiasRms { eps: f32 },
@@ -2690,7 +2717,8 @@ impl PatchEmbed {
             | PatchEmbed::BiasSmooth { side }
             | PatchEmbed::LinearEdgeTable { side, .. }
             | PatchEmbed::LinearCropTable { side, .. } => Some(side),
-            PatchEmbed::LinearRms { .. } | PatchEmbed::LinearBias | PatchEmbed::BiasRms { .. } => None,
+            PatchEmbed::Deep(d) => Some(d.side),
+            PatchEmbed::LinearRms { .. } | PatchEmbed::LinearBias | PatchEmbed::BiasRms { .. } | PatchEmbed::LinearNorm { .. } => None,
         }
     }
 
@@ -2700,8 +2728,72 @@ impl PatchEmbed {
         match *self {
             PatchEmbed::LinearCropTable { prefix, .. } => prefix,
             PatchEmbed::LinearEdgeTable { class, .. } => usize::from(class),
+            PatchEmbed::Deep(_) => 1,
             _ => 0,
         }
+    }
+
+    /// The tower before the layers, where the stage is one.
+    pub fn deep(&self) -> Option<&DeepStem> {
+        match self {
+            PatchEmbed::Deep(d) => Some(d),
+            _ => None,
+        }
+    }
+}
+
+/// Unlimited OCR's first tower and the patch stage of its second (vLLM's `ImageEncoderViT` and `DeepCLIPVisionEmbeddings`: SAM's image encoder, whose rows
+/// CLIP's layers read as their patches). A square of g x g patches:
+///  - the patch stage: a product with a bias (roles `patch`, `patch_bias`), rounded once; plus the learned table of `side` x `side` rows (role `pos`),
+///    for another g resized to g x g (torch's bicubic, antialiased, in f32, rounded: `reference::tower::deep::square_table`); the sum rounded;
+///  - `layers` layers of `heads` heads over `hidden` channels (layer i's roles `stem.{i}.*`): x += o(attention(norm x)), x += down(gelu(up(norm x))), both
+///    norms LayerNorms with a bias at `eps`, q, k and v one product (`qkv`), every product with a bias, the GELU erf's, `inter` neurons. Layer i
+///    attends over the whole square where i + 1 is a multiple of `every`, else within windows of `window` x `window` patches laid from its top left, the
+///    windows past its edges filled with rows of zeros after the norm (whose keys count as any other's). A score is q . k head^-0.5 plus q . R_h[row of q
+///    - row of k + S - 1] plus the same of the columns by R_w, S the window's side or g, R_h and R_w learned rows a head wide (`rel_h`, `rel_w`,
+///    2 S - 1 of them; a whole square of another g than the table's: resized to 2 g - 1 linearly, corners not aligned, in f32, rounded), each of the two
+///    dots rounded, and within windows their sum; the probabilities for the values and the sum as a flash attention rounds them;
+///  - the neck: a 1 x 1 convolution into `neck` channels (`neck`), a LayerNorm of each place's channels (`neck_norm`), a 3 x 3 convolution with a border
+///    of one (`neck_mix`), another such norm (`neck_mix_norm`), then two 3 x 3 convolutions of stride 2 with a border of one into `mid` channels
+///    (`half`) and into the tower's width (`quarter`): (g / 4)^2 rows. No convolution here has a bias;
+///  - the second tower's patch stage: a learned row (`class`) before them, plus the learned table (`class_pos`: the class's row, then `table` x `table` rows,
+///    these resized as `pos` is), the sum rounded, then a LayerNorm with a bias (`embed_norm`, eps `pre_eps`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeepStem {
+    pub hidden: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub inter: usize,
+    pub window: usize,
+    pub every: usize,
+    pub neck: usize,
+    pub mid: usize,
+    pub side: usize,
+    pub eps: f32,
+    pub table: usize,
+    pub pre_eps: f32,
+}
+
+impl DeepStem {
+    /// The patches a side a token of a square is.
+    pub const CELL: usize = 4;
+
+    /// Whether layer `i` attends over the whole square.
+    pub fn whole(&self, i: usize) -> bool {
+        (i + 1).is_multiple_of(self.every.max(1))
+    }
+
+    /// The patch each row of the windows of `window` x `window` patches over a square of `g` x `g` is, a window after a window in row order and a window's
+    /// rows in theirs; None past the square's edges.
+    pub fn windows(&self, g: usize) -> Vec<Option<usize>> {
+        let (w, n) = (self.window, g.div_ceil(self.window));
+        (0..n * n * w * w)
+            .map(|i| {
+                let (at, j) = (i / (w * w), i % (w * w));
+                let (r, c) = (at / n * w + j / w, at % n * w + j % w);
+                (r < g && c < g).then_some(r * g + c)
+            })
+            .collect()
     }
 }
 
@@ -2914,6 +3006,19 @@ pub enum TowerMixer {
     /// half's pair j at the frequency theta^(-4j / head), each angle's cos and sin as `angles` says, the turn in f32 rounded once. The rows before the
     /// patches (`PatchEmbed::prefix`) are not turned.
     Scaled { heads: usize, act: Act, theta: f64, first: usize, angles: Angles },
+    /// Kimi-K3's layer, the whole of it (MoonViT-3d's): `Plain`'s shape with no bias anywhere and both norms RMS norms with a weight alone (roles
+    /// `norm_in`, `norm_ffn`, the layer's eps; the normed row times the weight in f32, rounded once: torch's `RMSNorm`); q, k and v one product (role
+    /// `qkv`) of three times `width` values, `heads` heads of width / heads, `width` not the tower's own; the output's product `o` back to it; each
+    /// query and key head turned by the patch's place in the pairs of channels 2i and 2i + 1: the even pairs by its column and the odd by its row, both
+    /// from 0, pairs 2j and 2j + 1 at the frequency theta^(-4j / head), the cos and sin in f32, the turn rounded once. Each patch attends over every
+    /// patch of its image. The MLP two products (`up`, `down`), `act` between.
+    Slim { heads: usize, width: usize, act: Act, theta: f64 },
+    /// MiniMax-M3.1's layer, the whole of it (transformers' `MiniMaxM3VLVisionEncoderLayer`): `Plain`'s (LayerNorms and products with biases, its roles)
+    /// over the whole image, each query and key head turned by a rotary of three axes: f = head / 6 (whole) frequencies theta^(-j / f) an axis, the
+    /// angles by the patch's frame, its row and its column one after another (from 0; a picture's frame is 0, which turns nothing), twice over
+    /// (`rotate_half` of the head's first 6 f channels), the channels past them as they are; each angle's cos and sin rounded to bf16 (the class casts
+    /// its tables to the rows' type), the turn in f32 rounded once.
+    Triaxial { heads: usize, act: Act, theta: f64 },
 }
 
 /// How a tower's rotary takes the cos and sin of an angle.
@@ -2964,6 +3069,28 @@ pub enum TowerOut {
     Routes(Routes),
     /// One row a block of 4 x 4 patches, through two convolutions of stride 2 and a product (`Convs`).
     Convs(Convs),
+    /// One row a block of patches: each patch's row through an MLP of its own, then the block's rows side by side through a second (`Twofold`).
+    Twofold(Twofold),
+    /// One row a patch of the layers': its row beside the row the tower before them gave it (`PatchEmbed::Deep`), through one product (`Beside`).
+    Beside(Beside),
+}
+
+/// Unlimited OCR's way into the text (vLLM's `DeepseekOCRForCausalLM`): the last layer's row of each patch (the class's row dropped, no norm) and after it the
+/// row `PatchEmbed::Deep`'s first tower gave the layers for that patch, side by side, through one product with a bias (roles `proj_down`,
+/// `proj_down_bias`) into the text's width `out`, rounded once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Beside {
+    pub out: usize,
+}
+
+/// MiniMax-M3.1's way into the text (transformers' `MiniMaxM3VLMultiModalProjector`): each patch's row, as the last layer leaves it, through two products
+/// with a bias (roles `each_up`, `each_down` and their `_bias`), `hidden` neurons of `act` between, into the text's width `out`; then a block's rows side by
+/// side as one row through two more (`proj_up`, `proj_down` and their `_bias`), as many neurons of `act` between, into the text's width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Twofold {
+    pub hidden: usize,
+    pub act: Act,
+    pub out: usize,
 }
 
 impl std::fmt::Debug for TowerOut {
@@ -2977,6 +3104,8 @@ impl std::fmt::Debug for TowerOut {
             TowerOut::Downsample(m) => m.fmt(f),
             TowerOut::Routes(m) => m.fmt(f),
             TowerOut::Convs(m) => m.fmt(f),
+            TowerOut::Twofold(m) => m.fmt(f),
+            TowerOut::Beside(m) => m.fmt(f),
         }
     }
 }
@@ -2993,6 +3122,8 @@ impl TowerOut {
             TowerOut::Downsample(m) => m.out,
             TowerOut::Routes(m) => m.out,
             TowerOut::Convs(m) => m.out,
+            TowerOut::Twofold(m) => m.out,
+            TowerOut::Beside(m) => m.out,
         }
     }
 
@@ -3052,6 +3183,14 @@ impl TowerOut {
         }
     }
 
+    /// A patch's own MLP and a block's, where the way into the text is two of them.
+    pub fn twofold(&self) -> Option<&Twofold> {
+        match self {
+            TowerOut::Twofold(m) => Some(m),
+            _ => None,
+        }
+    }
+
     /// The connector of two routes, where it is one.
     pub fn routes(&self) -> Option<&Routes> {
         match self {
@@ -3077,11 +3216,16 @@ pub struct Convs {
 /// The rows a convolution of 3 x 3, stride 2 and a border of 1 (`Convs`) reads at each of its places over a picture of `gh` x `gw` rows: its places in row
 /// order, ceil(gh / 2) x ceil(gw / 2) of them, nine (row, column)s each in the kernel's row order, None past the border.
 pub fn conv_taps(gh: usize, gw: usize) -> Vec<[Option<(usize, usize)>; 9]> {
-    let (oh, ow) = (gh.div_ceil(2), gw.div_ceil(2));
+    conv_taps_by(gh, gw, 2)
+}
+
+/// `conv_taps` of a convolution of stride `by` (`DeepStem`'s neck: 1).
+pub fn conv_taps_by(gh: usize, gw: usize, by: usize) -> Vec<[Option<(usize, usize)>; 9]> {
+    let (oh, ow) = (gh.div_ceil(by), gw.div_ceil(by));
     (0..oh * ow)
         .map(|i| {
             std::array::from_fn(|k| {
-                let at = |o: usize, d: usize, most: usize| (2 * o + d).checked_sub(1).filter(|&x| x < most);
+                let at = |o: usize, d: usize, most: usize| (by * o + d).checked_sub(1).filter(|&x| x < most);
                 Some((at(i / ow, k / 3, gh)?, at(i % ow, k % 3, gw)?))
             })
         })
@@ -3230,8 +3374,10 @@ pub struct Projector {
     /// as a layer's norm is. None: as `post_norm` says.
     pub post_rms: Option<f32>,
     /// No norm of the patches' rows at all (`norm_eps` is then not read, and there is no role `proj_norm`): the block's row is the last layer's rows side
-    /// by side (Inkling 2's `Inkling2VisionMerger`).
+    /// by side (Inkling 2's `Inkling2VisionMerger`); with `post_rms`, the last layer's rows through that norm, rounded once (Kimi-K3's).
     pub bare: bool,
+    /// An RMS norm with a weight alone of the image's rows after the last product (role `out_norm`, this eps; rounded once: Kimi-K3's `post_norm`).
+    pub out_rms: Option<f32>,
 }
 
 /// The derived form, with `merged_norm` said only where it is set: LFM3-VL's projector reads as it did before the field (the digests of
@@ -3254,6 +3400,9 @@ impl std::fmt::Debug for Projector {
         }
         if self.bare {
             d.field("bare", &true);
+        }
+        if let Some(e) = self.out_rms {
+            d.field("out_rms", &e);
         }
         d.finish()
     }
@@ -3358,6 +3507,9 @@ pub enum ImagePositions {
     /// (`[IMG_BREAK]`), the last row by its second (`[IMG_END]`); the rows written over the runs in order, each token at its place in the sequence (the
     /// text's own rotary), the marks the text's tokens.
     Lines,
+    /// Unlimited OCR's second release's (vLLM's `page_coordinates`; `vision::walk`): each image a page of its prompt, right behind a token `marker` of the
+    /// text's (`<PAGE>`), its rows their places within the page, and the page the other axis of the text's rotary (`Dash`, PAGES).
+    Pages { marker: u32 },
 }
 
 impl TowerDesc {
@@ -3373,7 +3525,9 @@ impl TowerDesc {
                 | TowerMixer::Axial { heads, .. }
                 | TowerMixer::Scaled { heads, .. }
                 | TowerMixer::Clamped { heads, .. }
+                | TowerMixer::Triaxial { heads, .. }
                 | TowerMixer::Fused { heads, .. } => Some(self.hidden / heads),
+                TowerMixer::Slim { heads, width, .. } => Some(width / heads),
                 TowerMixer::GatedConv { .. } => None,
             })
             .max()

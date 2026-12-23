@@ -493,6 +493,12 @@ pub trait ModelStep {
     fn prompt_len(&mut self, _slot: i32, _n: usize) -> Result<()> {
         Ok(())
     }
+    /// The sequence that takes `slot` holds `tokens` of its reply already, from position `at` on, after its prompt: copied back from the host, or found in the
+    /// cache as it is run again from its tokens. Told after `images` and `prompt_len`; no pass runs them again. A step whose rows turn by what the tokens
+    /// before them are reads them (a reply's page markers, src/vision/walk.rs); any other needs nothing of them.
+    fn replied(&mut self, _slot: i32, _at: usize, _tokens: &[u32]) -> Result<()> {
+        Ok(())
+    }
     /// `tokens` at positions `start` on into `pages`; with `last`, the sample after the final token.
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>>;
     /// The most sequences whose prompt chunks `prefill_many` runs in one pass (1: one at a time, as `prefill`).
@@ -911,6 +917,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
         (**self).prompt_len(slot, n)
+    }
+    fn replied(&mut self, slot: i32, at: usize, tokens: &[u32]) -> Result<()> {
+        (**self).replied(slot, at, tokens)
     }
     fn chunk(&self) -> usize {
         (**self).chunk()
@@ -4119,6 +4128,7 @@ impl<B: ModelStep> Sched<B> {
             .images(slot, &s.tokens[..s.prompt], &s.images)
             .and_then(|_| self.be.adapter(slot, s.reply.adapter))
             .and_then(|_| self.be.prompt_len(slot, s.asked))
+            .and_then(|_| if held > s.prompt { self.be.replied(slot, s.prompt, &s.tokens[s.prompt..held]) } else { Ok(()) })
         {
             self.be.release(&[slot])?;
             self.free.as_mut().expect("a slot step").push(slot);
@@ -4201,6 +4211,10 @@ impl<B: ModelStep> Sched<B> {
             return Ok(true);
         }
         self.be.prompt_len(slot, s.asked)?;
+        // (what of its reply it holds: no pass runs those tokens again)
+        if held > s.prompt {
+            self.be.replied(slot, s.prompt, &s.tokens[s.prompt..held])?;
+        }
         s.trace.admit();
         s.ran.get_or_insert_with(std::time::Instant::now);
         s.pages = vec![slot];
@@ -8703,6 +8717,8 @@ pub(crate) mod tests {
         pub begun: Vec<u32>,
         /// Each `prompt_len` the scheduler told: the slot and the request's prompt in tokens, in order.
         pub told: Vec<(i32, usize)>,
+        /// The sequences the scheduler told a part of the reply of as they took a slot (`replied`: each what the slot holds after the prompt).
+        pub replied: usize,
         /// Rooms that take memory as they fill: the tokens all the rooms may hold together (in blocks of PAGE), and each room's now. None: rooms of the whole window.
         pub budget: Option<usize>,
         pub held: Vec<usize>,
@@ -8857,6 +8873,7 @@ pub(crate) mod tests {
                 rows: Vec::new(),
                 begun: Vec::new(),
                 told: Vec::new(),
+                replied: 0,
                 budget: None,
                 held: vec![0; slots],
                 one_step: false,
@@ -9108,6 +9125,11 @@ pub(crate) mod tests {
         }
         fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
             self.told.push((slot, n));
+            Ok(())
+        }
+        fn replied(&mut self, slot: i32, at: usize, tokens: &[u32]) -> Result<()> {
+            assert!(!tokens.is_empty() && self.rooms[slot as usize][at..] == *tokens, "slot {slot}: not the reply it holds from {at} on");
+            self.replied += 1;
             Ok(())
         }
         fn exact(&self) -> bool {
@@ -11152,6 +11174,8 @@ pub(crate) mod tests {
         let f = &s.be;
         assert!(f.held.iter().all(|&h| h == 0) && f.rooms.iter().all(Vec::is_empty) && f.loading.iter().all(|&l| l == 0));
         assert!(f.host.is_empty() && s.store.images() == 0, "copies left in the host store");
+        // (each sequence copied back whose reply had begun is told to the step with what it wrote)
+        assert!(f.replied <= s.stats.swapped as usize && (f.replied > 0 || mode != SwapMode::Always), "{} told of {} swapped", f.replied, s.stats.swapped);
         assert_eq!(s.available(), slots);
         (reqs, got, f.ran, s.stats)
     }

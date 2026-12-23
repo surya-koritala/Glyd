@@ -2421,7 +2421,10 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
         let prep = crate::vision::PREP.get().ok_or_else(|| crate::ffi::Error("this model reads no images (no vision tower is loaded)".into()))?;
         let read: Vec<std::sync::Arc<crate::vision::Image>> = images
             .iter()
-            .map(|p| prep.image(&std::fs::read(p).map_err(|e| crate::ffi::Error(format!("{p}: {e}")))?).map(std::sync::Arc::new))
+            .map(|p| {
+                let bytes = std::fs::read(p).map_err(|e| crate::ffi::Error(format!("{p}: {e}")))?;
+                prep.image_among(&bytes, images.len()).map(std::sync::Arc::new)
+            })
             .collect::<crate::ffi::Result<_>>()?;
         // (a page's route picked first, where the model has a router: its place is as long as its tokens)
         read.iter().try_for_each(|i| talk.e.look(i))?;

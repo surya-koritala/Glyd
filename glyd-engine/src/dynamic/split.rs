@@ -1003,6 +1003,13 @@ impl crate::sched::ModelStep for Run {
             Run::Split(_) | Run::Tp(_) => Ok(()),
         }
     }
+    fn replied(&mut self, slot: i32, at: usize, tokens: &[u32]) -> Result<()> {
+        match self {
+            Run::One(e) => crate::sched::ModelStep::replied(e, slot, at, tokens),
+            // (nor one whose images are pages: its attention's window keeps the prompt)
+            Run::Split(_) | Run::Tp(_) => Ok(()),
+        }
+    }
     fn images(&mut self, slot: i32, prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<()> {
         match self {
             Run::One(e) => crate::sched::ModelStep::images(e, slot, prompt, images),

@@ -231,9 +231,10 @@ pub(crate) fn stop_asked() -> bool {
 
 /// An image part's picture, as the tower reads it (`Prep::image`), within the budget: its URL fetched (`vision::fetch_with`), its cost read from its
 /// header (`pixels::cost`: the decoder's peak, the resize's two copies of its RGB rows, the most patches the processor makes; a page's by its own grid of
-/// tiles, `vision::PageCut::room`; crops' by their own sizes, `vision::CropCut::room`), then decoded.
-pub(crate) fn image(prep: &Prep, url: &str, m: &Media) -> Result<Arc<Image>> {
-    read(&BUDGET, ("image", url), || crate::vision::fetch_with(url, m), |b| image_cost(prep, b), |b| prep.image(b))
+/// tiles, `vision::PageCut::room`; crops' by their own sizes, `vision::CropCut::room`, `vision::ViewCut::room`), then decoded as one of its prompt's
+/// `count` images.
+pub(crate) fn image(prep: &Prep, url: &str, count: usize, m: &Media) -> Result<Arc<Image>> {
+    read(&BUDGET, ("image", url), || crate::vision::fetch_with(url, m), |b| image_cost(prep, b), |b| prep.image_among(b, count))
 }
 
 /// The bytes decoding the picture `b` for `prep` holds at its peak (`image`).
@@ -247,11 +248,20 @@ pub(crate) fn image_cost(prep: &Prep, b: &[u8]) -> Result<usize> {
     if let Some(cut) = &prep.crops {
         return Ok(peak.saturating_add(6usize.saturating_mul(w).saturating_mul(h)).saturating_add(cut.room(h, w)));
     }
+    if let Some(cut) = &prep.views {
+        return Ok(peak.saturating_add(6usize.saturating_mul(w).saturating_mul(h)).saturating_add(cut.room(h, w)));
+    }
     // (an image that is not resized, but padded: its alpha beside its rows, and its own blocks at most)
     if prep.padded {
         let side = prep.patch * prep.merge;
         let blocks = w.div_ceil(side).saturating_mul(h.div_ceil(side)).saturating_mul(side * side).min(prep.max_pixels);
         return Ok(peak.saturating_add(7usize.saturating_mul(w).saturating_mul(h)).saturating_add(6 * blocks));
+    }
+    // (an image shrunk with its alpha beside it: the rows, the alpha as rows and their two copies, and its own blocks at most)
+    if prep.navit.is_some() {
+        let side = prep.patch * prep.merge;
+        let blocks = w.div_ceil(side).saturating_mul(h.div_ceil(side)).saturating_mul(side * side).min(prep.max_pixels);
+        return Ok(peak.saturating_add(16usize.saturating_mul(w).saturating_mul(h)).saturating_add(6 * blocks));
     }
     Ok(peak + 6 * w * h + prep.max_pixels * 3 * prep.frames.max(1) * 2)
 }
@@ -557,6 +567,7 @@ mod tests {
             lines: false,
             newline: false,
             page: None,
+            named: None,
         };
         let one = |key: &str| {
             read(
@@ -623,6 +634,7 @@ mod tests {
                                 newline: false,
                                 lines: false,
                                 page: None,
+                                named: None,
                             })
                         },
                     )

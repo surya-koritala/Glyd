@@ -27,8 +27,12 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 mod crops;
+mod navit;
 mod pages;
+mod views;
+pub(crate) mod walk;
 pub use crops::{CropCut, CropPlan};
+pub use navit::{NavitCut, Words};
 pub use pages::{nearest_grid, Dense, Marks, Page, PageCut};
 
 /// The widest head the tower's attention kernel takes (kernels/vision.cu VHD: a head's channels padded to it).
@@ -144,8 +148,16 @@ pub struct Prep {
     /// Inkling 2's processor's: the image as it is, not resized, padded on the right and the bottom to whole blocks (`Prep::image_padded`), a
     /// transparent one laid on gray squares first; one whose blocks are past `max_pixels` is shrunk to them. False: as the fields above say.
     pub padded: bool,
+    /// Kimi-K3's processor's (`NavitCut`: the image at its own size within bounds, padded with black, its size written before it in the prompt); None: as
+    /// the fields above say.
+    pub navit: Option<NavitCut>,
+    /// MiniMax-M3.1's processor's mean and deviation a channel, of an image sized by `min_pixels` and `max_pixels` and resized as torchvision does: both times
+    /// 255 (the processor's rescale and normalization fused), each value (x - mean) / deviation in f32. None: as `norm` says.
+    pub fused: Option<([f32; 3], [f32; 3])>,
     /// The image read as crops and an overview (`CropCut`, a tower of `kinds::Crops`); None: as the fields above say.
     pub crops: Option<CropCut>,
+    /// The image read as crops and an overview laid out as lines (`ViewCut`, a tower of `kinds::Views`); None: as the fields above say.
+    pub views: Option<ViewCut>,
 }
 
 /// An image as GLM-5.3's processor reads it (transformers' `Glm5NextImageProcessor`): the canvas its `smart_resize` gives (`glm_canvas`: sides whole
@@ -284,6 +296,17 @@ pub struct TokenCut {
     pub marks: Option<[u32; 2]>,
 }
 
+/// An image read as crops and an overview laid out as lines (`kinds::Views`, src/vision/views.rs): the squares' sides, the most crops, whether every
+/// image of a prompt has them, and the token before each image where each is a page (`kinds::ImagePositions::Pages`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewCut {
+    pub whole: usize,
+    pub side: usize,
+    pub most: usize,
+    pub each: bool,
+    pub marker: Option<u32>,
+}
+
 /// The tokens an image's number in its prompt is written with (MiniCPM-V's `<image_id>N</image_id>`, the processor's `use_image_id`): the two marks
 /// and each digit's token.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -303,6 +326,9 @@ pub struct SliceGrid {
     pub numbered: Option<Numbered>,
     /// A token's patches a side (`kinds::Slices::cell`).
     pub cell: usize,
+    /// Its tokens one run laid out as lines (`kinds::Views`): the crops' as one picture of the grid, a row more after each of its rows, then the overview's
+    /// likewise, then one that closes the image.
+    pub lined: bool,
 }
 
 impl SliceGrid {
@@ -310,6 +336,43 @@ impl SliceGrid {
     /// the projector's alone).
     pub fn crop_tokens(&self, rows: usize, cols: usize) -> usize {
         rows * cols / (self.cell * self.cell)
+    }
+
+    /// Its tokens: each crop's, and where it is laid out as lines the rows of their ends and of its own.
+    pub fn tokens(&self) -> usize {
+        let own: usize = self.crops.iter().map(|&(r, c)| self.crop_tokens(r, c)).sum();
+        match (self.lined, self.crops.last()) {
+            (true, Some(whole)) => own + self.grid.0 * self.crops[0].0 / self.cell + whole.0 / self.cell + 1,
+            _ => own,
+        }
+    }
+
+    /// The rows for the text of the crops' rows (`rows`: each crop's tokens' in its row order, a crop after a crop) of an image laid out as lines:
+    /// `newline` the row after each line, `closing` the image's last.
+    pub fn lay<T: Copy>(&self, rows: &[T], newline: &[T], closing: &[T]) -> Result<Vec<T>> {
+        let w = newline.len();
+        let (all, (down, across)) = (self.crops.len(), self.grid);
+        let own: usize = self.crops.iter().map(|&(r, c)| self.crop_tokens(r, c)).sum();
+        if !self.lined || closing.len() != w || all != down * across + 1 || rows.len() != own * w {
+            return err(format!("{} values of rows of {w} for {all} squares, {down} x {across} of them crops", rows.len()));
+        }
+        let mut out = Vec::with_capacity(self.tokens() * w);
+        // (the crops' rows across the grid, a line at a time)
+        let side = self.crops[0].0 / self.cell;
+        for line in 0..down * side {
+            for c in 0..across {
+                let at = ((line / side * across + c) * side * side + line % side * side) * w;
+                out.extend_from_slice(&rows[at..at + side * w]);
+            }
+            out.extend_from_slice(newline);
+        }
+        let whole = &rows[down * across * side * side * w..];
+        for line in whole.chunks(self.crops[all - 1].1 / self.cell * w) {
+            out.extend_from_slice(line);
+            out.extend_from_slice(newline);
+        }
+        out.extend_from_slice(closing);
+        Ok(out)
     }
 
     /// The image's place in the text as image `k` of its prompt: its number (where it has one), its marks and its tokens.
@@ -349,13 +412,29 @@ pub struct Image {
     pub clip: Option<crate::audio::Clip>,
     /// An image read as a page of tiles: its grid, its marks and its route (`gh` the patches' rows of all the tiles, `gw` a tile's columns).
     pub page: Option<Page>,
+    /// The tokens its tokens are put between in the text where they are its own (`NavitCut::words`: a mark, its size in words, a mark; and after it a mark).
+    pub named: Option<[Vec<u32>; 2]>,
 }
 
 #[cfg(test)]
 impl Image {
     /// A made-up image of `gh` x `gw` patches in blocks of 2 x 2, its key `key`, with no patches: what a test of the text's side of an image needs.
     pub fn made_up(key: u64, gh: usize, gw: usize) -> Image {
-        Image { gh, gw, patches: Vec::new(), merge: 2, key, tiles: None, slices: None, marks: None, clip: None, newline: false, lines: false, page: None }
+        Image {
+            gh,
+            gw,
+            patches: Vec::new(),
+            merge: 2,
+            key,
+            tiles: None,
+            slices: None,
+            marks: None,
+            clip: None,
+            newline: false,
+            lines: false,
+            page: None,
+            named: None,
+        }
     }
 }
 
@@ -579,7 +658,7 @@ impl Image {
             return p.tiles() * p.side() * p.side();
         }
         if let Some(s) = &self.slices {
-            return s.crops.iter().map(|&(r, c)| s.crop_tokens(r, c)).sum();
+            return s.tokens();
         }
         match &self.tiles {
             Some(t) => t.tokens(),
@@ -596,6 +675,7 @@ impl Image {
             return vec![p.side() * p.side(); p.tiles()];
         }
         match &self.slices {
+            Some(s) if s.lined => vec![s.tokens()],
             Some(s) => s.crops.iter().map(|&(r, c)| s.crop_tokens(r, c)).collect(),
             // (a run a row of blocks, the marks between them)
             None if self.lines => vec![self.gw / self.merge; self.gh / self.merge],
@@ -637,6 +717,9 @@ impl Prep {
         if let Some(c) = &t.crops {
             return Prep::load_crops(dir, t, c);
         }
+        if let Some(v) = &t.views {
+            return Prep::load_views(dir, t, v);
+        }
         if let (Some(tiles), Some(r)) = (&t.tiles, t.projector.routes()) {
             return Prep::load_pages(dir, t, tiles.side, r);
         }
@@ -655,13 +738,98 @@ impl Prep {
         if t.embed == crate::runtime::kinds::PatchEmbed::LinearBias {
             return Prep::load_glm(dir, t, max_pixels);
         }
-        if let crate::runtime::kinds::PatchEmbed::LinearEdgeTable { .. } = t.embed {
-            return Prep::load_padded(dir, t, max_pixels);
+        if let crate::runtime::kinds::PatchEmbed::LinearEdgeTable { eps, .. } = t.embed {
+            // (the table's two towers: Kimi-K3's has no norm after it, Inkling 2's has)
+            return if eps.is_none() { Prep::load_navit(dir, t, max_pixels) } else { Prep::load_padded(dir, t, max_pixels) };
+        }
+        if let crate::runtime::kinds::PatchEmbed::LinearNorm { .. } = t.embed {
+            return Prep::load_fused(dir, t, max_pixels);
         }
         let mut p = Prep::load_cut(dir, &t.patches, t.splice.image_token, t.splice.place, max_pixels)?;
         p.newline = t.projector.merger().is_some();
         p.channel_last = t.patches.channel_last;
         Ok(p)
+    }
+
+    /// The settings of a tower `t` read by none of the processors below: every field its own processor sets is still to be said.
+    fn bare(t: &crate::runtime::kinds::TowerDesc) -> Prep {
+        Prep {
+            min_pixels: 1,
+            max_pixels: 1,
+            image_token: t.splice.image_token,
+            patch: t.patches.patch,
+            merge: t.patches.merge,
+            frames: t.patches.frames,
+            place: t.splice.place,
+            tiles: None,
+            slices: None,
+            tokens: None,
+            newline: false,
+            pixtral: None,
+            grid: None,
+            glm: None,
+            norm: None,
+            centred: false,
+            pages: None,
+            channel_last: false,
+            padded: false,
+            navit: None,
+            fused: None,
+            crops: None,
+            views: None,
+        }
+    }
+
+    /// How MiniMax-M3.1's tower reads an image (the release's `MiniMaxM3VLImageProcessor`): resized whole to blocks by Qwen's `smart_resize` within 3,136
+    /// pixels and `max_pixels` (451,584 where the settings say none; `max_pixels` here at most), bicubic as torchvision does, a mean and a deviation a
+    /// channel (`Prep::fused`; CLIP's where unsaid), the frame repeated for a patch's frames. The settings' `size` and pinpoints are read by no code of
+    /// the release. Refused in words: another processor, another patch, block or frames, a step turned off.
+    fn load_fused(dir: &Path, t: &crate::runtime::kinds::TowerDesc, max_pixels: Option<usize>) -> Result<Prep> {
+        let (p, pc) = settings(dir)?;
+        let cut = &t.patches;
+        let float = |x: &Value| match x {
+            Value::Number(n) => n.parse::<f64>().ok(),
+            _ => None,
+        };
+        let three = |k: &str, unsaid: [f32; 3]| -> Option<[f32; 3]> {
+            let Some(a) = pc.get(k) else { return Some(unsaid) };
+            match a.as_array()?.iter().map(|x| float(x).map(|v| v as f32)).collect::<Option<Vec<f32>>>()?.as_slice() {
+                &[a, b, c] => Some([a, b, c]),
+                _ => None,
+            }
+        };
+        let int = |k: &str| pc.get(k).and_then(Value::as_u64).map(|x| x as usize);
+        let block = |k: &str| pc.get("img_token_compression_config").and_then(|c| c.get(k)).and_then(Value::as_u64).map(|x| x as usize);
+        let class = pc.get("image_processor_type").and_then(Value::as_str);
+        let rescale: f64 = pc.get("rescale_factor").and_then(float).unwrap_or(1.0 / 255.0);
+        let off = ["do_resize", "do_rescale", "do_normalize", "do_convert_rgb"].iter().any(|k| pc.get(k).and_then(Value::as_bool) == Some(false));
+        let (mean, std) = (three("image_mean", [0.481_454_66, 0.457_827_5, 0.408_210_73]), three("image_std", [0.268_629_54, 0.261_302_58, 0.275_777_11]));
+        let side = cut.patch * cut.merge;
+        let (Some(mean), Some(std)) = (mean, std.filter(|s| s.iter().all(|&d| d > 0.0))) else {
+            return err(format!("{}: image_mean and image_std must be three numbers each, the deviations above 0", p.display()));
+        };
+        if class.is_some_and(|c| !matches!(c, "MiniMaxM3VLImageProcessor" | "MiniMaxM3VLImageProcessorFast"))
+            || int("patch_size").is_some_and(|x| x != cut.patch)
+            || int("merge_size").or(block("spatial_merge_size")).is_some_and(|x| x != cut.merge)
+            || int("temporal_patch_size").or(block("temporal_patch_size")).is_some_and(|x| x != cut.frames)
+            || pc.get("process_image_mode").and_then(Value::as_str).is_some_and(|m| m != "dynamic_res")
+            || int("resample").is_some_and(|r| r != 3)
+            || (rescale - 1.0 / 255.0).abs() > 1e-12
+            || off
+            || cut.channels != 3
+        {
+            return err(format!(
+                "{}: not the processor of this tower (MiniMax-M3.1's: patches of {} in blocks of {} and {} frames, bicubic, a rescale of 1 / 255, a mean and deviation a channel, every step on): not supported",
+                p.display(),
+                cut.patch,
+                cut.merge,
+                cut.frames
+            ));
+        }
+        let least = 4 * side * side;
+        let said = int("max_pixels").unwrap_or(451_584);
+        let most = max_pixels.map_or(said, |m| said.min(m)).max(least);
+        Ok(Prep { min_pixels: least, max_pixels: most, fused: Some((mean.map(|m| m * 255.0), std.map(|d| d * 255.0))), ..Prep::bare(t) })
     }
 
     /// How Inkling 2's tower reads an image (`Prep::padded`): its processor's settings (processor_config.json's `image_processor`, else
@@ -716,7 +884,10 @@ impl Prep {
             pages: None,
             channel_last: true,
             padded: true,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         })
     }
 
@@ -759,7 +930,21 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, self.max_pixels, "padded").hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None, clip: None, newline: false, lines: false, page: None })
+        Ok(Image {
+            gh,
+            gw,
+            patches,
+            merge: m,
+            key: k.finish(),
+            tiles: None,
+            slices: None,
+            marks: None,
+            clip: None,
+            newline: false,
+            lines: false,
+            page: None,
+            named: None,
+        })
     }
 
     /// How a tower whose splice is `kinds::ImagePositions::Lines` reads an image (`PixCut`): Pixtral's processor's settings (processor_config.json's
@@ -830,7 +1015,10 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         })
     }
 
@@ -904,7 +1092,10 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         })
     }
 
@@ -942,7 +1133,21 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, cut.least, cut.most, "glm").hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None, clip: None, newline: false, lines: false, page: None })
+        Ok(Image {
+            gh,
+            gw,
+            patches,
+            merge: m,
+            key: k.finish(),
+            tiles: None,
+            slices: None,
+            marks: None,
+            clip: None,
+            newline: false,
+            lines: false,
+            page: None,
+            named: None,
+        })
     }
 
     /// How a tower of RADIO's patch stage reads an image (`GridCut`): Nemotron 3.5's processor's settings (preprocessor_config.json, else
@@ -1012,7 +1217,10 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         })
     }
 
@@ -1056,6 +1264,7 @@ impl Prep {
             newline: false,
             lines: false,
             page: None,
+            named: None,
         })
     }
 
@@ -1105,6 +1314,7 @@ impl Prep {
             newline: false,
             lines: true,
             page: None,
+            named: None,
         })
     }
 
@@ -1195,7 +1405,10 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         })
     }
 
@@ -1261,7 +1474,10 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         })
     }
 
@@ -1336,7 +1552,10 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         })
     }
 
@@ -1404,7 +1623,10 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         })
     }
 
@@ -1455,6 +1677,7 @@ impl Prep {
             newline: false,
             lines: false,
             page: None,
+            named: None,
         })
     }
 
@@ -1468,6 +1691,9 @@ impl Prep {
         }
         if let Some(c) = &self.grid {
             return c.most / (self.merge * self.merge);
+        }
+        if let Some(c) = &self.views {
+            return c.most_tokens(self.patch * crate::runtime::kinds::DeepStem::CELL);
         }
         if let Some(c) = &self.pages {
             let side = c.fine.unwrap_or(c.per).max(c.per);
@@ -1552,6 +1778,7 @@ impl Prep {
             newline: false,
             lines: false,
             page: None,
+            named: None,
         })
     }
 
@@ -1628,22 +1855,34 @@ impl Prep {
             merge: cell,
             key: k.finish(),
             tiles: None,
-            slices: Some(SliceGrid { crops: grids, grid: (gy, gx), text, numbered, cell }),
+            slices: Some(SliceGrid { crops: grids, grid: (gy, gx), text, numbered, cell, lined: false }),
             marks: None,
             clip: None,
             newline: false,
             lines: false,
             page: None,
+            named: None,
         })
     }
 
     /// An image's bytes as the tower reads them: decoded, resized, normalized, cut into patches.
     pub fn image(&self, bytes: &[u8]) -> Result<Image> {
+        self.image_among(bytes, 1)
+    }
+
+    /// `image` of one of a prompt's `count` images, which some processors read otherwise (`kinds::Views::each`).
+    pub fn image_among(&self, bytes: &[u8], count: usize) -> Result<Image> {
+        if let Some(cut) = self.views {
+            return self.image_views(bytes, cut, count);
+        }
         if let Some(cut) = &self.pages {
             return self.image_page(bytes, cut);
         }
         if let Some(cut) = self.crops {
             return self.image_crops(bytes, cut);
+        }
+        if let Some(cut) = &self.navit {
+            return self.image_navit(bytes, cut);
         }
         if self.padded {
             return self.image_padded(bytes);
@@ -1676,9 +1915,10 @@ impl Prep {
         let mut patches = Vec::with_capacity(gh * gw * 3 * self.frames * p * p);
         let px = |c: usize, y: usize, x: usize| {
             let v = rgb[(y * nw + x) * 3 + c];
-            bf16(match &self.norm {
-                None => (v as f32 - 127.5) / 127.5,
-                Some((mean, std)) => ((v as f64 * (1.0 / 255.0)) as f32 - mean[c]) / std[c],
+            bf16(match (&self.norm, &self.fused) {
+                (Some((mean, std)), _) => ((v as f64 * (1.0 / 255.0)) as f32 - mean[c]) / std[c],
+                (None, Some((mean, std))) => (v as f32 - mean[c]) / std[c],
+                (None, None) => (v as f32 - 127.5) / 127.5,
             })
         };
         for br in 0..gh / m {
@@ -1717,6 +1957,7 @@ impl Prep {
             newline: self.newline,
             lines: false,
             page: None,
+            named: None,
         })
     }
 }
@@ -2298,7 +2539,7 @@ fn resize_f32_by(at: impl Fn(usize) -> f32, w: usize, h: usize, nw: usize, nh: u
 /// The taps of each output pixel of an axis `inp` long resized to `out` (`resize_f32`), torch's antialiased bicubic's (a = -0.5, two pixels either
 /// side) or bilinear's (one either side), widened by the scale where it shrinks, in f32: the scale inp / out; a pixel's centre the scale times its index + 0.5; its first input pixel
 /// and count from the centre and the support; each weight the filter of the distance times 1 / the scale where it shrinks, the weights over their sum.
-fn taps_f32(inp: usize, out: usize, f: Resample) -> Vec<(usize, Vec<f32>)> {
+pub(crate) fn taps_f32(inp: usize, out: usize, f: Resample) -> Vec<(usize, Vec<f32>)> {
     let cubic = |x: f32| -> f32 {
         let (a, x) = (-0.5f32, x.abs());
         if x < 1.0 {
@@ -2381,11 +2622,30 @@ fn resize_taps<W: Copy + Into<i64>>(
 
 // ---- positions in the text ------------------------------------------------------------------------------------------------------------------------------------------------------------
 
+/// The places in `prompt` of the tokens `media` says stand for an image or a clip: each run of one of them, as (its start, its tokens, the token), one that
+/// holds more than the next of `wanted` (tokens, the token) cut after it: images right after one another, with no mark between them (Unlimited OCR's), are one
+/// run of the image's token.
+pub fn places_of(prompt: &[u32], media: impl Fn(u32) -> bool, wanted: &[(usize, u32)]) -> Vec<(usize, usize, u32)> {
+    let (mut out, mut at): (Vec<(usize, usize, u32)>, usize) = (Vec::new(), 0);
+    while at < prompt.len() {
+        let token = prompt[at];
+        if !media(token) {
+            at += 1;
+            continue;
+        }
+        let run = prompt[at..].iter().take_while(|&&t| t == token).count();
+        let n = wanted.get(out.len()).filter(|w| w.1 == token && w.0 > 0).map_or(run, |w| w.0.min(run));
+        out.push((at, n, token));
+        at += n;
+    }
+    out
+}
+
 /// `ids` with each image's place (the one `image` token a chat template writes for it, in order) made as long as the image's tokens; the places and the images as many.
 pub fn expand(ids: &[u32], image: u32, imgs: &[Arc<Image>]) -> Result<Vec<u32>> {
     let places = ids.iter().filter(|&&t| t == image).count();
     if places != imgs.len() {
-        return err(format!("{} images and {places} places for them in the prompt (an <|image_pad|> in its text?)", imgs.len()));
+        return err(format!("{} images and {places} places for them in the prompt (the model's own image marker in its text?)", imgs.len()));
     }
     Ok(expand_media(ids, image, None, imgs, &[])?.0)
 }
@@ -2397,7 +2657,7 @@ pub fn expand(ids: &[u32], image: u32, imgs: &[Arc<Image>]) -> Result<Vec<u32>> 
 pub fn expand_media(ids: &[u32], image: u32, audio: Option<u32>, imgs: &[Arc<Image>], clips: &[Arc<Image>]) -> Result<(Vec<u32>, Vec<Arc<Image>>)> {
     let places = |t: u32| ids.iter().filter(|&&x| x == t).count();
     if !imgs.is_empty() && places(image) != imgs.len() {
-        return err(format!("{} images and {} places for them in the prompt (an <|image_pad|> in its text?)", imgs.len(), places(image)));
+        return err(format!("{} images and {} places for them in the prompt (the model's own image marker in its text?)", imgs.len(), places(image)));
     }
     let audio = audio.filter(|_| !clips.is_empty());
     if let Some(a) = audio.filter(|&a| places(a) != clips.len()) {
@@ -2420,6 +2680,14 @@ pub fn expand_media(ids: &[u32], image: u32, audio: Option<u32>, imgs: &[Arc<Ima
         // (a page of tiles: each tile's marks and its tokens)
         if let Some(p) = &item.page {
             out.extend(p.ids(token));
+            order.push(item.clone());
+            continue;
+        }
+        // (an image between tokens of its own, Kimi-K3's: its size in words before it)
+        if let Some([before, after]) = &item.named {
+            out.extend_from_slice(before);
+            out.extend(std::iter::repeat_n(token, item.tokens()));
+            out.extend_from_slice(after);
             order.push(item.clone());
             continue;
         }
@@ -3114,6 +3382,20 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// The places of a prompt's images and clips: a run each, and images with nothing between them cut by their own tokens; one of another length is a place
+    /// of the length it has.
+    #[test]
+    fn images_right_after_one_another_are_places_of_their_own() {
+        let places = |prompt: &[u32], wanted: &[(usize, u32)]| -> Vec<(usize, usize, u32)> { places_of(prompt, |t| t == 9 || t == 8, wanted) };
+        assert_eq!(places(&[1, 9, 9, 2, 9, 3], &[(2, 9), (1, 9)]), [(1, 2, 9), (4, 1, 9)]);
+        assert_eq!(places(&[9, 9, 9, 9, 9, 1], &[(2, 9), (3, 9)]), [(0, 2, 9), (2, 3, 9)]);
+        assert_eq!(places(&[9, 9, 8, 8, 8], &[(2, 9), (1, 8), (2, 8)]), [(0, 2, 9), (2, 1, 8), (3, 2, 8)]);
+        // (fewer tokens than the image has, more than all have, and none)
+        assert_eq!(places(&[1, 9, 9], &[(3, 9)]), [(1, 2, 9)]);
+        assert_eq!(places(&[9, 9, 9, 9], &[(3, 9)]), [(0, 3, 9), (3, 1, 9)]);
+        assert_eq!(places(&[1, 2], &[(3, 9)]), []);
+    }
+
     /// Nemotron 3.5's processor's grid (`patch_grid`) as its `_compute_target_patches` computes it, on the sizes of the checks' pictures and a few
     /// more: shrunk to its most, grown to its least, each side to whole blocks, Python's rounding of halves to even (a side of 32 pixels: 2 patches + 0.5,
     /// rounded to 2; of 48: 3.5, to 4).
@@ -3433,11 +3715,13 @@ mod tests {
                 post_norm: None,
                 post_rms: None,
                 bare: false,
+                out_rms: None,
             }),
             splice: Splice { image_token: 7, place: "<s><i><e>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
             tiles: None,
             slices: None,
             crops: None,
+            views: None,
         };
         let dir = std::env::temp_dir().join(format!("glyd-prep-stages-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3523,7 +3807,10 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         };
         assert_eq!(prep.most_tokens(), 1 + 2 * 2);
         let mut png = vec![0u8; 0];
@@ -3593,6 +3880,7 @@ mod tests {
             tiles: Some(Tiles { side: 64, grids: vec![(64, 64), (64, 128)] }),
             slices: None,
             crops: None,
+            views: None,
         };
         let dir = std::env::temp_dir().join(format!("glyd-prep-tiles-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3731,7 +4019,10 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         };
         let tokens = Prep { min_pixels: 28 * 28, max_pixels: 16 * 28 * 28, patch: 14, tokens: Some(TokenCut { most: 16, marks: Some([5, 6]) }), ..plain(0, 0) };
         let pixtral = Prep {
@@ -3821,6 +4112,7 @@ mod tests {
                 newline: false,
                 lines: false,
                 page: None,
+                named: None,
             })
         };
         assert_eq!(expand(&[1, 9, 2, 9, 3], 9, &[img(2, 4), img(4, 2)]).unwrap(), [1, 9, 9, 2, 9, 9, 3]);
@@ -3924,7 +4216,10 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (26, 34, 2, 221, 26 * 34 * 1176));
@@ -4036,7 +4331,10 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (24, 32, 2, 192, 1_179_648));
@@ -4080,7 +4378,10 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.patches.len()), (72, 24, 1, 1_327_104));
@@ -4114,7 +4415,10 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         }
     }
 
@@ -4449,7 +4753,10 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: None,
+            views: None,
         };
         let last = Prep { channel_last: true, ..first.clone() };
         let (a, b) = (first.image(SHAPES).unwrap(), last.image(SHAPES).unwrap());
@@ -4467,7 +4774,7 @@ mod tests {
     /// side a tile, the base tile and the kept part of a grid of 1 x 2 tiles with a newline a row; MiniCPM-V 4.7's: the release's thumbnail of 28 x
     /// 36 patches; MiniCPM-OCR's: the same thumbnail, a token a block of 2 x 2 patches; GLM-5.3's: the canvas of 392 x 504 pixels, a token a block of 28; Ling 3's, Intern-S2-Mobius's and Cosmos3-Edge's: blocks of 32; Granite Docling's: a page of 6 x 8 tiles
     /// of 64 pixels and the whole page as one more, four tokens each by the coarse route; Step 5's: 5 x 4 crops of 112 pixels, four tokens each, and the
-    /// overview's 16; dots3.note's: blocks of 28; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
+    /// overview's 16; dots3.note's and MiniMax-M3.1's: blocks of 28; Kimi-K3's: the image as it is, padded to 19 x 14 blocks of 28; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
     #[cfg(feature = "dev")]
     #[test]
     fn the_small_models_that_read_images_are_servable() {
@@ -4484,6 +4791,10 @@ mod tests {
             ("inkling2-vl", "<|message_user|><|content_image|><|unused_200054|><|end_message|>", 130),
             ("step5-vl", "<im_patch>", 5 * 4 * 4 + 16),
             ("dots-vl", "<|img|><|imgpad|><|endofimg|>", 13 * 18),
+            ("kimi-vl", "<|media_pad|>", 14 * 18),
+            ("minimax-vl", "]<]start of image[>[]<]image[>[]<]end of image[>[", 13 * 18),
+            ("unlimited-vl", "<image>", 16 * 17 + 1),
+            ("unlimited2-vl", "<PAGE><image>", 16 * 17 + 1),
             ("retrieval-vl", "[IMG]", 8 * 6),
             ("muse", "<|patch|>", 221),
         ] {
@@ -4501,6 +4812,10 @@ mod tests {
                 "inkling2-vl" => crate::logits::inkling2_vl_random(&dir),
                 "step5-vl" => crate::logits::step5_vl_random(&dir),
                 "dots-vl" => crate::logits::dots_vl_random(&dir),
+                "kimi-vl" => crate::logits::kimi_vl_random(&dir),
+                "minimax-vl" => crate::logits::minimax_vl_random(&dir),
+                "unlimited-vl" => crate::logits::unlimited_vl_random(&dir),
+                "unlimited2-vl" => crate::logits::unlimited2_vl_random(&dir),
                 "retrieval-vl" => crate::logits::retrieval_vl_random(&dir),
                 "muse" => crate::muse_ref::random(&dir),
                 _ => crate::logits::granite_vision_random(&dir),
@@ -4529,11 +4844,13 @@ mod tests {
             assert!(!ids.contains(&0), "{case}: {ids:?}");
             // (an image of slices' place has its marks too: its number's three and the thumbnail's two; Muse Spark's its two; a page's each tile's two, a
             // newline a row of tiles, the last mark; an image of crops' each square's two and one after each row of crops but the last; an image of lines' one a row)
-            let marks = if let Some(p) = &img.page {
+            let marks = if let Some([before, after]) = &img.named {
+                before.len() + after.len()
+            } else if let Some(p) = &img.page {
                 2 * p.tiles() + p.rows + 1
             } else if let (Some(_), Some(g)) = (&prep.crops, &img.slices) {
                 2 * g.crops.len() + g.grid.0 - 1
-            } else if img.slices.is_some() {
+            } else if img.slices.is_some() && prep.views.is_none() {
                 5
             } else if img.lines {
                 img.gh / img.merge
@@ -4546,8 +4863,10 @@ mod tests {
             let chat = crate::chat::Chat::load(&dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg)).unwrap_or_else(|| panic!("{case}: no chat template"));
             // (the embedding model's template puts a space after an image's place)
             let written = if case == "retrieval-vl" { "[IMG] " } else { place };
-            assert!(chat.writes_image_as(written), "{case}: {:?}", chat.image_part());
-            assert_eq!(chat.image_part().is_none(), case == "inkling2-vl", "{case}");
+            // (Kimi-K3's template, MiniMax-M3.1's turns here and Unlimited OCR's read a message's content as a text: the place is written in it)
+            let text = matches!(case, "kimi-vl" | "minimax-vl" | "unlimited-vl" | "unlimited2-vl");
+            assert_eq!(chat.writes_image_as(written), !text, "{case}: {:?}", chat.image_part());
+            assert_eq!(chat.image_part().is_none(), text || case == "inkling2-vl", "{case}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }

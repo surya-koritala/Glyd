@@ -2110,6 +2110,7 @@ impl Dyn {
         let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
         self.dev.sync()?;
         self.pos.write(0, &pos)?;
+        self.pages_told(slot, self.n, tokens)?;
         self.rope_write(&pos.iter().map(|&p| (slot, p as i64)).collect::<Vec<_>>())?;
         let pp = self.pos.ptr;
         self.start.set(self.n);
@@ -2151,6 +2152,7 @@ impl Dyn {
             if t.is_empty() || start + t.len() + 1 > self.ctx {
                 return err(format!("{} tokens after {start}, where the cache holds {}", t.len(), self.ctx));
             }
+            self.pages_told(slot, start, t)?;
             parts.push(self.part_of(slot, tokens.len(), t.len(), start)?);
             spans.push((slot, tokens.len(), start, t.len()));
             ropes.extend((0..t.len()).map(|i| (slot, (start + i) as i64)));
@@ -2666,6 +2668,8 @@ impl Dyn {
             || self.lora.is_some()
             || exact()
             || super::keeps_prompt(&self.big.d)
+            // (nor images that are pages: a row's positions follow from its token, which the host reads before it launches the row)
+            || self.vis.as_ref().is_some_and(|v| v.reads_pages())
             || !ModelStep::one_step(self)
             || !self.big.moe.iter().all(|b| !b.reads_host() && (b.resident().is_some() || b.graphable()))
             || self.big.ram.is_some()
@@ -3371,6 +3375,10 @@ impl ModelStep for Dyn {
             None if images.is_empty() => Ok(()),
             None => err("this model reads no images (its description has no vision tower)"),
         }
+    }
+    /// The part of its reply the sequence holds, read by the images that are pages (`Images::told`).
+    fn replied(&mut self, slot: i32, at: usize, tokens: &[u32]) -> Result<()> {
+        usize::try_from(slot).map_or(Ok(()), |slot| self.pages_told(slot, at, tokens))
     }
     /// The slot's rows run with adapter `k` from now on (src/dynamic/adapters.rs: every pass writes its rows' adapters as it begins).
     fn adapter(&mut self, slot: i32, k: u32) -> Result<()> {

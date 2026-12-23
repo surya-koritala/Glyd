@@ -478,6 +478,28 @@ Otherwise, output directly after </think> with tool calls or final response.
 {%- endif -%}
 {%- endfor -%}"#;
 
+/// Unlimited OCR's chat format where a release gives no template, as its second does not (vLLM's for the family, `template_deepseek_ocr.jinja`; the first
+/// release's own `chat_template.jinja` writes a message's images before its texts, and no start token): the start token, a system message's
+/// text, then each message's text with nothing between them, a user's and an assistant's in turn.
+pub const OCR_CHAT: &str = r#"
+{{- bos_token -}}
+{%- set first = 1 if messages[0]['role'] == 'system' else 0 -%}
+{%- for m in messages -%}
+{%- if loop.index0 >= first and (m['role'] == 'user') != ((loop.index0 - first) % 2 == 0) -%}
+{{- raise_exception("the conversation's messages must be a user's and an assistant's in turn, a system message before them") -}}
+{%- endif -%}
+{{- m['content'] -}}
+{%- endfor -%}"#;
+
+/// Glyd's template for a release whose own files give none, by its config.json's model type.
+fn of_a_type(dir: &Path) -> Option<&'static str> {
+    let c = json::parse(&std::fs::read_to_string(dir.join("config.json")).ok()?).ok()?;
+    match c.get("model_type").and_then(Json::as_str)? {
+        "unlimited_ocr" | "unlimited-ocr" => Some(OCR_CHAT),
+        _ => None,
+    }
+}
+
 /// Kimi-K3's chat format as a template (the release has its encoder in Python alone, encoding_k3.py; research/kimi-k3.md 8.3): every message
 /// `<|open|>message role="..."<|sep|>` its text `<|close|>message<|sep|><|end_of_msg|>`; the tools declared first in a system message of their JSON (keys
 /// sorted, compact); an assistant's think channel (thinking is on unless `enable_thinking` is false: the reasoning of every turn kept), its response and
@@ -743,7 +765,9 @@ impl Chat {
     }
 
     /// `load`, with `fallback` where the directory has no template (a release that gives its chat format as code: DeepSeek-V4's, `DSV4_CHAT`). A release
-    /// that gives its chat format as code and keeps a Jinja template beside it for other engines (`COMPAT_TEMPLATE`: Qwen4's) is read by that template.
+    /// that gives its chat format as code and keeps a Jinja template beside it for other engines (`COMPAT_TEMPLATE`: Qwen4's) is read by that template. One
+    /// that gives none is read by Glyd's for its model type (`of_a_type`); a template of such a type that leaves the start token out (Unlimited OCR's
+    /// first release's) is read behind it, as the family's processor puts it before every prompt.
     pub fn load_or(dir: &Path, fallback: Option<&str>) -> Result<Option<Chat>> {
         let p = dir.join("tokenizer_config.json");
         let cfg = match std::fs::read_to_string(&p) {
@@ -755,8 +779,9 @@ impl Chat {
             Err(_) => cfg.as_ref().and_then(|v| v.get("chat_template")).and_then(Json::as_str).map(str::to_string),
         };
         let own = own.or_else(|| std::fs::read_to_string(dir.join(COMPAT_TEMPLATE)).ok());
+        let own = own.map(|t| if t.contains("bos_token") || of_a_type(dir).is_none() { t } else { ["{{- bos_token -}}", &t].concat() });
         let origin = if own.is_some() { "model" } else { "builtin" };
-        let Some(template) = own.or_else(|| fallback.map(str::to_string)) else { return Ok(None) };
+        let Some(template) = own.or_else(|| fallback.or_else(|| of_a_type(dir)).map(str::to_string)) else { return Ok(None) };
         let tokens = cfg.as_ref().map_or_else(Vec::new, tokens_of);
         Chat::from_template(&template).map(|c| Some(Chat { origin, ..c.with_tokens(tokens) }))
     }
@@ -1668,6 +1693,40 @@ mod tests {
             c.render(&m[..2], true, Some(false)).unwrap(),
             "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
+    }
+
+    /// Unlimited OCR's messages are their texts one after another behind the start token (`OCR_CHAT`), which a directory of its model type with no template
+    /// of its own is read by; turns that are not a user's and an assistant's in turn are refused, as its readers' template refuses them.
+    #[test]
+    fn unlimited_ocrs_chat_is_its_texts() {
+        let dir = std::env::temp_dir().join(format!("glyd-ocr-chat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(Chat::load(&dir).unwrap().is_none());
+        std::fs::write(dir.join("tokenizer_config.json"), r#"{"bos_token": "<bos>"}"#).unwrap();
+        for kind in ["unlimited_ocr", "unlimited-ocr"] {
+            std::fs::write(dir.join("config.json"), format!(r#"{{"model_type": "{kind}"}}"#)).unwrap();
+            let c = Chat::load(&dir).unwrap().unwrap();
+            assert_eq!(c.origin(), "builtin");
+            let said = |m: &str| c.render_json(&json::parse(m).unwrap(), &Options::new(true)).map_err(|e| e.to_string());
+            assert_eq!(said(r#"[{"role":"user","content":"<image>\nRead it."}]"#).unwrap(), "<bos><image>\nRead it.");
+            let turns = r#"{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}"#;
+            assert_eq!(said(&format!(r#"[{{"role":"system","content":"s "}},{turns}]"#)).unwrap(), "<bos>s abc");
+            assert!(said(r#"[{"role":"user","content":"a"},{"role":"user","content":"b"}]"#).unwrap_err().contains("in turn"));
+        }
+        // (a release's own template of the family, a message's images before its texts and no start token in it: read behind that token)
+        let own = "{%- for m in messages -%}{%- if m['content'] is string -%}{{- m['content'] -}}{%- else -%}\
+            {%- for c in m['content'] | selectattr('type', 'equalto', 'image') -%}{{- '<image>' -}}{%- endfor -%}\
+            {%- for c in m['content'] | selectattr('type', 'equalto', 'text') -%}{{- c['text'] -}}{%- endfor -%}{%- endif -%}{%- endfor -%}";
+        std::fs::write(dir.join("chat_template.jinja"), own).unwrap();
+        let c = Chat::load(&dir).unwrap().unwrap();
+        assert_eq!(c.origin(), "model");
+        let parts = r#"[{"role":"user","content":[{"type":"text","text":"Read it."},{"type":"image"}]}]"#;
+        assert_eq!(c.render_json(&json::parse(parts).unwrap(), &Options::new(true)).unwrap(), "<bos><image>Read it.");
+        assert!(c.writes_image_as("<image>"), "{:?}", c.image_part());
+        std::fs::remove_file(dir.join("chat_template.jinja")).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type": "other"}"#).unwrap();
+        assert!(Chat::load(&dir).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Nemotron 3's template asks `tools is iterable and tools | length > 0` of the `tools = none` that a render without tools gives it: none is not iterable, as in Python's Jinja (minijinja iterates it as an
