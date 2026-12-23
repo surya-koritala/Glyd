@@ -421,6 +421,12 @@ pub trait ModelStep {
     fn held_by_name(&self, _keys: &[u128]) -> usize {
         0
     }
+    /// The sequence that takes `slot` holds `held` tokens of the start named `keys`: the tokens past them that the step's full-attention layers hold by name and that are
+    /// run again, a sliding layer having lost the window a step there reads (0: none). Asked once as the sequence takes the slot, before its room is taken, so that the
+    /// step keeps that window this time.
+    fn window_lost(&mut self, _slot: i32, _keys: &[u128], _held: usize) -> usize {
+        0
+    }
     /// The names of blocks the step no longer finds by them, since the last call (each taken for another use): the cache's removed blocks (src/kv_events.rs).
     fn take_removed(&mut self) -> Vec<u128> {
         Vec::new()
@@ -489,7 +495,7 @@ pub trait ModelStep {
     /// The sequence that takes `slot` runs a request whose prompt is its first `n` tokens (all of them: those whose log-probabilities are read a step
     /// each too): told beside `images`, each time it takes a slot, a sequence run again from its tokens and one copied back from the host as well. A
     /// step whose model masks a written token's keys by its prompt reads it (an attention whose window keeps the prompt, `kinds::Attn::prompt_kept`:
-    /// `Dyn::prompt_is`); any other needs nothing of it.
+    /// `Dyn::prompt_is`), and one with sliding layers keeps the window there for a next turn (`Pages::prompt_ends`); any other needs nothing of it.
     fn prompt_len(&mut self, _slot: i32, _n: usize) -> Result<()> {
         Ok(())
     }
@@ -801,6 +807,10 @@ pub struct Stats {
     pub paused_most_ns: u64,
     /// The sequences sent back to wait, by why (`ops::SENT_BACK`: room, priority, memory, taken back); they add up to `preempted`.
     pub sent_back: [u64; 4],
+    /// The sequences let in that found less of their start than the step's full-attention layers held, a sliding layer having lost the window there, and the tokens
+    /// run again for it (`ModelStep::window_lost`).
+    pub window_lost: u64,
+    pub window_lost_tokens: u64,
 }
 
 /// Why a sequence is sent back to wait (`Stats::sent_back`, `ops::SENT_BACK`).
@@ -825,7 +835,7 @@ pub enum SwapMode {
 
 /// The scheduler's figures as the last round left them (one scheduler runs in a process), for the server's /stats.
 /// How many figures a scheduler leaves each round (`Sched::gauges`): the length of a context's `sched`.
-pub const FIGURES: usize = 35;
+pub const FIGURES: usize = 37;
 
 /// The figures as JSON: prompt tokens run or found in the cache, those found, sequences sent back to wait for pages, steps, rows in them, sequences running and waiting.
 pub fn stats_json() -> String {
@@ -837,9 +847,10 @@ pub fn stats_json_of(rt: &Context) -> String {
     let v: Vec<u64> = rt.sched.iter().map(|a| a.load(Relaxed)).collect();
     // (what was found in the cache is told only where the server tells its requests: `Context::tell_cached`. A caller who could read it here before and after a request of
     // its own would learn what that request found, which its usage does not say; null otherwise)
-    let (hit, rate) = match rt.tell_cached.load(Relaxed) {
-        true => (v[1].to_string(), format!("{:.2}", if v[0] > 0 { 100.0 * v[1] as f64 / v[0] as f64 } else { 0.0 })),
-        false => ("null".to_string(), "null".to_string()),
+    // (and what was not found for a window lost, which says as much of what others ran)
+    let (hit, rate, lost, lost_tokens) = match rt.tell_cached.load(Relaxed) {
+        true => (v[1].to_string(), format!("{:.2}", if v[0] > 0 { 100.0 * v[1] as f64 / v[0] as f64 } else { 0.0 }), v[35].to_string(), v[36].to_string()),
+        false => ["null"; 4].map(str::to_string).into(),
     };
     // (the expert cache's layers since the process started, where a model has experts in one: src/offload.rs `stats_field`)
     let experts = crate::offload::stats_field();
@@ -850,12 +861,12 @@ pub fn stats_json_of(rt: &Context) -> String {
     // a development build's figures are all of them; a release build's are the counts a user reads
     if cfg!(feature = "dev") {
         format!(
-            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"preemptions\":{},\"swapped\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{},\"decode_ms\":{},\"prefill_ms\":{},\"rounds_ms\":{},\"release_ms\":{},\"admit_ms\":{},\"after_ms\":{},\"before_ms\":{},\"lost_blocks\":{},\"heavy_blocks\":{},\"taken_back\":{},\"ended_for_loss\":{},\"steps_by_rows\":[{}],\"prefill_rounds\":{}{experts}}}",
+            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"prefix_window_lost\":{lost},\"prefix_window_lost_tokens\":{lost_tokens},\"preemptions\":{},\"swapped\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{},\"decode_ms\":{},\"prefill_ms\":{},\"rounds_ms\":{},\"release_ms\":{},\"admit_ms\":{},\"after_ms\":{},\"before_ms\":{},\"lost_blocks\":{},\"heavy_blocks\":{},\"taken_back\":{},\"ended_for_loss\":{},\"steps_by_rows\":[{}],\"prefill_rounds\":{}{experts}}}",
             v[0], v[2], v[29], v[3], v[4], v[5], v[6], v[34], v[7] / 1_000_000, v[8] / 1_000_000, v[9] / 1_000_000, v[10] / 1_000_000, v[11] / 1_000_000, v[12] / 1_000_000, v[13] / 1_000_000, v[14], v[15], v[16], v[17], v[18..27].iter().map(u64::to_string).collect::<Vec<_>>().join(","), v[27]
         )
     } else {
         format!(
-            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"preemptions\":{},\"swapped\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{}{experts}}}",
+            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"prefix_window_lost\":{lost},\"prefix_window_lost_tokens\":{lost_tokens},\"preemptions\":{},\"swapped\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{}{experts}}}",
             v[0], v[2], v[29], v[3], v[4], v[5], v[6], v[34]
         )
     }
@@ -1022,6 +1033,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn adopt(&mut self, slot: i32, keys: &[u128]) -> Result<usize> {
         (**self).adopt(slot, keys)
+    }
+    fn window_lost(&mut self, slot: i32, keys: &[u128], held: usize) -> usize {
+        (**self).window_lost(slot, keys, held)
     }
     fn held_by_name(&self, keys: &[u128]) -> usize {
         (**self).held_by_name(keys)
@@ -2813,6 +2827,8 @@ impl<B: ModelStep> Sched<B> {
             st.pass_tokens,
             st.pass_ns,
             self.queued_uncached(),
+            st.window_lost,
+            st.window_lost_tokens,
         ]) {
             a.store(v, Relaxed);
         }
@@ -4095,6 +4111,7 @@ impl<B: ModelStep> Sched<B> {
             self.host_keep();
         }
         let Some((slot, held)) = self.take_slot(&self.waiting[k].tokens.clone(), self.waiting[k].salt, &keys)? else { return Ok(false) };
+        let lost = self.be.window_lost(slot, &keys, held);
         // (room for the whole prompt and a token after it now: an admitted prompt runs; where there is none the kept sequences give theirs up, the oldest first, then it waits for
         // the running ones, and with nothing running it never fits)
         let need = self.waiting[k].tokens.len() + 1;
@@ -4103,8 +4120,8 @@ impl<B: ModelStep> Sched<B> {
             room = self.be.grow(slot, need)?;
         }
         if !room {
-            // (what the slot held of a kept sequence goes with it)
-            if held > 0 {
+            // (what the slot held of a kept sequence goes with it, and what the step noted of a window lost)
+            if held > 0 || lost > 0 {
                 self.be.release(&[slot])?;
             }
             self.free.as_mut().expect("a slot step").push(slot);
@@ -4149,6 +4166,8 @@ impl<B: ModelStep> Sched<B> {
         s.after.clear();
         self.stats.prompt += s.tokens.len() as u64;
         self.stats.hit += held as u64;
+        self.stats.window_lost += (lost > 0) as u64;
+        self.stats.window_lost_tokens += lost as u64;
         if first {
             self.let_in(&s, s.tokens.len().saturating_sub(held));
         }
@@ -8039,7 +8058,18 @@ pub(crate) mod tests {
     #[test]
     fn stats_are_json_with_the_losses() {
         let v = glyd_gpu::json::parse(&stats_json()).expect("valid JSON");
-        let user = ["prompt_tokens", "prefix_hit_tokens", "prefix_hit_rate_percent", "preemptions", "steps", "rows", "running", "waiting"];
+        let user = [
+            "prompt_tokens",
+            "prefix_hit_tokens",
+            "prefix_hit_rate_percent",
+            "prefix_window_lost",
+            "prefix_window_lost_tokens",
+            "preemptions",
+            "steps",
+            "rows",
+            "running",
+            "waiting",
+        ];
         let dev = ["before_ms", "lost_blocks", "heavy_blocks", "taken_back", "ended_for_loss", "prefill_rounds"];
         for k in user {
             assert!(v.get(k).is_some(), "no {k}");
@@ -8748,6 +8778,8 @@ pub(crate) mod tests {
         /// it stands for). No prompt piece may run across a boundary.
         pub snap_every: usize,
         pub snaps: std::collections::HashMap<u128, Vec<u32>>,
+        /// The tokens the step says a sequence runs again for a window lost (`window_lost`), as a test sets them.
+        pub lost: usize,
         /// Names the step says it no longer finds blocks by (`take_removed`), as a test sets them.
         pub removed: Vec<u128>,
         /// #569, the host tier as the executor's pools give it: at most `name_cap` names are kept (None: all), the oldest let go first (`name_order`) and told removed;
@@ -8891,6 +8923,7 @@ pub(crate) mod tests {
                 adopted: Vec::new(),
                 snap_every: 0,
                 snaps: Default::default(),
+                lost: 0,
                 removed: Vec::new(),
                 name_cap: None,
                 name_order: VecDeque::new(),
@@ -9563,6 +9596,9 @@ pub(crate) mod tests {
             }
             self.adopt(slot, keys).map(Some)
         }
+        fn window_lost(&mut self, _slot: i32, _keys: &[u128], _held: usize) -> usize {
+            self.lost
+        }
         fn held_by_name(&self, keys: &[u128]) -> usize {
             if self.whole_only {
                 let per = (self.snap_every / PAGE).max(1);
@@ -10005,6 +10041,31 @@ pub(crate) mod tests {
         assert_eq!(collect(&rx).0, reference(&p2, 8));
         // (the first left 47 tokens in the cache, the prompt and the reply but its last: 2 full pages, and 15 tokens of a third, which is not kept)
         assert_eq!((c1.load(Relaxed), c2.load(Relaxed)), (0, 2 * PAGE as u32));
+    }
+
+    /// A sequence that runs again what the step's full-attention layers hold of its start, for a window a sliding layer lost (`ModelStep::window_lost`), is counted once, as
+    /// it is let in and not while it waits for room; /stats tells the count where the server tells what is found in the cache, and says null elsewhere.
+    #[test]
+    fn a_start_run_again_for_a_window_lost_is_counted_as_it_is_let_in() {
+        let rt = Context::new();
+        rt.tell_cached.store(true, Relaxed);
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.budget, f.lost) = (Some(160), 32);
+        let mut s = Sched::new(f, 2).in_context(rt.clone());
+        let (a, b) = (prompt(1, 100), prompt(2, 100));
+        let (ra, rb) = (add(&mut s, a.clone(), 20).0, add(&mut s, b.clone(), 20).0);
+        for _ in 0..10 {
+            s.tick().unwrap();
+        }
+        assert_eq!((s.active.len(), s.waiting.len(), s.stats.window_lost, s.stats.window_lost_tokens), (1, 1, 1, 32));
+        run(&mut s);
+        assert_eq!((collect(&ra).0, collect(&rb).0, s.stats.preempted), (reference(&a, 20), reference(&b, 20), 0));
+        s.be.lost = 0;
+        turn(&mut s, &prompt(3, 40), 4);
+        assert_eq!((s.stats.window_lost, s.stats.window_lost_tokens), (2, 64));
+        assert!(stats_json_of(&rt).contains(r#""prefix_window_lost":2,"prefix_window_lost_tokens":64"#), "{}", stats_json_of(&rt));
+        rt.tell_cached.store(false, Relaxed);
+        assert!(stats_json_of(&rt).contains(r#""prefix_window_lost":null,"prefix_window_lost_tokens":null"#), "{}", stats_json_of(&rt));
     }
 
     /// R4c: a prompt that begins as another conversation's does finds that start's full blocks by name and runs the rest, in a slot of its own; the other conversation
