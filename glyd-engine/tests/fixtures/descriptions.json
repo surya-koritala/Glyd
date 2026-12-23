@@ -217,25 +217,25 @@
   },
   "headers/Alpamayo2-Edge-Robotics.json": {
     "blocks": 56,
-    "tensors": 227,
-    "kinds": "b2de212f88d2a58c",
-    "weights": "7625b5aee4f35253",
+    "tensors": 670,
+    "kinds": "b0cedf6b6ae4230c",
+    "weights": "ca199a7b387af34d",
     "plan": "fc863f8cd4c5979e",
     "family": "Layers"
   },
   "headers/Alpamayo2-Edge.json": {
     "blocks": 56,
-    "tensors": 227,
-    "kinds": "1e88900f30880b29",
-    "weights": "d80b71060cb0def3",
+    "tensors": 670,
+    "kinds": "213ce55be34d68c7",
+    "weights": "22bba03de280f6d3",
     "plan": "f4e44917f62ddf17",
     "family": "Layers"
   },
   "headers/Alpamayo2-Super.json": {
     "blocks": 128,
-    "tensors": 707,
-    "kinds": "08a2cae255807870",
-    "weights": "c82e9060213b78d7",
+    "tensors": 1058,
+    "kinds": "7e244bbc51869367",
+    "weights": "4b748009473d5af8",
     "plan": "a551b6b306c98dd7",
     "family": "Layers"
   },
@@ -257,33 +257,33 @@
   },
   "headers/Cosmos3-Edge-FP8.json": {
     "blocks": 56,
-    "tensors": 227,
-    "kinds": "b2de212f88d2a58c",
-    "weights": "ef00a111f6d41bb1",
+    "tensors": 670,
+    "kinds": "590bdc98c0d7d9ca",
+    "weights": "792ec40b776605b6",
     "plan": "0dca3f86e8f1245a",
     "family": "Layers"
   },
   "headers/Cosmos3-Edge-NF4-bnb.json": {
     "blocks": 56,
-    "tensors": 227,
-    "kinds": "b2de212f88d2a58c",
-    "weights": "ef00a111f6d41bb1",
+    "tensors": 670,
+    "kinds": "590bdc98c0d7d9ca",
+    "weights": "792ec40b776605b6",
     "plan": "0dca3f86e8f1245a",
     "family": "Layers"
   },
   "headers/Cosmos3-Edge.json": {
     "blocks": 56,
-    "tensors": 227,
-    "kinds": "b2de212f88d2a58c",
-    "weights": "ef00a111f6d41bb1",
+    "tensors": 670,
+    "kinds": "590bdc98c0d7d9ca",
+    "weights": "792ec40b776605b6",
     "plan": "0dca3f86e8f1245a",
     "family": "Layers"
   },
   "headers/Cosmos3-Nano.json": {
     "blocks": 72,
-    "tensors": 399,
-    "kinds": "940e437c9c27d81f",
-    "weights": "ede8ff14ed51c897",
+    "tensors": 750,
+    "kinds": "7bb77cdf9200c0cf",
+    "weights": "e0d8df4d2cf2b987",
     "plan": "40a9d6f4142480b2",
     "family": "Layers"
   },
@@ -401,17 +401,17 @@
   },
   "headers/Inkling-2-Mini.json": {
     "blocks": 48,
-    "tensors": 694,
-    "kinds": "158796be1e0a25cc",
-    "weights": "6f4e9568286b7636",
+    "tensors": 1116,
+    "kinds": "5b2c7eef2e84930c",
+    "weights": "bf38a22852ef7373",
     "plan": "634519fed1d86151",
     "family": "Ling"
   },
   "headers/Inkling-2-Small-MXFP8.json": {
     "blocks": 96,
-    "tensors": 1188,
-    "kinds": "eb552ed1e352a85d",
-    "weights": "ac8187cc06fb6b1b",
+    "tensors": 1610,
+    "kinds": "c751a473078d5772",
+    "weights": "6644c0535057f48c",
     "plan": "e04e5ef4dcab2879",
     "family": "Ling"
   },
@@ -713,9 +713,9 @@
   },
   "headers/Nemotron-3.5-Rerank-1B-BF16.json": {
     "blocks": 32,
-    "tensors": 146,
-    "kinds": "9cc0003e7d73c1ee",
-    "weights": "6fde8446b2ba3e64",
+    "tensors": 368,
+    "kinds": "3f6e8fd8005b2006",
+    "weights": "313ccb6bff3108f6",
     "plan": "ffef67a10522ba8c",
     "family": "Qwen3"
   },
@@ -777,9 +777,9 @@
   },
   "headers/Step-5-Preview.json": {
     "blocks": 184,
-    "tensors": 1963,
-    "kinds": "ae7a3416dc1eec84",
-    "weights": "3fef332ac90167f2",
+    "tensors": 2630,
+    "kinds": "c043f7328ee76181",
+    "weights": "2f0367e51f11bf02",
     "plan": "b75df4af742583e9",
     "family": "Layers"
   },
@@ -809,9 +809,9 @@
   },
   "headers/dots3-note-prev.json": {
     "blocks": 92,
-    "tensors": 35362,
-    "kinds": "b0be8165f314327c",
-    "weights": "608fd056e4a985b1",
+    "tensors": 37557,
+    "kinds": "b8f415255e567d42",
+    "weights": "32e56dee6c27c8cd",
     "plan": "824d760c8470aaaa",
     "family": "GlmDsa"
   },
