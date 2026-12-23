@@ -705,7 +705,7 @@ pub fn read(g: &Gguf, data: gguf_arch::Data) -> Done<(&'static gguf_arch::Row, s
     let arch = g.str("general.architecture").ok_or_else(|| Refusal::new("the GGUF's metadata has no general.architecture", ""))?;
     let row = gguf_arch::row_for(g)?;
     if let Some(s) = g.str(&format!("{arch}.rope.scaling.type")).filter(|s| *s != "none") {
-        if !gguf_arch::keys_of(row).iter().any(|(_, k, _)| matches!(k, gguf_arch::Get::Scaling | gguf_arch::Get::ScalingMla)) {
+        if !gguf_arch::keys_of(row).iter().any(|(_, k, _)| k.scales()) {
             return Err(Refusal::unsupported(format!("rope scaling ({s}): not supported yet for GGUF architecture {arch}"), ""));
         }
     }
@@ -812,10 +812,14 @@ pub fn sampling_said(g: &Gguf) -> Vec<String> {
     out
 }
 
-/// generation_config.json: the end-of-sequence ids the metadata gives (`eos`, and `eot` where it has one), and the file's sampling defaults (`sampling`).
+/// generation_config.json: the end-of-sequence ids the metadata gives (`eos`, and `eot` and `eom`, the ends of a turn and of a message that calls a tool,
+/// where it has them; each once), and the file's sampling defaults (`sampling`).
 pub fn generation_json(g: &Gguf) -> String {
-    let ids: Vec<J> =
-        ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"].iter().filter_map(|k| g.u64(k)).map(|i| J::Number(i.to_string())).collect();
+    let mut ends: Vec<u64> = Vec::new();
+    for k in ["eos_token_id", "eot_token_id", "eom_token_id"] {
+        ends.extend(g.u64(&format!("tokenizer.ggml.{k}")).filter(|i| !ends.contains(i)));
+    }
+    let ids: Vec<J> = ends.into_iter().map(|i| J::Number(i.to_string())).collect();
     let mut o = vec![("eos_token_id".to_string(), J::Array(ids))];
     o.extend(sampling(g).0);
     json::to_python(&J::Object(o), 2)
@@ -1299,6 +1303,8 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     let lossy = quantized(g);
     let (_, cfg, outs) = read(g, &|t| floats(t.ty, f.data(t).ok()?))?;
     let config = pretty(&cfg);
+    // (a model the engine does not run is refused here, not once its weights are decoded, which is minutes and tens of gigabytes)
+    crate::support::family(&config, &file)?;
     sampling_said(g).iter().for_each(|l| log(l));
     let (tokenizer, tokenizer_config) = crate::gguf_tok::files(g)?;
     let mut h = Sha256::new();
@@ -3065,6 +3071,44 @@ mod tests {
         let cfg = std::fs::read_to_string(dir.join("tokenizer_config.json")).unwrap();
         assert!(cfg.contains("\"bos_token\": \"<s>\"") && cfg.contains("\"unk_token\": \"<unk>\""), "{cfg}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Gemma 4's vocabulary kind (`gemma4`): the pieces with the merges the file lists (its scores say nothing), a space written as ▁ and none before the
+    /// text, the bytes no piece has as byte pieces, a beginning token whatever the file says, and the tokens its converter writes as user-defined ones
+    /// special again, as the release has them (their text is not the reply's). A merge that is not two pieces is refused by its place.
+    #[test]
+    fn a_gemma4_gguf_becomes_a_tokenizer() {
+        let mut pieces: Vec<String> = ["<pad>", "<eos>", "<bos>", "<unk>", "▁", "a", "b", "ab", "▁ab", "\n", "\n\n", "<|channel>"].map(String::from).to_vec();
+        let first = pieces.len();
+        pieces.extend((0..=255).map(|b| format!("<0x{b:02X}>")));
+        let v: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let mut types = vec![3i32, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 4];
+        types.extend(std::iter::repeat_n(6, 256));
+        let build = |merges: &[&str], eos: bool| {
+            let mut b = Build::new();
+            b.s("general.architecture", "gemma4").s("tokenizer.ggml.model", "gemma4").strings("tokenizer.ggml.tokens", &v);
+            b.ints("tokenizer.ggml.token_type", &types).strings("tokenizer.ggml.merges", merges);
+            b.u32("tokenizer.ggml.bos_token_id", 2).u32("tokenizer.ggml.eos_token_id", 1).u32("tokenizer.ggml.unknown_token_id", 3);
+            b.kv("tokenizer.ggml.add_bos_token", 7, vec![0]).kv("tokenizer.ggml.add_eos_token", 7, vec![eos as u8]);
+            b
+        };
+        let (tok, dir) = tokenizer_of(&build(&["a b", "▁ ab", "\n \n"], false));
+        assert_eq!(tok.encode("ab ab").unwrap(), vec![2, 7, 8]);
+        assert_eq!(tok.encode_with("a\n\n b", false).unwrap(), vec![5, 10, 4, 6]);
+        assert_eq!(tok.encode_with("a\u{e9}", false).unwrap(), vec![5, first as u32 + 0xC3, first as u32 + 0xA9]);
+        assert_eq!(tok.decode(&tok.encode_with(" ab \u{e9}a", false).unwrap()).unwrap(), " ab \u{e9}a");
+        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("tokenizer.json")).unwrap()).unwrap();
+        let added = j["added_tokens"].as_array().unwrap();
+        assert!(added.len() == 5 && added.iter().all(|t| t["special"] == true) && added[4]["content"] == "<|channel>", "{added:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // (an encoder's file asks for the end token too)
+        let (tok, dir) = tokenizer_of(&build(&["a b"], true));
+        assert_eq!(tok.encode("ab").unwrap(), vec![2, 7, 1]);
+        let _ = std::fs::remove_dir_all(&dir);
+        for bad in ["ab", "a ", ""] {
+            let e = crate::gguf_tok::files(&Gguf::parse(&build(&["a b", bad], false).bytes()).unwrap()).unwrap_err();
+            assert!(e.to_string().contains("tokenizer.ggml.merges[1]"), "{bad:?}: {e}");
+        }
     }
 
     /// A byte-level BPE vocabulary whose control tokens come first, as Dory's GGUF has it (its recorded header: `pixtral`, its first 1,000 tokens control ones,

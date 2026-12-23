@@ -1,0 +1,2 @@
+outcome: refused: config keys num_global_key_value_heads, global_head_dim
+why: the config EmbeddingGemma 2's GGUF row makes of the file's metadata: Gemma 4's two kinds of attention and its per-layer inputs, an encoder with a pooling and a projection of its own

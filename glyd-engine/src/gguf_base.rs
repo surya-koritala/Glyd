@@ -310,6 +310,7 @@ pub fn reads(get: &Get) -> Vec<&'static str> {
         | Get::Ints(k, _)
         | Get::S(k)
         | Get::OneBased(k)
+        | Get::Half(k)
         | Get::Flag(k)
         | Get::Period(k)
         | Get::Range(k)
@@ -328,7 +329,7 @@ pub fn reads(get: &Get) -> Vec<&'static str> {
         Get::HeadDim => vec!["attention.key_length"],
         Get::Vocab => vec!["#vocab"],
         Get::Tied => vec!["#tied"],
-        Get::Scaling | Get::ScalingMla => vec!["#scaling"],
+        Get::Scaling | Get::ScalingMla | Get::ScalingOf(_) => vec!["#scaling"],
         Get::Ngram { sizes, offsets, mults, table: _ } => vec![sizes, offsets, mults],
         Get::Lit(_) | Get::Each(_) | Get::Has(_) | Get::Lacks(_, _) | Get::KindsOf(_, _, _) | Get::Fill(_) | Get::Text(_, _, _) => Vec::new(),
     }
