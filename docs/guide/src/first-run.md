@@ -99,7 +99,7 @@ form mapped (such a file is refused as an architecture of no family).
 | MiMo | refused: `mimo2` |
 | MiniMax | read: `minimax-m3` |
 | ERNIE | read, as the converter's merged form (not the release's weights): `ernie5_5` |
-| Hunyuan | refused: `hy_v4`, `hyv4`, `hy_v4_flash` |
+| Hunyuan | read: `hy_v4`, `hyv4`; refused: `hy_v4_flash` |
 | Ling | read: `bailingmoe3` |
 | Flint | read: `flint` |
 | Cosmos | no GGUF form mapped |
