@@ -1,0 +1,5 @@
+document parsing.|page.png: prompt 698 tokens, reply 200: 199 the f32 reference's choice (its bf16's: 198); the five likeliest: the engine from f32 mean 0.1216, largest 2.5444; the reference's bf16 from f32 mean 0.1346, largest 5.0109
+   token 12: engine [[22463, -1.44883], [25122, -1.44883]], f32 [(25122, -1.51488), (22463, -1.55346)], bf16 [(24052, -1.51634), (22463, -1.51634)]
+Multi page parsing.|page.png: prompt 699 tokens, reply 78: 77 the f32 reference's choice (its bf16's: 78); the five likeliest: the engine from f32 mean 0.1010, largest 0.6992; the reference's bf16 from f32 mean 0.1166, largest 1.0174
+   token 62: engine [[17928, -1.00805], [18307, -1.00805]], f32 [(18307, -0.95605), (17928, -1.08764)], bf16 [(18307, -0.92176), (17928, -1.17176)]
+document parsing.|shapes.png: prompt 278 tokens, reply 16: 16 the f32 reference's choice (its bf16's: 16); the five likeliest: the engine from f32 mean 0.1035, largest 1.3896; the reference's bf16 from f32 mean 0.0489, largest 0.2511

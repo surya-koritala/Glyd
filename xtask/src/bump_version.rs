@@ -14,7 +14,7 @@
 //! pre-releases (X.Y.Zrc3, X.Y.Za1, X.Y.Zb2) exist here.
 //!
 //! What carries it: the four Cargo.toml (and glyd-store's dependency on glyd, and glyd's on glyd-engine), the four glyd entries in Cargo.lock, and
-//! scripts/install.sh and scripts/install.ps1 (the release they install), in every version. In a release (X.Y.Z) also ROADMAP.md and docs/index.html, where they name the current release, and CHANGELOG.md's heading
+//! scripts/install.sh and scripts/install.ps1 (the release they install), and deploy/helm/glyd/Chart.yaml's appVersion (the release it runs), in every version. In a release (X.Y.Z) also ROADMAP.md and docs/index.html, where they name the current release, and CHANGELOG.md's heading
 //! (`## Unreleased` or `## vX.Y.Z (Unreleased)` becomes `## vX.Y.Z` with the date; where the changelog has neither, the heading is put before the
 //! last release's), with the entries waiting in changelog.d/ (one file per pull request) put under
 //! it, newest first, and their files removed. Formula/glyd.rb is not here: it needs the release's files to exist.
@@ -28,6 +28,7 @@ use std::process::Command;
 
 const DASH: &str = "—";
 const CHANGELOG: &str = "CHANGELOG.md";
+const CHART: &str = "deploy/helm/glyd/Chart.yaml";
 const FRAGMENTS: &str = "changelog.d"; // one file per pull request (FRAGMENTS/README.md says how); a release puts them in CHANGELOG.md
 
 /// X.Y.Z (as written, without leading zeros) and a pre-release's letter (a, b, rc) and number.
@@ -92,6 +93,8 @@ const CODE: &[Code] = &[
         "' }",
         1,
     ),
+    // the release whose image the Helm chart runs (the engine's test `the_chart_runs_the_release_it_is_in` holds it to Cargo's version)
+    code(CHART, false, r#"^appVersion: "(?P<v>[^"]+)""#, &["appVersion: \""], '"', "\"", 1),
 ];
 
 /// Where a release is named in prose.
@@ -317,6 +320,12 @@ fn read(root: &Path, path: &str) -> Res<String> {
     py::read(&root.join(path))
 }
 
+/// CODE's rows for the tree at root: a commit from before the Helm chart (`--root`, scripts/release_ready.sh) has none to set.
+fn codes(root: &Path) -> impl Iterator<Item = &'static Code> {
+    let chart = root.join(CHART).exists();
+    CODE.iter().filter(move |c| c.path != CHART || chart)
+}
+
 fn current(root: &Path) -> Res<Version> {
     let c = &CODE[0];
     let text = read(root, c.path)?;
@@ -333,7 +342,7 @@ fn out_of_date(path: &str, k: usize, pat: &str, n: usize) -> String {
 /// What is wrong with the versions under root: every file must say `want`, in its own spelling.
 pub fn problems(root: &Path, want: &Version) -> Res<Vec<String>> {
     let mut bad = Vec::new();
-    for c in CODE {
+    for c in codes(root) {
         let text = read(root, c.path)?;
         let vs: Vec<&str> = c.find(&text).into_iter().map(|(a, b)| &text[a..b]).collect();
         if vs.len() != c.n {
@@ -412,7 +421,7 @@ fn gather(root: &Path, text: String, files: &[String]) -> Res<String> {
 /// Set every file to version (a release: dated `date`); the files changed.
 pub fn bump(root: &Path, want: &Version, date: Date) -> Res<Vec<String>> {
     let mut files: Vec<(&str, String)> = Vec::new();
-    for c in CODE {
+    for c in codes(root) {
         let at = match files.iter().position(|(p, _)| *p == c.path) {
             Some(at) => at,
             None => {
