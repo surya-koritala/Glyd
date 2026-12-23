@@ -9,7 +9,7 @@ Milestones in execution order. A milestone is not a version: releases are number
 | v0.35.0 | [M2 One runtime](https://github.com/surya-koritala/Glyd/milestone/3) | [#121](https://github.com/surya-koritala/Glyd/issues/121) | 16 (0) | Config-driven runtime, 64-user batching, paged and 12-bit KV, the CUDA device seam |
 | v0.36.0 to v0.41.0 | [M3 Core models, formats and desktop](https://github.com/surya-koritala/Glyd/milestone/4) | [#122](https://github.com/surya-koritala/Glyd/issues/122) | 107 (0) | **Consumer launch:** the families of the last six months, GGUF, FP8/FP4 releases as stored, long context, Ibis in `glyd run`, installers, coding-agent kit |
 | v0.37.0 to v0.42.0 | [M4 Many GPUs, many machines](https://github.com/surya-koritala/Glyd/milestone/6) | [#124](https://github.com/surya-koritala/Glyd/issues/124) | 28 (0) | **Datacenter proof (NVIDIA):** NCCL/TP/EP/PP, SLO-aware Planner v2, `glyd cluster`, 8× H100 server, compressed streaming load, sleep-to-RAM |
-| v0.38.0 to v0.42.0; the last image towers and GGUF families in the next release | [M5a Apple Silicon, CPU and desktop extras](https://github.com/surya-koritala/Glyd/milestone/5) | [#123](https://github.com/surya-koritala/Glyd/issues/123) | 23 (0) | macOS/Metal kernels, whole-model CPU, Vision, Embeddings, Batched LoRA, general Spec Decode |
+| v0.38.0 to v0.43.0 | [M5a Apple Silicon, CPU and desktop extras](https://github.com/surya-koritala/Glyd/milestone/5) | [#123](https://github.com/surya-koritala/Glyd/issues/123) | 23 (0) | macOS/Metal kernels, whole-model CPU, Vision, Embeddings, Batched LoRA, general Spec Decode |
 | in progress (Turing and the packages of kernels released; AMD built from source, run in an emulator only) | [M5b AMD ROCm and older NVIDIA](https://github.com/surya-koritala/Glyd/milestone/9) | [#445](https://github.com/surya-koritala/Glyd/issues/445) | 8 (5) | HIP device layer (`R1b`), warp/fragment portability (`V0`), RDNA 3/4, Strix Halo, MI300X, AMD libs (`V8b`), Turing (`V5`), dynamic backend bundles |
 | in progress (Helm chart, TLS, watchdog, batch runner, SBOMs released) | [M6 Stable and operable](https://github.com/surya-koritala/Glyd/milestone/7) | [#125](https://github.com/surya-koritala/Glyd/issues/125) | 36 (3) | Stable CLI/API/packs, Helm/LWS, `llm-d`/GAIE/Dynamo/SMG, deterministic mode, SBOM, published vLLM/SGLang comparison |
 | after 1.0 | [Later: datacenter scale](https://github.com/surya-koritala/Glyd/milestone/8) | [#210](https://github.com/surya-koritala/Glyd/issues/210) | 21 (21) | P/D disaggregation, NIXL RDMA, wide EP/NVL72, custom compressed `tcgen05`, RL weight updates, Vulkan, MCP |
@@ -34,11 +34,11 @@ Glyd's goal is one unified, zero-Python Rust inference engine from an 8 GB lapto
 - **Real hardware gates only.** Never check off a `needs-gpu` acceptance criterion from a compile-only or mocked test; commit measured results under `benchmarks/`. GPU checks run on one 16 GB card; a model that does not fit it is held to code parity with the reference engines, and its hardware boxes stay open.
 - **Keep docs and GitHub in sync.** When closing an issue, update the epic checklist and this file in the same PR.
 
-## Where it stands (v0.42.0, 2026-12-22)
+## Where it stands (v0.43.0, 2026-12-23)
 
 Released and not there yet are listed apart. What has only run on one GPU, or never on real hardware, says so.
 
-**Released: v0.42.0** (2026-12-22; v0.41.0 on 2026-12-21, v0.40.0 and v0.39.0 on 2026-12-10, v0.38.0 to v0.38.2 on 2026-12-08 and 12-09, v0.37.0 on 2026-12-07)
+**Released: v0.43.0** (2026-12-23; v0.42.0 on 2026-12-22, v0.41.0 on 2026-12-21, v0.40.0 and v0.39.0 on 2026-12-10, v0.38.0 to v0.38.2 on 2026-12-08 and 12-09, v0.37.0 on 2026-12-07)
 - One program and no Python on any path. Installers for Linux (x86_64, aarch64) and Windows x86_64 (preview), PyPI, Homebrew, Docker images;
   `glyd update` and uninstall. The installers put a small program in place and fetch the one package of GPU kernels this computer's GPU takes. An icon
   in the menu bar or the system tray (`glyd tray`). On a Mac with Apple silicon dense models run on the Apple GPU; other models there, and a Linux machine with no
@@ -55,7 +55,8 @@ Released and not there yet are listed apart. What has only run on one GPU, or ne
   machine. A model cut into stages, a model's layers put across the GPUs, and one replica on each GPU have run on four A10Gs (24 GB each,
   no peer access); nothing larger has. `glyd fit` ends with the commands that run its plan.
 - Serving: OpenAI (Chat Completions, Responses, embeddings, reranking), Anthropic Messages and Ollama APIs; JSON schema and forced tool calls held on the GPU,
-  with the tool-call rows derived from each family's chat template; images for the families with a vision tower; audio for Muse Spark; LoRA adapters chosen by `model`, loaded and unloaded
+  with the tool-call rows derived from each family's chat template; images for the recent families with a vision tower (the largest checked by their towers alone, not whole); embedding and reranking models, encoders
+  too, and embeddings of images; audio for Muse Spark; LoRA adapters chosen by `model`, loaded and unloaded
   while the server runs; speculative decoding by prompt lookup or with a draft model of any family;
   queue bounds, priorities and fair shares between API keys; a background service with pull, load, unload and delete over HTTP; a host-RAM tier for
   KV pages; `--exact-replies`; replicas of a model behind one address, a stream going on from another replica; models that sleep in the

@@ -1,3 +1,0 @@
-- GGUF files of Apertus 1.5 run (`apertus`).
-- GGUF files whose rope is scaled as Llama 3's is run: the scaling is read back from the table of frequencies the file holds. They were refused before.
-- A GGUF that names a token ending a message with a tool call (`eom_token_id`) stops there too, as its release does.

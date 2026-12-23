@@ -1,1 +1,0 @@
-- Step 5 reads images: a picture is read as a 728-pixel overview and, where it is large or long enough, crops of 504 pixels in rows, each with its marks in the prompt, as the family's processor does. A picture that would be read as more than 96 crops (a strip a few pixels high) is refused in words.

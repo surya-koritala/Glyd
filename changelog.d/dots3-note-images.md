@@ -1,1 +1,0 @@
-- dots3.note reads images: the family's vision encoder, whose last layers route each patch to two of their experts, with its processor and its marks in the prompt. Audio and video are not read.
