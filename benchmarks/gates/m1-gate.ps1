@@ -4,11 +4,13 @@ The M1 gate on a clean Windows machine with only the NVIDIA driver: the PowerShe
   powershell -File benchmarks\gates\m1-gate.ps1 -PlanOnly -Machine rtx4080s [-Glyd glyd.exe]
 -InstallCmd: the command that installs glyd; by default scripts\install.ps1 of this checkout (the release's Windows installer, which installs the Windows zip), where it exists; else install by hand and omit it.
 -Ext: NAME.result files ("PASS|FAIL|SKIP<TAB>NAME<TAB>detail"): driver-r535, driver-r550, driver-r570, p2a-no-oom, r5a-schema-real-weights, r8-reference-gpu-results, p17-open-webui, p17-continue, p17-openai-sdk.
-Exit status 0 only where nothing FAILs and no row is blocked on packs. Not yet run on Windows (the machine is the AWS one of the gate plan): the first run may need fixes.
+Exit status 0 only where nothing FAILs and no row is blocked on packs. Its runs on Windows are in m1-2026-11-21 and windows-2026-12-23 beside it.
 #>
 param([string]$Tier = "", [string]$Models = "$PSScriptRoot\m1-models.txt", [string]$Glyd = "glyd", [string]$InstallCmd = "", [string]$Out = "", [string]$Ext = "",
       [int]$Limit = 120, [switch]$PlanOnly, [string]$Machine = "")
 $ErrorActionPreference = "Continue"
+# (glyd writes UTF-8: read in the console's own code page, a "·" came out as two characters in the results)
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 if (-not $Out) { $Out = Join-Path ([IO.Path]::GetTempPath()) ("m1-gate-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)) }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Results = Join-Path $Out "results.tsv"; Set-Content -Path $Results -Value "" -Encoding UTF8
@@ -23,7 +25,8 @@ function Step($status, $name, $detail) {
 function Lines { (@($input) | ForEach-Object { "$_" }) -join "`n" }
 function Rows { Get-Content $Models | Where-Object { $_.Trim() -ne "" -and -not $_.TrimStart().StartsWith("#") } | ForEach-Object { , ($_ -split "\|" | ForEach-Object { $_.Trim() }) } }
 function Plan-Of($model) {
-    $fa = @("fit", $model); if ($Machine) { $fa += @("--machine", $Machine) }
+    # (for the server of one user that the gate then starts: a run of one chat is planned by itself)
+    $fa = @("fit", $model, "--users", "1"); if ($Machine) { $fa += @("--machine", $Machine) }
     $text = (& $Glyd @fa 2>&1 | Lines)
     $plan = ($text -split "`r?`n" | Where-Object { $_ -like "Plan: *" } | Select-Object -First 1)
     if ($plan -and $plan -notlike "*none fits*") { return @("run", $plan, $text) }
@@ -111,7 +114,9 @@ foreach ($r in Rows) {
         $gib = $wb / 1GB
         if ($wb -and $planGib -gt 0 -and [math]::Abs($gib - $planGib) / $planGib -le 0.10) { Step "PASS" "plan-is-load:$m" ("level $lvl, weights {0:N2} GiB against the plan's $planGib GiB" -f $gib) } else { Step "FAIL" "plan-is-load:$m" "weights $wb bytes against the plan's $planGib GiB" }
     } else { Step "FAIL" "plan-is-load:$m" "level loaded '$lvl', planned '$planLvl'" }
+    # (thinking off: a model that thinks by default spends the 200 tokens on it, and there is no JSON to check)
     $req = @{ messages = @(@{ role = "user"; content = "Give a city, its population and whether it is coastal." }); max_tokens = 200; temperature = 0
+              chat_template_kwargs = @{ enable_thinking = $false }
               response_format = @{ type = "json_schema"; json_schema = @{ name = "city"; strict = $true; schema = ($schema | ConvertFrom-Json) } } } | ConvertTo-Json -Depth 10
     $txt = try { (Invoke-RestMethod "$base/v1/chat/completions" -Method Post -ContentType "application/json" -Body $req -TimeoutSec 120).choices[0].message.content } catch { "" }
     $ok = $false; try { $j = $txt | ConvertFrom-Json; $ok = ((($j.PSObject.Properties.Name | Sort-Object) -join ",") -eq "city,coastal,population") -and ($j.city -is [string]) -and (($j.population -is [int64]) -or ($j.population -is [int])) -and ($j.coastal -is [bool]) } catch {}

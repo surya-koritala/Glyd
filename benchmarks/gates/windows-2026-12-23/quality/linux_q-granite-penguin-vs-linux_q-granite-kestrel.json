@@ -1,0 +1,69 @@
+{
+  "schema": "glyd-quality-card/1",
+  "model": "ibm-granite/granite-4.2-3b:kestrel",
+  "level": "kestrel",
+  "bits": 6.53,
+  "engine": "glyd",
+  "reference": {
+    "model": "ibm-granite/granite-4.2-3b:penguin",
+    "level": "penguin",
+    "label": ""
+  },
+  "measured": {
+    "gpu": "NVIDIA GeForce RTX 4080 SUPER",
+    "recorded_unix": 1798051956,
+    "glyd_engine": "0.43.0",
+    "git": null
+  },
+  "kl": {
+    "mean": 0.017878,
+    "max": 0.44699,
+    "top1": 0.9375,
+    "prefixes": 192,
+    "by_text": {
+      "prose": {
+        "mean": 0.015112,
+        "max": 0.058442,
+        "top1": 0.8958333333333334,
+        "prefixes": 48
+      },
+      "code": {
+        "mean": 0.004226,
+        "max": 0.037488,
+        "top1": 1.0,
+        "prefixes": 48
+      },
+      "howto": {
+        "mean": 0.016755,
+        "max": 0.090485,
+        "top1": 0.8958333333333334,
+        "prefixes": 48
+      },
+      "dialogue": {
+        "mean": 0.035419,
+        "max": 0.44699,
+        "top1": 0.9583333333333334,
+        "prefixes": 48
+      }
+    }
+  },
+  "tasks": {
+    "reasoning": {
+      "n": 2,
+      "reference": 1.0,
+      "candidate": 1.0,
+      "drop": 0.0,
+      "same_answer": 2
+    }
+  },
+  "bar": {
+    "level": "kestrel",
+    "kl_mean": 0.02,
+    "top1": 0.94,
+    "task_drop": 0.05
+  },
+  "verdict": "refuse",
+  "reasons": [
+    "the best token is the lossless level's at 93.8% of the prefixes, under the bar's 94%"
+  ]
+}

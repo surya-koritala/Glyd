@@ -143,6 +143,8 @@ pub struct Facts {
     pub amd_kernels: bool,
     /// A GPU of the machine runs under Windows' WDDM (dev.rs `Dev::wddm`).
     pub wddm: bool,
+    /// What all programs hold of the GPU a run takes, where it is under WDDM (dev.rs `Dev::held`).
+    pub held: Option<u64>,
     /// The system's limit of memory locked in RAM (`--load-mode lock`).
     pub memlock: crate::os::LockLimit,
     /// The machine's links (`topology::probe`: Linux's sysfs; empty elsewhere).
@@ -237,6 +239,7 @@ impl Facts {
             Err(e) => Err(e.msg),
         };
         let wddm = gpus.as_ref().is_ok_and(|all| all.iter().any(|g| Dev::wddm(g.ordinal)));
+        let held = gpus.as_ref().ok().and_then(|all| all.iter().max_by_key(|g| g.free)).filter(|_| wddm).and_then(|g| Dev::held(g.ordinal));
         // (how its GPUs meet, by the driver, with the rates a plan measured before; the doctor measures none)
         let mut topology = crate::topology::probe();
         if let Ok(all) = &gpus {
@@ -279,6 +282,7 @@ impl Facts {
             hip: crate::vendor::amd(),
             amd_kernels: crate::backend::makes(plan::Vendor::Amd),
             wddm,
+            held,
             memlock: crate::os::lock_limit(),
             topology,
             apple: crate::runtime::metal::probe(),
@@ -516,7 +520,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
                 });
             }
             if f.wddm {
-                let (found, fix) = machine::wddm_note(&g.name, g.free, g.total);
+                let (found, fix) = machine::wddm_note(&g.name, g.free, g.total, f.held);
                 v.push(check("wddm", "WDDM", Status::Note, found, Some(&fix)));
             }
             if all.len() > 1 {
@@ -1173,6 +1177,7 @@ mod tests {
             hip: false,
             amd_kernels: false,
             wddm: false,
+            held: None,
             memlock: crate::os::LockLimit { bytes: None, what: "none: RLIMIT_MEMLOCK is unlimited".into() },
             topology: Default::default(),
             apple: None,
@@ -1277,6 +1282,13 @@ mod tests {
                 && w[0].fix.as_deref().is_some_and(|x| x.contains("Sysmem Fallback Policy")),
             "{cs:#?}"
         );
+        // (what other programs hold of it, which the free memory the driver gives there does not leave out: said from 1 GiB)
+        assert!(!w[0].found.contains("programs on it hold"), "{cs:#?}");
+        for (held, said) in [(36u64 << 20, false), (17_107 << 20, true)] {
+            f.held = Some(held);
+            let found = get(&checks(&f), "wddm")[0].found.clone();
+            assert_eq!(found.contains("The programs on it hold 17.9 GB now"), said, "{found}");
+        }
         assert!(get(&checks(&healthy()), "wddm").is_empty());
         let mut f = healthy();
         f.library = Err("/tmp/x.so: cannot open shared object file (GLYD_GPU_LIB names it)".into());

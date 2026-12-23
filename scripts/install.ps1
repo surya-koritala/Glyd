@@ -32,6 +32,20 @@ function Uninstall-Glyd {
     $ours = 'glyd.exe', 'glyd-engine.exe', 'glyd-tray.exe', 'LICENSE-engine', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll'
     $gone = @()
     $stuck = @()
+    # (the background service first, where it is this folder's program that the task or the logon's Run key starts: left, it held glyd.exe, and the logon went on
+    # starting a program that was gone. Another install's service is not touched)
+    $exe = Join-Path $Home_ 'glyd.exe'
+    $runs = @((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).GlydService,
+        (Get-ScheduledTask -TaskName 'GlydService' -ErrorAction SilentlyContinue).Actions.Execute) | Where-Object { $_ }
+    if ((Test-Path -LiteralPath $exe) -and ($runs | Where-Object { ([string]$_).TrimStart('"').StartsWith($exe, [StringComparison]::OrdinalIgnoreCase) })) {
+        & $exe service uninstall | Out-Host
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'glyd service uninstall did not finish (above): the rest is removed.' }
+        # (the service's program takes a moment to end after that, and a file that runs cannot be removed)
+        foreach ($i in 1..30) {
+            if (-not (Get-Process glyd -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })) { break }
+            Start-Sleep -Milliseconds 500
+        }
+    }
     foreach ($f in $ours) {
         # (and the file a running program was moved aside to: `.old`)
         foreach ($p in (Join-Path $Home_ $f), (Join-Path $Home_ "$f.old")) {
@@ -61,7 +75,7 @@ function Uninstall-Glyd {
         $gone += $Home_
     }
     if ($gone.Count) { Say ('Removed: ' + ($gone -join ', ')) } else { Say "Nothing of this installer's is in ${Home_}: nothing to remove." }
-    foreach ($p in $stuck) { Write-Warning "$p is in use (a glyd that is still running? glyd stop, then run this again) and was not removed." }
+    foreach ($p in $stuck) { Write-Warning "$p is in use (a glyd that is still running? Ctrl-C ends a server or a chat; then run this again) and was not removed." }
     $cache = if ($env:GLYD_CACHE) { $env:GLYD_CACHE } elseif ($env:XDG_CACHE_HOME) { Join-Path $env:XDG_CACHE_HOME 'glyd' } else { Join-Path $env:USERPROFILE '.cache\glyd' }
     $hub = if ($env:HF_HUB_CACHE) { $env:HF_HUB_CACHE } elseif ($env:HF_HOME) { Join-Path $env:HF_HOME 'hub' } else { Join-Path $env:USERPROFILE '.cache\huggingface\hub' }
     $configBase = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { $env:APPDATA }

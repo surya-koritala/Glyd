@@ -70,6 +70,8 @@ pub type Dev<'a> = Option<&'a dyn Fn(&str, &Args) -> Result<()>>;
 pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
     // (this program can be started again to ask a package of kernels in a process of its own; a library's host program cannot: src/backend.rs)
     crate::backend::HOSTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    crate::os::win::read_escape_codes();
     keep_buffers();
     if let Err(e) = run(prog, Args::from(args), dev) {
         // (a refusal that names the program and the command already, as a flag's, is said as it is: `glyd run: --x is not a flag of this command`)

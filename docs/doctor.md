@@ -94,6 +94,9 @@ A failure when none runs. Fix: `glyd backend fetch`; `glyd backend list` says wh
 
 Printed only on Windows, where the GPU runs under the Windows display driver model. It says what that changes: Windows can
 move GPU memory to the computer's memory without an error, which makes a model slow instead of failing. A note, not counted.
+The free memory the driver gives there is what Windows would let this program have, and does not leave out what other programs hold. Where they
+hold 1 GiB or more, the line says how much. A model planned over it starts, and Windows moves an idle program's memory out of the way: on an A10G, one reply
+ran at the same speed beside an idle server that held 17 GB as with the card to itself, and at under a third of it while that server worked too.
 The `fix:` line names the driver setting that stops it.
 
 ## several GPUs (`gpus`)

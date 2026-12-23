@@ -1,0 +1,77 @@
+{
+  "schema": "glyd-quality-card/1",
+  "model": "LiquidAI/LFM3-1.7B:kestrel",
+  "level": "kestrel",
+  "bits": 6.53,
+  "engine": "glyd",
+  "reference": {
+    "model": "LiquidAI/LFM3-1.7B:penguin",
+    "level": "penguin",
+    "label": ""
+  },
+  "measured": {
+    "gpu": "NVIDIA A10G",
+    "recorded_unix": 1798052440,
+    "glyd_engine": "0.43.0",
+    "git": null
+  },
+  "kl": {
+    "mean": 0.036007,
+    "max": 0.516837,
+    "top1": 0.901042,
+    "prefixes": 192,
+    "by_text": {
+      "prose": {
+        "mean": 0.012776,
+        "max": 0.053916,
+        "top1": 0.8958333333333334,
+        "prefixes": 48
+      },
+      "code": {
+        "mean": 0.01575,
+        "max": 0.092923,
+        "top1": 0.9791666666666666,
+        "prefixes": 48
+      },
+      "howto": {
+        "mean": 0.044193,
+        "max": 0.516837,
+        "top1": 0.875,
+        "prefixes": 48
+      },
+      "dialogue": {
+        "mean": 0.07131,
+        "max": 0.234885,
+        "top1": 0.8541666666666666,
+        "prefixes": 48
+      }
+    }
+  },
+  "tasks": {
+    "reasoning": {
+      "n": 40,
+      "reference": 0.975,
+      "candidate": 0.925,
+      "drop": 0.05,
+      "same_answer": 37
+    },
+    "code": {
+      "n": 40,
+      "reference": 0.875,
+      "candidate": 0.85,
+      "drop": 0.025,
+      "same_answer": 34
+    }
+  },
+  "bar": {
+    "level": "kestrel",
+    "kl_mean": 0.02,
+    "top1": 0.94,
+    "task_drop": 0.05
+  },
+  "verdict": "refuse",
+  "reasons": [
+    "KL 0.0360 is past the bar's 0.02",
+    "the best token is the lossless level's at 90.1% of the prefixes, under the bar's 94%"
+  ]
+}

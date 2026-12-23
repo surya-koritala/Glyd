@@ -8,7 +8,7 @@
 | Linux x86_64, NVIDIA older than Turing (Volta, Pascal and before) | Refused: "older than the engine runs on". |
 | Linux aarch64 (Grace, Jetson, DGX Spark) | The engine, planned as on x86_64 and built and unit-tested for aarch64 (CI, no GPU); it has not run a model on one yet. |
 | macOS, Apple silicon | The engine: `run`, `serve`, `fit`, `doctor`. Dense models and plain mixtures of experts run on the Mac's GPU (Metal), at penguin, kestrel, linnet and wren; the other kinds of model on the CPU backend, correct and slow (below). |
-| Windows x86_64, NVIDIA Turing or newer, driver 535 or newer | From v0.34.0 a zip with `glyd.exe` (the engine linked in; its kernels are in the program, so no GPU library), and `install.ps1` (below). The release workflow builds it and installs it on a runner with no GPU; a first chat on a Windows GPU is still to be shown ([#159](https://github.com/surya-koritala/Glyd/issues/159)). [Ibis](ibis.md) has PowerShell scripts for its own model. |
+| Windows x86_64, NVIDIA Turing or newer, driver 535 or newer | The engine: `run`, `serve`, `fit`, `doctor`, from a zip with `glyd.exe` (the engine linked in) and `install.ps1` (below), which fetches the kernels of the machine's GPU (about 6 MB). Run from install to uninstall on an A10G under Windows Server 2022: [the record](https://github.com/surya-koritala/Glyd/blob/main/benchmarks/gates/windows-2026-12-23/README.md) has what passed and what failed. Under Windows' WDDM driver the plans keep 1 GiB more of the GPU free than on Linux. [Ibis](ibis.md) has PowerShell scripts for its own model. |
 | AMD (RDNA 3 and 4) | A development build: `GLYD_HIP=1 cargo build --release -p glyd --features engine`. Not in releases. |
 | No GPU (Linux x86_64 or aarch64) | The engine on the CPU backend, as on a Mac (below): the engine's bundle, `--engine=cpu` with the release script. |
 
@@ -99,6 +99,7 @@ The script downloads the release's `glyd-core-vX.Y.Z-windows-x86_64.zip`, checks
 fetches [the package of kernels](backends.md) this computer's GPU takes, adds that folder to your user PATH, and runs `glyd doctor`. Of a release up to 0.41.0 it
 takes `glyd-engine-vX.Y.Z-windows-x86_64.zip`, which has every kernel in the program. No administrator rights. `$env:GLYD_RELEASE_URL` (a mirror or a folder), `$env:GLYD_VERSION`, `$env:GLYD_HOME` and `$env:GLYD_NO_PATH = '1'`
 change where it reads from and writes to.
+Type it in a PowerShell window, or keep it in a `.ps1` file: Windows Defender has stopped `powershell -Command "irm ... | iex"` started by another program, for its command line.
 
 winget: a manifest of each release's zip is in the repository (`winget/manifests/g/Glyd/Glyd/`). Once the package is in winget's own
 repository, `winget install Glyd.Glyd` installs the same zip; until then, the script above.
@@ -157,7 +158,7 @@ user PATH):
 & ([scriptblock]::Create((irm https://getglyd.com/install.ps1))) -Uninstall
 ```
 
-Takes out `glyd.exe`, `glyd-engine.exe`, the engine's licence and its GPU libraries from the install folder (`%LOCALAPPDATA%\Glyd`, or `$env:GLYD_HOME`),
+Takes out the background service (up to v0.43.0 it did not: run `glyd service uninstall` first), then `glyd.exe`, `glyd-engine.exe`, the engine's licence and its GPU libraries from the install folder (`%LOCALAPPDATA%\Glyd`, or `$env:GLYD_HOME`),
 the folder's entry on your user PATH, and the folder itself where nothing else is left in it: it removes those files by name, never the folder as a whole.
 The models and the cache (`%USERPROFILE%\.cache\huggingface\hub`, `%USERPROFILE%\.cache\glyd`) and the config file (`%APPDATA%\glyd`) stay, and it says where they
 are. `$env:GLYD_UNINSTALL = '1'` before `irm https://getglyd.com/install.ps1 | iex` does the same. A `glyd.exe` that is still running is not removed: the script

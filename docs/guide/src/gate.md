@@ -44,4 +44,5 @@ These come in as result files (`--ext DIR`, one `NAME.result` each). A required 
 | `r8-reference-gpu-results` | The reference results of `glyd bench` on the reference GPU. | [benchmarks/](https://github.com/surya-koritala/Glyd/tree/main/benchmarks) |
 | `p17-open-webui`, `p17-continue`, `p17-openai-sdk` | Open WebUI, Continue and an OpenAI SDK client connect with default settings. | [Connecting tools](tools.md) |
 
-The Windows twin is `m1-gate.ps1`. It has not been run on a Windows machine yet.
+The Windows twin is `m1-gate.ps1`. Its runs on a Windows machine with an NVIDIA A10G are recorded in
+[benchmarks/gates](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gates).

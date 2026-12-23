@@ -4735,6 +4735,8 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
 /// machine chooses.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Launch {
+    /// The plan's own command where it is a run's and a server's plan is another one (`Launch::of_both`): `serve` and `helm` are then the server's.
+    pub run: Option<String>,
     pub serve: Option<String>,
     pub cluster: Option<String>,
     pub helm: Option<String>,
@@ -4779,7 +4781,7 @@ impl Launch {
             let stages = lp.spread.as_ref().map_or(1, |sp| sp.devices.len());
             let cluster =
                 (stages > 1).then(|| format!("glyd cluster up --model {quoted} --machines {stages} --context {} --sessions {}", lp.context, lp.users));
-            return Some(Launch { serve: None, cluster, helm: None });
+            return Some(Launch { run: None, serve: None, cluster, helm: None });
         }
         let gpus = if m.devices.is_empty() { 0 } else { own.len() };
         let extra = if in_pod.len() < 2 || place.is_empty() {
@@ -4792,17 +4794,30 @@ impl Launch {
         let helm = (gpus > 0 && !place.contains("nccl")).then(|| {
             format!("helm install glyd deploy/helm/glyd --set model.name={quoted} --set model.context={} --set model.users={} --set gpu.count={gpus}{extra} --set apiKey.secretName=SECRET", lp.context, lp.users)
         });
-        Some(Launch { serve: Some(format!("glyd serve {base}{place}")), cluster: None, helm })
+        Some(Launch { run: None, serve: Some(format!("glyd serve {base}{place}")), cluster: None, helm })
+    }
+
+    /// The commands of a run's plan `c` (`fit` without `--users`), where a server of one user is planned as `server`: a server keeps more beside each user's
+    /// sequence than a run does (`sizing::pools_of`), so that the level and context a run just holds went to a server that put layers in the computer's
+    /// memory (Qwen3.8-27B on a 24 GB card: linnet at 10,329 tokens for a run, wren for a server). `c`'s own command is then `glyd run`, and the server's are its own plan's.
+    pub fn of_both(given: &str, c: &Candidate, server: &Candidate, m: &Machine) -> Option<Launch> {
+        let (own, its) = (Launch::of(given, c, m)?, Launch::of(given, server, m)?);
+        if own.serve == its.serve {
+            return Some(own);
+        }
+        let run = own.serve.as_ref().map(|s| s.replacen("glyd serve ", "glyd run ", 1).replacen(" --users 1", "", 1));
+        Some(Launch { run, ..its })
     }
 
     pub fn json(&self) -> serde_json::Value {
-        serde_json::json!({"serve": self.serve, "cluster": self.cluster, "helm": self.helm})
+        serde_json::json!({"run": self.run, "serve": self.serve, "cluster": self.cluster, "helm": self.helm})
     }
 
     /// The lines `fit` prints: none where there is nothing to run.
     pub fn text(&self) -> String {
         let lines: Vec<String> = [
-            ("on this computer", &self.serve),
+            ("on this computer", &self.run),
+            (if self.run.is_some() { "as a server, which keeps more for each user (glyd fit --users N plans one)" } else { "on this computer" }, &self.serve),
             ("on the first machine (the others: glyd cluster join)", &self.cluster),
             ("on Kubernetes, one pod (as a LeaderWorkerSet of such pods: add --set leaderWorkerSet.enabled=true)", &self.helm),
         ]
@@ -4861,7 +4876,14 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         v["placement_gpus"] = pl;
     }
     // (#194: the commands that run the chosen plan as it is planned: `glyd serve`, `glyd cluster up` where the machines are a cluster's, the chart's)
-    let launch = p.chosen.as_ref().and_then(|c| Launch::of(&given, c, &f.machine));
+    // (a model with recurrent states, planned for a run: a server's plan of it is looked at too)
+    let server = (f.shape.state > 0.0 && !sizing::served(a) && f.machine.name != CLUSTER_NAME)
+        .then(|| planned(&a.with(&["users"], "1".to_string())).ok().and_then(|q| q.plan.chosen))
+        .flatten();
+    let launch = p.chosen.as_ref().and_then(|c| match &server {
+        Some(q) => Launch::of_both(&given, c, q, &f.machine),
+        None => Launch::of(&given, c, &f.machine),
+    });
     if let Some(l) = &launch {
         v["launch"] = l.json();
     }
