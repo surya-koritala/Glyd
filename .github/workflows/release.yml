@@ -330,7 +330,7 @@ jobs:
           cargo xtask wheel-check wheels/*.whl --version "$VERSION" --install "$RUNNER_TEMP/env"
           g="$RUNNER_TEMP/env/bin/glyd"
           "$g" --version | head -3
-          "$g" --version | grep -qx "glyd $(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)" || { echo "glyd --version does not say Cargo.toml's version"; exit 1; }
+          grep -qx "glyd $(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)" <<< "$("$g" --version)" || { echo "glyd --version does not say Cargo.toml's version"; exit 1; }
           printf 'glyd wheel check %.0s' $(seq 1 500) > "$RUNNER_TEMP/a.txt"
           "$g" --max "$RUNNER_TEMP/a.txt" -o "$RUNNER_TEMP/a.glyd"
           "$g" -d "$RUNNER_TEMP/a.glyd" -o "$RUNNER_TEMP/b.txt"
@@ -1312,7 +1312,7 @@ jobs:
             fi
             g=$RUNNER_TEMP/venv/bin/glyd
             "$g" --version | head -3
-            "$g" --version | grep -qx "glyd $SEMVER" || { echo "::error::glyd --version (Python $("$py" -V)) does not say $SEMVER"; exit 1; }
+            grep -qx "glyd $SEMVER" <<< "$("$g" --version)" || { echo "::error::glyd --version (Python $("$py" -V)) does not say $SEMVER"; exit 1; }
             printf 'glyd install check %.0s' $(seq 1 500) > a.txt
             "$g" --max a.txt -o a.glyd && "$g" -d a.glyd -o b.txt && cmp a.txt b.txt
             # (the engine is not in the wheel: glyd run says how to get it)
@@ -1338,7 +1338,7 @@ jobs:
           grep -qE 'needs Linux with an NVIDIA GPU|the CPU backend' install.log || { echo "::error::install.sh did not say what glyd run needs"; exit 1; }
           export PATH="$HOME/.local/bin:$PATH"
           glyd --version | head -3
-          glyd --version | grep -qx "glyd $SEMVER" || { echo "::error::glyd --version does not say $SEMVER"; exit 1; }
+          grep -qx "glyd $SEMVER" <<< "$(glyd --version)" || { echo "::error::glyd --version does not say $SEMVER"; exit 1; }
           printf 'glyd install check %.0s' $(seq 1 500) > a.txt
           glyd --max a.txt -o a.glyd && glyd -d a.glyd -o b.txt && cmp a.txt b.txt
           # (a 27B model: with no engine here glyd run says how to get it; a Mac's glyd has the engine, whose CPU backend refuses a model larger than the machine's memory)
@@ -1387,6 +1387,9 @@ jobs:
         run: |
           apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates git > /dev/null
           nvidia-smi
+          # (the PC's runner keeps a container's home from one job to the next: with the last release's install and its package of kernels there, this is
+          # an install over an old one, and two packages are counted below, as v0.43.0's first run did)
+          rm -rf "$HOME/.cache/glyd" "$HOME/.local/share/glyd" "$HOME/.local/bin"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.sha }}
@@ -1410,7 +1413,7 @@ jobs:
           grep -q "Glyd's engine (Rust, no Python" install.log || { echo "::error::install.sh did not take the Rust-only path"; exit 1; }
           export PATH="$HOME/.local/bin:$PATH"
           [ ! -e "$HOME/.local/share/uv" ] && ! command -v uv > /dev/null || { echo "::error::the Rust-only install put uv or Python tools in"; exit 1; }
-          glyd --version | grep -qx "glyd $SEMVER" || { glyd --version; echo "::error::glyd --version does not say $SEMVER"; exit 1; }
+          grep -qx "glyd $SEMVER" <<< "$(glyd --version)" || { glyd --version; echo "::error::glyd --version does not say $SEMVER"; exit 1; }
           command -v glyd-engine > /dev/null || { echo "::error::no glyd-engine beside glyd"; exit 1; }
           # (the GPU install.sh found and chose the engine for is the one glyd doctor's GPU line names, at the same compute capability)
           said=$(grep -m1 '^==> GPU: ' install.log) || { echo "::error::install.sh did not say the GPU it found"; exit 1; }
