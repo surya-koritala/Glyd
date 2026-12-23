@@ -105,6 +105,18 @@ impl Dev {
         wddm_from(cfg!(windows), D::device(ordinal).and_then(|dev| D::attribute(dev, Attr::Tcc)).ok())
     }
 
+    /// The memory of GPU `ordinal` that all programs hold together, by NVIDIA's management library; None off Windows, where the driver's free memory leaves it out
+    /// already. Under WDDM that figure is what Windows would let this process have, whatever others hold: 21.1 GiB with 17 GB of a 24 GB card taken.
+    pub fn held(ordinal: i32) -> Option<u64> {
+        #[cfg(windows)]
+        return pci_address(ordinal).and_then(|bus| crate::os::win::card_memory(&bus)).map(|(_, used)| used);
+        #[cfg(not(windows))]
+        {
+            let _ = ordinal;
+            None
+        }
+    }
+
     /// The compute capability (major, minor) whose choices of layouts and kernels this GPU takes: its own on NVIDIA's.
     pub fn cc_pair(&self) -> (i32, i32) {
         (crate::vendor::here().like)(self.cc)

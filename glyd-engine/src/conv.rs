@@ -507,6 +507,15 @@ impl Talk<'_> {
         self.reply_to(&prompt, r, on_text)
     }
 
+    /// `reply`, as the terminal's chat is given it: where the prompt opened the thinking (`opens_thinking`) the opening mark comes first, since the model's own text
+    /// has the closing one alone, and a reader who is not told took the whole thinking, and its mark, for the answer.
+    pub fn reply_marked(&mut self, messages: &[Message], r: &Request, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Outcome> {
+        if self.opens_thinking(messages, r) {
+            on_text(OPEN);
+        }
+        self.reply(messages, r, on_text)
+    }
+
     /// The thinking of a reply to `messages` held to `budget` tokens (`reply_bounded`): the marks' tokens and whether the prompt ends inside the thinking, as
     /// the server follows them (`server::thinking_of`). None for a model with no chat template, no thinking, or marks that cannot be told by their tokens
     /// (`thinking_ids`): its thinking is not bounded.

@@ -1,0 +1,62 @@
+{
+  "schema": "glyd-quality-card/1",
+  "model": "LiquidAI/LFM3-1.7B:penguin",
+  "level": "kestrel",
+  "bits": 10.8,
+  "engine": "glyd",
+  "reference": {
+    "model": "LiquidAI/LFM3-1.7B:penguin",
+    "level": "penguin",
+    "label": ""
+  },
+  "measured": {
+    "gpu": "NVIDIA GeForce RTX 4080 SUPER",
+    "recorded_unix": 1798051960,
+    "glyd_engine": "0.43.0",
+    "git": null
+  },
+  "kl": {
+    "mean": 0.000177,
+    "max": 0.004093,
+    "top1": 1.0,
+    "prefixes": 192,
+    "by_text": {
+      "prose": {
+        "mean": 0.0,
+        "max": 0.0,
+        "top1": 1.0,
+        "prefixes": 48
+      },
+      "code": {
+        "mean": 0.000708,
+        "max": 0.004093,
+        "top1": 1.0,
+        "prefixes": 48
+      },
+      "howto": {
+        "mean": 0.0,
+        "max": 0.0,
+        "top1": 1.0,
+        "prefixes": 48
+      },
+      "dialogue": {
+        "mean": 0.0,
+        "max": 0.0,
+        "top1": 1.0,
+        "prefixes": 48
+      }
+    }
+  },
+  "tasks": {},
+  "bar": {
+    "level": "kestrel",
+    "kl_mean": 0.02,
+    "top1": 0.94,
+    "task_drop": 0.05
+  },
+  "verdict": "refuse",
+  "reasons": [
+    "reasoning: not measured on the candidate, or on other problems",
+    "code: not measured on the candidate, or on other problems"
+  ]
+}

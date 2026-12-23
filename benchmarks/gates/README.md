@@ -1,6 +1,6 @@
 # Milestone gates
 
-`m1-gate.sh` (and `m1-gate.ps1`, its PowerShell twin for Windows, not yet run on one) runs the M1 gate of [ROADMAP.md](../../ROADMAP.md) on one clean machine; `m1-models.txt` is the list of pinned models and what each machine tier is expected to do with it.
+`m1-gate.sh` (and `m1-gate.ps1`, its PowerShell twin for Windows, run on Windows Server 2022: [2026-11-21](m1-2026-11-21/README.md), [2026-12-23](windows-2026-12-23/README.md)) runs the M1 gate of [ROADMAP.md](../../ROADMAP.md) on one clean machine; `m1-models.txt` is the list of pinned models and what each machine tier is expected to do with it.
 
 ```bash
 benchmarks/gates/m1-gate.sh [--tier 8gb|16gb|24gb] [--models FILE] [--glyd PATH] [--install-cmd CMD | --skip-install] [--out DIR] [--ext DIR]
@@ -19,5 +19,5 @@ runs measured come in through `--ext DIR` as `NAME.result` files holding one lin
 
 ## The model list
 
-Only models released in the last six months are used (the owner's rule: `createdAt` on the Hub). Of the ten pinned, the engine's planner runs 3 on a 16 GB card, 4 on 24 GB and 1 on 8 GB (Nemotron-3.5-Lightning at wren, experts in RAM; release build); the others get its refusal
-on every tier, which the gate checks as a result of its own: why a model does not run is part of the product. The list is changed with the engine: a model that starts to run on a tier changes its column and the pull request says so.
+Only models released in the last six months are used (the owner's rule: `createdAt` on the Hub). Of the nine pinned, the planner of v0.43.0 runs 3 on an 8 GB card, 6 on 16 GB and 6 on 24 GB, some of them with experts or layers in the computer's memory; the others get its refusal,
+which the gate checks as a result of its own: why a model does not run is part of the product. The list is changed with the engine: a model that starts to run on a tier changes its column and the pull request says so.

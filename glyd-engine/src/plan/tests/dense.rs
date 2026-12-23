@@ -88,6 +88,32 @@ const GRANITE_42_30B: &str = r#"{"architectures": ["GraniteForCausalLM"], "atten
         "num_key_value_heads": 8, "pad_token_id": 100257, "residual_multiplier": 1.0, "rms_norm_eps": 1e-05, "rope_parameters": {"rope_theta": 50000000,
         "rope_type": "default"}, "rope_scaling": null, "rope_theta": 50000000, "tie_word_embeddings": false, "vocab_size": 100352, "torch_dtype": "bfloat16"}"#;
 
+/// The commands `fit` ends with load the plan they are given for. A server keeps more beside each user's sequence than a run (Qwen3.8-27B's recurrent
+/// states, twice, and the pool of their copies), so that on a 24 GB card with 20 GiB free linnet at the context a run just holds was printed as `glyd serve`'s,
+/// which then put layers in the computer's memory (the gate on Windows, an A10G). The run's own command is `glyd run`; the server's is a server's own plan.
+#[test]
+fn the_server_command_fit_prints_is_of_a_servers_plan() {
+    let q35 = json::parse(&fixture("qwen35_configs.json")).unwrap();
+    let dir = model_dir("fit-serves-its-plan", "Qwen3.8-27B", &json::to_compact(q35.get("Qwen/Qwen3.8-27B").unwrap()));
+    header_only_checkpoint(&dir, &qwen35_tensors("Qwen3.8-27B").unwrap());
+    let file = dir.join("a10g.json");
+    let gpu = r#"{"name": "NVIDIA A10G", "cc": [8, 6], "total_gib": 22.5, "free_gib": 20.0}"#;
+    std::fs::write(&file, format!(r#"{{"name": "a10g", "gpus": [{gpu}], "ram_free_gib": 24, "ram_total_gib": 32}}"#)).unwrap();
+    let (model, machine) = (dir.to_str().unwrap(), file.to_str().unwrap());
+    let fit = |more: &[&str]| fit_report(&args(&[&["fit", model, "--machine", machine], more].concat())).unwrap_or_else(|r| panic!("{}", r.what));
+    let command = |r: &FitReport, what: &str| r.json["launch"][what].as_str().map(str::to_string);
+    let (run, server) = (fit(&[]), fit(&["--users", "1"]));
+    assert_eq!((run.json["level"].as_str(), server.json["level"].as_str()), (Some("linnet"), Some("wren")), "{}", run.text);
+    let ctx = run.json["context"].as_u64().unwrap();
+    assert_eq!(command(&run, "run"), Some(format!("glyd run {model}:linnet --context {ctx}")));
+    assert_eq!((command(&run, "serve"), command(&run, "helm")), (command(&server, "serve"), command(&server, "helm")));
+    assert!(command(&run, "serve").unwrap().contains(":wren --context "), "{}", run.text);
+    assert!(run.text.contains("  on this computer: glyd run ") && run.text.contains("  as a server, which keeps more for each user"), "{}", run.text);
+    // (a server's plan has the server's command alone, as before)
+    assert!(command(&server, "run").is_none() && server.text.contains("  on this computer: glyd serve "), "{}", server.text);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
 /// A machine of one 12 GB card (an RTX 4070's), described: the presets have none.
 fn twelve_gb(dir: &std::path::Path, ram_free_gib: u32) -> String {
     let file = dir.join(format!("rtx4070-{ram_free_gib}.json"));

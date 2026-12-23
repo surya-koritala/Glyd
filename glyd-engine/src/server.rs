@@ -4655,8 +4655,23 @@ pub fn listen_in(
     // (its connections bounded with the process's other listeners, with a share for one address: src/server/conns.rs)
     let conns = conns::process();
     let bound = frontend::serve(addr, move |port| Ctx { name, window, key, local_only, port, tx, loading, life, times: Times::default(), rt, tls, conns })
-        .map_err(|e| Error(format!("{addr}: {e}")))?;
+        .map_err(|e| not_bound(addr, &e))?;
     Ok(bound)
+}
+
+/// Why the server does not listen on `addr`. A taken port is said to be `in use` on every system, the words the command line looks for to try the next port or
+/// to name another: Windows has other words for it ("Only one usage of each socket address ..."), and answers "forbidden" for a port that it keeps for a program
+/// of its own (Hyper-V, WSL and Docker reserve ranges of them), which is as little to be had.
+fn not_bound(addr: &str, e: &std::io::Error) -> Error {
+    use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+    let own = e.to_string();
+    match e.kind() {
+        AddrInUse if !own.to_lowercase().contains("in use") => Error(format!("{addr}: address already in use ({own})")),
+        PermissionDenied if cfg!(windows) => {
+            Error(format!("{addr}: address in use by Windows ({own}; the ranges it keeps: netsh interface ipv4 show excludedportrange protocol=tcp)"))
+        }
+        _ => Error(format!("{addr}: {own}")),
+    }
 }
 
 /// `listen_in` on a Unix socket at `path` (`glyd serve --uds PATH`, #586): the socket made owner-only and taken away when the process ends (src/server/unix.rs),
@@ -6362,7 +6377,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 let mut remote = Remote { tx, window: sh.window };
                 let mut talk = Talk { e: &mut remote, tok: &sh.tok, chat: sh.chat.as_ref() };
                 let sink = out.clone();
-                let r = talk.reply(&messages, &request, &mut |t| sink.send(Piece::Text(t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
+                let r = talk.reply_marked(&messages, &request, &mut |t| sink.send(Piece::Text(t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
                 let _ = out.send(Piece::End(r.map_err(|e| e.to_string())));
             });
         }

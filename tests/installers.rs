@@ -95,6 +95,16 @@ fn install_ps1_uninstall_takes_out_what_the_installer_put_in_and_never_the_model
     braces_pair(&ps1).expect("the script's braces pair");
     braces_pair(&body).expect("the function's braces pair");
 
+    // the background service is taken out before any file, and only where it is this folder's program that the logon starts (run on Windows Server 2022 with the
+    // service as the scheduled task and as the Run key's value: benchmarks/gates/windows-2026-12-23)
+    let service = body.find("& $exe service uninstall").expect("the uninstall takes the service out");
+    assert!(service < body.find("Remove-Item").unwrap(), "the service goes before its program");
+    assert!(
+        body.contains("$exe = Join-Path $Home_ 'glyd.exe'") && body.contains("StartsWith($exe, [StringComparison]::OrdinalIgnoreCase)"),
+        "this folder's alone"
+    );
+    assert!(body[service..].contains("Get-Process glyd") && body[service..].contains("$_.Path -eq $exe"), "its program is waited for, by its path");
+
     // the files it removes are the ones the installer writes in the install folder, no more and no fewer
     let ours_line = body.lines().find(|l| l.trim_start().starts_with("$ours =")).expect("a list of the installer's files");
     let mut ours = quoted(ours_line);

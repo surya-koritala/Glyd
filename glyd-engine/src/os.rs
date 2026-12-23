@@ -477,6 +477,26 @@ pub mod win {
         fn VirtualUnlock(address: *const c_void, bytes: usize) -> i32;
         fn GetProcessWorkingSetSize(process: *mut c_void, min: *mut usize, max: *mut usize) -> i32;
         fn SetProcessWorkingSetSize(process: *mut c_void, min: usize, max: usize) -> i32;
+        fn GetConsoleMode(console: *mut c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(console: *mut c_void, mode: u32) -> i32;
+    }
+
+    /// The console told to read this program's escape codes (a dimmed line, a progress line written over): a console that is not told prints them as they are,
+    /// `\u{2190}[2m`, which is what cmd.exe's window and Windows Server's do. The two streams that are a console's; a file or a pipe is left as it is.
+    pub fn read_escape_codes() {
+        const STD_OUTPUT: u32 = -11i32 as u32;
+        const STD_ERROR: u32 = -12i32 as u32;
+        const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 4;
+        for stream in [STD_OUTPUT, STD_ERROR] {
+            // SAFETY: this process's own standard handles (null or invalid where it has none: GetConsoleMode then answers 0), and a u32 to fill.
+            unsafe {
+                let h = GetStdHandle(stream);
+                let mut mode = 0u32;
+                if GetConsoleMode(h, &mut mode) != 0 && mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0 {
+                    SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+                }
+            }
+        }
     }
 
     /// `bytes` from `address` locked in RAM: the working set's minimum (which bounds what VirtualLock holds) raised by them first, its maximum with it where
@@ -533,6 +553,42 @@ pub mod win {
         let w: Vec<u16> = path.encode_utf16().chain([0]).collect();
         let flags = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | if std::path::Path::new(path).is_absolute() { LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR } else { 0 };
         LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), flags)
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct CardMemory {
+        total: u64,
+        free: u64,
+        used: u64,
+    }
+
+    use crate::ffi::dl;
+    use std::ffi::c_int;
+    crate::ffi::table! {
+        struct Nvml {
+            fn nvmlInit_v2() -> c_int;
+            fn nvmlDeviceGetHandleByPciBusId_v2(*const c_char, *mut *mut c_void) -> c_int;
+            fn nvmlDeviceGetMemoryInfo(*mut c_void, *mut CardMemory) -> c_int;
+        }
+    }
+
+    /// The memory of the NVIDIA GPU at the PCI address `bus`, (all, used by every program), from the driver's management library (nvml.dll, in System32 with
+    /// the driver; what nvidia-smi prints). None where the library or the GPU is not to be had.
+    pub fn card_memory(bus: &str) -> Option<(u64, u64)> {
+        static NVML: std::sync::OnceLock<Option<Nvml>> = std::sync::OnceLock::new();
+        let lib = NVML
+            .get_or_init(|| {
+                let h = dl::open("nvml.dll").ok()?;
+                // SAFETY: the driver's own library, whose functions of these names have these signatures (nvml.h); started once, for the process's life.
+                unsafe { Nvml::resolve(h).ok().filter(|l| (l.nvmlInit_v2)() == 0) }
+            })
+            .as_ref()?;
+        let bus = std::ffi::CString::new(bus).ok()?;
+        let (mut gpu, mut m) = (std::ptr::null_mut(), CardMemory::default());
+        // SAFETY: a NUL-terminated address and host out-pointers of the header's shapes; the handle is the library's own.
+        let got = unsafe { (lib.nvmlDeviceGetHandleByPciBusId_v2)(bus.as_ptr(), &mut gpu) == 0 && (lib.nvmlDeviceGetMemoryInfo)(gpu, &mut m) == 0 };
+        (got && m.total > 0).then_some((m.total, m.used))
     }
 
     const PAGE_READONLY: u32 = 0x02;
