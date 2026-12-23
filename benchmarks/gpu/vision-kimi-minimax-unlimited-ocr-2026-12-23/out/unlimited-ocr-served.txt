@@ -1,0 +1,17 @@
+== Unlimited OCR, release 1, served
+NVIDIA GeForce RTX 4080 SUPER, 956 MiB
+images: as an overview of 1024 x 1024 pixels and up to 32 crops of 640 x 640 of an image alone in its prompt, up to 3793 tokens an image
+Ready in 12s: uocr1 on the NVIDIA GeForce RTX 4080 SUPER, 3.7 GiB of weights, 32768 tokens of context.
+document parsing.|docling/docling_technical_report_p1.png: prompt 1517 tokens, reply 400 (length): '<|det|>aside_text [23, 270, 58, 701]<|/det|>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024\n<|det|>image [430, 96, 568, 208]<|/det|>\n<|det|>title [344, 280, 655, 306]<|/det|>Docling Technical Report\n<|det|>text [460, 350, 538, 364]<|/det|>Version 1.0'
+document parsing.|letter.png: prompt 1517 tokens, reply 400 (length): '<|det|>aside_text [23, 270, 58, 701]<|/det|>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024\n<|det|>image [430, 96, 568, 208]<|/det|>\n<|det|>title [344, 280, 655, 304]<|/det|>Docling Technical Report\n<|det|>text [460, 350, 538, 364]<|/det|>Version 1.0'
+document parsing.|shapes.png: prompt 277 tokens, reply 64 (stop): '<|det|>image [72, 113, 930, 833]<|/det|>\n<|det|>chart [74, 121, 370, 503]<|/det|>\n<|det|>chart [414, 148, 665, 481]<|/det|>\n<|det|>chart [676, 525, 923, 830]<|/det|>'
+Multi page parsing.|letter.png,docling/docling_technical_report_p1.png: prompt 551 tokens, reply 400 (length): '<PAGE><|det|>aside_text [20, 268, 59, 702]<|/det|>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024\n<|det|>header [432, 100, 567, 202]<|/det|>[Non-Text]\n<|det|>title [344, 280, 654, 306]<|/det|>Docling Technical Report\n<|det|>text [460, 350, 540, 364]<'
+== Unlimited OCR, release 2, served
+NVIDIA GeForce RTX 4080 SUPER, 1112 MiB
+images: as an overview of 1024 x 1024 pixels and up to 16 crops of 640 x 640, up to 2033 tokens an image
+Ready in 9s: uocr2 on the NVIDIA GeForce RTX 4080 SUPER, 3.7 GiB of weights, 32768 tokens of context.
+document parsing.|docling/docling_technical_report_p1.png: prompt 1518 tokens, reply 400 (length): '<PAGE><BLOCK>aside_text[23, 270, 60, 701]<FORK>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024\n<BLOCK>header[431, 97, 567, 206]<FORK>\n<BLOCK>title<LEVEL1>[344, 280, 655, 305]<FORK>Docling Technical Report\n<BLOCK>text[461, 350, 540, 365]<FORK>Version '
+document parsing.|letter.png: prompt 1518 tokens, reply 400 (length): '<BLOCK><BLOCK>aside_text[23, 268, 58, 726]<FORK>arXiv:2304.02024v1 [cs.CV] 17 Apr 2023\n<BLOCK>header[427, 88, 568, 155]<FORK>\n<BLOCK>title<LEVEL1>[360, 281, 568, 346]<FORK>1\n<BLOCK>image[431, 97, 567, 176]<FORK>\n<BLOCK>title<LEVEL1>[392, 28'
+document parsing.|shapes.png: prompt 278 tokens, reply 16 (stop): '<BLOCK>chart[0, 0, 999, 999]<FORK>'
+Multi page parsing.|letter.png,docling/docling_technical_report_p1.png: prompt 3033 tokens, reply 400 (length): '<PAGE><BLOCK>aside_text[23, 270, 58, 701]<FORK>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024\n<BLOCK>header[431, 97, 567, 206]<FORK>\n<BLOCK>title<LEVEL1>[344, 280, 655, 305]<FORK>Docling Technical Report\n<BLOCK>text[460, 350, 540, 365]<FORK>Version '
+Multi page parsing.|letter.png,dense2.png:own: prompt 3033 tokens, reply 400 (length): '<PAGE><BLOCK>aside_text[23, 270, 58, 701]<FORK>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024\n<BLOCK>header[431, 97, 567, 208]<FORK>\n<BLOCK>title<LEVEL1>[344, 280, 655, 305]<FORK>Docling Technical Report\n<BLOCK>text[460, 350, 540, 365]<FORK>Version '

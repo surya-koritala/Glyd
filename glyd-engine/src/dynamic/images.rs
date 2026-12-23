@@ -602,22 +602,25 @@ impl Dyn {
                     *rows = Some(r);
                 }
                 if rows.is_none() {
-                    let t0 = std::time::Instant::now();
-                    // (a page's, made as its route was picked: `Images::look`)
-                    let r = match img.page.as_ref().and_then(|p| p.kept()) {
+                    // (a page's, made and timed as its route was picked: `Images::look`)
+                    let kept = img.page.as_ref().and_then(|p| p.kept());
+                    let (made, t0) = (kept.is_none(), std::time::Instant::now());
+                    let r = match kept {
                         Some(r) => r,
                         None => v.tower.as_ref().ok_or_else(|| Error("an image's rows on a stage with no vision tower".into()))?.run(dev, kern, img)?,
                     };
                     if r.len() != sets * img.tokens() * hid {
                         return err(format!("the vision tower made {} rows of {hid} for an image of {} tokens in {sets} sets", r.len() / hid, img.tokens()));
                     }
-                    eprintln!(
-                        "an image of {} x {} patches, {} tokens: the vision tower {:.0} ms",
-                        img.gh,
-                        img.gw,
-                        img.tokens(),
-                        t0.elapsed().as_secs_f64() * 1e3
-                    );
+                    if made {
+                        eprintln!(
+                            "an image of {} x {} patches, {} tokens: the vision tower {:.0} ms",
+                            img.gh,
+                            img.gw,
+                            img.tokens(),
+                            t0.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
                     *rows = Some(r);
                 }
                 let r = rows.as_ref().expect("made above");

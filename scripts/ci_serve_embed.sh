@@ -6,7 +6,9 @@
 # token's row of the same weights with `is_causal: false` in the config (the input read both ways: the two vectors differ). Then the same weights as a
 # reranker (tests/clients/rerank_check.py): sentence-transformers' CrossEncoder files (a mean Pooling, a Dense module of one score, its pairs as query and
 # document messages through a chat template), every reranking shape, /score and /classify agreeing; and its scores against the same weights served as an
-# embedding model (the mean read both ways), its vector through the Dense module's weights. No release is downloaded.
+# embedding model (the mean read both ways), its vector through the Dense module's weights. Then images on the embedding routes: Nemotron 3.5 Embed's
+# small model (`logitsmodel retrieval-vl`: its Pixtral tower stage by stage against the CPU reference, then inputs of text, an image and both). No
+# release is downloaded.
 # usage: ci_serve_embed.sh ENGINE PYTHON     env PORT (8355)
 set -euo pipefail
 E=$1

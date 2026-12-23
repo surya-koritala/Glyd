@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Images on small random models made here (gpu-tests.yml): the three families whose vision towers are towers of described stages, LFM3-VL's
+# Images on small random models made here (gpu-tests.yml), one for each kind of vision tower: LFM3-VL's
 # (the whole image in blocks of patches, gated convolutions and attention, an MLP projector), Granite Vision's (tiles, window projectors,
 # rows added before layers of the text model) and MiniCPM-V 4.7's (a thumbnail and slices, the window merge, canvas M-RoPE positions in the
 # text), MiniCPM-OCR's (the same tower in the "4x" mode: no window merge, a token a block of 2 x 2 patches, the marks the tokenizer's, the image's
@@ -15,7 +15,11 @@
 # the whole image with no rotary, a pixel shuffle's projector with an RMS norm and relu2; the image's tokens between two marks, beside a Mamba-2 hybrid
 # text model), and Ling 3's and Intern-S2-Mobius's (the Qwen-VL tower with no deepstack merger, Ling 3's with a projector of its own; Ling 3's image
 # positions about the image's own, in the rotary of a latent attention), and Granite Docling's (a page's tiles and the whole page, a connector of two routes
-# with rows added before the text's next layers, a router that picks the route before the prompt is made). For each: `logitsmodel CASE DIR --servable` (the release's chat template, the image's tokens, the image processor's settings of the
+# with rows added before the text's next layers, a router that picks the route before the prompt is made),
+# and Cosmos3-Edge's (SigLIP 2's tower at the picture's own grid), Inkling 2's (layer scale, a class row, a resampled table), Step 5's (crops and an overview,
+# two convolutions after the layers), dots3.note's (an encoder with routed experts), Kimi's (RMS norms, no biases, the picture's size written before its
+# tokens), MiniMax's (attention turned by three axes, two MLPs in a row) and both Unlimited OCR releases' (two encoders in a row over crops and an
+# overview; the second's images are pages behind their markers). For each: `logitsmodel CASE DIR --servable` (the release's chat template, the image's tokens, the image processor's settings of the
 # small tower), `towercheck` on two pictures (every stage of the tower on this GPU against its CPU reference; MiniCPM-V's on a third, large
 # enough to be sliced), then `serve DIR:penguin` and tests/clients/image_check.py: an image's tokens in the prompt against its size and the
 # model's settings, the same request twice, a large image, two images, an image in a later turn, a stream, the Anthropic image block and
