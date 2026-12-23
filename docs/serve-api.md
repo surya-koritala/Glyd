@@ -2027,14 +2027,15 @@ prompt is still gone on from. A row is computed by what it is:
   it holds prompts alone: a finished request's sequence is kept cut back to its prompt, blocks are found by name within prompts, and a
   conversation's next turn finds the turn before's prompt and reads that turn's reply again, as the same conversation sent whole does.
 
-**One a pass**, for every other model, and for every model on more than one GPU: experts, recurrent layers, latent and compressed attention,
+**One a pass**, for every other model, and for every model in stages over several GPUs: experts, recurrent layers, latent and compressed attention,
 sliding windows, picked keys, matrices held as released in FP8, the hummingbird level. The server runs it as `GLYD_ENGINE_BATCH_PREFILL=0` runs any model: each prompt
 in a pass of its own, in the chunks it has alone; the rows that decode in passes of at most 16 (the bits of 1 to 16 rows are each row's
 own), a model with experts one sequence a step (a product over the experts groups a pass's rows by expert, and its sums turn on that);
 nothing kept, so a reply asked again and a next turn read their whole prompt again.
 
-**On more than one GPU**, layers cut over the GPUs or every matrix sliced across them (`--gpus`), requests share the GPUs a sequence a
-pass and nothing is kept, so a reply is the reply alone. With the mode it is one GPU's reply too, bit for bit, on GPUs of one model that
+**On more than one GPU**, nothing is kept for a next turn. With its layers cut over the GPUs, a model runs a sequence a pass, so a reply is
+the reply alone. With every matrix sliced across them, a step of several requests is one pass for all of them, as on one GPU, and a reply is
+the reply alone where one GPU's is: with the mode, or with `GLYD_ENGINE_BATCH_PREFILL=0`. With the mode it is one GPU's reply too, bit for bit, on GPUs of one model that
 read a prompt in chunks of one length and hold a context of one length: a row's sum is cut as the whole matrix's is, so a slice of the rows adds it in the order the
 whole matrix does. Without the mode a slice is cut to fill its GPU, and its sums can differ from one GPU's in their last bits. A model
 whose matrices are held as released in FP8 is refused where they are sliced across the GPUs (its layers cut over them, `--split`, run), as

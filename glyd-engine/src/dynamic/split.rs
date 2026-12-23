@@ -946,6 +946,15 @@ impl Run {
         }
     }
 
+    /// The shape of a step that is one pass for all its sequences' rows, across the GPUs of a group that runs such steps (`Tp::together`); None: stages, one GPU
+    /// (its own step is the scheduler's) and a group that keeps a pass a sequence.
+    fn together(&self) -> Option<super::tp::Shape> {
+        match self {
+            Run::Tp(e) => e.together(),
+            _ => None,
+        }
+    }
+
     /// Tokens in the cache of sequence `slot` (stages and layers across GPUs hold several; one GPU, as a step of this kind, one).
     fn held(&self, slot: usize) -> usize {
         match self {
@@ -957,15 +966,45 @@ impl Run {
 }
 
 /// Stages or layers across GPUs as a scheduler's step (R4a #138: every model is served by `Sched`, none by a loop of its own): both hold as many sequences as
-/// `as_step` made them room for (#614); a slot emptied at its sequence's end; a prompt in one call (the stages run it a chunk at a time, queued through them;
-/// across GPUs every GPU a chunk at a time together), a token a sequence a decode step (the stages' jobs, one a sequence, queued; across GPUs a pass a
-/// sequence on every GPU at once), a draw read from the last stage's (the group's first GPU's) logits rows.
+/// `as_step` made them room for (#614); a slot emptied at its sequence's end; a prompt in one call (the stages run it a chunk at a time, queued through them),
+/// a token a sequence a decode step (the stages' jobs, one a sequence, queued), a draw read from the last stage's (the group's first GPU's) logits rows.
+///
+/// Across GPUs a step is one GPU's (`Tp::round`): the rows that decode and the prompts' chunks beside them in one pass of every GPU, as many as its shape says
+/// (`Tp::together`). Where the group keeps a pass a sequence, a prompt is one call and a decode step a pass a sequence, as the stages'.
 impl crate::sched::ModelStep for Run {
     fn window(&self) -> usize {
         crate::conv::Gen::capacity(self)
     }
     fn chunk(&self) -> usize {
-        crate::conv::Gen::capacity(self)
+        self.together().map_or_else(|| crate::conv::Gen::capacity(self), |s| s.chunk)
+    }
+    fn prefill_rows(&self) -> usize {
+        self.together().map_or(1, |s| s.prompts)
+    }
+    fn prefill_together(&self) -> usize {
+        self.together().map_or(usize::MAX, |s| s.short)
+    }
+    fn prefill_shared(&self) -> usize {
+        self.together().map_or(0, |s| s.shared)
+    }
+    fn one_step(&self) -> bool {
+        self.together().is_some_and(|s| s.one_step)
+    }
+    fn prompt_budget(&self, rows: usize) -> usize {
+        self.together().map_or_else(|| self.chunk().saturating_sub(rows), |s| super::rows::prompt_budget(s.chunk, rows))
+    }
+    /// The rows that decode and the prompts' chunks in one pass of every GPU of the group, as one GPU's (`Dyn`'s).
+    fn round(&mut self, rows: &[crate::sched::Row], jobs: &[crate::sched::PrefillJob]) -> Result<crate::sched::Samples> {
+        match self {
+            Run::Tp(e) if e.together().is_some() => e.round(rows, jobs),
+            _ => err("a round of these stages or GPUs is a prompt pass and a decode step, not one step"),
+        }
+    }
+    fn prefill_many(&mut self, jobs: &[crate::sched::PrefillJob]) -> Result<Vec<Option<Sample>>> {
+        match self {
+            Run::Tp(e) if e.together().is_some() => Ok(e.round(&[], jobs)?.1),
+            _ => jobs.iter().map(|j| crate::sched::ModelStep::prefill(self, j.pages, j.start, j.tokens, j.last)).collect(),
+        }
     }
     fn pages(&self) -> usize {
         0
@@ -1033,6 +1072,9 @@ impl crate::sched::ModelStep for Run {
             return Ok(s.filter(|_| last));
         }
         if let Run::Tp(e) = self {
+            if e.together().is_some() {
+                return Ok(e.round(&[], &[crate::sched::PrefillJob { pages, start, tokens, last }])?.1.pop().flatten());
+            }
             // (every GPU the sequence's prompt a chunk at a time, together: their gathers meet)
             return e.prompt(slot, start, tokens, last);
         }
@@ -1067,6 +1109,9 @@ impl crate::sched::ModelStep for Run {
             return out.into_iter().map(|s| s.ok_or_else(|| Error("a decode row with no sample from the last stage".into()))).collect();
         }
         if let Run::Tp(e) = self {
+            if e.together().is_some() {
+                return Ok(e.round(rows, &[])?.0);
+            }
             let slot = |r: &crate::sched::Row| r.pages.first().map_or(0, |&p| p.max(0) as usize);
             return e.decode(&rows.iter().map(|r| (slot(r), r.token, r.pos)).collect::<Vec<_>>());
         }

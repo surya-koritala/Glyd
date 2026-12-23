@@ -15,6 +15,10 @@
 //!
 //! `--collectives nccl` gathers with NCCL in place of these kernels (src/nccl.rs): a communicator a channel, its id made by the first GPU's thread and given to
 //! the others through the group.
+//!
+//! A step of several sequences is one pass for all their rows, on every GPU at once (`Cmd::Round`): each GPU's thread runs the step one GPU's scheduler runs
+//! (src/dynamic/rows.rs), so a product, and the gather after it, is made once for the step's rows and not once a row, and one command a GPU carries the step.
+//! What cannot run so (`Dyn::apart_across`) keeps a pass a sequence, decided for the whole group before its first request (`Tp::hold`).
 
 use super::{Opts, Stage};
 use crate::dev::{Buf, Dev};
@@ -22,7 +26,7 @@ use crate::ffi::NcclId;
 use crate::ffi::{err, Error, Result, Stream};
 use crate::launch;
 use crate::nccl::Communicator;
-use crate::sched::Sample;
+use crate::sched::{PrefillJob, Row, Sample, Samples};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -242,6 +246,16 @@ thread_local! {
 /// The first GPU's gathers so far (every GPU of a group makes the same): `bench` counts a step's, the formula of src/ceiling.rs is checked by them.
 pub static GATHERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The passes of the model so far, eager or replayed, on one GPU or a group's first: `check` and `bench` count a step's.
+pub static PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A pass begun on this thread's GPU (`Dyn::embed`), counted (`PASSES`).
+pub(super) fn pass_begun() {
+    if comm().is_none_or(|c| c.rank == 0) {
+        PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Whether every GPU of `devices` can write to every other directly (peer access), as the layers across GPUs need.
 pub fn reach(devices: &[i32]) -> bool {
     devices.iter().all(|&a| devices.iter().filter(|&&b| b != a).all(|&b| crate::dev::can_reach(a, b)))
@@ -387,6 +401,17 @@ impl Comm {
         self.slicer().rows(rows)
     }
 
+    /// Whether an expert cache runs across the group (`shared`: its host tier and plans are all the GPUs' engines share).
+    pub(super) fn caches(&self) -> bool {
+        self.group.extra.lock().is_ok_and(|x| x.is_some())
+    }
+
+    /// The group's places on this GPU: one, or as many as a check names it.
+    pub(super) fn places_here(&self) -> u64 {
+        let here = self.group.devices.get(self.rank);
+        self.group.devices.iter().filter(|&d| Some(d) == here).count().max(1) as u64
+    }
+
     /// The same answers as plain data, for a loader's other threads.
     pub fn slicer(&self) -> Slicer {
         Slicer { rank: self.rank, n: self.n, min_bytes: self.min_bytes }
@@ -508,14 +533,85 @@ pub fn slicer() -> Option<Slicer> {
     comm().map(|c| c.slicer())
 }
 
+/// What the scheduler asks of a step that is one pass for all its sequences' rows, as each GPU's engine answers it (`ModelStep`) once its room is made
+/// (`Cmd::Together`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Shape {
+    /// The sequences a GPU holds, and the rows of a pass.
+    pub seqs: usize,
+    pub chunk: usize,
+    /// `ModelStep::prefill_rows`, `prefill_together`, `prefill_shared` and `one_step`.
+    pub prompts: usize,
+    pub short: usize,
+    pub shared: usize,
+    pub one_step: bool,
+    /// The most rows a step of rows that decode replays a graph of (0: such steps run eager), the same on every GPU: a graph pads its rows, and the GPUs' gathers
+    /// are to be of as many (`Tp::hold`).
+    pub graphs: usize,
+}
+
+/// A step as the GPUs' threads are told it: a token of each sequence that decodes (its slot, the token, its place), and prompts' chunks beside them (the slot, the
+/// first token's place, the tokens, whether the token after them is wanted). One, shared by every GPU's command.
+struct Batch {
+    rows: Vec<(i32, u32, usize)>,
+    chunks: Vec<(i32, usize, Vec<u32>, bool)>,
+}
+
+impl Batch {
+    fn of(rows: &[Row], jobs: &[PrefillJob]) -> Batch {
+        Batch {
+            rows: rows.iter().map(|r| (slot_of(r.pages) as i32, r.token, r.pos)).collect(),
+            chunks: jobs.iter().map(|j| (slot_of(j.pages) as i32, j.start, j.tokens.to_vec(), j.last)).collect(),
+        }
+    }
+
+    /// Each sequence of the step: its slot, the tokens it holds before the step and after it.
+    fn spans(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        let rows = self.rows.iter().map(|r| (r.0 as usize, r.2, r.2 + 1));
+        rows.chain(self.chunks.iter().map(|c| (c.0 as usize, c.1, c.1 + c.2.len())))
+    }
+
+    /// The step on this GPU's engine, as one GPU's scheduler has it run: room for its tokens (the pools hold every sequence whole, `Dyn::serve_across`, so no GPU
+    /// is short of it where another is not), then the engine's own step.
+    fn run(&self, e: &mut super::Dyn) -> Result<Samples> {
+        use crate::sched::ModelStep;
+        for (slot, _, upto) in self.spans() {
+            if !e.grow(slot as i32, upto)? {
+                return err(format!("the pools of keys and values hold no block for token {upto} of sequence {slot}"));
+            }
+        }
+        let rows: Vec<Row> = self.rows.iter().map(|(slot, token, pos)| Row::new(*token, *pos, std::slice::from_ref(slot))).collect();
+        let jobs: Vec<PrefillJob> = self
+            .chunks
+            .iter()
+            .map(|(slot, start, tokens, last)| PrefillJob { pages: std::slice::from_ref(slot), start: *start, tokens, last: *last })
+            .collect();
+        let l = e.launch(&rows, &jobs)?;
+        e.finish(l)
+    }
+}
+
+/// A slot step's sequence: its slot, the one page it names.
+fn slot_of(pages: &[i32]) -> usize {
+    pages.first().map_or(0, |&p| p.max(0) as usize)
+}
+
 enum Cmd {
     Reset,
     /// Sequence `slot` empty again (its tokens none, its states zeroed).
     ResetSlot(usize),
-    /// Room for `n` sequences on the GPU (`Dyn::set_head_rows`, `Dyn::add_seqs`), as a split's stages make it (`split::Cmd::Seqs`).
+    /// Room for the head's rows of a step of `n` sequences, then why the step is to be a pass a sequence on this GPU, if it is (`Dyn::apart_across`).
+    Apart(usize),
+    /// Room for `n` sequences whose steps are one pass, as one GPU's engine makes it (`Dyn::serve_across`).
+    Together(usize),
+    /// Steps of several rows run eager from here on (`Dyn::rows_eager_only`): a GPU of the group could not capture their graphs.
+    Eager,
+    /// A step in one pass: its rows that decode and the prompts' chunks beside them.
+    Round(Arc<Batch>),
+    /// Room for `n` sequences whose steps are a pass each (`Dyn::set_head_rows`, `Dyn::add_seqs`), as a split's stages make it (`split::Cmd::Seqs`).
     Seqs(usize),
-    /// Rows of sequence `slot` through the model (`split::stage_job`): a prompt's chunk where `chunk`, the head on its last row where `head`, that row kept
-    /// at row `keep` of the head's (a step of several sequences' rows).
+    /// Rows of sequence `slot` through the model (`split::stage_job`), where a step is a pass a sequence: a prompt's chunk where `chunk`, the head on its last
+    /// row where `head`, that row kept at row `keep` of the head's (a step of several sequences' rows).
     Rows {
         slot: usize,
         tokens: Vec<u32>,
@@ -544,6 +640,9 @@ enum Out {
     Done(Result<()>),
     Sample(Result<Sample>),
     Passed(Result<Option<Sample>>),
+    Stepped(Result<Samples>),
+    Apart(Result<Option<String>>),
+    Shape(Result<Shape>),
     Flag(bool),
     Logits(Result<Vec<f32>>),
     Logprob(Result<f32>),
@@ -555,6 +654,7 @@ impl Out {
     fn failure(&self) -> Option<&Error> {
         match self {
             Out::Done(Err(e)) | Out::Sample(Err(e)) | Out::Logits(Err(e)) | Out::Logprob(Err(e)) | Out::Passed(Err(e)) => Some(e),
+            Out::Stepped(Err(e)) | Out::Apart(Err(e)) | Out::Shape(Err(e)) => Some(e),
             _ => None,
         }
     }
@@ -568,10 +668,13 @@ struct Worker {
 
 /// A model with every layer on each of `devices`, a thread each: every command goes to all of them, and the first one's answer is the model's.
 ///
-/// It holds several sequences where the scheduler asks for them (#614, `ModelStep::slots`), as a split's stages do: each GPU's engine holds each sequence's
-/// keys and values (`Dyn::add_seqs`; of its own heads where they share out among the GPUs, src/dynamic/heads.rs, else whole) and its states, a pass names its sequence (`Dyn::select`), and a
-/// decode step of several sequences is a pass a sequence, every GPU running the same passes in the same order (their gathers meet), the head's row of each
-/// kept at its place among the step's rows: each sequence's reply is its reply alone.
+/// It holds several sequences where the scheduler asks for them (#614, `ModelStep::slots`): each GPU's engine holds each sequence's keys and values (of its own
+/// heads where they share out among the GPUs, src/dynamic/heads.rs, else whole) and its states. A step of them is one pass (`Cmd::Round`), which every GPU runs as
+/// one GPU runs it alone, the decision of it the same on all: the same rows in the same order, so their gathers meet, each once for all the rows. A reply is then
+/// what one GPU's scheduler gives beside the same requests.
+///
+/// Where a GPU says why that cannot be (`Dyn::apart_across`), the whole group keeps a pass a sequence, as a split's stages do: a pass names its sequence
+/// (`Dyn::select`), the last row's first, the head's row of each kept at its place among the step's rows, and each sequence's reply is its reply alone.
 pub struct Tp {
     w: Vec<Worker>,
     /// Tokens in the cache of sequence 0 (a reply alone's, `prefill` and `step`).
@@ -582,6 +685,9 @@ pub struct Tp {
     pub planned: Option<usize>,
     /// The engines can hold more sequences than one (`Cmd::Many`).
     many: bool,
+    /// A step of several sequences is one pass, of this shape (`hold`); None: a pass a sequence, and where the group holds several, why.
+    together: Option<Shape>,
+    apart: Option<String>,
     chunk: usize,
     ctx: usize,
     eos: Vec<i64>,
@@ -627,7 +733,13 @@ impl Tp {
                     while let Ok(c) = crx.recv() {
                         let out = match c {
                             Cmd::Reset => Out::Done(e.select(0).and_then(|_| e.reset())),
+                            // (a sequence in the pools gives its blocks back, as one GPU's scheduler has it do)
+                            Cmd::ResetSlot(slot) if e.paged.is_some() => Out::Done(crate::sched::ModelStep::release(&mut e, &[slot as i32])),
                             Cmd::ResetSlot(slot) => Out::Done(e.select(slot).and_then(|_| e.reset())),
+                            Cmd::Apart(n) => Out::Apart(e.set_head_rows(n).and_then(|_| e.apart_across(n))),
+                            Cmd::Together(n) => Out::Shape(e.serve_across(n)),
+                            Cmd::Eager => Out::Done(e.rows_eager_only()),
+                            Cmd::Round(b) => Out::Stepped(b.run(&mut e)),
                             Cmd::Seqs(n) => Out::Done(e.set_head_rows(n).and_then(|_| e.add_seqs(n.saturating_sub(e.seqs().0)))),
                             Cmd::Rows { slot, tokens, at, head, chunk, keep } => {
                                 Out::Passed(super::split::stage_job(&mut e, slot, &tokens, at, &mut Vec::new(), head, chunk, keep))
@@ -680,27 +792,37 @@ impl Tp {
             let pick = errs.iter().position(|e| !e.msg.contains("another GPU's thread")).unwrap_or(0);
             return Err(errs.swap_remove(pick));
         }
-        let mut tp = Tp { w, n: 0, more: Vec::new(), planned: None, many: false, chunk: o.chunk.max(1), ctx: o.ctx.div_ceil(16) * 16, eos, group: g };
+        let mut tp = Tp::of(w, o.chunk.max(1), o.ctx.div_ceil(16) * 16, eos, g);
         tp.many = matches!(tp.one(Cmd::Many)?, Out::Flag(true));
         Ok(tp)
     }
 
-    /// `c` to every GPU's thread (at once: their gathers wait for each other), the first one's answer, or the first error any gave.
+    /// The group whose GPUs' threads are `w`, each holding one sequence.
+    fn of(w: Vec<Worker>, chunk: usize, ctx: usize, eos: Vec<i64>, group: Arc<Group>) -> Tp {
+        Tp { w, n: 0, more: Vec::new(), planned: None, many: false, together: None, apart: None, chunk, ctx, eos, group }
+    }
+
+    /// `c` to every GPU's thread, the first one's answer, or the first error any gave.
     fn all(&self, c: impl Fn() -> Cmd) -> Result<Out> {
+        self.every(c)?.into_iter().next().ok_or_else(gone)
+    }
+
+    /// `c` to every GPU's thread (at once: their gathers wait for each other), each one's answer, or the first error any gave.
+    fn every(&self, c: impl Fn() -> Cmd) -> Result<Vec<Out>> {
         self.group.failed.lock().map(|mut f| *f = None).unwrap_or(());
         for wk in &self.w {
             wk.tx.as_ref().ok_or_else(gone)?.send(c()).map_err(|_| gone())?;
         }
-        let mut first = None;
+        let mut got = Vec::new();
         let mut bad = None;
         for wk in &self.w {
             let o = self.answer(wk)?;
             bad = bad.or(o.failure().map(|e| e.msg.clone()));
-            first.get_or_insert(o);
+            got.push(o);
         }
         match bad {
             Some(e) => Err(Error(e)),
-            None => first.ok_or_else(gone),
+            None => Ok(got),
         }
     }
 
@@ -730,7 +852,8 @@ impl Tp {
     /// Exact replies (`rows::exact`): refused in words where a GPU's part does not hold them, else the way every GPU takes, the same on all (every GPU holds
     /// every layer, so the first one's answer is each one's).
     pub(super) fn take_exact(&self) -> Result<()> {
-        if !super::rows::exact() {
+        // (once the steps' shape is made, the way it was made for stands)
+        if !super::rows::exact() || self.together.is_some() {
             return Ok(());
         }
         let batched = match self.all(|| Cmd::ExactPart)? {
@@ -752,17 +875,84 @@ impl Tp {
     }
 
     /// Room for `n` sequences on every GPU (none more where an engine holds one alone: a draft of its own, an operation that keeps a sequence's data
-    /// outside its rings and states).
+    /// outside its rings and states), and with it, once, whether a step of them is one pass or a pass a sequence (`apart_for`). At most 64 and a chunk's rows, the
+    /// most a step's head takes (`Dyn::set_head_rows`).
     pub fn hold(&mut self, n: usize) -> Result<()> {
-        if n <= self.seqs() || !self.many {
+        let n = n.min(self.chunk).min(64);
+        if n <= self.seqs() || !self.many || self.together.is_some() {
             return Ok(());
         }
-        match self.all(|| Cmd::Seqs(n))? {
-            Out::Done(r) => r?,
-            _ => return Err(gone()),
+        self.apart = self.apart_for(n)?;
+        if let Some(why) = &self.apart {
+            eprintln!("glyd: a step of several users across the {} GPUs is a pass a user, not one for all: {why}", self.w.len());
+            match self.all(|| Cmd::Seqs(n))? {
+                Out::Done(r) => r?,
+                _ => return Err(gone()),
+            }
+            self.more.resize(n - 1, 0);
+            return Ok(());
         }
-        self.more.resize(n - 1, 0);
+        let mut shapes = Vec::new();
+        for o in self.every(|| Cmd::Together(n))? {
+            match o {
+                Out::Shape(r) => shapes.push(r?),
+                _ => return Err(gone()),
+            }
+        }
+        let mut shape = *shapes.first().ok_or_else(gone)?;
+        // (a graph of a step pads its rows, so a GPU that could not capture one has every GPU run such steps eager)
+        if shapes.iter().any(|s| s.graphs != shape.graphs) {
+            self.all(|| Cmd::Eager)?;
+            shapes.iter_mut().for_each(|s| s.graphs = 0);
+            shape.graphs = 0;
+        }
+        if shapes.iter().any(|s| *s != shape) {
+            return err(format!("the GPUs of a group are to run the same steps, and their engines are ready for other ones: {shapes:?}"));
+        }
+        self.more.resize(shape.seqs - 1, 0);
+        self.together = Some(shape);
         Ok(())
+    }
+
+    /// Why a step of `n` sequences is to be a pass a sequence on this group, in words; None where one pass takes all their rows. Every GPU is asked: one that could
+    /// not would leave the others waiting in their gathers. A development build's GLYD_TP_ROWS=0 asks for a pass a sequence, to compare.
+    fn apart_for(&self, n: usize) -> Result<Option<String>> {
+        if crate::tune!("GLYD_TP_ROWS").is_some_and(|v| v == "0") {
+            return Ok(Some("GLYD_TP_ROWS=0 asks for it".into()));
+        }
+        for (k, o) in self.every(|| Cmd::Apart(n))?.into_iter().enumerate() {
+            match o {
+                Out::Apart(Ok(None)) => {}
+                Out::Apart(Ok(Some(why))) => return Ok(Some(format!("{why} (GPU {})", self.group.devices.get(k).copied().unwrap_or(-1)))),
+                _ => return Err(gone()),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The shape of a step that is one pass for all its sequences' rows (None: a step is a pass a sequence).
+    pub(super) fn together(&self) -> Option<Shape> {
+        self.together
+    }
+
+    /// A step in one pass of every GPU (`Cmd::Round`): `rows`, a token of each sequence that decodes, and `jobs`, prompts' chunks beside them; the first GPU's
+    /// samples, every GPU having the logits whole: the rows' in their order, then the chunks'.
+    pub(super) fn round(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<Samples> {
+        let b = Arc::new(Batch::of(rows, jobs));
+        if let Some((slot, at, _)) = b.spans().find(|&(slot, at, upto)| at != self.held_of(slot) || slot >= self.seqs() || upto > self.ctx) {
+            return err(format!("tokens at {at} of sequence {slot}, which holds {} of the {} its cache has room for", self.held_of(slot), self.ctx));
+        }
+        let got = match self.all(|| Cmd::Round(b.clone()))? {
+            Out::Stepped(r) => r?,
+            _ => return Err(gone()),
+        };
+        if (got.0.len(), got.1.len()) != (rows.len(), jobs.len()) {
+            return err(format!("{} and {} samples of a step of {} rows and {} chunks", got.0.len(), got.1.len(), rows.len(), jobs.len()));
+        }
+        for (slot, _, upto) in b.spans() {
+            self.set_held(slot, upto);
+        }
+        Ok(got)
     }
 
     /// Sequence `slot`'s tokens in the cache.
@@ -801,7 +991,7 @@ impl Tp {
         }
     }
 
-    /// Sequence `slot`'s prompt `tokens` after its `start` tokens, in chunks; the sample of its last row where `last`.
+    /// Sequence `slot`'s prompt `tokens` after its `start` tokens, in chunks; the sample of its last row where `last` (where a step is a pass a sequence).
     pub fn prompt(&mut self, slot: usize, start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
         if start != self.held_of(slot) {
             return err(format!("a chunk at {start} of a sequence that holds {}", self.held_of(slot)));
@@ -819,8 +1009,9 @@ impl Tp {
         Ok(s.filter(|_| last))
     }
 
-    /// A decode step of several sequences: `rows` (each its sequence's slot, token and position), a pass a row, the last row first, each row's head output
-    /// kept at its place among the step's rows (the row's of `Dyn::move_head_rows`), as a split's last stage keeps them; the step's samples in its order.
+    /// A decode step of several sequences where a step is a pass a sequence: `rows` (each its sequence's slot, token and position), a pass a row, the last row
+    /// first, each row's head output kept at its place among the step's rows (the row's of `Dyn::move_head_rows`), as a split's last stage keeps them; the step's
+    /// samples in its order.
     pub fn decode(&mut self, rows: &[(usize, u32, usize)]) -> Result<Vec<Sample>> {
         if let Some(&(slot, _, pos)) = rows.iter().find(|&&(slot, _, pos)| pos != self.held_of(slot) || pos + 1 > self.ctx) {
             return err(format!("a token at {pos} of sequence {slot}, which holds {}", self.held_of(slot)));
@@ -878,7 +1069,13 @@ impl Tp {
             Ok(Out::Text(t)) => t,
             _ => "gone".into(),
         };
-        format!("{} GPUs, every layer sliced across them, gathered {}; GPU 0: {first}", self.w.len(), self.group.gathers())
+        let steps = match (&self.together, &self.apart) {
+            (Some(s), _) if s.graphs > 1 => format!(", a step of up to {} sequences one pass (a graph of up to {} rows)", s.seqs, s.graphs),
+            (Some(s), _) => format!(", a step of up to {} sequences one pass", s.seqs),
+            (None, Some(why)) => format!(", a step of {} sequences a pass each: {why}", self.seqs()),
+            _ => String::new(),
+        };
+        format!("{} GPUs, every layer sliced across them, gathered {}{steps}; GPU 0: {first}", self.w.len(), self.group.gathers())
     }
 
     pub fn capacity(&self) -> usize {
@@ -953,7 +1150,9 @@ impl Drop for Tp {
 /// layer across the GPUs of `--tp` (with `--split`: its layers cut at CUT into two stages on the first two GPUs of `--tp`, the slots a cut hands over between them),
 /// the same tokens through both (a decode step a token, then the whole list as a prompt in chunks): their logits compared value for value. Across the GPUs, a run
 /// that gathered nothing fails (no matrix of the model was sliced: a small model's are where GLYD_TP_MIN_MB=0); GLYD_TP_HOST=1 gathers through the computer's
-/// memory, as GPUs with no peer access do. `--keep-weights MINUTES`: the matrices stay on the GPUs for the next run. `--users N`: N prompts at once through the scheduler across the GPUs, each reply its reply alone there (and how many are the one-GPU reply).
+/// memory, as GPUs with no peer access do. `--keep-weights MINUTES`: the matrices stay on the GPUs for the next run. `--users N`: N prompts at once through the scheduler across the GPUs, each reply one GPU's beside the same prompts;
+/// its reply alone where a step is a pass a sequence or every reply is to be that (GLYD_ENGINE_BATCH_PREFILL=0), and how many are the one-GPU reply; then the passes and the gathers of
+/// a decode step of N (a replayed graph's gathers are not counted: `--no-graph`).
 /// `--exact`: with exact replies (`rows::exact`), whose products are cut by the matrices' shapes alone: every reply is then to be the one-GPU reply.
 #[cfg(feature = "dev")]
 pub fn check(a: &crate::args::Args) -> Result<()> {
@@ -965,6 +1164,11 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     crate::kept::open(a, dir, &gpus.iter().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>()).map_err(|r| Error(r.what))?;
     let exact = a.has("exact");
     super::set_exact(exact);
+    let users: usize = a.num("users", 1usize)?;
+    if users > 1 {
+        // (one GPU keeps finished prompts for the next turn and cuts a prompt where it keeps a state; a group keeps none. Off, both run the same passes)
+        std::env::set_var("GLYD_ENGINE_KEEP", "0");
+    }
     let n: usize = a.num("tokens", 24)?;
     let o = Opts { ctx: a.num("ctx", 1024)?, chunk: a.num("chunk", 64)?, graph: !a.has("no-graph"), device: gpus[0], layout: a.layout()? };
     let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
@@ -1034,27 +1238,47 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     if alone != via {
         return err("the reply through the scheduler is not the reply alone");
     }
-    // (--users N: N prompts at once through the scheduler with the layers across the GPUs as its step of N sequences (#614): each reply the same prompt's
-    // reply alone across the GPUs, token for token, which is what holding them together must keep; and each against the one-GPU reply alone, which is the
-    // slices' own matter (the passes above hold their logits to the bit))
-    let users: usize = a.num("users", 1usize)?;
+    // (--users N: N prompts at once through the scheduler with the layers across the GPUs as its step of N sequences (#614). Where a step is one pass for all of
+    // them, each reply is one GPU's beside the same prompts, token for token: the same rows in the same passes. Its reply alone across the GPUs it is as one
+    // GPU's is: where every reply is to be that (exact replies, GLYD_ENGINE_BATCH_PREFILL=0), and where a step is a pass a sequence. Each against the one-GPU
+    // reply alone is the slices' own matter (the passes above hold their logits to the bit))
     if users > 1 {
         let prompts: Vec<Vec<u32>> = (0..users)
             .map(|k| (0..5 + 29 * (k % 8)).map(|i| 3 + ((i * 7919 + k * 104_729) % (vocab as usize).max(4).saturating_sub(3)) as u32).collect())
             .collect();
-        let one: Vec<Vec<u32>> = {
+        let (one, beside, rounds): (Vec<Vec<u32>>, Vec<Vec<u32>>, _) = {
+            use crate::conv::Gen;
             let mut one = open(dir, &o, &[], &[gpus[0]])?;
-            prompts.iter().map(|p| super::split::served(&mut one, p, 16, None).map(|x| x.0)).collect::<Result<_>>()?
+            let alone = prompts.iter().map(|p| super::split::served(&mut one, p, 16, None).map(|x| x.0)).collect::<Result<_>>()?;
+            let beside = super::split::served_many(&mut one, &prompts, 16, users)?.1;
+            // (one GPU's own step, where it is one pass too: its rounds are what the group's are held to)
+            let same_step = one.as_step(users)?.is_some_and(|(_, s)| s.one_step());
+            (alone, beside, if same_step { Some(fixed_rounds(&mut one, users, vocab)?) } else { None })
         };
         let alone: Vec<Vec<u32>> = prompts.iter().map(|p| super::split::served(&mut tp, p, 16, None).map(|x| x.0)).collect::<Result<_>>()?;
         let (held, together) = super::split::served_many(&mut tp, &prompts, 16, users)?;
-        let same = alone.iter().zip(&together).filter(|(x, y)| x == y).count();
-        let lone = one.iter().zip(&alone).filter(|(x, y)| x == y).count();
+        let of = |a: &[Vec<u32>], b: &[Vec<u32>]| a.iter().zip(b).filter(|(x, y)| x == y).count();
+        let (same, lone, as_one) = (of(&alone, &together), of(&one, &alone), of(&beside, &together));
+        // (the replies each is to be: its own alone, or one GPU's beside the same prompts)
+        let is_alone = split || exact || !super::rows::batch_prefill() || matches!(&tp, Run::Tp(t) if t.together().is_none());
+        let (good, wanted) = if is_alone { (same, &alone) } else { (as_one, &beside) };
+        println!("{}", tp.describe());
         println!(
             "{} {users} prompts at once through the scheduler with the layers across the GPUs ({held} sequences held at once): {same} of {users} replies each \
-             prompt's reply alone across the GPUs, token for token; {lone} of {users} of those the one-GPU reply",
-            if same == users && held == users && (!exact || lone == users) { "PASS" } else { "FAIL" }
+             prompt's reply alone across the GPUs, token for token; {lone} of {users} of those the one-GPU reply; {as_one} of {users} one GPU's beside the same prompts",
+            if good == users && held == users && (!exact || lone == users) { "PASS" } else { "FAIL" }
         );
+        let across = matches!(&tp, Run::Tp(t) if t.together().is_some_and(|s| s.one_step));
+        if let Some(want) = rounds.filter(|_| across) {
+            let got = fixed_rounds(&mut tp, users, vocab)?;
+            for ((what, a), (_, b)) in want.iter().zip(&got) {
+                let same = a.iter().zip(b).filter(|(x, y)| x.iter().zip(*y).all(|(x, y)| x.to_bits() == y.to_bits())).count();
+                let far = a.iter().zip(b).flat_map(|(x, y)| x.iter().zip(y).map(|(x, y)| (x - y).abs())).fold(0f32, f32::max);
+                println!("the same round, {what}: {same} of {} rows' logits one GPU's to the bit, the largest difference {far:e}", a.len());
+            }
+        }
+        let (passes, gathers) = step_counts(&mut tp, users)?;
+        println!("a decode step of {users} sequences: {passes} passes, {gathers} gathers launched one by one");
         if held != users {
             return err(format!("the GPUs held {held} sequences, where {users} were asked for"));
         }
@@ -1077,9 +1301,139 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
                 alone[i]
             ));
         }
-        if same < users {
-            let first = (0..users).find(|&i| alone[i] != together[i]).unwrap_or(0);
-            return err(format!("{} of {users} replies differ; prompt {first}: alone {:?}, at once {:?}", users - same, alone[first], together[first]));
+        if good < users {
+            let first = (0..users).find(|&i| wanted[i] != together[i]).unwrap_or(0);
+            return err(format!("{} of {users} replies differ; prompt {first}: to be {:?}, at once {:?}", users - good, wanted[first], together[first]));
+        }
+    }
+    Ok(())
+}
+
+/// The logits of every row of the same rounds, whatever `e` is, each token given and none sampled, so that two engines run the same passes and a bit that differs
+/// is the pass's own: `users - 1` short prompts together, steps of their rows, those rows beside the last sequence's prompt, then steps of them all. The rounds
+/// one after another, each one's name and its rows'.
+#[cfg(feature = "dev")]
+fn fixed_rounds(e: &mut super::split::Run, users: usize, vocab: u32) -> Result<Vec<(String, Vec<Vec<f32>>)>> {
+    use crate::conv::Gen;
+    let Some((k, step)) = e.as_step(users)? else { return err("no scheduler's step") };
+    if k < users {
+        return err(format!("{k} sequences, where {users} are asked for"));
+    }
+    let tok = |i: usize, seed: usize| 3 + ((i * 7919 + seed * 104_729) % (vocab as usize).max(4).saturating_sub(3)) as u32;
+    let slots: Vec<[i32; 1]> = (0..users as i32).map(|s| [s]).collect();
+    let prompts: Vec<Vec<u32>> = (0..users).map(|u| (0..if u + 1 == users { 20 } else { 3 + u }).map(|i| tok(i, u)).collect()).collect();
+    let mut at: Vec<usize> = vec![0; users];
+    for slot in &slots {
+        step.release(slot)?;
+    }
+    let mut out = Vec::new();
+    let mut go = |step: &mut dyn crate::sched::ModelStep, what: String, rows: std::ops::Range<usize>, new: std::ops::Range<usize>| -> Result<()> {
+        for u in rows.clone() {
+            step.grow(slots[u][0], at[u] + 1)?;
+        }
+        for u in new.clone() {
+            step.grow(slots[u][0], prompts[u].len())?;
+        }
+        let r: Vec<Row> = rows.clone().map(|u| Row::new(tok(at[u], u + users), at[u], &slots[u])).collect();
+        let jobs: Vec<PrefillJob> = new.clone().map(|u| PrefillJob { pages: &slots[u], start: 0, tokens: &prompts[u], last: true }).collect();
+        match (r.is_empty(), jobs.is_empty()) {
+            (true, _) => drop(step.prefill_many(&jobs)?),
+            (_, true) => drop(step.decode(&r)?),
+            _ => drop(step.round(&r, &jobs)?),
+        }
+        rows.clone().for_each(|u| at[u] += 1);
+        new.clone().for_each(|u| at[u] = prompts[u].len());
+        out.push((what, (0..rows.len() + new.len()).map(|i| step.logits(i)).collect::<Result<_>>()?));
+        Ok(())
+    };
+    let first = users - 1;
+    go(step, format!("{first} prompts together"), 0..0, 0..first)?;
+    for i in 0..4 {
+        go(step, format!("step {i} of {first} rows"), 0..first, 0..0)?;
+    }
+    go(step, format!("{first} rows beside a prompt"), 0..first, first..users)?;
+    for i in 0..4 {
+        go(step, format!("step {i} of {users} rows"), 0..users, 0..0)?;
+    }
+    for slot in &slots {
+        step.release(slot)?;
+    }
+    Ok(out)
+}
+
+/// The first GPU's passes and gathers of one decode step of `users` sequences on `e`, each after a short prompt of its own: a gather in a graph replayed is not
+/// launched by itself and not counted.
+#[cfg(feature = "dev")]
+fn step_counts(e: &mut super::split::Run, users: usize) -> Result<(u64, u64)> {
+    use crate::conv::Gen;
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some((k, step)) = e.as_step(users)? else { return err("no scheduler's step") };
+    let slots: Vec<[i32; 1]> = (0..k as i32).map(|s| [s]).collect();
+    let mut rows = Vec::new();
+    for (i, slot) in slots.iter().enumerate() {
+        let p: Vec<u32> = (0..4 + i as u32 % 5).map(|t| 3 + t).collect();
+        let s = step.prefill(slot, 0, &p, true)?.ok_or_else(|| Error("a prompt with no sample".into()))?;
+        rows.push(Row::new(s.token, p.len(), slot));
+    }
+    let (p, g) = (PASSES.load(Relaxed), GATHERS.load(Relaxed));
+    step.decode(&rows)?;
+    Ok((PASSES.load(Relaxed) - p, GATHERS.load(Relaxed) - g))
+}
+
+/// `bench`'s decode steps of several users at once (`--users 1,4,8`): for each number, that many sequences prefilled with `prompt` tokens each, then `steps` steps
+/// of a row a sequence, timed on the host, each step's samples read and given to the next. A line a number: the time a step, the tokens a second of all users,
+/// the first GPU's passes and gathers a step (a replayed graph's gathers are not counted), and a digest of the tokens, by which two runs are compared.
+#[cfg(feature = "dev")]
+fn bench_users(what: &str, e: &mut super::split::Run, users: &[usize], prompt: usize, steps: usize) -> Result<()> {
+    use crate::conv::Gen;
+    use std::sync::atomic::Ordering::Relaxed;
+    // (the steps before the timed ones: the first of a kind makes its rooms)
+    const WARM: usize = 8;
+    let most = users.iter().copied().max().unwrap_or(1).max(1);
+    let Some((k, _)) = e.as_step(most)? else { return err("no scheduler's step") };
+    println!("{what}: {}", e.describe());
+    let Some((_, step)) = e.as_step(most)? else { return err("no scheduler's step") };
+    let slots: Vec<[i32; 1]> = (0..k as i32).map(|s| [s]).collect();
+    for &n in users {
+        if n == 0 || n > k {
+            println!("{what}: {n} users: not run, the GPUs hold {k} sequences at once");
+            continue;
+        }
+        let (mut last, mut told) = (Vec::new(), Vec::new());
+        for (i, slot) in slots[..n].iter().enumerate() {
+            let p: Vec<u32> = (0..prompt.max(1)).map(|t| 3 + ((t * 7919 + i * 104_729) % 997) as u32).collect();
+            let mut s = None;
+            for (at, c) in p.chunks(step.chunk().max(1)).enumerate() {
+                let start = at * step.chunk();
+                step.grow(slot[0], start + c.len())?;
+                s = step.prefill(slot, start, c, start + c.len() == p.len())?;
+            }
+            last.push(s.ok_or_else(|| Error("a prompt with no sample".into()))?.token);
+        }
+        let (mut t0, mut p0, mut g0) = (Instant::now(), 0, 0);
+        for i in 0..WARM + steps {
+            if i == WARM {
+                (t0, p0, g0) = (Instant::now(), PASSES.load(Relaxed), GATHERS.load(Relaxed));
+            }
+            let pos = prompt.max(1) + i;
+            for slot in &slots[..n] {
+                step.grow(slot[0], pos + 1)?;
+            }
+            let rows: Vec<Row> = last.iter().zip(&slots).map(|(&t, slot)| Row::new(t, pos, slot)).collect();
+            last = step.decode(&rows)?.into_iter().map(|s| s.token).collect();
+            told.extend(last.iter().flat_map(|t| t.to_le_bytes()));
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / steps.max(1) as f64;
+        let each = |now: u64, before: u64| (now - before) as f64 / steps.max(1) as f64;
+        println!(
+            "{what}: {n} users: {ms:.3} ms a step, {:.1} tokens/s, {:.2} passes and {:.2} gathers launched a step, tokens {}",
+            n as f64 * 1e3 / ms,
+            each(PASSES.load(Relaxed), p0),
+            each(GATHERS.load(Relaxed), g0),
+            crate::chunks::hash(&told)[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        for slot in &slots[..n] {
+            step.release(slot)?;
         }
     }
     Ok(())
@@ -1087,6 +1441,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
 
 /// `tpbench DIR [--tp 0,1] [--split CUT --devices 0,1] [--steps 128] [--ctx 4096]` (development): decode steps' time, a token after another (each step's sample read),
 /// with every layer across the GPUs of `--tp` and, where `--split` is given, split by layers over `--devices` as well; the tokens of each, the same where they agree.
+/// `--users 1,4,8 [--prompt-tokens 64]`: decode steps of that many sequences at once instead (`bench_users`), across the GPUs of `--tp`, or on one with `--one`.
 #[cfg(feature = "dev")]
 pub fn bench(a: &crate::args::Args) -> Result<()> {
     use super::split::{open, open_tp, split_args, tp_args, Run};
@@ -1112,6 +1467,15 @@ pub fn bench(a: &crate::args::Args) -> Result<()> {
         println!("{what}: {ms:.2} ms a step ({:.1} tokens/s) over {steps} steps, {g} gathers a pass", 1e3 / ms);
         Ok(toks)
     };
+    if let Some(v) = a.flag("users") {
+        let users = v.split(',').map(|x| x.trim().parse::<usize>().map_err(|_| Error(format!("--users {v}: numbers of users")))).collect::<Result<Vec<_>>>()?;
+        let gpus = tp_args(a)?.unwrap_or_else(|| vec![0, 1]);
+        let (what, mut e) = match a.has("one") {
+            true => (format!("GPU {}", gpus[0]), open(dir, &Opts { device: gpus[0], ..o.clone() }, &[], &[gpus[0]])?),
+            false => (format!("across GPUs {gpus:?}"), open_tp(dir, &o, &gpus)?),
+        };
+        return bench_users(&what, &mut e, &users, a.num("prompt-tokens", 64)?, steps);
+    }
     // (--one: the model on one GPU alone, the step the formula of src/ceiling.rs is checked against)
     // (GLYD_TP_EMULATE=N in a development build: the one GPU loads and runs as the first of N would, gathers left out: Comm::emulated)
     if let Some(n) = crate::tune!("GLYD_TP_EMULATE").and_then(|v| v.parse::<usize>().ok()).filter(|_| a.has("one")) {
@@ -1291,4 +1655,84 @@ pub fn gather_bench(a: &crate::args::Args) -> Result<()> {
         println!("{m:5} rows x {sl:5} a GPU ({:8.1} KB a GPU): {p:7.1} us / {gr:7.1} us", (m * sl * 2) as f64 / 1e3);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A group of `gpus` threads that answer as GPUs would, no model in them: what each was told of a step is sent to the receiver beside it, and a row's
+    /// sample is its token and 100 more, the first GPU's alone right.
+    fn group(gpus: usize) -> (Tp, Vec<Receiver<String>>) {
+        let (mut w, mut told) = (Vec::new(), Vec::new());
+        for rank in 0..gpus {
+            let (tx, crx) = channel::<Cmd>();
+            let (otx, rx) = channel::<Out>();
+            let (say, heard) = channel();
+            let h = std::thread::spawn(move || {
+                let sample = |t: u32| Sample { token: t + 100 * (rank == 0) as u32, logit: rank as f32, logprob: None };
+                while let Ok(c) = crx.recv() {
+                    let (what, out) = match c {
+                        Cmd::Round(b) => {
+                            let rows = b.rows.iter().map(|r| sample(r.1)).collect();
+                            let ends = b.chunks.iter().map(|c| c.3.then(|| sample(c.2[c.2.len() - 1]))).collect();
+                            (format!("round of {} rows and {} chunks", b.rows.len(), b.chunks.len()), Out::Stepped(Ok((rows, ends))))
+                        }
+                        Cmd::Rows { slot, tokens, .. } => (format!("rows of {slot}"), Out::Passed(Ok(Some(sample(tokens[0]))))),
+                        Cmd::Fresh(_) => ("fresh".into(), Out::Done(Ok(()))),
+                        _ => ("another".into(), Out::Done(Ok(()))),
+                    };
+                    if say.send(what).is_err() || otx.send(out).is_err() {
+                        break;
+                    }
+                }
+            });
+            w.push(Worker { tx: Some(tx), rx, h: Some(h) });
+            told.push(heard);
+        }
+        // (a place's GPU is asked nothing: one GPU reaches itself)
+        let mut tp = Tp::of(w, 256, 1024, Vec::new(), Group::new(&vec![0; gpus]));
+        tp.more = vec![0; 7];
+        (tp, told)
+    }
+
+    /// A decode step of several users is one command to each GPU, not one a user, and its samples are the first GPU's in the step's order, whatever the slots'.
+    #[test]
+    fn a_step_of_many_rows_is_one_command_a_gpu() {
+        for gpus in [2, 4] {
+            let (mut tp, told) = group(gpus);
+            // (each slot's prompt: its sample asked for of all but the last, which goes on)
+            let slots: Vec<[i32; 1]> = [5, 0, 7, 2, 1].map(|s| [s]).to_vec();
+            let prompts: Vec<Vec<u32>> = (0..5).map(|i| (0..3 + i).collect()).collect();
+            let jobs: Vec<PrefillJob> =
+                slots.iter().zip(&prompts).enumerate().map(|(i, (pages, t))| PrefillJob { pages, start: 0, tokens: t, last: i < 4 }).collect();
+            let (none, ends) = tp.round(&[], &jobs).unwrap();
+            assert!(none.is_empty());
+            assert_eq!(ends.iter().map(|s| s.map(|s| s.token)).collect::<Vec<_>>(), [Some(102), Some(103), Some(104), Some(105), None]);
+            // (four rows that decode beside the rest of the fifth's prompt)
+            let rows: Vec<Row> = (0..4).map(|i| Row::new(40 - i as u32, prompts[i].len(), &slots[i])).collect();
+            let rest = [PrefillJob { pages: &slots[4], start: prompts[4].len(), tokens: &[9, 8], last: true }];
+            let (got, end) = tp.round(&rows, &rest).unwrap();
+            assert_eq!(got.iter().map(|s| (s.token, s.logit)).collect::<Vec<_>>(), [(140, 0.0), (139, 0.0), (138, 0.0), (137, 0.0)]);
+            assert_eq!(end[0].map(|s| s.token), Some(108));
+            for heard in &told {
+                assert_eq!(heard.try_iter().collect::<Vec<_>>(), ["round of 0 rows and 5 chunks", "round of 4 rows and 1 chunks"]);
+            }
+            // (what each sequence holds after: its prompt and a token a step; a row at another place is refused before any GPU is told)
+            assert_eq!([5, 0, 7, 2, 1, 3].map(|s| tp.held_of(s)), [4, 5, 6, 7, 9, 0]);
+            assert!(tp.round(&[Row::new(1, 3, &[5])], &[]).is_err());
+            assert!(told.iter().all(|heard| heard.try_iter().count() == 0));
+        }
+    }
+
+    /// Where the group keeps a pass a sequence, the same step is a command a row and one more to every GPU, the samples in the step's order as well.
+    #[test]
+    fn a_step_kept_a_pass_a_row_gives_its_samples_in_order() {
+        let (mut tp, told) = group(2);
+        let got = tp.decode(&[(3, 7, 0), (0, 6, 0), (6, 5, 0)]).unwrap();
+        assert_eq!(got.iter().map(|s| s.token).collect::<Vec<_>>(), [107, 106, 105]);
+        for heard in &told {
+            assert_eq!(heard.try_iter().collect::<Vec<_>>(), ["rows of 6", "rows of 0", "rows of 3", "fresh"]);
+        }
+    }
 }

@@ -697,19 +697,22 @@ impl Dyn {
         if !exact() {
             return Ok(());
         }
-        let way = match self.exact_way() {
-            Ok(w) => w,
-            Err(why) => return err(exact_refused(&why)),
-        };
-        self.exact_one = way == ExactWay::OneAPass;
+        // (on a GPU of a group the way is the group's, told to every GPU before this: `take_exact_part`)
+        if super::tp::comm().is_none() {
+            let way = match self.exact_way() {
+                Ok(w) => w,
+                Err(why) => return err(exact_refused(&why)),
+            };
+            self.exact_one = way == ExactWay::OneAPass;
+        }
         EXACT_WAY.store(if self.exact_one { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
     /// On a GPU of several that hold the model together (a stage of its layers, or a slice of every layer): whether its part's rows are held to the bit as the
-    /// batched way holds them (`batched_refusal`), or a refusal in words where neither way holds. A step across GPUs passes one sequence at a time and keeps no
-    /// finished prompt, so a reply is the reply alone either way; the way picks the kernels, which are to be those one GPU picks: every GPU's word is asked, then
-    /// told to all (`take_exact_part`).
+    /// batched way holds them (`batched_refusal`), or a refusal in words where neither way holds. Stages pass one sequence at a time, and either keeps no finished
+    /// prompt, so there a reply is the reply alone either way; the way picks the kernels, which are to be those one GPU picks, and every layer across the GPUs a
+    /// step in one pass where it is the batched way's (`rows_apart`): every GPU's word is asked, then told to all (`take_exact_part`).
     ///
     /// Refused where a slice's product is cut otherwise than the whole matrix's: the FP8 format's, whose grid is of the rows it is given.
     pub(super) fn exact_part(&self) -> Result<bool> {
@@ -737,7 +740,7 @@ impl Dyn {
     /// The way every GPU of the model takes (`exact_part`): the batched way's kernels, or one a pass's.
     pub(super) fn take_exact_part(&mut self, batched: bool) {
         self.exact_one = !batched;
-        // (what a server says of itself: a sequence a pass, nothing kept)
+        // (what a server says of itself: a sequence a pass, nothing kept; every layer across the GPUs says its own where its steps are one pass, `serve_rows`)
         EXACT_WAY.store(2, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -1313,7 +1316,6 @@ impl Dyn {
             None => 0,
         };
         let (free, _) = self.dev.mem_info()?;
-        const KEEP: usize = 512 << 20;
         // (and what the vision tower takes for an image of the most pixels, where the model reads images: src/dynamic/images.rs)
         let tower = self.vis.as_ref().map_or(0, |v| v.reserve);
         let room = (free.saturating_sub(KEEP + tab_bytes + once + tower) as f64 * self.share) as usize;
@@ -1616,6 +1618,81 @@ impl Dyn {
     pub(crate) fn rows_exact(&self) -> bool {
         let d = &self.big.d;
         !d.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_)))
+    }
+
+    /// Why a decode step of several sequences is a pass a sequence on this engine, in words; None where one pass takes all their rows (`decode_rows`; a group of
+    /// GPUs asks every one's before its first step: `apart_across`).
+    pub(super) fn rows_apart(&self) -> Option<&'static str> {
+        if !self.batchable() {
+            Some("it drafts with a model or a head of its own, runs in stages, or has an operation that keeps a sequence's data outside its keys, values and states")
+        } else if !self.prompts_together() && !self.rows_exact() {
+            Some("every reply is to be the reply alone to the last bit, and a product over the experts groups the rows of a pass by expert, which changes a row's last bits")
+        } else {
+            None
+        }
+    }
+
+    /// `rows_apart` on a GPU of a group that holds every layer across them (src/dynamic/tp.rs), for `users` sequences: beside this engine's own reasons, an expert
+    /// cache across the group, and a GPU whose free memory does not hold the pools (`page`, which gives the rings back before it asks). Asked after the
+    /// head's rows are made (`set_head_rows`) and before any other room of the sequences is.
+    pub(super) fn apart_across(&self, users: usize) -> Result<Option<String>> {
+        if let Some(why) = self.rows_apart() {
+            return Ok(Some(why.into()));
+        }
+        let Some(c) = super::tp::comm() else { return Ok(None) };
+        if c.caches() {
+            return Ok(Some("its experts are in a cache across the GPUs, whose places are planned for one sequence's calls".into()));
+        }
+        let r = SeqRoom::of(&self.big.d, self.ctx, self.chunk);
+        let (more, now) = (users.saturating_sub(1) as u64, (self.kc.bytes + self.vc.bytes) as u64);
+        // (what the GPU is to have beside what it holds: the pools of every user's whole context and their tables in place of the one sequence's rings, or a
+        // ring more for each; and each later sequence's states)
+        let (need, back) = if self.pageable() {
+            let tables = (users * r.per.len() * self.ctx.div_ceil(BLOCK) * 4) as u64;
+            (r.budget_of(users) + r.block.iter().sum::<u64>() + tables + more * r.state, now)
+        } else {
+            (more * (now + r.state), 0)
+        };
+        // (two places of the group on one GPU, a check's, each take it)
+        let (free, places) = (self.dev.mem_info()?.0 as u64, c.places_here());
+        if places * need + KEEP as u64 > free + places * back {
+            let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+            return Ok(Some(format!(
+                "the keys, values and states of {users} sequences in one pass take {:.0} MiB and {:.0} MiB kept free, and the GPU has {:.0} MiB",
+                mib(places * need),
+                mib(KEEP as u64),
+                mib(free + places * back)
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Room for `users` sequences on a GPU of a group that holds every layer across them, made as one GPU's (`serve_rows`), and what the scheduler asks of a step
+    /// on it. The group's plan counts every user's whole context on every GPU (src/plan.rs `across_users`), so the pools are made to hold it: no step then finds
+    /// them short on one GPU and not on another.
+    pub(super) fn serve_across(&mut self, users: usize) -> Result<super::tp::Shape> {
+        self.take_plan(users, SeqRoom::of(&self.big.d, self.ctx, self.chunk).most_bytes(users));
+        let seqs = self.serve_rows(users)?.ok_or_else(|| crate::ffi::Error("an engine of a group of GPUs that holds no scheduler's step".into()))?;
+        Ok(super::tp::Shape {
+            seqs,
+            chunk: ModelStep::chunk(self),
+            prompts: ModelStep::prefill_rows(self),
+            short: ModelStep::prefill_together(self),
+            shared: ModelStep::prefill_shared(self),
+            one_step: ModelStep::one_step(self),
+            graphs: self.rows_top().unwrap_or(0),
+        })
+    }
+
+    /// Steps of several rows that decode run eager from here on: in a group of GPUs where one could not capture them, whose padded rows the others' gathers
+    /// would wait for (src/dynamic/tp.rs).
+    pub(super) fn rows_eager_only(&mut self) -> Result<()> {
+        self.dev.sync()?;
+        self.rgraphs.clear();
+        if let Some(rt) = self.paged.as_mut().and_then(|pg| pg.rows.as_mut()) {
+            rt.graphs = false;
+        }
+        Ok(())
     }
 
     /// The least window of the layers whose attention slides (none: every layer reads the whole sequence).
@@ -2262,12 +2339,7 @@ impl Dyn {
     fn rows_top(&self) -> Option<usize> {
         let rt = self.paged.as_ref()?.rows.as_ref().filter(|rt| rt.graphs)?;
         // (a traced pass runs eager: no graph holds a layer's end)
-        if self.graphs_off.get()
-            || super::tp::comm().is_some()
-            || crate::hb_usage::recording()
-            || self.tracing()
-            || crate::tune!("GLYD_ENGINE_ROWS_GRAPH").is_some_and(|v| v == "0")
-        {
+        if self.graphs_off.get() || crate::hb_usage::recording() || self.tracing() || crate::tune!("GLYD_ENGINE_ROWS_GRAPH").is_some_and(|v| v == "0") {
             return None;
         }
         let most = self.head_room().min(rt.rows).min(self.chunk);
@@ -2428,10 +2500,12 @@ impl Dyn {
             self.page(users, None)?;
             self.cache_full = Some(self.cache_bytes());
             self.add_seqs(users - 1)?;
-            // (the room in the host store for the images of the sequences sent back for room: as the plan sizes it, from what the computer has free now that the
-            // experts' host tier is in it)
-            self.swap_room(crate::plan::swap_area(self.swap_backs() as u64, crate::offload::host_memory()) as usize)?;
-            self.make_lanes()?;
+            if super::tp::comm().is_none() {
+                // (the room in the host store for the images of the sequences sent back for room: as the plan sizes it, from what the computer has free now that the
+                // experts' host tier is in it. Not on a GPU of a group, whose pools hold every sequence whole: none is sent back)
+                self.swap_room(crate::plan::swap_area(self.swap_backs() as u64, crate::offload::host_memory()) as usize)?;
+                self.make_lanes()?;
+            }
             self.reserve_draw_rooms()?;
             self.capture_rows()?;
             self.capture_pieces()?;
@@ -2439,8 +2513,6 @@ impl Dyn {
         }
         let per = (self.kc.bytes + self.vc.bytes + states * (1 + marks as usize)).max(1);
         let (free, _) = self.dev.mem_info()?;
-        // (room kept for the products' workspaces and the driver)
-        const KEEP: usize = 512 << 20;
         let fit = ((free.saturating_sub(KEEP + states * marks as usize) as f64 * self.share) as usize / per).min(users - 1);
         // (the plan's sequences, each its own rings (`SeqRoom::own_seqs`): a GPU that holds fewer refuses the plan, which promised more than this engine holds)
         let more = match self.planned {
@@ -2458,7 +2530,9 @@ impl Dyn {
             self.mark_room(more + 1)?;
         }
         self.add_seqs(more)?;
-        self.make_lanes()?;
+        if super::tp::comm().is_none() {
+            self.make_lanes()?;
+        }
         self.reserve_draw_rooms()?;
         self.capture_pieces()?;
         Ok(Some(more + 1))
@@ -2543,6 +2617,14 @@ impl Dyn {
 
 /// The prompt tokens a step takes beside any number of rows, so that a prompt moves while many sequences decode.
 const STEP_LEAST: usize = 16;
+
+/// The GPU memory left free beside the sequences' pools or rings, for the products' workspaces and the driver (`Dyn::page`, `Dyn::serve_rows`).
+const KEEP: usize = 512 << 20;
+
+/// `ModelStep::prompt_budget` of an engine whose passes hold `chunk` rows, `rows` of them rows that decode.
+pub(super) fn prompt_budget(chunk: usize, rows: usize) -> usize {
+    Dyn::step_tokens().unwrap_or(chunk).saturating_sub(rows).max(STEP_LEAST).min(chunk.saturating_sub(rows))
+}
 
 /// The most rows of a pass whose products give every row the bits of its own pass (the kernels change past it: `glyd-engine roundcheck` measures it on every family).
 pub(crate) const EXACT_ROWS: usize = 16;
@@ -3293,7 +3375,7 @@ impl Dyn {
         if rows.len() > self.head_room() {
             return err(format!("a step of {} rows, where the head holds {}", rows.len(), self.head_room()));
         }
-        if rows.len() == 1 || !self.batchable() || (!self.prompts_together() && !self.rows_exact()) {
+        if rows.len() == 1 || self.rows_apart().is_some() {
             // (one sequence's step as a reply alone takes it, its graph where it has one, on the blocks the scheduler's growth took; several one after another, the last
             // first, each one's head row (logits, token, largest) moved to its place in the head's rows before the next step writes its own over the first)
             let mut out = vec![None; rows.len()];
@@ -3492,7 +3574,7 @@ impl ModelStep for Dyn {
         Self::one_step_asked() && self.batchable() && self.prompts_together()
     }
     fn prompt_budget(&self, rows: usize) -> usize {
-        Self::step_tokens().unwrap_or(self.chunk).saturating_sub(rows).max(STEP_LEAST).min(self.chunk.saturating_sub(rows))
+        prompt_budget(self.chunk, rows)
     }
     /// The rows that decode and the prompts' chunks in one pass (`pass`: a row is a chunk of one token whose sample is asked for): the rows' samples, then the samples of the chunks that are
     /// `last`, the head's rows in that order. Rows alone are the decode step as it is (one row: its graph), chunks alone the prompt pass.
@@ -3765,9 +3847,9 @@ impl ModelStep for Dyn {
     /// GLYD_ENGINE_BATCH_PREFILL=0 or exact replies held one a pass (`ExactWay::OneAPass`), where every reply is to be the reply alone bit for bit: a turn that goes on
     /// in a kept slot runs the rest of its prompt in a pass of fewer rows than the whole prompt's, which is another kernel's (the module's note).
     /// Nor a model whose attention's window keeps the prompt (`kinds::Attn::PROMPT_KEPT_NOT_KEPT`): the keys and values of a token it wrote are not those of
-    /// the same token in a later request's prompt.
+    /// the same token in a later request's prompt. Nor a GPU of a group that holds every layer across them, whose step keeps none (`split::Run`).
     fn keeps(&self) -> bool {
-        marks_kept() && !self.exact_one && self.draft.is_none() && !super::keeps_prompt(&self.big.d)
+        marks_kept() && !self.exact_one && self.draft.is_none() && !super::keeps_prompt(&self.big.d) && super::tp::comm().is_none()
     }
     /// A drafted model's decode of its one sequence: a drafting round (`spec_round`), as a reply alone runs it; else, where prompt lookup is on (`set_lookup`), a
     /// round of its drafts where it finds any (`lookup_round`).
