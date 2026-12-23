@@ -321,7 +321,7 @@ mod tests {
     const HD: usize = 8;
 
     fn rope() -> Rope {
-        Rope { theta: 10000.0, dim: 4, freqs: 2, freq_dim: 4, style: RopeStyle::Interleaved, scaling: RopeScaling::None, mrope: None }
+        Rope { theta: 10000.0, dim: 4, freqs: 2, freq_dim: 4, style: RopeStyle::Interleaved, scaling: RopeScaling::None, mrope: None, alternate: false }
     }
 
     /// A V4.1 compressed attention of 2 heads of 8 (K = V), compressing by `ratio`, with an indexer of 2 heads of 8 keeping 2 entries where

@@ -1161,6 +1161,10 @@ pub mod part {
     ];
     /// Where the tower's tensors are.
     pub const VISION_AT: &str = "model.visual";
+    /// Ling 3's projector (`linear_proj`, beside the tower: `kinds::VisionDesc::mid`): the merger's two products under its own names.
+    pub const LING_PROJECTOR: Roles = &[("merge_up", "0.weight"), ("merge_up_bias", "0.bias"), ("merge_down", "2.weight"), ("merge_down_bias", "2.bias")];
+    /// Where Ling 3's projector's tensors are.
+    pub const LING_PROJECTOR_AT: &str = "linear_proj";
 
     // ---- LFM3-VL's vision tower (`kinds::TowerDesc`), under `model.vision_tower`, and its projector, under `model.multi_modal_projector`
     /// The tower's own roles: the patch product and its norm.

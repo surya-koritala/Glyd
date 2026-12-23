@@ -16,7 +16,7 @@
 //!                                            token, at the bound (the kind's: kl:1e-4:2.5e-4:0.85); --expect-apart: a pass where they are past it (a check that must tell them apart)
 //!   visioncheck sched DIR IMAGE IMAGE [--tokens N]   prompts with and without images through the common scheduler at once, each against itself alone (`conv::Gen::reply`), and a second
 //!                                            turn about an image already read; GLYD_ENGINE_BATCH_PREFILL=0 holds them to the bit
-//!   visioncheck rope DIR IMAGE               the keys the attention and the indexer's pools turned at an image prompt's M-RoPE positions, angle by angle against the same prompt's at
+//!   visioncheck rope DIR IMAGE               the keys the attention (a latent one's shared key part) and the indexer's pools turned at an image prompt's M-RoPE positions, angle by angle against the same prompt's at
 //!                                            each row's own position
 //!   visioncheck split DIR IMAGE [--split C] [--devices G,G]   the image prompt's logits and the text's, one GPU against the layers cut into stages, bit for bit
 //!   visioncheck repeat DIR IMAGE [--times N] [--engines E] [--split C --devices G,G] [--places P] [--mode M]   the image prompt and a text prompt of a chunk of more than 64
@@ -202,22 +202,8 @@ pub(crate) fn tower_case(what: &str, dir: &Path, v: &VisionDesc, roles: &VisionR
     let tower = Tower::open(dir, v, roles, &dev)?;
     let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
     let reference = RefTower::load(v, roles, &|n| crate::runtime::reference::model::checkpoint_tensor(&ck, n))?;
-    let prep = Prep {
-        min_pixels: 65536,
-        max_pixels: 1 << 20,
-        image_token: v.image_token,
-        patch: v.patch,
-        merge: v.merge,
-        frames: v.frames,
-        place: v.place,
-        tiles: None,
-        slices: None,
-        tokens: None,
-        newline: false,
-        pixtral: None,
-        grid: None,
-        glm: None,
-    };
+    // (the image as the server reads it: the release's own processor's settings, its mean and deviation)
+    let prep = Prep::load(dir, v, Some(1 << 20))?;
     println!(
         "{what}: {} blocks of {} heads of {} ({}), {} neurons, a table of {} a side, rows of {}{}",
         v.blocks,
@@ -311,10 +297,17 @@ fn tower(a: &Args) -> Result<()> {
     }
     let (v, roles) = crate::vision::described(dir)?.ok_or_else(|| Error(format!("{}: no vision tower", dir.display())))?;
     let first = tower_case("the release's tower", dir, &v, &roles, &images, a.flag("out").map(Path::new))?;
+    // (the merger's rows between its products: a block of patches' row, or, as the release's where a projector has its own width, another)
+    let mid = if v.mid == v.hidden * v.merge * v.merge { 256 * v.merge * v.merge } else { 640 };
     // (a tower of other shapes: four heads of 64, three blocks, 640 neurons, a table of 16 a side, rows of 512, the MLP's GELU erf's: no shape of the kernels' is the release's alone)
-    let v2 = VisionDesc { blocks: 3, hidden: 256, heads: 4, inter: 640, act: Act::Gelu, table: 16, out: 512, image_token: 0, deep: Vec::new(), ..v.clone() };
+    let v2 =
+        VisionDesc { blocks: 3, hidden: 256, heads: 4, inter: 640, act: Act::Gelu, table: 16, out: 512, image_token: 0, deep: Vec::new(), mid, ..v.clone() };
     let tmp = std::env::temp_dir().join(format!("glyd-visioncheck-{}", std::process::id()));
     io(std::fs::create_dir_all(&tmp), &tmp)?;
+    let settings = PREPROCESSOR
+        .replace("\"patch_size\": 16", &format!("\"patch_size\": {}", v.patch))
+        .replace("\"merge_size\": 2", &format!("\"merge_size\": {}", v.merge));
+    io(std::fs::write(tmp.join("preprocessor_config.json"), settings), &tmp)?;
     let at = crate::runtime::names::part::VISION_AT;
     let roles2 = VisionRoles {
         own: crate::runtime::names::roles(crate::runtime::names::part::VISION, at, 0, crate::runtime::names::all),
@@ -330,9 +323,9 @@ fn tower(a: &Args) -> Result<()> {
         ("pos", vec![v2.table * v2.table, h]),
         ("merge_norm", vec![h]),
         ("merge_norm_bias", vec![h]),
-        ("merge_up", vec![m, m]),
-        ("merge_up_bias", vec![m]),
-        ("merge_down", vec![v2.out, m]),
+        ("merge_up", vec![v2.mid, m]),
+        ("merge_up_bias", vec![v2.mid]),
+        ("merge_down", vec![v2.out, v2.mid]),
         ("merge_down_bias", vec![v2.out]),
     ] {
         shapes.insert(roles2.tensor(None, r)?.to_string(), s);
@@ -366,12 +359,19 @@ fn tower(a: &Args) -> Result<()> {
 }
 
 /// The executor on the model in `dir` as its server loads it (src/dynamic/qwen4x.rs `load_cached`): the matrices lossless, its experts from its pack with a place for
-/// each (none computed by the host), up to `users` sequences.
+/// each (none computed by the host), up to `users` sequences. A model with no pack beside it (`logitsmodel CASE DIR --servable`'s) by its description's loader,
+/// whole on the GPU.
 fn engine(dir: &Path, users: usize) -> Result<crate::dynamic::Dyn> {
     use crate::dynamic::qwen4x::{load_cached, Caching, PackMode};
     let o = crate::dynamic::Opts { ctx: 4096, chunk: 128, graph: true, device: 0, layout: None };
-    let k = Caching::new(&dir.join("pack"), PackMode::Best, users);
-    let e = load_cached(dir, &o, &k)?;
+    let e = if dir.join("pack").is_dir() {
+        load_cached(dir, &o, &Caching::new(&dir.join("pack"), PackMode::Best, users))?
+    } else {
+        let l = crate::dynamic::split::loader(&crate::runtime::describe::describe_dir(dir)?.0)?;
+        let m = crate::runtime::config::ModelConfig::load(dir)?;
+        let layers = (l.ends)(dir, &m)?.0;
+        (l.stage)(dir, &m, &o, crate::dynamic::Stage::whole(layers), None)?
+    };
     if !e.sees() {
         return err(format!("{}: the executor opened no vision tower", dir.display()));
     }
@@ -663,7 +663,8 @@ fn compare(a: &Args) -> Result<()> {
 /// each row's own position (`Dyn::plain_positions`): the layers before the first attention are no position's, so each pair of a key is the other run's turned by
 /// the difference of the two angles. Held at the attention kind's bound (the largest difference over the layer's largest magnitude, 2e-2); the same keys taken as
 /// turned by no difference, and with every angle turning by the temporal position alone, must be past it (what the check tells apart), and the rows before the
-/// first image the same bits.
+/// first image the same bits. A later layer reads rows the first attention's turns have changed already, so its keys are the other run's turned only where
+/// their pairs' lengths, which no turn changes, are the same within the bound: else it is said and not compared.
 fn rope(a: &Args) -> Result<()> {
     let dir = Path::new(a.need(2, "DIR")?);
     let image = a.need(3, "IMAGE")?;
@@ -672,9 +673,9 @@ fn rope(a: &Args) -> Result<()> {
     let img = Arc::new(prep.image(&io(std::fs::read(image), Path::new(image))?)?);
     let (ids, _) = prompt_ids(dir, true)?;
     let ids = crate::vision::expand(&ids, prep.image_token, std::slice::from_ref(&img))?;
-    let (pos, _) = crate::vision::positions(&ids, prep.image_token, &[img.grid()])?;
+    let (pos, _) = crate::vision::positions(&ids, prep.image_token, &[img.grid()], prep.centred)?;
     let first = ids.iter().position(|&t| t == prep.image_token).unwrap_or(ids.len());
-    let mut keys = |plain: bool| -> Result<Vec<(String, usize, usize, usize, usize, f64, usize, Vec<u16>)>> {
+    let mut keys = |plain: bool| -> Result<Vec<crate::dynamic::Turned>> {
         e.plain_positions(plain);
         e.reset()?;
         e.set_images(&ids, std::slice::from_ref(&img))?;
@@ -685,21 +686,24 @@ fn rope(a: &Args) -> Result<()> {
     e.plain_positions(false);
     let r = crate::runtime::describe::describe_dir(dir)?.0;
     let mrope = r.desc.blocks.iter().find_map(|b| {
-        if let crate::runtime::kinds::Body::Mixer(crate::runtime::kinds::Mixer::Attention(a)) = &b.body {
-            a.rope.clone()
-        } else {
-            None
+        use crate::runtime::kinds::{Body, Mixer};
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => a.rope.clone(),
+            Body::Mixer(Mixer::Mla(a)) => a.rope.clone(),
+            _ => None,
         }
     });
     let mrope = mrope.ok_or_else(|| Error("no attention's rotary".into()))?;
     let f = |w: u16| f32::from_bits((w as u32) << 16) as f64;
     let mut ok = true;
-    for ((what, width, head, span, pairs, theta, covers, a), (_, _, _, _, _, _, _, b)) in m.iter().zip(&p) {
+    for (nth, (t, plain)) in m.iter().zip(&p).enumerate() {
+        let crate::dynamic::Turned { what, width, head, at: from, span, pairs, interleaved, theta, covers, rows: a } = t;
+        let b = &plain.rows;
         let inv: Vec<f64> = (0..*pairs).map(|i| (1.0f32 / (*theta as f32).powf((2 * i) as f32 / *span as f32)) as f64).collect();
         let rows = a.len() / width;
         let scale = a.iter().fold(0f64, |x, &w| x.max(f(w).abs()));
         // (each row's error against b turned by the difference of the angles, by none, and by the temporal position's alone)
-        let (mut err_m, mut err_none, mut err_t, mut same_before) = (0f64, 0f64, 0f64, true);
+        let (mut err_m, mut err_none, mut err_t, mut err_len, mut same_before) = (0f64, 0f64, 0f64, 0f64, true);
         for row in 0..rows {
             let at = row * covers;
             let pm = pos[at];
@@ -707,9 +711,9 @@ fn rope(a: &Args) -> Result<()> {
                 same_before &= a[row * width..(row + 1) * width] == b[row * width..(row + 1) * width];
             }
             for h in 0..width / head {
-                let o = row * width + h * head;
+                let o = row * width + h * head + from;
                 for (i, &w) in inv.iter().enumerate() {
-                    let (j, k) = (o + i, o + i + span / 2);
+                    let (j, k) = if *interleaved { (o + 2 * i, o + 2 * i + 1) } else { (o + i, o + i + span / 2) };
                     let turn = |d: f64| {
                         let (c, s) = ((d * w).cos(), (d * w).sin());
                         (f(b[j]) * c - f(b[k]) * s, f(b[k]) * c + f(b[j]) * s)
@@ -718,10 +722,17 @@ fn rope(a: &Args) -> Result<()> {
                     err_m = err_m.max(far(turn(pm[mrope.mrope_axis(i)] as f64 - at as f64)));
                     err_none = err_none.max(far(turn(0.0)));
                     err_t = err_t.max(far(turn(pm[0] as f64 - at as f64)));
+                    err_len = err_len.max((f(a[j]).hypot(f(a[k])) - f(b[j]).hypot(f(b[k]))).abs());
                 }
             }
         }
-        let (em, en, et) = (err_m / scale, err_none / scale, err_t / scale);
+        let (em, en, et, el) = (err_m / scale, err_none / scale, err_t / scale, err_len / scale);
+        if nth > 0 && el > BLOCK_BOUND as f64 && same_before {
+            println!(
+                "ok   {what}: {rows} rows; not compared: its keys differ before any turn (their pairs' lengths by {el:.3e}, past {BLOCK_BOUND:.0e}), the layers before it having turned; the rows before the image are the same bits"
+            );
+            continue;
+        }
         let pass = em <= BLOCK_BOUND as f64 && en > BLOCK_BOUND as f64 && et > BLOCK_BOUND as f64 && same_before;
         ok &= pass;
         println!(

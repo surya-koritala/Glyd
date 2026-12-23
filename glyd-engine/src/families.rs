@@ -1104,6 +1104,7 @@ fn every_template_is_derived_or_its_difference_listed() {
         ("Kimi-K3", "", crate::chat::KIMI_CHAT.to_string(), Refused("no marks between"), Some(("<|sep|>", "<|close|>")), Some(("```json", "```"))),
         ("North", "chat_north.jinja", file("chat_north.jinja"), Refused("writes no tool call"), None, None),
         ("Ling 3", "chat_ling3.jinja", file("chat_ling3.jinja"), Same(Row::glm), tr, tools),
+        ("Intern-S2-Mobius", "chat_intern_s2_mobius.jinja", file("chat_intern_s2_mobius.jinja"), Same(Row::xml), tr, tools),
         ("Flint", "chat_flint.jinja", file("chat_flint.jinja"), Only, tr, tools),
         ("Beam", "chat_beam.jinja", file("chat_beam.jinja"), Only, Some(("<|message|>", "<|end|>")), None),
         ("Domyn Edge", "chat_domyn_edge.jinja", file("chat_domyn_edge.jinja"), Same(Row::xml), tr, tools),

@@ -1898,7 +1898,7 @@ mod tests {
     fn a_dash_router_row_is_bf16_at_three_points_by_hand() {
         use crate::runtime::kinds::{RopeScaling, RopeStyle};
         let n = Norm::rms_plus_one(0.0);
-        let r = Rope { theta: 1e4, dim: 2, freqs: 1, freq_dim: 2, style: RopeStyle::Half, scaling: RopeScaling::None, mrope: None };
+        let r = Rope { theta: 1e4, dim: 2, freqs: 1, freq_dim: 2, style: RopeStyle::Half, scaling: RopeScaling::None, mrope: None, alternate: false };
         let row = |prod: [f32; 2], w: [f32; 2], pos: u32| dash_router_row(&n, &w, &r, &[1.0], 1.0, &prod, pos);
         let (a, b) = (217.0 / 256.0, 145.0 / 128.0);
         // (the normed value)
@@ -1934,7 +1934,8 @@ mod tests {
     fn a_score_at_the_entmax_edge_reads_the_same_bias_on_both_sides() {
         use crate::runtime::kinds::{RopeScaling, RopeStyle};
         let (dim, block, pos, eps) = (128usize, 32usize, 163usize, 1e-6f32);
-        let r = Rope { theta: 1e4, dim, freqs: dim / 2 - 1, freq_dim: dim - 2, style: RopeStyle::Half, scaling: RopeScaling::None, mrope: None };
+        let r =
+            Rope { theta: 1e4, dim, freqs: dim / 2 - 1, freq_dim: dim - 2, style: RopeStyle::Half, scaling: RopeScaling::None, mrope: None, alternate: false };
         let n = Norm::rms_plus_one(eps);
         let (wq, wk) = (fill("edge.wq", dim, -0.1, 0.1), fill("edge.wk", dim, -0.1, 0.1));
         let cls = fill("edge.cls", dim, -1.0, 1.0);
@@ -2202,7 +2203,16 @@ mod tests {
     #[test]
     fn the_dash_rotary_at_page_0_is_the_rotary_by_position() {
         use crate::runtime::kinds::{RopeScaling, RopeStyle};
-        let of = |freq_dim: usize| Rope { theta: 1e4, dim: 8, freqs: 3, freq_dim, style: RopeStyle::Half, scaling: RopeScaling::None, mrope: None };
+        let of = |freq_dim: usize| Rope {
+            theta: 1e4,
+            dim: 8,
+            freqs: 3,
+            freq_dim,
+            style: RopeStyle::Half,
+            scaling: RopeScaling::None,
+            mrope: None,
+            alternate: false,
+        };
         let (inv, af) = rope::inv_freq(&of(6));
         let third = (1e4f64).lpowf(-1.0 / 3.0);
         assert_eq!((inv.clone(), af), (vec![1.0, third as f32, (third * third) as f32, 0.0], 1.0));
@@ -2234,7 +2244,16 @@ mod tests {
         use crate::runtime::kinds::{RopeScaling, RopeStyle};
         let (nh, nk, hd, hidden, tokens, prompt) = (4usize, 2usize, 8usize, 16usize, 14usize, 7u32);
         let (base, mut p) = layer(nh, nk, hd, hidden);
-        let r = Rope { theta: 1e4, dim: hd, freqs: hd / 2 - 1, freq_dim: hd - 2, style: RopeStyle::Half, scaling: RopeScaling::None, mrope: None };
+        let r = Rope {
+            theta: 1e4,
+            dim: hd,
+            freqs: hd / 2 - 1,
+            freq_dim: hd - 2,
+            style: RopeStyle::Half,
+            scaling: RopeScaling::None,
+            mrope: None,
+            alternate: false,
+        };
         let whole = Attn { q_norm: None, k_norm: None, v_norm: None, rope: Some(r.clone()), ..base };
         for (role, lo, hi) in [("index_q", -0.3, 0.3), ("index_k", -0.3, 0.3)] {
             p.put(role, &[hd, hidden], fill(&format!("dash.{role}"), hd * hidden, lo, hi));

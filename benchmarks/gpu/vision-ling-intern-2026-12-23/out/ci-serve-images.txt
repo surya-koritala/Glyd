@@ -1,0 +1,69 @@
+== ling-vl
+ling-vl/config.json: 2 blocks of 2 heads of 64 (128), 256 neurons, a table of 48 a side, rows of 256
+ling-vl/config.json img/wide.png: 14 x 20 patches, 70 tokens; each stage on the engine's own input within its bound, the nearest 0.61 of it (the merger 6.098e-3 (bound 1e-2)); the whole tower 9.146e-3 from the reference (4122 of 17920 values the same bits), the reference's own noise floor (its rounding points against f32) 6.920e-3; the tower 1 ms, the reference 63 ms
+  each stage: the patches' product and positions 2.54e-3, block 0 8.93e-3, block 1 9.43e-3, the merger 6.10e-3
+ling-vl/config.json img/tall.png: 26 x 10 patches, 65 tokens; each stage on the engine's own input within its bound, the nearest 0.47 of it (block 0 9.346e-3 (bound 2e-2)); the whole tower 6.777e-3 from the reference (3797 of 16640 values the same bits), the reference's own noise floor (its rounding points against f32) 6.210e-3; the tower 1 ms, the reference 21 ms
+  each stage: the patches' product and positions 2.65e-3, block 0 9.35e-3, block 1 8.97e-3, the merger 4.52e-3
+PASS towercheck
+images: up to 1048576 pixels each (1024 tokens)
+an image of 26 x 10 patches, 65 tokens: the vision tower 1 ms
+an image of 26 x 10 patches, 65 tokens: the vision tower 1 ms
+PASS layer 2's shared key part: 138 rows; turned by the M-RoPE angles' difference 4.024e-3 from the plain run's keys (bound 2e-2); by none 1.507e0, by the temporal position alone 1.237e0 (both must be past it); the rows before the image are the same bits
+ok   layer 5's shared key part: 138 rows; not compared: its keys differ before any turn (their pairs' lengths by 2.482e-1, past 2e-2), the layers before it having turned; the rows before the image are the same bits
+PASS visioncheck rope
+an image's tokens by its size and the model's settings: {'wide': 70, 'tall': 65, 'other': 70, 'large': 264}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS a_pages_route_is_the_requests_where_it_says_one
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   ling-vl with --exact-replies: text served exactly, images and clips refused in words
+== intern-vl
+intern-vl/config.json: 2 blocks of 2 heads of 64 (128), 256 neurons, a table of 48 a side, rows of 1024
+intern-vl/config.json img/wide.png: 14 x 20 patches, 70 tokens; each stage on the engine's own input within its bound, the nearest 0.55 of it (the merger 5.495e-3 (bound 1e-2)); the whole tower 8.242e-3 from the reference (14019 of 71680 values the same bits), the reference's own noise floor (its rounding points against f32) 8.145e-3; the tower 5 ms, the reference 52 ms
+  each stage: the patches' product and positions 7.51e-5, block 0 6.94e-3, block 1 1.05e-2, the merger 5.49e-3
+intern-vl/config.json img/tall.png: 26 x 10 patches, 65 tokens; each stage on the engine's own input within its bound, the nearest 0.52 of it (the merger 5.236e-3 (bound 1e-2)); the whole tower 8.671e-3 from the reference (13596 of 66560 values the same bits), the reference's own noise floor (its rounding points against f32) 6.050e-3; the tower 2 ms, the reference 67 ms
+  each stage: the patches' product and positions 0.00e0, block 0 7.52e-3, block 1 9.26e-3, the merger 5.24e-3
+PASS towercheck
+images: up to 1048576 pixels each (1024 tokens)
+an image of 26 x 10 patches, 65 tokens: the vision tower 1 ms
+an image of 26 x 10 patches, 65 tokens: the vision tower 1 ms
+PASS layer 3's attention keys: 138 rows; turned by the M-RoPE angles' difference 3.688e-3 from the plain run's keys (bound 2e-2); by none 1.210e0, by the temporal position alone 8.762e-1 (both must be past it); the rows before the image are the same bits
+PASS visioncheck rope
+an image's tokens by its size and the model's settings: {'wide': 70, 'tall': 65, 'other': 70, 'large': 264}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS a_pages_route_is_the_requests_where_it_says_one
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   intern-vl with --exact-replies: text served exactly, images and clips refused in words

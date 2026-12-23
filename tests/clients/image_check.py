@@ -180,7 +180,9 @@ class Settings:
             # (the whole image resized to whole blocks of patches within the processor's bounds, the top lowered to the server's 1,048,576 pixels)
             self.image_token = config["image_token_id"]
             self.block = self.patch * ip["merge_size"]
-            self.low, self.high = ip["size"]["shortest_edge"], min(ip["size"]["longest_edge"], 1 << 20)
+            # (Ling 3's processor says its bounds as least and most pixels, not a size's edges)
+            low, high = (ip["min_pixels"], ip["max_pixels"]) if "min_pixels" in ip else (ip["size"]["shortest_edge"], ip["size"]["longest_edge"])
+            self.low, self.high = low, min(high, 1 << 20)
             self.tokens = self.whole
             if config.get("model_type") == "hy_v4_vl":
                 # (Hy4's: each row of blocks ends with a token of its own, the merger's line end)

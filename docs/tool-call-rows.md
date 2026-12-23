@@ -77,6 +77,7 @@ one. The table is made from the rows by a test and checked against them, so it c
 | Kimi-K3 | `xtml` (turn markup) | `<\|open\|>tools<\|sep\|>` `<\|open\|>call tool="` NAME`" index="1"<\|sep\|>` ... `<\|close\|>call<\|sep\|>` `<\|close\|>tools<\|sep\|>` | `<\|open\|>think<\|sep\|>` ... `<\|close\|>think<\|sep\|>` | none |
 | North | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | none | none |
 | Ling 3 | derived | `<tool_call>` NAME `<arg_key>` ... `<arg_value>` ... `</tool_call>` | `<think>` ... `</think>` | serves it, the `glm` row |
+| Intern-S2-Mobius | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
 | Flint | derived | `<tool_call>` NAME `<arg_key>` ... `<arg_value>` ... `</tool_call>` | `<think>` ... `</think>` | serves it |
 | Beam | derived | `assistant to=` NAME`<\|channel\|>analysis <\|constrain\|>xml<\|message\|>` ... `<\|call\|>` (no block around it) | `<\|channel\|>analysis<\|message\|>` ... `<\|end\|>` | serves it |
 | Domyn Edge | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |

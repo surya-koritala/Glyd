@@ -94,8 +94,8 @@ impl RefTower {
             pos: get(None, "pos", &[v.table * v.table, h])?,
             blocks,
             merge_norm: pair(None, "merge_norm", &[h])?,
-            merge_up: pair(None, "merge_up", &[m, m])?,
-            merge_down: pair(None, "merge_down", &[v.out, m])?,
+            merge_up: pair(None, "merge_up", &[v.mid, m])?,
+            merge_down: pair(None, "merge_down", &[v.out, v.mid])?,
             deep,
         })
     }
@@ -375,6 +375,8 @@ mod tests {
             image_token: 9,
             deep: vec![0],
             place: crate::runtime::kinds::QWEN_IMAGE_PLACE,
+            mid: 40,
+            centred: false,
         };
         let deep0: Vec<(String, crate::runtime::describe::Source)> =
             crate::runtime::names::roles(crate::runtime::names::part::VISION_DEEP, "t.deepstack_merger_list.0", 0, |_| true)
@@ -401,10 +403,14 @@ mod tests {
                 match () {
                     _ if n.contains("patch_embed.proj.weight") => h * 24,
                     _ if n.contains("pos_embed") => 16 * h,
-                    _ if n.contains("merger.linear_fc1.weight") || n.contains("merger_list.0.linear_fc1.weight") => 128 * 128,
-                    _ if n.contains("merger.linear_fc1.bias") || n.contains("merger_list.0.linear_fc1.bias") => 128,
-                    _ if n.contains("merger.linear_fc2.weight") || n.contains("merger_list.0.linear_fc2.weight") => 24 * 128,
-                    _ if n.contains("merger.linear_fc2.bias") || n.contains("merger_list.0.linear_fc2.bias") => 24,
+                    // (the merger's rows between its products 40 wide, a projector's own width: `mid`; the deepstack merger's its block's row)
+                    _ if n.contains("merger.linear_fc1.weight") => 40 * 128,
+                    _ if n.contains("merger.linear_fc1.bias") => 40,
+                    _ if n.contains("merger.linear_fc2.weight") => 24 * 40,
+                    _ if n.contains("merger_list.0.linear_fc1.weight") => 128 * 128,
+                    _ if n.contains("merger_list.0.linear_fc1.bias") => 128,
+                    _ if n.contains("merger_list.0.linear_fc2.weight") => 24 * 128,
+                    _ if n.contains("linear_fc2.bias") && n.contains("merger") => 24,
                     _ if n.contains("merger_list.0.norm") => 128,
                     _ if n.contains("qkv.weight") => 3 * h * h,
                     _ if n.contains("qkv.bias") => 3 * h,

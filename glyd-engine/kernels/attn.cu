@@ -139,8 +139,10 @@ __device__ __forceinline__ int at_head(const AttnArgs& a, int j, int heads, int 
 // Grid y: nq + nk heads, or nq where no keys are written (a draft model's). blockIdx.z above 0: `pf`'s prefetch of the next product. A padding row (a negative
 // position: a decode step padded to its graph's rows) writes nothing.
 // The position of a row's M-RoPE positions (0 t, 1 h, 2 w) angle k turns by, its sections interleaved (src/runtime/kinds.rs `Rope::mrope_axis`): h where k mod 3
-// is 1 and k < 3 sections[1] (`rax`'s low 16 bits), w where k mod 3 is 2 and k < 3 sections[2] (its next 16), else t. Any number of angles.
+// is 1 and k < 3 sections[1] (`rax`'s low 16 bits), w where k mod 3 is 2 and k < 3 sections[2] (its next 16), else t. With `rax`'s top bit the sections
+// alternate (`Rope::alternate`, Ling 3's): h and w in turn for the k below its low 16 bits, else t. Any number of angles.
 __device__ __forceinline__ int mrope_ax(unsigned long long rax, int k) {
+    if (rax >> 63) return k < (int)(rax & 0xffff) ? 1 + (k & 1) : 0;
     const int m = k % 3;
     if (m == 1 && k < (int)(rax & 0xffff)) return 1;
     if (m == 2 && k < (int)((rax >> 16) & 0xffff)) return 2;
