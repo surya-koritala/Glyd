@@ -2305,8 +2305,16 @@ that tier, so that a request that begins with them after a restart has them copi
 ## The scheduler
 
 The engine's thread runs the sequences of up to `--users` requests at once, a round at a time: waiting sequences are let in while there are places and room,
-a chunk of a prompt is run, and the sequences that decode take a step. These settings change that, each off where it is not set (each a flag, its `GLYD_`
-variable and its config key; `glyd service` passes them to each model). A reply is the same with or without them; what they change is when its tokens come.
+a chunk of a prompt is run, and the sequences that decode take a step.
+
+Prompts are read in the order they were let in, and a long one does not hold up the short ones behind it: while the oldest prompt has more to run than a pass
+that prompts share holds (512 tokens), those with at most a quarter as much to run have up to half of each pass, the shortest first, and the oldest has the
+rest. A follow-up of a few hundred tokens then has its first token after a pass or two, not after the whole of a 30,000-token prompt, and the long prompt goes
+on in every pass. (Where the model's prompts share no pass they run one after another, as before; `--long-prefill-token-threshold` puts its own rule in the
+place of this one.)
+
+These settings change the rounds, each off where it is not set (each a flag, its `GLYD_` variable and its config key; `glyd service` passes them to each
+model). A reply is the same with or without them; what they change is when its tokens come.
 
 - `--max-num-active-seqs N` (vLLM's): at most N sequences run at once, fewer than `--users`, which sizes the step; the others wait their turn.
 - `--long-prefill-token-threshold N` (vLLM's): a prompt runs at most N tokens in a step where another sequence is there (running or waiting), so a long
