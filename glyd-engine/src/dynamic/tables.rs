@@ -231,6 +231,19 @@ impl HostTable {
         Some((unsafe { std::slice::from_raw_parts((p.map.ptr as *const u8).add(p.off + (r - p.at) * p.stride), p.stride) }, &p.form, r - p.at))
     }
 
+    /// The system asked to read row `r` (and its row of scales, where it has one) into memory, not waited for: many asked for together are read together, where
+    /// touching them one after another waits for the disk once a row.
+    fn ahead(&self, r: usize) {
+        if r >= self.held {
+            return;
+        }
+        let p = &self.pieces[self.pieces.partition_point(|p| p.at <= r) - 1];
+        p.map.will_need(p.off + (r - p.at) * p.stride, p.stride);
+        if let Form::Fp8 { map, off, block, stride } = &p.form {
+            map.will_need(off + (r - p.at) / block[0] * stride, *stride);
+        }
+    }
+
     /// Rows `ids` one after another into `out`, bf16 (a stored form decoded). An FP8 row a value of which is not finite (a NaN byte or scale, a product past
     /// bf16's range) is refused, as the GPU's load refuses the table.
     pub(super) fn gather(&self, ids: &[u64], out: &mut [u8]) -> Result<()> {
@@ -239,7 +252,8 @@ impl HostTable {
         }
         let rb = self.row_bytes;
         let bad = std::sync::atomic::AtomicU64::new(u64::MAX);
-        fill(&mut out[..ids.len() * rb], rb, |i, o| match self.row(ids[i] as usize) {
+        let ahead = |i: usize| self.ahead(ids[i] as usize);
+        fill(&mut out[..ids.len() * rb], rb, ahead, |i, o| match self.row(ids[i] as usize) {
             Some((q, Form::Q4, _)) => crate::formats::nf4_row(q, o),
             Some((r, Form::Bf16, _)) => o.copy_from_slice(r),
             Some((q, Form::Fp8 { map, off, block, stride }, at)) => {
@@ -261,23 +275,41 @@ impl HostTable {
     }
 }
 
-/// `out` (items of `size` bytes) filled by `f(i, item i)`, by up to 128 threads for many items: a row of a mapped table not in the page cache is a read from
-/// the disk, and many reads in flight keep the disk busy (v0.34.2's figures: a prompt of 32K tokens' 512K n-gram rows one at a time ~20 s from the disk, by
-/// 32 threads 0.8-1.0 s, by 128 0.4-0.5 s).
-fn fill(out: &mut [u8], size: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
+/// `out` (items of `size` bytes) filled by `f(i, item i)`, by up to 128 threads for many items, each thread's items all asked for (`ahead(i)`) before the first
+/// is read: a row of a mapped table not in the page cache is a read from the disk, and many reads in flight keep the disk busy (v0.34.2's figures: a prompt
+/// of 32K tokens' 512K n-gram rows one at a time ~20 s from the disk, by 32 threads 0.8-1.0 s, by 128 0.4-0.5 s). A decode step of 16 sequences reads 256 rows
+/// of such a table.
+fn fill(out: &mut [u8], size: usize, ahead: impl Fn(usize) + Sync, f: impl Fn(usize, &mut [u8]) + Sync) {
     let n = out.len() / size.max(1);
     let threads = (n / 64).clamp(1, 128);
     if threads == 1 {
+        (0..n).for_each(&ahead);
         out.chunks_mut(size).enumerate().for_each(|(i, o)| f(i, o));
         return;
     }
     let per = n.div_ceil(threads);
     std::thread::scope(|sc| {
         for (k, part) in out.chunks_mut(per * size).enumerate() {
-            let f = &f;
-            sc.spawn(move || part.chunks_mut(size).enumerate().for_each(|(i, o)| f(k * per + i, o)));
+            let (ahead, f) = (&ahead, &f);
+            sc.spawn(move || {
+                (k * per..k * per + part.len() / size).for_each(ahead);
+                part.chunks_mut(size).enumerate().for_each(|(i, o)| f(k * per + i, o));
+            });
         }
     });
+}
+
+/// Each sequence's rows of a pass (its first row, its rows' ids of the table, `per` a row) with those that follow on from the ones before them joined, so that a
+/// step's sequences are gathered together.
+fn joined(parts: impl Iterator<Item = (usize, Vec<u64>)>, per: usize) -> Vec<(usize, Vec<u64>)> {
+    let mut out: Vec<(usize, Vec<u64>)> = Vec::new();
+    for (row0, ids) in parts {
+        match out.last_mut() {
+            Some((first, run)) if *first * per + run.len() == row0 * per => run.extend(ids),
+            _ => out.push((row0, ids)),
+        }
+    }
+    out
 }
 
 /// The table rows of `tokens`, n rows of one sequence, as kernels/qwen4x.cu's `qx_ngram_rows` reads them (`x`'s order, segments and end token): each row's
@@ -332,7 +364,7 @@ pub(super) struct Hosted {
 }
 
 /// An n-gram block's rows from its table on the host: its operation, the hash's numbers (the checkpoint's int64 tensors), its compressed vocabulary where it has
-/// one, and the pass's rows (a chunk's, pinned).
+/// one, the pass's rows (a chunk's, pinned) and the last tokens of each of its sequences (as many sequences as rows at most, pinned).
 struct Staged {
     op: NgramRows,
     mult: Vec<u64>,
@@ -340,6 +372,7 @@ struct Staged {
     offsets: Vec<u64>,
     map: Option<Vec<i32>>,
     rows: Pinned,
+    last: Pinned,
 }
 
 impl Hosted {
@@ -364,7 +397,8 @@ impl Hosted {
                     ));
                 }
                 let row = sizes.len() * t.row_bytes;
-                ngram.push(Staged { op: *x, mult: Vec::new(), sizes, offsets, map: None, rows: Pinned::new(chunk * row)? });
+                let last = Pinned::new(chunk * (x.order - 1) * 4)?;
+                ngram.push(Staged { op: *x, mult: Vec::new(), sizes, offsets, map: None, rows: Pinned::new(chunk * row)?, last });
                 continue;
             }
             let read = |i: usize| -> Result<Vec<u64>> {
@@ -394,7 +428,8 @@ impl Hosted {
                 None => None,
             };
             let (row, offsets) = (heads * t.row_bytes, offsets[..heads].to_vec());
-            ngram.push(Staged { op: *x, mult, sizes: sizes[..heads].to_vec(), offsets, map, rows: Pinned::new(chunk * row)? });
+            let last = Pinned::new(chunk * (x.order - 1) * 4)?;
+            ngram.push(Staged { op: *x, mult, sizes: sizes[..heads].to_vec(), offsets, map, rows: Pinned::new(chunk * row)?, last });
         }
         Ok((embed.is_some() || !ngram.is_empty()).then_some(Hosted { embed, ngram }))
     }
@@ -429,8 +464,8 @@ impl Dyn {
     }
 
     /// The pass's n-gram rows from their tables on the host (`tokens`: the pass's, each sequence's rows in a pass of several), staged in pinned memory for the
-    /// blocks' operations (`ngram_rows_host`): each sequence's last two tokens read back from its state (the passes before it waited for), its rows' ids, the
-    /// rows gathered.
+    /// blocks' operations (`ngram_rows_host`): each sequence's last tokens read back from its state (the passes before it waited for), its rows' ids, the rows of
+    /// all the sequences gathered together, so that a step of many waits for the disk once and not a sequence after another.
     pub(super) fn stage_ngram(&self, tokens: &[u32]) -> Result<()> {
         let Some(h) = self.hosted.as_ref().filter(|h| !h.ngram.is_empty()) else { return Ok(()) };
         self.dev.sync()?;
@@ -438,25 +473,40 @@ impl Dyn {
             if self.parts.is_empty() { vec![(0, tokens.len(), None)] } else { self.parts.iter().map(|p| (p.row0, p.rows, Some(&p.states[..]))).collect() };
         for g in &h.ngram {
             let t = self.big.host_table(g.op.table).ok_or_else(|| Error("an n-gram block's table is not on the host".into()))?;
-            let rb = g.sizes.len() * t.row_bytes;
-            for &(row0, n, states) in &seqs {
+            let (per, k) = (g.sizes.len(), g.op.order - 1);
+            let rb = per * t.row_bytes;
+            if seqs.len() * k * 4 > g.last.bytes {
+                return err(format!("a pass of {} sequences, where a pass stages the last tokens of {}", seqs.len(), g.last.bytes / (k * 4)));
+            }
+            for &(row0, n, _) in &seqs {
                 if row0 + n > tokens.len() || (row0 + n) * rb > g.rows.bytes {
                     return err(format!("rows {row0}..{} of a pass of {} tokens, where a pass stages {}", row0 + n, tokens.len(), g.rows.bytes / rb));
                 }
-                let mut hist = vec![0i32; g.op.order - 1];
-                let at = states.map_or(self.states[g.op.hist].ptr, |s| s[g.op.hist]);
-                // SAFETY: the state's `order` - 1 ints, read after the passes before it (synchronized above; this copy waited for below).
-                unsafe { copy_d2h_async(hist.as_mut_ptr() as *mut _, at, hist.len() * 4, self.dev.stream)? };
-                self.dev.sync()?;
                 if let Some(&t) = g.map.as_ref().and_then(|m| tokens[row0..row0 + n].iter().find(|&&t| t as usize >= m.len())) {
                     return err(format!("token {t}: the n-gram block's vocabulary map holds {}", g.map.as_ref().map_or(0, Vec::len)));
                 }
+            }
+            // (every sequence's last tokens copied, then waited for once)
+            for (i, &(_, _, states)) in seqs.iter().enumerate() {
+                let at = states.map_or(self.states[g.op.hist].ptr, |s| s[g.op.hist]);
+                // SAFETY: the state's `order` - 1 ints, read after the passes before it (synchronized above), to the sequence's place in the pinned room
+                // (checked above), which lives with the engine and is read once the copies are waited for.
+                unsafe { copy_d2h_async((g.last.ptr as *mut i32).add(i * k) as *mut _, at, k * 4, self.dev.stream)? };
+            }
+            self.dev.sync()?;
+            // SAFETY: the ints the copies above wrote, no copy writing them now.
+            let last = unsafe { std::slice::from_raw_parts(g.last.ptr as *const i32, seqs.len() * k) };
+            let ids = seqs.iter().zip(last.chunks(k)).map(|(&(row0, n, _), hist)| {
+                let tokens = &tokens[row0..row0 + n];
                 let ids = match &g.op.mean {
-                    Some(m) => mean_row_ids(m, &tokens[row0..row0 + n], &hist),
-                    None => ngram_ids(&g.op, &tokens[row0..row0 + n], &hist, &g.mult, &g.sizes, &g.offsets, g.map.as_deref()),
+                    Some(m) => mean_row_ids(m, tokens, hist),
+                    None => ngram_ids(&g.op, tokens, hist, &g.mult, &g.sizes, &g.offsets, g.map.as_deref()),
                 };
+                (row0, ids)
+            });
+            for (row0, ids) in joined(ids, per) {
                 // SAFETY: the pinned rows hold a chunk's (checked above); no copy reads them now (the stream is synchronized).
-                t.gather(&ids, unsafe { std::slice::from_raw_parts_mut((g.rows.ptr as *mut u8).add(row0 * rb), n * rb) })?;
+                t.gather(&ids, unsafe { std::slice::from_raw_parts_mut((g.rows.ptr as *mut u8).add(row0 * rb), ids.len() * t.row_bytes) })?;
             }
         }
         Ok(())
@@ -558,6 +608,34 @@ pub fn rows_cmd(a: &crate::args::Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A step's sequences, a row each, are gathered as one run; a gap between two sequences' rows begins another; the ids keep their order.
+    #[test]
+    fn a_pass_s_sequences_are_gathered_together() {
+        let ids = |r: std::ops::Range<u64>| r.collect::<Vec<u64>>();
+        let one_run = joined([(0, ids(0..2)), (1, ids(2..4)), (2, ids(4..10)), (5, ids(10..12))].into_iter(), 2);
+        assert_eq!(one_run, vec![(0, ids(0..12))]);
+        assert_eq!(joined([(1, ids(0..2)), (3, ids(2..4)), (4, ids(4..6))].into_iter(), 2), vec![(1, ids(0..2)), (3, ids(2..6))]);
+        assert!(joined(std::iter::empty(), 2).is_empty());
+    }
+
+    /// Every item is asked for before the first of its thread is read, once, and each is filled with its own, by one thread and by many.
+    #[test]
+    fn every_row_is_asked_for_before_it_is_read() {
+        use std::sync::atomic::AtomicU32;
+        for n in [1usize, 40, 1000] {
+            let asked: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+            let mut out = vec![0u8; n * 4];
+            let ahead = |i: usize| {
+                asked[i].fetch_add(1, Ordering::SeqCst);
+            };
+            fill(&mut out, 4, ahead, |i, o| {
+                assert_eq!(asked[i].load(Ordering::SeqCst), 1, "row {i} of {n}");
+                o.copy_from_slice(&(i as u32).to_le_bytes());
+            });
+            assert!(out.chunks(4).enumerate().all(|(i, o)| o == (i as u32).to_le_bytes()), "{n} rows");
+        }
+    }
 
     /// LongCat-Flash-Lite as released (its recorded header): the planner's tables off the GPU are its 12 n-gram tables, 62.8 GB in the computer's memory as
     /// stored, and no other tensor (the word embedding and the projections are the GPU's); they are also the tables a token reads rows of.
