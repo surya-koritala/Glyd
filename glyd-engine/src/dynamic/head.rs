@@ -17,7 +17,7 @@ use crate::ffi::{err, Error, Result};
 
 /// One pass of the head as `Dyn::trace_head` keeps it: the position of its first row, each row's token (the one after the model's row it continues), the
 /// state each row read (bf16, [rows, the state's width]: `state`), its experts' choices ([rows, k], the router's order; empty where the block leaves none),
-/// its indexers' picks (`mla::PickTrace`, a latent attention's with an indexer), the last row's logits (bf16 words) and its draft.
+/// its indexers' picks (`mla::PickTrace`, a latent attention's with an indexer), the last row's logits and its draft.
 #[derive(Clone, Debug)]
 pub struct HeadPass {
     pub pos: usize,
@@ -26,17 +26,17 @@ pub struct HeadPass {
     pub routes: Vec<i64>,
     pub k: usize,
     pub picks: Vec<super::PickTrace>,
-    pub logits: Vec<u16>,
+    pub logits: Vec<f32>,
     pub draft: u32,
 }
 
 /// A block draft head's pass as `Dyn::trace_block` keeps it (`MtpFront::Block`, DSpark's): its context of rows the model kept (their first position, tokens and
-/// taps, bf16 [rows, the taps' width]), or a block (the anchor's position and token, its drafts, each draft's logits with the Markov head's (bf16 words), and
+/// taps, bf16 [rows, the taps' width]), or a block (the anchor's position and token, its drafts, each draft's logits with the Markov head's, and
 /// each of its blocks of experts' choices of the block's rows: (its layer, [rows, k])).
 #[derive(Clone, Debug)]
 pub enum BlockTrace {
     Context { pos: usize, tokens: Vec<u32>, taps: Vec<u16> },
-    Block { pos: usize, anchor: u32, drafts: Vec<u32>, logits: Vec<Vec<u16>>, routes: Vec<(usize, Vec<i64>)> },
+    Block { pos: usize, anchor: u32, drafts: Vec<u32>, logits: Vec<Vec<f32>>, routes: Vec<(usize, Vec<i64>)> },
 }
 
 /// A block draft head's front (`MtpFront::Block`): its block, noise token, Markov matrices and rank; None for another head.
@@ -246,7 +246,7 @@ impl Dyn {
             if let (true, Some(sc)) = (k > 0, self.moe_sc.get()) {
                 sc.ids.read(0, &mut routes)?;
             }
-            let mut logits = vec![0u16; dr.p.d.vocab];
+            let mut logits = vec![0f32; dr.p.d.vocab];
             dr.p.logits.read(0, &mut logits)?;
             if let Some(t) = hs.trace.borrow_mut().as_mut() {
                 t.push(HeadPass { pos, tokens: next.to_vec(), streams, routes, k, picks, logits, draft });
@@ -346,15 +346,16 @@ impl Dyn {
                 dr.p.d.width(Slot::Proj)
             ));
         }
-        let (row, bias) = (|j: usize| dr.p.logits.ptr + (j * vocab * 2) as u64, dr.p.logits.ptr + (block * vocab * 2) as u64);
+        let bias = dr.p.logits.at(block, 1)?;
         let (mut drafts, mut prev, mut logits) = (Vec::with_capacity(k), last, Vec::new());
         for j in 0..k.min(block) {
+            let row = dr.p.logits.at(j, 1)?;
             // SAFETY: the table's row `prev` (prev below the vocabulary: a token), the head's slots and its logits' rows (block + 1 of them); synchronized below.
             unsafe {
                 copy_d2d_async(dr.p.slot(Slot::Proj), table.ptr + (prev as usize * rank * 2) as u64, rank * 2, s)?;
-                self.lin(markov, dr.p.slot(Slot::Proj), 1, bias)?;
-                self.kres.add(s, row(j), bias, vocab)?;
-                self.kern.argmax_rows(s, row(j), vocab as i32, 1, dr.p.tok.ptr + (j * 4) as u64, dr.p.val.ptr + (j * 4) as u64)?;
+                self.lin_wide(markov, dr.p.slot(Slot::Proj), 1, bias)?;
+                self.kern.logits_add(s, row, bias, vocab)?;
+                self.kern.argmax_rows(s, row, vocab as i32, 1, dr.p.tok.ptr + (j * 4) as u64, dr.p.val.ptr + (j * 4) as u64)?;
                 copy_d2h_async(self.host.ptr, dr.p.tok.ptr + (j * 4) as u64, 4, s)?;
             }
             self.dev.sync()?;
@@ -365,8 +366,8 @@ impl Dyn {
             }
             drafts.push(prev);
             if traced {
-                let mut w = vec![0u16; vocab];
-                dr.p.logits.read(j * vocab * 2, &mut w)?;
+                let mut w = vec![0f32; vocab];
+                dr.p.logits.read(j, &mut w)?;
                 logits.push(w);
             }
         }
@@ -933,20 +934,20 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
 /// A drafted engine as `draftcheck` drives it: the model on one GPU (`Dyn`), or its layers in stages with the head on the last (`split::Split`).
 #[cfg(feature = "dev")]
 trait Drafted {
-    /// A new sequence's prompt: the token after it and that row's logits (bf16 words).
-    fn begin(&mut self, prompt: &[u32]) -> Result<(u32, Vec<u16>)>;
+    /// A new sequence's prompt: the token after it and that row's logits.
+    fn begin(&mut self, prompt: &[u32]) -> Result<(u32, Vec<f32>)>;
     /// A round from `last`, of the head's drafts or of those `given`: its tokens and their rows' logits.
-    fn round(&mut self, last: u32, given: Option<&[u32]>) -> Result<(Vec<u32>, Vec<u16>)>;
+    fn round(&mut self, last: u32, given: Option<&[u32]>) -> Result<(Vec<u32>, Vec<f32>)>;
 }
 
 #[cfg(feature = "dev")]
 impl Drafted for Dyn {
-    fn begin(&mut self, prompt: &[u32]) -> Result<(u32, Vec<u16>)> {
+    fn begin(&mut self, prompt: &[u32]) -> Result<(u32, Vec<f32>)> {
         self.reset()?;
         let s = self.prefill(prompt)?;
-        Ok((s.token, self.logit_words()?))
+        Ok((s.token, self.logits()?))
     }
-    fn round(&mut self, last: u32, given: Option<&[u32]>) -> Result<(Vec<u32>, Vec<u16>)> {
+    fn round(&mut self, last: u32, given: Option<&[u32]>) -> Result<(Vec<u32>, Vec<f32>)> {
         let out = match given {
             Some(d) => self.spec_round_given(last, d)?,
             None => self.spec_round(last, None)?,
@@ -958,13 +959,12 @@ impl Drafted for Dyn {
 
 #[cfg(feature = "dev")]
 impl Drafted for super::split::Split {
-    fn begin(&mut self, prompt: &[u32]) -> Result<(u32, Vec<u16>)> {
+    fn begin(&mut self, prompt: &[u32]) -> Result<(u32, Vec<f32>)> {
         self.reset()?;
         let s = self.prefill(prompt)?;
-        // (the last stage's row, widened from its bf16 words: their bits again)
-        Ok((s.token, self.logits()?.iter().map(|x| (x.to_bits() >> 16) as u16).collect()))
+        Ok((s.token, self.logits()?))
     }
-    fn round(&mut self, last: u32, given: Option<&[u32]>) -> Result<(Vec<u32>, Vec<u16>)> {
+    fn round(&mut self, last: u32, given: Option<&[u32]>) -> Result<(Vec<u32>, Vec<f32>)> {
         let out = self.spec_round_with(last, given, None)?;
         let words = self.head_out(out.len(), true)?.1;
         Ok((out, words))
@@ -980,12 +980,12 @@ fn drafted_run(
     prompt: &[u32],
     tokens: usize,
     given: &dyn Fn(usize, usize) -> Option<Vec<u32>>,
-) -> Result<(Vec<u32>, Vec<Vec<u16>>, Vec<Vec<u32>>)> {
+) -> Result<(Vec<u32>, Vec<Vec<f32>>, Vec<Vec<u32>>)> {
     let (t, row) = e.begin(prompt)?;
     let (mut got, mut rows, mut rounds) = (vec![t], vec![row], Vec::new());
     while got.len() < tokens {
         let (out, words) = e.round(*got.last().unwrap_or(&0), given(rounds.len(), got.len()).as_deref())?;
-        rows.extend(words.chunks(words.len() / out.len().max(1)).map(<[u16]>::to_vec));
+        rows.extend(words.chunks(words.len() / out.len().max(1)).map(<[f32]>::to_vec));
         got.extend(&out);
         rounds.push(out);
     }
@@ -1104,22 +1104,22 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
         // the model alone: its greedy tokens and each one's row of logits
         plain.reset()?;
         let mut s = plain.prefill(prompt)?;
-        let (mut want, mut want_rows) = (vec![s.token], vec![plain.logit_words()?]);
+        let (mut want, mut want_rows) = (vec![s.token], vec![plain.logits()?]);
         // (k more than asked: the drafts given below)
         while want.len() < tokens + k + 1 {
             s = plain.step(s.token)?;
             want.push(s.token);
-            want_rows.push(plain.logit_words()?);
+            want_rows.push(plain.logits()?);
         }
         if let Some(op) = &follows {
             drafted.reset()?;
             let mut s = drafted.prefill(prompt)?;
-            let (mut got, mut rows) = (vec![s.token], vec![drafted.logit_words()?]);
+            let (mut got, mut rows) = (vec![s.token], vec![drafted.logits()?]);
             while got.len() < tokens {
                 drafted.head_guesses(s.token, k)?;
                 s = drafted.step_followed(s.token)?;
                 got.push(s.token);
-                rows.push(drafted.logit_words()?);
+                rows.push(drafted.logits()?);
             }
             let same = rows.iter().zip(&want_rows).filter(|(a, b)| a == b).count();
             let ok = got == want[..tokens] && same == tokens;
@@ -1141,7 +1141,7 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
             Some(d)
         };
         // (a run against the model alone: every token and row of logits; the rows the same and the first token apart)
-        let judge = |got: &[u32], rows: &[Vec<u16>]| {
+        let judge = |got: &[u32], rows: &[Vec<f32>]| {
             let same = rows.iter().zip(&want_rows).filter(|(a, b)| a == b).count();
             (got == &want[..tokens] && same == tokens, same, got.iter().zip(&want).position(|(a, b)| a != b))
         };
@@ -1243,7 +1243,7 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
         }
         last_of.push(rows.len() - 1);
     }
-    let engine: Vec<Vec<f32>> = passes.iter().map(|p| widen(&p.logits)).collect();
+    let engine: Vec<Vec<f32>> = passes.iter().map(|p| p.logits.clone()).collect();
     // (a prompt run after the other begins a new sequence: the reference's head too)
     // (at a lossy level the reference's matrices are the ones the engine holds, decoded: the bound is of the arithmetic, not of the level's codes, whose own
     // distance is said after it, against the reference with the release's values)
@@ -1441,7 +1441,7 @@ fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits:
             passes += 1;
             let (r, rows, apart, _) = draft_on(c, t, true)?;
             (routed, routes_apart) = (routed + rows, routes_apart + apart);
-            engine.extend(logits[..r.len()].iter().map(|l| widen(l)));
+            engine.extend(logits[..r.len()].iter().cloned());
             let (f, _, _, toks) = draft_on(c, t, false)?;
             tokens_apart += toks.iter().zip(drafts).filter(|(a, b)| a != b).count();
             own.extend(f[..r.len()].iter().cloned());

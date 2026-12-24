@@ -571,6 +571,28 @@ fn head_is_counted(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     Ok(fails)
 }
 
+/// A draft head that follows four sequences with room for the logits of two rows: the pass that asks for more ends in the error (`LogitRows::at`), with nothing written past the room.
+fn head_past_its_room(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
+    use crate::conv::Gen;
+    let mut e = load_drafting_dyn(case, dir, o, crate::plan::HEAD_GUESSES)?;
+    let vocab = e.desc().vocab as u32;
+    if e.as_step(4)?.is_none_or(|x| x.0 < 4) {
+        return err(format!("{case}: no scheduler's step for four sequences"));
+    }
+    e.head_logits_for(2)?;
+    let Some((slots, step)) = e.as_step(4)? else { return err(format!("{case}: no scheduler's step")) };
+    let params = crate::sampler::Params { temperature: 0.0, ..Default::default() };
+    let like = crate::sched::Reply { params, max_new: 24, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
+    let asks: Vec<_> = (0..4u32).map(|u| ((0..9).map(|i| 3 + (i * 7919 + u * 104_729) % (vocab - 3)).collect(), like.clone())).collect();
+    let said = match replies_of(&mut crate::sched::Sched::new(step, slots).keeping(false), &asks, 0, 0) {
+        Ok(_) => "no error".to_string(),
+        Err(e) => e.to_string(),
+    };
+    let ok = said.contains("have room for 2");
+    println!("{} {case}: a draft head that follows four sequences with room for the logits of two rows: {said}", if ok { "PASS" } else { "FAIL" });
+    Ok(!ok as usize)
+}
+
 /// A draft head that makes only the keys and values of the rows no guess is asked at (`follow::Brief`) against the same head running every row whole: after the prompts of three sequences, read in pieces
 /// of 64, 512 and 2,048 tokens (one sequence's alone, then two sequences' together), and after a step whose rows carry guesses, its keys and values byte for byte. No prompt ends where a block of keys
 /// does. Its guesses are counted beside the whole head's (a prompt's last row attends as a step's row does, whose sums may be others in the last place) and have to be the same when it runs again.
@@ -1120,7 +1142,8 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         fails += guessed_to_the_end(case, &mut e, users, k, [own_bits, exact])?;
         drop(e);
         if let (By::Head(_), Some(dir)) = (who, dir) {
-            fails += head_is_counted(case, dir, &o)? + head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)?;
+            fails +=
+                head_is_counted(case, dir, &o)? + head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)? + head_past_its_room(case, dir, &o)?;
         }
     }
     let (rounds, drafted, kept) = (own.0 + rode[0], own.1 + rode[1], own.2 + rode[2]);

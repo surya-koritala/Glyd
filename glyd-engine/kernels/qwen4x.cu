@@ -62,20 +62,6 @@ extern "C" __global__ void qx_gnorm_sig(bf16* core, const bf16* z, int zs, const
     o[j] = f2b(qx_r(b2f(w[j]) * qx_r(x * r)) * qx_sig(zz));
 }
 
-// The probability of a row's top token: p[0] = 1 / sum over the V logits l (bf16; -inf for the ones left out) of exp(l - vmax[0]) (vmax: argmax_bf16's value). One block of 1024 threads (V a multiple of 8).
-extern "C" __global__ void __launch_bounds__(1024) qx_top_prob(const bf16* lg, int V, const float* vmax, float* p) {
-    const float m = vmax[0];
-    float sum = 0.f;
-    for (int c = threadIdx.x; c * 8 < V; c += blockDim.x) {
-        const uint4 q = *reinterpret_cast<const uint4*>(lg + (size_t)c * 8);
-        const bf16* v = reinterpret_cast<const bf16*>(&q);
-#pragma unroll
-        for (int k = 0; k < 8; k++) sum += __expf(b2f(v[k]) - m);
-    }
-    sum = block_sum(sum);
-    if (threadIdx.x == 0) p[0] = 1.f / sum;
-}
-
 // ---- the GDN mixer of a decode step in fewer launches ------------------------------------------------------------------------------------------------------------------------------------------
 // conv_silu and small_linear in one launch: blocks 0 .. cb - 1 the causal convolution and SiLU of the first C channels of x [n, xs] (conv_silu's: w [C, 4], st [3, C], y [n, C]); the next n x nby blocks
 // yb [n, N] (rows ybs apart) = xb [n, K] (rows xbs apart) Wb^T (small_linear's: a warp an output, 8 a block; Wb bf16 [N, K]). The same sums as the two kernels'. 256 threads.

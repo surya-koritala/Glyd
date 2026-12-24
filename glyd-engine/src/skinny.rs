@@ -278,14 +278,22 @@ impl SkinnyKern {
     /// # Safety
     /// Live device buffers: `w`'s, x of m x cols bf16 words (4-byte aligned), y of m x rows.
     pub unsafe fn gemv(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize) -> Result<()> {
-        self.gemv_rows(s, w, x, y, m, 0, w.rows as usize)
+        self.gemv_rows(s, w, x, (y, false), m, 0, w.rows as usize)
     }
 
-    /// `gemv`'s rows r0 to r1 alone (multiples of 64; a 64-row block's bytes are its own, in order), into their places of y [m, rows].
+    /// `gemv` with its sums not rounded: y [m, rows] of floats.
+    ///
+    /// # Safety
+    /// As `gemv`, y of m x rows floats.
+    pub unsafe fn gemv_wide(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize) -> Result<()> {
+        self.gemv_rows(s, w, x, (y, true), m, 0, w.rows as usize)
+    }
+
+    /// `gemv`'s rows r0 to r1 alone (multiples of 64; a 64-row block's bytes are its own, in order), into their places of y [m, rows]; `wide`: of floats, the sums as they are.
     ///
     /// # Safety
     /// As `gemv`.
-    pub unsafe fn gemv_rows(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, r0: usize, r1: usize) -> Result<()> {
+    unsafe fn gemv_rows(&self, s: Stream, w: &Pack, x: u64, (y, wide): (u64, bool), m: usize, r0: usize, r1: usize) -> Result<()> {
         let Words::Tiered { blocks, tiers, .. } = w.words else { return err("the skinny products take the block words of the Int4, Int5 and Int6 layouts") };
         let layout = tiers[0] >> 24;
         if !SkinnyKern::takes(w) || !(1..=MOST_ROWS).contains(&m) || x % 4 != 0 || r0 % 64 != 0 || r1 % 64 != 0 || r0 >= r1 || r1 > w.rows as usize {
@@ -293,27 +301,27 @@ impl SkinnyKern {
         }
         // (kernels/skinny.cu: a block of 64 rows is ks steps of SB bytes and ks / 2 words of 128 bytes)
         let (sb, ks, b0, n) = (step_bytes(layout), (w.cols / 16) as u64, (r0 / 64) as u64, (r1 - r0) / 64);
-        let (data, scales, y) = (w.data + b0 * ks * sb as u64, blocks + b0 * (ks / 2) * 128, y + 2 * r0 as u64);
+        let (data, scales, y) = (w.data + b0 * ks * sb as u64, blocks + b0 * (ks / 2) * 128, y + if wide { 4 } else { 2 } * r0 as u64);
         let threads = [256, 1, 1];
         let base = if layout == INT4H { tiers[1] } else { 0 };
         if m > 16 {
             let b = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
             let k = self.tiles(n, w.cols as usize, layout, m);
-            return launch!(self.tiles[b][k as usize], [n as u32, 1, 1], threads, s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32, base);
+            return launch!(self.tiles[b][k as usize], [n as u32, 1, 1], threads, s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32);
         }
         let ask = match self.form(n, w.cols as usize, layout, m) {
             Form::Split => {
                 let b = [INT4, INT5, INT4H].iter().position(|&l| l == layout).expect("a layout that is split");
-                return launch!(self.split[b], [n as u32, 2, 1], [128, 1, 1], s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32, base, self.parts.ptr, self.done.ptr);
+                return launch!(self.split[b], [n as u32, 2, 1], [128, 1, 1], s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32, base, self.parts.ptr, self.done.ptr, wide as i32);
             }
             Form::Asks => 1,
             Form::Loads => 0,
         };
         if layout == INT4H {
-            return launch!(self.x4h[ask], [n as u32, 1, 1], threads, s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32, base);
+            return launch!(self.x4h[ask], [n as u32, 1, 1], threads, s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32);
         }
         let b = [INT4, INT5, INT6].iter().position(|&l| l == layout).expect("a layout these take");
-        launch!(self.x[ask][b], [n as u32, 1, 1], threads, s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32)
+        launch!(self.x[ask][b], [n as u32, 1, 1], threads, s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32, wide as i32)
     }
 
     /// `form`'s, or the development build's own pick (split where the layout is and there is room for the sums, else asking).

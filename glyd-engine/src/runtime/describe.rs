@@ -14069,8 +14069,8 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         embed: Embed { scale: 1.0, norm: Some(bare), streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
-        // (the release's head is bf16: its product, the output multiplier's product and the soft-cap's three operations each rounded, as muse_ref.rs and the
-        // engine's `lists::SCALE_SOFT_CAP` compute them)
+        // (the release's head is bf16: its product, the output multiplier's product and the soft-cap's three operations each rounded, as muse_ref.rs
+        // computes them)
         head: Head {
             tied,
             softcap: Some(softcap),

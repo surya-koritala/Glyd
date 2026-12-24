@@ -79,10 +79,10 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
     };
     // (the blocks of a layer: attention and MLP, and the per-layer branch where there are per-layer inputs)
     let per = if ple.is_some() { 3 } else { 2 };
-    // (the executor's head: the product's bf16 output, then the soft cap's three rounded operations, `lists::SOFT_CAP`)
-    use crate::runtime::kinds::{Collapse, Rounding};
-    if m.head.rounding != Rounding::Twice || m.head.scale != 1.0 || m.head.collapse != Collapse::None {
-        return err(format!("Gemma 4: a head of {:?}, where the executor's rounds the logits to bf16 between operations, unscaled", m.head));
+    // (the executor's head computes in floats from its product on, whatever a release rounds between: `Kern::logits_steps`)
+    use crate::runtime::kinds::Collapse;
+    if m.head.scale != 1.0 || m.head.collapse != Collapse::None {
+        return err(format!("Gemma 4: a head of {:?}, where the executor's is unscaled", m.head));
     }
     if m.blocks.len() % per != 0 {
         return err(format!("Gemma 4: {} blocks, where each layer is an attention block and an MLP block (and a per-layer branch)", m.blocks.len()));
@@ -2726,10 +2726,6 @@ pub fn muse(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> 
     if m.blocks.len() % 2 != 0 {
         return err(format!("Muse Spark: {} blocks, where each layer is an attention block and an experts block", m.blocks.len()));
     }
-    // (the executor's head: the product's bf16 output, then the multiply and the soft-cap, each rounded: `lists::SCALE_SOFT_CAP`)
-    if m.head.rounding != crate::runtime::kinds::Rounding::Twice {
-        return err(format!("Muse Spark: a head of {:?}, where the executor's rounds the logits to bf16 between operations", m.head));
-    }
     let layers = m.blocks.len() / 2;
     let mut atts = Vec::with_capacity(layers);
     let (mut lat, mut mult, mut top_k) = (None, 1.0, 0);
@@ -2927,9 +2923,9 @@ pub fn glm(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> R
     };
     // (a block's mix of the streams, its norm's epsilon outside the root where the streams' is)
     let hc_mix = |f: usize| if outside { StreamsMix::HcOutside { f, base: f + 1, scale: f + 2 } } else { StreamsMix::Hc { f, base: f + 1, scale: f + 2 } };
-    // (the executor's head: the product's output in bf16 (the release's lm_head), unscaled and uncapped)
-    if m.head.rounding != crate::runtime::kinds::Rounding::Once || m.head.scale != 1.0 || m.head.softcap.is_some() {
-        return err(format!("GLM-5.3-Flash: a head of {:?}, where the executor's rounds the product's output to bf16, unscaled and uncapped", m.head));
+    // (the executor's head computes in floats from its product on, whatever a release rounds between: `Kern::logits_steps`)
+    if m.head.scale != 1.0 || m.head.softcap.is_some() {
+        return err(format!("GLM-5.3-Flash: a head of {:?}, where the executor's is unscaled and uncapped", m.head));
     }
     let lin = m.blocks.iter().find_map(|b| match &b.body {
         Body::Mixer(Mixer::Linear(x)) => Some(x),
@@ -3215,13 +3211,9 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     }
     // (the blocks of experts that close a layer on an earlier block's normed input: no norm of their own)
     let closing = |b: &crate::runtime::kinds::Block| matches!(&b.body, Body::Ffn(Ffn::Moe(e)) if e.input_of.is_some());
-    // (the executor's head: the product's bf16 output; with a soft cap, the cap's three operations each rounded after it, as Gemma 4's head's)
-    let head_rounds = if m.head.softcap.is_some() { Rounding::Twice } else { Rounding::Once };
-    if m.head.rounding != head_rounds || m.head.scale != 1.0 || m.head.collapse != Collapse::None {
-        return err(format!(
-            "{what}: a head of {:?}, where the executor's rounds the product's output to bf16, unscaled, and with a soft cap rounds each of its operations",
-            m.head
-        ));
+    // (the executor's head computes in floats from its product on, whatever a release rounds between: `Kern::logits_steps`)
+    if m.head.scale != 1.0 || m.head.collapse != Collapse::None {
+        return err(format!("{what}: a head of {:?}, where the executor's is unscaled", m.head));
     }
     // (a block's norm may be gated, `NormKind::GatedRms`: the RMS norm's operation, then its gate's, `Op::NormGate`; the final norm is not)
     let norms = m.blocks.iter().filter(|b| !closing(b)).map(|b| &b.norm_in).chain([&m.final_norm]);
@@ -3980,8 +3972,7 @@ pub(crate) const LATENT_STREAMS: &str = "a latent attention model on streams tha
 /// and the final norm. Matrices: a layer's memory's table and its keys' and value's product, its fused product, q_b and o, then a dense MLP's gate and up
 /// as one and its down (a layer of experts holds its own); the embedding, then the head where it is not the embedding.
 ///
-/// The head's logits are the product's output in bf16, as every dense head of the executor gives them: where the kind keeps them in fp32 (Hunyuan's
-/// `enable_lm_head_fp32`) they are that product rounded once. What the executor does not run is refused by name: an indexer of groups a later layer
+/// The head's logits are the product's output in floats, as every head of the executor gives them. What the executor does not run is refused by name: an indexer of groups a later layer
 /// shares (`split::not_run`, before anything else is read), and a window beside an indexer's picks (`MlaOp::of`).
 pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> Result<ModelDesc> {
     super::split::runs_with(d, super::split::STREAMS_RUNS)?;
@@ -4018,12 +4009,12 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
     }
     // (the blocks on the streams: every one but the memory's, which adds to them)
     let on_streams = || m.blocks.iter().filter(|b| !matches!(b.body, Body::Ngram(_)));
-    // (the head: the hyper-head's weighed sum of the streams, the final norm, the product's output in bf16, unscaled and uncapped)
+    // (the head: the hyper-head's weighed sum of the streams, the final norm, the product's output, unscaled and uncapped)
     let Collapse::Weighted { eps: head_eps, norm_eps: head_norm_eps } = m.head.collapse else {
         return err(format!("{what}: a head of {:?}, where the streams are joined by the hyper-head's weights", m.head));
     };
-    if m.head.rounding == Rounding::Twice || m.head.scale != 1.0 || m.head.softcap.is_some() || m.head.correction {
-        return err(format!("{what}: a head of {:?}, where the executor's rounds the product's output to bf16, unscaled and uncapped", m.head));
+    if m.head.scale != 1.0 || m.head.softcap.is_some() || m.head.correction {
+        return err(format!("{what}: a head of {:?}, where the executor's is unscaled and uncapped", m.head));
     }
     // (the streams: one rule for every block, which the kernels take rounded once at a magnitude above 0)
     let sp = match on_streams().next().map(|b| &b.residual) {
@@ -5426,18 +5417,20 @@ mod tests {
         }
     }
 
-    /// The executor's GLM head is the product's output in bf16, as the release's lm_head gives the logits: a description whose head rounds otherwise is
-    /// refused, named.
+    /// The executor's GLM head is the product's output, unscaled and uncapped: a description whose head has a cap is refused, named; one that rounds
+    /// otherwise than the release is not, the executor's logits being floats throughout.
     #[test]
-    fn a_glm_head_that_rounds_otherwise_is_refused() {
+    fn a_glm_head_with_a_cap_is_refused_and_one_that_rounds_otherwise_is_not() {
         let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/glm5_next_toy_config.json")).unwrap();
         let c = crate::glm::ConfigGlm::parse(&text, "toy", None).unwrap();
         let mut kinds = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
         let whole = super::super::Stage::whole(c.layers);
         assert!(glm(&kinds, c.eos.clone(), c.max_pos, &whole).is_ok());
         kinds.desc.head.rounding = crate::runtime::kinds::Rounding::F32;
+        assert!(glm(&kinds, c.eos.clone(), c.max_pos, &whole).is_ok());
+        kinds.desc.head.softcap = Some(30.0);
         let e = glm(&kinds, c.eos.clone(), c.max_pos, &whole).unwrap_err().msg;
-        assert!(e.contains("a head of") && e.contains("bf16"), "{e}");
+        assert!(e.contains("a head of") && e.contains("uncapped"), "{e}");
     }
 
     /// The tensors the GLM family's lowering names are the ones its own loader read before the executor's loader took them over (src/glm.rs's `layer_packs`
@@ -6025,10 +6018,12 @@ mod tests {
             let part = latent_moe(&kinds, vec![2], 4096, &st).unwrap_or_else(|e| panic!("{st:?}: {}", e.msg));
             assert_eq!(part.small.last().map(String::as_str), Some("lerope.alpha"), "{st:?}");
         }
-        // (a head with no cap is the plain one; a cap with the product's rounding alone is not the executor's)
+        // (where the release rounds its logits is not asked: the executor's are floats; a scaled head is not one it computes here)
         let mut once = kinds.clone();
         once.desc.head.rounding = crate::runtime::kinds::Rounding::Once;
-        assert!(latent_moe(&once, vec![2], 4096, &Stage::whole(8)).unwrap_err().msg.contains("with a soft cap rounds each of its operations"));
+        assert!(latent_moe(&once, vec![2], 4096, &Stage::whole(8)).is_ok());
+        once.desc.head.scale = 0.5;
+        assert!(latent_moe(&once, vec![2], 4096, &Stage::whole(8)).unwrap_err().msg.contains("the executor's is unscaled"));
     }
 
     /// AliceAI as released (its recorded header) lowers whole by the planner's choice of a lowering (`split::lowered_described`: the depth mix around
@@ -8792,18 +8787,20 @@ mod tests {
         assert_eq!(format!("{own:#?}"), format!("{lowered:#?}"));
     }
 
-    /// The executor's Gemma 4 head rounds the logits to bf16 between operations (the product's output, the soft cap's three): a description whose head
-    /// says otherwise is refused, named.
+    /// The executor's Gemma 4 head is the product's output through its soft cap, unscaled: a description whose head is scaled is refused, named; one that
+    /// rounds elsewhere than the release is not, the executor's logits being floats throughout.
     #[cfg(feature = "dev")]
     #[test]
-    fn a_gemma4_head_that_rounds_otherwise_is_refused() {
+    fn a_scaled_gemma4_head_is_refused_and_one_that_rounds_otherwise_is_not() {
         let mut d = crate::runtime::describe::describe(&serde_json::from_str(crate::logits::GEMMA4_RANDOM_CONFIG).unwrap()).unwrap();
         let shapes = d.shapes.clone();
         let shape = |n: &str| shapes.get(n).cloned();
         assert!(gemma4(&d, &shape, vec![1], 4096).is_ok());
         d.desc.head.rounding = crate::runtime::kinds::Rounding::F32;
+        assert!(gemma4(&d, &shape, vec![1], 4096).is_ok());
+        d.desc.head.scale = 0.5;
         let e = gemma4(&d, &shape, vec![1], 4096).unwrap_err().msg;
-        assert!(e.contains("a head of") && e.contains("rounds the logits to bf16"), "{e}");
+        assert!(e.contains("a head of") && e.contains("unscaled"), "{e}");
     }
 
     /// KV sharing lowered (the gemma4-kv case's random model): a shared layer's attention reads its store layer's ring and writes none, its product the

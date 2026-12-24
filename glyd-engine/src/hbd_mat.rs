@@ -128,14 +128,26 @@ impl HbdKern {
     /// # Safety
     /// Live device buffers of those sizes, on the stream `s`.
     pub unsafe fn few(&self, s: Stream, h: &HbMat, x: u64, m: usize, y: u64) -> Result<()> {
+        self.few_to(s, h, x, m, (y, false))
+    }
+
+    /// `few` with its sums not rounded: y [m, rows] of floats.
+    ///
+    /// # Safety
+    /// As `few`.
+    pub unsafe fn few_wide(&self, s: Stream, h: &HbMat, x: u64, m: usize, y: u64) -> Result<()> {
+        self.few_to(s, h, x, m, (y, true))
+    }
+
+    unsafe fn few_to(&self, s: Stream, h: &HbMat, x: u64, m: usize, (y, wide): (u64, bool)) -> Result<()> {
         let (threads, blocks) = rot_grid(h.cols, h.rot);
         let mut at = 0;
         while at < m {
             let n = FEW.min(m - at);
-            let (xa, ya) = (x + (at * h.cols * 2) as u64, y + (at * h.rows * 2) as u64);
+            let (xa, ya) = (x + (at * h.cols * 2) as u64, y + (at * h.rows * if wide { 4 } else { 2 }) as u64);
             launch!(self.rot, [n as u32, blocks, 1], [threads, 1, 1], s; xa, h.cols as i32, h.signs.ptr, self.xr.ptr, h.cols as i32, h.rot as i32, scale_of(h.rot))?;
             launch!(self.lin[(h.bits - 2) as usize], [n as u32, h.rows.div_ceil(LIN_ROWS) as u32, 1], [256, 1, 1], s;
-                self.xr.ptr, h.codes.ptr, h.scales.ptr, h.book.ptr, ya, h.rows as i32, h.cols as i32, h.rows as i32)?;
+                self.xr.ptr, h.codes.ptr, h.scales.ptr, h.book.ptr, ya, h.rows as i32, h.cols as i32, h.rows as i32, wide as i32)?;
             at += n;
         }
         Ok(())
@@ -241,20 +253,31 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
                 dev.sync()?;
                 let mut y = vec![0u16; m * rows];
                 yb.read(0, &mut y)?;
-                let (mut err, mut top) = (0f64, 0f64);
+                if !decoded {
+                    // (the same product with its sums as they are, a head's: rounded, these bits)
+                    let (fb, mut f) = (Buf::zeroed(m * rows * 4)?, vec![0f32; m * rows]);
+                    // SAFETY: as above, y of floats.
+                    unsafe { k.few_wide(s, &h, xb.ptr, m, fb.ptr)? };
+                    dev.sync()?;
+                    fb.read(0, &mut f)?;
+                    if let Some(i) = (0..m * rows).find(|&i| bf16(f[i]) != y[i]) {
+                        return err(format!("{rows} rows of {cols} at {bits} bits, {m} tokens: value {i} is {} in floats, {} rounded", f[i], f32_of(y[i])));
+                    }
+                }
+                let (mut worst_of, mut top) = (0f64, 0f64);
                 for t in 0..m {
                     let mut xr: Vec<f32> = xs[t * cols..(t + 1) * cols].iter().map(|&b| f32_of(b)).collect();
                     rotate(&mut xr, &signs, rot);
                     for n in 0..rows {
                         let want: f64 = q[n * cols..(n + 1) * cols].iter().zip(&xr).map(|(&a, &b)| a as f64 * b as f64).sum();
-                        err = err.max((f32_of(y[t * rows + n]) as f64 - want).abs());
+                        worst_of = worst_of.max((f32_of(y[t * rows + n]) as f64 - want).abs());
                         top = top.max(want.abs());
                     }
                 }
-                let rel = err / top.max(1e-30);
+                let rel = worst_of / top.max(1e-30);
                 worst = worst.max(rel);
                 println!(
-                    "{} rows of {cols} at {bits} bits, {m:3} tokens ({}): largest error {err:.3e} of {top:.3e} ({rel:.2e})",
+                    "{} rows of {cols} at {bits} bits, {m:3} tokens ({}): largest error {worst_of:.3e} of {top:.3e} ({rel:.2e})",
                     rows,
                     if decoded { "decoded" } else { "few-token" }
                 );
