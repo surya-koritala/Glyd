@@ -372,7 +372,7 @@ extern "C" __global__ void __launch_bounds__(1024) idx_pick(const float* scores,
     int ties = k;
     if (masked) {
         int c = 0;
-        for (int e = tid; e < ne; e += 1024) c += sr[e] > -INFINITY;
+        for (int e = tid; e < ne; e += 1024) c += key(e) > gm_key(-INFINITY);  // (by the key they are taken by: a score that is not a number has one too)
         const int m = (int)block_sum((float)c);
         if (m <= k) {
             k = m;
@@ -448,7 +448,8 @@ extern "C" __global__ void __launch_bounds__(1024) idx_pick(const float* scores,
         const bool take = x > T || (x == T && rank < ties);
         rank += x == T;
         if (take) {
-            for (int j = 0; j < expand; j++) out[(size_t)at * expand + j] = e * expand + j;
+            if (at < k)
+                for (int j = 0; j < expand; j++) out[(size_t)at * expand + j] = e * expand + j;
             at++;
         }
     }
