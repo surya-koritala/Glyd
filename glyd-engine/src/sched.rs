@@ -2478,7 +2478,7 @@ impl<B: ModelStep> Sched<B> {
     pub fn heads_learnt(&self, users: usize) -> String {
         let ms = |t: Option<f32>| t.map_or("no".to_string(), |t| format!("{:.2} ms", t / 1e6));
         let sizes: Vec<String> = [1, 2, 3].map(|k| ms(self.pace.seen(k * users))).to_vec();
-        let on = if self.worth.on() { "followed" } else { "left" };
+        let on = if self.worth.on(users) { "followed" } else { "left" };
         format!("a plain round {}, a step of 1, 2 and 3 rows a user {}, the head {on} at the end", ms(self.worth.plain(users, &self.pace)), sizes.join(", "))
     }
 
@@ -3072,7 +3072,7 @@ impl<B: ModelStep> Sched<B> {
             trust: Default::default(),
             ahead: Default::default(),
             kept: Default::default(),
-            silent: if self.worth.on() { 0 } else { SILENT },
+            silent: if self.worth.on((self.active.len() + self.loading.len() + self.waiting.len() + 1).min(self.users)) { 0 } else { SILENT },
             starts: Default::default(),
             nameable: if self.exact { prompt_len } else { usize::MAX },
             id: self.next_id,
@@ -8112,8 +8112,8 @@ pub(crate) mod tests {
     }
 
     /// A draft head beside steps launched ahead. A few plain steps are timed first, launched before the ones before them land, and the head reads their rows after the last: every row once and in order.
-    /// A head that falls behind plain steps is left: the sequences that run have plain steps launched ahead from then on, and it reads nothing of a request that comes later. The replies are the ones
-    /// with none, always.
+    /// A head that falls behind plain steps is left: the sequences that run have plain steps launched ahead from then on. A request that then comes alone has it from its prompt on, for it was left with
+    /// four; where it falls behind there too, it reads nothing of a request that comes later. The replies are the ones with none, always.
     #[test]
     fn a_draft_head_that_falls_behind_plain_steps_is_left() {
         for (known, overlap) in [(None, true), (None, false), (Some(1.0), true), (Some(1.0), false), (Some(1e15), true)] {
@@ -8127,19 +8127,28 @@ pub(crate) mod tests {
                 // (rows that cost nothing: by a made-up model's own times its guesses may be worth nothing for so long that the head stops reading)
                 (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
             }
-            let ps: Vec<Vec<u32>> = (0..5).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+            let ps: Vec<Vec<u32>> = (0..6).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
             let mut rx: Vec<_> = ps[..4].iter().map(|p| add(&mut s, p.clone(), 100).0).collect();
             run(&mut s);
             let read: usize = s.be.follows.iter().sum();
-            rx.push(add(&mut s, ps[4].clone(), 100).0);
-            run(&mut s);
+            let left = [1, 4].map(|users| !s.worth.on(users));
+            let alone = [4, 5].map(|k| {
+                let before: usize = s.be.follows.iter().sum();
+                rx.push(add(&mut s, ps[k].clone(), 100).0);
+                run(&mut s);
+                s.be.follows.iter().sum::<usize>() - before
+            });
             for (k, r) in rx.iter().enumerate() {
                 assert_eq!(collect(r), (echoed(&ps[k], 100), Finish::Length), "request {k}, a plain round's time {known:?}, launched ahead {overlap}");
             }
             let every: usize = ps[..4].iter().map(|p| p.len() + 99).sum();
             match known {
                 Some(ns) if ns < 2.0 => {
-                    assert!(read < every && s.be.follows.iter().sum::<usize>() == read && !s.worth.on(), "{read} of {every} rows read");
+                    assert!(read < every && left == [false, true], "{read} of {every} rows read, left with one and with four: {left:?}");
+                    assert!(
+                        alone[0] >= ps[4].len() && alone[0] < ps[4].len() + 99 && alone[1] == 0 && !s.worth.on(1),
+                        "rows read of the requests that came alone: {alone:?}"
+                    );
                     assert_eq!(s.be.ahead > 100, overlap, "{} steps launched ahead", s.be.ahead);
                 }
                 Some(_) => assert_eq!((read, s.be.ahead), (every, 0)),
