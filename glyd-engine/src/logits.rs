@@ -12,6 +12,7 @@
 //! with --cpu-backend, the CPU backend of src/runtime/cpu.rs through its scheduler's step, to the bit of the layer kinds' reference's fixtures), `logitsrecord CASE --from cpu|engine`
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
+mod agreeing;
 mod exact;
 mod guess_room;
 mod guesses;
@@ -3971,34 +3972,20 @@ pub const QWEN35_WIDE_HEAD: f32 = 0.85;
 
 /// The checkpoint in `dir` with its (1 + w) norm `name`'s weights w made (1 + w) `f` - 1, rounded to bf16: the head's logits `f` times theirs.
 fn head_scaled(dir: &Path, name: &str, f: f32) -> Result<()> {
-    let ck = io(glyd_gpu::safetensors::Checkpoint::open(dir))?;
-    let mut names: Vec<String> = ck.names().map(str::to_string).collect();
-    names.sort();
-    let mut t: Vec<(String, String, Vec<u64>, Vec<u8>)> = Vec::new();
-    for n in &names {
-        let (_, info) = ck.get(n).ok_or_else(|| Error(format!("{}: no tensor {n}", dir.display())))?;
-        let mut raw = io(ck.read(n))?;
-        if n == name {
-            if info.dtype != "BF16" {
-                return err(format!("{n}: {}, not bf16", info.dtype));
-            }
-            raw = raw
-                .chunks_exact(2)
-                .flat_map(|c| {
-                    let w = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
-                    let b = ((1.0 + w) * f - 1.0).to_bits();
-                    (((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16).to_le_bytes()
-                })
-                .collect();
-        }
-        t.push((n.clone(), info.dtype.clone(), info.shape.clone(), raw));
+    let mut all = agreeing::tensors(dir)?;
+    let Some(t) = all.iter_mut().find(|t| t.0 == name) else { return err(format!("{}: no tensor {name}", dir.display())) };
+    if t.1 != "BF16" {
+        return err(format!("{name}: {}, not bf16", t.1));
     }
-    if !names.iter().any(|n| n == name) {
-        return err(format!("{}: no tensor {name}", dir.display()));
-    }
-    drop(ck);
-    let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = t.iter().map(|(n, d, s, b)| (n.as_str(), d.as_str(), s.clone(), &b[..])).collect();
-    crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &refs)
+    t.3 =
+        t.3.chunks_exact(2)
+            .flat_map(|c| {
+                let w = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
+                let b = ((1.0 + w) * f - 1.0).to_bits();
+                (((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+    agreeing::written(dir, &all)
 }
 
 /// A small model of the Qwen3.5 layout with experts (`Qwen3_5MoeForCausalLM`; tests/fixtures/qwen35moe_tiny_config.json: the family's config keys at 1024 wide and four layers, three
@@ -7090,6 +7077,11 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "glm-dsa" => glm_dsa_ties(dir)?,
             id => return err(format!("--ties: the glm-dsa case's (not {id})")),
         },
+        // (`--draft-head`: the case's model with its own draft head, one that often agrees with it: src/logits/agreeing.rs)
+        Ok(Weights::Random(_)) if a.has("draft-head") => {
+            draft_model(base, dir)?;
+            agreeing::agreeing(dir)?
+        }
         Ok(Weights::Random(make)) => make(dir)?,
         Err(_) => random_model_of(base, dir)?,
     }
@@ -11482,7 +11474,7 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
         e.set_lookup(Some(crate::draft::PromptLookup { min: 1, max: 32 })).map_err(Error)?;
     }
     let (vocab, cuts, unit) = (e.desc().vocab as u32, e.cuts(), e.whole_start());
-    let groups = crate::dynamic::host_groups(e.desc());
+    let groups = e.host_sections();
     let exact = e.rows_exact() && cuts;
     if lookup && !e.rows_exact() {
         return err(format!("usercheck {case} --kv-host-memory --lookup: experts take the rows of a pass together, and which rows share one turns on the drafts: no reply is held to the bit"));

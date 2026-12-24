@@ -289,6 +289,17 @@ impl Dyn {
         Ok(out)
     }
 
+    /// The named blocks no sequence holds forgotten, and every byte of the pools zero: what a check finds in them after that was brought there.
+    #[cfg(feature = "dev")]
+    pub(crate) fn forget_pools(&mut self) -> Result<()> {
+        self.dev.sync()?;
+        if let Some(pg) = self.paged.as_mut() {
+            (0..pg.pages.groups()).for_each(|g| drop(pg.pages.drop_idle(g)));
+        }
+        self.kc.zero()?;
+        self.vc.zero()
+    }
+
     /// Whether the head's first pass can be queued behind a step, and the draws of the step's rows made by it (`Queue`).
     pub(super) fn follows_behind(&self) -> bool {
         self.follows.as_ref().is_some_and(|f| f.queue.is_some())

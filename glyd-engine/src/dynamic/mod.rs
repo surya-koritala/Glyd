@@ -38,7 +38,7 @@ pub(crate) use heads::planned as planned_heads;
 pub mod kv12;
 mod kvhost;
 #[cfg(feature = "dev")]
-pub(crate) use kvhost::{copy_back_spoiled, fail_copy_back, host_groups, spoil_copy_back, Fault};
+pub(crate) use kvhost::{copy_back_spoiled, fail_copy_back, spoil_copy_back, Fault};
 mod kvpages;
 #[cfg(feature = "dev")]
 pub use kvpages::check as kvpages_check;
