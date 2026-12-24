@@ -64,7 +64,7 @@ kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w 
     device float* yr = y + (ulong)g.x * D;
     float s = 0.0f;
     for (uint i = l; i < D; i += 32) s = fma(xr[i], xr[i], s);
-    float r = rsqrt(simd_sum(s) / float(D) + eps);
+    float r = fast::rsqrt(simd_sum(s) / float(D) + eps);
     for (uint i = l; i < D; i += 32) {
         float v = xr[i] * r;
         yr[i] = mode == 0 ? v * w[i] : (mode == 1 ? v * (1.0f + w[i]) : v);
@@ -77,7 +77,7 @@ kernel void silu_mul(device const float* g [[buffer(0)]], device const float* u 
     uint i = grp.x * 32 + l;
     if (i < n) {
         float a = g[i];
-        out[i] = a / (1.0f + exp(-a)) * u[i];
+        out[i] = a / (1.0f + fast::exp(-a)) * u[i];
     }
 }
 
