@@ -111,8 +111,8 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   so with the limit and what to run to raise it (`ulimit -l unlimited` in the shell that starts glyd; the line `* - memlock unlimited` in /etc/security/limits.conf
   where the hard limit is lower; `--ulimit memlock=-1:-1` for a container; `LimitMEMLOCK=infinity` in a systemd unit): a lock that does not take is a warning, never a failure.
   `glyd doctor` says the limit (`memlock`).
-- `direct` drops the pages of the model's files after the load where the system takes the advice (Linux; the pages a mapping still holds stay), which takes those of
-  a file mapped for its upload (a GGUF's) too. On macOS and Windows a file mapped for its upload keeps its pages until the system needs the room.
+- `direct` drops the pages of the model's files after the load where the system takes the advice (Linux), which takes those of a file mapped for its upload (a GGUF's)
+  too; what is read from the files while the model is served (tables read by rows, a picture tower's weights) keeps its pages. On macOS and Windows a file mapped for its upload keeps its pages until the system needs the room.
 - `stream` is for a model that is not on this computer, where its disk is small or slow (a container, a machine rented for an hour). MODEL is a name of the Hub
   (`glyd serve ORG/NAME:kestrel --load-mode stream`), a directory of a bucket (`s3://BUCKET/DIR`, with the credentials and the region the AWS tools read:
   `AWS_ACCESS_KEY_ID` and its two companions, `~/.aws/credentials`, a container's or an instance's role; `AWS_ENDPOINT_URL` for another service that speaks

@@ -8,7 +8,7 @@ use std::ffi::c_void;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The files mapped so far, one mapping each (`Mapping::tensor`).
 pub type Maps = HashMap<PathBuf, Arc<Mapping>>;
@@ -29,6 +29,49 @@ const MADV_RANDOM: i32 = 1;
 #[cfg(unix)]
 const MADV_WILLNEED: i32 = 3;
 
+/// The parts of files the host reads while a model is served (`Mapping::serves`), of the mappings alive: what `Mapping::drop_cache` leaves in the page cache.
+static SERVED: Mutex<Vec<Served>> = Mutex::new(Vec::new());
+
+/// A part of a file read through a mapping while a model is served: the file (`file_id`), the mapping's address, the part's offset and its bytes.
+struct Served {
+    file: (u64, u64),
+    map: usize,
+    at: u64,
+    len: u64,
+}
+
+fn served() -> std::sync::MutexGuard<'static, Vec<Served>> {
+    SERVED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What names an open file whatever path led to it (a release's files in the Hub's cache are links): its device and its number there. None on a system that takes
+/// no advice about its page cache, where nothing is dropped.
+fn file_id(f: &std::fs::File) -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        f.metadata().ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = f;
+        None
+    }
+}
+
+/// The parts of a file of `len` bytes outside `parts` (offset, bytes), in order: none is empty.
+fn outside(len: u64, mut parts: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    parts.sort_unstable();
+    let (mut out, mut at) = (Vec::new(), 0u64);
+    for (from, n) in parts.into_iter().chain([(len, 0)]) {
+        if from > at {
+            out.push((at, from - at));
+        }
+        at = at.max(from + n);
+    }
+    out
+}
+
 /// A file's bytes at an address, unmapped when dropped; or bytes of pinned host memory (`Mapping::pinned`: a copy the GPU's copies read by DMA), freed when dropped; or a
 /// tensor's bytes in plain memory (`tensor`, of a file that is not here).
 pub struct Mapping {
@@ -36,8 +79,10 @@ pub struct Mapping {
     pub len: usize,
     pinned: Option<crate::dev::Pinned>,
     held: Option<Vec<u8>>,
+    // the file mapped (`file_id`)
+    file: Option<(u64, u64)>,
     // the ranges `lock_range` locked in RAM (offset, bytes), unlocked and taken off the load's count when the mapping goes
-    locked: std::sync::Mutex<Vec<(usize, usize)>>,
+    locked: Mutex<Vec<(usize, usize)>>,
 }
 
 // SAFETY: the mapping is read-only and lives until dropped; the pointer is only read through.
@@ -75,13 +120,13 @@ impl Mapping {
         #[cfg(not(any(unix, windows)))]
         return err(format!("{}: cannot be mapped on this system", path.display()));
         #[cfg(any(unix, windows))]
-        Ok(Mapping { ptr, len, pinned: None, held: None, locked: Default::default() })
+        Ok(Mapping { ptr, len, pinned: None, held: None, file: file_id(&f), locked: Default::default() })
     }
 
     /// `len` bytes of pinned host memory (cuMemHostAlloc, the context current), to be filled by the caller.
     pub fn pinned(len: usize) -> Result<Mapping> {
         let p = crate::dev::Pinned::new(len)?;
-        Ok(Mapping { ptr: p.ptr, len, pinned: Some(p), held: None, locked: Default::default() })
+        Ok(Mapping { ptr: p.ptr, len, pinned: Some(p), held: None, file: None, locked: Default::default() })
     }
 
     /// The bytes of the tensor `t` of the file `f`: the file's mapping, one for all its tensors (`maps`), and where in it they are; or, where the file is not on
@@ -91,7 +136,7 @@ impl Mapping {
         if safetensors::away(&f.path).is_some() {
             let mut held = f.read(t).map_err(|e| Error(e.to_string()))?;
             let ptr = held.as_mut_ptr() as *mut c_void;
-            return Ok((Arc::new(Mapping { ptr, len: bytes, pinned: None, held: Some(held), locked: Default::default() }), 0, bytes));
+            return Ok((Arc::new(Mapping { ptr, len: bytes, pinned: None, held: Some(held), file: None, locked: Default::default() }), 0, bytes));
         }
         let map = match maps.get(&f.path) {
             Some(m) => m.clone(),
@@ -104,6 +149,8 @@ impl Mapping {
         if (t.offset + t.bytes) as usize > map.len {
             return err(format!("past the end of {}", f.path.display()));
         }
+        // (a tower's weights, copied to the GPU from here for each image or sound)
+        map.serves(t.offset as usize, bytes);
         Ok((map, t.offset as usize, bytes))
     }
 
@@ -112,13 +159,22 @@ impl Mapping {
         self.pinned.is_some()
     }
 
-    /// `len` bytes from `offset` (`what` they hold, for a warning) locked in RAM where the load mode locks the host tier (src/load_mode.rs `lock_host`): whether
-    /// they are. Pinned bytes are the driver's, locked already; a range the mode does not lock, or the system's limit does not hold, is left as it was (the
+    /// `len` bytes from `offset` are read from here while the model is served: `drop_cache` leaves their pages in the page cache for as long as the mapping lives.
+    pub fn serves(&self, offset: usize, len: usize) {
+        let len = len.min(self.len.saturating_sub(offset));
+        if let Some(file) = self.file.filter(|_| len > 0) {
+            served().push(Served { file, map: self.ptr as usize, at: offset as u64, len: len as u64 });
+        }
+    }
+
+    /// `len` bytes from `offset` (`what` they hold, for a warning) are the host tier's: read from here while the model is served (`serves`), and locked in RAM
+    /// where the load mode locks the host tier (src/load_mode.rs `lock_host`): whether they are locked. Pinned bytes are the driver's, locked already; a range the mode does not lock, or the system's limit does not hold, is left as it was (the
     /// warning says why), and the mapping reads the same either way.
     pub fn lock_range(&self, offset: usize, len: usize, what: &str) -> bool {
         if self.pinned.is_some() {
             return true;
         }
+        self.serves(offset, len);
         let len = len.min(self.len.saturating_sub(offset));
         // SAFETY: a range inside the mapping, which lives as long as `self` (the lock is taken off in `drop`, before the mapping goes).
         let locked = len > 0 && unsafe { crate::load_mode::lock_host((self.ptr as *const u8).add(offset), len, what) };
@@ -133,11 +189,17 @@ impl Mapping {
         self.locked.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|r| r.1).sum()
     }
 
-    /// The system told it need not keep `path`'s pages in its cache (posix_fadvise DONTNEED): a file whose bytes were copied elsewhere is not held twice.
+    /// The system told it need not keep `path`'s pages in its cache (posix_fadvise DONTNEED): a file whose bytes were copied elsewhere is not held twice. The parts
+    /// of it a mapping serves from (`serves`) keep theirs: the system itself keeps only the pages a program has touched through its mapping, which are none
+    /// of a table's when its load ends, and a table read before the start (or by the server before this one) would be read from the disk again, a few rows a token.
     pub fn drop_cache(path: &Path) {
         // (Windows and macOS: no such advice; the system gives the pages back under pressure)
-        if let Ok(f) = std::fs::File::open(path) {
-            crate::os::drop_cached(&f, 0, 0);
+        let Ok(f) = std::fs::File::open(path) else { return };
+        let Ok(len) = f.metadata().map(|m| m.len()) else { return };
+        let id = file_id(&f);
+        let parts = served().iter().filter(|s| Some(s.file) == id).map(|s| (s.at, s.len)).collect();
+        for (at, n) in outside(len, parts) {
+            crate::os::drop_cached(&f, at, n);
         }
     }
 
@@ -212,6 +274,9 @@ impl Drop for Mapping {
             // SAFETY: a range `lock_range` locked inside the mapping, which is still mapped here.
             unsafe { crate::load_mode::unlock_host((self.ptr as *const u8).add(offset), len) };
         }
+        if self.file.is_some() {
+            served().retain(|s| s.map != self.ptr as usize);
+        }
         if self.pinned.is_none() && self.held.is_none() {
             // SAFETY: mapped by `open`, unmapped once.
             #[cfg(unix)]
@@ -223,5 +288,20 @@ impl Drop for Mapping {
                 crate::os::win::unmap(self.ptr)
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parts of a file outside the ones given: in order, none empty, whatever order the given come in and wherever they touch or lie over each other.
+    #[test]
+    fn what_is_dropped_is_the_file_but_for_the_parts_served() {
+        assert_eq!(outside(100, vec![]), [(0, 100)]);
+        assert_eq!(outside(100, vec![(0, 100)]), []);
+        assert_eq!(outside(100, vec![(60, 10), (20, 30)]), [(0, 20), (50, 10), (70, 30)]);
+        assert_eq!(outside(100, vec![(0, 40), (10, 5), (40, 20), (90, 10)]), [(60, 30)]);
+        assert_eq!(outside(0, vec![]), []);
     }
 }

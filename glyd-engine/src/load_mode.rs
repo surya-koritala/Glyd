@@ -9,8 +9,8 @@
 //! mapped and the start says so, with the limit and what raises it: a lock that does not take is a warning, never a failure of the load.
 //!
 //! Reads past the cache are src/disk.rs's (O_DIRECT on Linux, F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING on Windows), given to glyd-gpu's safetensors reader for
-//! the load (`begin`); after it (`finish`) the pages of the model's files that no mapping holds are dropped where the system takes the advice (Linux), which
-//! takes the mapped files' pages that were copied to the GPU (a GGUF's) with them. What a load did is `report`, /v1/glyd/info's `load`.
+//! the load (`begin`); after it (`finish`) the pages of the model's files are dropped where the system takes the advice (Linux), a GGUF's that were copied to the
+//! GPU among them, but for the parts the host tier reads while the model is served. What a load did is `report`, /v1/glyd/info's `load`.
 
 use crate::args::Args;
 use crate::os::LockLimit;
@@ -178,14 +178,13 @@ pub fn begin(a: &Args, plan: &crate::plan::LoadPlan) -> Done<Vec<String>> {
 }
 
 /// A load's end: the reads past the page cache stopped (what reads a file after the load reads it as before), and where the load read the GPU's weights past
-/// the cache, the pages of the model's files in `dir` that no mapping holds dropped from it (Linux; the files mapped for the host tier keep theirs).
+/// the cache, the pages of the model's files in `dir` dropped from it (Linux), but for the parts mapped for the host tier, which are read from there while the
+/// model is served (`Mapping::drop_cache`).
 pub fn finish(dir: &Path) {
     glyd_gpu::safetensors::set_uncached(None);
     if state().as_ref().is_some_and(|s| s.choice.uncached) {
         for f in weight_files(dir) {
-            if let Ok(file) = std::fs::File::open(&f) {
-                crate::os::drop_cached(&file, 0, 0);
-            }
+            crate::mapped::Mapping::drop_cache(&f);
         }
     }
 }
@@ -307,6 +306,9 @@ pub fn report() -> serde_json::Value {
 mod tests {
     use super::*;
 
+    /// Held by a test that sets the load's state, which is the process's.
+    static LOAD: Mutex<()> = Mutex::new(());
+
     /// The four modes by name (in any case), auto where none is given, and a word that is none refused with the four.
     #[test]
     fn the_load_mode_is_one_of_four_words() {
@@ -386,7 +388,7 @@ mod tests {
         let data: Vec<u8> = (0..3 * 65536u32).map(|i| (i * 7 + 3) as u8).collect();
         std::fs::write(&path, &data).unwrap();
         let m = crate::mapped::Mapping::open(&path).unwrap();
-        // (this test's own state: no other test begins a load)
+        let _load = LOAD.lock().unwrap_or_else(|e| e.into_inner());
         *state() = None;
         assert!(!m.lock_range(0, 4096, "w") && m.locked_bytes() == 0, "no load: nothing is locked");
         *state() = Some(State { choice: choose(Mode::Lock, 1), ..State::default() });
@@ -412,6 +414,53 @@ mod tests {
         }
         let names: Vec<String> = weight_files(&d).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["a.safetensors", "c.gguf", "b.safetensors", "w.bin"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Which pages of the first `len` bytes of the file at `path` are in memory.
+    #[cfg(target_os = "linux")]
+    fn in_memory(path: &Path, len: usize) -> Vec<bool> {
+        let m = crate::mapped::Mapping::open(path).unwrap();
+        // SAFETY: a plain question to the system.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mut v = vec![0u8; len.min(m.len).div_ceil(page)];
+        // SAFETY: whole pages of a live mapping, a byte of `v` for each.
+        assert_eq!(unsafe { libc::mincore(m.ptr as *mut _, len.min(m.len), v.as_mut_ptr() as *mut _) }, 0);
+        v.iter().map(|b| b & 1 == 1).collect()
+    }
+
+    /// A load that read past the page cache ends: of a file in the cache the part a mapping serves from is still there, though nothing has touched it through the
+    /// mapping, and the rest is let go; once the mapping is gone the next load's end lets go of all of it. (Beside the test's own program and not in the
+    /// system's folder for temporary files, which may be held in memory: such a file has no pages to let go, and the test would say nothing.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_loads_end_leaves_the_pages_that_are_read_while_serving() {
+        // (the system keeps a file's pages in blocks of up to 2 MiB and lets go of whole ones: one that lies over a served part's edge stays, so the parts are
+        // many blocks long and a part let go may keep a little at its edge)
+        const PART: usize = 16 << 20;
+        let d = std::env::current_exe().unwrap().with_file_name(format!("glyd-load-end-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("w.safetensors");
+        std::fs::write(&path, vec![7u8; 3 * PART]).unwrap();
+        // (only pages the disk has are let go)
+        std::fs::File::open(&path).unwrap().sync_all().unwrap();
+        let part = |v: &[bool], k: usize| v[k * v.len() / 3..(k + 1) * v.len() / 3].iter().filter(|&&b| b).count() * 3 * 100 / v.len();
+        let _load = LOAD.lock().unwrap_or_else(|e| e.into_inner());
+        *state() = Some(State { choice: choose(Mode::Direct, 1), ..State::default() });
+        let table = crate::mapped::Mapping::open(&path).unwrap();
+        table.serves(PART, PART);
+        std::fs::read(&path).unwrap();
+        let v = in_memory(&path, 3 * PART);
+        assert_eq!([0, 1, 2].map(|k| part(&v, k)), [100; 3], "the file read into the cache");
+        finish(&d);
+        let v = in_memory(&path, 3 * PART);
+        let left = [0, 1, 2].map(|k| part(&v, k));
+        assert!(left[1] == 100 && left[0] <= 15 && left[2] <= 15, "a load's end: the part served stays, the rest goes: {left:?} in a hundred");
+        drop(table);
+        finish(&d);
+        let v = in_memory(&path, 3 * PART);
+        assert_eq!([0, 1, 2].map(|k| part(&v, k)), [0; 3], "with no mapping that serves it, all of it goes");
+        *state() = None;
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
