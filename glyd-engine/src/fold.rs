@@ -1754,12 +1754,17 @@ pub fn kv_decode_splits(b: i64, h: i64, max_pages: i64) -> Result<Option<i64>> {
         return Err(invalid("kv_decode_shares"));
     }
     let (ctas, sms) = per_sm("fold_kv_attn_pipe_1", 32 * KV_NW as u32, 0)?;
+    Ok(Some(decode_splits_on(b, h, max_pages, sms * ctas, kv_floor(b, h, sms))))
+}
+
+/// `kv_decode_splits` on a GPU that runs `at_once` of the kernel's blocks at a time, a sequence's keys cut into `floor` parts at least where it has the pages.
+pub(crate) fn decode_splits_on(b: i64, h: i64, max_pages: i64, at_once: i64, floor: i32) -> i64 {
     let waves = atoi(crate::tune!("GLYD_KV_WAVES")).filter(|w| (1..=64).contains(w)).unwrap_or(6) as i64;
     let bb = (b as u64).next_power_of_two() as i64;
     let ppc = kv_ppc_min() as i64;
-    let want = ((sms * ctas * waves + bb * h - 1) / (bb * h)).max(1);
-    let cap = ((max_pages + ppc - 1) / ppc).max((kv_floor(b, h, sms) as i64).min((max_pages + KV_NW - 1) / KV_NW)).max(1);
-    Ok(Some(want.min(cap)))
+    let want = ((at_once * waves + bb * h - 1) / (bb * h)).max(1);
+    let cap = ((max_pages + ppc - 1) / ppc).max((floor as i64).min((max_pages + KV_NW - 1) / KV_NW)).max(1);
+    want.min(cap)
 }
 
 /// Whether a development build asks for a decode kernel that is not folded (GLYD_KV_PIPE=1: the next page loaded ahead; GLYD_KV_FUSE=0: the merge a kernel of its own).

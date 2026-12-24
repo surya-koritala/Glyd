@@ -10,7 +10,7 @@ use crate::dev::Buf;
 use crate::ffi::Result;
 
 /// The most places: a step's guessed rows beside its sequences' own (`rows::EXACT_ROWS`); and the share of the pools' room they take at most, one part in so many.
-const MOST: usize = 15;
+pub(super) const MOST: usize = 15;
 const SHARE: usize = 8;
 
 /// How many places the engine makes for a model whose sequence's states are `bytes`, of the `room` bytes its pools of keys and values are planned: an eighth of it at most, so that a small GPU keeps

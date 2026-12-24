@@ -1466,10 +1466,12 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   chat may run to the context's end, a plain completion stops at 16 tokens (the legacy default).
 - Sampling: temperature 0 is greedy; seed, top_p, top_k, min_p, the penalties, logit_bias, allowed_token_ids, stop,
   stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
-- `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. Drafted
-  or not, a greedy reply is the same tokens and a sampled one is drawn from the same distribution, but for what several requests at once change in any reply's
-  last bits (above): a step of up to 16 rows, drafts among them, gives each the bits of its own on a model with no experts, and one that reads a
-  prompt beside them, or has more, may part a reply at a near tie, with drafts or without. `--no-draft` turns it off for every request.
+- `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. A draft is
+  kept only where it is the model's own token at that place, or the request's own draw there, so a reply is the same tokens drafted or not, a sampled one for
+  the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. On a model with no experts a step
+  of up to 16 rows, drafts among them, gives each the bits of its own (of up to 48 where the engine's own few-row products suit the model's matrices: Ada GPUs
+  of 58 processors and more); a step of more rows, one that reads a prompt beside them, and on a model with experts any step of several rows may part a reply
+  where two tokens are nearly as likely, or a draw falls next to the edge between two. `--no-draft` turns it off for every request.
   With no draft model the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
   are likely enough to be kept to pay for their rows. A model with recurrent layers or latent attention, and a request with a grammar or a penalty, is drafted
@@ -2028,7 +2030,7 @@ mode holds every row to what it is, one of two ways. The server says which at it
 hummingbird). Requests are still batched, a round is still one pass for the rows that decode and the prompts that come in, and a kept
 prompt is still gone on from. A row is computed by what it is:
 
-- a row that decodes takes the step product in launches of at most 16 rows, whose bits are the row's own at 1 to 16 rows;
+- a row that decodes takes the step product in launches of at most 16 rows (48 where the GPU's class has the engine's wider ones), whose bits are the row's own at any of those counts;
 - a prompt's row takes the prompt kernel in tiles of 128 rows, each tile cut alike whatever runs beside it; the attention's prompt kernel whatever the chunk's
   length, where a short chunk took the decode kernel;
 - both products cut a row's sum over the matrix's columns at the same places for every row, which the whole matrix's shape and the GPU's
@@ -2039,8 +2041,8 @@ prompt is still gone on from. A row is computed by what it is:
 
 **One a pass**, for every other model, and for every model in stages over several GPUs: experts, recurrent layers, latent and compressed attention,
 sliding windows, picked keys, matrices held as released in FP8, the hummingbird level. The server runs it as `GLYD_ENGINE_BATCH_PREFILL=0` runs any model: each prompt
-in a pass of its own, in the chunks it has alone; the rows that decode in passes of at most 16 (the bits of 1 to 16 rows are each row's
-own), a model with experts one sequence a step (a product over the experts groups a pass's rows by expert, and its sums turn on that);
+in a pass of its own, in the chunks it has alone; the rows that decode in passes of at most 16, or 48 where the engine's few-row products
+suit the model's matrices (the bits of so many rows are each row's own), a model with experts one sequence a step (a product over the experts groups a pass's rows by expert, and its sums turn on that);
 nothing kept, so a reply asked again and a next turn read their whole prompt again.
 
 **On more than one GPU**, nothing is kept for a next turn. With its layers cut over the GPUs, a model runs a sequence a pass, so a reply is

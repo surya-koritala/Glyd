@@ -709,7 +709,6 @@ pub(super) enum RowAsk {
     Total(usize, f32, f32),
     Bins(usize, crate::sampler::Query),
     Tokens(usize, crate::sampler::Query, usize),
-    Logit(usize, u32),
     Logits(usize),
     Gather(usize, Vec<u32>),
 }
@@ -720,7 +719,6 @@ pub(super) enum RowGot {
     Flag(bool),
     Total(Option<u64>),
     Bins(Option<crate::sampler::Bins>),
-    Logit(Option<f32>),
     Row(Result<Vec<f32>>),
     Gathered(Result<Vec<(u32, f32)>>),
 }
@@ -741,7 +739,6 @@ pub(super) fn row_ask(e: &mut Dyn, a: RowAsk) -> RowGot {
         RowAsk::Total(r, m, t) => RowGot::Total(M::total(e, r, m, t)),
         RowAsk::Bins(r, q) => RowGot::Bins(M::bins(e, r, &q)),
         RowAsk::Tokens(r, q, cap) => RowGot::Cands(M::tokens(e, r, &q, cap)),
-        RowAsk::Logit(r, t) => RowGot::Logit(M::logit(e, r, t)),
         RowAsk::Logits(r) => RowGot::Row(M::logits(e, r)),
         RowAsk::Gather(r, t) => RowGot::Gathered(M::gather(e, r, &t)),
     }
@@ -815,12 +812,6 @@ impl<T: AsksRows> crate::sched::Rows for Last<'_, T> {
     }
     fn tokens(&mut self, row: usize, q: &crate::sampler::Query, cap: usize) -> Option<Vec<(u32, f32)>> {
         self.cands(RowAsk::Tokens(row, *q, cap))
-    }
-    fn logit(&mut self, row: usize, t: u32) -> Option<f32> {
-        match self.0.ask_rows(RowAsk::Logit(row, t)) {
-            Some(RowGot::Logit(x)) => x,
-            _ => None,
-        }
     }
     fn logits(&mut self, row: usize) -> Result<Vec<f32>> {
         match self.0.ask_rows(RowAsk::Logits(row)) {
@@ -1167,9 +1158,6 @@ impl crate::sched::ModelStep for Run {
     }
     fn tokens(&mut self, row: usize, q: &crate::sampler::Query, cap: usize) -> Option<Vec<(u32, f32)>> {
         self.rows_of(|r| crate::sched::Rows::tokens(r, row, q, cap)).flatten()
-    }
-    fn logit(&mut self, row: usize, t: u32) -> Option<f32> {
-        self.rows_of(|r| crate::sched::Rows::logit(r, row, t)).flatten()
     }
     fn gather(&mut self, row: usize, tokens: &[u32]) -> Result<Vec<(u32, f32)>> {
         match self {

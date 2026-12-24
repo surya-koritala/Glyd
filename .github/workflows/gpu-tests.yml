@@ -136,6 +136,13 @@ jobs:
           "$E" usercheck gemma4 --users 4 --kv12
           # (values that do not compress, pools of one chunk and the least slabs: the newest sequence paused, no page void, no request failed)
           GLYD_KV12_SHIFT=60 GLYD_KV12_POOL=1,0 "$E" usercheck gemma4 --users 8 --kv12
+          # (tokens guessed by prompt lookup in the steps of several users, through recurrent states too: every reply the one with no guesses; and the buffers the engine made for a step's rows within what a plan
+          # counts for them. 16 users leave room for guesses only where the model keeps its rows' bits past 16, which so small a one does with GLYD_SKINNY=all on Ada from 58 processors. The PASS line looked for is
+          # printed only where guesses rode in the shared steps, some of them kept and some not: a check with none is no check)
+          rode() { "$E" usercheck "$1" --lookup --users "$2" --level wren > "$RUNNER_TEMP/rode.log" 2>&1 || { cat "$RUNNER_TEMP/rode.log"; return 1; }
+            cat "$RUNNER_TEMP/rode.log"; grep -q "^PASS $1: the same at once, guessed from those replies" "$RUNNER_TEMP/rode.log" || { echo "$1, $2 users: no guess rode in a shared step"; return 1; }; }
+          GLYD_SKINNY=all rode gemma4 16
+          rode qwen35 4
       # (its layers are toy ones: tens of megabytes of weights and scratch a case. The GPU's memory is sampled while it runs, the peak printed, and a peak of more than 12,000 MiB of the card's 16,376 fails it:
       # the margin a 16 GB card needs for the driver and the next step)
       - name: Every pack format in tests/data/packs decodes on this GPU to its release's sha256 and its recorded logits (packcheck.rs)
@@ -442,6 +449,9 @@ jobs:
           GLYD_ENGINE_BATCH_PREFILL=0 "$E" usercheck gemma4 --users 32 --level penguin
           # (paged keys and values run out: 8 users on 24 blocks a group, each sequence sent back gives its blocks back and runs again; every reply comes, none fails)
           GLYD_ENGINE_PAGES=24 "$E" usercheck gemma4 --users 8 --level penguin
+          # (requests that draw, with the tokens they are guessed to go on with: alone, where a round checks the guesses, and four at once, where they ride in the step, every reply is the one its
+          # seed gives with no guess, under a grammar too. Each way counts guesses kept and guesses not kept, and fails with none of either)
+          for l in penguin wren; do "$E" usercheck qwen35 --lookup --users 4 --level "$l"; done
           # (#1075, random mixtures of experts with every expert on the GPU, the Qwen3.5 layout's and Kimi-K3's, prompts one a pass: the KV cache made a quarter at
           # round 12 and whole at round 40, every sequence that runs sent back and run again as it first ran (the prompt as a prompt, what it wrote a step each), each
           # reply the reply alone; then pools too small for 8 at once, the sequences sent back swapped, by cost and run again from their tokens, each the reply alone)

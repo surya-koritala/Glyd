@@ -238,7 +238,9 @@ impl super::Dyn {
     /// A pass of the big model on its `n` rows (the embedding queued), which no whole graph takes: its pieces' replay where its size's set was captured (`Pieces::meet`;
     /// in a check, captured first where none is); else eager.
     pub(super) unsafe fn pieces_pass(&mut self, n: usize, pos: (u64, u64), head: usize) -> crate::ffi::Result<()> {
-        if !self.pieces_on() || !self.pieces_take(n) {
+        // (17 rows and more that all decode take other products than a prompt's as many rows (`Dyn::lin_whole`), and a set of pieces is found by its rows alone: such a pass eager)
+        let few = n > super::rows::EXACT_ROWS && self.dec.get() >= n && n <= self.skinny.most();
+        if few || !self.pieces_on() || !self.pieces_take(n) {
             return self.forward(&self.big, n, pos, head);
         }
         let i = match self.pieces.meet(n) {
