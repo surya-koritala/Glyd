@@ -662,12 +662,6 @@ fn spoiled(_group: usize) -> bool {
     false
 }
 
-/// The layer groups a host block of the description `d`'s engine has a section of, as the executor's pools group its rings.
-#[cfg(feature = "dev")]
-pub(crate) fn host_groups(d: &super::ModelDesc) -> usize {
-    super::rows::ring_groups(&d.rings, &vec![true; d.rings.len()]).1.len()
-}
-
 /// Err where a check asked that the copy back fail here.
 fn fault(at: Fault) -> Result<()> {
     if asked(at) {
@@ -694,15 +688,17 @@ fn with_a_wrong_value(bytes: &[u8], form: RingForm) -> Vec<u8> {
 }
 
 /// Where the blocks of `take` go in the staging memory: each ring's one after another in the order they are sent, the rings one after another (a save writes a
-/// ring's images so: `Lib::kv_save`). Where each ring's begin, each block's place among its group's, each group's blocks, and the bytes in all.
+/// ring's images so: `Lib::kv_save`). Where each ring's begin (by the ring's number, for every ring the shape names, a draft head's among them), each block's place
+/// among its group's, each group's blocks, and the bytes in all.
 #[allow(clippy::type_complexity)]
-fn layout(shape: &Shape, take: &[Owed], rings: usize) -> (Vec<usize>, Vec<Vec<(usize, usize)>>, Vec<Vec<u32>>, usize) {
+fn layout(shape: &Shape, take: &[Owed]) -> (Vec<usize>, Vec<Vec<(usize, usize)>>, Vec<Vec<u32>>, usize) {
     let mut groups: Vec<Vec<u32>> = vec![Vec::new(); shape.groups.len()];
     let mut place = |&(g, b): &(usize, u32)| {
         groups[g].push(b);
         (g, groups[g].len() - 1)
     };
     let nth = take.iter().map(|o| o.blocks.iter().map(&mut place).collect()).collect();
+    let rings = shape.groups.iter().flat_map(|g| &g.1).map(|r| r.0 + 1).max().unwrap_or(0);
     let (mut at, mut to) = (vec![0; rings], 0);
     for ((_, rs), blocks) in shape.groups.iter().zip(&groups) {
         for &(r, form) in rs {
@@ -749,15 +745,22 @@ fn assemble(shape: &Shape, key: u128, nth: &[(usize, usize)], at: &[usize], mem:
 }
 
 impl Dyn {
-    /// Each layer group's blocks (in blocks of BLOCK tokens) and its rings in use with their forms (`Shape::groups`): None where the keys and values are not paged.
+    /// The layer groups a host block of this engine has a section of, before its pools are made (`Dyn::page` groups the rings so).
+    #[cfg(feature = "dev")]
+    pub(crate) fn host_sections(&self) -> usize {
+        let (rings, held): (Vec<super::Ring>, Vec<bool>) = self.every_ring().cloned().zip(self.ring_cap.iter().map(|&c| c > 0)).unzip();
+        super::rows::ring_groups(&rings, &held).1.len()
+    }
+
+    /// Each layer group's blocks (in blocks of BLOCK tokens) and its rings in use with their forms (`Shape::groups`), a draft head's among them: None where the keys and values are not paged.
     fn host_groups(&self) -> Option<Vec<(usize, Vec<(usize, RingForm)>)>> {
         let pg = self.paged.as_ref()?;
         let mut groups: Vec<(usize, Vec<(usize, RingForm)>)> = (0..pg.pages.groups()).map(|g| (pg.pages.covers(g) / BLOCK, Vec::new())).collect();
-        for (r, ring) in self.big.d.rings.iter().enumerate() {
+        for (r, ring) in self.every_ring().enumerate() {
             if self.ring_cap[r] == 0 {
                 continue;
             }
-            let form = match self.lossless.as_ref().and_then(|x| x.rings[r].as_ref()) {
+            let form = match self.lossless.as_ref().and_then(|x| x.rings.get(r)?.as_ref()) {
                 Some(rp) => {
                     let page = crate::fold::kv_page_bytes(rp.geom.heads, rp.geom.dim, rp.geom.arena).ok()? as usize;
                     RingForm::Twelve { page, image: rp.image, heads: rp.shape.heads * rp.shape.channels / 128 }
@@ -769,8 +772,8 @@ impl Dyn {
         Some(groups)
     }
 
-    /// The shape of this engine's host blocks, with its fingerprint: of its description, its rings' groups and forms, its 12-bit tables and its states' sizes and
-    /// boundaries. None where its keys and values are not paged, or it finds no block by name.
+    /// The shape of this engine's host blocks, with its fingerprint: of its description and its draft head's, its rings' groups and forms, its 12-bit
+    /// tables and its states' sizes and boundaries. None where its keys and values are not paged, or it finds no block by name.
     fn host_shape(&self) -> Option<Shape> {
         if !ModelStep::shares_starts(self) || self.paged.as_ref()?.pages.groups() > 64 {
             return None;
@@ -780,7 +783,10 @@ impl Dyn {
         let forms = format!("{groups:?} every {}", self.named.every);
         let states: Vec<usize> = self.states.iter().map(|b| b.bytes).collect();
         let sizes: Vec<u8> = states.iter().flat_map(|&n| (n as u64).to_le_bytes()).collect();
+        // (whose keys the rings after the model's hold)
+        let head = self.draft.as_ref().filter(|x| x.head.is_some()).map(|x| format!("{:?}", x.p.d));
         let mut parts: Vec<&[u8]> = vec![b"glyd-kv-host-1", desc.as_bytes(), forms.as_bytes(), &sizes];
+        parts.extend(head.as_ref().map(|h| h.as_bytes()));
         if self.lossless.is_some() {
             for t in self.kv12.iter().flat_map(|t| t.layers.iter().flatten()) {
                 parts.extend([&t.k[..], &t.v[..]]);
@@ -1014,7 +1020,7 @@ impl Dyn {
     /// room for them (`host_part`).
     fn host_send(&self, hx: &HostKv, take: Vec<Owed>) -> Result<()> {
         let (shape, s, bytes) = (&hx.shape, self.dev.stream, take.iter().map(|o| self.host_cost(hx, o)).sum::<usize>());
-        let (at, nth, groups, mut to) = layout(shape, &take, self.big.d.rings.len());
+        let (at, nth, groups, mut to) = layout(shape, &take);
         let (mut items, mut saves): (Vec<[u64; 3]>, Vec<(usize, usize, &[u32])>) = (Vec::new(), Vec::new());
         for ((_, rings), blocks) in shape.groups.iter().zip(&groups) {
             for &(r, form) in rings.iter().filter(|_| !blocks.is_empty()) {
@@ -1699,7 +1705,13 @@ mod tests {
     /// of the block is void goes without it, and a block left with no group is none.
     #[test]
     fn blocks_sent_together_are_the_bytes_of_each_sent_alone() {
-        let s = shape();
+        // (and where the numbers of a group's rings are not the next ones: a draft head's come after the model's, and those a head has none of are left out)
+        let mut apart = shape();
+        apart.groups[1].1.iter_mut().for_each(|r| r.0 += 3);
+        [shape(), apart].iter().for_each(sent_together);
+    }
+
+    fn sent_together(s: &Shape) {
         let take: Vec<Owed> = [(11, vec![(0, 5), (1, 9)]), (12, vec![(0, 6), (1, 3)]), (13, vec![(1, 4)]), (14, vec![(0, 8)]), (15, vec![(0, 7), (1, 10)])]
             .into_iter()
             .map(|(key, blocks)| Owed { key, blocks, back: false })
@@ -1711,7 +1723,7 @@ mod tests {
                 RingForm::Twelve { .. } => image(blk as u8, [0, RAW, VOID, VOID][blk as usize - 5], if blk == 5 { 3 } else { 0 }),
             }
         };
-        let (at, nth, groups, end) = layout(&s, &take, 3);
+        let (at, nth, groups, end) = layout(s, &take);
         assert_eq!(groups, vec![vec![5, 6, 8, 7], vec![9, 3, 4, 10]]);
         assert_eq!(
             end,
@@ -1737,10 +1749,10 @@ mod tests {
                 s.groups[g].1.iter().map(one).collect()
             };
             let alone: Vec<(usize, Vec<Vec<u8>>)> = o.blocks.iter().filter_map(|&(g, b)| ring(g, b).map(|r| (g, r))).collect();
-            let got = assemble(&s, o.key, nth, &at, &mem);
-            assert_eq!(got, (!alone.is_empty()).then(|| encode(&s, o.key, &alone, None).bytes), "block {}", o.key);
+            let got = assemble(s, o.key, nth, &at, &mem);
+            assert_eq!(got, (!alone.is_empty()).then(|| encode(s, o.key, &alone, None).bytes), "block {}", o.key);
         }
-        assert_eq!(assemble(&s, 14, &nth[3], &at, &mem), None, "its one page is void");
+        assert_eq!(assemble(s, 14, &nth[3], &at, &mem), None, "its one page is void");
     }
 
     /// A made-up engine's shape: group 0 full, a bf16 ring of keys and values and a 12-bit ring; group 1 sliding, a bf16 ring of keys alone; and two states.

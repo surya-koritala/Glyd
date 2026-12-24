@@ -350,6 +350,29 @@ __device__ __forceinline__ unsigned long long qx_ngram_mod(unsigned long long mi
     return (unsigned long long)(r < 0 ? r + (long long)size : r);
 }
 
+// The hashes `mixed` of a row's n-grams by their order less one: id(p) the token p rows back (0: the row's own), as the table's vocabulary has it. With `segments` a token past an `eos` reads as
+// `eos` too.
+template <typename Id>
+__device__ __forceinline__ void qx_ngram_hash(unsigned long long* mixed, const unsigned long long* mult, int eos, int order, int segments, Id id) {
+    bool cut = false;
+    unsigned long long m = 0;
+    for (int p = 0; p < order; p++) {
+        const int v = cut ? eos : id(p);
+        cut |= p > 0 && segments && v == eos;
+        m ^= (unsigned long long)(unsigned)v * mult[p];
+        if (p > 0) mixed[p] = m;  // (order p + 1's hash)
+    }
+}
+// A row e [H row] of the table by those hashes: each table's row at its offset.
+__device__ __forceinline__ void qx_ngram_row(bf16* e, const bf16* table, const unsigned long long* mixed, const unsigned long long* sizes, const unsigned long long* offsets, int H, int per,
+                                             int row) {
+    for (int i = threadIdx.x; i < H * row; i += blockDim.x) {
+        const int h = i / row;
+        const unsigned long long id = qx_ngram_mod(mixed[h / per + 1], sizes[h]) + offsets[h];
+        e[i] = table[id * row + i % row];
+    }
+}
+
 // The n-gram embedding's rows of a call's n rows of one sequence (the description executor's `Op::NgramRows`, `kinds::Ngram`): row t's token and the `order` - 1 before it (the call's earlier rows, else the
 // sequence's state hist [order - 1], oldest first, each id + 1 and 0 before the sequence, which reads as `eos`); each token first mapped to its compressed vocabulary's id where `map` (int32 [vocabulary]:
 // Engram's, whose pad `eos` is mapped too). With `segments` (Ibis's), a token past an `eos` reads as `eos` too. Order o's hash (2 <= o <= order <= 4) mixed_o = XOR over p < o of (token p back) mult[p] (64-bit, wrapping
@@ -360,25 +383,12 @@ extern "C" __global__ void qx_ngram_rows(const int* tok, const int* hist, const 
     const int t = blockIdx.x;
     const int pad = map ? map[eos] : eos;
     unsigned long long mixed[4];
-    bool cut = false;
-    unsigned long long m = 0;
-    for (int p = 0; p < order; p++) {
-        int v;
-        if (cut) v = eos;
-        else if (t - p >= 0) v = map ? map[tok[t - p]] : tok[t - p];
-        else {
-            const int k = order - 1 - (p - t);  // (hist[order - 2] is one back from the call's first row)
-            v = k >= 0 && hist[k] > 0 ? hist[k] - 1 : pad;
-        }
-        cut |= p > 0 && segments && v == eos;
-        m ^= (unsigned long long)(unsigned)v * mult[p];
-        if (p > 0) mixed[p] = m;  // (order p + 1's hash)
-    }
-    for (int i = threadIdx.x; i < H * row; i += blockDim.x) {
-        const int h = i / row;
-        const unsigned long long id = qx_ngram_mod(mixed[h / per + 1], sizes[h]) + offsets[h];
-        e[(size_t)t * H * row + i] = table[id * row + i % row];
-    }
+    qx_ngram_hash(mixed, mult, eos, order, segments, [&](int p) {
+        if (t - p >= 0) return map ? map[tok[t - p]] : tok[t - p];
+        const int k = order - 1 - (p - t);  // (hist[order - 2] is one back from the call's first row)
+        return k >= 0 && hist[k] > 0 ? hist[k] - 1 : pad;
+    });
+    qx_ngram_row(e + (size_t)t * H * row, table, mixed, sizes, offsets, H, per, row);
 }
 
 // The most ids a sequence's state holds: an order of up to 9 (the n-gram blocks' orders are 2 to 4; an averaged n-gram embedding's, whose rows the host gathers, up to 9:
@@ -411,25 +421,12 @@ extern "C" __global__ void qx_ngram_rows_lead(const int* tok, const unsigned lon
     if (table) {
         const int pad = map ? map[eos] : eos;
         unsigned long long mixed[4];
-        bool cut = false;
-        unsigned long long m = 0;
-        for (int p = 0; p < order; p++) {
-            int v;
-            if (cut) v = eos;
-            else if (p == 0) v = map ? map[tok[t]] : tok[t];
-            else {
-                const int k = order - 1 - p;  // (hist[order - 2] is one back from the row)
-                v = hist[k] > 0 ? hist[k] - 1 : pad;
-            }
-            cut |= p > 0 && segments && v == eos;
-            m ^= (unsigned long long)(unsigned)v * mult[p];
-            if (p > 0) mixed[p] = m;
-        }
-        for (int i = threadIdx.x; i < H * row; i += blockDim.x) {
-            const int h = i / row;
-            const unsigned long long id = qx_ngram_mod(mixed[h / per + 1], sizes[h]) + offsets[h];
-            e[(size_t)t * H * row + i] = table[id * row + i % row];
-        }
+        qx_ngram_hash(mixed, mult, eos, order, segments, [&](int p) {
+            if (p == 0) return map ? map[tok[t]] : tok[t];
+            const int k = order - 1 - p;  // (hist[order - 2] is one back from the row)
+            return hist[k] > 0 ? hist[k] - 1 : pad;
+        });
+        qx_ngram_row(e + (size_t)t * H * row, table, mixed, sizes, offsets, H, per, row);
         __syncthreads();
     }
     if (threadIdx.x == 0) {

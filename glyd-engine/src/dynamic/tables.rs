@@ -569,12 +569,13 @@ impl Dyn {
         self.ngram_gather(tokens)
     }
 
-    /// A pass's sequences as its n-gram rows are staged: each one's first row, its rows and its recurrent states (None: the selected sequence's own).
-    fn ngram_seqs(&self, n: usize) -> Vec<(usize, usize, Option<&[u64]>)> {
+    /// A pass's sequences as its n-gram rows are staged: each one's first row, its rows and its part of the pass, for where its recurrent states and the rows beside them are (None: the
+    /// selected sequence's own states).
+    fn ngram_seqs(&self, n: usize) -> Vec<(usize, usize, Option<&super::rows::Part>)> {
         if self.parts.is_empty() {
             return vec![(0, n, None)];
         }
-        self.parts.iter().map(|p| (p.row0, p.rows, Some(&p.states[..]))).collect()
+        self.parts.iter().map(|p| (p.row0, p.rows, Some(p))).collect()
     }
 
     /// `stage_ngram`'s waits for the stream, all of them: the passes before this one, which wrote the sequences' states and read the pinned rows (the embedding's too:
@@ -599,11 +600,17 @@ impl Dyn {
                 }
             }
             // (every sequence's last tokens copied, then waited for once)
-            for (i, &(_, _, states)) in seqs.iter().enumerate() {
-                let at = states.map_or(self.states[g.op.hist].ptr, |s| s[g.op.hist]);
-                // SAFETY: the state's `order` - 1 ints, read after the passes before it (synchronized above), to the sequence's place in the pinned room
-                // (checked above), which lives with the engine and is read once the copies are waited for.
-                unsafe { copy_d2h_async((g.last.ptr as *mut i32).add(i * k) as *mut _, at, k * 4, self.dev.stream)? };
+            for (i, &(_, _, part)) in seqs.iter().enumerate() {
+                // (where its sequence holds rows beside its state, the last of them are in its ring: src/dynamic/held_rows.rs)
+                let (at, word) =
+                    part.map_or(((self.states[g.op.hist].ptr, 0), 0), |p| ((p.states[g.op.hist], p.to.as_ref().map_or(0, |r| r[g.op.hist])), p.word));
+                let mut to = i * k;
+                for (from, n) in super::held_rows::before(at, word, k, 4) {
+                    // SAFETY: ints of the state's `order` - 1 and of its ring, read after the passes before it (synchronized above), to the sequence's place in the pinned
+                    // room (checked above), which lives with the engine and is read once the copies are waited for.
+                    unsafe { copy_d2h_async((g.last.ptr as *mut i32).add(to) as *mut _, from, n * 4, self.dev.stream)? };
+                    to += n;
+                }
             }
         }
         match h.ngram.is_empty() {

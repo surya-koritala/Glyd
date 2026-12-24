@@ -278,17 +278,50 @@ impl Trust {
     }
 }
 
-/// The time of a step by its rows that decode, as the last steps took: by powers of two, as the executor's graphs of such steps are.
-#[derive(Clone, Debug, Default)]
+/// The rows of a step whose times are kept apart: a step of rows that decode is padded to the next of them, as the executor's graphs of such steps are (`rows::bucket`), so those between two take one
+/// time. Past the last, one time for all.
+const LADDER: [usize; 10] = [1, 2, 4, 8, 16, 24, 32, 48, 64, 128];
+
+/// The time of a step by its rows that decode, as the last steps took: by the sizes of `LADDER`.
+#[derive(Clone, Debug)]
 pub struct Pace {
-    /// By the power of two: the steps it stands for (the older ones for less), and their mean time.
-    seen: [(f32, f32); 8],
-    /// A test's own times, which no step changes.
-    #[cfg(test)]
+    /// By the size: the steps it stands for (the older ones for less), and their mean time.
+    seen: [(f32, f32); LADDER.len()],
+    /// What a step's weight keeps at each later step, and what a row adds to a step's time in the guess at a size smaller than the one seen (`Pace::ROW` for a larger one).
+    keep: f32,
+    down: f32,
+    /// How long a step takes at present against `seen`'s times, where that is kept apart (`of_heads`; else always 1): a GPU's clock rises in a pause and falls again under load, all sizes' times with
+    /// it, by half within a tenth of a second (measured on an L40S, a mixture of experts of 30B: 8 ms a step after a prompt, 12 ms from its thirtieth step on). A size's own time taken in one of the two
+    /// states and another's in the other would say which state each was seen in, not which is the better.
+    now: f32,
+    clocked: bool,
+    /// A check's own times, which no step changes.
+    #[cfg(any(test, feature = "dev"))]
     still: bool,
 }
 
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace {
+            seen: Default::default(),
+            keep: Pace::KEEP,
+            down: Pace::ROW,
+            now: 1.0,
+            clocked: false,
+            #[cfg(any(test, feature = "dev"))]
+            still: false,
+        }
+    }
+}
+
 impl Pace {
+    /// The times of steps that carry a draft head's guesses. Every sequence has some at almost every step, so the sizes to choose between are the one that runs and its neighbours, the smaller ones as
+    /// much as the larger: a smaller one too is taken for cheap until a step has shown its time (else a size a little too large, once run, is never left), and what a step showed is remembered for some
+    /// two hundred steps, so that the sizes that do not pay are tried seldom.
+    pub fn of_heads() -> Pace {
+        Pace { keep: 1.0 - 1.0 / 256.0, down: 0.25, clocked: true, ..Pace::default() }
+    }
+
     /// What a row adds to a step's time where no step has shown it, as a share of a step of one row's. Low on purpose: a size is tried where it might pay, and its
     /// own time is known from then on. Measured on an RTX 4080 SUPER, Gemma 4 12B at four bits: 0.02 to 0.05.
     const ROW: f32 = 0.03;
@@ -299,47 +332,60 @@ impl Pace {
 
     /// Every step in the same time: each guess that may be kept pays. For a check, whose guesses are to run whatever this machine was doing beside it.
     pub fn even() -> Pace {
-        Pace {
-            seen: [(1e6, 1.0); 8],
-            #[cfg(test)]
-            still: false,
-        }
+        Pace { seen: [(1e6, 1.0); LADDER.len()], ..Pace::default() }
     }
 
     fn size(rows: usize) -> usize {
-        (rows.max(1).next_power_of_two().ilog2() as usize).min(7)
+        LADDER.iter().position(|&n| rows <= n).unwrap_or(LADDER.len() - 1)
     }
 
     /// The time of a step of `rows` rows, in the unit of those seen (1 a step of one row where none was).
     pub fn of(&self, rows: usize) -> f32 {
         let i = Self::size(rows);
-        let near = |s: usize| 1.0 + Self::ROW * (1usize << s) as f32;
         // (from the size seen most lately and most often)
         let (from, &(w, t)) = self.seen.iter().enumerate().max_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).expect("sizes");
+        let row = if i < from && w > 0.0 { self.down } else { Self::ROW };
+        let near = |s: usize| 1.0 + row * LADDER[s] as f32;
         let guess = if w > 0.0 { t * near(i) / near(from) } else { near(i) };
         let (w, t) = self.seen[i];
-        (w * t + Self::WEIGHT * guess) / (w + Self::WEIGHT)
+        self.now * (w * t + Self::WEIGHT * guess) / (w + Self::WEIGHT)
+    }
+
+    /// A step took `ratio` times what its like take in the times kept: the present ones follow it in some four steps.
+    fn at(&mut self, ratio: f32) {
+        self.now += (ratio.clamp(self.now / 2.0, 2.0 * self.now) - self.now) / 4.0;
+    }
+
+    /// The time of the steps of `rows` rows that ran of late; None: none did.
+    #[cfg(feature = "dev")]
+    pub fn seen(&self, rows: usize) -> Option<f32> {
+        let (w, t) = self.seen[Self::size(rows)];
+        (w > 0.5).then_some(self.now * t)
     }
 
     /// A step of `rows` rows and nothing else took `ns`.
     pub fn saw(&mut self, rows: usize, ns: u64) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "dev"))]
         if self.still {
             return;
         }
         // (a step that met something else on the machine is not a size's time)
         let known = self.seen[Self::size(rows)].0 > 4.0;
         let ns = if known { (ns as f32).min(2.0 * self.of(rows)) } else { ns as f32 };
-        self.seen.iter_mut().for_each(|s| s.0 *= Self::KEEP);
+        if self.clocked && known {
+            self.at(ns / self.seen[Self::size(rows)].1);
+        }
+        let ns = ns / self.now;
+        self.seen.iter_mut().for_each(|s| s.0 *= self.keep);
         let (w, t) = &mut self.seen[Self::size(rows)];
         *t += (ns - *t) / (*w + 1.0);
         *w += 1.0;
     }
 
-    /// Times that stay as given, by the power of two.
-    #[cfg(test)]
-    pub fn still(times: [f32; 8]) -> Pace {
-        Pace { seen: times.map(|t| (1e6, t)), still: true }
+    /// Times that stay as given, by the rows of a size.
+    #[cfg(any(test, feature = "dev"))]
+    pub fn still(time: impl Fn(usize) -> f32) -> Pace {
+        Pace { seen: LADDER.map(|rows| (1e6, time(rows))), still: true, ..Pace::default() }
     }
 }
 
@@ -367,6 +413,266 @@ pub fn spread(gains: &[Vec<f32>], room: usize, pace: &Pace) -> Vec<usize> {
     out
 }
 
+/// The most guesses a draft head makes for a sequence after a step.
+pub const DEPTHS: usize = 8;
+
+/// How often a draft head's guesses are the model's own tokens, by their place after the row's token: of the steps in which every guess before it was kept, those that kept it too, the older ones
+/// for less.
+#[derive(Clone, Debug, Default)]
+pub struct Kept([(f32, f32); DEPTHS]);
+
+impl Kept {
+    /// What a guess is worth before any was seen: high enough that a head is tried.
+    const FIRST: f32 = 0.7;
+    /// The guesses that `FIRST` stands for against those of every sequence, and those of every sequence against a sequence's own: a few of its own that went another way are chance, and a sequence
+    /// given fewer guesses, or more, for chance makes fewer tokens.
+    const WEIGHT: f32 = 8.0;
+    const OTHERS: f32 = 24.0;
+    /// What a sequence's count keeps at each later one, and that of all sequences: some 128 guesses are remembered, and some 512.
+    pub const OWN: f32 = 1.0 - 1.0 / 128.0;
+    pub const ALL: f32 = 1.0 - 1.0 / 512.0;
+
+    /// A step ran `run` guesses of a sequence and kept the first `kept`; the counts before it keep `keep` of their weight.
+    pub fn saw(&mut self, run: usize, kept: usize, keep: f32) {
+        for (j, (k, n)) in self.0.iter_mut().enumerate().take(run.min(kept + 1)) {
+            (*k, *n) = (*k * keep + (j < kept) as u8 as f32, *n * keep + 1.0);
+        }
+    }
+
+    /// What each of a sequence's next `k` guesses is expected to add to its reply: the chance that it and every one before it are kept, by its own guesses so far and by every sequence's (`all`).
+    pub fn gains(&self, all: &Kept, k: usize) -> Vec<f32> {
+        let of = |(kept, seen): (f32, f32), first: f32, weight: f32| (kept + first * weight) / (seen + weight);
+        let mut chance = 1.0;
+        (0..k.min(DEPTHS))
+            .map(|j| {
+                chance *= of(self.0[j], of(all.0[j], Self::FIRST, Self::WEIGHT), Self::OTHERS);
+                chance
+            })
+            .collect()
+    }
+}
+
+/// The time of a draft head's passes after a step, by how many guesses the sequence with the most of them had (0: the head only read the step's rows), as the last ones took.
+#[derive(Clone, Debug, Default)]
+pub struct HeadPace {
+    /// By the guesses: the steps it stands for, and their mean time.
+    seen: [(f32, f32); DEPTHS + 1],
+    /// A check's own times, which no step changes.
+    #[cfg(any(test, feature = "dev"))]
+    still: bool,
+}
+
+impl HeadPace {
+    /// A pass's time as a share of the step's before any was seen.
+    const SHARE: f32 = 0.05;
+
+    /// The time for `depth` guesses beside a step of `step`: where none ran so deep, that of the nearest that did, by the passes.
+    pub fn of(&self, depth: usize, step: f32) -> f32 {
+        let passes = |d: usize| d.max(1) as f32;
+        match self.seen.iter().enumerate().filter(|(_, x)| x.0 > 0.0).min_by_key(|(d, _)| d.abs_diff(depth)) {
+            Some((d, &(_, t))) => t * passes(depth) / passes(d),
+            None => Self::SHARE * step * passes(depth),
+        }
+    }
+
+    pub fn saw(&mut self, depth: usize, ns: u64) {
+        #[cfg(any(test, feature = "dev"))]
+        if self.still {
+            return;
+        }
+        let (w, t) = &mut self.seen[depth.min(DEPTHS)];
+        *w = (*w + 1.0).min(32.0);
+        *t += (ns as f32 - *t) / *w;
+    }
+
+    /// A time a pass that stays as given.
+    #[cfg(any(test, feature = "dev"))]
+    pub fn still(pass: f32) -> HeadPace {
+        HeadPace { seen: std::array::from_fn(|d| (1.0, pass * d.max(1) as f32)), still: true }
+    }
+}
+
+/// Whether a draft head is worth following at all: what the rounds with it made, against what plain steps make in the same time. A plain step is launched before the one before it is read and runs no
+/// pass of the head's, so it is not the head's step without guesses, and no choice of guesses says what it would have made: its time is measured, by a few plain steps now and then among the head's
+/// rounds (`HeadWorth::trial`), whose rows the head reads later, and kept as the steps' times are, apart from how fast the GPU runs at present (`Pace::now`). Where the head falls behind by `MOST` steps,
+/// and does so still by a plain step's time taken just then, it is left, and the sequences that run are drafted no more; requests that come later try it again after a while, twice as long after each
+/// try that failed.
+#[derive(Clone, Debug)]
+pub struct HeadWorth {
+    on: bool,
+    /// The plain rounds by their rows, by the sizes of `LADDER`.
+    plain: [Plain; LADDER.len()],
+    /// The steps' worth of tokens by which the head's rounds are behind the plain ones, what they gained taken off again (never under 0: what it made long ago is no reason to keep it now).
+    behind: f32,
+    /// The rounds in which a trial was asked for because the head is behind (0: it is not).
+    asked: u32,
+    /// The head's rounds since it was tried last; the plain rounds left to the next try, and those the try after that waits.
+    tried: u32,
+    left: u32,
+    wait: u32,
+}
+
+/// A size's plain rounds: their time (`Pace::seen`'s unit; 0: none was measured), the head's rounds of that size since, and the trials that measured it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Plain {
+    time: f32,
+    since: u32,
+    trials: u32,
+}
+
+impl Default for HeadWorth {
+    fn default() -> HeadWorth {
+        HeadWorth { on: true, plain: Default::default(), behind: 0.0, asked: 0, tried: 0, left: 0, wait: Self::WAIT }
+    }
+}
+
+impl HeadWorth {
+    /// The plain steps of a trial: the first is not launched ahead, so the others' times count.
+    pub const TRIAL: usize = 6;
+    /// The head's rounds of a size before the first trial (there is nothing to hold a plain round's time against before them), and to the second; each later one waits four times as long, up to the last:
+    /// texts grow, and a step's time with them.
+    const FIRST: u32 = 8;
+    const SECOND: u32 = 64;
+    const AGAIN: u32 = 2048;
+    /// The steps the head may fall behind before it is left, by a plain round measured at most `FRESH` rounds before (a trial is asked for, and waited for `PATIENT` rounds: none is made while prompts
+    /// are read); and the plain rounds to the first try after that, and to the last: each try may lose some twenty steps, while the sequences that take part are still few.
+    const MOST: f32 = 6.0;
+    const FRESH: u32 = 16;
+    const PATIENT: u32 = 64;
+    const WAIT: u32 = 4096;
+    const LONGEST: u32 = 32768;
+    /// The least part of a round's loss that counts where the head follows few of its sequences: a sequence it does not follow gains nothing by it, and new ones are followed as they come.
+    const PART: f32 = 0.25;
+
+    /// Whether requests that come now are drafted.
+    pub fn on(&self) -> bool {
+        self.on
+    }
+
+    /// The time of a plain round of `users` sequences at present; None: not measured.
+    pub fn plain(&self, users: usize, pace: &Pace) -> Option<f32> {
+        Some(self.plain[Pace::size(users)].time * pace.now).filter(|&t| t > 0.0)
+    }
+
+    /// Whether a plain round of `users` sequences is to be measured now.
+    pub fn trial(&self, users: usize) -> bool {
+        let p = &self.plain[Pace::size(users)];
+        let after = match p.trials {
+            0 => Self::FIRST,
+            n => Self::AGAIN.min(Self::SECOND << (2 * (n - 1)).min(5)),
+        };
+        self.on && (self.asked > 0 || p.since >= after)
+    }
+
+    /// A plain round of `users` sequences took `ns`, from the landing of the one before it to its own; `pace`: the head's rounds'. Whether the head is to be tried again from now on.
+    pub fn saw_plain(&mut self, users: usize, ns: u64, pace: &mut Pace) -> bool {
+        let (ns, p) = (ns as f32, &mut self.plain[Pace::size(users)]);
+        if self.on || p.time == 0.0 {
+            p.trials += (p.since > 0 || p.time == 0.0) as u32;
+            p.since = 0;
+            // (a round that met something else on the machine is not a size's time)
+            let t = ns / pace.now;
+            p.time = if p.time > 0.0 { p.time + (t.min(2.0 * p.time) - p.time) / 4.0 } else { t };
+        } else {
+            pace.at(ns / p.time);
+        }
+        self.asked = 0;
+        if self.on {
+            return false;
+        }
+        self.left = self.left.saturating_sub(1);
+        if self.left == 0 {
+            (self.on, self.behind, self.tried) = (true, 0.0, 0);
+            // (every size's time is taken anew, after the first rounds)
+            self.plain.iter_mut().filter(|p| p.time > 0.0).for_each(|p| (p.since, p.trials) = (Self::SECOND - Self::FIRST, 1));
+        }
+        self.on
+    }
+
+    /// A round of `users` sequences, `followed` of them the head's, took `ns` and made `made` tokens. Whether the head is to be left now.
+    pub fn saw(&mut self, users: usize, followed: usize, ns: u64, made: usize, pace: &Pace) -> bool {
+        let p = &mut self.plain[Pace::size(users)];
+        p.since += 1;
+        if p.time == 0.0 || !self.on {
+            return false;
+        }
+        let (plain, since) = (p.time * pace.now, p.since);
+        let lost = (ns as f32).min(4.0 * plain) / plain - made as f32 / users as f32;
+        let part = if lost > 0.0 { (followed as f32 / users as f32).max(Self::PART) } else { 1.0 };
+        self.behind = (self.behind + part * lost).max(0.0);
+        self.tried += 1;
+        if self.behind <= Self::MOST {
+            self.asked = 0;
+            return false;
+        }
+        if since > Self::FRESH && self.asked < Self::PATIENT {
+            (self.behind, self.asked) = (Self::MOST, self.asked + 1);
+            return false;
+        }
+        // (a try that held for long was a good one, whatever came after it)
+        if self.tried > Self::WAIT {
+            self.wait = Self::WAIT;
+        }
+        (self.on, self.left, self.asked) = (false, self.wait, 0);
+        self.wait = (2 * self.wait).min(Self::LONGEST);
+        true
+    }
+
+    /// Every plain round's time as given: the head behind by it, or never.
+    #[cfg(test)]
+    pub fn known(ns: f32) -> HeadWorth {
+        HeadWorth { plain: [Plain { time: ns, since: 0, trials: 9 }; LADDER.len()], ..HeadWorth::default() }
+    }
+
+    /// A trial is asked for at the next round of any size, with nothing measured before.
+    #[cfg(test)]
+    pub fn due(&mut self) {
+        *self = HeadWorth { asked: 1, ..HeadWorth::default() };
+    }
+}
+
+/// How many guesses each sequence of a step has a draft head make and run in the next one, by what each is expected to add (`Kept::gains`): those that make the most tokens in the time of the step
+/// and of the head's passes (`time`: by the step's rows and the most guesses of a sequence), or none where no number of them makes more than the step without. Where `room` holds fewer than that, every
+/// sequence's first guess comes before any one's second, the likeliest first, and as many as still make the most.
+pub fn ahead(gains: &[Vec<f32>], room: usize, time: impl Fn(usize, usize) -> f32) -> Vec<usize> {
+    let n = gains.len();
+    let best = |order: &[(usize, usize)]| {
+        let (mut most, mut take, mut made, mut depth) = (WORTH * n as f32 / time(n, 0), 0, n as f32, 0);
+        for (m, &(j, r)) in order.iter().enumerate() {
+            (made, depth) = (made + gains[r][j], depth.max(j + 1));
+            let rate = made / time(n + m + 1, depth);
+            if rate > most {
+                (most, take) = (rate, m + 1);
+            }
+        }
+        take
+    };
+    let mut order: Vec<(usize, usize)> = gains.iter().enumerate().flat_map(|(r, g)| (0..g.len()).map(move |j| (j, r))).collect();
+    order.sort_by(|a, b| gains[b.1][b.0].total_cmp(&gains[a.1][a.0]).then(a.cmp(b)));
+    order.truncate(best(&order));
+    if order.len() > room {
+        order.sort_by(|a, b| a.0.cmp(&b.0).then(gains[b.1][b.0].total_cmp(&gains[a.1][a.0])).then(a.cmp(b)));
+        order.truncate(room);
+        order.truncate(best(&order));
+    }
+    let mut out = vec![0; n];
+    order.iter().for_each(|&(_, r)| out[r] += 1);
+    out
+}
+
+/// The guesses each row runs of those it has (`most`), of at most `room` in all: every row's first, then every row's second, and on.
+pub fn even(most: &[usize], room: usize) -> Vec<usize> {
+    let mut out = vec![0; most.len()];
+    let mut left = room.min(most.iter().sum());
+    while left > 0 {
+        for (o, _) in out.iter_mut().zip(most).filter(|(o, m)| **o < **m).take(left).collect::<Vec<_>>() {
+            *o += 1;
+            left -= 1;
+        }
+    }
+    out
+}
+
 /// Whether a draft model's tokenizer is the served model's (`draft`, `served`: their tokenizers' pieces by id): the same number of tokens, each id the same
 /// piece. Where it is not, why in words: a draft model's tokens are checked as the served model's ids, so another vocabulary drafts nothing it would keep.
 pub fn same_vocabulary(draft: &crate::tok::Tok, served: &crate::tok::Tok) -> std::result::Result<(), String> {
@@ -387,6 +693,7 @@ pub fn same_vocabulary(draft: &crate::tok::Tok, served: &crate::tok::Tok) -> std
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::{head_places, HEAD_GUESSES};
     use crate::sampler::{Params, Sampler};
 
     /// The start's line says which replies are guessed ahead, by what the engine can do: every one, those that run at once alone, one alone, or none and why.
@@ -514,11 +821,11 @@ mod tests {
     }
 
     /// Drafts are run where the step makes more tokens in its time with them: the likeliest first, none where a row costs more than it is expected to add, up to
-    /// the rows that cost nothing more (a step's rows are run in powers of two), and never past the room.
+    /// the rows that cost nothing more (a step's rows are run in the sizes of `LADDER`), and never past the room.
     #[test]
     fn drafts_are_run_where_they_pay() {
         // (a row for nearly nothing: every draft worth more than the noise; and one for as much as the step it joins: none)
-        let (cheap, dear) = (Pace::still([1.0; 8]), Pace::still([1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0]));
+        let (cheap, dear) = (Pace::still(|_| 1.0), Pace::still(|rows| rows as f32));
         let gains = [vec![0.9, 0.8, 0.7], vec![], vec![0.5, 0.1], vec![0.3]];
         assert_eq!(spread(&gains, 60, &cheap), [3, 0, 2, 1]);
         assert_eq!(spread(&gains, 4, &cheap), [3, 0, 1, 0]);
@@ -527,9 +834,16 @@ mod tests {
         // (three rows in a graph of four: the likeliest draft fills it, though eight rows would not pay)
         assert_eq!(spread(&[vec![0.4], vec![0.3], vec![]], 60, &dear), [1, 0, 0]);
         // (a fifth more for the next size: worth it where enough drafts are likely, not for one that is not)
-        let some = Pace::still([1.0, 1.05, 1.1, 1.3, 1.7, 2.5, 4.0, 8.0]);
+        let some = Pace::still(|rows| match rows {
+            1 | 2 => 1.0,
+            4 => 1.1,
+            _ => 1.3,
+        });
         assert_eq!(spread(&[vec![0.05], vec![0.05], vec![0.05], vec![0.05]], 60, &some), [0; 4]);
         assert_eq!(spread(&[vec![0.9], vec![0.9], vec![0.05], vec![0.05]], 60, &some), [1, 1, 1, 1]);
+        // (sixteen rows and room for as many drafts: eight fill a step of 24, which pays, and the other eight would need one of 32, which does not)
+        let steep = Pace::still(|rows| if rows <= 16 { 1.0 } else { 1.0 + 0.05 * (rows - 22) as f32 });
+        assert_eq!(spread(&vec![vec![0.3]; 16], 60, &steep).iter().sum::<usize>(), 8);
         // (equal gains go round the rows)
         assert_eq!(spread(&[vec![1.0; 7], vec![1.0; 7], vec![1.0; 7]], 5, &cheap), [2, 2, 1]);
         assert_eq!(spread(&[], 5, &cheap), [0; 0]);
@@ -542,6 +856,9 @@ mod tests {
         let mut p = Pace::default();
         assert!(p.of(8) > p.of(4) && p.of(8) < 1.3 * p.of(4));
         assert_eq!(p.of(5), p.of(8));
+        // (17 to 24 rows are one size and 25 to 32 the next, as 33 to 48 and 49 to 64)
+        assert_eq!((p.of(17), p.of(25), p.of(33), p.of(49)), (p.of(24), p.of(32), p.of(48), p.of(64)));
+        assert!(p.of(24) < p.of(25) && p.of(48) < p.of(49));
         for _ in 0..50 {
             p.saw(4, 1000);
         }
@@ -556,6 +873,248 @@ mod tests {
             p.saw(4, 500);
         }
         assert!((p.of(4) - 500.0).abs() < 1.0 && p.of(8) < 600.0, "{p:?}");
+    }
+
+    /// A draft head's guesses are made where the step and the head's passes make more tokens in their time: none where rows are dear or the head's time is more than they add; as deep as the later
+    /// ones are still likely; and where the room is short, every sequence's first before a second, whatever the second is worth.
+    #[test]
+    fn a_heads_guesses_are_as_many_as_pay() {
+        let gains = vec![vec![0.9, 0.8, 0.7], vec![0.8, 0.6, 0.4], vec![0.3, 0.1, 0.05], vec![0.02, 0.0, 0.0]];
+        let cheap = |rows: usize, depth: usize| 1.0 + 0.02 * rows as f32 + 0.04 * depth as f32;
+        assert_eq!(ahead(&gains, 60, cheap), [3, 3, 1, 0]);
+        assert_eq!(ahead(&gains, 60, |rows, _| rows as f32), [0; 4]);
+        // (the same guesses beside a head whose pass is most of a step)
+        assert_eq!(ahead(&gains, 60, |rows, depth| 1.0 + 0.02 * rows as f32 + 0.8 * depth as f32), [0; 4]);
+        assert_eq!(ahead(&gains, 3, cheap), [1, 1, 1, 0]);
+        assert_eq!(ahead(&gains, 4, cheap), [2, 1, 1, 0]);
+        assert_eq!((ahead(&gains, 0, cheap), ahead(&[], 9, cheap)), (vec![0; 4], vec![]));
+        // (sixteen sequences whose steps are padded to 24, 32 and 48 rows: a first guess each fills 32, and a second each would need 48, which costs more than it adds)
+        let ladder = |rows: usize, _: usize| match rows {
+            0..=16 => 1.0,
+            17..=24 => 1.15,
+            25..=32 => 1.25,
+            _ => 2.0,
+        };
+        assert_eq!(ahead(&vec![vec![0.8, 0.5]; 16], 48, ladder), [1; 16]);
+    }
+
+    /// What a head's guesses are worth: the start's word until some were seen, then every sequence's, then the sequence's own; a guess after one not kept says nothing.
+    #[test]
+    fn a_heads_guesses_are_worth_what_was_kept() {
+        let (mut own, mut all) = (Kept::default(), Kept::default());
+        assert_eq!(own.gains(&all, 2), [0.7, 0.7 * 0.7]);
+        for _ in 0..400 {
+            all.saw(2, 1, Kept::ALL);
+        }
+        let g = own.gains(&all, 3);
+        assert!(g[0] > 0.98 && g[1] < 0.03 && g[2] < 0.03, "{g:?}");
+        for _ in 0..200 {
+            own.saw(2, 0, Kept::OWN);
+        }
+        assert!(own.gains(&all, 1)[0] < 0.25, "{own:?}");
+        let mut p = HeadPace::default();
+        assert_eq!((p.of(0, 100.0), p.of(1, 100.0), p.of(3, 100.0)), (5.0, 5.0, 15.0));
+        (0..50).for_each(|_| p.saw(1, 40));
+        assert!((p.of(2, 100.0) - 80.0).abs() < 0.1 && (p.of(0, 100.0) - 40.0).abs() < 0.1);
+    }
+
+    /// Two models' recorded runs: the time in ms of a step by its rows (the head's first pass queued behind it), of a step without the head, of a pass of the head after its first, and how often a guess was
+    /// kept of the steps that kept those before it; `read`: a round whose rows the head reads and guesses nothing from, in the time of one without the head.
+    struct Recorded {
+        guessed: [(usize, f32); 7],
+        plain: [(usize, f32); 4],
+        read: f32,
+        second: f32,
+        kept: [f32; 3],
+    }
+
+    const RECORDED: [Recorded; 2] = [
+        // (a dense model of 27B at four bits)
+        Recorded {
+            guessed: [(2, 24.35), (4, 24.8), (8, 26.3), (16, 29.0), (24, 33.2), (32, 38.5), (48, 44.6)],
+            plain: [(1, 22.1), (4, 24.0), (8, 25.7), (16, 30.0)],
+            read: 1.02,
+            second: 1.5,
+            kept: [0.791, 0.712, 0.72],
+        },
+        // (a mixture of experts of 30B at four bits)
+        Recorded {
+            guessed: [(2, 5.61), (4, 6.89), (8, 9.24), (16, 11.8), (24, 14.2), (32, 15.2), (48, 20.2)],
+            plain: [(1, 4.25), (4, 6.54), (8, 8.24), (16, 10.19)],
+            read: 1.18,
+            second: 0.8,
+            kept: [0.753, 0.716, 0.70],
+        },
+    ];
+
+    /// The tokens a ms of `rounds` rounds of `users` users as `m` was recorded, the first guess of a sequence kept `kept` as often as recorded: with `fixed` guesses each or, with none, as the scheduler
+    /// runs a draft head (at most `HEAD_GUESSES` guesses, no more in all than `head_places`), from what it has seen so far as `Sched::heads_ask` and `Sched::weigh` do. A user's reply is of 256 tokens and the next one's follows it; the first ones end
+    /// at different times.
+    /// `clock`: the GPU's clock falls under load as recorded of the second model: every 3 seconds a pause, after which a step takes two thirds of its time, and all of it 0.3 seconds later.
+    fn rate(m: &Recorded, users: usize, fixed: Option<usize>, kept: f32, rounds: usize, clock: bool, seed: u64) -> f32 {
+        struct User {
+            own: Kept,
+            left: usize,
+            followed: bool,
+        }
+        let mut state = seed;
+        // (splitmix64)
+        let mut chance = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let took = |t: &[(usize, f32)], rows: usize| t.iter().find(|x| rows <= x.0).expect("a recorded size").1;
+        let (mut pace, mut heads, mut all, mut worth) = (Pace::of_heads(), HeadPace::default(), Kept::default(), HeadWorth::default());
+        let mut of: Vec<User> = (0..users).map(|k| User { own: Kept::default(), left: 256 - 200 * k / users, followed: true }).collect();
+        let (mut made, mut spent, mut trial) = (0, 0.0, 0);
+        for _ in 0..rounds {
+            let since: f32 = spent % 3000.0;
+            let noise = (0.98 + 0.04 * chance()) * if clock { (0.66 + (since - 130.0).max(0.0) / 500.0).min(1.0) } else { 1.0 };
+            let plain = took(&m.plain, users);
+            // (plain steps, launched ahead: no head at all, one that follows no one, or a trial of it)
+            if fixed == Some(0) || fixed.is_none() && (trial > 0 || of.iter().all(|u| !u.followed)) {
+                let ns = plain * noise;
+                spent += ns;
+                made += users;
+                of.iter_mut().for_each(|u| u.left = u.left.saturating_sub(1));
+                // (a trial's first step was not launched ahead)
+                if fixed.is_none() && trial != HeadWorth::TRIAL && worth.saw_plain(users, (ns * 1e6) as u64, &mut pace) {
+                    all = Kept::default();
+                }
+                trial = trial.saturating_sub(1);
+            } else {
+                let asks = match fixed {
+                    Some(k) => vec![k; users],
+                    None => {
+                        let gains: Vec<Vec<f32>> = of.iter().map(|u| u.own.gains(&all, if u.followed { HEAD_GUESSES } else { 0 })).collect();
+                        ahead(&gains, head_places(users), |rows, depth| pace.of(rows) + heads.of(depth, pace.of(users)))
+                    }
+                };
+                let (rows, depth) = (users + asks.iter().sum::<usize>(), asks.iter().copied().max().unwrap_or(0));
+                // (a step whose rows the head only reads waits for the host and the head as one with guesses does)
+                let step = took(&m.guessed, rows).max(plain * m.read) * noise;
+                let pass = (0.04 + m.second * depth.saturating_sub(1) as f32) * noise;
+                let mut round = 0;
+                for (u, &k) in of.iter_mut().zip(&asks) {
+                    let n = (0..k).take_while(|&j| chance() < if j == 0 { kept } else { m.kept[j] }).count();
+                    round += 1 + n;
+                    u.left = u.left.saturating_sub(1 + n);
+                    if k > 0 {
+                        u.own.saw(k, n, Kept::OWN);
+                        all.saw(k, n, Kept::ALL);
+                    }
+                }
+                pace.saw(rows, (step * 1e6) as u64);
+                heads.saw(depth, (pass * 1e6) as u64);
+                spent += step + pass;
+                made += round;
+                if fixed.is_none() {
+                    let followed = of.iter().filter(|u| u.followed).count();
+                    if worth.saw(users, followed, ((step + pass) * 1e6) as u64, round, &pace) {
+                        of.iter_mut().for_each(|u| u.followed = false);
+                    } else if worth.trial(users) {
+                        trial = HeadWorth::TRIAL;
+                    }
+                }
+            }
+            of.iter_mut().filter(|u| u.left == 0).for_each(|u| *u = User { own: Kept::default(), left: 256, followed: worth.on() });
+        }
+        made as f32 / spent
+    }
+
+    /// The mean of `rate` over several runs.
+    fn mean_rate(m: &Recorded, users: usize, fixed: Option<usize>, kept: f32, rounds: usize, clock: bool) -> f32 {
+        (0..12).map(|s| rate(m, users, fixed, kept, rounds, clock, 1 + 977 * s)).sum::<f32>() / 12.0
+    }
+
+    /// As many guesses as pay are never more than two parts in a hundred behind the best number of guesses for every sequence that the places hold (`head_places`), chosen beforehand: on the recorded
+    /// keep rates and times of two models at 1, 4, 8 and 16 sequences, the steps in which the choice is learnt, and those that time a plain step, among them, with the GPU's clock steady and with one that falls under load.
+    #[test]
+    fn as_many_guesses_as_pay_are_as_good_as_the_best_number_known_beforehand() {
+        let mut bad = Vec::new();
+        for (i, m) in RECORDED.iter().enumerate() {
+            for (users, clock) in [1, 4, 8, 16].into_iter().flat_map(|u| [(u, false), (u, true)]) {
+                let mean = |fixed: Option<usize>| mean_rate(m, users, fixed, m.kept[0], 600, clock);
+                let known: Vec<f32> = (0..=HEAD_GUESSES).filter(|k| k * users <= head_places(users)).map(|k| mean(Some(k))).collect();
+                let (best, own) = (known.iter().copied().fold(0.0, f32::max), mean(None));
+                println!("model {i}, {users} users, a falling clock {clock}: {:.3} of the best of {known:?}", own / best);
+                if own < 0.98 * best {
+                    bad.push((i, users, clock, own / best));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// A draft head costs next to nothing where its guesses are of no use: with a first guess kept 0, 20, 40 or 60 times in a hundred, the replies come no more than one part in a hundred slower than with
+    /// plain steps launched ahead of each other, as recorded of the same two models with no head, for 1, 4, 8 and 16 users, with the GPU's clock steady and with one that falls under load.
+    #[test]
+    fn a_draft_head_that_guesses_badly_costs_no_more_than_one_part_in_a_hundred() {
+        let mut bad = Vec::new();
+        for (i, m) in RECORDED.iter().enumerate() {
+            for (users, clock) in [1, 4, 8, 16].into_iter().flat_map(|u| [(u, false), (u, true)]) {
+                for kept in [0.0, 0.2, 0.4, 0.6] {
+                    let mean = |fixed: Option<usize>| mean_rate(m, users, fixed, kept, 3000, clock);
+                    let (plain, own) = (mean(Some(0)), mean(None));
+                    println!("model {i}, {users} users, {kept} kept, a falling clock {clock}: {:.3} of the plain steps' tokens a ms", own / plain);
+                    if own < 0.99 * plain {
+                        bad.push((i, users, kept, clock, own / plain));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// A draft head that was left because its guesses were of no use is found again by the requests that come later, once they are of use: a texts' change is no more than some thousand rounds' loss.
+    #[test]
+    fn a_draft_head_that_was_left_is_tried_again() {
+        // (the head's rounds of `of` tokens in `ns` until it is left, with every trial it asks for; None: never)
+        let lost = |w: &mut HeadWorth, p: &mut Pace, ns: u64, of: usize| {
+            (1..100_000).find(|_| {
+                p.saw(8, ns);
+                if w.trial(4) {
+                    (0..5).for_each(|_| assert!(!w.saw_plain(4, 1000, p)));
+                }
+                w.saw(4, 4, ns, of, p)
+            })
+        };
+        let (mut w, mut p) = (HeadWorth::default(), Pace::of_heads());
+        assert!(w.on() && !w.trial(4));
+        // (four tokens in the time of eight: a step lost a round, after the eight before the first trial)
+        assert!(lost(&mut w, &mut p, 2000, 4).is_some_and(|n| n < 20) && !w.on());
+        let to = |w: &mut HeadWorth, p: &mut Pace| (1..100_000).find(|_| w.saw_plain(4, 1000, p)).expect("tried again");
+        assert_eq!(to(&mut w, &mut p) as u32, HeadWorth::WAIT);
+        assert!(lost(&mut w, &mut p, 2000, 4).is_some_and(|n| n < 40));
+        assert_eq!(to(&mut w, &mut p) as u32, 2 * HeadWorth::WAIT, "a second try that failed soon");
+        // (one that makes more than plain steps do is kept)
+        assert!(lost(&mut w, &mut p, 1400, 7).is_none() && w.on());
+    }
+
+    /// A draft head that pays is kept when the GPU slows down: plain steps timed at a high clock, right after a pause, are no measure of rounds at a low one.
+    #[test]
+    fn a_draft_head_that_pays_is_kept_when_the_clock_falls() {
+        let (mut w, mut p) = (HeadWorth::default(), Pace::of_heads());
+        for round in 0..4000 {
+            let clock = if round % 500 < 40 { 0.66 } else { 1.0 };
+            // (1.35 times the tokens a plain step makes in the time)
+            let ns = (16.0e6 * clock) as u64;
+            p.saw(32, ns);
+            assert!(!w.saw(16, 16, ns, 29, &p), "left at round {round}");
+            if w.trial(16) {
+                (0..5).for_each(|_| assert!(!w.saw_plain(16, (12.0e6 * clock) as u64, &mut p)));
+            }
+        }
+    }
+
+    /// Guesses made already: each row's first before any row's second, none past what a row has or the step holds.
+    #[test]
+    fn every_row_has_its_first_guess_before_any_has_its_second() {
+        assert_eq!(even(&[3, 3, 0, 1], 100), [3, 3, 0, 1]);
+        assert_eq!((even(&[3, 3, 0, 1], 5), even(&[3, 3, 0, 1], 2), even(&[2, 2], 0)), (vec![2, 2, 0, 1], vec![1, 1, 0, 0], vec![0, 0]));
+        assert!(even(&[], 4).is_empty());
     }
 
     /// A draft model's tokenizer must be the served model's: the same pieces at the same ids; another count of tokens, or a piece at another id, is refused

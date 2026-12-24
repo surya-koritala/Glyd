@@ -905,6 +905,17 @@ fn shape_value(s: &[u64]) -> Value {
     Value::Array(s.iter().map(|&d| Value::from(d)).collect())
 }
 
+/// Which fit this packer chooses the scales and codes of `layout` by (`pack::fit_of`); 1 where the layout has none to choose.
+pub fn fit_of(layout: Layout) -> u64 {
+    match layout {
+        Layout::Int6 | Layout::Int6Row => pack::fit_of(6),
+        Layout::Int5 | Layout::Int5Row => pack::fit_of(5),
+        Layout::Int4 | Layout::Int4Row => pack::fit_of(4),
+        Layout::Int3 => pack::fit_of(3),
+        _ => 1,
+    }
+}
+
 /// A pack's glyd.json entry (format.py's entry): its layout, its matrix's shape, its words (the tiers; the 12-bit
 /// layout's base hb, an int: words[0]), its tensors (name, shape, sha256) in their order in its rows; an experts'
 /// weight's E (held as [E, out, in]); and which fit chose its codes (`pack::fit_of`) where it is not the first and this packer did (`coded`: they were given). It is the entry's and not
@@ -946,13 +957,7 @@ fn entry(layout: Layout, shape: [usize; 2], words: &[u32], tensors: Vec<(String,
         e.push(("experts".into(), Value::from(n as u64)));
         e.push(("transposed".into(), Value::Bool(false)));
     }
-    let fit = match layout {
-        Layout::Int6 | Layout::Int6Row => pack::fit_of(6),
-        Layout::Int5 | Layout::Int5Row => pack::fit_of(5),
-        Layout::Int4 | Layout::Int4Row => pack::fit_of(4),
-        Layout::Int3 => pack::fit_of(3),
-        _ => 1,
-    };
+    let fit = fit_of(layout);
     if fit > 1 && !coded {
         e.push(("fit".into(), Value::from(fit)));
     }
@@ -2034,6 +2039,38 @@ impl Values {
             Values::Bf16(w) => 2 * w.len(),
             Values::F32(v) => 4 * v.len(),
         }
+    }
+}
+
+/// A saved directory's tensors by name, each decoded as it is asked for and held to nothing ([`verify`] is another's to run): what a check that runs a model a layer at a time reads, where
+/// the whole of it decoded is more than the memory.
+pub struct ByName {
+    entries: Value,
+    /// Each tensor of a pack, and its pack's place in "packs".
+    of: std::collections::HashMap<String, usize>,
+    old: bool,
+    saved: Checkpoint,
+}
+
+impl ByName {
+    pub fn open(dir: &Path) -> io::Result<ByName> {
+        let entries = json::parse(&std::fs::read_to_string(dir.join("glyd.json"))?).map_err(bad)?;
+        let old = OLD_FORMATS.contains(&entries.get("format").and_then(Value::as_str).unwrap_or(""));
+        let mut of = std::collections::HashMap::new();
+        for (i, (name, e)) in entries.get("packs").and_then(Value::as_object).unwrap_or(&[]).iter().enumerate() {
+            for t in e.get("tensors").and_then(Value::as_array).unwrap_or(&[]) {
+                of.insert(t.get("name").and_then(Value::as_str).unwrap_or(name).to_string(), i);
+            }
+        }
+        Ok(ByName { entries, of, old, saved: Checkpoint::open(dir)? })
+    }
+
+    /// The tensors of the pack that holds `name` (None: no pack does, and it is saved as it is).
+    pub fn pack(&self, name: &str) -> io::Result<Option<Vec<(String, Vec<u64>, Values)>>> {
+        let Some(&i) = self.of.get(name) else { return Ok(None) };
+        let (pack, e) = &self.entries.get("packs").and_then(Value::as_object).unwrap_or(&[])[i];
+        let (rows, cols, w) = decode(&self.saved, pack, e, self.old, &Decoder::Cpu)?;
+        Ok(Some(held(pack, e, rows, cols, &w)?.into_iter().map(|t| (t.name.to_string(), t.shape, Values::Bf16(t.w.into_owned()))).collect()))
     }
 }
 

@@ -18,6 +18,7 @@ pub(crate) use gemma4::KernG4;
 pub use glm::{mla_positions, mla_smem, Hc, KernGlm, GM_CHUNK_SMEM, GM_D, GM_HC, GM_L, GM_NP};
 pub use lora::KernLora;
 pub use mamba2::{KernMamba2, SsdWs, MAMBA2_CHUNK, MAMBA2_HEAD, MAMBA2_STATE};
+pub(crate) use qwen35::{held_word, noted_bytes, HELD};
 pub use qwen35::{GdnWs, Kern35};
 pub use short_conv::{KernShortConv, SHORT_CONV_TAPS};
 pub use steps::{lists, RowKern, Rows};
@@ -102,11 +103,31 @@ fn tiles(dev: &Dev, list: &[(&'static str, TileLoad, u32, u32, u32, u32, u32)]) 
         .collect()
 }
 
+/// What a head does to its product's logits, where they are made in fp32 (`Kern::logits_steps`): each entry's factor (fp32, on the device; 0: none), the multiplier and the soft-cap (0: none),
+/// the correction's eight numbers (on the device; 0: none), the entries it never writes (from, to).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeadSteps {
+    pub chan: u64,
+    pub mult: f32,
+    pub cap: f32,
+    pub fix: u64,
+    pub masked: (i32, i32),
+}
+
+impl HeadSteps {
+    /// Whether it changes no logit.
+    pub fn none(&self) -> bool {
+        self.chan == 0 && self.mult <= 0.0 && self.cap <= 0.0 && self.fix == 0 && self.masked.0 >= self.masked.1
+    }
+}
+
 pub struct Kern {
     plain: Vec<Tile>,
     /// the small tile (64 x 64) for products a big tile leaves the GPU half idle with, and the same with fp32 sums out; the GPU's multiprocessors
     small: Tile,
     small_f32: Tile,
+    /// the big tile with fp32 sums out; none where a block has too little shared memory for it (`smem64`)
+    wide_f32: Option<Tile>,
     sms: u32,
     fused: Vec<Tile>,
     copy_row: crate::kt::copy_row,
@@ -121,6 +142,9 @@ pub struct Kern {
     proc_fill: crate::kt::proc_fill,
     proc_entries: crate::kt::proc_entries,
     topk_f32: crate::kt::topk64_f32,
+    /// A block of a prompt's fp32 logits: the head's steps after its product, and its part of each row's figures (src/dynamic/score.rs).
+    logits_steps: crate::kt::logits_steps_f32,
+    logits_fold: crate::kt::logits_fold_f32,
     draw_total: (crate::kt::draw_total_bf16, crate::kt::draw_total_f32),
     draw_bins: (crate::kt::draw_bins_bf16, crate::kt::draw_bins_f32),
     draw_tokens: (crate::kt::draw_tokens_bf16, crate::kt::draw_tokens_f32),
@@ -143,6 +167,7 @@ impl Kern {
             plain: tiles(dev, &PLAIN)?,
             small: small[0].clone(),
             small_f32: small[1].clone(),
+            wide_f32: tiles(dev, &[tile!(gemm3o_128x256_b64_s2, 128, 256, 64, 256, 2)])?.pop(),
             sms: dev.sms.max(1) as u32,
             fused: tiles(dev, &FUSED)?,
             copy_row: dev.typed()?,
@@ -156,6 +181,8 @@ impl Kern {
             proc_fill: dev.typed()?,
             proc_entries: dev.typed()?,
             topk_f32: dev.typed()?,
+            logits_steps: dev.typed()?,
+            logits_fold: dev.typed()?,
             draw_total: (dev.typed()?, dev.typed()?),
             draw_bins: (dev.typed()?, dev.typed()?),
             draw_tokens: (dev.typed()?, dev.typed()?),
@@ -225,6 +252,20 @@ impl Kern {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gemm_f32(&self, s: Stream, x: u64, w: u64, y: u64, m: i32, n: i32, k: i32) -> Result<()> {
         self.launch_tile(&self.small_f32, s, x, w, y, m, n, k)
+    }
+
+    /// `gemm_f32` of many rows by many columns: on the big tile, or on the small one where the big one does not fit or would leave the multiprocessors with fewer than two blocks each
+    /// (`gemm_fill`'s rule; the same sums either way).
+    ///
+    /// # Safety
+    /// As `gemm_f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_f32_wide(&self, s: Stream, x: u64, w: u64, y: u64, m: i32, n: i32, k: i32) -> Result<()> {
+        let big = self
+            .wide_f32
+            .as_ref()
+            .filter(|t| (n as u32).is_multiple_of(t.bn) && (k as u32).is_multiple_of(t.bk) && (m as u32).div_ceil(t.bm) * (n as u32 / t.bn) >= 2 * self.sms);
+        self.launch_tile(big.unwrap_or(&self.small_f32), s, x, w, y, m, n, k)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -512,6 +553,29 @@ impl Kern {
             return crate::ffi::err(format!("the candidates of {rows} rows of {v} floats: not supported"));
         }
         launch!(self.topk_f32, [rows as u32, 1, 1], [1024, 1, 1], s; w, v as i32, dst, tok, val)
+    }
+
+    /// The head's steps after its product on `n` rows of `b` fp32 logits at `x`, the vocabulary's entries from `v0` on (kernels/engine.cu `logits_steps_f32`).
+    ///
+    /// # Safety
+    /// As `copy_row`; `st.chan` holds the vocabulary's factors and `st.fix` eight numbers, where they are not 0.
+    pub unsafe fn logits_steps(&self, s: Stream, x: u64, n: usize, b: usize, v0: usize, st: &HeadSteps) -> Result<()> {
+        let (m0, m1) = st.masked;
+        launch!(self.logits_steps, [((n * b) as u32).div_ceil(256).min(4096), 1, 1], [256, 1, 1], s; x, n as i32, b as i32, v0 as i32, st.chan, st.mult, st.cap, st.fix, m0, m1)
+    }
+
+    /// The part of `n` rows' figures that `b` fp32 logits a row at `x` add, the vocabulary's entries from `v0` on, whose largest are at `top` (`topk_f32`'s tokens and values): into the
+    /// figures `into` of the blocks before (the largest's tokens and values, the sums of exponentials, the logit of each row's token at `next`; kernels/engine.cu `logits_fold_f32`).
+    ///
+    /// # Safety
+    /// As `copy_row`; every room holds `n` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn logits_fold(&self, s: Stream, x: u64, n: usize, b: usize, v0: usize, next: u64, top: [u64; 2], into: [u64; 4]) -> Result<()> {
+        if !b.is_multiple_of(8) || b < TOPK || n == 0 {
+            return crate::ffi::err(format!("the figures of {n} rows of {b} logits: not supported"));
+        }
+        let ([tok, val], [ctok, cval, sum, own]) = (top, into);
+        launch!(self.logits_fold, [n as u32, 1, 1], [1024, 1, 1], s; x, b as i32, v0 as i32, next, tok, val, ctok, cval, sum, own)
     }
 
     /// A draw's total (`sampler::View::total`) of each of `rows` rows of `v` (bf16 logits, or floats where `f32`) at `rows_at`: row r's sum of its tokens' weights about `maxv`[r]

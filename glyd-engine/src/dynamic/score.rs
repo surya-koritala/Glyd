@@ -1,57 +1,138 @@
 //! A prompt's log-probabilities made in its own passes (`ModelStep::score`): the head on every row of a chunk, not on its last alone.
 //!
 //! A prompt pass leaves the last layer's output of all its rows on the GPU and reads the head on the last one. A request that asks for its prompt's
-//! log-probabilities needs the head on each row: here it runs after the layers on `Room::rows` rows at a time, each group's logits in one room, and what a
-//! log-probability takes of a row (its largest logits, its sum of exponentials, the logit of the token that follows) is copied to the host before the next
-//! group is written over it. The copies are in the stream's order, so the host waits once a chunk and not once a group.
+//! log-probabilities needs the head on each row: here it runs after the layers, a block of the vocabulary's entries at a time on all the rows (`COLS`). A
+//! block's weights are decoded once for the chunk and its logits are one product; what a log-probability takes of a row (its largest logits, its sum of
+//! exponentials, the logit of the token that follows) goes from block to block, so a row's whole logits are never held.
+//!
+//! The logits are fp32: the product's sums as they are. A step's are bf16, 8 bits of significand: between 16 and 32 they are 0.125 apart, past 32 0.25, and a
+//! difference of two of them no finer. A figure that a text is judged by is not rounded so, though the reply's own (`logprobs`) are of the logits its token was
+//! chosen from.
+//!
+//! A head whose matrix is not decoded a block at a time (`Dyn::head_source`) runs as a step's does, on `WHOLE` rows at a time, and its logits are a step's: bf16.
 //!
 //! The figures are the prompt pass's: a row's last bits are those of the pass that ran it, as in every engine that reads a prompt's log-probabilities from its
 //! pass. Where replies are exact the prompt is read a token a step instead (`Dyn::score_refusal`).
 
-use super::Dyn;
+use super::{Dyn, HeadAfter};
 use crate::dev::{copy_d2h_async, Buf, Pinned};
 use crate::ffi::Result;
 use crate::gpu_ops::GpuOps;
-use crate::kern::TOPK;
+use crate::kern::{HeadSteps, TOPK};
 use crate::sampler::{rank_among, Lp};
 use crate::sched::Sample;
 
-/// The rows the head takes at a time, at most (`Room::rows`: fewer where the head's product has a workspace for fewer). Each group reads the head's weights once,
-/// so more rows read them fewer times. Whole scored prompts of 1,000 and 4,000 tokens were timed: on an L4 each step from 16 to 32 to 64 rows was faster, and on an
-/// RTX 4080 SUPER, where the workspace held 24 rows of that model's head, 24 were faster than 16. Past 64 a product decodes its matrix first, and there is no room
-/// for the head's. 64 rows of 262,144 logits are 32 MiB.
-pub(super) const ROWS: usize = 64;
+/// The rows of a chunk the room is for: a longer chunk's are taken in groups of these.
+const ROWS: usize = 2048;
 
-/// The bytes of logits held for groups of `rows` rows beside the `step` rows the step has for its users: none where those are as many. The planner counts them with
-/// the step's buffers (`super::rows::StepRoom`).
-pub(super) fn logits_bytes(vocab: usize, rows: usize, step: usize) -> usize {
-    if step >= rows {
-        0
-    } else {
-        2 * vocab * rows
-    }
+/// The entries of the vocabulary a block has, at most. Whole scored prompts of 1,000 and 4,000 tokens were timed at 512 to 8,192 entries, on an RTX 4080 SUPER with two
+/// models (heads of 100,352 entries, 2,560 wide, and of 128,000, 2,048 wide) and on an L4 with the second: each step up was faster, the last, from 4,096 to 8,192, by less
+/// than a tenth for twice the memory. On the L4 2,048 were slower than whole rows, 4,096 were not.
+const COLS: usize = 4096;
+
+/// The most memory a block's weights take as they are decoded: a head too wide for `COLS` entries in it has fewer a block. Chosen, as much as the logits of a block of `COLS` for `ROWS` rows.
+const WEIGHTS: usize = 32 << 20;
+
+/// The rows a head that is not decoded by blocks takes at a time, at most: fewer where its product has a workspace for fewer. Each group reads the head's weights
+/// once, so more rows read them fewer times. Whole scored prompts of 1,000 and 4,000 tokens were timed: on an L4 each step from 16 to 32 to 64 rows was faster,
+/// and on an RTX 4080 SUPER, where the workspace held 24 rows of that model's head, 24 were faster than 16. Past 64 a product decodes its matrix first, and there
+/// is no room for the head's. 64 rows of 262,144 logits are 32 MiB.
+const WHOLE: usize = 64;
+
+/// The entries a block has of a head of `vocab` entries, `hidden` wide: `COLS`, or as many as `WEIGHTS` holds, a multiple of 64.
+fn cols_of(vocab: usize, hidden: usize) -> usize {
+    COLS.min(WEIGHTS / (2 * hidden) / 64 * 64).max(64).min(vocab)
 }
 
-/// `ROWS`; in a development build GLYD_ENGINE_SCORE_ROWS, 1 to that.
-fn rows_asked() -> usize {
-    crate::tune!("GLYD_ENGINE_SCORE_ROWS").and_then(|v| v.parse().ok()).unwrap_or(ROWS).clamp(1, ROWS)
+/// The bytes of a room for `rows` rows and blocks of `cols` entries of a head `hidden` wide: the blocks' weights, their logits, their largest, and the rows' figures
+/// (`Room`).
+fn room_bytes(hidden: usize, rows: usize, cols: usize) -> usize {
+    2 * cols * hidden + 4 * rows * cols + rows * (4 * 4 * TOPK + 16)
 }
 
-/// What the groups of a chunk's rows are read through.
+/// The most memory a model's room takes on the GPU for prompts in chunks of `chunk`: by blocks, or whole rows where that is more. The planner counts it
+/// (`super::rows::StepRoom`), which does not know how the head's matrix is held.
+pub(super) fn most_bytes(vocab: usize, hidden: usize, chunk: usize) -> usize {
+    let whole = 2 * vocab * WHOLE.min(chunk) + WHOLE.min(chunk) * (4 * 2 * TOPK + 16) + 4 * chunk;
+    room_bytes(hidden, ROWS.min(chunk), cols_of(vocab, hidden)).max(whole)
+}
+
+/// `cols_of`; in a development build GLYD_ENGINE_SCORE_COLS, a multiple of 64, or 0: whole rows, whatever the head's matrix is held in.
+fn cols_asked(vocab: usize, hidden: usize) -> usize {
+    crate::tune!("GLYD_ENGINE_SCORE_COLS").and_then(|v| v.parse::<usize>().ok()).map_or(cols_of(vocab, hidden), |c| c.next_multiple_of(64).min(1 << 16))
+}
+
+/// How the head's logits are made for a group of rows.
+enum Logits {
+    /// A block of `cols` entries at a time: its weights (bf16; none where the matrix is held so), its logits (fp32), and its largest logits (the token's place
+    /// in it, its value), `TOPK` a row.
+    Blocks { cols: usize, weights: Option<Buf>, logits: Buf, top: [Buf; 2] },
+    /// The step's own head on whole rows: their logits (bf16; none where the step's own room holds as many rows), each row's best token and its logit.
+    Whole { logits: Option<Buf>, best: [Buf; 2] },
+}
+
+/// What a chunk's rows are read through.
 pub(super) struct Room {
     /// The rows of a group.
     rows: usize,
-    /// The rows' logits, where the step's own rows are fewer; else the step's own, which the prompt's last row is made in after the groups.
-    logits: Option<Buf>,
-    /// A group's largest logits (the token, its value) and its candidates (`TOPK` a row), its sums of exponentials, and the logits of the tokens that follow.
-    best: [Buf; 2],
-    top: [Buf; 2],
+    logits: Logits,
+    /// The rows' figures: the largest logits' tokens and values (`TOPK` a row), the sums of exponentials, the logits of the tokens that follow.
+    tok: Buf,
+    val: Buf,
     sums: Buf,
     own: Buf,
-    /// Where each row's next token is in its group's logits (a chunk's rows).
-    at: Buf,
-    /// The host's copies for a chunk's rows: the candidates' tokens, their values, the sums, the next tokens' logits (`Host`).
+    /// Each row's next token (a chunk's rows), or for whole rows where it is in its group's logits.
+    next: Buf,
+    /// The host's copies for a chunk's rows (`Host`).
     host: Pinned,
+}
+
+/// Where the head's weights come from where its logits are made by blocks.
+enum Source<'a> {
+    Decoded(&'a crate::weights::PackBuf),
+    Held(u64),
+}
+
+/// Lists of more of the likeliest than the GPU's candidates (`TOPK`), made on the host from the rows' logits as each part of them is read, so that no row is held:
+/// a row's list has the `k` largest so far, and of the next part only what is larger than the least of them is looked at.
+struct Long {
+    k: usize,
+    lists: Vec<(Vec<(u32, f32)>, f32)>,
+}
+
+impl Long {
+    fn new(k: usize, rows: usize) -> Long {
+        Long { k, lists: vec![(Vec::new(), f32::NEG_INFINITY); rows] }
+    }
+
+    /// Row `j`'s logits from the vocabulary's entry `v0` on; the parts of a row come in order.
+    fn add(&mut self, j: usize, v0: usize, part: &[f32]) {
+        let (list, least) = &mut self.lists[j];
+        for (i, &x) in part.iter().enumerate() {
+            if x > *least || list.len() < self.k {
+                list.push(((v0 + i) as u32, x));
+            }
+        }
+        if list.len() > self.k {
+            list.select_nth_unstable_by(self.k - 1, by_logit);
+            list.truncate(self.k);
+        }
+        if list.len() == self.k {
+            *least = list.iter().map(|x| x.1).fold(f32::INFINITY, f32::min);
+        }
+    }
+
+    /// Row `j`'s list, largest first.
+    fn take(&mut self, j: usize) -> Vec<(u32, f32)> {
+        let mut l = std::mem::take(&mut self.lists[j].0);
+        l.sort_unstable_by(by_logit);
+        l
+    }
+}
+
+/// The larger logit first, equal ones by the smaller token.
+fn by_logit(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
+    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0))
 }
 
 /// Where a chunk's figures are in the host's room, for `n` rows: the candidates' tokens at 0, then their values, the sums, the next tokens' logits.
@@ -66,55 +147,6 @@ impl Host {
     fn of(n: usize) -> Host {
         let (val, sums) = (4 * TOPK * n, 8 * TOPK * n);
         Host { val, sums, own: sums + 8 * n, bytes: sums + 12 * n }
-    }
-}
-
-/// The rows of one group at a time on the host, read where the GPU's figures do not say enough: more of the likeliest are listed than it has candidates (`TOPK`),
-/// or a check asks for the rows. Each group is read over the one before, so a chunk of 2,048 rows holds no more of them than a group has.
-struct Whole {
-    vocab: usize,
-    rows: Vec<u16>,
-    /// How many of a row's logits have each value (`key`).
-    seen: Vec<u32>,
-    /// Of each row so far, its `k` largest logits, largest first and equal ones by the smaller token, and the next token's rank among all of them.
-    lists: Vec<(Vec<(u32, f32)>, u32)>,
-}
-
-/// A bf16 value's bits as the number that grows with it, -0 and +0 the same (as `crate::sampler::key32`).
-fn key(x: u16) -> usize {
-    let x = if x == 0x8000 { 0 } else { x };
-    (if x & 0x8000 != 0 { !x } else { x | 0x8000 }) as usize
-}
-
-fn float(x: u16) -> f32 {
-    f32::from_bits((x as u32) << 16)
-}
-
-impl Whole {
-    fn new(rows: usize, vocab: usize) -> Whole {
-        Whole { vocab, rows: vec![0; rows * vocab], seen: vec![0; 1 << 16], lists: Vec::new() }
-    }
-
-    /// The lists of the group's rows in `rows`, one for each of `next`, the tokens after them. bf16 has 65,536 values, so counting each finds the least one that is
-    /// listed: a row is read through and not sorted, in about an eighth of the time `logprobs_of` took (100,352 and 262,144 logits, one core).
-    fn list(&mut self, next: &[u32], k: usize) {
-        for (row, &t) in self.rows.chunks(self.vocab).zip(next) {
-            self.seen.fill(0);
-            row.iter().for_each(|&x| self.seen[key(x)] += 1);
-            let (mut n, mut least) = (0, 1 << 16);
-            while n < k.min(row.len()) {
-                least -= 1;
-                n += self.seen[least] as usize;
-            }
-            let mut top: Vec<(u32, u16)> = row.iter().enumerate().filter(|x| key(*x.1) >= least).map(|(i, &x)| (i as u32, x)).collect();
-            top.sort_by_key(|&(i, x)| (std::cmp::Reverse(key(x)), i));
-            top.truncate(k);
-            let rank = match row.get(t as usize).map(|&x| key(x)) {
-                Some(own) => self.seen[own + 1..].iter().sum::<u32>() as usize + row[..t as usize].iter().filter(|&&x| key(x) == own).count() + 1,
-                None => row.len() + 1,
-            };
-            self.lists.push((top.into_iter().map(|(i, x)| (i, float(x))).collect(), rank as u32));
-        }
     }
 }
 
@@ -136,32 +168,48 @@ impl Dyn {
         if self.score.is_some() || self.host_sampling || !v.is_multiple_of(8) || v < TOPK || !self.whole_here() {
             return Ok(());
         }
-        let mut rows = rows_asked().min(self.chunk);
-        if let Some(lm) = self.big.mats[self.big.d.lm].packed_opt() {
-            // (as many rows as the head's product has a workspace for: the step's is not made anew, its graphs were captured on it)
-            let fits =
-                |m: usize| -> Result<bool> { Ok(self.lib.linear_workspace(lm.pack.is_twelve(), lm.pack.rows, lm.pack.cols, m as i64)? <= self.ws.bytes) };
-            let mut fit = 0;
-            while fit < rows && fits(fit + 1)? {
-                fit += 1;
+        let b = |n: usize| Buf::zeroed(n);
+        let cols = cols_asked(v, self.big.d.hidden);
+        let (rows, logits) = match self.head_source().filter(|_| cols > 0) {
+            Some(from) => {
+                let (rows, cols) = (ROWS.min(self.chunk), cols.min(v));
+                let weights = matches!(from, Source::Decoded(_)).then(|| b(2 * cols * self.big.d.hidden)).transpose()?;
+                (rows, Logits::Blocks { cols, weights, logits: b(4 * cols * rows)?, top: [b(4 * TOPK * rows)?, b(4 * TOPK * rows)?] })
             }
-            rows = fit;
+            None => {
+                let mut rows = WHOLE.min(self.chunk);
+                if let Some(lm) = self.big.mats[self.big.d.lm].packed_opt() {
+                    // (as many rows as the head's product has a workspace for: the step's is not made anew, its graphs were captured on it)
+                    let fits = |m: usize| -> Result<bool> {
+                        Ok(self.lib.linear_workspace(lm.pack.is_twelve(), lm.pack.rows, lm.pack.cols, m as i64)? <= self.ws.bytes)
+                    };
+                    let mut fit = 0;
+                    while fit < rows && fits(fit + 1)? {
+                        fit += 1;
+                    }
+                    rows = fit;
+                }
+                if rows == 0 {
+                    return Ok(());
+                }
+                let logits = (self.head_room() < rows).then(|| b(2 * v * rows)).transpose()?;
+                (rows, Logits::Whole { logits, best: [b(4 * rows)?, b(4 * rows)?] })
+            }
+        };
+        if crate::tune!("GLYD_ENGINE_SCORE_COLS").is_some() {
+            match &logits {
+                Logits::Blocks { cols, .. } => eprintln!("glyd: a scored prompt's head on {cols} entries of {v} at a time, {rows} rows, fp32 logits"),
+                Logits::Whole { .. } => eprintln!("glyd: a scored prompt's head on {rows} whole rows at a time, bf16 logits"),
+            }
         }
-        if rows == 0 {
-            return Ok(());
-        }
-        if crate::tune!("GLYD_ENGINE_SCORE_ROWS").is_some() {
-            eprintln!("glyd: a scored prompt's head on {rows} rows at a time (a step has {})", self.head_room());
-        }
-        let (b, logits) = (|n: usize| Buf::zeroed(n), logits_bytes(v, rows, self.head_room()));
         self.score = Some(Room {
             rows,
-            logits: (logits > 0).then(|| b(logits)).transpose()?,
-            best: [b(4 * rows)?, b(4 * rows)?],
-            top: [b(4 * TOPK * rows)?, b(4 * TOPK * rows)?],
+            logits,
+            tok: b(4 * TOPK * rows)?,
+            val: b(4 * TOPK * rows)?,
             sums: b(8 * rows)?,
             own: b(4 * rows)?,
-            at: b(4 * self.chunk)?,
+            next: b(4 * self.chunk)?,
             host: Pinned::new(Host::of(self.chunk).bytes)?,
         });
         Ok(())
@@ -170,6 +218,20 @@ impl Dyn {
     /// Whether this engine holds the whole model alone: its layers from the first to the last, on one GPU.
     fn whole_here(&self) -> bool {
         self.stage.first && self.stage.last && super::tp::comm().is_none()
+    }
+
+    /// Where a block of the head's weights comes from: its matrix held in a layout whose rows are decoded, or held as it is, of a shape the engine's own dense
+    /// product takes. None: neither (FP8 with its scales, a rotated basis).
+    fn head_source(&self) -> Option<Source<'_>> {
+        let (v, hid) = (self.big.d.vocab, self.big.d.hidden);
+        if !v.is_multiple_of(64) || !hid.is_multiple_of(64) {
+            return None;
+        }
+        match &self.big.mats[self.big.d.lm] {
+            crate::kern35::Mat::Packed(p) => (p.pack.rows == v as i64 && p.pack.cols == hid as i64 && p.tp_rows == 0).then_some(Source::Decoded(p)),
+            crate::kern35::Mat::Dense(b, rows, cols) => (*rows == v && *cols == hid).then_some(Source::Held(b.ptr)),
+            crate::kern35::Mat::F8(_) | crate::kern35::Mat::Hb(_) => None,
+        }
     }
 
     /// Why a prompt's log-probabilities are read a token a step here; None: `score_rows` makes them.
@@ -183,6 +245,52 @@ impl Dyn {
         self.score.is_none().then_some("this model's head has no room for more rows than a step's")
     }
 
+    /// What the big model's head does after its product.
+    fn head_steps(&self) -> HeadSteps {
+        let (d, small) = (&self.big.d, &self.big.small);
+        let (mult, cap) = match super::head_after(d.softcap, d.logit_mult) {
+            HeadAfter::Scaled { mult, cap } => (mult, cap),
+            HeadAfter::Capped(cap) => (0.0, cap),
+            HeadAfter::Nothing => (0.0, 0.0),
+        };
+        let at = |k: Option<usize>| k.map_or(0, |k| small[k].ptr);
+        let masked = d.masked.map_or((0, 0), |(a, b)| (a as i32, (b as usize).min(d.vocab) as i32));
+        HeadSteps { chan: at(d.logit_chan), mult, cap, fix: at(d.correction), masked }
+    }
+
+    /// The figures of `k` rows of the last pass from its row `a` on, into the room (`Room::{tok, val, sums, own}`), their next tokens at `next`: the head by blocks.
+    /// It needs of the pass nothing but its rows' residual, so a decode step's rows go through it as a prompt's do. `each`: called after each block with its first
+    /// entry, its entries and where its fp32 logits are, before the next block's are written over them.
+    ///
+    /// # Safety
+    /// As `score_rows`; the stream runs what the room is read for before the next group.
+    unsafe fn head_blocks(&self, r: &Room, a: usize, k: usize, next: u64, mut each: impl FnMut(usize, usize, u64) -> Result<()>) -> Result<()> {
+        let (v, hid, s) = (self.big.d.vocab, self.big.d.hidden, self.dev.stream);
+        let (Logits::Blocks { cols, weights, logits, top }, Some(from)) = (&r.logits, self.head_source()) else {
+            return crate::ffi::err("a head that is not made by blocks");
+        };
+        let (hl, steps) = (self.head_rows_in(&self.big, a, k)?, self.head_steps());
+        for v0 in (0..v).step_by(*cols) {
+            let b = (*cols).min(v - v0);
+            let w = match (&from, weights) {
+                (Source::Decoded(p), Some(w)) => {
+                    self.lib.unpack(&p.pack, v0 as i64, b as i64, w.ptr, s)?;
+                    w.ptr
+                }
+                (Source::Held(at), _) => at + (2 * v0 * hid) as u64,
+                (Source::Decoded(_), None) => return crate::ffi::err("no room for a block of the head's weights"),
+            };
+            self.kern.gemm_f32_wide(s, hl, w, logits.ptr, k as i32, b as i32, hid as i32)?;
+            if !steps.none() {
+                self.kern.logits_steps(s, logits.ptr, k, b, v0, &steps)?;
+            }
+            self.kern.topk_f32(s, logits.ptr, b, k, 0, top[0].ptr, top[1].ptr)?;
+            self.kern.logits_fold(s, logits.ptr, k, b, v0, next, [top[0].ptr, top[1].ptr], [r.tok.ptr, r.val.ptr, r.sums.ptr, r.own.ptr])?;
+            each(v0, b, logits.ptr)?;
+        }
+        Ok(())
+    }
+
     /// The log-probabilities of the tokens after the first `ask.next.len()` rows of the pass of `n` rows that has run (its layers, not its head), into `ask`; then,
     /// where the prompt ends in it (`last`), the head on its last row, as a pass that is asked for nothing runs it: the reply's first token is drawn from it.
     ///
@@ -191,41 +299,77 @@ impl Dyn {
     pub(super) unsafe fn score_rows(&self, n: usize, last: bool, ask: &mut Ask) -> Result<()> {
         let (v, s, m) = (self.big.d.vocab, self.dev.stream, ask.next.len());
         let Some(r) = self.score.as_ref() else { return crate::ffi::err("no room for a prompt's log-probabilities") };
-        if m > n {
-            return crate::ffi::err(format!("the tokens after {m} rows of a pass of {n}"));
+        if m > n || n > self.chunk {
+            return crate::ffi::err(format!("the tokens after {m} rows of a pass of {n}, where a pass has {}", self.chunk));
         }
-        let (logits, host, h) = (r.logits.as_ref().map_or(self.big.logits.ptr, |b| b.ptr), Host::of(m), r.host.ptr as *mut u8);
-        // (each row's next token as a place in its group's logits, which lie row after row; a token past the vocabulary has no logit: the row's first stands in)
-        let at: Vec<i32> = ask.next.iter().enumerate().map(|(j, &t)| ((j % r.rows) * v + if (t as usize) < v { t as usize } else { 0 }) as i32).collect();
-        r.at.write(0, &at)?;
+        let (host, h) = (Host::of(m), r.host.ptr as *mut u8);
+        // (by blocks each row's next token; for whole rows its place in the group's logits, which lie row after row: a token past the vocabulary has no logit, the
+        // row's first stands in)
+        let whole = matches!(r.logits, Logits::Whole { .. });
+        let place = |j: usize, t: usize| if whole { (j % r.rows) * v + if t < v { t } else { 0 } } else { t };
+        r.next.write(0, &ask.next.iter().enumerate().map(|(j, &t)| place(j, t as usize) as i32).collect::<Vec<i32>>())?;
+        let mut long = (ask.k > TOPK).then(|| Long::new(ask.k, m));
         // (the layers' rows are done here, so that what follows is the head's time alone)
         self.dev.sync()?;
         let t = std::time::Instant::now();
-        let mut whole = (ask.words || ask.k > TOPK).then(|| Whole::new(r.rows.min(m), v));
         for a in (0..m).step_by(r.rows) {
             let k = r.rows.min(m - a);
-            self.head_at(&self.big, a, k, [logits, r.best[0].ptr, r.best[1].ptr])?;
-            self.kern.topk_rows(s, logits, v as i32, k as u32, r.top[0].ptr, r.top[1].ptr)?;
-            self.kern.exp_sum_rows(s, logits, v as i32, k as u32, r.best[1].ptr, 1.0, r.sums.ptr)?;
-            self.kern.gather_row(s, logits, v, 0, r.at.ptr + (4 * a) as u64, k, r.own.ptr)?;
+            if ask.words {
+                ask.rows.extend((0..k).map(|_| Vec::with_capacity(v)));
+            }
+            // (a part of the group's logits on the host, `b` entries a row from `v0` on, its row `j` the first: for a check the rows, for longer lists than the
+            // candidates what they take)
+            let words = ask.words;
+            let rows = &mut ask.rows;
+            let mut read = |j: usize, v0: usize, b: usize, w: &[f32]| {
+                for (j, part) in w.chunks(b).enumerate().map(|(i, x)| (a + j + i, x)) {
+                    if words {
+                        rows[j].extend_from_slice(part);
+                    }
+                    if let Some(l) = long.as_mut() {
+                        part.chunks(COLS).enumerate().for_each(|(i, x)| l.add(j, v0 + i * COLS, x));
+                    }
+                }
+            };
+            let wanted = words || ask.k > TOPK;
+            match &r.logits {
+                Logits::Blocks { cols, .. } => {
+                    let mut w = vec![0f32; if wanted { k * cols } else { 0 }];
+                    self.head_blocks(r, a, k, r.next.ptr + (4 * a) as u64, |v0, b, at| {
+                        if wanted {
+                            self.dev.sync()?;
+                            crate::dev::read_dev(at, &mut w[..k * b])?;
+                            read(0, v0, b, &w[..k * b]);
+                        }
+                        Ok(())
+                    })?;
+                }
+                Logits::Whole { logits, best } => {
+                    let logits = logits.as_ref().map_or(self.big.logits.ptr, |b| b.ptr);
+                    self.head_at(&self.big, a, k, [logits, best[0].ptr, best[1].ptr])?;
+                    self.kern.topk_rows(s, logits, v as i32, k as u32, r.tok.ptr, r.val.ptr)?;
+                    self.kern.exp_sum_rows(s, logits, v as i32, k as u32, best[1].ptr, 1.0, r.sums.ptr)?;
+                    self.kern.gather_row(s, logits, v, 0, r.next.ptr + (4 * a) as u64, k, r.own.ptr)?;
+                    if wanted {
+                        self.dev.sync()?;
+                        let mut w = vec![0u16; k * v];
+                        crate::dev::read_dev(logits, &mut w)?;
+                        let mut row = vec![0f32; v];
+                        for (j, x) in w.chunks(v).enumerate() {
+                            row.iter_mut().zip(x).for_each(|(y, &x)| *y = f32::from_bits((x as u32) << 16));
+                            read(j, 0, v, &row);
+                        }
+                    }
+                }
+            }
             let out = [
-                (4 * TOPK * a, r.top[0].ptr, 4 * TOPK * k),
-                (host.val + 4 * TOPK * a, r.top[1].ptr, 4 * TOPK * k),
+                (4 * TOPK * a, r.tok.ptr, 4 * TOPK * k),
+                (host.val + 4 * TOPK * a, r.val.ptr, 4 * TOPK * k),
                 (host.sums + 8 * a, r.sums.ptr, 8 * k),
                 (host.own + 4 * a, r.own.ptr, 4 * k),
             ];
             for (to, from, bytes) in out {
                 copy_d2h_async(h.add(to) as *mut _, from, bytes, s)?;
-            }
-            if let Some(w) = whole.as_mut() {
-                self.dev.sync()?;
-                crate::dev::read_dev(logits, &mut w.rows[..k * v])?;
-                if ask.words {
-                    ask.rows.extend(w.rows[..k * v].chunks(v).map(|r| r.iter().map(|&x| float(x)).collect::<Vec<f32>>()));
-                }
-                if ask.k > TOPK {
-                    w.list(&ask.next[a..a + k], ask.k);
-                }
             }
         }
         if last {
@@ -239,18 +383,15 @@ impl Dyn {
                 *(h.add(host.sums + 8 * j) as *const f64),
                 *(h.add(host.own + 4 * j) as *const f32),
             );
-            // (as `Sched::lp_of` reads a step's row)
+            // (as `Sched::lp_of` reads a step's row; a token past the vocabulary has no logit)
             let lse = c[0].1 as f64 + sum.ln();
-            let x = c.iter().find(|x| x.0 == t).map_or(own, |x| x.1);
-            let (top, rank) = match whole.as_mut().filter(|_| ask.k > TOPK) {
-                Some(w) => std::mem::take(&mut w.lists[j]),
-                None => (c[..ask.k].to_vec(), rank_among(&c, t)),
-            };
+            let list = long.as_mut().map(|l| l.take(j));
+            let list = list.as_deref().unwrap_or(&c);
             ask.lps.push(Lp {
                 token: t,
-                logprob: if (t as usize) < v { x as f64 - lse } else { f64::NEG_INFINITY },
-                top: top.into_iter().map(|(u, y)| (u, y as f64 - lse)).collect(),
-                rank,
+                logprob: if (t as usize) < v { own as f64 - lse } else { f64::NEG_INFINITY },
+                top: list[..ask.k.min(list.len())].iter().map(|&(u, y)| (u, y as f64 - lse)).collect(),
+                rank: rank_among(list, t),
             });
         }
         ask.head = t.elapsed();
@@ -270,31 +411,23 @@ impl Dyn {
 mod tests {
     use super::*;
 
-    /// Past the GPU's candidates each row's list is read from the row: the tokens, their order and the rank that `logprobs_of` gives, with no more rows held at once
-    /// than a group has, however long the chunk.
+    /// Past the GPU's candidates each row's list is made from the row's parts as they are read: the tokens and the order that `logprobs_of` gives of the whole row,
+    /// however it is cut, with no more held of a row than its list and a part's larger ones.
     #[test]
-    fn the_rows_read_for_a_long_list_are_one_groups() {
-        let (v, rows, chunk) = (700usize, 8usize, 100usize);
+    fn a_long_list_is_the_whole_rows_however_it_is_cut() {
+        let v = 5_000usize;
         // (few values, so that many are equal, and both zeros)
         let row = |j: usize| (0..v).map(|i| (((i * 7919 + j * 104_729) % 97) as f32 * 0.25 - 12.0) * if i % 5 == 0 { -1.0 } else { 1.0 }).collect::<Vec<f32>>();
-        let next: Vec<u32> = (0..chunk).map(|j| ((j * 31) % (v + 3)) as u32).collect();
-        for k in [TOPK + 1, 200, v, v + 10] {
-            let mut w = Whole::new(rows, v);
-            let held = w.rows.capacity();
-            for a in (0..chunk).step_by(rows) {
-                let n = rows.min(chunk - a);
-                for j in 0..n {
-                    let bits: Vec<u16> = row(a + j).iter().map(|x| (x.to_bits() >> 16) as u16).collect();
-                    w.rows[j * v..(j + 1) * v].copy_from_slice(&bits);
-                }
-                w.list(&next[a..a + n], k);
+        for (k, cut) in [(TOPK + 1, 2048), (TOPK + 1, 64), (200, 640), (3000, 2048), (v, 2048), (v + 10, 512)] {
+            let mut l = Long::new(k, 3);
+            for v0 in (0..v).step_by(cut) {
+                (0..3).for_each(|j| l.add(j, v0, &row(j)[v0..(v0 + cut).min(v)]));
+                assert!(l.lists.iter().all(|x| x.0.len() <= k && x.0.capacity() <= 2 * (k + cut)), "k {k}, cut {cut}");
             }
-            assert_eq!((w.rows.capacity(), w.lists.len()), (held, chunk), "k {k}");
-            assert!(held < (rows + 1) * v, "k {k}: {held}");
-            for (j, (top, rank)) in w.lists.iter().enumerate() {
-                let want = crate::sampler::logprobs_of(&row(j), next[j], k, None);
-                assert_eq!((top.iter().map(|x| x.0).collect::<Vec<_>>(), *rank), (want.top.iter().map(|x| x.0).collect(), want.rank), "k {k}, row {j}");
-                assert!(top.iter().all(|&(t, x)| row(j)[t as usize] == x), "k {k}, row {j}");
+            for j in 0..3 {
+                let (got, want) = (l.take(j), crate::sampler::logprobs_of(&row(j), 0, k, None).top);
+                assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), want.iter().map(|x| x.0).collect::<Vec<_>>(), "k {k}, cut {cut}, row {j}");
+                assert!(got.iter().all(|&(t, x)| row(j)[t as usize] == x), "k {k}, cut {cut}, row {j}");
             }
         }
     }
@@ -309,18 +442,19 @@ mod tests {
         }
     }
 
-    /// The room of any model, beside the memory a server's blocks leave for the host tier through, is within what a plan holds for the executor's work past the most that
-    /// work held of any model (`plan::DYNAMIC_WORK`: of 4 users of 32,768 tokens). A model whose steps' buffers are counted at more than that has the room in its
-    /// count (`StepRoom`).
+    /// The room of any head, beside the memory a server's blocks leave for the host tier through, is within what a plan holds for the executor's work past the most
+    /// that work held of any model (`plan::DYNAMIC_WORK`: of 4 users of 32,768 tokens). A model whose steps' buffers are counted at more than that has the room in
+    /// its count (`StepRoom`).
     #[test]
-    fn the_logits_for_scoring_are_within_the_plans_work() {
+    fn the_room_for_scoring_is_within_the_plans_work() {
         const MOST_HELD: u64 = 1_423_060_216;
-        for vocab in [32_000, 152_064, 262_144, 320_000] {
-            assert_eq!((logits_bytes(vocab, ROWS, ROWS), logits_bytes(vocab, ROWS, 2 * ROWS)), (0, 0));
-            let more = logits_bytes(vocab, ROWS, 1);
-            assert_eq!(more, 2 * vocab * ROWS);
-            let held = MOST_HELD + (super::super::kvhost::GATHER + more) as u64;
-            assert!(held <= crate::plan::dynamic_work_for(4, 32_768), "{vocab}: {more}");
+        for hidden in [576, 1_024, 2_560, 4_096, 7_168, 8_192, 16_384] {
+            for vocab in [2_048, 32_000, 152_064, 262_144, 320_000] {
+                let (more, cols) = (most_bytes(vocab, hidden, ROWS), cols_of(vocab, hidden));
+                assert!(cols > 0 && 2 * cols * hidden <= WEIGHTS && (cols == vocab || cols.is_multiple_of(64)), "{vocab} by {hidden}: {cols}");
+                let held = MOST_HELD + (super::super::kvhost::GATHER + more) as u64;
+                assert!(held <= crate::plan::dynamic_work_for(4, 32_768), "{vocab} by {hidden}: {more}");
+            }
         }
     }
 }
