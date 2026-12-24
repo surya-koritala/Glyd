@@ -1,1 +1,1 @@
-- A conversation moved to the computer's memory and back, which a server does where its KV cache is full, could go on without part of what it had read, and give other words. It now comes back whole.
+- With `GLYD_ENGINE_OVERLAP=1`, a conversation moved to the computer's memory and back, which a server does where its KV cache is full, could go on without part of what it had read, and give other words. It now comes back whole. No release does this without that setting.
