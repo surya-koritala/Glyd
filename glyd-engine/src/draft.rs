@@ -290,9 +290,9 @@ pub struct Pace {
     /// What a step's weight keeps at each later step, and what a row adds to a step's time in the guess at a size smaller than the one seen (`Pace::ROW` for a larger one).
     keep: f32,
     down: f32,
-    /// How long a step takes at present against `seen`'s times, where that is kept apart (`of_heads`; else always 1): a GPU's clock rises in a pause and falls again under load, all sizes' times with
-    /// it, by half within a tenth of a second (measured on an L40S, a mixture of experts of 30B: 8 ms a step after a prompt, 12 ms from its thirtieth step on). A size's own time taken in one of the two
-    /// states and another's in the other would say which state each was seen in, not which is the better.
+    /// How long a step takes at present against `seen`'s times, where that is kept apart (`of_heads`; else always 1): a GPU's clock falls by itself under load, by up to half within a tenth of a
+    /// second, and rises again in a pause, all sizes' times with it. A size's own time taken in one of the two states and another's in the other would say which state each was seen in, not which is
+    /// the better.
     now: f32,
     clocked: bool,
     /// A test's own times, which no step changes.

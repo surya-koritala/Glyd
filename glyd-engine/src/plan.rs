@@ -6842,7 +6842,7 @@ pub mod sizing {
         pub room: crate::dynamic::HeadRoom,
         pub per_token: u64,
         /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
-        /// they save (measured on an L40S for 16 users: 0.87 times the tokens a second of plain steps with places for 8 guesses, 1.17 times with 16, where a dense model makes 1.21 and 1.39 times).
+        /// they save, where a dense model gains by them too.
         pub experts: bool,
     }
 
