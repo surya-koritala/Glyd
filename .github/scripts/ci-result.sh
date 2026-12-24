@@ -26,7 +26,7 @@ engine           engine
 engine-slow      engineslow
 plans            plans
 kernels          kernels
-hip              kernels
+hip              hip
 installers       installers
 site             site
 site-deploy      deploy
