@@ -108,7 +108,7 @@ pub(super) struct PickRun {
     pub cnt: Buf,
     pub ones: Buf,
     /// The positions whose rows read every token up to their own, whatever the scores (`IdxPick::whole_below`, the same for every layer of the model).
-    pub whole: usize,
+    pub whole: std::cell::Cell<usize>,
     /// How many layers' prompt rows have taken plain attention for it so far (`Dyn::whole_took`).
     pub took: std::cell::Cell<usize>,
 }
@@ -137,7 +137,7 @@ impl PickRun {
             sk,
             cnt: Buf::new(ch * 4)?,
             ones,
-            whole: first.whole_below().unwrap_or(0),
+            whole: std::cell::Cell::new(first.whole_below().unwrap_or(0)),
             took: std::cell::Cell::new(0),
         }))
     }
@@ -827,7 +827,7 @@ impl Dyn {
     /// None: the model has no indexer that keeps every token of its first rows.
     #[cfg(feature = "dev")]
     pub(crate) fn whole_took(&self) -> Option<usize> {
-        self.picks.as_ref().filter(|r| r.whole > 1).map(|r| r.took.get())
+        self.picks.as_ref().filter(|r| r.whole.get() > 1).map(|r| r.took.get())
     }
 
     /// How many of the first of n rows of one sequence are a prompt's that read every token up to their own (`PickRun::whole`). They take plain attention, the kind's own
@@ -836,7 +836,7 @@ impl Dyn {
     /// nothing to share. Nor in a captured graph, which runs again at other positions.
     fn whole_rows(&self, p: &Part, n: usize) -> usize {
         match &self.picks {
-            Some(r) if !self.verifying.get() && !self.capturing.get() && !self.picked_decodes(p, n) => r.whole.saturating_sub(self.start.get()).min(n),
+            Some(r) if !self.verifying.get() && !self.capturing.get() && !self.picked_decodes(p, n) => r.whole.get().saturating_sub(self.start.get()).min(n),
             _ => 0,
         }
     }

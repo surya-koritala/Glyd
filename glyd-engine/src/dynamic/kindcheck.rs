@@ -495,11 +495,14 @@ impl Dyn {
 /// A prompt's rows about the position where an indexer begins to leave tokens out (`IdxPick::whole_below`): the rows before it take plain attention, the rows from it on the
 /// attention over their picks, and which of the two a row takes may depend on its position alone. The indexer's and the attention's operations of the first layer with such an
 /// indexer, on `n` rows of products made at random: the prompt whole, then in two pieces cut before, at and after that position and well to either side of it, then whole
-/// with another sequence's rows before it in the pass. Every row's attention, the indexer's raw keys and its pools have to be the first run's to the bit. The line that
-/// says so, or what differed; None for a model with no such indexer.
+/// with another sequence's rows before it in the pass. Every row's attention, the indexer's raw keys and its pools have to be the first run's to the bit. Then once with every
+/// row on the attention over its picks: the rows before that position within a bound of it, all else the same to the bit. The line that says so, or what differed; None for
+/// a model with no such indexer.
 fn cuts(dy: &mut Dyn, id: &str, most: usize, vocab: usize) -> Result<Option<std::result::Result<String, String>>> {
     // (the other sequence's rows in the pass, at positions past the prompt's)
     const BESIDE: usize = 9;
+    // (of the largest value, some two steps of bf16 there: the bound `attncheck` has for one kernel's rows against another's)
+    const OVER_PICKS: f32 = 1.0e-2;
     let found = dy.big.d.layers.iter().enumerate().find_map(|(l, ops)| {
         ops.windows(3).enumerate().find_map(|(i, w)| match w {
             [Op::IdxMean { heads, dim, block, keys, pools, .. }, Op::IdxPick(x), Op::Attn(a)] if a.picked => {
@@ -578,10 +581,31 @@ fn cuts(dy: &mut Dyn, id: &str, most: usize, vocab: usize) -> Result<Option<std:
     if took != runs * whole {
         apart.push(format!("{took} rows took plain attention in {runs} runs, where {whole} of each are under the indexer's budget"));
     }
+    // (the same rows over their picks, which are all the tokens up to their own: two kernels' sums of the same terms, so near and seldom the same to the last bit)
+    let by = dy.picks.as_ref().map_or(0, |r| r.whole.replace(0));
+    let picks = run(dy, &[&[(0, n)]]);
+    if let Some(r) = &dy.picks {
+        r.whole.set(by);
+    }
+    let picks = picks?;
+    let (plain, past) = want.0.split_at(whole * aw);
+    if past != &picks.0[whole * aw..] || want.1 != picks.1 {
+        apart.push("over the picks alone: the rows past the budget or the indexer's keys differ".into());
+    }
+    let value = |x: u16| f32::from_bits((x as u32) << 16);
+    let most = plain.iter().fold(0f32, |m, &x| m.max(value(x).abs()));
+    let gaps: Vec<f32> = plain.iter().zip(&picks.0).map(|(&x, &y)| (value(x) - value(y)).abs() / most).collect();
+    let (far, other) = (gaps.iter().fold(0f32, |m, &g| m.max(g)), plain.iter().zip(&picks.0).filter(|(x, y)| x != y).count());
+    if !gaps.iter().all(|&g| g <= OVER_PICKS) {
+        apart.push(format!("over the picks alone: a value of the rows under the budget is {far:.2e} of the largest away (bound {OVER_PICKS:.1e})"));
+    }
     dy.reset()?;
     let head = format!("{id:11} {:22} a prompt of {n} rows, its indexer leaving tokens out from position {whole} on", format!("L{l} attention"));
     Ok(Some(match apart.is_empty() {
-        true => Ok(format!("{head}, {took} rows by plain attention: the same to the bit whole, cut at {at:?} and beside another sequence's rows")),
+        true => Ok(format!(
+            "{head}, {took} rows by plain attention: the same to the bit whole, cut at {at:?} and beside another sequence's rows; over the picks alone {other} of the {} values under the budget are other bits, by {far:.2e} of the largest at most (bound {OVER_PICKS:.1e})",
+            plain.len()
+        )),
         false => Err(format!("{head}: {}", apart.join("; "))),
     }))
 }
