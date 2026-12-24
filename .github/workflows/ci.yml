@@ -543,9 +543,9 @@ jobs:
           # (a pull request labeled `gpu` outside a batch runs them all, as by hand)
           if [ "$gpu" = true ] && { has "$logits_paths" || [ "$lock_engine" = true ] || { [ "$GITHUB_EVENT_NAME" = pull_request ] && [[ "$HEAD_REF" != land/* ]]; }; }; then out gpulogits true; else out gpulogits false; fi
           # (the Metal backend's tests on GitHub's macOS: where a change reaches the backend, its kernels or what it runs (the descriptions, the layer kinds'
-          # reference it is held to, the CPU backend beside it, the macOS bindings in the manifests); on a landing batch and a push, not on a pull request
+          # reference it is held to, the CPU backend beside it, the scheduler's rows its steps take, the macOS bindings in the manifests); on a landing batch and a push, not on a pull request
           # outside its batch, as the other builds and tests)
-          if has '^glyd-engine/(src/runtime/(metal/|cpu\.rs$|config\.rs$|describe\.rs$|kinds\.rs$|reference/)|Cargo\.toml$)' || [ "$lock_engine" = true ]; then out metal true; else out metal false; fi
+          if has '^glyd-engine/(src/(sched\.rs$|runtime/(metal/|cpu\.rs$|config\.rs$|describe\.rs$|kinds\.rs$|reference/))|Cargo\.toml$)' || [ "$lock_engine" = true ]; then out metal true; else out metal false; fi
           # (the three systems' job without the rest of the full run: a pull request labeled `platforms`)
           if [ "$full" = true ] || [ "$PLATFORMS_LABEL" = true ]; then out platforms true; else out platforms false; fi
 
