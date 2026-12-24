@@ -13,6 +13,7 @@
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
 mod agreeing;
+mod alone;
 mod exact;
 mod guess_room;
 mod guesses;
@@ -24,6 +25,7 @@ use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
 use crate::ffi::{err, Error, Result};
 use crate::weights::Layout;
+use alone::{head_alone, ALONE_CASES};
 use guesses::{users_looked_up, By, HEAD_CASES};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -1953,6 +1955,12 @@ pub fn qwen4x_s2_random(out: &Path) -> Result<()> {
 /// and options (`qwen4_manifest`), its tensors drawn by the same rules from a seed of its own.
 pub fn qwen4_random(out: &Path) -> Result<()> {
     manifest_random(&qwen4_manifest()?, out, QWEN4_SEED, false, "Qwen4 of the tiny shape")
+}
+
+/// `qwen4_random`'s model with the draft head its config counts, by the same rules (`with_head`): the release's class, the only one of the family that a server loads at a lossy level, with its head.
+pub fn qwen4_mtp_random(out: &Path) -> Result<()> {
+    let m = with_head(&qwen4_manifest()?, |c| c["text_config"]["mtp_num_hidden_layers"] = 1.into())?;
+    manifest_random(&m, out, QWEN4_SEED, false, "Qwen4 of the tiny shape with its draft head")
 }
 
 /// The small Qwen4's seed.
@@ -9907,6 +9915,59 @@ mod tests {
         }
     }
 
+    /// The steps and rows `served_at_once` counts are its own scheduler's: another one is at work in the process meanwhile, one sequence at a time, and writes its
+    /// counts to the process's context at each of its rounds. None of the runs is then said to have served its four prompts one after the other.
+    #[test]
+    fn rows_served_at_once_are_counted_apart_from_another_scheduler() {
+        use crate::sched::{tests::Fake, Sched, Submit};
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let prompts: Vec<Vec<u32>> = (0..4).map(|k| token_list(3 + 4 * k, 64, 7 * k)).collect();
+        let reply = crate::sched::Reply {
+            params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+            max_new: 8,
+            ignore_eos: true,
+            logprobs: None,
+            stop_ids: Vec::new(),
+            progress: false,
+            adapter: 0,
+        };
+        let (stop, rounds) = (AtomicBool::new(false), std::sync::atomic::AtomicU64::new(0));
+        let runs: Vec<Result<Vec<String>>> = std::thread::scope(|t| {
+            let other = t.spawn(|| {
+                while !stop.load(Relaxed) {
+                    let mut s = Sched::new(Fake::new(64, 32), 1).keeping(false);
+                    let (out, _reads) = std::sync::mpsc::channel();
+                    s.submit(Submit {
+                        prompt: prompts[3].clone(),
+                        reply: reply.clone(),
+                        out,
+                        abort: Default::default(),
+                        resumed: Default::default(),
+                        cached: Default::default(),
+                        created: Default::default(),
+                        salt: 0,
+                        pin: 0,
+                        priority: 0,
+                        key: 0,
+                        images: Vec::new(),
+                    });
+                    while !s.idle() && s.tick().is_ok() {
+                        rounds.fetch_add(1, Relaxed);
+                    }
+                }
+            });
+            // (both at work: the first runs wait for the other's first rounds)
+            while rounds.load(Relaxed) < 10 && !other.is_finished() {
+                std::thread::yield_now();
+            }
+            let runs = (0..500).map(|_| served_at_once(&mut Fake::new(64, 32), 4, &prompts, &reply, false, false, None).map(|(_, fails)| fails)).collect();
+            stop.store(true, Relaxed);
+            runs
+        });
+        let said: Vec<String> = runs.into_iter().flat_map(|r| r.unwrap()).collect();
+        assert!(said.is_empty(), "{} of 500 runs: {}", said.len(), said[0]);
+    }
+
     /// usercheck --ref's holding, on a step that is the reference itself: four prompts asked at once through the scheduler share its decode steps, and
     /// every row it served is the reference's run of that sequence alone (a model loaded once, each sequence from a fresh state), bit for bit, on the
     /// step's own choices of experts. One logit of one row moved past the kind's bound fails, named by its sequence and row; one moved within it holds;
@@ -11255,25 +11316,26 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
 fn draft_model(case: &str, dir: &Path) -> Result<()> {
     match case {
         "qwen4x" => qwen4x_mtp_random(dir),
+        "qwen4" => qwen4_mtp_random(dir),
         "glm-dsa" => glm_dsa_mtp_random(dir, false),
         "glm-dsa-f8" => glm_dsa_mtp_random(dir, true),
         "deepseek-v4" => deepseek_v4_dspark_random(dir),
         "deepseek-v41" => deepseek_v41_random(dir),
         "qwen35" => qwen35_mtp_random(dir),
         "nemotron-h" => crate::kcheck_nh::random_mtp(dir),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
+        other => err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
     }
 }
 
 /// The model of a draft head's case in `dir` drafting with its head `k` tokens a round, by its family's loader.
 fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
     match case {
-        "qwen4x" => crate::dynamic::qwen4x::load_drafting(dir, o, crate::dynamic::qwen4x::experts_at(o.layout), k),
+        "qwen4x" | "qwen4" => crate::dynamic::qwen4x::load_drafting(dir, o, crate::dynamic::qwen4x::experts_at(o.layout), k),
         "glm-dsa" | "glm-dsa-f8" => crate::dynamic::glm::load_plain_drafting(dir, o, k),
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load_drafting(dir, o, k, None),
         "qwen35" => crate::dynamic::qwen35::load_drafting(dir, o, k),
         "nemotron-h" => crate::dynamic::nemotron::load_drafting(dir, o, o.layout.unwrap_or(Layout::Tiered), k),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
+        other => err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
     }
 }
 
@@ -11939,6 +12001,12 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
         if seen { "PASS" } else { "FAIL" },
         if seen { "other logits, as it must be" } else { "not seen by this comparison" }
     );
+    let ((holds, why), again) = (e.holds(), e.held_done().again);
+    println!("{case} at {level}: states {why}; {again} held rows run again");
+    if holds && again == 0 {
+        println!("FAIL a model that holds rows ran none of them again, so that was not tried");
+        fails += 1;
+    }
     if fails > 0 {
         return err(format!("usercheck {case} --kv-host-memory: {fails} failed"));
     }
@@ -12516,7 +12584,7 @@ pub(crate) fn replies_beside<'a>(alone: &'a [Seen], beside: &'a [Seen]) -> (Vec<
 }
 
 /// Room in a step's slot for its sequence's first `upto` tokens, as the scheduler asks for it before a pass.
-fn room(s: &mut dyn crate::sched::ModelStep, slot: i32, upto: usize) -> Result<()> {
+pub(crate) fn room(s: &mut dyn crate::sched::ModelStep, slot: i32, upto: usize) -> Result<()> {
     if s.grow(slot, upto)? {
         Ok(())
     } else {
@@ -12556,6 +12624,20 @@ fn fill_named(s: &mut dyn crate::sched::ModelStep, slot: i32, t: &[u32], by: usi
 /// A prompt alone in a step's slot from its first token (`fill_from`).
 fn fill(s: &mut dyn crate::sched::ModelStep, slot: i32, t: &[u32], by: usize, last: bool) -> Result<Option<Vec<f32>>> {
     fill_from(s, slot, 0, t, by, last)
+}
+
+/// A prompt's pieces from `start` as the scheduler runs them: a chunk's tokens at most, none across a boundary the step keeps recurrent states at (`every` tokens apart; 0: none).
+fn pieces(t: &[u32], start: usize, chunk: usize, every: usize) -> Vec<&[u32]> {
+    let (mut out, mut at) = (Vec::new(), start);
+    while at < t.len() {
+        let mut n = (t.len() - at).min(chunk);
+        if every > 0 {
+            n = n.min((at / every + 1) * every - at);
+        }
+        out.push(&t[at..at + n]);
+        at += n;
+    }
+    out
 }
 
 /// A row's history of discrete choices, where the step keeps them (`Hist`).
@@ -12957,6 +13039,8 @@ fn sizes_done(case: &str, fails: usize, open: usize) -> Result<()> {
 ///     mark (DeepSeek-V4's compressed entries);
 ///   - a long sequence (9 chunks and 24 steps) cut back by 10 tokens and to its third chunk's end, or gone on from a mark at its third chunk's end: kept, or refused where the
 ///     sliding layers' blocks behind the place were given back, and where kept the bits too;
+///   - a sequence that holds rows beside its states (src/dynamic/held_rows.rs) set back within them to before its mark and gone on past it with other tokens: neither it nor one that shares its start
+///     goes on from that mark, which is of tokens it no longer has;
 ///   - a start shared with an empty slot (`share`): the full blocks of what the two have in common, or a recurrent model's mark with its states copied, or nothing where
 ///     the states are not kept at a mark; the sharer and the sequence it shared from both go on as sequences that shared nothing do, and the sharer too after the other has ended;
 ///   - through the scheduler: a conversation's second turn (the first's prompt and reply and more) goes on from all the first left, another's second turn that leaves the reply
@@ -13010,19 +13094,6 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
     let chunk = s.chunk();
     // (the boundaries the step keeps recurrent states at, where the scheduler ends a prompt's pieces: 0 none)
     let every = s.snap_every();
-    // a prompt's pieces from `start` as the scheduler runs them: a chunk's tokens at most, none across a boundary
-    fn pieces(t: &[u32], start: usize, chunk: usize, every: usize) -> Vec<&[u32]> {
-        let (mut out, mut at) = (Vec::new(), start);
-        while at < t.len() {
-            let mut n = (t.len() - at).min(chunk);
-            if every > 0 {
-                n = n.min((at / every + 1) * every - at);
-            }
-            out.push(&t[at..at + n]);
-            at += n;
-        }
-        out
-    }
     let toks = |n: usize, seed: u32| -> Vec<u32> { (0..n as u32).map(|i| 3 + (i * 7919 + seed * 104_729) % (vocab - 3)).collect() };
     // tokens a step at a time, each a row alone
     fn steps(s: &mut dyn ModelStep, slot: i32, start: usize, t: &[u32]) -> Result<()> {
@@ -13108,6 +13179,66 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
         fails += same(&what, &want, &got)? | (whole != n) as usize;
     }
     s.release(&[0, 1])?;
+    // set back to before its mark: that is a place of tokens it no longer has, and neither it nor a sequence that shares its start may go on from there. (A sequence that holds rows beside its
+    // states is set back anywhere within them, src/dynamic/held_rows.rs: the prompt, five tokens and the mark, three tokens more, then back to three after the prompt and other tokens to past the
+    // mark. It holds them in steps of several rows alone: another sequence rides in each)
+    let mut set_back = 0;
+    if marks && !cuts {
+        let (other, rider) = (toks(24, 5), toks(p.len() + 80, 6));
+        let text = [&p[..], &g[..3], &other[..]].concat();
+        let (mark, to, within) = (p.len() + 5, p.len() + 3, p.len() + 10);
+        // (tokens `t` of slot 0 from `start` on, a step each, the rider's from `at` on beside them)
+        let pairs = |s: &mut dyn ModelStep, start: usize, t: &[u32], at: &mut usize| -> Result<()> {
+            for (i, &tok) in t.iter().enumerate() {
+                room(s, 0, start + i + 2)?;
+                room(s, 2, *at + 2)?;
+                s.decode(&[Row::new(tok, start + i, &[0]), Row::new(rider[*at], *at, &[2])])?;
+                *at += 1;
+            }
+            Ok(())
+        };
+        let begin = |s: &mut dyn ModelStep| -> Result<usize> {
+            fill(s, 0, &p, chunk, false)?;
+            fill(s, 2, &rider[..p.len()], chunk, false)?;
+            Ok(p.len())
+        };
+        for shares in [false, true] {
+            let mut at = begin(s)?;
+            pairs(s, p.len(), &g[..5], &mut at)?;
+            s.mark(0, mark)?;
+            pairs(s, mark, &g[5..8], &mut at)?;
+            if s.resume(0, to)? != to {
+                s.release(&[0, 2])?;
+                break;
+            }
+            set_back += 1;
+            pairs(s, to, &other, &mut at)?;
+            let (slot, kept) = if shares { (1, s.share(0, 1, within)?) } else { (0, s.resume(0, within)?) };
+            let more = |from: usize| [&text[from..within], &tail[..]].concat();
+            // (where it goes on from no place: from its first token, as the scheduler has it then)
+            let got = if kept > 0 {
+                fill_last(s, slot, kept, &more(kept), chunk)?
+            } else {
+                s.release(&[0, 1, 2])?;
+                fill_last(s, slot, 0, &more(0), chunk)?
+            };
+            s.release(&[0, 1, 2])?;
+            let want = if kept > 0 {
+                let mut at = begin(s)?;
+                pairs(s, p.len(), &text[p.len()..kept], &mut at)?;
+                fill_last(s, 0, kept, &more(kept), chunk)?
+            } else {
+                fill_last(s, 0, 0, &more(0), chunk)?
+            };
+            s.release(&[0, 2])?;
+            let who = if shares { "one that shares the start of a sequence" } else { "a sequence" };
+            fails += same(
+                &format!("{who} set back to {to} tokens, before its mark at {mark}, and gone on past it with others: asked to go on within {within}, from {kept}, then {} more", tail.len()),
+                &want,
+                &got,
+            )?;
+        }
+    }
     // a long sequence: 9 chunks, then 24 steps
     let long = toks(9 * chunk, 7);
     let all = long.len() + g.len();
@@ -13508,6 +13639,13 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
         told(&by_hand, &ry)
     );
     s.trace_choices(false);
+    // (a model whose sequences hold rows is set back within them, or that check tried nothing)
+    if e.holds().0 && set_back < 2 {
+        println!("FAIL a sequence that holds rows beside its states, set back to before its mark: {set_back} of 2 were");
+        fails += 1;
+    } else if !e.holds().0 {
+        println!("a sequence set back to before its mark: not asked (this model's sequences hold no rows beside their states)");
+    }
     if fails > 0 {
         return err(format!("keepcheck {case}: {fails} failed"));
     }
@@ -14371,6 +14509,10 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         // (a joined head follows every sequence of the steps; the others draft one sequence alone)
         if case == "all" || HEAD_CASES.contains(&case) {
             return users_looked_up(case, level, users, a.num("tokens", 48usize)?, By::Head(k), a.flag("dir").map(Path::new));
+        }
+        // (one that follows the sequence that runs alone)
+        if ALONE_CASES.contains(&case) {
+            return head_alone(case, level, a.num("tokens", 48usize)?, k, a.flag("dir").map(Path::new));
         }
         return users_drafted(case, level, users, tokens, k);
     }
@@ -15477,7 +15619,7 @@ fn ref_verdict(
 }
 
 /// The k-th prompt of `usercheck`: `n` tokens, the i-th 3 + (7919 i + 104729 k) mod (vocab - 3).
-fn user_prompt(k: usize, n: usize, vocab: u32) -> Vec<u32> {
+pub(crate) fn user_prompt(k: usize, n: usize, vocab: u32) -> Vec<u32> {
     (0..n as u32).map(|i| 3 + (i * 7919 + k as u32 * 104_729) % (vocab - 3)).collect()
 }
 
@@ -15755,7 +15897,8 @@ pub(crate) fn served_at_once(
 ) -> Result<(Vec<Served>, Vec<String>)> {
     use crate::sched::{Ev, Finish, Sched, Submit};
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    let mut s = Sched::new(step, k).keeping(false).recording_rows(true).tracing_choices(taking);
+    // (a context of its own: the process's, whose counts were read here, is written by every other scheduler at work in it)
+    let mut s = Sched::new(step, k).in_context(crate::runtime::context::Context::new()).keeping(false).recording_rows(true).tracing_choices(taking);
     if let Some(f) = forced {
         s = s.forcing(f.to_vec());
     }

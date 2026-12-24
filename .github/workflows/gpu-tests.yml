@@ -145,6 +145,10 @@ jobs:
             GLYD_ENGINE_OVERLAP=0 "$E" usercheck "$c" --draft 3 --level wren --users 4
           done
           "$E" usercheck qwen35 --draft 3 --level wren --users 1
+          # (a head whose model keeps states that no guess can yet be taken back in beside other requests: it guesses for the request that runs alone, in a pass that is gone back in, and every reply is the one
+          # with no head, greedy and drawn, with guesses refused at the last place of a pool of keys and to the context's last places; and nothing is guessed while another request comes and goes)
+          "$E" draftcheck qwen4x --level penguin
+          for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l"; done
           # (a random Gemma 4 in 12-bit KV pages: the prompt's tokens read back the plain bf16 cache's values bit for bit, the same first token)
           "$E" kv12check --case gemma4
           # (the scheduler on 12-bit pages, then with pools made too small for four at once: void pages taken back and run again, every reply the one alone)
@@ -465,6 +469,11 @@ jobs:
             GLYD_ENGINE_BATCH_PREFILL=0 "$E" roundcheck nemotron --level "$l"
             GLYD_ENGINE_BATCH_PREFILL=0 "$E" usercheck nemotron --users 8 --level "$l"
           done
+          # (recurrent states written now and then, the rows since run again from their notes: replies at 1 to 16 users, sequences sent back in the middle, next turns after a stop and after a client
+          # went, a start found at a boundary, each against states written at every step, bit for bit; every line says how many rows were run again and fails with none, and a planted mistake has to
+          # be seen. src/heldcheck.rs)
+          for c in qwen35 qwen35moe; do "$E" heldcheck "$c"; "$E" heldcheck "$c" --exact; done
+          for t in gpu host; do GLYD_TABLES=$t "$E" heldcheck qwen4x; done
           # (more users than the dense engine's 8 rows: 16 at once, prompts one a pass)
           GLYD_ENGINE_BATCH_PREFILL=0 "$E" usercheck gemma4 --users 16 --level penguin
           # (and 32: more than the 16 rows whose bits the kernels keep, so their decode steps are two passes; still every reply the reply alone)
@@ -582,6 +591,8 @@ jobs:
           for l in wren penguin; do
             for c in qwen35 dense gemma4; do "$E" swapcheck "$c" --level "$l"; done
           done
+          # (and with states that are a sequence's last tokens, the n-gram table on the GPU: a step that reads it on the host is not launched ahead)
+          GLYD_TABLES=gpu "$E" swapcheck qwen4x
       - name: Requests of every sampling at once through the scheduler, the rows their draws see made on the GPU (random Gemma 4, Qwen3.5-layout and plain dense models; logits.rs samplecheck, #138)
         if: matrix.part == 2 && inputs.scope == 'all'
         run: |

@@ -1446,15 +1446,16 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token past the 64
   likeliest of its place is ranked 65, the least its rank can be, where the GPU gives those alone) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
   own `prompt_logprobs`. A plain completion's `echo` with `logprobs` takes the same path: its `logprobs` list the prompt's tokens first, the first with `null`.
-  Such a prompt is read whole, since a block found in the cache holds no logits, in its own prompt passes with the model's head on every row: the figures
-  are those passes', the reply after them is the one the request has without the option, and the first choice reads the prompt for all of its choices. The
-  passes hold that prompt alone, and shorter pieces of it while other requests' replies are written, so those go on between them: such a reply waits about
-  as long for one as for a plain prompt's pass, and longer where more than 64 likeliest tokens a place are asked for. A piece of another size may give a
-  figure other last bits: the same text scored on a quiet server and on a busy one may differ slightly, as a plain prompt's reply may. With
-  `--exact-replies`, and for a model over several GPUs, the prompt is read a token a step instead, a decode step for each of its tokens, and the server's
-  log says so once. A streamed request that asks for them is refused (400). Each token is named `token_id:N` where the request says
-  `return_tokens_as_token_ids`, or where the server was started with `--return-tokens-as-token-ids` and the request does not say otherwise
-  (`defaults.return_tokens_as_token_ids` in /v1/glyd/info): every token is then had back from its id, a piece of a character too.
+  Such a prompt is read whole, since a block found in the cache holds no logits, in its own prompt passes with the model's head on every row, its logits
+  kept in fp32 where a step's are rounded to bf16 (a head kept as FP8 or at the ibis level gives bf16 logits here too): the figures are those passes', the
+  reply after them is the one the request has without the option, and the first choice reads the prompt for all of its choices. The passes hold that prompt
+  alone, and shorter pieces of it while other requests' replies are written, so those go on between them: such a reply waits about as long for one as for a
+  plain prompt's pass, and longer where more than 64 likeliest tokens a place are asked for. A piece of another size may give a figure other last bits: the
+  same text scored on a quiet server and on a busy one may differ slightly, as a plain prompt's reply may. With `--exact-replies`, and for a model over
+  several GPUs, the prompt is read a token a step instead, a decode step for each of its tokens, and the server's log says so once. A streamed request that
+  asks for them is refused (400). Each token is named `token_id:N` where the request says `return_tokens_as_token_ids`, or where the server was started
+  with `--return-tokens-as-token-ids` and the request does not say otherwise (`defaults.return_tokens_as_token_ids` in /v1/glyd/info): every token is then
+  had back from its id, a piece of a character too.
 - `continue_final_message: true` (vLLM's field; a chat's) leaves the conversation's last message open: the reply goes on with it, a prefill of the answer. The
   prompt is what transformers makes of it: the message's text (its last text part) marked, the conversation rendered with no generation prompt, and cut where
   the mark is, so the end of the turn the template writes after it is not there (a template that strips the text's end is cut at the text's own end). The
@@ -1487,12 +1488,13 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   nothing: prompt lookup is off, the model's own draft head is left out, and a model that has a draft model needs `--no-draft` beside it. A server whose model
   it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
   `--no-draft` turns drafting off for every request.
-  The drafts are a draft model's where there is one; else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout and Nemotron 3), which the
+  The drafts are a draft model's where there is one; else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
   server loads at every level but penguin (where it does not yet, and says so). Where `--context` says how long a conversation is, that is held first and the
   head loaded where there is room beside it; where it does not, the head has its room before the context grows over the GPU, down to 8,192 tokens a user, and
   the plan says what the context would be without it. The head takes memory: on a GPU the model and its conversations fill, each conversation is shorter with
   it than without, and `--no-draft` leaves it out and gives the room back. It guesses for every user at once, as many tokens as its guesses so far and the
-  times of the steps say pay; on a model with experts these can make a step of several users more than 16 rows (above). Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
+  times of the steps say pay; on a model with experts these can make a step of several users more than 16 rows (above). Qwen4's guesses only for a request that runs alone, since a guess
+  cannot yet be taken back in its n-gram memory beside other requests; while several run nothing is guessed. Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
   are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone;
   a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted.

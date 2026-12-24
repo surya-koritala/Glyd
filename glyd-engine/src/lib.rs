@@ -122,6 +122,8 @@ pub mod hbg_store;
 #[cfg(feature = "dev")]
 pub mod hbpack;
 pub mod held;
+#[cfg(feature = "dev")]
+pub mod heldcheck;
 pub mod hub;
 #[cfg(feature = "dev")]
 pub mod intake;

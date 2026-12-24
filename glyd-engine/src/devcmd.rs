@@ -111,6 +111,8 @@
 //!                                                             through the glyd-range/1 protocol (src/dynamic/range.rs, docs/range-worker.md): every step's logits and token compared bit for bit; "all checks passed"
 //!   glyd-engine chat MODEL [--ctx N] [--temp T] [--no-think]  a chat in the terminal, also from a pipe (run's, with --chat)
 //!   glyd-engine kcheck35                                      Qwen3.5's kernels against the CPU reference (src/kcheck35.rs)
+//!   glyd-engine heldcheck CASE [--level L] [--exact]          recurrent states written now and then, the rows since run again, through the scheduler (src/heldcheck.rs): against states written at every step, bit for bit
+//!   glyd-engine deltabench [--users 1,4,8,16] [--heads 16x48] [--layers 48] [--mb 604] [--no-check]   the gated delta rule with states written now and then and rows run again from their notes, against a state written after every row: bits, then a step's time (src/kcheck35.rs)
 //!   glyd-engine attncheck                                     the attention kind's kernels against an fp64 CPU attention, each family's head and arithmetic (src/dynamic/attn.rs)
 //!   glyd-engine attndecode [--lens 64,170,1024,4096,16384] [--ctx 32768] [--reps 200]   a decode row's attention over bf16 pages at gemma-4-12B's and the Qwen3.5 layout's shapes, us a call in a graph: the parts kernel against the library's (src/dynamic/attn.rs)
 //!   glyd-engine moecheck [CASE...] [--speed] [--no-check] [--dump DIR | --cpu-dump DIR]   the mixture-of-experts layer (src/moe.rs) against the CPU reference on random routers and Int5, Int6 and Int4 experts, and its speed (src/kcheck_moe.rs)
@@ -217,6 +219,8 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
             }
             Ok(())
         }
+        "heldcheck" => glyd_engine::heldcheck::run(a),
+        "deltabench" => glyd_engine::kcheck35::time_held(a),
         "attncheck" => {
             if !glyd_engine::dynamic::attn::check()? {
                 std::process::exit(1);
