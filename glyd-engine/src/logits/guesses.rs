@@ -119,7 +119,7 @@ fn replies_after(
 
 /// Requests that draw their tokens, for a check that a guess changes none: a request's draws are its seed's, so its tokens are to be those it has with no guess, whichever guesses were kept. All at
 /// temperature 1.0: draws the step can make itself (nothing else on the row, and a top-p), and draws the host makes (penalties, and a grammar). `ends`: the model's end tokens.
-fn drawing_requests(vocab: usize, ends: &[i64], like: &crate::sched::Reply) -> Result<Vec<(&'static str, crate::sched::Reply)>> {
+pub(super) fn drawing_requests(vocab: usize, ends: &[i64], like: &crate::sched::Reply) -> Result<Vec<(&'static str, crate::sched::Reply)>> {
     use crate::sampler::Params;
     let ends: Vec<u32> = ends.iter().filter(|&&t| t >= 0 && (t as usize) < vocab).map(|&t| t as u32).collect();
     let ends = if ends.is_empty() { vec![vocab as u32 - 1] } else { ends };
@@ -322,7 +322,7 @@ fn replies_at_once(
 /// all of `prompts` at once, and the last of them come in the middle of a trial. The replies are those with no guess, held for one alone where `one_exact` and at once where `exact`; beside a prompt
 /// that comes they are counted, as with no head. A run that met no trial says nothing of one, and fails; so does one where the head lacked a row it was to read. The requests are of
 /// the first `adapters` adapters and of the model in turn, and each is held to the one of its own adapter too (`of_their_adapters`). How many failed.
-fn as_many_as_pay(case: &str, e: &mut Dyn, prompts: &[Vec<u32>], adapters: u32, [one_exact, exact]: [bool; 2]) -> Result<usize> {
+pub(super) fn as_many_as_pay(case: &str, e: &mut Dyn, prompts: &[Vec<u32>], adapters: u32, [one_exact, exact]: [bool; 2]) -> Result<usize> {
     use crate::conv::Gen;
     use crate::sched::{Reply, Sched};
     let (mut fails, all) = (0, prompts.len());
@@ -491,7 +491,7 @@ fn of_their_adapters(case: &str, which: &str, got: &[Vec<u32>], [alone, together
 /// ending where the last token fills the context and one and two before it, then the same prompts asked for more than the context holds, which the scheduler ends one token after it. Guessed from the
 /// replies themselves, so that the guesses run to the end of each. The replies are those with no guesses: held where the steps' rows are their own passes' (`exact`: of one alone, of all at once), else counted. One sequence alone
 /// whose step has no row for a guess drafts by itself, not from what it is given: its replies are held the same, and no guess has to be kept. How many failed.
-fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, [one_exact, exact]: [bool; 2]) -> Result<usize> {
+pub(super) fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, [one_exact, exact]: [bool; 2]) -> Result<usize> {
     use crate::conv::Gen;
     let (ctx, tokens, vocab) = (crate::sched::ModelStep::window(e), 32, e.desc().vocab as u32);
     if k.is_some() && e.serve_rows(users)?.unwrap_or(0) < users {
@@ -552,7 +552,7 @@ fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, [
 
 /// What the engine makes for a draft head that follows a server's sequences, and what a plan counts for it (`Dyn::head_made`), at a server's own sizes: a prompt's piece of 2,048 tokens, whose activations
 /// are the most of it, and the most rows a step has, whose logits and decode are the most of it where the piece is short. A plan that counts less fills the GPU's reserve, so more made than counted fails.
-fn head_is_counted(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
+pub(super) fn head_is_counted(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     use crate::conv::Gen;
     let mut fails = 0;
     for (chunk, users) in [(crate::plan::LOSSY_CHUNK, 1), (crate::plan::LOSSY_CHUNK, 4), (crate::plan::LOSSY_CHUNK, 64), (64, 64)] {
@@ -675,7 +675,7 @@ fn head_keys_are_whole(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
 
 /// The blocks of a conversation sent to the computer's memory, as a server keeps them there by default, and brought back into pools whose every byte was made zero meanwhile: the draft head's keys and
 /// values are in them beside the model's, byte for byte. The replies would not say so: a guess made from wrong keys is refused, and the reply is what it was. How many failed (1 or none).
-fn head_comes_back(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
+pub(super) fn head_comes_back(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     use crate::conv::Gen;
     use crate::sched::{Followed, ModelStep, PrefillJob};
     let (chunk, n) = (64, 192);

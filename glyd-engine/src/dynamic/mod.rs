@@ -2644,6 +2644,18 @@ pub(super) fn rides(d: &ModelDesc) -> bool {
     std::iter::once(&d.first).chain(d.layers.iter().flatten()).all(op_rides)
 }
 
+/// Whether an operation of the sparse attention whose indexer is mean-pooled takes rows of several sequences, guessed ones among them, as each one's own pass would: a row's raw key and its keys
+/// and values are at its own position; a pool's key is made of raw keys written before it, by the row at the pool's last position; and a row picks among the pools that end before or at its own. So
+/// what a row that is not kept leaves lies past the kept ones, and is written over before any row reads it. Not of weighted pools, nor the indexers that keep masks of a pass's rows.
+fn pools_ride(op: &Op) -> bool {
+    match op {
+        Op::Attn(a) => a.picked && a.kept.is_none() && a.dash.is_none() && a.prompt_kept.is_none(),
+        Op::IdxMean { .. } => true,
+        Op::IdxPick(x) => matches!(x.keys, IdxKeys::Pools(_)) && !x.weighted,
+        _ => false,
+    }
+}
+
 /// `rides` of one operation.
 fn op_rides(op: &Op) -> bool {
     match op {
@@ -2910,6 +2922,15 @@ struct Verify {
     ngram: Vec<Option<Buf>>,
     comp: Vec<Option<Buf>>,
     tokens: Vec<u32>,
+}
+
+#[cfg(feature = "dev")]
+impl Verify {
+    /// The bytes of its buffers.
+    fn bytes(&self) -> usize {
+        let kept = [&self.keep, &self.kda, &self.ngram, &self.comp];
+        self.snap.iter().map(|b| b.bytes).sum::<usize>() + kept.iter().flat_map(|v| v.iter().flatten()).map(|b| b.bytes).sum::<usize>()
+    }
 }
 
 /// The bytes of a `Verify`'s buffers for each layer, or each state (`comp`), beside the copy of a sequence's states.
@@ -5442,7 +5463,7 @@ impl Dyn {
             &self.guess_rows
         };
         // (a draft head that follows the step reads the state of its every row, those at the pass's end too, which the rows moved there write over)
-        if let Some(f) = self.follows.as_ref().filter(|_| std::ptr::eq(p, &self.big) && moves(rows_moved, n)) {
+        if let Some(f) = self.follows.as_ref().filter(|f| f.reads_moved() && std::ptr::eq(p, &self.big) && moves(rows_moved, n)) {
             f.keep_states(self, n)?;
         }
         for (j, &src) in rows_moved.iter().enumerate().rev() {
@@ -6348,11 +6369,12 @@ impl Dyn {
     /// beside others only where they left room for the states after a guess (`places`), and one with experts too guesses nothing for a reply alone (`draft_rows`).
     pub fn drafted(&self) -> crate::draft::Drafted {
         // (a draft head that follows its sequences guesses in the steps, `follow.rs`; one that does not, for a reply alone)
-        let headed = self.follows.is_some() && (self.states.is_empty() || self.places.len() > 0);
+        let one = self.follows_one();
+        let headed = self.follows.is_some() && !one && (self.states.is_empty() || self.places.len() > 0);
         let several = self.drafts_several() || headed;
         let alone = match self.draft.is_some() && self.follows.is_none() {
             true => true,
-            false => self.drafts_alone() || several && crate::sched::ModelStep::draft_rows(self, 1, false) > 1,
+            false => one || self.drafts_alone() || several && crate::sched::ModelStep::draft_rows(self, 1, false) > 1,
         };
         crate::draft::Drafted::of(self.seqs.len(), alone, several, || match self.seqs.len() {
             // (its recurrent states are not gone back in, and one sequence has no places to keep them in)
