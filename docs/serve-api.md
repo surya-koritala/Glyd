@@ -1446,15 +1446,16 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token past the 64
   likeliest of its place is ranked 65, the least its rank can be, where the GPU gives those alone) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
   own `prompt_logprobs`. A plain completion's `echo` with `logprobs` takes the same path: its `logprobs` list the prompt's tokens first, the first with `null`.
-  Such a prompt is read whole, since a block found in the cache holds no logits, in its own prompt passes with the model's head on every row: the figures
-  are those passes', the reply after them is the one the request has without the option, and the first choice reads the prompt for all of its choices. The
-  passes hold that prompt alone, and shorter pieces of it while other requests' replies are written, so those go on between them: such a reply waits about
-  as long for one as for a plain prompt's pass, and longer where more than 64 likeliest tokens a place are asked for. A piece of another size may give a
-  figure other last bits: the same text scored on a quiet server and on a busy one may differ slightly, as a plain prompt's reply may. With
-  `--exact-replies`, and for a model over several GPUs, the prompt is read a token a step instead, a decode step for each of its tokens, and the server's
-  log says so once. A streamed request that asks for them is refused (400). Each token is named `token_id:N` where the request says
-  `return_tokens_as_token_ids`, or where the server was started with `--return-tokens-as-token-ids` and the request does not say otherwise
-  (`defaults.return_tokens_as_token_ids` in /v1/glyd/info): every token is then had back from its id, a piece of a character too.
+  Such a prompt is read whole, since a block found in the cache holds no logits, in its own prompt passes with the model's head on every row, its logits
+  kept in fp32 where a step's are rounded to bf16 (a head kept as FP8 or at the ibis level gives bf16 logits here too): the figures are those passes', the
+  reply after them is the one the request has without the option, and the first choice reads the prompt for all of its choices. The passes hold that prompt
+  alone, and shorter pieces of it while other requests' replies are written, so those go on between them: such a reply waits about as long for one as for a
+  plain prompt's pass, and longer where more than 64 likeliest tokens a place are asked for. A piece of another size may give a figure other last bits: the
+  same text scored on a quiet server and on a busy one may differ slightly, as a plain prompt's reply may. With `--exact-replies`, and for a model over
+  several GPUs, the prompt is read a token a step instead, a decode step for each of its tokens, and the server's log says so once. A streamed request that
+  asks for them is refused (400). Each token is named `token_id:N` where the request says `return_tokens_as_token_ids`, or where the server was started
+  with `--return-tokens-as-token-ids` and the request does not say otherwise (`defaults.return_tokens_as_token_ids` in /v1/glyd/info): every token is then
+  had back from its id, a piece of a character too.
 - `continue_final_message: true` (vLLM's field; a chat's) leaves the conversation's last message open: the reply goes on with it, a prefill of the answer. The
   prompt is what transformers makes of it: the message's text (its last text part) marked, the conversation rendered with no generation prompt, and cut where
   the mark is, so the end of the turn the template writes after it is not there (a template that strips the text's end is cut at the text's own end). The
@@ -1483,12 +1484,20 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   all of them in one GPU's memory, a step of up to 16 rows, drafts among them, gives each the bits of its own (with no experts, of up to 48 where the engine's own
   few-row products suit the model's matrices: Ada GPUs of 58 processors and more); a step of more rows, one that reads a prompt beside them, and on a model with
   experts in the expert cache, across GPUs or at the hummingbird level any step of several rows may part a reply
-  where two tokens are nearly as likely, or a draw falls next to the edge between two. `--no-draft` turns it off for every request.
-  With no draft model the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
+  where two tokens are nearly as likely, or a draw falls next to the edge between two. `--exact-replies` holds every reply to the reply alone and drafts
+  nothing: prompt lookup is off, the model's own draft head is left out, and a model that has a draft model needs `--no-draft` beside it. A server whose model
+  it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
+  `--no-draft` turns drafting off for every request.
+  The drafts are a draft model's where there is one; else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
+  server loads at every level but penguin (where it does not yet, and says so). Where `--context` says how long a conversation is, that is held first and the
+  head loaded where there is room beside it; where it does not, the head has its room before the context grows over the GPU, down to 8,192 tokens a user, and
+  the plan says what the context would be without it. The head takes memory: on a GPU the model and its conversations fill, each conversation is shorter with
+  it than without, and `--no-draft` leaves it out and gives the room back. It guesses for every user at once, as many tokens as its guesses so far and the
+  times of the steps say pay; on a model with experts these can make a step of several users more than 16 rows (above). Qwen4's guesses only for a request that runs alone, since a guess
+  cannot yet be taken back in its n-gram memory beside other requests; while several run nothing is guessed. Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
-  are likely enough to be kept to pay for their rows. A model with recurrent layers or latent attention, and a request with a grammar or a penalty, is drafted
-  while it runs alone; a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted, nor is a model with short convolutions or
-  Mamba layers.
+  are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone;
+  a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted.
 - `bad_words` (vLLM's field, chat and completions): a list of words the reply may not write. Each is made tokens as vLLM makes them (its start's white
   space taken off, as it begins a text, and after a space where that is another first token of as many tokens), and a word's last token is taken out of
   each step's row where the reply's tokens so far end with the rest of the word (a word of one token: always), on the host's row and on what a GPU puts on
@@ -2024,9 +2033,9 @@ KV cache made smaller while another program wants the GPU's memory). It is one m
 two ways by what the model is, and refused in words for the models neither way holds (below). It is off by default, and a server without it runs as
 it did.
 
-Where it is: on NVIDIA GPUs. The CPU backend and a Mac's GPU (Metal) do not have the mode: nothing there checks that a reply is the reply
-alone, so `serve` and `run` with it are refused before the model is loaded, with the backend's name and the setting to leave out. Versions up to
-v0.43.0 started there, said `Exact replies:` and answered `"exact_replies": true` in `/v1/glyd/info`.
+Where it is: on NVIDIA GPUs, and on a Mac's GPU (Metal: On a Mac's GPU, below). The CPU backend does not have the mode: nothing there checks that
+a reply is the reply alone, so `serve` and `run` with it are refused before the model is loaded, with the backend's name and the setting to leave
+out. Versions up to v0.43.0 started on both, said `Exact replies:` and answered `"exact_replies": true` in `/v1/glyd/info`, with nothing to hold it.
 
 Who reads what: `serve` and `service` take the flag, the variable `GLYD_EXACT_REPLIES` (1, true, yes or on) and the config file's
 `exact_replies = true`, in `[global]` or a model's section, a flag over the variable and the variable over the file, as every setting
@@ -2071,6 +2080,12 @@ whole matrix does. Without the mode a slice is cut to fill its GPU, and its sums
 whose matrices are held as released in FP8 is refused where they are sliced across the GPUs (its layers cut over them, `--split`, run), as
 the product of that format cuts its sums by the rows it is given. A cluster's machines (`glyd cluster`) do not take the flag.
 
+**On a Mac's GPU** every token, a prompt's too, is computed by the kernels a reply's row takes, which add in one order however many rows they are
+given, and its attention adds as its own position says. So requests are batched, prompts are read beside replies, and a next turn goes on from the
+whole conversation that is kept, its reply too, with the same bits. Prompts are read slower, as their own kernels are not used. When the model
+loads, the server reads a prompt of 150 tokens whole, in parts and beside another sequence, and refuses the mode in words if one bit differs. Longer
+conversations, up to about 3,000 tokens, have been compared bit for bit on an M2; other chips and longer ones have not.
+
 Both ways, a request sent back to wait and run again from its tokens reads its prompt as a prompt and each token it wrote a step, as it
 first ran (by default the tokens it wrote are read in one prompt pass, whose kernels can round otherwise); one swapped to the computer's
 memory and copied back goes on from its cache as it was.
@@ -2105,7 +2120,7 @@ next turn reads the last reply again as part of its prompt (a reply of 500 token
 What it is refused for, at the start and in words (`exact replies (--exact-replies) are not held for this model: ...`), by neither way:
 
 - a draft model (`--no-draft` serves it without): its rounds verify several tokens in one pass, and a request sent back would run again
-  a step each;
+  a step each (a draft head the release ships is left out instead, and the plan says so);
 - a model whose expert cache has the computer compute some experts' products (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's
   release-format experts beside a GPU whose tensor cores do not add as an A10's, an L4's or a Blackwell's do, compute capability 8.6, 8.9
   and 12.0, which a probe at load finds): the host sums a pair in another order than the GPU, and which pairs it takes turns on when copies land
@@ -2329,8 +2344,9 @@ that tier, so that a request that begins with them after a restart has them copi
   room. Answer: `{"name", "tokens", "blocks"}`. A request that begins with those tokens, in the same `cache_salt`'s scope, then has them copied back (the
   usage counts them as cached tokens by the usual rule: Endpoints, above). Refused: a file that is not there (404); a file of another model, revision or
   level, said by name (`the KV file NAME holds org/m (revision R) at level L; this server serves ...`, 409); blocks of another engine's form (its
-  fingerprint: the model's description, its rings' groups and forms, its 12-bit tables, its states' sizes; 409); a file that is damaged, cut short or not
-  of this format (400).
+  fingerprint: the model's description, its rings' groups and forms, its 12-bit tables, its states' sizes, and the draft head's description where the
+  server guesses with the model's own, whose keys and values are in the blocks beside the model's: such a file goes to a server with the head, and one
+  saved under `--no-draft` to one without; 409); a file that is damaged, cut short or not of this format (400).
 - The file (version 1, every number little-endian): `GLYDKV\r\n`, the version, a JSON header (`model`, `revision`, `level`, `engine`, `form`: `bf16` or
   `lossless12`, `block_tokens`: 16, `scope`: the chain's root, not the salt, `saved_at`), the token ids, the blocks (each its name, its bytes as the host
   tier holds them: bf16 pages as their bytes, 12-bit pages as they are, and a recurrent model's states at its end where they are kept), and the SHA-256 of
@@ -2499,8 +2515,8 @@ the model's server, so that nothing of it stays on the GPU.
 ### Requests at once and the prompt cache on a Mac (the Metal backend)
 
 On the Apple GPU each step decodes a token of up to eight sequences in one pass: the products, the norms and the MLPs run over the sequences
-together, and each sequence's attention reads its own keys and values. A sequence's numbers can differ in their last bits from those it gets
-alone (Exact replies, above).
+together, and each sequence's attention reads its own keys and values. Without `--exact-replies` a sequence's numbers can differ in
+their last bits from those it gets alone (Exact replies, above).
 
 A finished conversation stays in its slot (`--users` slots), in the memory the GPU and the computer share, so nothing is copied to keep it: its
 next turn goes on from the tokens it already ran, and a request that begins with the same system prompt as a kept or running one takes that

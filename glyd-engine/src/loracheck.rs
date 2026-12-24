@@ -238,6 +238,26 @@ fn write_adapter(out: &Path, k: usize, mods: &[(String, usize, usize)], w_rms: &
     crate::pack::write_safetensors(&out.join(lora::WEIGHTS), &[], &refs)
 }
 
+/// The first `n` random adapters of the model in `base`, written into `out` and read as a server reads them.
+pub(crate) fn random_adapters(base: &Path, out: &Path, n: usize) -> Result<Vec<Adapter>> {
+    let mods = targets(base)?;
+    if mods.is_empty() {
+        return err(format!("{}: no product an adapter targets", base.display()));
+    }
+    let ck = io(glyd_gpu::safetensors::Checkpoint::open(base))?;
+    let w_rms: Vec<f32> = mods
+        .iter()
+        .map(|(m, _, _)| read_f32(&ck, &format!("{m}.weight")).map(|w| (w.iter().map(|v| v * v).sum::<f32>() / w.len().max(1) as f32).sqrt()))
+        .collect::<Result<_>>()?;
+    (0..n)
+        .map(|k| {
+            let d = out.join(format!("adapter-{k}"));
+            write_adapter(&d, k, &mods, &w_rms)?;
+            lora::read_dir(&format!("a{k}"), &d.display().to_string(), &d).map_err(Error)
+        })
+        .collect()
+}
+
 /// The model of `base` with adapter `a`'s updates folded into its weights, written to `out`: each adapted matrix W + s B A (in f32, from the adapter's bf16
 /// A and B as the engine holds them) rounded to bf16 once; every other tensor and file as it is.
 fn write_merged(base: &Path, out: &Path, a: &Adapter) -> Result<()> {
@@ -364,17 +384,7 @@ fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Pat
         println!("FAIL {case}: its random model has no product an adapter targets");
         return Ok(false);
     }
-    let ck = io(glyd_gpu::safetensors::Checkpoint::open(&base))?;
-    let w_rms: Vec<f32> = mods
-        .iter()
-        .map(|(m, _, _)| read_f32(&ck, &format!("{m}.weight")).map(|w| (w.iter().map(|v| v * v).sum::<f32>() / w.len().max(1) as f32).sqrt()))
-        .collect::<Result<_>>()?;
-    let mut adapters = Vec::new();
-    for k in 0..ADAPTERS {
-        let d = dir.join(format!("adapter-{k}"));
-        write_adapter(&d, k, &mods, &w_rms)?;
-        adapters.push(lora::read_dir(&format!("a{k}"), &d.display().to_string(), &d).map_err(Error)?);
-    }
+    let adapters = random_adapters(&base, dir, ADAPTERS)?;
     let layout = crate::logits::level_layout(level)?;
     let o = DynOpts { ctx: 512, chunk: 128, graph: true, device: 0, layout };
     let m = crate::runtime::config::ModelConfig::load(&base)?;

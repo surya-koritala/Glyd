@@ -145,15 +145,20 @@ pub fn load_stage_hb(
 /// expert cache `caching` gives (src/tiering.rs: its places a layer on the GPU, every expert in the computer's memory at the level's block layout, the
 /// cache's layer a block's number among the model's blocks of experts), as the Qwen3.5 layout's loader holds its experts. A caching that asks for layers'
 /// matrices in the computer's memory is refused in words: the family's stay on the GPU. `saved`: the experts at the level saved once from the release
-/// (`experts::SavedExperts`, src/store.rs `save_experts`), read in place of packing them from it again.
+/// (`experts::SavedExperts`, src/store.rs `save_experts`), read in place of packing them from it again. `draft`: with the model's draft head, that many guesses a
+/// sequence (src/dynamic/follow.rs).
 pub fn stage_held(
     dir: &Path,
     m: &ModelConfig,
     o: &Opts,
     caching: Option<&crate::hbg_store::HbCaching>,
     saved: Option<&super::experts::SavedExperts>,
+    draft: Option<usize>,
 ) -> Result<Dyn> {
     let c = m.read_with(dir, crate::qwen4x::ConfigQx::of)?;
+    if draft.is_some() && caching.is_some() {
+        return err(format!("{}: its draft head's guesses are checked where every expert is on the GPU, and these are in an expert cache", c.family));
+    }
     if let Some(k) = caching.filter(|k| k.dense > 0) {
         return err(format!(
             "{}: its layers' matrices stay on the GPU beside its expert cache ({} layers of them in the computer's memory are asked)",
@@ -185,7 +190,34 @@ pub fn stage_held(
             })
             .collect()
     };
-    Dyn::new_placed(dir, m, d, None, st, o, &blocks, &super::Placing { across: true, ..Default::default() })
+    // (the head's experts are none of the saved copy's: packed at the level from the release's tensors as they are read)
+    let own = super::experts::Held { cache: None, saved: None, ..held };
+    let head = |ck: &Checkpoint, _: Layout| head_blocks(&kinds, c.layers, ck, level, &own);
+    let spec = draft.map(|k| head_spec(dir, m, o, k, &head)).transpose()?;
+    Dyn::new_placed(dir, m, d, spec, st, o, &blocks, &super::Placing { across: true, ..Default::default() })
+}
+
+/// The experts of the draft head's blocks of the model of `layers` layers described by `kinds`, read from `ck` and held at `level`: each block the expert cache's next layer after the model's.
+fn head_blocks(
+    kinds: &crate::runtime::describe::Described,
+    layers: usize,
+    ck: &Checkpoint,
+    level: Layout,
+    held: &super::experts::Held,
+) -> Result<Vec<Box<dyn MoeBlock>>> {
+    let model = super::experts::of_ffn_layers(kinds, (0, layers)).count();
+    super::experts::of_head(kinds, 0)
+        .map(|(b, m, roles)| {
+            super::experts::block(m, roles, kinds.desc.hidden, ck, level, (super::experts::Ix { layer: layers + b / 2, moe: model + b / 2 }, held))
+        })
+        .collect()
+}
+
+/// The draft head of the model in `dir` as its loader takes it, for the sequences of `o`: `k` tokens a round, its experts `blocks`' (`head_blocks`).
+fn head_spec<'a>(dir: &'a Path, m: &ModelConfig, o: &Opts, k: usize, blocks: &'a super::Experts<'a>) -> Result<super::DraftSpec<'a>> {
+    let desc = head_lowered_of(dir, m, o.ctx + o.chunk + 16)?
+        .ok_or_else(|| crate::ffi::Error(format!("{FAMILY}: {} has no MTP layer to draft with", dir.display())))?;
+    Ok(super::DraftSpec { dir, desc, k, experts: Some(blocks) })
 }
 
 /// The draft head of the model in `dir` (its MTP layers: `lower::draft_head` of the family's lowering) for sequences of up to `ctx` positions; None where its
@@ -261,23 +293,8 @@ pub fn load_stage(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, st: impl
     let blocks = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
         super::experts::of_ffn_layers(&kinds, st.layers).map(|(ix, m, roles)| super::experts::block(m, roles, hidden, ck, level, (ix, &held))).collect()
     };
-    let model_moe = super::experts::of_ffn_layers(&kinds, (0, c.layers)).count();
-    let head = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
-        super::experts::of_head(&kinds, 0)
-            .map(|(b, m, roles)| {
-                let ix = super::experts::Ix { layer: c.layers + b / 2, moe: model_moe + b / 2 };
-                super::experts::block(m, roles, hidden, ck, level, (ix, &held))
-            })
-            .collect()
-    };
-    let spec = match draft.filter(|_| st.last) {
-        None => None,
-        Some(k) => {
-            let h = head_lowered_of(dir, m, o.ctx + o.chunk + 16)?
-                .ok_or_else(|| crate::ffi::Error(format!("{FAMILY}: {} has no MTP layer to draft with", dir.display())))?;
-            Some(super::DraftSpec { dir, desc: h, k, experts: Some(&head) })
-        }
-    };
+    let head = |ck: &Checkpoint, _: Layout| head_blocks(&kinds, c.layers, ck, level, &held);
+    let spec = draft.filter(|_| st.last).map(|k| head_spec(dir, m, o, k, &head)).transpose()?;
     Dyn::new_placed(dir, m, d, spec, st, o, &blocks, &super::Placing { across: true, ..Default::default() })
 }
 

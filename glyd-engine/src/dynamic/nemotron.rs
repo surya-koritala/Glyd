@@ -49,8 +49,13 @@ pub fn load_whole_of(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, cache
 /// `load` with the model's draft head (its MTP layers, `kinds::MtpInput::Joined`: `lower::draft_head`, src/dynamic/head.rs) drafting `k` tokens a round (at most
 /// `VERIFY_ROWS` - 1), its matrices and experts held as the model's. An error where the directory holds none.
 pub fn load_drafting(dir: &Path, o: &Opts, level: Layout, k: usize) -> Result<Dyn> {
-    let layers = crate::nemotron::ConfigNemotronH::load(dir)?.layers;
-    loaded(dir, &ModelConfig::load(dir)?, o, level, None, Stage::whole(layers), Some(k))
+    load_drafting_of(dir, &ModelConfig::load(dir)?, o, level, k)
+}
+
+/// `load_drafting` of a config.json parsed once (`m`: `dir`'s).
+pub fn load_drafting_of(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, k: usize) -> Result<Dyn> {
+    let layers = m.read_with(dir, crate::nemotron::ConfigNemotronH::of)?.layers;
+    loaded(dir, m, o, level, None, Stage::whole(layers), Some(k))
 }
 
 /// The model's draft head as a model of its own (`head::alone`), its experts at `level` as the model's are: what times its passes for several users (`headcost`).

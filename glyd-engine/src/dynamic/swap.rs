@@ -254,8 +254,8 @@ impl Dyn {
     fn swap_layout(&self, counts: &[usize], mark: bool) -> Layout {
         let pg = self.paged.as_ref().expect("paged");
         let lx = self.lossless.as_ref();
-        let twelve = |r: usize| lx.and_then(|x| x.rings[r].as_ref());
-        let rings = &self.big.d.rings;
+        let twelve = |r: usize| lx.and_then(|x| x.rings.get(r)?.as_ref());
+        let rings: Vec<&super::Ring> = self.every_ring().collect();
         let up = |x: usize| x.div_ceil(ALIGN) * ALIGN;
         let mut at = 0;
         let mut take = |bytes: usize| {
@@ -444,15 +444,15 @@ impl Dyn {
     fn swap_items_of(&self, at: Hold, lay: &Layout, entries: &[Vec<usize>], slot: usize, out: bool, part: std::ops::Range<usize>) -> Vec<u64> {
         let pg = self.paged.as_ref().expect("paged");
         let mut items = Vec::with_capacity(3 * lay.nitems);
-        for (r, ring) in lay.rings.iter().enumerate() {
+        for ((r, ring), kind) in lay.rings.iter().enumerate().zip(self.every_ring()) {
             let Some((k, v, per)) = *ring else { continue };
-            if self.lossless.as_ref().is_some_and(|x| x.rings[r].is_some()) {
+            if self.lossless.as_ref().is_some_and(|x| x.rings.get(r).is_some_and(Option::is_some)) {
                 continue;
             }
             let g = pg.group[r];
             let tab = pg.pages.table(slot, g);
             let (ko, vo) = self.ring_off[r];
-            let values = self.big.d.rings[r].values.then_some((self.vc.ptr + vo, v));
+            let values = kind.values.then_some((self.vc.ptr + vo, v));
             for (base, host) in std::iter::once((self.kc.ptr + ko, k)).chain(values) {
                 // (an entry with no block, which a copy back's growth gave back, names block 0, that no step reads: its bytes go there, as many items as the layout counted)
                 for (j, &b) in entries[g].iter().enumerate().take(part.end).skip(part.start) {

@@ -246,7 +246,7 @@ impl Dyn {
             Op::CompAttn { ring, cache, ratio, picked, sink, rope: r, heads, hpg } => {
                 let (c, sn) = rope(r);
                 let (kc, ktab, kts) = self.lead_ring(ring);
-                let (cap, window) = (self.ring_cap[ring] as i32, p.d.rings[ring].window as i32);
+                let (cap, window) = (self.ring_cap[ring] as i32, self.ring_of(p, ring).window as i32);
                 let (cache, ctab, cts) = cache.map_or((0, 0, 0), |x| self.lead_ring(x));
                 let topk = v.dims.topk;
                 let scale = (512f32).powf(-0.5);
