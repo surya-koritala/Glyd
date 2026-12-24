@@ -59,6 +59,56 @@ fn file_id(f: &std::fs::File) -> Option<(u64, u64)> {
     }
 }
 
+/// An open file read only where its bytes are in memory (Linux's preadv2 with RWF_NOWAIT), as long as its file system takes such reads.
+struct Now {
+    #[cfg(target_os = "linux")]
+    file: std::fs::File,
+    #[cfg(target_os = "linux")]
+    refused: std::sync::atomic::AtomicBool,
+}
+
+impl Now {
+    #[cfg(target_os = "linux")]
+    fn open(path: &Path) -> Option<Now> {
+        let file = std::fs::File::open(path).ok()?;
+        // (a read that does not wait still has the system fetch what is missing, and without this advice its neighbours with it: a table's rows would fill the
+        // memory with rows no one asked for)
+        // SAFETY: an open descriptor; an advice changes no byte.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        Some(Now { file, refused: Default::default() })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open(_path: &Path) -> Option<Now> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read(&self, offset: usize, out: &mut [u8], wait: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.refused.load(Relaxed) {
+            return false;
+        }
+        let v = libc::iovec { iov_base: out.as_mut_ptr() as *mut c_void, iov_len: out.len() };
+        // (by its number: not every C library the engine is built against has the call)
+        // SAFETY: an open descriptor and one buffer of its length, written by the system for the call's time; the offset in the call's low word (64-bit systems).
+        let n = unsafe {
+            libc::syscall(libc::SYS_preadv2, self.file.as_raw_fd(), &v as *const libc::iovec, 1usize, offset, 0usize, if wait { 0 } else { libc::RWF_NOWAIT })
+        };
+        if n < 0 && !wait && !matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
+            // (EOPNOTSUPP from a file system without such reads, ENOSYS from a system without the call: not asked again)
+            self.refused.store(true, Relaxed);
+        }
+        // (fewer bytes than asked for: the rest is on a page that is not in memory)
+        n == out.len() as i64
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read(&self, _offset: usize, _out: &mut [u8], _wait: bool) -> bool {
+        false
+    }
+}
+
 /// The parts of a file of `len` bytes outside `parts` (offset, bytes), in order: none is empty.
 fn outside(len: u64, mut parts: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     parts.sort_unstable();
@@ -81,6 +131,8 @@ pub struct Mapping {
     held: Option<Vec<u8>>,
     // the file mapped (`file_id`)
     file: Option<(u64, u64)>,
+    // the file open, for the reads that do not wait (`read_now`)
+    now: Option<Now>,
     // the ranges `lock_range` locked in RAM (offset, bytes), unlocked and taken off the load's count when the mapping goes
     locked: Mutex<Vec<(usize, usize)>>,
 }
@@ -120,13 +172,45 @@ impl Mapping {
         #[cfg(not(any(unix, windows)))]
         return err(format!("{}: cannot be mapped on this system", path.display()));
         #[cfg(any(unix, windows))]
-        Ok(Mapping { ptr, len, pinned: None, held: None, file: file_id(&f), locked: Default::default() })
+        Ok(Mapping { ptr, len, pinned: None, held: None, file: file_id(&f), now: None, locked: Default::default() })
+    }
+
+    /// A file mapped to be read a few rows here and there (`read_now` beside the mapping's own reads): `open`, the file kept open.
+    pub fn open_rows(path: &Path) -> Result<Mapping> {
+        let mut m = Mapping::open(path)?;
+        m.now = Now::open(path);
+        Ok(m)
+    }
+
+    /// `out.len()` bytes from `offset` copied into `out` where they are in memory now, with no wait for a disk; false where they are not, `out` then of no meaning,
+    /// and wherever the system or the file's file system has no such read (all but Linux; a file `open_rows` did not open): the mapping reads them as ever.
+    ///
+    /// A page the program has not touched costs its first reader a page fault, and the question whether it is in memory costs as much again; this one call is less
+    /// than either, and many threads make it side by side.
+    pub fn read_now(&self, offset: usize, out: &mut [u8]) -> bool {
+        self.now.as_ref().is_some_and(|n| n.read(offset, out, false))
+    }
+
+    /// `read_now` with the wait for the disk; false where the mapping is to be read instead: where `read_now` reads nothing, and where the disk gives an error.
+    ///
+    /// A row that has just come from the disk costs less to copy by a read than through the mapping, where its page is not in the program's page tables yet.
+    pub fn read_waiting(&self, offset: usize, out: &mut [u8]) -> bool {
+        self.now.as_ref().is_some_and(|n| n.read(offset, out, true))
+    }
+
+    /// From here on `read_now` reads nothing, as on a system or a file system without such reads.
+    #[cfg(test)]
+    pub fn refuse_now(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(n) = &self.now {
+            n.refused.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// `len` bytes of pinned host memory (cuMemHostAlloc, the context current), to be filled by the caller.
     pub fn pinned(len: usize) -> Result<Mapping> {
         let p = crate::dev::Pinned::new(len)?;
-        Ok(Mapping { ptr: p.ptr, len, pinned: Some(p), held: None, file: None, locked: Default::default() })
+        Ok(Mapping { ptr: p.ptr, len, pinned: Some(p), held: None, file: None, now: None, locked: Default::default() })
     }
 
     /// The bytes of the tensor `t` of the file `f`: the file's mapping, one for all its tensors (`maps`), and where in it they are; or, where the file is not on
@@ -136,7 +220,7 @@ impl Mapping {
         if safetensors::away(&f.path).is_some() {
             let mut held = f.read(t).map_err(|e| Error(e.to_string()))?;
             let ptr = held.as_mut_ptr() as *mut c_void;
-            return Ok((Arc::new(Mapping { ptr, len: bytes, pinned: None, held: Some(held), file: None, locked: Default::default() }), 0, bytes));
+            return Ok((Arc::new(Mapping { ptr, len: bytes, pinned: None, held: Some(held), file: None, now: None, locked: Default::default() }), 0, bytes));
         }
         let map = match maps.get(&f.path) {
             Some(m) => m.clone(),
