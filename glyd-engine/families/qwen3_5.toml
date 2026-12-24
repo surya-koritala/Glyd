@@ -27,5 +27,5 @@ is = { partial = 0.25, turns = "first" }
 source = "transformers src/transformers/models/qwen3_5/configuration_qwen3_5.py:110 (the class's partial_rotary_factor where a config says none); modeling_qwen3_5.py:170,691-696 (the first share of a head turned, at exponents over that share)"
 
 [draft_layers]
-is = "unread"
-source = "transformers src/transformers/models/qwen3_5/modeling_qwen3_5.py:919 (the text model leaves the checkpoint's mtp.* unread)"
+is = "joined"
+source = "vllm vllm/model_executor/models/qwen3_5_mtp.py:99-133,148-166 (mtp.fc of the normed embedding and the normed state, a full-attention layer, mtp.norm); transformers' text model leaves mtp.* unread (modeling_qwen3_5.py:919)"

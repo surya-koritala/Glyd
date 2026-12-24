@@ -325,6 +325,18 @@ impl Feed {
 /// A layer's norms (`norms::Norms`), its mixer and its feed-forward, each where its tensors make one.
 type Parts = (Option<norms::Norms>, Option<Mix>, Option<Feed>);
 
+/// A draft head's roles, as `Described::mtp` has them: each block's, then its own.
+type HeadRoles = (Vec<Vec<(String, Source)>>, Vec<(String, Source)>);
+
+/// A draft head as its tensors make it (`Reading::head_parts`): the model's layer whose attention's options are its own (the first with an attention), its attention
+/// and its feed-forward, and its roles.
+struct DraftHead {
+    like: usize,
+    attention: attention::Attention,
+    feed: Feed,
+    roles: HeadRoles,
+}
+
 /// The reading of one config and its checkpoint's tensors: what the kinds claimed, the refusals said, and what was taken.
 struct Reading<'a> {
     c: &'a ModelConfig,
@@ -417,7 +429,7 @@ impl Reading<'_> {
             }
         }
         let ls: Vec<Layer> = by.into_iter().enumerate().map(|(l, rest)| Layer { at: format!("{}layers.{l}.", f.prefix), rest }).collect();
-        let drafts = self.drafts(&f.prefix, layers);
+        let (drafts, joined) = self.drafts(&f.prefix, layers);
         let nums = self.attention_numbers(d, f.heads)?;
         let kinds: Vec<MixKind> = ls.iter().map(MixKind::of).collect();
         let linear: Vec<bool> = kinds.iter().map(|k| *k == MixKind::Delta).collect();
@@ -450,6 +462,7 @@ impl Reading<'_> {
             }
             layout.push((n, a, fd));
         }
+        let draft = if joined { self.head_parts(&kinds, d, &nums) } else { None };
         // (the kinds' options: the config's keys, held to the structure where they restate it)
         let eps = self.eps(&ls);
         let act = self.activation();
@@ -469,6 +482,9 @@ impl Reading<'_> {
         self.experts_keys(&feeds);
         let moe_said = self.moe(&feeds);
         let any_moe = feeds.iter().flatten().any(|f| matches!(f, Feed::Moe { .. }));
+        if draft.as_ref().is_some_and(|h| !feeds.contains(&Some(&h.feed))) {
+            self.no.push("the draft head: a feed-forward that is no layer's of the model".into());
+        }
         let (Some(eps), Some(act), Some(opts), Some(factors), Ok(looped)) = (eps, act, opts, factors, looped) else { return None };
         if linear.contains(&true) && lin.is_none() {
             return None;
@@ -508,7 +524,27 @@ impl Reading<'_> {
             blocks.push(Block { norm_in: norm, body: Body::Ffn(body), norm_out, residual: factors.residual.clone() });
             roles.push(fr);
         }
-        if blocks.len() != 2 * layers || !self.no.is_empty() || !self.by_layer.is_empty() {
+        let (mut mtp, mut mtp_roles) = (Vec::new(), Vec::new());
+        if let Some(h) = &draft {
+            let said = std::mem::take(&mut self.by_layer);
+            let a = self.attn(h.like, &h.attention, &nums, &opts, &mut first, norm, factors.scores.unwrap_or((nums.hd as f32).powf(-0.5)));
+            let body = match &h.feed {
+                Feed::Dense(_, inter, gated, _) => self.mlp_of(h.like, *inter, *gated, act, &mlp_said),
+                Feed::Moe { experts, stacked, shared, .. } => self.moe_of(*experts, *stacked, shared.as_ref(), act, &moe_said),
+            };
+            self.head_said(said);
+            let block = |body| Block { norm_in: norm, body, norm_out: None, residual: factors.residual.clone() };
+            mtp.push(MtpHead {
+                blocks: vec![block(Body::Mixer(Mixer::Attention(a))), block(Body::Ffn(body))],
+                norm_embed: norm,
+                norm_hidden: norm,
+                final_norm: norm,
+                dspark: None,
+                input: MtpInput::Joined,
+            });
+            mtp_roles.push(h.roles.clone());
+        }
+        if blocks.len() != 2 * layers || joined && draft.is_none() || !self.no.is_empty() || !self.by_layer.is_empty() {
             return None;
         }
         let shapes: BTreeMap<String, Vec<usize>> = self.claimed.iter().map(|n| (n.clone(), self.t[n].1.clone())).collect();
@@ -541,7 +577,7 @@ impl Reading<'_> {
                 vocab_scale: None,
                 masked: None,
             },
-            mtp: Vec::new(),
+            mtp,
             vision: None,
             rope: model_rope,
         };
@@ -558,12 +594,55 @@ impl Reading<'_> {
             shapes,
             convention: CONVENTION,
             unread: self.unread_at.clone(),
-            mtp: Vec::new(),
+            mtp: mtp_roles,
             vision: None,
             tower: None,
             audio: None,
             looped,
         })
+    }
+
+    /// The draft head under `mtp.` (`kinds::MtpInput::Joined`) by its tensors: its front's (`mtp.fc` [hidden, 2 hidden], the norms of the two halves it joins and
+    /// the head's final norm) and one layer read as the model's own are, an attention with a norm before each part; None where they are not that (said).
+    fn head_parts(&mut self, kinds: &[MixKind], d: usize, nums: &attention::Numbers) -> Option<DraftHead> {
+        const AT: &str = "mtp.layers.0.";
+        let rest = self.t.iter().filter_map(|(n, v)| n.strip_prefix(AT).map(|r| (r, v))).collect();
+        let layer = Layer { at: AT.into(), rest };
+        let Some(like) = kinds.iter().position(|k| *k == MixKind::Attention) else {
+            self.no.push("the draft head: an attention's layer, where the model has none".into());
+            return None;
+        };
+        let own = super::names::roles(super::names::part::QWEN_MTP, "mtp", 0, |_| true);
+        for (role, n) in own.iter().flat_map(|(role, s)| s.names().into_iter().map(move |n| (role, n))) {
+            let want = if role == "eh_proj" { vec![d, 2 * d] } else { vec![d] };
+            match self.t.get(&n).map(|x| &x.1) {
+                Some(s) if *s == want => {
+                    self.claimed.insert(n);
+                }
+                s => self.no.push(format!("the draft head: {n} {s:?}, where the hidden width of {d} makes {want:?}")),
+            }
+        }
+        let said = std::mem::take(&mut self.by_layer);
+        let (n, a, feed) = (self.norms(like, &layer, d), self.attention(like, &layer, d, nums), self.feed(like, &layer, d));
+        self.head_said(said);
+        let (n, attention, feed) = (n?, a?, feed?);
+        if n.sandwich() {
+            self.no.push("the draft head: norms after its parts".into());
+            return None;
+        }
+        let tensor = |r: &str| Source::Tensor(layer.name(r));
+        let mut ar = vec![("norm_in".to_string(), tensor(&n.before_attn))];
+        ar.extend(attention.roles.iter().map(|(role, r)| (role.to_string(), tensor(r))));
+        let mut fr = vec![("norm_in".to_string(), tensor(&n.before_ffn))];
+        fr.extend(feed.roles(&layer));
+        self.claimed.extend(ar.iter().chain(&fr).flat_map(|(_, s)| s.names()));
+        Some(DraftHead { like, attention, feed, roles: (vec![ar, fr], own) })
+    }
+
+    /// What was said by layer since `said` was taken aside is the draft head's.
+    fn head_said(&mut self, said: BTreeMap<String, Vec<usize>>) {
+        let own = std::mem::replace(&mut self.by_layer, said);
+        self.no.extend(own.into_keys().map(|w| format!("the draft head: {w}")));
     }
 
     /// Layer `l`'s feed-forward by its tensors: experts where a router is there (`experts`), else an MLP (`mlp`); None where it has none the reading
@@ -757,6 +836,42 @@ mod tests {
         }
         cfg["mtp_num_hidden_layers"] = serde_json::json!(0);
         assert!(refused(recognise_as(&ModelConfig::from_value(&cfg).unwrap(), &t, &o)).iter().any(|l| l.starts_with("unrecognised: mtp.fc.weight")));
+    }
+
+    /// A draft head of one layer under `mtp.` is read where the family's options file says its form: a block of the model's kinds after `mtp.fc`; the same layers are left unread where the config
+    /// counts several, gives them an embedding of their own, or the checkpoint holds none; and a head whose tensors are not that form is refused by what is not.
+    #[test]
+    fn a_joined_draft_head_is_read_where_the_options_say() {
+        let (mut cfg, mut t) = small(true, false);
+        let of_layer: Vec<(String, (String, Vec<usize>))> =
+            t.iter().filter_map(|(n, v)| n.strip_prefix("model.layers.1.").map(|r| (format!("mtp.layers.0.{r}"), v.clone()))).collect();
+        t.extend(of_layer);
+        for (n, s) in [("fc", vec![64, 128]), ("pre_fc_norm_embedding", vec![64]), ("pre_fc_norm_hidden", vec![64]), ("norm", vec![64])] {
+            t.insert(format!("mtp.{n}.weight"), ("BF16".into(), s));
+        }
+        cfg["mtp_num_hidden_layers"] = serde_json::json!(1);
+        let o = options::Options { draft_layers: Some(options::Said { is: options::Draft::Joined, source: String::new() }), ..Default::default() };
+        let read = |cfg: &Value, t: &Tensors| recognise_as(&ModelConfig::from_value(cfg).unwrap(), t, &o);
+        let FromFiles::Recognised(r) = read(&cfg, &t) else { panic!("{:?}", read(&cfg, &t)) };
+        let d = &r.described;
+        assert_eq!((d.mtp_layers, d.names()), (1, t.keys().cloned().collect::<BTreeSet<_>>()));
+        assert!(d.joined_head() && d.unread.is_empty() && d.desc.mtp[0].blocks[..] == d.desc.blocks[2..4], "{:?}", d.unread);
+        // (left unread, and counted: several layers, an embedding of its own, a checkpoint without the head)
+        for (key, v) in [("mtp_num_hidden_layers", serde_json::json!(2)), ("mtp_use_dedicated_embeddings", serde_json::json!(true))] {
+            let mut cfg = cfg.clone();
+            cfg[key] = v;
+            let FromFiles::Recognised(r) = read(&cfg, &t) else { panic!("{key}") };
+            assert!(r.described.desc.mtp.is_empty() && r.described.mtp_layers > 0 && r.described.unread.contains(&"mtp.".to_string()), "{key}");
+        }
+        let none: Tensors = t.iter().filter(|(n, _)| !n.starts_with("mtp.")).map(|(n, v)| (n.clone(), v.clone())).collect();
+        let FromFiles::Recognised(r) = read(&cfg, &none) else { panic!("{:?}", read(&cfg, &none)) };
+        assert!(r.described.desc.mtp.is_empty() && r.described.mtp_layers == 1);
+        // (another form)
+        t.insert("mtp.fc.weight".into(), ("BF16".into(), vec![64, 64]));
+        assert!(refused(read(&cfg, &t)).iter().any(|l| l.starts_with("the draft head: mtp.fc.weight")));
+        t.insert("mtp.fc.weight".into(), ("BF16".into(), vec![64, 128]));
+        t.remove("mtp.layers.0.mlp.up_proj.weight");
+        assert!(refused(read(&cfg, &t)).iter().any(|l| l.starts_with("the draft head: mlp: down_proj without up_proj")), "{:?}", refused(read(&cfg, &t)));
     }
 
     /// A mixture of experts with a shared expert and its gate: the router's options the config's, every expert's matrices read.
@@ -1014,7 +1129,8 @@ mod tests {
             ("the looped depth", w.looped != g.looped),
             (
                 "the weight map",
-                (&w.embed, &w.final_norm, &w.head, &w.blocks, &w.extra, &w.scales) != (&g.embed, &g.final_norm, &g.head, &g.blocks, &g.extra, &g.scales),
+                (&w.embed, &w.final_norm, &w.head, &w.blocks, &w.extra, &w.scales, &w.mtp)
+                    != (&g.embed, &g.final_norm, &g.head, &g.blocks, &g.extra, &g.scales, &g.mtp),
             ),
             ("the shapes", w.shapes != g.shapes),
         ];

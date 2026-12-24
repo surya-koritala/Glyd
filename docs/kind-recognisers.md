@@ -101,7 +101,7 @@ choices of their own, gives each a source with its lines, and names types no oth
 | `linear_rounding` | `"stored"`, `"f32"` | where a linear attention rounds to the stored type inside (`kinds::LinearRounding`) |
 | `router_renorm` | `true`, `false` | whether the chosen experts' weights are divided by their sum, where `norm_topk_prob` is unsaid |
 | `rotary` | `{ partial = a share, turns = "first" \| "proportional" }` | the share of a head the rotary turns where `partial_rotary_factor` is unsaid; where a rotary of the default type turns a share below one, which channels turn (the first share of the head at exponents over it, or the whole head paired and the first share of its pairs turned at exponents over the whole head) |
-| `draft_layers` | `"unread"` | the draft layers the config counts, under `mtp.` or after the layers, left unread as the family's text model leaves them |
+| `draft_layers` | `"unread"`, `"joined"` | the draft layers the config counts, under `mtp.` or after the layers: left unread as the family's text model leaves them, or a draft head of one layer under `mtp.` read and any other left unread |
 | `tied_head` | `"embedding"`, `"own"` | the head where the config ties it and the checkpoint holds `lm_head` too: the embedding (`lm_head` a copy, left unread), or its own matrix |
 | `unread` | prefixes | a wrapper's parts the text model does not run (a vision tower, its merger), left unread |
 
@@ -140,4 +140,5 @@ from its reference code) still has to say:
 | Granite MoE (GraniteMoeShared) | experts | a router over the chosen logits, under its own names, with no `norm_topk_prob` |
 
 Draft layers (`mtp_num_hidden_layers`, `num_nextn_predict_layers`, or a family's own `num_mtp_layers`, above 0) are left unread where the family's options file says so
-(`draft_layers`), and refused elsewhere: the reading runs none.
+(`draft_layers = "unread"`), and refused elsewhere. With `"joined"` a draft head of one layer that the checkpoint holds under `mtp.` is read as well: its front's product and
+norms, and a layer read as the model's own are.
