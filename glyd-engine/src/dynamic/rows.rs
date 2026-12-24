@@ -4512,6 +4512,9 @@ impl ModelStep for Dyn {
         let s = slot as usize;
         let n = self.seq_n(s);
         if upto > 0 && upto == n {
+            if let Some(pg) = &mut self.paged {
+                pg.pages.goes_on(s);
+            }
             return Ok(n);
         }
         let marked = self.snap_n.get(s).copied().filter(|&m| m > 0 && m <= upto);
@@ -4532,6 +4535,7 @@ impl ModelStep for Dyn {
         }
         if let Some(pg) = &mut self.paged {
             pg.pages.shrink(s, kept, chunk);
+            pg.pages.goes_on(s);
         }
         if !self.cuts() {
             let states = self.part_of(s, 0, 0, 0)?.states;

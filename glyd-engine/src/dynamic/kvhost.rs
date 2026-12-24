@@ -1,5 +1,6 @@
 //! The description executor's blocks in the host tier of KV pages (#569; src/kv_host.rs, docs/serve-api.md "The host tier of KV pages"). A named block that the
-//! pools take for another use or drop for room is told as leaving (`Pages::take_leaving`) and copied to the host before the step that writes it:
+//! pools take for another use or drop for room is told as leaving (`Pages::take_leaving`), where its conversation was asked for more than once (`Pages::on`), and
+//! copied to the host before the step that writes it:
 //! in every layer group that holds its name, each ring's bytes of it as the pools hold them, the copy a swap makes of a sequence (src/dynamic/swap.rs): a ring in
 //! bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its keys), a ring in 12-bit pages as `Lib::kv_save` images its page
 //! (the page, the escape chunks its directory names, its raw slab where it is raw), with the places of chunks and of a slab it does not hold left out. A model
@@ -1880,6 +1881,9 @@ mod tests {
             }
         }
         p.release(0);
+        // (a second request has begun with it: its blocks go to the host from here on)
+        assert_eq!(p.adopt(1, &keys, slack), 160);
+        p.release(1);
         // two other sequences take every block: the conversation's named blocks leave, each with its blocks in both groups where the group still held them
         let mut left = 0;
         for (slot, seed) in [(1, 2), (2, 3)] {
@@ -1986,6 +1990,9 @@ mod tests {
         write(&mut gpu, &p, 0, 0, &conv);
         (0..20).for_each(|b| p.name(0, b, keys[b]));
         p.release(0);
+        // (a second request has begun with it: its blocks go to the host from here on)
+        assert_eq!(p.adopt(1, &keys, slack), 320);
+        p.release(1);
         // copied ahead: of the 5 blocks a growth takes first, 3 are free, so the 2 oldest named ones (the chain's end), each in both groups; told once
         let ahead = p.clean_next(&[], 8, 5, &[0, 1]);
         assert_eq!(ahead.iter().map(|l| (l.key, l.blocks.len())).collect::<Vec<_>>(), vec![(keys[19], 2), (keys[18], 2)]);

@@ -2219,8 +2219,9 @@ either, and whoever reaches it reads the tokens of every prompt the cache holds:
 
 A conversation that goes idle leaves its KV blocks in the GPU's cache until another request needs the room. With the host tier, a block that leaves the GPU so
 is kept in the computer's memory by its name (the same name as in the events above), in the form the GPU held it (bf16 pages as their bytes, lossless 12-bit
-pages as they are), and a request that begins with it has it copied back where the copy is priced under running its tokens again. The blocks come back bit
-for bit: the conversation goes on with the tokens it would have had if they had never left (`a_conversation_whose_pages_left_the_gpu_comes_back_from_the_host`).
+pages as they are), once its conversation has been asked for a second time, and a request that begins with it has it copied back where the copy is priced
+under running its tokens again. The blocks come back bit for bit: the conversation goes on with the tokens it would have had if they had never left
+(`a_conversation_whose_pages_left_the_gpu_comes_back_from_the_host`).
 The usage counts the tokens of blocks copied back among those found in the cache (`prompt_tokens_details.cached_tokens`, `cache_read_input_tokens`), as it
 counts those found on the GPU, and tells them by the same rule (a request with a `cache_salt`, or a server told its callers are one user with
 `GLYD_ENGINE_CACHED_USAGE=1`: Endpoints, above; a request with neither is told no count, whatever it found).
@@ -2232,6 +2233,12 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   costs the request nothing: the store is not touched and the prompt runs as with the tier off. (A rule that priced the first copy of a start at the link's
   nominal 25 GB/s copied a 1,000-token prefix back in 0.40 s on an RTX 4080 SUPER where running it again took 0.29 s:
   benchmarks/gpu/rtx4080s-kv-host-tier-2026-12-02.)
+- Only a conversation that comes back is copied. Its first request's blocks, where they leave the GPU before its second, go without a copy, and their names
+  are kept (16 bytes each): the second request runs those tokens again, once, and is known by them. From then on every block of the conversation goes to
+  the host as it leaves, and so does a start that several conversations share (a system prompt). A conversation asked for once and never again, most of
+  what a busy server's cache lets go, costs the requests that run no copy
+  (`a_block_goes_to_the_host_once_its_conversation_is_gone_on_with`). A sleep and a conversation saved to a file (below) copy what they are asked to,
+  however often it was asked for.
 - `--kv-host-memory GIB` (`GLYD_KV_HOST_MEMORY`, `kv_host_memory` in the config file; `glyd service` passes it to each model) bounds it: 8 GiB where it is not
   set, and never more than the computer has free after the experts' memory less 6 GiB for the system; 0 turns it off. The store never holds more than that.
 - Eviction is by bytes: a block goes only where no block after it is held, so a system prompt several conversations share stays while any of them is held, and

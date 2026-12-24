@@ -13348,9 +13348,10 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
 }
 
 /// `keepcheck CASE --kv-host [--level L] [--kv12]` (#569: the host tier of KV pages on the description executor), run with a small KV budget (GLYD_ENGINE_PAGES)
-/// so that other conversations need the blocks a finished one holds. Through the scheduler with the tier on (`Sched::host_tier`): a conversation's first turn; then
-/// two others, in another scope, long enough that the first's kept slot is emptied for room and its named blocks are taken for theirs, each copied to the host
-/// first; then the first's second turn (its prompt, its reply and more), whose start is found on the host and copied back. Held:
+/// so that other conversations need the blocks a finished one holds. Through the scheduler with the tier on (`Sched::host_tier`): a conversation's first turn, asked
+/// twice (a block goes to the host once its conversation was asked for again: `Pages::on`); then two others, in another scope, long enough that the first's kept
+/// slot is emptied for room and its named blocks are taken for theirs, each copied to the host first; then the first's second turn (its prompt, its reply and
+/// more), whose start is found on the host and copied back. Held:
 ///   - the tier is on for the case, the first's blocks went to the host and came back for the second turn (/stats `kv_host`: stored, returned), and the second turn
 ///     found the start a sequence that never lost a block finds by name: its whole blocks (the largest blocks a group has: DeepSeek-V4's compressed entries'), or,
 ///     where the model has recurrent states, its prompt's end (a boundary whose states were kept, which went to the host with the block that ends there);
@@ -13569,10 +13570,18 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             return err(format!("keepcheck {case} --kv-host: the host tier is off: {}", why.unwrap_or("not asked for")));
         }
         let (r1, _) = ask(&mut sched, &p, reply_n, 7)?;
+        // (asked again, for the tier takes the blocks of a conversation asked for a second time; the others are asked for once, and none of theirs is to be stored)
+        ask(&mut sched, &p, reply_n, 7)?;
         for j in 0..2 {
             ask(&mut sched, &toks(other, 20 + j), 8, 8)?;
         }
         let stored = kv_host(&sched)["stored"].as_u64().unwrap_or(0);
+        // (and those of the case put together by hand above, which came back from the host and are in the pools by name still)
+        let most = (p.len() + r1.len()) / 16 + if cuts { 0 } else { p.len() / 16 };
+        if stored > most as u64 {
+            fails += 1;
+            println!("FAIL {stored} blocks stored on the host, more than the {most} of the conversations asked for twice");
+        }
         // (prompts priced at 1,000 tokens a second, as the scheduler's own test prices them: the copy back pays, whatever this GPU's rates)
         (sched.stats.pass_tokens, sched.stats.pass_ns) = (1000, 1_000_000_000);
         let p2: Vec<u32> = [&p[..], &r1[..], &toks(12, 9)[..]].concat();

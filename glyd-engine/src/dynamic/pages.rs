@@ -33,11 +33,13 @@
 //! With the host tier of KV pages on (#569, src/kv_host.rs; `hosted`), a named block that is taken for another use, or dropped for room, is said to be leaving
 //! (`take_leaving`): its name and its blocks in every group that holds the name then, whose bytes are still the name's until the step that writes the taken one,
 //! for the executor to copy to the host before that step (src/dynamic/kvhost.rs). A block copied so while its group keeps it (`sent`) is not copied again when it
-//! goes. A start is then found by name on the GPU or on the host (`fit_by`): a sequence takes what the pools hold by name (`hold_named`) and is given blocks of its
-//! own for what the host holds (`take_blank`), which the executor copies back into; they have their names once the copies have landed (`landed`).
+//! goes, and only one asked for more than once is copied at all (`Asked`): the names of the blocks that left are kept, so that a conversation whose blocks went
+//! without a copy is known when it comes back. A start is then found by name on the GPU or on the host (`fit_by`): a sequence takes what the pools hold by name
+//! (`hold_named`) and is given blocks of its own for what the host holds (`take_blank`), which the executor copies back into; they have their names once the
+//! copies have landed (`landed`).
 
 use crate::ffi::Result;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Tokens a block.
 pub const BLOCK: usize = 16;
@@ -204,6 +206,42 @@ struct Pool {
     leaving: Vec<(u32, u128, usize)>,
     at: usize,
     sent: Vec<bool>,
+    /// How often each block was asked for, and the names that left the pool: which blocks are copied to the host as they go (`goes`).
+    asked: Vec<Asked>,
+    left: Left,
+}
+
+/// How often a named block was asked for: by the request that ran its tokens alone; by a second one that began with them; or by a conversation that had been gone on
+/// with already as it ran them (`Pages::on`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Asked {
+    #[default]
+    Once,
+    Again,
+    GoneOn,
+}
+
+/// The names of blocks that left a pool, the last LEFT to twice that many (about 9 MB a pool at the most): a request that runs the tokens of one again is the second
+/// to begin with them.
+#[derive(Default)]
+struct Left {
+    now: HashSet<u128>,
+    before: HashSet<u128>,
+}
+
+/// The names `Left` holds at the least: chosen, not measured. 2 million tokens of conversations, more than 8 GiB of the computer's memory hold the keys and values of.
+const LEFT: usize = 1 << 17;
+
+impl Left {
+    fn add(&mut self, key: u128) {
+        if self.now.len() == LEFT {
+            self.before = std::mem::take(&mut self.now);
+        }
+        self.now.insert(key);
+    }
+    fn has(&self, key: u128) -> bool {
+        self.now.contains(&key) || self.before.contains(&key)
+    }
 }
 
 /// Whether the pools give out their highest free block first (a development build's GLYD_ENGINE_PAGES_DOWN=1), where they give the lowest: a sequence's
@@ -238,13 +276,32 @@ impl Pool {
             leaving: Vec::new(),
             at: 0,
             sent: vec![false; n as usize],
+            asked: vec![Asked::Once; n as usize],
+            left: Left::default(),
         }
     }
-    /// Named block `b`, which no one holds, about to lose its name for another use: told as leaving where the host tier is on and its bytes were not copied already.
+    /// Whether block `b` is copied to the host as it goes: the tier is on, its bytes were not copied already, and it was asked for more than once. A conversation that is
+    /// never gone on with is most of what leaves a busy server's pools, and copying it out took time from the replies that ran and saved none.
+    fn goes(&self, b: u32) -> bool {
+        self.hosted && self.name[b as usize] != 0 && self.asked[b as usize] != Asked::Once && !self.sent[b as usize]
+    }
+    /// A request begins with block `b`: whether it goes on with a conversation (the block was asked for once until now, or its conversation was gone on with before), and
+    /// not with a start that many share.
+    fn again(&mut self, b: u32) -> bool {
+        let a = &mut self.asked[b as usize];
+        let on = *a != Asked::Again;
+        if *a == Asked::Once {
+            *a = Asked::Again;
+        }
+        on
+    }
+    /// Named block `b`, which no one holds, about to lose its name for another use: told as leaving where it is copied to the host (`goes`), its name kept (`left`).
     fn leave(&mut self, b: u32) {
-        let key = self.name[b as usize];
-        if self.hosted && key != 0 && !self.sent[b as usize] {
-            self.leaving.push((b, key, self.at));
+        if self.goes(b) {
+            self.leaving.push((b, self.name[b as usize], self.at));
+        }
+        if self.hosted && self.name[b as usize] != 0 {
+            self.left.add(self.name[b as usize]);
         }
     }
     /// Blocks that can be had now: the free, and the named ones no sequence holds.
@@ -290,18 +347,19 @@ impl Pool {
             self.idle.insert(self.age[b as usize], b);
         }
     }
-    /// One holder more of block `b`, which is held or waits by its name: found by it, for a request that goes on from there, as others may.
-    fn hold(&mut self, b: u32) {
+    /// One holder more of block `b`, which is held or waits by its name: found by it, for a request that goes on from there, as others may (`again`'s answer).
+    fn hold(&mut self, b: u32) -> bool {
         if self.refs[b as usize] == 0 {
             self.idle.remove(&self.age[b as usize]);
         }
         self.refs[b as usize] += 1;
         self.kept[b as usize] = true;
+        self.again(b)
     }
     /// Block `b` has no name any more (it is about to be written, or used for something else).
     fn unname(&mut self, b: u32) {
         let n = std::mem::take(&mut self.name[b as usize]);
-        (self.sent[b as usize], self.kept[b as usize]) = (false, false);
+        (self.sent[b as usize], self.kept[b as usize], self.asked[b as usize]) = (false, false, Asked::Once);
         if n != 0 {
             self.index.remove(&n);
             self.gone.push(n);
@@ -342,6 +400,9 @@ pub struct Pages {
     /// [slot]: the places a later request is likely to go on from in the sequence, whose windows are kept as it passes them, each as the first and the last such place, in
     /// tokens (0, 0: none): its prompt's end (`prompt_ends`), and the end of a start it runs again for a window that was lost (`runs_again`).
     ends: Vec<[(usize, usize); 2]>,
+    /// [slot]: whether the sequence goes on with a conversation, by the last block of its start (`Pool::again`), a block of it that had left the pools, or the slot
+    /// that was kept for it (`goes_on`): the blocks it adds are of a conversation that comes back, and go to the host as they leave.
+    on: Vec<bool>,
     /// The most tokens a sequence holds, in blocks of BLOCK.
     most: usize,
 }
@@ -364,7 +425,7 @@ impl Pages {
         let tabs = (0..slots).map(|_| pools.iter().map(|p| vec![0u32; ctx.div_ceil(p.covers)]).collect()).collect();
         let dirty = (0..slots).map(|_| vec![None; pools.len()]).collect();
         let floor = vec![vec![0; pools.len()]; slots];
-        Pages { pools, tabs, dirty, floor, ends: vec![Default::default(); slots], most: ctx.div_ceil(BLOCK) }
+        Pages { pools, tabs, dirty, floor, ends: vec![Default::default(); slots], on: vec![false; slots], most: ctx.div_ceil(BLOCK) }
     }
 
     /// Tokens a block of group `g` covers.
@@ -536,7 +597,7 @@ impl Pages {
     /// later copies' larger) until it is taken again, whoever else holds it now. A block with a fence is taken after the free ones that have none (`take_fence` then says
     /// the largest fence taken, which the step that writes them waits for); of a sequence's, its first entries first.
     pub fn release_fenced(&mut self, slot: usize, fence: impl Fn(usize, usize) -> u64) {
-        self.ends[slot] = Default::default();
+        (self.ends[slot], self.on[slot]) = (Default::default(), false);
         for g in 0..self.pools.len() {
             self.floor[slot][g] = 0;
             for b in (0..self.tabs[slot][g].len()).rev() {
@@ -674,6 +735,16 @@ impl Pages {
         upto
     }
 
+    /// A request goes on in the slot kept for its conversation, with the blocks the sequence holds.
+    pub fn goes_on(&mut self, slot: usize) {
+        self.on[slot] = true;
+        for (p, tab) in self.pools.iter_mut().zip(&self.tabs[slot]) {
+            for &b in tab.iter().filter(|&&b| b != 0) {
+                p.again(b);
+            }
+        }
+    }
+
     /// Whether sequence `slot` holds every block a step at `upto` reads of its first `upto` tokens (a sliding group's from its window on; `slack` as `shrink`'s).
     pub fn holds(&self, slot: usize, upto: usize, slack: usize) -> bool {
         self.reads_held(slot, upto, slack)
@@ -702,6 +773,7 @@ impl Pages {
             for b in lo..nb {
                 let blk = self.tabs[from][g][b];
                 self.pools[g].refs[blk as usize] += 1;
+                self.on[to] = self.pools[g].again(blk);
                 self.tabs[to][g][b] = blk;
                 self.mark(to, g, b);
             }
@@ -721,9 +793,25 @@ impl Pages {
             let blk = self.tabs[slot][g][e] as usize;
             let p = &mut self.pools[g];
             debug_assert!(blk == 0 || p.name[blk] == 0 || p.name[blk] == key, "block {blk} named twice");
-            if blk != 0 && p.name[blk] == 0 && !p.index.contains_key(&key) {
-                p.name[blk] = key;
-                p.index.insert(key, blk as u32);
+            if blk != 0 && p.name[blk] == 0 {
+                match p.index.get(&key) {
+                    // (two requests that begin alike, side by side)
+                    Some(&b) => {
+                        p.again(b);
+                    }
+                    None => {
+                        p.name[blk] = key;
+                        p.index.insert(key, blk as u32);
+                        // (a block that left before: its tokens were run again for this sequence, which goes on with the conversation they are of)
+                        let left = p.left.has(key);
+                        p.asked[blk] = match self.on[slot] {
+                            _ if left => Asked::Again,
+                            true => Asked::GoneOn,
+                            false => Asked::Once,
+                        };
+                        self.on[slot] |= left;
+                    }
+                }
             }
         }
         // (a name no group holds a block by, the sequence holding none of the block's: told gone at once, as one taken, so that what was told of it is undone)
@@ -755,6 +843,7 @@ impl Pages {
             // (a tier turned on is a new one, and one turned off is gone: nothing told is still to copy, and no block's bytes are the host's)
             p.leaving.clear();
             p.sent.fill(false);
+            p.left = Left::default();
         }
     }
 
@@ -804,7 +893,7 @@ impl Pages {
 
     /// #569: the named blocks the pools would give out next, told as `take_leaving` tells those taken, before they are: in each group, of the `need` blocks
     /// a growth takes first (the free ones, then `next_out`'s: the named ones no one holds, then the ends of the sequences `slots`, which give theirs up
-    /// next), the named ones whose bytes the host does not have; `most` names at most, the groups in the order `first` gives them (the caller's: the
+    /// next), the ones to copy (`Pool::goes`); `most` names at most, the groups in the order `first` gives them (the caller's: the
     /// group whose blocks are the most bytes first, a first pass that finds one of those not copied waiting the longest for it), each group's first to go
     /// first, each with its block in every group that holds the name and has not sent it. Each block told is marked as sent: it stays named and found,
     /// and when it is taken it is not told again (a named block is never written again, whoever holds it). The executor copies them to the host beside
@@ -816,8 +905,7 @@ impl Pages {
         for &g in first.iter().filter(|&&g| g < groups) {
             let p = &self.pools[g];
             let n = if p.hosted { need.saturating_sub(p.free.len() + p.cooling.len()) } else { 0 };
-            let next: Vec<(u32, u128)> =
-                self.next_out(g, slots).take(n).filter(|&b| !p.sent[b as usize] && p.name[b as usize] != 0).map(|b| (b, p.name[b as usize])).collect();
+            let next: Vec<(u32, u128)> = self.next_out(g, slots).take(n).filter(|&b| p.goes(b)).map(|b| (b, p.name[b as usize])).collect();
             for (b, key) in next {
                 if out.len() == most {
                     break;
@@ -869,7 +957,7 @@ impl Pages {
             }
             let n = takes.get(g).copied().unwrap_or(0).saturating_sub(p.free.len() + p.cooling.len());
             short[g] = n.saturating_sub(self.next_out(g, slots).count());
-            for b in self.next_out(g, slots).take(n).filter(|&b| !p.sent[b as usize] && p.name[b as usize] != 0) {
+            for b in self.next_out(g, slots).take(n).filter(|&b| p.goes(b)) {
                 let key = p.name[b as usize];
                 if out.iter().any(|x| x.0 == key) {
                     continue;
@@ -924,7 +1012,7 @@ impl Pages {
             self.floor[to][g] = lo;
             for b in lo..n / r {
                 let blk = self.pools[g].index[&keys[(b + 1) * r - 1]];
-                self.pools[g].hold(blk);
+                self.on[to] = self.pools[g].hold(blk);
                 self.tabs[to][g][b] = blk;
                 self.mark(to, g, b);
             }
@@ -1007,7 +1095,7 @@ impl Pages {
         }
         for l in self.wanted(n, slack) {
             if let Some(&blk) = self.pools[l.group].index.get(&keys[l.key]) {
-                self.pools[l.group].hold(blk);
+                self.on[to] = self.pools[l.group].hold(blk);
                 self.tabs[to][l.group][l.entry] = blk;
                 self.mark(to, l.group, l.entry);
             }
@@ -1028,6 +1116,8 @@ impl Pages {
         if !self.can_take(lacks) || lacks.iter().any(|l| self.tabs[to][l.group][l.entry] != 0 || l.key >= keys.len() || keys[l.key] == 0) {
             return None;
         }
+        // (the host holds the blocks of conversations that were gone on with)
+        self.on[to] |= !lacks.is_empty();
         let mut out = Vec::with_capacity(lacks.len());
         for l in lacks {
             let p = &mut self.pools[l.group];
@@ -1051,8 +1141,7 @@ impl Pages {
             p.name[blk as usize] = keys[i];
             p.index.insert(keys[i], blk);
             // (found by name as `hold`'s are, on the host)
-            p.kept[blk as usize] = true;
-            p.sent[blk as usize] = true;
+            (p.kept[blk as usize], p.asked[blk as usize], p.sent[blk as usize]) = (true, Asked::Again, true);
         }
     }
 
@@ -1117,6 +1206,85 @@ mod tests {
         assert_eq!(grown(true), (vec![8, 6, 4], vec![7, 5, 3]));
     }
 
+    /// A second request, in the empty `slot`, that begins with the blocks `keys` and ends: they are copied to the host from then on as they go.
+    fn asked_again(p: &mut Pages, slot: usize, keys: &[u128]) {
+        assert_eq!(p.adopt(slot, keys, 0), keys.len() * BLOCK);
+        p.release(slot);
+    }
+
+    /// A conversation that nobody goes on with leaves nothing on the host: its blocks are told neither as they are taken nor ahead, and no price is counted for them. Its
+    /// second request, which finds nothing, runs its tokens again; from then on its blocks go to the host as they leave, what that request and the later ones add among
+    /// them. Of a start that many conversations share its own blocks go, and not those of the conversations.
+    #[test]
+    fn a_block_goes_to_the_host_once_its_conversation_is_gone_on_with() {
+        let mut p = Pages::new(&[8, 8], &[None, None], 3, 1024);
+        p.host_keep(true);
+        // (sequence `slot` from the start it finds to `keys`, ended; or left in its slot)
+        let run = |p: &mut Pages, slot: usize, keys: &[u128]| {
+            let from = p.adopt(slot, keys, 0) / BLOCK;
+            assert!(p.grow(slot, keys.len() * BLOCK));
+            (from..keys.len()).for_each(|b| p.name(slot, b, keys[b]));
+            from
+        };
+        let ended = |p: &mut Pages, slot: usize, keys: &[u128]| {
+            let from = run(p, slot, keys);
+            p.release(slot);
+            from
+        };
+        let told = |p: &mut Pages| -> Vec<u128> {
+            let mut l: Vec<u128> = p.take_leaving().iter().map(|l| l.key).collect();
+            l.sort_unstable();
+            l
+        };
+        let others = |n: u128| -> Vec<u128> { (n..n + 7).collect() };
+        // the conversation's first request, and others that take its blocks
+        ended(&mut p, 0, &[100, 101, 102]);
+        assert!(p.clean_next(&[], 8, 7, &[0, 1]).is_empty() && p.displaced(&[7, 7], &[]).0.is_empty());
+        ended(&mut p, 1, &others(200));
+        assert_eq!((told(&mut p), p.fit(&[100, 101, 102], 0)), (vec![], 0));
+        // its second request: nothing is found, its tokens run again with a block more, and all four go
+        assert_eq!(ended(&mut p, 0, &[100, 101, 102, 103]), 0);
+        assert_eq!(told(&mut p), Vec::<u128>::new(), "the others were asked for once");
+        ended(&mut p, 1, &others(300));
+        assert_eq!(told(&mut p), vec![100, 101, 102, 103]);
+        // a conversation gone on with on the GPU, by its names and then in the slot kept for it: what it adds goes with it
+        ended(&mut p, 0, &[400, 401]);
+        assert_eq!(run(&mut p, 0, &[400, 401, 402]), 2);
+        p.goes_on(0);
+        assert!(p.grow(0, 4 * BLOCK));
+        p.name(0, 3, 403);
+        p.release(0);
+        told(&mut p);
+        ended(&mut p, 1, &others(500));
+        assert_eq!(told(&mut p), vec![400, 401, 402, 403]);
+        // three conversations that begin with one start: it goes, and what the second added (which might have been the first's next turn), not the others'
+        for own in [601, 602, 603] {
+            ended(&mut p, 0, &[600, own]);
+        }
+        told(&mut p);
+        ended(&mut p, 1, &others(700));
+        assert_eq!(told(&mut p), vec![600, 602]);
+        // two requests that run the same tokens side by side, neither finding the other's
+        assert!(p.grow(0, 32) && p.grow(1, 32));
+        told(&mut p);
+        (0..2).for_each(|s| p.name(s, 0, 800));
+        p.name(0, 1, 801);
+        p.release(0);
+        p.release(1);
+        ended(&mut p, 2, &others(900));
+        assert_eq!(told(&mut p), vec![800]);
+    }
+
+    /// The names of what left: the last LEFT at the least, and no more than twice as many.
+    #[test]
+    fn the_names_that_left_are_bounded() {
+        let mut l = Left::default();
+        let n = 5 * LEFT as u128 / 2;
+        (1..=n).for_each(|k| l.add(k));
+        assert!((n - LEFT as u128 + 1..=n).all(|k| l.has(k)) && !l.has(1));
+        assert!(l.now.len() + l.before.len() <= 2 * LEFT);
+    }
+
     /// #569: with the host tier on, a named block taken for another use or dropped for room is told as leaving once, with its block in every group that holds the
     /// name then (each group once); a group's block told so is not told again when it goes, and nothing is told while the tier is off. A name no group holds a
     /// block by (the sequence holds none of the block's) is told gone at once.
@@ -1126,6 +1294,7 @@ mod tests {
         assert!(p.grow(0, 64));
         (0..4).for_each(|b| p.name(0, b, 100 + b as u128));
         p.release(0);
+        asked_again(&mut p, 1, &[100, 101, 102, 103]);
         // (off: the oldest named block, the chain's end, taken silently)
         assert!(p.grow(1, 16) && p.take_leaving().is_empty());
         p.host_keep(true);
@@ -1163,6 +1332,7 @@ mod tests {
         (0..6).for_each(|b| p.name(0, b, 100 + b as u128));
         assert!(p.clean_next(&[0], 8, 8, &[0, 1]).is_empty());
         p.host_keep(true);
+        asked_again(&mut p, 1, &[100, 101, 102, 103, 104, 105]);
         // the sequence holds its six blocks, and two are free: of the four a growth takes first, the two it gives up first, its last, in both groups; once
         let told = p.clean_next(&[0], 8, 4, &[0, 1]);
         assert_eq!(told.iter().map(key).collect::<Vec<_>>(), vec![(105, vec![0, 1]), (104, vec![0, 1])]);
