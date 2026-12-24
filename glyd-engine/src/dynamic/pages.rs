@@ -1285,6 +1285,55 @@ mod tests {
         p.release(slot);
     }
 
+    /// The host tier takes no part in which block the pools give out, nor in what a request finds in them: conversations that grow and come back in any order take the same blocks and find the
+    /// same starts beside no tier and beside one far smaller than what waits by name, which lets blocks go at every step.
+    #[test]
+    fn what_a_request_finds_in_the_pools_does_not_go_by_the_tier() {
+        use crate::kv_host::{Form, HostBlock, HostPages, Part};
+        let pools = || Pages::new(&[65, 49], &[None, Some(2 * BLOCK)], 4, 1024);
+        let (mut alone, mut beside, mut tier) = (pools(), pools(), HostPages::new(12 * 10));
+        beside.host_keep(true);
+        let (mut texts, mut seed) = (vec![2usize; 24], 7u64);
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let (mut found, mut let_go, mut held) = (0, 0, [None; 4]);
+        for _ in 0..4000 {
+            let slot = next(4);
+            // (the sequence there ends)
+            if held[slot].take().is_some() {
+                alone.release(slot);
+                beside.release(slot);
+            }
+            let t = next(texts.len());
+            if !held.contains(&Some(t)) {
+                texts[t] = if texts[t] == 12 { 2 } else { texts[t] + 1 };
+                let keys: Vec<u128> = (0..texts[t]).map(|b| ((t + 1) * 1000 + b) as u128).collect();
+                let at = alone.adopt(slot, &keys, 0);
+                assert_eq!(beside.adopt(slot, &keys, 0), at);
+                tier.found_on_gpu(&keys[..at / BLOCK]);
+                for p in [&mut alone, &mut beside] {
+                    assert!(p.grow(slot, keys.len() * BLOCK));
+                    (at / BLOCK..keys.len()).for_each(|b| p.name(slot, b, keys[b]));
+                }
+                (found, held[slot]) = (found + at / BLOCK, Some(t));
+            }
+            for g in 0..2 {
+                assert_eq!(alone.table(slot, g), beside.table(slot, g));
+            }
+            // (the copies of a step, and what the tier let go for them)
+            tier.tick();
+            for l in beside.take_leaving().into_iter().chain(told_ahead(&mut beside, &[], 4, 16, &[0, 1])) {
+                let _ = tier.put(l.key, None, Part::Prompt, HostBlock { form: Form::Bf16, bytes: vec![0; 10], states: None });
+            }
+            let gone = tier.take_removed();
+            let_go += gone.len();
+            beside.host_dropped(&gone);
+        }
+        assert!(found > 1000 && let_go > 1000, "{found} blocks found, {let_go} let go");
+    }
+
     /// A block that leaves says whether its conversation came back (`Leaving::back`: a step waits for the copies of such alone). One that nobody goes on with never
     /// did, whether its blocks are told ahead or as they are taken, and no price is counted for them. Its second request, which finds nothing, runs its
     /// tokens again, and is known by their names: what that request and the later ones add came back too. Of a start that many conversations share its own
