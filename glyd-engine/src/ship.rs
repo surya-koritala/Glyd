@@ -258,20 +258,17 @@ fn quality(a: &Args, model: &str, level: &str, repo: &Path, measured: &Path) -> 
 fn quality_lines(repo: &Path) -> Option<minijinja::Value> {
     let c: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(repo.join("quality.json")).ok()?).ok()?;
     let (kl, bar) = (&c["kl"], &c["bar"]);
+    // (a card on a chat's reply is held to no bar of these two figures)
+    let most = bar["kl_mean"].as_f64().map_or("no bar".into(), |x| format!("at most {x}"));
+    let least = bar["top1"].as_f64().map_or("no bar".into(), |x| format!("at least {:.0}%", x * 100.0));
     let mut lines = vec![
         format!(
-            "{:<34}{:>10}   (at most {}; {})",
+            "{:<34}{:>10}   ({most}; {})",
             format!("next-token KL ({} prefixes)", kl["prefixes"]),
             kl["mean"].as_f64().map_or("-".into(), |m| format!("{m:.4}")),
-            bar["kl_mean"],
             crate::quality::floor_of(&c)
         ),
-        format!(
-            "{:<34}{:>9.1}%   (at least {:.0}%)",
-            "best token the same",
-            kl["top1"].as_f64().unwrap_or(0.0) * 100.0,
-            bar["top1"].as_f64().unwrap_or(0.0) * 100.0
-        ),
+        format!("{:<34}{:>9.1}%   ({least})", "best token the same", kl["top1"].as_f64().unwrap_or(0.0) * 100.0),
     ];
     for (name, t) in c["tasks"].as_object().into_iter().flatten() {
         let n = t["n"].as_f64().unwrap_or(0.0);
@@ -282,7 +279,7 @@ fn quality_lines(repo: &Path) -> Option<minijinja::Value> {
             t["reference"].as_f64().unwrap_or(0.0) * n
         ));
     }
-    lines.push(format!("{:<34}{:>10}", "verdict", c["verdict"].as_str().unwrap_or("?")));
+    lines.push(format!("{:<34}{:>10}", "verdict", crate::quality::verdict_of(&c)));
     Some(minijinja::Value::from_pairs([
         ("gpu", minijinja::Value::from(c["measured"]["gpu"].as_str().unwrap_or("?").to_string())),
         ("lines", minijinja::Value::from(lines)),

@@ -24,7 +24,7 @@ item (`--ctx` says otherwise).
 ```bash
 glyd-engine quality Qwen/Qwen3.8-27B:penguin --out ref.json     # the lossless level: the reference
 glyd-engine quality Qwen/Qwen3.8-27B:linnet --out linnet.json
-glyd-engine quality --card ref.json linnet.json --out card.json  # exit 0: publish, 1: refuse (the reasons on stderr)
+glyd-engine quality --card ref.json linnet.json --out card.json  # exit 0: publish, 1: refuse (the reasons on stderr), 2: no verdict
 ```
 
 ### Raw text, or the reply of a chat
@@ -45,19 +45,20 @@ glyd-engine quality --card ref.json linnet.json --floor ref2.json --out card.jso
 ```
 
 - A mean floor of at most 0.01 on the raw texts: the card is judged on them, as every card without a floor is.
-- A higher one: the card is judged on the paragraphs as a chat's reply.
+- A higher one: the card is judged on the paragraphs as a chat's reply. It gives the KL, its floor and the share of best tokens there, and **no verdict**: the
+  levels' bars below were taken from raw text, and none has been taken on a chat's reply yet. A task past its bar still refuses it. The command's exit is 2, and
+  `ship` does not upload a lossy pack on such a card.
 - A floor over 0.01 on both, or no chat's reply to judge: the card is refused, because no figure on it would speak of the level.
 
 The choice is made by these figures and never by a model's name. The floor stands beside the KL wherever a card's figures are printed, or "floor not measured".
-The two results must not be the same digit for digit: that is one way of computing, run twice. The bars below are the same for both sets; they were taken from
-raw text, and no card has tested them on the chat set yet.
+The two results must not be the same digit for digit: that is one way of computing, run twice.
 
 ## The card and the bar
 
 `quality --card REF CAND` compares a candidate's result with the lossless level's: the mean KL over the set's prefixes (192 of the raw texts, 179 of the chat's reply; each the KL of the reference's
 20 likeliest tokens and the rest as one bin, a lower bound of the full divergence), the share of prefixes whose best token is the reference's, each
 text's figures, and each task's accuracy beside the reference's and how many answers were the same. The card (`glyd-quality-card/1`) says
-**publish** where all of these are within the level's bar, else **refuse** with the reasons. A reference that is not the lossless level is refused;
+**publish** where all of these are within the level's bar, else **refuse** with the reasons (on a chat's reply **none**, above). A reference that is not the lossless level is refused;
 a text or task the candidate lacks is a refusal, not a pass.
 
 | Level | Mean KL at most | Best token the same at least | A task's accuracy at most this much under the lossless level's |
