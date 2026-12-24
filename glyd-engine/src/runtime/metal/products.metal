@@ -128,7 +128,7 @@ template <uint BITS> inline void fill(threadgroup float* tile, device const ucha
     }
 }
 
-// y[t, o] = sum_k x[t, k] W[o, k] for the tokens of a prompt, W as `fill` takes it, O a multiple of 64, K of 16, T of 8. Groups (O / 64, tokens / (8 EIGHTS
+// y[t, o] = sum_k x[t, k] W[o, k] for the tokens of a prompt, W as `fill` takes it, O a multiple of 64, K of 16, T at least 8. Groups (O / 64, T / (8 EIGHTS
 // SIMD groups)) of 1 to TILES SIMD groups: a group's 64 rows for 8 `EIGHTS` tokens a SIMD group. The SIMD groups each decode one step of as many in a row,
 // then each multiplies all of those steps by its own tokens: a weight is decoded once for every token of the group. The loops over a SIMD group's
 // matrices are unrolled: they are its registers, and ones taken by a number known only as it runs are kept in memory (measured six times slower).
@@ -143,7 +143,7 @@ kernel void many(device const float* x [[buffer(0)]], device const uchar* data [
     device const float* in[EIGHTS];
 #pragma clang loop unroll(full)
     for (uint e = 0; e < EIGHTS; e++) {
-        // (tokens past the last read the last eight again, and are not written)
+        // (eight tokens of which some are past the last: the last eight, those that another eight has not written again; all past it: not written)
         in[e] = x + (ulong)min(first + 8 * e, T - 8) * K;
 #pragma clang loop unroll(full)
         for (uint r = 0; r < 8; r++) sum[e][r] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -167,9 +167,21 @@ kernel void many(device const float* x [[buffer(0)]], device const uchar* data [
     }
 #pragma clang loop unroll(full)
     for (uint e = 0; e < EIGHTS; e++) {
-        if (first + 8 * e >= T) continue;
+        uint from = first + 8 * e;
+        if (from >= T) continue;
+        if (from + 8 <= T) {
 #pragma clang loop unroll(full)
-        for (uint r = 0; r < 8; r++) simdgroup_store(sum[e][r], y + (ulong)(first + 8 * e) * O + 64 * at.x + 8 * r, O);
+            for (uint r = 0; r < 8; r++) simdgroup_store(sum[e][r], y + (ulong)from * O + 64 * at.x + 8 * r, O);
+            continue;
+        }
+        // (by way of the group's tile, which no step reads any more: the rows from `from` on alone)
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < 8; r++) simdgroup_store(sum[e][r], tiles[me] + 8 * r, 64);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = l; i < 512; i += 32) {
+            uint row = T - 8 + i / 64;
+            if (row >= from) y[(ulong)row * O + 64 * at.x + i % 64] = tiles[me][i];
+        }
     }
 }
 #define MANY(BITS, EIGHTS) \

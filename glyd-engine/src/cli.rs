@@ -2042,6 +2042,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         Err(err) => return fail(ui, &cannot(err)),
     };
     e.share_memory(1.0);
+    if let Some(line) = e.drafting() {
+        ui.borrow_mut().line(&line);
+    }
     if let Some(p) = pair.filter(|p| p.first) {
         p.tell(0);
     }
@@ -3509,14 +3512,11 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
                 }
                 None => (Box::new(crate::draft::Lookup::default()), "by prompt lookup".to_string(), top),
             };
-            let line = match e.set_drafter(Some(on)) {
-                Ok(()) => {
-                    let when = if e.drafts_several() { "for every reply" } else { "while one reply runs alone" };
-                    format!("Drafting {by} {when} (up to {k} tokens a round, each checked by the model; --no-draft runs without it).")
-                }
-                Err(why) => format!("Not drafted: {why}."),
-            };
-            ui.borrow_mut().line(&line);
+            // (which replies it guesses for is said once the engine's room is made, on which it can depend: `Gen::drafting`)
+            match e.set_drafter(Some(on)) {
+                Ok(()) => e.say_drafter(by, k),
+                Err(why) => ui.borrow_mut().line(&format!("Not drafted: {why}.")),
+            }
         }
     }
     let (bytes, vocab) = (e.weights_bytes(), e.desc().vocab);
@@ -4070,6 +4070,9 @@ fn run_lossy(
         Ok(x) => x,
         Err(r) => return fail(ui, &r),
     };
+    if let Some(line) = e.drafting() {
+        ui.borrow_mut().line(&line);
+    }
     ui.borrow_mut().line(&line);
     STATUS.ready();
     if piped {
