@@ -9,7 +9,7 @@
 use crate::dev::{Buf, Dev};
 use crate::dynamic::attn::{AttnArgs, KernAttn, SPLITS};
 use crate::ffi::Result;
-use crate::kern::Kern35;
+use crate::kern::{GdnWs, Kern35};
 use crate::qwen35_ref::{bf16, conv_step, delta_step, gated_norm, l2norm, sigmoid, softplus};
 
 struct Rng(u64);
@@ -87,8 +87,24 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs() as f64).fold(0.0, f64::max) / scale
 }
 
-/// A bf16 place of the largest value.
-const PLACE: f64 = 1.0 / 256.0;
+/// The distance from the largest value of `b` to its neighbour in bf16, relative to it: from 1/256 (a value just below a power of two) to 1/128 (a power of two). Two sums a hair
+/// apart that round to two neighbours differ by it.
+fn place(b: &[f32]) -> f64 {
+    let m = b.iter().fold(0f32, |m, x| m.max(x.abs())).max(f32::MIN_POSITIVE) as f64;
+    m.log2().floor().exp2() / 128.0 / m
+}
+
+/// Where a state [heads, 128, 128] differs by more than `past` of its largest value: how many values, in how many (head, row) and (head, column) pairs.
+fn spots(a: &[f32], b: &[f32], past: f64) -> (usize, usize, usize) {
+    let m = b.iter().fold(0f32, |m, x| m.max(x.abs())).max(f32::MIN_POSITIVE) as f64;
+    let at: Vec<usize> = a.iter().zip(b).enumerate().filter(|(_, (x, y))| ((*x - *y).abs() as f64) > past * m).map(|(i, _)| i).collect();
+    let of = |f: fn(usize) -> usize| at.iter().map(|&i| f(i)).collect::<std::collections::BTreeSet<_>>().len();
+    (at.len(), of(|i| i / 128), of(|i| i / (128 * 128) * 128 + i % 128))
+}
+
+/// The bound of a state a chunked kernel leaves, against the CPU's: a key's normed value that lies between two bf16 numbers may be rounded to the one here and to the other there
+/// (their norms differ in the last bit of fp32), which moves a line of the state by a place of that key (at most 2^-10 for a value under 1/4) times the value it is stored with.
+const KEY_PLACE: f64 = 1.0 / 1024.0;
 
 struct Tally {
     failed: Vec<String>,
@@ -149,6 +165,14 @@ struct Delta {
     s0: Vec<f32>,
 }
 
+/// Which of the gated delta rule's kernels run: a token after another, the chunks in one pass, the chunks in two.
+#[derive(Clone, Copy)]
+enum By {
+    Token,
+    OnePass,
+    TwoPass,
+}
+
 impl Delta {
     fn new(r: &mut Rng, n: usize, nk: usize, nv: usize) -> Delta {
         let c = 2 * nk * 128 + nv * 128;
@@ -201,28 +225,33 @@ impl Delta {
 
     /// The GPU's outputs and final state, by the recurrent kernel or the chunked one.
     fn gpu(&self, k: &Kern35, dev: &Dev, chunked: bool) -> Result<(Vec<f32>, Vec<f32>)> {
-        let (xc, ba, al, dt, st) = (up(&self.xc)?, up(&self.ba)?, up32(&self.a_log)?, up(&self.dt_bias)?, up32(&self.s0)?);
+        self.gpu_by(k, dev, if chunked { By::OnePass } else { By::Token }).map(|(o, s, _)| (o, s))
+    }
+
+    /// `gpu` by one of the rule's kernels, and the milliseconds they took (the least of three runs from the same state).
+    fn gpu_by(&self, k: &Kern35, dev: &Dev, by: By) -> Result<(Vec<f32>, Vec<f32>, f64)> {
+        let (xc, ba, al, dt) = (up(&self.xc)?, up(&self.ba)?, up32(&self.a_log)?, up(&self.dt_bias)?);
         let core = Buf::zeroed(self.n * self.nv * 128 * 2)?;
-        // SAFETY: buffers made here of the sizes the kernel reads and writes; read after a synchronize.
-        unsafe {
-            k.delta(
-                dev.stream,
-                chunked,
-                xc.ptr,
-                self.c() as i32,
-                ba.ptr,
-                2 * self.nv as i32,
-                al.ptr,
-                dt.ptr,
-                st.ptr,
-                core.ptr,
-                self.n as i32,
-                self.nk as i32,
-                self.nv as i32,
-            )?
-        };
-        dev.sync()?;
-        Ok((down(&core, self.n * self.nv * 128)?, down32(&st, self.s0.len())?))
+        let ws = matches!(by, By::TwoPass).then(|| GdnWs::sized(self.nk, self.nv, self.n)).transpose()?;
+        let (c, sba, n, nk, nv) = (self.c() as i32, 2 * self.nv as i32, self.n as i32, self.nk as i32, self.nv as i32);
+        let (mut least, mut end) = (f64::MAX, None);
+        for _ in 0..3 {
+            let st = up32(&self.s0)?;
+            dev.sync()?;
+            let t = std::time::Instant::now();
+            // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
+            unsafe {
+                match by {
+                    By::Token => k.delta(dev.stream, false, xc.ptr, c, ba.ptr, sba, al.ptr, dt.ptr, st.ptr, core.ptr, n, nk, nv)?,
+                    _ => k.delta_prompt(dev.stream, ws.as_ref(), xc.ptr, c, ba.ptr, sba, al.ptr, dt.ptr, st.ptr, core.ptr, n, nk, nv)?,
+                }
+            };
+            dev.sync()?;
+            least = least.min(1e3 * t.elapsed().as_secs_f64());
+            end = Some(st);
+        }
+        let st = end.map_or_else(|| Ok(Vec::new()), |st| down32(&st, self.s0.len()))?;
+        Ok((down(&core, self.n * self.nv * 128)?, st, least))
     }
 }
 
@@ -286,20 +315,35 @@ fn delta_case(t: &mut Tally, k: &Kern35, dev: &Dev, r: &mut Rng, nk: usize, nv: 
     let d = Delta::new(r, 150, nk, nv);
     let (want, want_s) = d.cpu(false);
     let (got, got_s) = d.gpu(k, dev, false)?;
-    t.rel(&format!("gated delta rule {what}, token by token: outputs (150 tokens)"), &got, &want, PLACE, true);
+    t.rel(&format!("gated delta rule {what}, token by token: outputs (150 tokens)"), &got, &want, place(&want), true);
     t.rel(&format!("gated delta rule {what}, token by token: the state after"), &got_s, &want_s, 1e-4, false);
     // (a GPU whose blocks have 64 KiB runs the chunks token by token: the kernel for chunks takes more)
     let chunks = !crate::dev::smem64();
     let (want_r, want_rs) = d.cpu(chunks);
     let (got_c, got_cs) = d.gpu(k, dev, true)?;
     let of = if chunks { "in chunks of 64 (normed q, k in bf16)" } else { "asked in chunks of 64, run token by token (64 KiB of shared memory a block)" };
-    t.rel(&format!("gated delta rule {what} {of}: outputs (150 tokens: two chunks and 22)"), &got_c, &want_r, PLACE, true);
-    t.rel(&format!("gated delta rule {what} in chunks: the state after"), &got_cs, &want_rs, 1e-4, false);
+    t.rel(&format!("gated delta rule {what} {of}: outputs (150 tokens: two chunks and 22)"), &got_c, &want_r, place(&want_r), true);
+    t.rel(&format!("gated delta rule {what} in chunks: the state after"), &got_cs, &want_rs, KEY_PLACE, false);
     t.rel(&format!("gated delta rule {what}: chunks against token by token (q, k in fp32), outputs"), &got_c, &got, 2e-2, true);
+    if chunks {
+        let (got_2, got_2s, _) = d.gpu_by(k, dev, By::TwoPass)?;
+        t.rel(&format!("gated delta rule {what} in chunks, two passes: outputs (150 tokens: two chunks and 22)"), &got_2, &want_r, place(&want_r), true);
+        t.rel(&format!("gated delta rule {what} in chunks, two passes: the state after"), &got_2s, &want_rs, KEY_PLACE, false);
+        for (how, s) in [("one pass", &got_cs), ("two passes", &got_2s)] {
+            let (n, rows, cols) = spots(s, &want_rs, 1e-4);
+            println!("     {what}, {how}: {n} values of the state past 1e-4 of the largest, in {rows} rows and {cols} columns of its heads");
+        }
+        for n in [65, 256, 1024, 2048] {
+            let long = Delta::new(r, n, nk, nv);
+            let ((o1, s1, ms1), (o2, s2, ms2)) = (long.gpu_by(k, dev, By::OnePass)?, long.gpu_by(k, dev, By::TwoPass)?);
+            t.rel(&format!("gated delta rule {what}, {n} tokens: two passes ({ms2:.3} ms) against one ({ms1:.3} ms), outputs"), &o2, &o1, place(&o1), true);
+            t.rel(&format!("gated delta rule {what}, {n} tokens: two passes against one, the state after"), &s2, &s1, 1e-4, false);
+        }
+    }
     let one = Delta::new(r, 1, nk, nv);
     let (w1, ws1) = one.cpu(false);
     let (g1, gs1) = one.gpu(k, dev, false)?;
-    t.rel(&format!("gated delta rule {what}, a decode step: outputs"), &g1, &w1, PLACE, true);
+    t.rel(&format!("gated delta rule {what}, a decode step: outputs"), &g1, &w1, place(&w1), true);
     t.rel(&format!("gated delta rule {what}, a decode step: the state after"), &gs1, &ws1, 1e-5, false);
     Ok(())
 }
@@ -425,6 +469,7 @@ pub fn run() -> Result<bool> {
     delta_case(&mut t, &k, &dev, &mut r, 2, 2, "(2 value heads over 2 key heads)")?;
     delta_case(&mut t, &k, &dev, &mut r, 2, 4, "(4 over 2)")?;
     delta_case(&mut t, &k, &dev, &mut r, 2, 6, "(6 over 2)")?;
+    delta_case(&mut t, &k, &dev, &mut r, 16, 32, "(32 over 16)")?;
 
     // the gated norm (32 value heads; its weight in bf16, as the loader holds it) and the small product
     {

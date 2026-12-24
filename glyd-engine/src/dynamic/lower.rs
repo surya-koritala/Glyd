@@ -1902,6 +1902,7 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
                         if l.gate_act != Act::Sigmoid || l.k_dim != 128 || l.v_dim != 128 || l.conv != 4 || l.norm_eps != eps {
                             return err(format!("{what}: a linear attention of {l:?}: the kernels take heads of 128, a convolution of 4 and the sigmoid gate"));
                         }
+                        delta_heads(l.k_heads, l.v_heads)?;
                         let (nv, cd) = (l.v_heads, 2 * l.k_heads * 128 + l.v_heads * 128);
                         let row = cd + nv * 128;
                         let qkvz = mat(&mut mats, vec![one(roles, "qkv")?, one(roles, "gate")?])?;
@@ -2363,6 +2364,7 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
     if let Some(ty) = rope.not_plain() {
         return err(crate::qwen35::not_run(&format!("rope of type {ty}")));
     }
+    delta_heads(lin.k_heads, lin.v_heads)?;
     // (and its gated norm's gate is the SiLU the executor's kernel computes: the dense reader's refusal of any other, with experts too)
     if lin.gate_act != crate::runtime::kinds::Act::Silu {
         return err(crate::qwen35::not_run(&format!("a linear-attention output gate of type {}", lin.gate_act.name())));
@@ -3072,6 +3074,15 @@ pub fn glm(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> R
     let mut out = glm_desc(m.hidden, qd, heads, inter, m.vocab, eps, max_pos, eos, hc, ops_all, (states, rings), e, lm);
     (out.mats, out.small, out.forms) = (mats, small, forms);
     pack_ends(out)
+}
+
+/// A gated delta rule's value heads share its key heads evenly: its kernels find a value head's keys by the number of value heads to a key head, and size
+/// their scratch by both counts, so other counts (a config's own numbers) are refused before anything runs.
+fn delta_heads(k: usize, v: usize) -> Result<()> {
+    if k == 0 || v == 0 || !v.is_multiple_of(k) {
+        return err(format!("{v} linear-attention value heads to {k} key heads"));
+    }
+    Ok(())
 }
 
 /// The Kimi delta rule's forget gate as its operation takes it (`Op::KdaDelta`'s `bound`): the gate's lower bound (below 0), or 0 for the gate with none,
@@ -4888,6 +4899,31 @@ mod tests {
             seen += 1;
         }
         assert!(seen >= 4, "{seen} releases lowered");
+    }
+
+    /// A config whose linear attention has value heads that do not share its key heads evenly, or none, is refused by name with nothing run.
+    #[test]
+    fn value_heads_that_do_not_share_the_key_heads_are_refused() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen35_configs.json");
+        let all: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let (repo, c, cfg) = all
+            .as_object()
+            .unwrap()
+            .iter()
+            .find_map(|(repo, cfg)| Some((repo, crate::qwen35::Config35::parse(&cfg.to_string(), repo, None).ok().filter(|c| c.head_dim == 256)?, cfg)))
+            .expect("a release of the layout");
+        let mut kinds = crate::runtime::describe::describe(cfg).unwrap();
+        let whole = super::super::Stage::whole(c.layers);
+        assert!(qwen35(&kinds, c.eos.clone(), c.max_pos, &whole).is_ok(), "{repo}");
+        for (k, v) in [(16, 24), (16, 0), (0, 32), (32, 16)] {
+            for b in kinds.desc.blocks.iter_mut() {
+                if let Body::Mixer(Mixer::Linear(l)) = &mut b.body {
+                    (l.k_heads, l.v_heads) = (k, v);
+                }
+            }
+            let e = qwen35(&kinds, c.eos.clone(), c.max_pos, &whole).unwrap_err().msg;
+            assert!(e.contains(&format!("{v} linear-attention value heads to {k} key heads")), "{e}");
+        }
     }
 
     /// The random Qwen3.5 the logits checks run lowers to the executor's own description of it too.
