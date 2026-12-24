@@ -48,7 +48,7 @@ windowed() {
     "$PY" - "$tmp/$1/config.json" "$2" << 'EOF'
 import json, sys
 c = json.load(open(sys.argv[1]))
-c["model_type"], c["architectures"], c["sliding_window"] = "mistral", ["MistralModel"], int(sys.argv[2])
+c["model_type"], c["architectures"], c["sliding_window"] = "mistral", ["MistralForCausalLM"], int(sys.argv[2])
 # (Qwen's keys of its window, off in the small model's config: left out, as Mistral's configs have none)
 for k in ("use_sliding_window", "max_window_layers", "layer_types"):
     c.pop(k, None)
