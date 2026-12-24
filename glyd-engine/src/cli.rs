@@ -1277,7 +1277,9 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
     ui.borrow_mut().line(ladder.report().trim_end());
     // (the load goes on at the context the ladder found: a shorter one is a step it takes)
     let at = ladder.plan.as_ref().map_or(want, |p| p.context);
-    let args = if at < want { a.with(&["context", "ctx"], at.to_string()) } else { a.clone() };
+    // (not one that the draft head left, which nobody named: named, it would be the user's own, and the loader's plan, the same as this one, would not say what the head took)
+    let heads = ladder.plan.as_ref().and_then(|p| p.head.held()).is_some_and(|h| h.instead_of.is_some());
+    let args = if at < want && !heads { a.with(&["context", "ctx"], at.to_string()) } else { a.clone() };
     if !ladder.needs_confirmation() {
         return Ok((args, layout));
     }

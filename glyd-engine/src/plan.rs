@@ -1768,6 +1768,10 @@ pub fn head_places(users: usize) -> usize {
 }
 const HEAD_ROWS: usize = 16;
 
+/// The guesses a user whose places come before a context that nobody named grows (`sizing::places_first`), on a model with no experts. Between 1 and `HEAD_GUESSES`: each one more makes several users'
+/// replies faster and every user's context shorter, on a GPU the model just fits. One, for the first guess brings the most (measured on an L40S), and the further ones come of what the contexts leave.
+pub const HEAD_FIRST: usize = 1;
+
 /// The activations and workspaces of the lossy paths' engines (Qwen3.5, Qwen3.6, Qwen3.8, Nemotron-H, Gemma 4): 1.26 GiB measured for
 /// Qwen3.8-27B with prompts in chunks of 2,048, about 1 GiB for Nemotron 3 Super by the sizes of its buffers (not yet measured).
 pub const LOSSY_WORK: u64 = 1280 << 20;
@@ -2696,6 +2700,8 @@ pub struct HeadPlan {
     /// The places for a sequence's recurrent states after a guess, a guess of a step each, and the bytes of one (among the plan's `kv`; 0 of 0 bytes: a model with no such states).
     pub places: usize,
     pub place: u64,
+    /// The context each user has without the head, where nobody named one and the head took its room first (`sizing::head_first`). None: the context is what it is without a head.
+    pub instead_of: Option<usize>,
 }
 
 impl Head {
@@ -2856,7 +2862,12 @@ impl LoadPlan {
         // (the draft head of a model that has one: the other plans read as they did before the field)
         match &self.head {
             Head::None => {}
-            Head::Held(h) => plan["draft_head"] = serde_json::json!({"bytes": h.bytes, "guesses": h.guesses, "places": h.places, "place_bytes": h.place}),
+            Head::Held(h) => {
+                plan["draft_head"] = serde_json::json!({"bytes": h.bytes, "guesses": h.guesses, "places": h.places, "place_bytes": h.place});
+                if let Some(ctx) = h.instead_of {
+                    plan["draft_head"]["context_without"] = ctx.into();
+                }
+            }
             Head::Left(why) => plan["draft_head"] = serde_json::json!({"left_out": why}),
         }
         plan.to_string()
@@ -2923,10 +2934,18 @@ impl LoadPlan {
         }
         match &self.head {
             Head::None => {}
-            Head::Held(h) if h.place > 0 => {
-                s += &format!("; its draft head ({}), with room for {} guesses a step ({} of the cache)", gb(h.bytes), h.places, gb(h.places as u64 * h.place))
+            Head::Held(h) => {
+                s += &format!("; its draft head ({})", gb(h.bytes));
+                if h.place > 0 {
+                    s += &format!(", with room for {} guesses a step ({} of the cache)", h.places, gb(h.places as u64 * h.place));
+                }
+                if let Some(ctx) = h.instead_of {
+                    s += &format!(
+                        ", loaded before the context took the memory: each user has {} tokens and not {ctx} (--context {ctx} gives them, without the head)",
+                        self.context
+                    );
+                }
             }
-            Head::Held(h) => s += &format!("; its draft head ({})", gb(h.bytes)),
             Head::Left(why) => s += &format!("; without its draft head: {why}"),
         }
         if let Some(c) = &self.experts {
@@ -6059,15 +6078,7 @@ pub mod sizing {
         }
         let left = free.saturating_sub(n.weights + n.draft + reserve + kv(users, ctx));
         let chunk = n.chunks.iter().copied().find(|c| c.1 <= left).or(n.chunks.last().copied()).unwrap_or((512, 0));
-        let mut p = n.plan_at(ctx, chunk, free, gpu);
-        if n.fewer {
-            // (a scheduler of rooms in pools of blocks holds what the GPU has left, at most every user's context, at least every user's states and one context:
-            // src/dynamic/rows.rs `page`. On an A10 (23 GB) a dense model of 36 layers of 4,096 for 8 users at 16,384 tokens was planned at 31,867 MiB, the
-            // context of all eight; the server took 21,889. On an L4, Qwen4 at wren for 4 users at 4,096 tokens was planned at one user's states and the rest:
-            // the pools held 178 of the 256 blocks of one context beside the four users' states, refused after an 11-minute load, #1076)
-            p.kv = p.kv.min(free.saturating_sub(p.weights + p.draft + p.work + p.reserve)).max(least(ctx));
-        }
-        Ok(p)
+        Ok(n.pooled_at(ctx, chunk, free, gpu))
     }
 
     /// The plan of `n` (its keys and values bf16) or of `twelve` (the same model and level, its keys and values in the executor's 12-bit pages, where
@@ -6092,7 +6103,8 @@ pub mod sizing {
     /// The plan `p` of the needs `n` with the model's own draft head `h` beside it, for a server's sequences (its states `state` bytes a sequence): the head's weights, its passes' work, its keys and
     /// values of every token the pools hold, and places for the states after its guesses. It is loaded only where the pools then hold as many whole contexts as they did, so no user and no token of
     /// context is given up for it; else it is left out, and the plan says why. The places come from what those contexts leave: one a user first, then, where every user's whole context is held, as many
-    /// as `head_places` says. Fewer places are fewer guesses a step, never a refusal; a model with experts has one a user at least, or no head (`HeadOf::experts`).
+    /// as `head_places` says. Fewer places are fewer guesses a step, never a refusal; a model with experts has one a user at least, or no head (`HeadOf::experts`). A plan of a context that
+    /// nobody named gives it its room first: `head_first`.
     pub(crate) fn with_head(p: LoadPlan, n: &Needs, h: &HeadOf, state: u64) -> LoadPlan {
         let (users, ctx) = (n.users.max(1) as u64, p.context as u64);
         let bytes = h.weights + h.room.bytes(users as usize, p.context);
@@ -6113,7 +6125,60 @@ pub mod sizing {
             _ => ((room - headed(held)) / state).min(if held == users { super::head_places(users as usize) as u64 } else { users }),
         };
         let kv = if held == users { headed(users) + places * state } else { room };
-        LoadPlan { kv, head: Head::Held(HeadPlan { bytes, guesses: HEAD_GUESSES, places: places as usize, place: state }), ..p }
+        LoadPlan { kv, head: Head::Held(HeadPlan { bytes, guesses: HEAD_GUESSES, places: places as usize, place: state, instead_of: None }), ..p }
+    }
+
+    /// The places a head has before a context that nobody named grows (`head_first`), of those `head_places` says: `HEAD_FIRST` a user, and never too few for one user alone to have all its guesses; with
+    /// experts one a user, for they take as much time a row whatever the step's rows, and how much a second guess brings there is the text's. More come of what the contexts leave.
+    fn places_first(users: usize, h: &HeadOf) -> usize {
+        if h.experts {
+            users
+        } else {
+            super::head_places(users).min((users * super::HEAD_FIRST).max(HEAD_GUESSES))
+        }
+    }
+
+    /// The plan `p` (`with_head`'s others are its) at the most context at which the head has its places (`places_first`), or as many of them as leave every user the context a level is chosen by
+    /// (`PREFERRED_CTX`), one a user at the least. None: no such context below the plan's own.
+    fn head_room(p: &LoadPlan, n: &Needs, h: &HeadOf, state: u64) -> Option<LoadPlan> {
+        let (users, least) = (n.users.max(1), super::PREFERRED_CTX);
+        let at = |ctx: usize| with_head(n.pooled_at(ctx, (p.chunk, p.work), p.free, &p.gpu), n, h, state);
+        let has = |ctx: usize, places: usize| at(ctx).head.held().is_some_and(|x| state == 0 || x.places >= places);
+        if least >= p.context {
+            return None;
+        }
+        let places = (users..=places_first(users, h)).rev().find(|&x| has(least, x))?;
+        // (the most context that keeps them, by halves: a longer one never has more places)
+        let (mut lo, mut hi) = (least / n.grain, p.context / n.grain);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if has(mid * n.grain, places) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let ctx = (lo * n.grain / n.page * n.page).max(least);
+        (ctx < p.context).then(|| at(ctx))
+    }
+
+    /// `with_head` for a plan whose context was `asked`, or not. Asked: it is held first, and a head it leaves no room for is left out, the plan saying which context has one. Not asked: the head and its
+    /// places come before the context grows over the GPU (`head_room`): with a context that fills the card first, a card a model just fits would never guess, and nobody asked for the last tokens.
+    pub(crate) fn head_first(p: LoadPlan, n: &Needs, h: &HeadOf, state: u64, asked: bool) -> LoadPlan {
+        let kept = with_head(p.clone(), n, h, state);
+        if kept.head.held().is_some_and(|x| asked || state == 0 || x.places >= places_first(n.users.max(1), h)) {
+            return kept;
+        }
+        match (head_room(&p, n, h, state), kept.head) {
+            (Some(r), Head::Left(why)) if asked => LoadPlan { head: Head::Left(format!("{why} (--context {} makes room for it)", r.context)), ..p },
+            (Some(mut r), _) => {
+                if let Head::Held(x) = &mut r.head {
+                    x.instead_of = Some(p.context);
+                }
+                r
+            }
+            (None, head) => LoadPlan { kv: kept.kv, head, ..p },
+        }
     }
 
     impl Needs {
@@ -6131,6 +6196,19 @@ pub mod sizing {
         /// Whether the keys and values are in the executor's 12-bit pages (a ring of them takes the pages: what they spend once is counted).
         pub(crate) fn twelve(&self) -> bool {
             !self.once.rings.is_empty()
+        }
+
+        /// `plan_at`, its keys, values and states what the pools hold of the GPU's memory where the users share them (`fewer`).
+        pub(crate) fn pooled_at(&self, ctx: usize, chunk: (usize, u64), free: u64, gpu: &str) -> LoadPlan {
+            let mut p = self.plan_at(ctx, chunk, free, gpu);
+            if self.fewer {
+                // (a scheduler of rooms in pools of blocks holds what the GPU has left, at most every user's context, at least every user's states and one context:
+                // src/dynamic/rows.rs `page`. On an A10 (23 GB) a dense model of 36 layers of 4,096 for 8 users at 16,384 tokens was planned at 31,867 MiB, the
+                // context of all eight; the server took 21,889. On an L4, Qwen4 at wren for 4 users at 4,096 tokens was planned at one user's states and the rest:
+                // the pools held 178 of the 256 blocks of one context beside the four users' states, refused after an 11-minute load, #1076)
+                p.kv = p.kv.min(free.saturating_sub(p.weights + p.draft + p.work + p.reserve)).max(self.kv_shared(self.users.max(1) as u64, ctx));
+            }
+            p
         }
 
         /// The plan at `ctx` tokens of context and the prompt chunk `chunk` (its tokens, its work).
@@ -7285,7 +7363,7 @@ pub mod sizing {
         let (n, pages) = (lv.needs(layout, users, false, served(a), draft), twelve.then(|| lv.needs(layout, users, true, served(a), draft)));
         // (the model's own draft head beside a server's plan of the whole model on this GPU, where no other draft model is, and its keys and values are bf16: `Dyn::head_follows`)
         let fitted = one_gpu_pages(&n, pages.as_ref(), free, asked, gpu).map(|p| match &lv.head {
-            Some(Ok(h)) if served(a) && draft == 0 && !p.kv12 => with_head(p, &n, h, lv.state),
+            Some(Ok(h)) if served(a) && draft == 0 && !p.kv12 => head_first(p, &n, h, lv.state, asked.is_some()),
             Some(Ok(_)) if served(a) && draft == 0 => {
                 LoadPlan { head: Head::Left("its guesses are not taken back from 12-bit pages (GLYD_KV=lossless)".into()), ..p }
             }

@@ -1475,9 +1475,11 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
   `--no-draft` turns drafting off for every request.
   The drafts are a draft model's where there is one; else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout and Nemotron 3), which the
-  server loads at every level but penguin (where it does not yet, and says so) and where the memory the conversations leave has room for it, and which
-  guesses for every user at once, as many tokens as its guesses so far and the times of the steps say pay; else the tokens that followed the reply's last
-  ones where they stood before, in the prompt or the reply (prompt lookup): a
+  server loads at every level but penguin (where it does not yet, and says so). Where `--context` says how long a conversation is, that is held first and the
+  head loaded where there is room beside it; where it does not, the head has its room before the context grows over the GPU, down to 8,192 tokens a user, and
+  the plan says what the context would be without it. The head takes memory: on a GPU the model and its conversations fill, each conversation is shorter with
+  it than without, and `--no-draft` leaves it out and gives the room back. It guesses for every user at once, as many tokens as its guesses so far and the
+  times of the steps say pay. Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
   are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone;
   a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted.

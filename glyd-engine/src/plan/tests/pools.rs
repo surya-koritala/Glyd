@@ -628,6 +628,78 @@ fn a_tower_is_planned_and_an_image_keys_its_prompts_blocks() {
     assert_eq!(found, 0, "the same tokens with no image");
 }
 
+/// Where nobody named a context, the head and its places take their room before the context grows over the GPU: every user keeps 8,192 tokens at the least, and where that leaves the head no place
+/// for each user the plan is the one without it. With experts one place a user comes first, and more only of what the contexts leave. A context that was named is held first, and the plan says
+/// which one makes room for the head.
+#[test]
+fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
+    let all: serde_json::Value = serde_json::from_str(&fixture("qwen35_configs.json")).unwrap();
+    let text = all["Qwen/Qwen3.8-27B"].to_string();
+    let (level, users) = (crate::weights::Layout::Int4H, 4usize);
+    let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", level, &mc(&text), None, None, None).unwrap();
+    let h = lv.head.clone().expect("a model with a head").expect("its bytes");
+    let n = lv.needs(level, users, false, true, 0);
+    let places = |p: &LoadPlan| p.head.held().map_or(0, |h| h.places);
+    for experts in [false, true] {
+        let h = sizing::HeadOf { experts, ..h.clone() };
+        let first = if experts { users } else { head_places(users).min(users * HEAD_FIRST) };
+        let named = |free: u64, ctx: usize| sizing::one_gpu(&n, free, Some(ctx), "g").map(|p| sizing::head_first(p, &n, &h, lv.state, true)).ok();
+        let mut seen = [0; 4];
+        for free in (60..=200u64).map(|x| x << 28) {
+            let Ok(p) = sizing::one_gpu(&n, free, None, "g") else { continue };
+            let w = sizing::head_first(p.clone(), &n, &h, lv.state, false);
+            assert!(w.gpu_total() <= free && w.context <= p.context && w.users == users, "{free}: {w:?}");
+            match w.head.held().map(|x| x.instead_of) {
+                // (left out: no context of 8,192 tokens has a place for each user beside it)
+                None => {
+                    assert_eq!(w.context, p.context);
+                    assert!(named(free, PREFERRED_CTX).is_none_or(|x| places(&x) < users), "{free}: {w:?}");
+                    seen[0] += 1;
+                }
+                Some(Some(without)) => {
+                    assert!(without == p.context && w.context >= PREFERRED_CTX && places(&w) >= users, "{free}: {w:?}");
+                    // (its places first, or as many as leave 8,192 tokens; then as much context as leaves those)
+                    assert!(places(&w) >= first || places(&named(free, PREFERRED_CTX).unwrap()) == places(&w), "{free}: {w:?}");
+                    assert!(places(&named(free, w.context + n.grain.max(n.page)).unwrap()) < places(&w).min(first), "{free}: {w:?}");
+                    assert!(w.text().contains(&format!("each user has {} tokens and not {without}", w.context)), "{}", w.text());
+                    seen[1] += (places(&w) < first) as usize;
+                    // (the context without the head, named: held first, and the head is left out or has what is left; the plan says which one makes room for it)
+                    let held = named(free, without).unwrap();
+                    assert!(held.context == without && places(&held) < places(&w), "{free}: {held:?}");
+                    if let Head::Left(why) = &held.head {
+                        assert!(why.contains(&format!("(--context {} makes room for it)", w.context)), "{why}");
+                        assert_eq!(places(&named(free, w.context).unwrap()), places(&w));
+                        seen[2] += 1;
+                    }
+                }
+                Some(None) => {
+                    assert!(w.context == p.context && (first..=head_places(users)).contains(&places(&w)), "{free}: {w:?}");
+                    seen[3] += 1;
+                }
+            }
+        }
+        // (one place a user is the fewest a head is loaded with: where no more come first there is no plan between)
+        assert!(seen[0] > 0 && (seen[1] > 0) == (first > users) && seen[2] > 0 && seen[3] > 0, "experts {experts}: {seen:?}");
+    }
+    // (the whole way, of a machine: the level is the one chosen without the head, and `--no-draft` keeps the context)
+    let dir = model_dir("headfirst", "Qwen3.8-27B", &text);
+    let m = dir.to_str().unwrap();
+    let plan = |words: &[&str]| planned(&args(words)).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+    for machine in ["rtx4090", "l4", "a6000", "h100"] {
+        let (with, without) =
+            (plan(&["serve", m, "--machine", machine, "--users", "4"]), plan(&["serve", m, "--machine", machine, "--users", "4", "--no-draft"]));
+        assert_eq!(with.level, without.level, "{machine}");
+        let (with, without) =
+            [vec![], vec!["--no-draft"]].map(|x| plan(&[&["serve", &format!("{m}:wren"), "--machine", machine, "--users", "4"][..], &x].concat())).into();
+        let head = with.head.held().unwrap_or_else(|| panic!("{machine}: {}", with.text()));
+        assert!(
+            head.places >= users && with.context >= PREFERRED_CTX && head.instead_of.unwrap_or(with.context) == without.context,
+            "{machine}: {}",
+            with.text()
+        );
+    }
+}
+
 /// A server's plan of a model with a draft head of its own loads the head only where nothing is given up for it: the pools hold as many whole contexts as without it, for as many users. The places for
 /// the states after a guess are of what those contexts leave, more on a larger GPU, up to `head_places`; a GPU with no room for one keeps the plan it had, and the plan says why.
 #[test]
