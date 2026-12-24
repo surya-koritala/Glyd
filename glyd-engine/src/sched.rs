@@ -7659,6 +7659,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// A sequence left alone that is guessed in rounds of its own has tokens without logits: a recording says how many (`chosen_apart`), and with those it keeps (`chosen`) they are the whole
+    /// reply. One that never ran alone has none.
+    #[test]
+    fn a_recording_counts_the_tokens_of_a_round_of_its_own() {
+        let mut f = SlotFake::new(2, 256, 16);
+        (f.drafts, f.one_step, f.batch) = (3, true, 2);
+        let mut s = Sched::new(f, 2).recording(true);
+        let reqs = [(prompt(5, 9), 40usize), (prompt(6, 9), 10)];
+        let rx: Vec<_> = reqs.iter().map(|(p, n)| add(&mut s, p.clone(), *n).0).collect();
+        run(&mut s);
+        for (id, ((p, n), rx)) in (1u64..).zip(reqs.iter().zip(&rx)) {
+            assert_eq!(collect(rx), (reference(p, *n), Finish::Length));
+            let (kept, apart) = (s.chosen.iter().flatten().filter(|c| c.0 == id).count(), s.chosen_apart.get(&id).copied().unwrap_or(0));
+            assert_eq!((kept + apart, apart > 0, kept > 0), (*n, id == 1, true), "sequence {id}: {kept} with a logit, {apart} without");
+        }
+    }
+
     /// A scheduler recording rows keeps, beside every token chosen, the row of logits it was chosen from, by sequence (`rows`: a check's comparison at a bound), and lands
     /// each step before it launches the next, asked to launch ahead or not (the fake step refuses a row read after a later step was launched over it).
     #[test]

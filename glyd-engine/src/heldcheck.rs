@@ -271,6 +271,14 @@ fn differ(a: &[Got], b: &[Got]) -> usize {
     a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(x, y)| (&x.tokens, &x.logits) != (&y.tokens, &y.logits) || !whole(x) || !whole(y)).count()
 }
 
+/// What a line says of how two runs came to be compared: whether both took the same steps (a row's bits may turn on the rows beside it), and how many tokens had no logit to compare.
+fn alike(a: &[StepMade], b: &[StepMade], got: &[Got]) -> String {
+    let parted = a.iter().zip(b).position(|(x, y)| x != y).or((a.len() != b.len()).then_some(a.len().min(b.len())));
+    let steps = parted.map_or(format!(" in the same {} steps", a.len()), |k| format!(", their steps the same up to number {k} of {} and {}", a.len(), b.len()));
+    let (apart, all) = got.iter().fold((0, 0), |(n, all), g| (n + g.apart, all + g.tokens.len()));
+    format!("{steps}, {apart} of {all} tokens compared without a logit (those of a sequence left alone, guessed in rounds of its own)")
+}
+
 /// `two`'s reply by hand, in a slot of its own with no other row beside it: `prompt`'s start as `one` ran it (its prompt in the scheduler's pieces, its reply a token a step) up to what
 /// `two` found, the rest in the pieces the scheduler read it in, and `two`'s tokens.
 fn by_hand(s: &mut dyn ModelStep, prompt: &[u32], one: &Got, two: &Got) -> Result<Got> {
@@ -647,9 +655,9 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
             let plain = if small { &mut today_small } else { &mut today };
             for &(users, back) in lines.iter().filter(|l| matches!(l.1, Back::Swapped(_)) == small && (!planted || l.0 == 8)) {
                 let known = replies(plain, users, false, back)?.0;
-                let (want, _, _) = replies_of(&mut places, users, false, false, back, Guessed::From(&known))?;
+                let (want, _, _, theirs) = replies_of(&mut places, users, false, false, back, Guessed::From(&known))?;
                 let was = guess.held_done();
-                let (got, sent, [rounds, guessed, kept]) = replies_of(&mut guess, users, false, false, back, Guessed::From(&known))?;
+                let (got, sent, [rounds, guessed, kept], ours) = replies_of(&mut guess, users, false, false, back, Guessed::From(&known))?;
                 let ((again, wrote), n) = (since(&guess, &was), differ(&want, &got));
                 let is = guess.held_done();
                 let (refused, turned) = (is.refused - was.refused, is.turned - was.turned);
@@ -657,7 +665,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
                 say(
                     tried && (n > 0) == planted,
                     format!(
-                        "{}{} replies at {users} users, guessed ahead{}: {n} differ; {rounds} rows carried {guessed} guesses, {kept} of them kept, {refused} refused; {turned} times from a step with guesses to one without or back with rows held at both, {again} rows run again, states written {wrote} times",
+                        "{}{} replies at {users} users, guessed ahead{}: {n} differ{}; {rounds} rows carried {guessed} guesses, {kept} of them kept, {refused} refused; {turned} times from a step with guesses to one without or back with rows held at both, {again} rows run again, states written {wrote} times",
                         if planted { "a planted mistake, a refused guess's row left among the held ones: " } else { "" },
                         want.len(),
                         match back {
@@ -665,6 +673,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
                             Back::Again => format!(", {sent} sent back in the middle and run again"),
                             Back::Swapped(_) => format!(", {sent} sent back in the middle and swapped to the host"),
                         },
+                        alike(&theirs, &ours, &got),
                     ),
                 );
             }
@@ -686,9 +695,9 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
                 continue;
             }
             for users in [4usize, 8] {
-                let (want, _, _) = replies_of(plain, users, true, ahead, Back::No, Guessed::No)?;
+                let (want, ..) = replies_of(plain, users, true, ahead, Back::No, Guessed::No)?;
                 let was = guess.held_done();
-                let (got, _, [_, guessed, kept]) = replies_of(&mut guess, users, true, ahead, Back::No, Guessed::From(&want))?;
+                let (got, _, [_, guessed, kept], _) = replies_of(&mut guess, users, true, ahead, Back::No, Guessed::From(&want))?;
                 let ((again, wrote), n) = (since(&guess, &was), differ(&want, &got));
                 let (is, cuts) = (guess.held_done(), want.iter().zip(&got).all(|(a, b)| a.cuts.len() == 1 && a.cuts == b.cuts));
                 let (refused, turned) = (is.refused - was.refused, is.turned - was.turned);
