@@ -154,7 +154,7 @@ while read -r org _; do
     curl -sf --retry 3 "$api?author=$org&sort=createdAt&direction=-1&limit=100&expand[]=createdAt&expand[]=safetensors&expand[]=gated" \
         > "$work/list.json" || { echo "$org: the Hub's list could not be read" >&2; continue; }
     jq -r --arg since "$since" '.[] | select(.createdAt >= $since and .safetensors != null) | "\(.createdAt) \(.id) \(.gated)"' "$work/list.json"
-done < "$orgs" | sort -r | head -n "$max" > "$work/releases.txt"
+done < "$orgs" | sort -r | sed -n "1,${max}p" > "$work/releases.txt"
 
 count=$(wc -l < "$work/releases.txt" | tr -d ' ')
 {
@@ -198,13 +198,13 @@ while read -r created repo gated; do
             outcome=refused
             why=$(sed -n 's/^Does not describe: //p' "$work/intake.txt" | head -n 1 | sed 's/, and its files are not recognised without one:.*//' | cut -c1-200)
             what="refused: ${why//|/\\|}"
-            # (what kept it from being recognised, each line, below the table)
+            # (what kept it from being recognised, each line, below the table; no `head`: it stops reading early, which fails the lines before it on a runner)
             {
                 echo "<details><summary>$repo: refused</summary>"
                 echo
                 echo '```'
                 sed -n '/^Does not describe: /p; /^Not recognised from its files either/,/^[A-Z]/p; /^Config keys its family.s builder does not understand/,/^[A-Z]/p' "$work/intake.txt" \
-                    | grep -v '^No builder takes this model type' | head -n 60 | cut -c1-400
+                    | sed '/^No builder takes this model type/d' | sed -n '1,60p' | cut -c1-400
                 echo '```'
                 echo
                 echo "</details>"

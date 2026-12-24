@@ -6316,6 +6316,7 @@ pub(crate) mod tests {
     pub fn add<B: ModelStep>(s: &mut Sched<B>, prompt: Vec<u32>, max_new: usize) -> (Receiver<Ev>, Arc<AtomicBool>) {
         let (tx, rx) = channel();
         let abort = Arc::new(AtomicBool::new(false));
+        crate::otel::adopt(&abort); // (the request `otel::with_caller` names, where a test follows one: as the server sends a sequence)
         s.submit(Submit {
             prompt,
             reply: reply(max_new),
@@ -7886,7 +7887,12 @@ pub(crate) mod tests {
         let col = otel::testing::installed();
         let _ = crate::runtime::context::Context::process().figures.model.set("fake/model".into());
         let mut s = Sched::new(Fake::new(64, 32), 4);
-        let (rx, _) = add(&mut s, prompt(5, 57), 6);
+        // another request with a prompt as long goes first: a request is found by its name, as the tests beside this one send their spans to the same collector
+        let (other, _) = add(&mut s, prompt(4, 57), 9);
+        run(&mut s);
+        assert_eq!(collect(&other).0.len(), 9);
+        let named = otel::Caller { request: Some("sched-trace-1".into()), ..otel::Caller::default() };
+        let (rx, _) = otel::with_caller(Some(named), || add(&mut s, prompt(5, 57), 6));
         run(&mut s);
         let (tokens, f) = collect(&rx);
         assert_eq!((tokens.len(), f), (6, Finish::Length));
@@ -7901,11 +7907,12 @@ pub(crate) mod tests {
         let attr = |sp: &serde_json::Value, k: &str| sp["attributes"].as_array().and_then(|a| a.iter().find(|x| x["key"] == k).map(|x| x["value"].clone()));
         let root = all
             .iter()
-            .find(|sp| sp["name"] == "glyd.request" && attr(sp, "glyd.prompt_tokens").is_some_and(|v| v["intValue"] == "57"))
+            .find(|sp| sp["name"] == "glyd.request" && attr(sp, "gen_ai.request.id").is_some_and(|v| v["stringValue"] == "sched-trace-1"))
             .expect("the sequence's request span");
+        let of = |k: &str| attr(root, k).unwrap();
         assert_eq!(
-            (attr(root, "glyd.generated_tokens").unwrap()["intValue"].as_str(), attr(root, "glyd.finish_reason").unwrap()["stringValue"].as_str()),
-            (Some("6"), Some("length"))
+            (of("glyd.prompt_tokens")["intValue"].as_str(), of("glyd.generated_tokens")["intValue"].as_str(), of("glyd.finish_reason")["stringValue"].as_str()),
+            (Some("57"), Some("6"), Some("length"))
         );
         let parts: Vec<&str> =
             all.iter().filter(|sp| sp["traceId"] == root["traceId"] && sp["parentSpanId"] == root["spanId"]).map(|sp| sp["name"].as_str().unwrap()).collect();
