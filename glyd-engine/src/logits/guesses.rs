@@ -1055,6 +1055,8 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let mut kept = Vec::new();
         let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
         let mut s = Sched::new(step, slots).keeping(true);
+        // (every guess run, whatever the steps took: replies with none can have a draft head found slower than plain steps, which are then launched ahead with no guesses in them)
+        s.heads_most(Some(usize::MAX));
         for (salt, reply) in [(1u64, &undrafted), (2, &greedy)] {
             let got = ask(&mut s, &few, &Reply { max_new: 2 * BOUNDARY, ..reply.clone() }, 0, salt)?;
             // (the second run guesses from the first's replies, so that states are kept after drafts that were the model's own and gone back to after those that were not)
