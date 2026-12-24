@@ -8130,7 +8130,7 @@ pub(crate) mod tests {
 
     /// A draft head beside steps launched ahead. A few plain steps are timed first, launched before the ones before them land, and the head reads their rows after the last: every row once and in order.
     /// A head that falls behind plain steps is left: the sequences that run have plain steps launched ahead from then on. A request that then comes alone has it from its prompt on, for it was left with
-    /// four; where it falls behind there too, it reads nothing of a request that comes later. The replies are the ones with none, always.
+    /// four; of four that come later it reads no more once they run in one step. The replies are the ones with none, always.
     #[test]
     fn a_draft_head_that_falls_behind_plain_steps_is_left() {
         for (known, overlap) in [(None, true), (None, false), (Some(1.0), true), (Some(1.0), false), (Some(1e15), true)] {
@@ -8144,14 +8144,15 @@ pub(crate) mod tests {
                 // (rows that cost nothing: by a made-up model's own times its guesses may be worth nothing for so long that the head stops reading)
                 (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
             }
-            let ps: Vec<Vec<u32>> = (0..6).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+            let ps: Vec<Vec<u32>> = (0..9).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
             let mut rx: Vec<_> = ps[..4].iter().map(|p| add(&mut s, p.clone(), 100).0).collect();
             run(&mut s);
             let read: usize = s.be.follows.iter().sum();
             let left = [1, 4].map(|users| !s.worth.on(users));
-            let alone = [4, 5].map(|k| {
+            // (one that comes alone, then four at once again)
+            let [alone, four] = [4..5, 5..9].map(|some| {
                 let before: usize = s.be.follows.iter().sum();
-                rx.push(add(&mut s, ps[k].clone(), 100).0);
+                rx.extend(ps[some].iter().map(|p| add(&mut s, p.clone(), 100).0));
                 run(&mut s);
                 s.be.follows.iter().sum::<usize>() - before
             });
@@ -8162,9 +8163,11 @@ pub(crate) mod tests {
             match known {
                 Some(ns) if ns < 2.0 => {
                     assert!(read < every && left == [false, true], "{read} of {every} rows read, left with one and with four: {left:?}");
+                    // (of the four that come later the first two are the head's until they run in a step of four: their prompts and little more)
+                    let later: usize = ps[5..].iter().map(|p| p.len() + 99).sum();
                     assert!(
-                        alone[0] >= ps[4].len() && alone[0] < ps[4].len() + 99 && alone[1] == 0 && !s.worth.on(1),
-                        "rows read of the requests that came alone: {alone:?}"
+                        alone >= ps[4].len() && 4 * four < later && !s.worth.on(4),
+                        "{alone} rows read of the request alone, {four} of the {later} of four"
                     );
                     assert_eq!(s.be.ahead > 100, overlap, "{} steps launched ahead", s.be.ahead);
                 }
