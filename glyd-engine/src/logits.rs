@@ -11615,7 +11615,7 @@ fn planned_for(case: &str, level: &str, users: usize) -> Result<(crate::plan::Lo
                 let gpu = l.first_gpu(c.placement.as_ref());
                 (l, gpu)
             })
-            .ok_or_else(|| Error(format!("the planner has no plan of the loader for the random {case} model (an estimate alone)")))
+            .ok_or_else(|| Error(format!("the planner has no plan of the loader for the random {case} model (an estimate alone): {}", f.plan.notes.join("; "))))
     })();
     let _ = std::fs::remove_dir_all(&dir);
     got
