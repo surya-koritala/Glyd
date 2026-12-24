@@ -612,7 +612,7 @@ SDKs shape them (`glyd-engine/src/server/platforms.rs`), and no deploy (SageMake
   negative, is refused here too) and an estimate of what its answers may come to is made (its prompts times `n` times its most tokens, the
   log-probabilities listed, an echo): a request whose estimate passes the budget is refused at once (400). The estimate is a cheap early refusal, not the
   limit. An instance may ask for at most 4 choices, a request for at most 64 in all; `prompt_logprobs` (and `echo` with `logprobs`, which asks for
-  them) is not answered on these routes (400): they are made one prompt token a step where the count does not see them come.
+  them) is not answered on these routes (400): the count of a request's tokens does not see their cost.
 - A prediction or an inference is a request for a reply as the API's are: the bounds of the queue and of concurrent requests
   (`--max-concurrent-requests`, `--max-queued-requests`, `--max-queued-tokens`, `--kv-free-floor`) hold it, it counts as one request in flight, and an
   embedding model refuses it. Its instances (or texts) run one after another, at most 64, and before each the bounds are read again (a request of many
@@ -1416,9 +1416,9 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 - How many likeliest tokens a place's log-probabilities may list (`top_logprobs`, a plain completion's `logprobs`, `prompt_logprobs`): 20 unless the server
   was started with `--max-logprobs N` (vLLM's flag; `max_logprobs` in the config file, `GLYD_MAX_LOGPROBS`), which `/v1/glyd/info` says in
   `defaults.max_logprobs`. A request past it is refused in vLLM's words (`Requested sample logprobs of 30, which is greater than max allowed: 20`), as is
-  `-1` (the whole vocabulary). Up to 64 at a place come from the GPU's largest logits; past 64 a step of such a request reads the model's whole row, which is
-  slower. vLLM's `--max-logprobs -1` (no cap, so a request may ask for the whole vocabulary) is refused at the start: each token would carry a list of the
-  vocabulary's size, megabytes of JSON a token, read from the whole row each step.
+  `-1` (the whole vocabulary). Up to 64 at a place come from the GPU's largest logits; past 64 a step of such a request reads the model's whole row, and a
+  prompt's log-probabilities the whole row of each of its tokens, which is slower. vLLM's `--max-logprobs -1` (no cap, so a request may ask for the whole
+  vocabulary) is refused at the start: each token would carry a list of the vocabulary's size, megabytes of JSON a token, read from the whole row each step.
 - `logprob_token_ids: [ids]` (vLLM's field, with `logprobs`): each place's log-probabilities list the chosen token's, then each id asked for once, in place of
   the likeliest (a chat's `top_logprobs`, a plain completion's `top_logprobs` object), of the model's row as the others are: their logits are gathered where
   the GPU makes the row's candidates, else the row is read. Refused in vLLM's words: without `logprobs`, more than 256 ids, an id outside the vocabulary.
@@ -1440,8 +1440,13 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token past the 64
   likeliest of its place is ranked 65, the least its rank can be, where the GPU gives those alone) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
   own `prompt_logprobs`. A plain completion's `echo` with `logprobs` takes the same path: its `logprobs` list the prompt's tokens first, the first with `null`.
-  Such a prompt is read whole and a token a step, since a block found in the cache holds no logits: it costs a decode step for each of its tokens, and its first
-  choice reads it for all of a prompt's choices. A streamed request that asks for them is refused (400). Each token is named `token_id:N` where the request says
+  Such a prompt is read whole, since a block found in the cache holds no logits, in its own prompt passes with the model's head on every row: the figures
+  are those passes', the reply after them is the one the request has without the option, and the first choice reads the prompt for all of its choices. The
+  passes hold that prompt alone, and shorter pieces of it while other requests' replies are written, so those go on between them: such a reply waits about
+  as long for one as for a plain prompt's pass, and longer where more than 64 likeliest tokens a place are asked for. A piece of another size may give a
+  figure other last bits: the same text scored on a quiet server and on a busy one may differ slightly, as a plain prompt's reply may. With
+  `--exact-replies`, and for a model over several GPUs, the prompt is read a token a step instead, a decode step for each of its tokens, and the server's
+  log says so once. A streamed request that asks for them is refused (400). Each token is named `token_id:N` where the request says
   `return_tokens_as_token_ids`, or where the server was started with `--return-tokens-as-token-ids` and the request does not say otherwise
   (`defaults.return_tokens_as_token_ids` in /v1/glyd/info): every token is then had back from its id, a piece of a character too.
 - `continue_final_message: true` (vLLM's field; a chat's) leaves the conversation's last message open: the reply goes on with it, a prefill of the answer. The
