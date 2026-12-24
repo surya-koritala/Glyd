@@ -1,0 +1,1 @@
+- An idle server no longer wakes the processor 20 times a second to see whether it was told to stop: the thread that waits for SIGTERM sleeps until the signal comes (macOS and Linux).
