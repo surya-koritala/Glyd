@@ -6120,8 +6120,10 @@ impl Dyn {
         let several = self.drafts_several();
         let alone = self.drafts_alone() || several && crate::sched::ModelStep::draft_rows(self, 1, false) > 1;
         crate::draft::Drafted::of(self.seqs.len(), alone, several, || match self.seqs.len() {
-            0 | 1 => "this model's recurrent states are not gone back in, so a reply that runs alone is made a token a step".into(),
-            _ => "the memory planned for the conversations has no room for the model's states after a guess (more context or more users make it)".into(),
+            // (its recurrent states are not gone back in, and one sequence has no places to keep them in)
+            0 | 1 => "this model cannot take a wrong guess back".into(),
+            // (the places are an eighth of the pools at most, `places::count`, which a plan of a longer context or of more users makes larger)
+            _ => "the conversations' memory is too small for guesses beside them (a longer --context or more --users makes it larger)".into(),
         })
     }
 
