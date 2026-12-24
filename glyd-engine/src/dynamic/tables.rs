@@ -780,9 +780,8 @@ mod tests {
         let ck = Checkpoint::open(&dir).unwrap();
         let it = Item { members: vec!["t.0".into(), "t.1".into(), ZERO_ROWS.into()], rows: rows + 9, cols };
         let ids: Vec<u64> = (0..5000u64).map(|i| i.wrapping_mul(48271) % (rows as u64 + 9)).chain([7, 7, rows as u64 + 8]).collect();
+        // (only pages the disk has are let go: `write_safetensors` has waited for the disk, and Windows refuses that of a file opened for reading)
         let file = std::fs::File::open(dir.join("model.safetensors")).unwrap();
-        // (only pages the disk has are let go)
-        file.sync_all().unwrap();
         for (on_disk, waits, held) in [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (true, false, true)] {
             let table = HostTable::open(&ck, &it, &mut HashMap::new()).unwrap();
             if waits {
