@@ -3527,13 +3527,14 @@ impl Dyn {
         let k35 = Kern35::load(&dev)?;
         let kmamba = KernMamba2::load(&dev)?;
         let kconv = KernShortConv::load(&dev)?;
-        let ka = attn::KernAttn::load(&dev)?;
+        let mut ka = attn::KernAttn::load(&dev)?;
         let skinny = crate::skinny::SkinnyKern::load(&dev)?;
         let ch = o.chunk.max(1);
         let rows_out = draft.as_ref().map_or(1, |x| x.k + 1);
         let ctx = o.ctx.div_ceil(16) * 16;
         let d = &big.d;
         let ops = || d.layers[stage.layers.0..stage.layers.1].iter().flatten();
+        ka.first_rows(ops().filter_map(|op| if let Op::Attn(a) = op { Some((a.d, a.nq)) } else { None }))?;
         let rings_used: std::collections::HashSet<usize> = ops().flat_map(Op::rings).collect();
         let whole = stage.first && stage.last;
         let (mut ring_off, mut ring_cap, mut at, mut at_v) = (Vec::new(), Vec::new(), 0u64, 0u64);

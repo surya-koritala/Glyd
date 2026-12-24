@@ -556,6 +556,7 @@ fn cuts(dy: &mut Dyn, id: &str, most: usize, vocab: usize) -> Result<Option<std:
         raw.extend(pooled);
         Ok((out, raw))
     };
+    let before = dy.whole_took().unwrap_or(0);
     let want = run(dy, &[&[(0, n)]])?;
     let mut at: Vec<usize> = vec![whole / 2, whole - 1, whole, whole + 1, (whole + n) / 2];
     at.retain(|&c| c > 1 && c + 1 < n);
@@ -573,10 +574,14 @@ fn cuts(dy: &mut Dyn, id: &str, most: usize, vocab: usize) -> Result<Option<std:
         hold(format!("cut at {c}"), &run(dy, &[&[(0, c)], &[(c, n - c)]])?);
     }
     hold("beside another sequence's rows".into(), &run(dy, &[&[(n, BESIDE), (0, n)]])?);
+    let (took, runs) = (dy.whole_took().unwrap_or(0) - before, at.len() + 2);
+    if took != runs * whole {
+        apart.push(format!("{took} rows took plain attention in {runs} runs, where {whole} of each are under the indexer's budget"));
+    }
     dy.reset()?;
     let head = format!("{id:11} {:22} a prompt of {n} rows, its indexer leaving tokens out from position {whole} on", format!("L{l} attention"));
     Ok(Some(match apart.is_empty() {
-        true => Ok(format!("{head}: the same to the bit whole, cut at {at:?} and beside another sequence's rows")),
+        true => Ok(format!("{head}, {took} rows by plain attention: the same to the bit whole, cut at {at:?} and beside another sequence's rows")),
         false => Err(format!("{head}: {}", apart.join("; "))),
     }))
 }

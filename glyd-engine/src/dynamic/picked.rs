@@ -109,6 +109,8 @@ pub(super) struct PickRun {
     pub ones: Buf,
     /// The positions whose rows read every token up to their own, whatever the scores (`IdxPick::whole_below`, the same for every layer of the model).
     pub whole: usize,
+    /// How many layers' prompt rows have taken plain attention for it so far (`Dyn::whole_took`).
+    pub took: std::cell::Cell<usize>,
 }
 
 impl PickRun {
@@ -136,6 +138,7 @@ impl PickRun {
             cnt: Buf::new(ch * 4)?,
             ones,
             whole: first.whole_below().unwrap_or(0),
+            took: std::cell::Cell::new(0),
         }))
     }
 }
@@ -820,9 +823,16 @@ impl Dyn {
         }
     }
 
+    /// How many prompt rows have read every token up to their own by plain attention so far, each layer's counted (`whole_rows`), for a check to say that the thing it holds ran.
+    /// None: the model has no indexer that keeps every token of its first rows.
+    #[cfg(feature = "dev")]
+    pub(crate) fn whole_took(&self) -> Option<usize> {
+        self.picks.as_ref().filter(|r| r.whole > 1).map(|r| r.took.get())
+    }
+
     /// How many of the first of n rows of one sequence are a prompt's that read every token up to their own (`PickRun::whole`). They take plain attention, the kind's own
     /// for prompts, which reads the keys and values once for many rows, where the picks' kernel reads them again for each. By a row's position alone, so that a prompt read
-    /// in other pieces, or beside other sequences, has the same kernel for the same row (kindcheck cuts one there). No row that decodes: each is its own sequence's, with
+    /// in other pieces, or beside other sequences, has the same kernel and the same sums for the same row (`KernAttn::prompt`; kindcheck cuts one there). No row that decodes: each is its own sequence's, with
     /// nothing to share. Nor in a captured graph, which runs again at other positions.
     fn whole_rows(&self, p: &Part, n: usize) -> usize {
         match &self.picks {
@@ -854,10 +864,11 @@ impl Dyn {
         self.ka.prep(s, &x, a.nq + a.nk)?;
         let past = self.whole_rows(p, n);
         if past > 0 {
+            r.took.set(r.took.get() + past);
             let mut w = x;
             (w.n, w.kpos, w.out) = (past as i32, pos, p.slot(Slot::Att) + self.rows_before(a.nq * a.d));
             w.gate = a.gate.map_or(0, |g| x.src + (g.off * 2) as u64);
-            self.ka.prompt(&self.lib, s, &w, self.start.get())?;
+            self.ka.prompt(&self.lib, s, &w, self.start.get(), true)?;
         }
         if past == n {
             return self.mark("attention (the indexer's picks)");
