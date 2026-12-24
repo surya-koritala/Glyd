@@ -581,7 +581,7 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "doctor",
-        args: "[--bundle [FILE]] [--no-logs] [--report [MODEL ...]]",
+        args: "[--short] [--bundle [FILE]] [--no-logs] [--report [MODEL ...]]",
         summary: "what this computer has for running models, each check with the line that fixes it",
         detail: "--bundle writes the same as one file to attach to an issue. --report prints a short report to share in public: the computer's lines, the models named and the latest crash record (glyd run, serve or service ended by a panic or an engine error: written in the state folder, the last 5 kept, GLYD_NO_CRASH_RECORD=1 turns it off), with no folder, token, prompt or other model's name; it is sent nowhere.",
         flags: &[],
@@ -589,6 +589,7 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("bundle", "[FILE]", "the same as one file to attach to an issue (glyd-doctor-DATE.json where no FILE is named)"),
             Flag::new("no-logs", "", "the bundle without the service's logs"),
             Flag::new("report", "", "a short report to share in public: the computer's lines, the MODELs named after it and the latest crash record"),
+            Flag::new("short", "", "a few lines: the GPU, the memory and the disk, and in full only what there is to fix"),
         ],
     },
     Cmd {
@@ -1176,14 +1177,86 @@ fn flag_usage(f: &Flag) -> String {
     }
 }
 
-/// The command lines of `glyd --help`: one for each command, its summary beside it.
-pub fn overview() -> String {
-    let left: Vec<String> = CMDS.iter().map(|c| format!("glyd {} {}", c.name, c.args).trim_end().to_string()).collect();
-    let w = left.iter().map(String::len).max().unwrap_or(0);
-    let mut s = String::new();
-    for (l, c) in left.iter().zip(CMDS) {
-        s.push_str(&format!("       {l:<w$}  {}\n", c.summary));
+/// `text` cut into lines of at most `width` characters, between words.
+fn lines_of(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(l) if l.chars().count() + 1 + word.chars().count() <= width => {
+                l.push(' ');
+                l.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
     }
+    lines
+}
+
+/// The command lines of `glyd --help` and `glyd help --all`: each command with its summary beside it, within 80 columns.
+pub fn overview() -> String {
+    let mut s = String::new();
+    for c in CMDS {
+        let usage = lines_of(&format!("glyd {} {}", c.name, c.args), 74).join("\n      ");
+        let summary = lines_of(c.summary, 44).join(&format!("\n{:36}", ""));
+        // (a command line longer than its column has the summary under it)
+        let gap = if usage.len() <= 32 { " ".repeat(34 - usage.len()) } else { format!("\n{:36}", "") };
+        s.push_str(&format!("  {usage}{gap}{summary}\n"));
+    }
+    s
+}
+
+/// What `glyd` alone and `glyd help` say (`first_screen`): the commands a new user needs, by what they are for, each in a few words (the table's summaries are the
+/// whole list's and the manual page's).
+#[allow(clippy::type_complexity)]
+const FIRST: &[(&str, &[(&str, &str, &str)])] = &[
+    (
+        "Run a model",
+        &[
+            ("run", "MODEL", "chat with a model, in this terminal and in a browser"),
+            ("serve", "MODEL", "the OpenAI-compatible API and the chat page"),
+            ("connect", "[TOOL]", "what to give a program so that it uses that server"),
+        ],
+    ),
+    (
+        "The models on this computer",
+        &[
+            ("pull", "MODEL", "download a model"),
+            ("ls", "", "the models downloaded (--all: the ones to choose from)"),
+            ("rm", "MODEL", "remove a model, and what was made from it"),
+        ],
+    ),
+    (
+        "This computer",
+        &[
+            ("fit", "MODEL", "what a run would do here, before any download"),
+            ("doctor", "", "what is here for running models, and how to fix it"),
+            ("service", "", "the background service: models load on request"),
+            ("update", "", "move glyd to the latest release"),
+        ],
+    ),
+];
+
+/// The first screen, within 80 columns: `FIRST`'s commands and how to see the rest. `engine`: an engine is here (linked, or a program of its own); where there is
+/// none, this program compresses files, and says so and how to get the engine.
+pub fn first_screen(engine: bool) -> String {
+    let row = |usage: &str, text: &str| format!("  {:<24}{text}\n", usage.trim_end());
+    let mut s = String::new();
+    if engine {
+        s.push_str("Glyd: LLM weights compressed without loss, and the engine that runs them\n");
+        for (title, commands) in FIRST {
+            s.push_str(&format!("\n{title}\n"));
+            s.extend(commands.iter().map(|(name, args, text)| row(&format!("glyd {name} {args}"), text)));
+        }
+        s.push_str("\nMODEL is a short name (granite4.2:3b) or a Hugging Face repo (ORG/NAME).\n\n");
+    } else {
+        s.push_str(
+            "Glyd: compression for files. This program has no engine to run models with:\n`glyd run MODEL` says how to get one here.\n\nFiles\n  \
+             glyd compress FILE -o FILE.glyd\n  glyd decompress FILE.glyd -o FILE\n\n",
+        );
+        s.push_str(&row("glyd help compress", "the levels, and every option"));
+    }
+    s.push_str(&row("glyd help COMMAND", "more of one command, and its flags"));
+    s.push_str(&row("glyd help --all", if engine { "every command, and the options for files" } else { "every command" }));
     s
 }
 
@@ -1744,9 +1817,35 @@ mod tests {
                 && s.contains("    --context N  "),
             "{s}"
         );
+        // (each command with all of its words, however its lines are cut, and no line past 80 columns)
         let o = overview();
-        assert_eq!(o.lines().count(), CMDS.len());
-        assert!(o.contains("glyd run MODEL[:LEVEL]") && o.contains("chat with a model in the terminal"), "{o}");
+        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let all = words(&o);
+        for c in CMDS {
+            assert!(all.contains(&words(&format!("glyd {} {} {}", c.name, c.args, c.summary))), "{}: {o}", c.name);
+        }
+        assert_eq!(o.lines().filter(|l| l.starts_with("  glyd ")).count(), CMDS.len(), "{o}");
+        assert!(o.lines().all(|l| l.chars().count() <= 80), "{o}");
+    }
+
+    /// `glyd` alone: about ten commands, each one of the table's with an argument the table gives it, within 80 columns and a terminal's 24 lines, and how to see
+    /// the rest. With no engine here it is about files, and names no command that would only say that the engine is missing but the one that says how to get it.
+    #[test]
+    fn the_first_screen_is_short_and_names_commands_of_the_table() {
+        let s = first_screen(true);
+        let named: Vec<(&str, &str, &str)> = FIRST.iter().flat_map(|g| g.1.iter().copied()).collect();
+        assert!(named.len() <= 12, "{}", named.len());
+        for (name, args, text) in named {
+            let c = cmd(name).unwrap_or_else(|| panic!("{name} is no command of the table"));
+            assert!(c.args.contains(args) && s.contains(&format!("  glyd {name}")) && s.contains(text), "{name} {args}: {s}");
+        }
+        for s in [&s, &first_screen(false)] {
+            assert!(s.lines().all(|l| l.chars().count() <= 80 && l.trim_end() == l) && s.lines().count() <= 24, "{s}");
+            assert!(s.contains("glyd help --all") && s.contains("glyd help COMMAND"), "{s}");
+        }
+        let files = first_screen(false);
+        assert!(files.contains("glyd compress FILE -o FILE.glyd") && files.contains("`glyd run MODEL` says how to get one"), "{files}");
+        assert!(!files.contains("glyd serve") && !files.contains("glyd doctor"), "{files}");
     }
 
     #[test]

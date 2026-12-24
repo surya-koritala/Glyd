@@ -1,7 +1,7 @@
 # Glyd's installer for Windows x86_64:   irm https://getglyd.com/install.ps1 | iex
 #
 # Installs glyd.exe (Glyd's engine linked in: `glyd run`, `serve`, `pull`, `fit`, `doctor`) and its GPU libraries (CUDA 13 and CUDA 12) from the release's zip, checked against the
-# sha256 the release lists, under %LOCALAPPDATA%\Glyd, puts that folder on your user PATH, and ends with `glyd doctor`. No admin rights, no Python. It needs an NVIDIA GPU (Turing or
+# sha256 the release lists, under %LOCALAPPDATA%\Glyd, puts that folder on your user PATH, and ends with what `glyd doctor` finds, in short. No admin rights, no Python. It needs an NVIDIA GPU (Turing or
 # newer) with driver 535 or newer (570 for Blackwell). The download is not code-signed (Windows SmartScreen may ask): docs/verify-releases.md says how to check it instead.
 #
 #   $env:GLYD_VERSION      the release to install (default below)
@@ -138,14 +138,29 @@ else {
             $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
             if (($userPath -split ';') -notcontains $Home_) {
                 [Environment]::SetEnvironmentVariable('Path', (($userPath, $Home_) -join ';').Trim(';'), 'User')
-                Say "$Home_ is now on your user PATH: open a new terminal to use glyd"
+                $added = $true
             }
             if (($env:Path -split ';') -notcontains $Home_) { $env:Path = "$env:Path;$Home_" }
         }
-        Say 'Checking this machine (glyd doctor)'
-        & (Join-Path $Home_ 'glyd.exe') doctor
-        if ($LASTEXITCODE -eq 0) { Say 'Next: glyd run granite4.2:3b (glyd ls --all lists the models of the last six months; glyd pull MODEL downloads without running)' }
-        else { Say 'Fix the lines marked NO above, then run: glyd doctor' }
+        $exe = Join-Path $Home_ 'glyd.exe'
+        # (nvidia-smi comes with NVIDIA's driver: without one the CPU backend runs the models, and whether this computer's memory holds one is asked first. Asked before
+        # doctor, whose exit code is the last one here, for a script that reads $LASTEXITCODE)
+        $gpu = $false
+        if (Get-Command nvidia-smi -CommandType Application -ErrorAction SilentlyContinue) { nvidia-smi -L | Out-Null; $gpu = $LASTEXITCODE -eq 0 }
+        # (a few lines and in full only what there is to fix; all of it from a release that has no short form, up to 0.43.0)
+        if ((& $exe help doctor | Out-String) -match '--short') { Say 'This computer (glyd doctor says all of it):'; & $exe doctor --short }
+        else { Say 'This computer:'; & $exe doctor }
+        $ready = $LASTEXITCODE -eq 0
+        # The command to type next, as it works when it is copied into this window: by its path where typing glyd reaches another program or none ($env:GLYD_NO_PATH)
+        $reached = Get-Command glyd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $path = $exe -replace "'", "''"
+        $glyd = if ($reached -and $reached.Source -eq $exe) { 'glyd' } else { "& '$path'" }
+        $next, $said = if (-not $ready) { "$glyd doctor", 'Do what each fix: line above says first: this then checks again.' }
+            elseif ($gpu) { "$glyd run granite4.2:3b", "glyd ls --all lists the models of the last six months, and glyd pull MODEL`ndownloads one without running it." }
+            else { "$glyd fit granite4.2:3b", "It says whether that model fits this computer's memory. glyd run granite4.2:3b`nthen runs it on the CPU (correct and slow), or on an NVIDIA GPU once its driver is here." }
+        Say 'Next:'
+        Write-Host "`n    $next`n`n$said"
+        if ($added) { Write-Host "Where glyd is not found, open a new terminal: $Home_ is on your user PATH now." }
     }
     finally {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Tmp

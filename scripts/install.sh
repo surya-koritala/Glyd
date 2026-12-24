@@ -3,7 +3,7 @@
 #
 # On Linux with an NVIDIA GPU (x86_64 or aarch64) it installs Glyd: the compression program and Glyd's engine (Rust, no Python: `glyd run`, `serve`,
 # `pull`, `fit` and the rest), from the release's tarballs, each checked against the sha256 the release lists and its signature; it sets up the
-# background service and ends with `glyd doctor`. On a Mac (Apple silicon) it installs the release's glyd for the Mac, checked the same way, whose
+# background service and ends with what `glyd doctor` finds, in short, and the command to type next. On a Mac (Apple silicon) it installs the release's glyd for the Mac, checked the same way, whose
 # engine (linked in) runs dense models on the Apple GPU (from 0.41.0) and the others on the CPU backend (correct and slow). On a Linux machine with no
 # NVIDIA GPU, or one older than the engine runs on (Turing or newer), it installs the compression program (glyd FILE -o OUT), and with --engine=cpu
 # Glyd's engine too, which runs models there on the CPU backend. On Linux it says first, in one line, the GPU it found (its name, its driver and its
@@ -106,16 +106,39 @@ verify_signature() {
   say "Signature of $3 checked (Sigstore, signed by Glyd's release workflow)"
 }
 
-# Where another glyd comes first on PATH than $1/glyd, the one just installed (an earlier release's Python tool, a pip install of glyd, or a program
-# of another's): say what to do about it. $2 is a command to try by its path.
-check_first() {
+# Whether typing glyd reaches the one just installed ($bin/glyd).
+glyd_reached() {
   first=$(command -v glyd 2>/dev/null || true)
-  [ -n "$first" ] || return 0
-  if [ "$first" = "$1/glyd" ] || [ "$first" -ef "$1/glyd" ] 2>/dev/null; then return 0; fi
-  warn "another glyd comes first on your PATH: $first. Typing glyd reaches that one, not $1/glyd, the one just installed."
-  warn "  Put its folder first: add this line to your shell's startup file (~/.zshrc for zsh, ~/.bashrc for bash) and open a new terminal:"
-  warn "      export PATH=\"$1:\$PATH\""
-  warn "  Or run it by its path:  $1/glyd $2"
+  [ "$first" = "$bin/glyd" ] || { [ -n "$first" ] && [ "$first" -ef "$bin/glyd" ]; } 2>/dev/null
+}
+
+# Where another glyd comes first on PATH (an earlier release's Python tool, a pip install of glyd, or a program of another's): said here, and next_is says last what to do.
+check_first() {
+  if glyd_reached || [ -z "$first" ]; then return 0; fi
+  warn "another glyd comes first on your PATH: $first. Typing glyd reaches that one, not $bin/glyd, the one just installed, until $bin comes first."
+}
+
+# The last words of an install: the command to type next ($1), and what there is to say of it (the lines after it). Where typing glyd does not reach the one just installed
+# (its folder is not on PATH, or another's comes first), the line that puts the folder first is said before the command, so that the two work as they are copied, and after
+# it how every new terminal has it.
+next_is() {
+  puts_first="export PATH=\"$bin:\$PATH\""
+  say "Next:"
+  echo
+  glyd_reached || printf '    %s\n' "$puts_first"
+  printf '    %s\n\n' "$1"
+  shift
+  printf '%s\n' "$@"
+  if glyd_reached; then return 0; fi
+  case "$os-${SHELL:-}" in
+    *-*/zsh) startup=.zshrc ;;
+    Darwin-*/bash) startup=.bash_profile ;;
+    *-*/bash) startup=.bashrc ;;
+    *)
+      printf '%s\n' "The export line is for this terminal. For every new one, put it in your shell's" "startup file (~/.bashrc for bash, ~/.zshrc for zsh)."
+      return 0 ;;
+  esac
+  printf 'The export line is for this terminal. For every new one:\n\n    echo '\''%s'\'' >> ~/%s\n' "$puts_first" "$startup"
 }
 
 # What install_cli says it installs for the platform $1: on a Mac the release's glyd, whose engine is linked in and runs models on the Apple GPU or
@@ -168,12 +191,8 @@ install_cli() {
   mv "$cli.new" "$cli"
   for f in glyd glyd-store; do ln -sf "$cli/$f" "$bin/$f"; done
   say "$("$bin/glyd" --version | head -n 1) is installed in $cli, linked from $bin (glyd, glyd-store)"
-  case ":$PATH:" in
-    *":$bin:"*) ;;
-    *) say "$bin is not on your PATH. Add this line to your shell's startup file (~/.zshrc for zsh, ~/.bashrc for bash) and open a new terminal:  export PATH=\"$bin:\$PATH\"" ;;
-  esac
-  check_first "$bin" --version
-  [ -n "${engine_follows:-}" ] || say "Next: glyd --help, or glyd FILE -o FILE.glyd."
+  check_first
+  [ -n "${engine_follows:-}" ] || next_is "glyd" "It shows the commands. glyd FILE -o FILE.glyd compresses a file, and" "glyd FILE.glyd -o FILE gives it back."
 }
 
 # Whether Glyd's Python tool of an earlier release is installed here (uv's tool list): the vLLM path, which was removed in v0.36.0. This installer
@@ -356,13 +375,19 @@ uninstall() {
   [ -z "$first" ] || say "Another glyd is still on your PATH: $first (Homebrew's, pip's or one of your own; this installer did not make it)."
 }
 
-# The line that ends an install of the engine for a GPU (`choose` set found: what nvidia-smi gave). Where no GPU answered (--engine=gpu asked for it all the same), doctor's
-# "Everything glyd run needs is here" is true of the CPU backend, which is what a run uses until a GPU and its driver are here: it is said, not glyd run granite4.2:3b.
-next_said() {
-  if [ -z "${found:-}" ]; then
-    echo "No NVIDIA GPU answered here (nvidia-smi), so glyd run uses the CPU backend (correct and slow) until one does. Install the NVIDIA driver (Ubuntu: sudo apt install nvidia-driver-$DRIVER_MIN, then reboot), then run: glyd doctor. Meanwhile glyd fit MODEL says whether a model fits this computer's memory, and glyd run MODEL runs a small one on the CPU."
+# The end of an install of the engine for a GPU: what glyd doctor finds, and the command to type next. Of doctor, a few lines and in full only what there is to fix (--short;
+# all of it from a release that has no short form, up to 0.43.0). Where no GPU answered (`choose` left found empty; --engine=gpu asked for it all the same), doctor's
+# exit status 0 is true of the CPU backend, which is what a run uses until a GPU and its driver are here: it is said, not glyd run granite4.2:3b.
+ended() {
+  if "$bin/glyd" help doctor 2>/dev/null | grep -q -e --short; then short=--short; else short=; fi
+  say "This computer${short:+ (glyd doctor says all of it)}:"
+  if ! "$bin/glyd" doctor $short; then
+    next_is "glyd doctor" "Do what each fix: line above says first: this then checks again."
+  elif [ -z "${found:-}" ]; then
+    say "No NVIDIA GPU answered here (nvidia-smi), so glyd run uses the CPU backend (correct and slow) until one does. Install the NVIDIA driver (Ubuntu: sudo apt install nvidia-driver-$DRIVER_MIN, then reboot), then run: glyd doctor."
+    next_is "glyd fit granite4.2:3b" "It says whether that model fits this computer's memory." "glyd run granite4.2:3b then runs it, on the CPU until a GPU answers."
   else
-    echo "Next: glyd run granite4.2:3b (glyd ls --all lists the models of the last six months; glyd pull MODEL downloads without running)"
+    next_is "glyd run granite4.2:3b" "glyd ls --all lists the models of the last six months, and glyd pull MODEL" "downloads one without running it."
   fi
 }
 
@@ -402,9 +427,10 @@ main() {
     engine_follows=1
     install_cli
     if "$bin/glyd" --version 2>/dev/null | grep -q '^engine: linked'; then
-      say "Next: glyd fit MODEL says whether a model fits this Mac's memory; glyd run MODEL runs it; both say whether the Apple GPU or the CPU does."
+      next_is "glyd fit granite4.2:3b" "It says whether that model fits this Mac's memory, and whether the Apple GPU or" "the CPU runs it. glyd run granite4.2:3b then runs it."
     else
       say "Release $GLYD_VERSION's glyd for the Mac has the compression commands alone: the releases after 0.37.0 link the engine in (GLYD_VERSION=... chooses one)."
+      next_is "glyd" "It shows the commands."
     fi
     return 0
   fi
@@ -413,7 +439,8 @@ main() {
     engine_follows=1
     install_cli
     install_engine
-    say "Next: glyd fit MODEL says whether a model fits this computer's memory; glyd run MODEL runs it on the CPU."
+    # (--device cpu where a GPU answered: a run would take the GPU)
+    next_is "glyd fit granite4.2:3b${found:+ --device cpu}" "It says whether that model fits this computer's memory." "glyd run granite4.2:3b${found:+ --device cpu} then runs it on the CPU (correct and slow)."
   elif [ "$choice" = none ]; then
     install_cli
   elif [ "$arch" = x86_64 ] || [ "$arch" = aarch64 ]; then
@@ -422,12 +449,7 @@ main() {
     install_cli
     install_engine
     driver_check
-    say "Checking this machine (glyd doctor)"
-    if "$bin/glyd" doctor; then
-      say "$(next_said)"
-    else
-      say "Fix the lines marked NO above, then run: glyd doctor"
-    fi
+    ended
   else
     say "There is no prebuilt engine for $arch: glyd run (the local chat) is not available here. The compression commands work."
     install_cli
