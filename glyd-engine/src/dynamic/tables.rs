@@ -315,10 +315,11 @@ impl HostTable {
                 bad.fetch_min(ids[i], Ordering::Relaxed);
             }
         };
-        // (rows held in memory cost less to copy than threads to start: this thread copies them, up to the first that is not held)
+        // (a step's few rows held in memory cost less to copy than threads to start: this thread copies the first FIRST_ROWS, up to one that is not held. Where all of those
+        // are held the others are taken to be, a prompt's thousands, and threads are started for HELD_ROWS each)
         let out = &mut out[..ids.len() * rb];
         let mut first = 0;
-        for (i, o) in out.chunks_mut(rb).enumerate() {
+        for (i, o) in out.chunks_mut(rb).take(FIRST_ROWS).enumerate() {
             let Some(finite) = self.in_memory(ids[i] as usize, o) else { break };
             note(i, finite);
             first = i + 1;
@@ -334,7 +335,8 @@ impl HostTable {
                 false
             }
         };
-        fill(&mut out[first * rb..], rb, now, |i, o| {
+        let each = if first == FIRST_ROWS { HELD_ROWS } else { DISK_ROWS };
+        fill(&mut out[first * rb..], rb, each, now, |i, o| {
             // (a row the disk has just read, by a read again: `Mapping::read_waiting`; through the mapping where there are no such reads)
             if let Some(finite) = self.read(ids[i] as usize, o, true) {
                 return note(first + i, finite);
@@ -360,18 +362,25 @@ impl HostTable {
     }
 }
 
+/// The rows of a gathering that its own thread copies where they are held in memory (`HostTable::gather`): a decode step's rows of 16 sequences and more.
+const FIRST_ROWS: usize = 512;
+
+/// The rows held in memory that a thread is started for, and those that may have to come from the disk.
+const HELD_ROWS: usize = 2048;
+const DISK_ROWS: usize = 64;
+
 /// `out` (items of `size` bytes) filled, by several threads where the items are many: each thread first has `now(i, item i)` fill those of its items whose bytes
 /// are in memory, which asks for the others and says false, and then `f(i, item i)` the others, which waits for the disk. A row of a mapped table that is not in
 /// the page cache is a read from the disk, and all of a pass's asked for before the first is waited for keep the disk busy; a decode step of 16 sequences reads
 /// 256 rows of such a table, a prompt's pass tens of thousands.
 ///
-/// As many threads as the machine runs at once, no more: it is the asking that puts the reads side by side, not a thread waiting for each, and threads past the
+/// A thread for every `each` items, and as many as the machine runs at once, no more: it is the asking that puts the reads side by side, not a thread waiting for each, and threads past the
 /// processor's only take each other's time (measured with rows in the page cache: 128 threads take longer than 16 on a server of 16 cores).
-fn fill(out: &mut [u8], size: usize, now: impl Fn(usize, &mut [u8]) -> bool + Sync, f: impl Fn(usize, &mut [u8]) + Sync) {
+fn fill(out: &mut [u8], size: usize, each: usize, now: impl Fn(usize, &mut [u8]) -> bool + Sync, f: impl Fn(usize, &mut [u8]) + Sync) {
     // (asked once: on Linux each asking reads the control group's files again, which takes longer than a step's few rows from memory)
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let n = out.len() / size.max(1);
-    let threads = (n / 64).clamp(1, *CORES.get_or_init(|| std::thread::available_parallelism().map_or(8, |c| c.get())));
+    let threads = (n / each).clamp(1, *CORES.get_or_init(|| std::thread::available_parallelism().map_or(8, |c| c.get())));
     let part = |first: usize, part: &mut [u8]| {
         let late: Vec<usize> = part.chunks_mut(size).enumerate().filter_map(|(i, o)| (!now(first + i, o)).then_some(i)).collect();
         late.into_iter().for_each(|i| f(first + i, &mut part[i * size..(i + 1) * size]));
@@ -757,7 +766,7 @@ mod tests {
                     is
                 };
                 let waited = AtomicU32::new(0);
-                fill(&mut out, 4, now, |i, o| {
+                fill(&mut out, 4, DISK_ROWS, now, |i, o| {
                     assert!(asked[i].load(Ordering::SeqCst) == 1 && i % there != 0, "row {i} of {n}");
                     waited.fetch_add(1, Ordering::SeqCst);
                     o.copy_from_slice(&row(i));
@@ -803,7 +812,21 @@ mod tests {
         let ids: Vec<u64> = (0..5000u64).map(|i| i.wrapping_mul(48271) % (rows as u64 + 9)).chain([7, 7, rows as u64 + 8]).collect();
         // (only pages the disk has are let go: `write_safetensors` has waited for the disk, and Windows refuses that of a file opened for reading)
         let file = std::fs::File::open(dir.join("model.safetensors")).unwrap();
-        for (on_disk, waits, held) in [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (true, false, true)] {
+        // (held in memory: none of the members, the first, both; the rows in order last, the first thread's all held and later ones not)
+        for (on_disk, waits, held, in_order) in [
+            (false, false, 0, false),
+            (false, true, 0, false),
+            (true, false, 0, false),
+            (true, true, 0, false),
+            (true, false, 1, false),
+            (true, false, 2, false),
+            (true, false, 1, true),
+        ] {
+            let mut ids = ids.clone();
+            if in_order {
+                ids.sort_unstable();
+                assert!((ids[FIRST_ROWS] as usize) < rows / 2 && ids[ids.len() / 2 + 99] as usize >= rows / 2);
+            }
             let table = HostTable::open(&ck, &it, &mut HashMap::new()).unwrap();
             if waits {
                 table.pieces.iter().for_each(|p| p.map.refuse_now());
@@ -813,10 +836,9 @@ mod tests {
             } else {
                 std::fs::read(dir.join("model.safetensors")).unwrap();
             }
-            // (the first member held in memory, the second not: a pass's rows of both)
-            if held {
-                table.pieces[0].held.hold_all();
-                assert!(table.in_memory(7, &mut vec![0u8; cols * 2]).is_some() && table.in_memory(rows - 1, &mut vec![0u8; cols * 2]).is_none());
+            table.pieces.iter().take(held).for_each(|p| p.held.hold_all());
+            for (r, there) in [(7, held > 0), (rows - 1, held > 1)] {
+                assert_eq!(table.in_memory(r, &mut vec![0u8; cols * 2]).is_some(), there);
             }
             let mut got = vec![0xEEu8; ids.len() * cols * 2];
             table.gather(&ids, &mut got).unwrap();
