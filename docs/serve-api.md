@@ -2033,9 +2033,9 @@ KV cache made smaller while another program wants the GPU's memory). It is one m
 two ways by what the model is, and refused in words for the models neither way holds (below). It is off by default, and a server without it runs as
 it did.
 
-Where it is: on NVIDIA GPUs. The CPU backend and a Mac's GPU (Metal) do not have the mode: nothing there checks that a reply is the reply
-alone, so `serve` and `run` with it are refused before the model is loaded, with the backend's name and the setting to leave out. Versions up to
-v0.43.0 started there, said `Exact replies:` and answered `"exact_replies": true` in `/v1/glyd/info`.
+Where it is: on NVIDIA GPUs, and on a Mac's GPU (Metal: On a Mac's GPU, below). The CPU backend does not have the mode: nothing there checks that
+a reply is the reply alone, so `serve` and `run` with it are refused before the model is loaded, with the backend's name and the setting to leave
+out. Versions up to v0.43.0 started on both, said `Exact replies:` and answered `"exact_replies": true` in `/v1/glyd/info`, with nothing to hold it.
 
 Who reads what: `serve` and `service` take the flag, the variable `GLYD_EXACT_REPLIES` (1, true, yes or on) and the config file's
 `exact_replies = true`, in `[global]` or a model's section, a flag over the variable and the variable over the file, as every setting
@@ -2079,6 +2079,12 @@ read a prompt in chunks of one length and hold a context of one length: a row's 
 whole matrix does. Without the mode a slice is cut to fill its GPU, and its sums can differ from one GPU's in their last bits. A model
 whose matrices are held as released in FP8 is refused where they are sliced across the GPUs (its layers cut over them, `--split`, run), as
 the product of that format cuts its sums by the rows it is given. A cluster's machines (`glyd cluster`) do not take the flag.
+
+**On a Mac's GPU** every token, a prompt's too, is computed by the kernels a reply's row takes, which add in one order however many rows they are
+given, and its attention adds as its own position says. So requests are batched, prompts are read beside replies, and a next turn goes on from the
+whole conversation that is kept, its reply too, with the same bits. Prompts are read slower, as their own kernels are not used. When the model
+loads, the server reads a prompt of 150 tokens whole, in parts and beside another sequence, and refuses the mode in words if one bit differs. Longer
+conversations, up to about 3,000 tokens, have been compared bit for bit on an M2; other chips and longer ones have not.
 
 Both ways, a request sent back to wait and run again from its tokens reads its prompt as a prompt and each token it wrote a step, as it
 first ran (by default the tokens it wrote are read in one prompt pass, whose kernels can round otherwise); one swapped to the computer's
@@ -2509,8 +2515,8 @@ the model's server, so that nothing of it stays on the GPU.
 ### Requests at once and the prompt cache on a Mac (the Metal backend)
 
 On the Apple GPU each step decodes a token of up to eight sequences in one pass: the products, the norms and the MLPs run over the sequences
-together, and each sequence's attention reads its own keys and values. A sequence's numbers can differ in their last bits from those it gets
-alone (Exact replies, above).
+together, and each sequence's attention reads its own keys and values. Without `--exact-replies` a sequence's numbers can differ in
+their last bits from those it gets alone (Exact replies, above).
 
 A finished conversation stays in its slot (`--users` slots), in the memory the GPU and the computer share, so nothing is copied to keep it: its
 next turn goes on from the tokens it already ran, and a request that begins with the same system prompt as a kept or running one takes that

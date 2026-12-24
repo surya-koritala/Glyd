@@ -48,8 +48,10 @@ pub(crate) use kvpages::room_of as kv12_room;
 pub(crate) use rows::batch_prefill;
 pub(crate) use rows::exact;
 pub(crate) use rows::exact_held;
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", target_os = "macos"))]
 pub(crate) use rows::exact_refused;
+#[cfg(target_os = "macos")]
+pub(crate) use rows::exact_way_is;
 #[cfg(test)]
 pub(crate) use rows::pool_blocks;
 pub(crate) use rows::seq_blocks;

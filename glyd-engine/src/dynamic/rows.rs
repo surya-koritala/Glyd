@@ -792,6 +792,16 @@ pub fn exact_way_taken() -> Option<ExactWay> {
 
 static EXACT_WAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// The way the model made ready now holds them (`exact_way_taken`): said by an engine of another kind than `Dyn`, a Mac's.
+#[cfg(target_os = "macos")]
+pub(crate) fn exact_way_is(way: ExactWay) {
+    let n = match way {
+        ExactWay::Batched => 1,
+        ExactWay::OneAPass => 2,
+    };
+    EXACT_WAY.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether this process's model holds exact replies: they were asked for (`exact`) and the engine took a way of holding them (`exact_way_taken`). What a
 /// server says of itself.
 pub(crate) fn exact_held() -> bool {
