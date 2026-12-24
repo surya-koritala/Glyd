@@ -10,9 +10,10 @@
 // be all rows of the pass: cut is at least K - 1 wherever the pass has more than one run (src/kern/causal_conv.rs `conv_runs`).
 #pragma once
 
-// H = K - 1 inputs of history (at most M). in(t): row t's input; old(j) and keep(j, v): the state's value j read and written (the oldest first); out(t, s, u): row t's sum from its history s
-// and its own input u, and what is written of it.
-template <int M, typename In, typename Old, typename Keep, typename Out>
+// H = K - 1 inputs of history (at most M). in(t): row t's input; old(j): the state's value j (the oldest first) before the pass; keep(t, j, v): its value j after row t, written after the
+// pass's last row or, with `each` (a decode step's rows of one sequence, all in one run: `RowStates`), after every row; out(t, s, u): row t's sum from its history s and its own input u,
+// and what is written of it.
+template <int M, bool each, typename In, typename Old, typename Keep, typename Out>
 __device__ __forceinline__ void causal_walk(int run, int cut, int n, int H, In in, Old old, Keep keep, Out out) {
     const int t0 = run * cut, t1 = min(n, t0 + cut);
     float s[M];
@@ -22,7 +23,43 @@ __device__ __forceinline__ void causal_walk(int run, int cut, int n, int H, In i
         out(t, s, u);
         for (int j = 0; j + 1 < H; j++) s[j] = s[j + 1];
         if (H > 0) s[H - 1] = u;
+        if (each)
+            for (int j = 0; j < H; j++) keep(t, j, s[j]);
     }
-    if (run == 0)
-        for (int j = 0; j < H; j++) keep(j, t1 == n ? s[j] : in(n - H + j));
+    if (!each && run == 0)
+        for (int j = 0; j < H; j++) keep(n - 1, j, t1 == n ? s[j] : in(n - H + j));
 }
+
+// The states of a decode step's rows, one kind of state: `sts` [rows, ss] a table of addresses (offset to the state's entry): where row r's state is read, at r ss (0: a padding row, which
+// has none), and where it is written, at r ss + ss / 2. The two are one address where a sequence has one row in the step and its states are in their own buffers. A row that reads what the
+// row before it writes goes on from that row: the rows of one sequence, its own token's and then its guessed tokens', which the first of them's block runs one after another, writing the state
+// after each to that row's place: the state after the last token kept is there, whichever that is. The other rows' blocks end at once.
+struct RowStates {
+    const unsigned long long* sts;
+    int ss;
+    __device__ __forceinline__ unsigned long long from(int r) const { return sts[(size_t)r * ss]; }
+    __device__ __forceinline__ unsigned long long to(int r) const { return sts[(size_t)r * ss + ss / 2]; }
+    __device__ __forceinline__ bool follows(int r) const { return r > 0 && from(r) == to(r - 1); }
+    // the rows of the sequence whose first is r, in a step of `rows`
+    __device__ __forceinline__ int run(int r, int rows) const {
+        int n = 1;
+        while (r + n < rows && from(r + n) && follows(r + n)) n++;
+        return n;
+    }
+};
+
+// Where the walk over a sequence's rows leaves its state after row t: in the sequence's one place (`KeepLast`, asked after the pass's last row alone), or in each row's own (`KeepEach`: the
+// rows from r on of the table).
+template <typename T>
+struct KeepLast {
+    static const bool each = false;
+    T* st;
+    __device__ __forceinline__ T* at(int) const { return st; }
+};
+template <typename T>
+struct KeepEach {
+    static const bool each = true;
+    RowStates s;
+    int r;
+    __device__ __forceinline__ T* at(int t) const { return reinterpret_cast<T*>(s.to(r + t)); }
+};

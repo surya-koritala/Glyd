@@ -1913,6 +1913,8 @@ pub struct Sched<B: ModelStep> {
     /// The step launched and not landed (a step that `overlaps`), and whether the next may be launched before it lands; whether it landed while the next step was planned
     /// (a sequence of it swapped for room: `ensure_pages`), which then plans again.
     flight: Option<Flight>,
+    /// A check's texts, from which the sequences that begin one are guessed and not from their own tokens (`knowing`).
+    known: Vec<Vec<u32>>,
     /// A check's record of every token chosen, with its sample's logit, by sequence (`recording`): two runs compared logit for logit.
     pub chosen: Option<Vec<(u64, u32, f32)>>,
     /// A check's record of the whole row of logits each token was chosen from, by sequence, with the routers' choices of that row where the step keeps them
@@ -2128,6 +2130,7 @@ impl<B: ModelStep> Sched<B> {
             replay,
             flight: None,
             chosen: None,
+            known: Vec::new(),
             rows: None,
             forced: None,
             overlap,
@@ -2248,6 +2251,12 @@ impl<B: ModelStep> Sched<B> {
     pub fn recording(mut self, on: bool) -> Sched<B> {
         self.chosen = on.then(Vec::new);
         self
+    }
+
+    /// The sequences that go on as one of `texts` does (a prompt and its reply) guessed from that text (`draft::known`), and as ever again where `texts` is empty: for checks,
+    /// whose random models seldom write what their prompts say.
+    pub fn knowing(&mut self, texts: Vec<Vec<u32>>) {
+        self.known = texts;
     }
 
     /// The scheduler recording the whole row of logits each token is chosen from, and the routers' choices of that row (`rows`, `ModelStep::trace_choices`), or not;
@@ -5388,7 +5397,7 @@ impl<B: ModelStep> Sched<B> {
             let mut rows: Vec<Riding> = ids.into_iter().map(|id| Riding { id, ..Default::default() }).collect();
             for r in rows.iter_mut() {
                 if let Some(s) = self.active.iter_mut().find(|s| s.id == r.id).filter(|s| rides(s)) {
-                    r.guess = s.index.guess(&s.tokens, l, DRAFT_MOST);
+                    r.guess = crate::draft::known(&self.known, &s.tokens, DRAFT_MOST).unwrap_or_else(|| s.index.guess(&s.tokens, l, DRAFT_MOST));
                 }
             }
             let n = rows.len();
@@ -5415,7 +5424,7 @@ impl<B: ModelStep> Sched<B> {
         let Some(l) = self.riding() else { return };
         for r in rows.iter_mut().filter(|r| r.after.is_none()) {
             if let Some(s) = self.active.iter_mut().find(|s| s.id == r.id).filter(|s| rides(s)) {
-                r.guess = s.index.guess(&s.tokens, l, DRAFT_MOST);
+                r.guess = crate::draft::known(&self.known, &s.tokens, DRAFT_MOST).unwrap_or_else(|| s.index.guess(&s.tokens, l, DRAFT_MOST));
             }
         }
         let n = rows.len();

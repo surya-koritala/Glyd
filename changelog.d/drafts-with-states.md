@@ -1,0 +1,1 @@
+- Replies that repeat their prompt are guessed ahead for several users at once in the families with recurrent layers too: Gated DeltaNet, Mamba-2, Kimi delta attention and short convolutions. Until now only the families whose layers all attend had it. The guesses keep the states after each guessed token in up to an eighth of the memory planned for the conversations.
