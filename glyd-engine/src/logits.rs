@@ -3652,11 +3652,6 @@ pub fn hy4_random(out: &Path) -> Result<()> {
 /// The seed of `hy4_random`'s draw.
 pub const HY4_SEED: u64 = 0x2026_1203_0000_0401;
 
-/// Hy4's vision-language layout's small model (`hy_v4_vl`, tencent/Hy4's wrapper): `hy4_random`'s text model under the wrapper's `text_config`, its
-/// rotary the release's M-RoPE (sections 12, 10, 10 interleaved over its 32 angles), its tensors drawn as they were; after them a small vision tower of
-/// the release's kind under `vit.` (patches of 16 pixels in blocks of 2 x 2, the patch stage a product with a bias and a table of 4 x 4 rows after the
-/// dropped one resized by (size + 0.1) / 4, two layers 384 wide of 4 heads of 96 and an MLP of 512 over the whole image with no rotary, the merger's
-/// RMS norm, its 2 x 2 and 1 x 1 convolutions into the text's 256 and its line end); its image's tokens 4090 (start), 4092 (pad), 4091 (end).
 /// Mistral Large's small vision-language model (the `mistral-vl` case): `mistral_random`'s text model under the wrapper (`mistral_large4`) beside a small
 /// Pixtral tower of its layout as the release names it (two layers 640 wide of five heads of 128, an MLP of 1,024, patches of 14 in blocks of 2 x 2,
 /// the projector's merging product and two products with no bias), its image token and two marks past the text's: the family's case, no release's.
@@ -3805,6 +3800,11 @@ pub fn nemotron_vl_random(out: &Path) -> Result<()> {
     crate::kcheck_nh::random_vl(out, &text, &tower)
 }
 
+/// Hy4's vision-language layout's small model (`hy_v4_vl`, tencent/Hy4's wrapper): `hy4_random`'s text model under the wrapper's `text_config`, its
+/// rotary the release's M-RoPE (sections 12, 10, 10 interleaved over its 32 angles), its tensors drawn as they were; after them a small vision tower of
+/// the release's kind under `vit.` (patches of 16 pixels in blocks of 2 x 2, the patch stage a product with a bias and a table of 4 x 4 rows after the
+/// dropped one resized by (size + 0.1) / 4, two layers 384 wide of 4 heads of 96 and an MLP of 512 over the whole image with no rotary, the merger's
+/// RMS norm, its 2 x 2 and 1 x 1 convolutions into the text's 256 and its line end); its image's tokens 4090 (start), 4092 (pad), 4091 (end).
 pub fn hy4_vl_random(out: &Path) -> Result<()> {
     let mut m: Value = serde_json::from_str(include_str!("../tests/fixtures/hy4_tiny_manifest.json")).map_err(|e| Error(e.to_string()))?;
     let mut text: Value = match &m["config"] {

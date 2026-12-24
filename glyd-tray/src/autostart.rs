@@ -29,10 +29,21 @@ fn text(exe: &str, mac: bool) -> String {
     format!("[Desktop Entry]\nType=Application\nName=Glyd\nComment=Glyd's icon: its models and its service\nExec=\"{word}\" --login\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")
 }
 
-/// The program as it is found again after an update: the path it was started by where that is a link to it (`~/.local/bin/glyd-tray`), else its own.
+/// The program as it is found again after an update: its own path, as it was when the icon was started (`start`). Asked later, Linux names the file that runs,
+/// which `glyd update` has replaced by then: `.../glyd-tray (deleted)`, a path that starts nothing at the next login.
 fn exe() -> Result<String, String> {
-    let e = std::env::current_exe().map_err(|e| e.to_string())?;
-    Ok(crate::glyd::plain(&e).to_string_lossy().into_owned())
+    static AT_START: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    AT_START
+        .get_or_init(|| match std::env::current_exe() {
+            Ok(e) => Ok(crate::glyd::plain(&e).to_string_lossy().into_owned()),
+            Err(e) => Err(e.to_string()),
+        })
+        .clone()
+}
+
+/// The program's own path noted as the icon starts, before an update can replace the file.
+pub fn start() {
+    let _ = exe();
 }
 
 #[cfg(not(windows))]

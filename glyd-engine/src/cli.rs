@@ -358,15 +358,10 @@ pub(crate) fn unrun_fix() -> String {
     machine::ANOTHER_MODEL.to_string()
 }
 
-/// A model's config.json against what the description executor runs of its kind, with no file read but the config. A plain dense decoder (`dynamic::dense::is_dense`)
-/// is held to the dense kind's own lowering (`runtime::describe`, then `dynamic::lower::dense`): what that takes runs, and what it refuses is refused here in the
-/// same words, before anything is downloaded. A family of another route is that route's to check; a config the table has no family for is refused (exit 3) with what
-/// is missing: the description of its architecture (src/support.rs `family`).
-pub(crate) fn supported(name: &str, cfg_text: &str) -> Done<()> {
-    supported_in(name, &*model_config_of(cfg_text, name)?)
-}
-
-/// `supported` of a config.json parsed once (src/runtime/config.rs).
+/// A model's config.json, parsed once (src/runtime/config.rs), against what the description executor runs of its kind, with no file read but the config. A
+/// plain dense decoder (`dynamic::dense::is_dense`) is held to the dense kind's own lowering (`runtime::describe`, then `dynamic::lower::dense`): what that
+/// takes runs, and what it refuses is refused here in the same words, before anything is downloaded. A family of another route is that route's to check; a
+/// config the table has no family for is refused (exit 3) with what is missing: the description of its architecture (src/support.rs `family`).
 pub(crate) fn supported_in(name: &str, c: &crate::runtime::config::ModelConfig) -> Done<()> {
     if !c.is_dense() {
         return crate::support::family_in(c, name).map(|_| ());
@@ -383,6 +378,36 @@ pub(crate) fn supported_in(name: &str, c: &crate::runtime::config::ModelConfig) 
         (Err(e), None) => format!("{name}: {}", e.msg),
     };
     Err(Refusal::unsupported(said, unrun_fix()))
+}
+
+/// `supported_in` of a config.json's text.
+pub(crate) fn supported(name: &str, cfg_text: &str) -> Done<()> {
+    supported_in(name, &*model_config_of(cfg_text, name)?)
+}
+
+/// Whether the CPU backend takes a model of the config `c`, by what can be said before it is downloaded: its description is read, and its family is the table's.
+fn cpu_takes(name: &str, c: &crate::runtime::config::ModelConfig) -> Done<&'static crate::support::Support> {
+    // (the reference runs a description: a model of no described family is refused before anything is downloaded)
+    crate::runtime::describe::describe_config(c)
+        .map_err(|e| Refusal::unsupported(format!("{name}: the CPU backend runs a described model: {}", e.msg), ANOTHER_ON_CPU))?;
+    Ok(crate::support::row(crate::support::family_in(c, name)?))
+}
+
+/// `supported_in` for a download, which may be for a computer with no GPU: a model that a GPU's route refuses and the CPU backend takes (`cpu_takes`) is
+/// downloaded, with the line that says where it runs (`model`: as the run is given it). One neither takes is refused as `supported_in` refuses it.
+pub(crate) fn worth_fetching(model: &str, name: &str, c: &crate::runtime::config::ModelConfig) -> Done<Option<String>> {
+    match supported_in(name, c) {
+        Ok(()) => Ok(None),
+        Err(_) if cpu_takes(name, c).is_ok() => {
+            // (what the GPU's route lacks, without the words that say the engine does not run it: the CPU backend does)
+            let why = match crate::runtime::describe::describe_config(c).ok().and_then(|d| dense_lacks(&d)) {
+                Some(what) => format!("{name} has {what}, which"),
+                None => format!("{name} is of a form that"),
+            };
+            Ok(Some(format!("{why} the CPU backend alone runs: glyd run {model} --device cpu")))
+        }
+        Err(r) => Err(r),
+    }
 }
 
 /// The model's shape against what the engine's KV cache takes: refused before anything is downloaded. (Its context is held to the model's own window by the
@@ -437,9 +462,9 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
     let dir = match &packed {
         Some(d) => d.clone(),
         None if Path::new(model).join("config.json").exists() => PathBuf::from(model),
-        None => match Source::find(model) {
-            Ok(s) => s.dir,
-            Err(_) => {
+        None => match store::held(model)? {
+            Some(s) => s.dir,
+            None => {
                 let (hub, remote, wanted) = store::hub_plan(model, ui)?;
                 first_run_checks(&name, pack_bytes, layout, None, hub.missing(&remote, &wanted))?;
                 store::download(&hub, &remote, &wanted, model, ui)?;
@@ -3140,10 +3165,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
             .ok_or_else(|| Refusal::new(format!("--cpu-threads {v}: not a number of threads"), format!("--cpu-threads {cores} (this computer's cores)")))?,
     };
     let c = model_config(&model)?;
-    // (the reference runs a description: a model of no described family is refused before anything is downloaded)
-    crate::runtime::describe::describe_config(&c)
-        .map_err(|e| Refusal::unsupported(format!("{name}: the CPU backend runs a described model: {}", e.msg), ANOTHER_ON_CPU))?;
-    let fam = crate::support::row(crate::support::family_in(&c, &name)?);
+    let fam = cpu_takes(&name, &c)?;
     let sh = crate::plan::shape_of(&model, &c).map_err(|e| Refusal::unsupported(format!("{name}: {e}"), ""))?;
     let asked = match a.flag("context").or(a.flag("ctx")) {
         Some(v) => Some(v.trim().parse::<usize>().map_err(|_| Refusal::new(format!("--context {v}: not a number of tokens"), "--context 4096"))?),
@@ -3193,9 +3215,9 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
         if Path::new(&base).join("config.json").exists() {
             return Ok(PathBuf::from(&base));
         }
-        match Source::find(&base) {
-            Ok(s) => Ok(s.dir),
-            Err(_) => {
+        match store::held(&base)? {
+            Some(s) => Ok(s.dir),
+            None => {
                 let (hub, remote, wanted) = store::hub_plan_as(&base, ui, true)?;
                 first_run_checks(&name, 0, Layout::Tiered, None, hub.missing(&remote, &wanted))?;
                 store::download(&hub, &remote, &wanted, &base, ui)?;
@@ -3638,9 +3660,9 @@ fn hb_dir_for(a: &Args, model: &str, name: &str, family: &str, ui: Option<&RefCe
 /// (`plan::sizing::corpus_plan`: every expert on them, or a block level's expert cache of some places a layer), what it takes said before it starts
 /// (`plan::sizing::hb_make_steps`), then the pass and the pack, each step's lines as it goes.
 fn make_hb(a: &Args, model: &str, name: &str, ui: &RefCell<Ui>) -> Done<PathBuf> {
-    let source = match Source::find(model) {
-        Ok(s) => s,
-        Err(_) => {
+    let source = match store::held(model)? {
+        Some(s) => s,
+        None => {
             let (hub, remote, wanted) = store::hub_plan_as(model, ui, true)?;
             // (the download and the directory made of it, against the disks before anything is fetched: the directory's bytes from the release's headers)
             let dir_bytes = crate::plan::sizing::hb_planned(model)?
@@ -3823,9 +3845,9 @@ fn dynamic_dir(a: &Args, model: &str, name: &str, family: &str, hb: bool, ui: &R
     if Path::new(model).join("config.json").exists() {
         return Ok(PathBuf::from(model));
     }
-    match Source::find(model) {
-        Ok(s) => Ok(s.dir),
-        Err(_) => {
+    match store::held(model)? {
+        Some(s) => Ok(s.dir),
+        None => {
             let (hub, remote, wanted) = store::hub_plan_as(model, ui, true)?;
             store::download(&hub, &remote, &wanted, model, ui)?;
             Ok(Source::find(model).map_err(cannot)?.dir)
@@ -4087,8 +4109,8 @@ pub(crate) fn config_text(model: &str) -> Done<String> {
     if Path::new(model).join("config.json").exists() {
         return read(Path::new(model).join("config.json"));
     }
-    if let Ok(s) = Source::find(model) {
-        return read(s.dir.join("config.json"));
+    if let Some(config) = Source::find(model).ok().map(|s| s.dir.join("config.json")).filter(|p| p.exists()) {
+        return read(config);
     }
     // (a model whose published packs are here and whose release is not: the config.json beside the packs' weights, the release's own)
     if store::looks_like_repo(model) {
@@ -4104,6 +4126,11 @@ pub(crate) fn config_text(model: &str) -> Done<String> {
             hub::HubError::Denied(_) => store::refused(&hub, model, None),
             e => Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection"),
         });
+    }
+    // (offline the Hub was not asked: nothing is said of what it has, but which file is missing here)
+    if store::looks_like_repo(model) && crate::net::offline().is_some() {
+        let (what, fix) = hub::offline_refusal(model);
+        return Err(Refusal::new(what, fix));
     }
     Err(Refusal::new(
         format!("{model}: no such directory, and not a model on the Hugging Face Hub"),
@@ -4346,6 +4373,12 @@ pub fn fetch(a: &Args) -> i32 {
         }
         let packed = if dynamic.is_some() { None } else { layout.map(|l| packed_repo(rest, level_name(layout_for(rest, l)))) };
         let model = packed.as_deref().unwrap_or(rest);
+        // (offline, a model that is here whole has nothing to fetch)
+        let here = if hub::offline() { store::held(model)? } else { None };
+        if let Some(s) = here {
+            ui.borrow_mut().line(&format!("{model} is on this computer already ({}); offline, the Hub was not asked for a newer one.", s.dir.display()));
+            return Ok(());
+        }
         let (hub, remote, wanted) = store::hub_plan_as(model, &ui, dynamic.is_some())?;
         let text = hub.text(model, "main", "config.json").map_err(|e| match e {
             hub::HubError::Denied(_) => store::refused(&hub, model, Some(&remote)),
@@ -4354,7 +4387,9 @@ pub fn fetch(a: &Args) -> i32 {
         // (a pre-packed level's model is one the levels' engines run, which the run checks; any other is held to the table here, as `table_check` held its name)
         let c = model_config_of(&text, &short_name(model))?;
         if packed.is_none() && dynamic.is_none() {
-            supported_in(&short_name(model), &c)?;
+            if let Some(line) = worth_fetching(model, &short_name(model), &c)? {
+                ui.borrow_mut().line(&line);
+            }
         }
         let fetched = hub.missing(&remote, &wanted) > 0;
         store::download(&hub, &remote, &wanted, model, &ui)?;
@@ -5331,6 +5366,21 @@ mod tests {
             .replace(r#""model_type": "qwen3""#, r#""model_type": "mistral""#)
             .replace(r#""sliding_window": null, "use_sliding_window": false"#, r#""sliding_window": 4096"#);
         assert!(supported("m", &windowed).is_ok());
+    }
+
+    /// A model that a GPU's route refuses and the CPU backend runs is downloaded, with the line that says so; one of no described family is refused as it was.
+    #[test]
+    fn a_model_the_cpu_alone_runs_is_downloaded_and_says_so() {
+        let with = |extra: &str| model_config_of(&DENSE.replacen('{', &format!("{{{extra}, "), 1), "m").unwrap();
+        for (setting, what) in [(r#""attention_bias": true"#, "biases in the attention"), (r#""hidden_act": "gelu""#, "an activation other than silu")] {
+            let c = with(setting);
+            assert!(supported_in("m", &c).is_err(), "{setting}");
+            let line = worth_fetching("org/m", "m", &c).unwrap_or_else(|r| panic!("{setting}: {r}"));
+            assert_eq!(line, Some(format!("m has {what}, which the CPU backend alone runs: glyd run org/m --device cpu")));
+        }
+        assert_eq!(worth_fetching("org/m", "m", &model_config_of(DENSE, "m").unwrap()).unwrap(), None);
+        let r = worth_fetching("org/m", "m", &model_config_of(OTHER, "m").unwrap()).unwrap_err();
+        assert!(r.what.contains("it has no description of it"), "{r}");
     }
 
     fn fixture_dir(name: &str, file: &str) -> PathBuf {

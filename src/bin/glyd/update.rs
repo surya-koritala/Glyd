@@ -413,18 +413,24 @@ pub fn swap_unix(dir: &Path, new: &Path, cut: Cut) -> Result<(), String> {
 }
 
 /// The build install.ps1 installed in `dir` kept as `previous_of(dir)` before the swap of Windows (`swap_files`), as copies of its files: glyd.exe,
-/// glyd-engine.exe, LICENSE-engine and the GPU libraries, those it has.
+/// glyd-engine.exe, glyd-tray.exe (the icon), LICENSE-engine and the GPU libraries, those it has.
 pub fn keep_windows(dir: &Path) -> Result<(), String> {
     let (previous, tmp) = (previous_of(dir), dir.with_file_name(format!("{}.previous.tmp", base_of(dir))));
     remove_any(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    for f in ["glyd.exe", "glyd-engine.exe", "LICENSE-engine", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
+    for f in ["glyd.exe", "glyd-engine.exe", "glyd-tray.exe", "LICENSE-engine", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
         if dir.join(f).is_file() {
             std::fs::copy(dir.join(f), tmp.join(f)).map_err(|e| format!("could not keep {} ({e}): nothing was changed", dir.join(f).display()))?;
         }
     }
     remove_any(&previous);
     std::fs::rename(&tmp, &previous).map_err(|e| format!("could not keep the installed build as {} ({e}): nothing was changed", previous.display()))
+}
+
+/// Whether the icon (glyd tray) is shown to this account: it holds `glyd/tray.lock` in the state folder `state` for as long as it runs (glyd-tray/src/main.rs).
+pub fn icon_shown(state: &Path) -> bool {
+    let Ok(f) = std::fs::File::options().write(true).open(state.join("glyd").join("tray.lock")) else { return false };
+    matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 // ---- the background service ----------------------------------------------------------------------------------------------------------------------------
@@ -945,6 +951,12 @@ mod online {
         say(&format!("glyd {} is installed in {} (it was {})", target.text, dir.display(), installed.text));
         if set.service {
             restart_service(&dir, exe, os);
+            // (the icon is a program of its own, which an update replaces on the disk and does not restart)
+            let folder = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+            let home = || folder("HOME").or_else(|| folder("USERPROFILE").filter(|_| windows)).unwrap_or_default();
+            if icon_shown(&folder("XDG_STATE_HOME").unwrap_or_else(|| home().join(".local").join("state"))) {
+                say("The icon that is shown is the old build's until it is quit and shown again (glyd tray)");
+            }
         }
         let kept = if previous.is_dir() { format!(" (the build it replaced is kept in {}: no download)", previous.display()) } else { String::new() };
         if target < *installed {
@@ -1563,6 +1575,36 @@ mod tests {
             let var = if *os == "macos" { var.replace("aarch64", "arm64") } else { var };
             assert!(sh.contains(&var), "{var}");
         }
+    }
+
+    /// The build an update replaces is kept whole on Windows, the icon's program with it: `glyd update OLD` puts back every file of it.
+    #[test]
+    fn the_build_kept_on_windows_has_the_icons_program() {
+        let root = std::env::temp_dir().join(format!("glyd-update-keep-{}", std::process::id()));
+        let dir = root.join("Glyd");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = ["LICENSE-engine", "glyd-engine.exe", "glyd-tray.exe", "glyd.exe"];
+        files.iter().for_each(|f| std::fs::write(dir.join(f), f).unwrap());
+        keep_windows(&dir).unwrap();
+        let mut kept: Vec<String> = std::fs::read_dir(previous_of(&dir)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        kept.sort();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(kept, files);
+    }
+
+    /// The icon is known by the lock it holds: not where it was never shown, nor where its lock file is left and nothing holds it.
+    #[test]
+    fn the_icon_that_is_shown_is_known_by_its_lock() {
+        let state = std::env::temp_dir().join(format!("glyd-update-icon-{}", std::process::id()));
+        assert!(!icon_shown(&state));
+        std::fs::create_dir_all(state.join("glyd")).unwrap();
+        let held = std::fs::File::options().create(true).truncate(false).write(true).open(state.join("glyd/tray.lock")).unwrap();
+        assert!(!icon_shown(&state));
+        held.try_lock().unwrap();
+        assert!(icon_shown(&state));
+        drop(held);
+        assert!(!icon_shown(&state));
+        std::fs::remove_dir_all(&state).unwrap();
     }
 
     /// The service of each system where `glyd service install` (or install.sh) set it up, and the commands that ask whether it runs and restart it: those

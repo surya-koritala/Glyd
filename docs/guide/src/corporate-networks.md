@@ -115,6 +115,9 @@ On a computer with a connection run glyd pull ibm-granite/granite-4.2-3b, then c
 Hub cache into /home/you/.cache/huggingface/hub here
 ```
 
+Where the model's folder is here and a file of it is missing (a download that was cut off, a copy that lost a file), the refusal names the first file that is not there, and `glyd pull` of the
+model on a connection fetches what is missing alone.
+
 The background service takes the same variables from its environment, and `offline = true` in the `[global]` section of the [config file](config.md).
 
 ### Moving a model

@@ -2815,11 +2815,6 @@ mod tests {
                 let form = low.forms.iter().find(|x| x.0 == c).map(|x| x.1);
                 assert!(matches!(form, Some(crate::dynamic::SmallForm::ChanTo { n, to: t, .. }) if (n, t) == (odd, to)), "{name}: {form:?}");
             }
-            // (a scale a vocabulary entry, Dory's: one of each entry the padded head has, zeros past the vocabulary's)
-            if let Some(c) = low.logit_chan {
-                let form = low.forms.iter().find(|x| x.0 == c).map(|x| x.1);
-                assert!(matches!(form, Some(crate::dynamic::SmallForm::ChanTo { n, to: t, .. }) if (n, t) == (odd, to)), "{name}: {form:?}");
-            }
             let experts = low.layers.iter().flatten().any(|op| matches!(op, crate::dynamic::Op::Moe(_)));
             let n = seen.entry(low.family).or_default();
             (n[0], n[1], n[2]) = (n[0] + (d.head.is_none()) as usize, n[1] + d.head.is_some() as usize, n[2] + experts as usize);

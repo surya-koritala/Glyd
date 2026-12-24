@@ -1,0 +1,1 @@
+- A packed matrix whose width is a multiple of 16 but not of 64 multiplies a prompt's chunk of any length. More than 64 tokens at a time were refused with "own kernels do not take this call", which a model with such a matrix met in its first long prompt.

@@ -325,8 +325,7 @@ impl App {
                 let done = self.run(&["update"]);
                 self.change(|s| s.update = None);
                 let said = done?;
-                let last = said.lines().last().unwrap_or("Glyd is updated").trim_start_matches("==> ").trim_end_matches('.');
-                self.note(format!("{last}. This icon is the old one until it is quit and shown again (glyd tray)"));
+                self.note(glyd::updated(&said, self.run(&["--version"]).ok().as_deref(), crate::version()));
                 self.woken();
                 Ok(())
             }

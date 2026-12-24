@@ -20,6 +20,7 @@ const HELP: &str = "glyd-tray: Glyd's icon in the menu bar or the system tray (d
     glyd-tray --version";
 
 fn main() {
+    autostart::start();
     let words: Vec<String> = std::env::args().skip(1).collect();
     std::process::exit(match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => show(1),
