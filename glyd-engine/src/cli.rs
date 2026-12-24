@@ -3473,18 +3473,21 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     }
     // (drafted where its loader takes a draft model and one is found: the big model checks every draft token, so the tokens are its own; greedy replies draft,
     // sampled ones step)
+    // (beside several users it follows them all, and guesses what rides in their steps: `Dyn::head_follows`)
+    let beside = plan.head.held().filter(|_| one.drafts);
+    let most = beside.map_or(8, |h| h.guesses);
     let draft = draft_dir(a, Some(dir))
-        .filter(|d| one.drafts && plan.draft > 0 && own_draft_kind(d))
-        .map(|d| (d, a.num("draft-tokens", 8usize).unwrap_or(8).clamp(1, plan.chunk - 1)));
+        .filter(|d| one.drafts && (plan.draft > 0 || beside.is_some()) && own_draft_kind(d))
+        .map(|d| (d, a.num("draft-tokens", most).unwrap_or(most).clamp(1, if beside.is_some() { most } else { plan.chunk - 1 })));
     // (a draft model of any family, where one is named or found beside the model and is not the row's own kind: the plan kept its memory)
     let other = draft_dir(a, Some(dir)).filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
-    if let Some((d, k)) = &draft {
-        // (the draft model by its name: --draft's directory, else the one packed with the model, by its repo; never a folder of the cache)
-        let drafter = match a.flag("draft") {
-            Some(_) => dir_said(d),
-            None => levels::draft_repo(name).unwrap_or_else(|| "the draft model packed with it".to_string()),
-        };
-        ui.borrow_mut().line(&format!("Drafting with {drafter} ({k} tokens a round; --no-draft runs without it)."));
+    // (the draft model by its name: --draft's directory, else the one packed with the model, by its repo; never a folder of the cache)
+    let drafter = draft.as_ref().map(|(d, _)| match a.flag("draft") {
+        Some(_) => dir_said(d),
+        None => levels::draft_repo(name).unwrap_or_else(|| "the draft model packed with it".to_string()),
+    });
+    if let (Some(by), Some((_, k)), None) = (&drafter, &draft, beside) {
+        ui.borrow_mut().line(&format!("Drafting with {by} ({k} tokens a round; --no-draft runs without it)."));
     }
     let store = ExpertStore::new();
     let experts = match one.kept {
@@ -3559,9 +3562,12 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     if let Some(h) = head {
         e.take_guesses(h.places, plan.notes > 0);
         e.say_drafter("with the model's own draft head".to_string(), h.guesses);
+    } else if let (Some(by), Some((_, k)), Some(_)) = (&drafter, &draft, beside) {
+        // (which users it guesses for is said once the engine's room is made: `Gen::drafting`)
+        e.say_drafter(format!("with {by}"), *k);
     } else if draft.is_none() {
         if let Head::Left(why) = &plan.head {
-            ui.borrow_mut().line(&format!("The model's own draft head is not loaded: {why}."));
+            ui.borrow_mut().line(&format!("The model's own {} is not loaded: {why}.", plan.drafter()));
         }
         twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
         // (no draft model: prompt lookup drafts the replies, or one that runs alone, where the model's state can be gone back in; --no-draft runs without it)

@@ -1372,10 +1372,15 @@ pub(crate) struct HeadRoom {
 
 impl HeadRoom {
     pub(crate) fn of(head: &super::ModelDesc, model: &super::ModelDesc, chunk: usize) -> HeadRoom {
-        let every = super::follow::last_keys(head).map_or([true; super::SLOTS], |at| super::follow::every_rows_slots(head, at));
+        let every = match super::follow::last_keys(head) {
+            // (a draft model that reads the model's rings has a row a sequence, or those of the step it is queued behind, and nothing of a chunk but the states)
+            _ if super::head::reads_rings(head) => [false; super::SLOTS],
+            Some(at) => super::follow::every_rows_slots(head, at),
+            None => [true; super::SLOTS],
+        };
         let width = |all: bool| head.widths.iter().zip(every).filter(|x| x.1 == all).map(|x| (*x.0).max(1)).sum::<usize>();
         // (the states of a chunk twice: those the pass moves, which a head of the model's streams needs no copy of, and those read later)
-        let states = head.width(super::Slot::Hid) * (1 + super::head::joined(head) as usize);
+        let states = head.width(super::Slot::Hid) * (1 + (super::head::state(head) == super::Slot::H) as usize);
         HeadRoom {
             chunk: ((width(true) + states) * chunk * 2) as u64,
             few: width(false),
@@ -2090,8 +2095,8 @@ impl Dyn {
         let d = &self.big.d;
         let ops = || std::iter::once(&d.first).chain(d.layers.iter().flatten());
         let rings: Vec<&super::Ring> = self.every_ring().collect();
-        // (a draft head's operations beside the model's, whose rows read the same tables: `Dyn::follow_rows`)
-        let head = self.draft.as_ref().filter(|x| x.head.is_some()).map(|x| &x.p.d);
+        // (the operations of a draft head, or of a draft model that follows the sequences, beside the model's, whose rows read the same tables: `Dyn::follow_rows`)
+        let head = self.draft.as_ref().filter(|x| x.head.is_some() || self.head_follows()).map(|x| &x.p.d);
         let head = || head.into_iter().flat_map(|h| std::iter::once(&h.first).chain(h.layers.iter().flatten()));
         // (every ring an operation reads or writes for a pass's rows that decode, its group, the sequences a row its calls take and the window it reads: an attention
         // layer's calls of the library's decode take its query heads in dparts() sequences a row, over a bf16 cache and 12-bit pages alike; every other reader one table a row)
@@ -3182,9 +3187,10 @@ impl Dyn {
         self.take_exact_way()?;
         // (the pools are made on this engine's GPU, whatever looked at another one on this thread since the load)
         self.dev.make_current()?;
+        self.drafts_beside = self.planned.map_or(users, |p| users.min(p.0)) > 1;
         let follows = self.head_follows();
         if self.draft.is_some() && !follows && self.stage.first && self.stage.last {
-            // (a drafted model: its one sequence, each decode step a drafting round, `ModelStep::draft`)
+            // (a drafted model: its one sequence, each decode step a drafting round, `ModelStep::draft`; more of them where its drafter follows them, `Dyn::head_follows`)
             self.reset()?;
             self.make_lanes()?;
             self.reserve_draw_rooms()?;

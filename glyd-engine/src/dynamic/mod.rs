@@ -18,6 +18,8 @@ mod follow;
 pub(crate) use follow::never_follows;
 #[cfg(feature = "dev")]
 pub use follow::speed as follow_speed;
+/// Whether a draft model can follow every sequence of a server's steps, as one with no keys of its own can.
+pub(crate) use head::reads_rings as follows_rings;
 pub mod fuse;
 pub mod gemma4;
 pub mod glm;
@@ -214,7 +216,7 @@ pub enum Op {
         w: usize,
         y: Slot,
     },
-    /// A draft model's input: In = [the big model's raw embedding row (its X) times `scale`, Hid].
+    /// A draft model's input, a row each: In = [the big model's raw embedding row (its X) times `scale`, Hid].
     DraftIn {
         scale: f32,
     },
@@ -2463,6 +2465,8 @@ pub struct Dyn {
     /// head or was not made ready for a scheduler. `guess_rows`: the rows of its pass whose guesses are asked for, as `head_rows` are the model's (empty: the pass's last ones).
     follows: Option<follow::Follows>,
     guess_rows: Vec<usize>,
+    /// Whether the scheduler this engine was made ready for has more than one sequence (`serve_rows`): what has a draft model with no keys of its own follow them (`head_follows`).
+    drafts_beside: bool,
     /// Every pass of that head runs its rows whole (`follow::Brief`'s other rows too), for a check of what a brief one leaves. Set before the engine is made ready for a scheduler.
     head_whole: bool,
     /// A pass over the rows of several sequences (src/dynamic/rows.rs): each sequence's rows (first row, rows, its caches), the operation running on one of them now (its index), and the rows
@@ -3927,6 +3931,7 @@ impl Dyn {
             held: held_rows::Held::default(),
             follows: None,
             guess_rows: Vec::new(),
+            drafts_beside: false,
             head_whole: false,
             snap_n: Vec::new(),
             parts: Vec::new(),
@@ -4527,7 +4532,7 @@ impl Dyn {
             }
             Op::DraftIn { scale } => {
                 let bh = self.big.d.hidden as i32;
-                launch!(self.kg.draft_in, [((2 * bh) as u32).div_ceil(256).min(64), 1, 1], [256, 1, 1], s; self.big.slot(Slot::X), scale, p.slot(Slot::Hid), p.slot(Slot::In), bh)
+                launch!(self.kg.draft_in, [((2 * bh) as u32 * nu).div_ceil(256).min(64), 1, 1], [256, 1, 1], s; self.big.slot(Slot::X), scale, p.slot(Slot::Hid), p.slot(Slot::In), bh, n as i32)
             }
             Op::MtpIn { norm_embed, norm_hidden, front: MtpFront::Streams { embed, hidden } } => {
                 let (k, d, hc) = (self.kqx()?, p.d.hidden, p.d.streams());

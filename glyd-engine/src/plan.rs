@@ -2797,6 +2797,14 @@ impl LoadPlan {
         self.spread.as_ref().and_then(|s| s.devices.first().copied()).or(sized_for.map(|p| p.first_gpu() as i32)).unwrap_or(0)
     }
 
+    /// What guesses this model's tokens where it is no lookup, in words: the draft model of its row's own kind (`support::Lossy::draft`), or its own draft head.
+    pub(crate) fn drafter(&self) -> &'static str {
+        match crate::support::row_named(self.family).and_then(|r| r.lossy.as_ref()) {
+            Some(l) if l.draft > 0 => "draft model",
+            _ => "draft head",
+        }
+    }
+
     /// The weights the GPU holds: all of them but the tables read on the host, or all but those and the experts the computer's memory holds, and the
     /// expert cache.
     pub fn weights_on_gpu(&self) -> u64 {
@@ -2973,19 +2981,20 @@ impl LoadPlan {
         match &self.head {
             Head::None => {}
             Head::Held(h) => {
-                s += &format!("; its draft head ({})", gb(h.bytes));
+                s += &format!("; its {} ({})", self.drafter(), gb(h.bytes));
                 if h.places > 0 {
                     let room = if h.place > 0 { gb(h.places as u64 * h.place) } else { "in the notes".to_string() };
                     s += &format!(", with room for {} guesses a step ({room}{})", h.places, if h.place > 0 { " of the cache" } else { "" });
                 }
                 if let Some(ctx) = h.instead_of {
                     s += &format!(
-                        ", loaded before the context took the memory: each user has {} tokens and not {ctx} (--context {ctx} gives them, without the head)",
-                        self.context
+                        ", loaded before the context took the memory: each user has {} tokens and not {ctx} (--context {ctx} gives them, without the {})",
+                        self.context,
+                        self.drafter().trim_start_matches("draft ")
                     );
                 }
             }
-            Head::Left(why) => s += &format!("; without its draft head: {why}"),
+            Head::Left(why) => s += &format!("; without its {}: {why}", self.drafter()),
         }
         if let Some(c) = &self.experts {
             s += &format!(
@@ -6153,7 +6162,7 @@ pub mod sizing {
     /// where there is so much; else places as the others.
     pub(crate) fn with_head(p: LoadPlan, n: &Needs, h: &HeadOf, state: u64) -> LoadPlan {
         let (users, ctx) = (n.users.max(1) as u64, p.context as u64);
-        let bytes = h.weights + h.room.bytes(users as usize, p.context);
+        let bytes = h.bytes(users as usize, p.context);
         // (the bytes of the pools with `held` whole contexts in them beside every user's states, and with the head's keys and values of as many)
         let one = n.per_seq.saturating_sub(n.per_user) + ctx * n.per_token.max(1);
         let plain = |held: u64| n.kv_shared(users, p.context) + (held - 1) * one;
@@ -6887,6 +6896,8 @@ pub mod sizing {
         /// a server's context is cut to whole blocks of it, as the pools hold a context (`Dyn::page`).
         pub cover: usize,
         pub draft: Option<u64>,
+        /// That draft model as the drafter of several users, where it can follow them (`HeadOf::beside`); the reason in words where the server's replies are not drafted.
+        pub beside: Option<Result<HeadOf, String>>,
         /// The bytes of a draft model of any family beside it (`draft_model_bytes`; 0: none), for any number of users.
         pub draft_model: u64,
         /// The model's own draft head, where it has one its loader takes (`split::lowered_head`) and `--no-draft` does not leave it out; the reason in words where the directory holds none of it.
@@ -6908,8 +6919,8 @@ pub mod sizing {
     #[derive(Clone, Debug)]
     pub(crate) struct HeadOf {
         pub weights: u64,
-        /// What its passes take, by the server's users and context.
-        pub room: crate::dynamic::HeadRoom,
+        /// What its passes take, by the server's users and context. None: a draft model still to come, whose `weights` stand for all of it.
+        pub room: Option<crate::dynamic::HeadRoom>,
         pub per_token: u64,
         /// The rings of its keys and values, which are in the pools of the model's.
         pub rings: Vec<crate::dynamic::Ring>,
@@ -6920,6 +6931,32 @@ pub mod sizing {
         /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
         /// they save (measured on an L40S for 16 users: 0.87 times the tokens a second of plain steps with places for 8 guesses, 1.17 times with 16, where a dense model makes 1.21 and 1.39 times).
         pub experts: bool,
+    }
+
+    impl HeadOf {
+        /// What it takes of the GPU beside its keys and values, for a server of `users` sequences of `ctx` tokens.
+        pub(crate) fn bytes(&self, users: usize, ctx: usize) -> u64 {
+            self.weights + self.room.as_ref().map_or(0, |r| r.bytes(users, ctx))
+        }
+
+        /// Whether its guesses take places for the states after them (`HeadRoom::places`).
+        pub(crate) fn places(&self) -> bool {
+            self.room.as_ref().is_none_or(|r| r.places())
+        }
+
+        /// The draft model in `dir` (None: one that comes with the download, of `flat` bytes at the most) beside the model `low`, whose config is `c`: what it takes as the drafter that follows every
+        /// sequence of a server (`Dyn::head_follows`). It is packed at 6.5 bits whatever the model's level, and has no keys or values: it reads the model's. None for one that does not follow them.
+        fn beside(dir: Option<&Path>, c: &ModelConfig, low: &crate::dynamic::ModelDesc, chunk: usize, flat: u64) -> Option<HeadOf> {
+            let (weights, room) = match dir {
+                None => (flat, None),
+                Some(d) => {
+                    let h = crate::dynamic::gemma4::draft_of(d, c).ok().filter(crate::dynamic::follows_rings)?;
+                    let values: usize = h.mats.iter().map(|m| m.rows * m.cols).sum();
+                    ((values as f64 * bits(Layout::Int6) / 8.0) as u64, Some(crate::dynamic::HeadRoom::of(&h, low, chunk)))
+                }
+            };
+            Some(HeadOf { weights, room, per_token: 0, rings: Vec::new(), zero: 0, held: 0, experts: false })
+        }
     }
 
     /// What cuts a lossy level's layers into stages (`lossy_stages`), by the description: each layer's bytes at the level, all of them (`whole`) and besides its
@@ -7253,11 +7290,17 @@ pub mod sizing {
                     zero: block_zero(&h.rings.iter().map(|r| ((1 + r.values as usize) * r.nk * r.d * 2) as u64).collect::<Vec<_>>()),
                     // (one that follows the sequence that runs alone takes no row beside others')
                     experts: moe.is_some() && room.places(),
-                    room,
+                    room: Some(room),
                     rings: h.rings,
                 }))
             }
         };
+        // (its draft model, where it has no keys of its own and so follows several sequences as a head does)
+        let beside = draft.filter(|_| head.is_none()).and_then(|flat| {
+            let dir = draft_dir(a, packed);
+            let of = HeadOf::beside(dir.as_deref(), c, &low, lossy.chunk, flat)?;
+            Some(never.map_or(Ok(of), |why| Err(why.to_string())))
+        });
         // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them, `experts::held`)
         let sink = d.desc.blocks.iter().any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.sink > 0));
         // (a bank several layers read is one layer of the cache, its holder's: `MoeShape::moe` names the holders' layers alone, each bank's experts once)
@@ -7288,6 +7331,7 @@ pub mod sizing {
             page: lossy.page,
             cover: low.rings.iter().map(|r| crate::dynamic::pages::BLOCK * r.ratio.max(1)).max().unwrap_or(crate::dynamic::pages::BLOCK),
             draft,
+            beside,
             draft_model: 0,
             head,
             smaller,
@@ -7492,9 +7536,10 @@ pub mod sizing {
         // (served, the executor gives each of --users a sequence of its own in pools of blocks that hold up to the context of each (src/dynamic/rows.rs `page`): the
         // plan counts them. Measured on an A100: Qwen3.5-0.8B served to 8 took 5,054 MiB, planned for one at 3,037)
         let users = users_asked(a)?;
-        // (a drafted engine runs one sequence at a time (src/dynamic/rows.rs `serve_rows`): a plan of more users than one holds them with no draft model, and the
-        // loader loads none (src/cli.rs `open_lossy` drafts where the plan has a draft model))
+        // (one user's draft model drafts in rounds of its own, of which an engine runs one sequence's at a time (src/dynamic/rows.rs `serve_rows`). That of more users than one is planned as a draft head
+        // that follows them is, where it can follow them (`LevelOf::beside`); else the plan has none, and the loader loads none (src/cli.rs `open_lossy`))
         let draft = lv.draft.filter(|_| users == 1).unwrap_or(0) + lv.draft_model;
+        let head = lv.head.as_ref().or(lv.beside.as_ref().filter(|_| users > 1));
         // (a server's keys and values in the executor's 12-bit pages where GLYD_KV=lossless asks for them, it has no draft model and its description has rings they
         // take, by its attention kinds: those rings at the pages' bytes a token, the others bf16, and what their pools spend once; taken by `one_gpu_pages`' rule)
         let twelve = twelve_pages(a) && draft == 0 && !lv.rings12.is_empty();
@@ -7506,13 +7551,11 @@ pub mod sizing {
         // (the model's own draft head beside a server's plan of the whole model on this GPU, where no other draft model is, and its keys and values are bf16: `Dyn::head_follows`. Its guesses ride
         // in the steps, and one that is not kept leaves its sequence the states of the place before it: such a plan has the head's places, a row's each, and no room for a round (the
         // guesses of a head that follows one sequence are checked in a round: the head's own bytes hold that room, `HeadRoom`); a plan without the head has the room and none of its places)
-        let fitted = one_gpu_pages(&n, pages.as_ref(), free, asked, gpu).map(|p| match &lv.head {
-            Some(Ok(h)) if served(a) && draft == 0 && !p.kv12 => {
-                match head_first(p.clone(), &n, h, if h.room.places() { lv.state } else { 0 }, asked.is_some()) {
-                    w if w.head.held().is_some() => w,
-                    w => LoadPlan { head: w.head, ..with_room(p) },
-                }
-            }
+        let fitted = one_gpu_pages(&n, pages.as_ref(), free, asked, gpu).map(|p| match head {
+            Some(Ok(h)) if served(a) && draft == 0 && !p.kv12 => match head_first(p.clone(), &n, h, if h.places() { lv.state } else { 0 }, asked.is_some()) {
+                w if w.head.held().is_some() => w,
+                w => LoadPlan { head: w.head, ..with_room(p) },
+            },
             Some(Ok(_)) if served(a) && draft == 0 => {
                 LoadPlan { head: Head::Left("its guesses are not taken back from 12-bit pages (GLYD_KV=lossless)".into()), ..with_room(p) }
             }
@@ -7520,7 +7563,7 @@ pub mod sizing {
             _ => with_room(p),
         });
         // (a plan of anything else: it says that the head is left out)
-        let apart = |p: LoadPlan| match &lv.head {
+        let apart = |p: LoadPlan| match head {
             Some(_) if served(a) && draft == 0 => LoadPlan { head: Head::Left("the whole model is not on one GPU".into()), ..p },
             _ => p,
         };

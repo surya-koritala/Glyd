@@ -48,12 +48,29 @@ fn block_of(h: &ModelDesc) -> Option<(usize, u32, (usize, usize), usize)> {
 }
 
 /// The slot of the state a draft head's row continues, the model's and the head's own alike: the residual streams (a head of the model's streams), or the
-/// final normed hidden state (a joined head: its final norm's output, which the LM head reads).
+/// final normed hidden state (a joined head: its final norm's output, which the LM head reads). Of a draft model that reads the model's rings (`reads_rings`) the model's: the normed state.
 pub(super) fn state(h: &ModelDesc) -> Slot {
     match h.first {
+        Op::DraftIn { .. } => Slot::H,
         _ if joined(h) => Slot::H,
         _ => Slot::S,
     }
+}
+
+/// The slot where a pass of the draft head or model `h` leaves the state its next guess goes on from, of the rows it was asked a guess at: the head's own `state`, or, where it is projected back to the
+/// model's width (`ModelDesc::post`), the input of the next pass.
+pub(super) fn left(h: &ModelDesc) -> Slot {
+    match h.post {
+        Some(_) => Slot::Hid,
+        None => state(h),
+    }
+}
+
+/// Whether `h` is a draft model with no keys of its own: its rows each go on from the model's state at a token (`Op::DraftIn`), and each of its attentions reads a ring of the model's, which holds the
+/// rows up to that token, and writes none. So all its guesses after a token are asked at one position and read the same keys, and a row no guess is asked at is nothing to it.
+pub(crate) fn reads_rings(h: &ModelDesc) -> bool {
+    let reads = |op: &Op| super::op_rides(op) && op.states().is_empty() && if let Op::Attn(a) = op { !a.writes && !a.two_sided } else { true };
+    matches!(h.first, Op::DraftIn { .. }) && h.rings.is_empty() && h.layers.iter().flatten().all(reads)
 }
 
 /// Whether a draft head's description is of the joined form (`MtpFront::Joined`).

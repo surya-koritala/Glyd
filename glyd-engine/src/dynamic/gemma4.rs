@@ -93,6 +93,11 @@ pub fn load_of(
     super::Dyn::new(dir, m, lowered_of(dir, m, &c)?, spec, o)
 }
 
+/// The draft model in `dir` ("-assistant") beside the model whose config is `m`, described without loading either: what a plan counts of it.
+pub fn draft_of(dir: &std::path::Path, m: &crate::runtime::config::ModelConfig) -> crate::ffi::Result<ModelDesc> {
+    Ok(describe_draft(&ConfigG4::load_for(dir, true)?, &ConfigG4::of(m, None, false)?))
+}
+
 /// Whether the config is EmbeddingGemma 2's (its text model's type: `embed::ENCODERS`'s), which `load_of` lowers from its description alone.
 pub fn is_embedding_gemma2(m: &crate::runtime::config::ModelConfig) -> bool {
     m.text_type == "embedding_gemma2_text"
