@@ -1071,6 +1071,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("ref-from"),
     DevFlag::switch("refuse"),
     DevFlag::value("refused"),
+    DevFlag::switch("remade"),
     DevFlag::value("repo"),
     DevFlag::value("report").but(&["tiercheck"]),
     DevFlag::value("resident"),

@@ -2534,6 +2534,8 @@ pub struct Dyn {
     /// The bytes the pools of keys and values held as the plan made them for serving (`serve_rows`): what they are made again at under no GPU memory pressure
     /// (#247: `ModelStep::resize_cache`). None: not paged, or not made yet.
     cache_full: Option<u64>,
+    /// The selected sequence's graph was given back with the pools it read, and is to be captured again over the next (`page`).
+    regraph: bool,
     /// #451: what `let_go_cache_of` gave back and is made again with the pools; None: the pools are there.
     asleep: Option<Asleep>,
     /// A served model's room for steps launched before the step before them is read (src/dynamic/rows.rs `Lanes`, `ModelStep::overlaps`); None: a step runs to its end.
@@ -3939,6 +3941,7 @@ impl Dyn {
             swap: None,
             host_kv: None,
             cache_full: None,
+            regraph: false,
             asleep: None,
             lanes: None,
             gaps: None,

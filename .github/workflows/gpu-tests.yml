@@ -499,6 +499,9 @@ jobs:
           for c in gemma4 qwen35; do GLYD_ENGINE_KV_HOST_BUSY=1 GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1 --lookup; done
           # (a sliding window's blocks are written before they are read, where drafted conversations are cut back near their ends)
           for c in domynedge granite-swa; do "$E" usercheck "$c" --cut-back --users 2; done
+          # (a server gave its cache back and the GPU had no memory for it at the first try to have it again: once it has, a sequence's steps launch what they launched before, one graph each and not
+          # its kernels one by one, and the replies are the same to the bit. logits/remade.rs)
+          for c in dense qwen35 lfm3; do "$E" usercheck "$c" --remade; done
           # (a model of the dynamic route with its layers cut into stages, as `run` cuts them over GPUs: both stages on this GPU, each its own thread, every pass's logits the
           # one-GPU run's bits, the long prompt's chunks queued through the stages; then 4 prompts at once through the scheduler on the stages, each sequence's rows its own
           # jobs, each reply the one-GPU reply alone, #614 #197. Held on one GPU; never run on several here)
