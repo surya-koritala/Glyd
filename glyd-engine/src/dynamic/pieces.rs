@@ -238,7 +238,9 @@ impl super::Dyn {
     /// A pass of the big model on its `n` rows (the embedding queued), which no whole graph takes: its pieces' replay where its size's set was captured (`Pieces::meet`;
     /// in a check, captured first where none is); else eager.
     pub(super) unsafe fn pieces_pass(&mut self, n: usize, pos: (u64, u64), head: usize) -> crate::ffi::Result<()> {
-        if !self.pieces_on() || !self.pieces_take(n) {
+        // (17 rows and more that all decode take other products than a prompt's as many rows (`Dyn::lin_whole`), and a set of pieces is found by its rows alone: such a pass eager)
+        let few = n > super::rows::EXACT_ROWS && self.dec.get() >= n && n <= self.skinny.most();
+        if few || !self.pieces_on() || !self.pieces_take(n) {
             return self.forward(&self.big, n, pos, head);
         }
         let i = match self.pieces.meet(n) {
@@ -289,11 +291,10 @@ impl super::Dyn {
         Ok(set)
     }
 
-    /// Op `i` of layer `l` of `p` in a pass `pc` of pieces: an operation of a piece run (a warm-up), captured (a capture) or left to the piece's graph (a replay), the piece
-    /// opened first where none is: true, it is done. An operation that cuts the pieces closes the one open: false, the caller runs it, except in a warm-up or a capture (true:
-    /// nothing else is queued).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn in_piece(&self, pc: &mut Run, p: &super::Part, l: usize, i: usize, op: &Op, n: usize, pos: (u64, u64)) -> crate::ffi::Result<bool> {
+    /// The operation `op`, which `run` launches, in a pass `pc` of pieces: an operation of a piece run (a warm-up), captured (a capture) or left to the piece's graph (a
+    /// replay), the piece opened first where none is: true, it is done. An operation that cuts the pieces closes the one open: false, the caller runs it, except in a warm-up
+    /// or a capture (true: nothing else is queued).
+    pub(super) unsafe fn in_piece(&self, pc: &mut Run, op: &Op, run: impl FnOnce() -> crate::ffi::Result<()>) -> crate::ffi::Result<bool> {
         match (pc.mode, role(op)) {
             (Mode::Eager, _) => Ok(false),
             (_, Role::Nothing) => Ok(true),
@@ -303,7 +304,7 @@ impl super::Dyn {
             }
             (Mode::Warm, Role::Piece) => {
                 pc.open = true;
-                self.op(p, l, i, op, n, pos)?;
+                run()?;
                 Ok(true)
             }
             (Mode::Capture, Role::Piece) => {
@@ -313,7 +314,7 @@ impl super::Dyn {
                     self.capturing.set(true);
                     pc.open = true;
                 }
-                self.op(p, l, i, op, n, pos)?;
+                run()?;
                 Ok(true)
             }
             (Mode::Replay(set), Role::Piece) => {

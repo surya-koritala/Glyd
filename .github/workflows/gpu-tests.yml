@@ -136,6 +136,13 @@ jobs:
           "$E" usercheck gemma4 --users 4 --kv12
           # (values that do not compress, pools of one chunk and the least slabs: the newest sequence paused, no page void, no request failed)
           GLYD_KV12_SHIFT=60 GLYD_KV12_POOL=1,0 "$E" usercheck gemma4 --users 8 --kv12
+          # (tokens guessed by prompt lookup in the steps of several users, through recurrent states too: every reply the one with no guesses; and the buffers the engine made for a step's rows within what a plan
+          # counts for them. 16 users leave room for guesses only where the model keeps its rows' bits past 16, which so small a one does with GLYD_SKINNY=all on Ada from 58 processors. The PASS line looked for is
+          # printed only where guesses rode in the shared steps, some of them kept and some not: a check with none is no check)
+          rode() { "$E" usercheck "$1" --lookup --users "$2" --level wren > "$RUNNER_TEMP/rode.log" 2>&1 || { cat "$RUNNER_TEMP/rode.log"; return 1; }
+            cat "$RUNNER_TEMP/rode.log"; grep -q "^PASS $1: the same at once, guessed from those replies" "$RUNNER_TEMP/rode.log" || { echo "$1, $2 users: no guess rode in a shared step"; return 1; }; }
+          GLYD_SKINNY=all rode gemma4 16
+          rode qwen35 4
       # (its layers are toy ones: tens of megabytes of weights and scratch a case. The GPU's memory is sampled while it runs, the peak printed, and a peak of more than 12,000 MiB of the card's 16,376 fails it:
       # the margin a 16 GB card needs for the driver and the next step)
       - name: Every pack format in tests/data/packs decodes on this GPU to its release's sha256 and its recorded logits (packcheck.rs)
@@ -442,6 +449,9 @@ jobs:
           GLYD_ENGINE_BATCH_PREFILL=0 "$E" usercheck gemma4 --users 32 --level penguin
           # (paged keys and values run out: 8 users on 24 blocks a group, each sequence sent back gives its blocks back and runs again; every reply comes, none fails)
           GLYD_ENGINE_PAGES=24 "$E" usercheck gemma4 --users 8 --level penguin
+          # (requests that draw, with the tokens they are guessed to go on with: alone, where a round checks the guesses, and four at once, where they ride in the step, every reply is the one its
+          # seed gives with no guess, under a grammar too. Each way counts guesses kept and guesses not kept, and fails with none of either)
+          for l in penguin wren; do "$E" usercheck qwen35 --lookup --users 4 --level "$l"; done
           # (#1075, random mixtures of experts with every expert on the GPU, the Qwen3.5 layout's and Kimi-K3's, prompts one a pass: the KV cache made a quarter at
           # round 12 and whole at round 40, every sequence that runs sent back and run again as it first ran (the prompt as a prompt, what it wrote a step each), each
           # reply the reply alone; then pools too small for 8 at once, the sequences sent back swapped, by cost and run again from their tokens, each the reply alone)
@@ -454,6 +464,17 @@ jobs:
           # has it copied back: /stats kv_host stored and returned, the start a sequence that never lost a block finds, both replies the same passes' by hand. logits.rs keepcheck --kv-host)
           for c in gemma4 qwen35 dense kimi; do GLYD_ENGINE_PAGES=24 "$E" keepcheck "$c" --kv-host; done
           for c in gemma4 qwen35; do GLYD_ENGINE_PAGES=24 "$E" keepcheck "$c" --kv-host --kv12; done
+          # (and with several users at once: 4 conversations whose blocks leave the GPU for two long prompts and come back beside each other and beside a new request, steps launched ahead: each finds
+          # all its last turn left, and every reply is the reply with the tier off, to the bit; bf16 and 12-bit pages, and with drafts, with recurrent states too. A wrong value in a layer group's block,
+          # and wrong states, on the way back from the host are to be found. logits.rs users_from_host)
+          for c in dense gemma4 qwen35 kimi qwen35moe; do
+            GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1
+            GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1 --kv12
+          done
+          for c in dense gemma4 qwen35; do GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1 --lookup; done
+          # (and with the way to the host busy at all times, where a conversation that comes back waits for its copies: with a sliding window, recurrent states, experts)
+          for c in gemma4 qwen35 qwen35moe; do GLYD_ENGINE_KV_HOST_BUSY=1 GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1; done
+          for c in gemma4 qwen35; do GLYD_ENGINE_KV_HOST_BUSY=1 GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1 --lookup; done
           # (a model of the dynamic route with its layers cut into stages, as `run` cuts them over GPUs: both stages on this GPU, each its own thread, every pass's logits the
           # one-GPU run's bits, the long prompt's chunks queued through the stages; then 4 prompts at once through the scheduler on the stages, each sequence's rows its own
           # jobs, each reply the one-GPU reply alone, #614 #197. Held on one GPU; never run on several here)

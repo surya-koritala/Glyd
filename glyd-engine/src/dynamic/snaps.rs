@@ -50,12 +50,14 @@ pub(crate) struct Lru {
     /// Group 0's block that held the name when the copy was made.
     blocks: Vec<u32>,
     used: Vec<u64>,
+    /// Whether the host tier has each copy, with the block it ends (src/dynamic/kvhost.rs).
+    sent: Vec<std::cell::Cell<bool>>,
     tick: u64,
 }
 
 impl Lru {
     pub(crate) fn new(n: usize) -> Lru {
-        Lru { keys: vec![0; n], blocks: vec![0; n], used: vec![0; n], tick: 0 }
+        Lru { keys: vec![0; n], blocks: vec![0; n], used: vec![0; n], sent: vec![Default::default(); n], tick: 0 }
     }
 
     /// The copy that holds `key`'s states, made when `block` held its name (and so still that run's).
@@ -69,15 +71,34 @@ impl Lru {
         if key == 0 || self.keys.is_empty() || self.find(key, block).is_some() {
             return None;
         }
-        let i = self
-            .keys
-            .iter()
-            .position(|&k| k == key)
-            .or_else(|| self.keys.iter().position(|&k| k == 0))
-            .unwrap_or_else(|| (0..self.keys.len()).min_by_key(|&i| self.used[i]).expect("a copy"));
+        let i = self.next_for(key)?;
         (self.keys[i], self.blocks[i]) = (key, block);
+        self.sent[i].set(false);
         self.touch(i);
         Some(i)
+    }
+
+    /// The copy that one for `key` is written over (`place`).
+    fn next_for(&self, key: u128) -> Option<usize> {
+        let held = |key: u128| self.keys.iter().position(|&k| k == key);
+        held(key).or_else(|| held(0)).or_else(|| (0..self.keys.len()).min_by_key(|&i| self.used[i]))
+    }
+
+    /// The name whose copy one for `key` would be written over, where the host does not have it.
+    pub(crate) fn leaves(&self, key: u128) -> Option<u128> {
+        self.next_for(key).filter(|&i| !self.sent[i].get()).map(|i| self.keys[i]).filter(|&k| k != 0 && k != key)
+    }
+
+    /// The names of the copies the host does not have, the next to be written over first.
+    pub(crate) fn unsent(&self) -> Vec<u128> {
+        let mut of: Vec<usize> = (0..self.keys.len()).filter(|&i| self.keys[i] != 0 && !self.sent[i].get()).collect();
+        of.sort_by_key(|&i| self.used[i]);
+        of.into_iter().map(|i| self.keys[i]).collect()
+    }
+
+    /// The host has copy `i`, or is sent it before anything writes it over.
+    pub(crate) fn sent(&self, i: usize) {
+        self.sent[i].set(true);
     }
 
     /// The copy to write `key`'s states into as they come from the host with the bytes of `block`, which has no name until all of it is there: one kept for the
@@ -93,6 +114,7 @@ impl Lru {
     /// Copy `i` holds no one's states: what `place` gave it for did not all come (a copy that failed).
     pub(crate) fn let_go(&mut self, i: usize) {
         (self.keys[i], self.blocks[i], self.used[i]) = (0, 0, 0);
+        self.sent[i].set(false);
     }
 
     /// Every copy no one's.
@@ -197,6 +219,22 @@ mod tests {
         l.let_go(b);
         assert_eq!((l.find(22, 7), l.find(11, 5)), (None, Some(a)));
         assert_eq!(l.place(22, 7), Some(b), "asked again, it is filled again");
+    }
+
+    /// The copies the host has yet to be sent are told the next to be written over first, and the one a new copy would be written over is told until it is sent; a copy
+    /// made anew is to be sent again.
+    #[test]
+    fn a_copy_the_host_does_not_have_is_told_before_it_is_written_over() {
+        let mut l = Lru::new(2);
+        assert_eq!((l.leaves(11), l.unsent()), (None, vec![]));
+        let (a, b) = (l.place(11, 5).unwrap(), l.place(22, 7).unwrap());
+        l.touch(a);
+        assert_eq!((l.unsent(), l.leaves(33), l.leaves(22)), (vec![22, 11], Some(22), None), "one's own copy is not another's to lose");
+        l.sent(b);
+        assert_eq!((l.unsent(), l.leaves(33)), (vec![11], None));
+        assert_eq!((l.place(33, 8), l.unsent(), l.leaves(44)), (Some(b), vec![11, 33], Some(11)));
+        l.let_go(a);
+        assert_eq!((l.unsent(), l.leaves(44), Lru::new(0).leaves(11)), (vec![33], None, None), "a free copy is written before any is written over");
     }
 
     /// The newest boundary of the start whose states are kept and whose blocks are held; not one past what is held, nor one whose states are not kept.

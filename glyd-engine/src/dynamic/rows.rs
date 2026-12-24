@@ -25,7 +25,7 @@
 
 use super::pages::{Pages, BLOCK};
 use super::snaps;
-use super::{Dyn, Op};
+use super::{Dyn, Mat, Op};
 use crate::dev::{copy_d2d_async, Buf};
 use crate::ffi::{err, Result};
 use crate::sched::{ModelStep, PrefillJob, Row, Sample, FUSED_ROWS, PROMPTS_TOGETHER};
@@ -216,13 +216,18 @@ pub(super) fn row_dups(groups: usize, sp: impl Iterator<Item = (usize, usize)>) 
     dup
 }
 
-/// The rows a CUDA graph of a step of `n` rows that decode is captured for (`Dyn::rows_bucket`): the least power of two at or above n below `most`, else `most` (the
-/// head's rows, which a step never passes); None for one row (the sequence's own graph) or more than `most`.
+/// The rows a CUDA graph of a step of `n` rows that decode is captured for (`Dyn::rows_bucket`): the least power of two at or above n, or 24 or 48 (the few-row products' own
+/// sizes: src/skinny.rs, `Tiles`), below `most`, else `most` (the head's rows, which a step never passes); None for one row (the sequence's own graph) or more than `most`.
 pub(super) fn bucket(n: usize, most: usize) -> Option<usize> {
     if n < 2 || n > most {
         return None;
     }
-    Some(n.next_power_of_two().min(most))
+    let size = match n {
+        17..=24 => 24,
+        33..=48 => 48,
+        _ => n.next_power_of_two(),
+    };
+    Some(size.min(most))
 }
 
 /// The sampler's candidates of a step's rows (`ModelStep::top`): the `kern::TOPK` largest logits of each head row of the last step, made by one launch for all
@@ -1169,6 +1174,115 @@ impl SeqRoom {
     }
 }
 
+/// The buffers of a step's rows on the executor, and those of a prompt's chunk, beside a model's weights and its sequences' cache, by its description: what `Dyn::set_head_rows` makes for the rows,
+/// and what a plan counts (`plan::work_with`), so that the engine and its plan have one count. Not the experts' own scratch.
+#[derive(Clone, Debug)]
+pub(crate) struct StepRoom {
+    vocab: usize,
+    /// The most query heads of a layer and the widest head.
+    heads: (usize, usize),
+    /// The library's decode calls (`attn::calls_of`) and the most kv heads of a layer that makes them, which its splits are counted by.
+    calls: Vec<super::attn::Call>,
+    kv_heads: usize,
+    /// A chunk's activations and the largest matrix as a long prompt's product decodes it.
+    chunk: u64,
+    /// What a round of one sequence's guesses keeps to go back in (`super::verify_sizes`), made at the first.
+    round: u64,
+    guesses: Guesses,
+}
+
+/// How the tokens guessed for a server's replies by prompt lookup ride: in a step of several sequences (`super::rides`), whose rows keep their bits up to `most` of them, `beside` of them guessed at most
+/// (a model with recurrent states has so many places for the states after them, src/dynamic/places.rs); or a sequence at a time (`lookup_round`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Guesses {
+    InSteps { most: usize, beside: usize },
+    Alone,
+}
+
+impl Guesses {
+    /// For the description `d`, whose products give a row its own bits in a step of up to `most`.
+    fn of(d: &super::ModelDesc, most: usize) -> Guesses {
+        match super::rides(d) {
+            true => Guesses::InSteps { most, beside: if d.states.is_empty() { usize::MAX } else { super::places::MOST } },
+            false => Guesses::Alone,
+        }
+    }
+}
+
+/// What an engine makes whatever its model: the products' workspace, whose parts of a prompt take 40 MiB, the few-row products', the tables, the lists.
+const STEP_SMALL: u64 = 128 << 20;
+
+/// The most blocks of the decode's attention a GPU runs at once: two on each of 192 processors. A plan counts by it, as it is made for GPUs that are not here.
+const MOST_AT_ONCE: i64 = 2 * 192;
+
+impl StepRoom {
+    pub(crate) fn of(d: &super::ModelDesc, chunk: usize) -> StepRoom {
+        let attns = || d.layers.iter().flatten().filter_map(|op| if let super::Op::Attn(a) = op { Some(a) } else { None });
+        let widest = d.mats.iter().enumerate().filter(|&(i, _)| d.decoded && i != d.lm && i != d.embed).map(|(_, m)| m.rows * m.cols * 2).max().unwrap_or(0);
+        StepRoom {
+            vocab: d.vocab,
+            heads: d.heads(),
+            calls: super::attn::calls_of(attns()),
+            kv_heads: attns().filter(|a| a.lib_decode()).map(super::AttnOp::kv_heads).max().unwrap_or(1),
+            chunk: (d.widths.iter().sum::<usize>() * chunk * 2 + widest) as u64,
+            round: super::verify_sizes(d, 0..d.layers.len()).bytes(d) as u64,
+            guesses: Guesses::of(d, if may_hold_more(d) { crate::skinny::MOST_ROWS } else { EXACT_ROWS }),
+        }
+    }
+
+    /// Of a dense model by its config.json's sizes (one attention kind, prompt lookup's drafts in the steps), `chunk` bytes of a prompt chunk's activations.
+    pub(crate) fn dense(c: &crate::weights::Config, chunk: u64) -> StepRoom {
+        StepRoom {
+            vocab: c.vocab,
+            heads: (c.heads, c.head_dim),
+            calls: super::attn::decode_call(c.heads, c.kv_heads, c.kv_heads, c.head_dim).into_iter().collect(),
+            kv_heads: c.kv_heads,
+            chunk,
+            round: StepRoom::parts((c.heads, c.head_dim), super::VERIFY_ROWS) as u64,
+            guesses: Guesses::InSteps { most: crate::skinny::MOST_ROWS, beside: usize::MAX },
+        }
+    }
+
+    /// The bf16 logits of `rows` rows.
+    pub(crate) fn logits(vocab: usize, rows: usize) -> usize {
+        vocab * rows * 2
+    }
+
+    /// The parts kernel's partial sums of `rows` rows of (heads, head width).
+    pub(crate) fn parts(heads: (usize, usize), rows: usize) -> usize {
+        rows * heads.0.max(1) * super::attn::SPLITS * (heads.1 + 2) * 4
+    }
+
+    /// All of it for a server of `users` sequences of `ctx` tokens, whose replies' tokens are guessed by prompt lookup or not (`lookup`), the keys and values in 12-bit pages, which have a
+    /// workspace of their own, or in bf16 (`pages`).
+    pub(crate) fn bytes(&self, users: usize, lookup: bool, ctx: usize, pages: bool) -> u64 {
+        // (12-bit pages are not drafted on, `lookup_refusal`)
+        let lookup = lookup && !pages;
+        let rows = step_rows(users, lookup.then_some(self.guesses));
+        let splits = crate::fold::decode_splits_on(1, self.kv_heads as i64, ctx.div_ceil(16).max(1) as i64, MOST_AT_ONCE, super::kvpages::DECODE_FLOOR);
+        STEP_SMALL + self.chunk + if lookup { self.round } else { 0 } + self.rows_bytes(rows, splits, pages)
+    }
+
+    /// The part of it that grows with the rows, for `rows` of them, a head's keys cut into at most `splits` parts.
+    fn rows_bytes(&self, rows: usize, splits: i64, pages: bool) -> u64 {
+        let decode = super::attn::calls_room(&self.calls, rows, splits, crate::fold::kv_decode_workspace).unwrap_or(0) * (1 + pages as usize);
+        (StepRoom::logits(self.vocab, rows) + StepRoom::parts(self.heads, rows) + decode) as u64 + crate::plan::draw_rows_bytes(self.vocab, rows)
+    }
+}
+
+/// The rows a server's step can have, which its head has room for: its `users` sequences', and those of the tokens guessed for them where prompt lookup guesses (`guesses`).
+pub(crate) fn step_rows(users: usize, guesses: Option<Guesses>) -> usize {
+    match guesses {
+        // (no more than its sequences' own rows and drafts fill)
+        Some(Guesses::InSteps { most, beside }) => {
+            let filled = (users * super::VERIFY_ROWS).max(EXACT_ROWS).min(users.saturating_add(beside));
+            users.max(drafted_rows(most).min(filled))
+        }
+        Some(Guesses::Alone) => users.max(super::VERIFY_ROWS),
+        None => users,
+    }
+}
+
 /// The rings of `d` a server's engine holds in 12-bit pages where its loader sets the model's tables (`Dyn::page`): each ring the pages take
 /// (`kv12::pages_shape`: heads of 128, 256 or 512 channels the decode takes, or a latent attention's one stream) where the sequences are held in pools of blocks
 /// (`Hold::Pooled`), whose pages they are; none where one sequence is held alone or each in rings of its own. A ring's shape, or None where it stays bf16.
@@ -1552,6 +1666,19 @@ impl Dyn {
         !self.states.is_empty() && looks_up && super::rides(&self.big.d) && ModelStep::one_step(self) && super::tp::comm().is_none()
     }
 
+    /// What the engine made for a step's rows (`StepRoom`), and all it holds beside its weights, keys, values and states; with what a plan counts for each, for `users` sequences whose tokens
+    /// prompt lookup guesses: the checks hold the one to the other. (Not of a model with recurrent states, whose copies are among them: they are of the sequences' bytes.)
+    #[cfg(feature = "dev")]
+    pub(crate) fn step_room(&self, users: usize) -> [(u64, u64); 2] {
+        let (d, pages) = (StepRoom::of(&self.big.d, self.chunk), self.lossless.is_some());
+        let decode = self.ldec.as_ref().map_or(0, |l| l.bytes()) + self.lossless.as_ref().map_or(0, |l| l.decode_bytes());
+        let rows = self.big.logits.bytes + self.part.bytes + decode + self.procg.as_ref().map_or(0, crate::kern::ProcGpu::bytes);
+        let held = crate::conv::Gen::held(self).map_or(0, |h| h.weights + h.kv + h.state);
+        let splits = self.ldec.as_ref().map_or(1, |l| l.splits);
+        let live = crate::dev::held_now().0.saturating_sub(held);
+        [(rows as u64, d.rows_bytes(self.head_room(), splits, pages)), (live, d.bytes(users, true, self.ctx, pages))]
+    }
+
     /// The bytes the pools of keys and values hold now: bf16 pools and 12-bit pages with what they spend once.
     fn cache_bytes(&self) -> u64 {
         (self.kc.bytes + self.vc.bytes + self.lossless.as_ref().map_or(0, |lx| lx.bytes)) as u64
@@ -1758,6 +1885,25 @@ impl Dyn {
     pub(crate) fn rows_exact(&self) -> bool {
         let d = &self.big.d;
         !d.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_)))
+    }
+
+    /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `EXACT_ROWS`; or as many as the engine's few-row products take on a GPU class they were
+    /// measured on, where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with experts keeps `EXACT_ROWS`: its rows are not held to
+    /// their own bits at two (`rows_exact`), and launches of 16 would only cost it time.
+    pub(crate) fn exact_rows_most(&self) -> usize {
+        *self.exact_most.get_or_init(|| {
+            let (mut ours, mut theirs) = (0, 0);
+            for p in self.big.mats.iter().filter_map(Mat::packed_opt) {
+                let area = p.whole_rows() * p.pack.cols as usize;
+                let gains = self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, self.skinny.most());
+                *(if gains { &mut ours } else { &mut theirs }) += area;
+            }
+            if may_hold_more(&self.big.d) && holds_more_rows(ours, theirs) {
+                self.skinny.most().max(EXACT_ROWS)
+            } else {
+                EXACT_ROWS
+            }
+        })
     }
 
     /// Why a decode step of several sequences is a pass a sequence on this engine, in words; None where one pass takes all their rows (`decode_rows`; a group of
@@ -2065,7 +2211,7 @@ impl Dyn {
     fn hidden_one_pass(&mut self, inputs: &[Vec<u32>], both_ways: bool) -> Result<Vec<Vec<f32>>> {
         let n: usize = inputs.iter().map(Vec::len).sum();
         let writes: Vec<(usize, usize, usize)> = inputs.iter().enumerate().map(|(s, t)| (s, 0, t.len())).collect();
-        self.host_before(&writes, false)?;
+        self.host_before(&writes)?;
         let (mut parts, mut pos, mut last, mut ropes, mut tokens) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (slot, t) in inputs.iter().enumerate() {
             parts.push(self.part_of(slot, tokens.len(), t.len(), 0)?);
@@ -2150,7 +2296,7 @@ impl Dyn {
     fn hidden_long(&mut self, slot: usize, tokens: &[u32]) -> Result<Vec<f32>> {
         self.select(slot)?;
         let (total, ch) = (tokens.len(), self.chunk.max(1));
-        self.host_before(&[(slot, 0, total)], false)?;
+        self.host_before(&[(slot, 0, total)])?;
         let bound = self.boundary();
         let keep: Vec<(super::Slot, usize, Buf)> = bound.iter().map(|&(s, w)| Ok((s, w, Buf::new(total * w * 2)?))).collect::<Result<_>>()?;
         let pos = Buf::new(4 * total)?;
@@ -2267,7 +2413,7 @@ impl Dyn {
         while at < total {
             let n = self.chunk.min(total - at);
             let chunk = &tokens[at..at + n];
-            self.host_before(&[(slot, self.n, n)], false)?;
+            self.host_before(&[(slot, self.n, n)])?;
             let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
             self.dev.sync()?;
             self.pos.write(0, &pos)?;
@@ -2693,12 +2839,8 @@ impl Dyn {
         let users = self.planned.map_or(users, |p| users.min(p.0)).clamp(1, self.chunk.min(64));
         // (prompt lookup's verify pass reads a head row for each of its rows: room for VERIFY_ROWS, `lookup_round`; where the drafts of several sequences ride in a
         // step, the rows a step gives the bits of their own passes, `ModelStep::draft_rows`)
-        let head = match &self.lookup {
-            Some(d) if d.looks_up().is_some() && super::rides(&self.big.d) => users.max(drafted_rows()),
-            Some(_) => users.max(super::VERIFY_ROWS),
-            None => users,
-        }
-        .min(self.chunk.min(64));
+        let guesses = self.lookup.as_ref().map(|d| if d.looks_up().is_some() { Guesses::of(&self.big.d, self.exact_rows_most()) } else { Guesses::Alone });
+        let head = step_rows(users, guesses).min(self.chunk.min(64));
         if head > 1 {
             self.set_head_rows(head)?;
         }
@@ -2769,6 +2911,12 @@ impl Dyn {
         Ok(())
     }
 
+    /// Prompts of up to `tokens` tokens in all read by one pass (as `as_step` makes the step), however long each is: a check that wants every row to decode beside rows alone.
+    #[cfg(feature = "dev")]
+    pub(crate) fn ask_prompts_together(&mut self, tokens: usize) {
+        self.together = tokens;
+    }
+
     /// States kept at boundaries every `every` tokens (a multiple of a block), where the pool is made (`as_step`): a check's short prompts reach boundaries a chunk apart
     /// would not.
     #[cfg(feature = "dev")]
@@ -2811,6 +2959,9 @@ impl Dyn {
             return Ok(());
         }
         let from = self.states_in(t, place)?;
+        if self.named.lru.find(key, blk).is_none() {
+            self.host_states_leave(key)?;
+        }
         let Some(i) = self.named.lru.place(key, blk) else { return Ok(()) };
         self.fill_copy(i, |e, i| {
             for (j, &src) in from.iter().enumerate() {
@@ -2875,15 +3026,28 @@ pub(super) fn prompt_budget(chunk: usize, rows: usize) -> usize {
     Dyn::step_tokens().unwrap_or(chunk).saturating_sub(rows).max(STEP_LEAST).min(chunk.saturating_sub(rows))
 }
 
-/// The most rows of a pass whose products give every row the bits of its own pass (the kernels change past it: `glyd-engine roundcheck` measures it on every family).
+/// The most rows of a pass whose products give every row the bits of its own pass on every GPU and family (the library's kernels change past it: `glyd-engine roundcheck` measures it on every
+/// family). A pass of rows that all decode has more where the engine's own few-row products are measured: `Dyn::exact_rows_most`.
 pub(crate) const EXACT_ROWS: usize = 16;
 
-/// The most rows a step of `EXACT_ROWS` sequences or fewer has with their drafts: as many as leave each row the bits of its own pass, so a reply is the same with drafts
-/// as without. A development build takes GLYD_ENGINE_DRAFT_ROWS (to 64) to measure what larger steps would give: with 64, Gemma 4 12B wrote files out again with one
-/// change 1.1 times as fast at 4 users and 1.4 times at 8 and 16 (RTX 4080 SUPER), for 540 MiB more, and 2 of 48 such replies parted from those without drafts.
-fn drafted_rows() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| crate::tune!("GLYD_ENGINE_DRAFT_ROWS").and_then(|v| v.parse().ok()).unwrap_or(EXACT_ROWS))
+/// Whether a step of a description's may have more than `EXACT_ROWS` rows that keep their own passes' bits (`Dyn::exact_rows_most`, and the rows a plan makes room for, `StepRoom`): the one place that
+/// says which kinds of model do. Not one with experts, whose products take a pass's rows together (`Dyn::rows_exact`).
+fn may_hold_more(d: &super::ModelDesc) -> bool {
+    !d.layers.iter().flatten().any(|op| matches!(op, super::Op::Moe(_)))
+}
+
+/// Whether a model holds passes of 17 rows and more to each row's own bits: `ours` the entries of its always-on matrices whose products the engine's few-row ones (src/skinny.rs) make faster there, `theirs` of those that would be
+/// slower for it: the library's, whose products then run in launches of 16, and the engine's own that lag (`SkinnyKern::lags`). At most a sixth may be: launches of 16 cost such a matrix more than one product of all the rows, and
+/// with more of them than that the step would lose more than the other matrices win (by the products' times on an L4, an RTX 4080 SUPER and an L40S).
+fn holds_more_rows(ours: usize, theirs: usize) -> bool {
+    ours > 0 && 6 * theirs <= ours + theirs
+}
+
+/// The most rows a step has with its sequences' drafts: `most`, those that leave each row the bits of its own pass (`Dyn::exact_rows_most`), so a reply is the same with drafts as without. Each row
+/// takes memory too (`StepRoom`). A development build takes GLYD_ENGINE_DRAFT_ROWS (to 64) to measure what larger steps would give; past `most`, some replies part from those without drafts.
+fn drafted_rows(most: usize) -> usize {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    N.get_or_init(|| crate::tune!("GLYD_ENGINE_DRAFT_ROWS").and_then(|v| v.parse().ok())).unwrap_or(most)
 }
 
 /// `GLYD_ENGINE_STEP_PROF=1` (a development build's): where a step's time goes, every 256 steps on stderr. The host's time in the step's call (`decode`, `round`; a launched
@@ -3612,26 +3776,6 @@ impl Dyn {
         Ok(Some(t.into_iter().map(|t| t as u32).zip(x).collect()))
     }
 
-    /// `ModelStep::logit`: token `t`'s logit in head row `row`'s row its draw sees (4 bytes).
-    fn row_logit(&mut self, row: usize, t: u32) -> Result<Option<f32>> {
-        let v = self.big.d.vocab;
-        if t as usize >= v || !self.row_queryable(row) {
-            return Ok(None);
-        }
-        let Some((w, _, f32)) = self.sum_row(row) else { return Ok(None) };
-        self.dev.sync()?;
-        if f32 {
-            let mut x = [0f32; 1];
-            // SAFETY: device memory this engine made and the stream wrote (synchronized above), of the size read.
-            unsafe { crate::dev::read_dev(w + 4 * t as u64, &mut x)? };
-            return Ok(Some(x[0]));
-        }
-        let mut x = [0u16; 1];
-        // SAFETY: device memory this engine made and the stream wrote (synchronized above), of the size read.
-        unsafe { crate::dev::read_dev(w + 2 * t as u64, &mut x)? };
-        Ok(Some(f32::from_bits((x[0] as u32) << 16)))
-    }
-
     /// `ModelStep::remake`: head row `row`'s candidates made again, of the model's row or of the row with `res` put on it (`ProcGpu`), as a step's are (a drafted row's, checked
     /// after the rows before it); the model's own kept for its log-probabilities. False where they cannot be made.
     fn remake_row(&mut self, row: usize, res: Option<&crate::sampler::Resolved>) -> Result<bool> {
@@ -3751,12 +3895,13 @@ impl Dyn {
             return Ok(out.into_iter().map(|s| s.expect("every row stepped")).collect());
         }
         let jobs: Vec<(usize, &[u32], bool)> = jobs.iter().map(|(s, t)| (*s, &t[..], true)).collect();
-        if !self.prompts_together() && rows.len() > EXACT_ROWS {
-            // (GLYD_ENGINE_BATCH_PREFILL=0, where every reply is to be the reply alone bit for bit: passes of at most EXACT_ROWS rows, the last first, each one's logits rows moved to
+        let most = self.exact_rows_most();
+        if !self.prompts_together() && rows.len() > most {
+            // (GLYD_ENGINE_BATCH_PREFILL=0, where every reply is to be the reply alone bit for bit: passes of at most `exact_rows_most` rows, the last first, each one's logits rows moved to
             // their place in the head's rows before the next writes its own over the first)
             let mut out = vec![None; rows.len()];
-            for (g, part) in jobs.chunks(EXACT_ROWS).enumerate().collect::<Vec<_>>().into_iter().rev() {
-                let at = g * EXACT_ROWS;
+            for (g, part) in jobs.chunks(most).enumerate().collect::<Vec<_>>().into_iter().rev() {
+                let at = g * most;
                 for (j, s) in self.pass(part, part.len())?.into_iter().enumerate() {
                     out[at + j] = s;
                 }
@@ -3891,7 +4036,7 @@ impl ModelStep for Dyn {
             return err(format!("a chunk at {start} of sequence {slot}, which holds {}", self.seq_n(slot)));
         }
         let timed = super::prof::begin();
-        self.host_before(&[(slot, start, tokens.len())], last)?;
+        self.host_before(&[(slot, start, tokens.len())])?;
         let r = self.chunk_alone(slot, tokens, last)?;
         self.host_window()?;
         self.kv12_stepped();
@@ -3910,8 +4055,11 @@ impl ModelStep for Dyn {
     fn prefill_together(&self) -> usize {
         FUSED_ROWS
     }
-    /// `PROMPTS_TOGETHER`; a development build's GLYD_ENGINE_PROMPTS_TOGETHER=N in its place (0: a chunk of more than `FUSED_ROWS` tokens alone, as it was).
+    /// `PROMPTS_TOGETHER`; a development build's GLYD_ENGINE_PROMPTS_TOGETHER=N in its place (0: a chunk of more than `FUSED_ROWS` tokens alone, as it was), or what a check asked for.
     fn prefill_shared(&self) -> usize {
+        if self.together > 0 {
+            return self.together;
+        }
         static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *N.get_or_init(|| crate::tune!("GLYD_ENGINE_PROMPTS_TOGETHER").and_then(|v| v.parse().ok()).unwrap_or(PROMPTS_TOGETHER))
     }
@@ -3925,7 +4073,7 @@ impl ModelStep for Dyn {
                 return err(format!("a chunk at {} of sequence {}, which holds {}", j.start, j.pages[0], self.seq_n(j.pages[0] as usize)));
             }
         }
-        self.host_before(&jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())).collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
+        self.host_before(&jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())).collect::<Vec<_>>())?;
         let jobs: Vec<(usize, &[u32], bool)> = jobs.iter().map(|j| (j.pages[0] as usize, j.tokens, j.last)).collect();
         let timed = super::prof::begin();
         let r = self.pass(&jobs, 0)?;
@@ -3952,7 +4100,7 @@ impl ModelStep for Dyn {
         let (p, timed) = (StepProf::begin(), super::prof::begin());
         let n: usize = rows.iter().map(Row::heads).sum();
         let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
-        self.host_before(&writes.collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
+        self.host_before(&writes.collect::<Vec<_>>())?;
         let r = self.round_rows(rows, jobs);
         self.host_window()?;
         self.kv12_stepped();
@@ -3967,7 +4115,7 @@ impl ModelStep for Dyn {
         let _step = self.gap_step();
         let (p, timed) = (StepProf::begin(), super::prof::begin());
         let n: usize = rows.iter().map(Row::heads).sum();
-        self.host_before(&rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).collect::<Vec<_>>(), false)?;
+        self.host_before(&rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).collect::<Vec<_>>())?;
         let r = self.decode_rows(rows);
         self.host_window()?;
         self.kv12_stepped();
@@ -3982,7 +4130,7 @@ impl ModelStep for Dyn {
         let tables = self.paged.as_ref().is_some_and(|pg| pg.rows.is_some());
         self.lookup.as_ref()?.looks_up().filter(|_| tables && self.drafts_several())
     }
-    /// A step of `EXACT_ROWS` rows gives each the bits of its own pass and one of more does not (the module's note), so a step that would be of that many or fewer is
+    /// A step of `Dyn::exact_rows_most` rows gives each the bits of its own pass and one of more does not (the module's note), so a step that would be of that many or fewer is
     /// kept to them, and its replies are those with no drafts, bit for bit. A step of more, or one with a prompt's chunk beside, has the head's rows: its rows are not
     /// their own passes' to the last bit with drafts or without. One row alone of a description with experts carries none: its products take a pass's rows
     /// together (`rows_exact`), and `draft` runs its drafts a row at a time; nor one of a description with states that `draft` can go back in (`rewind`), which guesses
@@ -3993,7 +4141,7 @@ impl ModelStep for Dyn {
         let head = if states { head.min(rows + self.places.len()) } else { head };
         match (prompt, rows) {
             (false, 1) if !self.rows_exact() || states && super::unverifiable_op(&self.big.d).is_none() => 0,
-            (false, 0..=EXACT_ROWS) => head.min(drafted_rows()),
+            (false, n) if n <= self.exact_rows_most() => head.min(drafted_rows(self.exact_rows_most())),
             _ => head,
         }
     }
@@ -4032,7 +4180,7 @@ impl ModelStep for Dyn {
             return Ok(crate::sched::Launched { done: Some(ModelStep::round(self, rows, jobs)?), tag: 0 });
         }
         let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
-        self.host_before(&writes.collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
+        self.host_before(&writes.collect::<Vec<_>>())?;
         let l = self.queue_step(rows, jobs, asks, draws)?;
         self.host_window()?;
         Ok(l)
@@ -4131,9 +4279,6 @@ impl ModelStep for Dyn {
     }
     fn tokens(&mut self, row: usize, q: &crate::sampler::Query, cap: usize) -> Option<Vec<(u32, f32)>> {
         self.row_tokens(row, q, cap).unwrap_or(None)
-    }
-    fn logit(&mut self, row: usize, t: u32) -> Option<f32> {
-        self.row_logit(row, t).unwrap_or(None)
     }
     fn remake(&mut self, row: usize, proc: Option<crate::sampler::Proc>) -> bool {
         let res = proc.map(|p| p.resolve(self.big.d.vocab));
@@ -4275,7 +4420,7 @@ impl ModelStep for Dyn {
     /// round of its drafts where it finds any (`lookup_round`).
     fn draft(&mut self, row: &Row, ctx: &[u32], sampler: Option<&mut crate::sampler::Sampler>) -> Result<Option<Vec<u32>>> {
         // (a description whose guesses are only taken in a step's rows (`rides`) is not drafted a round at a time)
-        if self.draft.is_none() && (self.lookup.is_none() || super::unverifiable_op(&self.big.d).is_some()) {
+        if self.draft.is_none() && !self.drafts_alone() {
             return Ok(None);
         }
         self.select(row.pages[0] as usize)?;
@@ -4512,6 +4657,9 @@ impl ModelStep for Dyn {
         let s = slot as usize;
         let n = self.seq_n(s);
         if upto > 0 && upto == n {
+            if let Some(pg) = &mut self.paged {
+                pg.pages.goes_on(s);
+            }
             return Ok(n);
         }
         let marked = self.snap_n.get(s).copied().filter(|&m| m > 0 && m <= upto);
@@ -4532,6 +4680,7 @@ impl ModelStep for Dyn {
         }
         if let Some(pg) = &mut self.paged {
             pg.pages.shrink(s, kept, chunk);
+            pg.pages.goes_on(s);
         }
         if !self.cuts() {
             let states = self.part_of(s, 0, 0, 0)?.states;
@@ -4591,8 +4740,8 @@ impl ModelStep for Dyn {
     fn host_block_bytes(&self) -> Option<usize> {
         self.host_bytes()
     }
-    fn host_spill(&mut self, on: bool) {
-        self.host_on(on);
+    fn host_spill(&mut self, limit: u64) {
+        self.host_on(limit);
     }
     fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
         self.host_made()
@@ -4644,7 +4793,21 @@ mod tests {
         assert_eq!(got, [None, None, Some(2), Some(4), Some(4), Some(8), Some(8), Some(8), Some(8), None, None]);
         // (a head of rows that is no power of two: the ladder ends at it)
         assert_eq!((bucket(5, 6), bucket(6, 6), bucket(3, 6)), (Some(6), Some(6), Some(4)));
-        assert_eq!((bucket(33, 64), bucket(64, 64), bucket(17, 20)), (Some(64), Some(64), Some(20)));
+        assert_eq!([16, 17, 24, 25, 32, 33, 48, 49, 64].map(|n| bucket(n, 64)), [16, 24, 24, 32, 32, 48, 48, 64, 64].map(Some));
+        assert_eq!((bucket(17, 20), bucket(33, 40)), (Some(20), Some(40)));
+    }
+
+    /// A model's passes of 17 rows and more are held to each row's bits where at most a sixth of its matrices' entries would be slower for it: Gemma 4 12B's are but for the layers' query, key and value matrix (8,192 rows) where that is
+    /// the library's, and not where its matrices of 3,840 rows lag too (the L4: 60 blocks on 58 processors); nor are Granite 4.2 3B's where its matrix of 2,560 rows and 8,192 columns lags (an RTX 4080 SUPER); a hybrid's whose widest matrix is the library's are not.
+    #[test]
+    fn a_model_of_the_engines_own_products_holds_more_rows() {
+        let area = |shapes: &[(usize, usize)]| shapes.iter().map(|(r, c)| r * c).sum::<usize>();
+        assert!(holds_more_rows(area(&[(3840, 4096), (30720, 3840), (3840, 15360)]), area(&[(8192, 3840)])));
+        assert!(!holds_more_rows(area(&[(30720, 3840)]), area(&[(3840, 4096), (3840, 15360), (8192, 3840)])));
+        assert!(!holds_more_rows(area(&[(16384, 2560), (2560, 2560), (3584, 2560)]), area(&[(2560, 8192)])));
+        assert!(holds_more_rows(area(&[(3840, 4096)]), 0) && holds_more_rows(5, 1));
+        assert!(!holds_more_rows(area(&[(2688, 4096), (4608, 2688)]), area(&[(10304, 2688)])));
+        assert!(!holds_more_rows(4, 1) && !holds_more_rows(0, 0) && !holds_more_rows(0, 7));
     }
 
     /// A step of rows that decode alone is one graph where every operation is capturable: it acts row by row, or takes the step's rows at once, each through its own
@@ -4920,6 +5083,42 @@ mod gaps_tests {
         c.gpu_took((Some(3.0), None));
         c.gpu_took((Some(3.0), None));
         assert!(c.line().contains("to its last 3.000 ms),"), "{}", c.line());
+    }
+}
+
+#[cfg(test)]
+mod step_room_tests {
+    use super::*;
+    use crate::dynamic::attn::{calls_room, decode_call, Call};
+    use crate::fold::kv_decode_workspace;
+
+    /// The decode's workspace holds a call of every kind of layer and is one kind's own: Gemma 4's layers of 8 key-value heads of 256 and of one of 512 shared a workspace of 8 heads of 512, for
+    /// twice the calls, eight times what either takes.
+    #[test]
+    fn the_decodes_workspace_is_the_largest_calls() {
+        let calls: Vec<Call> = [(16, 8, 256), (16, 1, 512)].iter().filter_map(|&(nq, nk, d)| decode_call(nq, nk, nk, d)).collect();
+        assert_eq!(calls, [(1, 8, 2, 256), (2, 1, 8, 512)]);
+        for (rows, splits) in [(1usize, 1i64), (16, 32), (48, 32), (48, 213)] {
+            let of = |&(p, h, g, d): &Call| kv_decode_workspace((rows * p) as i64, h as i64, g as i64, d as i64, splits).unwrap();
+            let room = calls_room(&calls, rows, splits, kv_decode_workspace).unwrap();
+            assert_eq!(room, calls.iter().map(of).max().unwrap(), "{rows} rows, {splits} parts");
+        }
+        let most = kv_decode_workspace(96, 8, 8, 512, 32).unwrap();
+        assert!(calls_room(&calls, 48, 32, kv_decode_workspace).unwrap() * 7 < most);
+        assert_eq!(calls_room(&[], 48, 32, kv_decode_workspace).unwrap(), 0);
+    }
+
+    /// A step has its sequences' rows, and rows for the tokens guessed for them: eight a sequence and sixteen at least, forty-eight at most, fewer where a model's products keep a row's bits in
+    /// fewer, and no more guessed ones than a model with states has places for; a round of one sequence's guesses where they do not ride together; none where nothing is guessed.
+    #[test]
+    fn a_steps_rows_are_its_users_and_their_guesses() {
+        let most = |users, most| step_rows(users, Some(Guesses::InSteps { most, beside: usize::MAX }));
+        assert_eq!([1, 2, 4, 6, 16, 48, 64].map(|u| most(u, 48)), [16, 16, 32, 48, 48, 48, 64]);
+        assert_eq!([1, 4, 16, 32].map(|u| most(u, 16)), [16, 16, 16, 32]);
+        let states = Guesses::InSteps { most: 48, beside: crate::dynamic::places::MOST };
+        assert_eq!([1, 2, 4, 16, 40].map(|u| step_rows(u, Some(states))), [16, 16, 19, 31, 48]);
+        assert_eq!([1, 8, 32].map(|u| step_rows(u, Some(Guesses::Alone))), [8, 8, 32]);
+        assert_eq!([1, 8, 32].map(|u| step_rows(u, None)), [1, 8, 32]);
     }
 }
 

@@ -474,7 +474,8 @@ Two details the records found that the policy keeps:
   last bits can depend on what else ran (140 of 140 sequences gave the same token, 136 within 0.19 of the logits alone). The step
   therefore carries the route choice: in deterministic mode (#206) every product takes the route of a fixed row tile whatever the step's
   row count. On the description executor the kernels change at 16 rows and at 64 (`glyd-engine roundcheck`, 2026-11-22): in a step of
-  16 rows or fewer each row's logits are its own pass's bit for bit, on every family; in a larger one they differ by the rounding of
+  16 rows or fewer each row's logits are its own pass's bit for bit, on every family (since 2026-12-24 in one of up to 48 rows that all
+  decode, on a model with no experts where the engine's few-row products are the faster ones for nearly all its matrices: `Dyn::exact_rows_most`); in a larger one they differ by the rounding of
   bf16 values (gemma-4-12B at wren, a text's tokens: a KL of 0.002 to 0.005 from the row alone on average, at most 0.04), whether the
   other rows are a prompt's chunk or other sequences that decode. What the other sequences hold never changes a row's bits, except where
   the host computes some experts' pairs (the expert cache's cpu, split and auto modes, the codebook cache): the host sums a pair in another

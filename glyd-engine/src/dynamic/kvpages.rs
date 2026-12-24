@@ -120,6 +120,12 @@ pub(crate) fn room_of(s: &KvShape, n: u64) -> (u64, u64) {
 }
 
 impl Lossless {
+    /// The bytes of the decode's workspace.
+    #[cfg(feature = "dev")]
+    pub(super) fn decode_bytes(&self) -> usize {
+        self.ws.bytes
+    }
+
     /// A ring's bytes a token in 12-bit pages (its keys and values, with its page's escape room: `kv12::reserve_chunks`, the planner's), by the sizes the
     /// library gives, where its layer has a table and the decode attention takes its shape; None: the ring stays bf16. `kv12::token_bytes` is the same
     /// figure from kv12.rs's replicas of those sizes (rounded up), which the planner uses; kv12check holds the two together.
@@ -205,7 +211,7 @@ impl Lossless {
             raws.push((hp, slabs, Buf::zeroed(lib.kv_raw_bytes(slabs, hp)? as usize)?));
         }
         let mut bytes = escape.bytes + raws.iter().map(|r| r.2.bytes).sum::<usize>();
-        let (mut out, mut widest, mut most_g, mut kinds) = (Vec::new(), 0usize, 1usize, Vec::new());
+        let (mut out, mut widest, mut kinds) = (Vec::new(), 0usize, Vec::new());
         for (r, x) in rings.into_iter().enumerate() {
             let Some((l, nq, s, n)) = x else {
                 out.push(None);
@@ -238,9 +244,6 @@ impl Lossless {
                     kinds.len() - 1
                 }
             };
-            if !s.one {
-                most_g = most_g.max(g / parts);
-            }
             let image = lib.kv_image_bytes(&geom)? as usize;
             out.push(Some(RingPages {
                 geom,
@@ -258,7 +261,6 @@ impl Lossless {
                 blocks: n,
             }));
         }
-        let parts = out.iter().flatten().filter(|x| !x.shape.one).map(|x| x.parts).max().unwrap_or(1);
         // (the values' buffers for two streams' rings alone)
         let stage = |v: bool| {
             out.iter().flatten().filter(|x| !(v && x.shape.one)).map(|x| x.stage_blocks * 16 * x.shape.heads * x.shape.channels * 2).max().unwrap_or(0)
@@ -272,10 +274,9 @@ impl Lossless {
         let list = Buf::new(4 * (ctx.div_ceil(16) + 1))?;
         // the decode's plan: the same splits for every call (a sequence's bits depend on them), the bf16 cache's decode's (attn::LibDecode)
         let decoded = || out.iter().flatten().filter(|x| !x.shape.one);
-        let heads = decoded().map(|x| x.shape.heads).max().unwrap_or(1) as i64;
-        let dmax = decoded().map(|x| x.shape.channels).max().unwrap_or(128) as i64;
+        let calls: Vec<super::attn::Call> = decoded().map(|x| (x.parts, x.shape.heads, x.g, x.shape.channels)).collect();
         let ws = match two {
-            true => Buf::zeroed(lib.kv_decode_workspace((decode_rows * parts) as i64, heads, most_g as i64, dmax, splits)?)?,
+            true => Buf::zeroed(super::attn::calls_room(&calls, decode_rows, splits, |b, h, g, d, s| lib.kv_decode_workspace(b, h, g, d, s))?)?,
             false => Buf::zeroed(16)?,
         };
         // (no lost bitmap: the void ring names a page each time it is made void, which a block reused by another sequence may be again)

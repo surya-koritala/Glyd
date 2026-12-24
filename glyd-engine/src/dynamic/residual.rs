@@ -64,6 +64,15 @@ pub fn apart_rows(apart: Option<f32>, round: Rounding, d: usize) -> Result<usize
     }
 }
 
+/// The inject product of a block's gated residuals (`KernRes::gated`): none at the model's last mix; its rows, made before; or its bf16 matrix [ns, ns d], whose product the mix's launch
+/// makes beside the mix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Inject {
+    None,
+    Made(u64),
+    By(u64),
+}
+
 pub struct KernRes {
     streams: crate::kt::hc_streams,
     tap: crate::kt::hc_tap,
@@ -72,6 +81,7 @@ pub struct KernRes {
     proj_bf16: crate::kt::hc_proj_bf16,
     fin: crate::kt::hc_fin,
     post: crate::kt::hc_post,
+    gated: crate::kt::hc_gated,
     head: crate::kt::hc_head,
     lag: crate::kt::hc_lag,
     rows: RowKern,
@@ -89,6 +99,7 @@ impl KernRes {
             proj_bf16: dev.typed()?,
             fin: dev.typed()?,
             post: dev.typed()?,
+            gated: dev.typed()?,
             head: dev.typed()?,
             lag: dev.typed()?,
             rows: RowKern::load(dev)?,
@@ -166,6 +177,24 @@ impl KernRes {
     pub unsafe fn post(&self, s: Stream, x: u64, o: u64, hcp: u64, n: u32, d: i32, round: Rounding) -> Result<()> {
         cpb(round)?;
         launch!(self.post, [n, (d as u32).div_ceil(256), 1], [256, 1, 1], s; x, o, hcp, d, (round == Rounding::Twice) as i32)
+    }
+
+    /// The gated residuals' mix (`Residual::GatedStreams`): h [n, d] the gated mean of the ns normed streams xn [n, ns, d], by the up product gw [n, ns, d]; and the weights
+    /// inj [n, ns] (fp32) of the block's output over the streams, by the inject product where there is one (`Inject`).
+    ///
+    /// # Safety
+    /// As `streams`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn gated(&self, s: Stream, gw: u64, xn: u64, inject: Inject, h: u64, inj: u64, n: u32, d: i32, ns: usize) -> Result<()> {
+        crate::kern::qwen4x::streams_fit(d as usize, ns)?;
+        let (made, w) = match inject {
+            Inject::None => (0, 0),
+            Inject::Made(p) => (p, 0),
+            Inject::By(w) => (0, w),
+        };
+        // (8 outputs a block, as `small_linear`)
+        let grid = [n, (d as u32).div_ceil(256) + if w != 0 { (ns as u32).div_ceil(8) } else { 0 }, 1];
+        launch!(self.gated, grid, [256, 1, 1], s; gw, xn, made, w, h, inj, d, ns as i32)
     }
 
     /// out [rows, d] = the final norm (`eps`, the weight nw [d]) of each row of the streams x [rows, 4, d] collapsed: by the hyper-head's weights where `weighted`
@@ -339,7 +368,7 @@ mod tests {
         assert_eq!((single_of(Rounding::Once, false), single_of(Rounding::Twice, false)), (1, 0));
         assert_eq!((single_of(Rounding::Once, true), single_of(Rounding::Twice, true)), (3, 2));
         assert_eq!((define("HC_CPB_F32"), define("HC_CPB_BF16")), (cpb(Rounding::Once).ok(), cpb(Rounding::Twice).ok()));
-        for name in ["hc_streams", "hc_mix", "hc_proj_f32", "hc_proj_bf16", "hc_fin", "hc_post", "hc_head", "depth_mix", "msg_gate"] {
+        for name in ["hc_streams", "hc_mix", "hc_proj_f32", "hc_proj_bf16", "hc_fin", "hc_post", "hc_gated", "hc_head", "depth_mix", "msg_gate"] {
             assert!(SRC.contains(&format!(" {name}(")), "no kernel {name} in kernels/residual.cu");
         }
     }

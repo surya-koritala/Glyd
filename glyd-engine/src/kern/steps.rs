@@ -30,7 +30,7 @@ pub enum Step {
     Scale(u8),
     /// v over a number of the call.
     Divide(u8),
-    /// v times the one value the slot holds.
+    /// v times the one value the slot holds for the row (or for the row's group: `Rows::groups`).
     ScaleBy(u8),
     /// The least of v and a number of the call.
     Min(u8),
@@ -58,6 +58,8 @@ pub enum Step {
     Situ(u8),
     /// The xIELU of the slot's four numbers.
     Xielu(u8),
+    /// `Rms` with the sums of a block's 32 threads added one after another, where `Rms` adds them in halves.
+    RmsInTurn,
     /// v rsqrt(mean(v^2) + eps), by the GPU's reciprocal root.
     Rms,
     /// v (1 / sqrt(mean(v^2) + eps)), each of the two rounded to nearest.
@@ -95,6 +97,7 @@ impl Step {
             Tanh => (22, 0),
             Situ(k) => (23, k),
             Xielu(k) => (24, k),
+            RmsInTurn => (26, 0),
             Rms => (27, 0),
             RmsRoot => (28, 0),
             Center => (29, 0),
@@ -113,7 +116,7 @@ impl Step {
 
     /// Whether the step takes a sum over the whole row.
     const fn whole(self) -> bool {
-        matches!(self, Step::Rms | Step::RmsRoot | Step::Center)
+        matches!(self, Step::RmsInTurn | Step::Rms | Step::RmsRoot | Step::Center)
     }
 
     const fn operands(self) -> u8 {
@@ -175,6 +178,8 @@ pub mod lists {
     /// The RMS norm times its weight (slot 1), rounded once; the weight centered on zero.
     pub const NORM: StepList = StepList::of(&[Rms, Mul(1), Store(7)]);
     pub const NORM_PLUS_ONE: StepList = StepList::of(&[Rms, MulPlusOne(1), Store(7)]);
+    /// `NORM_PLUS_ONE`, its sum added in turn.
+    pub const NORM_PLUS_ONE_IN_TURN: StepList = StepList::of(&[RmsInTurn, MulPlusOne(1), Store(7)]);
     /// The same by the root and its reciprocal, each rounded; without a weight.
     pub const NORM_ROOT: StepList = StepList::of(&[RmsRoot, Mul(1), Store(7)]);
     pub const NORM_ROOT_BARE: StepList = StepList::of(&[RmsRoot, Store(7)]);
@@ -198,6 +203,11 @@ pub mod lists {
     pub const ADD: StepList = StepList::of(&[Add(1), Store(0)]);
     /// The gated residual: slot 0 = slot 0 times slot 1 + slot 2 times slot 3, the two products and the sum each rounded to fp32.
     pub const GATED_ADD: StepList = StepList::of(&[Mul(1), AddProduct(2), Store(0)]);
+
+    /// The gated residual streams (each a group of the row): stream slot 1 += a block's output (slot 0, the same for every stream) times the stream's weight (slot 3's one
+    /// value), the product rounded; and the same with the next block's norm of the rounded stream (its weight in slot 2).
+    pub const STREAM_UPDATE: StepList = StepList::of(&[ScaleBy(3), Round, Add(1), Store(1)]);
+    pub const STREAM_UPDATE_NORM: StepList = StepList::of(&[ScaleBy(3), Round, Add(1), Store(1), Round, RmsInTurn, MulPlusOne(2), Store(7)]);
 
     /// The activation of slot 0 times slot 1; `_ROUNDED`: rounded before the product.
     pub const SILU_GATE: StepList = StepList::of(&[Silu, Mul(1), Store(7)]);
@@ -227,7 +237,7 @@ pub mod lists {
     pub const SCALE: StepList = StepList::of(&[Scale(1), Store(0)]);
 }
 
-/// A slot's memory: its first value, and the values from a row to the next and from a row's head to the next (0: every row's the same). kernels/row_steps.cu's `RowMem`.
+/// A slot's memory: its first value, and the values from a row to the next and from a row's group to the next (0: every row's, every group's the same). kernels/row_steps.cu's `RowMem`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct RowMem {
@@ -261,6 +271,7 @@ pub struct RowArgs {
 pub struct Rows {
     list: StepList,
     rows: u32,
+    groups: u32,
     threads: Option<u32>,
     a: RowArgs,
 }
@@ -283,7 +294,7 @@ impl Rows {
             tab: 0,
             ts: 0,
         };
-        Rows { list, rows, threads: None, a }
+        Rows { list, rows, groups: 1, threads: None, a }
     }
 
     /// y's rows (`ys` values apart) = the norm `list` of x's (`xs` apart), with the weight `w` (slot 1).
@@ -316,6 +327,19 @@ impl Rows {
         Rows::new(list, rows, k).eps(eps).slot(0, y, k).slot(1, x, k).slot(2, post, 0).slot(3, next, 0).slot(5, scalar, 0).slot(OUT, out, k)
     }
 
+    /// The gated residual streams after a block: each of the `hc` streams of x [rows, hc, d] += the block's output o [rows, d] times its weight inj [rows, hc] (fp32).
+    pub fn stream_update(x: u64, o: u64, inj: u64, rows: u32, d: i32, hc: u32) -> Rows {
+        let of = Rows::new(lists::STREAM_UPDATE, rows, d).groups(hc).slot(0, o, d).slot(1, x, hc as i32 * d).slot_f32(3, inj, hc as i32);
+        of.group(1, d).group(3, 1)
+    }
+
+    /// out [rows, hc, d] = each of the `hc` streams of x [rows, hc, d] normed by itself, with its weight in w [hc, d], centered on zero.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_norm(x: u64, w: u64, out: u64, rows: u32, d: i32, hc: u32, eps: f32) -> Rows {
+        let of = Rows::norm(lists::NORM_PLUS_ONE_IN_TURN, (x, hc as i32 * d), w, (out, hc as i32 * d), rows, d, eps).groups(hc);
+        of.group(0, d).group(1, d).group(OUT, d)
+    }
+
     /// out [rows, inter] = the activation `list` of gu [rows, 2 inter]: the gate in a row's first half, what it multiplies in the second.
     pub fn gate(list: StepList, gu: u64, out: u64, rows: u32, inter: i32) -> Rows {
         Rows::new(list, rows, inter).slot(0, gu, 2 * inter).slot(1, gu + 2 * inter as u64, 2 * inter).slot(OUT, out, inter)
@@ -341,6 +365,25 @@ impl Rows {
     pub fn slot_f32(mut self, i: usize, p: u64, stride: i32) -> Rows {
         self.a.f32s |= 1 << i;
         self.slot(i, p, stride)
+    }
+
+    /// Each row is `n` groups of `k` values, which go through the list each by itself, summed by 256 threads (a residual's streams); `group` says where a slot has them.
+    pub fn groups(mut self, n: u32) -> Rows {
+        (self.groups, self.threads) = (n, Some(256));
+        self
+    }
+
+    /// Slot `i`'s groups of a row lie `stride` values apart (unsaid: every group reads the same).
+    pub fn group(mut self, i: usize, stride: i32) -> Rows {
+        self.a.mem[i].hs = stride;
+        self
+    }
+
+    /// `steps` after the call's own, their slots to be given yet.
+    pub fn then(mut self, steps: &[Step]) -> Rows {
+        self.list = StepList::of(&[self.list.steps(), steps].concat());
+        (self.a.reads, self.a.lo, self.a.hi) = (self.list.reads as u16, self.list.code as u64, (self.list.code >> 64) as u64);
+        self
     }
 
     /// The call's number `i`.
@@ -374,14 +417,19 @@ impl Rows {
         self
     }
 
+    /// Whether each row, or each group of one, is a block's.
+    fn by_row(&self) -> bool {
+        self.list.whole || self.groups > 1
+    }
+
     /// The blocks a row takes and their threads, on a GPU of `sms` multiprocessors. A list without a norm gives the same bits however its values are shared out: one a thread
     /// while the call's blocks are few enough for the GPU to hold them at once, which ends soonest; else 8, which reads and writes 16 bytes at a time.
     fn blocks(&mut self, sms: u32) -> Result<(u32, u32)> {
         if self.a.k < 1 {
             return err(format!("rows of {} values: not supported", self.a.k));
         }
-        if self.list.whole {
-            return Ok((1, self.threads.map_or_else(|| norm_threads(self.a.k), Ok)?));
+        if self.by_row() {
+            return Ok((self.groups, self.threads.map_or_else(|| norm_threads(self.a.k), Ok)?));
         }
         let of = |per: u32| (self.a.k as u32).div_ceil(per * 256);
         let per = if self.rows as u64 * of(1) as u64 <= sms as u64 * SPREAD { 1 } else { EACH };
@@ -401,7 +449,7 @@ const SPREAD: u64 = 10;
 /// The calls a compiled kernel takes, by its kind (kernels/row_steps.cu's macros).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
-    /// A list with a norm, a block of at most so many threads a row.
+    /// A list with a norm, or one on rows of groups: a block of at most so many threads a row or group.
     Row(u32),
     /// A list without one, every call.
     Each,
@@ -460,6 +508,9 @@ impl RowKern {
                 compiled::<crate::kt::row_long_e224011b_0>(dev)?,
                 compiled::<crate::kt::row_long_e2261b1d_0>(dev)?,
                 compiled::<crate::kt::row_long_e21b0124_0>(dev)?,
+                compiled::<crate::kt::row_long_e2251a_0>(dev)?,
+                compiled::<crate::kt::row_long_2223016a_0>(dev)?,
+                compiled::<crate::kt::row_long_e2451a012223016a_0>(dev)?,
                 compiled::<crate::kt::row_one_223_0_0>(dev)?,
                 compiled::<crate::kt::row_one_223_0_2>(dev)?,
                 compiled::<crate::kt::row_one_24724_0_6>(dev)?,
@@ -521,6 +572,28 @@ impl RowKern {
         self.run_read(s, &r, [r.rows, blocks, 1], threads)
     }
 
+    /// The call `r` of a list without a norm at `per` values a thread, by the kernel compiled for the list's calls of one value a thread (`one`) or by the one for its every
+    /// call (`rowcheck --speed`: `run` picks between them).
+    ///
+    /// # Safety
+    /// As `run`.
+    #[cfg(feature = "dev")]
+    pub unsafe fn run_so(&self, s: Stream, r: &Rows, per: u32, one: bool) -> Result<()> {
+        let mut r = *r;
+        r.a.per = per as i32;
+        let shape = if one { Shape::One { f32s: r.a.f32s } } else { Shape::Each };
+        let Some(c) = self.compiled.iter().find(|c| c.code == r.list.code && c.shape == shape) else { return err("no kernel is compiled for such a call") };
+        launch!(c.k, [r.rows, (r.a.k as u32).div_ceil(per * 256), 1], [256, 1, 1], s; r.a)
+    }
+
+    /// What `run` gives a thread of the call `r`: 1 value or `EACH`.
+    #[cfg(feature = "dev")]
+    pub fn values_a_thread(&self, r: &Rows) -> Result<i32> {
+        let mut r = *r;
+        r.blocks(self.sms)?;
+        Ok(r.a.per)
+    }
+
     /// Whether a kernel is compiled for `list`.
     #[cfg(feature = "dev")]
     pub fn compiled(&self, list: &StepList) -> bool {
@@ -529,16 +602,17 @@ impl RowKern {
 
     /// The first kernel compiled for the list of `r` that takes its call, in blocks of `threads`.
     fn fixed(&self, r: &Rows, threads: u32) -> Option<&Compiled> {
-        let a = &r.a;
+        let (a, by_row) = (&r.a, r.by_row());
         self.compiled.iter().filter(|c| c.code == r.list.code).find(|c| match c.shape {
-            Shape::Row(most) => threads <= most && a.f32s == 0,
-            Shape::Each => true,
-            Shape::One { f32s } => a.per == 1 && a.f32s == f32s && a.plan == 0 && a.pos == 0,
+            // (a slot of one value may be fp32, those read value by value not)
+            Shape::Row(most) => by_row && threads <= most && a.f32s & a.reads == 0,
+            Shape::Each => !by_row,
+            Shape::One { f32s } => !by_row && a.per == 1 && a.f32s == f32s && a.plan == 0 && a.pos == 0,
         })
     }
 
     unsafe fn run_read(&self, s: Stream, r: &Rows, grid: [u32; 3], threads: u32) -> Result<()> {
-        match r.list.whole {
+        match r.by_row() {
             true => launch!(self.sums, grid, [threads, 1, 1], s; r.a),
             false => launch!(self.each, grid, [threads, 1, 1], s; r.a),
         }
@@ -580,6 +654,7 @@ mod tests {
             (Tanh, "TANH"),
             (Situ(0), "SITU"),
             (Xielu(0), "XIELU"),
+            (RmsInTurn, "RMSL"),
             (Rms, "RMS"),
             (RmsRoot, "RMSQ"),
             (Center, "CENTER"),
@@ -605,8 +680,9 @@ mod tests {
             };
             assert!(text.contains(&format!("kt::{name}>(dev)")), "{name}: a kernel that nothing loads");
             let steps: Vec<u8> = (0..STEPS).map(|i| (code >> (8 * i)) as u8).take_while(|b| *b != 0).collect();
-            let sums = steps.iter().any(|b| b & 31 >= Step::Rms.parts().0);
-            assert_eq!(sums, matches!(shape, Shape::Row(_)), "{name}: a list with a norm is a block a row, one without is not");
+            let sums = steps.iter().any(|b| b & 31 >= Step::RmsInTurn.parts().0);
+            let by_row = sums || code == lists::STREAM_UPDATE.code;
+            assert_eq!(by_row, matches!(shape, Shape::Row(_)), "{name}: a list with a norm, or one on rows of groups, is a block a row, no other is");
             n += 1;
         }
         assert!(n > 0);
@@ -615,5 +691,6 @@ mod tests {
         assert_eq!(code_of("row_one_24724_0_6"), Some((lists::GATED_ADD.code, Shape::One { f32s: 6 })));
         assert_eq!(code_of("row_one_e2240113_0_0"), Some((lists::GELU_GATE_ROUNDED.code, Shape::One { f32s: 0 })));
         assert_eq!(code_of("row_sums_641c22012301441c_e2"), Some((lists::SANDWICH.code, Shape::Row(1024))));
+        assert_eq!(code_of("row_long_e2451a012223016a_0"), Some((lists::STREAM_UPDATE_NORM.code, Shape::Row(512))));
     }
 }

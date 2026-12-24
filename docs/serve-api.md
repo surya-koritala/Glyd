@@ -288,6 +288,7 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 | `glyd_cache_config_info{block_size,num_gpu_blocks}`, `glyd_kv_offload_config_info{cpu_kv_cache_size_tokens}` | gauge (1) | for a router's endpoint picker (the Gateway API inference extension's model-server protocol, llm-d): a KV block's tokens and the blocks the whole cache holds (a model whose sequences are slots: its slots' together), and the host tier's room in tokens, as labels, in the shape of vLLM's `vllm:cache_config_info` and `vllm:kv_offload_config_info`. With `glyd_queue_depth` (queued), `glyd_sequences_running` (running) and `glyd_kv_cache_usage_ratio` (0 to 1) they are the protocol's attributes |
 | `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` | gauge | the host tier of KV pages: its bound, the bytes and blocks it holds (where it is on: The host tier of KV pages, below) |
 | `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` | counter | blocks kept on the host as they left the GPU, copied back for a prompt, and let go for room |
+| `glyd_kv_host_stored_bytes_total`, `glyd_kv_host_blocks_unread_total` | counter | the bytes copied to the host tier, and the blocks it let go for room that no prompt had back |
 | `glyd_responses_stored`, `glyd_responses_stored_bytes`, `glyd_responses_background` | gauge | the Responses API's store (where it keeps any: /v1/responses, below): the responses it keeps, the bytes it holds (theirs and those of the ones running in the background), and those running in the background |
 | `glyd_responses_evicted_total{why}` | counter | stored responses let go by a bound: `idle` (`--responses-store-ttl`), `room` (`--responses-store`, `--responses-store-bytes`) |
 | `glyd_gpu_memory_used_bytes{gpu}`, `glyd_gpu_memory_total_bytes{gpu}` | gauge | the computer's GPU memory by `nvidia-smi` (read at most every 5 s; left out where there is none) |
@@ -430,7 +431,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /metrics` | with a key | Prometheus text (version 0.0.4): see Operations |
 | `GET /v1/models`, `GET /v1/models/ID` | yes | the model: `id` is MODEL as typed (with its tag, or the directory's path), `max_model_len` the context; then each LoRA adapter served with it (`--lora`, see LoRA adapters), `id` its name, `parent` the model, `root` its directory, as vLLM lists its adapters; another id is 404 |
 | `POST /v1/chat/completions` | yes | a chat, JSON or SSE |
-| `POST /v1/completions` | yes | a plain completion, JSON or SSE; `suffix` makes it a fill in the middle (see below) |
+| `POST /v1/completions` | yes | a plain completion, JSON or SSE; `suffix` makes it a fill in the middle (see below). The text is given to the model as it is, with the special tokens the model's own tokenizer files add and no chat template: a release's safetensors and its GGUF file can differ in the start token, because their publishers' files do. A release tuned for chat may not follow such a text; ask it through `/v1/chat/completions`, which writes its template |
 | `POST /v1/responses` | yes | OpenAI's Responses API: JSON or SSE, or run in the background (`background: true`); its finished responses kept for `previous_response_id` (see below) |
 | `GET`, `DELETE /v1/responses/ID` | yes | a kept response as it was answered (one in the background as it stands), or let go (`{"id", "object": "response", "deleted": true}`; one in the background is stopped); 404 where it is not kept for the request's key, with why where a bound let it go (see /v1/responses) |
 | `GET /v1/responses/ID/input_items` | yes | its own input items, OpenAI's list (`limit`, `order`, `after`) |
@@ -1465,10 +1466,12 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   chat may run to the context's end, a plain completion stops at 16 tokens (the legacy default).
 - Sampling: temperature 0 is greedy; seed, top_p, top_k, min_p, the penalties, logit_bias, allowed_token_ids, stop,
   stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
-- `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. Drafted
-  or not, a greedy reply is the same tokens and a sampled one is drawn from the same distribution, but for what several requests at once change in any reply's
-  last bits (above): a step of up to 16 rows, drafts among them, gives each the bits of its own on a model with no experts, and one that reads a
-  prompt beside them, or has more, may part a reply at a near tie, with drafts or without. `--no-draft` turns it off for every request.
+- `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. A draft is
+  kept only where it is the model's own token at that place, or the request's own draw there, so a reply is the same tokens drafted or not, a sampled one for
+  the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. On a model with no experts a step
+  of up to 16 rows, drafts among them, gives each the bits of its own (of up to 48 where the engine's own few-row products suit the model's matrices: Ada GPUs
+  of 58 processors and more); a step of more rows, one that reads a prompt beside them, and on a model with experts any step of several rows may part a reply
+  where two tokens are nearly as likely, or a draw falls next to the edge between two. `--no-draft` turns it off for every request.
   With no draft model the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
   are likely enough to be kept to pay for their rows. A model with recurrent layers or latent attention, and a request with a grammar or a penalty, is drafted
@@ -2027,7 +2030,7 @@ mode holds every row to what it is, one of two ways. The server says which at it
 hummingbird). Requests are still batched, a round is still one pass for the rows that decode and the prompts that come in, and a kept
 prompt is still gone on from. A row is computed by what it is:
 
-- a row that decodes takes the step product in launches of at most 16 rows, whose bits are the row's own at 1 to 16 rows;
+- a row that decodes takes the step product in launches of at most 16 rows (48 where the GPU's class has the engine's wider ones), whose bits are the row's own at any of those counts;
 - a prompt's row takes the prompt kernel in tiles of 128 rows, each tile cut alike whatever runs beside it; the attention's prompt kernel whatever the chunk's
   length, where a short chunk took the decode kernel;
 - both products cut a row's sum over the matrix's columns at the same places for every row, which the whole matrix's shape and the GPU's
@@ -2038,8 +2041,8 @@ prompt is still gone on from. A row is computed by what it is:
 
 **One a pass**, for every other model, and for every model in stages over several GPUs: experts, recurrent layers, latent and compressed attention,
 sliding windows, picked keys, matrices held as released in FP8, the hummingbird level. The server runs it as `GLYD_ENGINE_BATCH_PREFILL=0` runs any model: each prompt
-in a pass of its own, in the chunks it has alone; the rows that decode in passes of at most 16 (the bits of 1 to 16 rows are each row's
-own), a model with experts one sequence a step (a product over the experts groups a pass's rows by expert, and its sums turn on that);
+in a pass of its own, in the chunks it has alone; the rows that decode in passes of at most 16, or 48 where the engine's few-row products
+suit the model's matrices (the bits of so many rows are each row's own), a model with experts one sequence a step (a product over the experts groups a pass's rows by expert, and its sums turn on that);
 nothing kept, so a reply asked again and a next turn read their whole prompt again.
 
 **On more than one GPU**, nothing is kept for a next turn. With its layers cut over the GPUs, a model runs a sequence a pass, so a reply is
@@ -2232,27 +2235,33 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   costs the request nothing: the store is not touched and the prompt runs as with the tier off. (A rule that priced the first copy of a start at the link's
   nominal 25 GB/s copied a 1,000-token prefix back in 0.40 s on an RTX 4080 SUPER where running it again took 0.29 s:
   benchmarks/gpu/rtx4080s-kv-host-tier-2026-12-02.)
+- No request waits for the copy of a conversation nobody came back to. Most of what a busy server's cache lets go is asked for once, so its blocks are copied
+  beside the steps, ahead of their going, for under a hundredth of the GPU's time; where that has not kept up (many long prompts at once), a block goes
+  without a copy, its name is kept (16 bytes), and its conversation, if it comes back, runs those tokens again. The blocks of a conversation that came back
+  before, or of a start that several share (a system prompt), are never lost so: a step that needs their place waits for the copy
+  (`a_block_that_leaves_says_whether_its_conversation_came_back`). A sleep and a conversation saved to a file (below) copy what they are asked to.
 - `--kv-host-memory GIB` (`GLYD_KV_HOST_MEMORY`, `kv_host_memory` in the config file; `glyd service` passes it to each model) bounds it: 8 GiB where it is not
   set, and never more than the computer has free after the experts' memory less 6 GiB for the system; 0 turns it off. The store never holds more than that.
 - Eviction is by bytes: a block goes only where no block after it is held, so a system prompt several conversations share stays while any of them is held, and
   a chain goes from its end back (the tails of old answers first); the least recently used goes first, and of blocks of the same age a reply's before a prompt's.
+  A server whose conversations take turns and hold more than the tier in all finds little of them there, and runs their tokens again: give it more.
 - A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
 - `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...,
-  "declined":...,"owed":...,"waited":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their
-  price; `owed`: blocks taken whose copy to the host is still to be made; `waited`: blocks a step waited for the copy of before it wrote them; the rates the
-  copies have gone at, 0 before any; `images`: sequences sent back for room whose keys, values and states the same store holds now, and `image_bytes` the memory
+  "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their
+  price; `stored_bytes`: the bytes copied to the host; `unread`: blocks let go for room that no prompt had back, the copies made for nothing; `owed`: blocks
+  whose copy to the host is still to be made or on its way; `waited`: blocks a step waited for the copy of before it wrote them; `uncopied`: blocks that left
+  without a copy; the rates the copies have gone at, 0 before any; `images`: sequences sent back for room whose keys, values and states the same store holds now, and `image_bytes` the memory
   it holds for them, which counts against the same limit: the tier's blocks give theirs up for them),
   or `{"state":"off","why":"..."}`; `/metrics` has `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` (gauges),
-  `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total` and `glyd_kv_host_evictions_total` (counters) where it is on.
+  `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_stored_bytes_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` and
+  `glyd_kv_host_blocks_unread_total` (counters) where it is on.
 - On the description executor (every family served today) a block leaves the GPU when its pools take a named block that no sequence holds for another
-  request's tokens, or drop it for room in the 12-bit pools: it is copied to the host before the step that writes over it. The request that takes the block
-  does not wait for the copy where it can be helped: a block taken is owed to the host, each step copies first only the owed blocks it is about to write,
-  and the rest are copied while a step's work runs on the GPU, each copy begun only where it is expected to end before the step does (by what the copies and
-  the steps have taken on this GPU) and none beside the step that gives a prompt's first token; a long prompt's passes copy the blocks of the next pass
-  beside the pass in flight. The first pass after the engine was idle has no step to run beside, so the blocks the pools would give out next (a pass's of
-  each layer group: the oldest that wait by name, then the ends of the conversations that give theirs up next) are copied ahead beside the decode steps and
-  the passes that end no prompt; a first pass that takes blocks not yet copied waits for those it writes, a pass's blocks of each layer group at most
-  (`waited` counts the blocks copied by the step that wrote them). Blocks in 12-bit pages are copied as they are taken, as before. What goes is every layer
+  request's tokens, or drop it for room in the 12-bit pools: it is copied to the host before the step that writes over it. The blocks the pools would give out
+  next (the oldest that wait by name, then the ends of the conversations that give theirs up next: as many as an eighth of the tier holds) are kept copied
+  ahead, at most a hundredth of the steps' time on this GPU spent on it, so that a prompt's room is there at once. The states of a recurrent model go as soon
+  as they are kept, since the GPU keeps a few and writes one over at every prompt's end. The GPU gathers a step's blocks into memory of its own before the step's work, and one transfer brings them to the computer beside the steps: no
+  step waits for the link. A block taken before it was copied is sent so before the step that writes it, where the transfers before have made way.
+  What goes is every layer
   group's copy of the block that holds its name then: a ring in bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its
   keys), a ring in lossless 12-bit pages as the page is (its escape chunks and its raw slab with it), and, for a model with recurrent states (Gated DeltaNet,
   Mamba-2, Kimi delta attention, short convolutions, DeepSeek-V4's compressors), the states after the block's last token where the block ends a boundary whose
