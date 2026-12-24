@@ -445,16 +445,17 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     }
     // (in a plan's bytes: every sequence's whole context and no more, of which the notes would take more than their part, so that the states are written at every step; and the notes' room beside those,
     // as a plan has it on a GPU with more memory than the conversations can fill. The same replies, and the rings as many bytes as the plan counted)
-    let planned = |noted: bool| -> Result<(Dyn, u64)> {
+    let planned = |noted: bool, guesses: bool| -> Result<(Dyn, u64)> {
         std::env::set_var("GLYD_ENGINE_HELD", now);
         let mut e = random_dyn_at(case, level, level_layout(level)?, "heldcheck", Some(CONTEXT))?;
         e.ask_state_every(EVERY);
-        let (kv, notes) = e.whole_contexts(USERS);
+        e.set_lookup(guesses.then(crate::draft::PromptLookup::default)).map_err(Error)?;
+        let (kv, notes) = e.whole_contexts(USERS, guesses);
         e.take_plan(USERS, kv + if noted { notes } else { 0 });
         step(&mut e)?;
         Ok((e, notes))
     };
-    let ((mut full, notes), (mut roomy, _)) = (planned(false)?, planned(true)?);
+    let ((mut full, notes), (mut roomy, _)) = (planned(false, false)?, planned(true, false)?);
     let want = replies(&mut full, USERS, ahead, Back::No)?.0;
     let got = replies(&mut roomy, USERS, ahead, Back::No)?.0;
     let ((again, _), n) = (since(&roomy, &HeldDone::default()), differ(&want, &got));
@@ -673,6 +674,14 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
             rides && !exact
         }
     };
+    // (the plan's count of them where guesses ride in the steps: rings with room for the guessed rows too)
+    if rides {
+        let (e, with) = planned(true, true)?;
+        say(
+            e.notes_held() == with && with > notes,
+            format!("in a plan's bytes, guessed ahead: with {with} for the notes {} held in rings, {notes} without guesses", e.notes_held()),
+        );
+    }
     // (guessed tokens beside each reply's own: where one is not kept, its sequence's length is set back and that is all. Each step to its end: launched ahead, which steps have guesses turns on how
     // long they take, and with other rows beside it a row may have other bits)
     let now = if plant.is_empty() || plant == "wide" { "1" } else { plant };

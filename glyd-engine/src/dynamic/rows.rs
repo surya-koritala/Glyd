@@ -1905,10 +1905,10 @@ impl Dyn {
         self.held.room() as u64
     }
 
-    /// What a plan of `users` sequences' whole contexts gives them beside the weights, and what their notes take (`sizing::with_notes`).
+    /// What a plan of `users` sequences' whole contexts gives them beside the weights, and what their notes take (`sizing::with_notes`), where they are `guessed` ahead or not.
     #[cfg(feature = "dev")]
-    pub(crate) fn whole_contexts(&self, users: usize) -> (u64, u64) {
-        (SeqRoom::of(&self.big.d, self.ctx, self.chunk).most_bytes(users), super::held_rows::planned(&self.big.d, users, false).unwrap_or(0))
+    pub(crate) fn whole_contexts(&self, users: usize, guessed: bool) -> (u64, u64) {
+        (SeqRoom::of(&self.big.d, self.ctx, self.chunk).most_bytes(users), super::held_rows::planned(&self.big.d, users, guessed).unwrap_or(0))
     }
 
     /// Whether this engine's sequences hold rows beside their states, and that in words, with why not.
