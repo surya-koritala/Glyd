@@ -633,12 +633,62 @@ fn asked(_at: Fault) -> bool {
     false
 }
 
+/// `FAULT` of a wrong value in layer group 0's bytes (`spoil_copy_back`); the next groups' follow it.
+#[cfg(feature = "dev")]
+const WRONG: u8 = 8;
+
+/// The next copy back from the host of blocks of layer group `group` ends with a wrong value among the last block's keys (`with_a_wrong_value`), once: what a check's comparison
+/// must see of each group, for a group whose blocks never left the GPU is one the check says nothing of.
+#[cfg(feature = "dev")]
+pub(crate) fn spoil_copy_back(group: usize) {
+    FAULT.store(WRONG + group as u8, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether what was asked for (`spoil_copy_back`, `fail_copy_back`) came to pass; not asked for from here on.
+#[cfg(feature = "dev")]
+pub(crate) fn copy_back_spoiled() -> bool {
+    FAULT.swap(0, std::sync::atomic::Ordering::SeqCst) == 0
+}
+
+#[cfg(feature = "dev")]
+fn spoiled(group: usize) -> bool {
+    FAULT.compare_exchange(WRONG + group as u8, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_ok()
+}
+
+#[cfg(not(feature = "dev"))]
+fn spoiled(_group: usize) -> bool {
+    false
+}
+
+/// The layer groups a host block of the description `d`'s engine has a section of, as the executor's pools group its rings.
+#[cfg(feature = "dev")]
+pub(crate) fn host_groups(d: &super::ModelDesc) -> usize {
+    super::rows::ring_groups(&d.rings, &vec![true; d.rings.len()]).1.len()
+}
+
 /// Err where a check asked that the copy back fail here.
 fn fault(at: Fault) -> Result<()> {
     if asked(at) {
         return Err(Error(format!("a check's failure of a copy back from the host ({at:?})")));
     }
     Ok(())
+}
+
+/// A ring's bytes of a host block with a value among its keys made another: 1,000 near the end of a bf16 block's; of a 12-bit page, a head's keys (3,072
+/// bytes) with half their bits turned over, past its headers, or of its slab where it is raw. Its lengths and flags are what they were: it is read and loaded as a right one is.
+fn with_a_wrong_value(bytes: &[u8], form: RingForm) -> Vec<u8> {
+    let mut w = bytes.to_vec();
+    match form {
+        // (among the block's last tokens', which a window of a few tokens still reads)
+        RingForm::Bf16 { per, .. } => w[per / 64 * 62..][..2].copy_from_slice(&0x447au16.to_le_bytes()),
+        RingForm::Twelve { page, heads, .. } => {
+            let raw = page_words(bytes, page, heads).is_some_and(|x| x.0 & RAW != 0);
+            // (a page's headers are 16 bytes a head, its used word and its directory)
+            let (at, end) = if raw { (page + CHUNKS, w.len()) } else { (16 * heads + 68, page) };
+            w[at.next_multiple_of(256)..end].iter_mut().take(3072).for_each(|b| *b ^= 0x55);
+        }
+    }
+    w
 }
 
 /// Where the blocks of `take` go in the staging memory: each ring's one after another in the order they are sent, the rings one after another (a save writes a
@@ -1487,25 +1537,37 @@ impl Dyn {
                 .and_then(|x| x.1.section(g))
                 .ok_or_else(|| Error(format!("the host tier's block {:032x} has no section of group {g}", keys[i])))
         };
+        // (a check's: the last block of a group, wrong in its first ring)
+        let wrong = match (0..shape.groups.len()).find(|&g| fresh.iter().any(|x| x.0 == g) && spoiled(g)) {
+            Some(g) => {
+                let i = fresh.iter().filter(|x| x.0 == g).map(|x| x.2).max().unwrap_or(0);
+                Some((g, i, with_a_wrong_value(section(g, i)?[0], shape.groups[g].1[0].1)))
+            }
+            None => None,
+        };
         let mut twelve: std::collections::BTreeMap<usize, Vec<(u32, &[u8])>> = std::collections::BTreeMap::new();
         let mut bytes = 0;
         for &(g, blk, i) in fresh {
             let sec = section(g, i)?;
             for (j, &(r, form)) in shape.groups[g].1.iter().enumerate() {
+                let part: &[u8] = match &wrong {
+                    Some((of, at, w)) if (*of, *at, 0) == (g, i, j) => w,
+                    _ => sec[j],
+                };
                 match form {
                     RingForm::Bf16 { per, values } => {
                         // (a ring's part of a block is a small copy of pageable memory, which the driver may return from before it is on the device: all of
                         // them are waited for once, below)
                         let (ko, vo) = self.ring_off[r];
-                        self.kc.write_later(ko as usize + blk as usize * per, &sec[j][..per])?;
+                        self.kc.write_later(ko as usize + blk as usize * per, &part[..per])?;
                         if values {
-                            self.vc.write_later(vo as usize + blk as usize * per, &sec[j][per..])?;
+                            self.vc.write_later(vo as usize + blk as usize * per, &part[per..])?;
                         }
-                        bytes += sec[j].len();
+                        bytes += part.len();
                     }
                     RingForm::Twelve { .. } => {
-                        bytes += sec[j].len();
-                        twelve.entry(r).or_default().push((blk, sec[j]));
+                        bytes += part.len();
+                        twelve.entry(r).or_default().push((blk, part));
                     }
                 }
             }
@@ -1698,6 +1760,25 @@ mod tests {
         // (the largest size takes every larger one)
         p.took(usize::MAX / 2, 1.0);
         assert!(near(p.expect(usize::MAX / 2), 1.0));
+    }
+
+    /// What a check puts wrong in a block on its way back (`with_a_wrong_value`): other bytes of the same length, in a block that is read as a right one is, in bf16, in
+    /// 12-bit pages and in a raw one.
+    #[test]
+    fn a_block_with_a_wrong_value_is_read_as_a_right_one_and_is_not_it() {
+        let s = shape();
+        let (bf, kv) = (s.groups[0].1[0].1, s.groups[0].1[1].1);
+        for page in [image(7, RAW, 0), image(9, 0, 3)] {
+            let rings = [vec![1u8; 128], compact(&page, kv).unwrap()];
+            for wrong in 0..2 {
+                let mut with = rings.clone();
+                with[wrong] = with_a_wrong_value(&rings[wrong], [bf, kv][wrong]);
+                assert_ne!(with[wrong], rings[wrong]);
+                let b = encode(&s, 7, &[(0, with.to_vec())], None);
+                let read = decode(&s, 7, &b).expect("lengths and flags are what they were");
+                assert_eq!(read.section(0).unwrap(), &with.iter().map(|r| &r[..]).collect::<Vec<_>>()[..]);
+            }
+        }
     }
 
     /// A host block is read back as it was written: its sections by group and its states, a raw 12-bit page with its slab and one that is not without it. A block of

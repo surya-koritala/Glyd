@@ -2307,6 +2307,12 @@ impl<B: ModelStep> Sched<B> {
         self
     }
 
+    /// Whether a step is launched and not landed (a check's count of them).
+    #[cfg(feature = "dev")]
+    pub(crate) fn step_in_flight(&self) -> bool {
+        self.flight.is_some()
+    }
+
     /// Whether the next step is launched before the one in hand lands: where the host's part of a step, which the GPU then does not wait for, is a share of the step worth
     /// having (`Ahead::pays`). A large model's step is not: there a step in flight only holds back a prompt that comes, and the first token guessed.
     fn ahead_pays(&self) -> bool {
