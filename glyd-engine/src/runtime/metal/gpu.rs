@@ -180,7 +180,7 @@ impl Gpu {
     pub fn pass(&self) -> Result<Pass<'_>> {
         let cmd = self.queue.commandBuffer().ok_or_else(|| Error("Metal: no command buffer".into()))?;
         let enc = cmd.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent).ok_or_else(|| Error("Metal: no compute encoder".into()))?;
-        Ok(Pass { gpu: self, cmd, enc, ended: false, beside: false, written: 0 })
+        Ok(Pass { gpu: self, cmd, enc, ended: false, beside: false, written: 0, exact: false })
     }
 
     /// The bytes this process holds on the GPU now.
@@ -524,6 +524,8 @@ pub struct Pass<'g> {
     beside: bool,
     /// The first tokens of its products that are rows of replies being written (`Pass::written`).
     written: usize,
+    /// Every token computed as a reply's row is, a prompt's too (`Pass::exact`).
+    exact: bool,
 }
 
 /// A pass the GPU was given (`Pass::commit`): it runs after those given before it, while the host goes on.
@@ -591,6 +593,12 @@ impl Pass<'_> {
         self.written = rows;
     }
 
+    /// Exact replies (`--exact-replies`): every token of the pass is computed by the kernels a reply's row takes and cut as its own position says, a prompt's
+    /// tokens too, so that no bit of it turns on which tokens are read with it, however a prompt is cut.
+    pub fn exact(&mut self, on: bool) {
+        self.exact = on;
+    }
+
     /// The launches `f` makes run together: none of them reads or writes what another writes. What is launched after them reads what they all wrote.
     pub fn beside(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         if self.beside {
@@ -656,7 +664,7 @@ impl Pass<'_> {
     /// The products made for speed (products.metal) of `m`'s whole blocks of 64 rows: y [tokens, m.rows] = x [tokens, m.cols] times m turned, by the launches
     /// `cut` says, together. The caller has held every buffer to these numbers.
     fn fast_product(&mut self, x: &Buf, m: &Fast, y: &Buf, tokens: usize) -> Result<()> {
-        let launches = cut(m.bits, m.rows, tokens, self.written, x.bytes / (4 * m.cols));
+        let launches = cut(m.bits, m.rows, tokens, if self.exact { tokens } else { self.written }, x.bytes / (4 * m.cols));
         self.beside(|p| {
             launches.iter().try_for_each(|&Cut { ref kernel, at, n, groups, wide, room }| {
                 let a = [
@@ -801,7 +809,7 @@ impl Pass<'_> {
         let (n, at) = (run.len(), run.start);
         let (qa, oa, pa) = (sz(&[4, at, heads, hd]), sz(&[4, at, heads, vd]), sz(&[4, at]));
         // (the kernel of a prompt's tokens reads eight positions at a time: a cache that ends inside eight holds them all, `cache_rows`)
-        let eights = if super::in_eights(hd, vd) { n / 8 * 8 } else { 0 };
+        let eights = if super::in_eights(hd, vd) && !self.exact { n / 8 * 8 } else { 0 };
         let width = if hd.max(vd) <= 64 { 8 } else { 16 };
         let rows = if eights > 0 { cache_rows(ctx) } else { ctx };
         need(
@@ -828,13 +836,21 @@ impl Pass<'_> {
             (format!("attention_many_{width}_2"), 0, (pairs / 16, heads), 1, 0, 0),
             (format!("attention_many_{width}_1"), pairs, ((eights - pairs) / 8, heads), 1, 0, 0),
         ];
-        let (last, a_key) = (pos.read::<u32>()[at..at + n].last().map_or(0, |&p| p as usize), heads / kv);
+        let (places, a_key) = (&pos.read::<u32>()[at..at + n], heads / kv);
         let mut skip = 0;
         while skip < a_key {
             let some = super::HEADS_AT_ONCE.into_iter().find(|&h| h <= a_key - skip).unwrap_or(1);
             let name = format!("attention_few_{some}");
-            let wide = super::attention_parts(kv, some, vd, if window == 0 { last + 1 } else { window.min(last + 1) }).min(self.gpu.widest(&name)?);
-            launches.push((name, eights, (kv, n - eights), wide, 4 * wide * some * vd, skip));
+            let widest = self.gpu.widest(&name)?;
+            // (the parts of a token whose last position is `p`; those of the run's last token for all of it, or each token's own where replies are exact)
+            let parts = |p: u32| super::attention_parts(kv, some, vd, if window == 0 { p as usize + 1 } else { window.min(p as usize + 1) }).min(widest);
+            let mut from = eights;
+            while from < n {
+                let wide = parts(if self.exact { places[from] } else { places[n - 1] });
+                let to = if self.exact { from + places[from..].iter().take_while(|&&p| parts(p) == wide).count() } else { n };
+                launches.push((name.clone(), from, (kv, to - from), wide, 4 * wide * some * vd, skip));
+                from = to;
+            }
             skip += some;
         }
         self.beside(|p| {

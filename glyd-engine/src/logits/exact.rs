@@ -350,22 +350,68 @@ struct Got {
 /// `--refuse`: the case is one exact replies are not held for, and the check passes where the engine refuses it in words.
 pub fn users(a: &crate::args::Args) -> Result<()> {
     use crate::conv::Gen;
-    use crate::sched::{Ev, Finish, ModelStep, Reply, Sched, Submit, SwapMode};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-    use std::sync::Arc;
     let case = a.need(1, "CASE")?;
     let users: usize = a.num("users", 4usize)?;
     let tokens: usize = a.num("tokens", 24usize)?;
+    // (a Mac: the model on its Apple GPU as `serve` loads it, which reads every row one way; `ExactWay` is the NVIDIA engine's)
+    if crate::runtime::metal::probe().is_some() {
+        let mut m = open_metal(a, users)?;
+        let vocab = m.1;
+        let Some((k, step)) = m.0.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+        return replies(a, case, vocab, (false, true), (users, tokens), (k, step));
+    }
     let Some(mut e) = open(a, "exactusers", users)? else { return Ok(()) };
     let vocab = e.desc().vocab as u32;
     // (held one a pass: no step holds a prompt's chunk beside rows that decode, a model with experts not held to the bit beside others decodes a sequence a step, and nothing is kept to go on from)
     let one = e.exact_way() == Ok(crate::dynamic::ExactWay::OneAPass);
     let several_rows = !one || (e.rows_exact() && e.batchable());
+    let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+    replies(a, case, vocab, (one, several_rows), (users, tokens), (k, step))
+}
+
+/// The case's random model, or the one in `--dir`, on a Mac's Apple GPU with exact replies on, by the loader `serve` takes (a lossy level's packs made
+/// first), and its vocabulary.
+fn open_metal(a: &crate::args::Args, users: usize) -> Result<(Box<dyn crate::conv::Gen>, u32)> {
+    let (case, level) = (a.need(1, "CASE")?, a.flag("level").unwrap_or("penguin"));
+    crate::dynamic::set_exact(true);
+    let made = std::env::temp_dir().join(format!("glyd-exactusers-{case}-{}", std::process::id()));
+    let loaded = (|| {
+        let mut dir = a.flag("dir").map(std::path::PathBuf::from).unwrap_or_else(|| made.clone());
+        if a.flag("dir").is_none() {
+            super::random_model(case, &dir)?;
+        }
+        if let (Some(l), false) = (level_layout(level)?, dir.join("glyd.json").exists()) {
+            let save = made.join(l.name());
+            crate::pack::run_with(&dir.to_string_lossy(), &save, 4, l, true)?;
+            dir = save;
+        }
+        let c = crate::runtime::config::ModelConfig::load(&dir)?;
+        let m = crate::runtime::metal::load(&dir, &c, a.num("ctx", 1024usize)?, users)?;
+        println!("{case} at {level}: on the Apple GPU, exact replies held at its load; every token by the kernels of a reply's rows");
+        Ok((m, c.num("vocab_size").unwrap_or(0) as u32))
+    })();
+    let _ = std::fs::remove_dir_all(&made);
+    loaded
+}
+
+/// `users` on the step `on.1` of up to `on.0` sequences: `ways`, whether it holds replies one a pass and whether its rows run several a step; `ask`, the
+/// requests and the tokens each writes.
+fn replies(
+    a: &crate::args::Args,
+    case: &str,
+    vocab: u32,
+    ways: (bool, bool),
+    ask: (usize, usize),
+    on: (usize, &mut dyn crate::sched::ModelStep),
+) -> Result<()> {
+    use crate::sched::{Ev, Finish, ModelStep, Reply, Sched, Submit, SwapMode};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    use std::sync::Arc;
+    let ((one, several_rows), (users, tokens), (k, step)) = (ways, ask, on);
     let text: Option<Vec<u32>> = match a.flag("dir") {
         Some(dir) => Some(crate::tok::Tok::load(Path::new(dir))?.encode(crate::bench::PASSAGE)?),
         None => None,
     };
-    let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     if k < users {
         return err(format!("{case}: the step runs {k} sequences, {users} asked"));
     }
