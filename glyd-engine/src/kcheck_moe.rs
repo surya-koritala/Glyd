@@ -625,7 +625,8 @@ fn check_t(
 }
 
 /// The experts' outputs of rows computed beside others against the same rows in smaller calls, alone, by 2, 4, 8 and 16 and halfway, with the choices and weights the router made of them all: the same bits, so
-/// that no order of adding in the experts' products or their sum follows the rows of a call or its pairs.
+/// that no order of adding in the experts' products or their sum follows the rows of a call or its pairs. And with another row's experts computed for the first row, its bits have to differ: an
+/// expert taken for another gives plausible words, so nobody who reads the replies would tell.
 #[allow(clippy::too_many_arguments)]
 fn beside_check(dev: &Dev, lib: &Lib, layer: &MoeLayer, sc: &MoeScratch, c: &Case, f: &Fmt, t: usize, r: &mut Rng, tally: &mut Tally) -> Result<()> {
     let (hr, hid, k, s) = (layer.cfg.router_hidden, layer.cfg.hidden, layer.cfg.router.top_k, dev.stream);
@@ -639,6 +640,25 @@ fn beside_check(dev: &Dev, lib: &Lib, layer: &MoeLayer, sc: &MoeScratch, c: &Cas
     }
     dev.sync()?;
     let (all, ids, wts): (Vec<u16>, Vec<i64>, Vec<f32>) = (rd(&y, t * hid)?, rd(&sc.ids, t * k)?, rd(&sc.wts, t * k)?);
+    // (a planted fault, which has to be seen: the first row's list and weights stay what the router made them, and the call computes another row's experts for it)
+    if let Some(other) = (1..t).find(|&o| ids[o * k..(o + 1) * k].iter().any(|e| !ids[..k].contains(e))) {
+        sc.ids.write(0, &ids[other * k..(other + 1) * k])?;
+        // SAFETY: as above.
+        unsafe { layer.experts(lib, sc, s, xe_b.ptr, t, y.ptr)? };
+        dev.sync()?;
+        let got: Vec<u16> = rd(&y, t * hid)?;
+        let apart: Vec<usize> = (0..t).filter(|&i| got[i * hid..(i + 1) * hid] != all[i * hid..(i + 1) * hid]).collect();
+        let name = format!("{} {} T={t}: the experts of row {other} computed for the first row", c.name, f.name);
+        let seen = apart == [0];
+        if !seen {
+            tally.failed.push(name.clone());
+        }
+        println!(
+            "{} {name}: {}",
+            if seen { "ok  " } else { "FAIL" },
+            if seen { "seen, in that row alone".into() } else { format!("rows {apart:?} have other bits, where the first alone has to") }
+        );
+    }
     let (mut calls, mut apart) = (0, Vec::new());
     for n in [1, 2, 4, 8, 16, t / 2].into_iter().filter(|&n| n > 0 && n < t) {
         // (the first rows, some between and the last)
@@ -1265,6 +1285,10 @@ pub fn run(a: &Args) -> Result<bool> {
     let lib = Lib::find()?;
     println!("{} (sm_{}{}), {}: the mixture-of-experts layer on the GPU against the CPU", dev.name, dev.cc.0, dev.cc.1, lib.path);
     let dump = a.flag("dump").map(Path::new);
+    let bits = a
+        .flag("bits")
+        .map(|b| b.parse::<u32>().ok().filter(|b| FMTS.iter().any(|f| f.bits == *b)).ok_or_else(|| Error(format!("--bits {b}: 4, 5 or 6"))))
+        .transpose()?;
     let mut tally = Tally { failed: Vec::new() };
     if !a.has("no-check") {
         // (the tensor cores' sums against the rules the expert cache's host replays them by for its FP4 experts, `cpu_fp4::mma_probe`: every sum to the bit on sm86,
@@ -1291,8 +1315,10 @@ pub fn run(a: &Args) -> Result<bool> {
             tally.failed.push(format!("the tensor cores' sums: {apart} of {} apart from the host's rule", p.outputs));
         }
         for c in cases().iter().filter(|c| want.is_empty() || want.contains(&c.name)) {
-            // (each block layout, then the experts held lossless; not in the row layout; the FP4 layouts of an MX FP4 checkpoint for the situ case, Kimi-K3's)
-            for f in FMTS.iter().chain((!c.rows).then_some(&LOSSLESS)).chain(if c.name.starts_with("situ") { vec![&FP4, &FP4R] } else { Vec::new() }) {
+            // (each block layout, then the experts held lossless; not in the row layout; the FP4 layouts of an MX FP4 checkpoint for the situ case, Kimi-K3's; `--bits N`: the block layout of that
+            // width alone)
+            let layouts = FMTS.iter().chain((!c.rows).then_some(&LOSSLESS)).chain(if c.name.starts_with("situ") { vec![&FP4, &FP4R] } else { Vec::new() });
+            for f in layouts.filter(|f| bits.is_none_or(|b| f.bits == b && FMTS.iter().any(|w| w.name == f.name))) {
                 // (an error of the GPU or the library ends that case and layout: it is said, and the others go on)
                 if let Err(e) = run_case(&dev, &lib, c, f, &mut tally, dump) {
                     println!("FAIL {} {}: {e}", c.name, f.name);
