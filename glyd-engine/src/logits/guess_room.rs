@@ -13,7 +13,8 @@ pub(super) fn one_room_for_guesses(case: &str, e: &mut Dyn, users: usize, like: 
     let start = crate::dev::held_now().0;
     crate::dynamic::DRAFTED_ALONE.store(0, std::sync::atomic::Ordering::Relaxed);
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
-    let mut s = crate::sched::Sched::new(step, slots).keeping(true);
+    // (no step launched ahead of the one before it: such a step has no guess in it, and a host that was slow for a moment had nearly all of them launched so, with too few rounds of guesses to show anything)
+    let mut s = crate::sched::Sched::new(step, slots).keeping(true).overlapping(false);
     let mut held = Vec::new();
     for i in 0..REQUESTS as u32 {
         let part: Vec<u32> = (0..9).map(|k| 3 + (k * 6841 + (i + 1) * 15_485_863 % 104_723) % (vocab - 3)).collect();

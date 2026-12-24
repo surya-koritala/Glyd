@@ -2040,7 +2040,8 @@ pub struct Sched<B: ModelStep> {
     /// Events for the requests, sent in batches by a thread of their own.
     pending: Vec<(Sender<Ev>, Ev)>,
     emit: Sender<Vec<(Sender<Ev>, Ev)>>,
-    /// GLYD_ENGINE_TRACE_SCHED: a line to stderr for every step taken back and every request ended for it (to see why), and for every prompt pass.
+    /// GLYD_ENGINE_TRACE_SCHED: a line to stderr for every step taken back and every request ended for it (to see why), and for every prompt pass. It changes nothing but the
+    /// host's time: a line's printing counts as the host's part of a step, so that steps of less than a millisecond are launched ahead of each other where they would not be without the lines.
     #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     trace: bool,
     /// The tokens of the last prompt pass, and the rounds in a row that gave their decode step up for the prompts that came in (see `tick`).
