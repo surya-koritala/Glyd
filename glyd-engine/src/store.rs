@@ -5,6 +5,7 @@
 
 use crate::ffi::{err, Error, Result};
 use crate::hub::{self, Entry, Hub, HubError, Remote};
+use crate::pack::Behind;
 use crate::ui::{fmt_time, gb, Bar, Done, Refusal, Ui};
 use crate::weights::Layout;
 use glyd_gpu::save::Source;
@@ -387,33 +388,80 @@ pub fn pack(source: &Source, model: &str, config: &crate::runtime::config::Model
     pack_in(&packed_root(), source, model, config, layout, expect, ui)
 }
 
-/// The tensors the copy of `source` at `layout` in the cache `root` lacks that a save made now would keep as they are (`pack::lacks`), by name. None where
-/// there is no copy, where it holds them all, and where it cannot be told: the release's files are not all on this computer, so no save could be made of them now.
-pub fn lacking_in(root: &Path, source: &Source, config: &crate::runtime::config::ModelConfig, layout: Layout) -> Vec<String> {
+/// The tensors the copy of `source` at `layout` in the cache `root` lacks that a save made now would keep as they are, or holds rounded (`pack::lacks`), by
+/// name. None where there is no copy, where it holds them all, and where it cannot be told: the release's files are not all on this computer, so no save could
+/// be made of them now.
+pub fn lacking_in(root: &Path, source: &Source, config: &crate::runtime::config::ModelConfig, layout: Layout) -> Behind {
     let dir = root.join(packed_name(source, layout));
     if !dir.join("glyd.json").exists() {
-        return Vec::new();
+        return Behind::default();
     }
     crate::pack::lacks(source, Some(config), &dir, layout).unwrap_or_default()
 }
 
 /// `lacking_in` the engine's cache.
-pub fn lacking(source: &Source, config: &crate::runtime::config::ModelConfig, layout: Layout) -> Vec<String> {
+pub fn lacking(source: &Source, config: &crate::runtime::config::ModelConfig, layout: Layout) -> Behind {
     lacking_in(&packed_root(), source, config, layout)
 }
 
-/// The line that says a copy is made again for what it lacks: how many tensors, and the first by name.
-fn lacking_words(name: &str, lacking: &[String], layout: Layout, dir: &Path) -> String {
-    let more = match lacking.len() - 1 {
-        0 => String::new(),
-        n => format!(" and {n} more"),
+/// The line that says a copy is made again for what it lacks or holds rounded: how many tensors, and the first by name.
+fn lacking_words(name: &str, behind: &Behind, layout: Layout, dir: &Path) -> String {
+    let named = |n: &[String]| match n.len() {
+        0 | 1 => n.concat(),
+        k => format!("{} and {} more", n[0], k - 1),
+    };
+    let what = match (behind.gone.is_empty(), behind.rounded.is_empty()) {
+        (false, true) => format!("lacks tensors this one keeps ({})", named(&behind.gone)),
+        (true, _) => format!("holds its routers' choice biases rounded to 16 bits, where this one keeps the release's 32 ({})", named(&behind.rounded)),
+        _ => format!(
+            "lacks tensors this one keeps ({}) and holds its routers' choice biases rounded to 16 bits ({})",
+            named(&behind.gone),
+            named(&behind.rounded)
+        ),
     };
     format!(
-        "The packed copy of {name} was made by an earlier glyd and lacks tensors this one keeps ({}{more}): packing it again for this GPU ({}) from the release's files, once: {}",
-        lacking[0],
+        "The packed copy of {name} was made by an earlier glyd and {what}: packing it again for this GPU ({}) from the release's files, once: {}",
         layout.name(),
         crate::os::tilde(dir)
     )
+}
+
+/// What a run says before it loads the save in `dir` whose routers' choice biases lost their differences when it was made (`pack::rounded_biases`), and how
+/// a right one is had. None for any other directory. (A copy of the cache whose release is on this computer was made again before this: `pack`.)
+pub fn rounded_words(name: &str, dir: &Path) -> Option<String> {
+    rounded_words_in(&packed_root(), &hub::hub_cache(), name, dir)
+}
+
+fn rounded_words_in(root: &Path, hub: &Path, name: &str, dir: &Path) -> Option<String> {
+    let c = crate::runtime::config::ModelConfig::load(dir).ok()?;
+    let r = crate::pack::rounded_biases(dir, &c)?;
+    let values = if r.values == 1 { "one value".to_string() } else { format!("at most {} values", r.values) };
+    let what = format!(
+        "This pack of {name} was made by an earlier glyd, which rounded its routers' choice biases to 16 bits: in {} of {} layers {} experts are left with {values}. For some tokens it takes other experts than the release does, and its replies are further from the release's than they need be.",
+        r.layers, r.of, r.experts
+    );
+    // (a copy of the cache: made again at the next start once the release is here; a pack from the Hub: a newer one is its publisher's to make)
+    if let Some(repo) = copy_of(root, dir) {
+        return Some(format!("{what} Run: glyd pull {repo}   then start again: it is made again from the release's files, once"));
+    }
+    let published = dir
+        .strip_prefix(hub)
+        .ok()
+        .and_then(|p| p.components().next())
+        .and_then(|p| p.as_os_str().to_str()?.strip_prefix("models--").map(|n| n.replacen("--", "/", 1)));
+    if let Some(repo) = published {
+        return Some(format!("{what} Run: glyd pull {repo}   which fetches a newer one where there is one"));
+    }
+    Some(format!("{what} Pack the release again with this glyd to have them as the release holds them"))
+}
+
+/// The Hub repo whose release the copy `dir` of the cache `root` was made of, by the copy's name (ORG--NAME-REVISION-LAYOUT, `packed_name`); None for a
+/// directory elsewhere, and for the copy of a directory of the user's own.
+fn copy_of(root: &Path, dir: &Path) -> Option<String> {
+    let name = dir.strip_prefix(root).ok()?.to_str()?;
+    let mut parts = name.rsplitn(3, '-');
+    let (_, rev, base) = (parts.next()?, parts.next()?, parts.next()?);
+    (rev.len() == 8 && rev.bytes().all(|b| b.is_ascii_hexdigit())).then(|| base.replacen("--", "/", 1))
 }
 
 /// What `images are off` adds where a model's tower is not in the copy the run read, `dir`, a copy of the cache: the copy could not be brought up to date
@@ -423,11 +471,7 @@ pub fn text_alone_hint(dir: &Path) -> Option<String> {
 }
 
 fn text_alone_hint_in(root: &Path, dir: &Path) -> Option<String> {
-    let name = dir.strip_prefix(root).ok()?.to_str()?;
-    // (the copy's name: ORG--NAME-REVISION-LAYOUT, `packed_name`)
-    let mut parts = name.rsplitn(3, '-');
-    let (_, rev, base) = (parts.next()?, parts.next()?, parts.next()?);
-    let repo = (rev.len() == 8 && rev.bytes().all(|b| b.is_ascii_hexdigit())).then(|| base.replacen("--", "/", 1))?;
+    let repo = copy_of(root, dir)?;
     Some(format!(
         "this packed copy ({}) holds the text model alone, and the release's files it is made again from are not all on this computer. Run: glyd pull {repo}   then start again: the copy is made again with the tower, once",
         crate::os::tilde(dir)
@@ -469,7 +513,7 @@ fn pack_in(
     // one process makes it at a time
     let lock = std::fs::File::create(root.join(".lock")).map_err(cannot)?;
     lock.lock().map_err(cannot)?;
-    let lacking = if have(&dir) { lacking_in(root, source, config, layout) } else { Vec::new() };
+    let lacking = if have(&dir) { lacking_in(root, source, config, layout) } else { Behind::default() };
     if have(&dir) && lacking.is_empty() {
         return Ok(dir);
     }
@@ -773,7 +817,7 @@ mod tests {
         assert_eq!(crate::pack::run_as_an_earlier(&source, &config, &dir, layout).unwrap(), 43);
         assert!(saved(&dir, layout) && Checkpoint::open(&dir).unwrap().get(tower).is_none());
         let lacking = lacking_in(&cache, &source, &config, layout);
-        assert!(lacking.len() == 43 && lacking[0] == tower, "{lacking:?}");
+        assert!(lacking.gone.len() == 43 && lacking.gone[0] == tower && lacking.rounded.is_empty(), "{lacking:?}");
         assert_eq!(
             lacking_words("lfm3-vl", &lacking, layout, Path::new("/c/x")),
             "The packed copy of lfm3-vl was made by an earlier glyd and lacks tensors this one keeps (model.vision_tower.patchifier.weight and 42 more): packing it \
@@ -804,6 +848,65 @@ mod tests {
         assert!(hint.contains("holds the text model alone") && hint.contains("Run: glyd pull LiquidAI/LFM3-VL-1.6B   then start again"), "{hint}");
         // (a directory of the user's own, and a copy of one, have no release to pull)
         assert_eq!((text_alone_hint_in(&cache, &src), text_alone_hint_in(&cache, &dir)), (None, None));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A copy an earlier glyd packed of a model whose routers have a choice bias in fp32 holds it rounded to bf16, and chooses other experts than the release
+    /// for ever: it is made again from the release's files, once, in words that say why. Where the release's files are gone the copy stays and runs, and what
+    /// it lost and what to run is said (`rounded_words`); a pack downloaded from the Hub and one in a folder of the user's own are never made again, and say
+    /// how a right one is had. A copy made now says nothing.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_copy_whose_choice_biases_were_rounded_is_made_again_once() {
+        use glyd_gpu::safetensors::Checkpoint;
+        let root = std::env::temp_dir().join(format!("glyd-store-rounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, cache, hub) = (root.join("org").join("moetoy"), root.join("cache"), root.join("hub"));
+        crate::nemotron::tests::biased(&src, 47.0);
+        let config = crate::runtime::config::ModelConfig::load(&src).unwrap();
+        let source = Source::find(src.to_str().unwrap()).unwrap();
+        let layout = Layout::Int4;
+        let dir = cache.join(packed_name(&source, layout));
+        let ui = RefCell::new(Ui::silent());
+        let bias = "backbone.layers.1.mixer.gate.e_score_correction_bias";
+        assert_eq!(crate::pack::run_as_rounding(&source, &config, &dir, layout).unwrap(), 3);
+        let held = |d: &Path| Checkpoint::open(d).unwrap().get(bias).unwrap().1.dtype.clone();
+        assert!(saved(&dir, layout) && held(&dir) == "BF16");
+        let lacking = lacking_in(&cache, &source, &config, layout);
+        assert!(lacking.gone.is_empty() && lacking.rounded.len() == 3 && lacking.rounded[0] == bias, "{lacking:?}");
+        assert_eq!(
+            lacking_words("moetoy", &lacking, layout, Path::new("/c/x")),
+            format!(
+                "The packed copy of moetoy was made by an earlier glyd and holds its routers' choice biases rounded to 16 bits, where this one keeps the release's 32 \
+                 ({bias} and 2 more): packing it again for this GPU ({}) from the release's files, once: /c/x",
+                layout.name()
+            )
+        );
+        // what a run says of the same pack where it cannot be made again: downloaded from the Hub, a copy of a Hub release that is gone, a folder
+        let what = "This pack of moetoy was made by an earlier glyd, which rounded its routers' choice biases to 16 bits: in 3 of 3 layers 16 experts are left with one value.";
+        let (there, copy, own) = (
+            hub.join("models--glyd--moetoy-wren").join("snapshots").join("0123"),
+            cache.join(format!("org--moetoy-0123abcd-{}", layout.name())),
+            root.join("own"),
+        );
+        for (d, fix) in [
+            (&there, "Run: glyd pull glyd/moetoy-wren   which fetches a newer one where there is one"),
+            (&copy, "Run: glyd pull org/moetoy   then start again: it is made again from the release's files, once"),
+            (&own, "Pack the release again with this glyd to have them as the release holds them"),
+        ] {
+            crate::pack::run_as_rounding(&source, &config, d, layout).unwrap();
+            let said = rounded_words_in(&cache, &hub, "moetoy", d).unwrap();
+            assert!(said.starts_with(what) && said.ends_with(fix), "{said}");
+        }
+        // made again, with the release's biases; and once
+        assert_eq!(pack_in(&cache, &source, "org/moetoy", &config, layout, 0, &ui).ok(), Some(dir.clone()));
+        assert!(saved(&dir, layout) && held(&dir) == "F32" && lacking_in(&cache, &source, &config, layout).is_empty());
+        assert_eq!(rounded_words_in(&cache, &hub, "moetoy", &dir), None);
+        std::fs::write(dir.join("kept"), "x").unwrap();
+        assert_eq!(pack_in(&cache, &source, "org/moetoy", &config, layout, 0, &ui).ok(), Some(dir.clone()));
+        assert!(dir.join("kept").exists());
+        // (a release's own directory is no pack, whatever it holds)
+        assert_eq!(rounded_words_in(&cache, &hub, "moetoy", &src), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
