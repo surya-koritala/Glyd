@@ -14,8 +14,8 @@ duplicates of a key and caches of merged pull requests first) before evictions s
   sign-off, the workflow files, the installers' parse). Its builds and tests run on its landing batch.
 - **A landing batch** (a branch `land/...`, opened by the lander): the gate: those checks again, and the tests of the crates the batch reaches
   (`.github/scripts/crates.sh`: a crate's own files, a `Cargo.lock` entry among its dependencies, or a crate it depends on): Build & Test for the root crate,
-  the store and glyd-gpu, the engine's tests in parts for the engine, Starlings for its crates; and where the batch touches their files the kernels' compile,
-  the site, Ibis, the container images, the CPU pack, the signing and the winget manifests. A `Cargo.lock` change reaches the GPU tests and Metal only where
+  the store and glyd-gpu, the engine's tests in parts for the engine, Starlings for its crates; and where the batch touches their files the kernels' compile
+  (sm_89 and sm_120), the site, Ibis, the container images, the CPU pack, the signing and the winget manifests. A `Cargo.lock` change reaches the GPU tests and Metal only where
   it changes the engine's dependencies. Where a batch changes Starlings or the cluster's files (`starlings/`, the engine's stage loader
   `glyd-engine/src/dynamic/range.rs`), its gate also runs Starlings' build (clippy of every target, both feature sets) and unit tests on Windows and macOS
   (GitHub's machines, about 7 minutes) and the GPU job's checks of glyd cluster through real engine processes alone (about 9 minutes on a GPU machine that is
@@ -25,8 +25,8 @@ duplicates of a key and caches of merged pull requests first) before evictions s
 - **After the merge** (the push a batch's merge makes to main): the slow checks, by the paths main got since its last push whose run passed: the GPU tests
   (both parts; every family's logits where a family, a kernel or the logits' fixtures changed), the engine's tests of minutes (its ignored tests that hold
   a rule and `glyd-engine/tests/after-merge.txt`; the job also saves main's incremental build state of the engine, which the gate's engine parts restore on
-  GitHub's runners), the recorded plans, the Metal backend on GitHub's macOS and the
-  fuzz targets' build. Each push to main starts its run at once, beside an earlier push's run still going; it reads its changes against the newest earlier
+  GitHub's runners), the recorded plans, the kernels' compile for every architecture and for AMD (HIP), the Metal backend on GitHub's
+  macOS and the fuzz targets' build. Each push to main starts its run at once, beside an earlier push's run still going; it reads its changes against the newest earlier
   push whose run passed or is still going, so every commit is in one run's range. The GPU
   job waits for a GPU machine rather than being skipped. A failure opens or adds to the issue "Main: slow checks failing" with the pull requests landed since
   main's last run that passed; the lander stops while it is open. What a batch changes is therefore on main, checked by the gate alone, for the length of one
