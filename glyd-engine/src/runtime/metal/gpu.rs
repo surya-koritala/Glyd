@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder,
     MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 use std::collections::HashMap;
@@ -110,14 +110,27 @@ pub const KERNELS: &[&str] = &[
     "many_16_4",
 ];
 
+/// The kernels of `source`, their arithmetic compiled as it is written: the one place that compiles any. Metal by itself compiles for its fast mode, in which
+/// the compiler may order a sum anew and take out a step that algebra says does nothing, as the rounding of a weight is (`gq_weights`). What it makes of that
+/// is each compiler's own: another chip or macOS could give other values, with no error. In the safe mode it may do neither; a product and a sum in one
+/// expression may still be fused, so where the bits count the kernels write `fma` or two steps. An exponential, a root and a largest value keep their quick
+/// forms by name (`fast::`).
+fn library(device: &ProtocolObject<dyn MTLDevice>, source: &str) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>> {
+    let options = MTLCompileOptions::new();
+    // (every macOS has this switch; from macOS 15 it is another name for `mathMode`, safe, with `mathFloatingPointFunctions`, precise)
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
+    device
+        .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
+        .map_err(|e| Error(format!("Metal: the engine's kernels do not compile: {}", e.localizedDescription())))
+}
+
 impl Gpu {
     /// The system's GPU with the engine's kernels compiled; the refusal where Metal names no GPU or a kernel does not compile.
     pub fn open() -> Result<Gpu> {
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| Error("Metal names no GPU on this computer".into()))?;
         let queue = device.newCommandQueue().ok_or_else(|| Error("Metal: no command queue".into()))?;
-        let lib = device
-            .newLibraryWithSource_options_error(&NSString::from_str(SOURCE), None)
-            .map_err(|e| Error(format!("Metal: the engine's kernels do not compile: {}", e.localizedDescription())))?;
+        let lib = library(&device, SOURCE)?;
         let mut pipes = HashMap::new();
         for &k in KERNELS {
             let f = lib.newFunctionWithName(&NSString::from_str(k)).ok_or_else(|| Error(format!("Metal: no kernel {k}")))?;
@@ -1118,12 +1131,13 @@ impl Pass<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{by_few, cut, Gpu, DENSE_ROWS};
+    use super::{by_few, cut, Arg, Gpu, DENSE_ROWS};
     use crate::runtime::metal::quant::QMat;
     use crate::runtime::reference::matvec;
     use crate::runtime::reference::testing::{fill, rel};
     use glyd_gpu::pack;
-    use objc2_metal::{MTLComputePipelineState, MTLDevice};
+    use objc2_foundation::NSString;
+    use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLLibrary};
 
     /// A launch whose arrays and memory of its own size are together past the GPU's threadgroup memory is refused by name, with both numbers, before
     /// anything is encoded: all of that memory (32 KiB on most) beside the kernel's own 512 bytes.
@@ -1173,6 +1187,85 @@ mod tests {
                     at += c.n;
                 }
                 assert_eq!(at, tokens, "{what}");
+            }
+        }
+    }
+
+    /// Kernels are compiled in one place, and there as they are written: `(a + b) - b` and `a c + a - a c`, which algebra makes a, keep what rounding makes of
+    /// them (in Metal's fast mode a compiler may give a for both).
+    #[test]
+    fn a_kernels_arithmetic_is_compiled_as_it_is_written() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut left, mut found) = (vec![src], Vec::new());
+        while let Some(dir) = left.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()) {
+                match e.is_dir() {
+                    true => left.push(e),
+                    false if e.extension().is_some_and(|x| x == "rs") => {
+                        let text = std::fs::read_to_string(&e).unwrap();
+                        // (spelled in two parts here, so that this line is not one of them)
+                        found.extend(text.matches(concat!("new", "Library")).map(|_| e.clone()));
+                    }
+                    false => {}
+                }
+            }
+        }
+        assert!(found.len() == 1 && found[0].ends_with("runtime/metal/gpu.rs"), "libraries are compiled in {found:?}");
+
+        let source = "#include <metal_stdlib>
+            kernel void as_written(device const float* x [[buffer(0)]], device float* y [[buffer(1)]]) {
+                float a = x[0], b = x[1], c = x[2];
+                y[0] = (a + b) - b;
+                y[1] = metal::fma(a, c, a) - a * c;
+            }";
+        let mut g = Gpu::open().unwrap();
+        let f = super::library(&g.device, source).unwrap().newFunctionWithName(&NSString::from_str("as_written")).unwrap();
+        g.pipes.insert("as_written", g.device.newComputePipelineStateWithFunction_error(&f).unwrap());
+        let (a, b, c) = (1.0f32 + f32::EPSILON, 65536.0f32, 65536.0f32);
+        let (x, y) = (g.upload(&[a, b, c]).unwrap(), g.buffer(8).unwrap());
+        let mut p = g.pass().unwrap();
+        p.run("as_written", &[Arg::B(&x), Arg::B(&y)], (1, 1, 1)).unwrap();
+        p.wait().unwrap();
+        assert_eq!(y.read::<f32>()[..2], [(a + b) - b, a.mul_add(c, a) - a * c]);
+        assert!(y.read::<f32>().iter().all(|&v| v != a), "rounding leaves another value than algebra's");
+    }
+
+    /// The kernels' weights are the pack's to the bit, for scales from 2^-24 to 2^16 times the usual ones: a token that is one at column k and zero elsewhere
+    /// has for its product the matrix's column k. By the kernel of a few (tokens alone) and by the kernel of many (all of them at once).
+    #[test]
+    fn a_products_weights_are_the_packs_to_the_bit() {
+        let (g, cols, rows) = (Gpu::open().unwrap(), 160, 1088);
+        let random = fill("weights", rows * cols, -0.1, 0.1);
+        let w: Vec<u16> = random.iter().enumerate().map(|(i, v)| ((v * 2f32.powi((i / cols % 41) as i32 - 24)).to_bits() >> 16) as u16).collect();
+        let ones: Vec<f32> = (0..cols * cols).map(|i| if i % (cols + 1) == 0 { 1.0 } else { 0.0 }).collect();
+        let x = g.upload(&ones).unwrap();
+        for bits in [6u32, 5, 4] {
+            let mut held = w.clone();
+            let p = match bits {
+                6 => pack::pack_int6_checked(&w, rows, cols).unwrap(),
+                5 => pack::pack_int5_checked(&w, rows, cols).unwrap(),
+                _ => pack::pack_int4_checked(&w, rows, cols).unwrap(),
+            };
+            assert!(match bits {
+                6 => pack::unpack_int6(&p, &mut held),
+                5 => pack::unpack_int5(&p, &mut held),
+                _ => pack::unpack_int4(&p, &mut held),
+            });
+            let m = QMat::of_tiered(&g, &p).unwrap();
+            let y = g.buffer(cols * rows * 4).unwrap();
+            for each in [cols, 1] {
+                for at in (0..cols).step_by(each) {
+                    let own = g.upload(&ones[at * cols..(at + each) * cols]).unwrap();
+                    let mut p = g.pass().unwrap();
+                    m.product(&mut p, if each == cols { &x } else { &own }, &y, each).unwrap();
+                    p.wait().unwrap();
+                    for (t, got) in y.read::<f32>()[..each * rows].chunks(rows).enumerate() {
+                        for (r, &v) in got.iter().enumerate() {
+                            let want = f32::from_bits((held[r * cols + at + t] as u32) << 16);
+                            assert!(v == want, "{bits} bits, row {r}, column {}, {each} at once: {v:e} for {want:e}", at + t);
+                        }
+                    }
+                }
             }
         }
     }

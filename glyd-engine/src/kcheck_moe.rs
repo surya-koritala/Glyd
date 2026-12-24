@@ -5,7 +5,7 @@
 //! experts' intermediate rows, the routed sum, and the sum with the shared expert; a bf16 output is bounded by its largest value (the sums are in another order, the roundings are the same). Then single experts by their own packs at offsets in the stack (the first product of the first, a middle and the last expert against the CPU's: the strides are right), and the decode step as a
 //! CUDA graph, replayed twice, against the eager one (the same bits). `--speed`: the layer's time at the four models' real shapes (packs of arbitrary bytes: the kernels' time does not depend on them) at 1 token and up.
 //! The Nemotron case runs twice, with the second matrices in a block layout (the library's dense product) and in the row layout (the sparse product of src/moe_rows.rs, at every count of tokens, its CPU reference the same dense
-//! product on the weights the packs decode to: the sums over every neuron against the sums over the neurons that are not zero). `--speed` times both at the real shape, on activations that are 92% zeros.
+//! product on the weights the packs decode to: the sums over every neuron against the sums over the neurons that are not zero). `--speed` times both at the real shapes, on activations with the real models' shares of zeros.
 //! `--dump DIR` writes a case's inputs, the weights as decoded and the GPU's outputs for tools/moe_ref.py (a PyTorch reference); `--cpu-dump DIR` the same with the CPU reference in the GPU's place (no GPU used). Exit status 1
 //! where a bound is not kept.
 
@@ -624,6 +624,81 @@ fn check_t(
     Ok(())
 }
 
+/// The experts' outputs of rows computed beside others against the same rows in smaller calls, alone, by 2, 4, 8 and 16 and halfway, with the choices and weights the router made of them all: the same bits, so
+/// that no order of adding in the experts' products or their sum follows the rows of a call or its pairs.
+#[allow(clippy::too_many_arguments)]
+fn beside_check(dev: &Dev, lib: &Lib, layer: &MoeLayer, sc: &MoeScratch, c: &Case, f: &Fmt, t: usize, r: &mut Rng, tally: &mut Tally) -> Result<()> {
+    let (hr, hid, k, s) = (layer.cfg.router_hidden, layer.cfg.hidden, layer.cfg.router.top_k, dev.stream);
+    let xr = r.uni(t * hr, -2.0, 2.0);
+    let xe = if hr == hid { xr.clone() } else { r.uni(t * hid, -2.0, 2.0) };
+    let (xr_b, xe_b, y) = (up_bf(&xr)?, up_bf(&xe)?, Buf::zeroed(t * hid * 2)?);
+    // SAFETY: the layer's buffers and these, of the sizes its calls read and write.
+    unsafe {
+        layer.route(sc, s, xr_b.ptr, hr, t)?;
+        layer.experts(lib, sc, s, xe_b.ptr, t, y.ptr)?;
+    }
+    dev.sync()?;
+    let (all, ids, wts): (Vec<u16>, Vec<i64>, Vec<f32>) = (rd(&y, t * hid)?, rd(&sc.ids, t * k)?, rd(&sc.wts, t * k)?);
+    let (mut calls, mut apart) = (0, Vec::new());
+    for n in [1, 2, 4, 8, 16, t / 2].into_iter().filter(|&n| n > 0 && n < t) {
+        // (the first rows, some between and the last)
+        for at in [0, (t - n) / 3, t - n] {
+            sc.ids.write(0, &ids[at * k..(at + n) * k])?;
+            sc.wts.write(0, &wts[at * k..(at + n) * k])?;
+            // SAFETY: as above, n of the rows from row `at` on.
+            unsafe { layer.experts(lib, sc, s, xe_b.ptr + (at * hid * 2) as u64, n, y.ptr)? };
+            dev.sync()?;
+            let got: Vec<u16> = rd(&y, n * hid)?;
+            let off = got.iter().zip(&all[at * hid..(at + n) * hid]).filter(|(a, b)| a != b).count();
+            calls += 1;
+            if off > 0 {
+                apart.push(format!("{n} rows from {at}: {off} of {} values", n * hid));
+            }
+        }
+    }
+    let name = format!("{} {} T={t}: the experts' rows beside others against the same rows in {calls} smaller calls", c.name, f.name);
+    if !apart.is_empty() {
+        tally.failed.push(name.clone());
+    }
+    println!("{} {name}: {}", if apart.is_empty() { "ok  " } else { "FAIL" }, if apart.is_empty() { "the same bits".into() } else { apart.join(", ") });
+    Ok(())
+}
+
+/// A row layout's second product with a pair shared by 1, 2, 4 and 8 blocks (`moe_rows::share_for`, which picks by the GPU and the pairs: no one GPU's calls reach every count): the same bits. A development
+/// build's check: another does not read the setting that asks for a count.
+#[allow(clippy::too_many_arguments)]
+fn share_check(dev: &Dev, lib: &Lib, layer: &MoeLayer, sc: &MoeScratch, c: &Case, f: &Fmt, t: usize, r: &mut Rng, tally: &mut Tally) -> Result<()> {
+    const VAR: &str = "GLYD_ENGINE_SPARSE_SHARE";
+    if std::env::var_os(VAR).is_some() || crate::tune!("GLYD_ENGINE_SPARSE_SHARE").is_some() {
+        return Ok(());
+    }
+    let (hr, hid, s) = (layer.cfg.router_hidden, layer.cfg.hidden, dev.stream);
+    let xr = r.uni(t * hr, -2.0, 2.0);
+    let xe = if hr == hid { xr.clone() } else { r.uni(t * hid, -2.0, 2.0) };
+    let (xr_b, xe_b, y) = (up_bf(&xr)?, up_bf(&xe)?, Buf::zeroed(t * hid * 2)?);
+    let mut outs: Vec<Vec<u16>> = Vec::new();
+    for n in ["1", "2", "4", "8"] {
+        std::env::set_var(VAR, n);
+        let asked = crate::tune!("GLYD_ENGINE_SPARSE_SHARE").is_some();
+        // SAFETY: the layer's buffers and these, of the sizes its calls read and write.
+        let done = unsafe { layer.route(sc, s, xr_b.ptr, hr, t).and_then(|()| layer.experts(lib, sc, s, xe_b.ptr, t, y.ptr)) }.and_then(|()| dev.sync());
+        std::env::remove_var(VAR);
+        done?;
+        if !asked {
+            return Ok(());
+        }
+        outs.push(rd(&y, t * hid)?);
+    }
+    let name = format!("{} {} T={t}: a pair shared by 2, 4 and 8 blocks against one block's", c.name, f.name);
+    let off: Vec<usize> = outs[1..].iter().map(|o| o.iter().zip(&outs[0]).filter(|(a, b)| a != b).count()).collect();
+    let ok = off.iter().all(|&n| n == 0);
+    if !ok {
+        tally.failed.push(name.clone());
+    }
+    println!("{} {name}: {}", if ok { "ok  " } else { "FAIL" }, if ok { "the same bits".into() } else { format!("{off:?} of {} values apart", t * hid) });
+    Ok(())
+}
+
 /// A single expert's first product by its own pack at an offset in the stack (the first, one in the middle and the last expert) against the CPU's sums rounded to bf16: the strides of `ExpertStack::expert` are right,
 /// and the library's dense products take an expert's bytes as they are.
 #[allow(clippy::too_many_arguments)]
@@ -778,6 +853,12 @@ fn run_case(dev: &Dev, lib: &Lib, c: &Case, f: &Fmt, tally: &mut Tally, dump: Op
     for &t in c.tokens {
         check_t(dev, lib, &layer, &sc, &host, c, f, t, &mut r, tally, dump)?;
     }
+    for &t in c.tokens.iter().filter(|&&t| t > 1) {
+        beside_check(dev, lib, &layer, &sc, c, f, t, &mut r, tally)?;
+    }
+    for &t in c.tokens.iter().filter(|_| matches!(layer.w.down, Down::Rows(_))) {
+        share_check(dev, lib, &layer, &sc, c, f, t, &mut r, tally)?;
+    }
     // (a lossless stack's experts are not at fixed strides: no expert's own pack is taken of it)
     if !f.lossless {
         view_check(dev, lib, &layer, &sc, &host, c, f, &mut r, tally)?;
@@ -852,6 +933,14 @@ fn presets() -> Vec<Preset> {
             bias: true,
             escale: false,
             shared: Some((5376, false)),
+        },
+        Preset {
+            name: "nemotron35",
+            layers: 23,
+            cfg: MoeCfg { experts: 128, router_hidden: 2688, hidden: 2688, inter: 1856, router: Router::sigmoid(6, 1.0), act: Act::Relu2 },
+            bias: true,
+            escale: false,
+            shared: Some((3712, false)),
         },
     ]
 }
@@ -1012,15 +1101,49 @@ fn arbitrary_rows(dev: &Dev, bits: u32, experts: usize, rows: usize, cols: usize
     RowStack::from_buffers(tag, experts, rows, cols, data, scales)
 }
 
-/// Nemotron 3 Super's layer at the real shape with its second matrices dense (the library's block layout) and sparse (the row layout), on activations that are about 92% zeros: the first matrices are four random experts'
-/// packs tiled to the layer's 512, of weights with a negative mean (0.0013 a weight, against inputs between 0.5 and 1.5 over 1,024 products: about 92% of the sums are under zero), the second matrices are bytes
-/// of no meaning (the time of either product does not depend on them). The layer's time a call at the counts of tokens a step has, the layers of a step as a CUDA graph, and the share of the neurons that are not zero.
+/// The share of a pair's neurons that are over zero (not zero after relu squared) in the real models of the two shapes with relu squared experts, as eight equal parts of the pairs from the one with the most to the one
+/// with the least: the time of the second product follows this share, and that of a step with few pairs its largest pair. Nemotron 3 Super's as measured (benchmarks/weights/offload-probe-2026-10-10: 8.2% on average, a
+/// tenth of the pairs over 16.3%, half over 5.9%, nine tenths over 1.5%); Nemotron 3.5 30B's counted in this engine at wren over 64 tokens of a reply on 2026-12-24 (8,694 pairs: 11.2% on average, a tenth over 19.8%,
+/// half over 10.4%, nine tenths over 3.5%).
+fn over_zero(name: &str) -> [f64; 8] {
+    match name {
+        "nemotron35" => [0.232, 0.168, 0.138, 0.115, 0.093, 0.072, 0.05, 0.027],
+        _ => [0.22, 0.14, 0.095, 0.072, 0.053, 0.039, 0.025, 0.012],
+    }
+}
+
+/// The mean of `n` weights of `Rng::bell(_, 0.05)` (deviation 0.05 / 3^0.5) that leaves the share `over` of their sums over zero, for inputs between 0.5 and 1.5 (whose mean square is 13/12).
+fn mean_for(over: f64, n: usize) -> f32 {
+    // (the share of a normal distribution over z, by Simpson's rule from 0 to z; z by halving)
+    let above = |z: f64| {
+        let (n, h) = (200, z / 200.0);
+        let d = |x: f64| (-x * x / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt();
+        let sum: f64 = (0..=n).map(|i| d(i as f64 * h) * if i == 0 || i == n { 1.0 } else { 2.0 + 2.0 * (i % 2) as f64 }).sum();
+        0.5 - sum * h / 3.0
+    };
+    let (mut lo, mut hi) = (0.0, 8.0);
+    for _ in 0..60 {
+        let z = (lo + hi) / 2.0;
+        if above(z) > over {
+            lo = z;
+        } else {
+            hi = z;
+        }
+    }
+    (-lo * 0.05 * (13.0f64 / 36.0).sqrt() / (n as f64).sqrt()) as f32
+}
+
+/// A layer with relu squared experts at its real shape with its second matrices dense (the library's block layout) and sparse (the row layout), on activations with the real model's share of zeros (`over_zero`): the first
+/// matrices are eight random experts' packs tiled to the layer's number, each of weights with the mean that leaves its share of the sums over zero; the second matrices are bytes of no meaning (the time of either product
+/// does not depend on them). The layer's time a call at the counts of tokens a step has, the layers of a step as a CUDA graph, the two in turn and the first of a round the other in the next (the first of a round reads
+/// faster), and the share of the neurons that are not zero, to be held against the model's.
 fn speed_sparse(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Result<()> {
     let counts = [1usize, 2, 4, 8, 16, 64, 512, 2048];
     let c = &p.cfg;
     let (e, hr, h, i, u) = (c.experts, c.router_hidden, c.hidden, c.inter, c.up_rows());
-    let distinct = 4usize;
-    let up_w = bits(&floats(&r.bell(distinct * u * h, 0.05)).iter().map(|x| x - 0.0013).collect::<Vec<_>>());
+    let means = over_zero(p.name).map(|over| mean_for(over, h));
+    let distinct = means.len();
+    let up_w = bits(&floats(&r.bell(distinct * u * h, 0.05)).iter().enumerate().map(|(x, w)| w + means[x / (u * h)]).collect::<Vec<_>>());
     let (j, _) = pack_host(f, &up_w, distinct, u, h)?;
     let tiled = Joined {
         tag: j.tag,
@@ -1055,7 +1178,7 @@ fn speed_sparse(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Resul
     let (dense, sparse) = (make(Down::Block(arbitrary_stack(dev, f.tag, e, h, i)?))?, make(Down::Rows(arbitrary_rows(dev, f.bits, e, i, h)?))?);
     let sc = MoeScratch::new(dev, lib, &[&dense, &sparse], *counts.last().expect("counts"))?;
     println!(
-        "{} {}: the second product dense (the library's block layout, {:.2} GB a layer) and sparse (the row layout, the same bytes), activations about 92% zeros; the layer's time a call, {} layers a step",
+        "{} {}: the second product dense (the library's block layout, {:.2} GB a layer) and sparse (the row layout, the same bytes); the layer's time a call, {} layers a step",
         p.name,
         f.name,
         dense.weights_bytes() as f64 / 1e9,
@@ -1072,8 +1195,8 @@ fn speed_sparse(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Resul
         let xe = up_bf(&r.uni(reps * t * h, 0.5, 1.5))?;
         let (y, ys) = (Buf::zeroed(t * h * 2)?, Buf::zeroed(t * hr * 2)?);
         let s = dev.stream;
-        let mut us = [0f64; 2];
         let mut active = f64::NAN;
+        let mut graphs = Vec::new();
         for (k, layer) in [&dense, &sparse].into_iter().enumerate() {
             let step = || -> Result<()> {
                 for q in 0..reps {
@@ -1089,24 +1212,28 @@ fn speed_sparse(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Resul
             };
             step()?;
             dev.sync()?;
-            if k == 1 && t <= 64 {
+            if k == 1 && t <= 512 {
                 // (the last call's rows: the activations after relu squared, in the plan's order)
                 let pairs = t * c.router.top_k;
                 let rows: Vec<u16> = rd(layer.rows(&sc), pairs * i)?;
                 active = rows.iter().filter(|&&x| x & 0x7fff != 0).count() as f64 / rows.len() as f64;
             }
-            let g = dev.capture(step)?;
-            let tm = Timer::new()?;
-            let mut ms: Vec<f32> = Vec::new();
-            for _ in 0..5 {
+            graphs.push(dev.capture(step)?);
+        }
+        let tm = Timer::new()?;
+        let mut ms: [Vec<f32>; 2] = Default::default();
+        for round in 0..6 {
+            for k in [round % 2, 1 - round % 2] {
                 tm.start(s)?;
                 // SAFETY: the buffers and kernels this check captured are alive and unchanged since the capture.
-                unsafe { g.launch(s) }?;
-                ms.push(tm.stop(s)?);
+                unsafe { graphs[k].launch(s) }?;
+                ms[k].push(tm.stop(s)?);
             }
-            ms.sort_by(|a, b| a.partial_cmp(b).expect("a time"));
-            us[k] = ms[2] as f64 * 1e3 / reps as f64;
         }
+        let us = ms.map(|mut v| {
+            v.sort_by(f32::total_cmp);
+            (v[2] + v[3]) as f64 / 2.0 * 1e3 / reps as f64
+        });
         println!(
             "  T={t:<5} dense {:8.1} us, sparse {:8.1} us a layer (x{:.2}); {} layers: {:6.1} against {:6.1} tokens/s through them{}",
             us[0],

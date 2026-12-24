@@ -21,22 +21,25 @@ use crate::launch;
 use crate::moe::{Act, ExpertStack, Joined, MoeCfg};
 use glyd_gpu::pack::{rows_bits, rows_stride, Tiered};
 
-/// Outputs a block of `moe_down_rows` takes, the neurons it lists at most, and the blocks it asks for at most beyond one a pair (kernels/moe_rows.cu defines the first two: a test holds them equal).
+/// Outputs a block of `moe_down_rows` takes, and the neurons it lists at most (kernels/moe_rows.cu defines the same: a test holds them equal).
 pub const ROWS_OUT: usize = 1024;
 pub const ROWS_MAX_INTER: usize = 4096;
-const SPLIT_MAX: usize = 8;
-/// The blocks a launch aims at, a multiple of the GPU's multiprocessors, and the most it may add to the pairs' (a decode step's few pairs are shared among several blocks each).
-const BLOCKS_PER_SM: usize = 2;
-const BLOCKS_MOST: usize = 512;
 
 const _: () = assert!(ROWS_MAX_INTER >= 2688, "Nemotron 3 Super's intermediate size");
 
-/// The blocks a pair's neurons are shared among on a GPU of `sms` multiprocessors (`RowsKern::split`; src/moe_hb.rs's second product shares it).
-pub fn split_for(sms: usize, pairs: usize) -> usize {
-    if let Some(n) = crate::tune!("GLYD_ENGINE_SPARSE_SPLIT").and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0) {
-        return n.min(SPLIT_MAX);
+/// The blocks (1, 2, 4 or 8) that share the outputs of each of `pairs` pairs of `hidden` outputs on a GPU of `sms` multiprocessors. A decode step's few pairs would leave most of a large GPU idle at a block each, and
+/// more blocks each list the pair's neurons again: eight where the pairs' blocks of 1,024 outputs are at most a seventh of the multiprocessors, four up to as many as there are, two up to five times as many, else one.
+/// The bits are the same at every count (an output's sum is one block's whatever the count), so this is a matter of speed alone. A development build can force a count with `GLYD_ENGINE_SPARSE_SHARE`.
+pub fn share_for(sms: usize, pairs: usize, hidden: usize) -> usize {
+    if let Some(n) = crate::tune!("GLYD_ENGINE_SPARSE_SHARE").and_then(|v| v.parse::<usize>().ok()).filter(|n| matches!(n, 1 | 2 | 4 | 8)) {
+        return n;
     }
-    (BLOCKS_PER_SM * sms).min(BLOCKS_MOST).div_ceil(pairs.max(1)).clamp(1, SPLIT_MAX)
+    match pairs * hidden.div_ceil(ROWS_OUT) {
+        b if 7 * b <= sms => 8,
+        b if b <= sms => 4,
+        b if b <= 5 * sms => 2,
+        _ => 1,
+    }
 }
 
 /// A row layout's bytes for an expert of `rows` neurons of `cols` outputs: its codes and its scales.
@@ -314,6 +317,7 @@ pub fn rows_fit(experts: usize, rows: usize, cols: usize, cfg: &MoeCfg) -> Resul
 /// The sparse product's kernels (kernels/moe_rows.cu) with typed launches.
 pub struct RowsKern {
     down: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_down_rows4>>; 3],
+    shared: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_down_rows_shared4>>; 3],
     sum: crate::kt::moe_rows_sum,
     sms: usize,
 }
@@ -322,35 +326,37 @@ impl RowsKern {
     pub fn load(dev: &Dev) -> Result<RowsKern> {
         Ok(RowsKern {
             down: [dev.by_args::<crate::kt::moe_down_rows4>()?, dev.by_args::<crate::kt::moe_down_rows5>()?, dev.by_args::<crate::kt::moe_down_rows6>()?],
+            shared: [
+                dev.by_args::<crate::kt::moe_down_rows_shared4>()?,
+                dev.by_args::<crate::kt::moe_down_rows_shared5>()?,
+                dev.by_args::<crate::kt::moe_down_rows_shared6>()?,
+            ],
             sum: dev.typed()?,
             sms: dev.sms.max(1) as usize,
         })
     }
 
-    /// The blocks a pair's neurons are shared among, for `pairs` pairs: enough that a launch has about 2 blocks a multiprocessor (a decode step's 22 pairs would fill 22 of them), at most 8 and at most
-    /// `BLOCKS_MOST` more than the pairs. A development build can force a count with `GLYD_ENGINE_SPARSE_SPLIT`.
-    pub fn split(&self, pairs: usize) -> usize {
-        split_for(self.sms, pairs)
-    }
-
-    /// The bytes of the partial sums `run` writes for `pairs` pairs of `hidden` outputs: the pairs' blocks (at most `BLOCKS_MOST` more than the pairs) a row of `hidden` floats each.
+    /// The bytes of the pairs' sums `run` writes for `pairs` pairs of `hidden` outputs: a row of `hidden` floats a pair.
     pub fn part_bytes(pairs: usize, hidden: usize) -> usize {
-        (pairs + BLOCKS_MOST) * hidden * 4
+        pairs * hidden * 4
     }
 
-    /// The blocks a pair's neurons are cut in for `t` tokens, as the room for partial sums allows (`down` and `sum` both ask).
-    fn split_for(&self, cfg: &MoeCfg, part_room: usize, t: usize) -> Result<usize> {
-        let (hidden, pairs) = (cfg.hidden, t * cfg.router.top_k);
-        let room = part_room / (pairs * hidden * 4);
-        if room == 0 {
-            return err(format!("{pairs} pairs of {hidden} outputs need {} bytes of partial sums, where {part_room} are given", pairs * hidden * 4));
+    /// Refuses a call of `t` tokens whose pairs' sums `part_room` bytes do not hold.
+    fn fits(cfg: &MoeCfg, part_room: usize, t: usize) -> Result<()> {
+        let pairs = t * cfg.router.top_k;
+        let want = Self::part_bytes(pairs, cfg.hidden);
+        if part_room < want {
+            return err(format!("{pairs} pairs of {} outputs need {want} bytes of partial sums, where {part_room} are given", cfg.hidden));
         }
-        Ok(self.split(pairs).min(room))
+        Ok(())
     }
 
     /// The sparse product of each pair of the plan into `part` (fp32, `part_bytes` of room), from the first product's rows `a` [pairs, inter] (bf16, relu squared applied, the pairs in the plan's order) and the plan of
     /// `Lib::moe_way` (made of `via`). `via` (int64 [t, k]) is each pair's expert's place in `w`: the router's `ids` where `w` holds every expert, else the expert cache's `way` (a pair computed in another call of the
-    /// layer is -1 in this one's; its parts, written by that call, are in `part` still, which is why `part` and the split are the layer's alone between its calls).
+    /// layer is -1 in this one's; its sum, written by that call, is in `part` still, which is why `part` is the layer's alone between its calls).
+    ///
+    /// Where a call has few pairs, several blocks share each one (`share_for`), by its outputs and never by its neurons: an output's sum adds the same neurons in the same order however many they are, and a row's bits do
+    /// not follow the rows beside it.
     ///
     /// # Safety
     /// Live device buffers of the sizes the kernels read and write (kernels/moe_rows.cu); the stream is the one the layer's other calls are on; the ids in `via` are below the places `w` has.
@@ -366,9 +372,14 @@ impl RowsKern {
         if !a.is_multiple_of(16) {
             return err(format!("the activations: {a:#x} is not 16-byte aligned"));
         }
-        let split = self.split_for(cfg, part_room, t)?;
-        launch!(self.down[w.bits as usize - 4], [pairs as u32, split as u32, hidden.div_ceil(ROWS_OUT) as u32], [256, 1, 1], s;
-            a, plan, via, w.data.ptr, w.scales.ptr, w.data_stride as i64, w.scale_stride as i64, part, cfg.experts as i32, inter as i32, hidden as i32, split as i32)
+        Self::fits(cfg, part_room, t)?;
+        let share = share_for(self.sms, pairs, hidden);
+        if share > 1 {
+            return launch!(self.shared[w.bits as usize - 4], [pairs as u32, hidden.div_ceil(ROWS_OUT / share) as u32, 1], [256, 1, 1], s;
+                a, plan, via, w.data.ptr, w.scales.ptr, w.data_stride as i64, w.scale_stride as i64, part, cfg.experts as i32, inter as i32, hidden as i32, share as i32);
+        }
+        launch!(self.down[w.bits as usize - 4], [pairs as u32, hidden.div_ceil(ROWS_OUT) as u32, 1], [256, 1, 1], s;
+            a, plan, via, w.data.ptr, w.scales.ptr, w.data_stride as i64, w.scale_stride as i64, part, cfg.experts as i32, inter as i32, hidden as i32)
     }
 
     /// The tokens' weighted sums into y [t, hidden] (bf16) of the parts (`down`'s) of every pair whose id in `ids` (int64 [t, k]) is an expert, with the router's weights `wts` (fp32 [t, k]), and `extra` (fp32 [t, hidden];
@@ -382,8 +393,8 @@ impl RowsKern {
         if t == 0 {
             return Ok(());
         }
-        let split = self.split_for(cfg, part_room, t)?;
-        launch!(self.sum, [t as u32, hidden.div_ceil(64) as u32, 1], [256, 1, 1], s; part, wts, ids, y, cfg.experts as i32, k as i32, hidden as i32, split as i32, extra)
+        Self::fits(cfg, part_room, t)?;
+        launch!(self.sum, [t as u32, hidden.div_ceil(64) as u32, 1], [256, 1, 1], s; part, wts, ids, y, cfg.experts as i32, k as i32, hidden as i32, extra)
     }
 
     /// The routed sum of `t` tokens into y [t, hidden]: `down`, then `sum` of the router's choices `ids` (no host sums).
@@ -447,13 +458,29 @@ mod tests {
     /// What the Rust side names in the kernels' source is there: each kernel, and the sizes it shares with the kernels.
     #[test]
     fn kernels_and_constants_are_in_the_source() {
-        for name in ["moe_down_rows4", "moe_down_rows5", "moe_down_rows6", "moe_rows_sum"] {
+        for name in
+            ["moe_down_rows4", "moe_down_rows5", "moe_down_rows6", "moe_down_rows_shared4", "moe_down_rows_shared5", "moe_down_rows_shared6", "moe_rows_sum"]
+        {
             assert!(SRC.contains(&format!("extern \"C\" __global__ void __launch_bounds__(256) {name}(")), "no kernel {name} in kernels/moe_rows.cu");
         }
         let define = |n: &str| -> Option<usize> {
             SRC.lines().find_map(|l| l.strip_prefix(&format!("#define {n} "))).and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse().ok())
         };
         assert_eq!((define("MOE_ROWS_OUT"), define("MOE_ROWS_MAX_INTER"), define("MOE_ROWS_WARPS")), (Some(ROWS_OUT), Some(ROWS_MAX_INTER), Some(8)));
+    }
+
+    /// The blocks that share a pair, by the pairs' blocks of 1,024 outputs against the GPU's multiprocessors: 8, 4, 2 or 1, fewer the more pairs there are, and always a divisor of a block's outputs.
+    #[test]
+    fn few_pairs_are_shared_by_more_blocks() {
+        // (a token's 22 pairs of 1,024 outputs and its 6 of 2,688, on GPUs of 58, 80 and 142 multiprocessors)
+        assert_eq!([58, 80, 142].map(|sms| share_for(sms, 22, 1024)), [4, 4, 4]);
+        assert_eq!([58, 80, 142].map(|sms| share_for(sms, 6, 2688)), [4, 4, 8]);
+        assert_eq!([1, 2, 4, 6, 8, 16, 32, 64].map(|t| share_for(142, 22 * t, 1024)), [4, 4, 4, 4, 2, 2, 2, 1]);
+        assert_eq!((share_for(142, 2048 * 22, 1024), share_for(1, 1, 32), share_for(142, 1, 32)), (1, 4, 8));
+        for sms in 1..200 {
+            let by_pairs: Vec<usize> = (1..1200).map(|p| share_for(sms, p, 1024)).collect();
+            assert!(by_pairs.windows(2).all(|w| w[0] >= w[1]) && by_pairs.iter().all(|&n| ROWS_OUT.is_multiple_of(32 * n)), "{sms}");
+        }
     }
 
     /// The strides of an expert's rows in the three layouts at Nemotron 3 Super's shape (2,688 neurons of 1,024 outputs): 512, 640 and 768 bytes of codes a neuron and 64 of scales, the bytes the block layouts take; the
@@ -597,8 +624,8 @@ mod tests {
         }
     }
 
-    /// A row layout is the second matrix of relu squared experts of the layer's numbers, in sizes the kernels take; the room for the partial sums holds a decode step's pairs cut in eight and a prompt chunk's pairs
-    /// whole, about the dense product's floats.
+    /// A row layout is the second matrix of relu squared experts of the layer's numbers, in sizes the kernels take; the room for the pairs' sums is a row of the experts' outputs a pair, and a call it does not hold
+    /// is refused before anything is launched.
     #[test]
     fn a_row_layout_is_checked_against_the_layer() {
         let cfg = MoeCfg { experts: 512, router_hidden: 4096, hidden: 1024, inter: 2688, router: Router::sigmoid(22, 5.0), act: Act::Relu2 };
@@ -614,11 +641,8 @@ mod tests {
         says(rows_fit(512, 4128, 1024, &big), "at most 4096 neurons");
         let odd = MoeCfg { hidden: 1040, ..cfg };
         says(rows_fit(512, 2688, 1040, &odd), "runs of 32");
-        assert!(RowsKern::part_bytes(22, 1024) >= 22 * 8 * 1024 * 4, "a decode step's 22 pairs can all be cut in 8");
-        let chunk = RowsKern::part_bytes(2048 * 22, 1024);
-        assert!(
-            (2048 * 22 * 1024 * 4..2048 * 22 * 1024 * 4 * 102 / 100).contains(&chunk),
-            "a prompt chunk of 2,048 tokens takes about the dense product's partial sums: {chunk} bytes"
-        );
+        assert_eq!(RowsKern::part_bytes(2048 * 22, 1024), 2048 * 22 * 1024 * 4);
+        RowsKern::fits(&cfg, RowsKern::part_bytes(22, 1024), 1).unwrap();
+        says(RowsKern::fits(&cfg, RowsKern::part_bytes(22, 1024) - 1, 1), "22 pairs of 1024 outputs need 90112 bytes");
     }
 }
