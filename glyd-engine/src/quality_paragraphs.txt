@@ -1,0 +1,562 @@
+Notes for a program that starts `glyd serve` (or `glyd-engine serve`) on its own machine and sends i
+
+Stop: SIGTERM drains (Operations, below; a second one ends the process at once, exit 143); SIGINT ends the process at once (exit 130), and a request in flight is cut. The GPU's memory is the
+driver's
+
+All of them are given one key, `GLYD_WEIGHTS_KEY` in the environment: the route takes that key and not the server's API key, a server or a broker on an
+  address that other computers reach is refused without it, and it is sent to the broker and to the servers it names, and to no other host (a broker that
+  asks for no key may have been told of any server, so those it names are sent none). Over pla
+
+For programs on this computer that are the account's own (a gateway or a sidecar beside the server, a script): nothing else can reach it, and no port is taken.
+`--uds PATH` (`GLYD_UDS`; Linux and macOS: on Windows it is refused in words) serves the socket in place of a port; `--host`, `--port` and `--ollama-port` are not
+used (a line says so where one is given), and `--with` and TLS are refused, before the model loads.
+
+The step watchdog: a round of the scheduler (a step of the model, or an embedding run between steps)
+
+Steps. Each step of the scheduler is one model pass: the rows that decode (a token of a sequence each) and the prompt chunks that run with them. Its
+figures are what a fleet planner fits a model of a
+
+Capacity. `GET /v1/glyd/status` (with the key) has `capacity`, how many more sequences fit now, as the scheduler's last round left it (said once the
+server has set its scheduler to work, before any request):
+
+SIGTERM drains: with `--drain-delay SECS` (0 by default; Dynamo's front end waits 5 s), `/ready` first answers `503 draining` for SECS while every request is still served, so that a load balancer that polls it stops sending before any request is refused (a Kubernetes chart's preStop wait does the same before the kubelet's SIGTERM). Then the server stops taking requests (every new one for an API is `503` with `Retry-After: 1`; `/health`, the model list and `/metrics` still answer), lets the requests in flight end, and exits 0 when the last has ended, or 1 when `--drain-timeout SECS` (default 30) passes with some still running (they end with the process). From the delay on, every answer says `Connection: close`, and when the drain begins the kept connections that wait for their next request
+
+Traces: with `OTEL_EXPORTER_OTLP_ENDPOINT` (a base URL; `/v1/traces` is added) or `OTEL_EXPORTER_OTL
+
+Every answer says its request's id in `X-Request-Id`: the client's own where its request sent one of 1 to 128 ASCII letters, digits and `-_.:` (another is not echoed: a line break or a quote could for
+
+The connections are tasks of an async front end (tokio; `glyd-engine/src/server/frontend.rs`), not threads: up to 50,000 are open at once (`MAX_OPEN`), or fewer where the process's open-file limit is lower, and a connection that waits for its request, for its reply or for a slow client to read costs a task. What the client sends is read within bounds (the head within 30 s of the first byte, in 64
+
+Through `glyd service`, each caller has its own share at the model's server, not one for all: the service sends each request on from this computer's own address with a line `X-Glyd-Caller: ADDRESS KEY TIME MAC`, the caller's address as the service saw it (an IPv6 one by its prefix, as above), the key it matched (a digest, `-` for none), and the MAC of this account's service secret over them, the model's port and the request's id. The model's server reads that line only from this computer's own address and only with a good MAC from the last minute whose key is the request's own; then the request's connection, its body's bytes, its media decoding, a platform request's bytes and a background response's places count in that caller's share, and the access line says that caller's address. Any ot
+
+Behind a proxy or load balancer that is every client's one address (a reverse proxy on the same comp
+
+What a request holds in memory, and the whole-server bound. A request's body is counted as it arrives, in its address's share (`--max-body-bytes-per-address`,
+256 MiB) and in the server's whole (1 GiB
+
+Memory freed after requests is given back to the system once the server is idle: on Linux with glibc the allocator keeps what a thread frees for that thread,
+and Glyd tells it at start not to give the top of its heaps back (for the load's speed), so after large requests the process would look as large as at their
+peak until requests used that memory again (11.4 GiB after the requests above, on mai
+
+Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Responses, Ollama's) sends its sequences to the scheduler through `server::Remote`; `glyd-engine/src/engine_api.rs` names that as one request-level interface (`submit` a request, read its `Stream`, `cancel` it, `stats`), which no handler calls yet. The load test (`a_thousand_streaming_connections_all_end_without_an_error`) holds 1,000 streaming connections at once on a scheduler over a CPU fake model: all are answered 200 with their events and their `[DONE]`.
+
+A route another server has and Glyd will not is 501, behind the key as the API is, with one sentence
+
+Every error is OpenAI's: `{"error": {"message", "type", "param", "code"}}` with the status a client keys on. `type` is `invalid_request_error` (400, 404, 405, 413),
+`authentication_error` (401), `rate
+
+The cache is one for every caller of a server: a request finds what any request before it left (a conversation's earlier turns, a prompt it has run before), and by what it
+finds, or by how soon its first token comes, a caller can tell whether a prompt that begins as its own was run before. Callers who are not to learn that of each other each send a
+`cache_salt` (vLLM's field: any string that is no
+
+What a finished request leaves is kept until the server needs its place, the oldest going first. `cache_pin_seconds` (a number up to 3600) asks that what this request leaves
+goes after the others' for that long; it is a preference among what is kept and never makes another request wait. The Anthropic endpoint sets it from `cache_control` (300, or
+3600 with `ttl: "1h"`). A request that begins as an earlier one did has that start without running it, where the model allows: on the models whose keys and values are paged (Gemma 4 and Muse Spark)
+the server finds the blocks of 16 tokens a prompt begins with by what they hold, whether the request that ran them is still running, is kept, has grown far past them or has ended,
+for as long as their memory has not been needed for something else; the Q
+
+The default address is `http://127.0.0.1:8000` (`--port N` for another; if 8000 is busy and no port
+
+A container on Linux reaches a server on this computer's own address only from the host's network: `docker run --network=host -e PORT=3000 -e OLLAMA_BASE_URL=http://127.0.0.1:8000 -e OPENAI_API_BASE_U
+
+The GPU job runs the clients against a random model made there (`glyd-engine logitsmodel qwen35 DIR --servable`: Qwen3.8's layout, a character-level tokenizer and Qwen3.8's chat template; `tests/clients/tiny_check.py`): the weights write random characters, so it checks what a client can rely on whatever they write (the shape of every reply, stream and count, and, where a grammar holds the reply, a
+
+It sends images too, to small random models that read them (`logitsmodel lfm3-vl DIR --servable`, `granite-vision`, `docling-vl`, `cosmos-vl`, `inkling2-vl`, `step5-vl`, `dots-vl`, `kimi-vl`, `minimax-vl`, `unlimited-vl`, `unlimited2-vl`, `minicpm-v`, `north`, `muse` and the others `scripts/ci_serve_images.sh` lists: each family's own chat template and a small vision tower of its kind; `scripts/ci_serve_images.sh`, `tests/clients/image_check.py`): an image's place in the prompt is as many tokens as its size and the model's settings make it, worked out by the check apart from the engine; the same request twice is the same reply; two images, an image in a later turn and a stream are answered; an Anthropic `image` block and Ollama's `images` reach the same prompt as the `image_url` part; with
+
+The clients are checked in `tests/clients/`: `run.sh URL [KEY]` runs the OpenAI, Anthropic, Ollama,
+
+The routes these platforms call, beside the API. SageMaker's and KServe's health routes are on always (as before); Vertex's routes and KServe's model
+routes are on only where `--platform-routes LIST`
+
+The request is read as the chat request it is the same as and run as any chat request is, so its refusals, its grammar and its tools are the chat path's. Read: `input` (a string, or a list
+of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts; an audio part is refused, as vLLM's Responses route reads none), `
+
+The server keeps its finished responses where the operator turns its store on: `--responses-store N` (off where it is not given, as vLLM's and
+SGLang's are: `VLLM_ENABLE_RESPONSES_API_STORE`, `--enable-response-store`; keeping users' conversations is the operator's choice). With it off, every
+response says `store: false`, its id finds nothing, `previous_response_id` is 404 and `background` 400, each saying `--responses-store 0`. With it on, as
+OpenAI's does where `store` is true, its default:
+
+Anthropic's Messages API for the Anthropic SDKs and Claude Code (`ANTHROPIC_BASE_URL=http://127.0.0.
+
+For the programs that talk to Ollama (Open WebUI, Continue, LangChain, the `ollama` libraries). `POST /api/chat` and `/api/generate` stream JSON lines (`application/x-ndjson`; `stream` is on unless it
+
+The answer: `{"request_id", "model", "created", "output_mode", "choices": [{"index", "finish_reason", "stop_reason", "token_ids"}], "usage"}`,
+with each choice's `text` beside its ids where the request says `"output_mode": "text"`. `sampling_params` takes the fields a completion takes under
+the same names (`temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stop_token_ids`, `max_tokens`, `m
+
+With `"stream": true` the answer is a stream of events in the same shape, each with the ids of its own tokens (`{"request_id", "output_mode",
+"choices": [{"index", "token_ids", "finish_reason", "stop_reason"}]}`; the first also `prompt_token_ids`; `stream_options` as a completion takes
+it), then `data: [DONE]`.
+
+The other half of that split is here too: `POST /v1/chat/completions/render`, `/v1/completions/rende
+
+A few things a request asks of its reply are not in token ids or sampling. A render names them in `not_carried`, and `/inference/v1/generate` refuses a
+request that has any, so that nothing asked is l
+
+A request here is the HTTP API's request of the same fields: it takes its place in the same queue under the same bounds, finds the same cache, is counted in the
+same metrics and logged beside the others, and a value the HTTP API refuses is refused here in the same words, with gRPC's code for the status (400 is
+`INVALID_ARGUMENT`, 401 `UNAUTHENTICATED`, 404 `NOT_FOUND`, 429 `RESOURCE_EXHAUSTED`, 50
+
+An embedding model writes no text: a chat, a completion, a Messages or Responses request and Ollama's chat and generate are 400 in words, in each API's
+form. A model that writes text refuses the embedding routes the same way: its hidden states are not pooled for it. The start says the pooling, the
+direction and the most tokens an input may have.
+
+A reranker is a release whose files say a score head: sentence-transformers' CrossEncoder (`config_s
+
+A model that writes text answers `/v1/score` (and `/score`) as SGLang's does where the request names `label_token_ids`: for each of `items`, the
+probabilities of those tokens as the next token after `
+
+Started with `--rerank-answer sglang`, the server answers a `documents` request as SGLang's `/v1/rerank` does: a bare list of `{"score",
+"document", "index", "meta_info"}`, the document's text as a string where `return_documents` is not false, the highest first.
+
+An embedding model's vectors are also at vLLM's `POST /pooling` (the embeddings route's request with `task` `embed` or none; answered
+`{"id": "pool-...", "object": "list", "data": [{"index", "object": "pooling", "data": [...]}], "usage"}`; its tasks of a vector or a class a
+token, plugins and the chat form are refused in words) and at SGLang's `POST /encode` (`text`, a string or a list of strings, or `input_ids`;
+answered `{"embedding": [...], "meta_info": {"id", "prompt_tokens"}}` for one input and a list of those for several).
+
+An embedding model answers the reranking and `/score` routes too, with the cosine of the two texts'
+
+The server reads each family's tool calls and reasoning from the markup its chat template shows the model, and gives them as OpenAI's `tool_calls` and `reasoning_content` and Anthropic's `tool_use` an
+
+A mark that is a special token of the model's tokenizer (a family whose tokenizer has `<tool_call>`, `<arg_key>` or `</think>` as one) is read by its id, as vLLM's
+token-id terminals are: the mark is the token the model writes, not the same characters written as text (a reply that writes `<tool_call>` in its answer is that
+answer, no call), and it is read whether or not the reply's text leaves out
+
+Qwen3.8-27B and Qwen3.8-Flash-Next ship the same chat template. A family's test (`glyd-engine/src/families.rs`) renders a conversation with a call and a reasoning through its real chat template and reads both back, whole and in pieces of every size, and again token by token through the server's reader, reasoning split and tool parser with the deltas a client sees; the GPU job serves Gemma 4 at kestrel and runs the client checks against it. Where a call is forced by the prompt alone (the strict level `off`, or a
+tokenizer that makes no grammar), the model's own arguments are not held to the tool's schema by a grammar.
+
+A grammar made from the family's row holds a call's arguments to the tool's JSON schema: the functio
+
+Gemma 4 writes a call as a function with its arguments in a syntax that is not JSON: `<|tool_call>call:NAME{key:<|"|>text<|"|>,count:3,more:{...},list:[...]}<tool_call|>`,
+a text between its quote mar
+
+A keyword the syntax cannot hold is refused, never left out: a request whose call would be held to such a schema is answered 400 with the tool, the keyword and
+where it is, since a call held to less than its schema would pass for one held to it. These are `pattern`, `minLength` above 0 and `maxLength` (a text is written as
+it is between the quote marks), `uniqueItems`, `contains`, `patternProperti
+
+A request's own `strict` (OpenAI's field on a tool's `function`) is honoured within the level: at `forced` it asks for its calls to be held, at `function` it holds its
+tool's arguments too, at `all` it frees them, and at `off` nothing is held. With the level `off` the server holds no call, so a forced call's arguments are the model's own.
+At `function` an argument the schema has not, or a value of another type, goes through, and the reader reads it as it reads any (a value of a key the schema has not is
+text); a function the request has not cannot be written. `/v1/glyd/info` says the level in `tool_calls.strict`.
+
+Each field of the answer to its second level (an object's own fields; and the fields of `memory.pres
+
+How the model is served, so that a client does not have to guess it (`info_version` 2, the operator's defaults 3, the samplers' order 4, the tool calls' row 5, the marks found by their ids 8; `the_ser
+
+A step's token is drawn in two parts. First the row of logits is changed: `logit_bias`, `allowed_token_ids`, a grammar's mask, the end tokens held back by
+`min_tokens`, then the penalties (`repetition_penalty` over the prompt and the reply, `presence_penalty` and `frequency_penalty` over the reply) and DRY. Then the
+samplers of the draw's list run in an order, and the token is drawn from what they
+
+A template that takes some efforts and refuses others (Qwen4's takes `xhigh`, `high` and `low`, and its check raises on any other) has a table of its own, which
+needs no flag: the server renders a user's message with thinking on and each effort once, as llama.cpp's server finds a template's levels, and gives each effort
+the template refuses what is nearest. `none` and `minimal` are thinking off with no effort given (llama.cpp turns thinking off for `none` and leaves out an
+effort the template does not take; Glyd's Responses already read `minimal` as `none`); any other is the nearest effort the template takes in the order none,
+minimal, low, medium, high, xhigh, max, the higher of two as near, so a client asking for `medium` is given no less thinking than it asked for. For Qwen4:
+
+A request can bound its reply's thinking: `"thinking_token_budget": N` (vLLM's field; llama.cpp's `r
+
+A reply held to a grammar of its own (`response_format`, `structured_outputs`, the `guided_*` fields) on a model that thinks first is let think: no mask is put on
+its rows while it thinks, and the gra
+
+What a shift keeps and drops can be said as llama.cpp's request says it: `n_keep` (Ollama's `options.num_keep`; llama.cpp's name at the top of the request
+goes over it) keeps the prompt's first N tokens in place of the system prompt, the BOS token beside them where the prompt begins with the template's, -1 the
+whole prompt, at most the context less 4; `n_discard` drops N tokens a shift in place of
+
+The tests: `a_chat_longer_than_the_context_loses_its_oldest_turns_where_it_asks`, `a_reply_shifted_past_the_context_goes_on`, `a_chat_is_cut_by_whole_turns`, `a_shift_keeps_and_drops_what_the_request_says`
+(`glyd-engine/src/server/overflow.rs`).
+
+A model whose family has an audio tower the engine runs (Muse Spark's: its raw waveform at 24,000 sa
+
+The body is the request's (`messages`: a chat's; else `prompt`: a plain completion's), read by the same code as the
+request: the tokenizer, the chat template with its arguments and tools, the special
+
+That answer, the count alone, is what a body gets that asks for no more: a client that reads those two keys and no others
+reads it as before. With `"return_tokens": true` the answer has the ids and, for a chat, the text:
+
+A streamed request with `"return_progress": true` (llama.cpp's field) is told how far its prompt has been read, before its first words: after each chunk of the
+prompt the scheduler runs, and at once where the cache holds some of it. A chat or completions stream has a chunk of no choices for it:
+
+Every chat, completion and Responses reply has `system_fingerprint`, and so has each chunk of a stre
+
+Nothing of one run is in it: no time, no port, not the name or tag the model was started under, not the GPU's ordinal. So a
+server started again with the same build, model, GPU and settings says the s
+
+What it promises: two replies with the same fingerprint came from the same build, model and settings. By default it does not promise
+that the same request and `seed` give the same bytes (a server started with `--exact-replies` does: Exact replies, below): a reply may depend in its last bits on what ran beside it (Requests,
+above: `GLYD_ENGINE_BATCH_PREFILL=0`, and the models whose expert cache com
+
+How an adapter runs: the model's products are what they are without it, at any level (the lossless packs or a lossy level's), and after each product an
+adapter adapts, the adapter's low-rank update is added to the product's output: `y + s B (A x)`, `s` its `lora_alpha / r` (`lora_alpha / sqrt(r)`
+with `use_rslora`, and a module's own rank and alpha where `rank_pattern` or `alpha_pattern` names it), fp32 inside and rounded once into the bf16
+output. The update is never folded into the weights, so the model's own replies are as they were, and requests of different adapters (and of none) run
+in the same batch, each row of a pass with its own request's adapter. The prefix cache is the adapter's own: what one adapter's requests leave is
+found by that adapter's requests alone (its scope is the r
+
+What is refused as the server starts, in words: a PEFT method that is not plain LoRA (`use_dora`, `l
+
+Loaded and unloaded while the server runs: `glyd serve MODEL --lora-dir DIR` names the one directory adapters are loaded from, each by its name
+(`DIR/NAME`, a PEFT adapter's directory); those in it as
+
+How many are on the GPU: every adapter given, unless `--max-loras N` says fewer (vLLM's flag). The GPU then has N slots for adapters, and the rows
+of one pass run with at most N of them. An adapter is copied into a slot when a request that runs with it begins: an empty slot, else the slot of the
+adapter used longest ago that no running request uses. A request whose adapter is in no slot while ever
+
+What is not done yet: an adapter loaded while the server runs on modules or at a rank the adapters it started with do not have, GGUF adapters, the
+adapters' memory in the plan (`glyd fit` does not count it), metrics of the adapters in use, and a check of exact replies with adapters. The update
+is computed by kernels of its own after the product, a pass's rows of all its adapters at once; they are not tuned for speed.
+
+Who reads what: `serve` and `service` take the flag, the variable `GLYD_EXACT_REPLIES` (1, true, yes
+
+What is the same: a request with the same prompt tokens, the same sampling fields and the same `seed`, on the same build, model, level
+and GPU model (two replies with the same `system_fingerprint`, wh
+
+Why a mode is needed. By default a row's products are computed by the kernel that is fastest for the pass's row count, two kernels differ
+in their sums' last bits, and where two tokens are near level a last bit picks the other: the reply then parts from the reply alone. The
+mode holds every row to what it is, one of two ways. The server says which at its start (`Exact replies:` or `Exact replies,
+
+Both ways, a request sent back to wait and run again from its tokens reads its prompt as a prompt and each token it wrote a step, as it
+first ran (by default the tokens it wrote are read in one prompt pass, whose kernels can round otherwise); one swapped to the computer's
+memory and copied back goes on from its cache as it was.
+
+At its start the server runs a few passes that compare a row's logits on the GPU it is on, and refus
+
+What it costs. One a pass: prompts go one a pass. Requests that arrive together wait for each other's prompts, a next turn reads its whole
+conversation again, and a model with experts decodes one user
+
+Decoding costs nothing: a row that decodes takes the kernel it took. Prompts cost: a long prompt's first token comes 12% later (measured
+2026-12-22, its products now cut alike in every row block and run many tiles a launch; the other rows are from 2026-12-06, before that, when
+it came 28% later), and a first token under load came 39% (median) to 48% (95th percentile) later, for 2% of the tokens a
+
+A model that reads images or clips (its vision or audio tower) is served for its text alone with the mode: the towers are left off (the server says
+`images: off with --exact-replies` at its start), its text takes the way its layers take, and a request with an image or a clip is refused 400 on every API,
+in the words a model that reads text alone gives with the reason after them (`... this model reads text only (exact replies, --exact-replies: images and
+clips are not held to the bit, so this server reads text alone)`): a prompt's image and audio rows have not been held to the bit beside other requests'.
+
+Without the mode, a request sent back to wait and run again from its tokens reads the tokens it wrot
+
+A reply's `id` is `chatcmpl-` (a chat) or `cmpl-` (a plain completion) and the request's `request_id`, or 32 hex digits, 128 random bits, where it gave
+none. The other APIs' requests are found the sam
+
+A request is found by its id under the key it was made with alone: the SHA-256 of its bearer token (`Authorization: Bearer`, or `x-api-key`), the scope
+stored responses have. Its status, its cancel and SGLang's `/abort_request` by its id answer that key; to any other key, and to a request that sends
+none, the id is not there: 404, the answer of an id no request has (`/abort_request`: `{"aborted":0
+
+A router that sends a request to the server already holding its start reads what the cache holds by name: each step's blocks
+stored (their names, the name of the block before them, their tokens) and removed. Off unless the server's operator sets
+`GLYD_ENGINE_KV_EVENTS=1`: an event carries a prompt's tokens, and whoever reads the events reads every caller's prompts (with
+no key on the server, whoever reaches its port). The blocks are the description executor's (the families it serves); 16 tokens
+a block.
+
+The same events over ZeroMQ, as vLLM publishes its own (`--kv-events-zmq tcp://*:5557`, with the eve
+
+A subscriber that came late or missed batches asks for them again at vLLM's replay socket (`--kv-events-replay tcp://*:5558`, beside `--kv-events-zmq`): a
+ROUTER socket that takes the number of a batc
+
+A conversation that goes idle leaves its KV blocks in the GPU's cache until another request needs the room. With the host tier, a block that leaves the GPU so
+is kept in the computer's memory by its name (the same name as in the events above), in the form the GPU held it (bf16 pages as their bytes, lossless 12-bit
+pages as they are), and a request that begins with it has it copied back where the c
+
+llama.cpp saves a slot's cache to a file and restores it (`--slot-save-path`, `POST /slots/ID?action=save|restore`), and mlx-lm saves a prompt cache to a
+file that later runs load. Here a conversation's blocks are saved by its tokens, in the form the host tier of KV pages holds them (above), and restored into
+that tier, so that a request that begins with them after a restart has them copied back instead of run again.
+
+The engine's thread runs the sequences of up to `--users` requests at once, a round at a time: waiti
+
+Prompts are read in the order they were let in, and a long one does not hold up the short ones behind it: while the oldest prompt has more to run than a pass
+that prompts share holds (512 tokens), tho
+
+These settings change the rounds, each off where it is not set (each a flag, its `GLYD_` variable and its config key; `glyd service` passes them to each
+model). A reply is the same with or without them; what they change is when its tokens come.
+
+The order the waiting sequences are let in, and which running one gives its room back where the cache runs out, is `--scheduling-policy` (vLLM's flag, its
+`GLYD_` variable and config key; `glyd service` passes it to each model; `/v1/glyd/info` says it as `limits.scheduling_policy`):
+
+Within a priority (all requests are one under `fcfs`) three further settings say who is let in next,
+
+Another program (a game, a second engine) may take GPU memory while the model is served. What serving uses is made at load (the weights, the KV pages
+and states, the workspaces, the rooms the draws ta
+
+Where the other program leaves the GPU with less than 512 MiB free (it wants more), and where a step finds no memory, the server gives the KV cache's
+memory back: every request that runs is sent back to wait as above, the cache's pools are made again at half their share of the plan's memory (at most
+once every 5 seconds, down to a sixteenth of it, and never less than one request's whole context),
+
+A mixture of experts whose experts are in the expert cache (every expert in the computer's memory, places for some of each layer's on the GPU) gives its
+places back first, before the KV cache: half the number it was loaded with, then a quarter, and so on (at most once every 5 seconds, rounded up, never
+fewer than the experts a token takes, as the planner gives a smaller GPU), between two steps and with no request sent back. The experts the places no
+longer hold are copied in from the computer's memory as the router asks for them, as on a GPU with less memory, and the products over the places are the
+same kernels, so every reply is the one it was to be: slower while the places are fewer, the same tokens. Only once the places are at their least is the
+KV cache made smaller, as above (and whe
+
+At level 2 the model's compressed files are held in the computer's memory where it has room for them
+
+It wakes at `POST /v1/glyd/wake`, or by itself at the next request that needs the model. The requests that ask how the server stands (`/health`, `/ready`, `/metrics`,
+`/v1/models`, `/props`, `/v1/glyd
+
+The other servers' names do the same: vLLM's `/sleep?level=1` and `/sleep?level=2` are both level 2 here (both free the weights; vLLM's
+level 2 forgets them, and here they are the model's files), its `/release_kv_cache_memory` is level 1, `/wake_up` is the wake; level 0 and `mode=keep` are refused (400).
+SGLang's `/release_memory_occupation` is level 2, or level 1 with `"tags": ["kv_cache"]`, and
+
+These requests change what the computer holds, so they are the account's own, as an adapter's load is: from this computer's address, with the account's secret in
+`X-Glyd-Auth` ([how it is made](service.md); the path signed is the one sent, its query with it). A client of another server's adds that header. A server with `--lora-dir` or `--with` keeps its weights on the GPU and sleeps at level 1 only (level 2 is refused, 409); an engine
+whose cache is not made another size (`cache_planned_bytes` 0 in `/v1/glyd/info`) does not sleep at level 1 (409).
+
+On the Apple GPU each step decodes a token of up to eight sequences in one pass: the products, the n
+
+A finished conversation stays in its slot (`--users` slots), in the memory the GPU and the computer share, so nothing is copied to keep it: its
+next turn goes on from the tokens it already ran, and a
+
+On a Mac the Metal backend's prompt is cut into chunks sized when the model loads, from its parameters, its attention layers and the context, so
+that one pass is expected to take at most about 10 seconds; each pass is waited for ten times its expected time, and at least 60 seconds. A model
+and context whose one-token pass would take more than a minute are refused at load (`glyd fit` and `glyd run`
+
+A body of 16 MiB (`--max-body-bytes N`, TGI's `--payload-limit`, sets another: vLLM's is 32 MiB, TGI's 2 MB); a header block of 64 KiB and 256 headers (431 past them, read no further); 50,000 open connections and 8,192 requests in flight (503
+past them); the request's head is read within 30 s and its body within 120 s. No time limit on a reply unless the operator sets one (below): cancel it, or close the connection.
+
+The service is a supervisor: each model is a `glyd serve` of its own on a loopback port, so a model
+
+The service reads [the config file](config.md) at its start (`glyd/config.toml` in `$XDG_CONFIG_HOME`, else `~/.config`; on Windows `%APPDATA%`; `--config FILE` or
+`GLYD_CONFIG` names another): `[glob
+
+Each model's `glyd serve` is started with its section over `[global]`; a flag of the service, or its environment variable (`GLYD_` and the flag's name:
+`GLYD_KEEP_ALIVE=10m`, `GLYD_CONTEXT=8192`), goes over the file for every model. A key the file does not have stops the start, named; so does a model's section that its server would refuse (a chat template file that does not parse, with its line; a
+
+A request sets how long its model stays loaded when it is idle, from that request on: Ollama's `keep_alive`, in the body of any request that names a model
+(`/api/chat`, `/api/generate` and the `/v1` ones alike). A time as a string (`"10m"`, `"1h30m"`, `"90s"`), a number of seconds, `0` (unloaded as the request
+ends), or a negative number or `"-1"` (no end). A request with none gives the model its own again: its section's `keep_alive` in the config file, else the
+service's `--keep-alive`. So two models told different times unload at their own times. What is not a time is refused (400).
+
+A chat with no messages, or a generate with no prompt, loads its model through the service and runs
+
+A pinned model is kept once it is loaded: it is never unloaded when idle, nor to make room for another (the least recently used model that is not pinned goes
+instead), nor by a request's `keep_alive:
+
+A model whose section says `load_on_startup = true` (llama.cpp's preset key) is loaded when the service starts, one after another in the file's order,
+before any request names it (`loading` and `ready` events as for any load; a load that fails is said on the service's standard error). It is then a model
+like the others: unloaded when idle by its keep-alive unless it is pinned too.
+
+With `--sleep-memory GIB` (off by default) a model that is unloaded because it was idle sleeps: its server ends and the GPU is free, as before, and
+its weight files stay in the computer's memory, within that budget. The next request for it starts its server again, which reads those files from
+memory and not from the disk. Where the budget is full, the model that has slept longest gives way; a model larger than the budget does not sleep.
+
+Each replica has its own GPUs: where the section's `devices` lists as many GPUs as replicas, or a mu
+
+A streamed chat (`/v1/chat/completions` with `"stream": true`) of a model with replicas goes on where its replica ends before the reply does (its
+program died, or was ended at its drain time): another
+
+A loaded model shares the GPU with whatever else runs (a game, another engine). Where another program takes GPU memory and leaves less than 512 MiB free,
+the model's server gives memory back without dropping a request: a mixture of experts whose experts are in the expert cache first keeps fewer of them on
+the GPU (the others copied in from the computer's memory as they are asked for, as on a small
+
+and `glyd ps --json` has each model's figures as `gpu_pressure` (the KV cache's `cache_bytes` and `cache_planned_bytes`, the expert cache's
+`expert_cache_bytes` and `expert_cache_planned_bytes`: now and as loaded). The models of the service see each other's memory as another program's too; the
+service's margin (`--models-memory-margin`, 768 MiB) normally keeps them from it. [The server's page](serve-api.md) (GPU memory another program takes) says
+which experts' places are made fewer and which are kept.
+
+The service asks its models' servers for these figures side by side, 1.5 s for all of them: one that
+
+A program on this computer (a tray app, a GUI) or, where the operator allows it, on another one, manages the models through the service: it pulls one with its
+progress, deletes one, loads and unloads
+
+A pull streams JSON lines as Ollama's clients read them. The first says what `glyd fit` says of the model on this computer before anything is fetched:
+`{"status": "glyd fit: ORG/NAME loads on this machine at LEVEL, N tokens of context"}`, or `does not load on this machine:` and why (no GPU, too little memory),
+with `glyd.fit` holding `fits`, `level` and `context` (`fits` is null where it could not
+
+The events: `loading`, `ready` (with `load_secs` and `gpu_bytes`), `load_failed` (with `error`), `unloaded` (with `reason`: `idle`, `keep_alive`, `stop`, `deleted`,
+`ended` where its program stopped by itself, `shutdown`), `evicted` (unloaded to make room `for` another), `pulling` (`completed` and `total` bytes; the first
+with the model's `license`), `pulled` (with its `license`), `pull_failed` (with `error`), `pull_cancelled` (its client left) and `deleted` (with `freed_bytes`). Each has `event`, `name` (as `glyd ps` shows it), `model` (the repo and level its server runs) and
+`time`. A comment line comes every 15 s while nothing happens; at most 32 watchers follow at once.
+
+A tray app of your account reads the secret file and signs its requests. A request for a model still
+
+An unmodified Ollama client cannot send `X-Glyd-Auth`. Ollama itself takes every request from this computer unsigned, and so does the service when the operator
+starts it with `--allow-unsigned-local`
+
+Without the flag an unsigned pull or delete is refused (403), and the answer says which flag allows it. `ollama rm` asks `/api/show` first, which loads the model
+where it is not loaded, then unloads it (`keep_alive` "0s") before the delete.
+
+A variant is a name over a model that carries what a request to it gets where the request says nothing itself: a system prompt, messages put before the
+conversation, sampling defaults, and for its server a Jinja chat template, a context and a number of users. It holds no weights. Make one from an Ollama Modelfile:
+
+The service serves a variant over its base: a request for it goes to the base's server with the vari
+
+SIGTERM drains: `/ready` answers 503 for `--drain-delay SECS` (0 by default) while requests are still served, then no new request for a model is taken (503), the ones in flight finish, up to `--drain-
+
+What starts the service again when it ends by itself (an error, or ended by another program) is the system's manager: systemd three seconds after a failure, launchd at once
+whenever it ends. On Windows nothing does before the next logon, or `glyd service start`. `glyd service stop` ends it on each of the three until it is started again
+or the next login. After a restart a model is loaded again by
+
+One harness for the speed of a server, one JSON format for the result, and a gate that holds a change to the last result on the same GPU. The code is `glyd-engine/src/bench.rs`; the command is
+`glyd-engine bench` (and `glyd bench` where the `glyd` program passes it on). The earlier `glyd-engine bench DIR` (one sequence, each decode step timed on the host) is `glyd-engine microbench DIR`.
+
+For each load (a prompt kind and a number of simultaneous requests) it runs a warm-up round and `--r
+
+Per load and run: time to first token, decode tokens/s a user (tokens after the first over the time from first to last), the inter-token latency (its mean and the 99th percentile of every gap), decode
+
+The peak GPU memory is sampled every 100 ms from `nvidia-smi` while everything runs. Before the server starts the harness looks at the GPU five times 0.3 s apart: if its median utilization is past 10% or
+more than 2,500 MiB are in use, the result says `contention.busy_before: true` and the gate will not decide on it.
+
+A result says which engine served it and what a comparison groups it by: `--engine NAME` (`glyd` for the server the bench starts), `--source REPO` (the
+Hub repo whose weights the server runs; the bench's own model without its tag by default), `--bits B` (bits a weight; a Glyd level's by default) and
+`--params B` (parameters, in billions), kept under `server.engine` and `model.source`, `model.bits`, `model.params_b`.
+
+reads every result under DIR and writes the comparison page as Markdown: per GPU and its tier (8, 12
+
+A development build (the default features) set `GLYD_PROF=1` times the description executor's passes by operation on the GPU itself, with no external profiler
+(`glyd-engine/src/dynamic/prof.rs`): a CU
+
+For each kind of pass (decode rows alone, a prompt's chunk alone, or both in one pass; prompts grouped by the power of two above their tokens) it gives the passes, how many
+were a graph's replay, the GPU time a pass and each operation's share (`norms`, `attention: qkv product`, `attention: preparation (norms, rotary, cache write)`,
+`attention (global)`, `attention: o product`, `MLP: gate and up pr
+
+Beside each time it prints the kernels launched: of the pass, of each operation, and of one layer of each kind the model has (`a layer of short convolution and an MLP (13 a pass)`),
+with that layer's operations and their times. A launch costs a few microseconds whatever it computes, so a layer of small operations is paid by the launch. A decode step that
+replays its graph launches the kernels captured in it as the graph's nodes: they are counted at the capture and again at each replay, and the pass's line says how many of its
+launches were such nodes. What a step launches before its graph (the embedding's rows) is counted and not timed; what is launched between one pass and the next (the sampler's
+candidates, the cache's copies out) is given apart. Every kernel of the engine's is counted,
+
+The profile waits for each prompt pass to end before it reads the pass's events, so what the host ot
+
+measures every load twice: on a server that drafts (a draft model where the model has one, else prompt lookup), then on one started with `--no-draft`.
+The result is the first measurement's, with `with
+
+Each of four metrics (decode tokens/s a user, in all, prefill tokens/s, time to first token) of each load of CAND against BASE's medians. A change is a **regression where it is worse by more than the noise band**,
+and the band is measured, not a percentage chosen:
+
+Exit 0: within the band. Exit 1: a regression (or failed requests). Exit 2: not decided, the candidate was measured on a busy GPU. Results of different GPUs or models are refused: a gate compares a GPU with itself.
+`--synthetic F` scales CAND's speeds by F (its times by 1/F) first: the gate's own test (`--synthetic 0.8` must exit 1; CI does it).
+
+From the runs of the workflow itself: the project's GPU machine runs GitHub Actions jobs only (a mod
+
+A change of the bench's model (or a new GPU) starts the history again: `bench --compare` reads only the results of the same GPU and model, so while main's last result on a GPU is another model's a
+run
+
+Kestrel, linnet, wren and hummingbird change the weights; penguin does not. Before a pack of a lossy level is published, one suite measures how far
+its outputs are from the lossless level of the same model, and the level's bar decides: publish or refuse. The code is `glyd-engine/src/quality.rs`;
+the bars are in `glyd-engine/src/levels.rs` (`Bar`).
+
+The tasks are made from a seed, not read from a dataset: no download, no license, and the same problems every run. They check that a level did not
+break what the model could do; they are not a measurement of the model's ability. The server the suite starts gets a context that holds the longest
+item (`--ctx` says otherwise).
+
+The bars come from what the levels' layouts measured on released models with `research/lossy-2026/kl
+
+A hummingbird pack goes the same way. Its experts are coded from a corpus pass's counts, not by a layout of every matrix, so `ship`'s pack step
+takes the counts: `glyd-engine calibrate-experts MODEL u
+
+The bars above are for released models, measured with the suite. The GPU job holds every level's arithmetic on a small random model of each family
+with `glyd-engine levelcheck` (`glyd-engine/src/logits.rs`): the model at penguin and at each lossy level its family runs, the same tokens, and the
+KL of the level's logits from penguin's against a threshold of that family and level, twice the family's
+
+Every family that runs at hummingbird is held there. A family whose directory a random model could not make or load would be printed as open
+with what stops it, and fail the check the day it runs without a threshold (GLM-5.3-Flash's until its experts loaded by the layer kind's block).
+
+The suite measures any server, so another format of the same model is measured the same way and its
+
+The pairs: penguin (about 10.8 bits, lossless) against FP8 (8, vLLM `--quantization fp8` or a released FP8 checkpoint) and Q8_0 (8.5); kestrel
+(6.53) against Q6_K (6.56); linnet (5.53) against Q5_K_M
+
+This is the output for a computer where everything is fine. It is made from the fixed facts the engine's own tests use
+(Linux, an RTX 4080 SUPER with 16 GiB, 64 GiB of memory), not captured on a real machine, so the paths and the sizes are examples:
+
+The operating system, the kernel's release (on Windows its version and build, as `10.0.26100`) and the processor's architecture.
+What the system does not say is `unknown`. Never a problem by itself: it is here because a bug report needs it. An architecture the engine is not built for is said on the `machine` line.
+
+The processor's name and the number of threads this process may run on. An Arm computer's Linux give
+
+Where there is no GPU at all (no NVIDIA driver is loaded, or it shows no GPU: a machine without one) the line says
+`none found:` and that models run on the CPU backend here: a note, not counted, since
+
+A line with no label, printed under `GPU` only when the GPU's compute capability is below 7.5 (older than Turing). A problem
+(counted). There is no fix on that card: RTX 20 series and later, T4, A10, A100, L4, L40S and H100 run.
+
+The CUDA version the driver runs and the one the engine's kernels need. A problem (counted) when the line starts with
+`too old:`. Fix: update the NVIDIA driver to the version the line names (on Ubuntu `sudo ubuntu-drivers install`, then reboot).
+
+The package of GPU kernels this GPU runs, what it is worth here, and the ones that would come after
+
+Printed only on Windows, where the GPU runs under the Windows display driver model. It says what that changes: Windows can
+move GPU memory to the computer's memory without an error, which makes a mode
+
+A line with no label, printed only when the driver shows more than one GPU: how many there are, and that the one with the most
+free memory is used. `CUDA_VISIBLE_DEVICES` names the ones to choose from. Never a problem.
+
+The GPU library in use. The engine runs its own kernels and loads a library only where `GLYD_GPU_LIB` names one, so the usual
+line is `none: the engine runs its own kernels`. A problem (counted) when the line says `not found:` on a computer with a GPU (with
+none, a note: the CPU backend needs no GPU library). Fix: unset `GLYD_GPU_LIB`,
+which names a library that does not load.
+
+Whether NVIDIA's cuBLAS was found. Long prompts run through it when it is there. When it is not, the
+
+Whether an NVIDIA GPU was detected, its driver's CUDA version, and whether the engine accepts it. `rejected:` is followed by the
+refusal `glyd run` would give, and the `fix:` line is that refusal's. A
+
+AMD GPUs. A release says `not in this build`: AMD's kernels are in a program made from source with `GLYD_HIP=1` (or `GLYD_HIP=also`,
+beside NVIDIA's). In that program the line says detected, and accepted or rejected with the reason; or not detected, where AMD's HIP
+runtime shows no GPU, and the `GPU` line then says what to check; or not used, where the program has both vendors' kernels and an
+NVID
+
+Apple GPUs, on which the engine runs dense models and plain mixtures of experts at penguin, kestrel, linnet and wren. On a Mac the line says detected, with the GPU's name and its working-set limit (the
+memory Metal recommends a program keep on the GPU, `recommendedMaxWorkingSetSize`; `sudo sysctl iogpu.wired_limit_mb=N` raises it
+until the next restart), and what the backend runs; the GPU line names the GPU and its unified memory too. Elsewhere, not
+detected. A note, not counted.
+
+The CPU backend: a model of a described family runs whole on the CPU, by the engine's reference arit
+
+Printed only when the GPU and the driver are new enough and the engine still refuses this computer: an architecture it is not
+built for, or a GPU of another maker in a build that does not run it. A pr
+
+The numbers a plan is made from: the GPU's free and total memory, what other programs and the driver use, what the engine
+keeps free, what its work takes, and what is left for the weights and the cache. Never a problem by itself. When little is
+left, close the programs that use the GPU; `nvidia-smi` lists them.
+
+The computer's memory: what is available, the total, what the plans keep for the system, and what is left for a mixture of
+experts' experts held in memory. A container's memory limit lowers what is available. A note (not counted) when less than
+2 GiB is left after the system's share. Fix: a smaller model or a lower level, more memory, or `--host-memory GIB`. Where the
+system does not say (a system that is not Linux or Windows), the line says so.
+
+Said where the GPU has no memory of its own and works in the computer's: NVIDIA's DGX Spark and Jets
+
+The system's limit of memory a process may lock in RAM (`RLIMIT_MEMLOCK`, `ulimit -l`; on macOS also
+`sysctl vm.user_wire_limit`), which is what `--load-mode lock` may lock. A note (not counted) when
+
+On Linux, the machine's links as a plan over several GPUs or machines goes by them: each GPU's PCIe link (its generation and lanes now), the
+memory node it hangs off where the machine has more than one, and the network cards with their rates and whether each carries RDMA. Read from the
+system's own listing, with no driver call. A note (not counted) when a GPU's link runs below what its slot and th
+
+With two GPUs or more it also says how each two of them meet: `directly` where the driver lets each use the other's memory, else
+`through the computer's memory`; by a link of their own (NVLink, xGMI), over a PCIe switch, over the computer's PCIe root or across its memory
+nodes; and the rate of a copy between them. That rate is measured once, by the first `glyd fit`, `run` or `serve` on these GPUs, and kept in the
+cache (`rates/pairs.json`); `glyd fit` prints it with a plan over several GPUs.
+
+What this computer can run, shown on one small model: the plan `glyd run` would load for Granite 4.2
+
+The folder where the copies packed for this GPU are kept (`GLYD_CACHE`), and the disk space free there. A note (not counted)
+when less than 10 GiB is free. Fix: free space, or `GLYD_CACHE=/big/drive`.
+
+The folder the models are downloaded to, which is the Hugging Face cache (`HF_HOME`), and the disk space free there. A note
+(not counted) when less than 10 GiB is free. Fix: free space, or `HF_HOME=/big/drive`.
+
+Whether a Hugging Face token was found. The token itself is never printed. `none` is a note (not counted): public models need
+no token. Fix for a gated model: accept the model's licence on its page, then `glyd login`, or set `HF_TOKEN`.
+
+Whether the Hugging Face Hub answers, at its address (`HF_ENDPOINT` names a mirror), or what switche
+
+The proxy the Hub is asked through and the variable that names it, without the user and password, or `none`. A problem
+(counted) when a proxy variable holds something that is no proxy's address. Fix:
+
+Where the certificate authorities come from, each with the number of certificates it gave. A problem (counted) when a file or
+folder named for them cannot be read or holds no certificate. Fix: name a PEM file in `SSL_CERT_FILE` or a folder of them in
+`SSL_CERT_DIR`, or unset the variable that names nothing.
+
+Whether the port of `glyd service` (11434, or `GLYD_SERVICE_PORT`) is free, and the program that holds it where the system
+says. A note (not counted) when it is in use. Fix: stop the program named, or `glyd service --port N`.
+
+When `glyd run`, `glyd serve` or `glyd service` ends by a panic, or by an engine error nothing can g
+
+It holds the version, the time, the command (`run`, `serve` or `service`), its flags, the GPU and the driver it read, how the
+process ended (a panic's thread, its place in the source and its message),
+
+It leaves out what a report leaves out: no path under your home folder, no token or key. And no prompt: of the flags it keeps
+the names, and the values only where they are a number, a time or a layout or load mode (`--context 4096`, `--keep-alive 5m`);
+any other value (`--prompt`, a file, a key, an address) is written as `<set>`. A panic's message is cut where it quotes text
+(a slice that fails on

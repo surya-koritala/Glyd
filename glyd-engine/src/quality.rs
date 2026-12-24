@@ -8,9 +8,11 @@
 //!   glyd-engine quality MODEL[:LEVEL] | --against URL  [--out FILE] [--label TEXT] [--tasks reasoning,code,long] [--n 40] [--long 4k,16k] [--engine NAME] [--bits B]
 //!                                                      [--ctx N] [--no-draft] [--users N]
 //!       measures one server (this program's `serve MODEL`, or any server at URL: llama.cpp, vLLM, SGLang, Ollama): `glyd-quality/1`.
-//!   glyd-engine quality --card REF.json CAND.json [--level L | --bar L] [--out FILE]
+//!   glyd-engine quality --card REF.json CAND.json [--level L | --bar L] [--floor REF2.json] [--out FILE]
 //!       the candidate's card against the lossless reference (`glyd-quality-card/1`); exit 0 publish, 1 refuse. `--bar L` holds a candidate that is no
-//!       Glyd level (a GGUF, an AWQ or FP8 checkpoint) to level L's bar, for comparisons at equal bits.
+//!       Glyd level (a GGUF, an AWQ or FP8 checkpoint) to level L's bar, for comparisons at equal bits. `--floor`: the lossless level measured a second time
+//!       another way (another GPU, another engine), whose KL from REF is what no level can be under; it is printed beside the card's KL, and a model
+//!       whose floor on raw text is high is judged as the reply of a chat (`card`).
 //!   glyd-engine quality --table CARD.json [CARD.json ...]
 //!       the cards side by side by bits, as Markdown: the published comparison.
 
@@ -26,6 +28,18 @@ pub const CARD_SCHEMA: &str = "glyd-quality-card/1";
 
 /// The prefixes a text's next-token distributions are taken after (bench's `--quality` takes the same number of the prose text).
 const PREFIXES: usize = 48;
+/// The paragraphs a model continues as the reply of a chat, a blank line between them: this project's own public documentation's, each of 200 characters or
+/// more, cut after 100, 200, 400 or 800 characters in turn. Fixed here, so that a change of the documentation moves no figure. Many starts, not four: 192
+/// prefixes of four texts share four first tokens, and on a model that is unsure of a text's start one of those tokens weighs on all 48 of its text.
+const PARAGRAPHS: &str = include_str!("quality_paragraphs.txt");
+/// What the user of that chat asks for.
+const CHAT_ASKS: &str = "Write a page of plain text.";
+/// The floor on raw text past which a model is judged as the reply of a chat: half the strictest level's bar (kestrel's 0.02), past which the floor would be
+/// most of what a level may spend. Three models measured (2026-12-24, the full divergence of two orders of adding the same weights): Granite 4.2 3B 0.0006 to
+/// 0.0017 and LFM3 1.7B 0.0014 to 0.0027 on raw text; Gemma 4 12B 0.125 to 0.207, and 0.001 to 0.003 as the reply of a chat.
+const RAW_FLOOR: f64 = 0.01;
+/// Why a card judged on a chat's reply has no verdict: the levels' bars of KL and of the best token were taken from raw text, and are not a chat's.
+const NO_BAR: &str = "no bar has been taken on a chat's reply yet: the distance is given, and no verdict on it";
 /// The seed of the task sets: the same problems every time.
 const SEED: u64 = 0x51_4C_31_34;
 
@@ -105,6 +119,40 @@ door, or I can check it out for you here if you prefer.";
 /// The fixed texts of the KL, by name.
 pub fn texts() -> [(&'static str, &'static str); 4] {
     [("prose", bench::PASSAGE), ("code", CODE_TEXT), ("howto", HOWTO_TEXT), ("dialogue", DIALOGUE_TEXT)]
+}
+
+/// The paragraphs of the chat set.
+pub fn paragraphs() -> Vec<&'static str> {
+    PARAGRAPHS.trim_end().split("\n\n").collect()
+}
+
+/// The next token after each paragraph as the reply of a chat: the token ids of a chat up to where its reply begins (the server's own template, thinking off),
+/// then the paragraph's without special tokens, as a plain completion of ids. `{"missing": why}` where the server gives no such ids (it has no `/tokenize` in
+/// vLLM's form, or refuses a chat because its model has no template) or where its `info` says that the model has none: this server then writes a chat as lines of
+/// `role: text`, which is no format the model was tuned for.
+fn chat_rows(agent: &crate::net::Client, url: &str, model: &str, info: Option<&Value>) -> Value {
+    if info.and_then(|i| i.get("chat_template")).is_some_and(Value::is_null) {
+        return json!({"missing": "the model has no chat template"});
+    }
+    let ids = |body: Value| -> Option<Vec<u64>> {
+        let v = bench::post_json(agent, &format!("{url}/tokenize"), &body)?;
+        v["tokens"].as_array()?.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>().filter(|t| !t.is_empty())
+    };
+    let chat = json!({"model": model, "messages": [{"role": "user", "content": CHAT_ASKS}], "add_generation_prompt": true,
+        "chat_template_kwargs": {"enable_thinking": false}});
+    let Some(front) = ids(chat) else {
+        return json!({"missing": "the server gives no token ids of a chat (/tokenize with `messages`): no chat template, or no such route"});
+    };
+    let mut prompts = Vec::new();
+    for p in paragraphs() {
+        let Some(t) = ids(json!({"model": model, "prompt": p, "add_special_tokens": false})) else {
+            return json!({"missing": "the server gives no token ids of a text (/tokenize with `prompt`)"});
+        };
+        prompts.push(json!(front.iter().chain(&t).collect::<Vec<_>>()));
+    }
+    let mut rows = bench::next_token_rows_after(agent, url, model, prompts.into_iter());
+    (rows["asks"], rows["front"]) = (json!(CHAT_ASKS), json!(front));
+    rows
 }
 
 // ---- the task sets, made from the seed
@@ -353,6 +401,13 @@ pub fn measure(a: &Args) -> Result<Value> {
         }
         next_token.insert(name.to_string(), rows);
     }
+    let chat_reply = chat_rows(&agent, &url, &model, info.as_ref());
+    if !quiet {
+        match chat_reply["missing"].as_str() {
+            Some(why) => eprintln!("quality: the paragraphs as a chat's reply: not measured: {why}"),
+            None => eprintln!("quality: the paragraphs as a chat's reply: {} prefixes", chat_reply["prefixes"]),
+        }
+    }
     let mut tasks = serde_json::Map::new();
     for (name, items) in &sets {
         let r = task_result(items, &answer(&agent, &url, &model, items));
@@ -373,6 +428,7 @@ pub fn measure(a: &Args) -> Result<Value> {
         "config": {"texts": texts().iter().map(|t| t.0).collect::<Vec<_>>(), "prefixes": PREFIXES, "top": 20, "seed": SEED,
             "tasks": sets.iter().map(|(n, items)| json!([n, items.len()])).collect::<Vec<_>>(), "long": lengths},
         "next_token": next_token,
+        "chat_reply": chat_reply,
         "tasks": tasks,
     });
     drop(server);
@@ -390,9 +446,103 @@ fn load(path: &str, schema: &str) -> Result<Value> {
     Ok(v)
 }
 
+/// What the next-token distributions of one result are from another's: over the prefixes of all its texts, and of each text.
+struct Kl {
+    mean: f64,
+    max: f64,
+    top1: f64,
+    prefixes: u64,
+    by_text: serde_json::Map<String, Value>,
+    /// The texts whose prefixes have log-probabilities in one result alone.
+    lacking: Vec<String>,
+}
+
+/// The two sets of prefixes a level is judged on: the four raw texts, or the paragraphs as the reply of a chat.
+#[derive(Clone, Copy, PartialEq)]
+enum Set {
+    Raw,
+    Chat,
+}
+
+impl Set {
+    fn name(self) -> &'static str {
+        match self {
+            Set::Raw => "raw text",
+            Set::Chat => "a chat's reply",
+        }
+    }
+
+    /// The KL of `cand`'s distributions from `reference`'s on the set.
+    fn kl(self, reference: &Value, cand: &Value) -> Kl {
+        let parts: Vec<(&str, &Value, &Value)> = match self {
+            Set::Raw => texts().iter().map(|&(n, _)| (n, &reference["next_token"][n], &cand["next_token"][n])).collect(),
+            Set::Chat => vec![("paragraphs", &reference["chat_reply"], &cand["chat_reply"])],
+        };
+        let (mut sum, mut agree) = (0.0f64, 0u64);
+        let mut k = Kl { mean: f64::NAN, max: 0.0, top1: 0.0, prefixes: 0, by_text: serde_json::Map::new(), lacking: Vec::new() };
+        for (name, r, c) in parts {
+            let v = bench::kl_vs_ref(r, c);
+            let (p, want) = (v["prefixes"].as_u64().unwrap_or(0), r["prefixes"].as_u64().unwrap_or(0));
+            if p == 0 || p < want {
+                k.lacking.push(format!("{name}: {p} of {want} prefixes have log-probabilities in both"));
+            }
+            if p > 0 {
+                let (m, x, a) = (v["mean"].as_f64().unwrap_or(0.0), v["max"].as_f64().unwrap_or(0.0), v["top1_agree"].as_u64().unwrap_or(0));
+                (sum, k.prefixes, agree, k.max) = (sum + m * p as f64, k.prefixes + p, agree + a, k.max.max(x));
+                k.by_text.insert(name.into(), json!({"mean": m, "max": x, "top1": a as f64 / p as f64, "prefixes": p}));
+            }
+        }
+        if k.prefixes > 0 {
+            (k.mean, k.top1) = (r6(sum / k.prefixes as f64), r6(agree as f64 / k.prefixes as f64));
+        }
+        k
+    }
+}
+
+fn r6(x: f64) -> f64 {
+    (x * 1e6).round() / 1e6
+}
+
+/// The set a model's levels are judged on, and the floors the choice was made by (null: none were measured, and the raw texts are read as before). `floor`: the
+/// lossless level measured a second time another way; what it is from the reference is rounding alone. A floor on raw text past RAW_FLOOR says that the model
+/// does not follow such a text, as one tuned for chat may not: it is judged as the reply of a chat, where the server had a chat template to make one. Never by a
+/// model's name. A floor that is high on that set too leaves nothing to judge a level on: said in `reasons`, which refuses the card.
+fn judged_on(reference: &Value, floor: Option<&Value>, reasons: &mut Vec<String>) -> Result<(Set, Value)> {
+    let Some(f) = floor else { return Ok((Set::Raw, Value::Null)) };
+    if let Some(l) = f["model"]["level"].as_str().filter(|l| *l != "penguin") {
+        return err(format!("the floor's result is at {l}: a floor is the lossless level (penguin) measured a second time"));
+    }
+    let said = |k: &Kl| json!({"mean": if k.prefixes > 0 { json!(k.mean) } else { Value::Null }, "max": r6(k.max), "top1": k.top1, "prefixes": k.prefixes});
+    let raw = Set::Raw.kl(reference, f);
+    if raw.prefixes == 0 {
+        return err("the floor's result has no prefix in common with the reference");
+    }
+    // (rounding that differs nowhere, to the last digit a server prints, is no other way of computing)
+    if raw.max == 0.0 {
+        return err("the floor's result is the reference's own, digit for digit: measure the lossless level another way (another GPU, another engine)");
+    }
+    let mut j = json!({"raw_text": said(&raw), "measured": {"gpu": f["machine"]["gpu"], "engine": f["model"]["engine"], "label": f["label"]}});
+    if raw.mean <= RAW_FLOOR {
+        return Ok((Set::Raw, j));
+    }
+    if let Some(why) = reference["chat_reply"]["missing"].as_str() {
+        reasons.push(format!("the floor on raw text is {:.4}, too high to judge a level by, and there is no chat's reply to judge: {why}", raw.mean));
+        return Ok((Set::Raw, j));
+    }
+    let chat = Set::Chat.kl(reference, f);
+    j["chat_reply"] = said(&chat);
+    if chat.prefixes == 0 || chat.mean > RAW_FLOOR {
+        let of = if chat.prefixes == 0 { "was not measured".to_string() } else { format!("is {:.4}", chat.mean) };
+        reasons.push(format!("the floor on raw text is {:.4}, and as a chat's reply it {of}: no set to judge a level by", raw.mean));
+    }
+    Ok((Set::Chat, j))
+}
+
 /// A candidate's quality card against the lossless reference of the same model, held to `bar_level`'s bar (`level` names what the candidate is: a Glyd level,
-/// or a format given with --level for another engine's). Refused, with the reasons: a figure past the bar, a text or task the candidate lacks, a reference that is not lossless.
-pub fn card(reference: &Value, cand: &Value, level: &str, bar_level: &str) -> Result<Value> {
+/// or a format given with --level for another engine's), on the set `judged_on` picks by `floor`, the lossless level measured a second time another way.
+/// Refused, with the reasons: a figure past the bar, a text or task the candidate lacks, a reference that is not lossless. On a chat's reply the KL and the best
+/// token are given and held to no bar, so such a card is refused by its tasks alone and has no verdict otherwise (`NO_BAR`).
+pub fn card(reference: &Value, cand: &Value, floor: Option<&Value>, level: &str, bar_level: &str) -> Result<Value> {
     let bar =
         levels::by_name(bar_level).and_then(|l| l.bar).ok_or_else(|| Error(format!("{bar_level}: no quality bar (kestrel, linnet, wren or hummingbird)")))?;
     let mut reasons = Vec::new();
@@ -402,27 +552,15 @@ pub fn card(reference: &Value, cand: &Value, level: &str, bar_level: &str) -> Re
     if reference["model"]["level"].is_null() {
         reasons.push("the reference server did not say its level: it must be the lossless one".to_string());
     }
-    let (mut sum, mut n, mut agree, mut max) = (0.0f64, 0u64, 0u64, 0.0f64);
-    let mut by_text = serde_json::Map::new();
-    for (name, _) in texts() {
-        let k = bench::kl_vs_ref(&reference["next_token"][name], &cand["next_token"][name]);
-        let p = k["prefixes"].as_u64().unwrap_or(0);
-        let want = reference["next_token"][name]["prefixes"].as_u64().unwrap_or(0);
-        if p == 0 || p < want {
-            reasons.push(format!("{name}: {p} of {want} prefixes have log-probabilities in both"));
-        }
-        if p > 0 {
-            let (m, x, a) = (k["mean"].as_f64().unwrap_or(0.0), k["max"].as_f64().unwrap_or(0.0), k["top1_agree"].as_u64().unwrap_or(0));
-            (sum, n, agree, max) = (sum + m * p as f64, n + p, agree + a, max.max(x));
-            by_text.insert(name.into(), json!({"mean": m, "max": x, "top1": a as f64 / p as f64, "prefixes": p}));
-        }
-    }
-    let r6 = |x: f64| (x * 1e6).round() / 1e6;
-    let (mean, top1) = if n > 0 { (r6(sum / n as f64), r6(agree as f64 / n as f64)) } else { (f64::NAN, 0.0) };
-    if n > 0 && mean > bar.kl_mean {
+    let (set, floors) = judged_on(reference, floor, &mut reasons)?;
+    let Kl { mean, max, top1, prefixes: n, by_text, lacking } = set.kl(reference, cand);
+    reasons.extend(lacking);
+    // (the bars of the two figures are raw text's)
+    let held = set == Set::Raw;
+    if held && n > 0 && mean > bar.kl_mean {
         reasons.push(format!("KL {mean:.4} is past the bar's {}", bar.kl_mean));
     }
-    if n > 0 && top1 < bar.top1 {
+    if held && n > 0 && top1 < bar.top1 {
         reasons.push(format!("the best token is the lossless level's at {:.1}% of the prefixes, under the bar's {:.0}%", top1 * 100.0, bar.top1 * 100.0));
     }
     let mut tasks = serde_json::Map::new();
@@ -451,10 +589,12 @@ pub fn card(reference: &Value, cand: &Value, level: &str, bar_level: &str) -> Re
         "model": cand["model"]["id"], "level": level, "bits": cand["model"]["bits"], "engine": cand["model"]["engine"],
         "reference": {"model": reference["model"]["id"], "level": reference["model"]["level"], "label": reference["label"]},
         "measured": {"gpu": cand["machine"]["gpu"], "recorded_unix": cand["recorded_unix"], "glyd_engine": cand["versions"]["glyd_engine"], "git": cand["versions"]["git"]},
-        "kl": {"mean": if n > 0 { json!(mean) } else { Value::Null }, "max": r6(max), "top1": top1, "prefixes": n, "by_text": by_text},
+        "kl": {"mean": if n > 0 { json!(mean) } else { Value::Null }, "max": r6(max), "top1": top1, "prefixes": n, "set": set.name(), "by_text": by_text},
+        "floor": floors,
         "tasks": tasks,
-        "bar": {"level": bar_level, "kl_mean": bar.kl_mean, "top1": bar.top1, "task_drop": bar.task_drop},
-        "verdict": if reasons.is_empty() { "publish" } else { "refuse" },
+        "bar": {"level": bar_level, "kl_mean": held.then_some(bar.kl_mean), "top1": held.then_some(bar.top1), "task_drop": bar.task_drop},
+        "verdict": if !reasons.is_empty() { "refuse" } else if held { "publish" } else { "none" },
+        "note": (!held).then_some(NO_BAR),
         "reasons": reasons,
     }))
 }
@@ -470,6 +610,9 @@ pub fn publishable(level: &str, pack: &std::path::Path) -> Result<()> {
     if c["level"] != level {
         return err(format!("{}: the card is of {}, the pack is {level}", f.display(), c["level"]));
     }
+    if c["verdict"] == "none" {
+        return err(format!("{}: the {level} pack has no verdict: {}", f.display(), c["note"].as_str().unwrap_or("?")));
+    }
     if c["verdict"] != "publish" {
         let why: Vec<&str> = c["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         return err(format!("{}: the {level} pack is under its quality bar: {}", f.display(), why.join("; ")));
@@ -477,18 +620,34 @@ pub fn publishable(level: &str, pack: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// One line of a card's figures: KL, top-1 agreement, each task's right answers against the lossless level's, the verdict.
+/// A card's verdict in words.
+pub fn verdict_of(c: &Value) -> &str {
+    match c["verdict"].as_str() {
+        Some("none") => "no verdict",
+        v => v.unwrap_or("?"),
+    }
+}
+
+/// The floor of a card's KL on the set it was judged on, in words; a card without one says so.
+pub fn floor_of(c: &Value) -> String {
+    let set = if c["kl"]["set"] == Set::Chat.name() { "chat_reply" } else { "raw_text" };
+    c["floor"][set]["mean"].as_f64().map_or("floor not measured".to_string(), |m| format!("floor {m:.4}"))
+}
+
+/// One line of a card's figures: KL with its floor, top-1 agreement, each task's right answers against the lossless level's, the verdict.
 pub fn line(c: &Value) -> String {
     let mut parts = vec![format!(
-        "KL {} · top-1 {:.1}%",
+        "KL {}{} ({}) · top-1 {:.1}%",
         c["kl"]["mean"].as_f64().map_or("-".into(), |m| format!("{m:.4}")),
+        if c["kl"]["set"] == Set::Chat.name() { " as a chat's reply" } else { "" },
+        floor_of(c),
         c["kl"]["top1"].as_f64().unwrap_or(0.0) * 100.0
     )];
     for (name, t) in c["tasks"].as_object().into_iter().flatten() {
         let n = t["n"].as_f64().unwrap_or(0.0);
         parts.push(format!("{name} {:.0}/{n:.0} (lossless {:.0})", t["candidate"].as_f64().unwrap_or(0.0) * n, t["reference"].as_f64().unwrap_or(0.0) * n));
     }
-    parts.push(c["verdict"].as_str().unwrap_or("?").to_string());
+    parts.push(verdict_of(c).to_string());
     parts.join(" · ")
 }
 
@@ -505,14 +664,14 @@ pub fn table(cards: &[Value]) -> String {
     // (each line a cell a column: the header's, the alignments' and every card's, so that the Markdown renders as a table)
     let line = |cells: Vec<String>| format!("| {} |\n", cells.join(" | "));
     let mut s = line(
-        ["engine", "level or format", "bits a weight", "KL from lossless", "top-1"]
+        ["engine", "level or format", "bits a weight", "KL from lossless", "its floor", "top-1"]
             .into_iter()
             .map(String::from)
             .chain(tasks.iter().cloned())
             .chain(["held to".into(), "verdict".into()])
             .collect(),
     );
-    s += &line([":--", ":--", "--:", "--:", "--:"].into_iter().chain(tasks.iter().map(|_| "--:")).chain([":--", ":--"]).map(String::from).collect());
+    s += &line([":--", ":--", "--:", "--:", "--:", "--:"].into_iter().chain(tasks.iter().map(|_| "--:")).chain([":--", ":--"]).map(String::from).collect());
     for c in cs {
         let t = tasks.iter().map(|k| {
             let t = &c["tasks"][k];
@@ -524,9 +683,10 @@ pub fn table(cards: &[Value]) -> String {
             c["level"].as_str().unwrap_or("?").to_string(),
             c["bits"].as_f64().map_or("?".into(), |b| format!("{b:.2}")),
             c["kl"]["mean"].as_f64().map_or("-".into(), |m| format!("{m:.4}")),
+            floor_of(c).trim_start_matches("floor ").to_string(),
             format!("{:.1}%", c["kl"]["top1"].as_f64().unwrap_or(0.0) * 100.0),
         ];
-        let tail = [c["bar"]["level"].as_str().unwrap_or("?").to_string(), c["verdict"].as_str().unwrap_or("?").to_string()];
+        let tail = [c["bar"]["level"].as_str().unwrap_or("?").to_string(), verdict_of(c).to_string()];
         s += &line(head.into_iter().chain(t).chain(tail).collect());
     }
     s + "\n(tasks: right answers, the lossless level's in brackets)\n"
@@ -666,13 +826,21 @@ pub fn cmd(a: &Args) -> i32 {
             let level = a.flag("level").map(str::to_string).or_else(|| cand["model"]["level"].as_str().map(str::to_string)).ok_or_else(|| {
                 Error("the candidate did not say its level: --level NAME (a format: Q4_K_M, AWQ, FP8) and --bar LEVEL (the level it is held to)".into())
             })?;
-            let c = card(&reference, &cand, &level, a.flag("bar").unwrap_or(&level))?;
+            let floor = a.flag("floor").map(|f| load(f, SCHEMA)).transpose()?;
+            let c = card(&reference, &cand, floor.as_ref(), &level, a.flag("bar").unwrap_or(&level))?;
             eprintln!("{} {level}: {}", c["model"].as_str().unwrap_or("?"), line(&c));
             for r in c["reasons"].as_array().into_iter().flatten() {
                 eprintln!("  {}", r.as_str().unwrap_or(""));
             }
+            if let Some(why) = c["note"].as_str() {
+                eprintln!("  {why}");
+            }
             out(&c)?;
-            return Ok(if c["verdict"] == "publish" { 0 } else { 1 });
+            return Ok(match c["verdict"].as_str() {
+                Some("publish") => 0,
+                Some("none") => 2,
+                _ => 1,
+            });
         }
         if a.has("table") {
             let cards: Vec<Value> = a.pos[1..].iter().map(|p| load(p, CARD_SCHEMA)).collect::<Result<_>>()?;
@@ -771,29 +939,108 @@ mod tests {
     fn a_card_publishes_within_the_bar_and_refuses_past_it() {
         let reference = result(Some("penguin"), 0.0, 36);
         // the same distributions, one answer fewer: within wren's bar
-        let c = card(&reference, &result(Some("wren"), 0.0, 35), "wren", "wren").unwrap();
+        let c = card(&reference, &result(Some("wren"), 0.0, 35), None, "wren", "wren").unwrap();
         assert_eq!(c["verdict"], "publish", "{c}");
         assert!(c["kl"]["mean"].as_f64().unwrap() < 1e-9 && c["kl"]["top1"] == 1.0 && c["kl"]["prefixes"] == 4 * PREFIXES as u64);
         // (35 right answers alike, and the 4 wrong ones the same wrong number)
         assert_eq!(c["tasks"]["reasoning"]["same_answer"], 39);
         // the best token moved at every prefix: refused on KL and top-1
-        let moved = card(&reference, &result(Some("wren"), 0.35, 35), "wren", "wren").unwrap();
+        let moved = card(&reference, &result(Some("wren"), 0.35, 35), None, "wren", "wren").unwrap();
         assert_eq!(moved["verdict"], "refuse");
         let why = moved["reasons"].to_string();
         assert!(why.contains("past the bar") && why.contains("best token"), "{why}");
         // a task that drops past the level's points: refused (6 of 40 is 15 points; kestrel allows 5)
-        let dropped = card(&reference, &result(Some("kestrel"), 0.0, 30), "kestrel", "kestrel").unwrap();
+        let dropped = card(&reference, &result(Some("kestrel"), 0.0, 30), None, "kestrel", "kestrel").unwrap();
         assert_eq!(dropped["verdict"], "refuse");
         assert!(dropped["reasons"].to_string().contains("reasoning"), "{dropped}");
         // a task the candidate lacks is not a pass
         let mut lacking = result(Some("wren"), 0.0, 36);
         lacking["tasks"] = json!({});
-        assert_eq!(card(&reference, &lacking, "wren", "wren").unwrap()["verdict"], "refuse");
+        assert_eq!(card(&reference, &lacking, None, "wren", "wren").unwrap()["verdict"], "refuse");
         // a lossy reference is no reference; another engine's format is held to a level's bar by name
-        assert!(card(&result(Some("kestrel"), 0.0, 36), &reference, "wren", "wren").is_err());
-        let gguf = card(&reference, &result(None, 0.0, 36), "Q4_K_M", "wren").unwrap();
+        assert!(card(&result(Some("kestrel"), 0.0, 36), &reference, None, "wren", "wren").is_err());
+        let gguf = card(&reference, &result(None, 0.0, 36), None, "Q4_K_M", "wren").unwrap();
         assert_eq!((gguf["level"].as_str(), gguf["bar"]["level"].as_str(), gguf["verdict"].as_str()), (Some("Q4_K_M"), Some("wren"), Some("publish")));
-        assert!(card(&reference, &result(None, 0.0, 36), "Q4_K_M", "penguin").is_err());
+        assert!(card(&reference, &result(None, 0.0, 36), None, "Q4_K_M", "penguin").is_err());
+    }
+
+    /// The set a card is judged on goes by the floors: raw text where the lossless level measured twice agrees there (whatever a chat's reply says), the reply of
+    /// a chat where it does not, and a refusal where neither set agrees or there is no chat. A second result that is lossy, or the reference's own, is no floor.
+    #[test]
+    fn a_high_floor_on_raw_text_is_judged_as_the_reply_of_a_chat() {
+        let with_chat = |mut r: Value, shift: f64| {
+            let row = json!([["a", (0.6 - shift).ln()], ["b", (0.3 + shift).ln()], ["c", 0.05f64.ln()]]);
+            r["chat_reply"] = json!({"prefixes": 179, "rows": vec![row; 179]});
+            r
+        };
+        let of = |level: Option<&str>, raw: f64, chat: f64| with_chat(result(level, raw, 36), chat);
+        let reference = of(Some("penguin"), 0.0, 0.0);
+        // a low floor: the raw texts, on which this candidate is past the bar
+        let low = of(Some("penguin"), 0.01, 0.35);
+        let c = card(&reference, &of(Some("wren"), 0.35, 0.0), Some(&low), "wren", "wren").unwrap();
+        assert_eq!((c["kl"]["set"].as_str(), c["kl"]["prefixes"].as_u64(), c["verdict"].as_str()), (Some("raw text"), Some(192), Some("refuse")), "{c}");
+        assert!(c["floor"]["raw_text"]["mean"].as_f64().is_some_and(|m| m > 0.0 && m < RAW_FLOOR) && c["floor"].get("chat_reply").is_none(), "{c}");
+        // a high one: the reply of a chat, whose distance is given and held to no bar, near or far; a task it does worse at still refuses it
+        let high = of(Some("penguin"), 0.35, 0.01);
+        let c = card(&reference, &of(Some("wren"), 0.35, 0.0), Some(&high), "wren", "wren").unwrap();
+        assert_eq!((c["kl"]["set"].as_str(), c["kl"]["prefixes"].as_u64(), c["verdict"].as_str()), (Some("a chat's reply"), Some(179), Some("none")), "{c}");
+        assert!(c["bar"]["kl_mean"].is_null() && c["bar"]["top1"].is_null() && c["note"] == NO_BAR, "{c}");
+        assert!(line(&c).starts_with("KL 0.0000 as a chat's reply (floor 0.0") && line(&c).ends_with(" · no verdict"), "{}", line(&c));
+        assert!(table(std::slice::from_ref(&c)).contains("| its floor |") && table(std::slice::from_ref(&c)).contains("| no verdict |"));
+        let far = card(&reference, &of(Some("wren"), 0.0, 0.35), Some(&high), "wren", "wren").unwrap();
+        assert!(far["verdict"] == "none" && far["kl"]["mean"].as_f64().is_some_and(|m| m > 0.12), "{far}");
+        let worse = with_chat(result(Some("wren"), 0.0, 20), 0.0);
+        assert_eq!(card(&reference, &worse, Some(&high), "wren", "wren").unwrap()["verdict"], "refuse");
+        let dir = std::env::temp_dir().join(format!("glyd-quality-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("quality.json"), c.to_string()).unwrap();
+        assert!(publishable("wren", &dir).unwrap_err().msg.contains("has no verdict: no bar has been taken"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        // another engine's lossless result says no level, and is a floor too
+        assert!(card(&reference, &reference, Some(&of(None, 0.35, 0.01)), "wren", "wren").is_ok());
+        // high on both sets, and no chat to judge: refused, with the floor in the words
+        for floor in [of(Some("penguin"), 0.35, 0.35), result(Some("penguin"), 0.35, 36)] {
+            let c = card(&reference, &reference, Some(&floor), "wren", "wren").unwrap();
+            assert!(c["verdict"] == "refuse" && c["reasons"].to_string().contains("no set to judge a level by"), "{c}");
+        }
+        let mut none = reference.clone();
+        none["chat_reply"] = json!({"missing": "no chat template"});
+        let c = card(&none, &reference, Some(&high), "wren", "wren").unwrap();
+        assert!(c["verdict"] == "refuse" && c["reasons"].to_string().contains("no chat template"), "{c}");
+        // no floor at all: as before, and said
+        let c = card(&reference, &of(Some("wren"), 0.0, 0.35), None, "wren", "wren").unwrap();
+        assert!(c["verdict"] == "publish" && c["floor"].is_null() && line(&c).contains("(floor not measured)"), "{c}");
+        // no floor: a lossy second result, and the reference itself
+        assert!(card(&reference, &reference, Some(&of(Some("wren"), 0.35, 0.0)), "wren", "wren").unwrap_err().msg.contains("at wren"));
+        assert!(card(&reference, &reference, Some(&reference), "wren", "wren").unwrap_err().msg.contains("another way"));
+    }
+
+    /// The paragraphs of the chat set: 179, of up to 100, 200, 400 and 800 characters in turn, with many first words.
+    #[test]
+    fn the_paragraphs_have_many_starts() {
+        let ps = paragraphs();
+        assert_eq!(ps.len(), 179);
+        for (i, p) in ps.iter().enumerate() {
+            let most = [100, 200, 400, 800][i % 4];
+            assert!(p.chars().count() <= most && p.chars().count() > 80 && p.starts_with(char::is_alphabetic) && p.trim_end() == *p, "{i}: {p}");
+        }
+        let starts: std::collections::BTreeSet<&str> = ps.iter().filter_map(|p| p.split_whitespace().next()).collect();
+        assert!(starts.len() >= 50, "{} first words", starts.len());
+    }
+
+    /// The chat set against a server: every paragraph's ids follow the chat's up to its reply. A model without a chat template has no such set, and says why.
+    #[test]
+    fn the_chat_set_is_the_paragraphs_after_a_chat_up_to_its_reply() {
+        let agent = bench::agent();
+        let addr =
+            crate::server::tests::serve_fake(crate::sched::tests::Fake::new(4096, 64), Some("{% for m in messages %} w5{{ m.content }}{% endfor %} w6"), 8);
+        let url = format!("http://{addr}");
+        let r = chat_rows(&agent, &url, "m", None);
+        assert!(r["missing"].is_null() && r["prefixes"] == 179 && !r["front"].as_array().unwrap().is_empty(), "{r}");
+        assert!(r["rows"].as_array().unwrap().iter().all(|x| !x.as_array().unwrap().is_empty()), "{r}");
+        // (a server's word on its model's template goes before what it answers: this one writes a chat without a template as lines of `role: text`)
+        assert_eq!(chat_rows(&agent, &url, "m", Some(&json!({"chat_template": null})))["missing"], "the model has no chat template");
+        assert_eq!(chat_rows(&agent, &url, "m", Some(&json!({"chat_template": {"source": "model"}})))["prefixes"], 179);
     }
 
     #[test]
@@ -805,10 +1052,10 @@ mod tests {
         assert!(publishable("linnet", &dir).unwrap_err().msg.contains("quality card"));
         let reference = result(Some("penguin"), 0.0, 36);
         let write = |c: &Value| std::fs::write(dir.join("quality.json"), c.to_string()).unwrap();
-        write(&card(&reference, &result(Some("linnet"), 0.0, 36), "linnet", "linnet").unwrap());
+        write(&card(&reference, &result(Some("linnet"), 0.0, 36), None, "linnet", "linnet").unwrap());
         assert!(publishable("linnet", &dir).is_ok());
         assert!(publishable("wren", &dir).unwrap_err().msg.contains("the card is of"));
-        write(&card(&reference, &result(Some("linnet"), 0.35, 36), "linnet", "linnet").unwrap());
+        write(&card(&reference, &result(Some("linnet"), 0.35, 36), None, "linnet", "linnet").unwrap());
         assert!(publishable("linnet", &dir).unwrap_err().msg.contains("under its quality bar"));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -824,10 +1071,10 @@ mod tests {
         // a suite card in a pack's directory is that level's figures
         let dir = std::env::temp_dir().join(format!("glyd-quality-fit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let c = card(&result(Some("penguin"), 0.0, 36), &result(Some("wren"), 0.0, 35), "wren", "wren").unwrap();
+        let c = card(&result(Some("penguin"), 0.0, 36), &result(Some("wren"), 0.0, 35), None, "wren", "wren").unwrap();
         std::fs::write(dir.join("quality.json"), c.to_string()).unwrap();
         let (text, j) = fit_block(&dir.to_string_lossy(), &["wren"]);
-        assert!(text.contains("KL 0.0000 · top-1 100.0% · reasoning 35/40 (lossless 36) · publish"), "{text}");
+        assert!(text.contains("KL 0.0000 (floor not measured) · top-1 100.0% · reasoning 35/40 (lossless 36) · publish"), "{text}");
         assert_eq!(j["wren"]["card"]["verdict"], "publish");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -847,8 +1094,8 @@ mod tests {
     #[test]
     fn the_table_orders_the_cards_by_bits() {
         let reference = result(Some("penguin"), 0.0, 36);
-        let mut a = card(&reference, &result(Some("wren"), 0.0, 35), "wren", "wren").unwrap();
-        let mut b = card(&reference, &result(None, 0.0, 34), "Q6_K", "kestrel").unwrap();
+        let mut a = card(&reference, &result(Some("wren"), 0.0, 35), None, "wren", "wren").unwrap();
+        let mut b = card(&reference, &result(None, 0.0, 34), None, "Q6_K", "kestrel").unwrap();
         (a["bits"], b["bits"], b["engine"]) = (json!(4.53), json!(6.56), json!("llama.cpp"));
         let t = table(&[a, b]);
         let (q6, wren) = (t.find("| llama.cpp | Q6_K | 6.56 |").unwrap(), t.find("| glyd | wren | 4.53 |").unwrap());
@@ -876,7 +1123,7 @@ mod tests {
         assert!(r["tasks"]["long"].is_null() && r["model"]["engine"] == "fake");
         assert!(r["tasks"]["code"]["items"].as_array().unwrap().iter().all(|i| i["want"].is_i64()));
         r["model"]["level"] = json!("penguin");
-        let c = card(&r, &r, "wren", "wren").unwrap();
+        let c = card(&r, &r, None, "wren", "wren").unwrap();
         assert_eq!(c["kl"]["mean"].as_f64(), Some(0.0), "{c}");
         assert_eq!((c["kl"]["top1"].as_f64(), c["tasks"]["code"]["same_answer"].as_u64(), c["verdict"].as_str()), (Some(1.0), Some(3), Some("publish")), "{c}");
     }
