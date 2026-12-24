@@ -80,6 +80,13 @@ impl Piped {
         let gone = Arc::new(AtomicBool::new(false));
         (Piped { tx: Some(tx), gone: gone.clone() }, rx, gone)
     }
+
+    /// The whole answer in one piece, without a wait, from the async side itself (an empty pipe takes one).
+    pub fn say_now(self, answer: Vec<u8>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(answer);
+        }
+    }
 }
 
 impl Write for Piped {

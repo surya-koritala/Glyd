@@ -1,0 +1,2 @@
+- `glyd serve` where the system gives it no more threads (a container's limit of processes, `ulimit -u`) says so and ends. With one thread left of those it starts with, it stood still for ever.
+- A request that comes when the system gives the server no more threads is answered 503 with `Retry-After`. Its connection was closed without an answer where none of the server's own threads was free.

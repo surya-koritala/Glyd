@@ -128,7 +128,7 @@ pub fn listen(addr: &str, name: &str, window: usize, key: Option<String>, local_
 pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Result<std::net::SocketAddr> {
     use std::net::ToSocketAddrs;
     let want = addr.to_socket_addrs()?.next().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no address"))?;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("glyd-grpc").enable_io().enable_time().build()?;
+    let rt = frontend::runtime("glyd-grpc")?;
     let listener = rt.block_on(async {
         let sock = if want.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
         #[cfg(unix)]
@@ -139,8 +139,9 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
     let bound = listener.local_addr()?;
     let ctx = make(bound.port());
     trim::start();
-    std::thread::Builder::new().name("glyd-grpc-accept".into()).spawn(move || {
-        rt.block_on(async move {
+    let ends = frontend::until_its_test_ends(&ctx.tx);
+    let accept = move || {
+        let work = async move {
             loop {
                 let Ok((sock, from)) = listener.accept().await else {
                     // (out of file descriptors, or a connection reset before it was taken)
@@ -183,8 +184,10 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                     drop(slot);
                 });
             }
-        })
-    })?;
+        };
+        frontend::run(rt, work, ends)
+    };
+    std::thread::Builder::new().name("glyd-grpc-accept".into()).spawn(accept).map_err(frontend::no_threads)?;
     Ok(bound)
 }
 
