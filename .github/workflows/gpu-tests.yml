@@ -130,6 +130,21 @@ jobs:
           GLYD_ENGINE_PAGES_DOWN=1 "$E" usercheck dots3 --ref --dir "$RUNNER_TEMP/win-dots3" --users 4 --prompt-tokens 400
           rm -rf "$RUNNER_TEMP/win-dots3"
           "$E" usercheck dots3 --ctx plan --users 4
+          # (the draft heads releases ship, the Qwen3.5 layout's and Nemotron's, on random models with one: each head's passes against its CPU reference, and a run that drafts token for token the run that
+          # does not; then the head following eight sequences in the scheduler's steps: the replies beside those without it, held where a step has no more rows than keep the bits of their own passes and
+          # counted where it has more (Nemotron's 24), the head's keys and values with rows that end early byte for byte those with every row whole, and its buffers against the plan's count; and Nemotron's
+          # for four sequences, whose steps of 16 rows at most hold every reply beside experts too)
+          for c in qwen35 nemotron-h; do
+            "$E" draftcheck "$c" --level penguin
+            "$E" draftcheck "$c" --level wren
+            "$E" usercheck "$c" --draft 2 --level wren --users 8
+          done
+          "$E" usercheck nemotron-h --draft 3 --level wren --users 4
+          # (and each head with its steps not launched ahead, as beside images, adapters or experts on the host: the engine chooses the guesses itself there too, by trials whose rows the head reads later)
+          for c in qwen35 nemotron-h; do
+            GLYD_ENGINE_OVERLAP=0 "$E" usercheck "$c" --draft 3 --level wren --users 4
+          done
+          "$E" usercheck qwen35 --draft 3 --level wren --users 1
           # (a random Gemma 4 in 12-bit KV pages: the prompt's tokens read back the plain bf16 cache's values bit for bit, the same first token)
           "$E" kv12check --case gemma4
           # (the scheduler on 12-bit pages, then with pools made too small for four at once: void pages taken back and run again, every reply the one alone)
@@ -309,7 +324,7 @@ jobs:
           [ -x /tmp/clients/bin/python ] || python3 -m venv /tmp/clients
           /tmp/clients/bin/pip install -q openai ollama
           bash scripts/ci_serve_embed.sh "$E" /tmp/clients/bin/python
-      - name: Penguin through serve of small random models of the described layers' row (the run path, which the checks that load a directory themselves do not take; two starts and a completion each; scripts/ci_serve_small.sh)
+      - name: Penguin through serve of small random models of the described layers' row (the run path, which the checks that load a directory themselves do not take; two starts and a completion each; and one with its draft head at wren, its replies held to a start without the head, conversations of several turns that go to the computer's memory and come back among them; scripts/ci_serve_small.sh)
         if: matrix.part == 2 && inputs.scope == 'all'
         run: bash scripts/ci_serve_small.sh "$E"
       - name: Images on small random models made here (LFM3-VL's vision tower, Granite Vision's, MiniCPM-V 4.7's and North's, each stage against its CPU reference; then through serve an image's tokens in the prompt, the same reply twice, two images, an image in a later turn, the Anthropic and Ollama forms; an image refused by a model of text alone; scripts/ci_serve_images.sh, tests/clients/image_check.py)

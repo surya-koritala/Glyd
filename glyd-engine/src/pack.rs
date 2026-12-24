@@ -303,6 +303,14 @@ fn head_groups(d: &Described, shape: &dyn Fn(&str) -> Option<Vec<usize>>) -> Res
     Ok(groups)
 }
 
+/// The matrices a level's save packs of the model `d`'s draft head of the joined form and the tensors it keeps (`head_groups`), as `described` gives the model's: what a plan that loads the head
+/// counts. Empty where the description names no such head.
+pub(crate) fn described_head(d: &Described) -> Result<(Vec<Pack35>, Vec<Tensor35>)> {
+    let groups = head_groups(d, &|n: &str| d.shapes.get(n).cloned())?;
+    let packs = groups.iter().flat_map(|g| g.packs.iter().map(|(p, _)| p.clone())).collect();
+    Ok((packs, groups.into_iter().flat_map(|g| g.kept).collect()))
+}
+
 /// The blocks of each of the `layers` layers of the model `d`, in order: as many a layer where they divide evenly; else each layer its mixer, the blocks of
 /// no mixer before it that read the layer's input (an n-gram embedding before its layer, Qwen4's: `Body::Ngram`, `Body::PerLayer`), and the feed-forwards
 /// after it. Refused in words where the blocks are not so many layers.
