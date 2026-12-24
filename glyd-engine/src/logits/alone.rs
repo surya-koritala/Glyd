@@ -49,6 +49,54 @@ fn refused_at_a_pools_end(text: &[u32], from: usize, k: usize, pool: usize) -> u
     refused
 }
 
+/// The replies to `visit`, the second of which comes and goes beside the first, guessed by the head and then from the first one's own text (`long`), `k` guesses a round; the guesses made and kept, and the
+/// rows that were held beside a sequence's states and run again (src/dynamic/held_rows.rs).
+fn with_a_visit(e: &mut Dyn, visit: &[(Vec<u32>, Reply)], long: &[u32], k: usize) -> Result<(Vec<Vec<Vec<u32>>>, [usize; 2], u64)> {
+    let was = e.held_done().again;
+    let (mut got, mut drafts) = (Vec::new(), [0; 2]);
+    for told in [false, true] {
+        let mut s = sched(e, 2)?;
+        s.heads_most(Some(k));
+        if told {
+            s.knowing(vec![visit[0].0.iter().chain(long).copied().collect()]);
+        }
+        got.push(replies_of(&mut s, visit, 9, 0)?);
+        drafts = [drafts[0] + s.stats.drafts[1] as usize, drafts[1] + s.stats.drafts[2] as usize];
+    }
+    Ok((got, drafts, e.held_done().again - was))
+}
+
+/// A checked pass that keeps every guess, and a plain step after it: a cut back to the pass's end is refused, since the states are after the step's token too, and the reply goes on as the model's own
+/// (`reply`, to `prompt`). How many failed.
+fn cut_to_an_older_pass(case: &str, e: &mut Dyn, prompt: &[u32], reply: &[u32], k: usize) -> Result<usize> {
+    use crate::sched::{Following, PrefillJob, Row};
+    let (n, k, pages) = (prompt.len(), k.clamp(1, 3), [0i32]);
+    e.grow(0, n + k + 4)?;
+    e.following(Following::Not);
+    let read = e.prefill_many(&[PrefillJob { pages: &pages, start: 0, tokens: prompt, last: true }])?;
+    let mut said: Vec<u32> = read.iter().flatten().map(|s| s.token).collect();
+    let mut step = |e: &mut Dyn, at: usize, drafts: &[u32]| -> Result<()> {
+        said.extend(ModelStep::decode(e, &[Row { drafts, ..Row::new(reply[at], n + at, &pages) }])?.iter().map(|s| s.token));
+        Ok(())
+    };
+    step(e, 0, &reply[1..=k])?;
+    step(e, k + 1, &[])?;
+    let refused = ModelStep::keep_first(e, &pages, n + k + 1).is_err();
+    if refused {
+        step(e, k + 2, &[])?;
+    }
+    e.release(&pages)?;
+    let good = refused && said == reply[..k + 4];
+    println!(
+        "{} {case}: a pass of {k} guesses, all kept, and a step after it: a cut back to the pass's end is {}, and its {} tokens are{} the model's own",
+        if good { "PASS" } else { "FAIL" },
+        if refused { "refused" } else { "taken" },
+        said.len(),
+        if said == reply[..said.len()] { "" } else { " not" }
+    );
+    Ok(!good as usize)
+}
+
 /// The rows of the plain steps of a trial, which the head reads together after the last, against the same rows read as each step lands: the head's keys and values of the reply so far, byte for byte. They
 /// say which row's state was kept for which, where the guesses made from them may not (`held` counts those). The guess after them is counted too: it is made at the last of several rows of a pass, whose
 /// attention sums in another order than that of a row alone. How many failed.
@@ -305,6 +353,27 @@ fn held(case: &str, level: &str, tokens: usize, k: usize, dir: &Path) -> Result<
             "two at once: {} of 2 replies those that ask for no guesses, {rounds} rounds with guesses and {trials} trials of plain steps",
             same(&two[1].0, &two[0].0)
         ),
+    );
+    fails += cut_to_an_older_pass(case, &mut e, &prompts[1], &want[1], k)?;
+    // (the visit once more, against an engine that writes its states at every step, GLYD_ENGINE_HELD=0: the rows the long reply holds while the other runs are in its states before its next guesses are
+    // checked, and the steps are the same ones, bit for bit)
+    let (got, [guessed, kept], again) = with_a_visit(&mut e, &visit, &long, k)?;
+    let how = std::env::var("GLYD_ENGINE_HELD").ok();
+    std::env::set_var("GLYD_ENGINE_HELD", "0");
+    let every = load_drafting_dyn(case, dir, &o, k).and_then(|mut e| with_a_visit(&mut e, &visit, &long, k));
+    match how {
+        Some(h) => std::env::set_var("GLYD_ENGINE_HELD", h),
+        None => std::env::remove_var("GLYD_ENGINE_HELD"),
+    }
+    let every = every?;
+    let good = got == every.0 && again > 0 && every.2 == 0 && kept > 0 && kept < guessed;
+    fails += !good as usize;
+    println!(
+        "{} {case}: guessed for alone, beside another with rows held, and alone again: {} of 4 replies those of an engine that writes its states at every step ({}); {again} held rows run again, {kept} of \
+         {guessed} guesses kept",
+        if good { "PASS" } else { "FAIL" },
+        got.iter().flatten().zip(every.0.iter().flatten()).filter(|(a, b)| a == b).count(),
+        e.holds().1
     );
     fails += read_later(case, &mut e, &prompts[1], k)?;
     fails += as_many_as_pay(case, &mut e, &prompts[..1], 0, [true; 2])?;
