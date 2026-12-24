@@ -695,7 +695,7 @@ fn per_sm_most(name: &'static str, threads: u32, smem: u32, most: u32) -> Result
 }
 
 /// The current context's GPU's code (`current_gpu`), read once a device.
-fn this_gpu() -> Result<i64> {
+pub(crate) fn this_gpu() -> Result<i64> {
     static CODES: [std::sync::atomic::AtomicI64; 64] = [const { std::sync::atomic::AtomicI64::new(0) }; 64];
     let dev = D::current_device()?;
     let slot = CODES.get(dev as usize);
