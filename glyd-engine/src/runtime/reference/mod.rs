@@ -236,7 +236,42 @@ pub fn erf(x: f64) -> f64 {
 /// The weights may be held as bf16 (`Wt`): each is widened to the f32 it stands for where the sum reads it, so a product of a bf16 matrix is the bits of the
 /// same matrix held in f32.
 pub fn matvec<T: Wt>(w: &[T], cols: usize, x: &[f32]) -> Vec<f32> {
-    matvec_on(w, cols, x, threads().min(w.len() >> 18))
+    let on = threads().min(w.len() >> 18);
+    if ROUNDED.get().is_none() {
+        return matvec_on(w, cols, x, on);
+    }
+    let x: Vec<f32> = x.iter().map(|&v| by_chance(v)).collect();
+    matvec_on(w, cols, &x, on).into_iter().map(by_chance).collect()
+}
+
+thread_local! {
+    /// Where the products made on this thread (`matvec`) round what they read and what they give to bf16 by chance (`products_rounded`): the state of the chances. None: they do not.
+    static ROUNDED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// What `f` gives where every product it makes on this thread reads its input and gives its output in bf16, as an engine that stores both so does, each value rounded to one of its two
+/// neighbours by chance, the nearer the likelier (their mean is the value). `seed` names the chances: the same seed, the same sums. Rounding to the nearest is one draw of many, which can
+/// happen to move a model's logits hardly at all; the mean over several seeds is how far that rounding moves them. A check's.
+pub fn products_rounded<T>(seed: u64, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<u64>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ROUNDED.set(self.0);
+        }
+    }
+    let _back = Back(ROUNDED.replace(Some(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))));
+    f()
+}
+
+/// `v` as one of the two bf16 values beside it, by the next chance of `products_rounded`; a value that bf16 holds, and one that is not finite, as `bf16` gives it.
+fn by_chance(v: f32) -> f32 {
+    let bits = v.to_bits();
+    let (kept, cut) = (bits & 0xffff_0000, bits & 0xffff);
+    let Some(state) = ROUNDED.get().filter(|_| cut != 0 && v.is_finite()) else { return bf16(v) };
+    // (a linear congruential step; its high bits are the chance)
+    let next = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+    ROUNDED.set(Some(next));
+    f32::from_bits(if cut > (next >> 40) as u32 & 0xffff { kept + 0x1_0000 } else { kept })
 }
 
 /// The threads asked for (`set_threads`); 0: the computer's cores.
@@ -1587,6 +1622,27 @@ mod tests {
     use super::testing::{assert_close, Fixture};
     use super::*;
     use crate::runtime::kinds::{Decay, Linear, LinearKind, Norm};
+
+    /// The products' rounding by chance: a value bf16 holds stays, any other goes to one of its two neighbours and is itself by the mean, the same seed gives the same sums and
+    /// another seed others, and outside of it a product is the exact one.
+    #[test]
+    fn products_round_by_chance_to_the_two_neighbours() {
+        let (kept, between) = (1.5f32, f32::from_bits(1.5f32.to_bits() + 0x4000));
+        let above = f32::from_bits(1.5f32.to_bits() + 0x1_0000);
+        let drawn = products_rounded(1, || (0..4096).map(|_| (by_chance(kept), by_chance(-between))).collect::<Vec<_>>());
+        assert!(drawn.iter().all(|d| d.0 == kept && (d.1 == -kept || d.1 == -above)));
+        let up = drawn.iter().filter(|d| d.1 == -above).count() as f64 / 4096.0;
+        assert!((up - 0.25).abs() < 0.04, "{up}");
+        let w: Vec<f32> = (0..64 * 32).map(|i| ((i * 7919 % 1009) as f32 - 504.0) / 777.0).collect();
+        let x: Vec<f32> = (0..32).map(|i| ((i * 104_729 % 997) as f32 - 498.0) / 333.0).collect();
+        let exact = matvec(&w, 32, &x);
+        let by = |seed: u64| products_rounded(seed, || matvec(&w, 32, &x));
+        assert_eq!(by(1), by(1));
+        assert_ne!(by(1), by(2));
+        assert_ne!(by(1), exact);
+        assert!(by(1).iter().all(|y| y.to_bits() & 0xffff == 0));
+        assert_eq!(matvec(&w, 32, &x), exact);
+    }
 
     /// The message gate by hand (`message_gate`, Inkling 2 Mini's): an input and a message of four values through a gate of rank 2. The two are normed by
     /// their RMS (no weight) and rounded to bf16, side by side; the first product's two values are rounded to bf16; the input keeps one minus the tanh of

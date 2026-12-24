@@ -143,8 +143,12 @@ fn read_later(case: &str, e: &mut Dyn, prompt: &[u32], k: usize) -> Result<usize
     Ok(!good as usize)
 }
 
+/// The different tokens a reply holds more than, for its guesses to be some kept and some not.
+const WORDS: usize = 8;
+
 /// The case's random model with a draft head that often agrees with it (`agreeing`), so that the head's own guesses are kept, some and not all, and go on after a trial: the replies with as many guesses
-/// as pay, one after another, are the model's own. What pays is reckoned as if the head cost nothing (`Sched::heads_cost_nothing`): on so small a model its pass costs more than a step. How many failed.
+/// as pay, one after another, are the model's own. What pays is reckoned as if the head cost nothing (`Sched::heads_cost_nothing`): on so small a model its pass costs more than a step. Where greedy
+/// replies go round in a few tokens they are drawn, with a seed each. Where guesses were not both kept and refused, this says that it judged nothing, and fails. How many failed.
 fn agreed(case: &str, level: &str, k: usize) -> Result<usize> {
     use crate::conv::Gen;
     let dir = std::env::temp_dir().join(format!("glyd-usercheck-agreed-{case}-{}", std::process::id()));
@@ -153,14 +157,23 @@ fn agreed(case: &str, level: &str, k: usize) -> Result<usize> {
         let o = DynOpts { ctx: 1024, ..dyn_opts(level_layout(level)?) };
         let mut plain = load_dyn(case, &dir, &o, level)?;
         let vocab = plain.desc().vocab as u32;
-        let asks: Vec<(Vec<u32>, Reply)> = (0..4u32)
-            .map(|u| {
-                let params = crate::sampler::Params { temperature: 0.0, ..Default::default() };
+        let asks_at = |temperature: f32| -> Vec<(Vec<u32>, Reply)> {
+            let ask = |u: u32| {
+                let params = crate::sampler::Params { temperature, seed: u as u64 + 1, ..Default::default() };
                 let prompt = (0..13 + 7 * u).map(|i| 3 + (i * 7919 + u * 104_729) % (vocab - 3)).collect();
                 (prompt, Reply { params, max_new: 160, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 })
-            })
-            .collect();
-        let want = asks.iter().map(|(p, r)| plain.reply(p, r, &mut |_| true).map(|r| r.0)).collect::<Result<Vec<_>>>()?;
+            };
+            (0..4).map(ask).collect()
+        };
+        let several = |r: &[Vec<u32>]| r.iter().map(|r| r.iter().collect::<std::collections::HashSet<_>>().len()).min().unwrap_or(0);
+        let (mut asks, mut want, mut drawn) = (Vec::new(), Vec::new(), 0.0);
+        for t in [0.0, 1.0] {
+            (asks, drawn) = (asks_at(t), t);
+            want = asks.iter().map(|(p, r)| plain.reply(p, r, &mut |_| true).map(|r| r.0)).collect::<Result<Vec<_>>>()?;
+            if several(&want) > WORDS {
+                break;
+            }
+        }
         drop(plain);
         let mut e = load_drafting_dyn(case, &dir, &o, k)?;
         let mut s = sched(&mut e, 2)?;
@@ -168,14 +181,16 @@ fn agreed(case: &str, level: &str, k: usize) -> Result<usize> {
         s.heads_cost_nothing();
         let got = asks.iter().map(|a| Ok(replies_of(&mut s, std::slice::from_ref(a), 0, 0)?.remove(0))).collect::<Result<Vec<_>>>()?;
         let ([rounds, guessed, kept], trials, lost) = (s.stats.drafts, s.stats.trials, s.stats.follow_lost);
-        let words = want.iter().map(|r| r.iter().collect::<std::collections::HashSet<_>>().len()).min().unwrap_or(0);
-        let good = got == want && trials > 1 && lost == 0 && 4 * kept > rounds && kept < guessed && words > 8;
+        let words = several(&want);
+        let judged = 4 * kept > rounds && kept < guessed && words > WORDS;
+        let good = got == want && trials > 1 && lost == 0 && judged;
         println!(
             "{} {case}: a head that often agrees with its model: {} of {} replies the model's own, {kept} of {guessed} guesses kept in {rounds} rounds, {trials} trials of plain steps, {lost} rows the head \
-             lacked; {words} tokens apart at least in a reply",
+             lacked; {words} different tokens at least in a reply, drawn at a temperature of {drawn}{}",
             if good { "PASS" } else { "FAIL" },
             got.iter().zip(&want).filter(|(a, b)| a == b).count(),
-            want.len()
+            want.len(),
+            if judged { "" } else { "; its guesses are not both kept and refused, or its replies go round in a few tokens: this judged nothing" }
         );
         Ok(!good as usize)
     });

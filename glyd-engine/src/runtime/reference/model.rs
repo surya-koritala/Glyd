@@ -310,6 +310,9 @@ pub struct RefModel {
     pub p: Params,
     /// Where Some: `forward` adds the residual (every token's streams) after each block that ends a layer (a feed-forward), a check's view of each layer.
     pub record: Option<Vec<Vec<f32>>>,
+    /// The residual rounded to bf16 before each block and after the last, and a depth mix's partial sum after each block, as an engine that stores them so does
+    /// (a check's: how far that rounding alone moves the logits). False everywhere else.
+    pub rounds: bool,
     /// Each layer's description block and pass, as `layers` run them (`describe::Described::order`: a looped run's blocks again for each later pass).
     /// Empty where a model was put together by hand, whose layers are its blocks once.
     pub order: Vec<(usize, usize)>,
@@ -364,7 +367,7 @@ impl RefModel {
             Some(lp) => Self::passes(lp, layers, &desc, &final_norm, &p)?,
             None => layers,
         };
-        Ok(RefModel { final_norm, embed, head, layers, desc, p, record: None, order: d.order(), before: Vec::new(), slot: Slot::default() })
+        Ok(RefModel { final_norm, embed, head, layers, desc, p, record: None, rounds: false, order: d.order(), before: Vec::new(), slot: Slot::default() })
     }
 
     /// Each layer's description block and pass (`order`; a model put together by hand: its blocks once, each its own).
@@ -700,7 +703,10 @@ impl RefModel {
         // (the normed inputs of the blocks a later block reads, `Moe::input_of`: each token's, held when the block runs)
         let sources: std::collections::BTreeSet<usize> = self.layers.iter().filter_map(RefLayer::input_of).collect();
         let mut held: std::collections::BTreeMap<usize, Vec<Vec<f32>>> = std::collections::BTreeMap::new();
+        let rounds = self.rounds;
+        let stored = |x: &mut [f32]| x.iter_mut().filter(|_| rounds).for_each(|v| *v = super::bf16(*v));
         for b in 0..self.layers.len() {
+            stored(&mut x);
             seen(&mut x);
             if self.layers[b].enters.is_some() {
                 if n != 1 {
@@ -829,11 +835,15 @@ impl RefModel {
                 let input = l.gated(&input, &banks[t]).map_err(|e| e.context(format!("block {b}")))?;
                 let o = l.output(seqs[t], pos[t], tokens[t], &input)?;
                 dt.add(&o);
+                if let Some(sum) = dt.partial.as_mut() {
+                    stored(sum);
+                }
             }
         }
         if parallel.is_some() {
             return err("the last block is a parallel block, whose normed input no block after it reads");
         }
+        stored(&mut x);
         seen(&mut x);
         let mut out = Vec::with_capacity(tokens.len());
         let from = if rows == Rows::Last { tokens.len().saturating_sub(1) } else { 0 };
@@ -1077,6 +1087,7 @@ mod tests {
             layers,
             p: Params::new(),
             record: None,
+            rounds: false,
             before: Vec::new(),
             slot: Slot::default(),
             order: Vec::new(),
@@ -1235,6 +1246,7 @@ mod tests {
             layers,
             p: Params::new(),
             record: None,
+            rounds: false,
             before: Vec::new(),
             slot: Slot::default(),
             order: Vec::new(),

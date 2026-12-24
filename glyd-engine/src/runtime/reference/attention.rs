@@ -16,7 +16,8 @@ use crate::runtime::kinds::{Attn, AttnRounding, Dash, GateFrom, IndexForm, Index
 /// raw; the block-max indexer's: normed and rotated at the token's position), and how near the last query's picks were to another (`ffn::margin`).
 /// With the block-max indexer, where a check asks: `take`, a list a KV head of the picks of the queries to come, each query's in turn, in the place of
 /// that index head's own (another engine's: the entries the head's queries attend to; an empty list, or none left: the head's own); and `picked`, a
-/// list a KV head of each query's record in turn (`mla::Picked`: the entries taken, the head's own, its blocks' scores).
+/// list a KV head of each query's record in turn (`mla::Picked`: the entries taken, the head's own, its blocks' scores). An indexer that makes one choice
+/// for every head (Ibis's, DASH's router) has the first list of each alone.
 #[derive(Default)]
 pub struct KvCache {
     pub pos: Vec<u32>,
@@ -64,8 +65,8 @@ type Rot<'a> = Option<(&'a Rope, (Vec<f32>, f32))>;
 /// the mean of its tokens' raw keys (rounded where the attention rounds), normed by `knorm` (role `index_k_norm`) and rotated at the
 /// pool's first position, a pool's score sum_h relu(q_h . key) / sqrt(head_dim) with `q` the normed and rotated index queries; then the
 /// tokens of the incomplete last pool (transformers' `Qwen4ExpTextQSAIndexer`). Equal scores keep the earlier pool. With the picks, how near
-/// the choice was to another.
-pub fn mean_picks(
+/// the choice was to another, and each complete pool's score (none where every one is kept).
+fn mean_picks(
     ix: &Indexer,
     knorm: &Norm,
     p: &Params,
@@ -75,11 +76,11 @@ pub fn mean_picks(
     rot: &Rot,
     r16: &dyn Fn(f32) -> f32,
     rope16: RopeArith,
-) -> Result<(Vec<usize>, f32)> {
+) -> Result<super::mla::Picked> {
     let (b, dim) = (ix.block.max(1), ix.head_dim);
     let (pools, keep) = (seen.len() / b, ix.top_k / b);
     if pools <= keep {
-        return Ok((seen.to_vec(), f32::INFINITY));
+        return Ok(super::mla::Picked { picks: seen.to_vec(), own: seen.to_vec(), gap: f32::INFINITY, score: Vec::new(), block: b });
     }
     if c.ikey.len() != c.pos.len() || q.len() != ix.heads * dim {
         return err(format!(
@@ -108,7 +109,7 @@ pub fn mean_picks(
     ord.sort_unstable();
     let mut out: Vec<usize> = ord.iter().flat_map(|&j| seen[j * b..(j + 1) * b].iter().copied()).collect();
     out.extend_from_slice(&seen[pools * b..]);
-    Ok((out, super::ffn::margin(&score, keep)))
+    Ok(super::mla::Picked { picks: out.clone(), own: out, gap: super::ffn::margin(&score, keep), score, block: b })
 }
 
 /// Which of the cache entries `seen` (in order) each KV head's queries attend to with the block-max indexer (`IndexForm::Max`; `q` the normed and rotated
@@ -948,8 +949,8 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         true => (0..nk).map(|h| c.take.get_mut(h).and_then(|t| t.pop_front()).filter(|t| !t.is_empty())).collect(),
         false => Vec::new(),
     };
-    // (and a check's blocks for this query in the place of DASH's router's own)
-    let dash_given: Option<Vec<usize>> = match idash.is_some() {
+    // (and a check's one list for this query, whatever the head: in the place of DASH's router's own blocks, or of the entries Ibis's indexer picks)
+    let one_given: Option<Vec<usize>> = match idash.is_some() || iq.is_some() {
         true => c.take.get_mut(0).and_then(|t| t.pop_front()).filter(|t| !t.is_empty()),
         false => None,
     };
@@ -987,7 +988,7 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     let (mut biases, mut dash_read): (Option<Vec<f32>>, Option<DashRead>) = (None, None);
     let dash = match &idash {
         Some((ix, d, q, windowed)) => {
-            let read = dash_picks_taking(ix, d, p.vec("index_cls")?, src, q, pos, src.prompt.filter(|_| *windowed), dash_given.as_deref())?;
+            let read = dash_picks_taking(ix, d, p.vec("index_cls")?, src, q, pos, src.prompt.filter(|_| *windowed), one_given.as_deref())?;
             if read.picks.iter().any(|j| !seen.contains(j)) {
                 return err(format!("attention: a DASH router's keys at position {pos} that its window does not hold"));
             }
@@ -1008,8 +1009,16 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     let (picked, margin) = match (iq, by_head) {
         _ if dash.is_some() => dash.unwrap_or_default(),
         (Some((ix, inorm, q)), _) => {
-            let (seen, margin) = mean_picks(ix, &inorm, p, src, &seen, &q, &rot, &r16, rope16)?;
-            (vec![seen], margin)
+            let mut rec = mean_picks(ix, &inorm, p, src, &seen, &q, &rot, &r16, rope16)?;
+            if let Some(t) = one_given {
+                if t.iter().any(|j| !seen.contains(j)) || t.windows(2).any(|w| w[0] >= w[1]) {
+                    return err(format!("attention: picks {t:?} given at position {pos}: entries the query sees, in order"));
+                }
+                rec.picks = t;
+            }
+            let out = (vec![rec.picks.clone()], rec.gap);
+            records = Some(vec![rec]);
+            out
         }
         (None, Some(mut each)) => {
             for (h, (rec, t)) in each.iter_mut().zip(given).enumerate() {
@@ -1499,9 +1508,22 @@ mod tests {
         want.sort_unstable();
         want.push(8);
         let got =
-            mean_picks(a.indexer.as_ref().unwrap(), &n, &p, &c, &(0..9).collect::<Vec<_>>(), &q, &Some((&r, (inv, af))), &|v| v, RopeArith::F32).unwrap().0;
+            mean_picks(a.indexer.as_ref().unwrap(), &n, &p, &c, &(0..9).collect::<Vec<_>>(), &q, &Some((&r, (inv, af))), &|v| v, RopeArith::F32).unwrap().own;
         assert_eq!(got, want);
         assert!(c.margin.is_finite() && c.margin > 0.0);
+        // (a check's own picks for the last query are taken for every head, and recorded beside the indexer's: another output than on its own picks, the same output where they are its own)
+        let given = |last: Vec<usize>| {
+            let take = vec![(0..8).map(|_| Vec::new()).chain([last]).collect::<std::collections::VecDeque<Vec<usize>>>()];
+            let mut c = KvCache { take, picked: Some(vec![Vec::new()]), ..KvCache::default() };
+            let out = (0..9).map(|t| step(&a, &p, &mut c, &xs[t * 32..][..32], t as u32).unwrap()).last().unwrap();
+            (out, c.picked.unwrap()[0].clone())
+        };
+        let other: Vec<usize> = (0..8).filter(|e| !want.contains(e)).chain([8]).collect();
+        let ((own, _), (same, _), (apart, rec)) = (given(Vec::new()), given(want.clone()), given(other.clone()));
+        assert_eq!(own, same);
+        assert_ne!(own, apart);
+        assert_eq!((rec.len(), &rec[8].picks, &rec[8].own, rec[8].score.len(), rec[8].block), (9, &other, &want, 4, 2));
+        assert!(rec[0].score.is_empty() && rec[0].picks == [0]);
     }
 
     /// The block-max indexer's choice on keys of one channel, by hand: blocks of 2 positions, 2 kept, the query's own among them. Head 0 (q = 1) scores

@@ -220,7 +220,7 @@ impl Judge {
     }
 }
 
-/// What a comparison of `round_check` is held to: every bit; the kind's bound (`BESIDE_KL`), or past it a near tie of a router or an indexer shown to have been taken the other way (`Judge`);
+/// What a comparison of `round_check` is held to: every bit; the kind's bound (`BESIDE_KL`), or past it a choice of a router or an indexer shown to have gone the other way (`by_reference`, `Judge`);
 /// or nothing, its figures printed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Hold {
@@ -228,14 +228,3 @@ pub(super) enum Hold {
     Bound,
     Counted,
 }
-
-/// The random models whose rows part further than `Hold::Bound` lets them in a pass of more than 16 rows: an open point (issue #1752), so their lines say OPEN and are not failures, up to a
-/// largest KL of each one's own, a little above what an L4 showed on 2026-12-24. Past it the line is a failure as any other's, so a change for the worse is seen. A case leaves the list when it holds,
-/// and none is added for a change that made it part. Beside each: where it parts first.
-pub(super) const OPEN_PAST_16: [(&str, f64, &str); 5] = [
-    ("kimi", 7e-2, "the third layer's router chooses another expert, by a margin of 1.9e-2"),
-    ("kimi-dsa", 1e-1, "the eighth layer's indexer picks another pool, by a margin of 2.4e-2"),
-    ("deepseek-v4", 1.4e-2, "the second layer's indexer picks another pool, by a margin of 2.6e-2"),
-    ("deepseek-v41", 5.2e-4, "prompts read in one pass are past the bound with no choice made apart"),
-    ("ling", 3.1e-2, "the third layer's router chooses another group of experts, a margin that is not measured"),
-];

@@ -146,6 +146,7 @@ fn exactly(dir: &std::path::Path, texts: &[(Vec<u32>, usize)]) -> Result<Vec<Exa
         layers: Vec::new(),
         p: roles(&d.extra)?,
         record: None,
+        rounds: false,
         order: Vec::new(),
         before: Vec::new(),
         slot: model::Slot::default(),

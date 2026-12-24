@@ -481,7 +481,14 @@ Two details the records found that the policy keeps:
   the host computes some experts' pairs (the expert cache's cpu, split and auto modes, the codebook cache): the host sums a pair in another
   order than the GPU, and which pairs it takes turns on the call and on the places' state, so the checks (`usercheck`, `keepcheck`,
   `roundcheck`) hold such a row to the row alone at the kind's lossless bound unless the first discrete choice the two runs made apart in its
-  sequence's history (an expert route, an indexer's pick of pools) is a near tie (below 1e-2 on each run's own input): then it is reported. So the
+  sequence's history (an expert route, an indexer's pick of pools) is a near tie (below 1e-2 on each run's own input): then it is reported. Past 16
+  rows on a random model `roundcheck` does not stop at the near tie: the CPU reference runs the sequence with the picks each of the two runs made. Every pick
+  must be the one the run's own input gives. The logits' distance from the reference is measured in what the reference itself moves when what every product reads and gives is
+  rounded to bf16 by chance (the mean of five such runs), a unit for each row: at most 2 of them by the median of a case's rows, at most an eighth of the rows past 6, and at most
+  64 for one row (`glyd-engine/src/logits/by_reference.rs`). It sees an error several times the size of rounding in many rows, and a row whose choices are another's. One bad row in a whole case whose choices are
+  right passes under 64 units: for experts `moecheck` holds each row bit for bit to the same row in smaller calls. An error of a last place or two is for the kernels' own tests and `logitscheck`. The same holds between two long passes: past 64 rows a product runs in blocks of 256 rows and cuts its matrix into as many parts as fill the GPU's last
+  wave of blocks, so one block of rows more can change the number of parts and with it the order of the sums. `roundcheck CASE --across N` reads one prompt in one pass of N + 16 tokens and in passes
+  of N and 16, and holds each reading to the reference by its own picks (`glyd-engine/src/logits/across.rs`). So the
   round that is one step re-rolls that rounding for a reply whenever a prompt runs beside it; so does decoding beside more than 16
   others, and so does cutting a prompt into other chunks (the same 224 to 376 token prompt alone, in chunks of 7 to 127 against one
   pass: 0.0008 to 0.05, and 0.36 at one place where it ends).
