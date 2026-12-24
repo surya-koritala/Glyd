@@ -537,7 +537,7 @@ fn cuts(dy: &mut Dyn, id: &str, most: usize, vocab: usize) -> Result<Option<std:
                 let (slot, kc, vc) = (dy.seq, dy.kc.ptr, dy.vc.ptr);
                 let mut row0 = 0;
                 for &(start, rows) in *parts {
-                    dy.parts.push(super::rows::Part { slot, row0, rows, start, kc, vc, states: Vec::new(), to: None });
+                    dy.parts.push(super::rows::Part { slot, row0, rows, start, kc, vc, states: Vec::new(), to: None, word: 0 });
                     row0 += rows;
                 }
                 let ran = dy.kc_parts(l, first..first + 3);
