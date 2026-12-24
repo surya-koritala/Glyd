@@ -59,10 +59,10 @@ pub(super) fn runtime(name: &'static str) -> std::io::Result<tokio::runtime::Run
 }
 
 /// `build`'s runtime, built on a thread of its own and waited for `within` at most. Where the system refuses one of a runtime's threads, tokio's start panics, and with one thread started
-/// already it then waits for that one for ever: a server that cannot have its threads says so and does not stand still.
+/// already it then waits for that one for ever: a server that cannot have its threads says so and does not stand still. (No crash, here and in `on_a_thread`: none is recorded.)
 fn started<T: Send + 'static>(build: impl FnOnce() -> std::io::Result<T> + Send + 'static, within: Duration) -> std::io::Result<T> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new().name("glyd-start".into()).spawn(move || drop(tx.send(build()))).map_err(no_threads)?;
+    std::thread::Builder::new().name("glyd-start".into()).spawn(move || drop(tx.send(crate::crash::expected(build)))).map_err(no_threads)?;
     rx.recv_timeout(within).unwrap_or_else(|e| Err(no_threads(e)))
 }
 
@@ -113,7 +113,8 @@ fn on_a_thread<T: Send + 'static>(take: T, run: impl FnOnce(T) + Send + 'static)
             run(t);
         }
     };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(tokio::task::spawn_blocking(work)))) {
+    let hand = || crate::crash::expected(|| drop(tokio::task::spawn_blocking(work)));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(hand)) {
         Ok(()) => Ok(()),
         Err(_) => Err(cell.lock().ok().and_then(|mut g| g.take())),
     }
@@ -698,7 +699,8 @@ mod tests {
         assert!(refused(started(move || Ok(held.recv().map_or(1, |_| 2)), Duration::from_millis(50))));
         assert!(t.elapsed() < Duration::from_secs(30));
         drop(hold);
-        assert_eq!(started(|| Ok(3), Duration::from_secs(60)).unwrap(), 3);
+        // (a panic of the start is caught on purpose: `crash` writes none of it down)
+        assert!(started(|| Ok(crate::crash::is_expected()), Duration::from_secs(60)).unwrap());
         let own = started::<u8>(|| Err(std::io::ErrorKind::AddrInUse.into()), Duration::from_secs(60));
         assert_eq!(own.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
     }
