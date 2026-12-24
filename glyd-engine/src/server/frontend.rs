@@ -49,7 +49,10 @@ const STARTS_WITHIN: Duration = Duration::from_secs(10);
 
 /// What is said where the system refuses a thread, for `_why`.
 pub(super) fn no_threads<E>(_why: E) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::WouldBlock, "the system gives this process no more threads (its limit of processes: `ulimit -u`, or a container's pids limit)")
+    std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "the system gives this process no more threads (its limit of processes: `ulimit -u`, or a container's pids limit)",
+    )
 }
 
 /// A listener's runtime, its threads named `name`: two of them, and what answers requests beside.
