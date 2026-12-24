@@ -21,7 +21,7 @@
 //! A block is found only by its name, which hashes its scope's root (a request's `cache_salt`: `kv::block_root`) with every token before it: a request of another
 //! scope never finds it. Where a recurrent model needs its states at the place it goes on from, only a block stored with them is a place to go on from (`resume`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -70,6 +70,17 @@ struct Entry {
     depth: u32,
     used: u64,
     pinned: bool,
+    /// Whether a prompt had it back (`take`).
+    read: bool,
+}
+
+/// A block's place in the order eviction takes them: the least recently used first, then a reply's before a prompt's, then the deepest.
+type Order = (u64, bool, std::cmp::Reverse<u32>, u128);
+
+impl Entry {
+    fn order(&self, key: u128) -> Order {
+        (self.used, self.part == Part::Prompt, std::cmp::Reverse(self.depth), key)
+    }
 }
 
 /// What the store has done since it was made.
@@ -82,6 +93,9 @@ pub struct HostStats {
     pub evicted: u64,
     pub refused: u64,
     pub declined: u64,
+    /// The bytes put in, and the blocks evicted that no prompt had back: what the copies out cost, and how much of it was for nothing.
+    pub stored_bytes: u64,
+    pub unread: u64,
 }
 
 /// The bytes a segment of the store's memory for images is made in (more where one image is larger: it has a segment of its own), and the alignment of an image
@@ -186,6 +200,9 @@ pub struct HostPages {
     map: HashMap<u128, Entry>,
     /// The blocks held after each name (by their parent's name, held or not: a block may come before its parent, a chain's pages being taken back from its end).
     kids: HashMap<u128, u32>,
+    /// The blocks eviction may take (no block after them held, not pinned), in its order: a full store lets one go for each it takes in, and a look through
+    /// all of them each time was a millisecond of the step's thread at 18,000 blocks.
+    leaves: BTreeSet<Order>,
     clock: u64,
     removed: Vec<u128>,
     images: Images,
@@ -201,6 +218,7 @@ impl HostPages {
             held: 0,
             map: HashMap::new(),
             kids: HashMap::new(),
+            leaves: BTreeSet::new(),
             clock: 0,
             removed: Vec::new(),
             images: Images::default(),
@@ -234,7 +252,7 @@ impl HostPages {
     /// The blocks by name of a store before this one (`named_only`), in place of what this one holds: within this one's limit, the least recently used
     /// evicted past it. A block is found by its name whichever step copied it out, where the steps are of one model at one level (`ModelStep::host_form`).
     pub fn take_in(&mut self, from: HostPages) {
-        (self.held, self.map, self.kids, self.clock) = (from.held, from.map, from.kids, from.clock);
+        (self.held, self.map, self.kids, self.leaves, self.clock) = (from.held, from.map, from.kids, from.leaves, from.clock);
         while self.held > self.limit && self.evict_one(None) {}
     }
 
@@ -346,11 +364,21 @@ impl HostPages {
         self.clock += 1;
     }
 
+    /// Whether block `key` is held without the states `block` brings: a recurrent model's block whose states were gone when it was first copied.
+    pub fn lacks_states(&self, key: u128, block: &HostBlock) -> bool {
+        block.states.is_some() && self.map.get(&key).is_some_and(|e| e.block.states.is_none())
+    }
+
     /// Block `key` (after `parent`; None: its sequence's first) kept, of `part`: true where it is stored now, false where it was held already (it is touched).
     /// Err, why it is refused: bigger than the store, or the room is held by blocks that cannot go (pinned, or with blocks after them that cannot).
     pub fn put(&mut self, key: u128, parent: Option<u128>, part: Part, block: HostBlock) -> Result<bool, String> {
-        if let Some(e) = self.map.get_mut(&key) {
-            e.used = self.clock;
+        // (taken out for the one that has them; told as gone where that one finds no room)
+        let whole = self.lacks_states(key, &block);
+        if whole {
+            self.remove(key);
+        }
+        if self.contains(key) {
+            self.touch(key);
             return Ok(false);
         }
         let size = block.size();
@@ -374,17 +402,32 @@ impl HostPages {
         let depth = parent.and_then(|p| self.map.get(&p)).map_or(0, |p| p.depth + 1);
         if let Some(p) = parent {
             *self.kids.entry(p).or_insert(0) += 1;
+            self.change(p, |_| ());
         }
         self.held += size;
-        self.map.insert(key, Entry { block: Arc::new(block), parent, part, depth, used: self.clock, pinned: false });
+        self.map.insert(key, Entry { block: Arc::new(block), parent, part, depth, used: self.clock, pinned: false, read: false });
+        self.change(key, |_| ());
+        if whole {
+            self.removed.retain(|&k| k != key);
+        }
         self.stats.stored += 1;
+        self.stats.stored_bytes += size;
         Ok(true)
     }
 
     /// Block `key` used now, where it is held (a block the GPU let go again that the store holds already).
     pub fn touch(&mut self, key: u128) {
-        if let Some(e) = self.map.get_mut(&key) {
-            e.used = self.clock;
+        let clock = self.clock;
+        self.change(key, |e| e.used = clock);
+    }
+
+    /// Block `key`, where it is held, changed by `f`, with its place among the blocks eviction may take (`leaves`) what it is after that.
+    fn change(&mut self, key: u128, f: impl FnOnce(&mut Entry)) {
+        let Some(e) = self.map.get_mut(&key) else { return };
+        self.leaves.remove(&e.order(key));
+        f(e);
+        if !e.pinned && !self.kids.contains_key(&key) {
+            self.leaves.insert(e.order(key));
         }
     }
 
@@ -413,12 +456,12 @@ impl HostPages {
     /// shared, not a copy of its bytes (a copy of a conversation's blocks was a second pass over them before the one that loads them); one the store lets go
     /// while it is being loaded lives until the load drops it.
     pub fn take(&mut self, keys: &[u128]) -> Vec<Arc<HostBlock>> {
-        let clock = self.clock;
         let out: Vec<Arc<HostBlock>> = keys
             .iter()
-            .filter_map(|k| {
-                let e = self.map.get_mut(k)?;
-                e.used = clock;
+            .filter_map(|&k| {
+                self.touch(k);
+                let e = self.map.get_mut(&k)?;
+                e.read = true;
                 Some(e.block.clone())
             })
             .collect();
@@ -428,20 +471,20 @@ impl HostPages {
 
     /// Block `key` kept whatever room is wanted (`on`), or let go to eviction again: what a sequence waits on while it is off the GPU.
     pub fn pin(&mut self, key: u128, on: bool) {
-        if let Some(e) = self.map.get_mut(&key) {
-            e.pinned = on;
-        }
+        self.change(key, |e| e.pinned = on);
     }
 
     /// Block `key` taken out of the store, where it is held.
     pub fn remove(&mut self, key: u128) -> Option<Arc<HostBlock>> {
         let e = self.map.remove(&key)?;
+        self.leaves.remove(&e.order(key));
         self.held -= e.block.size();
         if let Some(p) = e.parent {
             if let Some(n) = self.kids.get_mut(&p) {
                 *n -= 1;
                 if *n == 0 {
                     self.kids.remove(&p);
+                    self.change(p, |_| ());
                 }
             }
         }
@@ -457,14 +500,10 @@ impl HostPages {
     /// The block eviction takes next, not `keep`: a leaf (no block after it held) that is not pinned; the least recently used, then a reply's before a prompt's, then
     /// the deepest. False where there is none.
     fn evict_one(&mut self, keep: Option<u128>) -> bool {
-        let victim = self
-            .map
-            .iter()
-            .filter(|(k, e)| !e.pinned && Some(**k) != keep && !self.kids.contains_key(k))
-            .min_by_key(|(k, e)| (e.used, e.part == Part::Prompt, std::cmp::Reverse(e.depth), **k))
-            .map(|(k, _)| *k);
+        let victim = self.leaves.iter().map(|o| o.3).find(|&k| Some(k) != keep);
         match victim {
             Some(k) => {
+                self.stats.unread += self.map.get(&k).is_some_and(|e| !e.read) as u64;
                 self.remove(k);
                 self.stats.evicted += 1;
                 true
@@ -500,12 +539,13 @@ pub struct Rates {
     pub back: (f64, f64),
 }
 
-/// A step's own copies to the host and back (`sched::ModelStep::host_copies`): the blocks whose copy to the host is still owed, the blocks a step waited for
-/// the copy of before it could write them (the rest were copied beside a step's work, or ahead), and the rates.
+/// A step's own copies to the host and back (`sched::ModelStep::host_copies`): the blocks whose copy to the host is still owed or on its way, the blocks a step
+/// waited for the copy of before it could write them (the rest were copied beside the steps), those that left without a copy, and the rates.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Copies {
     pub owed: usize,
     pub waited: u64,
+    pub uncopied: u64,
     pub rates: Rates,
 }
 
@@ -568,10 +608,10 @@ pub fn pays(copy: Option<f64>, tokens: usize, pass_tokens: u64, pass_ns: u64) ->
     copy < MARGIN * again
 }
 
-/// The host tier's figures as the scheduler's rounds leave them (one scheduler a context), for /stats and /metrics: the limit (0: off), the bytes and blocks held,
-/// and the blocks stored, returned and evicted since the start; the copies back declined for their price, the blocks whose copy to the host is still owed,
-/// those a step waited for the copy of, and the rates the copies have gone at (bytes a second, 0 before any); with why the tier is off where a model's engine
-/// cannot copy its blocks to the host.
+/// The host tier's figures as the scheduler's rounds leave them (one scheduler a context), for /stats and /metrics: the limit (0: off), the bytes and blocks
+/// held, and the blocks stored, returned and evicted since the start; the copies back declined for their price, the blocks whose copy to the host is still owed,
+/// those a step waited for the copy of and those that left without one, and the rates the copies have gone at (bytes a second, 0 before any); with why the tier
+/// is off where a model's engine cannot copy its blocks to the host.
 pub struct Gauges {
     pub limit: AtomicU64,
     pub held: AtomicU64,
@@ -581,8 +621,11 @@ pub struct Gauges {
     pub evicted: AtomicU64,
     pub refused: AtomicU64,
     pub declined: AtomicU64,
+    pub stored_bytes: AtomicU64,
+    pub unread: AtomicU64,
     pub owed: AtomicU64,
     pub waited: AtomicU64,
+    pub uncopied: AtomicU64,
     pub out_rate: AtomicU64,
     pub back_rate: AtomicU64,
     /// The sequences sent back for room whose images the store holds, and the bytes of memory it holds for them.
@@ -608,8 +651,11 @@ impl Gauges {
             evicted: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             declined: AtomicU64::new(0),
+            stored_bytes: AtomicU64::new(0),
+            unread: AtomicU64::new(0),
             owed: AtomicU64::new(0),
             waited: AtomicU64::new(0),
+            uncopied: AtomicU64::new(0),
             out_rate: AtomicU64::new(0),
             back_rate: AtomicU64::new(0),
             images: AtomicU64::new(0),
@@ -628,6 +674,8 @@ impl Gauges {
         self.evicted.store(h.stats.evicted, Relaxed);
         self.refused.store(h.stats.refused, Relaxed);
         self.declined.store(h.stats.declined, Relaxed);
+        self.stored_bytes.store(h.stats.stored_bytes, Relaxed);
+        self.unread.store(h.stats.unread, Relaxed);
         self.images.store(h.images() as u64, Relaxed);
         self.image_bytes.store(h.image_bytes(), Relaxed);
     }
@@ -636,6 +684,7 @@ impl Gauges {
     pub fn set_copies(&self, c: &Copies) {
         self.owed.store(c.owed as u64, Relaxed);
         self.waited.store(c.waited, Relaxed);
+        self.uncopied.store(c.uncopied, Relaxed);
         self.out_rate.store(c.rates.out_rate().unwrap_or(0.0) as u64, Relaxed);
         self.back_rate.store(if c.rates.back.1 > 0.0 { c.rates.back.0 / c.rates.back.1 } else { 0.0 } as u64, Relaxed);
     }
@@ -650,7 +699,7 @@ impl Gauges {
             return String::new();
         }
         format!(
-            ",\"kv_host\":{{\"state\":\"on\",\"limit_bytes\":{limit},\"held_bytes\":{},\"blocks\":{},\"stored\":{},\"returned\":{},\"evicted\":{},\"refused\":{},\"declined\":{},\"owed\":{},\"waited\":{},\"out_bytes_per_s\":{},\"back_bytes_per_s\":{},\"images\":{},\"image_bytes\":{}}}",
+            ",\"kv_host\":{{\"state\":\"on\",\"limit_bytes\":{limit},\"held_bytes\":{},\"blocks\":{},\"stored\":{},\"returned\":{},\"evicted\":{},\"refused\":{},\"declined\":{},\"stored_bytes\":{},\"unread\":{},\"owed\":{},\"waited\":{},\"uncopied\":{},\"out_bytes_per_s\":{},\"back_bytes_per_s\":{},\"images\":{},\"image_bytes\":{}}}",
             self.held.load(Relaxed),
             self.blocks.load(Relaxed),
             self.stored.load(Relaxed),
@@ -658,8 +707,11 @@ impl Gauges {
             self.evicted.load(Relaxed),
             self.refused.load(Relaxed),
             self.declined.load(Relaxed),
+            self.stored_bytes.load(Relaxed),
+            self.unread.load(Relaxed),
             self.owed.load(Relaxed),
             self.waited.load(Relaxed),
+            self.uncopied.load(Relaxed),
             self.out_rate.load(Relaxed),
             self.back_rate.load(Relaxed),
             self.images.load(Relaxed),
@@ -757,6 +809,48 @@ mod tests {
         assert_eq!(p.take_removed(), vec![5]);
     }
 
+    /// Whatever is put, touched, taken out, given out and pinned, eviction takes the block a look through all of them finds: of those with no block after them
+    /// held and not pinned, the least recently used, then a reply's before a prompt's, then the deepest.
+    #[test]
+    fn eviction_takes_what_a_look_through_every_block_finds() {
+        let mut h = HostPages::new(4_000);
+        let mut x = 0x9E37_79B9u64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut gone = 0;
+        for _ in 0..4_000 {
+            let key = 1 + next(120) as u128;
+            match next(8) {
+                0 => h.tick(),
+                1 => h.touch(key),
+                2 => drop(h.take(&[key, key / 2])),
+                3 => h.pin(key, next(3) == 0),
+                4 => drop(h.remove(key)),
+                5 => {
+                    let want = h
+                        .map
+                        .iter()
+                        .filter(|(k, e)| !e.pinned && !h.kids.contains_key(k))
+                        .min_by_key(|(k, e)| (e.used, e.part == Part::Prompt, std::cmp::Reverse(e.depth), **k))
+                        .map(|(k, _)| *k);
+                    let _ = h.take_removed();
+                    assert_eq!(h.evict_one(None), want.is_some());
+                    assert_eq!(h.take_removed(), want.into_iter().collect::<Vec<_>>());
+                    gone += want.is_some() as usize;
+                }
+                _ => {
+                    let part = if next(2) == 0 { Part::Prompt } else { Part::Reply };
+                    let _ = h.put(key, (key > 1).then_some(key / 2), part, block(50 + next(100) as usize));
+                }
+            }
+        }
+        assert!(gone > 100 && h.stats.evicted > gone as u64, "{gone} evicted here, {} in all", h.stats.evicted);
+    }
+
     /// A block is found by the names of its scope alone: the same tokens in another scope (another `cache_salt`) find nothing. Where the model needs its states to go on,
     /// only a block stored with them is a place to go on from.
     #[test]
@@ -770,6 +864,21 @@ mod tests {
         }
         assert_eq!((h.run(&mine), h.run(&theirs), h.run(&crate::kv::block_names(crate::kv::block_root(0), &toks))), (4, 0, 0));
         assert_eq!((h.resume(&mine, false), h.resume(&mine, true), h.resume(&mine[2..], true)), (4, 2, 0));
+    }
+
+    /// A block kept without its states has them from the copy that brings them, in its place and not told as gone; one that has them is left as it is; and where the
+    /// states find no room the block is gone and told so.
+    #[test]
+    fn a_block_kept_without_its_states_has_them_from_a_later_copy() {
+        let with = |n: usize| HostBlock { form: Form::Bf16, bytes: vec![7; 40], states: Some(vec![9; n]) };
+        let mut h = HostPages::new(100);
+        put_chain(&mut h, &[1, 2], None, Part::Prompt, 40);
+        assert!(!h.put(2, Some(1), Part::Prompt, block(40)).unwrap() && h.lacks_states(2, &with(20)) && !h.lacks_states(3, &with(20)));
+        assert_eq!(h.put(2, Some(1), Part::Prompt, with(20)), Ok(true));
+        assert_eq!((h.resume(&[1, 2], true), h.held(), h.take_removed()), (2, 100, vec![]));
+        assert_eq!((h.put(2, Some(1), Part::Prompt, with(20)), h.lacks_states(2, &with(20))), (Ok(false), false));
+        assert!(h.put(1, None, Part::Prompt, with(70)).is_err());
+        assert_eq!((h.contains(1), h.take_removed()), (false, vec![1]));
     }
 
     /// The ranges of the images' memory: first fit, a range given back joined to its free neighbours in its segment (never across segments), and every byte had again.

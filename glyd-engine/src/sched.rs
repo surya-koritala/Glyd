@@ -331,9 +331,10 @@ pub trait ModelStep {
     fn load_host_block(&mut self, _page: i32, _block: &crate::kv_host::HostBlock) -> Result<bool> {
         Ok(false)
     }
-    /// A slot step that finds blocks by name (`shares_starts`): from now on (`on`) each named block it lets go for another use is copied to the host first, in the
-    /// form it holds it (with a recurrent model's states where they are kept at its end), for `host_spilled` to give to the host tier; off, they are let go as before.
-    fn host_spill(&mut self, _on: bool) {}
+    /// A slot step that finds blocks by name (`shares_starts`): from now on each named block it lets go for another use is copied to the host first, in the
+    /// form it holds it (with a recurrent model's states where they are kept at its end), for `host_spilled` to give to the host tier, of `limit` bytes; 0: they are
+    /// let go as before.
+    fn host_spill(&mut self, _limit: u64) {}
     /// The named blocks a slot step copied to the host since the last call (`host_spill`): each one's name and its bytes.
     fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
         Vec::new()
@@ -1041,8 +1042,8 @@ impl ModelStep for &mut dyn ModelStep {
     fn load_host_block(&mut self, page: i32, block: &crate::kv_host::HostBlock) -> Result<bool> {
         (**self).load_host_block(page, block)
     }
-    fn host_spill(&mut self, on: bool) {
-        (**self).host_spill(on)
+    fn host_spill(&mut self, limit: u64) {
+        (**self).host_spill(limit)
     }
     fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
         (**self).host_spilled()
@@ -2212,7 +2213,7 @@ impl<B: ModelStep> Sched<B> {
     /// (`kv_host::Gauges::off`).
     pub fn host_tier(mut self, limit: u64) -> Sched<B> {
         if self.host.take().is_some() && self.free.is_some() {
-            self.be.host_spill(false);
+            self.be.host_spill(0);
         }
         self.store.set_named_limit(0);
         let g = &self.rt.figures.kv_host;
@@ -2224,7 +2225,7 @@ impl<B: ModelStep> Sched<B> {
             (true, Some(_)) if !self.names() => crate::kv_host::NOT_BY_NAME,
             (slots, Some(bytes)) => {
                 if slots {
-                    self.be.host_spill(true);
+                    self.be.host_spill(limit);
                 }
                 self.store.set_named_limit(limit);
                 self.host = Some(HostTier { bytes, rates: Default::default(), named: Default::default(), late: Default::default() });
@@ -4150,7 +4151,7 @@ impl<B: ModelStep> Sched<B> {
         let Some(h) = self.host.as_mut().filter(|_| self.free.is_some()) else { return };
         for (key, block) in self.be.host_spilled() {
             let late = h.late.remove(&key);
-            if self.store.contains(key) {
+            if self.store.contains(key) && !self.store.lacks_states(key, &block) {
                 self.store.touch(key);
                 continue;
             }
@@ -4161,6 +4162,10 @@ impl<B: ModelStep> Sched<B> {
             if self.store.put(key, parent, part, block).unwrap_or(false) && self.rt.kv_events.is_some() {
                 self.kv_out.push(crate::kv_events::Event::Stored { blocks: vec![key], parent, tokens, medium: crate::kv_events::Medium::Cpu });
             }
+        }
+        // (a block that was owed and left without a copy after all: what it was named with goes too)
+        if h.late.len() > self.be.host_copies().map_or(0, |c| c.owed) {
+            h.late.retain(|k, _| self.be.host_owes(*k));
         }
     }
 
@@ -10442,8 +10447,8 @@ pub(crate) mod tests {
         fn host_block_bytes(&self) -> Option<usize> {
             self.name_cap.map(|_| 4 * PAGE)
         }
-        fn host_spill(&mut self, on: bool) {
-            self.hosting = on;
+        fn host_spill(&mut self, limit: u64) {
+            self.hosting = limit > 0;
         }
         fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
             std::mem::take(&mut self.spilled)
@@ -10476,7 +10481,7 @@ pub(crate) mod tests {
             self.price
         }
         fn host_copies(&self) -> Option<crate::kv_host::Copies> {
-            self.rates.map(|rates| crate::kv_host::Copies { owed: self.owed.len(), waited: 0, rates })
+            self.rates.map(|rates| crate::kv_host::Copies { owed: self.owed.len(), waited: 0, uncopied: 0, rates })
         }
         fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
             let n = keys.iter().take_while(|&&k| self.named.contains_key(&k) || host(k).is_some()).count();

@@ -1557,6 +1557,14 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
             &one(h.returned.load(Relaxed)),
         );
         family(&mut o, "glyd_kv_host_evictions_total", "counter", "KV blocks the host tier let go for room.", &one(h.evicted.load(Relaxed)));
+        family(&mut o, "glyd_kv_host_stored_bytes_total", "counter", "Bytes of the KV blocks copied to the host tier.", &one(h.stored_bytes.load(Relaxed)));
+        family(
+            &mut o,
+            "glyd_kv_host_blocks_unread_total",
+            "counter",
+            "KV blocks the host tier let go for room that no prompt had back.",
+            &one(h.unread.load(Relaxed)),
+        );
     }
     // (the Responses API's store of responses, where it keeps any: src/server/stored.rs)
     if rt.responses.on() {

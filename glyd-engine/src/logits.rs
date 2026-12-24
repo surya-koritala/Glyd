@@ -13349,12 +13349,13 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
 
 /// `keepcheck CASE --kv-host [--level L] [--kv12]` (#569: the host tier of KV pages on the description executor), run with a small KV budget (GLYD_ENGINE_PAGES)
 /// so that other conversations need the blocks a finished one holds. Through the scheduler with the tier on (`Sched::host_tier`): a conversation's first turn, asked
-/// twice (a block goes to the host once its conversation was asked for again: `Pages::on`); then two others, in another scope, long enough that the first's kept
-/// slot is emptied for room and its named blocks are taken for theirs, each copied to the host first; then the first's second turn (its prompt, its reply and
+/// twice (a step waits for the copies of a conversation that came back: `Pages::on`); then two others, in another scope, asked for once and long enough that the
+/// first's kept slot is emptied for room and its named blocks are taken for theirs, each copied to the host first; then the first's second turn (its prompt, its reply and
 /// more), whose start is found on the host and copied back. Held:
 ///   - the tier is on for the case, the first's blocks went to the host and came back for the second turn (/stats `kv_host`: stored, returned), and the second turn
 ///     found the start a sequence that never lost a block finds by name: its whole blocks (the largest blocks a group has: DeepSeek-V4's compressed entries'), or,
 ///     where the model has recurrent states, its prompt's end (a boundary whose states were kept, which went to the host with the block that ends there);
+///   - blocks of the others went to the host too, beside the steps, though no step waits for theirs;
 ///   - both replies are, token for token, the same passes' by hand in a slot that never lost a block: the first turn's (its prompt's end marked, as the scheduler
 ///     marks it), the slot cut back to the start found, then the second turn's pieces. The blocks came back bit for bit, or a token would part. (Where the engine
 ///     computes experts on the host, a token apart only where the row's lead is a near tie: `keepcheck`'s rule.)
@@ -13493,7 +13494,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             Ok(((out, leads), rows))
         };
         // (the first turn, its blocks named and copied to the host, and the second in the slot that never lost them)
-        s.host_spill(true);
+        s.host_spill(1 << 30);
         let mut at = 0;
         for c in pieces(&q, 0, chunk, every) {
             room(s, 0, at + c.len() + 1)?;
@@ -13530,7 +13531,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             }
             Err(_) => None,
         };
-        s.host_spill(false);
+        s.host_spill(0);
         let (ok, said) = match (&plain, &rest) {
             (Ok(a), Some((zeros, over))) => {
                 // (experts computed on the host round a pass as they are shared out: held to its tokens alone there)
@@ -13570,17 +13571,18 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             return err(format!("keepcheck {case} --kv-host: the host tier is off: {}", why.unwrap_or("not asked for")));
         }
         let (r1, _) = ask(&mut sched, &p, reply_n, 7)?;
-        // (asked again, for the tier takes the blocks of a conversation asked for a second time; the others are asked for once, and none of theirs is to be stored)
+        // (asked again: no block of a conversation that came back goes without a copy, so what the second turn finds does not hang on this GPU's speed)
         ask(&mut sched, &p, reply_n, 7)?;
         for j in 0..2 {
             ask(&mut sched, &toks(other, 20 + j), 8, 8)?;
         }
         let stored = kv_host(&sched)["stored"].as_u64().unwrap_or(0);
-        // (and those of the case put together by hand above, which came back from the host and are in the pools by name still)
-        let most = (p.len() + r1.len()) / 16 + if cuts { 0 } else { p.len() / 16 };
-        if stored > most as u64 {
+        // (the others' blocks are copied beside the steps though they are asked for once: more are stored than the conversations asked for twice have, those of the
+        // case put together by hand above, which are in the pools by name still, among them)
+        let twice = (p.len() + r1.len()) / 16 + if cuts { 0 } else { p.len() / 16 };
+        if stored <= twice as u64 {
             fails += 1;
-            println!("FAIL {stored} blocks stored on the host, more than the {most} of the conversations asked for twice");
+            println!("FAIL {stored} blocks stored on the host, where the conversations asked for twice have {twice}: none was copied beside the steps");
         }
         // (prompts priced at 1,000 tokens a second, as the scheduler's own test prices them: the copy back pays, whatever this GPU's rates)
         (sched.stats.pass_tokens, sched.stats.pass_ns) = (1000, 1_000_000_000);
