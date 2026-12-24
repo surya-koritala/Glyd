@@ -2109,6 +2109,8 @@ pub struct Sched<B: ModelStep> {
     trial: Trial,
     /// The last landing of a step of rows that decode alone, and whether the head read its rows: the time from it to the next one's is a round's.
     round_from: Option<(std::time::Instant, bool)>,
+    /// The time of the draft head's pass after the last step that landed (0: none ran), which is in the round of the step to come.
+    passed: u64,
     /// For checks: no guess while a prompt waits or is read (`Sched::heads_wait`).
     heads_wait: bool,
     /// The times of the steps of rows that decode, by their rows: what a draft's row costs.
@@ -2335,6 +2337,7 @@ impl<B: ModelStep> Sched<B> {
             worth: Default::default(),
             trial: Trial::default(),
             round_from: None,
+            passed: 0,
             heads_wait: false,
             pace: if heads > 0 { crate::draft::Pace::of_heads() } else { Default::default() },
             ahead: Default::default(),
@@ -6051,6 +6054,10 @@ impl<B: ModelStep> Sched<B> {
         }
         // (a round's whole time, the host's part and the head's passes in it: from the landing before, of a step of the same kind)
         let round = self.round_from.take().filter(|r| r.1 == plain && f.used == 0).map(|r| now.duration_since(r.0).as_nanos() as u64);
+        let passed = std::mem::take(&mut self.passed);
+        if let Some(ns) = round.filter(|_| self.heads > 0 && !plain) {
+            self.heads_pace.waited(ns.saturating_sub(took + passed));
+        }
         if n_rows > 0 {
             self.stats.decode_ns += took;
             self.stats.steps += 1;
@@ -6212,7 +6219,8 @@ impl<B: ModelStep> Sched<B> {
         let prompt: usize = self.active.iter().filter(|s| s.prefilling).map(|s| s.tokens.len().saturating_sub(s.done)).sum();
         let prompt = prompt.min(self.be.chunk().saturating_sub(n));
         let beside = if prompt > 0 { self.ahead.pass(prompt).map_or(0.0, |t| (t - self.pace.of(n)).max(0.0)) } else { 0.0 };
-        let time = |rows: usize, depth: usize| beside + self.pace.of(rows) + self.heads_pace.of(depth, self.pace.of(n));
+        // (the host's part of a round is the same however many guesses it has: where it is long, more of them pay)
+        let time = |rows: usize, depth: usize| beside + self.heads_pace.host() + self.pace.of(rows) + self.heads_pace.of(depth, self.pace.of(n));
         let room = self.be.draft_rows(n, false).saturating_sub(n).min(self.be.chunk().saturating_sub(n));
         let (free, asks) = (crate::draft::ahead(&gains, usize::MAX, time), crate::draft::ahead(&gains, room, time));
         let ids: Vec<u64> = next.iter().map(|s| s.id).collect();
@@ -6291,6 +6299,7 @@ impl<B: ModelStep> Sched<B> {
         let lost = self.be.follow_lost();
         let ns = t.elapsed().as_nanos() as u64;
         self.stats.follow_ns += ns;
+        self.passed = ns;
         if self.trace {
             let rows: usize = seqs.iter().map(|q| q.next.len()).sum();
             let read: usize = seqs.iter().filter(|q| q.next.len() > 1 + self.heads).map(|q| q.next.len()).sum();

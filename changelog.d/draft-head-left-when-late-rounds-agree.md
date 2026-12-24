@@ -1,0 +1,1 @@
+- A server that guesses ahead with a release's own draft head leaves the head only when the last rounds agree that it does not gain, not after a few rounds of bad luck, and tries it again sooner. It counts its own work between two steps when it chooses how many guesses to make, and a change of the GPU's clock no longer keeps a head that is of no use.
