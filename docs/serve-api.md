@@ -1405,7 +1405,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
   (`limits.concurrency`), a model over several GPUs to as many as every GPU holds; a model with a draft model, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets,
-  bit for bit, whatever else runs, on one GPU or several, for every model it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts in the expert cache, across GPUs or at the hummingbird level decodes one sequence a step (its
+  bit for bit, whatever else runs, on one GPU or several, for every model it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts in the expert cache, across GPUs or at the hummingbird level, and Kimi-K3 and ERNIE 5.5 (their experts work in a latent space), decode one sequence a step (their
   replies are not held to the bit at several rows there), and a request sent back to wait (for room, or for the KV cache made smaller while another
   program wants the GPU's memory) runs again as it first ran, its prompt as a prompt and each token it wrote a step. There is one exception: a model whose expert cache has the host compute
   some misses in its own order (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's release-format experts beside a GPU whose tensor
@@ -2040,7 +2040,7 @@ prompt is still gone on from. A row is computed by what it is:
 sliding windows, picked keys, matrices held as released in FP8, the hummingbird level. The server runs it as `GLYD_ENGINE_BATCH_PREFILL=0` runs any model: each prompt
 in a pass of its own, in the chunks it has alone; the rows that decode in passes of at most 16 (the bits of 1 to 16 rows are each row's
 own), a model with experts too where they are all in one GPU's memory, and one sequence a step where they are in the expert cache,
-across GPUs or at the hummingbird level;
+across GPUs or at the hummingbird level, and on Kimi-K3 and ERNIE 5.5, whose experts work in a latent space;
 nothing kept, so a reply asked again and a next turn read their whole prompt again.
 
 **On more than one GPU**, nothing is kept for a next turn. With its layers cut over the GPUs, a model runs a sequence a pass, so a reply is

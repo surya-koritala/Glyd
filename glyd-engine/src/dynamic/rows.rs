@@ -1760,7 +1760,7 @@ impl Dyn {
 
     /// Whether a step of up to `EXACT_ROWS` rows gives each row the sums a one-row step does (`glyd-engine roundcheck`). A product over the experts groups a step's rows by expert, and adds a row's sum in an
     /// order the row's own choices give, whatever the rows beside it (`moecheck` holds that on every layout). Held so where the experts are all on this GPU as the core's layer. Not said of experts in the
-    /// expert cache, cut across GPUs or in the hummingbird level's block, which no check of a whole model holds to the bit: with GLYD_ENGINE_BATCH_PREFILL=0 their decode steps run one sequence each, so
+    /// expert cache, cut across GPUs, in the hummingbird level's block or in the latent block (`experts::LatentMoe`), which no check of whole replies holds to the bit: with GLYD_ENGINE_BATCH_PREFILL=0 their decode steps run one sequence each, so
     /// every reply is the reply alone.
     pub(crate) fn rows_exact(&self) -> bool {
         !self.has_experts() || super::tp::comm().is_none() && self.big.moe.iter().all(|b| b.resident().is_some_and(|(l, _)| l.store().is_none()))
@@ -1772,7 +1772,7 @@ impl Dyn {
         if !self.batchable() {
             Some("it drafts with a model or a head of its own, runs in stages, or has an operation that keeps a sequence's data outside its keys, values and states")
         } else if !self.prompts_together() && !self.rows_exact() {
-            Some("every reply is to be the reply alone to the last bit, which is not held for experts in the expert cache, across GPUs or at the hummingbird level when rows share a pass")
+            Some("every reply is to be the reply alone to the last bit, which is not held when rows share a pass for experts in the expert cache, across GPUs, at the hummingbird level or in a latent space with a norm of its own")
         } else {
             None
         }
