@@ -51,6 +51,7 @@ impl Convention {
     }
 }
 
+/// The parts of the Qwen3.5 layout the text model does not run: the vision tower, and what is under `mtp.` that no described draft head names.
 const TOWERS: &[&str] = &["model.visual.", "mtp."];
 
 /// ModernBERT's: its embedding under `embeddings.` with a norm of its own, its final norm `final_norm`; its heads (a classifier's, a masked token's), which
@@ -1104,6 +1105,14 @@ pub mod part {
         ("final_norm", "hyper_connection_mixer.hc_norm.weight"),
         ("out_mix_down", "hyper_connection_mixer.input_mix_weight_down.weight"),
         ("out_mix_up", "hyper_connection_mixer.input_mix_weight_up.weight"),
+    ];
+    /// A joined draft head's own roles (`kinds::MtpInput::Joined`) as the Qwen3.5 layout's releases name them under `mtp`, beside the head's layer
+    /// (`mtp.layers.0.`, a full-attention layer of the model's names): the product of the two normed rows, the embedding's and the state's norms, the final norm.
+    pub const QWEN_MTP: Roles = &[
+        ("eh_proj", "fc.weight"),
+        ("norm_embed", "pre_fc_norm_embedding.weight"),
+        ("norm_hidden", "pre_fc_norm_hidden.weight"),
+        ("final_norm", "norm.weight"),
     ];
     /// A draft head's own roles in a layer after the model's (`kinds::MtpInput::Joined`, DeepSeek-V3's layout that GLM-5.3 keeps: `model.layers.{L}.` from
     /// L = the model's layers): the next token's embedding's norm and the model's hidden state's, their joined product, the head's final norm.
@@ -2265,6 +2274,10 @@ pub mod part {
         ("norm", "mixer.norm.weight"),
         ("o", "mixer.out_proj.weight"),
     ];
+    /// A joined draft head's own roles (`kinds::MtpInput::Joined`) as Nemotron-H's releases name them: the front's in the head's first block
+    /// (`mtp.layers.0.`), the final norm in its last (`mtp.layers.1.` for an attention and a mixture of experts).
+    pub const NH_MTP_FIRST: Roles = &[("eh_proj", "eh_proj.weight"), ("norm_embed", "enorm.weight"), ("norm_hidden", "hnorm.weight")];
+    pub const NH_MTP_LAST: Roles = &[("final_norm", "final_layernorm.weight")];
     pub const NH_ATTN: Roles =
         &[("norm_in", "norm.weight"), ("q", "mixer.q_proj.weight"), ("k", "mixer.k_proj.weight"), ("v", "mixer.v_proj.weight"), ("o", "mixer.o_proj.weight")];
     pub const NH_MOE: Roles = &[

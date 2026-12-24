@@ -44,6 +44,9 @@
 //!                                                             --floor: the draw against itself with its experts' sums split over K, at a tenth of the kind's bound; --pairs: each host pair against the GPU's
 //!   glyd-engine floortrace MODEL [--tokens 16 | --sequence T,T,...] [--ops L] [--chunk N]   where a draw amplifies a reordering of its sums: each layer's residual (and layer L's operations) against the
 //!                                                             same prompt with the experts' sums split over K, or (--chunk) in passes of N rows (src/tiering.rs)
+//!   glyd-engine draftcheck [CASE[:LEVEL] ...]   the draft heads (src/dynamic/head.rs) on small random models: a head's passes against its CPU reference, and a run that drafts against plain steps
+//!   glyd-engine headkeep MODEL PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7]   how many of its draft head's first, second and third guesses the model in MODEL keeps, by kind of prompt
+//!   glyd-engine headcost MODEL PROMPTS.json [--users 1,4,8,16] [--steps 64] [--model]   the time of one pass of its draft head for several users, and (--model) of the model's own step
 //!   glyd-engine pack MODEL OUT --layout hummingbird --usage FILE [--threads N]   a mixture of experts the description builder maps (Kimi-K3, DeepSeek-V4, GLM-5.3, Muse Spark, Qwen4, the described layers' Flint) at the
 //!                                                             hummingbird level (src/hb_pack.rs): each expert's bits from FILE's counts (calibrate-experts), its rows coded in Rust, the rest copied
 //!   glyd-engine pack MODEL OUT --layout hummingbird --codes DIR [--threads N]   Nemotron 3 Super at the Hummingbird level (src/hbpack.rs): its routed experts' neuron rows from the export in DIR (nemotron_hbr.py --export) in codebook rows of 3 and 2 bits,
@@ -270,6 +273,8 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "listeners" => glyd_engine::opscheck::listeners_cmd(a),
         "kindcheck" => glyd_engine::dynamic::kindcheck::run(&a),
         "draftcheck" => glyd_engine::dynamic::head::check(&a),
+        "headkeep" => glyd_engine::dynamic::head::keep(&a),
+        "headcost" => glyd_engine::dynamic::head::cost(&a),
         "servecheck" => glyd_engine::dynamic::qwen4x::serve_check(&a),
         "servescore" => glyd_engine::dynamic::qwen4x::serve_score(&a),
         "roundcheck" => glyd_engine::logits::round_check(a),

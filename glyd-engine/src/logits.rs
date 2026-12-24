@@ -2503,20 +2503,27 @@ const OFF_GRID: &str = "off the six-bit grid";
 /// residuals), the head's front (its two norms and two products) and its own final mixer, every tensor of the head at the shape its description says,
 /// drawn after the model's by the same rules.
 pub fn qwen4x_mtp_manifest() -> Result<String> {
-    let mut m: Value = serde_json::from_str(include_str!("../tests/fixtures/qwen4x_tiny_manifest.json")).map_err(|e| Error(e.to_string()))?;
+    with_head(include_str!("../tests/fixtures/qwen4x_tiny_manifest.json"), |c| c["text_config"]["mtp_num_hidden_layers"] = 1.into())
+}
+
+/// The manifest `manifest` with the draft head its config counts once `counted` has written it there: the head's tensors after the model's, each at the shape the
+/// description says.
+fn with_head(manifest: &str, counted: fn(&mut Value)) -> Result<String> {
+    let mut m: Value = serde_json::from_str(manifest).map_err(|e| Error(e.to_string()))?;
     let mut c: Value = serde_json::from_str(m["config"].as_str().unwrap_or("{}")).map_err(|e| Error(e.to_string()))?;
-    c["text_config"]["mtp_num_hidden_layers"] = 1.into();
-    let d = crate::runtime::describe::describe(&c)?;
-    let (blocks, own) = d.mtp.first().ok_or_else(|| Error("the description names no draft head".into()))?;
-    let mut names: Vec<String> = blocks.iter().flatten().chain(own).flat_map(|(_, s)| s.names()).collect();
-    names.sort();
-    let head = names
-        .iter()
-        .map(|n| d.shapes.get(n).map(|s| json!([n, "BF16", s])).ok_or_else(|| Error(format!("the description has no shape for {n}"))))
-        .collect::<Result<Vec<Value>>>()?;
+    counted(&mut c);
+    let head: Vec<Value> = head_shapes(&crate::runtime::describe::describe(&c)?)?.into_iter().map(|(n, s)| json!([n, "BF16", s])).collect();
     m["tensors"].as_array_mut().ok_or_else(|| Error("manifest".into()))?.extend(head);
     m["config"] = Value::String(c.to_string());
     Ok(m.to_string())
+}
+
+/// The tensors of the first draft head `d` describes, by name, each with the shape the description says.
+pub fn head_shapes(d: &crate::runtime::describe::Described) -> Result<Vec<(String, Vec<usize>)>> {
+    let (blocks, own) = d.mtp.first().ok_or_else(|| Error("the description names no draft head".into()))?;
+    let mut names: Vec<String> = blocks.iter().flatten().chain(own).flat_map(|(_, s)| s.names()).collect();
+    names.sort();
+    names.into_iter().map(|n| d.shapes.get(&n).map(|s| (n.clone(), s.clone())).ok_or_else(|| Error(format!("the description has no shape for {n}")))).collect()
 }
 
 /// `qwen4x_mtp_manifest`'s model at random: the `qwen4x` case's seed, so its model's weights are that case's to the bit.
@@ -2560,13 +2567,52 @@ pub struct HeadRef {
 /// The draft head of the model in `dir` (its description's first, as `edit` leaves it) on the CPU reference of the kinds over `rows` in order (one
 /// sequence: a row at a position the head has run before takes its place, `RefMtp::step_streams` or `RefMtp::step` by the head's form).
 pub fn ref_head(dir: &Path, rows: &[HeadRow], edit: fn(&mut crate::runtime::describe::Described)) -> Result<HeadRef> {
+    ref_head_at(dir, rows, edit, &Default::default())
+}
+
+/// The bf16 values `v` [rows, cols] as a level's `layout` holds them: packed and decoded on the CPU, by the packer's and the library's own functions.
+#[cfg(feature = "dev")]
+fn as_held(v: &[f32], rows: usize, cols: usize, layout: Layout) -> Option<Vec<f32>> {
+    use glyd_gpu::pack::{pack_int4, pack_int5, pack_int6, pack_rows, transpose, unpack_int4, unpack_int5, unpack_int6, unpack_rows};
+    let w: Vec<u16> = v.iter().map(|&x| crate::weights::bf16_bits(x)).collect();
+    let mut out = vec![0u16; w.len()];
+    let ok = match layout {
+        Layout::Int6 => unpack_int6(&pack_int6(&w, rows, cols)?, &mut out),
+        Layout::Int5 => unpack_int5(&pack_int5(&w, rows, cols)?, &mut out),
+        Layout::Int4 => unpack_int4(&pack_int4(&w, rows, cols)?, &mut out),
+        // (a row layout holds the weight's transpose)
+        l => {
+            let ok = unpack_rows(&pack_rows(l.row_bits()?, &transpose(&w, rows, cols), cols, rows)?, &mut out);
+            out = transpose(&out, cols, rows);
+            ok
+        }
+    };
+    ok.then(|| out.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect())
+}
+
+/// `ref_head` of the model as a lossy level holds it: each matrix `held` names with the values its layout there keeps (`pack::packed_layouts`), so that what is
+/// left between it and the engine is the arithmetic alone, as at penguin.
+pub fn ref_head_at(
+    dir: &Path,
+    rows: &[HeadRow],
+    edit: fn(&mut crate::runtime::describe::Described),
+    held: &std::collections::BTreeMap<String, Layout>,
+) -> Result<HeadRef> {
     use crate::runtime::kinds::{Body, Ffn, Mixer, MtpInput};
     use crate::runtime::reference::{mla::LatentCache, model::described_source, mtp::RefMtp, SeqState};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
     let mut desc = described_from(&cfg, dir)?;
     edit(&mut desc);
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(dir))?;
-    let src = described_source(&ck, &desc);
+    let read = described_source(&ck, &desc);
+    #[cfg(feature = "dev")]
+    let read = |n: &str| match (read(n)?, held.get(n)) {
+        ((shape, v), Some(&l)) => as_held(&v, shape[0], *shape.get(1)?, l).map(|v| (shape, v)),
+        (as_is, None) => Some(as_is),
+    };
+    #[cfg(not(feature = "dev"))]
+    let _ = held;
+    let src = read;
     let m = crate::runtime::reference::model::RefModel::load(&desc, &src)?;
     let mut h = RefMtp::load(&desc, 0, &src)?;
     let moe: Vec<usize> = (0..h.blocks.len()).filter(|&b| matches!(h.blocks[b].block.body, Body::Ffn(Ffn::Moe(_)))).collect();
@@ -3893,6 +3939,16 @@ pub fn alice_draw(out: &Path, seed: u64) -> Result<()> {
 pub fn qwen35_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/qwen35_tiny_manifest.json"), out, 0x2026_1120_0000_0007, false, "Qwen3.5-family")?;
     head_scaled(out, "model.norm.weight", QWEN35_HEAD)
+}
+
+/// The Qwen3.5 layout's random model with its draft head (`kinds::MtpInput::Joined`): the `qwen35` case's, its tensors that case's to the bit (the same seed, the
+/// same tensors first), and one MTP layer (a full attention and its MLP), its front and its final norm, each tensor at the shape its description says, drawn
+/// after the model's by the same rules, the head's final norm scaled as the model's (`QWEN35_HEAD`: both read the one LM head).
+pub fn qwen35_mtp_random(out: &Path) -> Result<()> {
+    let m = with_head(include_str!("../tests/fixtures/qwen35_tiny_manifest.json"), |c| c["mtp_num_hidden_layers"] = 1.into())?;
+    manifest_random(&m, out, 0x2026_1120_0000_0007, false, "Qwen3.5-family with its draft head")?;
+    head_scaled(out, "model.norm.weight", QWEN35_HEAD)?;
+    head_scaled(out, "mtp.norm.weight", QWEN35_HEAD)
 }
 
 /// The scale of `qwen35_random`'s final norm's (1 + w).
@@ -11193,7 +11249,8 @@ fn draft_model(case: &str, dir: &Path) -> Result<()> {
         "glm-dsa-f8" => glm_dsa_mtp_random(dir, true),
         "deepseek-v4" => deepseek_v4_dspark_random(dir),
         "deepseek-v41" => deepseek_v41_random(dir),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4 and deepseek-v41")),
+        "qwen35" => qwen35_mtp_random(dir),
+        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41 and qwen35")),
     }
 }
 
@@ -11203,7 +11260,8 @@ fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dy
         "qwen4x" => crate::dynamic::qwen4x::load_drafting(dir, o, crate::dynamic::qwen4x::experts_at(o.layout), k),
         "glm-dsa" | "glm-dsa-f8" => crate::dynamic::glm::load_plain_drafting(dir, o, k),
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load_drafting(dir, o, k, None),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4 and deepseek-v41")),
+        "qwen35" => crate::dynamic::qwen35::load_drafting(dir, o, k),
+        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41 and qwen35")),
     }
 }
 

@@ -31,6 +31,36 @@ pub fn load_of(dir: &Path, m: &ModelConfig, o: &Opts) -> Result<Dyn> {
     stage(dir, m, o, Stage::whole(ends(dir, m)?.0), None)
 }
 
+/// `load` with the model's draft head (its MTP layer, `kinds::MtpInput::Joined`: `lower::draft_head`, src/dynamic/head.rs) drafting `k` tokens a round (at
+/// most `VERIFY_ROWS` - 1), its matrices and experts held at the model's level. An error where the directory holds none.
+pub fn load_drafting(dir: &Path, o: &Opts, k: usize) -> Result<Dyn> {
+    let m = ModelConfig::load(dir)?;
+    let st = Stage::whole(ends(dir, &m)?.0);
+    match with_experts(dir, &m) {
+        Some((kinds, label)) => load_experts(dir, &m, o, st, &kinds, None, Some(k)).map_err(|e| e.context(&label)),
+        None => load_dense(dir, &m, o, st, 0, Some(k)),
+    }
+}
+
+/// The dense layout's draft head as a model of its own (`head::alone`), at the model's level: what times its passes for several users (`headcost`).
+#[cfg(feature = "dev")]
+pub fn load_head(dir: &Path, o: &Opts) -> Result<Dyn> {
+    let m = ModelConfig::load(dir)?;
+    if with_experts(dir, &m).is_some() {
+        return crate::ffi::err(format!("{}: a draft head with experts is not timed alone in this layout", dir.display()));
+    }
+    let c = crate::qwen35::Config35::load_of(dir, &m)?;
+    let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, &m)?;
+    let d = super::head::alone(head_of(&kinds, c.eos.clone(), c.max_pos).map_err(|e| e.context(&label))?)?;
+    let st = Stage::whole(d.layers.len());
+    Dyn::new_placed(dir, &m, d, None, st, o, &|_, _| Ok(Vec::new()), &Placing::default())
+}
+
+/// The draft head of the model `kinds` describes, lowered (`lower::draft_head` of the family's lowering).
+fn head_of(kinds: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
+    super::lower::draft_head(kinds, eos, max_pos, |d: &Described, eos, max_pos| super::lower::qwen35(d, eos, max_pos, &Stage::whole(d.desc.blocks.len() / 2)))
+}
+
 /// The model's layers and end-of-sequence ids (the dynamic route's `split::Loader::ends`): the dense layout's config's (`Config35`), the layout with experts'
 /// by its description (a block of attention and one of its feed-forward a layer) and its config's ids, as `load_experts` takes them.
 pub fn ends(dir: &Path, m: &ModelConfig) -> Result<(usize, Vec<i64>)> {
@@ -72,10 +102,10 @@ fn experts_config(dir: &Path, cfg: &ModelConfig) -> Result<(Vec<i64>, usize)> {
 /// (`HbCaching::dense_only`: src/dense_ram.rs, a dense model larger than the GPU's memory).
 pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
     match (with_experts(dir, m), caching) {
-        (Some((kinds, label)), _) => load_experts(dir, m, o, st, &kinds, caching).map_err(|e| e.context(&label)),
-        (None, Some(c)) if c.dense_only() => load_dense(dir, m, o, st, c.dense),
+        (Some((kinds, label)), _) => load_experts(dir, m, o, st, &kinds, caching, None).map_err(|e| e.context(&label)),
+        (None, Some(c)) if c.dense_only() => load_dense(dir, m, o, st, c.dense, None),
         (None, Some(_)) => crate::ffi::err(format!("{}: the dense Qwen3.5 layout has no experts to keep in the expert cache", dir.display())),
-        (None, None) => load_dense(dir, m, o, st, 0),
+        (None, None) => load_dense(dir, m, o, st, 0, None),
     }
 }
 
@@ -88,11 +118,20 @@ pub fn load_stage(dir: &Path, o: &Opts, st: Stage) -> Result<Dyn> {
 }
 
 /// The dense layout's stage `st`, as `load_stage` loads it, from a config.json parsed once; the stage's last `in_ram` layers' packed matrices in the
-/// computer's memory, each copied to the GPU before it runs (src/dense_ram.rs; 0: every layer on the GPU).
-fn load_dense(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, in_ram: usize) -> Result<Dyn> {
+/// computer's memory, each copied to the GPU before it runs (src/dense_ram.rs; 0: every layer on the GPU); with its draft head drafting `draft` tokens a
+/// round where given.
+fn load_dense(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, in_ram: usize, draft: Option<usize>) -> Result<Dyn> {
     let c = crate::qwen35::Config35::load_of(dir, m)?;
     let placing = Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, in_ram), hi: None };
-    Dyn::new_placed(dir, m, lowered_of(dir, m, &c, &st)?, None, st, o, &|_, _| Ok(Vec::new()), &placing)
+    let spec = match draft {
+        Some(k) => {
+            let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
+            let desc = head_of(&kinds, c.eos.clone(), c.max_pos).map_err(|e| e.context(&label))?;
+            Some(super::DraftSpec { dir, desc, k, experts: None })
+        }
+        None => None,
+    };
+    Dyn::new_placed(dir, m, lowered_of(dir, m, &c, &st)?, spec, st, o, &|_, _| Ok(Vec::new()), &placing)
 }
 
 /// The layout with experts: its kinds lowered (`lower::qwen35`), each layer's experts the Moe kind's block (`experts::block`: the softmax router, the experts
@@ -101,9 +140,25 @@ fn load_dense(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, in_ram: usize) -
 /// model's blocks of experts), and the stage's last layers' matrices in the computer's memory where it says so (src/dense_ram.rs). A bank several layers
 /// read (Intern-S2-Mobius's) is its first reader's block's alone, the later readers' blocks their shared experts (`experts::Reader`), in the stage of all
 /// its readers (`lower::qwen35`): every expert of it on the GPU, or in the expert cache as one layer of it, the holder's, whose places and host tier every
-/// reader's call goes through (`MoeOp::bank`: one bank's experts held once there too).
-fn load_experts(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, kinds: &Described, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
+/// reader's call goes through (`MoeOp::bank`: one bank's experts held once there too). With its draft head drafting `draft` tokens a round where given (not
+/// with the expert cache: its verify pass takes the experts on the GPU), its experts the model's level, their block numbered after the model's.
+fn load_experts(
+    dir: &Path,
+    m: &ModelConfig,
+    o: &Opts,
+    st: Stage,
+    kinds: &Described,
+    caching: Option<&crate::hbg_store::HbCaching>,
+    draft: Option<usize>,
+) -> Result<Dyn> {
+    if draft.is_some() && caching.is_some() {
+        return crate::ffi::err("a draft head with the model's experts in the expert cache: its verify pass takes the experts on the GPU");
+    }
     let (eos, max_pos) = experts_config(dir, m)?;
+    let head = match draft {
+        Some(_) => Some(head_of(kinds, eos.clone(), max_pos)?),
+        None => None,
+    };
     let d = super::lower::qwen35(kinds, eos, max_pos, &st)?;
     let store = caching.map(crate::hbg_store::store_for);
     let held = super::experts::Held {
@@ -126,8 +181,11 @@ fn load_experts(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, kinds: &Descri
             })
             .collect()
     };
+    let (layers, model_moe) = (kinds.desc.blocks.len() / 2, super::experts::of_layers(kinds, (0, kinds.desc.blocks.len() / 2), 2).count());
+    let head_experts = |ck: &Checkpoint, level: Layout| super::experts::blocks_of_head(kinds, (layers, 2, model_moe), ck, level, &held);
+    let spec = head.zip(draft).map(|(desc, k)| super::DraftSpec { dir, desc, k, experts: Some(&head_experts) });
     let placing = Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
-    Dyn::new_placed(dir, m, d, None, st, o, &experts, &placing)
+    Dyn::new_placed(dir, m, d, spec, st, o, &experts, &placing)
 }
 
 /// A layer's matrices and small tensors as the loader holds them: a linear-attention layer's qkvz, ba and out products and its MLP's two; its input and

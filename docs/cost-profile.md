@@ -69,7 +69,7 @@ or null).
 | `totals.engine_bytes_at_context` | resident + KV at the context + state (+ the working memory where measured) | bytes |
 | `totals.bf16_bytes`, `totals.weights` | the same tensors in bf16, and the packed matrices' weight count | bytes, weights |
 | `allocated` | with `--load` or while serving: the engine's own counters (`weights_bytes`, `kv_bytes`, `kv_bytes_per_token`, `state_bytes`, `working_bytes`, `engine_bytes`, `context_tokens`), the measured side of the profile; null otherwise | bytes |
-| `excluded[]` | `what` (vision tower, MTP head, draft model), `bytes_in_files` (their bytes where the files have them; a packed directory has none), `note` | bytes |
+| `excluded[]` | `what` (vision tower, MTP head, draft model), `bytes_in_files` (their bytes where the files have them; a packed directory has the MTP head's where its release has one), `note` | bytes |
 | `timing.prefill_tok_s`, `timing.decode_tok_s` | null, or `{value, basis, placement}`: `--predict` fills `decode_tok_s` with the first prediction (`basis: estimated`). A measurement is recorded beside the profile (the record's bench output), not inside it | tokens/s |
 | `predictions[]`, `tiers` | with `--predict`: below | |
 

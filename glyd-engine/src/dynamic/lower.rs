@@ -2121,9 +2121,9 @@ impl Lowered for ModelDesc {
 /// state its row continues (Hid) and the next token's embedding (the model's X), by the head's form (`MtpFront`):
 /// - `MtpInput::Streams` (Qwen3.8-Flash-Next's): the head's streams from the model's last streams, its own final mixer (the model's collapse with the head's
 ///   roles, `HeadMix::Gated`) into the model's LM head; its norms (1 + w).
-/// - `MtpInput::Joined` (DeepSeek-V3's, GLM-5.3's): its residual from eh_proj of the two normed rows joined; the first block's norm then reads it as the
-///   model's first layer's reads the embedding; its final norm's output the LM head's input and the next draft's state; its norms plain, rounded as
-///   transformers' bf16 RMSNorm (`Rounding::Twice`).
+/// - `MtpInput::Joined` (DeepSeek-V3's, GLM-5.3's; the Qwen3.5 layout's; Nemotron-H's): its residual from eh_proj of the two normed rows joined; the first
+///   block's norm then reads it as the model's first layer's reads the embedding; its final norm's output the LM head's input and the next draft's state;
+///   its norms as its family's: a plain weight, rounded as transformers' bf16 RMSNorm (`Rounding::Twice`) or once, or 1 + w.
 /// - DSpark's (`kinds::DSpark`, every DeepSeek release's drafter): a block of tokens in one pass (`block_head`).
 ///
 /// The model's embedding and LM head are named (the executor shares the model's, never loading them twice: `DraftSpec`); its rings are its own, from 0 (the
@@ -2132,20 +2132,24 @@ pub fn draft_head<L: Lowered>(d: &Described, eos: Vec<i64>, max_pos: usize, bloc
     use super::MtpFront;
     use crate::runtime::kinds::{MtpInput, NormKind, NormWeight, Rounding};
     let what = "a draft head";
-    let (Some(h), Some((roles, own))) = (d.desc.mtp.first(), d.mtp.first()) else {
+    let (Some(h), Some((_, own))) = (d.desc.mtp.first(), d.mtp.first()) else {
         return err(format!("{what}: the description names no draft head"));
     };
     if h.dspark.is_some() {
         return block_head(d, eos, max_pos, blocks);
     }
     let eps = d.desc.final_norm.eps;
-    let (weight, rounding) = match h.input {
-        MtpInput::Streams => (NormWeight::PlusOne, h.norm_embed.rounding),
-        MtpInput::Joined => (NormWeight::Plain, Rounding::Twice),
+    // (the front's norms, both of one form: a head of streams' (1 + w); a joined head's by the weight and rounding its family's norms have)
+    let form = (h.norm_embed.weight, h.norm_embed.rounding);
+    let front_norm = match (h.input, form) {
+        (MtpInput::Streams, (NormWeight::PlusOne, _)) | (MtpInput::Joined, (NormWeight::PlusOne, Rounding::F32)) => Some(NormW::PlusOne),
+        (MtpInput::Joined, (NormWeight::Plain, Rounding::F32)) => Some(NormW::Plain),
+        (MtpInput::Joined, (NormWeight::Plain, Rounding::Twice)) => Some(NormW::Rounded),
+        _ => None,
     };
     for (n, at) in [(&h.norm_embed, "its embedding's norm"), (&h.norm_hidden, "its state's norm")] {
-        if n.kind != NormKind::Rms || n.weight != weight || n.rounding != rounding || n.eps != eps {
-            return err(format!("{what}: {at} is {n:?}, where the kernels take an RMS norm of a {weight:?} weight rounded {rounding:?}, eps {eps}"));
+        if front_norm.is_none() || n.kind != NormKind::Rms || (n.weight, n.rounding) != form || n.eps != eps {
+            return err(format!("{what}: {at} is {n:?}, where the kernels take two RMS norms of one form, of a plain weight or of 1 + w, eps {eps}"));
         }
     }
     let one = |r: &str| -> Result<String> {
@@ -2155,16 +2159,10 @@ pub fn draft_head<L: Lowered>(d: &Described, eos: Vec<i64>, max_pos: usize, bloc
         }
     };
     // (the head as a model of its blocks and its final norm; a head of streams' final mixer the model's collapse with its own roles)
-    let mut hd = d.clone();
-    hd.desc.blocks = h.blocks.clone();
-    hd.desc.final_norm = h.final_norm;
-    hd.desc.mtp = Vec::new();
-    hd.blocks = roles.clone();
-    hd.final_norm = one("final_norm")?;
+    let mut hd = d.head_alone().ok_or_else(|| Error(format!("{what}: its final norm is not one tensor")))?;
     if h.input == MtpInput::Streams {
         hd.extra = vec![("out_mix_down".into(), Source::Tensor(one("out_mix_down")?)), ("out_mix_up".into(), Source::Tensor(one("out_mix_up")?))];
     }
-    hd.mtp = Vec::new();
     let mut l = blocks(&hd, eos, max_pos).map_err(|e| e.context(what))?;
     let shape = |n: &str| d.shapes.get(n).cloned();
     let (ne, nh) = (l.own_small(&one("norm_embed")?), l.own_small(&one("norm_hidden")?));
@@ -2193,7 +2191,7 @@ pub fn draft_head<L: Lowered>(d: &Described, eos: Vec<i64>, max_pos: usize, bloc
                 m.layers.first_mut().ok_or_else(|| Error(format!("{what}: no blocks")))?.insert(0, first);
             }
             (m.widths[Slot::Hid as usize], m.widths[Slot::In as usize]) = (m.hidden, 2 * m.hidden);
-            MtpFront::Joined { eh: k[0] }
+            MtpFront::Joined { eh: k[0], norm: front_norm.unwrap_or(NormW::Rounded) }
         }
     };
     m.first = Op::MtpIn { norm_embed: ne, norm_hidden: nh, front };
@@ -2351,12 +2349,12 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
             b => return err(format!("Qwen3.5: layer {l}'s first block is {b:?}")),
         }
     }
-    let (lin, att) =
-        (lin.ok_or_else(|| Error("Qwen3.5: no linear-attention layer".into()))?, att.ok_or_else(|| Error("Qwen3.5: no full-attention layer".into()))?);
-    if att.head_dim != 256 || lin.k_dim != 128 || lin.v_dim != 128 || lin.conv != 4 {
+    let att = att.ok_or_else(|| Error("Qwen3.5: no full-attention layer".into()))?;
+    if att.head_dim != 256 || lin.is_some_and(|x| x.k_dim != 128 || x.v_dim != 128 || x.conv != 4) {
         return err(format!(
-            "head {}, linear heads {}/{}, convolution {}: this engine runs head 256, linear heads of 128 and a convolution of 4",
-            att.head_dim, lin.k_dim, lin.v_dim, lin.conv
+            "head {}, linear heads and convolution {:?}: this engine runs head 256, linear heads of 128 and a convolution of 4",
+            att.head_dim,
+            lin.map(|x| (x.k_dim, x.v_dim, x.conv))
         ));
     }
     // (the layout's tables are the plain rotary's: a rope that scales its frequencies is refused, with and without experts, in the words the dense reader's refusal has)
@@ -2364,11 +2362,15 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
     if let Some(ty) = rope.not_plain() {
         return err(crate::qwen35::not_run(&format!("rope of type {ty}")));
     }
-    delta_heads(lin.k_heads, lin.v_heads)?;
-    // (and its gated norm's gate is the SiLU the executor's kernel computes: the dense reader's refusal of any other, with experts too)
-    if lin.gate_act != crate::runtime::kinds::Act::Silu {
-        return err(crate::qwen35::not_run(&format!("a linear-attention output gate of type {}", lin.gate_act.name())));
+    // (and its gated norm's gate is the SiLU the executor's kernel computes: the dense reader's refusal of any other, with experts too; a draft head's layers
+    // are full attentions alone, and it has neither)
+    if let Some(x) = lin {
+        delta_heads(x.k_heads, x.v_heads)?;
+        if x.gate_act != crate::runtime::kinds::Act::Silu {
+            return err(crate::qwen35::not_run(&format!("a linear-attention output gate of type {}", x.gate_act.name())));
+        }
     }
+    let (lin_k, lin_v) = lin.map_or((0, 0), |x| (x.k_heads, x.v_heads));
     let rotary = 2 * rope.freqs;
     // (the MLP's width, the first dense layer's: 0 where every layer's feed-forward is experts)
     let inter = match sparse.iter().position(|&s| !s) {
@@ -2382,8 +2384,8 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
         None => 0,
     };
     let mut n_moe = 0;
-    let (nq, nk, nv) = (att.heads, att.kv_heads, lin.v_heads);
-    let (vd, cd) = (nv * lin.v_dim, 2 * lin.k_heads * lin.k_dim + nv * lin.v_dim);
+    let (nq, nk, nv) = (att.heads, att.kv_heads, lin_v);
+    let (vd, cd) = (nv * 128, 2 * lin_k * 128 + nv * 128);
     let full_w = 2 * nq * 256 + 2 * nk * 256;
     let row = cd + vd;
     let (mut n_mats, mut n_small, mut rings, mut states, mut ops_all) = (0, 0, Vec::new(), Vec::new(), Vec::new());
@@ -2437,7 +2439,7 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
                     Op::Linear { w: b, x: Slot::H, y: Slot::Mix, name: "linear attention: qkvz product" },
                     Op::Linear { w: b + 1, x: Slot::H, y: Slot::Ba, name: "linear attention: ba product" },
                     Op::GdnConv { w: s0 + 2, state: conv, cd, row },
-                    Op::GdnDelta { a_log: s0 + 3, dt_bias: s0 + 4, state: ssm, cd, nk: lin.k_heads, nv },
+                    Op::GdnDelta { a_log: s0 + 3, dt_bias: s0 + 4, state: ssm, cd, nk: lin_k, nv },
                     Op::GatedNorm { w: s0 + 5, row, nv, z_off: cd, sigmoid: false },
                     Op::Linear { w: b + 2, x: Slot::Core, y: Slot::O, name: "linear attention: out product" },
                 ]);
@@ -2574,18 +2576,22 @@ pub fn nemotron(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage)
             other => return err(format!("Nemotron-H: layer {l} is {other:?}")),
         });
     }
-    let mb = mamba.ok_or_else(|| Error("Nemotron-H: no Mamba-2 layer".into()))?;
+    // (a draft head's layers are attentions and mixtures of experts alone: no Mamba-2 layer among them)
+    if mamba.is_none() && att.is_none() {
+        return err("Nemotron-H: no Mamba-2 layer and no attention");
+    }
     let (nq, nk, hd) = att.map_or((0, 0, 128), |a| (a.heads, a.kv_heads, a.head_dim));
-    if mb.head_dim != MAMBA2_HEAD || mb.state != MAMBA2_STATE || mb.conv != 4 || hd != 128 {
+    if hd != 128 || mamba.is_some_and(|mb| mb.head_dim != MAMBA2_HEAD || mb.state != MAMBA2_STATE || mb.conv != 4) {
         return err(format!(
-            "Mamba-2 heads of {} channels with a state of {}, a convolution of {}, attention heads of {hd}: this engine runs heads of {MAMBA2_HEAD}, a state of {MAMBA2_STATE}, a convolution of 4 and attention heads of 128",
-            mb.head_dim, mb.state, mb.conv
+            "Mamba-2 heads of {:?} channels with a state and a convolution, attention heads of {hd}: this engine runs heads of {MAMBA2_HEAD}, a state of {MAMBA2_STATE}, a convolution of 4 and attention heads of 128",
+            mamba.map(|mb| (mb.head_dim, mb.state, mb.conv))
         ));
     }
+    let (heads, groups) = mamba.map_or((0, 0), |mb| (mb.heads, mb.groups));
     let hid = m.hidden;
-    let di = mb.heads * mb.head_dim;
-    let cd = di + 2 * mb.groups * mb.state;
-    let row = di + cd + mb.heads;
+    let di = heads * MAMBA2_HEAD;
+    let cd = di + 2 * groups * MAMBA2_STATE;
+    let row = di + cd + heads;
     let qkv_w = (nq + 2 * nk) * hd;
     let (mut n_mats, mut n_small, mut n_moe, mut rings, mut states, mut layers) = (0, 0, 0, Vec::new(), Vec::new(), Vec::new());
     let mut first = None;
@@ -2613,12 +2619,12 @@ pub fn nemotron(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage)
                 }
                 let (conv, ssm) = (states.len(), states.len() + 1);
                 states.push(3 * cd * 2);
-                states.push(mb.heads * MAMBA2_HEAD * MAMBA2_STATE * 4);
+                states.push(heads * MAMBA2_HEAD * MAMBA2_STATE * 4);
                 ops.extend([
                     Op::Linear { w: b, x: Slot::H, y: Slot::Mix, name: "Mamba-2: in product" },
                     Op::MambaConv { w: s0 + 1, bias: s0 + 2, state: conv, cd, row, x_off: di },
-                    Op::MambaScan { dt_bias: s0 + 5, a_log: s0 + 3, d: s0 + 4, state: ssm, cd, row, dt_off: di + cd, nh: mb.heads, ng: mb.groups },
-                    Op::MambaNorm { w: s0 + 6, row, di, ng: mb.groups },
+                    Op::MambaScan { dt_bias: s0 + 5, a_log: s0 + 3, d: s0 + 4, state: ssm, cd, row, dt_off: di + cd, nh: heads, ng: groups },
+                    Op::MambaNorm { w: s0 + 6, row, di, ng: groups },
                     Op::Linear { w: b + 1, x: Slot::Core, y: Slot::O, name: "Mamba-2: out product" },
                 ]);
             }
@@ -5326,7 +5332,7 @@ mod tests {
             let big = latent_moe(&d, vec![1], 4096, &Stage::whole(layers)).unwrap();
             let whole = |d: &Described, eos: Vec<i64>, mp: usize| latent_moe(d, eos, mp, &Stage::whole(d.desc.blocks.len() / 2));
             let mut h = draft_head(&d, vec![1], 4096, whole).unwrap_or_else(|e| panic!("{f}: {}", e.msg));
-            let Op::MtpIn { norm_embed, norm_hidden, front: MtpFront::Joined { eh } } = h.first else { panic!("{f}: {:?}", h.first) };
+            let Op::MtpIn { norm_embed, norm_hidden, front: MtpFront::Joined { eh, norm: NormW::Rounded } } = h.first else { panic!("{f}: {:?}", h.first) };
             let p = format!("model.layers.{at}");
             assert_eq!(
                 (h.small[norm_embed].as_str(), h.small[norm_hidden].as_str(), h.mats[eh].members[0].as_str()),
@@ -5353,6 +5359,53 @@ mod tests {
             assert_eq!(rings, [big.rings.len(), big.rings.len() + 1], "{f}");
             let Op::Mla(a) = &h.layers[0][1] else { unreachable!() };
             assert_eq!(a.indexer.as_ref().map(|x| x.pick.keys), Some(super::super::IdxKeys::Ring(big.rings.len() + 1)), "{f}");
+        }
+    }
+
+    /// The joined heads whose norms round once, of the two forms: the Qwen3.5 layout's (1 + w; a full-attention layer and its MLP or its experts, in a model whose
+    /// layers are mostly linear attentions) and Nemotron-H's (a plain weight; an attention, then a mixture of experts, each a layer, in a model of Mamba-2 layers).
+    /// Each a draft part of its own blocks with the front's tensors by their own names, no state of a sequence and one ring, which moves after the model's; its final
+    /// norm the last operation of every row once it is moved there (`head::norm_rows`). Beside the model it fits.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_joined_heads_of_the_recurrent_models_lower_to_draft_parts() {
+        use super::super::{head, MtpFront, Stage};
+        let fixture = |f: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(f)).unwrap()).unwrap()
+        };
+        let qwen = fixture("qwen35_configs.json");
+        type Lower = fn(&Described, Vec<i64>, usize) -> Result<ModelDesc>;
+        let layered: Lower = |d, eos, mp| qwen35(d, eos, mp, &Stage::whole(d.desc.blocks.len() / 2));
+        let blocks: Lower = |d, eos, mp| nemotron(d, eos, mp, &Stage::whole(d.desc.blocks.len()));
+        let dense: &[&[&str]] = &[&["RmsNorm", "Linear", "Attn", "Linear", "NormAdd", "GateUpSilu", "Linear", "NormAdd"]];
+        let experts: &[&[&str]] = &[&["RmsNorm", "Linear", "Attn", "Linear", "NormAdd", "Moe", "NormAdd"]];
+        let split: &[&[&str]] = &[&["RmsNorm", "Linear", "Attn", "Linear"], &["NormAdd", "Moe", "NormAdd"]];
+        let q = ["mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight", "mtp.fc.weight", "mtp.norm.weight"];
+        let n = ["mtp.layers.0.enorm.weight", "mtp.layers.0.hnorm.weight", "mtp.layers.0.eh_proj.weight", "mtp.layers.1.final_layernorm.weight"];
+        for (f, c, lower, form, own, ops) in [
+            ("dense", qwen["Qwen/Qwen3.8-27B"].clone(), layered, NormW::PlusOne, q, dense),
+            ("experts", qwen["Qwen/Qwen3.5-35B-A3B"].clone(), layered, NormW::PlusOne, q, experts),
+            ("Nemotron-H", fixture("nemotron_h_config.json"), blocks, NormW::Plain, n, split),
+        ] {
+            let d = crate::runtime::describe::describe(&c).unwrap();
+            let big = lower(&d, vec![1], 4096).unwrap();
+            let mut h = draft_head(&d, vec![1], 4096, lower).unwrap_or_else(|e| panic!("{f}: {}", e.msg));
+            let Op::MtpIn { norm_embed, norm_hidden, front: MtpFront::Joined { eh, norm } } = h.first else { panic!("{f}: {:?}", h.first) };
+            assert_eq!(norm, form, "{f}");
+            assert_eq!([h.small[norm_embed].as_str(), h.small[norm_hidden].as_str(), h.mats[eh].members[0].as_str()], own[..3], "{f}");
+            assert_eq!((h.mats[eh].rows, h.mats[eh].cols, h.width(Slot::Hid), h.width(Slot::In)), (h.hidden, 2 * h.hidden, h.hidden, 2 * h.hidden), "{f}");
+            head::fits(&big, &h).unwrap();
+            head::norm_rows(&mut h);
+            let names: Vec<Vec<String>> = h.layers.iter().map(|l| l.iter().map(super::super::rows::op_name).collect()).collect();
+            assert_eq!(names, ops, "{f}");
+            let Some(Op::NormAdd { w, plus1, .. }) = h.layers.last().unwrap().last() else { panic!("{f}") };
+            assert_eq!((h.small[*w].as_str(), *plus1, h.final_norm.is_none()), (own[3], form == NormW::PlusOne, true), "{f}");
+            assert_eq!((h.states.len(), h.rings.len()), (0, 1), "{f}");
+            head::shift_rings(&mut h, big.rings.len()).unwrap();
+            assert_eq!(h.layers.iter().flatten().flat_map(|op| op.rings()).collect::<Vec<_>>(), [big.rings.len()], "{f}");
+            // (the embedding and the LM head it names are the model's; every other tensor is the head's)
+            let model = [&big.mats[big.embed].members[0], &big.mats[big.lm].members[0]];
+            assert!(h.mats.iter().flat_map(|it| &it.members).all(|m| m.starts_with("mtp.") || model.contains(&m)), "{f}");
         }
     }
 
