@@ -29,7 +29,7 @@ pub struct KernGlm {
     chunk: crate::kt::glm_kda_chunk,
     out: crate::kt::glm_kda_out,
     out_w32: crate::kt::glm_kda_out_w32,
-    small: crate::kt::small_linear,
+    pub(crate) small: super::small_linear::SmallLinear,
     // the indexer's score and pick (kernels/mla.cu), which Ibis's engine runs on its own caches; the latent attention itself is src/dynamic/mla.rs's
     idx_score: crate::kt::idx_score,
     select: crate::kt::idx_pick,
@@ -63,7 +63,7 @@ impl KernGlm {
             chunk,
             out: dev.typed()?,
             out_w32: dev.typed()?,
-            small: dev.typed()?,
+            small: super::small_linear::SmallLinear::load(dev)?,
             idx_score: dev.typed()?,
             select: dev.typed()?,
         })
@@ -217,7 +217,7 @@ impl KernGlm {
     /// As `streams`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn small_linear(&self, s: Stream, x: u64, xs: i32, w: u64, y: u64, ys: i32, m: u32, rows: i32, cols: i32) -> Result<()> {
-        launch!(self.small, [m, (rows.max(1) as u32).div_ceil(8), 1], [256, 1, 1], s; x, xs, w, y, ys, rows, cols)
+        self.small.run(s, x, xs, w, y, ys, m, rows, cols)
     }
 }
 

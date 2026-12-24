@@ -1629,6 +1629,7 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 
 #include "causal_conv.h"  // the causal convolutions' one walk over a pass's rows
 #include "qwen35.cu"  // Qwen3.5's kernels
+#include "small_linear.cu"  // the small matrices' products that the library does not pack, every family's
 #include "delta.cu"   // the gated delta rule of a prompt in two passes, every family's (after qwen35.cu)
 #include "moe.cu"     // the mixture-of-experts layer's (the router, the activations between the experts' products)
 #include "residual.cu"  // the residual rules' and the input-scaled norm's, every family's (after qwen35.cu: its helpers)

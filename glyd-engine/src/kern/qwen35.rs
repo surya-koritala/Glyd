@@ -72,7 +72,7 @@ pub struct Kern35 {
     prep: crate::kt::gdn_prep,
     scan: crate::kt::gdn_scan,
     gnorm: crate::kt::gated_norm,
-    small: crate::kt::small_linear,
+    pub(crate) small: super::small_linear::SmallLinear,
 }
 
 impl Kern35 {
@@ -94,7 +94,7 @@ impl Kern35 {
             prep,
             scan,
             gnorm: dev.typed()?,
-            small: dev.typed()?,
+            small: super::small_linear::SmallLinear::load(dev)?,
         })
     }
 
@@ -236,7 +236,7 @@ impl Kern35 {
     /// As `rmsnorm`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn small_linear(&self, s: Stream, x: u64, xs: i32, w: u64, y: u64, ys: i32, m: u32, rows: i32, cols: i32) -> Result<()> {
-        launch!(self.small, [m, (rows.max(1) as u32).div_ceil(8), 1], [256, 1, 1], s; x, xs, w, y, ys, rows, cols)
+        self.small.run(s, x, xs, w, y, ys, m, rows, cols)
     }
 }
 

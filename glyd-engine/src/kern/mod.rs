@@ -10,6 +10,7 @@ pub mod qwen4x;
 #[cfg(test)]
 mod shared;
 pub mod short_conv;
+pub(crate) mod small_linear;
 pub mod steps;
 
 pub(crate) use gemma4::KernG4;

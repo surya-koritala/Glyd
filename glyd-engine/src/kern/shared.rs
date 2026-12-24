@@ -13,7 +13,7 @@ const FAMILY_KERNELS: [(&str, usize); 9] = [
     ("kimi.cu", 2),
     ("muse.cu", 3),
     ("nemotron.cu", 10),
-    ("qwen35.cu", 9),
+    ("qwen35.cu", 8),
     ("qwen4x.cu", 70),
 ];
 
