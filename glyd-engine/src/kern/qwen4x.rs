@@ -4,6 +4,7 @@
 
 use crate::dev::Dev;
 use crate::ffi::{err, Result, Stream};
+use crate::kern::{lists, RowKern, Rows};
 use crate::launch;
 
 /// Keys a tile of `qx_attn_sel` and its padded row (kernels/qwen4x.cu).
@@ -24,7 +25,7 @@ pub(crate) struct GateNormed {
 /// The kernels of kernels/qwen4x.cu the executor launches.
 pub(crate) struct KernQx {
     hc_norm: crate::kt::qx_hc_norm,
-    silu4: crate::kt::qx_silu4,
+    rows: RowKern,
     hc_mix: crate::kt::qx_hc_mix,
     hc_post: crate::kt::qx_hc_post,
     gnorm: crate::kt::qx_gnorm_sig,
@@ -75,7 +76,7 @@ impl KernQx {
     pub(crate) fn load(dev: &Dev) -> Result<KernQx> {
         Ok(KernQx {
             hc_norm: dev.typed()?,
-            silu4: dev.typed()?,
+            rows: RowKern::load(dev)?,
             hc_mix: dev.typed()?,
             hc_post: dev.typed()?,
             gnorm: dev.typed()?,
@@ -124,7 +125,7 @@ impl KernQx {
     /// # Safety
     /// As `hc_norm`.
     pub(crate) unsafe fn silu4(&self, s: Stream, y: u64, count: usize, hc: usize) -> Result<()> {
-        launch!(self.silu4, [(count as u32).div_ceil(256), 1, 1], [256, 1, 1], s; y, count as i32, hc as i32)
+        self.rows.run(s, &Rows::new(lists::MEAN_SILU, 1, count as i32).num(0, hc as f32).slot(0, y, 0))
     }
 
     /// h [n, d] = the gated mean of the hc normed streams; inj [n, hc] fp32 from the inject product injl [n, hc] where given (0: none).

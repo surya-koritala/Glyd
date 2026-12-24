@@ -2,53 +2,6 @@
 // with its partial rotary, and the linear-attention layer (the causal convolution, the gated delta rule as a recurrence and in chunks, the gated norm).
 // bf16 in memory, fp32 inside; the rounding points are vLLM 0.30's (glyd-engine/docs/design/specs/2026-10-06-engine-qwen35-design.md).
 
-// ---- norms -----------------------------------------------------------------------------------------------------------------------------
-// out [M, K] = rmsnorm(x) * (1 + w): the norms of Qwen3.5 store their weight centered on zero (vLLM's GemmaRMSNorm). One block a row, as rmsnorm.
-extern "C" __global__ void rmsnorm1p(const bf16* x, const bf16* w, bf16* out, int K, float eps) {
-    const bf16* xr = x + (size_t)blockIdx.x * K;
-    bf16* o = out + (size_t)blockIdx.x * K;
-    float v[RN_PER_THREAD];
-    float acc = 0.f;
-#pragma unroll
-    for (int j = 0; j < RN_PER_THREAD; j++) {
-        int i = threadIdx.x + j * blockDim.x;
-        v[j] = i < K ? b2f(xr[i]) : 0.f;
-        acc += v[j] * v[j];
-    }
-    acc = block_sum(acc);
-    float s = rsqrtf(acc / K + eps);
-#pragma unroll
-    for (int j = 0; j < RN_PER_THREAD; j++) {
-        int i = threadIdx.x + j * blockDim.x;
-        if (i < K) o[i] = f2b(v[j] * s * (1.f + b2f(w[i])));
-    }
-}
-
-// x += y, then out = rmsnorm(sum) * (1 + w), the sum's rounding as rmsnorm_add's.
-extern "C" __global__ void rmsnorm1p_add(bf16* x, const bf16* y, const bf16* w, bf16* out, int K, float eps) {
-    bf16* xr = x + (size_t)blockIdx.x * K;
-    const bf16* yr = y + (size_t)blockIdx.x * K;
-    bf16* o = out + (size_t)blockIdx.x * K;
-    float z[RN_PER_THREAD];
-    float acc = 0.f;
-#pragma unroll
-    for (int j = 0; j < RN_PER_THREAD; j++) {
-        int i = threadIdx.x + j * blockDim.x;
-        z[j] = i < K ? b2f(xr[i]) + b2f(yr[i]) : 0.f;
-        acc += z[j] * z[j];
-    }
-    acc = block_sum(acc);
-    float s = rsqrtf(acc / K + eps);
-#pragma unroll
-    for (int j = 0; j < RN_PER_THREAD; j++) {
-        int i = threadIdx.x + j * blockDim.x;
-        if (i < K) {
-            xr[i] = f2b(z[j]);
-            o[i] = f2b(z[j] * s * (1.f + b2f(w[i])));
-        }
-    }
-}
-
 // ---- helpers the other families' kernels share ---------------------------------------------------------------------------------------------
 __device__ __forceinline__ float2 bf2(uint32_t u) { return make_float2(__uint_as_float(u << 16), __uint_as_float(u & 0xffff0000u)); }
 

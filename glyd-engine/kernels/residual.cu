@@ -1,6 +1,7 @@
 // The residual rules' kernels and the norms that are not engine.cu's, every family's (included by engine.cu after moe.cu; src/dynamic/residual.rs launches them): the residual streams (mHC, kind
 // `Residual::Streams`: the embedding copied into the streams, a block's mixing weights and its normed collapse, the streams' update from its output, the final collapse), the depth mix (kind
-// `Residual::DepthMix`), the gated residual (`Residual::Gated`), the plain add, and the RMS norm whose weight scales its input. bf16 in memory, fp32 inside. The streams' kernels take the kind's
+// `Residual::DepthMix`), and a depth mix's gated messages. The plain add, the gated residual and the RMS norms
+// are lists of steps (row_steps.cu). bf16 in memory, fp32 inside. The streams' kernels take the kind's
 // rounding as a parameter: the release's fp32 arithmetic with each result rounded once (DeepSeek-V4's inference/model.py), or transformers' bf16 tensors between operations (GLM-5.3-Flash's
 // modeling_glm5_next.py).
 
@@ -382,40 +383,6 @@ extern "C" __global__ void __launch_bounds__(512) hc_lag(const bf16* x, float* l
     }
     // (the weights were read into shared memory before: the row's own replace them for the next lagged block)
     if (keep && tid < HC_N) lag[(size_t)t * HC_N + tid] = hcp[(size_t)t * HC_NP + tid];
-}
-
-// ---- the plain add, the gated residual, the input-scaled norm ------------------------------------------------------------------------------------------------------------------------------
-// x = bf16(x + a), e values (a depth mix's partial sum: an empty one is zeros, so the first add is a itself).
-extern "C" __global__ void res_add(bf16* x, const bf16* a, long long e) {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < e) x[i] = f2b(b2f(x[i]) + b2f(a[i]));
-}
-
-// The gated residual, x in place: x = bf16(alpha x + beta h), as transformers' fp32 gate adds its bf16 inputs (alpha, beta: fp32 [K], the gate's factors): the
-// two products and their sum each rounded to fp32 (no fused multiply-add: src/muse.rs `gated` is the same arithmetic), then to bf16 once. A thread a column.
-extern "C" __global__ void res_gate(bf16* x, const bf16* h, const float* alpha, const float* beta, int K) {
-    const int i = blockIdx.y * blockDim.x + threadIdx.x;
-    if (i >= K) return;
-    const size_t at = (size_t)blockIdx.x * K + i;
-    x[at] = f2b(__fadd_rn(__fmul_rn(alpha[i], b2f(x[at])), __fmul_rn(beta[i], b2f(h[at]))));
-}
-
-// The RMS norm whose weight scales its input: y = RMS(bf16(x w)) without a weight (eps), rounded; rows of K. Block a row, 256 threads (K up to 256 x 32).
-extern "C" __global__ void __launch_bounds__(256) rmsnorm_in(const bf16* x, const bf16* w, bf16* y, int K, float eps) {
-    const bf16* xr = x + (size_t)blockIdx.x * K;
-    float v[32], ss = 0.f;
-#pragma unroll
-    for (int j = 0; j < 32; j++) {
-        const int i = threadIdx.x + j * 256;
-        v[j] = i < K ? b2f(f2b(b2f(xr[i]) * b2f(w[i]))) : 0.f;
-        ss += v[j] * v[j];
-    }
-    const float r = rsqrtf(block_sum(ss) / K + eps);
-#pragma unroll
-    for (int j = 0; j < 32; j++) {
-        const int i = threadIdx.x + j * 256;
-        if (i < K) y[(size_t)blockIdx.x * K + i] = f2b(v[j] * r);
-    }
 }
 
 // ---- the depth mix ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------

@@ -491,11 +491,13 @@ Two details the records found that the policy keeps:
 
 `ModelStep::launch` queues a round's step and `finish` returns its samples; between the two the host does the work of the step before.
 `Sched::round_one_step` launches step N+1 before it lands step N (`land`: tokens chosen and sent, ends found, slots given back) where the
-step `overlaps` and every sequence that samples in step N takes its largest logit (greedy, no log-probabilities). A decode row whose token
+step `overlaps` and every sequence that samples in step N takes a token the step chose: its largest logit, or a draw the step made itself. A decode row whose token
 step N chose names its head row (`Row::after`, the `Tok::Prev` above); the executor's `step_ids` kernel makes the step's int64 token ids
 from the host's tokens and step N's head (`tok`, the argmax), and the library's `mma_rows` looks the embedding's rows up by them on the GPU,
-bit for bit the rows `unpack` gives. A step that draws, or asks for log-probabilities, lands before the next is launched: its draws are
-made on the host from what the GPU made of its rows; its candidates (the 64 largest logits a row, `top`) and the total of a draw's weights
+bit for bit the rows `unpack` gives. A draw that turns on its own row alone (a temperature, top-k, top-p and min-p: `Params::drawn_by_the_step`) is made by the step
+(`ModelStep::draw_rows`, kernel `draw_rows_bf16`) from the generator's next number (`sampler::Draw`), seed for seed the host's token: the row is counted by its 16-bit
+values, and a place in the draw's order is a value and how many of its tokens come before. A step with any other draw, or that asks for log-probabilities, lands before
+the next is launched: its draws are made on the host from what the GPU made of its rows; its candidates (the 64 largest logits a row, `top`) and the total of a draw's weights
 or a row's log-sum-exp (`Sum`) are queued with the step and copied back with its samples (`ModelStep::draws`), so a draw whose cut and
 point lie among the candidates waits for nothing more (one past them asks the GPU for ranges of the row: `sampler::select`). Every step of the scheduler goes through `launch` and `finish` (a model whose
 rounds are two passes launches its prompt pass and its decode step each to run at once). A sequence whose token in flight is its last by its length has no row in the next step; one that ends on a stop token

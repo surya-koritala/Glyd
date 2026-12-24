@@ -3,7 +3,7 @@
 
 use crate::dev::{Buf, Dev};
 use crate::ffi::{Result, Stream};
-use crate::kern::norm_threads;
+use crate::kern::{lists, RowKern, Rows};
 use crate::launch;
 
 /// Bytes of dynamic shared memory gdn_chunk takes (kernels/qwen35.cu).
@@ -62,8 +62,7 @@ impl GdnWs {
 
 /// Qwen3.5's kernels with typed launches.
 pub struct Kern35 {
-    rmsnorm: crate::kt::rmsnorm1p,
-    rmsnorm_add: crate::kt::rmsnorm1p_add,
+    rows: RowKern,
     conv: crate::kt::conv_silu,
     conv_rows: crate::kt::conv_silu_rows,
     rec: crate::kt::gdn_recurrent,
@@ -85,8 +84,7 @@ impl Kern35 {
             scan.allow_smem(GDN_SCAN_SMEM)?;
         }
         Ok(Kern35 {
-            rmsnorm: dev.typed()?,
-            rmsnorm_add: dev.typed()?,
+            rows: RowKern::load(dev)?,
             conv: dev.typed()?,
             conv_rows: dev.typed()?,
             rec: dev.typed()?,
@@ -105,7 +103,7 @@ impl Kern35 {
     /// Live device buffers of the sizes the kernels read and write (their comments in kernels/qwen35.cu).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn rmsnorm(&self, s: Stream, x: u64, w: u64, out: u64, rows: u32, k: i32, eps: f32) -> Result<()> {
-        launch!(self.rmsnorm, [rows, 1, 1], [norm_threads(k)?, 1, 1], s; x, w, out, k, eps)
+        self.rows.run(s, &Rows::norm(lists::NORM_PLUS_ONE, (x, k), w, (out, k), rows, k, eps))
     }
 
     /// x += y, then out = rmsnorm(x) * (1 + w).
@@ -114,7 +112,7 @@ impl Kern35 {
     /// As `rmsnorm`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn rmsnorm_add(&self, s: Stream, x: u64, y: u64, w: u64, out: u64, rows: u32, k: i32, eps: f32) -> Result<()> {
-        launch!(self.rmsnorm_add, [rows, 1, 1], [norm_threads(k)?, 1, 1], s; x, y, w, out, k, eps)
+        self.rows.run(s, &Rows::add_norm(lists::ADD_NORM_PLUS_ONE, x, y, w, out, rows, k, eps))
     }
 
     /// The causal convolution and SiLU of n rows (the first c channels of rows xs apart), the state read and written.

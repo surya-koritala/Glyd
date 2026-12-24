@@ -1,6 +1,6 @@
 // Muse Spark's own kernels (included by engine.cu after glm.cu and moe.cu; src/dynamic/muse.rs describes the model and src/dynamic/mod.rs and src/moe.rs run them; its attention is the attention
-// kind's, kernels/attn.cu; its norms and residual gates residual.cu's, its experts' activation moe.cu's moe_act): the router of fp32 weights, the norm of each expert's output with the weighted sum, the logits'
-// soft-cap. bf16 in memory, fp32 inside; the rounding points are transformers' modeling_muse_spark.py's (src/muse_ref.rs: the CPU reference).
+// kind's, kernels/attn.cu; its norms, residual gates, activation and soft-cap lists of steps, row_steps.cu): the router of fp32 weights, the norm of each expert's output with the weighted sum.
+// bf16 in memory, fp32 inside; the rounding points are transformers' modeling_muse_spark.py's (src/muse_ref.rs: the CPU reference).
 
 // The router's logits [T, E] (fp32) = x [T, H] (bf16) W^T (fp32 [E, H]) times `mult`. A warp an expert of a token: block (token, 8 experts), 256 threads.
 extern "C" __global__ void muse_router(const bf16* x, const float* W, float* logits, int E, int H, float mult) {
@@ -51,20 +51,6 @@ extern "C" __global__ void __launch_bounds__(256) muse_moe_sum(const bf16* rows,
     for (int j = 0; j < 16; j++) {
         const int i = threadIdx.x + j * 256;
         if (i < L) out[(size_t)t * L + i] = f2b(acc[j]);
-    }
-}
-
-// The logits times the output multiplier, then their soft-cap, in place (bf16 [n]): cap tanh(x mult / cap), each step rounded as transformers' bf16 tensors are;
-// x mult alone where cap is not above 0 (a head with a multiplier and no soft-cap).
-extern "C" __global__ void muse_softcap(bf16* x, int n, float mult, float cap) {
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
-        const float a = b2f(f2b(b2f(x[i]) * mult));
-        if (cap <= 0.f) {
-            x[i] = f2b(a);
-            continue;
-        }
-        const float b = b2f(f2b(a / cap));
-        x[i] = f2b(b2f(f2b(tanhf(b))) * cap);
     }
 }
 

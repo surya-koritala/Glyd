@@ -14,6 +14,7 @@ pub mod encoder;
 pub(crate) mod entry;
 pub mod ernie;
 pub mod experts;
+pub mod fuse;
 pub mod gemma4;
 pub mod glm;
 pub mod head;
@@ -81,7 +82,7 @@ use crate::ffi::{err, Error, Lib, Result};
 use crate::gemma4::{rotary, EMBED_GROUPS};
 use crate::gpu_ops::{Gemm, GpuOps};
 use crate::kern::embed_plan;
-use crate::kern::{norm_threads, Kern};
+use crate::kern::{lists, norm_threads, Kern, Rows};
 use crate::kern::{pf_kib, KernG4, NextPf};
 use crate::kern::{GdnWs, KernMamba2, KernShortConv, SsdWs};
 use crate::kern35::{Kern35, Mat};
@@ -223,7 +224,7 @@ pub enum Op {
         eps: f32,
     },
     /// The LayerNorm kind (`Norm` of `NormKind::Layer`): y = bf16((x - mean) / sqrt(var + eps) w + b), the row's mean and its biased variance fp32, one rounding
-    /// (kernels/mla.cu `layernorm_wide`, any width); `b` the bias, a small tensor of zeros where the norm has none (`SmallForm::Zeros`: Cohere's).
+    /// (`lists::LAYER_NORM`, any width); `b` the bias, a small tensor of zeros where the norm has none (`SmallForm::Zeros`: Cohere's).
     LayerNorm {
         x: Slot,
         w: usize,
@@ -592,7 +593,7 @@ pub enum Op {
         act: crate::moe::Act,
     },
     /// An MLP's xIELU with no gate (`kinds::Act::Xielu`, Apertus's): M = xielu(x) of Gu's `inter` columns, its four numbers the small tensor `numbers`
-    /// (bf16 [4], the MLP's alpha_p, alpha_n, beta and eps as stored, joined: `SmallForm::Joined`), fp32, rounded once (kernels/moe.cu `moe_xielu`).
+    /// (bf16 [4], the MLP's alpha_p, alpha_n, beta and eps as stored, joined: `SmallForm::Joined`), fp32, rounded once (`lists::XIELU`).
     Xielu {
         inter: usize,
         numbers: usize,
@@ -632,7 +633,7 @@ pub enum Op {
         width: usize,
         hpg: usize,
     },
-    /// x = bf16(x bf16(sigmoid(g))) (kernels/mla.cu `mla_gate`) on the first `width` channels of a row of each: an attention's output gate of a product of its
+    /// x = bf16(x bf16(sigmoid(g))) (`lists::SIGMOID_GATE`) on the first `width` channels of a row of each: an attention's output gate of a product of its
     /// own (a compressed attention's of its normed query latent on its grouped low-rank output: `GateFrom::Latent`), in slots that may be wider for other
     /// operations.
     SigmoidGate {
@@ -659,7 +660,7 @@ pub enum Op {
         width: usize,
     },
     /// x = bf16(alpha x + beta y) on the first `width` channels of a row of each, the factors the small tensor `factors` (fp32 [2 width]: alpha's, then
-    /// beta's), the products and their sum fp32, one rounding (kernels/residual.cu `res_gate`, the gated residual's): a value residual's blend of the
+    /// beta's), the products and their sum fp32, one rounding (`lists::GATED_ADD`, the gated residual's): a value residual's blend of the
     /// block's normed input, in place, with the value source (`SmallForm::Blend`: s and 1 - s of the layer's number).
     Blend {
         x: Slot,
@@ -669,7 +670,7 @@ pub enum Op {
     },
     /// The gate of a gated RMS norm (`kinds::NormKind::GatedRms`, A.X-K2's), after the norm's own operation, on `x`'s rows of the model's width in place:
     /// x = bf16(x sigmoid(u)), u = bf16(`up` bf16(silu(bf16(`down` x)))), the small tensors `down` (bf16 [rank, hidden]) and `up` (bf16 [hidden, rank]),
-    /// the sigmoid fp32 (kernels/mla.cu `small_linear`, `silu_rows`, `mla_gate_in`); the low rank in Mid and the gate's values in Hq.
+    /// the sigmoid fp32 (kernels/mla.cu `small_linear`, `mla_gate_in`; `lists::SILU`); the low rank in Mid and the gate's values in Hq.
     NormGate {
         x: Slot,
         down: usize,
@@ -1007,7 +1008,7 @@ pub struct ModelDesc {
     pub correction: Option<usize>,
     /// The logits scaled a vocabulary entry (`kinds::Head::vocab_scale`, Dory's): the small tensor, fp32 [2 vocab] as `Op::Blend` reads its factors (each
     /// entry's scale, then zeros: `SmallForm::Chan`), by which the head's bf16 logits are multiplied in place after its product, before its soft-cap
-    /// (kernels/residual.cu `res_gate`); None: none.
+    /// (`lists::GATED_ADD`); None: none.
     pub logit_chan: Option<usize>,
     /// The vocabulary entries [from, to) the head never writes (`kinds::Head::masked`): each row's logits of them filled with the bytes of
     /// `kinds::Head::MASKED` after the head's every other step, before its best token is taken; None: none.
@@ -1174,7 +1175,7 @@ pub enum SmallForm {
 /// What the head does to the logits after the LM head's product.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum HeadAfter {
-    /// Times the output multiplier, then through the soft-cap where `cap` is above 0 (kernels/muse.cu `muse_softcap`, each step rounded).
+    /// Times the output multiplier, then through the soft-cap where `cap` is above 0 (`lists::SCALE_SOFT_CAP`, each step rounded).
     Scaled {
         mult: f32,
         cap: f32,
@@ -1396,6 +1397,8 @@ struct Part {
     logits: Buf,
     tok: Buf,
     val: Buf,
+    /// The stages its layers run as, by a pass's rows (src/dynamic/fuse.rs).
+    plans: fuse::Plans,
 }
 
 impl Part {
@@ -1433,7 +1436,8 @@ impl Part {
         let (tok, val) = (Buf::zeroed(4 * out)?, Buf::zeroed(4 * out)?);
         let mut small_sc = l.small_sc;
         small_sc.resize_with(l.small.len(), || None);
-        Ok(Part { d, mats: l.mats, f8: l.f8, moe: l.moe, small: l.small, small_sc, ram: l.ram, host: l.host, slots, logits, tok, val })
+        let plans = fuse::Plans::new(l.mats.iter().map(Mat::fused).collect());
+        Ok(Part { d, mats: l.mats, f8: l.f8, moe: l.moe, small: l.small, small_sc, ram: l.ram, host: l.host, slots, logits, tok, val, plans })
     }
 }
 
@@ -2514,6 +2518,8 @@ pub struct Dyn {
     /// What the next step's sampled rows' draws put on their rows (`ModelStep::procs`): the rows the draws see, made on the GPU before their candidates (`procg`); and the room for
     /// a row's sum of exponentials (`ModelStep::mass`).
     row_procs: Vec<Option<crate::sampler::Proc>>,
+    /// The draws the next launched step makes itself, one for each of its sampled rows (`ModelStep::draw_rows`).
+    row_draws: Vec<Option<crate::sampler::Draw>>,
     procg: Option<crate::kern::ProcGpu>,
     sums: Option<Buf>,
     /// The room a draw's query of a row answers in (src/dynamic/rows.rs `query_room`: its bins, or its tokens).
@@ -3825,6 +3831,7 @@ impl Dyn {
             draws: Vec::new(),
             status_from: None,
             row_procs: Vec::new(),
+            row_draws: Vec::new(),
             procg: None,
             sums: None,
             qroom: None,
@@ -4318,7 +4325,7 @@ impl Dyn {
         let nt = norm_threads(hid)?;
         match *op {
             Op::EmbedNorm { scale, norm } => {
-                launch!(self.kg.embed_norm, [nu, 1, 1], [nt, 1, 1], s; p.slot(Slot::X), scale, p.small[norm].ptr, p.slot(Slot::H), hid, eps)?;
+                self.kern.rows.run(s, &Rows::scale_norm(p.slot(Slot::X), scale, p.small[norm].ptr, p.slot(Slot::H), nu, hid, eps))?;
                 self.mark("norms")
             }
             Op::Linear { w, x, y, name } => {
@@ -4338,18 +4345,18 @@ impl Dyn {
                 let (nx, rows) = Self::next_linear(p, l, i, n, head);
                 let (pf, pfb) = self.pf(nx, rows, self.pf_kib[1], nt);
                 let sc = scalar.map_or(0u64, |k| p.small[k].ptr);
-                launch!(self.kg.add_norm, [nu, 1 + pfb.div_ceil(nu), 1], [nt, 1, 1], s; p.slot(Slot::X), p.slot(y), p.small[post].ptr, sc, p.small[next].ptr, p.slot(Slot::H), hid, eps, pf)?;
+                let call = Rows::sandwich(p.slot(Slot::X), p.slot(y), p.small[post].ptr, sc, p.small[next].ptr, p.slot(Slot::H), nu, hid, eps);
+                self.kern.rows.run(s, &call.prefetch(pf, pfb))?;
                 self.mark("norms")
             }
             Op::GeluMul { inter } => {
-                let gx = (inter as u32).div_ceil(256).min(64);
                 let (nx, rows) = Self::next_linear(p, l, i, n, head);
                 let (pf, pfb) = self.pf(nx, rows, self.pf_kib[2], 256);
-                launch!(self.kg.gelu, [gx, nu, 1 + pfb.div_ceil(gx * nu)], [256, 1, 1], s; p.slot(Slot::Gu), p.slot(Slot::M), inter as i32, pf)?;
+                self.kern.rows.run(s, &Rows::gate(lists::GELU_GATE_ROUNDED, p.slot(Slot::Gu), p.slot(Slot::M), nu, inter as i32).prefetch(pf, pfb))?;
                 self.mark("gelu")
             }
             Op::Norm { x, w, y } => {
-                launch!(self.kg.norm, [nu, 1, 1], [nt, 1, 1], s; p.slot(x), p.small[w].ptr, p.slot(y), hid, eps)?;
+                self.kern.rows.run(s, &Rows::norm(lists::NORM_ROOT, (p.slot(x), hid), p.small[w].ptr, (p.slot(y), hid), nu, hid, eps))?;
                 self.mark("norms")
             }
             Op::DraftIn { scale } => {
@@ -4369,8 +4376,9 @@ impl Dyn {
             Op::MtpIn { norm_embed, norm_hidden, front: MtpFront::Joined { eh } } => {
                 // (the two normed rows side by side in In, rows 2 hidden apart: the embedding's, then the model's state's)
                 let (cat, w) = (p.slot(Slot::In), 2 * hid);
-                launch!(self.km.rms2_512, [nu, 1, 1], [512, 1, 1], s; self.big.slot(Slot::X), hid, p.small[norm_embed].ptr, cat, w, hid, eps)?;
-                launch!(self.km.rms2_512, [nu, 1, 1], [512, 1, 1], s; p.slot(Slot::Hid), hid, p.small[norm_hidden].ptr, cat + (hid * 2) as u64, w, hid, eps)?;
+                let norm = |x: u64, by: usize, y: u64| Rows::norm(lists::NORM_ROUNDED, (x, hid), p.small[by].ptr, (y, w), nu, hid, eps).threads(512);
+                self.kern.rows.run(s, &norm(self.big.slot(Slot::X), norm_embed, cat))?;
+                self.kern.rows.run(s, &norm(p.slot(Slot::Hid), norm_hidden, cat + (hid * 2) as u64))?;
                 self.lin(&p.mats[eh], cat, n, p.slot(Slot::X))?;
                 self.mark("draft head: input")
             }
@@ -4391,14 +4399,14 @@ impl Dyn {
                     NormW::Plain => self.kern.rmsnorm(s, x, w, y, nu, k, eps)?,
                     NormW::PlusOne => self.k35.rmsnorm(s, x, w, y, nu, k, eps)?,
                     NormW::Input => self.kres.rms_in(s, x, w, y, nu, k, eps)?,
-                    NormW::Rounded => launch!(self.km.rms2_512, [nu, 1, 1], [512, 1, 1], s; x, k, w, y, k, k, eps)?,
+                    NormW::Rounded => self.kern.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (x, k), w, (y, k), nu, k, eps).threads(512))?,
                 }
                 self.mark("norms")
             }
             Op::LayerNorm { x, w, b, y, eps } => {
                 // (the slot's own width)
                 let k = p.d.width(x) as i32;
-                launch!(self.km.layernorm_wide, [nu, 1, 1], [256, 1, 1], s; p.slot(x), k, p.small[w].ptr, p.small[b].ptr, p.slot(y), k, k, eps)?;
+                self.kern.rows.run(s, &Rows::layer_norm((p.slot(x), k), (p.small[w].ptr, p.small[b].ptr), (p.slot(y), k), nu, k, eps))?;
                 self.mark("norms")
             }
             Op::NormAdd { y, w, plus1 } => {
@@ -4872,7 +4880,7 @@ impl Dyn {
                 let x = p.slot(Slot::X);
                 match scale == 1.0 {
                     true => self.kern.rmsnorm(s, x, p.small[norm].ptr, p.slot(Slot::H), nu, hid, eps)?,
-                    false => launch!(self.kg.embed_norm, [nu, 1, 1], [nt, 1, 1], s; x, scale, p.small[norm].ptr, p.slot(Slot::H), hid, eps)?,
+                    false => self.kern.rows.run(s, &Rows::scale_norm(x, scale, p.small[norm].ptr, p.slot(Slot::H), nu, hid, eps))?,
                 }
                 let k = hid as usize;
                 self.kern.parts_rows(s, x, k, p.slot(Slot::Blk), k, k, n)?;
@@ -5119,6 +5127,7 @@ impl Dyn {
         // (a development build's GLYD_OP_PROBE: after each op, the slots' first rows read back; the first op that leaves a slot not finite named)
         let probe = crate::tune!("GLYD_OP_PROBE").is_some();
         let mut seen = false;
+        let plan = p.plans.of(&p.d.layers, &p.d.widths, n, fuse::Gpu { cc: self.dev.cc, sms: self.dev.sms });
         for (l, ops) in p.d.layers.iter().enumerate().take(st.layers.1).skip(st.layers.0) {
             if self.prof.is_some() {
                 self.layer.set(Some((l, layer_kind(ops))));
@@ -5127,7 +5136,11 @@ impl Dyn {
             if let Some(r) = &p.ram {
                 r.fetch(l, s)?;
             }
-            for (i, op) in ops.iter().enumerate() {
+            for stage in &plan[l] {
+                if !stage.is_alone() {
+                    return err(format!("layer {l}, operations {:?}: steps joined to a core, which no core of this engine takes", stage.ops));
+                }
+                let (i, op) = (stage.core, &ops[stage.core]);
                 if self.in_piece(&mut pc, p, l, i, op, n, pos, head)? {
                     continue;
                 }
@@ -5274,8 +5287,12 @@ impl Dyn {
             self.kres.gate(s, p.logits.ptr, p.logits.ptr, f, f + (v * 4) as u64, head as u32, v as i32)?;
         }
         match head_after(p.d.softcap, p.d.logit_mult) {
-            HeadAfter::Scaled { mult, cap } => launch!(self.kmuse.softcap, [64, 1, 1], [256, 1, 1], s; p.logits.ptr, (head * p.d.vocab) as i32, mult, cap)?,
-            HeadAfter::Capped(cap) => launch!(self.kg.softcap, [64, 1, 1], [256, 1, 1], s; p.logits.ptr, (head * p.d.vocab) as i32, cap)?,
+            HeadAfter::Scaled { mult, cap } => {
+                let list = if cap > 0.0 { lists::SCALE_SOFT_CAP } else { lists::SCALE };
+                let call = Rows::new(list, 1, (head * p.d.vocab) as i32).num(0, cap).num(1, mult).slot(0, p.logits.ptr, 0);
+                self.kern.rows.run(s, &call)?
+            }
+            HeadAfter::Capped(cap) => self.kern.rows.run(s, &Rows::new(lists::SOFT_CAP, 1, (head * p.d.vocab) as i32).num(0, cap).slot(0, p.logits.ptr, 0))?,
             HeadAfter::Nothing => {}
         }
         // (the logits' four-part correction after the cap, where the head has one)

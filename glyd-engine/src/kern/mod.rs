@@ -6,7 +6,10 @@ pub mod lora;
 pub mod mamba2;
 pub mod qwen35;
 pub mod qwen4x;
+#[cfg(test)]
+mod shared;
 pub mod short_conv;
+pub mod steps;
 
 pub(crate) use gemma4::KernG4;
 pub use glm::{mla_positions, mla_smem, Hc, KernGlm, GM_CHUNK_SMEM, GM_D, GM_HC, GM_L, GM_NP};
@@ -14,6 +17,7 @@ pub use lora::KernLora;
 pub use mamba2::{KernMamba2, SsdWs, MAMBA2_CHUNK, MAMBA2_HEAD, MAMBA2_STATE};
 pub use qwen35::{GdnWs, Kern35};
 pub use short_conv::{KernShortConv, SHORT_CONV_TAPS};
+pub use steps::{lists, RowKern, Rows};
 
 use crate::dev::{copy_h2d_async, ArgsOf, Buf, ByArgs, Dev, Pinned, Typed};
 use crate::ffi::{Result, Stream};
@@ -105,10 +109,8 @@ pub struct Kern {
     copy_row: crate::kt::copy_row,
     copy_rows: crate::kt::copy_rows,
     parts_rows: crate::kt::parts_rows,
-    rmsnorm: crate::kt::rmsnorm,
-    rmsnorm_add: crate::kt::rmsnorm_add,
+    pub(crate) rows: RowKern,
     qk_norm_rope: crate::kt::qk_norm_rope,
-    silu_mul: crate::kt::silu_mul,
     argmax: crate::kt::argmax_bf16,
     topk: crate::kt::topk64_bf16,
     gather: crate::kt::gather_bf16,
@@ -120,6 +122,7 @@ pub struct Kern {
     draw_bins: (crate::kt::draw_bins_bf16, crate::kt::draw_bins_f32),
     draw_tokens: (crate::kt::draw_tokens_bf16, crate::kt::draw_tokens_f32),
     draw_weight_sums: crate::kt::draw_weight_sums,
+    draw_rows: crate::kt::draw_rows_bf16,
     kv12_rows: crate::kt::kv12_rows,
     row_tables: crate::kt::row_tables,
     swap_copy: crate::kt::swap_copy,
@@ -142,10 +145,8 @@ impl Kern {
             copy_row: dev.typed()?,
             copy_rows: dev.typed()?,
             parts_rows: dev.typed()?,
-            rmsnorm: dev.typed()?,
-            rmsnorm_add: dev.typed()?,
+            rows: RowKern::load(dev)?,
             qk_norm_rope: dev.typed()?,
-            silu_mul: dev.typed()?,
             argmax: dev.typed()?,
             topk: dev.typed()?,
             gather: dev.typed()?,
@@ -156,6 +157,7 @@ impl Kern {
             draw_bins: (dev.typed()?, dev.typed()?),
             draw_tokens: (dev.typed()?, dev.typed()?),
             draw_weight_sums: dev.typed()?,
+            draw_rows: dev.typed()?,
             kv12_rows: dev.typed()?,
             row_tables: dev.typed()?,
             swap_copy: dev.typed()?,
@@ -245,7 +247,7 @@ impl Kern {
         launch!(t.k, [tiles, 1, 1], [t.threads, 1, 1], smem t.smem, s; x, w, y, m, n, k)
     }
 
-    /// Y [m, n / 2] = silu(gate) * up of X [m, k] W^T, W [n, k] holding the gate rows first (n / 2) and the up rows after them: the product and `silu_mul` in one kernel, the same bits.
+    /// Y [m, n / 2] = silu(gate) * up of X [m, k] W^T, W [n, k] holding the gate rows first (n / 2) and the up rows after them: the product and `lists::SILU_GATE` in one kernel, the same bits.
     ///
     /// # Safety
     /// As `gemm`, with Y [m, n / 2].
@@ -315,8 +317,7 @@ impl Kern {
     /// As `copy_row`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn rmsnorm(&self, s: Stream, x: u64, w: u64, out: u64, rows: u32, k: i32, eps: f32) -> Result<()> {
-        let t = norm_threads(k)?;
-        launch!(self.rmsnorm, [rows, 1, 1], [t, 1, 1], s; x, w, out, k, eps)
+        self.rows.run(s, &Rows::norm(lists::NORM, (x, k), w, (out, k), rows, k, eps))
     }
 
     /// x += y (bf16), then out = rmsnorm(x) * w.
@@ -325,8 +326,7 @@ impl Kern {
     /// As `copy_row`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn rmsnorm_add(&self, s: Stream, x: u64, y: u64, w: u64, out: u64, rows: u32, k: i32, eps: f32) -> Result<()> {
-        let t = norm_threads(k)?;
-        launch!(self.rmsnorm_add, [rows, 1, 1], [t, 1, 1], s; x, y, w, out, k, eps)
+        self.rows.run(s, &Rows::add_norm(lists::ADD_NORM, x, y, w, out, rows, k, eps))
     }
 
     /// Query and key heads of m qkv rows: norm and rotary embedding. `kcheck` alone launches it (against torch's, tools/kcheck.py): no engine path has since the
@@ -363,7 +363,7 @@ impl Kern {
         if inter % 8 != 0 {
             return crate::ffi::err(format!("intermediate size {inter}: not supported"));
         }
-        launch!(self.silu_mul, [rows, (inter as u32 / 8).div_ceil(256), 1], [256, 1, 1], s; gu, out, inter)
+        self.rows.run(s, &Rows::gate(lists::SILU_GATE, gu, out, rows, inter))
     }
 
     /// The first largest of v logits: its index into `token` (int32) and its value into `value` (f32).
@@ -522,6 +522,18 @@ impl Kern {
             true => launch!(self.draw_total.1, [rows, 1, 1], [1024, 1, 1], s; rows_at, v as i32, maxv, temperature, out),
             false => launch!(self.draw_total.0, [rows, 1, 1], [1024, 1, 1], s; rows_at, v as i32, maxv, temperature, out),
         }
+    }
+
+    /// The draws of a step's head rows made on the GPU (`sampler::Draw`): draw i of the `n` at `draws` from row `draw.row` of the bf16 logits (`v` a row), whose largest is
+    /// `maxv`[row] (f32), its token into `tok`[row] (int32), which holds the largest logit's (the head's own).
+    ///
+    /// # Safety
+    /// As `copy_row`; `draws` holds `n` of them, each row one that `logits`, `maxv` and `tok` hold, and no two of one row.
+    pub unsafe fn draw_rows(&self, s: Stream, logits: u64, v: usize, draws: u64, n: usize, maxv: u64, tok: u64) -> Result<()> {
+        if !v.is_multiple_of(8) || n == 0 {
+            return crate::ffi::err(format!("the draws of {n} rows of {v} logits: not supported"));
+        }
+        launch!(self.draw_rows, [n as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, draws, maxv, tok)
     }
 
     /// A query's bins of the row of `v` at `row` (bf16 logits, or floats where `f32`), into `out` (`DRAW_BINS_BYTES`: 256 counts, u32, then 256 weights, least and greatest keys, u64).

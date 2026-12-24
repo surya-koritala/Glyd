@@ -38,92 +38,6 @@ __device__ float block_max(float v) {  // (warp_max is qwen35.cu's)
     return shm[0];
 }
 
-// y row (dst ? the row of position dst[i] : i) = w * bf16(x row i * rsqrt(mean(x^2) + eps)): transformers' RMSNorm (the normed value rounded to bf16, times the weight, rounded again). x rows xs apart, y rows ys apart; K
-// up to GM_PER * blockDim.x. With dst (the positions of the rows) the result lands in a cache's row for its position (through row i's table, ml_row_tab; a negative position: none). A block a row,
-// 256 threads.
-extern "C" __global__ void __launch_bounds__(256) rms2_rows(const bf16* x, int xs, const bf16* w, bf16* y, int ys, const int* dst, const int* tab, long long ts, int K, float eps) {
-    if (dst && dst[blockIdx.x] < 0) return;
-    const bf16* xr = x + (size_t)blockIdx.x * xs;
-    bf16* yr = y + (dst ? ml_place(ml_row_tab(tab, ts, blockIdx.x), dst[blockIdx.x]) : (size_t)blockIdx.x) * ys;
-    float v[GM_PER], ss = 0.f;
-#pragma unroll
-    for (int j = 0; j < GM_PER; j++) {
-        const int d = threadIdx.x + j * blockDim.x;
-        v[j] = d < K ? b2f(xr[d]) : 0.f;
-        ss += v[j] * v[j];
-    }
-    const float r = rsqrtf(block_sum(ss) / K + eps);
-#pragma unroll
-    for (int j = 0; j < GM_PER; j++) {
-        const int d = threadIdx.x + j * blockDim.x;
-        if (d < K) yr[d] = f2b(b2f(w[d]) * b2f(f2b(v[j] * r)));
-    }
-}
-
-// The same function summed by 512 threads, a thread's columns t, t + 512, ... in that order, each square added by an fma: KimiRMSNorm as Kimi-K3's engine sums it (its q latent's norm, its latent
-// experts' norm); any width, for K up to 512 ML_COLS a thread's columns read into registers once (a column a round is slower: the row's loads would follow one another). y row i. A block a row, 512 threads.
-#define ML_COLS 16
-extern "C" __global__ void __launch_bounds__(512) rms2_rows512(const bf16* x, int xs, const bf16* w, bf16* y, int ys, int K, float eps) {
-    const bf16* xr = x + (size_t)blockIdx.x * xs;
-    bf16* yr = y + (size_t)blockIdx.x * ys;
-    const int tid = threadIdx.x;
-    if (blockDim.x == 512 && K <= 512 * ML_COLS) {
-        float v[ML_COLS];
-#pragma unroll
-        for (int k = 0; k < ML_COLS; k++) {
-            const int d = tid + 512 * k;
-            v[k] = d < K ? b2f(xr[d]) : 0.f;
-        }
-        float ss = 0.f;
-#pragma unroll
-        for (int k = 0; k < ML_COLS; k++)
-            if (tid + 512 * k < K) ss = fmaf(v[k], v[k], ss);
-        const float r = rsqrtf(block_sum(ss) / K + eps);
-#pragma unroll
-        for (int k = 0; k < ML_COLS; k++) {
-            const int d = tid + 512 * k;
-            if (d < K) yr[d] = f2b(b2f(w[d]) * b2f(f2b(v[k] * r)));
-        }
-        return;
-    }
-    float ss = 0.f;
-    for (int d = tid; d < K; d += blockDim.x) {
-        const float v = b2f(xr[d]);
-        ss = fmaf(v, v, ss);
-    }
-    const float r = rsqrtf(block_sum(ss) / K + eps);
-    for (int d = tid; d < K; d += blockDim.x) yr[d] = f2b(b2f(w[d]) * b2f(f2b(b2f(xr[d]) * r)));
-}
-
-// nn.LayerNorm over K (<= 2 blockDim.x) channels: fp32, the mean and the biased variance of the row, (x - mean) * rsqrt(var + eps) * w + b, one rounding; y's row of position dst[i] (through row i's table,
-// ml_row_tab; a negative position: none) where dst. A block a row, 128 threads.
-extern "C" __global__ void __launch_bounds__(128) layernorm_rows(const bf16* x, int xs, const bf16* w, const bf16* b, bf16* y, int ys, const int* dst, const int* tab, long long ts, int K, float eps) {
-    if (dst && dst[blockIdx.x] < 0) return;
-    const bf16* xr = x + (size_t)blockIdx.x * xs;
-    bf16* yr = y + (dst ? ml_place(ml_row_tab(tab, ts, blockIdx.x), dst[blockIdx.x]) : (size_t)blockIdx.x) * ys;
-    float v[2], s = 0.f;
-#pragma unroll
-    for (int j = 0; j < 2; j++) {
-        const int d = threadIdx.x + j * blockDim.x;
-        v[j] = d < K ? b2f(xr[d]) : 0.f;
-        s += v[j];
-    }
-    const float mu = block_sum(s) / K;
-    float q = 0.f;
-#pragma unroll
-    for (int j = 0; j < 2; j++) {
-        const int d = threadIdx.x + j * blockDim.x;
-        const float c = d < K ? v[j] - mu : 0.f;
-        q += c * c;
-    }
-    const float r = rsqrtf(block_sum(q) / K + eps);
-#pragma unroll
-    for (int j = 0; j < 2; j++) {
-        const int d = threadIdx.x + j * blockDim.x;
-        if (d < K) yr[d] = f2b((v[j] - mu) * r * b2f(w[d]) + b2f(b[d]));
-    }
-}
-
 // dst's row of position pos[i] (through row i's table, ml_row_tab; rows ds apart; a negative position: none) = src row i (K bf16 each, src rows ss apart): the rows of a call into a cache at their
 // positions; pos null: dst's row i (a 12-bit ring's staging rows). A block a row.
 extern "C" __global__ void scatter_rows(const bf16* src, int ss, bf16* dst, int ds, const int* pos, const int* tab, long long ts, int K) {
@@ -762,18 +676,9 @@ extern "C" __global__ void __launch_bounds__(256) small_linear_w32(const bf16* x
     }
 }
 
-// o [n, W] = o times sigmoid(g) (g [n, gs] row stride gs), the sigmoid rounded to bf16, the product once: the output gate (Kimi-K3's). A thread a value.
-extern "C" __global__ void mla_gate(bf16* o, const bf16* g, int gs, int W, int n) {
-    const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= (size_t)n * W) return;
-    const size_t r = e / W, c = e % W;
-    const float s = b2f(f2b(1.f / (1.f + expf(-b2f(g[r * gs + c])))));
-    o[e] = f2b(b2f(o[e]) * s);
-}
-
 // o [n, H V] = o times sigmoid(g) (g [n, H] fp32, small_linear_f32's product of the layer's input: one value a head, which every channel of that head's
 // output takes), the sigmoid in fp32 as the kind's reference holds it, the product rounded once: the output gate of one value a head (Ling's "head_wise"
-// g_proj). A thread a value, as mla_gate.
+// g_proj). A thread a value.
 extern "C" __global__ void mla_gate_head(bf16* o, const float* g, int H, int V, int n) {
     const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t W = (size_t)H * V;
@@ -786,7 +691,7 @@ extern "C" __global__ void mla_gate_head(bf16* o, const float* g, int H, int V, 
 // o [n, H V] = o times sigmoid(g), g bf16 rows gs apart in which head h's V values start at h ghs + goff: the sigmoid in fp32 (of the bf16 value as it
 // is), the product rounded once (the reference's `x * sigmoid(g.float())` cast back). The output gate whose values are a head's rows of the queries'
 // product, after the head's query channels (A.X-K2's fused q and gate: ghs the product's rows a head, goff the head's query width); and, H 1 with ghs and
-// goff 0, a gate of V contiguous values a row (a gated RMS norm's, `NormKind::GatedRms`). A thread a value, as mla_gate.
+// goff 0, a gate of V contiguous values a row (a gated RMS norm's, `NormKind::GatedRms`). A thread a value.
 extern "C" __global__ void mla_gate_in(bf16* o, const bf16* g, int gs, int ghs, int goff, int H, int V, int n) {
     const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t W = (size_t)H * V;
@@ -794,16 +699,6 @@ extern "C" __global__ void mla_gate_in(bf16* o, const bf16* g, int gs, int ghs, 
     const size_t r = e / W, h = (e % W) / V, c = (e % W) % V;
     const float s = 1.f / (1.f + expf(-b2f(g[r * gs + h * ghs + goff + c])));
     o[e] = f2b(b2f(o[e]) * s);
-}
-
-// x [n, W] (rows xs apart) = silu(x) in place, x sigmoid(x) in fp32, rounded once: the activation between a gated RMS norm's two low-rank products
-// (`NormKind::GatedRms`: SiLU of a bf16 tensor). A thread a value, as mla_gate.
-extern "C" __global__ void silu_rows(bf16* x, int xs, int W, int n) {
-    const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= (size_t)n * W) return;
-    bf16* p = x + (e / W) * xs + e % W;
-    const float v = b2f(p[0]);
-    p[0] = f2b(v * (1.f / (1.f + expf(-v))));
 }
 
 // Queries scaled by their position (Mistral Large's): for row i at position pos[i] and head h, the W channels of x's row from h hs on (rows xs apart, heads hs apart) times
@@ -815,24 +710,6 @@ extern "C" __global__ void mla_pos_scale(bf16* x, int xs, int hs, int W, const i
     bf16* p = x + (size_t)blockIdx.x * xs + (size_t)blockIdx.y * hs;
     const float f = __fadd_rn(__fmul_rn(b2f(s[blockIdx.y]), logf((float)(pos[blockIdx.x] + 1))), b2f(b[blockIdx.y]));
     for (int k = threadIdx.x; k < W; k += blockDim.x) p[k] = f2b(__fmul_rn(b2f(p[k]), f));
-}
-
-// nn.LayerNorm over K channels of any count (layernorm_rows takes two a thread): fp32, the mean and the biased variance of the row, (x - mean) * rsqrt(var + eps) * w + b, one
-// rounding; y's row i (rows ys apart; x rows xs apart). The norm of a layer's input that an indexer's queries read (Mistral Large's, as wide as the model). A block a row, 256
-// threads, a thread's channels t, t + 256, ... read again for each of the three passes.
-extern "C" __global__ void __launch_bounds__(256) layernorm_wide(const bf16* x, int xs, const bf16* w, const bf16* b, bf16* y, int ys, int K, float eps) {
-    const bf16* xr = x + (size_t)blockIdx.x * xs;
-    bf16* yr = y + (size_t)blockIdx.x * ys;
-    float s = 0.f;
-    for (int d = threadIdx.x; d < K; d += blockDim.x) s += b2f(xr[d]);
-    const float mu = block_sum(s) / K;
-    float q = 0.f;
-    for (int d = threadIdx.x; d < K; d += blockDim.x) {
-        const float c = b2f(xr[d]) - mu;
-        q += c * c;
-    }
-    const float r = rsqrtf(block_sum(q) / K + eps);
-    for (int d = threadIdx.x; d < K; d += blockDim.x) yr[d] = f2b((b2f(xr[d]) - mu) * r * b2f(w[d]) + b2f(b[d]));
 }
 
 // list [maxp] = the blocks of a sequence's first pos[0] / 16 + 1 pages through its table tab, -1 past them: the pages a 12-bit latent ring unpacks for rows whose last position is

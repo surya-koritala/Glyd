@@ -296,8 +296,17 @@ impl Default for Params {
 impl Params {
     /// Whether a step needs no more than the largest logit.
     pub fn greedy(&self) -> bool {
-        self.temperature <= 0.0
-            && self.repetition_penalty == 1.0
+        self.temperature <= 0.0 && self.plain()
+    }
+
+    /// Whether a draw is all its step needs beside the model's row: a temperature, and what a step makes of the row itself (`Draw`: top-k, min-p and top-p, in that order).
+    pub fn drawn_by_the_step(&self) -> bool {
+        self.temperature > 0.0 && self.plain() && self.host_reason().is_none()
+    }
+
+    /// Whether the token chosen turns on the model's row alone, not on the tokens before it, and stands as it was chosen.
+    fn plain(&self) -> bool {
+        self.repetition_penalty == 1.0
             && self.presence_penalty == 0.0
             && self.frequency_penalty == 0.0
             && self.logit_bias.is_empty()
@@ -546,20 +555,27 @@ pub fn weight(q: f32) -> u64 {
 /// The least whole number at or above p w, exactly (p a float, w a weight): the weight a cumulative sum must reach for a top-p of p over a list of weight w. 0 for p of 0 or below
 /// (or not a number); u64::MAX where it is past that.
 pub fn share(p: f32, w: u64) -> u64 {
-    if !(p > 0.0) || w == 0 {
+    let (m, s) = parts(p);
+    let x = m as u128 * w as u128;
+    if x == 0 {
         return 0;
     }
-    let b = p.to_bits();
-    let e = ((b >> 23) & 0xFF) as i32;
-    // (p = m 2^-s)
-    let (m, s) = if e == 0 { ((b & 0x7F_FFFF) as u128, 149) } else { (((b & 0x7F_FFFF) | 0x80_0000) as u128, 150 - e) };
-    let x = m * w as u128;
     let n = match s {
         ..=0 => x.checked_shl((-s) as u32).filter(|y| y >> (-s) as u32 == x).unwrap_or(u128::MAX),
         1..=127 => (x + (1u128 << s) - 1) >> s,
         _ => (x > 0) as u128,
     };
     n.min(u64::MAX as u128) as u64
+}
+
+/// A float as a whole number times 2^-s, exactly: (the number, s); 0 for one of 0 or below (or not a number).
+fn parts(p: f32) -> (u32, i32) {
+    let b = p.to_bits();
+    match ((b >> 23) & 0xFF) as i32 {
+        _ if !(p > 0.0) => (0, 149),
+        0 => (b & 0x7F_FFFF, 149),
+        e => ((b & 0x7F_FFFF) | 0x80_0000, 150 - e),
+    }
 }
 
 /// A min-p's floor on a token's quotient q = (logit - largest) / temperature: ln(min_p) as a float (exp(q) >= min_p, the largest's exp being 1). The quotient falls along the draw's
@@ -589,6 +605,30 @@ pub fn key32(x: f32) -> u32 {
 pub fn key(x: f32, token: u32) -> u64 {
     ((key32(x) as u64) << 32) | (u32::MAX - token) as u64
 }
+
+/// A draw a step makes itself, on the GPU, of the model's own row (`Params::drawn_by_the_step`; kernels/engine.cu `draw_rows_bf16`, whose `RowDraw` it is), so that the step after
+/// it can read the token there and be launched before this one lands. The token is `Sampler::sample`'s, seed for seed (`emu::draw_of` is the kernel's way in words):
+/// the row's bf16 values in the draw's order, equal ones by the smaller token, are the list; the top-k, the min-p's floor and the top-p's share each keep a first part of
+/// it, so what all three keep is the lightest of the three, and the token is where the draw's point falls in its weight.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Draw {
+    pub temperature: f32,
+    /// The min-p's floor on a token's quotient (`min_floor`; -inf: none).
+    pub floor: f32,
+    /// The top-k (0: none).
+    pub top_k: i32,
+    /// The top-p as `share` takes it: a whole number times 2^-shift (shift -1: none).
+    pub share: u32,
+    pub shift: i32,
+    /// The head row it draws from (the step's to set).
+    pub row: i32,
+    /// The generator's number for it: its top 53 bits (`pick`).
+    pub point: u64,
+}
+
+// SAFETY: numbers alone, 32 bytes of them with none between (the last is at 24, a multiple of its 8): any bits are a value.
+unsafe impl crate::dev::Plain for Draw {}
 
 /// Draws made from rows read on the host and from what a GPU made of them (src/sched.rs `draw_row`, `check_row`).
 pub static DRAWS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -889,6 +929,8 @@ pub struct Sampler {
     chain: bool,
     /// `Params::host_reason` has a reason: the draw reads the row on the host.
     host: bool,
+    /// `Params::drawn_by_the_step`.
+    step_draws: bool,
     /// XTC's own generator (its chance, each step it is on), so that the draw's takes one number a token as it always has.
     xtc: Rng,
     /// Mirostat's largest surprise kept (2 tau at the start), moved after each draw toward the target.
@@ -1018,7 +1060,7 @@ impl Sampler {
         let decay = (p.adaptive_decay as f64).clamp(0.0, 0.99);
         let ema = (p.adaptive_target as f64 / (1.0 - decay), 1.0 / (1.0 - decay));
         let (xtc, mu, host) = (Rng::new(p.seed ^ 0x5854_435F_5854_435F), 2.0 * p.mirostat_tau as f64, p.host_reason().is_some());
-        let rng = Rng::new(p.seed);
+        let (rng, step_draws) = (Rng::new(p.seed), p.drawn_by_the_step());
         // (a reply whose thinking is followed and begins inside it has its grammar wait for the thinking to close: `server::thinking_of` gives a grammar's reply the
         // thinking to follow only so)
         let gate = match (&p.constraint, &p.thinking) {
@@ -1059,6 +1101,7 @@ impl Sampler {
             history,
             chain,
             host,
+            step_draws,
             xtc,
             mu,
             ema,
@@ -1361,6 +1404,37 @@ impl Sampler {
             || self.gram.is_some()
             || !self.held().is_empty()
             || p.dry.is_some()
+    }
+
+    /// Whether a step can make this request's draws itself (`Draw`).
+    pub fn drawn_by_the_step(&self) -> bool {
+        self.step_draws
+    }
+
+    /// The draw for a step to make, `ahead` draws after the next one (a step in flight has those): the generator is left where it is, and goes on as each token is taken
+    /// (`took`), so that a draw whose token is not taken is made again as it was.
+    pub fn step_draw(&self, ahead: usize) -> Draw {
+        let mut rng = Rng(self.rng.0);
+        for _ in 0..ahead {
+            rng.u64();
+        }
+        let p = &self.p;
+        let (share, shift) = if p.top_p < 1.0 { parts(p.top_p) } else { (0, -1) };
+        Draw {
+            temperature: p.temperature,
+            floor: if p.min_p > 0.0 { min_floor(p.min_p) } else { f32::NEG_INFINITY },
+            top_k: p.top_k.min(i32::MAX as usize) as i32,
+            share,
+            shift,
+            row: 0,
+            point: rng.u64() >> 11,
+        }
+    }
+
+    /// The token a step drew for this request (`step_draw`), held by the answer as one drawn here is.
+    pub fn took(&mut self, tok: u32) {
+        self.rng.u64();
+        self.note(tok);
     }
 
     /// Whether the draw is made on the host from the row read (`Params::host_reason`): a GPU's view of the row does not serve it, and is not asked.
@@ -1917,6 +1991,75 @@ pub mod emu {
         w.iter().enumerate().filter(|(t, &x)| q.holds(x, *t as u32).is_some()).map(|(t, &x)| (t as u32, x)).collect()
     }
 
+    /// The samplings a draw meets: greedy; top-k within the candidates and past them (200, 5,000, more than the row); top-p and min-p alone and together, near 1 and far; temperatures.
+    pub fn samplings() -> Vec<Params> {
+        let d = Params::default();
+        let mut out = vec![Params { temperature: 0.0, ..d.clone() }];
+        for (temperature, top_k, top_p, min_p) in [
+            (1.0, 0, 1.0, 0.0),
+            (0.7, 0, 0.95, 0.0),
+            (1.0, 0, 0.999, 0.0),
+            (1.3, 0, 0.5, 0.0),
+            (1.0, 0, 1.0, 0.05),
+            (0.9, 0, 1.0, 0.5),
+            (1.1, 0, 0.8, 0.02),
+            (1.0, 20, 0.9, 0.0),
+            (1.0, 64, 1.0, 0.1),
+            (1.0, 65, 1.0, 0.0),
+            (0.8, 200, 0.95, 0.0),
+            (1.0, 200, 1.0, 0.01),
+            (1.0, 5000, 0.9, 0.05),
+            (2.0, 1 << 40, 0.99, 0.0),
+            (0.3, 0, 0.9, 0.0),
+            (1.0, 1, 1.0, 0.0),
+            (1.0, 0, 1.0, 1.5),
+            (1.0, 0, 0.0, 0.0),
+        ] {
+            out.push(Params { temperature, top_k, top_p, min_p, ..d.clone() });
+        }
+        out
+    }
+
+    /// The token the step's kernel draws from a row of bf16 values (`draw_rows_bf16`): its way, in words. The row's values are counted by their 16 bits in the draw's order
+    /// (`places`), a value's tokens weighing the same; a place in the list is then a value and how many of its tokens come before.
+    pub fn draw_of(row: &[f32], d: &Draw) -> u32 {
+        let first = top(row)[0];
+        let q = |x: f32| (x - first.1) / d.temperature;
+        // (each value the row has, not -inf, in the draw's order: the value and its tokens, ascending)
+        let mut values: std::collections::BTreeMap<std::cmp::Reverse<u32>, (f32, Vec<u32>)> = Default::default();
+        for (t, &x) in row.iter().enumerate().filter(|(_, x)| **x > f32::NEG_INFINITY) {
+            values.entry(std::cmp::Reverse(key32(x))).or_insert((x, Vec::new())).1.push(t as u32);
+        }
+        // the first token at which the list holds `want` of the count or of the weight: the weight up to and with it, and the token
+        let find = |by_count: bool, want: u64| -> Option<(u64, u32)> {
+            let (mut n, mut w) = (0u64, 0u64);
+            for (x, toks) in values.values() {
+                let (c, each) = (toks.len() as u64, weight(q(*x)));
+                if (if by_count { n + c } else { w + c * each }) >= want {
+                    let j = if by_count { want - n } else { (want - w).div_ceil(each) };
+                    return Some((w + j * each, toks[j as usize - 1]));
+                }
+                (n, w) = (n + c, w + c * each);
+            }
+            None
+        };
+        let sum = |keep: &dyn Fn(f32) -> bool| values.values().filter(|v| keep(v.0)).map(|v| v.1.len() as u64 * weight(q(v.0))).sum::<u64>();
+        let mut list = sum(&|_| true);
+        if d.top_k > 0 {
+            list = find(true, d.top_k as u64).map_or(list, |x| x.0);
+        }
+        let mut kept = list.min(sum(&|x| q(x) >= d.floor));
+        if d.shift >= 0 && list > 0 {
+            let x = d.share as u128 * list as u128;
+            let cut = if d.shift < 128 { (x + (1u128 << d.shift) - 1) >> d.shift } else { (x > 0) as u128 };
+            kept = kept.min(find(false, (cut as u64).max(1)).map_or(list, |x| x.0));
+        }
+        if kept == 0 {
+            return first.0;
+        }
+        find(false, ((d.point as u128 * kept as u128) >> 53) as u64 + 1).map_or(first.0, |x| x.1)
+    }
+
     /// A row on the host as a GPU's view of it, counting the queries past the candidates it answers (its total is made with the step's candidates, as a GPU's is: not counted).
     pub struct Row<'a> {
         pub row: &'a [f32],
@@ -2053,35 +2196,6 @@ mod tests {
         rows
     }
 
-    /// The samplings a draw meets: greedy; top-k within the candidates and past them (200, 5,000, more than the row); top-p and min-p alone and together, near 1 and far; temperatures.
-    fn samplings() -> Vec<Params> {
-        let d = Params::default();
-        let mut out = vec![Params { temperature: 0.0, ..d.clone() }];
-        for (temperature, top_k, top_p, min_p) in [
-            (1.0, 0, 1.0, 0.0),
-            (0.7, 0, 0.95, 0.0),
-            (1.0, 0, 0.999, 0.0),
-            (1.3, 0, 0.5, 0.0),
-            (1.0, 0, 1.0, 0.05),
-            (0.9, 0, 1.0, 0.5),
-            (1.1, 0, 0.8, 0.02),
-            (1.0, 20, 0.9, 0.0),
-            (1.0, 64, 1.0, 0.1),
-            (1.0, 65, 1.0, 0.0),
-            (0.8, 200, 0.95, 0.0),
-            (1.0, 200, 1.0, 0.01),
-            (1.0, 5000, 0.9, 0.05),
-            (2.0, 1 << 40, 0.99, 0.0),
-            (0.3, 0, 0.9, 0.0),
-            (1.0, 1, 1.0, 0.0),
-            (1.0, 0, 1.0, 1.5),
-            (1.0, 0, 0.0, 0.0),
-        ] {
-            out.push(Params { temperature, top_k, top_p, min_p, ..d.clone() });
-        }
-        out
-    }
-
     /// A draw from a GPU's view of the row (its candidates, and past them the weights and tokens of ranges: `View`, `select`) is the draw from the row, seed for seed, for every kind
     /// of row and every sampling, and never reads the row: a flat row's 95% nucleus of thousands of tokens, a top-k of 200 or 5,000, a min-p past the candidates. The queries past
     /// the candidates are asked where the cut or the point lies past them, and none where it does not.
@@ -2090,7 +2204,7 @@ mod tests {
         let (mut draws, mut past) = (0usize, 0usize);
         for v in [3000usize, 30_000] {
             for (name, row) in kinds_of_rows(v, 0x9E37_79B9_7F4A_7C15 ^ v as u64) {
-                for (i, base) in samplings().into_iter().enumerate() {
+                for (i, base) in emu::samplings().into_iter().enumerate() {
                     let p = Params { seed: (i * 7 + v) as u64, ..base };
                     let (mut whole, mut gpu) = (Sampler::new(p.clone(), &[]), Sampler::new(p.clone(), &[]));
                     let mut asks = 0;
@@ -2111,6 +2225,51 @@ mod tests {
             }
         }
         assert!(past > 100, "{past} samplings of {draws} draws asked past the candidates");
+    }
+
+    /// The draw a step makes itself (`Draw`, the kernel's way: `emu::draw_of`) is the draw from the row, seed for seed, for every kind of row of bf16 values and every sampling;
+    /// drawn one ahead of a token not taken yet it is the same, and the generator goes on only as tokens are taken.
+    #[test]
+    fn a_draw_the_step_makes_is_the_draw_from_the_row() {
+        let mut draws = 0usize;
+        for v in [3000usize, 30_000] {
+            for (name, row) in kinds_of_rows(v, 0x2545_F491_4F6C_DD1D ^ v as u64) {
+                if row.iter().any(|x| x.to_bits() & 0xFFFF != 0) {
+                    continue;
+                }
+                for (i, base) in emu::samplings().into_iter().enumerate().filter(|(_, p)| p.temperature > 0.0) {
+                    let p = Params { seed: (i * 13 + v) as u64, ..base };
+                    let (mut whole, mut step) = (Sampler::new(p.clone(), &[]), Sampler::new(p.clone(), &[]));
+                    assert!(step.drawn_by_the_step());
+                    for k in 0..6 {
+                        let (now, next) = (step.step_draw(0), step.step_draw(1));
+                        let want = whole.sample(&row);
+                        assert_eq!(emu::draw_of(&row, &now), want, "{name}, {v} tokens, {p:?}, draw {k}");
+                        assert_eq!(step.step_draw(0), now);
+                        step.took(want);
+                        assert_eq!(step.step_draw(0), next);
+                        draws += 1;
+                    }
+                }
+            }
+        }
+        assert!(draws > 1000, "{draws} draws");
+        // (what turns on the tokens before, or on more than the row's largest and its weights, is not the step's to draw)
+        let not = [
+            Params { repetition_penalty: 1.1, ..Params::default() },
+            Params { frequency_penalty: 0.5, ..Params::default() },
+            Params { logit_bias: vec![(3, 1.0)], ..Params::default() },
+            Params { min_tokens: 2, ..Params::default() },
+            Params { bad_words: vec![vec![3, 4]], ..Params::default() },
+            Params { typical_p: 0.9, ..Params::default() },
+            Params { mirostat: 2, ..Params::default() },
+            Params { temperature: 0.0, ..Params::default() },
+        ];
+        assert!(Params { temperature: 1.0, ..Params::default() }.drawn_by_the_step());
+        for p in not {
+            let p = Params { temperature: if p.temperature == 0.0 { 0.0 } else { 1.0 }, ..p };
+            assert!(!p.drawn_by_the_step(), "{p:?}");
+        }
     }
 
     /// A flat row's nucleus: thousands of tokens hold 95% of its weight, and the draw lands among them as the row's does, from what a GPU gives of a few ranges, not the row.
@@ -2221,7 +2380,7 @@ mod tests {
         let mut next = xorshift(0xD1B5_4A32_D192_ED03);
         let mut past = 0;
         for (name, row) in kinds_of_rows(v, 77) {
-            for (i, base) in samplings().into_iter().enumerate() {
+            for (i, base) in emu::samplings().into_iter().enumerate() {
                 for change in [Params::default(), Params { repetition_penalty: 1.2, logit_bias: vec![(3, 2.0)], ..Params::default() }] {
                     let p = Params { temperature: base.temperature, top_k: base.top_k, top_p: base.top_p, min_p: base.min_p, seed: i as u64, ..change };
                     let (mut whole, mut gpu) = (Sampler::new(p.clone(), &[3, 9]), Sampler::new(p.clone(), &[3, 9]));
@@ -2585,7 +2744,7 @@ mod tests {
     fn the_chain_in_the_default_order_draws_as_before() {
         let v = 3000;
         for (name, row) in kinds_of_rows(v, 0x2545_F491_4F6C_DD1D) {
-            for (i, base) in samplings().into_iter().enumerate() {
+            for (i, base) in emu::samplings().into_iter().enumerate() {
                 let p = Params { seed: i as u64 * 13 + 1, ..base };
                 let (mut fixed, mut chain) = (Sampler::new(p.clone(), &[]), Sampler::new(p.clone(), &[]));
                 assert!(!fixed.chain && !fixed.host_only() && p.host_reason().is_none(), "{p:?}");

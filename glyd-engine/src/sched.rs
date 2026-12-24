@@ -584,6 +584,14 @@ pub trait ModelStep {
     /// row's sum of exponentials, `mass`). A step that makes them on the GPU queues them with its work and copies them with its samples, so `top`, `total` and `mass` wait
     /// for nothing.
     fn draws(&mut self, _asks: &[Option<Sum>]) {}
+    /// Whether a step it launches can draw its rows' tokens itself (`draw_rows`): the next step then reads them where it reads a largest logit's, and is launched before
+    /// this one lands.
+    fn draws_rows(&self) -> bool {
+        false
+    }
+    /// The draws the next step `launch` queues makes itself, one for each of its sampled rows in the order of their samples (None: the largest logit): the token of the
+    /// row's sample is then the draw's, its logit still the row's largest.
+    fn draw_rows(&mut self, _draws: Vec<Option<crate::sampler::Draw>>) {}
     /// The samples of a step `launch` queued, once its work has run (the wait is for that step, not for the GPU's whole queue).
     fn finish(&mut self, l: Launched) -> Result<Samples> {
         l.done.ok_or_else(|| crate::ffi::Error("a step launched to run at once has no samples".into()))
@@ -1141,6 +1149,12 @@ impl ModelStep for &mut dyn ModelStep {
     fn launch(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<Launched> {
         (**self).launch(rows, jobs)
     }
+    fn draws_rows(&self) -> bool {
+        (**self).draws_rows()
+    }
+    fn draw_rows(&mut self, draws: Vec<Option<crate::sampler::Draw>>) {
+        (**self).draw_rows(draws)
+    }
     fn finish(&mut self, l: Launched) -> Result<Samples> {
         (**self).finish(l)
     }
@@ -1646,9 +1660,11 @@ struct Flight {
     kv: u64,
     t: std::time::Instant,
     t0: f64,
-    /// Whether every sequence that samples in it takes the step's own largest logit (greedy, no log-probabilities): the next step can then read the tokens on the GPU
-    /// and be launched before this one lands.
+    /// Whether every sequence that samples in it takes the token the step chose (its largest logit, or a draw the step made itself: `ModelStep::draw_rows`; no
+    /// log-probabilities): the next step can then read the tokens on the GPU and be launched before this one lands.
     on_device: bool,
+    /// Whether the step made its rows' draws: the samples of the rows that draw are their tokens.
+    drawn: bool,
 }
 
 impl Flight {
@@ -4874,6 +4890,19 @@ impl<B: ModelStep> Sched<B> {
         Ok(())
     }
 
+    /// `pick` of a launched step's sample: the token the step drew where it made the draws itself (`Flight::drawn`), which the sequence's generator then goes on past.
+    fn pick_landed(&mut self, i: usize, sample: Sample, row: usize, drawn: bool) -> Result<(u32, Option<Lp>)> {
+        if !drawn || self.active[i].greedy {
+            return self.pick(i, sample, row);
+        }
+        if let Some(c) = self.chosen.as_mut() {
+            c.push((self.active[i].id, sample.token, sample.logit));
+        }
+        self.active[i].sampler.took(sample.token);
+        crate::sampler::DRAWS[1].fetch_add(1, Relaxed);
+        Ok((sample.token, None))
+    }
+
     /// The token the sample after row `row` of the step stands for: the largest logit, or a draw from the logits as the request's sampling says; with it, its log-probabilities where the request asks for them.
     /// Both from what the step makes on the GPU: the draw from the row's candidates and, where its cut or its point lies past them, the weights and tokens of ranges of the row
     /// (`draw_row`; of the row the draw sees where the request changes it: its penalties, bias, allowed tokens, grammar's mask and tokens held back put on the row there first,
@@ -5184,7 +5213,8 @@ impl<B: ModelStep> Sched<B> {
     /// Where the step `overlaps` (docs/design/runtime.md section 5, "Launch and finish"), the round's step is launched before the step before it lands: the rows whose token that step chose
     /// read it on the GPU (`Row::after`), and the host takes that step's samples, sends its tokens and ends its sequences while the GPU runs this one. That is so only where every sequence that
     /// samples in the step before takes its largest logit (greedy, no log-probabilities): otherwise that step lands first, its tokens drawn on the host, and this one is launched after. A
-    /// sequence that ends in a step has had its row in the next one run too (the end is seen only when it lands); that row's output is not taken.
+    /// sequence that ends in a step has had its row in the next one run too (the end is seen only when it lands); that row's output is not taken. A reply that draws from its own
+    /// row alone is as a greedy one where the step makes the draw (`ModelStep::draws_rows`).
     fn round_one_step(&mut self) -> Result<()> {
         let from = std::time::Instant::now();
         if self.flight.as_ref().is_some_and(|f| !(self.ahead_pays() && f.on_device) || self.be.quiet()) || (self.flight.is_some() && self.guessable()) {
@@ -5471,14 +5501,27 @@ impl<B: ModelStep> Sched<B> {
             .chain(picks.iter().filter(|p| p.2).map(|p| p.0))
             .filter_map(|id| at(&self.active, id))
             .collect();
-        let on_device = sampled.iter().all(|&i| self.active[i].greedy && !reads_lp(&self.active[i]));
+        // (a row that draws has its token from the step too where the draw turns on that row alone, which the step then makes: `Sampler::step_draw`, one ahead where the
+        // step in flight has the sequence's draw before it. Rows with drafts are chosen as they land, one after another)
+        let own = self.overlap && self.forced.is_none() && self.rows.is_none() && self.be.draws_rows() && plan.rows.iter().all(|r| r.run == 0);
+        let on_device = sampled.iter().all(|&i| {
+            let s = &self.active[i];
+            (s.greedy || (own && s.sampler.drawn_by_the_step() && s.replay.is_empty())) && !reads_lp(s)
+        });
+        let drawn = on_device && sampled.iter().any(|&i| !self.active[i].greedy);
+        if drawn {
+            let draw = |s: &Seq| (!s.greedy).then(|| s.sampler.step_draw(self.flight.as_ref().is_some_and(|f| f.of(s.id).1.is_some()) as usize));
+            let draws = sampled.iter().map(|&i| draw(&self.active[i])).collect();
+            self.be.draw_rows(draws);
+        }
         // (what each sampled row asks of the step beside its token: its candidates (of the row its draw sees where the request changes it: what is put on it, `procs`), and the total
         // of that row's weights a draw with no top-k takes, or the model's row's sum of exponentials for log-probabilities)
         let (mut procs, mut asks) = (Vec::with_capacity(sampled.len()), Vec::with_capacity(sampled.len()));
         for &i in &sampled {
             let s = &mut self.active[i];
-            let (total, proc) = if s.greedy { (None, None) } else { s.sampler.gpu_ask() };
-            asks.push((!(s.greedy && !reads_lp(s))).then(|| match total {
+            let chosen = s.greedy || drawn;
+            let (total, proc) = if chosen { (None, None) } else { s.sampler.gpu_ask() };
+            asks.push((!(chosen && !reads_lp(s))).then(|| match total {
                 Some(t) => Sum::Total(t),
                 None if reads_lp(s) => Sum::Lse,
                 None => Sum::None,
@@ -5508,7 +5551,7 @@ impl<B: ModelStep> Sched<B> {
         let kv = rows.iter().map(|r| r.pos as u64 + 1).sum();
         let l = self.be.launch(&rows, &jobs)?;
         drop((rows, jobs));
-        Ok(Flight { l, rows: plan.rows, picks, used: plan.used, kv, t, t0, on_device })
+        Ok(Flight { l, rows: plan.rows, picks, used: plan.used, kv, t, t0, on_device, drawn })
     }
 
     /// A launched step's samples (`ModelStep::finish`) taken: each decode row's token chosen and sent, each prompt chunk's tokens counted (a prompt's first token at its last), and the sequences
@@ -5577,7 +5620,7 @@ impl<B: ModelStep> Sched<B> {
             for (j, &sample) in decoded[first..row].iter().enumerate() {
                 self.active[i].done = base + j + 1;
                 self.publish(i)?;
-                let (tok, lp) = self.pick(i, sample, first + j)?;
+                let (tok, lp) = self.pick_landed(i, sample, first + j, f.drawn)?;
                 let fin = self.accept(i, tok, lp);
                 // (every token the lookup had a guess at says what its guesses are worth, the first one it did not run too)
                 let guessed = r.guess.toks.get(j).map(|&g| g == tok);
@@ -5618,7 +5661,7 @@ impl<B: ModelStep> Sched<B> {
             if let Some(sample) = sample {
                 self.active[i].prefilling = false;
                 self.mark_prompt(i)?;
-                let (tok, lp) = self.pick(i, sample, my_row)?;
+                let (tok, lp) = self.pick_landed(i, sample, my_row, f.drawn)?;
                 if let Some(fin) = self.accept(i, tok, lp) {
                     ended.push((id, fin));
                 }
@@ -6837,6 +6880,57 @@ pub(crate) mod tests {
         };
         let (on, ahead) = drawn(true);
         assert_eq!((on, ahead), (drawn(false).0, 0));
+    }
+
+    /// A step that draws its rows' tokens itself (`ModelStep::draws_rows`) is launched ahead with replies that draw in it, beside greedy ones: every reply is the one it is with
+    /// each step landed first and drawn on the host, seed for seed, through stops, prompts that come in between and sequences sent back for room. A reply whose draw is not
+    /// the step's to make (a penalty, log-probabilities) has the steps it is in land first, and its neighbours' draws are the same then too.
+    #[test]
+    fn steps_that_draw_are_launched_ahead() {
+        let ps: Vec<Vec<u32>> = (0..7).map(|k| prompt(k + 3, 9 + 5 * k as usize)).collect();
+        let with = |k: usize, other: Option<usize>| {
+            let base = Params { seed: 40 + k as u64, ..Params::default() };
+            let mut r = reply(24 + k);
+            r.params = match k {
+                0 => base,
+                1 => Params { temperature: 1.0, ..base },
+                2 => Params { temperature: 6.0, top_p: 0.95, ..base },
+                3 => Params { temperature: 8.0, top_k: 200, ..base },
+                4 => Params { temperature: 9.0, min_p: 0.05, ..base },
+                _ => Params { temperature: 7.0, ..base },
+            };
+            match other {
+                Some(0) if k == 6 => r.params.repetition_penalty = 1.2,
+                Some(1) if k == 6 => r.logprobs = Some(2),
+                _ => {}
+            }
+            r
+        };
+        let served = |own: bool, other: Option<usize>, tight: bool| {
+            let mut f = launching(4, 32, Some(5));
+            f.own_draws = own;
+            if tight {
+                f.budget = Some(130);
+            }
+            let mut s = Sched::new(f, 4).overlapping(own);
+            let mut rx = Vec::new();
+            for (k, p) in ps.iter().enumerate() {
+                rx.push(add_reply(&mut s, p.clone(), with(k, other)));
+                s.tick().unwrap();
+            }
+            run(&mut s);
+            assert!(s.be.rooms.iter().all(Vec::is_empty) && s.idle());
+            (rx.iter().map(collect).collect::<Vec<_>>(), s.be.ahead, s.be.made_draws, s.stats.preempted)
+        };
+        for tight in [false, true] {
+            for other in [None, Some(0), Some(1)] {
+                let (host, step) = (served(false, other, tight), served(true, other, tight));
+                assert_eq!(host.0, step.0, "{other:?}, tight {tight}");
+                assert_eq!((host.1, host.2), (0, 0));
+                assert!(!tight || (host.3 > 0 && step.3 > 0), "the rooms were enough");
+                assert!(step.1 > 20 && step.2 > 50, "{other:?}, tight {tight}: {} launched ahead, {} drawn by the step", step.1, step.2);
+            }
+        }
     }
 
     /// A recording scheduler keeps every token chosen with its sample's logit, by sequence (`chosen`, a check's comparison of two runs), launched ahead or not; `cold` lands the
@@ -9614,6 +9708,11 @@ pub(crate) mod tests {
         pub carried: Vec<usize>,
         /// Its launched steps are still running when asked (`ModelStep::landed`).
         pub busy: bool,
+        /// Its launched steps draw their rows' tokens themselves (`ModelStep::draws_rows`), as the executor's kernel does (`sampler::emu::draw_of`): the next step's draws,
+        /// and how many were made so.
+        pub own_draws: bool,
+        pub to_draw: Vec<Option<crate::sampler::Draw>>,
+        pub made_draws: usize,
     }
 
     impl SlotFake {
@@ -9721,6 +9820,9 @@ pub(crate) mod tests {
                 rides: 0,
                 carried: Vec::new(),
                 busy: false,
+                own_draws: false,
+                to_draw: Vec::new(),
+                made_draws: 0,
                 says: None,
             }
         }
@@ -10069,7 +10171,13 @@ pub(crate) mod tests {
             }
             let toks: Vec<u32> = rows.iter().map(|r| r.after.map_or(r.token, |h| self.heads[h])).collect();
             let rows: Vec<Row> = rows.iter().zip(&toks).map(|(r, &t)| Row::new(t, r.pos, r.pages)).collect();
-            let out = self.round(&rows, jobs)?;
+            let mut out = self.round(&rows, jobs)?;
+            for (r, d) in std::mem::take(&mut self.to_draw).into_iter().enumerate() {
+                let Some(d) = d else { continue };
+                let x = out.0.iter_mut().chain(out.1.iter_mut().flatten()).nth(r).expect("a draw of a row the step samples");
+                x.token = crate::sampler::emu::draw_of(&self.rows[r], &d);
+                self.made_draws += 1;
+            }
             self.heads = out.0.iter().map(|x| x.token).chain(out.1.iter().flatten().map(|x| x.token)).collect();
             self.launches += 1;
             self.ahead += !self.out.is_empty() as usize;
@@ -10086,6 +10194,12 @@ pub(crate) mod tests {
             let (tag, out) = self.out.pop_front().expect("a step launched");
             assert_eq!(tag, l.tag, "steps finished out of their order");
             Ok(out)
+        }
+        fn draws_rows(&self) -> bool {
+            self.own_draws
+        }
+        fn draw_rows(&mut self, draws: Vec<Option<crate::sampler::Draw>>) {
+            self.to_draw = draws;
         }
         fn abandon(&mut self) {
             self.abandoned += self.out.len();

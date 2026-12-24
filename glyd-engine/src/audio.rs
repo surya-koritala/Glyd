@@ -1,6 +1,6 @@
 //! An audio tower of causal convolutions (`runtime::kinds::AudioDesc`, Muse Spark's) on the GPU: the waveform's samples through the steps of the CPU
 //! reference (src/runtime/reference/audio.rs `Step`), each a product of the engine's dense kernels (its f32 sums and its bias rounded once,
-//! kernels/tower.cu `tw_bias32`) or a kernel of kernels/tower.cu (`au_rms`, an RMS norm with a weight rounded once; `au_conv`, the depthwise causal
+//! kernels/tower.cu `tw_bias32`) or a list of row steps (src/kern/steps.rs: an RMS norm with a weight rounded once) or a kernel of kernels/tower.cu (`au_conv`, the depthwise causal
 //! convolution). The tower's weights are put on the GPU when it is opened, each matrix's columns padded with zeros to the products' step (a stage's
 //! input of a few samples a row is a row of 16 values). `towercheck` holds each step to the reference on the engine's own input
 //! (src/tower_check.rs). Also here: a clip as the tower reads it, for `towercheck` and for a request (`Hearing::clip`): the WAV reader (`wav`), the
@@ -8,7 +8,7 @@
 
 use crate::dev::{copy_h2d_async, Buf, Dev};
 use crate::ffi::{err, Error, Result};
-use crate::kern::Kern;
+use crate::kern::{lists, Kern, RowKern, Rows};
 use crate::launch;
 use crate::runtime::describe::VisionRoles;
 use crate::runtime::kinds::{Act, AudioDesc};
@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 const STEP: usize = 128;
 
 struct Kerns {
-    rms: crate::kt::au_rms,
+    rows: RowKern,
     conv: crate::kt::au_conv,
     bias32: crate::kt::tw_bias32,
     pad: crate::kt::vis_pad,
@@ -129,7 +129,7 @@ impl AudioTower {
         for (role, rows, cols) in [("norm", before, 1), ("proj", a.out, before), ("proj_bias", a.out, 1), ("post_norm", a.out, 1)] {
             put(role.to_string(), None, role, rows, cols, cols)?;
         }
-        let k = Kerns { rms: dev.typed()?, conv: dev.typed()?, bias32: dev.typed()?, pad: dev.typed()? };
+        let k = Kerns { rows: RowKern::load(dev)?, conv: dev.typed()?, bias32: dev.typed()?, pad: dev.typed()? };
         let mut steps = Vec::new();
         for (s, st) in a.stages.iter().enumerate() {
             steps.push(Step::Patch(s));
@@ -189,7 +189,19 @@ impl AudioTower {
                     lin(big.ptr, w(&format!("s{si}.patch"))?, w(&format!("s{si}.patch_bias"))?, h.ptr, stage_rows, st.width, pad, 0, 0)?;
                     // SAFETY: H [stage_rows, width] normed into X, each row by the norm's weight.
                     unsafe {
-                        launch!(self.k.rms, [stage_rows as u32, 1, 1], [256, 1, 1], s; h.ptr, w(&format!("s{si}.patch_norm"))?, x.ptr, st.width as i32, a.eps)?
+                        self.k.rows.run(
+                            s,
+                            &Rows::norm(
+                                lists::NORM,
+                                (h.ptr, st.width as i32),
+                                w(&format!("s{si}.patch_norm"))?,
+                                (x.ptr, st.width as i32),
+                                stage_rows as u32,
+                                st.width as i32,
+                                a.eps,
+                            )
+                            .threads(256),
+                        )?
                     };
                     width = st.width;
                     in_h = false;
@@ -201,7 +213,11 @@ impl AudioTower {
                     // SAFETY: X [rows, width] convolved into H, H normed into BIG, each within its room.
                     unsafe {
                         launch!(self.k.conv, [stage_rows as u32, 1, 1], [256, 1, 1], s; x.ptr, key("conv")?, key("conv_bias")?, h.ptr, width as i32, st.kernel as i32)?;
-                        launch!(self.k.rms, [stage_rows as u32, 1, 1], [256, 1, 1], s; h.ptr, key("norm")?, big.ptr, width as i32, a.eps)?;
+                        self.k.rows.run(
+                            s,
+                            &Rows::norm(lists::NORM, (h.ptr, width as i32), key("norm")?, (big.ptr, width as i32), stage_rows as u32, width as i32, a.eps)
+                                .threads(256),
+                        )?;
                     }
                     lin(big.ptr, key("up")?, key("up_bias")?, h.ptr, stage_rows, st.inter, width, code(a.act), 0)?;
                     lin(h.ptr, key("down")?, key("down_bias")?, 0, stage_rows, width, st.inter, 0, x.ptr)?;
@@ -209,10 +225,22 @@ impl AudioTower {
                 }
                 Step::Out => {
                     // SAFETY: X normed into H, the projection into BIG, its norm into X: [rows, width] then [rows, out], each within its room.
-                    unsafe { launch!(self.k.rms, [stage_rows as u32, 1, 1], [256, 1, 1], s; x.ptr, w("norm")?, h.ptr, width as i32, a.eps)? };
+                    unsafe {
+                        self.k.rows.run(
+                            s,
+                            &Rows::norm(lists::NORM, (x.ptr, width as i32), w("norm")?, (h.ptr, width as i32), stage_rows as u32, width as i32, a.eps)
+                                .threads(256),
+                        )?
+                    };
                     lin(h.ptr, w("proj")?, w("proj_bias")?, big.ptr, stage_rows, a.out, width, 0, 0)?;
                     // SAFETY: as above.
-                    unsafe { launch!(self.k.rms, [stage_rows as u32, 1, 1], [256, 1, 1], s; big.ptr, w("post_norm")?, x.ptr, a.out as i32, a.eps)? };
+                    unsafe {
+                        self.k.rows.run(
+                            s,
+                            &Rows::norm(lists::NORM, (big.ptr, a.out as i32), w("post_norm")?, (x.ptr, a.out as i32), stage_rows as u32, a.out as i32, a.eps)
+                                .threads(256),
+                        )?
+                    };
                     cur = (stage_rows, a.out);
                 }
             }

@@ -1,49 +1,11 @@
 // A vision tower of described stages (src/runtime/kinds.rs `TowerDesc`, LFM3-VL's the first, Granite Vision's of tiles the second; src/tower.rs): its kernels beside the engine's dense products and the Qwen-VL
-// tower's (vision.cu: the LayerNorm, the bias and the attention over an image's patches, which this tower runs too). The definition is the CPU reference's
+// tower's (vision.cu: the bias and the attention over an image's patches, which this tower runs too) and the row kernels (row_steps.cu: its norms, its sums, its gates). The definition is the CPU reference's
 // (src/runtime/reference/tower.rs); the rounding where a bf16 reader rounds, the rest in fp32. Included from engine.cu after vision.cu.
-
-// y [n, C] = bf16(w * bf16(x * rsqrt(mean(x^2) + eps))): an RMS norm with a weight, the normed row rounded before the weight's product. Block a row.
-extern "C" __global__ void tw_rms(const bf16* x, const bf16* w, bf16* y, int C, float eps) {
-    const bf16* r = x + (size_t)blockIdx.x * C;
-    float q = 0.f;
-    for (int i = threadIdx.x; i < C; i += blockDim.x) {
-        const float v = b2f(r[i]);
-        q += v * v;
-    }
-    const float rs = rsqrtf(block_sum(q) / C + eps);
-    for (int i = threadIdx.x; i < C; i += blockDim.x) y[(size_t)blockIdx.x * C + i] = f2b(b2f(w[i]) * b2f(f2b(b2f(r[i]) * rs)));
-}
-
-// x = bf16(x + y), `total` values: a residual sum.
-extern "C" __global__ void tw_add(bf16* x, const bf16* y, long long total) {
-    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) x[i] = f2b(b2f(x[i]) + b2f(y[i]));
-}
-
-// The gated MLP's middle: gu [rows, 2 I] (a row's gate product in its first I columns, its up product in the last I) to m [rows, I] = bf16(bf16(silu(gate)) * up). total = rows I.
-extern "C" __global__ void tw_gate(const bf16* gu, bf16* m, int I, long long total) {
-    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
-        const long long r = i / I;
-        const int c = (int)(i % I);
-        const float g = b2f(gu[r * 2 * I + c]);
-        m[i] = f2b(b2f(f2b(g / (1.f + expf(-g)))) * b2f(gu[r * 2 * I + I + c]));
-    }
-}
-
-// tw_gate with GLM-5.3's limit (kinds::TowerMixer::Clamped, kinds::Downsample): the gate clamped above at L and the up to within +-L before m = bf16(bf16(silu(gate)) * up).
-extern "C" __global__ void tw_gate_clamp(const bf16* gu, bf16* m, int I, float L, long long total) {
-    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
-        const long long r = i / I;
-        const int c = (int)(i % I);
-        const float g = fminf(b2f(gu[r * 2 * I + c]), L);
-        const float u = fmaxf(fminf(b2f(gu[r * 2 * I + I + c]), L), -L);
-        m[i] = f2b(b2f(f2b(g / (1.f + expf(-g)))) * u);
-    }
-}
 
 #define TWD 128  // the widest head; a head's values padded with zeros to the attention kernel's width W (vision.cu: 80, or 128)
 
 // The heads of a patch's q, k and v products (qkv [n, (H + 2 KV) D]: H query heads, then KV key heads, then KV value heads) into q, k, v [H, n, W] (zeros past D), a key or
-// value head given to each of the H / KV query heads it serves: each query and key head through an RMS norm of its own weight (qn, kn [D]; rounded as tw_rms; none where qn
+// value head given to each of the H / KV query heads it serves: each query and key head through an RMS norm of its own weight (qn, kn [D]; the normed value rounded before the weight's product; none where qn
 // is null), then turned by the 2D rotary of the patch's (row, column) (pos [n, 2]), the row on the first D / 4 angles of each half and the column on the last D / 4 (rot
 // [positions, D / 2, 2]: the cos and sin of a position on each of a half's angles, its first D / 4 the row's frequencies and its last the column's, fp32), q cos +
 // rotate_half(q) sin in fp32, rounded once (pairs 1: each head's channels in interleaved pairs, 2j and 2j + 1 turned by angle j; 2: such pairs, the even j by
@@ -323,19 +285,6 @@ extern "C" __global__ void tw_deep(bf16* x, const bf16* d, int* flags, int C, in
 extern "C" __global__ void tw_shuffle(const bf16* x, bf16* y, int C, int m) {
     const size_t b = blockIdx.x;
     for (int j = threadIdx.x; j < C * m; j += blockDim.x) y[b * C * m + j] = x[(b * m + j % m) * C + j / m];
-}
-
-// y [n, C] = bf16(x * rsqrt(mean(x^2) + eps) * w): an RMS norm with a weight, rounded once (an audio tower's, kinds::AudioDesc: its row times the root in
-// fp32, then its weight). Block a row.
-extern "C" __global__ void au_rms(const bf16* x, const bf16* w, bf16* y, int C, float eps) {
-    const bf16* r = x + (size_t)blockIdx.x * C;
-    float q = 0.f;
-    for (int i = threadIdx.x; i < C; i += blockDim.x) {
-        const float v = b2f(r[i]);
-        q += v * v;
-    }
-    const float rs = rsqrtf(block_sum(q) / C + eps);
-    for (int i = threadIdx.x; i < C; i += blockDim.x) y[(size_t)blockIdx.x * C + i] = f2b(b2f(r[i]) * rs * b2f(w[i]));
 }
 
 // An audio tower's depthwise causal convolution (kinds::AudioDesc): x [T, C], w [C, K] each channel's taps, b [C]; y [T, C] = bf16(b + the sum over the taps of
