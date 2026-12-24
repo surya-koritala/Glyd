@@ -373,7 +373,7 @@ pub trait ModelStep {
         false
     }
     /// The host tier let the blocks named `keys` go for room: a block of one of those names that the step holds, and held as on the host already (copied
-    /// back from it, or copied ahead), is copied again when it is let go.
+    /// back from it, or copied ahead), is copied again once a request has asked for it since.
     fn host_dropped(&mut self, _keys: &[u128]) {}
     /// The sequences that give their blocks up next, the first first (the scheduler's kept ones, the oldest first, then those writing their replies): a step
     /// that copies blocks to the host ahead of their going copies the ends of the first of these beside its steps, so that the prompt that takes their
@@ -4412,6 +4412,10 @@ impl<B: ModelStep> Sched<B> {
         }
         let held_by = if self.waiting[k].scored.is_some() { Vec::new() } else { self.waiting[k].tokens.clone() };
         let Some((slot, held)) = self.take_slot(&held_by, self.waiting[k].salt, &keys)? else { return Ok(false) };
+        if self.host.is_some() {
+            // (what the prompt goes on from is in use, the host tier's copy of it too)
+            self.store.found_on_gpu(&keys[..keys.len().min(held / PAGE)]);
+        }
         let lost = self.be.window_lost(slot, &keys, held);
         // (room for the whole prompt and a token after it now: an admitted prompt runs; where there is none the kept sequences give theirs up, the oldest first, then it waits for
         // the running ones, and with nothing running it never fits)
