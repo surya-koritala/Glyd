@@ -108,26 +108,26 @@
     "qwen35-wide i6": {
       "files": {
         "config.json": "164952cbd37b190250fafcdfd05c26a51aa95e7e8aafd0fe61bba086c409ed6e",
-        "glyd.json": "7046a3150197cccdbb48fbad583844eb40fdb1e0b0a5f78b06c44002102dd430",
-        "model.safetensors": "7cf05c00ed3cc9d16b147dedee8b720e799c4d2df058991d9fd177bd1a880f1e"
+        "glyd.json": "526b665c41d677866ff6e68e92283336df2784e268c323d9900d215ac213b89b",
+        "model.safetensors": "b16c8c777d3a6ac5a92c80d392c3d45158a1b913d9ea22bfc29e6ed711cd45eb"
       },
-      "plan": "d0bb46efcff430d096cc4c315213c7142c20064c9b30574295739b332c588fb4"
+      "plan": "2e9a5387ca37d5d483afd17cac4cd4db4af7b8f6b51dd92fb39f9b7517c709e8"
     },
     "qwen35-wide i5": {
       "files": {
         "config.json": "164952cbd37b190250fafcdfd05c26a51aa95e7e8aafd0fe61bba086c409ed6e",
-        "glyd.json": "164b311f6085dc235e5f6d2d416ff870e2e01ac3ff282179ec2db5d29a5f8cc7",
-        "model.safetensors": "8415c43c1021fb41b468b94bc3448f0a08f6b56af3ff045cf029f24da3d90b80"
+        "glyd.json": "81a8c69b7484806c12ee84e6f816d0f9556f4aa3d7d4691ae2d751fcb14c9643",
+        "model.safetensors": "7c2e3ebcd6de77e4643248875b52792d73ac302aad5f4818bc22ec0a3b1437c1"
       },
-      "plan": "d0bb46efcff430d096cc4c315213c7142c20064c9b30574295739b332c588fb4"
+      "plan": "2e9a5387ca37d5d483afd17cac4cd4db4af7b8f6b51dd92fb39f9b7517c709e8"
     },
     "qwen35-wide i4": {
       "files": {
         "config.json": "164952cbd37b190250fafcdfd05c26a51aa95e7e8aafd0fe61bba086c409ed6e",
-        "glyd.json": "793b024e38a53a93c34fe386dca39665640494d5b69543d6b378d9574ee58c95",
-        "model.safetensors": "910cd953e19f021c8bd8bf419878085769652e68fff636bf54a08fa00ee78de6"
+        "glyd.json": "ebbccea0457b214d728d105044530ad66efa7af9eb9e6767719856d8e3447b66",
+        "model.safetensors": "72d02660ebaf11e45c8d42116de94cbed90341d0030c82211813486dea78601c"
       },
-      "plan": "d0bb46efcff430d096cc4c315213c7142c20064c9b30574295739b332c588fb4"
+      "plan": "2e9a5387ca37d5d483afd17cac4cd4db4af7b8f6b51dd92fb39f9b7517c709e8"
     },
     "qwen35-wide i4x": {
       "refused": "model.language_model.layers.0.linear_attn.in_proj_qkv + model.language_model.layers.0.linear_attn.in_proj_z: not a checkpoint trained to four bits (no codes times a scale give its weights bit for bit)"
@@ -135,10 +135,10 @@
     "qwen35-wide i3": {
       "files": {
         "config.json": "164952cbd37b190250fafcdfd05c26a51aa95e7e8aafd0fe61bba086c409ed6e",
-        "glyd.json": "3ba543fffb9610b7f15c37e6dec4a632feb844a5835b84ee3fb4241447f23156",
-        "model.safetensors": "ab5936e641caeb41aafd6fe52ca33b5f05dd3136a1aa9c4795770a8c43e6d615"
+        "glyd.json": "a59ea67c56ded737e96dd46b742fdecea6ab81edb55c39da2e382991a15d1920",
+        "model.safetensors": "237eb2ef705900bc0e68798a318e7ca03da732105a245b3cf3b396213b61d916"
       },
-      "plan": "d0bb46efcff430d096cc4c315213c7142c20064c9b30574295739b332c588fb4"
+      "plan": "2e9a5387ca37d5d483afd17cac4cd4db4af7b8f6b51dd92fb39f9b7517c709e8"
     },
     "qwen35moe mma": {
       "refused": "MODEL/config.json: the packer saves Qwen3.5 in the mma layout at no level (its penguin is the release's own files, read as stored)"
@@ -588,19 +588,19 @@
     }
   },
   "plans": {
-    "Qwen/Qwen3.5-0.8B": "ee1dc49861e49a84c7971bba2127a17e634903631ee8799ec985a1c125679be4",
-    "Qwen/Qwen3.5-2B": "ce93aa10876c9e43fd69eaed0767b38ce7e096c75b070ff297e9581476e30498",
-    "Qwen/Qwen3.5-4B": "52eddd6d004227c0c8a9a044d0e60765f92e03b753a128a1828f1fb39c9d7973",
-    "Qwen/Qwen3.5-9B": "a5e95f9b8c60b4ac8b08be344632ee688f96295883a95bc87db99736cbb88455",
-    "Qwen/Qwen3.5-27B": "7ba18f2e0673f8177ce80513e8d824928e481d3c5cbfd82b442a172b14c94c8a",
-    "Qwen/Qwen3.6-27B": "7ba18f2e0673f8177ce80513e8d824928e481d3c5cbfd82b442a172b14c94c8a",
-    "Qwen/Qwen3.5-35B-A3B": "84f4f2acd595b5139ce119c12a7a4705215043295ade7e8c4f3c1a0844ab7b0d",
-    "Qwen/Qwen3.8-27B": "7ba18f2e0673f8177ce80513e8d824928e481d3c5cbfd82b442a172b14c94c8a",
-    "Qwen/Qwen3.8-2.4T-A95B": "003ef22d416a21aab5b1c3d94c38c552426839abd1c681fe258353f9a9564646",
-    "nemotron_h_config.json i6": "1a5c6a07b3e6ac53a709157f4251a5d92908ef42b69765c99b6397efb0e03128",
-    "nemotron_h_config.json i5": "eb455821ed8e9d8862ddaa68297a103dca181c91485494882ebb297fae90ec43",
-    "nemotron_h_config.json i4": "fb0def8bfb1971e8296e48bd1507c8994fb913f38be77f886e194cfe689984b2",
-    "nemotron_h_config.json i3": "2b32bfac2941279569084eeffdf2354c0205c59acae39ebdf4ab9c23bf74a218",
+    "Qwen/Qwen3.5-0.8B": "4e5ee91a3b79d6d82c10d6c8fcd8d1d27a4f1f92577440c87966dfa52fc0fd6d",
+    "Qwen/Qwen3.5-2B": "42ae8dd509f169fca1dfc8747c4027ddffd6ae0df61c62bc0a5b15d2b76e8d1d",
+    "Qwen/Qwen3.5-4B": "2c02dbd1db9cbecbde7a7994b7459758c9bf460eb610569ad737ac574692b374",
+    "Qwen/Qwen3.5-9B": "f66f9377a57fa672c60ae341a00611277b70a133f16a1913e9fb7ccf4a50e642",
+    "Qwen/Qwen3.5-27B": "9b9acb76923ef4c11997b7200316bfb69ff8b29526ea958a879087ce44eb49e6",
+    "Qwen/Qwen3.6-27B": "9b9acb76923ef4c11997b7200316bfb69ff8b29526ea958a879087ce44eb49e6",
+    "Qwen/Qwen3.5-35B-A3B": "3b2f52ff44edcfd00fd17e8f59b7f88bf840f0552f2aadeb8a4db087ba605306",
+    "Qwen/Qwen3.8-27B": "9b9acb76923ef4c11997b7200316bfb69ff8b29526ea958a879087ce44eb49e6",
+    "Qwen/Qwen3.8-2.4T-A95B": "4f6588d24f5064acac92faf11d5e9f944b665f394a01542883c56f80eabd6050",
+    "nemotron_h_config.json i6": "60ea66b502b5af055f7a2f23c83f2e5857b7aa5e2687896a36dff492c1ad0df1",
+    "nemotron_h_config.json i5": "375e44012cb7f2cb01ffa1747bf865f636a2192b1b4fc86ca37ae050cc6ad5f7",
+    "nemotron_h_config.json i4": "9a992a894d415b2fa784df1a8e5395a9f2d822524b4d3afaaf5ea7a39a5682ad",
+    "nemotron_h_config.json i3": "bd25352b48f5ce0dc068c9c0e95969f371e52d7178fed6e9e1d9ee1bd63bbe0d",
     "glm5_next_config.json": "69c48ecb082be5f74f60aa28ff1dd2d70890300f644a6ba4a987cea6725692fa",
     "gemma4_12b_config.json": "6ee8943aa04d68451a9b2395e0ee2348fd205c1a337e6902591ce99484239f04"
   }

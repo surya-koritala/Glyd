@@ -492,7 +492,7 @@
     "active": 121164152,
     "kv_per_token": 4096,
     "state": 4810752,
-    "figures": "5d9be92fc40718add9de7543"
+    "figures": "09374765cac58175227f4f5d"
   },
   "random qwen35-wide saved i4": {
     "family": "Qwen3.5",
@@ -501,7 +501,7 @@
     "active": 84201592,
     "kv_per_token": 4096,
     "state": 4810752,
-    "figures": "1af7a539df690531ca748019"
+    "figures": "52acd1d7be53cf76508fb2b4"
   },
   "random nemotron": {
     "family": "Nemotron-H",

@@ -47,7 +47,7 @@ pub struct Config35 {
     pub lin_k_dim: usize,
     pub lin_v_dim: usize,
     pub conv_kernel: usize,
-    /// The layers of the MTP head (`mtp.*`), which this engine does not load yet.
+    /// The layers of the draft head (`mtp.*`), which the engine loads where a run drafts with it (`dynamic::qwen35::load_drafting`), by its description.
     pub mtp_layers: usize,
     /// What the text model's tensor names begin with: `model.language_model.` (the model with a vision tower) or `model.`.
     pub prefix: &'static str,
@@ -310,7 +310,7 @@ pub fn saved_causal(dir: &Path) -> bool {
     matches!(m.as_ref().and_then(|m| m.get("format")).and_then(Value::as_str), Some("glyd-v7" | "glyd-v4")) && (causal("packs") || causal("tensors"))
 }
 
-/// The tensors of a checkpoint this engine does not load yet: the vision tower's (MiniCPM-V's and its merger's too) and the MTP head's.
+/// The tensors of a checkpoint the text model does not read: the vision tower's (MiniCPM-V's and its merger's too) and the draft head's.
 pub fn skipped(name: &str) -> bool {
     ["model.visual.", "model.vision_tower.", "model.merger.", "mtp."].iter().any(|p| name.starts_with(p))
 }
