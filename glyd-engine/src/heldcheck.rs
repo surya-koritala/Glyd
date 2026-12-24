@@ -10,7 +10,7 @@
 //!   - replies whose tokens are guessed ahead in their steps, one guess in five another token, so that a step's guesses are kept, refused and refused in part, and a sequence goes from steps with
 //!     guesses to steps without and back while it holds rows: against an engine that has a place for the states after each guess, by the same steps; with the sequences sent back in the middle too,
 //!     run again and swapped to the host; and, where a row's bits do not turn on the rows beside it, against the replies without guesses, launched ahead between the steps with some. An engine that
-//!     guesses for a reply alone, or whose replies are exact, runs no guess in its steps and holds rows.
+//!     guesses for a reply alone runs no guess in its steps and holds rows, and one of exact replies takes no guesses at all.
 //!
 //! The first two are run once more on an engine that leaves out the oldest held row (GLYD_ENGINE_HELD=drop), and those with guesses on one that leaves the row of a refused guess among the held ones
 //! (GLYD_ENGINE_HELD=refused): planted mistakes, which have to differ. Every line says what it tried (rows run again, states written, sequences swapped, prompt tokens found, guesses refused), and
@@ -615,15 +615,22 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
             ),
         );
     }
-    // (exact replies are not guessed ahead, whatever is asked, and a description of which an operation takes no guessed row is guessed ahead for a reply alone)
-    let (rides, alone) = {
-        let e = engine("1", false, true)?;
-        (e.drafts_several(), e.drafts_alone())
+    // (exact replies are not guessed ahead: an engine asked for both says so and does not start. A description of which an operation takes no guessed row is guessed ahead for a reply alone)
+    let rides = match engine("1", false, true).map(|e| (e.drafts_several(), e.drafts_alone())) {
+        Err(why) if exact => {
+            let why = why.to_string();
+            say(why.contains("not drafted"), format!("exact replies asked for guesses too: no engine: {why}"));
+            false
+        }
+        got => {
+            let (rides, alone) = got?;
+            if exact || !rides {
+                let how = if exact { "exact replies asked for guesses too" } else { "a model that is guessed ahead for a reply alone" };
+                say(!exact && alone, format!("{how}: a guess rides in their steps: {rides}, and their sequences hold rows"));
+            }
+            rides && !exact
+        }
     };
-    if exact || !rides {
-        let how = if exact { "exact replies asked for guesses" } else { "a model that is guessed ahead for a reply alone" };
-        say(!rides && (exact || alone), format!("{how}: a guess rides in their steps: {rides}, and their sequences hold rows"));
-    }
     // (guessed tokens beside each reply's own: where one is not kept, its sequence's length is set back and that is all. Each step to its end: launched ahead, which steps have guesses turns on how
     // long they take, and with other rows beside it a row may have other bits)
     let now = if plant.is_empty() || plant == "wide" { "1" } else { plant };
