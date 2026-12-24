@@ -70,6 +70,8 @@ struct Got {
     astray: bool,
     /// The most rows of a step that had one of its own: past `EXACT_ROWS` a row has not the bits of its own pass, and by hand is no answer.
     widest: usize,
+    /// How many of its tokens came of guessing rounds of its own, as the last sequence that runs has them where a row alone carries no guess: those have no logits to compare.
+    apart: usize,
 }
 
 impl Got {
@@ -125,6 +127,7 @@ fn submit(s: &mut Step, a: &Ask) -> Live {
 fn serve(s: &mut Step, asks: &[Ask]) -> Result<Vec<Got>> {
     if let Some(c) = s.chosen.as_mut() {
         c.clear();
+        s.chosen_apart.clear();
     }
     let from = s.steps.get_or_insert_with(Vec::new).len();
     let mut live: Vec<Live> = Vec::new();
@@ -180,6 +183,7 @@ fn serve(s: &mut Step, asks: &[Ask]) -> Result<Vec<Got>> {
         l.got.chose = chose;
         l.got.logits = bits;
         l.got.logits.truncate(l.got.tokens.len());
+        l.got.apart = s.chosen_apart.get(&id).copied().unwrap_or(0);
         l.got.cuts = steps.iter().flat_map(|m| &m.jobs).filter(|j| j.0 == id).map(|j| j.2).collect();
         let has = |m: &&StepMade| m.rows.iter().any(|r| r.0 == id) || m.jobs.iter().any(|j| j.0 == id);
         l.got.widest = steps.iter().filter(has).map(|m| m.rows.len() + m.jobs.iter().map(|j| j.2).sum::<usize>()).max().unwrap_or(0);
@@ -226,12 +230,12 @@ enum Guessed<'a> {
 
 /// Replies of mixed lengths at `users` users; with the sequences swapped to the host.
 fn replies(e: &mut Dyn, users: usize, ahead: bool, back: Back) -> Result<(Vec<Got>, u64)> {
-    replies_of(e, users, false, ahead, back, Guessed::No).map(|(got, n, _)| (got, n))
+    replies_of(e, users, false, ahead, back, Guessed::No).map(|(got, n, ..)| (got, n))
 }
 
-/// `replies`, their tokens guessed ahead; and the rows that carried guesses, the tokens guessed and those kept. `once`: no more requests than users and all of them at the start, their prompts together
+/// `replies`, their tokens guessed ahead; the rows that carried guesses, the tokens guessed and those kept; and the steps they took. `once`: no more requests than users and all of them at the start, their prompts together
 /// no more than a pass reads, so that every prompt is read in the first step, before a token is guessed.
-fn replies_of(e: &mut Dyn, users: usize, once: bool, ahead: bool, back: Back, from: Guessed) -> Result<(Vec<Got>, u64, [u64; 3])> {
+fn replies_of(e: &mut Dyn, users: usize, once: bool, ahead: bool, back: Back, from: Guessed) -> Result<(Vec<Got>, u64, [u64; 3], Vec<StepMade>)> {
     let vocab = e.desc().vocab as u32;
     let lens = [9usize, 70, 23, 130, 41, 17, 33, 64, 65, 12, 100];
     let pass = step(e)?.chunk();
@@ -258,12 +262,13 @@ fn replies_of(e: &mut Dyn, users: usize, once: bool, ahead: bool, back: Back, fr
     }
     let got = serve(&mut s, &asks)?;
     let n = if matches!(back, Back::Swapped(_)) { s.stats.swapped } else { s.stats.preempted };
-    Ok((got, n, s.stats.drafts))
+    Ok((got, n, s.stats.drafts, s.steps.take().unwrap_or_default()))
 }
 
+/// How many replies are not the same, token for token and logit for logit; one without tokens, or with a token that has no logit and did not come of a round of its own (`Got::apart`), is none.
 fn differ(a: &[Got], b: &[Got]) -> usize {
-    a.len().abs_diff(b.len())
-        + a.iter().zip(b).filter(|(x, y)| (&x.tokens, &x.logits) != (&y.tokens, &y.logits) || x.tokens.is_empty() || x.logits.len() != x.tokens.len()).count()
+    let whole = |g: &Got| !g.tokens.is_empty() && g.logits.len() + g.apart == g.tokens.len();
+    a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(x, y)| (&x.tokens, &x.logits) != (&y.tokens, &y.logits) || !whole(x) || !whole(y)).count()
 }
 
 /// `two`'s reply by hand, in a slot of its own with no other row beside it: `prompt`'s start as `one` ran it (its prompt in the scheduler's pieces, its reply a token a step) up to what

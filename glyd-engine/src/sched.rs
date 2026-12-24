@@ -957,11 +957,12 @@ enum Sent {
 }
 
 /// A step as it was launched (`Sched::steps`), in the order of its rows: each row that decodes, its sequence and position; each prompt's piece, its sequence, its first position, its
-/// tokens and whether it ends the prompt.
+/// tokens and whether it ends the prompt. `guesses`: the tokens guessed to follow each row's, run beside it.
 #[cfg(feature = "dev")]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StepMade {
     pub rows: Vec<(u64, usize)>,
+    pub guesses: Vec<usize>,
     pub jobs: Vec<(u64, usize, usize, bool)>,
 }
 
@@ -2083,6 +2084,8 @@ pub struct Sched<B: ModelStep> {
     pub(crate) steps: Option<Vec<StepMade>>,
     /// A check's record of every token chosen, with its sample's logit, by sequence (`recording`): two runs compared logit for logit.
     pub chosen: Option<Vec<(u64, u32, f32)>>,
+    /// Beside `chosen`, the tokens it has not: by sequence, how many came of guessing rounds of a sequence's own (`draft_step`), which give tokens and no logits.
+    pub chosen_apart: std::collections::BTreeMap<u64, usize>,
     /// A check's record of what the draft head guessed and the tokens it followed (`recording`).
     pub guessed: Option<Vec<(Vec<u32>, Vec<u32>)>>,
     /// A check's record of the whole row of logits each token was chosen from, by sequence, with the routers' choices of that row where the step keeps them
@@ -2329,6 +2332,7 @@ impl<B: ModelStep> Sched<B> {
             #[cfg(feature = "dev")]
             steps: None,
             chosen: None,
+            chosen_apart: Default::default(),
             guessed: None,
             known: Vec::new(),
             rows: None,
@@ -5476,7 +5480,11 @@ impl<B: ModelStep> Sched<B> {
         self.be.procs(procs);
         #[cfg(feature = "dev")]
         if let Some(steps) = self.steps.as_mut() {
-            steps.push(StepMade { rows: Vec::new(), jobs: picks.iter().zip(&jobs).map(|(p, j)| (p.0, j.start, j.tokens.len(), j.last)).collect() });
+            steps.push(StepMade {
+                rows: Vec::new(),
+                guesses: Vec::new(),
+                jobs: picks.iter().zip(&jobs).map(|(p, j)| (p.0, j.start, j.tokens.len(), j.last)).collect(),
+            });
         }
         let samples = self.be.launch(&[], &jobs).and_then(|l| self.be.finish(l))?.1;
         if self.trace {
@@ -6041,6 +6049,7 @@ impl<B: ModelStep> Sched<B> {
         if let Some(steps) = self.steps.as_mut() {
             steps.push(StepMade {
                 rows: plan.rows.iter().zip(&rows).map(|(r, row)| (r.id, row.pos)).collect(),
+                guesses: rows.iter().map(|row| row.drafts.len()).collect(),
                 jobs: picks.iter().zip(&jobs).map(|(p, j)| (p.0, j.start, j.tokens.len(), j.last)).collect(),
             });
         }
@@ -6379,7 +6388,11 @@ impl<B: ModelStep> Sched<B> {
         self.be.procs(procs);
         #[cfg(feature = "dev")]
         if let Some(steps) = self.steps.as_mut() {
-            steps.push(StepMade { rows: idx.iter().zip(&rows).map(|(&i, r)| (self.active[i].id, r.pos)).collect(), jobs: Vec::new() });
+            steps.push(StepMade {
+                rows: idx.iter().zip(&rows).map(|(&i, r)| (self.active[i].id, r.pos)).collect(),
+                guesses: rows.iter().map(|r| r.drafts.len()).collect(),
+                jobs: Vec::new(),
+            });
         }
         let samples = self.be.launch(&rows, &[]).and_then(|l| self.be.finish(l))?.0;
         self.stepped(t.elapsed().as_nanos() as u64, 0, rows.len(), rows.iter().map(|r| r.pos as u64 + 1).sum());
@@ -6433,6 +6446,9 @@ impl<B: ModelStep> Sched<B> {
         for (j, tok) in toks.into_iter().enumerate() {
             self.active[i].done = base + j + 1;
             self.publish(i)?;
+            if self.chosen.is_some() {
+                *self.chosen_apart.entry(self.active[i].id).or_default() += 1;
+            }
             if let Some(f) = self.accept(i, tok, None) {
                 return self.finish(i, f).map(|_| true);
             }
