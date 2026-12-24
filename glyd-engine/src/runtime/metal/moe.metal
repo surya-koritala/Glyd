@@ -14,10 +14,10 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device uint* ids
     device const float* z = logits + (ulong)g.x * E;
     // the softmax's largest and its sum over every expert (score 0), across the lanes
     float m = -INFINITY;
-    for (uint e = l; e < E; e += 32) m = max(m, z[e]);
+    for (uint e = l; e < E; e += 32) m = fast::max(m, z[e]);
     m = simd_max(m);
     float s = 0.0f;
-    for (uint e = l; e < E; e += 32) s += exp(z[e] - m);
+    for (uint e = l; e < E; e += 32) s += fast::exp(z[e] - m);
     s = simd_sum(s);
     if (l != 0) return;
     device uint* id = ids + (ulong)g.x * topk;
@@ -29,7 +29,7 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device uint* ids
         for (uint e = 0; e < E; e++) {
             bool taken = false;
             for (uint j = 0; j < k; j++) taken = taken || id[j] == e;
-            float v = score == 1 ? 1.0f / (1.0f + exp(-z[e])) : (score == 0 ? exp(z[e] - m) / s : z[e]);
+            float v = score == 1 ? 1.0f / (1.0f + fast::exp(-z[e])) : (score == 0 ? fast::exp(z[e] - m) / s : z[e]);
             if (!taken && (best == E || v > bv)) {
                 best = e;
                 bv = v;
@@ -40,7 +40,7 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device uint* ids
     }
     if (score == 2) {
         float top = wt[0];
-        for (uint k = 0; k < topk; k++) wt[k] = exp(wt[k] - top);
+        for (uint k = 0; k < topk; k++) wt[k] = fast::exp(wt[k] - top);
     }
     for (uint k = 0; k < topk; k++) sum += wt[k];
     bool div = renorm != 0 || score == 2;
@@ -54,7 +54,7 @@ kernel void silu_halves(device const float* x [[buffer(0)]], device float* out [
     if (i >= (ulong)R * I) return;
     ulong r = i / I, c = i % I;
     float a = x[r * 2 * I + c];
-    out[i] = a / (1.0f + exp(-a)) * x[r * 2 * I + I + c];
+    out[i] = a / (1.0f + fast::exp(-a)) * x[r * 2 * I + I + c];
 }
 
 // o[t, d] = sum_j w[t topk + j] y[t topk + j, d] (+ s[t, d] where `shared`), the experts' outputs weighed and summed in the order chosen, the shared
