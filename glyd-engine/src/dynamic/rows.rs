@@ -3002,7 +3002,7 @@ impl Dyn {
 
     /// Where the states after the first `n` tokens of the sequence in `slot` are: now, where those are all it has, or after a row of the step that landed last (a guessed
     /// one kept is not its last). None: held nowhere.
-    fn states_after(&self, slot: usize, n: usize) -> Option<super::places::Place> {
+    pub(super) fn states_after(&self, slot: usize, n: usize) -> Option<super::places::Place> {
         if n == self.seq_n(slot) {
             return Some(self.places.at(slot));
         }
@@ -4844,8 +4844,25 @@ impl ModelStep for Dyn {
     fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
         self.host_reach_of(keys, host)
     }
-    fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, std::sync::Arc<crate::kv_host::HostBlock>)]) -> Result<Option<usize>> {
-        self.adopt_host_of(slot as usize, keys, blocks)
+    fn host_end(&mut self, slot: i32, key: u128, n: usize) -> Result<bool> {
+        self.host_end_of(slot as usize, key, n)
+    }
+    fn host_end_reach<'a>(
+        &self,
+        keys: &[u128],
+        end: crate::kv_host::ends::Held,
+        host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>,
+    ) -> Option<Vec<usize>> {
+        self.host_end_reach_of(keys, end, host)
+    }
+    fn adopt_host(
+        &mut self,
+        slot: i32,
+        keys: &[u128],
+        blocks: &[(u128, std::sync::Arc<crate::kv_host::HostBlock>)],
+        end: Option<crate::kv_host::ends::Held>,
+    ) -> Result<Option<usize>> {
+        self.adopt_host_of(slot as usize, keys, blocks, end)
     }
 }
 

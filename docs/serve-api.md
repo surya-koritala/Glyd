@@ -2264,12 +2264,22 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   a chain goes from its end back (the tails of old answers first); the least recently used goes first, and of blocks of the same age a reply's before a prompt's.
   A server whose conversations take turns and hold more than the tier in all finds little of them there, and runs their tokens again: give it more.
 - A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
+- A model with recurrent states (Qwen 3.8 and Qwen 4, Nemotron, LFM and others) goes on only from a place whose states were kept, and by a block's name those are a prompt pass apart, 2,048 tokens
+  where the plan gives the whole pass: a shorter conversation has none. So as a finished conversation of such a model gives its slot up, its end goes to the tier too: the states after its last token,
+  with its last block where that is not full. Its next turn goes on from there where its prompt begins with every token of the conversation, and runs only what is new. An end is
+  found by all of those tokens and in its scope, never by a part of them; a conversation has one, the newest in the place of the one before; it counts to the tier's bytes, and goes before
+  the conversation's blocks. A copy each time a conversation leaves its slot, none for one that goes on in it.
+  Which turns that is, is the chat template's to say, for the prompt must have the last reply as the model wrote it. A reply without thinking, and each step of a tool loop, begin with all of it
+  as a rule. A reply with thinking does where the client sends the thinking back (`reasoning_content`, or the thinking blocks of `/v1/messages`) and the template keeps it, as those of
+  Qwen 3.8 and Qwen 4 do; Nemotron 3.5's leaves out the thinking of earlier turns unless it is asked to keep it. Where the thinking is gone the next prompt parts from the conversation as the
+  reply begins, and it goes on from the last place a prompt pass left its states, as before.
 - `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...,
-  "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their
+  "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"images":...,"image_bytes":...,"ends":...,"ends_stored":...,"ends_returned":...}` (`declined`: copies back not made for their
   price; `stored_bytes`: the bytes copied to the host; `unread`: blocks let go for room that no prompt had back, the copies made for nothing; `owed`: blocks
   whose copy to the host is still to be made or on its way; `waited`: blocks a step waited for the copy of before it wrote them; `uncopied`: blocks that left
   without a copy; the rates the copies have gone at, 0 before any; `images`: sequences sent back for room whose keys, values and states the same store holds now, and `image_bytes` the memory
-  it holds for them, which counts against the same limit: the tier's blocks give theirs up for them),
+  it holds for them, which counts against the same limit: the tier's blocks give theirs up for them; `ends`: the ends of conversations held now, with those
+  put in and copied back since the start),
   or `{"state":"off","why":"..."}`; `/metrics` has `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` (gauges),
   `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_stored_bytes_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` and
   `glyd_kv_host_blocks_unread_total` (counters) where it is on.

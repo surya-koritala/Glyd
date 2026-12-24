@@ -12,6 +12,8 @@
 //! with --cpu-backend, the CPU backend of src/runtime/cpu.rs through its scheduler's step, to the bit of the layer kinds' reference's fixtures), `logitsrecord CASE --from cpu|engine`
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
+mod ended;
+mod ends;
 mod exact;
 mod guess_room;
 mod judge;
@@ -11410,6 +11412,8 @@ const USERCHECK_FLAGS: &[&str] = &[
     "dir",
     "draft",
     "draft-model",
+    "ended",
+    "ends",
     "exact",
     "floor",
     "kv-host-memory",
@@ -11623,6 +11627,8 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
         let mut sched = Sched::new(&mut *s, k)
             .in_context(crate::runtime::context::Context::new())
             .host_tier(if tier { limit } else { 0 })
+            // (what comes back by name alone, which is what a serving with the tier off finds too: the ends have a check of their own, `ends::users_come_back`)
+            .keeping_ends(false)
             .recording(true)
             .overlapping(true);
         sched.knowing(known.to_vec());
@@ -14165,7 +14171,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
                 before += 16;
                 room(s, 2, before)?;
             }
-            let got = s.adopt_host(0, &names, &blocks);
+            let got = s.adopt_host(0, &names, &blocks, None);
             s.release(&[2])?;
             let same = left && was.is_some() && got? == Some(q.len()) && s.block_named(names[end]) == was;
             Ok((same, go(s)?))
@@ -14214,7 +14220,8 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
     }
     let (r1, r2, p2, found, stored, returned) = {
         let lent: &mut dyn ModelStep = &mut *s;
-        let mut sched = Sched::new(lent, 2).host_tier(1 << 30);
+        // (what comes back by name alone: the ends of conversations have a check of their own, `ends::users_come_back`)
+        let mut sched = Sched::new(lent, 2).host_tier(1 << 30).keeping_ends(false);
         if let (false, why) = sched.host_tier_state() {
             return err(format!("keepcheck {case} --kv-host: the host tier is off: {}", why.unwrap_or("not asked for")));
         }
@@ -14854,6 +14861,12 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     if a.has("cut-back") {
         return written::users_cut_back(case, level, users);
+    }
+    if a.has("ended") {
+        return ended::users_ended(case, level, users, a.num("tokens", 12usize)?);
+    }
+    if a.has("ends") {
+        return ends::users_come_back(case, level, users, a.num("tokens", 10usize)?);
     }
     if a.has("lookup") || a.has("draft-model") {
         return users_looked_up(case, level, users, a.num("tokens", 48usize)?, a.has("draft-model"), a.flag("dir").map(Path::new));

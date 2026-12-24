@@ -21,6 +21,8 @@
 //! A block is found only by its name, which hashes its scope's root (a request's `cache_salt`: `kv::block_root`) with every token before it: a request of another
 //! scope never finds it. Where a recurrent model needs its states at the place it goes on from, only a block stored with them is a place to go on from (`resume`).
 
+pub mod ends;
+
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -72,6 +74,8 @@ struct Entry {
     pinned: bool,
     /// Whether a prompt had it back (`take`).
     read: bool,
+    /// The end of a conversation (`ends::End`) and no block: its tokens past the last full block before it.
+    past: Option<Vec<u32>>,
 }
 
 /// A block's place in the order eviction takes them: the least recently used first, then a reply's before a prompt's, then the deepest.
@@ -96,6 +100,9 @@ pub struct HostStats {
     /// The bytes put in, and the blocks evicted that no prompt had back: what the copies out cost, and how much of it was for nothing.
     pub stored_bytes: u64,
     pub unread: u64,
+    /// The ends of conversations put in and copied back (`ends::End`): none of them among the blocks above, their bytes among those put in.
+    pub ends_stored: u64,
+    pub ends_returned: u64,
 }
 
 /// The bytes a segment of the store's memory for images is made in (more where one image is larger: it has a segment of its own), and the alignment of an image
@@ -203,6 +210,8 @@ pub struct HostPages {
     /// The blocks eviction may take (no block after them held, not pinned), in its order: a full store lets one go for each it takes in, and a look through
     /// all of them each time was a millisecond of the step's thread at 18,000 blocks.
     leaves: BTreeSet<Order>,
+    /// The ends of conversations held, by the name of the last full block before each (`ends`).
+    ends: HashMap<u128, Vec<u128>>,
     clock: u64,
     removed: Vec<u128>,
     images: Images,
@@ -219,6 +228,7 @@ impl HostPages {
             map: HashMap::new(),
             kids: HashMap::new(),
             leaves: BTreeSet::new(),
+            ends: HashMap::new(),
             clock: 0,
             removed: Vec::new(),
             images: Images::default(),
@@ -246,13 +256,13 @@ impl HostPages {
 
     /// The names of the blocks held.
     pub fn names(&self) -> Vec<u128> {
-        self.map.keys().copied().collect()
+        self.map.iter().filter(|(_, e)| e.past.is_none()).map(|(&k, _)| k).collect()
     }
 
     /// The blocks by name of a store before this one (`named_only`), in place of what this one holds: within this one's limit, the least recently used
     /// evicted past it. A block is found by its name whichever step copied it out, where the steps are of one model at one level (`ModelStep::host_form`).
     pub fn take_in(&mut self, from: HostPages) {
-        (self.held, self.map, self.kids, self.leaves, self.clock) = (from.held, from.map, from.kids, from.leaves, from.clock);
+        (self.held, self.map, self.kids, self.leaves, self.ends, self.clock) = (from.held, from.map, from.kids, from.leaves, from.ends, from.clock);
         while self.held > self.limit && self.evict_one(None) {}
     }
 
@@ -347,7 +357,7 @@ impl HostPages {
     }
 
     pub fn blocks(&self) -> usize {
-        self.map.len()
+        self.map.len() - self.ends()
     }
 
     pub fn contains(&self, key: u128) -> bool {
@@ -382,6 +392,25 @@ impl HostPages {
             return Ok(false);
         }
         let size = block.size();
+        self.room(size, Some(key))?;
+        let depth = parent.and_then(|p| self.map.get(&p)).map_or(0, |p| p.depth + 1);
+        if let Some(p) = parent {
+            *self.kids.entry(p).or_insert(0) += 1;
+            self.change(p, |_| ());
+        }
+        self.held += size;
+        self.map.insert(key, Entry { block: Arc::new(block), parent, part, depth, used: self.clock, pinned: false, read: false, past: None });
+        self.change(key, |_| ());
+        if whole {
+            self.removed.retain(|&k| k != key);
+        }
+        self.stats.stored += 1;
+        self.stats.stored_bytes += size;
+        Ok(true)
+    }
+
+    /// Room for `size` bytes more, blocks let go for it, but not `keep`. Err, why there is none (counted as refused): `put`'s words.
+    fn room(&mut self, size: u64, keep: Option<u128>) -> Result<(), String> {
         if size > self.limit {
             self.stats.refused += 1;
             return Err(format!("a block of {size} bytes, where the host tier holds {}", self.limit));
@@ -391,7 +420,7 @@ impl HostPages {
             if self.held + size <= self.limit && self.images.give_back_one().is_some() {
                 continue;
             }
-            if !self.evict_one(Some(key)) {
+            if !self.evict_one(keep) {
                 self.stats.refused += 1;
                 return Err(match self.held + size <= self.limit {
                     true => format!("the host store's {} bytes for sequences sent back for room are held by them", self.images.made),
@@ -399,20 +428,7 @@ impl HostPages {
                 });
             }
         }
-        let depth = parent.and_then(|p| self.map.get(&p)).map_or(0, |p| p.depth + 1);
-        if let Some(p) = parent {
-            *self.kids.entry(p).or_insert(0) += 1;
-            self.change(p, |_| ());
-        }
-        self.held += size;
-        self.map.insert(key, Entry { block: Arc::new(block), parent, part, depth, used: self.clock, pinned: false, read: false });
-        self.change(key, |_| ());
-        if whole {
-            self.removed.retain(|&k| k != key);
-        }
-        self.stats.stored += 1;
-        self.stats.stored_bytes += size;
-        Ok(true)
+        Ok(())
     }
 
     /// Block `key` used now, where it is held (a block the GPU let go again that the store holds already).
@@ -489,16 +505,24 @@ impl HostPages {
         self.leaves.remove(&e.order(key));
         self.held -= e.block.size();
         if let Some(p) = e.parent {
-            if let Some(n) = self.kids.get_mut(&p) {
-                *n -= 1;
-                if *n == 0 {
-                    self.kids.remove(&p);
-                    self.change(p, |_| ());
-                }
+            self.unheld(p);
+        }
+        match (&e.past, e.parent) {
+            (Some(_), Some(p)) => self.end_gone(key, p),
+            _ => self.removed.push(key),
+        }
+        Some(e.block)
+    }
+
+    /// One block fewer is held after the block named `key`: with none left it may go itself.
+    fn unheld(&mut self, key: u128) {
+        if let Some(n) = self.kids.get_mut(&key) {
+            *n -= 1;
+            if *n == 0 {
+                self.kids.remove(&key);
+                self.change(key, |_| ());
             }
         }
-        self.removed.push(key);
-        Some(e.block)
     }
 
     /// The names of the blocks taken out since the last call (for the cache's events, `medium` "cpu").
@@ -512,9 +536,10 @@ impl HostPages {
         let victim = self.leaves.iter().map(|o| o.3).find(|&k| Some(k) != keep);
         match victim {
             Some(k) => {
-                self.stats.unread += self.map.get(&k).is_some_and(|e| !e.read) as u64;
+                let (block, unread) = self.map.get(&k).map_or((false, false), |e| (e.past.is_none(), !e.read));
+                self.stats.unread += (block && unread) as u64;
+                self.stats.evicted += block as u64;
                 self.remove(k);
-                self.stats.evicted += 1;
                 true
             }
             None => false,
@@ -640,6 +665,10 @@ pub struct Gauges {
     /// The sequences sent back for room whose images the store holds, and the bytes of memory it holds for them.
     pub images: AtomicU64,
     pub image_bytes: AtomicU64,
+    /// The ends of conversations held (`ends::End`), and those put in and copied back since the start.
+    pub ends: AtomicU64,
+    pub ends_stored: AtomicU64,
+    pub ends_returned: AtomicU64,
     pub off: std::sync::OnceLock<String>,
 }
 
@@ -669,6 +698,9 @@ impl Gauges {
             back_rate: AtomicU64::new(0),
             images: AtomicU64::new(0),
             image_bytes: AtomicU64::new(0),
+            ends: AtomicU64::new(0),
+            ends_stored: AtomicU64::new(0),
+            ends_returned: AtomicU64::new(0),
             off: std::sync::OnceLock::new(),
         }
     }
@@ -687,6 +719,9 @@ impl Gauges {
         self.unread.store(h.stats.unread, Relaxed);
         self.images.store(h.images() as u64, Relaxed);
         self.image_bytes.store(h.image_bytes(), Relaxed);
+        self.ends.store(h.ends() as u64, Relaxed);
+        self.ends_stored.store(h.stats.ends_stored, Relaxed);
+        self.ends_returned.store(h.stats.ends_returned, Relaxed);
     }
 
     /// The copies' side of the figures.
@@ -708,7 +743,7 @@ impl Gauges {
             return String::new();
         }
         format!(
-            ",\"kv_host\":{{\"state\":\"on\",\"limit_bytes\":{limit},\"held_bytes\":{},\"blocks\":{},\"stored\":{},\"returned\":{},\"evicted\":{},\"refused\":{},\"declined\":{},\"stored_bytes\":{},\"unread\":{},\"owed\":{},\"waited\":{},\"uncopied\":{},\"out_bytes_per_s\":{},\"back_bytes_per_s\":{},\"images\":{},\"image_bytes\":{}}}",
+            ",\"kv_host\":{{\"state\":\"on\",\"limit_bytes\":{limit},\"held_bytes\":{},\"blocks\":{},\"stored\":{},\"returned\":{},\"evicted\":{},\"refused\":{},\"declined\":{},\"stored_bytes\":{},\"unread\":{},\"owed\":{},\"waited\":{},\"uncopied\":{},\"out_bytes_per_s\":{},\"back_bytes_per_s\":{},\"images\":{},\"image_bytes\":{},\"ends\":{},\"ends_stored\":{},\"ends_returned\":{}}}",
             self.held.load(Relaxed),
             self.blocks.load(Relaxed),
             self.stored.load(Relaxed),
@@ -724,7 +759,10 @@ impl Gauges {
             self.out_rate.load(Relaxed),
             self.back_rate.load(Relaxed),
             self.images.load(Relaxed),
-            self.image_bytes.load(Relaxed)
+            self.image_bytes.load(Relaxed),
+            self.ends.load(Relaxed),
+            self.ends_stored.load(Relaxed),
+            self.ends_returned.load(Relaxed)
         )
     }
 }
