@@ -515,8 +515,16 @@ decode graph captures): an expert cache's layers planned on the GPU (`--device`,
 whole, and a call the store plans on the host (a prompt's chunk) synchronizes the stream itself. The store's end of a step
 (`ExpertStore::end_step`) reads what the GPU counted and writes the plan's next settings, so it runs only when a step lands with none
 queued after it: after 16 steps landed with a later one out, the step asks to be quiet (`ModelStep::quiet`) and the scheduler lands it
-before launching the next. `GLYD_ENGINE_OVERLAP=1` turns it on: it is off by default, since a launched step does not yet take the decode rows' one launch a layer,
-their graphs or the pieces. `GLYD_PROF=1` and `GLYD_ENGINE_STEP_PROF=1` time
+before launching the next. A step is launched ahead where that pays: where what the GPU waits for the host between two steps, from the samples to the next launch's beginning, is at least a
+thirty-second of a step, by the times seen on this machine (`ahead::Ahead::pays`). A small model on a fast GPU passes that; the steps of a large one do not, and there a step in flight would only hold back a prompt
+that comes. `GLYD_ENGINE_OVERLAP=0` turns it off and `=1` launches every step ahead. A launched step runs as any other: the decode rows' one launch a layer, their
+captured graph where the step is one, the pieces of a pass's prompt rows. The rows' positions and slots, and the table of the slots' states, are written on the stream from the
+lane, as the block tables are, so that the step in flight reads what was written for it. Rows that carry drafts are not launched ahead: how many of a step's drafts are kept says
+where the next step's rows start. So the scheduler launches ahead while no sequence in flight has a guess worth its rows, and lands the step in flight first where one has
+(`Sched::guessable`; a sequence alone on a model with a draft method of its own, where the method would draft: `ModelStep::would_draft`). A run of guesses begins a step late
+beside a step in flight, so where sequences begin such runs often enough that this costs more than the host's part of a step, every step lands first (`ahead::Ahead`, by what the
+steps took on this machine). A step in flight that has long to run, as one with a prompt has, is no reason to plan the next one yet: the thread that takes requests in waits for
+one meanwhile (`Sched::spare`, `Sched::next_job`), so a prompt that comes while a pass runs is in the next pass, not the one after it. `GLYD_PROF=1` and `GLYD_ENGINE_STEP_PROF=1` time
 each step's GPU work and the GPU's idle time before it from events at its first and last work (`Gaps`).
 
 The models that ran one request at a time through a loop of their own (`server::work_gen`) are the scheduler's steps of one slot: stages
