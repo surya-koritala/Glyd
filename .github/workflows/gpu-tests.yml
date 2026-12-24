@@ -158,7 +158,8 @@ jobs:
           # (the formats the engine loads a saved directory in, as the glyd/* repos are saved: glyd-v7 at penguin, kestrel, linnet, wren and hummingbird, each made from a logits
           # case's random model by the repos' packer, loaded from the directory and held to the same model packed as it loads in the same layout, bit for bit, and to the
           # case's reference in tests/logits where one bounds the level; the Hummingbird level to the digest of this GPU's kernel set in tests/packs, which fails where none is recorded)
-          "$E" packcheck --engine --scratch "$RUNNER_TEMP/packcheck"
+          # (no --scratch: the packs are made by this run, in a folder of its own that goes with it. A folder kept between jobs holds another commit's packs)
+          "$E" packcheck --engine
       - name: MoE kernel checks (blocking; the peak GPU memory is printed and held under 12,000 MiB)
         if: matrix.part == 2 && inputs.scope == 'all'
         run: |
@@ -643,4 +644,5 @@ jobs:
           "$E" tiercheck /tmp/glm-dsa-f8-tier --places 6
       - name: The workspace back to the runner's user
         if: always()
-        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP" 2> /dev/null || echo 1000:1000)" "$GITHUB_WORKSPACE" || true
+        # (the temp folder too: the runner empties it as its user before the next job, and leaves what it cannot)
+        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP" 2> /dev/null || echo 1000:1000)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" || true
