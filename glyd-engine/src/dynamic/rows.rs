@@ -1287,8 +1287,13 @@ impl StepRoom {
 
     /// The part of it that grows with the rows, for `rows` of them, a head's keys cut into at most `splits` parts.
     fn rows_bytes(&self, rows: usize, splits: i64, pages: bool) -> u64 {
-        let decode = super::attn::calls_room(&self.calls, rows, splits, crate::fold::kv_decode_workspace).unwrap_or(0) * (1 + pages as usize);
+        let decode = self.decode_bytes(rows, splits) * (1 + pages as usize);
         (StepRoom::logits(self.vocab, rows) + StepRoom::parts(self.heads, rows) + decode) as u64 + crate::plan::draw_rows_bytes(self.vocab, rows)
+    }
+
+    /// The workspace of the decode's attention for `rows` rows.
+    fn decode_bytes(&self, rows: usize, splits: i64) -> usize {
+        super::attn::calls_room(&self.calls, rows, splits, crate::fold::kv_decode_workspace).unwrap_or(0)
     }
 }
 
@@ -1776,7 +1781,10 @@ impl Dyn {
         let held = crate::conv::Gen::held(self).map_or(0, |h| h.weights + h.kv + h.state);
         let splits = self.ldec.as_ref().map_or(1, |l| l.splits);
         let live = crate::dev::held_now().0.saturating_sub(held);
-        [(rows as u64, d.rows_bytes(self.head_room(), splits, pages)), (live, d.bytes(users, true, self.ctx, pages))]
+        // (the decode's workspace is made for a round of one sequence's guesses at least, as a plan of them counts it, also under a head of fewer rows: one user's with a draft head)
+        let head = self.head_room();
+        let least = d.decode_bytes(head.max(super::VERIFY_ROWS), splits) - d.decode_bytes(head, splits);
+        [(rows as u64, d.rows_bytes(head, splits, pages) + least as u64), (live, d.bytes(users, true, self.ctx, pages))]
     }
 
     /// What the draft head that follows `users` sequences made beside its weights, its keys and values and the places, and what a plan counts for it (`HeadRoom`): both with the model's own buffers of
