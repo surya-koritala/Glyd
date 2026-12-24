@@ -1547,6 +1547,56 @@ mod tests {
         }
     }
 
+    /// A token whose scores are not numbers, all of them or some, takes each of its experts once: every pair's product is written, and the tokens beside it
+    /// have the bits they have without it. (A kernel that takes the pairs of one expert is launched only where the pass has as many tokens.)
+    #[test]
+    fn a_token_whose_scores_are_not_numbers_takes_each_of_its_experts_once() {
+        const PAST: f32 = 12345.0;
+        let g = Gpu::open().unwrap();
+        let (experts, o, cols) = (48usize, 128usize, 96usize);
+        let w: Vec<u16> = fill("not numbers, w", experts * o * cols, -0.1, 0.1).iter().map(|&v| (v.to_bits() >> 16) as u16).collect();
+        let held: Vec<f32> = w.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+        let (dense, x) = (g.upload(&w).unwrap(), fill("not numbers, x", 5 * cols, -3.0, 3.0));
+        let xb = g.upload(&x).unwrap();
+        // (every score; each lane's first expert, whose second has a number or none; every fifth)
+        let kinds: [(&str, fn(usize) -> bool); 3] = [("every", |_| true), ("the first 32", |e| e < 32), ("every fifth", |e| e % 5 == 0)];
+        for (topk, tokens, score) in [4usize, 8].into_iter().flat_map(|k| (1..=5usize).flat_map(move |t| (0..3u32).map(move |s| (k, t, s)))) {
+            let n = tokens * topk;
+            let run = |logits: &[f32]| {
+                let (lb, ids, w, plan) = (g.upload(logits).unwrap(), g.buffer(4 * n).unwrap(), g.buffer(4 * n).unwrap(), Plan::new(&g, n).unwrap());
+                let y = g.upload(&vec![PAST; n * o]).unwrap();
+                let mut p = g.pass().unwrap();
+                p.moe_route(&lb, &ids, &w, experts, topk, score, true, 1.0, tokens, Some(&plan)).unwrap();
+                let of = Pairs { ids: &ids, plan: Some(&plan), n, experts, topk, each: topk };
+                p.gather(&xb, &DenseRef { buf: &dense, bf16: true, rows: experts * o, cols }, &y, &of).unwrap();
+                p.wait().unwrap();
+                (ids.read::<u32>().to_vec(), w.read::<f32>().to_vec(), y.read::<f32>().to_vec())
+            };
+            let numbers = fill("not numbers, scores", tokens * experts, -4.0, 4.0);
+            let (ids, weights, _) = run(&numbers);
+            for (kind, no) in kinds {
+                let (bad, mut scores) = (tokens / 2, numbers.clone());
+                (0..experts).filter(|&e| no(e)).for_each(|e| scores[bad * experts + e] = f32::NAN);
+                let what = format!("{topk} experts a token, {tokens} tokens, score {score}, {kind} not a number");
+                let got = run(&scores);
+                assert_eq!(got.2.iter().filter(|&&v| v == PAST).count(), 0, "{what}: values no launch has written");
+                for t in 0..tokens {
+                    let own = &got.0[t * topk..][..topk];
+                    assert!(own.iter().all(|&e| (e as usize) < experts && own.iter().filter(|&&f| f == e).count() == 1), "{what}: token {t} takes {own:?}");
+                    if t != bad {
+                        assert_eq!(own, &ids[t * topk..][..topk], "{what}: token {t}'s experts");
+                        assert_eq!(got.1[t * topk..][..topk], weights[t * topk..][..topk], "{what}: token {t}'s weights");
+                    }
+                    for (k, &e) in own.iter().enumerate() {
+                        let y = &got.2[(t * topk + k) * o..][..o];
+                        let same = (0..o).all(|r| y[r] == in_order(&held[(e as usize * o + r) * cols..][..cols], &x[t * cols..][..cols], EXPERT_PARTS));
+                        assert!(same, "{what}: token {t}'s product by expert {e}");
+                    }
+                }
+            }
+        }
+    }
+
     /// A router's choice makes the plan of its pairs, for one token by itself (`moe_route`) as for several (`moe_plan`): each pair once, with its own expert.
     #[test]
     fn a_choice_is_planned_for_one_token_as_for_several() {

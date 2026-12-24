@@ -38,7 +38,9 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device uint* ids
                 bv = v[i];
             }
         float most = simd_max(bv);
-        uint best = min(simd_min(mine < E && bv == most ? mine : E), E - 1);
+        uint best = simd_min(mine < E && bv == most ? mine : E);
+        // (no score left that is a number: the smallest expert left, so that a token's experts are each another whatever its scores are)
+        if (best >= E) best = min(simd_min(mine), E - 1);
         if (best % 32 == l) taken |= 1u << (best / 32);
         wt[k] = most;
         if (l == 0) id[k] = best;
