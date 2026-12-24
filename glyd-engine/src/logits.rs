@@ -14440,6 +14440,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     let ones_before = e.one_replays.get();
     // (GLYD_ENGINE_PLACES: the expert cache's places the scheduler makes another number, where the engine has such places: held below)
     let places_made = e.expert_cache_bytes();
+    e.time_steps()?;
     let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let chunk = crate::sched::ModelStep::chunk(step);
     // (whether a sequence sent back and run again from its tokens reads what it wrote a step each, as it was first made: with prompts one a pass, #1075)
@@ -14881,6 +14882,11 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     s.stop_rows();
     drop(s);
+    // (every step above, a graph's replay, pieces, a prompt's chunk beside rows that decode and a step launched ahead alike, has a time on the GPU above zero and at most
+    // the host's since it began (rows.rs `Gaps`), which GLYD_ENGINE_STEP_PROF=1 and GLYD_PROF=1 report)
+    let [timed, untimed] = e.steps_read();
+    println!("{} the GPU's time of each step: measured of {timed}, not of {untimed}", if timed > 0 && untimed == 0 { "PASS" } else { "FAIL" });
+    fails += (timed == 0 || untimed > 0) as usize;
     // (decode steps of several rows replay a CUDA graph of their padded rows where the description takes one (src/dynamic/rows.rs `rows_bucket`), every kind's (`capturable`),
     // up to the ladder's top (`rows_top`: the head's rows, or the expert cache's plan on the GPU's, 64, each row count its own); with prompts one a pass, a description with experts decodes a
     // sequence a step. A step of one row replays its sequence's own graph)

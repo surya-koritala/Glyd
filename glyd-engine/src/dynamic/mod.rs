@@ -5237,9 +5237,8 @@ impl Dyn {
         if head > 0 {
             self.logits_pass(p, n, head)?;
         }
-        if std::ptr::eq(p, &self.big) {
-            self.gap_end()?;
-        }
+        // (`Gaps`: a draft model's or a draft head's pass too, whose round is one step)
+        self.gap_end()?;
         self.queued.set(queue.elapsed().as_secs_f64() * 1e3);
         Ok(())
     }
@@ -5470,6 +5469,7 @@ impl Dyn {
                     self.one_replays.set(self.one_replays.get() + 1);
                     self.rplayed.set(None);
                     self.dcalls.set(self.gcalls);
+                    self.gap_end()?;
                 }
                 _ => self.forward(&self.big, n, (pp, pp), head)?,
             }
