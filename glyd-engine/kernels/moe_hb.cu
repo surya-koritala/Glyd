@@ -11,14 +11,14 @@
 // zr [token of the pair] (fp32). A warp takes 8 of the tile's neurons, R = cols / 32 lanes a neuron (lane r: the run r of the row, with its 32 values of zr in registers), 32 / R neurons together, up to 4 such steps with their loads issued
 // first; the run's partial sum is the 32 products added in order from 0 (fmaf, the codebook entry times zr), times the run's scale, and the R runs' partial sums are added by an xor-shuffle tree (offsets 1, 2, 4, ...), so that a row's
 // sum depends on the row alone: not on the place the expert is in, nor on the timing. The row's codebook is staged in shared memory (a table a neuron of a warp step) and indexed by the codes.
-// hb_down2, hb_down3 (a block a pair, or a part of one, as moe_down_rows): the second product for the neurons that are not zero, over the rows of the transposed down matrix (rows = neurons, cols = outputs): the pair's activations (row
-// i of a, bf16, the plan's order) are listed in order, the block's warps take every (split * 8)-th listed neuron from s + split * warp, and a lane (a run of 32 outputs) adds the neuron's row times the activation into 32 fp32 accumulators,
+// hb_down2, hb_down3 (a block a pair and 1,024 outputs, as moe_down_rows): the second product for the neurons that are not zero, over the rows of the transposed down matrix (rows = neurons, cols = outputs): the pair's activations (row
+// i of a, bf16, the plan's order) are listed in order, the block's warps take every 8th listed neuron, and a lane (a run of 32 outputs) adds the neuron's row times the activation into 32 fp32 accumulators,
 // c = activation * scale of the run (one fp32 multiply, exact), acc = fmaf(codebook entry, c, acc); the codebook of a neuron is the same for the 32 lanes (staged in shared memory a warp, 4 neurons at a time). The warps' sums are added
-// in the warps' order and written to part [pair j][s][hidden] (fp32), as moe_down_rows does (its list, its shared memory reuse, its sums).
-// hb_sum_rot (a block a token, hidden / 4 threads): v = the sum over the token's choices c in order (an id outside 0 to E - 1: skipped) of weight[c] * (the sum over s in order of the choice's parts), fmaf in fp32, then extra [token]
+// in the warps' order and written to part [pair j][hidden] (fp32), as moe_down_rows does (its list, its shared memory reuse, its sums).
+// hb_sum_rot (a block a token, hidden / 4 threads): v = the sum over the token's choices c in order (an id outside 0 to E - 1: skipped) of weight[c] * the choice's sum in part, fmaf in fp32, then extra [token]
 // [o] (fp32, in the rotated basis: the expert cache's host computes some of a token's pairs and sends their weighted sum; none where extra is null) added; then y = bf16(signs o (scale H v)), the butterflies of hb_rot_in.
 //
-// The grids: hb_rot_in and hb_sum_rot (tokens); hb_group_ids (pairs / 256 rounded up); hb_up{2,3} (pairs, neurons / 64 rounded up) of 256 threads; hb_down{2,3} (pairs, split, hidden / 1,024 rounded up) of 256 threads; the pairs in the plan's
+// The grids: hb_rot_in and hb_sum_rot (tokens); hb_group_ids (pairs / 256 rounded up); hb_up{2,3} (pairs, neurons / 64 rounded up) of 256 threads; hb_down{2,3} (pairs, hidden / 1,024 rounded up) of 256 threads; the pairs in the plan's
 // order as for moe_down_rows (a block past the plan's pairs does nothing; a pair routed nowhere is not in the plan). Nothing here reads the values but through the lists: a decode step captures into a CUDA graph.
 // It uses moe.cu's MOE_FULL and moe_rows.cu's MOE_ROWS_* sizes.
 
@@ -189,10 +189,10 @@ extern "C" __global__ void __launch_bounds__(256) hb_up3(const float* zr, const 
 }
 
 // One block of hb_down for BITS (2 or 3) a code: moe_down_rows_t's, with the row decoded through the row's codebook. a: the first product's rows [pairs, inter] bf16 (relu squared applied); plan: Lib::moe_way's; via: [pairs] int64, the
-// place of pair j's expert in codes, scales and cb; part: [pairs][split][hidden] fp32. hidden a multiple of 32, inter of 8, at most MOE_ROWS_MAX_INTER; a row's bytes 4-byte aligned.
+// place of pair j's expert in codes, scales and cb; part: [pairs][hidden] fp32. hidden a multiple of 32, inter of 8, at most MOE_ROWS_MAX_INTER; a row's bytes 4-byte aligned.
 template <int BITS>
 __device__ __forceinline__ void hb_down_t(const bf16* a, const int* plan, const long long* via, const unsigned char* codes, const unsigned char* scales, const unsigned char* cb, long long codes_stride, long long scales_stride,
-                                          long long cb_stride, float* part, int E, int inter, int hidden, int split) {
+                                          long long cb_stride, float* part, int E, int inter, int hidden) {
     constexpr int NCB = 1 << BITS;  // entries of a row's codebook
     // the listed neurons (a word each: the neuron, then the activation's bf16), and, where the list is dead, the warps' sums [warp][lane * 33 + place] (33: a lane's run apart from the next lane's banks)
     __shared__ __align__(16) unsigned char smem[MOE_ROWS_WARPS * (MOE_ROWS_OUT + 32) * 4];
@@ -201,7 +201,7 @@ __device__ __forceinline__ void hb_down_t(const bf16* a, const int* plan, const 
     __shared__ float tab[MOE_ROWS_WARPS][MOE_ROWS_UNROLL][NCB];  // the codebooks of the neurons a warp has loaded
     unsigned* list = reinterpret_cast<unsigned*>(smem);
     float* red = reinterpret_cast<float*>(smem);
-    const int i = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int i = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int hits = plan[0];
     if (i >= plan[1 + E + hits]) return;  // (the whole block: no pair this far down the plan)
     const int j = plan[2 + 2 * E + i];
@@ -245,7 +245,7 @@ __device__ __forceinline__ void hb_down_t(const bf16* a, const int* plan, const 
     __syncthreads();
     const int count = listed;
     // ---- this lane's run of 32 outputs: the codes and the scale of each listed neuron's row, and the neuron's codebook (the same for the warp's lanes), added in
-    const int runs = hidden >> 5, run = blockIdx.z * 32 + lane;
+    const int runs = hidden >> 5, run = blockIdx.y * 32 + lane;
     const bool live = run < runs;
     const size_t rstride = (size_t)runs * 4 * BITS;  // a row's bytes of codes
     const unsigned char* drow = codes + place * codes_stride;
@@ -254,8 +254,8 @@ __device__ __forceinline__ void hb_down_t(const bf16* a, const int* plan, const 
     float acc[32];
 #pragma unroll
     for (int q = 0; q < 32; q++) acc[q] = 0.f;
-    const int step = split * MOE_ROWS_WARPS;
-    for (int m0 = s + split * warp; m0 < count; m0 += MOE_ROWS_UNROLL * step) {
+    constexpr int step = MOE_ROWS_WARPS;
+    for (int m0 = warp; m0 < count; m0 += MOE_ROWS_UNROLL * step) {
         unsigned lo[MOE_ROWS_UNROLL][BITS], sc[MOE_ROWS_UNROLL], ent[MOE_ROWS_UNROLL];
 #pragma unroll
         for (int u = 0; u < MOE_ROWS_UNROLL; u++) {  // (all the loads first)
@@ -292,27 +292,27 @@ __device__ __forceinline__ void hb_down_t(const bf16* a, const int* plan, const 
     }
     __syncthreads();
     for (int o = tid; o < MOE_ROWS_OUT; o += MOE_ROWS_WARPS * 32) {
-        const int out = blockIdx.z * MOE_ROWS_OUT + o;
+        const int out = blockIdx.y * MOE_ROWS_OUT + o;
         if (out >= hidden) break;
         float sum = 0.f;
 #pragma unroll
         for (int w = 0; w < MOE_ROWS_WARPS; w++) sum += red[w * (MOE_ROWS_OUT + 32) + (o >> 5) * 33 + (o & 31)];
-        part[((size_t)j * split + s) * hidden + out] = sum;
+        part[(size_t)j * hidden + out] = sum;
     }
 }
 
 extern "C" __global__ void __launch_bounds__(256) hb_down2(const bf16* a, const int* plan, const long long* via, const unsigned char* codes, const unsigned char* scales, const unsigned char* cb, long long codes_stride,
-                                                           long long scales_stride, long long cb_stride, float* part, int E, int inter, int hidden, int split) {
-    hb_down_t<2>(a, plan, via, codes, scales, cb, codes_stride, scales_stride, cb_stride, part, E, inter, hidden, split);
+                                                           long long scales_stride, long long cb_stride, float* part, int E, int inter, int hidden) {
+    hb_down_t<2>(a, plan, via, codes, scales, cb, codes_stride, scales_stride, cb_stride, part, E, inter, hidden);
 }
 extern "C" __global__ void __launch_bounds__(256) hb_down3(const bf16* a, const int* plan, const long long* via, const unsigned char* codes, const unsigned char* scales, const unsigned char* cb, long long codes_stride,
-                                                           long long scales_stride, long long cb_stride, float* part, int E, int inter, int hidden, int split) {
-    hb_down_t<3>(a, plan, via, codes, scales, cb, codes_stride, scales_stride, cb_stride, part, E, inter, hidden, split);
+                                                           long long scales_stride, long long cb_stride, float* part, int E, int inter, int hidden) {
+    hb_down_t<3>(a, plan, via, codes, scales, cb, codes_stride, scales_stride, cb_stride, part, E, inter, hidden);
 }
 
-// y [T, hidden] (bf16) = for each token signs o (scale H v), v = the sum over its k choices c (ids[t k + c] an expert; outside 0 to E - 1: none) in order of wts[t k + c] times the sum over s in order of part [t k + c][s][o] (fp32,
+// y [T, hidden] (bf16) = for each token signs o (scale H v), v = the sum over its k choices c (ids[t k + c] an expert; outside 0 to E - 1: none) in order of wts[t k + c] times part [t k + c][o] (fp32,
 // fmaf), then extra [t][o] where extra is not null (one rounding at the end, after the rotation back). Block (token), hidden / 4 threads (hidden a power of two from 128 to 1,024), signs [hidden] = +1 or -1.
-extern "C" __global__ void __launch_bounds__(256) hb_sum_rot(const float* part, const float* wts, const long long* ids, const signed char* signs, bf16* y, const float* extra, int E, int k, int hidden, int split, float scale) {
+extern "C" __global__ void __launch_bounds__(256) hb_sum_rot(const float* part, const float* wts, const long long* ids, const signed char* signs, bf16* y, const float* extra, int E, int k, int hidden, float scale) {
     __shared__ float sm[1024];
     const size_t t = blockIdx.x;
     const int o = 4 * threadIdx.x;
@@ -321,16 +321,11 @@ extern "C" __global__ void __launch_bounds__(256) hb_sum_rot(const float* part, 
         const long long e = ids[t * k + c];
         if (e < 0 || e >= E) continue;
         const float w = wts[t * k + c];
-        float sum[4] = {0.f, 0.f, 0.f, 0.f};
-        for (int s = 0; s < split; s++) {
-            const uint4 pv = *reinterpret_cast<const uint4*>(part + ((t * k + c) * split + s) * hidden + o);
-            sum[0] += __uint_as_float(pv.x);
-            sum[1] += __uint_as_float(pv.y);
-            sum[2] += __uint_as_float(pv.z);
-            sum[3] += __uint_as_float(pv.w);
-        }
-#pragma unroll
-        for (int q = 0; q < 4; q++) v[q] = fmaf(w, sum[q], v[q]);
+        const uint4 pv = *reinterpret_cast<const uint4*>(part + (t * k + c) * hidden + o);
+        v[0] = fmaf(w, __uint_as_float(pv.x), v[0]);
+        v[1] = fmaf(w, __uint_as_float(pv.y), v[1]);
+        v[2] = fmaf(w, __uint_as_float(pv.z), v[2]);
+        v[3] = fmaf(w, __uint_as_float(pv.w), v[3]);
     }
     if (extra) {
         const uint4 xv = *reinterpret_cast<const uint4*>(extra + t * hidden + o);

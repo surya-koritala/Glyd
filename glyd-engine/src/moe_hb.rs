@@ -31,7 +31,7 @@ use crate::gpu_ops::GpuOps;
 use crate::kern35::Mat;
 use crate::launch;
 use crate::moe::{add_shared_with, route_with, shared_add_with, shared_mlp_with, MoeCfg, MoeScratch, Shape, Shared};
-use crate::moe_rows::{split_for, ROWS_MAX_INTER};
+use crate::moe_rows::ROWS_MAX_INTER;
 use crate::offload::{Call, DiskIn, ExpertStore, Groups, GroupsCall, HostHalf, PackIn, Reader, Stage, CPU_TOKENS};
 use crate::runtime::describe::Source;
 use crate::runtime::kinds;
@@ -66,7 +66,6 @@ pub struct HbKern {
     up: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::hb_up2>>; 2],
     down: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::hb_down2>>; 2],
     sum: crate::kt::hb_sum_rot,
-    sms: usize,
 }
 
 impl HbKern {
@@ -77,13 +76,7 @@ impl HbKern {
             up: [dev.by_args::<crate::kt::hb_up2>()?, dev.by_args::<crate::kt::hb_up3>()?],
             down: [dev.by_args::<crate::kt::hb_down2>()?, dev.by_args::<crate::kt::hb_down3>()?],
             sum: dev.typed()?,
-            sms: dev.sms.max(1) as usize,
         })
-    }
-
-    /// The blocks a pair's neurons are shared among in the second product, for `pairs` pairs (the sparse product's: `moe_rows::split_for`).
-    pub fn split(&self, pairs: usize) -> usize {
-        split_for(self.sms, pairs)
     }
 
     /// zr [tokens, n] (fp32) = R z for z [tokens, n] bf16 (rows `zs` elements apart): the signs (int8, +1 and -1) applied, then the Hadamard transform over sqrt n. n a power of two, 128 to 1,024.
@@ -139,10 +132,12 @@ impl HbKern {
             zr, plan, via, m.codes, m.scales, m.book, m.codes_stride, m.scales_stride, m.book_stride, a, experts as i32, inter as i32, cols as i32, k as i32)
     }
 
-    /// The second product of a group's experts (`bits` 2 or 3) for the neurons that are not zero: part [pairs, split, hidden] (fp32) from `a` (the first product's rows in the plan's order), over the rows of downT.
+    /// The second product of a group's experts (`bits` 2 or 3) for the neurons that are not zero: part [pairs, hidden] (fp32) from `a` (the first product's rows in the plan's order), over the rows of downT.
+    /// A pair is one block's however few pairs a call has: blocks that shared one by its outputs, as the sparse product's do (src/moe_rows.rs `share_for`), would each read its neurons' codebooks again, and were slower on
+    /// an L40S from three or four tokens on.
     ///
     /// # Safety
-    /// As `up`; `part` has room for `pairs split hidden` floats.
+    /// As `up`; `part` has room for `pairs hidden` floats.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn down(
         &self,
@@ -156,12 +151,11 @@ impl HbKern {
         experts: usize,
         inter: usize,
         hidden: usize,
-        split: usize,
         pairs: usize,
     ) -> Result<()> {
         let m = st.down_arrays();
-        launch!(self.down[group_index(bits)], [pairs as u32, split as u32, hidden.div_ceil(DOWN_OUT) as u32], [256, 1, 1], s;
-            a, plan, via, m.codes, m.scales, m.book, m.codes_stride, m.scales_stride, m.book_stride, part, experts as i32, inter as i32, hidden as i32, split as i32)
+        launch!(self.down[group_index(bits)], [pairs as u32, hidden.div_ceil(DOWN_OUT) as u32, 1], [256, 1, 1], s;
+            a, plan, via, m.codes, m.scales, m.book, m.codes_stride, m.scales_stride, m.book_stride, part, experts as i32, inter as i32, hidden as i32)
     }
 
     /// y [tokens, hidden] (bf16) = R^T of the weighted sum of each token's pairs' parts (`wts` [pairs] fp32; `ids` the router's choices, int64 [pairs], an expert below `experts` counting) and of `extra` (fp32 [tokens, hidden] in the
@@ -183,7 +177,6 @@ impl HbKern {
         experts: usize,
         k: usize,
         hidden: usize,
-        split: usize,
     ) -> Result<()> {
         if !(ROT_MIN..=ROT_MAX).contains(&hidden) || !hidden.is_power_of_two() {
             return err(format!("a transform over {hidden} values: a power of two from {ROT_MIN} to {ROT_MAX}"));
@@ -191,7 +184,7 @@ impl HbKern {
         if tokens == 0 {
             return Ok(());
         }
-        launch!(self.sum, [tokens as u32, 1, 1], [(hidden / 4) as u32, 1, 1], s; part, wts, ids, signs, y, extra, experts as i32, k as i32, hidden as i32, split as i32, (1.0 / (hidden as f64).sqrt()) as f32)
+        launch!(self.sum, [tokens as u32, 1, 1], [(hidden / 4) as u32, 1, 1], s; part, wts, ids, signs, y, extra, experts as i32, k as i32, hidden as i32, (1.0 / (hidden as f64).sqrt()) as f32)
     }
 }
 
@@ -951,11 +944,11 @@ impl HbMoe {
     /// # Safety
     /// As `experts`.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn products(&self, lib: &Lib, sc: &MoeScratch, hs: &HbScratch, g: usize, via: u64, pairs: usize, split: usize, s: Stream) -> Result<()> {
+    unsafe fn products(&self, lib: &Lib, sc: &MoeScratch, hs: &HbScratch, g: usize, via: u64, pairs: usize, s: Stream) -> Result<()> {
         let (c, group) = (&self.cfg, self.groups[g].as_ref().ok_or_else(|| Error(format!("no group {g} of experts in the layer")))?);
         lib.moe_way(via, pairs as i64, group.stack.experts as i64, sc.plan.ptr, s)?;
         hs.kern.up(s, g as u32 + 2, &group.stack, hs.zr.ptr, sc.plan.ptr, via, sc.a.ptr, group.stack.experts, c.inter, c.hidden, c.router.top_k, pairs)?;
-        hs.kern.down(s, g as u32 + 2, &group.stack, sc.a.ptr, sc.plan.ptr, via, sc.part.ptr, group.stack.experts, c.inter, c.hidden, split, pairs)
+        hs.kern.down(s, g as u32 + 2, &group.stack, sc.a.ptr, sc.plan.ptr, via, sc.part.ptr, group.stack.experts, c.inter, c.hidden, pairs)
     }
 
     /// The experts' weighted sum of `t` tokens into y [t, hidden]: z' = R z, then each group's pairs (the first product, the second), then the sum and R^T. `route` has made `ids` and `wts`; `z` [t, hidden] is the experts'
@@ -971,8 +964,7 @@ impl HbMoe {
     unsafe fn experts(&self, dev: &Dev, lib: &Lib, sc: &MoeScratch, hs: &HbScratch, h: u64, z: u64, t: usize, y: u64) -> Result<bool> {
         let (c, s) = (&self.cfg, dev.stream);
         let (k, pairs) = (c.router.top_k, t * c.router.top_k);
-        let split = hs.kern.split(pairs).min(sc.part.bytes / (pairs.max(1) * c.hidden * 4));
-        if split == 0 {
+        if sc.part.bytes < pairs * c.hidden * 4 {
             return err(format!(
                 "{pairs} pairs of {} outputs need {} bytes of partial sums, where {} are given",
                 c.hidden,
@@ -981,13 +973,13 @@ impl HbMoe {
             ));
         }
         let sum = |ids: u64, extra: u64| {
-            hs.kern.sum_rot(s, sc.part.ptr, sc.wts.ptr, if ids != 0 { ids } else { sc.ids.ptr }, self.signs.ptr, y, extra, t, c.experts, k, c.hidden, split)
+            hs.kern.sum_rot(s, sc.part.ptr, sc.wts.ptr, if ids != 0 { ids } else { sc.ids.ptr }, self.signs.ptr, y, extra, t, c.experts, k, c.hidden)
         };
         hs.kern.rot_in(s, z, c.hidden, self.signs.ptr, hs.zr.ptr, t, c.hidden)?;
         let layers: [Option<usize>; 2] = [0, 1].map(|g| self.store.as_ref().and_then(|_| self.groups[g].as_ref()?.store_layer));
         for g in (0..2).filter(|&g| self.groups[g].is_some() && layers[g].is_none()) {
             hs.kern.group_ids(s, sc.ids.ptr, self.group_of.ptr, self.local_of.ptr, g, hs.gids.ptr, pairs, c.experts)?;
-            self.products(lib, sc, hs, g, hs.gids.ptr, pairs, split, s)?;
+            self.products(lib, sc, hs, g, hs.gids.ptr, pairs, s)?;
         }
         let Some(store) = self.store.as_ref().filter(|_| layers.iter().any(Option::is_some)) else {
             sum(0, 0)?;
@@ -1013,7 +1005,7 @@ impl HbMoe {
                         shared_mlp_with(c, Some(&self.shared), lib, sc, s, h, t)?;
                     }
                     if hy.gpu {
-                        self.products(lib, sc, hs, g, hs.ways[g].ptr, pairs, split, s)?;
+                        self.products(lib, sc, hs, g, hs.ways[g].ptr, pairs, s)?;
                     }
                     Ok(())
                 }
@@ -1027,7 +1019,7 @@ impl HbMoe {
             let call = Call { ids: hs.gids.ptr, wts: sc.wts.ptr, z, way: sc.way.ptr, part: sc.cpu.ptr, rows: 0, tokens: t, pairs };
             store.run(layer, dev, &call, &mut |stage, _, _, _| {
                 if stage == Stage::Products {
-                    self.products(lib, sc, hs, g, sc.way.ptr, pairs, split, s)
+                    self.products(lib, sc, hs, g, sc.way.ptr, pairs, s)
                 } else {
                     Ok(())
                 }
@@ -1315,15 +1307,15 @@ mod tests {
     /// scale as a float), and the sizes the launchers share with the kernels are the source's.
     #[test]
     fn kernels_and_signatures_are_in_the_source() {
-        // (the launches: rot_in z zs signs zr n scale; group_ids ids group_of local_of group out pairs E; up and down the three arrays and their strides; sum_rot part wts ids signs y extra E k hidden split scale)
+        // (the launches: rot_in z zs signs zr n scale; group_ids ids group_of local_of group out pairs E; up and down the three arrays and their strides; sum_rot part wts ids signs y extra E k hidden scale)
         for (name, want) in [
             ("hb_rot_in", "pipp".to_string() + "if"),
             ("hb_group_ids", "pppipii".to_string()),
             ("hb_up2", "pppppplllpiiii".to_string()),
             ("hb_up3", "pppppplllpiiii".to_string()),
-            ("hb_down2", "pppppplllpiiii".to_string()),
-            ("hb_down3", "pppppplllpiiii".to_string()),
-            ("hb_sum_rot", "pppppp".to_string() + "iiiif"),
+            ("hb_down2", "pppppplllpiii".to_string()),
+            ("hb_down3", "pppppplllpiii".to_string()),
+            ("hb_sum_rot", "pppppp".to_string() + "iiif"),
         ] {
             assert_eq!(params(name), want, "{name}");
         }
