@@ -368,9 +368,10 @@ impl HostTable {
 /// As many threads as the machine runs at once, no more: it is the asking that puts the reads side by side, not a thread waiting for each, and threads past the
 /// processor's only take each other's time (measured with rows in the page cache: 128 threads take longer than 16 on a server of 16 cores).
 fn fill(out: &mut [u8], size: usize, now: impl Fn(usize, &mut [u8]) -> bool + Sync, f: impl Fn(usize, &mut [u8]) + Sync) {
+    // (asked once: on Linux each asking reads the control group's files again, which takes longer than a step's few rows from memory)
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let n = out.len() / size.max(1);
-    let cores = std::thread::available_parallelism().map_or(8, |c| c.get());
-    let threads = (n / 64).clamp(1, cores);
+    let threads = (n / 64).clamp(1, *CORES.get_or_init(|| std::thread::available_parallelism().map_or(8, |c| c.get())));
     let part = |first: usize, part: &mut [u8]| {
         let late: Vec<usize> = part.chunks_mut(size).enumerate().filter_map(|(i, o)| (!now(first + i, o)).then_some(i)).collect();
         late.into_iter().for_each(|i| f(first + i, &mut part[i * size..(i + 1) * size]));
