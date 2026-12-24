@@ -1,0 +1,1 @@
+- On a Mac's GPU a step that writes and a prompt take less time: a packed weight is rounded to its 16 bits by one product and one fused step, where Metal's own conversion took most of a weight's work. The kernels are now compiled for Metal's safe math mode, so that their results no longer depend on what a Mac's own compiler makes of a sum.
