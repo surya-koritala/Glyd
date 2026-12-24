@@ -1484,12 +1484,19 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   all of them in one GPU's memory, a step of up to 16 rows, drafts among them, gives each the bits of its own (with no experts, of up to 48 where the engine's own
   few-row products suit the model's matrices: Ada GPUs of 58 processors and more); a step of more rows, one that reads a prompt beside them, and on a model with
   experts in the expert cache, across GPUs or at the hummingbird level any step of several rows may part a reply
-  where two tokens are nearly as likely, or a draw falls next to the edge between two. `--no-draft` turns it off for every request.
-  With no draft model the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
+  where two tokens are nearly as likely, or a draw falls next to the edge between two. `--exact-replies` holds every reply to the reply alone and drafts
+  nothing: prompt lookup is off, the model's own draft head is left out, and a model that has a draft model needs `--no-draft` beside it. A server whose model
+  it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
+  `--no-draft` turns drafting off for every request.
+  The drafts are a draft model's where there is one; else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout and Nemotron 3), which the
+  server loads at every level but penguin (where it does not yet, and says so). Where `--context` says how long a conversation is, that is held first and the
+  head loaded where there is room beside it; where it does not, the head has its room before the context grows over the GPU, down to 8,192 tokens a user, and
+  the plan says what the context would be without it. The head takes memory: on a GPU the model and its conversations fill, each conversation is shorter with
+  it than without, and `--no-draft` leaves it out and gives the room back. It guesses for every user at once, as many tokens as its guesses so far and the
+  times of the steps say pay; on a model with experts these can make a step of several users more than 16 rows (above). Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
-  are likely enough to be kept to pay for their rows. A model with recurrent layers or latent attention, and a request with a grammar or a penalty, is drafted
-  while it runs alone; a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted, nor is a model with short convolutions or
-  Mamba layers.
+  are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone;
+  a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted.
 - `bad_words` (vLLM's field, chat and completions): a list of words the reply may not write. Each is made tokens as vLLM makes them (its start's white
   space taken off, as it begins a text, and after a space where that is another first token of as many tokens), and a word's last token is taken out of
   each step's row where the reply's tokens so far end with the rest of the word (a word of one token: always), on the host's row and on what a GPU puts on
@@ -2106,7 +2113,7 @@ next turn reads the last reply again as part of its prompt (a reply of 500 token
 What it is refused for, at the start and in words (`exact replies (--exact-replies) are not held for this model: ...`), by neither way:
 
 - a draft model (`--no-draft` serves it without): its rounds verify several tokens in one pass, and a request sent back would run again
-  a step each;
+  a step each (a draft head the release ships is left out instead, and the plan says so);
 - a model whose expert cache has the computer compute some experts' products (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's
   release-format experts beside a GPU whose tensor cores do not add as an A10's, an L4's or a Blackwell's do, compute capability 8.6, 8.9
   and 12.0, which a probe at load finds): the host sums a pair in another order than the GPU, and which pairs it takes turns on when copies land
@@ -2330,8 +2337,9 @@ that tier, so that a request that begins with them after a restart has them copi
   room. Answer: `{"name", "tokens", "blocks"}`. A request that begins with those tokens, in the same `cache_salt`'s scope, then has them copied back (the
   usage counts them as cached tokens by the usual rule: Endpoints, above). Refused: a file that is not there (404); a file of another model, revision or
   level, said by name (`the KV file NAME holds org/m (revision R) at level L; this server serves ...`, 409); blocks of another engine's form (its
-  fingerprint: the model's description, its rings' groups and forms, its 12-bit tables, its states' sizes; 409); a file that is damaged, cut short or not
-  of this format (400).
+  fingerprint: the model's description, its rings' groups and forms, its 12-bit tables, its states' sizes, and the draft head's description where the
+  server guesses with the model's own, whose keys and values are in the blocks beside the model's: such a file goes to a server with the head, and one
+  saved under `--no-draft` to one without; 409); a file that is damaged, cut short or not of this format (400).
 - The file (version 1, every number little-endian): `GLYDKV\r\n`, the version, a JSON header (`model`, `revision`, `level`, `engine`, `form`: `bf16` or
   `lossless12`, `block_tokens`: 16, `scope`: the chain's root, not the salt, `saved_at`), the token ids, the blocks (each its name, its bytes as the host
   tier holds them: bf16 pages as their bytes, 12-bit pages as they are, and a recurrent model's states at its end where they are kept), and the SHA-256 of

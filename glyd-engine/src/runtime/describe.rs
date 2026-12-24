@@ -489,6 +489,11 @@ pub fn describe_dir(dir: &std::path::Path) -> Result<(Described, String)> {
     describe_dir_of(dir, &ModelConfig::load(dir)?)
 }
 
+/// Whether the checkpoint or saved copy in `dir` holds the draft head the description `d` names (`Described::holds_head`): one it cannot read holds none.
+pub fn holds_head_in(dir: &std::path::Path, d: &Described) -> bool {
+    names::index_names(dir).is_ok_and(|have| d.holds_head(&have))
+}
+
 /// `describe_dir` of a config.json parsed once.
 pub fn describe_dir_of(dir: &std::path::Path, c: &ModelConfig) -> Result<(Described, String)> {
     let label = dir.join("config.json").display().to_string();
