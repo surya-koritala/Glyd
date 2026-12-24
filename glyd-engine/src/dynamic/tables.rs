@@ -538,14 +538,13 @@ impl Dyn {
     }
 
     /// The tokens' embedding rows from its table on the host into X (`tokens` in a chunk's rows): gathered into the pinned rows, copied up on the stream, which
-    /// the pinned rows are read by before the next pass writes them (waited for here); false where the embedding is the GPU's.
+    /// the pinned rows are read by before the next pass writes them (waited for by `ngram_last`); false where the embedding is the GPU's.
     pub(super) unsafe fn embed_host(&self, tokens: &[u32]) -> Result<bool> {
         let (Some(t), Some(rows)) = (self.big.host_table(self.big.d.embed), self.hosted.as_ref().and_then(|h| h.embed.as_ref())) else { return Ok(false) };
         let bytes = tokens.len() * t.row_bytes;
         if bytes > rows.bytes {
             return err(format!("{} rows of the embedding, where a pass stages {}", tokens.len(), rows.bytes / t.row_bytes));
         }
-        self.dev.sync()?;
         let ids: Vec<u64> = tokens.iter().map(|&x| x as u64).collect();
         t.gather(&ids, std::slice::from_raw_parts_mut(rows.ptr as *mut u8, bytes))?;
         copy_h2d_async(self.big.slot(super::Slot::X), rows.ptr, bytes, self.dev.stream)?;
@@ -556,10 +555,24 @@ impl Dyn {
     /// blocks' operations (`ngram_rows_host`): each sequence's last tokens read back from its state (the passes before it waited for), its rows' ids, the rows of
     /// all the sequences gathered together, so that a step of many waits for the disk once and not a sequence after another.
     pub(super) fn stage_ngram(&self, tokens: &[u32]) -> Result<()> {
-        let Some(h) = self.hosted.as_ref().filter(|h| !h.ngram.is_empty()) else { return Ok(()) };
+        self.ngram_last(tokens)?;
+        self.ngram_gather(tokens)
+    }
+
+    /// A pass's sequences as its n-gram rows are staged: each one's first row, its rows and its recurrent states (None: the selected sequence's own).
+    fn ngram_seqs(&self, n: usize) -> Vec<(usize, usize, Option<&[u64]>)> {
+        if self.parts.is_empty() {
+            return vec![(0, n, None)];
+        }
+        self.parts.iter().map(|p| (p.row0, p.rows, Some(&p.states[..]))).collect()
+    }
+
+    /// `stage_ngram`'s waits for the stream, all of them: the passes before this one, which wrote the sequences' states and read the pinned rows (the embedding's too:
+    /// `embed_host`), then each sequence's last tokens read back. Nothing is waited for where the stage reads no table on the host.
+    pub(super) fn ngram_last(&self, tokens: &[u32]) -> Result<()> {
+        let Some(h) = &self.hosted else { return Ok(()) };
         self.dev.sync()?;
-        let seqs: Vec<(usize, usize, Option<&[u64]>)> =
-            if self.parts.is_empty() { vec![(0, tokens.len(), None)] } else { self.parts.iter().map(|p| (p.row0, p.rows, Some(&p.states[..]))).collect() };
+        let seqs = self.ngram_seqs(tokens.len());
         for g in &h.ngram {
             let t = self.big.host_table(g.op.table).ok_or_else(|| Error("an n-gram block's table is not on the host".into()))?;
             let (per, k) = (g.sizes.len(), g.op.order - 1);
@@ -582,8 +595,22 @@ impl Dyn {
                 // (checked above), which lives with the engine and is read once the copies are waited for.
                 unsafe { copy_d2h_async((g.last.ptr as *mut i32).add(i * k) as *mut _, at, k * 4, self.dev.stream)? };
             }
-            self.dev.sync()?;
-            // SAFETY: the ints the copies above wrote, no copy writing them now.
+        }
+        match h.ngram.is_empty() {
+            true => Ok(()),
+            false => self.dev.sync(),
+        }
+    }
+
+    /// `stage_ngram`'s rows, after `ngram_last` on the same tokens: their ids and the rows gathered; nothing waits for the stream.
+    pub(super) fn ngram_gather(&self, tokens: &[u32]) -> Result<()> {
+        let Some(h) = &self.hosted else { return Ok(()) };
+        let seqs = self.ngram_seqs(tokens.len());
+        for g in &h.ngram {
+            let t = self.big.host_table(g.op.table).ok_or_else(|| Error("an n-gram block's table is not on the host".into()))?;
+            let (per, k) = (g.sizes.len(), g.op.order - 1);
+            let rb = per * t.row_bytes;
+            // SAFETY: the ints `ngram_last` copied for these sequences and waited for, no copy writing them now.
             let last = unsafe { std::slice::from_raw_parts(g.last.ptr as *const i32, seqs.len() * k) };
             let ids = seqs.iter().zip(last.chunks(k)).map(|(&(row0, n, _), hist)| {
                 let tokens = &tokens[row0..row0 + n];
@@ -594,7 +621,7 @@ impl Dyn {
                 (row0, ids)
             });
             for (row0, ids) in joined(ids, per) {
-                // SAFETY: the pinned rows hold a chunk's (checked above); no copy reads them now (the stream is synchronized).
+                // SAFETY: the pinned rows hold a chunk's (`ngram_last` checked); no copy reads them now (it waited for the passes before this one).
                 t.gather(&ids, unsafe { std::slice::from_raw_parts_mut((g.rows.ptr as *mut u8).add(row0 * rb), ids.len() * t.row_bytes) })?;
             }
         }

@@ -378,6 +378,8 @@ struct Queue {
     out: Vec<(u128, HostBlock)>,
     owed: VecDeque<Owed>,
     armed: Option<usize>,
+    /// The step is counted, and the copies beside it and the event it begins with are still to be queued (`Dyn::host_beside`).
+    due: bool,
     expect: f64,
     ahead: Vec<usize>,
     next: Vec<u128>,
@@ -1177,7 +1179,7 @@ impl Dyn {
     }
 
     /// Before a step that writes `writes` (each a sequence's slot, its first token written and how many: a decode row one, a prompt's chunk its
-    /// tokens): the owed blocks it writes sent to the host first, then blocks sent ahead (`host_send_ahead`).
+    /// tokens): the owed blocks it writes sent to the host first, then the blocks to be sent ahead named, which `host_beside` sends.
     pub(super) fn host_before(&mut self, writes: &[(usize, usize, usize)]) -> Result<()> {
         #[cfg(feature = "dev")]
         if let Some(pg) = &self.paged {
@@ -1196,10 +1198,24 @@ impl Dyn {
         let rows: usize = writes.iter().map(|x| x.2).sum();
         let q = self.host_kv.as_mut().expect("on").q.get_mut();
         q.expect = q.paces.expect(rows);
-        self.host_send_ahead()?;
+        (q.armed, q.due) = (Some(rows), true);
         let hx = self.host_kv.as_mut().expect("on");
-        let q = hx.q.get_mut();
-        q.armed = Some(rows);
+        if hx.stage.get_mut().ahead() {
+            let next = std::mem::take(&mut hx.q.get_mut().next);
+            self.named.lru.unsent().into_iter().chain(next).for_each(|k| self.host_tell(k));
+        }
+        Ok(())
+    }
+
+    /// The copies beside the step `host_before` counted (`host_send_ahead`) and the event it begins with, queued on the stream once: by a step launched ahead as it is
+    /// launched, which waits for nothing; by any other as its tokens are embedded (`Dyn::embed`), behind the last wait of its host's work for the stream and before its first
+    /// launch. Queued before that wait, the host waited for the copies to end, the GPU idle after them until the pass's rows were gathered and launched.
+    pub(super) fn host_beside(&self) -> Result<()> {
+        let Some(hx) = &self.host_kv else { return Ok(()) };
+        if !std::mem::take(&mut hx.q.borrow_mut().due) {
+            return Ok(());
+        }
+        self.host_send_ahead(hx)?;
         hx.steps.iter().find(|t| t.rows.get().is_none()).map_or(Ok(()), |t| t.began.record(self.dev.stream))
     }
 
@@ -1207,13 +1223,10 @@ impl Dyn {
     /// pool of them keeps among them (it writes one over at every prompt's end), then the blocks the pools would give out next (`host_look_ahead`). As many
     /// bytes as SHARE of the steps' time so far has room for at the rate this GPU gathers them (one block, where no such step was timed yet), and none while the
     /// GPU's memory for them is in use.
-    fn host_send_ahead(&mut self) -> Result<()> {
-        if !self.host_kv.as_mut().is_some_and(|hx| hx.stage.get_mut().ahead()) {
+    fn host_send_ahead(&self, hx: &HostKv) -> Result<()> {
+        if !hx.stage.borrow().ahead() {
             return Ok(());
         }
-        let next = self.host_kv.as_mut().map_or_else(Vec::new, |hx| std::mem::take(&mut hx.q.get_mut().next));
-        self.named.lru.unsent().into_iter().chain(next).for_each(|k| self.host_tell(k));
-        let hx = self.host_kv.as_ref().expect("on");
         let (at_once, part) = (hx.stage.borrow().gpu.len(), hx.stage.borrow().part);
         let (mut room, mut owed) = {
             let q = &mut *hx.q.borrow_mut();
@@ -1278,9 +1291,14 @@ impl Dyn {
     /// (`host_land`). Once a step.
     pub(super) fn host_window(&self) -> Result<()> {
         let Some(hx) = &self.host_kv else { return Ok(()) };
-        let Some(rows) = hx.q.borrow_mut().armed.take() else { return Ok(()) };
-        // (the pair `host_before` began: the first that waits to be read by no one)
-        if let Some(t) = hx.steps.iter().find(|t| t.rows.get().is_none()) {
+        let (Some(rows), due) = ({
+            let q = &mut *hx.q.borrow_mut();
+            (q.armed.take(), std::mem::take(&mut q.due))
+        }) else {
+            return Ok(());
+        };
+        // (the pair `host_beside` began: the first that waits to be read by no one; none where the step failed before it embedded its tokens)
+        if let Some(t) = hx.steps.iter().find(|t| !due && t.rows.get().is_none()) {
             t.ended.record(self.dev.stream)?;
             t.rows.set(Some(rows));
         }

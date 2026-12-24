@@ -4278,8 +4278,11 @@ impl Dyn {
         if let Some(v) = &self.tok {
             v.write(0, &tokens.iter().map(|&t| t as i32).collect::<Vec<i32>>())?;
         }
-        // (the pass's rows of the tables on the host: the n-gram blocks' staged, the embedding's copied into X; src/dynamic/tables.rs)
-        self.stage_ngram(tokens)?;
+        // (the pass's rows of the tables on the host: the n-gram blocks' staged, the embedding's copied into X; src/dynamic/tables.rs. The copies of blocks to the host's
+        // cache are queued once nothing of that waits for the stream any more, and run while the rows are gathered)
+        self.ngram_last(tokens)?;
+        self.host_beside()?;
+        self.ngram_gather(tokens)?;
         if self.embed_host(tokens)? {
             return Ok(());
         }
