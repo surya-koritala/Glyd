@@ -743,6 +743,10 @@ pub trait ModelStep {
     fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
         Ok(vec![Vec::new(); seqs.len()])
     }
+    /// The sequences the passes of `follow` left out since this was asked last, because a row of theirs to read was kept nowhere: none, or a fault.
+    fn follow_lost(&mut self) -> u64 {
+        0
+    }
     /// What the draft head does with the rows of the step launched next.
     fn following(&mut self, _how: Following) {}
     /// What the draws of the rows the next `decode`, `prefill_many` or `round` samples put on their rows (one for each, in order; None: nothing, `Sampler::proc`), for a backend
@@ -912,8 +916,11 @@ pub struct Stats {
     pub drafts: [u64; 3],
     /// The time of the draft head's passes between the steps (`ModelStep::follow`).
     pub follow_ns: u64,
-    /// The sequences whose rows were kept for the draft head and were not of the slot they run in when it came to read them (`Trial`): 0, or a fault, which costs guesses and no reply.
+    /// The sequences left out of a pass of the draft head because their rows were not to be had: kept of a slot they run in no more (`Trial`), or not kept (`ModelStep::follow_lost`). 0, or a fault,
+    /// which costs guesses and no reply.
     pub follow_lost: u64,
+    /// The trials of plain steps beside a draft head (`Trial`) whose rows it read after them.
+    pub trials: u64,
 }
 
 /// Why a sequence is sent back to wait (`Stats::sent_back`, `ops::SENT_BACK`).
@@ -1283,6 +1290,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
         (**self).follow(seqs)
+    }
+    fn follow_lost(&mut self) -> u64 {
+        (**self).follow_lost()
     }
     fn following(&mut self, how: Following) {
         (**self).following(how)
@@ -6031,17 +6041,27 @@ impl<B: ModelStep> Sched<B> {
         // leaves it out, says so once and counts it; a check fails for the count)
         let here = |r: &(u64, i32, usize)| self.active.iter().any(|s| s.id == r.0 && s.pages.first() == Some(&r.1));
         let (ran, lost): (Vec<_>, Vec<_>) = self.trial.end().into_iter().partition(here);
-        if let Some(r) = lost.first() {
-            if self.stats.follow_lost == 0 {
-                eprintln!("glyd: a draft head was to read rows of request {} in slot {}, where it does not run: they are left out, and this is a fault of the scheduler's", r.0, r.1);
-            }
-            self.stats.follow_lost += lost.len() as u64;
-        }
+        self.left_out(lost.len() as u64);
         let ran: Vec<(u64, usize)> = ran.into_iter().map(|r| (r.0, r.2)).collect();
         if ran.is_empty() {
             return Ok(());
         }
+        self.stats.trials += 1;
         self.follow(&ran, ended, false)
+    }
+
+    /// `n` sequences were left out of a pass of the draft head, whose rows were not to be had: said once, and counted.
+    fn left_out(&mut self, n: u64) {
+        if n > 0 && self.stats.follow_lost == 0 {
+            eprintln!("glyd: rows the draft head was to read were not kept: {n} requests go on with no guess there. Their replies are whole; this is a fault of the engine's");
+        }
+        self.stats.follow_lost += n;
+    }
+
+    /// Whether plain steps are timed beside the draft head now (`Trial`), for a check that has a request come then.
+    #[cfg(feature = "dev")]
+    pub fn in_trial(&self) -> bool {
+        self.trial.on()
     }
 
     /// The step's draft head run after a step that landed (`ModelStep::follow`): `ran` the sequences whose rows ran in it, in its rows' order, each with the position of its first. The head reads
@@ -6065,6 +6085,7 @@ impl<B: ModelStep> Sched<B> {
         let t = std::time::Instant::now();
         let depth = seqs.iter().map(|q| q.guesses).max().unwrap_or(0);
         let guessed = self.be.follow(&seqs)?;
+        let lost = self.be.follow_lost();
         let ns = t.elapsed().as_nanos() as u64;
         self.stats.follow_ns += ns;
         if self.trace {
@@ -6084,6 +6105,7 @@ impl<B: ModelStep> Sched<B> {
                 s.ahead = (s.tokens.len(), toks);
             }
         }
+        self.left_out(lost);
         Ok(())
     }
 
@@ -10524,6 +10546,10 @@ pub(crate) mod tests {
         /// The rows run since the head could read them last, by their slots and positions: it is asked for no other. `gaps`: its keys may have holes, where sequences are sent back with rows it has
         /// not read.
         pub unread: Vec<(usize, usize)>,
+        /// The rows of the last pass (each a slot and a position), and what the head does with those of the steps to come: as the executor's, the fake holds the last pass's rows and, of steps the head
+        /// reads later, every pass's (`unread`).
+        pub last_ran: Vec<(usize, usize)>,
+        pub how: Following,
         pub gaps: bool,
         /// How long each of its passes takes.
         pub follow_takes: std::time::Duration,
@@ -10661,6 +10687,8 @@ pub(crate) mod tests {
                 followed: vec![Vec::new(); slots],
                 follows: Vec::new(),
                 unread: Vec::new(),
+                last_ran: Vec::new(),
+                how: Following::Not,
                 gaps: false,
                 follow_takes: std::time::Duration::ZERO,
                 guessed: 0,
@@ -10717,6 +10745,7 @@ pub(crate) mod tests {
                 assert_eq!(self.loading[s as usize], 0, "a step of slot {s}, whose copy back is not done");
             }
             self.beside_copies += self.loading.iter().any(|&l| l > 0) as usize;
+            self.last_ran.clear();
         }
         fn put(&mut self, slot: &[i32], start: usize, tokens: &[u32]) -> u32 {
             assert_eq!(slot.len(), 1, "a slot step's pages are its slot");
@@ -10744,7 +10773,11 @@ pub(crate) mod tests {
                 self.asked.clear();
             }
             if self.head > 0 {
-                self.unread.extend((start..start + tokens.len()).map(|p| (slot[0] as usize, p)));
+                let ran = (start..start + tokens.len()).map(|p| (slot[0] as usize, p));
+                if self.how == Following::Later {
+                    self.unread.extend(ran.clone());
+                }
+                self.last_ran.extend(ran);
             }
             let room = &mut self.rooms[slot[0] as usize];
             assert_eq!(room.len(), start, "tokens at {start} where the slot holds {}", room.len());
@@ -10991,6 +11024,7 @@ pub(crate) mod tests {
         }
         fn following(&mut self, how: Following) {
             self.behind += (how == Following::Behind) as usize;
+            self.how = how;
             if how != Following::Later {
                 self.unread.clear();
             }
@@ -11005,7 +11039,8 @@ pub(crate) mod tests {
                     self.followed[slot].clear();
                 }
                 assert!(self.gaps || self.followed[slot].len() == q.pos, "slot {slot}: the head's rows have a hole or run twice");
-                if let Some(p) = (q.pos..n).find(|&p| !self.unread.contains(&(slot, p))) {
+                let held = if self.unread.is_empty() { &self.last_ran } else { &self.unread };
+                if let Some(p) = (q.pos..n).find(|&p| !held.contains(&(slot, p))) {
                     return Err(Error(format!("a draft head's row at {p} of slot {slot}, which no step ran since it read last")));
                 }
                 assert!(
@@ -11024,6 +11059,7 @@ pub(crate) mod tests {
                 }
                 out.push(toks);
             }
+            self.unread.clear();
             Ok(out)
         }
         fn draft_rows(&self, _rows: usize, _prompt: bool) -> usize {

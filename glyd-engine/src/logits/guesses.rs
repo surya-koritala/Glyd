@@ -65,11 +65,21 @@ pub(super) fn replies_of(
     wait: usize,
     salt: u64,
 ) -> Result<Vec<Vec<u32>>> {
+    replies_after(s, asks, salt, |s, _| (0..wait).try_for_each(|_| s.tick()))
+}
+
+/// `replies_of`, with `after` run once each request is given to the scheduler (its place in `asks`), before the next one is.
+fn replies_after(
+    s: &mut crate::sched::Sched<&mut dyn crate::sched::ModelStep>,
+    asks: &[(Vec<u32>, crate::sched::Reply)],
+    salt: u64,
+    mut after: impl FnMut(&mut crate::sched::Sched<&mut dyn crate::sched::ModelStep>, usize) -> Result<()>,
+) -> Result<Vec<Vec<u32>>> {
     use crate::sched::{Ev, Finish, Submit};
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     let mut rx = Vec::new();
-    for (p, reply) in asks {
+    for (i, (p, reply)) in asks.iter().enumerate() {
         let (tx, r) = std::sync::mpsc::channel();
         s.submit(Submit {
             prompt: p.clone(),
@@ -86,9 +96,7 @@ pub(super) fn replies_of(
             images: Vec::new(),
         });
         rx.push(r);
-        for _ in 0..wait {
-            s.tick()?;
-        }
+        after(s, i)?;
     }
     while !s.idle() {
         s.tick()?;
@@ -308,6 +316,101 @@ fn replies_at_once(
     salt: u64,
 ) -> Result<Vec<Vec<u32>>> {
     replies_of(s, &ps.iter().map(|p| (p.clone(), reply.clone())).collect::<Vec<_>>(), wait, salt)
+}
+
+/// The draft head with as many guesses as pay, which the scheduler finds by trials of plain steps whose rows the head reads after them (`sched::Trial`), on the engine `e` as a server has it: one sequence,
+/// all of `prompts` at once, and the last of them come in the middle of a trial. The replies are those with no guess, held for one alone where `one_exact` and at once where `exact`; beside a prompt
+/// that comes they are counted, as with no head. A run that met no trial says nothing of one, and fails; so does one where the head lacked a row it was to read. The requests are of the model and of
+/// its first `adapters` adapters in turn, and each is held to the one of its own adapter too (`of_their_adapters`). How many failed.
+fn as_many_as_pay(case: &str, e: &mut Dyn, prompts: &[Vec<u32>], adapters: u32, [one_exact, exact]: [bool; 2]) -> Result<usize> {
+    use crate::conv::Gen;
+    use crate::sched::{Reply, Sched};
+    let (mut fails, all) = (0, prompts.len());
+    let beside = if adapters > 0 { " with adapters" } else { "" };
+    let ask = |u: usize, adapter: u32, no_draft: bool| {
+        let params = crate::sampler::Params { temperature: 0.0, no_draft, ..Default::default() };
+        (prompts[u].clone(), Reply { params, max_new: 48, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter })
+    };
+    let own = |u: usize| u as u32 % (adapters + 1);
+    // (each prompt alone with no guess, by the model and by every adapter: what a user of its own has)
+    let mut alone = Vec::new();
+    for u in 0..if adapters > 0 { all } else { 0 } {
+        let mut by = Vec::new();
+        for a in 0..=adapters {
+            let Some((slots, step)) = e.as_step(all)? else { return err(format!("{case}: no scheduler's step")) };
+            by.extend(replies_of(&mut Sched::new(step, slots).keeping(false), &[ask(u, a, true)], 0, 0)?);
+        }
+        alone.push(by);
+    }
+    for (n, comes) in [(1, false), (all, false), (all, true)].into_iter().take(if all > 1 { 3 } else { 1 }) {
+        let mut runs = Vec::new();
+        for no_draft in [true, false] {
+            let asks: Vec<(Vec<u32>, Reply)> = (0..n).map(|u| ask(u, own(u), no_draft)).collect();
+            let Some((slots, step)) = e.as_step(all)? else { return err(format!("{case}: no scheduler's step")) };
+            let mut s = Sched::new(step, slots).keeping(false);
+            let mut met = !comes;
+            let got = replies_after(&mut s, &asks, 0, |s, i| {
+                // (the others are read and decode, until a trial has begun and two of its steps have run)
+                let mut left = if comes && i + 2 == n { 40 } else { 0 };
+                while left > 0 && !s.in_trial() {
+                    s.tick()?;
+                    left -= 1;
+                }
+                if left > 0 {
+                    s.tick()?;
+                    s.tick()?;
+                    met = s.in_trial();
+                }
+                Ok(())
+            })?;
+            runs.push((got, met, s.stats));
+        }
+        let (plain, (got, met, stats)) = (&runs[0].0, &runs[1]);
+        let same = got.iter().zip(plain).filter(|(a, b)| a == b).count();
+        let held = if n == 1 { one_exact } else { exact && !comes };
+        let word = match same == n {
+            _ if stats.trials == 0 || !met || stats.follow_lost > 0 => "FAIL",
+            true => "PASS",
+            false if held => "FAIL",
+            false => "COUNTED",
+        };
+        fails += (word == "FAIL") as usize;
+        println!(
+            "{word} {case}: as many guesses as pay{beside}, {n} at once{}: {same} of {n} replies those with no guess; {} trials of plain steps, {} sequences whose rows the head lacked, {} of {} guesses kept",
+            if comes { ", the last come in a trial" } else { "" },
+            stats.trials,
+            stats.follow_lost,
+            stats.drafts[2],
+            stats.drafts[1]
+        );
+        if adapters > 0 {
+            let which = format!("{n} at once{}", if comes { ", the last come in a trial" } else { "" });
+            fails += of_their_adapters(case, &which, got, &alone, own, held);
+        }
+    }
+    Ok(fails)
+}
+
+/// Each of the replies `got` is its own adapter's, guesses or not: `alone[u][a]` is prompt `u`'s reply by adapter `a` (0: the model's) asked alone with no guess, and `own(u)` the one request `u`
+/// named. Where the steps' rows have the bits of their own passes (`held`) the reply is that one, token for token. Elsewhere two rounded otherwise may part, and then no other adapter's reply is
+/// followed for longer. A prompt to which two adapters reply the same tells them not apart, and fails. How many failed (1 or none).
+fn of_their_adapters(case: &str, which: &str, got: &[Vec<u32>], alone: &[Vec<Vec<u32>>], own: impl Fn(usize) -> u32, held: bool) -> usize {
+    let with = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (mut whole, mut theirs, mut apart) = (0, 0, 0);
+    for (u, (g, by)) in got.iter().zip(alone).enumerate() {
+        let mine = own(u) as usize;
+        let others = || by.iter().enumerate().filter(|(a, _)| *a != mine).map(|(_, x)| x);
+        whole += (*g == by[mine]) as usize;
+        theirs += others().all(|x| with(g, &by[mine]) >= with(g, x)) as usize;
+        apart += others().all(|x| *x != by[mine]) as usize;
+    }
+    let n = got.len();
+    let ok = apart == n && if held { whole == n } else { theirs == n };
+    println!(
+        "{} {case}: as many guesses as pay with adapters, {which}: {whole} of {n} replies those of their own adapter alone, {theirs} no nearer to another's; {apart} of {n} prompts tell the adapters apart",
+        if ok { "PASS" } else { "FAIL" }
+    );
+    !ok as usize
 }
 
 /// Replies that end at the last places of a context, with guesses in the steps' rows up to there (`users_guessed`): the engine `e` of a short context, one sequence and `users` at once, the replies
@@ -811,6 +914,15 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         );
     }
     drop(s);
+    if let (By::Head(k), Some(dir)) = (who, dir) {
+        fails += as_many_as_pay(case, &mut e, &prompts, 0, [own_bits, exact])?;
+        // (and with adapters, whose steps are not launched ahead: the head guesses for their requests too, by the model's own matrices)
+        let adapters = crate::loracheck::random_adapters(dir, &dir.join("adapters"), 2)?;
+        let chunk = crate::sched::ModelStep::chunk(&e);
+        let mut adapted = load_drafting_dyn(case, dir, &DynOpts { chunk, ..o }, k)?;
+        adapted.adapt(dir, &crate::runtime::config::ModelConfig::load(dir)?, &adapters, crate::lora::Pool::default())?;
+        fails += as_many_as_pay(case, &mut adapted, &prompts, adapters.len() as u32, [own_bits, exact])?;
+    }
     let own = e.lookup_stats();
     if who == By::Lookup {
         fails += drawn_as_with_no_drafts(case, &mut e, users, &prompts, &greedy, [own_bits, exact])?;

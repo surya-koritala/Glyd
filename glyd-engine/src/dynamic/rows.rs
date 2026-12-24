@@ -3622,7 +3622,7 @@ impl Dyn {
         }
         if jobs.is_empty() {
             // SAFETY: the step's work is queued, its rows from row 0 on, none of them moved (each is sampled, in order); the next step's is not.
-            unsafe { self.keep_for_later(rows.iter().enumerate().map(|(row, r)| (r.pages[0] as usize, row, r.pos, 1)))? };
+            unsafe { self.keep_for_later(rows.iter().enumerate().map(|(row, r)| (r.pages[0] as usize, row, r.pos, 1)), false)? };
         }
         if graph {
             lasts.clear();
@@ -4371,6 +4371,9 @@ impl ModelStep for Dyn {
     }
     fn follow(&mut self, seqs: &[crate::sched::Followed]) -> Result<Vec<Vec<u32>>> {
         self.follow_rows(seqs)
+    }
+    fn follow_lost(&mut self) -> u64 {
+        self.rows_lost()
     }
     fn following(&mut self, how: crate::sched::Following) {
         self.set_following(how)

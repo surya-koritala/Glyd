@@ -83,6 +83,8 @@ pub(super) struct Follows {
     /// The rows of the steps the head reads later (`Following::Later`), and their states, a step's after those of the step before.
     later: Vec<Run>,
     kept: Buf,
+    /// The sequences left out of a pass of the head because one of their rows was kept nowhere, since the scheduler asked last.
+    lost: std::cell::Cell<u64>,
     /// What the head does with the rows of the step to come (`ModelStep::following`), and, once a step with the first pass queued behind it is read, the token chosen after each of its rows with the
     /// head's guess after that one: None where no pass was queued behind the last step.
     how: Following,
@@ -232,6 +234,7 @@ impl Dyn {
             moved: false,
             later: Vec::new(),
             kept: Buf::new(self.chunk * self.big.d.hidden * 2)?,
+            lost: Default::default(),
             how: Following::Not,
             read: None,
             queue,
@@ -291,6 +294,11 @@ impl Dyn {
         self.follows.as_ref().is_some_and(|f| f.queue.is_some())
     }
 
+    /// `ModelStep::follow_lost`.
+    pub(super) fn rows_lost(&self) -> u64 {
+        self.follows.as_ref().map_or(0, |f| f.lost.take())
+    }
+
     /// `ModelStep::following`.
     pub(super) fn set_following(&mut self, how: Following) {
         if let Some(f) = &mut self.follows {
@@ -310,11 +318,12 @@ impl Dyn {
         self.follows.as_ref().is_some_and(|f| matches!(f.how, Following::Landed | Following::Behind))
     }
 
-    /// The states of the step just queued, `ran` its rows from row 0 on, kept for the head to read later where the scheduler asked for that (`Following::Later`).
+    /// The states of the pass just queued, `ran` its rows from row 0 on, kept for the head to read later where the scheduler asked for that (`Following::Later`: steps of a trial, which hold no
+    /// prompt, for one that comes ends the trial before its first step). `moved`: the pass moved some rows for the LM head, and its states are read where they were kept before that (`Follows::states`).
     ///
     /// # Safety
-    /// The model's state slot holds the step's rows (its work is queued on the engine's stream, and the next step's is not).
-    pub(super) unsafe fn keep_for_later(&mut self, ran: impl Iterator<Item = Run>) -> Result<()> {
+    /// The model's state slot, or the kept one, holds the pass's rows (its work is queued on the engine's stream, and the next pass's is not).
+    pub(super) unsafe fn keep_for_later(&mut self, ran: impl Iterator<Item = Run>, moved: bool) -> Result<()> {
         let Some(from) = self.draft.as_ref().map(|dr| self.big.slot(head::state(&dr.p.d))) else { return Ok(()) };
         let (s, w) = (self.dev.stream, self.big.d.hidden * 2);
         let Some(f) = self.follows.as_mut().filter(|f| f.how == Following::Later) else { return Ok(()) };
@@ -326,7 +335,7 @@ impl Dyn {
         if (at + n) * w > f.kept.bytes {
             return err(format!("{} rows for a draft head to read later, where {} are kept", at + n, f.kept.bytes / w));
         }
-        copy_d2d_async(f.kept.ptr + (at * w) as u64, from, n * w, s)
+        copy_d2d_async(f.kept.ptr + (at * w) as u64, if moved { f.states.ptr } else { from }, n * w, s)
     }
 
     /// The draws of the last pass's `rows` head rows that the scheduler asked of the step (`ModelStep::draw_rows`) queued after its head: each in the place of its row's largest logit's token. Whether
@@ -411,8 +420,11 @@ impl Dyn {
         Ok(())
     }
 
-    /// A pass of the model ran `ran`'s rows; `moved`: it moved some to its end for the LM head. Nothing where no head follows.
+    /// A pass of the model ran `ran`'s rows; `moved`: it moved some to its end for the LM head. Nothing where no head follows. Each pass of a step that is not launched ahead comes by here, so its rows
+    /// are kept here where the head reads them later.
     pub(super) fn pass_ran(&mut self, ran: Vec<Run>, moved: bool) -> Result<()> {
+        // SAFETY: the pass's work is queued on the engine's stream, and no other's is since.
+        unsafe { self.keep_for_later(ran.iter().copied(), moved)? };
         if let Some(f) = &mut self.follows {
             (f.ran, f.moved, f.read) = (ran, moved, None);
         }
@@ -456,17 +468,21 @@ impl Dyn {
         let (mut rows, mut next, mut last) = (Vec::new(), Vec::new(), Vec::new());
         for (i, q) in seqs.iter().enumerate() {
             let slot = q.slot as usize;
-            for (j, &t) in q.next.iter().enumerate() {
-                let p = q.pos + j;
-                let Some(row) = row_of(ran, slot, p) else {
-                    return err(format!("a draft head's row at {p} of sequence {slot}, which the last step did not run"));
-                };
-                rows.push((row, slot, p));
-                next.push(t);
-            }
+            let own: Option<Vec<_>> = (q.pos..q.pos + q.next.len()).map(|p| row_of(ran, slot, p).map(|row| (row, slot, p))).collect();
+            let Some(own) = own else {
+                // (a row nobody kept: a fault of who was to keep it, and no reason to end the step for all its sequences. This one is left out and counted (`ModelStep::follow_lost`): it has no guess,
+                // and later ones that read the hole in the head's keys are guesses all the same)
+                f.lost.set(f.lost.get() + 1);
+                continue;
+            };
+            rows.extend(own);
+            next.extend_from_slice(q.next);
             if want[i] > 0 && !q.next.is_empty() {
                 last.push((i, rows.len() - 1));
             }
+        }
+        if rows.is_empty() {
+            return Ok(vec![Vec::new(); seqs.len()]);
         }
         if !later && rows.windows(2).any(|r| r[0].0 >= r[1].0) {
             return err("a draft head's rows in another order than the step's");
