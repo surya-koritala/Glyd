@@ -923,6 +923,15 @@ enum Sent {
     TakenBack = 3,
 }
 
+/// A step as it was launched (`Sched::steps`), in the order of its rows: each row that decodes, its sequence and position; each prompt's piece, its sequence, its first position, its
+/// tokens and whether it ends the prompt.
+#[cfg(feature = "dev")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StepMade {
+    pub rows: Vec<(u64, usize)>,
+    pub jobs: Vec<(u64, usize, usize, bool)>,
+}
+
 /// How a sequence sent back for room gives its cache up (docs/design/runtime.md section 5, "Preemption").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwapMode {
@@ -1946,6 +1955,9 @@ pub struct Sched<B: ModelStep> {
     flight: Option<Flight>,
     /// A check's texts, from which the sequences that begin one are guessed and not from their own tokens (`knowing`).
     known: Vec<Vec<u32>>,
+    /// A check's record of each step launched (`swapcheck`: the same steps run again where nothing is swapped); None: not kept.
+    #[cfg(feature = "dev")]
+    pub(crate) steps: Option<Vec<StepMade>>,
     /// A check's record of every token chosen, with its sample's logit, by sequence (`recording`): two runs compared logit for logit.
     pub chosen: Option<Vec<(u64, u32, f32)>>,
     /// A check's record of what the draft head guessed and the tokens it followed (`recording`).
@@ -2179,6 +2191,8 @@ impl<B: ModelStep> Sched<B> {
             exact,
             replay,
             flight: None,
+            #[cfg(feature = "dev")]
+            steps: None,
             chosen: None,
             guessed: None,
             known: Vec::new(),
@@ -5727,6 +5741,13 @@ impl<B: ModelStep> Sched<B> {
         self.be.procs(procs);
         self.be.draws(&asks);
         let kv = rows.iter().map(|r| r.pos as u64 + 1).sum();
+        #[cfg(feature = "dev")]
+        if let Some(steps) = self.steps.as_mut() {
+            steps.push(StepMade {
+                rows: plan.rows.iter().zip(&rows).map(|(r, row)| (r.id, row.pos)).collect(),
+                jobs: picks.iter().zip(&jobs).map(|(p, j)| (p.0, j.start, j.tokens.len(), j.last)).collect(),
+            });
+        }
         let l = self.be.launch(&rows, &jobs)?;
         drop((rows, jobs));
         Ok(Flight { l, rows: plan.rows, picks, used: plan.used, kv, t, t0, on_device, drawn, how })

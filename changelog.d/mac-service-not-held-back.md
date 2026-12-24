@@ -1,0 +1,1 @@
+- On a Mac the service is no longer held back as housekeeping by launchd: a model it serves writes as fast as one started in a terminal. A service that is already installed gets this with `glyd service install` once more.

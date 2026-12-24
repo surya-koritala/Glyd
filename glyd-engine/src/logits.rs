@@ -16,6 +16,7 @@ mod exact;
 mod guess_room;
 mod guesses;
 mod judge;
+mod written;
 
 use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
@@ -11402,6 +11403,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
 const USERCHECK_FLAGS: &[&str] = &[
     "chunk",
     "ctx",
+    "cut-back",
     "device-plan",
     "dir",
     "draft",
@@ -14517,6 +14519,9 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     if let Some(limit) = crate::kv_host::asked(a).map_err(|r| Error(r.what))? {
         return users_from_host(case, level, users, a.num("tokens", 20usize)?, a.has("kv12"), a.has("lookup"), limit);
+    }
+    if a.has("cut-back") {
+        return written::users_cut_back(case, level, users);
     }
     if a.has("lookup") || a.has("draft-model") {
         let by = if a.has("draft-model") { By::Model } else { By::Lookup };
