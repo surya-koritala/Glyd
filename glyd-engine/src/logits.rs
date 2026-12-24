@@ -11692,7 +11692,8 @@ fn replies_at_once(
 
 /// Replies that end at the last places of a context, with guesses in the steps' rows up to there (`users_guessed`): the engine `e` of a short context, one sequence and `users` at once, the replies
 /// ending where the last token fills the context and one and two before it, then the same prompts asked for more than the context holds, which the scheduler ends one token after it. Guessed from the
-/// replies themselves, so that the guesses run to the end of each. The replies are those with no guesses: held where the steps' rows are their own passes' (`exact`), else counted. How many failed.
+/// replies themselves, so that the guesses run to the end of each. The replies are those with no guesses: held where the steps' rows are their own passes' (`exact`), else counted. One sequence alone
+/// whose step has no row for a guess drafts by itself, not from what it is given: its replies are held the same, and no guess has to be kept. How many failed.
 fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, exact: bool) -> Result<usize> {
     use crate::conv::Gen;
     let (ctx, tokens, vocab) = (crate::sched::ModelStep::window(e), 32, e.desc().vocab as u32);
@@ -11700,6 +11701,7 @@ fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, e
         return err(format!("{case}: not {users} sequences at once beside its draft head"));
     }
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+    let rides_alone = step.draft_rows(1, false) > 1;
     let mut s = crate::sched::Sched::new(step, slots).keeping(false);
     if k.is_some() {
         s.heads_most(k);
@@ -11734,15 +11736,17 @@ fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, e
             let kept = s.stats.drafts[2] - before[2];
             // (the guesses are given: none kept is no check, where the replies are held as where they are counted)
             let word = match (same == of, exact) {
-                _ if kept == 0 => "FAIL",
+                _ if kept == 0 && (n > 1 || rides_alone) => "FAIL",
+                (true, _) if kept == 0 => "NOT GUESSED",
                 (true, _) => "PASS",
                 (false, true) => "FAIL",
                 (false, false) => "COUNTED",
             };
             fails += (word == "FAIL") as usize;
             println!(
-                "{word} {case}: guessed {said}, {n} at once in a context of {ctx}: {same} of {of} replies those with no drafts, {kept} of {} drafts kept",
-                s.stats.drafts[1] - before[1]
+                "{word} {case}: guessed {said}, {n} at once in a context of {ctx}: {same} of {of} replies those with no drafts, {kept} of {} drafts kept{}",
+                s.stats.drafts[1] - before[1],
+                if n > 1 || rides_alone { "" } else { " (no places for one row's guesses here: one alone drafts by itself)" }
             );
         }
     }
