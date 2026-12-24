@@ -235,7 +235,7 @@ impl Log {
             q
         };
         let oldest = q.batches.front().map_or(1, |b| b.seq);
-        (q.batches.iter().filter(|b| b.seq > after).cloned().collect(), after + 1 < oldest, newest(&q))
+        (q.batches.iter().filter(|b| b.seq > after).cloned().collect(), after.saturating_add(1) < oldest, newest(&q))
     }
 
     /// The batches after `after` as the endpoint gives them (the schema above; `replay`), waiting up to `wait` for one where there is none yet.
@@ -281,6 +281,8 @@ mod tests {
         let (b, gap, next) = log.since(1, Duration::ZERO);
         assert_eq!((b.iter().map(|x| x.seq).collect::<Vec<_>>(), gap, next), (vec![2, 3], false, 3));
         assert_eq!(log.since(3, Duration::ZERO).0.len(), 0);
+        let (b, gap, _) = log.since(u64::MAX, Duration::ZERO);
+        assert_eq!((b.len(), gap), (0, false), "a reader past every number missed nothing");
     }
 
     /// The log keeps the last batches; a reader behind them is told it missed some.
