@@ -9907,6 +9907,59 @@ mod tests {
         }
     }
 
+    /// The steps and rows `served_at_once` counts are its own scheduler's: another one is at work in the process meanwhile, one sequence at a time, and writes its
+    /// counts to the process's context at each of its rounds. None of the runs is then said to have served its four prompts one after the other.
+    #[test]
+    fn rows_served_at_once_are_counted_apart_from_another_scheduler() {
+        use crate::sched::{tests::Fake, Sched, Submit};
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let prompts: Vec<Vec<u32>> = (0..4).map(|k| token_list(3 + 4 * k, 64, 7 * k)).collect();
+        let reply = crate::sched::Reply {
+            params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+            max_new: 8,
+            ignore_eos: true,
+            logprobs: None,
+            stop_ids: Vec::new(),
+            progress: false,
+            adapter: 0,
+        };
+        let (stop, rounds) = (AtomicBool::new(false), std::sync::atomic::AtomicU64::new(0));
+        let runs: Vec<Result<Vec<String>>> = std::thread::scope(|t| {
+            let other = t.spawn(|| {
+                while !stop.load(Relaxed) {
+                    let mut s = Sched::new(Fake::new(64, 32), 1).keeping(false);
+                    let (out, _reads) = std::sync::mpsc::channel();
+                    s.submit(Submit {
+                        prompt: prompts[3].clone(),
+                        reply: reply.clone(),
+                        out,
+                        abort: Default::default(),
+                        resumed: Default::default(),
+                        cached: Default::default(),
+                        created: Default::default(),
+                        salt: 0,
+                        pin: 0,
+                        priority: 0,
+                        key: 0,
+                        images: Vec::new(),
+                    });
+                    while !s.idle() && s.tick().is_ok() {
+                        rounds.fetch_add(1, Relaxed);
+                    }
+                }
+            });
+            // (both at work: the first runs wait for the other's first rounds)
+            while rounds.load(Relaxed) < 10 && !other.is_finished() {
+                std::thread::yield_now();
+            }
+            let runs = (0..500).map(|_| served_at_once(&mut Fake::new(64, 32), 4, &prompts, &reply, false, false, None).map(|(_, fails)| fails)).collect();
+            stop.store(true, Relaxed);
+            runs
+        });
+        let said: Vec<String> = runs.into_iter().flat_map(|r| r.unwrap()).collect();
+        assert!(said.is_empty(), "{} of 500 runs: {}", said.len(), said[0]);
+    }
+
     /// usercheck --ref's holding, on a step that is the reference itself: four prompts asked at once through the scheduler share its decode steps, and
     /// every row it served is the reference's run of that sequence alone (a model loaded once, each sequence from a fresh state), bit for bit, on the
     /// step's own choices of experts. One logit of one row moved past the kind's bound fails, named by its sequence and row; one moved within it holds;
@@ -15755,7 +15808,8 @@ pub(crate) fn served_at_once(
 ) -> Result<(Vec<Served>, Vec<String>)> {
     use crate::sched::{Ev, Finish, Sched, Submit};
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    let mut s = Sched::new(step, k).keeping(false).recording_rows(true).tracing_choices(taking);
+    // (a context of its own: the process's, whose counts were read here, is written by every other scheduler at work in it)
+    let mut s = Sched::new(step, k).in_context(crate::runtime::context::Context::new()).keeping(false).recording_rows(true).tracing_choices(taking);
     if let Some(f) = forced {
         s = s.forcing(f.to_vec());
     }

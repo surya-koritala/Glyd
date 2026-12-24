@@ -1214,6 +1214,9 @@ pub(crate) struct StepRoom {
     chunk: u64,
     /// The parts kernel's partial sums of a round of one sequence's guesses. What it keeps to go back in, for a model with recurrent states, a plan counts apart (`super::guess_room`).
     round: u64,
+    /// The room for a prompt's log-probabilities (src/dynamic/score.rs). Counted on each GPU of several too, where a model cut over them makes none: a plan is given each GPU's
+    /// room before it knows how many it takes.
+    score: u64,
     guesses: Guesses,
 }
 
@@ -1260,6 +1263,7 @@ impl StepRoom {
             kv_heads: attns().filter(|a| a.lib_decode()).map(super::AttnOp::kv_heads).max().unwrap_or(1),
             chunk: (d.widths.iter().sum::<usize>() * chunk * 2 + widest) as u64,
             round: StepRoom::parts(d.heads(), super::VERIFY_ROWS) as u64,
+            score: super::score::most_bytes(d.vocab, d.hidden, chunk) as u64,
             guesses: Guesses::of(d, if may_hold_more(d) { crate::skinny::MOST_ROWS } else { EXACT_ROWS }),
         }
     }
@@ -1273,6 +1277,7 @@ impl StepRoom {
             kv_heads: c.kv_heads,
             chunk,
             round: StepRoom::parts((c.heads, c.head_dim), super::VERIFY_ROWS) as u64,
+            score: super::score::most_bytes(c.vocab, c.hidden, crate::plan::LOSSY_CHUNK) as u64,
             guesses: Guesses::InSteps { most: crate::skinny::MOST_ROWS, beside: usize::MAX },
         }
     }
@@ -1293,11 +1298,7 @@ impl StepRoom {
         // (12-bit pages are not drafted on, `lookup_refusal`)
         let lookup = lookup && !pages;
         let rows = step_rows(users, lookup.then_some(self.guesses));
-        let splits = self.splits(ctx);
-        // (the logits of a scored prompt's rows, where the step has fewer: src/dynamic/score.rs. Counted on each GPU of several too, where a model cut over them holds none: a plan is given
-        // each GPU's room before it knows how many it takes)
-        let scored = super::score::logits_bytes(self.vocab, super::score::ROWS, rows) as u64;
-        STEP_SMALL + self.chunk + scored + if lookup { self.round } else { 0 } + self.rows_bytes(rows, splits, pages)
+        STEP_SMALL + self.chunk + self.score + if lookup { self.round } else { 0 } + self.rows_bytes(rows, self.splits(ctx), pages)
     }
 
     /// The parts a head's keys of a context of `ctx` tokens are cut into in the decode's attention, on a GPU of the most processors.
