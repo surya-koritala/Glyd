@@ -93,6 +93,7 @@ pub mod dynamic;
 pub mod embed;
 pub mod engine_api;
 pub mod entry;
+pub mod experts_core;
 pub mod f8;
 #[cfg(test)]
 mod families;

@@ -238,6 +238,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "cpuexperts" => glyd_engine::cpu_bench::run(a),
         "glmfmtcheck" => glyd_engine::cpu_cb::check_formats(Path::new(a.need(1, "FIXTURE_DIR")?)),
         "cb2prefill" => glyd_engine::cb2_prefill::run(a),
+        "expertsbench" => glyd_engine::experts_core::run(a),
         "skinnybench" => glyd_engine::skinny::run(a),
         "prodbench" => glyd_engine::dynamic::prodbench(a),
         "prodcheck" => glyd_engine::dynamic::prodcheck(a),
