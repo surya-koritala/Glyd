@@ -96,6 +96,7 @@ use crate::weights::{choose_layout, ordered, upload_bytes, Item, Layout, PackBuf
 pub use attn::AttnOp;
 use glyd_gpu::safetensors::Checkpoint;
 pub use mla::{Cand, IdxKeys, IdxPick, IdxScore, KeyNorm, MlaIn, MlaIndexer, MlaOp, PickTrace};
+pub(crate) use places::SHARE as GUESS_SHARE;
 #[cfg(feature = "dev")]
 pub(crate) use rows::EXACT_ROWS;
 use std::path::Path;
@@ -2426,6 +2427,8 @@ pub struct Dyn {
     pending: Option<(usize, usize)>,
     /// A verify pass's decode attention parts (VERIFY_ROWS rows; made at the first one): scratch, shared by the sequences.
     vpart: Option<Buf>,
+    /// Whether `verify` is the engine's one room (`make_guess_room`), whichever sequence is selected; else it is the selected sequence's own.
+    one_room: bool,
     /// The sequences this engine holds (`add_seqs`): None at `seq`, the one in the fields above (kc, vc, states, n, pending, verify, graph); `select` swaps another in.
     seqs: Vec<Option<Seq>>,
     seq: usize,
@@ -2765,6 +2768,10 @@ fn handed_over(d: &ModelDesc) -> Vec<(Slot, usize)> {
 /// tiered layout's step kernel to 8 rows), so each row's sums are a step's. Checked bit for bit on linnet only; the range worker refuses verify on other levels.
 pub const VERIFY_ROWS: usize = 8;
 
+/// The sequences whose replies a round of their own drafted (`Dyn::lookup_round`), a bit each: `usercheck --lookup` holds the memory of several of them to that of one.
+#[cfg(feature = "dev")]
+pub(crate) static DRAFTED_ALONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A step of rows that decode as a graph: its rows (padded), the graph, the events in it (`--prof`), its attention's decode calls and its replays (`usercheck` counts them).
 struct RowsGraph {
     rows: usize,
@@ -2896,11 +2903,21 @@ fn verify_sizes(d: &ModelDesc, mine: std::ops::Range<usize>) -> VerifySizes {
 }
 
 impl VerifySizes {
-    /// All a round of one sequence's guesses makes for the description `d`: these, the copy of the states, and the parts kernel's partial sums.
+    /// All a round of one sequence's guesses keeps to go back in, for the description `d`: these and the copy of the states.
     fn bytes(&self, d: &ModelDesc) -> usize {
         let kept: usize = [&self.keep, &self.kda, &self.ngram, &self.comp].iter().flat_map(|v| v.iter().flatten()).sum();
-        kept + d.states.iter().map(|&b| b.max(4)).sum::<usize>() + rows::StepRoom::parts(d.heads(), VERIFY_ROWS)
+        kept + d.states.iter().map(|&b| b.max(4)).sum::<usize>()
     }
+}
+
+/// What the room of a round of guesses takes for the whole model `d` (`Dyn::make_guess_room`), as the plan counts it: a copy of one sequence's recurrent states and the rows they are run
+/// again from. 0 for a model with no such states, and for one whose rounds are not gone back in (`unverifiable_op`). The attention's parts for a round's rows are not in it: they are of
+/// the engine's work, as a step's are.
+pub(crate) fn guess_room(d: &ModelDesc) -> u64 {
+    if d.states.is_empty() || unverifiable_op(d).is_some() {
+        return 0;
+    }
+    verify_sizes(d, 0..d.layers.len()).bytes(d) as u64
 }
 
 /// The slots `Dyn::trace_ops` records after each operation: the blocks' input and output, the residual's streams and the mixers' and gated residuals' own.
@@ -3839,6 +3856,7 @@ impl Dyn {
             head_routes: std::cell::RefCell::new(None),
             pending: None,
             vpart: None,
+            one_room: false,
             seqs: vec![None],
             seq: 0,
             snaps: Vec::new(),
@@ -5611,8 +5629,11 @@ impl Dyn {
                 self.big.d.family
             ));
         }
-        // (the copy below is this pass's: an earlier one is gone)
+        // (the copy below is this pass's: an earlier one is gone, another sequence's too where they share the room)
         self.pending = None;
+        if self.one_room {
+            self.seqs.iter_mut().flatten().for_each(|s| s.pending = None);
+        }
         if n > 1 {
             if self.verify.is_none() {
                 self.verify = Some(self.verify_room()?);
@@ -5621,7 +5642,7 @@ impl Dyn {
                 v.tokens = tokens.to_vec();
             }
             if self.vpart.is_none() {
-                self.vpart = Some(Buf::new(rows::StepRoom::parts(self.big.d.heads(), VERIFY_ROWS))?);
+                self.vpart = Some(self.verify_part()?);
             }
             self.keep_states()?;
             self.verifying.set(true);
@@ -5796,6 +5817,27 @@ impl Dyn {
         Ok(Verify { snap, keep: made(z.keep)?, kda: made(z.kda)?, ngram: made(z.ngram)?, comp: made(z.comp)?, tokens: Vec::new() })
     }
 
+    /// The decode attention parts of a verify pass's rows.
+    fn verify_part(&self) -> Result<Buf> {
+        Buf::new(rows::StepRoom::parts(self.big.d.heads(), VERIFY_ROWS))
+    }
+
+    /// The bytes of `make_guess_room`'s room that the plan counts (`guess_room`).
+    pub fn guess_room(&self) -> u64 {
+        guess_room(&self.big.d)
+    }
+
+    /// The room in which a round of guesses is checked and gone back in, made once for the whole engine: each round of the scheduler's checks its guesses and goes back in the same call
+    /// (`lookup_round`, `spec_round_head`), so no two sequences need it at a time. A session of a model split over machines goes back in a later call, with others' between: each has
+    /// a room of its own, made at its first round (`verify_rows`). Made at the start and counted in the plan (`guess_room`), so a server's memory is what it was when it was ready.
+    pub fn make_guess_room(&mut self) -> Result<()> {
+        if unverifiable_op(&self.big.d).is_none() && !self.one_room {
+            (self.verify, self.vpart) = (Some(self.verify_room()?), Some(self.verify_part()?));
+            self.one_room = true;
+        }
+        Ok(())
+    }
+
     /// Room for `k` more sequences beside the one in use (each its own keys and values for the context, its states, its graph captured on them; the
     /// activations and workspaces stay shared): `select` picks the one the next passes run on. A description every operation of which keeps a sequence's
     /// data in its rings and states (`rows::one_sequence_op`), with no draft model; after `set_head_rows`.
@@ -5876,7 +5918,9 @@ impl Dyn {
         std::mem::swap(&mut self.states, &mut s.states);
         std::mem::swap(&mut self.n, &mut s.n);
         std::mem::swap(&mut self.pending, &mut s.pending);
-        std::mem::swap(&mut self.verify, &mut s.verify);
+        if !self.one_room {
+            std::mem::swap(&mut self.verify, &mut s.verify);
+        }
         std::mem::swap(&mut self.graph, &mut s.graph);
         std::mem::swap(&mut self.gmarks, &mut s.gmarks);
         self.seqs[self.seq] = Some(s);
@@ -6131,6 +6175,7 @@ impl Dyn {
         if let Some(why) = self.lookup_refusal() {
             return Err(why);
         }
+        self.make_guess_room().map_err(|e| format!("the GPU has no memory for the room in which a wrong guess is taken back ({})", e.msg))?;
         self.lookup = Some(d);
         Ok(())
     }
@@ -6229,18 +6274,6 @@ impl Dyn {
         if drafts.is_empty() {
             return Ok(None);
         }
-        // (the pass's room, made once: where the GPU has no memory for it, the sequences are not drafted from here on)
-        if self.verify.is_none() || self.vpart.is_none() {
-            let made = self.verify_room().and_then(|v| Buf::new(rows::StepRoom::parts(self.big.d.heads(), VERIFY_ROWS)).map(|b| (v, b)));
-            match made {
-                Ok((v, b)) => (self.verify, self.vpart) = (Some(v), Some(b)),
-                Err(e) => {
-                    eprintln!("Drafting turned off: no memory for a verify pass's room ({})", e.msg);
-                    self.lookup = None;
-                    return Ok(None);
-                }
-            }
-        }
         let mut seq = Vec::with_capacity(drafts.len() + 1);
         seq.push(last);
         seq.extend(drafts);
@@ -6251,6 +6284,8 @@ impl Dyn {
         }
         self.host_out()?;
         let mut io = Vec::new();
+        #[cfg(feature = "dev")]
+        DRAFTED_ALONE.fetch_or(1 << slot.min(63), std::sync::atomic::Ordering::Relaxed);
         self.verify_rows(&seq, pos, &mut io, n)?;
         let mut big = vec![0i32; n];
         self.big.tok.read(0, &mut big)?;

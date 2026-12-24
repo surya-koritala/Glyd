@@ -67,7 +67,9 @@ fn every_level_of_qwen4_counts_its_vision_towers_room() {
         let words = ["fit", &format!("{}:{level}", dir.to_str().unwrap()), "--machine", machine].map(String::from);
         let f = fit_report(&crate::args::Args::from(words)).unwrap_or_else(|r| panic!("{level} on {machine}: {}", r.what));
         let j = &f.json;
-        assert_eq!((j["level"].as_str(), j["work_bytes"].as_u64()), (Some(level), Some(LOSSY_WORK + room)), "{level} on {machine}: {}", f.text);
+        // (one GPU that holds the whole model has the room of a round of guesses too; with experts in the computer's memory none is made)
+        let guesses = if machine == "rtx4090" { crate::dynamic::guess_room(&sizing::lowered("Qwen4-35B-A3B", &c, 32_768).unwrap()) } else { 0 };
+        assert_eq!((j["level"].as_str(), j["work_bytes"].as_u64()), (Some(level), Some(LOSSY_WORK + room + guesses)), "{level} on {machine}: {}", f.text);
         assert!(j["gpu_total_bytes"].as_u64() <= j["free_bytes"].as_u64(), "{}", f.text);
     }
     // (a model with no tower: none)
