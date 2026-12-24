@@ -13,7 +13,7 @@
 set -euo pipefail
 E=$1
 shift
-[ $# -gt 0 ] || set -- granite unlimited-ocr unlimited-ocr-2 mellum cohere2-moe qwen35+head
+[ $# -gt 0 ] || set -- granite unlimited-ocr unlimited-ocr-2 mellum cohere2-moe qwen35+head qwen4+head
 PORT=${PORT:-8353}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

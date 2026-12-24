@@ -145,6 +145,10 @@ jobs:
             GLYD_ENGINE_OVERLAP=0 "$E" usercheck "$c" --draft 3 --level wren --users 4
           done
           "$E" usercheck qwen35 --draft 3 --level wren --users 1
+          # (a head whose model keeps states that no guess can yet be taken back in beside other requests: it guesses for the request that runs alone, in a pass that is gone back in, and every reply is the one
+          # with no head, greedy and drawn, with guesses refused at the last place of a pool of keys and to the context's last places; and nothing is guessed while another request comes and goes)
+          "$E" draftcheck qwen4x --level penguin
+          for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l"; done
           # (a random Gemma 4 in 12-bit KV pages: the prompt's tokens read back the plain bf16 cache's values bit for bit, the same first token)
           "$E" kv12check --case gemma4
           # (the scheduler on 12-bit pages, then with pools made too small for four at once: void pages taken back and run again, every reply the one alone)

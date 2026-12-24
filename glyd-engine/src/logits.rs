@@ -13,6 +13,7 @@
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
 mod agreeing;
+mod alone;
 mod exact;
 mod guess_room;
 mod guesses;
@@ -24,6 +25,7 @@ use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
 use crate::ffi::{err, Error, Result};
 use crate::weights::Layout;
+use alone::{head_alone, ALONE_CASES};
 use guesses::{users_looked_up, By, HEAD_CASES};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -1953,6 +1955,12 @@ pub fn qwen4x_s2_random(out: &Path) -> Result<()> {
 /// and options (`qwen4_manifest`), its tensors drawn by the same rules from a seed of its own.
 pub fn qwen4_random(out: &Path) -> Result<()> {
     manifest_random(&qwen4_manifest()?, out, QWEN4_SEED, false, "Qwen4 of the tiny shape")
+}
+
+/// `qwen4_random`'s model with the draft head its config counts, by the same rules (`with_head`): the release's class, the only one of the family that a server loads at a lossy level, with its head.
+pub fn qwen4_mtp_random(out: &Path) -> Result<()> {
+    let m = with_head(&qwen4_manifest()?, |c| c["text_config"]["mtp_num_hidden_layers"] = 1.into())?;
+    manifest_random(&m, out, QWEN4_SEED, false, "Qwen4 of the tiny shape with its draft head")
 }
 
 /// The small Qwen4's seed.
@@ -11308,25 +11316,26 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
 fn draft_model(case: &str, dir: &Path) -> Result<()> {
     match case {
         "qwen4x" => qwen4x_mtp_random(dir),
+        "qwen4" => qwen4_mtp_random(dir),
         "glm-dsa" => glm_dsa_mtp_random(dir, false),
         "glm-dsa-f8" => glm_dsa_mtp_random(dir, true),
         "deepseek-v4" => deepseek_v4_dspark_random(dir),
         "deepseek-v41" => deepseek_v41_random(dir),
         "qwen35" => qwen35_mtp_random(dir),
         "nemotron-h" => crate::kcheck_nh::random_mtp(dir),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
+        other => err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
     }
 }
 
 /// The model of a draft head's case in `dir` drafting with its head `k` tokens a round, by its family's loader.
 fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
     match case {
-        "qwen4x" => crate::dynamic::qwen4x::load_drafting(dir, o, crate::dynamic::qwen4x::experts_at(o.layout), k),
+        "qwen4x" | "qwen4" => crate::dynamic::qwen4x::load_drafting(dir, o, crate::dynamic::qwen4x::experts_at(o.layout), k),
         "glm-dsa" | "glm-dsa-f8" => crate::dynamic::glm::load_plain_drafting(dir, o, k),
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load_drafting(dir, o, k, None),
         "qwen35" => crate::dynamic::qwen35::load_drafting(dir, o, k),
         "nemotron-h" => crate::dynamic::nemotron::load_drafting(dir, o, o.layout.unwrap_or(Layout::Tiered), k),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
+        other => err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
     }
 }
 
@@ -14500,6 +14509,10 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         // (a joined head follows every sequence of the steps; the others draft one sequence alone)
         if case == "all" || HEAD_CASES.contains(&case) {
             return users_looked_up(case, level, users, a.num("tokens", 48usize)?, By::Head(k), a.flag("dir").map(Path::new));
+        }
+        // (one that follows the sequence that runs alone)
+        if ALONE_CASES.contains(&case) {
+            return head_alone(case, level, a.num("tokens", 48usize)?, k, a.flag("dir").map(Path::new));
         }
         return users_drafted(case, level, users, tokens, k);
     }

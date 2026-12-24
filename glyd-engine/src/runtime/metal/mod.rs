@@ -74,6 +74,9 @@ pub fn load(dir: &std::path::Path, c: &crate::runtime::config::ModelConfig, ctx:
             None => model::MetalModel::load(gpu, dir, c, ctx)?,
         };
         m.set_users(users)?;
+        if crate::dynamic::exact() {
+            m.take_exact()?;
+        }
         Ok(Box::new(m))
     }
     #[cfg(not(target_os = "macos"))]

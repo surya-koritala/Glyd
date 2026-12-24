@@ -6127,7 +6127,7 @@ pub mod sizing {
         // (the bytes of the pools with `held` whole contexts in them beside every user's states, and with the head's keys and values of as many)
         let one = n.per_seq.saturating_sub(n.per_user) + ctx * n.per_token.max(1);
         let plain = |held: u64| n.kv_shared(users, p.context) + (held - 1) * one;
-        let headed = |held: u64| plain(held) + (held * ctx + 16) * h.per_token;
+        let headed = |held: u64| plain(held) + held * ctx * h.per_token + h.zero;
         let held = (1..=users).rev().find(|&c| plain(c) <= p.kv).unwrap_or(1);
         let room = p.free.saturating_sub(p.weights + p.draft + p.work + p.reserve + bytes);
         let rings = if users > 1 { users * h.held } else { 0 };
@@ -6851,6 +6851,8 @@ pub mod sizing {
         /// What its passes take, by the server's users and context.
         pub room: crate::dynamic::HeadRoom,
         pub per_token: u64,
+        /// Its keys' and values' block 0 in the pools (`block_zero`), taken once: a row of a ring of compressed entries stands for several tokens.
+        pub zero: u64,
         /// The bytes of the rows a sequence holds beside its recurrent states, its own and its guesses' (`dynamic::held_bytes`); 0: its model has none, or an operation on them that takes no such rows.
         pub held: u64,
         /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
@@ -7180,12 +7182,16 @@ pub mod sizing {
             Some(h) => {
                 let (packs, kept) = crate::pack::described_head(&d).map_err(refuse)?;
                 let items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(at, |f| f(at, k)))?;
+                let room = crate::dynamic::HeadRoom::of(&h, &low, lossy.chunk);
                 Some(Ok(HeadOf {
-                    room: crate::dynamic::HeadRoom::of(&h, &low, lossy.chunk),
                     weights: items.iter().map(|x| x.1).sum(),
                     per_token: h.rings.iter().map(|r| r.token_bytes() as u64).sum(),
-                    held: crate::dynamic::held_bytes(&low),
-                    experts: moe.is_some(),
+                    // (one that follows the sequence that runs alone goes back in its states, and holds nothing beside them for its guesses)
+                    held: if room.places() { crate::dynamic::held_bytes(&low) } else { 0 },
+                    zero: block_zero(&h.rings.iter().map(|r| ((1 + r.values as usize) * r.nk * r.d * 2) as u64).collect::<Vec<_>>()),
+                    // (one that follows the sequence that runs alone takes no row beside others')
+                    experts: moe.is_some() && room.places(),
+                    room,
                 }))
             }
         };
@@ -7433,13 +7439,15 @@ pub mod sizing {
         let guessing = (room > 0).then(|| n.guessing(room));
         let with_room = |p: LoadPlan| guessed_or_plain(guessing.as_ref().and_then(|g| one_gpu_pages(g, pages.as_ref(), free, asked, gpu).ok()), p, room);
         // (the model's own draft head beside a server's plan of the whole model on this GPU, where no other draft model is, and its keys and values are bf16: `Dyn::head_follows`. Its guesses ride
-        // in the steps, and one that is not kept leaves its sequence the states of the place before it: such a plan has the head's places, a row's each, and no room for a round; a plan without
-        // the head has the room and none of its places)
+        // in the steps, and one that is not kept leaves its sequence the states of the place before it: such a plan has the head's places, a row's each, and no room for a round (the
+        // guesses of a head that follows one sequence are checked in a round: the head's own bytes hold that room, `HeadRoom`); a plan without the head has the room and none of its places)
         let fitted = one_gpu_pages(&n, pages.as_ref(), free, asked, gpu).map(|p| match &lv.head {
-            Some(Ok(h)) if served(a) && draft == 0 && !p.kv12 => match head_first(p.clone(), &n, h, lv.state, asked.is_some()) {
-                w if w.head.held().is_some() => w,
-                w => LoadPlan { head: w.head, ..with_room(p) },
-            },
+            Some(Ok(h)) if served(a) && draft == 0 && !p.kv12 => {
+                match head_first(p.clone(), &n, h, if h.room.places() { lv.state } else { 0 }, asked.is_some()) {
+                    w if w.head.held().is_some() => w,
+                    w => LoadPlan { head: w.head, ..with_room(p) },
+                }
+            }
             Some(Ok(_)) if served(a) && draft == 0 => {
                 LoadPlan { head: Head::Left("its guesses are not taken back from 12-bit pages (GLYD_KV=lossless)".into()), ..with_room(p) }
             }
