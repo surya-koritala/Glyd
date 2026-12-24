@@ -70,11 +70,11 @@ kernel void attention_few(device const float* q [[buffer(0)]], device const floa
         for (uint e = 0; e < HEADS; e++) {
             z[e][0] = select(float4(LOWEST), simd_sum(z[e][0]) * scale, low);
             z[e][1] = select(float4(LOWEST), simd_sum(z[e][1]) * scale, high);
-            float4 top = max(z[e][0], z[e][1]);
-            float now = max(most[e], max(max(top[0], top[1]), max(top[2], top[3])));
-            kept[e] = exp(most[e] - now);
-            z[e][0] = select(float4(0.0f), exp(z[e][0] - now), low);
-            z[e][1] = select(float4(0.0f), exp(z[e][1] - now), high);
+            float4 top = fast::max(z[e][0], z[e][1]);
+            float now = fast::max(most[e], fast::max(fast::max(top[0], top[1]), fast::max(top[2], top[3])));
+            kept[e] = fast::exp(most[e] - now);
+            z[e][0] = select(float4(0.0f), fast::exp(z[e][0] - now), low);
+            z[e][1] = select(float4(0.0f), fast::exp(z[e][1] - now), high);
             sum[e] = sum[e] * kept[e] + dot(z[e][0] + z[e][1], float4(1.0f));
             most[e] = now;
         }
@@ -99,9 +99,9 @@ kernel void attention_few(device const float* q [[buffer(0)]], device const floa
     if (part != 0) return;
     for (uint e = 0; e < HEADS; e++) {
         float top = tops[0][e], all = 0.0f, share[AT_PARTS];
-        for (uint i = 1; i < parts; i++) top = max(top, tops[i][e]);
+        for (uint i = 1; i < parts; i++) top = fast::max(top, tops[i][e]);
         for (uint i = 0; i < parts; i++) {
-            share[i] = exp(tops[i][e] - top);
+            share[i] = fast::exp(tops[i][e] - top);
             all += sums[i][e] * share[i];
         }
         device float* o = out + ((ulong)g.y * H + h + e) * vd;
@@ -173,13 +173,13 @@ kernel void attention_many(device const float* q [[buffer(0)]], device const flo
             for (uint j = 0; j < 8; j++) {
                 uint at = block + 8 * eighth + j;
                 score[j] = at >= from && at <= p ? mine[j] * scale : LOWEST;
-                top = max(top, score[j]);
+                top = fast::max(top, score[j]);
             }
-            top = max(top, simd_shuffle_xor(top, 8));
-            top = max(top, simd_shuffle_xor(top, 16));
-            float now = max(most[e], top), kept = exp(most[e] - now);
+            top = fast::max(top, simd_shuffle_xor(top, 8));
+            top = fast::max(top, simd_shuffle_xor(top, 16));
+            float now = fast::max(most[e], top), kept = fast::exp(most[e] - now);
             for (uint j = 0; j < 8; j++) {
-                float w = score[j] == LOWEST ? 0.0f : exp(score[j] - now);
+                float w = score[j] == LOWEST ? 0.0f : fast::exp(score[j] - now);
                 mine[j] = w;
                 here += w;
             }

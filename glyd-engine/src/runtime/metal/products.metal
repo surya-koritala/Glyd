@@ -31,10 +31,13 @@ template <uint BITS> struct GqLane {
     }
 };
 
-// The weights of `codes` whose scales are s: the bf16 nearest to (code - 2^(BITS - 1)) s, ties to even, as formats.metal's `gq_round` (Metal rounds a float
-// made a bfloat so; the product is exact in f32, a code's six bits times a scale's eight).
+// The weights of `codes` whose scales are s: the bf16 nearest to (code - 2^(BITS - 1)) s, ties to even, as formats.metal's `gq_round`. By a product and a
+// fused step, which take a fraction of the time of a float made a bfloat: with w = code - 2^(BITS - 1), w s has 14 bits at most and 65537 s has 24, so
+// w (65537 s) = 65536 w s + w s is rounded once, at the last bit a bf16 keeps of w s (a tie goes to the even one: 65536 w s has no bit there), and taking
+// 65536 w s off again is exact. So for every scale from 2^-97 to 2^103.
 template <uint BITS> inline float4 gq_weights(ushort4 codes, float4 s) {
-    return float4(bfloat4((float4(codes) - float(1u << (BITS - 1))) * s));
+    float4 w = float4(codes) - float(1u << (BITS - 1));
+    return fma(w, s * -65536.0f, w * (s * 65537.0f));
 }
 
 // The most SIMD groups of a group of gq_few: each a part of the columns.
