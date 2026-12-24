@@ -21,6 +21,11 @@ use crate::sched::{Followed, Following, ModelStep};
 /// A sequence's rows of a pass: its slot, their first row in the pass, the first one's position, and how many.
 type Run = (usize, usize, usize, usize);
 
+/// The row of `ran` that ran position `p` of the sequence in `slot`: the last one that did, for in the steps since the head read last the slot can have been another sequence's before.
+fn row_of(ran: &[Run], slot: usize, p: usize) -> Option<usize> {
+    ran.iter().rev().find(|r| r.0 == slot && (r.2..r.2 + r.3).contains(&p)).map(|r| r.1 + p - r.2)
+}
+
 /// A pass of the head most of whose rows no guess is asked at (`Dyn::follow_pass`): the others end at the head's last attention, once their keys and values are made (`Dyn::attn_brief`).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Brief {
@@ -453,10 +458,10 @@ impl Dyn {
             let slot = q.slot as usize;
             for (j, &t) in q.next.iter().enumerate() {
                 let p = q.pos + j;
-                let Some(r) = ran.iter().find(|r| r.0 == slot && (r.2..r.2 + r.3).contains(&p)) else {
+                let Some(row) = row_of(ran, slot, p) else {
                     return err(format!("a draft head's row at {p} of sequence {slot}, which the last step did not run"));
                 };
-                rows.push((r.1 + p - r.2, slot, p));
+                rows.push((row, slot, p));
                 next.push(t);
             }
             if want[i] > 0 && !q.next.is_empty() {
@@ -1087,6 +1092,16 @@ fn ran<B: ModelStep>(s: &mut crate::sched::Sched<B>, asks: Vec<(Vec<u32>, crate:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of the rows kept for the head to read later, a sequence's are its own, also where its slot was another's in the steps before and that one ran the same positions.
+    #[test]
+    fn a_row_read_later_is_the_last_that_ran_in_its_slot() {
+        let ran = [(2, 0, 100, 1), (1, 1, 7, 1), (2, 2, 99, 1), (1, 3, 8, 1), (2, 4, 100, 3)];
+        let of = |slot, at: std::ops::Range<usize>| at.map(|p| row_of(&ran, slot, p)).collect::<Vec<_>>();
+        assert_eq!(of(2, 98..104), [None, Some(2), Some(4), Some(5), Some(6), None]);
+        assert_eq!(of(1, 7..9), [Some(1), Some(3)]);
+        assert_eq!(row_of(&ran, 0, 100), None);
+    }
 
     /// A speed run reads every reply to its end, one user's and several': the last tokens come from another thread than the scheduler's rounds. (The fake's rounds are over before
     /// their tokens are read, so its tokens a second say nothing.)

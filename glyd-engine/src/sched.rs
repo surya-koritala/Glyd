@@ -2506,6 +2506,8 @@ impl<B: ModelStep> Sched<B> {
         if let Some(f) = &mut self.flight {
             f.strike(s.id);
         }
+        // (nor does a draft head read what it ran while plain steps were timed: those rows are its slot's, and it may come back in another before the head reads them)
+        self.unread.retain(|u| u.0 != s.id);
         s
     }
 
@@ -7662,6 +7664,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// A sequence sent to the computer's memory while plain steps are timed, and back in another slot before they end: the head reads none of the rows it ran before, which are those of the slot it
+    /// had, and reads the ones it runs from then on. The replies are the ones with no head.
+    #[test]
+    fn a_draft_head_reads_no_row_of_a_sequence_that_left_its_slot_in_a_trial() {
+        let mut f = riding(4, 512, 64, 32);
+        (f.head, f.gaps, f.budget) = (2, true, Some(20 * PAGE));
+        let mut s = Sched::new(f, 4).swapping(SwapMode::Always).keeping(false);
+        // (no trial but the ones made below)
+        (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
+        s.worth = crate::draft::HeadWorth::known(1e15);
+        let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+        let n = |k: usize| 60 + 40 * k;
+        let rx: Vec<_> = (0..4).map(|k| add(&mut s, ps[k].clone(), n(k)).0).collect();
+        let (mut slots, mut moved) = (std::collections::HashMap::new(), 0);
+        while !s.idle() {
+            // (a sequence that runs in another slot than the one it ran in when this trial began)
+            moved += s.active.iter().filter(|x| s.trial > 0 && slots.get(&x.id).is_some_and(|&p| p != x.pages[0])).count();
+            if s.trial == 0 {
+                slots.clear();
+                s.trial = if s.active.iter().any(|x| x.prefilling) { 0 } else { 30 };
+            }
+            for x in &s.active {
+                slots.entry(x.id).or_insert(x.pages[0]);
+            }
+            s.tick().unwrap();
+        }
+        for (k, r) in rx.iter().enumerate() {
+            assert_eq!(collect(r), (echoed(&ps[k], n(k)), Finish::Length), "request {k}");
+        }
+        assert!(moved > 0 && s.stats.swapped > 0 && s.stats.drafts[2] > 0, "{moved} moved, {} swapped, {:?}", s.stats.swapped, s.stats.drafts);
+    }
+
     /// A check's given guesses (`knowing`) run whatever the steps took: with a row that costs as much as a step of its own nothing the sequences' own text guesses is run, and the same requests, told what
     /// their replies are, have the same guesses run as where a row costs nothing, some kept and some not.
     #[test]
@@ -10245,6 +10279,10 @@ pub(crate) mod tests {
         pub head: usize,
         pub followed: Vec<Vec<u32>>,
         pub follows: Vec<usize>,
+        /// The rows run since the head could read them last, by their slots and positions: it is asked for no other. `gaps`: its keys may have holes, where sequences are sent back with rows it has
+        /// not read.
+        pub unread: Vec<(usize, usize)>,
+        pub gaps: bool,
         /// How long each of its passes takes.
         pub follow_takes: std::time::Duration,
         pub guessed: usize,
@@ -10380,6 +10418,8 @@ pub(crate) mod tests {
                 head: 0,
                 followed: vec![Vec::new(); slots],
                 follows: Vec::new(),
+                unread: Vec::new(),
+                gaps: false,
                 follow_takes: std::time::Duration::ZERO,
                 guessed: 0,
                 busy: false,
@@ -10460,6 +10500,9 @@ pub(crate) mod tests {
                 }
                 self.promised = 0;
                 self.asked.clear();
+            }
+            if self.head > 0 {
+                self.unread.extend((start..start + tokens.len()).map(|p| (slot[0] as usize, p)));
             }
             let room = &mut self.rooms[slot[0] as usize];
             assert_eq!(room.len(), start, "tokens at {start} where the slot holds {}", room.len());
@@ -10706,6 +10749,9 @@ pub(crate) mod tests {
         }
         fn following(&mut self, how: Following) {
             self.behind += (how == Following::Behind) as usize;
+            if how != Following::Later {
+                self.unread.clear();
+            }
         }
         fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
             self.follows.push(seqs.iter().map(|q| q.next.len()).sum());
@@ -10716,7 +10762,10 @@ pub(crate) mod tests {
                 if q.pos == 0 {
                     self.followed[slot].clear();
                 }
-                assert_eq!(self.followed[slot].len(), q.pos, "slot {slot}: the head's rows have a hole or run twice");
+                assert!(self.gaps || self.followed[slot].len() == q.pos, "slot {slot}: the head's rows have a hole or run twice");
+                if let Some(p) = (q.pos..n).find(|&p| !self.unread.contains(&(slot, p))) {
+                    return Err(Error(format!("a draft head's row at {p} of slot {slot}, which no step ran since it read last")));
+                }
                 assert!(
                     self.rooms[slot].len() >= n && self.rooms[slot][q.pos + 1..n] == q.next[..q.next.len() - 1],
                     "slot {slot}: not the tokens after the step's rows"
