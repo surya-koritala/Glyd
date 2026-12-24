@@ -1,0 +1,1 @@
+- Image and clip URLs in a request: an IPv6 address that stands for an address of this computer or its network (NAT64, 6to4, Teredo and others) is refused as that address itself is, and of IPv6 only global unicast addresses are fetched from.

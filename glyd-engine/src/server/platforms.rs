@@ -555,7 +555,7 @@ fn answer_bound(sh: &Shared, path: &str, body: &Value) -> std::result::Result<(u
         r.max_new = 16;
     }
     let api = api_of(body, chat, sh.vocab)?;
-    // (the prompt's log-probabilities are made one prompt token a step and held where the handler does not see them come: not counted as they are made,
+    // (the prompt's log-probabilities are made as its prompt is read and held where the handler does not see them come: not counted as they are made,
     // so not answered here)
     if api.prompt_logprobs.is_some() {
         return Err("prompt_logprobs (and echo with logprobs) are not answered on the managed platforms' routes: ask the API's own route for them".into());
