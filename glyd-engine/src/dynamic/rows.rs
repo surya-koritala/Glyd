@@ -2885,7 +2885,14 @@ impl Dyn {
     /// which `step_ids` makes the embedding's ids of, a row's token the step before chose read from that step's head), its samples copied back into the lane, and the lane's
     /// event recorded after them. One decode row alone is its sequence's graph's step where it has one (the decode step a reply alone takes); else one pass of every row and
     /// chunk, as `pass` makes it. The sequences' places move on now, as `pass` moves them.
-    fn queue_step(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<crate::sched::Launched> {
+    /// `asks` and `draws`: what its sampled rows ask of it (`ModelStep::draws`) and the draws it makes itself (`ModelStep::draw_rows`).
+    fn queue_step(
+        &mut self,
+        rows: &[Row],
+        jobs: &[PrefillJob],
+        asks: Vec<Option<crate::sched::Sum>>,
+        draws: Vec<Option<crate::sampler::Draw>>,
+    ) -> Result<crate::sched::Launched> {
         let called = std::time::Instant::now();
         for (slot, at) in rows.iter().map(|r| (r.pages[0] as usize, r.pos)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start))) {
             if self.seq_n(slot) != at {
@@ -3047,12 +3054,8 @@ impl Dyn {
         let (replays, loose) = (crate::launches::replays(), self.loose.replace(0));
         let rgraph = self.rplayed.replace(None);
         // (the draws the step makes itself: each drawn row's token in the place of its largest logit's, where the next step's rows and this one's samples read it)
-        let draws: Vec<crate::sampler::Draw> = std::mem::take(&mut self.row_draws)
-            .into_iter()
-            .take(asked)
-            .enumerate()
-            .filter_map(|(r, d)| d.map(|d| crate::sampler::Draw { row: r as i32, ..d }))
-            .collect();
+        let draws: Vec<crate::sampler::Draw> =
+            draws.into_iter().take(asked).enumerate().filter_map(|(r, d)| d.map(|d| crate::sampler::Draw { row: r as i32, ..d })).collect();
         let lanes = self.lanes.as_mut().expect("lanes");
         let lane = &mut lanes.lane[k];
         if !draws.is_empty() {
@@ -3072,7 +3075,6 @@ impl Dyn {
         // (a step whose rows draw from their candidates: those queued with its work, and the sums its rows ask for (a draw's total, of the row it sees; the model's row's sum of
         // exponentials), read once its event is waited for; the top-k kernel takes the vocabulary)
         let v = self.big.d.vocab;
-        let asks = std::mem::take(&mut self.draws);
         let summed = |a: &Option<crate::sched::Sum>| matches!(a, Some(crate::sched::Sum::Total(_) | crate::sched::Sum::Lse));
         let drawn = asks.iter().any(Option::is_some) && !self.host_sampling && v.is_multiple_of(8) && v >= crate::kern::TOPK;
         if drawn {
@@ -3794,6 +3796,8 @@ impl ModelStep for Dyn {
     /// The step queued (`queue_step`), its rows' tokens read on the GPU by the embedding's lookup: a row's token the step before chose (`Row::after`) is read where that
     /// step's head left it. A step that does not overlap runs `round` to its end.
     fn launch(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<crate::sched::Launched> {
+        // (this step's own, taken before anything can fail: a step that finds no memory is followed by others, which must not read what was meant for its rows)
+        let (asks, draws) = (std::mem::take(&mut self.draws), std::mem::take(&mut self.row_draws));
         // (rows that carry drafts are run to their end: the scheduler has no step in flight then, and plans the next when it knows which were kept)
         if self.lanes.is_none() || rows.iter().any(|r| !r.drafts.is_empty()) {
             if rows.iter().any(|r| r.after.is_some()) {
@@ -3803,7 +3807,7 @@ impl ModelStep for Dyn {
         }
         let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
         self.host_before(&writes.collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
-        let l = self.queue_step(rows, jobs)?;
+        let l = self.queue_step(rows, jobs, asks, draws)?;
         self.host_window()?;
         Ok(l)
     }
