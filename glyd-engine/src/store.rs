@@ -984,6 +984,34 @@ mod tests {
         assert!(dir.join("kept").exists());
         // (a release's own directory is no pack, whatever it holds)
         assert_eq!(rounded_words_in(&cache, &hub, "moetoy", &src), None);
+        // stopped on the way: whatever a start left, the next one gives the pack a fresh save of the release is, byte for byte, and nothing half written is read
+        let weights = |d: &Path| -> std::collections::BTreeMap<String, Vec<u8>> {
+            let files = std::fs::read_dir(d).unwrap().flatten().map(|f| f.path()).filter(|f| f.extension().is_some_and(|x| x == "safetensors"));
+            files.map(|f| (f.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&f).unwrap())).collect()
+        };
+        let fresh = root.join("fresh");
+        crate::pack::run_of(&source, Some(&config), None, &fresh, 16, layout, true).unwrap();
+        let want = weights(&fresh);
+        assert!(!want.is_empty() && weights(&dir) == want);
+        let half = cache.join(".packing-1");
+        for moved in [false, true] {
+            // the earlier copy, still in its place or moved aside for a new one that never came; and a packing that ended in the middle of its first file
+            std::fs::remove_dir_all(&dir).unwrap();
+            crate::pack::run_as_rounding(&source, &config, &dir, layout).unwrap();
+            if moved {
+                std::fs::rename(&dir, aside(&dir)).unwrap();
+            }
+            std::fs::create_dir_all(&half).unwrap();
+            for (name, bytes) in &want {
+                std::fs::write(half.join(name), &bytes[..bytes.len() / 2]).unwrap();
+            }
+            std::fs::copy(fresh.join("glyd.json"), half.join("glyd.json")).unwrap();
+            let heard = RefCell::new(Ui::listening());
+            assert_eq!(pack_in(&cache, &source, "org/moetoy", &config, layout, 0, &heard).ok(), Some(dir.clone()), "moved aside: {moved}");
+            let again = heard.borrow().heard().iter().filter(|l| l.contains("choice biases rounded to 16 bits") && l.contains("once")).count();
+            assert!(again == 1 && weights(&dir) == want && held(&dir) == "F32", "moved aside: {moved}, {:?}", heard.borrow().heard());
+            assert!(!aside(&dir).exists() && !half.exists(), "moved aside: {moved}");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
