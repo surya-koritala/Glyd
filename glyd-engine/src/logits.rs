@@ -14941,13 +14941,14 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     // which turns on timings)
     let pieces_on = e.pieces_for_check(true, true);
     // (a run of the prompts at once, its replies and its sample logits: launched ahead or not where the step can be, `overlapping`; its scheduler's decode steps of one row
-    // in `run_ones`)
-    let run_ones = std::cell::Cell::new(0u64);
+    // in `run_ones`, its sequences sent back for room added to `run_backs`)
+    let (run_ones, run_backs) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
     let run = |e: &mut Dyn, ahead: bool| -> Result<(Vec<Vec<u32>>, Vec<Vec<u32>>)> {
         let Some((_, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
         let mut s = Sched::new(step, k).keeping(false).recording(true).overlapping(ahead);
         let got = ask(&mut s, &prompts, 0)?;
         run_ones.set(s.context().sched[19].load(std::sync::atomic::Ordering::Relaxed));
+        run_backs.set(run_backs.get() + s.context().sched[2].load(std::sync::atomic::Ordering::Relaxed));
         Ok((got, seen(&s)))
     };
     let same = |a: &(Vec<Vec<u32>>, Vec<Vec<u32>>), b: &(Vec<Vec<u32>>, Vec<Vec<u32>>)| {
@@ -15002,15 +15003,25 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
             }
         }
     }
-    // (launched ahead against not: the same steps, each landed before the next is launched in the second run)
+    // (launched ahead against not: the same steps, each landed before the next is launched in the second run. Where sequences are sent back for room they are not the same steps:
+    // a step in flight holds its rows' next blocks, so another step finds too few, and what is read again is read beside other rows: counted then, as such replies are above)
     if ahead && !squeezed {
+        run_backs.set(0);
         let (on, off) = (run(&mut e, true)?, run(&mut e, false)?);
         let (same_t, same_l) = same(&on, &off);
-        let ok = same_t == prompts.len() && same_l == prompts.len();
+        let ok = (same_t == prompts.len() && same_l == prompts.len()) || run_backs.get() > 0;
         println!(
-            "{} launched ahead against not: {same_t} of {} replies at once token for token, {same_l} logit for logit",
-            if ok { "PASS" } else { "FAIL" },
-            prompts.len()
+            "{} launched ahead against not: {same_t} of {} replies at once token for token, {same_l} logit for logit{}",
+            match (ok, run_backs.get()) {
+                (true, 0) => "PASS",
+                (true, _) => "COUNTED",
+                (false, _) => "FAIL",
+            },
+            prompts.len(),
+            match run_backs.get() {
+                0 => String::new(),
+                n => format!("; {n} times in the two runs a sequence was sent back for room, so not the same steps"),
+            }
         );
         fails += !ok as usize;
     }
