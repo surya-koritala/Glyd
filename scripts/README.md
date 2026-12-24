@@ -30,7 +30,7 @@ run them.
 | File | What it does | Needs | Workflows |
 | :--- | :--- | :--- | :--- |
 | `ci_gpu_build.sh` | Builds the engine and the GPU library for the CI runner's GPU, reusing an earlier run's build where the sources are the same. | NVIDIA GPU, nvcc, cargo, `GLYD_ENGINE_ARCHS`, `NVCC`, `CARGO_TARGET_DIR` | `gpu-tests.yml`, `ci.yml` (`gpu-bench`), `release.yml` (consumer bench) |
-| `ci_serve_small.sh` | Small random models through the run path at penguin: `serve` started twice, a short completion each time; the second start must pack nothing. | NVIDIA GPU, the engine built | `gpu-tests.yml` |
+| `ci_serve_small.sh` | Small random models through the run path at penguin: `serve` started twice, a short completion each time; the second start must pack nothing. `CASE+head`: with the model's own draft head, the second start without it, the same reply. | NVIDIA GPU, the engine built | `gpu-tests.yml` |
 | `ci_serve_images.sh` | Images on small random models of the two vision families: every stage of the tower against its CPU reference, then `serve` and the image client checks. | NVIDIA GPU, the engine built, python3 | `gpu-tests.yml` |
 | `consumer_bench.sh` | The consumer benchmarks of a release on this computer's GPU: each row of `benchmarks/consumer/matrix.tsv`, on Glyd and on the other engines installed, by `glyd-engine bench`. | NVIDIA GPU, the models, network | `release.yml` (by hand: `-f task=consumer-bench`) |
 
