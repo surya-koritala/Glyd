@@ -1056,6 +1056,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("prompts-first"),
     DevFlag::switch("public"),
     DevFlag::switch("puzzle"),
+    DevFlag::value("quality-floor"),
     DevFlag::switch("random-tokens"),
     DevFlag::switch("rate"),
     DevFlag::value("read"),

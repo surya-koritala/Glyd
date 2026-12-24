@@ -5277,6 +5277,12 @@ impl Dyn {
                     continue;
                 }
                 if let (Op::Attn(a), Some(b)) = (op, brief.filter(|b| b.at == (l, i))) {
+                    if !stage.is_alone() {
+                        return err(format!(
+                            "layer {l}, operations {:?}: steps joined to a draft head's last attention, which its brief pass does not run",
+                            stage.ops
+                        ));
+                    }
                     self.attn_brief(p, a, &b, pos.0)?;
                     n = self.guess_rows.len();
                     if n == 0 {
