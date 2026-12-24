@@ -1120,6 +1120,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("vocab"),
     DevFlag::value("wait"),
     DevFlag::value("warm"),
+    DevFlag::switch("whole"),
     DevFlag::value("widths"),
     DevFlag::value("worker-exe"),
     DevFlag::switch("workers"),
