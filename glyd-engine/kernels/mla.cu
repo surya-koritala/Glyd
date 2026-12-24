@@ -340,81 +340,117 @@ __device__ __forceinline__ unsigned gm_key(float f) {  // (the order of the floa
 
 // The indexer's pick, every family's (GLM-5.3's pools, DeepSeek-V4's compressed entries): the entries row t's query reads, the k of largest score (scores [n, emax]) of its ne = min((pos + 1) / ratio, emax) complete ones
 // (all where ne <= k), equal scores the earlier entry first, in the entries' order. Each entry is `expand` positions of sel (entry e: e expand .. e expand + expand - 1: a pool's tokens, or 1: the entry itself), then
-// where `tail` the (pos + 1) % ratio tokens of the incomplete entry after them; sel [n, sk] int32, their count into cnt [n]. The k-th largest key found bit by bit (32 counts over the row), then the larger ones and
-// the equal ones up to k taken in order by a scan. Block a row, 1,024 threads. `nent` (where not null): each row's entries, in place of its complete ones (the candidate blocks' pick, idx_blocks'); `masked`: the
+// where `tail` the (pos + 1) % ratio tokens of the incomplete entry after them; sel [n, sk] int32, their count into cnt [n]. The k-th largest key found eight bits at a time (four histograms over the row), then
+// the larger ones and the equal ones up to k taken in order by a scan. `room`: the keys the block's dynamic shared memory holds (a longer row's are read from its scores each time). Block a row, 1,024
+// threads. `nent` (where not null): each row's entries, in place of its complete ones (the candidate blocks' pick, idx_blocks'); `masked`: the
 // entries of score -inf are none of the row's candidates (idx_inside's), so a row of no more than k others takes those alone. `own` (Hunyuan's groups): the entries before the query's own,
 // pos / ratio of them, and with `tail` its own entry's pos % ratio + 1 tokens up to the query, whole or not, whatever it scores. `win` (0: none): the row's last min(win, pos + 1)
 // tokens are its window, read whatever is picked (`MlaParts::window`, ERNIE's latent layers): the pick is among the `front` tokens before them, and the window's tokens follow the
 // picks (after an open entry's tokens, where `tail`), so a row reads at most k expand + win of them.
 extern "C" __global__ void __launch_bounds__(1024) idx_pick(const float* scores, int emax, const int* pos, int ratio, int k, int expand, int tail, int* sel, int sk, int* cnt, const int* nent, int masked, int own,
-                                                            int win) {
+                                                            int win, int room) {
     const int last = win > 0 ? min(win, pos[blockIdx.x] + 1) : 0, front = pos[blockIdx.x] + 1 - last;
     const int t = blockIdx.x, tid = threadIdx.x, P = own ? pos[t] / ratio : front / ratio, ne = nent ? min(nent[t], emax) : min(P, emax);
     const int tl = (tail ? (own ? pos[t] % ratio + 1 : front % ratio) : 0) + last;
     const float* sr = scores + (size_t)t * emax;
     int* out = sel + (size_t)t * sk;
-    __shared__ int warp_n[32];
-    __shared__ int base;
+    __shared__ int hist[256], digit, left;
+    __shared__ int2 runs[32];
     if (ne <= k && !masked) {
         const int T = ne * expand + tl;
         for (int e = tid; e < T; e += 1024) out[e] = e;
         if (tid == 0) cnt[t] = T;
         return;
     }
-    // the k-th largest key: the largest T with at least k keys >= T (masked, with no more than k candidates: every candidate, the keys above -inf's)
-    uint32_t T = 0;
-    bool every = false;
+    extern __shared__ unsigned held[];  // [min(emax, room)]: the row's keys, where they fit
+    const bool here = ne <= room;
+    if (here)
+        for (int e = tid; e < ne; e += 1024) held[e] = gm_key(sr[e]);
+    auto key = [&](int e) { return here ? held[e] : gm_key(sr[e]); };
+    // the k-th largest key T, and how many of its equals are taken (masked, with no more than k candidates: every candidate, the keys above -inf's, and none of its equals)
+    uint32_t T = 0, known = 0;
+    int ties = k;
     if (masked) {
         int c = 0;
         for (int e = tid; e < ne; e += 1024) c += sr[e] > -INFINITY;
         const int m = (int)block_sum((float)c);
         if (m <= k) {
             k = m;
+            ties = 0;
             T = gm_key(-INFINITY);
-            every = true;
+            known = ~0u;
         }
     }
-    for (int b = 31; b >= 0 && !every; b--) {
-        const uint32_t try_ = T | (1u << b);
-        int c = 0;
-        for (int e = tid; e < ne; e += 1024) c += gm_key(sr[e]) >= try_;
-        if ((int)block_sum((float)c) >= k) T = try_;
+    for (int shift = 24; shift >= 0 && known != ~0u; shift -= 8) {
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+        for (int e = tid; e < ne; e += 1024) {
+            const uint32_t x = key(e);
+            if ((x & known) == T) atomicAdd(&hist[(x >> shift) & 255u], 1);
+        }
+        __syncthreads();
+        // (the digit in which the ties-th largest of these lies: a lane eight digits from the largest down, the lanes' counts added in order)
+        if (tid < 32) {
+            int n8 = 0;
+#pragma unroll
+            for (int d = 0; d < 8; d++) n8 += hist[255 - 8 * tid - d];
+            int upto = n8;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int v = __shfl_up_sync(0xffffffffu, upto, o);
+                if (tid >= o) upto += v;
+            }
+            int above = upto - n8;
+            if (above < ties && upto >= ties)
+                for (int d = 0; d < 8; d++) {
+                    const int c = hist[255 - 8 * tid - d];
+                    if (above + c >= ties) {
+                        digit = 255 - 8 * tid - d;
+                        left = ties - above;
+                        break;
+                    }
+                    above += c;
+                }
+        }
+        __syncthreads();
+        T |= (uint32_t)digit << shift;
+        known |= 255u << shift;
+        ties = left;
     }
-    int gt_n = 0;
-    for (int e = tid; e < ne; e += 1024) gt_n += gm_key(sr[e]) > T;
-    const int above = (int)block_sum((float)gt_n);
-    int ties = k - above;  // the equal keys taken, the earliest first
-    if (tid == 0) base = 0;
     __syncthreads();
-    for (int e0 = 0; e0 < ne; e0 += 1024) {
-        const int e = e0 + tid;
-        const uint32_t key = e < ne ? gm_key(sr[e]) : 0u;
-        const bool gt = e < ne && key > T, eq = e < ne && key == T;
-        // ranks of this chunk's equal keys, then of its taken ones (a scan over the block by warps)
-        const unsigned eqm = __ballot_sync(0xffffffffu, eq);
-        if ((tid & 31) == 0) warp_n[tid >> 5] = __popc(eqm);
-        __syncthreads();
-        int eq_before = 0;
-        for (int i = 0; i < (tid >> 5); i++) eq_before += warp_n[i];
-        eq_before += __popc(eqm & ((1u << (tid & 31)) - 1));
-        int eq_all = 0;
-        for (int i = 0; i < 32; i++) eq_all += warp_n[i];
-        __syncthreads();
-        const bool take = gt || (eq && eq_before < ties);
-        const unsigned tm = __ballot_sync(0xffffffffu, take);
-        if ((tid & 31) == 0) warp_n[tid >> 5] = __popc(tm);
-        __syncthreads();
-        int before = base;
-        for (int i = 0; i < (tid >> 5); i++) before += warp_n[i];
-        before += __popc(tm & ((1u << (tid & 31)) - 1));
-        if (take)
-            for (int j = 0; j < expand; j++) out[(size_t)before * expand + j] = e * expand + j;
-        int all = 0;
-        for (int i = 0; i < 32; i++) all += warp_n[i];
-        __syncthreads();
-        if (tid == 0) base += all;
-        ties -= min(ties, eq_all);
-        __syncthreads();
+    // every entry above T and the first `ties` equal to it: a thread's run of entries counted (above, equal), the counts scanned, and each run's written from its place on
+    const int each = (ne + 1023) / 1024, lo = min(tid * each, ne), hi = min(lo + each, ne);
+    int gt = 0, eq = 0;
+    for (int e = lo; e < hi; e++) {
+        const uint32_t x = key(e);
+        gt += x > T;
+        eq += x == T;
+    }
+    int2 upto = make_int2(gt, eq);
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int a = __shfl_up_sync(0xffffffffu, upto.x, o), b = __shfl_up_sync(0xffffffffu, upto.y, o);
+        if ((tid & 31) >= o) {
+            upto.x += a;
+            upto.y += b;
+        }
+    }
+    if ((tid & 31) == 31) runs[tid >> 5] = upto;
+    __syncthreads();
+    int2 before = make_int2(upto.x - gt, upto.y - eq);
+    for (int w = 0; w < (tid >> 5); w++) {
+        before.x += runs[w].x;
+        before.y += runs[w].y;
+    }
+    int at = before.x + min(ties, before.y), rank = before.y;
+    for (int e = lo; e < hi; e++) {
+        const uint32_t x = key(e);
+        const bool take = x > T || (x == T && rank < ties);
+        rank += x == T;
+        if (take) {
+            for (int j = 0; j < expand; j++) out[(size_t)at * expand + j] = e * expand + j;
+            at++;
+        }
     }
     for (int u = tid; u < tl; u += 1024) out[k * expand + u] = P * expand + u;
     if (tid == 0) cnt[t] = k * expand + tl;

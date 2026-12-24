@@ -27,7 +27,7 @@
 use super::{Dyn, ModelDesc, Op, Part, Slot};
 use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Error, Result};
-use crate::kern::scores::{blocks, Ask, Scores};
+use crate::kern::scores::{blocks, held_keys, Ask, Scores};
 use crate::kern::{lists, RowKern, Rows};
 use crate::kern35::Mat;
 use crate::launch;
@@ -1316,7 +1316,8 @@ impl Dyn {
         match x.cand {
             Some(Cand::Publish { block, top }) => {
                 launch!(k.blocks, [n, 1, 1], [256, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, block as i32, c.bsc, c.bmax as i32, c.nent)?;
-                launch!(k.pick, [n, 1, 1], [1024, 1, 1], s; c.bsc, c.bmax as i32, at.pos, 1i32, top as i32, 1i32, 0i32, c.blocks, top as i32, c.nblocks, c.nent, 0i32, 0i32, 0i32)?;
+                let (smem, room) = held_keys(c.bmax);
+                launch!(k.pick, [n, 1, 1], [1024, 1, 1], smem smem, s; c.bsc, c.bmax as i32, at.pos, 1i32, top as i32, 1i32, 0i32, c.blocks, top as i32, c.nblocks, c.nent, 0i32, 0i32, 0i32, room)?;
             }
             Some(Cand::Inside { block, top }) => {
                 launch!(k.inside, [n, 1, 1], [256, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, block as i32, c.blocks, top as i32, c.nblocks)?;
@@ -1325,7 +1326,8 @@ impl Dyn {
         }
         let masked = matches!(x.cand, Some(Cand::Inside { .. })) as i32;
         let expand = if x.expand { x.ratio } else { 1 } as i32;
-        launch!(k.pick, [n, 1, 1], [1024, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, x.top_k as i32, expand, x.tail as i32, at.sel, at.sk as i32, at.cnt, 0u64, masked, x.own as i32, win as i32)
+        let (smem, room) = held_keys(at.emax);
+        launch!(k.pick, [n, 1, 1], [1024, 1, 1], smem smem, s; at.scores, at.emax as i32, at.pos, x.ratio as i32, x.top_k as i32, expand, x.tail as i32, at.sel, at.sk as i32, at.cnt, 0u64, masked, x.own as i32, win as i32, room)
     }
 
     /// `Op::Mla` (of part `p`) on n rows at positions `pos`: the input products, the q latent's norm and q's product; each sequence's key-value latents normed into its

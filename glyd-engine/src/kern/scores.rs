@@ -1,5 +1,5 @@
-//! An indexer's scores in fp32 (kernels/mla.cu `idx_score`): each row's queries against the keys of the complete pools at or before its position. How a pass is cut into blocks is chosen here by its shape alone,
-//! and no choice changes a bit of a score.
+//! An indexer's scores in fp32 (kernels/mla.cu `idx_score`): each row's queries against the keys of the complete pools at or before its position. How a pass is cut into blocks is
+//! chosen here by its shape alone, and no choice changes a bit of a score. And the room of the pick after them (`idx_pick`).
 
 use crate::dev::Dev;
 use crate::ffi::{err, Result, Stream};
@@ -63,6 +63,13 @@ impl Cut {
         let (rows, warps) = shapes.into_iter().find(|&(r, w)| smem(r, w) <= SMEM)?;
         Some(Cut { rows, warps, blocks: blocks(n.div_ceil(rows), emax.div_ceil(warps / rows * POOLS)), smem: smem(rows, warps) })
     }
+}
+
+/// The dynamic shared memory a block of the pick (kernels/mla.cu `idx_pick`) is given for a row's keys of `emax` entries, and how many it holds: beside its histogram and its
+/// scan, no more than any GPU gives a block without being asked. A row of more entries reads its keys from the scores each time it goes over them.
+pub(crate) fn held_keys(emax: usize) -> (u32, i32) {
+    let room = emax.min((SMEM - (2 << 10)) / 4);
+    (4 * room as u32, room as i32)
 }
 
 /// The kernel for four heads at most and the one for more.

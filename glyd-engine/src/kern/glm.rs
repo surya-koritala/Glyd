@@ -1,9 +1,9 @@
-//! GLM-5.3-Flash's and Kimi-K3's kernels (kernels/glm.cu, kernels/mla.cu) with typed launches: Kimi delta attention, the embedding into the residual streams, the indexer's
-//! score and pick and the small dense product (`KernGlm`), and the streams' mixing weights a launch takes (`Hc`), which the executor and Ibis run. The latent attention's
-//! own launches are the layer kind's (src/dynamic/mla.rs), the streams' mixing the streams kind's (src/dynamic/residual.rs).
+//! GLM-5.3-Flash's and Kimi-K3's kernels (kernels/glm.cu, kernels/mla.cu) with typed launches: Kimi delta attention, the embedding into the residual streams and
+//! the small dense product (`KernGlm`), and the streams' mixing weights a launch takes (`Hc`), which the executor and Ibis run. The latent attention's own launches and an
+//! indexer's are the layer kind's (src/dynamic/mla.rs), the streams' mixing the streams kind's (src/dynamic/residual.rs).
 
 use crate::dev::{Buf, Dev};
-use crate::ffi::{err, Result, Stream};
+use crate::ffi::{Result, Stream};
 use crate::kern::causal_conv::conv_runs;
 use crate::launch;
 
@@ -30,8 +30,6 @@ pub struct KernGlm {
     out: crate::kt::glm_kda_out,
     out_w32: crate::kt::glm_kda_out_w32,
     pub(crate) small: super::small_linear::SmallLinear,
-    // the indexer's pick (kernels/mla.cu), which Ibis's engine runs on its own caches; the latent attention itself is src/dynamic/mla.rs's
-    select: crate::kt::idx_pick,
 }
 
 /// The dynamic shared memory `mla_attn` (kernels/mla.cu) may take on `dev`: the GPU's most a block, less a KiB for the kernel's own (its block sums' 256 bytes).
@@ -63,7 +61,6 @@ impl KernGlm {
             out: dev.typed()?,
             out_w32: dev.typed()?,
             small: super::small_linear::SmallLinear::load(dev)?,
-            select: dev.typed()?,
         })
     }
 
@@ -154,31 +151,6 @@ impl KernGlm {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn delta_out(&self, s: Stream, core: u64, og: u64, w: u64, w32: bool, att: u64, n: u32, heads: i32, eps: f32) -> Result<()> {
         launch!(if w32 { self.out_w32.sig() } else { self.out.sig() }, [n, heads as u32, 1], [128, 1, 1], s; core, og, w, att, heads, eps)
-    }
-
-    /// The tokens each of n rows attends to: sel [n, tmax] int32 (the first cnt[i] of a row), from the scores.
-    ///
-    /// # Safety
-    /// As `streams`; ksel at most 1,024: this entry's own bound; the kernel here, `idx_pick`, takes any count.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn select(
-        &self,
-        s: Stream,
-        scores: u64,
-        pmax: i32,
-        pos: u64,
-        sel: u64,
-        cnt: u64,
-        tmax: i32,
-        kp: i32,
-        ksel: i32,
-        tail: bool,
-        n: u32,
-    ) -> Result<()> {
-        if ksel <= 0 || ksel > 1024 {
-            return err(format!("an indexer that picks {ksel} groups of keys: this engine runs up to 1,024"));
-        }
-        launch!(self.select, [n, 1, 1], [1024, 1, 1], s; scores, pmax, pos, kp, ksel, kp, tail as i32, sel, tmax, cnt, 0u64, 0i32, 0i32, 0i32)
     }
 
     /// y [m, rows] = x [m, cols] W^T for a bf16 W the library does not pack.
