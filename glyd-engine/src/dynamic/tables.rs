@@ -315,11 +315,11 @@ impl HostTable {
                 bad.fetch_min(ids[i], Ordering::Relaxed);
             }
         };
-        // (a step's few rows held in memory cost less to copy than threads to start: this thread copies the first FIRST_ROWS, up to one that is not held. Where all of those
-        // are held the others are taken to be, a prompt's thousands, and threads are started for HELD_ROWS each)
+        // (a step's few rows held in memory cost less to copy than threads to start: this thread copies the first HELD_ALONE bytes of them, up to a row that is not held.
+        // Where all of those are held the others are taken to be, a prompt's thousands, and a thread is started for every HELD_EACH bytes)
         let out = &mut out[..ids.len() * rb];
-        let mut first = 0;
-        for (i, o) in out.chunks_mut(rb).take(FIRST_ROWS).enumerate() {
+        let (alone, mut first) = (HELD_ALONE.div_ceil(rb), 0);
+        for (i, o) in out.chunks_mut(rb).take(alone).enumerate() {
             let Some(finite) = self.in_memory(ids[i] as usize, o) else { break };
             note(i, finite);
             first = i + 1;
@@ -335,7 +335,7 @@ impl HostTable {
                 false
             }
         };
-        let each = if first == FIRST_ROWS { HELD_ROWS } else { DISK_ROWS };
+        let each = if first == alone { HELD_EACH.div_ceil(rb) } else { DISK_EACH };
         fill(&mut out[first * rb..], rb, each, now, |i, o| {
             // (a row the disk has just read, by a read again: `Mapping::read_waiting`; through the mapping where there are no such reads)
             if let Some(finite) = self.read(ids[i] as usize, o, true) {
@@ -362,12 +362,13 @@ impl HostTable {
     }
 }
 
-/// The rows of a gathering that its own thread copies where they are held in memory (`HostTable::gather`): a decode step's rows of 16 sequences and more.
-const FIRST_ROWS: usize = 512;
+/// The bytes of a gathering that its own thread copies where they are held in memory (`HostTable::gather`), more than a decode step's of 16 sequences, and the bytes of the
+/// others that a thread is started for.
+const HELD_ALONE: usize = 128 << 10;
+const HELD_EACH: usize = 512 << 10;
 
-/// The rows held in memory that a thread is started for, and those that may have to come from the disk.
-const HELD_ROWS: usize = 2048;
-const DISK_ROWS: usize = 64;
+/// The rows that may have to come from the disk that a thread is started for.
+const DISK_EACH: usize = 64;
 
 /// `out` (items of `size` bytes) filled, by several threads where the items are many: each thread first has `now(i, item i)` fill those of its items whose bytes
 /// are in memory, which asks for the others and says false, and then `f(i, item i)` the others, which waits for the disk. A row of a mapped table that is not in
@@ -766,7 +767,7 @@ mod tests {
                     is
                 };
                 let waited = AtomicU32::new(0);
-                fill(&mut out, 4, DISK_ROWS, now, |i, o| {
+                fill(&mut out, 4, DISK_EACH, now, |i, o| {
                     assert!(asked[i].load(Ordering::SeqCst) == 1 && i % there != 0, "row {i} of {n}");
                     waited.fetch_add(1, Ordering::SeqCst);
                     o.copy_from_slice(&row(i));
@@ -825,7 +826,7 @@ mod tests {
             let mut ids = ids.clone();
             if in_order {
                 ids.sort_unstable();
-                assert!((ids[FIRST_ROWS] as usize) < rows / 2 && ids[ids.len() / 2 + 99] as usize >= rows / 2);
+                assert!((ids[HELD_ALONE / (cols * 2)] as usize) < rows / 2 && ids[ids.len() / 2 + 99] as usize >= rows / 2);
             }
             let table = HostTable::open(&ck, &it, &mut HashMap::new()).unwrap();
             if waits {
