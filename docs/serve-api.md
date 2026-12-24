@@ -2295,7 +2295,9 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   as they are kept, since the GPU keeps a few and writes one over at every prompt's end. The GPU gathers a step's blocks into memory of its own before the step's work, and one transfer brings them to the computer beside the steps: no
   step waits for the link. A block taken before it was copied is sent so before the step that writes it, where the transfers before have made way.
   What goes is every layer
-  group's copy of the block that holds its name then: a ring in bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its
+  group's copy of the block that holds its name then, of sliding-window layers only the windows a later request is likely to go on from (those the cache keeps, too: behind a prompt's
+  end, behind a conversation's last token, behind the end of a start that was found, and behind one that was lost and run again): a block that a window has only passed goes without a copy
+  (`a_tier_holds_the_windows_conversations_go_on_from`), and a request that parts from an earlier one there runs its start again once, after which the GPU keeps that window. A copy has a ring in bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its
   keys), a ring in lossless 12-bit pages as the page is (its escape chunks and its raw slab with it), and, for a model with recurrent states (Gated DeltaNet,
   Mamba-2, Kimi delta attention, short convolutions, DeepSeek-V4's compressors), the states after the block's last token where the block ends a boundary whose
   states the engine keeps; a block that ends none goes without them, and a start is found on the host only to a block that has them, as on the GPU. A block's

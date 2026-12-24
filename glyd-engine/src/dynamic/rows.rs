@@ -4383,9 +4383,9 @@ impl ModelStep for Dyn {
             Ok(slot) => {
                 self.prompt_is(slot, Some(n));
                 // (and the window a next turn goes on from is kept: the one behind the prompt's end, `Pages::prompt_ends`)
-                let every = self.snap_every().max(BLOCK);
+                let (every, chunk) = (self.snap_every().max(BLOCK), self.chunk);
                 if let Some(pg) = self.paged.as_mut() {
-                    pg.pages.prompt_ends(slot, n, every);
+                    pg.pages.prompt_ends(slot, n, every, chunk);
                 }
             }
             Err(_) if super::keeps_prompt(&self.big.d) => {
