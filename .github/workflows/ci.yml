@@ -1202,7 +1202,8 @@ jobs:
     name: Installers parse
     needs: changes
     if: needs.changes.outputs.installers == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
+    # (GitHub's machine: PowerShell is on its image, and not on every machine of the project's own)
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
