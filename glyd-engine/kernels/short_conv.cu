@@ -8,18 +8,19 @@
 // n rows of one sequence, one after another: x [n, xs] the input product's rows (B at column c, C at ch + c, x at 2 ch + c), w [ch, K] bf16 (a channel's taps, the oldest
 // first), st fp32 [ch, K - 1] the channel's last K - 1 values of u (the oldest first), read and left holding the last K - 1 of these rows; y [n, ch]. A thread a channel and a run of `cut`
 // rows (causal_conv.h).
-__device__ __forceinline__ void sc_conv_of(const bf16* x, int xs, const bf16* w, float* st, bf16* y, int run, int cut, int n, int ch, int K) {
+template <typename Keep>
+__device__ __forceinline__ void sc_conv_of(const bf16* x, int xs, const bf16* w, const float* st, const Keep& to, bf16* y, int run, int cut, int n, int ch, int K) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch || K < 1 || K > SC_TAPS) return;
     const int H = K - 1;
     float wk[SC_TAPS];
     for (int j = 0; j < K; j++) wk[j] = b2f(w[(size_t)c * K + j]);
-    float* kept = st + (size_t)c * H;
+    const size_t kept = (size_t)c * H;
     auto in = [&](int t) {
         const bf16* row = x + (size_t)t * xs;
         return b2f(row[c]) * b2f(row[2 * ch + c]);
     };
-    causal_walk<SC_TAPS>(run, cut, n, H, in, [&](int j) { return kept[j]; }, [&](int j, float v) { kept[j] = v; }, [&](int t, const float* s, float u) {
+    causal_walk<SC_TAPS, Keep::each>(run, cut, n, H, in, [&](int j) { return st[kept + j]; }, [&](int t, int j, float v) { to.at(t)[kept + j] = v; }, [&](int t, const float* s, float u) {
         float acc = 0.f;
         for (int j = 0; j < H; j++) acc = fmaf(wk[j], s[j], acc);
         acc = fmaf(wk[H], u, acc);
@@ -29,7 +30,7 @@ __device__ __forceinline__ void sc_conv_of(const bf16* x, int xs, const bf16* w,
 
 // (blocks of 256 threads, which the bound says: a thread's taps and history may be held in registers; grid ch / 256 by the pass's runs)
 extern "C" __global__ void __launch_bounds__(256) sc_conv(const bf16* x, int xs, const bf16* w, float* st, bf16* y, int n, int ch, int K, int cut) {
-    sc_conv_of(x, xs, w, st, y, blockIdx.y, cut, n, ch, K);
+    sc_conv_of(x, xs, w, st, KeepLast<float>{st}, y, blockIdx.y, cut, n, ch, K);
 }
 
 // The short convolution with its residual and no gate (src/runtime/kinds.rs `ConvRes`, Inkling's on an attention's keys, values and output and on a feed-forward's
@@ -37,7 +38,8 @@ extern "C" __global__ void __launch_bounds__(256) sc_conv(const bf16* x, int xs,
 // u through its K taps (w bf16 [ch, K], the oldest first) over the state st fp32 [ch, K - 1] (the channel's last K - 1 inputs, the oldest first, read and left holding
 // the last K - 1 of these rows), plus u: y = conv(u) + u, fp32, rounded once; with div > 0 (Inkling 2's, `ConvRes::scaled`) y = (conv(u) + u) / div, the division fp32
 // (div 0: none, Inkling's). A thread a channel, its rows one after another: each row's value read before it is written.
-__device__ __forceinline__ void sc_res_of(bf16* x, int xs, const bf16* w, float* st, int n, int ch, int K, float div) {
+template <typename Keep>
+__device__ __forceinline__ void sc_res_of(bf16* x, int xs, const bf16* w, const float* st, const Keep& to, int n, int ch, int K, float div) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch || K < 1 || K > SC_TAPS) return;
     const int H = K - 1;
@@ -53,22 +55,23 @@ __device__ __forceinline__ void sc_res_of(bf16* x, int xs, const bf16* w, float*
         *at = f2b(div > 0.f ? (acc + u) / div : acc + u);
         for (int j = 0; j + 1 < H; j++) s[j] = s[j + 1];
         if (H > 0) s[H - 1] = u;
+        if (Keep::each || t + 1 == n)
+            for (int j = 0; j < H; j++) to.at(t)[(size_t)c * H + j] = s[j];
     }
-    for (int j = 0; j < H; j++) st[(size_t)c * H + j] = s[j];
 }
 
 // (blocks of 256 threads, as sc_conv's)
 extern "C" __global__ void __launch_bounds__(256) sc_res(bf16* x, int xs, const bf16* w, float* st, int n, int ch, int K, float div) {
-    sc_res_of(x, xs, w, st, n, ch, K, div);
+    sc_res_of(x, xs, w, st, KeepLast<float>{st}, n, ch, K, div);
 }
 
-// sc_res of a step's rows that decode, a token of a sequence each (grid ch / 256 by rows): row r's state at sts[r ss] (0: a padding row, left as it is, which reads and
-// writes no state), its row r of x in place. Each row's arithmetic is sc_res's on that sequence's one token.
+// sc_res of a step's rows that decode, a sequence's token and the tokens guessed to follow it (grid ch / 256 by rows): the rows' states by the table sts (`RowStates`; a
+// padding row is left as it is), row r of x in place. A sequence's rows run in its first one's blocks, as sc_res runs them.
 extern "C" __global__ void __launch_bounds__(256) sc_res_rows(bf16* x, int xs, const bf16* w, const unsigned long long* sts, int ss, int ch, int K, float div) {
     const int r = blockIdx.y;
-    float* st = reinterpret_cast<float*>(sts[(size_t)r * ss]);
-    if (!st) return;
-    sc_res_of(x + (size_t)r * xs, xs, w, st, 1, ch, K, div);
+    const RowStates s{sts, ss};
+    if (!s.from(r) || s.follows(r)) return;
+    sc_res_of(x + (size_t)r * xs, xs, w, reinterpret_cast<const float*>(s.from(r)), KeepEach<float>{s, r}, s.run(r, gridDim.y), ch, K, div);
 }
 
 // Inkling 2's dynamic convolution with its residual (src/runtime/kinds.rs `Attn::kv_dyn`, its full layers' keys and values; src/runtime/reference/short_conv.rs
@@ -76,7 +79,8 @@ extern "C" __global__ void __launch_bounds__(256) sc_res_rows(bf16* x, int xs, c
 // the token's own at 0) w[j][c] + p[h][j]: w bf16 [K, ch] the static taps (the token's own first), p the row's own taps, bf16 at dyn + t ds + h K + j (head h's K
 // together); over the state st fp32 [ch, K - 1] (the channel's last K - 1 inputs, the oldest first, read and left holding the last K - 1 of these rows); y = (sum over
 // j of tap_j u_(t - j), from j = 0, + u) / div, fp32, rounded once. A thread a channel, its rows one after another.
-__device__ __forceinline__ void sc_dyn_of(bf16* x, int xs, const bf16* w, const bf16* dyn, int ds, float* st, int n, int ch, int heads, int K, float div) {
+template <typename Keep>
+__device__ __forceinline__ void sc_dyn_of(bf16* x, int xs, const bf16* w, const bf16* dyn, int ds, const float* st, const Keep& to, int n, int ch, int heads, int K, float div) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch || K < 1 || K > SC_TAPS || heads < 1 || ch % heads != 0 || !(div > 0.f)) return;
     const int H = K - 1, hd = c / (ch / heads);
@@ -93,23 +97,24 @@ __device__ __forceinline__ void sc_dyn_of(bf16* x, int xs, const bf16* w, const 
         *at = f2b((acc + u) / div);
         for (int j = 0; j + 1 < H; j++) s[j] = s[j + 1];
         if (H > 0) s[H - 1] = u;
+        if (Keep::each || t + 1 == n)
+            for (int j = 0; j < H; j++) to.at(t)[(size_t)c * H + j] = s[j];
     }
-    for (int j = 0; j < H; j++) st[(size_t)c * H + j] = s[j];
 }
 
 // (blocks of 256 threads, as sc_res's)
 extern "C" __global__ void __launch_bounds__(256) sc_dyn(bf16* x, int xs, const bf16* w, const bf16* dyn, int ds, float* st, int n, int ch, int heads, int K, float div) {
-    sc_dyn_of(x, xs, w, dyn, ds, st, n, ch, heads, K, div);
+    sc_dyn_of(x, xs, w, dyn, ds, st, KeepLast<float>{st}, n, ch, heads, K, div);
 }
 
-// sc_dyn of a step's rows that decode, a token of a sequence each (grid ch / 256 by rows): row r's state at sts[r ss] (0: a padding row, left as it is), its row r of x in
-// place and of the taps' product at dyn + r ds.
+// sc_dyn of a step's rows that decode, a sequence's token and the tokens guessed to follow it (grid ch / 256 by rows): the rows' states by the table sts (`RowStates`; a padding
+// row is left as it is), row r of x in place and of the taps' product at dyn + r ds. A sequence's rows run in its first one's blocks, as sc_dyn runs them.
 extern "C" __global__ void __launch_bounds__(256) sc_dyn_rows(bf16* x, int xs, const bf16* w, const bf16* dyn, int ds, const unsigned long long* sts, int ss, int ch,
                                                                int heads, int K, float div) {
     const int r = blockIdx.y;
-    float* st = reinterpret_cast<float*>(sts[(size_t)r * ss]);
-    if (!st) return;
-    sc_dyn_of(x + (size_t)r * xs, xs, w, dyn + (size_t)r * ds, ds, st, 1, ch, heads, K, div);
+    const RowStates s{sts, ss};
+    if (!s.from(r) || s.follows(r)) return;
+    sc_dyn_of(x + (size_t)r * xs, xs, w, dyn + (size_t)r * ds, ds, reinterpret_cast<const float*>(s.from(r)), KeepEach<float>{s, r}, s.run(r, gridDim.y), ch, heads, K, div);
 }
 
 // Inkling 2's L2 clips (src/runtime/kinds.rs `L2Clip`; the reference's `L2Clip::clip`): x [n, xs] in place, `heads` heads of `dim` values from column 0 (the caller offsets
@@ -131,15 +136,17 @@ extern "C" __global__ void __launch_bounds__(512) head_clip(bf16* x, int xs, con
     if (c < dim) at[c] = f2b(v * f);
 }
 
-// sc_conv of a step's rows that decode, a token of a sequence each (grid ch / 256 by rows): row r's state at sts[r ss] (a table of addresses; 0: a padding row, whose output
-// is zeroed and which reads and writes no state), its input row r of x, its output row r of y. Each row's arithmetic is sc_conv's on that sequence's one token.
+// sc_conv of a step's rows that decode, a sequence's token and the tokens guessed to follow it (grid ch / 256 by rows): the rows' states by the table sts (causal_conv.h
+// `RowStates`; a padding row's output is zeroed), row r's input row r of x, its output row r of y. A sequence's rows run in its first one's blocks, as sc_conv runs them.
 extern "C" __global__ void __launch_bounds__(256) sc_conv_rows(const bf16* x, int xs, const bf16* w, const unsigned long long* sts, int ss, bf16* y, int ch, int K) {
     const int r = blockIdx.y;
-    float* st = reinterpret_cast<float*>(sts[(size_t)r * ss]);
-    if (!st) {
+    const RowStates s{sts, ss};
+    if (!s.from(r)) {
         const int c = blockIdx.x * blockDim.x + threadIdx.x;
         if (c < ch) y[(size_t)r * ch + c] = f2b(0.f);
         return;
     }
-    sc_conv_of(x + (size_t)r * xs, xs, w, st, y + (size_t)r * ch, 0, 1, 1, ch, K);
+    if (s.follows(r)) return;
+    const int n = s.run(r, gridDim.y);
+    sc_conv_of(x + (size_t)r * xs, xs, w, reinterpret_cast<const float*>(s.from(r)), KeepEach<float>{s, r}, y + (size_t)r * ch, 0, n, n, ch, K);
 }

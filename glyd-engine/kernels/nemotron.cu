@@ -10,12 +10,13 @@
 // ---- the convolution ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 // The causal depthwise convolution of kernel 4 over the first C channels of the rows x [n, xs], plus the channel's bias, then SiLU (fp32, one rounding): w [C, 4] (the oldest tap first),
 // st [3, C] the channel's last three inputs (the oldest first), read and left holding the last three of these rows; y [n, C]. A thread a channel and a run of `cut` rows (causal_conv.h).
-__device__ __forceinline__ void nh_conv_of(const bf16* x, int xs, const bf16* w, const bf16* bias, bf16* st, bf16* y, int run, int cut, int n, int C) {
+template <typename Keep>
+__device__ __forceinline__ void nh_conv_of(const bf16* x, int xs, const bf16* w, const bf16* bias, const bf16* st, const Keep& to, bf16* y, int run, int cut, int n, int C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const float w0 = b2f(w[c * 4]), w1 = b2f(w[c * 4 + 1]), w2 = b2f(w[c * 4 + 2]), w3 = b2f(w[c * 4 + 3]), bb = b2f(bias[c]);
     auto in = [&](int t) { return b2f(x[(size_t)t * xs + c]); };
-    causal_walk<3>(run, cut, n, 3, in, [&](int j) { return b2f(st[j * C + c]); }, [&](int j, float v) { st[j * C + c] = f2b(v); }, [&](int t, const float* s, float xv) {
+    causal_walk<3, Keep::each>(run, cut, n, 3, in, [&](int j) { return b2f(st[j * C + c]); }, [&](int t, int j, float v) { to.at(t)[j * C + c] = f2b(v); }, [&](int t, const float* s, float xv) {
         float acc = fmaf(w0, s[0], bb);
         acc = fmaf(w1, s[1], acc);
         acc = fmaf(w2, s[2], acc);
@@ -25,31 +26,34 @@ __device__ __forceinline__ void nh_conv_of(const bf16* x, int xs, const bf16* w,
 }
 
 // (grid C / 256 by the pass's runs)
-extern "C" __global__ void nh_conv(const bf16* x, int xs, const bf16* w, const bf16* bias, bf16* st, bf16* y, int n, int C, int cut) { nh_conv_of(x, xs, w, bias, st, y, blockIdx.y, cut, n, C); }
+extern "C" __global__ void nh_conv(const bf16* x, int xs, const bf16* w, const bf16* bias, bf16* st, bf16* y, int n, int C, int cut) { nh_conv_of(x, xs, w, bias, st, KeepLast<bf16>{st}, y, blockIdx.y, cut, n, C); }
 
-// nh_conv of a step's rows that decode, a token of a sequence each (grid C / 256 by rows): row r's state at sts[r ss] (a table of addresses; 0: a padding row, whose output
-// is zeroed and which reads and writes no state), its input row r of x, its output row r of y. Each row's arithmetic is nh_conv's on that sequence's one token.
+// nh_conv of a step's rows that decode, a sequence's token and the tokens guessed to follow it (grid C / 256 by rows): the rows' states by the table sts (causal_conv.h `RowStates`; a
+// padding row's output is zeroed), row r's input row r of x, its output row r of y. A sequence's rows run in its first one's blocks, their arithmetic nh_conv's on those tokens.
 extern "C" __global__ void nh_conv_rows(const bf16* x, int xs, const bf16* w, const bf16* bias, const unsigned long long* sts, int ss, bf16* y, int C) {
     const int r = blockIdx.y;
-    bf16* st = reinterpret_cast<bf16*>(sts[(size_t)r * ss]);
-    if (!st) {
+    const RowStates s{sts, ss};
+    if (!s.from(r)) {
         const int c = blockIdx.x * blockDim.x + threadIdx.x;
         if (c < C) y[(size_t)r * C + c] = f2b(0.f);
         return;
     }
-    nh_conv_of(x + (size_t)r * xs, xs, w, bias, st, y + (size_t)r * C, 0, 1, 1, C);
+    if (s.follows(r)) return;
+    const int n = s.run(r, gridDim.y);
+    nh_conv_of(x + (size_t)r * xs, xs, w, bias, reinterpret_cast<const bf16*>(s.from(r)), KeepEach<bf16>{s, r}, y + (size_t)r * C, 0, n, n, C);
 }
 
 // ---- the selective state update, one token after another ---------------------------------------------------------------------------------------------------------------------------
 // For the n rows of a sequence: xc [n, cs] the convolution's output, dtr [n, dts] the dt columns of the in_proj's output (bf16), dt_bias, A_log and D bf16 [nh]; state fp32 [nh, 64, 128] (the
 // state S[h][p][i]), read and written back; y [n, nh 64] (bf16, before the gated norm). Per token and head: dt = max(softplus(dt + dt_bias), dt_min), A = -exp(A_log),
 // S = S exp(A dt) + dt x B^T, y = S C + D x (B and C of the head's group). A warp a channel of a head (grid nh x 64 / warps), a lane 4 of the state's 128.
-__device__ __forceinline__ void nh_ssm_of(const bf16* xc, int cs, const bf16* dtr, int dts, const bf16* dt_bias, const bf16* A_log, const bf16* Dp, float* state, bf16* y, int n, int nh,
+template <typename Keep>
+__device__ __forceinline__ void nh_ssm_of(const bf16* xc, int cs, const bf16* dtr, int dts, const bf16* dt_bias, const bf16* A_log, const bf16* Dp, const float* state, const Keep& to, bf16* y, int n, int nh,
                                           int ng, float dt_min) {
     const int h = blockIdx.x, lane = threadIdx.x & 31, p = blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int di = nh * NH_P, g = h / (nh / ng);
-    float* st = state + ((size_t)h * NH_P + p) * NH_N + lane * 4;
-    float4 s = *reinterpret_cast<const float4*>(st);
+    const size_t at = ((size_t)h * NH_P + p) * NH_N + lane * 4;
+    float4 s = *reinterpret_cast<const float4*>(state + at);
     const float Ah = -expf(b2f(A_log[h])), dtb = b2f(dt_bias[h]), Dh = b2f(Dp[h]);
     for (int t = 0; t < n; t++) {
         const bf16* row = xc + (size_t)t * cs;
@@ -69,28 +73,30 @@ __device__ __forceinline__ void nh_ssm_of(const bf16* xc, int cs, const bf16* dt
         acc = fmaf(s.w, c23.y, acc);
         acc = warp_sum(acc);
         if (lane == 0) y[(size_t)t * di + h * NH_P + p] = f2b(fmaf(Dh, xv, acc));
+        if (Keep::each || t + 1 == n) *reinterpret_cast<float4*>(to.at(t) + at) = s;
     }
-    *reinterpret_cast<float4*>(st) = s;
 }
 
 extern "C" __global__ void __launch_bounds__(256) nh_ssm(const bf16* xc, int cs, const bf16* dtr, int dts, const bf16* dt_bias, const bf16* A_log, const bf16* Dp, float* state, bf16* y, int n, int nh,
                                                          int ng, float dt_min) {
-    nh_ssm_of(xc, cs, dtr, dts, dt_bias, A_log, Dp, state, y, n, nh, ng, dt_min);
+    nh_ssm_of(xc, cs, dtr, dts, dt_bias, A_log, Dp, state, KeepLast<float>{state}, y, n, nh, ng, dt_min);
 }
 
-// nh_ssm of a step's rows that decode, a token of a sequence each (grid nh by 64 / warps by rows): row r's state at sts[r ss] (0: a padding row, whose output is zeroed and
-// which reads and writes no state), its rows of xc, dtr and y at r cs, r dts and r nh 64. Each row's arithmetic is nh_ssm's on that sequence's one token.
+// nh_ssm of a step's rows that decode, a sequence's token and the tokens guessed to follow it (grid nh by 64 / warps by rows): the rows' states by the table sts (`RowStates`; a
+// padding row's output is zeroed), row r's rows of xc, dtr and y at r cs, r dts and r nh 64. A sequence's rows run in its first one's blocks, their arithmetic nh_ssm's.
 extern "C" __global__ void __launch_bounds__(256) nh_ssm_rows(const bf16* xc, int cs, const bf16* dtr, int dts, const bf16* dt_bias, const bf16* A_log, const bf16* Dp,
                                                               const unsigned long long* sts, int ss, bf16* y, int nh, int ng, float dt_min) {
     const int r = blockIdx.z;
-    float* st = reinterpret_cast<float*>(sts[(size_t)r * ss]);
+    const RowStates s{sts, ss};
     bf16* out = y + (size_t)r * nh * NH_P;
-    if (!st) {
+    if (!s.from(r)) {
         const int p = blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5);
         if ((threadIdx.x & 31) == 0) out[blockIdx.x * NH_P + p] = f2b(0.f);
         return;
     }
-    nh_ssm_of(xc + (size_t)r * cs, cs, dtr + (size_t)r * dts, dts, dt_bias, A_log, Dp, st, out, 1, nh, ng, dt_min);
+    if (s.follows(r)) return;
+    nh_ssm_of(xc + (size_t)r * cs, cs, dtr + (size_t)r * dts, dts, dt_bias, A_log, Dp, reinterpret_cast<const float*>(s.from(r)), KeepEach<float>{s, r}, out,
+              s.run(r, gridDim.z), nh, ng, dt_min);
 }
 
 // ---- the same in chunks of NH_L tokens (state-space duality: transformers' mamba2_chunk_scan), for a prompt --------------------------------------------------------------------------------

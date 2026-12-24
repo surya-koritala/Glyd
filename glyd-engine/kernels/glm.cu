@@ -37,12 +37,13 @@ __device__ __forceinline__ float kda_gate(float bound, float Ah, float x) { retu
 // product (bf16), dtb [H 128] and alog [H] fp32, bb [n, H] the input gate's product (bf16), state fp32 [H, 128, 128] (S[i][j]), read and written back; core [n, H 128] the outputs (bf16, before the gated norm). Per token
 // and head: q and k l2-normed (x / sqrt(sum x^2 + 1e-6); q times 128^-0.5), beta = sigmoid(b) rounded to bf16, g[i] = bound * sigmoid(exp(A_log) * (fg[i] + dt_bias[i])) (fp32, the bound -5; a bound of 0: the gate with none, kda_gate), S = diag(exp(g)) S;
 // S += k (beta (v - S^T k))^T; o = S^T q. A block a head, a thread a column of S (in registers); the heads' gates are one a thread, shared through shared memory.
-__device__ __forceinline__ void kda_rec_of(int h, const bf16* xc, const bf16* fg, const float* dtb, const float* alog, const bf16* bb, float* state, bf16* core, int n, int H, float bound) {
+template <typename Keep>
+__device__ __forceinline__ void kda_rec_of(int h, const bf16* xc, const bf16* fg, const float* dtb, const float* alog, const bf16* bb, const float* state, const Keep& to, bf16* core, int n, int H, float bound) {
     const int j = threadIdx.x, lane = j & 31, w = j >> 5;
     const int qd = H * GM_D;
     __shared__ __align__(16) float qk[3][GM_D];
     __shared__ float red[2][4];
-    float* st = state + (size_t)h * GM_D * GM_D;
+    const float* st = state + (size_t)h * GM_D * GM_D;
     float S[GM_D];
 #pragma unroll
     for (int i = 0; i < GM_D; i++) S[i] = st[i * GM_D + j];
@@ -95,28 +96,33 @@ __device__ __forceinline__ void kda_rec_of(int h, const bf16* xc, const bf16* fg
             o3 = fmaf(S[4 * i + 3], qq.w, o3);
         }
         core[(size_t)t * qd + h * GM_D + j] = f2b((o0 + o1) + (o2 + o3));
-    }
+        if (Keep::each || t + 1 == n) {
+            float* out = to.at(t) + (size_t)h * GM_D * GM_D;
 #pragma unroll
-    for (int i = 0; i < GM_D; i++) st[i * GM_D + j] = S[i];
+            for (int i = 0; i < GM_D; i++) out[i * GM_D + j] = S[i];
+        }
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(128, 1) glm_kda_rec(const bf16* xc, const bf16* fg, const float* dtb, const float* alog, const bf16* bb, float* state, bf16* core, int n, int H, float bound) {
-    kda_rec_of(blockIdx.x, xc, fg, dtb, alog, bb, state, core, n, H, bound);
+    kda_rec_of(blockIdx.x, xc, fg, dtb, alog, bb, state, KeepLast<float>{state}, core, n, H, bound);
 }
 
-// glm_kda_rec of a step's rows that decode, a token of a sequence each (grid H by rows, as qwen35.cu's gdn_recurrent_rows): row r's state at sts[r ss] (0: a padding row, whose
-// output is zeroed and which reads and writes no state), its rows of xc, fg, bb and core at r 3 H 128, r H 128, r H and r H 128. Each row's arithmetic is glm_kda_rec's on that
-// sequence's one token.
+// glm_kda_rec of a step's rows that decode, a sequence's token and the tokens guessed to follow it (grid H by rows, as qwen35.cu's gdn_recurrent_rows): the rows' states by the table
+// sts (causal_conv.h `RowStates`; a padding row's output is zeroed), row r's rows of xc, fg, bb and core at r 3 H 128, r H 128, r H and r H 128. A sequence's rows run in its first
+// one's blocks, their arithmetic glm_kda_rec's.
 extern "C" __global__ void __launch_bounds__(128, 1) glm_kda_rec_rows(const bf16* xc, const bf16* fg, const float* dtb, const float* alog, const bf16* bb, const unsigned long long* sts, int ss, bf16* core, int H,
                                                                       float bound) {
     const int r = blockIdx.y, qd = H * GM_D;
-    float* st = reinterpret_cast<float*>(sts[(size_t)r * ss]);
+    const RowStates s{sts, ss};
     bf16* out = core + (size_t)r * qd;
-    if (!st) {
+    if (!s.from(r)) {
         out[blockIdx.x * GM_D + threadIdx.x] = f2b(0.f);
         return;
     }
-    kda_rec_of(blockIdx.x, xc + (size_t)r * 3 * qd, fg + (size_t)r * qd, dtb, alog, bb + (size_t)r * H, st, out, 1, H, bound);
+    if (s.follows(r)) return;
+    kda_rec_of(blockIdx.x, xc + (size_t)r * 3 * qd, fg + (size_t)r * qd, dtb, alog, bb + (size_t)r * H, reinterpret_cast<const float*>(s.from(r)), KeepEach<float>{s, r}, out,
+               s.run(r, gridDim.y), H, bound);
 }
 
 // The same rule over chunks of GM_L tokens (the WY form of the gated delta rule with a decay for each key channel: flash-linear-attention's chunk_kda, transformers' chunk_kimi_delta_attention), for a prompt. With
