@@ -399,6 +399,10 @@ pub trait Gen {
     fn as_step(&mut self, _users: usize) -> Result<Option<(usize, &mut dyn crate::sched::ModelStep)>> {
         Ok(None)
     }
+    /// Which replies are guessed ahead, as the start says it: of a server's engine once `as_step` has made its room, on which it can depend. None: nothing guesses, or the loader said it.
+    fn drafting(&self) -> Option<String> {
+        None
+    }
     /// The part (0 to 1) of the GPU's free memory `as_step` makes its keys and values and its sequences' states of (1: all of it; `serve --with` gives the first model half).
     fn share_memory(&mut self, _part: f64) {}
     /// The plan the loader took: `as_step` holds at most its `users` sequences, their keys, values and states in its `kv` bytes (src/plan.rs `LoadPlan`); an engine no
