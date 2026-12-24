@@ -289,11 +289,10 @@ impl super::Dyn {
         Ok(set)
     }
 
-    /// Op `i` of layer `l` of `p` in a pass `pc` of pieces: an operation of a piece run (a warm-up), captured (a capture) or left to the piece's graph (a replay), the piece
-    /// opened first where none is: true, it is done. An operation that cuts the pieces closes the one open: false, the caller runs it, except in a warm-up or a capture (true:
-    /// nothing else is queued).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn in_piece(&self, pc: &mut Run, p: &super::Part, l: usize, i: usize, op: &Op, n: usize, pos: (u64, u64)) -> crate::ffi::Result<bool> {
+    /// The operation `op`, which `run` launches, in a pass `pc` of pieces: an operation of a piece run (a warm-up), captured (a capture) or left to the piece's graph (a
+    /// replay), the piece opened first where none is: true, it is done. An operation that cuts the pieces closes the one open: false, the caller runs it, except in a warm-up
+    /// or a capture (true: nothing else is queued).
+    pub(super) unsafe fn in_piece(&self, pc: &mut Run, op: &Op, run: impl FnOnce() -> crate::ffi::Result<()>) -> crate::ffi::Result<bool> {
         match (pc.mode, role(op)) {
             (Mode::Eager, _) => Ok(false),
             (_, Role::Nothing) => Ok(true),
@@ -303,7 +302,7 @@ impl super::Dyn {
             }
             (Mode::Warm, Role::Piece) => {
                 pc.open = true;
-                self.op(p, l, i, op, n, pos)?;
+                run()?;
                 Ok(true)
             }
             (Mode::Capture, Role::Piece) => {
@@ -313,7 +312,7 @@ impl super::Dyn {
                     self.capturing.set(true);
                     pc.open = true;
                 }
-                self.op(p, l, i, op, n, pos)?;
+                run()?;
                 Ok(true)
             }
             (Mode::Replay(set), Role::Piece) => {
