@@ -58,7 +58,7 @@ fn open(a: &crate::args::Args, tag: &str, users: usize) -> Result<Option<Dyn>> {
             e.layout,
             e.batched_refusal().unwrap_or_default(),
             crate::dynamic::EXACT_ROWS,
-            if e.rows_exact() { "" } else { ", a sequence a step (experts)" }
+            if e.rows_exact() { "" } else { ", a sequence a step (experts not held to the bit beside others)" }
         ),
         Err(why) => return err(format!("{case} at {level}: taken with exact replies, and its way says it is refused: {why}")),
     }
@@ -358,7 +358,7 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
     let tokens: usize = a.num("tokens", 24usize)?;
     let Some(mut e) = open(a, "exactusers", users)? else { return Ok(()) };
     let vocab = e.desc().vocab as u32;
-    // (held one a pass: no step holds a prompt's chunk beside rows that decode, a model with experts decodes a sequence a step, and nothing is kept to go on from)
+    // (held one a pass: no step holds a prompt's chunk beside rows that decode, a model with experts not held to the bit beside others decodes a sequence a step, and nothing is kept to go on from)
     let one = e.exact_way() == Ok(crate::dynamic::ExactWay::OneAPass);
     let several_rows = !one || (e.rows_exact() && e.batchable());
     let text: Option<Vec<u32>> = match a.flag("dir") {

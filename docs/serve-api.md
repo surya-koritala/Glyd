@@ -1405,8 +1405,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
   (`limits.concurrency`), a model over several GPUs to as many as every GPU holds; a model with a draft model, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets,
-  bit for bit, whatever else runs, on one GPU or several, for every model it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
-  experts' products differ in the last bits at several rows), and a request sent back to wait (for room, or for the KV cache made smaller while another
+  bit for bit, whatever else runs, on one GPU or several, for every model it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts in the expert cache, across GPUs or at the hummingbird level decodes one sequence a step (its
+  replies are not held to the bit at several rows there), and a request sent back to wait (for room, or for the KV cache made smaller while another
   program wants the GPU's memory) runs again as it first ran, its prompt as a prompt and each token it wrote a step. There is one exception: a model whose expert cache has the host compute
   some misses in its own order (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's release-format experts beside a GPU whose tensor
   cores do not add as an A10's, an L4's or a Blackwell's do, compute capability 8.6, 8.9 and 12.0, which a probe at load finds and the server says in
@@ -2039,7 +2039,8 @@ prompt is still gone on from. A row is computed by what it is:
 **One a pass**, for every other model, and for every model in stages over several GPUs: experts, recurrent layers, latent and compressed attention,
 sliding windows, picked keys, matrices held as released in FP8, the hummingbird level. The server runs it as `GLYD_ENGINE_BATCH_PREFILL=0` runs any model: each prompt
 in a pass of its own, in the chunks it has alone; the rows that decode in passes of at most 16 (the bits of 1 to 16 rows are each row's
-own), a model with experts one sequence a step (a product over the experts groups a pass's rows by expert, and its sums turn on that);
+own), a model with experts too where they are all in one GPU's memory, and one sequence a step where they are in the expert cache,
+across GPUs or at the hummingbird level;
 nothing kept, so a reply asked again and a next turn read their whole prompt again.
 
 **On more than one GPU**, nothing is kept for a next turn. With its layers cut over the GPUs, a model runs a sequence a pass, so a reply is

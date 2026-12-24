@@ -9602,8 +9602,11 @@ mod tests {
     /// A pin is found by its kernel set (`fold::kernel_set`, `pin_key`): every pin of tests/logits is the file `fixture_name` gives its case, `gpu` and level, and
     /// the Hummingbird digests of tests/packs are `packcheck::hb_digest`'s. The two sm89 cards of the M2 gate have their own: the RTX 4080 SUPER's (the CI runner's,
     /// its first 13 rows the ones recorded on 2026-11-20 under the name sm89, the long prompt's row recorded again on 2026-11-26 after the attention kind's prompt
-    /// kernels: the first and last hashes below; its qwen35 pin and Hummingbird digest recorded on 2026-11-26) and the L4's; the A10's as recorded on 2026-11-25.
+    /// kernels: the first and last hashes below; its qwen35 pin recorded on 2026-11-26) and the L4's; the A10's as recorded on 2026-11-25.
+    /// Both cards' Hummingbird digests recorded again on 2026-12-24, when a pair's sum became one block's whatever the call (kernels/moe_hb.cu); the A10's was of the order before it and is gone until an A10 records
+    /// the new one (`packcheck --engine --record` there): `packcheck` says so on one, and fails.
     /// Both cards' pins of nemotron-h at kestrel recorded again on 2026-12-24, when the products of a few rows became the engine's own by shape (src/skinny.rs).
+    /// The RTX 4080 SUPER's once more on that day, when a pair's sum of the relu squared experts became one block's whatever the call (kernels/moe_rows.cu): 2 of its 14 rows moved.
     /// The RTX 4080 SUPER's qwen35 pin recorded again on 2026-12-05 on that case's new draw (`QWEN35_HEAD`); the L4's pin of the case was of the draw
     /// before it and is gone until an L4 records the new one (`logitsrecord qwen35 --from engine --bound bits --out tests/logits` there): an L4 holds
     /// qwen35 to its reference alone till then.
@@ -9642,7 +9645,7 @@ mod tests {
         assert_eq!(by_key[&a10], ["gemma4@penguin"]);
         assert_eq!(fixture_name("nemotron-h", Some(&l4), "kestrel"), "nemotron-h.sm89-l4-58sm.kestrel.json.gz");
         assert_eq!(fixture_name("qwen35", None, "penguin"), "qwen35.json.gz");
-        for key in [&rtx, &l4, &a10] {
+        for key in [&rtx, &l4] {
             let d = crate::packcheck::hb_digest(key);
             assert_eq!(Fixture::read(&d).unwrap().gpu.as_deref(), Some(key.as_str()), "{}", d.display());
         }
@@ -11121,10 +11124,10 @@ fn random_dyn_with(case: &str, level: &str, tag: &str, o: &DynOpts) -> Result<(D
     e
 }
 
-/// The routers of the model in `dir` where `e` computes experts on the host (`Routers`), else none. Routers that cannot be read are said, and none are
+/// The routers of the model in `dir` where `e` has a mixture of experts (`Routers`), else none. Routers that cannot be read are said, and none are
 /// given: a row past the bound then fails, as one whose choices no one saw.
 fn routers_of(dir: &Path, e: &Dyn) -> Result<Option<Routers>> {
-    if !host_experts(e) {
+    if !e.has_experts() {
         return Ok(None);
     }
     match Routers::load(dir, e) {
@@ -11598,8 +11601,8 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
         fails += prompts.len() - same;
     }
     if rides {
-        // (the prompts are read by one pass in both runs, and a step of 16 rows or fewer gives each row the bits of its own; experts' products take a step's rows
-        // together, so there a reply may part at a near tie, as it may beside others with no drafts, and as any may where the prompts are too many for one pass)
+        // (the prompts are read by one pass in both runs, and a step of 16 rows or fewer gives each row the bits of its own; where that is not held
+        // (`rows_exact`) a reply may part at a near tie, as it may beside others with no drafts, and as any may where the prompts are too many for one pass)
         let own = together.iter().zip(&plain).filter(|(a, b)| a == b).count();
         if exact {
             fails += prompts.len() - own;
@@ -12557,14 +12560,16 @@ fn fill_last(s: &mut dyn crate::sched::ModelStep, slot: i32, start: usize, t: &[
 /// same step (`ModelStep::round`), the step 8, 16, 32, 64 rows and on to a chunk's. For each size:
 ///   - the row's logits against the reference's: the logits that differ (their bits), the largest difference, the KL, whether the largest logit is the same token's;
 ///   - the row's logits with another prompt of the same length beside it: what a row computes may turn on how many rows its step has (a product's kernel is picked by them), never on what
-///     the other sequence holds, so with no mixture of experts (`rows_exact`) not one bit may differ (a row that read another sequence's keys or state would);
+///     the other sequence holds, so where a step's rows are held to the bit (`rows_exact`) not one bit may differ (a row that read another sequence's keys or state would);
 ///   - the prompt's side: the logits after its last chunk run beside the row, against the same chunks alone; and, as a yardstick of what the kernels' choice by rows alone does on this model,
 ///     the same prompt alone in chunks of that size against alone in whole chunks.
 ///   - prompts of different lengths in one pass (`prefill_many`, prompts that come in together): each prompt's logits after its last token and after the step that follows it, against
-///     the prompt alone (every bit where the pass is 16 rows or fewer); and the first prompt beside other prompts of the same lengths: with no mixture of experts not a bit may differ.
+///     the prompt alone (every bit where the pass is 16 rows or fewer); and the first prompt beside other prompts of the same lengths: where a step's rows are held to the bit not one may differ.
 ///
-/// Required: in a step of 16 rows or fewer every logit is the reference's, bit for bit (what the kernels give at those sizes on every family); the other sequence's content changes nothing
-/// on a model with no mixture of experts; and every KL within --kl where one is given (a real model: a random model's logits are near ties that last bits move far). With
+/// Required: in a step of 16 rows or fewer every logit is the reference's, bit for bit (what the kernels give at those sizes on every family); in a larger one every row within the kind's bound
+/// (`BESIDE_KL`; --kl in place of its largest KL where one is given), or past it only where a router or an indexer took a near tie the other way: such rows are run again with their choices kept,
+/// and the first choice made apart is printed, its layer, what each run chose and by how little (the cases of `OPEN_PAST_16` part further, each held to a bound of its own, and their lines say OPEN); the other sequence's content
+/// changes nothing where a step's rows are held to the bit. With
 /// GLYD_ENGINE_BATCH_PREFILL=0 (every reply to be the reply alone) only the decode steps are run, and not a bit may differ at any size. Where the engine computes experts on the
 /// host (`host_experts`: which pairs the host takes turns on the call and the places' state, and the host sums a pair in another order than the GPU), what is required bit for
 /// bit is held at the kind's lossless bound instead (`Beside`), and the line says why.
@@ -12588,7 +12593,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         }
         None => random_dyn_routed(case, level, level_layout(level)?, "roundcheck", None)?,
     };
-    let (vocab, exact, host) = (e.desc().vocab as u32, e.rows_exact(), host_experts(&e));
+    let (vocab, exact, experts, host) = (e.desc().vocab as u32, e.rows_exact(), e.has_experts(), host_experts(&e));
     // (a real model's sequence is a text's tokens, the tokens given after the prompt the text's own next ones: what a reply looks like; the bench's passage, begun again where it ends)
     let text: Option<Vec<u32>> = match a.flag("dir").filter(|_| !a.has("random-tokens")) {
         Some(dir) => {
@@ -12620,15 +12625,19 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
     let passage = |n: usize, from: usize| -> Option<Vec<u32>> { text.as_ref().map(|t| (0..n).map(|i| t[(from + i) % t.len()]).collect()) };
     let (pa, fa) = (passage(40, 0).unwrap_or_else(|| toks(40, 1)), passage(steps, 40).unwrap_or_else(|| toks(steps, 2)));
     // the reference: the sequence alone, a row a step
-    fill(s, 0, &pa, chunk, false)?;
-    let mut reference = Vec::new();
-    for (t, &f) in fa.iter().enumerate() {
-        room(s, 0, pa.len() + t + 2)?;
-        s.decode(&[Row::new(f, pa.len() + t, &[0])])?;
-        reference.push(s.logits(0)?);
-    }
-    let ref_ch = chosen(s, 0, pa.len(), steps);
-    s.release(&[0])?;
+    let alone = |s: &mut dyn ModelStep| -> Result<Rows> {
+        fill(s, 0, &pa, chunk, false)?;
+        let mut rows = Vec::new();
+        for (t, &f) in fa.iter().enumerate() {
+            room(s, 0, pa.len() + t + 2)?;
+            s.decode(&[Row::new(f, pa.len() + t, &[0])])?;
+            rows.push(s.logits(0)?);
+        }
+        let ch = chosen(s, 0, pa.len(), steps);
+        s.release(&[0])?;
+        Ok((rows, ch))
+    };
+    let (reference, ref_ch) = alone(s)?;
     let margin = reference
         .iter()
         .map(|l| {
@@ -12638,7 +12647,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         })
         .fold(f32::INFINITY, f32::min);
     println!(
-        "{case} at {level}: {steps} steps of a sequence after {} prompt tokens ({}); no mixture of experts: {exact}; experts computed on the host: {host}; a chunk {chunk}, a sequence {window}",
+        "{case} at {level}: {steps} steps of a sequence after {} prompt tokens ({}); a mixture of experts: {experts}; a step's rows held to the bit: {exact}; experts computed on the host: {host}; a chunk {chunk}, a sequence {window}",
         pa.len(),
         if text.is_some() { "a text's tokens, the bench's passage" } else { "tokens by a rule, not a text's" }
     );
@@ -12646,39 +12655,81 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         "the reference (the row alone): its two largest logits are {margin:e} apart at the closest step{}",
         text.as_ref().map_or(String::new(), |t| format!("; the text is {} tokens", t.len()))
     );
-    let mut fails = 0;
-    // (`held`: not one logit may differ, or where the engine computes experts on the host each row held to the kind's bound or reported for a near tie taken the other
-    // way (`Judge`, by the rows' choices `ch`, each pair's); else counted)
-    let mut report = |what: &str, held: bool, pairs: &[(&[f32], &[f32])], ch: &[(Ch, Ch)]| -> Result<()> {
-        if host && held {
-            let rows: Vec<Judged> =
-                pairs.iter().enumerate().map(|(i, (w, g))| Judged { alone: w, beside: g, choices: ch.get(i).cloned().unwrap_or((None, None)) }).collect();
-            let j = Judge::of(&rows, routers.as_ref())?;
+    let (mut fails, mut open) = (0, 0);
+    // (what a comparison is held to (`Hold`). Where the engine computes experts on the host, bits are the kind's bound instead, or a near tie taken the other way (`Judge`, by the rows'
+    // choices `ch`, each pair's). Rows that part further than they may on a model with a mixture of experts are run `again` with their choices kept, which names the first one made apart)
+    type Again<'a> = &'a dyn Fn(&mut dyn ModelStep) -> Result<Vec<(Vec<f32>, Vec<f32>, (Ch, Ch))>>;
+    let judged = |rows: &[(&[f32], &[f32])], ch: &[(Ch, Ch)]| -> Result<Judge> {
+        let rows: Vec<Judged> =
+            rows.iter().enumerate().map(|(i, (w, g))| Judged { alone: w, beside: g, choices: ch.get(i).cloned().unwrap_or((None, None)) }).collect();
+        Judge::of_at(&rows, routers.as_ref(), (BESIDE_KL.0, bound.unwrap_or(BESIDE_KL.1)))
+    };
+    let mut report = |s: &mut dyn ModelStep, what: &str, hold: Hold, pairs: &[(&[f32], &[f32])], ch: &[(Ch, Ch)], again: Again| -> Result<()> {
+        if host && hold != Hold::Counted {
+            let j = judged(pairs, ch)?;
             let bad = !j.ok() || bound.is_some_and(|k| j.all.kl_max > k);
             fails += bad as usize;
             j.print(what, !bad);
             return Ok(());
         }
         let b = Beside::of(pairs);
-        let bad = (held && !b.held(host)) || bound.is_some_and(|k| b.kl_max > k) || !b.finite;
-        fails += bad as usize;
+        let over = !b.finite || bound.map_or(hold == Hold::Bound && !b.bound(), |k| b.kl_max > k);
+        let mut bad = over || (hold == Hold::Bits && b.differ > 0);
+        // (a near tie of a router taken the other way is what a last bit does, past the rows whose bits are held)
+        let mut notes = Vec::new();
+        if bad && experts && hold != Hold::Counted {
+            s.trace_choices(true);
+            let rows = again(s);
+            s.trace_choices(false);
+            let rows = rows?;
+            let traced: Vec<(&[f32], &[f32])> = rows.iter().map(|(w, g, _)| (&w[..], &g[..])).collect();
+            let ch: Vec<(Ch, Ch)> = rows.iter().map(|r| r.2.clone()).collect();
+            let j = judged(&traced, &ch)?;
+            let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).any(|(x, y)| x.to_bits() != y.to_bits());
+            let other = pairs.iter().zip(&traced).filter(|(p, t)| bits(p.0, t.0) || bits(p.1, t.1)).count();
+            notes.push(format!(
+                "with their choices kept: {} rows within the bound, {} a near tie taken the other way, {} neither{}",
+                j.held,
+                j.reported,
+                j.failed,
+                if other > 0 { format!(" ({other} of the rows have other bits in that run)") } else { String::new() }
+            ));
+            bad = hold == Hold::Bits || !j.ok();
+            notes.extend(j.notes);
+        }
+        let known = OPEN_PAST_16.iter().find(|p| p.0 == case && bad && b.finite && b.kl_max <= p.1 && hold == Hold::Bound && bound.is_none());
+        if let Some((_, most, place)) = known {
+            notes.push(format!("open up to a KL of {most:e}: {place}"));
+            open += 1;
+        }
+        fails += (bad && known.is_none()) as usize;
         println!(
             "{} {what}: {}",
-            if bad {
+            if known.is_some() {
+                "OPEN"
+            } else if bad {
                 "FAIL"
-            } else if held || bound.is_some() {
+            } else if hold != Hold::Counted || bound.is_some() {
                 "PASS"
             } else {
                 "    "
             },
             b.words(false)
         );
+        notes.iter().for_each(|n| println!("       {n}"));
         Ok(())
     };
+    // (a comparison that is counted is not run again)
+    let never = |_: &mut dyn ModelStep| Ok(Vec::new());
     // (each pair's choices: the reference's and another run's, row for row)
     let paired = |a: &[Ch], b: &[Ch]| -> Vec<(Ch, Ch)> { a.iter().cloned().zip(b.iter().cloned()).collect() };
-    // with other sequences' rows: decode steps of 2, 8, 16, 32 and 64 rows
-    for n in [2usize, 8, 16, 32, 48, 63, 64].into_iter().filter(|&n| n <= k) {
+    let traced = |a: Rows, b: Rows| -> Vec<(Vec<f32>, Vec<f32>, (Ch, Ch))> {
+        a.0.into_iter().zip(b.0).zip(a.1.into_iter().zip(b.1)).map(|((w, g), ch)| (w, g, ch)).collect()
+    };
+    // (the rows held to the bit: at more of them another kernel makes the products, and a row's last bits are that kernel's)
+    let held = |rows: usize| if rows <= crate::dynamic::EXACT_ROWS || strict { Hold::Bits } else { Hold::Bound };
+    // with other sequences' rows: decode steps of 2 to 64 rows
+    let among = |s: &mut dyn ModelStep, n: usize| -> Result<Rows> {
         fill(s, 0, &pa, chunk, false)?;
         let others: Vec<(Vec<u32>, Vec<u32>)> = (1..n).map(|j| (toks(9 + j % 5, 50 + j as u32), toks(steps, 100 + j as u32))).collect();
         for (j, (p, _)) in others.iter().enumerate() {
@@ -12696,14 +12747,19 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
             s.decode(&rows)?;
             got.push(s.logits(0)?);
         }
-        let got_ch = chosen(s, 0, pa.len(), steps);
+        let ch = chosen(s, 0, pa.len(), steps);
         s.release(&slots.concat())?;
+        Ok((got, ch))
+    };
+    for n in [2usize, 4, 8, 16, 32, 48, 63, 64].into_iter().filter(|&n| n <= k) {
+        let (got, got_ch) = among(s, n)?;
         let pairs: Vec<(&[f32], &[f32])> = reference.iter().zip(&got).map(|(w, g)| (&w[..], &g[..])).collect();
-        report(&format!("{n} rows a step, the row with {} other sequences' rows, against alone", n - 1), n <= 16 || strict, &pairs, &paired(&ref_ch, &got_ch))?;
+        let what = format!("{n} rows a step, the row with {} other sequences' rows, against alone", n - 1);
+        report(s, &what, held(n), &pairs, &paired(&ref_ch, &got_ch), &|s| Ok(traced(alone(s)?, among(s, n)?)))?;
     }
     if strict {
         s.trace_choices(false);
-        sizes_done(case, fails)?;
+        sizes_done(case, fails, open)?;
         return Ok(());
     }
     // with another sequence's prompt chunk in the step
@@ -12744,23 +12800,36 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         let (gx, after, gx_ch, after_ch) = beside(s, &px)?;
         let (gy, _, _, _) = beside(s, &py)?;
         let pairs: Vec<(&[f32], &[f32])> = reference.iter().zip(&gx).map(|(w, g)| (&w[..], &g[..])).collect();
-        report(&format!("{rows} rows a step, the row with a prompt's chunk of {c}, against alone"), rows <= 16, &pairs, &paired(&ref_ch, &gx_ch))?;
+        report(s, &format!("{rows} rows a step, the row with a prompt's chunk of {c}, against alone"), held(rows), &pairs, &paired(&ref_ch, &gx_ch), &|s| {
+            let (got, _, ch, _) = beside(s, &px)?;
+            Ok(traced(alone(s)?, (got, ch)))
+        })?;
         let kind = if of_text { "the text's" } else { "tokens by a rule" };
         let pairs: Vec<(&[f32], &[f32])> = gx.iter().zip(&gy).map(|(w, g)| (&w[..], &g[..])).collect();
-        report(&format!("{rows} rows a step, the row with another prompt of {c} beside it, against the first"), exact, &pairs, &[])?;
+        let same = if exact { Hold::Bits } else { Hold::Counted };
+        report(s, &format!("{rows} rows a step, the row with another prompt of {c} beside it, against the first"), same, &pairs, &[], &never)?;
         // the prompt's side: the same chunks alone, and whole chunks alone
-        let alone = fill(s, 1, &px, c, true)?.expect("the last chunk's logits");
-        let alone_ch = hist(s, 1, px.len() - 1);
+        let own = fill(s, 1, &px, c, true)?.expect("the last chunk's logits");
+        let own_ch = hist(s, 1, px.len() - 1);
         s.release(&[1])?;
         report(
+            s,
             &format!("{rows} rows a step, a prompt of {} ({kind}) in chunks of {c} beside the row, against the chunks alone", px.len()),
-            rows <= 16,
-            &[(&alone[..], &after[..])],
-            &[(alone_ch, after_ch)],
+            held(rows),
+            &[(&own[..], &after[..])],
+            &[(own_ch, after_ch)],
+            &|s| {
+                let w = fill(s, 1, &px, c, true)?.expect("the last chunk's logits");
+                let w_ch = hist(s, 1, px.len() - 1);
+                s.release(&[1])?;
+                let (_, after, _, after_ch) = beside(s, &px)?;
+                Ok(vec![(w, after, (w_ch, after_ch))])
+            },
         )?;
         let whole = fill(s, 1, &px, chunk, true)?.expect("the last chunk's logits");
         s.release(&[1])?;
-        report(&format!("(yardstick) that prompt alone in chunks of {c}, against alone in chunks of {chunk}"), false, &[(&whole[..], &alone[..])], &[])?;
+        let what = format!("(yardstick) that prompt alone in chunks of {c}, against alone in chunks of {chunk}");
+        report(s, &what, Hold::Counted, &[(&whole[..], &own[..])], &[], &never)?;
     }
     // prompts of different lengths in one pass (`prefill_many`: prompts that come in together), each prompt's logits after its last token and after the step that follows it
     // (its state and cache as the pass left them), against the prompt alone; the first prompt beside other prompts of the same lengths, against beside the first ones
@@ -12774,6 +12843,15 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         let ch = [hist(s, 0, p.len() - 1), hist(s, 0, p.len())];
         s.release(&[0])?;
         Ok((after, next, ch))
+    };
+    let pairs_of = |a: Vec<Two>, b: Vec<Two>| -> Vec<(Vec<f32>, Vec<f32>, (Ch, Ch))> {
+        a.into_iter()
+            .zip(b)
+            .flat_map(|(w, g)| {
+                let ([wa, wb], [ga, gb]) = (w.2, g.2);
+                [(w.0, g.0, (wa, ga)), (w.1, g.1, (wb, gb))]
+            })
+            .collect()
     };
     let together = |s: &mut dyn ModelStep, ps: &[Vec<u32>]| -> Result<Vec<Two>> {
         let slots: Vec<[i32; 1]> = (0..ps.len() as i32).map(|j| [j]).collect();
@@ -12811,30 +12889,60 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         let pairs: Vec<(&[f32], &[f32])> = alone.iter().zip(&got).flat_map(|(w, g)| [(&w.0[..], &g.0[..]), (&w.1[..], &g.1[..])]).collect();
         let ch: Vec<(Ch, Ch)> = alone.iter().zip(&got).flat_map(|(w, g)| [(w.2[0].clone(), g.2[0].clone()), (w.2[1].clone(), g.2[1].clone())]).collect();
         report(
+            s,
             &format!("prompts of {lens:?} in one pass ({rows} rows), each one's logits after it and after its next step, against alone"),
-            rows <= crate::dynamic::EXACT_ROWS,
+            if rows <= crate::dynamic::EXACT_ROWS { Hold::Bits } else { Hold::Bound },
             &pairs,
             &ch,
+            &|s| {
+                let own = ps.iter().map(|p| alone_then_step(s, p)).collect::<Result<_>>()?;
+                Ok(pairs_of(own, together(s, &ps)?))
+            },
         )?;
         let others: Vec<Vec<u32>> = std::iter::once(ps[0].clone()).chain(lens[1..].iter().enumerate().map(|(j, &l)| toks(l, 4000 + j as u32))).collect();
         let beside = together(s, &others)?;
         report(
+            s,
             &format!("prompts of {lens:?} in one pass, the first beside other prompts of those lengths, against beside the first ones"),
-            exact,
+            if exact { Hold::Bits } else { Hold::Counted },
             &[(&got[0].0[..], &beside[0].0[..]), (&got[0].1[..], &beside[0].1[..])],
             &[],
+            &never,
         )?;
     }
     s.trace_choices(false);
-    sizes_done(case, fails)
+    sizes_done(case, fails, open)
 }
 
-/// roundcheck's last line: its failures, or that it passed.
-fn sizes_done(case: &str, fails: usize) -> Result<()> {
+/// A sequence's rows as a run gave them, with the choices made for each (`Ch`).
+type Rows = (Vec<Vec<f32>>, Vec<Ch>);
+
+/// What a comparison of `round_check` is held to: every bit; the kind's bound (`BESIDE_KL`), or past it a near tie of a router or an indexer shown to have been taken the other way (`Judge`);
+/// or nothing, its figures printed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Bits,
+    Bound,
+    Counted,
+}
+
+/// The random models whose rows part further than `Hold::Bound` lets them in a pass of more than 16 rows: an open point (issue #1752), so their lines say OPEN and are not failures, up to a
+/// largest KL of each one's own, a little above what an L4 showed on 2026-12-24. Past it the line is a failure as any other's, so a change for the worse is seen. A case leaves the list when it holds,
+/// and none is added for a change that made it part. Beside each: where it parts first.
+const OPEN_PAST_16: [(&str, f64, &str); 5] = [
+    ("kimi", 7e-2, "the third layer's router chooses another expert, by a margin of 1.9e-2"),
+    ("kimi-dsa", 1e-1, "the eighth layer's indexer picks another pool, by a margin of 2.4e-2"),
+    ("deepseek-v4", 1.4e-2, "the second layer's indexer picks another pool, by a margin of 2.6e-2"),
+    ("deepseek-v41", 5.2e-4, "prompts read in one pass are past the bound with no choice made apart"),
+    ("ling", 3.1e-2, "the third layer's router chooses another group of experts, a margin that is not measured"),
+];
+
+/// roundcheck's last line: its failures, or that it passed, and how many of its comparisons are an open point (`OPEN_PAST_16`).
+fn sizes_done(case: &str, fails: usize, open: usize) -> Result<()> {
     if fails > 0 {
         return err(format!("roundcheck {case}: {fails} failed"));
     }
-    println!("roundcheck {case}: PASS");
+    println!("roundcheck {case}: PASS{}", if open > 0 { format!(", but for {open} comparisons past 16 rows that are open") } else { String::new() });
     Ok(())
 }
 
@@ -14772,6 +14880,11 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         prompts.len(),
         if strict { "one a pass" } else { "together" }
     );
+    // (replies held to the bit beside others, and none of their steps held two: nothing was compared but a reply with itself. A prompt a round and a token a round, so which rows meet is the same in every run)
+    if strict && exact && k > 1 && prompts.len() > 1 && steps[2..].iter().sum::<u64>() == 0 {
+        println!("FAIL no step held the rows of two replies");
+        fails += 1;
+    }
     if squeezed && resumed == 0 {
         println!("FAIL a page budget of GLYD_ENGINE_PAGES sent no sequence back");
         fails += 1;
@@ -14932,7 +15045,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     // (--stagger D: the prompts D scheduler rounds apart, as requests reach a server, each joining while those before it decode (GLYD_ENGINE_STEP_TOKENS cuts a prompt
     // mid-way in the rounds that hold rows beside it); the replies against alone, then each against the same arrivals with every other prompt's tokens changed, their
-    // lengths kept: a row's sums turn on how many rows its passes hold, never on what the others hold, so with no mixture of experts every reply is the same)
+    // lengths kept: a row's sums turn on how many rows its passes hold, never on what the others hold, so where a step's rows are held to the bit every reply is the same)
     if let Some(d) = a.flag("stagger") {
         let d: usize = d.parse().map_err(|_| Error(format!("--stagger {d}: a number of rounds")))?;
         let got = ask(&mut s, &prompts, d)?;
