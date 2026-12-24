@@ -1303,7 +1303,7 @@ impl Dyn {
         }
     }
 
-    /// `ModelStep::host_dropped`: the host tier let the blocks named `keys` go: the pools' blocks of those names are copied again when they leave.
+    /// `ModelStep::host_dropped`: the host tier let the blocks named `keys` go: the pools' blocks of those names are copied again once a request has asked for them since.
     pub(super) fn host_dropped_of(&mut self, keys: &[u128]) {
         if let (Some(_), Some(pg)) = (&self.host_kv, self.paged.as_mut()) {
             pg.pages.host_dropped(keys);

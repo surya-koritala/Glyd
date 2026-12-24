@@ -421,6 +421,15 @@ impl HostPages {
         self.change(key, |e| e.used = clock);
     }
 
+    /// A request goes on from the start named `keys`, which the GPU holds: the store's copy of it is used now as well, so that eviction does not take a conversation that is written on the
+    /// GPU for one nobody goes on with. Its last block that the store holds stands for all of them: a block goes only after those behind it (`leaves`).
+    pub fn found_on_gpu(&mut self, keys: &[u128]) {
+        if let Some(&k) = keys.iter().rev().find(|&&k| self.map.contains_key(&k)) {
+            self.tick();
+            self.touch(k);
+        }
+    }
+
     /// Block `key`, where it is held, changed by `f`, with its place among the blocks eviction may take (`leaves`) what it is after that.
     fn change(&mut self, key: u128, f: impl FnOnce(&mut Entry)) {
         let Some(e) = self.map.get_mut(&key) else { return };
@@ -807,6 +816,24 @@ mod tests {
         p.pin(5, false);
         assert!(p.put(6, None, Part::Prompt, block(size)).unwrap() && !p.contains(5));
         assert_eq!(p.take_removed(), vec![5]);
+    }
+
+    /// A conversation whose start a request found on the GPU is in use in the store too: another that no request asked for since goes first, though it came later, and all of it does.
+    /// Where the store holds the first blocks of the start alone, they are.
+    #[test]
+    fn a_start_found_on_the_gpu_is_in_use_in_the_store() {
+        let mut h = HostPages::new(800);
+        let (used, idle) = (chain(1, 1, 4), chain(2, 1, 4));
+        put_chain(&mut h, &used, None, Part::Prompt, 100);
+        h.tick();
+        put_chain(&mut h, &idle, None, Part::Prompt, 100);
+        h.found_on_gpu(&[&used[..], &[91, 92]].concat());
+        h.tick();
+        put_chain(&mut h, &chain(3, 1, 3), None, Part::Prompt, 100);
+        assert_eq!((h.run(&used), h.run(&idle)), (4, 1));
+        // (nothing of it held: nothing changes)
+        h.found_on_gpu(&[91, 92]);
+        assert_eq!(h.blocks(), 8);
     }
 
     /// Whatever is put, touched, taken out, given out and pinned, eviction takes the block a look through all of them finds: of those with no block after them
