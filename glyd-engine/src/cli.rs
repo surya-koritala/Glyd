@@ -250,6 +250,15 @@ pub(crate) fn cannot(e: impl std::fmt::Display) -> Refusal {
     Refusal::unsupported(e.to_string(), "")
 }
 
+/// A GPU that is there and that the driver could not read or use, in words.
+pub(crate) fn unusable(e: &crate::ffi::Error) -> Refusal {
+    let fix = match e.out_of_memory() {
+        true => "Another program holds the GPU's memory: nvidia-smi lists it. Close it, or --device cpu for a small model",
+        false => "Check that nvidia-smi shows it",
+    };
+    Refusal::unsupported(format!("the GPU cannot be used: {}", e.msg), fix)
+}
+
 /// The GPU a run uses: the one with the most free memory of those the driver shows (CUDA_VISIBLE_DEVICES applied), as the earlier release chose; the contexts the look at the others made are let go.
 fn gpu_pick(a: &Args) -> Done<Gpu> {
     gpus_pick(a).map(|g| g.0)
@@ -268,7 +277,7 @@ fn gpus_pick(a: &Args) -> Done<(Gpu, Vec<Gpu>)> {
                 "glyd run needs an NVIDIA GPU of the Turing generation or newer and its driver (https://www.nvidia.com/drivers). On a computer without one, glyd compresses files: glyd --help",
             )
         } else {
-            Refusal::unsupported(format!("the GPU cannot be used: {}", e.msg), "Check that nvidia-smi shows it")
+            unusable(&e)
         }
     })?;
     let mut g = machine::pick(&gpus).cloned().ok_or_else(|| Refusal::unsupported("the driver shows no GPU", "Check that nvidia-smi shows it"))?;
@@ -3536,11 +3545,8 @@ fn twelve_bit_pages(e: &mut crate::dynamic::Dyn, plan: &LoadPlan, dir: &Path, m:
 /// The GPUs the dynamic route uses (Turing or newer, as the driver lists them; those `--devices` names, where it names some) and the first, which the
 /// machine's checks are of.
 fn dynamic_gpus(a: &Args) -> Done<(Vec<Gpu>, Gpu)> {
-    let gpus: Vec<Gpu> = Dev::probe_named(crate::plan::devices_asked(a)?.as_deref())
-        .map_err(|e| Refusal::unsupported(format!("the GPU cannot be used: {}", e.msg), "Check that nvidia-smi shows it"))?
-        .into_iter()
-        .filter(|g| machine::new_enough(g.cc))
-        .collect();
+    let gpus: Vec<Gpu> =
+        Dev::probe_named(crate::plan::devices_asked(a)?.as_deref()).map_err(|e| unusable(&e))?.into_iter().filter(|g| machine::new_enough(g.cc)).collect();
     let first = gpus
         .first()
         .cloned()

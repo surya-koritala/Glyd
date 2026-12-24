@@ -135,7 +135,13 @@ impl Dev {
         }
         let dev = D::device(ordinal)?;
         // (the primary context stays retained for the process, as `new` does)
-        let ctx = D::primary_ctx(dev)?;
+        let ctx = D::primary_ctx(dev).map_err(|e| {
+            let free = free_said(ordinal);
+            match full(&e, free) {
+                true => no_room(ordinal, &D::name(dev).unwrap_or_default(), D::total_mem(dev).ok().map(|t| t as u64), free, &e),
+                false => e,
+            }
+        })?;
         // SAFETY: the context just retained.
         unsafe { D::set_current(ctx)? };
         let name = D::name(dev)?;
@@ -1280,6 +1286,36 @@ pub fn pair_kind(a: i32, b: i32) -> (bool, bool) {
     (direct, direct && D::device(a).and_then(|a| D::peer_atomics(a, D::device(b)?)).unwrap_or(false))
 }
 
+/// The memory free on GPU `ordinal` as `nvidia-smi` reads it, which makes no context on the GPU (one takes memory of its own, and the driver says what is free only
+/// in one); None where there is no `nvidia-smi` (an AMD GPU's computer) or it does not say.
+fn free_said(ordinal: i32) -> Option<u64> {
+    let id = format!("--id={}", pci_address(ordinal)?);
+    let args = [id.as_str(), "--query-gpu=memory.free", "--format=csv,noheader,nounits"];
+    let o = crate::ops::beside("nvidia-smi").args(args).stderr(std::process::Stdio::null()).output().ok()?;
+    o.status.success().then(|| crate::service::parse_free_mib(&String::from_utf8_lossy(&o.stdout))).flatten()
+}
+
+/// Whether the error `e` of making a context on a GPU with `free` bytes free (None: not known) is of its memory: the driver says so, or there is less free than
+/// `CONTEXT_ROOM`, where it may answer with another status (an L4 with 10 MiB free: 210, a resource already acquired).
+fn full(e: &crate::ffi::Error, free: Option<u64>) -> bool {
+    e.out_of_memory() || free.is_some_and(|f| f < CONTEXT_ROOM)
+}
+
+/// Less memory free than this may be too little for a context: an L4 gave one with 200 MiB free and none with 100.
+const CONTEXT_ROOM: u64 = 200 << 20;
+
+/// The error of a GPU that is there and has too little memory free for a context, for which the driver gave `e`: the GPU found, and how much of its memory is free
+/// where that is known. It is an error of memory whatever the driver's status.
+fn no_room(ordinal: i32, name: &str, total: Option<u64>, free: Option<u64>, e: &crate::ffi::Error) -> crate::ffi::Error {
+    let name = if name.is_empty() { format!("GPU {ordinal}") } else { format!("GPU {ordinal} ({name})") };
+    let of = total.map_or("its memory".into(), |t| format!("its {} of memory", crate::ui::gib(t)));
+    let free = match free {
+        Some(f) => format!("{} MiB of {of} is free", f >> 20),
+        None => format!("almost none of {of} is free"),
+    };
+    crate::ffi::Error::of(crate::ffi::Kind::OutOfMemory, format!("{name} was found, but {free}, too little to start on it: {}", e.msg))
+}
+
 /// GPU `ordinal`'s PCI address as Linux's sysfs writes it (`0000:01:00.0`); None where the driver does not say.
 pub fn pci_address(ordinal: i32) -> Option<String> {
     crate::topology::address(&D::pci_address(D::device(ordinal).ok()?).ok()?)
@@ -1657,6 +1693,23 @@ pub fn sync_stream(s: Stream) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A GPU whose memory another program holds is said to be there, with what is free on it, and stays an error of memory (not of a computer with no GPU).
+    #[test]
+    fn a_full_gpu_is_found_and_its_free_memory_said() {
+        let e = crate::ffi::cu("cuDevicePrimaryCtxRetain", 2).unwrap_err();
+        let full = super::no_room(0, "NVIDIA L4", Some(23034 << 20), Some(84 << 20), &e);
+        assert!(full.msg.starts_with("GPU 0 (NVIDIA L4) was found, but 84 MiB of its 22.5 GiB of memory is free, too little to start on it: "), "{}", full.msg);
+        assert!(full.out_of_memory() && !full.no_gpu() && full.status() == Some(2) && full.msg.ends_with(&e.msg));
+        // (another status with next to nothing free is of the memory too; with memory free, or where that is not known, it is what the driver says)
+        let other = crate::ffi::cu("cuDevicePrimaryCtxRetain", 210).unwrap_err();
+        let told = [(&other, Some(10 << 20)), (&other, Some(8 << 30)), (&other, None), (&e, None)].map(|(e, free)| super::full(e, free));
+        assert_eq!(told, [true, false, false, true]);
+        let full = super::no_room(0, "NVIDIA L4", Some(23034 << 20), Some(10 << 20), &other);
+        assert!(full.out_of_memory() && full.msg.contains("but 10 MiB of its 22.5 GiB of memory is free") && full.msg.ends_with("(210)"), "{}", full.msg);
+        let unsaid = super::no_room(1, "", None, None, &e);
+        assert!(unsaid.msg.starts_with("GPU 1 was found, but almost none of its memory is free, "), "{}", unsaid.msg);
+    }
+
     /// The parts of one allocation lie one after another, each at a multiple of what the driver aligns an allocation to, and none reaches into the next.
     #[test]
     fn parts_of_one_allocation_do_not_overlap() {
