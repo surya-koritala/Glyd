@@ -215,7 +215,7 @@ pub fn bf(x: f32) -> f32 {
 
 /// The residual gate's add of one value, as transformers' `MuseSparkResidualGate` makes it: its factors alpha and beta fp32 (the gate is an fp32 module,
 /// `_keep_in_fp32_modules_strict`; `runtime::reference::residual_gate` makes them), the residual x and the block's output h bf16 values, the products and
-/// their sum in fp32, rounded to bf16 once (`(alpha * residual + beta * hidden_states).to(residual.dtype)`). kernels/residual.cu `res_gate` is its GPU form.
+/// their sum in fp32, rounded to bf16 once (`(alpha * residual + beta * hidden_states).to(residual.dtype)`). `lists::GATED_ADD` (src/kern/steps.rs) is its GPU form.
 pub fn gated(x: f32, h: f32, alpha: f32, beta: f32) -> f32 {
     bf(alpha * x + beta * h)
 }

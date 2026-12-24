@@ -13,6 +13,7 @@ use crate::ffi::{err, Error, Lib, Result, Stream, Words};
 use crate::formats::Stored;
 use crate::hb_pack::HbDir;
 use crate::hbg_store::HbCaching;
+use crate::kern::{lists, RowKern, Rows};
 use crate::kern35::Mat;
 use crate::launch;
 use crate::moe::{Act, ExpertStack, Joined, MoeCfg, MoeLayer, MoeScratch, MoeWeights, Router, Scoring, Shared};
@@ -1892,10 +1893,10 @@ fn io<T>(r: std::io::Result<T>) -> Result<T> {
     r.map_err(|e| Error(e.to_string()))
 }
 
-/// The latent block's kernels: the latent's norm of the experts' sum with two roundings (KimiRMSNorm: kernels/mla.cu's `rms2_rows512`), engine.cu's copy of a
+/// The latent block's kernels: the latent's norm of the experts' sum with two roundings (KimiRMSNorm: a row's sum by 512 threads), engine.cu's copy of a
 /// fused product's part, and kernels/kimi.cu's plan and copies of the expert cache on the GPU.
 pub struct KernLatent {
-    rms2: crate::kt::rms2_rows512,
+    norms: RowKern,
     rows: crate::kt::parts_rows,
     /// the expert cache's plan and copies on the GPU (src/dynamic/tp_cache.rs's device path)
     pub(crate) dc_plan: crate::kt::dc_plan,
@@ -1904,7 +1905,7 @@ pub struct KernLatent {
 
 impl KernLatent {
     pub fn load(dev: &Dev) -> Result<KernLatent> {
-        Ok(KernLatent { rms2: dev.typed()?, rows: dev.typed()?, dc_plan: dev.typed()?, dc_fill: dev.typed()? })
+        Ok(KernLatent { norms: RowKern::load(dev)?, rows: dev.typed()?, dc_plan: dev.typed()?, dc_fill: dev.typed()? })
     }
 
     /// y = rmsnorm(x) w, the normed value rounded, then times w and rounded (rows xs and ys apart, k values).
@@ -1913,7 +1914,7 @@ impl KernLatent {
     /// Live device buffers of those sizes, on stream `s`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn rms2(&self, s: Stream, x: u64, xs: usize, w: u64, y: u64, ys: usize, k: usize, eps: f32, n: u32) -> Result<()> {
-        launch!(self.rms2, [n, 1, 1], [512, 1, 1], s; x, xs as i32, w, y, ys as i32, k as i32, eps)
+        self.norms.run(s, &Rows::norm(lists::NORM_ROUNDED, (x, xs as i32), w, (y, ys as i32), n, k as i32, eps).threads(512))
     }
 
     /// dst [n, w] (rows ds apart) = n rows of w values of src (rows ss apart).

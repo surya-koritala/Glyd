@@ -5,7 +5,7 @@
 use super::{lower_plain, weight_elems, wide, Stages, Step, ATTN_SMEM, MAX_HEAD, STEP};
 use crate::dev::{copy_h2d_async, memset_async, Buf, Dev};
 use crate::ffi::{err, Error, Result};
-use crate::kern::Kern;
+use crate::kern::{Kern, Rows};
 use crate::launch;
 use crate::runtime::describe::VisionRoles;
 use crate::runtime::kinds::{sincos_rows, Act, PatchEmbed, Rounding, Routes, TowerDesc, TowerMixer};
@@ -152,7 +152,7 @@ impl<'a> Flat<'a> {
     /// `from` and `to` hold the rows.
     pub(super) unsafe fn ln(&self, from: u64, to: u64, norm: &[String; 2], rows: usize, cols: usize, eps: f32) -> Result<()> {
         let (s, a, b) = (self.dev.stream, self.put(&norm[0])?, self.put(&norm[1])?);
-        launch!(self.st.k.ln, [rows as u32, 1, 1], [256, 1, 1], s; from, a, b, to, cols as i32, eps)
+        self.st.k.rows.run(s, &Rows::layer_norm((from, cols as i32), (a, b), (to, cols as i32), rows as u32, cols as i32, eps))
     }
 
     /// to = from W^T + its bias, `rows` rows of `inp` values into `cols`, then `act` (`code`'s; 0: none); with `plus`, plus += that and `to` is left.

@@ -5,6 +5,7 @@
 
 use crate::dev::Dev;
 use crate::ffi::{err, Result, Stream};
+use crate::kern::{lists, RowKern, Rows};
 use crate::launch;
 use crate::runtime::kinds::Rounding;
 
@@ -73,9 +74,7 @@ pub struct KernRes {
     post: crate::kt::hc_post,
     head: crate::kt::hc_head,
     lag: crate::kt::hc_lag,
-    add: crate::kt::res_add,
-    gate: crate::kt::res_gate,
-    rms_in: crate::kt::rmsnorm_in,
+    rows: RowKern,
     depth: crate::kt::depth_mix,
     msg: crate::kt::msg_gate,
 }
@@ -92,9 +91,7 @@ impl KernRes {
             post: dev.typed()?,
             head: dev.typed()?,
             lag: dev.typed()?,
-            add: dev.typed()?,
-            gate: dev.typed()?,
-            rms_in: dev.typed()?,
+            rows: RowKern::load(dev)?,
             depth: dev.typed()?,
             msg: dev.typed()?,
         })
@@ -237,7 +234,7 @@ impl KernRes {
     /// # Safety
     /// As `streams`.
     pub unsafe fn add(&self, s: Stream, x: u64, a: u64, e: usize) -> Result<()> {
-        launch!(self.add, [(e as u32).div_ceil(256), 1, 1], [256, 1, 1], s; x, a, e as i64)
+        self.rows.run(s, &Rows::add(x, a, e))
     }
 
     /// The gated residual of n rows of k: x = bf16(alpha x + beta h), the factors fp32 [k], one rounding (`muse::gated`).
@@ -246,7 +243,8 @@ impl KernRes {
     /// As `streams`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gate(&self, s: Stream, x: u64, h: u64, alpha: u64, beta: u64, n: u32, k: i32) -> Result<()> {
-        launch!(self.gate, [n, (k as u32).div_ceil(256), 1], [256, 1, 1], s; x, h, alpha, beta, k)
+        // (the kernel's order: x alpha, then beta h added)
+        self.rows.run(s, &Rows::new(lists::GATED_ADD, n, k).slot(0, x, k).slot_f32(1, alpha, 0).slot_f32(2, beta, 0).slot(3, h, k))
     }
 
     /// y = RMS(bf16(x w)) of n rows of k (eps), the weight scaling the input.
@@ -255,10 +253,7 @@ impl KernRes {
     /// As `streams`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn rms_in(&self, s: Stream, x: u64, w: u64, y: u64, n: u32, k: i32, eps: f32) -> Result<()> {
-        if k > 256 * 32 {
-            return err(format!("an input-scaled norm of {k} values: the kernel takes up to 8,192"));
-        }
-        launch!(self.rms_in, [n, 1, 1], [256, 1, 1], s; x, w, y, k, eps)
+        self.rows.run(s, &Rows::norm(lists::NORM_INPUT, (x, k), w, (y, k), n, k, eps).threads(256))
     }
 
     /// A block's start in a depth mix: x [n, d] = bf16(x + o) where o is given (0: none); the depth mix of the `nb` sources at blk (a row's sources side by side, rows
@@ -344,20 +339,7 @@ mod tests {
         assert_eq!((single_of(Rounding::Once, false), single_of(Rounding::Twice, false)), (1, 0));
         assert_eq!((single_of(Rounding::Once, true), single_of(Rounding::Twice, true)), (3, 2));
         assert_eq!((define("HC_CPB_F32"), define("HC_CPB_BF16")), (cpb(Rounding::Once).ok(), cpb(Rounding::Twice).ok()));
-        for name in [
-            "hc_streams",
-            "hc_mix",
-            "hc_proj_f32",
-            "hc_proj_bf16",
-            "hc_fin",
-            "hc_post",
-            "hc_head",
-            "res_add",
-            "res_gate",
-            "rmsnorm_in",
-            "depth_mix",
-            "msg_gate",
-        ] {
+        for name in ["hc_streams", "hc_mix", "hc_proj_f32", "hc_proj_bf16", "hc_fin", "hc_post", "hc_head", "depth_mix", "msg_gate"] {
             assert!(SRC.contains(&format!(" {name}(")), "no kernel {name} in kernels/residual.cu");
         }
     }

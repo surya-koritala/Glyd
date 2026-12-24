@@ -3,21 +3,6 @@
 // the attention and the rotary also for heads of up to 96 (vis_rope96, vis_attn96: Muse Spark's tower, whose attention is over windows of the image).
 // Included from engine.cu after the prompt attention's helpers (cp16, ldsm4, ldsm4t, mma16816, ex2, pack_bf16).
 
-// y [n, C] = LayerNorm(x [n, C]) w + b: the mean and the (biased) variance in fp32, eps inside the root. Block a row.
-extern "C" __global__ void vis_ln(const bf16* x, const bf16* w, const bf16* b, bf16* y, int C, float eps) {
-    const bf16* r = x + (size_t)blockIdx.x * C;
-    float s = 0.f;
-    for (int i = threadIdx.x; i < C; i += blockDim.x) s += b2f(r[i]);
-    const float mean = block_sum(s) / C;
-    float q = 0.f;
-    for (int i = threadIdx.x; i < C; i += blockDim.x) {
-        const float d = b2f(r[i]) - mean;
-        q += d * d;
-    }
-    const float rs = rsqrtf(block_sum(q) / C + eps);
-    for (int i = threadIdx.x; i < C; i += blockDim.x) y[(size_t)blockIdx.x * C + i] = f2b((b2f(r[i]) - mean) * rs * b2f(w[i]) + b2f(b[i]));
-}
-
 __device__ __forceinline__ float vis_act(float x, int act) {
     if (act == 1) return 0.5f * x * (1.f + tanhf(0.7978845608028654f * (x + 0.044715f * (x * x * x))));  // gelu_pytorch_tanh
     if (act == 2) return x * 0.5f * (1.f + erff(x * 0.7071067811865476f));                               // nn.GELU()

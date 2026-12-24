@@ -79,7 +79,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
     };
     // (the blocks of a layer: attention and MLP, and the per-layer branch where there are per-layer inputs)
     let per = if ple.is_some() { 3 } else { 2 };
-    // (the executor's head: the product's bf16 output, then g4_softcap's three rounded operations)
+    // (the executor's head: the product's bf16 output, then the soft cap's three rounded operations, `lists::SOFT_CAP`)
     use crate::runtime::kinds::{Collapse, Rounding};
     if m.head.rounding != Rounding::Twice || m.head.scale != 1.0 || m.head.collapse != Collapse::None {
         return err(format!("Gemma 4: a head of {:?}, where the executor's rounds the logits to bf16 between operations, unscaled", m.head));
@@ -2720,7 +2720,7 @@ pub fn muse(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> 
     if m.blocks.len() % 2 != 0 {
         return err(format!("Muse Spark: {} blocks, where each layer is an attention block and an experts block", m.blocks.len()));
     }
-    // (the executor's head: the product's bf16 output, then muse_softcap's multiply and soft-cap, each rounded)
+    // (the executor's head: the product's bf16 output, then the multiply and the soft-cap, each rounded: `lists::SCALE_SOFT_CAP`)
     if m.head.rounding != crate::runtime::kinds::Rounding::Twice {
         return err(format!("Muse Spark: a head of {:?}, where the executor's rounds the logits to bf16 between operations", m.head));
     }
@@ -8722,7 +8722,7 @@ mod tests {
         assert_eq!(format!("{own:#?}"), format!("{lowered:#?}"));
     }
 
-    /// The executor's Gemma 4 head rounds the logits to bf16 between operations (the product's output, g4_softcap's three): a description whose head
+    /// The executor's Gemma 4 head rounds the logits to bf16 between operations (the product's output, the soft cap's three): a description whose head
     /// says otherwise is refused, named.
     #[cfg(feature = "dev")]
     #[test]

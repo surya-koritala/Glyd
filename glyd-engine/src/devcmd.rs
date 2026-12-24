@@ -30,6 +30,8 @@
 //!                                                             model with experts a tensor an expert's matrix and with each layer's experts stacked (Qwen3.8-2.4T-A95B's form, logitsmodel qwen35moe DIR --stacked):
 //!                                                             the same logits bits resident and through the expert cache at each level, the same save at each lossy level (src/stacked.rs);
 //!                                                             --load: a model through the cache alone, the process's peak memory against the experts packed
+//!   glyd-engine rowcheck   the row kernels (kernels/row_steps.cu) on random rows, list by list of the layers' small steps: a compiled list's bits against the same list
+//!                                                             read as the kernel runs, and each list against the host's arithmetic (src/kcheck_rows.rs)
 //!   glyd-engine actcheck   the activations the expert cache's host computes beside the GPU (situ, the release's SiLU), the host's against the GPU kernels' on every bf16 input up to 64 (src/cpu_fp4.rs)
 //!   glyd-engine mmacheck [--tiles 20000] [--seed S]   the tensor cores' sums of GPU 0 (mma.sync m16n8k16, bf16, fp32) against the rule the expert cache's host replays them by
 //!                                                             (src/cpu_fp4.rs mma8): the sums apart, an error where any is
@@ -215,6 +217,12 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
             Ok(())
         }
         "attndecode" => glyd_engine::dynamic::attn::time_decode(a),
+        "rowcheck" => {
+            if !glyd_engine::kcheck_rows::run()? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         "moecheck" => {
             if !glyd_engine::kcheck_moe::run(a)? {
                 std::process::exit(1);

@@ -117,7 +117,7 @@ fn gated(a: &Act, g: f32, u: f32) -> f32 {
 }
 
 /// An MLP's intermediate row [inter] (bf16 values) from its first product's sums (`rows` of them: gate then up, or up alone): where `fused` the activation is applied to the sums and rounded once (the library's
-/// product writes it so), else the sums are first rounded to bf16 (the product's output) and the activation, rounded to bf16, is `moe_act`'s.
+/// product writes it so), else the sums are first rounded to bf16 (the product's output) and the activation, rounded to bf16, is the row kernel's (`lists::SILU_GATE_ROUNDED`).
 pub fn intermediate(a: &Act, inter: usize, sums: &[f64], fused: bool) -> Vec<f32> {
     if let Act::Relu2 = a {
         return sums.iter().map(|&s| bf16(bf16(s as f32).max(0.0).powi(2))).collect();

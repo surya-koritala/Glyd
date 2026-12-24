@@ -1,6 +1,6 @@
 // Kimi-K3's own kernels (included by engine.cu after glm.cu and moe.cu; src/dynamic/kimi.rs describes the model): the expert cache's plan on the GPU. bf16 in memory, fp32 inside; the
 // rounding points are research/kimi-k3.md's (src/kimi_ref.rs: the CPU reference). The depth mix that stands in for the residual stream is the residual kind's (residual.cu), the delta
-// attention glm.cu's, the latent attention and KimiRMSNorm (rms2_rows512) mla.cu's, the experts' situ moe.cu's moe_act.
+// attention glm.cu's, the latent attention mla.cu's, KimiRMSNorm and the experts' situ lists of steps (row_steps.cu).
 
 // The expert cache's plan on the GPU (src/dynamic/tp_cache.rs's device path): a decode step's choices looked up in this GPU's table of places, each miss
 // given the place a clock hand comes to first that no choice of this step uses and that was not used since the hand last passed it, the pairs' places (way)

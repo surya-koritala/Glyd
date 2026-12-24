@@ -133,6 +133,8 @@ pub mod kcheck_hb;
 pub mod kcheck_moe;
 #[cfg(feature = "dev")]
 pub mod kcheck_nh;
+#[cfg(feature = "dev")]
+pub mod kcheck_rows;
 pub mod kept;
 pub mod kern;
 pub mod kern35;

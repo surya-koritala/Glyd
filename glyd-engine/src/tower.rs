@@ -24,7 +24,7 @@ use tiled::{code, ints, Flat, Seen};
 
 use crate::dev::{copy_h2d_async, memset_async, Buf, Dev};
 use crate::ffi::{err, Error, Result};
-use crate::kern::Kern;
+use crate::kern::{lists, Kern, RowKern, Rows};
 use crate::launch;
 use crate::mapped::Mapping;
 use crate::runtime::describe::VisionRoles;
@@ -1053,12 +1053,9 @@ pub fn takes(t: &TowerDesc) -> Result<()> {
 const MAX_KEYS: usize = 256;
 
 struct Kerns {
-    rms: crate::kt::tw_rms,
-    add: crate::kt::tw_add,
-    gate: crate::kt::tw_gate,
+    rows: RowKern,
     heads: crate::kt::tw_heads,
     conv: crate::kt::tw_conv,
-    ln: crate::kt::vis_ln,
     bias: crate::kt::vis_bias,
     attn: crate::kt::vis_attn,
     // (a tower of tiles': the patch stage's bias and places, the heads of a plain attention, a matrix's columns padded, a window's picks and attention)
@@ -1082,12 +1079,8 @@ struct Kerns {
     smem96: u32,
     smem128: u32,
     shuffle: crate::kt::tw_shuffle,
-    // (the pixel shuffle's projector: an RMS norm rounded once, Nemotron-H's)
-    rms1: crate::kt::au_rms,
     // (a tower of a whole image's Pixtral attention, heads of up to 128)
     attn128: crate::kt::vis_attn128,
-    // (GLM-5.3's MLPs: the gate and the up clamped)
-    gate_clamp: crate::kt::tw_gate_clamp,
     // (dots3.note's routed experts: an expert's rows times their weights, added)
     route_add: crate::kt::tw_route_add,
     // (the tower before Unlimited OCR's layers: its attention with relative places; its rows beside the layers')
@@ -1336,12 +1329,9 @@ impl Stages {
         let attn128 = dev.typed::<crate::kt::vis_attn128>()?;
         attn128.allow_smem(smem128)?;
         let k = Kerns {
-            rms: dev.typed()?,
-            add: dev.typed()?,
-            gate: dev.typed()?,
+            rows: RowKern::load(dev)?,
             heads: dev.typed()?,
             conv: dev.typed()?,
-            ln: dev.typed()?,
             bias: dev.typed()?,
             attn,
             embed: dev.typed()?,
@@ -1358,10 +1348,8 @@ impl Stages {
             attn96,
             smem96,
             shuffle: dev.typed()?,
-            rms1: dev.typed()?,
             attn128,
             smem128,
-            gate_clamp: dev.typed()?,
             route_add: dev.typed()?,
             rel: dev.typed()?,
             beside: dev.typed()?,
@@ -1742,7 +1730,7 @@ impl Stages {
                     }
                     Step::Ln { norm, eps } => {
                         let (a, b) = (put(&norm[0])?, put(&norm[1])?);
-                        launch!(self.k.ln, [rows as u32, 1, 1], [256, 1, 1], s; x.ptr, a, b, h.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::layer_norm((x.ptr, ci), (a, b), (h.ptr, ci), rows as u32, ci, *eps))?;
                     }
                     Step::PlainAttention { qkv: names, biases, o, heads } => {
                         let hd = hid / heads;
@@ -1777,7 +1765,7 @@ impl Stages {
                         }
                         // the attention within each window, its output's product added to X
                         let (a, b) = (put(&names.norm_in[0])?, put(&names.norm_in[1])?);
-                        launch!(self.k.ln, [rows as u32, 1, 1], [256, 1, 1], s; x.ptr, a, b, h.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::layer_norm((x.ptr, ci), (a, b), (h.ptr, ci), rows as u32, ci, *eps))?;
                         let (qw, qbias, ow, ob) = (stack(&names.qkv)?, stack(&names.biases)?, put(&names.o[0])?, put(&names.o[1])?);
                         kern.gemm_fill(s, h.ptr, qw, big.ptr, rows as i32, 3 * ci, ci)?;
                         launch!(self.k.bias, grid_of(rows * 3 * hid), [256, 1, 1], s; big.ptr, qbias, 0u64, 3 * ci, 0i32, (rows * 3 * hid) as i64)?;
@@ -1790,7 +1778,7 @@ impl Stages {
                         // each window's mean; its rows side by side through the norm and the MLP, added to the mean: the window's row
                         launch!(self.k.pick, [m as u32, 1, 1], [256, 1, 1], s; x.ptr, quads_b.ptr, w as i32, 0u64, 0u64, mid.ptr, ci)?;
                         let (a, b) = (put(&names.norm_ffn[0])?, put(&names.norm_ffn[1])?);
-                        launch!(self.k.ln, [m as u32, 1, 1], [256, 1, 1], s; x.ptr, a, b, h.ptr, wide_row as i32, *eps)?;
+                        self.k.rows.run(s, &Rows::layer_norm((x.ptr, wide_row as i32), (a, b), (h.ptr, wide_row as i32), m as u32, wide_row as i32, *eps))?;
                         let pad = inter.next_multiple_of(STEP);
                         let (uw, ub) = padded(&names.up, *inter, pad, wide_row, wide_row)?;
                         let (dw, db) = padded(&names.down, hid, hid, *inter, pad)?;
@@ -1807,9 +1795,11 @@ impl Stages {
                         let (blk, out) = (t.patches.merge * t.patches.merge, proj.out);
                         let (m, wide_row) = (rows / blk, blk * hid);
                         let (a, b) = (put(&norm[0])?, put(&norm[1])?);
-                        launch!(self.k.ln, [rows as u32, 1, 1], [256, 1, 1], s; x.ptr, a, b, h.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::layer_norm((x.ptr, ci), (a, b), (h.ptr, ci), rows as u32, ci, *eps))?;
                         let (a, b) = (put(&merged[0])?, put(&merged[1])?);
-                        launch!(self.k.ln, [m as u32, 1, 1], [256, 1, 1], s; h.ptr, a, b, x.ptr, wide_row as i32, *merged_eps)?;
+                        self.k
+                            .rows
+                            .run(s, &Rows::layer_norm((h.ptr, wide_row as i32), (a, b), (x.ptr, wide_row as i32), m as u32, wide_row as i32, *merged_eps))?;
                         // (each product's f32 sums with its bias rounded once: the rows for the text at the reference's rounding points)
                         let (uw, ub, dw, db) = (put(&up[0])?, put(&up[1])?, put(&down[0])?, put(&down[1])?);
                         kern.gemm_f32(s, x.ptr, uw, sums.ptr, m as i32, *hidden as i32, wide_row as i32)?;
@@ -1919,7 +1909,7 @@ impl Stages {
                     }
                     Step::Norm { norm, eps } => {
                         let nw = put(norm)?;
-                        launch!(self.k.rms, rows, [256, 1, 1], s; x.ptr, nw, h.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (x.ptr, ci), nw, (h.ptr, ci), n as u32, ci, *eps).threads(256))?;
                     }
                     Step::ClampedAttention { qkv: w, qkv_bias, o, q_norm, k_norm, heads, theta, eps } => {
                         let hd = hid / heads;
@@ -1947,7 +1937,7 @@ impl Stages {
                         let wi = 2 * *inter;
                         kern.gemm_f32(s, h.ptr, gw, sums.ptr, ni, wi as i32, ci)?;
                         launch!(self.k.bias32, grid(n * wi), [256, 1, 1], s; sums.ptr, gb, big.ptr, 0u64, wi as i32, 0i32, (n * wi) as i64)?;
-                        launch!(self.k.gate_clamp, grid(n * inter), [256, 1, 1], s; big.ptr, mid.ptr, *inter as i32, *limit, (n * inter) as i64)?;
+                        self.k.rows.run(s, &Rows::gate(lists::SILU_GATE_ROUNDED_LIMITED, big.ptr, mid.ptr, n as u32, *inter as i32).num(0, *limit))?;
                         kern.gemm_f32(s, mid.ptr, dw, sums.ptr, ni, ci, *inter as i32)?;
                         launch!(self.k.bias32, grid(n * hid), [256, 1, 1], s; sums.ptr, db, 0u64, x.ptr, ci, 0i32, (n * hid) as i64)?;
                     }
@@ -1956,7 +1946,7 @@ impl Stages {
                         let (out, mi) = (g.out as i32, m as i32);
                         // the RMS norm of each patch's row into H, a block's rows' channels interleaved into the wide buffer
                         let nw = put(norm)?;
-                        launch!(self.k.rms, rows, [256, 1, 1], s; x.ptr, nw, h.ptr, ci, *rms_eps)?;
+                        self.k.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (x.ptr, ci), nw, (h.ptr, ci), n as u32, ci, *rms_eps).threads(256))?;
                         launch!(self.k.shuffle, [m as u32, 1, 1], [256, 1, 1], s; h.ptr, big.ptr, ci, blk as i32)?;
                         // the 2 x 2 convolution with its bias into H, the merger's product into X, its LayerNorm into H, the GELU in place
                         let (mw, mb) = (put(&merge[0])?, put(&merge[1])?);
@@ -1966,13 +1956,13 @@ impl Stages {
                         let uw = put(up)?;
                         kern.gemm_fill(s, h.ptr, uw, x.ptr, mi, out, out)?;
                         let (lw, lb) = (put(&ln[0])?, put(&ln[1])?);
-                        launch!(self.k.ln, [m as u32, 1, 1], [256, 1, 1], s; x.ptr, lw, lb, h.ptr, out, *ln_eps)?;
+                        self.k.rows.run(s, &Rows::layer_norm((x.ptr, out), (lw, lb), (h.ptr, out), m as u32, out, *ln_eps))?;
                         launch!(self.k.bias, grid(m * g.out), [256, 1, 1], s; h.ptr, zeros.ptr, 0u64, out, 2i32, (m * g.out) as i64)?;
                         // the gate's and the up's products side by side, clamped and gated into the middle, the last product into X
                         at.set(0);
                         let gm = stack(gate_mid)?;
                         kern.gemm_fill(s, h.ptr, gm, big.ptr, mi, 2 * *inter as i32, out)?;
-                        launch!(self.k.gate_clamp, grid(m * inter), [256, 1, 1], s; big.ptr, mid.ptr, *inter as i32, *limit, (m * inter) as i64)?;
+                        self.k.rows.run(s, &Rows::gate(lists::SILU_GATE_ROUNDED_LIMITED, big.ptr, mid.ptr, m as u32, *inter as i32).num(0, *limit))?;
                         let dw = put(down)?;
                         kern.gemm_fill(s, mid.ptr, dw, x.ptr, mi, out, *inter as i32)?;
                     }
@@ -2322,7 +2312,7 @@ impl Stages {
                         launch!(self.k.pad, grid_of(n * pdp), [256, 1, 1], s; h.ptr, big.ptr, pd as i32, pdp as i32, (n * pdp) as i64)?;
                         kern.gemm_fill(s, big.ptr, pw, mid.ptr, n as i32, ci, pdp as i32)?;
                         launch!(self.k.embed, [n as u32, 1, 1], [256, 1, 1], s; mid.ptr, zeros.ptr, table, idx_b.ptr, wt_b.ptr, h.ptr, ci, taps)?;
-                        launch!(self.k.ln, [n as u32, 1, 1], [256, 1, 1], s; h.ptr, nw_, nb_, x.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::layer_norm((h.ptr, ci), (nw_, nb_), (x.ptr, ci), n as u32, ci, *eps))?;
                         look(&mut seen, 0)?;
                     }
                     Step::EmbedNorm { patch, norm, eps } => {
@@ -2343,12 +2333,12 @@ impl Stages {
                         copy_h2d_async(h.ptr, patches.as_ptr() as *const _, patches.len() * 2, s)?;
                         launch!(self.k.pad, grid_of(n * pdp), [256, 1, 1], s; h.ptr, big.ptr, pd as i32, pdp as i32, (n * pdp) as i64)?;
                         kern.gemm_fill(s, big.ptr, pw, mid.ptr, n as i32, ci, pdp as i32)?;
-                        launch!(self.k.ln, [n as u32, 1, 1], [256, 1, 1], s; mid.ptr, nw_, nb_, x.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::layer_norm((mid.ptr, ci), (nw_, nb_), (x.ptr, ci), n as u32, ci, *eps))?;
                         look(&mut seen, 0)?;
                     }
                     Step::RmsOnce { norm, eps } => {
                         let nw_ = put(norm)?;
-                        launch!(self.k.rms1, [nn as u32, 1, 1], [256, 1, 1], s; x.ptr, nw_, h.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::norm(lists::NORM, (x.ptr, ci), nw_, (h.ptr, ci), nn as u32, ci, *eps).threads(256))?;
                     }
                     Step::TurnedAttention { qkv: names, biases, o, heads, width, theta, turn } => {
                         let hd = width / heads;
@@ -2421,7 +2411,7 @@ impl Stages {
                         }
                         if let Some(([w, b], eps)) = norm {
                             let (nw_, nb_) = (put(w)?, put(b)?);
-                            launch!(self.k.ln, [nn as u32, 1, 1], [256, 1, 1], s; h.ptr, nw_, nb_, x.ptr, ci, *eps)?;
+                            self.k.rows.run(s, &Rows::layer_norm((h.ptr, ci), (nw_, nb_), (x.ptr, ci), nn as u32, ci, *eps))?;
                         }
                         look(&mut seen, 0)?;
                     }
@@ -2461,20 +2451,24 @@ impl Stages {
                         let from = match norm {
                             Some([w, b]) => {
                                 let (nw_, nb_) = (put(w)?, put(b)?);
-                                launch!(self.k.ln, [n as u32, 1, 1], [256, 1, 1], s; rows, nw_, nb_, h.ptr, ci, *eps)?;
+                                self.k.rows.run(s, &Rows::layer_norm((rows, ci), (nw_, nb_), (h.ptr, ci), n as u32, ci, *eps))?;
                                 h.ptr
                             }
                             None => rows,
                         };
                         let mw = put(merged)?;
-                        launch!(self.k.rms1, [m as u32, 1, 1], [256, 1, 1], s; from, mw, big.ptr, (hid * blk) as i32, *rms_eps)?;
+                        self.k.rows.run(
+                            s,
+                            &Rows::norm(lists::NORM, (from, (hid * blk) as i32), mw, (big.ptr, (hid * blk) as i32), m as u32, (hid * blk) as i32, *rms_eps)
+                                .threads(256),
+                        )?;
                         let (uw, dw) = (put(up)?, put(down)?);
                         lin(big.ptr, uw, zeros.ptr, a1.ptr, m, *hidden, hid * blk, code(*act), 0)?;
                         lin(a1.ptr, dw, zeros.ptr, out.ptr, m, a_out, *hidden, 0, 0)?;
                     }
                     Step::Ln { norm, eps } => {
                         let (nw_, nb_) = (put(&norm[0])?, put(&norm[1])?);
-                        launch!(self.k.ln, [nn as u32, 1, 1], [256, 1, 1], s; x.ptr, nw_, nb_, h.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::layer_norm((x.ptr, ci), (nw_, nb_), (h.ptr, ci), nn as u32, ci, *eps))?;
                     }
                     Step::WindowedAttention { qkv: names, biases, o, heads, theta, window, scale, pairs } => {
                         let hd = hid / heads;
@@ -2530,7 +2524,7 @@ impl Stages {
                     Step::Seen { after } => look(&mut seen, *after)?,
                     Step::Adapt { norm, up, mid: mid_w, down, hidden, act, eps } => {
                         let (nw_, nb_) = (put(&norm[0])?, put(&norm[1])?);
-                        launch!(self.k.ln, [n as u32, 1, 1], [256, 1, 1], s; x.ptr, nw_, nb_, h.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::layer_norm((x.ptr, ci), (nw_, nb_), (h.ptr, ci), n as u32, ci, *eps))?;
                         launch!(self.k.shuffle, [m as u32, 1, 1], [256, 1, 1], s; h.ptr, big.ptr, ci, blk as i32)?;
                         let (uw, mw, dw) = (put(up)?, put(mid_w)?, put(down)?);
                         lin(big.ptr, uw, zeros.ptr, a1.ptr, m, *hidden, hid * blk, code(*act), 0)?;
@@ -2539,7 +2533,7 @@ impl Stages {
                     }
                     Step::Merge { norm, up, down, hidden, act, eps, .. } => {
                         let nw_ = put(norm)?;
-                        launch!(self.k.rms, [n as u32, 1, 1], [256, 1, 1], s; x.ptr, nw_, h.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (x.ptr, ci), nw_, (h.ptr, ci), n as u32, ci, *eps).threads(256))?;
                         launch!(self.k.shuffle, [m as u32, 1, 1], [256, 1, 1], s; h.ptr, big.ptr, ci, blk as i32)?;
                         let (uw, ub, dw, db) = (put(&up[0])?, put(&up[1])?, put(&down[0])?, put(&down[1])?);
                         lin(big.ptr, uw, ub, a1.ptr, m, *hidden, hid * blk, code(*act), 0)?;
@@ -2556,18 +2550,18 @@ impl Stages {
                         let from = match (post, norm) {
                             (Some((w, post_eps)), Some((nw_, nb_))) => {
                                 let (pw_, pb_) = (put(&w[0])?, put(&w[1])?);
-                                launch!(self.k.ln, [n as u32, 1, 1], [256, 1, 1], s; rows, pw_, pb_, h.ptr, ci, *post_eps)?;
-                                launch!(self.k.ln, [n as u32, 1, 1], [256, 1, 1], s; h.ptr, nw_, nb_, x.ptr, ci, *eps)?;
+                                self.k.rows.run(s, &Rows::layer_norm((rows, ci), (pw_, pb_), (h.ptr, ci), n as u32, ci, *post_eps))?;
+                                self.k.rows.run(s, &Rows::layer_norm((h.ptr, ci), (nw_, nb_), (x.ptr, ci), n as u32, ci, *eps))?;
                                 x.ptr
                             }
                             (None, Some((nw_, nb_))) => {
-                                launch!(self.k.ln, [n as u32, 1, 1], [256, 1, 1], s; rows, nw_, nb_, h.ptr, ci, *eps)?;
+                                self.k.rows.run(s, &Rows::layer_norm((rows, ci), (nw_, nb_), (h.ptr, ci), n as u32, ci, *eps))?;
                                 h.ptr
                             }
                             (None, None) => match post_rms {
                                 Some((w, eps)) => {
                                     let nw_ = put(w)?;
-                                    launch!(self.k.rms1, [n as u32, 1, 1], [256, 1, 1], s; rows, nw_, h.ptr, ci, *eps)?;
+                                    self.k.rows.run(s, &Rows::norm(lists::NORM, (rows, ci), nw_, (h.ptr, ci), n as u32, ci, *eps).threads(256))?;
                                     h.ptr
                                 }
                                 None => rows,
@@ -2582,7 +2576,10 @@ impl Stages {
                             Some((w, eps)) => {
                                 let nw_ = put(w)?;
                                 lin(a1.ptr, dw, db, a2.ptr, m, a_out, *hidden, 0, 0)?;
-                                launch!(self.k.rms1, [m as u32, 1, 1], [256, 1, 1], s; a2.ptr, nw_, out.ptr, a_out as i32, *eps)?;
+                                self.k.rows.run(
+                                    s,
+                                    &Rows::norm(lists::NORM, (a2.ptr, a_out as i32), nw_, (out.ptr, a_out as i32), m as u32, a_out as i32, *eps).threads(256),
+                                )?;
                             }
                             None => lin(a1.ptr, dw, db, out.ptr, m, a_out, *hidden, 0, 0)?,
                         }
@@ -2734,7 +2731,7 @@ impl Stages {
                         copy_h2d_async(h.ptr, img.patches.as_ptr() as *const _, img.patches.len() * 2, s)?;
                         launch!(self.k.pad, grid(n * pdp), [256, 1, 1], s; h.ptr, big.ptr, pd as i32, pdp as i32, (n * pdp) as i64)?;
                         kern.gemm_fill(s, big.ptr, pw, h.ptr, ni, ci, pdp as i32)?;
-                        launch!(self.k.rms, rows, [256, 1, 1], s; h.ptr, nw, x.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (h.ptr, ci), nw, (x.ptr, ci), n as u32, ci, *eps).threads(256))?;
                         look(0)?;
                     }
                     Step::EmbedBiasRms { patch, bias, norm, eps } => {
@@ -2752,19 +2749,19 @@ impl Stages {
                         launch!(self.k.pad, grid(n * pdp), [256, 1, 1], s; mid.ptr, big.ptr, pd as i32, pdp as i32, (n * pdp) as i64)?;
                         kern.gemm_f32(s, big.ptr, pw, sums.ptr, ni, ci, pdp as i32)?;
                         launch!(self.k.bias32, grid(n * hid), [256, 1, 1], s; sums.ptr, pb, h.ptr, 0u64, ci, 0i32, (n * hid) as i64)?;
-                        launch!(self.k.rms, rows, [256, 1, 1], s; h.ptr, nw, x.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (h.ptr, ci), nw, (x.ptr, ci), n as u32, ci, *eps).threads(256))?;
                         look(0)?;
                     }
                     Step::Embed { patch, norm, eps } => {
                         let (pw, nw) = (put(patch)?, put(norm)?);
                         copy_h2d_async(big.ptr, img.patches.as_ptr() as *const _, img.patches.len() * 2, s)?;
                         kern.gemm_fill(s, big.ptr, pw, h.ptr, ni, ci, pd as i32)?;
-                        launch!(self.k.rms, rows, [256, 1, 1], s; h.ptr, nw, x.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (h.ptr, ci), nw, (x.ptr, ci), n as u32, ci, *eps).threads(256))?;
                         look(0)?;
                     }
                     Step::Norm { norm, eps } => {
                         let nw = put(norm)?;
-                        launch!(self.k.rms, rows, [256, 1, 1], s; x.ptr, nw, h.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (x.ptr, ci), nw, (h.ptr, ci), n as u32, ci, *eps).threads(256))?;
                     }
                     Step::Attention { qkv: names, o, q_norm, k_norm, heads, kv_heads, theta, eps, axial, pairs } => {
                         let hd = hid / heads;
@@ -2807,7 +2804,7 @@ impl Stages {
                             launch!(self.k.attn, blocks, [128, 1, 1], smem ATTN_SMEM, s; qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, h.ptr, ni, sl2, hd as i32)?;
                         }
                         kern.gemm_fill(s, h.ptr, ow, big.ptr, ni, ci, ci)?;
-                        launch!(self.k.add, grid(n * hid), [256, 1, 1], s; x.ptr, big.ptr, (n * hid) as i64)?;
+                        self.k.rows.run(s, &Rows::add(x.ptr, big.ptr, n * hid))?;
                         // (the stream's work done before the rotary's table is let go)
                         dev.sync()?;
                     }
@@ -2816,14 +2813,14 @@ impl Stages {
                         kern.gemm_fill(s, h.ptr, iw, big.ptr, ni, 3 * ci, ci)?;
                         launch!(self.k.conv, rows, [256, 1, 1], s; big.ptr, tw, h.ptr, ci, img.gh as i32, img.gw as i32, mg as i32, *kernel as i32)?;
                         kern.gemm_fill(s, h.ptr, ow, mid.ptr, ni, ci, ci)?;
-                        launch!(self.k.add, grid(n * hid), [256, 1, 1], s; x.ptr, mid.ptr, (n * hid) as i64)?;
+                        self.k.rows.run(s, &Rows::add(x.ptr, mid.ptr, n * hid))?;
                     }
                     Step::Mlp { gate_up, down, inter } => {
                         let (gw, dw) = (stack(gate_up)?, put(down)?);
                         kern.gemm_fill(s, h.ptr, gw, big.ptr, ni, 2 * *inter as i32, ci)?;
-                        launch!(self.k.gate, grid(n * inter), [256, 1, 1], s; big.ptr, mid.ptr, *inter as i32, (n * inter) as i64)?;
+                        self.k.rows.run(s, &Rows::gate(lists::SILU_GATE_ROUNDED, big.ptr, mid.ptr, n as u32, *inter as i32))?;
                         kern.gemm_fill(s, mid.ptr, dw, h.ptr, ni, ci, *inter as i32)?;
-                        launch!(self.k.add, grid(n * hid), [256, 1, 1], s; x.ptr, h.ptr, (n * hid) as i64)?;
+                        self.k.rows.run(s, &Rows::add(x.ptr, h.ptr, n * hid))?;
                     }
                     Step::Experts { router, bias, experts, kind, inter } => {
                         // (the router as the first rows of a matrix of the products' step of rows, zeros after them; its sums read back)
@@ -2864,7 +2861,7 @@ impl Stages {
                             let (idx, mi) = (places_b.ptr + 4 * from as u64, m as i32);
                             launch!(self.k.pick, [m as u32, 1, 1], [256, 1, 1], s; h.ptr, idx, 1i32, 0u64, 0u64, own_rows, ci)?;
                             kern.gemm_fill(s, own_rows, gw, big.ptr, mi, 2 * *inter as i32, ci)?;
-                            launch!(self.k.gate, grid(m * inter), [256, 1, 1], s; big.ptr, mid.ptr, *inter as i32, (m * inter) as i64)?;
+                            self.k.rows.run(s, &Rows::gate(lists::SILU_GATE_ROUNDED, big.ptr, mid.ptr, m as u32, *inter as i32))?;
                             let (values, dw) = if padded == *inter {
                                 (mid.ptr, raw)
                             } else {
@@ -2876,7 +2873,7 @@ impl Stages {
                             launch!(self.k.route_add, [m as u32, 1, 1], [256, 1, 1], s; own_rows, idx, weights_b.ptr + 4 * from as u64, sum, ci)?;
                             from += m;
                         }
-                        launch!(self.k.add, grid(n * hid), [256, 1, 1], s; x.ptr, sum, (n * hid) as i64)?;
+                        self.k.rows.run(s, &Rows::add(x.ptr, sum, n * hid))?;
                         // (the stream's work done before the patches' places and weights are let go)
                         dev.sync()?;
                     }
@@ -2888,12 +2885,12 @@ impl Stages {
                         let last = match post {
                             Some((w, e)) => {
                                 let pw = put(w)?;
-                                launch!(self.k.rms, rows, [256, 1, 1], s; x.ptr, pw, big.ptr, ci, *e)?;
+                                self.k.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (x.ptr, ci), pw, (big.ptr, ci), n as u32, ci, *e).threads(256))?;
                                 big.ptr
                             }
                             None => x.ptr,
                         };
-                        launch!(self.k.ln, rows, [256, 1, 1], s; last, nw, nb, h.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::layer_norm((last, ci), (nw, nb), (h.ptr, ci), n as u32, ci, *eps))?;
                         kern.gemm_fill(s, h.ptr, uw, big.ptr, m as i32, *hidden as i32, mw as i32)?;
                         launch!(self.k.bias, grid(m * hidden), [256, 1, 1], s; big.ptr, ub, 0u64, *hidden as i32, code, (m * hidden) as i64)?;
                         kern.gemm_fill(s, big.ptr, dw, x.ptr, m as i32, out as i32, *hidden as i32)?;
@@ -2904,7 +2901,7 @@ impl Stages {
                         let (m, out) = (n / (mg * mg), proj.out);
                         let nw = put(norm)?;
                         let code = if *act == Act::GeluTanh { 1i32 } else { 2i32 };
-                        launch!(self.k.rms, rows, [256, 1, 1], s; x.ptr, nw, h.ptr, ci, *eps)?;
+                        self.k.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (x.ptr, ci), nw, (h.ptr, ci), n as u32, ci, *eps).threads(256))?;
                         launch!(self.k.shuffle, [m as u32, 1, 1], [256, 1, 1], s; h.ptr, big.ptr, ci, (mg * mg) as i32)?;
                         let mw = put(merge)?;
                         kern.gemm_fill(s, big.ptr, mw, h.ptr, m as i32, ci, (hid * mg * mg) as i32)?;
