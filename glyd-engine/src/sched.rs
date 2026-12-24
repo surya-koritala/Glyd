@@ -113,6 +113,11 @@ impl<'a> Row<'a> {
         Row { token, pos, pages, after: None, drafts: &[] }
     }
 
+    /// A row whose token the step launched before this one chooses in its head row `r` (`after`).
+    pub fn after(r: usize, pos: usize, pages: &'a [i32]) -> Row<'a> {
+        Row { token: 0, pos, pages, after: Some(r), drafts: &[] }
+    }
+
     /// The rows of the pass it takes, each with a sample: its token's and its drafts'.
     pub fn heads(&self) -> usize {
         1 + self.drafts.len()

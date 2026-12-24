@@ -1723,7 +1723,7 @@ impl crate::conv::Gen for MetalModel {
                 None => self.launch(&[Row::new(tok, at, &[0])], &[])?,
             };
             if ahead && out.len() + 1 < o.max_new && at + 2 <= self.ctx {
-                next = Some(self.launch(&[Row { token: 0, pos: at + 1, pages: &[0], after: Some(0) }], &[])?);
+                next = Some(self.launch(&[Row::after(0, at + 1, &[0])], &[])?);
             }
             s = self.finish(step)?.0[0];
         }
@@ -1963,16 +1963,16 @@ pub(crate) mod tests {
             let mut flying = one.launch(&rows, &[PrefillJob { pages: &slots[2], start: 0, tokens: &prompts[2], last: true }]).unwrap();
             let mut got: Vec<Vec<u32>> = vec![vec![want[0][0]], vec![want[1][0]], Vec::new()];
             for step in 0..5 {
-                let after: Vec<Row> = (0..3).map(|s| Row { token: 0, pos: one.held_at(s), pages: &slots[s], after: Some(s) }).collect();
+                let after: Vec<Row> = (0..3).map(|s| Row::after(s, one.held_at(s), &slots[s])).collect();
                 let next = one.launch(&after, &[]).unwrap();
                 if step == 0 {
-                    let third: Vec<Row> = (0..3).map(|s| Row { token: 0, pos: one.held_at(s), pages: &slots[s], after: Some(s) }).collect();
+                    let third: Vec<Row> = (0..3).map(|s| Row::after(s, one.held_at(s), &slots[s])).collect();
                     assert!(one.launch(&third, &[]).err().unwrap().msg.contains("not finished"));
                 }
                 let (decoded, prompted) = one.finish(std::mem::replace(&mut flying, next)).unwrap();
                 decoded.iter().chain(prompted.iter().flatten()).zip(&mut got).for_each(|(s, g)| g.push(s.token));
             }
-            assert!(one.launch(&[Row { token: 0, pos: one.held_at(0), pages: &[0], after: Some(3) }], &[]).is_err());
+            assert!(one.launch(&[Row::after(3, one.held_at(0), &[0])], &[]).is_err());
             one.abandon();
             for (g, w) in got.iter().zip(&want) {
                 assert_eq!(g[..], w[..g.len()], "qk {qk}");
