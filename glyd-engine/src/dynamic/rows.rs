@@ -1553,7 +1553,7 @@ impl Dyn {
         let most: Vec<usize> = keep.iter().zip(&covers).map(|(&k, &c)| users * seq_blocks(k, self.ctx, c)).collect();
         // the old rooms given back first
         self.dev.sync()?;
-        let graphed = self.graph.take().is_some();
+        self.regraph |= self.graph.take().is_some();
         (self.kc, self.vc) = (Buf::zeroed(4)?, Buf::zeroed(4)?);
         let tab_bytes = users * windows.len() * self.ctx.div_ceil(BLOCK) * 4;
         // (12-bit pages: what their pools spend once whatever the sequences, the planner's `kv12::once_bytes`: the raw slabs one sequence alone may take, every page of it raw
@@ -1672,9 +1672,10 @@ impl Dyn {
         });
         self.rgraphs.clear();
         self.pieces.clear();
-        // (sequence 0's graph again, on the pools and its tables)
-        if graphed {
+        // (sequence 0's graph again, on the pools and its tables: owed until it is captured, where the GPU had no memory for the pools the first time)
+        if self.regraph {
             self.capture_graph()?;
+            self.regraph = false;
         }
         Ok(())
     }
