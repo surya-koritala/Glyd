@@ -1,0 +1,1 @@
+- `glyd fit --users N` on a Mac's GPU, and on a computer without one, counts the keys and values of all N users, as `glyd serve` does. It counted one user's and could say that a level fits where the server refuses it. Where a model does not fit, the advice names fewer users, and less context only where more than 2,048 tokens were asked for.
