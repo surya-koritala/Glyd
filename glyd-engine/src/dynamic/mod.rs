@@ -2757,15 +2757,42 @@ const ROUTE_DECODE: i32 = 0;
 const ROUTE_BIG: i32 = 4;
 const ROUTE_AHEAD: i32 = 5;
 
-/// Rows from which a prompt's product of a layout the route table has no crossover for on the GPU (an A100's tiered layout: the fused prompt kernel at any length)
-/// is decoded and multiplied dense: the lowest crossover measured for the tiered layout elsewhere (an A10's 512, GeForce Ada's 513: gpu/glyd_gpu.cu `ahead_min`).
-/// Not measured on an A100, an Ampere GeForce or a Blackwell card with a model of the last six months: the crossover measured on the other GPUs stands for them.
+/// Rows from which a prompt's product of a layout neither `unpacks_from` nor the route table has a crossover for on the GPU (an A100's tiered layout: the fused
+/// prompt kernel at any length) is decoded and multiplied dense: the lowest crossover in the route table for the tiered layout elsewhere (an A10's 512, GeForce
+/// Ada's 513: gpu/glyd_gpu.cu `ahead_min`). Not measured on an A100, an Ampere GeForce or a Blackwell card with a model of the last six months.
 const DECODE_FROM: usize = 512;
 
 /// The profile's stage for a matrix unpacked to bf16 before its dense product (GLYD_PROF=1: the product's own stage then is the dense product alone).
 const DECODED: &str = "products: a matrix decoded to bf16 for the dense product";
 
-/// `Dyn::decodes` for a product of `m` rows (more than 64) of a matrix in the 12-bit layout or not (`twelve`), `route` the library's route for a row count.
+/// The packed prompt kernel at any length (`unpacks_from`): no pass is this long (4,096 rows at most).
+const PACKED: usize = usize::MAX;
+
+/// Rows from which a prompt's product unpacks its matrix to bf16 and multiplies dense on the GPU of code `gpu`, by the layout `u`, where both ways were measured there
+/// as the executor runs them (the matrix unpacked, then waited for); the packed prompt kernel below them. None: not measured, and `decodes_by` goes by the library's
+/// route table, whose AHEAD rows were measured with the unpacking running beside the product before it, on a stream of its own, which the executor does not do.
+/// The two ways differ in a product's last bits, so this is a table and never a timing at a start: two GPUs of one class answer alike.
+///
+/// Measured 2026-12-23 with the kernels of e57513e8e, each matrix alone on the GPU, random weights, at 513 to 4,096 rows: an entry is the first row count measured from
+/// which the products of all the shapes together took less time unpacked, there and at every count above it. (The L4: 2,048 x 8,192, 4,096 x 15,360, 16,384 x 3,072
+/// and 5,120 x 17,408, which it runs at its power limit. The L40S: the same but the third, and 34,816 x 5,120; nothing between 2,048 and 4,096 rows. GeForce Ada: an
+/// RTX 4080 SUPER, the L4's first three, no layout ahead unpacked at any count; other GeForce Ada cards have fewer or more processors.) Measure again when the prompt kernels, the unpacking or the dense products change.
+fn unpacks_from(gpu: i64, u: crate::fold::Unpacker) -> Option<usize> {
+    use crate::fold::Unpacker::*;
+    const L4_ADA: i64 = crate::fold::L4 + 89;
+    const L40S_ADA: i64 = crate::fold::L40S + 89;
+    const GEFORCE_ADA: i64 = crate::fold::GEFORCE + 89;
+    match (gpu, u) {
+        (L4_ADA, Int4 | Int4H(_) | Int5 | Int6) => Some(3072),
+        (L4_ADA, Tiered) => Some(2048),
+        (L4_ADA, Twelve { .. }) => Some(2560),
+        (L40S_ADA, Int4 | Int4H(_) | Int5 | Int6 | Tiered | Twelve { .. }) => Some(4096),
+        (GEFORCE_ADA, Int4 | Int4H(_) | Int5 | Int6 | Tiered | Twelve { .. }) => Some(PACKED),
+        _ => None,
+    }
+}
+
+/// `Dyn::decodes` for a product of `m` rows (more than 64) of a matrix in the 12-bit layout or not (`twelve`), `route` the library's route for a row count; `from`: its rows whatever the route.
 fn decodes_by(m: usize, twelve: bool, from: Option<usize>, route: &dyn Fn(i64) -> Result<i32>) -> Result<bool> {
     if let Some(f) = from {
         return Ok(m >= f);
@@ -4130,16 +4157,18 @@ impl Dyn {
         Dyn::decodes(&self.lib, self.gpu_code, self.decode_from, p, m)
     }
 
-    /// Whether a product of `m` rows by `p` on the GPU of code `gpu` is the decoded matrix's (W unpacked to bf16 once, then a dense product): the library's route
-    /// DECODE or AHEAD where its table has a crossover for the pack's layout on that GPU (as measured there: an A100's 12-bit layout from 769 rows, an L4's,
-    /// GeForce Ada's, an A10's, an L40S's, every Hopper's); where it has none (the prompt kernel at any length: an A100's tiered and lossy layouts, Ampere GeForce,
-    /// Blackwell), from DECODE_FROM rows for a layout that is not the 12-bit one. A development build's GLYD_ENGINE_DECODE_FROM=N replaces both: from N rows
-    /// decoded, below them the library's kernels (a large N: never). K a multiple of 64 and the rows of 128 (the dense products' tiles), more than 64 rows.
+    /// Whether a product of `m` rows by `p` on the GPU of code `gpu` is the decoded matrix's (W unpacked to bf16 once, then a dense product): from the rows measured
+    /// for the pack's layout on that GPU (`unpacks_from`); where none were, the library's route DECODE or AHEAD where its table has a crossover for the layout there
+    /// (an A100's 12-bit layout from 769 rows, an A10's, every Hopper's); where it has none (the prompt kernel at any length: an A100's tiered and lossy layouts,
+    /// Ampere GeForce, Blackwell, an Ada card of another name), from DECODE_FROM rows for a layout that is not the 12-bit one. A development build's
+    /// GLYD_ENGINE_DECODE_FROM=N replaces them all: from N rows decoded, below them the library's kernels (a large N: never). K a multiple of 64 and the rows of
+    /// 128 (the dense products' tiles), more than 64 rows.
     fn decodes(lib: &crate::ffi::Lib, gpu: i64, from: Option<usize>, p: &PackBuf, m: usize) -> Result<bool> {
         let (o, k, twelve) = (p.pack.rows, p.pack.cols, p.pack.is_twelve());
         if m <= 64 || k % 64 != 0 || o % 128 != 0 {
             return Ok(false);
         }
+        let from = from.or_else(|| unpacks_from(gpu, crate::fold::unpacker(&p.pack).ok()?));
         decodes_by(m, twelve, from, &|rows| lib.route(gpu, twelve, o, k, rows))
     }
 
@@ -6655,6 +6684,57 @@ mod tests {
     /// A route table as glyd_gpu.cu's `route_for` gives it past 64 rows: the prompt kernel, and from `dec` rows the decoded way (None: never).
     fn table(dec: Option<(i64, i32)>) -> impl Fn(i64) -> Result<i32> {
         move |m| Ok(dec.filter(|&(from, _)| m >= from).map_or(ROUTE_BIG, |(_, r)| r))
+    }
+
+    /// The layouts `unpacks_from` tells apart, a pack of each.
+    const LAYOUTS: [crate::fold::Unpacker; 6] = {
+        use crate::fold::Unpacker::*;
+        [Int4, Int4H(118), Int5, Int6, Tiered, Twelve { hb4: 0x3C3C_3C3C, xmax: 4 }]
+    };
+
+    /// The least of the row counts a pass can have (65 to 4,096) at which a product of a 4,096 x 15,360 matrix in the layout `u` unpacks it first on the GPU of code
+    /// `gpu`, over the route table itself; None: the packed prompt kernel at every one. Past it every count unpacks too.
+    fn first_unpacked(gpu: i64, u: crate::fold::Unpacker) -> Option<usize> {
+        let twelve = matches!(u, crate::fold::Unpacker::Twelve { .. });
+        let way = |m: usize| decodes_by(m, twelve, unpacks_from(gpu, u), &|rows| crate::fold::route(gpu, twelve, 4096, 15360, rows)).unwrap();
+        let first = (65..=4096).find(|&m| way(m))?;
+        assert!((first..=4096).all(way), "{gpu} {u:?}: a pass past {first} rows goes back to the packed kernel");
+        Some(first)
+    }
+
+    /// Which way a prompt's product goes, by GPU class, layout and rows, where both ways were measured as the executor runs them: the rows from which it unpacks the
+    /// matrix, the packed prompt kernel below them.
+    #[test]
+    fn a_prompts_product_unpacks_its_matrix_only_from_the_rows_measured() {
+        use crate::fold::{GEFORCE, L4, L40S};
+        let at = |gpu| LAYOUTS.map(|u| first_unpacked(gpu, u));
+        assert_eq!(at(L4 + 89), [Some(3072), Some(3072), Some(3072), Some(3072), Some(2048), Some(2560)]);
+        assert_eq!(at(L40S + 89), [Some(4096); 6]);
+        assert_eq!(at(GEFORCE + 89), [None; 6]);
+    }
+
+    /// The classes nobody measured keep the rule they had: the route table's rows, else DECODE_FROM's, the 12-bit layout the table's alone. (An A100 SXM and PCIe, an
+    /// A10, a GeForce and another card of Ampere, an Ada card that is no GeForce, L4 or L40S, Hopper, Blackwell.)
+    #[test]
+    fn a_class_nobody_measured_keeps_the_tables_rule() {
+        use crate::fold::{A10, GEFORCE, GH200, H100, PCIE};
+        let same = |rows: Option<usize>, twelve: Option<usize>| [rows, rows, rows, rows, rows, twelve];
+        for (gpu, want) in [
+            (80, same(Some(512), Some(769))),
+            (PCIE + 80, same(Some(512), Some(769))),
+            (A10 + 86, same(Some(512), Some(640))),
+            (86, same(Some(512), None)),
+            (GEFORCE + 86, same(Some(512), None)),
+            (89, same(Some(512), None)),
+            (90, same(Some(65), Some(1025))),
+            (GH200 + 90, same(Some(65), Some(1025))),
+            (H100 + 90, same(Some(65), Some(1025))),
+            (100, same(Some(512), None)),
+            (GEFORCE + 120, same(Some(512), None)),
+        ] {
+            assert!(LAYOUTS.iter().all(|&u| unpacks_from(gpu, u).is_none()), "{gpu}");
+            assert_eq!(LAYOUTS.map(|u| first_unpacked(gpu, u)), want, "{gpu}");
+        }
     }
 
     /// A prompt's product of the tiered layout where the table has no crossover for it (an A100's: the prompt kernel at any length) is decoded and multiplied

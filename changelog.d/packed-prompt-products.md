@@ -1,0 +1,1 @@
+- Long prompts are read faster on GeForce RTX 40 cards, the L40S and the L4: their products run on the packed weights. For most families the weights were unpacked first, for a pass of 512 to 1,024 tokens or more by the card.
