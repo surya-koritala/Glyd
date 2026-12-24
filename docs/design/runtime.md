@@ -525,7 +525,9 @@ captured graph where the step is one, the pieces of a pass's prompt rows. The ro
 lane, as the block tables are, so that the step in flight reads what was written for it. Rows that carry drafts are not launched ahead: how many of a step's drafts are kept says
 where the next step's rows start. Each drafted token is a row of the step like any other. A ring is cut back to the kept ones by writing over the rest; a recurrent state cannot be
 cut back, so a drafted row writes the states after it to a place of its own (`dynamic/places.rs`: the rows' state table says where each row reads its states and where it writes them), and
-the place after the last kept row is where the sequence's states are from then on: nothing is copied and nothing is run again. The places are an eighth of the pools' room at most. So the
+the place after the last kept row is where the sequence's states are from then on: nothing is copied and nothing is run again. The places are an eighth of the pools' room at most. Where every
+operation on the states takes notes (the gated delta rule's families), no place is needed: a row leaves its notes in a ring beside its sequence's states, which are written once in several rows and never after a
+guessed one, so a guess that is not kept only sets the sequence's length back, and the next row's notes are written over its own (`dynamic/held_rows.rs`). So the
 scheduler launches ahead while no sequence in flight has a guess worth its rows, and lands the step in flight first where one has
 (`Sched::guessable`; a sequence alone on a model with a draft method of its own, where the method would draft: `ModelStep::would_draft`). A run of guesses begins a step late
 beside a step in flight, so where sequences begin such runs often enough that this costs more than the host's part of a step, every step lands first (`ahead::Ahead`, by what the
