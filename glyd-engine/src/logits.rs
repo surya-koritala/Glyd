@@ -9610,7 +9610,8 @@ mod tests {
     /// Both cards' Hummingbird digests recorded again on 2026-12-24, when a pair's sum became one block's whatever the call (kernels/moe_hb.cu); the A10's was of the order before it and is gone until an A10 records
     /// the new one (`packcheck --engine --record` there): `packcheck` says so on one, and fails.
     /// Both cards' pins of nemotron-h at kestrel recorded again on 2026-12-24, when the products of a few rows became the engine's own by shape (src/skinny.rs).
-    /// The RTX 4080 SUPER's once more on that day, when a pair's sum of the relu squared experts became one block's whatever the call (kernels/moe_rows.cu): 2 of its 14 rows moved.
+    /// Both and both digests once more on that day, with the packer's second fit (glyd-gpu/src/pack.rs `fit_run`) and a pair's sum of the relu squared experts one block's whatever the call
+    /// (kernels/moe_rows.cu, moe_hb.cu).
     /// The RTX 4080 SUPER's qwen35 pin recorded again on 2026-12-05 on that case's new draw (`QWEN35_HEAD`); the L4's pin of the case was of the draw
     /// before it and is gone until an L4 records the new one (`logitsrecord qwen35 --from engine --bound bits --out tests/logits` there): an L4 holds
     /// qwen35 to its reference alone till then.
@@ -9633,7 +9634,7 @@ mod tests {
                 let want = match (fx.case.as_str(), level.as_str()) {
                     ("dense", "penguin") => ("c10bf3a7802bd57f", "26899fdc2b62608f"),
                     ("nemotron-h", "penguin") => ("6d103e0f42360970", "12d93c41a0347be4"),
-                    ("nemotron-h", "kestrel") => ("13fa3fd340737af0", "85c7ba60847f1c90"),
+                    ("nemotron-h", "kestrel") => ("34d5145cc7cbcafa", "948a3e63162b8853"),
                     ("qwen35", "penguin") => ("1dc07bb64d5a584a", "b3e49a58f57f4984"),
                     other => panic!("{other:?}: a pin of the RTX 4080 SUPER not named here"),
                 };

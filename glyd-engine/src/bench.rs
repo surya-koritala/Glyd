@@ -1171,8 +1171,12 @@ fn kl_row(reference: &[(String, f64)], cand: &[(String, f64)]) -> Option<(f64, b
     Some((kl.max(0.0), best(reference) == best(cand)))
 }
 
+/// A row's likeliest `TOP` tokens, the likeliest first. A server that lists a prompt's own next token beside the likeliest ones sends one entry more, often far less likely: it is not the list's end.
 fn pairs_of(row: &Value) -> Vec<(String, f64)> {
-    row.as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_f64()?))).collect()
+    let mut v: Vec<(String, f64)> = row.as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_f64()?))).collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v.truncate(TOP);
+    v
 }
 
 /// The candidate's next-token rows against the reference's: mean and largest KL, and at how many prefixes the best token is the reference's.
@@ -1747,6 +1751,20 @@ mod tests {
         // a failed prefix (an empty row) is left out, not counted as agreement
         let c = json!({"rows": [json!([]), row(&lp(&[0.4, 0.3, 0.1, 0.1]))]});
         assert_eq!(kl_vs_ref(&a, &c)["prefixes"], 1);
+    }
+
+    #[test]
+    fn a_prompts_own_token_listed_past_the_likeliest_is_not_the_lists_end() {
+        // (twenty tokens each, the last of the two lists another one; then the same lists with an unlikely 21st entry, in the middle of the one and at the end of the other)
+        let twenty =
+            |last: &str| (0..TOP).map(|i| json!([if i + 1 < TOP { format!("t{i}") } else { last.to_string() }, -1.0 - 0.2 * i as f64])).collect::<Vec<_>>();
+        let (a, b) = (twenty("x"), twenty("y"));
+        let (mut a21, mut b21) = (a.clone(), b.clone());
+        a21.insert(7, json!(["own", -19.0]));
+        b21.push(json!(["own", -23.0]));
+        let kl = |a: &[Value], b: &[Value]| kl_vs_ref(&json!({"rows": [a]}), &json!({"rows": [b]}));
+        assert!(kl(&a, &b)["mean"].as_f64().unwrap() > 0.0);
+        assert_eq!(kl(&a21, &b21), kl(&a, &b));
     }
 
     #[test]

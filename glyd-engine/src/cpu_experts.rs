@@ -1035,12 +1035,13 @@ mod tests {
             let m = Rows::from_block(&p).unwrap();
             let back = unpack(&p);
             let q = ((1u32 << (bits - 1)) - 1) as f32;
+            let lo = if glyd_gpu::pack::fit_of(bits) == 2 { -q - 1.0 } else { -q };
             for r in 0..rows {
                 for c in 0..cols {
                     assert_eq!(m.weight(r, c), back[r * cols + c], "bits {bits} weight ({r}, {c})");
-                    // (the packer's rule: clamp(round_half_even(w / s), -q, q) + q + 1; a run with no scale is all q + 1)
+                    // (the packer's rule: clamp(round_half_even(w / s), lo, q) + q + 1; a run with no scale is all q + 1)
                     let s = bf16_to_f32(m.scale(r, c / 32));
-                    let want = if s == 0.0 { q as i32 + 1 } else { (bf16_to_f32(w[r * cols + c]) / s).round_ties_even().clamp(-q, q) as i32 + q as i32 + 1 };
+                    let want = if s == 0.0 { q as i32 + 1 } else { (bf16_to_f32(w[r * cols + c]) / s).round_ties_even().clamp(lo, q) as i32 + q as i32 + 1 };
                     assert_eq!(m.code(r, c) as i32, want, "bits {bits} code ({r}, {c})");
                 }
             }
