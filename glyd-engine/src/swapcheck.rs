@@ -6,6 +6,9 @@
 //! more of them run at once there, and a row's last bits may turn on how many prompt rows its step holds.) `usercheck` holds its swapped requests to
 //! the bit only with prompts one a pass or with exact replies, and neither launches a step ahead.
 //!
+//! Where the engine's recurrent states are written now and then and the rows since run again (src/dynamic/held_rows.rs), the engine they are held to writes its states at every step
+//! (GLYD_ENGINE_HELD=0): a sequence swapped with rows held goes on from the states it would have had.
+//!
 //! Two schedulers run on the one engine, the second with fewer requests: the copies of the second are waited for as the first's are (`Dyn::swap_strays`). A third swaps nothing: its
 //! sequences sent back run again from their first token, as one with a token in the step in flight does under any mode (`Sched::preempt`), so that this way is tried in every run.
 use crate::conv::Gen;
@@ -192,9 +195,15 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         }
         ran.push(r);
     }
-    let strays = e.swap_strays();
+    let (strays, again_rows) = (e.swap_strays(), e.held_done().again);
+    let (holds, why) = e.holds();
+    println!("{case} at {level}: states {why}; {again_rows} held rows run again");
+    if holds && again_rows == 0 {
+        return err("swapcheck: a model that holds rows ran none of them again, so that was not tried");
+    }
     drop(e);
     std::env::set_var("GLYD_ENGINE_PAGES", ALL);
+    std::env::set_var("GLYD_ENGINE_HELD", "0");
     let mut e = random_dyn_at(case, level, level_layout(level)?, "swapcheck", None)?;
     let (mut replies, mut tokens, mut bad) = (0, 0, Vec::new());
     for (i, r) in ran.iter_mut().enumerate() {
