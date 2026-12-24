@@ -14775,6 +14775,8 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     // (the replies at once and their sample logits as one digest, which two runs held to the same bits compare: the tables an embedding kind reads by rows on the GPU
     // against on the host (GLYD_TABLES), whose rows are the same bits)
     println!("  at once, the replies' tokens and sample logits: digest {}", replies_digest(&together, &together_logits));
+    // (what made them: two runs held to the same bits, one with the experts' step products and one without, compare nothing where neither took the one launch)
+    println!("  calls that took a layer's experts in one launch so far: {} (a graph's counted once, as it is captured)", crate::experts_core::taken());
     // (where the engine computes experts on the host (an expert cache whose mode gives the host pairs, `host_experts`): which of a call's misses the host computes, and which are
     // copied or promoted, turns on the call's pairs and the places' state, and the host sums a pair in another order than the GPU, so a row's last bits turn on the rows beside
     // it: at once is held to alone at the kind's bound, row for row; runs of the same calls are held to the bit)
