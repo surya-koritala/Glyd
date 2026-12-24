@@ -778,6 +778,12 @@ pub fn exact_way_taken() -> Option<ExactWay> {
 
 static EXACT_WAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Whether this process's model holds exact replies: they were asked for (`exact`) and the engine took a way of holding them (`exact_way_taken`). What a
+/// server says of itself.
+pub(crate) fn exact_held() -> bool {
+    exact() && exact_way_taken().is_some()
+}
+
 /// What `--exact-replies` is refused with: the model's name is the caller's to say, `why` what of it the mode does not hold.
 pub(crate) fn exact_refused(why: &str) -> String {
     format!("exact replies (--exact-replies) are not held for this model: {why}. Without the flag it is served as before, a reply then able to differ in its last bits by what runs beside it (docs/serve-api.md, Exact replies)")

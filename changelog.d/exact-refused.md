@@ -1,0 +1,1 @@
+- `--exact-replies` is refused on a Mac's GPU and on the CPU, where nothing held it yet. Up to v0.43.0 a server started there with the flag, the variable or the config file's key, said `Exact replies:` and answered `"exact_replies": true` in `/v1/glyd/info`. Leave the setting out there; NVIDIA GPUs keep the mode as it was.
