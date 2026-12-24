@@ -42,8 +42,36 @@ pub(super) struct LibDecode {
     kinds: Vec<(usize, usize)>,
     lens: Vec<crate::dev::Buf>,
     first: Vec<crate::dev::Buf>,
-    /// The widest call's kv heads, query heads a call's sequence and head width (the workspace's shape).
-    shape: (usize, usize, usize),
+    /// The shapes its calls have (the workspace's: `calls_room`).
+    calls: Vec<Call>,
+}
+
+/// The shape of a kind of layer's calls of the library's decode: the calls a row's query heads take (`AttnOp::dparts`), its kv heads, the query heads each has in a call, and the head's width.
+pub(crate) type Call = (usize, usize, usize, usize);
+
+/// The shapes of the library's decode calls among `ops`, each once.
+pub(crate) fn calls_of<'a>(ops: impl Iterator<Item = &'a AttnOp>) -> Vec<Call> {
+    let mut out = Vec::new();
+    for c in ops.filter(|a| a.lib_decode()).filter_map(|a| decode_call(a.nq, a.nk, a.kv_heads(), a.d)) {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The shape of the library's decode calls for `nq` query heads and `nk` key-value heads of width `d` (`all`: the layer's key-value heads on every GPU): heads of 128, 256 or 512, up to 8 query heads
+/// a key-value head, or one key-value head whose query heads go in calls of 8. None where it takes no such layer.
+pub(crate) fn decode_call(nq: usize, nk: usize, all: usize, d: usize) -> Option<Call> {
+    let g = nq / nk;
+    let takes = d % 128 == 0 && d <= 512 && d != 384 && (g <= MAX_DG || (all == 1 && g % MAX_DG == 0));
+    takes.then(|| (g.div_ceil(MAX_DG), nk, g / g.div_ceil(MAX_DG), d))
+}
+
+/// The bytes of a workspace that holds a call of any of the shapes `calls` for `rows` rows, a head's keys cut into at most `splits` parts: the largest call's. (A layer of many kv heads has few query
+/// heads to each, and one of wide heads has few heads: the most of each, multiplied, was eight times what any call of Gemma 4's takes.) `bytes` is `GpuOps::kv_decode_workspace`.
+pub(crate) fn calls_room(calls: &[Call], rows: usize, splits: i64, bytes: impl Fn(i64, i64, i64, i64, i64) -> Result<usize>) -> Result<usize> {
+    calls.iter().try_fold(0, |most, &(p, h, g, d)| Ok(most.max(bytes((rows * p) as i64, h as i64, g as i64, d as i64, splits)?)))
 }
 
 impl LibDecode {
@@ -59,12 +87,13 @@ impl LibDecode {
         drows: usize,
         ctx: usize,
     ) -> Result<Option<LibDecode>> {
-        let (mut heads, mut g, mut d, mut parts, mut kinds) = (0, 0, 0, 0, Vec::new());
-        for a in ops.filter(|a| a.lib_decode()) {
-            let p = a.dparts();
-            (heads, g, d, parts) = (heads.max(a.nk), g.max(a.nq / a.nk / p), d.max(a.d), parts.max(p));
-            if !kinds.contains(&(a.window, p)) {
-                kinds.push((a.window, p));
+        let ops: Vec<&AttnOp> = ops.filter(|a| a.lib_decode()).collect();
+        let calls = calls_of(ops.iter().copied());
+        let mut kinds = Vec::new();
+        for a in &ops {
+            let k = (a.window, a.dparts());
+            if !kinds.contains(&k) {
+                kinds.push(k);
             }
         }
         if kinds.is_empty() {
@@ -73,20 +102,23 @@ impl LibDecode {
         if std::env::var_os("GLYD_KV_FLOOR").is_none() {
             lib.kv_floor_set(super::kvpages::DECODE_FLOOR)?;
         }
-        let of_all = all.filter(|a| a.lib_decode()).map(AttnOp::kv_heads).fold(heads, usize::max);
+        let of_all = all.filter(|a| a.lib_decode()).map(AttnOp::kv_heads).chain(calls.iter().map(|c| c.1)).max().unwrap_or(1);
         let splits = lib.kv_decode_splits(1, of_all as i64, ctx.div_ceil(16) as i64)?;
-        let ws = crate::dev::Buf::zeroed(lib.kv_decode_workspace((drows * parts) as i64, heads as i64, g as i64, d as i64, splits)?)?;
+        let ws = crate::dev::Buf::zeroed(calls_room(&calls, drows, splits, |b, h, g, d, s| lib.kv_decode_workspace(b, h, g, d, s))?)?;
         let lens = kinds.iter().map(|k| crate::dev::Buf::new(4 * rows * k.1)).collect::<Result<_>>()?;
         let first = kinds.iter().map(|k| crate::dev::Buf::new(4 * rows * k.1)).collect::<Result<_>>()?;
-        Ok(Some(LibDecode { splits, ws, kinds, lens, first, shape: (heads, g, d) }))
+        Ok(Some(LibDecode { splits, ws, kinds, lens, first, calls }))
     }
 
-    /// The workspace made for a call of `drows` rows at least (a step's rows that decode, all in one call: `Dyn::attn_lead`), each row's query heads in the most calls' sequences
-    /// a kind has. The splits stay: a sequence's bits do not depend on the batch.
+    /// The bytes of its workspace.
+    #[cfg(feature = "dev")]
+    pub fn bytes(&self) -> usize {
+        self.ws.bytes
+    }
+
+    /// The workspace made for a call of `drows` rows at least (a step's rows that decode, all in one call: `Dyn::attn_lead`). The splits stay: a sequence's bits do not depend on the batch.
     pub fn grow(&mut self, lib: &crate::ffi::Lib, drows: usize) -> Result<()> {
-        let parts = self.kinds.iter().map(|k| k.1).max().unwrap_or(1);
-        let (h, g, d) = self.shape;
-        let need = lib.kv_decode_workspace((drows * parts) as i64, h as i64, g as i64, d as i64, self.splits)?;
+        let need = calls_room(&self.calls, drows, self.splits, |b, h, g, d, s| lib.kv_decode_workspace(b, h, g, d, s))?;
         if need > self.ws.bytes {
             self.ws = crate::dev::Buf::zeroed(need)?;
         }
@@ -775,13 +807,7 @@ impl AttnOp {
     /// Whether a decode row of this attention takes the GPU library's decode (`LibDecode`): heads of 128, 256 or 512, up to 8 query heads a kv head or one kv head
     /// (its query heads in calls of 8), no soft-cap; the shapes the 12-bit pages take.
     pub(crate) fn lib_decode(&self) -> bool {
-        let g = self.nq / self.nk;
-        self.d % 128 == 0
-            && self.d <= 512
-            && self.d != 384
-            && (g <= MAX_DG || (self.kv_heads() == 1 && g % MAX_DG == 0))
-            && self.softcap == 0.0
-            && !self.warp_only()
+        decode_call(self.nq, self.nk, self.kv_heads(), self.d).is_some() && self.softcap == 0.0 && !self.warp_only()
     }
 
     /// Whether this attention runs on the kind's warp kernel (a prompt chunk) and its parts kernel with their merge (a decode row) alone: one with sinks, which

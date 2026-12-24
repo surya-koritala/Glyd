@@ -656,6 +656,12 @@ impl ProcGpu {
         Ok(())
     }
 
+    /// The bytes of W.
+    #[cfg(feature = "dev")]
+    pub fn bytes(&self) -> usize {
+        self.w.bytes
+    }
+
     /// Whether the kernels take the vocabulary (a multiple of 8, at least TOPK).
     pub fn can(&self) -> bool {
         self.vocab.is_multiple_of(8) && self.vocab >= TOPK

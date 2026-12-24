@@ -1,0 +1,5 @@
+- On Ada GPUs of 58 processors and more, a reply no longer depends on how many run beside it in a step of up to 48 rows that all decode (before: up to 16), on models with no experts whose matrices suit the engine's own few-row
+  products there. So replies that repeat their prompt are guessed ahead at 16 users too, with up to 48 rows a step. A step that also reads a prompt computes as before, and so do other GPUs and models.
+- The memory of a server's steps is sized by what one kind of layer needs, where it was sized by the most of every kind at once: Gemma 4 12B with 4 users of 131,072 tokens holds 420 MiB for its steps, where it held 733. It
+  grows with the users, the tokens guessed for them and the context, and the plan now counts it so. The recorded plans that change are those that held too little: a model of 2.4 trillion parameters with four users (its
+  smallest need rises by 0.6 GiB; over eight GPUs, two fewer experts a layer stay in GPU memory), and a dense model of 130 GB in bf16 on a card of 16 or 24 GB, which leaves one more layer in the computer's memory.

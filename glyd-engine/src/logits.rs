@@ -11423,7 +11423,9 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
         // (a pass that holds every prompt whole)
         let words = words(by);
         drop(e);
-        e = load((words + users).next_power_of_two().max(o.chunk))?;
+        let chunk = (words + users).next_power_of_two().max(o.chunk);
+        e = load(chunk)?;
+        e.ask_prompts_together(chunk);
     }
     if let Some(why) = e.lookup_refusal() {
         println!("NOT DRAFTED {case} at {level}: {why}");
@@ -11653,6 +11655,18 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
     let flag = if model { "--draft-model" } else { "--lookup" };
     if fails > 0 {
         return err(format!("usercheck {case} {flag}: {fails} replies not the model's own"));
+    }
+    // (the engine's work beside its weights and its sequences: what the plan counts it at. A draft model's is planned apart)
+    if !model {
+        let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+        // (a model with recurrent states: its copies of them are among all its buffers, and are of the sequences' bytes)
+        let kinds: &[&str] = if e.desc().states.is_empty() { &["a step's rows'", "all its"] } else { &["a step's rows'"] };
+        for (what, (made, planned)) in kinds.iter().zip(e.step_room(users)) {
+            println!("{} {case}: {what} buffers, {:.1} MiB, of {:.1} the plan counts", if made <= planned { "PASS" } else { "FAIL" }, mib(made), mib(planned));
+            if made > planned {
+                return err(format!("usercheck {case} {flag}: {what} buffers take more than a plan counts for them"));
+            }
+        }
     }
     if rounds == 0 {
         return err(format!("usercheck {case} {flag}: no round was drafted"));
@@ -12505,7 +12519,7 @@ fn fill_last(s: &mut dyn crate::sched::ModelStep, slot: i32, start: usize, t: &[
 ///   - prompts of different lengths in one pass (`prefill_many`, prompts that come in together): each prompt's logits after its last token and after the step that follows it, against
 ///     the prompt alone (every bit where the pass is 16 rows or fewer); and the first prompt beside other prompts of the same lengths: with no mixture of experts not a bit may differ.
 ///
-/// Required: in a step of 16 rows or fewer every logit is the reference's, bit for bit (what the kernels give at those sizes on every family); the other sequence's content changes nothing
+/// Required: in a step of 16 rows or fewer, or of as many rows that decode as the engine says (`Dyn::exact_rows_most`: 48 where its few-row products are measured), every logit is the reference's, bit for bit; the other sequence's content changes nothing
 /// on a model with no mixture of experts; and every KL within --kl where one is given (a real model: a random model's logits are near ties that last bits move far). With
 /// GLYD_ENGINE_BATCH_PREFILL=0 (every reply to be the reply alone) only the decode steps are run, and not a bit may differ at any size. Where the engine computes experts on the
 /// host (`host_experts`: which pairs the host takes turns on the call and the places' state, and the host sums a pair in another order than the GPU), what is required bit for
@@ -12530,7 +12544,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         }
         None => random_dyn_routed(case, level, level_layout(level)?, "roundcheck", None)?,
     };
-    let (vocab, exact, host) = (e.desc().vocab as u32, e.rows_exact(), host_experts(&e));
+    let (vocab, exact, host, most) = (e.desc().vocab as u32, e.rows_exact(), host_experts(&e), e.exact_rows_most());
     // (a real model's sequence is a text's tokens, the tokens given after the prompt the text's own next ones: what a reply looks like; the bench's passage, begun again where it ends)
     let text: Option<Vec<u32>> = match a.flag("dir").filter(|_| !a.has("random-tokens")) {
         Some(dir) => {
@@ -12580,7 +12594,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         })
         .fold(f32::INFINITY, f32::min);
     println!(
-        "{case} at {level}: {steps} steps of a sequence after {} prompt tokens ({}); no mixture of experts: {exact}; experts computed on the host: {host}; a chunk {chunk}, a sequence {window}",
+        "{case} at {level}: {steps} steps of a sequence after {} prompt tokens ({}); no mixture of experts: {exact}; experts computed on the host: {host}; steps held to the bit up to {most} rows; a chunk {chunk}, a sequence {window}",
         pa.len(),
         if text.is_some() { "a text's tokens, the bench's passage" } else { "tokens by a rule, not a text's" }
     );
@@ -12619,8 +12633,8 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
     };
     // (each pair's choices: the reference's and another run's, row for row)
     let paired = |a: &[Ch], b: &[Ch]| -> Vec<(Ch, Ch)> { a.iter().cloned().zip(b.iter().cloned()).collect() };
-    // with other sequences' rows: decode steps of 2, 8, 16, 32 and 64 rows
-    for n in [2usize, 8, 16, 32, 48, 63, 64].into_iter().filter(|&n| n <= k) {
+    // with other sequences' rows: decode steps of 2 to 64 rows (24, 32 and 48: the few-row products' tiles; 17, 20, 25 and 40 a graph's padded rows)
+    for n in [2usize, 8, 16, 17, 20, 24, 25, 32, 40, 48, 63, 64].into_iter().filter(|&n| n <= k) {
         fill(s, 0, &pa, chunk, false)?;
         let others: Vec<(Vec<u32>, Vec<u32>)> = (1..n).map(|j| (toks(9 + j % 5, 50 + j as u32), toks(steps, 100 + j as u32))).collect();
         for (j, (p, _)) in others.iter().enumerate() {
@@ -12641,7 +12655,12 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         let got_ch = chosen(s, 0, pa.len(), steps);
         s.release(&slots.concat())?;
         let pairs: Vec<(&[f32], &[f32])> = reference.iter().zip(&got).map(|(w, g)| (&w[..], &g[..])).collect();
-        report(&format!("{n} rows a step, the row with {} other sequences' rows, against alone", n - 1), n <= 16 || strict, &pairs, &paired(&ref_ch, &got_ch))?;
+        report(
+            &format!("{n} rows a step, the row with {} other sequences' rows, against alone", n - 1),
+            n <= most || strict,
+            &pairs,
+            &paired(&ref_ch, &got_ch),
+        )?;
     }
     if strict {
         s.trace_choices(false);

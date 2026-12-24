@@ -1790,6 +1790,13 @@ pub fn dynamic_work_for(users: usize, ctx: usize) -> u64 {
 /// the pools it made of the rest before the planner drove it and counted its keys and values apart.
 pub const DYNAMIC_WORK: u64 = 3 << 29;
 
+/// An engine's work on a GPU for `users` sequences of `ctx` tokens: `floor`, the figure its path was measured at, or, where that is more, what the buffers of its steps come to by the model's
+/// description (`StepRoom`, by which the engine makes them): they grow with the users, with the tokens guessed for their replies (`lookup`) and with the context, which a fixed figure does not.
+/// `pages`: its keys and values are in 12-bit pages.
+pub(crate) fn work_with(floor: u64, steps: &crate::dynamic::StepRoom, users: usize, lookup: bool, ctx: usize, pages: bool) -> u64 {
+    floor.max(steps.bytes(users, lookup, ctx, pages))
+}
+
 /// A user's share of the executor's work, and a token of its context's (`dynamic_work_for`): MiniCPM-V-4.7-1B at penguin on an L4 (prompts in chunks of
 /// 256) held 451,931,420 bytes for 4 users of 32,768 tokens, 496,246,044 for 4 of 262,144 and 774,772,204 for 16 of 262,144, the same after its users'
 /// prompts at once: about 10.5 MB a user and 48 bytes a user's token beside 403 MB. Rounded up, to 16 MiB and 64 bytes. Measured on that model alone: a
@@ -6095,9 +6102,23 @@ pub mod sizing {
 
     /// A dense model's needs on the executor at `layout` for `users` sequences (the dense kind's: one attention and one gated MLP a layer; `family`: its row's name):
     /// its packed weights, its keys and values (bf16, or 12 bits a value in its 12-bit pages: `twelve`) in pages the sequences share (a sequence takes the blocks its
-    /// tokens fill, so the context is sized for one), its chunks' work with cuBLAS (`cublas`) or without.
-    pub(crate) fn dense_needs(cfg: &Config, family: &'static str, layout: Layout, users: usize, cublas: bool, twelve: bool, served: bool) -> Needs {
+    /// tokens fill, so the context is sized for one), its chunks' work with cuBLAS (`cublas`) or without. `steps`: the context its steps' buffers are counted at, and whether prompt lookup guesses its replies' tokens (`work_with`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dense_needs(
+        cfg: &Config,
+        family: &'static str,
+        layout: Layout,
+        users: usize,
+        cublas: bool,
+        twelve: bool,
+        served: bool,
+        steps: (usize, bool),
+    ) -> Needs {
         let first = if cublas { 4096 } else { 2048 };
+        let of = |c: usize| {
+            let floor = work(cfg, c, cublas);
+            super::work_with(floor, &crate::dynamic::StepRoom::dense(cfg, floor - QWEN3_WORK), users, steps.1, steps.0.min(cfg.max_pos), twelve)
+        };
         Needs {
             kind: Kind::Qwen3,
             family,
@@ -6111,7 +6132,7 @@ pub mod sizing {
             users: users.max(1),
             fewer: true,
             draft: 0,
-            chunks: [first, 2048, 1024, 512].into_iter().filter(|&c| c <= first).map(|c| (c, work(cfg, c, cublas))).collect(),
+            chunks: [first, 2048, 1024, 512].into_iter().filter(|&c| c <= first).map(|c| (c, of(c))).collect(),
             want: CTX_WANT.min(cfg.max_pos),
             least: CTX_MIN,
             cap: cfg.max_pos,
@@ -6136,9 +6157,11 @@ pub mod sizing {
         cublas: bool,
         twelve: bool,
         served: bool,
+        lookup: bool,
     ) -> Result<LoadPlan, Refusal> {
-        let n = dense_needs(cfg, row.name, layout, users, cublas, false, served);
-        let pages = twelve.then(|| dense_needs(cfg, row.name, layout, users, cublas, true, served));
+        let steps = (asked.unwrap_or(CTX_WANT), served && lookup);
+        let n = dense_needs(cfg, row.name, layout, users, cublas, false, served, steps);
+        let pages = twelve.then(|| dense_needs(cfg, row.name, layout, users, cublas, true, served, steps));
         one_gpu_pages(&n, pages.as_ref(), free, asked, gpu).map_err(|s| too_big(name, level_name(layout), gpu, free, n.users, &s, asked, false, None))
     }
 
@@ -6160,7 +6183,7 @@ pub mod sizing {
         users: usize,
         cublas: bool,
     ) -> Result<LoadPlan, Refusal> {
-        dense_fit(cfg, dense_row(), name, gpu, free, layout, asked, users, cublas, false, false)
+        dense_fit(cfg, dense_row(), name, gpu, free, layout, asked, users, cublas, false, false, false)
     }
 
     /// Whether the plan of `a` may put its keys and values in the executor's 12-bit lossless pages (src/dynamic/kvpages.rs): GLYD_KV=lossless asks for them, and the
@@ -6271,11 +6294,12 @@ pub mod sizing {
         // (what the last load of this model here took beyond its plan is planned as already taken: `calibrated`)
         let extra = calibration(name, levels::name_of(layout), &t.name);
         let (free, cublas, twelve, served) = (t.free.saturating_sub(extra), dense_product(t.cc, t.cublas), twelve_pages(a), served(a));
-        let mut fit = match dense_fit(cfg, row, name, &t.name, free, layout, asked, users, cublas, twelve, served) {
+        let mut fit = match dense_fit(cfg, row, name, &t.name, free, layout, asked, users, cublas, twelve, served, !a.has("no-draft")) {
             Ok(p) => p,
             Err(r) if row.route.dense_in_ram => {
-                let n = dense_needs(cfg, row.name, layout, users, cublas, false, served);
-                let pages = twelve.then(|| dense_needs(cfg, row.name, layout, users, cublas, true, served));
+                let steps = (asked.unwrap_or(CTX_WANT), served && !a.has("no-draft"));
+                let n = dense_needs(cfg, row.name, layout, users, cublas, false, served, steps);
+                let pages = twelve.then(|| dense_needs(cfg, row.name, layout, users, cublas, true, served, steps));
                 dense_in_ram(&n, pages.as_ref(), &dense_layer_ram(cfg, layout), free, asked, &t.name, t.ordinal, t.host, served)
                     .map_err(|why| dense_refused(r, &why, true))?
             }
@@ -6576,6 +6600,9 @@ pub mod sizing {
         pub experts: Option<Result<CacheOf, String>>,
         /// Its layers' bytes, where a stage of the layers loads at this level (`lossy_stages`; None where its loader loads it whole alone).
         pub layers: Option<LayerBytes>,
+        /// What its engine's steps take by its description, at the context `needs` counts them for (the one asked, else the longest a plan takes unasked), and whether a server
+        /// of it guesses tokens by prompt lookup (`work_with`).
+        pub steps: (crate::dynamic::StepRoom, usize, bool),
         /// The tables its description reads by rows on the host, at the bytes they are stored in (`host_tables`; none of `weights`, which are the GPU's
         /// rule's), and the GPU memory its vision tower takes for an image of the most pixels (`tower_room`), which the executor keeps free beside its pools.
         pub tables: u64,
@@ -6606,6 +6633,16 @@ pub mod sizing {
          in the computer's memory)";
 
     impl LevelOf {
+        /// Its engine's work on a GPU for `users` sequences of `ctx` tokens (`work_with`): `drafts`, one whose replies' tokens prompt lookup may guess, unless the server says not.
+        pub(crate) fn work(&self, users: usize, drafts: bool, ctx: usize, twelve: bool) -> u64 {
+            super::work_with(LOSSY_WORK, &self.steps.0, users, drafts && self.steps.2, ctx, twelve)
+        }
+
+        /// `work` of each GPU's stage of the layers, for `seqs` sequences in bf16.
+        fn staged_work(&self, seqs: usize) -> u64 {
+            self.work(seqs, seqs > 1, self.steps.1, false)
+        }
+
         /// The one-GPU rule's needs (`one_gpu`) of this level for `users` sequences, served (`served`: the scheduler's pools) or not, its keys and values in 12-bit
         /// pages (`twelve`) or bf16, with a draft model of `draft` bytes (0: none).
         pub(crate) fn needs(&self, layout: Layout, users: usize, twelve: bool, served: bool, draft: u64) -> Needs {
@@ -6625,7 +6662,7 @@ pub mod sizing {
                 fewer: true,
                 draft,
                 // (the engine's work, and its vision tower's room where it reads images)
-                chunks: vec![(self.chunk, LOSSY_WORK + self.tower)],
+                chunks: vec![(self.chunk, self.work(users, served && draft == 0, self.steps.1, twelve) + self.tower)],
                 want: LOSSY_CTX,
                 least: LOSSY_MIN_CTX,
                 cap: self.max_pos.max(LOSSY_MIN_CTX),
@@ -6915,6 +6952,7 @@ pub mod sizing {
             draft_model: 0,
             smaller,
             experts,
+            steps: (crate::dynamic::StepRoom::of(&low, lossy.chunk), asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX), !a.has("no-draft")),
             layers: Some(LayerBytes { whole, dense, ram, ram_refused, low }),
             tables,
             tower: tower_gpu,
@@ -7336,7 +7374,8 @@ pub mod sizing {
     ) -> Result<LoadPlan, String> {
         let nl = cut.whole.len();
         // (each GPU's room less its engine's work; and less the vision tower's room, which the GPU of the first stage keeps: any of them may be that one)
-        let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, t.free.saturating_sub(LOSSY_WORK + lv.tower + reserve_of(t.free)))).collect();
+        let work = lv.staged_work(seqs);
+        let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, t.free.saturating_sub(work + lv.tower + reserve_of(t.free)))).collect();
         let rates: Vec<f64> = devs.iter().map(|t| t.rate).collect();
         let (starts, rest) = (stage_starts(c, nl), lv.weights.saturating_sub(cut.whole.iter().sum()));
         let top = LOSSY_CTX.min(lv.max_pos.max(LOSSY_MIN_CTX));
@@ -7344,7 +7383,7 @@ pub mod sizing {
             Some(x) => vec![x],
             None => std::iter::successors(Some(top), |&x| (x / 2 >= LOSSY_MIN_CTX).then_some(x / 2)).collect(),
         };
-        let (free, fixed) = (devs.iter().map(|t| t.free).sum::<u64>(), lv.tower + devs.iter().map(|t| LOSSY_WORK + reserve_of(t.free)).sum::<u64>());
+        let (free, fixed) = (devs.iter().map(|t| t.free).sum::<u64>(), lv.tower + devs.iter().map(|t| work + reserve_of(t.free)).sum::<u64>());
         let mut why = String::new();
         // (a server's users each a sequence of its own in every stage, each user's keys, values and states of its layers at the context (`Dyn::add_seqs`, #614), as
         // the dynamic route's stages hold them: at the longest context where they fit so, every expert on the GPUs; else one sequence, as before)
@@ -7459,7 +7498,7 @@ pub mod sizing {
                     .sum();
                 // (each stage its own engine's work: a GPU named twice holds two; the first stage's GPU the vision tower's room too)
                 let tower = if devices.first() == Some(&t.ordinal) { lv.tower } else { 0 };
-                let room = t.free.saturating_sub(on * LOSSY_WORK + tower + reserve_of(t.free));
+                let room = t.free.saturating_sub(on * lv.staged_work(seqs) + tower + reserve_of(t.free));
                 (held > room).then_some((t.ordinal, held, room))
             })
         };
@@ -7538,7 +7577,7 @@ pub mod sizing {
             kv: seq,
             kv12: false,
             // (each stage its engine's work: a GPU named twice works for two; the first stage's the vision tower's room too, `LevelOf::tower`)
-            work: devices.len() as u64 * LOSSY_WORK + lv.tower,
+            work: devices.len() as u64 * lv.staged_work(seqs) + lv.tower,
             draft: 0,
             reserve: used.iter().map(|t| reserve_of(t.free)).sum(),
             free: used.iter().map(|t| t.free).sum(),
@@ -9203,7 +9242,11 @@ pub mod sizing {
         let nl = c.layers().unwrap_or(0);
         // (the executor's work on each GPU for the sequences a server holds, each its share at the context; a run's one: `dynamic_work_for`)
         let work_users = if served(a) && seq.is_some() { users } else { 1 };
-        let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, crate::plan::dynamic_room_for(t.free, work_users, ctx))).collect();
+        let steps = crate::dynamic::StepRoom::of(low, DYN_CHUNK);
+        let lookup = served(a) && !a.has("no-draft");
+        let work_for = |k: usize| crate::plan::work_with(crate::plan::dynamic_work_for(k, ctx), &steps, k, lookup, ctx, pages);
+        let room_on = |free: u64| crate::plan::room_of(free).saturating_sub(work_for(work_users));
+        let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, room_on(t.free))).collect();
         let hbm = hbm_of(devs);
         // (a hummingbird directory, src/hb_pack.rs: its routed experts are files of their own, which no table of tensors lists)
         let (hb_dir, level) = dynamic_level(dir);
@@ -9378,9 +9421,9 @@ pub mod sizing {
                 Err(_) if room.len() == 1 => {
                     // (one sequence's refusal first, where even one does not fit: the computer's memory, or the GPU's room beside the weights)
                     expert_cache(src, &room, name, &kv_layers, host, hb)?;
-                    // (each fewer count of users with the executor's work of its own: `dynamic_work_for`)
+                    // (each fewer count of users with the executor's work of its own: `work_for`)
                     let room_for = |k: usize| -> Vec<(i32, u64)> {
-                        let more = crate::plan::dynamic_work_for(work_users, ctx).saturating_sub(crate::plan::dynamic_work_for(k, ctx));
+                        let more = work_for(work_users).saturating_sub(work_for(k));
                         room.iter().map(|&(o, r)| (o, r + more)).collect()
                     };
                     let most = (1..users).rev().find(|&k| expert_cache(src, &room_for(k), name, &users_kv(k), host, hb).is_ok());
@@ -9547,7 +9590,7 @@ pub mod sizing {
             (across_users, tp_seq * across_users as u64 * devices.len() as u64)
         } else if let Some(seq) = seq.as_ref().filter(|_| whole && served) {
             let gpu = devs.iter().find(|t| t.ordinal == devices[0]);
-            let left = gpu.map_or(0, |t| crate::plan::dynamic_room_for(t.free, work_users, ctx)).saturating_sub(total + tower);
+            let left = gpu.map_or(0, |t| room_on(t.free)).saturating_sub(total + tower);
             seq.plan(users, left).ok_or_else(|| {
                 Refusal::unsupported(
                     format!(
@@ -9564,7 +9607,7 @@ pub mod sizing {
             (1, if across { tp_seq * devices.len() as u64 } else { one_seq })
         };
         let used: Vec<&Target> = devs.iter().filter(|t| devices.contains(&t.ordinal)).collect();
-        let (free, work) = (used.iter().map(|t| t.free).sum::<u64>(), tower + used.len() as u64 * crate::plan::dynamic_work_for(work_users, ctx));
+        let (free, work) = (used.iter().map(|t| t.free).sum::<u64>(), tower + used.len() as u64 * work_for(work_users));
         let host_bytes = cache.as_ref().map_or(0, |k| k.all);
         // (the expert cache: its places, the experts' bytes at their mean, the memory and the disk they take)
         let experts = cache.as_ref().map(|k| {

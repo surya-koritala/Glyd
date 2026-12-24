@@ -103,15 +103,16 @@ __device__ __forceinline__ uint32_t sk_pair(const SkStep& s, uint32_t sc2) {
     return sk_fma2(sk_fma2(code, 0x3F803F80u, NEG_BIAS), sc2, 0x80008000u);
 }
 
-template <int BITS, int Q, bool X = false, bool WIDE = false>
-__device__ __forceinline__ void sk_tile(const SkStep& st, uint32_t s0, uint32_t s1, float (&c)[4], uint32_t b0, uint32_t b1, float (&c2)[4], uint32_t e0, uint32_t e1) {
+// tile q of 16 rows of W by T tiles of 8 rows of x: the weights of the lane made once, multiplied by each tile's columns (b's words j and j + 1)
+template <int BITS, int Q, bool X, int T>
+__device__ __forceinline__ void sk_tile(const SkStep& st, uint32_t s0, uint32_t s1, float (&c)[T][4][4], const uint32_t (&b)[T][4], int j) {
     uint32_t a[4];
     a[0] = sk_pair<BITS, 2 * Q, 0, X>(st, s0);
     a[1] = sk_pair<BITS, 2 * Q + 1, 0, X>(st, s1);
     a[2] = sk_pair<BITS, 2 * Q, 1, X>(st, s0);
     a[3] = sk_pair<BITS, 2 * Q + 1, 1, X>(st, s1);
-    mma16816(c, a, b0, b1);
-    if (WIDE) mma16816(c2, a, e0, e1);  // (rows 8 to 15 of x: the same weights, a second tile of columns)
+#pragma unroll
+    for (int i = 0; i < T; i++) mma16816(c[i][Q], a, b[i][j], b[i][j + 1]);
 }
 
 // an Int4H scale (bit 15 the sign, bits 11-14 the exponent over the pack's base, bits 0-10 the top of a 12-bit significand) as an fp32's bits
@@ -119,11 +120,11 @@ __device__ __forceinline__ uint32_t sk_scale_h(uint32_t h, uint32_t base) {
     return ((h & 0x8000u) << 16) | ((((h >> 11) & 0xFu) + base) << 23) | ((h & 0x7FFu) << 12);
 }
 
-template <int BITS, int Q, bool X = false, bool WIDE = false>
-__device__ __forceinline__ void sk_tiles(const SkPair& pr, uint32_t sw, float (&c)[4], const uint32_t (&bx)[4], float (&c2)[4], const uint32_t (&ex)[4], uint32_t base) {
+template <int BITS, int Q, bool X, int T>
+__device__ __forceinline__ void sk_tiles(const SkPair& pr, uint32_t sw, float (&c)[T][4][4], const uint32_t (&b)[T][4], uint32_t base) {
     const uint32_t s0 = X ? sk_scale_h(sw & 0xFFFFu, base) : __byte_perm(sw, 0, 0x1010), s1 = X ? sk_scale_h(sw >> 16, base) : __byte_perm(sw, 0, 0x3232);
-    sk_tile<BITS, Q, X, WIDE>(pr.a, s0, s1, c, bx[0], bx[1], c2, ex[0], ex[1]);
-    sk_tile<BITS, Q, X, WIDE>(pr.b, s0, s1, c, bx[2], bx[3], c2, ex[2], ex[3]);
+    sk_tile<BITS, Q, X, T>(pr.a, s0, s1, c, b, 0);
+    sk_tile<BITS, Q, X, T>(pr.b, s0, s1, c, b, 2);
 }
 
 // A pair of steps and its scales asked into L2: a lane a line of 128 bytes.
@@ -133,10 +134,10 @@ __device__ __forceinline__ void sk_ask_pair(const unsigned char* __restrict__ d0
     if (lane <= LINES) ask_l2(lane < LINES ? d0 + (size_t)(2 * p) * SB + 128 * lane : b0 + (size_t)p * 128);
 }
 
-// WIDE: 9 to 16 rows of x (a verification of 8 drafts and more), a second tile of columns on the same decoded weights; a row's sum is the same as at 1 to 8 rows (its own column, the same order).
+// T: the tiles of 8 rows of x, up to 8 T rows in one read of the weights (17 to 48 rows: 16 users and a guessed token or two each). A row's sum is the same whatever T is: its own column of a tile, the same order.
 // ASK: the pair two turns of the warp ahead asked into L2 as a pair is computed.
 // SPLIT: blocks a row block (blockIdx.y), 8 / SPLIT warps each. Over 1, their sums meet in `parts` ([row blocks][warps][M][64]) and `done` counts a row block's blocks, 0 before and after a launch. Returns whether this block wrote y.
-template <int BITS, bool X, bool WIDE, bool ASK, int SPLIT>
+template <int BITS, bool X, int T, bool ASK, int SPLIT>
 __device__ __forceinline__ bool skinny_mma_t(const unsigned char* __restrict__ data, const unsigned char* __restrict__ blocks, const unsigned short* __restrict__ x, unsigned short* __restrict__ y, int N, int K, int M, uint32_t base, float (*red)[64][16], float* __restrict__ parts, int* __restrict__ done) {
     constexpr int WARPS = SK_WARPS / SPLIT;
     constexpr int SB = BITS == 4 ? 512 : BITS == 5 ? 640 : 768;
@@ -145,9 +146,11 @@ __device__ __forceinline__ bool skinny_mma_t(const unsigned char* __restrict__ d
     const int chain = SPLIT == 1 ? warp : blockIdx.y * WARPS + warp;
     const unsigned char* d0 = data + (size_t)blockIdx.x * ks * SB;
     const unsigned char* b0 = blocks + (size_t)blockIdx.x * pairs * 128;
-    float acc[4][4], acc2[4][4];
+    float acc[T][4][4];
 #pragma unroll
-    for (int q = 0; q < 4; q++) acc[q][0] = acc[q][1] = acc[q][2] = acc[q][3] = acc2[q][0] = acc2[q][1] = acc2[q][2] = acc2[q][3] = 0.f;
+    for (int q = 0; q < 4; q++)
+#pragma unroll
+        for (int i = 0; i < T; i++) acc[i][q][0] = acc[i][q][1] = acc[i][q][2] = acc[i][q][3] = 0.f;
     if (chain < pairs) {
         SkPair cur = sk_load_pair<BITS>(d0, b0, chain, lane);
         for (int p = chain; p < pairs; p += SK_WARPS) {
@@ -156,40 +159,50 @@ __device__ __forceinline__ bool skinny_mma_t(const unsigned char* __restrict__ d
             SkPair nxt;
             const bool more = p + SK_WARPS < pairs;
             if (more) nxt = sk_load_pair<BITS>(d0, b0, p + SK_WARPS, lane);
-            // x as B's columns: column g of the tile is row g of x (zero past the M rows); the lane's two pairs of columns of each step
-            uint32_t bx[4] = {0, 0, 0, 0}, ex[4] = {0, 0, 0, 0};
-            if (g < M) {
-                const unsigned short* xr = x + (size_t)g * K + 32 * p + 2 * t;
+            // x as B's columns: column g of tile i is row 8 i + g of x (zero past the M rows); the lane's two pairs of columns of each step
+            uint32_t bx[T][4];
 #pragma unroll
-                for (int i = 0; i < 4; i++) bx[i] = __ldg(reinterpret_cast<const unsigned*>(xr + 8 * i));
-            }
-            if (WIDE && g + 8 < M) {
-                const unsigned short* xr = x + (size_t)(g + 8) * K + 32 * p + 2 * t;
+            for (int i = 0; i < T; i++) {
+                bx[i][0] = bx[i][1] = bx[i][2] = bx[i][3] = 0;
+                if (8 * i + g < M) {
+                    const unsigned short* xr = x + (size_t)(8 * i + g) * K + 32 * p + 2 * t;
 #pragma unroll
-                for (int i = 0; i < 4; i++) ex[i] = __ldg(reinterpret_cast<const unsigned*>(xr + 8 * i));
+                    for (int j = 0; j < 4; j++) bx[i][j] = __ldg(reinterpret_cast<const unsigned*>(xr + 8 * j));
+                }
             }
-            sk_tiles<BITS, 0, X, WIDE>(cur, cur.sc.x, acc[0], bx, acc2[0], ex, base);
-            sk_tiles<BITS, 1, X, WIDE>(cur, cur.sc.y, acc[1], bx, acc2[1], ex, base);
-            sk_tiles<BITS, 2, X, WIDE>(cur, cur.sc.z, acc[2], bx, acc2[2], ex, base);
-            sk_tiles<BITS, 3, X, WIDE>(cur, cur.sc.w, acc[3], bx, acc2[3], ex, base);
+            sk_tiles<BITS, 0, X, T>(cur, cur.sc.x, acc, bx, base);
+            sk_tiles<BITS, 1, X, T>(cur, cur.sc.y, acc, bx, base);
+            sk_tiles<BITS, 2, X, T>(cur, cur.sc.z, acc, bx, base);
+            sk_tiles<BITS, 3, X, T>(cur, cur.sc.w, acc, bx, base);
             if (more) cur = nxt;
         }
     }
-    // C: tile q, rows 16 q + g and 16 q + 8 + g, columns 2 t and 2 t + 1 (the rows of x): the warps' partial sums in shared memory, added in a fixed order
+    // C: tile q, rows 16 q + g and 16 q + 8 + g, columns 2 t and 2 t + 1 (the rows of x): the warps' partial sums in shared memory, 16 rows of x at a time, added in a fixed order
+    static_assert(T <= 2 || SPLIT == 1, "the sums two blocks meet in are of 16 rows of x");
 #pragma unroll
-    for (int q = 0; q < 4; q++) {
-        red[warp][16 * q + g][2 * t] = acc[q][0];
-        red[warp][16 * q + g][2 * t + 1] = acc[q][1];
-        red[warp][16 * q + 8 + g][2 * t] = acc[q][2];
-        red[warp][16 * q + 8 + g][2 * t + 1] = acc[q][3];
-        if (WIDE) {
-            red[warp][16 * q + g][8 + 2 * t] = acc2[q][0];
-            red[warp][16 * q + g][8 + 2 * t + 1] = acc2[q][1];
-            red[warp][16 * q + 8 + g][8 + 2 * t] = acc2[q][2];
-            red[warp][16 * q + 8 + g][8 + 2 * t + 1] = acc2[q][3];
+    for (int h = 0; 2 * h < T; h++) {
+#pragma unroll
+        for (int q = 0; q < 4; q++)
+#pragma unroll
+            for (int i = 0; i < 2 && 2 * h + i < T; i++) {
+                const float(&c)[4] = acc[2 * h + i][q];
+                red[warp][16 * q + g][8 * i + 2 * t] = c[0];
+                red[warp][16 * q + g][8 * i + 2 * t + 1] = c[1];
+                red[warp][16 * q + 8 + g][8 * i + 2 * t] = c[2];
+                red[warp][16 * q + 8 + g][8 * i + 2 * t + 1] = c[3];
+            }
+        __syncthreads();
+        if (SPLIT == 1 && threadIdx.x < 64) {
+            const int rows = T <= 2 ? M : min(M - 16 * h, 16);
+            for (int m = 0; m < rows; m++) {
+                float v = 0.f;
+#pragma unroll
+                for (int w = 0; w < SK_WARPS; w++) v += red[w][threadIdx.x][m];
+                y[(size_t)(16 * h + m) * N + (size_t)blockIdx.x * 64 + threadIdx.x] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+            }
         }
+        if (2 * h + 2 < T) __syncthreads();
     }
-    __syncthreads();
     if constexpr (SPLIT > 1) {
         // the block's sums out, then counted in; the last block of the row block adds all 8 warps' in the order of the one block below
         __shared__ int left;
@@ -214,24 +227,15 @@ __device__ __forceinline__ bool skinny_mma_t(const unsigned char* __restrict__ d
             for (int w = 0; w < SK_WARPS; w++) v += __ldcg(mine + (w * M + m) * 64 + o);
             y[(size_t)m * N + (size_t)blockIdx.x * 64 + o] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
         }
-        return true;
-    }
-    if (threadIdx.x < 64) {
-        for (int m = 0; m < M; m++) {
-            float v = 0.f;
-#pragma unroll
-            for (int w = 0; w < SK_WARPS; w++) v += red[w][threadIdx.x][m];
-            y[(size_t)m * N + (size_t)blockIdx.x * 64 + threadIdx.x] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
-        }
     }
     return true;
 }
 
-// the entry points: the shared partial sums [warps][64 rows of W][16 rows of x], and the wide form where M is over 8
+// the entry points: the shared partial sums [warps][64 rows of W][16 rows of x], and a second tile of rows of x where M is over 8
 template <int BITS, bool X, bool ASK, int SPLIT = 1>
 __device__ __forceinline__ void skinny_entry(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, uint32_t base, float* parts = nullptr, int* done = nullptr) {
     __shared__ float red[SK_WARPS / SPLIT][64][16];
-    const bool wrote = M > 8 ? skinny_mma_t<BITS, X, true, ASK, SPLIT>(data, blocks, x, y, N, K, M, base, red, parts, done) : skinny_mma_t<BITS, X, false, ASK, SPLIT>(data, blocks, x, y, N, K, M, base, red, parts, done);
+    const bool wrote = M > 8 ? skinny_mma_t<BITS, X, 2, ASK, SPLIT>(data, blocks, x, y, N, K, M, base, red, parts, done) : skinny_mma_t<BITS, X, 1, ASK, SPLIT>(data, blocks, x, y, N, K, M, base, red, parts, done);
     (void)wrote;  // (in every form the one block of a row block that wrote its 64 rows of y goes on here: the place for work that follows them)
 }
 // (each form is a kernel of its own: with the asking behind a test in it, the plain one lost 12 to 18% on Gemma 4 12B's 3,840-row matrices at 1 row, RTX 4080 SUPER)
@@ -254,3 +258,31 @@ SKINNY_H(a4h, true)
 SKINNY_SPLIT(s4, 4, false)
 SKINNY_SPLIT(s5, 5, false)
 SKINNY_SPLIT(s4h, 4, true)
+// 17 to 48 rows of x, T tiles of 8 on one read of the weights: up to 24 rows, 32 and 48, by their own loads (l), asking L2 ahead (a), or asking with one block a processor and so twice the registers (o). `base` as above.
+template <int BITS, bool X, int T, bool ASK>
+__device__ __forceinline__ void skinny_tiles(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, uint32_t base) {
+    __shared__ float red[SK_WARPS][64][16];
+    skinny_mma_t<BITS, X, T, ASK, 1>(data, blocks, x, y, N, K, M, base, red, nullptr, nullptr);
+}
+#define SKINNY_T(NAME, BITS, X, T, ASK, PER) \
+    extern "C" __global__ void __launch_bounds__(256, PER) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base) { skinny_tiles<BITS, X, T, ASK>(data, blocks, x, y, N, K, M, base); }
+SKINNY_T(t3l4, 4, false, 3, false, 2)
+SKINNY_T(t3a4, 4, false, 3, true, 2)
+SKINNY_T(t4l4, 4, false, 4, false, 2)
+SKINNY_T(t4o4, 4, false, 4, true, 1)
+SKINNY_T(t6o4, 4, false, 6, true, 1)
+SKINNY_T(t3l5, 5, false, 3, false, 2)
+SKINNY_T(t3a5, 5, false, 3, true, 2)
+SKINNY_T(t4l5, 5, false, 4, false, 2)
+SKINNY_T(t4o5, 5, false, 4, true, 1)
+SKINNY_T(t6o5, 5, false, 6, true, 1)
+SKINNY_T(t3l6, 6, false, 3, false, 2)
+SKINNY_T(t3a6, 6, false, 3, true, 2)
+SKINNY_T(t4l6, 6, false, 4, false, 2)
+SKINNY_T(t4o6, 6, false, 4, true, 1)
+SKINNY_T(t6o6, 6, false, 6, true, 1)
+SKINNY_T(t3l4h, 4, true, 3, false, 2)
+SKINNY_T(t3a4h, 4, true, 3, true, 2)
+SKINNY_T(t4l4h, 4, true, 4, false, 2)
+SKINNY_T(t4o4h, 4, true, 4, true, 1)
+SKINNY_T(t6o4h, 4, true, 6, true, 1)
