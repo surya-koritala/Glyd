@@ -64,6 +64,7 @@ pub(crate) use rows::BATCH_PREFILL_ASKED;
 pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{free_sized, layer_rooms, marks_kept, one_sequence_op, stage_holds, twelve_bit_rings, unplanned, HeadRoom, SeqRoom, StepRoom};
 mod held_rows;
+pub(crate) use held_rows::planned as notes_planned;
 #[cfg(feature = "dev")]
 pub(crate) use held_rows::Done as HeldDone;
 pub mod lower;
@@ -2978,12 +2979,6 @@ pub(crate) fn guess_room(d: &ModelDesc) -> u64 {
         return 0;
     }
     verify_sizes(d, 0..d.layers.len()).bytes(d) as u64
-}
-
-/// The bytes of the rows a sequence of the model `d` holds beside its recurrent states where guessed tokens ride in its steps, its own among them (src/dynamic/held_rows.rs), as a plan with a draft
-/// head counts them; 0 where its states are written after every row.
-pub(crate) fn held_bytes(d: &ModelDesc) -> u64 {
-    held_rows::notes(d).map_or(0, |n| held_rows::Held::bytes(&n, held_rows::Held::ring(VERIFY_ROWS)) as u64)
 }
 
 /// The slots `Dyn::trace_ops` records after each operation: the blocks' input and output, the residual's streams and the mixers' and gated residuals' own.

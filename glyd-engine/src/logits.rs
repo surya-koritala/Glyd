@@ -14713,6 +14713,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     // (GLYD_ENGINE_PLACES: the expert cache's places the scheduler makes another number, where the engine has such places: held below)
     let places_made = e.expert_cache_bytes();
     e.time_steps()?;
+    let noted = guess_room::notes_as_planned(&mut e, plan.as_ref().filter(|_| own_plan), users)?;
     let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let chunk = crate::sched::ModelStep::chunk(step);
     // (whether a sequence sent back and run again from its tokens reads what it wrote a step each, as it was first made: with prompts one a pass, #1075)
@@ -14739,7 +14740,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         );
         Ok(ok)
     };
-    let mut plan_fails = !held_to_plan("after the load and the step's sequences")? as usize;
+    let mut plan_fails = !held_to_plan("after the load and the step's sequences")? as usize + !noted as usize;
     if let Some(lp) = plan.as_ref().filter(|lp| k < lp.users.min(users)) {
         println!("FAIL the step holds {k} sequences, where the plan gives {} of the {users} asked", lp.users);
         plan_fails += 1;
