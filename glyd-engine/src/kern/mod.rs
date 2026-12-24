@@ -6,6 +6,8 @@ pub mod lora;
 pub mod mamba2;
 pub mod qwen35;
 pub mod qwen4x;
+#[cfg(test)]
+mod shared;
 pub mod short_conv;
 pub mod steps;
 
