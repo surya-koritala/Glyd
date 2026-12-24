@@ -282,6 +282,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "headcost" => glyd_engine::dynamic::head::cost(&a),
         "servecheck" => glyd_engine::dynamic::qwen4x::serve_check(&a),
         "servescore" => glyd_engine::dynamic::qwen4x::serve_score(&a),
+        "swapcheck" => glyd_engine::swapcheck::run(a),
         "roundcheck" => glyd_engine::logits::round_check(a),
         "keepcheck" => glyd_engine::logits::keep_check(a),
         "kv12cal" => glyd_engine::dynamic::kv12::cmd(a),
