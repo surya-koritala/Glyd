@@ -2947,7 +2947,7 @@ impl LoadPlan {
             Head::Held(h) => {
                 s += &format!("; its draft head ({})", gb(h.bytes));
                 if h.place > 0 {
-                    s += &format!(", with room for {} guesses a step ({} of the cache)", h.places, gb(h.places as u64 * h.place));
+                    s += &format!(", with places for up to {} guesses a step ({} of the cache)", h.places, gb(h.places as u64 * h.place));
                 }
                 if let Some(ctx) = h.instead_of {
                     s += &format!(

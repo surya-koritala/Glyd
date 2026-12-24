@@ -692,7 +692,12 @@ impl Dyn {
         let head = self.follows.as_ref().and(self.draft.as_ref()).map(|dr| {
             let (users, k) = (self.seqs.len(), self.head_guesses_most());
             let whom = if self.follows_one() { "the sequence that runs alone".to_string() } else { format!("{users} sequences") };
-            format!("the model's draft head follows {whom}, at most {k} guesses each, {:.2} GiB of weights", gib(dr.p.bytes()))
+            // (what a step has, not what it was planned to: past the rows that keep their own bits a model without experts guesses nothing)
+            let rows = (users > 1 && !self.follows_one()).then(|| match ModelStep::draft_rows(self, users, false).saturating_sub(users) {
+                0 => format!(", none in a step of all {users}"),
+                n => format!(", {n} in all in a step of all {users}"),
+            });
+            format!("the model's draft head follows {whom}, at most {k} guesses each{}, {:.2} GiB of weights", rows.unwrap_or_default(), gib(dr.p.bytes()))
         });
         match (head, places) {
             (Some(h), Some(p)) => Some(format!("{h}; {p}")),

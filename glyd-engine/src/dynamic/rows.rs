@@ -3399,7 +3399,7 @@ fn drafted_rows(most: usize) -> usize {
 
 /// The most rows of a step in which guesses ride, by who guesses (`followed`: the model's own draft head) and whether the description has experts: `exact`, those that keep their bits
 /// (`Dyn::exact_rows_most`); all there is room for with a head beside experts, whether such a model's steps of `exact` rows keep their bits or not. The rows a server makes room for and those a step
-/// takes go by this both.
+/// takes go by this both. (Where every reply is held to the bits of the reply alone no head follows the steps: `Dyn::head_follows`.)
 fn guessed_rows(followed: bool, experts: bool, exact: usize) -> usize {
     if followed && experts {
         usize::MAX
