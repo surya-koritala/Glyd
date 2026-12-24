@@ -346,7 +346,8 @@ struct Got {
 ///   - at once with the KV cache made a quarter of its size and whole again, as another program's memory makes it (`Sched::resize_in`): every sequence that
 ///     runs then sent back and run again from its tokens.
 /// Held one a pass (`ExactWay::OneAPass`: a model the batched way does not hold), no step holds a prompt's chunk beside rows that decode and nothing is kept, so
-/// a reply asked again and a next turn find nothing in the cache; the replies are held to the replies alone all the same.
+/// a reply asked again and a next turn find nothing in the cache; the replies are held to the replies alone all the same. The batched way's run fails where
+/// nothing was found in the cache from its start to its end.
 /// `--refuse`: the case is one exact replies are not held for, and the check passes where the engine refuses it in words.
 pub fn users(a: &crate::args::Args) -> Result<()> {
     use crate::conv::Gen;
@@ -507,6 +508,8 @@ fn replies(
             .collect()
     };
     let mut fails = 0usize;
+    // (the prompt tokens every asking found in the cache, together)
+    let all_found = std::cell::Cell::new(0u64);
     // (each reply against its reference: the tokens, and every logit of every row; the prompt tokens found in the cache where `found` asks for some)
     let held = |what: &str, want: &[Got], got: &[Got], found: Option<bool>| -> usize {
         let same = want.iter().zip(got).filter(|(w, g)| w.tokens == g.tokens).count();
@@ -514,6 +517,7 @@ fn replies(
         let logits: usize = want.iter().zip(got).map(|(w, g)| differ(&w.rows, &g.rows).0).sum();
         let whole = got.iter().all(|g| g.rows.len() == g.tokens.len() && !g.tokens.is_empty());
         let cached: u32 = got.iter().map(|g| g.cached).sum();
+        all_found.set(all_found.get() + cached as u64);
         let cache_ok = found.is_none_or(|f| f == (cached > 0));
         let ok = same == want.len() && want.len() == got.len() && logits == 0 && whole && cache_ok;
         println!(
@@ -576,6 +580,11 @@ fn replies(
         // held one a pass nothing is kept, and nothing is found
         let keeps = prompts.iter().any(|p| p.len() > 48) && !squeezed && !one;
         let found = |keeps: bool| if one { Some(false) } else { keeps.then_some(true) };
+        // (a step with a slot a user and none to spare, a Mac's: the requests of the other scopes since have had every slot, so the first asking's prompts are gone.
+        // They are asked once more, and what is kept is theirs when they are asked the second time)
+        if k <= users {
+            ask(&mut s, &prompts, 0, base + 2, drawn)?;
+        }
         fails += held(&format!("{how}, at once a second time"), &alone, &ask(&mut s, &prompts, 0, base + 2, drawn)?, found(keeps));
         let mut again = Vec::new();
         for p in &prompts {
@@ -664,6 +673,12 @@ fn replies(
         }
     }
     drop(s);
+    // (a run that found nothing has not compared a prompt gone on from the cache with one that was read: it does not pass by that. Held one a pass nothing is
+    // kept, and with too few pages for all what is kept is given up)
+    if !one && !squeezed && all_found.get() == 0 {
+        println!("FAIL no prompt token was found in the cache in the whole run: nothing gone on from was compared (one of more than 48 tokens is kept: --prompt-tokens)");
+        fails += 1;
+    }
     if fails > 0 {
         return err(format!("usercheck {case} --exact: {fails} failed"));
     }
