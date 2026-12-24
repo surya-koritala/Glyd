@@ -266,6 +266,11 @@ pub fn note_gpus(gpus: &[Gpu]) {
     *GPUS.lock().unwrap_or_else(|e| e.into_inner()) = lines;
 }
 
+/// Whether a panic of this thread now would be one that is caught on purpose (`expected`).
+pub(crate) fn is_expected() -> bool {
+    EXPECTED.with(Cell::get)
+}
+
 /// `f`, a panic of whose own (a tokenizer file that does not parse, which the caller turns into an error in words) is no crash: it is not recorded.
 pub fn expected<T>(f: impl FnOnce() -> T) -> T {
     struct Reset(bool);
@@ -306,7 +311,7 @@ pub fn install(a: &Args) {
     }
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let saved = if EXPECTED.with(Cell::get) { None } else { on_panic(info) };
+        let saved = if is_expected() { None } else { on_panic(info) };
         before(info);
         if let Some(p) = saved {
             said(&p);

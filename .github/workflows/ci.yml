@@ -2156,6 +2156,12 @@ jobs:
           shared-key: platform-${{ matrix.os }}-release
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # (macOS wakes sleeping threads in groups to save power: on GitHub's virtual machine a sleep of 10 ms took 36 ms in the median and 60 at the most, and 10
+      # to 11 with the grouping off, 2026-12-24. The tests hold clients and steps to pauses of that size)
+      - name: Sleeps end on time (GitHub's macOS)
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
+        shell: bash
+        run: sudo sysctl kern.timer.coalescing_enabled=0
       - name: Build the program and the store
         shell: bash
         run: cargo build --profile ci -p glyd --bin glyd && cargo build --profile ci -p glyd-store
