@@ -2188,7 +2188,10 @@ fn public_host(url: &str, proxied: bool, listed: bool) -> Result<()> {
     Ok(())
 }
 
-/// A public unicast address: not loopback, private, link-local, carrier-grade NAT, multicast, broadcast, reserved, documentation or unspecified.
+/// A public unicast address: not loopback, private, link-local, carrier-grade NAT, multicast, broadcast, reserved, documentation or unspecified. Of IPv6 only what
+/// is given out as global unicast (2000::/3), without the ranges in it that stand for something else: 6to4 (2002::/16), Teredo and the other protocol
+/// assignments (2001::/23) and documentation. An address that holds an IPv4 one is judged by that: IPv4-mapped, NAT64's (64:ff9b::/96, how a network with
+/// IPv6 alone reaches every IPv4 host, so it is not refused as a whole) and ISATAP's.
 pub fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
@@ -2201,22 +2204,23 @@ pub fn public_ip(ip: IpAddr) -> bool {
                 || v.is_multicast()
                 || v.is_documentation()
                 || (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || o[0] == 0
                 || o[0] >= 240
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
                 || (o[0] == 198 && (o[1] & 0xFE) == 18))
         }
         IpAddr::V6(v) => {
-            if let Some(m) = v.to_ipv4_mapped() {
-                return public_ip(IpAddr::V4(m));
-            }
             let s = v.segments();
-            !(v.is_unspecified()
-                || v.is_loopback()
-                || v.is_multicast()
-                || (s[0] & 0xFE00) == 0xFC00
-                || (s[0] & 0xFFC0) == 0xFE80
-                || (s[0] == 0x2001 && s[1] == 0x0DB8)
-                || v.to_ipv4().is_some())
+            let inside = std::net::Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]));
+            if v.to_ipv4_mapped().is_some() || s[..6] == [0x64, 0xFF9B, 0, 0, 0, 0] {
+                return public_ip(IpAddr::V4(inside));
+            }
+            (s[0] & 0xE000) == 0x2000
+                && s[0] != 0x2002
+                && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0DB8))
+                && !(s[0] == 0x3FFF && s[1] < 0x1000)
+                && !((s[4] & 0xFDFF) == 0 && s[5] == 0x5EFE && !public_ip(IpAddr::V4(inside)))
         }
     }
 }
@@ -3659,15 +3663,37 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
             "2001:db8::1",
+            "0.1.2.3",
+            "192.88.99.1",
+            // (an IPv4 address of this computer or its network inside an IPv6 one: NAT64, NAT64's local range, 6to4, Teredo, SIIT, ISATAP)
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:5",
+            "64:ff9b:1:a9fe:0:a9fe::",
+            "2002:a9fe:a9fe::1",
+            "2002:7f00:1::1",
+            "2001:0:4136:e378:8000:63bf:5601:5601",
+            "::ffff:0:a9fe:a9fe",
+            "2606:4700::5efe:a00:5",
+            // (not global unicast)
+            "fec0::1",
+            "100::1",
+            "2001:2::1",
+            "3fff::1",
+            "5f00::1",
+            "4000::1",
         ] {
             assert!(!public_ip(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["8.8.8.8", "93.184.216.34", "2606:4700::1111", "2a00:1450:4001::1"] {
+        for ip in
+            ["8.8.8.8", "93.184.216.34", "2606:4700::1111", "2a00:1450:4001::1", "2001:4860:4860::8888", "2001:200::1", "::ffff:8.8.8.8", "64:ff9b::808:808"]
+        {
             assert!(public_ip(ip.parse().unwrap()), "{ip}");
         }
         assert!(public_host("http://localhost/a.png", false, false).is_err());
         assert!(public_host("http://127.0.0.1:8080/a.png", false, false).is_err());
         assert!(public_host("http://[::1]/a.png", false, false).is_err());
+        assert!(public_host("http://[64:ff9b::a9fe:a9fe]/latest/meta-data", false, false).is_err());
         assert!(public_host("http://user@169.254.169.254/latest/meta-data", false, false).is_err());
         assert!(public_host("http://10.0.0.1:99999/x", false, false).is_err());
         assert!(public_host("http:///x", false, false).is_err());
