@@ -131,13 +131,15 @@ jobs:
           rm -rf "$RUNNER_TEMP/win-dots3"
           "$E" usercheck dots3 --ctx plan --users 4
           # (the draft heads releases ship, the Qwen3.5 layout's and Nemotron's, on random models with one: each head's passes against its CPU reference, and a run that drafts token for token the run that
-          # does not; then the head following eight sequences in the scheduler's steps: the replies beside those without it, held where rows do not share a product and counted where they do, the head's keys
-          # and values with rows that end early byte for byte those with every row whole, and its buffers against the plan's count)
+          # does not; then the head following eight sequences in the scheduler's steps: the replies beside those without it, held where a step has no more rows than keep the bits of their own passes and
+          # counted where it has more (Nemotron's 24), the head's keys and values with rows that end early byte for byte those with every row whole, and its buffers against the plan's count; and Nemotron's
+          # for four sequences, whose steps of 16 rows at most hold every reply beside experts too)
           for c in qwen35 nemotron-h; do
             "$E" draftcheck "$c" --level penguin
             "$E" draftcheck "$c" --level wren
             "$E" usercheck "$c" --draft 2 --level wren --users 8
           done
+          "$E" usercheck nemotron-h --draft 3 --level wren --users 4
           # (a random Gemma 4 in 12-bit KV pages: the prompt's tokens read back the plain bf16 cache's values bit for bit, the same first token)
           "$E" kv12check --case gemma4
           # (the scheduler on 12-bit pages, then with pools made too small for four at once: void pages taken back and run again, every reply the one alone)
@@ -451,6 +453,12 @@ jobs:
             # (a finished sequence kept in its slot and gone on with, as a conversation's next turn does: against a sequence that ran the same tokens and never ended, bit for bit;
             # through the scheduler, the prompt tokens found and the reply. logits.rs keepcheck)
             "$E" keepcheck "$c"
+          done
+          # (relu squared experts at the levels whose second product adds only the neurons that are not zero: a row's sums are the same whatever the rows beside it, so steps of up to 16 rows give
+          # each row the bits it has alone, and whole replies several to a step are the replies alone)
+          for l in wren kestrel; do
+            GLYD_ENGINE_BATCH_PREFILL=0 "$E" roundcheck nemotron --level "$l"
+            GLYD_ENGINE_BATCH_PREFILL=0 "$E" usercheck nemotron --users 8 --level "$l"
           done
           # (more users than the dense engine's 8 rows: 16 at once, prompts one a pass)
           GLYD_ENGINE_BATCH_PREFILL=0 "$E" usercheck gemma4 --users 16 --level penguin

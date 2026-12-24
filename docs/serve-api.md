@@ -1406,8 +1406,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
   (`limits.concurrency`), a model over several GPUs to as many as every GPU holds; a model with a draft model, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets,
-  bit for bit, whatever else runs, on one GPU or several, for every model it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
-  experts' products differ in the last bits at several rows), and a request sent back to wait (for room, or for the KV cache made smaller while another
+  bit for bit, whatever else runs, on one GPU or several, for every model it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts in the expert cache, across GPUs or at the hummingbird level, and Kimi-K3 and ERNIE 5.5 (their experts work in a latent space), decode one sequence a step (their
+  replies are not held to the bit at several rows there), and a request sent back to wait (for room, or for the KV cache made smaller while another
   program wants the GPU's memory) runs again as it first ran, its prompt as a prompt and each token it wrote a step. There is one exception: a model whose expert cache has the host compute
   some misses in its own order (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's release-format experts beside a GPU whose tensor
   cores do not add as an A10's, an L4's or a Blackwell's do, compute capability 8.6, 8.9 and 12.0, which a probe at load finds and the server says in
@@ -1468,9 +1468,10 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
 - `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. A draft is
   kept only where it is the model's own token at that place, or the request's own draw there, so a reply is the same tokens drafted or not, a sampled one for
-  the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. On a model with no experts a step
-  of up to 16 rows, drafts among them, gives each the bits of its own (of up to 48 where the engine's own few-row products suit the model's matrices: Ada GPUs
-  of 58 processors and more); a step of more rows, one that reads a prompt beside them, and on a model with experts any step of several rows may part a reply
+  the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. On a model with no experts, or with
+  all of them in one GPU's memory, a step of up to 16 rows, drafts among them, gives each the bits of its own (with no experts, of up to 48 where the engine's own
+  few-row products suit the model's matrices: Ada GPUs of 58 processors and more); a step of more rows, one that reads a prompt beside them, and on a model with
+  experts in the expert cache, across GPUs or at the hummingbird level any step of several rows may part a reply
   where two tokens are nearly as likely, or a draw falls next to the edge between two. `--exact-replies` holds every reply to the reply alone and drafts
   nothing: prompt lookup is off, the model's own draft head is left out, and a model that has a draft model needs `--no-draft` beside it. A server whose model
   it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
@@ -1480,7 +1481,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   head loaded where there is room beside it; where it does not, the head has its room before the context grows over the GPU, down to 8,192 tokens a user, and
   the plan says what the context would be without it. The head takes memory: on a GPU the model and its conversations fill, each conversation is shorter with
   it than without, and `--no-draft` leaves it out and gives the room back. It guesses for every user at once, as many tokens as its guesses so far and the
-  times of the steps say pay. Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
+  times of the steps say pay; on a model with experts these can make a step of several users more than 16 rows (above). Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
   are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone;
   a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted.
@@ -2049,7 +2050,9 @@ prompt is still gone on from. A row is computed by what it is:
 **One a pass**, for every other model, and for every model in stages over several GPUs: experts, recurrent layers, latent and compressed attention,
 sliding windows, picked keys, matrices held as released in FP8, the hummingbird level. The server runs it as `GLYD_ENGINE_BATCH_PREFILL=0` runs any model: each prompt
 in a pass of its own, in the chunks it has alone; the rows that decode in passes of at most 16, or 48 where the engine's few-row products
-suit the model's matrices (the bits of so many rows are each row's own), a model with experts one sequence a step (a product over the experts groups a pass's rows by expert, and its sums turn on that);
+suit the model's matrices (the bits of so many rows are each row's own); a model with experts in passes of at most 16 where they are all in one
+GPU's memory (more rows of such a model are not held to the bit), and one sequence a step where they are in the expert cache, across GPUs or at
+the hummingbird level, and on Kimi-K3 and ERNIE 5.5, whose experts work in a latent space;
 nothing kept, so a reply asked again and a next turn read their whole prompt again.
 
 **On more than one GPU**, nothing is kept for a next turn. With its layers cut over the GPUs, a model runs a sequence a pass, so a reply is
@@ -2069,7 +2072,7 @@ differs, so a GPU whose kernels do not hold it is told and not served: batched, 
 token from the kept prompt, a row beside 1 and 16 others and beside a prompt's chunk); one a pass, a row beside 1 and 16 others.
 
 What it costs. One a pass: prompts go one a pass. Requests that arrive together wait for each other's prompts, a next turn reads its whole
-conversation again, and a model with experts decodes one user a step, so it serves fewer tokens a second under load than without the mode;
+conversation again, and a model that runs one sequence a step (above) decodes one user a step, so it serves fewer tokens a second under load than without the mode;
 a prompt's products run in tiles of 128 rows, as the batched way's do. Batched, measured on one release (Granite 4.2 3B at the lossless level, an RTX 4080 SUPER, 16 users;
 medians of five):
 

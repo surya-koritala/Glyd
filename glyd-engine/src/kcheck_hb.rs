@@ -151,22 +151,49 @@ struct Out {
     a: Vec<u16>,
 }
 
+/// The buffers a run of the layer's launches writes.
+struct Room {
+    zr: Buf,
+    plan: Buf,
+    a: Buf,
+    part: Buf,
+    y: Buf,
+}
+
+impl Room {
+    fn of(c: &Case) -> Result<Room> {
+        let pairs = c.tokens * c.k;
+        Ok(Room {
+            zr: Buf::zeroed(c.tokens * c.cols * 4)?,
+            plan: Buf::zeroed((2 + 2 * c.experts + pairs) * 4)?,
+            a: Buf::zeroed(pairs * c.inter * 2)?,
+            part: Buf::zeroed(pairs * c.cols * 4)?,
+            y: Buf::zeroed(c.tokens * c.cols * 2)?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn go(&self, dev: &Dev, lib: &Lib, kern: &HbKern, c: &Case, st: &HbStack, z: &Buf, signs: &Buf, ids: &Buf, via: &Buf, wts: &Buf) -> Result<()> {
+        let (s, pairs) = (dev.stream, c.tokens * c.k);
+        let Room { zr, plan, a, part, y } = self;
+        kern.rot_in(s, z.ptr, c.cols, signs.ptr, zr.ptr, c.tokens, c.cols)?;
+        lib.moe_way(via.ptr, pairs as i64, c.experts as i64, plan.ptr, s)?;
+        kern.up(s, c.bits, st, zr.ptr, plan.ptr, via.ptr, a.ptr, c.experts, c.inter, c.cols, c.k, pairs)?;
+        kern.down(s, c.bits, st, a.ptr, plan.ptr, via.ptr, part.ptr, c.experts, c.inter, c.cols, pairs)?;
+        kern.sum_rot(s, part.ptr, wts.ptr, ids.ptr, signs.ptr, y.ptr, 0, c.tokens, c.experts, c.k, c.cols)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn launches(dev: &Dev, lib: &Lib, kern: &HbKern, c: &Case, st: &HbStack, z: &Buf, signs: &Buf, ids: &Buf, via: &Buf, wts: &Buf) -> Result<Out> {
-    let (s, pairs) = (dev.stream, c.tokens * c.k);
-    let split = kern.split(pairs);
-    let (zr, plan) = (Buf::zeroed(c.tokens * c.cols * 4)?, Buf::zeroed((2 + 2 * c.experts + pairs) * 4)?);
-    let (a, part, y) = (Buf::zeroed(pairs * c.inter * 2)?, Buf::zeroed(pairs * split * c.cols * 4)?, Buf::zeroed(c.tokens * c.cols * 2)?);
-    kern.rot_in(s, z.ptr, c.cols, signs.ptr, zr.ptr, c.tokens, c.cols)?;
-    lib.moe_way(via.ptr, pairs as i64, c.experts as i64, plan.ptr, s)?;
-    kern.up(s, c.bits, st, zr.ptr, plan.ptr, via.ptr, a.ptr, c.experts, c.inter, c.cols, c.k, pairs)?;
-    kern.down(s, c.bits, st, a.ptr, plan.ptr, via.ptr, part.ptr, c.experts, c.inter, c.cols, split, pairs)?;
-    kern.sum_rot(s, part.ptr, wts.ptr, ids.ptr, signs.ptr, y.ptr, 0, c.tokens, c.experts, c.k, c.cols, split)?;
+    let room = Room::of(c)?;
+    room.go(dev, lib, kern, c, st, z, signs, ids, via, wts)?;
     dev.sync()?;
+    let pairs = c.tokens * c.k;
     let (mut yh, mut ph, mut ah) = (vec![0u16; c.tokens * c.cols], vec![0i32; 2 + 2 * c.experts + pairs], vec![0u16; pairs * c.inter]);
-    y.read(0, &mut yh)?;
-    plan.read(0, &mut ph)?;
-    a.read(0, &mut ah)?;
+    room.y.read(0, &mut yh)?;
+    room.plan.read(0, &mut ph)?;
+    room.a.read(0, &mut ah)?;
     Ok(Out { y: yh, plan: ph, a: ah })
 }
 
@@ -176,7 +203,7 @@ fn upload<T: crate::dev::Plain>(v: &[T]) -> Result<Buf> {
     Ok(b)
 }
 
-/// One case: the stack of its experts against the reference, twice, and with the experts in other places.
+/// One case: the stack of its experts against the reference, twice, with the experts in other places, and each token in a call of its own: the bits it has beside the others.
 fn run_case(dev: &Dev, lib: &Lib, kern: &HbKern, c: &Case, failed: &mut Vec<String>) -> Result<()> {
     let mut r = Rng(0x5EED_0000 ^ (c.experts * 131 + c.inter * 7 + c.bits as usize) as u64);
     let pairs: Vec<(CbRows, CbRows)> = (0..c.experts).map(|_| expert(&mut r, c.bits, c.inter, c.cols)).collect::<Result<_>>()?;
@@ -233,10 +260,22 @@ fn run_case(dev: &Dev, lib: &Lib, kern: &HbKern, c: &Case, failed: &mut Vec<Stri
     let vb = upload(&via)?;
     // SAFETY: as above.
     let other = unsafe { launches(dev, lib, kern, c, &st2, &zb, &sb, &ib, &vb, &wb)? };
+    // (each token's own call: few pairs, where the case's call has many, and the token's output is to be the same to the last bit)
+    let one = Case { tokens: 1, ..*c };
+    let mut parted = 0;
+    if c.tokens > 1 {
+        for t in 0..c.tokens {
+            let (row, own) = (t * c.cols..(t + 1) * c.cols, t * c.k..(t + 1) * c.k);
+            let (zt, it, wt) = (upload(&z[row.clone()])?, upload(&ids[own.clone()])?, upload(&wts[own])?);
+            // SAFETY: as above.
+            let alone = unsafe { launches(dev, lib, kern, &one, &st, &zt, &sb, &it, &it, &wt)? };
+            parted += (alone.y[..] != got.y[row]) as usize;
+        }
+    }
     let (same, place_free) = (again.y == got.y && again.a == got.a, other.y == got.y);
-    let ok = worst < 6e-3 && off * 100 <= count && zeros * 1000 <= count && same && place_free;
+    let ok = worst < 6e-3 && off * 100 <= count && zeros * 1000 <= count && same && place_free && parted == 0;
     println!(
-        "{} {:8} {} bits, {} experts of {} x {}, {} tokens of {}: output {worst:.2e} of the reference's norm (bound 6e-3), activations {:.3}% more than a place off and {:.3}% on/off differing of {count} ({active} on), again {}, other places {}",
+        "{} {:8} {} bits, {} experts of {} x {}, {} tokens of {}: output {worst:.2e} of the reference's norm (bound 6e-3), activations {:.3}% more than a place off and {:.3}% on/off differing of {count} ({active} on), again {}, other places {}, {}",
         if ok { "ok  " } else { "FAIL" },
         c.name,
         c.bits,
@@ -248,7 +287,12 @@ fn run_case(dev: &Dev, lib: &Lib, kern: &HbKern, c: &Case, failed: &mut Vec<Stri
         100.0 * off as f64 / count.max(1) as f64,
         100.0 * zeros as f64 / count.max(1) as f64,
         if same { "the same bits" } else { "DIFFERENT" },
-        if place_free { "the same bits" } else { "DIFFERENT" }
+        if place_free { "the same bits" } else { "DIFFERENT" },
+        match (c.tokens, parted) {
+            (1, _) => "one token alone".to_string(),
+            (n, 0) => format!("each of its {n} tokens alone the same bits"),
+            (n, d) => format!("{d} of its {n} tokens alone DIFFERENT"),
+        }
     );
     if !ok {
         failed.push(c.name.to_string());
@@ -312,9 +356,14 @@ fn speed(dev: &Dev, lib: &Lib, kern: &HbKern, bits: u32, tokens: usize, experts:
     for e in 0..experts {
         let m = &mut meta[e * place.meta..(e + 1) * place.meta];
         for (k, w) in m.chunks_exact_mut(2).enumerate() {
-            // (the up matrix's scales are the first 64 bytes a neuron of the expert's meta: 92% of the neurons have theirs zero, so that they stay off)
-            let dead = k * 2 < place.up_book && (k * 2 / 64 * 37) % 100 < 92;
-            let v = if dead { 0 } else { bf16_bits(r.f(0.001, 0.05)) };
+            // (the up matrix's scales are the first 64 bytes a neuron of the expert's meta: 84% of the neurons have theirs zero and stay off, and of the others, whose weights are as often under zero as over it, about
+            // half: the 92% that were measured on Nemotron 3 Super)
+            let (scale, dead) = (k * 2 < place.up_book, (k * 2 / 64 * 37) % 100 < 84);
+            let v = match (scale, dead) {
+                (true, true) => 0,
+                (true, false) => bf16_bits(r.f(0.001, 0.05)),
+                _ => bf16_bits(r.f(-0.05, 0.05)),
+            };
             w.copy_from_slice(&v.to_le_bytes());
         }
     }
@@ -328,16 +377,24 @@ fn speed(dev: &Dev, lib: &Lib, kern: &HbKern, bits: u32, tokens: usize, experts:
     let t = Timer::new()?;
     let reps = if tokens > 64 { 3 } else { 20 };
     // SAFETY: live device buffers of the sizes the kernels read and write.
-    unsafe { launches(dev, lib, kern, &c, &st, &zb, &sb, &ib, &ib, &wb)? };
-    t.start(dev.stream)?;
-    for _ in 0..reps {
-        // SAFETY: as above.
-        unsafe { launches(dev, lib, kern, &c, &st, &zb, &sb, &ib, &ib, &wb)? };
+    let first = unsafe { launches(dev, lib, kern, &c, &st, &zb, &sb, &ib, &ib, &wb)? };
+    let zero = first.a.iter().filter(|&&x| x & 0x7FFF == 0).count() as f64 / first.a.len().max(1) as f64;
+    let room = Room::of(&c)?;
+    let mut ms = Vec::new();
+    for _ in 0..9 {
+        t.start(dev.stream)?;
+        for _ in 0..reps {
+            // SAFETY: as above.
+            unsafe { room.go(dev, lib, kern, &c, &st, &zb, &sb, &ib, &ib, &wb)? };
+        }
+        ms.push(t.stop(dev.stream)? as f64 / reps as f64);
     }
-    let ms = t.stop(dev.stream)? as f64 / reps as f64;
+    ms.sort_by(f64::total_cmp);
+    let ms = ms[ms.len() / 2];
     println!(
-        "speed {bits} bits, {tokens} tokens of 22 of {experts} experts: {ms:.3} ms a layer (with the buffers made and read each time), {:.1} us a pair",
-        ms * 1e3 / pairs as f64
+        "speed {bits} bits, {tokens} tokens of 22 of {experts} experts: {ms:.3} ms a layer, {:.1} us a pair; {:.1}% of the activations zero",
+        ms * 1e3 / pairs as f64,
+        zero * 100.0
     );
     Ok(())
 }

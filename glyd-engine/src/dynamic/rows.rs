@@ -724,7 +724,7 @@ thread_local! {
 ///   - the scheduler keeps, names and shares a sequence's prompt alone, never the keys and values of a token it wrote in a decode step (`Sched::exact`).
 ///
 /// One a pass (`ExactWay::OneAPass`), as GLYD_ENGINE_BATCH_PREFILL=0 runs every model (`Dyn::prompts_together`): each prompt in a pass of its own, chunked as it is
-/// alone; rows that decode in passes of at most `EXACT_ROWS`, a model with experts one sequence a step (`rows_exact`); nothing kept, so nothing is gone on from.
+/// alone; rows that decode in passes of at most `EXACT_ROWS`, a model with experts not held to the bit there one sequence a step (`rows_exact`); nothing kept, so nothing is gone on from.
 /// In both, a sequence run again from its tokens reads its prompt as a prompt and what it wrote a step each (`ModelStep::replays`).
 pub(crate) fn exact() -> bool {
     EXACT.load(std::sync::atomic::Ordering::Relaxed)
@@ -1988,16 +1988,22 @@ impl Dyn {
         (self.draft.is_none() || self.head_follows()) && self.stage.first && self.stage.last && one_sequence_op(&self.big.d).is_none()
     }
 
-    /// Whether a step of several rows gives each row the sums a one-row step does: not where the description has experts (a product over the experts' rows groups them by the step's rows; the GPU job's
-    /// usercheck found 3 of 4 Muse Spark replies the same). With GLYD_ENGINE_BATCH_PREFILL=0 such a description's decode steps run one sequence each, so every reply is the reply alone.
+    /// Whether the description has blocks of experts.
+    pub(crate) fn has_experts(&self) -> bool {
+        self.big.d.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_)))
+    }
+
+    /// Whether a step of up to `EXACT_ROWS` rows gives each row the sums a one-row step does (`glyd-engine roundcheck`). A product over the experts groups a step's rows by expert, and adds a row's sum in an
+    /// order the row's own choices give, whatever the rows beside it (`moecheck` holds that on every layout). Held so where the experts are all on this GPU as the core's layer. Not said of experts in the
+    /// expert cache, cut across GPUs, in the hummingbird level's block or in the latent block (`experts::LatentMoe`), which no check of whole replies holds to the bit: with GLYD_ENGINE_BATCH_PREFILL=0 their decode steps run one sequence each, so
+    /// every reply is the reply alone.
     pub(crate) fn rows_exact(&self) -> bool {
-        let d = &self.big.d;
-        !d.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_)))
+        !self.has_experts() || super::tp::comm().is_none() && self.big.moe.iter().all(|b| b.resident().is_some_and(|(l, _)| l.store().is_none()))
     }
 
     /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `EXACT_ROWS`; or as many as the engine's few-row products take on a GPU class they were
-    /// measured on, where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with experts keeps `EXACT_ROWS`: its rows are not held to
-    /// their own bits at two (`rows_exact`), and launches of 16 would only cost it time.
+    /// measured on, where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with experts keeps `EXACT_ROWS`
+    /// (`may_hold_more`).
     pub(crate) fn exact_rows_most(&self) -> usize {
         *self.exact_most.get_or_init(|| {
             let (mut ours, mut theirs) = (0, 0);
@@ -2020,7 +2026,7 @@ impl Dyn {
         if !self.batchable() {
             Some("it drafts with a model or a head of its own, runs in stages, or has an operation that keeps a sequence's data outside its keys, values and states")
         } else if !self.prompts_together() && !self.rows_exact() {
-            Some("every reply is to be the reply alone to the last bit, and a product over the experts groups the rows of a pass by expert, which changes a row's last bits")
+            Some("every reply is to be the reply alone to the last bit, which is not held when rows share a pass for experts in the expert cache, across GPUs, at the hummingbird level or in a latent space with a norm of its own")
         } else {
             None
         }
@@ -3170,7 +3176,8 @@ pub(super) fn prompt_budget(chunk: usize, rows: usize) -> usize {
 pub(crate) const EXACT_ROWS: usize = 16;
 
 /// Whether a step of a description's may have more than `EXACT_ROWS` rows that keep their own passes' bits (`Dyn::exact_rows_most`, and the rows a plan makes room for, `StepRoom`): the one place that
-/// says which kinds of model do. Not one with experts, whose products take a pass's rows together (`Dyn::rows_exact`).
+/// says which kinds of model do. Not one with experts: no check has held steps of 17 rows and more of such a
+/// model to each row's own bits, and one whose experts are in the cache or across GPUs is not held to them at two (`Dyn::rows_exact`).
 fn may_hold_more(d: &super::ModelDesc) -> bool {
     !d.layers.iter().flatten().any(|op| matches!(op, super::Op::Moe(_)))
 }
@@ -3187,6 +3194,19 @@ fn holds_more_rows(ours: usize, theirs: usize) -> bool {
 fn drafted_rows(most: usize) -> usize {
     static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     N.get_or_init(|| crate::tune!("GLYD_ENGINE_DRAFT_ROWS").and_then(|v| v.parse().ok())).unwrap_or(most)
+}
+
+/// The most rows a step of `rows` sequences that decode has with their guesses, where the head has room for `head`; `prompt`: it reads a prompt's chunk too. `followed`: the model's own draft head makes the
+/// guesses; `experts`, `rewinds`: the description has experts, or states that a round of `draft` goes back in; `exact`: `Dyn::exact_rows_most`.
+/// One sequence alone drafts by itself where it can (`draft`), but no head that follows the steps does: its guesses have only the step's rows to run in, one sequence's too. And beside experts such a head
+/// has all the room there is: past `exact` rows a reply may part from the one with no guesses where two tokens are nearly as likely, as it may beside as many other requests.
+fn rows_with_guesses((rows, prompt): (usize, bool), head: usize, followed: bool, experts: bool, rewinds: bool, exact: usize) -> usize {
+    match (prompt, rows) {
+        _ if followed && experts => head,
+        (false, 1) if !followed && (experts || rewinds) => 0,
+        (false, n) if n <= exact => head.min(drafted_rows(exact)),
+        _ => head,
+    }
 }
 
 /// `GLYD_ENGINE_STEP_PROF=1` (a development build's): where a step's time goes, every 256 steps on stderr. The host's time in the step's call (`decode`, `round`; a launched
@@ -4283,20 +4303,15 @@ impl ModelStep for Dyn {
     }
     /// A step of `Dyn::exact_rows_most` rows gives each the bits of its own pass and one of more does not (the module's note), so a step that would be of that many or fewer is
     /// kept to them, and its replies are those with no drafts, bit for bit. A step of more, or one with a prompt's chunk beside, has the head's rows: its rows are not
-    /// their own passes' to the last bit with drafts or without. One row alone of a description with experts carries none: its products take a pass's rows
-    /// together (`rows_exact`), and `draft` runs its drafts a row at a time; nor one of a description with states that `draft` can go back in (`rewind`), which guesses
+    /// their own passes' to the last bit with drafts or without. One row alone of a description with experts carries none: `draft` runs its drafts a row
+    /// at a time; nor one of a description with states that `draft` can go back in (`rewind`), which guesses
     /// more there than there are places. A model with states: a guessed row a place at most.
     fn draft_rows(&self, rows: usize, prompt: bool) -> usize {
         let states = !self.states.is_empty();
         let head = self.head_room().min(self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows));
         let head = if states { head.min(rows + self.places.len()) } else { head };
-        match (prompt, rows) {
-            // (a draft head's guesses ride in a step of one row too; beside experts no step's rows are their own passes' to the last bit, with drafts or without)
-            _ if self.follows.is_some() && !self.rows_exact() => head,
-            (false, 1) if self.follows.is_none() && (!self.rows_exact() || states && super::unverifiable_op(&self.big.d).is_none()) => 0,
-            (false, n) if n <= self.exact_rows_most() => head.min(drafted_rows(self.exact_rows_most())),
-            _ => head,
-        }
+        let rewinds = states && super::unverifiable_op(&self.big.d).is_none();
+        rows_with_guesses((rows, prompt), head, self.follows.is_some(), self.has_experts(), rewinds, self.exact_rows_most())
     }
     /// The rows past the first `n` tokens are written over by the sequence's next before any row reads them: every attention's keys end at its row's position. The states
     /// are those after the last row kept, in its place (`Places::keep`).
@@ -5291,6 +5306,24 @@ mod step_room_tests {
         let most = kv_decode_workspace(96, 8, 8, 512, 32).unwrap();
         assert!(calls_room(&calls, 48, 32, kv_decode_workspace).unwrap() * 7 < most);
         assert_eq!(calls_room(&[], 48, 32, kv_decode_workspace).unwrap(), 0);
+    }
+
+    /// What a step may have of guessed rows, by who guesses and what the model is: a draft head that follows the steps guesses in a step of one row too, whatever the model, for its guesses run nowhere
+    /// else, and beside experts has all the rows there is room for; prompt lookup leaves one sequence alone to the rounds of `draft` where there are such, and keeps to the rows whose bits are held.
+    #[test]
+    fn a_followed_step_has_rows_for_guesses_where_one_alone_drafts_by_itself() {
+        let most = |rows, followed, experts, rewinds| rows_with_guesses((rows, false), 40, followed, experts, rewinds, EXACT_ROWS);
+        // (one row: none for a lookup's guesses beside experts, or where states can be gone back in)
+        assert_eq!([(false, false), (true, false), (false, true), (true, true)].map(|(e, r)| most(1, false, e, r)), [16, 0, 0, 0]);
+        assert_eq!([(false, false), (true, false), (false, true), (true, true)].map(|(e, r)| most(1, true, e, r)), [16, 40, 16, 40]);
+        // (eight rows: past the rows that keep their bits only for a head beside experts)
+        assert_eq!([(false, false), (true, false), (false, true), (true, true)].map(|(e, r)| most(8, false, e, r)), [16; 4]);
+        assert_eq!([(false, false), (true, false), (false, true), (true, true)].map(|(e, r)| most(8, true, e, r)), [16, 40, 16, 40]);
+        // (a step of more rows than keep theirs, and one that reads a prompt)
+        for followed in [false, true] {
+            assert_eq!([most(17, followed, false, false), most(17, followed, true, true)], [40, 40]);
+            assert_eq!([(1, true), (8, false)].map(|(n, e)| rows_with_guesses((n, true), 40, followed, e, false, EXACT_ROWS)), [40, 40]);
+        }
     }
 
     /// A step has its sequences' rows, and rows for the tokens guessed for them: eight a sequence and sixteen at least, forty-eight at most, fewer where a model's products keep a row's bits in

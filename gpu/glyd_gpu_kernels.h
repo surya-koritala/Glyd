@@ -434,7 +434,7 @@ struct Compact {
 };
 
 // The six-bit block layout (INT6_TAG in tiers[0]'s top byte): each run of 32 values of a row of W (columns 32 kb on) as six-bit codes u,
-// 1 to 63, and one bf16 scale s for the run; the weight is round_bf16((u - 32) s) (the product of a 6-bit integer and an 8-bit significand,
+// 0 to 63, and one bf16 scale s, of either sign, for the run; the weight is round_bf16((u - 32) s) (the product of a 6-bit integer and an 8-bit significand,
 // rounded once: the packer's own reference). A warp step's 768 bytes have the compact layout's shape: 256 bytes of the codes' high two bits
 // (lane l's two words at d * 32 + l; its pair r, weights 2r and 2r + 1 of the step's 32 a lane, at bits 2(r mod 8) and 16 + 2(r mod 8) of
 // word r / 8), then 512 bytes of their low four bits (lane l's four words, two halves of 8 bytes at l and l + 32; pair r at bits 4(r mod 4)
@@ -548,7 +548,7 @@ struct Int5 {
 };
 
 // The four-bit block layout (INT4_TAG in tiers[0]'s top byte): each run of 32 values of a row of W (columns 32 kb on) as four-bit codes u,
-// 1 to 15, and one bf16 scale s for the run; the weight is round_bf16((u - 8) s) (the product of a 4-bit integer and an 8-bit significand,
+// 0 to 15, and one bf16 scale s, of either sign, for the run; the weight is round_bf16((u - 8) s) (the product of a 4-bit integer and an 8-bit significand,
 // rounded once: the packer's own reference). A warp step's 512 bytes are the five- and six-bit layouts' low four bits alone (lane l's four
 // words, two halves of 8 bytes at l and l + 32; pair r, weights 2r and 2r + 1 of the step's 32 a lane, at bits 4(r mod 4) and 16 + 4(r mod 4)
 // of word r / 4). The scales (`blocks`): 128 bytes a pair of steps, those of step >> 1 (row block rb, columns 32 kb on: a row block's steps are
@@ -738,7 +738,7 @@ struct Fp4R {
 };
 
 // The three-bit block layout (INT3_TAG in tiers[0]'s top byte): each run of 32 values of a row of W (columns 32 kb on) as three-bit codes u,
-// 1 to 7 (the packer's codes run -3 to 3, as the six- and five-bit layouts' -31 to 31 and -15 to 15: the eighth code, 0, decodes as -4 s), and
+// 1 to 7 (the packer's codes run -3 to 3, as the five-bit layout's run -15 to 15: the eighth code, 0, decodes as -4 s), and
 // one bf16 scale s for the run; the weight is round_bf16((u - 4) s) (the product of a 3-bit integer and an 8-bit significand, rounded once: the
 // packer's own reference). A warp step's 384 bytes: 128 bytes of the codes' high bit as the five-bit layout's (lane l's word at l; its pair r,
 // weights 2r and 2r + 1 of the step's 32 a lane, at bits r and 16 + r), then 256 bytes of their low two bits as the six-bit layout's high two

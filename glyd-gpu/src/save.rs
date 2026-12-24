@@ -907,8 +907,9 @@ fn shape_value(s: &[u64]) -> Value {
 
 /// A pack's glyd.json entry (format.py's entry): its layout, its matrix's shape, its words (the tiers; the 12-bit
 /// layout's base hb, an int: words[0]), its tensors (name, shape, sha256) in their order in its rows; an experts'
-/// weight's E (held as [E, out, in]).
-fn entry(layout: Layout, shape: [usize; 2], words: &[u32], tensors: Vec<(String, Vec<u64>, String)>, experts: Option<usize>) -> Value {
+/// weight's E (held as [E, out, in]); and which fit chose its codes (`pack::fit_of`) where it is not the first and this packer did (`coded`: they were given). It is the entry's and not
+/// glyd.json's own key: `verify` refuses a key there that it does not know, and no glyd looks for one here.
+fn entry(layout: Layout, shape: [usize; 2], words: &[u32], tensors: Vec<(String, Vec<u64>, String)>, experts: Option<usize>, coded: bool) -> Value {
     let words = match layout {
         Layout::Tiered
         | Layout::Compact
@@ -944,6 +945,16 @@ fn entry(layout: Layout, shape: [usize; 2], words: &[u32], tensors: Vec<(String,
     if let Some(n) = experts {
         e.push(("experts".into(), Value::from(n as u64)));
         e.push(("transposed".into(), Value::Bool(false)));
+    }
+    let fit = match layout {
+        Layout::Int6 | Layout::Int6Row => pack::fit_of(6),
+        Layout::Int5 | Layout::Int5Row => pack::fit_of(5),
+        Layout::Int4 | Layout::Int4Row => pack::fit_of(4),
+        Layout::Int3 => pack::fit_of(3),
+        _ => 1,
+    };
+    if fit > 1 && !coded {
+        e.push(("fit".into(), Value::from(fit)));
     }
     Value::Object(e)
 }
@@ -1145,7 +1156,7 @@ impl Put {
                 let shape = if rows_of { [cols, all] } else { [all, cols] };
                 Ok(Done {
                     tensors,
-                    entry: Some((members[0].clone(), entry(lay, shape, &words, hashed, None))),
+                    entry: Some((members[0].clone(), entry(lay, shape, &words, hashed, None, coded.is_some()))),
                     checked: n,
                     coded: if coded.is_some() { n } else { 0 },
                 })
@@ -1174,7 +1185,7 @@ impl Put {
                 let key = format!("{module}.glyd_");
                 let buffer =
                     |suffix: &str, bytes: Vec<u8>| Saved { name: format!("{key}{suffix}"), dtype: "U8", shape: vec![bytes.len() as u64], bytes, sha256: None };
-                let mut e = entry(lay, [p.rows, p.cols], &p.tiers(), vec![(tensor, t.shape.clone(), sha256_u16(&w))], None);
+                let mut e = entry(lay, [p.rows, p.cols], &p.tiers(), vec![(tensor, t.shape.clone(), sha256_u16(&w))], None, true);
                 if let Value::Object(o) = &mut e {
                     o.push(("transposed".into(), Value::Bool(*down)));
                 }
@@ -1205,7 +1216,7 @@ impl Put {
                 let name = format!("{module}.{weight}");
                 Ok(Done {
                     tensors,
-                    entry: Some((name.clone(), entry(lay, [e * a, b], &words, vec![(name, t.shape.clone(), sha)], Some(e)))),
+                    entry: Some((name.clone(), entry(lay, [e * a, b], &words, vec![(name, t.shape.clone(), sha)], Some(e), false))),
                     checked: 1,
                     coded: 0,
                 })
@@ -1381,7 +1392,7 @@ pub fn save_penguin(source: &Source, out: &Path, threads: usize, shard_bytes: u6
 }
 
 /// `save_planned` in a block layout (Int6, Int5) with calibrated codes: `codes` a directory of safetensors in a checkpoint's form (model.safetensors, or shards named by its index) holding, for each source matrix
-/// calibrated (research/lossy-2026/calib.py quantize), `NAME.codes` (I8, [rows, cols], -q to q) and `NAME.scales` (BF16, [rows, cols / 32]), NAME its path in the source (the plan's "from"), and calibration.json
+/// calibrated (research/lossy-2026/calib.py quantize), `NAME.codes` (I8, [rows, cols], -q to q, and -32 at six bits) and `NAME.scales` (BF16, [rows, cols / 32]), NAME its path in the source (the plan's "from"), and calibration.json
 /// (an object with a "method"), which glyd.json records as "calibration". A linear whose matrices have codes is packed from them, bit for bit; one that has none (the embedding, the output layer) is packed from its
 /// weights as `save_planned` does. Codes the plan does not use are refused.
 pub fn save_calibrated(source: &Source, out: &Path, threads: usize, shard_bytes: u64, layout: Layout, plan: &str, codes: &Path) -> io::Result<Saving> {
@@ -2426,7 +2437,7 @@ mod tests {
                 _ => pack::unpack_int3,
             };
             assert!(unpack(&p, &mut back) && back == w);
-            let e = entry(lay, [rows, cols], &words, vec![], None);
+            let e = entry(lay, [rows, cols], &words, vec![], None, false);
             assert_eq!(e.get("layout").and_then(Value::as_str), Some(name));
             assert_eq!(Layout::by_name(name), Some(layout));
             assert!(packed(layout, &mut orig[..32 * 96].to_vec(), 32, 96, "x.glyd_", "x", None).is_err());
@@ -2868,7 +2879,7 @@ mod tests {
             let (mut ts, words, lay) = packed(layout, &mut w.clone(), rows, cols, "model.embed_tokens.glyd_", "model.embed_tokens", None).unwrap();
             write_safetensors(&dir.join("model.safetensors"), &mut ts).unwrap();
             let manifest = |sha: String| {
-                let mut e = entry(lay, [rows, cols], &words, vec![("model.embed_tokens.weight".into(), vec![rows as u64, cols as u64], sha)], None);
+                let mut e = entry(lay, [rows, cols], &words, vec![("model.embed_tokens.weight".into(), vec![rows as u64, cols as u64], sha)], None, false);
                 if let Value::Object(o) = &mut e {
                     o.push(("table".into(), Value::Bool(true)));
                 }

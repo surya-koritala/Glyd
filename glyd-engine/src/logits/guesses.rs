@@ -312,9 +312,9 @@ fn replies_at_once(
 
 /// Replies that end at the last places of a context, with guesses in the steps' rows up to there (`users_guessed`): the engine `e` of a short context, one sequence and `users` at once, the replies
 /// ending where the last token fills the context and one and two before it, then the same prompts asked for more than the context holds, which the scheduler ends one token after it. Guessed from the
-/// replies themselves, so that the guesses run to the end of each. The replies are those with no guesses: held where the steps' rows are their own passes' (`exact`), else counted. One sequence alone
+/// replies themselves, so that the guesses run to the end of each. The replies are those with no guesses: held where the steps' rows are their own passes' (`exact`: of one alone, of all at once), else counted. One sequence alone
 /// whose step has no row for a guess drafts by itself, not from what it is given: its replies are held the same, and no guess has to be kept. How many failed.
-fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, exact: bool) -> Result<usize> {
+fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, [one_exact, exact]: [bool; 2]) -> Result<usize> {
     use crate::conv::Gen;
     let (ctx, tokens, vocab) = (crate::sched::ModelStep::window(e), 32, e.desc().vocab as u32);
     if k.is_some() && e.serve_rows(users)?.unwrap_or(0) < users {
@@ -355,7 +355,7 @@ fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, e
             }
             let kept = s.stats.drafts[2] - before[2];
             // (the guesses are given: none kept is no check, where the replies are held as where they are counted)
-            let word = match (same == of, exact) {
+            let word = match (same == of, if n == 1 { one_exact } else { exact }) {
                 _ if kept == 0 && (n > 1 || rides_alone) => "FAIL",
                 (true, _) if kept == 0 => "NOT GUESSED",
                 (true, _) => "PASS",
@@ -645,7 +645,6 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         e.set_lookup(Some(crate::draft::PromptLookup { min: 1, max: 32 })).map_err(Error)?;
     }
     let (own_bits, states) = (e.rows_exact(), e.can_mark());
-    let exact = own_bits && one_pass;
     if states {
         e.ask_state_every(BOUNDARY);
     }
@@ -654,8 +653,13 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
             return err(format!("{case} at {level}: not {users} sequences at once beside its draft head"));
         }
     }
+    let bits = e.exact_rows_most();
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let rides = headed || crate::sched::ModelStep::rides(&step).is_some();
+    // (the replies at once are held where every row of their steps has the bits of its own pass, those of the guesses among them: a draft head beside experts may have more rows than that,
+    // `draft_rows`. One reply alone never has: a row and its guesses are few)
+    let within = !headed || step.draft_rows(users, false) <= bits;
+    let exact = own_bits && one_pass && within;
     let mut s = Sched::new(step, slots).keeping(false).recording(headed);
     if let By::Head(k) = who {
         // (as many as asked, whatever they are worth: a random model's are worth little)
@@ -666,7 +670,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     for (i, p) in prompts.iter().enumerate() {
         let got = ask_after(std::slice::from_ref(p), &greedy, 0)?.remove(0);
         let ok = got == want[i];
-        // (a head's guesses ride beside the row they follow, whose experts' products take the rows together: counted there as the replies at once are)
+        // (a head's guesses ride beside the row they follow: counted where a step's rows are not held to their own bits)
         let counted = headed && !own_bits;
         fails += (!ok && !counted) as usize;
         println!(
@@ -690,8 +694,9 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         fails += prompts.len() - same;
     }
     if rides {
-        // (the prompts are read by one pass in both runs, and a step of 16 rows or fewer gives each row the bits of its own; experts' products take a step's rows
-        // together, so there a reply may part at a near tie, as it may beside others with no drafts, and as any may where the prompts are too many for one pass)
+        // (the prompts are read by one pass in both runs, and a step of 16 rows or fewer gives each row the bits of its own; where that is not held
+        // (`rows_exact`) a reply may part at a near tie, as it may beside others with no drafts, and as any may where the prompts are too many for one pass,
+        // or a step has more rows with a head's guesses)
         let own = together.iter().zip(&plain).filter(|(a, b)| a == b).count();
         if exact {
             fails += prompts.len() - own;
@@ -734,7 +739,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         for (g, by) in ["the step draws", "the host draws"].into_iter().enumerate() {
             let (own, n) = drawn(&mut s, g)?;
             // (the first token of a request alone is its prompt's, read by the same passes with guesses to come and without: held where the rows of the steps after it are not)
-            fails += compare(g, &format!("alone, {by}, against no guess"), &own[0], &bare[g][0], held.max(1));
+            fails += compare(g, &format!("alone, {by}, against no guess"), &own[0], &bare[g][0], if own_bits { usize::MAX } else { 1 });
             fails += compare(g, &format!("at once, {by}, against no guess"), &own[1], &bare[g][1], held);
             let before = s.stats.drafts;
             s.knowing(asks[g].iter().zip(&bare[g][1]).map(|(a, r)| a.0.iter().chain(r).copied().collect()).collect());
@@ -881,8 +886,8 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
                 (e, None)
             }
         };
-        let exact = own_bits && 64 * users <= crate::sched::PROMPTS_TOGETHER;
-        fails += guessed_to_the_end(case, &mut e, users, k, exact)?;
+        let exact = own_bits && 64 * users <= crate::sched::PROMPTS_TOGETHER && within;
+        fails += guessed_to_the_end(case, &mut e, users, k, [own_bits, exact])?;
         drop(e);
         if let (By::Head(_), Some(dir)) = (who, dir) {
             fails += head_is_counted(case, dir, &o)? + head_keys_are_whole(case, dir, &o)?;
