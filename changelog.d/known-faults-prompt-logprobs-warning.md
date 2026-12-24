@@ -1,0 +1,1 @@
+- A completions or chat request with `prompt_logprobs` no longer has the server's log say that it is a field the server does not know and that it has no effect: it was read and answered all along. A test now holds the list behind that line to the fields the server reads.
