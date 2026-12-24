@@ -1,4 +1,4 @@
-// The experts of a decode step in one launch: both products of every chosen expert, the activation between them and each token's weighted sum, for few
+// The experts in one launch, a decode step's here and a pass of many rows' further down (`many`): both products of every chosen expert, the activation between them and each token's weighted sum, for few
 // rows, whatever model the layer is of. The step products (gpu/glyd_gpu_kernels.h, mma_moe_body) give a block to an (expert, output rows) pair and take a
 // launch a product and one for the sum; at the end of each the memory runs empty and the next one fills it again, and with few rows most of the GPU
 // has no block. Here a fixed number of blocks take units of work from one counter until none is left.
@@ -221,7 +221,203 @@ __device__ __forceinline__ void core(const Fmt& up, const Fmt& down, const Args&
     }
 }
 
+// ---- A pass of many rows (a prompt's, or many users' steps at once) ----------------------------------------------------------------------------------
+//
+// The same units, board, waits and bits, for more pairs an expert:
+//   A group is up to 24 pairs of an expert, three tiles of 8: a step's 64 rows of weights are unpacked once and multiplied by every tile of the group. (Four tiles need
+//   more registers than two blocks an SM leave, and one block an SM was slower from 256 rows on: an L4, an L40S and an RTX 4080 SUPER.)
+//   A second unit is 128 rows: a warp takes a half of them and two of K's 8 ranges, one after the other, so that a block reads the group's rows once for twice the weights.
+//   The second units go row block by row block, all groups of one before the next, so that a token's weighted rows are added soon after they are written.
+//   The tables of the pairs are read from the board a unit at a time: a pass has too many for the shared memory.
+
+constexpr int TILES = 3;            // tiles of 8 pairs a group
+constexpr int MANY = GROUP * TILES; // pairs a group
+constexpr int WIDE = 2;             // 64-row blocks a second unit
+
+// `row_block` for the first NT tiles of a group, one step's loads in flight. NT is chosen outside the loop, and a column past the group's pairs reads the group's first row (its
+// sums are not kept): no step asks which rows there are.
+template <int NT, class Fmt, class Ready>
+__device__ __forceinline__ void row_tiles(const Fmt& f, int64_t base, int n, const __nv_bfloat16* const (&xr)[TILES], int lane, Ready ready, float (&acc)[TILES][4][4]) {
+    typename Fmt::St st;
+    uint32_t b[NT][2];
+    auto rows = [&](int i) {
+#pragma unroll
+        for (int j = 0; j < NT; j++) {
+            b[j][0] = *(const uint32_t*)(xr[j] + (int64_t)i * 16);
+            b[j][1] = *(const uint32_t*)(xr[j] + (int64_t)i * 16 + 8);
+        }
+    };
+    if (n > 0) f.load(st, base, lane);
+    ready();
+    if (n > 0) rows(0);
+#pragma unroll
+    for (int j = 0; j < NT; j++)
+#pragma unroll
+        for (int q = 0; q < 4; q++)
+#pragma unroll
+            for (int c = 0; c < 4; c++) acc[j][q][c] = 0.f;
+    for (int i = 0; i < n; i++) {
+        uint32_t R[16], now[NT][2];
+        f.decode(st, lane, nullptr, nullptr, R);  // (the four-bit layout's reads no table and no scratch)
+        if (i + 1 < n) f.load(st, base + i + 1, lane);
+#pragma unroll
+        for (int j = 0; j < NT; j++) now[j][0] = b[j][0], now[j][1] = b[j][1];
+        if (i + 1 < n) rows(i + 1);
+#pragma unroll
+        for (int j = 0; j < NT; j++) multiply(R, now[j][0], now[j][1], acc[j]);
+    }
+}
+
+template <class Fmt>
+__device__ __forceinline__ void many(const Fmt& up, const Fmt& down, const Args& A) {
+    __shared__ int taken, whole[MANY], order[MANY];
+    __shared__ float weight[MANY];
+    // [4 WIDE][64][MANY]: the block's sums, two of K's ranges added in each
+    extern __shared__ __align__(16) float part[][64][MANY];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int P = A.T * A.k, U1 = A.I / 64, U2 = A.H / (64 * WIDE), KS1 = A.H / 16, KS2 = A.I / 16;
+    const Board B(A.units, P, A.T);
+    const int* places = A.plan + 2 + 2 * A.E;
+    int next = 0;
+    if (tid == 0) next = atomicAdd(B.next, 1);
+    const int G = __ldg(B.count);
+    for (;;) {
+        if (tid == 0) taken = next;
+        __syncthreads();
+        const int unit = taken;
+        if (unit >= G * (U1 + U2)) return;
+        if (tid == 0) next = atomicAdd(B.next, 1);
+        const bool first = unit < G * U1;
+        const int at = first ? unit : unit - G * U1, gr = first ? at / U1 : at % G, u = first ? at % U1 : at / G;
+        const int4 grp = __ldg(B.group + gr);
+        const int e = grp.x, p0 = grp.y, n = grp.z, nt = (n + GROUP - 1) / GROUP;
+        // warps 2 c and 2 c + 1 take range c of the first product's 4 (the gate's rows and the up's), or ranges c and c + 4 of the second's 8 (the unit's two halves)
+        const int KS = first ? KS1 : KS2, per = first ? (KS1 + 3) / 4 : (KS2 + 7) / 8, half = warp & 1, cell = first ? warp & 3 : warp;
+        const int64_t rb = first ? (int64_t)e * 2 * U1 + u + half * U1 : (int64_t)(e * U2 + u) * WIDE + half;
+        Fmt f = down;
+        if (first) f = up;
+        for (int turn = 0; turn < (first ? 1 : 2); turn++) {
+            const int s0 = min(KS, ((warp >> 1) + 4 * turn) * per), steps = min(KS, s0 + per) - s0;
+            const __nv_bfloat16* xr[TILES];
+            auto wait = [&] {
+                if (turn == 0 && !first) {
+                    if (tid < n) {
+                        const int j = __ldg(places + p0 + tid);
+                        order[tid] = j;
+                        weight[tid] = __ldg(A.w + j);
+                    }
+                    wait_for(B.ready + gr, U1);
+                }
+#pragma unroll
+                for (int j = 0; j < TILES; j++) {
+                    const int pr = p0 + (GROUP * j + g < n ? GROUP * j + g : 0);
+                    xr[j] = (first ? A.x + (int64_t)(__ldg(places + pr) / A.k) * A.H : A.a + (int64_t)pr * A.I) + s0 * 16 + 2 * t;
+                }
+            };
+            float c[TILES][4][4];
+            if (nt == 1) row_tiles<1>(f, rb * KS + s0, steps, xr, lane, wait, c);
+            else if (nt == 2) row_tiles<2>(f, rb * KS + s0, steps, xr, lane, wait, c);
+            else row_tiles<3>(f, rb * KS + s0, steps, xr, lane, wait, c);
+            auto each = [&](auto keep) {
+#pragma unroll
+                for (int j = 0; j < TILES; j++) {
+                    if (j >= nt) break;
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        keep((float2*)&part[cell][16 * q + g][GROUP * j + 2 * t], c[j][q][0], c[j][q][1]);
+                        keep((float2*)&part[cell][16 * q + 8 + g][GROUP * j + 2 * t], c[j][q][2], c[j][q][3]);
+                    }
+                }
+            };
+            auto put = [](float2* p, float a, float b) { *p = make_float2(a, b); };
+            auto add = [](float2* p, float a, float b) {
+                const float2 v = *p;
+                *p = make_float2(v.x + a, v.y + b);
+            };
+            // (ranges c and c + 4 of the second product: the warp's own two turns, the same lane at the same places; ranges c and c + 2 of the first: two warps')
+            if (!first && turn == 0) each(put);
+            else if (!first) each(add);
+            else {
+                if (warp >= 4) each(put);
+                __syncthreads();
+                if (warp < 4) each(add);
+            }
+        }
+        __syncthreads();
+        if (first) {
+            for (int i = tid; i < n * 64; i += WARPS * 32) {
+                const int o = i & 63, pr = i >> 6;
+                const float gate = (part[0][o][pr] + part[2][o][pr]) + 0.f, upv = (part[1][o][pr] + part[3][o][pr]) + 0.f;
+                A.a[(int64_t)(p0 + pr) * A.I + u * 64 + o] = __float2bfloat16((A.act == 1 ? glib::silu(gate) : glib::gelu_tanh(gate)) * upv);
+            }
+            __syncthreads();
+            if (tid == 0) glib::atom_inc_acq_rel(B.ready + gr);
+            continue;
+        }
+        // (the slots' places are another order than the step products': [H / 128][P][128], a row block's together, so that what a unit adds up was written lately)
+        constexpr int R = 64 * WIDE;
+        for (int i = tid; i < n * R; i += WARPS * 32) {
+            const int o = i % R, pr = i / R, h = o >> 6, q = o & 63;
+            const float sum = ((part[h][q][pr] + part[WIDE + h][q][pr]) + part[2 * WIDE + h][q][pr]) + part[3 * WIDE + h][q][pr];
+            A.slots[((int64_t)u * P + order[pr]) * R + o] = (sum + 0.f) * weight[pr];
+        }
+        __syncthreads();
+        if (tid < n) {
+            const int tok = order[tid] / A.k;
+            whole[tid] = glib::atom_inc_acq_rel(B.seen + tok * U2 + u) + 1 == __ldg(B.need + tok) ? tok : -1;
+        }
+        __syncthreads();
+        // (warp c adds the tokens of the group's pairs c, c + 8 and c + 16, where this was their last row)
+        for (int j0 = warp; j0 < n; j0 += WARPS) {
+            const int tok = whole[j0];
+            if (tok < 0) continue;
+            for (int h = 0; h < WIDE; h++) {
+                const int o = 64 * h + 2 * lane;
+                float v0 = 0.f, v1 = 0.f;
+                for (int j = tok * A.k; j < (tok + 1) * A.k; j++) {
+                    const int64_t ej = __ldg(A.ids + j);
+                    if (ej < 0 || ej >= A.E) continue;
+                    const float2 s = __ldcg((const float2*)(A.slots + ((int64_t)u * P + j) * R + o));
+                    v0 += s.x;
+                    v1 += s.y;
+                }
+                *(__nv_bfloat162*)(A.y + (int64_t)tok * A.H + u * R + o) = __floats2bfloat162_rn(v0, v1);
+            }
+        }
+        __syncthreads();  // (whole is written again)
+    }
+}
+
 }  // namespace xc
+
+// The board of `many` from the plan fold_moe_route made: one block of 256 threads, its first warp for the groups.
+extern "C" __global__ void __launch_bounds__(256) experts_board(const int64_t* ids, int T, int k, int E, int H, const int* plan, int* units, __nv_bfloat16* y) {
+    using namespace xc;
+    const int tid = threadIdx.x, P = T * k, R = H / (64 * WIDE);
+    const Board B(units, P, T);
+    if (tid < 32) {
+        const int hits = plan[0], *hit = plan + 1, *start = plan + 1 + E;
+        int groups = 0;
+        for (int h0 = 0; h0 < hits; h0 += 32) {
+            const int h = h0 + tid, p0 = h < hits ? start[h] : 0, p1 = h < hits ? start[h + 1] : 0, e = h < hits ? hit[h] : 0;
+            const uint32_t own = (p1 - p0 + MANY - 1) / MANY;
+            uint32_t all;
+            const int from = groups + (int)glib::scan(own, tid, all);
+            for (int i = 0; i < (int)own; i++) B.group[from + i] = make_int4(e, p0 + i * MANY, min(MANY, p1 - p0 - i * MANY), 0);
+            groups += (int)all;
+        }
+        if (tid == 0) *B.next = 0, *B.count = groups;
+    }
+    for (int i = tid; i < P; i += 256) B.ready[i] = 0;
+    for (int i = tid; i < T * R; i += 256) B.seen[i] = 0;
+    for (int tok = tid; tok < T; tok += 256) {
+        int n = 0;
+        for (int j = tok * k; j < (tok + 1) * k; j++) n += ids[j] >= 0 && ids[j] < E;
+        B.need[tok] = n;
+        // (a token routed to no expert is in no unit: its sum, zero, is written here)
+        for (int o = 0; n == 0 && o < H; o += 2) *(uint32_t*)(y + (int64_t)tok * H + o) = 0u;
+    }
+}
 
 // The plan of the pairs by expert (fold_moe_route's, bit for bit) and the board of the launch after it. One warp, which reads the ids once, all of them asked for together, and
 // works in shared memory: `at` [E] int32 (moe_route_body's), the ids [T k] int64, the plan [2 + 2 E + T k] int32.
@@ -279,4 +475,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) experts_core_int4(const uin
                                                                       int act, const int64_t* ids, const int* plan, int* units, const __nv_bfloat16* x, const float* w, __nv_bfloat16* a,
                                                                       float* slots, __nv_bfloat16* y) {
     xc::core<glib::Int4, 2>(glib::Int4{up, up_scales}, glib::Int4{down, down_scales}, xc::Args{E, H, I, T, k, act, ids, plan, units, x, w, a, slots, y});
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) experts_many_int4(const uint8_t* up, const uint8_t* up_scales, const uint8_t* down, const uint8_t* down_scales, int E, int H, int I, int T, int k,
+                                                                      int act, const int64_t* ids, const int* plan, int* units, const __nv_bfloat16* x, const float* w, __nv_bfloat16* a,
+                                                                      float* slots, __nv_bfloat16* y) {
+    xc::many<glib::Int4>(glib::Int4{up, up_scales}, glib::Int4{down, down_scales}, xc::Args{E, H, I, T, k, act, ids, plan, units, x, w, a, slots, y});
 }

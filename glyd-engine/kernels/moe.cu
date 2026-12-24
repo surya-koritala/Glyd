@@ -74,6 +74,51 @@ extern "C" __global__ void __launch_bounds__(256) moe_logits(const bf16* x, int 
     }
 }
 
+// moe_logits for many tokens, bit for bit: the same quarters of a row, the same chain a lane, the same order of the sums. Block (4 experts, 8 tokens), 128 threads, a warp a quarter for all 4 experts: the tokens'
+// rows are read once for 4 experts where moe_logits reads them for each. An expert or a token past the last reads the last one's row, and its sum is not kept.
+extern "C" __global__ void __launch_bounds__(128) moe_logits_many(const bf16* x, int xs, const bf16* W, float* logits, int T, int E, int H) {
+    const int q = threadIdx.x >> 5, lane = threadIdx.x & 31, e0 = blockIdx.x * 4, t0 = blockIdx.y * 8;
+    __shared__ float red[4][8][4];
+    const int H8 = H >> 3, c0 = q * H8 / 4, c1 = (q + 1) * H8 / 4;
+    const uint4 *wv[4], *xv[8];
+    float acc[4][8];
+#pragma unroll
+    for (int e = 0; e < 4; e++) {
+        wv[e] = reinterpret_cast<const uint4*>(W + (size_t)min(e0 + e, E - 1) * H);
+#pragma unroll
+        for (int j = 0; j < 8; j++) acc[e][j] = 0.f;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; j++) xv[j] = reinterpret_cast<const uint4*>(x + (size_t)min(t0 + j, T - 1) * xs);
+#pragma unroll 1
+    for (int c = c0 + lane; c < c1; c += 32) {
+        float wf[4][8];
+#pragma unroll
+        for (int e = 0; e < 4; e++) moe_bf8(wv[e][c], wf[e]);
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            float v[8];
+            moe_bf8(xv[j][c], v);
+#pragma unroll
+            for (int e = 0; e < 4; e++)
+#pragma unroll
+                for (int i = 0; i < 8; i++) acc[e][j] = fmaf(v[i], wf[e][i], acc[e][j]);
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < 4; e++)
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const float sj = warp_sum(acc[e][j]);
+            if (lane == 0) red[e][j][q] = sj;
+        }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const int e = lane >> 3, j = lane & 7;
+        if (e0 + e < E && t0 + j < T) logits[(size_t)(t0 + j) * E + e0 + e] = ((red[e][j][0] + red[e][j][1]) + red[e][j][2]) + red[e][j][3];
+    }
+}
+
 // A token's experts and their weights from its logits [E]: a warp a token, a lane's experts lane + 32 i in registers (N * 32 >= E). The scores: softmax over the experts (with MOE_CHOSEN
 // exp(l - max) undivided, the softmax over the chosen ones once RENORM divides them), or sigmoid; the k largest of the
 // scores (+ bias [E] where there is one: the bias picks, the score weighs; with softmax scores it is the expert cache's -1e30 for an expert a pack left out), largest first, equal ones by the smaller expert; their scores divided by their sum + 1e-20 (RENORM),
