@@ -1,5 +1,6 @@
 //! The engine's own kernels (kernels/engine.cu) with typed launches. Device addresses are `u64`.
 
+pub(crate) mod causal_conv;
 pub mod gemma4;
 pub mod glm;
 pub mod lora;

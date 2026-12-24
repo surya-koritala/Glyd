@@ -9,31 +9,23 @@
 
 // ---- the convolution ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 // The causal depthwise convolution of kernel 4 over the first C channels of the rows x [n, xs], plus the channel's bias, then SiLU (fp32, one rounding): w [C, 4] (the oldest tap first),
-// st [3, C] the channel's last three inputs (the oldest first), read and left holding the last three of these rows; y [n, C]. A thread a channel.
-// ponytail: a thread a channel and the tokens one after another is 40 blocks and a prompt's latency of its length; split the tokens over blocks (each taking the three before its first as its
-// state) when a profile shows it.
-__device__ __forceinline__ void nh_conv_of(const bf16* x, int xs, const bf16* w, const bf16* bias, bf16* st, bf16* y, int n, int C) {
+// st [3, C] the channel's last three inputs (the oldest first), read and left holding the last three of these rows; y [n, C]. A thread a channel and a run of `cut` rows (causal_conv.h).
+__device__ __forceinline__ void nh_conv_of(const bf16* x, int xs, const bf16* w, const bf16* bias, bf16* st, bf16* y, int run, int cut, int n, int C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const float w0 = b2f(w[c * 4]), w1 = b2f(w[c * 4 + 1]), w2 = b2f(w[c * 4 + 2]), w3 = b2f(w[c * 4 + 3]), bb = b2f(bias[c]);
-    float s0 = b2f(st[c]), s1 = b2f(st[C + c]), s2 = b2f(st[2 * C + c]);
-    for (int t = 0; t < n; t++) {
-        const float xv = b2f(x[(size_t)t * xs + c]);
-        float acc = fmaf(w0, s0, bb);
-        acc = fmaf(w1, s1, acc);
-        acc = fmaf(w2, s2, acc);
+    auto in = [&](int t) { return b2f(x[(size_t)t * xs + c]); };
+    causal_walk<3>(run, cut, n, 3, in, [&](int j) { return b2f(st[j * C + c]); }, [&](int j, float v) { st[j * C + c] = f2b(v); }, [&](int t, const float* s, float xv) {
+        float acc = fmaf(w0, s[0], bb);
+        acc = fmaf(w1, s[1], acc);
+        acc = fmaf(w2, s[2], acc);
         acc = fmaf(w3, xv, acc);
         y[(size_t)t * C + c] = f2b(acc / (1.f + expf(-acc)));
-        s0 = s1;
-        s1 = s2;
-        s2 = xv;
-    }
-    st[c] = f2b(s0);
-    st[C + c] = f2b(s1);
-    st[2 * C + c] = f2b(s2);
+    });
 }
 
-extern "C" __global__ void nh_conv(const bf16* x, int xs, const bf16* w, const bf16* bias, bf16* st, bf16* y, int n, int C) { nh_conv_of(x, xs, w, bias, st, y, n, C); }
+// (grid C / 256 by the pass's runs)
+extern "C" __global__ void nh_conv(const bf16* x, int xs, const bf16* w, const bf16* bias, bf16* st, bf16* y, int n, int C, int cut) { nh_conv_of(x, xs, w, bias, st, y, blockIdx.y, cut, n, C); }
 
 // nh_conv of a step's rows that decode, a token of a sequence each (grid C / 256 by rows): row r's state at sts[r ss] (a table of addresses; 0: a padding row, whose output
 // is zeroed and which reads and writes no state), its input row r of x, its output row r of y. Each row's arithmetic is nh_conv's on that sequence's one token.
@@ -45,7 +37,7 @@ extern "C" __global__ void nh_conv_rows(const bf16* x, int xs, const bf16* w, co
         if (c < C) y[(size_t)r * C + c] = f2b(0.f);
         return;
     }
-    nh_conv_of(x + (size_t)r * xs, xs, w, bias, st, y + (size_t)r * C, 1, C);
+    nh_conv_of(x + (size_t)r * xs, xs, w, bias, st, y + (size_t)r * C, 0, 1, 1, C);
 }
 
 // ---- the selective state update, one token after another ---------------------------------------------------------------------------------------------------------------------------

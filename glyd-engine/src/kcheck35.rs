@@ -4,12 +4,12 @@
 //! bf16 on every value. A bf16 output of a long sum (the delta rule, the attention) is bounded relative to the largest value, its places shown but not bounded: where such a sum
 //! cancels, a small output is many places off while the difference stays small. The attention rounds its probabilities to bf16 for the values (as FlashAttention does), the fp64
 //! CPU does not; a decode step's attention sums its keys in parts, so it is not the prompt kernel's bits. The fp32 states are bounded relative to their largest value. Exit status
-//! 1 where a bound is not kept. The gated attention is the attention kind's kernels (kernels/attn.cu) with the Qwen3.5 layout's parameters (`dynamic::qwen35::attention`).
+//! 1 where a bound is not kept. The causal convolutions of the other layer kinds are held here too, cut into runs of rows (`conv_runs_cases`). The gated attention is the attention kind's kernels (kernels/attn.cu) with the Qwen3.5 layout's parameters (`dynamic::qwen35::attention`).
 
 use crate::dev::{Buf, Dev};
 use crate::dynamic::attn::{AttnArgs, KernAttn, SPLITS};
 use crate::ffi::Result;
-use crate::kern::{GdnWs, Kern35};
+use crate::kern::{GdnWs, Kern35, KernGlm, KernMamba2, KernShortConv, SHORT_CONV_TAPS};
 use crate::qwen35_ref::{bf16, conv_step, delta_step, gated_norm, l2norm, sigmoid, softplus};
 
 struct Rng(u64);
@@ -151,6 +151,60 @@ impl Tally {
         let v = self.keep(ok, name);
         println!("{v} {name}: {} values, {}", gpu.len(), if ok { "bit for bit" } else { "NOT bit for bit" });
     }
+}
+
+/// The causal convolutions of every layer kind that has one (kernels/causal_conv.h), whose passes are cut into runs of rows: a sequence's passes against the same tokens a row a
+/// launch, which has no runs. Every row's outputs and the state after, bit for bit; 1,000 channels (the last block's are not all there), the gated one at the least and the most
+/// taps and between.
+fn conv_runs_cases(t: &mut Tally, k: &Kern35, dev: &Dev, r: &mut Rng) -> Result<()> {
+    const C: usize = 1000;
+    let passes = [5usize, 2043, 1, 17, 600];
+    let rows: usize = passes.iter().sum();
+    let (short, glm, mamba, s) = (KernShortConv::load(dev)?, KernGlm::load(dev)?, KernMamba2::load(dev)?, dev.stream);
+    let (x, bias, xs) = (up(&r.v(rows * (3 * C + 8), -3.0, 3.0))?, up(&r.v(C, -0.5, 0.5))?, (3 * C + 8) as i32);
+    let c = C as i32;
+    let mut case = |name: &str, taps: usize, wide: bool, conv: &dyn Fn(u64, u64, u64, u64, i32) -> Result<()>| -> Result<()> {
+        let w = r.v(C * taps, -0.6, 0.6);
+        let w = if wide { up32(&w)? } else { up(&w)? };
+        // (the gated convolution's state is fp32, the others' bf16: random values of either)
+        let st0 = r.v(C * taps, -3.0, 3.0);
+        let run = |lens: &mut dyn Iterator<Item = usize>| -> Result<(Vec<f32>, Vec<f32>)> {
+            let (st, y, mut at) = (up32(&st0)?, Buf::zeroed(rows * C * 2)?, 0);
+            for n in lens {
+                conv(x.ptr + (at * xs as usize * 2) as u64, w.ptr, st.ptr, y.ptr + (at * C * 2) as u64, n as i32)?;
+                at += n;
+            }
+            dev.sync()?;
+            Ok((down(&y, rows * C)?, down32(&st, C * taps)?))
+        };
+        let (y, st) = run(&mut passes.iter().copied())?;
+        let (want, want_st) = run(&mut std::iter::repeat_n(1, rows))?;
+        t.exact(&format!("{name}: passes of {passes:?} rows against a row a launch"), &y, &want);
+        t.exact(&format!("{name}: the state after"), &st, &want_st);
+        // (a prompt's pass timed, the median of 5 times 40 launches: what a class of GPU joins the table by, `causal_conv::across_rows`)
+        let (st, y) = (up32(&st0)?, Buf::zeroed(rows * C * 2)?);
+        let mut us = Vec::new();
+        for _ in 0..5 {
+            dev.sync()?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..40 {
+                conv(x.ptr, w.ptr, st.ptr, y.ptr, 2048)?;
+            }
+            dev.sync()?;
+            us.push(t0.elapsed().as_secs_f64() * 1e6 / 40.0);
+        }
+        us.sort_by(f64::total_cmp);
+        let (runs, _) = crate::kern::causal_conv::conv_runs(2048, taps as i32);
+        println!("time {name}: {:.1} us a pass of 2,048 rows of {C} channels, in {runs} run{}", us[2], if runs == 1 { "" } else { "s" });
+        Ok(())
+    };
+    // SAFETY (each): live buffers of `case`'s, of the sizes the kernels read and write; the stream orders the launches and is synchronized before they are read.
+    for taps in [1usize, 3, 7, SHORT_CONV_TAPS] {
+        case(&format!("gated short convolution, {taps} taps"), taps, false, &|x, w, st, y, n| unsafe { short.conv(s, x, xs, w, st, y, n, c, taps as i32) })?;
+    }
+    case("convolution and SiLU", 4, false, &|x, w, st, y, n| unsafe { k.conv(s, x, xs, w, st, y, n, c) })?;
+    case("convolution and SiLU, fp32 weights", 4, true, &|x, w, st, y, n| unsafe { glm.conv(s, x, xs, w, true, st, y, n, c) })?;
+    case("Mamba-2's convolution", 4, false, &|x, w, st, y, n| unsafe { mamba.conv(s, x, xs, w, bias.ptr, st, y, n, c) })
 }
 
 /// The gated delta rule's inputs for `n` tokens of `nk` key heads and `nv` value heads (128 dims each): the convolution's outputs [n, C], b and a [n, 2 nv], A_log, dt_bias.
@@ -464,6 +518,7 @@ pub fn run() -> Result<bool> {
         t.ulp("causal convolution and SiLU (one rounding, vLLM's)", &down(&yb, n * c)?, &want, 1);
         t.exact("causal convolution: the state after", &down(&sb, 3 * c)?, &want_st);
     }
+    conv_runs_cases(&mut t, &k, &dev, &mut r)?;
 
     // the gated delta rule, a few heads at each ratio of value heads to key heads of the 2026 models: 1 (0.8B, 2B), 2 (4B, 9B), 3 (27B)
     delta_case(&mut t, &k, &dev, &mut r, 2, 2, "(2 value heads over 2 key heads)")?;
