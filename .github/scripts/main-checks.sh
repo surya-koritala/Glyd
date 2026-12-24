@@ -9,11 +9,11 @@
 #   main-checks.sh full    on main, when a full run ended: a failure opens or adds to that issue with the commits since main's last full run that passed
 #                          (not where every job that failed died with its runner, nor where a later full run of main has passed); a full run that passed
 #                          closes it, unless the GPU job failed on main and has not passed there since (a full run does not run it).
-#   main-checks.sh gpu     on main, when the GPU job passed (a push's, or task=gpu by hand): an issue whose every report was a GPU failure alone closes; else
-#                          the pass is noted, for the full run's close.
+#   main-checks.sh gpu     on main, when the GPU job passed (a push's, or task=gpu by hand): an issue whose every report was a GPU failure alone (or a
+#                          Starlings night's that has passed since) closes; else the pass is noted, for the full run's close.
 #   main-checks.sh starlings  on main, when a run of starlings-ci.yml (Starlings' nightly: every OS, the Windows partitions, the dependency policy with
 #                          warnings as errors) ended: a failure opens or adds to that issue (marked `starlings`; not where every job that failed died with
-#                          its runner); a pass closes an issue whose every report was a Starlings night's, else notes the pass (`starlings-passed`), and
+#                          its runner); a pass closes an issue whose every report was a Starlings night's (or the GPU job's, passed since), else notes the pass (`starlings-passed`), and
 #                          ci.yml's full run does not close the issue while a Starlings failure has not passed since.
 #   main-checks.sh state   on a pull request: when main's last finished fast gate failed, a warning naming the commit main is red since and the
 #                          issue. Never fails.
@@ -134,6 +134,13 @@ gpu_owed() { marks "$1" | awk '$1 == "gpu" || $1 == "gpu+" { owed = 1 } $1 == "g
 # whether Starlings' nightly failed on main after its last pass there, by the open issue's marks
 starlings_owed() { marks "$1" | awk '$1 == "starlings" { owed = 1 } $1 == "starlings-passed" { owed = 0 } END { exit owed ? 0 : 1 }'; }
 
+# whether every report of the open issue is of a kind that passes by itself on main (the GPU job's alone, a Starlings night's) or a pass of one
+by_kind() {
+  local m
+  m=$(marks "$1")
+  [ -n "$m" ] && ! grep -qvx 'gpu\|gpu-passed\|starlings\|starlings-passed' <<< "$m"
+}
+
 # the commit of main's newest run whose `Full tier` job passed (a timer's or one by hand on main that names no other commit), or nothing
 last_full() {
   local id sha
@@ -234,10 +241,11 @@ case "${1:-}" in
   gpu)
     open=$(open_issue | cut -d' ' -f1)
     if [ -z "$open" ]; then echo "the GPU job passed on main at ${SHA:0:10}; no issue is open"; exit 0; fi
-    # (an issue whose every report was the GPU job's alone closes on its pass, where this run's gate did not fail: a full run would not test it again)
-    if [ "${GATE:-}" != failure ] && [ -n "$(marks "$open")" ] && ! marks "$open" | grep -qvx 'gpu\|gpu-passed'; then
+    # (an issue whose every report was the GPU job's alone, or a Starlings night's that has passed since, closes on its pass, where this run's gate did not
+    # fail: a full run would not test it again. A note that Starlings' night passed holds nothing open: issue 1723, 2026-12-24)
+    if [ "${GATE:-}" != failure ] && by_kind "$open" && ! starlings_owed "$open"; then
       if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY_RUN: would close issue #$open"; exit 0; fi
-      gh issue close "$open" --repo "$GH_REPO" --comment "The GPU job passed on main at ${SHA:0:10}: $(run_url). Every report here was a failure of the GPU job alone: closing; a failure on main opens it again."
+      gh issue close "$open" --repo "$GH_REPO" --comment "The GPU job passed on main at ${SHA:0:10}: $(run_url). Every failure reported here was the GPU job's alone, or a Starlings night's that has passed since: closing; a failure on main opens it again."
       exit 0
     fi
     {
@@ -253,9 +261,9 @@ case "${1:-}" in
     open=$(open_issue | cut -d' ' -f1)
     if [ "$RESULT" = success ]; then
       if [ -z "$open" ]; then echo "Starlings' nightly passed on main at ${SHA:0:10}; no issue is open"; exit 0; fi
-      if ! marks "$open" | grep -qvx 'starlings\|starlings-passed'; then
+      if by_kind "$open" && ! gpu_owed "$open"; then
         if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY_RUN: would close issue #$open"; exit 0; fi
-        gh issue close "$open" --repo "$GH_REPO" --comment "Starlings' nightly passed on main at ${SHA:0:10}: $(run_url). Every report here was a Starlings night's: closing; a failure on main opens it again."
+        gh issue close "$open" --repo "$GH_REPO" --comment "Starlings' nightly passed on main at ${SHA:0:10}: $(run_url). Every failure reported here was a Starlings night's, or the GPU job's that has passed since: closing; a failure on main opens it again."
         exit 0
       fi
       {
@@ -316,11 +324,16 @@ case "${1:-}" in
 
   selftest)
     # A made-up GitHub: gh is a script that answers from files named by the request's path ($fx/<path with / ? & = as _>), applies --jq, gives a log
-    # with terminal escape sequences only with --allow-escape-sequences (as gh 2.106 on GitHub's runners) and lists no open issue.
+    # with terminal escape sequences only with --allow-escape-sequences (as gh 2.106 on GitHub's runners) and lists no open issue but the one of $fx/open,
+    # whose reports are $fx/reports.
     fx="$tmp/fx"; mkdir -p "$fx" "$tmp/bin"
     cat > "$tmp/bin/gh" <<'GH'
 #!/usr/bin/env bash
-[ "$1" = issue ] && exit 0
+case "$1 ${2:-}" in
+  "issue list") [ -e "$FX/open" ] && cat "$FX/open"; exit 0 ;;
+  "issue view") cat "$FX/reports"; exit 0 ;;
+  issue*) exit 0 ;;
+esac
 shift; path=""; q=""; esc=0
 while [ $# -gt 0 ]; do
   case "$1" in --jq) q=$2; shift 2 ;; --allow-escape-sequences) esc=1; shift ;; -*) shift ;; *) path=$1; shift ;; esac
@@ -389,6 +402,20 @@ GH
     lost_run 49455754056 cancelled "The operation was canceled." "2026-12-10T13:25:14.4147467Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped" "Dependency policy"
     out=$(PATH="$tmp/bin:$PATH" FX="$fx" GH_REPO=owner/repo RUN_ID=49455754056 SHA=$head_sha RESULT=failure DRY_RUN=1 bash "$0" starlings 2>&1) || bad "starlings: ended $?: $out"
     case "$out" in *"would open"* | *"would add"*) bad "starlings: a night whose job died with its runner opened the issue: $out" ;; esac
+    # (the open issue on a pass of the GPU job or of Starlings' night: closed where each failure reported is one of theirs that has passed since, left open
+    # with a note where another is owed)
+    echo "7 https://github.com/owner/repo/issues/7" > "$fx/open"
+    closes() { # closes MODE yes|no MARKS...
+      local mode=$1 want=$2 got=no; shift 2
+      printf '<!-- main-checks: %s -->\n' "$@" > "$fx/reports"
+      out=$(PATH="$tmp/bin:$PATH" FX="$fx" GH_REPO=owner/repo RUN_ID=48555046484 SHA=$head_sha GATE=success RESULT=success DRY_RUN=1 bash "$0" "$mode" 2>&1) || bad "$mode on $*: ended $?: $out"
+      case "$out" in *"would close issue #7"*) got=yes ;; *"would add to issue #7"*) ;; *) bad "$mode on $*: neither closed nor noted: $out" ;; esac
+      [ "$got" = "$want" ] || bad "$mode on $*: closed: $got, not $want: $out"
+    }
+    closes gpu yes gpu; closes gpu yes gpu gpu-passed gpu; closes gpu yes gpu gpu starlings-passed; closes gpu yes gpu starlings starlings-passed
+    closes gpu no gpu other; closes gpu no gpu+; closes gpu no gpu starlings; closes gpu no gpu starlings-passed starlings
+    closes starlings yes starlings; closes starlings yes starlings gpu gpu-passed; closes starlings no starlings gpu; closes starlings no starlings other
+    rm -f "$fx/open" "$fx/reports"
     echo "main-checks selftest: run 48555046481 (a job lost with its spot machine) opens nothing, at the gate and in a full run; a test failed of itself opens the issue;"
     echo "  a part of the GPU tests lost with its machine opens nothing, and one failed of itself opens it marked as the GPU job's, naming the pull requests"
     echo "  landed since main's last run that passed; a Starlings night that failed"
