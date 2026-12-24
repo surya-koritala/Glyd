@@ -1,5 +1,6 @@
 //! The check that the room in which a wrong guess is taken back is one for the engine, made at the start: a part of `usercheck CASE --lookup`.
 
+use super::guesses::replies_of;
 use super::*;
 
 /// `usercheck --lookup`'s part on memory: 16 requests one after another, each its own conversation, which the scheduler keeps, so that they go round the sequences; each reply is drafted

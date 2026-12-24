@@ -2037,6 +2037,38 @@ impl Values {
     }
 }
 
+/// A saved directory's tensors by name, each decoded as it is asked for and held to nothing ([`verify`] is another's to run): what a check that runs a model a layer at a time reads, where
+/// the whole of it decoded is more than the memory.
+pub struct ByName {
+    entries: Value,
+    /// Each tensor of a pack, and its pack's place in "packs".
+    of: std::collections::HashMap<String, usize>,
+    old: bool,
+    saved: Checkpoint,
+}
+
+impl ByName {
+    pub fn open(dir: &Path) -> io::Result<ByName> {
+        let entries = json::parse(&std::fs::read_to_string(dir.join("glyd.json"))?).map_err(bad)?;
+        let old = OLD_FORMATS.contains(&entries.get("format").and_then(Value::as_str).unwrap_or(""));
+        let mut of = std::collections::HashMap::new();
+        for (i, (name, e)) in entries.get("packs").and_then(Value::as_object).unwrap_or(&[]).iter().enumerate() {
+            for t in e.get("tensors").and_then(Value::as_array).unwrap_or(&[]) {
+                of.insert(t.get("name").and_then(Value::as_str).unwrap_or(name).to_string(), i);
+            }
+        }
+        Ok(ByName { entries, of, old, saved: Checkpoint::open(dir)? })
+    }
+
+    /// The tensors of the pack that holds `name` (None: no pack does, and it is saved as it is).
+    pub fn pack(&self, name: &str) -> io::Result<Option<Vec<(String, Vec<u64>, Values)>>> {
+        let Some(&i) = self.of.get(name) else { return Ok(None) };
+        let (pack, e) = &self.entries.get("packs").and_then(Value::as_object).unwrap_or(&[])[i];
+        let (rows, cols, w) = decode(&self.saved, pack, e, self.old, &Decoder::Cpu)?;
+        Ok(Some(held(pack, e, rows, cols, &w)?.into_iter().map(|t| (t.name.to_string(), t.shape, Values::Bf16(t.w.into_owned()))).collect()))
+    }
+}
+
 /// [`decoded`], each tensor handed to `each` as it is cut (its name, its shape, its values, bf16 where they are: half the bytes of f32), so a reader holds no
 /// more than it keeps: the CPU backend's load of a saved directory at a lossy level.
 pub fn decoded_each(dir: &Path, threads: usize, decoder: &Decoder, each: &mut dyn FnMut(String, Vec<u64>, Values)) -> io::Result<()> {

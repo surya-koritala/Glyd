@@ -14,7 +14,7 @@ use crate::machine;
 use crate::offload::ExpertStore;
 use crate::plan::said_name;
 use crate::plan::sizing::{bits, lossy_plan_over, qwen3_plan, rooms, size, size_dynamic, static_family, target};
-use crate::plan::{LoadPlan, Target, LOSSY_CTX};
+use crate::plan::{Head, LoadPlan, Target, LOSSY_CTX};
 use crate::runtime::config::ModelConfig;
 use crate::sampler::{self, Params};
 use crate::server::{self, Job, Piece};
@@ -1277,7 +1277,9 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
     ui.borrow_mut().line(ladder.report().trim_end());
     // (the load goes on at the context the ladder found: a shorter one is a step it takes)
     let at = ladder.plan.as_ref().map_or(want, |p| p.context);
-    let args = if at < want { a.with(&["context", "ctx"], at.to_string()) } else { a.clone() };
+    // (not one that the draft head left, which nobody named: named, it would be the user's own, and the loader's plan, the same as this one, would not say what the head took)
+    let heads = ladder.plan.as_ref().and_then(|p| p.head.held()).is_some_and(|h| h.instead_of.is_some());
+    let args = if at < want && !heads { a.with(&["context", "ctx"], at.to_string()) } else { a.clone() };
     if !ladder.needs_confirmation() {
         return Ok((args, layout));
     }
@@ -2696,7 +2698,7 @@ fn draft_model(
     let dd = crate::runtime::describe::describe_config(&dc).map_err(|e| words(e.msg))?;
     let one = crate::dynamic::split::one_gpu(&dd).map_err(|e| words(e.msg))?;
     let ctx = plan.context.min(dc.shared.max_position_embeddings.unwrap_or(plan.context));
-    let load = OneGpuLoad { o: crate::dynamic::Opts { ctx, ..o.clone() }, level: plan.layout, draft: None, experts: None, saved: None };
+    let load = OneGpuLoad { o: crate::dynamic::Opts { ctx, ..o.clone() }, level: plan.layout, draft: None, head: None, experts: None, saved: None };
     let e = (one.load)(d, &dc, &load).map_err(|e| words(e.msg))?;
     crate::dynamic::DraftModel::new(e, &said, vocab, most).map_err(words)
 }
@@ -3201,9 +3203,10 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let most = sh.max_ctx.min(fam.max_ctx.unwrap_or(usize::MAX));
     // (a Mac's GPU where it runs the model at the level: the Metal backend, planned within the GPU's working-set limit)
     let metal = crate::plan::metal_choice(a, &c, crate::plan::HostWeights::of(layout, saved.is_some(), true))?;
-    // (exact replies: held by the engine for NVIDIA GPUs alone; refused here before anything is downloaded or packed)
-    if a.has("exact-replies") {
-        return Err(exact_not_held(if metal.is_some() { "the Metal backend" } else { "the CPU backend" }));
+    // (exact replies: a Mac's GPU holds them, checked as the model loads (`MetalModel::take_exact`); the CPU backend has nothing that does, and is refused here
+    // before anything is downloaded or packed)
+    if a.has("exact-replies") && metal.is_none() {
+        return Err(exact_not_held("the CPU backend"));
     }
     let held = crate::plan::HostWeights::of(layout, saved.is_some(), metal.is_some());
     let free = crate::offload::host_memory().unwrap_or(8 << 30);
@@ -3524,13 +3527,32 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         Some(d) => crate::dynamic::experts::SavedExperts::open(&d).map_err(cannot)?,
         None => None,
     };
-    let load = OneGpuLoad { o: o.clone(), level: plan.layout, draft: draft.as_ref().map(|(d, k)| (d.as_path(), *k)), experts, saved: saved.as_ref() };
+    // (the model's own draft head, which the plan kept room for, where this directory holds it: a plan made before a download could not ask; and not for an embedding model, which writes no reply)
+    let head = plan
+        .head
+        .held()
+        .filter(|_| one.heads && crate::runtime::describe::holds_head_in(dir, &d) && crate::runtime::context::Context::current().embedding.get().is_none());
+    let load = OneGpuLoad {
+        o: o.clone(),
+        level: plan.layout,
+        draft: draft.as_ref().map(|(d, k)| (d.as_path(), *k)),
+        head: head.map(|h| h.guesses),
+        experts,
+        saved: saved.as_ref(),
+    };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
-    if e.drafts_with_head() {
-        // (the head's rounds are checked and gone back in in the same room)
+    if e.drafts_with_head() && !(head.is_some() && e.head_follows()) {
+        // (the head's rounds are checked and gone back in in the same room. One that follows a server's sequences has none: its guesses ride in the steps, and one that is not kept is left with the
+        // place its states are in)
         e.make_guess_room().map_err(oom)?;
     }
-    if draft.is_none() {
+    if let Some(h) = head {
+        e.take_places(h.places);
+        e.say_drafter("with the model's own draft head".to_string(), h.guesses);
+    } else if draft.is_none() {
+        if let Head::Left(why) = &plan.head {
+            ui.borrow_mut().line(&format!("The model's own draft head is not loaded: {why}."));
+        }
         twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
         // (no draft model: prompt lookup drafts the replies, or one that runs alone, where the model's state can be gone back in; --no-draft runs without it)
         // (a draft model of any family where one is named (src/dynamic/draft_model.rs), else prompt lookup; an embedding model or a reranker writes no reply)
@@ -3546,9 +3568,11 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
                 None => (Box::new(crate::draft::Lookup::default()), "by prompt lookup".to_string(), top),
             };
             // (which replies it guesses for is said once the engine's room is made, on which it can depend: `Gen::drafting`)
-            // (the room of a round of guesses, where the model needs one, is made only where the plan has it: else it would be taken from what the plan keeps for the rest)
+            // (the room of a round of guesses, where the model needs one, is made only where the plan has it: else it would be taken from what the plan keeps for the rest. A head that the plan
+            // kept room for and this directory does not hold leaves its own)
+            let headless = plan.head.held().map_or(0, |h| h.bytes);
             let made = match e.lookup_refusal() {
-                None if plan.guesses < e.guess_room() => Err(format!(
+                None if plan.guesses + headless < e.guess_room() => Err(format!(
                     "the conversations take the GPU's memory, and none is left for the room in which a wrong guess is taken back ({}; a shorter --context or fewer --users leaves it)",
                     gib(e.guess_room())
                 )),
@@ -5716,9 +5740,9 @@ mod tests {
         assert!(r.what != CPU_NO_ADAPTERS, "{r}");
     }
 
-    /// Exact replies are held on NVIDIA GPUs alone: `--exact-replies` on the CPU backend, and on a Mac's GPU, is refused in words that name the backend and the
-    /// flag to leave out, for `serve` and `run`, before the model's weights are read. Before, the server started, said `Exact replies: a request's reply is the
-    /// same bits alone, beside other requests` and `/v1/glyd/info` said true, and nothing there held it.
+    /// The CPU backend does not hold exact replies: `--exact-replies` there is refused in words that name the backend and the flag to leave out, for `serve` and
+    /// `run`, before the model's weights are read. Before, the server started, said `Exact replies: a request's reply is the same bits alone, beside other
+    /// requests` and `/v1/glyd/info` said true, and nothing there held it. A Mac's GPU holds them, checked as the weights are loaded: it goes on to them.
     #[test]
     fn exact_replies_are_refused_where_nothing_holds_them() {
         let ui = RefCell::new(Ui::silent());
@@ -5735,6 +5759,10 @@ mod tests {
                 };
                 assert!(device.is_empty() || on == "the CPU backend", "--device cpu is the CPU backend");
                 let r = load_cpu(&asked, Layout::Tiered, "m", &ui).err().expect("refused");
+                if on == "the Metal backend" {
+                    assert!(!r.what.contains("exact replies"), "{command} {device:?}: the weights, which are not there: {r}");
+                    continue;
+                }
                 assert!(r.code == 3 && r.what.starts_with(&format!("exact replies (--exact-replies) are not held on {on}: ")), "{command} {device:?}: {r}");
                 assert!(r.fix.contains("Leave out --exact-replies") && r.fix.contains("GLYD_EXACT_REPLIES"), "{command} {device:?}: {r}");
                 // (without the flag the same arguments go on to the weights, which are not there)
