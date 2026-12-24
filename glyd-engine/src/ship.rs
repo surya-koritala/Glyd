@@ -216,7 +216,7 @@ fn measure(a: &Args, repo: &Path, out: &Path) -> Result<()> {
 
 /// A lossy level's quality card (src/quality.rs): the suite on the model's lossless level (`--quality-ref FILE`: a result measured before, where this GPU does not hold the lossless
 /// level) and on the pack, each kept in DIR/measured (a step run again keeps what it finds), and the card in the pack, repo/quality.json, uploaded with it. `--n`, `--tasks`, `--long`
-/// and `--ctx` are the suite's. The lossless level needs none.
+/// and `--ctx` are the suite's; `--quality-floor FILE` is `quality --card`'s `--floor`. The lossless level needs none.
 fn quality(a: &Args, model: &str, level: &str, repo: &Path, measured: &Path) -> Result<()> {
     if crate::levels::by_name(level).is_none_or(|l| l.lossless) {
         eprintln!("ship quality: {level} is lossless, no card");
@@ -242,7 +242,12 @@ fn quality(a: &Args, model: &str, level: &str, repo: &Path, measured: &Path) -> 
         None => suite(&format!("{model}:penguin"), &measured.join("quality-ref.json"))?,
     };
     let cand = suite(&repo.display().to_string(), &measured.join("quality.json"))?;
-    let card = crate::quality::card(&reference, &cand, level, level)?;
+    // (the lossless level measured a second time another way, where one was made: what no level can be under, and which texts the model is judged on)
+    let floor = match a.flag("quality-floor") {
+        Some(f) => Some(serde_json::from_str(&std::fs::read_to_string(f).map_err(|e| Error(format!("{f}: {e}")))?).map_err(|e| Error(format!("{f}: {e}")))?),
+        None => None,
+    };
+    let card = crate::quality::card(&reference, &cand, floor.as_ref(), level, level)?;
     let out = repo.join("quality.json");
     std::fs::write(&out, serde_json::to_string_pretty(&card).unwrap_or_default() + "\n").map_err(|e| Error(format!("{}: {e}", out.display())))?;
     eprintln!("ship quality: {}: {}", out.display(), crate::quality::line(&card));
@@ -253,19 +258,17 @@ fn quality(a: &Args, model: &str, level: &str, repo: &Path, measured: &Path) -> 
 fn quality_lines(repo: &Path) -> Option<minijinja::Value> {
     let c: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(repo.join("quality.json")).ok()?).ok()?;
     let (kl, bar) = (&c["kl"], &c["bar"]);
+    // (a card on a chat's reply is held to no bar of these two figures)
+    let most = bar["kl_mean"].as_f64().map_or("no bar".into(), |x| format!("at most {x}"));
+    let least = bar["top1"].as_f64().map_or("no bar".into(), |x| format!("at least {:.0}%", x * 100.0));
     let mut lines = vec![
         format!(
-            "{:<34}{:>10}   (at most {})",
+            "{:<34}{:>10}   ({most}; {})",
             format!("next-token KL ({} prefixes)", kl["prefixes"]),
             kl["mean"].as_f64().map_or("-".into(), |m| format!("{m:.4}")),
-            bar["kl_mean"]
+            crate::quality::floor_of(&c)
         ),
-        format!(
-            "{:<34}{:>9.1}%   (at least {:.0}%)",
-            "best token the same",
-            kl["top1"].as_f64().unwrap_or(0.0) * 100.0,
-            bar["top1"].as_f64().unwrap_or(0.0) * 100.0
-        ),
+        format!("{:<34}{:>9.1}%   ({least})", "best token the same", kl["top1"].as_f64().unwrap_or(0.0) * 100.0),
     ];
     for (name, t) in c["tasks"].as_object().into_iter().flatten() {
         let n = t["n"].as_f64().unwrap_or(0.0);
@@ -276,7 +279,7 @@ fn quality_lines(repo: &Path) -> Option<minijinja::Value> {
             t["reference"].as_f64().unwrap_or(0.0) * n
         ));
     }
-    lines.push(format!("{:<34}{:>10}", "verdict", c["verdict"].as_str().unwrap_or("?")));
+    lines.push(format!("{:<34}{:>10}", "verdict", crate::quality::verdict_of(&c)));
     Some(minijinja::Value::from_pairs([
         ("gpu", minijinja::Value::from(c["measured"]["gpu"].as_str().unwrap_or("?").to_string())),
         ("lines", minijinja::Value::from(lines)),
