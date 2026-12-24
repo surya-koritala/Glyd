@@ -9,17 +9,19 @@
 use crate::dev::Buf;
 use crate::ffi::Result;
 
-/// The most places: a step's guessed rows beside its sequences' own (`rows::EXACT_ROWS`); and the share of the pools' room they take at most, one part in so many.
+/// The most places prompt lookup takes: a step's guessed rows beside its sequences' own (`rows::EXACT_ROWS`).
 pub(super) const MOST: usize = 15;
+/// The share of the pools' room the places take at most, one part in so many.
 pub(crate) const SHARE: usize = 8;
 
 /// How many places the engine makes for a model whose sequence's states are `bytes`, of the `room` bytes its pools of keys and values are planned: an eighth of it at most, so that a small GPU keeps
-/// its room for tokens and a large one guesses more. A development build's GLYD_ENGINE_GUESS_PLACES says how many. 0: no guessed token rides in a step of this model's.
-pub(super) fn count(bytes: usize, room: usize) -> usize {
+/// its room for tokens and a large one guesses more, and no more than `most`, the guessed rows a step can have. A plan that counted them says how many (`planned`). A development build's
+/// GLYD_ENGINE_GUESS_PLACES says how many, to `most`. 0: no guessed token rides in a step of this model's.
+pub(super) fn count(bytes: usize, room: usize, most: usize, planned: Option<usize>) -> usize {
     if bytes == 0 {
         return 0;
     }
-    crate::tune!("GLYD_ENGINE_GUESS_PLACES").and_then(|v| v.parse().ok()).unwrap_or(room / SHARE / bytes).min(MOST)
+    crate::tune!("GLYD_ENGINE_GUESS_PLACES").and_then(|v| v.parse().ok()).or(planned).unwrap_or(room / SHARE / bytes).min(most)
 }
 
 /// A place: one of the pool's, or None, the sequence's own buffers.
@@ -139,12 +141,15 @@ mod tests {
         p.at.iter().flatten().all(|&x| x < p.n && seen.insert(x))
     }
 
-    /// As many places as an eighth of the pools' room holds, at most a step's guessed rows; none for a model without states or with states larger than that.
+    /// As many places as an eighth of the pools' room holds, at most the guessed rows a step can have; none for a model without states or with states larger than that.
     #[test]
     fn the_places_are_as_many_as_their_share_of_the_room_holds() {
         const MB: usize = 1 << 20;
-        assert_eq!((count(0, 4096 * MB), count(MB, 4096 * MB), count(150 * MB, 4096 * MB), count(600 * MB, 4096 * MB)), (0, MOST, 3, 0));
-        assert_eq!(count(150 * MB, 24 << 30), MOST);
+        let of = |bytes, room| count(bytes, room, MOST, None);
+        assert_eq!((of(0, 4096 * MB), of(MB, 4096 * MB), of(150 * MB, 4096 * MB), of(600 * MB, 4096 * MB)), (0, MOST, 3, 0));
+        assert_eq!((of(150 * MB, 24 << 30), count(150 * MB, 24 << 30, 48, None), count(50 * MB, 24 << 30, 48, None)), (MOST, 20, 48));
+        // (a plan that counted them)
+        assert_eq!((count(150 * MB, 24 << 30, 48, Some(7)), count(150 * MB, 1 << 30, 4, Some(7))), (7, 4));
     }
 
     /// A step's guesses each have a place, none another's; the states are the last kept row's, whichever it is, and a boundary among the rows finds the states there.

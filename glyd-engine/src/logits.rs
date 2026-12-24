@@ -14,6 +14,7 @@
 
 mod exact;
 mod guess_room;
+mod guesses;
 mod judge;
 mod written;
 
@@ -21,6 +22,7 @@ use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
 use crate::ffi::{err, Error, Result};
 use crate::weights::Layout;
+use guesses::{users_looked_up, By, HEAD_CASES};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -11084,7 +11086,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
         "glm" => crate::dynamic::glm::load(dir, &DynOpts { layout: Some(Layout::Tiered), ..o.clone() }, level_layout(level)?.unwrap_or(Layout::Int6))?,
         // (its experts at the level asked: the lossless one where none is)
-        "nemotron" | "nemotron-puzzle" => crate::dynamic::nemotron::load(dir, o, level_layout(level)?.unwrap_or(Layout::Tiered))?,
+        "nemotron" | "nemotron-puzzle" | "nemotron-h" => crate::dynamic::nemotron::load(dir, o, level_layout(level)?.unwrap_or(Layout::Tiered))?,
         // (DeepSeek-V4 and V4.1: one loader of the compressed attention's lowering)
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load(dir, o)?,
         "qwen4x" | "qwen4x-s2" | "qwen4" => crate::dynamic::qwen4x::load(dir, o)?,
@@ -11260,7 +11262,8 @@ fn draft_model(case: &str, dir: &Path) -> Result<()> {
         "deepseek-v4" => deepseek_v4_dspark_random(dir),
         "deepseek-v41" => deepseek_v41_random(dir),
         "qwen35" => qwen35_mtp_random(dir),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41 and qwen35")),
+        "nemotron-h" => crate::kcheck_nh::random_mtp(dir),
+        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
     }
 }
 
@@ -11271,7 +11274,8 @@ fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dy
         "glm-dsa" | "glm-dsa-f8" => crate::dynamic::glm::load_plain_drafting(dir, o, k),
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load_drafting(dir, o, k, None),
         "qwen35" => crate::dynamic::qwen35::load_drafting(dir, o, k),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41 and qwen35")),
+        "nemotron-h" => crate::dynamic::nemotron::load_drafting(dir, o, o.layout.unwrap_or(Layout::Tiered), k),
+        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
     }
 }
 
@@ -11710,6 +11714,10 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
             println!("FAIL {preempted} sequences were sent back for room, so what they found is another start: more blocks are needed (GLYD_ENGINE_PAGES)");
             fails += 1;
         }
+        if sched.stats.follow_lost > 0 {
+            println!("FAIL the rows of {} sequences were kept for the draft head past their slots", sched.stats.follow_lost);
+            fails += 1;
+        }
         if lookup && !plain && drafts[0] == 0 {
             println!("FAIL no round was drafted");
             fails += 1;
@@ -11937,498 +11945,6 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
         return err(format!("usercheck {case} --kv-host-memory: {fails} failed"));
     }
     println!("{case}: PASS");
-    Ok(())
-}
-
-/// The random models `usercheck all --lookup` takes, a case of each family's layout (src/draft.rs).
-pub const LOOKUP_CASES: &[&str] = &[
-    "gemma4",
-    "qwen35",
-    "qwen35-wide",
-    "qwen35moe",
-    "minicpm",
-    "dense",
-    "domynedge",
-    "granite-swa",
-    "granite-moe",
-    "granite",
-    "mellum",
-    "lfm3",
-    "muse-glimmer",
-    "flint",
-    "cohere2-moe",
-    "north",
-    "kolibri",
-    "apertus",
-    "ricursive",
-    "mimo",
-    "minimax",
-    "cosmos",
-    "alpamayo-edge",
-    "ling",
-    "mistral",
-    "alice",
-    "axk2",
-    "dots3",
-    "longcat",
-    "longcat-lite",
-    "beam",
-    "nanbeige",
-    "dory",
-    "inkling",
-    "inkling2",
-    "hunyuan",
-    "hy4",
-    "muse",
-    "kimi",
-    "kimi-dsa",
-    "glm",
-    "glm-dsa",
-    "nemotron",
-    "deepseek-v4",
-    "qwen4x",
-    "ernie",
-];
-
-/// The replies of `s` to the prompts of `asks`, each with a request of its own. `wait`: the steps run between one prompt's coming and the next one's; 0, all at once. `salt`: the scope their blocks
-/// and states are named in.
-fn replies_of(
-    s: &mut crate::sched::Sched<&mut dyn crate::sched::ModelStep>,
-    asks: &[(Vec<u32>, crate::sched::Reply)],
-    wait: usize,
-    salt: u64,
-) -> Result<Vec<Vec<u32>>> {
-    use crate::sched::{Ev, Finish, Submit};
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
-    let mut rx = Vec::new();
-    for (p, reply) in asks {
-        let (tx, r) = std::sync::mpsc::channel();
-        s.submit(Submit {
-            prompt: p.clone(),
-            reply: reply.clone(),
-            out: tx,
-            abort: Arc::new(AtomicBool::new(false)),
-            resumed: Default::default(),
-            cached: Default::default(),
-            created: Default::default(),
-            salt,
-            pin: 0,
-            priority: 0,
-            key: 0,
-            images: Vec::new(),
-        });
-        rx.push(r);
-        for _ in 0..wait {
-            s.tick()?;
-        }
-    }
-    while !s.idle() {
-        s.tick()?;
-    }
-    rx.iter()
-        .zip(asks)
-        .map(|(r, (_, reply))| {
-            let mut out = Vec::new();
-            loop {
-                match r.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
-                    Ev::Token(t) => out.push(t),
-                    Ev::Lp(_) | Ev::Progress(_) => {}
-                    Ev::End(Ok(Finish::Length)) => return Ok(out),
-                    Ev::End(f) => return err(format!("a sequence ended {f:?} before its {} tokens", reply.max_new)),
-                }
-            }
-        })
-        .collect()
-}
-
-/// Requests that draw their tokens, for a check that a guess changes none: a request's draws are its seed's, so its tokens are to be those it has with no guess, whichever guesses were kept. All at
-/// temperature 1.0: draws the step can make itself (nothing else on the row, and a top-p), and draws the host makes (penalties, and a grammar). `ends`: the model's end tokens.
-fn drawing_requests(vocab: usize, ends: &[i64], like: &crate::sched::Reply) -> Result<Vec<(&'static str, crate::sched::Reply)>> {
-    use crate::sampler::Params;
-    let ends: Vec<u32> = ends.iter().filter(|&&t| t >= 0 && (t as usize) < vocab).map(|&t| t as u32).collect();
-    let ends = if ends.is_empty() { vec![vocab as u32 - 1] } else { ends };
-    // (a vocabulary for the grammar: the 256 bytes, then words of their own, the end tokens special)
-    let mut bytes: Vec<Vec<u8>> = (0..vocab).map(|t| if t < 256 { vec![t as u8] } else { format!("w{t}").into_bytes() }).collect();
-    for &t in &ends {
-        bytes[t as usize] = [&[toktrie::TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat();
-    }
-    // (longer than any reply here, so that none ends)
-    let grammar = crate::constrain::Grammars::new(bytes, &ends, vocab)
-        .and_then(|g| g.compile(&crate::constrain::Spec::Regex("[a-z0-9 ]{2000}".into())))
-        .map_err(Error)?;
-    let at = |seed: u64| Params { temperature: 1.0, seed, ..Params::default() };
-    let kinds = [
-        ("temperature 1.0", at(11)),
-        ("top-p 0.9", Params { top_p: 0.9, ..at(12) }),
-        ("top-p 0.9, repetition 1.3, presence 0.5", Params { top_p: 0.9, repetition_penalty: 1.3, presence_penalty: 0.5, ..at(13) }),
-        ("top-p 0.9, a grammar", Params { top_p: 0.9, constraint: Some(grammar), ..at(14) }),
-    ];
-    Ok(kinds.into_iter().map(|(name, params)| (name, crate::sched::Reply { params, ..like.clone() })).collect())
-}
-
-/// Whether the draw of `r` sees another row than the model's (penalties, a grammar): beside others such a request is not guessed ahead.
-fn changes_the_row(r: &crate::sched::Reply) -> bool {
-    r.params.repetition_penalty != 1.0 || r.params.presence_penalty != 0.0 || r.params.constraint.is_some()
-}
-
-/// A check's drafter of the reply that runs alone: the texts it is told, a prompt and the reply known to follow it each, one token in five another (`draft::known`).
-struct Told(Vec<Vec<u32>>);
-
-impl crate::draft::Drafter for Told {
-    fn propose(&mut self, ctx: &[u32], k: usize) -> Result<Vec<u32>> {
-        Ok(crate::draft::known(&self.0, ctx, k).map_or(Vec::new(), |g| g.toks))
-    }
-
-    fn name(&self) -> &'static str {
-        "the replies themselves"
-    }
-}
-
-/// `usercheck --lookup`'s part on requests that draw: each one's reply with guesses is the reply of the same request, and so of the same seed, with none
-/// (`Params::no_draft`), token for token: alone, where a round of its own checks them (`dynamic::accept`), and at once, where they ride in the step. The guesses
-/// are the replies' own tokens, one in five another, so that rounds keep all of them, some and none, whatever a random model draws. Each way counts the guesses
-/// it kept and those it did not. Where the engine guesses (alone, for a model a round can go back in; at once, for one whose guesses ride and requests that
-/// change nothing on the row), none of either proves nothing and fails, whether the replies are held or counted: the guesses are given, and run whatever the steps
-/// have taken (`Sched::knowing`). Where it does not, the line says NOT GUESSED. `held`: whether a reply alone, and one of several at once, is held to it to the
-/// last token (their rows have the bits of their own passes) or counted. How many replies failed.
-fn drawn_as_with_no_drafts(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec<u32>], like: &crate::sched::Reply, held: [bool; 2]) -> Result<usize> {
-    use crate::conv::Gen;
-    use crate::sched::{Reply, Sched};
-    let kinds = drawing_requests(e.desc().vocab, &e.desc().eos, like)?;
-    let mut fails = 0;
-    // (draws the step can make itself, then the host's, apart: one request of the host's among them has the host draw for all)
-    for (kinds, by) in kinds.chunks(2).zip(["temperature and top-p", "penalties and a grammar"]) {
-        let asks = |no_draft: bool| -> Vec<(Vec<u32>, Reply)> {
-            let with = |r: &Reply| Reply { params: crate::sampler::Params { no_draft, ..r.params.clone() }, ..r.clone() };
-            prompts.iter().zip(kinds.iter().cycle()).map(|(p, (_, r))| (p.clone(), with(r))).collect()
-        };
-        let (plain, guessed) = (asks(true), asks(false));
-        for (once, held) in [false, true].into_iter().zip(held) {
-            let ask = |s: &mut Sched<&mut dyn crate::sched::ModelStep>, asks: &[(Vec<u32>, Reply)]| -> Result<Vec<Vec<u32>>> {
-                if once {
-                    return replies_of(s, asks, 0, 0);
-                }
-                asks.iter().map(|a| Ok(replies_of(s, std::slice::from_ref(a), 0, 0)?.remove(0))).collect()
-            };
-            let (before, alone) = (e.lookup_stats(), e.drafts_alone());
-            let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
-            let rides = crate::sched::ModelStep::rides(&step).is_some();
-            let due = if once { rides && !kinds.iter().any(|k| changes_the_row(&k.1)) } else { alone };
-            let mut s = Sched::new(step, slots).keeping(false);
-            let want = ask(&mut s, &plain)?;
-            let texts: Vec<Vec<u32>> = prompts.iter().zip(&want).map(|(p, r)| p.iter().chain(r).copied().collect()).collect();
-            // (told to the scheduler, whose steps carry them where they ride; else told to the engine, whose rounds check those of the one reply that runs)
-            if rides {
-                s.knowing(texts.clone());
-            }
-            let mut got = vec![ask(&mut s, &guessed)?];
-            let mut n = s.stats.drafts;
-            drop(s);
-            if !once && alone {
-                e.set_drafter(Some(Box::new(Told(texts)))).map_err(Error)?;
-                let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
-                got.push(ask(&mut Sched::new(step, slots).keeping(false), &guessed)?);
-                e.set_lookup(Some(crate::draft::PromptLookup { min: 1, max: 32 })).map_err(Error)?;
-            }
-            let own = e.lookup_stats();
-            n = [n[0] + own.0 - before.0, n[1] + own.1 - before.1, n[2] + own.2 - before.2];
-            // (a reply that parts: which request's, where, and the two tokens)
-            let apart: Vec<String> = got
-                .iter()
-                .flat_map(|g| g.iter().zip(&want).enumerate().filter(|(_, (a, b))| a != b))
-                .map(|(u, (a, b))| {
-                    let at = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-                    format!("{} from token {at} on ({:?}, not {:?})", kinds[u % kinds.len()].0, a.get(at), b.get(at))
-                })
-                .collect();
-            let (of, tried) = (got.len() * users, n[2] > 0 && n[2] < n[1]);
-            let word = match (apart.is_empty(), held) {
-                _ if due && !tried => "FAIL",
-                (true, _) if tried => "PASS",
-                (true, _) => "NOT GUESSED",
-                (false, true) => "FAIL",
-                (false, false) => "COUNTED",
-            };
-            println!(
-                "{word} {case}: requests that draw ({by}), {}: {} of {of} replies those of the same seeds with no guess, {} guesses kept and {} not{}{}",
-                if once { "at once" } else { "alone" },
-                of - apart.len(),
-                n[2],
-                n[1] - n[2],
-                if apart.is_empty() { String::new() } else { format!("; apart: {}", apart.join("; ")) },
-                if tried || !due { "" } else { "; some are to be kept and some not, or nothing is shown" }
-            );
-            fails += (word == "FAIL") as usize * apart.len().max(1);
-        }
-    }
-    Ok(fails)
-}
-
-/// `usercheck CASE --lookup [--users N] [--tokens T]` (CASE `all`: every case of `LOOKUP_CASES`): the case's random model drafted by prompt lookup (src/draft.rs,
-/// `Dyn::set_lookup`), its greedy replies held to the model's own undrafted ones token for token: each prompt through the scheduler alone (each decode step a
-/// round of drafts where the lookup finds any, matches of one token on), then all at once (held with GLYD_ENGINE_BATCH_PREFILL=0, else counted). Where drafts ride in
-/// the rows of a step of several (`ModelStep::rides`) the replies at once are held to those of the same prompts at once with no drafts. The prompts repeat themselves, so that the lookup finds matches; the rounds, the drafts and those kept are printed. A model prompt lookup does not draft is said with why (`Dyn::lookup_refusal`), and passes:
-/// it runs undrafted. Then a sampled reply (temperature 0.8, top-k 40) through the drafted scheduler, which must end at its length, and requests that draw held to
-/// their seeds' replies with no drafts (`drawn_as_with_no_drafts`), and the memory after 16 requests held to that after one (`guess_room::one_room_for_guesses`).
-///
-/// With `dir` (`--dir DIR`): the model in DIR at `level` in place of the random one, each prompt a stretch of the bench's passage and its first words again, which a
-/// model goes on copying for a while and then leaves for its own words.
-///
-/// With `model` (`--draft-model`): the drafter a draft model (src/dynamic/draft_model.rs) of the case's random model loaded again at four bits (wren, its
-/// level where the case has no wren: then its drafts are mostly kept), so that its drafts are the model's own tokens often and not always.
-fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: bool, dir: Option<&Path>) -> Result<()> {
-    if case == "all" {
-        let mut failed = Vec::new();
-        for c in LOOKUP_CASES {
-            if let Err(e) = users_looked_up(c, level, users, tokens, model, None) {
-                println!("FAIL {c}: {}", e.msg);
-                failed.push(*c);
-            }
-        }
-        return if failed.is_empty() { Ok(()) } else { err(format!("usercheck --lookup: {} failed: {failed:?}", failed.len())) };
-    }
-    use crate::conv::Gen;
-    use crate::sched::{Reply, Sched};
-    // (the tokens between two boundaries where states are kept)
-    const BOUNDARY: usize = 64;
-    let o = DynOpts { ctx: 2048, ..dyn_opts(level_layout(level)?) };
-    let load = |chunk: usize| -> Result<Dyn> {
-        match dir {
-            Some(d) => load_dyn(case, d, &DynOpts { chunk, ..o }, level),
-            None => Ok(random_dyn_with(case, level, "lookupcheck", &DynOpts { chunk, ..o })?.0),
-        }
-    };
-    let mut e = load(o.chunk)?;
-    // (the prompts are of lengths that one pass holds together (`sched::PROMPTS_TOGETHER`), where there are such: at once they are all read before a row decodes. One that is read
-    // in the next pass is beside the rows of the others, as many as they drafted, and such a pass's rows are not their own passes' to the bit, whatever drafts)
-    let length = |u: usize, by: usize| if dir.is_some() { 52 + by * u } else { 3 * (7 + by * u) + 3 };
-    let words = |by: usize| (0..users).map(|u| length(u, by)).sum::<usize>();
-    let by = (1..=if dir.is_some() { 9 } else { 5 }).rev().find(|&by| words(by) <= crate::sched::PROMPTS_TOGETHER).unwrap_or(1);
-    let one_pass = words(by) <= crate::sched::PROMPTS_TOGETHER;
-    if crate::dynamic::rides(e.desc()) {
-        // (a pass that holds every prompt whole)
-        let words = words(by);
-        drop(e);
-        let chunk = (words + users).next_power_of_two().max(o.chunk);
-        e = load(chunk)?;
-        e.ask_prompts_together(chunk);
-    }
-    if let Some(why) = e.lookup_refusal() {
-        println!("NOT DRAFTED {case} at {level}: {why}");
-        return Ok(());
-    }
-    let vocab = e.desc().vocab as u32;
-    // (each prompt a stretch of tokens said three times, then its first few again: a lookup finds the rest)
-    let text = dir.map(|d| crate::tok::Tok::load(d)?.encode(crate::bench::PASSAGE)).transpose()?;
-    let prompts: Vec<Vec<u32>> = (0..users)
-        .map(|u| {
-            if let Some(t) = &text {
-                let part: Vec<u32> = (0..length(u, by) - 12).map(|i| t[(31 * u + i) % t.len()]).collect();
-                return part.iter().chain(&part[..12]).copied().collect();
-            }
-            let part: Vec<u32> = (0..(7 + by * u) as u32).map(|i| 3 + (i * 7919 + u as u32 * 104_729) % (vocab - 3)).collect();
-            part.iter().chain(&part).chain(&part).chain(&part[..3]).copied().collect()
-        })
-        .collect();
-    let greedy = Reply {
-        params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
-        max_new: tokens,
-        ignore_eos: true,
-        logprobs: None,
-        stop_ids: Vec::new(),
-        progress: false,
-        adapter: 0,
-    };
-    // (the model's own replies, undrafted)
-    let want = prompts.iter().map(|p| e.reply(p, &greedy, &mut |_| true).map(|r| r.0)).collect::<Result<Vec<_>>>()?;
-    // (matches of one token too: rounds at most steps, most of their drafts not kept, some kept, so that both ways of a round are run; or a draft model)
-    let how = if model { "a draft model" } else { "prompt lookup" };
-    if model {
-        let d = match random_dyn_with(case, "wren", "draftcheck", &DynOpts { ctx: 1024, ..dyn_opts(level_layout("wren")?) }) {
-            Ok((d, _)) => d,
-            Err(x) => {
-                println!("  {case}: no draft model at wren ({}): the model at {level} again", x.msg);
-                random_dyn_with(case, level, "draftcheck", &o)?.0
-            }
-        };
-        let dm = crate::dynamic::DraftModel::new(d, "the random model", vocab as usize, crate::dynamic::VERIFY_ROWS).map_err(Error)?;
-        e.set_drafter(Some(Box::new(dm))).map_err(Error)?;
-    } else {
-        e.set_lookup(Some(crate::draft::PromptLookup { min: 1, max: 32 })).map_err(Error)?;
-    }
-    let (own_bits, states) = (e.rows_exact(), e.can_mark());
-    let exact = own_bits && one_pass;
-    if states {
-        e.ask_state_every(BOUNDARY);
-    }
-    let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
-    let rides = crate::sched::ModelStep::rides(&step).is_some();
-    let mut s = Sched::new(step, slots).keeping(false);
-    let ask = |s: &mut Sched<&mut dyn crate::sched::ModelStep>, ps: &[Vec<u32>], reply: &Reply, wait: usize, salt: u64| -> Result<Vec<Vec<u32>>> {
-        replies_of(s, &ps.iter().map(|p| (p.clone(), reply.clone())).collect::<Vec<_>>(), wait, salt)
-    };
-    let mut ask_after = |ps: &[Vec<u32>], reply: &Reply, wait: usize| ask(&mut s, ps, reply, wait, 0);
-    let mut fails = 0usize;
-    for (i, p) in prompts.iter().enumerate() {
-        let got = ask_after(std::slice::from_ref(p), &greedy, 0)?.remove(0);
-        let ok = got == want[i];
-        fails += !ok as usize;
-        println!(
-            "{} {case}: drafted by {how}, reply {i} alone: {}",
-            if ok { "PASS" } else { "FAIL" },
-            if ok { "the model's own, token for token".into() } else { format!("{got:?} against {:?}", want[i]) }
-        );
-    }
-    // (at once: every reply the model's own where prompts run one a pass (GLYD_ENGINE_BATCH_PREFILL=0); with prompts together a reply may part from it at a
-    // near tie whatever drafts (`users_check`), so counted)
-    let one_a_pass = std::env::var_os("GLYD_ENGINE_BATCH_PREFILL").is_some_and(|v| v == "0");
-    let undrafted = Reply { params: crate::sampler::Params { temperature: 0.0, no_draft: true, ..Default::default() }, ..greedy.clone() };
-    let plain = ask_after(&prompts, &undrafted, 0)?;
-    let together = ask_after(&prompts, &greedy, 0)?;
-    let same = together.iter().zip(&want).filter(|(a, b)| a == b).count();
-    if one_a_pass {
-        fails += prompts.len() - same;
-    }
-    if rides {
-        // (the prompts are read by one pass in both runs, and a step of 16 rows or fewer gives each row the bits of its own; where that is not held
-        // (`rows_exact`) a reply may part at a near tie, as it may beside others with no drafts, and as any may where the prompts are too many for one pass)
-        let own = together.iter().zip(&plain).filter(|(a, b)| a == b).count();
-        if exact {
-            fails += prompts.len() - own;
-        }
-        let held = match own == prompts.len() {
-            true => "PASS",
-            false if exact => "FAIL",
-            false => "COUNTED",
-        };
-        println!("{held} {case}: {} prompts at once, their drafts in one pass: {own} of {} replies those at once with no drafts", prompts.len(), prompts.len());
-        // (each prompt read beside the drafted rows of those before it: such a pass's rows are not their own passes' to the last bit, with drafts or without, so
-        // both are counted against the model's own replies)
-        let of = |got: Vec<Vec<u32>>| got.iter().zip(&want).filter(|(a, b)| a == b).count();
-        let (bare, drafted) = (of(ask_after(&prompts, &undrafted, 5)?), of(ask_after(&prompts, &greedy, 5)?));
-        println!(
-            "COUNTED {case}: {} prompts one after another, beside those before them: {drafted} replies the model's own with drafts, {bare} with none",
-            prompts.len()
-        );
-    }
-    println!(
-        "{} {case}: {} prompts at once{}: {same} of {} replies the model's own",
-        if same == prompts.len() {
-            "PASS"
-        } else if one_a_pass {
-            "FAIL"
-        } else {
-            "COUNTED"
-        },
-        prompts.len(),
-        if one_a_pass { ", one a pass" } else { ", prompts together" },
-        prompts.len()
-    );
-    let sampled = Reply { params: crate::sampler::Params { temperature: 0.8, top_k: 40, seed: 7, ..Default::default() }, ..greedy.clone() };
-    let n = ask_after(&prompts[..1], &sampled, 0)?.remove(0).len();
-    println!("PASS {case}: a sampled reply through the drafted scheduler, {n} tokens");
-    let rode = s.stats.drafts;
-    if rides {
-        // (guessed from the replies with no drafts, one token in five another: rounds that keep all of their drafts, some and none, which a random model's own text seldom gives)
-        s.knowing(prompts.iter().zip(&plain).map(|(p, r)| p.iter().chain(r).copied().collect()).collect());
-        let got = ask(&mut s, &prompts, &greedy, 0, 0)?;
-        s.knowing(Vec::new());
-        let own = got.iter().zip(&plain).filter(|(a, b)| a == b).count();
-        let (drafted, kept) = (s.stats.drafts[1] - rode[1], s.stats.drafts[2] - rode[2]);
-        // (the guesses are given, so some are kept and some not on every model, where its replies are held as where they are counted)
-        let (same, tried) = (own == prompts.len(), kept > 0 && kept < drafted);
-        let word = match (same, exact) {
-            _ if !tried => "FAIL",
-            (true, _) => "PASS",
-            (false, true) => "FAIL",
-            (false, false) => "COUNTED",
-        };
-        fails += (word == "FAIL") as usize;
-        println!(
-            "{word} {case}: the same at once, guessed from those replies with one token in five another: {own} of {} replies the same, {kept} of {drafted} drafts kept",
-            prompts.len()
-        );
-    }
-    drop(s);
-    let own = e.lookup_stats();
-    if !model {
-        fails += drawn_as_with_no_drafts(case, &mut e, users, &prompts, &greedy, [own_bits, exact])?;
-        // (a model with no recurrent states needs no such room: its guesses ride in the step also where one reply runs)
-        if e.drafts_alone() && e.guess_room() > 0 {
-            fails += !guess_room::one_room_for_guesses(case, &mut e, users, &greedy)? as usize;
-        }
-    }
-    if rides && states {
-        let exact = own_bits;
-        // (the states kept at boundaries: with drafts, those after a guessed row that is not the step's last too, which are to be the bytes the run without them keeps.
-        // Prompts that end before the first boundary, read by one pass in both runs, so that every row after it is its own pass's; four of them, two boundaries each: the pool of
-        // such copies holds both runs', `snaps::count`)
-        let few: Vec<Vec<u32>> = prompts.iter().filter(|p| p.len() < BOUNDARY).take(4).cloned().collect();
-        // (one scheduler for both: it holds the slots of the replies it keeps; each run names its blocks in a scope of its own, so neither finds the other's)
-        let mut kept = Vec::new();
-        let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
-        let mut s = Sched::new(step, slots).keeping(true);
-        for (salt, reply) in [(1u64, &undrafted), (2, &greedy)] {
-            let got = ask(&mut s, &few, &Reply { max_new: 2 * BOUNDARY, ..reply.clone() }, 0, salt)?;
-            // (the second run guesses from the first's replies, so that states are kept after drafts that were the model's own and gone back to after those that were not)
-            s.knowing(few.iter().zip(&got).map(|(p, r)| p.iter().chain(r).copied().collect()).collect());
-            kept.push(got);
-        }
-        let [_, guessed, right] = s.stats.drafts;
-        drop(s);
-        let read = |salt: u64, replies: Vec<Vec<u32>>| -> Result<Vec<_>> {
-            let of = |(p, r): (&Vec<u32>, Vec<u32>)| {
-                let all: Vec<u32> = p.iter().chain(&r).copied().collect();
-                let keys = crate::kv::block_names(crate::kv::block_root(salt), &all);
-                Ok((e.kept_states(&keys, BOUNDARY)?, r))
-            };
-            few.iter().zip(replies).map(of).collect()
-        };
-        let kept = kept.into_iter().zip(1..).map(|(r, salt)| read(salt, r)).collect::<Result<Vec<_>>>()?;
-        let (mut held, mut same) = (0, 0);
-        for ((a, ra), (b, rb)) in kept[0].iter().zip(&kept[1]).filter(|(a, b)| a.1 == b.1 || !exact) {
-            for (x, y) in a.iter().zip(b).filter_map(|(x, y)| x.as_ref().zip(y.as_ref())) {
-                (held, same) = (held + 1, same + (x == y && ra == rb) as usize);
-            }
-        }
-        // (here too the guesses are given: none kept is no check, on any model)
-        let word = match held > 0 && same == held {
-            _ if right == 0 => "FAIL",
-            true => "PASS",
-            false if exact => "FAIL",
-            false => "COUNTED",
-        };
-        fails += (word == "FAIL") as usize;
-        println!(
-            "{word} {case}: the states kept at {held} boundaries of {} replies, {same} of them those kept with no drafts, byte for byte ({right} of {guessed} drafts kept)",
-            few.len()
-        );
-    }
-    let (rounds, drafted, kept) = (own.0 + rode[0], own.1 + rode[1], own.2 + rode[2]);
-    println!("  {case}: {rounds} rounds of drafts by {how}, {drafted} tokens drafted, {kept} kept");
-    let flag = if model { "--draft-model" } else { "--lookup" };
-    if fails > 0 {
-        return err(format!("usercheck {case} {flag}: {fails} replies not the model's own, parts whose guesses did not run, or memory that grew"));
-    }
-    // (the engine's work beside its weights and its sequences: what the plan counts it at. A draft model's is planned apart)
-    if !model {
-        let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
-        // (a model with recurrent states: its copies of them are among all its buffers, and are of the sequences' bytes)
-        let kinds: &[&str] = if e.desc().states.is_empty() { &["a step's rows'", "all its"] } else { &["a step's rows'"] };
-        for (what, (made, planned)) in kinds.iter().zip(e.step_room(users)) {
-            println!("{} {case}: {what} buffers, {:.1} MiB, of {:.1} the plan counts", if made <= planned { "PASS" } else { "FAIL" }, mib(made), mib(planned));
-            if made > planned {
-                return err(format!("usercheck {case} {flag}: {what} buffers take more than a plan counts for them"));
-            }
-        }
-    }
-    // (a lookup's rounds here are printed and held to nothing: a random model seldom repeats itself, and whether a guess runs then turns on the times the steps took. The parts above whose guesses are
-    // given hold their own counts. A draft model guesses every round)
-    if model && rounds == 0 {
-        return err(format!("usercheck {case} {flag}: no round was drafted"));
-    }
-    println!("PASS usercheck {case} {flag}");
     Ok(())
 }
 
@@ -12954,6 +12470,18 @@ impl Routers {
             return err(format!("{label}: {} blocks of experts in the description, {} layers of the executor's with experts", blocks.len(), layers.len()));
         }
         Ok(Routers(layers.into_iter().zip(blocks).collect()))
+    }
+
+    /// The lead of the last of the `k` experts layer `layer`'s router picks on input `x` over the first it leaves out, by what it ranks them.
+    #[cfg(feature = "dev")]
+    pub(crate) fn last_lead(&self, layer: usize, x: &[f32], k: usize) -> Result<f32> {
+        let (m, p) = self.0.get(&layer).ok_or_else(|| Error(format!("layer {layer}: no router of a block of experts")))?;
+        let mut rank = crate::runtime::reference::ffn::route_of(m, p, x, 0, None)?.rank;
+        rank.sort_by(|a, b| b.total_cmp(a));
+        match (rank.get(k.wrapping_sub(1)), rank.get(k)) {
+            (Some(a), Some(b)) => Ok(a - b),
+            _ => err(format!("layer {layer}: {k} of {} experts", rank.len())),
+        }
     }
 
     /// How far apart choices `own` and `other` of one token are on the router input `x` of layer `layer` (`ffn::margin_between` on its ranks, unsigned); a
@@ -15015,7 +14543,8 @@ fn replies_digest(tokens: &[Vec<u32>], logits: &[Vec<u32>]) -> String {
 /// must be the reference with prompts one a pass, and is counted with prompts together.
 ///
 /// With `--kv-host-memory GIB`: conversations that leave the GPU and come back from the host tier beside others, `users_from_host`.
-/// With `--draft K` (the draft heads' cases: qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41): `users_drafted`. With `--ref --dir DIR`: the rows held to
+/// With `--draft K` (the draft heads' cases: qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41): `users_drafted`; of those whose head follows every sequence of a step (qwen35, nemotron-h, and
+/// `all` of them): `users_looked_up`. With `--ref --dir DIR`: the rows held to
 /// the CPU reference, `users_ref`.
 pub fn users_check(a: &crate::args::Args) -> Result<()> {
     // (a flag of another command would else be passed over, and the check would pass without what was asked of it)
@@ -15056,6 +14585,10 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     if let Some(k) = a.flag("draft") {
         let k = k.parse().map_err(|_| Error(format!("--draft {k}: not a number")))?;
+        // (a joined head follows every sequence of the steps; the others draft one sequence alone)
+        if case == "all" || HEAD_CASES.contains(&case) {
+            return users_looked_up(case, level, users, a.num("tokens", 48usize)?, By::Head(k), a.flag("dir").map(Path::new));
+        }
         return users_drafted(case, level, users, tokens, k);
     }
     if let Some(limit) = crate::kv_host::asked(a).map_err(|r| Error(r.what))? {
@@ -15065,7 +14598,8 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         return written::users_cut_back(case, level, users);
     }
     if a.has("lookup") || a.has("draft-model") {
-        return users_looked_up(case, level, users, a.num("tokens", 48usize)?, a.has("draft-model"), a.flag("dir").map(Path::new));
+        let by = if a.has("draft-model") { By::Model } else { By::Lookup };
+        return users_looked_up(case, level, users, a.num("tokens", 48usize)?, by, a.flag("dir").map(Path::new));
     }
     // (--ctx plan: the random model at the context the planner gives it on this GPU, each prompt filling it to within half a chunk with its reply: the long-context check;
     // with --kv12 the plan made for 12-bit pages wherever the planner makes one (GLYD_KV=lossless asks for them, and GLYD_KV12_ALWAYS takes their plan also where a

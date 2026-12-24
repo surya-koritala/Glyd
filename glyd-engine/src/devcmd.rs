@@ -48,6 +48,8 @@
 //!   glyd-engine draftcheck [CASE[:LEVEL] ...]   the draft heads (src/dynamic/head.rs) on small random models: a head's passes against its CPU reference, and a run that drafts against plain steps
 //!   glyd-engine headkeep MODEL PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7]   how many of its draft head's first, second and third guesses the model in MODEL keeps, by kind of prompt
 //!   glyd-engine headcost MODEL PROMPTS.json [--users 1,4,8,16] [--steps 64] [--model]   the time of one pass of its draft head for several users, and (--model) of the model's own step
+//!   glyd-engine textways MODEL PROMPTS.json [--loads a:16] [--tokens 128] [--worst 12]   replies read again whole, in passes and a token a step: which way stands apart, and where
+//!   glyd-engine headusers MODEL PROMPTS.json [--loads chat:1,4,8,16] [--k 1,2,auto] [--rounds 2] [--prompts-first] [--score]   several users at once through the scheduler, by plain steps and with the draft head following them all, in turn
 //!   glyd-engine pack MODEL OUT --layout hummingbird --usage FILE [--threads N]   a mixture of experts the description builder maps (Kimi-K3, DeepSeek-V4, GLM-5.3, Muse Spark, Qwen4, the described layers' Flint) at the
 //!                                                             hummingbird level (src/hb_pack.rs): each expert's bits from FILE's counts (calibrate-experts), its rows coded in Rust, the rest copied
 //!   glyd-engine pack MODEL OUT --layout hummingbird --codes DIR [--threads N]   Nemotron 3 Super at the Hummingbird level (src/hbpack.rs): its routed experts' neuron rows from the export in DIR (nemotron_hbr.py --export) in codebook rows of 3 and 2 bits,
@@ -284,6 +286,8 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "draftcheck" => glyd_engine::dynamic::head::check(&a),
         "headkeep" => glyd_engine::dynamic::head::keep(&a),
         "headcost" => glyd_engine::dynamic::head::cost(&a),
+        "headusers" => glyd_engine::dynamic::follow_speed(&a),
+        "textways" => glyd_engine::dynamic::ways::cmd(&a),
         "servecheck" => glyd_engine::dynamic::qwen4x::serve_check(&a),
         "servescore" => glyd_engine::dynamic::qwen4x::serve_score(&a),
         "swapcheck" => glyd_engine::swapcheck::run(a),

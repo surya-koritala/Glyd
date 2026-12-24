@@ -751,11 +751,11 @@ impl Dyn {
     fn host_groups(&self) -> Option<Vec<(usize, Vec<(usize, RingForm)>)>> {
         let pg = self.paged.as_ref()?;
         let mut groups: Vec<(usize, Vec<(usize, RingForm)>)> = (0..pg.pages.groups()).map(|g| (pg.pages.covers(g) / BLOCK, Vec::new())).collect();
-        for (r, ring) in self.big.d.rings.iter().enumerate() {
+        for (r, ring) in self.every_ring().enumerate() {
             if self.ring_cap[r] == 0 {
                 continue;
             }
-            let form = match self.lossless.as_ref().and_then(|x| x.rings[r].as_ref()) {
+            let form = match self.lossless.as_ref().and_then(|x| x.rings.get(r)?.as_ref()) {
                 Some(rp) => {
                     let page = crate::fold::kv_page_bytes(rp.geom.heads, rp.geom.dim, rp.geom.arena).ok()? as usize;
                     RingForm::Twelve { page, image: rp.image, heads: rp.shape.heads * rp.shape.channels / 128 }
