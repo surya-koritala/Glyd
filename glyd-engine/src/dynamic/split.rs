@@ -563,6 +563,15 @@ pub enum Run {
 }
 
 impl Run {
+    /// Whether its replies are guessed ahead by a draft model or a head of the model.
+    pub fn drafts(&self) -> bool {
+        match self {
+            Run::One(e) => e.drafting(),
+            Run::Split(e) => e.drafting(),
+            Run::Tp(_) => false,
+        }
+    }
+
     /// One GPU where `cuts` is empty, else `Split::with`'s stages (`devices`: one more than cuts; a device may repeat), each made by `make`.
     pub fn new(nl: usize, eos: Vec<i64>, cuts: &[usize], devices: &[i32], o: &Opts, make: MakeStage) -> Result<Run> {
         if cuts.is_empty() {

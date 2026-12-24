@@ -1186,7 +1186,7 @@ pub(crate) struct StepRoom {
     kv_heads: usize,
     /// A chunk's activations and the largest matrix as a long prompt's product decodes it.
     chunk: u64,
-    /// What a round of one sequence's guesses keeps to go back in (`super::verify_sizes`), made at the first.
+    /// The parts kernel's partial sums of a round of one sequence's guesses. What it keeps to go back in, for a model with recurrent states, a plan counts apart (`super::guess_room`).
     round: u64,
     guesses: Guesses,
 }
@@ -1225,7 +1225,7 @@ impl StepRoom {
             calls: super::attn::calls_of(attns()),
             kv_heads: attns().filter(|a| a.lib_decode()).map(super::AttnOp::kv_heads).max().unwrap_or(1),
             chunk: (d.widths.iter().sum::<usize>() * chunk * 2 + widest) as u64,
-            round: super::verify_sizes(d, 0..d.layers.len()).bytes(d) as u64,
+            round: StepRoom::parts(d.heads(), super::VERIFY_ROWS) as u64,
             guesses: Guesses::of(d, if may_hold_more(d) { crate::skinny::MOST_ROWS } else { EXACT_ROWS }),
         }
     }

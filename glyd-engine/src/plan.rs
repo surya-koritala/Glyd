@@ -1736,6 +1736,11 @@ pub const CONTEXT_FLOOR: u64 = 768 << 20;
 /// not refused but paged into system memory, which makes the run many times slower. A first figure, to be set from a measurement on a Windows GPU (the testing phase), not from one.
 pub const WDDM_EXTRA: u64 = 1 << 30;
 
+/// The part of what a plan keeps free that the room of a round of guesses may take, one in so many of it as it is before the room is taken: on a card that the plan fills, where the room would
+/// take the conversations' memory (`sizing::guessed_or_plain`). Qwen3.8-27B's room is 162 of 768 MiB. It came out of there before a plan counted it: a card planned as a 16 GB one had
+/// 1,656 MiB free at ready and 1,492 once a reply that ran alone had been guessed ahead.
+pub const KEPT_FOR_GUESSES: u64 = 4;
+
 static WDDM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Says that a GPU of this computer runs under WDDM (dev.rs `Dev::probe_all` sets it): every plan then keeps `WDDM_EXTRA` more free.
@@ -2690,6 +2695,9 @@ pub struct LoadPlan {
     /// Activations and workspaces of the engine, and a draft model's memory.
     pub work: u64,
     pub draft: u64,
+    /// Of `work`, the room in which a round of guessed tokens is checked and gone back in (`dynamic::guess_room`), which the loader makes at the start. 0 where the model needs none, where
+    /// its replies are not to be guessed ahead, and where the GPU has it neither beside the conversations nor in what it keeps free (the start then says that no reply is guessed ahead).
+    pub guesses: u64,
     /// What the GPU keeps free (`reserve_of`), and the free memory and the GPU the plan was made for.
     pub reserve: u64,
     pub free: u64,
@@ -5927,6 +5935,8 @@ pub mod sizing {
         /// else every one of them holds it.
         pub fewer: bool,
         pub draft: u64,
+        /// Of every chunk's work, the room of a round of guesses (`LoadPlan::guesses`; `Needs::guessing`).
+        pub guesses: u64,
         /// The prompt chunks the engine runs, each with its work (activations and workspaces), the first preferred: the plan takes the first the room left holds, else
         /// the last, whose work every plan keeps room for.
         pub chunks: Vec<(usize, u64)>,
@@ -6026,7 +6036,46 @@ pub mod sizing {
         }
     }
 
+    /// The room of a round of guesses that the plan of `a` has for the model `low` (`dynamic::guess_room`): none where no reply is guessed ahead, by what is asked (`--no-draft`,
+    /// `--exact-replies`) or for a model that writes none (an embedding model, a reranker).
+    pub(crate) fn guess_room(a: &Args, low: &crate::dynamic::ModelDesc) -> u64 {
+        let none = a.has("no-draft") || crate::dynamic::exact() || crate::runtime::context::Context::current().embedding.get().is_some();
+        if none {
+            0
+        } else {
+            crate::dynamic::guess_room(low)
+        }
+    }
+
+    /// The plan with the room of a round of guesses, `guessed`, where that room takes little that a reply needs more: as many users as `plain`, the plan without it, no more layers in the
+    /// computer's memory, `plain`'s context or at least the one a plan keeps before it takes a lower level (`PREFERRED_CTX`), and at most one part in `GUESS_SHARE` of the memory for the
+    /// conversations. Else `plain` with the `room` bytes out of what it keeps free, where they are at most its part of that (`KEPT_FOR_GUESSES`), and without them where they are more:
+    /// guessing ahead refuses no model and lowers no level.
+    fn guessed_or_plain(guessed: Option<LoadPlan>, mut plain: LoadPlan, room: u64) -> LoadPlan {
+        let there = |p: &LoadPlan| p.spread.as_ref().map_or(0, |s| s.dense);
+        let worth = |g: &LoadPlan| {
+            g.users >= plain.users
+                && there(g) <= there(&plain)
+                && (g.context >= plain.context || g.context >= crate::plan::PREFERRED_CTX)
+                && plain.kv.saturating_sub(g.kv) <= plain.kv / crate::dynamic::GUESS_SHARE as u64
+        };
+        if let Some(g) = guessed.filter(worth) {
+            return g;
+        }
+        if !plain.kv12 && room <= plain.reserve / crate::plan::KEPT_FOR_GUESSES {
+            plain.guesses = room;
+            plain.work += room;
+            plain.reserve -= room;
+        }
+        plain
+    }
+
     impl Needs {
+        /// The same with `room` more of work for a round of guesses, whatever the chunk.
+        pub(crate) fn guessing(&self, room: u64) -> Needs {
+            Needs { guesses: room, chunks: self.chunks.iter().map(|&(c, w)| (c, w + room)).collect(), ..self.clone() }
+        }
+
         /// The keys and values of `seqs` sequences at `ctx` tokens: each one's, and what the 12-bit pages take once whatever the sequences (`Once`).
         pub(crate) fn kv(&self, seqs: u64, ctx: usize) -> u64 {
             seqs * (self.per_seq + ctx as u64 * self.per_token.max(1)) + self.once.at(ctx)
@@ -6060,6 +6109,7 @@ pub mod sizing {
                 kv12: self.twelve(),
                 work: chunk.1,
                 draft: self.draft,
+                guesses: self.guesses,
                 reserve: reserve_of(free),
                 free,
                 gpu: gpu.to_string(),
@@ -6133,6 +6183,7 @@ pub mod sizing {
             users: users.max(1),
             fewer: true,
             draft: 0,
+            guesses: 0,
             chunks: [first, 2048, 1024, 512].into_iter().filter(|&c| c <= first).map(|c| (c, of(c))).collect(),
             want: CTX_WANT.min(cfg.max_pos),
             least: CTX_MIN,
@@ -6662,6 +6713,7 @@ pub mod sizing {
                 users,
                 fewer: true,
                 draft,
+                guesses: 0,
                 // (the engine's work, and its vision tower's room where it reads images)
                 chunks: vec![(self.chunk, self.work(users, served && draft == 0, self.steps.1, twelve) + self.tower)],
                 want: LOSSY_CTX,
@@ -7158,7 +7210,11 @@ pub mod sizing {
         // take, by its attention kinds: those rings at the pages' bytes a token, the others bf16, and what their pools spend once; taken by `one_gpu_pages`' rule)
         let twelve = twelve_pages(a) && draft == 0 && !lv.rings12.is_empty();
         let (n, pages) = (lv.needs(layout, users, false, served(a), draft), twelve.then(|| lv.needs(layout, users, true, served(a), draft)));
-        let fitted = one_gpu_pages(&n, pages.as_ref(), free, asked, gpu);
+        // (with the room of a round of guesses where it is worth it (`guessed_or_plain`). The 12-bit pages are not guessed ahead)
+        let room = lv.layers.as_ref().map_or(0, |l| guess_room(a, &l.low));
+        let guessing = (room > 0).then(|| n.guessing(room));
+        let fitted = one_gpu_pages(&n, pages.as_ref(), free, asked, gpu)
+            .map(|p| guessed_or_plain(guessing.as_ref().and_then(|g| one_gpu_pages(g, pages.as_ref(), free, asked, gpu).ok()), p, room));
         // (the flags of the experts in the computer's memory: refused for a description with none)
         let not_here = |flag: &str| {
             Refusal::new(format!("{flag}: {name} has no experts to keep in the computer's memory"), "It is for a model with experts, which it keeps there")
@@ -7215,10 +7271,13 @@ pub mod sizing {
             match cut.ram_refused {
                 // (none may be there at this level (looped depth; a lossless level of matrices released in FP8): the computer's memory is not what it lacks)
                 Some(why) => dense_why = Some((why.to_string(), false)),
-                None => match dense_in_ram(&n, pages.as_ref(), &cut.ram, free, asked, gpu, t.ordinal, host, served(a)) {
-                    Ok(p) => return Ok(p),
-                    Err(why) => dense_why = Some((why, true)),
-                },
+                None => {
+                    let there = |x: &Needs| dense_in_ram(x, pages.as_ref(), &cut.ram, free, asked, gpu, t.ordinal, host, served(a));
+                    match there(&n) {
+                        Ok(p) => return Ok(guessed_or_plain(guessing.as_ref().and_then(|g| there(g).ok()), p, room)),
+                        Err(why) => dense_why = Some((why, true)),
+                    }
+                }
             }
         }
         fitted.map_err(|s| {
@@ -7580,6 +7639,7 @@ pub mod sizing {
             // (each stage its engine's work: a GPU named twice works for two; the first stage's the vision tower's room too, `LevelOf::tower`)
             work: devices.len() as u64 * lv.staged_work(seqs) + lv.tower,
             draft: 0,
+            guesses: 0,
             reserve: used.iter().map(|t| reserve_of(t.free)).sum(),
             free: used.iter().map(|t| t.free).sum(),
             gpu: used.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "),
@@ -8635,6 +8695,7 @@ pub mod sizing {
             kv12: false,
             work: work * cache.devices.len() as u64 + tower,
             draft: 0,
+            guesses: 0,
             reserve: floor * gpus.len() as u64,
             free: gpus.iter().map(|t| t.free).sum(),
             gpu: gpus.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "),
@@ -9672,6 +9733,8 @@ pub mod sizing {
             kv12: pages,
             work,
             draft: 0,
+            // (this route's loader turns no guessing on: `cli::open_dynamic`)
+            guesses: 0,
             reserve: used.len() as u64 * crate::plan::CONTEXT_FLOOR,
             free,
             gpu: used.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "),
@@ -9853,6 +9916,7 @@ pub mod sizing {
                 users,
                 fewer,
                 draft: 0,
+                guesses: 0,
                 chunks: vec![(2048, 0)],
                 want: 1 << 20,
                 least: 16,
@@ -10165,6 +10229,7 @@ mod tests {
             kv12: false,
             work: 0,
             draft: 0,
+            guesses: 0,
             reserve: 0,
             free: 0,
             gpu: String::new(),
