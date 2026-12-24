@@ -5,8 +5,11 @@
 //! glyd.json (the weights themselves for a lossless layout, the decoded ones for a lossy one), so a change to a decoder that reads an old file to other bytes fails here.
 //! `the_current_packer_writes_the_released_files` is the other direction: the packer of this glyd, run on the same tiny checkpoint, writes the fixtures' files byte for byte;
 //! a deliberate change of a layout's bytes fails it, and wants a new format version (and a new fixture) rather than an edit of the old.
+//! A block layout's bytes are two things: where a run's codes and scale are put, which its name in glyd.json promises and every glyd reads by, and which codes and scale a run
+//! is given, its fit (a pack's "fit" in glyd.json: `pack::fit_of`). `the_block_layouts_are_the_released_ones` holds the first for every fixture, whatever its fit; the test above holds the second for the
+//! fixtures of this glyd's own fit, and wants one for each block layout. A new fit is a new number and new fixtures; the old ones stay, and go on being read.
 //!
-//! The fixtures: `main-NAME` hold what no release's `glyd pack` writes of the tiny dense checkpoint (the row layouts i6r, i5r and i4r; a Hummingbird save with its codebook rows c3r and c2r;
+//! The fixtures: `main-NAME` hold what no release's `glyd pack` writes of the tiny dense checkpoint (the block layouts at this glyd's fit; the row layouts i6r, i5r and i4r; a Hummingbird save with its codebook rows c3r and c2r;
 //! glyd-v7 at penguin and the exact four-bit i4x, which `glyd-engine pack` writes for Gemma 4 alone, the second from the tiny dense checkpoint trained to four bits, `tiny_source_as`), made
 //! by this glyd (`write_pack_sources`): they say what a decoder must keep reading; the release that first writes each replaces them with its own. `v0.33.1-LAYOUT` was written
 //! by the `glyd pack` of release 0.33.1 (the tiny checkpoint `tiny_source` writes, `--layout LAYOUT`). `v1-0.27.0-mma` and `v2-0.27.0-mma` are a glyd-v1 save of one matrix
@@ -279,8 +282,57 @@ fn a_changed_byte_of_a_committed_pack_is_refused() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// The fit that made a fixture's packs, by their entries in its glyd.json (`pack::fit_of`): 1 where they name none.
+fn fit_of(dir: &Path) -> u64 {
+    let m = json::parse(&std::fs::read_to_string(dir.join("glyd.json")).unwrap()).unwrap();
+    let mut fits: Vec<u64> =
+        m.get("packs").and_then(Value::as_object).unwrap().iter().map(|(_, e)| e.get("fit").and_then(Value::as_u64).unwrap_or(1)).collect();
+    fits.dedup();
+    assert_eq!(fits.len(), 1, "{}: packs of several fits", dir.display());
+    fits[0]
+}
+
+/// The codes and the scales of every block pack of the fixtures, laid out by this glyd, are the bytes their files hold: the layouts are the released ones, whichever fit chose the codes.
+#[test]
+fn the_block_layouts_are_the_released_ones() {
+    let mut seen = HashSet::new();
+    for (name, dir) in fixtures() {
+        let m = json::parse(&std::fs::read_to_string(dir.join("glyd.json")).unwrap()).unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        for (key, e) in m.get("packs").and_then(Value::as_object).unwrap() {
+            let layout = e.get("layout").and_then(Value::as_str).unwrap().to_string();
+            if !matches!(layout.as_str(), "i6" | "i5" | "i4" | "i4x" | "i3") {
+                continue;
+            }
+            let [data, blocks, base] = ["data", "blocks", "block_base"].map(|b| {
+                let (f, t) = ck.get(&format!("{}{b}", pack_key(key, e))).unwrap_or_else(|| panic!("{name}: {key} has no {b}"));
+                f.read(t).unwrap()
+            });
+            let (shape, tiers) = (u64s(e.get("shape")).unwrap(), u64s(e.get("tiers")).unwrap());
+            let block_base = base.as_chunks::<4>().0.iter().map(|x| i32::from_le_bytes(*x)).collect();
+            let p = pack::Tiered {
+                rows: shape[0] as usize,
+                cols: shape[1] as usize,
+                data,
+                blocks,
+                block_base,
+                tiers: [tiers[0] as u32, tiers[1] as u32, tiers[2] as u32],
+            };
+            assert!(
+                pack::laid_again(&p).unwrap_or_else(|| panic!("{name}: {key} is not its shape's")) == p,
+                "{name}: {key}'s codes are not laid out as the release's"
+            );
+            seen.insert((layout, name.starts_with("v0.33.1-")));
+        }
+    }
+    for l in ["i6", "i5", "i4", "i3"] {
+        assert!(seen.contains(&(l.to_string(), true)), "no released pack of {l} was read");
+    }
+}
+
 /// The packer of this glyd writes the tiny checkpoint's packs as each release's fixture holds them (the weights' files, byte for byte; glyd.json's packs and
-/// tensors; not its `glyd` or `source`, which name the saving glyd and where the checkpoint was).
+/// tensors; not its `glyd` or `source`, which name the saving glyd and where the checkpoint was). A block layout's fixture of an earlier fit is not this packer's to write
+/// (`the_block_layouts_are_the_released_ones` holds its layout); each block layout has one of this fit.
 #[test]
 fn the_current_packer_writes_the_released_files() {
     let tmp = std::env::temp_dir().join(format!("glyd-pack-compat-src-{}", std::process::id()));
@@ -288,13 +340,17 @@ fn the_current_packer_writes_the_released_files() {
     let src = tmp.join("src");
     tiny_source(&src);
     let source = Source::find(src.to_str().unwrap()).unwrap();
-    let mut checked = 0;
+    let mut checked = Vec::new();
     for (name, dir) in fixtures() {
-        // (a release's: vX.Y.Z-LAYOUT; v1-, v2- and v5- name the format of an earlier glyd's save, made by this one as that glyd wrote it)
-        let release = name.split_once('-').is_some_and(|(v, _)| v.starts_with('v') && v.matches('.').count() == 2);
+        // (a release's: vX.Y.Z-LAYOUT, or main-LAYOUT until one writes it; v1-, v2- and v5- name the format of an earlier glyd's save, made by this one as that glyd wrote it)
+        let release = name.split_once('-').is_some_and(|(v, _)| v == "main" || v.starts_with('v') && v.matches('.').count() == 2);
         let Some(layout) = LAYOUTS.iter().find(|(l, _)| release && name.ends_with(&format!("-{l}"))).map(|(_, l)| *l) else {
             continue;
         };
+        let bits = [(Layout::Int6, 6), (Layout::Int5, 5), (Layout::Int4, 4), (Layout::Int3, 3)].iter().find(|(l, _)| *l == layout).map(|(_, b)| *b);
+        if bits.is_some_and(|b| fit_of(&dir) != pack::fit_of(b)) {
+            continue;
+        }
         let out = tmp.join(&name);
         save(&source, &out, 2, SHARD_BYTES, true, layout).unwrap_or_else(|e| panic!("{name}: {e}"));
         for f in std::fs::read_dir(&dir).unwrap() {
@@ -312,9 +368,11 @@ fn the_current_packer_writes_the_released_files() {
                 assert!(std::fs::read(f.path()).unwrap() == std::fs::read(out.join(&file)).unwrap(), "{name}: {file} is not the bytes the release wrote");
             }
         }
-        checked += 1;
+        checked.push(layout);
     }
-    assert!(checked >= 7, "only {checked} fixtures of a release's packer were found");
+    for (l, layout) in LAYOUTS {
+        assert!(checked.contains(layout), "no fixture holds what this glyd's packer writes in {l}");
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -372,7 +430,7 @@ fn scrub(out: &Path, names: &[&Path]) {
     std::fs::write(path, text).unwrap();
 }
 
-/// The `main-*` fixtures (each where `new` says it is not there yet): the tiny dense checkpoint with its o_proj and down_proj in each row layout (the save at the block layout of the same bits); a
+/// The `main-*` fixtures (each where `new` says it is not there yet): the tiny dense checkpoint in each block layout at this glyd's fit; the same with its o_proj and down_proj in each row layout (the save at the block layout of the same bits); a
 /// Hummingbird save from a synthetic export of two experts (one at three bits, c3r; one at two, c2r) beside a dense linear at six bits; the tiny dense checkpoint at penguin as Gemma 4's
 /// lossless repos are saved (glyd-v7 at `mma`, every pack read as saved: `save_penguin`); and its four-bit-trained form at the exact four-bit layout, as Gemma 4's
 /// quantization-aware checkpoints are saved at wren (glyd-v7, `i4x`).
@@ -386,6 +444,13 @@ fn main_fixtures(tmp: &Path, new: &dyn Fn(&str) -> bool) {
         }
         save_planned(&source, &out, 2, SHARD_BYTES, block, &plan_of(&src, Some(name))).unwrap();
         scrub(&out, &[&src, tmp]);
+    }
+    for (name, block) in [("i6", Layout::Int6), ("i5", Layout::Int5), ("i4", Layout::Int4), ("i3", Layout::Int3)] {
+        let out = Path::new(FIXTURES).join(format!("main-{name}"));
+        if new(&format!("main-{name}")) {
+            save(&source, &out, 2, SHARD_BYTES, true, block).unwrap();
+            scrub(&out, &[&src, tmp]);
+        }
     }
     if new("main-penguin") {
         let out = Path::new(FIXTURES).join("main-penguin");

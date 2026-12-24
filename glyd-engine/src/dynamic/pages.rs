@@ -170,6 +170,18 @@ impl Ledger {
     }
 }
 
+/// What `glyd-engine usercheck CASE --cut-back` counts: the sequences cut back to go on within the tokens they hold (`Dyn::resume`), the entries of sliding groups the steps read, those of
+/// them that held a token no step had written (`Pages::unwritten`), and the blocks given up for guessed tokens that were not kept, which a growth would have taken again, empty
+/// (`Pages::span_from`).
+#[cfg(feature = "dev")]
+pub(crate) static CUT_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "dev")]
+pub(crate) static WINDOW_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "dev")]
+pub(crate) static LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "dev")]
+pub(crate) static UNWRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// One layer group's pool.
 struct Pool {
     /// Tokens behind the newest a step may read (the window and a chunk); None: every token (full attention).
@@ -204,6 +216,8 @@ struct Pool {
     /// came back: `comes_back`), and each block whose bytes were copied to the host with its name while this pool kept it (not copied again as it goes).
     hosted: bool,
     leaving: Vec<(u32, u128, usize, bool)>,
+    /// The tokens its sequence held already when each block was taken for it (0 where a copy filled it): those of them that are the block's no step writes there (`unwritten`).
+    held: Vec<usize>,
     at: usize,
     sent: Vec<bool>,
     /// How often each block was asked for, and the names that left the pool: which blocks a step waits for the copy of (`comes_back`). And of the names that left,
@@ -276,6 +290,7 @@ impl Pool {
             hit: 0,
             hosted: false,
             leaving: Vec::new(),
+            held: vec![0; n as usize],
             at: 0,
             sent: vec![false; n as usize],
             asked: vec![Asked::Once; n as usize],
@@ -333,6 +348,7 @@ impl Pool {
         };
         self.refs[b as usize] = 1;
         self.kept[b as usize] = false;
+        self.held[b as usize] = 0;
         self.hit = self.hit.max(std::mem::take(&mut self.fence[b as usize]));
         Some(b)
     }
@@ -557,17 +573,36 @@ impl Pages {
                     self.mark(slot, g, b);
                 }
             }
+            #[cfg(feature = "dev")]
+            LEFT_OUT
+                .fetch_add((lo.max(self.floor[slot][g])..from).filter(|&b| self.tabs[slot][g][b] == 0).count() as u64, std::sync::atomic::Ordering::Relaxed);
             for b in from..hi {
                 if self.tabs[slot][g][b] == 0 {
                     // (the token the block is taken for: the passes write a prompt's blocks in that order, and the host tier's copies go in it)
                     self.pools[g].at = b * self.pools[g].covers;
-                    self.tabs[slot][g][b] = self.pools[g].take().expect("counted above");
+                    let blk = self.pools[g].take().expect("counted above");
+                    self.pools[g].held[blk as usize] = n;
+                    self.tabs[slot][g][b] = blk;
                     self.mark(slot, g, b);
                 }
             }
             self.pools[g].at = 0;
         }
         true
+    }
+
+    /// How many of the entries a step of sequence `slot` from its token `n` on reads in its sliding groups (`slack` as `shrink`'s) hold a token no step has written, and how many it
+    /// reads: entries with no block, and those whose block the sequence was given when it was past that token (`held`). Every one is a fault (`glyd-engine usercheck CASE --cut-back`
+    /// counts them).
+    pub fn unwritten(&self, slot: usize, n: usize, slack: usize) -> (usize, usize) {
+        let of = |p: &Pool, tab: &[u32]| {
+            let first = p.keep.map_or(0, |k| (n + 1).saturating_sub(k.saturating_sub(slack)));
+            let bad = |b: usize| tab[b] == 0 || p.held[tab[b] as usize] > first.max(b * p.covers);
+            let read = first / p.covers..n.div_ceil(p.covers);
+            (read.clone().filter(|&b| bad(b)).count(), read.len())
+        };
+        let sliding = self.pools.iter().zip(&self.tabs[slot]).filter(|(p, _)| p.keep.is_some() && p.covers == BLOCK);
+        sliding.map(|(p, tab)| of(p, tab)).fold((0, 0), |a, x| (a.0 + x.0, a.1 + x.1))
     }
 
     /// The table entries sequence `slot` holds in each group among the blocks of its first `upto` tokens, and its floor in each (R4d: what a swap copies, and what `restore`
@@ -2356,6 +2391,27 @@ mod tests {
                 assert!(p.table(0, 1)[(n + 1 - window) / BLOCK..=n / BLOCK].iter().all(|&b| b != 0), "the window behind token {n}");
             }
         }
+    }
+
+    /// A block given to a sequence that is past its first tokens is one no step writes those to: a step that reads one of them is counted, and so is an entry with no block. Not one
+    /// that reads the tokens written since alone.
+    #[test]
+    fn a_read_of_what_no_step_wrote_is_counted() {
+        let (window, chunk) = (32, 16);
+        let mut p = Pages::new(&[16, 16], &[None, Some(window + chunk)], 1, 256);
+        // (as the passes go: each writes from where the last ended)
+        for at in (0..96).step_by(chunk) {
+            assert!(p.grow_from(0, at, at + chunk, chunk));
+            assert_eq!(p.unwritten(0, at, chunk).0, 0);
+        }
+        p.release(0);
+        // (a sequence said to hold 40 tokens, which has had no block until now)
+        assert!(p.grow_from(0, 40, 56, chunk));
+        assert_eq!(p.unwritten(0, 55, chunk), (2, 3), "tokens 24 to 39 are read, of the second block and the third");
+        assert!(p.grow_from(0, 56, 72, chunk));
+        assert_eq!(p.unwritten(0, 70, chunk), (1, 3), "token 39 is read");
+        assert_eq!(p.unwritten(0, 71, chunk), (0, 3), "from token 40 on");
+        assert_eq!(p.unwritten(0, 40, chunk), (3, 3), "the first entry has no block any more");
     }
 
     /// A sequence that begins as another does names that one's full blocks and holds them with it: they stay while either holds them, the other's end or cut gives back only
