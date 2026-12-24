@@ -1487,12 +1487,13 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   nothing: prompt lookup is off, the model's own draft head is left out, and a model that has a draft model needs `--no-draft` beside it. A server whose model
   it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
   `--no-draft` turns drafting off for every request.
-  The drafts are a draft model's where there is one; else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout and Nemotron 3), which the
+  The drafts are a draft model's where there is one; else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
   server loads at every level but penguin (where it does not yet, and says so). Where `--context` says how long a conversation is, that is held first and the
   head loaded where there is room beside it; where it does not, the head has its room before the context grows over the GPU, down to 8,192 tokens a user, and
   the plan says what the context would be without it. The head takes memory: on a GPU the model and its conversations fill, each conversation is shorter with
   it than without, and `--no-draft` leaves it out and gives the room back. It guesses for every user at once, as many tokens as its guesses so far and the
-  times of the steps say pay; on a model with experts these can make a step of several users more than 16 rows (above). Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
+  times of the steps say pay; on a model with experts these can make a step of several users more than 16 rows (above). Qwen4's guesses only for a request that runs alone, since a guess
+  cannot yet be taken back in its n-gram memory beside other requests; while several run nothing is guessed. Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
   are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone;
   a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted.
@@ -2031,9 +2032,9 @@ KV cache made smaller while another program wants the GPU's memory). It is one m
 two ways by what the model is, and refused in words for the models neither way holds (below). It is off by default, and a server without it runs as
 it did.
 
-Where it is: on NVIDIA GPUs. The CPU backend and a Mac's GPU (Metal) do not have the mode: nothing there checks that a reply is the reply
-alone, so `serve` and `run` with it are refused before the model is loaded, with the backend's name and the setting to leave out. Versions up to
-v0.43.0 started there, said `Exact replies:` and answered `"exact_replies": true` in `/v1/glyd/info`.
+Where it is: on NVIDIA GPUs, and on a Mac's GPU (Metal: On a Mac's GPU, below). The CPU backend does not have the mode: nothing there checks that
+a reply is the reply alone, so `serve` and `run` with it are refused before the model is loaded, with the backend's name and the setting to leave
+out. Versions up to v0.43.0 started on both, said `Exact replies:` and answered `"exact_replies": true` in `/v1/glyd/info`, with nothing to hold it.
 
 Who reads what: `serve` and `service` take the flag, the variable `GLYD_EXACT_REPLIES` (1, true, yes or on) and the config file's
 `exact_replies = true`, in `[global]` or a model's section, a flag over the variable and the variable over the file, as every setting
@@ -2077,6 +2078,12 @@ read a prompt in chunks of one length and hold a context of one length: a row's 
 whole matrix does. Without the mode a slice is cut to fill its GPU, and its sums can differ from one GPU's in their last bits. A model
 whose matrices are held as released in FP8 is refused where they are sliced across the GPUs (its layers cut over them, `--split`, run), as
 the product of that format cuts its sums by the rows it is given. A cluster's machines (`glyd cluster`) do not take the flag.
+
+**On a Mac's GPU** every token, a prompt's too, is computed by the kernels a reply's row takes, which add in one order however many rows they are
+given, and its attention adds as its own position says. So requests are batched, prompts are read beside replies, and a next turn goes on from the
+whole conversation that is kept, its reply too, with the same bits. Prompts are read slower, as their own kernels are not used. When the model
+loads, the server reads a prompt of 150 tokens whole, in parts and beside another sequence, and refuses the mode in words if one bit differs. Longer
+conversations, up to about 3,000 tokens, have been compared bit for bit on an M2; other chips and longer ones have not.
 
 Both ways, a request sent back to wait and run again from its tokens reads its prompt as a prompt and each token it wrote a step, as it
 first ran (by default the tokens it wrote are read in one prompt pass, whose kernels can round otherwise); one swapped to the computer's
@@ -2507,8 +2514,8 @@ the model's server, so that nothing of it stays on the GPU.
 ### Requests at once and the prompt cache on a Mac (the Metal backend)
 
 On the Apple GPU each step decodes a token of up to eight sequences in one pass: the products, the norms and the MLPs run over the sequences
-together, and each sequence's attention reads its own keys and values. A sequence's numbers can differ in their last bits from those it gets
-alone (Exact replies, above).
+together, and each sequence's attention reads its own keys and values. Without `--exact-replies` a sequence's numbers can differ in
+their last bits from those it gets alone (Exact replies, above).
 
 A finished conversation stays in its slot (`--users` slots), in the memory the GPU and the computer share, so nothing is copied to keep it: its
 next turn goes on from the tokens it already ran, and a request that begins with the same system prompt as a kept or running one takes that

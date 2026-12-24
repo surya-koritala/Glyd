@@ -61,6 +61,11 @@ pub(super) fn joined(h: &ModelDesc) -> bool {
     matches!(h.first, Op::MtpIn { front: MtpFront::Joined { .. }, .. })
 }
 
+/// Whether a draft head's rows are each a token's of the model, which go on from the state the model left at it: a head of either form, not a block head.
+pub(super) fn by_rows(h: &ModelDesc) -> bool {
+    matches!(h.first, Op::MtpIn { front: MtpFront::Joined { .. } | MtpFront::Streams { .. }, .. })
+}
+
 /// The final norm of `d` as the last operation of its last layer, on every row of a pass into H, where the description leaves it to the LM head's rows
 /// (`ModelDesc::final_norm`, whose arithmetic `Op::NormAdd` is): the state a joined head reads is every row's (`state`), the model's and the head's own.
 pub(super) fn norm_rows(d: &mut ModelDesc) {

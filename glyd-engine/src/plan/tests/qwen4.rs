@@ -153,3 +153,97 @@ fn qwen4s_lines_agree_with_its_plan_on_the_laptop_and_the_apple_preset() {
     assert!(penguin.contains("the GPU here has 44.0 GiB free"), "{penguin}");
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
+
+/// The draft head the release ships, beside a server's plan of the whole model on one GPU: its matrices at the level's layout, its blocks' experts among them, its norms and mixer as they are, and
+/// the keys, values and pooled keys of its two blocks for every token the pools hold. Its guesses are checked in a pass of one sequence, so it takes no places for states. It never costs the plan a
+/// token of a context that was named; a GPU with less left has the plan without it, which says so, and `--no-draft` leaves it out.
+#[test]
+fn the_releases_draft_head_is_planned_beside_a_server() {
+    let (config, _) = recorded_release("Qwen4-35B-A3B");
+    let (c, layout, ctx) = (mc(&config), crate::weights::Layout::Int4, 8192usize);
+    let level = |words: &[&str]| {
+        let a = args(&[&["serve", "Qwen/Qwen4-35B-A3B", "--context", "8192"], words].concat());
+        sizing::level_of(&a, "Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B", layout, &c, None, None, Some(ctx)).unwrap_or_else(|r| panic!("{}", r.what))
+    };
+    assert!(level(&["--no-draft"]).head.is_none());
+    let lv = level(&[]);
+    let h = lv.head.clone().expect("a release with a head").expect("its bytes");
+    // (two blocks of 256 experts of 2,048 x 512 at 4.x bits are 0.42 GiB; the rest of the head a tenth)
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    assert!((0.45..0.60).contains(&gib(h.weights)), "{:.3} GiB", gib(h.weights));
+    assert!((1024..4096).contains(&h.per_token), "{} bytes a token", h.per_token);
+    assert!(!h.room.places() && !h.experts);
+    for users in [1usize, 4] {
+        let n = lv.needs(layout, users, false, true, 0);
+        let least = (60..400u64).map(|x| x << 27).find(|&free| sizing::one_gpu(&n, free, Some(ctx), "g").is_ok()).expect("a GPU that holds the model");
+        let (mut left, mut held) = (0, 0);
+        for free in (0..24).map(|x| least + (x << 27)) {
+            let p = sizing::one_gpu(&n, free, Some(ctx), "g").unwrap();
+            let w = sizing::head_first(p.clone(), &n, &h, 0, true);
+            assert!(w.gpu_total() <= free && (w.context, w.users, w.weights) == (p.context, p.users, p.weights), "{free}: {w:?}");
+            match &w.head {
+                Head::Held(x) => {
+                    assert!(x.places == 0 && x.bytes >= h.weights && x.instead_of.is_none(), "{x:?}");
+                    held += 1;
+                }
+                Head::Left(why) => {
+                    assert!(held == 0 && w.kv == p.kv, "{why}");
+                    left += 1;
+                }
+                Head::None => panic!("the plan says nothing of the head"),
+            }
+        }
+        assert!(left > 0 && held > 0, "{users} users: left out {left} times, held {held} times");
+    }
+}
+
+/// The pools the engine makes of such a plan's bytes (src/dynamic/rows.rs `page`: less the users' states and each group's block 0, the head's rings among them) hold a whole context in every group,
+/// the group of pooled keys too, whose block is as many tokens as its 16 entries stand for. A plan that is short of one block is refused only after the model is loaded. The head's block 0 counted as
+/// 16 tokens, as it is where every row is a token's, is such a plan.
+#[test]
+fn the_pools_of_a_plan_with_the_draft_head_hold_a_whole_context() {
+    let (config, _) = recorded_release("Qwen4-35B-A3B");
+    let (c, layout) = (mc(&config), crate::weights::Layout::Int4);
+    let d = crate::runtime::describe::describe_config(&c).unwrap();
+    for ctx in [4096usize, 5000, 9216, 32768] {
+        let a = args(&["serve", "Qwen/Qwen4-35B-A3B", "--context", &ctx.to_string()]);
+        let lv = sizing::level_of(&a, "Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B", layout, &c, None, None, Some(ctx)).unwrap_or_else(|r| panic!("{}", r.what));
+        let h = lv.head.clone().expect("a release with a head").expect("its bytes");
+        for users in [1usize, 4, 16] {
+            let n = lv.needs(layout, users, false, true, 0);
+            let least = (60..400u64).map(|x| x << 27).find(|&free| sizing::one_gpu(&n, free, Some(ctx), "g").is_ok()).expect("a GPU that holds the model");
+            // (from one whole context for all of them to one for each, and some room more)
+            let more = (users * ctx) as u64 * (n.per_token + h.per_token) + (4u64 << 30);
+            let short = |h: &sizing::HeadOf| -> (usize, Vec<String>) {
+                let (mut held, mut short) = (0, Vec::new());
+                for free in (0..=40).map(|x| least + more * x / 40) {
+                    let p = sizing::head_first(sizing::one_gpu(&n, free, Some(ctx), "g").unwrap(), &n, h, 0, true);
+                    if p.head.held().is_none() {
+                        continue;
+                    }
+                    held += 1;
+                    let most = p.context + lv.chunk + 16;
+                    let low = crate::dynamic::split::lowered_of(&c, most).unwrap();
+                    let head = crate::dynamic::split::lowered_head(&d, most).unwrap().expect("its head, lowered");
+                    assert!(head.rings.iter().any(|r| r.ratio > 1), "{:?}", head.rings);
+                    let sr = crate::dynamic::SeqRoom::beside(&low, &head.rings, p.context, lv.chunk);
+                    let (keep, all) = (vec![None; sr.per.len()], sr.least.iter().map(|l| l * users).collect::<Vec<_>>());
+                    let blocks = crate::dynamic::pool_blocks(sr.pool_budget(users, p.kv, 0), &sr.per, &sr.covers, &keep, &all, &sr.least);
+                    if blocks.iter().zip(&sr.covers).any(|(&b, &t)| b < p.context.div_ceil(t)) {
+                        short.push(format!("{} tokens, {free} bytes free: {blocks:?} blocks of {:?} tokens", p.context, sr.covers));
+                    }
+                }
+                (held, short)
+            };
+            let (held, missing) = short(&h);
+            assert!(held > 0, "{users} users at {ctx}: no plan with the head");
+            assert!(missing.is_empty(), "{users} users: {missing:?}");
+            if users == 1 {
+                assert!(
+                    !short(&sizing::HeadOf { zero: 16 * h.per_token, ..h.clone() }).1.is_empty(),
+                    "a head's block 0 of 16 tokens is not seen to be short at {ctx}"
+                );
+            }
+        }
+    }
+}

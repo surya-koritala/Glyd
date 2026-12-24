@@ -778,6 +778,16 @@ pub fn exact_way_taken() -> Option<ExactWay> {
 
 static EXACT_WAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// The way the model made ready now holds them (`exact_way_taken`): said by an engine of another kind than `Dyn`, a Mac's.
+#[cfg(target_os = "macos")]
+pub(crate) fn exact_way_is(way: ExactWay) {
+    let n = match way {
+        ExactWay::Batched => 1,
+        ExactWay::OneAPass => 2,
+    };
+    EXACT_WAY.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether this process's model holds exact replies: they were asked for (`exact`) and the engine took a way of holding them (`exact_way_taken`). What a
 /// server says of itself.
 pub(crate) fn exact_held() -> bool {
@@ -1317,6 +1327,10 @@ pub(crate) struct HeadRoom {
     /// The width of its activations that a step's rows alone have.
     few: usize,
     vocab: usize,
+    /// It follows the one sequence that runs alone (`Dyn::follows_one`): its guesses take the rows of a verify pass, and no places.
+    one: bool,
+    /// The room in which such a pass is gone back in (`super::guess_room`), which a head whose guesses ride in the steps has none of.
+    round: u64,
     steps: StepRoom,
 }
 
@@ -1324,18 +1338,30 @@ impl HeadRoom {
     pub(crate) fn of(head: &super::ModelDesc, model: &super::ModelDesc, chunk: usize) -> HeadRoom {
         let every = super::follow::last_keys(head).map_or([true; super::SLOTS], |at| super::follow::every_rows_slots(head, at));
         let width = |all: bool| head.widths.iter().zip(every).filter(|x| x.1 == all).map(|x| (*x.0).max(1)).sum::<usize>();
-        HeadRoom { chunk: ((width(true) + 2 * head.hidden) * chunk * 2) as u64, few: width(false), vocab: head.vocab, steps: StepRoom::of(model, chunk) }
+        // (the states of a chunk twice: those the pass moves, which a head of the model's streams needs no copy of, and those read later)
+        let states = head.width(super::Slot::Hid) * (1 + super::head::joined(head) as usize);
+        HeadRoom {
+            chunk: ((width(true) + states) * chunk * 2) as u64,
+            few: width(false),
+            vocab: head.vocab,
+            one: !super::rides(model),
+            round: if super::rides(model) { 0 } else { super::guess_room(model) },
+            steps: StepRoom::of(model, chunk),
+        }
+    }
+
+    /// Whether its guesses take places for the states after them, one a guess of a step (src/dynamic/places.rs).
+    pub(crate) fn places(&self) -> bool {
+        !self.one
     }
 
     /// For a server of `users` sequences of `ctx` tokens.
     pub(crate) fn bytes(&self, users: usize, ctx: usize) -> u64 {
-        let (rows, counted) = (
-            step_rows(users, Some(Guesses::ByHead { most: usize::MAX, beside: crate::plan::head_places(users) })).min(64),
-            step_rows(users, Some(self.steps.guesses)),
-        );
+        let guesses = if self.one { Guesses::Alone } else { Guesses::ByHead { most: usize::MAX, beside: crate::plan::head_places(users) } };
+        let (rows, counted) = (step_rows(users, Some(guesses)).min(64), step_rows(users, Some(self.steps.guesses)));
         let of = |rows: usize| self.steps.rows_bytes(rows, self.steps.splits(ctx), false);
         // (and of each of those rows the slot and the position: `follow::Follows`)
-        self.chunk + ((self.few * 2 + 8) * rows) as u64 + StepRoom::logits(self.vocab, rows) as u64 + of(rows).saturating_sub(of(counted))
+        self.round + self.chunk + ((self.few * 2 + 8) * rows) as u64 + StepRoom::logits(self.vocab, rows) as u64 + of(rows).saturating_sub(of(counted))
     }
 }
 
@@ -1805,8 +1831,11 @@ impl Dyn {
         let (dr, f) = (self.draft.as_ref()?, self.follows.as_ref()?);
         let steps = StepRoom::of(&self.big.d, self.chunk);
         let [(rows, _), _] = self.step_room(users);
-        let made = dr.p.slots.iter().map(|b| b.bytes).sum::<usize>() + dr.p.logits.bytes() + f.held();
-        let counted = steps.rows_bytes(step_rows(users, Some(steps.guesses)), steps.splits(self.ctx), false);
+        // (a head that follows one sequence: the room its guesses are checked and gone back in, and the attention's parts of such a pass, which a plan counts among a step's buffers)
+        let verify = if self.follows_one() { self.verify.as_ref().map_or(0, super::Verify::bytes) + self.vpart.as_ref().map_or(0, |b| b.bytes) } else { 0 };
+        let made = dr.p.slots.iter().map(|b| b.bytes).sum::<usize>() + dr.p.logits.bytes() + f.held() + verify;
+        let round = if self.follows_one() { steps.round } else { 0 };
+        let counted = steps.rows_bytes(step_rows(users, Some(steps.guesses)), steps.splits(self.ctx), false) + round;
         Some((made as u64 + rows, HeadRoom::of(&dr.p.d, &self.big.d, self.chunk).bytes(users, self.ctx) + counted))
     }
 
@@ -3036,6 +3065,8 @@ impl Dyn {
         // (prompt lookup's verify pass reads a head row for each of its rows: room for VERIFY_ROWS, `lookup_round`; where the drafts of several sequences ride in a
         // step, the rows a step gives the bits of their own passes, `ModelStep::draft_rows`)
         let guesses = match &self.lookup {
+            // (guesses checked in one sequence's verify pass)
+            _ if follows && !super::rides(&self.big.d) => Some(Guesses::Alone),
             // (where such a step's rows are each their own pass's, or no step's are)
             _ if follows => {
                 Some(Guesses::ByHead { beside: self.head_beside(users), most: if self.rows_exact() { self.exact_rows_most() } else { usize::MAX } })
@@ -4114,6 +4145,9 @@ impl Dyn {
         if n > rows.len() && ModelStep::rides(self).is_none() && self.follows.is_none() {
             return err("rows with drafts, on a step whose rows carry none");
         }
+        if let ([r], true) = (rows, n > 1 && self.follows_one()) {
+            return self.checked_step(r);
+        }
         if n == 1 || self.rows_apart().is_some() {
             // (one sequence's step as a reply alone takes it, its graph where it has one, on the blocks the scheduler's growth took; several one after another, the last
             // first, each one's head row (logits, token, largest) moved to its place in the head's rows before the next step writes its own over the first)
@@ -4373,6 +4407,10 @@ impl ModelStep for Dyn {
     /// at a time; nor one of a description with states that `draft` can go back in (`rewind`), which guesses
     /// more there than there are places. A model with states: a guessed row a place at most.
     fn draft_rows(&self, rows: usize, prompt: bool) -> usize {
+        if self.follows_one() {
+            // (the guesses of the sequence that runs alone, checked in a pass of their own)
+            return if !prompt && rows == 1 { (1 + self.head_guesses_most()).min(self.head_room()).min(super::VERIFY_ROWS) } else { rows };
+        }
         let states = !self.states.is_empty();
         let head = self.head_room().min(self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows));
         let head = if states { head.min(rows + self.places.len()) } else { head };
@@ -4386,6 +4424,9 @@ impl ModelStep for Dyn {
         if n == 0 || n > self.seq_n(slot) {
             return err(format!("sequence {slot} cut back to {n} tokens, where it holds {}", self.seq_n(slot)));
         }
+        if self.cut_checked(slot, n)? {
+            return Ok(());
+        }
         if !self.states.is_empty() && !self.places.keep(slot, n) {
             return err(format!("sequence {slot} cut back to {n} tokens, whose states are not held"));
         }
@@ -4398,6 +4439,9 @@ impl ModelStep for Dyn {
     /// A draft head that follows every sequence of the step (`Dyn::head_follows`).
     fn head_most(&self) -> usize {
         self.follows.as_ref().map_or(0, |_| self.head_guesses_most())
+    }
+    fn head_alone(&self) -> bool {
+        self.follows_one()
     }
     fn follow(&mut self, seqs: &[crate::sched::Followed]) -> Result<Vec<Vec<u32>>> {
         self.follow_rows(seqs)

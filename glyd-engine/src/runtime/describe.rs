@@ -225,7 +225,7 @@ impl Described {
         let scales: BTreeSet<&String> = self.scales.values().collect();
         let routed = if !all && self.slim(have) { self.routed_experts() } else { BTreeSet::new() };
         // (a draft head the config counts and the checkpoint does not hold is not asked for: the model runs without it)
-        let names = match self.joined_head() && !self.holds_head(have) {
+        let names = match self.own_head() && !self.holds_head(have) {
             true => {
                 let mut d = self.clone();
                 d.leave_heads();
@@ -251,6 +251,11 @@ impl Described {
     /// Whether it names a draft head of the joined form (`kinds::MtpInput::Joined`).
     pub fn joined_head(&self) -> bool {
         self.desc.mtp.first().is_some_and(|h| h.dspark.is_none() && h.input == MtpInput::Joined) && !self.mtp.is_empty()
+    }
+
+    /// Whether it names a draft head of the model's own layers, of either form (`kinds::MtpInput`): one that reads a row's state and the token after it. Not a drafter of a block of tokens.
+    pub fn own_head(&self) -> bool {
+        self.desc.mtp.first().is_some_and(|h| h.dspark.is_none()) && !self.mtp.is_empty()
     }
 
     /// Whether a checkpoint of the tensors `have` holds the draft heads' own tensors: each head's final norm, which a release and every packed copy keep
@@ -503,7 +508,7 @@ pub fn describe_dir_of(dir: &std::path::Path, c: &ModelConfig) -> Result<(Descri
     let mut d = describe_config_in(c, have.as_ref())?;
     // (a copy packed before its draft head was kept holds none of it: it runs without one, as it did; a directory of a config alone, a plan's, has no
     // tensors to ask)
-    if have.is_none() && d.joined_head() && glyd_gpu::safetensors::holds_checkpoint(dir) && !d.holds_head(&names::index_names(dir)?) {
+    if have.is_none() && d.own_head() && glyd_gpu::safetensors::holds_checkpoint(dir) && !d.holds_head(&names::index_names(dir)?) {
         d.leave_heads();
     }
     if let Some(have) = &have {
@@ -974,11 +979,11 @@ pub fn describe_stacked(c: &ModelConfig) -> Result<Described> {
 /// The description of a config.json parsed once, in the stored form of the checkpoint whose tensor names are `have` where its config does not say how it
 /// stores them: the Qwen3.5 layout's routed experts are one tensor an expert's matrix (as its earlier releases are saved) unless the checkpoint holds each
 /// layer's experts as two stacked tensors (`mlp.experts.gate_up_proj`, `mlp.experts.down_proj`: the form transformers keeps them in, and the one
-/// Qwen3.8-2.4T-A95B is released in). With no `have`, the form the config alone gives. A draft head of the joined form that the config counts and the
+/// Qwen3.8-2.4T-A95B is released in). With no `have`, the form the config alone gives. A draft head that the config counts and the
 /// checkpoint does not hold (a release's text model saved without it) is left out: the model is described all the same.
 pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
     let mut d = described_as(c, have)?;
-    if have.is_some_and(|h| d.joined_head() && !d.holds_head(h)) {
+    if have.is_some_and(|h| d.own_head() && !d.holds_head(h)) {
         d.leave_heads();
     }
     Ok(d)
