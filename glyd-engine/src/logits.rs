@@ -9636,6 +9636,7 @@ mod tests {
     /// The RTX 4080 SUPER's qwen35 pin recorded again on 2026-12-05 on that case's new draw (`QWEN35_HEAD`); the L4's pin of the case was of the draw
     /// before it and is gone until an L4 records the new one (`logitsrecord qwen35 --from engine --bound bits --out tests/logits` there): an L4 holds
     /// qwen35 to its reference alone till then.
+    /// Both cards' pins and digests recorded again on 2026-12-24, when a step's logits became floats: a row's hash is now of its floats, where it was of the same sums rounded to 16 bits.
     #[test]
     fn a_pin_is_found_by_its_kernel_set() {
         use crate::fold::kernel_set;
@@ -9653,10 +9654,10 @@ mod tests {
             by_key.entry(key.clone()).or_default().push(format!("{}@{level}", fx.case));
             if *key == rtx {
                 let want = match (fx.case.as_str(), level.as_str()) {
-                    ("dense", "penguin") => ("c10bf3a7802bd57f", "26899fdc2b62608f"),
-                    ("nemotron-h", "penguin") => ("6d103e0f42360970", "12d93c41a0347be4"),
-                    ("nemotron-h", "kestrel") => ("34d5145cc7cbcafa", "948a3e63162b8853"),
-                    ("qwen35", "penguin") => ("1dc07bb64d5a584a", "b3e49a58f57f4984"),
+                    ("dense", "penguin") => ("4fc9d113d587c40e", "36a15a22ac826b3f"),
+                    ("nemotron-h", "penguin") => ("2ee103c9b16c0ab7", "c574995612427b50"),
+                    ("nemotron-h", "kestrel") => ("1c92be33a8c2e0b0", "a1d3cf4a4f1e6fb8"),
+                    ("qwen35", "penguin") => ("3d7cbe910dd7da6f", "f9950fb14d00bb6a"),
                     other => panic!("{other:?}: a pin of the RTX 4080 SUPER not named here"),
                 };
                 let hash = |r: &Row| format!("{:016x}", r.hash);
