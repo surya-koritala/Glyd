@@ -2074,7 +2074,8 @@ the product of that format cuts its sums by the rows it is given. A cluster's ma
 **On a Mac's GPU** every token, a prompt's too, is computed by the kernels a reply's row takes, which add in one order however many rows they are
 given, and its attention adds as its own position says. So requests are batched, prompts are read beside replies, and a next turn goes on from the
 whole conversation that is kept, its reply too, with the same bits. Prompts are read slower, as their own kernels are not used. When the model
-loads, the server reads a prompt whole, in parts and beside another sequence, and refuses the mode in words if one bit differs.
+loads, the server reads a prompt of 150 tokens whole, in parts and beside another sequence, and refuses the mode in words if one bit differs. Longer
+conversations, up to about 3,000 tokens, have been compared bit for bit on an M2; other chips and longer ones have not.
 
 Both ways, a request sent back to wait and run again from its tokens reads its prompt as a prompt and each token it wrote a step, as it
 first ran (by default the tokens it wrote are read in one prompt pass, whose kernels can round otherwise); one swapped to the computer's
