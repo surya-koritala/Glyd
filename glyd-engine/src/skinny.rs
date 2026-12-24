@@ -4,8 +4,9 @@
 //! does; the result is deterministic, and the same as the library's to the sums' rounding (both round each weight, (code - bias) times its scale, to bf16 once and sum in fp32: their errors against the exact product
 //! are equal to the digit).
 //!
-//! `glyd-engine skinnybench [--bits 4,5,6] [--prefill 2048,8192] [--m 1,2,4,8] [--shapes all|NAME,...] [--mb N (256)]` (a development build's): the kernels against the CPU decode of a packed random matrix and against the library's product, then the
-//! time of both at GLM-5.3-Flash's always-on shapes with the weights cycled through MB megabytes, so that they come from memory and not from the cache, and the bytes a second as a share of the card's 736 GB/s.
+//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--m 1,2,4,8] [--shapes all|NAME,...] [--mb N (1024)]` (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
+//! of the kernels against each other (the same bits), then the time of all of them at the always-on shapes of several hidden sizes with the weights cycled through MB megabytes, so that they come from memory and not from the cache (several times the
+//! card's L2: a card of 96 MB of it gives rates 12% too high with 256 MB of weights), and the bytes a second as a share of the card's 736 GB/s.
 
 use crate::dev::Dev;
 use crate::ffi::{err, Pack, Result, Stream, Words};
@@ -20,17 +21,117 @@ const INT4: u32 = 6;
 /// The exact four-bit layout (glyd-gpu's INT4H_TAG): Int4's steps and codes, a scale of its own form over the pack's base (tiers[1]).
 const INT4H: u32 = 13;
 
+type By<T> = crate::dev::ByArgs<crate::dev::ArgsOf<T>>;
+
+/// How a product runs (kernels/skinny.cu): the same bits in every form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    /// A row block a block, its weights by its own loads alone.
+    Loads,
+    /// L2 asked for the weights ahead.
+    Asks,
+    /// L2 asked ahead, and a row block over two blocks.
+    Split,
+}
+
 pub struct SkinnyKern {
-    // [Int4, Int5, Int6]
-    x: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::skinnyx4>>; 3],
-    x4h: crate::kt::skinnyx4h,
+    // [Loads, Asks][Int4, Int5, Int6]
+    x: [[By<crate::kt::skinnyx4>; 3]; 2],
+    x4h: [By<crate::kt::skinnyx4h>; 2],
+    // [Int4, Int5, Int4H], with the sums of the two blocks of each row block and their count (`split_blocks` row blocks at most)
+    split: [By<crate::kt::skinnys4>; 3],
+    parts: crate::dev::Buf,
+    done: crate::dev::Buf,
+    sms: i32,
+    /// Whether the GPU's class was measured (`measured`): its products are chosen a form.
+    known: bool,
+    /// GLYD_SKINNY_FORM=0, 1 or 2 (a development build's): every product by its own loads, asking ahead, or split where the GPU splits at all, whatever `form` says.
+    pick: Option<Form>,
+}
+
+/// A step's bytes in a layout (kernels/skinny.cu).
+fn step_bytes(layout: u32) -> usize {
+    match layout {
+        INT5 => 640,
+        INT6 => 768,
+        _ => 512,
+    }
+}
+
+/// The most row blocks a product can be split at on a GPU of `sms` processors (the room of `parts`): twice as many blocks are then a block a processor.
+fn split_blocks(sms: i32) -> usize {
+    sms.max(2) as usize / 2
+}
+
+/// Whether a product can be split: not at six bits, whose steps have enough on the way without (at 16 rows the split lost 3 to 6% there).
+fn splits(blocks: usize, layout: u32, sms: i32) -> bool {
+    layout != INT6 && blocks <= split_blocks(sms)
+}
+
+/// Where the products of a layout take another form than their own loads (`limits`).
+struct Limits {
+    /// Split: at most this many row blocks for each 100 of the GPU's processors, and at least this many columns (adding the two blocks' sums costs a launch 1 to 3 us, which a short row block does not win back).
+    split: (usize, usize),
+    /// Else L2 asked ahead: at least this many columns, and fewer than this many bytes on the way for each processor by the own loads of the blocks that run at once.
+    asks: (usize, usize),
+}
+
+/// The limits of `layout` at up to 8 rows, or at more, by the row blocks and the bytes there are for each processor. Measured with `skinnybench --shapes few,many --mb 2048 --m 1,4,8,16` on an L4 (58 processors), a 4080 SUPER (80) and an L40S
+/// (142), 2,048 to 30,720 rows of 2,048 to 15,360 columns: at none of these shapes is the form chosen slower than the own loads. The exact four-bit layout never asks ahead at up to 8 rows: its scales take the processors longer to make, and
+/// asking made it 5 to 30% slower. On fewer than 4,096 columns asking cost the L4 2 to 11% and gave the others 1 to 5% of launches of 4 to 9 us: no GPU asks there.
+fn limits(layout: u32, wide: bool) -> Limits {
+    let (split, asks) = match (layout, wide) {
+        (INT4H, false) => ((45, 10240), (0, 0)),
+        (INT4H, true) => ((50, 4096), (4096, 15_000)),
+        (INT4, false) => ((25, 8192), (6144, 10_000)),
+        (INT4, true) => ((50, 6144), (4096, 15_000)),
+        (INT5, false) => ((40, 4096), (6144, 12_500)),
+        (INT5, true) => ((40, 6144), (4096, 12_500)),
+        (_, _) => ((0, 0), (4096, 12_500)),
+    };
+    Limits { split, asks }
+}
+
+/// Whether these products were measured on a GPU's class: the Ada generation from 58 processors, by two data-centre cards (an L4 of 58 at 300 GB/s, an L40S of 142 at 864 GB/s) and a GeForce one (a 4080 SUPER of 80 at 736 GB/s). Not measured:
+/// Turing, Ampere, Hopper, Blackwell and the smaller Ada GPUs, each one minute of `glyd-engine skinnybench --shapes few,many,mla,dense,qx --bits 4,5,6,13 --m 1,4,8,16 --mb 2048` (a development build's; no model needed). Their products run
+/// by their own loads.
+fn measured(cc: (i32, i32), sms: i32) -> bool {
+    cc == (8, 9) && sms >= 58
+}
+
+/// The form of a product of `m` rows by a matrix of `blocks` row blocks and `cols` columns in `layout`, on a measured GPU of `sms` processors. What the own loads have on the way: each of a block's 8 warps two pairs of
+/// steps with their scales.
+fn form(blocks: usize, cols: usize, layout: u32, m: usize, sms: i32) -> Form {
+    let (l, sms) = (limits(layout, m > 8), sms.max(1) as usize);
+    let on_the_way = blocks.min(2 * sms) * 8 * 2 * (2 * step_bytes(layout) + 128);
+    if splits(blocks, layout, sms as i32) && 100 * blocks <= l.split.0 * sms && cols >= l.split.1 {
+        Form::Split
+    } else if cols >= l.asks.0 && on_the_way < l.asks.1 * sms {
+        Form::Asks
+    } else {
+        Form::Loads
+    }
 }
 
 impl SkinnyKern {
     pub fn load(dev: &Dev) -> Result<SkinnyKern> {
         Ok(SkinnyKern {
-            x: [dev.by_args::<crate::kt::skinnyx4>()?, dev.by_args::<crate::kt::skinnyx5>()?, dev.by_args::<crate::kt::skinnyx6>()?],
-            x4h: dev.typed()?,
+            x: [
+                [dev.by_args::<crate::kt::skinnyx4>()?, dev.by_args::<crate::kt::skinnyx5>()?, dev.by_args::<crate::kt::skinnyx6>()?],
+                [dev.by_args::<crate::kt::skinnya4>()?, dev.by_args::<crate::kt::skinnya5>()?, dev.by_args::<crate::kt::skinnya6>()?],
+            ],
+            x4h: [dev.by_args::<crate::kt::skinnyx4h>()?, dev.by_args::<crate::kt::skinnya4h>()?],
+            split: [dev.by_args::<crate::kt::skinnys4>()?, dev.by_args::<crate::kt::skinnys5>()?, dev.by_args::<crate::kt::skinnys4h>()?],
+            // (fp32 sums of 8 warps, 16 rows of x and 64 of W a row block)
+            parts: crate::dev::Buf::new(split_blocks(dev.sms) * 8 * 16 * 64 * 4)?,
+            done: crate::dev::Buf::zeroed(split_blocks(dev.sms) * 4)?,
+            sms: dev.sms,
+            known: measured(dev.cc, dev.sms),
+            pick: crate::tune!("GLYD_SKINNY_FORM").map(|v| match v.as_str() {
+                "0" => Form::Loads,
+                "1" => Form::Asks,
+                _ => Form::Split,
+            }),
         })
     }
 
@@ -49,12 +150,7 @@ impl SkinnyKern {
         if !SkinnyKern::takes(w) {
             return None;
         }
-        let sb = match tiers[0] >> 24 {
-            INT5 => 640,
-            INT6 => 768,
-            _ => 512,
-        };
-        let ks = (w.cols / 16) as u64;
+        let (sb, ks) = (step_bytes(tiers[0] >> 24) as u64, (w.cols / 16) as u64);
         Some((w.data, blocks, ks * sb, ks / 2 * 128))
     }
 
@@ -64,19 +160,7 @@ impl SkinnyKern {
     /// # Safety
     /// Live device buffers: `w`'s, x of m x cols bf16 words (4-byte aligned), y of m x rows.
     pub unsafe fn gemv(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize) -> Result<()> {
-        let Words::Tiered { blocks, tiers, .. } = w.words else { return err("the skinny products take the block words of the Int4, Int5 and Int6 layouts") };
-        if !SkinnyKern::takes(w) || !(1..=16).contains(&m) || x % 4 != 0 {
-            return err(format!("a skinny product of {m} rows over {} x {} of layout {}: the Int4, Int5 or Int6 layout (rows in 64s, columns in 32s), 1 to 16 rows and 4-byte aligned x are wanted", w.rows, w.cols, tiers[0] >> 24));
-        }
-        if tiers[0] >> 24 == INT4H {
-            return launch!(self.x4h, [(w.rows / 64) as u32, 1, 1], [256, 1, 1], s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, tiers[1]);
-        }
-        let b = match tiers[0] >> 24 {
-            INT4 => 0,
-            INT5 => 1,
-            _ => 2,
-        };
-        launch!(self.x[b], [(w.rows / 64) as u32, 1, 1], [256, 1, 1], s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32)
+        self.gemv_rows(s, w, x, y, m, 0, w.rows as usize)
     }
 
     /// `gemv`'s rows r0 to r1 alone (multiples of 64; a 64-row block's bytes are its own, in order), into their places of y [m, rows].
@@ -85,20 +169,67 @@ impl SkinnyKern {
     /// As `gemv`.
     pub unsafe fn gemv_rows(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, r0: usize, r1: usize) -> Result<()> {
         let Words::Tiered { blocks, tiers, .. } = w.words else { return err("the skinny products take the block words of the Int4, Int5 and Int6 layouts") };
+        let layout = tiers[0] >> 24;
         if !SkinnyKern::takes(w) || !(1..=16).contains(&m) || x % 4 != 0 || r0 % 64 != 0 || r1 % 64 != 0 || r0 >= r1 || r1 > w.rows as usize {
-            return err(format!("a skinny product of rows {r0} to {r1} of {} x {}, {m} rows of x", w.rows, w.cols));
+            return err(format!("a skinny product of {m} rows over rows {r0} to {r1} of {} x {} of layout {layout}: the Int4, Int5 or Int6 layout (rows in 64s, columns in 32s), 1 to 16 rows and 4-byte aligned x are wanted", w.rows, w.cols));
         }
-        let (b, sb) = match tiers[0] >> 24 {
-            INT4 | INT4H => (0, 512u64),
-            INT5 => (1, 640),
-            _ => (2, 768),
-        };
         // (kernels/skinny.cu: a block of 64 rows is ks steps of SB bytes and ks / 2 words of 128 bytes)
-        let (ks, b0) = ((w.cols / 16) as u64, (r0 / 64) as u64);
-        if tiers[0] >> 24 == INT4H {
-            return launch!(self.x4h, [((r1 - r0) / 64) as u32, 1, 1], [256, 1, 1], s; w.data + b0 * ks * sb, blocks + b0 * (ks / 2) * 128, x, y + 2 * r0 as u64, w.rows as i32, w.cols as i32, m as i32, tiers[1]);
+        let (sb, ks, b0, n) = (step_bytes(layout), (w.cols / 16) as u64, (r0 / 64) as u64, (r1 - r0) / 64);
+        let (data, scales, y) = (w.data + b0 * ks * sb as u64, blocks + b0 * (ks / 2) * 128, y + 2 * r0 as u64);
+        let threads = [256, 1, 1];
+        let base = if layout == INT4H { tiers[1] } else { 0 };
+        let ask = match self.form(n, w.cols as usize, layout, m) {
+            Form::Split => {
+                let b = [INT4, INT5, INT4H].iter().position(|&l| l == layout).expect("a layout that is split");
+                return launch!(self.split[b], [n as u32, 2, 1], [128, 1, 1], s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32, base, self.parts.ptr, self.done.ptr);
+            }
+            Form::Asks => 1,
+            Form::Loads => 0,
+        };
+        if layout == INT4H {
+            return launch!(self.x4h[ask], [n as u32, 1, 1], threads, s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32, base);
         }
-        launch!(self.x[b], [((r1 - r0) / 64) as u32, 1, 1], [256, 1, 1], s; w.data + b0 * ks * sb, blocks + b0 * (ks / 2) * 128, x, y + 2 * r0 as u64, w.rows as i32, w.cols as i32, m as i32)
+        let b = [INT4, INT5, INT6].iter().position(|&l| l == layout).expect("a layout these take");
+        launch!(self.x[ask][b], [n as u32, 1, 1], threads, s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32)
+    }
+
+    /// `form`'s, or the development build's own pick (split where the layout is and there is room for the sums, else asking).
+    fn form(&self, blocks: usize, cols: usize, layout: u32, m: usize) -> Form {
+        match self.pick {
+            Some(Form::Split) if !splits(blocks, layout, self.sms) => Form::Asks,
+            Some(f) => f,
+            None if self.known => form(blocks, cols, layout, m, self.sms),
+            None => Form::Loads,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A product's form is a matter of its matrix's shape and layout, its rows (up to 8, or more) and the GPU's processors alone.
+    #[test]
+    fn a_product_asks_ahead_or_is_split_where_few_blocks_run() {
+        use Form::{Asks, Loads, Split};
+        let all = [INT4H, INT4, INT5, INT6];
+        let of = |rows: usize, cols, m, sms| {
+            let at = |m| all.map(|l| form(rows / 64, cols, l, m, sms));
+            assert!((1..=16).filter(|&n| (n > 8) == (m > 8)).all(|n| at(n) == at(m)), "{rows} x {cols}");
+            at(m)
+        };
+        // (80 processors)
+        assert_eq!([of(3840, 15360, 1, 80), of(3840, 15360, 16, 80)], [[Loads; 4], [Asks, Asks, Loads, Loads]]);
+        assert_eq!([of(2560, 8192, 1, 80), of(2560, 8192, 16, 80)], [[Loads, Asks, Asks, Loads], [Split, Split, Asks, Loads]]);
+        // (142 processors)
+        assert_eq!([of(3840, 15360, 1, 142), of(3840, 15360, 16, 142)], [[Split, Asks, Asks, Asks], [Split, Split, Asks, Asks]]);
+        assert_eq!([of(2560, 8192, 1, 142), of(2560, 8192, 16, 142)], [[Loads, Asks, Split, Asks], [Split, Split, Split, Asks]]);
+        // (short columns, and many row blocks: every processor has work, whatever the rest)
+        for (rows, cols) in [(2560, 2560), (8192, 3840), (16384, 2560), (30720, 3840)] {
+            assert!([1, 16].iter().all(|&m| [58, 80, 142].iter().all(|&sms| of(rows, cols, m, sms) == [Loads; 4])), "{rows} x {cols}");
+        }
+        assert!([58, 80, 142].iter().all(|&sms| measured((8, 9), sms)));
+        assert!([(7, 5, 40), (8, 0, 108), (8, 6, 72), (8, 9, 24), (9, 0, 132), (12, 0, 188)].iter().all(|&(a, b, sms)| !measured((a, b), sms)));
     }
 }
 
@@ -156,9 +287,22 @@ mod bench {
         ("qx attn qkv", 13312, 2560),
         ("qx attn o", 2560, 6144),
         ("qx head", 248320, 2560),
+        // (matrices of few row blocks: Gemma 4 12B's, Granite 4.2 3B's and LFM3-1.7B's, hidden sizes of 3,840, 2,560 and 2,048)
+        ("few 3840 down", 3840, 15360),
+        ("few 3840 o", 3840, 4096),
+        ("few 2560 down", 2560, 8192),
+        ("few 2560 o", 2560, 2560),
+        ("few 2048 down", 2048, 10240),
+        ("few 2048 8k", 2048, 8192),
+        ("few 2048 6k", 2048, 6144),
+        ("few 2048 4k", 2048, 4096),
+        ("few 2048 o", 2048, 2048),
+        ("many 3840 qkv", 8192, 3840),
+        ("many 3840 up", 30720, 3840),
+        ("many 2560 up", 16384, 2560),
     ];
 
-    /// A pack on the device: the bytes of `t`, or of random codes under valid scales of the shape (rows, cols) at `bits`.
+    /// A pack on the device: the bytes of `t`, or of random codes under valid scales of the shape (rows, cols) at `bits` (13: the exact four-bit layout, `INT4H`).
     #[allow(dead_code)] // (the buffers are held for the pack's addresses)
     struct Dev1 {
         data: Buf,
@@ -184,11 +328,13 @@ mod bench {
     /// Random bytes in the layout's shape: codes anywhere, scales bf16 around 0.01 (the codes of an Int4 or Int5 pack are 1 to 15 or 31, but the products do not care which).
     fn random_pack(bits: u32, rows: usize, cols: usize, r: &mut Rng) -> Tiered {
         let steps = rows / 64 * (cols / 16);
-        let step = match bits {
-            4 => 512,
-            5 => 640,
-            _ => 768,
+        let layout = match bits {
+            4 => INT4,
+            5 => INT5,
+            INT4H => INT4H,
+            _ => INT6,
         };
+        let step = step_bytes(layout);
         let mut data = vec![0u8; steps * step];
         data.chunks_mut(8).for_each(|c| c.copy_from_slice(&r.next().to_le_bytes()[..c.len()]));
         let blocks: Vec<u8> = (0..steps / 2 * 64).flat_map(|_| bf16(r.f(0.005, 0.02)).to_le_bytes()).collect();
@@ -198,15 +344,8 @@ mod bench {
             data,
             blocks,
             block_base: vec![0; steps + 1],
-            tiers: [
-                (match bits {
-                    4 => INT4,
-                    5 => INT5,
-                    _ => INT6,
-                }) << 24,
-                0,
-                0,
-            ],
+            // (any 16 bits are a scale of the exact four-bit layout, over an exponent's base)
+            tiers: [layout << 24, if layout == INT4H { 112 } else { 0 }, 0],
         }
     }
 
@@ -273,14 +412,141 @@ mod bench {
         Ok(())
     }
 
+    /// Every form of a product gives the same bits: every layout, 1 to 16 rows, chains of no pair to 80 (the asking ends where the matrix does), and again (a split product leaves its counts at 0).
+    /// `--errors`: at every shape and layout, the products of 16 rows against the f64 product of the matrix as the library decodes it: theirs no further off than the library's, and each row the bits it has in a product of fewer rows.
+    fn errors(dev: &Dev, lib: &Lib, kern: &SkinnyKern, shapes: &str) -> Result<()> {
+        const M: usize = 16;
+        let mut r = Rng(0x0E44_0125_0F41_1511);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let mut bad = 0;
+        for &(name, rows, cols) in SHAPES.iter().filter(|s| shapes == "all" || shapes.split(',').any(|w| s.0.starts_with(w))) {
+            for bits in [4u32, 5, 6, INT4H] {
+                let t = random_pack(bits, rows, cols, &mut r);
+                let d = upload(&t)?;
+                let xs: Vec<u16> = (0..M * cols).map(|_| bf16(r.f(-1.0, 1.0))).collect();
+                let (x, w) = (Buf::new(xs.len() * 2)?, Buf::new(rows * cols * 2)?);
+                x.write(0, &xs)?;
+                let ws = Buf::zeroed(lib.linear_workspace(false, rows as i64, cols as i64, M as i64)?.max(16))?;
+                let done = Buf::zeroed(1 << 20)?;
+                let read = |b: &Buf, n: usize| -> Result<Vec<u16>> {
+                    dev.sync()?;
+                    let mut v = vec![0u16; n];
+                    b.read(0, &mut v)?;
+                    Ok(v)
+                };
+                let (mine, theirs) = (Buf::zeroed(M * rows * 2)?, Buf::zeroed(M * rows * 2)?);
+                // SAFETY: live device buffers of the sizes the products and the decode read and write.
+                unsafe {
+                    lib.unpack(&d.pack, 0, rows as i64, w.ptr, dev.stream)?;
+                    lib.linear(&d.pack, x.ptr, M as i64, theirs.ptr, ws.ptr, ws.bytes, done.ptr, dev.stream)?;
+                    kern.gemv(dev.stream, &d.pack, x.ptr, mine.ptr, M)?;
+                }
+                let (hat, a, b) = (read(&w, rows * cols)?, read(&mine, M * rows)?, read(&theirs, M * rows)?);
+                let mut same = true;
+                for m in [1usize, 4, 8, 9] {
+                    let y = Buf::zeroed(m * rows * 2)?;
+                    // SAFETY: as above, the last m rows of x.
+                    unsafe { kern.gemv(dev.stream, &d.pack, x.ptr + ((M - m) * cols * 2) as u64, y.ptr, m)? };
+                    same &= read(&y, m * rows)? == a[(M - m) * rows..];
+                }
+                let xf: Vec<f64> = xs.iter().map(|&v| f32_of(v) as f64).collect();
+                let part = rows.div_ceil(threads);
+                let some = |from: usize| {
+                    let mut e = (0f64, 0f64, 0f64);
+                    for o in from..(from + part).min(rows) {
+                        let row: Vec<f64> = hat[o * cols..(o + 1) * cols].iter().map(|&v| f32_of(v) as f64).collect();
+                        for i in 0..M {
+                            let want: f64 = row.iter().zip(&xf[i * cols..]).map(|(w, x)| w * x).sum();
+                            let (p, q) = (f32_of(a[i * rows + o]) as f64 - want, f32_of(b[i * rows + o]) as f64 - want);
+                            e = (e.0 + p * p, e.1 + q * q, e.2 + want * want);
+                        }
+                    }
+                    e
+                };
+                let (e_mine, e_lib, n2) = std::thread::scope(|s| {
+                    let all: Vec<_> = (0..rows)
+                        .step_by(part)
+                        .map(|from| {
+                            let some = &some;
+                            s.spawn(move || some(from))
+                        })
+                        .collect();
+                    all.into_iter().map(|t| t.join().expect("a sum")).fold((0.0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
+                });
+                let (e_mine, e_lib) = ((e_mine / n2).sqrt(), (e_lib / n2).sqrt());
+                // (to the fourth digit: both are the last rounding to bf16 almost alone)
+                let ok = same && e_mine <= e_lib * 1.0005;
+                bad += usize::from(!ok);
+                println!(
+                    "{} {name:<15} {rows:>6} x {cols:<6} int{bits:<2} {:?}: {e_mine:.4e} off the exact product, the library's {e_lib:.4e}; a row's bits {} in 1, 4, 8, 9 and 16 rows",
+                    if ok { "ok  " } else { "FAIL" },
+                    kern.form(rows / 64, cols, t.tiers[0] >> 24, M),
+                    if same { "the same" } else { "NOT the same" }
+                );
+            }
+        }
+        if bad > 0 {
+            return err(format!("{bad} products further off than the library's, or a row's bits not its own"));
+        }
+        Ok(())
+    }
+
+    fn forms_agree(dev: &Dev, kern: &mut SkinnyKern) -> Result<()> {
+        let mut r = Rng(0x0DDB_1A5E_5BAD_5EED);
+        let (pick, mut n, mut bad) = (kern.pick, 0, 0);
+        for bits in [4, 5, 6, INT4H] {
+            for (rows, cols) in [(64usize, 32usize), (128, 224), (192, 288), (1024, 4096), (2048, 1056), (3840, 4096)] {
+                let t = random_pack(bits, rows, cols, &mut r);
+                let d = upload(&t)?;
+                for m in [1usize, 2, 4, 5, 8, 9, 13, 16] {
+                    let xs: Vec<u16> = (0..m * cols).map(|_| bf16(r.f(-1.0, 1.0))).collect();
+                    let x = Buf::new(xs.len() * 2)?;
+                    x.write(0, &xs)?;
+                    let mut first: Option<Vec<u16>> = None;
+                    for f in [Form::Loads, Form::Asks, Form::Split, Form::Split] {
+                        if f == Form::Split && !splits(rows / 64, t.tiers[0] >> 24, dev.sms) {
+                            continue;
+                        }
+                        let y = Buf::zeroed(m * rows * 2)?;
+                        kern.pick = Some(f);
+                        // SAFETY: live device buffers of the sizes the products read and write.
+                        unsafe { kern.gemv(dev.stream, &d.pack, x.ptr, y.ptr, m)? };
+                        dev.sync()?;
+                        let mut out = vec![0u16; m * rows];
+                        y.read(0, &mut out)?;
+                        let Some(want) = &first else {
+                            first = Some(out);
+                            continue;
+                        };
+                        n += 1;
+                        if *want != out {
+                            bad += 1;
+                            println!("FAIL layout {bits}, {rows} x {cols}, {m} rows: the form {f:?} has other bits than Loads");
+                        }
+                    }
+                }
+            }
+        }
+        kern.pick = pick;
+        println!("{} the forms of a product: {n} compared, {bad} of other bits", if bad == 0 { "ok  " } else { "FAIL" });
+        if bad > 0 {
+            return err("a form of a skinny product has other bits");
+        }
+        Ok(())
+    }
+
     pub fn run(a: &Args) -> Result<()> {
         let dev = Dev::new(0)?;
         let lib = Lib::find()?;
-        let kern = SkinnyKern::load(&dev)?;
+        let mut kern = SkinnyKern::load(&dev)?;
         println!("{} (sm_{}{}), {}: the skinny products of the Int4 and Int5 layouts", dev.name, dev.cc.0, dev.cc.1, lib.path);
         check(&dev, &lib, &kern)?;
+        forms_agree(&dev, &mut kern)?;
         if a.has("no-speed") {
             return Ok(());
+        }
+        if a.has("errors") {
+            return errors(&dev, &lib, &kern, a.flag("shapes").unwrap_or("all"));
         }
         if let Some(spec) = a.flag("prefill") {
             // --prefill M,M,...: the library's product for a prompt chunk of M rows on each shape (TFLOPS against the card's 104 of bf16 with fp32 sums)
@@ -325,19 +591,20 @@ mod bench {
         };
         let (bits, ms) = (list("bits", "4,5,6")?, list("m", "1,2,4,8")?);
         let want: Vec<&str> = a.flag("shapes").filter(|s| *s != "all").map(|s| s.split(',').collect()).unwrap_or_default();
-        let cycle = a.num("mb", 256usize)? << 20;
+        let cycle = a.num("mb", 1024usize)? << 20;
         let mut r = Rng(0xFEED_0000_0000_0001);
         let t = Timer::new()?;
         println!(
-            "{:<15} {:>7} {:>7} {:>5} {:>3} | {:>9} {:>9} {:>6} | {:>9} {:>9} {:>6} | {:>6}",
-            "matrix", "rows", "cols", "MB", "M", "mine us", "GB/s", "of 736", "lib us", "GB/s", "of 736", "x"
+            "{:<15} {:>7} {:>7} {:>5} {:>3} | {:>9} {:>9} {:>9} | {:>9} {:>9} {:>6} | {:>9} {:>9} {:>6} | {:>6}  (*: the form the engine runs)",
+            "matrix", "rows", "cols", "MB", "M", "loads us", "asks us", "split us", "mine us", "GB/s", "of 736", "lib us", "GB/s", "of 736", "x"
         );
+        let pick = kern.pick;
         for &(name, rows, cols) in SHAPES.iter().filter(|s| want.is_empty() || want.iter().any(|w| s.0.starts_with(w))) {
             for &b in &bits {
                 let tier = random_pack(b as u32, rows, cols, &mut r);
                 let bytes = tier.data.len() + tier.blocks.len();
                 // the copies the runs cycle through: enough bytes that a run reads memory, not the L2
-                let copies = (cycle / bytes).clamp(1, 64);
+                let copies = (cycle / bytes).clamp(1, 1024);
                 let packs: Vec<Dev1> = (0..copies).map(|_| upload(&tier)).collect::<Result<_>>()?;
                 for &m in &ms {
                     let xs: Vec<u16> = (0..m * cols).map(|_| bf16(r.f(-1.0, 1.0))).collect();
@@ -347,12 +614,14 @@ mod bench {
                     let ws = Buf::zeroed(lib.linear_workspace(false, rows as i64, cols as i64, m as i64)?.max(16))?;
                     let done = Buf::zeroed(1 << 20)?;
                     let reps = (copies * 4).max(40);
-                    let time = |mine: bool| -> Result<f64> {
+                    // (None: the library's; else mine in a form)
+                    let mut time = |mine: Option<Form>| -> Result<f64> {
+                        kern.pick = mine;
                         let once = |i: usize| -> Result<()> {
                             let p = &packs[i % copies].pack;
                             // SAFETY: live device buffers of the sizes the products read and write.
                             unsafe {
-                                if mine {
+                                if mine.is_some() {
                                     kern.gemv(dev.stream, p, x.ptr, y.ptr, m)
                                 } else {
                                     lib.linear(p, x.ptr, m as i64, y2.ptr, ws.ptr, ws.bytes, done.ptr, dev.stream)
@@ -369,11 +638,30 @@ mod bench {
                         }
                         Ok(t.stop(dev.stream)? as f64 * 1e3 / reps as f64)
                     };
-                    let (us_mine, us_lib) = (time(true)?, time(false)?);
+                    // (in turn, the least of three; a matrix that cannot be split has no third)
+                    let forms = [Form::Loads, Form::Asks, Form::Split];
+                    let layout = tier.tiers[0] >> 24;
+                    let (mut us, mut us_lib) = ([f64::MAX; 3], f64::MAX);
+                    for _ in 0..3 {
+                        for (u, f) in us.iter_mut().zip(forms).take(if splits(rows / 64, layout, dev.sms) { 3 } else { 2 }) {
+                            *u = u.min(time(Some(f))?);
+                        }
+                        us_lib = us_lib.min(time(None)?);
+                    }
+                    kern.pick = pick;
+                    let runs = kern.form(rows / 64, cols, layout, m);
+                    let us_mine = us[runs as usize];
                     let gbs = |us: f64| bytes as f64 / us / 1e3;
+                    let cell = |f: Form| {
+                        let u = us[f as usize];
+                        format!("{:>8}{}", if u == f64::MAX { "-".into() } else { format!("{u:.1}") }, if f == runs { "*" } else { " " })
+                    };
                     println!(
-                        "{name:<15} {rows:>7} {cols:>7} {:>5.1} {m:>3} | {us_mine:>9.1} {:>9.1} {:>5.0}% | {us_lib:>9.1} {:>9.1} {:>5.0}% | {:>5.2}x  (int{b})",
+                        "{name:<15} {rows:>7} {cols:>7} {:>5.1} {m:>3} | {} {} {} | {us_mine:>9.1} {:>9.1} {:>5.0}% | {us_lib:>9.1} {:>9.1} {:>5.0}% | {:>5.2}x  (int{b})",
                         bytes as f64 / 1e6,
+                        cell(forms[0]),
+                        cell(forms[1]),
+                        cell(forms[2]),
                         gbs(us_mine),
                         100.0 * gbs(us_mine) / 736.0,
                         gbs(us_lib),

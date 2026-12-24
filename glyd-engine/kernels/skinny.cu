@@ -8,6 +8,10 @@
 // in its low half's nibbles 0 to 3 and the odd ones in nibbles 4 to 7), Int5 640 (a word of high bits at 4 l, then the same 512 bytes of low nibbles at 128), Int6 768 (two words of high bits, 2 bits a weight, at 4 l and
 // 128 + 4 l, then the low nibbles as Int4's at 256). The scales: 128 bytes a pair of steps, the (g, n) row's at 2 (8 g + n). A weight is (code - 8) s (Int4), (code - 16) s (Int5) or (code - 32) s (Int6), s the bf16 scale,
 // rounded to bf16 once, as the library does.
+//
+// A warp has the pair it computes and the next one on their way, so a matrix of few row blocks (a hidden size of 2,048 to 3,840: 32 to 60) has few bytes on the way at once, too few to keep the memory busy while the blocks
+// compute. The kernels that ask (ASK) have the pair after those on its way into L2 too; the split ones (SPLIT) also run a row block's 8 warps as two blocks of 4, for a GPU most of whose processors would be idle, and the last of
+// the two to end adds the 8 sums. A warp's pairs and the order in which the warps' sums are added are the same in every form: the same bits. `skinny.rs` picks (`form`).
 
 #define SK_WARPS 8
 
@@ -122,20 +126,33 @@ __device__ __forceinline__ void sk_tiles(const SkPair& pr, uint32_t sw, float (&
     sk_tile<BITS, Q, X, WIDE>(pr.b, s0, s1, c, bx[2], bx[3], c2, ex[2], ex[3]);
 }
 
+// A pair of steps and its scales asked into L2: a lane a line of 128 bytes.
+template <int BITS>
+__device__ __forceinline__ void sk_ask_pair(const unsigned char* __restrict__ d0, const unsigned char* __restrict__ b0, int p, int lane) {
+    constexpr int SB = BITS == 4 ? 512 : BITS == 5 ? 640 : 768, LINES = 2 * SB / 128;
+    if (lane <= LINES) ask_l2(lane < LINES ? d0 + (size_t)(2 * p) * SB + 128 * lane : b0 + (size_t)p * 128);
+}
+
 // WIDE: 9 to 16 rows of x (a verification of 8 drafts and more), a second tile of columns on the same decoded weights; a row's sum is the same as at 1 to 8 rows (its own column, the same order).
-template <int BITS, bool X, bool WIDE>
-__device__ __forceinline__ void skinny_mma_t(const unsigned char* __restrict__ data, const unsigned char* __restrict__ blocks, const unsigned short* __restrict__ x, unsigned short* __restrict__ y, int N, int K, int M, uint32_t base, float (*red)[64][16]) {
+// ASK: the pair two turns of the warp ahead asked into L2 as a pair is computed.
+// SPLIT: blocks a row block (blockIdx.y), 8 / SPLIT warps each. Over 1, their sums meet in `parts` ([row blocks][warps][M][64]) and `done` counts a row block's blocks, 0 before and after a launch. Returns whether this block wrote y.
+template <int BITS, bool X, bool WIDE, bool ASK, int SPLIT>
+__device__ __forceinline__ bool skinny_mma_t(const unsigned char* __restrict__ data, const unsigned char* __restrict__ blocks, const unsigned short* __restrict__ x, unsigned short* __restrict__ y, int N, int K, int M, uint32_t base, float (*red)[64][16], float* __restrict__ parts, int* __restrict__ done) {
+    constexpr int WARPS = SK_WARPS / SPLIT;
     constexpr int SB = BITS == 4 ? 512 : BITS == 5 ? 640 : 768;
     const int ks = K >> 4, pairs = ks >> 1;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int chain = SPLIT == 1 ? warp : blockIdx.y * WARPS + warp;
     const unsigned char* d0 = data + (size_t)blockIdx.x * ks * SB;
     const unsigned char* b0 = blocks + (size_t)blockIdx.x * pairs * 128;
     float acc[4][4], acc2[4][4];
 #pragma unroll
     for (int q = 0; q < 4; q++) acc[q][0] = acc[q][1] = acc[q][2] = acc[q][3] = acc2[q][0] = acc2[q][1] = acc2[q][2] = acc2[q][3] = 0.f;
-    if (warp < pairs) {
-        SkPair cur = sk_load_pair<BITS>(d0, b0, warp, lane);
-        for (int p = warp; p < pairs; p += SK_WARPS) {
+    if (chain < pairs) {
+        SkPair cur = sk_load_pair<BITS>(d0, b0, chain, lane);
+        for (int p = chain; p < pairs; p += SK_WARPS) {
+            // (asked before the next pair is loaded, where the fewest registers are in use: after it, the exact four-bit kernel kept some on the stack)
+            if (ASK && p + 2 * SK_WARPS < pairs) sk_ask_pair<BITS>(d0, b0, p + 2 * SK_WARPS, lane);
             SkPair nxt;
             const bool more = p + SK_WARPS < pairs;
             if (more) nxt = sk_load_pair<BITS>(d0, b0, p + SK_WARPS, lane);
@@ -173,6 +190,32 @@ __device__ __forceinline__ void skinny_mma_t(const unsigned char* __restrict__ d
         }
     }
     __syncthreads();
+    if constexpr (SPLIT > 1) {
+        // the block's sums out, then counted in; the last block of the row block adds all 8 warps' in the order of the one block below
+        __shared__ int left;
+        float* mine = parts + (size_t)blockIdx.x * SK_WARPS * M * 64;
+        for (int i = threadIdx.x; i < WARPS * M * 64; i += 32 * WARPS) {
+            const int o = i & 63, m = (i >> 6) % M, w = (i >> 6) / M;
+            mine[((blockIdx.y * WARPS + w) * M + m) * 64 + o] = red[w][o][m];
+        }
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            left = SPLIT - 1 - atomicAdd(done + blockIdx.x, 1);
+            if (left == 0) done[blockIdx.x] = 0;
+        }
+        __syncthreads();
+        if (left != 0) return false;
+        __threadfence();
+        for (int i = threadIdx.x; i < M * 64; i += 32 * WARPS) {
+            const int o = i & 63, m = i >> 6;
+            float v = 0.f;
+#pragma unroll
+            for (int w = 0; w < SK_WARPS; w++) v += __ldcg(mine + (w * M + m) * 64 + o);
+            y[(size_t)m * N + (size_t)blockIdx.x * 64 + o] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+        }
+        return true;
+    }
     if (threadIdx.x < 64) {
         for (int m = 0; m < M; m++) {
             float v = 0.f;
@@ -181,17 +224,33 @@ __device__ __forceinline__ void skinny_mma_t(const unsigned char* __restrict__ d
             y[(size_t)m * N + (size_t)blockIdx.x * 64 + threadIdx.x] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
         }
     }
+    return true;
 }
 
 // the entry points: the shared partial sums [warps][64 rows of W][16 rows of x], and the wide form where M is over 8
-template <int BITS, bool X>
-__device__ __forceinline__ void skinny_entry(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, uint32_t base) {
-    __shared__ float red[SK_WARPS][64][16];
-    if (M > 8) skinny_mma_t<BITS, X, true>(data, blocks, x, y, N, K, M, base, red);
-    else skinny_mma_t<BITS, X, false>(data, blocks, x, y, N, K, M, base, red);
+template <int BITS, bool X, bool ASK, int SPLIT = 1>
+__device__ __forceinline__ void skinny_entry(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, uint32_t base, float* parts = nullptr, int* done = nullptr) {
+    __shared__ float red[SK_WARPS / SPLIT][64][16];
+    const bool wrote = M > 8 ? skinny_mma_t<BITS, X, true, ASK, SPLIT>(data, blocks, x, y, N, K, M, base, red, parts, done) : skinny_mma_t<BITS, X, false, ASK, SPLIT>(data, blocks, x, y, N, K, M, base, red, parts, done);
+    (void)wrote;  // (in every form the one block of a row block that wrote its 64 rows of y goes on here: the place for work that follows them)
 }
-extern "C" __global__ void __launch_bounds__(256, 2) skinnyx4(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M) { skinny_entry<4, false>(data, blocks, x, y, N, K, M, 0); }
-extern "C" __global__ void __launch_bounds__(256, 2) skinnyx5(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M) { skinny_entry<5, false>(data, blocks, x, y, N, K, M, 0); }
+// (each form is a kernel of its own: with the asking behind a test in it, the plain one lost 12 to 18% on Gemma 4 12B's 3,840-row matrices at 1 row, RTX 4080 SUPER)
+#define SKINNY(NAME, BITS, ASK) \
+    extern "C" __global__ void __launch_bounds__(256, 2) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M) { skinny_entry<BITS, false, ASK>(data, blocks, x, y, N, K, M, 0); }
+SKINNY(x4, 4, false)
+SKINNY(x5, 5, false)
+SKINNY(x6, 6, false)
+SKINNY(a4, 4, true)
+SKINNY(a5, 5, true)
+SKINNY(a6, 6, true)
 // the exact four-bit layout (Int4H): Int4's steps, its own scales over `base` (the pack's tiers[1])
-extern "C" __global__ void __launch_bounds__(256, 2) skinnyx4h(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base) { skinny_entry<4, true>(data, blocks, x, y, N, K, M, base); }
-extern "C" __global__ void __launch_bounds__(256, 2) skinnyx6(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M) { skinny_entry<6, false>(data, blocks, x, y, N, K, M, 0); }
+#define SKINNY_H(NAME, ASK) \
+    extern "C" __global__ void __launch_bounds__(256, 2) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base) { skinny_entry<4, true, ASK>(data, blocks, x, y, N, K, M, base); }
+SKINNY_H(x4h, false)
+SKINNY_H(a4h, true)
+// split over two blocks, asking L2 ahead (`base` is the exact four-bit layout's alone; Int6 is not split: skinny.rs, `form`)
+#define SKINNY_SPLIT(NAME, BITS, X) \
+    extern "C" __global__ void __launch_bounds__(128, 4) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, float* parts, int* done) { skinny_entry<BITS, X, true, 2>(data, blocks, x, y, N, K, M, base, parts, done); }
+SKINNY_SPLIT(s4, 4, false)
+SKINNY_SPLIT(s5, 5, false)
+SKINNY_SPLIT(s4h, 4, true)
