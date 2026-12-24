@@ -9,7 +9,7 @@ name: CI
 # lint without default features and its WebAssembly build beside it, lint-nodefault), Build & Test (the
 # codec, the store and the glyd-gpu crate) and the engine's Linux x86_64 tests (development build, in parts side by side), each where the change reaches its
 # crates (.github/scripts/crates.sh: a crate's files, a Cargo.lock entry among its dependencies, a crate it depends on); and where a change touches their
-# files: the kernels' compile (nvcc and HIP), the installers, the site (deployed from main), the container images, the CPU pack, the release signing, the
+# files: the kernels' compile (nvcc for two generations), the installers, the site (deployed from main), the container images, the CPU pack, the release signing, the
 # winget manifests, Ibis and Starlings. A landing batch also runs, where it changes Starlings or the cluster's files, Starlings' build and unit tests on
 # Windows and macOS and the GPU job's checks of glyd cluster alone; where it changes the engine's download, file or path code (or a cfg(windows)/cfg(unix)
 # line), the Windows release build's tests of it (issue 1371: four faults the gate did not see). `Fast gate` passes when each of these passed or was
@@ -21,7 +21,8 @@ name: CI
 # passed: the real-GPU tests (both parts; every family's logits among them where a family, a kernel or the logits' fixtures changed), the engine's tests
 # of minutes (its #[ignore]d tests that hold a rule, and glyd-engine/tests/after-merge.txt's: job engine-slow, which then saves main's incremental build
 # state of the engine for the gate's parts), the recorded plans,
-# the Metal backend on GitHub's macOS and the fuzz targets' build (and a minute of each target that reads a changed parser). A landing batch does not wait
+# the kernels' compile for every architecture and for AMD (17 to 19 minutes of GitHub's machines, which every batch with a kernel in it waited for until
+# 2026-12-24), the Metal backend on GitHub's macOS and the fuzz targets' build (and a minute of each target that reads a changed parser). A landing batch does not wait
 # for them. Each push to main starts its run at once, beside a run of an earlier push still going (until 2026-12-18 one at a time: a merge's checks
 # started up to 90 minutes late); the GPU job waits for a GPU machine (it is never skipped because none
 # is online: the runner keeper starts one for a job that waits). A failure opens or adds to the issue "Main: slow checks failing", naming the pull requests
@@ -158,6 +159,7 @@ jobs:
       installers: ${{ steps.diff.outputs.installers }}
       plans: ${{ steps.diff.outputs.plans }}
       kernels: ${{ steps.diff.outputs.kernels }}
+      hip: ${{ steps.diff.outputs.hip }}
       site: ${{ steps.diff.outputs.site }}
       deploy: ${{ steps.diff.outputs.deploy }}
       docker: ${{ steps.diff.outputs.docker }}
@@ -282,7 +284,7 @@ jobs:
               fuzz) [[ "$SECONDS_EACH" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "::error::task=fuzz: seconds is a whole number from 1 to 9999"; exit 1; } ;;
               site) [ "$GITHUB_REF" = refs/heads/main ] || echo "::notice::task=site on $GITHUB_REF: the site is built, and deployed only from main" ;;
             esac
-            for k in checks code tests codec engine engineslow versions workflows chart installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings starlingsos winpaths gpu gpulogits gpubench metal platforms full nightly; do
+            for k in checks code tests codec engine engineslow versions workflows chart installers plans kernels hip site deploy docker cpupack sign winget ibis fuzz starlings starlingsos winpaths gpu gpulogits gpubench metal platforms full nightly; do
               v=false
               case "$task/$k" in
                 site/site | metal/metal | gpu/gpu | gpu/gpulogits | gpu-bench/gpubench | cpu-pack/cpupack | fuzz/fuzz) v=true ;;
@@ -295,7 +297,7 @@ jobs:
           # (a full run checks all that a full run of main does, whatever it changes: a pull request labeled full-ci too)
           out() {
             local v=$2
-            case " code codec engine engineslow versions workflows chart installers plans kernels site sign ibis " in *" $1 "*) [ "${full:-false}" = true ] && v=true ;; esac
+            case " code codec engine engineslow versions workflows chart installers plans kernels hip site sign ibis " in *" $1 "*) [ "${full:-false}" = true ] && v=true ;; esac
             # (the builds and tests run once, on the landing batch: `batched`, set below)
             case " $batched " in *" $1 "*) v=false ;; esac
             # (but a landing batch that changes Starlings or the cluster's files runs the GPU job's cluster checks in its gate: `gatecluster`, below)
@@ -311,13 +313,13 @@ jobs:
           # `full-ci` to run them on it); and the push a batch's merge makes runs none of them again (its tree is the batch's: main requires the
           # branch up to date), only the site's build and deploy where the site changed. A fork's pull request is gated whole, as before.
           # The slow checks run AFTER the merge, on main: a landing batch's gate is what reads the tree and the unit tests of what it changes, and the GPU
-          # tests, every family's logits, the recorded plans, Metal and the fuzz targets' build run on the push its merge makes (`slow` below), by the same
+          # tests, every family's logits, the recorded plans, Metal, AMD's kernels and the fuzz targets' build run on the push its merge makes (`slow` below), by the same
           # paths, against everything main got since its last run that passed. A failure there opens the rolling issue, which stops the lander.
-          batched=""; slow="engineslow plans fuzz gpu gpulogits metal"
+          batched=""; slow="engineslow plans fuzz gpu gpulogits metal hip"
           case "$GITHUB_EVENT_NAME" in
             pull_request)
               if [ "$FORK" != true ] && [ "$FULL_LABEL" != true ] && [[ "$HEAD_REF" != land/* ]]; then
-                batched="tests codec engine engineslow plans kernels site ibis starlings starlingsos winpaths docker cpupack fuzz gpu platforms gpulogits metal"
+                batched="tests codec engine engineslow plans kernels hip site ibis starlings starlingsos winpaths docker cpupack fuzz gpu platforms gpulogits metal"
                 echo "::notice::a pull request outside a landing batch: the checks that read the tree; its builds and tests run on its batch"
               elif [ "$FORK" != true ] && [ "$FULL_LABEL" != true ]; then
                 batched=$slow
@@ -365,7 +367,7 @@ jobs:
           out full "$full"; out nightly "$nightly"; out checks true; out gpubench false
           if [ "$diff" = false ]; then
             # (a full run: everything but the checks of files that only a pull request changes; a timer's run with nothing new: nothing)
-            for k in code tests codec engine engineslow versions workflows chart installers plans kernels site sign ibis; do out "$k" "$full"; done
+            for k in code tests codec engine engineslow versions workflows chart installers plans kernels hip site sign ibis; do out "$k" "$full"; done
             for k in deploy docker cpupack winget starlings starlingsos winpaths; do out "$k" false; done
             out fuzz "$nightly"; out platforms "$full"; out metal "$full"
             # The GPU job, every family's logits among it, in every full run (two-hourly where main changed, nightly, by hand): a landing batch runs it by its
@@ -418,7 +420,8 @@ jobs:
               # (the push of a batch's merge builds and tests nothing again: the batch's gate ran them on this tree; where the range holds any other
               # push, a pull request merged by its author, everything by its paths)
               if [ "$base" != "$empty" ] && git log --first-parent --format=%s "$base..HEAD" 2> /dev/null | grep -q . && ! git log --first-parent --format=%s "$base..HEAD" | grep -Evq '^Merge pull request #[0-9]+ from [^ ]+/land/'; then
-                batched="tests codec engine kernels ibis starlings"
+                # (but the kernels: a batch compiled them for two generations, this push does for all)
+                batched="tests codec engine ibis starlings"
                 echo "::notice::landing batches' merges alone: their builds and tests ran on the batches; the slow checks run here"
               fi ;;
           esac
@@ -464,8 +467,9 @@ jobs:
           # The recorded plans (plan::tests::the_plans_are_the_recorded_ones): where it changes the planner, its sizing or the fixtures the test reads (the
           # recorded plans, the releases' headers, the configurations).
           if has '^glyd-engine/(src/(plan|sizes|costs|machine)\.rs|tests/fixtures/(plans_p2a\.json|headers/|qwen35_configs\.json|gemma4_12b_config\.json|glm5_next_config\.json|qwen4x_config\.json|glm_moe_dsa_config\.json))'; then out plans true; else out plans false; fi
-          # (the kernels' compile, nvcc for every architecture and HIP: where the kernels, their headers or their build change)
-          if has '^(glyd-engine/kernels/|glyd-engine/build\.rs$|gpu/|xtask/src/kernel_regs\.rs$|scripts/check_hip_runtime\.sh$)'; then out kernels true; else out kernels false; fi
+          # (the kernels' compile, nvcc and, after the merge, HIP: where the kernels, their headers or their build change)
+          kernels=false; if has '^(glyd-engine/kernels/|glyd-engine/build\.rs$|gpu/|xtask/src/kernel_regs\.rs$|scripts/check_hip_runtime\.sh$)'; then kernels=true; fi
+          out kernels "$kernels"; out hip "$kernels"
           # (the site: the guide, what its generators read, the generators and the fit calculator; built on a pull request, deployed from main)
           if has '^(docs/|benchmarks/gates/|glyd-engine/tests/fixtures/headers/)|^glyd-engine/(src/(support|levels|machine|kvcal|plan|calculator)\.rs|src/runtime/(config|describe)\.rs|Cargo\.toml|models\.json)$|^benchmarks/gpu/rtx4080s-serve-probe-2026-10-19/README\.md$|^research/tp-8xa100-2026-10-22/README\.md$|^starlings/docs/service-adapter\.md$|^xtask/src/(gen_models|gen_reference|gate_docs|gen_fit_models)\.rs$|^scripts/(build_site|build_pages|build_fitcalc)\.sh$|^scripts/fitcalc_check\.mjs$'; then site=true; else site=false; fi
           out site "$site"
@@ -1072,6 +1076,10 @@ jobs:
     if: needs.changes.outputs.kernels == 'true'
     runs-on: ${{ (vars.CI_RUNNER || vars.AWS_RUNNERS) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AWS_CI == 'on' && vars.CI_RUNNER || needs.changes.outputs.pccpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (its own container on either; never the PC for a fork's pull request)
     timeout-minutes: 40
+    # (a landing batch: sm_89, most of the project's own GPUs, and sm_120, whose compiler gives a kernel the most registers; every architecture on main after
+    # the merge, in a full run, and on a pull request labeled full-ci or from a fork)
+    env:
+      KERNEL_ARCHS: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.event.pull_request.labels.*.name, 'full-ci') && 'gate' || 'all' }}
     container:
       image: nvidia/cuda:13.0.3-devel-rockylinux8
       # (a cap on the container's memory, swap included, so that ptxas cannot take the whole machine where this runs on glyd-pc: a global out-of-memory took it down on Nov 20)
@@ -1081,13 +1089,13 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.commit }}
-      # A compile that passed is remembered by the content of the kernels: a rerun, or a push that changed none of them, skips nvcc.
+      # A compile that passed is remembered by the content of the kernels and the architectures it was for: a rerun, or a push that changed none of them, skips nvcc.
       - id: memo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
         with:
           path: /tmp/kernels-compiled
-          key: kernels-compiled-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/*.cu', 'gpu/*.h', 'xtask/src/kernel_regs.rs') }}
-      - name: nvcc for sm_75, 80, 86, 89, 90a, 100 and 120
+          key: kernels-compiled-${{ env.KERNEL_ARCHS }}-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/*.cu', 'gpu/*.h', 'xtask/src/kernel_regs.rs') }}
+      - name: nvcc for ${{ env.KERNEL_ARCHS == 'gate' && 'sm_89 and 120 (the others after the merge)' || 'sm_75, 80, 86, 89, 90a, 100 and 120' }}
         if: steps.memo.outputs.cache-hit != 'true'
         env:
           # (nvcc processes at once besides sm_89's: 3 on GitHub's 4 cores; 2 on the owner's PC, which has other jobs' work and benchmarks to leave room for)
@@ -1100,14 +1108,15 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.97.1
           source "$HOME/.cargo/env"
           cd glyd-engine/kernels
-          # (the six architectures at once, one nvcc each: the runner has the cores for it, and it took the sum of them one after the other)
+          others='75 80 86 90a 100 120'; [ "$KERNEL_ARCHS" = gate ] && others=120
+          # (the architectures at once, one nvcc each: the runner has the cores for it, and it took the sum of them one after the other)
           nvcc -cubin -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_89 -Xptxas -v -o /tmp/engine_89.cubin engine.cu > /tmp/ptxas.txt 2>&1 &
           p89=$!
-          printf '%s\n' 75 80 86 90a 100 120 | xargs -P "$NVCC_JOBS" -I{} sh -c 'nvcc -cubin -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_{} -Xptxas -v -o /tmp/engine_{}.cubin engine.cu > /tmp/ptxas_{}.txt 2>&1 || { cat /tmp/ptxas_{}.txt; exit 1; }'
+          printf '%s\n' $others | xargs -P "$NVCC_JOBS" -I{} sh -c 'nvcc -cubin -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_{} -Xptxas -v -o /tmp/engine_{}.cubin engine.cu > /tmp/ptxas_{}.txt 2>&1 || { cat /tmp/ptxas_{}.txt; exit 1; }'
           wait "$p89" || { cat /tmp/ptxas.txt; exit 1; }
           # A kernel past 64 registers a thread names its block size, on every architecture: a 1,024-thread launch of one that doesn't fails
           # ("too many resources requested for launch"). sm_120's compiler gave g4_add_norm 80 (sm_89's 53), and an RTX 5060 Ti could not run Gemma 4.
-          for a in 89 75 80 86 90a 100 120; do f=/tmp/ptxas_$a.txt; [ "$a" = 89 ] && f=/tmp/ptxas.txt; echo "sm_$a:"; cargo xtask kernel-regs "$f" . || bad=1; done
+          for a in 89 $others; do f=/tmp/ptxas_$a.txt; [ "$a" = 89 ] && f=/tmp/ptxas.txt; echo "sm_$a:"; cargo xtask kernel-regs "$f" . || bad=1; done
           [ -z "$bad" ]
           grep -A3 -E "entry function '(rmsnorm1p|rmsnorm1p_add|q35_prep|attn256|attn256_split|attn256_merge|conv_silu|gdn_recurrent|gdn_chunk|gated_norm|small_linear)'" /tmp/ptxas.txt || true
           mkdir -p /tmp/kernels-compiled && date -u > /tmp/kernels-compiled/at
@@ -1117,11 +1126,11 @@ jobs:
         run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
 
   # The packages of kernels for AMD's GPUs (GLYD_HIP=1: kernels/engine.cu by hipcc, a package a generation) and the engine with them, compiled and not run:
-  # GitHub's machines have no AMD GPU, and ROCm's compiler from AMD's apt repository is all the build needs. As the kernels' compile: the full run's, and the gate's where a change touches the kernels.
+  # GitHub's machines have no AMD GPU, and ROCm's compiler from AMD's apt repository is all the build needs. The full run's, and main's after the merge of a change that touches the kernels.
   hip:
     name: HIP kernels compile (AMD)
     needs: changes
-    if: needs.changes.outputs.kernels == 'true'
+    if: needs.changes.outputs.hip == 'true'
     # (GitHub's: the job installs ROCm with sudo, and a job on the project's own runners has no sudo)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -2361,7 +2370,7 @@ jobs:
 
   # The fast gate: passes when every job of the gate succeeded, or was skipped by design (.github/scripts/ci-result.sh: a pull request that changes only docs
   # skips the heavy ones, so it reports in seconds; a job cancelled, or skipped where this run asks for it, fails it). On a full run the recorded plans are in
-  # it, and Minimum Rust version and the release build wait for it; the kernels' compile (nvcc and HIP, the gate's only where a change touches the kernels) and
+  # it, and Minimum Rust version and the release build wait for it; the kernels' compile (nvcc, the gate's only where a change touches the kernels; HIP, after the merge) and
   # the three systems run beside it and count in `Full tier` and `CI result`.
   gate:
     name: Fast gate
@@ -2421,8 +2430,9 @@ jobs:
   # a later commit's gate has passed.
   main-gate:
     name: Main's fast gate failed (the rolling issue)
-    needs: [changes, gate]
-    if: ${{ !cancelled() && needs.gate.result == 'failure' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    # (and the kernels' compiles, which are not in the gate)
+    needs: [changes, gate, kernels, hip]
+    if: ${{ !cancelled() && (needs.gate.result == 'failure' || needs.kernels.result == 'failure' || needs.hip.result == 'failure') && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 5
     permissions:
