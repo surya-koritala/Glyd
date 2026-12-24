@@ -12990,7 +12990,7 @@ pub(crate) fn replies_beside<'a>(alone: &'a [Seen], beside: &'a [Seen]) -> (Vec<
 }
 
 /// Room in a step's slot for its sequence's first `upto` tokens, as the scheduler asks for it before a pass.
-fn room(s: &mut dyn crate::sched::ModelStep, slot: i32, upto: usize) -> Result<()> {
+pub(crate) fn room(s: &mut dyn crate::sched::ModelStep, slot: i32, upto: usize) -> Result<()> {
     if s.grow(slot, upto)? {
         Ok(())
     } else {
@@ -13030,6 +13030,20 @@ fn fill_named(s: &mut dyn crate::sched::ModelStep, slot: i32, t: &[u32], by: usi
 /// A prompt alone in a step's slot from its first token (`fill_from`).
 fn fill(s: &mut dyn crate::sched::ModelStep, slot: i32, t: &[u32], by: usize, last: bool) -> Result<Option<Vec<f32>>> {
     fill_from(s, slot, 0, t, by, last)
+}
+
+/// A prompt's pieces from `start` as the scheduler runs them: a chunk's tokens at most, none across a boundary the step keeps recurrent states at (`every` tokens apart; 0: none).
+fn pieces(t: &[u32], start: usize, chunk: usize, every: usize) -> Vec<&[u32]> {
+    let (mut out, mut at) = (Vec::new(), start);
+    while at < t.len() {
+        let mut n = (t.len() - at).min(chunk);
+        if every > 0 {
+            n = n.min((at / every + 1) * every - at);
+        }
+        out.push(&t[at..at + n]);
+        at += n;
+    }
+    out
 }
 
 /// A row's history of discrete choices, where the step keeps them (`Hist`).
@@ -13431,6 +13445,8 @@ fn sizes_done(case: &str, fails: usize, open: usize) -> Result<()> {
 ///     mark (DeepSeek-V4's compressed entries);
 ///   - a long sequence (9 chunks and 24 steps) cut back by 10 tokens and to its third chunk's end, or gone on from a mark at its third chunk's end: kept, or refused where the
 ///     sliding layers' blocks behind the place were given back, and where kept the bits too;
+///   - a sequence that holds rows beside its states (src/dynamic/held_rows.rs) set back within them to before its mark and gone on past it with other tokens: neither it nor one that shares its start
+///     goes on from that mark, which is of tokens it no longer has;
 ///   - a start shared with an empty slot (`share`): the full blocks of what the two have in common, or a recurrent model's mark with its states copied, or nothing where
 ///     the states are not kept at a mark; the sharer and the sequence it shared from both go on as sequences that shared nothing do, and the sharer too after the other has ended;
 ///   - through the scheduler: a conversation's second turn (the first's prompt and reply and more) goes on from all the first left, another's second turn that leaves the reply
@@ -13484,19 +13500,6 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
     let chunk = s.chunk();
     // (the boundaries the step keeps recurrent states at, where the scheduler ends a prompt's pieces: 0 none)
     let every = s.snap_every();
-    // a prompt's pieces from `start` as the scheduler runs them: a chunk's tokens at most, none across a boundary
-    fn pieces(t: &[u32], start: usize, chunk: usize, every: usize) -> Vec<&[u32]> {
-        let (mut out, mut at) = (Vec::new(), start);
-        while at < t.len() {
-            let mut n = (t.len() - at).min(chunk);
-            if every > 0 {
-                n = n.min((at / every + 1) * every - at);
-            }
-            out.push(&t[at..at + n]);
-            at += n;
-        }
-        out
-    }
     let toks = |n: usize, seed: u32| -> Vec<u32> { (0..n as u32).map(|i| 3 + (i * 7919 + seed * 104_729) % (vocab - 3)).collect() };
     // tokens a step at a time, each a row alone
     fn steps(s: &mut dyn ModelStep, slot: i32, start: usize, t: &[u32]) -> Result<()> {
@@ -13582,6 +13585,66 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
         fails += same(&what, &want, &got)? | (whole != n) as usize;
     }
     s.release(&[0, 1])?;
+    // set back to before its mark: that is a place of tokens it no longer has, and neither it nor a sequence that shares its start may go on from there. (A sequence that holds rows beside its
+    // states is set back anywhere within them, src/dynamic/held_rows.rs: the prompt, five tokens and the mark, three tokens more, then back to three after the prompt and other tokens to past the
+    // mark. It holds them in steps of several rows alone: another sequence rides in each)
+    let mut set_back = 0;
+    if marks && !cuts {
+        let (other, rider) = (toks(24, 5), toks(p.len() + 80, 6));
+        let text = [&p[..], &g[..3], &other[..]].concat();
+        let (mark, to, within) = (p.len() + 5, p.len() + 3, p.len() + 10);
+        // (tokens `t` of slot 0 from `start` on, a step each, the rider's from `at` on beside them)
+        let pairs = |s: &mut dyn ModelStep, start: usize, t: &[u32], at: &mut usize| -> Result<()> {
+            for (i, &tok) in t.iter().enumerate() {
+                room(s, 0, start + i + 2)?;
+                room(s, 2, *at + 2)?;
+                s.decode(&[Row::new(tok, start + i, &[0]), Row::new(rider[*at], *at, &[2])])?;
+                *at += 1;
+            }
+            Ok(())
+        };
+        let begin = |s: &mut dyn ModelStep| -> Result<usize> {
+            fill(s, 0, &p, chunk, false)?;
+            fill(s, 2, &rider[..p.len()], chunk, false)?;
+            Ok(p.len())
+        };
+        for shares in [false, true] {
+            let mut at = begin(s)?;
+            pairs(s, p.len(), &g[..5], &mut at)?;
+            s.mark(0, mark)?;
+            pairs(s, mark, &g[5..8], &mut at)?;
+            if s.resume(0, to)? != to {
+                s.release(&[0, 2])?;
+                break;
+            }
+            set_back += 1;
+            pairs(s, to, &other, &mut at)?;
+            let (slot, kept) = if shares { (1, s.share(0, 1, within)?) } else { (0, s.resume(0, within)?) };
+            let more = |from: usize| [&text[from..within], &tail[..]].concat();
+            // (where it goes on from no place: from its first token, as the scheduler has it then)
+            let got = if kept > 0 {
+                fill_last(s, slot, kept, &more(kept), chunk)?
+            } else {
+                s.release(&[0, 1, 2])?;
+                fill_last(s, slot, 0, &more(0), chunk)?
+            };
+            s.release(&[0, 1, 2])?;
+            let want = if kept > 0 {
+                let mut at = begin(s)?;
+                pairs(s, p.len(), &text[p.len()..kept], &mut at)?;
+                fill_last(s, 0, kept, &more(kept), chunk)?
+            } else {
+                fill_last(s, 0, 0, &more(0), chunk)?
+            };
+            s.release(&[0, 2])?;
+            let who = if shares { "one that shares the start of a sequence" } else { "a sequence" };
+            fails += same(
+                &format!("{who} set back to {to} tokens, before its mark at {mark}, and gone on past it with others: asked to go on within {within}, from {kept}, then {} more", tail.len()),
+                &want,
+                &got,
+            )?;
+        }
+    }
     // a long sequence: 9 chunks, then 24 steps
     let long = toks(9 * chunk, 7);
     let all = long.len() + g.len();
@@ -13982,6 +14045,13 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
         told(&by_hand, &ry)
     );
     s.trace_choices(false);
+    // (a model whose sequences hold rows is set back within them, or that check tried nothing)
+    if e.holds().0 && set_back < 2 {
+        println!("FAIL a sequence that holds rows beside its states, set back to before its mark: {set_back} of 2 were");
+        fails += 1;
+    } else if !e.holds().0 {
+        println!("a sequence set back to before its mark: not asked (this model's sequences hold no rows beside their states)");
+    }
     if fails > 0 {
         return err(format!("keepcheck {case}: {fails} failed"));
     }
@@ -16090,7 +16160,7 @@ fn ref_verdict(
 }
 
 /// The k-th prompt of `usercheck`: `n` tokens, the i-th 3 + (7919 i + 104729 k) mod (vocab - 3).
-fn user_prompt(k: usize, n: usize, vocab: u32) -> Vec<u32> {
+pub(crate) fn user_prompt(k: usize, n: usize, vocab: u32) -> Vec<u32> {
     (0..n as u32).map(|i| 3 + (i * 7919 + k as u32 * 104_729) % (vocab - 3)).collect()
 }
 

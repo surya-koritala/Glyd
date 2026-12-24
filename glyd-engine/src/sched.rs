@@ -1863,6 +1863,9 @@ pub struct Sched<B: ModelStep> {
     loading: Vec<Seq>,
     /// How a sequence sent back for room gives its cache up.
     swap: SwapMode,
+    /// A check's: every copy back is waited for where it would be asked after (`join_loaded`), so that the same requests take the same steps each time.
+    #[cfg(feature = "dev")]
+    pub(crate) copies_waited: bool,
     next_id: u64,
     eos: Vec<i64>,
     pub stats: Stats,
@@ -2096,6 +2099,8 @@ impl<B: ModelStep> Sched<B> {
             active: Vec::new(),
             loading: Vec::new(),
             // (a development build's GLYD_ENGINE_SWAP: 0 recompute only, as before; 1 swap wherever the step can)
+            #[cfg(feature = "dev")]
+            copies_waited: false,
             swap: match crate::tune!("GLYD_ENGINE_SWAP").as_deref() {
                 Some("0") => SwapMode::Never,
                 Some("1") => SwapMode::Always,
@@ -3741,9 +3746,13 @@ impl<B: ModelStep> Sched<B> {
 
     /// The sequences whose copy back from the host is done (`ModelStep::swap_ready`) join the running ones, in the order they came back; with `wait`, the first is waited for.
     fn join_loaded(&mut self, wait: bool) -> Result<()> {
+        #[cfg(feature = "dev")]
+        let every = self.copies_waited;
+        #[cfg(not(feature = "dev"))]
+        let every = false;
         let mut i = 0;
         while i < self.loading.len() {
-            if self.be.swap_ready(self.loading[i].pages[0], wait && i == 0, &mut self.store)? {
+            if self.be.swap_ready(self.loading[i].pages[0], every || wait && i == 0, &mut self.store)? {
                 let s = self.loading.remove(i);
                 self.active.push(s);
             } else {
@@ -5169,6 +5178,10 @@ impl<B: ModelStep> Sched<B> {
         let t = std::time::Instant::now();
         let t0 = crate::monitor::clock();
         self.be.procs(procs);
+        #[cfg(feature = "dev")]
+        if let Some(steps) = self.steps.as_mut() {
+            steps.push(StepMade { rows: Vec::new(), jobs: picks.iter().zip(&jobs).map(|(p, j)| (p.0, j.start, j.tokens.len(), j.last)).collect() });
+        }
         let samples = self.be.launch(&[], &jobs).and_then(|l| self.be.finish(l))?.1;
         if self.trace {
             eprintln!(
@@ -5729,6 +5742,10 @@ impl<B: ModelStep> Sched<B> {
         self.stats.before_ns += tb.elapsed().as_nanos() as u64;
         let t = std::time::Instant::now();
         self.be.procs(procs);
+        #[cfg(feature = "dev")]
+        if let Some(steps) = self.steps.as_mut() {
+            steps.push(StepMade { rows: idx.iter().zip(&rows).map(|(&i, r)| (self.active[i].id, r.pos)).collect(), jobs: Vec::new() });
+        }
         let samples = self.be.launch(&rows, &[]).and_then(|l| self.be.finish(l))?.0;
         self.stepped(t.elapsed().as_nanos() as u64, 0, rows.len(), rows.iter().map(|r| r.pos as u64 + 1).sum());
         self.stats.decode_ns += t.elapsed().as_nanos() as u64;
