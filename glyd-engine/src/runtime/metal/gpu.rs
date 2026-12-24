@@ -84,18 +84,25 @@ pub const KERNELS: &[&str] = &[
     "moe_route",
     "silu_halves",
     "moe_sum",
-    "gq_few_6_1",
-    "gq_few_6_2",
-    "gq_few_6_4",
-    "gq_few_5_1",
-    "gq_few_5_2",
-    "gq_few_5_4",
-    "gq_few_4_1",
-    "gq_few_4_2",
-    "gq_few_4_4",
-    "dense_few_1",
-    "dense_few_2",
-    "dense_few_4",
+    "few_6_1",
+    "few_6_2",
+    "few_6_4",
+    "few_5_1",
+    "few_5_2",
+    "few_5_4",
+    "few_4_1",
+    "few_4_2",
+    "few_4_4",
+    "few_16_1",
+    "few_16_2",
+    "few_16_4",
+    "own_6_1",
+    "own_6_2",
+    "own_5_1",
+    "own_5_2",
+    "own_4_1",
+    "own_4_2",
+    "own_16_2",
     "many_6_1",
     "many_6_2",
     "many_6_4",
@@ -260,24 +267,24 @@ pub struct HeadRule {
     pub masked: (u32, u32),
 }
 
-/// The rows a SIMD group of `dense_few` takes (products.metal's ROWS), and the most SIMD groups of a group of `many` (its TILES) and of the products of a
-/// few tokens (its GQ_PARTS).
-const DENSE_ROWS: usize = 8;
+/// The most SIMD groups of a group of `many` (products.metal's TILES), and the most parts a matrix's columns are cut in (a SIMD group each).
 const TILES: usize = 4;
 const PARTS: usize = 8;
 
-/// The SIMD groups a product of a few tokens gives the GPU at least, where its matrix has the columns for them. Measured on an Apple M4 (10 cores), six-bit
-/// codes: [2560, 8192] in 40 groups of one reads 50 GB/s, of two 83, of four 101; [8192, 2560] in 128 of one 97, of four 103; [512, 2560] in 8 of one
-/// 10, of eight 48 to 60; the memory alone gives 114.
-const GROUPS_AT_ONCE: usize = 256;
+/// The tokens of a pass whose products have one order of adding, so that a token's bits are the same whatever runs beside it: the rows a step that writes
+/// holds. A longer pass is a prompt's, by the kernel of many.
+pub const ONE_ORDER: usize = 48;
 
-/// The parts a product of a few tokens cuts its columns in, by the number of its groups of rows alone: a matrix of few rows hands out too few groups to keep
-/// the GPU's cores reading, and one cut along its columns too gives each core more of them at once.
-fn parts_of(groups: usize) -> usize {
-    (GROUPS_AT_ONCE / groups.max(1)).next_power_of_two().clamp(1, PARTS)
+/// The parts a matrix of `rows` rows has its columns cut in, each part's sum a chain of its own (products.metal). It is part of the order of adding: the
+/// matrix's alone, never the tokens' nor the GPU's. Enough of them that the 64 rows a group takes, one SIMD group a part, make 128 SIMD groups of the whole
+/// matrix and keep a GPU's cores at work; two at least, eight at most. (An Apple M2's 10 cores: a matrix of 256 to 1,024 rows is quickest in eight, of
+/// 2,560 in four, of 4,096 to 32,768 in two or no slower in them than a hundredth part of a step.)
+fn parts_of(rows: usize) -> usize {
+    (128 * 64usize).div_ceil(rows.max(1)).next_power_of_two().clamp(2, PARTS)
 }
 
-/// One launch of a product: its kernel, the tokens before it and its own, its groups (by the matrix's rows, by the tokens) and their SIMD groups.
+/// One launch of a product: its kernel, the tokens before it and its own, its groups (by the matrix's rows, by the tokens), their SIMD groups and the bytes of
+/// threadgroup memory each takes.
 #[derive(Debug, PartialEq)]
 struct Cut {
     kernel: String,
@@ -285,51 +292,53 @@ struct Cut {
     n: usize,
     groups: (usize, usize),
     wide: usize,
+    room: usize,
 }
 
-/// The most tokens left after the groups of 32 and more that go by the kernel of a few, for a matrix of `rows` rows in `bits` (16: dense). More go by the kernel
-/// of many, whose groups decode a weight once for all of their tokens but wait for one another at every step: a matrix of few rows gives it too few groups to keep
-/// the GPU's cores at work, and a weight that is quick to read loses less by being read again. Where the two cross was measured on an Apple M2 (10 cores) for
-/// 128 to 32,768 rows; other GPUs were not measured. A rule and not a timing on the machine: the two kernels add in another order, and equal machines answer alike.
-fn by_few(bits: u32, rows: usize) -> usize {
-    let quick_to_read = matches!(bits, 4 | 16);
-    // (the most rows, the tokens for a layout that is quick to read, for the other two)
-    let limits = [(384, 31, 31), (512, 31, 20), (768, 24, 20), (1024, 20, 13), (1536, 16, 10), (10_239, 12, 8)];
-    let (_, quick, slow) = limits.into_iter().find(|&(most, ..)| rows <= most).unwrap_or((0, 8, 7));
-    if quick_to_read {
-        quick
-    } else {
-        slow
-    }
-}
-
-/// How the `tokens` of a product by a matrix of `rows` rows (whole blocks of 64) in `bits` are cut among the kernels: groups of 128, 64 and 32 by the kernel of
-/// many tokens; what is left by one more of its launches, or by the kernel of a few (`by_few`), four at a time. A token's sums by the kernel of a few are the
-/// same whichever tokens are beside it.
-fn cut(bits: u32, rows: usize, tokens: usize) -> Vec<Cut> {
-    let (blocks, mut at, mut out) = (rows / 64, 0, Vec::new());
-    let mut launch = |kernel: String, n: usize, groups: (usize, usize), wide: usize| {
+/// How the `tokens` of a product by a matrix of `rows` rows (whole blocks of 64) in `bits` (16: dense) are cut among the kernels. Of a prompt, past `ONE_ORDER`
+/// tokens, groups of 128, 64 and 32 go by the kernel of many. What is left, and every token of a shorter pass, goes by the kernels of one order: which of
+/// them is a matter of time alone. Sixteen at a time by `own`, whose tile of decoded weights serves them all; what is left over them by one more such
+/// group from nine on, by one of eight, or by `few`, four, two or one at a time. A dense weight needs no decoding: up to twelve tokens go by `few`. `held` is
+/// the rows the input's buffer holds: where it has eight, five to seven tokens go by the group of eight too, which reads the rows past them.
+fn cut(bits: u32, rows: usize, tokens: usize, held: usize) -> Vec<Cut> {
+    let (parts, dense, mut at, mut out) = (parts_of(rows), bits == 16, 0, Vec::new());
+    // (`n` tokens by `kernel` in groups of `each`, a group's rows `high`)
+    let mut launch = |kernel: String, n: usize, each: usize, high: usize, wide: usize, room: usize| {
         if n > 0 {
-            out.push(Cut { kernel, at, n, groups, wide });
+            out.push(Cut { kernel, at, n, groups: (rows / high, n.div_ceil(each)), wide, room });
             at += n;
         }
     };
     let mut left = tokens;
-    for eights in [4, 2, 1] {
-        let group = 8 * eights * TILES;
-        launch(format!("many_{bits}_{eights}"), left / group * group, (blocks, left / group), TILES);
-        left %= group;
+    if tokens > ONE_ORDER {
+        for eights in [4, 2, 1] {
+            let each = 8 * eights * TILES;
+            launch(format!("many_{bits}_{eights}"), left / each * each, each, 64, TILES, 0);
+            left %= each;
+        }
     }
-    if left > by_few(bits, rows) {
-        // (never fewer than eight, which the kernel reads at once: a group that has fewer takes the last eight)
-        launch(format!("many_{bits}_1"), left, (blocks, 1), if left > 16 || bits == 16 || rows <= 1280 { TILES } else { 2 });
+    // (a tile of 64 rows and 16 columns for each part, whose place its tokens' sums take after it)
+    let tiles = parts * 4096;
+    let over = left % 16;
+    let few = match dense {
+        true if left <= 12 => left,
+        false if over <= 8 => over,
+        _ => 0,
+    };
+    launch(format!("own_{bits}_2"), left - few, 16, 64, parts, tiles);
+    if dense {
+        let each = few.min(4).next_power_of_two();
+        launch(format!("few_16_{each}"), few, each, 32, parts, parts * each * 128);
         return out;
     }
-    // (one or two after the fours by a launch of their own; three, or any of a large dense matrix, whose memory is what takes the time, by a four)
-    let (few, groups) = if bits == 16 { ("dense_few".to_string(), rows / DENSE_ROWS) } else { (format!("gq_few_{bits}"), blocks) };
-    let fours = if left > 2 && (left % 4 == 3 || bits == 16 && rows >= 2048) { left } else { left / 4 * 4 };
-    launch(format!("{few}_4"), fours, (groups, fours.div_ceil(4)), parts_of(groups));
-    launch(format!("{few}_{}", left - fours), left - fours, (groups, 1), parts_of(groups));
+    if few == 8 || few > 4 && tokens - few + 8 <= held {
+        launch(format!("own_{bits}_1"), few, 8, 64, parts, tiles);
+        return out;
+    }
+    // (three by a group of four; one or two after fours by a launch of their own)
+    let fours = if few % 4 == 3 { few } else { few / 4 * 4 };
+    launch(format!("few_{bits}_4"), fours, 4, 64, parts, parts * 1024);
+    launch(format!("few_{bits}_{}", few - fours), few - fours, few - fours, 64, parts, parts * (few - fours) * 256);
     out
 }
 
@@ -627,9 +636,9 @@ impl Pass<'_> {
     /// The products made for speed (products.metal) of `m`'s whole blocks of 64 rows: y [tokens, m.rows] = x [tokens, m.cols] times m turned, by the launches
     /// `cut` says, together. The caller has held every buffer to these numbers.
     fn fast_product(&mut self, x: &Buf, m: &Fast, y: &Buf, tokens: usize) -> Result<()> {
-        let launches = cut(m.bits, m.rows, tokens);
+        let launches = cut(m.bits, m.rows, tokens, x.bytes / (4 * m.cols));
         self.beside(|p| {
-            launches.iter().try_for_each(|&Cut { ref kernel, at, n, groups, wide }| {
+            launches.iter().try_for_each(|&Cut { ref kernel, at, n, groups, wide, room }| {
                 let a = [
                     Arg::At(x, 4 * at * m.cols),
                     Arg::At(m.data, m.data_at),
@@ -639,7 +648,7 @@ impl Pass<'_> {
                     Arg::U32(u(m.stride)?),
                     Arg::U32(u(n)?),
                 ];
-                p.run_wide(kernel, &a, (groups.0, groups.1, 1), wide)
+                p.run_with(kernel, &a, (groups.0, groups.1, 1), wide, room)
             })
         })
     }
@@ -1131,7 +1140,7 @@ impl Pass<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{by_few, cut, Arg, Gpu, DENSE_ROWS};
+    use super::{cut, parts_of, Arg, Gpu, ONE_ORDER, PARTS, TILES};
     use crate::runtime::metal::quant::QMat;
     use crate::runtime::reference::matvec;
     use crate::runtime::reference::testing::{fill, rel};
@@ -1151,13 +1160,20 @@ mod tests {
         p.wait().unwrap();
     }
 
-    /// The products' and the largest value's kernels, whose groups are of one size on every GPU, get those groups on this one: only the attention of a few
-    /// tokens asks how large they may be (`widest`).
+    /// The products' and the largest value's kernels, whose groups are of one size on every GPU (a product's parts are part of its order of adding), get those
+    /// groups on this one: only the attention of a few tokens asks how large they may be (`widest`).
     #[test]
     fn the_kernels_of_fixed_groups_get_them_on_this_gpu() {
         let g = Gpu::open().unwrap();
         for (kernel, p) in &g.pipes {
-            let wide = if kernel.starts_with("many_") { super::TILES } else { [1, super::PARTS][(*kernel == "largest") as usize] };
+            let ours = |names: &[&str]| names.iter().any(|n| kernel.starts_with(n));
+            let wide = if ours(&["few_", "own_", "largest"]) {
+                PARTS
+            } else if ours(&["many_"]) {
+                TILES
+            } else {
+                1
+            };
             assert!(
                 p.maxTotalThreadsPerThreadgroup() >= wide * super::LANES,
                 "{kernel}: {} threads of {}",
@@ -1168,27 +1184,37 @@ mod tests {
         assert!(super::super::HEADS_AT_ONCE.iter().all(|h| g.widest(&format!("attention_few_{h}")).unwrap() >= 1));
     }
 
-    /// The launches a product's tokens are cut in take each token once and in order, from 1 to 300 tokens; the kernel of many never has fewer than the eight it
-    /// reads at once, nor groups that do not hold its tokens or hold none; and up to `by_few` tokens all go by the kernel of a few.
+    /// The launches a product's tokens are cut in take each token once and in order, from 1 to 300 tokens, in groups that hold them all; `own` and `many`
+    /// never read a row the input does not hold, eight at once; and up to `ONE_ORDER` tokens every launch is of a kernel of one order, with the matrix's own parts.
     #[test]
     fn a_products_tokens_are_each_cut_into_one_launch() {
         for (bits, rows) in [(6, 64), (5, 512), (4, 576), (4, 1088), (16, 1024), (16, 8192), (6, 12288), (6, 32768)] {
-            for tokens in 1..=300 {
-                let (mut at, what) = (0, format!("{bits} bits, {rows} rows, {tokens} tokens"));
-                for c in cut(bits, rows, tokens) {
-                    let a_group = match c.kernel.rsplit('_').next().and_then(|n| n.parse::<usize>().ok()).unwrap() {
-                        eights if c.kernel.starts_with("many") => 8 * eights * c.wide,
-                        n => n,
+            for (tokens, held) in (1..=300).flat_map(|t| [(t, t), (t, t + 2), (t, 512)]) {
+                let (mut at, what) = (0, format!("{bits} bits, {rows} rows, {tokens} tokens of {held}"));
+                for c in cut(bits, rows, tokens, held) {
+                    let (name, size) = c.kernel.rsplit_once('_').map(|(k, n)| (k, n.parse::<usize>().unwrap())).unwrap();
+                    let (kind, of) = name.split_once('_').unwrap();
+                    let (each, high, wide) = match kind {
+                        "many" => (8 * size * TILES, 64, TILES),
+                        "own" => (8 * size, 64, parts_of(rows)),
+                        _ => (size, if bits == 16 { 32 } else { 64 }, parts_of(rows)),
                     };
-                    assert!(c.at == at && c.n > 0 && c.groups.1 == c.n.div_ceil(a_group), "{what}: {c:?}");
-                    let few = by_few(bits, rows);
-                    assert_eq!(c.kernel.starts_with("many"), c.n >= 8 && (c.n >= 32 || tokens % 32 > few), "{what}: {c:?}");
-                    assert_eq!(c.groups.0 * if c.kernel.starts_with("dense") { DENSE_ROWS } else { 64 }, rows, "{what}: {c:?}");
+                    assert!(c.at == at && c.n > 0 && c.groups == (rows / high, c.n.div_ceil(each)) && c.wide == wide, "{what}: {c:?}");
+                    assert!(of == bits.to_string() && super::KERNELS.contains(&c.kernel.as_str()), "{what}: {c:?}");
+                    assert!(kind == "few" || c.n >= 8 || (kind, size) == ("own", 1) && c.at + 8 <= held, "{what}: {c:?}");
+                    assert!(kind != "many" || tokens > ONE_ORDER, "{what}: {c:?}");
                     at += c.n;
                 }
                 assert_eq!(at, tokens, "{what}");
             }
         }
+    }
+
+    /// The parts of a matrix's columns are the order its products are added in: a change of them moves the bits of replies, so they are held here.
+    #[test]
+    fn a_matrixs_parts_are_its_rows_alone() {
+        let held = [(64, 8), (1024, 8), (1088, 8), (2048, 4), (2560, 4), (4032, 4), (4096, 2), (8192, 2), (262_144, 2)];
+        assert!(held.iter().all(|&(rows, parts)| parts_of(rows) == parts));
     }
 
     /// Kernels are compiled in one place, and there as they are written: `(a + b) - b` and `a c + a - a c`, which algebra makes a, keep what rounding makes of
@@ -1270,17 +1296,28 @@ mod tests {
         }
     }
 
-    /// Products of 1 to 40 tokens by a matrix of each layout, of few rows and of many: every count's rows are the reference's to 1e-5 of the largest, nothing
-    /// is written past the last, and up to `by_few` tokens each row is to the bit what it is alone.
+    /// Products of 1 to 56 tokens by a matrix of each layout, cut in eight, four and two parts. Up to `ONE_ORDER` tokens each token's product is to the bit
+    /// what the CPU makes of it in the order the kernels are written to (products.metal), so whatever runs beside it; past them it is the reference's to
+    /// 1e-5 of the largest. Nothing is written past the last token.
     #[test]
     fn a_product_of_any_count_of_tokens_is_each_tokens_own() {
         const PAST: f32 = 12345.0;
-        let (g, cols, most) = (Gpu::open().unwrap(), 160, 40);
-        let x = fill("counts x", most * cols, -3.0, 3.0);
-        let xb = g.upload(&x).unwrap();
-        for rows in [192usize, 576, 1088] {
+        let (g, most) = (Gpu::open().unwrap(), 56);
+        // (a row's sum by its parts: whole runs of 32 columns, the columns past them the last part's)
+        let in_order = |w: &[f32], x: &[f32], parts: usize| {
+            let runs = w.len() / 32;
+            (0..parts).fold(0.0f32, |all, p| {
+                let end = if p + 1 == parts { w.len() } else { 32 * ((p + 1) * runs / parts) };
+                all + (32 * (p * runs / parts)..end).fold(0.0f32, |sum, k| w[k].mul_add(x[k], sum))
+            })
+        };
+        for (rows, cols, layouts) in
+            [(192usize, 160usize, &[16u32, 6, 5, 4][..]), (1088, 416, &[16, 6, 5, 4]), (2112, 288, &[16, 6, 5, 4]), (4160, 96, &[16, 6]), (576, 176, &[16])]
+        {
+            let x = fill("counts x", most * cols, -3.0, 3.0);
+            let xb = g.upload(&x).unwrap();
             let w: Vec<u16> = fill("counts", rows * cols, -0.1, 0.1).iter().map(|&v| (v.to_bits() >> 16) as u16).collect();
-            for bits in [16u32, 6, 5, 4] {
+            for &bits in layouts {
                 let pack = match bits {
                     6 => Some(pack::pack_int6_checked(&w, rows, cols).unwrap()),
                     5 => Some(pack::pack_int5_checked(&w, rows, cols).unwrap()),
@@ -1297,26 +1334,29 @@ mod tests {
                 }
                 let held_f: Vec<f32> = held.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
                 let want: Vec<f32> = x.chunks(cols).flat_map(|r| matvec(&held_f, cols, r)).collect();
+                let ours: Vec<f32> =
+                    x.chunks(cols).take(ONE_ORDER).flat_map(|r| held_f.chunks(cols).map(|w| in_order(w, r, parts_of(rows))).collect::<Vec<_>>()).collect();
                 let (m, dense) = (pack.map(|p| QMat::of_tiered(&g, &p).unwrap()), g.upload(&held).unwrap());
-                let product = |at: usize, tokens: usize| -> Vec<f32> {
-                    let y = g.upload(&vec![PAST; (most + 8) * rows]).unwrap();
-                    let own = g.upload(&x[at * cols..(at + tokens) * cols]).unwrap();
-                    let from = if at == 0 { &xb } else { &own };
+                // (five to seven tokens a second time, of an input that holds no more: by the kernel of a few)
+                for (tokens, held) in (1..=most).map(|t| (t, most)).chain([(5, 5), (6, 6), (7, 7)]) {
+                    let what = format!("{bits} bits, {rows} x {cols}, {tokens} tokens of {held}");
+                    let own = g.upload(&x[..held * cols]).unwrap();
+                    let xb = if held == most { &xb } else { &own };
+                    let y = g.upload(&vec![PAST; (tokens + 8) * rows]).unwrap();
                     let mut p = g.pass().unwrap();
                     match &m {
-                        Some(m) => m.product(&mut p, from, &y, tokens).unwrap(),
-                        None => p.matmul(from, &dense, true, &y, rows, cols, tokens).unwrap(),
+                        Some(m) => m.product(&mut p, xb, &y, tokens).unwrap(),
+                        None => p.matmul(xb, &dense, true, &y, rows, cols, tokens).unwrap(),
                     }
                     p.wait().unwrap();
-                    assert!(y.read::<f32>()[tokens * rows..].iter().all(|&v| v == PAST), "{bits} bits, {rows} rows, {tokens} tokens: written past the last");
-                    y.read::<f32>()[..tokens * rows].to_vec()
-                };
-                let alone: Vec<f32> = (0..by_few(bits, rows)).flat_map(|t| product(t, 1)).collect();
-                for tokens in 1..=most {
-                    let got = product(0, tokens);
-                    let off = rel(&got, &want[..tokens * rows]);
-                    assert!(off <= 1e-5, "{bits} bits, {rows} rows, {tokens} tokens: off the reference by {off:.2e}");
-                    assert!(tokens > by_few(bits, rows) || got == alone[..tokens * rows], "{bits} bits, {rows} rows: {tokens} tokens at once and each alone");
+                    let (got, past) = y.read::<f32>().split_at(tokens * rows);
+                    assert!(past.iter().all(|&v| v == PAST), "{what}: written past the last");
+                    let off = rel(got, &want[..tokens * rows]);
+                    assert!(off <= 1e-5, "{what}: off the reference by {off:.2e}");
+                    if tokens <= ONE_ORDER {
+                        let apart = got.iter().zip(&ours).filter(|(a, b)| a != b).count();
+                        assert_eq!(apart, 0, "{what}: values that are not the CPU's in the kernels' order");
+                    }
                 }
             }
         }
