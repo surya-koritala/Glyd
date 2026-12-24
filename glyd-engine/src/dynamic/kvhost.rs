@@ -1179,6 +1179,13 @@ impl Dyn {
     /// Before a step that writes `writes` (each a sequence's slot, its first token written and how many: a decode row one, a prompt's chunk its
     /// tokens): the owed blocks it writes sent to the host first, then blocks sent ahead (`host_send_ahead`).
     pub(super) fn host_before(&mut self, writes: &[(usize, usize, usize)]) -> Result<()> {
+        #[cfg(feature = "dev")]
+        if let Some(pg) = &self.paged {
+            for (bad, read) in writes.iter().map(|&(slot, at, _)| pg.pages.unwritten(slot, at, self.chunk)) {
+                super::pages::UNWRITTEN.fetch_add(bad as u64, std::sync::atomic::Ordering::Relaxed);
+                super::pages::WINDOW_READ.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         if self.host_kv.is_none() {
             return Ok(());
         }

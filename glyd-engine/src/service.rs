@@ -5250,6 +5250,8 @@ fn xml(s: &str) -> String {
 }
 
 /// The launchd agent (`~/Library/LaunchAgents/com.getglyd.glyd.plist`).
+/// `ProcessType` Interactive: someone waits for its answers. Without it launchd holds an agent back as housekeeping: its short sleeps last longer, and with
+/// them every step of a model, which is waited for in such sleeps.
 pub fn launchd_plist(exe: &str, args: &[String], log: &str) -> String {
     let words: String = std::iter::once(exe.to_string())
         .chain(["service".to_string()])
@@ -5257,7 +5259,7 @@ pub fn launchd_plist(exe: &str, args: &[String], log: &str) -> String {
         .map(|w| format!("    <string>{}</string>\n", xml(&w)))
         .collect();
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.getglyd.glyd</string>\n  <key>ProgramArguments</key>\n  <array>\n{words}  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>StandardOutPath</key>\n  <string>{log}</string>\n  <key>StandardErrorPath</key>\n  <string>{log}</string>\n</dict>\n</plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.getglyd.glyd</string>\n  <key>ProgramArguments</key>\n  <array>\n{words}  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>ProcessType</key>\n  <string>Interactive</string>\n  <key>StandardOutPath</key>\n  <string>{log}</string>\n  <key>StandardErrorPath</key>\n  <string>{log}</string>\n</dict>\n</plist>\n",
         log = xml(log)
     )
 }
@@ -6384,6 +6386,7 @@ pub(crate) mod tests {
             p.contains("<string>/Users/a&amp;b/glyd</string>")
                 && p.contains("<string>service</string>")
                 && p.contains("<key>RunAtLoad</key>")
+                && p.contains("<key>ProcessType</key>\n  <string>Interactive</string>")
                 && p.contains("com.getglyd.glyd"),
             "{p}"
         );

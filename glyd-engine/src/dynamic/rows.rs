@@ -38,6 +38,9 @@ pub(super) struct Paged {
     tabs: Vec<Buf>,
     tlen: usize,
     pub(super) rows: Option<RowTabs>,
+    /// Whether a step launched ahead or a copy of tables was queued since `Dyn::upload_tables` last waited, for the check of the order of the two (`Dyn::swaps_beside`).
+    #[cfg(feature = "dev")]
+    pub(super) queued: bool,
 }
 
 /// The block tables of a pass's rows that decode, one token of a sequence each (as SGLang's decode backend takes a batch's every sequence in one
@@ -1649,7 +1652,15 @@ impl Dyn {
         // (a row a sample of the head: with drafts, more than a sequence each)
         let rows = self.row_tabs_for(&group, windows.len(), users.max(self.head_room().min(64)), tlen)?;
         let counts: Vec<u32> = blocks.iter().map(|&b| (b + 1) as u32).collect();
-        self.paged = Some(Paged { pages: Pages::covering(&counts, &keep, &covers, users, self.ctx), group, tabs, tlen, rows });
+        self.paged = Some(Paged {
+            pages: Pages::covering(&counts, &keep, &covers, users, self.ctx),
+            group,
+            tabs,
+            tlen,
+            rows,
+            #[cfg(feature = "dev")]
+            queued: false,
+        });
         self.rgraphs.clear();
         self.pieces.clear();
         // (sequence 0's graph again, on the pools and its tables)
@@ -1852,11 +1863,18 @@ impl Dyn {
         (rt.states_at() + 8 * i as u64, 2 * rt.nst)
     }
 
-    /// The entries of sequence `slot`'s tables changed since they were last copied, copied to the GPU (nothing runs on them then: the steps before have been waited for);
-    /// the next step after the copies out that still read the blocks taken (`fence_wait`).
+    /// The entries of sequence `slot`'s tables changed since they were last copied, copied to the GPU past the engine's stream; the next step after the copies out that still
+    /// read the blocks taken (`fence_wait`). The stream is waited for first, whoever calls and whatever a step that failed left on it: a copy of the same entries queued before
+    /// (a finished sequence's, emptied) would otherwise land after this one, and the step would run on a table without the sequence's blocks. `upload_tables_queued` keeps that
+    /// order with no wait.
     pub(super) fn upload_tables(&mut self, slot: usize) -> Result<()> {
+        self.dev.sync()?;
         self.fence_wait()?;
         let Some(pg) = &mut self.paged else { return Ok(()) };
+        #[cfg(feature = "dev")]
+        {
+            pg.queued = false;
+        }
         for g in 0..pg.pages.groups() {
             if let Some((lo, hi)) = pg.pages.take_dirty(slot, g) {
                 let v: Vec<i32> = pg.pages.table(slot, g)[lo..hi].iter().map(|&b| b as i32).collect();
@@ -3236,15 +3254,21 @@ impl Dyn {
 
     /// The entries of sequence `slot`'s tables changed since they were last copied, copied to the GPU on the stream from the room of the lane the next step takes (`Lanes`): after
     /// the steps queued before it, which read the tables as they were, and before the next step's work; no wait. Without lanes: `upload_tables` (the steps before waited for).
+    /// A slot's entries may be written in the lane's room twice or more before that step is launched (emptied, then filled again), with the first copy still queued. That copy may
+    /// then read the later entries, or some of them, which is harmless: the later copy is queued after it and writes all of those again, and the entries only the first one has
+    /// are left as it wrote them. No step reads the tables between the two: a launch moves on to the next lane, and a pass run to its end waits for the stream before it begins.
     pub(super) fn upload_tables_queued(&mut self, slot: usize) -> Result<()> {
         // (the copies out that still read the blocks taken: before the step that writes them)
         self.fence_wait()?;
         let s = self.dev.stream;
         let len = self.ctx.div_ceil(BLOCK);
         let (Some(pg), Some(lanes)) = (&mut self.paged, &mut self.lanes) else {
-            self.dev.sync()?;
             return self.upload_tables(slot);
         };
+        #[cfg(feature = "dev")]
+        {
+            pg.queued = true;
+        }
         let groups = pg.pages.groups();
         let lane = &mut lanes.lane[lanes.next];
         for g in 0..groups {
@@ -3254,8 +3278,8 @@ impl Dyn {
                 for (i, &b) in pg.pages.table(slot, g)[lo..hi].iter().enumerate() {
                     host[at + lo + i] = b as i32;
                 }
-                // SAFETY: the table's entries lo..hi of its device buffer (len entries), from the lane's pinned room at the same entries, which is not written again until
-                // this lane's next step is launched three steps on (its copies have run by then).
+                // SAFETY: the table's entries lo..hi of its device buffer (len entries), from the lane's pinned room at the same entries: the steps that took it
+                // before have run, and what is written there again before the next is launched is copied again (above).
                 unsafe {
                     crate::dev::copy_h2d_async(
                         pg.tabs[g].ptr + ((slot * pg.tlen + lo) * 4) as u64,
@@ -3351,6 +3375,10 @@ impl Dyn {
         unsafe {
             std::ptr::copy_nonoverlapping(pos.as_ptr(), ins, wide);
             std::ptr::copy_nonoverlapping(src.as_ptr(), ins.add(chunk), wide);
+        }
+        #[cfg(feature = "dev")]
+        if let Some(pg) = &mut self.paged {
+            pg.queued = true;
         }
         let gap = self.gap_begin()?;
         let e = self.big.mats[self.big.d.embed].packed_opt().map(|p| p.pack).ok_or_else(|| crate::ffi::Error("the embedding is not packed".into()))?;
@@ -4687,6 +4715,8 @@ impl ModelStep for Dyn {
         }
         if let Some(pg) = &mut self.paged {
             pg.pages.shrink(s, kept, chunk);
+            #[cfg(feature = "dev")]
+            super::pages::CUT_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             pg.pages.goes_on(s);
         }
         if !self.cuts() {
