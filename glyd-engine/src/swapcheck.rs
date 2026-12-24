@@ -5,6 +5,8 @@
 //! first step to its last, on the tokens the first run chose, and has to choose each of them again with the same logit. (The requests run freely on large pools are no such answer:
 //! more of them run at once there, and a row's last bits may turn on how many prompt rows its step holds.) `usercheck` holds its swapped requests to
 //! the bit only with prompts one a pass or with exact replies, and neither launches a step ahead.
+//!
+//! Two schedulers run on the one engine, the second with fewer requests: the copies of the second are waited for as the first's are (`Dyn::swap_strays`).
 use crate::conv::Gen;
 use crate::dynamic::Dyn;
 use crate::ffi::{err, Error, Result};
@@ -28,11 +30,17 @@ struct Told {
     logits: Vec<u32>,
 }
 
-/// The requests on `e`, `users` of them running at once: the sequences by their number, the steps, and how many times one was swapped.
-fn swapped(e: &mut Dyn, users: usize) -> Result<(BTreeMap<u64, Told>, Vec<StepMade>, u64)> {
+/// What a scheduler ran.
+struct Ran {
+    told: BTreeMap<u64, Told>,
+    steps: Vec<StepMade>,
+    swapped: u64,
+}
+
+/// `n` requests on `e`, `users` of them running at once, by a scheduler of their own: the sequences by their number, the steps, and how many times one was swapped.
+fn swapped(e: &mut Dyn, users: usize, n: usize) -> Result<Ran> {
     let vocab = e.desc().vocab as u32;
     let Some((k, st)) = e.as_step(16)? else { return err("swapcheck: no scheduler's step") };
-    let n = 2 * users;
     if k < n {
         return err(format!("swapcheck: a step of {k} sequences, where the {n} requests each take a slot of the engine they are held to"));
     }
@@ -94,7 +102,7 @@ fn swapped(e: &mut Dyn, users: usize) -> Result<(BTreeMap<u64, Told>, Vec<StepMa
     }
     // (the scheduler numbers the requests in the order they came)
     let told = by.into_iter().zip(live).map(|((id, logits), (_, prompt, tokens, _))| (id, Told { prompt, tokens, logits })).collect();
-    Ok((told, s.steps.take().unwrap_or_default(), s.stats.swapped))
+    Ok(Ran { told, steps: s.steps.take().unwrap_or_default(), swapped: s.stats.swapped })
 }
 
 /// The same steps on `e`, whose pools hold every sequence whole: each sequence's choices, with their logits' bits.
@@ -149,28 +157,48 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     let users = a.num("users", 8)?;
     std::env::set_var("GLYD_ENGINE_PAGES", FEW);
     let mut e = random_dyn_at(case, level, level_layout(level)?, "swapcheck", None)?;
-    let (mut told, steps, out) = swapped(&mut e, users)?;
-    let beside = e.swaps_beside();
+    let (mut ran, mut before) = (Vec::new(), 0);
+    for n in [2 * users, 2 * users - users / 2] {
+        let r = swapped(&mut e, users, n)?;
+        let beside = e.swaps_beside() - before;
+        before += beside;
+        println!(
+            "{case} at {level}: {n} requests, {} steps; swapped {} times, {beside} of them copied back while a step or a copy of block tables was queued",
+            r.steps.len(),
+            r.swapped
+        );
+        if beside == 0 {
+            return err("swapcheck: no sequence came back while anything was queued, so the order of its table was not tried");
+        }
+        ran.push(r);
+    }
+    let strays = e.swap_strays();
     drop(e);
     std::env::set_var("GLYD_ENGINE_PAGES", ALL);
     let mut e = random_dyn_at(case, level, level_layout(level)?, "swapcheck", None)?;
-    let got = again(&mut e, &told, &steps)?;
-    let bad = other(&told, &got);
-    let tokens: usize = told.values().map(|t| t.tokens.len() - t.prompt).sum();
-    println!("{case} at {level}: {} requests, {} steps; swapped {out} times, {beside} of them copied back while a step or a copy of block tables was queued; {tokens} tokens compared with the same steps where nothing was swapped", told.len(), steps.len());
-    if beside == 0 {
-        return err("swapcheck: no sequence came back while anything was queued, so the order of its table was not tried");
+    let (mut replies, mut tokens, mut bad) = (0, 0, Vec::new());
+    for (i, r) in ran.iter_mut().enumerate() {
+        let got = again(&mut e, &r.told, &r.steps)?;
+        replies += r.told.len();
+        tokens += r.told.values().map(|t| t.logits.len()).sum::<usize>();
+        bad.extend(other(&r.told, &got).into_iter().map(|(id, at)| (i + 1, id, at)));
+        // (that the comparison sees one logit's last bit: the longest reply's first one turned)
+        let (&id, t) = r.told.iter_mut().max_by_key(|t| t.1.logits.len()).expect("requests");
+        t.logits[0] ^= 1;
+        if !other(&r.told, &got).contains(&(id, 0)) {
+            return err("swapcheck: a logit's last bit turned on purpose was not seen");
+        }
     }
-    // (that the comparison sees one logit's last bit: the longest reply's middle one turned)
-    let (&id, t) = told.iter_mut().max_by_key(|t| t.1.logits.len()).expect("requests");
-    let mid = t.logits.len() / 2;
-    t.logits[mid] ^= 1;
-    if !other(&told, &got).iter().any(|&(i, at)| i == id && at <= mid) {
-        return err("swapcheck: a logit's last bit turned on purpose was not seen");
-    }
+    println!("{case} at {level}: {tokens} tokens of {replies} replies chosen again by the same steps where nothing was swapped, each with its logit; a last bit turned on purpose was seen");
     if !bad.is_empty() {
-        return err(format!("swapcheck: {} of {} replies are not the same steps' with nothing swapped (reply, first token): {bad:?}", bad.len(), told.len()));
+        return err(format!(
+            "swapcheck: {} of {replies} replies are not the same steps' with nothing swapped (scheduler, reply, first token): {bad:?}",
+            bad.len()
+        ));
     }
-    println!("PASS {case} at {level}: 0 of {} replies differ; a last bit turned on purpose was seen", told.len());
+    if strays > 0 {
+        return err(format!("swapcheck: {strays} blocks were taken with a fence no copy of this engine's was given, which can hide one that still runs"));
+    }
+    println!("PASS {case} at {level}: 0 of {replies} replies differ, and no fence is an older scheduler's");
     Ok(())
 }
