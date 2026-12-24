@@ -17,6 +17,7 @@ pub(crate) use gemma4::KernG4;
 pub use glm::{mla_positions, mla_smem, Hc, KernGlm, GM_CHUNK_SMEM, GM_D, GM_HC, GM_L, GM_NP};
 pub use lora::KernLora;
 pub use mamba2::{KernMamba2, SsdWs, MAMBA2_CHUNK, MAMBA2_HEAD, MAMBA2_STATE};
+pub(crate) use qwen35::{held_word, noted_bytes, HELD};
 pub use qwen35::{GdnWs, Kern35};
 pub use short_conv::{KernShortConv, SHORT_CONV_TAPS};
 pub use steps::{lists, RowKern, Rows};
