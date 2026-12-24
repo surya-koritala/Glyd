@@ -6091,6 +6091,11 @@ impl Dyn {
         (self.lookup_n[0], self.lookup_n[1], self.lookup_n[2])
     }
 
+    /// Whether a sequence that decodes alone is drafted a round at a time (`ModelStep::draft`), where a drafter is set: its operations are checked in a verify pass and gone back in.
+    pub fn drafts_alone(&self) -> bool {
+        self.lookup.is_some() && unverifiable_op(&self.big.d).is_none()
+    }
+
     /// Whether the drafter's drafts ride in the scheduler's steps, for as many replies as run at once (`sched::Row::drafts`); else one is drafted while it runs alone.
     /// Where a step's rows are one pass and every operation takes them (`rides`), of drafts looked up in the sequence's own tokens; a model with recurrent states where
     /// there are places for those after a guessed row (`places`).
@@ -6242,31 +6247,26 @@ impl Dyn {
     }
 }
 
-/// A drafted round's tokens from the model's check of `seq` (the last token, then the drafts): greedy (no `sampler`), the drafts kept up to the model's first
-/// disagreement (its own token a row: `big`) and its token there; with `sampler`, each draft checked against its row of the pass's head rows (`rows`) as the draw sees it,
-/// made on the GPU (`sched::check_row`), and the sampler's token where it is not kept, or after the last (`sched::draw_row_again`). The tokens and how many drafts were kept.
+/// A drafted round's tokens from the model's check of `seq` (the last token, then the drafts), and how many drafts were kept. Greedy (no `sampler`): the drafts up to the model's first
+/// disagreement (its own token a row: `big`) and its token there. With `sampler`: each row of the pass's head rows (`rows`) is drawn from as the row of a plain step is (`sched::draw_row_again`: of the row
+/// as the draw sees it after the tokens before), and a draft is kept where it is the token drawn. So a request's seed gives the tokens it gives with no drafts, whether it runs alone or beside others.
+///
+/// A draft is kept with the probability the draw gives it, which is the most a draft can be kept with that was not itself drawn: prompt lookup's, a head's and a draft model's are all one fixed token
+/// (the one that followed before, or the drafter's likeliest). A drafter that drew its drafts could have more of them kept, checked against the chance it drew each with; it would pay for that with
+/// the seed, whose tokens would then depend on the drafts.
 pub(crate) fn accept(seq: &[u32], big: &[u32], rows: &mut dyn crate::sched::Rows, sampler: Option<&mut crate::sampler::Sampler>) -> Result<(Vec<u32>, usize)> {
-    let k = seq.len() - 1;
-    match sampler {
-        None => {
-            let kept = (0..k).take_while(|&i| seq[i + 1] == big[i]).count();
-            Ok((big[..=kept].to_vec(), kept))
-        }
-        Some(sm) => {
-            let mut out = Vec::with_capacity(k + 1);
-            for i in 0..=k {
-                if i == k {
-                    out.push(crate::sched::draw_row_again(rows, i, sm)?.0);
-                    break;
-                }
-                let (t, same, _) = crate::sched::check_row(rows, i, sm, seq[i + 1])?;
-                out.push(t);
-                if !same {
-                    break;
-                }
-            }
-            let kept = out.len() - 1;
-            Ok((out, kept))
+    let drafts = &seq[1..];
+    let Some(sm) = sampler else {
+        let kept = drafts.iter().zip(big).take_while(|(d, t)| d == t).count();
+        return Ok((big[..=kept].to_vec(), kept));
+    };
+    let mut out = Vec::with_capacity(seq.len());
+    loop {
+        let i = out.len();
+        let t = crate::sched::draw_row_again(rows, i, sm)?.0;
+        out.push(t);
+        if drafts.get(i) != Some(&t) {
+            return Ok((out, i));
         }
     }
 }

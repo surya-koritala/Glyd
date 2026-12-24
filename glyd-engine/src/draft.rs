@@ -1,7 +1,7 @@
 //! Speculative decoding's drafters (#145): what proposes the tokens a drafting round checks. A round takes the sequence's last token and up to `k` drafted
-//! tokens through the model in one verify pass, keeps the drafts up to the model's first disagreement (greedy) or as `Sampler::check_draft` keeps each one
-//! (sampled: a draft is kept with the probability the request's draw gives it, else a token is drawn from the rest, so the tokens are distributed as the
-//! model's own draws are), adds the model's own token after the last one kept, and goes back in the cache to the kept tokens (`dynamic::Dyn::rewind`: the
+//! tokens through the model in one verify pass, keeps the drafts up to the first that is not the token the model chooses there (its likeliest, or the
+//! request's own draw from that row, by its seed: the tokens are those of a reply with no drafts), adds the model's own token after the last one kept, and
+//! goes back in the cache to the kept tokens (`dynamic::Dyn::rewind`: the
 //! attention's rows past them are written over, the recurrent states made again over the kept rows). A round of a sequence that decodes alone is checked by
 //! `dynamic::accept`. Where every cache is an attention's, several sequences are drafted in one pass: each one's drafts ride in the scheduler's step as rows of
 //! their own (`sched::Row::drafts`), and each row's token is chosen as a plain step's is, for as long as the row before it chose the token it was run with. What
@@ -543,9 +543,6 @@ mod tests {
         fn tokens(&mut self, _row: usize, _q: &crate::sampler::Query, _cap: usize) -> Option<Vec<(u32, f32)>> {
             None
         }
-        fn logit(&mut self, _row: usize, _t: u32) -> Option<f32> {
-            None
-        }
         fn logits(&mut self, row: usize) -> crate::ffi::Result<Vec<f32>> {
             Ok(self.0[row].clone())
         }
@@ -567,7 +564,7 @@ mod tests {
         p.map(|x| x / sum)
     }
 
-    /// Speculative sampling keeps the model's distribution: a round from token 0 drafts [1 2] (a draft the draw seldom gives, then one it favours), the model's
+    /// A sampled round keeps the model's distribution: a round from token 0 drafts [1 2] (a draft the draw seldom gives, then one it favours), the model's
     /// rows checked by `dynamic::accept` as a GPU's round checks them; the round's first two tokens (the second drawn by a plain step where the round gave one)
     /// over 120,000 rounds, each its own seed, against the exact chance of each pair, at two temperatures with and without a top-k. A chi-square of 16 cells
     /// (15 degrees of freedom) under 45 (a chance below 1 in 10,000 of a correct sampler failing); a draft kept every time, or never, fails it by thousands.
@@ -606,6 +603,39 @@ mod tests {
             // (the drafts were kept some of the time, not always: the check is not one that keeps or drops every draft)
             assert!(kept > rounds / 10 && kept < 2 * rounds, "drafts kept {kept} of {}", 2 * rounds);
         }
+    }
+
+    /// A sampled round's tokens are the request's own draws: those its seed gives a plain step each, whatever was drafted, so that a reply is the same alone, where its rounds are checked so, and beside
+    /// others, where each row is drawn as a step's. The drafts are the tokens to come, one in three another, with a top-k, and with a top-p and the penalties, which turn on the tokens before.
+    #[test]
+    fn a_sampled_rounds_tokens_are_those_of_plain_steps() {
+        let (mut kept, mut not) = (0, 0);
+        for seed in 0..500u64 {
+            for p in [
+                Params { temperature: 1.0, ..Params::default() },
+                Params { temperature: 0.7, top_k: 3, ..Params::default() },
+                Params { temperature: 1.0, top_p: 0.8, repetition_penalty: 1.3, presence_penalty: 0.4, ..Params::default() },
+            ] {
+                let p = Params { seed, ..p };
+                let (mut steps, mut rounds) = (Sampler::new(p.clone(), &[]), Sampler::new(p.clone(), &[]));
+                let mut want = vec![0u32];
+                for _ in 0..24 {
+                    want.push(steps.sample(&MODEL[want[want.len() - 1] as usize]));
+                }
+                let mut got = vec![0u32];
+                while got.len() < 20 {
+                    let at = got.len();
+                    let drafts = (at..at + 3).map(|i| if i % 3 == 1 { want[i] ^ 1 } else { want[i] });
+                    let seq: Vec<u32> = std::iter::once(got[at - 1]).chain(drafts).collect();
+                    let mut rows = Rows(seq.iter().map(|&t| MODEL[t as usize].to_vec()).collect());
+                    let (out, k) = crate::dynamic::accept(&seq, &[0; 4], &mut rows, Some(&mut rounds)).expect("a round");
+                    (kept, not) = (kept + k, not + 3 - k);
+                    got.extend(out);
+                }
+                assert_eq!(got, want[..got.len()], "{p:?}");
+            }
+        }
+        assert!(kept > 1000 && not > 1000, "{kept} drafts kept, {not} not");
     }
 
     /// Greedy rounds are the model's own greedy tokens: the drafts kept up to the first that is not the model's choice, then the model's choice there.

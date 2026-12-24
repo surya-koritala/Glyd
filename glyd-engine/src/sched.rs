@@ -758,10 +758,6 @@ pub trait ModelStep {
     fn tokens(&mut self, _row: usize, _q: &crate::sampler::Query, _cap: usize) -> Option<Vec<(u32, f32)>> {
         None
     }
-    /// Token `t`'s logit in row `row`'s row its draw sees.
-    fn logit(&mut self, _row: usize, _t: u32) -> Option<f32> {
-        None
-    }
     /// The model's row's own largest logits, as `top` gives them where the row is not `processed` (the log-probabilities' top). By default `top`'s.
     fn top_raw(&mut self, row: usize) -> Option<Vec<(u32, f32)>> {
         self.top(row)
@@ -1277,9 +1273,6 @@ impl ModelStep for &mut dyn ModelStep {
     fn tokens(&mut self, row: usize, q: &crate::sampler::Query, cap: usize) -> Option<Vec<(u32, f32)>> {
         (**self).tokens(row, q, cap)
     }
-    fn logit(&mut self, row: usize, t: u32) -> Option<f32> {
-        (**self).logit(row, t)
-    }
     fn remake(&mut self, row: usize, proc: Option<crate::sampler::Proc>) -> bool {
         (**self).remake(row, proc)
     }
@@ -1533,7 +1526,7 @@ pub enum Sum {
     Lse,
 }
 
-/// What a draw reads of a pass's sampled rows (`draw_row`, `check_row`): a backend's step (`Step`), or a split's last stage (src/dynamic/split.rs). The methods are
+/// What a draw reads of a pass's sampled rows (`draw_row`): a backend's step (`Step`), or a split's last stage (src/dynamic/split.rs). The methods are
 /// `ModelStep`'s of these names.
 pub trait Rows {
     fn top(&mut self, row: usize) -> Option<Vec<(u32, f32)>>;
@@ -1542,7 +1535,6 @@ pub trait Rows {
     fn total(&mut self, row: usize, max: f32, temperature: f32) -> Option<u64>;
     fn bins(&mut self, row: usize, q: &crate::sampler::Query) -> Option<crate::sampler::Bins>;
     fn tokens(&mut self, row: usize, q: &crate::sampler::Query, cap: usize) -> Option<Vec<(u32, f32)>>;
-    fn logit(&mut self, row: usize, t: u32) -> Option<f32>;
     fn logits(&mut self, row: usize) -> Result<Vec<f32>>;
 }
 
@@ -1568,9 +1560,6 @@ impl Rows for Step<'_> {
     fn tokens(&mut self, row: usize, q: &crate::sampler::Query, cap: usize) -> Option<Vec<(u32, f32)>> {
         self.0.tokens(row, q, cap)
     }
-    fn logit(&mut self, row: usize, t: u32) -> Option<f32> {
-        self.0.logit(row, t)
-    }
     fn logits(&mut self, row: usize) -> Result<Vec<f32>> {
         self.0.logits(row)
     }
@@ -1595,9 +1584,6 @@ impl crate::sampler::View for StepView<'_> {
     fn tokens(&mut self, q: &crate::sampler::Query, cap: usize) -> Option<Vec<(u32, f32)>> {
         self.be.tokens(self.row, q, cap)
     }
-    fn logit(&mut self, t: u32) -> Option<f32> {
-        self.be.logit(self.row, t)
-    }
 }
 
 /// The token the sampled row `row` of `be`'s last pass stands for, drawn by `s` from what the backend makes of the row on its GPU (`Sampler::sample_view`: of the row with the
@@ -1621,20 +1607,6 @@ pub fn draw_row_again(be: &mut dyn Rows, row: usize, s: &mut Sampler) -> Result<
         be.remake(row, s.proc());
     }
     draw_row(be, row, s)
-}
-
-/// A drafted token checked against row `row` of `be`'s last pass by `s` (`Sampler::check_draft`): the row's candidates made again of the row the draw sees now (`remake`) and
-/// the check made from the GPU's view of it (`Sampler::check_view`), else from the row read. The token, whether it is the draft, and whether the row was read.
-pub fn check_row(be: &mut dyn Rows, row: usize, s: &mut Sampler, draft: u32) -> Result<(u32, bool, bool)> {
-    use crate::sampler::DRAWS;
-    let seen = be.top(row).is_some() && be.remake(row, s.proc()) && be.processed(row) == s.changes();
-    if let Some((t, kept)) = if seen { s.check_view(&mut StepView { be: &mut *be, row }, draft) } else { None } {
-        DRAWS[1].fetch_add(1, Relaxed);
-        return Ok((t, kept, false));
-    }
-    DRAWS[0].fetch_add(1, Relaxed);
-    let (t, kept) = s.check_draft(&be.logits(row)?, draft);
-    Ok((t, kept, true))
 }
 
 /// The most sequences a step runs at once (the rows of a pass's head), on slots or on pages.
@@ -6243,9 +6215,6 @@ pub(crate) mod tests {
             let (r, _) = self.drawn(row)?;
             self.queries += 1;
             Some(crate::sampler::emu::tokens(&r, q)).filter(|v| v.len() <= cap)
-        }
-        fn logit(&mut self, row: usize, t: u32) -> Option<f32> {
-            self.drawn(row)?.0.get(t as usize).copied()
         }
         // (as a GPU's sum of the model's row, about its largest)
         fn mass(&mut self, row: usize, temperature: f32) -> Option<f64> {

@@ -1413,7 +1413,7 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
     r.include_stop = v.get("include_stop_str_in_output").and_then(Value::as_bool) == Some(true);
     r.skip_special = v.get("skip_special_tokens").and_then(Value::as_bool) != Some(false);
     p.min_tokens = num(v, "min_tokens").map_or(0, |x| x.max(0.0) as usize);
-    // (`draft: false`: no speculative decoding for this request, its tokens made a step each; the same tokens greedy, the same distribution sampled)
+    // (`draft: false`: no speculative decoding for this request, its tokens made a step each; the same tokens, greedy or drawn)
     p.no_draft = v.get("draft").and_then(Value::as_bool) == Some(false);
     p.allowed = ids_of(v, "allowed_token_ids");
     samplers_into(v, p);
