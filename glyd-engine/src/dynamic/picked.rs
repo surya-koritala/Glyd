@@ -107,6 +107,8 @@ pub(super) struct PickRun {
     pub sk: usize,
     pub cnt: Buf,
     pub ones: Buf,
+    /// The positions whose rows read every token up to their own, whatever the scores (`IdxPick::whole_below`, the same for every layer of the model).
+    pub whole: usize,
 }
 
 impl PickRun {
@@ -126,7 +128,15 @@ impl PickRun {
         let (emax, sk) = (d.max_pos / first.ratio + 1, first.top_k * first.ratio + first.ratio - 1);
         let ones = Buf::new(first.heads * 2)?;
         ones.write(0, &vec![0x3f80u16; first.heads])?;
-        Ok(Some(PickRun { scores: Buf::new(ch * emax * 4)?, emax, sel: Buf::new(ch * sk * 4)?, sk, cnt: Buf::new(ch * 4)?, ones }))
+        Ok(Some(PickRun {
+            scores: Buf::new(ch * emax * 4)?,
+            emax,
+            sel: Buf::new(ch * sk * 4)?,
+            sk,
+            cnt: Buf::new(ch * 4)?,
+            ones,
+            whole: first.whole_below().unwrap_or(0),
+        }))
     }
 }
 
@@ -744,10 +754,15 @@ impl Dyn {
     pub(super) unsafe fn idx_pick_pools(&self, p: &Part, l: usize, x: &IdxPick, n: usize, pos: u64) -> Result<()> {
         let r = self.picks.as_ref().ok_or_else(|| Error("an indexer's pick in a model loaded without its room".into()))?;
         let IdxKeys::Pools(pools) = x.keys else { return err("not an indexer of pooled keys") };
-        let row0 = self.rows_before(1) as usize / 2;
+        // (the prompt's rows that read every token need no pick; a check that traces the picks gets each row's all the same)
+        let past = if self.row_routes.borrow().is_some() { 0 } else { self.whole_rows(p, n) };
+        if past == n {
+            return Ok(());
+        }
+        let (n, pos, row0) = (n - past, pos + (past * 4) as u64, self.rows_before(1) as usize / 2 + past);
         let at = super::mla::PickAt {
-            q: p.slot(Slot::Iq) + self.rows_before(x.heads * x.dim()),
-            w: if x.weighted { p.slot(Slot::Iw) + self.rows_before(x.heads) } else { r.ones.ptr },
+            q: p.slot(Slot::Iq) + self.rows_before(x.heads * x.dim()) + (past * x.heads * x.dim() * 2) as u64,
+            w: if x.weighted { p.slot(Slot::Iw) + self.rows_before(x.heads) + (past * x.heads * 2) as u64 } else { r.ones.ptr },
             w32: false,
             keys: self.cache(pools).0,
             stride: x.dim(),
@@ -796,8 +811,29 @@ impl Dyn {
         self.mark("indexer: picks")
     }
 
+    /// Whether n rows of one sequence are taken as rows that decode, their picks read in parts (`attn_picked`), and not as a prompt's.
+    fn picked_decodes(&self, p: &Part, n: usize) -> bool {
+        if self.exact_rows() && std::ptr::eq(p, &self.big) {
+            self.decodes_here()
+        } else {
+            n <= self.split_rows
+        }
+    }
+
+    /// How many of the first of n rows of one sequence are a prompt's that read every token up to their own (`PickRun::whole`). They take plain attention, the kind's own
+    /// for prompts, which reads the keys and values once for many rows, where the picks' kernel reads them again for each. By a row's position alone, so that a prompt read
+    /// in other pieces, or beside other sequences, has the same kernel for the same row. No row that decodes: each is its own sequence's, with nothing to share, and over
+    /// every token up to its own the picks' kernel adds up what plain attention's decode does, part for part. Nor in a captured graph, which runs again at other positions.
+    fn whole_rows(&self, p: &Part, n: usize) -> usize {
+        match &self.picks {
+            Some(r) if !self.verifying.get() && !self.capturing.get() && !self.picked_decodes(p, n) => r.whole.saturating_sub(self.start.get()).min(n),
+            _ => 0,
+        }
+    }
+
     /// `Op::Attn` with `picked` on n rows of one sequence at positions `pos`: the queries, keys and values prepared (the keys and values into its ring, through the
-    /// sequence's block table where it has one), then the attention of each row over its picks, gated, into Att.
+    /// sequence's block table where it has one), then the attention, gated, into Att: plain attention for a prompt's rows that read every token (`whole_rows`), and
+    /// for each row after them the attention over its picks.
     pub(super) unsafe fn attn_picked(&self, p: &Part, a: &AttnOp, n: usize, pos: u64) -> Result<()> {
         let k = self.kqx.as_ref().ok_or_else(|| Error("a sparse attention in a model loaded without its kernels".into()))?;
         let r = self.picks.as_ref().ok_or_else(|| Error("a sparse attention in a model loaded without its picks' room".into()))?;
@@ -816,19 +852,30 @@ impl Dyn {
             (x.rpos, x.rax) = self.rope3(p);
         }
         self.ka.prep(s, &x, a.nq + a.nk)?;
-        let row0 = self.rows_before(1) as usize / 2;
-        let src = p.slot(a.src) + self.rows_before(a.stride);
-        let out = p.slot(Slot::Att) + self.rows_before(a.nq * a.d);
+        let past = self.whole_rows(p, n);
+        if past > 0 {
+            let mut w = x;
+            (w.n, w.kpos, w.out) = (past as i32, pos, p.slot(Slot::Att) + self.rows_before(a.nq * a.d));
+            w.gate = a.gate.map_or(0, |g| x.src + (g.off * 2) as u64);
+            self.ka.prompt(&self.lib, s, &w, self.start.get())?;
+        }
+        if past == n {
+            return self.mark("attention (the indexer's picks)");
+        }
+        let (n, row0) = (n - past, self.rows_before(1) as usize / 2 + past);
+        let q = x.qo + (past * a.nq * a.d * 2) as u64;
+        let src = p.slot(a.src) + self.rows_before(a.stride) + (past * a.stride * 2) as u64;
+        let out = p.slot(Slot::Att) + self.rows_before(a.nq * a.d) + (past * a.nq * a.d * 2) as u64;
         let (sel, cnt) = (r.sel.ptr + (row0 * r.sk * 4) as u64, r.cnt.ptr + (row0 * 4) as u64);
         // (rows that decode in parts, as a step of several sequences runs them (`attn_picked_lead`); a prompt's rows fill the GPU as they are, each row whole)
-        let decode = if self.exact_rows() && std::ptr::eq(p, &self.big) { self.decodes_here() } else { n <= self.split_rows };
+        let decode = past == 0 && self.picked_decodes(p, n);
         let (part, splits) = match &self.vpart {
             // (a verify pass's rows as the decode steps they stand for)
             Some(v) if self.verifying.get() && n > 1 => (v.ptr, SPLITS),
             _ if decode && n <= self.split_rows => (self.part.ptr, SPLITS),
             _ => (0, 1),
         };
-        k.attn_sel_at(s, x.qo, a.nq * a.d, src, a.stride, (kc, vc, tab, 0), sel, cnt, r.sk, out, a.nq * a.d, a.nq, a.nk, part, splits, n)?;
+        k.attn_sel_at(s, q, a.nq * a.d, src, a.stride, (kc, vc, tab, 0), sel, cnt, r.sk, out, a.nq * a.d, a.nq, a.nk, part, splits, n)?;
         self.mark("attention (the indexer's picks)")
     }
 

@@ -140,6 +140,15 @@ impl IdxPick {
             IdxScore::Release => 128,
         }
     }
+
+    /// The first position whose row may leave out a token it sees, by the pick's own description: the row of a position before it has no more complete entries than
+    /// the pick keeps, so it reads all of them, as their tokens, and the tokens of the open entry after them (kernels/mla.cu `idx_pick`). None where the description
+    /// does not say so: entries that are not read as their tokens, an open entry left out, candidates another pick made, a row's own entry kept beside the others,
+    /// and the picks that are masks, whose heads keep each its own.
+    pub fn whole_below(&self) -> Option<usize> {
+        let tokens = matches!(self.keys, IdxKeys::Ring(_) | IdxKeys::Pools(_)) && self.expand && self.tail;
+        (tokens && self.cand.is_none() && !self.own).then(|| (self.top_k + 1) * self.ratio.max(1) - 1)
+    }
 }
 
 /// A latent attention's indexer: its pick, and its small tensors (bf16 as released): the queries' product `q_b` [heads dim, q_rank] (of the normed q latent), the
