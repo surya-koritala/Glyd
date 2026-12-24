@@ -928,6 +928,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("cpu-dump"),
     DevFlag::switch("cpu-ref"),
     DevFlag::value("cut"),
+    DevFlag::switch("cut-back"),
     DevFlag::value("cuts"),
     DevFlag::value("date"),
     DevFlag::switch("decode"),

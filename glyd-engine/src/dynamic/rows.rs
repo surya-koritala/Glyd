@@ -4680,6 +4680,8 @@ impl ModelStep for Dyn {
         }
         if let Some(pg) = &mut self.paged {
             pg.pages.shrink(s, kept, chunk);
+            #[cfg(feature = "dev")]
+            super::pages::CUT_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             pg.pages.goes_on(s);
         }
         if !self.cuts() {
