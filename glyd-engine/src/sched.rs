@@ -7770,7 +7770,7 @@ pub(crate) mod tests {
     fn a_draft_head_reads_no_row_of_a_sequence_that_left_its_slot_in_a_trial() {
         for (left, overlap) in ["swapped", "squeezed", "resized"].into_iter().flat_map(|x| [(x, false), (x, true)]) {
             let mut f = riding(4, 512, 64, 32);
-            (f.head, f.gaps, f.overlap, f.budget, f.cache_full) = (2, true, overlap, Some(2048), Some(2048));
+            (f.head, f.gaps, f.overlap, f.budget, f.cache_full, f.host_room) = (2, true, overlap, Some(2048), Some(2048), 1 << 20);
             let mut s = Sched::new(f, 4).overlapping(overlap).swapping(SwapMode::Always).keeping(false);
             (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
             (s.memory.wait, s.memory.clear) = (std::time::Duration::from_millis(1), std::time::Duration::ZERO);
@@ -7800,8 +7800,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A prompt that comes while plain steps are timed ends the trial, and the head reads the rows of those that ran: every row once and in order, a later trial's too, whether the steps are launched
-    /// ahead or not.
+    /// A prompt that comes while plain steps are timed ends the trial, and the head reads the rows of those that ran: every row once and in order (the fake holds that), a later trial's too, whether the
+    /// steps are launched ahead or not. Only a sequence that ends in a trial has its last rows not read.
     #[test]
     fn a_draft_head_reads_the_rows_of_a_trial_that_a_prompt_ends() {
         for overlap in [false, true] {
@@ -7816,7 +7816,8 @@ pub(crate) mod tests {
                 assert_eq!(collect(r), (echoed(&ps[k], 150), Finish::Length), "request {k}, launched ahead {overlap}");
             }
             let every: usize = ps.iter().map(|p| p.len() + 149).sum();
-            assert_eq!(s.be.follows.iter().sum::<usize>(), every, "launched ahead {overlap}");
+            let left = every - s.be.follows.iter().sum::<usize>();
+            assert!(left < ps.len() * crate::draft::HeadWorth::TRIAL, "launched ahead {overlap}: {left} of {every} rows not read");
         }
     }
 
@@ -7861,6 +7862,7 @@ pub(crate) mod tests {
             let (slots, overlap) = (2 + random(4), random(2) == 0);
             let mut f = riding(slots, 512, 64, 32);
             (f.head, f.gaps, f.overlap, f.budget, f.cache_full) = (2, true, overlap, Some(1024), Some(1024));
+            (f.host_room, f.load_polls) = (1 << 20, random(4));
             let swap = if random(4) == 0 { SwapMode::Never } else { SwapMode::Always };
             let mut s = Sched::new(f, slots).overlapping(overlap).swapping(swap).keeping(false);
             (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
