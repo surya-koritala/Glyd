@@ -588,6 +588,10 @@ pub trait ModelStep {
     fn finish(&mut self, l: Launched) -> Result<Samples> {
         l.done.ok_or_else(|| crate::ffi::Error("a step launched to run at once has no samples".into()))
     }
+    /// Whether a launched step's work has run, asked without a wait (true where it cannot be told: nothing is then waited for).
+    fn landed(&self, _l: &Launched) -> bool {
+        true
+    }
     /// The steps launched and not finished given up (the scheduler ends every sequence: `Sched::fail`): their samples are not asked for.
     fn abandon(&mut self) {}
     /// Whether the next step is to be launched after the step in flight lands, though it could be launched before (host work between steps that no queued step may run
@@ -666,6 +670,11 @@ pub trait ModelStep {
     /// reads). None: the step does not draft this row (its decode is then one token, a plain step).
     fn draft(&mut self, _row: &Row, _ctx: &[u32], _sampler: Option<&mut Sampler>) -> Result<Option<Vec<u32>>> {
         Ok(None)
+    }
+    /// Whether `draft` would draft the sequence of tokens `ctx`, the one that decodes, as far as can be said before its next token is known: the scheduler then lands the
+    /// step in flight before it plans the next, which may be a drafting round. False: nothing is lost by launching a plain step ahead.
+    fn would_draft(&mut self, _ctx: &[u32]) -> bool {
+        false
     }
     /// How a sequence's drafts are looked up where a step's rows may carry them (`Row::drafts`): several sequences drafted in one pass, beside the rows with none and
     /// a prompt's chunk. None: no row carries drafts (a sequence that decodes alone may be drafted still, `draft`). Only a step whose passes compute each drafted row
@@ -1135,6 +1144,9 @@ impl ModelStep for &mut dyn ModelStep {
     fn finish(&mut self, l: Launched) -> Result<Samples> {
         (**self).finish(l)
     }
+    fn landed(&self, l: &Launched) -> bool {
+        (**self).landed(l)
+    }
     fn abandon(&mut self) {
         (**self).abandon()
     }
@@ -1185,6 +1197,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn draft(&mut self, row: &Row, ctx: &[u32], sampler: Option<&mut Sampler>) -> Result<Option<Vec<u32>>> {
         (**self).draft(row, ctx, sampler)
+    }
+    fn would_draft(&mut self, ctx: &[u32]) -> bool {
+        (**self).would_draft(ctx)
     }
     fn rides(&self) -> Option<crate::draft::PromptLookup> {
         (**self).rides()
@@ -1397,6 +1412,8 @@ struct Seq {
     /// The places of its tokens, for the lookup of its drafts, and what the tokens looked up were worth so far (`Sched::guess`).
     index: crate::draft::Index,
     trust: crate::draft::Trust,
+    /// How often its tokens begin to be guessed right, by which a step of it is launched ahead or not (`Sched::guessable`).
+    starts: crate::ahead::Starts,
     /// The tokens from its first whose blocks may be named and whose start a request may share: all of them, or with exact replies its prompt's (`prompt`).
     nameable: usize,
     /// When a step first found no GPU memory while it ran (`Sched::squeeze`): it waits for memory until MEMORY_PATIENCE after it.
@@ -1687,14 +1704,15 @@ struct Plan {
     used: usize,
 }
 
-/// Whether a step that can be launched before the one before it lands (`ModelStep::overlaps`) is: GLYD_ENGINE_OVERLAP=0 lands each step before the next is launched (the round as it was).
+/// Whether a step that can be launched before the one before it lands (`ModelStep::overlaps`) is, where it pays: GLYD_ENGINE_OVERLAP=0 lands each step before the next is
+/// launched (the round as it was).
 pub(crate) fn overlap_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("GLYD_ENGINE_OVERLAP").is_none_or(|v| v != "0"))
 }
 
-/// Whether launching steps ahead is asked for outright (GLYD_ENGINE_OVERLAP=1). The executor launches its steps ahead only then: a launched step runs its rows as a pass
-/// of parts, not `pass`'s rows that decode in one launch a layer, their graphs or the pieces (src/dynamic/rows.rs `make_lanes`), which are the default until it takes them.
+/// Whether launching steps ahead is asked for outright (GLYD_ENGINE_OVERLAP=1): whatever it saves, and also beside a profile of each operation (GLYD_PROF=1), which has a replayed graph's times only
+/// where no later replay has written over them (src/dynamic/rows.rs `make_lanes`).
 pub(crate) fn overlap_forced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("GLYD_ENGINE_OVERLAP").is_some_and(|v| v == "1"))
@@ -1883,11 +1901,18 @@ pub struct Sched<B: ModelStep> {
     /// them, and each one's tokens left).
     forced: Option<(u64, Vec<VecDeque<u32>>)>,
     overlap: bool,
+    /// Whether steps are launched ahead whatever that saves (`overlapping`, GLYD_ENGINE_OVERLAP=1), and not only where it pays (`Sched::ahead_pays`).
+    always: bool,
     relanded: bool,
     /// How the drafts that ride in a step's rows are looked up (`ModelStep::rides`); None: no row carries any.
     lookup: Option<crate::draft::PromptLookup>,
     /// The times of the steps of rows that decode, by their rows: what a draft's row costs.
     pace: crate::draft::Pace,
+    /// The host's part of a step and the time of the passes that hold prompts, by which the next step is planned while one runs (`spare`, `guessable`); when the last step
+    /// landed, and the host's work since its samples were read that was not the next step's.
+    ahead: crate::ahead::Ahead,
+    landed: Option<std::time::Instant>,
+    wrote: std::time::Duration,
     /// The host store of KV pages (src/kv_host.rs, #569): the one place they are kept off the GPU, the host tier's blocks by name (where `host` is on) and the
     /// images of the sequences swapped for room (`ModelStep::swap_out`), within one limit. Dropped after the step (`be`), whose copies read and write it.
     store: crate::kv_host::HostPages,
@@ -2085,9 +2110,13 @@ impl<B: ModelStep> Sched<B> {
             rows: None,
             forced: None,
             overlap,
+            always: overlap_forced(),
             relanded: false,
             lookup,
             pace: Default::default(),
+            ahead: Default::default(),
+            landed: None,
+            wrote: Default::default(),
             store,
             host: None,
             knobs: Knobs::default(),
@@ -2239,12 +2268,18 @@ impl<B: ModelStep> Sched<B> {
         self.be.cold()
     }
 
-    /// The scheduler with a step launched before the one before it lands where the step can (`ModelStep::overlaps`), or not. The switch is on by default, and
-    /// the executor's step can only with GLYD_ENGINE_OVERLAP=1 (`overlap_forced`, src/dynamic/rows.rs `make_lanes`): a served model launches no step ahead unless
-    /// asked to.
+    /// The scheduler with every step launched before the one before it lands where the step can (`ModelStep::overlaps`; the executor's: src/dynamic/rows.rs `make_lanes`),
+    /// or none. Without it a step is launched ahead where that pays (`ahead_pays`); GLYD_ENGINE_OVERLAP=1 and 0 are the same two for the server.
     pub fn overlapping(mut self, on: bool) -> Sched<B> {
         self.overlap = on && self.be.one_step() && self.be.overlaps() && self.rows.is_none() && !self.exact;
+        self.always = on;
         self
+    }
+
+    /// Whether the next step is launched before the one in hand lands: where the host's part of a step, which the GPU then does not wait for, is a share of the step worth
+    /// having (`Ahead::pays`). A large model's step is not: there a step in flight only holds back a prompt that comes, and the first token guessed.
+    fn ahead_pays(&self) -> bool {
+        self.overlap && (self.always || self.ahead.pays(self.pace.of(self.active.iter().filter(|s| !s.prefilling).count())))
     }
 
     /// The scheduler with finished sequences kept in their slots or not (kept by default where the step keeps): off for a check of what runs when every prompt begins at its
@@ -2719,6 +2754,7 @@ impl<B: ModelStep> Sched<B> {
             replay: VecDeque::new(),
             index: Default::default(),
             trust: Default::default(),
+            starts: Default::default(),
             nameable: if self.exact { prompt_len } else { usize::MAX },
             id: self.next_id,
             out: s.out,
@@ -5150,7 +5186,8 @@ impl<B: ModelStep> Sched<B> {
     /// samples in the step before takes its largest logit (greedy, no log-probabilities): otherwise that step lands first, its tokens drawn on the host, and this one is launched after. A
     /// sequence that ends in a step has had its row in the next one run too (the end is seen only when it lands); that row's output is not taken.
     fn round_one_step(&mut self) -> Result<()> {
-        if self.flight.as_ref().is_some_and(|f| !(self.overlap && f.on_device) || self.be.quiet()) {
+        let from = std::time::Instant::now();
+        if self.flight.as_ref().is_some_and(|f| !(self.ahead_pays() && f.on_device) || self.be.quiet()) || (self.flight.is_some() && self.guessable()) {
             let f = self.flight.take().expect("a step in flight");
             self.land(f)?;
         }
@@ -5170,6 +5207,7 @@ impl<B: ModelStep> Sched<B> {
         };
         if let Some((id, upto)) = lone {
             let tb = std::time::Instant::now();
+            self.flush();
             self.ensure_pages(id, upto)?;
             if self.active.len() == 1 && self.active[0].id == id && self.draft_step(0, tb)? {
                 return Ok(());
@@ -5181,10 +5219,29 @@ impl<B: ModelStep> Sched<B> {
             }
             return Ok(());
         };
+        // (a step whose rows carry drafts lands at once: how many tokens each sequence has after it, and which row its next one reads, is known when it lands)
+        let drafted = plan.rows.iter().any(|r| r.run > 0);
+        if drafted {
+            // (and it runs inside its launch: the tokens of a step that landed in this round are sent before it, not once it has run)
+            self.flush();
+        }
+        // (the host's part of the step: its plan and launch, and what the landing before them did once it had the samples)
+        let (begun, more) = match self.landed.filter(|l| *l > from) {
+            Some(landed) => (landed, Default::default()),
+            None => (from, self.wrote),
+        };
+        let idle = begun.elapsed() + more;
         let f = self.launch(plan)?;
-        if !self.overlap {
+        if f.used == 0 {
+            self.ahead.gpu_waited(idle.as_nanos() as u64);
+        }
+        if f.l.done.is_none() {
+            self.ahead.host_took(f.used > 0, (begun.elapsed() + more).as_nanos() as u64);
+        }
+        if self.flight.is_none() && (drafted || !self.ahead_pays()) {
             return self.land(f);
         }
+        debug_assert!(!drafted, "drafts ride in a step with none in flight");
         match self.flight.replace(f) {
             Some(before) => self.land(before),
             None => Ok(()),
@@ -5251,10 +5308,69 @@ impl<B: ModelStep> Sched<B> {
         Ok((!rows.is_empty() || !picks.is_empty()).then_some(Plan { rows, picks, used }))
     }
 
-    /// How the rows' drafts are looked up, where they may carry any: not where a step is launched before the one before it lands, whose rows' tokens the host does not
-    /// have to look a guess up by.
+    /// How long the thread that takes requests in may wait for one (`next_job`) before the next step is to be planned: a step in flight that has long to run is no reason to
+    /// plan the next one now, which a request that comes meanwhile would then miss, to wait for two passes and not one. None: it is time, or nothing runs.
+    pub fn spare(&self) -> Option<std::time::Duration> {
+        let f = self.flight.as_ref()?;
+        let ns = if f.used == 0 { self.pace.of(heads(&f.rows)) } else { self.ahead.pass(f.used)? };
+        let since = self.landed.map_or(f.t, |l| l.max(f.t)).elapsed();
+        let prompts = !self.waiting.is_empty() || self.active.iter().any(|s| s.prefilling);
+        self.ahead.rest(ns, since, prompts).filter(|_| !self.be.landed(&f.l))
+    }
+
+    /// The next job of `rx`, waited for while the step in flight leaves time (`spare`); None: none came, or no more will.
+    pub fn next_job<T>(&self, rx: &std::sync::mpsc::Receiver<T>) -> Option<T> {
+        while let Some(d) = self.spare() {
+            match rx.recv_timeout(d) {
+                Ok(job) => return Some(job),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(d),
+            }
+        }
+        rx.try_recv().ok()
+    }
+
+    /// How the rows' drafts are looked up, where they may carry any: not in a step launched before the one before it lands, whose rows' tokens the host does not have to
+    /// look a guess up by (`guessable` says when that one is to land first).
     fn riding(&self) -> Option<crate::draft::PromptLookup> {
-        self.lookup.filter(|_| !self.overlap)
+        self.lookup.filter(|_| self.flight.is_none())
+    }
+
+    /// Whether a sequence with a token in the step in flight would be drafted in the next step, by the tokens it has: that token is most likely the first one guessed, so
+    /// what is worth landing the step for is a guess of more than it. The guess that runs is looked up again once the token is known. Where the sequences begin to repeat
+    /// themselves so often that the first guess of each run, a step late, costs more than launching ahead saves (`Ahead::delays_guesses`), every step lands first.
+    fn guessable(&mut self) -> bool {
+        let alone = matches!(&self.active[..], [s] if self.waiting.is_empty() && self.loading.is_empty() && draftable(s));
+        let flying = self.flight.as_ref().map_or(0, |f| f.rows.len());
+        if flying > 0 && (alone || self.lookup.is_some() && self.be.draft_rows(flying, false) > flying) {
+            let starts = self.active.iter().filter(|s| draftable(s)).map(|s| s.starts.rate()).sum();
+            if self.ahead.delays_guesses(starts, flying, self.pace.of(flying)) {
+                return true;
+            }
+        }
+        if let Some(l) = self.lookup {
+            let ids: Vec<u64> = self.flight.iter().flat_map(|f| f.rows.iter().map(|r| r.id)).collect();
+            let mut rows: Vec<Riding> = ids.into_iter().map(|id| Riding { id, ..Default::default() }).collect();
+            for r in rows.iter_mut() {
+                if let Some(s) = self.active.iter_mut().find(|s| s.id == r.id).filter(|s| rides(s)) {
+                    r.guess = s.index.guess(&s.tokens, l, DRAFT_MOST);
+                }
+            }
+            let n = rows.len();
+            let room = self.be.draft_rows(n, false).saturating_sub(n).min(self.be.chunk().saturating_sub(n));
+            self.portion(&mut rows, room);
+            if rows.iter().any(|r| r.run > 1) {
+                return true;
+            }
+        }
+        // (one sequence alone, whose step may be a drafting round of its own: `round_one_step`)
+        match &self.active[..] {
+            [s] if alone => {
+                let decodes = !s.prefilling || self.flight.as_ref().is_some_and(|f| f.of(s.id).1.is_some());
+                decodes && self.be.would_draft(&s.tokens)
+            }
+            _ => false,
+        }
     }
 
     /// The drafts of the rows of the step to come (`rows`: those that decode): the tokens guessed to follow each, looked up in its sequence's own tokens
@@ -5399,7 +5515,13 @@ impl<B: ModelStep> Sched<B> {
     /// that ended given their slot back; a sequence that holds a block the step could not store exactly is sent back instead (`after_step`).
     fn land(&mut self, f: Flight) -> Result<()> {
         let at = |a: &Vec<Seq>, id: u64| a.iter().position(|s| s.id == id);
+        // (as before a drafted step's launch: what landed earlier in this round is sent now)
+        self.flush();
         let (decoded, prompted) = self.be.finish(f.l)?;
+        // (its own time: from its launch, or from the landing of the step before it where it was launched ahead of that)
+        let now = std::time::Instant::now();
+        let took = now.duration_since(self.landed.map_or(f.t, |l| l.max(f.t)));
+        self.landed = Some(now);
         let n_rows = f.rows.len();
         if self.trace {
             eprintln!(
@@ -5410,15 +5532,16 @@ impl<B: ModelStep> Sched<B> {
                 f.picks.len(),
                 f.picks.iter().map(|p| p.0).collect::<Vec<_>>(),
                 f.used,
-                f.t.elapsed().as_secs_f64() * 1e3,
+                took.as_secs_f64() * 1e3,
                 self.active.len(),
                 self.waiting.len()
             );
         }
-        let took = f.t.elapsed().as_nanos() as u64;
+        let took = took.as_nanos() as u64;
         self.stepped(took, f.used, n_rows, f.kv);
-        if f.used == 0 {
-            self.pace.saw(heads(&f.rows), took);
+        match f.used {
+            0 => self.pace.saw(heads(&f.rows), took),
+            n => self.ahead.pass_took(n, took),
         }
         if n_rows > 0 {
             self.stats.decode_ns += took;
@@ -5471,6 +5594,7 @@ impl<B: ModelStep> Sched<B> {
                     break;
                 }
             }
+            self.active[i].starts.saw(r.run, kept);
             if r.run > 0 {
                 if self.active[i].done < base + 1 + r.run {
                     self.be.keep_first(&self.active[i].pages, self.active[i].done)?;
@@ -5508,6 +5632,7 @@ impl<B: ModelStep> Sched<B> {
         }
         self.take_back(&hit)?;
         self.stats.after_ns += tc.elapsed().as_nanos() as u64;
+        self.wrote = now.elapsed();
         Ok(())
     }
 
@@ -5589,6 +5714,7 @@ impl<B: ModelStep> Sched<B> {
         // (the cache holds the row's token and every token of the round but its last, which the next round takes: each token taken as a plain step's is, the
         // tokens the cache holds counted one more before it, so that what is published (named) never runs past the tokens the sequence has)
         let base = self.active[i].done;
+        self.active[i].starts.saw(toks.len(), toks.len().saturating_sub(1));
         for (j, tok) in toks.into_iter().enumerate() {
             self.active[i].done = base + j + 1;
             self.publish(i)?;
@@ -6689,7 +6815,7 @@ pub(crate) mod tests {
     #[test]
     fn a_stop_or_a_draw_in_a_launched_step() {
         let greedy = |n: usize, stop: Vec<u32>| Reply { stop_ids: stop, ..reply(n) };
-        let mut s = Sched::new(launching(4, 32, None), 4);
+        let mut s = Sched::new(launching(4, 32, None), 4).overlapping(true);
         let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 3, 9 + 5 * k as usize)).collect();
         let full: Vec<Vec<u32>> = ps.iter().map(|p| reference(p, 30)).collect();
         // (each stops at its reply's 6th + k token, where that token first comes)
@@ -6784,7 +6910,7 @@ pub(crate) mod tests {
         }
         assert_eq!((runs[0].0.clone(), runs[0].1), (runs[1].0.clone(), runs[1].1));
         assert_eq!((runs[0].2, runs[1].2), (false, true));
-        let mut s = Sched::new(launching(3, 16, None), 3);
+        let mut s = Sched::new(launching(3, 16, None), 3).overlapping(true);
         let rx: Vec<_> = (0..3).map(|k| add(&mut s, prompt(k + 1, 20), 50).0).collect();
         for _ in 0..6 {
             s.tick().unwrap();
@@ -6936,6 +7062,103 @@ pub(crate) mod tests {
             assert!(s.be.carried.iter().any(|&c| c > DRAFT_MOST), "{:?}", s.be.carried);
             assert_eq!(s.stats.rows, s.be.steps.iter().sum::<usize>() as u64, "a row that carries drafts is one row of the step's figures");
         }
+    }
+
+    /// Drafts where steps are launched ahead: a step is launched before the one before it lands while no sequence has a guess worth its rows, and lands first where one has;
+    /// the replies are the ones a token a step gives, and both ways ran. With nothing to guess every step but the first is launched ahead, as with no drafts.
+    #[test]
+    fn drafts_and_steps_launched_ahead_take_turns() {
+        for no_draft in [false, true] {
+            let mut f = riding(4, 512, 64, 32);
+            f.overlap = true;
+            let mut s = drafting(f, 4).overlapping(true);
+            let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+            let ask = || Reply { params: Params { no_draft, ..Params::default() }, ..reply(60) };
+            let rx: Vec<_> = ps.iter().map(|p| add_reply(&mut s, p.clone(), ask())).collect();
+            run(&mut s);
+            for (k, r) in rx.iter().enumerate() {
+                assert_eq!(collect(r), (echoed(&ps[k], 60), Finish::Length), "request {k}, no drafts {no_draft}");
+            }
+            let [rounds, _, kept] = s.stats.drafts;
+            assert!(s.be.ahead > 0, "no step launched ahead, no drafts {no_draft}");
+            assert_eq!((rounds > 0, kept > 0), (!no_draft, !no_draft), "{rounds} rounds, {kept} kept");
+        }
+        // (a sequence alone whose step may be a round of its own, `ModelStep::draft`: drafted where the step says it would be, launched ahead where not)
+        for would in [true, false] {
+            let mut f = SlotFake::new(2, 256, 16);
+            (f.drafts, f.one_step, f.batch, f.overlap, f.would) = (3, true, 2, true, would);
+            let mut s = Sched::new(f, 2).overlapping(true);
+            let p = prompt(5, 9);
+            let rx = add(&mut s, p.clone(), 20).0;
+            run(&mut s);
+            assert_eq!(collect(&rx), (reference(&p, 20), Finish::Length));
+            assert_eq!((s.be.rounds > 0, s.be.ahead > 0), (would, !would), "{} rounds, {} ahead", s.be.rounds, s.be.ahead);
+        }
+    }
+
+    /// A step that lands and one with drafts after it in the same round: the first's tokens are the client's before the second runs, not once it has.
+    #[test]
+    fn tokens_are_sent_before_a_drafted_step_runs() {
+        let mut f = riding(1, 512, 64, 32);
+        f.overlap = true;
+        let mut s = drafting(f, 1).overlapping(true);
+        let p = prompt(31, 14);
+        let rx = add(&mut s, p.clone(), 60).0;
+        let drafted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (steps, first, mut n) = (drafted.clone(), p.len(), 0);
+        s.be.drafting = Some(Box::new(move |at| {
+            // (the row's token is the sequence's last: every token up to it, sent by the scheduler's thread for that)
+            while n < at + 1 - first {
+                match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(Ev::Token(_)) => n += 1,
+                    Ok(_) => {}
+                    Err(e) => panic!("a drafted step runs with {n} of {} tokens sent: {e}", at + 1 - first),
+                }
+            }
+            steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        run(&mut s);
+        let drafted = drafted.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(drafted > 0 && s.be.ahead > 0, "{drafted} drafted steps, {} launched ahead", s.be.ahead);
+    }
+
+    /// While a long pass runs the next step is not planned: a request that comes meanwhile is taken in at once and is in the next step, beside the rows. Once the pass has run,
+    /// or where no pass of its size was seen before, nothing is waited for.
+    #[test]
+    fn a_request_that_comes_while_a_long_pass_runs_is_in_the_next_step() {
+        let mut s = Sched::new(launching(4, 64, Some(64)), 4).overlapping(true);
+        let (a, b) = (prompt(3, 40), prompt(4, 9));
+        let ra = add(&mut s, a.clone(), 12).0;
+        s.tick().unwrap();
+        let used = s.flight.as_ref().expect("a pass in flight").used;
+        assert!(used == 40 && s.spare().is_none(), "no pass of its size was seen, and it has run");
+        s.be.busy = true;
+        assert!(s.spare().is_none());
+        s.ahead.pass_took(used, 400_000_000);
+        let (tx, rx) = channel();
+        tx.send(b.clone()).unwrap();
+        let came = s.next_job(&rx).expect("the request sent");
+        let rb = add(&mut s, came, 12).0;
+        assert!(s.spare().is_some(), "others may come yet");
+        s.be.busy = false;
+        assert!(s.spare().is_none() && s.next_job(&rx).is_none());
+        s.tick().unwrap();
+        let next = s.flight.as_ref().expect("the next step");
+        assert!(next.rows.len() == 1 && next.picks.len() == 1, "{} rows, {} prompts", next.rows.len(), next.picks.len());
+        run(&mut s);
+        assert_eq!((collect(&ra).0, collect(&rb).0), (reference(&a, 12), reference(&b, 12)));
+    }
+
+    /// A step's time is its own: launched ahead it does not count the step before it, which it waited for.
+    #[test]
+    fn a_step_launched_ahead_is_timed_from_the_landing_before_it() {
+        let mut s = Sched::new(launching(2, 64, None), 2).overlapping(true);
+        let rx = add(&mut s, prompt(3, 9), 30).0;
+        let t = std::time::Instant::now();
+        run(&mut s);
+        let all = t.elapsed().as_nanos() as u64;
+        assert_eq!(collect(&rx).0.len(), 30);
+        assert!(s.be.ahead > 20 && s.stats.decode_ns <= all, "{} launched ahead, {} ns of steps in {all}", s.be.ahead, s.stats.decode_ns);
     }
 
     /// A prompt read beside rows that carry drafts: the steps hold both within a chunk, the prompt keeps at least half of what the rows leave of it, and every reply is
@@ -9290,6 +9513,8 @@ pub(crate) mod tests {
         pub host_gone: Vec<u128>,
         /// The decode steps (counted from 1) that find no GPU memory, failing before they write anything.
         pub no_memory: std::ops::Range<usize>,
+        /// A test's work as a step of rows with drafts begins, given its first row's place.
+        pub drafting: Option<Box<dyn FnMut(usize) + Send>>,
         /// The copies back refused for room (`adopt_host` with a `budget` the other slots hold).
         pub no_room: usize,
         /// Swapping (`swap_out`, `swap_in`) into images the host store holds (#569: each a room's tokens and its mark, written into the image's bytes and read back
@@ -9336,6 +9561,8 @@ pub(crate) mod tests {
         /// A drafting step (`draft`): the most draft tokens a round has (0: it does not draft; a round at position p keeps p mod (drafts + 1) of them), the rounds run, and
         /// those given a sampler.
         pub drafts: usize,
+        /// What `would_draft` says; where steps are launched ahead, false: `draft` drafts nothing.
+        pub would: bool,
         pub rounds: usize,
         pub drawn_rounds: usize,
         /// Asks that the next step be launched after the step in flight lands (`quiet`: an expert cache's end of a step).
@@ -9385,6 +9612,8 @@ pub(crate) mod tests {
         /// Its rows may carry drafts (`ModelStep::rides`), this many rows a step at most, and it repeats what it read (`echo_of`): 0, neither. The drafts of each step.
         pub rides: usize,
         pub carried: Vec<usize>,
+        /// Its launched steps are still running when asked (`ModelStep::landed`).
+        pub busy: bool,
     }
 
     impl SlotFake {
@@ -9431,6 +9660,7 @@ pub(crate) mod tests {
                 price: None,
                 host_gone: Vec::new(),
                 no_memory: 0..0,
+                drafting: None,
                 no_room: 0,
                 back: 0,
                 host: Default::default(),
@@ -9460,6 +9690,7 @@ pub(crate) mod tests {
                 ahead: 0,
                 abandoned: 0,
                 drafts: 0,
+                would: false,
                 rounds: 0,
                 drawn_rounds: 0,
                 quiet: false,
@@ -9489,6 +9720,7 @@ pub(crate) mod tests {
                 base_gap: 0,
                 rides: 0,
                 carried: Vec::new(),
+                busy: false,
                 says: None,
             }
         }
@@ -9814,6 +10046,9 @@ pub(crate) mod tests {
         fn overlaps(&self) -> bool {
             self.overlap
         }
+        fn would_draft(&mut self, _ctx: &[u32]) -> bool {
+            self.would
+        }
         fn launch(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<Launched> {
             if !self.overlap {
                 assert!(rows.iter().all(|r| r.after.is_none()), "a row whose token the step before chose, on a step that does not overlap");
@@ -9824,6 +10059,14 @@ pub(crate) mod tests {
                 };
                 return Ok(Launched { done: Some(done), tag: 0 });
             }
+            if rows.iter().any(|r| !r.drafts.is_empty()) {
+                // (as the executor's: rows with drafts run to their end, with no step out before them)
+                assert!(self.out.is_empty() && rows.iter().all(|r| r.after.is_none()), "drafts in a step launched before the one before it landed");
+                if let Some(f) = self.drafting.as_mut() {
+                    f(rows[0].pos as usize);
+                }
+                return Ok(Launched { done: Some(self.round(rows, jobs)?), tag: 0 });
+            }
             let toks: Vec<u32> = rows.iter().map(|r| r.after.map_or(r.token, |h| self.heads[h])).collect();
             let rows: Vec<Row> = rows.iter().zip(&toks).map(|(r, &t)| Row::new(t, r.pos, r.pages)).collect();
             let out = self.round(&rows, jobs)?;
@@ -9832,6 +10075,9 @@ pub(crate) mod tests {
             self.ahead += !self.out.is_empty() as usize;
             self.out.push_back((self.launches, out));
             Ok(Launched { done: None, tag: self.launches })
+        }
+        fn landed(&self, _l: &Launched) -> bool {
+            !self.busy
         }
         fn finish(&mut self, l: Launched) -> Result<Samples> {
             if let Some(d) = l.done {
@@ -9849,6 +10095,9 @@ pub(crate) mod tests {
             self.quiet
         }
         fn draft(&mut self, row: &Row, _ctx: &[u32], sampler: Option<&mut Sampler>) -> Result<Option<Vec<u32>>> {
+            if self.overlap && !self.would {
+                return Ok(None);
+            }
             if self.drafts == 0 {
                 return Ok(None);
             }
@@ -10804,7 +11053,7 @@ pub(crate) mod tests {
         let mut f = SlotFake::new(3, 512, 64);
         (f.keeps, f.whole_only, f.marking, f.snap_every) = (true, true, true, 32);
         (f.one_step, f.batch, f.overlap) = (ahead, 3, ahead);
-        let mut s = Sched::new(f, 3);
+        let mut s = Sched::new(f, 3).overlapping(ahead);
         let system = prompt(1, 70);
         let pa: Vec<u32> = [&system[..], &prompt(2, 100)[..]].concat();
         let ra = turn(&mut s, &pa, 8);
@@ -11824,7 +12073,7 @@ pub(crate) mod tests {
         let mut f = SlotFake::new(slots, 512, 16);
         (f.budget, f.host_room) = (Some(budget), 1 << 20);
         set(&mut f);
-        let mut s = Sched::new(f, slots).swapping(mode);
+        let mut s = Sched::new(f, slots).swapping(mode).overlapping(true);
         let reqs: Vec<(Vec<u32>, usize)> = (0..10).map(|k| (prompt(k as u32 + 7, 5 + 7 * k), 20 + 3 * k)).collect();
         assert!(reqs.iter().all(|(p, n)| p.len() + n < budget), "a request that does not fit alone");
         let rx: Vec<_> = reqs.iter().map(|(p, n)| add(&mut s, p.clone(), *n).0).collect();

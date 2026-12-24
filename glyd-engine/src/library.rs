@@ -599,7 +599,7 @@ fn jobs<B: ModelStep>(sched: &mut Sched<B>, rx: &Receiver<Job>, rt: &Context) {
                 Err(_) => return,
             }
         } else {
-            rx.try_recv().ok()
+            sched.next_job(rx)
         };
         while let Some(job) = next.take() {
             match job {
@@ -611,6 +611,9 @@ fn jobs<B: ModelStep>(sched: &mut Sched<B>, rx: &Receiver<Job>, rt: &Context) {
                 _ => {}
             }
             next = rx.try_recv().ok();
+        }
+        if sched.spare().is_some() {
+            continue;
         }
         if let Err(err) = sched.tick() {
             if err.out_of_memory() && !err.sticky() {
