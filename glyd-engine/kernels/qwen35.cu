@@ -17,13 +17,13 @@ __device__ __forceinline__ float warp_max(float v) {
 __device__ __forceinline__ float wval(bf16 v) { return b2f(v); }
 __device__ __forceinline__ float wval(float v) { return v; }
 
-template <typename W>
-__device__ __forceinline__ void conv_silu_of(const bf16* x, int xs, const W* w, bf16* st, bf16* y, int run, int cut, int n, int C) {
+template <typename W, typename Keep>
+__device__ __forceinline__ void conv_silu_of(const bf16* x, int xs, const W* w, const bf16* st, const Keep& to, bf16* y, int run, int cut, int n, int C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const float w0 = wval(w[c * 4]), w1 = wval(w[c * 4 + 1]), w2 = wval(w[c * 4 + 2]), w3 = wval(w[c * 4 + 3]);
     auto in = [&](int t) { return b2f(x[(size_t)t * xs + c]); };
-    causal_walk<3>(run, cut, n, 3, in, [&](int j) { return b2f(st[j * C + c]); }, [&](int j, float v) { st[j * C + c] = f2b(v); }, [&](int t, const float* s, float xv) {
+    causal_walk<3, Keep::each>(run, cut, n, 3, in, [&](int j) { return b2f(st[j * C + c]); }, [&](int t, int j, float v) { to.at(t)[j * C + c] = f2b(v); }, [&](int t, const float* s, float xv) {
         // (the reference's order: the taps oldest first, no fused multiply-add)
         float acc = __fmul_rn(w0, s[0]);
         acc = __fadd_rn(acc, __fmul_rn(w1, s[1]));
@@ -34,24 +34,26 @@ __device__ __forceinline__ void conv_silu_of(const bf16* x, int xs, const W* w, 
 }
 
 // (grid C / 256 by the pass's runs)
-extern "C" __global__ void conv_silu(const bf16* x, int xs, const bf16* w, bf16* st, bf16* y, int n, int C, int cut) { conv_silu_of(x, xs, w, st, y, blockIdx.y, cut, n, C); }
+extern "C" __global__ void conv_silu(const bf16* x, int xs, const bf16* w, bf16* st, bf16* y, int n, int C, int cut) { conv_silu_of(x, xs, w, st, KeepLast<bf16>{st}, y, blockIdx.y, cut, n, C); }
 
 // conv_silu with fp32 weights (Kimi-K3 releases them so; each tap as it is).
-extern "C" __global__ void conv_silu_w32(const bf16* x, int xs, const float* w, bf16* st, bf16* y, int n, int C, int cut) { conv_silu_of(x, xs, w, st, y, blockIdx.y, cut, n, C); }
+extern "C" __global__ void conv_silu_w32(const bf16* x, int xs, const float* w, bf16* st, bf16* y, int n, int C, int cut) { conv_silu_of(x, xs, w, st, KeepLast<bf16>{st}, y, blockIdx.y, cut, n, C); }
 
-// conv_silu of a step's rows that decode, a token of a sequence each (grid C / 256 by rows): row r's state at sts[r ss] (a table of addresses, as vLLM's conv_state_indices
-// pick a request's slot; 0: a padding row, whose output is zeroed and which reads and writes no state), its input row r of x, its output row r of y. Each row's arithmetic
-// is conv_silu's on that sequence's one token.
+// conv_silu of a step's rows that decode, a sequence's token and the tokens guessed to follow it (grid C / 256 by rows): the rows' states by the table sts (causal_conv.h
+// `RowStates`; a padding row's output is zeroed), row r's input row r of x, its output row r of y. A sequence's rows run in its first one's blocks, their arithmetic
+// conv_silu's on those tokens.
 template <typename W>
 __device__ __forceinline__ void conv_silu_rows_of(const bf16* x, int xs, const W* w, const unsigned long long* sts, int ss, bf16* y, int C) {
     const int r = blockIdx.y;
-    bf16* st = reinterpret_cast<bf16*>(sts[(size_t)r * ss]);
-    if (!st) {
+    const RowStates s{sts, ss};
+    if (!s.from(r)) {
         const int c = blockIdx.x * blockDim.x + threadIdx.x;
         if (c < C) y[(size_t)r * C + c] = f2b(0.f);
         return;
     }
-    conv_silu_of(x + (size_t)r * xs, xs, w, st, y + (size_t)r * C, 0, 1, 1, C);
+    if (s.follows(r)) return;
+    const int n = s.run(r, gridDim.y);
+    conv_silu_of(x + (size_t)r * xs, xs, w, reinterpret_cast<const bf16*>(s.from(r)), KeepEach<bf16>{s, r}, y + (size_t)r * C, 0, n, n, C);
 }
 
 extern "C" __global__ void conv_silu_rows(const bf16* x, int xs, const bf16* w, const unsigned long long* sts, int ss, bf16* y, int C) { conv_silu_rows_of(x, xs, w, sts, ss, y, C); }
@@ -65,13 +67,14 @@ __device__ __forceinline__ float softplus_f(float x) { return x > 20.f ? x : log
 // of 128; value head h reads key head h / (nv / nk)), ba [n, sba] (b: nv values, then a: nv values), A_log fp32 [nv], dt_bias bf16 [nv]; state fp32 [nv, 128, 128] (S[i][j]: i over
 // the key's dims, j over the value's), read and written back; core [n, nv 128] the outputs (bf16, before the gated norm). Per token: q and k l2-normed (q times 128^-0.5),
 // beta = sigmoid(b), g = -exp(A_log) softplus(a + dt_bias); S = exp(g) S; S += k (beta (v - S^T k))^T; o = S^T q. A block a value head, a thread a column of S (in registers).
-__device__ __forceinline__ void gdn_recurrent_of(int h, const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias, float* state, bf16* core, int n,
+template <typename Keep>
+__device__ __forceinline__ void gdn_recurrent_of(int h, const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias, const float* state, const Keep& to, bf16* core, int n,
                                                  int nk, int nv) {
     const int j = threadIdx.x, lane = j & 31, w = j >> 5;
     const int kh = h / (nv / nk), kd = nk * 128, vd = nv * 128;
     __shared__ __align__(16) float qk[2][128];
     __shared__ float red[2][4];
-    float* st = state + (size_t)h * 128 * 128;
+    const float* st = state + (size_t)h * 128 * 128;
     float S[128];
 #pragma unroll
     for (int i = 0; i < 128; i++) S[i] = st[i * 128 + j];
@@ -122,28 +125,33 @@ __device__ __forceinline__ void gdn_recurrent_of(int h, const bf16* xc, int C, c
             o3 = fmaf(S[4 * i + 3], qq.w, o3);
         }
         core[(size_t)t * vd + h * 128 + j] = f2b((o0 + o1) + (o2 + o3));
-    }
+        if (Keep::each || t + 1 == n) {
+            float* out = to.at(t) + (size_t)h * 128 * 128;
 #pragma unroll
-    for (int i = 0; i < 128; i++) st[i * 128 + j] = S[i];
+            for (int i = 0; i < 128; i++) out[i * 128 + j] = S[i];
+        }
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(128, 1) gdn_recurrent(const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias, float* state, bf16* core, int n, int nk,
                                                                    int nv) {
-    gdn_recurrent_of(blockIdx.x, xc, C, ba, sba, A_log, dt_bias, state, core, n, nk, nv);
+    gdn_recurrent_of(blockIdx.x, xc, C, ba, sba, A_log, dt_bias, state, KeepLast<float>{state}, core, n, nk, nv);
 }
 
-// gdn_recurrent of a step's rows that decode, a token of a sequence each (grid nv by rows): row r's state at sts[r ss] (0: a padding row, whose output is zeroed and which
-// reads and writes no state), its rows of xc, ba and core at r C, r sba and r nv 128. Each row's arithmetic is gdn_recurrent's on that sequence's one token.
+// gdn_recurrent of a step's rows that decode, a sequence's token and the tokens guessed to follow it (grid nv by rows): the rows' states by the table sts (`RowStates`; a padding
+// row's output is zeroed), row r's rows of xc, ba and core at r C, r sba and r nv 128. A sequence's rows run in its first one's blocks, their arithmetic gdn_recurrent's.
 extern "C" __global__ void __launch_bounds__(128, 1) gdn_recurrent_rows(const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias,
                                                                         const unsigned long long* sts, int ss, bf16* core, int nk, int nv) {
     const int r = blockIdx.y;
-    float* st = reinterpret_cast<float*>(sts[(size_t)r * ss]);
+    const RowStates s{sts, ss};
     bf16* out = core + (size_t)r * nv * 128;
-    if (!st) {
+    if (!s.from(r)) {
         out[blockIdx.x * 128 + threadIdx.x] = f2b(0.f);
         return;
     }
-    gdn_recurrent_of(blockIdx.x, xc + (size_t)r * C, C, ba + (size_t)r * sba, sba, A_log, dt_bias, st, out, 1, nk, nv);
+    if (s.follows(r)) return;
+    gdn_recurrent_of(blockIdx.x, xc + (size_t)r * C, C, ba + (size_t)r * sba, sba, A_log, dt_bias, reinterpret_cast<const float*>(s.from(r)), KeepEach<float>{s, r}, out,
+                     s.run(r, gridDim.y), nk, nv);
 }
 
 #define GC 64   // tokens a chunk
