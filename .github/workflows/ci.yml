@@ -717,9 +717,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Lint (clippy, the engine without default features)
         run: cargo clippy -p glyd-engine --no-default-features --all-targets -- -D warnings
+      # (built, not only checked: a constant too large for a 32-bit word, as a shift by 32, is an error of the build alone)
       - name: The engine's library for WebAssembly (the guide's fit calculator)
         if: ${{ !cancelled() }}
-        run: cargo check -p glyd-engine --lib --no-default-features --target wasm32-unknown-unknown
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo build -p glyd-engine --lib --no-default-features --target wasm32-unknown-unknown
 
   # The required check `Tree size`: the tree step of `check`, on every run but a task by hand, whatever it changes (and failing, not skipped, where `changes`
   # did not pass).

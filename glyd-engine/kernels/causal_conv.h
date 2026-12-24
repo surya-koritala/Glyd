@@ -63,3 +63,43 @@ struct KeepEach {
     int r;
     __device__ __forceinline__ T* at(int t) const { return reinterpret_cast<T*>(s.to(r + t)); }
 };
+
+// The states of a decode step's rows where they are written now and then (src/dynamic/held_rows.rs): `tab` [rows, 2 nst + 1] for the nst states of a sequence, of which these are state i's. Row r's
+// state (0: a padding row, which has none), its sequence's ring of notes of that state, and a word, the same for all its states. The word's bytes from the lowest: the ring's row of the first
+// held row, the held rows, the sequence's rows in this step (0: the row follows another, whose blocks run it), the rows of them all after which the state is written (0: not in this step),
+// the ring's rows (at least the held and the new ones).
+#define HELD 8  // the most rows run again
+struct HeldWord {
+    int first, held, rows, keep, ring;
+    __device__ __forceinline__ explicit HeldWord(unsigned long long w) : first(w & 255), held((w >> 8) & 255), rows((w >> 16) & 255), keep((w >> 24) & 255), ring((w >> 32) & 255) {}
+    // the ring's row of the sequence's row k from the state on: the held ones, then the new
+    __device__ __forceinline__ int at(int k) const {
+        const int i = first + k;
+        return i >= ring ? i - ring : i;
+    }
+};
+template <typename T>
+struct HeldStates {
+    const unsigned long long* tab;
+    int i, nst;
+    __device__ __forceinline__ T* state(int r) const { return reinterpret_cast<T*>(tab[(size_t)r * (2 * nst + 1) + i]); }
+    __device__ __forceinline__ T* notes(int r) const { return reinterpret_cast<T*>(tab[(size_t)r * (2 * nst + 1) + nst + i]); }
+    __device__ __forceinline__ HeldWord word(int r) const { return HeldWord(tab[(size_t)r * (2 * nst + 1) + 2 * nst]); }
+};
+
+// A state that is a sequence's last H inputs (C values each, the oldest first), a causal convolution's or an n-gram's: a held row's note is its input, so nothing is run again, each input is read
+// where it is. Value c of the input `k` rows from the one the state is after (below 0: the state's own, its last at -1; from w.held on, a step's own rows, which are not here).
+#define HELD_INPUTS 32  // the most H
+template <typename T>
+__device__ __forceinline__ T held_input(const T* st, const T* notes, const HeldWord& w, int H, int C, int c, int k) {
+    return k < 0 ? st[(size_t)(H + k) * C + c] : notes[(size_t)w.at(k) * C + c];
+}
+
+// What a step leaves of value c of its rows' inputs: their notes, and the state where the word has it written, all of it read before any of it is. in(k): held_input's, and the step's own.
+template <int M, typename T, typename In>
+__device__ __forceinline__ void keep_inputs(T* st, T* notes, const HeldWord& w, int H, int C, int c, In in) {
+    T last[M];
+    for (int j = 0; w.keep && j < H; j++) last[j] = in(w.keep - H + j);
+    for (int t = 0; t < w.rows; t++) notes[(size_t)w.at(w.held + t) * C + c] = in(w.held + t);
+    for (int j = 0; w.keep && j < H; j++) st[(size_t)j * C + c] = last[j];
+}

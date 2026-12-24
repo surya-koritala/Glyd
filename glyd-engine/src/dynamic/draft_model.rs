@@ -98,7 +98,7 @@ impl crate::draft::Drafter for DraftModel {
             unsafe { copy_d2d_async(b.ptr, o.ptr, b.bytes, e.dev.stream)? };
         }
         e.dev.sync()?;
-        e.n = n0;
+        e.set_seq_n(e.seq, n0);
         r.map(|()| out)
     }
 
