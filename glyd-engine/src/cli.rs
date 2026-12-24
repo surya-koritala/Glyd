@@ -3217,7 +3217,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     // (an MLX checkpoint read as stored: its codes' bytes; another directory's tensors are looked at below, once its files are here)
     let native = Some(Path::new(&base)).filter(|p| metal.is_some() && !packed && crate::quantized::native_held(p).is_some());
     let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, native) } else { sh };
-    let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
+    let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why, asked, users))?;
     let why = match crate::plan::device_asked(a)? {
         Some(crate::plan::RunsOn::Cpu) => "--device cpu".to_string(),
         // (a driver without a GPU may be a GPU that is lost: its words are said)
@@ -3289,7 +3289,8 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
         // refused where it no longer fits)
         if !packed && sh.release_bits <= 16.0 && crate::runtime::metal::wide_matrices(&dir) == Some(true) {
             let wide = crate::plan::Shape { release_bits: 32.0, ..sh.clone() };
-            crate::plan::cpu_fit_at(&wide, free, Some(fit.context), most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
+            crate::plan::cpu_fit_at(&wide, free, Some(fit.context), most, held, users)
+                .map_err(|why| crate::plan::cpu_refusal(&name, &why, Some(fit.context), users))?;
         }
         let e = crate::runtime::metal::load(&dir, &cd, fit.context, users)
             .map_err(|e| Refusal::unsupported(format!("{name} on the Metal backend: {}", e.msg), "Run it on the CPU backend: --device cpu"))?;
