@@ -679,7 +679,7 @@ fn per_sm(name: &'static str, threads: u32, smem: u32) -> Result<(i64, i64)> {
 
 /// `per_sm` with the kernel's shared memory allowed to `most` bytes first (the FP8 products: their 64 tokens' size, asked at each count's), asked once a
 /// context and size.
-fn per_sm_most(name: &'static str, threads: u32, smem: u32, most: u32) -> Result<(i64, i64)> {
+pub(crate) fn per_sm_most(name: &'static str, threads: u32, smem: u32, most: u32) -> Result<(i64, i64)> {
     type Seen = std::sync::Mutex<std::collections::HashMap<(usize, &'static str, u32), (i64, i64)>>;
     static SEEN: std::sync::OnceLock<Seen> = std::sync::OnceLock::new();
     let ctx = D::current()? as usize;
@@ -2471,6 +2471,11 @@ fn moe_gpu() -> Result<(bool, bool, bool)> {
 /// at least 256 columns each.
 fn moe_splits(units: i64, k: i64, hbm: bool) -> Result<i64> {
     Ok((moe_slots_of(hbm)? / units).min(k / 256).max(1))
+}
+
+/// Whether the step products leave K whole for a layer of `experts` experts of `units` units of rows (`moe_splits`): each sum is then one block's own.
+pub(crate) fn moe_whole_k(experts: usize, units: usize, k: usize) -> Result<bool> {
+    Ok(moe_splits((units * experts) as i64, k as i64, moe_gpu()?.0)? == 1)
 }
 
 /// The blocks the GPU holds at once for the experts' products (`moe_splits`' slots: its SMs, twice on an HBM part; GLYD_GPU_MOE_SLOTS).

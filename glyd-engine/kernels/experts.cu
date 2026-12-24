@@ -1,0 +1,282 @@
+// The experts of a decode step in one launch: both products of every chosen expert, the activation between them and each token's weighted sum, for few
+// rows, whatever model the layer is of. The step products (gpu/glyd_gpu_kernels.h, mma_moe_body) give a block to an (expert, output rows) pair and take a
+// launch a product and one for the sum; at the end of each the memory runs empty and the next one fills it again, and with few rows most of the GPU
+// has no block. Here a fixed number of blocks take units of work from one counter until none is left.
+//
+// A unit is 8 warps' work on one group: up to 8 pairs of one expert (a pair is a token and one of its choices), the 8 columns of a tensor-core product.
+//   First product:  64 rows of the gate and the same 64 of the up, all of K: a warp takes a half and one of K's 4 ranges. The block adds the ranges, applies
+//                   the activation and writes the group's 64 columns of the activation's rows.
+//   Second product: 64 rows, all of K: a warp takes one of K's 8 ranges. The block adds the ranges and writes each pair's sums times the pair's weight to the pair's slot.
+//                   (Units of 8 such row blocks, a warp each, read more bytes a block and were slower, most with few pairs: too few units for the GPU's blocks.)
+// The first product's units are numbered before the second's, only a running block takes a number, and the numbers a block takes grow. So when a block waits, in a second unit,
+// every first unit is done or is the one another running block works on, and first units wait for nothing: the wait ends, however many of the blocks the GPU holds at once.
+//   The first product's units of a group add one to the group's count when their rows are written (release); a second unit asks for its weights, then waits
+//   for the whole count (acquire).
+//   A second unit adds one to its tokens' counts when its rows are written; the block that completes a token's count adds the token's slots in the order of its
+//   choices and rounds once.
+//
+// The bits are the step products': the same steps of 16 columns through the same tensor-core instruction (weights and rows change sides, which leaves each of its
+// 16 products in its place), K in the same ranges (4 for the gated product, 8 for the plain one: `per` below), the ranges added in the same order, the same
+// roundings. Which block ran a unit, and when, is in no sum.
+//
+// `units` (int32) is the launch's board, made by experts_plan before it: `Board`.
+
+namespace xc {
+
+constexpr int GROUP = 8;                // pairs a group
+constexpr int WARPS = 8;                // warps a block
+constexpr long long GIVE_UP = 1ll << 34;  // clocks a wait takes at most (7 seconds at 2.4 GHz): past it the counts are wrong, and a trap is better than a GPU that hangs
+
+struct Board {
+    int* next;    // the next unit's number, alone in its line
+    int* count;   // the groups
+    int4* group;  // [groups]: the expert, its first pair in the plan's order, its pairs
+    int* ready;   // [groups]: first units done
+    int* need;    // [T]: the token's pairs that have an expert
+    int* seen;    // [T][H / 64]: the token's pairs whose second unit is done
+    __device__ __forceinline__ Board(int* u, int P, int T)
+        : next(u), count(u + 32), group((int4*)(u + 64)), ready(u + 64 + 4 * P), need(u + 64 + 5 * P), seen(u + 64 + 5 * P + T) {}
+};
+
+// *p, and every write before the atom_inc_acq_rel that made it so (its block's, up to the last barrier before it) seen by the reads after this one.
+__device__ __forceinline__ int read_acquire(const int* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    int v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#endif
+}
+
+// The whole block waits until *p is `want`, and sees what was written before it became so.
+__device__ __forceinline__ void wait_for(const int* p, int want) {
+    if (threadIdx.x == 0) {
+        long long from = 0;
+        for (int spin = 0; read_acquire(p) < want; spin++) {
+            if ((spin & 1023) != 0) continue;
+            const long long now = clock64();
+            if (spin == 0) from = now;
+            else if (now - from > GIVE_UP) {
+                DEV_SAY("experts_core: a group's first product did not come\n");
+                __trap();
+            }
+        }
+    }
+    __syncthreads();
+}
+
+// A step's 64 rows of weights (R: a lane's 16 pairs, as Fmt::decode leaves them) by the group's rows' 16 columns (b0, b1: columns 2 t and 8 + 2 t of row
+// g): four tiles of 16 weight rows, a column a pair.
+__device__ __forceinline__ void multiply(const uint32_t (&R)[16], uint32_t b0, uint32_t b1, float (&acc)[4][4]) {
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+        const uint32_t a[4] = {R[4 * q], R[4 * q + 2], R[4 * q + 1], R[4 * q + 3]};
+        glib::mma16816(acc[q], a, b0, b1);
+    }
+}
+
+// A warp's sums of a row block by a group's rows over one range of K: n steps of weights from `base` on, and of rows from xr on (pair g's row at the range's first column + 2 t;
+// none: a column past the group's pairs). D steps' loads are in flight. `ready`: what the block does between its first weights' loads and the rows' first read.
+template <class Fmt, int D, class Ready>
+__device__ __forceinline__ void row_block(const Fmt& f, int64_t base, int n, const __nv_bfloat16* xr, int lane, uint32_t* s2, const uint32_t* tab, Ready ready, float (&acc)[4][4]) {
+    typename Fmt::St st[D];
+    uint32_t b[D][2];
+    auto rows = [&](int d, int i) {
+        b[d][0] = xr ? *(const uint32_t*)(xr + (int64_t)i * 16) : 0u;
+        b[d][1] = xr ? *(const uint32_t*)(xr + (int64_t)i * 16 + 8) : 0u;
+    };
+#pragma unroll
+    for (int d = 0; d < D; d++)
+        if (d < n) f.load(st[d], base + d, lane);
+    ready();
+#pragma unroll
+    for (int d = 0; d < D; d++)
+        if (d < n) rows(d, d);
+#pragma unroll
+    for (int q = 0; q < 4; q++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) acc[q][j] = 0.f;
+    for (int i = 0; i < n; i += D) {
+#pragma unroll
+        for (int d = 0; d < D; d++) {
+            if (i + d >= n) break;
+            const typename Fmt::St cur = st[d];
+            const uint32_t b0 = b[d][0], b1 = b[d][1];
+            if (i + d + D < n) {
+                f.load(st[d], base + i + d + D, lane);
+                rows(d, i + d + D);
+            }
+            uint32_t R[16];
+            f.decode(cur, lane, s2, tab, R);
+            multiply(R, b0, b1, acc);
+        }
+    }
+}
+
+// The arguments both products share: E experts whose first matrices are [2 I, H] (the gate's rows, then the up's) and second [H, I]; T tokens of k choices.
+// x [T, H]; w [T k] fp32; a [T k, I] the activation's rows in the plan's order; slots [T k, H] fp32 each pair's weighted row; y [T, H].
+struct Args {
+    int E, H, I, T, k, act;
+    const int64_t* ids;
+    const int* plan;
+    int* units;
+    const __nv_bfloat16* x;
+    const float* w;
+    __nv_bfloat16* a;
+    float* slots;
+    __nv_bfloat16* y;
+};
+
+template <class Fmt, int D>
+__device__ __forceinline__ void core(const Fmt& up, const Fmt& down, const Args& A) {
+    __shared__ __align__(16) float part[WARPS][64][GROUP];  // each warp's sums: 64 rows by the group's pairs
+    __shared__ uint32_t tab[Fmt::kTable ? 256 : 1];
+    __shared__ int taken, whole[GROUP];
+    // the warps' scratch for a decode that needs it [8][S2_BYTES], then the call's tables (each [P]), read once a block: a unit begins with no read but its weights'
+    extern __shared__ __align__(16) uint32_t scratch[];
+    glib::fill_groups(tab);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    uint32_t* s2 = scratch + warp * (glib::S2_BYTES / 4);
+    const int P = A.T * A.k, U1 = A.I / 64, U2 = A.H / 64, KS1 = A.H / 16, KS2 = A.I / 16;
+    const Board B(A.units, P, A.T);
+    int4* group = (int4*)(scratch + WARPS * (glib::S2_BYTES / 4));
+    int *order = (int*)(group + P), *to = order + P;  // the pair at a place of the plan's order; the pair's expert (-1: none)
+    float* weight = (float*)(to + P);
+    // (the next unit's number is asked for while the block works on one: a block that waits, in a second unit, may hold another second one, never a first)
+    int next = 0;
+    if (tid == 0) next = atomicAdd(B.next, 1);
+    const int G = __ldg(B.count);
+    for (int i = tid; i < P; i += WARPS * 32) {
+        const int4 gi = __ldg(B.group + i);
+        const int oi = __ldg(A.plan + 2 + 2 * A.E + i);
+        const int64_t ei = __ldg(A.ids + i);
+        weight[i] = __ldg(A.w + i);
+        group[i] = gi, order[i] = oi, to[i] = ei >= 0 && ei < A.E ? (int)ei : -1;
+    }
+    for (;;) {
+        if (tid == 0) taken = next;
+        __syncthreads();
+        const int unit = taken;  // (written again after the unit's other barriers alone)
+        if (unit >= G * (U1 + U2)) return;
+        if (tid == 0) next = atomicAdd(B.next, 1);
+        const bool first = unit < G * U1;
+        const int at = first ? unit : unit - G * U1, per_group = first ? U1 : U2, gr = at / per_group, u = at - gr * per_group;
+        const int4 grp = group[gr];
+        const int e = grp.x, p0 = grp.y, n = grp.z;
+        // the first product: warps 2 c (the gate) and 2 c + 1 (the up) take range c of 4; the second: warp c takes range c of 8
+        const int KS = first ? KS1 : KS2, per = first ? (KS1 + 3) / 4 : (KS2 + 7) / 8, s0 = min(KS, (first ? warp >> 1 : warp) * per), steps = min(KS, s0 + per) - s0;
+        const int64_t rb = first ? (int64_t)e * 2 * U1 + u + (warp & 1) * U1 : (int64_t)e * U2 + u;
+        const __nv_bfloat16* xr = g >= n ? nullptr : first ? A.x + (int64_t)(order[p0 + g] / A.k) * A.H + s0 * 16 + 2 * t : A.a + (int64_t)(p0 + g) * A.I + s0 * 16 + 2 * t;
+        auto wait = [&] {
+            if (!first) wait_for(B.ready + gr, U1);
+        };
+        Fmt f = down;
+        if (first) f = up;
+        float c[4][4];
+        row_block<Fmt, D>(f, rb * KS + s0, steps, xr, lane, s2, tab, wait, c);
+#pragma unroll
+        for (int q = 0; q < 4; q++) {
+            *(float2*)&part[warp][16 * q + g][2 * t] = make_float2(c[q][0], c[q][1]);
+            *(float2*)&part[warp][16 * q + 8 + g][2 * t] = make_float2(c[q][2], c[q][3]);
+        }
+        __syncthreads();
+        if (first) {
+            for (int i = tid; i < n * 64; i += WARPS * 32) {
+                const int o = i & 63, pr = i >> 6;
+                const float gate = ((part[0][o][pr] + part[4][o][pr]) + (part[2][o][pr] + part[6][o][pr])) + 0.f;
+                const float upv = ((part[1][o][pr] + part[5][o][pr]) + (part[3][o][pr] + part[7][o][pr])) + 0.f;
+                A.a[(int64_t)(p0 + pr) * A.I + u * 64 + o] = __float2bfloat16((A.act == 1 ? glib::silu(gate) : glib::gelu_tanh(gate)) * upv);
+            }
+            __syncthreads();
+            if (tid == 0) glib::atom_inc_acq_rel(B.ready + gr);
+            continue;
+        }
+        for (int i = tid; i < n * 64; i += WARPS * 32) {
+            const int o = i & 63, pr = i >> 6, j = order[p0 + pr];
+            auto two = [&](int c) { return part[c][o][pr] + part[c + 4][o][pr]; };  // ranges c and c + 4
+            const float sum = ((two(0) + two(1)) + two(2)) + two(3);
+            A.slots[(int64_t)j * A.H + u * 64 + o] = (sum + 0.f) * weight[j];
+        }
+        __syncthreads();
+        if (tid < n) {
+            const int tok = order[p0 + tid] / A.k;
+            whole[tid] = glib::atom_inc_acq_rel(B.seen + tok * U2 + u) + 1 == __ldg(B.need + tok) ? tok : -1;
+        }
+        __syncthreads();
+        // (a token whose last row this was: warp c adds the token of the group's pair c)
+        const int tok = warp < n ? whole[warp] : -1;
+        if (tok >= 0) {
+            const int o = u * 64 + 2 * lane;
+            float v0 = 0.f, v1 = 0.f;
+            for (int j = tok * A.k; j < (tok + 1) * A.k; j++) {
+                if (to[j] < 0) continue;
+                const float2 s = __ldcg((const float2*)(A.slots + (int64_t)j * A.H + o));
+                v0 += s.x;
+                v1 += s.y;
+            }
+            *(__nv_bfloat162*)(A.y + (int64_t)tok * A.H + o) = __floats2bfloat162_rn(v0, v1);
+        }
+        __syncthreads();  // (whole is written again)
+    }
+}
+
+}  // namespace xc
+
+// The plan of the pairs by expert (fold_moe_route's, bit for bit) and the board of the launch after it. One warp, which reads the ids once, all of them asked for together, and
+// works in shared memory: `at` [E] int32 (moe_route_body's), the ids [T k] int64, the plan [2 + 2 E + T k] int32.
+extern "C" __global__ void experts_plan(const int64_t* ids, int T, int k, int E, int H, int* plan, int* units, __nv_bfloat16* y) {
+    using namespace xc;
+    extern __shared__ int64_t room[];
+    const int lane = threadIdx.x, P = T * k, R = H / 64;
+    int64_t* id = room + (E + 1) / 2;
+    int* mine = (int*)(id + P);
+    for (int i = lane; i < P; i += 32 * 4) {
+        int64_t v[4];
+#pragma unroll
+        for (int u = 0; u < 4; u++) v[u] = i + u * 32 < P ? __ldg(ids + i + u * 32) : 0;
+#pragma unroll
+        for (int u = 0; u < 4; u++)
+            if (i + u * 32 < P) id[i + u * 32] = v[u];
+    }
+    __syncwarp();
+    glib::moe_route_body(id, P, E, mine);
+    __syncwarp();
+    const int hits = mine[0], *hit = mine + 1, *start = mine + 1 + E;
+    // (what the plan's launch leaves alone is left alone: the places past the experts hit and the pairs routed)
+    for (int i = lane; i < E; i += 32)
+        if (i < hits) plan[1 + i] = hit[i];
+    for (int i = lane; i <= hits; i += 32) plan[1 + E + i] = start[i];
+    for (int i = lane; i < start[hits]; i += 32) plan[2 + 2 * E + i] = mine[2 + 2 * E + i];
+    const Board B(units, P, T);
+    int groups = 0;
+    for (int h0 = 0; h0 < hits; h0 += 32) {
+        const int h = h0 + lane, p0 = h < hits ? start[h] : 0, p1 = h < hits ? start[h + 1] : 0, e = h < hits ? hit[h] : 0;
+        const uint32_t own = (p1 - p0 + GROUP - 1) / GROUP;
+        uint32_t all;
+        const int from = groups + (int)glib::scan(own, lane, all);
+        for (int i = 0; i < (int)own; i++) B.group[from + i] = make_int4(e, p0 + i * GROUP, min(GROUP, p1 - p0 - i * GROUP), 0);
+        groups += (int)all;
+    }
+    if (lane == 0) plan[0] = hits, *B.next = 0, *B.count = groups;
+    for (int i = lane; i < P; i += 32) B.ready[i] = 0;
+    for (int i = lane; i < T * R; i += 32) B.seen[i] = 0;
+    for (int t0 = 0; t0 < T; t0 += 32) {
+        const int tok = t0 + lane;
+        int n = 0;
+        for (int j = tok * k; tok < T && j < (tok + 1) * k; j++) n += id[j] >= 0 && id[j] < E;
+        if (tok < T) B.need[tok] = n;
+        // (a token routed to no expert is in no unit: its sum, zero, is written here)
+        for (uint32_t none = __ballot_sync(0xffffffffu, tok < T && n == 0); none; none &= none - 1) {
+            const int row = t0 + __ffs(none) - 1;
+            for (int o = lane * 2; o < H; o += 64) *(uint32_t*)(y + (int64_t)row * H + o) = 0u;
+        }
+    }
+}
+
+// The four-bit block layout's: its two matrices' steps and scales.
+extern "C" __global__ void __launch_bounds__(256, 2) experts_core_int4(const uint8_t* up, const uint8_t* up_scales, const uint8_t* down, const uint8_t* down_scales, int E, int H, int I, int T, int k,
+                                                                      int act, const int64_t* ids, const int* plan, int* units, const __nv_bfloat16* x, const float* w, __nv_bfloat16* a,
+                                                                      float* slots, __nv_bfloat16* y) {
+    xc::core<glib::Int4, 2>(glib::Int4{up, up_scales}, glib::Int4{down, down_scales}, xc::Args{E, H, I, T, k, act, ids, plan, units, x, w, a, slots, y});
+}
