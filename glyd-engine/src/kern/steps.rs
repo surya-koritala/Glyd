@@ -116,11 +116,6 @@ impl Step {
         matches!(self, Step::Rms | Step::RmsRoot | Step::Center)
     }
 
-    /// Whether the step divides, value by value: slower than any other step.
-    const fn divides(self) -> bool {
-        matches!(self, Step::Divide(_) | Step::Silu | Step::SiluProduct | Step::SiluBy(_) | Step::Sigmoid | Step::Situ(_))
-    }
-
     const fn operands(self) -> u8 {
         match self {
             Step::Scale(_) | Step::Divide(_) | Step::Min(_) | Step::SiluBy(_) => NUMS as u8,
@@ -145,7 +140,6 @@ pub struct StepList {
     code: u128,
     reads: u32,
     whole: bool,
-    spread: u64,
 }
 
 impl StepList {
@@ -153,7 +147,7 @@ impl StepList {
     pub const fn of(steps: &[Step]) -> StepList {
         assert!(steps.len() <= STEPS, "a list of more steps than a kernel takes");
         let mut held = [Step::Round; STEPS];
-        let (mut code, mut reads, mut sums, mut spread, mut i) = (0u128, 1u32, 0, SPREAD, 0);
+        let (mut code, mut reads, mut sums, mut i) = (0u128, 1u32, 0, 0);
         while i < steps.len() {
             let (op, k) = steps[i].parts();
             assert!(k < steps[i].operands(), "a step's operand past the call's slots or numbers");
@@ -161,14 +155,11 @@ impl StepList {
             code |= ((op | k << 5) as u128) << (8 * i);
             reads |= steps[i].reads();
             sums += steps[i].whole() as usize;
-            if steps[i].divides() {
-                spread = SPREAD_DIVIDE;
-            }
             i += 1;
         }
         assert!(reads >> READS == 0, "a step reads a slot past those read before the steps");
         assert!(sums <= 4, "a list of more sums than a kernel's pass over a wide row holds");
-        StepList { steps: held, n: steps.len(), code, reads, whole: sums > 0, spread }
+        StepList { steps: held, n: steps.len(), code, reads, whole: sums > 0 }
     }
 
     /// Its steps, in order.
@@ -393,7 +384,7 @@ impl Rows {
             return Ok((1, self.threads.map_or_else(|| norm_threads(self.a.k), Ok)?));
         }
         let of = |per: u32| (self.a.k as u32).div_ceil(per * 256);
-        let per = if self.rows as u64 * of(1) as u64 <= sms as u64 * self.list.spread { 1 } else { EACH };
+        let per = if self.rows as u64 * of(1) as u64 <= sms as u64 * SPREAD { 1 } else { EACH };
         let blocks = of(per);
         self.a.per = per as i32;
         Ok((blocks, 256))
@@ -402,38 +393,54 @@ impl Rows {
 
 /// The values of a row a thread takes at most in one read of 16 bytes.
 const EACH: u32 = 8;
-/// The blocks of a value a thread, for each multiprocessor, up to which a call is shared out so (`StepList::spread`): where a step divides, and where none does. Measured on
-/// 80 multiprocessors with rows of 8,192 values: a SiLU's gate (limited) of 16 rows, 6.4 such blocks a multiprocessor, ends in 2.11 us by one value a thread and in 2.20 by
-/// eight, of 32 rows in 2.64 and 2.38; a GELU's of 8 rows, 3.2 blocks, in 1.73 and 1.96, of 16 rows in 2.10 and 2.07. So the first limit is a little high.
-const SPREAD_DIVIDE: u64 = 13;
-const SPREAD: u64 = 4;
+/// The blocks of a value a thread, for each multiprocessor, up to which a call is shared out so. Measured on 58 and on 80 multiprocessors, rows of
+/// 4,096 to 16,384 values: the two ways end level at 6 to 15 such blocks a multiprocessor, by the list (at more than 20 for the two slowest, `SITU_GATE` and `MEAN_SILU`). With
+/// this limit a call of up to 16 rows ends 0.01 us later than by the better way in the mean.
+const SPREAD: u64 = 10;
 
-/// A kernel compiled for one list, with the list its name says and the most threads a block of it takes (a list with a norm; else 0).
+/// The calls a compiled kernel takes, by its kind (kernels/row_steps.cu's macros).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// A list with a norm, a block of at most so many threads a row.
+    Row(u32),
+    /// A list without one, every call.
+    Each,
+    /// The same, a call of a value a thread whose fp32 slots are those of the bits `f32s`, its rows neither a plan's nor a cache's.
+    One { f32s: u16 },
+}
+
+/// A kernel compiled for one list, with the list and the calls its name says.
 struct Compiled {
     code: u128,
-    most: u32,
+    shape: Shape,
     k: ByArgs<(RowArgs,)>,
 }
 
-/// What a compiled kernel's name says: its list, as `row_KIND_LO_HI` in hexadecimal, and the most threads of its block, by its kind (kernels/row_steps.cu's macros).
-fn code_of(name: &str) -> Option<(u128, u32)> {
-    let kinds = [("row_sums_", 1024), ("row_long_", 512), ("row_each_", 0)];
-    let (rest, most) = kinds.iter().find_map(|(kind, most)| Some((name.strip_prefix(kind)?, *most)))?;
-    let (lo, hi) = rest.split_once('_')?;
-    let half = |s: &str| u64::from_str_radix(s, 16).ok();
-    Some((half(lo)? as u128 | (half(hi)? as u128) << 64, most))
+/// What a compiled kernel's name says: its list, as `row_KIND_LO_HI` in hexadecimal, and its shape, with the fp32 slots after the list where its kind has them.
+fn code_of(name: &str) -> Option<(u128, Shape)> {
+    let (kind, rest) = name.strip_prefix("row_")?.split_once('_')?;
+    let mut parts = rest.split('_').map(|s| u64::from_str_radix(s, 16).ok());
+    let code = parts.next()?? as u128 | (parts.next()?? as u128) << 64;
+    let shape = match kind {
+        "sums" => Shape::Row(1024),
+        "long" => Shape::Row(512),
+        "each" => Shape::Each,
+        "one" => Shape::One { f32s: parts.next()?? as u16 },
+        _ => return None,
+    };
+    Some((code, shape))
 }
 
 fn compiled<T: Typed<Args = (RowArgs,)>>(dev: &Dev) -> Result<Compiled> {
-    let Some((code, most)) = code_of(T::NAME) else { return err(format!("{}: no row kernel's name", T::NAME)) };
-    Ok(Compiled { code, most, k: dev.by_args::<T>()? })
+    let Some((code, shape)) = code_of(T::NAME) else { return err(format!("{}: no row kernel's name", T::NAME)) };
+    Ok(Compiled { code, shape, k: dev.by_args::<T>()? })
 }
 
 /// The row kernels.
 pub struct RowKern {
     sums: crate::kt::row_steps,
     each: crate::kt::row_each,
-    /// (a list compiled for blocks of two sizes: the smaller first, whose threads hold more)
+    /// (a list compiled in two shapes: the narrower first)
     compiled: Vec<Compiled>,
     sms: u32,
 }
@@ -453,6 +460,16 @@ impl RowKern {
                 compiled::<crate::kt::row_long_e224011b_0>(dev)?,
                 compiled::<crate::kt::row_long_e2261b1d_0>(dev)?,
                 compiled::<crate::kt::row_long_e21b0124_0>(dev)?,
+                compiled::<crate::kt::row_one_223_0_0>(dev)?,
+                compiled::<crate::kt::row_one_223_0_2>(dev)?,
+                compiled::<crate::kt::row_one_24724_0_6>(dev)?,
+                compiled::<crate::kt::row_one_e2240f_0_0>(dev)?,
+                compiled::<crate::kt::row_one_e2240110_0_0>(dev)?,
+                compiled::<crate::kt::row_one_e2240113_0_0>(dev)?,
+                compiled::<crate::kt::row_one_e215_0_0>(dev)?,
+                compiled::<crate::kt::row_one_e2b8_0_0>(dev)?,
+                compiled::<crate::kt::row_one_210_0_0>(dev)?,
+                compiled::<crate::kt::row_one_2100109_0_0>(dev)?,
                 compiled::<crate::kt::row_each_223_0>(dev)?,
                 compiled::<crate::kt::row_each_24724_0>(dev)?,
                 compiled::<crate::kt::row_each_e2240f_0>(dev)?,
@@ -487,7 +504,7 @@ impl RowKern {
         let mut r = *r;
         let (blocks, threads) = r.blocks(self.sms)?;
         let grid = [r.rows, blocks, 1];
-        match self.fixed(&r.list, threads).filter(|_| r.a.f32s == 0 || !r.list.whole) {
+        match self.fixed(&r, threads) {
             Some(c) => launch!(c.k, grid, [threads, 1, 1], s; r.a),
             None => self.run_read(s, &r, grid, threads),
         }
@@ -507,12 +524,17 @@ impl RowKern {
     /// Whether a kernel is compiled for `list`.
     #[cfg(feature = "dev")]
     pub fn compiled(&self, list: &StepList) -> bool {
-        self.fixed(list, 0).is_some()
+        self.compiled.iter().any(|c| c.code == list.code)
     }
 
-    /// The kernel compiled for `list` in blocks of `threads`.
-    fn fixed(&self, list: &StepList, threads: u32) -> Option<&Compiled> {
-        self.compiled.iter().find(|c| c.code == list.code && (!list.whole || threads <= c.most))
+    /// The first kernel compiled for the list of `r` that takes its call, in blocks of `threads`.
+    fn fixed(&self, r: &Rows, threads: u32) -> Option<&Compiled> {
+        let a = &r.a;
+        self.compiled.iter().filter(|c| c.code == r.list.code).find(|c| match c.shape {
+            Shape::Row(most) => threads <= most && a.f32s == 0,
+            Shape::Each => true,
+            Shape::One { f32s } => a.per == 1 && a.f32s == f32s && a.plan == 0 && a.pos == 0,
+        })
     }
 
     unsafe fn run_read(&self, s: Stream, r: &Rows, grid: [u32; 3], threads: u32) -> Result<()> {
@@ -577,19 +599,21 @@ mod tests {
     fn a_compiled_kernel_is_one_of_the_lists() {
         let (text, mut n) = (include_str!("steps.rs"), 0);
         for (name, _) in crate::kt::NAMES.iter().filter(|(_, f)| *f == "row_steps.cu") {
-            let Some((code, most)) = code_of(name) else {
+            let Some((code, shape)) = code_of(name) else {
                 assert!(["row_steps", "row_each"].contains(name), "{name}: no list in the name");
                 continue;
             };
             assert!(text.contains(&format!("kt::{name}>(dev)")), "{name}: a kernel that nothing loads");
             let steps: Vec<u8> = (0..STEPS).map(|i| (code >> (8 * i)) as u8).take_while(|b| *b != 0).collect();
             let sums = steps.iter().any(|b| b & 31 >= Step::Rms.parts().0);
-            assert_eq!(sums, most > 0, "{name}: a list with a norm is a block a row, one without is not");
+            assert_eq!(sums, matches!(shape, Shape::Row(_)), "{name}: a list with a norm is a block a row, one without is not");
             n += 1;
         }
         assert!(n > 0);
-        assert_eq!(code_of("row_sums_e2241b_0"), Some((lists::NORM.code, 1024)));
-        assert_eq!(code_of("row_each_e2240f_0"), Some((lists::SILU_GATE.code, 0)));
-        assert_eq!(code_of("row_sums_641c22012301441c_e2"), Some((lists::SANDWICH.code, 1024)));
+        assert_eq!(code_of("row_sums_e2241b_0"), Some((lists::NORM.code, Shape::Row(1024))));
+        assert_eq!(code_of("row_each_e2240f_0"), Some((lists::SILU_GATE.code, Shape::Each)));
+        assert_eq!(code_of("row_one_24724_0_6"), Some((lists::GATED_ADD.code, Shape::One { f32s: 6 })));
+        assert_eq!(code_of("row_one_e2240113_0_0"), Some((lists::GELU_GATE_ROUNDED.code, Shape::One { f32s: 0 })));
+        assert_eq!(code_of("row_sums_641c22012301441c_e2"), Some((lists::SANDWICH.code, Shape::Row(1024))));
     }
 }
