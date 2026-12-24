@@ -13,6 +13,7 @@
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
 mod agreeing;
+mod alone;
 mod exact;
 mod guess_room;
 mod guesses;
@@ -24,6 +25,7 @@ use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
 use crate::ffi::{err, Error, Result};
 use crate::weights::Layout;
+use alone::{head_alone, ALONE_CASES};
 use guesses::{users_looked_up, By, HEAD_CASES};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -1953,6 +1955,12 @@ pub fn qwen4x_s2_random(out: &Path) -> Result<()> {
 /// and options (`qwen4_manifest`), its tensors drawn by the same rules from a seed of its own.
 pub fn qwen4_random(out: &Path) -> Result<()> {
     manifest_random(&qwen4_manifest()?, out, QWEN4_SEED, false, "Qwen4 of the tiny shape")
+}
+
+/// `qwen4_random`'s model with the draft head its config counts, by the same rules (`with_head`): the release's class, the only one of the family that a server loads at a lossy level, with its head.
+pub fn qwen4_mtp_random(out: &Path) -> Result<()> {
+    let m = with_head(&qwen4_manifest()?, |c| c["text_config"]["mtp_num_hidden_layers"] = 1.into())?;
+    manifest_random(&m, out, QWEN4_SEED, false, "Qwen4 of the tiny shape with its draft head")
 }
 
 /// The small Qwen4's seed.
@@ -9907,6 +9915,59 @@ mod tests {
         }
     }
 
+    /// The steps and rows `served_at_once` counts are its own scheduler's: another one is at work in the process meanwhile, one sequence at a time, and writes its
+    /// counts to the process's context at each of its rounds. None of the runs is then said to have served its four prompts one after the other.
+    #[test]
+    fn rows_served_at_once_are_counted_apart_from_another_scheduler() {
+        use crate::sched::{tests::Fake, Sched, Submit};
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let prompts: Vec<Vec<u32>> = (0..4).map(|k| token_list(3 + 4 * k, 64, 7 * k)).collect();
+        let reply = crate::sched::Reply {
+            params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+            max_new: 8,
+            ignore_eos: true,
+            logprobs: None,
+            stop_ids: Vec::new(),
+            progress: false,
+            adapter: 0,
+        };
+        let (stop, rounds) = (AtomicBool::new(false), std::sync::atomic::AtomicU64::new(0));
+        let runs: Vec<Result<Vec<String>>> = std::thread::scope(|t| {
+            let other = t.spawn(|| {
+                while !stop.load(Relaxed) {
+                    let mut s = Sched::new(Fake::new(64, 32), 1).keeping(false);
+                    let (out, _reads) = std::sync::mpsc::channel();
+                    s.submit(Submit {
+                        prompt: prompts[3].clone(),
+                        reply: reply.clone(),
+                        out,
+                        abort: Default::default(),
+                        resumed: Default::default(),
+                        cached: Default::default(),
+                        created: Default::default(),
+                        salt: 0,
+                        pin: 0,
+                        priority: 0,
+                        key: 0,
+                        images: Vec::new(),
+                    });
+                    while !s.idle() && s.tick().is_ok() {
+                        rounds.fetch_add(1, Relaxed);
+                    }
+                }
+            });
+            // (both at work: the first runs wait for the other's first rounds)
+            while rounds.load(Relaxed) < 10 && !other.is_finished() {
+                std::thread::yield_now();
+            }
+            let runs = (0..500).map(|_| served_at_once(&mut Fake::new(64, 32), 4, &prompts, &reply, false, false, None).map(|(_, fails)| fails)).collect();
+            stop.store(true, Relaxed);
+            runs
+        });
+        let said: Vec<String> = runs.into_iter().flat_map(|r| r.unwrap()).collect();
+        assert!(said.is_empty(), "{} of 500 runs: {}", said.len(), said[0]);
+    }
+
     /// usercheck --ref's holding, on a step that is the reference itself: four prompts asked at once through the scheduler share its decode steps, and
     /// every row it served is the reference's run of that sequence alone (a model loaded once, each sequence from a fresh state), bit for bit, on the
     /// step's own choices of experts. One logit of one row moved past the kind's bound fails, named by its sequence and row; one moved within it holds;
@@ -11255,25 +11316,26 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
 fn draft_model(case: &str, dir: &Path) -> Result<()> {
     match case {
         "qwen4x" => qwen4x_mtp_random(dir),
+        "qwen4" => qwen4_mtp_random(dir),
         "glm-dsa" => glm_dsa_mtp_random(dir, false),
         "glm-dsa-f8" => glm_dsa_mtp_random(dir, true),
         "deepseek-v4" => deepseek_v4_dspark_random(dir),
         "deepseek-v41" => deepseek_v41_random(dir),
         "qwen35" => qwen35_mtp_random(dir),
         "nemotron-h" => crate::kcheck_nh::random_mtp(dir),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
+        other => err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
     }
 }
 
 /// The model of a draft head's case in `dir` drafting with its head `k` tokens a round, by its family's loader.
 fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
     match case {
-        "qwen4x" => crate::dynamic::qwen4x::load_drafting(dir, o, crate::dynamic::qwen4x::experts_at(o.layout), k),
+        "qwen4x" | "qwen4" => crate::dynamic::qwen4x::load_drafting(dir, o, crate::dynamic::qwen4x::experts_at(o.layout), k),
         "glm-dsa" | "glm-dsa-f8" => crate::dynamic::glm::load_plain_drafting(dir, o, k),
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load_drafting(dir, o, k, None),
         "qwen35" => crate::dynamic::qwen35::load_drafting(dir, o, k),
         "nemotron-h" => crate::dynamic::nemotron::load_drafting(dir, o, o.layout.unwrap_or(Layout::Tiered), k),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
+        other => err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
     }
 }
 
@@ -14372,6 +14434,10 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         if case == "all" || HEAD_CASES.contains(&case) {
             return users_looked_up(case, level, users, a.num("tokens", 48usize)?, By::Head(k), a.flag("dir").map(Path::new));
         }
+        // (one that follows the sequence that runs alone)
+        if ALONE_CASES.contains(&case) {
+            return head_alone(case, level, a.num("tokens", 48usize)?, k, a.flag("dir").map(Path::new));
+        }
         return users_drafted(case, level, users, tokens, k);
     }
     if let Some(limit) = crate::kv_host::asked(a).map_err(|r| Error(r.what))? {
@@ -15755,7 +15821,8 @@ pub(crate) fn served_at_once(
 ) -> Result<(Vec<Served>, Vec<String>)> {
     use crate::sched::{Ev, Finish, Sched, Submit};
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    let mut s = Sched::new(step, k).keeping(false).recording_rows(true).tracing_choices(taking);
+    // (a context of its own: the process's, whose counts were read here, is written by every other scheduler at work in it)
+    let mut s = Sched::new(step, k).in_context(crate::runtime::context::Context::new()).keeping(false).recording_rows(true).tracing_choices(taking);
     if let Some(f) = forced {
         s = s.forcing(f.to_vec());
     }

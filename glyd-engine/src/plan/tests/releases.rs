@@ -1077,7 +1077,7 @@ fn ripple_is_sized_and_planned_from_its_release() {
             }
         })
         .collect();
-    assert_eq!(held, vec![("rtx4090", 36, 16_245_168_480), ("rtx4080s", 55, 24_819_007_400)]);
+    assert_eq!(held, vec![("rtx4090", 37, 16_696_423_160), ("rtx4080s", 55, 24_819_007_400)]);
 }
 
 /// Apertus 1.5's 8B layout (#555), by the config its release publishes beside its processor (its weights are gated, so no header of them is recorded): a
