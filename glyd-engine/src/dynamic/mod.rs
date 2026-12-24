@@ -63,6 +63,7 @@ pub mod ngram;
 pub mod pages;
 mod picked;
 mod pieces;
+mod places;
 pub mod prof;
 pub mod qwen35;
 pub mod qwen4x;
@@ -2432,6 +2433,8 @@ pub struct Dyn {
     /// A served, paged model with recurrent states: the states kept at block boundaries by the names of the blocks ending there, for any request that begins the same
     /// way (src/dynamic/snaps.rs). `every` 0: none.
     named: snaps::Snaps,
+    /// Where each sequence's states are while guessed tokens ride in the steps (src/dynamic/places.rs): none for a model without states, or whose drafts do not ride.
+    places: places::Places,
     /// A pass over the rows of several sequences (src/dynamic/rows.rs): each sequence's rows (first row, rows, its caches), the operation running on one of them now (its index), and the rows
     /// the head reads, moved to the pass's last rows first. Empty outside such a pass.
     parts: Vec<rows::Part>,
@@ -2558,7 +2561,12 @@ pub(crate) fn keeps_prompt(d: &ModelDesc) -> bool {
 /// product groups the pass's rows), a cache or state other than the attention kind's rings (the rows past the kept ones are written over) and the gated delta
 /// rule's (its convolution and recurrence run again over the kept rows). None: the description verifies.
 fn unverifiable_op(d: &ModelDesc) -> Option<&Op> {
-    std::iter::once(&d.first).chain(d.layers.iter().flatten()).find(|op| match op {
+    std::iter::once(&d.first).chain(d.layers.iter().flatten()).find(|op| unverifiable(op))
+}
+
+/// `unverifiable_op`'s word on one operation.
+fn unverifiable(op: &Op) -> bool {
+    match op {
         // (an attention whose window keeps the prompt: its masks are a pass's rows' in the pass's order, of what the host holds of each row's sequence)
         Op::Attn(a) if a.prompt_kept.is_some() => true,
         // (`rewind` goes back in their states: the delta rule's and its convolution's, the n-gram embedding's last tokens and convolution, the compressors' open
@@ -2591,19 +2599,20 @@ fn unverifiable_op(d: &ModelDesc) -> Option<&Op> {
         }
         Op::MoeEarly { .. } => true,
         _ => !rows::row_wise(op) || !op.rings().is_empty() || !op.states().is_empty(),
-    })
+    }
 }
 
-/// Whether a sequence's drafts can ride in a step beside other sequences' rows (`sched::Row::drafts`): each drafted row one of the pass's rows that decode, its keys
-/// and values written with every other's before any row attends, each row reading those up to its own position alone, so that it is computed as the step that
-/// would have fed it; and the rows not kept written over by the next. So where every operation acts on each row alone or is the attention kind's over its ring
-/// (every key of its window: no picks, no masks of a pass's rows). The rest, recurrent states among them, are drafted one sequence at a time (`Dyn::verify_rows`).
+/// Whether a sequence's drafts can ride in a step beside other sequences' rows (`sched::Row::drafts`): each drafted row one of the pass's rows that decode, computed as
+/// the step that would have fed it, and the rows not kept of no effect after. So every operation is one of these: it acts on each row alone; the attention kind over its
+/// ring (each row's keys and values written with every other's before any row attends, each row reading those up to its own position alone, the rows not kept written over
+/// by the next; every key of its window: no picks, no masks of a pass's rows); or it goes on from a recurrent state in rows' kernels (`rows::rows_state`), a sequence's rows
+/// one after another, each one's state written to a place of its own (src/dynamic/places.rs). The rest are drafted one sequence at a time (`Dyn::verify_rows`), or not.
 pub(super) fn rides(d: &ModelDesc) -> bool {
-    unverifiable_op(d).is_none()
-        && std::iter::once(&d.first).chain(d.layers.iter().flatten()).all(|op| match op {
-            Op::Attn(a) => !a.picked && a.kept.is_none() && a.dash.is_none() && a.prompt_kept.is_none(),
-            _ => rows::row_wise(op) && op.rings().is_empty() && op.states().is_empty(),
-        })
+    std::iter::once(&d.first).chain(d.layers.iter().flatten()).all(|op| match op {
+        Op::Attn(a) => !a.picked && a.kept.is_none() && a.dash.is_none() && a.prompt_kept.is_none(),
+        _ if rows::rows_state(op) => true,
+        _ => !unverifiable(op) && rows::row_wise(op) && op.rings().is_empty() && op.states().is_empty(),
+    })
 }
 
 /// A Kimi delta attention layer's (`ops`) convolution input's row width and heads, where it has one: what a verify pass keeps of each row for `rewind`.
@@ -3783,6 +3792,7 @@ impl Dyn {
             seq: 0,
             snaps: Vec::new(),
             named: snaps::Snaps::none(),
+            places: places::Places::default(),
             snap_n: Vec::new(),
             parts: Vec::new(),
             at: std::cell::Cell::new(None),
@@ -3909,6 +3919,7 @@ impl Dyn {
         self.pending = None;
         self.prompt_is(self.seq, None);
         self.head_reset();
+        self.places.home(self.seq);
         for b in &self.states {
             b.fill_async(0, self.dev.stream)?;
         }
@@ -5756,8 +5767,28 @@ impl Dyn {
         (self.seqs.len(), self.seq)
     }
 
+    /// The states of the sequence in `slot` in its own buffers: copied there, on the stream, where they are in a place of the guessed rows' (src/dynamic/places.rs).
+    pub(super) fn states_home(&mut self, slot: usize) -> Result<()> {
+        match self.places.home(slot) {
+            Some(p) => self.copy_home(slot, p),
+            None => Ok(()),
+        }
+    }
+
+    /// Place `p`'s states copied to the own buffers of the sequence in `slot`, queued on the stream: before the step that writes the place again.
+    pub(super) fn copy_home(&self, slot: usize, p: usize) -> Result<()> {
+        let (own, bufs) = (self.states_in(slot, None)?, &self.places.bufs[p]);
+        for ((&dst, b), o) in own.iter().zip(bufs).zip(&self.states) {
+            // SAFETY: two live buffers of the state's bytes (`Places::new`); the stream orders the copy after the steps that wrote them.
+            unsafe { copy_d2d_async(dst, b.ptr, o.bytes, self.dev.stream)? };
+        }
+        Ok(())
+    }
+
     /// Sequence `i`'s buffers, place and graph swapped in (nothing copied): the passes, `reset`, `rewind` and `verified` are its until another is selected.
     pub fn select(&mut self, i: usize) -> Result<()> {
+        // (its states in its own buffers, which a pass of the selected sequence and its graph read)
+        self.states_home(i)?;
         if i == self.seq {
             return Ok(());
         }
@@ -6046,9 +6077,13 @@ impl Dyn {
     }
 
     /// Whether the drafter's drafts ride in the scheduler's steps, for as many replies as run at once (`sched::Row::drafts`); else one is drafted while it runs alone.
-    /// Where a step's rows are one pass and the description's caches are attentions' rings alone (`rides`), of drafts looked up in the sequence's own tokens.
+    /// Where a step's rows are one pass and every operation takes them (`rides`), of drafts looked up in the sequence's own tokens; a model with recurrent states where
+    /// there are places for those after a guessed row (`places`).
     pub fn drafts_several(&self) -> bool {
-        self.lookup.as_ref().is_some_and(|l| l.looks_up().is_some()) && crate::sched::ModelStep::one_step(self) && rides(&self.big.d)
+        self.lookup.as_ref().is_some_and(|l| l.looks_up().is_some())
+            && crate::sched::ModelStep::one_step(self)
+            && rides(&self.big.d)
+            && (self.states.is_empty() || self.places.len() > 0)
     }
 
     /// Why this engine's sequences are not drafted by prompt lookup, in words; None where they can be: the drafted tokens are checked in a verify pass
@@ -6063,7 +6098,7 @@ impl Dyn {
         if !self.stage.first || !self.stage.last {
             return Some(format!("{fam} in stages is not drafted"));
         }
-        if let Some(op) = unverifiable_op(&self.big.d) {
+        if let Some(op) = unverifiable_op(&self.big.d).filter(|_| !rides(&self.big.d)) {
             return Some(format!(
                 "{fam} is not drafted: its operation {} is not checked row after row in one pass, or not gone back in when a draft is not kept",
                 rows::op_name(op)
