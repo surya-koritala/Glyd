@@ -463,7 +463,7 @@ pub(crate) fn glm_desc(
         states,
         final_norm: None,
         decoded: false,
-        skinny: false,
+        few_rows_as_before: false,
         embed,
         lm,
         softcap: 0.0,

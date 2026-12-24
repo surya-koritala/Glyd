@@ -254,8 +254,9 @@ impl Dyn {
         copy_d2d_async(dr.p.slot(Slot::Hid), self.big.slot(Slot::Blk), n * w * 2, s)?;
         let pp = self.pos.ptr;
         for (i, op) in dr.p.d.context.iter().enumerate() {
-            self.op(&dr.p, 0, i, op, n, (pp, pp), 0)?;
+            self.op(&dr.p, 0, i, op, n, (pp, pp))?;
         }
+        self.gap_end()?;
         hs.ctx.set(start + n);
         if hs.blocks.borrow().is_some() {
             let mut taps = vec![0u16; n * w];

@@ -419,7 +419,13 @@ impl Machine {
     /// `GLYD_NO_PROBE` is set), and what the runs here reached against their predictions (`observed_on`). The thread's current context is as it was after
     /// (`dev::keeping_context`): a model loaded on one GPU of several runs on after a look at all of them.
     pub fn probe() -> Machine {
-        crate::dev::keeping_context(Machine::probe_now)
+        Machine::read().unwrap_or_else(|_| Machine::of_gpus(Vec::new()))
+    }
+
+    /// `probe`, or the driver's error where there is a GPU that could not be read (another program holds the last of its memory, and no context can be made on it):
+    /// such a computer is not one without a GPU, whose plan would be the CPU backend's.
+    pub fn read() -> crate::ffi::Result<Machine> {
+        crate::dev::keeping_context(|| gpus_read(crate::dev::Dev::probe_asked()).map(Machine::of_gpus))
     }
 
     /// This computer as the CPU backend plans for it (`--device cpu`): its memory and cores, and no GPU, none of which is looked at (a look makes a
@@ -439,27 +445,22 @@ impl Machine {
         }
     }
 
-    fn probe_now() -> Machine {
+    /// This computer with the GPUs the driver reported.
+    fn of_gpus(gpus: Vec<crate::dev::Gpu>) -> Machine {
         let vendor = crate::vendor::here().vendor;
         let root = crate::store::cache_root();
         let mut ram_bandwidth = None;
-        let devices: Vec<Device> = crate::dev::Dev::probe_asked()
-            .map(|gs| {
-                gs.into_iter()
-                    .map(|g| {
-                        let mut d = Device::listed(g.name, vendor, g.cc, g.total, g.free, g.driver);
-                        d.unified |= g.shares.is_some();
-                        if let Some(r) = probed(&d.name, g.ordinal) {
-                            d.stream = Some(r.stream_gbs);
-                            ram_bandwidth.get_or_insert(r.ram_gbs);
-                        }
-                        (d.observed, d.observed_prefill) = observed_on(&root, &d.name);
-                        d
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut devices = devices;
+        let listed = |g: crate::dev::Gpu| {
+            let mut d = Device::listed(g.name, vendor, g.cc, g.total, g.free, g.driver);
+            d.unified |= g.shares.is_some();
+            if let Some(r) = probed(&d.name, g.ordinal) {
+                d.stream = Some(r.stream_gbs);
+                ram_bandwidth.get_or_insert(r.ram_gbs);
+            }
+            (d.observed, d.observed_prefill) = observed_on(&root, &d.name);
+            d
+        };
+        let mut devices: Vec<Device> = gpus.into_iter().map(listed).collect();
         with_room(&mut devices, std::env::var(crate::service::PLAN_ROOM).ok().and_then(|v| v.trim().parse::<u64>().ok()));
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         // (the driver's word for every pair of its GPUs: one GPU, or none, reaches all the others it has)
@@ -4234,6 +4235,11 @@ pub fn kv_format_of(twelve: bool) -> &'static str {
     }
 }
 
+/// The GPUs a look at them gave: none on a computer with no driver, or whose driver shows none; the driver's error where one is there and could not be read.
+fn gpus_read(seen: crate::ffi::Result<Vec<crate::dev::Gpu>>) -> crate::ffi::Result<Vec<crate::dev::Gpu>> {
+    seen.or_else(|e| if e.no_gpu() { Ok(Vec::new()) } else { Err(e) })
+}
+
 /// Whether the plan of `a` for a model of shape `sh` may hold its keys and values in the executor's 12-bit lossless pages: a server's where GLYD_KV=lossless asks for
 /// them (`sizing::twelve_pages`), and its attention kinds have rings the pages take (`Shape::kv12_rings`: heads of 128, 256 or 512 channels, latents; heads of 64
 /// and the compressed attention's entries stay bf16), whatever its family; the loaders that take them make the model's tables (src/cli.rs `twelve_bit_pages`).
@@ -4267,7 +4273,8 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         }
         // (the CPU backend asked for: this computer's memory and cores, no GPU looked at)
         None if device_asked(a)?.is_some_and(RunsOn::in_host) => Machine::cpu_only(),
-        None => Machine::probe(),
+        // (a GPU that could not be read is refused in run's words)
+        None => Machine::read().map_err(|e| crate::cli::unusable(&e))?,
         Some(n) if described.is_some() => Machine::from_json(described.as_deref().unwrap_or_default()).map_err(|e| Refusal::new(format!("{n}: {e}"), ""))?,
         Some(n) => match Machine::preset(n) {
             Some(m) => m,

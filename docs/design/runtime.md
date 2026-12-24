@@ -527,7 +527,7 @@ where the next step's rows start. So the scheduler launches ahead while no seque
 beside a step in flight, so where sequences begin such runs often enough that this costs more than the host's part of a step, every step lands first (`ahead::Ahead`, by what the
 steps took on this machine). A step in flight that has long to run, as one with a prompt has, is no reason to plan the next one yet: the thread that takes requests in waits for
 one meanwhile (`Sched::spare`, `Sched::next_job`), so a prompt that comes while a pass runs is in the next pass, not the one after it. `GLYD_PROF=1` and `GLYD_ENGINE_STEP_PROF=1` time
-each step's GPU work and the GPU's idle time before it from events at its first and last work (`Gaps`).
+each step's GPU work and the GPU's idle time before it from events at its first and last work (`Gaps`), a step without both events of its own said to be unmeasured.
 
 The models that ran one request at a time through a loop of their own (`server::work_gen`) are the scheduler's steps of one slot: stages
 and layers across GPUs (`ModelStep for Run`: a prompt in one call, a token a step, the logits read for a draw) and a model with a draft

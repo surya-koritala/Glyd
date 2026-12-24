@@ -3,6 +3,22 @@
 
 use super::*;
 
+/// A GPU that is there and could not be read (no context can be made on one whose memory another program holds) is that error, which `fit` refuses in `run`'s words:
+/// it was a computer with no GPU, whose plan is the CPU backend's. No driver, or one that shows no GPU, is such a computer.
+#[test]
+fn a_gpu_that_cannot_be_read_is_not_a_computer_without_one() {
+    use crate::ffi::{cu, Error, Kind};
+    let full = cu("cuDevicePrimaryCtxRetain", 2).unwrap_err();
+    let e = gpus_read(Err(full.clone())).unwrap_err();
+    assert_eq!(e, full);
+    let r = crate::cli::unusable(&e);
+    assert!(r.what.starts_with("the GPU cannot be used: ") && r.fix.contains("Another program holds the GPU's memory"), "{} {}", r.what, r.fix);
+    assert_eq!(crate::cli::unusable(&cu("cuInit", 999).unwrap_err()).fix, "Check that nvidia-smi shows it");
+    for kind in [Kind::NoDriver, Kind::NoGpu] {
+        assert!(gpus_read(Err(Error::of(kind, "none"))).unwrap().is_empty());
+    }
+}
+
 #[test]
 fn the_ladder_picks_lossless_then_lossy_then_experts_in_ram() {
     let q9 = qwen35("Qwen/Qwen3.5-9B");

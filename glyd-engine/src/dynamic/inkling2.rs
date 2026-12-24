@@ -542,7 +542,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
         states,
         final_norm: None,
         decoded: false,
-        skinny: false,
+        few_rows_as_before: false,
         embed: e,
         lm,
         softcap: m.head.softcap.unwrap_or(0.0),

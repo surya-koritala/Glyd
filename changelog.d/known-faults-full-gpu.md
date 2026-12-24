@@ -1,0 +1,1 @@
+- `glyd fit` on a computer whose GPU has too little memory free to start on, because another program holds it, says that the GPU was found and how much of its memory is free, and names the fix; `glyd run` says the same. `fit` planned for the CPU backend and said that no GPU was found.

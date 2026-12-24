@@ -282,7 +282,7 @@ pub(super) struct Lanes {
     out: usize,
     /// Whether a step's head rows are the logits' rows the scheduler may read (`top`, `logits`, `gather`): not once a later step is launched over them.
     pub(super) stale: bool,
-    /// Each lane's step's slot in `Gaps` (None: not timed).
+    /// Each lane's step's number in `Gaps` (None: not timed).
     gap: [Option<usize>; LANES],
 }
 
@@ -358,58 +358,141 @@ impl Lanes {
     }
 }
 
+/// An event as `Gaps` takes one: recorded on a stream, and read against an earlier one (`crate::dev::Ev`; the tests' is a clock of their own).
+pub(super) trait Stamp {
+    fn stamp(&self, s: crate::ffi::Stream) -> Result<()>;
+    /// Milliseconds from `earlier` to this event, both recorded.
+    fn ms_after(&self, earlier: &Self) -> Result<f64>;
+}
+
+impl Stamp for crate::dev::Ev {
+    fn stamp(&self, s: crate::ffi::Stream) -> Result<()> {
+        self.record(s)
+    }
+    fn ms_after(&self, earlier: &Self) -> Result<f64> {
+        earlier.ms_to(self)
+    }
+}
+
 /// The GPU's own time of each step and its idle time before it (GLYD_ENGINE_STEP_PROF=1 and GLYD_PROF=1): an event at a step's first work and one after its last, in a ring
 /// of LANES; a step's idle time is from the end of the step before to its start, both read once the step is done. With a step that waits for its tokens, the GPU is idle for
 /// the host's work between steps (the sampler's, the scheduler's, the server's) and for the host's time to queue the step's first work; with the next step launched before
 /// a step is read, for less.
-pub(super) struct Gaps {
-    start: Vec<crate::dev::Ev>,
-    end: Vec<crate::dev::Ev>,
-    /// The ring's slot of the step begun last, and whether the slot before it has an end recorded.
-    at: std::cell::Cell<usize>,
-    ended: std::cell::Cell<[bool; LANES]>,
+///
+/// Steps are numbered as they begin, and each slot of the ring says which step its events are of: a step's time is read only from the two events recorded for its own
+/// number, and its idle time only against the step numbered before it. A step whose last pass marked no end, or whose slot a later step has taken, is unmeasured.
+pub(super) struct Gaps<E = crate::dev::Ev> {
+    start: Vec<E>,
+    end: Vec<E>,
+    /// The number of the step begun last (the first is 1), and each slot's step (step n in slot n % LANES).
+    last: std::cell::Cell<usize>,
+    steps: std::cell::Cell<[Timed; LANES]>,
+    /// Whether the passes that begin are all of the step begun last (`Gaps::open`).
+    open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The steps read so far: those with a time, and those unmeasured (`usercheck` holds the second to none).
+    read: std::cell::Cell<[u64; 2]>,
+}
+
+/// A slot's step in `Gaps`: its number, when its first pass began on the host (None: none has), and whether its last pass so far has marked its end.
+#[derive(Clone, Copy, Default)]
+struct Timed {
+    no: usize,
+    began: Option<std::time::Instant>,
+    ended: bool,
+}
+
+/// The passes begun while this lives are one step's (`Gaps::open`).
+pub(super) struct OneStep(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for OneStep {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl Gaps {
     pub(super) fn new() -> Result<Gaps> {
-        let evs = || (0..LANES).map(|_| crate::dev::Ev::new()).collect::<Result<Vec<_>>>();
-        Ok(Gaps { start: evs()?, end: evs()?, at: std::cell::Cell::new(LANES - 1), ended: std::cell::Cell::new([false; LANES]) })
+        Gaps::of(crate::dev::Ev::new)
+    }
+}
+
+impl<E: Stamp> Gaps<E> {
+    fn of(ev: impl Fn() -> Result<E>) -> Result<Gaps<E>> {
+        let evs = || (0..LANES).map(|_| ev()).collect::<Result<Vec<_>>>();
+        Ok(Gaps { start: evs()?, end: evs()?, last: Default::default(), steps: Default::default(), open: Default::default(), read: Default::default() })
     }
 
-    /// A step begins: its slot, the start recorded on `s` (before its first work).
+    /// The step of slot `no` % LANES changed by `f`.
+    fn with(&self, no: usize, f: impl FnOnce(&mut Timed)) {
+        let mut steps = self.steps.get();
+        f(&mut steps[no % LANES]);
+        self.steps.set(steps);
+    }
+
+    /// The next step's number, nothing of it begun (the last one's again where nothing of that step ever was: a round of drafts that found none).
+    fn next(&self) -> usize {
+        let last = self.last.get();
+        let no = if last > 0 && self.steps.get()[last % LANES].began.is_none() { last } else { last + 1 };
+        self.last.set(no);
+        self.with(no, |t| *t = Timed { no, ..Default::default() });
+        no
+    }
+
+    /// A step of the scheduler's that may take several passes (rows one after another, a round of drafts): its time is from the first one's start to the last one's end,
+    /// for as long as what is returned lives.
+    pub(super) fn open(&self) -> OneStep {
+        self.next();
+        self.open.store(true, std::sync::atomic::Ordering::Relaxed);
+        OneStep(self.open.clone())
+    }
+
+    /// A pass begins: its step's number, the step's start recorded on `s` where this is its first pass (before its first work).
     pub(super) fn begin(&self, s: crate::ffi::Stream) -> Result<usize> {
-        let k = (self.at.get() + 1) % LANES;
-        self.at.set(k);
-        let mut e = self.ended.get();
-        e[k] = false;
-        self.ended.set(e);
-        self.start[k].record(s)?;
-        Ok(k)
+        let no = if self.open.load(std::sync::atomic::Ordering::Relaxed) { self.last.get() } else { self.next() };
+        let first = self.steps.get()[no % LANES].began.is_none();
+        self.with(no, |t| (t.began, t.ended) = (t.began.or_else(|| Some(std::time::Instant::now())), false));
+        if first {
+            self.start[no % LANES].stamp(s)?;
+        }
+        Ok(no)
     }
 
-    /// The step of slot `k` has queued its last work: its end recorded on `s` (again where it is recorded more than once: the last counts).
-    pub(super) fn end(&self, k: usize, s: crate::ffi::Stream) -> Result<()> {
-        self.end[k].record(s)?;
-        let mut e = self.ended.get();
-        e[k] = true;
-        self.ended.set(e);
+    /// The last pass of step `no` has queued its last work: the step's end recorded on `s` (again where it is recorded more than once: the last counts).
+    pub(super) fn end(&self, no: usize, s: crate::ffi::Stream) -> Result<()> {
+        if self.steps.get()[no % LANES].no == no {
+            self.end[no % LANES].stamp(s)?;
+            self.with(no, |t| t.ended = true);
+        }
         Ok(())
     }
 
-    /// The slot of the step begun last.
+    /// The number of the step begun last.
     pub(super) fn last(&self) -> usize {
-        self.at.get()
+        self.last.get()
     }
 
-    /// The step of slot `k`, done: its GPU time and the GPU's idle time before it (ms; None for the first step, or one whose step before recorded no end).
-    pub(super) fn read(&self, k: usize) -> Result<(f64, Option<f64>)> {
-        let gpu = self.end[k].since(&self.start[k])? as f64;
-        let before = (k + LANES - 1) % LANES;
-        let idle = match self.ended.get()[before] {
-            true => Some((self.start[k].since(&self.end[before])? as f64).max(0.0)),
-            false => None,
+    /// Step `no`, done: its GPU time and the GPU's idle time before it (ms), each None where it was not measured: the time, where the step's end was not marked or the time
+    /// is not above zero and at most the host's since the step began (events that are not of one step); the idle time, where the step before did not mark its end (the
+    /// first step has none before it); either, where the driver cannot read an event.
+    pub(super) fn read(&self, no: usize) -> (Option<f64>, Option<f64>) {
+        let of = |no: usize| Some(self.steps.get()[no % LANES]).filter(|t| t.no == no && no > 0);
+        let gpu = match of(no) {
+            Some(Timed { began: Some(began), ended: true, .. }) => {
+                let ms = self.end[no % LANES].ms_after(&self.start[no % LANES]).ok();
+                ms.filter(|&ms| ms > 0.0 && ms <= began.elapsed().as_secs_f64() * 1e3)
+            }
+            _ => None,
         };
-        Ok((gpu, idle))
+        let idle = match (of(no), of(no.wrapping_sub(1))) {
+            (Some(Timed { began: Some(_), .. }), Some(before)) if before.ended => {
+                self.start[no % LANES].ms_after(&self.end[before.no % LANES]).ok().filter(|&ms| ms >= 0.0)
+            }
+            _ => None,
+        };
+        let mut read = self.read.get();
+        read[gpu.is_none() as usize] += 1;
+        self.read.set(read);
+        (gpu, idle)
     }
 }
 
@@ -2075,9 +2158,9 @@ impl Dyn {
                     unsafe {
                         self.pass_prepare(p, n, at(a))?;
                         for (i, op) in ops[..ai].iter().enumerate() {
-                            self.op(p, l, i, op, n, at(a), 0)?;
+                            self.op(p, l, i, op, n, at(a))?;
                         }
-                        self.attn_prep(p, l, ai, attn, n, at(a), 0)?;
+                        self.attn_prep(p, attn, n, at(a))?;
                     }
                 }
                 for &(a, n) in &chunks {
@@ -2087,7 +2170,7 @@ impl Dyn {
                     unsafe {
                         self.pass_prepare(p, n, at(a))?;
                         for (i, op) in ops.iter().enumerate() {
-                            self.op(p, l, i, op, n, at(a), 0)?;
+                            self.op(p, l, i, op, n, at(a))?;
                         }
                     }
                     save(a, n)?;
@@ -2124,7 +2207,7 @@ impl Dyn {
         // SAFETY: as above; `at` holds a position and a last key for each of the chunk's rows.
         unsafe {
             self.pass_prepare(p, n, at)?;
-            self.op(p, 0, 0, &p.d.first, n, at, 0)
+            self.op(p, 0, 0, &p.d.first, n, at)
         }
     }
 
@@ -2407,6 +2490,19 @@ impl Dyn {
         self.big.moe.iter().filter_map(|b| b.store()).for_each(|s| s.set_step_rows(on));
     }
 
+    /// Each served step from here on timed (`Gaps`), whatever the environment asks (`steps_read`).
+    #[cfg(feature = "dev")]
+    pub(crate) fn time_steps(&mut self) -> Result<()> {
+        self.gaps = Some(Gaps::new()?);
+        Ok(())
+    }
+
+    /// The served steps read since they were timed: those with a time on the GPU, and those unmeasured.
+    #[cfg(feature = "dev")]
+    pub(crate) fn steps_read(&self) -> [u64; 2] {
+        self.gaps.as_ref().map_or([0; 2], |g| g.read.get())
+    }
+
     /// The graphs of steps of rows that decode captured, by their rows, and how many times each was replayed.
     #[cfg(feature = "dev")]
     pub(crate) fn rows_replays_by_size(&self) -> Vec<(usize, u64)> {
@@ -2453,6 +2549,8 @@ impl Dyn {
     unsafe fn rows_replay(&mut self, k: usize, start: bool) -> Result<()> {
         if let Some(i) = self.rgraphs.iter().position(|g| g.rows == k) {
             self.replay(&self.rgraphs[i].graph)?;
+            // (the step's last work: the graph holds the head too; `forward` marks an eager pass's)
+            self.gap_end()?;
             self.rgraphs[i].played.set(self.rgraphs[i].played.get() + 1);
             self.rplayed.set(Some(i));
             self.dcalls.set(self.rgraphs[i].calls);
@@ -2697,7 +2795,8 @@ fn drafted_rows() -> usize {
 
 /// `GLYD_ENGINE_STEP_PROF=1` (a development build's): where a step's time goes, every 256 steps on stderr. The host's time in the step's call (`decode`, `round`; a launched
 /// step's `launch` and `finish`) and between one step's call and the next one's (the scheduler, the sampler, the server); the GPU's from the step's first work to its last, and
-/// its idle time before the step (from the step before's last work: `Gaps`). With a step that waits for its tokens, the GPU is idle for the host's work between steps.
+/// its idle time before the step (from the step before's last work: `Gaps`). With a step that waits for its tokens, the GPU is idle for the host's work between steps. A
+/// launched step's work runs on between its two calls, so its GPU time may be above the calls' and is at most the host's time from the first to the end of the second.
 struct StepProf {
     at: std::time::Instant,
 }
@@ -2711,10 +2810,46 @@ struct StepSums {
     host: f64,
     hosts: usize,
     gpu: f64,
+    gpus: usize,
     idle: f64,
     idles: usize,
     idle_each: Vec<f32>,
     last: Option<std::time::Instant>,
+}
+
+impl StepSums {
+    /// A step's times of `Gaps::read`: each counted where it was measured.
+    fn gpu_took(&mut self, (gpu, idle): (Option<f64>, Option<f64>)) {
+        if let Some(ms) = gpu {
+            (self.gpu, self.gpus) = (self.gpu + ms, self.gpus + 1);
+        }
+        if let Some(ms) = idle {
+            (self.idle, self.idles) = (self.idle + ms, self.idles + 1);
+            self.idle_each.push(ms as f32);
+        }
+    }
+
+    /// The steps' line: the GPU's figures are the means of the steps they were measured on, which it says where those are not all; "unmeasured" where there is none.
+    fn line(&self) -> String {
+        let n = self.n as f64;
+        let of = |k: usize| if k == self.n { String::new() } else { format!(" on {k} of them") };
+        let gpu = match self.gpus {
+            0 => "unmeasured".into(),
+            k => format!("{:.3} ms{}", self.gpu / k as f64, of(k)),
+        };
+        let idle = match self.idles {
+            0 => "unmeasured".into(),
+            k => format!("{:.3} ms (the median{}; {:.3} the mean)", super::prof::median(&self.idle_each), of(k), self.idle / k as f64),
+        };
+        format!(
+            "step profile, {} steps of {:.1} rows and {:.0} prompt tokens on average: the call {:.3} ms (the GPU from its first work to its last {gpu}), the host between steps {:.3} ms, the GPU idle before a step {idle}",
+            self.n,
+            self.rows as f64 / n,
+            self.prompt as f64 / n,
+            self.call / n,
+            self.host / self.hosts.max(1) as f64,
+        )
+    }
 }
 
 thread_local!(static STEP_SUMS: std::cell::RefCell<StepSums> = std::cell::RefCell::new(StepSums::default()));
@@ -2730,7 +2865,7 @@ impl StepProf {
     }
 
     /// The step `p` began has its samples: `call` ms of the host's time in its calls (None: since `begin`), the GPU's times where `Gaps` took them.
-    fn end(p: Option<StepProf>, rows: usize, prompt: usize, call: Option<f64>, times: Option<(f64, Option<f64>)>) {
+    fn end(p: Option<StepProf>, rows: usize, prompt: usize, call: Option<f64>, times: (Option<f64>, Option<f64>)) {
         let Some(p) = p else { return };
         let now = std::time::Instant::now();
         let call = call.unwrap_or_else(|| now.duration_since(p.at).as_secs_f64() * 1e3);
@@ -2741,25 +2876,9 @@ impl StepProf {
             }
             c.last = Some(now);
             (c.n, c.rows, c.prompt, c.call) = (c.n + 1, c.rows + rows, c.prompt + prompt, c.call + call);
-            if let Some((gpu, idle)) = times {
-                c.gpu += gpu;
-                if let Some(i) = idle {
-                    (c.idle, c.idles) = (c.idle + i, c.idles + 1);
-                    c.idle_each.push(i as f32);
-                }
-            }
+            c.gpu_took(times);
             if c.n == 256 {
-                let n = c.n as f64;
-                eprintln!(
-                    "step profile, 256 steps of {:.1} rows and {:.0} prompt tokens on average: the call {:.3} ms (the GPU from its first work to its last {:.3} ms), the host between steps {:.3} ms, the GPU idle before a step {:.3} ms (the median; {:.3} the mean)",
-                    c.rows as f64 / n,
-                    c.prompt as f64 / n,
-                    c.call / n,
-                    c.gpu / n,
-                    c.host / c.hosts.max(1) as f64,
-                    super::prof::median(&c.idle_each),
-                    c.idle / c.idles.max(1) as f64
-                );
+                eprintln!("{}", c.line());
                 *c = StepSums { last: c.last, ..Default::default() };
             }
         });
@@ -2775,20 +2894,25 @@ impl Dyn {
         Ok(())
     }
 
-    /// A served step's figures: the host's (`StepProf`, its call `call` ms where given) and the GPU's (`Gaps`: the step of slot `k`, or the last begun, done by now; GLYD_PROF=1's too).
+    /// A served step's figures: the host's (`StepProf`, its call `call` ms where given) and the GPU's (`Gaps`: step `k`, or the last begun, done by now; GLYD_PROF=1's too).
     fn step_times(&self, p: Option<StepProf>, rows: usize, prompt: usize, call: Option<f64>) {
         self.step_times_of(p, rows, prompt, call, None)
     }
 
     fn step_times_of(&self, p: Option<StepProf>, rows: usize, prompt: usize, call: Option<f64>, k: Option<usize>) {
-        let times = self.gaps.as_ref().and_then(|g| g.read(k.unwrap_or_else(|| g.last())).ok());
-        if let Some((busy, idle)) = times.filter(|_| super::prof::on()) {
-            super::prof::gpu_times(rows, prompt, busy, idle);
+        let times = self.gaps.as_ref().map_or((None, None), |g| g.read(k.unwrap_or_else(|| g.last())));
+        if let Some(busy) = times.0.filter(|_| super::prof::on()) {
+            super::prof::gpu_times(rows, prompt, busy, times.1);
         }
         StepProf::end(p, rows, prompt, call, times);
     }
 
-    /// A pass begins its first work on the GPU (`Gaps`; not inside a graph's capture): the slot of its times.
+    /// The passes from here on are one step's in `Gaps`, for as long as what is returned lives (`Gaps::open`).
+    fn gap_step(&self) -> Option<OneStep> {
+        self.gaps.as_ref().map(Gaps::open)
+    }
+
+    /// A pass begins its first work on the GPU (`Gaps`; not inside a graph's capture): its step's number there.
     pub(super) fn gap_begin(&self) -> Result<Option<usize>> {
         match &self.gaps {
             Some(g) if !self.capturing.get() => g.begin(self.dev.stream).map(Some),
@@ -3729,6 +3853,7 @@ impl ModelStep for Dyn {
         if jobs.is_empty() {
             return Ok((ModelStep::decode(self, rows)?, Vec::new()));
         }
+        let _step = self.gap_step();
         let (p, timed) = (StepProf::begin(), super::prof::begin());
         let n: usize = rows.iter().map(Row::heads).sum();
         let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
@@ -3744,6 +3869,7 @@ impl ModelStep for Dyn {
         r
     }
     fn decode(&mut self, rows: &[Row]) -> Result<Vec<Sample>> {
+        let _step = self.gap_step();
         let (p, timed) = (StepProf::begin(), super::prof::begin());
         let n: usize = rows.iter().map(Row::heads).sum();
         self.host_before(&rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).collect::<Vec<_>>(), false)?;
@@ -4051,6 +4177,7 @@ impl ModelStep for Dyn {
         if self.n != row.pos {
             return err(format!("a token at {} of a sequence that holds {}", row.pos, self.n));
         }
+        let _step = self.gap_step();
         let (p, timed) = (StepProf::begin(), super::prof::begin());
         let toks = if self.draft.is_some() {
             // (a round of drafts writes the blocks it grows into itself: what the host tier is owed is copied first, #569)
@@ -4542,6 +4669,139 @@ pub(super) fn batch_fits(lens: &[usize], both_ways: bool, room: (usize, usize), 
         return err(format!("a pass of {} inputs of {n} tokens, where a pass takes {} inputs of {} tokens", lens.len(), room.0, room.1));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod gaps_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// An event of a stream whose time the test sets: an event not recorded yet has none, as the driver's.
+    struct Fake {
+        clock: Rc<Cell<f64>>,
+        at: Cell<Option<f64>>,
+    }
+
+    impl Stamp for Fake {
+        fn stamp(&self, _: crate::ffi::Stream) -> Result<()> {
+            self.at.set(Some(self.clock.get()));
+            Ok(())
+        }
+        fn ms_after(&self, earlier: &Fake) -> Result<f64> {
+            match (earlier.at.get(), self.at.get()) {
+                (Some(a), Some(b)) => Ok(b - a),
+                _ => err("an event not recorded"),
+            }
+        }
+    }
+
+    const S: crate::ffi::Stream = crate::ffi::Stream(std::ptr::null_mut());
+
+    /// The steps' times and the GPU's clock (ms), which a test moves on by a few thousandths, less than the host takes to sleep a millisecond.
+    fn gaps() -> (Gaps<Fake>, Rc<Cell<f64>>) {
+        let clock = Rc::new(Cell::new(0.0));
+        (Gaps::of(|| Ok(Fake { clock: clock.clone(), at: Cell::new(None) })).unwrap(), clock)
+    }
+
+    fn work(clock: &Cell<f64>, ms: f64) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        clock.set(clock.get() + ms);
+    }
+
+    fn near(got: Option<f64>, want: f64) -> bool {
+        got.is_some_and(|g| (g - want).abs() < 1e-9)
+    }
+
+    /// A step that marks no end is unmeasured, and so is the idle time after it, however many steps before it left an end in its slot (a decode step's graph replayed
+    /// gave the time from its start to the end of a step long done: seconds below zero); the steps after it are measured again.
+    #[test]
+    fn a_step_is_timed_by_its_own_events_alone() {
+        let (g, clock) = gaps();
+        for i in 0..2 * LANES {
+            let no = g.begin(S).unwrap();
+            work(&clock, 0.5);
+            g.end(no, S).unwrap();
+            let (gpu, idle) = g.read(no);
+            assert!(near(gpu, 0.5) && if i == 0 { idle.is_none() } else { near(idle, 0.25) }, "step {i}: {gpu:?} {idle:?}");
+            work(&clock, 0.25);
+        }
+        let lost = g.begin(S).unwrap();
+        work(&clock, 0.5);
+        let (gpu, idle) = g.read(lost);
+        assert!(gpu.is_none() && near(idle, 0.25), "{gpu:?} {idle:?}");
+        let next = g.begin(S).unwrap();
+        work(&clock, 0.5);
+        g.end(next, S).unwrap();
+        let (gpu, idle) = g.read(next);
+        assert!(near(gpu, 0.5) && idle.is_none(), "{gpu:?} {idle:?}");
+        // (a figure no step can have: more time on the GPU than has passed since the step began)
+        let long = g.begin(S).unwrap();
+        clock.set(clock.get() + 1e9);
+        g.end(long, S).unwrap();
+        assert_eq!(g.read(long).0, None);
+    }
+
+    /// A step of several passes (a round of drafts, rows one after another) is timed from its first pass's start to its last pass's end, and is unmeasured where the last
+    /// marked none; a round that began none takes no number, so the step after it still follows the one before.
+    #[test]
+    fn the_passes_of_one_step_are_timed_as_one() {
+        let (g, clock) = gaps();
+        let before = g.begin(S).unwrap();
+        work(&clock, 0.5);
+        g.end(before, S).unwrap();
+        drop(g.open());
+        work(&clock, 0.125);
+        {
+            let _step = g.open();
+            for _ in 0..LANES + 2 {
+                assert_eq!(g.begin(S).unwrap(), before + 1);
+                work(&clock, 0.25);
+                g.end(g.last(), S).unwrap();
+            }
+            let (gpu, idle) = g.read(g.last());
+            assert!(near(gpu, 0.25 * (LANES + 2) as f64) && near(idle, 0.125), "{gpu:?} {idle:?}");
+            g.begin(S).unwrap();
+            assert_eq!(g.read(g.last()).0, None);
+        }
+        assert_eq!(g.begin(S).unwrap(), before + 2);
+    }
+
+    /// Steps launched before the one before is read: each is read by its own number, and one whose slot a later step has taken is unmeasured.
+    #[test]
+    fn steps_launched_ahead_are_read_by_their_number() {
+        let (g, clock) = gaps();
+        let launch = |ms: f64| {
+            let no = g.begin(S).unwrap();
+            work(&clock, ms);
+            g.end(no, S).unwrap();
+            no
+        };
+        let (a, b) = (launch(0.5), launch(0.25));
+        assert!(near(g.read(a).0, 0.5));
+        let c = launch(0.125);
+        assert!(matches!(g.read(b), (gpu, idle) if near(gpu, 0.25) && near(idle, 0.0)));
+        assert!(near(g.read(c).0, 0.125));
+        launch(0.5);
+        assert_eq!(g.read(a), (None, None));
+        // (the step after it still has its own events, and no step before it to be idle after)
+        assert!(matches!(g.read(b), (gpu, None) if near(gpu, 0.25)));
+    }
+
+    /// The profile's line has the mean of the steps measured, and says on how many; with none, that the GPU's times are unmeasured, not zero.
+    #[test]
+    fn the_profile_says_what_was_not_measured() {
+        let mut c = StepSums { n: 4, rows: 8, ..Default::default() };
+        let line = c.line();
+        assert!(line.contains("to its last unmeasured)") && line.ends_with("idle before a step unmeasured"), "{line}");
+        c.gpu_took((Some(2.0), None));
+        c.gpu_took((Some(4.0), Some(1.0)));
+        let line = c.line();
+        assert!(line.contains("3.000 ms on 2 of them") && line.contains("1.000 ms (the median on 1 of them; 1.000 the mean)"), "{line}");
+        c.gpu_took((Some(3.0), None));
+        c.gpu_took((Some(3.0), None));
+        assert!(c.line().contains("to its last 3.000 ms),"), "{}", c.line());
+    }
 }
 
 #[cfg(test)]

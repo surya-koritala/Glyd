@@ -31,7 +31,6 @@ struct RowArgs {
     long long experts;
     const int* tab;
     long long ts;
-    NextPf pf;
 };
 
 // A list known as the kernel is compiled, and one read from the arguments.
@@ -145,9 +144,6 @@ struct RowSums {
     }
 };
 
-// The spare blocks (blockIdx.z above 0): the next product's prefetch (`next_pf`).
-#define ROW_PF(a) if (blockIdx.z > 0) return next_pf((a).pf, (blockIdx.z - 1) * gridDim.x * gridDim.y + blockIdx.y * gridDim.x + blockIdx.x, (gridDim.z - 1) * gridDim.x * gridDim.y)
-
 // A row of more than SURE and at most N values a thread, held whole.
 template <class L, int N, int SURE>
 __device__ __forceinline__ void row_held(const RowAt& at) {
@@ -207,7 +203,6 @@ __device__ __forceinline__ void row_passes(const RowAt& at) {
 // a narrow row's threads make no step for values they have not.
 template <class L, int MOST>
 __device__ __forceinline__ void row_sums_t(const RowArgs& a) {
-    ROW_PF(a);
     const RowAt at{a, blockIdx.x, blockIdx.y};
     if (a.pos && a.pos[at.row] < 0) return;
     const int K = a.K, T = blockDim.x;
@@ -296,7 +291,6 @@ __device__ __forceinline__ void row_each_n(const RowArgs& a) {
 }
 template <class L>
 __device__ __forceinline__ void row_each_t(const RowArgs& a) {
-    ROW_PF(a);
     a.per == 1 ? row_each_n<L, 1>(a) : row_each_n<L, 8>(a);
 }
 

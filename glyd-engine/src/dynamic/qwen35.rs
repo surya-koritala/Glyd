@@ -315,8 +315,7 @@ pub fn describe(c: &crate::qwen35::Config35, st: &Stage) -> Result<ModelDesc> {
         states,
         final_norm: Some((final_norm, Slot::D, true)),
         decoded: true,
-        // (the skinny kernels: 1.5% faster on the 4080 SUPER, their sums in another order; off until a quality check against the reference)
-        skinny: false,
+        few_rows_as_before: false,
         embed: e,
         lm,
         softcap: 0.0,
