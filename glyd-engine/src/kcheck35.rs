@@ -432,7 +432,7 @@ pub fn run() -> Result<bool> {
         (a.src, a.qw, a.kw, a.cs, a.sn, a.qpos) = (qb.ptr, qwb.ptr, kwb.ptr, cb.ptr, sb.ptr, pb.ptr);
         (a.qo, a.kc, a.vc, a.cap) = (qo.ptr, kc.ptr, vc.ptr, (p0 + n) as i32);
         // SAFETY: as above.
-        unsafe { ka.prep(s, &a, nq + nk, (crate::kern::NextPf::default(), 0))? };
+        unsafe { ka.prep(s, &a, nq + nk)? };
         dev.sync()?;
         t.ulp("query norm and rotary (64 of 256 dims)", &down(&qo, wq.len())?, &wq, 1);
         t.ulp("key norm and rotary into the cache", &down(&kc, wk.len())?, &wk, 1);

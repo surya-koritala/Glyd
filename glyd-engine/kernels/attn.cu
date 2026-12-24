@@ -4,7 +4,7 @@
 // glyd_gpu_kv_prefill_bf16, the kernel of its 12-bit pages too), a warp-per-head kernel for any shape, and the output gate. Head widths 64, 128, 192, 256 and 512 are
 // template instances (192: the preparation, the warp kernel and the parts kernel alone). The values' head may be narrower than the queries' and keys' (`dv`): the ring
 // holds a value head in a key head's room, zeros after its dv values, and the output's heads are dv apart; the warp kernel and the parts kernel with its merge take such
-// a layer. Included by engine.cu after qwen35.cu (bf2, warp_max); the next product's prefetch (NextPf) is engine.cu's.
+// a layer. Included by engine.cu after qwen35.cu (bf2, warp_max).
 //
 // Arithmetic (the kind's rounding points, src/runtime/kinds.rs `AttnRounding`): bf16 in memory, fp32 inside. `round` (Eager, Sdpa): transformers' bf16 rounding
 // points in the preparation and the gate (a norm rounds once, the queries' scale rounds, each rotary product and their sum round, the gate's sigmoid rounds before
@@ -136,7 +136,7 @@ __device__ __forceinline__ int at_head(const AttnArgs& a, int j, int heads, int 
 // row of the position its section turns by),
 // the query to qo, the key and the value (normed or as it is, then times `v_scale` where the kind has one) to the ring at the row's position; a value head of dv < d
 // is its dv values and zeros to d. Block (row, head), d / 2 threads: thread t holds t and t + d / 2.
-// Grid y: nq + nk heads, or nq where no keys are written (a draft model's). blockIdx.z above 0: `pf`'s prefetch of the next product. A padding row (a negative
+// Grid y: nq + nk heads, or nq where no keys are written (a draft model's). A padding row (a negative
 // position: a decode step padded to its graph's rows) writes nothing.
 // The position of a row's M-RoPE positions (0 t, 1 h, 2 w) angle k turns by, its sections interleaved (src/runtime/kinds.rs `Rope::mrope_axis`): h where k mod 3
 // is 1 and k < 3 sections[1] (`rax`'s low 16 bits), w where k mod 3 is 2 and k < 3 sections[2] (its next 16), else t. With `rax`'s top bit the sections
@@ -238,25 +238,19 @@ __device__ __forceinline__ void attn_prep_t(const AttnArgs& a) {
     ov[t + H] = f2b(u1);
 }
 
-#define AT_PF if (blockIdx.z > 0) return next_pf(pf, (blockIdx.z - 1) * gridDim.x * gridDim.y + blockIdx.y * gridDim.x + blockIdx.x, (gridDim.z - 1) * gridDim.x * gridDim.y)
-extern "C" __global__ void __launch_bounds__(32) attn_prep64(AttnArgs a, NextPf pf) {
-    AT_PF;
+extern "C" __global__ void __launch_bounds__(32) attn_prep64(AttnArgs a) {
     attn_prep_t<64>(a);
 }
-extern "C" __global__ void __launch_bounds__(64) attn_prep128(AttnArgs a, NextPf pf) {
-    AT_PF;
+extern "C" __global__ void __launch_bounds__(64) attn_prep128(AttnArgs a) {
     attn_prep_t<128>(a);
 }
-extern "C" __global__ void __launch_bounds__(96) attn_prep192(AttnArgs a, NextPf pf) {
-    AT_PF;
+extern "C" __global__ void __launch_bounds__(96) attn_prep192(AttnArgs a) {
     attn_prep_t<192>(a);
 }
-extern "C" __global__ void __launch_bounds__(128) attn_prep256(AttnArgs a, NextPf pf) {
-    AT_PF;
+extern "C" __global__ void __launch_bounds__(128) attn_prep256(AttnArgs a) {
     attn_prep_t<256>(a);
 }
-extern "C" __global__ void __launch_bounds__(256) attn_prep512(AttnArgs a, NextPf pf) {
-    AT_PF;
+extern "C" __global__ void __launch_bounds__(256) attn_prep512(AttnArgs a) {
     attn_prep_t<512>(a);
 }
 

@@ -5,7 +5,7 @@
 
 use crate::dev::{ByArgs, Dev, Typed};
 use crate::ffi::{err, Result, Stream};
-use crate::kern::{norm_threads, NextPf};
+use crate::kern::norm_threads;
 use crate::launch;
 
 /// A step of a row, on the row's value v (fp32; it starts as slot 0's). The number a step has is a slot of the call (`Rows::slot`), m below its value, or, where said, one of
@@ -263,7 +263,6 @@ pub struct RowArgs {
     experts: i64,
     tab: u64,
     ts: i64,
-    pf: NextPf,
 }
 
 /// A call of a row kernel: a list, `rows` rows of `k` values, and the memory of each slot the list names.
@@ -272,7 +271,6 @@ pub struct Rows {
     list: StepList,
     rows: u32,
     threads: Option<u32>,
-    spare: u32,
     a: RowArgs,
 }
 
@@ -293,9 +291,8 @@ impl Rows {
             experts: 0,
             tab: 0,
             ts: 0,
-            pf: NextPf::default(),
         };
-        Rows { list, rows, threads: None, spare: 0, a }
+        Rows { list, rows, threads: None, a }
     }
 
     /// y's rows (`ys` values apart) = the norm `list` of x's (`xs` apart), with the weight `w` (slot 1).
@@ -383,12 +380,6 @@ impl Rows {
     /// The rows are the order of an experts' plan (of `experts`; 0: none), those past the pairs it routes left alone.
     pub fn plan(mut self, plan: u64, experts: usize) -> Rows {
         (self.a.plan, self.a.experts) = (plan, experts as i64);
-        self
-    }
-
-    /// Spare blocks beside the rows', at least `blocks`, that bring the next product's matrix to the GPU's cache (`NextPf`).
-    pub(crate) fn prefetch(mut self, pf: NextPf, blocks: u32) -> Rows {
-        (self.a.pf, self.spare) = (pf, blocks);
         self
     }
 
@@ -495,7 +486,7 @@ impl RowKern {
         }
         let mut r = *r;
         let (blocks, threads) = r.blocks(self.sms)?;
-        let grid = [r.rows, blocks, 1 + r.spare.div_ceil(r.rows * blocks)];
+        let grid = [r.rows, blocks, 1];
         match self.fixed(&r.list, threads).filter(|_| r.a.f32s == 0 || !r.list.whole) {
             Some(c) => launch!(c.k, grid, [threads, 1, 1], s; r.a),
             None => self.run_read(s, &r, grid, threads),
