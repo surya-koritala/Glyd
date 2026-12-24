@@ -387,7 +387,7 @@ mod bench {
         Ok(Dev1 { data, blocks, base, pack })
     }
 
-    /// Random bytes in the layout's shape: codes anywhere, scales bf16 around 0.01 (the codes of an Int4 or Int5 pack are 1 to 15 or 31, but the products do not care which).
+    /// Random bytes in the layout's shape: codes anywhere, scales bf16 around 0.01.
     fn random_pack(bits: u32, rows: usize, cols: usize, r: &mut Rng) -> Tiered {
         let steps = rows / 64 * (cols / 16);
         let layout = match bits {
