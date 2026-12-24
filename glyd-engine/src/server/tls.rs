@@ -1027,10 +1027,11 @@ pub(crate) mod tests {
         // (an honest slow client, a byte a record, 10 ms apart: answered)
         let mut s = connect(addr, &c).unwrap();
         let t = Instant::now();
-        for b in b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" {
-            s.write_all(&[*b]).unwrap();
+        for (n, b) in (1..).zip(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") {
+            s.write_all(&[*b]).unwrap_or_else(|e| panic!("a slow client was let go after {:?}, at byte {n} of its request: {e}", t.elapsed()));
             s.flush().unwrap();
-            std::thread::sleep(Duration::from_millis(10));
+            // (by the clock and not a pause a byte: where a pause of 10 ms takes 30, the request would outlast the head's time)
+            std::thread::sleep((t + n * Duration::from_millis(10)).saturating_duration_since(Instant::now()));
         }
         let sent = t.elapsed();
         let mut out = Vec::new();
