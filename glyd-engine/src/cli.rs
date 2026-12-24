@@ -2808,7 +2808,7 @@ fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<Path
     if let Ok(s) = Source::find(model) {
         let dir = store::packed_dir(&s, layout);
         if store::cached_pack(&dir, layout) {
-            // (a copy an earlier glyd made that lacks tensors this one keeps, a vision tower's: `store::pack` makes it again from the release's files, which are
+            // (a copy an earlier glyd made that lacks tensors this one keeps, a vision tower's, or rounded a router's choice bias: `store::pack` makes it again from the release's files, which are
             // here, and no pre-packed repo is asked for in its place)
             let current = store::lacking(&s, &*model_config(model)?, layout).is_empty();
             return Ok(current.then_some(dir));
@@ -2894,6 +2894,7 @@ fn load_lossy(
     let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: known before the load, which then readies nothing for a reply, neither drafting nor its first reply timed)
     embedding_of(&model, &dir, served)?;
+    say_rounded(&name, &dir, ui);
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
     // (the directory's config.json parsed once: the plan's, and the report's after the load; with its files' tensors where no builder takes it)
     let c = dir_config(&dir, &name)?;
@@ -3216,7 +3217,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     // (an MLX checkpoint read as stored: its codes' bytes; another directory's tensors are looked at below, once its files are here)
     let native = Some(Path::new(&base)).filter(|p| metal.is_some() && !packed && crate::quantized::native_held(p).is_some());
     let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, native) } else { sh };
-    let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
+    let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why, asked, users))?;
     let why = match crate::plan::device_asked(a)? {
         Some(crate::plan::RunsOn::Cpu) => "--device cpu".to_string(),
         // (a driver without a GPU may be a GPU that is lost: its words are said)
@@ -3278,6 +3279,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: its pooling from the release's files, its inputs run whole by the reference, read both ways where it reads so)
     embedding_of(&model, &dir, served)?;
+    say_rounded(&name, &dir, ui);
     let cd = dir_config(&dir, &name)?;
     ui.borrow_mut().status(&loading_status(&name, packed));
     crate::runtime::reference::set_threads(threads);
@@ -3287,7 +3289,8 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
         // refused where it no longer fits)
         if !packed && sh.release_bits <= 16.0 && crate::runtime::metal::wide_matrices(&dir) == Some(true) {
             let wide = crate::plan::Shape { release_bits: 32.0, ..sh.clone() };
-            crate::plan::cpu_fit_at(&wide, free, Some(fit.context), most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
+            crate::plan::cpu_fit_at(&wide, free, Some(fit.context), most, held, users)
+                .map_err(|why| crate::plan::cpu_refusal(&name, &why, Some(fit.context), users))?;
         }
         let e = crate::runtime::metal::load(&dir, &cd, fit.context, users)
             .map_err(|e| Refusal::unsupported(format!("{name} on the Metal backend: {}", e.msg), "Run it on the CPU backend: --device cpu"))?;
@@ -3391,6 +3394,13 @@ fn exact_not_held(backend: &str) -> Refusal {
 
 /// `--lora` on the CPU backend, refused (`load_cpu`).
 const CPU_NO_ADAPTERS: &str = "--lora: the CPU backend runs no LoRA adapter yet (a request that named one would run the model without it)";
+
+/// The line of a pack whose routers' choice biases an earlier glyd rounded, before it loads (`store::rounded_words`): it runs as it is.
+fn say_rounded(name: &str, dir: &Path, ui: &RefCell<Ui>) {
+    if let Some(line) = store::rounded_words(name, dir) {
+        ui.borrow_mut().line(&line);
+    }
+}
 
 /// An embedding model's pooling, as its release's files say it (src/embed.rs): kept in the model's context, where `serve` answers `/v1/embeddings` and
 /// Ollama's `/api/embed` with it and refuses a request for text; refused where nothing is served (`run`, which writes text). The release's own files are
@@ -3978,6 +3988,7 @@ fn load_dynamic(
     let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: known before the load, as `load`'s is)
     embedding_of(model, &dir, served)?;
+    say_rounded(&name, &dir, ui);
     let (c, gpus, first, plan) = dynamic_plan(a, &name, family, &dir, hb)?;
     let nl = c.layers().unwrap_or(0);
     let sp = plan.spread.clone().expect("the dynamic route's plan spreads the model");

@@ -308,26 +308,26 @@
     "nemotron i6": {
       "files": {
         "config.json": "28dd9cb47d254b48997c1d793fbd0b4c5eb4a9d707471fb6d21f4457b3199056",
-        "glyd.json": "5d9cf70605b5827945476ab487e6d1e5f73587ddf30c7f32b0783023870c66bb",
-        "model.safetensors": "17a9f9ae7633565fe8c1725b9d710238917094fcb206e600483bef917c3a7ea6"
+        "glyd.json": "a96be10bc74f34a7980b84376bf029070818b11e3fefd61dc774710ac5f0ce0a",
+        "model.safetensors": "d0273b21e822c2ec8e97e9b12dc1c441dcd5486af58d3960ad3236acdc9a2b88"
       },
-      "plan": "2fef5618d1edaab0a5f1cedb6c71bf374fe8203ef14b4a4143a1cff03a3ba8e9"
+      "plan": "1f767c8d179410407a95609db5acd75560453428fe3b528780884b516fe9ae01"
     },
     "nemotron i5": {
       "files": {
         "config.json": "28dd9cb47d254b48997c1d793fbd0b4c5eb4a9d707471fb6d21f4457b3199056",
-        "glyd.json": "773a91830346203a23c063a3f9942ae24540f2c6db654c172fddb608878f73c7",
-        "model.safetensors": "5b87100a5a1c8f3b76538187764370fe938e5cf5e960e2a29fd69bfceab938d6"
+        "glyd.json": "22740b19bb0a40467eea45cd04a28a91b9d972c018aa2d1509ab98c396767c93",
+        "model.safetensors": "7a2903650d24a6dbb468937ac12f24239f1b857b125cd510a12e90c66aca64be"
       },
-      "plan": "dd5f2c56fcfcfe60bb934bb382fb44febce65511322d49d1b47855a819836caf"
+      "plan": "5b3fafba78db6451fc09feeadbff73c9ff4443781f9fcdf17de01878dce300ea"
     },
     "nemotron i4": {
       "files": {
         "config.json": "28dd9cb47d254b48997c1d793fbd0b4c5eb4a9d707471fb6d21f4457b3199056",
-        "glyd.json": "62c26d5c73a54d55cfeeeecb1ad8f44ce4984b04cd08dd13091f2505de082d7a",
-        "model.safetensors": "db4ad0dc44ec158e3361624636dcecc9d3cd28cdea8e1252cc6dc77e5f992fad"
+        "glyd.json": "48975fff37dc384be9bde97253667acda91455fac9b3c4aedaf255fbd8ebbe45",
+        "model.safetensors": "095d6ac0389e1ffae3fddc56dd6b7b8321b0ce6503bf20ca97f0983553d8c5a6"
       },
-      "plan": "97af70d9c7eefd10d8389af95982fe72473c726bb1d589b231411907bbc11813"
+      "plan": "62747dafd00efaed62c840eceebc2444bc51882dd8a958b38ba161e5f7b84f85"
     },
     "nemotron i4x": {
       "refused": "backbone.layers.0.mixer.in_proj: not a checkpoint trained to four bits (no codes times a scale give its weights bit for bit)"
@@ -335,10 +335,10 @@
     "nemotron i3": {
       "files": {
         "config.json": "28dd9cb47d254b48997c1d793fbd0b4c5eb4a9d707471fb6d21f4457b3199056",
-        "glyd.json": "5418f4e988eb8bd7b502aacdf40f7aa70ac7e6e539f67e7a71ecb6000f97bdb0",
-        "model.safetensors": "fe09636de4e0fe280df0a7f0b7dde4d6a63b6a7aaef97a1b2f7fe73581d5bf83"
+        "glyd.json": "40050078db8b0b6c37bed3766d39e94468cb48062609e2bdbf86ad12b79a1e22",
+        "model.safetensors": "23020a4149ff6b45648400ec3d469067f308f8efd40f4282be0fda0e0fe0e45b"
       },
-      "plan": "e4c1ef49fa8a8b6820119af67189b9e1ef3ce50b6753360a547bb2161c61317c"
+      "plan": "8cd37b2c329e39cb5a80b1725db83fd450ed17060f9a205342e5de453e26167a"
     },
     "nemotron-latent mma": {
       "refused": "MODEL/config.json: the packer saves Nemotron-H in the mma layout at no level (its penguin is the release's own files, read as stored)"
@@ -346,26 +346,26 @@
     "nemotron-latent i6": {
       "files": {
         "config.json": "bc73404fd1b6c259fd9e8d0ba529267fb78d96656095a54e6166a1b4699fc9a3",
-        "glyd.json": "002dd6dde7d68334c450e95483a7e3c6c697d674d6f15f6959931ea68320553a",
-        "model.safetensors": "4d1f34ffd87a502dc4e9bfa90b1d924dcbd7db902f21e888d66b42e5aae9e22a"
+        "glyd.json": "b91124f42fa86c0ca8e0ddb52a556a816052161a9ce1d673d12f737633e0af47",
+        "model.safetensors": "0ee8fa7417a8b59d34c56a5eb43ee1736771ef6c464ff68445c8b3ed390e7081"
       },
-      "plan": "c78f6f8b84bc0272b032aeda480dc8bc8b5af71ce5d4b9514b390ac1eca18897"
+      "plan": "fcbf9f2b91a94d27a1dd3ee618249d7a8ee6c9bc649c6b104780ae03ff8b022b"
     },
     "nemotron-latent i5": {
       "files": {
         "config.json": "bc73404fd1b6c259fd9e8d0ba529267fb78d96656095a54e6166a1b4699fc9a3",
-        "glyd.json": "a32bd217a8ca0f22b7566846dbbdf563db662ced729d5be993e9f177915079f2",
-        "model.safetensors": "01d9de7727b3f4f40414a162710832e9a984d4b9a61ca6d9b1c533742504e686"
+        "glyd.json": "87aa560fa90709b3001d5e9fa97a0b4f8ea9399ca5c3747492cca9807b397dc0",
+        "model.safetensors": "8220096655188c09a107a479a8fde79bb88c2495fce6101f6a45fe35ec4c4808"
       },
-      "plan": "228f3ddf0c9ec22331680ebc9aaec8c2f1e9e422bc6dc68e042b0f60bedb3166"
+      "plan": "2d7da13c0390a8231c9f7d396c2333d734c0f8d41d64679c4b0fb1acea3e7755"
     },
     "nemotron-latent i4": {
       "files": {
         "config.json": "bc73404fd1b6c259fd9e8d0ba529267fb78d96656095a54e6166a1b4699fc9a3",
-        "glyd.json": "76079ccf9f4130ea86962a09342678488336b5759d1db5e20e889030ab748bea",
-        "model.safetensors": "d9ef1d9635bfa755b26be49ad685572584cb20b11c392adf379aa08098242a3c"
+        "glyd.json": "5b53e86ebbc80014e0ae5d1034c8d2ef26a0e15833de11f3ab185d19f22bc5f5",
+        "model.safetensors": "d08d682fabb2fca577739949293b343bb1ec8f5fa63e670a06889b0c825e4047"
       },
-      "plan": "12b1a582a951c325f870fe33c275265aaad548a961b9a46e824eef197c4462c3"
+      "plan": "9146379486ba7cc39286510c2263b81de10d4cf89d0c527fcf589983383bfc00"
     },
     "nemotron-latent i4x": {
       "refused": "backbone.layers.0.mixer.in_proj: not a checkpoint trained to four bits (no codes times a scale give its weights bit for bit)"
@@ -373,18 +373,18 @@
     "nemotron-latent i3": {
       "files": {
         "config.json": "bc73404fd1b6c259fd9e8d0ba529267fb78d96656095a54e6166a1b4699fc9a3",
-        "glyd.json": "102db3d65c23a7491ae6cf62730e90b1a84d729b45010bd2b0042f9e3c027e5f",
-        "model.safetensors": "d7d5dc3869d279729e8277aebc306fc25d117660a187c3d56b519ffff16fbb17"
+        "glyd.json": "3aa46970de378facf2a6d236a954532cff4c76b007dae3546f0acc79f2a39168",
+        "model.safetensors": "df16241b98d1f50ebd58f906e8cc8b75fa4f5c56fe2ed3c2c3635ed1dd07219d"
       },
-      "plan": "cfca25f51449ed8f5b25dedb72323e153545d9b0961cce138b3c4e89c37b3100"
+      "plan": "7742d5673d359c52ded14f598360e212ba329f118b971310e3bfd4077cd40339"
     },
     "nemotron-latent hb": {
       "files": {
         "config.json": "bc73404fd1b6c259fd9e8d0ba529267fb78d96656095a54e6166a1b4699fc9a3",
-        "glyd.json": "3347d38c49c351f21762fbe101682e1cb038cd0385630873a3e1919ed3f4e220",
-        "model.safetensors": "6d65261b09d83c4daad23e59a69db2d044c75619011868a8249f54fd8ecb2485"
+        "glyd.json": "9ddfd74b517df8eb87ad6b279f883ebb0c620b56264578d874ef544155246266",
+        "model.safetensors": "99f06bc661133cfff3288a5805e7d5bcb20e43a8526f4af8bd1dfbe9e42cb274"
       },
-      "plan": "2f52cc0b8e4a0be49221e636c3e56dcf77ba7b2baadd91753d779905c547d3a5"
+      "plan": "7a08af7dd4b273eca4ee31a9927c681891789eb5bbaf19f5617977907ba84908"
     },
     "glm mma": {
       "refused": "MODEL/config.json: the packer saves GLM-5.3-Flash in the mma layout at no level (its penguin is the release's own files, read as stored)"
@@ -470,29 +470,29 @@
     "ergo i6": {
       "files": {
         "config.json": "9635cfc228ec66d1f80c02590a5063280c71c74316ce9b67b5a3d3c17b986483",
-        "glyd.json": "7d497cf411372025d41d778972ef11f27a10c8e4b1da364a41936f1a512d894d",
-        "model.safetensors": "175787269e3e9e18beb64d43f51d00c5f365146a74772a1e50fe6bd07fe9e792",
+        "glyd.json": "68836f5840d5f41ebacf1aa0da26a4229681b6158cbf7d98365f14bce11cf333",
+        "model.safetensors": "be5878159768eefd5431e28222cc5ee38c203975c2e8b7ebc453f2d0cfae3ed7",
         "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
       },
-      "plan": "c3eaf97cbc6515501b4f2ea9ad1102b9d1977bc0c66720c49979142ef951b3a4"
+      "plan": "f9649ce461311ad48c597f0e0f71c95af732c0845d723effd5b900dfec160af6"
     },
     "ergo i5": {
       "files": {
         "config.json": "9635cfc228ec66d1f80c02590a5063280c71c74316ce9b67b5a3d3c17b986483",
-        "glyd.json": "104d54af5dec7f6e1bc8a9ced5f9bd2713b46c82af0777b23f1aeaa044b71383",
-        "model.safetensors": "6418b62786822f9a63fbe513f1b164d3976d8f54be32d68301f70d6f7d7d9c3d",
+        "glyd.json": "ee1d166ab0fbb53099e0267047fa5d4496323136cea76d712475ec8a93c806c4",
+        "model.safetensors": "209878764f9b9dcadb999da8ec31de7c854fb3d7e3ec6e510ea19fae7bf74aea",
         "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
       },
-      "plan": "c3eaf97cbc6515501b4f2ea9ad1102b9d1977bc0c66720c49979142ef951b3a4"
+      "plan": "f9649ce461311ad48c597f0e0f71c95af732c0845d723effd5b900dfec160af6"
     },
     "ergo i4": {
       "files": {
         "config.json": "9635cfc228ec66d1f80c02590a5063280c71c74316ce9b67b5a3d3c17b986483",
-        "glyd.json": "e912e5acdbd1a38644c3d8515117eeb101e938cde263aa3f0fa9b71bf2a73bf1",
-        "model.safetensors": "b0e0595f46052302f5d5f1a02106742a9af2f9e90007d0b6410878e4204ed38e",
+        "glyd.json": "fff8b3f2f57601b68ac1b2ca2095dbe8928d7fdc7955605d324b85084048c02c",
+        "model.safetensors": "4aefd48c17877d91ad31b52d7347f1732ab55dc1cfc7af825058b4cefa47416b",
         "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
       },
-      "plan": "c3eaf97cbc6515501b4f2ea9ad1102b9d1977bc0c66720c49979142ef951b3a4"
+      "plan": "f9649ce461311ad48c597f0e0f71c95af732c0845d723effd5b900dfec160af6"
     },
     "ergo i4x": {
       "refused": "layers.0.attention.wo: not a checkpoint trained to four bits (no codes times a scale give its weights bit for bit)"
@@ -500,11 +500,11 @@
     "ergo i3": {
       "files": {
         "config.json": "9635cfc228ec66d1f80c02590a5063280c71c74316ce9b67b5a3d3c17b986483",
-        "glyd.json": "97d06a784569ff7fc0778e8bdd92b48339d7a6f792266990a4ff3ac02e2dbe4f",
-        "model.safetensors": "daa9cc5ae0d19248e766174a0e76d9c8b1b4f65e501514d663cea2b09ac5c63b",
+        "glyd.json": "a9d3d3b8f46f12c85d38f4a65df10af253be910a67dae76d1a7a9a0d1a7ce09d",
+        "model.safetensors": "438bc8509a7d890a2a0614640bd9bd87c7d523d53334fe50b8f3fbdebe288635",
         "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
       },
-      "plan": "c3eaf97cbc6515501b4f2ea9ad1102b9d1977bc0c66720c49979142ef951b3a4"
+      "plan": "f9649ce461311ad48c597f0e0f71c95af732c0845d723effd5b900dfec160af6"
     },
     "inkling mma": {
       "refused": "MODEL/config.json: a save of experts stacked in one tensor a layer, which the packer does not write yet"
@@ -512,29 +512,29 @@
     "inkling i6": {
       "files": {
         "config.json": "77e1e8754162f26ca8fc6e1afdb5ff4dabad8ce9fe7f29313e4fdf6f2dbace73",
-        "glyd.json": "34cf66ba2258edd09b16c67a1c797f4043da4dc3fb56ffdd9e7d7f0f1bffe2ff",
-        "model.safetensors": "1b7f5abca534bfa894a8498577a8262ebc2a3ac2541df5bb088b74539e47df05",
+        "glyd.json": "d479bf8eaeac10b6bb250c6cfdc4dfbd693eb72e8b69827624a708403e68e6cb",
+        "model.safetensors": "4cfce8fe2ab5107fc9c924a510b2301c46969c41c8dc0742d70bef1b477827f3",
         "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
       },
-      "plan": "8417fc64e85472e1984e2dbc98629c076283eabdffc9642c8e2038e084c037c6"
+      "plan": "54184930990d288b173794891aa1103aa06fd911130efb1d1914b22132e029a7"
     },
     "inkling i5": {
       "files": {
         "config.json": "77e1e8754162f26ca8fc6e1afdb5ff4dabad8ce9fe7f29313e4fdf6f2dbace73",
-        "glyd.json": "46c87ebc54068ca15f0c340e8a4c0f46e989463f2c1355d7168dc0d3be8e9fbc",
-        "model.safetensors": "15674f2b203722de1a57847d73081198ea81cdc81f203d1a04ee7e5755781bf7",
+        "glyd.json": "ac985b0722dead078ec892a1951403a18c1f6e51f769eec82bafcd93f4958b8d",
+        "model.safetensors": "2a48c349af2f153690fb19ccc8916cdb22c1af24b90b5d529e75ec24c9ad5421",
         "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
       },
-      "plan": "8417fc64e85472e1984e2dbc98629c076283eabdffc9642c8e2038e084c037c6"
+      "plan": "54184930990d288b173794891aa1103aa06fd911130efb1d1914b22132e029a7"
     },
     "inkling i4": {
       "files": {
         "config.json": "77e1e8754162f26ca8fc6e1afdb5ff4dabad8ce9fe7f29313e4fdf6f2dbace73",
-        "glyd.json": "5d54fa8e307f3c324a8ef61a9881ea77a07e570e020508acc8e471d4b1d945b3",
-        "model.safetensors": "31e0ba61f736391389c86b3e931442691f8c514854bd2788113236bf93983598",
+        "glyd.json": "2f25c543b398c0509108f925ee9b708ce9ad3956e2cb23ed72c38c254d394727",
+        "model.safetensors": "88171502398de463684ecccae4e7a4362b57ed5724bfd8174a7d3406128279d5",
         "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
       },
-      "plan": "8417fc64e85472e1984e2dbc98629c076283eabdffc9642c8e2038e084c037c6"
+      "plan": "54184930990d288b173794891aa1103aa06fd911130efb1d1914b22132e029a7"
     },
     "inkling i4x": {
       "refused": "model.llm.layers.0.attn.wq_du + model.llm.layers.0.attn.wk_dv + model.llm.layers.0.attn.wv_dv + model.llm.layers.0.attn.wr_du: not a checkpoint trained to four bits (no codes times a scale give its weights bit for bit)"
@@ -542,11 +542,11 @@
     "inkling i3": {
       "files": {
         "config.json": "77e1e8754162f26ca8fc6e1afdb5ff4dabad8ce9fe7f29313e4fdf6f2dbace73",
-        "glyd.json": "6678356ec0c76ecd01e316865aaaf33c88b8724d1f2c83b8d32f203b964d3d95",
-        "model.safetensors": "279d4b3bbf6c190b34087a8429ae5a49b2d45892e7e568314923d1a7c68513fb",
+        "glyd.json": "1aaa7929901eba0eeef3330cd3577c14320865e4ae79fd7f3534ff5ab56f5037",
+        "model.safetensors": "2910f5eb2d1fdfc997e5db1e4e09d799e15a131fb36ca941ef74c3be29166718",
         "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
       },
-      "plan": "8417fc64e85472e1984e2dbc98629c076283eabdffc9642c8e2038e084c037c6"
+      "plan": "54184930990d288b173794891aa1103aa06fd911130efb1d1914b22132e029a7"
     },
     "intern mma": {
       "refused": "MODEL/config.json: the packer saves Qwen3.5 in the mma layout at no level (its penguin is the release's own files, read as stored)"
@@ -597,10 +597,10 @@
     "Qwen/Qwen3.5-35B-A3B": "3b2f52ff44edcfd00fd17e8f59b7f88bf840f0552f2aadeb8a4db087ba605306",
     "Qwen/Qwen3.8-27B": "9b9acb76923ef4c11997b7200316bfb69ff8b29526ea958a879087ce44eb49e6",
     "Qwen/Qwen3.8-2.4T-A95B": "4f6588d24f5064acac92faf11d5e9f944b665f394a01542883c56f80eabd6050",
-    "nemotron_h_config.json i6": "60ea66b502b5af055f7a2f23c83f2e5857b7aa5e2687896a36dff492c1ad0df1",
-    "nemotron_h_config.json i5": "375e44012cb7f2cb01ffa1747bf865f636a2192b1b4fc86ca37ae050cc6ad5f7",
-    "nemotron_h_config.json i4": "9a992a894d415b2fa784df1a8e5395a9f2d822524b4d3afaaf5ea7a39a5682ad",
-    "nemotron_h_config.json i3": "bd25352b48f5ce0dc068c9c0e95969f371e52d7178fed6e9e1d9ee1bd63bbe0d",
+    "nemotron_h_config.json i6": "36fbb75c25e5f8863e31078d2295c3fd8d6c23ce5b3609c2e4a00e87d4457090",
+    "nemotron_h_config.json i5": "d12de7703d45adc020374b933aa19af18793fcd4a0a140ef1321d605feb88632",
+    "nemotron_h_config.json i4": "30b5517f6176ef101a5de526e77683b8b13e15f9313a5c4f92ff27fbe0178a30",
+    "nemotron_h_config.json i3": "f84de1b433b5d3e792c2bbd8e598b39e878999fb0db3e7b0f10d741f622c74a4",
     "glm5_next_config.json": "69c48ecb082be5f74f60aa28ff1dd2d70890300f644a6ba4a987cea6725692fa",
     "gemma4_12b_config.json": "6ee8943aa04d68451a9b2395e0ee2348fd205c1a337e6902591ce99484239f04"
   }
