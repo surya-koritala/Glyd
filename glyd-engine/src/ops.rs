@@ -1759,18 +1759,21 @@ mod tests {
         assert_eq!(life.drain(Duration::from_millis(10)), 0);
     }
 
-    /// The scrape has every family the operator is promised, each with its HELP and TYPE, and its lines read as Prometheus's text format.
+    /// The scrape has every family the operator is promised, each with its HELP and TYPE, and its lines read as Prometheus's text format. The figures are a model's of its own: the
+    /// process's are written by every other test's scheduler as they run beside this one.
     #[test]
     fn a_scrape_has_the_promised_families_in_the_text_format() {
         let life = Life::default();
-        request("/v1/chat/completions");
-        refused(401);
-        figures().ttft.observe(0.2);
-        figures().token_gap.observe(0.01);
-        figures().kv_pages.store(100, Relaxed);
-        figures().kv_blocks.store(2048, Relaxed);
-        figures().kv_pages_held.store(25, Relaxed);
-        let text = render(&State { model: "Qwen/Qwen3-8B", ready: true, life: &life, engine: true });
+        let rt = crate::runtime::context::Context::new();
+        let f = &rt.figures;
+        f.request("/v1/chat/completions");
+        f.refused(401);
+        f.ttft.observe(0.2);
+        f.token_gap.observe(0.01);
+        f.kv_pages.store(100, Relaxed);
+        f.kv_blocks.store(2048, Relaxed);
+        f.kv_pages_held.store(25, Relaxed);
+        let text = render_of(&rt, &State { model: "Qwen/Qwen3-8B", ready: true, life: &life, engine: true });
         for name in [
             "glyd_build_info",
             "glyd_ready",
@@ -1813,23 +1816,20 @@ mod tests {
             "{text}"
         );
         // (a 503's reason is its limit's, where the caller says it)
-        refused_for(503, "draining");
-        assert!(
-            render(&State { model: "m", ready: true, life: &life, engine: true }).contains("glyd_requests_refused_total{code=\"503\",reason=\"draining\"} ")
-        );
+        f.refused_for(503, "draining");
+        assert!(render_of(&rt, &State { model: "m", ready: true, life: &life, engine: true })
+            .contains("glyd_requests_refused_total{code=\"503\",reason=\"draining\"} "));
         // (#203: the cache's shape for a router's prefix index, and the host tier's room in tokens once it holds a block to size it by)
         assert!(text.contains("glyd_cache_config_info{block_size=\"16\",num_gpu_blocks=\"2048\"} 1\n"), "{text}");
-        let h = &figures().kv_host;
-        let before = (h.limit.load(Relaxed), h.held.load(Relaxed), h.blocks.load(Relaxed));
+        let h = &f.kv_host;
         (h.limit.store(1 << 30, Relaxed), h.held.store(8 << 20, Relaxed), h.blocks.store(4, Relaxed));
-        let with_tier = render(&State { model: "m", ready: true, life: &life, engine: true });
-        (h.limit.store(before.0, Relaxed), h.held.store(before.1, Relaxed), h.blocks.store(before.2, Relaxed));
+        let with_tier = render_of(&rt, &State { model: "m", ready: true, life: &life, engine: true });
         // (a block of 2 MiB: 512 of them in 1 GiB, 16 tokens each)
         assert!(with_tier.contains("glyd_kv_offload_config_info{cpu_kv_cache_size_tokens=\"8192\"} 1\n"), "{with_tier}");
         assert!(text.contains("glyd_build_info{version=\"") && text.contains("model=\"Qwen/Qwen3-8B\""), "{text}");
         assert!(text.contains("glyd_ready 1\n") && text.contains("glyd_draining 0\n"), "{text}");
         life.begin_drain();
-        let text = render(&State { model: "m", ready: true, life: &life, engine: true });
+        let text = render_of(&rt, &State { model: "m", ready: true, life: &life, engine: true });
         assert!(text.contains("glyd_ready 0\n") && text.contains("glyd_draining 1\n"), "{text}");
         // every line is a comment or `name{labels} number`
         for l in text.lines().filter(|l| !l.starts_with('#')) {
