@@ -803,10 +803,14 @@ fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
         assert_eq!((&g.head, g.guesses, p.guesses, g.work - p.work), (&Head::None, room, 0, room), "{users} users");
         assert_eq!((g.users, g.context, g.kv), (p.users, p.context, p.kv), "{users} users: the card has the room beside them");
         with.push(g.work);
-        // (its own draft head follows the sequences: a guess not kept is left with the place its states are in, so the plan has places and no room for a round. Never both)
+        // (its own draft head follows the sequences: a guess not kept is left with the place its states are in, or, where several sequences' rows are held beside their states, with the
+        // sequence's length, so the plan has places or the rows' room and no room for a round. Never both)
         let (h, p) = (load(&wren, "h100", &["--users", users]), load(&wren, "h100", &["--users", users, "--no-draft"]));
         let head = h.head.held().unwrap_or_else(|| panic!("{users} users: {}", h.text()));
-        assert_eq!((h.guesses, h.work, p.guesses, head.place), (0, p.work, 0, 153_944_064), "{users} users");
+        let (n, state) = (users.parse::<u64>().unwrap(), 153_944_064);
+        assert_eq!((h.guesses, h.work, p.guesses, head.place), (0, p.work, 0, if n == 1 { state } else { 0 }), "{users} users");
+        assert_eq!((head.rings > 0, head.rings % n), (n > 1, 0), "{users} users: {head:?}");
+        assert!(head.rings < head.places as u64 * state / 2, "{users} users: the held rows take less than the places: {head:?}");
         assert!(head.places > 0 && h.gpu_total() <= h.free, "{users} users: {h:?}");
     }
     assert!(with.windows(2).all(|w| w[0] == w[1]), "one room, whatever the users: {with:?}");

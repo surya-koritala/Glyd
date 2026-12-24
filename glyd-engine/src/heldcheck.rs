@@ -229,13 +229,15 @@ fn replies(e: &mut Dyn, users: usize, ahead: bool, back: Back) -> Result<(Vec<Go
     replies_of(e, users, false, ahead, back, Guessed::No).map(|(got, n, _)| (got, n))
 }
 
-/// `replies`, their tokens guessed ahead; and the rows that carried guesses, the tokens guessed and those kept. `once`: no more requests than users and all of them at the start, so that every prompt is
-/// read before a token is guessed.
+/// `replies`, their tokens guessed ahead; and the rows that carried guesses, the tokens guessed and those kept. `once`: no more requests than users and all of them at the start, their prompts together
+/// no more than a pass reads, so that every prompt is read in the first step, before a token is guessed.
 fn replies_of(e: &mut Dyn, users: usize, once: bool, ahead: bool, back: Back, from: Guessed) -> Result<(Vec<Got>, u64, [u64; 3])> {
     let vocab = e.desc().vocab as u32;
     let lens = [9usize, 70, 23, 130, 41, 17, 33, 64, 65, 12, 100];
+    let pass = step(e)?.chunk();
+    let len = |i: usize| if once { pass / users - i % 3 } else { lens[i % lens.len()] + i / lens.len() };
     let asks: Vec<Ask> = (0..if once { users } else { 2 * users + 1 })
-        .map(|i| Ask::new(user_prompt(i, lens[i % lens.len()] + i / lens.len(), vocab), 24 + 5 * (i % 7), At::Round(if once { 0 } else { i })))
+        .map(|i| Ask::new(user_prompt(i, len(i), vocab), 24 + 5 * (i % 7), At::Round(if once { 0 } else { i })))
         .collect();
     let mut s = Sched::new(step(e)?, users).keeping(false).recording(true).overlapping(ahead);
     if let Guessed::From(known) = from {
@@ -667,7 +669,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
                     ),
                 );
             }
-            // (every prompt read at the start, in steps no guess has changed; then steps of so few rows that each has the bits of its own pass)
+            // (every prompt read whole in the first step, which no guess has changed; then steps of so few rows that each has the bits of its own pass)
             if small || planted || !guess.rows_exact() {
                 continue;
             }
@@ -676,14 +678,14 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
                 let was = guess.held_done();
                 let (got, _, [_, guessed, kept]) = replies_of(&mut guess, users, true, ahead, Back::No, Guessed::From(&want))?;
                 let ((again, wrote), n) = (since(&guess, &was), differ(&want, &got));
-                let (is, cuts) = (guess.held_done(), want.iter().zip(&got).all(|(a, b)| a.cuts == b.cuts));
+                let (is, cuts) = (guess.held_done(), want.iter().zip(&got).all(|(a, b)| a.cuts.len() == 1 && a.cuts == b.cuts));
                 let (refused, turned) = (is.refused - was.refused, is.turned - was.turned);
                 say(
                     n == 0 && cuts && kept > 0 && refused > 0 && turned > 0 && again > 0 && wrote > 0,
                     format!(
                         "{users} replies at once, guessed ahead{}, against the replies without guesses: {n} differ{}; {guessed} guesses, {kept} of them kept, {refused} refused; {turned} times from a step with guesses to one without or back with rows held at both, {again} rows run again, states written {wrote} times",
                         if ahead { " and the steps without guesses launched ahead" } else { "" },
-                        if cuts { "" } else { ", their prompts not read in the same steps" },
+                        if cuts { ", every prompt read whole in the first step" } else { ", their prompts not each read whole in the first step" },
                     ),
                 );
             }
