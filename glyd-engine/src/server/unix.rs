@@ -450,12 +450,12 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     /// A folder only its owner can enter, in the system's temporary folder (or `/tmp`, where the chain above the temporary folder is one a socket may not be
-    /// made under: a folder of the group that its owner's umask made).
+    /// made under: a folder of the group that its owner's umask made). Its name is short: macOS's temporary folder takes 57 of the 103 bytes a socket's path may have.
     pub(crate) fn private_dir(tag: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
         let base = std::env::temp_dir();
         let base = if checked_folder(&base).is_ok() { base } else { PathBuf::from("/tmp") };
-        let d = base.join(format!("glyd-uds-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let d = base.join(format!("gl-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
         // (by its real path, as the server names its socket: macOS's temporary folder is under /var, a link to /private/var)

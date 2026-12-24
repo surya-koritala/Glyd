@@ -1127,22 +1127,26 @@ pub(crate) fn first_top(v: &Value) -> Option<Vec<Value>> {
 /// Each of `count` prefixes of `text` (`prefixes`) as a raw completion of one token at temperature 0, its top 20 log-probabilities: rows of [token, logprob] pairs. A prefix that fails is an empty row.
 pub(crate) fn next_token_rows_of(agent: &crate::net::Client, url: &str, model: &str, text: &str, count: usize) -> Value {
     let (cuts, first, step) = prefixes(text, count);
-    let rows: Vec<Value> = cuts
-        .iter()
+    let mut rows = next_token_rows_after(agent, url, model, cuts.iter().map(|p| json!(p)));
+    (rows["words_first"], rows["words_step"]) = (json!(first), json!(step));
+    rows
+}
+
+/// The next token after each prompt (a text, or its token ids) as a plain completion at temperature 0, its top 20 log-probabilities: rows of [token, logprob] pairs. A prompt that fails is an empty row.
+pub(crate) fn next_token_rows_after(agent: &crate::net::Client, url: &str, model: &str, prompts: impl Iterator<Item = Value>) -> Value {
+    let rows: Vec<Value> = prompts
         .map(|p| {
             let body = json!({"model": model, "prompt": p, "max_tokens": 1, "temperature": 0, "logprobs": TOP});
-            let pairs = agent
-                .post(&format!("{url}/v1/completions"))
-                .and_then(|r| r.header("Content-Type", "application/json").send(body.to_string()))
-                .ok()
-                .and_then(|mut r| r.body_mut().read_to_string().ok())
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| first_top(&v))
-                .unwrap_or_default();
-            Value::Array(pairs)
+            Value::Array(post_json(agent, &format!("{url}/v1/completions"), &body).and_then(|v| first_top(&v)).unwrap_or_default())
         })
         .collect();
-    json!({"prefixes": rows.len(), "top": TOP, "words_first": first, "words_step": step, "rows": rows})
+    json!({"prefixes": rows.len(), "top": TOP, "rows": rows})
+}
+
+/// The JSON a server answers to a JSON body, None where it refuses or cannot be reached.
+pub(crate) fn post_json(agent: &crate::net::Client, url: &str, body: &Value) -> Option<Value> {
+    let r = agent.post(url).and_then(|r| r.header("Content-Type", "application/json").send(body.to_string()));
+    r.ok().and_then(|mut r| r.body_mut().read_to_string().ok()).and_then(|t| serde_json::from_str(&t).ok())
 }
 
 /// KL(reference || candidate) over the reference's top tokens and the rest as one bin, for one prefix; the candidate's probability of a token it did not list is its smallest listed one.
@@ -1167,8 +1171,12 @@ fn kl_row(reference: &[(String, f64)], cand: &[(String, f64)]) -> Option<(f64, b
     Some((kl.max(0.0), best(reference) == best(cand)))
 }
 
+/// A row's likeliest `TOP` tokens, the likeliest first. A server that lists a prompt's own next token beside the likeliest ones sends one entry more, often far less likely: it is not the list's end.
 fn pairs_of(row: &Value) -> Vec<(String, f64)> {
-    row.as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_f64()?))).collect()
+    let mut v: Vec<(String, f64)> = row.as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_f64()?))).collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v.truncate(TOP);
+    v
 }
 
 /// The candidate's next-token rows against the reference's: mean and largest KL, and at how many prefixes the best token is the reference's.
@@ -1743,6 +1751,20 @@ mod tests {
         // a failed prefix (an empty row) is left out, not counted as agreement
         let c = json!({"rows": [json!([]), row(&lp(&[0.4, 0.3, 0.1, 0.1]))]});
         assert_eq!(kl_vs_ref(&a, &c)["prefixes"], 1);
+    }
+
+    #[test]
+    fn a_prompts_own_token_listed_past_the_likeliest_is_not_the_lists_end() {
+        // (twenty tokens each, the last of the two lists another one; then the same lists with an unlikely 21st entry, in the middle of the one and at the end of the other)
+        let twenty =
+            |last: &str| (0..TOP).map(|i| json!([if i + 1 < TOP { format!("t{i}") } else { last.to_string() }, -1.0 - 0.2 * i as f64])).collect::<Vec<_>>();
+        let (a, b) = (twenty("x"), twenty("y"));
+        let (mut a21, mut b21) = (a.clone(), b.clone());
+        a21.insert(7, json!(["own", -19.0]));
+        b21.push(json!(["own", -23.0]));
+        let kl = |a: &[Value], b: &[Value]| kl_vs_ref(&json!({"rows": [a]}), &json!({"rows": [b]}));
+        assert!(kl(&a, &b)["mean"].as_f64().unwrap() > 0.0);
+        assert_eq!(kl(&a21, &b21), kl(&a, &b));
     }
 
     #[test]

@@ -26,8 +26,6 @@ pub(crate) struct GateNormed {
 pub(crate) struct KernQx {
     hc_norm: crate::kt::qx_hc_norm,
     rows: RowKern,
-    hc_mix: crate::kt::qx_hc_mix,
-    hc_post: crate::kt::qx_hc_post,
     gnorm: crate::kt::qx_gnorm_sig,
     ple_gate: crate::kt::qx_ple_gate,
     ple_conv: crate::kt::qx_ple_conv,
@@ -77,8 +75,6 @@ impl KernQx {
         Ok(KernQx {
             hc_norm: dev.typed()?,
             rows: RowKern::load(dev)?,
-            hc_mix: dev.typed()?,
-            hc_post: dev.typed()?,
             gnorm: dev.typed()?,
             ple_gate: dev.typed()?,
             ple_conv: dev.typed()?,
@@ -101,23 +97,14 @@ impl KernQx {
         })
     }
 
-    /// xn [n, hc d] = each of the hc streams of x [n, hc, d] normed, times (1 + w).
+    /// xn [n, hc d] = x [n, hc, d], its rms over each row's hc d values (a draft head's input: the model's last streams normed as one vector), times (1 + w).
     ///
     /// # Safety
     /// Live device buffers of the sizes the kernels read and write (their comments in kernels/qwen4x.cu).
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn hc_norm(&self, s: Stream, x: u64, w: u64, xn: u64, n: usize, d: usize, eps: f32, hc: usize) -> Result<()> {
-        self.norm4(s, x, w, xn, n, d, eps, false, hc)
-    }
-
-    /// The same, the rms over each row's hc d values where `whole` (a draft head's input: the model's last streams normed as one vector).
-    ///
-    /// # Safety
-    /// As `hc_norm`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn norm4(&self, s: Stream, x: u64, w: u64, xn: u64, n: usize, d: usize, eps: f32, whole: bool, hc: usize) -> Result<()> {
         streams_fit(d, hc)?;
-        launch!(self.hc_norm, [n as u32, 1, 1], [256 * hc as u32, 1, 1], s; x, w, xn, d as i32, eps, whole as i32, hc as i32)
+        launch!(self.hc_norm, [n as u32, 1, 1], [256 * hc as u32, 1, 1], s; x, w, xn, d as i32, eps, hc as i32)
     }
 
     /// y = silu(y / hc) in place, `count` values.
@@ -126,25 +113,6 @@ impl KernQx {
     /// As `hc_norm`.
     pub(crate) unsafe fn silu4(&self, s: Stream, y: u64, count: usize, hc: usize) -> Result<()> {
         self.rows.run(s, &Rows::new(lists::MEAN_SILU, 1, count as i32).num(0, hc as f32).slot(0, y, 0))
-    }
-
-    /// h [n, d] = the gated mean of the hc normed streams; inj [n, hc] fp32 from the inject product injl [n, hc] where given (0: none).
-    ///
-    /// # Safety
-    /// As `hc_norm`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn hc_mix(&self, s: Stream, gw: u64, xn: u64, injl: u64, h: u64, inj: u64, n: usize, d: usize, hc: usize) -> Result<()> {
-        streams_fit(d, hc)?;
-        launch!(self.hc_mix, [n as u32, (d as u32).div_ceil(256), 1], [256, 1, 1], s; gw, xn, injl, h, inj, d as i32, hc as i32)
-    }
-
-    /// x [n, hc, d] += o [n, d] times each stream's weight inj [n, hc].
-    ///
-    /// # Safety
-    /// As `hc_norm`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn hc_post(&self, s: Stream, x: u64, o: u64, inj: u64, n: usize, d: usize, hc: usize) -> Result<()> {
-        launch!(self.hc_post, [n as u32, (d as u32).div_ceil(256), 1], [256, 1, 1], s; x, o, inj, d as i32, hc as i32)
     }
 
     /// The GDN's gated norm with the sigmoid gate, in place: core [n, nv 128], z rows zs apart, w bf16 [128].

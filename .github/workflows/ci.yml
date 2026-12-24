@@ -1943,7 +1943,8 @@ jobs:
           if-no-files-found: ignore
       - name: The workspace back to the runner's user
         if: always()
-        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP" 2> /dev/null || echo 1000:1000)" "$GITHUB_WORKSPACE" || true
+        # (the temp folder too: the runner empties it as its user before the next job, and leaves what it cannot)
+        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP" 2> /dev/null || echo 1000:1000)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" || true
 
   # Starlings (starlings/crates, members of this workspace; edition 2024, rustfmt defaults from starlings/rustfmt.toml): formatting (its fuzz crate too), clippy, the tests on Linux x86_64 and the
   # dependency policy of the whole workspace and of the fuzz crate. The gate's where a change touches starlings/ (a pull request's or main's). Every OS, the Windows partitions and the daemon lifecycle
@@ -2156,6 +2157,12 @@ jobs:
           shared-key: platform-${{ matrix.os }}-release
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # (macOS wakes sleeping threads in groups to save power: on GitHub's virtual machine a sleep of 10 ms took 36 ms in the median and 60 at the most, and 10
+      # to 11 with the grouping off, 2026-12-24. The tests hold clients and steps to pauses of that size)
+      - name: Sleeps end on time (GitHub's macOS)
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
+        shell: bash
+        run: sudo sysctl kern.timer.coalescing_enabled=0
       - name: Build the program and the store
         shell: bash
         run: cargo build --profile ci -p glyd --bin glyd && cargo build --profile ci -p glyd-store

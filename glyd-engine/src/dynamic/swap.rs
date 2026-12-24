@@ -90,8 +90,9 @@ pub(super) struct Swap {
     loading: Vec<Loading>,
     /// Images whose copy back was waited for where the store was not at hand (a slot emptied while it was copied back): let go at the next call that has it.
     freed: Vec<u64>,
-    /// The parts of the copies out not yet seen done, in the order they run: each one's fence (2 ticket, then 2 ticket + 1) and the event after it.
+    /// The parts of the copies out not yet seen done, in the order they run: each one's fence (`Fences`) and the event after it.
     outs: VecDeque<(u64, Ev)>,
+    fences: Fences,
     /// The slots swapped out whose states are not emptied yet (the copy's second part reads them), and that part's fence.
     unsettled: Vec<(usize, u64)>,
     /// Bytes copied either way and their seconds on the copy stream: the link's rate.
@@ -99,6 +100,24 @@ pub(super) struct Swap {
     secs: f64,
     /// Bytes copied out, and back (`Dyn::swap_moved`).
     moved: (usize, usize),
+    /// Copies back begun while a step or a copy of tables was queued (`Paged::queued`), for the check of their order.
+    #[cfg(feature = "dev")]
+    beside: usize,
+    /// Fences waited for that no copy of this engine's was given: an older count's, which hide a newer copy (a check holds them to none).
+    #[cfg(feature = "dev")]
+    strays: usize,
+}
+
+/// The fences of the copies out, two a copy (its first part's, then the whole's), each larger than every one before it. The engine counts them itself: the blocks keep a fence until
+/// they are taken again, and an image's number begins again with each scheduler's store, so that fences made of it could be smaller than one a block still has from the store before.
+#[derive(Default)]
+struct Fences(u64);
+
+impl Fences {
+    fn next(&mut self) -> (u64, u64) {
+        self.0 += 2;
+        (self.0 - 1, self.0)
+    }
 }
 
 impl Swap {
@@ -110,15 +129,24 @@ impl Swap {
             loading: Vec::new(),
             freed: Vec::new(),
             outs: VecDeque::new(),
+            fences: Fences::default(),
             unsettled: Vec::new(),
             bytes: 0.0,
             secs: 0.0,
             moved: (0, 0),
+            #[cfg(feature = "dev")]
+            beside: 0,
+            #[cfg(feature = "dev")]
+            strays: 0,
         })
     }
 
     /// Stream `s` made to wait for the part of a copy out whose fence is `f`, and so for the parts before it (one stream runs them in order), where it is not done yet.
     fn wait_fence(&mut self, f: u64, s: Stream) -> Result<()> {
+        #[cfg(feature = "dev")]
+        {
+            self.strays += (f > self.fences.0) as usize;
+        }
         while let Some((_, ev)) = self.outs.front() {
             if !ev.done()? {
                 break;
@@ -381,9 +409,8 @@ impl Dyn {
         }
         end.record(s)?;
         out.record(s)?;
-        // (the image's number, which grows with each image the store holds: the fences are in the order the copies run)
         let ticket = at.id;
-        let (f0, f1) = (2 * ticket, 2 * ticket + 1);
+        let (f0, f1) = sw.fences.next();
         if crate::tune!("GLYD_ENGINE_SWAP_HOLD").is_some_and(|v| v == "1") {
             // (the next step waits for the whole copy)
             end.wait(self.dev.stream)?;
@@ -545,7 +572,12 @@ impl Dyn {
         if self.snap_n.len() > slot {
             self.snap_n[slot] = img.mark;
         }
-        self.upload_tables(slot)?;
+        #[cfg(feature = "dev")]
+        {
+            sw.beside += self.paged.as_ref().is_some_and(|pg| pg.queued) as usize;
+        }
+        // (on the engine's stream, after what was queued there before: the slot may be one a finished sequence left this round, whose emptied table is still to be copied)
+        self.upload_tables_queued(slot)?;
         sw.moved.1 += moved;
         sw.loading.push(Loading { slot, at, began, done, moved });
         Ok(Some(img.n))
@@ -622,13 +654,11 @@ impl Dyn {
     }
 
     /// The engine's stream made to wait for the copies out that still read the blocks taken since the last call (`Pages::take_fence`): before the step that writes them.
-    /// And the named blocks taken since are noted as owed to the host tier where it is on (`host_note`, #569): the step that writes one copies it first
-    /// (`host_before`), and whatever else writes a block taken copies all that is owed before it does (`host_out`: a shared start's copy, a swap's copy back, a
-    /// copy back from the tier, the 12-bit pools' clearing). What is owed is copied here for as long as the step before still runs (`host_spare`: a pass's
-    /// worth at most), so that a long prompt's passes each copy the blocks the next takes beside the pass in flight.
+    /// And the named blocks taken since are noted as owed to the host tier where it is on (`host_note`, #569): they are sent before the step that writes one
+    /// (`host_before`), and before whatever else writes a block taken (`host_out`: a shared start's copy, a swap's copy back, a copy back from the tier, the
+    /// 12-bit pools' clearing).
     pub(super) fn fence_wait(&mut self) -> Result<()> {
         self.host_note()?;
-        self.host_spare(self.chunk / BLOCK)?;
         let Some(pg) = self.paged.as_mut() else { return Ok(()) };
         let f = pg.pages.take_fence();
         match self.swap.as_mut() {
@@ -660,9 +690,44 @@ impl Dyn {
         self.swap.as_ref().map_or(Ok(()), Swap::sync)
     }
 
+    /// The copies back begun so far while a step or a copy of tables was queued.
+    #[cfg(feature = "dev")]
+    pub(crate) fn swaps_beside(&self) -> usize {
+        self.swap.as_ref().map_or(0, |sw| sw.beside)
+    }
+
+    /// The fences waited for so far that no copy of this engine's was given.
+    #[cfg(feature = "dev")]
+    pub(crate) fn swap_strays(&self) -> usize {
+        self.swap.as_ref().map_or(0, |sw| sw.strays)
+    }
+
     /// The bytes swapped out and back so far.
     #[cfg(feature = "dev")]
     pub(crate) fn swap_moved(&self) -> (usize, usize) {
         self.swap.as_ref().map_or((0, 0), |sw| sw.moved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pages::Pages;
+    use super::Fences;
+
+    /// Two schedulers on one engine, one after the other, the second with fewer copies out than the first: blocks of both are taken together, and the fence they say is the
+    /// second's, whose copy may still run.
+    #[test]
+    fn a_later_scheduler_s_copy_is_the_one_waited_for() {
+        let (mut fences, mut p) = (Fences::default(), Pages::new(&[4], &[None], 2, 1024));
+        // the first scheduler's third copy reads one of the three blocks
+        let first = [fences.next(), fences.next(), fences.next()][2];
+        assert!(p.grow(0, 16));
+        p.release_fenced(0, |_, _| first.1);
+        // the second's first copy reads the two others
+        let second = fences.next();
+        assert!(p.grow(1, 32) && p.take_fence() == 0);
+        p.release_fenced(1, |_, b| if b == 0 { second.0 } else { second.1 });
+        assert!(p.grow(0, 48));
+        assert_eq!(p.take_fence(), second.1);
     }
 }

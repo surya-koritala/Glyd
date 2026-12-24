@@ -232,6 +232,8 @@ pub mod store;
 /// A model's weights read from the Hub, a bucket or a web server as it loads, with no copy on this computer's disk (`--load-mode stream`).
 pub mod stream;
 pub mod support;
+#[cfg(feature = "dev")]
+pub mod swapcheck;
 pub mod term;
 pub mod tiering;
 pub mod tok;

@@ -265,20 +265,26 @@ mod tests {
         let mut f = Fake::new(64, 32);
         f.decode_delay = std::time::Duration::from_millis(20);
         let addr = crate::server::tests::serve_fake_in(f, None, 1, false, None, &[], rt.clone());
+        let ask = |prompt: &str| {
+            let asked = std::time::Instant::now();
+            let body = format!(r#"{{"prompt":"{prompt}","max_tokens":8,"temperature":0}}"#);
+            let (code, reply) = crate::server::tests::call(addr, "/v1/completions", &body);
+            assert_eq!(code, 200, "{reply}");
+            asked.elapsed()
+        };
+        let alone = ask(" w4 w5 w6");
         let t = std::time::Instant::now();
         let bench = std::thread::spawn(move || post(addr, "", true));
         std::thread::sleep(std::time::Duration::from_millis(150));
-        let asked = std::time::Instant::now();
-        let (code, reply) = crate::server::tests::call(addr, "/v1/completions", r#"{"prompt":" w1 w2 w3","max_tokens":8,"temperature":0}"#);
-        let waited = asked.elapsed();
-        assert_eq!(code, 200, "{reply}");
+        let waited = ask(" w1 w2 w3");
         let (code, body) = bench.join().unwrap();
         let took = t.elapsed();
         assert_eq!(code, 200, "{body}");
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         let rounds = v["rounds"].as_array().unwrap();
         assert!(rounds.len() < 2 && rounds.last().unwrap()["yielded"] == true, "{body}");
-        // (the benchmark's whole run is 2 rounds of 32 steps of 20 ms at least; the user's 8 tokens are about 160 ms, past the one step it may share)
-        assert!(waited < std::time::Duration::from_millis(1000), "the user waited {waited:?} (the benchmark took {took:?}): {body}");
+        // (the benchmark's whole run is 2 rounds of 32 steps at least, 8 times the user's 8 tokens; the user's are held to what they take with no benchmark, on this machine)
+        let most = 4 * alone + std::time::Duration::from_millis(200);
+        assert!(waited < most, "the user waited {waited:?}, {alone:?} with no benchmark (the benchmark took {took:?}): {body}");
     }
 }

@@ -38,6 +38,9 @@ pub(super) struct Paged {
     tabs: Vec<Buf>,
     tlen: usize,
     pub(super) rows: Option<RowTabs>,
+    /// Whether a step launched ahead or a copy of tables was queued since `Dyn::upload_tables` last waited, for the check of the order of the two (`Dyn::swaps_beside`).
+    #[cfg(feature = "dev")]
+    pub(super) queued: bool,
 }
 
 /// The block tables of a pass's rows that decode, one token of a sequence each (as SGLang's decode backend takes a batch's every sequence in one
@@ -1649,7 +1652,15 @@ impl Dyn {
         // (a row a sample of the head: with drafts, more than a sequence each)
         let rows = self.row_tabs_for(&group, windows.len(), users.max(self.head_room().min(64)), tlen)?;
         let counts: Vec<u32> = blocks.iter().map(|&b| (b + 1) as u32).collect();
-        self.paged = Some(Paged { pages: Pages::covering(&counts, &keep, &covers, users, self.ctx), group, tabs, tlen, rows });
+        self.paged = Some(Paged {
+            pages: Pages::covering(&counts, &keep, &covers, users, self.ctx),
+            group,
+            tabs,
+            tlen,
+            rows,
+            #[cfg(feature = "dev")]
+            queued: false,
+        });
         self.rgraphs.clear();
         self.pieces.clear();
         // (sequence 0's graph again, on the pools and its tables)
@@ -1852,11 +1863,18 @@ impl Dyn {
         (rt.states_at() + 8 * i as u64, 2 * rt.nst)
     }
 
-    /// The entries of sequence `slot`'s tables changed since they were last copied, copied to the GPU (nothing runs on them then: the steps before have been waited for);
-    /// the next step after the copies out that still read the blocks taken (`fence_wait`).
+    /// The entries of sequence `slot`'s tables changed since they were last copied, copied to the GPU past the engine's stream; the next step after the copies out that still
+    /// read the blocks taken (`fence_wait`). The stream is waited for first, whoever calls and whatever a step that failed left on it: a copy of the same entries queued before
+    /// (a finished sequence's, emptied) would otherwise land after this one, and the step would run on a table without the sequence's blocks. `upload_tables_queued` keeps that
+    /// order with no wait.
     pub(super) fn upload_tables(&mut self, slot: usize) -> Result<()> {
+        self.dev.sync()?;
         self.fence_wait()?;
         let Some(pg) = &mut self.paged else { return Ok(()) };
+        #[cfg(feature = "dev")]
+        {
+            pg.queued = false;
+        }
         for g in 0..pg.pages.groups() {
             if let Some((lo, hi)) = pg.pages.take_dirty(slot, g) {
                 let v: Vec<i32> = pg.pages.table(slot, g)[lo..hi].iter().map(|&b| b as i32).collect();
@@ -2211,7 +2229,7 @@ impl Dyn {
     fn hidden_one_pass(&mut self, inputs: &[Vec<u32>], both_ways: bool) -> Result<Vec<Vec<f32>>> {
         let n: usize = inputs.iter().map(Vec::len).sum();
         let writes: Vec<(usize, usize, usize)> = inputs.iter().enumerate().map(|(s, t)| (s, 0, t.len())).collect();
-        self.host_before(&writes, false)?;
+        self.host_before(&writes)?;
         let (mut parts, mut pos, mut last, mut ropes, mut tokens) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (slot, t) in inputs.iter().enumerate() {
             parts.push(self.part_of(slot, tokens.len(), t.len(), 0)?);
@@ -2296,7 +2314,7 @@ impl Dyn {
     fn hidden_long(&mut self, slot: usize, tokens: &[u32]) -> Result<Vec<f32>> {
         self.select(slot)?;
         let (total, ch) = (tokens.len(), self.chunk.max(1));
-        self.host_before(&[(slot, 0, total)], false)?;
+        self.host_before(&[(slot, 0, total)])?;
         let bound = self.boundary();
         let keep: Vec<(super::Slot, usize, Buf)> = bound.iter().map(|&(s, w)| Ok((s, w, Buf::new(total * w * 2)?))).collect::<Result<_>>()?;
         let pos = Buf::new(4 * total)?;
@@ -2413,7 +2431,7 @@ impl Dyn {
         while at < total {
             let n = self.chunk.min(total - at);
             let chunk = &tokens[at..at + n];
-            self.host_before(&[(slot, self.n, n)], false)?;
+            self.host_before(&[(slot, self.n, n)])?;
             let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
             self.dev.sync()?;
             self.pos.write(0, &pos)?;
@@ -2959,6 +2977,9 @@ impl Dyn {
             return Ok(());
         }
         let from = self.states_in(t, place)?;
+        if self.named.lru.find(key, blk).is_none() {
+            self.host_states_leave(key)?;
+        }
         let Some(i) = self.named.lru.place(key, blk) else { return Ok(()) };
         self.fill_copy(i, |e, i| {
             for (j, &src) in from.iter().enumerate() {
@@ -3226,15 +3247,21 @@ impl Dyn {
 
     /// The entries of sequence `slot`'s tables changed since they were last copied, copied to the GPU on the stream from the room of the lane the next step takes (`Lanes`): after
     /// the steps queued before it, which read the tables as they were, and before the next step's work; no wait. Without lanes: `upload_tables` (the steps before waited for).
+    /// A slot's entries may be written in the lane's room twice or more before that step is launched (emptied, then filled again), with the first copy still queued. That copy may
+    /// then read the later entries, or some of them, which is harmless: the later copy is queued after it and writes all of those again, and the entries only the first one has
+    /// are left as it wrote them. No step reads the tables between the two: a launch moves on to the next lane, and a pass run to its end waits for the stream before it begins.
     pub(super) fn upload_tables_queued(&mut self, slot: usize) -> Result<()> {
         // (the copies out that still read the blocks taken: before the step that writes them)
         self.fence_wait()?;
         let s = self.dev.stream;
         let len = self.ctx.div_ceil(BLOCK);
         let (Some(pg), Some(lanes)) = (&mut self.paged, &mut self.lanes) else {
-            self.dev.sync()?;
             return self.upload_tables(slot);
         };
+        #[cfg(feature = "dev")]
+        {
+            pg.queued = true;
+        }
         let groups = pg.pages.groups();
         let lane = &mut lanes.lane[lanes.next];
         for g in 0..groups {
@@ -3244,8 +3271,8 @@ impl Dyn {
                 for (i, &b) in pg.pages.table(slot, g)[lo..hi].iter().enumerate() {
                     host[at + lo + i] = b as i32;
                 }
-                // SAFETY: the table's entries lo..hi of its device buffer (len entries), from the lane's pinned room at the same entries, which is not written again until
-                // this lane's next step is launched three steps on (its copies have run by then).
+                // SAFETY: the table's entries lo..hi of its device buffer (len entries), from the lane's pinned room at the same entries: the steps that took it
+                // before have run, and what is written there again before the next is launched is copied again (above).
                 unsafe {
                     crate::dev::copy_h2d_async(
                         pg.tabs[g].ptr + ((slot * pg.tlen + lo) * 4) as u64,
@@ -3341,6 +3368,10 @@ impl Dyn {
         unsafe {
             std::ptr::copy_nonoverlapping(pos.as_ptr(), ins, wide);
             std::ptr::copy_nonoverlapping(src.as_ptr(), ins.add(chunk), wide);
+        }
+        #[cfg(feature = "dev")]
+        if let Some(pg) = &mut self.paged {
+            pg.queued = true;
         }
         let gap = self.gap_begin()?;
         let e = self.big.mats[self.big.d.embed].packed_opt().map(|p| p.pack).ok_or_else(|| crate::ffi::Error("the embedding is not packed".into()))?;
@@ -4033,7 +4064,7 @@ impl ModelStep for Dyn {
             return err(format!("a chunk at {start} of sequence {slot}, which holds {}", self.seq_n(slot)));
         }
         let timed = super::prof::begin();
-        self.host_before(&[(slot, start, tokens.len())], last)?;
+        self.host_before(&[(slot, start, tokens.len())])?;
         let r = self.chunk_alone(slot, tokens, last)?;
         self.host_window()?;
         self.kv12_stepped();
@@ -4070,7 +4101,7 @@ impl ModelStep for Dyn {
                 return err(format!("a chunk at {} of sequence {}, which holds {}", j.start, j.pages[0], self.seq_n(j.pages[0] as usize)));
             }
         }
-        self.host_before(&jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())).collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
+        self.host_before(&jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())).collect::<Vec<_>>())?;
         let jobs: Vec<(usize, &[u32], bool)> = jobs.iter().map(|j| (j.pages[0] as usize, j.tokens, j.last)).collect();
         let timed = super::prof::begin();
         let r = self.pass(&jobs, 0)?;
@@ -4097,7 +4128,7 @@ impl ModelStep for Dyn {
         let (p, timed) = (StepProf::begin(), super::prof::begin());
         let n: usize = rows.iter().map(Row::heads).sum();
         let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
-        self.host_before(&writes.collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
+        self.host_before(&writes.collect::<Vec<_>>())?;
         let r = self.round_rows(rows, jobs);
         self.host_window()?;
         self.kv12_stepped();
@@ -4112,7 +4143,7 @@ impl ModelStep for Dyn {
         let _step = self.gap_step();
         let (p, timed) = (StepProf::begin(), super::prof::begin());
         let n: usize = rows.iter().map(Row::heads).sum();
-        self.host_before(&rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).collect::<Vec<_>>(), false)?;
+        self.host_before(&rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).collect::<Vec<_>>())?;
         let r = self.decode_rows(rows);
         self.host_window()?;
         self.kv12_stepped();
@@ -4177,7 +4208,7 @@ impl ModelStep for Dyn {
             return Ok(crate::sched::Launched { done: Some(ModelStep::round(self, rows, jobs)?), tag: 0 });
         }
         let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
-        self.host_before(&writes.collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
+        self.host_before(&writes.collect::<Vec<_>>())?;
         let l = self.queue_step(rows, jobs, asks, draws)?;
         self.host_window()?;
         Ok(l)
@@ -4654,6 +4685,9 @@ impl ModelStep for Dyn {
         let s = slot as usize;
         let n = self.seq_n(s);
         if upto > 0 && upto == n {
+            if let Some(pg) = &mut self.paged {
+                pg.pages.goes_on(s);
+            }
             return Ok(n);
         }
         let marked = self.snap_n.get(s).copied().filter(|&m| m > 0 && m <= upto);
@@ -4674,6 +4708,9 @@ impl ModelStep for Dyn {
         }
         if let Some(pg) = &mut self.paged {
             pg.pages.shrink(s, kept, chunk);
+            #[cfg(feature = "dev")]
+            super::pages::CUT_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            pg.pages.goes_on(s);
         }
         if !self.cuts() {
             let states = self.part_of(s, 0, 0, 0)?.states;
@@ -4733,8 +4770,8 @@ impl ModelStep for Dyn {
     fn host_block_bytes(&self) -> Option<usize> {
         self.host_bytes()
     }
-    fn host_spill(&mut self, on: bool) {
-        self.host_on(on);
+    fn host_spill(&mut self, limit: u64) {
+        self.host_on(limit);
     }
     fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
         self.host_made()

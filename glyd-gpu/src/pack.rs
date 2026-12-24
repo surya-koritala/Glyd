@@ -770,6 +770,17 @@ fn f32_bf16(x: f32) -> u16 {
     ((b + 0x7FFF + ((b >> 16) & 1)) >> 16) as u16
 }
 
+/// Which fit chooses the scales and codes of a block layout of `bits` bits, as a pack's entry in glyd.json says it ("fit"; an entry with none: 1): the second ([`fit_run`]) at six and four bits, the
+/// first ([`first_fit_run`]), glyd 0.43's and before at every width, at five and three. The second leaves less squared error at every width, but at five bits a model was measured further from its own
+/// weights by it. The layouts' bytes are the same: a pack of either is read by every glyd that reads its layout.
+pub fn fit_of(bits: u32) -> u64 {
+    if matches!(bits, 6 | 4) {
+        2
+    } else {
+        1
+    }
+}
+
 /// The 16 ratios of a run's largest magnitude the scale fit tries: torch.linspace(0.70, 1.0, 16) in float32, as torch makes it (the step
 /// (1 - 0.70) / 15; 0.70 + step i for i < 8, 1.0 - step (15 - i) for the rest).
 const FIT_RATIOS: [f32; 16] = {
@@ -783,31 +794,105 @@ const FIT_RATIOS: [f32; 16] = {
     r
 };
 
-/// The weight a six-bit code u (0-63) stands for under the bf16 scale s: (u - 32) s, rounded to bf16 once (the product is exact in f32).
-pub fn int6_value(u: u8, s: u16) -> u16 {
-    f32_bf16((u as i32 - 32) as f32 * bf16_f32(s))
+/// The starts of a run's scale search on each side of the scale that puts its largest weight on the last code, and how far apart they are, in codes.
+const FIT_STARTS: i32 = 3;
+const FIT_APART: f32 = 0.3;
+
+/// x rounded to the nearest integer, ties to even, then clamped to [lo, hi] (at most 2^22 in magnitude): the clamp first, then 1.5 * 2^23 added and
+/// taken away, which rounds in the FPU's default mode. The same value as `x.round_ties_even().clamp(lo, hi)` for every x (a zero's sign aside: every use multiplies it or makes it an integer),
+/// without the software call `round_ties_even` becomes where the target has no rounding instruction (x86-64 without SSE4.1, MSVC: a block layout's packing took 30 times as long).
+#[inline]
+fn rne_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    const M: f32 = 12_582_912.0;
+    let x = if x < lo { lo } else { x };
+    ((if x > hi { hi } else { x }) + M) - M
 }
 
-/// The scale and the codes of one run of 32 weights: s the study's mse fit (research/lossy-2026/kld_study.py): of the bf16 of amax r / 31 for
-/// each r of [`FIT_RATIOS`] (a scale of 0 skipped), the first with the least squared error of codes times s against the weights, in f32 (0 for
-/// a run of zeros, or with no scale). Its sums run in order, not in torch's order on a GPU, so a near-tie may resolve differently. A weight's
-/// code clamp(round_half_even(w / s), -31, 31) + 32 (1 to 63). A candidate that cannot be the first of the least is not summed: a sum of
-/// non-negative terms is no less than any of them, so one whose term for the run's largest weight is over the least sum so far (the last
-/// candidate's, summed first, to begin with) is left out; the scale and the codes are those of summing every candidate.
-fn int6_run(run: &[u16]) -> (u16, [u8; 32]) {
+/// The sum of a run's products, in eight lanes added in a tree: an order of its own, the same on every machine, that the compiler can take eight at a time.
+#[inline]
+fn run_dot(x: &[f32; 32], y: &[f32; 32]) -> f32 {
+    let mut a = [0f32; 8];
+    for (x, y) in x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0) {
+        for i in 0..8 {
+            a[i] += x[i] * y[i];
+        }
+    }
+    ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]))
+}
+
+/// The codes of a run's weights under the scale s, as f32.
+#[inline]
+fn run_codes(w: &[f32; 32], s: f32, lo: f32, hi: f32) -> [f32; 32] {
+    let mut c = [0f32; 32];
+    for (c, &x) in c.iter_mut().zip(w) {
+        *c = rne_clamp(x / s, lo, hi);
+    }
+    c
+}
+
+/// The bf16 scale of one run of 32 weights whose codes c run from -(q + 1) to q (all of a width's codes): the scale, of either sign, that leaves the least
+/// squared error of [`FIT_STARTS`] starts to each side of the two that put the run's largest weight on the last code of either end, each start fitted once
+/// more to the codes it gives (least squares: the sum of w c over the sum of c c) and rounded to bf16. The first of equals; 0 for a run of zeros, or where
+/// no scale is a number.
+fn fit_scale(w: &[f32; 32], q: f32) -> u16 {
+    let peak = w.iter().fold(0f32, |p, &x| if x.abs() > p.abs() { x } else { p });
+    let lo = -q - 1.0;
+    let (mut s, mut least) = (0u16, f32::INFINITY);
+    // (the scale over 0 first: weights that are such codes times a scale keep it, and not the same with both signs turned)
+    for end in if peak < 0.0 { [lo, q] } else { [q, lo] } {
+        for i in -FIT_STARTS..=FIT_STARTS {
+            let at = peak / (end + end.signum() * FIT_APART * i as f32);
+            let near = run_codes(w, at, lo, q);
+            let c = f32_bf16(run_dot(w, &near) / run_dot(&near, &near));
+            if c & 0x7FFF == 0 || c & 0x7F80 == 0x7F80 {
+                continue;
+            }
+            let cf = bf16_f32(c);
+            let mut off = run_codes(w, cf, lo, q);
+            for (d, &x) in off.iter_mut().zip(w) {
+                *d = *d * cf - x;
+            }
+            let err = run_dot(&off, &off);
+            if s == 0 || err < least {
+                (s, least) = (c, err);
+            }
+        }
+    }
+    s
+}
+
+/// The scale ([`fit_scale`]) and the codes, stored as c + q + 1, of one run of 32 weights.
+fn fit_run(run: &[u16], q: f32) -> (u16, [u8; 32]) {
+    let w: [f32; 32] = std::array::from_fn(|i| bf16_f32(run[i]));
+    let (s, lo) = (fit_scale(&w, q), -q - 1.0);
+    let mut codes = [(q + 1.0) as u8; 32];
+    if s != 0 {
+        for (u, c) in codes.iter_mut().zip(run_codes(&w, bf16_f32(s), lo, q)) {
+            *u = (c - lo) as u8;
+        }
+    }
+    (s, codes)
+}
+
+/// The first fit: the scale and the codes of one run of 32 weights for the codes -q to q: s the study's mse fit (research/lossy-2026/kld_study.py): of the bf16 of amax r / q for each r of
+/// [`FIT_RATIOS`] (a scale of 0 skipped), the first with the least squared error of codes times s against the weights, in f32 (0 for a run of zeros, or with no scale). Its sums run in order, not
+/// in torch's order on a GPU, so a near-tie may resolve differently. A weight's code clamp(round_half_even(w / s), -q, q) + q + 1 (1 to 2 q + 1: the code 0 is left out, and the decode still
+/// reads it, as -(q + 1) s). A candidate that cannot be the first of the least is not summed: a sum of non-negative terms is no less than any of them, so one whose term for the run's largest
+/// weight is over the least sum so far (the last candidate's, summed first, to begin with) is left out; the scale and the codes are those of summing every candidate.
+fn first_fit_run(run: &[u16], q: f32) -> (u16, [u8; 32]) {
     let w: [f32; 32] = std::array::from_fn(|i| bf16_f32(run[i]));
     let peak = w.iter().fold(0f32, |p, &x| if x.abs() > p.abs() { x } else { p });
     let amax = peak.abs();
     let term = |x: f32, cf: f32| {
-        let d = rne_clamp(x / cf, 31.0) * cf - x;
+        let d = rne_clamp(x / cf, -q, q) * cf - x;
         d * d
     };
     let sum = |cf: f32| w.iter().fold(0f32, |e, &x| e + term(x, cf));
-    let c15 = f32_bf16(amax * FIT_RATIOS[15] / 31.0);
+    let c15 = f32_bf16(amax * FIT_RATIOS[15] / q);
     let e15 = if c15 == 0 { f32::INFINITY } else { sum(bf16_f32(c15)) };
     let (mut s, mut least, mut bound) = (0u16, 0f32, e15);
     for (i, r) in FIT_RATIOS.into_iter().enumerate() {
-        let c = f32_bf16(amax * r / 31.0);
+        let c = f32_bf16(amax * r / q);
         if c == 0 {
             continue;
         }
@@ -822,14 +907,24 @@ fn int6_run(run: &[u16]) -> (u16, [u8; 32]) {
             (s, least) = (c, err);
         }
     }
-    let mut codes = [32u8; 32];
+    let mut codes = [q as u8 + 1; 32];
     if s != 0 {
         let sf = bf16_f32(s);
         for (c, &x) in codes.iter_mut().zip(&w) {
-            *c = (rne_clamp(x / sf, 31.0) as i32 + 32) as u8;
+            *c = (rne_clamp(x / sf, -q, q) as i32 + q as i32 + 1) as u8;
         }
     }
     (s, codes)
+}
+
+/// The weight a six-bit code u (0-63) stands for under the bf16 scale s: (u - 32) s, rounded to bf16 once (the product is exact in f32).
+pub fn int6_value(u: u8, s: u16) -> u16 {
+    f32_bf16((u as i32 - 32) as f32 * bf16_f32(s))
+}
+
+/// The scale and the codes (0 to 63) of one run of 32 weights: [`fit_run`]'s at six bits.
+fn int6_run(run: &[u16]) -> (u16, [u8; 32]) {
+    fit_run(run, 31.0)
 }
 
 /// Lane l (4g + t) of a step's weight i (4n + j, n 0-7, j 0-3): its row and column within the step (the mma layout's places).
@@ -858,7 +953,7 @@ pub fn pack_int6(w: &[u16], rows: usize, cols: usize) -> Option<Tiered> {
     Some(int6_layout(&code, &scale, rows, cols))
 }
 
-/// The codes (a six-bit u, 1-63, rows x cols) and bf16 scales (rows x cols / 32) of W laid out as the GPU's Int6 reads them: what [`pack_int6`] does once its fit has made them.
+/// The codes (a six-bit u, 0-63, rows x cols) and bf16 scales (rows x cols / 32) of W laid out as the GPU's Int6 reads them: what [`pack_int6`] does once its fit has made them.
 fn int6_layout(code: &[u8], scale: &[u16], rows: usize, cols: usize) -> Tiered {
     let runs = cols / 32;
     let (rbs, ks) = (rows / 64, cols / 16);
@@ -915,9 +1010,9 @@ fn int6_agrees(w: &[u16], p: &Tiered) -> bool {
         })
 }
 
-/// W [rows, cols] given as its runs' codes and scales, not made by [`pack_int6`]'s fit (a calibration's: research/lossy-2026/calib.py's GPTQ): `code` the six-bit codes -31 to 31 (rows x cols), `scale` the bf16
+/// W [rows, cols] given as its runs' codes and scales, not made by [`pack_int6`]'s fit (a calibration's: research/lossy-2026/calib.py's GPTQ): `code` the six-bit codes -32 to 31 (rows x cols), `scale` the bf16
 /// scales (rows x cols / 32), laid out as [`pack_int6`] lays out its own and kept bit for bit. Each weight becomes [`int6_value`] of its code and its run's scale, decoded back and compared with those (the check
-/// [`pack_int6_checked`] makes). None where a code is past 31, a scale is not finite, the sizes are not a six-bit layout's, or the decode is not those.
+/// [`pack_int6_checked`] makes). None where a code is not one of the layout's, a scale is not finite, the sizes are not a six-bit layout's, or the decode is not those.
 pub fn pack_int6_runs_checked(code: &[i8], scale: &[u16], rows: usize, cols: usize) -> Option<Tiered> {
     if rows == 0
         || rows % 64 != 0
@@ -925,7 +1020,7 @@ pub fn pack_int6_runs_checked(code: &[i8], scale: &[u16], rows: usize, cols: usi
         || cols % 32 != 0
         || code.len() != rows * cols
         || scale.len() != rows * cols / 32
-        || code.iter().any(|&c| c.unsigned_abs() > 31)
+        || code.iter().any(|&c| !(-32..=31).contains(&c))
         || scale.iter().any(|&s| s & 0x7F80 == 0x7F80)
     {
         return None;
@@ -935,7 +1030,7 @@ pub fn pack_int6_runs_checked(code: &[i8], scale: &[u16], rows: usize, cols: usi
     int6_holds(&u, scale, &p).then_some(p)
 }
 
-/// The pack decoded back is [`int6_value`] of each weight's code `u` (1-63) and its run's scale.
+/// The pack decoded back is [`int6_value`] of each weight's code `u` (0-63) and its run's scale.
 fn int6_holds(code: &[u8], scale: &[u16], p: &Tiered) -> bool {
     let mut back = vec![0u16; code.len()];
     unpack_int6(p, &mut back) && back.chunks(32).zip(code.chunks(32)).zip(scale).all(|((got, u), &s)| got.iter().zip(u).all(|(&g, &u)| g == int6_value(u, s)))
@@ -943,12 +1038,17 @@ fn int6_holds(code: &[u8], scale: &[u16], p: &Tiered) -> bool {
 
 /// A six-bit block pack back to bf16 (row-major), as the GPU's Int6 decodes it; false where the pack is not its shape's.
 pub fn unpack_int6(p: &Tiered, out: &mut [u16]) -> bool {
+    int6_each(p, out.len(), |i, u, s| out[i] = int6_value(u, s))
+}
+
+/// Each weight of a six-bit block pack of `n` weights, given to `each` as its place (row-major), its code and its run's scale; false (none given) where the pack is not its shape's.
+fn int6_each(p: &Tiered, n: usize, mut each: impl FnMut(usize, u8, u16)) -> bool {
     let (rows, cols) = (p.rows, p.cols);
     let (rbs, ks) = (rows / 64, cols / 16);
     if p.tiers[0] >> 24 != INT6_TAG
         || rows % 64 != 0
         || cols % 32 != 0
-        || out.len() != rows * cols
+        || n != rows * cols
         || p.data.len() != rbs * ks * INT6_STEP_BYTES
         || p.blocks.len() != rbs * ks / 2 * 128
     {
@@ -969,7 +1069,7 @@ pub fn unpack_int6(p: &Tiered, out: &mut [u16]) -> bool {
                     let (rr, cc) = lane_place(l, i);
                     let (g, n) = (l / 4, i / 4);
                     let s = u16::from_le_bytes([b[2 * (8 * g + n)], b[2 * (8 * g + n) + 1]]);
-                    out[(rb * 64 + rr) * cols + 16 * k + cc] = int6_value(u, s);
+                    each((rb * 64 + rr) * cols + 16 * k + cc, u, s);
                 }
             }
         }
@@ -982,48 +1082,9 @@ pub fn int5_value(u: u8, s: u16) -> u16 {
     f32_bf16((u as i32 - 16) as f32 * bf16_f32(s))
 }
 
-/// The scale and the codes of one run of 32 weights: s the study's mse fit (research/lossy-2026/kld_study.py): of the bf16 of amax r / 15 for
-/// each r of [`FIT_RATIOS`] (a scale of 0 skipped), the first with the least squared error of codes times s against the weights, in f32 (0 for
-/// a run of zeros, or with no scale). Its sums run in order, not in torch's order on a GPU, so a near-tie may resolve differently. A weight's
-/// code clamp(round_half_even(w / s), -15, 15) + 16 (1 to 31). A candidate that cannot be the first of the least is not summed: a sum of
-/// non-negative terms is no less than any of them, so one whose term for the run's largest weight is over the least sum so far (the last
-/// candidate's, summed first, to begin with) is left out; the scale and the codes are those of summing every candidate.
+/// The scale and the codes (1 to 31) of one run of 32 weights: [`first_fit_run`]'s at five bits.
 fn int5_run(run: &[u16]) -> (u16, [u8; 32]) {
-    let w: [f32; 32] = std::array::from_fn(|i| bf16_f32(run[i]));
-    let peak = w.iter().fold(0f32, |p, &x| if x.abs() > p.abs() { x } else { p });
-    let amax = peak.abs();
-    let term = |x: f32, cf: f32| {
-        let d = rne_clamp(x / cf, 15.0) * cf - x;
-        d * d
-    };
-    let sum = |cf: f32| w.iter().fold(0f32, |e, &x| e + term(x, cf));
-    let c15 = f32_bf16(amax * FIT_RATIOS[15] / 15.0);
-    let e15 = if c15 == 0 { f32::INFINITY } else { sum(bf16_f32(c15)) };
-    let (mut s, mut least, mut bound) = (0u16, 0f32, e15);
-    for (i, r) in FIT_RATIOS.into_iter().enumerate() {
-        let c = f32_bf16(amax * r / 15.0);
-        if c == 0 {
-            continue;
-        }
-        let cf = bf16_f32(c);
-        if term(peak, cf) > bound {
-            continue;
-        }
-        let err = if i == 15 { e15 } else { sum(cf) };
-        debug_assert!(term(peak, cf) <= err);
-        bound = bound.min(err);
-        if s == 0 || err < least {
-            (s, least) = (c, err);
-        }
-    }
-    let mut codes = [16u8; 32];
-    if s != 0 {
-        let sf = bf16_f32(s);
-        for (c, &x) in codes.iter_mut().zip(&w) {
-            *c = (rne_clamp(x / sf, 15.0) as i32 + 16) as u8;
-        }
-    }
-    (s, codes)
+    first_fit_run(run, 15.0)
 }
 
 /// W [rows, cols] (rows a multiple of 64, cols of 32) in the five-bit block layout (gpu/glyd_gpu.cu's Int5): `data` the steps' 640 bytes,
@@ -1129,12 +1190,17 @@ fn int5_holds(code: &[u8], scale: &[u16], p: &Tiered) -> bool {
 
 /// A five-bit block pack back to bf16 (row-major), as the GPU's Int5 decodes it; false where the pack is not its shape's.
 pub fn unpack_int5(p: &Tiered, out: &mut [u16]) -> bool {
+    int5_each(p, out.len(), |i, u, s| out[i] = int5_value(u, s))
+}
+
+/// Each weight of a five-bit block pack of `n` weights, given to `each` as its place (row-major), its code and its run's scale; false (none given) where the pack is not its shape's.
+fn int5_each(p: &Tiered, n: usize, mut each: impl FnMut(usize, u8, u16)) -> bool {
     let (rows, cols) = (p.rows, p.cols);
     let (rbs, ks) = (rows / 64, cols / 16);
     if p.tiers[0] >> 24 != INT5_TAG
         || rows % 64 != 0
         || cols % 32 != 0
-        || out.len() != rows * cols
+        || n != rows * cols
         || p.data.len() != rbs * ks * INT5_STEP_BYTES
         || p.blocks.len() != rbs * ks / 2 * 128
     {
@@ -1155,7 +1221,7 @@ pub fn unpack_int5(p: &Tiered, out: &mut [u16]) -> bool {
                     let (rr, cc) = lane_place(l, i);
                     let (g, n) = (l / 4, i / 4);
                     let s = u16::from_le_bytes([b[2 * (8 * g + n)], b[2 * (8 * g + n) + 1]]);
-                    out[(rb * 64 + rr) * cols + 16 * k + cc] = int5_value(u, s);
+                    each((rb * 64 + rr) * cols + 16 * k + cc, u, s);
                 }
             }
         }
@@ -1173,71 +1239,19 @@ pub fn int3_value(u: u8, s: u16) -> u16 {
     f32_bf16((u as i32 - 4) as f32 * bf16_f32(s))
 }
 
-/// The scale and the codes of one run of 32 weights for the codes -q to q: [`int6_run`]'s and [`int5_run`]'s rule with q 7 (four bits) or 3 (three) in
-/// place of 31 and 15: s the study's mse fit (research/lossy-2026/kld_study.py: of the bf16 of amax r / q for each r of [`FIT_RATIOS`] (a scale of 0
-/// skipped), the first with the least squared error of codes times s against the weights, in f32; 0 for a run of zeros, or with no scale; a candidate
-/// that cannot be the first of the least is not summed, as there), a weight's code clamp(round_half_even(w / s), -q, q) + q + 1 (1 to 2 q + 1). The
-/// codes are symmetric, as the study's (q = 2^(bits - 1) - 1) and the six- and five-bit layouts': the code 0 is left out, and the decode still reads
-/// it, as -(q + 1) s.
-/// x rounded to the nearest integer, ties to even, then clamped to [-q, q] (q <= 2^22): the clamp first, then 1.5 * 2^23 added and taken away,
-/// which rounds in the FPU's default mode (nearest, ties to even). The same value as `x.round_ties_even().clamp(-q, q)` for every x (a zero's
-/// sign aside: every use multiplies it or makes it an integer), without the software call `round_ties_even` becomes where the target has no
-/// rounding instruction (x86-64 without SSE4.1, MSVC: a block layout's packing took 30 times as long).
-#[inline]
-fn rne_clamp(x: f32, q: f32) -> f32 {
-    const M: f32 = 12_582_912.0;
-    (x.clamp(-q, q) + M) - M
-}
-
-fn int_run(run: &[u16], q: f32) -> (u16, [u8; 32]) {
-    let w: [f32; 32] = std::array::from_fn(|i| bf16_f32(run[i]));
-    let peak = w.iter().fold(0f32, |p, &x| if x.abs() > p.abs() { x } else { p });
-    let amax = peak.abs();
-    let term = |x: f32, cf: f32| {
-        let d = rne_clamp(x / cf, q) * cf - x;
-        d * d
-    };
-    let sum = |cf: f32| w.iter().fold(0f32, |e, &x| e + term(x, cf));
-    let c15 = f32_bf16(amax * FIT_RATIOS[15] / q);
-    let e15 = if c15 == 0 { f32::INFINITY } else { sum(bf16_f32(c15)) };
-    let (mut s, mut least, mut bound) = (0u16, 0f32, e15);
-    for (i, r) in FIT_RATIOS.into_iter().enumerate() {
-        let c = f32_bf16(amax * r / q);
-        if c == 0 {
-            continue;
-        }
-        let cf = bf16_f32(c);
-        if term(peak, cf) > bound {
-            continue;
-        }
-        let err = if i == 15 { e15 } else { sum(cf) };
-        debug_assert!(term(peak, cf) <= err);
-        bound = bound.min(err);
-        if s == 0 || err < least {
-            (s, least) = (c, err);
-        }
-    }
-    let mut codes = [q as u8 + 1; 32];
-    if s != 0 {
-        let sf = bf16_f32(s);
-        for (c, &x) in codes.iter_mut().zip(&w) {
-            *c = (rne_clamp(x / sf, q) as i32 + q as i32 + 1) as u8;
-        }
-    }
-    (s, codes)
-}
-
+/// The scale and the codes (0 to 15) of one run of 32 weights: [`fit_run`]'s at four bits.
 fn int4_run(run: &[u16]) -> (u16, [u8; 32]) {
-    int_run(run, 7.0)
+    fit_run(run, 7.0)
 }
 
+/// The scale and the codes (1 to 7) of one run of 32 weights: [`first_fit_run`]'s at three bits.
 fn int3_run(run: &[u16]) -> (u16, [u8; 32]) {
-    int_run(run, 3.0)
+    first_fit_run(run, 3.0)
 }
 
 /// W [rows, cols] (rows a multiple of 64, cols of 32) in the four-bit block layout (gpu/glyd_gpu.cu's Int4): `data` the steps' 512 bytes (the
 /// six- and five-bit layouts' low four bits alone: lane l's four words), `blocks` the scales (128 bytes a pair of steps), `block_base` steps + 1
-/// zeros (not read), tiers [INT4_TAG << 24, 0, 0]. Lossy: each weight becomes [`int4_value`] of its code (u = c + 8, c from -7 to 7) and its
+/// zeros (not read), tiers [INT4_TAG << 24, 0, 0]. Lossy: each weight becomes [`int4_value`] of its code (u = c + 8, c from -8 to 7) and its
 /// run's scale. None where a weight is not finite or the shape is not one.
 pub fn pack_int4(w: &[u16], rows: usize, cols: usize) -> Option<Tiered> {
     if rows == 0 || rows % 64 != 0 || cols == 0 || cols % 32 != 0 || w.len() != rows * cols || w.iter().any(|&x| x & 0x7F80 == 0x7F80) {
@@ -1693,13 +1707,18 @@ fn int4_agrees(w: &[u16], p: &Tiered) -> bool {
 
 /// A four-bit block pack (Int4 or Int4H) back to bf16 (row-major), as the GPU decodes it; false where the pack is not its shape's.
 pub fn unpack_int4(p: &Tiered, out: &mut [u16]) -> bool {
+    let exact = p.tiers[0] >> 24 == INT4H_TAG;
+    int4_each(p, out.len(), |i, u, s| out[i] = if exact { int4h_value(u, s, p.tiers[1]) } else { int4_value(u, s) })
+}
+
+/// Each weight of a four-bit block pack of `n` weights, given to `each` as its place (row-major), its code and its run's scale; false (none given) where the pack is not its shape's.
+fn int4_each(p: &Tiered, n: usize, mut each: impl FnMut(usize, u8, u16)) -> bool {
     let (rows, cols) = (p.rows, p.cols);
     let (rbs, ks) = (rows / 64, cols / 16);
-    let exact = p.tiers[0] >> 24 == INT4H_TAG;
-    if !(exact || p.tiers[0] >> 24 == INT4_TAG)
+    if !matches!(p.tiers[0] >> 24, INT4H_TAG | INT4_TAG)
         || rows % 64 != 0
         || cols % 32 != 0
-        || out.len() != rows * cols
+        || n != rows * cols
         || p.data.len() != rbs * ks * INT4_STEP_BYTES
         || p.blocks.len() != rbs * ks / 2 * 128
     {
@@ -1719,7 +1738,7 @@ pub fn unpack_int4(p: &Tiered, out: &mut [u16]) -> bool {
                     let (rr, cc) = lane_place(l, i);
                     let (g, n) = (l / 4, i / 4);
                     let s = u16::from_le_bytes([b[2 * (8 * g + n)], b[2 * (8 * g + n) + 1]]);
-                    out[(rb * 64 + rr) * cols + 16 * k + cc] = if exact { int4h_value(u, s, p.tiers[1]) } else { int4_value(u, s) };
+                    each((rb * 64 + rr) * cols + 16 * k + cc, u, s);
                 }
             }
         }
@@ -1746,6 +1765,12 @@ pub fn pack_int3(w: &[u16], rows: usize, cols: usize) -> Option<Tiered> {
             code[r * cols + 32 * k..r * cols + 32 * k + 32].copy_from_slice(&c);
         }
     }
+    Some(int3_layout(&code, &scale, rows, cols))
+}
+
+/// The three-bit layout's bytes of codes u (0-7, row-major) and one bf16 scale a run (row-major, cols / 32 a row).
+fn int3_layout(code: &[u8], scale: &[u16], rows: usize, cols: usize) -> Tiered {
+    let runs = cols / 32;
     let (rbs, ks) = (rows / 64, cols / 16);
     let mut data = vec![0u8; rbs * ks * INT3_STEP_BYTES];
     let mut blocks = vec![0u8; rbs * ks / 2 * 128];
@@ -1779,7 +1804,7 @@ pub fn pack_int3(w: &[u16], rows: usize, cols: usize) -> Option<Tiered> {
             }
         }
     }
-    Some(Tiered { rows, cols, data, blocks, block_base: vec![0; rbs * ks + 1], tiers: [INT3_TAG << 24, 0, 0] })
+    Tiered { rows, cols, data, blocks, block_base: vec![0; rbs * ks + 1], tiers: [INT3_TAG << 24, 0, 0] }
 }
 
 /// The same, decoded back and compared with [`int3_value`] of each weight's own code and its run's scale (the check [`pack_tiered_checked`]
@@ -1800,12 +1825,17 @@ fn int3_agrees(w: &[u16], p: &Tiered) -> bool {
 
 /// A three-bit block pack back to bf16 (row-major), as the GPU's Int3 decodes it; false where the pack is not its shape's.
 pub fn unpack_int3(p: &Tiered, out: &mut [u16]) -> bool {
+    int3_each(p, out.len(), |i, u, s| out[i] = int3_value(u, s))
+}
+
+/// Each weight of a three-bit block pack of `n` weights, given to `each` as its place (row-major), its code and its run's scale; false (none given) where the pack is not its shape's.
+fn int3_each(p: &Tiered, n: usize, mut each: impl FnMut(usize, u8, u16)) -> bool {
     let (rows, cols) = (p.rows, p.cols);
     let (rbs, ks) = (rows / 64, cols / 16);
     if p.tiers[0] >> 24 != INT3_TAG
         || rows % 64 != 0
         || cols % 32 != 0
-        || out.len() != rows * cols
+        || n != rows * cols
         || p.data.len() != rbs * ks * INT3_STEP_BYTES
         || p.blocks.len() != rbs * ks / 2 * 128
     {
@@ -1826,12 +1856,34 @@ pub fn unpack_int3(p: &Tiered, out: &mut [u16]) -> bool {
                     let (rr, cc) = lane_place(l, i);
                     let (g, n) = (l / 4, i / 4);
                     let s = u16::from_le_bytes([b[2 * (8 * g + n)], b[2 * (8 * g + n) + 1]]);
-                    out[(rb * 64 + rr) * cols + 16 * k + cc] = int3_value(u, s);
+                    each((rb * 64 + rr) * cols + 16 * k + cc, u, s);
                 }
             }
         }
     }
     true
+}
+
+/// A block pack's own codes and scales, laid out again: the same bytes for as long as a layout's places are what they were, whatever fit chose the codes. None where the pack is not one, or not its shape's.
+#[cfg(test)]
+pub(crate) fn laid_again(p: &Tiered) -> Option<Tiered> {
+    let (rows, cols) = (p.rows, p.cols);
+    let (mut code, mut scale) = (vec![0u8; rows * cols], vec![0u16; rows * cols / 32]);
+    let each = |i: usize, u: u8, s: u16| (code[i], scale[i / 32]) = (u, s);
+    let n = rows * cols;
+    let read = match p.tiers[0] >> 24 {
+        INT6_TAG => int6_each(p, n, each),
+        INT5_TAG => int5_each(p, n, each),
+        INT4_TAG | INT4H_TAG => int4_each(p, n, each),
+        INT3_TAG => int3_each(p, n, each),
+        _ => false,
+    };
+    read.then(|| match p.tiers[0] >> 24 {
+        INT6_TAG => int6_layout(&code, &scale, rows, cols),
+        INT5_TAG => int5_layout(&code, &scale, rows, cols),
+        INT3_TAG => int3_layout(&code, &scale, rows, cols),
+        _ => int4_layout(&code, &scale, rows, cols, p.tiers),
+    })
 }
 
 /// W [rows, cols] transposed: [cols, rows] (a weight [out, in] as the row layouts pack it, one input's weights a row).
@@ -2062,8 +2114,10 @@ mod compact_tests {
     #[test]
     fn rne_clamp_is_round_ties_even_clamped() {
         let same = |x: f32, q: f32| {
-            let (a, b) = (x.round_ties_even().clamp(-q, q), rne_clamp(x, q));
-            assert!(a == b || (a.is_nan() && b.is_nan()), "{x} at {q}: {a} vs {b}");
+            for lo in [-q - 1.0, -q] {
+                let (a, b) = (x.round_ties_even().clamp(lo, q), rne_clamp(x, lo, q));
+                assert!(a == b || (a.is_nan() && b.is_nan()), "{x} at {lo} to {q}: {a} vs {b}");
+            }
         };
         let mut seed = 0x5EED_2026u64;
         for q in [3.0f32, 7.0, 15.0, 31.0, 63.0] {
@@ -2159,9 +2213,7 @@ mod compact_tests {
 mod int6_tests {
     use super::*;
 
-    /// Every weight back as int6_value of its own code and its run's scale (the study's mse fit, computed here from the weights, apart from
-    /// the packer: of the 16 ratios of torch.linspace(0.70, 1.0, 16) in float32, the first whose bf16 scale of amax r / 31 leaves the least
-    /// squared error), the largest error half a step, a clamp's excess and the BF16 rounding; a run of zeros back as zeros; the shape and
+    /// Every weight back as int6_value of its own code and its run's scale (computed here from the weights, apart from the packer: `holds_its_run`); a run of zeros back as zeros; the shape and
     /// non-finite weights refused.
     #[test]
     fn int6_round_trips_as_its_runs_say() {
@@ -2171,38 +2223,14 @@ mod int6_tests {
         assert_eq!((p.tiers[0] >> 24, p.data.len(), p.blocks.len()), (INT6_TAG, rows * cols / STEP * INT6_STEP_BYTES, rows * cols / 32 * 2));
         let mut back = vec![0u16; w.len()];
         assert!(unpack_int6(&p, &mut back));
-        let step = (1.0f32 - 0.70f32) / 15.0f32;
         let mut fitted = 0;
         for r in 0..rows {
             for k in 0..cols / 32 {
                 let run = &w[r * cols + 32 * k..r * cols + 32 * k + 32];
-                let amax = run.iter().map(|&x| bf16_f32(x).abs()).fold(0f32, f32::max);
-                let (mut s, mut least, mut pick) = (0f32, f32::INFINITY, 0);
-                for i in 0..16 {
-                    let ratio = if i < 8 { 0.70f32 + step * i as f32 } else { 1.0f32 - step * (15 - i) as f32 };
-                    let cand = bf16_f32(f32_bf16(amax * ratio / 31.0));
-                    let mut err = 0f32;
-                    for &x in run {
-                        let d = rne_clamp(bf16_f32(x) / cand, 31.0) * cand - bf16_f32(x);
-                        err += d * d;
-                    }
-                    if err < least {
-                        (s, least, pick) = (cand, err, i);
-                    }
-                }
-                fitted += (pick != 15) as usize;
-                for (c, &x) in run.iter().enumerate() {
-                    let got = bf16_f32(back[r * cols + 32 * k + c]);
-                    let code = rne_clamp(bf16_f32(x) / s, 31.0);
-                    assert_eq!(got, bf16_f32(f32_bf16(code * s)), "row {r} run {k} place {c}");
-                    assert!(
-                        (got - bf16_f32(x)).abs() <= 0.5 * s * 1.0001 + (bf16_f32(x).abs() - 31.0 * s).max(0.0) + amax * 3.0 / 512.0,
-                        "row {r} run {k} place {c}"
-                    ); // (half a step; a clamp at 31 and the bf16 rounding)
-                }
+                fitted += tests::holds_its_run(run, &back[r * cols + 32 * k..r * cols + 32 * k + 32], 31.0) as usize;
             }
         }
-        assert!(fitted > 0, "no run takes a ratio under 1.0, so this does not check the fit");
+        assert!(fitted > 0, "no run tells the fit from a simpler one, so this does not check it");
         let zeros = vec![0u16; 64 * 32];
         let z = pack_int6(&zeros, 64, 32).unwrap();
         let mut zb = vec![1u16; zeros.len()];
@@ -2231,9 +2259,7 @@ mod int6_tests {
 mod int5_tests {
     use super::*;
 
-    /// Every weight back as int5_value of its own code and its run's scale (the study's mse fit, computed here from the weights, apart from
-    /// the packer: of the 16 ratios of torch.linspace(0.70, 1.0, 16) in float32, the first whose bf16 scale of amax r / 15 leaves the least
-    /// squared error), the largest error half a step, a clamp's excess and the BF16 rounding; a run of zeros back as zeros; the shape and
+    /// Every weight back as int5_value of its own code and its run's scale (computed here from the weights, apart from the packer: `holds_its_run`); a run of zeros back as zeros; the shape and
     /// non-finite weights refused, and a pack of another tag or sizes not unpacked.
     #[test]
     fn int5_round_trips_as_its_runs_say() {
@@ -2243,38 +2269,14 @@ mod int5_tests {
         assert_eq!((p.tiers[0] >> 24, p.data.len(), p.blocks.len()), (INT5_TAG, rows * cols / STEP * INT5_STEP_BYTES, rows * cols / 32 * 2));
         let mut back = vec![0u16; w.len()];
         assert!(unpack_int5(&p, &mut back));
-        let step = (1.0f32 - 0.70f32) / 15.0f32;
         let mut fitted = 0;
         for r in 0..rows {
             for k in 0..cols / 32 {
                 let run = &w[r * cols + 32 * k..r * cols + 32 * k + 32];
-                let amax = run.iter().map(|&x| bf16_f32(x).abs()).fold(0f32, f32::max);
-                let (mut s, mut least, mut pick) = (0f32, f32::INFINITY, 0);
-                for i in 0..16 {
-                    let ratio = if i < 8 { 0.70f32 + step * i as f32 } else { 1.0f32 - step * (15 - i) as f32 };
-                    let cand = bf16_f32(f32_bf16(amax * ratio / 15.0));
-                    let mut err = 0f32;
-                    for &x in run {
-                        let d = rne_clamp(bf16_f32(x) / cand, 15.0) * cand - bf16_f32(x);
-                        err += d * d;
-                    }
-                    if err < least {
-                        (s, least, pick) = (cand, err, i);
-                    }
-                }
-                fitted += (pick != 15) as usize;
-                for (c, &x) in run.iter().enumerate() {
-                    let got = bf16_f32(back[r * cols + 32 * k + c]);
-                    let code = rne_clamp(bf16_f32(x) / s, 15.0);
-                    assert_eq!(got, bf16_f32(f32_bf16(code * s)), "row {r} run {k} place {c}");
-                    assert!(
-                        (got - bf16_f32(x)).abs() <= 0.5 * s * 1.0001 + (bf16_f32(x).abs() - 15.0 * s).max(0.0) + amax * 3.0 / 512.0,
-                        "row {r} run {k} place {c}"
-                    ); // (half a step; a clamp at 15 and the bf16 rounding)
-                }
+                fitted += tests::holds_its_run(run, &back[r * cols + 32 * k..r * cols + 32 * k + 32], 15.0) as usize;
             }
         }
-        assert!(fitted > 0, "no run takes a ratio under 1.0, so this does not check the fit");
+        assert!(fitted > 0, "no run tells the fit from a simpler one, so this does not check it");
         let zeros = vec![0u16; 64 * 32];
         let z = pack_int5(&zeros, 64, 32).unwrap();
         let mut zb = vec![1u16; zeros.len()];
@@ -2315,9 +2317,7 @@ mod int4_int3_tests {
     const LAYOUTS: [Case; 2] =
         [(pack_int4, unpack_int4, int4_value, 7.0, INT4_TAG, INT4_STEP_BYTES), (pack_int3, unpack_int3, int3_value, 3.0, INT3_TAG, INT3_STEP_BYTES)];
 
-    /// Every weight back as the value of its own code and its run's scale (the study's mse fit, computed here from the weights, apart from
-    /// the packer: of the 16 ratios of torch.linspace(0.70, 1.0, 16) in float32, the first whose bf16 scale of amax r / q leaves the least
-    /// squared error), the largest error half a step, a clamp's excess and the BF16 rounding; a run of zeros back as zeros; the shape and
+    /// Every weight back as the value of its own code and its run's scale (computed here from the weights, apart from the packer: `holds_its_run`); a run of zeros back as zeros; the shape and
     /// non-finite weights refused, and a pack of another tag or sizes not unpacked.
     #[test]
     fn four_and_three_bit_packs_round_trip_as_their_runs_say() {
@@ -2328,38 +2328,14 @@ mod int4_int3_tests {
             assert_eq!((p.tiers[0] >> 24, p.data.len(), p.blocks.len()), (tag, rows * cols / STEP * step_bytes, rows * cols / 32 * 2));
             let mut back = vec![0u16; w.len()];
             assert!(unpack(&p, &mut back));
-            let step = (1.0f32 - 0.70f32) / 15.0f32;
             let mut fitted = 0;
             for r in 0..rows {
                 for k in 0..cols / 32 {
                     let run = &w[r * cols + 32 * k..r * cols + 32 * k + 32];
-                    let amax = run.iter().map(|&x| bf16_f32(x).abs()).fold(0f32, f32::max);
-                    let (mut s, mut least, mut pick) = (0f32, f32::INFINITY, 0);
-                    for i in 0..16 {
-                        let ratio = if i < 8 { 0.70f32 + step * i as f32 } else { 1.0f32 - step * (15 - i) as f32 };
-                        let cand = bf16_f32(f32_bf16(amax * ratio / q));
-                        let mut err = 0f32;
-                        for &x in run {
-                            let d = rne_clamp(bf16_f32(x) / cand, q) * cand - bf16_f32(x);
-                            err += d * d;
-                        }
-                        if err < least {
-                            (s, least, pick) = (cand, err, i);
-                        }
-                    }
-                    fitted += (pick != 15) as usize;
-                    for (c, &x) in run.iter().enumerate() {
-                        let got = bf16_f32(back[r * cols + 32 * k + c]);
-                        let code = rne_clamp(bf16_f32(x) / s, q);
-                        assert_eq!(got, bf16_f32(f32_bf16(code * s)), "q {q} row {r} run {k} place {c}");
-                        assert!(
-                            (got - bf16_f32(x)).abs() <= 0.5 * s * 1.0001 + (bf16_f32(x).abs() - q * s).max(0.0) + amax * 3.0 / 512.0,
-                            "q {q} row {r} run {k} place {c}"
-                        ); // (half a step; a clamp at q and the bf16 rounding)
-                    }
+                    fitted += tests::holds_its_run(run, &back[r * cols + 32 * k..r * cols + 32 * k + 32], q) as usize;
                 }
             }
-            assert!(fitted > 0, "q {q}: no run takes a ratio under 1.0, so this does not check the fit");
+            assert!(fitted > 0, "q {q}: no run tells the fit from a simpler one, so this does not check it");
             let zeros = vec![0u16; 64 * 32];
             let z = pack(&zeros, 64, 32).unwrap();
             let mut zb = vec![1u16; zeros.len()];
@@ -2381,8 +2357,8 @@ mod int4_int3_tests {
     }
 
     /// The bf16 the decode's two instructions make, (128 + u) - (128 + 2^(bits - 1)) then times s, rounded once, is the value for every code and a
-    /// spread of scales (the decode's arithmetic, done here in f32 as fma.rn.bf16x2 does it: exactly, then one rounding); the lowest code, which
-    /// the packers leave out, stands for -(q + 1) s.
+    /// spread of scales (the decode's arithmetic, done here in f32 as fma.rn.bf16x2 does it: exactly, then one rounding); the lowest code
+    /// stands for -(q + 1) s.
     #[test]
     fn four_and_three_bit_values_are_the_decodes_arithmetic() {
         for (value, bits, off) in [(int4_value as fn(u8, u16) -> u16, 4, 136.0f32), (int3_value, 3, 132.0)] {
@@ -2405,6 +2381,53 @@ mod int4_int3_tests {
 mod fit_tests {
     use super::*;
 
+    type Fit = fn(&[u16]) -> (u16, [u8; 32]);
+    const FITS: [(f32, Fit); 2] = [(31.0, int6_run), (7.0, int4_run)];
+    const FIRST: [(f32, Fit); 2] = [(15.0, int5_run), (3.0, int3_run)];
+
+    fn err(run: &[u16; 32], s: u16, codes: &[u8; 32], q: f32) -> f64 {
+        run.iter().zip(codes).map(|(&w, &c)| ((c as f64 - q as f64 - 1.0) * bf16_f32(s) as f64 - bf16_f32(w) as f64).powi(2)).sum()
+    }
+
+    /// Over 20000 runs of a fixed seed (bell-shaped, a spread of 0.005 to 0.08, every second run with one weight 5 to 45 times the spread), at six and four
+    /// bits: the fit leaves no more squared error than the nearest codes -q to q under amax / q (to a bf16 scale's rounding), and over all runs
+    /// at least a tenth less than the best of 16 scales of 0.70 to 1.0 of that one (the first fit's rule); it uses the lowest code and
+    /// scales of both signs.
+    #[test]
+    fn the_fit_is_nearer_than_scales_under_the_largest_weight() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut unif = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 40) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        for (q, fit) in FITS {
+            let (mut now, mut before, mut lowest, mut under) = (0f64, 0f64, 0, 0);
+            for n in 0..20_000 {
+                let spread = 0.02 * 2f32.powf(4.0 * unif());
+                let mut run: [u16; 32] = std::array::from_fn(|_| f32_bf16(spread * (unif() + unif() + unif() + unif())));
+                if n % 2 == 1 {
+                    run[n % 32] = f32_bf16(spread * (5.0 + 40.0 * (unif() + 0.5)) * if unif() < 0.0 { -1.0 } else { 1.0 });
+                }
+                let amax = run.iter().map(|&w| bf16_f32(w).abs()).fold(0f32, f32::max);
+                let plain = |r: f32| {
+                    let s = f32_bf16(amax * r / q);
+                    err(&run, s, &std::array::from_fn(|i| (rne_clamp(bf16_f32(run[i]) / bf16_f32(s), -q, q) + q + 1.0) as u8), q)
+                };
+                let (s, c) = fit(&run);
+                let e = err(&run, s, &c, q);
+                assert!(e <= plain(1.0) * 1.02, "q {q} run {n}: {e} over {}", plain(1.0));
+                now += e / (amax * amax) as f64;
+                before += (0..16).map(|i| plain(0.70 + 0.02 * i as f32)).fold(f64::INFINITY, f64::min) / (amax * amax) as f64;
+                lowest += c.contains(&0) as usize;
+                under += (s >> 15) as usize;
+            }
+            assert!(now < 0.9 * before, "q {q}: {now} against {before}");
+            assert!(lowest > 1000 && (1000..19_000).contains(&under), "q {q}: the lowest code in {lowest} runs, {under} scales under 0");
+        }
+    }
+
     /// The ratios are torch.linspace(0.70, 1.0, 16) in float32: the first 0.70f32, the last 1.0f32, each above the one before and within a
     /// float32's rounding of 0.70 + 0.02 i.
     #[test]
@@ -2417,10 +2440,10 @@ mod fit_tests {
     }
 
     /// Over 20000 runs of a fixed seed (bell-shaped, a spread of 0.005 to 0.08, every second run with one weight 5 to 45 times the spread), the
-    /// fit's scale leaves no more squared error than amax / q's (the candidate of ratio 1.0), for six, five, four and three bits, and less in a tenth
+    /// fit's scale leaves no more squared error than amax / q's (the candidate of ratio 1.0), at five and three bits, and less in a tenth
     /// of the runs at least (a fit that is amax / q would pass the first).
     #[test]
-    fn the_fit_is_never_worse_than_amax_over_q() {
+    fn the_first_fit_is_never_worse_than_amax_over_q() {
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let mut unif = move || {
             x ^= x << 13;
@@ -2428,7 +2451,7 @@ mod fit_tests {
             x ^= x << 17;
             (x >> 40) as f32 / (1u32 << 24) as f32 - 0.5
         };
-        for (q, fit) in [(31.0f32, int6_run as fn(&[u16]) -> (u16, [u8; 32])), (15.0, int5_run), (7.0, int4_run), (3.0, int3_run)] {
+        for (q, fit) in FIRST {
             let (runs, mut better) = (20_000, 0);
             for n in 0..runs {
                 let spread = 0.02 * 2f32.powf(4.0 * unif());
@@ -2443,7 +2466,7 @@ mod fit_tests {
                 let err = |s: f32| {
                     run.iter().fold(0f32, |e, &w| {
                         let w = bf16_f32(w);
-                        let d = rne_clamp(w / s, q) * s - w;
+                        let d = rne_clamp(w / s, -q, q) * s - w;
                         e + d * d
                     })
                 };
@@ -2459,10 +2482,8 @@ mod fit_tests {
     /// the zero code; one whose lower ratios give scale 0 and the rest the least subnormal has that scale; one whose every error is infinite
     /// (weights of 2^97 and over, the squares overflow) has its first candidate's scale, the first of equals.
     #[test]
-    fn the_fit_at_its_edges() {
-        for (fit, q, zero, small) in
-            [(int6_run as fn(&[u16]) -> (u16, [u8; 32]), 31.0f32, 32u8, 18u16), (int5_run, 15.0, 16, 9), (int4_run, 7.0, 8, 4), (int3_run, 3.0, 4, 2)]
-        {
+    fn the_first_fit_at_its_edges() {
+        for (fit, q, zero, small) in [(int5_run as Fit, 15.0f32, 16u8, 9u16), (int3_run, 3.0, 4, 2)] {
             assert_eq!(fit(&[0; 32]), (0, [zero; 32]));
             assert_eq!(fit(&[1; 32]), (0, [zero; 32]));
             let (mut run, mut codes) = ([0u16; 32], [zero; 32]);
@@ -2474,7 +2495,7 @@ mod fit_tests {
         }
     }
 
-    /// The bound changes no run: int6_run, int5_run, int4_run and int3_run give the scale and the codes of [`tests::unpruned_run`] (every candidate summed in
+    /// The bound changes no run: int5_run and int3_run give the scale and the codes of [`tests::unpruned_run`] (every candidate summed in
     /// full) for 35000 runs a layout of a fixed seed, in seven kinds: bell-shaped, the same with an outlier, one to four weights, bf16
     /// subnormals, weights of 2^97 and over (the sums overflow), one magnitude of both signs, and a grid of multiples of 2^-6 up to q.
     #[test]
@@ -2486,7 +2507,7 @@ mod fit_tests {
             x ^= x << 17;
             (x >> 40) as f32 / (1u32 << 24) as f32 - 0.5
         };
-        for (q, fit) in [(31.0f32, int6_run as fn(&[u16]) -> (u16, [u8; 32])), (15.0, int5_run), (7.0, int4_run), (3.0, int3_run)] {
+        for (q, fit) in FIRST {
             for n in 0..35_000 {
                 let spread = 0.02 * 2f32.powf(4.0 * unif());
                 let mut run = [0u16; 32];
@@ -2530,6 +2551,27 @@ mod fit_tests {
             }
         }
     }
+
+    /// The edges of the second fit: a run of zeros has scale 0 and the zero code; one of a single weight of the largest or the lowest code times a power of two comes
+    /// back exactly; weights of 2^97 and over (the squares overflow) and subnormal ones have a scale that is a number, and codes of the layout.
+    #[test]
+    fn the_fit_at_its_edges() {
+        for (q, fit) in FITS {
+            let zero = q as u8 + 1;
+            assert_eq!(fit(&[0; 32]), (0, [zero; 32]));
+            for v in [q, -q, q + 1.0, -q - 1.0] {
+                let mut run = [0u16; 32];
+                run[7] = f32_bf16(v / 256.0);
+                let (s, c) = fit(&run);
+                assert_eq!(err(&run, s, &c, q), 0.0, "q {q}: {v}");
+            }
+            for base in [0x7000u16, 0x7F00, 0x0000] {
+                let run: [u16; 32] = std::array::from_fn(|i| base | (3 * i as u16) % 128 | (i as u16 & 1) << 15);
+                let (s, c) = fit(&run);
+                assert!(s & 0x7F80 != 0x7F80 && c.iter().all(|&c| c as f32 <= 2.0 * q + 1.0), "q {q} base {base:#06x}: {s:#06x} {c:?}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2560,8 +2602,8 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// The scale and the codes of a run as the rule says (q 31 for six bits, 15 for five, 7 for four, 3 for three), every candidate summed in full: what the
-    /// layouts' fits (int6_run, int5_run, int4_run, int3_run) give without their bound.
+    /// The scale and the codes of a run as the rule says (the first fit's: q 15 for five bits, 3 for three), every candidate summed in full: what
+    /// int5_run and int3_run give without their bound.
     pub(crate) fn unpruned_run(run: &[u16], q: f32) -> (u16, [u8; 32]) {
         let w: Vec<f32> = run.iter().map(|&x| bf16_f32(x)).collect();
         let amax = w.iter().fold(0f32, |m, x| m.max(x.abs()));
@@ -2573,7 +2615,7 @@ pub(crate) mod tests {
             }
             let cf = bf16_f32(c);
             let err = w.iter().fold(0f32, |e, &x| {
-                let d = rne_clamp(x / cf, q) * cf - x;
+                let d = rne_clamp(x / cf, -q, q) * cf - x;
                 e + d * d
             });
             if s == 0 || err < least {
@@ -2584,10 +2626,32 @@ pub(crate) mod tests {
         if s != 0 {
             let sf = bf16_f32(s);
             for (c, &x) in codes.iter_mut().zip(&w) {
-                *c = (rne_clamp(x / sf, q) as i32 + q as i32 + 1) as u8;
+                *c = (rne_clamp(x / sf, -q, q) as i32 + q as i32 + 1) as u8;
             }
         }
         (s, codes)
+    }
+
+    /// `got`, what the pack of q's width gives for the run, held to its fit: each weight the nearest of the fit's codes (-(q + 1) to q by the second fit, -q to q by the first) times the scale,
+    /// rounded to bf16 once, and at most half a step off where the codes reach it. Whether the run tells its fit from a simpler one: it takes the lowest code (the second), or another scale than
+    /// its largest weight over q (the first).
+    pub(crate) fn holds_its_run(run: &[u16], got: &[u16], q: f32) -> bool {
+        let second = fit_of((q + 1.0).log2() as u32 + 1) == 2;
+        let (s, codes) = if second { fit_run(run, q) } else { unpruned_run(run, q) };
+        let (sf, lo) = (bf16_f32(s), if second { -q - 1.0 } else { -q });
+        for ((&x, &g), &u) in run.iter().zip(got).zip(&codes) {
+            let (x, c) = (bf16_f32(x), u as f32 - q - 1.0);
+            assert_eq!(c, (x / sf).round_ties_even().clamp(lo, q), "{x} under {sf}");
+            assert_eq!(g, f32_bf16(c * sf), "{x} under {sf}");
+            let past = ((x / sf).abs() - if x / sf < 0.0 { -lo } else { q }).max(0.0) * sf.abs();
+            assert!((bf16_f32(g) - x).abs() <= 0.5 * sf.abs() * 1.0001 + past + x.abs() / 128.0, "{x} under {sf}: {}", bf16_f32(g));
+        }
+        let amax = run.iter().map(|&x| bf16_f32(x).abs()).fold(0f32, f32::max);
+        if second {
+            codes.contains(&0)
+        } else {
+            s != f32_bf16(amax / q)
+        }
     }
 
     /// W [64 (rb + ballast), 16 ks] whose step s of the first rb row blocks has `t3(s)` weights of ranks 6-9, `lit(s)`
@@ -2990,7 +3054,7 @@ mod int_checked_tests {
         }
     }
 
-    /// Codes and scales no fit would make (every code -q to q, scales of both signs, zero, subnormal and the largest) packed as they are: every weight decodes to int_value of its code and its run's scale, bit
+    /// Codes and scales no fit would make (every code -(q + 1) to q, scales of both signs, zero, subnormal and the largest) packed as they are: every weight decodes to int_value of its code and its run's scale, bit
     /// for bit; where they are the fit's, the pack is the one pack_int makes; refused: a code past q, a scale not finite, sizes that are not the layout's; a changed byte of the codes or the scales does not hold.
     #[test]
     fn given_codes_and_scales_are_kept_bit_for_bit() {
@@ -3015,7 +3079,8 @@ mod int_checked_tests {
             ),
             (15, pack_int5_runs_checked, unpack_int5, int5_value, int5_run, INT5_TAG),
         ] {
-            let code: Vec<i8> = (0..rows * cols).map(|_| (next() % (2 * q as u64 + 1)) as i8 - q).collect();
+            let low = if q == 31 { -32i8 } else { -15 };
+            let code: Vec<i8> = (0..rows * cols).map(|_| (next() % (q as i64 - low as i64 + 1) as u64) as i8 + low).collect();
             let special = [0x0000u16, 0x8000, 0x0001, 0x7F7F, 0xFF7F, 0x3C00, 0xBF80];
             let scale: Vec<u16> = (0..rows * cols / 32).map(|i| special.get(i).copied().unwrap_or_else(|| next() as u16 & 0xBF7F | 0x3000)).collect();
             assert!(scale.iter().all(|&s| s & 0x7F80 != 0x7F80));
@@ -3032,7 +3097,7 @@ mod int_checked_tests {
                 (fitted.iter().flat_map(|f| f.1.iter().map(|&u| u as i8 - (q + 1))).collect(), fitted.iter().map(|f| f.0).collect());
             assert_eq!(pack(&c, &s, rows, cols), if q == 31 { pack_int6(&w, rows, cols) } else { pack_int5(&w, rows, cols) });
             // refused
-            for bad in [q + 1, -(q + 1), i8::MIN, i8::MAX] {
+            for bad in [q + 1, low - 1, i8::MIN, i8::MAX] {
                 let mut c = code.clone();
                 c[7] = bad;
                 assert!(pack(&c, &scale, rows, cols).is_none(), "code {bad}");
@@ -3129,7 +3194,7 @@ mod rows_tests {
     }
 
     /// The row layout holds the block layout's very codes and scales (the same fit and rounding, placed a row at a time): for weights of a trained matrix's spread, with runs of zeros, the extreme words and a row of
-    /// one value, at the three widths; the codes and the scales read from the row bytes are the block layout's, and each run's are the fit's (`unpruned_run`, apart from the packers); every weight decodes to the block
+    /// one value, at the three widths; the codes and the scales read from the row bytes are the block layout's, and each run's are the fit's (`fit_run`); every weight decodes to the block
     /// layout's, bit for bit; the sizes are a row's stride and a row's scales; the pack checked is the pack.
     #[test]
     fn rows_hold_the_block_layouts_codes_and_scales() {
@@ -3154,7 +3219,7 @@ mod rows_tests {
             assert_eq!(rs, bs, "{bits} bits: the scales");
             assert_eq!(ru, bu, "{bits} bits: the codes");
             for (i, run) in w.chunks(32).enumerate() {
-                let (s, c) = tests::unpruned_run(run, q);
+                let (s, c) = if fit_of(bits) == 2 { fit_run(run, q) } else { first_fit_run(run, q) };
                 assert_eq!((rs[i], &ru[32 * i..32 * i + 32]), (s, &c[..]), "{bits} bits: run {i}");
             }
             let (mut a, mut b) = (vec![0u16; w.len()], vec![0u16; w.len()]);
