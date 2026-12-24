@@ -834,7 +834,7 @@ impl Dyn {
     /// for prompts, which reads the keys and values once for many rows, where the picks' kernel reads them again for each. By a row's position alone, so that a prompt read
     /// in other pieces, or beside other sequences, has the same kernel and the same sums for the same row (`KernAttn::prompt`; kindcheck cuts one there). No row that decodes: each is its own sequence's, with
     /// nothing to share. Nor in a captured graph, which runs again at other positions.
-    fn whole_rows(&self, p: &Part, n: usize) -> usize {
+    pub(super) fn whole_rows(&self, p: &Part, n: usize) -> usize {
         match &self.picks {
             Some(r) if !self.verifying.get() && !self.capturing.get() && !self.picked_decodes(p, n) => r.whole.get().saturating_sub(self.start.get()).min(n),
             _ => 0,
