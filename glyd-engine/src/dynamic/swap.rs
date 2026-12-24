@@ -99,6 +99,9 @@ pub(super) struct Swap {
     secs: f64,
     /// Bytes copied out, and back (`Dyn::swap_moved`).
     moved: (usize, usize),
+    /// Copies back begun while a step or a copy of tables was queued (`Paged::queued`), for the check of their order.
+    #[cfg(feature = "dev")]
+    beside: usize,
 }
 
 impl Swap {
@@ -114,6 +117,8 @@ impl Swap {
             bytes: 0.0,
             secs: 0.0,
             moved: (0, 0),
+            #[cfg(feature = "dev")]
+            beside: 0,
         })
     }
 
@@ -545,7 +550,12 @@ impl Dyn {
         if self.snap_n.len() > slot {
             self.snap_n[slot] = img.mark;
         }
-        self.upload_tables(slot)?;
+        #[cfg(feature = "dev")]
+        {
+            sw.beside += self.paged.as_ref().is_some_and(|pg| pg.queued) as usize;
+        }
+        // (on the engine's stream, after what was queued there before: the slot may be one a finished sequence left this round, whose emptied table is still to be copied)
+        self.upload_tables_queued(slot)?;
         sw.moved.1 += moved;
         sw.loading.push(Loading { slot, at, began, done, moved });
         Ok(Some(img.n))
@@ -656,6 +666,12 @@ impl Dyn {
     /// The swap's copies done (its stream waited for): what they give back to the pools is counted.
     pub(super) fn swap_sync(&self) -> Result<()> {
         self.swap.as_ref().map_or(Ok(()), Swap::sync)
+    }
+
+    /// The copies back begun so far while a step or a copy of tables was queued.
+    #[cfg(feature = "dev")]
+    pub(crate) fn swaps_beside(&self) -> usize {
+        self.swap.as_ref().map_or(0, |sw| sw.beside)
     }
 
     /// The bytes swapped out and back so far.
