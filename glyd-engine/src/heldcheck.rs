@@ -414,6 +414,11 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     let (mut today, mut held) = (engine("0", false, false)?, engine(now, false, false)?);
     // (by hand is an answer where a row's bits do not turn on what runs beside it: with experts they may, beside a prompt)
     let (alone, vocab) = (exact || !held.has_experts(), held.desc().vocab as u32);
+    if plant == "wide" && (exact || !alone) {
+        return err(format!(
+            "heldcheck {case} --plant wide: only without experts and without --exact are replies held to passes by hand that a wider pass parts from"
+        ));
+    }
     // (whether a row has the bits of a pass of its own in steps of at most so many rows: with exact replies in any)
     let of_one = |widest: usize| exact || widest <= EXACT_ROWS;
     let mut fails = 0;
