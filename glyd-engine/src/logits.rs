@@ -13,6 +13,7 @@
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
 mod exact;
+mod written;
 
 use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
@@ -11389,6 +11390,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
 const USERCHECK_FLAGS: &[&str] = &[
     "chunk",
     "ctx",
+    "cut-back",
     "device-plan",
     "dir",
     "draft",
@@ -15109,6 +15111,9 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     if let Some(limit) = crate::kv_host::asked(a).map_err(|r| Error(r.what))? {
         return users_from_host(case, level, users, a.num("tokens", 20usize)?, a.has("kv12"), a.has("lookup"), limit);
+    }
+    if a.has("cut-back") {
+        return written::users_cut_back(case, level, users);
     }
     if a.has("lookup") || a.has("draft-model") {
         return users_looked_up(case, level, users, a.num("tokens", 48usize)?, a.has("draft-model"), a.flag("dir").map(Path::new));
