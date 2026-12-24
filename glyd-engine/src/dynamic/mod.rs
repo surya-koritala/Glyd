@@ -5461,23 +5461,7 @@ impl Dyn {
     /// changes no row of the pass's residual, so it runs on other rows of the same pass after it (src/dynamic/score.rs).
     unsafe fn head_at(&self, p: &Part, from: usize, head: usize, out: [u64; 3]) -> Result<()> {
         let (s, [logits, tok, val]) = (self.dev.stream, out);
-        let first = (from * p.d.hidden * 2) as u64;
-        if let Some(post) = p.d.post {
-            self.lin(&p.mats[post], p.slot(Slot::H) + first, head, p.slot(Slot::Hid))?;
-        }
-        let hl = match p.d.final_norm {
-            Some((w, y, plus1)) => {
-                let (x, y, w, out, rows, hid) =
-                    (p.slot(Slot::X) + first, p.slot(y) + first, p.small[w].ptr, p.slot(Slot::Hlast), head as u32, p.d.hidden as i32);
-                if plus1 {
-                    self.k35.rmsnorm_add(s, x, y, w, out, rows, hid, p.d.eps)?;
-                } else {
-                    self.kern.rmsnorm_add(s, x, y, w, out, rows, hid, p.d.eps)?;
-                }
-                p.slot(Slot::Hlast)
-            }
-            None => p.slot(Slot::H) + first,
-        };
+        let hl = self.head_rows_in(p, from, head)?;
         // (a draft head's LM head is the model's)
         let lm = if !std::ptr::eq(p, &self.big) && matches!(p.d.first, Op::MtpIn { .. }) { &self.big.mats[self.big.d.lm] } else { &p.mats[p.d.lm] };
         self.lin(lm, hl, head, logits)?;
@@ -5509,6 +5493,28 @@ impl Dyn {
             }
         }
         self.kern.argmax_rows(s, logits, p.d.vocab as i32, head as u32, tok, val)
+    }
+
+    /// The rows the LM head multiplies, of the `head` rows of part `p`'s last pass from its row `from` on: the draft model's post projection, and the final norm
+    /// where the description adds it here. No row of the pass's residual changes, so it runs on other rows of the same pass after it (src/dynamic/score.rs).
+    unsafe fn head_rows_in(&self, p: &Part, from: usize, head: usize) -> Result<u64> {
+        let (s, first) = (self.dev.stream, (from * p.d.hidden * 2) as u64);
+        if let Some(post) = p.d.post {
+            self.lin(&p.mats[post], p.slot(Slot::H) + first, head, p.slot(Slot::Hid))?;
+        }
+        Ok(match p.d.final_norm {
+            Some((w, y, plus1)) => {
+                let (x, y, w, out, rows, hid) =
+                    (p.slot(Slot::X) + first, p.slot(y) + first, p.small[w].ptr, p.slot(Slot::Hlast), head as u32, p.d.hidden as i32);
+                if plus1 {
+                    self.k35.rmsnorm_add(s, x, y, w, out, rows, hid, p.d.eps)?;
+                } else {
+                    self.kern.rmsnorm_add(s, x, y, w, out, rows, hid, p.d.eps)?;
+                }
+                p.slot(Slot::Hlast)
+            }
+            None => p.slot(Slot::H) + first,
+        })
     }
 
     /// What a pass of part `p` on n rows at `pos` makes once for every layer before its operations run: the tables of its rows that decode, each its sequence's
