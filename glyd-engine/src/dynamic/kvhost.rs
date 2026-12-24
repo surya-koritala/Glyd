@@ -348,9 +348,12 @@ enum Which<'a> {
     Keys(&'a [u128]),
 }
 
-/// The times blocks are copied to the host as the tier is turned on, and one back, to measure the rates (`Dyn::host_calibrate`), and the most blocks at once.
+/// The times blocks are copied to the host as the tier is turned on, and back, to measure the rates (`Dyn::host_measured`), and the most blocks at once.
 const CALIBRATE: usize = 4;
 const CALIBRATE_BLOCKS: usize = 16;
+/// The waits before a reading that is not believed (`Rates::believed`) is asked again as the tier is turned on: chosen, each long enough for another program's burst to pass, a sixth of a second
+/// in all.
+const ASKED_AGAIN: [u64; 4] = [10, 20, 40, 80];
 /// The share of the steps' time on the GPU that gathering blocks ahead of their going may take (`Queue::credit`): chosen, the most the tier may cost a server
 /// whose conversations never come back. The time is this GPU's own, of its steps and of its copies.
 const SHARE: f64 = 0.01;
@@ -821,6 +824,8 @@ impl Dyn {
         if let Some(pg) = self.paged.as_mut() {
             pg.pages.host_keep(made.is_some());
         }
+        // (nor is any copy of a recurrent model's states the host's: its store begins empty)
+        self.named.lru.unsend_all();
         let block = |s: &Shape| (0..s.groups.len()).map(|g| s.staged(g)).sum::<usize>();
         self.host_kv = made.map(|(shape, stage)| HostKv {
             lead: (LEAD * (self.chunk / BLOCK + 1)).max((limit / LEAD_SHARE) as usize / block(&shape)),
@@ -833,40 +838,98 @@ impl Dyn {
         let _ = self.host_calibrate();
     }
 
-    /// The rates of this GPU's copies measured as the tier is turned on, before any request: a block of every group sent to the host as a leaving block is
-    /// (`host_send`), CALIBRATE_BLOCKS times together where a part of the staging memory holds as many, and written back as a copy back writes it
-    /// (`host_load`), CALIBRATE times. The block is block 0 of every pool, which no sequence is ever given; it is written with the bytes just read from it,
-    /// so it holds what it held. An engine with a ring in 12-bit pages is not measured here (its copies go through the library's save and load, which take a
-    /// page some step wrote).
+    /// The rates of this GPU's copies measured as the tier is turned on, before any request. A reading far under what the card's bus carries is asked again, a little later each time, and the
+    /// fastest is taken: another program may hold the GPU or the bus just now.
     fn host_calibrate(&mut self) -> Result<()> {
-        let Some(hx) = &self.host_kv else { return Ok(()) };
-        if hx.shape.form() != Form::Bf16 {
+        let mut rates = self.host_measured(CALIBRATE)?;
+        if rates == Rates::default() {
             return Ok(());
+        }
+        let bus = crate::dev::pci_address(self.dev.ordinal).and_then(|gpu| crate::topology::bus_rate(&gpu));
+        for wait in ASKED_AGAIN {
+            if rates.believed(bus) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            rates = rates.faster(self.host_measured(CALIBRATE)?);
+        }
+        // (a development build's: a first reading of so many bytes a second both ways, as one beside other work gives)
+        if let Some(poor) = crate::tune!("GLYD_ENGINE_KV_HOST_FIRST_RATE").and_then(|v| v.parse::<f64>().ok()) {
+            rates = Rates { out: (poor, 1.0), back: (poor, 1.0) };
+        }
+        if let Some(hx) = &self.host_kv {
+            hx.q.borrow_mut().rates = rates;
+        }
+        Ok(())
+    }
+
+    /// `ModelStep::host_measure`: the rates measured again beside the server's own work, what is under way let go to its end first, and taken in the place of those before: bytes a second back, as
+    /// a copy was priced until now and is from now on. Where a block cannot be measured (`host_measured`) the rate back is forgotten, so that the next copy back is priced at the rate of the
+    /// copies out, which are measured all along, and is measured itself.
+    pub(super) fn host_measure_again(&mut self) -> Result<Option<(f64, f64)>> {
+        let Some(hx) = &self.host_kv else { return Ok(None) };
+        let was = hx.q.borrow().rates;
+        self.host_land(Land::All)?;
+        let mut rates = self.host_measured(1)?;
+        if rates == Rates::default() {
+            rates = Rates { back: (0.0, 0.0), ..was };
+        }
+        if let Some(hx) = &self.host_kv {
+            hx.q.borrow_mut().rates = rates;
+        }
+        Ok(Some((was.back_rate().unwrap_or(0.0), rates.back_rate().unwrap_or(0.0))))
+    }
+
+    /// The rates of this GPU's copies now: a block of every group sent to the host as a leaving block is (`host_send`), CALIBRATE_BLOCKS times together where a part of the staging memory holds as
+    /// many, and as many written back as a copy back writes them (`host_load`), `times` times, the fastest of each way (`Rates::faster`). The block is block 0 of every pool, which no sequence is
+    /// ever given; it is written with the bytes just read from it, so it holds what it held. An engine with a ring in 12-bit pages is not measured here, and its rates are none (its copies go
+    /// through the library's save and load, which take a page some step wrote).
+    fn host_measured(&self, times: usize) -> Result<Rates> {
+        let Some(hx) = &self.host_kv else { return Ok(Rates::default()) };
+        if hx.shape.form() != Form::Bf16 {
+            return Ok(Rates::default());
         }
         self.dev.sync()?;
         let block = Owed { key: 0, blocks: (0..hx.shape.groups.len()).map(|g| (g, 0)).collect(), back: true };
         let n = (hx.stage.borrow().part / self.host_cost(hx, &block)).clamp(1, CALIBRATE_BLOCKS);
-        for _ in 0..CALIBRATE {
-            self.host_send(hx, vec![block.clone(); n])?;
-            self.host_land(Land::All)?;
-            let made = std::mem::take(&mut hx.q.borrow_mut().out);
-            let d = decode(&hx.shape, 0, &made[0].1).map_err(Error)?;
-            let (t, mut bytes) = (std::time::Instant::now(), 0);
-            for (g, rings) in &d.sections {
-                for (bytes_of, &(r, form)) in rings.iter().zip(&hx.shape.groups[*g].1) {
-                    let RingForm::Bf16 { per, values } = form else { continue };
-                    let (ko, vo) = self.ring_off[r];
-                    self.kc.write_later(ko as usize, &bytes_of[..per])?;
-                    if values {
-                        self.vc.write_later(vo as usize, &bytes_of[per..])?;
+        // (the blocks that came to the host before these, which the scheduler has not taken yet, and the rates so far stay as they are)
+        let (before, kept) = {
+            let mut q = hx.q.borrow_mut();
+            (std::mem::take(&mut q.out), std::mem::take(&mut q.rates))
+        };
+        let mut best = Rates::default();
+        let mut measured = || -> Result<()> {
+            for _ in 0..times {
+                self.host_send(hx, vec![block.clone(); n])?;
+                self.host_land(Land::All)?;
+                let (made, mut one) = {
+                    let mut q = hx.q.borrow_mut();
+                    (std::mem::take(&mut q.out), std::mem::take(&mut q.rates))
+                };
+                let Some((_, first)) = made.first() else { return Err(Error("no block came of those sent".into())) };
+                let d = decode(&hx.shape, 0, first).map_err(Error)?;
+                let (t, mut bytes) = (std::time::Instant::now(), 0);
+                for (g, rings) in (0..n).flat_map(|_| &d.sections) {
+                    for (bytes_of, &(r, form)) in rings.iter().zip(&hx.shape.groups[*g].1) {
+                        let RingForm::Bf16 { per, values } = form else { continue };
+                        let (ko, vo) = self.ring_off[r];
+                        self.kc.write_later(ko as usize, &bytes_of[..per])?;
+                        if values {
+                            self.vc.write_later(vo as usize, &bytes_of[per..])?;
+                        }
+                        bytes += bytes_of.len();
                     }
-                    bytes += bytes_of.len();
                 }
+                self.kc.writes_done()?;
+                one.back(bytes, t.elapsed().as_secs_f64());
+                best = best.faster(one);
             }
-            self.kc.writes_done()?;
-            hx.q.borrow_mut().rates.back(bytes, t.elapsed().as_secs_f64());
-        }
-        Ok(())
+            Ok(())
+        };
+        let ran = measured();
+        let mut q = hx.q.borrow_mut();
+        (q.out, q.rates) = (before, kept);
+        ran.map(|()| best)
     }
 
     /// `ModelStep::host_save` (#594: a conversation's blocks saved to a file): the blocks named among `keys` that the pools hold by name copied to the host now,
@@ -1333,15 +1396,18 @@ impl Dyn {
     }
 
     /// `ModelStep::host_price`: what copying back the start of `tokens` tokens named `keys` moves (`host_reach` gave `tokens`): the bytes copied back, each
-    /// entry the pools lack its group's rings', and the bytes copied to the host first, the blocks the copies would take the place of (`Pages::displaced`:
-    /// each such name's rings in every group that would go with it).
+    /// entry the pools lack its group's rings', and a recurrent model's states where they come from the host; and the bytes copied to the host first, the
+    /// blocks the copies would take the place of (`Pages::displaced`: each such name's rings in every group that would go with it).
     pub(super) fn host_price_of(&self, keys: &[u128], tokens: usize) -> Option<(usize, usize)> {
         let (hx, pg) = (self.host_kv.as_ref()?, self.paged.as_ref()?);
         let ring = |g: usize| hx.shape.groups[g].1.iter().map(|r| r.1.bytes()).sum::<usize>();
-        let lacks = pg.pages.lacks(keys, (tokens / BLOCK).min(keys.len()), self.chunk);
+        let n = (tokens / BLOCK).min(keys.len());
+        let lacks = pg.pages.lacks(keys, n, self.chunk);
         let mut takes = vec![0usize; pg.pages.groups()];
         lacks.iter().for_each(|l| takes[l.group] += 1);
-        let back = lacks.iter().map(|l| ring(l.group)).sum();
+        // (a recurrent model's states at the start's end, where the GPU keeps none of them: they alone may be what comes back)
+        let states: usize = if n > 0 && !self.cuts() && self.kept_copy(keys, n).is_none() { hx.shape.states.iter().sum() } else { 0 };
+        let back = states + lacks.iter().map(|l| ring(l.group)).sum::<usize>();
         let (names, short) = pg.pages.displaced(&takes, &hx.q.borrow().ahead);
         let out: usize = names.iter().map(|&(_, m)| HEAD + (0..takes.len()).filter(|g| m & (1 << g) != 0).map(|g| 4 + ring(g)).sum::<usize>()).sum();
         // (and the blocks a group is short of even with those of the sequences known to give theirs up next: priced as going to the host)

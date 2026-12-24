@@ -17,6 +17,7 @@ mod exact;
 mod guess_room;
 mod guesses;
 mod judge;
+mod priced;
 mod promptlp;
 mod remade;
 mod written;
@@ -11619,7 +11620,7 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
         let (mut turns, mut new) = (vec![Asked::new(); users], Asked::new());
         // (a context of its own: its figures are this check's alone)
         let mut sched = Sched::new(&mut *s, k)
-            .in_context(crate::runtime::context::Context::new())
+            .in_context(crate::runtime::context::Context::telling())
             .host_tier(if tier { limit } else { 0 })
             .recording(true)
             .overlapping(true);
@@ -12972,6 +12973,9 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
     if a.has("kv-host") {
         return keep_host_check(a);
     }
+    if a.has("poor-rate") {
+        return priced::poor_rate_mends(a);
+    }
     let case = a.need(1, "CASE")?;
     let level = a.flag("level").unwrap_or("penguin");
     let (mut e, routers): (Dyn, Option<Routers>) = match a.flag("dir") {
@@ -13736,7 +13740,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
     }
     let (r1, r2, p2, found, stored, returned) = {
         let lent: &mut dyn ModelStep = &mut *s;
-        let mut sched = Sched::new(lent, 2).host_tier(1 << 30);
+        let mut sched = Sched::new(lent, 2).in_context(crate::runtime::context::Context::telling()).host_tier(1 << 30);
         if let (false, why) = sched.host_tier_state() {
             return err(format!("keepcheck {case} --kv-host: the host tier is off: {}", why.unwrap_or("not asked for")));
         }

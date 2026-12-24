@@ -1044,6 +1044,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("places"),
     DevFlag::switch("plain"),
     DevFlag::value("plan").but(&["storebench"]),
+    DevFlag::switch("poor-rate"),
     DevFlag::value("pos"),
     DevFlag::value("positions"),
     DevFlag::switch("precise"),

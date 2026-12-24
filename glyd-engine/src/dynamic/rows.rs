@@ -5054,6 +5054,9 @@ impl ModelStep for Dyn {
     fn host_copies(&self) -> Option<crate::kv_host::Copies> {
         self.host_figures()
     }
+    fn host_measure(&mut self) -> Result<Option<(f64, f64)>> {
+        self.host_measure_again()
+    }
     fn host_save(&mut self, keys: &[u128]) -> Result<()> {
         self.host_save_of(keys)
     }

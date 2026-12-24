@@ -259,7 +259,8 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 
 ## Operations: metrics, readiness and drain
 
-`GET /metrics` (guarded by the key where there is one: Prometheus takes `authorization: {credentials: ...}` in its scrape config; `--metrics-no-auth` answers it without the key, for a router that sends none, as llm-d's) answers, from the first request on:
+`GET /metrics` (guarded by the key where there is one: Prometheus takes `authorization: {credentials: ...}` in its scrape config; `--metrics-no-auth` answers it without the key, for a router that sends none, as llm-d's) answers, from the first request on, the
+figures below. They are the operator's: some of them count what was found in the cache, whatever callers are told of it (`cache_salt`, below), so do not leave this route open to a server's users.
 
 | metric | kind | what |
 |---|---|---|
@@ -1180,6 +1181,13 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `fields.refused` | 1 |
 | `info_version` | 2 |
 | `instance_id` | 9 |
+| `kv_host.back_bytes_per_s` | after 21 |
+| `kv_host.declined` | after 21 |
+| `kv_host.limit_bytes` | after 21 |
+| `kv_host.measured_again` | after 21 |
+| `kv_host.out_bytes_per_s` | after 21 |
+| `kv_host.state` | after 21 |
+| `kv_host.why` | after 21 |
 | `level.effective` | 1 |
 | `level.lossless` | 1 |
 | `level.requested` | 1 |
@@ -2266,6 +2274,12 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   costs the request nothing: the store is not touched and the prompt runs as with the tier off. (A rule that priced the first copy of a start at the link's
   nominal 25 GB/s copied a 1,000-token prefix back in 0.40 s on an RTX 4080 SUPER where running it again took 0.29 s:
   benchmarks/gpu/rtx4080s-kv-host-tier-2026-12-02.)
+- A poor reading of those rates does not last. At the start one far under what the GPU's bus carries (a thirty-second of it) is asked again a few times before it is used, since another program may
+  hold the GPU or the bus just then. Later, where copies back were declined, the rates are measured again with a few blocks there and back, five seconds after the last time at the earliest and,
+  while they turn out as they were, after twice as long each time, up to ten minutes; it is done between two steps where no prompt waits or is read, or at the latest after twice the wait
+  (`a_poor_first_reading_of_the_copies_rates_mends_itself`). The start's lines say the rate copies back go at, and the log says once when they are priced out and when a new reading lets them in
+  again, with the copies made and declined so far. `kv_host` of `/v1/glyd/info` has the rates (`out_bytes_per_s`, `back_bytes_per_s`), the copies declined for their price (`declined`) and how often
+  the rates were measured again (`measured_again`), shown where cached usage is (`GLYD_ENGINE_CACHED_USAGE=1`: Endpoints, above) and null elsewhere.
 - No request waits for the copy of a conversation nobody came back to. Most of what a busy server's cache lets go is asked for once, so its blocks are copied
   beside the steps, ahead of their going, for under a hundredth of the GPU's time; where that has not kept up (many long prompts at once), a block goes
   without a copy, its name is kept (16 bytes), and its conversation, if it comes back, runs those tokens again. The blocks of a conversation that came back
@@ -2278,11 +2292,12 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   A server whose conversations take turns and hold more than the tier in all finds little of them there, and runs their tokens again: give it more.
 - A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
 - `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...,
-  "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their
+  "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"measured_again":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their
   price; `stored_bytes`: the bytes copied to the host; `unread`: blocks let go for room that no prompt had back, the copies made for nothing; `owed`: blocks
   whose copy to the host is still to be made or on its way; `waited`: blocks a step waited for the copy of before it wrote them; `uncopied`: blocks that left
-  without a copy; the rates the copies have gone at, 0 before any; `images`: sequences sent back for room whose keys, values and states the same store holds now, and `image_bytes` the memory
-  it holds for them, which counts against the same limit: the tier's blocks give theirs up for them),
+  without a copy; the rates the copies have gone at, 0 before any; `measured_again`: how often they were measured again because copies were declined; `images`: sequences sent back for room whose keys, values and states the same store holds now, and `image_bytes` the memory
+  it holds for them, which counts against the same limit: the tier's blocks give theirs up for them; `returned`, `unread`, `declined`, `measured_again` and the rates are shown where cached
+  usage is, and null elsewhere),
   or `{"state":"off","why":"..."}`; `/metrics` has `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` (gauges),
   `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_stored_bytes_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` and
   `glyd_kv_host_blocks_unread_total` (counters) where it is on.
