@@ -60,20 +60,35 @@ Examples:
     glyd -b dataset.bin
 "#;
 
-fn print_usage() {
-    eprintln!(
+/// Every command and every option of the file codec: `glyd --help` and `glyd help --all`.
+fn usage() -> String {
+    format!(
         r#"Glyd: LLM weights and KV cache compressed without loss, the engine that runs them, and compression for files
 Usage: glyd COMMAND [ARGS]   (glyd help COMMAND says more of one; glyd man prints the manual page)
-{commands}       glyd compress|decompress FILE [-o OUT]   compress or decompress a file: Glyd's file codec (docs/codec/README.md; the options below; `glyd [OPTIONS] FILE` is the same)
-       (the store, which compresses across objects, is the glyd-store command)
-       The engine is in this program where it was built with it (glyd --version says so), else the glyd-engine command beside it or on PATH.
-       A file named run is ./run
+{commands}
+  glyd compress|decompress FILE [-o OUT]
+                                    compress or decompress a file: Glyd's file
+                                    codec (docs/codec/README.md; the options
+                                    below; `glyd [OPTIONS] FILE` is the same)
+
+The store, which compresses across objects, is the glyd-store command.
+The engine is in this program where it was built with it (glyd --version says so), else the glyd-engine command beside it or on PATH.
+A file named run is ./run
 Exit status: 0 done, 1 an error, 3 not supported (glyd supports MODEL: the engine does not run it)
 
 {options}"#,
         commands = glyd::cmdtable::overview(),
         options = CODEC_OPTIONS
-    );
+    )
+}
+
+fn print_usage() {
+    eprintln!("{}", usage());
+}
+
+/// What `glyd` alone and `glyd help` say: the few commands to start with (`cmdtable::first_screen`), by whether an engine is here to run a model.
+fn first_screen() -> String {
+    glyd::cmdtable::first_screen(LINKED || find_engine().is_some())
 }
 
 /// `glyd help compress` and `glyd help decompress`: the codec's usage and its options, on the standard output as every command's help is.
@@ -499,23 +514,25 @@ fn run() -> io::Result<()> {
         glyd_engine::entry::main("glyd-engine", args[1..].to_vec(), None);
     }
     if args.len() == 1 {
-        print_usage();
+        // (on standard error: `glyd` in a pipe, its flags forgotten, writes no help into the file)
+        eprint!("{}", first_screen());
         return Ok(());
     }
-    // `glyd man` is the manual page and `glyd help [COMMAND]` the help, both made from the command table (src/cmdtable.rs); a file named man or help is ./man
+    // `glyd man` is the manual page and `glyd help [COMMAND | --all]` the help, both made from the command table (src/cmdtable.rs); a file named man or help is ./man
     if matches!(args[1].as_str(), "man" | "help") && !Path::new(&args[1]).exists() {
         if args[1] == "man" {
             print!("{}", glyd::cmdtable::man());
             return Ok(());
         }
         match args.get(2).map(String::as_str) {
-            None => print_usage(),
+            None => print!("{}", first_screen()),
+            Some("--all") => print!("{}", usage()),
             // (the codec's words are no command of the table: their help is its options)
             Some(c @ ("compress" | "decompress")) => print!("{}", codec_help(c)),
             Some(c) => match glyd::cmdtable::help(c) {
                 Some(h) => print!("{h}"),
                 None => {
-                    eprintln!("glyd help: {c} is not a command of glyd (glyd --help lists them)");
+                    eprintln!("glyd help: {c} is not a command of glyd (glyd help --all lists them)");
                     std::process::exit(1);
                 }
             },
