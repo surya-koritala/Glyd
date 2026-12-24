@@ -408,8 +408,9 @@ fn delta_case(t: &mut Tally, k: &Kern35, dev: &Dev, r: &mut Rng, nk: usize, nv: 
     Ok(())
 }
 
-/// The rows of a ring in the checks below: the most rows run again, and a step's four new ones.
-const RING: usize = HELD + 4;
+/// The most new rows of a sequence in a step of the checks below (its own and seven guesses, as a server's: src/sched.rs), and the rows of a ring: those, and the most run again.
+const NEW: usize = 8;
+const RING: usize = HELD + NEW;
 
 /// What `held_bits` ran and found.
 #[derive(Default)]
@@ -424,7 +425,7 @@ struct HeldRun {
 }
 
 /// The convolution and the gated delta rule with states written now and then (`Kern35::conv_held`, `delta_held`) against states written after every row (`conv_rows`, `delta_rows`), bit for bit, on
-/// random rows: `users` sequences over `steps` steps, each step 1 to 4 rows of each (its own token, then guesses), of which 1 to all are kept; the states written after the sequence's own token,
+/// random rows: `users` sequences over `steps` steps, each step 1 to 8 rows of each (its own token, then guesses), of which 1 to all are kept; the states written after the sequence's own token,
 /// after its held rows, after all but the last of them or not at all, by chance, another for each sequence. Now and then a sequence's states after its held rows are written to a copy too.
 /// `skip`: a planted mistake, the oldest held row left out.
 fn held_bits(k: &Kern35, dev: &Dev, r: &mut Rng, (nk, nv): (usize, usize), users: usize, steps: usize, skip: bool) -> Result<HeldRun> {
@@ -448,7 +449,7 @@ fn held_bits(k: &Kern35, dev: &Dev, r: &mut Rng, (nk, nv): (usize, usize), users
         .map(|_| {
             let (s0, s1): (Vec<f32>, Vec<f32>) = (start.v(3 * c, -3.0, 3.0), (0..nv * 128 * 128).map(|_| start.f(-0.1, 0.1)).collect());
             let mut places = vec![[up(&s0)?, up32(&s1)?]];
-            for _ in 0..4 {
+            for _ in 0..NEW {
                 places.push(two(sizes)?);
             }
             Ok(Seq { places, at: 0, states: [up(&s0)?, up32(&s1)?], rings: two(notes.map(|b| b * RING))?, first: 0, held: 0 })
@@ -473,11 +474,12 @@ fn held_bits(k: &Kern35, dev: &Dev, r: &mut Rng, (nk, nv): (usize, usize), users
                 sts.extend([0; 4]);
                 words.extend([0; 5]);
             }
-            let rows = 1 + pick(4);
-            // (room for the held rows and the next step's four)
-            let full = q.held + rows > HELD;
-            let keep = [q.held + 1, q.held, q.held.saturating_sub(1), 0][pick(if full { 3 } else { 4 })];
-            let free: Vec<usize> = (0..5).filter(|p| *p != q.at).collect();
+            let rows = 1 + pick(NEW);
+            // (no more rows held after it than a step runs again)
+            let mut keeps = vec![q.held + 1, q.held, q.held.saturating_sub(1), 0];
+            keeps.retain(|k| q.held + rows - k <= HELD);
+            let keep = keeps[pick(keeps.len())];
+            let free: Vec<usize> = (0..=NEW).filter(|p| *p != q.at).collect();
             let mut from = q.at;
             for t in 0..rows {
                 let (a, b) = (&q.places[from], &q.places[free[t]]);

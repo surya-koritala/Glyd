@@ -2703,9 +2703,11 @@ pub struct HeadPlan {
     pub bytes: u64,
     /// The most guesses a sequence takes in a step.
     pub guesses: usize,
-    /// The places for a sequence's recurrent states after a guess, a guess of a step each, and the bytes of one (among the plan's `kv`; 0 of 0 bytes: a model with no such states).
+    /// The guesses a step has room for beside the sequences' recurrent states: places for the states after each, and the bytes of one (among the plan's `kv`; 0 of 0 bytes: a model with no such states).
     pub places: usize,
     pub place: u64,
+    /// Or what the rows held beside every sequence's states take (src/dynamic/held_rows.rs), as many guesses among them, where every operation on the states takes them; 0: places.
+    pub rings: u64,
     /// The context each user has without the head, where nobody named one and the head took its room first (`sizing::head_first`). None: the context is what it is without a head.
     pub instead_of: Option<usize>,
 }
@@ -2872,7 +2874,8 @@ impl LoadPlan {
         match &self.head {
             Head::None => {}
             Head::Held(h) => {
-                plan["draft_head"] = serde_json::json!({"bytes": h.bytes, "guesses": h.guesses, "places": h.places, "place_bytes": h.place});
+                plan["draft_head"] =
+                    serde_json::json!({"bytes": h.bytes, "guesses": h.guesses, "places": h.places, "place_bytes": h.place, "held_bytes": h.rings});
                 if let Some(ctx) = h.instead_of {
                     plan["draft_head"]["context_without"] = ctx.into();
                 }
@@ -2945,8 +2948,8 @@ impl LoadPlan {
             Head::None => {}
             Head::Held(h) => {
                 s += &format!("; its draft head ({})", gb(h.bytes));
-                if h.place > 0 {
-                    s += &format!(", with room for {} guesses a step ({} of the cache)", h.places, gb(h.places as u64 * h.place));
+                if h.place > 0 || h.rings > 0 {
+                    s += &format!(", with room for {} guesses a step ({} of the cache)", h.places, gb(h.places as u64 * h.place + h.rings));
                 }
                 if let Some(ctx) = h.instead_of {
                     s += &format!(
@@ -6115,7 +6118,8 @@ pub mod sizing {
     /// values of every token the pools hold, and places for the states after its guesses. It is loaded only where the pools then hold as many whole contexts as they did, so no user and no token of
     /// context is given up for it; else it is left out, and the plan says why. The places come from what those contexts leave: one a user first, then, where every user's whole context is held, as many
     /// as `head_places` says. Fewer places are fewer guesses a step, never a refusal; a model with experts has one a user at least, or no head (`HeadOf::experts`). A plan of a context that
-    /// nobody named gives it its room first: `head_first`.
+    /// nobody named gives it its room first: `head_first`. States whose rows can be held beside them (`HeadOf::held`) take that room, for every user and as many guesses as `head_places` says,
+    /// where there is so much; else places as the others.
     pub(crate) fn with_head(p: LoadPlan, n: &Needs, h: &HeadOf, state: u64) -> LoadPlan {
         let (users, ctx) = (n.users.max(1) as u64, p.context as u64);
         let bytes = h.weights + h.room.bytes(users as usize, p.context);
@@ -6125,6 +6129,12 @@ pub mod sizing {
         let headed = |held: u64| plain(held) + (held * ctx + 16) * h.per_token;
         let held = (1..=users).rev().find(|&c| plain(c) <= p.kv).unwrap_or(1);
         let room = p.free.saturating_sub(p.weights + p.draft + p.work + p.reserve + bytes);
+        let rings = if users > 1 { users * h.held } else { 0 };
+        if rings > 0 && headed(held) + rings <= room {
+            let kv = if held == users { headed(users) + rings } else { room };
+            let head = HeadPlan { bytes, guesses: HEAD_GUESSES, places: super::head_places(users as usize), place: 0, rings, instead_of: None };
+            return LoadPlan { kv, head: Head::Held(head), ..p };
+        }
         let least = headed(held) + if h.experts { users * state } else { state };
         if least > room {
             let whole = if held < users { format!("the {held} whole contexts its {users} users share") } else { "every user's whole context".to_string() };
@@ -6136,7 +6146,7 @@ pub mod sizing {
             _ => ((room - headed(held)) / state).min(if held == users { super::head_places(users as usize) as u64 } else { users }),
         };
         let kv = if held == users { headed(users) + places * state } else { room };
-        LoadPlan { kv, head: Head::Held(HeadPlan { bytes, guesses: HEAD_GUESSES, places: places as usize, place: state, instead_of: None }), ..p }
+        LoadPlan { kv, head: Head::Held(HeadPlan { bytes, guesses: HEAD_GUESSES, places: places as usize, place: state, rings: 0, instead_of: None }), ..p }
     }
 
     /// The places a head has before a context that nobody named grows (`head_first`), of those `head_places` says: `HEAD_FIRST` a user, and never too few for one user alone to have all its guesses; with
@@ -6840,6 +6850,8 @@ pub mod sizing {
         /// What its passes take, by the server's users and context.
         pub room: crate::dynamic::HeadRoom,
         pub per_token: u64,
+        /// The bytes of the rows a sequence holds beside its recurrent states, its own and its guesses' (`dynamic::held_bytes`); 0: its model has none, or an operation on them that takes no such rows.
+        pub held: u64,
         /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
         /// they save (measured on an L40S for 16 users: 0.87 times the tokens a second of plain steps with places for 8 guesses, 1.17 times with 16, where a dense model makes 1.21 and 1.39 times).
         pub experts: bool,
@@ -7171,6 +7183,7 @@ pub mod sizing {
                     room: crate::dynamic::HeadRoom::of(&h, &low, lossy.chunk),
                     weights: items.iter().map(|x| x.1).sum(),
                     per_token: h.rings.iter().map(|r| r.token_bytes() as u64).sum(),
+                    held: crate::dynamic::held_bytes(&low),
                     experts: moe.is_some(),
                 }))
             }

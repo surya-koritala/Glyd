@@ -2362,8 +2362,8 @@ pub struct Dyn {
     share: f64,
     /// The plan the loader took (`take_plan`): the sequences `serve_rows` holds at most and the bytes of their keys, values and states.
     planned: Option<(usize, u64)>,
-    /// The places the plan makes for the states after a draft head's guesses (`take_places`; None: as many as `places::count` gives).
-    planned_places: Option<usize>,
+    /// The most guesses a step the plan has a draft head make beside recurrent states, and whether their rows are held beside those (`take_guesses`; None: the engine's own rule, `page`).
+    planned_guesses: Option<(usize, bool)>,
     /// Passes of up to this many rows take the decode step's split attention (1, or a drafted round's k + 1: the same kernel, so drafted = plain).
     split_rows: usize,
     pub bytes: usize,
@@ -2951,6 +2951,12 @@ pub(crate) fn guess_room(d: &ModelDesc) -> u64 {
         return 0;
     }
     verify_sizes(d, 0..d.layers.len()).bytes(d) as u64
+}
+
+/// The bytes of the rows a sequence of the model `d` holds beside its recurrent states where guessed tokens ride in its steps, its own among them (src/dynamic/held_rows.rs), as a plan with a draft
+/// head counts them; 0 where its states are written after every row.
+pub(crate) fn held_bytes(d: &ModelDesc) -> u64 {
+    held_rows::notes(d).map_or(0, |n| held_rows::Held::bytes(&n, held_rows::Held::ring(VERIFY_ROWS)) as u64)
 }
 
 /// The slots `Dyn::trace_ops` records after each operation: the blocks' input and output, the residual's streams and the mixers' and gated residuals' own.
@@ -3839,7 +3845,7 @@ impl Dyn {
             chunk: ch,
             share: 1.0,
             planned: None,
-            planned_places: None,
+            planned_guesses: None,
             ctx,
             split_rows: rows_out,
             bytes,
@@ -6318,19 +6324,19 @@ impl Dyn {
 
     /// Whether the drafter's drafts ride in the scheduler's steps, for as many replies as run at once (`sched::Row::drafts`); else one is drafted while it runs alone.
     /// Where a step's rows are one pass and every operation takes them (`rides`), of drafts looked up in the sequence's own tokens; a model with recurrent states where
-    /// there are places for those after a guessed row (`places`).
+    /// a guessed row is held beside them (`held`) or there are places for those after it (`places`).
     pub fn drafts_several(&self) -> bool {
         self.lookup.as_ref().is_some_and(|l| l.looks_up().is_some())
             && crate::sched::ModelStep::one_step(self)
             && rides(&self.big.d)
-            && (self.states.is_empty() || self.places.len() > 0)
+            && (self.states.is_empty() || self.guessed_most() > 0)
     }
 
     /// Which of this engine's replies are guessed ahead by the drafter it has, or its own draft head. Of a server's engine it is true once its pools are made (`serve_rows`): a model with recurrent states guesses
-    /// beside others only where they left room for the states after a guess (`places`), and one with experts too guesses nothing for a reply alone (`draft_rows`).
+    /// beside others only where they left room for that (`guessed_most`), and one with experts too guesses nothing for a reply alone (`draft_rows`).
     pub fn drafted(&self) -> crate::draft::Drafted {
         // (a draft head that follows its sequences guesses in the steps, `follow.rs`; one that does not, for a reply alone)
-        let headed = self.follows.is_some() && (self.states.is_empty() || self.places.len() > 0);
+        let headed = self.follows.is_some() && (self.states.is_empty() || self.guessed_most() > 0);
         let several = self.drafts_several() || headed;
         let alone = match self.draft.is_some() && self.follows.is_none() {
             true => true,
