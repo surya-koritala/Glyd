@@ -1191,6 +1191,20 @@ fn finish(k: &Keys, desc: ModelDesc, cv: &Convention, prefix: &str, blocks: Vec<
     })
 }
 
+/// The class of a plain dense type's config that is the release's own code and by its name does not read or give what the type's does: `architectures` names it,
+/// the config's `auto_map` maps to it, and it says both ways (`Bi` before another word, `Bidir`, a masked language model or its training, `ForMaskedLM`,
+/// `ForMNTP`) or a ranking of its own (`ForRanking`). No key of such a config says so. Most classes of a release's own code are the type's own model under
+/// another name (a cut one, a quantized one, a draft model), which is why the name decides and not the `auto_map` alone.
+fn own_class(tc: &Map<String, Value>) -> Option<&str> {
+    let class = tc.get("architectures")?.as_array()?.first()?.as_str()?;
+    let bi = class.match_indices("Bi").any(|(i, _)| class[i + 2..].starts_with(|c: char| c.is_ascii_uppercase()));
+    if !bi && !["Bidir", "ForMaskedLM", "ForMNTP", "ForRanking"].iter().any(|w| class.contains(w)) {
+        return None;
+    }
+    let mapped = tc.get("auto_map")?.as_object()?.values().filter_map(Value::as_str).any(|v| v.rsplit('.').next() == Some(class));
+    mapped.then_some(class)
+}
+
 fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     llama_in(tc, prefix, mt, tied_top, &names::HF)
 }
@@ -1205,6 +1219,12 @@ fn llama_in(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
 /// (`part::ATTN`), or diffusers' as Cosmos3-Nano's unified checkpoint has them (`part::COSMOS_QK_ATTN`).
 fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, cv: &Convention, attn: names::Roles) -> Result<Described> {
     let k = Keys::new(tc, mt);
+    if let Some(class) = own_class(tc) {
+        return err(format!(
+            "{mt}: the release's class is {class}, code of its own (the config's auto_map), which is not run here: by its name it reads its input both ways or \
+             ranks in a way of its own, and run as a plain {mt} model it would give other results than the release"
+        ));
+    }
     let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
     // (Qwen3-VL's text model, Alpamayo 2 Super's: where the config says none, its class's head of 128 and base of 500,000, which its readers take)
     let qwen3_vl = mt == "qwen3_vl_text";

@@ -2573,6 +2573,11 @@ impl Dyn {
         while at < total {
             let n = self.chunk.min(total - at);
             let chunk = &tokens[at..at + n];
+            // (this pass's room: a sliding window's blocks are the window behind the newest token, so the room asked for the whole input is the first passes' alone, and the
+            // passes after it need theirs as the window moves on)
+            if !ModelStep::grow(self, slot as i32, self.n + n)? {
+                return err(format!("the cache has no room for an input of {total} tokens"));
+            }
             self.host_before(&[(slot, self.n, n)])?;
             let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
             self.dev.sync()?;

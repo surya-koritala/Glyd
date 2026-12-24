@@ -11258,6 +11258,39 @@ mod absent_keys {
         }
     }
 
+    /// A release in a dense type's layout whose class is its own code's and by its name reads both ways or ranks in a way of its own is refused by that name, as
+    /// no key of its config says it. Read as the type: any other class of a release's own code (a cut model, a quantized one, a draft model), the type's own
+    /// class where the release brings code for it, and such a name that no `auto_map` maps to.
+    #[test]
+    fn a_dense_release_of_a_class_of_its_own() {
+        let of = |mt: &str, class: &str, own: &str| {
+            let map = json!({"AutoModel": format!("modeling_own.{own}"), "AutoConfig": "configuration_own.OwnConfig"});
+            with(with(dense(mt), "architectures", json!([class])), "auto_map", map)
+        };
+        for (mt, class) in [
+            ("mistral", "MistralBiModel"),
+            ("mistral", "MistralBiForMNTP"),
+            ("qwen2", "Qwen2BiForSequenceClassification"),
+            ("qwen3", "Qwen3BidirectionalModel"),
+            ("llama", "BidirLlamaModel"),
+            ("llama", "OwnDiffusionForMaskedLM"),
+            ("qwen3", "JinaForRanking"),
+        ] {
+            refused(&of(mt, class, class), &format!("the release's class is {class}, code of its own"));
+        }
+        for (mt, class) in [
+            ("mistral", "MistralModel"),
+            ("qwen2", "AWQCompatibleQwen2ForCausalLM"),
+            ("qwen3", "BilgeFP8ForCausalLM"),
+            ("qwen3", "OwnDraftModel"),
+            ("llama", "PrunedLlamaForCausalLM"),
+        ] {
+            assert_eq!(attentions(&of(mt, class, class)).len(), 2, "{class}");
+        }
+        assert_eq!(attentions(&of("mistral", "MistralBiModel", "AnotherModel")).len(), 2);
+        assert_eq!(attentions(&with(dense("mistral"), "architectures", json!(["MistralBiModel"]))).len(), 2);
+    }
+
     /// The dense reading's windows. Qwen: none where `use_sliding_window` is false, whatever `layer_types` says; with it, the layers from
     /// `max_window_layers` (or the sliding ones of `layer_types`), and a config that leaves `sliding_window` or the layers out is refused. Mistral: a
     /// number is every layer's window, null none, and an absent key is refused (its class reads 4096, other readers none).
