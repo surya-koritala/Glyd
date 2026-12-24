@@ -1,2 +1,2 @@
-- Long prompts are read faster at the `penguin` level on the L4 and the L40S: for the matrices with many rows, the feed-forward layers' most of all, the prompt kernel works in blocks twice as large. Replies are the same to the last
-  digit; the other levels and other GPUs read prompts as before.
+- At the `penguin` level, prompts of about 400 to 2,000 tokens are read faster on the L40S, and prompts of about 1,000 tokens on the L4: for matrices with many rows, the feed-forward layers' most of all, the prompt kernel works in blocks
+  twice as large. On an L4 nothing changes for passes of 2,048 tokens and more, which unpack the matrix first. Replies are the same to the last digit; the other levels and other GPUs read prompts as before.
