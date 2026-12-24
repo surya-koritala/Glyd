@@ -100,6 +100,14 @@ pub struct Guess {
     pub others: Others,
 }
 
+/// A check's guess at what follows `ctx`: the next `k` tokens of the text of `texts` that begins with it (a prompt and the reply known to follow), every fifth of them another
+/// token, so that rounds keep all of their drafts, some and none, whatever the model writes. None where no text goes on from it.
+pub fn known(texts: &[Vec<u32>], ctx: &[u32], k: usize) -> Option<Guess> {
+    let text = texts.iter().find(|t| t.len() > ctx.len() && t.starts_with(ctx))?;
+    let toks = text.iter().enumerate().skip(ctx.len()).take(k).map(|(at, &t)| if at % 5 == 4 { t ^ 1 } else { t }).collect();
+    Some(Guess { toks, len: 32, others: Others::Same })
+}
+
 /// Where the runs of `PromptLookup::min` tokens of one sequence are, by their hash, kept as its tokens arrive (`guess` takes in those it has not seen): a lookup
 /// reads the latest few places of the run its context ends in, not the context.
 #[derive(Clone, Debug, Default)]
@@ -341,6 +349,15 @@ mod tests {
     }
 
     /// The longest suffix that occurs before wins, at its latest place; the draft is what followed, and past the context's end what it copied, with its period.
+    #[test]
+    fn a_known_text_is_guessed_with_every_fifth_token_another() {
+        let texts = vec![vec![9, 9, 9], (10..22).collect::<Vec<u32>>()];
+        let guess = |ctx: &[u32], k| known(&texts, ctx, k).map(|g| g.toks);
+        assert_eq!(guess(&[10, 11, 12], 4), Some(vec![13, 14 ^ 1, 15, 16]));
+        assert_eq!(guess(&(10..20).collect::<Vec<_>>(), 7), Some(vec![20, 21]), "no more than the text has");
+        assert_eq!((guess(&(10..22).collect::<Vec<_>>(), 7), guess(&[10, 12], 7)), (None, None), "past its end, and where the reply is another");
+    }
+
     #[test]
     fn prompt_lookup_drafts_what_followed_the_latest_longest_match() {
         // (the suffix [7 8] occurs at 1 and at 5: the latest, 5, gives [9 4])

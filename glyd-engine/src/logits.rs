@@ -11461,6 +11461,8 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
     use crate::sched::{Ev, Finish, Reply, Sched, Submit};
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    // (the tokens between two boundaries where states are kept)
+    const BOUNDARY: usize = 64;
     let o = DynOpts { ctx: 2048, ..dyn_opts(level_layout(level)?) };
     let load = |chunk: usize| -> Result<Dyn> {
         match dir {
@@ -11469,9 +11471,15 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
         }
     };
     let mut e = load(o.chunk)?;
+    // (the prompts are of lengths that one pass holds together (`sched::PROMPTS_TOGETHER`), where there are such: at once they are all read before a row decodes. One that is read
+    // in the next pass is beside the rows of the others, as many as they drafted, and such a pass's rows are not their own passes' to the bit, whatever drafts)
+    let length = |u: usize, by: usize| if dir.is_some() { 52 + by * u } else { 3 * (7 + by * u) + 3 };
+    let words = |by: usize| (0..users).map(|u| length(u, by)).sum::<usize>();
+    let by = (1..=if dir.is_some() { 9 } else { 5 }).rev().find(|&by| words(by) <= crate::sched::PROMPTS_TOGETHER).unwrap_or(1);
+    let one_pass = words(by) <= crate::sched::PROMPTS_TOGETHER;
     if crate::dynamic::rides(e.desc()) {
-        // (a pass that holds every prompt whole: at once they are all read before a row decodes, so the steps that follow are rows alone, drafted and not)
-        let words: usize = (0..users).map(|u| if dir.is_some() { 52 + 9 * u } else { 3 * (7 + 5 * u) + 3 }).sum();
+        // (a pass that holds every prompt whole)
+        let words = words(by);
         drop(e);
         e = load((words + users).next_power_of_two().max(o.chunk))?;
     }
@@ -11485,10 +11493,10 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
     let prompts: Vec<Vec<u32>> = (0..users)
         .map(|u| {
             if let Some(t) = &text {
-                let part: Vec<u32> = (0..40 + 9 * u).map(|i| t[(31 * u + i) % t.len()]).collect();
+                let part: Vec<u32> = (0..length(u, by) - 12).map(|i| t[(31 * u + i) % t.len()]).collect();
                 return part.iter().chain(&part[..12]).copied().collect();
             }
-            let part: Vec<u32> = (0..7 + 5 * u as u32).map(|i| 3 + (i * 7919 + u as u32 * 104_729) % (vocab - 3)).collect();
+            let part: Vec<u32> = (0..(7 + by * u) as u32).map(|i| 3 + (i * 7919 + u as u32 * 104_729) % (vocab - 3)).collect();
             part.iter().chain(&part).chain(&part).chain(&part[..3]).copied().collect()
         })
         .collect();
@@ -11518,12 +11526,16 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
     } else {
         e.set_lookup(Some(crate::draft::PromptLookup { min: 1, max: 32 })).map_err(Error)?;
     }
-    let exact = e.rows_exact();
+    let (own_bits, states) = (e.rows_exact(), e.can_mark());
+    let exact = own_bits && one_pass;
+    if states {
+        e.ask_state_every(BOUNDARY);
+    }
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let rides = crate::sched::ModelStep::rides(&step).is_some();
     let mut s = Sched::new(step, slots).keeping(false);
-    // (`wait`: the steps run between one prompt's coming and the next one's; 0, all at once)
-    let mut ask_after = |ps: &[Vec<u32>], reply: &Reply, wait: usize| -> Result<Vec<Vec<u32>>> {
+    // (`wait`: the steps run between one prompt's coming and the next one's; 0, all at once. `salt`: the scope their blocks and states are named in)
+    let ask = |s: &mut Sched<&mut dyn crate::sched::ModelStep>, ps: &[Vec<u32>], reply: &Reply, wait: usize, salt: u64| -> Result<Vec<Vec<u32>>> {
         let mut rx = Vec::new();
         for p in ps {
             let (tx, r) = std::sync::mpsc::channel();
@@ -11535,7 +11547,7 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                salt,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -11563,6 +11575,7 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
             })
             .collect()
     };
+    let mut ask_after = |ps: &[Vec<u32>], reply: &Reply, wait: usize| ask(&mut s, ps, reply, wait, 0);
     let mut fails = 0usize;
     for (i, p) in prompts.iter().enumerate() {
         let got = ask_after(std::slice::from_ref(p), &greedy, 0)?.remove(0);
@@ -11586,7 +11599,7 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
     }
     if rides {
         // (the prompts are read by one pass in both runs, and a step of 16 rows or fewer gives each row the bits of its own; experts' products take a step's rows
-        // together, so there a reply may part at a near tie, as it may beside others with no drafts)
+        // together, so there a reply may part at a near tie, as it may beside others with no drafts, and as any may where the prompts are too many for one pass)
         let own = together.iter().zip(&plain).filter(|(a, b)| a == b).count();
         if exact {
             fails += prompts.len() - own;
@@ -11623,7 +11636,75 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
     let n = ask_after(&prompts[..1], &sampled, 0)?.remove(0).len();
     println!("PASS {case}: a sampled reply through the drafted scheduler, {n} tokens");
     let rode = s.stats.drafts;
+    if rides {
+        // (guessed from the replies with no drafts, one token in five another: rounds that keep all of their drafts, some and none, which a random model's own text seldom gives)
+        s.knowing(prompts.iter().zip(&plain).map(|(p, r)| p.iter().chain(r).copied().collect()).collect());
+        let got = ask(&mut s, &prompts, &greedy, 0, 0)?;
+        s.knowing(Vec::new());
+        let own = got.iter().zip(&plain).filter(|(a, b)| a == b).count();
+        let (drafted, kept) = (s.stats.drafts[1] - rode[1], s.stats.drafts[2] - rode[2]);
+        let ok = own == prompts.len() && kept > 0 && kept < drafted;
+        fails += (exact && !ok) as usize;
+        println!(
+            "{} {case}: the same at once, guessed from those replies with one token in five another: {own} of {} replies the same, {kept} of {drafted} drafts kept",
+            match (ok, exact) {
+                (true, _) => "PASS",
+                (false, true) => "FAIL",
+                (false, false) => "COUNTED",
+            },
+            prompts.len()
+        );
+    }
     drop(s);
+    if rides && states {
+        let exact = own_bits;
+        // (the states kept at boundaries: with drafts, those after a guessed row that is not the step's last too, which are to be the bytes the run without them keeps.
+        // Prompts that end before the first boundary, read by one pass in both runs, so that every row after it is its own pass's; four of them, two boundaries each: the pool of
+        // such copies holds both runs', `snaps::count`)
+        let few: Vec<Vec<u32>> = prompts.iter().filter(|p| p.len() < BOUNDARY).take(4).cloned().collect();
+        // (one scheduler for both: it holds the slots of the replies it keeps; each run names its blocks in a scope of its own, so neither finds the other's)
+        let mut kept = Vec::new();
+        let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+        let mut s = Sched::new(step, slots).keeping(true);
+        for (salt, reply) in [(1u64, &undrafted), (2, &greedy)] {
+            let got = ask(&mut s, &few, &Reply { max_new: 2 * BOUNDARY, ..reply.clone() }, 0, salt)?;
+            // (the second run guesses from the first's replies, so that states are kept after drafts that were the model's own and gone back to after those that were not)
+            s.knowing(few.iter().zip(&got).map(|(p, r)| p.iter().chain(r).copied().collect()).collect());
+            kept.push(got);
+        }
+        let [_, guessed, right] = s.stats.drafts;
+        drop(s);
+        let read = |salt: u64, replies: Vec<Vec<u32>>| -> Result<Vec<_>> {
+            let of = |(p, r): (&Vec<u32>, Vec<u32>)| {
+                let all: Vec<u32> = p.iter().chain(&r).copied().collect();
+                let keys = crate::kv::block_names(crate::kv::block_root(salt), &all);
+                Ok((e.kept_states(&keys, BOUNDARY)?, r))
+            };
+            few.iter().zip(replies).map(of).collect()
+        };
+        let kept = kept.into_iter().zip(1..).map(|(r, salt)| read(salt, r)).collect::<Result<Vec<_>>>()?;
+        let (mut held, mut same) = (0, 0);
+        for ((a, ra), (b, rb)) in kept[0].iter().zip(&kept[1]).filter(|(a, b)| a.1 == b.1 || !exact) {
+            for (x, y) in a.iter().zip(b).filter_map(|(x, y)| x.as_ref().zip(y.as_ref())) {
+                (held, same) = (held + 1, same + (x == y && ra == rb) as usize);
+            }
+        }
+        let ok = held > 0 && same == held && right > 0;
+        if exact {
+            fails += !ok as usize;
+        }
+        let word = if ok {
+            "PASS"
+        } else if exact {
+            "FAIL"
+        } else {
+            "COUNTED"
+        };
+        println!(
+            "{word} {case}: the states kept at {held} boundaries of {} replies, {same} of them those kept with no drafts, byte for byte ({right} of {guessed} drafts kept)",
+            few.len()
+        );
+    }
     let own = e.lookup_stats();
     let (rounds, drafted, kept) = (own.0 + rode[0], own.1 + rode[1], own.2 + rode[2]);
     println!("  {case}: {rounds} rounds of drafts by {how}, {drafted} tokens drafted, {kept} kept");

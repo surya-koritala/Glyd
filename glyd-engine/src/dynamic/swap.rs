@@ -308,6 +308,8 @@ impl Dyn {
         let mark = self.mark_of(slot);
         let lay = self.swap_layout(&counts, mark > 0);
         let Some(at) = host.hold(lay.total) else { return Ok(None) };
+        // (its states in its own buffers, which no other sequence's step writes while this copy reads them)
+        self.states_home(slot)?;
         // (the steps that wrote the sequence are done: the copy reads what they left, and its tables are written below)
         self.dev.sync()?;
         let s = sw.side.stream;
@@ -479,8 +481,9 @@ impl Dyn {
         pg.pages.take_fence();
         // (named blocks taken for it: to the host tier, where it is on, before this copy writes them, #569)
         self.host_out()?;
-        // (and the slot's states, where it was swapped out itself and not used since: this copy writes them, after that copy)
+        // (and the slot's states, where it was swapped out itself and not used since: this copy writes them, after that copy; in its own buffers)
         sw.unsettled.retain(|u| u.0 != slot);
+        self.places.home(slot);
         let img = sw.images.remove(&ticket).expect("found above");
         let moved = Self::exact(self.lossless.as_ref(), img.at, &img.lay, &img.entries);
         sw.count(moved, &img.began, &img.out);
