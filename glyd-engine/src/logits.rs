@@ -16,6 +16,7 @@ mod exact;
 mod guess_room;
 mod judge;
 mod promptlp;
+mod remade;
 mod written;
 
 use crate::cpu_cb::Fmt;
@@ -11427,6 +11428,7 @@ const USERCHECK_FLAGS: &[&str] = &[
     "ref-dir",
     "ref-from",
     "refuse",
+    "remade",
     "stagger",
     "temperature",
     "tokens",
@@ -14851,6 +14853,9 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     if let Some(limit) = crate::kv_host::asked(a).map_err(|r| Error(r.what))? {
         return users_from_host(case, level, users, a.num("tokens", 20usize)?, a.has("kv12"), a.has("lookup"), limit);
+    }
+    if a.has("remade") {
+        return remade::graph_remade(case, level, a.num("tokens", 12usize)?);
     }
     if a.has("cut-back") {
         return written::users_cut_back(case, level, users);
