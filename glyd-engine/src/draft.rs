@@ -36,6 +36,42 @@ pub trait Drafter {
     }
 }
 
+/// Which of an engine's replies are guessed ahead (`Dyn::drafted`), for the line a start says it in.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Drafted {
+    Every,
+    /// Those that run at once with others: one alone is not.
+    Several,
+    /// One while it runs alone.
+    Alone,
+    /// None, and why in words.
+    Never(String),
+}
+
+impl Drafted {
+    /// Of an engine that runs `most` replies at once: `alone`, whether it guesses for one that runs alone; `several`, for those that run at once. `why`: what keeps it from guessing at all.
+    pub fn of(most: usize, alone: bool, several: bool, why: impl FnOnce() -> String) -> Drafted {
+        match (alone, several && most > 1) {
+            (true, true) => Drafted::Every,
+            (true, false) if most <= 1 => Drafted::Every,
+            (true, false) => Drafted::Alone,
+            (false, true) => Drafted::Several,
+            (false, false) => Drafted::Never(why()),
+        }
+    }
+
+    /// The start's line: `by`, the drafter in words; `k`, the most tokens it guesses a round.
+    pub fn line(&self, by: &str, k: usize) -> String {
+        let when = match self {
+            Drafted::Every => "for every reply",
+            Drafted::Several => "while several replies run at once, not for one alone",
+            Drafted::Alone => "while one reply runs alone",
+            Drafted::Never(why) => return format!("Not drafted: {why}."),
+        };
+        format!("Drafting {by} {when} (up to {k} tokens a round, each checked by the model; --no-draft runs without it).")
+    }
+}
+
 /// How prompt lookup (n-gram drafting) looks: the context's last tokens are found earlier in it, the longest match of `min` to `max` tokens (the latest of equal
 /// ones), and the draft is the tokens that followed it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -352,6 +388,21 @@ pub fn same_vocabulary(draft: &crate::tok::Tok, served: &crate::tok::Tok) -> std
 mod tests {
     use super::*;
     use crate::sampler::{Params, Sampler};
+
+    /// The start's line says which replies are guessed ahead, by what the engine can do: every one, those that run at once alone, one alone, or none and why.
+    #[test]
+    fn the_start_says_which_replies_are_guessed_ahead() {
+        let line = |most, alone, several| Drafted::of(most, alone, several, || "no room".into()).line("by prompt lookup", 7);
+        let said = |when: &str| format!("Drafting by prompt lookup {when} (up to 7 tokens a round, each checked by the model; --no-draft runs without it).");
+        assert_eq!(line(4, true, true), said("for every reply"));
+        assert_eq!(line(4, false, true), said("while several replies run at once, not for one alone"));
+        assert_eq!(line(4, true, false), said("while one reply runs alone"));
+        assert_eq!(line(4, false, false), "Not drafted: no room.");
+        // (an engine of one reply at a time: that one is every reply, and guesses for several at once are none of its)
+        assert_eq!(line(1, true, false), said("for every reply"));
+        assert_eq!(line(1, true, true), said("for every reply"));
+        assert_eq!(line(1, false, true), "Not drafted: no room.");
+    }
 
     fn guess(ctx: &[u32], min: usize, k: usize) -> Vec<u32> {
         Index::default().guess(ctx, PromptLookup { min, max: 32 }, k).toks

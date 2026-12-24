@@ -1,0 +1,1 @@
+- A server's start says truly which replies are guessed ahead: every one, only those that run at once with others, only one that runs alone, or none and why. For models with recurrent layers it said "while one reply runs alone" whatever the server did: the line was printed before the memory for their guesses was made.
