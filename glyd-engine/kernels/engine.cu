@@ -1627,33 +1627,6 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #endif
 }
 
-// ---- the next product's bytes into L2 (every kind's small kernels: a norm, the attention's preparation, an activation) -----------------------------------------------------------------------------------------
-// The memory is idle while a small kernel (a norm, the q/k/v preparation and the attention after it, gelu) runs; its spare blocks (blockIdx.y or .z above 0) ask L2 for
-// the start of each first-wave block of the skinny product that comes next (kernels/skinny.cu: block r's steps at data + r dstride, its scales at scales + r sstride),
-// dhead and shead bytes of them (multiples of 128), a prefetch every 2^shift bytes, so that the product starts on L2's copies. data null: nothing.
-struct NextPf {
-    const unsigned char* data;
-    const unsigned char* scales;
-    long long dstride, sstride;
-    int dhead, shead, regions, shift;
-};
-
-__device__ __forceinline__ void next_pf(const NextPf& p, int b, int nb) {
-    if (!p.data) return;
-    const int dl = p.dhead >> p.shift, per = dl + (p.shead >> p.shift);
-    for (int i = b * blockDim.x + threadIdx.x; i < p.regions * per; i += nb * blockDim.x) {
-        const int r = i / per, j = i - r * per;
-        const unsigned char* a = j < dl ? p.data + r * p.dstride + ((size_t)j << p.shift) : p.scales + r * p.sstride + ((size_t)(j - dl) << p.shift);
-#if defined(__HIP_PLATFORM_AMD__)
-        (void)a;  // (RDNA has no prefetch into L2)
-#elif defined(GLYD_TURING)
-        glyd_ask_l2(a);
-#else
-        asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(a));
-#endif
-    }
-}
-
 #include "qwen35.cu"  // Qwen3.5's kernels
 #include "delta.cu"   // the gated delta rule of a prompt in two passes, every family's (after qwen35.cu)
 #include "moe.cu"     // the mixture-of-experts layer's (the router, the activations between the experts' products)

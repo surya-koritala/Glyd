@@ -18,7 +18,6 @@ use super::{Dyn, Part, Slot};
 use crate::dev::Dev;
 use crate::ffi::{err, Result, Stream};
 use crate::gpu_ops::GpuOps;
-use crate::kern::NextPf;
 use crate::launch;
 use crate::runtime::kinds;
 
@@ -1016,20 +1015,20 @@ impl KernAttn {
         Ok(k)
     }
 
-    /// The preparation of `a.n` rows (`heads`: nq, and nk more where the keys and values are written), with `pf`'s prefetch on `pfb` more blocks a row and head.
+    /// The preparation of `a.n` rows (`heads`: nq, and nk more where the keys and values are written).
     ///
     /// # Safety
     /// `a`'s buffers live and of the sizes its fields give.
-    pub(crate) unsafe fn prep(&self, s: Stream, a: &AttnArgs, heads: usize, pf: (NextPf, u32)) -> Result<()> {
+    pub(crate) unsafe fn prep(&self, s: Stream, a: &AttnArgs, heads: usize) -> Result<()> {
         let (n, d) = (a.n as u32, a.d as usize);
-        let grid = [n, heads as u32, 1 + pf.1.div_ceil(n * heads as u32)];
+        let grid = [n, heads as u32, 1];
         let block = [(d / 2) as u32, 1, 1];
         match d {
-            64 => launch!(self.prep64, grid, block, s; *a, pf.0),
-            128 => launch!(self.prep128, grid, block, s; *a, pf.0),
-            192 => launch!(self.prep192, grid, block, s; *a, pf.0),
-            256 => launch!(self.prep256, grid, block, s; *a, pf.0),
-            512 => launch!(self.prep512, grid, block, s; *a, pf.0),
+            64 => launch!(self.prep64, grid, block, s; *a),
+            128 => launch!(self.prep128, grid, block, s; *a),
+            192 => launch!(self.prep192, grid, block, s; *a),
+            256 => launch!(self.prep256, grid, block, s; *a),
+            512 => launch!(self.prep512, grid, block, s; *a),
             _ => err(format!("attention heads of {d}")),
         }
     }
@@ -1179,12 +1178,11 @@ impl Dyn {
         )
     }
 
-    /// `Op::Attn` (op `i` of layer `l` of part `p`) on n rows at positions `pos`: the preparation (unless the pass made it for every row already: `prepped`), then
+    /// `Op::Attn` of part `p` on n rows at positions `pos`: the preparation (unless the pass made it for every row already: `prepped`), then
     /// the attention.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn attn(&self, p: &Part, l: usize, i: usize, a: &AttnOp, n: usize, pos: (u64, u64), head: usize) -> Result<()> {
+    pub(super) unsafe fn attn(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64)) -> Result<()> {
         if !self.prepped.get() {
-            self.attn_prep(p, l, i, a, n, pos, head)?;
+            self.attn_prep(p, a, n, pos)?;
         }
         self.attn_read(p, a, n, pos)
     }
@@ -1198,12 +1196,11 @@ impl Dyn {
         }
     }
 
-    /// `Op::Attn` (op `i` of layer `l` of part `p`) on the pass's first `rows.0` rows (of `rows.1`), each a decode row of its own sequence (`Dyn::lead`): their preparation in one
+    /// `Op::Attn` of part `p` on the pass's first `rows.0` rows (of `rows.1`), each a decode row of its own sequence (`Dyn::lead`): their preparation in one
     /// launch (unless the pass made it for every row already: `prepped`), their attention in one launch of the parts kernel or one call of the library's decode, each row through its
     /// own block table (`rows::RowTabs`, made at the pass's start). Each row's kernels and sums are its own pass's: the same bits (the decode's plan is a sequence's own, and
     /// the 12-bit pages' decode is the bf16 cache's).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn attn_lead(&self, p: &Part, l: usize, i: usize, a: &AttnOp, rows: (usize, usize), pos: (u64, u64), head: usize) -> Result<()> {
+    pub(super) unsafe fn attn_lead(&self, p: &Part, a: &AttnOp, rows: (usize, usize), pos: (u64, u64)) -> Result<()> {
         let (s, k) = (self.dev.stream, rows.0);
         let (tab, t, dup) = self.row_tab(a.ring);
         let (kc, vc) = self.cache(a.ring);
@@ -1218,9 +1215,7 @@ impl Dyn {
                 (x.cs, x.sn) = (self.ropes[r.table].0.ptr, self.ropes[r.table].1.ptr);
                 (x.rpos, x.rax) = self.rope3(p);
             }
-            let (nx, m) = Self::next_linear(p, l, i, rows.1, head);
-            let pf = self.pf(nx, m, self.pf_kib[0], (a.d / 2) as u32);
-            self.ka.prep(s, &x, a.nq + if a.writes { a.nk } else { 0 }, pf)?;
+            self.ka.prep(s, &x, a.nq + if a.writes { a.nk } else { 0 })?;
             self.q_chan(p, a, x.qo, k)?;
             self.mark("attention: preparation (norms, rotary, cache write)")?;
         }
@@ -1273,8 +1268,7 @@ impl Dyn {
     }
 
     /// The preparation: the queries into Qo, the keys and values into the ring (or a 12-bit ring's staging rows, then its pages).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn attn_prep(&self, p: &Part, l: usize, i: usize, a: &AttnOp, n: usize, pos: (u64, u64), head: usize) -> Result<()> {
+    pub(super) unsafe fn attn_prep(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64)) -> Result<()> {
         let mut x = a.args(n, p.d.eps);
         // (a ring of 12-bit pages: the rows' keys and values to its staging rows, each row at its own place, and from there into the pages)
         let twelve = a.writes && self.pages12(p, a.ring).is_some();
@@ -1296,9 +1290,7 @@ impl Dyn {
             (x.cs, x.sn) = (self.ropes[r.table].0.ptr, self.ropes[r.table].1.ptr);
             (x.rpos, x.rax) = self.rope3(p);
         }
-        let (nx, rows) = Self::next_linear(p, l, i, n, head);
-        let pf = self.pf(nx, rows, self.pf_kib[0], (a.d / 2) as u32);
-        self.ka.prep(self.dev.stream, &x, a.nq + if a.writes { a.nk } else { 0 }, pf)?;
+        self.ka.prep(self.dev.stream, &x, a.nq + if a.writes { a.nk } else { 0 })?;
         self.q_chan(p, a, x.qo, n)?;
         if twelve {
             self.kv12_write(a.ring, n)?;

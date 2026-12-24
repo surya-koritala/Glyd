@@ -2158,9 +2158,9 @@ impl Dyn {
                     unsafe {
                         self.pass_prepare(p, n, at(a))?;
                         for (i, op) in ops[..ai].iter().enumerate() {
-                            self.op(p, l, i, op, n, at(a), 0)?;
+                            self.op(p, l, i, op, n, at(a))?;
                         }
-                        self.attn_prep(p, l, ai, attn, n, at(a), 0)?;
+                        self.attn_prep(p, attn, n, at(a))?;
                     }
                 }
                 for &(a, n) in &chunks {
@@ -2170,7 +2170,7 @@ impl Dyn {
                     unsafe {
                         self.pass_prepare(p, n, at(a))?;
                         for (i, op) in ops.iter().enumerate() {
-                            self.op(p, l, i, op, n, at(a), 0)?;
+                            self.op(p, l, i, op, n, at(a))?;
                         }
                     }
                     save(a, n)?;
@@ -2207,7 +2207,7 @@ impl Dyn {
         // SAFETY: as above; `at` holds a position and a last key for each of the chunk's rows.
         unsafe {
             self.pass_prepare(p, n, at)?;
-            self.op(p, 0, 0, &p.d.first, n, at, 0)
+            self.op(p, 0, 0, &p.d.first, n, at)
         }
     }
 

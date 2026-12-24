@@ -163,7 +163,7 @@ impl Dyn {
         for i in ops {
             // SAFETY: the engine's own buffers, sized for a chunk (n rows at most one, checked above); its slots hold the rows the operation reads (written by the
             // pieces before it), and the stream orders the launches.
-            unsafe { self.op(&self.big, l, i, &layer[i], n, (pp, pp), 0)? };
+            unsafe { self.op(&self.big, l, i, &layer[i], n, (pp, pp))? };
             self.trace_pick(&self.big, l, &layer[i], n, pp)?;
             self.trace_comp_pick(&self.big, l, &layer[i], n, pp)?;
         }
@@ -181,11 +181,11 @@ impl Dyn {
         // SAFETY: as `entry_ops`: X and the slots the first operation writes hold a chunk's rows.
         unsafe {
             self.embed(tok)?;
-            self.op(&self.big, 0, 0, &self.big.d.first, n, (pp, pp), 0)?;
+            self.op(&self.big, 0, 0, &self.big.d.first, n, (pp, pp))?;
             let layer = self.big.d.layers.first().map_or(&[][..], |l| &l[..]);
             if let Some((Run::Embed, r)) = runs(layer).into_iter().next() {
                 for i in r {
-                    self.op(&self.big, 0, i, &layer[i], n, (pp, pp), 0)?;
+                    self.op(&self.big, 0, i, &layer[i], n, (pp, pp))?;
                 }
             }
             Ok(())

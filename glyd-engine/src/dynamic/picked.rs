@@ -802,7 +802,7 @@ impl Dyn {
             (x.cs, x.sn) = (self.ropes[rp.table].0.ptr, self.ropes[rp.table].1.ptr);
             (x.rpos, x.rax) = self.rope3(p);
         }
-        self.ka.prep(s, &x, a.nq + a.nk, (crate::kern::NextPf::default(), 0))?;
+        self.ka.prep(s, &x, a.nq + a.nk)?;
         let row0 = self.rows_before(1) as usize / 2;
         let src = p.slot(a.src) + self.rows_before(a.stride);
         let out = p.slot(Slot::Att) + self.rows_before(a.nq * a.d);
@@ -840,7 +840,7 @@ impl Dyn {
             (x.cs, x.sn) = (self.ropes[rp.table].0.ptr, self.ropes[rp.table].1.ptr);
             (x.rpos, x.rax) = self.rope3(p);
         }
-        self.ka.prep(s, &x, a.nq + a.nk, (crate::kern::NextPf::default(), 0))?;
+        self.ka.prep(s, &x, a.nq + a.nk)?;
         let (out, w, kv) = (p.slot(Slot::Att), a.nq * a.d, (kc, vc, tab, dup * t));
         k.attn_sel_at(s, x.qo, w, p.slot(a.src), a.stride, kv, r.sel.ptr, r.cnt.ptr, r.sk, out, w, a.nq, a.nk, self.part.ptr, SPLITS, rows)?;
         self.mark("attention (the indexer's picks)")

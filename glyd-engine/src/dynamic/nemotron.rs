@@ -249,7 +249,7 @@ pub fn describe(c: &crate::nemotron::ConfigNemotronH, st: &Stage) -> Result<Mode
         states,
         final_norm: Some((n_small, Slot::O, false)),
         decoded: true,
-        skinny: false,
+        few_rows_as_before: false,
         embed: e,
         lm,
         softcap: 0.0,

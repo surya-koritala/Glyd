@@ -9547,6 +9547,7 @@ mod tests {
     /// the Hummingbird digests of tests/packs are `packcheck::hb_digest`'s. The two sm89 cards of the M2 gate have their own: the RTX 4080 SUPER's (the CI runner's,
     /// its first 13 rows the ones recorded on 2026-11-20 under the name sm89, the long prompt's row recorded again on 2026-11-26 after the attention kind's prompt
     /// kernels: the first and last hashes below; its qwen35 pin and Hummingbird digest recorded on 2026-11-26) and the L4's; the A10's as recorded on 2026-11-25.
+    /// Both cards' pins of nemotron-h at kestrel recorded again on 2026-12-24, when the products of a few rows became the engine's own by shape (src/skinny.rs).
     /// The RTX 4080 SUPER's qwen35 pin recorded again on 2026-12-05 on that case's new draw (`QWEN35_HEAD`); the L4's pin of the case was of the draw
     /// before it and is gone until an L4 records the new one (`logitsrecord qwen35 --from engine --bound bits --out tests/logits` there): an L4 holds
     /// qwen35 to its reference alone till then.
@@ -9569,7 +9570,7 @@ mod tests {
                 let want = match (fx.case.as_str(), level.as_str()) {
                     ("dense", "penguin") => ("c10bf3a7802bd57f", "26899fdc2b62608f"),
                     ("nemotron-h", "penguin") => ("6d103e0f42360970", "12d93c41a0347be4"),
-                    ("nemotron-h", "kestrel") => ("3e37ca1da26d4ccd", "821f510efcda820e"),
+                    ("nemotron-h", "kestrel") => ("13fa3fd340737af0", "85c7ba60847f1c90"),
                     ("qwen35", "penguin") => ("1dc07bb64d5a584a", "b3e49a58f57f4984"),
                     other => panic!("{other:?}: a pin of the RTX 4080 SUPER not named here"),
                 };
