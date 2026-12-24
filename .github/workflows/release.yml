@@ -1438,7 +1438,8 @@ jobs:
           echo "the GPU machine: glyd $SEMVER installed, $MODEL answered"
       - name: The workspace back to the runner's user
         if: always()
-        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP" 2> /dev/null || echo 1000:1000)" "$GITHUB_WORKSPACE" || true
+        # (the temp folder too: the runner empties it as its user before the next job, and leaves what it cannot)
+        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP" 2> /dev/null || echo 1000:1000)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" || true
 
   install-brew:
     # Homebrew: brew install surya-koritala/glyd/glyd, from the tap, on Linux and macOS. By hand only (-f task=install-check), after the tap has the release's
@@ -1584,4 +1585,5 @@ jobs:
           if-no-files-found: ignore
       - name: The workspace back to the runner's user
         if: always()
-        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP" 2> /dev/null || echo 1000:1000)" "$GITHUB_WORKSPACE" || true
+        # (the temp folder too: the runner empties it as its user before the next job, and leaves what it cannot)
+        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP" 2> /dev/null || echo 1000:1000)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" || true
