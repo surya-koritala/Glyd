@@ -2569,13 +2569,21 @@ impl Dyn {
         if blk == 0 || pg.pages.named(0, key) != Some(blk) {
             return Ok(());
         }
-        let Some(i) = self.named.lru.place(key, blk) else { return Ok(()) };
         let from = self.part_of(t, 0, 0, 0)?.states;
-        for (j, &src) in from.iter().enumerate() {
-            // SAFETY: the sequence's state and its kept copy's buffer, of the state's bytes.
-            unsafe { copy_d2d_async(self.named.bufs[i][j].ptr, src, self.states[j].bytes, self.dev.stream)? };
-        }
-        Ok(())
+        let Some(i) = self.named.lru.place(key, blk) else { return Ok(()) };
+        self.fill_copy(i, |e, i| {
+            for (j, &src) in from.iter().enumerate() {
+                // SAFETY: the sequence's state and its kept copy's buffer, of the state's bytes.
+                unsafe { copy_d2d_async(e.named.bufs[i][j].ptr, src, e.states[j].bytes, e.dev.stream)? };
+            }
+            Ok(())
+        })
+    }
+
+    /// Copy `i` of the pool of states, just given to a name (`Lru::place`, `renew`), filled by `fill`. One that `fill` did not fill to its end is no one's again:
+    /// the name would find the states of whoever had the copy before.
+    pub(super) fn fill_copy(&mut self, i: usize, fill: impl FnOnce(&Dyn, usize) -> Result<()>) -> Result<()> {
+        fill(self, i).inspect_err(|_| self.named.lru.let_go(i))
     }
 
     /// Whether the pool of states kept at boundaries is made (boundaries asked for, and copies to keep them in).
@@ -3911,6 +3919,15 @@ impl ModelStep for Dyn {
     fn take_removed(&mut self) -> Vec<u128> {
         self.paged.as_mut().map_or_else(Vec::new, |pg| pg.pages.take_gone())
     }
+    #[cfg(feature = "dev")]
+    fn block_named(&self, key: u128) -> Option<u32> {
+        self.paged.as_ref().and_then(|pg| pg.pages.named(0, key))
+    }
+    #[cfg(feature = "dev")]
+    fn block_next(&self, n: usize) -> Option<u32> {
+        self.paged.as_ref().and_then(|pg| pg.pages.next(0, n))
+    }
+
     fn held_by_name(&self, keys: &[u128]) -> usize {
         match &self.paged {
             Some(pg) if self.cuts() => pg.pages.fit(keys, self.chunk) * BLOCK,

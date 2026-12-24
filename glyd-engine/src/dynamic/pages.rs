@@ -34,7 +34,7 @@
 //! (`take_leaving`): its name and its blocks in every group that holds the name then, whose bytes are still the name's until the step that writes the taken one,
 //! for the executor to copy to the host before that step (src/dynamic/kvhost.rs). A block copied so while its group keeps it (`sent`) is not copied again when it
 //! goes. A start is then found by name on the GPU or on the host (`fit_by`): a sequence takes what the pools hold by name (`hold_named`) and is given blocks of its
-//! own, named, for what the host holds (`take_named`), which the executor copies back into before anything reads them.
+//! own for what the host holds (`take_blank`), which the executor copies back into; they have their names once the copies have landed (`landed`).
 
 use crate::ffi::Result;
 use std::collections::{BTreeMap, HashMap};
@@ -856,15 +856,6 @@ impl Pages {
         }
     }
 
-    /// #569: block `b` of group `g` holds, under its name, bytes the host tier has (it was just copied back from there): marked as sent, not copied again as
-    /// it goes.
-    pub fn sent(&mut self, g: usize, b: u32) {
-        let p = &mut self.pools[g];
-        if p.name[b as usize] != 0 {
-            p.sent[b as usize] = true;
-        }
-    }
-
     /// #569: the names whose blocks would be told as leaving if group `g` gave out `takes[g]` blocks now (`next_out`'s order, the sequences `slots` giving
     /// theirs up as the blocks no one holds run out), each with the groups whose block of it would go to the host with it (a bit a group): what a copy back
     /// of that many blocks has copied to the host first. A name two groups would give up is said once. And the blocks each group is short of even so.
@@ -908,6 +899,13 @@ impl Pages {
     /// The block of group `g` that `key` names now, if any.
     pub fn named(&self, g: usize, key: u128) -> Option<u32> {
         self.pools.get(g).and_then(|p| p.index.get(&key).copied())
+    }
+
+    /// The block group `g` gives after `n` others, in the order `Pool::take` takes them.
+    #[cfg(any(test, feature = "dev"))]
+    pub fn next(&self, g: usize, n: usize) -> Option<u32> {
+        let p = self.pools.get(g)?;
+        p.free.iter().rev().chain(p.cooling.iter().rev()).chain(p.idle.values()).nth(n).copied()
     }
 
     /// The longest start of a sequence whose full blocks are named `keys` (in order) that the pools hold by name and a step can go on from, taken by sequence `to`, which
@@ -996,7 +994,7 @@ impl Pages {
     }
 
     /// #569: the empty sequence `to` given the blocks the pools hold by name of a start of `n` blocks named `keys` (each with one holder more), and its floors, as
-    /// `adopt` gives them; the entries it lacks (`lacks`) are left 0, for `take_named`. False, and nothing changes, where `to` holds anything.
+    /// `adopt` gives them; the entries it lacks (`lacks`) are left 0, for `take_blank`. False, and nothing changes, where `to` holds anything.
     pub fn hold_named(&mut self, to: usize, keys: &[u128], n: usize, slack: usize) -> bool {
         if self.tabs[to].iter().any(|t| t.iter().any(|&b| b != 0)) || n > keys.len() || n > self.most {
             return false;
@@ -1020,10 +1018,11 @@ impl Pages {
         (0..self.pools.len()).all(|g| lacks.iter().filter(|l| l.group == g).count() <= self.pools[g].available())
     }
 
-    /// #569: sequence `to` (which `hold_named` gave a start) given a block of its own for each of `lacks`, named for its name among `keys` (`Lack::key`): the
-    /// blocks, (group, block, name's index), into which the host tier's copies are copied before anything reads them. None, and nothing changes, where a group
-    /// has too few (`can_take`) or an entry is held already.
-    pub fn take_named(&mut self, to: usize, keys: &[u128], lacks: &[Lack]) -> Option<Vec<(usize, u32, usize)>> {
+    /// #569: sequence `to` (which `hold_named` gave a start) given a block of its own for each of `lacks`, for its name among `keys` (`Lack::key`): the blocks,
+    /// (group, block, name's index), into which the host tier's copies are copied. They have no name until the copies have landed (`landed`): what they hold until
+    /// then is another conversation's, and a copy that fails leaves blocks no request finds, which go with the sequence's others (`release`). None, and nothing
+    /// changes, where a group has too few (`can_take`) or an entry is held already.
+    pub fn take_blank(&mut self, to: usize, keys: &[u128], lacks: &[Lack]) -> Option<Vec<(usize, u32, usize)>> {
         if !self.can_take(lacks) || lacks.iter().any(|l| self.tabs[to][l.group][l.entry] != 0 || l.key >= keys.len() || keys[l.key] == 0) {
             return None;
         }
@@ -1032,10 +1031,6 @@ impl Pages {
             let p = &mut self.pools[l.group];
             let blk = p.take().expect("counted above");
             debug_assert!(!p.index.contains_key(&keys[l.key]), "a block taken for a name the pool holds");
-            p.name[blk as usize] = keys[l.key];
-            p.index.insert(keys[l.key], blk);
-            // (found by name as `hold`'s are, on the host)
-            p.kept[blk as usize] = true;
             self.tabs[to][l.group][l.entry] = blk;
             self.mark(to, l.group, l.entry);
             out.push((l.group, blk, l.key));
@@ -1043,16 +1038,35 @@ impl Pages {
         Some(out)
     }
 
-    /// #569: the names `take_named` gave `blocks` taken off again, untold (their copies did not land: nothing is to find them, and they were never found).
-    pub fn forget(&mut self, blocks: &[(usize, u32)]) {
-        for &(g, b) in blocks {
+    /// #569: the copies into `fresh` (`take_blank`'s, for the names `keys`) are complete: each block is its name's from now on, found by it, and the host has its
+    /// bytes (`sent`).
+    pub fn landed(&mut self, keys: &[u128], fresh: &[(usize, u32, usize)]) {
+        for &(g, blk, i) in fresh {
             let p = &mut self.pools[g];
-            let n = std::mem::take(&mut p.name[b as usize]);
-            p.sent[b as usize] = false;
-            if n != 0 && p.index.get(&n) == Some(&b) {
-                p.index.remove(&n);
+            if p.index.contains_key(&keys[i]) {
+                continue;
+            }
+            p.name[blk as usize] = keys[i];
+            p.index.insert(keys[i], blk);
+            // (found by name as `hold`'s are, on the host)
+            p.kept[blk as usize] = true;
+            p.sent[blk as usize] = true;
+        }
+    }
+
+    /// The names of the blocks a sequence holds that `lost` picks (group, block) taken off: what they hold is not what their tokens gave (a 12-bit page made void),
+    /// so nothing is to find them. Whether any had one: a block is named after its step has landed, or, by a step launched ahead, before.
+    pub fn unname_lost(&mut self, lost: impl Fn(usize, u32) -> bool) -> bool {
+        let mut any = false;
+        for (g, p) in self.pools.iter_mut().enumerate() {
+            for b in 1..p.name.len() as u32 {
+                if p.refs[b as usize] > 0 && p.name[b as usize] != 0 && lost(g, b) {
+                    p.unname(b);
+                    any = true;
+                }
             }
         }
+        any
     }
 
     fn mark(&mut self, slot: usize, g: usize, b: usize) {
@@ -1177,11 +1191,26 @@ mod tests {
         p.release(2);
         assert!(p.hold_named(0, &[700, 701], 2, 0));
         let lacks = p.lacks(&[700, 701], 2, 0);
-        let fresh = p.take_named(0, &[700, 701], &lacks).unwrap();
+        let fresh = p.take_blank(0, &[700, 701], &lacks).unwrap();
         p.take_leaving();
-        fresh.iter().for_each(|&(g, b, _)| p.sent(g, b));
+        p.landed(&[700, 701], &fresh);
         p.release(0);
         assert!(p.grow(1, 128) && p.take_leaving().is_empty() && p.take_gone().contains(&700));
+    }
+
+    /// A block whose bytes turn out not to be its tokens' after it was named loses its name, in the group it is in alone, and is free when its sequence ends; the
+    /// blocks no sequence holds keep theirs.
+    #[test]
+    fn a_lost_block_is_found_by_no_one() {
+        let mut p = Pages::new(&[8, 8], &[None, None], 2, 1024);
+        assert!(p.grow(0, 48));
+        (0..3).for_each(|b| p.name(0, b, 100 + b as u128));
+        let bad = p.table(0, 1)[1];
+        assert!(p.unname_lost(|g, b| (g, b) == (1, bad)) && !p.unname_lost(|g, b| (g, b) == (1, bad)));
+        assert_eq!((p.named(1, 101), p.named(0, 101).is_some(), p.take_gone()), (None, true, vec![101]));
+        p.release(0);
+        assert_eq!(p.fit(&[100, 101, 102], 0), 1, "the start ends before the lost block");
+        assert!(!p.unname_lost(|_, _| true) && p.fit(&[100], 0) == 1);
     }
 
     /// The names taken off blocks that were taken for another use are told once (src/kv_events.rs: the cache's removed blocks); a block given up keeps its name.
@@ -1491,7 +1520,10 @@ mod tests {
         let mut p = sliding(36);
         assert!(p.hold_named(0, &ask(2), 10, 32));
         let lacks = p.lacks(&ask(2), 10, 32);
-        assert!(p.take_named(0, &ask(2), &lacks).is_some());
+        let next: Vec<_> = (0..10).map(|n| p.next(0, n).unwrap()).collect();
+        let fresh = p.take_blank(0, &ask(2), &lacks).unwrap();
+        assert_eq!(fresh.iter().filter(|f| f.0 == 0).map(|f| f.1).collect::<Vec<_>>(), next, "the blocks said to be next are the ones given");
+        p.landed(&ask(2), &fresh);
         read(&mut p, 0, &ask(2), 160, 700, 32);
         p.release(0);
         long_prompt(&mut p, 8);
