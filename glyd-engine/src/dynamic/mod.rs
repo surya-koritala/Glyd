@@ -2297,6 +2297,8 @@ pub struct Dyn {
     /// one on; its rounds, tokens drafted and kept.
     lookup: Option<Box<dyn crate::draft::Drafter>>,
     lookup_n: [u64; 3],
+    /// The drafter as the start names it, and the most tokens it guesses a round (`say_drafter`).
+    drafter_said: Option<(String, usize)>,
     pub layout: Layout,
     ropes: Vec<(Buf, Buf)>,
     /// Each ring's bytes into kc and into vc (a ring of keys alone has no room in vc), and the positions it holds.
@@ -3707,6 +3709,7 @@ impl Dyn {
             big,
             draft,
             lookup: None,
+            drafter_said: None,
             lookup_n: [0; 3],
             layout,
             ropes,
@@ -6076,6 +6079,11 @@ impl Dyn {
         Ok(())
     }
 
+    /// How the start names the drafter (`by`: "by prompt lookup") and the most tokens it guesses a round, for the line that says which replies are guessed ahead (`Gen::drafting`).
+    pub fn say_drafter(&mut self, by: String, k: usize) {
+        self.drafter_said = Some((by, k));
+    }
+
     /// The name of the drafter that drafts on this engine (`set_drafter`), where one does.
     pub fn drafter_name(&self) -> Option<&'static str> {
         self.lookup.as_ref().map(|d| d.name())
@@ -6104,6 +6112,17 @@ impl Dyn {
             && crate::sched::ModelStep::one_step(self)
             && rides(&self.big.d)
             && (self.states.is_empty() || self.places.len() > 0)
+    }
+
+    /// Which of this engine's replies are guessed ahead by the drafter it has. Of a server's engine it is true once its pools are made (`serve_rows`): a model with recurrent states guesses
+    /// beside others only where they left room for the states after a guess (`places`), and one with experts too guesses nothing for a reply alone (`draft_rows`).
+    pub fn drafted(&self) -> crate::draft::Drafted {
+        let several = self.drafts_several();
+        let alone = self.drafts_alone() || several && crate::sched::ModelStep::draft_rows(self, 1, false) > 1;
+        crate::draft::Drafted::of(self.seqs.len(), alone, several, || match self.seqs.len() {
+            0 | 1 => "this model's recurrent states are not gone back in, so a reply that runs alone is made a token a step".into(),
+            _ => "the memory planned for the conversations has no room for the model's states after a guess (more context or more users make it)".into(),
+        })
     }
 
     /// Why this engine's sequences are not drafted by prompt lookup, in words; None where they can be: the drafted tokens are checked in a verify pass
@@ -6284,6 +6303,10 @@ impl crate::conv::Gen for Dyn {
             self.exact_checked = true;
         }
         Ok(Some((k, self as &mut dyn crate::sched::ModelStep)))
+    }
+
+    fn drafting(&self) -> Option<String> {
+        self.drafter_said.as_ref().filter(|_| self.lookup.is_some()).map(|(by, k)| self.drafted().line(by, *k))
     }
 
     fn share_memory(&mut self, part: f64) {
