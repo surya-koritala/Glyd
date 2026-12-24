@@ -1,4 +1,4 @@
-//! `glyd-engine kcheck35`: Qwen3.5's kernels (kernels/qwen35.cu) against the CPU reference (src/qwen35_ref.rs, and the plain formulas here) on random inputs of the 2026
+//! `glyd-engine kcheck35`: Qwen3.5's kernels (kernels/qwen35.cu, delta.cu, held.cu) against the CPU reference (src/qwen35_ref.rs, and the plain formulas here) on random inputs of the 2026
 //! models' head sizes. Each line says how far the GPU is from the CPU and the bound it must keep. What is exact on both sides is required equal (the residual sum, the convolution's
 //! state, the values copied into the cache). A bf16 output both sides compute with the same roundings, in another order of a sum or with another `exp`, is bounded in places of
 //! bf16 on every value. A bf16 output of a long sum (the delta rule, the attention) is bounded relative to the largest value, its places shown but not bounded: where such a sum
@@ -9,7 +9,7 @@
 use crate::dev::{Buf, Dev};
 use crate::dynamic::attn::{AttnArgs, KernAttn, SPLITS};
 use crate::ffi::Result;
-use crate::kern::{GdnWs, Kern35, KernGlm, KernMamba2, KernShortConv, SHORT_CONV_TAPS};
+use crate::kern::{held_word, noted_bytes, GdnWs, Kern35, KernGlm, KernMamba2, KernShortConv, HELD, SHORT_CONV_TAPS};
 use crate::qwen35_ref::{bf16, conv_step, delta_step, gated_norm, l2norm, sigmoid, softplus};
 
 struct Rng(u64);
@@ -144,6 +144,12 @@ impl Tally {
             String::new()
         };
         println!("{v} {name}: {} values, largest difference {r:.2e} of the largest value (bound {bound:.1e}){places}", gpu.len());
+    }
+
+    /// What was found, in words, and whether it is as it has to be.
+    fn say(&mut self, name: &str, ok: bool) {
+        let v = self.keep(ok, name);
+        println!("{v} {name}");
     }
 
     fn exact(&mut self, name: &str, gpu: &[f32], cpu: &[f32]) {
@@ -402,6 +408,279 @@ fn delta_case(t: &mut Tally, k: &Kern35, dev: &Dev, r: &mut Rng, nk: usize, nv: 
     Ok(())
 }
 
+/// The rows of a ring in the checks below: the most rows run again, and a step's four new ones.
+const RING: usize = HELD + 4;
+
+/// What `held_bits` ran and found.
+#[derive(Default)]
+struct HeldRun {
+    /// The rows run, those run again from their notes, the states written in a step, and those made from held rows for a copy.
+    rows: usize,
+    again: usize,
+    wrote: usize,
+    copies: usize,
+    /// The values that differ, of the outputs and of the states.
+    differ: usize,
+}
+
+/// The convolution and the gated delta rule with states written now and then (`Kern35::conv_held`, `delta_held`) against states written after every row (`conv_rows`, `delta_rows`), bit for bit, on
+/// random rows: `users` sequences over `steps` steps, each step 1 to 4 rows of each (its own token, then guesses), of which 1 to all are kept; the states written after the sequence's own token,
+/// after its held rows, after all but the last of them or not at all, by chance, another for each sequence. Now and then a sequence's states after its held rows are written to a copy too.
+/// `skip`: a planted mistake, the oldest held row left out.
+fn held_bits(k: &Kern35, dev: &Dev, r: &mut Rng, (nk, nv): (usize, usize), users: usize, steps: usize, skip: bool) -> Result<HeldRun> {
+    // (a sequence: a place of its two states after each of a step's rows and one more, the place they are in; the states written now and then, their rings, the first held row and how many)
+    struct Seq {
+        places: Vec<[Buf; 2]>,
+        at: usize,
+        states: [Buf; 2],
+        rings: [Buf; 2],
+        first: usize,
+        held: usize,
+    }
+    let c = (2 * nk + nv) * 128;
+    let (sizes, notes) = ([3 * c * 2, 4 * nv * 128 * 128], [2 * c, noted_bytes(nk, nv)]);
+    let (al, dt) = (up32(&(0..nv).map(|_| r.f(-1.0, 1.0)).collect::<Vec<_>>())?, up(&r.v(nv, -1.0, 1.0))?);
+    let w = up(&r.v(c * 4, -0.6, 0.6))?;
+    let mut pick = |n: usize| (r.f(0.0, n as f32) as usize).min(n - 1);
+    let mut start = Rng(0x2026_1224_0035_0002);
+    let two = |n: [usize; 2]| -> Result<[Buf; 2]> { Ok([Buf::zeroed(n[0])?, Buf::zeroed(n[1])?]) };
+    let mut seqs = (0..users)
+        .map(|_| {
+            let (s0, s1): (Vec<f32>, Vec<f32>) = (start.v(3 * c, -3.0, 3.0), (0..nv * 128 * 128).map(|_| start.f(-0.1, 0.1)).collect());
+            let mut places = vec![[up(&s0)?, up32(&s1)?]];
+            for _ in 0..4 {
+                places.push(two(sizes)?);
+            }
+            Ok(Seq { places, at: 0, states: [up(&s0)?, up32(&s1)?], rings: two(notes.map(|b| b * RING))?, first: 0, held: 0 })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let copy = two(sizes)?;
+    let read = |b: &Buf, bytes: usize| -> Result<Vec<u16>> {
+        let mut v = vec![0u16; bytes / 2];
+        b.read(0, &mut v)?;
+        Ok(v)
+    };
+    let differ = |a: &Buf, b: &Buf, bytes: usize| -> Result<usize> { Ok(read(a, bytes)?.iter().zip(&read(b, bytes)?).filter(|(x, y)| x != y).count()) };
+    let (ci, sba, ki, vi) = (c as i32, 2 * nv as i32, nk as i32, nv as i32);
+    let mut n = HeldRun::default();
+    for step in 0..steps {
+        let (mut sts, mut words) = (Vec::<u64>::new(), Vec::<u64>::new());
+        // (each sequence's rows, the rows after which its states are written, the places its rows' states are left in)
+        let mut did = Vec::new();
+        for (i, q) in seqs.iter_mut().enumerate() {
+            // (a row of padding in some steps, as a graph wider than its rows has)
+            if (step + i) % 5 == 4 {
+                sts.extend([0; 4]);
+                words.extend([0; 5]);
+            }
+            let rows = 1 + pick(4);
+            // (room for the held rows and the next step's four)
+            let full = q.held + rows > HELD;
+            let keep = [q.held + 1, q.held, q.held.saturating_sub(1), 0][pick(if full { 3 } else { 4 })];
+            let free: Vec<usize> = (0..5).filter(|p| *p != q.at).collect();
+            let mut from = q.at;
+            for t in 0..rows {
+                let (a, b) = (&q.places[from], &q.places[free[t]]);
+                sts.extend([a[0].ptr, a[1].ptr, b[0].ptr, b[1].ptr]);
+                from = free[t];
+                let lost = (skip && q.held > 0) as usize;
+                let word = if t == 0 { held_word((q.first + lost) % RING, q.held - lost, rows, keep.saturating_sub(lost), RING) } else { 0 };
+                words.extend([q.states[0].ptr, q.states[1].ptr, q.rings[0].ptr, q.rings[1].ptr, word]);
+            }
+            // (its states after its held rows, in a copy)
+            if q.held > 0 && pick(3) == 0 {
+                let word = held_word(q.first, q.held, 0, q.held, RING);
+                // SAFETY: the sequence's states and rings, and the copy's buffers, of the sizes the kernels read and write; read after a synchronize.
+                unsafe {
+                    k.inputs_held_state(dev.stream, q.states[0].ptr, q.rings[0].ptr, word, copy[0].ptr, c, 3)?;
+                    k.delta_held_state(dev.stream, q.states[1].ptr, q.rings[1].ptr, word, copy[1].ptr, ki, vi)?;
+                }
+                dev.sync()?;
+                n.copies += 1;
+                n.differ += differ(&copy[0], &q.places[q.at][0], sizes[0])? + differ(&copy[1], &q.places[q.at][1], sizes[1])?;
+            }
+            did.push((rows, keep, free));
+        }
+        let rows = sts.len() / 4;
+        let (x, ba) = (up(&start.v(rows * c, -3.0, 3.0))?, up(&start.v(rows * 2 * nv, -3.0, 3.0))?);
+        let (places, table) = (Buf::new(8 * sts.len())?, Buf::new(8 * words.len())?);
+        places.write(0, &sts)?;
+        table.write(0, &words)?;
+        let (want, got) = (two([rows * c * 2, rows * nv * 256])?, two([rows * c * 2, rows * nv * 256])?);
+        let (s, ru, at) = (dev.stream, rows as u32, |i: usize| places.ptr + 8 * i as u64);
+        // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
+        unsafe {
+            k.conv_rows(s, x.ptr, ci, w.ptr, at(0), 4, want[0].ptr, ru, ci)?;
+            k.delta_rows(s, want[0].ptr, ci, ba.ptr, sba, al.ptr, dt.ptr, at(1), 4, want[1].ptr, ru, ki, vi)?;
+            k.conv_held(s, x.ptr, ci, w.ptr, (table.ptr, 0, 2), got[0].ptr, ru, ci)?;
+            k.delta_held(s, (got[0].ptr, ci), (ba.ptr, sba), al.ptr, dt.ptr, (table.ptr, 1, 2), got[1].ptr, ru, ki, vi)?;
+        }
+        dev.sync()?;
+        n.differ += differ(&want[0], &got[0], rows * c * 2)? + differ(&want[1], &got[1], rows * nv * 256)?;
+        for (q, (rows, keep, free)) in seqs.iter_mut().zip(did) {
+            let kept = 1 + pick(rows);
+            n.rows += rows;
+            n.again += q.held;
+            if keep > 0 {
+                let of = &q.places[if keep == q.held { q.at } else { free[0] }];
+                // (written after fewer than its held rows: no place has those states any more; the steps after go on from them)
+                if keep >= q.held {
+                    n.wrote += 1;
+                    n.differ += differ(&of[0], &q.states[0], sizes[0])? + differ(&of[1], &q.states[1], sizes[1])?;
+                }
+            }
+            q.at = free[kept - 1];
+            q.first = (q.first + keep) % RING;
+            q.held = q.held + kept - keep;
+        }
+    }
+    Ok(n)
+}
+
+/// `held_bits` of nk key heads and nv value heads, and with its planted mistake, which it has to see.
+fn held_case(t: &mut Tally, k: &Kern35, dev: &Dev, r: &mut Rng, nk: usize, nv: usize) -> Result<()> {
+    let n = held_bits(k, dev, r, (nk, nv), 5, 60, false)?;
+    let tried = n.again > 0 && n.wrote > 0 && n.copies > 0;
+    let what = format!(
+        "convolution and gated delta rule ({nk} key heads, {nv} value heads), states written now and then: {} rows, {} run again, {} states written, {} made for a copy: {} values not those of states written after every row",
+        n.rows, n.again, n.wrote, n.copies, n.differ
+    );
+    t.say(&what, tried && n.differ == 0);
+    let n = held_bits(k, dev, r, (nk, nv), 5, 12, true)?;
+    t.say(&format!("the same with the oldest held row left out, a planted mistake: {} values differ", n.differ), n.differ > 0);
+    Ok(())
+}
+
+/// `glyd-engine deltabench [--users 1,4,8,16] [--heads 16x48] [--layers 48] [--mb 604] [--rounds 5] [--no-check]`: a decode step's gated delta rule over `--layers` layers, the state written after
+/// every row (guesses each to a place of its own) against states written now and then, the rows since run again from their notes. The bits first. Then the times, ms a step: graphs of as many calls
+/// as make `--mb` megabytes of states (each call its own, so that they come from the card's memory), the ways in turn, the median of `--rounds`.
+pub fn time_held(a: &crate::args::Args) -> Result<()> {
+    use crate::dev::{Graph, Timer};
+    let dev = Dev::new(0)?;
+    let k = Kern35::load(&dev)?;
+    let s = dev.stream;
+    let mut r = Rng(0x2026_1224_0035_0001);
+    let (nk, nv) = a.flag("heads").unwrap_or("16x48").split_once('x').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))).unwrap_or((16usize, 48usize));
+    let (layers, mb, rounds) = (a.num("layers", 48usize)?, a.num("mb", 604usize)?, a.num("rounds", 5usize)?);
+    let users: Vec<usize> = a.flag("users").unwrap_or("1,4,8,16").split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    let (c, size, note) = ((2 * nk + nv) * 128, 4 * nv * 128 * 128, noted_bytes(nk, nv));
+    println!(
+        "{} (sm_{}{}): the delta rule of {nk} key heads and {nv} value heads; a state {size} bytes a layer, a row's notes {note} ({:.2}%); {layers} layers: {:.1} MB and {:.2} MB",
+        dev.name,
+        dev.cc.0,
+        dev.cc.1,
+        100.0 * note as f64 / size as f64,
+        (layers * size) as f64 / 1e6,
+        (layers * note) as f64 / 1e6
+    );
+    if !a.has("no-check") {
+        let mut t = Tally { failed: Vec::new() };
+        for (nk, nv) in [(nk, nv), (4, 8), (16, 32)] {
+            held_case(&mut t, &k, &dev, &mut r, nk, nv)?;
+        }
+        if !t.failed.is_empty() {
+            return Err(crate::ffi::Error("deltabench: not the same bits".into()));
+        }
+    }
+    let (al, dt) = (up32(&(0..nv).map(|_| r.f(-1.0, 1.0)).collect::<Vec<_>>())?, up(&r.v(nv, -1.0, 1.0))?);
+    let most = 4 * users.iter().max().copied().unwrap_or(1);
+    let (xc, ba, core) = (up(&r.v(most * c, -1.0, 1.0))?, up(&r.v(most * 2 * nv, -3.0, 3.0))?, Buf::zeroed(most * nv * 256)?);
+    for &u in &users {
+        let calls = (mb * 1_000_000 / (u * size)).max(1);
+        // (a place more than the most rows: the one read is not written)
+        let states = Buf::zeroed(5 * calls * u * size)?;
+        let notes = Buf::zeroed(calls * u * RING * note)?;
+        let state = |l: usize, i: usize, p: usize| states.ptr + ((p * calls + l) * u + i) as u64 * size as u64;
+        let mut tabs = Vec::new();
+        let (ci, sba, ki, vi) = (c as i32, 2 * nv as i32, nk as i32, nv as i32);
+        let mut graph = |words: Vec<u64>, way: usize, rows: usize| -> Result<Graph> {
+            let tab = Buf::new(8 * words.len())?;
+            tab.write(0, &words)?;
+            let at = |l: usize| tab.ptr + (l * rows * way * 8) as u64;
+            // SAFETY: buffers made here of the sizes the kernels read and write, alive while the graphs run.
+            let g = dev.capture(|| {
+                (0..calls).try_for_each(|l| unsafe {
+                    if way == 2 {
+                        k.delta_rows(s, xc.ptr, ci, ba.ptr, sba, al.ptr, dt.ptr, at(l), 2, core.ptr, rows as u32, ki, vi)
+                    } else {
+                        k.delta_held(s, (xc.ptr, ci), (ba.ptr, sba), al.ptr, dt.ptr, (at(l), 0, 1), core.ptr, rows as u32, ki, vi)
+                    }
+                })
+            })?;
+            tabs.push(tab);
+            Ok(g)
+        };
+        // (every row's state written: in place with no guesses, else each to a place)
+        let mut each = |rows: usize| -> Result<Graph> {
+            let mut w = Vec::new();
+            for (l, i, t) in (0..calls).flat_map(|l| (0..u).flat_map(move |i| (0..rows).map(move |t| (l, i, t)))) {
+                w.extend([state(l, i, t), state(l, i, if rows == 1 { 0 } else { t + 1 })]);
+            }
+            graph(w, 2, u * rows)
+        };
+        let today = (1..=4).map(&mut each).collect::<Result<Vec<_>>>()?;
+        let mut with = |held: usize, rows: usize, keep: usize| -> Result<Graph> {
+            let mut w = Vec::new();
+            for (l, i, t) in (0..calls).flat_map(|l| (0..u).flat_map(move |i| (0..rows).map(move |t| (l, i, t)))) {
+                w.extend([state(l, i, 0), notes.ptr + ((l * u + i) * RING * note) as u64, if t == 0 { held_word(0, held, rows, keep, RING) } else { 0 }]);
+            }
+            graph(w, 3, u * rows)
+        };
+        // (a row's graphs and then 2 to 4 rows', by the rows run again: the state not written, and written after the sequence's own token)
+        let by = (1..=4usize)
+            .map(|n| (0..if n == 1 { 8 } else { 5 }).map(|h| Ok([with(h, n, 0)?, with(h, n, h + 1)?])).collect::<Result<Vec<_>>>())
+            .collect::<Result<Vec<_>>>()?;
+        // (what is timed: its name, the steps of its cycle, and the states and the rows' notes a sequence moves in the cycle)
+        let mut ways: Vec<(String, Vec<&Graph>, usize, usize)> = vec![("1 row, written at each".into(), vec![&today[0]], 2, 0)];
+        for n in [1usize, 2, 4, 8] {
+            ways.push((format!("1 row, written every {n}"), (0..n).map(|h| &by[0][h][usize::from(h + 1 == n)]).collect(), n + 1, n * (n + 1) / 2));
+        }
+        ways.extend([0usize, 1, 3, 7].map(|h| (format!("1 row, {h} again, not written"), vec![&by[0][h][0]], 1, h + 1)));
+        for n in 2..=4usize {
+            ways.push((format!("{n} rows, written at each"), vec![&today[n - 1]], 1 + n, 0));
+            ways.extend((0..=4).map(|h| (format!("{n} rows, {h} again, written once"), vec![&by[n - 1][h][1]], 2, h + n)));
+            ways.push((format!("{n} rows, 4 again, not written"), vec![&by[n - 1][4][0]], 1, 4 + n));
+        }
+        let mut ms = vec![Vec::new(); ways.len()];
+        for round in 0..=rounds {
+            for (w, (_, cycle, _, _)) in ways.iter().enumerate() {
+                let turns = 8usize.div_ceil(cycle.len());
+                let t = Timer::new()?;
+                // SAFETY: the graphs' buffers are alive (above).
+                unsafe {
+                    cycle.iter().try_for_each(|g| g.launch(s))?;
+                    t.start(s)?;
+                    (0..turns).try_for_each(|_| cycle.iter().try_for_each(|g| g.launch(s)))?;
+                }
+                let x = t.stop(s)? as f64 / (turns * cycle.len()) as f64 * layers as f64 / calls as f64;
+                // (the first round warms up)
+                if round > 0 {
+                    ms[w].push(x);
+                }
+            }
+        }
+        let mut base = 0.0;
+        for ((name, cycle, moved, notes), mut x) in ways.iter().zip(ms) {
+            x.sort_by(f64::total_cmp);
+            let m = x[x.len() / 2];
+            if name.ends_with("at each") {
+                base = m;
+            }
+            let bytes = (u * layers * (moved * size + notes * note)) as f64 / cycle.len() as f64;
+            println!(
+                "{u:>3} users, {name:<30} {m:>8.3} ms ({:+.1}%), {:.3} to {:.3}; {:.1} MB, {:.0} GB/s",
+                100.0 * (m / base - 1.0),
+                x[0],
+                x[x.len() - 1],
+                bytes / 1e6,
+                bytes / m / 1e6
+            );
+        }
+    }
+    println!("deltabench: done, at most {HELD} rows run again");
+    Ok(())
+}
+
 pub fn run() -> Result<bool> {
     let dev = Dev::new(0)?;
     let k = Kern35::load(&dev)?;
@@ -525,6 +804,10 @@ pub fn run() -> Result<bool> {
     delta_case(&mut t, &k, &dev, &mut r, 2, 4, "(4 over 2)")?;
     delta_case(&mut t, &k, &dev, &mut r, 2, 6, "(6 over 2)")?;
     delta_case(&mut t, &k, &dev, &mut r, 16, 32, "(32 over 16)")?;
+    // (the states written now and then, the rows since run again from their notes: the 27B's heads, a small model's, the 35B's)
+    for (nk, nv) in [(16, 48), (4, 8), (16, 32)] {
+        held_case(&mut t, &k, &dev, &mut r, nk, nv)?;
+    }
 
     // the gated norm (32 value heads; its weight in bf16, as the loader holds it) and the small product
     {

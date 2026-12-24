@@ -509,7 +509,9 @@ impl Dyn {
     /// Of the last step of the sequence in `slot`, a verify pass (`checked_step`), what is past its first `n` tokens gone back in. False: its last step was none, or did not run past them.
     pub(super) fn cut_checked(&mut self, slot: usize, n: usize) -> Result<bool> {
         let Some((start, rows)) = self.verified().filter(|_| self.follows_one() && slot == self.seq) else { return Ok(false) };
-        if n <= start || n > start + rows {
+        // (a pass that kept every row stays named here as the sequence goes on, and only the one the sequence ends with is to go back in: no caller asks for another today, the check in
+        // src/logits/alone.rs does)
+        if n <= start || n > start + rows || start + rows != self.seq_n(slot) {
             return Ok(false);
         }
         self.rewind(n - start).map(|()| true)
