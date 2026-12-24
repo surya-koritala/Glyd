@@ -38,16 +38,17 @@ fn the_dynamic_routes_work_is_the_executors_measured_peak() {
 
 /// What an engine holds beside its weights and what the plan gave its cache, measured (`/v1/glyd/info`'s `scratch_bytes`, less the copies of the states the plan counts with the cache) after as many replies at
 /// once as it has users, against the count a plan is made by (`work_with`, the buffers' own rule `StepRoom`): never more than is counted, and the count no more than half a GiB above it, at a short context
-/// and a long one, with tokens guessed by prompt lookup and without. Of Qwen 3.8 27B at wren on an L40S, and Gemma 4 12B at wren and Granite 4.2 3B on an RTX 4080 SUPER.
+/// and a long one, with tokens guessed by prompt lookup and without. With guesses it holds the room of a round of them too, which a plan counts apart (`dynamic::guess_room`). Of Qwen 3.8 27B at wren on an L40S, and Gemma 4 12B at wren and Granite 4.2 3B on an RTX 4080 SUPER.
 #[test]
 fn a_steps_buffers_are_counted_as_they_were_measured() {
     let of = |name: &str, text: &str, chunk: usize| {
-        crate::dynamic::StepRoom::of(&sizing::lowered(name, &mc(text), 262_144).unwrap_or_else(|r| panic!("{name}: {}", r.what)), chunk)
+        let low = sizing::lowered(name, &mc(text), 262_144).unwrap_or_else(|r| panic!("{name}: {}", r.what));
+        (crate::dynamic::StepRoom::of(&low, chunk), crate::dynamic::guess_room(&low))
     };
     let qwen = of("Qwen3.8-27B", &recorded_release("Qwen3.8-27B").0, LOSSY_CHUNK);
     let gemma = of("gemma-4-12B-it", &fixture("gemma4_12b_config.json"), LOSSY_CHUNK);
     let granite = of("granite-4.2-3b", &recorded_release("granite-4.2-3b").0, LOSSY_CHUNK);
-    for (steps, name, users, ctx, lookup, held) in [
+    for ((steps, room), name, users, ctx, lookup, held) in [
         (&qwen, "Qwen3.8-27B", 16, 8192, true, 902_369_304u64),
         (&qwen, "Qwen3.8-27B", 16, 8192, false, 692_485_384),
         (&qwen, "Qwen3.8-27B", 16, 262_144, true, 1_235_459_592),
@@ -62,7 +63,8 @@ fn a_steps_buffers_are_counted_as_they_were_measured() {
         (&granite, "granite-4.2-3b", 4, 131_072, false, 233_142_780),
     ] {
         let counted = steps.bytes(users, lookup, ctx, false);
-        assert!((held..held + (512 << 20)).contains(&counted), "{name}, {users} users of {ctx} tokens, guesses {lookup}: {counted} counted, {held} held");
+        let all = counted + if lookup { *room } else { 0 };
+        assert!((held..held + (512 << 20)).contains(&all), "{name}, {users} users of {ctx} tokens, guesses {lookup}: {all} counted, {held} held");
         // (the plan holds the larger of its path's figure and the count, so a small model's plan stays what it was)
         assert_eq!(work_with(LOSSY_WORK, steps, users, lookup, ctx, false), counted.max(LOSSY_WORK), "{name}");
     }
@@ -763,4 +765,94 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     let exact = six("--exact-replies");
     assert!(matches!(&exact.head, Head::Left(why) if why.contains("--exact-replies")), "{exact:?}");
     assert_eq!(LoadPlan { head: Head::None, ..exact }, six("--no-draft"));
+}
+
+/// The room of a round of guesses (`dynamic::guess_room`), which a model with recurrent states needs once for the whole engine: in the plan's work, the same whatever the users, and none where
+/// guessing is turned off or the model's own draft head follows the sequences, whose guesses need places and no round. It takes little of what a reply needs more (`guessed_or_plain`): on a card that the plan fills, the level and the context stay what they are without it, and the
+/// room comes out of what the plan keeps free.
+#[test]
+fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
+    let q35 = json::parse(&fixture("qwen35_configs.json")).unwrap();
+    let text = json::to_compact(q35.get("Qwen/Qwen3.8-27B").unwrap());
+    let dir = model_dir("guess-room", "Qwen3.8-27B", &text);
+    header_only_checkpoint(&dir, &qwen35_tensors("Qwen3.8-27B").unwrap());
+    let q27 = dir.to_str().unwrap().to_string();
+    let card = |name: &str, total: f64, free: f64| {
+        let file = dir.join(format!("{name}.json"));
+        let gpu = format!(r#"{{"name": "NVIDIA A10G", "cc": [8, 6], "total_gib": {total}, "free_gib": {free}}}"#);
+        std::fs::write(&file, format!(r#"{{"name": "{name}", "gpus": [{gpu}], "ram_free_gib": 24, "ram_total_gib": 32}}"#)).unwrap();
+        file.to_str().unwrap().to_string()
+    };
+    let load = |model: &str, machine: &str, more: &[&str]| {
+        let f = planned(&args(&[&["fit", model, "--machine", machine], more].concat())).unwrap_or_else(|e| panic!("{model} on {machine}: {e:?}"));
+        f.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{model} on {machine}: no plan"))
+    };
+    let room = crate::dynamic::guess_room(&sizing::lowered("Qwen3.8-27B", &mc(&text), 32_768).unwrap());
+    // (its states' copy, 153,944,064 bytes, and the rows they are run again from)
+    assert!(room > 153_944_064 && room < 180 << 20, "{room}");
+    let wren = format!("{q27}:wren");
+    // (the same model released without its draft head: the replies are guessed from their own text)
+    let headless = model_dir("guess-room-headless", "Qwen3.8-27B", &text.replace("\"mtp_num_hidden_layers\":1", "\"mtp_num_hidden_layers\":0"));
+    let mut tensors: serde_json::Value = serde_json::from_str(&qwen35_tensors("Qwen3.8-27B").unwrap()).unwrap();
+    tensors["tensors"].as_object_mut().unwrap().retain(|k, _| !k.starts_with("mtp."));
+    header_only_checkpoint(&headless, &tensors.to_string());
+    let alone = format!("{}:wren", headless.to_str().unwrap());
+    let mut with = Vec::new();
+    for users in ["1", "4", "16"] {
+        let (g, p) = (load(&alone, "h100", &["--users", users]), load(&alone, "h100", &["--users", users, "--no-draft"]));
+        assert_eq!((&g.head, g.guesses, p.guesses, g.work - p.work), (&Head::None, room, 0, room), "{users} users");
+        assert_eq!((g.users, g.context, g.kv), (p.users, p.context, p.kv), "{users} users: the card has the room beside them");
+        with.push(g.work);
+        // (its own draft head follows the sequences: a guess not kept is left with the place its states are in, so the plan has places and no room for a round. Never both)
+        let (h, p) = (load(&wren, "h100", &["--users", users]), load(&wren, "h100", &["--users", users, "--no-draft"]));
+        let head = h.head.held().unwrap_or_else(|| panic!("{users} users: {}", h.text()));
+        assert_eq!((h.guesses, h.work, p.guesses, head.place), (0, p.work, 0, 153_944_064), "{users} users");
+        assert!(head.places > 0 && h.gpu_total() <= h.free, "{users} users: {h:?}");
+    }
+    assert!(with.windows(2).all(|w| w[0] == w[1]), "one room, whatever the users: {with:?}");
+    // (a server whose head has no room beside the contexts that were asked for has the room of a round, and says why there is no head)
+    let left = (1..=16usize).filter_map(|k| {
+        let ctx = (k * 8192).to_string();
+        let of = |more: &[&str]| {
+            planned(&args(&[&["fit", &wren, "--machine", "rtx4090", "--users", "1", "--context", &ctx], more].concat())).ok()?.plan.chosen?.load
+        };
+        Some((of(&[])?, of(&["--no-draft"])?))
+    });
+    let mut seen = [0; 2];
+    for (g, p) in left {
+        match &g.head {
+            Head::Held(_) => assert_eq!(g.guesses, 0),
+            Head::Left(_) => assert!(g.guesses == room && g.work - p.work == room && g.context == p.context && g.gpu_total() <= g.free, "{g:?}"),
+            Head::None => panic!("nothing said of the head: {g:?}"),
+        }
+        seen[g.head.held().is_some() as usize] += 1;
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+    // (the lossless level's loader guesses for no reply: nothing is held for it)
+    assert_eq!(load(&format!("{q27}:penguin"), "h100", &[]).guesses, 0);
+    // (a card that the plan fills: beside the conversations the room would take the context below what a plan keeps before it takes a lower level)
+    let kept = |g: &LoadPlan, p: &LoadPlan, room: u64| {
+        assert_eq!((g.level, g.users, g.context, g.kv, g.gpu_total()), (p.level, p.users, p.context, p.kv, p.gpu_total()));
+        assert_eq!((g.guesses, g.work - p.work, p.reserve - g.reserve), (room, room, room));
+    };
+    let a10g = card("a10g", 22.5, 20.0);
+    let (g, p) = (load(&q27, &a10g, &[]), load(&q27, &a10g, &["--no-draft"]));
+    kept(&g, &p, room);
+    assert_eq!(g.level, "linnet");
+    // (its last layers in the computer's memory: no more of them there)
+    let (g, p) = (load(&q27, "rtx4080s", &[]), load(&q27, "rtx4080s", &["--no-draft"]));
+    kept(&g, &p, room);
+    assert_eq!(g.spread.as_ref().map(|s| s.dense), p.spread.as_ref().map(|s| s.dense));
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    // (one that would lose more than its share of the conversations' memory; a shorter context leaves it)
+    let (config, table) = recorded_release("MiniCPM-V-4.7-35B-A3B");
+    let dir = model_dir("guess-room-share", "MiniCPM-V-4.7-35B-A3B", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let m35 = dir.to_str().unwrap();
+    let (g, p) = (load(m35, "rtx4090", &[]), load(m35, "rtx4090", &["--no-draft"]));
+    kept(&g, &p, g.guesses);
+    assert!(g.guesses > 0 && g.context > crate::plan::PREFERRED_CTX, "{} at {}", g.guesses, g.context);
+    let short = load(m35, "rtx4090", &["--context", "8192"]);
+    assert_eq!((short.guesses, short.reserve), (g.guesses, p.reserve));
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }

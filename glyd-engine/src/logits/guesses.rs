@@ -59,7 +59,7 @@ pub const LOOKUP_CASES: &[&str] = &[
 
 /// The replies of `s` to the prompts of `asks`, each with a request of its own. `wait`: the steps run between one prompt's coming and the next one's; 0, all at once. `salt`: the scope their blocks
 /// and states are named in.
-fn replies_of(
+pub(super) fn replies_of(
     s: &mut crate::sched::Sched<&mut dyn crate::sched::ModelStep>,
     asks: &[(Vec<u32>, crate::sched::Reply)],
     wait: usize,
@@ -237,7 +237,7 @@ fn drawn_as_with_no_drafts(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec
 /// round of drafts where the lookup finds any, matches of one token on), then all at once (held with GLYD_ENGINE_BATCH_PREFILL=0, else counted). Where drafts ride in
 /// the rows of a step of several (`ModelStep::rides`) the replies at once are held to those of the same prompts at once with no drafts. The prompts repeat themselves, so that the lookup finds matches; the rounds, the drafts and those kept are printed. A model prompt lookup does not draft is said with why (`Dyn::lookup_refusal`), and passes:
 /// it runs undrafted. Then a sampled reply (temperature 0.8, top-k 40) through the drafted scheduler, which must end at its length, and requests that draw held to
-/// their seeds' replies with no drafts (`drawn_as_with_no_drafts`).
+/// their seeds' replies with no drafts (`drawn_as_with_no_drafts`), and the memory after 16 requests held to that after one (`guess_room::one_room_for_guesses`).
 ///
 /// With `dir` (`--dir DIR`): the model in DIR at `level` in place of the random one, each prompt a stretch of the bench's passage and its first words again, which a
 /// model goes on copying for a while and then leaves for its own words.
@@ -814,6 +814,10 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     let own = e.lookup_stats();
     if who == By::Lookup {
         fails += drawn_as_with_no_drafts(case, &mut e, users, &prompts, &greedy, [own_bits, exact])?;
+        // (a model with no recurrent states needs no such room: its guesses ride in the step also where one reply runs)
+        if e.drafts_alone() && e.guess_room() > 0 {
+            fails += !super::guess_room::one_room_for_guesses(case, &mut e, users, &greedy)? as usize;
+        }
     }
     if rides && states {
         let exact = own_bits;
@@ -897,7 +901,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     println!("  {case}: {rounds} rounds of drafts by {how}, {drafted} tokens drafted, {kept} kept");
     let flag = who.flag();
     if fails > 0 {
-        return err(format!("usercheck {case} {flag}: {fails} replies not the model's own, or parts whose guesses did not run"));
+        return err(format!("usercheck {case} {flag}: {fails} replies not the model's own, parts whose guesses did not run, or memory that grew"));
     }
     // (a lookup's rounds here are printed and held to nothing: a random model seldom repeats itself, and whether a guess runs then turns on the times the steps took. The parts above whose guesses are
     // given hold their own counts. A draft model guesses every round, and a draft head as many as it is told to)

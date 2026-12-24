@@ -3511,6 +3511,11 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         saved: saved.as_ref(),
     };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
+    if e.drafts_with_head() && !(head.is_some() && e.head_follows()) {
+        // (the head's rounds are checked and gone back in in the same room. One that follows a server's sequences has none: its guesses ride in the steps, and one that is not kept is left with the
+        // place its states are in)
+        e.make_guess_room().map_err(oom)?;
+    }
     if let Some(h) = head {
         e.take_places(h.places);
         e.say_drafter("with the model's own draft head".to_string(), h.guesses);
@@ -3533,7 +3538,17 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
                 None => (Box::new(crate::draft::Lookup::default()), "by prompt lookup".to_string(), top),
             };
             // (which replies it guesses for is said once the engine's room is made, on which it can depend: `Gen::drafting`)
-            match e.set_drafter(Some(on)) {
+            // (the room of a round of guesses, where the model needs one, is made only where the plan has it: else it would be taken from what the plan keeps for the rest. A head that the plan
+            // kept room for and this directory does not hold leaves its own)
+            let headless = plan.head.held().map_or(0, |h| h.bytes);
+            let made = match e.lookup_refusal() {
+                None if plan.guesses + headless < e.guess_room() => Err(format!(
+                    "the conversations take the GPU's memory, and none is left for the room in which a wrong guess is taken back ({}; a shorter --context or fewer --users leaves it)",
+                    gib(e.guess_room())
+                )),
+                _ => e.set_drafter(Some(on)),
+            };
+            match made {
                 Ok(()) => e.say_drafter(by, k),
                 Err(why) => ui.borrow_mut().line(&format!("Not drafted: {why}.")),
             }
@@ -4023,6 +4038,10 @@ fn load_dynamic(
         crate::dynamic::split::Run::One(d) => twelve_bit_pages(d, &plan, &dir, &c, &name, ui)?,
         _ if plan.kv12 => return Err(cannot("a plan of 12-bit KV pages holds the whole model on one GPU")),
         _ => {}
+    }
+    // (prompt lookup is turned on for the block levels alone, in `open_lossy`)
+    if !e.drafts() && !a.has("no-draft") && crate::runtime::context::Context::current().embedding.get().is_none() {
+        ui.borrow_mut().line(&format!("Not drafted: at the {} level no reply is guessed ahead yet.", plan.level));
     }
     crate::kept::done().iter().chain(&server::share::loaded(a, &dir)).for_each(|l| ui.borrow_mut().line(l));
     lora_on(&mut e, &dir, &c, adapters, served, ui)?;

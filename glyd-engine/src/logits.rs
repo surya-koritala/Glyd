@@ -13,6 +13,7 @@
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
 mod exact;
+mod guess_room;
 mod guesses;
 mod judge;
 

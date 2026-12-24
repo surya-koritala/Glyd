@@ -12,7 +12,7 @@ use crate::ffi::Result;
 /// The most places prompt lookup takes: a step's guessed rows beside its sequences' own (`rows::EXACT_ROWS`).
 pub(super) const MOST: usize = 15;
 /// The share of the pools' room the places take at most, one part in so many.
-const SHARE: usize = 8;
+pub(crate) const SHARE: usize = 8;
 
 /// How many places the engine makes for a model whose sequence's states are `bytes`, of the `room` bytes its pools of keys and values are planned: an eighth of it at most, so that a small GPU keeps
 /// its room for tokens and a large one guesses more, and no more than `most`, the guessed rows a step can have. A plan that counted them says how many (`planned`). A development build's
