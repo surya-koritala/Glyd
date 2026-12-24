@@ -380,6 +380,8 @@ pub struct MetalModel {
     eos: Vec<i64>,
     ctx: usize,
     chunk: usize,
+    /// Exact replies (`--exact-replies`): every pass's tokens computed as a reply's rows are (`Pass::exact`).
+    exact: bool,
     seqs: Vec<Seq>,
     scratch: Scratch,
     /// The passes' own buffers (`Flight`), the one the next pass takes, and the last one waited for (`ModelStep::logits` reads its rows).
@@ -1003,6 +1005,7 @@ impl MetalModel {
             landed: 0,
             broken: None,
             cost,
+            exact: crate::dynamic::exact(),
         };
         m.flights = m.flights_of(chunk, HEAD_ROWS)?;
         Ok(m)
@@ -1043,6 +1046,43 @@ impl MetalModel {
             }
         }
         c
+    }
+
+    /// Exact replies held on this GPU before anything is served with them: a sequence's logits after a prompt, and after a token of its reply, are to the bit
+    /// the same read whole, read in three parts and, where there is room for another sequence, beside its rows. The mode is refused in words where one is not.
+    pub fn take_exact(&mut self) -> Result<()> {
+        let refused = |what: &str| Error(crate::dynamic::exact_refused(&format!("on this Apple GPU {what}")));
+        let n = 150.min(self.ctx.saturating_sub(2)).min(self.chunk.saturating_sub(1));
+        if n < 4 {
+            return Err(refused("the context holds no prompt to compare"));
+        }
+        let ids = |n: usize, by: usize| (0..n).map(|i| ((i * by + 5) % self.desc.vocab.max(1)) as u32).collect::<Vec<u32>>();
+        let (prompt, other) = (ids(n, 37), ids(3, 11));
+        let bits = |l: Vec<f32>| l.into_iter().map(f32::to_bits).collect::<Vec<u32>>();
+        let want = (bits(self.forward_last(0, &prompt, 0)?), bits(self.forward_last(0, &prompt[..1], n)?));
+        self.seqs[0].held = 0;
+        let (a, b) = (n / 3, n - 1);
+        self.forward_last(0, &prompt[..a], 0)?;
+        self.forward_last(0, &prompt[a..b], a)?;
+        let parts = (bits(self.forward_last(0, &prompt[b..], b)?), bits(self.forward_last(0, &prompt[..1], n)?));
+        self.seqs[0].held = 0;
+        if parts != want {
+            return Err(refused("a prompt read in parts gives other last bits than the prompt read whole"));
+        }
+        if self.seqs.len() > 1 {
+            self.forward_last(1, &other, 0)?;
+            let beside = Row::new(other[0], other.len(), &[1]);
+            self.round(&[beside], &[PrefillJob { pages: &[0], start: 0, tokens: &prompt, last: true }])?;
+            let first = bits(ModelStep::logits(self, 1)?);
+            self.round(&[Row::new(other[1], other.len() + 1, &[1]), Row::new(prompt[0], n, &[0])], &[])?;
+            let then = bits(ModelStep::logits(self, 1)?);
+            (0..2).for_each(|s| self.seqs[s].held = 0);
+            if (first, then) != want {
+                return Err(refused("a reply beside another has other last bits than alone"));
+            }
+        }
+        crate::dynamic::exact_way_is(crate::dynamic::ExactWay::Batched);
+        Ok(())
     }
 
     /// The prompt chunk the model was sized to (`PassCost::chunk`).
@@ -1399,6 +1439,7 @@ impl MetalModel {
         let g = self.gpu.clone();
         let mut p = g.pass()?;
         p.written(written);
+        p.exact(self.exact);
         if let Some(e) = embed {
             if !after.is_empty() {
                 p.take_chosen(&f.token, &f.after, t, &self.flights[before].chosen, self.flights[before].heads)?;

@@ -221,7 +221,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("enable-force-include-usage", "", "every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag)").model("off").on(&["serve", "service"]),
     Flag::new("enable-log-outputs", "", "a line on the standard error with each answer's body (the users' text: replies, tool calls), its first --max-log-len characters (vLLM's flag)").global("off").on(&["serve"]),
     Flag::new("enable-log-requests", "", "a line on the standard error with each request's body (the users' text: prompts, messages), its first --max-log-len characters; never a header (vLLM's flag)").global("off").on(&["serve"]),
-    Flag::new("exact-replies", "", "a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve-api.md)").model("off").on(&["run", "serve", "batch", "service", "prepare"]),
+    Flag::new("exact-replies", "", "a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve-api.md)").model("off").on(&["run", "serve", "batch", "service", "fit", "prepare"]),
     Flag::new("fingerprint-mode", "MODE", "what a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (--fingerprint-value), none (null)").model("full").on(&["serve", "service"]),
     Flag::new("fingerprint-value", "TEXT", "the system_fingerprint of every reply, with --fingerprint-mode custom (vLLM's flag)").model("none").on(&["serve", "service"]),
     Flag::new("first-token-target", "X", "a time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with --max-queued-tokens the lower; past it 503").model("none").on(&["serve", "service"]),
@@ -345,7 +345,7 @@ const DRAFT: Flag = Flag::new(
     "a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model",
 );
 const DRAFT_TOKENS: Flag = Flag::new("draft-tokens", "N", "the tokens the draft model proposes a round (8)");
-const NO_DRAFT: Flag = Flag::new("no-draft", "", "no speculative decoding: no draft model, no prompt lookup");
+const NO_DRAFT: Flag = Flag::new("no-draft", "", "no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup");
 const EXPERT_CACHE: Flag =
     Flag::new("expert-cache", "GIB", "the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds");
 const CPU_THREADS: Flag = Flag::new(
@@ -936,6 +936,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("dense"),
     DevFlag::value("depth"),
     DevFlag::value("dirs"),
+    DevFlag::switch("draft-head"),
     DevFlag::switch("draft-model"),
     DevFlag::value("dump"),
     DevFlag::value("eff"),
@@ -1054,6 +1055,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("prof"),
     DevFlag::value("prompt-tokens"),
     DevFlag::value("prompts"),
+    DevFlag::switch("prompts-first"),
     DevFlag::switch("public"),
     DevFlag::switch("puzzle"),
     DevFlag::value("quality-floor"),
@@ -1077,6 +1079,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("revision"),
     DevFlag::switch("rgb"),
     DevFlag::value("rounding"),
+    DevFlag::value("rounds"),
     DevFlag::value("rows"),
     DevFlag::switch("same"),
     DevFlag::switch("samples"),
@@ -1114,6 +1117,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("tokens"),
     DevFlag::value("top"),
     DevFlag::value("tp"),
+    DevFlag::value("truth"),
     DevFlag::value("url"),
     DevFlag::value("usage"),
     DevFlag::value("value"),
@@ -1126,6 +1130,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("widths"),
     DevFlag::value("worker-exe"),
     DevFlag::switch("workers"),
+    DevFlag::value("worst"),
 ];
 
 /// The line of `DEV_COMMAND_FLAGS` for `name`, where it has one.

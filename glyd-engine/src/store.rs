@@ -32,10 +32,31 @@ pub fn packed_name(source: &glyd_gpu::save::Source, layout: Layout) -> String {
     format!("{base}{rev}-{}", if layout == Layout::Compact { "a" } else { layout.name() })
 }
 
-/// The new packed directory `tmp` put in the place of the old one `dir`.
+/// The new packed directory `tmp`, whole, put in the place of the old one `dir`, which is moved aside first and taken out last: a run stopped at any point
+/// leaves one of the two, the new in its place or the old where `put_back` finds it. One that cannot take the old one's place leaves it there.
 fn replace_old(dir: &Path, tmp: &Path) -> Result<()> {
-    io(std::fs::remove_dir_all(dir))?;
-    io(std::fs::rename(tmp, dir))
+    let old = aside(dir);
+    io(std::fs::rename(dir, &old))?;
+    if let Err(e) = std::fs::rename(tmp, dir) {
+        let _ = std::fs::rename(&old, dir);
+        return Err(Error(e.to_string()));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// Where `replace_old` has the directory `dir` until the new one is in its place.
+fn aside(dir: &Path) -> PathBuf {
+    dir.with_file_name(format!(".old-{}", dir.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// What a run stopped in `replace_old` left of the old directory: back in its place where the new one is not there, else taken out. With the cache's lock held, so
+/// that no other run is between the two moves.
+fn put_back(dir: &Path) {
+    let old = aside(dir);
+    if old.exists() && (dir.exists() || std::fs::rename(&old, dir).is_err()) {
+        let _ = std::fs::remove_dir_all(&old);
+    }
 }
 
 // ---- the pieces of a first run, in the order `glyd run` takes them ------------------------------------------------------------------------------------------
@@ -341,6 +362,14 @@ fn remove_stale(dir: &Path, prefix: &str) {
     }
 }
 
+/// Whether files can be made in `dir`.
+fn writes(dir: &Path) -> bool {
+    let probe = dir.join(format!(".writes-{}", std::process::id()));
+    let made = std::fs::File::create(&probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    made
+}
+
 /// The bytes in the files of a directory (not below it).
 fn dir_bytes(dir: &Path) -> u64 {
     std::fs::read_dir(dir).map_or(0, |d| d.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())
@@ -469,6 +498,7 @@ fn pack_in(
     // one process makes it at a time
     let lock = std::fs::File::create(root.join(".lock")).map_err(cannot)?;
     lock.lock().map_err(cannot)?;
+    put_back(&dir);
     let lacking = if have(&dir) { lacking_in(root, source, config, layout) } else { Vec::new() };
     if have(&dir) && lacking.is_empty() {
         return Ok(dir);
@@ -524,6 +554,9 @@ pub fn experts_saved(source: &Source, layout: Layout) -> Option<PathBuf> {
 /// row that saves no level and whose loader packs each matrix as it loads (Qwen4's: its n-gram table is read by rows from the release's files, so no save of
 /// the whole model is made): each later start reads them from there in place of packing them again (69 to 86 s a start of Qwen4's release on an RTX 4080
 /// SUPER). `expect`: about the bytes they take. Where the disk has no room for them, said, and None: the run packs them as it loads, as before.
+///
+/// A copy whose codes an earlier packer chose (`SavedExperts::earlier`) is made again, once, so that the experts and the matrices packed at every start are of one
+/// packer. The copy is there all the while, and where it cannot be made again it is what the run reads, and the run says so: never a reason not to start.
 pub fn save_experts(
     source: &Source,
     model: &str,
@@ -532,36 +565,70 @@ pub fn save_experts(
     expect: u64,
     ui: &RefCell<Ui>,
 ) -> Done<Option<PathBuf>> {
-    let root = packed_root();
-    std::fs::create_dir_all(&root)
+    save_experts_in(&packed_root(), source, model, config, layout, expect, ui)
+}
+
+fn save_experts_in(
+    root: &Path,
+    source: &Source,
+    model: &str,
+    config: &crate::runtime::config::ModelConfig,
+    layout: Layout,
+    expect: u64,
+    ui: &RefCell<Ui>,
+) -> Done<Option<PathBuf>> {
+    std::fs::create_dir_all(root)
         .map_err(|e| Refusal::unsupported(format!("{}: {e}", root.display()), "Check that the folder can be written, or set GLYD_CACHE to another"))?;
-    if let Some(d) = experts_saved(source, layout) {
-        crate::license::keep(&source.dir, &d);
-        return Ok(Some(d));
-    }
+    let dir = root.join(packed_name(source, layout));
+    // (the copy there: whether an earlier packer made it; None: no whole one)
+    let there = || crate::dynamic::experts::SavedExperts::open(&dir).ok().flatten().map(|s| s.earlier());
+    let earlier = match there() {
+        Some(false) => {
+            crate::license::keep(&source.dir, &dir);
+            return Ok(Some(dir));
+        }
+        earlier => earlier.is_some(),
+    };
     let name = &crate::plan::said_name(model);
     let level = crate::levels::name_of(layout);
-    if let Some(free) = hub::disk_free(&root) {
+    let as_it_is = |why: String| {
+        ui.borrow_mut().line(&format!("{name}'s experts at {level} are read from the packed copy an earlier glyd made, and not packed again: {why}."));
+        Ok(Some(dir.clone()))
+    };
+    if let Some(free) = hub::disk_free(root) {
         if free < expect + (1 << 30) {
+            if earlier {
+                return as_it_is(format!("the disk holding {} has {} left, and that takes about {}", crate::os::tilde(root), gb(free), gb(expect)));
+            }
             ui.borrow_mut().line(&format!(
                 "{name}'s experts at {level} are packed as it loads, at every start: the disk holding {} has {} left, and saving them once takes about {}.",
-                crate::os::tilde(&root),
+                crate::os::tilde(root),
                 gb(free),
                 gb(expect)
             ));
             return Ok(None);
         }
     }
+    // (asked before the packing: a folder given to be read alone would refuse the new copy at its end, at every start)
+    if earlier && !writes(&dir) {
+        return as_it_is(format!("{} cannot be written", crate::os::tilde(&dir)));
+    }
     // one process makes it at a time
     let lock = std::fs::File::create(root.join(".lock")).map_err(cannot)?;
     lock.lock().map_err(cannot)?;
-    if let Some(d) = experts_saved(source, layout) {
-        return Ok(Some(d));
-    }
-    let dir = packed_dir(source, layout);
-    ui.borrow_mut()
-        .line(&format!("Packing {name}'s experts for this GPU ({level}), once; every later start reads them from there: {}", crate::os::tilde(&dir)));
-    remove_stale(&root, ".packing-");
+    put_back(&dir);
+    let earlier = match there() {
+        Some(false) => return Ok(Some(dir)),
+        earlier => earlier.is_some(),
+    };
+    ui.borrow_mut().line(&match earlier {
+        true => format!(
+            "The packed copy of {name}'s experts was made by an earlier glyd, whose codes are further from the release's weights: packing them again for this GPU ({level}), once: {}",
+            crate::os::tilde(&dir)
+        ),
+        false => format!("Packing {name}'s experts for this GPU ({level}), once; every later start reads them from there: {}", crate::os::tilde(&dir)),
+    });
+    remove_stale(root, ".packing-");
     let tmp = root.join(format!(".packing-{}", std::process::id()));
     let t0 = std::time::Instant::now();
     let mut bar = Bar::new(&format!("Packing {name}'s experts"), expect);
@@ -578,13 +645,22 @@ pub fn save_experts(
         Ok(b) => b,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&tmp);
+            if earlier {
+                return as_it_is(format!("that stopped: {}", e.msg));
+            }
             return Err(cannot(format!("packing {model}'s experts at {level} stopped: {}", e.msg)));
         }
     };
     crate::license::keep(&source.dir, &tmp);
     bar.update(&mut ui.borrow_mut(), expect, true);
     if dir.exists() {
-        replace_old(&dir, &tmp).map_err(cannot)?;
+        if let Err(e) = replace_old(&dir, &tmp) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            if earlier && there().is_some() {
+                return as_it_is(format!("the new copy could not take its place: {}", e.msg));
+            }
+            return Err(cannot(e));
+        }
     } else {
         std::fs::rename(&tmp, &dir).map_err(cannot)?;
     }
@@ -637,6 +713,7 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
     // one process makes it at a time
     let lock = std::fs::File::create(root.join(".lock")).map_err(cannot)?;
     lock.lock().map_err(cannot)?;
+    put_back(&hb_dir_of(source));
     if let Some(d) = hb_made(source) {
         return Ok(d);
     }
@@ -804,6 +881,95 @@ mod tests {
         assert!(hint.contains("holds the text model alone") && hint.contains("Run: glyd pull LiquidAI/LFM3-VL-1.6B   then start again"), "{hint}");
         // (a directory of the user's own, and a copy of one, have no release to pull)
         assert_eq!((text_alone_hint_in(&cache, &src), text_alone_hint_in(&cache, &dir)), (None, None));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The copy of a model's experts that an earlier packer made (its glyd.json names the first fit, or none, as every copy made before they were named) is packed
+    /// again from the release, once, and the start says so; one of this packer's is kept as it is, and so are one of a later packer's and one of a level whose
+    /// codes are chosen as before. Two starts at once make it once. Where it cannot be made again the start reads it as it is and says why, and a start stopped while the new copy
+    /// takes the old one's place finds the old one.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_copy_of_experts_by_an_earlier_packer_is_made_again_once() {
+        use crate::dynamic::experts::SavedExperts;
+        let root = std::env::temp_dir().join(format!("glyd-store-experts-fit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, cache) = (root.join("org").join("small"), root.join("cache"));
+        crate::logits::qwen4_random(&src).unwrap();
+        let config = crate::runtime::config::ModelConfig::load(&src).unwrap();
+        let source = Source::find(src.to_str().unwrap()).unwrap();
+        // (a start: its copy, and what it says)
+        let start = |layout: Layout| {
+            let ui = RefCell::new(Ui::listening());
+            let made = save_experts_in(&cache, &source, "org/small", &config, layout, 0, &ui).ok().unwrap();
+            let said = ui.borrow().heard().to_vec();
+            (made, said)
+        };
+        let again =
+            |said: &[String]| said.iter().filter(|l| l.contains("made by an earlier glyd") && l.contains("packing them again") && l.contains("once")).count();
+        let fit = |dir: &Path| SavedExperts::open(dir).unwrap().unwrap().fit;
+        let name_fit = |dir: &Path, fit: Option<u64>| {
+            let at = dir.join("glyd.json");
+            let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&at).unwrap()).unwrap();
+            v.as_object_mut().unwrap().remove("fit");
+            if let Some(n) = fit {
+                v["fit"] = n.into();
+            }
+            std::fs::write(at, v.to_string()).unwrap();
+        };
+        for (layout, now) in [(Layout::Int6, 2), (Layout::Int5, 1), (Layout::Int4, 2)] {
+            let dir = cache.join(packed_name(&source, layout));
+            let (made, said) = start(layout);
+            assert!(made.as_deref() == Some(&*dir) && fit(&dir) == now && again(&said) == 0 && said.iter().any(|l| l.starts_with("Packing ")), "{said:?}");
+            for planted in [None, Some(1), Some(now), Some(now + 1)] {
+                let what = format!("{layout:?}, a copy whose fit is {planted:?}");
+                name_fit(&dir, planted);
+                std::fs::write(dir.join("of-the-old-copy"), "x").unwrap();
+                let earlier = planted.unwrap_or(1) < now;
+                let (made, said) = start(layout);
+                assert_eq!(made.as_deref(), Some(&*dir), "{what}");
+                assert_eq!((again(&said), said.is_empty()), (earlier as usize, !earlier), "{what}: {said:?}");
+                assert_eq!((fit(&dir), dir.join("of-the-old-copy").exists()), (if earlier { now } else { planted.unwrap_or(1) }, !earlier), "{what}");
+                // (once: the next start finds it)
+                assert!(start(layout).1.is_empty(), "{what}");
+            }
+        }
+        let layout = Layout::Int4;
+        let dir = cache.join(packed_name(&source, layout));
+        // two starts at once: one packs, the other waits for it and reads what it made
+        name_fit(&dir, None);
+        let said: Vec<Vec<String>> = std::thread::scope(|s| [s.spawn(|| start(layout)), s.spawn(|| start(layout))].map(|t| t.join().unwrap().1).into());
+        assert!(said.iter().map(|l| again(l)).sum::<usize>() == 1 && fit(&dir) == 2, "{said:?}");
+        // a start stopped between the two moves of `replace_old`: the old copy is back, and nothing is packed; stopped after them, the old one is taken out
+        std::fs::rename(&dir, aside(&dir)).unwrap();
+        name_fit(&aside(&dir), Some(2));
+        assert!(!dir.exists());
+        let (made, said) = start(layout);
+        assert!(made.as_deref() == Some(&*dir) && said.is_empty() && !aside(&dir).exists(), "{said:?}");
+        std::fs::create_dir(aside(&dir)).unwrap();
+        put_back(&dir);
+        assert!(!aside(&dir).exists() && fit(&dir) == 2);
+        // the new copy cannot take its place (here: there is none): the old one stays
+        assert!(replace_old(&dir, &cache.join("none")).is_err() && fit(&dir) == 2 && !aside(&dir).exists());
+        // the release's experts gone: the old copy is read as it is, and said
+        name_fit(&dir, None);
+        for f in std::fs::read_dir(&src).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|x| x == "safetensors")) {
+            std::fs::remove_file(f.path()).unwrap();
+        }
+        let (made, said) = start(layout);
+        assert!(made.as_deref() == Some(&*dir) && fit(&dir) == 1, "{said:?}");
+        assert!(said.last().is_some_and(|l| l.contains("are read from the packed copy an earlier glyd made, and not packed again: that stopped")), "{said:?}");
+        // a folder that cannot be written (nothing is packed to be refused at the end); whoever may write everywhere is not refused
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            if !writes(&dir) {
+                let (made, said) = start(layout);
+                assert!(made.as_deref() == Some(&*dir) && said.len() == 1 && said[0].ends_with("cannot be written."), "{said:?}");
+            }
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

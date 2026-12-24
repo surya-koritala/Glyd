@@ -1288,19 +1288,7 @@ impl Dyn {
         let (tab, t, dup) = self.row_tab(a.ring);
         let (kc, vc) = self.cache(a.ring);
         if !self.prepped.get() {
-            let mut x = a.args(k, p.d.eps);
-            (x.kc, x.vc, x.cap, x.tab, x.tstride) = (kc, vc, self.ring_cap[a.ring] as i32, tab, (dup * t) as i64);
-            (x.src, x.qo, x.qpos) = (p.slot(a.src), p.slot(Slot::Qo), pos.0);
-            if let Some((q, kw)) = a.weights() {
-                (x.qw, x.kw) = (p.small[q].ptr, p.small[kw].ptr);
-            }
-            if let Some(r) = a.rope {
-                (x.cs, x.sn) = (self.ropes[r.table].0.ptr, self.ropes[r.table].1.ptr);
-                (x.rpos, x.rax) = self.rope3(p);
-            }
-            self.ka.prep(s, &x, a.nq + if a.writes { a.nk } else { 0 })?;
-            self.q_chan(p, a, x.qo, k)?;
-            self.mark("attention: preparation (norms, rotary, cache write)")?;
+            self.attn_prep_lead(p, a, k, pos.0, (true, a.writes))?;
         }
         let mut x = a.args(k, p.d.eps);
         (x.qo, x.out, x.kpos) = (p.slot(Slot::Qo), p.slot(Slot::Att), pos.1);
@@ -1350,11 +1338,77 @@ impl Dyn {
         self.mark(if a.window > 0 { "attention (sliding)" } else { "attention (global)" })
     }
 
+    /// The preparation of the pass's first `k` rows in one launch, each through its own block table (`attn_lead`): their queries, their keys and values, or both.
+    unsafe fn attn_prep_lead(&self, p: &Part, a: &AttnOp, k: usize, pos: u64, (queries, keys): (bool, bool)) -> Result<()> {
+        let (tab, t, dup) = self.row_tab(a.ring);
+        let mut x = a.args(k, p.d.eps);
+        // (the kernel's heads are the query heads, then the key heads)
+        x.nq = if queries { x.nq } else { 0 };
+        (x.kc, x.vc) = self.cache(a.ring);
+        (x.cap, x.tab, x.tstride) = (self.ring_cap[a.ring] as i32, tab, (dup * t) as i64);
+        (x.src, x.qo, x.qpos) = (p.slot(a.src), p.slot(Slot::Qo), pos);
+        if let Some((q, kw)) = a.weights() {
+            (x.qw, x.kw) = (p.small[q].ptr, p.small[kw].ptr);
+        }
+        if let Some(r) = a.rope {
+            (x.cs, x.sn) = (self.ropes[r.table].0.ptr, self.ropes[r.table].1.ptr);
+            (x.rpos, x.rax) = self.rope3(p);
+        }
+        self.ka.prep(self.dev.stream, &x, x.nq as usize + if keys { a.nk } else { 0 })?;
+        if queries {
+            self.q_chan(p, a, x.qo, k)?;
+        }
+        self.mark("attention: preparation (norms, rotary, cache write)")
+    }
+
+    /// The last attention `a` of a draft head's brief pass (`follow::Brief`), of rows at the positions `pos`: every row's keys and values, those of the leading rows in one launch, then each other
+    /// sequence's; then the rows asked for a guess are moved to the pass's first and attend, each a row of its own sequence. The rows stand where a whole pass has them until their keys are made: a
+    /// product of many rows sums a row by its place among them.
+    pub(super) unsafe fn attn_brief(&self, p: &Part, a: &AttnOp, brief: &super::follow::Brief, pos: u64) -> Result<()> {
+        let (rows, parts) = brief.tabled;
+        if rows > 0 {
+            self.attn_prep_lead(p, a, rows, pos, (false, true))?;
+        }
+        for (k, part) in self.parts.iter().enumerate().skip(parts) {
+            self.at.set(Some(k));
+            let at = pos + 4 * part.row0 as u64;
+            let r = self.attn_prep_of(p, a, part.rows, (at, at), (false, true));
+            self.at.set(None);
+            r?;
+        }
+        let n = self.guess_rows.len();
+        if n == 0 {
+            return Ok(());
+        }
+        // (every slot an operation before this one left may be read by one after it; the first operation's input is not)
+        let left = |k: &usize| ![Slot::Hid as usize, Slot::In as usize].contains(k);
+        for k in super::follow::every_rows_slots(&p.d, brief.at).iter().enumerate().filter(|x| *x.1).map(|x| x.0).filter(left) {
+            let (at, w) = (p.slots[k].ptr, p.d.widths[k] * 2);
+            // (in order, each to a place no later one is read from)
+            for (to, &from) in self.guess_rows.iter().enumerate().filter(|(to, from)| to != *from) {
+                super::copy_d2d_async(at + (to * w) as u64, at + (from * w) as u64, w, self.dev.stream)?;
+            }
+        }
+        self.row_tables_of(brief.asked.0, brief.asked.1, n)?;
+        self.attn_prep_lead(p, a, n, brief.asked.1, (true, false))?;
+        self.prepped.set(true);
+        let r = self.attn_lead(p, a, (n, n), (brief.asked.1, brief.asked.1));
+        self.prepped.set(false);
+        r
+    }
+
     /// The preparation: the queries into Qo, the keys and values into the ring (or a 12-bit ring's staging rows, then its pages).
     pub(super) unsafe fn attn_prep(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64)) -> Result<()> {
+        self.attn_prep_of(p, a, n, pos, (true, a.writes))
+    }
+
+    /// `attn_prep` of the queries, of the keys and values, or of both.
+    unsafe fn attn_prep_of(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64), (queries, keys): (bool, bool)) -> Result<()> {
         let mut x = a.args(n, p.d.eps);
+        // (the kernel's heads are the query heads, then the key heads)
+        x.nq = if queries { x.nq } else { 0 };
         // (a ring of 12-bit pages: the rows' keys and values to its staging rows, each row at its own place, and from there into the pages)
-        let twelve = a.writes && self.pages12(p, a.ring).is_some();
+        let twelve = keys && self.pages12(p, a.ring).is_some();
         (x.kc, x.vc, x.cap) = match &self.lossless {
             Some(lx) if twelve => (lx.rows_k.ptr, lx.rows_v.ptr, -1),
             _ => {
@@ -1373,8 +1427,10 @@ impl Dyn {
             (x.cs, x.sn) = (self.ropes[r.table].0.ptr, self.ropes[r.table].1.ptr);
             (x.rpos, x.rax) = self.rope3(p);
         }
-        self.ka.prep(self.dev.stream, &x, a.nq + if a.writes { a.nk } else { 0 })?;
-        self.q_chan(p, a, x.qo, n)?;
+        self.ka.prep(self.dev.stream, &x, x.nq as usize + if keys { a.nk } else { 0 })?;
+        if queries {
+            self.q_chan(p, a, x.qo, n)?;
+        }
         if twelve {
             self.kv12_write(a.ring, n)?;
         }

@@ -34,11 +34,15 @@ pub fn load_of(dir: &Path, m: &ModelConfig, o: &Opts) -> Result<Dyn> {
 /// `load` with the model's draft head (its MTP layer, `kinds::MtpInput::Joined`: `lower::draft_head`, src/dynamic/head.rs) drafting `k` tokens a round (at
 /// most `VERIFY_ROWS` - 1), its matrices and experts held at the model's level. An error where the directory holds none.
 pub fn load_drafting(dir: &Path, o: &Opts, k: usize) -> Result<Dyn> {
-    let m = ModelConfig::load(dir)?;
-    let st = Stage::whole(ends(dir, &m)?.0);
-    match with_experts(dir, &m) {
-        Some((kinds, label)) => load_experts(dir, &m, o, st, &kinds, None, Some(k)).map_err(|e| e.context(&label)),
-        None => load_dense(dir, &m, o, st, 0, Some(k)),
+    load_drafting_of(dir, &ModelConfig::load(dir)?, o, k)
+}
+
+/// `load_drafting` of a config.json parsed once (`m`: `dir`'s).
+pub fn load_drafting_of(dir: &Path, m: &ModelConfig, o: &Opts, k: usize) -> Result<Dyn> {
+    let st = Stage::whole(ends(dir, m)?.0);
+    match with_experts(dir, m) {
+        Some((kinds, label)) => load_experts(dir, m, o, st, &kinds, None, Some(k)).map_err(|e| e.context(&label)),
+        None => load_dense(dir, m, o, st, 0, Some(k)),
     }
 }
 

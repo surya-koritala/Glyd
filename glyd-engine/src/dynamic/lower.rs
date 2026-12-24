@@ -5401,6 +5401,23 @@ mod tests {
             let Some(Op::NormAdd { w, plus1, .. }) = h.layers.last().unwrap().last() else { panic!("{f}") };
             assert_eq!((h.small[*w].as_str(), *plus1, h.final_norm.is_none()), (own[3], form == NormW::PlusOne, true), "{f}");
             assert_eq!((h.states.len(), h.rings.len()), (0, 1), "{f}");
+            // (its one attention is the last a row reads another by: up to its keys every row has the front's slots, the norm's and the products'; the rest is of the rows asked for a guess)
+            use super::super::follow::{every_rows_slots, last_keys};
+            assert_eq!(last_keys(&h), Some((0, 2)), "{f}");
+            let every: Vec<usize> = every_rows_slots(&h, (0, 2)).iter().enumerate().filter(|x| *x.1).map(|x| x.0).collect();
+            let mut want = [Slot::X, Slot::H, Slot::Mix, Slot::Hid, Slot::In].map(|s| s as usize);
+            want.sort_unstable();
+            assert_eq!(every, want, "{f}");
+            // (a head of two attentions: what the first gives out of every row is read by the second's keys, so every row runs whole up to there)
+            let mut two = h.clone();
+            two.layers.push(two.layers[0].clone());
+            let at = (two.layers.len() - 1, 2);
+            assert_eq!(last_keys(&two), Some(at), "{f}");
+            let every = every_rows_slots(&two, at);
+            assert!([Slot::Qo, Slot::Att].iter().all(|&s| every[s as usize]) && every.iter().filter(|x| **x).count() > want.len(), "{f}");
+            // (one with a recurrent state takes a sequence's rows in their order: no row ends early)
+            two.layers.push(big.layers.iter().flatten().filter(|op| !op.states().is_empty()).take(1).cloned().collect());
+            assert_eq!(last_keys(&two), None, "{f}");
             head::shift_rings(&mut h, big.rings.len()).unwrap();
             assert_eq!(h.layers.iter().flatten().flat_map(|op| op.rings()).collect::<Vec<_>>(), [big.rings.len()], "{f}");
             // (the embedding and the LM head it names are the model's; every other tensor is the head's)

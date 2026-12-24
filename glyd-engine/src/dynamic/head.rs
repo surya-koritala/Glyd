@@ -61,6 +61,11 @@ pub(super) fn joined(h: &ModelDesc) -> bool {
     matches!(h.first, Op::MtpIn { front: MtpFront::Joined { .. }, .. })
 }
 
+/// Whether a draft head's rows are each a token's of the model, which go on from the state the model left at it: a head of either form, not a block head.
+pub(super) fn by_rows(h: &ModelDesc) -> bool {
+    matches!(h.first, Op::MtpIn { front: MtpFront::Joined { .. } | MtpFront::Streams { .. }, .. })
+}
+
 /// The final norm of `d` as the last operation of its last layer, on every row of a pass into H, where the description leaves it to the LM head's rows
 /// (`ModelDesc::final_norm`, whose arithmetic `Op::NormAdd` is): the state a joined head reads is every row's (`state`), the model's and the head's own.
 pub(super) fn norm_rows(d: &mut ModelDesc) {
@@ -215,8 +220,10 @@ impl Dyn {
     pub(super) unsafe fn head_pass(&self, dr: &Draft, pos: usize, next: &[u32]) -> Result<u32> {
         let hs = dr.head.as_ref().ok_or_else(|| Error("a head's pass on a draft model".into()))?;
         let (m, s) = (next.len(), self.dev.stream);
-        if m == 0 || m > self.chunk {
-            return err(format!("a draft head's pass of {m} rows, where a chunk is {}", self.chunk));
+        // (a head that follows a scheduler's sequences has room for a step's rows alone behind its attention: `Dyn::follow_room`)
+        let room = if self.follows.as_ref().is_some_and(super::follow::Follows::is_brief) { dr.p.tok.bytes / 4 } else { self.chunk };
+        if m == 0 || m > room {
+            return err(format!("a draft head's pass of {m} rows, where it has room for {room}"));
         }
         self.dev.sync()?;
         self.pos.write(0, &(0..m).map(|i| (pos + i) as i32).collect::<Vec<i32>>())?;
@@ -762,8 +769,7 @@ pub fn cost(a: &crate::args::Args) -> Result<()> {
     }
     drop(h);
     if a.has("model") {
-        let level = o.layout.unwrap_or(super::Layout::Tiered);
-        let mut m = if mamba(dir)? { super::nemotron::load(dir, &o, level)? } else { super::qwen35::load(dir, &o)? };
+        let mut m = load_of(dir, &o, None)?;
         let rows: std::collections::BTreeSet<usize> = users.iter().flat_map(|&n| [n, 2 * n]).collect();
         // (every number's sequences in one engine, made ready for the most of them)
         for &n in rows.iter().rev() {
@@ -850,9 +856,21 @@ fn mamba(dir: &std::path::Path) -> Result<bool> {
 /// The model in `dir` with its joined draft head drafting `k` tokens a round, by its layout's loader.
 #[cfg(feature = "dev")]
 fn load_joined(dir: &std::path::Path, o: &super::Opts, k: usize) -> Result<Dyn> {
-    match mamba(dir)? {
-        true => super::nemotron::load_drafting(dir, o, o.layout.unwrap_or(super::Layout::Tiered), k),
-        false => super::qwen35::load_drafting(dir, o, k),
+    load_of(dir, o, Some(k))
+}
+
+/// The model in `dir`, which has a joined draft head, with it drafting `k` tokens a round or without it (None: a dense decoder with no head too).
+#[cfg(feature = "dev")]
+pub(super) fn load_of(dir: &std::path::Path, o: &super::Opts, k: Option<usize>) -> Result<Dyn> {
+    let level = o.layout.unwrap_or(super::Layout::Tiered);
+    if k.is_none() && !crate::runtime::describe::describe_dir(dir)?.0.joined_head() {
+        return super::dense::load(dir, o);
+    }
+    match (mamba(dir)?, k) {
+        (true, Some(k)) => super::nemotron::load_drafting(dir, o, level, k),
+        (true, None) => super::nemotron::load(dir, o, level),
+        (false, Some(k)) => super::qwen35::load_drafting(dir, o, k),
+        (false, None) => super::qwen35::load(dir, o),
     }
 }
 

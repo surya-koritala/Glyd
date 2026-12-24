@@ -273,11 +273,11 @@ pub(crate) fn walk(
     Ok(groups)
 }
 
-/// What a save holds of the model `d`'s draft head of the joined form (none where the description names none): a group for each of its blocks, as the model's
-/// are (`walk`), then its front's product of the two normed rows, that product's norms and the head's final norm. The embedding and the LM head it reads
+/// What a save holds of the model `d`'s own draft head (none where the description names none), and what a plan counts of one no save holds (a head of the model's streams, whose matrices are packed
+/// from the release as it loads): a group for each of its blocks, as the model's are (`walk`), then its front's products of the normed rows, their norms and the head's final norm and mixer. The embedding and the LM head it reads
 /// are the model's, saved once.
 fn head_groups(d: &Described, shape: &dyn Fn(&str) -> Option<Vec<usize>>) -> Result<Vec<Group>> {
-    let (true, Some(mut h), Some((_, own))) = (d.joined_head(), d.head_alone(), d.mtp.first()) else { return Ok(Vec::new()) };
+    let (true, Some(mut h), Some((_, own))) = (d.own_head(), d.head_alone(), d.mtp.first()) else { return Ok(Vec::new()) };
     h.extra.clear();
     (h.vision, h.tower, h.desc.vision) = (None, None, None);
     let mut groups = walk(&h, h.desc.blocks.len(), shape, false, &|_, _| false).map_err(|e| e.context("the draft head"))?;
@@ -288,7 +288,7 @@ fn head_groups(d: &Described, shape: &dyn Fn(&str) -> Option<Vec<usize>>) -> Res
         for n in src.names() {
             let s = shape(&n).ok_or_else(|| Error(format!("the description has no shape for {n}")))?;
             match s[..] {
-                [rows, cols] if r == "eh_proj" => {
+                [rows, cols] if matches!(r.as_str(), "eh_proj" | "fc_embedding" | "fc_hidden") => {
                     let p = Pack35 { key: Pack35::saved(&n).to_string(), parts: vec![(n.clone(), rows)], cols };
                     if p.packable() {
                         last.packs.push((p, Own::Rest));
@@ -301,6 +301,14 @@ fn head_groups(d: &Described, shape: &dyn Fn(&str) -> Option<Vec<usize>>) -> Res
         }
     }
     Ok(groups)
+}
+
+/// The matrices a level's save packs of the model `d`'s own draft head and the tensors it keeps (`head_groups`), as `described` gives the model's: what a plan that loads the head
+/// counts. Empty where the description names no such head.
+pub(crate) fn described_head(d: &Described) -> Result<(Vec<Pack35>, Vec<Tensor35>)> {
+    let groups = head_groups(d, &|n: &str| d.shapes.get(n).cloned())?;
+    let packs = groups.iter().flat_map(|g| g.packs.iter().map(|(p, _)| p.clone())).collect();
+    Ok((packs, groups.into_iter().flat_map(|g| g.kept).collect()))
 }
 
 /// The blocks of each of the `layers` layers of the model `d`, in order: as many a layer where they divide evenly; else each layer its mixer, the blocks of
@@ -433,7 +441,7 @@ fn planned(
     let dims = |n: &str| d.shapes.get(n).cloned().or_else(|| shape(n));
     let mut groups = walk(&d, layers, &dims, form.parts_last, &|_, _| false)?;
     // (the draft head where the checkpoint holds one: `held` left it out where it does not. An export of calibrated experts has none of the head's)
-    if form.heads && !export && held.is_none_or(Described::joined_head) {
+    if form.heads && !export && d.joined_head() && held.is_none_or(Described::joined_head) {
         groups.extend(head_groups(&d, &dims)?);
     }
     let q = |n: &str| format!("\"{n}\"");
