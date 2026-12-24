@@ -302,6 +302,8 @@ jobs:
             case " $batched " in *" $1 "*) v=false ;; esac
             # (but a landing batch that changes Starlings or the cluster's files runs the GPU job's cluster checks in its gate: `gatecluster`, below)
             [ "$1" = gpu ] && [ "${gatecluster:-false}" = true ] && v=true
+            # (the label `platforms` asks for the three systems on the pull request itself)
+            [ "$1" = platforms ] && [ "${PLATFORMS_LABEL:-false}" = true ] && v=true
             # (the signing check needs the repository's token to sign with: never on a fork's pull request)
             [ "$1" = sign ] && [ "$FORK" = true ] && v=false
             echo "$1=$v" >> "$GITHUB_OUTPUT"; echo "$1=$v"
@@ -1200,7 +1202,8 @@ jobs:
     name: Installers parse
     needs: changes
     if: needs.changes.outputs.installers == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
+    # (GitHub's machine: PowerShell is on its image, and not on every machine of the project's own)
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1491,6 +1494,10 @@ jobs:
           ref: ${{ inputs.commit }}
       - name: Shell scripts parse
         run: for f in setup.sh tools/*.sh bench/*.sh; do bash -n "$f"; done
+      # (Node for the renderer's test: the PC's and the AWS image's runners have none)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
       - name: Flowchart renderer
         run: node tests/test_flow.js
 
