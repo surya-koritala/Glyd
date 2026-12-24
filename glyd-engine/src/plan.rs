@@ -7018,6 +7018,12 @@ pub mod sizing {
     /// layer's bytes for its stages. Refused in the table's words for a level its row does not run (`support::check_in`), in its family's reader's for a config
     /// the engine does not run (`Lossy::reads`), and in its experts' for a level they are not held at.
 
+    /// Whether a plan of `users` holds a draft model of the row's own kind (Gemma 4's "-assistant"): an engine drafted by one runs one sequence at a time
+    /// (src/dynamic/rows.rs `serve_rows`), so a plan of more users holds them and leaves it out. What a server says at its start is by this rule too (`cli::draft_left`).
+    pub(crate) fn own_draft_for(users: usize) -> bool {
+        users == 1
+    }
+
     /// The GPU bytes a draft model of any family takes beside the model (`--draft DIR`, or the model directory's `draft/`; not a row's own draft kind,
     /// `cli::own_draft_kind`, which its row's `Lossy::draft` counts): its weights at the model's level (`level_of` of its own config: refused in its words
     /// where this route does not run it at that level), one sequence's states and keys and values at the context asked (else `LOSSY_CTX`; its own longest
@@ -7432,9 +7438,8 @@ pub mod sizing {
         // (served, the executor gives each of --users a sequence of its own in pools of blocks that hold up to the context of each (src/dynamic/rows.rs `page`): the
         // plan counts them. Measured on an A100: Qwen3.5-0.8B served to 8 took 5,054 MiB, planned for one at 3,037)
         let users = users_asked(a)?;
-        // (a drafted engine runs one sequence at a time (src/dynamic/rows.rs `serve_rows`): a plan of more users than one holds them with no draft model, and the
-        // loader loads none (src/cli.rs `open_lossy` drafts where the plan has a draft model))
-        let draft = lv.draft.filter(|_| users == 1).unwrap_or(0) + lv.draft_model;
+        // (the loader loads none where the plan has none: src/cli.rs `open_lossy`)
+        let draft = lv.draft.filter(|_| own_draft_for(users)).unwrap_or(0) + lv.draft_model;
         // (a server's keys and values in the executor's 12-bit pages where GLYD_KV=lossless asks for them, it has no draft model and its description has rings they
         // take, by its attention kinds: those rings at the pages' bytes a token, the others bf16, and what their pools spend once; taken by `one_gpu_pages`' rule)
         let twelve = twelve_pages(a) && draft == 0 && !lv.rings12.is_empty();
