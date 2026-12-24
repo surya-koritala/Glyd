@@ -1758,6 +1758,57 @@ const DRAFT_MOST: usize = 7;
 /// The steps on end in which none of a sequence's draft head guesses was worth its row, after which the head reads its rows no more: a stretch of a reply that is hard to guess is shorter.
 const SILENT: usize = 64;
 
+/// A trial of plain steps beside a draft head (`HeadWorth::trial`), and all that the head has not read because of it: nothing else keeps rows for later. It begins once (`begin`) and ends once (`end`):
+/// when the last of its steps has landed or a prompt comes, and the head then reads the rows (`Sched::read_trial`); or when nothing is sure of the slots any more, and they are dropped. The rows are
+/// those of the slots they ran in, so a sequence that leaves its slot has none here from then on. There are two ways out of a slot: `Sched::unrun`, of one sequence, and `Sched::empty_all`, of all.
+#[derive(Default)]
+struct Trial {
+    /// The steps still to launch.
+    steps: usize,
+    /// The sequences that ran in the steps that landed: each one's id, the slot it ran in, and the position of its first row there.
+    rows: Vec<(u64, i32, usize)>,
+}
+
+impl Trial {
+    fn begin(&mut self, steps: usize) {
+        debug_assert!(self.rows.is_empty(), "a trial begun with rows of another not read");
+        self.steps = steps;
+    }
+
+    fn on(&self) -> bool {
+        self.steps > 0
+    }
+
+    fn launched(&mut self) {
+        self.steps = self.steps.saturating_sub(1);
+    }
+
+    /// One of its steps landed: `ran` as `rows`.
+    fn landed(&mut self, ran: impl Iterator<Item = (u64, i32, usize)>) {
+        for r in ran {
+            if !self.rows.iter().any(|x| x.0 == r.0) {
+                self.rows.push(r);
+            }
+        }
+    }
+
+    /// No more of its steps are launched: it ends as the one in flight lands.
+    fn cut(&mut self) {
+        self.steps = 0;
+    }
+
+    /// Sequence `id` is in its slot no more.
+    fn gone(&mut self, id: u64) {
+        self.rows.retain(|r| r.0 != id);
+    }
+
+    /// It is over: the rows not read, for the head to read now or to be dropped.
+    fn end(&mut self) -> Vec<(u64, i32, usize)> {
+        self.steps = 0;
+        std::mem::take(&mut self.rows)
+    }
+}
+
 /// A round's step as `plan` chose it: the rows that decode and the prompts' chunks.
 struct Plan {
     rows: Vec<Riding>,
@@ -1982,10 +2033,9 @@ pub struct Sched<B: ModelStep> {
     heads_all: bool,
     heads_kept: crate::draft::Kept,
     heads_pace: crate::draft::HeadPace,
-    /// Whether the head is worth following at all; the plain steps still to launch of a trial (`HeadWorth::trial`), and the first position the head has not read yet of each sequence that ran in them.
+    /// Whether the head is worth following at all, and the trial of plain steps that says so.
     worth: crate::draft::HeadWorth,
-    trial: usize,
-    unread: Vec<(u64, usize)>,
+    trial: Trial,
     /// The last landing of a step of rows that decode alone, and whether the head read its rows: the time from it to the next one's is a round's.
     round_from: Option<(std::time::Instant, bool)>,
     /// For checks: no guess while a prompt waits or is read (`Sched::heads_wait`).
@@ -2208,8 +2258,7 @@ impl<B: ModelStep> Sched<B> {
             heads_kept: Default::default(),
             heads_pace: Default::default(),
             worth: Default::default(),
-            trial: 0,
-            unread: Vec::new(),
+            trial: Trial::default(),
             round_from: None,
             heads_wait: false,
             pace: if heads > 0 { crate::draft::Pace::of_heads() } else { Default::default() },
@@ -2418,7 +2467,7 @@ impl<B: ModelStep> Sched<B> {
 
     /// Whether a draft head follows a sequence that runs, and reads its rows as each step lands: the step after waits for it, and is not launched ahead. Not while plain steps are timed (`trial`).
     fn followed(&self) -> bool {
-        self.heads > 0 && self.trial == 0 && self.active.iter().any(|s| s.silent < SILENT)
+        self.heads > 0 && !self.trial.on() && self.active.iter().any(|s| s.silent < SILENT)
     }
 
     /// The time of a step of `rows` rows that decode, by those that ran so: a plain one's beside a draft head that follows none.
@@ -2507,7 +2556,7 @@ impl<B: ModelStep> Sched<B> {
             f.strike(s.id);
         }
         // (nor does a draft head read what it ran while plain steps were timed: those rows are its slot's, and it may come back in another before the head reads them)
-        self.unread.retain(|u| u.0 != s.id);
+        self.trial.gone(s.id);
         s
     }
 
@@ -3300,6 +3349,9 @@ impl<B: ModelStep> Sched<B> {
     /// Every slot emptied, or every page cleared and free (nothing is sure of them after a step that failed), kept sequences and cached pages with them.
     fn empty_all(&mut self) {
         let _ = self.be.lost();
+        // (nor of the rows a draft head was to read later, which are their slots', nor of a round's time)
+        self.trial.end();
+        self.round_from = None;
         if let Some(k) = self.be.slots() {
             // (every slot emptied)
             let all: Vec<i32> = (0..k as i32).collect();
@@ -5355,9 +5407,12 @@ impl<B: ModelStep> Sched<B> {
     /// row alone is as a greedy one where the step makes the draw (`ModelStep::draws_rows`).
     fn round_one_step(&mut self) -> Result<()> {
         let from = std::time::Instant::now();
-        // (a trial's steps are of rows that decode alone: a prompt that comes ends it)
-        if self.active.iter().any(|s| s.prefilling) {
-            self.trial = 0;
+        // (a trial's steps are of rows that decode alone: a prompt that comes ends it, and the head reads the rows of those that ran, as the one in flight lands or now)
+        if self.trial.on() && self.active.iter().any(|s| s.prefilling) {
+            match self.flight {
+                Some(_) => self.trial.cut(),
+                None => self.read_trial(&[])?,
+            }
         }
         if self.flight.as_ref().is_some_and(|f| !(self.ahead_pays() && f.on_device) || self.be.quiet()) || (self.flight.is_some() && self.guessable()) {
             let f = self.flight.take().expect("a step in flight");
@@ -5696,7 +5751,7 @@ impl<B: ModelStep> Sched<B> {
         let read = |id: u64| at(&self.active, id).is_some_and(|i| self.active[i].silent < SILENT);
         let how = match self.heads > 0 && plan.rows.iter().map(|r| r.id).chain(picks.iter().map(|p| p.0)).any(read) {
             false => Following::Not,
-            true if self.trial > 0 => Following::Later,
+            true if self.trial.on() => Following::Later,
             true if behind && on_device && plan.rows.iter().any(|r| read(r.id)) => Following::Behind,
             true => Following::Landed,
         };
@@ -5704,9 +5759,9 @@ impl<B: ModelStep> Sched<B> {
             self.be.following(how);
         }
         match how {
-            Following::Not => self.unread.clear(),
-            Following::Later => self.trial -= 1,
-            _ => {}
+            Following::Later => self.trial.launched(),
+            // (the backend keeps no rows for later past such a step)
+            _ => drop(self.trial.end()),
         }
         // (what each sampled row asks of the step beside its token: its candidates (of the row its draw sees where the request changes it: what is put on it, `procs`), and the total
         // of that row's weights a draw with no top-k takes, or the model's row's sum of exponentials for log-probabilities)
@@ -5888,17 +5943,15 @@ impl<B: ModelStep> Sched<B> {
             }
             match f.how {
                 Following::Not => {}
-                Following::Later => ran.iter().for_each(|r| {
-                    if !self.unread.iter().any(|u| u.0 == r.0) {
-                        self.unread.push(*r);
-                    }
-                }),
+                Following::Later => {
+                    let slot = |id: u64| self.active.iter().find(|s| s.id == id).and_then(|s| s.pages.first().copied());
+                    self.trial.landed(ran.iter().filter_map(|&(id, from)| Some((id, slot(id)?, from))));
+                }
                 _ => self.follow(&ran, &ended, true)?,
             }
             // (the last step of a trial landed: its rows, with those of the steps before it)
             if f.how == Following::Later && self.flight.is_none() && self.followed() {
-                let unread = std::mem::take(&mut self.unread);
-                self.follow(&unread, &ended, false)?;
+                self.read_trial(&ended)?;
             }
             if n_rows > 0 && f.used == 0 {
                 self.round_from = Some((now, plain));
@@ -5933,7 +5986,7 @@ impl<B: ModelStep> Sched<B> {
         }
         // (plain steps timed first, or again: no guess rides in them, and the head reads their rows after the last)
         if !next.is_empty() && !self.active.iter().any(|s| s.prefilling) && self.worth.trial(next.len()) {
-            self.trial = crate::draft::HeadWorth::TRIAL.min(self.be.chunk() / next.len());
+            self.trial.begin(crate::draft::HeadWorth::TRIAL.min(self.be.chunk() / next.len()));
             return next.iter().map(|s| (s.id, 0)).collect();
         }
         let n = next.len();
@@ -5966,6 +6019,17 @@ impl<B: ModelStep> Sched<B> {
         if self.worth.saw(rows.len(), followed, ns, made, &self.pace) {
             self.active.iter_mut().for_each(|s| s.silent = SILENT);
         }
+    }
+
+    /// The trial is over, with none of its steps in flight: the head reads their rows. `ended`: the sequences the last of them ended.
+    fn read_trial(&mut self, ended: &[(u64, Finish)]) -> Result<()> {
+        // (of the sequences that run, in the slots they run in: a row that is not would be an error in the step, for all of them)
+        let here = |r: &(u64, i32, usize)| self.active.iter().any(|s| s.id == r.0 && s.pages.first() == Some(&r.1));
+        let ran: Vec<(u64, usize)> = self.trial.end().into_iter().filter(here).map(|r| (r.0, r.2)).collect();
+        if ran.is_empty() {
+            return Ok(());
+        }
+        self.follow(&ran, ended, false)
     }
 
     /// The step's draft head run after a step that landed (`ModelStep::follow`): `ran` the sequences whose rows ran in it, in its rows' order, each with the position of its first. The head reads
@@ -7664,36 +7728,198 @@ pub(crate) mod tests {
         }
     }
 
-    /// A sequence sent to the computer's memory while plain steps are timed, and back in another slot before they end: the head reads none of the rows it ran before, which are those of the slot it
-    /// had, and reads the ones it runs from then on. The replies are the ones with no head.
-    #[test]
-    fn a_draft_head_reads_no_row_of_a_sequence_that_left_its_slot_in_a_trial() {
-        let mut f = riding(4, 512, 64, 32);
-        (f.head, f.gaps, f.budget) = (2, true, Some(20 * PAGE));
-        let mut s = Sched::new(f, 4).swapping(SwapMode::Always).keeping(false);
-        // (no trial but the ones made below)
-        (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
-        s.worth = crate::draft::HeadWorth::known(1e15);
-        let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
-        let n = |k: usize| 60 + 40 * k;
-        let rx: Vec<_> = (0..4).map(|k| add(&mut s, ps[k].clone(), n(k)).0).collect();
-        let (mut slots, mut moved) = (std::collections::HashMap::new(), 0);
+    /// The scheduler `s` run to its end with a trial of plain steps (`Sched::trial`) again and again, whatever a made-up model's times say; `at` is called once, at a trial some of whose rows the head
+    /// has not read, when `when` holds.
+    fn with_trials(s: &mut Sched<SlotFake>, when: impl Fn(&Sched<SlotFake>) -> bool, at: impl FnOnce(&mut Sched<SlotFake>)) {
+        let (mut at, mut over) = (Some(at), 0);
         while !s.idle() {
-            // (a sequence that runs in another slot than the one it ran in when this trial began)
-            moved += s.active.iter().filter(|x| s.trial > 0 && slots.get(&x.id).is_some_and(|&p| p != x.pages[0])).count();
-            if s.trial == 0 {
-                slots.clear();
-                s.trial = if s.active.iter().any(|x| x.prefilling) { 0 } else { 30 };
-            }
-            for x in &s.active {
-                slots.entry(x.id).or_insert(x.pages[0]);
+            if s.trial.on() {
+                over = 3;
+                if !s.trial.rows.is_empty() && when(s) {
+                    if let Some(at) = at.take() {
+                        at(s);
+                    }
+                }
+            } else if over > 0 {
+                // (nothing was timed yet: the next trial is a few rounds on, and the head is never left)
+                over -= 1;
+                s.worth = Default::default();
             }
             s.tick().unwrap();
         }
-        for (k, r) in rx.iter().enumerate() {
-            assert_eq!(collect(r), (echoed(&ps[k], n(k)), Finish::Length), "request {k}");
+        assert!(at.is_none(), "no such trial");
+    }
+
+    /// A sequence that leaves its slot while plain steps are timed, and runs in another before the head reads their rows: sent to the computer's memory for room, sent back by a step that found no GPU
+    /// memory, or by the cache made another size. The head is asked for none of the rows it ran in the slot it had, and reads the ones it runs from then on, also after the trials that follow. The
+    /// replies are the ones with no head.
+    #[test]
+    fn a_draft_head_reads_no_row_of_a_sequence_that_left_its_slot_in_a_trial() {
+        for (left, overlap) in ["swapped", "squeezed", "resized"].into_iter().flat_map(|x| [(x, false), (x, true)]) {
+            let mut f = riding(4, 512, 64, 32);
+            (f.head, f.gaps, f.overlap, f.budget, f.cache_full) = (2, true, overlap, Some(2048), Some(2048));
+            let mut s = Sched::new(f, 4).overlapping(overlap).swapping(SwapMode::Always).keeping(false);
+            (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
+            (s.memory.wait, s.memory.clear) = (std::time::Duration::from_millis(1), std::time::Duration::ZERO);
+            let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+            let n = |k: usize| 60 + 60 * k;
+            let rx: Vec<_> = (0..4).map(|k| add(&mut s, ps[k].clone(), n(k)).0).collect();
+            // (the first has ended: its slot is the one the next to come takes)
+            with_trials(
+                &mut s,
+                |s| s.active.len() == 3 && s.free.as_ref().is_some_and(|f| f.contains(&0)),
+                |s| match left {
+                    "swapped" => {
+                        if let Some(f) = s.flight.take() {
+                            s.land(f).unwrap();
+                        }
+                        s.preempt(s.victim(), true, Sent::Room).unwrap();
+                        assert_eq!(s.stats.swapped, 1);
+                    }
+                    "squeezed" => s.squeeze(&Error::of(Kind::OutOfMemory, "out of memory (2)")),
+                    _ => s.resize_cache(0.5),
+                },
+            );
+            for (k, r) in rx.iter().enumerate() {
+                assert_eq!(collect(r), (echoed(&ps[k], n(k)), Finish::Length), "request {k}, {left}, launched ahead {overlap}");
+            }
+            assert!(s.stats.drafts[2] > 0 && s.stats.preempted > 0, "{left}, launched ahead {overlap}: {:?}, {} sent back", s.stats.drafts, s.stats.preempted);
         }
-        assert!(moved > 0 && s.stats.swapped > 0 && s.stats.drafts[2] > 0, "{moved} moved, {} swapped, {:?}", s.stats.swapped, s.stats.drafts);
+    }
+
+    /// A prompt that comes while plain steps are timed ends the trial, and the head reads the rows of those that ran: every row once and in order, a later trial's too, whether the steps are launched
+    /// ahead or not.
+    #[test]
+    fn a_draft_head_reads_the_rows_of_a_trial_that_a_prompt_ends() {
+        for overlap in [false, true] {
+            let mut f = riding(4, 512, 64, 32);
+            (f.head, f.overlap) = (2, overlap);
+            let mut s = Sched::new(f, 4).overlapping(overlap).keeping(false);
+            (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
+            let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+            let mut rx: Vec<_> = ps[..3].iter().map(|p| add(&mut s, p.clone(), 150).0).collect();
+            with_trials(&mut s, |_| true, |s| rx.push(add(s, ps[3].clone(), 150).0));
+            for (k, r) in rx.iter().enumerate() {
+                assert_eq!(collect(r), (echoed(&ps[k], 150), Finish::Length), "request {k}, launched ahead {overlap}");
+            }
+            let every: usize = ps.iter().map(|p| p.len() + 149).sum();
+            assert_eq!(s.be.follows.iter().sum::<usize>(), every, "launched ahead {overlap}");
+        }
+    }
+
+    /// Requests that come, end and are cancelled, sequences swapped out and back, steps that find no GPU memory, caches made another size and failures of the engine, at random (a fixed seed) and most of
+    /// them in a trial of plain steps. After each of them and after every round, the rows kept for the draft head (`Trial`) are of sequences that run, in the slots they run in, and the model still holds
+    /// them. The head is asked for no row that was not run (`SlotFake::follow` fails there), and every reply is the one the model gives alone, or its beginning where it was cut off.
+    #[test]
+    fn whatever_happens_in_a_trial_its_rows_are_of_sequences_that_run_in_their_slots() {
+        const KINDS: [&str; 7] = ["a request", "a cancel", "a swap", "a squeeze", "a resize", "a step with no memory", "a failure"];
+        let holds = |s: &Sched<SlotFake>, seed: u64, after: &str| {
+            for &(id, slot, from) in &s.trial.rows {
+                let Some(q) = s.active.iter().find(|q| q.id == id && q.pages[..] == [slot]) else {
+                    panic!("seed {seed}, after {after}: rows of sequence {id} in slot {slot}, where it does not run");
+                };
+                let held = (from..q.done).all(|p| s.be.unread.contains(&(slot as usize, p)));
+                assert!(from < q.done && held, "seed {seed}, after {after}: rows {from} to {} of slot {slot} are not all held", q.done);
+            }
+        };
+        // (a round, and another trial soon after the last, as in `with_trials`)
+        let round = |s: &mut Sched<SlotFake>, over: &mut usize, seed: u64| {
+            match s.trial.on() {
+                true => *over = 3,
+                false if *over > 0 => (*over, s.worth) = (*over - 1, Default::default()),
+                false => {}
+            }
+            if let Err(e) = s.tick() {
+                assert!(e.out_of_memory(), "seed {seed}: {e}");
+                (s.be.no_memory, s.memory.floor) = (0..0, true);
+                s.squeeze(&e);
+            }
+            holds(s, seed, "a round");
+        };
+        let (mut in_trial, mut swapped, mut kept) = ([0usize; KINDS.len()], 0, 0);
+        for seed in 1..=2000u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random = |n: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 33) as usize % n
+            };
+            let (slots, overlap) = (2 + random(4), random(2) == 0);
+            let mut f = riding(slots, 512, 64, 32);
+            (f.head, f.gaps, f.overlap, f.budget, f.cache_full) = (2, true, overlap, Some(1024), Some(1024));
+            let swap = if random(4) == 0 { SwapMode::Never } else { SwapMode::Always };
+            let mut s = Sched::new(f, slots).overlapping(overlap).swapping(swap).keeping(false);
+            (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
+            (s.memory.wait, s.memory.clear) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+            let (mut sent, mut over) = (Vec::new(), 0);
+            for _ in 0..16 {
+                // (three in four wait for a trial some of whose steps have landed)
+                for _ in 0..if random(4) > 0 { 24 } else { random(4) } {
+                    if s.trial.rows.is_empty() {
+                        round(&mut s, &mut over, seed);
+                    }
+                }
+                let trial = !s.trial.rows.is_empty();
+                let kind = [0, 0, 0, 0, 1, 2, 2, 3, 4, 5, 6][random(11)];
+                match kind {
+                    0 => {
+                        let (p, n) = (prompt(seed as u32 + sent.len() as u32, 1 + random(80)), 1 + random(120));
+                        let (rx, abort) = add(&mut s, p.clone(), n);
+                        sent.push((p, n, rx, abort, false));
+                    }
+                    1 if !sent.is_empty() => {
+                        let k = random(sent.len());
+                        sent[k].3.store(true, Relaxed);
+                        sent[k].4 = true;
+                    }
+                    2 => {
+                        if let Some(f) = s.flight.take() {
+                            s.land(f).unwrap();
+                        }
+                        if !s.active.is_empty() {
+                            s.preempt(random(s.active.len()), true, Sent::Room).unwrap();
+                        }
+                    }
+                    3 => {
+                        s.memory.floor = true;
+                        s.squeeze(&Error::of(Kind::OutOfMemory, "out of memory (2)"));
+                    }
+                    4 => s.resize_cache([0.5, 1.0][random(2)]),
+                    5 => {
+                        let next = s.be.steps.len() + 1;
+                        s.be.no_memory = next..next + 1;
+                    }
+                    6 => {
+                        s.fail(&Error("a step failed".into()));
+                        sent.iter_mut().for_each(|r| r.4 = true);
+                    }
+                    _ => {}
+                }
+                in_trial[kind] += trial as usize;
+                holds(&s, seed, KINDS[kind]);
+            }
+            let mut rounds = 0;
+            while !s.idle() {
+                round(&mut s, &mut over, seed);
+                rounds += 1;
+                assert!(rounds < 10_000, "seed {seed}: the scheduler does not finish");
+            }
+            (swapped, kept) = (swapped + s.stats.swapped, kept + s.stats.drafts[2]);
+            for (k, (p, n, rx, _, cut)) in sent.iter().enumerate() {
+                let (mut got, mut end) = (Vec::new(), None);
+                while let (None, Ok(ev)) = (&end, rx.recv()) {
+                    match ev {
+                        Ev::Token(t) => got.push(t),
+                        Ev::End(e) => end = Some(e),
+                        Ev::Lp(_) | Ev::Progress(_) => {}
+                    }
+                }
+                let whole = got.len() == *n && matches!(end, Some(Ok(Finish::Length)));
+                assert!(echoed(p, *n).starts_with(&got) && (whole || *cut), "seed {seed}, request {k}: {} of {n} tokens, {end:?}", got.len());
+            }
+        }
+        assert!(in_trial.iter().all(|&n| n > 200) && swapped > 200 && kept > 200, "{in_trial:?} in a trial, {swapped} swapped, {kept} guesses kept");
     }
 
     /// A check's given guesses (`knowing`) run whatever the steps took: with a row that costs as much as a step of its own nothing the sequences' own text guesses is run, and the same requests, told what
