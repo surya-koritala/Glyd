@@ -1804,7 +1804,7 @@ pub fn dynamic_work_for(users: usize, ctx: usize) -> u64 {
 /// The executor's work a plan holds whatever its users (#1081): the most it held of any model, 1,423,060,216 bytes (Qwen3.8-Flash-Next at hummingbird
 /// for 4 users of 32,768 tokens, RTX 4080 SUPER; Qwen4 at wren for 4 users of 4,096 on an L4, 1,409,085,736), rounded up to the half GiB, the reserve
 /// (`CONTEXT_FLOOR`) the margin, as for the plan's other parts. The rounding and those 4 users' own share have room for the memory a server's blocks
-/// leave for the host tier through (`dynamic::kvhost`, 176 MiB at most) and for the logits of a scored prompt's rows (`dynamic::score`, 40 MiB at most),
+/// leave for the host tier through (`dynamic::kvhost`, 176 MiB at most) and for what a scored prompt's logits are made in (`dynamic::score`, 66 MiB at most),
 /// which were not among what was measured. The CUDA context, the kernels' code and cuBLAS's own workspace, which the engine does not count (364 MiB
 /// beside MiniCPM-V-4.7-1B's on an L4), are the reserve's: the probe a plan is made from finds the GPU's free memory with its context made. Before, the
 /// route kept 3 GiB less the reserve and a twentieth of the GPU's free memory (3,591,487,488 bytes on an L4), what it kept free beside the pools it made
@@ -2010,6 +2010,8 @@ impl HostWeights {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuFit {
     pub context: usize,
+    /// The sequences at once, each with keys and values of its own for the context.
+    pub users: usize,
     pub weights: u64,
     pub kv: u64,
     pub own: u64,
@@ -2030,10 +2032,11 @@ impl CpuFit {
             d => format!(" (and {} more while its packs are decoded, as it loads)", crate::ui::gib(d)),
         };
         format!(
-            "{} of weights{decoding} and {} of keys and values for {} tokens in the computer's memory, {} the server's own besides, {} kept for the system (--host-margin GIB sets it)",
+            "{} of weights{decoding} and {} of keys and values for {} tokens{} in the computer's memory, {} the server's own besides, {} kept for the system (--host-margin GIB sets it)",
             crate::ui::gib(self.weights),
             crate::ui::gib(self.kv),
             self.context,
+            if self.users > 1 { format!(" for each of {} users", self.users) } else { String::new() },
             crate::ui::gib(self.own),
             crate::ui::gib(self.margin)
         )
@@ -2048,11 +2051,12 @@ pub fn cpu_fit(sh: &Shape, free: u64, asked: Option<usize>, most: usize) -> Resu
 
 /// `cpu_fit` of weights held as `held` says, for `users` sequences at once, each its own keys and values for the context (`serve --users N`).
 pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, held: HostWeights, users: usize) -> Result<CpuFit, String> {
-    let weights = held.bytes(sh);
+    let (weights, users) = (held.bytes(sh), users.max(1));
     let at = |context: usize| CpuFit {
         context,
+        users,
         weights,
-        kv: cpu_bytes(sh, context).1 * users.max(1) as u64,
+        kv: cpu_bytes(sh, context).1 * users as u64,
         own: sh.own.unwrap_or_else(|| host_own(weights)),
         margin: host_margin(),
         decoding: if held == HostWeights::Decoded { weights } else { 0 },
@@ -2060,7 +2064,7 @@ pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, held
     let want = asked.unwrap_or(crate::runtime::cpu::CPU_CTX).min(most.max(1));
     let tries: Vec<usize> = match asked {
         Some(_) => vec![want],
-        None => std::iter::once(want).chain([4096, 2048].into_iter().filter(|&c| c < want)).collect(),
+        None => std::iter::once(want).chain([4096, LEAST_HOST_CTX].into_iter().filter(|&c| c < want)).collect(),
     };
     if let Some(f) = tries.iter().map(|&c| at(c)).find(|f| f.need() <= free) {
         return Ok(f);
@@ -2069,11 +2073,22 @@ pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, held
     Err(format!("it needs {} of the computer's memory ({}); {} are free", crate::ui::gib(f.need()), f.text(), crate::ui::gib(free)))
 }
 
-/// The refusal of `name` whose CPU plan does not fit (`cpu_fit`'s `why`): `run`'s and `fit`'s words.
-pub fn cpu_refusal(name: &str, why: &str) -> crate::ui::Refusal {
+/// The shortest context `cpu_fit_at` tries by itself where none is asked for.
+const LEAST_HOST_CTX: usize = 2048;
+
+/// What helps where a plan in the computer's memory does not fit, for the context asked (`asked`; none: every one down to `LEAST_HOST_CTX` was tried) and the
+/// users: only what is less than was asked.
+fn host_advice(asked: Option<usize>, users: usize) -> String {
+    let fewer = (users > 1).then(|| format!(", fewer users (--users {})", users / 2));
+    let less = asked.filter(|&c| c > LEAST_HOST_CTX).map(|_| format!(", less context (--context {LEAST_HOST_CTX})"));
+    format!("a smaller model, more memory{}{}", fewer.unwrap_or_default(), less.unwrap_or_default())
+}
+
+/// The refusal of `name` whose CPU plan does not fit (`cpu_fit_at`'s `why`, for the context asked and the users): `run`'s, `serve`'s and `fit`'s words.
+pub fn cpu_refusal(name: &str, why: &str, asked: Option<usize>, users: usize) -> crate::ui::Refusal {
     crate::ui::Refusal::unsupported(
         format!("{name} does not fit this computer's memory: {why}"),
-        "A smaller model, more memory, or less context: --context 2048 (--host-margin GIB keeps less for the system)",
+        format!("What helps: {}; --host-margin GIB keeps less for the system", host_advice(asked, users)),
     )
 }
 
@@ -2098,7 +2113,7 @@ fn host_plan(sh: &Shape, m: &Machine, ask: Ask, metal: Option<&crate::runtime::m
         let weights = held.bytes(sh);
         let fit = match level.name {
             "hummingbird" => Err(if metal.is_some() { METAL_NO_HUMMINGBIRD } else { CPU_NO_HUMMINGBIRD }.to_string()),
-            _ => cpu_fit_at(sh, m.ram_free, ask.context, most, held, 1),
+            _ => cpu_fit_at(sh, m.ram_free, ask.context, most, held, ask.users),
         };
         Candidate {
             level: level.name,
@@ -2138,7 +2153,7 @@ fn host_plan(sh: &Shape, m: &Machine, ask: Ask, metal: Option<&crate::runtime::m
     };
     let mut notes = vec![note];
     if chosen.is_none() {
-        notes.push("nothing fits this computer's memory: a smaller model, more memory, or less context (--context 2048)".into());
+        notes.push(format!("nothing fits this computer's memory; what helps: {}", host_advice(ask.context, ask.users)));
     }
     Plan { backend, chosen, options, notes }
 }
@@ -4522,7 +4537,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
             // (the CPU backend's one level: why it does not fit, in the words `run` gives, `cli::load_cpu`)
             let cpu = machine.devices.is_empty().then(|| p.options.iter().find(|o| o.level == CPU_LEVEL).and_then(|o| o.why.clone())).flatten();
             match cpu {
-                Some(why) => cpu_refusal(&name, &why),
+                Some(why) => cpu_refusal(&name, &why, context, users),
                 None => Refusal::unsupported(
                     format!("{name} does not fit this machine at any level {} runs", fam.name),
                     "A smaller model, more memory, or less context: --context 4096",
@@ -4836,6 +4851,15 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
     }
 }
 
+/// A model's name or path as a word of a command: in quotes only where a shell would read it otherwise. A Windows path's separators are a path's own, not a
+/// shell's, and so is the ~ inside a short name (`RUNNER~1`), which means the home folder only as a word's first character.
+fn shell_word(word: &str) -> String {
+    match !word.starts_with('~') && word.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-:@+\\~".contains(ch)) {
+        true => word.to_string(),
+        false => format!("'{}'", word.replace('\'', "'\\''")),
+    }
+}
+
 /// The commands that run a plan as `fit` planned it (#194): the server's on one computer, the cluster's where the machines are a cluster's
 /// (`Machine::cluster`), and the Helm chart's values for one pod. Each names the level, the context and the users of the plan, and the GPUs and the
 /// cuts where the plan spreads the model over several GPUs of one computer, so that what loads is the plan and not what a later look at the
@@ -4854,12 +4878,7 @@ impl Launch {
     pub fn of(given: &str, c: &Candidate, m: &Machine) -> Option<Launch> {
         let lp = c.load.as_ref().filter(|l| l.context > 0)?;
         let model = format!("{}:{}", levels::split_tag(given).0, lp.level);
-        // (a Windows path's separators are a path's own, not a shell's: left as they are)
-        let quoted = if model.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-:@+\\".contains(ch)) {
-            model.clone()
-        } else {
-            format!("'{}'", model.replace('\'', "'\\''"))
-        };
+        let quoted = shell_word(&model);
         let base = format!("{quoted} --context {} --users {}", lp.context, lp.users);
         let list = |v: &[String]| v.join(",");
         // (the GPUs and the cuts, where the plan uses more than one of a computer's, or one that is not the first)
@@ -6123,7 +6142,7 @@ pub mod sizing {
         // (the bytes of the pools with `held` whole contexts in them beside every user's states, and with the head's keys and values of as many)
         let one = n.per_seq.saturating_sub(n.per_user) + ctx * n.per_token.max(1);
         let plain = |held: u64| n.kv_shared(users, p.context) + (held - 1) * one;
-        let headed = |held: u64| plain(held) + (held * ctx + 16) * h.per_token;
+        let headed = |held: u64| plain(held) + held * ctx * h.per_token + h.zero;
         let held = (1..=users).rev().find(|&c| plain(c) <= p.kv).unwrap_or(1);
         let room = p.free.saturating_sub(p.weights + p.draft + p.work + p.reserve + bytes);
         let least = headed(held) + if h.experts { users * state } else { state };
@@ -6841,6 +6860,8 @@ pub mod sizing {
         /// What its passes take, by the server's users and context.
         pub room: crate::dynamic::HeadRoom,
         pub per_token: u64,
+        /// Its keys' and values' block 0 in the pools (`block_zero`), taken once: a row of a ring of compressed entries stands for several tokens.
+        pub zero: u64,
         /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
         /// they save (measured on an L40S for 16 users: 0.87 times the tokens a second of plain steps with places for 8 guesses, 1.17 times with 16, where a dense model makes 1.21 and 1.39 times).
         pub experts: bool,
@@ -7168,11 +7189,14 @@ pub mod sizing {
             Some(h) => {
                 let (packs, kept) = crate::pack::described_head(&d).map_err(refuse)?;
                 let items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(at, |f| f(at, k)))?;
+                let room = crate::dynamic::HeadRoom::of(&h, &low, lossy.chunk);
                 Some(Ok(HeadOf {
-                    room: crate::dynamic::HeadRoom::of(&h, &low, lossy.chunk),
                     weights: items.iter().map(|x| x.1).sum(),
                     per_token: h.rings.iter().map(|r| r.token_bytes() as u64).sum(),
-                    experts: moe.is_some(),
+                    zero: block_zero(&h.rings.iter().map(|r| ((1 + r.values as usize) * r.nk * r.d * 2) as u64).collect::<Vec<_>>()),
+                    // (one that follows the sequence that runs alone takes no row beside others')
+                    experts: moe.is_some() && room.places(),
+                    room,
                 }))
             }
         };
@@ -7420,13 +7444,15 @@ pub mod sizing {
         let guessing = (room > 0).then(|| n.guessing(room));
         let with_room = |p: LoadPlan| guessed_or_plain(guessing.as_ref().and_then(|g| one_gpu_pages(g, pages.as_ref(), free, asked, gpu).ok()), p, room);
         // (the model's own draft head beside a server's plan of the whole model on this GPU, where no other draft model is, and its keys and values are bf16: `Dyn::head_follows`. Its guesses ride
-        // in the steps, and one that is not kept leaves its sequence the states of the place before it: such a plan has the head's places, a row's each, and no room for a round; a plan without
-        // the head has the room and none of its places)
+        // in the steps, and one that is not kept leaves its sequence the states of the place before it: such a plan has the head's places, a row's each, and no room for a round (the
+        // guesses of a head that follows one sequence are checked in a round: the head's own bytes hold that room, `HeadRoom`); a plan without the head has the room and none of its places)
         let fitted = one_gpu_pages(&n, pages.as_ref(), free, asked, gpu).map(|p| match &lv.head {
-            Some(Ok(h)) if served(a) && draft == 0 && !p.kv12 => match head_first(p.clone(), &n, h, lv.state, asked.is_some()) {
-                w if w.head.held().is_some() => w,
-                w => LoadPlan { head: w.head, ..with_room(p) },
-            },
+            Some(Ok(h)) if served(a) && draft == 0 && !p.kv12 => {
+                match head_first(p.clone(), &n, h, if h.room.places() { lv.state } else { 0 }, asked.is_some()) {
+                    w if w.head.held().is_some() => w,
+                    w => LoadPlan { head: w.head, ..with_room(p) },
+                }
+            }
             Some(Ok(_)) if served(a) && draft == 0 => {
                 LoadPlan { head: Head::Left("its guesses are not taken back from 12-bit pages (GLYD_KV=lossless)".into()), ..with_room(p) }
             }

@@ -227,6 +227,8 @@ struct Acc {
     step_gpu: f64,
     last_end: Option<Instant>,
     in_step: bool,
+    /// How the recurrent states are written, in words (`states`).
+    states: String,
 }
 
 static ACC: Mutex<Option<Acc>> = Mutex::new(None);
@@ -342,6 +344,11 @@ pub fn launched(rows: usize, prompt: usize, call: f64, gpu: f64) {
     });
 }
 
+/// How the model's recurrent states are written, said as its sequences' rooms are made (src/dynamic/held_rows.rs `Held::say`): the profile's first line.
+pub fn states(how: String) {
+    with(|a| a.states = how);
+}
+
 /// The figures so far, as JSON (every time a mean: a pass's or a call's, ms); with `reset` they start again.
 pub fn snapshot(reset: bool) -> Value {
     let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
@@ -353,6 +360,7 @@ pub fn snapshot(reset: bool) -> Value {
         let mut steps: Vec<&(Key, Steps)> = a.steps.iter().collect();
         steps.sort_by_key(|x| x.0);
         let v = json!({
+            "states": a.states,
             "passes": passes.iter().map(|(k, p)| {
                 let n = p.n.max(1) as f64;
                 let eager = (p.n - p.graphs).max(1) as f64;
@@ -379,7 +387,7 @@ pub fn snapshot(reset: bool) -> Value {
             }).collect::<Vec<_>>(),
         });
         if reset {
-            *a = Acc { last_end: a.last_end, ..Acc::default() };
+            *a = Acc { last_end: a.last_end, states: std::mem::take(&mut a.states), ..Acc::default() };
         }
         v
     })
@@ -396,6 +404,9 @@ pub fn text(v: &Value) -> String {
     out.push_str(
         "GPU profile (GLYD_PROF=1), by operation: ms a pass, its share, its kernel launches a pass (events after each; a graph's own where the pass replays one):\n",
     );
+    if let Some(how) = v["states"].as_str().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("recurrent states: {how}\n"));
+    }
     // (a mean: whole where every pass has the same count)
     let count = |x: f64| if (x - x.round()).abs() < 0.05 { format!("{x:.0}") } else { format!("{x:.1}") };
     for p in passes {
