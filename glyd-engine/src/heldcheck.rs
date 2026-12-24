@@ -9,7 +9,8 @@
 //!   - a request that begins as a running one does, from the states kept at a boundary that the running one's reply reached by a step;
 //!   - replies whose tokens are guessed ahead in their steps, one guess in five another token, so that a step's guesses are kept, refused and refused in part, and a sequence goes from steps with
 //!     guesses to steps without and back while it holds rows: against an engine that has a place for the states after each guess, by the same steps; with the sequences sent back in the middle too,
-//!     run again and swapped to the host; and, where a row's bits do not turn on the rows beside it, against the replies without guesses, launched ahead between the steps with some.
+//!     run again and swapped to the host; and, where a row's bits do not turn on the rows beside it, against the replies without guesses, launched ahead between the steps with some. An engine that
+//!     guesses for a reply alone, or whose replies are exact, runs no guess in its steps and holds rows.
 //!
 //! The first two are run once more on an engine that leaves out the oldest held row (GLYD_ENGINE_HELD=drop), and those with guesses on one that leaves the row of a refused guess among the held ones
 //! (GLYD_ENGINE_HELD=refused): planted mistakes, which have to differ. Every line says what it tried (rows run again, states written, sequences swapped, prompt tokens found, guesses refused), and
@@ -378,9 +379,6 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         e.ask_state_every(EVERY);
         e.set_lookup(guesses.then(crate::draft::PromptLookup::default)).map_err(Error)?;
         step(&mut e)?;
-        if e.drafts_several() != (guesses && !exact) {
-            return err(format!("heldcheck {case}: guesses asked: {guesses}, exact replies: {exact}, and guesses ride in its steps: {}", e.drafts_several()));
-        }
         let (holds, why) = e.holds();
         if holds != (how != "0") {
             return err(format!("heldcheck {case}: GLYD_ENGINE_HELD={how}, and its states are {why}"));
@@ -610,16 +608,20 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
             ),
         );
     }
-    // (exact replies are not guessed ahead, whatever is asked: `engine` has seen to it)
-    if exact {
-        engine(now, false, true)?;
-        say(true, "exact replies asked for guesses: none rides in their steps, and their sequences hold rows".into());
+    // (exact replies are not guessed ahead, whatever is asked, and a description of which an operation takes no guessed row is guessed ahead for a reply alone)
+    let (rides, alone) = {
+        let e = engine("1", false, true)?;
+        (e.drafts_several(), e.drafts_alone())
+    };
+    if exact || !rides {
+        let how = if exact { "exact replies asked for guesses" } else { "a model that is guessed ahead for a reply alone" };
+        say(!rides && (exact || alone), format!("{how}: a guess rides in their steps: {rides}, and their sequences hold rows"));
     }
     // (guessed tokens beside each reply's own: where one is not kept, its sequence's length is set back and that is all. Each step to its end: launched ahead, which steps have guesses turns on how
     // long they take, and with other rows beside it a row may have other bits)
     let now = if plant.is_empty() || plant == "wide" { "1" } else { plant };
     let lines = [(2usize, Back::No), (4, Back::No), (8, Back::No), (16, Back::No), (8, Back::Again), (8, Back::Swapped(true))];
-    for (how, planted) in if exact { vec![] } else { vec![(now, false), ("refused", true)] } {
+    for (how, planted) in if rides { vec![(now, false), ("refused", true)] } else { vec![] } {
         for small in [false, true] {
             let mut places = engine("0", small, true)?;
             let mut guess = engine(how, small, true)?;
