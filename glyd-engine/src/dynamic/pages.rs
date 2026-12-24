@@ -442,12 +442,14 @@ impl Pages {
 
     /// The entries sequence `slot`, which holds its first `n` tokens, holds in group `g` to grow to `upto` in passes of at most `slack` tokens: where one pass gets there, `span`; where it
     /// takes several, in a sliding group as many entries as `span` has, from the first its next pass reads on (the passes after take theirs as the window moves, giving back what it
-    /// leaves). And within them the first entry the sequence is given a block for: none before the first it ever held (`floor`).
+    /// leaves). And within them the first entry the sequence is given a block for: none before the first it ever held (`floor`), and none that its next pass, from token `n`, reads no
+    /// more: guessed tokens' room moved the window on, and with those that are not kept taken back the block it gave up is not asked for again.
     fn span_from(&self, slot: usize, g: usize, n: usize, upto: usize, slack: usize) -> (usize, usize, usize) {
         let (lo, hi) = self.span(g, upto);
         let (near, _) = self.span(g, upto.min(n + slack));
         let hi = hi.min(near + (hi - lo));
-        (near, near.max(self.floor[slot][g]).min(hi), hi)
+        let read = self.pools[g].keep.map_or(0, |k| n.saturating_sub(k.saturating_sub(slack)) / self.pools[g].covers);
+        (near, near.max(self.floor[slot][g]).max(read).min(hi), hi)
     }
 
     /// Sequence `slot` given the blocks for its first `upto` tokens in every group, and its sliding groups' blocks a step can no longer read given back; false where some group has too
@@ -2088,6 +2090,31 @@ mod tests {
         // released, the slot begins as any other
         p.release(1);
         assert!(p.grow(1, 100) && p.table(1, 1)[0] != 0);
+    }
+
+    /// Guessed tokens that are not kept give a sliding group's blocks up for good: the step had room for them, so that the window went over a block's end with them, and with the
+    /// reply back behind that end nothing asks for the block again, which no step reads. (It was: in one user's pool, whose blocks the sequence then holds, there was none to have, and
+    /// the reply ended as one the cache does not hold; elsewhere an empty block stood where the tokens' keys and values had been, for a cut back to read.)
+    #[test]
+    fn guesses_that_are_not_kept_take_no_block_again_that_the_window_gave_up() {
+        // (Gemma 4 with one user: a window of 1,024 tokens and a chunk of 512, 97 blocks of them and a context of 16,384)
+        let (window, chunk) = (1024, 512);
+        for guessed in 1..=15 {
+            let mut p = Pages::new(&[1026, 98], &[None, Some(window + chunk)], 1, 16384);
+            assert!(p.grow_from(0, 0, 2049, chunk));
+            for at in (0..2048).step_by(chunk) {
+                assert!(p.grow_from(0, at, at + chunk, chunk));
+            }
+            // (a token a step is kept, whatever was guessed after it)
+            for n in 2048..2048 + 200 {
+                assert!(p.grow_from(0, n, n + 1, chunk), "{guessed} guessed: no room for token {n}");
+                let first = p.table(0, 1).iter().position(|&b| b != 0).expect("a window");
+                if p.grow_from(0, n, n + 1 + guessed, chunk) {
+                    assert!(p.table(0, 1)[..first].iter().all(|&b| b == 0), "a block given up was taken again");
+                }
+                assert!(p.table(0, 1)[(n + 1 - window) / BLOCK..=n / BLOCK].iter().all(|&b| b != 0), "the window behind token {n}");
+            }
+        }
     }
 
     /// A sequence that begins as another does names that one's full blocks and holds them with it: they stay while either holds them, the other's end or cut gives back only
