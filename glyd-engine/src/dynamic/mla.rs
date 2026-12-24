@@ -903,7 +903,7 @@ pub(crate) struct KernMla {
     rows: RowKern,
     pos_scale: crate::kt::mla_pos_scale,
     scatter: crate::kt::scatter_rows,
-    small: crate::kt::small_linear,
+    small: crate::kern::small_linear::SmallLinear,
     small_f8: crate::kt::small_linear_f8s,
     small_f32: crate::kt::small_linear_f32,
     absorb: crate::kt::mla_absorb,
@@ -940,7 +940,7 @@ impl KernMla {
             rows: RowKern::load(dev)?,
             pos_scale: dev.typed()?,
             scatter: dev.typed()?,
-            small: dev.typed()?,
+            small: crate::kern::small_linear::SmallLinear::load(dev)?,
             small_f8: dev.typed()?,
             small_f32: dev.typed()?,
             absorb: dev.typed()?,
@@ -986,7 +986,7 @@ impl KernMla {
         if w.1 != 0 {
             return launch!(self.small_f8, grid, [256, 1, 1], s; x, xs as i32, w.0, w.1, y, ys as i32, rows as i32, cols as i32);
         }
-        launch!(self.small, grid, [256, 1, 1], s; x, xs as i32, w.0, y, ys as i32, rows as i32, cols as i32)
+        self.small.run(s, x, xs as i32, w.0, y, ys as i32, m as u32, rows as i32, cols as i32)
     }
 
     /// `small_linear` into fp32 rows, its sums unrounded (kernels/mla.cu `small_linear_f32`, the same grid and order of sums): an indexer's head weights.

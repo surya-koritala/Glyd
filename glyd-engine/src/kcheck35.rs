@@ -548,6 +548,41 @@ pub fn run() -> Result<bool> {
         unsafe { k.small_linear(s, xb.ptr, cols as i32, wb.ptr, yb.ptr, rows as i32, m as u32, rows as i32, cols as i32)? };
         dev.sync()?;
         t.ulp("the small product (b and a of the 0.8B)", &down(&yb, m * rows)?, &want, 1);
+        // the same product of a pass of many rows: 8 of them a block, held to the bits of the kernel above; rows and outputs that fill no block among them
+        for (m, rows, cols, xs) in [
+            (995usize, 96usize, 5120usize, 5120usize),
+            (1000, 64, 4096, 4104),
+            (2048, 96, 2560, 2560),
+            (2048, 128, 2048, 2048),
+            (17, 33, 264, 264),
+            (9, 5, 1024, 1024),
+            (512, 256, 2048, 2048),
+        ] {
+            let (x, w, ys) = (r.v(m * xs, -2.0, 2.0), r.v(rows * cols, -0.2, 0.2), rows + 3);
+            let (xb, wb, a, b) = (up(&x)?, up(&w)?, Buf::zeroed(m * ys * 2)?, Buf::zeroed(m * ys * 2)?);
+            let mut us = [0f64; 2];
+            for (i, y) in [&a, &b].into_iter().enumerate() {
+                let mut each = Vec::new();
+                for _ in 0..5 {
+                    dev.sync()?;
+                    let at = std::time::Instant::now();
+                    for _ in 0..40 {
+                        // SAFETY: live buffers of these sizes; the stream orders the launches and is synchronized before they are read.
+                        unsafe { k.small.by(i == 1, s, xb.ptr, xs as i32, wb.ptr, y.ptr, ys as i32, m as u32, rows as i32, cols as i32)? };
+                    }
+                    dev.sync()?;
+                    each.push(at.elapsed().as_secs_f64() * 1e6 / 40.0);
+                }
+                each.sort_by(f64::total_cmp);
+                us[i] = each[2];
+            }
+            t.exact(
+                &format!("the small product, {m} rows by {rows} outputs of {cols} columns: 8 rows a block against one"),
+                &down(&b, m * ys)?,
+                &down(&a, m * ys)?,
+            );
+            println!("time small product {m} x {rows} x {cols}: {:.1} us a row a block, {:.1} us 8 rows a block", us[0], us[1]);
+        }
     }
 
     if t.failed.is_empty() {

@@ -1,0 +1,1 @@
+- Long prompts are read a little faster on GeForce RTX 40 cards, the L4 and the L40S by models that keep a small matrix unpacked, Qwen 3.8's linear attention among them. Replies do not change.
