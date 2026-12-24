@@ -3098,15 +3098,18 @@ mod tests {
         let v: Vec<&str> = pieces.iter().map(String::as_str).collect();
         let mut types = vec![3i32, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 4];
         types.extend(std::iter::repeat_n(6, 256));
-        let build = |merges: &[&str], eos: bool| {
+        let build = |merges: &[&str], bos: Option<bool>, eos: bool| {
             let mut b = Build::new();
             b.s("general.architecture", "gemma4").s("tokenizer.ggml.model", "gemma4").strings("tokenizer.ggml.tokens", &v);
             b.ints("tokenizer.ggml.token_type", &types).strings("tokenizer.ggml.merges", merges);
             b.u32("tokenizer.ggml.bos_token_id", 2).u32("tokenizer.ggml.eos_token_id", 1).u32("tokenizer.ggml.unknown_token_id", 3);
-            b.kv("tokenizer.ggml.add_bos_token", 7, vec![0]).kv("tokenizer.ggml.add_eos_token", 7, vec![eos as u8]);
+            if let Some(bos) = bos {
+                b.kv("tokenizer.ggml.add_bos_token", 7, vec![bos as u8]);
+            }
+            b.kv("tokenizer.ggml.add_eos_token", 7, vec![eos as u8]);
             b
         };
-        let (tok, dir) = tokenizer_of(&build(&["a b", "▁ ab", "\n \n"], false));
+        let (tok, dir) = tokenizer_of(&build(&["a b", "▁ ab", "\n \n"], Some(false), false));
         assert_eq!(tok.encode("ab ab").unwrap(), vec![2, 7, 8]);
         assert_eq!(tok.encode_with("a\n\n b", false).unwrap(), vec![5, 10, 4, 6]);
         assert_eq!(tok.encode_with("a\u{e9}", false).unwrap(), vec![5, first as u32 + 0xC3, first as u32 + 0xA9]);
@@ -3115,12 +3118,19 @@ mod tests {
         let added = j["added_tokens"].as_array().unwrap();
         assert!(added.len() == 5 && added.iter().all(|t| t["special"] == true) && added[4]["content"] == "<|channel>", "{added:?}");
         let _ = std::fs::remove_dir_all(&dir);
+        // (a file that says true, one that says false, as some do by mistake, and one without the key: a raw text begins with the start token in all three)
+        for bos in [Some(true), Some(false), None] {
+            let (tok, dir) = tokenizer_of(&build(&["a b"], bos, false));
+            assert_eq!(tok.encode("ab").unwrap(), vec![2, 7], "add_bos_token {bos:?}");
+            assert_eq!(tok.encode_with("ab", false).unwrap(), vec![7], "add_bos_token {bos:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         // (an encoder's file asks for the end token too)
-        let (tok, dir) = tokenizer_of(&build(&["a b"], true));
+        let (tok, dir) = tokenizer_of(&build(&["a b"], Some(false), true));
         assert_eq!(tok.encode("ab").unwrap(), vec![2, 7, 1]);
         let _ = std::fs::remove_dir_all(&dir);
         for bad in ["ab", "a ", ""] {
-            let e = crate::gguf_tok::files(&Gguf::parse(&build(&["a b", bad], false).bytes()).unwrap()).unwrap_err();
+            let e = crate::gguf_tok::files(&Gguf::parse(&build(&["a b", bad], Some(false), false).bytes()).unwrap()).unwrap_err();
             assert!(e.to_string().contains("tokenizer.ggml.merges[1]"), "{bad:?}: {e}");
         }
     }

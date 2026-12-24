@@ -57,7 +57,7 @@ fn open(a: &crate::args::Args, tag: &str, users: usize) -> Result<Option<Dyn>> {
             "{case} at {level}: layout {:?}, exact replies one a pass (the batched way is not held: {}); rows that decode in passes of at most {}{}",
             e.layout,
             e.batched_refusal().unwrap_or_default(),
-            crate::dynamic::EXACT_ROWS,
+            e.exact_rows_most(),
             if e.rows_exact() { "" } else { ", a sequence a step (experts not held to the bit beside others)" }
         ),
         Err(why) => return err(format!("{case} at {level}: taken with exact replies, and its way says it is refused: {why}")),

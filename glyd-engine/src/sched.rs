@@ -331,9 +331,10 @@ pub trait ModelStep {
     fn load_host_block(&mut self, _page: i32, _block: &crate::kv_host::HostBlock) -> Result<bool> {
         Ok(false)
     }
-    /// A slot step that finds blocks by name (`shares_starts`): from now on (`on`) each named block it lets go for another use is copied to the host first, in the
-    /// form it holds it (with a recurrent model's states where they are kept at its end), for `host_spilled` to give to the host tier; off, they are let go as before.
-    fn host_spill(&mut self, _on: bool) {}
+    /// A slot step that finds blocks by name (`shares_starts`): from now on each named block it lets go for another use is copied to the host first, in the
+    /// form it holds it (with a recurrent model's states where they are kept at its end), for `host_spilled` to give to the host tier, of `limit` bytes; 0: they are
+    /// let go as before.
+    fn host_spill(&mut self, _limit: u64) {}
     /// The named blocks a slot step copied to the host since the last call (`host_spill`): each one's name and its bytes.
     fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
         Vec::new()
@@ -758,10 +759,6 @@ pub trait ModelStep {
     fn tokens(&mut self, _row: usize, _q: &crate::sampler::Query, _cap: usize) -> Option<Vec<(u32, f32)>> {
         None
     }
-    /// Token `t`'s logit in row `row`'s row its draw sees.
-    fn logit(&mut self, _row: usize, _t: u32) -> Option<f32> {
-        None
-    }
     /// The model's row's own largest logits, as `top` gives them where the row is not `processed` (the log-probabilities' top). By default `top`'s.
     fn top_raw(&mut self, row: usize) -> Option<Vec<(u32, f32)>> {
         self.top(row)
@@ -1041,8 +1038,8 @@ impl ModelStep for &mut dyn ModelStep {
     fn load_host_block(&mut self, page: i32, block: &crate::kv_host::HostBlock) -> Result<bool> {
         (**self).load_host_block(page, block)
     }
-    fn host_spill(&mut self, on: bool) {
-        (**self).host_spill(on)
+    fn host_spill(&mut self, limit: u64) {
+        (**self).host_spill(limit)
     }
     fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
         (**self).host_spilled()
@@ -1276,9 +1273,6 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn tokens(&mut self, row: usize, q: &crate::sampler::Query, cap: usize) -> Option<Vec<(u32, f32)>> {
         (**self).tokens(row, q, cap)
-    }
-    fn logit(&mut self, row: usize, t: u32) -> Option<f32> {
-        (**self).logit(row, t)
     }
     fn remake(&mut self, row: usize, proc: Option<crate::sampler::Proc>) -> bool {
         (**self).remake(row, proc)
@@ -1533,7 +1527,7 @@ pub enum Sum {
     Lse,
 }
 
-/// What a draw reads of a pass's sampled rows (`draw_row`, `check_row`): a backend's step (`Step`), or a split's last stage (src/dynamic/split.rs). The methods are
+/// What a draw reads of a pass's sampled rows (`draw_row`): a backend's step (`Step`), or a split's last stage (src/dynamic/split.rs). The methods are
 /// `ModelStep`'s of these names.
 pub trait Rows {
     fn top(&mut self, row: usize) -> Option<Vec<(u32, f32)>>;
@@ -1542,7 +1536,6 @@ pub trait Rows {
     fn total(&mut self, row: usize, max: f32, temperature: f32) -> Option<u64>;
     fn bins(&mut self, row: usize, q: &crate::sampler::Query) -> Option<crate::sampler::Bins>;
     fn tokens(&mut self, row: usize, q: &crate::sampler::Query, cap: usize) -> Option<Vec<(u32, f32)>>;
-    fn logit(&mut self, row: usize, t: u32) -> Option<f32>;
     fn logits(&mut self, row: usize) -> Result<Vec<f32>>;
 }
 
@@ -1568,9 +1561,6 @@ impl Rows for Step<'_> {
     fn tokens(&mut self, row: usize, q: &crate::sampler::Query, cap: usize) -> Option<Vec<(u32, f32)>> {
         self.0.tokens(row, q, cap)
     }
-    fn logit(&mut self, row: usize, t: u32) -> Option<f32> {
-        self.0.logit(row, t)
-    }
     fn logits(&mut self, row: usize) -> Result<Vec<f32>> {
         self.0.logits(row)
     }
@@ -1595,9 +1585,6 @@ impl crate::sampler::View for StepView<'_> {
     fn tokens(&mut self, q: &crate::sampler::Query, cap: usize) -> Option<Vec<(u32, f32)>> {
         self.be.tokens(self.row, q, cap)
     }
-    fn logit(&mut self, t: u32) -> Option<f32> {
-        self.be.logit(self.row, t)
-    }
 }
 
 /// The token the sampled row `row` of `be`'s last pass stands for, drawn by `s` from what the backend makes of the row on its GPU (`Sampler::sample_view`: of the row with the
@@ -1621,20 +1608,6 @@ pub fn draw_row_again(be: &mut dyn Rows, row: usize, s: &mut Sampler) -> Result<
         be.remake(row, s.proc());
     }
     draw_row(be, row, s)
-}
-
-/// A drafted token checked against row `row` of `be`'s last pass by `s` (`Sampler::check_draft`): the row's candidates made again of the row the draw sees now (`remake`) and
-/// the check made from the GPU's view of it (`Sampler::check_view`), else from the row read. The token, whether it is the draft, and whether the row was read.
-pub fn check_row(be: &mut dyn Rows, row: usize, s: &mut Sampler, draft: u32) -> Result<(u32, bool, bool)> {
-    use crate::sampler::DRAWS;
-    let seen = be.top(row).is_some() && be.remake(row, s.proc()) && be.processed(row) == s.changes();
-    if let Some((t, kept)) = if seen { s.check_view(&mut StepView { be: &mut *be, row }, draft) } else { None } {
-        DRAWS[1].fetch_add(1, Relaxed);
-        return Ok((t, kept, false));
-    }
-    DRAWS[0].fetch_add(1, Relaxed);
-    let (t, kept) = s.check_draft(&be.logits(row)?, draft);
-    Ok((t, kept, true))
 }
 
 /// The most sequences a step runs at once (the rows of a pass's head), on slots or on pages.
@@ -2212,7 +2185,7 @@ impl<B: ModelStep> Sched<B> {
     /// (`kv_host::Gauges::off`).
     pub fn host_tier(mut self, limit: u64) -> Sched<B> {
         if self.host.take().is_some() && self.free.is_some() {
-            self.be.host_spill(false);
+            self.be.host_spill(0);
         }
         self.store.set_named_limit(0);
         let g = &self.rt.figures.kv_host;
@@ -2224,7 +2197,7 @@ impl<B: ModelStep> Sched<B> {
             (true, Some(_)) if !self.names() => crate::kv_host::NOT_BY_NAME,
             (slots, Some(bytes)) => {
                 if slots {
-                    self.be.host_spill(true);
+                    self.be.host_spill(limit);
                 }
                 self.store.set_named_limit(limit);
                 self.host = Some(HostTier { bytes, rates: Default::default(), named: Default::default(), late: Default::default() });
@@ -2254,7 +2227,8 @@ impl<B: ModelStep> Sched<B> {
     }
 
     /// The sequences that go on as one of `texts` does (a prompt and its reply) guessed from that text (`draft::known`), and as ever again where `texts` is empty: for checks,
-    /// whose random models seldom write what their prompts say.
+    /// whose random models seldom write what their prompts say. These guesses run as far as the step has room, whatever its steps have taken (`portion`): a check's count of them says what the
+    /// engine did with them, not how fast the machine was.
     pub fn knowing(&mut self, texts: Vec<Vec<u32>>) {
         self.known = texts;
     }
@@ -2304,6 +2278,12 @@ impl<B: ModelStep> Sched<B> {
         self.overlap = on && self.be.one_step() && self.be.overlaps() && self.rows.is_none() && !self.exact;
         self.always = on;
         self
+    }
+
+    /// Whether a step is launched and not landed (a check's count of them).
+    #[cfg(feature = "dev")]
+    pub(crate) fn step_in_flight(&self) -> bool {
+        self.flight.is_some()
     }
 
     /// Whether the next step is launched before the one in hand lands: where the host's part of a step, which the GPU then does not wait for, is a share of the step worth
@@ -4150,7 +4130,7 @@ impl<B: ModelStep> Sched<B> {
         let Some(h) = self.host.as_mut().filter(|_| self.free.is_some()) else { return };
         for (key, block) in self.be.host_spilled() {
             let late = h.late.remove(&key);
-            if self.store.contains(key) {
+            if self.store.contains(key) && !self.store.lacks_states(key, &block) {
                 self.store.touch(key);
                 continue;
             }
@@ -4161,6 +4141,10 @@ impl<B: ModelStep> Sched<B> {
             if self.store.put(key, parent, part, block).unwrap_or(false) && self.rt.kv_events.is_some() {
                 self.kv_out.push(crate::kv_events::Event::Stored { blocks: vec![key], parent, tokens, medium: crate::kv_events::Medium::Cpu });
             }
+        }
+        // (a block that was owed and left without a copy after all: what it was named with goes too)
+        if h.late.len() > self.be.host_copies().map_or(0, |c| c.owed) {
+            h.late.retain(|k, _| self.be.host_owes(*k));
         }
     }
 
@@ -5447,7 +5431,8 @@ impl<B: ModelStep> Sched<B> {
                 s.trust.gains(&r.guess, s.reply.max_new.saturating_sub(s.generated + 1).min(window.saturating_sub(s.tokens.len() + 1)))
             })
             .collect();
-        for (r, k) in rows.iter_mut().zip(crate::draft::spread(&gains, room, &self.pace)) {
+        let even = (!self.known.is_empty()).then(crate::draft::Pace::even);
+        for (r, k) in rows.iter_mut().zip(crate::draft::spread(&gains, room, even.as_ref().unwrap_or(&self.pace))) {
             r.run = k;
         }
     }
@@ -6243,9 +6228,6 @@ pub(crate) mod tests {
             let (r, _) = self.drawn(row)?;
             self.queries += 1;
             Some(crate::sampler::emu::tokens(&r, q)).filter(|v| v.len() <= cap)
-        }
-        fn logit(&mut self, row: usize, t: u32) -> Option<f32> {
-            self.drawn(row)?.0.get(t as usize).copied()
         }
         // (as a GPU's sum of the model's row, about its largest)
         fn mass(&mut self, row: usize, temperature: f32) -> Option<f64> {
@@ -7171,6 +7153,30 @@ pub(crate) mod tests {
             assert!(s.be.carried.iter().any(|&c| c > DRAFT_MOST), "{:?}", s.be.carried);
             assert_eq!(s.stats.rows, s.be.steps.iter().sum::<usize>() as u64, "a row that carries drafts is one row of the step's figures");
         }
+    }
+
+    /// A check's given guesses (`knowing`) run whatever the steps took: with a row that costs as much as a step of its own nothing the sequences' own text guesses is run, and the same requests, told what
+    /// their replies are, have the same guesses run as where a row costs nothing, some kept and some not.
+    #[test]
+    fn given_guesses_run_whatever_the_steps_took() {
+        let ran = |row: f32, told: bool| {
+            let mut s = Sched::new(riding(4, 512, 64, 32), 4);
+            s.pace = crate::draft::Pace::still(std::array::from_fn(|i| 1.0 + row * (1 << i) as f32));
+            let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+            if told {
+                s.knowing(ps.iter().map(|p| [&p[..], &echoed(p, 60)].concat()).collect());
+            }
+            let rx: Vec<_> = ps.iter().map(|p| add_reply(&mut s, p.clone(), reply(60))).collect();
+            run(&mut s);
+            for (k, r) in rx.iter().enumerate() {
+                assert_eq!(collect(r), (echoed(&ps[k], 60), Finish::Length), "request {k}, a row at {row}, told {told}");
+            }
+            s.stats.drafts
+        };
+        assert_eq!(ran(100.0, false), [0; 3]);
+        let [rounds, drafted, kept] = ran(100.0, true);
+        assert!(rounds > 0 && kept > 0 && kept < drafted, "{rounds} rounds, {kept} of {drafted} kept");
+        assert_eq!(ran(0.0, true), [rounds, drafted, kept]);
     }
 
     /// Drafts where steps are launched ahead: a step is launched before the one before it lands while no sequence has a guess worth its rows, and lands first where one has;
@@ -10442,8 +10448,8 @@ pub(crate) mod tests {
         fn host_block_bytes(&self) -> Option<usize> {
             self.name_cap.map(|_| 4 * PAGE)
         }
-        fn host_spill(&mut self, on: bool) {
-            self.hosting = on;
+        fn host_spill(&mut self, limit: u64) {
+            self.hosting = limit > 0;
         }
         fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
             std::mem::take(&mut self.spilled)
@@ -10476,7 +10482,7 @@ pub(crate) mod tests {
             self.price
         }
         fn host_copies(&self) -> Option<crate::kv_host::Copies> {
-            self.rates.map(|rates| crate::kv_host::Copies { owed: self.owed.len(), waited: 0, rates })
+            self.rates.map(|rates| crate::kv_host::Copies { owed: self.owed.len(), waited: 0, uncopied: 0, rates })
         }
         fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
             let n = keys.iter().take_while(|&&k| self.named.contains_key(&k) || host(k).is_some()).count();

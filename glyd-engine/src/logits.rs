@@ -13,6 +13,7 @@
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
 mod exact;
+mod judge;
 
 use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
@@ -21,6 +22,9 @@ use crate::weights::Layout;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+use judge::{first_apart, Hold, OPEN_PAST_16};
+pub(crate) use judge::{Hist, Judge, Judged};
 
 pub const FORMAT: &str = "glyd-logits/1";
 /// The words of a case's engine that is not built yet (its fixture the CPU reference's): logitscheck skips its levels.
@@ -11388,6 +11392,550 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
     Ok(())
 }
 
+/// The flags `users_check` reads, in any of its forms; any other is refused.
+const USERCHECK_FLAGS: &[&str] = &[
+    "chunk",
+    "ctx",
+    "device-plan",
+    "dir",
+    "draft",
+    "draft-model",
+    "exact",
+    "floor",
+    "kv-host-memory",
+    "kv12",
+    "layout",
+    "level",
+    "lookup",
+    "mode",
+    "pack",
+    "places",
+    "precise",
+    "prompt-tokens",
+    "record",
+    "ref",
+    "ref-dir",
+    "ref-from",
+    "refuse",
+    "stagger",
+    "temperature",
+    "tokens",
+    "users",
+];
+
+/// `usercheck CASE --kv-host-memory GIB [--users N] [--tokens T] [--kv12] [--lookup]`, on pools of blocks enough for the N conversations beside a few short requests and too few for two long prompts
+/// (GLYD_ENGINE_PAGES: 96 for 4 users): the host tier of KV pages with several users at once, prompts and rows that decode in one step, every step launched ahead that can be. N conversations of
+/// four turns, served by the one scheduler: with the tier off and short requests before the third and the fourth turns, which take the slots and leave the blocks; and with the tier on and two long
+/// prompts there, which take every block. Those two turns come one after another while a new request, and the conversations before them, are at work, so blocks are copied to the host and back
+/// beside the steps of others. With `--lookup` the replies are drafted by prompt lookup too, the drafts' rows beside the copies. Held:
+///   - every conversation finds on the host what its last turn left there (its whole blocks, or the end of its prompt where the model has recurrent states), and blocks came back
+///     for both turns; none is sent back for room, for what it then finds is another start;
+///   - every reply, the new requests' too, is the reply with the tier off, token for token and each token's logit to the bit. The starts and the rounds are the same, so are the rows of every
+///     pass, and this holds with experts and recurrent states too;
+///   - for a model of attention alone with no experts, also the same tokens' by hand in a slot of their own, to the bit: a pass has 16 rows at the most (`EXACT_ROWS`), so that each row is its own
+///     pass's whatever shares the step, and by hand a prompt is cut where the scheduler cut it. (Experts group the rows of a pass; and a few replies of a model with recurrent states part from by
+///     hand in their last bits, with the tier on and off alike.);
+///   - the comparisons see a wrong start: a turn gone on with from keys and values that are not its own gives other logits; and all of it is served once more for each layer group,
+///     with a wrong value put into a block of that group on its way back from the host, and once more with a recurrent model's states wrong there. Each is to be found by both
+///     comparisons; a group none of whose blocks came back is one the check would say nothing of, and fails it. So does one whose wrong value reaches no token that is compared: `lfm3`'s
+///     sliding layer reads 9 tokens and has no layer after it but a short convolution, so what it read past the start is gone by the prompt's end. The GPU job does not run it here.
+///
+/// With GLYD_ENGINE_KV_HOST_BUSY=1 nothing goes to the host ahead of its going: what a busy link leaves behind once in many runs is then left behind every time.
+/// How many blocks a step waited for and how many went without a copy is printed, and a serving where no step waited for one fails: it tried nothing.
+///
+/// With `--lookup` the replies are drafted, from the texts of a serving that was not (`Sched::knowing`), one token in five another. The rounds are then not the same from one serving to the next: how
+/// many drafts a step has turns on how long the steps took (a pause of a length of its own before each round moves that on every GPU), and a prompt is read in what room they leave, so that it is
+/// cut elsewhere, which moves its last bits with the tier on and off alike: it is served twice with the tier off, and how many replies were cut elsewhere and have other logits is printed. So a
+/// reply is held to one with the tier off whose conversation was cut alike up to it; and one that was cut elsewhere to by hand, or, where the model has recurrent states, it is served again until each
+/// turn that came back was held to one cut alike. Not with experts, whose products take the rows of a pass together: there no drafted reply is held to the bit.
+fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: bool, lookup: bool, limit: u64) -> Result<()> {
+    use crate::conv::Gen;
+    use crate::sched::{Ev, Finish, ModelStep, Reply, Row, Sched, Submit};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    use std::sync::Arc;
+    // (the most servings with drafts for each turn that came back to be held to one cut alike: chosen, one serving in two or three cutting such a turn elsewhere)
+    const SERVINGS: usize = 8;
+    if users < 3 {
+        return err(format!("usercheck {case} --kv-host-memory: 3 users at least, not {users}"));
+    }
+    let mut e = random_dyn_with(case, level, "usercheck", &DynOpts { chunk: crate::dynamic::EXACT_ROWS, ..dyn_opts(level_layout(level)?) })?.0;
+    if host_experts(&e) {
+        return err(format!(
+            "usercheck {case} --kv-host-memory: experts computed on the host round a pass as they are shared out; the check holds replies to the bit"
+        ));
+    }
+    if kv12 {
+        let v = e.desc().vocab as u32;
+        let texts: Vec<Vec<u32>> = (0..4u32).map(|k| (0..320u32).map(|i| 3 + (i * 7919 + k * 104_729) % (v - 3)).collect()).collect();
+        let t = crate::dynamic::kv12::calibrate(&mut e, &texts, "usercheck")?;
+        e.set_kv12(Some(t));
+    }
+    if lookup {
+        e.set_lookup(Some(crate::draft::PromptLookup { min: 1, max: 32 })).map_err(Error)?;
+    }
+    let (vocab, cuts, unit) = (e.desc().vocab as u32, e.cuts(), e.whole_start());
+    let groups = crate::dynamic::host_groups(e.desc());
+    let exact = e.rows_exact() && cuts;
+    if lookup && !e.rows_exact() {
+        return err(format!("usercheck {case} --kv-host-memory --lookup: experts take the rows of a pass together, and which rows share one turns on the drafts: no reply is held to the bit"));
+    }
+    // (a model with recurrent states keeps them at boundaries: as `keep_host_check` asks)
+    if !cuts && e.can_mark() {
+        e.ask_state_every(if unit % 32 == 0 { unit } else { 2 * unit });
+    }
+    // (three times as many sequences as conversations: a sliding group's pool is so many windows whatever GLYD_ENGINE_PAGES says, and with the tier off it is to hold every conversation's beside
+    // those of the requests that run)
+    let Some((k, s)) = e.as_step(3 * users)? else { return err(format!("{case}: no scheduler's step")) };
+    if k <= users || !s.keeps() || !s.shares_starts() {
+        return err(format!(
+            "{case}: {k} sequences for {users} conversations and one more, kept when they end ({}) and found by name ({})",
+            s.keeps(),
+            s.shares_starts()
+        ));
+    }
+    let (chunk, every, window) = (s.chunk(), s.snap_every(), s.window());
+    let step = unit.max(every).max(16);
+    // (`n` tokens of a conversation's own, said again and again so that a lookup finds what follows)
+    let text = |n: usize, seed: u32| -> Vec<u32> { (0..n as u32).map(|i| 3 + (i % (13 + seed % 7) * 7919 + seed * 104_729) % (vocab - 3)).collect() };
+    let greedy = |n: usize, no_draft: bool| Reply {
+        params: crate::sampler::Params { temperature: 0.0, no_draft, ..Default::default() },
+        max_new: n,
+        ignore_eos: true,
+        logprobs: None,
+        stop_ids: Vec::new(),
+        // (told after each of a prompt's chunks: where the scheduler cut it)
+        progress: true,
+        adapter: 0,
+    };
+    /// A request's end: its reply, each token's logit as bits, the tokens of its prompt that were found, and how far its prompt had been read after each of its chunks.
+    #[derive(Clone)]
+    struct Got {
+        reply: Vec<u32>,
+        logits: Vec<u32>,
+        found: usize,
+        cuts: Vec<usize>,
+    }
+    let mut flying = 0usize;
+    // (the pauses before the rounds of a drafted serving, up to half a millisecond each)
+    let mut pause = 0u32;
+    // (each prompt in the scope of its number, `gap` rounds after the one before it)
+    let mut ask = |sched: &mut Sched<&mut dyn ModelStep>, asked: &[(u64, Vec<u32>, usize)], gap: usize, plain: bool| -> Result<Vec<Got>> {
+        sched.chosen.iter_mut().for_each(Vec::clear);
+        let mut tick = |sched: &mut Sched<&mut dyn ModelStep>| -> Result<()> {
+            if lookup {
+                pause = pause.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                std::thread::sleep(std::time::Duration::from_micros((pause >> 23) as u64));
+            }
+            sched.tick()?;
+            flying += sched.step_in_flight() as usize;
+            Ok(())
+        };
+        let mut rx = Vec::new();
+        for (salt, prompt, n) in asked {
+            let (tx, r) = std::sync::mpsc::channel();
+            let cached = Arc::new(AtomicU32::new(0));
+            sched.submit(Submit {
+                prompt: prompt.clone(),
+                reply: greedy(*n, plain),
+                out: tx,
+                abort: Arc::new(AtomicBool::new(false)),
+                resumed: Default::default(),
+                cached: cached.clone(),
+                created: Default::default(),
+                salt: *salt,
+                pin: 0,
+                priority: 0,
+                key: 0,
+                images: Vec::new(),
+            });
+            rx.push((r, cached));
+            for _ in 0..gap {
+                tick(sched)?;
+            }
+        }
+        while !sched.idle() {
+            tick(sched)?;
+        }
+        // (a sequence's number rises with the submits)
+        let mut logits: std::collections::BTreeMap<u64, Vec<u32>> = Default::default();
+        for &(id, _, l) in sched.chosen.iter().flatten() {
+            logits.entry(id).or_default().push(l.to_bits());
+        }
+        let mut logits = logits.into_values();
+        rx.iter()
+            .map(|(r, cached)| {
+                let (mut reply, mut cuts) = (Vec::new(), Vec::new());
+                loop {
+                    match r.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
+                        Ev::Token(t) => reply.push(t),
+                        Ev::Progress(p) => cuts.push(p.done),
+                        Ev::Lp(_) => {}
+                        Ev::End(Ok(Finish::Length)) => {
+                            let found = cached.load(Relaxed) as usize;
+                            cuts.retain(|&c| c > found);
+                            return Ok(Got { reply, logits: logits.next().unwrap_or_default(), found, cuts });
+                        }
+                        Ev::End(f) => return err(format!("a sequence ended {f:?} before its tokens")),
+                    }
+                }
+            })
+            .collect()
+    };
+    println!(
+        "{case} at {level}{}{}: {users} conversations of four turns, a chunk of {chunk}, boundaries every {every}, a sequence of {window} tokens at most (GLYD_ENGINE_PAGES={}); {}",
+        if kv12 { ", keys and values in 12-bit pages" } else { "" },
+        if lookup { ", drafted by prompt lookup" } else { "" },
+        std::env::var("GLYD_ENGINE_PAGES").unwrap_or_else(|_| "not set".into()),
+        if exact { "every reply held to the tier off and to by hand" } else { "every reply held to the tier off" }
+    );
+    /// Every request of one serving, its prompt and its end: the turns of each conversation, and the new requests beside the third and the fourth.
+    type Asked = Vec<(Vec<u32>, Got)>;
+    /// A serving: the turns of each conversation, and the new requests.
+    type Served = (Vec<Asked>, Asked);
+    /// The tier in one serving: off, and no reply drafted; off; on; on, with one wrong value in a block of a layer group that comes back; on, with states that come back wrong.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tier {
+        Plain,
+        Off,
+        On,
+        WrongKeys(usize),
+        WrongStates,
+    }
+    // (the prompts in scopes of their own, so that one serving finds nothing of the others'; drafted from `known`, the texts of the serving that was not; and how many of its own checks failed)
+    let mut servings = 0u64;
+    let mut serve = |s: &mut dyn ModelStep, how: Tier, known: &[Vec<u32>]| -> Result<(Served, usize)> {
+        let (mut fails, tier, plain) = (0usize, !matches!(how, Tier::Plain | Tier::Off), how == Tier::Plain);
+        s.release(&(0..k as i32).collect::<Vec<_>>())?;
+        servings += 1;
+        let scope = 100 * servings;
+        let (mut turns, mut new) = (vec![Asked::new(); users], Asked::new());
+        // (a context of its own: its figures are this check's alone)
+        let mut sched = Sched::new(&mut *s, k)
+            .in_context(crate::runtime::context::Context::new())
+            .host_tier(if tier { limit } else { 0 })
+            .recording(true)
+            .overlapping(true);
+        sched.knowing(known.to_vec());
+        if let (true, (false, why)) = (tier, sched.host_tier_state()) {
+            return err(format!("usercheck {case}: the host tier is off: {}", why.unwrap_or("not asked for")));
+        }
+        let figures = |sched: &Sched<&mut dyn ModelStep>| -> serde_json::Value {
+            serde_json::from_str::<serde_json::Value>(&crate::sched::stats_json_of(sched.context())).map_or(serde_json::Value::Null, |v| v["kv_host"].clone())
+        };
+        for t in 0..4usize {
+            // (a turn is all that was said before it and more, up to a whole number of the largest blocks and of the boundaries, past which the next can go on)
+            let prompt = |c: usize, turns: &[(Vec<u32>, Got)]| -> Vec<u32> {
+                let said: Vec<u32> = turns.last().map_or(Vec::new(), |(p, g)| [&p[..], &g.reply[..]].concat());
+                let to = (said.len() + if t == 0 { 48 + 32 * (c % 2) } else { 9 }).next_multiple_of(step);
+                let more = text(to - said.len(), (10 * t + c) as u32);
+                [said, more].concat()
+            };
+            let mut asked: Vec<(u64, Vec<u32>, usize)> = (0..users).map(|c| (scope + c as u64, prompt(c, &turns[c]), tokens)).collect();
+            let back = |sched: &Sched<&mut dyn ModelStep>| figures(sched)["returned"].as_u64().unwrap_or(0);
+            let before = back(&sched);
+            let gone = t >= 2;
+            if gone && tier {
+                for j in 0..2 {
+                    ask(&mut sched, &[(scope + 98, text(window.saturating_sub(48).max(2 * step), (50 + 2 * t + j) as u32), 8)], 0, plain)?;
+                }
+                // (and every block of a sliding group's pool, which holds a window for each of the step's sequences: a prompt longer than the window in every slot at once)
+                let wide: Vec<(u64, Vec<u32>, usize)> = (0..k).map(|j| (scope + 97, text(64, (50 + t * k + j) as u32), 4)).collect();
+                ask(&mut sched, &wide, 0, plain)?;
+                (sched.stats.pass_tokens, sched.stats.pass_ns) = (1000, 1_000_000_000);
+                match how {
+                    Tier::WrongKeys(g) if t == 2 => crate::dynamic::spoil_copy_back(g),
+                    Tier::WrongStates if t == 2 => crate::dynamic::fail_copy_back(crate::dynamic::Fault::SpoiledStates),
+                    _ => {}
+                }
+            } else if gone {
+                // (every slot taken, for a conversation still in its own would go on from its last token and not from its last whole block; each less than a block, which is left with no name)
+                let short: Vec<(u64, Vec<u32>, usize)> = (0..k).map(|j| (scope + 98, text(8, (50 + t * k + j) as u32), 4)).collect();
+                ask(&mut sched, &short, 0, plain)?;
+            }
+            if gone {
+                asked.insert(0, (scope + 99, text(step.max(48), 70 + t as u32), 3 * tokens));
+            }
+            // (at once while they are in their slots; then each a few rounds after the last, which decodes by then)
+            let mut got = ask(&mut sched, &asked, if gone { 3 } else { 0 }, plain)?;
+            if gone {
+                new.push((asked.remove(0).1, got.remove(0)));
+                let came = back(&sched) - before;
+                // (what the last turn left: all it read and wrote but its last token, in whole blocks; or its prompt's end)
+                let left = |c: usize| turns[c].last().map_or(0, |(p, g)| if cuts { (p.len() + g.reply.len() - 1) / unit * unit } else { p.len() });
+                let short: Vec<String> = (0..users).filter(|&c| got[c].found != left(c)).map(|c| format!("{c}: {} of {}", got[c].found, left(c))).collect();
+                let ok = short.is_empty() && (came > 0) == tier;
+                fails += !ok as usize;
+                println!(
+                    "{} turn {} beside a new request, the tier {}: {came} blocks copied back, {} of {users} conversations found all their last turn left{}",
+                    if ok { "PASS" } else { "FAIL" },
+                    t + 1,
+                    match how {
+                        Tier::Plain | Tier::Off => "off",
+                        Tier::On => "on",
+                        Tier::WrongKeys(_) => "on and one value wrong",
+                        Tier::WrongStates => "on and the states wrong",
+                    },
+                    users - short.len(),
+                    if short.is_empty() { String::new() } else { format!(" (found {})", short.join(", ")) }
+                );
+            }
+            for (c, (a, g)) in asked.into_iter().zip(got).enumerate() {
+                turns[c].push((a.1, g));
+            }
+        }
+        let (preempted, drafts) = (sched.stats.preempted, sched.stats.drafts);
+        if tier {
+            println!("  /stats kv_host at the end: {}", figures(&sched));
+        }
+        // (a busy way to the host that held no block up has tried nothing)
+        if tier && crate::tune!("GLYD_ENGINE_KV_HOST_BUSY").is_some_and(|v| v != "0") {
+            let of = |k: &str| figures(&sched)[k].as_u64().unwrap_or(0);
+            let (late, gone) = (of("waited"), of("uncopied"));
+            fails += (late == 0) as usize;
+            println!(
+                "{} the way to the host busy: {late} blocks sent late, a step waiting for them, and {gone} let go without a copy",
+                if late > 0 { "PASS" } else { "FAIL" }
+            );
+        }
+        println!("  rounds of drafts {}, {} tokens drafted, {} kept", drafts[0], drafts[1], drafts[2]);
+        if matches!(how, Tier::WrongKeys(_) | Tier::WrongStates) && !crate::dynamic::copy_back_spoiled() {
+            println!("FAIL nothing came back that was to be wrong: this check says nothing of it");
+            fails += 1;
+        }
+        if preempted > 0 {
+            println!("FAIL {preempted} sequences were sent back for room, so what they found is another start: more blocks are needed (GLYD_ENGINE_PAGES)");
+            fails += 1;
+        }
+        if lookup && !plain && drafts[0] == 0 {
+            println!("FAIL no round was drafted");
+            fails += 1;
+        }
+        Ok(((turns, new), fails))
+    };
+    let (first, mut unfit) = serve(s, Tier::Plain, &[])?;
+    let known: Vec<Vec<u32>> = first.0.iter().flatten().chain(&first.1).map(|(p, g)| [&p[..], &g.reply[..]].concat()).filter(|_| lookup).collect();
+    // (the servings with the tier off that the others are held to: with drafts two, which are held to each other first)
+    let mut offs = vec![first];
+    if lookup {
+        offs.clear();
+        for _ in 0..2 {
+            let (off, bad) = serve(s, Tier::Off, &known)?;
+            offs.push(off);
+            unfit += bad;
+        }
+    }
+    if unfit > 0 {
+        return err(format!("usercheck {case} --kv-host-memory: a serving with the tier off failed, so its replies are nothing to hold the tier to"));
+    }
+    let mut fails = 0usize;
+    let alike = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    /// A reply of a serving, what it is, beside the same one of a serving with the tier off; and whether the prompts of its conversation were found and cut alike in both, up to its own
+    /// (only drafts cut them elsewhere; a new request is alone in its scope).
+    type Beside<'a> = (String, &'a (Vec<u32>, Got), &'a (Vec<u32>, Got), bool);
+    // (beside the first of `offs` whose cuts were its own, else the first)
+    fn beside<'a>(it: &'a Served, offs: &'a [Served]) -> Vec<Beside<'a>> {
+        let same = |a: &(Vec<u32>, Got), b: &(Vec<u32>, Got)| (a.1.found, &a.1.cuts) == (b.1.found, &b.1.cuts);
+        let turn = |c: usize, t: usize| {
+            let off = offs.iter().find(|o| (0..=t).all(|t| same(&it.0[c][t], &o.0[c][t])));
+            (format!("conversation {c}, turn {}", t + 1), &it.0[c][t], &off.unwrap_or(&offs[0]).0[c][t], off.is_some())
+        };
+        let new = |n: usize| {
+            let off = offs.iter().find(|o| same(&it.1[n], &o.1[n]));
+            (format!("the new request beside turn {}", n + 3), &it.1[n], &off.unwrap_or(&offs[0]).1[n], off.is_some())
+        };
+        (0..it.0.len()).flat_map(|c| (0..4).map(move |t| (c, t))).map(|(c, t)| turn(c, t)).chain((0..it.1.len()).map(new)).collect()
+    }
+    // the replies that are not the ones with the tier off, to the bit, of those cut alike; and how many were cut elsewhere, with how many of those of other logits
+    let off_from = |both: &[Beside], say: bool| -> (usize, usize, usize) {
+        let (mut apart, mut elsewhere, mut moved) = (0usize, 0usize, 0usize);
+        for (what, (prompt, got), (was, off), cut_alike) in both {
+            let same = (prompt, &got.reply, &got.logits) == (was, &off.reply, &off.logits);
+            if lookup && !cut_alike {
+                (elsewhere, moved) = (elsewhere + 1, moved + !same as usize);
+                continue;
+            }
+            if !same && say {
+                println!(
+                    "FAIL {what}, {} of its prompt found ({} with the tier off), cut at {:?} (at {:?}): the tokens of the tier off up to {} of {}, the logits up to {}",
+                    got.found,
+                    off.found,
+                    got.cuts,
+                    off.cuts,
+                    alike(&got.reply, &off.reply),
+                    off.reply.len(),
+                    alike(&got.logits, &off.logits)
+                );
+            }
+            apart += !same as usize;
+        }
+        (apart, elsewhere, moved)
+    };
+    let cut_elsewhere = |elsewhere: usize, moved: usize| match elsewhere {
+        0 => String::new(),
+        n => format!("; {n} more were cut elsewhere by the drafts beside them, {moved} of them with other logits"),
+    };
+    /// A reply by hand: its tokens, and each one's logit as bits.
+    type ByHand = (Vec<u32>, Vec<u32>);
+    // (by hand in slot 0, no drafts: a turn's chunks from where it was found, its prompt's end marked as the scheduler marks it, then its reply a token a step)
+    s.release(&(0..k as i32).collect::<Vec<_>>())?;
+    let by_hand = |s: &mut dyn ModelStep, prompt: &[u32], got: &Got| -> Result<ByHand> {
+        let kept = if got.found > 0 { s.resume(0, got.found)? } else { 0 };
+        if kept != got.found || got.cuts.last() != Some(&prompt.len()) {
+            return err(format!("by hand: a slot cut back to {} tokens kept {kept}; a prompt of {} cut at {:?}", got.found, prompt.len(), got.cuts));
+        }
+        let (mut at, mut last) = (kept, None);
+        for &to in &got.cuts {
+            room(s, 0, to + 1)?;
+            last = s.prefill(&[0], at, &prompt[at..to], to == prompt.len())?;
+            at = to;
+        }
+        s.mark(0, at)?;
+        let mut next = last.ok_or_else(|| Error("no sample after a chunk".into()))?;
+        let (mut out, mut logits) = (vec![next.token], vec![next.logit.to_bits()]);
+        while out.len() < got.reply.len() {
+            room(s, 0, at + 2)?;
+            next = s.decode(&[Row::new(next.token, at, &[0])])?.remove(0);
+            at += 1;
+            out.push(next.token);
+            logits.push(next.logit.to_bits());
+        }
+        Ok((out, logits))
+    };
+    // the replies of a serving that are not their own by hand, to the bit: a conversation's turns one after another in the slot, each turn cut where that serving cut it, so that a turn goes on
+    // from its own earlier turns' rows; no pass by hand holds another sequence's row or a draft's
+    let hand_from = |s: &mut dyn ModelStep, both: &[Beside], say: bool| -> Result<usize> {
+        let mut apart = 0usize;
+        for (n, (what, (prompt, got), ..)) in both.iter().enumerate() {
+            if n % 4 == 0 || n > 4 * users {
+                s.release(&[0])?;
+            }
+            let hand = by_hand(s, prompt, got)?;
+            if (&got.reply, &got.logits) != (&hand.0, &hand.1) {
+                if say {
+                    println!(
+                        "FAIL {what}, {} of its prompt found, cut at {:?}: the tokens of by hand up to {} of {}, the logits up to {}",
+                        got.found,
+                        got.cuts,
+                        alike(&got.reply, &hand.0),
+                        hand.0.len(),
+                        alike(&got.logits, &hand.1)
+                    );
+                }
+                apart += 1;
+            }
+        }
+        s.release(&[0])?;
+        Ok(apart)
+    };
+    if lookup {
+        let (one, two) = offs.split_at(1);
+        let both = beside(&two[0], one);
+        let (apart, elsewhere, moved) = off_from(&both, true);
+        let hand = if exact { hand_from(s, &both, true)? } else { 0 };
+        let ok = apart == 0 && hand == 0;
+        fails += !ok as usize;
+        println!(
+            "{} the tier off twice: {} of {} replies cut alike and the same to the bit{}{}",
+            if ok { "PASS" } else { "FAIL" },
+            both.len() - apart - elsewhere,
+            both.len() - elsewhere,
+            cut_elsewhere(elsewhere, moved),
+            if exact { format!("; {} of {} the same tokens' by hand", both.len() - hand, both.len()) } else { String::new() }
+        );
+    }
+    // (with drafts and no reply by hand to hold one to that was cut elsewhere: served again, with the tier off too, until each turn that came back was held to one cut alike)
+    let mut ons = Vec::new();
+    let mut open: std::collections::BTreeSet<String> = (0..users).flat_map(|c| [3, 4].map(|t| format!("conversation {c}, turn {t}"))).collect();
+    while !open.is_empty() && ons.len() < if lookup && !exact { SERVINGS } else { 1 } {
+        if !ons.is_empty() {
+            let (off, bad) = serve(s, Tier::Off, &known)?;
+            offs.push(off);
+            fails += bad;
+        }
+        let (on, bad) = serve(s, Tier::On, &known)?;
+        fails += bad;
+        let both = beside(&on, &offs);
+        let (apart, elsewhere, moved) = off_from(&both, true);
+        fails += (apart > 0) as usize;
+        println!(
+            "{} {} of {} replies token for token and logit for logit the ones with the tier off, where no block left the GPU{}",
+            if apart == 0 { "PASS" } else { "FAIL" },
+            both.len() - apart - elsewhere,
+            both.len() - elsewhere,
+            cut_elsewhere(elsewhere, moved)
+        );
+        open.retain(|t| !both.iter().any(|b| b.0 == *t && (b.3 || !lookup)));
+        if exact {
+            let apart = hand_from(s, &both, true)?;
+            fails += (apart > 0) as usize;
+            println!(
+                "{} {} of {} replies token for token and logit for logit the same tokens' by hand in a slot of their own",
+                if apart == 0 { "PASS" } else { "FAIL" },
+                both.len() - apart,
+                both.len()
+            );
+        }
+        ons.push(on);
+    }
+    if lookup && !exact {
+        fails += !open.is_empty() as usize;
+        println!(
+            "{} {} of {} turns that came back held to one with the tier off that was cut alike, in {} servings",
+            if open.is_empty() { "PASS" } else { "FAIL" },
+            2 * users - open.len(),
+            2 * users,
+            ons.len()
+        );
+    }
+    let ways = (0..groups).map(|g| (Tier::WrongKeys(g), format!("a wrong value in a block of layer group {g}")));
+    for (how, what) in ways.chain((!cuts).then(|| (Tier::WrongStates, "a sequence's states wrong".to_string()))) {
+        // (drafts may cut the very turn elsewhere, where the tier off says nothing of it: by hand sees it all the same, and where there is no by hand it is served again)
+        let (mut seen, mut told, mut times) = (false, String::new(), 0);
+        while !seen && times < if lookup && !exact { SERVINGS } else { 1 } {
+            times += 1;
+            let (it, bad) = serve(s, how, &known)?;
+            let both = beside(&it, &offs);
+            let (off, elsewhere, moved) = off_from(&both, false);
+            let hand = if exact { hand_from(s, &both, false)? } else { 0 };
+            seen = bad == 0 && (off > 0 || lookup && exact) && (hand > 0 || !exact);
+            told = format!(
+                "{off} replies not the ones with the tier off{}{}",
+                cut_elsewhere(elsewhere, moved),
+                if exact { format!(", {hand} not their own by hand") } else { String::new() }
+            );
+        }
+        fails += !seen as usize;
+        println!("{} {what} on the way back, serving {times}: {told}", if seen { "PASS" } else { "FAIL" });
+    }
+    println!("  rounds that left a step launched and not landed: {flying}");
+    if crate::sched::overlap_asked() && ModelStep::overlaps(s) && flying == 0 {
+        println!("FAIL no step was launched before the one before it landed, where this model's steps can be");
+        fails += 1;
+    }
+    // (the third turn of the first conversation, gone on with from what the third's first two turns left, which are as long as its own: a recurrent model goes on from a mark alone.
+    // The last serving's sequences are in their slots until these are given up, and hold the blocks)
+    let turns = &ons[0].0;
+    s.release(&(0..k as i32).collect::<Vec<_>>())?;
+    for (p, g) in &turns[2][..2] {
+        by_hand(s, p, g)?;
+    }
+    let (p, g) = &turns[0][2];
+    let wrong = by_hand(s, p, g)?;
+    s.release(&[0])?;
+    let seen = wrong.1 != g.logits;
+    fails += !seen as usize;
+    println!(
+        "{} a turn gone on with from keys and values that are not its own: {}",
+        if seen { "PASS" } else { "FAIL" },
+        if seen { "other logits, as it must be" } else { "not seen by this comparison" }
+    );
+    if fails > 0 {
+        return err(format!("usercheck {case} --kv-host-memory: {fails} failed"));
+    }
+    println!("{case}: PASS");
+    Ok(())
+}
+
 /// The random models `usercheck all --lookup` takes, a case of each family's layout (src/draft.rs).
 pub const LOOKUP_CASES: &[&str] = &[
     "gemma4",
@@ -11438,11 +11986,187 @@ pub const LOOKUP_CASES: &[&str] = &[
     "ernie",
 ];
 
+/// The replies of `s` to the prompts of `asks`, each with a request of its own. `wait`: the steps run between one prompt's coming and the next one's; 0, all at once. `salt`: the scope their blocks
+/// and states are named in.
+fn replies_of(
+    s: &mut crate::sched::Sched<&mut dyn crate::sched::ModelStep>,
+    asks: &[(Vec<u32>, crate::sched::Reply)],
+    wait: usize,
+    salt: u64,
+) -> Result<Vec<Vec<u32>>> {
+    use crate::sched::{Ev, Finish, Submit};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let mut rx = Vec::new();
+    for (p, reply) in asks {
+        let (tx, r) = std::sync::mpsc::channel();
+        s.submit(Submit {
+            prompt: p.clone(),
+            reply: reply.clone(),
+            out: tx,
+            abort: Arc::new(AtomicBool::new(false)),
+            resumed: Default::default(),
+            cached: Default::default(),
+            created: Default::default(),
+            salt,
+            pin: 0,
+            priority: 0,
+            key: 0,
+            images: Vec::new(),
+        });
+        rx.push(r);
+        for _ in 0..wait {
+            s.tick()?;
+        }
+    }
+    while !s.idle() {
+        s.tick()?;
+    }
+    rx.iter()
+        .zip(asks)
+        .map(|(r, (_, reply))| {
+            let mut out = Vec::new();
+            loop {
+                match r.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
+                    Ev::Token(t) => out.push(t),
+                    Ev::Lp(_) | Ev::Progress(_) => {}
+                    Ev::End(Ok(Finish::Length)) => return Ok(out),
+                    Ev::End(f) => return err(format!("a sequence ended {f:?} before its {} tokens", reply.max_new)),
+                }
+            }
+        })
+        .collect()
+}
+
+/// Requests that draw their tokens, for a check that a guess changes none: a request's draws are its seed's, so its tokens are to be those it has with no guess, whichever guesses were kept. All at
+/// temperature 1.0: draws the step can make itself (nothing else on the row, and a top-p), and draws the host makes (penalties, and a grammar). `ends`: the model's end tokens.
+fn drawing_requests(vocab: usize, ends: &[i64], like: &crate::sched::Reply) -> Result<Vec<(&'static str, crate::sched::Reply)>> {
+    use crate::sampler::Params;
+    let ends: Vec<u32> = ends.iter().filter(|&&t| t >= 0 && (t as usize) < vocab).map(|&t| t as u32).collect();
+    let ends = if ends.is_empty() { vec![vocab as u32 - 1] } else { ends };
+    // (a vocabulary for the grammar: the 256 bytes, then words of their own, the end tokens special)
+    let mut bytes: Vec<Vec<u8>> = (0..vocab).map(|t| if t < 256 { vec![t as u8] } else { format!("w{t}").into_bytes() }).collect();
+    for &t in &ends {
+        bytes[t as usize] = [&[toktrie::TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat();
+    }
+    // (longer than any reply here, so that none ends)
+    let grammar = crate::constrain::Grammars::new(bytes, &ends, vocab)
+        .and_then(|g| g.compile(&crate::constrain::Spec::Regex("[a-z0-9 ]{2000}".into())))
+        .map_err(Error)?;
+    let at = |seed: u64| Params { temperature: 1.0, seed, ..Params::default() };
+    let kinds = [
+        ("temperature 1.0", at(11)),
+        ("top-p 0.9", Params { top_p: 0.9, ..at(12) }),
+        ("top-p 0.9, repetition 1.3, presence 0.5", Params { top_p: 0.9, repetition_penalty: 1.3, presence_penalty: 0.5, ..at(13) }),
+        ("top-p 0.9, a grammar", Params { top_p: 0.9, constraint: Some(grammar), ..at(14) }),
+    ];
+    Ok(kinds.into_iter().map(|(name, params)| (name, crate::sched::Reply { params, ..like.clone() })).collect())
+}
+
+/// Whether the draw of `r` sees another row than the model's (penalties, a grammar): beside others such a request is not guessed ahead.
+fn changes_the_row(r: &crate::sched::Reply) -> bool {
+    r.params.repetition_penalty != 1.0 || r.params.presence_penalty != 0.0 || r.params.constraint.is_some()
+}
+
+/// A check's drafter of the reply that runs alone: the texts it is told, a prompt and the reply known to follow it each, one token in five another (`draft::known`).
+struct Told(Vec<Vec<u32>>);
+
+impl crate::draft::Drafter for Told {
+    fn propose(&mut self, ctx: &[u32], k: usize) -> Result<Vec<u32>> {
+        Ok(crate::draft::known(&self.0, ctx, k).map_or(Vec::new(), |g| g.toks))
+    }
+
+    fn name(&self) -> &'static str {
+        "the replies themselves"
+    }
+}
+
+/// `usercheck --lookup`'s part on requests that draw: each one's reply with guesses is the reply of the same request, and so of the same seed, with none
+/// (`Params::no_draft`), token for token: alone, where a round of its own checks them (`dynamic::accept`), and at once, where they ride in the step. The guesses
+/// are the replies' own tokens, one in five another, so that rounds keep all of them, some and none, whatever a random model draws. Each way counts the guesses
+/// it kept and those it did not. Where the engine guesses (alone, for a model a round can go back in; at once, for one whose guesses ride and requests that
+/// change nothing on the row), none of either proves nothing and fails, whether the replies are held or counted: the guesses are given, and run whatever the steps
+/// have taken (`Sched::knowing`). Where it does not, the line says NOT GUESSED. `held`: whether a reply alone, and one of several at once, is held to it to the
+/// last token (their rows have the bits of their own passes) or counted. How many replies failed.
+fn drawn_as_with_no_drafts(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec<u32>], like: &crate::sched::Reply, held: [bool; 2]) -> Result<usize> {
+    use crate::conv::Gen;
+    use crate::sched::{Reply, Sched};
+    let kinds = drawing_requests(e.desc().vocab, &e.desc().eos, like)?;
+    let mut fails = 0;
+    // (draws the step can make itself, then the host's, apart: one request of the host's among them has the host draw for all)
+    for (kinds, by) in kinds.chunks(2).zip(["temperature and top-p", "penalties and a grammar"]) {
+        let asks = |no_draft: bool| -> Vec<(Vec<u32>, Reply)> {
+            let with = |r: &Reply| Reply { params: crate::sampler::Params { no_draft, ..r.params.clone() }, ..r.clone() };
+            prompts.iter().zip(kinds.iter().cycle()).map(|(p, (_, r))| (p.clone(), with(r))).collect()
+        };
+        let (plain, guessed) = (asks(true), asks(false));
+        for (once, held) in [false, true].into_iter().zip(held) {
+            let ask = |s: &mut Sched<&mut dyn crate::sched::ModelStep>, asks: &[(Vec<u32>, Reply)]| -> Result<Vec<Vec<u32>>> {
+                if once {
+                    return replies_of(s, asks, 0, 0);
+                }
+                asks.iter().map(|a| Ok(replies_of(s, std::slice::from_ref(a), 0, 0)?.remove(0))).collect()
+            };
+            let (before, alone) = (e.lookup_stats(), e.drafts_alone());
+            let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+            let rides = crate::sched::ModelStep::rides(&step).is_some();
+            let due = if once { rides && !kinds.iter().any(|k| changes_the_row(&k.1)) } else { alone };
+            let mut s = Sched::new(step, slots).keeping(false);
+            let want = ask(&mut s, &plain)?;
+            let texts: Vec<Vec<u32>> = prompts.iter().zip(&want).map(|(p, r)| p.iter().chain(r).copied().collect()).collect();
+            // (told to the scheduler, whose steps carry them where they ride; else told to the engine, whose rounds check those of the one reply that runs)
+            if rides {
+                s.knowing(texts.clone());
+            }
+            let mut got = vec![ask(&mut s, &guessed)?];
+            let mut n = s.stats.drafts;
+            drop(s);
+            if !once && alone {
+                e.set_drafter(Some(Box::new(Told(texts)))).map_err(Error)?;
+                let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+                got.push(ask(&mut Sched::new(step, slots).keeping(false), &guessed)?);
+                e.set_lookup(Some(crate::draft::PromptLookup { min: 1, max: 32 })).map_err(Error)?;
+            }
+            let own = e.lookup_stats();
+            n = [n[0] + own.0 - before.0, n[1] + own.1 - before.1, n[2] + own.2 - before.2];
+            // (a reply that parts: which request's, where, and the two tokens)
+            let apart: Vec<String> = got
+                .iter()
+                .flat_map(|g| g.iter().zip(&want).enumerate().filter(|(_, (a, b))| a != b))
+                .map(|(u, (a, b))| {
+                    let at = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+                    format!("{} from token {at} on ({:?}, not {:?})", kinds[u % kinds.len()].0, a.get(at), b.get(at))
+                })
+                .collect();
+            let (of, tried) = (got.len() * users, n[2] > 0 && n[2] < n[1]);
+            let word = match (apart.is_empty(), held) {
+                _ if due && !tried => "FAIL",
+                (true, _) if tried => "PASS",
+                (true, _) => "NOT GUESSED",
+                (false, true) => "FAIL",
+                (false, false) => "COUNTED",
+            };
+            println!(
+                "{word} {case}: requests that draw ({by}), {}: {} of {of} replies those of the same seeds with no guess, {} guesses kept and {} not{}{}",
+                if once { "at once" } else { "alone" },
+                of - apart.len(),
+                n[2],
+                n[1] - n[2],
+                if apart.is_empty() { String::new() } else { format!("; apart: {}", apart.join("; ")) },
+                if tried || !due { "" } else { "; some are to be kept and some not, or nothing is shown" }
+            );
+            fails += (word == "FAIL") as usize * apart.len().max(1);
+        }
+    }
+    Ok(fails)
+}
+
 /// `usercheck CASE --lookup [--users N] [--tokens T]` (CASE `all`: every case of `LOOKUP_CASES`): the case's random model drafted by prompt lookup (src/draft.rs,
 /// `Dyn::set_lookup`), its greedy replies held to the model's own undrafted ones token for token: each prompt through the scheduler alone (each decode step a
 /// round of drafts where the lookup finds any, matches of one token on), then all at once (held with GLYD_ENGINE_BATCH_PREFILL=0, else counted). Where drafts ride in
 /// the rows of a step of several (`ModelStep::rides`) the replies at once are held to those of the same prompts at once with no drafts. The prompts repeat themselves, so that the lookup finds matches; the rounds, the drafts and those kept are printed. A model prompt lookup does not draft is said with why (`Dyn::lookup_refusal`), and passes:
-/// it runs undrafted. Then a sampled reply (temperature 0.8, top-k 40) through the drafted scheduler, which must end at its length.
+/// it runs undrafted. Then a sampled reply (temperature 0.8, top-k 40) through the drafted scheduler, which must end at its length, and requests that draw held to
+/// their seeds' replies with no drafts (`drawn_as_with_no_drafts`).
 ///
 /// With `dir` (`--dir DIR`): the model in DIR at `level` in place of the random one, each prompt a stretch of the bench's passage and its first words again, which a
 /// model goes on copying for a while and then leaves for its own words.
@@ -11461,9 +12185,7 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
         return if failed.is_empty() { Ok(()) } else { err(format!("usercheck --lookup: {} failed: {failed:?}", failed.len())) };
     }
     use crate::conv::Gen;
-    use crate::sched::{Ev, Finish, Reply, Sched, Submit};
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
+    use crate::sched::{Reply, Sched};
     // (the tokens between two boundaries where states are kept)
     const BOUNDARY: usize = 64;
     let o = DynOpts { ctx: 2048, ..dyn_opts(level_layout(level)?) };
@@ -11484,7 +12206,9 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
         // (a pass that holds every prompt whole)
         let words = words(by);
         drop(e);
-        e = load((words + users).next_power_of_two().max(o.chunk))?;
+        let chunk = (words + users).next_power_of_two().max(o.chunk);
+        e = load(chunk)?;
+        e.ask_prompts_together(chunk);
     }
     if let Some(why) = e.lookup_refusal() {
         println!("NOT DRAFTED {case} at {level}: {why}");
@@ -11537,46 +12261,8 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let rides = crate::sched::ModelStep::rides(&step).is_some();
     let mut s = Sched::new(step, slots).keeping(false);
-    // (`wait`: the steps run between one prompt's coming and the next one's; 0, all at once. `salt`: the scope their blocks and states are named in)
     let ask = |s: &mut Sched<&mut dyn crate::sched::ModelStep>, ps: &[Vec<u32>], reply: &Reply, wait: usize, salt: u64| -> Result<Vec<Vec<u32>>> {
-        let mut rx = Vec::new();
-        for p in ps {
-            let (tx, r) = std::sync::mpsc::channel();
-            s.submit(Submit {
-                prompt: p.clone(),
-                reply: reply.clone(),
-                out: tx,
-                abort: Arc::new(AtomicBool::new(false)),
-                resumed: Default::default(),
-                cached: Default::default(),
-                created: Default::default(),
-                salt,
-                pin: 0,
-                priority: 0,
-                key: 0,
-                images: Vec::new(),
-            });
-            rx.push(r);
-            for _ in 0..wait {
-                s.tick()?;
-            }
-        }
-        while !s.idle() {
-            s.tick()?;
-        }
-        rx.iter()
-            .map(|r| {
-                let mut out = Vec::new();
-                loop {
-                    match r.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
-                        Ev::Token(t) => out.push(t),
-                        Ev::Lp(_) | Ev::Progress(_) => {}
-                        Ev::End(Ok(Finish::Length)) => return Ok(out),
-                        Ev::End(f) => return err(format!("a sequence ended {f:?} before its {} tokens", reply.max_new)),
-                    }
-                }
-            })
-            .collect()
+        replies_of(s, &ps.iter().map(|p| (p.clone(), reply.clone())).collect::<Vec<_>>(), wait, salt)
     };
     let mut ask_after = |ps: &[Vec<u32>], reply: &Reply, wait: usize| ask(&mut s, ps, reply, wait, 0);
     let mut fails = 0usize;
@@ -11646,19 +12332,25 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
         s.knowing(Vec::new());
         let own = got.iter().zip(&plain).filter(|(a, b)| a == b).count();
         let (drafted, kept) = (s.stats.drafts[1] - rode[1], s.stats.drafts[2] - rode[2]);
-        let ok = own == prompts.len() && kept > 0 && kept < drafted;
-        fails += (exact && !ok) as usize;
+        // (the guesses are given, so some are kept and some not on every model, where its replies are held as where they are counted)
+        let (same, tried) = (own == prompts.len(), kept > 0 && kept < drafted);
+        let word = match (same, exact) {
+            _ if !tried => "FAIL",
+            (true, _) => "PASS",
+            (false, true) => "FAIL",
+            (false, false) => "COUNTED",
+        };
+        fails += (word == "FAIL") as usize;
         println!(
-            "{} {case}: the same at once, guessed from those replies with one token in five another: {own} of {} replies the same, {kept} of {drafted} drafts kept",
-            match (ok, exact) {
-                (true, _) => "PASS",
-                (false, true) => "FAIL",
-                (false, false) => "COUNTED",
-            },
+            "{word} {case}: the same at once, guessed from those replies with one token in five another: {own} of {} replies the same, {kept} of {drafted} drafts kept",
             prompts.len()
         );
     }
     drop(s);
+    let own = e.lookup_stats();
+    if !model {
+        fails += drawn_as_with_no_drafts(case, &mut e, users, &prompts, &greedy, [own_bits, exact])?;
+    }
     if rides && states {
         let exact = own_bits;
         // (the states kept at boundaries: with drafts, those after a guessed row that is not the step's last too, which are to be the bytes the run without them keeps.
@@ -11692,30 +12384,40 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
                 (held, same) = (held + 1, same + (x == y && ra == rb) as usize);
             }
         }
-        let ok = held > 0 && same == held && right > 0;
-        if exact {
-            fails += !ok as usize;
-        }
-        let word = if ok {
-            "PASS"
-        } else if exact {
-            "FAIL"
-        } else {
-            "COUNTED"
+        // (here too the guesses are given: none kept is no check, on any model)
+        let word = match held > 0 && same == held {
+            _ if right == 0 => "FAIL",
+            true => "PASS",
+            false if exact => "FAIL",
+            false => "COUNTED",
         };
+        fails += (word == "FAIL") as usize;
         println!(
             "{word} {case}: the states kept at {held} boundaries of {} replies, {same} of them those kept with no drafts, byte for byte ({right} of {guessed} drafts kept)",
             few.len()
         );
     }
-    let own = e.lookup_stats();
     let (rounds, drafted, kept) = (own.0 + rode[0], own.1 + rode[1], own.2 + rode[2]);
     println!("  {case}: {rounds} rounds of drafts by {how}, {drafted} tokens drafted, {kept} kept");
     let flag = if model { "--draft-model" } else { "--lookup" };
     if fails > 0 {
-        return err(format!("usercheck {case} {flag}: {fails} replies not the model's own"));
+        return err(format!("usercheck {case} {flag}: {fails} replies not the model's own, or parts whose guesses did not run"));
     }
-    if rounds == 0 {
+    // (the engine's work beside its weights and its sequences: what the plan counts it at. A draft model's is planned apart)
+    if !model {
+        let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+        // (a model with recurrent states: its copies of them are among all its buffers, and are of the sequences' bytes)
+        let kinds: &[&str] = if e.desc().states.is_empty() { &["a step's rows'", "all its"] } else { &["a step's rows'"] };
+        for (what, (made, planned)) in kinds.iter().zip(e.step_room(users)) {
+            println!("{} {case}: {what} buffers, {:.1} MiB, of {:.1} the plan counts", if made <= planned { "PASS" } else { "FAIL" }, mib(made), mib(planned));
+            if made > planned {
+                return err(format!("usercheck {case} {flag}: {what} buffers take more than a plan counts for them"));
+            }
+        }
+    }
+    // (a lookup's rounds here are printed and held to nothing: a random model seldom repeats itself, and whether a guess runs then turns on the times the steps took. The parts above whose guesses are
+    // given hold their own counts. A draft model guesses every round)
+    if model && rounds == 0 {
         return err(format!("usercheck {case} {flag}: no round was drafted"));
     }
     println!("PASS usercheck {case} {flag}");
@@ -12258,222 +12960,6 @@ impl Routers {
     }
 }
 
-/// A sequence's history of discrete choices as a check takes it from a step (`ModelStep::row_choices`), position by position from its first token: each
-/// position's choices (an indexer's picks, a router's experts, a layer each), empty where none was seen.
-pub(crate) type Hist = Vec<Vec<crate::dynamic::RowRoute>>;
-
-/// The first discrete choice two runs of one sequence made apart (`first_apart`), in causal order: its position, layer and kind, what each run chose there,
-/// and how far apart the two are on each run's own input (`Routers::margin` for a router's experts, the pools' scores for an indexer's pick: below
-/// `kindcheck::NEAR`, a near tie).
-#[derive(Clone, Debug)]
-pub(crate) struct FirstApart {
-    pub pos: usize,
-    pub layer: usize,
-    pub kind: crate::dynamic::ChoiceKind,
-    pub first: Vec<i64>,
-    pub second: Vec<i64>,
-    pub margins: (f32, f32),
-    /// At its position, each router's input on the two runs (its layer, the difference's RMS over the first run's), every routed layer up to its own: how far
-    /// the runs had drifted apart where they first chose apart.
-    pub drift: Vec<(usize, f32)>,
-}
-
-impl FirstApart {
-    fn near(&self) -> bool {
-        self.margins.0 < crate::dynamic::kindcheck::NEAR && self.margins.1 < crate::dynamic::kindcheck::NEAR
-    }
-
-    fn words(&self) -> String {
-        format!(
-            "position {}, layer {}, {}: the first run chose {:?}, the second {:?}; margin {:.2e} on the first run's own input, {:.2e} on the second's",
-            self.pos,
-            self.layer,
-            match self.kind {
-                crate::dynamic::ChoiceKind::Pick => "the indexer's pools",
-                crate::dynamic::ChoiceKind::Route => "the router's experts",
-            },
-            self.first,
-            self.second,
-            self.margins.0,
-            self.margins.1
-        ) + &if self.drift.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "; the routers' inputs there apart by layer (the difference's RMS over the first run's): {}",
-                self.drift.iter().map(|(l, d)| format!("{l} {d:.1e}")).collect::<Vec<_>>().join(", ")
-            )
-        }
-    }
-}
-
-/// The first choice two runs' histories of one sequence hold apart: over the positions both saw, the earliest position, then the earliest layer, an
-/// indexer's pick before the layer's experts; with the positions before it that one of the two runs did not see. A router's choice is measured by
-/// `routers` (none: not measured, NaN, never a near tie), an indexer's by its pools' scores (`ffn::margin_between` on them).
-fn first_apart(routers: Option<&Routers>, a: &Hist, b: &Hist) -> Result<(Option<FirstApart>, usize)> {
-    use crate::dynamic::{ChoiceFrom, ChoiceKind};
-    use crate::runtime::reference::ffn::margin_between;
-    let mut unseen = 0;
-    let ids = |v: &[i64]| v.iter().map(|&e| e as usize).collect::<Vec<usize>>();
-    for (pos, (ca, cb)) in a.iter().zip(b).enumerate() {
-        if ca.is_empty() || cb.is_empty() {
-            unseen += 1;
-            continue;
-        }
-        let mut keys: Vec<(usize, ChoiceKind)> = ca.iter().chain(cb).map(|c| (c.layer, c.kind)).collect();
-        (keys.sort_unstable(), keys.dedup());
-        for (layer, kind) in keys {
-            let find = |h: &[crate::dynamic::RowRoute]| h.iter().find(|c| c.layer == layer && c.kind == kind).cloned();
-            let (Some(x), Some(y)) = (find(ca), find(cb)) else {
-                unseen += 1;
-                continue;
-            };
-            let (mut u, mut v) = (x.chosen.clone(), y.chosen.clone());
-            (u.sort_unstable(), v.sort_unstable());
-            if u == v {
-                continue;
-            }
-            let (sa, sb) = (ids(&x.chosen), ids(&y.chosen));
-            let on = |c: &crate::dynamic::Choice, own: &[usize], other: &[usize]| -> Result<f32> {
-                Ok(match (&c.from, kind) {
-                    (ChoiceFrom::Router(input), ChoiceKind::Route) => match routers {
-                        Some(r) => r.margin(layer, &input.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect::<Vec<f32>>(), own, other)?,
-                        None => f32::NAN,
-                    },
-                    (ChoiceFrom::Scores(s), ChoiceKind::Pick) => margin_between(s, own, other).abs(),
-                    _ => f32::NAN,
-                })
-            };
-            let margins = (on(&x, &sa, &sb)?, on(&y, &sb, &sa)?);
-            // (each router's input at this position on both runs, up to this layer: the drift that moved the choice)
-            let bf = |h: &u16| f32::from_bits((*h as u32) << 16) as f64;
-            let drift = ca
-                .iter()
-                .filter(|c| c.kind == ChoiceKind::Route && c.layer <= layer)
-                .filter_map(|c| match (&c.from, cb.iter().find(|d| d.layer == c.layer && d.kind == ChoiceKind::Route).map(|d| &d.from)) {
-                    (ChoiceFrom::Router(p), Some(ChoiceFrom::Router(q))) if p.len() == q.len() => {
-                        let (d, m) = p.iter().zip(q).fold((0f64, 0f64), |(d, m), (u, v)| (d + (bf(u) - bf(v)).powi(2), m + bf(u).powi(2)));
-                        Some((c.layer, (d / m.max(1e-300)).sqrt() as f32))
-                    }
-                    _ => None,
-                })
-                .collect();
-            return Ok((Some(FirstApart { pos, layer, kind, first: x.chosen.clone(), second: y.chosen.clone(), margins, drift }), unseen));
-        }
-    }
-    Ok((None, unseen))
-}
-
-/// One row run beside others and the same row alone, as a host-experts check holds them (`Judge`): the alone row's logits and the beside row's, and each run's
-/// history of the row's sequence up to the row (None: not seen).
-pub(crate) struct Judged<'a> {
-    pub alone: &'a [f32],
-    pub beside: &'a [f32],
-    pub choices: (Option<Hist>, Option<Hist>),
-}
-
-/// Rows beside others held to the rows alone where the engine computes experts on the host (the coordinator's causal rule, 2026-11-25), row by row, by the
-/// first discrete choice the two runs made apart in the history of the row's sequence up to the row (`first_apart`: experts' routes and indexers' picks,
-/// every layer and position, in causal order):
-///   - none apart: held to the kind's bound (KL at most `BESIDE_KL`'s max, the best token the same where the alone row's lead clears `CLEAR_LEAD`), always;
-///     the held rows' KL mean within the bound's mean too;
-///   - the first apart a near tie on each run's own input (below `NEAR`): reported, not failed, with that choice (position, layer, kind, both margins); every
-///     later row of the sequence sees the same first choice, and is reported too;
-///   - the first apart not a near tie: failed (a fault, not a tie); and a row past the bound whose history shows none apart: failed.
-#[derive(Debug, Default)]
-pub(crate) struct Judge {
-    pub held: usize,
-    pub reported: usize,
-    pub failed: usize,
-    held_kl: f64,
-    /// The bound the rows with no choice apart are held to (KL mean, max): the kind's (`BESIDE_KL`), or a tenth of it for a draw's own floor.
-    bound: (f64, f64),
-    /// Every row's figures, held or not (the line's words).
-    pub all: Beside,
-    /// A line for each row reported or failed.
-    pub notes: Vec<String>,
-}
-
-impl Judge {
-    /// The rows judged at the kind's bound: `routers` measure a router's choice apart (None: such a choice is never a near tie).
-    pub(crate) fn of(rows: &[Judged], routers: Option<&Routers>) -> Result<Judge> {
-        Judge::of_at(rows, routers, BESIDE_KL)
-    }
-
-    /// `of` with the rows that show no choice apart held to `bound` (KL mean, max).
-    pub(crate) fn of_at(rows: &[Judged], routers: Option<&Routers>, bound: (f64, f64)) -> Result<Judge> {
-        let pairs: Vec<(&[f32], &[f32])> = rows.iter().map(|r| (r.alone, r.beside)).collect();
-        let mut j = Judge { all: Beside::of(&pairs), bound, ..Default::default() };
-        for (i, r) in rows.iter().enumerate() {
-            let b = Beside::of(&[(r.alone, r.beside)]);
-            let within = b.finite && b.kl_max <= bound.1 && b.top_same == b.clear;
-            let (first, unseen) = match &r.choices {
-                (Some(a), Some(c)) => first_apart(routers, a, c)?,
-                _ => (None, usize::MAX),
-            };
-            let figures = format!("KL {:.3e}, the largest difference {:.3e}, the best token the same: {}", b.kl_max, b.max, b.top_all == 1);
-            let seen = match unseen {
-                0 => String::new(),
-                usize::MAX => " (no history of choices seen)".to_string(),
-                n => format!(" ({n} choices before it not seen in both runs)"),
-            };
-            match first {
-                Some(f) if f.near() && b.finite => {
-                    j.reported += 1;
-                    j.notes.push(format!("row {i}: reported, a near tie taken the other way first at {}{seen}; {figures}", f.words()));
-                }
-                Some(f) => {
-                    j.failed += 1;
-                    j.notes.push(format!("row {i}: FAILED, the first choice apart is not a near tie: {}{seen}; {figures}", f.words()));
-                }
-                None if within => {
-                    j.held += 1;
-                    j.held_kl += b.kl_max;
-                }
-                None => {
-                    j.failed += 1;
-                    let past = if bound == BESIDE_KL { "the kind's bound" } else { "a tenth of the kind's bound" };
-                    j.notes.push(format!("row {i}: FAILED, past {past} with no choice apart in its history{seen}; {figures}"));
-                }
-            }
-        }
-        Ok(j)
-    }
-
-    /// Whether the rows hold: none failed, and the held rows' KL mean within the bound's.
-    pub(crate) fn ok(&self) -> bool {
-        self.failed == 0 && self.held_kl / self.held.max(1) as f64 <= self.bound.0
-    }
-
-    /// The counts in words, and the held rows' KL mean.
-    pub(crate) fn words(&self) -> String {
-        format!(
-            "{}: bits not held; {} rows held to {} (KL mean {:.3e}, at most {:e}; max at most {:e}; the best token where the lead clears {CLEAR_LEAD}), {} reported: a near tie taken the other way, {} failed",
-            if self.bound == BESIDE_KL { "experts computed on the host" } else { "the experts' sums in another order" },
-            self.held,
-            if self.bound == BESIDE_KL { "the kind's bound" } else { "a tenth of the kind's bound" },
-            self.held_kl / self.held.max(1) as f64,
-            self.bound.0,
-            self.bound.1,
-            self.reported,
-            self.failed
-        )
-    }
-
-    /// The line, PASS or FAIL as `ok` says (`ok()`, and what else the check holds), and its notes printed.
-    pub(crate) fn print(&self, what: &str, ok: bool) {
-        self.print_as(if ok { "PASS" } else { "FAIL" }, what)
-    }
-
-    /// The line headed `head` (PASS, FAIL, or INFO where the figures are printed and not judged), and its notes.
-    pub(crate) fn print_as(&self, head: &str, what: &str) {
-        println!("{head} {what}: {}; {}", self.all.words(false), self.words());
-        for n in &self.notes {
-            println!("  {n}");
-        }
-    }
-}
-
 /// A reply as a check sees it: its tokens, and for each the row of logits it was chosen from with the history of discrete choices up to that row (None: not
 /// seen).
 pub(crate) type Seen = (Vec<u32>, Vec<(Vec<f32>, Option<Hist>)>);
@@ -12566,10 +13052,10 @@ fn fill_last(s: &mut dyn crate::sched::ModelStep, slot: i32, start: usize, t: &[
 ///   - prompts of different lengths in one pass (`prefill_many`, prompts that come in together): each prompt's logits after its last token and after the step that follows it, against
 ///     the prompt alone (every bit where the pass is 16 rows or fewer); and the first prompt beside other prompts of the same lengths: where a step's rows are held to the bit not one may differ.
 ///
-/// Required: in a step of 16 rows or fewer every logit is the reference's, bit for bit (what the kernels give at those sizes on every family); in a larger one every row within the kind's bound
-/// (`BESIDE_KL`; --kl in place of its largest KL where one is given), or past it only where a router or an indexer took a near tie the other way: such rows are run again with their choices kept,
-/// and the first choice made apart is printed, its layer, what each run chose and by how little (the cases of `OPEN_PAST_16` part further, each held to a bound of its own, and their lines say OPEN); the other sequence's content
-/// changes nothing where a step's rows are held to the bit. With
+/// Required: in a step of 16 rows or fewer, or of as many rows that decode as the engine says (`Dyn::exact_rows_most`: 48 where its few-row products are measured), every logit is the reference's, bit for bit;
+/// in a larger one every row within the kind's bound (`BESIDE_KL`; --kl in place of its largest KL where one is given), or past it only where a router or an indexer took a near tie the other way: such rows are run
+/// again with their choices kept, and the first choice made apart is printed, its layer, what each run chose and by how little (the cases of `OPEN_PAST_16` part further, each held to a bound of its own, and their
+/// lines say OPEN); the other sequence's content changes nothing where a step's rows are held to the bit. With
 /// GLYD_ENGINE_BATCH_PREFILL=0 (every reply to be the reply alone) only the decode steps are run, and not a bit may differ at any size. Where the engine computes experts on the
 /// host (`host_experts`: which pairs the host takes turns on the call and the places' state, and the host sums a pair in another order than the GPU), what is required bit for
 /// bit is held at the kind's lossless bound instead (`Beside`), and the line says why.
@@ -12593,7 +13079,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         }
         None => random_dyn_routed(case, level, level_layout(level)?, "roundcheck", None)?,
     };
-    let (vocab, exact, experts, host) = (e.desc().vocab as u32, e.rows_exact(), e.has_experts(), host_experts(&e));
+    let (vocab, exact, experts, host, most) = (e.desc().vocab as u32, e.rows_exact(), e.has_experts(), host_experts(&e), e.exact_rows_most());
     // (a real model's sequence is a text's tokens, the tokens given after the prompt the text's own next ones: what a reply looks like; the bench's passage, begun again where it ends)
     let text: Option<Vec<u32>> = match a.flag("dir").filter(|_| !a.has("random-tokens")) {
         Some(dir) => {
@@ -12647,7 +13133,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         })
         .fold(f32::INFINITY, f32::min);
     println!(
-        "{case} at {level}: {steps} steps of a sequence after {} prompt tokens ({}); a mixture of experts: {experts}; a step's rows held to the bit: {exact}; experts computed on the host: {host}; a chunk {chunk}, a sequence {window}",
+        "{case} at {level}: {steps} steps of a sequence after {} prompt tokens ({}); a mixture of experts: {experts}; a step's rows held to the bit: {exact}, those that decode up to {most}; experts computed on the host: {host}; a chunk {chunk}, a sequence {window}",
         pa.len(),
         if text.is_some() { "a text's tokens, the bench's passage" } else { "tokens by a rule, not a text's" }
     );
@@ -12751,11 +13237,13 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         s.release(&slots.concat())?;
         Ok((got, ch))
     };
-    for n in [2usize, 4, 8, 16, 32, 48, 63, 64].into_iter().filter(|&n| n <= k) {
+    // (24, 32 and 48: the few-row products' tiles; 17, 20, 25 and 40 a graph's padded rows)
+    for n in [2usize, 4, 8, 16, 17, 20, 24, 25, 32, 40, 48, 63, 64].into_iter().filter(|&n| n <= k) {
         let (got, got_ch) = among(s, n)?;
         let pairs: Vec<(&[f32], &[f32])> = reference.iter().zip(&got).map(|(w, g)| (&w[..], &g[..])).collect();
         let what = format!("{n} rows a step, the row with {} other sequences' rows, against alone", n - 1);
-        report(s, &what, held(n), &pairs, &paired(&ref_ch, &got_ch), &|s| Ok(traced(alone(s)?, among(s, n)?)))?;
+        let hold = if n <= most { Hold::Bits } else { held(n) };
+        report(s, &what, hold, &pairs, &paired(&ref_ch, &got_ch), &|s| Ok(traced(alone(s)?, among(s, n)?)))?;
     }
     if strict {
         s.trace_choices(false);
@@ -12916,26 +13404,6 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
 
 /// A sequence's rows as a run gave them, with the choices made for each (`Ch`).
 type Rows = (Vec<Vec<f32>>, Vec<Ch>);
-
-/// What a comparison of `round_check` is held to: every bit; the kind's bound (`BESIDE_KL`), or past it a near tie of a router or an indexer shown to have been taken the other way (`Judge`);
-/// or nothing, its figures printed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Hold {
-    Bits,
-    Bound,
-    Counted,
-}
-
-/// The random models whose rows part further than `Hold::Bound` lets them in a pass of more than 16 rows: an open point (issue #1752), so their lines say OPEN and are not failures, up to a
-/// largest KL of each one's own, a little above what an L4 showed on 2026-12-24. Past it the line is a failure as any other's, so a change for the worse is seen. A case leaves the list when it holds,
-/// and none is added for a change that made it part. Beside each: where it parts first.
-const OPEN_PAST_16: [(&str, f64, &str); 5] = [
-    ("kimi", 7e-2, "the third layer's router chooses another expert, by a margin of 1.9e-2"),
-    ("kimi-dsa", 1e-1, "the eighth layer's indexer picks another pool, by a margin of 2.4e-2"),
-    ("deepseek-v4", 1.4e-2, "the second layer's indexer picks another pool, by a margin of 2.6e-2"),
-    ("deepseek-v41", 5.2e-4, "prompts read in one pass are past the bound with no choice made apart"),
-    ("ling", 3.1e-2, "the third layer's router chooses another group of experts, a margin that is not measured"),
-];
 
 /// roundcheck's last line: its failures, or that it passed, and how many of its comparisons are an open point (`OPEN_PAST_16`).
 fn sizes_done(case: &str, fails: usize, open: usize) -> Result<()> {
@@ -13514,12 +13982,14 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
 }
 
 /// `keepcheck CASE --kv-host [--level L] [--kv12]` (#569: the host tier of KV pages on the description executor), run with a small KV budget (GLYD_ENGINE_PAGES)
-/// so that other conversations need the blocks a finished one holds. Through the scheduler with the tier on (`Sched::host_tier`): a conversation's first turn; then
-/// two others, in another scope, long enough that the first's kept slot is emptied for room and its named blocks are taken for theirs, each copied to the host
-/// first; then the first's second turn (its prompt, its reply and more), whose start is found on the host and copied back. Held:
+/// so that other conversations need the blocks a finished one holds. Through the scheduler with the tier on (`Sched::host_tier`): a conversation's first turn, asked
+/// twice (a step waits for the copies of a conversation that came back: `Pages::on`); then two others, in another scope, asked for once and long enough that the
+/// first's kept slot is emptied for room and its named blocks are taken for theirs, each copied to the host first; then the first's second turn (its prompt, its reply and
+/// more), whose start is found on the host and copied back. Held:
 ///   - the tier is on for the case, the first's blocks went to the host and came back for the second turn (/stats `kv_host`: stored, returned), and the second turn
 ///     found the start a sequence that never lost a block finds by name: its whole blocks (the largest blocks a group has: DeepSeek-V4's compressed entries'), or,
 ///     where the model has recurrent states, its prompt's end (a boundary whose states were kept, which went to the host with the block that ends there);
+///   - blocks of the others went to the host too, beside the steps, though no step waits for theirs;
 ///   - both replies are, token for token, the same passes' by hand in a slot that never lost a block: the first turn's (its prompt's end marked, as the scheduler
 ///     marks it), the slot cut back to the start found, then the second turn's pieces. The blocks came back bit for bit, or a token would part. (Where the engine
 ///     computes experts on the host, a token apart only where the row's lead is a near tie: `keepcheck`'s rule.)
@@ -13658,7 +14128,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             Ok(((out, leads), rows))
         };
         // (the first turn, its blocks named and copied to the host, and the second in the slot that never lost them)
-        s.host_spill(true);
+        s.host_spill(1 << 30);
         let mut at = 0;
         for c in pieces(&q, 0, chunk, every) {
             room(s, 0, at + c.len() + 1)?;
@@ -13695,7 +14165,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             }
             Err(_) => None,
         };
-        s.host_spill(false);
+        s.host_spill(0);
         let (ok, said) = match (&plain, &rest) {
             (Ok(a), Some((zeros, over))) => {
                 // (experts computed on the host round a pass as they are shared out: held to its tokens alone there)
@@ -13735,10 +14205,19 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             return err(format!("keepcheck {case} --kv-host: the host tier is off: {}", why.unwrap_or("not asked for")));
         }
         let (r1, _) = ask(&mut sched, &p, reply_n, 7)?;
+        // (asked again: no block of a conversation that came back goes without a copy, so what the second turn finds does not hang on this GPU's speed)
+        ask(&mut sched, &p, reply_n, 7)?;
         for j in 0..2 {
             ask(&mut sched, &toks(other, 20 + j), 8, 8)?;
         }
         let stored = kv_host(&sched)["stored"].as_u64().unwrap_or(0);
+        // (the others' blocks are copied beside the steps though they are asked for once: more are stored than the conversations asked for twice have, those of the
+        // case put together by hand above, which are in the pools by name still, among them)
+        let twice = (p.len() + r1.len()) / 16 + if cuts { 0 } else { p.len() / 16 };
+        if stored <= twice as u64 {
+            fails += 1;
+            println!("FAIL {stored} blocks stored on the host, where the conversations asked for twice have {twice}: none was copied beside the steps");
+        }
         // (prompts priced at 1,000 tokens a second, as the scheduler's own test prices them: the copy back pays, whatever this GPU's rates)
         (sched.stats.pass_tokens, sched.stats.pass_ns) = (1000, 1_000_000_000);
         let p2: Vec<u32> = [&p[..], &r1[..], &toks(12, 9)[..]].concat();
@@ -14420,9 +14899,6 @@ impl crate::sampler::View for CandsOnly {
     fn tokens(&mut self, _: &crate::sampler::Query, _: usize) -> Option<Vec<(u32, f32)>> {
         None
     }
-    fn logit(&mut self, _: u32) -> Option<f32> {
-        None
-    }
 }
 
 /// Replies' tokens and their sample logits' bits (each reply's in turn, its length first) as one SHA-256, in hex.
@@ -14460,9 +14936,14 @@ fn replies_digest(tokens: &[Vec<u32>], logits: &[Vec<u32>]) -> String {
 /// GLYD_ENGINE_RESIZE=A,B (the KV cache made a quarter at round A and whole at round B, every sequence that runs sent back and run again from its tokens): a reply alone that was sent back
 /// must be the reference with prompts one a pass, and is counted with prompts together.
 ///
+/// With `--kv-host-memory GIB`: conversations that leave the GPU and come back from the host tier beside others, `users_from_host`.
 /// With `--draft K` (the draft heads' cases: qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41): `users_drafted`. With `--ref --dir DIR`: the rows held to
 /// the CPU reference, `users_ref`.
 pub fn users_check(a: &crate::args::Args) -> Result<()> {
+    // (a flag of another command would else be passed over, and the check would pass without what was asked of it)
+    if let Some((f, _)) = a.flags.iter().find(|(f, _)| !USERCHECK_FLAGS.contains(&f.as_str())) {
+        return err(format!("usercheck: --{f} is no flag of this check, which would run without it"));
+    }
     // (--exact: with exact replies on, every reply held to the reply alone to the bit, `exact::users`)
     if a.has("exact") {
         return exact::users(a);
@@ -14498,6 +14979,9 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     if let Some(k) = a.flag("draft") {
         let k = k.parse().map_err(|_| Error(format!("--draft {k}: not a number")))?;
         return users_drafted(case, level, users, tokens, k);
+    }
+    if let Some(limit) = crate::kv_host::asked(a).map_err(|r| Error(r.what))? {
+        return users_from_host(case, level, users, a.num("tokens", 20usize)?, a.has("kv12"), a.has("lookup"), limit);
     }
     if a.has("lookup") || a.has("draft-model") {
         return users_looked_up(case, level, users, a.num("tokens", 48usize)?, a.has("draft-model"), a.flag("dir").map(Path::new));

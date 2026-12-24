@@ -19,7 +19,7 @@ enum : unsigned {
     ST_ADDP = 7,      // v + (m times the next slot's value, rounded to fp32): the gated residual's second product
     ST_SCALE = 8,     // v num
     ST_DIV = 9,       // v / num
-    ST_SCALES = 10,   // v times the slot's one value (a scalar on the GPU: a layer's)
+    ST_SCALES = 10,   // v times the slot's one value for the row (a layer's scalar on the GPU), or for the row's head (a stream's weight); bf16 or fp32, as the slot is
     ST_MIN = 11,      // min(v, num)
     ST_MULC = 12,     // v min(max(m, -num[0]), num[0])
     ST_MULCT = 13,    // v max(min(m, num[0]), -num[0]): the same but for a NaN, which goes to the other end
@@ -35,6 +35,7 @@ enum : unsigned {
     ST_SITU = 23,     // num[0] tanh(v / num[0]) sigmoid(v) num[1] tanh(m / num[1]) (moe.cu's moe_situ: the host computes it to the bit)
     ST_XIELU = 24,    // the xIELU of the slot's four numbers (alpha_p, alpha_n, beta, eps: bf16)
     // the steps that need the whole row (a sum over it): a norm's factor
+    ST_RMSL = 26,    // ST_RMS with the block's warps' sums added one after another, where ST_RMS adds them in halves
     ST_RMS = 27,     // v rsqrt(mean(v^2) + eps), the GPU's own reciprocal root (vLLM's compiled form)
     ST_RMSQ = 28,    // v (1 / sqrt(mean(v^2) + eps)), each correctly rounded (transformers')
     ST_CENTER = 29,  // v - mean(v): a LayerNorm's first half (ST_RMS the second)
@@ -62,6 +63,9 @@ __device__ __forceinline__ float st_pick(const float (&m)[ST_READS][N], unsigned
     return k == 1 ? m[1][j] : k == 2 ? m[2][j] : k == 3 ? m[3][j] : m[0][j];
 }
 
+// Whether a step takes a sum over the row.
+__device__ __forceinline__ constexpr bool st_sums(unsigned op) { return op >= ST_RMSL; }
+
 // The factor of an RMS norm from the row's sum of squares.
 __device__ __forceinline__ float st_factor(unsigned op, float ss, int K, float eps) { return op == ST_RMSQ ? 1.f / sqrtf(ss / (float)K + eps) : rsqrtf(ss / (float)K + eps); }
 
@@ -73,7 +77,8 @@ __device__ __forceinline__ float st_gelu_erf(float x) { return 0.5f * x * (1.f +
 __device__ __forceinline__ float st_softplus(float x) { return x > 20.f ? x : log1pf(expf(x)); }
 __device__ __forceinline__ float st_xielu(float v, float ap, float an, float beta, float eps) { return v > 0.f ? ap * v * v + beta * v : (expm1f(fminf(v, eps)) - v) * an + beta * v; }
 
-// One step that needs no other value of the row, on the N values a thread holds. `one`: the value of a slot that holds one for all (ST_SCALES); `four`: its numbers (ST_XIELU).
+// One step that needs no other value of the row, on the N values a thread holds. `own`: the first value of the step's slot for the row, fp32 where `wide`: the one value of
+// ST_SCALES, the four numbers of ST_XIELU.
 #define ST_EACH(EXPR)                                   \
     {                                                   \
         _Pragma("unroll") for (int j = 0; j < N; j++) { \
@@ -85,7 +90,7 @@ __device__ __forceinline__ float st_xielu(float v, float ap, float an, float bet
 #define ST_M st_pick(m, a, j)
 #define ST_M2 st_pick(m, a + 1, j)
 template <int N>
-__device__ __forceinline__ void st_values(unsigned b, float (&v)[N], const float (&m)[ST_READS][N], const float* num, const bf16* own) {
+__device__ __forceinline__ void st_values(unsigned b, float (&v)[N], const float (&m)[ST_READS][N], const float* num, const void* own, bool wide) {
     const unsigned a = st_arg(b);
     switch (st_op(b)) {
         case ST_ROUND: ST_EACH(b2f(f2b(x)))
@@ -103,7 +108,7 @@ __device__ __forceinline__ void st_values(unsigned b, float (&v)[N], const float
             ST_EACH(__fdiv_rn(x, s))
         }
         case ST_SCALES: {
-            const float s = b2f(own[0]);
+            const float s = wide ? *static_cast<const float*>(own) : b2f(*static_cast<const bf16*>(own));
             ST_EACH(__fmul_rn(x, s))
         }
         case ST_MIN: {
@@ -138,7 +143,8 @@ __device__ __forceinline__ void st_values(unsigned b, float (&v)[N], const float
             ST_EACH(moe_situ(x, ST_M, lim, lin))
         }
         case ST_XIELU: {
-            const float beta = b2f(own[2]), eps = b2f(own[3]), ap = st_softplus(b2f(own[0])), an = beta + st_softplus(b2f(own[1]));
+            const bf16* four = static_cast<const bf16*>(own);
+            const float beta = b2f(four[2]), eps = b2f(four[3]), ap = st_softplus(b2f(four[0])), an = beta + st_softplus(b2f(four[1]));
             ST_EACH(st_xielu(x, ap, an, beta, eps))
         }
         default: return;

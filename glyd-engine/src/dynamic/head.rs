@@ -618,8 +618,8 @@ impl Kept {
 /// `glyd-engine headkeep DIR PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7] [--ctx N]` (development): how many of its draft head's guesses the
 /// model in DIR keeps. PROMPTS.json: a list of {"kind", "text"} (a user's message each, through the model's chat template; "thinking": the template's own way
 /// where it is absent). For each prompt and temperature the model writes a reply by its plain steps, and before each step its head guesses the next k tokens from the
-/// state a drafting round would give it (`head_guesses`): a guess is kept where it and every guess before it is the token the model then writes (greedy), or draws (a
-/// drafting round's rule with a sampler: `Sampler::check_draft`). The counts by prompt as each reply ends, then by kind and temperature.
+/// state a drafting round would give it (`head_guesses`): a guess is kept where it and every guess before it is the token the model then writes, greedy or drawn, which is
+/// a drafting round's own rule (`accept`). The counts by prompt as each reply ends, then by kind and temperature.
 #[cfg(feature = "dev")]
 pub fn keep(a: &crate::args::Args) -> Result<()> {
     use crate::sampler::{Params, Sampler};
@@ -981,8 +981,8 @@ fn drafted_run(
     Ok((got, rows, rounds))
 }
 
-/// Drafted replies with a sampler (each draft kept by its draw: `Sampler::check_draft`, the round's last token drawn): with the drafts' checks and draws made of each verify
-/// row on the GPU (`sched::check_row`: the row's candidates and its weights and tokens by range, no row read) against the same reply with every row read on the host
+/// Drafted replies with a sampler (each draft kept where it is the token drawn: `super::accept`): with the draws made of each verify
+/// row on the GPU (`sched::draw_row_again`: the row's candidates and its weights and tokens by range, no row read) against the same reply with every row read on the host
 /// (GLYD_ENGINE_HOST_SAMPLING's), seed for seed, at a top-p with penalties and at a min-p with a bias; and across the stages, the one GPU's. Whether every one holds, and no
 /// row was read on the host but the host's runs'.
 #[cfg(feature = "dev")]

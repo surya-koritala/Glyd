@@ -247,7 +247,7 @@ pub struct Params {
     /// likeliest. Not a sampling parameter either.
     pub logprob_ids: Vec<u32>,
     /// The request's own steps are plain ones, a token each: no drafted tokens checked in a round (src/draft.rs). Not a sampling parameter: how the reply is made,
-    /// whose tokens are the same either way (greedy), or drawn from the same distribution (sampled).
+    /// whose tokens are the same either way, greedy or drawn.
     pub no_draft: bool,
 }
 
@@ -630,7 +630,7 @@ pub struct Draw {
 // SAFETY: numbers alone, 32 bytes of them with none between (the last is at 24, a multiple of its 8): any bits are a value.
 unsafe impl crate::dev::Plain for Draw {}
 
-/// Draws made from rows read on the host and from what a GPU made of them (src/sched.rs `draw_row`, `check_row`).
+/// Draws made from rows read on the host and from what a GPU made of them (src/sched.rs `draw_row`).
 pub static DRAWS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// What a GPU is asked of a row (the row a draw sees) beside its candidates (`View`): the tokens whose logit is not -inf, whose keys (`key`) lie in [lo, hi] and whose quotients
@@ -697,8 +697,6 @@ pub trait View {
     fn bins(&mut self, q: &Query) -> Option<Bins>;
     /// The query's tokens (token and logit, in any order), where they are `cap` or fewer.
     fn tokens(&mut self, q: &Query, cap: usize) -> Option<Vec<(u32, f32)>>;
-    /// Token `t`'s logit (a drafted token that is not among the candidates).
-    fn logit(&mut self, t: u32) -> Option<f32>;
 }
 
 /// The most tokens a draw asks a view for at once (`select`): a range of more is split by its keys' bits again.
@@ -723,9 +721,9 @@ pub struct At {
 }
 
 /// The token of `q`'s at which its tokens, in the draw's order (the larger key first), first hold `target`, found range by range (the bin that holds it, then that bin's range
-/// binned by the bits its keys differ in, until a range of SELECT_CAP tokens or fewer, whose tokens are read and ordered); `skip`: a token of `q`'s (its key and weight) left out.
+/// binned by the bits its keys differ in, until a range of SELECT_CAP tokens or fewer, whose tokens are read and ordered).
 /// Some(None) where all of them hold less; None where the view gives none, or gives tokens that are not its bins'.
-pub fn select(v: &mut dyn View, q: &Query, target: Target, skip: Option<(u64, u64)>) -> Option<Option<At>> {
+pub fn select(v: &mut dyn View, q: &Query, target: Target) -> Option<Option<At>> {
     let reached = |n: u64, w: u64| match target {
         Target::Count(k) => n >= k,
         Target::Weight(x) => w >= x,
@@ -733,12 +731,7 @@ pub fn select(v: &mut dyn View, q: &Query, target: Target, skip: Option<(u64, u6
     let mut q = Query { shift: 56, ..*q };
     let (mut n, mut w) = (0u64, 0u64);
     loop {
-        let mut b = v.bins(&q)?;
-        if let Some((k, kw)) = skip.filter(|s| s.0 >= q.lo && s.0 <= q.hi) {
-            let i = ((k >> q.shift) & 0xFF) as usize;
-            b.count[i] = b.count[i].checked_sub(1)?;
-            b.weight[i] = b.weight[i].checked_sub(kw)?;
-        }
+        let b = v.bins(&q)?;
         let mut found = None;
         for i in (0..256).rev() {
             let (cn, cw) = (n + b.count[i] as u64, w + b.weight[i]);
@@ -752,11 +745,8 @@ pub fn select(v: &mut dyn View, q: &Query, target: Target, skip: Option<(u64, u6
         let (least, most) = (b.least[i], b.most[i]);
         if b.count[i] as usize <= SELECT_CAP || least == most {
             let toks = v.tokens(&Query { lo: least, hi: most, ..q }, SELECT_CAP + 1)?;
-            let mut ks: Vec<(u64, u32, f32, u64)> = toks
-                .iter()
-                .filter_map(|&(t, x)| q.holds(x, t).map(|(k, wt)| (k, t, x, wt)))
-                .filter(|&(k, ..)| k >= least && k <= most && Some(k) != skip.map(|s| s.0))
-                .collect();
+            let mut ks: Vec<(u64, u32, f32, u64)> =
+                toks.iter().filter_map(|&(t, x)| q.holds(x, t).map(|(k, wt)| (k, t, x, wt))).filter(|&(k, ..)| k >= least && k <= most).collect();
             if ks.len() != b.count[i] as usize {
                 return None;
             }
@@ -1169,39 +1159,6 @@ impl Sampler {
         tok
     }
 
-    /// A drafted token checked against `logits` (speculative sampling with a draft that proposes one token): kept with the probability the draw gives it, else a token drawn from the
-    /// draw's distribution without it. The token is distributed exactly as `sample`'s (P(draft) = p(draft); P(x) = (1 - p(draft)) p(x) / (1 - p(draft)) = p(x) for every other x), though
-    /// the generator is used differently, so a seed gives other tokens than steps would. Greedy: the largest logit, kept where it is the draft. Returns the token and whether it is the draft.
-    pub fn check_draft(&mut self, logits: &[f32], draft: u32) -> (u32, bool) {
-        let mut l = self.processed(logits);
-        let tok = if self.p.temperature <= 0.0 {
-            argmax(&l)
-        } else {
-            let (idx, w) = self.dist(&mut l);
-            let tok = self.check_list(&idx, &w, draft);
-            self.surprised(&idx, &w, tok);
-            tok
-        };
-        self.note(tok);
-        (tok, tok == draft)
-    }
-
-    /// `check_draft`'s draw from the list `idx` (weights `w`): the draft where the first number lands within its weight (none drawn where it has none), else the rest's walk.
-    fn check_list(&mut self, idx: &[u32], w: &[u64], draft: u32) -> u32 {
-        let total: u64 = w.iter().sum();
-        let wd = idx.iter().position(|&t| t == draft).map_or(0, |i| w[i]);
-        if wd > 0 && pick(self.rng.u64(), total) < wd {
-            return draft;
-        }
-        // (the rest, its weight the list's but the draft's)
-        let (idx, w): (Vec<u32>, Vec<u64>) = idx.iter().zip(w).filter(|(t, _)| **t != draft).map(|(t, x)| (*t, *x)).unzip();
-        if idx.is_empty() {
-            draft
-        } else {
-            self.walk(&idx, &w)
-        }
-    }
-
     /// A token put in the answer in the place of a draw (the mark that closes a thinking past its budget): held by the answer as a drawn one is.
     pub fn forced(&mut self, tok: u32) {
         self.note(tok);
@@ -1488,28 +1445,6 @@ impl Sampler {
         Some(tok)
     }
 
-    /// `check_draft` from a GPU's view of the drafted row the draw sees (`sample_view`'s): the same token, seed for seed. None where the view has none (the generator untouched).
-    pub fn check_view(&mut self, v: &mut dyn View, draft: u32) -> Option<(u32, bool)> {
-        if self.host_only() {
-            return None;
-        }
-        let c = v.cands().filter(|c| !c.is_empty())?;
-        let tok = if self.p.temperature <= 0.0 {
-            c[0].0
-        } else {
-            let saved = Rng(self.rng.0);
-            match self.check_past(v, &c, draft) {
-                Some(t) => t,
-                None => {
-                    self.rng = saved;
-                    return None;
-                }
-            }
-        };
-        self.note(tok);
-        Some((tok, tok == draft))
-    }
-
     /// A draw at a temperature from the candidates `c` of the row the draw sees (the largest first) and the view past them.
     fn draw_view(&mut self, v: &mut dyn View, c: &[(u32, f32)]) -> Option<u32> {
         if self.p.temperature <= 0.0 {
@@ -1528,7 +1463,7 @@ impl Sampler {
                     acc > r
                 }) {
                     Some(i) => Some(c[i].0),
-                    None => select(v, &q, Target::Weight(r + 1), None).flatten().map(|a| a.token),
+                    None => select(v, &q, Target::Weight(r + 1)).flatten().map(|a| a.token),
                 }
             }
             None => None,
@@ -1537,39 +1472,6 @@ impl Sampler {
             self.rng = saved;
         }
         tok
-    }
-
-    /// `check_list` from the candidates `c` and the view past them.
-    fn check_past(&mut self, v: &mut dyn View, c: &[(u32, f32)], draft: u32) -> Option<u32> {
-        let (q, wk) = match self.kept(v, c)? {
-            Kept::List(idx, w) => return Some(self.check_list(&idx, &w, draft)),
-            Kept::Past(q, wk) => (q, wk),
-        };
-        // the draft's place: among the candidates, else its logit read; its weight in the list (0 where the list does not hold it)
-        let x = match c.iter().find(|x| x.0 == draft) {
-            Some(x) => x.1,
-            None => v.logit(draft)?,
-        };
-        let held = q.holds(x, draft);
-        let wd = held.map_or(0, |h| h.1);
-        if wd > 0 && pick(self.rng.u64(), wk) < wd {
-            return Some(draft);
-        }
-        // the rest's walk, the draft left out
-        let rest = wk - wd;
-        let wc: Vec<(u32, u64)> = c.iter().filter(|x| x.0 != draft).map(|x| (x.0, weight((x.1 - q.max) / q.temperature))).collect();
-        let r = pick(self.rng.u64(), rest);
-        if rest == 0 {
-            return Some(wc[0].0);
-        }
-        let mut acc = 0u64;
-        if let Some(&(t, _)) = wc.iter().find(|&&(_, w)| {
-            acc += w;
-            acc > r
-        }) {
-            return Some(t);
-        }
-        select(v, &q, Target::Weight(r + 1), held).flatten().map(|a| a.token)
     }
 
     /// The list a draw walks (`dist`, then `cut`) from the candidates `c` of the row it sees (the largest first; their largest not -inf) and the view past them: of the candidates
@@ -1601,7 +1503,7 @@ impl Sampler {
         }
         let mut q = Query::all(max, t);
         if k > 0 {
-            if let Some(at) = select(v, &q, Target::Count(k as u64), None)? {
+            if let Some(at) = select(v, &q, Target::Count(k as u64))? {
                 q.lo = at.key;
             }
         }
@@ -1635,7 +1537,7 @@ impl Sampler {
         let q = Query { floor: f, ..q };
         let whole = |v: &mut dyn View| v.bins(&q).map(|b| b.weight.iter().sum::<u64>());
         Some(match cut {
-            Some(cut) => match select(v, &q, Target::Weight(cut), None)? {
+            Some(cut) => match select(v, &q, Target::Weight(cut))? {
                 Some(at) => Kept::Past(Query { lo: at.key, ..q }, at.before_w + at.w),
                 None => Kept::Past(q, whole(v)?),
             },
@@ -2081,9 +1983,6 @@ pub mod emu {
             self.asks += 1;
             Some(tokens(self.row, q)).filter(|v| v.len() <= cap)
         }
-        fn logit(&mut self, t: u32) -> Option<f32> {
-            self.row.get(t as usize).copied()
-        }
     }
 
     /// The token an engine draws for `s` from `row` (the model's logits) by a GPU's view of the row it sees, and whether it read the row. Where the request changes the row, that
@@ -2372,40 +2271,6 @@ mod tests {
         }
     }
 
-    /// A drafted token checked from a GPU's view of its row (`check_view`) is `check_draft`'s, seed for seed: drafts among the candidates, past them, and out of the draw's list,
-    /// on rows whose list ends among the candidates and past them, with and without a request's changes.
-    #[test]
-    fn a_draft_checked_from_a_view_is_checked_as_from_the_row() {
-        let v = 5000usize;
-        let mut next = xorshift(0xD1B5_4A32_D192_ED03);
-        let mut past = 0;
-        for (name, row) in kinds_of_rows(v, 77) {
-            for (i, base) in emu::samplings().into_iter().enumerate() {
-                for change in [Params::default(), Params { repetition_penalty: 1.2, logit_bias: vec![(3, 2.0)], ..Params::default() }] {
-                    let p = Params { temperature: base.temperature, top_k: base.top_k, top_p: base.top_p, min_p: base.min_p, seed: i as u64, ..change };
-                    let (mut whole, mut gpu) = (Sampler::new(p.clone(), &[3, 9]), Sampler::new(p.clone(), &[3, 9]));
-                    for step in 0..5 {
-                        let top = emu::top(&row);
-                        let draft = match step {
-                            0 => top[0].0,
-                            1 => top[(next() % 64) as usize].0,
-                            _ => (next() % v as u64) as u32,
-                        };
-                        let w = match gpu.proc() {
-                            Some(pr) => pr.resolve(v).apply(&row),
-                            None => row.clone(),
-                        };
-                        let mut view = emu::Row { row: &w, asks: 0 };
-                        let got = gpu.check_view(&mut view, draft);
-                        assert_eq!(got, Some(whole.check_draft(&row, draft)), "{name}, {p:?}, step {step}, draft {draft}");
-                        past += (view.asks > 0) as usize;
-                    }
-                }
-            }
-        }
-        assert!(past > 100, "{past} checks asked past the candidates");
-    }
-
     /// A view that cannot answer (a query it has no bins for) leaves the generator where it was: the draw is then made from the row, as if the view had not been asked.
     #[test]
     fn a_view_that_fails_leaves_the_draw_to_the_row() {
@@ -2420,9 +2285,6 @@ mod tests {
             fn tokens(&mut self, _: &Query, _: usize) -> Option<Vec<(u32, f32)>> {
                 None
             }
-            fn logit(&mut self, _: u32) -> Option<f32> {
-                None
-            }
         }
         let row: Vec<f32> = (0..3000).map(|t| ((t * 7919) % 1000) as f32 / 5000.0).collect();
         let p = Params { temperature: 1.0, top_p: 0.95, seed: 5, ..Params::default() };
@@ -2431,7 +2293,6 @@ mod tests {
             assert_eq!(a.sample_view(&mut Cands(&row)), None);
             assert_eq!(a.sample(&row), b.sample(&row));
         }
-        assert_eq!(a.check_view(&mut Cands(&row), 3), None);
     }
 
     /// What a GPU is asked to put on the row: nothing where the request changes nothing; the bias, the penalties' tokens as the answer grows (the prompt's for the repetition penalty), the allowed
@@ -2711,34 +2572,7 @@ mod tests {
         assert!(s.proc().is_none(), "and after the least length, the model's own");
     }
 
-    /// check_draft's tokens are distributed as sample's, whatever the draft (one the draw favours, one it seldom gives, one its cuts leave out), with top-k, top-p and a temperature.
-    #[test]
-    fn check_draft_keeps_the_distribution() {
-        let row = vec![2.0f32, 1.5, 0.3, -1.0, 0.9, 1.4, -2.0, 0.0];
-        let p = Params { temperature: 0.8, top_k: 6, top_p: 0.95, seed: 7, ..Params::default() };
-        let n = 200_000;
-        let freq = |f: &mut dyn FnMut(&mut Sampler) -> u32| {
-            let mut s = Sampler::new(p.clone(), &[]);
-            let mut c = vec![0f64; row.len()];
-            for _ in 0..n {
-                c[f(&mut s) as usize] += 1.0;
-            }
-            c.iter().map(|x| x / n as f64).collect::<Vec<_>>()
-        };
-        let want = freq(&mut |s| s.sample(&row));
-        for draft in [0u32, 4, 3, 6] {
-            let got = freq(&mut |s| s.check_draft(&row, draft).0);
-            for (t, (a, b)) in got.iter().zip(&want).enumerate() {
-                assert!((a - b).abs() < 0.006, "draft {draft}: token {t} drawn {a:.4} of the time, where sample draws it {b:.4}");
-            }
-        }
-        // greedy: the largest logit, the draft kept where it is that
-        let mut g = Sampler::new(Params::default(), &[]);
-        assert_eq!(g.check_draft(&row, 0), (0, true));
-        assert_eq!(g.check_draft(&row, 5), (0, false));
-    }
-
-    /// #571: the chain of samplers in the default order with today's samplers alone makes `fixed`'s list: drawn and checked, it gives the same tokens, seed for seed, on
+    /// #571: the chain of samplers in the default order with today's samplers alone makes `fixed`'s list: drawn from, it gives the same tokens, seed for seed, on
     /// every kind of row and sampling. A request that names none of the new fields is not drawn by the chain at all, and its draw is a GPU's view's as before.
     #[test]
     fn the_chain_in_the_default_order_draws_as_before() {
@@ -2751,8 +2585,6 @@ mod tests {
                 chain.chain = true;
                 for step in 0..6 {
                     assert_eq!(chain.sample(&row), fixed.sample(&row), "{name}, {p:?}, step {step}");
-                    let draft = (step * 7919 % v) as u32;
-                    assert_eq!(chain.check_draft(&row, draft), fixed.check_draft(&row, draft), "{name}, {p:?}, step {step}, draft {draft}");
                 }
             }
         }

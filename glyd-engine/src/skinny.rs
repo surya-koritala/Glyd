@@ -1,10 +1,10 @@
-//! The skinny products of the four-, five- and six-bit block layouts (kernels/skinny.cu): y [M, N] = x [M, K] W^T for M of 1 to 16 rows (9 to 16: a second tile of columns on the same decoded weights), the always-on matrices of a decode step and of a verification of a few drafts. The
+//! The skinny products of the four-, five- and six-bit block layouts (kernels/skinny.cu): y [M, N] = x [M, K] W^T for M of 1 to 48 rows (a tile of columns on the same decoded weights for each 8 of them), the always-on matrices of a decode step, its users' guessed tokens with them. The
 //! library's tensor-core products pad M and leave the memory half idle at these sizes; these read the layout's steps as they are, make the weights bf16 pairs in registers and multiply them on the tensor cores, and are
 //! bound by the bytes. `SkinnyKern::gemv` takes a `Pack` of the Int4, Int5 or Int6 layout as the engine holds it (`Words::Tiered`, tiers[0] >> 24 the layout's number) and bf16 rows, and writes bf16 rows, as `Lib::linear`
 //! does; the result is deterministic, and the same as the library's to the sums' rounding (both round each weight, (code - bias) times its scale, to bf16 once and sum in fp32: their errors against the exact product
 //! are equal to the digit).
 //!
-//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--m 1,2,4,8] [--shapes all|NAME,...] [--mb N (1024)]` (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
+//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--m 1,2,4,8 (to 48)] [--shapes all|NAME,...] [--mb N (1024)]` (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
 //! of the kernels against each other (the same bits), then the time of all of them at the always-on shapes of several hidden sizes with the weights cycled through MB megabytes, so that they come from memory and not from the cache (several times the
 //! card's L2: a card of 96 MB of it gives rates 12% too high with 256 MB of weights), and the bytes a second as a share of the card's 736 GB/s.
 
@@ -21,6 +21,9 @@ const INT4: u32 = 6;
 /// The exact four-bit layout (glyd-gpu's INT4H_TAG): Int4's steps and codes, a scale of its own form over the pack's base (tiers[1]).
 const INT4H: u32 = 13;
 
+/// The most rows of a product here: six tiles of 8 (kernels/skinny.cu, `skinnyt6o4`), 16 users with two guessed tokens each.
+pub const MOST_ROWS: usize = 48;
+
 type By<T> = crate::dev::ByArgs<crate::dev::ArgsOf<T>>;
 
 /// How a product runs (kernels/skinny.cu): the same bits in every form.
@@ -34,12 +37,42 @@ enum Form {
     Split,
 }
 
+/// The kernel of a product of 17 to `MOST_ROWS` rows (`tiles`), by the tiles of 8 rows it multiplies on one read of the weights: the same bits as `Form`'s, a row's its own at 1 row and at 48.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tiles {
+    /// Three tiles, the weights by their own loads alone.
+    Three,
+    /// Three, L2 asked for the weights ahead.
+    ThreeAsks,
+    /// Four, by their own loads.
+    Four,
+    /// Four, asking ahead, one block a processor at once (twice the registers a thread).
+    FourAsks,
+    /// Six, asking ahead, one block a processor: six tiles' sums fit in no fewer registers.
+    Six,
+}
+
+impl Tiles {
+    /// The fewest tiles that hold `m` rows, asking ahead or not (six always do).
+    fn of(m: usize, asks: bool) -> Tiles {
+        match (m.div_ceil(8), asks) {
+            (0..=3, false) => Tiles::Three,
+            (0..=3, true) => Tiles::ThreeAsks,
+            (4, false) => Tiles::Four,
+            (4, true) => Tiles::FourAsks,
+            _ => Tiles::Six,
+        }
+    }
+}
+
 pub struct SkinnyKern {
     // [Loads, Asks][Int4, Int5, Int6]
     x: [[By<crate::kt::skinnyx4>; 3]; 2],
     x4h: [By<crate::kt::skinnyx4h>; 2],
     // [Int4, Int5, Int4H], with the sums of the two blocks of each row block and their count (`split_blocks` row blocks at most)
     split: [By<crate::kt::skinnys4>; 3],
+    // [Int4, Int5, Int6, Int4H][`Tiles`]
+    tiles: [[By<crate::kt::skinnyt3l4>; 5]; 4],
     parts: crate::dev::Buf,
     done: crate::dev::Buf,
     sms: i32,
@@ -65,14 +98,14 @@ fn split_blocks(sms: i32) -> usize {
     sms.max(2) as usize / 2
 }
 
-/// Whether a product can be split: not at six bits, whose steps have enough on the way without (at 16 rows the split lost 3 to 6% there).
+/// Whether a product can be split: not at six bits, whose steps have enough on the way without (at 16 rows the split was the slower one there).
 fn splits(blocks: usize, layout: u32, sms: i32) -> bool {
     layout != INT6 && blocks <= split_blocks(sms)
 }
 
 /// Where the products of a layout take another form than their own loads (`limits`).
 struct Limits {
-    /// Split: at most this many row blocks for each 100 of the GPU's processors, and at least this many columns (adding the two blocks' sums costs a launch 1 to 3 us, which a short row block does not win back).
+    /// Split: at most this many row blocks for each 100 of the GPU's processors, and at least this many columns (adding the two blocks' sums costs a launch some time, which a short row block does not win back).
     split: (usize, usize),
     /// Else L2 asked ahead: at least this many columns, and fewer than this many bytes on the way for each processor by the own loads of the blocks that run at once.
     asks: (usize, usize),
@@ -80,7 +113,7 @@ struct Limits {
 
 /// The limits of `layout` at up to 8 rows, or at more, by the row blocks and the bytes there are for each processor. Measured with `skinnybench --shapes few,many --mb 2048 --m 1,4,8,16` on an L4 (58 processors), a 4080 SUPER (80) and an L40S
 /// (142), 2,048 to 30,720 rows of 2,048 to 15,360 columns: at none of these shapes is the form chosen slower than the own loads. The exact four-bit layout never asks ahead at up to 8 rows: its scales take the processors longer to make, and
-/// asking made it 5 to 30% slower. On fewer than 4,096 columns asking cost the L4 2 to 11% and gave the others 1 to 5% of launches of 4 to 9 us: no GPU asks there.
+/// asking made it slower. On fewer than 4,096 columns asking cost the L4 time and gave the others next to nothing on launches that are short as it is: no GPU asks there.
 fn limits(layout: u32, wide: bool) -> Limits {
     let (split, asks) = match (layout, wide) {
         (INT4H, false) => ((45, 10240), (0, 0)),
@@ -118,11 +151,11 @@ fn form(blocks: usize, cols: usize, layout: u32, m: usize, sms: i32) -> Form {
 /// Whether the products of 1 to 16 rows by a matrix of `rows` rows (the whole one's) and `cols` columns in `layout` are these and not the library's, on a GPU of `sms` processors whose class was measured. The two differ in their
 /// bits, so this is a table and never timed on the machine: equal machines answer alike. One answer for all of 1 to 16 rows, so that a row's bits are its own in every pass.
 ///
-/// Measured 2026-12-23 as `limits`, on the L4, the 4080 SUPER and the L40S, each product against the library's at 1, 4, 8 and 16 rows. These from 2,048 rows, up to 35% faster:
-/// - Int4, Int5 and Int6 from 22 row blocks for each 100 processors: up to 14% slower at 14 (L4), up to 18% faster at 22 (L40S) but for two shapes there: 2,048 x 4,096 of Int6 2% slower at 1 row, 2,048 x 6,144 of Int4 4% slower at 16.
-/// - The exact four-bit layout from 28: up to 14% slower at 22 (L40S). Under 2,560 rows it takes up to 4,096 columns, or any from 50 blocks: at 40 (4080 SUPER) longer ones gained up to 6% and lost 5 to 11% at 16 rows.
-/// - Not where a few more row blocks than run at once, two a processor, leave a short second wave: up to 9% slower with 192 blocks and up to 6% with 161 where 160 run (4080 SUPER), up to 5% with 128 where 116 do (L4).
-/// - Not six bits of 12,288 columns and more with more row blocks than processors: 3% slower at 16 rows (L4), as the processors with two blocks finish last. The exact four-bit layout loses more there at 16 rows than it gains at fewer, and
+/// Measured 2026-12-23 as `limits`, on the L4, the 4080 SUPER and the L40S, each product against the library's at 1, 4, 8 and 16 rows. These from 2,048 rows, where they were the faster ones:
+/// - Int4, Int5 and Int6 from 22 row blocks for each 100 processors: slower at 14 (L4), faster at 22 (L40S) but for two shapes there, each a little slower at one row count: 2,048 x 4,096 of Int6 at 1 row and 2,048 x 6,144 of Int4 at 16.
+/// - The exact four-bit layout from 28: slower at 22 (L40S). Under 2,560 rows it takes up to 4,096 columns, or any from 50 blocks: at 40 (4080 SUPER) longer ones gained less at a few rows than they lost at 16.
+/// - Not where a few more row blocks than run at once, two a processor, leave a short second wave: slower with 192 and with 161 blocks where 160 run (4080 SUPER) and with 128 where 116 do (L4).
+/// - Not six bits of 12,288 columns and more with more row blocks than processors: slower at 16 rows (L4), as the processors with two blocks finish last. The exact four-bit layout loses more there at 16 rows than it gains at fewer, and
 ///   keeps the product it had.
 fn faster(layout: u32, rows: usize, cols: usize, sms: i32) -> bool {
     let (blocks, sms) = (rows / 64, sms.max(1) as usize);
@@ -146,6 +179,34 @@ fn ours(layout: u32, rows: usize, cols: usize, known: bool, sms: i32, before: bo
     }
 }
 
+/// The kernel of a product of `m` rows, 17 to `MOST_ROWS`: the fewest tiles that hold them. Three read the weights as `form` has it for 9 to 16 rows (a product split there asks ahead here: splitting three tiles gained a step next
+/// to nothing). Four, asking ahead, run one block a processor for the registers they take, and so where at most four processors in five have a block. Measured as `limits`, at 20, 24, 32 and 48 rows: the way chosen is the best or
+/// close to it on the L4, the 4080 SUPER and the L40S.
+fn tiles(blocks: usize, cols: usize, layout: u32, m: usize, sms: i32) -> Tiles {
+    let four = (25..=32).contains(&m);
+    Tiles::of(m, if four { 5 * blocks <= 4 * sms.max(1) as usize } else { form(blocks, cols, layout, m, sms) != Form::Loads })
+}
+
+/// Whether products of 25 to `MOST_ROWS` rows by a matrix of `blocks` row blocks leave the processors a second wave of a few blocks: more than three tiles run a block a processor, and a wave of a few blocks takes as long as a full
+/// one. Such shapes were slower than the library's product at 32 rows on an L4 (60 blocks on its 58 processors), an RTX 4080 SUPER (84 on 80) and an L40S (161 on 142). From a sixth more blocks than processors the second wave is
+/// full enough: there these were the faster ones on nearly every shape.
+fn lone_wave(blocks: usize, sms: i32) -> bool {
+    let sms = sms.max(1) as usize;
+    blocks > sms && 6 * blocks < 7 * sms
+}
+
+/// Whether products of 17 to `MOST_ROWS` rows by a matrix of `blocks` row blocks and `cols` columns take a block's processor longer than the whole matrix takes the memory: a block is one processor's work whatever the GPU's others
+/// do, and the library shares the columns out too. Such shapes (32 and 40 blocks of 6,144 columns and more) were slower than the library's product at 32 rows on an RTX 4080 SUPER and an L40S, most of them at 24 too. With 60 blocks a
+/// layer's products together were still the faster on both, and on an L4, whose memory is slower for its processors, these shapes were no slower at all.
+fn few_blocks(blocks: usize, cols: usize, sms: i32) -> bool {
+    sms >= 60 && blocks < 48 && cols >= 6144
+}
+
+/// The five kernels of a layout's products of 17 to `MOST_ROWS` rows, in `Tiles`' order.
+macro_rules! tiles {
+    ($dev:ident, $($k:ident),+) => { [$($dev.by_args::<crate::kt::$k>()?),+] };
+}
+
 impl SkinnyKern {
     pub fn load(dev: &Dev) -> Result<SkinnyKern> {
         Ok(SkinnyKern {
@@ -155,6 +216,12 @@ impl SkinnyKern {
             ],
             x4h: [dev.by_args::<crate::kt::skinnyx4h>()?, dev.by_args::<crate::kt::skinnya4h>()?],
             split: [dev.by_args::<crate::kt::skinnys4>()?, dev.by_args::<crate::kt::skinnys5>()?, dev.by_args::<crate::kt::skinnys4h>()?],
+            tiles: [
+                tiles!(dev, skinnyt3l4, skinnyt3a4, skinnyt4l4, skinnyt4o4, skinnyt6o4),
+                tiles!(dev, skinnyt3l5, skinnyt3a5, skinnyt4l5, skinnyt4o5, skinnyt6o5),
+                tiles!(dev, skinnyt3l6, skinnyt3a6, skinnyt4l6, skinnyt4o6, skinnyt6o6),
+                tiles!(dev, skinnyt3l4h, skinnyt3a4h, skinnyt4l4h, skinnyt4o4h, skinnyt6o4h),
+            ],
             // (fp32 sums of 8 warps, 16 rows of x and 64 of W a row block)
             parts: crate::dev::Buf::new(split_blocks(dev.sms) * 8 * 16 * 64 * 4)?,
             done: crate::dev::Buf::zeroed(split_blocks(dev.sms) * 4)?,
@@ -178,9 +245,23 @@ impl SkinnyKern {
             && w.cols % 32 == 0
     }
 
-    /// Whether the engine's products of 1 to 16 rows by `w` are these and not the library's, `whole` the rows of the whole matrix (`w` may be a slice of it). A GPU class nobody measured keeps the product it had: these
-    /// from 2,048 rows if `before` (`few_rows_as_before`), else the library's. Never a matter of how many of the 16 rows there are: a row's bits are
-    /// then its own in every pass of up to 16.
+    /// The most rows the engine gives one of these products: `MOST_ROWS` on a GPU class that was measured, 16 on another (there too `MOST_ROWS` where a development build takes them for every matrix: how such a class is checked).
+    pub fn most(&self) -> usize {
+        if self.known || self.engine.as_deref() == Some("all") {
+            MOST_ROWS
+        } else {
+            16
+        }
+    }
+
+    /// Whether the products of `m` rows by a matrix of `rows` rows and `cols` columns take longer than the library's though they are the engine's at 1 to 16 rows (`lone_wave`, `few_blocks`).
+    pub fn lags(&self, rows: usize, cols: usize, m: usize) -> bool {
+        m > 24 && lone_wave(rows / 64, self.sms) || m > 16 && few_blocks(rows / 64, cols, self.sms)
+    }
+
+    /// Whether the engine's products of 1 to `most` rows by `w` are these and not the library's, `whole` the rows of the whole matrix (`w` may be a slice of it). A GPU class nobody measured keeps the product it had: these
+    /// from 2,048 rows if `before` (`few_rows_as_before`), else the library's. Never a matter of how many rows there are: a row's bits are
+    /// then its own in every pass of up to `most`.
     pub fn chosen(&self, w: &Pack, whole: usize, before: bool) -> bool {
         let Words::Tiered { tiers, .. } = w.words else { return false };
         SkinnyKern::takes(w)
@@ -191,7 +272,7 @@ impl SkinnyKern {
             }
     }
 
-    /// y [m, rows] (bf16) = x [m, cols] (bf16) W^T for `w` in the Int4, Int5 or Int6 layout, `m` from 1 to 8, on `s`: the same bf16 weights and fp32 sums as `Lib::linear` makes (the same error against the exact product), from
+    /// y [m, rows] (bf16) = x [m, cols] (bf16) W^T for `w` in the Int4, Int5 or Int6 layout, `m` from 1 to `MOST_ROWS`, on `s`: the same bf16 weights and fp32 sums as `Lib::linear` makes (the same error against the exact product), from
     /// 95 to 101% of the card's bandwidth on the matrices of 18 MB and more at any `m`, against the library's 80 to 89%; also faster than the library on the small ones (a 5 MB matrix 0 to 40%).
     ///
     /// # Safety
@@ -207,14 +288,19 @@ impl SkinnyKern {
     pub unsafe fn gemv_rows(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, r0: usize, r1: usize) -> Result<()> {
         let Words::Tiered { blocks, tiers, .. } = w.words else { return err("the skinny products take the block words of the Int4, Int5 and Int6 layouts") };
         let layout = tiers[0] >> 24;
-        if !SkinnyKern::takes(w) || !(1..=16).contains(&m) || x % 4 != 0 || r0 % 64 != 0 || r1 % 64 != 0 || r0 >= r1 || r1 > w.rows as usize {
-            return err(format!("a skinny product of {m} rows over rows {r0} to {r1} of {} x {} of layout {layout}: the Int4, Int5 or Int6 layout (rows in 64s, columns in 32s), 1 to 16 rows and 4-byte aligned x are wanted", w.rows, w.cols));
+        if !SkinnyKern::takes(w) || !(1..=MOST_ROWS).contains(&m) || x % 4 != 0 || r0 % 64 != 0 || r1 % 64 != 0 || r0 >= r1 || r1 > w.rows as usize {
+            return err(format!("a skinny product of {m} rows over rows {r0} to {r1} of {} x {} of layout {layout}: the Int4, Int5 or Int6 layout (rows in 64s, columns in 32s), 1 to {MOST_ROWS} rows and 4-byte aligned x are wanted", w.rows, w.cols));
         }
         // (kernels/skinny.cu: a block of 64 rows is ks steps of SB bytes and ks / 2 words of 128 bytes)
         let (sb, ks, b0, n) = (step_bytes(layout), (w.cols / 16) as u64, (r0 / 64) as u64, (r1 - r0) / 64);
         let (data, scales, y) = (w.data + b0 * ks * sb as u64, blocks + b0 * (ks / 2) * 128, y + 2 * r0 as u64);
         let threads = [256, 1, 1];
         let base = if layout == INT4H { tiers[1] } else { 0 };
+        if m > 16 {
+            let b = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
+            let k = self.tiles(n, w.cols as usize, layout, m);
+            return launch!(self.tiles[b][k as usize], [n as u32, 1, 1], threads, s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32, base);
+        }
         let ask = match self.form(n, w.cols as usize, layout, m) {
             Form::Split => {
                 let b = [INT4, INT5, INT4H].iter().position(|&l| l == layout).expect("a layout that is split");
@@ -237,6 +323,15 @@ impl SkinnyKern {
             Some(f) => f,
             None if self.known => form(blocks, cols, layout, m, self.sms),
             None => Form::Loads,
+        }
+    }
+
+    /// `tiles`' for 17 rows and more, or the development build's own pick (a split product asks ahead here).
+    fn tiles(&self, blocks: usize, cols: usize, layout: u32, m: usize) -> Tiles {
+        match self.pick {
+            Some(f) => Tiles::of(m, f != Form::Loads),
+            None if self.known => tiles(blocks, cols, layout, m, self.sms),
+            None => Tiles::of(m, false),
         }
     }
 }
@@ -267,6 +362,37 @@ mod tests {
         }
         assert!([58, 80, 142].iter().all(|&sms| measured((8, 9), sms)));
         assert!([(7, 5, 40), (8, 0, 108), (8, 6, 72), (8, 9, 24), (9, 0, 132), (12, 0, 188)].iter().all(|&(a, b, sms)| !measured((a, b), sms)));
+    }
+
+    /// A product of 17 to 48 rows takes the fewest tiles of 8 that hold them: three as one of 9 to 16 rows reads its weights (asking ahead where that is split), four asking ahead where processors would be idle, six always.
+    #[test]
+    fn a_product_of_more_rows_takes_the_fewest_tiles() {
+        use Tiles::{Four, FourAsks, Six, Three, ThreeAsks};
+        let of = |rows: usize, cols, layout, sms| {
+            let at = |m| tiles(rows / 64, cols, layout, m, sms);
+            assert!((17..=MOST_ROWS).all(|m| at(m) == at([24, 32, 48][m.div_ceil(8).saturating_sub(3).min(2)])), "{rows} x {cols}");
+            [24, 32, 48].map(at)
+        };
+        for l in [INT4H, INT4, INT5, INT6] {
+            assert!([58, 80, 142].iter().all(|&sms| of(30720, 3840, l, sms) == [Three, Four, Six]));
+            assert_eq!([58, 80, 142].map(|sms| of(2560, 2560, l, sms)), [[Three, FourAsks, Six]; 3]);
+        }
+        assert_eq!([58, 80, 142].map(|sms| of(3840, 4096, INT4H, sms)), [[Three, Four, Six], [ThreeAsks, FourAsks, Six], [ThreeAsks, FourAsks, Six]]);
+        assert_eq!([58, 80, 142].map(|sms| of(5120, 17408, INT4, sms)), [[Three, Four, Six], [Three, Four, Six], [ThreeAsks, FourAsks, Six]]);
+        // (split at 9 to 16 rows)
+        assert_eq!((form(60, 15360, INT4H, 16, 142), of(3840, 15360, INT4H, 142)), (Form::Split, [ThreeAsks, FourAsks, Six]));
+    }
+
+    /// More than three tiles run a block a processor: a matrix of a few more row blocks than that leaves them a wave of a few, which costs as much as a full one.
+    #[test]
+    fn products_of_more_rows_lag_by_the_row_blocks_there_are() {
+        let at = |sms| [60, 72, 80, 84, 128, 161, 256, 480].map(|blocks| lone_wave(blocks, sms));
+        assert_eq!(at(58), [true, false, false, false, false, false, false, false]);
+        assert_eq!(at(80), [false, false, false, true, false, false, false, false]);
+        assert_eq!(at(142), [false, false, false, false, false, true, false, false]);
+        // (and a matrix of few row blocks and long columns is slow on a GPU whose memory is fast)
+        let few = |sms| [(32, 10240), (40, 8192), (32, 4096), (60, 15360)].map(|(blocks, cols)| few_blocks(blocks, cols, sms));
+        assert_eq!([58, 80, 142].map(few), [[false; 4], [true, true, false, false], [true, true, false, false]]);
     }
 
     /// Which products are the engine's: a matter of the layout, the whole matrix's shape and the GPU's generation and processors, never of the rows multiplied.
@@ -347,11 +473,13 @@ mod bench {
         ("qx attn qkv", 13312, 2560),
         ("qx attn o", 2560, 6144),
         ("qx head", 248320, 2560),
-        // (matrices of few row blocks: a hidden size of 5,376, where a few of 80 processors have two blocks, and Gemma 4 12B's, Granite 4.2 3B's and LFM3-1.7B's, hidden sizes of 3,840, 2,560 and 2,048)
+        // (matrices of few row blocks: a hidden size of 5,376, where a few of 80 processors have two blocks, and Gemma 4 12B's, Nemotron 3.5 30B's, Granite 4.2 3B's and LFM3-1.7B's, hidden sizes of 3,840, 2,688, 2,560 and 2,048)
         ("few 5376 down", 5376, 21504),
         ("few 5376 o", 5376, 8192),
         ("few 3840 down", 3840, 15360),
         ("few 3840 o", 3840, 4096),
+        ("few 2688 o", 2688, 4096),
+        ("few 2688 qkv", 4608, 2688),
         ("few 2560 down", 2560, 8192),
         ("few 2560 o", 2560, 2560),
         ("few 2048 down", 2048, 10240),
@@ -361,6 +489,7 @@ mod bench {
         ("few 2048 o", 2048, 2048),
         ("many 3840 qkv", 8192, 3840),
         ("many 3840 up", 30720, 3840),
+        ("many 2688 in", 10304, 2688),
         ("many 2560 up", 16384, 2560),
     ];
 
@@ -474,7 +603,7 @@ mod bench {
         Ok(())
     }
 
-    /// Every form of a product gives the same bits: every layout, 1 to 16 rows, chains of no pair to 80 (the asking ends where the matrix does), and again (a split product leaves its counts at 0).
+    /// Every form of a product gives the same bits: every layout, 1 to 48 rows, chains of no pair to 80 (the asking ends where the matrix does), and again (a split product leaves its counts at 0).
     /// `--errors`: at every shape and layout, the products of 16 rows against the f64 product of the matrix as the library decodes it: theirs no further off than the library's, and each row the bits it has in a product of fewer rows.
     fn errors(dev: &Dev, lib: &Lib, kern: &SkinnyKern, shapes: &str) -> Result<()> {
         const M: usize = 16;
@@ -560,13 +689,26 @@ mod bench {
             for (rows, cols) in [(64usize, 32usize), (128, 224), (192, 288), (1024, 4096), (2048, 1056), (3840, 4096)] {
                 let t = random_pack(bits, rows, cols, &mut r);
                 let d = upload(&t)?;
-                for m in [1usize, 2, 4, 5, 8, 9, 13, 16] {
+                for m in [1usize, 2, 4, 5, 8, 9, 13, 16, 17, 24, 25, 32, 33, 47, MOST_ROWS] {
                     let xs: Vec<u16> = (0..m * cols).map(|_| bf16(r.f(-1.0, 1.0))).collect();
                     let x = Buf::new(xs.len() * 2)?;
                     x.write(0, &xs)?;
                     let mut first: Option<Vec<u16>> = None;
+                    if m > 16 {
+                        // (what every tile is held to: the same rows in products of 16)
+                        let y = Buf::zeroed(m * rows * 2)?;
+                        for at in (0..m).step_by(16) {
+                            let (x, y) = (x.ptr + (at * cols * 2) as u64, y.ptr + (at * rows * 2) as u64);
+                            // SAFETY: live device buffers of the sizes the products read and write.
+                            unsafe { kern.gemv(dev.stream, &d.pack, x, y, 16.min(m - at))? };
+                        }
+                        dev.sync()?;
+                        let mut out = vec![0u16; m * rows];
+                        y.read(0, &mut out)?;
+                        first = Some(out);
+                    }
                     for f in [Form::Loads, Form::Asks, Form::Split, Form::Split] {
-                        if f == Form::Split && !splits(rows / 64, t.tiers[0] >> 24, dev.sms) {
+                        if f == Form::Split && (m > 16 || !splits(rows / 64, t.tiers[0] >> 24, dev.sms)) {
                             continue;
                         }
                         let y = Buf::zeroed(m * rows * 2)?;
@@ -705,13 +847,18 @@ mod bench {
                     let layout = tier.tiers[0] >> 24;
                     let (mut us, mut us_lib) = ([f64::MAX; 3], f64::MAX);
                     for _ in 0..3 {
-                        for (u, f) in us.iter_mut().zip(forms).take(if splits(rows / 64, layout, dev.sms) { 3 } else { 2 }) {
+                        for (u, f) in us.iter_mut().zip(forms).take(if m <= 16 && splits(rows / 64, layout, dev.sms) { 3 } else { 2 }) {
                             *u = u.min(time(Some(f))?);
                         }
                         us_lib = us_lib.min(time(None)?);
                     }
                     kern.pick = pick;
-                    let runs = kern.form(rows / 64, cols, layout, m);
+                    // (over 16 rows, asking ahead stands for the tiles that do)
+                    let runs = match m {
+                        ..=16 => kern.form(rows / 64, cols, layout, m),
+                        _ if matches!(kern.tiles(rows / 64, cols, layout, m), Tiles::Three | Tiles::Four) => Form::Loads,
+                        _ => Form::Asks,
+                    };
                     let us_mine = us[runs as usize];
                     let gbs = |us: f64| bytes as f64 / us / 1e3;
                     let cell = |f: Form| {

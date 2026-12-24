@@ -36,6 +36,38 @@ fn the_dynamic_routes_work_is_the_executors_measured_peak() {
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
+/// What an engine holds beside its weights and what the plan gave its cache, measured (`/v1/glyd/info`'s `scratch_bytes`, less the copies of the states the plan counts with the cache) after as many replies at
+/// once as it has users, against the count a plan is made by (`work_with`, the buffers' own rule `StepRoom`): never more than is counted, and the count no more than half a GiB above it, at a short context
+/// and a long one, with tokens guessed by prompt lookup and without. Of Qwen 3.8 27B at wren on an L40S, and Gemma 4 12B at wren and Granite 4.2 3B on an RTX 4080 SUPER.
+#[test]
+fn a_steps_buffers_are_counted_as_they_were_measured() {
+    let of = |name: &str, text: &str, chunk: usize| {
+        crate::dynamic::StepRoom::of(&sizing::lowered(name, &mc(text), 262_144).unwrap_or_else(|r| panic!("{name}: {}", r.what)), chunk)
+    };
+    let qwen = of("Qwen3.8-27B", &recorded_release("Qwen3.8-27B").0, LOSSY_CHUNK);
+    let gemma = of("gemma-4-12B-it", &fixture("gemma4_12b_config.json"), LOSSY_CHUNK);
+    let granite = of("granite-4.2-3b", &recorded_release("granite-4.2-3b").0, LOSSY_CHUNK);
+    for (steps, name, users, ctx, lookup, held) in [
+        (&qwen, "Qwen3.8-27B", 16, 8192, true, 902_369_304u64),
+        (&qwen, "Qwen3.8-27B", 16, 8192, false, 692_485_384),
+        (&qwen, "Qwen3.8-27B", 16, 262_144, true, 1_235_459_592),
+        (&qwen, "Qwen3.8-27B", 16, 262_144, false, 878_013_048),
+        (&gemma, "gemma-4-12B", 16, 8192, true, 318_114_316),
+        (&gemma, "gemma-4-12B", 16, 8192, false, 183_812_492),
+        (&gemma, "gemma-4-12B", 4, 131_072, true, 440_624_492),
+        (&gemma, "gemma-4-12B", 4, 131_072, false, 260_613_628),
+        (&granite, "granite-4.2-3b", 16, 8192, true, 226_741_644),
+        (&granite, "granite-4.2-3b", 16, 8192, false, 226_741_644),
+        (&granite, "granite-4.2-3b", 4, 131_072, true, 242_795_820),
+        (&granite, "granite-4.2-3b", 4, 131_072, false, 233_142_780),
+    ] {
+        let counted = steps.bytes(users, lookup, ctx, false);
+        assert!((held..held + (512 << 20)).contains(&counted), "{name}, {users} users of {ctx} tokens, guesses {lookup}: {counted} counted, {held} held");
+        // (the plan holds the larger of its path's figure and the count, so a small model's plan stays what it was)
+        assert_eq!(work_with(LOSSY_WORK, steps, users, lookup, ctx, false), counted.max(LOSSY_WORK), "{name}");
+    }
+}
+
 /// The planner's keys and values a token (`Shape::kv_full`, `kv_sliding`) against what the executor's pools take a token (each ring's `token_bytes`, bf16), for a random case of each
 /// attention kind: plain and sliding attention (Gemma 4's), the gated attention beside recurrent layers (Qwen3.5's layout), latent attention with its indexer's sparse keys
 /// (GLM-5.3-Flash's toy case, as glmrandom makes it), compressed entries beside a window and an indexer (DeepSeek-V4's small random case). The same bytes, exactly.
@@ -255,7 +287,7 @@ fn a_plan_never_promises_more_tokens_than_its_pool_holds() {
         let cfg = crate::weights::Config::parse(&text, "c", None).unwrap_or_else(|e| panic!("{}", e.msg));
         for (twelve, users) in [(false, 1), (true, 1), (false, 8), (true, 8)] {
             for room in [2u64 << 20, 8 << 20, 32 << 20, 64 << 20, 256 << 20, gib, 6 * gib, 16 * gib] {
-                let n = sizing::dense_needs(&cfg, "dense", crate::weights::Layout::Tiered, users, false, twelve, true);
+                let n = sizing::dense_needs(&cfg, "dense", crate::weights::Layout::Tiered, users, false, twelve, true, (sizing::CTX_WANT, true));
                 let free = n.weights + reserve_of(0) + n.chunks.last().unwrap().1 + room;
                 let Ok(p) = sizing::one_gpu(&n, free, None, "g") else { continue };
                 let groups = [(sizing::kv_per_token(&cfg, twelve), 0)];

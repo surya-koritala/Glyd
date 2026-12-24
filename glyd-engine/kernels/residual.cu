@@ -269,6 +269,31 @@ extern "C" __global__ void __launch_bounds__(512) hc_fin(const bf16* x, const fl
     hc_tail(x + (size_t)t * HC_N * D, base, scale, nw, h, hcp, t, D, eps, hc_eps, iters, tot, pp, single, apart);
 }
 
+// The gated residuals' mix (kind `Residual::GatedStreams`): h [n, D] = the mean over a row's ns streams of bf16(bf16(sigmoid(gw)) xn) (gw [n, ns D] the up product, xn [n, ns D]
+// the normed streams), the sum in fp32, one rounding. And inj [n, ns] (fp32), the weights of the block's output over the streams: 2 bf16(sigmoid(bf16(p / ns))) of the inject product p,
+// which is given (injl, bf16 [n, ns]) or made here from W [ns, ns D] (bf16), by small_linear's sums; neither: no weights (the last mix of a model). Block (row, 256 columns), then
+// where W is given (row, 8 outputs): the product reads what the mix reads, and is no launch of its own.
+extern "C" __global__ void hc_gated(const bf16* gw, const bf16* xn, const bf16* injl, const bf16* W, bf16* h, float* inj, int D, int ns) {
+    const int t = blockIdx.x, cols = (D + blockDim.x - 1) / blockDim.x, K = ns * D;
+    const auto r = [](float x) { return b2f(f2b(x)); };
+    const auto weight = [&](float p) { return 2.f * r(hc_sig(r(p / (float)ns))); };
+    const bf16* x = xn + (size_t)t * K;
+    if ((int)blockIdx.y >= cols) {
+        const int o = (blockIdx.y - cols) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+        if (o >= ns) return;
+        const float s = small_row(x, W + (size_t)o * K, K, small_wide(x, W, K));
+        if ((threadIdx.x & 31) == 0) inj[t * ns + o] = weight(r(s));
+        return;
+    }
+    if (injl && blockIdx.y == 0 && threadIdx.x < ns) inj[t * ns + threadIdx.x] = weight(b2f(injl[t * ns + threadIdx.x]));
+    const int c = blockIdx.y * blockDim.x + threadIdx.x;
+    if (c >= D) return;
+    const bf16* g = gw + (size_t)t * K + c;
+    float s = 0.f;
+    for (int k = 0; k < ns; k++) s += r(r(hc_sig(b2f(g[k * D]))) * b2f(x[c + k * D]));
+    h[(size_t)t * D + c] = f2b(s / (float)ns);
+}
+
 // x [n, 4, D] in place: stream i of a row from the block's output o [n, D] and the old streams, by post and comb (hcp [n, 24]'s, fp32). `bf16r`: as transformers computes it in bf16
 // (post.to(dtype) * out + comb.to(dtype)^T @ residual): bf16(bf16(post_i o) + bf16(sum over j of comb[j][i] x_j)), post and comb rounded to bf16 first; else the release's, bf16(post_i o + sum over j of comb[j][i] x_j)
 // in fp32. A thread a column of a row, all four streams.
