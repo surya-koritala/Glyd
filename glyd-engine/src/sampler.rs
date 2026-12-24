@@ -225,8 +225,9 @@ pub struct Params {
     /// Adaptive-p's target probability (below 0: off) and the decay of its average a token (`Stage::AdaptiveP`), where the order names it.
     pub adaptive_target: f32,
     pub adaptive_decay: f32,
-    /// The log-probabilities of the prompt's own tokens, with this many likeliest at each place (vLLM's `prompt_logprobs`): the scheduler then reads the prompt a
-    /// token a step after its first (`sched::Seq::scoring`), and sends an `Lp` of each of its tokens after the first before the reply's own (#576). Not a sampling
+    /// The log-probabilities of the prompt's own tokens, with this many likeliest at each place (vLLM's `prompt_logprobs`): made in the
+    /// prompt's own passes (`sched::Seq::scored`), or, where the step cannot, the prompt read a token a step after its first (`sched::Seq::scoring`); the scheduler
+    /// sends an `Lp` of each of its tokens after the first before the reply's own (#576). Not a sampling
     /// parameter: what the reply is asked to say, kept with them.
     pub prompt_logprobs: Option<usize>,
     /// Token sequences the reply may not write (vLLM's `bad_words`, each word as its tokens): a sequence's last token is taken out of the row where the reply's

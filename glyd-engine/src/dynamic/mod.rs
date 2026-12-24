@@ -72,6 +72,7 @@ pub mod qwen4x;
 pub mod range;
 pub mod residual;
 mod rows;
+mod score;
 pub(crate) mod snaps;
 pub mod split;
 mod swap;
@@ -2534,6 +2535,8 @@ pub struct Dyn {
     row_draws: Vec<Option<crate::sampler::Draw>>,
     procg: Option<crate::kern::ProcGpu>,
     sums: Option<Buf>,
+    /// The room a prompt's log-probabilities are made in, by its own passes (src/dynamic/score.rs).
+    score: Option<score::Room>,
     /// The room a draw's query of a row answers in (src/dynamic/rows.rs `query_room`: its bins, or its tokens).
     qroom: Option<Buf>,
     /// Launched steps landed with a later one queued, whose expert cache's end of a step is owed (src/dynamic/rows.rs `quiet`).
@@ -3909,6 +3912,7 @@ impl Dyn {
             row_draws: Vec::new(),
             procg: None,
             sums: None,
+            score: None,
             qroom: None,
             owed: 0,
             vis: None,
@@ -4303,7 +4307,7 @@ impl Dyn {
     /// The indexers' picks in the passes run between `trace_picks(true)` and `trace_picks(false)`, which returns them: for each latent attention with an
     /// indexer and each compressed attention's indexer (an entry a pool of its own: `trace_comp_pick`), in the order run, its layer, each row's picks and the
     /// inputs they were made from (`mla::PickTrace`). Traced passes run eager (no graph replayed or captured), each of one sequence whose rows the attention
-    /// takes at once and whose ring is unpaged (another is an error).
+    /// takes at once and whose ring is unpaged, or a block-max indexer's in pages (another is an error).
     pub fn trace_picks(&self, on: bool) -> Vec<mla::PickTrace> {
         std::mem::replace(&mut *self.pick_trace.borrow_mut(), on.then(Vec::new)).unwrap_or_default()
     }
@@ -5363,7 +5367,15 @@ impl Dyn {
                 }
             }
         }
-        let first = ((n - head) * p.d.hidden * 2) as u64;
+        self.head_at(p, n - head, head, [p.logits.ptr, p.tok.ptr, p.val.ptr])?;
+        self.mark("head")
+    }
+
+    /// The head on `head` rows of part `p`'s last pass from its row `from` on: their logits, each row's best token and its logit into `out`'s three places. It
+    /// changes no row of the pass's residual, so it runs on other rows of the same pass after it (src/dynamic/score.rs).
+    unsafe fn head_at(&self, p: &Part, from: usize, head: usize, out: [u64; 3]) -> Result<()> {
+        let (s, [logits, tok, val]) = (self.dev.stream, out);
+        let first = (from * p.d.hidden * 2) as u64;
         if let Some(post) = p.d.post {
             self.lin(&p.mats[post], p.slot(Slot::H) + first, head, p.slot(Slot::Hid))?;
         }
@@ -5382,36 +5394,35 @@ impl Dyn {
         };
         // (a draft head's LM head is the model's)
         let lm = if !std::ptr::eq(p, &self.big) && matches!(p.d.first, Op::MtpIn { .. }) { &self.big.mats[self.big.d.lm] } else { &p.mats[p.d.lm] };
-        self.lin(lm, hl, head, p.logits.ptr)?;
+        self.lin(lm, hl, head, logits)?;
         // (each logit times its vocabulary entry's scale, where the head has them: the product's bf16 logits scaled in place, rounded once)
         if let Some(c) = p.d.logit_chan {
             let (f, v) = (p.small[c].ptr, p.d.vocab);
-            self.kres.gate(s, p.logits.ptr, p.logits.ptr, f, f + (v * 4) as u64, head as u32, v as i32)?;
+            self.kres.gate(s, logits, logits, f, f + (v * 4) as u64, head as u32, v as i32)?;
         }
         match head_after(p.d.softcap, p.d.logit_mult) {
             HeadAfter::Scaled { mult, cap } => {
                 let list = if cap > 0.0 { lists::SCALE_SOFT_CAP } else { lists::SCALE };
-                let call = Rows::new(list, 1, (head * p.d.vocab) as i32).num(0, cap).num(1, mult).slot(0, p.logits.ptr, 0);
+                let call = Rows::new(list, 1, (head * p.d.vocab) as i32).num(0, cap).num(1, mult).slot(0, logits, 0);
                 self.kern.rows.run(s, &call)?
             }
-            HeadAfter::Capped(cap) => self.kern.rows.run(s, &Rows::new(lists::SOFT_CAP, 1, (head * p.d.vocab) as i32).num(0, cap).slot(0, p.logits.ptr, 0))?,
+            HeadAfter::Capped(cap) => self.kern.rows.run(s, &Rows::new(lists::SOFT_CAP, 1, (head * p.d.vocab) as i32).num(0, cap).slot(0, logits, 0))?,
             HeadAfter::Nothing => {}
         }
         // (the logits' four-part correction after the cap, where the head has one)
         if let Some(c) = p.d.correction {
-            launch!(self.kmuse.fix, [64, 1, 1], [256, 1, 1], s; p.logits.ptr, (head * p.d.vocab) as i32, p.small[c].ptr)?;
+            launch!(self.kmuse.fix, [64, 1, 1], [256, 1, 1], s; logits, (head * p.d.vocab) as i32, p.small[c].ptr)?;
         }
         // (the entries the head never writes, last: a byte fill of each row's, `kinds::Head::MASKED`)
         if let Some((from, to)) = p.d.masked {
             let (from, to) = (from as usize, (to as usize).min(p.d.vocab));
             for row in 0..head {
                 if from < to {
-                    crate::dev::memset_async(p.logits.ptr + ((row * p.d.vocab + from) * 2) as u64, 0xfe, (to - from) * 2, s)?;
+                    crate::dev::memset_async(logits + ((row * p.d.vocab + from) * 2) as u64, 0xfe, (to - from) * 2, s)?;
                 }
             }
         }
-        self.kern.argmax_rows(s, p.logits.ptr, p.d.vocab as i32, head as u32, p.tok.ptr, p.val.ptr)?;
-        self.mark("head")
+        self.kern.argmax_rows(s, logits, p.d.vocab as i32, head as u32, tok, val)
     }
 
     /// What a pass of part `p` on n rows at `pos` makes once for every layer before its operations run: the tables of its rows that decode, each its sequence's
