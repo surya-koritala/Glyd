@@ -111,8 +111,14 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   so with the limit and what to run to raise it (`ulimit -l unlimited` in the shell that starts glyd; the line `* - memlock unlimited` in /etc/security/limits.conf
   where the hard limit is lower; `--ulimit memlock=-1:-1` for a container; `LimitMEMLOCK=infinity` in a systemd unit): a lock that does not take is a warning, never a failure.
   `glyd doctor` says the limit (`memlock`).
-- `direct` drops the pages of the model's files after the load where the system takes the advice (Linux; the pages a mapping still holds stay), which takes those of
-  a file mapped for its upload (a GGUF's) too. On macOS and Windows a file mapped for its upload keeps its pages until the system needs the room.
+- `direct` drops the pages of the model's files after the load where the system takes the advice (Linux), which takes those of a file mapped for its upload (a GGUF's)
+  too; what is read from the files while the model is served (tables read by rows, a picture tower's weights) keeps its pages. On macOS and Windows a file mapped for its upload keeps its pages until the system needs the room.
+- A table read by rows (an n-gram table) that is not locked is brought into the computer's memory by a thread behind the start, 64 MiB at a time, once the server
+  answers: in every mode, where the memory that is free (a container's limit counted) holds all of the model's tables and the margin kept for the system
+  (`--host-margin`). The start says that it is, or why it is not, and says when the tables are in. A row that is not there yet is read from the disk. They are pages
+  of the system's page cache, mapped by the server: `top` counts them as the server's resident and shared memory, `free` as `buff/cache` and still as `available`, and the
+  system gives them to any program that asks for memory. When half of the margin is used, the server goes back to reading rows from the disk, and brings the
+  tables in again when the whole margin is free.
 - `stream` is for a model that is not on this computer, where its disk is small or slow (a container, a machine rented for an hour). MODEL is a name of the Hub
   (`glyd serve ORG/NAME:kestrel --load-mode stream`), a directory of a bucket (`s3://BUCKET/DIR`, with the credentials and the region the AWS tools read:
   `AWS_ACCESS_KEY_ID` and its two companions, `~/.aws/credentials`, a container's or an instance's role; `AWS_ENDPOINT_URL` for another service that speaks
