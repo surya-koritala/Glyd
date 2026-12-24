@@ -968,7 +968,12 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
             fails += compare(g, &format!("alone, {by}, against no guess"), &own[0], &bare[g][0], if own_bits { usize::MAX } else { 1 });
             fails += compare(g, &format!("at once, {by}, against no guess"), &own[1], &bare[g][1], held);
             let before = s.stats.drafts;
-            s.knowing(asks[g].iter().zip(&bare[g][1]).map(|(a, r)| a.0.iter().chain(r).copied().collect()).collect());
+            // (from the replies one at a time too: at once in more rows than keep their bits a random model's draws may part at their first token, and no guess of such a reply is then kept)
+            let texts = |from: &[Vec<u32>]| asks[g].iter().zip(from).map(|(a, r)| a.0.iter().chain(r).copied().collect()).collect();
+            s.knowing(texts(&bare[g][0]));
+            let told = asks[g].iter().map(|a| Ok(replies_of(&mut s, std::slice::from_ref(a), 0, 0)?.remove(0))).collect::<Result<Vec<_>>>()?;
+            fails += compare(g, &format!("alone, {by}, most guesses kept, against no guess"), &told, &bare[g][0], if own_bits { usize::MAX } else { 1 });
+            s.knowing(texts(&bare[g][1]));
             let told = replies_of(&mut s, &asks[g], 0, 0)?;
             s.knowing(Vec::new());
             fails += compare(g, &format!("at once, {by}, most guesses kept, against no guess"), &told, &bare[g][1], held);
