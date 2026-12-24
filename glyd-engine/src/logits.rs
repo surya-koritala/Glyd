@@ -11933,6 +11933,12 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
         if seen { "PASS" } else { "FAIL" },
         if seen { "other logits, as it must be" } else { "not seen by this comparison" }
     );
+    let ((holds, why), again) = (e.holds(), e.held_done().again);
+    println!("{case} at {level}: states {why}; {again} held rows run again");
+    if holds && again == 0 {
+        println!("FAIL a model that holds rows ran none of them again, so that was not tried");
+        fails += 1;
+    }
     if fails > 0 {
         return err(format!("usercheck {case} --kv-host-memory: {fails} failed"));
     }
