@@ -1269,7 +1269,10 @@ impl StepRoom {
         let lookup = lookup && !pages;
         let rows = step_rows(users, lookup.then_some(self.guesses));
         let splits = crate::fold::decode_splits_on(1, self.kv_heads as i64, ctx.div_ceil(16).max(1) as i64, MOST_AT_ONCE, super::kvpages::DECODE_FLOOR);
-        STEP_SMALL + self.chunk + if lookup { self.round } else { 0 } + self.rows_bytes(rows, splits, pages)
+        // (the logits of a scored prompt's rows, where the step has fewer: src/dynamic/score.rs. Counted on each GPU of several too, where a model cut over them holds none: a plan is given
+        // each GPU's room before it knows how many it takes)
+        let scored = super::score::logits_bytes(self.vocab, super::score::ROWS, rows) as u64;
+        STEP_SMALL + self.chunk + scored + if lookup { self.round } else { 0 } + self.rows_bytes(rows, splits, pages)
     }
 
     /// The part of it that grows with the rows, for `rows` of them, a head's keys cut into at most `splits` parts.
@@ -2502,7 +2505,7 @@ impl Dyn {
     }
 
     /// Sequence `slot`'s prompt chunk `tokens` (at its place in the sequence), as `prefill` runs one chunk: the head on its last row where `last`.
-    fn chunk_alone(&mut self, slot: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
+    fn chunk_alone(&mut self, slot: usize, tokens: &[u32], last: bool, score: Option<&mut super::score::Ask>) -> Result<Option<Sample>> {
         self.settle_slot(slot)?;
         self.select(slot)?;
         let n = tokens.len();
@@ -2523,7 +2526,10 @@ impl Dyn {
         self.dec.set(0);
         let r = unsafe {
             // (a draft's part of the chunk, as `prefill` hands it: a draft model's first input, a draft head's rows)
-            self.pieces_pass(n, (pp, pp), last as usize).and_then(|_| self.draft_after_chunk(self.n, tokens, last))
+            // (a pass read for log-probabilities has its head after them, `score_rows`)
+            self.pieces_pass(n, (pp, pp), (last && score.is_none()) as usize)
+                .and_then(|_| score.map_or(Ok(()), |ask| self.score_rows(n, last, ask)))
+                .and_then(|_| self.draft_after_chunk(self.n, tokens, last))
         };
         self.dec.set(usize::MAX);
         r?;
@@ -2534,6 +2540,29 @@ impl Dyn {
         } else {
             Ok(None)
         }
+    }
+
+    /// `ModelStep::prefill`: `tokens` at `start` of sequence `slot`, a chunk alone; `score`: its rows' log-probabilities asked for (`ModelStep::score`).
+    pub(super) fn prefill_asked(
+        &mut self,
+        slot: usize,
+        start: usize,
+        tokens: &[u32],
+        last: bool,
+        score: Option<&mut super::score::Ask>,
+    ) -> Result<Option<Sample>> {
+        if self.seq_n(slot) != start {
+            return err(format!("a chunk at {start} of sequence {slot}, which holds {}", self.seq_n(slot)));
+        }
+        let timed = super::prof::begin();
+        self.host_before(&[(slot, start, tokens.len())])?;
+        let r = self.chunk_alone(slot, tokens, last, score)?;
+        self.host_window()?;
+        self.kv12_stepped();
+        self.cands.fresh(last as usize);
+        self.end_expert_step()?;
+        super::prof::end(timed, 0, tokens.len());
+        Ok(r)
     }
 
     /// Places for the states after each guessed row of a pass of `jobs` (a sequence's jobs after its first: `sched::Row::drafts`), where the model has states: each such
@@ -3741,7 +3770,7 @@ impl Dyn {
             }
         }
         self.query_room()?;
-        Ok(())
+        self.score_room()
     }
 
     /// A small device room for a query's answer (`DRAW_BINS_BYTES`, or a count and SELECT_CAP + 1 tokens and logits), made once.
@@ -4072,19 +4101,15 @@ impl ModelStep for Dyn {
         }
     }
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
-        let slot = pages[0] as usize;
-        if self.seq_n(slot) != start {
-            return err(format!("a chunk at {start} of sequence {slot}, which holds {}", self.seq_n(slot)));
-        }
-        let timed = super::prof::begin();
-        self.host_before(&[(slot, start, tokens.len())])?;
-        let r = self.chunk_alone(slot, tokens, last)?;
-        self.host_window()?;
-        self.kv12_stepped();
-        self.cands.fresh(last as usize);
-        self.end_expert_step()?;
-        super::prof::end(timed, 0, tokens.len());
-        Ok(r)
+        self.prefill_asked(pages[0] as usize, start, tokens, last, None)
+    }
+    fn scores(&self) -> std::result::Result<(), &'static str> {
+        self.score_refusal().map_or(Ok(()), Err)
+    }
+    fn score(&mut self, job: &PrefillJob, next: &[u32], k: usize, words: bool) -> Result<crate::sched::Scored> {
+        let mut ask = super::score::Ask { next, k, words, lps: Vec::with_capacity(next.len()), rows: Vec::new(), head: Default::default() };
+        let sample = self.score_chunk(job.pages[0] as usize, job.start, job.tokens, job.last, &mut ask)?;
+        Ok(crate::sched::Scored { sample, lps: ask.lps, rows: ask.rows, head: ask.head })
     }
     fn prefill_rows(&self) -> usize {
         if self.batchable() && self.prompts_together() {
