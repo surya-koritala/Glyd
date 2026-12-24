@@ -171,6 +171,16 @@ pub struct Sample {
     pub logprob: Option<f32>,
 }
 
+/// A prompt's chunk read for its log-probabilities (`ModelStep::score`): the sample after it where it is the prompt's last, its rows' log-probabilities, and the
+/// rows' logits where they were asked for.
+pub struct Scored {
+    pub sample: Option<Sample>,
+    pub lps: Vec<Lp>,
+    pub rows: Vec<Vec<f32>>,
+    /// The part of the pass's time that the head took on its rows, which a plain prompt's pass has not (`Sched::score_part`).
+    pub head: std::time::Duration,
+}
+
 /// What a reply is asked to be: sampling, length, and whether the end-of-sequence token ends it.
 #[derive(Clone, Debug, Default)]
 pub struct Reply {
@@ -561,6 +571,16 @@ pub trait ModelStep {
     }
     /// `tokens` at positions `start` on into `pages`; with `last`, the sample after the final token.
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>>;
+    /// Whether a prompt's log-probabilities are made in its own passes (`score`), or why each of its tokens is read a step instead (`Seq::scoring`).
+    fn scores(&self) -> std::result::Result<(), &'static str> {
+        Err("this engine reads the head on a pass's last row alone")
+    }
+    /// `prefill` of one prompt's chunk alone that reads the head on every row: with the chunk's sample, the log-probability of `next[j]`, the token after row j,
+    /// for each of them, with the `k` likeliest at its place (`Lp`, as `Sched::lp_of` makes them of a step's row). `words`: those rows' logits too. Asked for
+    /// only where `scores` says so and no launched step is in flight.
+    fn score(&mut self, _job: &PrefillJob, _next: &[u32], _k: usize, _words: bool) -> Result<Scored> {
+        Err(crate::ffi::Error("this engine reads the head on a pass's last row alone".into()))
+    }
     /// The most sequences whose prompt chunks `prefill_many` runs in one pass (1: one at a time, as `prefill`).
     fn prefill_rows(&self) -> usize {
         1
@@ -1351,6 +1371,12 @@ impl ModelStep for &mut dyn ModelStep {
     fn embeds(&self, both_ways: bool) -> Result<()> {
         (**self).embeds(both_ways)
     }
+    fn scores(&self) -> std::result::Result<(), &'static str> {
+        (**self).scores()
+    }
+    fn score(&mut self, job: &PrefillJob, next: &[u32], k: usize, words: bool) -> Result<Scored> {
+        (**self).score(job, next, k, words)
+    }
     fn hidden(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
         (**self).hidden(tokens, both_ways)
     }
@@ -1485,8 +1511,12 @@ struct Seq {
     /// The prompt's tokens still to be read a step at a time where the request asks for the prompt's log-probabilities (`Params::prompt_logprobs`, #576): its
     /// prompt pass runs its first token alone, and each step after stands for the next of these (not drawn), its log-probability and the likeliest at that place
     /// read from the model's row as a reply's token's are and sent as an `Ev::Lp`, until the prompt is read and the reply begins. A prompt read so is read whole:
-    /// a cached block holds no logits.
+    /// a cached block holds no logits. Empty where the prompt's own passes make them (`scored`).
     scoring: VecDeque<u32>,
+    /// The prompt's log-probabilities asked for and made in its own passes (`ModelStep::score`): how many of them were sent (its tokens' after the first, in
+    /// order), until the prompt has run; None: not asked for, had already, or read a step each (`scoring`). Until then it takes nothing from the cache, and a
+    /// sequence sent back to wait on the way runs its prompt again and sends those it has not sent.
+    scored: Option<usize>,
     /// Exact replies and prompts one a pass (`Sched::replay`): the tokens it had written when it was sent back to run again, read again a step each after its prompt, each standing for its
     /// step's sample (not drawn, not sent, not counted: the request has them), so that their keys and values are a decode step's as they were. Empty otherwise.
     replay: VecDeque<u32>,
@@ -1509,6 +1539,24 @@ struct Seq {
     paused: Option<std::time::Instant>,
     /// Since when a counted reply has waited for its count (`held`), where it waits now (`Sched::count_late`).
     held_since: Option<std::time::Instant>,
+}
+
+/// The least tokens of a scored prompt's piece beside rows that decode, whatever its head took before (`Sched::score_part`): a slow pass starves no prompt. A shorter
+/// piece, a prompt's last, does not say how much of a long one its head takes.
+const SCORED_LEAST: usize = 128;
+
+/// The whole eighths of a pass of `took` that are left without the `head` of it, 1 at least.
+fn eighths_without(head: f64, took: f64) -> usize {
+    ((8.0 * (1.0 - head / took.max(1.0))) as usize).clamp(1, 8)
+}
+
+/// The tokens of a waiting sequence the cache may be asked for: all but its last, which is run for its logits. None while its prompt is to be read for its
+/// log-probabilities in its own passes (`Seq::scored`): a cached block holds no logits.
+fn head_of(s: &Seq) -> &[u32] {
+    match s.scored {
+        Some(_) => &[],
+        None => &s.tokens[..s.tokens.len().saturating_sub(1)],
+    }
 }
 
 /// Whether a sequence's next sample is read for log-probabilities (its reply's, or its prompt's while it is read a token a step).
@@ -2033,6 +2081,15 @@ pub struct Sched<B: ModelStep> {
     /// A check's record of the whole row of logits each token was chosen from, by sequence, with the routers' choices of that row where the step keeps them
     /// (`recording_rows`): two runs held to a bound row for row where their last bits may part (experts computed on the host).
     pub rows: Option<Vec<(u64, Vec<f32>, Option<Vec<Vec<crate::dynamic::RowRoute>>>)>>,
+    /// A check's: a prompt's log-probabilities read a step a token whatever the step can (`scoring_by_steps`).
+    score_by_steps: bool,
+    /// Whether the log says already why they are read so here (`own_passes`).
+    said_scores: bool,
+    /// The eighths of a plain prompt's chunk a scored one has beside sequences that decode (`score_pass`): the part of the last scored pass that was not its head on
+    /// every row, both timed in that pass, so that such a pass is about as long as a plain one and holds them up about as long; a half until a pass has said.
+    score_part: usize,
+    /// Whether this round's prompt pass was read for its prompt's log-probabilities (`score_round`): the round's step then takes no other prompt.
+    scored_now: bool,
     /// A check's tokens given for the sequences submitted after `forcing`, each sequence's in order, in the place of its step's samples (the first id before
     /// them, and each one's tokens left).
     forced: Option<(u64, Vec<VecDeque<u32>>)>,
@@ -2266,6 +2323,10 @@ impl<B: ModelStep> Sched<B> {
             guessed: None,
             known: Vec::new(),
             rows: None,
+            score_by_steps: false,
+            said_scores: false,
+            score_part: 4,
+            scored_now: false,
             forced: None,
             overlap,
             by_step: 0,
@@ -2432,6 +2493,22 @@ impl<B: ModelStep> Sched<B> {
         self.overlap &= !on;
         self.be.trace_choices(on);
         self
+    }
+
+    /// The scheduler reading a prompt's log-probabilities a step a token (`Seq::scoring`) though the step makes them in the prompt's own passes, or not: for the
+    /// check that holds the two ways to each other.
+    pub fn scoring_by_steps(mut self, on: bool) -> Sched<B> {
+        self.score_by_steps = on;
+        self
+    }
+
+    /// Whether the step makes a prompt's log-probabilities in its own passes (`ModelStep::scores`); where it does not, the log says why, once.
+    fn own_passes(&mut self) -> bool {
+        let Err(why) = self.be.scores() else { return true };
+        if !std::mem::replace(&mut self.said_scores, true) {
+            eprintln!("glyd: a prompt's log-probabilities are read a step a token here, a step for each of its tokens: {why}");
+        }
+        false
     }
 
     /// The routers' choices traced (`ModelStep::trace_choices`) or not, whatever `recording_rows` asked: rows recorded without them run as a server's do (a
@@ -2954,10 +3031,12 @@ impl<B: ModelStep> Sched<B> {
         if !greedy {
             sampler.skip(resume.len() as u64);
         }
-        // (the prompt's log-probabilities: its first token is its prompt pass, and the rest are read a step each, `Seq::scoring`; a prompt with images is read whole)
+        // (the prompt's log-probabilities: made in its own passes, `Seq::scored`, where the step can and a check does not ask for the other way; else its first
+        // token is its prompt pass, and the rest are read a step each, `Seq::scoring`. A prompt with images is read whole)
         let mut prompt = s.prompt;
-        let scoring: VecDeque<u32> =
-            if s.reply.params.prompt_logprobs.is_some() && s.images.is_empty() && prompt.len() > 1 { prompt.split_off(1).into() } else { VecDeque::new() };
+        let asks = s.reply.params.prompt_logprobs.is_some() && s.images.is_empty() && prompt.len() > 1;
+        let own = asks && !self.score_by_steps && self.own_passes();
+        let scoring: VecDeque<u32> = if asks && !own { prompt.split_off(1).into() } else { VecDeque::new() };
         let (prompt_len, asked) = (prompt.len(), prompt.len() + scoring.len());
         // (a prompt with images finds in the cache, and leaves there, only what prompts with the same images do: its scope is its images' too)
         let salt = image_scope(s.salt, &s.images, s.reply.adapter);
@@ -2965,6 +3044,7 @@ impl<B: ModelStep> Sched<B> {
         let caller = crate::otel::adopted(&s.abort);
         let mut seq = Seq {
             scoring,
+            scored: own.then_some(0),
             replay: VecDeque::new(),
             index: Default::default(),
             trust: Default::default(),
@@ -3116,7 +3196,7 @@ impl<B: ModelStep> Sched<B> {
     fn look(&mut self, k: usize) {
         if (self.free.is_none() || self.names()) && self.waiting[k].head_names.is_none() && self.waiting[k].swapped.is_none() {
             let s = &self.waiting[k];
-            let v = block_names(block_root(s.salt), &s.tokens[..s.tokens.len().saturating_sub(1)]);
+            let v = block_names(block_root(s.salt), head_of(s));
             self.waiting[k].head_names = Some(v);
         }
         let s = &self.waiting[k];
@@ -3133,7 +3213,7 @@ impl<B: ModelStep> Sched<B> {
             self.kept
                 .iter()
                 .filter(|k| k.salt == s.salt)
-                .map(|k| (common(&k.tokens, &s.tokens[..head]), k.tokens.len()))
+                .map(|k| (common(&k.tokens, head_of(s)), k.tokens.len()))
                 .filter(|&(n, kept)| n >= KEEP_LEAST && 2 * n >= kept)
                 .map(|x| x.0)
                 .max()
@@ -4139,7 +4219,7 @@ impl<B: ModelStep> Sched<B> {
             s.ran.get_or_insert_with(std::time::Instant::now);
             // the pages of an earlier sequence with the same first tokens (at least the last token is run, for the logits)
             let root = block_root(s.salt);
-            let most = s.tokens.len().saturating_sub(1) / PAGE;
+            let most = head_of(&s).len() / PAGE;
             let mut hit = self.pager.lookup_in(root, &s.tokens, most);
             // (and after them, the blocks the host tier holds of it, copied back where that costs less than their recompute)
             if hit.len() < most && self.host.is_some() {
@@ -4521,7 +4601,7 @@ impl<B: ModelStep> Sched<B> {
         }
         if self.names() && self.waiting[k].head_names.is_none() {
             let s = &self.waiting[k];
-            let v = block_names(block_root(s.salt), &s.tokens[..s.tokens.len().saturating_sub(1)]);
+            let v = block_names(block_root(s.salt), head_of(s));
             self.waiting[k].head_names = Some(v);
         }
         let keys = self.waiting[k].head_names.clone().unwrap_or_default();
@@ -4530,7 +4610,8 @@ impl<B: ModelStep> Sched<B> {
             self.be.host_settle(&keys)?;
             self.host_keep();
         }
-        let Some((slot, held)) = self.take_slot(&self.waiting[k].tokens.clone(), self.waiting[k].salt, &keys)? else { return Ok(false) };
+        let held_by = if self.waiting[k].scored.is_some() { Vec::new() } else { self.waiting[k].tokens.clone() };
+        let Some((slot, held)) = self.take_slot(&held_by, self.waiting[k].salt, &keys)? else { return Ok(false) };
         let lost = self.be.window_lost(slot, &keys, held);
         // (room for the whole prompt and a token after it now: an admitted prompt runs; where there is none the kept sequences give theirs up, the oldest first, then it waits for
         // the running ones, and with nothing running it never fits)
@@ -5341,11 +5422,11 @@ impl<B: ModelStep> Sched<B> {
     /// One chunk of the oldest sequence that is still on its prompt, and with it the prompts of the next ones that are still on theirs, as many as the backend runs in one pass and a chunk's tokens hold (each of those
     /// a whole rest of its prompt, so that no sequence is cut differently for it); at a prompt's end, its first token.
     fn prefill_step(&mut self) -> Result<()> {
-        if self.prompts_wait() {
+        if self.prompts_wait() || self.score_round()? {
             return Ok(());
         }
         let at = |a: &Vec<Seq>, id: u64| a.iter().position(|s| s.id == id);
-        let cands: Vec<(u64, usize)> = self.active.iter().filter(|s| s.prefilling).map(|s| (s.id, s.done)).collect();
+        let cands: Vec<(u64, usize)> = self.active.iter().filter(|s| s.prefilling && s.scored.is_none()).map(|s| (s.id, s.done)).collect();
         let mut picks = self.fill(&cands, self.be.chunk())?;
         // (the pages of a later one may have been taken from an earlier one, which went back to wait)
         let slots = self.free.is_some();
@@ -5423,6 +5504,117 @@ impl<B: ModelStep> Sched<B> {
         Ok(())
     }
 
+    /// The prompt whose next chunk is read for its log-probabilities (`Seq::scored`): the oldest that is on its prompt, where it asks for them. `just`: the round
+    /// before had such a pass, and this one is the other prompts' where any wait, so that a long prompt read so leaves them turns as a plain one leaves them a
+    /// part of its passes (`beside_long`).
+    fn score_due(&self, just: bool) -> Option<u64> {
+        let ends = |id: u64| self.flight.as_ref().is_some_and(|f| f.of(id).1.is_some());
+        let mut on = self.active.iter().filter(|s| s.prefilling && !ends(s.id));
+        let first = on.next().filter(|s| s.scored.is_some())?;
+        (!just || on.all(|s| s.scored.is_some())).then_some(first.id)
+    }
+
+    /// The round's prompt pass where it is one read for log-probabilities (`score_due`), whether it was: that prompt's chunk alone, after the step in flight has landed.
+    fn score_round(&mut self) -> Result<bool> {
+        let just = std::mem::take(&mut self.scored_now);
+        if self.prompts_wait() || self.score_due(just).is_none() {
+            return Ok(false);
+        }
+        if let Some(f) = self.flight.take() {
+            self.land(f)?;
+            // (its tokens go to their requests now, not after the pass)
+            self.flush();
+        }
+        // (a sequence that ended as the step landed may have been that prompt's)
+        if let Some(id) = self.score_due(just) {
+            self.scored_now = self.score_pass(id)?;
+        }
+        Ok(self.scored_now)
+    }
+
+    /// One chunk of sequence `id`'s prompt with the head on every row (`ModelStep::score`): a plain prompt's chunk, or where other rows decode the part of one that
+    /// takes about a plain one's time (`score_part`), so that they wait about as long for it. Its tokens' log-probabilities are sent in order, those sent before it was run again left out; at the prompt's end, its first token.
+    /// False: it had no room, or was sent back for it.
+    fn score_pass(&mut self, id: u64) -> Result<bool> {
+        let at = |a: &Vec<Seq>, id: u64| a.iter().position(|s| s.id == id);
+        let Some(i) = at(&self.active, id) else { return Ok(false) };
+        let rows = self.active.iter().filter(|s| !s.prefilling && !held(s, 0)).count();
+        let plain = match self.be.one_step() && rows > 0 {
+            true => self.be.prompt_budget(rows).min(self.be.chunk().saturating_sub(rows)),
+            false => self.be.chunk(),
+        };
+        let budget = if rows > 0 { (plain * self.score_part / 8).max(SCORED_LEAST).min(plain) } else { plain };
+        let done = self.active[i].done;
+        let n = self.snap_cut(done, (self.active[i].tokens.len() - done).min(budget).min(self.prompt_cap(budget)));
+        if n == 0 || !self.ensure_pages(id, done + n)? {
+            return Ok(false);
+        }
+        // (the room may have been taken from a sequence before it in the list)
+        let Some(i) = at(&self.active, id) else { return Ok(false) };
+        let (end, len) = (done + n, self.active[i].tokens.len());
+        let procs = if end == len { vec![self.active[i].sampler.proc()] } else { Vec::new() };
+        // (a draft head reads this pass's rows as any prompt's, for its keys to have no holes; and the time to the next step's landing is not a round's)
+        self.tell_following(if self.heads > 0 && self.active[i].silent < SILENT { Following::Landed } else { Following::Not });
+        self.round_from = None;
+        let s = &self.active[i];
+        let job = PrefillJob { pages: &s.pages, start: done, tokens: &s.tokens[done..end], last: end == len };
+        let next = &s.tokens[done + 1..(end + 1).min(len)];
+        let (t, t0) = (std::time::Instant::now(), crate::monitor::clock());
+        self.be.procs(procs);
+        let got = self.be.score(&job, next, s.reply.params.prompt_logprobs.unwrap_or(0), self.rows.is_some())?;
+        let took = t.elapsed().as_nanos() as u64;
+        if self.trace {
+            eprintln!(
+                "sched {:.4} pass from {t0:.4} of sequence {id}, {n} tokens, each row's log-probabilities, {:.1} ms; {} active, {} waiting",
+                crate::monitor::clock(),
+                took as f64 / 1e6,
+                self.active.len(),
+                self.waiting.len()
+            );
+        }
+        // (the next piece goes by this one's: where the head costs more than in the pass before it, one piece is longer than it should be)
+        if n >= SCORED_LEAST {
+            self.score_part = eighths_without(got.head.as_nanos() as f64, took as f64);
+        }
+        self.stepped(took, n, 0, 0);
+        self.stats.prefill_ns += took;
+        self.stats.pass_ns += took;
+        self.stats.pass_tokens += n as u64;
+        self.stats.prefill_rounds += 1;
+        self.pass_tokens = n;
+        // (as after any prompt pass: what it could not store exactly sends the sequence back, its figures not used)
+        let hit = self.after_step()?;
+        self.take_back(&hit)?;
+        if hit.contains(&id) {
+            return Ok(true);
+        }
+        let Some(i) = at(&self.active, id) else { return Ok(true) };
+        self.active[i].done = end;
+        self.tell(i);
+        self.publish(i)?;
+        if let Some(r) = self.rows.as_mut() {
+            r.extend(got.rows.into_iter().map(|w| (id, w, None)));
+        }
+        let s = &mut self.active[i];
+        let (sent, had) = (s.scored.unwrap_or(0), done + got.lps.len());
+        self.pending.extend(got.lps.into_iter().skip(sent.saturating_sub(done)).map(|lp| (s.out.clone(), Ev::Lp(lp))));
+        s.scored = (end < len).then_some(sent.max(had));
+        let mut ended = None;
+        if let Some(sample) = got.sample {
+            s.prefilling = false;
+            self.mark_prompt(i)?;
+            let (tok, lp) = self.pick(i, sample, 0)?;
+            ended = self.accept(i, tok, lp).map(|f| (id, f));
+        }
+        if self.heads > 0 {
+            self.follow(&[(id, done)], ended.as_slice(), false)?;
+        }
+        if let (Some((_, f)), Some(i)) = (ended, at(&self.active, id)) {
+            self.finish(i, f)?;
+        }
+        Ok(true)
+    }
+
     /// A round as one step (`ModelStep::one_step`): a token for every sequence that is decoding and, in the same pass, chunks of the prompts of those still on theirs, the oldest first: as
     /// many tokens as the backend takes beside those rows (`prompt_budget`; with no row decoding, a chunk's). The first prompt's chunk is cut to that; a later prompt joins only with its whole
     /// rest, as in `prefill_step`. A sequence that is decoding gets a token every round whatever prompts come in, and a prompt's first token does not wait for a decode step between its chunks.
@@ -5445,6 +5637,7 @@ impl<B: ModelStep> Sched<B> {
             let f = self.flight.take().expect("a step in flight");
             self.land(f)?;
         }
+        self.score_round()?;
         // (one sequence alone, decoding, with no step in flight and no prompt to run or let in: its step may be a drafting round, `draft_step`; one whose drafts
         // ride in its row, `rides`, needs none)
         let lone = match &self.active[..] {
@@ -5516,7 +5709,7 @@ impl<B: ModelStep> Sched<B> {
         // the request's thread's to move, and one read again after the rows are given their room could let in a row that has none)
         let free: Vec<u64> = self.active.iter().filter(|s| !held(s, ahead(&self.flight, s.id).1.is_some() as usize)).map(|s| s.id).collect();
         let decoding = |f: &Option<Flight>, s: &Seq| (!s.prefilling || ahead(f, s.id).1.is_some()) && !ends(f, s) && free.contains(&s.id);
-        let prompting = |f: &Option<Flight>, s: &Seq| s.prefilling && ahead(f, s.id).1.is_none();
+        let prompting = |f: &Option<Flight>, s: &Seq| s.prefilling && s.scored.is_none() && ahead(f, s.id).1.is_none();
         let ids: Vec<u64> = self.active.iter().filter(|s| decoding(&self.flight, s)).map(|s| s.id).collect();
         for id in ids {
             let Some(s) = self.active.iter().find(|s| s.id == id) else { continue };
@@ -5534,7 +5727,7 @@ impl<B: ModelStep> Sched<B> {
             .map(|s| Riding { id: s.id, after: ahead(&self.flight, s.id).1, ..Default::default() })
             .collect();
         // (as many prompts as a pass of prompts takes: with the rows that are decoding they are no more than the sequences the scheduler runs at once, which the step's head holds)
-        let cands: Vec<(u64, usize)> = match self.prompts_wait() {
+        let cands: Vec<(u64, usize)> = match self.prompts_wait() || self.scored_now {
             true => Vec::new(),
             false => self.active.iter().filter(|s| prompting(&self.flight, s)).map(|s| (s.id, s.done + ahead(&self.flight, s.id).0)).collect(),
         };
@@ -5782,14 +5975,7 @@ impl<B: ModelStep> Sched<B> {
             true if behind && on_device && plan.rows.iter().any(|r| read(r.id)) => Following::Behind,
             true => Following::Landed,
         };
-        if self.heads > 0 {
-            self.be.following(how);
-        }
-        match how {
-            Following::Later => self.trial.launched(),
-            // (the backend keeps no rows for later past such a step)
-            _ => drop(self.trial.end()),
-        }
+        self.tell_following(how);
         // (what each sampled row asks of the step beside its token: its candidates (of the row its draw sees where the request changes it: what is put on it, `procs`), and the total
         // of that row's weights a draw with no top-k takes, or the model's row's sum of exponentials for log-probabilities)
         let (mut procs, mut asks) = (Vec::with_capacity(sampled.len()), Vec::with_capacity(sampled.len()));
@@ -5994,6 +6180,18 @@ impl<B: ModelStep> Sched<B> {
         self.stats.after_ns += tc.elapsed().as_nanos() as u64;
         self.wrote = now.elapsed();
         Ok(())
+    }
+
+    /// The step told what the draft head does with the rows of the pass to come (`ModelStep::following`): before every pass, a prompt's own too.
+    fn tell_following(&mut self, how: Following) {
+        if self.heads > 0 {
+            self.be.following(how);
+        }
+        match how {
+            Following::Later => self.trial.launched(),
+            // (the backend keeps no rows for later past such a step)
+            _ => drop(self.trial.end()),
+        }
     }
 
     /// How many tokens the draft head is to guess for each sequence that decodes in the next step (`draft::ahead`), after a step that landed with `ended` at their end: by what was kept of its
@@ -6288,6 +6486,9 @@ pub(crate) mod tests {
         pub adapters: u32,
         /// Adapter versions let go (`adapter_drop`).
         pub gone: Vec<u32>,
+        /// It makes a prompt's log-probabilities in its passes (`ModelStep::score`), and those passes: where each begins and its tokens.
+        pub scores: bool,
+        pub scored: Vec<(usize, usize)>,
         /// It takes a prompt's images (`ModelStep::images`); its tokens are its prompt's alone, so what tells two images apart is the cache's scope.
         pub sees: bool,
         /// Its rows may carry drafts (`ModelStep::rides`), this many rows a step at most, and it repeats what it read (`echo_of`): 0, neither.
@@ -6300,6 +6501,14 @@ pub(crate) mod tests {
         r[token as usize] = 10.0;
         r[token as usize + 1] = 5.0;
         r
+    }
+
+    /// What a made-up model's pass over `toks` from `start` on gives where it is read for the log-probabilities of the tokens after its rows (`ModelStep::score`).
+    fn scored_of(toks: &[u32], start: usize, sample: Option<Sample>, next: &[u32], k: usize, words: bool) -> Scored {
+        assert!(next.len() == toks.len() - start - sample.is_some() as usize, "{} tokens after the rows from {start} of {}", next.len(), toks.len());
+        let rows: Vec<Vec<f32>> = (0..next.len()).map(|j| row_of(next_of(&toks[..start + j + 1]))).collect();
+        let lps = rows.iter().zip(next).map(|(r, &t)| logprobs_of(r, t, k, None)).collect();
+        Scored { sample, lps, rows: if words { rows } else { Vec::new() }, head: Default::default() }
     }
 
     /// How far back a made-up model that repeats what it read looks (`echo_of`).
@@ -6395,6 +6604,8 @@ pub(crate) mod tests {
                 others: None,
                 adapters: 0,
                 gone: Vec::new(),
+                scores: false,
+                scored: Vec::new(),
                 sees: false,
                 rides: 0,
             }
@@ -6514,6 +6725,14 @@ pub(crate) mod tests {
                 self.rows = vec![row_of(s.token)];
             }
             Ok(sample)
+        }
+        fn scores(&self) -> std::result::Result<(), &'static str> {
+            self.scores.then_some(()).ok_or("this made-up model scores no prompt")
+        }
+        fn score(&mut self, job: &PrefillJob, next: &[u32], k: usize, words: bool) -> Result<Scored> {
+            self.scored.push((job.start, job.tokens.len()));
+            let sample = self.prefill(job.pages, job.start, job.tokens, job.last)?;
+            Ok(scored_of(&self.read(job.pages, job.start + job.tokens.len()), job.start, sample, next, k, words))
         }
         fn prefill_rows(&self) -> usize {
             self.batch
@@ -7633,6 +7852,45 @@ pub(crate) mod tests {
                 continue;
             }
             assert!(rounds > 0 && kept > 0 && kept < drafted, "{rounds} rounds, {kept} of {drafted} kept");
+        }
+    }
+
+    /// A prompt read for its log-probabilities in passes of its own (`score_pass`) is a prompt like any other to a draft head: it reads each row once and in order (the fake holds that), and the
+    /// same guesses are kept in the reply and in the conversation's next turn as where nothing was asked of the prompt; at once too, where every second request asks, no request lacks a row.
+    #[test]
+    fn a_draft_head_reads_the_rows_of_a_prompt_scored_in_its_own_passes() {
+        for overlap in [false, true] {
+            let served = |asks: bool| {
+                let mut f = riding(4, 512, 64, 32);
+                (f.head, f.overlap, f.scores) = (2, overlap, true);
+                let mut s = Sched::new(f, 4).overlapping(overlap);
+                s.heads_most(Some(2));
+                let ask = |scored: bool| {
+                    let params = Params { temperature: 0.0, prompt_logprobs: scored.then_some(0), ..Params::default() };
+                    Reply { params, ..reply(40) }
+                };
+                // (longer than two chunks, so that the scored passes are several)
+                let first = prompt(31, 150);
+                let rx = add_reply(&mut s, first.clone(), ask(asks));
+                run(&mut s);
+                assert_eq!(collect(&rx), (echoed(&first, 40), Finish::Length), "scored {asks}, launched ahead {overlap}");
+                let next: Vec<u32> = first.iter().copied().chain(echoed(&first, 40)).chain(prompt(7, 12)).collect();
+                let rx = add_reply(&mut s, next.clone(), ask(false));
+                run(&mut s);
+                assert_eq!(collect(&rx), (echoed(&next, 40), Finish::Length), "the next turn, scored {asks}, launched ahead {overlap}");
+                let alone = s.stats.drafts;
+                let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 41, 20 + 45 * k as usize)).collect();
+                let rx: Vec<_> = ps.iter().enumerate().map(|(k, p)| add_reply(&mut s, p.clone(), ask(asks && k % 2 == 1))).collect();
+                run(&mut s);
+                for (k, r) in rx.iter().enumerate() {
+                    assert_eq!(collect(r), (echoed(&ps[k], 40), Finish::Length), "request {k}, scored {asks}, launched ahead {overlap}");
+                }
+                assert_eq!((s.stats.follow_lost, s.be.scored.is_empty()), (0, !asks));
+                (alone, s.be.follows.iter().sum::<usize>())
+            };
+            let (plain, scored) = (served(false), served(true));
+            assert!(plain.0[2] > 0, "no guess was kept");
+            assert_eq!(scored, plain, "launched ahead {overlap}: the guesses and the rows the head read");
         }
     }
 
@@ -10097,6 +10355,140 @@ pub(crate) mod tests {
         let mut f = SlotFake::new(2, 256, 16);
         (f.one_step, f.batch) = (true, 2);
         check(&mut Sched::new(f, 2), &p, false, "slots");
+        // (a step that makes them in the prompt's own passes: the same figures and tokens, each pass a chunk of the prompt with the head on its rows, the prompt read
+        // whole each time though the cache holds it; and asked to read them a step a token, it does)
+        let chunks: Vec<(usize, usize)> = vec![(0, 32), (32, 8)];
+        for one_step in [false, true] {
+            let mut f = Fake::new(64, 32);
+            (f.scores, f.one_step, f.batch) = (true, one_step, 8);
+            let mut s = Sched::new(f, 4);
+            check(&mut s, &p, false, &format!("own passes, one_step {one_step}"));
+            assert_eq!(s.be.scored, [&chunks[..], &chunks[..]].concat());
+            let mut f = Fake::new(64, 32);
+            (f.scores, f.one_step, f.batch) = (true, one_step, 8);
+            let mut s = Sched::new(f, 4).scoring_by_steps(true);
+            check(&mut s, &p, false, &format!("own passes not asked for, one_step {one_step}"));
+            assert!(s.be.scored.is_empty());
+            let mut f = SlotFake::new(2, 256, 16);
+            (f.scores, f.one_step, f.keeps, f.batch) = (true, one_step, true, 2);
+            let mut s = Sched::new(f, 2);
+            check(&mut s, &p, false, &format!("slots, own passes, one_step {one_step}"));
+            assert_eq!(s.be.scored, [(0, 16), (16, 16), (32, 8), (0, 16), (16, 16), (32, 8)]);
+        }
+    }
+
+    /// A request for `p` greedily, its prompt's log-probabilities asked for where `lps`, `max` tokens of reply.
+    fn ask_scored<B: ModelStep>(s: &mut Sched<B>, p: &[u32], lps: bool, max: usize) -> (Receiver<Ev>, Arc<AtomicU32>) {
+        let ((tx, rx), cached) = (channel(), Arc::new(AtomicU32::new(0)));
+        s.submit(Submit {
+            prompt: p.to_vec(),
+            reply: Reply { params: Params { temperature: 0.0, prompt_logprobs: lps.then_some(1), ..Params::default() }, ..reply(max) },
+            out: tx,
+            abort: Arc::new(AtomicBool::new(false)),
+            resumed: Default::default(),
+            cached: cached.clone(),
+            created: Default::default(),
+            salt: 0,
+            pin: 0,
+            priority: 0,
+            key: 0,
+            images: Vec::new(),
+        });
+        (rx, cached)
+    }
+
+    /// A finished request's log-probabilities and tokens.
+    fn collect_both(rx: &Receiver<Ev>) -> (Vec<Lp>, Vec<u32>) {
+        let (mut lps, mut toks) = (Vec::new(), Vec::new());
+        loop {
+            match rx.recv().expect("the sequence ends") {
+                Ev::Lp(l) => lps.push(l),
+                Ev::Token(t) => toks.push(t),
+                Ev::Progress(_) => {}
+                Ev::End(f) => {
+                    f.expect("no error");
+                    return (lps, toks);
+                }
+            }
+        }
+    }
+
+    /// What a prompt's own log-probabilities are to be on the made-up models.
+    fn lps_of(p: &[u32]) -> Vec<Lp> {
+        (1..p.len()).map(|at| logprobs_of(&row_of(next_of(&p[..at])), p[at], 1, None)).collect()
+    }
+
+    /// A prompt whose log-probabilities are made in its own passes runs alone in them, a chunk a round: a sequence that is decoding has a token every round
+    /// meanwhile, and a short prompt that comes after it is read between its passes, as beside a plain long prompt, not after all of them.
+    #[test]
+    fn a_scored_prompt_holds_up_no_other_request() {
+        for one_step in [false, true] {
+            let mut f = SlotFake::new(3, 1024, 32);
+            (f.scores, f.one_step, f.batch) = (true, one_step, 3);
+            let mut s = Sched::new(f, 3);
+            let (run_p, long, short) = (prompt(1, 20), prompt(2, 300), prompt(3, 20));
+            let (running, _) = ask_scored(&mut s, &run_p, false, 60);
+            s.tick().unwrap();
+            s.tick().unwrap();
+            let (scored, _) = ask_scored(&mut s, &long, true, 4);
+            s.tick().unwrap();
+            let (after, _) = ask_scored(&mut s, &short, false, 4);
+            // (events are sent by a thread of their own, so the rounds are counted by what the step ran; a step of two passes may leave a round without its decode
+            // step after a prompt was let in, `MAX_SKIPS`)
+            let (mut most, mut idle) = (0, 0);
+            while !s.be.begun.contains(&short[0]) {
+                let (steps, passes) = (s.be.steps.len(), s.be.scored.len());
+                s.tick().unwrap();
+                idle += (s.be.steps.len() == steps) as usize;
+                assert!(s.be.scored.len() <= passes + 1, "two passes of the scored prompt in a round");
+                most += 1;
+            }
+            assert!(
+                idle <= if one_step { 0 } else { MAX_SKIPS as usize },
+                "{idle} rounds without a token for the sequence that is decoding (one_step {one_step})"
+            );
+            assert!(most <= 3, "the short prompt began {most} rounds after it came (one_step {one_step})");
+            assert!(s.be.scored.len() < 10, "the scored prompt is still on its passes");
+            run(&mut s);
+            assert_eq!(collect(&running).0, reference(&run_p, 60));
+            assert_eq!(collect(&after).0, reference(&short, 4));
+            assert_eq!(collect_both(&scored), (lps_of(&long), reference(&long, 4)), "one_step {one_step}");
+            assert_eq!(s.be.scored.iter().map(|x| x.1).sum::<usize>(), long.len());
+        }
+    }
+
+    /// The part of a plain chunk that a scored prompt has beside rows that decode is what its last pass took without its head, rounded down, never none of it.
+    #[test]
+    fn a_scored_chunk_is_as_long_as_a_plain_one() {
+        for (head, took, eighths) in [(0.0, 100.0, 8), (25.0, 100.0, 6), (26.0, 100.0, 5), (50.0, 100.0, 4), (99.0, 100.0, 1), (100.0, 100.0, 1), (0.0, 0.0, 8)]
+        {
+            assert_eq!(eighths_without(head, took), eighths, "{head} of {took}");
+        }
+    }
+
+    /// A sequence sent back to wait while its prompt is read for its log-probabilities runs the prompt again from its start and sends each of them once, in order;
+    /// and what its passes wrote is in the cache for the next request with the same prompt.
+    #[test]
+    fn a_scored_prompt_sent_back_sends_each_figure_once() {
+        for one_step in [false, true] {
+            let mut f = Fake::new(64, 32);
+            (f.scores, f.one_step, f.batch) = (true, one_step, 8);
+            let mut s = Sched::new(f, 4);
+            let p = prompt(5, 150);
+            let (rx, _) = ask_scored(&mut s, &p, true, 5);
+            s.tick().unwrap();
+            s.tick().unwrap();
+            assert_eq!((s.active[0].done, s.active[0].scored), (64, Some(64)));
+            s.preempt(0, false, Sent::Room).unwrap();
+            run(&mut s);
+            assert_eq!(s.stats.preempted, 1);
+            assert_eq!(s.be.scored.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 32, 0, 32, 64, 96, 128], "one_step {one_step}");
+            let got = collect_both(&rx);
+            assert_eq!(got, (lps_of(&p), reference(&p, 5)), "one_step {one_step}");
+            let (rx, cached) = ask_scored(&mut s, &p, false, 5);
+            run(&mut s);
+            assert_eq!((collect(&rx).0, cached.load(Relaxed)), (reference(&p, 5), 144), "the next request finds the prompt's blocks");
+        }
     }
 
     /// The step is told each sequence's prompt length as it takes a slot (`ModelStep::prompt_len`), before its first chunk: the request's whole prompt,
@@ -10135,20 +10527,22 @@ pub(crate) mod tests {
             }
         };
         let p: Vec<u32> = (0..40u32).map(|i| 1 + (i * 37 + 11) % 2000).collect();
-        let mut f = SlotFake::new(1, 256, 16);
-        f.keeps = true;
-        let mut s = Sched::new(f, 1);
-        // (a prompt of three chunks: told once, its 40 tokens, in the one slot)
-        let first = ask(&mut s, &p, None);
-        assert_eq!(s.be.told, [(0, 40)]);
-        // (the prompt's log-probabilities asked: one token is its prompt pass and 39 run a step each, and the step is told all 40)
-        let scored = ask(&mut s, &p, Some(1));
-        assert_eq!((scored == first, &s.be.told[1..]), (true, &[(0, 40)][..]));
-        // (the next turn, the first with its reply and three tokens more: its own prompt's length, though it goes on in the kept slot)
-        let next: Vec<u32> = p.iter().chain(&first).copied().chain([7, 8, 9]).collect();
-        ask(&mut s, &next, None);
-        assert_eq!(s.be.told.last(), Some(&(0, p.len() + first.len() + 3)));
-        assert!(s.be.told.len() >= 3, "{:?}", s.be.told);
+        for scores in [false, true] {
+            let mut f = SlotFake::new(1, 256, 16);
+            (f.keeps, f.scores) = (true, scores);
+            let mut s = Sched::new(f, 1);
+            // (a prompt of three chunks: told once, its 40 tokens, in the one slot)
+            let first = ask(&mut s, &p, None);
+            assert_eq!(s.be.told, [(0, 40)]);
+            // (the prompt's log-probabilities asked: one token is its prompt pass and 39 run a step each, or its own passes make them, and the step is told all 40)
+            let scored = ask(&mut s, &p, Some(1));
+            assert_eq!((scored == first, &s.be.told[1..]), (true, &[(0, 40)][..]));
+            // (the next turn, the first with its reply and three tokens more: its own prompt's length, though it goes on in the kept slot)
+            let next: Vec<u32> = p.iter().chain(&first).copied().chain([7, 8, 9]).collect();
+            ask(&mut s, &next, None);
+            assert_eq!(s.be.told.last(), Some(&(0, p.len() + first.len() + 3)));
+            assert!(s.be.told.len() >= 3, "{:?}", s.be.told);
+        }
     }
 
     /// Every token of a request that asks for log-probabilities comes with its own (an `Ev::Lp` before it, the end-of-sequence token's before the end), from the row as the model made it (the same on the
@@ -10395,6 +10789,9 @@ pub(crate) mod tests {
         pub window: usize,
         pub chunk: usize,
         pub batch: usize,
+        /// It makes a prompt's log-probabilities in its passes (`ModelStep::score`), and those passes: where each begins and its tokens.
+        pub scores: bool,
+        pub scored: Vec<(usize, usize)>,
         /// Slots emptied (`release`), passes of several prompts, decode steps by their rows, and the most slots in use at once.
         pub emptied: usize,
         pub batches: usize,
@@ -10630,6 +11027,8 @@ pub(crate) mod tests {
                 snaps: Default::default(),
                 lost: 0,
                 removed: Vec::new(),
+                scores: false,
+                scored: Vec::new(),
                 name_cap: None,
                 name_order: VecDeque::new(),
                 hosting: false,
@@ -10920,6 +11319,14 @@ pub(crate) mod tests {
                 self.rows = vec![row_of(s.token)];
             }
             Ok(s)
+        }
+        fn scores(&self) -> std::result::Result<(), &'static str> {
+            self.scores.then_some(()).ok_or("this made-up model scores no prompt")
+        }
+        fn score(&mut self, job: &PrefillJob, next: &[u32], k: usize, words: bool) -> Result<Scored> {
+            self.scored.push((job.start, job.tokens.len()));
+            let sample = self.prefill(job.pages, job.start, job.tokens, job.last)?;
+            Ok(scored_of(&self.rooms[job.pages[0] as usize], job.start, sample, next, k, words))
         }
         fn prefill_rows(&self) -> usize {
             self.batch

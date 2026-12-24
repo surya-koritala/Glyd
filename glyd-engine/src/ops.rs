@@ -1133,8 +1133,11 @@ mod sig {
         fn _exit(code: i32) -> !;
     }
     extern "C" fn on_term(_: i32) {
-        // the first SIGTERM starts the drain (the watcher thread sees the count); a second leaves at once
-        if SIGNALS.fetch_add(1, Relaxed) >= 1 {
+        // the first SIGTERM starts the drain (the watcher thread is woken); a second leaves at once
+        if SIGNALS.fetch_add(1, Relaxed) == 0 {
+            #[cfg(unix)]
+            super::bell::ring(super::bell::END.load(Relaxed));
+        } else {
             // (the Unix socket a server listens on is taken away first: `lstat` and `unlink`, which are async-signal-safe)
             #[cfg(unix)]
             crate::server::unix::remove_ours();
@@ -1143,10 +1146,56 @@ mod sig {
         }
     }
     pub fn install() {
-        // SAFETY: SIGTERM's handler does nothing but an atomic add and _exit.
+        // SAFETY: SIGTERM's handler does nothing but an atomic add, a write to a pipe (`bell`) and _exit.
         unsafe {
             signal(15, on_term as *const () as usize);
         }
+    }
+}
+
+/// What wakes the thread that waits for SIGTERM: a pipe of the process's own, which the handler writes the process's number to. A thread that looked at the
+/// count every 50 ms woke the processor twenty times a second for as long as an idle server ran.
+#[cfg(unix)]
+mod bell {
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::sync::atomic::AtomicI32;
+
+    /// The end the handler writes to, open as long as the process runs; -1 before there is one, and where the process has no file left for a pipe.
+    pub static END: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" {
+        fn write(fd: i32, bytes: *const u8, n: usize) -> isize;
+        fn getpid() -> i32;
+    }
+
+    /// A pipe: the end to wait on, and the end to ring at, which is never closed.
+    pub fn make() -> std::io::Result<(std::io::PipeReader, i32)> {
+        let (reads, writes) = std::io::pipe()?;
+        Ok((reads, writes.into_raw_fd()))
+    }
+
+    /// Called in the signal's handler, once: four bytes into an empty pipe, which has room for them, so nothing waits and errno stays as it was.
+    pub fn ring(end: i32) {
+        if end >= 0 {
+            // SAFETY: getpid(2) and write(2) are async-signal-safe; four bytes of this call's own, to a file that is never closed.
+            unsafe {
+                let me = getpid().to_ne_bytes();
+                let _ = write(end, me.as_ptr(), me.len());
+            }
+        }
+    }
+
+    /// Returns true at the ring, however long that takes; false where the pipe cannot be read. (A child between its fork and its exec has the handler and the
+    /// pipe still: what a signal to it writes is its own number, and not this process's end.)
+    pub fn wait(mut on: std::io::PipeReader) -> bool {
+        let mut who = [0u8; 4];
+        while on.read_exact(&mut who).is_ok() {
+            if u32::from_ne_bytes(who) == std::process::id() {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1172,9 +1221,19 @@ pub fn drain_on_sigterm(life: Arc<Life>, delay: Duration, bound: Duration, then:
     if !first {
         return;
     }
+    #[cfg(unix)]
+    let bell = bell::make().ok().map(|(on, end)| {
+        bell::END.store(end, Relaxed);
+        on
+    });
     sig::install();
     std::thread::spawn(move || {
-        while SIGNALS.load(Relaxed) == 0 {
+        #[cfg(unix)]
+        let rung = bell.is_some_and(bell::wait);
+        #[cfg(not(unix))]
+        let rung = false;
+        // (no pipe to wait on, or a system without one: the count is looked at)
+        while !rung && SIGNALS.load(Relaxed) == 0 {
             std::thread::sleep(Duration::from_millis(50));
         }
         if !delay.is_zero() {
@@ -1739,6 +1798,26 @@ mod tests {
         assert_eq!(parse_smi("0, 1024, 16376\n1, 0, 24564\n"), [(0, 1024 << 20, 16376 << 20), (1, 0, 24564 << 20)]);
         assert!(parse_smi("No devices were found\n").is_empty());
         assert!(parse_smi("").is_empty());
+    }
+
+    /// The thread that waits for SIGTERM sleeps until the handler rings, and a ring with another process's number (a child's, before its exec) is not its own.
+    #[cfg(unix)]
+    #[test]
+    fn the_wait_for_sigterm_ends_at_the_ring_and_not_before() {
+        let (on, end) = super::bell::make().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waits = std::thread::spawn(move || tx.send(super::bell::wait(on)).unwrap());
+        let still = || rx.recv_timeout(Duration::from_millis(150)).is_err();
+        assert!(still(), "nothing rang");
+        // SAFETY: the pipe's own end, open for the length of the test; `ManuallyDrop` leaves it to `ring`.
+        let mut other = std::mem::ManuallyDrop::new(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(end) });
+        std::io::Write::write_all(&mut *other, &(std::process::id() + 1).to_ne_bytes()).unwrap();
+        assert!(still(), "another process's ring");
+        super::bell::ring(end);
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "the ring");
+        waits.join().unwrap();
+        super::bell::ring(-1);
+        std::mem::ManuallyDrop::into_inner(other);
     }
 
     /// A drain takes no new request, lets the ones in flight end, and says how many did not within its bound.

@@ -78,6 +78,7 @@ for c in "$@"; do
         wait "$server" 2> /dev/null || true
         if [ "$status" = 3 ] && [ "$again" -lt 4 ]; then
             again=$((again + 1))
+            echo "     $c at $level through serve, start $start: made again ($again of 4)"
             continue
         fi
         if [ "$status" != 0 ]; then
@@ -85,7 +86,7 @@ for c in "$@"; do
             tail -40 "$log"
             exit 1
         fi
+        echo "ok   $c at $level through serve, start $start: $tokens tokens$([ "$again" = 0 ] || echo ", at the $((again + 1)). try")"
         passed=$start again=0
-        echo "ok   $c at $level through serve, start $start: $tokens tokens"
     done
 done

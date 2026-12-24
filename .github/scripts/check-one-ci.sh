@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # One workflow for pull requests, pushes and timers: a pull request, a merge-queue entry or a push to a branch starts one run, of ci.yml (named CI), and
 # nothing else. Fails when
-#   - a file under .github/workflows is not one of the five that may be there (ci.yml; release.yml, a release from a version tag or by hand; runners.yml,
-#     the AWS runners' scaler and image; Starlings' starlings-ci.yml and starlings-candidate.yml, another project's) or a reusable piece that starts on
-#     nothing itself (`on: workflow_call` alone) and that one of the five calls (`uses: ./.github/workflows/FILE`);
+#   - a file under .github/workflows is not one of the six that may be there (ci.yml; release.yml, a release from a version tag or by hand; runners.yml,
+#     the AWS runners' scaler and image; codeql.yml, the security scan, once a day; Starlings' starlings-ci.yml and starlings-candidate.yml, another
+#     project's) or a reusable piece that starts on nothing itself (`on: workflow_call` alone) and that one of the six calls
+#     (`uses: ./.github/workflows/FILE`);
 #   - any file but ci.yml starts on pull_request, pull_request_target, merge_group, workflow_run or a push to a branch (a push of tags alone is a release's,
 #     and may);
 #   - ci.yml is not named CI.
@@ -11,7 +12,7 @@
 # Run by ci.yml's Checks job (with the fork guard's lint); by hand: bash .github/scripts/check-one-ci.sh [FILES]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-allowed="ci.yml release.yml runners.yml starlings-ci.yml starlings-candidate.yml"
+allowed="ci.yml release.yml runners.yml codeql.yml starlings-ci.yml starlings-candidate.yml"
 fail=0
 if [ $# -eq 0 ]; then
   shopt -s nullglob dotglob

@@ -5695,7 +5695,7 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                 // (the most likeliest tokens a place's log-probabilities may list: `--max-logprobs`)
                 ("max_logprobs", Value::from(max_logprobs() as u64)),
                 // (whether a request's reply is the same bits alone, beside others and going on from the cache: `--exact-replies`)
-                ("exact_replies", Value::Bool(crate::dynamic::exact())),
+                ("exact_replies", Value::Bool(crate::dynamic::exact_held())),
             ]),
         ),
         (
@@ -5857,7 +5857,7 @@ pub(crate) fn fingerprint_json(sh: &Shared) -> String {
 /// special tokens it names, the default sampling, the operator's defaults for the chat template (thinking, the other template arguments, the table from an effort to
 /// arguments), GLYD_ENGINE_BATCH_PREFILL, and exact replies where they are on (`--exact-replies`). Nothing of a run is in it: no time, port, name or tag the model was started under, or GPU ordinal.
 fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
-    fingerprint_with(sh, info, crate::dynamic::exact())
+    fingerprint_with(sh, info, crate::dynamic::exact_held())
 }
 
 /// `fingerprint_of` with exact replies (`--exact-replies`) on or off, whatever the process says.
