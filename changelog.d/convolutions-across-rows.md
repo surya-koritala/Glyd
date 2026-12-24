@@ -1,0 +1,1 @@
+- Long prompts are read faster on GeForce RTX 40 cards, the L4 and the L40S by models with short convolutions, LFM3 and Nemotron-H among them: a convolution runs over a pass's rows side by side instead of one after another. Replies do not change.
