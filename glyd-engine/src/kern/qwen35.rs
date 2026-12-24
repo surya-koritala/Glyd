@@ -76,7 +76,9 @@ pub(crate) fn noted_bytes(nk: usize, nv: usize) -> usize {
 /// states are written after `keep` of them all (0: not); the ring has `ring` rows.
 pub(crate) fn held_word(first: usize, held: usize, rows: usize, keep: usize, ring: usize) -> u64 {
     debug_assert!(held <= HELD && held + rows <= ring && ring < 256 && first < ring && keep <= held + rows);
-    (first | held << 8 | rows << 16 | keep << 24 | ring << 32) as u64
+    // (in 64 bits whatever the computer's own word: the fit calculator is this crate on a 32-bit one)
+    let at = |v: usize, bit: u32| (v as u64) << bit;
+    first as u64 | at(held, 8) | at(rows, 16) | at(keep, 24) | at(ring, 32)
 }
 
 /// Qwen3.5's kernels with typed launches.
