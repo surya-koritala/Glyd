@@ -76,7 +76,7 @@ pub struct ConfigNemotronH {
     pub moe: MoeDims,
     /// Each layer's own count of experts, their width inside and how many a token takes (`MoeLayer`); None where the layer is not a mixture of experts.
     pub moe_layers: Vec<Option<MoeLayer>>,
-    /// The layers of the MTP head (`mtp.*`), which this engine does not load.
+    /// The layers of the draft head (`mtp.*`), which the engine loads where a run drafts with it (`dynamic::nemotron::load_drafting`), by its description.
     pub mtp_layers: usize,
     /// What the tensor names of the layers, the embedding and the final norm begin with.
     pub prefix: &'static str,
@@ -91,7 +91,7 @@ const WRAPPED: &str = "language_model.";
 /// The wrapper's parts the text model does not run: the RADIO vision tower, the norm of its features and its projector.
 const WRAPPER_PARTS: [&str; 3] = ["vision_model.", "vision_projector.", "mlp1."];
 
-/// The tensors of a checkpoint this engine does not load: the MTP head's.
+/// The tensors of a checkpoint the model alone does not read: the draft head's.
 pub fn skipped(name: &str) -> bool {
     name.starts_with("mtp.")
 }

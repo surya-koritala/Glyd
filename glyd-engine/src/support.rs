@@ -302,6 +302,10 @@ pub struct Saves {
     pub parts_last: bool,
     /// The layout of every matrix but the routed experts' at wren and hummingbird (Nemotron 3: six-bit codes, its routed experts alone at the level's).
     pub rest_at_wren: Option<crate::weights::Layout>,
+    /// The model's draft head of the joined form too, where the release holds one (`Described::joined_head`): its matrices packed as the model's are at the
+    /// level, after the model's, and its small tensors after the model's. The loader reads it where a run drafts with it, and a save made before, which holds
+    /// none, as a model without one.
+    pub heads: bool,
     /// The lossless saves no level's plan covers too (src/pack.rs `plain_plan`: the tiered layout where penguin is not a glyd-v7 save, the 12-bit and the
     /// compact layouts), made from the description, where its loader reads them as its source (the dense loader's: `pack::tests::
     /// a_dense_loaders_save_loads_as_its_source`); else they are refused.
@@ -309,7 +313,7 @@ pub struct Saves {
 }
 
 /// The plain form (`Saves`).
-const SAVED: Saves = Saves { penguin: false, by_layer: false, f32_kept: false, parts_last: false, rest_at_wren: None, plain: false };
+const SAVED: Saves = Saves { penguin: false, by_layer: false, f32_kept: false, parts_last: false, rest_at_wren: None, heads: false, plain: false };
 
 /// What a family's loader takes, as the planner reads it: every branch of `plan::sizing` that differs between families reads a field here, so a
 /// family of the same layer kinds is a row, not an edit there.
@@ -439,7 +443,7 @@ pub static TABLE: [Support; 18] = [
         // (every layer across GPUs where a development build asks for it, GLYD_TP=1: its loader slices its matrices; held on small random models, each reply
         // the one-GPU reply, its logits not to the bit)
         route: Route { bf16_twelve: true, expert_cache: ExpertCache::Release, dense_in_ram: true, across: Across::Asked, ..ONE_GPU },
-        saves: Some(SAVED),
+        saves: Some(Saves { heads: true, ..SAVED }),
         lossy: Some(Lossy { kind: Kind::Qwen35, chunk: LOSSY_CHUNK, page: 1, draft: 0, pack: None, reads: described, lossless_experts: false }),
     },
     Support {
@@ -453,7 +457,7 @@ pub static TABLE: [Support; 18] = [
         experts_in_ram_levels: &["kestrel", "linnet", "wren", "hummingbird"],
         drafts: false,
         route: ONE_GPU,
-        saves: Some(Saves { rest_at_wren: Some(crate::weights::Layout::Int6), ..SAVED }),
+        saves: Some(Saves { rest_at_wren: Some(crate::weights::Layout::Int6), heads: true, ..SAVED }),
         lossy: Some(Lossy {
             kind: Kind::NemotronH,
             chunk: LOSSY_CHUNK,
