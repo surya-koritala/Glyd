@@ -2010,6 +2010,8 @@ impl HostWeights {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuFit {
     pub context: usize,
+    /// The sequences at once, each with keys and values of its own for the context.
+    pub users: usize,
     pub weights: u64,
     pub kv: u64,
     pub own: u64,
@@ -2030,10 +2032,11 @@ impl CpuFit {
             d => format!(" (and {} more while its packs are decoded, as it loads)", crate::ui::gib(d)),
         };
         format!(
-            "{} of weights{decoding} and {} of keys and values for {} tokens in the computer's memory, {} the server's own besides, {} kept for the system (--host-margin GIB sets it)",
+            "{} of weights{decoding} and {} of keys and values for {} tokens{} in the computer's memory, {} the server's own besides, {} kept for the system (--host-margin GIB sets it)",
             crate::ui::gib(self.weights),
             crate::ui::gib(self.kv),
             self.context,
+            if self.users > 1 { format!(" for each of {} users", self.users) } else { String::new() },
             crate::ui::gib(self.own),
             crate::ui::gib(self.margin)
         )
@@ -2048,11 +2051,12 @@ pub fn cpu_fit(sh: &Shape, free: u64, asked: Option<usize>, most: usize) -> Resu
 
 /// `cpu_fit` of weights held as `held` says, for `users` sequences at once, each its own keys and values for the context (`serve --users N`).
 pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, held: HostWeights, users: usize) -> Result<CpuFit, String> {
-    let weights = held.bytes(sh);
+    let (weights, users) = (held.bytes(sh), users.max(1));
     let at = |context: usize| CpuFit {
         context,
+        users,
         weights,
-        kv: cpu_bytes(sh, context).1 * users.max(1) as u64,
+        kv: cpu_bytes(sh, context).1 * users as u64,
         own: sh.own.unwrap_or_else(|| host_own(weights)),
         margin: host_margin(),
         decoding: if held == HostWeights::Decoded { weights } else { 0 },
@@ -2060,7 +2064,7 @@ pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, held
     let want = asked.unwrap_or(crate::runtime::cpu::CPU_CTX).min(most.max(1));
     let tries: Vec<usize> = match asked {
         Some(_) => vec![want],
-        None => std::iter::once(want).chain([4096, 2048].into_iter().filter(|&c| c < want)).collect(),
+        None => std::iter::once(want).chain([4096, LEAST_HOST_CTX].into_iter().filter(|&c| c < want)).collect(),
     };
     if let Some(f) = tries.iter().map(|&c| at(c)).find(|f| f.need() <= free) {
         return Ok(f);
@@ -2069,11 +2073,22 @@ pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, held
     Err(format!("it needs {} of the computer's memory ({}); {} are free", crate::ui::gib(f.need()), f.text(), crate::ui::gib(free)))
 }
 
-/// The refusal of `name` whose CPU plan does not fit (`cpu_fit`'s `why`): `run`'s and `fit`'s words.
-pub fn cpu_refusal(name: &str, why: &str) -> crate::ui::Refusal {
+/// The shortest context `cpu_fit_at` tries by itself where none is asked for.
+const LEAST_HOST_CTX: usize = 2048;
+
+/// What helps where a plan in the computer's memory does not fit, for the context asked (`asked`; none: every one down to `LEAST_HOST_CTX` was tried) and the
+/// users: only what is less than was asked.
+fn host_advice(asked: Option<usize>, users: usize) -> String {
+    let fewer = (users > 1).then(|| format!(", fewer users (--users {})", users / 2));
+    let less = asked.filter(|&c| c > LEAST_HOST_CTX).map(|_| format!(", less context (--context {LEAST_HOST_CTX})"));
+    format!("a smaller model, more memory{}{}", fewer.unwrap_or_default(), less.unwrap_or_default())
+}
+
+/// The refusal of `name` whose CPU plan does not fit (`cpu_fit_at`'s `why`, for the context asked and the users): `run`'s, `serve`'s and `fit`'s words.
+pub fn cpu_refusal(name: &str, why: &str, asked: Option<usize>, users: usize) -> crate::ui::Refusal {
     crate::ui::Refusal::unsupported(
         format!("{name} does not fit this computer's memory: {why}"),
-        "A smaller model, more memory, or less context: --context 2048 (--host-margin GIB keeps less for the system)",
+        format!("What helps: {}; --host-margin GIB keeps less for the system", host_advice(asked, users)),
     )
 }
 
@@ -2098,7 +2113,7 @@ fn host_plan(sh: &Shape, m: &Machine, ask: Ask, metal: Option<&crate::runtime::m
         let weights = held.bytes(sh);
         let fit = match level.name {
             "hummingbird" => Err(if metal.is_some() { METAL_NO_HUMMINGBIRD } else { CPU_NO_HUMMINGBIRD }.to_string()),
-            _ => cpu_fit_at(sh, m.ram_free, ask.context, most, held, 1),
+            _ => cpu_fit_at(sh, m.ram_free, ask.context, most, held, ask.users),
         };
         Candidate {
             level: level.name,
@@ -2138,7 +2153,7 @@ fn host_plan(sh: &Shape, m: &Machine, ask: Ask, metal: Option<&crate::runtime::m
     };
     let mut notes = vec![note];
     if chosen.is_none() {
-        notes.push("nothing fits this computer's memory: a smaller model, more memory, or less context (--context 2048)".into());
+        notes.push(format!("nothing fits this computer's memory; what helps: {}", host_advice(ask.context, ask.users)));
     }
     Plan { backend, chosen, options, notes }
 }
@@ -4525,7 +4540,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
             // (the CPU backend's one level: why it does not fit, in the words `run` gives, `cli::load_cpu`)
             let cpu = machine.devices.is_empty().then(|| p.options.iter().find(|o| o.level == CPU_LEVEL).and_then(|o| o.why.clone())).flatten();
             match cpu {
-                Some(why) => cpu_refusal(&name, &why),
+                Some(why) => cpu_refusal(&name, &why, context, users),
                 None => Refusal::unsupported(
                     format!("{name} does not fit this machine at any level {} runs", fam.name),
                     "A smaller model, more memory, or less context: --context 4096",
@@ -4839,6 +4854,15 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
     }
 }
 
+/// A model's name or path as a word of a command: in quotes only where a shell would read it otherwise. A Windows path's separators are a path's own, not a
+/// shell's, and so is the ~ inside a short name (`RUNNER~1`), which means the home folder only as a word's first character.
+fn shell_word(word: &str) -> String {
+    match !word.starts_with('~') && word.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-:@+\\~".contains(ch)) {
+        true => word.to_string(),
+        false => format!("'{}'", word.replace('\'', "'\\''")),
+    }
+}
+
 /// The commands that run a plan as `fit` planned it (#194): the server's on one computer, the cluster's where the machines are a cluster's
 /// (`Machine::cluster`), and the Helm chart's values for one pod. Each names the level, the context and the users of the plan, and the GPUs and the
 /// cuts where the plan spreads the model over several GPUs of one computer, so that what loads is the plan and not what a later look at the
@@ -4857,12 +4881,7 @@ impl Launch {
     pub fn of(given: &str, c: &Candidate, m: &Machine) -> Option<Launch> {
         let lp = c.load.as_ref().filter(|l| l.context > 0)?;
         let model = format!("{}:{}", levels::split_tag(given).0, lp.level);
-        // (a Windows path's separators are a path's own, not a shell's: left as they are)
-        let quoted = if model.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-:@+\\".contains(ch)) {
-            model.clone()
-        } else {
-            format!("'{}'", model.replace('\'', "'\\''"))
-        };
+        let quoted = shell_word(&model);
         let base = format!("{quoted} --context {} --users {}", lp.context, lp.users);
         let list = |v: &[String]| v.join(",");
         // (the GPUs and the cuts, where the plan uses more than one of a computer's, or one that is not the first)
