@@ -14,6 +14,7 @@ pub mod encoder;
 pub(crate) mod entry;
 pub mod ernie;
 pub mod experts;
+pub mod fuse;
 pub mod gemma4;
 pub mod glm;
 pub mod head;
@@ -1396,6 +1397,8 @@ struct Part {
     logits: Buf,
     tok: Buf,
     val: Buf,
+    /// The stages its layers run as, by a pass's rows (src/dynamic/fuse.rs).
+    plans: fuse::Plans,
 }
 
 impl Part {
@@ -1433,7 +1436,8 @@ impl Part {
         let (tok, val) = (Buf::zeroed(4 * out)?, Buf::zeroed(4 * out)?);
         let mut small_sc = l.small_sc;
         small_sc.resize_with(l.small.len(), || None);
-        Ok(Part { d, mats: l.mats, f8: l.f8, moe: l.moe, small: l.small, small_sc, ram: l.ram, host: l.host, slots, logits, tok, val })
+        let plans = fuse::Plans::new(l.mats.iter().map(Mat::fused).collect());
+        Ok(Part { d, mats: l.mats, f8: l.f8, moe: l.moe, small: l.small, small_sc, ram: l.ram, host: l.host, slots, logits, tok, val, plans })
     }
 }
 
@@ -5091,6 +5095,7 @@ impl Dyn {
         // (a development build's GLYD_OP_PROBE: after each op, the slots' first rows read back; the first op that leaves a slot not finite named)
         let probe = crate::tune!("GLYD_OP_PROBE").is_some();
         let mut seen = false;
+        let plan = p.plans.of(&p.d.layers, &p.d.widths, n, fuse::Gpu { cc: self.dev.cc, sms: self.dev.sms });
         for (l, ops) in p.d.layers.iter().enumerate().take(st.layers.1).skip(st.layers.0) {
             if self.prof.is_some() {
                 self.layer.set(Some((l, layer_kind(ops))));
@@ -5099,7 +5104,11 @@ impl Dyn {
             if let Some(r) = &p.ram {
                 r.fetch(l, s)?;
             }
-            for (i, op) in ops.iter().enumerate() {
+            for stage in &plan[l] {
+                if !stage.is_alone() {
+                    return err(format!("layer {l}, operations {:?}: steps joined to a core, which no core of this engine takes", stage.ops));
+                }
+                let (i, op) = (stage.core, &ops[stage.core]);
                 if self.in_piece(&mut pc, p, l, i, op, n, pos, head)? {
                     continue;
                 }

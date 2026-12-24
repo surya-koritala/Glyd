@@ -7,6 +7,8 @@
 //! the gated delta rule (a recurrence, or in chunks for a prompt), the gated norm, the out product.
 
 use crate::dev::Buf;
+use crate::dynamic::fuse::{Level, Matrix};
+use crate::ffi::Words;
 use crate::qwen35::{Config35, Kind};
 use crate::weights::PackBuf;
 
@@ -38,6 +40,20 @@ impl Mat {
             Mat::F8(m) => m.n,
             Mat::Hb(h) => h.rows,
         }
+    }
+
+    /// Its shape and layout, as the fuse pass knows it (src/dynamic/fuse.rs).
+    pub(crate) fn fused(&self) -> Matrix {
+        let (cols, level) = match self {
+            Mat::Packed(p) => match p.pack.words {
+                Words::Tiered { tiers, .. } => (p.pack.cols as usize, Level::Blocks(tiers[0] >> 24)),
+                Words::Twelve { .. } => (p.pack.cols as usize, Level::Twelve),
+            },
+            Mat::Dense(_, _, c) => (*c, Level::Dense),
+            Mat::F8(m) => (m.k, Level::Fp8),
+            Mat::Hb(h) => (h.cols, Level::Codebook),
+        };
+        Matrix { rows: self.rows(), cols, level }
     }
 
     /// Its product's rows: the whole matrix's where this GPU holds a slice of them.
