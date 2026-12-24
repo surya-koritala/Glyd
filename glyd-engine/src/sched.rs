@@ -921,6 +921,8 @@ pub struct Stats {
     pub both: u64,
     /// Of the sequences sent back for room, those swapped to the host (`ModelStep::swap_out`) and not run again from their tokens.
     pub swapped: u64,
+    /// And those whose swap would have taken less time than running them again (`Sched::swap_pays`), and which run again all the same: the computer's memory for swaps had no room for them.
+    pub swap_no_room: u64,
     /// The prompt tokens the passes that ran prompts ran, and their time (ns): the rate a recompute is priced at (`Sched::swap_pays`).
     pub pass_tokens: u64,
     pub pass_ns: u64,
@@ -979,7 +981,7 @@ pub enum SwapMode {
 
 /// The scheduler's figures as the last round left them (one scheduler runs in a process), for the server's /stats.
 /// How many figures a scheduler leaves each round (`Sched::gauges`): the length of a context's `sched`.
-pub const FIGURES: usize = 37;
+pub const FIGURES: usize = 38;
 
 /// The figures as JSON: prompt tokens run or found in the cache, those found, sequences sent back to wait for pages, steps, rows in them, sequences running and waiting.
 pub fn stats_json() -> String {
@@ -1005,13 +1007,13 @@ pub fn stats_json_of(rt: &Context) -> String {
     // a development build's figures are all of them; a release build's are the counts a user reads
     if cfg!(feature = "dev") {
         format!(
-            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"prefix_window_lost\":{lost},\"prefix_window_lost_tokens\":{lost_tokens},\"preemptions\":{},\"swapped\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{},\"decode_ms\":{},\"prefill_ms\":{},\"rounds_ms\":{},\"release_ms\":{},\"admit_ms\":{},\"after_ms\":{},\"before_ms\":{},\"lost_blocks\":{},\"heavy_blocks\":{},\"taken_back\":{},\"ended_for_loss\":{},\"steps_by_rows\":[{}],\"prefill_rounds\":{}{experts}}}",
-            v[0], v[2], v[29], v[3], v[4], v[5], v[6], v[34], v[7] / 1_000_000, v[8] / 1_000_000, v[9] / 1_000_000, v[10] / 1_000_000, v[11] / 1_000_000, v[12] / 1_000_000, v[13] / 1_000_000, v[14], v[15], v[16], v[17], v[18..27].iter().map(u64::to_string).collect::<Vec<_>>().join(","), v[27]
+            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"prefix_window_lost\":{lost},\"prefix_window_lost_tokens\":{lost_tokens},\"preemptions\":{},\"swapped\":{},\"swap_no_room\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{},\"decode_ms\":{},\"prefill_ms\":{},\"rounds_ms\":{},\"release_ms\":{},\"admit_ms\":{},\"after_ms\":{},\"before_ms\":{},\"lost_blocks\":{},\"heavy_blocks\":{},\"taken_back\":{},\"ended_for_loss\":{},\"steps_by_rows\":[{}],\"prefill_rounds\":{}{experts}}}",
+            v[0], v[2], v[29], v[37], v[3], v[4], v[5], v[6], v[34], v[7] / 1_000_000, v[8] / 1_000_000, v[9] / 1_000_000, v[10] / 1_000_000, v[11] / 1_000_000, v[12] / 1_000_000, v[13] / 1_000_000, v[14], v[15], v[16], v[17], v[18..27].iter().map(u64::to_string).collect::<Vec<_>>().join(","), v[27]
         )
     } else {
         format!(
-            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"prefix_window_lost\":{lost},\"prefix_window_lost_tokens\":{lost_tokens},\"preemptions\":{},\"swapped\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{}{experts}}}",
-            v[0], v[2], v[29], v[3], v[4], v[5], v[6], v[34]
+            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"prefix_window_lost\":{lost},\"prefix_window_lost_tokens\":{lost_tokens},\"preemptions\":{},\"swapped\":{},\"swap_no_room\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{}{experts}}}",
+            v[0], v[2], v[29], v[37], v[3], v[4], v[5], v[6], v[34]
         )
     }
 }
@@ -3341,6 +3343,7 @@ impl<B: ModelStep> Sched<B> {
             self.queued_uncached(),
             st.window_lost,
             st.window_lost_tokens,
+            st.swap_no_room,
         ]) {
             a.store(v, Relaxed);
         }
@@ -4981,6 +4984,7 @@ impl<B: ModelStep> Sched<B> {
                 self.waiting.insert(at, s);
                 return Ok(at);
             }
+            self.stats.swap_no_room += 1;
         }
         let mut s = self.unrun(i);
         self.give_back(&mut s)?;
@@ -10018,6 +10022,8 @@ pub(crate) mod tests {
             "prefix_window_lost",
             "prefix_window_lost_tokens",
             "preemptions",
+            "swapped",
+            "swap_no_room",
             "steps",
             "rows",
             "running",
@@ -13801,6 +13807,7 @@ pub(crate) mod tests {
             assert_eq!(g, &(reference(p, *n), Finish::Length));
         }
         assert!(st.swapped > 0 && st.swapped < st.preempted, "{} sent back, {} swapped", st.preempted, st.swapped);
+        assert!(st.swap_no_room > 0 && st.swapped + st.swap_no_room <= st.preempted, "{} sent back, {} without room", st.preempted, st.swap_no_room);
         assert!(ran > reqs.iter().map(|(p, _)| p.len()).sum::<usize>());
     }
 
