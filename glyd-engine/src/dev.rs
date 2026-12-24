@@ -973,6 +973,11 @@ impl Buf {
         Ok(places.iter().zip(bytes).map(part).collect())
     }
 
+    /// `n` zeroed buffers of `bytes` each, each an allocation of its own; none where the GPU has no memory for all of them.
+    pub fn zeroed_each(n: usize, bytes: usize) -> Vec<Buf> {
+        (0..n).map(|_| Buf::zeroed(bytes)).collect::<Result<_>>().unwrap_or_default()
+    }
+
     /// `data` copied to the buffer at byte `offset`, complete when this returns.
     pub fn write<T: Plain>(&self, offset: usize, data: &[T]) -> Result<()> {
         let n = std::mem::size_of_val(data);
