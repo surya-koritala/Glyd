@@ -52,15 +52,6 @@ extern "C" __global__ void __launch_bounds__(1024) qx_hc_norm(const bf16* x, con
     }
 }
 
-// y = silu(y / hc) in place (the mixing weights' bottleneck over hc streams; y bf16 [count]): the quotient rounded, as the reference's bf16 tensor is (exact for 4
-// streams), then the activation rounded.
-extern "C" __global__ void qx_silu4(bf16* y, int count, int hc) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    const float v = qx_r(b2f(y[i]) / (float)hc);
-    y[i] = f2b(v * qx_sig(v));
-}
-
 // The mix of a row's hc streams into the block's input: h [n, D] = mean over the streams s of bf16(bf16(sigmoid(gw[s])) * xn[s]) (gw [n, hc D] the up product, xn [n, hc D]), the sum in fp32, one
 // rounding; where injl (bf16 [n, hc], the inject product) is given, inj [n, hc] = 2 bf16(sigmoid(bf16(injl / hc))) as fp32 (the quotient rounded: exact for 4). Block
 // (row, 256 columns).
@@ -2293,7 +2284,7 @@ __device__ __forceinline__ float qx_host_f32(const float* p) {
     return *(const volatile float*)p;
 }
 
-// The decode step's sum of the experts and what follows it, in one launch: qx_cb_sum_rot's output (the pairs' partial sums, the host's, R^T), the shared expert's output added (bf16(y + sh), as qx_add_bf16), and the
+// The decode step's sum of the experts and what follows it, in one launch: qx_cb_sum_rot's output (the pairs' partial sums, the host's, R^T), the shared expert's output added (bf16(y + sh)), and the
 // streams' update (qx_hc_post: x += bf16(y inj)). Block (row, 512 outputs), 512 threads. Where `hword` is given, the launch was queued before the host's sums were made: `extra` is then the host's memory, read
 // once its word hword[0] reads the front's count (`gen`; hword[1]: whether there are sums, 0: none), looked at for about 2 s at most (a host that failed leaves the GPU going on).
 extern "C" __global__ void __launch_bounds__(512) qx_cb_back(const float* part, const float* wts, const float* extra, const long long* skip, const signed char* sg, const bf16* sh, const float* inj, bf16* x, int k, int S, const unsigned* hword, const unsigned* gen) {
@@ -2874,21 +2865,6 @@ extern "C" __global__ void qx_i8_bf16(const signed char* q, const float* scale, 
     out[i + 1] = f2b(v.y * sc);
     out[i + 2] = f2b(v.z * sc);
     out[i + 3] = f2b(v.w * sc);
-}
-
-// y [n, H] += sh: bf16(y + sh) (the routed experts' sum and the shared expert's, as the reference adds them). A thread a value.
-extern "C" __global__ void qx_add_bf16(bf16* y, const bf16* sh, int count) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) y[i] = f2b(b2f(y[i]) + b2f(sh[i]));
-}
-
-// out [n, I] = bf16(bf16(silu(g)) up) of g [n, 2 I] (gate then up, bf16): the shared expert's activation for a prompt chunk. A thread a value.
-extern "C" __global__ void qx_swiglu(const bf16* g, bf16* out, int n, int I) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * I) return;
-    const int t = i / I, j = i % I;
-    const float a = b2f(g[(size_t)t * 2 * I + j]), u = b2f(g[(size_t)t * 2 * I + I + j]);
-    out[i] = f2b(qx_r(a * qx_sig(a)) * u);
 }
 
 // sh [n, H] = bf16(bf16(sigmoid(logit[t])) sh) in place (logit bf16 [n]): the shared expert's gate for a prompt chunk. A thread a value.

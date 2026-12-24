@@ -27,6 +27,7 @@
 use super::{Dyn, ModelDesc, Op, Part, Slot};
 use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Error, Result};
+use crate::kern::{lists, RowKern, Rows};
 use crate::kern35::Mat;
 use crate::launch;
 use crate::runtime::kinds;
@@ -257,7 +258,7 @@ pub fn f8_small_name(name: &str) -> bool {
 /// token. Scores q . k times `scale` over the latent and the shared key part (rope channels as they are: none rotated), values the latent's; sigmoid(gate) on each
 /// head's output where `gate` (its columns after q's latent in a fused product). `q_round`: the q latent's norm's rounding as the kind gives it; `Rounding::Twice`
 /// (the normed value rounded, then times the weight, rounded: KimiRMSNorm, and transformers' RMSNorm in bf16, GLM-5.3's since its description says so) runs
-/// rms2_rows512 (512 threads, Kimi-K3's order of sums), any other rms2_rows (256 threads, the same roundings in another order of sums). Queries of one
+/// its sums by 512 threads (Kimi-K3's order), any other by 256 (`Rows::threads`: the same roundings in another order of sums). Queries of one
 /// product (`MlaIn::Direct`) have no latent: `q_rank` is 0, `q_b` multiplies the layer's input, and the operation has two small tensors of the latent, the
 /// key-value latent's norm and kv_b_proj (`q_norm` is the first of them and is not read as a norm of the queries); with another layer's latents
 /// (`MlaIn::Borrowed`) it has kv_b_proj alone, reads the ring `ring` and writes no cache but its own indexer's.
@@ -318,7 +319,7 @@ pub struct MlaOp {
     /// its gate value, the product rounded once (kernels/mla.cu `mla_gate_in`). No small tensor and no matrix of its own.
     pub q_gate: bool,
     /// The shared key part normed by a weight of its own before its rotary (`kinds::Mla::k_rope_norm`, dots3.note's `k_rope_only_layernorm`): the small
-    /// tensor [rope] and the norm's eps. The operation's last small tensor, after ERNIE's parts (which no such layer has). kernels/mla.cu `rms2_rows` in
+    /// tensor [rope] and the norm's eps. The operation's last small tensor, after ERNIE's parts (which no such layer has). `lists::NORM_ROUNDED` in
     /// place on the key-value latent product's last `rope` columns of each row, before the rotary turns them (transformers' RMSNorm in bf16: the normed
     /// value rounded, times the weight, rounded).
     pub k_rope_norm: Option<(usize, f32)>,
@@ -899,10 +900,7 @@ pub const BORROWED_PAGES_NOT_RUN: &str = "a latent attention that attends to ano
 
 /// kernels/mla.cu's kernels, each by its type (`crate::kt`).
 pub(crate) struct KernMla {
-    rms2: crate::kt::rms2_rows,
-    pub(super) rms2_512: crate::kt::rms2_rows512,
-    layernorm: crate::kt::layernorm_rows,
-    pub(super) layernorm_wide: crate::kt::layernorm_wide,
+    rows: RowKern,
     pos_scale: crate::kt::mla_pos_scale,
     scatter: crate::kt::scatter_rows,
     small: crate::kt::small_linear,
@@ -920,12 +918,9 @@ pub(crate) struct KernMla {
     smem: u32,
     merge: crate::kt::mla_merge,
     expand: crate::kt::mla_expand_v,
-    gate: crate::kt::mla_gate,
     gate_head: crate::kt::mla_gate_head,
     /// a gate whose values are bf16 rows read at a stride a head, its sigmoid fp32 (`MlaOp::q_gate`, `Op::NormGate`)
     gate_in: crate::kt::mla_gate_in,
-    /// SiLU of bf16 rows in place (`Op::NormGate`)
-    silu: crate::kt::silu_rows,
     /// the heads' mix (`Op::HeadMix`, `MlaParts::mix`)
     mix: crate::kt::head_mix,
     dense_cnt: crate::kt::mla_dense_cnt,
@@ -942,10 +937,7 @@ impl KernMla {
         let (attn, smem) = (dev.typed::<crate::kt::mla_attn>()?, crate::kern::mla_smem(dev)?);
         attn.allow_smem(smem)?;
         Ok(KernMla {
-            rms2: dev.typed()?,
-            rms2_512: dev.typed()?,
-            layernorm: dev.typed()?,
-            layernorm_wide: dev.typed()?,
+            rows: RowKern::load(dev)?,
             pos_scale: dev.typed()?,
             scatter: dev.typed()?,
             small: dev.typed()?,
@@ -962,10 +954,8 @@ impl KernMla {
             smem,
             merge: dev.typed()?,
             expand: dev.typed()?,
-            gate: dev.typed()?,
             gate_head: dev.typed()?,
             gate_in: dev.typed()?,
-            silu: dev.typed()?,
             mix: dev.typed()?,
             dense_cnt: dev.typed()?,
             rope: dev.typed()?,
@@ -1347,9 +1337,9 @@ impl Dyn {
             self.mark("latent attention: q latent product")?;
             let qn = p.small[a.q_norm].ptr;
             if a.q_round == kinds::Rounding::Twice {
-                launch!(k.rms2_512, [nr, 1, 1], [512, 1, 1], s; x, q_row as i32, qn, r.qr.ptr, qs as i32, a.q_rank as i32, a.eps)?;
+                k.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (x, q_row as i32), qn, (r.qr.ptr, qs as i32), nr, a.q_rank as i32, a.eps).threads(512))?;
             } else {
-                launch!(k.rms2, [nr, 1, 1], [256, 1, 1], s; x, q_row as i32, qn, r.qr.ptr, qs as i32, 0u64, 0u64, 0i64, a.q_rank as i32, a.eps)?;
+                k.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (x, q_row as i32), qn, (r.qr.ptr, qs as i32), nr, a.q_rank as i32, a.eps).threads(256))?;
             }
             // (the raw latent beside its normed one, row by row: the queries' product reads both, the normed first)
             if a.q_raw {
@@ -1381,7 +1371,7 @@ impl Dyn {
         // (the shared key part normed by its own weight in place first, dots3.note's: each row's last `rope` columns of the product)
         if let Some((w, eps)) = a.k_rope_norm.filter(|_| !borrowed) {
             let at = kv + (kr * 2) as u64;
-            launch!(k.rms2, [nr, 1, 1], [256, 1, 1], s; at, kv_row as i32, p.small[w].ptr, at, kv_row as i32, 0u64, 0u64, 0i64, a.rope as i32, eps)?;
+            k.rows.run(s, &Rows::norm(lists::NORM_ROUNDED, (at, kv_row as i32), p.small[w].ptr, (at, kv_row as i32), nr, a.rope as i32, eps).threads(256))?;
         }
         // (a rotary: the shared key part, after the latent, turned at the row's position before it is cached)
         if let Some(rt) = a.rot.filter(|_| !borrowed) {
@@ -1392,7 +1382,12 @@ impl Dyn {
         }
         if lead > 0 && !borrowed {
             let (lat, tab, ts) = self.lead_ring(a.ring);
-            launch!(k.rms2, [lr, 1, 1], [256, 1, 1], s; kv, kv_row as i32, p.small[a.kv_norm].ptr, lat, ks as i32, pos, tab, ts as i64, kr as i32, a.eps)?;
+            k.rows.run(
+                s,
+                &Rows::norm(lists::NORM_ROUNDED, (kv, kv_row as i32), p.small[a.kv_norm].ptr, (lat, ks as i32), lr, kr as i32, a.eps)
+                    .threads(256)
+                    .placed(pos, tab, ts),
+            )?;
             if a.rope > 0 {
                 launch!(k.scatter, [lr, 1, 1], [256, 1, 1], s; kv + (kr * 2) as u64, kv_row as i32, lat + (kr * 2) as u64, ks as i32, pos, tab, ts as i64, a.rope as i32)?;
             }
@@ -1406,7 +1401,12 @@ impl Dyn {
                     (lat, tab, ks, p0)
                 }
             };
-            launch!(k.rms2, [mr, 1, 1], [256, 1, 1], s; xr, kv_row as i32, p.small[a.kv_norm].ptr, lat, ys as i32, at, tab, 0i64, kr as i32, a.eps)?;
+            k.rows.run(
+                s,
+                &Rows::norm(lists::NORM_ROUNDED, (xr, kv_row as i32), p.small[a.kv_norm].ptr, (lat, ys as i32), mr, kr as i32, a.eps)
+                    .threads(256)
+                    .placed(at, tab, 0),
+            )?;
             if a.rope > 0 {
                 launch!(k.scatter, [mr, 1, 1], [256, 1, 1], s; xr + (kr * 2) as u64, kv_row as i32, lat + (kr * 2) as u64, ys as i32, at, tab, 0i64, a.rope as i32)?;
             }
@@ -1425,7 +1425,7 @@ impl Dyn {
             match ix.q_in {
                 // (its queries of the layer's input: through nn.LayerNorm with its bias into the normed rows, then the queries' product)
                 Some(eps) => {
-                    launch!(k.layernorm_wide, [nr, 1, 1], [256, 1, 1], s; h, hid as i32, sm(ix.q_norm), sm(ix.q_bias), r.hn.ptr, hid as i32, hid as i32, eps)?;
+                    k.rows.run(s, &Rows::layer_norm((h, hid as i32), (sm(ix.q_norm), sm(ix.q_bias)), (r.hn.ptr, hid as i32), nr, hid as i32, eps))?;
                     k.small_linear(s, r.hn.ptr, hid, wt(ix.q_b), r.iq.ptr, ih * id, n, ih * id, hid)?;
                 }
                 None => k.small_linear(s, r.qr.ptr, qs, wt(ix.q_b), r.iq.ptr, ih * id, n, ih * id, a.q_rank)?,
@@ -1447,12 +1447,14 @@ impl Dyn {
                 let off = if rt.tail { id - rt.index } else { 0 };
                 self.mla_rope(p, r.iq.ptr, ih * id, (ih, id), off, pos, rt.table, rt.index / 2, n, a.parts.index_half)?;
                 match ix.key {
-                    KeyNorm::Layer(eps) => {
-                        launch!(k.layernorm, [nr, 1, 1], [128, 1, 1], s; r.ix.ptr, id as i32, sm(ix.k_norm), sm(ix.k_bias), r.ix.ptr, id as i32, 0u64, 0u64, 0i64, id as i32, eps)?
-                    }
-                    KeyNorm::Rms(eps) => {
-                        launch!(k.rms2, [nr, 1, 1], [256, 1, 1], s; r.ix.ptr, id as i32, sm(ix.k_norm), r.ix.ptr, id as i32, 0u64, 0u64, 0i64, id as i32, eps)?
-                    }
+                    KeyNorm::Layer(eps) => k.rows.run(
+                        s,
+                        &Rows::layer_norm((r.ix.ptr, id as i32), (sm(ix.k_norm), sm(ix.k_bias)), (r.ix.ptr, id as i32), nr, id as i32, eps).threads(128),
+                    )?,
+                    KeyNorm::Rms(eps) => k.rows.run(
+                        s,
+                        &Rows::norm(lists::NORM_ROUNDED, (r.ix.ptr, id as i32), sm(ix.k_norm), (r.ix.ptr, id as i32), nr, id as i32, eps).threads(256),
+                    )?,
                 }
                 self.mla_rope(p, r.ix.ptr, id, (1, 0), off, pos, rt.table, rt.index / 2, n, a.parts.index_half)?;
             }
@@ -1466,7 +1468,8 @@ impl Dyn {
             if let Some(g) = ix.groups {
                 // (Hunyuan's groups: each row's key normed in place, its value and gate products side by side, then each into its row of the ring)
                 let KeyNorm::Rms(eps) = ix.key else { return err("a latent attention's indexer of groups whose keys are not RMS-normed") };
-                launch!(k.rms2, [nr, 1, 1], [256, 1, 1], s; r.ix.ptr, id as i32, sm(ix.k_norm), r.ix.ptr, id as i32, 0u64, 0u64, 0i64, id as i32, eps)?;
+                k.rows
+                    .run(s, &Rows::norm(lists::NORM_ROUNDED, (r.ix.ptr, id as i32), sm(ix.k_norm), (r.ix.ptr, id as i32), nr, id as i32, eps).threads(256))?;
                 k.small_linear_w32(s, r.ix.ptr, id, sm(g.value), r.ik.ptr, 2 * id, n, id, id)?;
                 k.small_linear_w32(s, r.ix.ptr, id, sm(ix.gate), r.ik.ptr + (id * 2) as u64, 2 * id, n, id, id)?;
                 for (r0, m, ring, tab, ts) in keyed.clone() {
@@ -1474,18 +1477,24 @@ impl Dyn {
                 }
             }
             for (r0, m, ring, tab, ts) in keyed.clone().filter(|_| ix.groups.is_none()) {
-                let (x, at, ts) = (r.ix.ptr + (r0 * id * 2) as u64, pos + (r0 * 4) as u64, ts as i64);
+                let (x, at) = (r.ix.ptr + (r0 * id * 2) as u64, pos + (r0 * 4) as u64);
                 if turn.is_some() {
-                    launch!(k.scatter, [m as u32, 1, 1], [256, 1, 1], s; x, id as i32, ring, (2 * id) as i32, at, tab, ts, id as i32)?;
+                    launch!(k.scatter, [m as u32, 1, 1], [256, 1, 1], s; x, id as i32, ring, (2 * id) as i32, at, tab, ts as i64, id as i32)?;
                     continue;
                 }
                 match ix.key {
-                    KeyNorm::Layer(eps) => {
-                        launch!(k.layernorm, [m as u32, 1, 1], [128, 1, 1], s; x, id as i32, sm(ix.k_norm), sm(ix.k_bias), ring, (2 * id) as i32, at, tab, ts, id as i32, eps)?
-                    }
-                    KeyNorm::Rms(eps) => {
-                        launch!(k.rms2, [m as u32, 1, 1], [256, 1, 1], s; x, id as i32, sm(ix.k_norm), ring, (2 * id) as i32, at, tab, ts, id as i32, eps)?
-                    }
+                    KeyNorm::Layer(eps) => k.rows.run(
+                        s,
+                        &Rows::layer_norm((x, id as i32), (sm(ix.k_norm), sm(ix.k_bias)), (ring, (2 * id) as i32), m as u32, id as i32, eps)
+                            .threads(128)
+                            .placed(at, tab, ts),
+                    )?,
+                    KeyNorm::Rms(eps) => k.rows.run(
+                        s,
+                        &Rows::norm(lists::NORM_ROUNDED, (x, id as i32), sm(ix.k_norm), (ring, (2 * id) as i32), m as u32, id as i32, eps)
+                            .threads(256)
+                            .placed(at, tab, ts),
+                    )?,
                 }
             }
             // (pools: each token's gate scores beside its key, then the keys of the pools these rows complete; a key a token is its entry's as it is. A row that decodes
@@ -1608,11 +1617,11 @@ impl Dyn {
         if let Some(g) = a.parts.gate {
             let w = nh * a.v;
             k.small_linear(s, r.qr.ptr, qs, (p.small[g].ptr, p.scales(g)), r.g.ptr, w, n, w, a.q_rank)?;
-            launch!(k.gate, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; r.ov.ptr, r.g.ptr, w as i32, w as i32, n as i32)?;
+            k.rows.run(s, &Rows::sigmoid_gate(r.ov.ptr, (r.g.ptr, w as i32), nr, w as i32))?;
         }
         if a.gate {
             let w = nh * a.v;
-            launch!(k.gate, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; r.ov.ptr, x + (a.q_rank * 2) as u64, q_row as i32, w as i32, n as i32)?;
+            k.rows.run(s, &Rows::sigmoid_gate(r.ov.ptr, (x + (a.q_rank * 2) as u64, q_row as i32), nr, w as i32))?;
         }
         if a.q_gate {
             // (the gate in the queries' product: head h's v values after its queries' in its row of q, which the rotary and the scale by position left
@@ -1648,7 +1657,7 @@ impl Dyn {
         }
         let (h, mid, g) = (p.slot(x), p.slot(Slot::Mid), p.slot(Slot::Hq));
         k.small_linear(s, h, hid, (p.small[down].ptr, 0), mid, rank, n, rank, hid)?;
-        launch!(k.silu, [((n * rank) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; mid, rank as i32, rank as i32, n as i32)?;
+        k.rows.run(s, &Rows::new(lists::SILU, n as u32, rank as i32).slot(0, mid, rank as i32))?;
         k.small_linear(s, mid, rank, (p.small[up].ptr, 0), g, hid, n, hid, rank)?;
         launch!(k.gate_in, [((n * hid) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; h, g, hid as i32, 0i32, 0i32, 1i32, hid as i32, n as i32)?;
         self.mark("norm: gate")
@@ -1675,7 +1684,7 @@ impl Dyn {
         if w == 0 || xw < w || gw < w {
             return err(format!("a gate of {w} values on rows of {w}: slots of {gw} and {xw}"));
         }
-        launch!(self.km.gate, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], self.dev.stream; p.slot(x), p.slot(g), w as i32, w as i32, n as i32)?;
+        self.km.rows.run(self.dev.stream, &Rows::sigmoid_gate(p.slot(x), (p.slot(g), w as i32), n as u32, w as i32))?;
         self.mark("attention: gate")
     }
 

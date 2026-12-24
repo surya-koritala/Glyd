@@ -326,7 +326,7 @@ pub struct Fp4Pair<'a> {
 /// The activation between a pair's two products and where its weight goes, as the GPU's kernel of the layer computes them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
-    /// Kimi-K3's situ (moe.cu's MOE_SITU): the first product rounded to bf16, situ(gate, up) rounded to bf16, the second product's fp32 sum times the weight, as the
+    /// Kimi-K3's situ (kernels/steps.h's ST_SITU): the first product rounded to bf16, situ(gate, up) rounded to bf16, the second product's fp32 sum times the weight, as the
     /// GPU's weighted second product writes a pair's row (unrounded: the layer's sum rounds a token's pairs once).
     Situ { beta: f32, linear: f32 },
     /// DeepSeek-V4's release (kernels/dsv4.cu's v4_moe_act): bf16(weight silu(min(gate, lim)) clamp(up, -lim, lim)) of the first product as bf16, each block of `fp8`
@@ -390,7 +390,7 @@ pub(crate) fn situ_f32(a: f32, b: f32, beta: f32, linear: f32) -> f32 {
     beta * tanh_one(a / beta) / (1.0 + exp_one(-a)) * linear * tanh_one(b / linear)
 }
 
-/// `situ_f32` rounded to bf16 (moe.cu's MOE_SITU).
+/// `situ_f32` rounded to bf16 (kernels/steps.h's ST_SITU).
 fn situ(a: f32, b: f32, (beta, linear): (f32, f32)) -> f32 {
     bf16(situ_f32(a, b, beta, linear))
 }
@@ -966,7 +966,7 @@ pub fn mma_check(a: &crate::args::Args) -> Result<()> {
 }
 
 /// `actcheck` (development): the activations the expert cache's host computes beside the GPU, each as the GPU's kernel computes it and as the host does (`experts`), on the same bf16
-/// inputs: Kimi-K3's situ (kernels/moe.cu's moe_act) and the release's weighted SiLU of DeepSeek-V4 (kernels/dsv4.cu's v4_moe_act, a weight of one, no E4M3 step). The inputs: every
+/// inputs: Kimi-K3's situ (kernels/steps.h's ST_SITU) and the release's weighted SiLU of DeepSeek-V4 (kernels/dsv4.cu's v4_moe_act, a weight of one, no E4M3 step). The inputs: every
 /// gate bf16 holds from -64 to 64 against ups of each size, and every such up against gates of each size; the outputs (bf16) that differ, the most last places apart, and the first.
 #[cfg(feature = "dev")]
 pub fn act_check(_a: &crate::args::Args) -> Result<()> {

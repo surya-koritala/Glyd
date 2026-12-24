@@ -16,6 +16,7 @@
 use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Lib, Pack, Result, Stream, Words};
 use crate::gpu_ops::GpuOps;
+use crate::kern::steps::{lists, RowKern, Rows, StepList, OUT};
 use crate::launch;
 use crate::moe_hbg::{self, HbgExperts, HbgKern};
 use crate::moe_rows::{Down, RowsKern};
@@ -27,7 +28,7 @@ use glyd_gpu::pack::{Tiered, FP4R_TAG, FP4_TAG, INT4_STEP_BYTES, INT4_TAG, INT5_
 pub const MAX_EXPERTS: usize = 2560;
 pub const MAX_TOPK: usize = 32;
 
-// moe_select's flags and moe_act's modes (kernels/moe.cu defines the same: a test holds them equal).
+// moe_select's flags (kernels/moe.cu defines the same: a test holds them equal).
 const FLAG_SIGMOID: i32 = 1;
 const FLAG_RENORM: i32 = 2;
 const FLAG_BF16: i32 = 4;
@@ -41,14 +42,6 @@ const GROUPS_SHIFT: i32 = 8;
 const KEEP_SHIFT: i32 = 16;
 /// Groups a router's choice takes at most (`Router::groups`): a lane of the selection's warp a group.
 pub const MAX_GROUPS: usize = 32;
-const ACT_SILU: i32 = 0;
-const ACT_GELU: i32 = 1;
-const ACT_RELU2: i32 = 2;
-const ACT_SITU: i32 = 3;
-const ACT_SILU_R: i32 = 4;
-const ACT_SILU_A: i32 = 5;
-const ACT_SILU_OAI: i32 = 6;
-const ACT_GELU_ERF: i32 = 7;
 
 /// How a router scores the experts of a token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,16 +175,16 @@ impl Act {
         !matches!(self, Act::Relu2)
     }
 
-    /// moe_act's mode and its two numbers (the clamp; situ's two caps).
-    fn kernel(&self) -> (i32, f32, f32) {
+    /// The activation's list of steps and the list's two numbers (the limit; situ's two).
+    fn steps(&self) -> (StepList, f32, f32) {
         match *self {
-            Act::SwiGlu { limit } => (ACT_SILU, limit.unwrap_or(f32::INFINITY), 0.0),
-            Act::GeGlu => (ACT_GELU, f32::INFINITY, 0.0),
-            Act::GeGluErf => (ACT_GELU_ERF, f32::INFINITY, 0.0),
-            Act::Relu2 => (ACT_RELU2, f32::INFINITY, 0.0),
-            Act::Situ { beta, linear } => (ACT_SITU, beta, linear),
-            Act::SwiGluAfter { limit } => (ACT_SILU_A, limit, 0.0),
-            Act::SwiGluOai { alpha, limit } => (ACT_SILU_OAI, limit.unwrap_or(f32::INFINITY), alpha),
+            Act::SwiGlu { limit } => (lists::SILU_GATE_LIMITED, limit.unwrap_or(f32::INFINITY), 0.0),
+            Act::GeGlu => (lists::GELU_GATE_LIMITED, f32::INFINITY, 0.0),
+            Act::GeGluErf => (lists::GELU_ERF_GATE_LIMITED, f32::INFINITY, 0.0),
+            Act::Relu2 => (lists::RELU2, f32::INFINITY, 0.0),
+            Act::Situ { beta, linear } => (lists::SITU_GATE, beta, linear),
+            Act::SwiGluAfter { limit } => (lists::SILU_LIMITED_GATE, limit, 0.0),
+            Act::SwiGluOai { alpha, limit } => (lists::SHARP_SILU_GATE, limit.unwrap_or(f32::INFINITY), alpha),
         }
     }
 }
@@ -217,7 +210,7 @@ impl MoeCfg {
         }
     }
 
-    /// The library's activation of the first product: 1 (SiLU) or 2 (GELU) where the product applies it as its sums are written (no clamp; the intermediate size a multiple of 64), else 0 and `moe_act` applies it.
+    /// The library's activation of the first product: 1 (SiLU) or 2 (GELU) where the product applies it as its sums are written (no clamp; the intermediate size a multiple of 64), else 0 and `KernMoe::act` applies it.
     pub fn fused(&self) -> i64 {
         match self.act {
             Act::SwiGlu { limit: None } if self.inter.is_multiple_of(64) => 1,
@@ -956,11 +949,9 @@ pub(crate) struct JoinDiff {
 pub struct MoeKern {
     logits: crate::kt::moe_logits,
     select: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_select8>>; 4],
-    act: crate::kt::moe_act,
-    // an MLP's xIELU, its four numbers a small tensor of the model's (Apertus's)
-    xielu: crate::kt::moe_xielu,
+    // the activations between the experts' products, and the sums added a value at a time
+    rows: RowKern,
     add: crate::kt::moe_add,
-    add_f32: crate::kt::moe_add_f32,
     // a block layout's routed sum, each token's pairs' weighted rows in the order of its choices, rounded once, as the product's own sum adds them, and the host's sums by token where given
     sum_host: crate::kt::moe_sum_host,
     // the weighed experts' activation, each pair's weight in it, and the routing by token (kernels/dsv4.cu: the release's, DeepSeek-V4's)
@@ -1015,10 +1006,8 @@ impl MoeKern {
                 dev.by_args::<crate::kt::moe_select32>()?,
                 dev.by_args::<crate::kt::moe_select80>()?,
             ],
-            act: dev.typed()?,
-            xielu: dev.typed()?,
+            rows: RowKern::load(dev)?,
             add: dev.typed()?,
-            add_f32: dev.typed()?,
             sum_host: dev.typed()?,
             act_w: dev.typed()?,
             hash: dev.typed()?,
@@ -1157,8 +1146,10 @@ impl MoeKern {
         if rows == 0 {
             return Ok(());
         }
-        let (mode, lim, lin) = a.kernel();
-        launch!(self.act, [rows as u32, (inter as u32 / 8).div_ceil(256), 1], [256, 1, 1], s; gu, out, inter as i32, mode, lim, lin, plan, e as i32)
+        let (list, first, second) = a.steps();
+        let (n, k) = (rows as u32, inter as i32);
+        let call = if a.gated() { Rows::gate(list, gu, out, n, k) } else { Rows::new(list, n, k).slot(0, gu, k).slot(OUT, out, k) };
+        self.rows.run(s, &call.num(0, first).num(1, second).plan(plan, e))
     }
 
     /// out [rows, inter] = the xIELU of x [rows, inter] by its four numbers `p` (bf16 [4]: alpha_p, alpha_n, beta, eps, a small tensor of the model's: `kinds::Act::Xielu`).
@@ -1175,7 +1166,8 @@ impl MoeKern {
         if rows == 0 {
             return Ok(());
         }
-        launch!(self.xielu, [rows as u32, (inter as u32 / 8).div_ceil(256), 1], [256, 1, 1], s; x, out, inter as i32, p)
+        let k = inter as i32;
+        self.rows.run(s, &Rows::new(lists::XIELU, rows as u32, k).slot(0, x, k).slot(5, p, 0).slot(OUT, out, k))
     }
 
     /// `act`'s SwiGLU as transformers computes it on bf16 tensors: out = bf16(bf16(silu(gate)) up), no clamp (the normed experts').
@@ -1191,7 +1183,7 @@ impl MoeKern {
         if rows == 0 {
             return Ok(());
         }
-        launch!(self.act, [rows as u32, (inter as u32 / 8).div_ceil(256), 1], [256, 1, 1], s; gu, out, inter as i32, ACT_SILU_R, f32::INFINITY, 0f32, plan, e as i32)
+        self.rows.run(s, &Rows::gate(lists::SILU_GATE_ROUNDED, gu, out, rows as u32, inter as i32).plan(plan, e))
     }
 
     /// y [rows, h] += g sh [rows, h], g = sigmoid(gate[row]) for an fp32 `gate` [rows] (0: g = 1).
@@ -1225,7 +1217,7 @@ impl MoeKern {
         if n == 0 {
             return Ok(());
         }
-        launch!(self.add_f32, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; y, x, n as i64)
+        self.rows.run(s, &Rows::new(lists::ADD, 1, n as i32).slot(0, y, 0).slot_f32(1, x, 0))
     }
 
     pub unsafe fn add(&self, s: Stream, y: u64, sh: u64, gate: u64, f: f32, rows: usize, h: usize) -> Result<()> {
@@ -3521,9 +3513,7 @@ mod tests {
     /// What the Rust side names in the kernels' source is there: each kernel, and the flags and modes it passes (a name a kernel lost, or a constant that moved, would show on the GPU alone).
     #[test]
     fn kernels_and_constants_are_in_the_source() {
-        for name in
-            ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_select80", "moe_act", "moe_xielu", "moe_add", "moe_add_f32", "moe_sum_host"]
-        {
+        for name in ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_select80", "moe_add", "moe_sum_host"] {
             assert!(
                 SRC.contains(&format!("extern \"C\" __global__ void {name}(")) || SRC.contains(&format!(") {name}(")),
                 "no kernel {name} in kernels/moe.cu"
@@ -3536,14 +3526,6 @@ mod tests {
             ("MOE_SIGMOID", FLAG_SIGMOID),
             ("MOE_RENORM", FLAG_RENORM),
             ("MOE_BF16", FLAG_BF16),
-            ("MOE_SILU", ACT_SILU),
-            ("MOE_GELU", ACT_GELU),
-            ("MOE_RELU2", ACT_RELU2),
-            ("MOE_SITU", ACT_SITU),
-            ("MOE_SILU_R", ACT_SILU_R),
-            ("MOE_SILU_A", ACT_SILU_A),
-            ("MOE_SILU_OAI", ACT_SILU_OAI),
-            ("MOE_GELU_ERF", ACT_GELU_ERF),
             ("MOE_SQRTSP", FLAG_SQRTSP),
             ("MOE_TWO", FLAG_TWO),
             ("MOE_CHOSEN", FLAG_CHOSEN),
@@ -3718,18 +3700,18 @@ mod tests {
 
     #[test]
     fn the_activation_kernels_modes() {
-        assert_eq!(Act::SwiGlu { limit: None }.kernel(), (ACT_SILU, f32::INFINITY, 0.0));
-        assert_eq!(Act::SwiGlu { limit: Some(10.0) }.kernel(), (ACT_SILU, 10.0, 0.0));
-        assert_eq!(Act::Situ { beta: 4.0, linear: 25.0 }.kernel(), (ACT_SITU, 4.0, 25.0));
-        assert_eq!(Act::GeGlu.kernel().0, ACT_GELU);
-        assert_eq!((Act::GeGluErf.kernel(), Act::GeGluErf.gated()), ((ACT_GELU_ERF, f32::INFINITY, 0.0), true));
-        assert_eq!(Act::Relu2.kernel().0, ACT_RELU2);
-        assert_eq!(Act::SwiGluAfter { limit: 4.0 }.kernel(), (ACT_SILU_A, 4.0, 0.0));
+        assert_eq!(Act::SwiGlu { limit: None }.steps(), (lists::SILU_GATE_LIMITED, f32::INFINITY, 0.0));
+        assert_eq!(Act::SwiGlu { limit: Some(10.0) }.steps(), (lists::SILU_GATE_LIMITED, 10.0, 0.0));
+        assert_eq!(Act::Situ { beta: 4.0, linear: 25.0 }.steps(), (lists::SITU_GATE, 4.0, 25.0));
+        assert_eq!(Act::GeGlu.steps().0, lists::GELU_GATE_LIMITED);
+        assert_eq!((Act::GeGluErf.steps(), Act::GeGluErf.gated()), ((lists::GELU_ERF_GATE_LIMITED, f32::INFINITY, 0.0), true));
+        assert_eq!(Act::Relu2.steps().0, lists::RELU2);
+        assert_eq!(Act::SwiGluAfter { limit: 4.0 }.steps(), (lists::SILU_LIMITED_GATE, 4.0, 0.0));
         assert!(Act::SwiGluAfter { limit: 4.0 }.gated());
         // (the gpt-oss SwiGLU: the limit and the sigmoid's factor are the kernel's two numbers, and no product applies it as it writes its sums)
         let oai = Act::SwiGluOai { alpha: 1.702, limit: Some(7.0) };
-        assert_eq!((oai.kernel(), oai.gated()), ((ACT_SILU_OAI, 7.0, 1.702), true));
-        assert_eq!(Act::SwiGluOai { alpha: 1.0, limit: None }.kernel(), (ACT_SILU_OAI, f32::INFINITY, 1.0));
+        assert_eq!((oai.steps(), oai.gated()), ((lists::SHARP_SILU_GATE, 7.0, 1.702), true));
+        assert_eq!(Act::SwiGluOai { alpha: 1.0, limit: None }.steps(), (lists::SHARP_SILU_GATE, f32::INFINITY, 1.0));
         assert!(Act::GeGlu.gated() && !Act::Relu2.gated());
     }
 }

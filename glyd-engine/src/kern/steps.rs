@@ -386,6 +386,12 @@ impl Rows {
         self
     }
 
+    /// Spare blocks beside the rows', at least `blocks`, that bring the next product's matrix to the GPU's cache (`NextPf`).
+    pub(crate) fn prefetch(mut self, pf: NextPf, blocks: u32) -> Rows {
+        (self.a.pf, self.spare) = (pf, blocks);
+        self
+    }
+
     /// The blocks a row takes and their threads, on a GPU of `sms` multiprocessors. A list without a norm gives the same bits however its values are shared out: one a thread
     /// while the call's blocks are few enough for the GPU to hold them at once, which ends soonest; else 8, which reads and writes 16 bytes at a time.
     fn blocks(&mut self, sms: u32) -> Result<(u32, u32)> {

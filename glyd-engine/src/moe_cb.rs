@@ -11,6 +11,7 @@ use crate::cb_pack::{CbPack, LayerMap};
 use crate::dev::{Buf, Dev};
 use crate::dynamic::experts::{Ix, MoeBlock, NhHost};
 use crate::ffi::{err, Error, Result, Stream};
+use crate::kern::{lists, RowKern, Rows};
 use crate::launch;
 use crate::moe::{route_with, Act, MoeCfg, MoeScratch, Scoring};
 use crate::offload::{Call, ExpertStore, HostMem, Stage};
@@ -59,8 +60,7 @@ pub struct KernCb {
     sum_rot: crate::kt::qx_cb_sum_rot,
     sh1: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::qx_sh1_1>>; 4],
     sh2: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::qx_sh2_1>>; 4],
-    add: crate::kt::qx_add_bf16,
-    swiglu: crate::kt::qx_swiglu,
+    rows: RowKern,
     gate_rows: crate::kt::qx_gate_rows,
     i8bf16: crate::kt::qx_i8_bf16,
     small: crate::kt::small_linear,
@@ -88,8 +88,7 @@ impl KernCb {
                 dev.by_args::<crate::kt::qx_sh2_4>()?,
                 dev.by_args::<crate::kt::qx_sh2_8>()?,
             ],
-            add: dev.typed()?,
-            swiglu: dev.typed()?,
+            rows: RowKern::load(dev)?,
             gate_rows: dev.typed()?,
             i8bf16: dev.typed()?,
             small: dev.typed()?,
@@ -648,7 +647,7 @@ impl CbMoe {
         }
         launch!(k.i8bf16, [((2 * si * H / 4) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sh.gu_q.ptr, sh.gu_s.ptr, cs.sw.ptr, (2 * si) as i32, H as i32, (2 * si) as i32, H as i32)?;
         e.gemm(h, cs.sw.ptr, cs.sgu.ptr, n as i32, (2 * si) as i32, H as i32)?;
-        launch!(k.swiglu, [((n * si) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; cs.sgu.ptr, cs.sact.ptr, n as i32, si as i32)?;
+        k.rows.run(s, &Rows::gate(lists::SILU_PRODUCT_GATE_ROUNDED, cs.sgu.ptr, cs.sact.ptr, n as u32, si as i32))?;
         launch!(k.i8bf16, [((H * si / 4) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sh.dn_q.ptr, sh.dn_s.ptr, cs.sw.ptr, H as i32, si as i32, H as i32, si as i32)?;
         e.gemm(cs.sact.ptr, cs.sw.ptr, dst, n as i32, H as i32, si as i32)?;
         launch!(k.small, [n as u32, 1, 1], [256, 1, 1], s; h, H as i32, sh.gate.ptr, cs.slog.ptr, 1i32, 1i32, H as i32)?;
@@ -660,7 +659,7 @@ impl CbMoe {
     /// # Safety
     /// As `MoeBlock::forward`.
     unsafe fn shared_add(&self, e: &dyn CbHost, cs: &CbScratch, out: u64, n: usize, src: u64) -> Result<()> {
-        launch!(cs.kern.add, [((n * H) as u32).div_ceil(256), 1, 1], [256, 1, 1], e.dev().stream; out, src, (n * H) as i32)
+        cs.kern.rows.run(e.dev().stream, &Rows::add(out, src, n * H))
     }
 }
 

@@ -43,7 +43,7 @@ mod tests {
             MLA_SRC.lines().find_map(|l| l.strip_prefix(&format!("#define {n} "))).and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse().ok())
         };
         assert_eq!((define_mla("GM_NOPE_MAX"), define_mla("GM_IDX_W"), define_mla("GM_RB"), define_mla("GM_VB")), (Some(256), Some(8), Some(8), Some(4)));
-        for name in ["rms2_rows", "layernorm_rows", "scatter_rows", "mla_absorb", "idx_pool", "idx_score", "idx_pick", "mla_attn", "mla_expand_v"] {
+        for name in ["scatter_rows", "mla_absorb", "idx_pool", "idx_score", "idx_pick", "mla_attn", "mla_expand_v"] {
             assert!(
                 MLA_SRC.contains(&format!("extern \"C\" __global__ void {name}(")) || MLA_SRC.contains(&format!(") {name}(")),
                 "no kernel {name} in kernels/mla.cu"

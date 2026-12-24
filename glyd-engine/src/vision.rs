@@ -14,7 +14,7 @@
 
 use crate::dev::{copy_h2d_async, memset_async, Buf, Dev};
 use crate::ffi::{err, Error, Result};
-use crate::kern::Kern;
+use crate::kern::{Kern, RowKern, Rows};
 use crate::launch;
 use crate::mapped::Mapping;
 use crate::runtime::describe::VisionRoles;
@@ -2958,7 +2958,7 @@ pub fn rope_rows(theta: f64, half: usize, rows: &[[i32; 3]]) -> (Vec<u16>, Vec<u
 // ---- the tower ------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 struct KernVis {
-    ln: crate::kt::vis_ln,
+    rows: RowKern,
     bias: crate::kt::vis_bias,
     embed: crate::kt::vis_embed,
     rope: crate::kt::vis_rope,
@@ -3100,7 +3100,7 @@ impl Tower {
         }
         let attn = dev.typed::<crate::kt::vis_attn>()?;
         attn.allow_smem(ATTN_SMEM)?;
-        let k = KernVis { ln: dev.typed()?, bias: dev.typed()?, embed: dev.typed()?, rope: dev.typed()?, attn, pad: dev.typed()? };
+        let k = KernVis { rows: RowKern::load(dev)?, bias: dev.typed()?, embed: dev.typed()?, rope: dev.typed()?, attn, pad: dev.typed()? };
         Ok(Tower { v: v.clone(), src, k })
     }
 
@@ -3244,7 +3244,7 @@ impl Tower {
                 }
                 launch!(self.k.pad, grid(elems(hid, pad)), [256, 1, 1], s; f2raw, f2w, v.inter as i32, pad as i32, elems(hid, pad))?;
                 // attention: x += proj(attn(rotary(qkv(ln1(x)))))
-                launch!(self.k.ln, [n as u32, 1, 1], [256, 1, 1], s; x.ptr, n1w, n1b, h.ptr, ci, v.eps)?;
+                self.k.rows.run(s, &Rows::layer_norm((x.ptr, ci), (n1w, n1b), (h.ptr, ci), n as u32, ci, v.eps))?;
                 kern.gemm_fill(s, h.ptr, qw, big.ptr, ni, 3 * ci, ci)?;
                 launch!(self.k.bias, grid(elems(n, 3 * hid)), [256, 1, 1], s; big.ptr, qb, 0u64, 3 * ci, 0i32, elems(n, 3 * hid))?;
                 launch!(self.k.rope, [n as u32, 1, 1], [256, 1, 1], s; big.ptr, pos_b.ptr, rot_b.ptr, qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, ni, heads as i32, hd as i32)?;
@@ -3252,7 +3252,7 @@ impl Tower {
                 kern.gemm_fill(s, h.ptr, ow, big.ptr, ni, ci, ci)?;
                 launch!(self.k.bias, grid(elems(n, hid)), [256, 1, 1], s; big.ptr, ob, x.ptr, ci, 0i32, n as i64 * hi)?;
                 // the MLP: x += fc2(act(fc1(ln2(x))))
-                launch!(self.k.ln, [n as u32, 1, 1], [256, 1, 1], s; x.ptr, n2w, n2b, h.ptr, ci, v.eps)?;
+                self.k.rows.run(s, &Rows::layer_norm((x.ptr, ci), (n2w, n2b), (h.ptr, ci), n as u32, ci, v.eps))?;
                 kern.gemm_fill(s, h.ptr, f1w, big.ptr, ni, pad as i32, ci)?;
                 launch!(self.k.bias, grid(elems(n, pad)), [256, 1, 1], s; big.ptr, f1b, 0u64, pad as i32, act, n as i64 * inter)?;
                 kern.gemm_fill(s, big.ptr, f2w, h.ptr, ni, ci, pad as i32)?;
@@ -3274,7 +3274,7 @@ impl Tower {
                         self.put(dev, dst, &format!("deep{k}_{t}"))?;
                     }
                     let (mwi, oi, y) = (mw as i32, v.out as i32, dout.ptr + (k * tokens * v.out * 2) as u64);
-                    launch!(self.k.ln, [tokens as u32, 1, 1], [256, 1, 1], s; x.ptr, nw_, nb_, h.ptr, mwi, v.eps)?;
+                    self.k.rows.run(s, &Rows::layer_norm((x.ptr, mwi), (nw_, nb_), (h.ptr, mwi), tokens as u32, mwi, v.eps))?;
                     kern.gemm_fill(s, h.ptr, w1, big.ptr, tokens as i32, mwi, mwi)?;
                     launch!(self.k.bias, grid(elems(tokens, mw)), [256, 1, 1], s; big.ptr, b1, 0u64, mwi, 2i32, elems(tokens, mw))?;
                     kern.gemm_fill(s, big.ptr, w2, y, tokens as i32, oi, mwi)?;
@@ -3299,7 +3299,7 @@ impl Tower {
                 self.put(dev, dst, t)?;
             }
             let (mwi, mi, oi) = (mw as i32, v.mid as i32, v.out as i32);
-            launch!(self.k.ln, [n as u32, 1, 1], [256, 1, 1], s; x.ptr, nw_, nb_, h.ptr, ci, v.eps)?;
+            self.k.rows.run(s, &Rows::layer_norm((x.ptr, ci), (nw_, nb_), (h.ptr, ci), n as u32, ci, v.eps))?;
             kern.gemm_fill(s, h.ptr, w1, big.ptr, m as i32, mi, mwi)?;
             launch!(self.k.bias, grid(elems(m, v.mid)), [256, 1, 1], s; big.ptr, b1, 0u64, mi, 2i32, elems(m, v.mid))?;
             kern.gemm_fill(s, big.ptr, w2, x.ptr, m as i32, oi, mi)?;

@@ -4,7 +4,7 @@
 //! (a power of two from 32 to 1,024 that divides W). The rounding points are the GPU's:
 //!
 //! - x' = R x in fp32 once a token (`rot_in`: hb_codec's `rotate`, the butterflies of the kernels);
-//! - the first product `up`: for each row n of gate_up, the dot product with x' in fp32, rounded to bf16: gu[n]. The activation (`activate`: moe_act's modes) works on the bf16 rows and gives the bf16 activation h [I];
+//! - the first product `up`: for each row n of gate_up, the dot product with x' in fp32, rounded to bf16: gu[n]. The activation (`activate`: `Act`'s steps) works on the bf16 rows and gives the bf16 activation h [I];
 //! - the second product `down`: part [W] (fp32, in the rotated basis, not rounded) = the sum over the neurons n of h[n] times down_t row n, dense (a gated activation has no zeros);
 //! - `sum_rot`: the weighted sum of a token's parts in fp32 (fmaf, in the order of its choices), the host's `extra` sums added, then R^T (hb_codec's `unrotate`) and one rounding to bf16; or `unrot` of each pair's part where the family's sum
 //!   is not linear (Muse Spark norms each expert's output before weighing it).
@@ -156,7 +156,7 @@ pub fn down_many(m: &CbView, hs: &[&[u16]], parts: &mut [&mut [f32]]) -> Result<
     Ok(())
 }
 
-/// The activation between an expert's two products, as kernels/moe.cu's moe_act: h [I] (bf16 bits) from gu (bf16 bits: [2 I], the gate's I values then the up's, for a gated activation; [I] for relu squared), one rounding.
+/// The activation between an expert's two products, as the row kernels' lists compute it (src/kern/steps.rs): h [I] (bf16 bits) from gu (bf16 bits: [2 I], the gate's I values then the up's, for a gated activation; [I] for relu squared), one rounding.
 pub fn activate(a: &Act, gu: &[u16], out: &mut [u16]) {
     let inter = out.len();
     match *a {
@@ -173,17 +173,17 @@ pub fn activate(a: &Act, gu: &[u16], out: &mut [u16]) {
             for (i, o) in out.iter_mut().enumerate() {
                 let (g, u) = (f32_of(gu[i]), f32_of(gu[inter + i]));
                 *o = bf16(match *a {
-                    // (situ as the GPU's moe_act computes it, to the bit: src/cpu_fp4.rs)
+                    // (situ as the GPU's step computes it, to the bit: src/cpu_fp4.rs)
                     Act::Situ { beta, linear } => crate::cpu_fp4::situ_f32(g, u, beta, linear),
-                    // (the limit on the activated gate: moe_act's MOE_SILU_A)
+                    // (the limit on the activated gate: `lists::SILU_LIMITED_GATE`)
                     Act::SwiGluAfter { limit } => (g / (1.0 + (-g).exp())).min(limit) * u.max(-limit).min(limit),
-                    // (the gpt-oss SwiGLU: moe_act's MOE_SILU_OAI)
+                    // (the gpt-oss SwiGLU: `lists::SHARP_SILU_GATE`)
                     Act::SwiGluOai { alpha, limit } => {
                         let l = limit.unwrap_or(f32::INFINITY);
                         let g = g.min(l);
                         g / (1.0 + (-alpha * g).exp()) * (u.max(-l).min(l) + 1.0)
                     }
-                    // (the GELU by erf: moe_act's MOE_GELU_ERF)
+                    // (the GELU by erf: `lists::GELU_ERF_GATE_LIMITED`)
                     Act::GeGluErf => crate::runtime::reference::act(crate::runtime::kinds::Act::Gelu, g) * u,
                     _ => {
                         let (g, u) = (g.min(lim), u.max(-lim).min(lim));
@@ -197,13 +197,13 @@ pub fn activate(a: &Act, gu: &[u16], out: &mut [u16]) {
     }
 }
 
-/// The activation `a` as a function of a pair's first-product rows (the kernels' moe_act), for `pair` and `layer`.
+/// The activation `a` as a function of a pair's first-product rows (the GPU's steps), for `pair` and `layer`.
 pub fn act_of(a: Act) -> impl Fn(&[u16], &mut [u16]) {
     move |gu, out| activate(&a, gu, out)
 }
 
 /// One pair's two products over an expert: xr [W] (fp32, the rotated input) -> the first product (rounded to bf16) -> `act` -> the second product into part [W] (fp32, the rotated basis). `act` maps the first product's rows to the
-/// activation's (a family's own: `act_of` is moe_act's).
+/// activation's (a family's own: `act_of` is `Act`'s).
 pub fn pair(e: &HbgExpert, xr: &[f32], act: &dyn Fn(&[u16], &mut [u16]), part: &mut [f32]) -> Result<()> {
     pairs(e, &[xr], act, &mut [part])
 }
@@ -584,7 +584,7 @@ mod tests {
         }
     }
 
-    /// moe_act's modes on a few values: relu squared of x, SwiGLU (silu(gate) up, the gate at most the clamp and the up within it), GeGLU, situ; one rounding to bf16.
+    /// The activations on a few values: relu squared of x, SwiGLU (silu(gate) up, the gate at most the clamp and the up within it), GeGLU, situ; one rounding to bf16.
     #[test]
     fn the_activations_are_moe_acts() {
         let b = |v: f32| bf16(v);

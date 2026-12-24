@@ -13965,7 +13965,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         blocks,
         final_norm: Norm::rms(eps),
         // (the release's head is bf16: its product, the output multiplier's product and the soft-cap's three operations each rounded, as muse_ref.rs and the
-        // engine's muse_softcap compute them)
+        // engine's `lists::SCALE_SOFT_CAP` compute them)
         head: Head {
             tied,
             softcap: Some(softcap),

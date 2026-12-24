@@ -15,14 +15,6 @@
 #define MOE_WBF16 16777216  // each chosen weight rounded to bf16 after the scale (a router a reader holds in bf16: Ergo's); bit 24, past the groups' bits
 #define MOE_GROUPS_SHIFT 8  // the flags' bits 8 to 15: the experts' groups, the choice made inside the best of them (0: no groups); at most 32
 #define MOE_KEEP_SHIFT 16   // bits 16 to 23: the groups kept
-#define MOE_SILU 0     // moe_act's modes: silu(gate) up, gelu_tanh(gate) up, relu(x)^2 without a gate
-#define MOE_GELU 1
-#define MOE_RELU2 2
-#define MOE_SITU 3     // situ: lim tanh(g / lim) sigmoid(g) x lin tanh(u / lin) (Kimi-K3: 4 and 25)
-#define MOE_SILU_R 4   // silu(gate) rounded to bf16, then times up (transformers' act_fn on a bf16 tensor, then the product: Muse Spark's), no clamp
-#define MOE_SILU_A 5   // min(silu(gate), lim) clamp(up, -lim, lim): the limit holds the activated gate, not the gate before it (Ling's)
-#define MOE_SILU_OAI 6 // the gpt-oss SwiGLU: g sigmoid(lin g) (u + 1) with g = min(gate, lim) and u = clamp(up, -lim, lim), lin the sigmoid's factor (MiniMax's: 1.702 and 7)
-#define MOE_GELU_ERF 7 // gelu(gate) up with the GELU's own form, x (1 + erf(x / sqrt(2))) / 2 (torch's nn.GELU(): ModernBERT's)
 
 // 8 bf16 of a 16-byte load as floats (exact).
 __device__ __forceinline__ void moe_bf8(const uint4 q, float* f) {
@@ -299,96 +291,11 @@ __device__ __forceinline__ float moe_tanh(float x) {
     p = __fmaf_rn(p, s, __int_as_float((int)0xbeaaaa99u));
     return __fmaf_rn(__fmul_rn(p, s), x, x);
 }
+// (steps.h's ST_SITU runs it)
 // situ(g, u) = lim tanh(g / lim) / (1 + e^-g) x lin tanh(u / lin) in fp32, in that order (src/cpu_fp4.rs `situ_f32`, to the bit).
 __device__ __forceinline__ float moe_situ(float g, float u, float lim, float lin) {
     const float a = __fdiv_rn(__fmul_rn(lim, moe_tanh(__fdiv_rn(g, lim))), __fadd_rn(1.f, moe_exp(-g)));
     return __fmul_rn(__fmul_rn(a, lin), moe_tanh(__fdiv_rn(u, lin)));
-}
-
-// out [rows, I] = the xIELU of x [rows, I] (an MLP's up product, Apertus's; kinds::Act::Xielu): with its four numbers p (bf16 [4], as the checkpoint stores
-// them: alpha_p, alpha_n, beta, eps), a_p = softplus(alpha_p), a_n = beta + softplus(alpha_n) (softplus the value itself past 20, as torch's); x > 0, a_p x x
-// + beta x, else (expm1(min(x, eps)) - x) a_n + beta x; fp32, one rounding (llama.cpp's op_xielu). I a multiple of 8; block (row, chunk of 256 threads'
-// columns).
-extern "C" __global__ void moe_xielu(const bf16* x, bf16* out, int I, const bf16* p) {
-    const int i = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
-    if (i >= I) return;
-    const size_t r = blockIdx.x;
-    const float ap0 = b2f(p[0]), an0 = b2f(p[1]), beta = b2f(p[2]), eps = b2f(p[3]);
-    const float ap = ap0 > 20.f ? ap0 : log1pf(expf(ap0)), an = beta + (an0 > 20.f ? an0 : log1pf(expf(an0)));
-    const uint4 xv = *reinterpret_cast<const uint4*>(x + r * I + i);
-    const bf16* xp = reinterpret_cast<const bf16*>(&xv);
-    uint4 ov;
-    bf16* op = reinterpret_cast<bf16*>(&ov);
-#pragma unroll
-    for (int k = 0; k < 8; k++) {
-        const float v = b2f(xp[k]);
-        op[k] = f2b(v > 0.f ? ap * v * v + beta * v : (expm1f(fminf(v, eps)) - v) * an + beta * v);
-    }
-    *reinterpret_cast<uint4*>(out + r * I + i) = ov;
-}
-
-// out [rows, I]: MOE_SILU or MOE_GELU (tanh): act(min(g, lim)) * clamp(u, -lim, lim) of gu [rows, 2 I] (the gate in the first I columns, the up in the next I; lim = INFINITY: no clamp, GLM-5.x's is 10);
-// MOE_SITU: lim tanh(g / lim) sigmoid(g) x lin tanh(u / lin) of the same halves (moe_situ: the host's to the bit); MOE_RELU2: relu(x)^2 of gu [rows, I] (in place where out = gu). One rounding (MOE_SILU_R: silu(g) rounded before the
-// product too; MOE_SILU_A: min(silu(g), lim) * clamp(u, -lim, lim), the limit on the activated gate; MOE_SILU_OAI: g sigmoid(lin g) (u + 1) of g = min(gate, lim) and
-// u = clamp(up, -lim, lim), the gate's sigmoid sharpened by `lin` and the up shifted by 1 after its clamp). I a multiple of 8; a thread takes
-// 8 columns, block (row, chunk of 256 threads' columns). With an experts' plan (`plan` of E experts, not null) the rows are its order's: a row past the pairs it routes is none (no
-// product wrote it), as in v4_moe_act.
-extern "C" __global__ void moe_act(const bf16* gu, bf16* out, int I, int mode, float lim, float lin, const int* plan, int E) {
-    const int i = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
-    if (i >= I) return;
-    const size_t r = blockIdx.x;
-    if (plan && (int)r >= plan[1 + E + plan[0]]) return;
-    uint4 ov;
-    bf16* op = reinterpret_cast<bf16*>(&ov);
-    if (mode == MOE_RELU2) {
-        const uint4 xv = *reinterpret_cast<const uint4*>(gu + r * I + i);
-        const bf16* xp = reinterpret_cast<const bf16*>(&xv);
-#pragma unroll
-        for (int k = 0; k < 8; k++) {
-            const float x = fmaxf(b2f(xp[k]), 0.f);
-            op[k] = f2b(x * x);
-        }
-    } else {
-        const uint4 gv = *reinterpret_cast<const uint4*>(gu + r * 2 * I + i);
-        const uint4 uv = *reinterpret_cast<const uint4*>(gu + r * 2 * I + I + i);
-        const bf16* gp = reinterpret_cast<const bf16*>(&gv);
-        const bf16* up = reinterpret_cast<const bf16*>(&uv);
-#pragma unroll
-        for (int k = 0; k < 8; k++) {
-            if (mode == MOE_SITU) {
-                op[k] = f2b(moe_situ(b2f(gp[k]), b2f(up[k]), lim, lin));
-                continue;
-            }
-            if (mode == MOE_SILU_R) {
-                const float g = b2f(gp[k]), u = b2f(up[k]);
-                op[k] = f2b(b2f(f2b(g / (1.f + expf(-g)))) * u);
-                continue;
-            }
-            if (mode == MOE_SILU_A) {
-                const float g = b2f(gp[k]), u = fminf(fmaxf(b2f(up[k]), -lim), lim);
-                op[k] = f2b(fminf(g / (1.f + expf(-g)), lim) * u);
-                continue;
-            }
-            if (mode == MOE_SILU_OAI) {
-                const float g = fminf(b2f(gp[k]), lim), u = fminf(fmaxf(b2f(up[k]), -lim), lim);
-                op[k] = f2b(g / (1.f + expf(-lin * g)) * (u + 1.f));
-                continue;
-            }
-            const float g = fminf(b2f(gp[k]), lim), u = fminf(fmaxf(b2f(up[k]), -lim), lim);
-            const float a = mode == MOE_GELU       ? 0.5f * g * (1.f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g)))
-                            : mode == MOE_GELU_ERF ? 0.5f * g * (1.f + erff(g * 0.7071067811865476f))
-                                                   : g / (1.f + expf(-g));
-            op[k] = f2b(a * u);
-        }
-    }
-    *reinterpret_cast<uint4*>(out + r * I + i) = ov;
-}
-
-// y [n] (bf16) += x [n] (fp32): the sums the host made of the pairs it computed, added to the routed sum of the GPU's (a block layout's, already rounded once: a GPU's slice of a layer across
-// GPUs, whose rows a gather put together).
-extern "C" __global__ void moe_add_f32(bf16* y, const float* x, long long n) {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = f2b(b2f(y[i]) + x[i]);
 }
 
 // The routed sum of a block layout's weighted second product: y [T, O] = each token's pairs that `ids` [T k] names (an id below E) added in the order of its choices in fp32 from their weighted

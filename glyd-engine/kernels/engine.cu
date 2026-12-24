@@ -71,56 +71,6 @@ extern "C" __global__ void parts_rows(const bf16* src, long long ss, bf16* dst, 
     dst[r * ds + c] = src[r * ss + c];
 }
 
-#define RN_PER_THREAD 8  // elements a thread holds: the norms take K up to RN_PER_THREAD * blockDim.x (8192 with 1024 threads)
-
-// out [M, K] = rmsnorm(x [M, K]) * w, in fp32 with one rounding to bf16, as vLLM's default (compiled) mode computes it: x * rsqrt(mean(x^2) + eps) * w.
-// One block a row, the row held in registers between the sum and the product.
-extern "C" __global__ void rmsnorm(const bf16* x, const bf16* w, bf16* out, int K, float eps) {
-    const bf16* xr = x + (size_t)blockIdx.x * K;
-    bf16* o = out + (size_t)blockIdx.x * K;
-    float v[RN_PER_THREAD];
-    float acc = 0.f;
-#pragma unroll
-    for (int j = 0; j < RN_PER_THREAD; j++) {
-        int i = threadIdx.x + j * blockDim.x;
-        v[j] = i < K ? b2f(xr[i]) : 0.f;
-        acc += v[j] * v[j];
-    }
-    acc = block_sum(acc);
-    float s = rsqrtf(acc / K + eps);
-#pragma unroll
-    for (int j = 0; j < RN_PER_THREAD; j++) {
-        int i = threadIdx.x + j * blockDim.x;
-        if (i < K) o[i] = f2b(v[j] * s * b2f(w[i]));
-    }
-}
-
-// x [M, K] += y [M, K] (the sum in fp32, rounded to bf16 as the residual stream is stored), then out = rmsnorm(sum) * w from the sum before its
-// rounding, as vLLM's compiled fused add and norm: the variance and the normalized values come from the fp32 sum, one rounding at the end.
-extern "C" __global__ void rmsnorm_add(bf16* x, const bf16* y, const bf16* w, bf16* out, int K, float eps) {
-    bf16* xr = x + (size_t)blockIdx.x * K;
-    const bf16* yr = y + (size_t)blockIdx.x * K;
-    bf16* o = out + (size_t)blockIdx.x * K;
-    float z[RN_PER_THREAD];
-    float acc = 0.f;
-#pragma unroll
-    for (int j = 0; j < RN_PER_THREAD; j++) {
-        int i = threadIdx.x + j * blockDim.x;
-        z[j] = i < K ? b2f(xr[i]) + b2f(yr[i]) : 0.f;
-        acc += z[j] * z[j];
-    }
-    acc = block_sum(acc);
-    float s = rsqrtf(acc / K + eps);
-#pragma unroll
-    for (int j = 0; j < RN_PER_THREAD; j++) {
-        int i = threadIdx.x + j * blockDim.x;
-        if (i < K) {
-            xr[i] = f2b(z[j]);
-            o[i] = f2b(z[j] * s * b2f(w[i]));
-        }
-    }
-}
-
 // The query and key heads of a qkv row [q heads | k heads | v heads] (each 128 channels): per head the RMSNorm with the
 // head's weight (qw for the query heads, kw for the key heads), then rotary embedding in the NeoX layout (channel i with
 // i + 64) by the position's cos and sin (bf16 tables [max_pos, 64]), all in fp32 and rounded once at the end. Query heads go to
@@ -141,26 +91,6 @@ extern "C" __global__ void qk_norm_rope(const bf16* qkv, int stride, const bf16*
     bf16* o = isq ? qo + (size_t)t * nq * 128 + (size_t)h * 128 : ko + (size_t)t * nk * 128 + (size_t)(h - nq) * 128;
     o[i] = f2b(o1);
     o[i + 64] = f2b(o2);
-}
-
-// out [M, I] = silu(gate) * up for gu [M, 2 I] (gate in the first I columns), one rounding. I a multiple of 8; a thread takes 8 columns
-// (16-byte loads), block (row, chunk of 256 threads' columns).
-extern "C" __global__ void silu_mul(const bf16* gu, bf16* out, int I) {
-    int i = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
-    if (i >= I) return;
-    const bf16* g = gu + (size_t)blockIdx.x * 2 * I;
-    uint4 gv = *reinterpret_cast<const uint4*>(g + i);
-    uint4 uv = *reinterpret_cast<const uint4*>(g + I + i);
-    const bf16* gp = reinterpret_cast<const bf16*>(&gv);
-    const bf16* up = reinterpret_cast<const bf16*>(&uv);
-    uint4 ov;
-    bf16* op = reinterpret_cast<bf16*>(&ov);
-#pragma unroll
-    for (int k = 0; k < 8; k++) {
-        float x = b2f(gp[k]), u = b2f(up[k]);
-        op[k] = f2b(x / (1.f + expf(-x)) * u);
-    }
-    *reinterpret_cast<uint4*>(out + (size_t)blockIdx.x * I + i) = ov;
 }
 
 // The first largest of V bf16 logits, V a multiple of 8 (torch.argmax's choice among ties): its index into *token, its value into *value.
@@ -1292,7 +1222,7 @@ extern "C" __global__ void attn_self(const bf16* v, int vs, bf16* out, int os, i
 // every k-tile: 7 instructions to a tensor-core instruction in the loop, and the power cap of an L4 is spent on them): each thread's chunk offsets and ldmatrix offsets are registers, a k-tile adds one
 // constant to a pointer, the loads and fragment loads are unrolled with immediate offsets (kernels/gemm_idx.h, checked on the host by tools/gemm_idx_test.cpp).
 // FUSE: Y [M, N/2] = silu(gate) * up where W's rows are [gate rows (N/2) | up rows (N/2)]: a tile's B rows are gathered so that each warp holds a gate column and its up column in registers (its WN rows:
-// the first half gate rows, the second half up rows of the same columns), and the product is rounded to bf16 first and then combined, as the separate product and silu_mul do (the same bits).
+// the first half gate rows, the second half up rows of the same columns), and the product is rounded to bf16 first and then combined, as the separate product and the row kernel's SiLU gate do (the same bits).
 template <int BM, int BN, int BK, int WARPS_M, int WARPS_N, int STAGES, int GROUP_M, bool FUSE, bool F32 = false>
 __device__ __forceinline__ void gemm3_nt_t(const bf16* __restrict__ X, const bf16* __restrict__ W, bf16* __restrict__ Y, int M, int N, int K) {
     constexpr int NTH = WARPS_M * WARPS_N * 32;
