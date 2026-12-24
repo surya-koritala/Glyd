@@ -698,6 +698,37 @@ fn gone() -> Error {
     Error("a GPU's thread of the group ended".into())
 }
 
+/// Every GPU's load answered (each thread's first answer); the first error that is not another's failure is the one told, once every thread has ended: those
+/// whose own load went well free their engines first, where a caller that goes on (a refused model's process ends at once) would take the GPU from under them.
+fn loaded(w: &mut [Worker]) -> Result<()> {
+    let mut errs = Vec::new();
+    for wk in w.iter() {
+        match wk.rx.recv() {
+            Ok(Out::Done(Ok(()))) => {}
+            Ok(Out::Done(Err(e))) => errs.push(e),
+            _ => errs.push(gone()),
+        }
+    }
+    if errs.is_empty() {
+        return Ok(());
+    }
+    end(w);
+    let pick = errs.iter().position(|e| !e.msg.contains("another GPU's thread")).unwrap_or(0);
+    Err(errs.swap_remove(pick))
+}
+
+/// The threads told to end, all at once, then waited for: each frees its engine.
+fn end(w: &mut [Worker]) {
+    for wk in w.iter_mut() {
+        wk.tx = None;
+    }
+    for wk in w.iter_mut() {
+        if let Some(h) = wk.h.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 impl Tp {
     /// The model `make` builds (`Stage::whole`) on each of `devices` (two places on one GPU check the gathers on a machine with one), its rows sliced
     /// across them.
@@ -724,6 +755,8 @@ impl Tp {
                         Err(x) => {
                             // (the others' waits for this one fail rather than wait)
                             g.fail();
+                            // (its place in the group is freed here, its context current: not as the thread's own storage ends)
+                            CURRENT.with(|x| *x.borrow_mut() = None);
                             let _ = otx.send(Out::Done(Err(x)));
                             return;
                         }
@@ -779,19 +812,7 @@ impl Tp {
                 .map_err(|x| Error(format!("a GPU's thread: {x}")))?;
             w.push(Worker { tx: Some(tx), rx, h: Some(h) });
         }
-        // (every GPU's load answered; the first error that is not another's failure is the one told)
-        let mut errs = Vec::new();
-        for wk in &w {
-            match wk.rx.recv() {
-                Ok(Out::Done(Ok(()))) => {}
-                Ok(Out::Done(Err(e))) => errs.push(e),
-                _ => errs.push(gone()),
-            }
-        }
-        if !errs.is_empty() {
-            let pick = errs.iter().position(|e| !e.msg.contains("another GPU's thread")).unwrap_or(0);
-            return Err(errs.swap_remove(pick));
-        }
+        loaded(&mut w)?;
         let mut tp = Tp::of(w, o.chunk.max(1), o.ctx.div_ceil(16) * 16, eos, g);
         tp.many = matches!(tp.one(Cmd::Many)?, Out::Flag(true));
         Ok(tp)
@@ -1135,14 +1156,7 @@ impl super::split::AsksRows for Tp {
 
 impl Drop for Tp {
     fn drop(&mut self) {
-        for wk in &mut self.w {
-            wk.tx = None;
-        }
-        for wk in &mut self.w {
-            if let Some(h) = wk.h.take() {
-                let _ = h.join();
-            }
-        }
+        end(&mut self.w);
     }
 }
 
@@ -1660,6 +1674,7 @@ pub fn gather_bench(a: &crate::args::Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A group of `gpus` threads that answer as GPUs would, no model in them: what each was told of a step is sent to the receiver beside it, and a row's
     /// sample is its token and 100 more, the first GPU's alone right.
@@ -1734,5 +1749,38 @@ mod tests {
         for heard in &told {
             assert_eq!(heard.try_iter().collect::<Vec<_>>(), ["rows of 6", "rows of 0", "rows of 3", "fresh"]);
         }
+    }
+
+    /// A worker whose load answers `r`, and which, told to end, takes as long as an engine's freeing before it has (`ended`).
+    fn worker(r: Result<()>, ended: &Arc<AtomicBool>) -> Worker {
+        let (tx, crx) = channel::<Cmd>();
+        let (otx, rx) = channel::<Out>();
+        let ended = ended.clone();
+        let h = std::thread::spawn(move || {
+            let _ = otx.send(Out::Done(r));
+            while crx.recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(200));
+            ended.store(true, Ordering::SeqCst);
+        });
+        Worker { tx: Some(tx), rx, h: Some(h) }
+    }
+
+    /// A model one GPU of the group refuses: its error, and not another's that it broke, is the one told, and only once every thread has ended. Left to
+    /// themselves the others freed their engines while the process ended, and some runs panicked there (issue 1690).
+    #[test]
+    fn a_refused_model_ends_its_threads_first() {
+        let ended: Vec<Arc<AtomicBool>> = (0..4).map(|_| Arc::new(AtomicBool::new(false))).collect();
+        let answers = [Ok(()), err("another GPU's thread of the group failed"), err("layer 1: not sliced across 4 GPUs"), Ok(())];
+        let mut w: Vec<Worker> = answers.into_iter().zip(&ended).map(|(r, e)| worker(r, e)).collect();
+        let e = loaded(&mut w).unwrap_err();
+        assert_eq!(e.msg, "layer 1: not sliced across 4 GPUs");
+        assert!(ended.iter().all(|x| x.load(Ordering::SeqCst)), "{ended:?}");
+        // (and one every GPU loaded goes on, its threads with it)
+        let ended: Vec<Arc<AtomicBool>> = (0..2).map(|_| Arc::new(AtomicBool::new(false))).collect();
+        let mut w: Vec<Worker> = ended.iter().map(|e| worker(Ok(()), e)).collect();
+        loaded(&mut w).unwrap();
+        assert!(ended.iter().all(|x| !x.load(Ordering::SeqCst)) && w.iter().all(|x| x.tx.is_some()));
+        end(&mut w);
+        assert!(ended.iter().all(|x| x.load(Ordering::SeqCst)));
     }
 }

@@ -770,9 +770,9 @@ fn step_grid(u: Unpacker, p: StepK, o: i64, k: i64, m: i64, even: Option<i64>) -
 /// The step product's launches for `m` tokens: the tokens of one, and every one's kernel. One launch of them all, or where a block has 64 KiB of shared memory at
 /// most (`small`; the kernel for 64 tokens takes 73 with the warps' tables) 32 tokens at a time, the last too by the 32-token kernel where 16 or fewer are left for
 /// it: that one adds up a row in the order the launch before does, so a row's bits do not turn on where the product was cut (48 tokens' last 16 are what they are
-/// in 64). None where the engine has no kernel of the layout.
+/// in 64). More than 64 tokens (`step_ok`: a K no prompt kernel takes) are cut in the same way, 64 at a time. None where the engine has no kernel of the layout.
 fn step_launches(u: Unpacker, k: i64, m: i64, small: bool) -> Option<(i64, StepK)> {
-    let one = if small { m.min(32) } else { m };
+    let one = m.min(if small { 32 } else { 64 });
     Some((one, step_plan(u, k, one)?))
 }
 
@@ -791,28 +791,50 @@ fn this_route(twelve: bool, o: i64, k: i64, m: i64) -> Result<Option<i32>> {
     Ok(route(this_gpu()?, twelve, o, k, m).ok())
 }
 
-/// Whether the step product (mma_gemm_run) takes W [o, k] for `m` tokens: rows a multiple of 64, columns of 16, 0 to 64 tokens.
+/// Whether the step product (mma_gemm_run) takes W [o, k] for `m` tokens: rows a multiple of 64, columns of 16, 0 to 64 tokens; any number of them where K is no
+/// multiple of 64, which no prompt kernel takes (64 at a time: `step_launches`).
 fn step_ok(o: i64, k: i64, m: i64) -> bool {
-    o % 64 == 0 && k % 16 == 0 && (0..=64).contains(&m)
+    o % 64 == 0 && k % 16 == 0 && m >= 0 && (m <= 64 || k % 64 != 0)
+}
+
+/// The engine's product that runs a route (`way`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// `step_linear`
+    Step,
+    /// `mid12_linear`
+    Mid,
+    /// `wg_linear`
+    Wg,
+    /// `prompt_linear`
+    Prompt,
+}
+
+/// The engine's product for W [o, k] of layout `u`, `m` tokens and route `r`; None: a shape neither the engine nor the library takes.
+fn way(u: Unpacker, r: i32, o: i64, k: i64, m: i64) -> Option<Way> {
+    let twelve = matches!(u, Unpacker::Twelve { .. });
+    match r {
+        ROUTE_GEMM => Some(Way::Step),
+        ROUTE_MID if twelve => Some(Way::Mid),
+        ROUTE_MID | ROUTE_WG if !twelve && u != Unpacker::Tiered && m <= 64 => Some(Way::Step),
+        ROUTE_WG => Some(Way::Wg),
+        ROUTE_DECODE | ROUTE_AHEAD | ROUTE_SPLIT | ROUTE_BIG if k % 64 == 0 => Some(Way::Prompt),
+        // (a prompt's tokens by a matrix of K a multiple of 16 alone)
+        ROUTE_DECODE | ROUTE_AHEAD | ROUTE_SPLIT | ROUTE_BIG => Some(Way::Step),
+        _ => None,
+    }
+    .filter(|w| if *w == Way::Step { step_ok(o, k, m) } else { o % 64 == 0 })
 }
 
 /// The workspace of layout `u`'s product of W [o, k] for `m` tokens by route `r` (mma_linear_run's need); None: the library's (a route or plan not folded,
 /// a call it refuses).
 fn product_need(u: Unpacker, r: i32, o: i64, k: i64, m: i64) -> Result<Option<usize>> {
-    let twelve = matches!(u, Unpacker::Twelve { .. });
-    let step = || -> Result<Option<usize>> {
-        if !step_ok(o, k, m) {
-            return Ok(None);
-        }
-        step_need(u, o, k, m, None)
-    };
-    match r {
-        ROUTE_GEMM => step(),
-        ROUTE_MID if twelve => Ok(mid12_runs(o, k, m)?.map(|(_, need)| need)),
-        ROUTE_MID | ROUTE_WG if !twelve && u != Unpacker::Tiered && m <= 64 => step(),
-        ROUTE_WG => wg_need(u, o, k, m),
-        ROUTE_DECODE | ROUTE_AHEAD | ROUTE_SPLIT | ROUTE_BIG if k % 64 == 0 && o % 64 == 0 => Ok(prompt_run(u, o, k, m, None)?.map(|r| r.bytes)),
-        _ => Ok(None),
+    match way(u, r, o, k, m) {
+        Some(Way::Step) => step_need(u, o, k, m, None),
+        Some(Way::Mid) => Ok(mid12_runs(o, k, m)?.map(|(_, need)| need)),
+        Some(Way::Wg) => wg_need(u, o, k, m),
+        Some(Way::Prompt) => Ok(prompt_run(u, o, k, m, None)?.map(|r| r.bytes)),
+        None => Ok(None),
     }
 }
 
@@ -847,14 +869,13 @@ pub unsafe fn linear(w: &Pack, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize,
     };
     let twelve = w.is_twelve();
     let Some(r) = this_route(twelve, o, k, m)? else { return Ok(false) };
-    match r {
-        ROUTE_GEMM => step_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs),
-        ROUTE_MID if twelve => mid12_linear(u, w, x, m, y, (ws, ws_bytes, done), cs),
-        ROUTE_MID | ROUTE_WG if !twelve && u != Unpacker::Tiered && m <= 64 => step_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs),
-        ROUTE_WG => wg_linear(u, w, x, m, y, (ws, ws_bytes, done), cs),
-        ROUTE_DECODE | ROUTE_AHEAD | ROUTE_SPLIT | ROUTE_BIG if k % 64 == 0 => prompt_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs),
+    match way(u, r, o, k, m) {
+        Some(Way::Step) => step_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs),
+        Some(Way::Mid) => mid12_linear(u, w, x, m, y, (ws, ws_bytes, done), cs),
+        Some(Way::Wg) => wg_linear(u, w, x, m, y, (ws, ws_bytes, done), cs),
+        Some(Way::Prompt) => prompt_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs),
         // (what the library refuses: its own error)
-        _ => Ok(false),
+        None => Ok(false),
     }
 }
 
@@ -4813,6 +4834,30 @@ mod tests {
                 assert_eq!(step_launches(u, 4096, m, true), step_launches(u, 4096, m, false), "{u:?}, {m} tokens");
             }
         }
+    }
+
+    /// A matrix the packer takes (rows a multiple of 64, columns of 16) has a product of the engine's at every number of tokens on every GPU: where K is no multiple
+    /// of 64 no prompt kernel takes it, and a prompt's tokens run by the step product 64 at a time (a model of such a matrix did not load with a chunk past 64: its
+    /// workspace was refused).
+    #[test]
+    fn every_packed_shape_has_a_product_at_any_number_of_tokens() {
+        let layouts =
+            [Unpacker::Tiered, Unpacker::Compact, Unpacker::Int6, Unpacker::Int5, Unpacker::Int4, Unpacker::Int3, Unpacker::Twelve { hb4: 0, xmax: 4 }];
+        let gpus = [75, 80, L4 + 89, L40S + 89, GEFORCE + 89, A10 + 86, 90, H100 + 90, GH200 + 90, 120, 80 + WITH_SPLIT, H100 + 90 + WITH_SPLIT];
+        for (o, k) in [(256, 32), (1024, 1200), (1152, 4304), (4096, 4096), (64, 16)] {
+            for m in [1, 16, 17, 64, 65, 128, 129, 513, 1024, 1025, 4096, 8192] {
+                for (u, gpu) in layouts.into_iter().flat_map(|u| gpus.map(|g| (u, g))) {
+                    let r = route(gpu, matches!(u, Unpacker::Twelve { .. }), o, k, m).unwrap();
+                    let w = way(u, r, o, k, m);
+                    assert!(w.is_some(), "{o} x {k}, {m} tokens, {u:?}, GPU {gpu}: route {r}");
+                    assert!(k % 64 == 0 || w == Some(Way::Step), "{o} x {k}, {m} tokens, {u:?}, GPU {gpu}: {w:?}");
+                }
+            }
+        }
+        assert_eq!(step_launches(Unpacker::Tiered, 32, 1000, false), Some((64, StepK::Mt(4))));
+        assert_eq!(step_launches(Unpacker::Tiered, 32, 1000, true), Some((32, StepK::Mt(2))));
+        // (a prompt's tokens by a K the prompt kernels take are still theirs)
+        assert_eq!((step_ok(4096, 4096, 65), step_ok(4096, 4104, 65)), (false, false));
     }
 
     #[test]

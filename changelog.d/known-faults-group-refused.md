@@ -1,0 +1,1 @@
+- A model that a group of GPUs refuses while it loads ends with the refusal alone: every GPU's thread has ended before the error is returned.

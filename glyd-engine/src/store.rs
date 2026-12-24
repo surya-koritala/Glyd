@@ -150,6 +150,20 @@ pub fn check_dtypes(model: &str, weights: u64, dtypes: &[(String, u64)], packed:
     None
 }
 
+/// MODEL, a directory or a repo in the Hub's cache that lacks none of its files (`hub::lacking`). One that lacks some is none, to be downloaded (what is
+/// missing alone is fetched), and offline is refused, naming the file and the command that fetches it.
+pub fn held(model: &str) -> Done<Option<Source>> {
+    let Ok(s) = Source::find(model) else { return Ok(None) };
+    if Path::new(model).is_dir() || hub::lacking(&hub::hub_cache(), model).is_none() {
+        return Ok(Some(s));
+    }
+    if hub::offline() {
+        let (what, fix) = hub::offline_refusal(model);
+        return Err(Refusal::new(what, fix));
+    }
+    Ok(None)
+}
+
 /// The model's files on the Hub, or why not: the repo listed, its weights counted by dtype (a checkpoint that is not bf16 is refused here, before any download).
 pub fn hub_plan(model: &str, ui: &RefCell<Ui>) -> Done<(Hub, Remote, Vec<Entry>)> {
     hub_plan_as(model, ui, false)

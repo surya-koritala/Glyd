@@ -471,6 +471,21 @@ fn offline_nothing_connects_and_a_model_that_is_not_here_is_refused_with_what_to
     assert_eq!((h.connections.load(Ordering::SeqCst), p.connections.load(Ordering::SeqCst)), (0, 0), "offline, something connected");
     // (the same model, not offline: it is there to be had)
     assert!(glyd(&d, &["pull", REPO], &reachable).0);
-    assert!(h.connections.load(Ordering::SeqCst) > 0);
+    let asked = h.connections.load(Ordering::SeqCst);
+    assert!(asked > 0);
+    // (here now: a pull offline has nothing to fetch and says so; with a file of the folder gone, the file is named and the command that fetches it)
+    let (ok, printed) = glyd(&d, &["pull", REPO, "--offline"], &reachable);
+    assert!(ok && printed.contains(&format!("{REPO} is on this computer already")), "{printed}");
+    let snapshots = d.join("hub").join("models--google--gemma-4-12B-it").join("snapshots");
+    let snapshot = std::fs::read_dir(&snapshots).unwrap().next().unwrap().unwrap().path();
+    std::fs::remove_file(snapshot.join("config.json")).unwrap();
+    for args in [vec!["pull", REPO, "--offline"], vec!["fit", REPO, "--machine", "rtx4090", "--offline"]] {
+        let (ok, printed) = glyd(&d, &args, &reachable);
+        assert!(!ok && printed.contains("config.json, and nothing is downloaded offline (--offline)"), "{args:?}: {printed}");
+        assert!(printed.contains(&format!("glyd pull {REPO}, which fetches what is missing")) && !printed.contains("not a model on"), "{args:?}: {printed}");
+    }
+    assert_eq!(h.connections.load(Ordering::SeqCst), asked, "offline, something connected");
+    // (and that command fetches it)
+    assert!(glyd(&d, &["pull", REPO], &reachable).0 && snapshot.join("config.json").exists());
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -1,0 +1,1 @@
+- A GGUF file of Mistral Large 4 is read with the epsilon it names for its indexer's layer norms (`attention.layer_norm_epsilon`), on the GPU and on the CPU. It was taken for 1e-6 whatever the file said.

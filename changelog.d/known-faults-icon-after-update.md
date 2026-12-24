@@ -1,0 +1,1 @@
+- After `glyd update`, a terminal says that the icon that is shown is the old one until it is quit and shown again; the icon's own words say so only where another version was installed. An icon set to be shown at login after an update starts at the next login on Linux (its entry named a file that was gone), and `glyd update OLD` on Windows puts the icon's program back too.

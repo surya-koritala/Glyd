@@ -68,8 +68,10 @@ is not here. Move the disk to a computer with another GPU, and the first start t
 A computer with no network takes the package from a file. Download it from the release on another computer, copy it over, and:
 
 ```
-$ glyd backend install glyd-backend-v0.42.0-linux-x86_64-cuda13-ada.tar.gz
+$ glyd backend install glyd-backend-vX.Y.Z-linux-x86_64-cuda13-ada.tar.gz
 ```
+
+X.Y.Z is the version of the glyd that takes it (`glyd --version`): the package comes from the same release.
 
 A folder of such files works too. Packages are kept in `backends` in the cache folder, or in the folder `GLYD_BACKENDS` names. A
 folder `backends` beside the program is looked in as well.

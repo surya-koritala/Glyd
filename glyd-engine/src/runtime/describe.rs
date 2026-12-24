@@ -13279,9 +13279,10 @@ const MISTRAL_FP8: &[(&str, &str)] = &[
 ///    is the last layer before it that lends any of the same sort (rotating or not): transformers keeps one lent cache a sort, vLLM and llama.cpp the
 ///    named layer's, and the two agree exactly there. Without the list every layer makes its own.
 ///  - the indexer (`index_n_heads` heads of `index_head_dim`, the best `index_topk` tokens kept, a key a token): `indexer_types` a layer, "full" (its own)
-///    or "shared" (the picks of the layer before); its queries are a LayerNorm (1e-6, a bias) of the layer's normed input through `wq_b`
-///    (`Indexer::q_in`), each head times its own scale by position (`Indexer::pos_scale`), then on a rotating layer the first `qk_rope_head_dim` channels
-///    of each head turned as the attention's; its keys `wk` of the same input, LayerNorm-ed (1e-6, a bias) and turned alike; a token's score sum_h w_h
+///    or "shared" (the picks of the layer before); its queries are a LayerNorm (`indexer_norm_eps`, 1e-6 where unsaid; a bias) of the layer's normed
+///    input through `wq_b` (`Indexer::q_in`), each head times its own scale by position (`Indexer::pos_scale`), then on a rotating layer the first
+///    `qk_rope_head_dim` channels of each head turned as the attention's; its keys `wk` of the same input, LayerNorm-ed (the same eps, a bias) and
+///    turned alike (transformers has 1e-6 in its code, vLLM and llama.cpp read the eps); a token's score sum_h w_h
 ///    relu(q_h . k / sqrt(index_head_dim)), w the weights' product of the input over sqrt(heads).
 ///  - `mlp_layer_types` a layer, "dense" (a gated MLP of `intermediate_size`) or "sparse" (the experts); without it the first `first_k_dense_replace`
 ///    layers (1 where unsaid) are dense. The experts: `n_routed_experts` of `moe_intermediate_size`, chosen by the softmax of the router's fp32 logits, the
@@ -13431,7 +13432,12 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
     if !itypes.is_empty() && itypes.len() < layers {
         return err(format!("{mt}: indexer_types has {} entries for {layers} layers", itypes.len()));
     }
-    let layer_norm = Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps: 1e-6, rounding: Rounding::F32 };
+    // (the eps of the indexer's two LayerNorms, its queries' and its keys')
+    let ix_eps = k.opt_f64("indexer_norm_eps")?.unwrap_or(1e-6);
+    if !(ix_eps > 0.0 && ix_eps < 1.0) {
+        return err(format!("{mt}: indexer_norm_eps = {ix_eps} is not a LayerNorm's"));
+    }
+    let layer_norm = Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps: ix_eps as f32, rounding: Rounding::F32 };
     // the feed-forward
     let first_dense = k.opt_usize("first_k_dense_replace")?.unwrap_or(1);
     let sparse: Vec<bool> = match k.raw("mlp_layer_types") {
@@ -13553,7 +13559,7 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
                 top_k: itop,
                 block: 1,
                 shared: shared_ix,
-                form: IndexForm::LAYER_KEYS,
+                form: IndexForm::Gated { key: layer_norm },
                 rope: if turns { rd } else { 0 },
                 q_in: Some(layer_norm),
                 pos_scale: true,

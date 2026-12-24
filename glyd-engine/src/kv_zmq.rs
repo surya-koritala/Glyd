@@ -10,7 +10,8 @@
 //! always sets it, and Dynamo reads no batch without it); each event a map with its `type` first, `BlockStored` (`block_hashes`,
 //! `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name`), `BlockRemoved` (`block_hashes`, `medium`), `AllBlocksCleared`. A
 //! block's hash is the low 64 bits of its name (`kv::block_hash`), an unsigned integer; `medium` is `GPU` or `CPU`. Not written: the fields vLLM leaves out
-//! when they are unset.
+//! when they are unset, and `extra_keys`, where vLLM names what else than its tokens a block's hash is made of (its images, its request's `cache_salt`, its adapter): the
+//! event of such a block is told from a plain request's by its hash alone.
 //!
 //! Beside it, on an endpoint of its own, vLLM's replay socket (`serve_replays`): a ROUTER that a subscriber asks, with a batch's number, for every batch from
 //! that one on. It is sent the batches the log still has as messages of the same three frames (an empty frame first, as a ROUTER answers a DEALER or a REQ),
