@@ -12504,7 +12504,7 @@ impl Beside {
     }
 }
 
-/// Each mixture-of-experts layer's router as the description reads it (its matrix, hash table and choice bias, f32, from the checkpoint), by the executor's layer
+/// Each mixture-of-experts layer's router as the description reads it (its matrix, hash table, choice bias and scale an expert, f32, from the checkpoint), by the executor's layer
 /// number: what a check measures a choice of experts by on an engine's own router input (`ffn::route_of`). Loaded only where the engine computes experts on the
 /// host, for the batch checks' choices apart (`Judge`).
 pub(crate) struct Routers(BTreeMap<usize, (crate::runtime::kinds::Moe, crate::runtime::reference::Params)>);
@@ -12535,7 +12535,7 @@ impl Routers {
             let roles = owner.and_then(|o| desc.blocks.get(o)).ok_or_else(|| Error(format!("{label}: block {b}: no block owns its experts")))?;
             let mut p = Params::new();
             for (role, src_of) in
-                roles.iter().filter(|(r, _)| matches!(r.as_str(), "router" | "router_bias" | "router_a" | "router_b" | "hash" | "choice_bias"))
+                roles.iter().filter(|(r, _)| matches!(r.as_str(), "router" | "router_bias" | "router_a" | "router_b" | "hash" | "choice_bias" | "expert_scale"))
             {
                 let (shape, v) = model::load(&src, role, src_of).map_err(|e| e.context(&label))?;
                 p.put(role, &shape, v);
@@ -12689,14 +12689,23 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
     if scratch.is_some() {
         random_model(case, &dir)?;
     }
+    // (the reference reads each expert's own tensors: a case that holds another case's weights in a stacked form is read as that case's own model, made beside it)
+    let read = match &scratch {
+        Some(s) if case_of_form(case) != case => {
+            let own = s.dir.join(case_of_form(case));
+            random_model(case_of_form(case), &own)?;
+            own
+        }
+        _ => dir.clone(),
+    };
     // (--across N: one prompt either side of the N rows past which the products cut their sums otherwise, and nothing else)
     if a.flag("across").is_some() {
-        return across::check(a, case, &dir);
+        return across::check(a, case, &dir, &read);
     }
-    let (strict, mut fails) = sizes(a, case, &dir, Simulated::AsItIs)?;
+    let (strict, mut fails) = sizes(a, case, &dir, &read, Simulated::AsItIs)?;
     // (every reply to be the reply alone: held to the bit at every size as the engine runs, with nothing left for a run without the simulation)
     if matches!(case, "deepseek-v4" | "deepseek-v41") && !strict {
-        fails += sizes(a, case, &dir, Simulated::Off)?.1;
+        fails += sizes(a, case, &dir, &read, Simulated::Off)?.1;
     }
     if fails > 0 {
         return err(format!("roundcheck {case}: {fails} failed"));
@@ -12712,8 +12721,8 @@ enum Simulated {
     Off,
 }
 
-/// `round_check` of one engine on the model in `dir`: whether every reply is to be the reply alone, and the comparisons that failed.
-fn sizes(a: &crate::args::Args, case: &str, dir: &Path, sim: Simulated) -> Result<(bool, usize)> {
+/// `round_check` of one engine on the model in `dir`, which the CPU reference reads from `read`: whether every reply is to be the reply alone, and the comparisons that failed.
+fn sizes(a: &crate::args::Args, case: &str, dir: &Path, read: &Path, sim: Simulated) -> Result<(bool, usize)> {
     use crate::conv::Gen;
     use crate::sched::{ModelStep, PrefillJob, Row};
     let level = a.flag("level").unwrap_or("penguin");
@@ -12730,7 +12739,7 @@ fn sizes(a: &crate::args::Args, case: &str, dir: &Path, sim: Simulated) -> Resul
     };
     let routers = routers_of(dir, &e)?;
     // (the reference reads the release's own values: at a level that loses bits it computes another model, and a choice apart is a near tie or a failure, as for a real model)
-    let on_cpu = routers.as_ref().filter(|_| random && o.layout.is_none()).map(|r| by_reference::ByReference::new(dir, r));
+    let on_cpu = routers.as_ref().filter(|_| random && o.layout.is_none()).map(|r| by_reference::ByReference::new(read, r));
     // (figures alone past 16 rows where the quantizations are simulated)
     let simulates = matches!(case, "deepseek-v4" | "deepseek-v41") && sim == Simulated::AsItIs;
     match sim {

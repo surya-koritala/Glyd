@@ -35,7 +35,8 @@ fn read(s: &mut dyn ModelStep, prompt: &[u32], after: &[u32], by: usize) -> Resu
     Ok(rows)
 }
 
-pub(super) fn check(a: &crate::args::Args, case: &str, dir: &Path) -> Result<()> {
+/// The check of the model in `dir`, which the CPU reference reads from `reads`.
+pub(super) fn check(a: &crate::args::Args, case: &str, dir: &Path, reads: &Path) -> Result<()> {
     use crate::conv::Gen;
     let level = a.flag("level").unwrap_or("penguin");
     if level_layout(level)?.is_some() {
@@ -52,7 +53,7 @@ pub(super) fn check(a: &crate::args::Args, case: &str, dir: &Path) -> Result<()>
         _ => load_dyn(case, dir, &o, level)?,
     };
     let Some(routers) = routers_of(dir, &e)? else { return err(format!("{case} has no experts: `roundcheck {case}` holds its rows to each other")) };
-    let reference = ByReference::new(dir, &routers);
+    let reference = ByReference::new(reads, &routers);
     let vocab = e.desc().vocab as u32;
     let Some((_, s)) = e.as_step(1)? else { return err(format!("{case}: no scheduler's step")) };
     if s.chunk() < most || s.window() < most + STEPS + 1 {
