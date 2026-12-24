@@ -1221,7 +1221,12 @@ fn case(
     let cu = Cuda::over(&dy)?;
     let mut seam = Seam::new(&cu, &dy, &m)?;
     if prompt + steps + 1 > o.ctx || prompt > o.chunk {
-        return err(format!("a prompt of {prompt} and {steps} steps: a chunk of {} and a cache of {}", o.chunk, o.ctx));
+        return err(format!(
+            "nothing compared: a prompt of {prompt} is one pass here and wants --chunk {prompt} at the least (it is {}), and with {steps} steps after it --ctx {} at the least (it is {})",
+            o.chunk,
+            prompt + steps + 1,
+            o.ctx
+        ));
     }
     // (Blk is the depth mix's completed groups, or a value residual's source, which every pass puts anew from its tokens)
     if chain && (dy.kc_width(Slot::S) > 0 || (dy.kc_width(Slot::Blk) > 0 && !m.layers.iter().any(crate::runtime::reference::RefLayer::v_res))) {

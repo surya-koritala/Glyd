@@ -231,10 +231,26 @@ impl KeptRun {
 }
 
 impl Dyn {
+    /// The keys of the selected sequence's first `n` tokens in ring `ring`, `width` bf16 values each, as the kernels find them: by the sequence's block table where the
+    /// ring is paged, else one after another.
+    fn keys_read(&self, ring: usize, n: usize, width: usize) -> Result<Vec<u16>> {
+        let (base, mut k) = (self.ring_off[ring].0 as usize, vec![0u16; n * width]);
+        let Some(pg) = &self.paged else {
+            self.kc.read(base, &mut k)?;
+            return Ok(k);
+        };
+        let (table, block) = (pg.gpu_table(self.seq, ring)?, super::pages::BLOCK);
+        for (b, part) in k.chunks_mut(block * width).enumerate() {
+            let at = *table.get(b).ok_or_else(|| Error(format!("token {}: past the sequence's blocks", b * block)))? as usize;
+            self.kc.read(base + at * block * width * 2, part)?;
+        }
+        Ok(k)
+    }
+
     /// `Dyn::trace_picks`' record of a block-max pick `x` of layer `l` on the `n` rows whose masks are `at`'s, at positions `pos`: a record an index head
     /// (`PickTrace::head`), each row's picks the positions its mask holds up to its own, in order (what the head's queries attend to), with the head's
     /// index query of each row (`iq`: n rows of the heads' queries, bf16) and the ring `ring`'s keys, one a position up to the last row's, as the pick read
-    /// them: what a check judges the pick on. A pass of one sequence in order, its ring unpaged, as every traced pick's.
+    /// them: what a check judges the pick on. A pass of one sequence in order, its ring one room or in the pages of a scheduler's step.
     #[allow(clippy::too_many_arguments)]
     unsafe fn trace_kept(&self, p: &Part, l: usize, x: &IdxPick, at: &KeptAt, n: usize, pos: u64, iq: u64, ring: usize) -> Result<()> {
         if !std::ptr::eq(p, &self.big) || self.pick_trace.borrow().is_none() {
@@ -253,16 +269,13 @@ impl Dyn {
         if places.iter().any(|&q| q < 0) || places.windows(2).any(|w| w[1] != w[0] + 1) {
             return err(format!("layer {l}: picks traced on rows at positions {places:?}, where a pass's rows are one sequence's in order"));
         }
-        if self.table_of(self.seq, ring) != 0 {
-            return err(format!("layer {l}: picks traced on a paged ring of index keys"));
-        }
         // (the rows' index queries and the keys of every position the last row sees, as the pick read them)
         let (dim, last) = (x.dim(), places.last().map_or(0, |&q| q as usize));
-        let (mut q16, mut k16) = (vec![0u16; n * x.heads * dim], vec![0u16; (last + 1) * dim]);
+        let mut q16 = vec![0u16; n * x.heads * dim];
         // SAFETY: the n rows of the heads' queries the pick read, from the pass's slot, into host memory of that size; the stream is synchronized after.
         crate::dev::copy_d2h_async(q16.as_mut_ptr() as *mut _, iq, q16.len() * 2, self.dev.stream)?;
         self.dev.sync()?;
-        self.kc.read(self.ring_off[ring].0 as usize, &mut k16)?;
+        let k16 = self.keys_read(ring, last + 1, dim)?;
         let f = |v: &[u16]| v.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect::<Vec<f32>>();
         let keys: Vec<Vec<f32>> = k16.chunks(dim).map(f).collect();
         let block = x.ratio.max(1);

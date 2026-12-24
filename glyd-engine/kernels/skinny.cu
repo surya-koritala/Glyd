@@ -1,6 +1,6 @@
-// The skinny products of the four-, five- and six-bit block layouts (gpu/glyd_gpu.cu's Int4, Int5 and Int6; glyd-gpu/src/pack.rs has their bytes): y [M, N] = x [M, K] W^T for M of 1 to 8 rows, which is what a decode step
+// The skinny products of the four-, five- and six-bit block layouts (gpu/glyd_gpu.cu's Int4, Int5 and Int6; glyd-gpu/src/pack.rs has their bytes): y [M, N] = x [M, K] W^T for M of 1 to 48 rows, which is what a decode step
 // (and the verification of a few drafts) asks of a model's always-on matrices. The library's tensor-core path pads M and leaves the memory half idle at these sizes; these read the steps as they are laid out, make the weights bf16
-// pairs in registers and multiply them on the tensor cores, and are bound by the bytes (95 to 101% of the card's 736 GB/s on the matrices of 18 MB and more, whatever the rows).
+// pairs in registers and multiply them on the tensor cores, and are bound by the bytes: a large matrix is read about as fast as the GPU's memory gives it.
 //
 // A block takes one row block (64 rows, blockIdx.x) over the whole of K, its 8 warps taking the pairs of steps (32 columns, the span of one scale) in turn: warp w the pairs w, w + 8, ... so that the 8 of them read adjacent
 // kilobytes. A step is 64 rows by 16 columns in the order the tensor cores take their operand (pack.rs `lane_place`): lane l = 4g + t holds, for weight i = 4n + 2jh + jl (n 0 to 7), the weight of row 8n + g and column
@@ -238,7 +238,7 @@ __device__ __forceinline__ void skinny_entry(const unsigned char* data, const un
     const bool wrote = M > 8 ? skinny_mma_t<BITS, X, 2, ASK, SPLIT>(data, blocks, x, y, N, K, M, base, red, parts, done) : skinny_mma_t<BITS, X, 1, ASK, SPLIT>(data, blocks, x, y, N, K, M, base, red, parts, done);
     (void)wrote;  // (in every form the one block of a row block that wrote its 64 rows of y goes on here: the place for work that follows them)
 }
-// (each form is a kernel of its own: with the asking behind a test in it, the plain one lost 12 to 18% on Gemma 4 12B's 3,840-row matrices at 1 row, RTX 4080 SUPER)
+// (each form is a kernel of its own: with the asking behind a test in it, the plain one was slower on matrices of 3,840 rows at 1 row, RTX 4080 SUPER)
 #define SKINNY(NAME, BITS, ASK) \
     extern "C" __global__ void __launch_bounds__(256, 2) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M) { skinny_entry<BITS, false, ASK>(data, blocks, x, y, N, K, M, 0); }
 SKINNY(x4, 4, false)

@@ -74,6 +74,7 @@ pub(super) struct Lossless {
     /// The pages a latent's attention unpacks for a sequence (`kv12_latents`): its blocks up to its rows' last position, -1 past them; a context's blocks.
     pub list: Buf,
     pub ws: Buf,
+    /// The most splits a decode's grid has, which its workspace holds (`LibDecode::splits_of`: each window's own).
     pub splits: i64,
     /// Deterministic capacity (R4b): each raw pool's slabs and the groups whose rings draw on it (a page that finds no place for an entry takes one; one that finds
     /// no slab is void), each ring's pool, the escape pool's chunks, and what the growths of this step have promised (`pages::Ledger`, `Dyn::kv12_room`).
@@ -462,7 +463,7 @@ impl Dyn {
             lx.first[rp.kind].ptr + at,
             rp.shape.round,
             (n * rp.parts) as i64,
-            lx.splits,
+            self.ldec.as_ref().map_or(lx.splits, |d| d.splits_of(rp.shape.window)),
             rp.shape.scale,
             att,
             stride,

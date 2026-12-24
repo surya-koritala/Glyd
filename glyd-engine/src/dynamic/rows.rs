@@ -792,6 +792,12 @@ pub fn exact_way_taken() -> Option<ExactWay> {
 
 static EXACT_WAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Whether this process's model holds exact replies: they were asked for (`exact`) and the engine took a way of holding them (`exact_way_taken`). What a
+/// server says of itself.
+pub(crate) fn exact_held() -> bool {
+    exact() && exact_way_taken().is_some()
+}
+
 /// What `--exact-replies` is refused with: the model's name is the caller's to say, `why` what of it the mode does not hold.
 pub(crate) fn exact_refused(why: &str) -> String {
     format!("exact replies (--exact-replies) are not held for this model: {why}. Without the flag it is served as before, a reply then able to differ in its last bits by what runs beside it (docs/serve-api.md, Exact replies)")
@@ -1291,7 +1297,11 @@ impl StepRoom {
         // (12-bit pages are not drafted on, `lookup_refusal`)
         let lookup = lookup && !pages;
         let rows = step_rows(users, lookup.then_some(self.guesses));
-        STEP_SMALL + self.chunk + if lookup { self.round } else { 0 } + self.rows_bytes(rows, self.splits(ctx), pages)
+        let splits = self.splits(ctx);
+        // (the logits of a scored prompt's rows, where the step has fewer: src/dynamic/score.rs. Counted on each GPU of several too, where a model cut over them holds none: a plan is given
+        // each GPU's room before it knows how many it takes)
+        let scored = super::score::logits_bytes(self.vocab, super::score::ROWS, rows) as u64;
+        STEP_SMALL + self.chunk + scored + if lookup { self.round } else { 0 } + self.rows_bytes(rows, splits, pages)
     }
 
     /// The parts a head's keys of a context of `ctx` tokens are cut into in the decode's attention, on a GPU of the most processors.
@@ -2708,7 +2718,7 @@ impl Dyn {
     }
 
     /// Sequence `slot`'s prompt chunk `tokens` (at its place in the sequence), as `prefill` runs one chunk: the head on its last row where `last`.
-    fn chunk_alone(&mut self, slot: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
+    fn chunk_alone(&mut self, slot: usize, tokens: &[u32], last: bool, score: Option<&mut super::score::Ask>) -> Result<Option<Sample>> {
         self.settle_slot(slot)?;
         self.select(slot)?;
         let n = tokens.len();
@@ -2729,10 +2739,13 @@ impl Dyn {
         self.dec.set(0);
         let r = unsafe {
             // (a draft's part of the chunk, as `prefill` hands it: a draft model's first input, a draft head's rows)
-            self.pieces_pass(n, (pp, pp), last as usize).and_then(|_| match self.follows {
-                Some(_) => Ok(()),
-                None => self.draft_after_chunk(self.n, tokens, last),
-            })
+            // (a pass read for log-probabilities has its head after them, `score_rows`)
+            self.pieces_pass(n, (pp, pp), (last && score.is_none()) as usize).and_then(|_| score.map_or(Ok(()), |ask| self.score_rows(n, last, ask))).and_then(
+                |_| match self.follows {
+                    Some(_) => Ok(()),
+                    None => self.draft_after_chunk(self.n, tokens, last),
+                },
+            )
         };
         self.dec.set(usize::MAX);
         r?;
@@ -2744,6 +2757,29 @@ impl Dyn {
         } else {
             Ok(None)
         }
+    }
+
+    /// `ModelStep::prefill`: `tokens` at `start` of sequence `slot`, a chunk alone; `score`: its rows' log-probabilities asked for (`ModelStep::score`).
+    pub(super) fn prefill_asked(
+        &mut self,
+        slot: usize,
+        start: usize,
+        tokens: &[u32],
+        last: bool,
+        score: Option<&mut super::score::Ask>,
+    ) -> Result<Option<Sample>> {
+        if self.seq_n(slot) != start {
+            return err(format!("a chunk at {start} of sequence {slot}, which holds {}", self.seq_n(slot)));
+        }
+        let timed = super::prof::begin();
+        self.host_before(&[(slot, start, tokens.len())])?;
+        let r = self.chunk_alone(slot, tokens, last, score)?;
+        self.host_window()?;
+        self.kv12_stepped();
+        self.cands.fresh(last as usize);
+        self.end_expert_step()?;
+        super::prof::end(timed, 0, tokens.len());
+        Ok(r)
     }
 
     /// Places for the states after each guessed row of a pass of `jobs` (a sequence's jobs after its first: `sched::Row::drafts`), where the model has states: each such
@@ -4014,7 +4050,7 @@ impl Dyn {
             }
         }
         self.query_room()?;
-        Ok(())
+        self.score_room()
     }
 
     /// A small device room for a query's answer (`DRAW_BINS_BYTES`, or a count and SELECT_CAP + 1 tokens and logits), made once.
@@ -4357,19 +4393,15 @@ impl ModelStep for Dyn {
         }
     }
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
-        let slot = pages[0] as usize;
-        if self.seq_n(slot) != start {
-            return err(format!("a chunk at {start} of sequence {slot}, which holds {}", self.seq_n(slot)));
-        }
-        let timed = super::prof::begin();
-        self.host_before(&[(slot, start, tokens.len())])?;
-        let r = self.chunk_alone(slot, tokens, last)?;
-        self.host_window()?;
-        self.kv12_stepped();
-        self.cands.fresh(last as usize);
-        self.end_expert_step()?;
-        super::prof::end(timed, 0, tokens.len());
-        Ok(r)
+        self.prefill_asked(pages[0] as usize, start, tokens, last, None)
+    }
+    fn scores(&self) -> std::result::Result<(), &'static str> {
+        self.score_refusal().map_or(Ok(()), Err)
+    }
+    fn score(&mut self, job: &PrefillJob, next: &[u32], k: usize, words: bool) -> Result<crate::sched::Scored> {
+        let mut ask = super::score::Ask { next, k, words, lps: Vec::with_capacity(next.len()), rows: Vec::new(), head: Default::default() };
+        let sample = self.score_chunk(job.pages[0] as usize, job.start, job.tokens, job.last, &mut ask)?;
+        Ok(crate::sched::Scored { sample, lps: ask.lps, rows: ask.rows, head: ask.head })
     }
     fn prefill_rows(&self) -> usize {
         if self.batchable() && self.prompts_together() {
