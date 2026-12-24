@@ -11534,8 +11534,9 @@ impl crate::draft::Drafter for Told {
 /// (`Params::no_draft`), token for token: alone, where a round of its own checks them (`dynamic::accept`), and at once, where they ride in the step. The guesses
 /// are the replies' own tokens, one in five another, so that rounds keep all of them, some and none, whatever a random model draws. Each way counts the guesses
 /// it kept and those it did not. Where the engine guesses (alone, for a model a round can go back in; at once, for one whose guesses ride and requests that
-/// change nothing on the row), none of either proves nothing and fails; where it does not, the line says NOT GUESSED. `held`: whether a reply alone, and one of
-/// several at once, is held to it to the last token (their rows have the bits of their own passes) or counted. How many replies failed.
+/// change nothing on the row), none of either proves nothing and fails, whether the replies are held or counted: the guesses are given, and run whatever the steps
+/// have taken (`Sched::knowing`). Where it does not, the line says NOT GUESSED. `held`: whether a reply alone, and one of several at once, is held to it to the
+/// last token (their rows have the bits of their own passes) or counted. How many replies failed.
 fn drawn_as_with_no_drafts(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec<u32>], like: &crate::sched::Reply, held: [bool; 2]) -> Result<usize> {
     use crate::conv::Gen;
     use crate::sched::{Reply, Sched};
@@ -11588,9 +11589,10 @@ fn drawn_as_with_no_drafts(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec
                 .collect();
             let (of, tried) = (got.len() * users, n[2] > 0 && n[2] < n[1]);
             let word = match (apart.is_empty(), held) {
+                _ if due && !tried => "FAIL",
                 (true, _) if tried => "PASS",
-                (true, _) if !due => "NOT GUESSED",
-                (true, _) | (false, true) => "FAIL",
+                (true, _) => "NOT GUESSED",
+                (false, true) => "FAIL",
                 (false, false) => "COUNTED",
             };
             println!(
@@ -11777,15 +11779,17 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
         s.knowing(Vec::new());
         let own = got.iter().zip(&plain).filter(|(a, b)| a == b).count();
         let (drafted, kept) = (s.stats.drafts[1] - rode[1], s.stats.drafts[2] - rode[2]);
-        let ok = own == prompts.len() && kept > 0 && kept < drafted;
-        fails += (exact && !ok) as usize;
+        // (the guesses are given, so some are kept and some not on every model, where its replies are held as where they are counted)
+        let (same, tried) = (own == prompts.len(), kept > 0 && kept < drafted);
+        let word = match (same, exact) {
+            _ if !tried => "FAIL",
+            (true, _) => "PASS",
+            (false, true) => "FAIL",
+            (false, false) => "COUNTED",
+        };
+        fails += (word == "FAIL") as usize;
         println!(
-            "{} {case}: the same at once, guessed from those replies with one token in five another: {own} of {} replies the same, {kept} of {drafted} drafts kept",
-            match (ok, exact) {
-                (true, _) => "PASS",
-                (false, true) => "FAIL",
-                (false, false) => "COUNTED",
-            },
+            "{word} {case}: the same at once, guessed from those replies with one token in five another: {own} of {} replies the same, {kept} of {drafted} drafts kept",
             prompts.len()
         );
     }
@@ -11827,17 +11831,14 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
                 (held, same) = (held + 1, same + (x == y && ra == rb) as usize);
             }
         }
-        let ok = held > 0 && same == held && right > 0;
-        if exact {
-            fails += !ok as usize;
-        }
-        let word = if ok {
-            "PASS"
-        } else if exact {
-            "FAIL"
-        } else {
-            "COUNTED"
+        // (here too the guesses are given: none kept is no check, on any model)
+        let word = match held > 0 && same == held {
+            _ if right == 0 => "FAIL",
+            true => "PASS",
+            false if exact => "FAIL",
+            false => "COUNTED",
         };
+        fails += (word == "FAIL") as usize;
         println!(
             "{word} {case}: the states kept at {held} boundaries of {} replies, {same} of them those kept with no drafts, byte for byte ({right} of {guessed} drafts kept)",
             few.len()
@@ -11847,9 +11848,11 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
     println!("  {case}: {rounds} rounds of drafts by {how}, {drafted} tokens drafted, {kept} kept");
     let flag = if model { "--draft-model" } else { "--lookup" };
     if fails > 0 {
-        return err(format!("usercheck {case} {flag}: {fails} replies not the model's own"));
+        return err(format!("usercheck {case} {flag}: {fails} replies not the model's own, or parts whose guesses did not run"));
     }
-    if rounds == 0 {
+    // (a lookup's rounds here are printed and held to nothing: a random model seldom repeats itself, and whether a guess runs then turns on the times the steps took. The parts above whose guesses are
+    // given hold their own counts. A draft model guesses every round)
+    if model && rounds == 0 {
         return err(format!("usercheck {case} {flag}: no round was drafted"));
     }
     println!("PASS usercheck {case} {flag}");

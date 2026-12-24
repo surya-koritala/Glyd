@@ -261,6 +261,15 @@ impl Pace {
     /// The steps the estimate from the other sizes stands for against a size's own.
     const WEIGHT: f32 = 0.5;
 
+    /// Every step in the same time: each guess that may be kept pays. For a check, whose guesses are to run whatever this machine was doing beside it.
+    pub fn even() -> Pace {
+        Pace {
+            seen: [(1e6, 1.0); 8],
+            #[cfg(test)]
+            still: false,
+        }
+    }
+
     fn size(rows: usize) -> usize {
         (rows.max(1).next_power_of_two().ilog2() as usize).min(7)
     }

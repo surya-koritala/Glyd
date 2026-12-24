@@ -2226,7 +2226,8 @@ impl<B: ModelStep> Sched<B> {
     }
 
     /// The sequences that go on as one of `texts` does (a prompt and its reply) guessed from that text (`draft::known`), and as ever again where `texts` is empty: for checks,
-    /// whose random models seldom write what their prompts say.
+    /// whose random models seldom write what their prompts say. These guesses run as far as the step has room, whatever its steps have taken (`portion`): a check's count of them says what the
+    /// engine did with them, not how fast the machine was.
     pub fn knowing(&mut self, texts: Vec<Vec<u32>>) {
         self.known = texts;
     }
@@ -5419,7 +5420,8 @@ impl<B: ModelStep> Sched<B> {
                 s.trust.gains(&r.guess, s.reply.max_new.saturating_sub(s.generated + 1).min(window.saturating_sub(s.tokens.len() + 1)))
             })
             .collect();
-        for (r, k) in rows.iter_mut().zip(crate::draft::spread(&gains, room, &self.pace)) {
+        let even = (!self.known.is_empty()).then(crate::draft::Pace::even);
+        for (r, k) in rows.iter_mut().zip(crate::draft::spread(&gains, room, even.as_ref().unwrap_or(&self.pace))) {
             r.run = k;
         }
     }
@@ -7140,6 +7142,30 @@ pub(crate) mod tests {
             assert!(s.be.carried.iter().any(|&c| c > DRAFT_MOST), "{:?}", s.be.carried);
             assert_eq!(s.stats.rows, s.be.steps.iter().sum::<usize>() as u64, "a row that carries drafts is one row of the step's figures");
         }
+    }
+
+    /// A check's given guesses (`knowing`) run whatever the steps took: with a row that costs as much as a step of its own nothing the sequences' own text guesses is run, and the same requests, told what
+    /// their replies are, have the same guesses run as where a row costs nothing, some kept and some not.
+    #[test]
+    fn given_guesses_run_whatever_the_steps_took() {
+        let ran = |row: f32, told: bool| {
+            let mut s = Sched::new(riding(4, 512, 64, 32), 4);
+            s.pace = crate::draft::Pace::still(std::array::from_fn(|i| 1.0 + row * (1 << i) as f32));
+            let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+            if told {
+                s.knowing(ps.iter().map(|p| [&p[..], &echoed(p, 60)].concat()).collect());
+            }
+            let rx: Vec<_> = ps.iter().map(|p| add_reply(&mut s, p.clone(), reply(60))).collect();
+            run(&mut s);
+            for (k, r) in rx.iter().enumerate() {
+                assert_eq!(collect(r), (echoed(&ps[k], 60), Finish::Length), "request {k}, a row at {row}, told {told}");
+            }
+            s.stats.drafts
+        };
+        assert_eq!(ran(100.0, false), [0; 3]);
+        let [rounds, drafted, kept] = ran(100.0, true);
+        assert!(rounds > 0 && kept > 0 && kept < drafted, "{rounds} rounds, {kept} of {drafted} kept");
+        assert_eq!(ran(0.0, true), [rounds, drafted, kept]);
     }
 
     /// Drafts where steps are launched ahead: a step is launched before the one before it lands while no sequence has a guess worth its rows, and lands first where one has;
