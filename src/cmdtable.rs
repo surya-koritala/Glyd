@@ -1070,6 +1070,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("repo"),
     DevFlag::value("report").but(&["tiercheck"]),
     DevFlag::value("resident"),
+    DevFlag::value("rest"),
     DevFlag::value("reuse"),
     DevFlag::value("revision"),
     DevFlag::switch("rgb"),
