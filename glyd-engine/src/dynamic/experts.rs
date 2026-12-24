@@ -413,10 +413,12 @@ struct JoinedShape {
 /// The routed experts of a model at a block level, saved once from the release by `save_experts` (src/store.rs `experts_saved`: the cache's copy of the
 /// release at the level's layout, `ORG--NAME-REVISION-LAYOUT`) and read back by `held` as `block_packs` would make them: glyd.json (`EXPERTS_FORMAT`,
 /// the layout, the release's repo and revision, a record a block of experts: its number among the model's blocks of experts, its file and its two
-/// matrices' shapes) and a file a block of experts (`experts-MMMM.safetensors`: the first matrices' codes and scales, then the second's, U8).
+/// matrices' shapes, and which fit chose their codes: `glyd_gpu::save::fit_of`, 1 where it names none, as the copies made before it did not) and a file a
+/// block of experts (`experts-MMMM.safetensors`: the first matrices' codes and scales, then the second's, U8).
 pub struct SavedExperts {
     pub dir: std::path::PathBuf,
     pub layout: Layout,
+    pub fit: u64,
     blocks: std::collections::BTreeMap<usize, (String, JoinedShape, JoinedShape, bool)>,
 }
 
@@ -455,7 +457,14 @@ impl SavedExperts {
             let rows_down = r.get("down_rows").and_then(Value::as_bool).unwrap_or(false);
             blocks.insert(k, (file, shape(r.get("up"), k)?, shape(r.get("down"), k)?, rows_down));
         }
-        Ok(Some(SavedExperts { dir: dir.to_path_buf(), layout, blocks }))
+        let fit = m.get("fit").and_then(Value::as_u64).unwrap_or(1);
+        Ok(Some(SavedExperts { dir: dir.to_path_buf(), layout, fit, blocks }))
+    }
+
+    /// Whether an earlier packer than this glyd's chose the codes: the same bytes to read, further from the release's weights. (A later glyd's copy is as good as
+    /// this one's at least, and is not made again.)
+    pub fn earlier(&self) -> bool {
+        self.fit < glyd_gpu::save::fit_of(self.layout)
     }
 
     /// The block of experts `moe` (its number among the model's blocks of experts) as `block_packs` makes it, read from its file; None where it is not saved.
@@ -593,6 +602,7 @@ pub fn save_experts(
         ("format".into(), Value::from(EXPERTS_FORMAT)),
         ("level".into(), Value::from(crate::levels::name_of(level))),
         ("layout".into(), Value::from(level.name())),
+        ("fit".into(), Value::from(glyd_gpu::save::fit_of(level))),
         ("source".into(), Value::Object(vec![("repo".into(), Value::from(source.0)), ("revision".into(), source.1.map_or(Value::Null, Value::from))])),
         ("blocks".into(), Value::Array(recs)),
     ]);
