@@ -26,6 +26,10 @@ on:
         description: "all: every check; cluster: the build and the three checks of glyd cluster through real engine processes alone (ci.yml: a change that reaches Starlings and not the engine)"
         type: string
         default: all
+      nightly:
+        description: "the night's run: the checks that have a short form run whole (roundcheck's every row count and chunk size on the kinds that pick experts or pools)"
+        type: boolean
+        default: false
       client_model:
         description: the model served for the client checks (a lossy level of a model released in the last six months)
         type: string
@@ -455,7 +459,7 @@ jobs:
             GLYD_ENGINE_STEP_TOKENS=64 "$E" usercheck "$c" --users 4 --level penguin
             GLYD_ENGINE_ONE_STEP=0 "$E" usercheck "$c" --users 4 --level penguin
             # (one sequence's logits by what its step holds beside it, against its row alone: what the other sequences hold changes nothing, and a step of 16 rows or fewer is the row's own
-            # pass bit for bit; the larger steps are counted. logits.rs roundcheck)
+            # pass bit for bit; in a larger one a row stays within its kind's bound, or picked other experts or pools and holds to the reference by its own picks. logits.rs roundcheck)
             "$E" roundcheck "$c"
             # (and where every reply is to be the reply alone: decode steps of up to 64 sequences, not a bit of a row's logits differing from its row alone)
             GLYD_ENGINE_BATCH_PREFILL=0 "$E" roundcheck "$c"
@@ -551,6 +555,23 @@ jobs:
             rm -rf "$RUNNER_TEMP/tp-$c"
           done
           [ -z "$failed" ] || { echo "every layer across two places differs from one GPU for:$failed"; exit 1; }
+      - name: A row beside more than 16 others where a token picks its experts or its pools (random models made here; a row whose picks part from its row alone is held to the CPU reference taking the same picks; four row counts and one chunk size, every one of them at night; logits.rs roundcheck, logits/by_reference.rs)
+        if: matrix.part == 2 && inputs.scope == 'all'
+        env:
+          FORM: ${{ !inputs.nightly && '--short' || '' }}
+          NIGHT: ${{ inputs.nightly }}
+        run: |
+          for c in kimi-dsa deepseek-v4 deepseek-v41 ling; do
+            "$E" roundcheck "$c" $FORM
+          done
+          # (a pass a block of rows longer than another: its products cut their sums into other parts, so rows differ in their last digits. A prompt of 272 tokens in one pass against passes of
+          # 256 and 16, each held to the reference by its own picks; at night on every kind that picks. logits/across.rs)
+          "$E" roundcheck qwen4x --across 256
+          if [ "$NIGHT" = true ]; then
+            for c in kimi-dsa deepseek-v4 deepseek-v41 ling; do
+              "$E" roundcheck "$c" --across 256
+            done
+          fi
       - name: Exact replies (--exact-replies, logits/exact.rs; random plain dense models at every level batched, every logit of a row the same at every row count, chunking and cache state; a random model of each other kind one a pass) whole replies through the scheduler the replies alone, with requests sent back for room and for the KV cache made another size; the models the mode does not hold refused in words
         if: matrix.part == 2 && inputs.scope == 'all'
         run: |

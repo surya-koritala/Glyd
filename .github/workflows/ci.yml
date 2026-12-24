@@ -1824,6 +1824,7 @@ jobs:
       model: ${{ inputs.task == 'gpu' && inputs.model || 'ibm-granite/granite-4.2-3b:wren' }}
       logits: ${{ needs.changes.outputs.gpulogits == 'true' }}
       scope: ${{ needs.changes.outputs.gpuscope || 'all' }}
+      nightly: ${{ needs.changes.outputs.nightly == 'true' }}
 
   # The speed of the engine on the project's GPU machine (GPU_RUNNER), held to main's last result on the same GPU: `glyd-engine bench` (glyd-engine/src/bench.rs,
   # docs/bench.md) puts the gate's loads on `glyd-engine serve`, and `bench --compare` fails the run where a metric is worse than the noise band (the measured

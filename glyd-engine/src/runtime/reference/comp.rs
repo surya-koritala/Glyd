@@ -479,6 +479,7 @@ mod tests {
             layers,
             p: Params::new(),
             record: None,
+            rounds: false,
             before: Vec::new(),
             slot: Default::default(),
             order: Vec::new(),
