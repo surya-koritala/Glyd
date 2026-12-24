@@ -180,7 +180,7 @@ impl Gpu {
     pub fn pass(&self) -> Result<Pass<'_>> {
         let cmd = self.queue.commandBuffer().ok_or_else(|| Error("Metal: no command buffer".into()))?;
         let enc = cmd.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent).ok_or_else(|| Error("Metal: no compute encoder".into()))?;
-        Ok(Pass { gpu: self, cmd, enc, ended: false, beside: false })
+        Ok(Pass { gpu: self, cmd, enc, ended: false, beside: false, written: 0 })
     }
 
     /// The bytes this process holds on the GPU now.
@@ -299,8 +299,20 @@ struct Cut {
 /// tokens, groups of 128, 64 and 32 go by the kernel of many. What is left, and every token of a shorter pass, goes by the kernels of one order: which of
 /// them is a matter of time alone. Sixteen at a time by `own`, whose tile of decoded weights serves them all; what is left over them by one more such
 /// group from nine on, by one of eight, or by `few`, four, two or one at a time. A dense weight needs no decoding: up to twelve tokens go by `few`. `held` is
-/// the rows the input's buffer holds: where it has eight, five to seven tokens go by the group of eight too, which reads the rows past them.
-fn cut(bits: u32, rows: usize, tokens: usize, held: usize) -> Vec<Cut> {
+/// the rows the input's buffer holds: where it has eight, five to seven tokens go by the group of eight too, which reads the rows past them. The first
+/// `written` tokens of a longer pass are rows of replies: cut apart from the prompt's after them, they go by the kernels of one order as well.
+fn cut(bits: u32, rows: usize, tokens: usize, written: usize, held: usize) -> Vec<Cut> {
+    if tokens <= ONE_ORDER || written == 0 {
+        return cut_alike(bits, rows, tokens, held, tokens > ONE_ORDER);
+    }
+    let written = written.min(tokens);
+    let mut out = cut_alike(bits, rows, written, held, false);
+    out.extend(cut_alike(bits, rows, tokens - written, held - written, true).into_iter().map(|c| Cut { at: written + c.at, ..c }));
+    out
+}
+
+/// `cut` of tokens that are all rows of replies or all a prompt's: whole groups by the kernel of many where `many` says so.
+fn cut_alike(bits: u32, rows: usize, tokens: usize, held: usize, many: bool) -> Vec<Cut> {
     let (parts, dense, mut at, mut out) = (parts_of(rows), bits == 16, 0, Vec::new());
     // (`n` tokens by `kernel` in groups of `each`, a group's rows `high`)
     let mut launch = |kernel: String, n: usize, each: usize, high: usize, wide: usize, room: usize| {
@@ -310,7 +322,7 @@ fn cut(bits: u32, rows: usize, tokens: usize, held: usize) -> Vec<Cut> {
         }
     };
     let mut left = tokens;
-    if tokens > ONE_ORDER {
+    if many {
         for eights in [4, 2, 1] {
             let each = 8 * eights * TILES;
             launch(format!("many_{bits}_{eights}"), left / each * each, each, 64, TILES, 0);
@@ -510,6 +522,8 @@ pub struct Pass<'g> {
     ended: bool,
     /// Its launches run together now (`beside`).
     beside: bool,
+    /// The first tokens of its products that are rows of replies being written (`Pass::written`).
+    written: usize,
 }
 
 /// A pass the GPU was given (`Pass::commit`): it runs after those given before it, while the host goes on.
@@ -571,6 +585,12 @@ impl Drop for Pass<'_> {
 }
 
 impl Pass<'_> {
+    /// The first `rows` tokens of the pass's products are each the next one of a reply, what comes after them a prompt's: those rows are added in the one order
+    /// (`ONE_ORDER`) however long the prompt's part is, so a reply's products have the same bits whatever is read beside it.
+    pub fn written(&mut self, rows: usize) {
+        self.written = rows;
+    }
+
     /// The launches `f` makes run together: none of them reads or writes what another writes. What is launched after them reads what they all wrote.
     pub fn beside(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         if self.beside {
@@ -636,7 +656,7 @@ impl Pass<'_> {
     /// The products made for speed (products.metal) of `m`'s whole blocks of 64 rows: y [tokens, m.rows] = x [tokens, m.cols] times m turned, by the launches
     /// `cut` says, together. The caller has held every buffer to these numbers.
     fn fast_product(&mut self, x: &Buf, m: &Fast, y: &Buf, tokens: usize) -> Result<()> {
-        let launches = cut(m.bits, m.rows, tokens, x.bytes / (4 * m.cols));
+        let launches = cut(m.bits, m.rows, tokens, self.written, x.bytes / (4 * m.cols));
         self.beside(|p| {
             launches.iter().try_for_each(|&Cut { ref kernel, at, n, groups, wide, room }| {
                 let a = [
@@ -1185,13 +1205,17 @@ mod tests {
     }
 
     /// The launches a product's tokens are cut in take each token once and in order, from 1 to 300 tokens, in groups that hold them all; `own` and `many`
-    /// never read a row the input does not hold, eight at once; and up to `ONE_ORDER` tokens every launch is of a kernel of one order, with the matrix's own parts.
+    /// never read a row the input does not hold, eight at once; and up to `ONE_ORDER` tokens every launch is of a kernel of one order, with the matrix's own
+    /// parts, as is every launch of the rows of replies in a longer pass. Rows beside a prompt's 128 tokens take no launch more than the same tokens of a prompt.
     #[test]
     fn a_products_tokens_are_each_cut_into_one_launch() {
         for (bits, rows) in [(6, 64), (5, 512), (4, 576), (4, 1088), (16, 1024), (16, 8192), (6, 12288), (6, 32768)] {
-            for (tokens, held) in (1..=300).flat_map(|t| [(t, t), (t, t + 2), (t, 512)]) {
-                let (mut at, what) = (0, format!("{bits} bits, {rows} rows, {tokens} tokens of {held}"));
-                for c in cut(bits, rows, tokens, held) {
+            assert!((1..=48).all(|w| cut(bits, rows, w + 128, w, 512).len() <= cut(bits, rows, w + 128, 0, 512).len()), "{bits} bits, {rows} rows");
+            let written = |t: usize| [0, 1, 3, 6, 16, 50, t].into_iter().filter(move |&w| w <= t);
+            let counts = (1..=300).flat_map(|t| written(t).flat_map(move |w| [(t, w, t), (t, w, t + 2), (t, w, 512)]));
+            for (tokens, written, held) in counts {
+                let (mut at, what) = (0, format!("{bits} bits, {rows} rows, {tokens} tokens of {held}, {written} of them written"));
+                for c in cut(bits, rows, tokens, written, held) {
                     let (name, size) = c.kernel.rsplit_once('_').map(|(k, n)| (k, n.parse::<usize>().unwrap())).unwrap();
                     let (kind, of) = name.split_once('_').unwrap();
                     let (each, high, wide) = match kind {
@@ -1202,7 +1226,8 @@ mod tests {
                     assert!(c.at == at && c.n > 0 && c.groups == (rows / high, c.n.div_ceil(each)) && c.wide == wide, "{what}: {c:?}");
                     assert!(of == bits.to_string() && super::KERNELS.contains(&c.kernel.as_str()), "{what}: {c:?}");
                     assert!(kind == "few" || c.n >= 8 || (kind, size) == ("own", 1) && c.at + 8 <= held, "{what}: {c:?}");
-                    assert!(kind != "many" || tokens > ONE_ORDER, "{what}: {c:?}");
+                    assert!(kind != "many" || tokens > ONE_ORDER && c.at >= written, "{what}: {c:?}");
+                    assert!(c.at >= written || c.at + c.n <= written || tokens <= ONE_ORDER, "{what}: {c:?}");
                     at += c.n;
                 }
                 assert_eq!(at, tokens, "{what}");
@@ -1297,12 +1322,12 @@ mod tests {
     }
 
     /// Products of 1 to 56 tokens by a matrix of each layout, cut in eight, four and two parts. Up to `ONE_ORDER` tokens each token's product is to the bit
-    /// what the CPU makes of it in the order the kernels are written to (products.metal), so whatever runs beside it; past them it is the reference's to
-    /// 1e-5 of the largest. Nothing is written past the last token.
+    /// what the CPU makes of it in the order the kernels are written to (products.metal), so whatever runs beside it, and so are the products of the rows of
+    /// replies (`Pass::written`) beside a prompt's 48 to 132 tokens; every other is the reference's to 1e-5 of the largest. Nothing is written past the last.
     #[test]
     fn a_product_of_any_count_of_tokens_is_each_tokens_own() {
         const PAST: f32 = 12345.0;
-        let (g, most) = (Gpu::open().unwrap(), 56);
+        let (g, most) = (Gpu::open().unwrap(), 148);
         // (a row's sum by its parts: whole runs of 32 columns, the columns past them the last part's)
         let in_order = |w: &[f32], x: &[f32], parts: usize| {
             let runs = w.len() / 32;
@@ -1338,12 +1363,14 @@ mod tests {
                     x.chunks(cols).take(ONE_ORDER).flat_map(|r| held_f.chunks(cols).map(|w| in_order(w, r, parts_of(rows))).collect::<Vec<_>>()).collect();
                 let (m, dense) = (pack.map(|p| QMat::of_tiered(&g, &p).unwrap()), g.upload(&held).unwrap());
                 // (five to seven tokens a second time, of an input that holds no more: by the kernel of a few)
-                for (tokens, held) in (1..=most).map(|t| (t, most)).chain([(5, 5), (6, 6), (7, 7)]) {
-                    let what = format!("{bits} bits, {rows} x {cols}, {tokens} tokens of {held}");
+                let beside = [(49, 1), (60, 7), (132, 4), (136, 8), (143, 11), (148, 16)].map(|(t, w)| (t, w, most));
+                for (tokens, written, held) in (1..=56).map(|t| (t, 0, most)).chain([(5, 0, 5), (6, 0, 6), (7, 0, 7)]).chain(beside) {
+                    let what = format!("{bits} bits, {rows} x {cols}, {tokens} tokens of {held}, {written} written");
                     let own = g.upload(&x[..held * cols]).unwrap();
                     let xb = if held == most { &xb } else { &own };
                     let y = g.upload(&vec![PAST; (tokens + 8) * rows]).unwrap();
                     let mut p = g.pass().unwrap();
+                    p.written(written);
                     match &m {
                         Some(m) => m.product(&mut p, xb, &y, tokens).unwrap(),
                         None => p.matmul(xb, &dense, true, &y, rows, cols, tokens).unwrap(),
@@ -1353,10 +1380,9 @@ mod tests {
                     assert!(past.iter().all(|&v| v == PAST), "{what}: written past the last");
                     let off = rel(got, &want[..tokens * rows]);
                     assert!(off <= 1e-5, "{what}: off the reference by {off:.2e}");
-                    if tokens <= ONE_ORDER {
-                        let apart = got.iter().zip(&ours).filter(|(a, b)| a != b).count();
-                        assert_eq!(apart, 0, "{what}: values that are not the CPU's in the kernels' order");
-                    }
+                    let one = if tokens <= ONE_ORDER { tokens } else { written };
+                    let apart = got[..one * rows].iter().zip(&ours).filter(|(a, b)| a != b).count();
+                    assert_eq!(apart, 0, "{what}: values that are not the CPU's in the kernels' order");
                 }
             }
         }

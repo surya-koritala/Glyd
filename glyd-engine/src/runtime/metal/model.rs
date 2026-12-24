@@ -1260,7 +1260,7 @@ impl MetalModel {
             return err(format!("the logits of {head_rows} tokens: 1 to {} (the pass's, and {HEAD_ROWS})", HEAD_ROWS.min(len.max(1))));
         }
         let heads: Vec<usize> = if self.cut.last { (len - head_rows.min(len)..len).collect() } else { Vec::new() };
-        let f = self.launch_pass(input, &[Run { slot, start, len }], &heads, &[])?;
+        let f = self.launch_pass(input, &[Run { slot, start, len }], 0, &heads, &[])?;
         self.land_pass(f)?;
         if !self.cut.last {
             // (the boundary: each value rounded to the nearest bf16, ties to even, as the reference rounds)
@@ -1328,10 +1328,10 @@ impl MetalModel {
 
     /// A pass given to the GPU: the batch `input` (the tokens on the first stage, the boundary of the stage before on a later one), its rows those of `runs`
     /// one after another, each run's keys and values stored in, and its attention reading, its own slot's caches; the products, the norms and the MLPs over
-    /// the whole batch. On the last stage the logits of the batch's rows `heads`. `after` are the batch's tokens the pass before this one chooses, each with
-    /// its head row there. Returns the flight buffers it uses (`land_pass`, then `logits_of` and `samples`); each run's sequence holds its tokens from here
+    /// the whole batch, whose first `written` rows are replies' (`Pass::written`). On the last stage the logits of the batch's rows `heads`. `after` are the
+    /// batch's tokens the pass before this one chooses, each with its head row there. Returns the flight buffers it uses (`land_pass`, then `logits_of` and `samples`); each run's sequence holds its tokens from here
     /// on, and a pass that was refused changed nothing.
-    fn launch_pass(&mut self, input: StageIn, runs: &[Run], heads: &[usize], after: &[(usize, usize)]) -> Result<usize> {
+    fn launch_pass(&mut self, input: StageIn, runs: &[Run], written: usize, heads: &[usize], after: &[(usize, usize)]) -> Result<usize> {
         let (d, ctx) = (self.desc.hidden, self.ctx);
         let t: usize = runs.iter().map(|r| r.len).sum();
         if let Some(why) = &self.broken {
@@ -1398,6 +1398,7 @@ impl MetalModel {
         let (f, s) = (&self.flights[now], &self.scratch);
         let g = self.gpu.clone();
         let mut p = g.pass()?;
+        p.written(written);
         if let Some(e) = embed {
             if !after.is_empty() {
                 p.take_chosen(&f.token, &f.after, t, &self.flights[before].chosen, self.flights[before].heads)?;
@@ -1589,7 +1590,7 @@ impl ModelStep for MetalModel {
         if !self.cut.whole() {
             return err(format!("layers {}..{} of the model: a stage runs its pass through `stage`", self.cut.layers.0, self.cut.layers.1));
         }
-        let tag = self.launch_pass(StageIn::Tokens(&tokens), &runs, &heads, &after)?;
+        let tag = self.launch_pass(StageIn::Tokens(&tokens), &runs, rows.len(), &heads, &after)?;
         self.flights[tag].asked = (rows.len(), jobs.iter().map(|j| j.last).collect());
         Ok(Launched { done: None, tag })
     }
@@ -1923,6 +1924,63 @@ pub(crate) mod tests {
             assert!(forward_rows(&mut one, &[(0, 1, held[0]), (1, 2, held[1] + 1)]).unwrap_err().msg.contains("where the sequence holds"));
             assert!(forward_rows(&mut one, &[(0, 1, held[0]), (3, 2, 0)]).unwrap_err().msg.contains("has 3 slots"));
             assert_eq!((0..3).map(|s| one.held_at(s)).collect::<Vec<_>>(), held);
+        }
+    }
+
+    /// A reply's rows have the same bits alone and beside others: 15 sequences, each given its tokens in passes of its own in one model and, in another, in
+    /// steps of 1 to 15 rows, most of them with the next tokens of a sixteenth sequence's prompt read beside them (31 to 128 of them). Every logit of every
+    /// row is the same, for matrices as a release stores them and packed at each lossy level, dense models and one of experts.
+    #[test]
+    fn a_replys_rows_have_their_own_bits_beside_others_and_a_prompts_tokens() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        const REPLIES: usize = 15;
+        for (what, cfg) in [("dense", config(false)), ("dense with key norms", config(true)), ("experts", experts_config(true))] {
+            let d = crate::runtime::describe::describe(&cfg).unwrap();
+            let t = if what == "experts" { drawn(&d) } else { tensors(&d, 704) };
+            let from = release(&format!("own-bits-{}", what.replace(' ', "-")), &cfg, &t);
+            for level in [None, Some(crate::weights::Layout::Int6), Some(crate::weights::Layout::Int5), Some(crate::weights::Layout::Int4)] {
+                let what = format!("{what}, {}", level.map_or("as released", |l| l.name()));
+                let load = || {
+                    let mut m = match level {
+                        None => MetalModel::load(gpu.clone(), &from, &ModelConfig::load(&from).unwrap(), 1024).unwrap(),
+                        Some(l) => {
+                            let save = from.join(l.name());
+                            if !save.exists() {
+                                crate::pack::run_with(&from.to_string_lossy(), &save, 2, l, true).unwrap();
+                            }
+                            MetalModel::load_saved(gpu.clone(), &save, &ModelConfig::load(&save).unwrap(), 1024).unwrap().0
+                        }
+                    };
+                    m.set_users(REPLIES + 1).unwrap();
+                    m
+                };
+                let (mut one, mut alone) = (load(), load());
+                let mut next = Vec::new();
+                for s in 0..REPLIES {
+                    let p: Vec<u32> = (0..3 + 7 * s as u32 % 40).map(|i| (i * 37 + 11 * s as u32 + 3) % 512).collect();
+                    let (a, b) = (one.forward_last(s, &p, 0).unwrap(), alone.forward_last(s, &p, 0).unwrap());
+                    assert_eq!(a, b, "{what}: the prompt of slot {s}");
+                    next.push(crate::runtime::cpu::largest(&a).token);
+                }
+                let slots: Vec<[i32; 1]> = (0..=REPLIES as i32).map(|s| [s]).collect();
+                for n in 1..=REPLIES {
+                    // (the rows in another order at each step, and not always the same sequences)
+                    let who: Vec<usize> = (0..n).map(|i| (4 * i + n) % REPLIES).collect();
+                    let rows: Vec<Row> = who.iter().map(|&s| Row::new(next[s], one.held_at(s), &slots[s])).collect();
+                    let (start, long) = (one.held_at(REPLIES), [128u32, 0, 100, 44, 31][n % 5]);
+                    let read: Vec<u32> = (0..long).map(|i| (i * 29 + 5 * n as u32) % 512).collect();
+                    let jobs = [PrefillJob { pages: &slots[REPLIES], start, tokens: &read, last: false }];
+                    ModelStep::round(&mut one, &rows, if long > 0 { &jobs } else { &[] }).unwrap();
+                    for (r, &s) in who.iter().enumerate() {
+                        let got = ModelStep::logits(&mut one, r).unwrap();
+                        let want = alone.forward_last(s, &[next[s]], alone.held_at(s)).unwrap();
+                        let apart = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                        assert_eq!(apart, 0, "{what}: logits of row {r} of {n}, {long} tokens of a prompt beside them, that are not the reply's alone");
+                        next[s] = crate::runtime::cpu::largest(&want).token;
+                    }
+                }
+            }
+            std::fs::remove_dir_all(&from).unwrap();
         }
     }
 
