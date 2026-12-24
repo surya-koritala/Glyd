@@ -2485,7 +2485,8 @@ the model's server, so that nothing of it stays on the GPU.
 ### Requests at once and the prompt cache on a Mac (the Metal backend)
 
 On the Apple GPU each step decodes a token of up to eight sequences in one pass: the products, the norms and the MLPs run over the sequences
-together, and each sequence's attention reads its own keys and values. A sequence's reply is the one it gets alone.
+together, and each sequence's attention reads its own keys and values. A sequence's numbers can differ in their last bits from those it gets
+alone (Exact replies, above).
 
 A finished conversation stays in its slot (`--users` slots), in the memory the GPU and the computer share, so nothing is copied to keep it: its
 next turn goes on from the tokens it already ran, and a request that begins with the same system prompt as a kept or running one takes that
