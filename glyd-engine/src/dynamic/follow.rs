@@ -1,0 +1,1196 @@
+//! A draft head of the model's own beside the scheduler's steps of several sequences (`ModelStep::follow`).
+//!
+//! The head is one block or two that reads the model's last state at a position and the token after it, and guesses the token after that. So it runs once a step's tokens are known: one pass over
+//! the step's rows, each its sequence's own (the rows a prompt's chunk ran too, so that the head's keys have no holes), whose last row of each sequence makes its first guess; then a pass a further
+//! guess, a row a sequence, each reading the head's own state and the guess before. The guesses ride in the next step as prompt lookup's do (`sched::Row::drafts`): the model's own rows say which are
+//! kept, and a head that guesses wrong costs time and changes no token.
+//!
+//! Beside rows that decode and nothing else, whose tokens the step chooses itself (the largest logit, or a draw it makes), the first pass is queued right behind the step (`Dyn::follow_behind`): over
+//! every row of it, kept or not, each with the token the step left on the GPU, so that the GPU does not wait for the host to read them. The host then takes the guess after the last row kept.
+//!
+//! The head's keys and values are in the pools of the model's (`Dyn::page`), in the same blocks, so what becomes of a sequence's blocks (shared by name, swapped, given back) becomes of the head's
+//! with them. A row the model runs again at a position writes the head's over again too: what a guess past the kept ones left there is never read.
+//!
+//! Of a row no guess is asked at (all of a prompt's but its last, and those before the last one kept of a step) only its keys and values are read again, so nothing else of it is made (`Brief`): not
+//! the head's attention, nor what stands after it.
+use super::{head, op_rides, rides, rows, Draft, Dyn, ModelDesc, MtpFront, Op, Slot, SLOTS};
+use crate::dev::{copy_d2d_async, Buf};
+use crate::ffi::{err, Error, Result};
+use crate::sched::{Followed, Following, ModelStep};
+
+/// A sequence's rows of a pass: its slot, their first row in the pass, the first one's position, and how many.
+type Run = (usize, usize, usize, usize);
+
+/// A pass of the head most of whose rows no guess is asked at (`Dyn::follow_pass`): the others end at the head's last attention, once their keys and values are made (`Dyn::attn_brief`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Brief {
+    /// The head's last attention: its layer, and its place in it (`last_keys`).
+    pub(super) at: (usize, usize),
+    /// The leading rows whose keys and values are made in one launch, each through its own sequence's table, and the parts they are.
+    pub(super) tabled: (usize, usize),
+    /// Where the slots of the rows asked for a guess are on the GPU, and their positions.
+    pub(super) asked: (u64, u64),
+}
+
+/// The last operation of a head by which a row reads another (its layer, and its place in it): what a row leaves after it is read by the row's own guess alone. That is the head's last attention,
+/// before which every row runs whole. None for a head whose rows act on each other otherwise than by an attention over the keys each writes (a recurrent state, a sliding convolution, a latent
+/// attention, one that reads another's keys): such an operation takes a sequence's rows in their order, and every row runs whole through all of it.
+pub(super) fn last_keys(d: &ModelDesc) -> Option<(usize, usize)> {
+    let mut last = None;
+    for (l, ops) in d.layers.iter().enumerate() {
+        for (i, op) in ops.iter().enumerate() {
+            match op {
+                Op::Attn(a) if op_rides(op) && a.writes && !a.two_sided => last = Some((l, i)),
+                _ if rows::row_wise(op) && op.rings().is_empty() && op.states().is_empty() => {}
+                _ => return None,
+            }
+        }
+    }
+    last
+}
+
+/// The slots (by `Slot as usize`) that hold every row of a brief pass whose last attention is at `at`: the head's input and what the operations up to that attention's keys leave. The others hold the
+/// rows asked for a guess alone. Every slot, where one of those operations is of a kind whose slots are not named here.
+pub(super) fn every_rows_slots(d: &ModelDesc, at: (usize, usize)) -> [bool; SLOTS] {
+    let mut held = [false; SLOTS];
+    let mut hold = |slots: &[Slot]| slots.iter().for_each(|&s| held[s as usize] = true);
+    hold(&[Slot::Hid]);
+    let before = d.layers.iter().enumerate().flat_map(|(l, ops)| ops.iter().enumerate().map(move |(i, op)| ((l, i), op))).take_while(|x| x.0 < at).map(|x| x.1);
+    for op in std::iter::once(&d.first).chain(before) {
+        match *op {
+            Op::MtpIn { front: MtpFront::Joined { .. }, .. } => hold(&[Slot::In, Slot::X]),
+            Op::RmsNorm { y, .. } | Op::Norm { y, .. } | Op::LayerNorm { y, .. } | Op::Linear { y, .. } | Op::F8Lin { y, .. } => hold(&[y]),
+            // (one before the last: its rows are all read on)
+            Op::Attn(_) => hold(&[Slot::Qo, Slot::Att]),
+            _ => return [true; SLOTS],
+        }
+    }
+    held
+}
+
+/// What the head needs of the step before it.
+pub(super) struct Follows {
+    /// The last pass's rows, in its order.
+    ran: Vec<Run>,
+    /// The state of the last pass's every row where the pass moved some of its rows to its end for the LM head (`logits_pass`), and whether it did; else they are in the model's own slot.
+    states: Buf,
+    moved: bool,
+    /// The rows of the steps the head reads later (`Following::Later`), and their states, a step's after those of the step before.
+    later: Vec<Run>,
+    kept: Buf,
+    /// What the head does with the rows of the step to come (`ModelStep::following`), and, once a step with the first pass queued behind it is read, the token chosen after each of its rows with the
+    /// head's guess after that one: None where no pass was queued behind the last step.
+    how: Following,
+    read: Option<Vec<(u32, u32)>>,
+    queue: Option<Queue>,
+    /// Where a brief pass's other rows end (`last_keys`; None: every pass runs its rows whole), and the brief pass that runs now.
+    last_keys: Option<(usize, usize)>,
+    now: std::cell::Cell<Option<Brief>>,
+    /// The slots, then the positions, of the rows a brief pass is asked a guess at.
+    asked: Buf,
+    /// The GPU's waits for the host around the head's passes, for measures: from a step's samples read to the head's first pass queued, and from its last guesses read to the next step queued. Each
+    /// the moment it began, if it runs, then how many there were and their time in ns.
+    waits: [std::cell::Cell<(Option<std::time::Instant>, u64, u64)>; 2],
+}
+
+/// The room of what is queued behind a step without a wait: the sources of its rows' tokens and the draws of its rows, written by the host before each step and read by copies that the step's end
+/// waits for, and the same with the tokens' ids on the GPU.
+struct Queue {
+    host: crate::dev::Pinned,
+    src: Buf,
+    ids: Buf,
+    draws: Buf,
+}
+
+/// The bytes of a draw a step makes itself.
+const DRAW: usize = std::mem::size_of::<crate::sampler::Draw>();
+
+impl Follows {
+    /// The bytes of its states, which a plan counts (`HeadRoom`).
+    #[cfg(feature = "dev")]
+    pub(super) fn held(&self) -> usize {
+        self.states.bytes + self.kept.bytes + self.asked.bytes
+    }
+
+    /// The brief pass the head runs now, where it is one.
+    pub(super) fn brief(&self) -> Option<Brief> {
+        self.now.get()
+    }
+
+    /// Whether the head's slots that not every row of a brief pass needs hold a step's rows alone (`Dyn::follow_room`).
+    pub(super) fn is_brief(&self) -> bool {
+        self.last_keys.is_some()
+    }
+
+    /// Wait `i` (`waits`) begins now.
+    pub(super) fn wait(&self, i: usize) {
+        let (_, n, ns) = self.waits[i].get();
+        self.waits[i].set((Some(std::time::Instant::now()), n, ns));
+    }
+
+    /// Wait `i` ends now, where it had begun.
+    pub(super) fn waited(&self, i: usize) {
+        if let (Some(t), n, ns) = self.waits[i].get() {
+            self.waits[i].set((None, n + 1, ns + t.elapsed().as_nanos() as u64));
+        }
+    }
+
+    /// The states of a pass's `n` rows kept, before some are moved.
+    ///
+    /// # Safety
+    /// The model's state slot holds the pass's rows (its layers are queued on the engine's stream).
+    pub(super) unsafe fn keep_states(&self, e: &Dyn, n: usize) -> Result<()> {
+        copy_d2d_async(self.states.ptr, e.big.slot(Slot::H), n * e.big.d.hidden * 2, e.dev.stream)
+    }
+}
+
+/// The parts of a head's pass over the rows `(row in the step's pass, slot, position)`, in the pass's order: a sequence's rows that follow one another as one run, except where the step ran them
+/// as rows that decode (`single`), each a run of its own, which one launch then takes together.
+fn runs_of(rows: &[(usize, usize, usize)], single: impl Fn(usize) -> bool) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for (i, &(row, slot, pos)) in rows.iter().enumerate() {
+        match out.last_mut() {
+            Some(r) if r.0 == slot && r.2 + r.3 == pos && !single(row) && !single(rows[i - 1].0) => r.3 += 1,
+            _ => out.push((slot, i, pos, 1)),
+        }
+    }
+    out
+}
+
+/// Why no model's own draft head follows the sequences of a server started so, in words (`Dyn::head_follows` says the rest, of a model that is loaded): with exact replies (`exact`: `--exact-replies`), and where
+/// a setting has the scheduler's steps run in more than one pass or its keys in no pools. A plan leaves the head out there: loaded beside such a server it would have the model refused, or serve one request at a time.
+pub(crate) fn never_follows(exact: bool) -> Option<&'static str> {
+    match () {
+        _ if exact => Some("exact replies (--exact-replies) are not drafted"),
+        _ if !rows::batch_prefill() => Some("prompts run one a pass (GLYD_ENGINE_BATCH_PREFILL=0)"),
+        _ if !Dyn::one_step_asked() => Some("a step's prompts run in a pass of their own (GLYD_ENGINE_ONE_STEP=0)"),
+        _ if !rows::paging_asked() => Some("the keys and values are not in pools (GLYD_ENGINE_PAGED=0)"),
+        _ => None,
+    }
+}
+
+impl Dyn {
+    /// Whether the engine drafts with a head of the model's own that can follow every sequence of the scheduler's steps: a joined head (it reads the model's last normed state, which every row of a
+    /// pass leaves) with no state of a sequence's but its keys, in rings of the kinds the model has; the whole model on one GPU, its keys in pools, its steps one pass whose rows take guesses.
+    /// Any other head, a draft model, and a head beside 12-bit pages (whose stored blocks a guess not kept cannot be taken from) drafts one sequence alone (`ModelStep::draft`).
+    pub(crate) fn head_follows(&self) -> bool {
+        let Some(dr) = self.draft.as_ref().filter(|x| x.head.is_some() && head::joined(&x.p.d)) else { return false };
+        let kind = |r: &super::Ring| (r.window, r.ratio.max(1));
+        let (big, d) = (&self.big.d, &dr.p.d);
+        self.stage.first
+            && self.stage.last
+            && super::tp::comm().is_none()
+            && Dyn::one_step_asked()
+            && self.prompts_together()
+            && !self.holds_12bit_pages()
+            && rows::paging_asked()
+            && rows::pages_all(big)
+            && rides(big)
+            && d.layers.iter().flatten().all(|op| op_rides(op) && op.states().is_empty())
+            && d.rings.iter().all(|r| big.rings.iter().any(|b| kind(b) == kind(r)))
+    }
+
+    /// The most guesses the head makes for a sequence after a step.
+    pub(super) fn head_guesses_most(&self) -> usize {
+        self.draft.as_ref().map_or(0, |x| x.k)
+    }
+
+    /// The most guesses that ride in a step of `users` sequences: as many as a plan has places for (`plan::head_places`; a development build's GLYD_ENGINE_GUESS_PLACES says how many), or all the head
+    /// makes where they are fewer.
+    pub(super) fn head_beside(&self, users: usize) -> usize {
+        let places = crate::tune!("GLYD_ENGINE_GUESS_PLACES").and_then(|v| v.parse().ok()).unwrap_or(crate::plan::head_places(users));
+        places.min(users * self.head_guesses_most())
+    }
+
+    /// The head's room to follow the scheduler's sequences: its logits and guesses for as many rows as the model's own, and the states of a pass's rows. Before the pools of keys and values take
+    /// what is left.
+    pub(super) fn follow_room(&mut self) -> Result<()> {
+        let (rows, states) = (self.head_room(), Buf::new(self.chunk * self.big.d.hidden * 2)?);
+        let queue = self.queue_room(rows)?;
+        let Some(dr) = self.draft.as_mut() else { return err("room to follow several sequences for an engine without a draft head") };
+        if dr.p.tok.bytes < 4 * rows {
+            dr.p.logits = Buf::new(dr.p.d.vocab * rows * 2)?;
+            (dr.p.tok, dr.p.val) = (Buf::zeroed(4 * rows)?, Buf::zeroed(4 * rows)?);
+        }
+        let keys = last_keys(&dr.p.d).filter(|_| !self.head_whole);
+        if let Some(at) = keys {
+            let (every, rows) = (every_rows_slots(&dr.p.d, at), dr.p.tok.bytes / 4);
+            for (k, b) in dr.p.slots.iter_mut().enumerate().filter(|(k, _)| !every[*k]) {
+                // (the chunk's rows given back before the few are made)
+                *b = Buf::zeroed(2)?;
+                *b = Buf::zeroed(dr.p.d.widths[k].max(1) * rows * 2)?;
+            }
+        }
+        self.follows = Some(Follows {
+            ran: Vec::new(),
+            states,
+            moved: false,
+            later: Vec::new(),
+            kept: Buf::new(self.chunk * self.big.d.hidden * 2)?,
+            how: Following::Not,
+            read: None,
+            queue,
+            last_keys: keys,
+            now: Default::default(),
+            asked: Buf::zeroed(8 * rows)?,
+            waits: Default::default(),
+        });
+        Ok(())
+    }
+
+    /// The room to queue the head's first pass behind a step of up to `rows` rows (`Queue`). None where the step's tokens are not read on the GPU: an embedding or a table read on the host, one the
+    /// library gives no rows of by ids on the GPU, or kernels that make no such ids.
+    fn queue_room(&self, rows: usize) -> Result<Option<Queue>> {
+        let Some(e) = self.big.mats[self.big.d.embed].packed_opt().map(|p| p.pack) else { return Ok(None) };
+        if self.reads_host_tables() || !self.kern.has_step_ids() || self.lora.is_some() || self.tok.as_ref().is_some_and(|b| b.bytes < 4 * rows) {
+            return Ok(None);
+        }
+        let q = Queue {
+            host: crate::dev::Pinned::new((4 + DRAW) * rows)?,
+            src: Buf::zeroed(4 * rows)?,
+            ids: Buf::zeroed(8 * rows)?,
+            draws: Buf::zeroed(DRAW * rows)?,
+        };
+        // SAFETY: the embedding's pack; ids holds one id (0, a row of it), the slot a chunk's rows of the hidden width.
+        let ok = unsafe { self.lib.rows(&e, q.ids.ptr, 1, self.big.slot(Slot::X), self.dev.stream) }.is_ok() && self.dev.sync().is_ok();
+        Ok(ok.then_some(q))
+    }
+
+    /// Every pass of a head that is to follow a scheduler's sequences runs its rows whole (`head_whole`).
+    #[cfg(feature = "dev")]
+    pub(crate) fn head_reads_whole(&mut self) {
+        self.head_whole = true;
+    }
+
+    /// The draft head's keys and values of the first `n` positions of the sequence in `slot`, a position after the other: the bytes its later passes read.
+    #[cfg(feature = "dev")]
+    pub(crate) fn head_kv(&self, slot: usize, n: usize) -> Result<Vec<Vec<u8>>> {
+        use super::pages::BLOCK;
+        let Some(dr) = &self.draft else { return err("the keys of a draft head of an engine without one") };
+        self.dev.sync()?;
+        let (first, mut out) = (self.big.d.rings.len(), vec![Vec::new(); n]);
+        for (r, ring) in dr.p.d.rings.iter().enumerate() {
+            let blocks = self.block_table(slot, first + r, n.div_ceil(BLOCK))?;
+            let (at, row) = (self.ring_off[first + r], ring.nk * ring.d * 2);
+            for (p, out) in out.iter_mut().enumerate() {
+                let place = blocks[p / BLOCK] as usize * BLOCK + p % BLOCK;
+                self.kc.read_onto(at.0 as usize + place * row, row, out)?;
+                self.vc.read_onto(at.1 as usize + place * row, row, out)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the head's first pass can be queued behind a step, and the draws of the step's rows made by it (`Queue`).
+    pub(super) fn follows_behind(&self) -> bool {
+        self.follows.as_ref().is_some_and(|f| f.queue.is_some())
+    }
+
+    /// `ModelStep::following`.
+    pub(super) fn set_following(&mut self, how: Following) {
+        if let Some(f) = &mut self.follows {
+            f.how = if how == Following::Behind && f.queue.is_none() { Following::Landed } else { how };
+            if how != Following::Later {
+                f.later.clear();
+            }
+            if matches!(how, Following::Not | Following::Later) {
+                // (no step waits for the head, nor the head for it)
+                f.waits.iter().for_each(|w| w.set((None, w.get().1, w.get().2)));
+            }
+        }
+    }
+
+    /// Whether the head reads the rows of the step to come as it lands: the step is then run to its end (`ModelStep::launch`).
+    pub(super) fn follows_landed(&self) -> bool {
+        self.follows.as_ref().is_some_and(|f| matches!(f.how, Following::Landed | Following::Behind))
+    }
+
+    /// The states of the step just queued, `ran` its rows from row 0 on, kept for the head to read later where the scheduler asked for that (`Following::Later`).
+    ///
+    /// # Safety
+    /// The model's state slot holds the step's rows (its work is queued on the engine's stream, and the next step's is not).
+    pub(super) unsafe fn keep_for_later(&mut self, ran: impl Iterator<Item = Run>) -> Result<()> {
+        let Some(from) = self.draft.as_ref().map(|dr| self.big.slot(head::state(&dr.p.d))) else { return Ok(()) };
+        let (s, w) = (self.dev.stream, self.big.d.hidden * 2);
+        let Some(f) = self.follows.as_mut().filter(|f| f.how == Following::Later) else { return Ok(()) };
+        let (at, mut n) = (f.later.iter().map(|r| r.3).sum::<usize>(), 0);
+        for (slot, row, pos, rows) in ran {
+            f.later.push((slot, at + row, pos, rows));
+            n += rows;
+        }
+        if (at + n) * w > f.kept.bytes {
+            return err(format!("{} rows for a draft head to read later, where {} are kept", at + n, f.kept.bytes / w));
+        }
+        copy_d2d_async(f.kept.ptr + (at * w) as u64, from, n * w, s)
+    }
+
+    /// The draws of the last pass's `rows` head rows that the scheduler asked of the step (`ModelStep::draw_rows`) queued after its head: each in the place of its row's largest logit's token. Whether
+    /// there were any.
+    pub(super) fn queue_draws(&mut self, rows: usize) -> Result<bool> {
+        let draws: Vec<crate::sampler::Draw> = std::mem::take(&mut self.row_draws)
+            .into_iter()
+            .take(rows)
+            .enumerate()
+            .filter_map(|(r, d)| d.map(|d| crate::sampler::Draw { row: r as i32, ..d }))
+            .collect();
+        if draws.is_empty() {
+            return Ok(false);
+        }
+        let Some(q) = self.follows.as_ref().and_then(|f| f.queue.as_ref()) else { return err("draws asked of a step that makes none") };
+        let bytes = DRAW * draws.len();
+        if bytes > q.draws.bytes {
+            return err(format!("{} draws, where the head has {} rows", draws.len(), q.draws.bytes / DRAW));
+        }
+        // SAFETY: the room's second part holds the draws of the head's rows, last read by a copy that the step before waited for; the head's logits, val and tok hold the rows (`rows` of them, the pass's
+        // head's, queued before this).
+        unsafe {
+            let host = (q.host.ptr as *mut u8).add(q.src.bytes);
+            std::ptr::copy_nonoverlapping(draws.as_ptr() as *const u8, host, bytes);
+            crate::dev::copy_h2d_async(q.draws.ptr, host as *const _, bytes, self.dev.stream)?;
+            self.kern.draw_rows(self.dev.stream, self.big.logits.ptr, self.big.d.vocab, q.draws.ptr, draws.len(), self.big.val.ptr, self.big.tok.ptr)?;
+        }
+        Ok(true)
+    }
+
+    /// The head's first pass queued behind the step that was (its `ran` rows, a token each that decodes, all sampled in order), where the scheduler asked for it: every row with the token the step
+    /// left at it. Whether it was.
+    pub(super) fn follow_behind(&mut self, ran: &[Run]) -> Result<bool> {
+        if !self.follows.as_ref().is_some_and(|f| f.how == Following::Behind) || ran.is_empty() || ran.iter().any(|r| r.3 != 1) {
+            return Ok(false);
+        }
+        let Some(dr) = self.draft.take() else { return Ok(false) };
+        // SAFETY: the step's work is queued on the engine's stream: its rows are in the model's slots, their tokens in the head's.
+        let r = unsafe { self.queue_behind(&dr, ran) };
+        self.draft = Some(dr);
+        r.map(|()| true)
+    }
+
+    /// # Safety
+    /// The model's slots and the head's tokens hold the rows of the step queued last, `ran`, in order from row 0.
+    unsafe fn queue_behind(&mut self, dr: &Draft, ran: &[Run]) -> Result<()> {
+        let (n, s, w) = (ran.len(), self.dev.stream, dr.p.d.width(Slot::Hid) * 2);
+        let (Some(q), Some(rt)) = (self.follows.as_ref().and_then(|f| f.queue.as_ref()), self.paged.as_ref().and_then(|pg| pg.rows.as_ref())) else {
+            return err("a draft head's pass queued behind a step with no room for it");
+        };
+        if 4 * n > q.src.bytes.min(dr.p.tok.bytes) || n > rt.rows {
+            return err(format!("a draft head's pass of {n} rows behind a step, where its room holds {}", q.src.bytes.min(dr.p.tok.bytes) / 4));
+        }
+        let Some(e) = self.big.mats[self.big.d.embed].packed_opt().map(|p| p.pack) else { return err("the embedding is not packed") };
+        copy_d2d_async(dr.p.slot(Slot::Hid), self.big.slot(head::state(&dr.p.d)), n * w, s)?;
+        let host = q.host.ptr as *mut i32;
+        (0..n).for_each(|i| *host.add(i) = -1 - i as i32);
+        crate::dev::copy_h2d_async(q.src.ptr, host as *const _, 4 * n, s)?;
+        self.kern.step_ids(s, q.src.ptr, self.big.tok.ptr, q.ids.ptr, self.tok.as_ref().map_or(0, |b| b.ptr), n)?;
+        self.lib.rows(&e, q.ids.ptr, n as i64, self.big.slot(Slot::X), s)?;
+        // (the positions and the slots of the step's rows are the pass's: the step's own metadata)
+        let pp = rt.pos_at();
+        self.parts = ran.iter().map(|&(slot, row0, start, rows)| self.part_of(slot, row0, rows, start)).collect::<Result<Vec<_>>>()?;
+        self.lead.set(n);
+        let r = self.row_tables(pp).and_then(|_| self.forward(&dr.p, n, (pp, pp), n));
+        self.parts.clear();
+        self.lead.set(0);
+        r
+    }
+
+    /// A step's samples were read, and with them the guesses of the head's pass behind it (`queued`), `rows` of each: `tokens` those the step chose.
+    pub(super) fn behind_read(&mut self, queued: bool, tokens: impl Iterator<Item = u32>, rows: usize) -> Result<()> {
+        let mut guesses = vec![0i32; if queued { rows } else { 0 }];
+        if let Some(dr) = self.draft.as_ref().filter(|_| queued) {
+            dr.p.tok.read(0, &mut guesses)?;
+        }
+        if let Some(f) = &mut self.follows {
+            f.read = queued.then(|| tokens.zip(guesses.iter().map(|&g| g as u32)).collect());
+            f.wait(0);
+            f.wait(1);
+        }
+        Ok(())
+    }
+
+    /// A pass of the model ran `ran`'s rows; `moved`: it moved some to its end for the LM head. Nothing where no head follows.
+    pub(super) fn pass_ran(&mut self, ran: Vec<Run>, moved: bool) -> Result<()> {
+        if let Some(f) = &mut self.follows {
+            (f.ran, f.moved, f.read) = (ran, moved, None);
+        }
+        Ok(())
+    }
+
+    /// `ModelStep::follow` with a draft head that follows (`head_follows`): `seqs` in the order of the last pass's rows.
+    pub(super) fn follow_rows(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
+        if self.follows.is_none() || seqs.iter().all(|q| q.next.is_empty()) {
+            return Ok(vec![Vec::new(); seqs.len()]);
+        }
+        // (room for the keys of the passes after the first: each writes at the place of the guess it reads. Where there is none a sequence has its first guess alone)
+        let mut want = Vec::with_capacity(seqs.len());
+        for q in seqs {
+            let (n, most) = (q.pos + q.next.len(), q.guesses.min(self.head_guesses_most()));
+            let most = most.min(self.ctx.saturating_sub(n + 1));
+            want.push(if most > 1 && !ModelStep::grow(self, q.slot, n + most - 1)? { 1 } else { most });
+        }
+        let Some(dr) = self.draft.take() else { return err("a step followed by no draft head") };
+        // SAFETY: the last pass's rows are in the model's slots (no pass ran since: the scheduler calls this as the step lands), and the head's passes hold at most a pass's rows.
+        let r = unsafe { self.follow_passes(&dr, seqs, &want) };
+        self.draft = Some(dr);
+        if let Some(f) = &mut self.follows {
+            f.later.clear();
+        }
+        r
+    }
+
+    /// The head's passes after a step (`follow_rows`): the first over every row of `seqs`, then one a further guess, over the sequences that want it (`want`: the guesses of each).
+    ///
+    /// # Safety
+    /// The model's slots hold the last pass's rows.
+    unsafe fn follow_passes(&mut self, dr: &Draft, seqs: &[Followed], want: &[usize]) -> Result<Vec<Vec<u32>>> {
+        let (s, w) = (self.dev.stream, dr.p.d.width(Slot::Hid) * 2);
+        let f = self.follows.as_ref().ok_or_else(|| Error("a step followed by a head with no room for it".into()))?;
+        let at = |p: u64, row: usize| p + (row * w) as u64;
+        // (the rows of the steps since the head read last, where it was to read them later; else the last step's)
+        let later = !f.later.is_empty();
+        let ran = if later { &f.later } else { &f.ran };
+        // the step's rows whose next token is known, in the pass's order, and each sequence's last
+        let (mut rows, mut next, mut last) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, q) in seqs.iter().enumerate() {
+            let slot = q.slot as usize;
+            for (j, &t) in q.next.iter().enumerate() {
+                let p = q.pos + j;
+                let Some(r) = ran.iter().find(|r| r.0 == slot && (r.2..r.2 + r.3).contains(&p)) else {
+                    return err(format!("a draft head's row at {p} of sequence {slot}, which the last step did not run"));
+                };
+                rows.push((r.1 + p - r.2, slot, p));
+                next.push(t);
+            }
+            if want[i] > 0 && !q.next.is_empty() {
+                last.push((i, rows.len() - 1));
+            }
+        }
+        if !later && rows.windows(2).any(|r| r[0].0 >= r[1].0) {
+            return err("a draft head's rows in another order than the step's");
+        }
+        // (the pass queued behind the step read these rows, with these tokens: its guesses are the first. A row whose token the host chose otherwise is read again, with all the others)
+        let read = f.read.as_ref().filter(|r| !later && rows.iter().zip(&next).all(|(row, &t)| r.get(row.0).is_some_and(|x| x.0 == t)));
+        let behind: Option<Vec<(usize, u32)>> = read.map(|r| last.iter().map(|&(_, l)| (rows[l].0, r[rows[l].0].1)).collect());
+        let from = match (later, f.moved) {
+            (true, _) => f.kept.ptr,
+            (_, true) => f.states.ptr,
+            _ => self.big.slot(head::state(&dr.p.d)),
+        };
+        let mut out = vec![Vec::new(); seqs.len()];
+        // (the guesses of the pass that ran last, the sequences that asked for them, and the rows of that pass they were made at)
+        let (mut guessed, mut at_rows) = match behind {
+            Some(b) => (b.iter().map(|x| x.1).collect::<Vec<u32>>(), b.iter().map(|x| x.0).collect::<Vec<usize>>()),
+            None => {
+                // (the rows not kept leave gaps: the runs between them copied one after another)
+                let mut i = 0;
+                while i < rows.len() {
+                    let n = (i..rows.len()).take_while(|&j| rows[j].0 == rows[i].0 + j - i).count();
+                    copy_d2d_async(at(dr.p.slot(Slot::Hid), i), at(from, rows[i].0), n * w, s)?;
+                    i += n;
+                }
+                let runs = runs_of(&rows, |row| !later && ran.iter().any(|r| r.1 == row && r.3 == 1));
+                // (a pass all of whose rows are asked for a guess has none to end early)
+                let (k, brief) = (last.len(), f.is_brief() && last.len() < rows.len());
+                let g = self.follow_pass(dr, &runs, &next, last.iter().map(|l| l.1).collect(), brief)?;
+                // (the rows asked for are moved to the pass's last, a brief one's to its first)
+                (g, if brief { (0..k).collect() } else { (rows.len() - k..rows.len()).collect() })
+            }
+        };
+        let mut asked: Vec<usize> = last.iter().map(|l| l.0).collect();
+        loop {
+            asked.iter().zip(&guessed).for_each(|(&i, &t)| out[i].push(t));
+            // (the sequences that want another, each going on from its row of the pass that ran)
+            let more: Vec<usize> = (0..asked.len()).filter(|&j| out[asked[j]].len() < want[asked[j]]).collect();
+            if more.is_empty() {
+                return Ok(out);
+            }
+            for (to, &j) in more.iter().enumerate() {
+                copy_d2d_async(at(dr.p.slot(Slot::Hid), to), at(dr.p.slot(head::state(&dr.p.d)), at_rows[j]), w, s)?;
+            }
+            asked = more.iter().map(|&j| asked[j]).collect();
+            let n = asked.len();
+            let runs: Vec<Run> =
+                asked.iter().enumerate().map(|(row, &i)| (seqs[i].slot as usize, row, seqs[i].pos + seqs[i].next.len() + out[i].len() - 1, 1)).collect();
+            let tokens: Vec<u32> = asked.iter().map(|&i| out[i][out[i].len() - 1]).collect();
+            guessed = self.follow_pass(dr, &runs, &tokens, (0..n).collect(), false)?;
+            at_rows = (0..n).collect();
+        }
+    }
+
+    /// One pass of the head over `runs` (their states in its Hid, row 0 on), each row with the token after it (`next`): the guesses of its rows `ask`, in order. `brief`: of the others only their
+    /// keys and values are made (`Brief`).
+    ///
+    /// # Safety
+    /// The head's Hid holds the pass's rows (copies on the engine's stream queued before this).
+    unsafe fn follow_pass(&mut self, dr: &Draft, runs: &[Run], next: &[u32], ask: Vec<usize>, brief: bool) -> Result<Vec<u32>> {
+        let (n, asked) = (next.len(), ask.len());
+        let room = dr.p.tok.bytes / 4;
+        if n > self.chunk || asked > room {
+            return err(format!("a draft head's pass of {n} rows and {asked} guesses, where a pass holds {} and its logits {room}", self.chunk));
+        }
+        let parts = runs.iter().map(|&(slot, row0, start, rows)| self.part_of(slot, row0, rows, start)).collect::<Result<Vec<_>>>()?;
+        let pos: Vec<i32> = runs.iter().flat_map(|r| (r.2..r.2 + r.3).map(|p| p as i32)).collect();
+        self.dev.sync()?;
+        let Some(rt) = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()) else {
+            return err("a draft head that follows several sequences, whose keys are not in pools");
+        };
+        let lead = runs.iter().take_while(|r| r.3 == 1).count().min(rt.rows);
+        // (the rows with a table: those that decode, and in a brief pass as many whole runs of the first as there are tables)
+        let mut tabled = (lead, lead);
+        for r in runs[lead..].iter().take_while(|_| brief) {
+            if tabled.0 + r.3 > rt.rows {
+                break;
+            }
+            tabled = (tabled.0 + r.3, tabled.1 + 1);
+        }
+        let slots: Vec<i32> = runs[..tabled.1].iter().flat_map(|r| std::iter::repeat_n(r.0 as i32, r.3)).collect();
+        rt.write(&pos, &slots, &[])?;
+        let pp = rt.pos_at();
+        if let Some(f) = &self.follows {
+            f.waited(0);
+            if let Some(at) = f.last_keys.filter(|_| brief) {
+                if asked > rt.rows {
+                    return err(format!("{asked} guesses asked of a draft head's pass, where {} rows have tables", rt.rows));
+                }
+                let of = |i: usize| runs.iter().find(|r| (r.1..r.1 + r.3).contains(&i)).map_or(0, |r| r.0 as i32);
+                let meta: Vec<i32> = ask.iter().map(|&i| of(i)).chain(ask.iter().map(|&i| pos[i])).collect();
+                f.asked.write(0, &meta)?;
+                f.now.set(Some(Brief { at, tabled, asked: (f.asked.ptr, f.asked.ptr + 4 * asked as u64) }));
+            }
+        }
+        (self.parts, self.guess_rows) = (parts, ask);
+        self.lead.set(tabled.0);
+        let r = self.embed(next).and_then(|_| if tabled.0 > 0 { self.row_tables(pp) } else { Ok(()) });
+        // (the tables are of every row whose keys are made through them; an attention before the head's last takes the rows that decode)
+        self.lead.set(lead);
+        let r = r.and_then(|_| self.forward(&dr.p, n, (pp, pp), asked));
+        self.parts.clear();
+        self.guess_rows.clear();
+        self.lead.set(0);
+        if let Some(f) = &self.follows {
+            f.now.set(None);
+        }
+        r?;
+        self.dev.sync()?;
+        let mut tok = vec![0i32; asked];
+        dr.p.tok.read(0, &mut tok)?;
+        if let Some(f) = &self.follows {
+            f.wait(1);
+        }
+        Ok(tok.into_iter().map(|t| t as u32).collect())
+    }
+
+    /// What the guesses in the steps' rows take on this engine, in words, for its start: the head that follows its sequences, and the places for the states after guessed rows with their bytes.
+    /// None where no guess rides in a step.
+    pub fn guess_note(&self) -> Option<String> {
+        let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+        let state: usize = self.states.iter().map(|b| b.bytes).sum();
+        let places = match (state, self.places.len()) {
+            (0, _) => None,
+            (_, n) => Some(format!("{n} places for the states after a guess, {:.3} GiB each, {:.2} GiB in all", gib(state), gib(state * n))),
+        };
+        let head = self.follows.as_ref().and(self.draft.as_ref()).map(|dr| {
+            let (users, k) = (self.seqs.len(), self.head_guesses_most());
+            format!("the model's draft head follows {users} sequences, at most {k} guesses each, {:.2} GiB of weights", gib(dr.p.bytes()))
+        });
+        match (head, places) {
+            (Some(h), Some(p)) => Some(format!("{h}; {p}")),
+            (Some(h), None) => Some(h),
+            (None, p) => p.filter(|_| self.places.len() > 0),
+        }
+    }
+}
+
+/// The guesses a sequence that say "as many as pay" (`headusers --k auto`).
+#[cfg(feature = "dev")]
+const AUTO: usize = usize::MAX;
+/// And none, the head reading every row all the same (`--k read`).
+#[cfg(feature = "dev")]
+const READ: usize = usize::MAX - 1;
+
+/// What `headusers`'s command line asks for.
+#[cfg(feature = "dev")]
+struct Asked {
+    /// Each load: the kind of its prompts and its users.
+    loads: Vec<(String, usize)>,
+    /// The guesses a sequence of each run with the head, and the most the head is loaded for.
+    ks: Vec<usize>,
+    deep: usize,
+    tokens: usize,
+    temperature: f32,
+    rounds: usize,
+}
+
+#[cfg(feature = "dev")]
+impl Asked {
+    fn of(a: &crate::args::Args) -> Result<Asked> {
+        let numbers = |flag: &str, text: &str| -> Result<Vec<usize>> {
+            text.split(',').map(|x| x.trim().parse().map_err(|_| Error(format!("--{flag} {x}: a number")))).collect()
+        };
+        let mut loads: Vec<(String, usize)> = Vec::new();
+        for l in a.flag("loads").unwrap_or("chat:1,4,8,16").split(';') {
+            let (kind, users) = l.split_once(':').ok_or_else(|| Error(format!("--loads {l}: KIND:USERS,...")))?;
+            loads.extend(numbers("loads", users)?.into_iter().map(|n| (kind.trim().to_string(), n)));
+        }
+        let mut ks = Vec::new();
+        for k in a.flag("k").unwrap_or("1,2,auto").split(',') {
+            ks.extend(match k {
+                "auto" => vec![AUTO],
+                "read" => vec![READ],
+                _ => numbers("k", k)?,
+            });
+        }
+        let deep = ks.iter().copied().filter(|&k| k < READ).max().unwrap_or(3);
+        Ok(Asked { loads, ks, deep, tokens: a.num("tokens", 128usize)?, temperature: a.num("temperature", 0.0f32)?, rounds: a.num("rounds", 2usize)? })
+    }
+}
+
+/// `glyd-engine headusers DIR PROMPTS.json [--loads chat:1,4,8,16] [--k 1,2,auto] [--rounds 2] [--tokens 128] [--temperature 0] [--ctx 8192] [--chunk N] [--level L] [--prompts-first] [--score]`
+/// (development): the tokens a second of the model in DIR through the scheduler for several users at once, by plain steps (its engine without the head) and with its draft head, K guesses a sequence
+/// (`auto`: as many as pay, at most the largest K beside it; `read`: none, though the head reads every row). Each engine is loaded alone, the two in turn, `rounds` times. A load is a kind of PROMPTS.json's (`headkeep`'s) and the numbers of users,
+/// several of them with `;` between; each user has a prompt of the kind, the first ones again where there are fewer. The rate is of the time in which every user has its first token and none its last;
+/// beside it the median first token, the guesses made and kept, the head's time, the GPU's waits for the host around it, and how many of the replies are the plain ones of the first round. Last, the
+/// runs of each load side by side.
+///
+/// `--chunk`: the tokens of a prompt read in one step; where it is not given, those of the plan a server makes of the model, for the most users asked. The first line says which.
+/// `--prompts-first`: no guess is made before every prompt is read, so that the runs are the same steps until then: a prompt's tokens beside rows that decode take other kernels than the rows alone,
+/// and which rows stand beside which prompt turns on how many tokens were kept. `--score`: how many of the replies of the first round are the plain ones, the lead the plain model has where
+/// each of the others parts, and the mean log-probability it gives a token of theirs and of the plain ones; and the same of the plain replies the same users have among more users, and with the users in
+/// the other order, which says what parts them besides guesses.
+#[cfg(feature = "dev")]
+pub fn speed(a: &crate::args::Args) -> Result<()> {
+    use crate::sampler::Params;
+    let (dir, file) = (std::path::Path::new(a.need(1, "DIR")?), a.need(2, "PROMPTS.json")?);
+    let Asked { loads, ks, deep, tokens, temperature: t, rounds } = Asked::of(a)?;
+    let (first, score) = (a.has("prompts-first"), a.has("score"));
+    let most = loads.iter().map(|l| l.1).max().unwrap_or(1);
+    let (ctx, layout) = (a.num("ctx", 8192usize)?, a.layout()?);
+    // (what is paid once a piece of a prompt weighs by the piece, so it is the one a server takes)
+    let (chunk, whose) = match a.flag("chunk") {
+        Some(_) => (a.num("chunk", 0usize)?, "as asked"),
+        None => (served_chunk(dir, layout.unwrap_or(super::Layout::Tiered), most, ctx)?, "a server's plan"),
+    };
+    println!("prompts read in pieces of {chunk} tokens ({whose})");
+    let o = super::Opts { ctx, chunk, graph: true, device: 0, layout };
+    let prompts = prompts_of(dir, file)?;
+    for (kind, _) in &loads {
+        let Some(of) = prompts.get(kind) else { return err(format!("{file}: no prompt of the kind {kind:?}")) };
+        let long = of.iter().map(Vec::len).max().unwrap_or(0);
+        println!("{kind}: prompts of {:?} tokens", of.iter().map(Vec::len).collect::<Vec<_>>());
+        if long + tokens > o.ctx {
+            return err(format!(
+                "a prompt of {long} tokens and {tokens} more, where the context holds {}: --ctx {}",
+                o.ctx,
+                (long + tokens).next_multiple_of(1024)
+            ));
+        }
+    }
+    let of_user = |kind: &str, u: usize| -> &Vec<u32> { &prompts[kind][u % prompts[kind].len()] };
+    // (`turned`: the users in the other order, their replies in the first)
+    let run = |e: &mut Dyn, (kind, n): &(String, usize), k: usize, turned: bool| -> Result<Ran> {
+        let Some((slots, step)) = crate::conv::Gen::as_step(e, most)? else { return err("no scheduler's step") };
+        if slots < *n {
+            return err(format!("{n} users at once, where the GPU holds {slots}"));
+        }
+        let mut s = crate::sched::Sched::new(step, slots).keeping(false);
+        // (`read`: no request is drafted, and the head reads all their rows)
+        s.heads_most((k != AUTO).then_some(if k == READ { 1 } else { k }));
+        s.heads_wait(first);
+        let reply = |u: usize| crate::sched::Reply {
+            params: Params { temperature: t, seed: 1 + u as u64, no_draft: k == READ, ..Params::default() },
+            max_new: tokens,
+            ignore_eos: true,
+            logprobs: None,
+            stop_ids: Vec::new(),
+            progress: false,
+            adapter: 0,
+        };
+        let mut users: Vec<usize> = (0..*n).collect();
+        if turned {
+            users.reverse();
+        }
+        let mut r = ran(&mut s, users.into_iter().map(|u| (of_user(kind, u).clone(), reply(u))).collect(), tokens)?;
+        if turned {
+            r.replies.reverse();
+        }
+        if k == AUTO {
+            println!("     {}", s.heads_learnt(*n));
+        }
+        drop(s);
+        if let Some(f) = &e.follows {
+            r.waits = std::array::from_fn(|i| {
+                let (_, n, ns) = f.waits[i].replace((None, 0, 0));
+                ns as f64 / 1e6 / n.max(1) as f64
+            });
+        }
+        Ok(r)
+    };
+    let named = |k: usize| match k {
+        0 => "plain steps".to_string(),
+        1 => "1 guess".to_string(),
+        AUTO => "as many guesses as pay".to_string(),
+        READ => "the head reads, no guess".to_string(),
+        k => format!("{k} guesses"),
+    };
+    // (by load, then by the guesses: each round's rate, first token and share of guesses kept; and the first round's replies)
+    let mut runs: std::collections::BTreeMap<(usize, usize), Vec<(f64, f64, f64)>> = std::collections::BTreeMap::new();
+    let mut said: std::collections::BTreeMap<(usize, usize), Vec<Vec<u32>>> = std::collections::BTreeMap::new();
+    let mut turned = vec![0; loads.len()];
+    for round in 0..rounds {
+        for head in [false, true] {
+            let t0 = std::time::Instant::now();
+            let mut e = super::head::load_of(dir, &o, head.then_some(deep))?;
+            println!("round {round}, {}: loaded in {:.1} s", if head { "with the head" } else { "plain steps" }, t0.elapsed().as_secs_f64());
+            for (i, l) in loads.iter().enumerate() {
+                for &k in if head { &ks[..] } else { &[0] } {
+                    let r = run(&mut e, l, k, false)?;
+                    let plain = said.entry((i, 0)).or_insert_with(|| r.replies.clone());
+                    let same = r.replies.iter().zip(plain).filter(|(a, b)| a == b).count();
+                    println!("{}, {} users, {}: {}; {same} of {} replies the plain ones", l.0, l.1, named(k), r.line(), l.1);
+                    if tokens > PART && k != 0 && k != READ {
+                        r.parts.iter().for_each(|p| println!("     {p}"));
+                    }
+                    runs.entry((i, k)).or_default().push((r.rate, r.first, r.drafts[2] as f64 / r.drafts[1].max(1) as f64));
+                    said.entry((i, k)).or_insert(r.replies);
+                }
+                if score && round == 0 && !head {
+                    let r = run(&mut e, l, 0, true)?;
+                    turned[i] = r.replies.iter().zip(&said[&(i, 0)]).filter(|(a, b)| a == b).count();
+                }
+            }
+            println!("     places for the states after a guess: {}", e.places.len());
+        }
+    }
+    if score {
+        let mut e = super::head::load_of(dir, &o, None)?;
+        for (i, (kind, n)) in loads.iter().enumerate() {
+            println!("{kind}, {n} users: {} of {n} plain replies written again with the users in the other order", turned[i]);
+            let texts = |of: &[Vec<u32>]| -> Vec<(Vec<u32>, Vec<u32>)> { (0..*n).map(|u| (of_user(kind, u).clone(), of[u].clone())).collect() };
+            let plain = texts(&said[&(i, 0)]);
+            // (the plain replies of the same users among more, whose steps have more rows, held to the plain ones as those with guesses are)
+            let among = loads
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.0 == *kind && l.1 > *n)
+                .map(|(j, l)| (format!("plain steps among {} users", l.1), texts(&said[&(j, 0)])));
+            let guessed = ks.iter().map(|&k| (named(k), texts(&said[&(i, k)])));
+            for (name, other) in among.chain(guessed).collect::<Vec<_>>() {
+                parted(&mut e, most, &format!("{kind}, {n} users, {name}"), &plain, &other)?;
+            }
+        }
+    }
+    for (i, l) in loads.iter().enumerate() {
+        let of = |k: usize| &runs[&(i, k)];
+        let mean = |r: &[(f64, f64, f64)]| r.iter().map(|x| x.0).sum::<f64>() / r.len() as f64;
+        let each: Vec<String> = std::iter::once(&0)
+            .chain(&ks)
+            .map(|&k| {
+                let r = of(k);
+                let [rates, firsts] =
+                    [|x: &(f64, f64, f64)| format!("{:.1}", x.0), |x: &(f64, f64, f64)| format!("{:.0}", x.1)].map(|f| r.iter().map(f).collect::<Vec<_>>());
+                format!(
+                    "{} {} tokens/s ({:.2} times), first token {} ms, {:.1}% kept",
+                    named(k),
+                    rates.join(" and "),
+                    mean(r) / mean(of(0)),
+                    firsts.join(" and "),
+                    100.0 * r[0].2
+                )
+            })
+            .collect();
+        println!("RATE temperature {t}, {}, {} users: {}", l.0, l.1, each.join(" | "));
+    }
+    Ok(())
+}
+
+/// Says how many of the replies `other` (each prompt and its reply) part from those of `plain`, what the plain engine `e` gives a token of either on the mean, and the lead it has where each pair parts.
+#[cfg(feature = "dev")]
+fn parted(e: &mut Dyn, most: usize, name: &str, plain: &[(Vec<u32>, Vec<u32>)], other: &[(Vec<u32>, Vec<u32>)]) -> Result<()> {
+    let apart: Vec<usize> = (0..plain.len()).filter(|&u| plain[u].1 != other[u].1).collect();
+    let of = |t: &'_ [(Vec<u32>, Vec<u32>)]| -> Vec<(Vec<u32>, Vec<u32>)> { apart.iter().map(|&u| t[u].clone()).collect() };
+    let (a, b) = (scored(e, most, &of(plain))?, scored(e, most, &of(other))?);
+    let mean = |x: &[Vec<crate::sampler::Lp>]| x.iter().flatten().map(|l| l.logprob).sum::<f64>() / x.iter().map(Vec::len).sum::<usize>().max(1) as f64;
+    // (where each pair parts: the token's place, and the plain model's lead of its likeliest token over the next there)
+    let mut leads: Vec<(usize, f64)> = Vec::new();
+    for (j, &u) in apart.iter().enumerate() {
+        let at = plain[u].1.iter().zip(&other[u].1).take_while(|(x, y)| x == y).count();
+        if let Some(x) = a[j].get(at) {
+            leads.push((at, x.top.first().zip(x.top.get(1)).map_or(f64::NAN, |(p, q)| p.1 - q.1)));
+        }
+    }
+    let said: Vec<String> = leads.iter().map(|(at, l)| format!("{l:.3} at {at}")).collect();
+    println!(
+        "{name}: {} of {} replies the plain ones; of those that part the plain model gives a token {:.4} on the mean, and one of the plain ones {:.4}; its lead where they part: {}",
+        plain.len() - apart.len(),
+        plain.len(),
+        mean(&b),
+        mean(&a),
+        if said.is_empty() { "-".to_string() } else { said.join(", ") }
+    );
+    Ok(())
+}
+
+/// The prompts of `file` by their kinds, each as the model in `dir` is asked it.
+#[cfg(feature = "dev")]
+fn prompts_of(dir: &std::path::Path, file: &str) -> Result<std::collections::BTreeMap<String, Vec<Vec<u32>>>> {
+    let bad = |e: String| Error(format!("{file}: {e}"));
+    let asked: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(file).map_err(|e| bad(e.to_string()))?).map_err(|e| bad(e.to_string()))?;
+    let (tok, chat) = (crate::tok::Tok::load(dir)?, crate::chat::Chat::load(dir)?.ok_or_else(|| Error(format!("{}: no chat template", dir.display())))?);
+    let mut prompts: std::collections::BTreeMap<String, Vec<Vec<u32>>> = std::collections::BTreeMap::new();
+    for p in &asked {
+        let (kind, text) = (p["kind"].as_str().unwrap_or("text").to_string(), p["text"].as_str().unwrap_or_default());
+        let ids = tok.encode_with(&chat.render(&[crate::chat::Message::new("user", text)], true, p["thinking"].as_bool())?, false)?;
+        prompts.entry(kind).or_default().push(ids);
+    }
+    Ok(prompts)
+}
+
+/// The replies of the model in `dir` to PROMPTS.json's prompts, `--loads` as `speed` takes them, by plain steps through the scheduler: each one's load and user, its prompt and its `tokens` tokens.
+#[cfg(feature = "dev")]
+#[allow(clippy::type_complexity)]
+pub(super) fn plain_replies(a: &crate::args::Args, dir: &std::path::Path, o: &super::Opts, tokens: usize) -> Result<Vec<(String, Vec<u32>, Vec<u32>)>> {
+    let (prompts, loads) = (prompts_of(dir, a.need(2, "PROMPTS.json")?)?, Asked::of(a)?.loads);
+    let most = loads.iter().map(|l| l.1).max().unwrap_or(1);
+    let mut e = super::head::load_of(dir, o, None)?;
+    let mut out = Vec::new();
+    for (kind, n) in &loads {
+        let of = prompts.get(kind).ok_or_else(|| Error(format!("no prompt of the kind {kind:?}")))?;
+        let Some((slots, step)) = crate::conv::Gen::as_step(&mut e, most)? else { return err("no scheduler's step") };
+        let mut s = crate::sched::Sched::new(step, slots).keeping(false);
+        let asks: Vec<(Vec<u32>, crate::sched::Reply)> = (0..*n)
+            .map(|u| {
+                let params = crate::sampler::Params { temperature: 0.0, ..Default::default() };
+                let reply =
+                    crate::sched::Reply { params, max_new: tokens, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
+                (of[u % of.len()].clone(), reply)
+            })
+            .collect();
+        let r = ran(&mut s, asks.clone(), tokens)?;
+        out.extend(asks.into_iter().zip(r.replies).enumerate().map(|(u, ((p, _), r))| (format!("{kind}, {n} users, user {u}"), p, r)));
+    }
+    Ok(out)
+}
+
+/// What the plain engine `e` gives each token of the replies of `texts` (a prompt and its reply), with the two likeliest at its place: the texts read as prompts a token a step (`Params::prompt_logprobs`),
+/// `most` at a time.
+#[cfg(feature = "dev")]
+fn scored(e: &mut Dyn, most: usize, texts: &[(Vec<u32>, Vec<u32>)]) -> Result<Vec<Vec<crate::sampler::Lp>>> {
+    let Some((slots, step)) = crate::conv::Gen::as_step(e, most)? else { return err("no scheduler's step") };
+    let mut s = crate::sched::Sched::new(step, slots).keeping(false);
+    let mut out = Vec::new();
+    for some in texts.chunks(slots) {
+        let asks = some.iter().map(|(p, r)| {
+            let params = crate::sampler::Params { temperature: 0.0, prompt_logprobs: Some(2), ..Default::default() };
+            let reply = crate::sched::Reply { params, max_new: 1, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
+            (p.iter().chain(r).copied().collect(), reply)
+        });
+        let r = ran(&mut s, asks.collect(), 1)?;
+        for (lps, (_, reply)) in r.lps.into_iter().zip(some) {
+            if lps.len() < reply.len() {
+                return err(format!("{} log-probabilities of a text whose reply has {} tokens", lps.len(), reply.len()));
+            }
+            out.push(lps[lps.len() - reply.len()..].to_vec());
+        }
+    }
+    Ok(out)
+}
+
+/// What `speed` reads of one run.
+#[cfg(feature = "dev")]
+struct Ran {
+    replies: Vec<Vec<u32>>,
+    /// The log-probabilities sent beside them, where they were asked for.
+    lps: Vec<Vec<crate::sampler::Lp>>,
+    /// Tokens a second while every user decodes (`common`), or of the whole run where there was no such time; and the time to a first token in ms, the median and the users' mean.
+    rate: f64,
+    common: bool,
+    first: f64,
+    mean: f64,
+    drafts: [u64; 3],
+    /// The head's passes and all rounds, in ms, and the rounds.
+    follow: f64,
+    all: f64,
+    rounds: usize,
+    /// The GPU's mean waits for the host around the head's passes (`Follows::waits`), in ms.
+    waits: [f64; 2],
+    /// The run in parts of `PART` tokens a user, from the round every user has a token (`parts_of`).
+    parts: Vec<String>,
+}
+
+/// A part of a run (`Ran::parts`), in tokens a user.
+#[cfg(feature = "dev")]
+const PART: usize = 128;
+
+/// What the rounds of a run did, in parts of `PART` tokens a user: `marks` the ends of its rounds from the one in which every user had a token, each the time in seconds, the tokens made by then, and
+/// the guesses run and kept by then. Of each part its rounds, those that ran no guess, the guesses a user in the others, the share kept and the tokens a second: what the scheduler chose over time, and
+/// what that made.
+#[cfg(feature = "dev")]
+fn parts_of(marks: &[(f64, usize, u64, u64)], users: usize) -> Vec<String> {
+    let part = |m: &(f64, usize, u64, u64)| (m.1.saturating_sub(1) / users) / PART;
+    let mut out = Vec::new();
+    let mut from = 0;
+    while from + 1 < marks.len() {
+        let at = part(&marks[from + 1]);
+        let to = (from + 1..marks.len()).take_while(|&i| part(&marks[i]) == at).last().unwrap_or(from + 1);
+        let (a, b) = (marks[from], marks[to]);
+        let rounds = to - from;
+        let none = marks[from..=to].windows(2).filter(|w| w[0].2 == w[1].2).count();
+        let (run, kept) = (b.2 - a.2, b.3 - a.3);
+        out.push(format!(
+            "tokens {} to {}: {rounds} rounds, {none} with no guess, {:.2} guesses a user in the others, {:.0}% kept, {:.1} tokens a second",
+            at * PART + 1,
+            (at + 1) * PART,
+            run as f64 / ((rounds - none).max(1) * users) as f64,
+            100.0 * kept as f64 / run.max(1) as f64,
+            (b.1 - a.1) as f64 / (b.0 - a.0).max(1e-9)
+        ));
+        from = to;
+    }
+    out
+}
+
+#[cfg(feature = "dev")]
+impl Ran {
+    fn line(&self) -> String {
+        let [_, made, kept] = self.drafts;
+        let guesses = match made {
+            0 => String::new(),
+            _ => format!(
+                ", {kept} of {made} guesses kept ({:.1}%), the head {:.2} ms of a round's {:.2}, the GPU waiting {:.2} ms before the head and {:.2} after",
+                100.0 * kept as f64 / made as f64,
+                self.follow / self.rounds.max(1) as f64,
+                self.all / self.rounds.max(1) as f64,
+                self.waits[0],
+                self.waits[1]
+            ),
+        };
+        let whole = if self.common { "" } else { " (of the whole run: no round had every user decoding)" };
+        format!("{:.1} tokens a second{whole}, the first token in {:.0} ms (median; {:.0} the mean){guesses}", self.rate, self.first, self.mean)
+    }
+}
+
+/// The tokens of a prompt that `serve` reads in one step, by the plan it makes of the model in `dir` at `layout`'s level on this machine, for `users` with `ctx` tokens each.
+#[cfg(feature = "dev")]
+fn served_chunk(dir: &std::path::Path, layout: super::Layout, users: usize, ctx: usize) -> Result<usize> {
+    let model = format!("{}:{}", dir.display(), crate::levels::name_of(layout));
+    let words = ["serve", &model, "--users", &users.to_string(), "--context", &ctx.to_string()].map(str::to_string);
+    let f = crate::plan::planned(&crate::args::Args::from(words)).map_err(|r| Error(format!("the planner: {}", r.what)))?;
+    if let Some(r) = f.refusal {
+        return err(format!("the planner refuses {model} for {users} users of {ctx} tokens: {} (--chunk N names the piece)", r.what));
+    }
+    let chunk = f.plan.chosen.and_then(|c| c.load).map(|l| l.chunk).filter(|&c| c > 0);
+    chunk.ok_or_else(|| Error(format!("the planner has no plan of the loader for {model} (--chunk N names the piece)")))
+}
+
+/// Every request of `asks` given to the scheduler at once and run to its end, `tokens` each.
+#[cfg(feature = "dev")]
+fn ran<B: ModelStep>(s: &mut crate::sched::Sched<B>, asks: Vec<(Vec<u32>, crate::sched::Reply)>, tokens: usize) -> Result<Ran> {
+    use crate::sched::{Ev, Finish, Submit};
+    let t0 = std::time::Instant::now();
+    let (mut from, mut came) = (Vec::new(), Vec::new());
+    for (prompt, reply) in asks {
+        // (a user's first token is timed as it comes, not at the end of its round: the scheduler sends it before the head reads that round's rows)
+        let ((out, sent), (on, rx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let at = std::sync::Arc::new(std::sync::OnceLock::new());
+        let to = at.clone();
+        std::thread::spawn(move || {
+            for ev in sent {
+                if matches!(ev, Ev::Token(_)) {
+                    to.get_or_init(|| t0.elapsed().as_secs_f64() * 1e3);
+                }
+                if on.send(ev).is_err() {
+                    return;
+                }
+            }
+        });
+        came.push(at);
+        s.submit(Submit {
+            prompt,
+            reply,
+            out,
+            abort: Default::default(),
+            resumed: Default::default(),
+            cached: Default::default(),
+            created: Default::default(),
+            salt: 0,
+            pin: 0,
+            priority: 0,
+            key: 0,
+            images: Vec::new(),
+        });
+        from.push(rx);
+    }
+    let n = from.len();
+    let (mut replies, mut lps) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+    // (the rounds in which every user has a token and none all of them: the time they begin and end, and the tokens there were. A thread of the scheduler's sends the tokens, so the last ones may come
+    // after the last round: the time is that round's end)
+    let (mut begun, mut ended, mut rounds, mut done) = (None, None, 0, vec![false; n]);
+    let (mut now, mut marks) = (0.0, Vec::new());
+    while !done.iter().all(|&d| d) {
+        let last = s.idle();
+        if !last {
+            s.tick()?;
+            rounds += 1;
+            now = t0.elapsed().as_secs_f64();
+        }
+        for (u, rx) in from.iter().enumerate() {
+            while !done[u] {
+                let ev = match last {
+                    true => rx.recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| Error(format!("user {u}'s reply has no end")))?,
+                    false => match rx.try_recv() {
+                        Ok(ev) => ev,
+                        Err(_) => break,
+                    },
+                };
+                match ev {
+                    Ev::Token(t) => replies[u].push(t),
+                    Ev::End(Ok(Finish::Length)) => done[u] = true,
+                    Ev::Lp(l) => lps[u].push(l),
+                    Ev::Progress(_) => {}
+                    Ev::End(f) => return err(format!("user {u}'s reply ended {f:?} after {} tokens", replies[u].len())),
+                }
+            }
+        }
+        let read: usize = replies.iter().map(Vec::len).sum();
+        if ended.is_none() {
+            if begun.is_none() && replies.iter().all(|r| !r.is_empty()) {
+                begun = Some((now, read));
+            }
+            if replies.iter().any(|r| r.len() >= tokens) {
+                ended = Some((now, read));
+            }
+        }
+        if begun.is_some() && !last && ended.is_none_or(|e| e.0 == now) {
+            marks.push((now, read, s.stats.drafts[1], s.stats.drafts[2]));
+        }
+    }
+    let every: usize = replies.iter().map(Vec::len).sum();
+    let common = begun.zip(ended).filter(|((a, x), (b, y))| b > a && y > x);
+    let ((a, x), (b, y)) = common.unwrap_or(((0.0, 0), (now, every)));
+    let mut first: Vec<f64> = came.iter().map(|at| at.get().copied().unwrap_or(now * 1e3)).collect();
+    first.sort_by(f64::total_cmp);
+    Ok(Ran {
+        replies,
+        lps,
+        common: common.is_some(),
+        rate: (y - x) as f64 / (b - a).max(1e-9),
+        first: first[n / 2],
+        mean: first.iter().sum::<f64>() / n as f64,
+        drafts: s.stats.drafts,
+        follow: s.stats.follow_ns as f64 / 1e6,
+        all: now * 1e3,
+        rounds,
+        waits: [0.0; 2],
+        parts: parts_of(&marks, n),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A speed run reads every reply to its end, one user's and several': the last tokens come from another thread than the scheduler's rounds. (The fake's rounds are over before
+    /// their tokens are read, so its tokens a second say nothing.)
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_speed_run_reads_every_reply_to_its_end() {
+        for users in [1, 4] {
+            for _ in 0..50 {
+                let mut s = crate::sched::Sched::new(crate::sched::tests::SlotFake::new(users, 256, 16), users);
+                let reply = |_| crate::sched::Reply {
+                    params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+                    max_new: 24,
+                    ignore_eos: true,
+                    logprobs: None,
+                    stop_ids: Vec::new(),
+                    progress: false,
+                    adapter: 0,
+                };
+                let r = ran(&mut s, (0..users).map(|u| (vec![5 + u as u32; 9 + u], reply(u))).collect(), 24).unwrap();
+                assert!(
+                    r.replies.iter().all(|x| x.len() == 24) && r.rate >= 0.0 && r.first > 0.0 && r.rounds >= 24,
+                    "{users} users: {} tokens a second",
+                    r.rate
+                );
+            }
+        }
+    }
+
+    /// A run's parts: the rounds of each `PART` tokens a user, with the choice and what it made. Two users: 64 rounds of no guess and one token each, then 32 of three guesses, all kept.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_speed_runs_parts_say_what_was_chosen_over_time() {
+        let mut marks = vec![(0.0, 2, 0, 0)];
+        for i in 1..=128u64 {
+            marks.push((i as f64 * 0.01, 2 + 2 * i as usize, 0, 0));
+        }
+        let (at, made) = (1.28, 258);
+        for i in 1..=32u64 {
+            marks.push((at + i as f64 * 0.02, made + 8 * i as usize, 6 * i, 6 * i));
+        }
+        let parts = parts_of(&marks, 2);
+        assert_eq!(parts.len(), 3, "{parts:?}");
+        assert_eq!(parts[0], "tokens 1 to 128: 127 rounds, 127 with no guess, 0.00 guesses a user in the others, 0% kept, 200.0 tokens a second");
+        assert!(parts[1].starts_with("tokens 129 to 256: 32 rounds, 1 with no guess, 3.00 guesses a user in the others, 100% kept,"), "{parts:?}");
+        assert!(parts_of(&marks[..1], 2).is_empty() && parts_of(&[], 1).is_empty());
+    }
+
+    /// A first token is timed as it comes: the time the head takes after it, in the same round, is not in it.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_speed_runs_first_token_does_not_wait_for_the_head() {
+        let mut f = crate::sched::tests::SlotFake::new(1, 256, 16);
+        (f.head, f.one_step, f.rides) = (1, true, 4);
+        f.follow_takes = std::time::Duration::from_millis(400);
+        let mut s = crate::sched::Sched::new(f, 1);
+        s.heads_most(Some(1));
+        let reply = crate::sched::Reply {
+            params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+            max_new: 2,
+            ignore_eos: true,
+            logprobs: None,
+            stop_ids: Vec::new(),
+            progress: false,
+            adapter: 0,
+        };
+        let r = ran(&mut s, vec![(vec![5; 9], reply)], 2).unwrap();
+        assert!(r.follow >= 400.0 && r.first < 400.0, "{} ms, the head {} ms", r.first, r.follow);
+    }
+
+    /// `headusers` reads its command line as its documentation writes it: each option takes the word after it, each is one that commands read, and what is not said is the documented default.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_speed_run_reads_its_command_line_as_documented() {
+        let asked = |words: &[&str]| {
+            let a = crate::args::Args::from(["headusers", "DIR", "PROMPTS.json"].iter().chain(words).map(|w| w.to_string()));
+            assert!(a.unknown().is_none() && a.pos.len() == 3, "{words:?}: {:?}", a.pos);
+            Asked::of(&a)
+        };
+        let x = asked(&["--loads", "chat:1,4;long documents:8", "--k", "1,auto", "--rounds", "3", "--tokens", "64", "--temperature", "0.7", "--ctx", "4096"])
+            .unwrap();
+        assert_eq!(x.loads, [("chat".to_string(), 1), ("chat".into(), 4), ("long documents".into(), 8)]);
+        assert_eq!((x.ks, x.deep, x.tokens, x.temperature, x.rounds), (vec![1, AUTO], 1, 64, 0.7, 3));
+        assert!(asked(&["--prompts-first", "--score", "--k", "3"]).is_ok_and(|x| x.ks == [3]));
+        let x = asked(&[]).unwrap();
+        assert_eq!(x.loads.iter().map(|l| l.1).collect::<Vec<_>>(), [1, 4, 8, 16]);
+        assert_eq!((x.ks, x.deep, x.tokens, x.temperature, x.rounds), (vec![1, 2, AUTO], 2, 128, 0.0, 2));
+        assert!(asked(&["--loads", "chat"]).is_err() && asked(&["--k", "two"]).is_err());
+    }
+
+    /// The rows a step ran as rows that decode are each a run of the head's pass; a prompt's chunk is one, less the row whose next token is not known; a row not kept is no run's.
+    #[test]
+    fn a_followed_steps_rows_are_the_runs_the_step_had() {
+        // (slot 3's row and its two guesses, of which the first was kept; slot 0's row; a chunk of slot 5's)
+        let ran = [(3usize, 0usize, 10usize, 1usize), (3, 1, 11, 1), (3, 2, 12, 1), (0, 3, 40, 1), (5, 4, 100, 6)];
+        let single = |row: usize| ran.iter().any(|r| r.1 == row && r.3 == 1);
+        let rows: Vec<(usize, usize, usize)> = [(0, 3, 10), (1, 3, 11), (3, 0, 40)].into_iter().chain((0..5).map(|i| (4 + i, 5, 100 + i))).collect();
+        assert_eq!(runs_of(&rows, single), [(3, 0, 10, 1), (3, 1, 11, 1), (0, 2, 40, 1), (5, 3, 100, 5)]);
+        assert!(runs_of(&[], single).is_empty());
+    }
+
+    /// The rows a head reads are moved only where they are not the pass's last in order.
+    #[test]
+    fn rows_already_at_the_passs_end_are_not_moved() {
+        assert!(!super::super::moves(&[], 7) && !super::super::moves(&[0, 1, 2], 3) && !super::super::moves(&[5, 6], 7));
+        assert!(super::super::moves(&[0, 1], 7) && super::super::moves(&[0, 6], 7));
+    }
+}

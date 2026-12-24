@@ -627,3 +627,68 @@ fn a_tower_is_planned_and_an_image_keys_its_prompts_blocks() {
     let (_, found) = ask_seeing(&mut s, &prompt, 4, Vec::new());
     assert_eq!(found, 0, "the same tokens with no image");
 }
+
+/// A server's plan of a model with a draft head of its own loads the head only where nothing is given up for it: the pools hold as many whole contexts as without it, for as many users. The places for
+/// the states after a guess are of what those contexts leave, more on a larger GPU, up to `head_places`; a GPU with no room for one keeps the plan it had, and the plan says why.
+#[test]
+fn a_draft_head_is_planned_of_what_the_contexts_leave() {
+    let all: serde_json::Value = serde_json::from_str(&fixture("qwen35_configs.json")).unwrap();
+    let text = all["Qwen/Qwen3.8-27B"].to_string();
+    let (level, users, ctx, most) = (crate::weights::Layout::Int4H, 6usize, 8192usize, head_places(6));
+    let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", level, &mc(&text), None, None, Some(ctx)).unwrap();
+    let h = lv.head.clone().expect("a model with a head").expect("its bytes");
+    // (one layer of the model's 64, and the product of its front)
+    assert!((lv.weights / 80..lv.weights / 50).contains(&h.weights), "{h:?} beside {}", lv.weights);
+    let n = lv.needs(level, users, false, true, 0);
+    // (the whole contexts a plan's pools hold beside every user's states and the places)
+    let whole = |p: &LoadPlan, per: u64| {
+        let places = p.head.held().map_or(0, |h| h.places as u64 * h.place);
+        ((p.kv - places - users as u64 * n.per_user - n.once.at(ctx)) / (ctx as u64 * per)).min(users as u64)
+    };
+    let (mut seen, mut before) = ([0; 2], 0);
+    for free in (30..=160u64).map(|x| x << 29) {
+        let Ok(p) = sizing::one_gpu(&n, free, Some(ctx), "g") else { continue };
+        let w = sizing::with_head(p.clone(), &n, &h, lv.state);
+        // (experts take as much time a row whatever the step's rows: a place for every user, or no head)
+        let all = sizing::with_head(p.clone(), &n, &sizing::HeadOf { experts: true, ..h.clone() }, lv.state);
+        assert!(
+            all.head.held().is_none_or(|x| x.places >= users) && (all.head.held().is_some() || w.head.held().is_none_or(|x| x.places < users)),
+            "{free}: {:?} and {:?}",
+            all.head,
+            w.head
+        );
+        assert_eq!((w.context, w.users, w.weights), (p.context, p.users, p.weights));
+        match &w.head {
+            Head::Held(x) => {
+                assert!(w.gpu_total() <= free, "{free}: {w:?}");
+                assert!(whole(&w, n.per_token + h.per_token) >= whole(&p, n.per_token), "{free}: {p:?} and with its head {w:?}");
+                assert!((1..=most).contains(&x.places) && x.places >= before, "{free}: {x:?} after {before} places");
+                (before, seen[0]) = (x.places, seen[0] + 1);
+            }
+            Head::Left(why) => {
+                assert!(LoadPlan { head: Head::None, ..w.clone() } == p && why.contains("more than the GPU has"), "{free}: {w:?}");
+                assert_eq!(before, 0, "{free}: left out where a smaller GPU loads it");
+                seen[1] += 1;
+            }
+            Head::None => panic!("{free}: nothing said of the head"),
+        }
+    }
+    assert!(seen[0] > 0 && seen[1] > 0 && before == most, "{seen:?}, {before} places on the largest");
+    // (many users have one place each, few of them several)
+    assert_eq!([1, 4, 8, 12, 16, 48].map(head_places), [HEAD_GUESSES, 4 * HEAD_GUESSES, 16, 16, 16, 48]);
+    // (`--no-draft` leaves it out, and `run`, whose one reply the scheduler does not hold, is planned as it was)
+    let off = sizing::level_of(&args(&["serve", "q", "--no-draft"]), "q", "q", level, &mc(&text), None, None, Some(ctx)).unwrap();
+    assert!(off.head.is_none());
+    let dir = model_dir("headplan", "Qwen3.8-27B", &text);
+    let m = dir.to_str().unwrap();
+    let plan = |words: &[&str]| planned(&args(words)).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+    let served = plan(&["serve", &format!("{m}:wren"), "--machine", "h100", "--users", "6", "--context", "8192"]);
+    assert_eq!(served.head.held().map(|h| (h.guesses, h.places)), Some((HEAD_GUESSES, most)), "{served:?}");
+    assert!(served.text().contains("its draft head") && served.json(m).contains("\"draft_head\""), "{}", served.text());
+    assert_eq!(plan(&["run", &format!("{m}:wren"), "--machine", "h100", "--context", "8192"]).head, Head::None);
+    // (exact replies are not drafted: such a server is planned as one with --no-draft is, and the plan says why it has no head)
+    let six = |flag: &str| plan(&["serve", &format!("{m}:wren"), "--machine", "h100", "--users", "6", "--context", "8192", flag]);
+    let exact = six("--exact-replies");
+    assert!(matches!(&exact.head, Head::Left(why) if why.contains("--exact-replies")), "{exact:?}");
+    assert_eq!(LoadPlan { head: Head::None, ..exact }, six("--no-draft"));
+}

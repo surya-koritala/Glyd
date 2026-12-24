@@ -14,7 +14,7 @@ use crate::machine;
 use crate::offload::ExpertStore;
 use crate::plan::said_name;
 use crate::plan::sizing::{bits, lossy_plan_over, qwen3_plan, rooms, size, size_dynamic, static_family, target};
-use crate::plan::{LoadPlan, Target, LOSSY_CTX};
+use crate::plan::{Head, LoadPlan, Target, LOSSY_CTX};
 use crate::runtime::config::ModelConfig;
 use crate::sampler::{self, Params};
 use crate::server::{self, Job, Piece};
@@ -2682,7 +2682,7 @@ fn draft_model(
     let dd = crate::runtime::describe::describe_config(&dc).map_err(|e| words(e.msg))?;
     let one = crate::dynamic::split::one_gpu(&dd).map_err(|e| words(e.msg))?;
     let ctx = plan.context.min(dc.shared.max_position_embeddings.unwrap_or(plan.context));
-    let load = OneGpuLoad { o: crate::dynamic::Opts { ctx, ..o.clone() }, level: plan.layout, draft: None, experts: None, saved: None };
+    let load = OneGpuLoad { o: crate::dynamic::Opts { ctx, ..o.clone() }, level: plan.layout, draft: None, head: None, experts: None, saved: None };
     let e = (one.load)(d, &dc, &load).map_err(|e| words(e.msg))?;
     crate::dynamic::DraftModel::new(e, &said, vocab, most).map_err(words)
 }
@@ -3495,9 +3495,27 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         Some(d) => crate::dynamic::experts::SavedExperts::open(&d).map_err(cannot)?,
         None => None,
     };
-    let load = OneGpuLoad { o: o.clone(), level: plan.layout, draft: draft.as_ref().map(|(d, k)| (d.as_path(), *k)), experts, saved: saved.as_ref() };
+    // (the model's own draft head, which the plan kept room for, where this directory holds it: a plan made before a download could not ask; and not for an embedding model, which writes no reply)
+    let head = plan
+        .head
+        .held()
+        .filter(|_| one.heads && crate::runtime::describe::holds_head_in(dir, &d) && crate::runtime::context::Context::current().embedding.get().is_none());
+    let load = OneGpuLoad {
+        o: o.clone(),
+        level: plan.layout,
+        draft: draft.as_ref().map(|(d, k)| (d.as_path(), *k)),
+        head: head.map(|h| h.guesses),
+        experts,
+        saved: saved.as_ref(),
+    };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
-    if draft.is_none() {
+    if let Some(h) = head {
+        e.take_places(h.places);
+        e.say_drafter("with the model's own draft head".to_string(), h.guesses);
+    } else if draft.is_none() {
+        if let Head::Left(why) = &plan.head {
+            ui.borrow_mut().line(&format!("The model's own draft head is not loaded: {why}."));
+        }
         twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
         // (no draft model: prompt lookup drafts the replies, or one that runs alone, where the model's state can be gone back in; --no-draft runs without it)
         // (a draft model of any family where one is named (src/dynamic/draft_model.rs), else prompt lookup; an embedding model or a reranker writes no reply)

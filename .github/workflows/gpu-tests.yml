@@ -130,6 +130,14 @@ jobs:
           GLYD_ENGINE_PAGES_DOWN=1 "$E" usercheck dots3 --ref --dir "$RUNNER_TEMP/win-dots3" --users 4 --prompt-tokens 400
           rm -rf "$RUNNER_TEMP/win-dots3"
           "$E" usercheck dots3 --ctx plan --users 4
+          # (the draft heads releases ship, the Qwen3.5 layout's and Nemotron's, on random models with one: each head's passes against its CPU reference, and a run that drafts token for token the run that
+          # does not; then the head following eight sequences in the scheduler's steps: the replies beside those without it, held where rows do not share a product and counted where they do, the head's keys
+          # and values with rows that end early byte for byte those with every row whole, and its buffers against the plan's count)
+          for c in qwen35 nemotron-h; do
+            "$E" draftcheck "$c" --level penguin
+            "$E" draftcheck "$c" --level wren
+            "$E" usercheck "$c" --draft 2 --level wren --users 8
+          done
           # (a random Gemma 4 in 12-bit KV pages: the prompt's tokens read back the plain bf16 cache's values bit for bit, the same first token)
           "$E" kv12check --case gemma4
           # (the scheduler on 12-bit pages, then with pools made too small for four at once: void pages taken back and run again, every reply the one alone)

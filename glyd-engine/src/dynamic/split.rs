@@ -2040,6 +2040,8 @@ pub struct OneGpuLoad<'a> {
     pub o: Opts,
     pub level: crate::weights::Layout,
     pub draft: Option<(&'a Path, usize)>,
+    /// The guesses a sequence of the model's own draft head, where the plan loads it (`LoadPlan::head`) and the loader takes one (`OneGpu::heads`).
+    pub head: Option<usize>,
     pub experts: Option<Kept<'a>>,
     /// The routed experts at the level saved once from the release (`experts::SavedExperts`), where its loader reads them (Qwen4's): None, packed as it loads.
     pub saved: Option<&'a super::experts::SavedExperts>,
@@ -2062,12 +2064,13 @@ impl OneGpuLoad<'_> {
 }
 
 /// A loader of the one-GPU route's lossy levels (src/cli.rs `open_lossy`): the whole model on the plan's GPU at its level (`load`), and what it takes of the
-/// plan besides: a draft model of its own (`drafts`), the form it keeps the experts the GPU does not hold in (`kept`), and whether a load that fails is said
+/// plan besides: a draft model of its own (`drafts`), the model's own draft head, which follows every sequence of the scheduler's (`heads`: src/dynamic/follow.rs), the form it keeps the experts the GPU does not hold in (`kept`), and whether a load that fails is said
 /// with what the plan needs of the GPU and what its driver runs (`need_words`: src/cli.rs `engine_refusal`), else as the GPU's memory alone.
 #[derive(Clone, Copy)]
 pub struct OneGpu {
     pub load: fn(&Path, &ModelConfig, &OneGpuLoad) -> Result<Dyn>,
     pub drafts: bool,
+    pub heads: bool,
     pub kept: KeptIn,
     pub need_words: bool,
 }
@@ -2080,16 +2083,24 @@ pub struct OneGpu {
 pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
     Ok(match one_gpu_own(d) {
         Some(OneGpuOwn::ScaledAdd) => {
-            OneGpu { load: |dir, m, l| super::gemma4::load_of(dir, m, l.draft, &l.o), drafts: true, kept: KeptIn::Gpu, need_words: false }
+            OneGpu { load: |dir, m, l| super::gemma4::load_of(dir, m, l.draft, &l.o), drafts: true, heads: false, kept: KeptIn::Gpu, need_words: false }
         }
-        Some(OneGpuOwn::Dense) => {
-            OneGpu { load: |dir, m, l| super::dense::load_cached(dir, m, &l.o, l.caching()), drafts: false, kept: KeptIn::Cache, need_words: true }
-        }
+        Some(OneGpuOwn::Dense) => OneGpu {
+            load: |dir, m, l| super::dense::load_cached(dir, m, &l.o, l.caching()),
+            drafts: false,
+            heads: false,
+            kept: KeptIn::Cache,
+            need_words: true,
+        },
         None => {
             match lowering(d)? {
                 Lowering::Mamba2 => OneGpu {
-                    load: |dir, m, l| super::nemotron::load_whole_of(dir, m, &l.o, l.level, l.store()),
+                    load: |dir, m, l| match l.head {
+                        Some(k) => super::nemotron::load_drafting_of(dir, m, &l.o, l.level, k),
+                        None => super::nemotron::load_whole_of(dir, m, &l.o, l.level, l.store()),
+                    },
                     drafts: false,
+                    heads: true,
                     kept: KeptIn::Store,
                     need_words: false,
                 },
@@ -2097,12 +2108,17 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                 Lowering::GatedStreams => OneGpu {
                     load: |dir, m, l| super::qwen4x::stage_held(dir, m, &l.o, l.caching(), l.saved),
                     drafts: false,
+                    heads: false,
                     kept: KeptIn::Cache,
                     need_words: false,
                 },
                 Lowering::GatedDelta => OneGpu {
-                    load: |dir, m, l| super::qwen35::stage(dir, m, &l.o, Stage::whole(super::qwen35::ends(dir, m)?.0), l.caching()),
+                    load: |dir, m, l| match l.head {
+                        Some(k) => super::qwen35::load_drafting_of(dir, m, &l.o, k),
+                        None => super::qwen35::stage(dir, m, &l.o, Stage::whole(super::qwen35::ends(dir, m)?.0), l.caching()),
+                    },
                     drafts: false,
+                    heads: true,
                     kept: KeptIn::Cache,
                     need_words: false,
                 },
@@ -2152,6 +2168,21 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
         }
         Lowering::LatentStreams => lower::latent_streams(d, Vec::new(), max_pos, &st),
     }
+}
+
+/// The draft head of the model `d` describes, lowered beside it as its one-GPU loader lowers it (`OneGpu::heads`), for sequences of up to `max_pos` positions: its rings are what a plan that loads it
+/// counts of a token. None where the description names no head of the joined form, or its loader takes none.
+pub fn lowered_head(d: &crate::runtime::describe::Described, max_pos: usize) -> Result<Option<ModelDesc>> {
+    use super::lower;
+    if !d.joined_head() || one_gpu_own(d).is_some() {
+        return Ok(None);
+    }
+    let blocks = |d: &crate::runtime::describe::Described| d.desc.blocks.len();
+    Ok(match lowering(d)? {
+        Lowering::Mamba2 => Some(lower::draft_head(d, Vec::new(), max_pos, |d, eos, p| lower::nemotron(d, eos, p, &Stage::whole(blocks(d))))?),
+        Lowering::GatedDelta => Some(lower::draft_head(d, Vec::new(), max_pos, |d, eos, p| lower::qwen35(d, eos, p, &Stage::whole(blocks(d) / 2)))?),
+        _ => None,
+    })
 }
 
 /// A number of the config (its `text_config`'s for a model that nests one).

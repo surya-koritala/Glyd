@@ -1758,6 +1758,16 @@ pub fn room_of(free: u64) -> u64 {
     free.saturating_sub(reserve_of(free))
 }
 
+/// The most guesses of a sequence a step runs of a model's own draft head (measured on an L40S with two models: three make the most tokens a second of one user, four never more than three).
+pub const HEAD_GUESSES: usize = 3;
+
+/// The most places a server of `users` users has for the states after a guess: `HEAD_GUESSES` a user, but past `HEAD_ROWS` in all no more than one a user, for a step of many rows pays more for a
+/// sequence's second guess than that one is worth (measured on an L40S: for 16 users one guess each makes more tokens a second than two, for 8 users two at least as many as three).
+pub fn head_places(users: usize) -> usize {
+    users.max(HEAD_ROWS.min(users * HEAD_GUESSES))
+}
+const HEAD_ROWS: usize = 16;
+
 /// The activations and workspaces of the lossy paths' engines (Qwen3.5, Qwen3.6, Qwen3.8, Nemotron-H, Gemma 4): 1.26 GiB measured for
 /// Qwen3.8-27B with prompts in chunks of 2,048, about 1 GiB for Nemotron 3 Super by the sizes of its buffers (not yet measured).
 pub const LOSSY_WORK: u64 = 1280 << 20;
@@ -2664,6 +2674,44 @@ impl Spread {
     }
 }
 
+/// What a plan of one GPU does with the draft head a model has of its own (src/dynamic/follow.rs: it guesses each sequence's next tokens, which the next step checks).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Head {
+    /// The model has none, or it is not asked for (`--no-draft`).
+    #[default]
+    None,
+    /// Loaded.
+    Held(HeadPlan),
+    /// Left out, and why in words: the model runs as it does without one.
+    Left(String),
+}
+
+/// A draft head a plan loads (`Head::Held`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadPlan {
+    /// Its weights and the work of its passes; its keys and values are among the plan's `kv`.
+    pub bytes: u64,
+    /// The most guesses a sequence takes in a step.
+    pub guesses: usize,
+    /// The places for a sequence's recurrent states after a guess, a guess of a step each, and the bytes of one (among the plan's `kv`; 0 of 0 bytes: a model with no such states).
+    pub places: usize,
+    pub place: u64,
+}
+
+impl Head {
+    pub fn held(&self) -> Option<&HeadPlan> {
+        match self {
+            Head::Held(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    /// What it takes of the GPU beside the plan's `kv`.
+    pub fn bytes(&self) -> u64 {
+        self.held().map_or(0, |h| h.bytes)
+    }
+}
+
 /// The one plan: what `fit` prints before anything is downloaded and what `run`, `serve` and `preflight` load. Every field is bytes
 /// or a count the loader uses; the engine reports what it allocated and the tests compare the two (`Loaded`).
 #[derive(Clone, Debug, PartialEq)]
@@ -2689,6 +2737,8 @@ pub struct LoadPlan {
     /// Activations and workspaces of the engine, and a draft model's memory.
     pub work: u64,
     pub draft: u64,
+    /// The model's own draft head, of a model that has one.
+    pub head: Head,
     /// What the GPU keeps free (`reserve_of`), and the free memory and the GPU the plan was made for.
     pub reserve: u64,
     pub free: u64,
@@ -2730,7 +2780,7 @@ impl LoadPlan {
 
     /// Everything the plan puts on the GPU, and the reserve.
     pub fn gpu_total(&self) -> u64 {
-        self.weights_on_gpu() + self.kv + self.work + self.draft + self.reserve
+        self.weights_on_gpu() + self.kv + self.work + self.draft + self.head.bytes() + self.reserve
     }
 
     /// The experts in the computer's memory, and those read from the disk as the router asks.
@@ -2803,6 +2853,12 @@ impl LoadPlan {
         if self.tables > 0 {
             plan["tables_bytes"] = self.tables.into();
         }
+        // (the draft head of a model that has one: the other plans read as they did before the field)
+        match &self.head {
+            Head::None => {}
+            Head::Held(h) => plan["draft_head"] = serde_json::json!({"bytes": h.bytes, "guesses": h.guesses, "places": h.places, "place_bytes": h.place}),
+            Head::Left(why) => plan["draft_head"] = serde_json::json!({"left_out": why}),
+        }
         plan.to_string()
     }
 
@@ -2864,6 +2920,14 @@ impl LoadPlan {
         }
         if self.tables > 0 {
             s += &format!("; its tables read by rows ({}) from the checkpoint's files", gb(self.tables));
+        }
+        match &self.head {
+            Head::None => {}
+            Head::Held(h) if h.place > 0 => {
+                s += &format!("; its draft head ({}), with room for {} guesses a step ({} of the cache)", gb(h.bytes), h.places, gb(h.places as u64 * h.place))
+            }
+            Head::Held(h) => s += &format!("; its draft head ({})", gb(h.bytes)),
+            Head::Left(why) => s += &format!("; without its draft head: {why}"),
         }
         if let Some(c) = &self.experts {
             s += &format!(
@@ -5032,7 +5096,7 @@ fn index_total(model: &str) -> Option<f64> {
 pub mod metal_cluster;
 
 pub mod sizing {
-    use super::{reserve_of, Kind, LoadPlan, Target, LOSSY_CTX, LOSSY_MIN_CTX, LOSSY_WORK, QWEN3_WORK};
+    use super::{reserve_of, Head, HeadPlan, Kind, LoadPlan, Target, HEAD_GUESSES, LOSSY_CTX, LOSSY_MIN_CTX, LOSSY_WORK, QWEN3_WORK};
     use crate::args::Args;
     use crate::cli::{cannot, draft_dir, level, level_name, qat_wren, shape_checks, short_name, supported_in, unrun_fix, users_of};
     use crate::dev::Gpu;
@@ -6025,6 +6089,33 @@ pub mod sizing {
         }
     }
 
+    /// The plan `p` of the needs `n` with the model's own draft head `h` beside it, for a server's sequences (its states `state` bytes a sequence): the head's weights, its passes' work, its keys and
+    /// values of every token the pools hold, and places for the states after its guesses. It is loaded only where the pools then hold as many whole contexts as they did, so no user and no token of
+    /// context is given up for it; else it is left out, and the plan says why. The places come from what those contexts leave: one a user first, then, where every user's whole context is held, as many
+    /// as `head_places` says. Fewer places are fewer guesses a step, never a refusal; a model with experts has one a user at least, or no head (`HeadOf::experts`).
+    pub(crate) fn with_head(p: LoadPlan, n: &Needs, h: &HeadOf, state: u64) -> LoadPlan {
+        let (users, ctx) = (n.users.max(1) as u64, p.context as u64);
+        let bytes = h.weights + h.room.bytes(users as usize, p.context);
+        // (the bytes of the pools with `held` whole contexts in them beside every user's states, and with the head's keys and values of as many)
+        let one = n.per_seq.saturating_sub(n.per_user) + ctx * n.per_token.max(1);
+        let plain = |held: u64| n.kv_shared(users, p.context) + (held - 1) * one;
+        let headed = |held: u64| plain(held) + (held * ctx + 16) * h.per_token;
+        let held = (1..=users).rev().find(|&c| plain(c) <= p.kv).unwrap_or(1);
+        let room = p.free.saturating_sub(p.weights + p.draft + p.work + p.reserve + bytes);
+        let least = headed(held) + if h.experts { users * state } else { state };
+        if least > room {
+            let whole = if held < users { format!("the {held} whole contexts its {users} users share") } else { "every user's whole context".to_string() };
+            let why = format!("it takes {} more than the GPU has beside {whole}", gib(least - room));
+            return LoadPlan { head: Head::Left(why), ..p };
+        }
+        let places = match state {
+            0 => 0,
+            _ => ((room - headed(held)) / state).min(if held == users { super::head_places(users as usize) as u64 } else { users }),
+        };
+        let kv = if held == users { headed(users) + places * state } else { room };
+        LoadPlan { kv, head: Head::Held(HeadPlan { bytes, guesses: HEAD_GUESSES, places: places as usize, place: state }), ..p }
+    }
+
     impl Needs {
         /// The keys and values of `seqs` sequences at `ctx` tokens: each one's, and what the 12-bit pages take once whatever the sequences (`Once`).
         pub(crate) fn kv(&self, seqs: u64, ctx: usize) -> u64 {
@@ -6059,6 +6150,7 @@ pub mod sizing {
                 kv12: self.twelve(),
                 work: chunk.1,
                 draft: self.draft,
+                head: Head::None,
                 reserve: reserve_of(free),
                 free,
                 gpu: gpu.to_string(),
@@ -6596,6 +6688,8 @@ pub mod sizing {
         pub draft: Option<u64>,
         /// The bytes of a draft model of any family beside it (`draft_model_bytes`; 0: none), for any number of users.
         pub draft_model: u64,
+        /// The model's own draft head, where it has one its loader takes (`split::lowered_head`) and `--no-draft` does not leave it out; the reason in words where the directory holds none of it.
+        pub head: Option<Result<HeadOf, String>>,
         pub smaller: Option<Smaller>,
         pub experts: Option<Result<CacheOf, String>>,
         /// Its layers' bytes, where a stage of the layers loads at this level (`lossy_stages`; None where its loader loads it whole alone).
@@ -6607,6 +6701,18 @@ pub mod sizing {
         /// rule's), and the GPU memory its vision tower takes for an image of the most pixels (`tower_room`), which the executor keeps free beside its pools.
         pub tables: u64,
         pub tower: u64,
+    }
+
+    /// What a model's own draft head takes at a level: its weights (the embedding and the LM head it reads are the model's), and a token's keys and values in its attention.
+    #[derive(Clone, Debug)]
+    pub(crate) struct HeadOf {
+        pub weights: u64,
+        /// What its passes take, by the server's users and context.
+        pub room: crate::dynamic::HeadRoom,
+        pub per_token: u64,
+        /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
+        /// they save (measured on an L40S for 16 users: 0.87 times the tokens a second of plain steps with places for 8 guesses, 1.17 times with 16, where a dense model makes 1.21 and 1.39 times).
+        pub experts: bool,
     }
 
     /// What cuts a lossy level's layers into stages (`lossy_stages`), by the description: each layer's bytes at the level, all of them (`whole`) and besides its
@@ -6919,6 +7025,25 @@ pub mod sizing {
         let draft_to_come = packed.is_none() && !a.has("no-draft") && levels::draft_repo(typed).is_some(); // (the one rule that says which downloads bring a draft model: src/levels.rs)
         let draft = (lossy.draft > 0 && (draft_dir(a, packed).is_some() || draft_to_come)).then_some(lossy.draft);
         let (rings, per, groups) = ring_bytes(&low, lossy.chunk, asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX));
+        let never = crate::dynamic::never_follows(a.has("exact-replies"));
+        // (the model's own draft head, its matrices in the layouts the model's take at the level, as a save keeps them; a directory saved before saves kept it holds none)
+        let head = match crate::dynamic::split::lowered_head(&d, max_pos).map_err(refuse)?.filter(|_| !a.has("no-draft")) {
+            None => None,
+            Some(_) if never.is_some() => never.map(|why| Err(why.to_string())),
+            Some(_) if packed.is_some_and(|p| !crate::runtime::describe::holds_head_in(p, &d)) => {
+                Some(Err("the copy on this computer was saved without it".to_string()))
+            }
+            Some(h) => {
+                let (packs, kept) = crate::pack::described_head(&d).map_err(refuse)?;
+                let items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(at, |f| f(at, k)))?;
+                Some(Ok(HeadOf {
+                    room: crate::dynamic::HeadRoom::of(&h, &low, lossy.chunk),
+                    weights: items.iter().map(|x| x.1).sum(),
+                    per_token: h.rings.iter().map(|r| r.token_bytes() as u64).sum(),
+                    experts: moe.is_some(),
+                }))
+            }
+        };
         // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them, `experts::held`)
         let sink = d.desc.blocks.iter().any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.sink > 0));
         // (a bank several layers read is one layer of the cache, its holder's: `MoeShape::moe` names the holders' layers alone, each bank's experts once)
@@ -6950,6 +7075,7 @@ pub mod sizing {
             cover: low.rings.iter().map(|r| crate::dynamic::pages::BLOCK * r.ratio.max(1)).max().unwrap_or(crate::dynamic::pages::BLOCK),
             draft,
             draft_model: 0,
+            head,
             smaller,
             experts,
             steps: (crate::dynamic::StepRoom::of(&low, lossy.chunk), asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX), !a.has("no-draft")),
@@ -7157,7 +7283,20 @@ pub mod sizing {
         // take, by its attention kinds: those rings at the pages' bytes a token, the others bf16, and what their pools spend once; taken by `one_gpu_pages`' rule)
         let twelve = twelve_pages(a) && draft == 0 && !lv.rings12.is_empty();
         let (n, pages) = (lv.needs(layout, users, false, served(a), draft), twelve.then(|| lv.needs(layout, users, true, served(a), draft)));
-        let fitted = one_gpu_pages(&n, pages.as_ref(), free, asked, gpu);
+        // (the model's own draft head beside a server's plan of the whole model on this GPU, where no other draft model is, and its keys and values are bf16: `Dyn::head_follows`)
+        let fitted = one_gpu_pages(&n, pages.as_ref(), free, asked, gpu).map(|p| match &lv.head {
+            Some(Ok(h)) if served(a) && draft == 0 && !p.kv12 => with_head(p, &n, h, lv.state),
+            Some(Ok(_)) if served(a) && draft == 0 => {
+                LoadPlan { head: Head::Left("its guesses are not taken back from 12-bit pages (GLYD_KV=lossless)".into()), ..p }
+            }
+            Some(Err(why)) if served(a) && draft == 0 => LoadPlan { head: Head::Left(why.clone()), ..p },
+            _ => p,
+        });
+        // (a plan of anything else: it says that the head is left out)
+        let apart = |p: LoadPlan| match &lv.head {
+            Some(_) if served(a) && draft == 0 => LoadPlan { head: Head::Left("the whole model is not on one GPU".into()), ..p },
+            _ => p,
+        };
         // (the flags of the experts in the computer's memory: refused for a description with none)
         let not_here = |flag: &str| {
             Refusal::new(format!("{flag}: {name} has no experts to keep in the computer's memory"), "It is for a model with experts, which it keeps there")
@@ -7175,7 +7314,7 @@ pub mod sizing {
         // computer's memory with places on one GPU; not where --expert-cache asks for one GPU's cache)
         if let (Some(cut), true) = (stages, fitted.is_err() && cache.is_none() && devs.len() > 1) {
             match lossy_stages(&lv, cut, layout, c, devs, asked, host, host_asked, staged_seqs(a, &lv, cut)?) {
-                Ok(p) => return Ok(p),
+                Ok(p) => return Ok(apart(p)),
                 Err(why) => also = format!("; in stages over its {} GPUs {why}", devs.len()),
             }
         }
@@ -7188,7 +7327,7 @@ pub mod sizing {
                 experts_in_ram(src, n.kv(n.users as u64, ctx), n.chunks[0].1, layout, free, host, cache, host_asked, gpu).map(|plan| (plan, src))
             }) {
                 Ok((plan, src)) => {
-                    let p = LoadPlan { experts: Some(plan), ..n.plan_at(ctx, n.chunks[0], free, gpu) };
+                    let p = apart(LoadPlan { experts: Some(plan), ..n.plan_at(ctx, n.chunks[0], free, gpu) });
                     // (lossless, its weights are the experts as the cache holds them, each a place's bytes, and the rest: the GPU's are the rest and the places)
                     return Ok(if plan.copied { LoadPlan { weights: src.base + src.dense.iter().sum::<u64>() + src.all, ..p } } else { p });
                 }
@@ -7215,7 +7354,7 @@ pub mod sizing {
                 // (none may be there at this level (looped depth; a lossless level of matrices released in FP8): the computer's memory is not what it lacks)
                 Some(why) => dense_why = Some((why.to_string(), false)),
                 None => match dense_in_ram(&n, pages.as_ref(), &cut.ram, free, asked, gpu, t.ordinal, host, served(a)) {
-                    Ok(p) => return Ok(p),
+                    Ok(p) => return Ok(apart(p)),
                     Err(why) => dense_why = Some((why, true)),
                 },
             }
@@ -7579,6 +7718,7 @@ pub mod sizing {
             // (each stage its engine's work: a GPU named twice works for two; the first stage's the vision tower's room too, `LevelOf::tower`)
             work: devices.len() as u64 * lv.staged_work(seqs) + lv.tower,
             draft: 0,
+            head: Head::None,
             reserve: used.iter().map(|t| reserve_of(t.free)).sum(),
             free: used.iter().map(|t| t.free).sum(),
             gpu: used.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "),
@@ -8634,6 +8774,7 @@ pub mod sizing {
             kv12: false,
             work: work * cache.devices.len() as u64 + tower,
             draft: 0,
+            head: Head::None,
             reserve: floor * gpus.len() as u64,
             free: gpus.iter().map(|t| t.free).sum(),
             gpu: gpus.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "),
@@ -8928,13 +9069,26 @@ pub mod sizing {
         let mut first = None;
         for ctx in tries {
             match size_dynamic_at(a, name, table, dir, c, row, devs, host, reach, ctx, users) {
-                Ok(p) => return Ok(p),
+                Ok(p) => return Ok(head_not_here(a, c, p)),
                 Err(r) => {
                     first.get_or_insert(r);
                 }
             }
         }
         Err(first.expect("a context was tried"))
+    }
+
+    /// The dynamic route's plan `p` of the model `c`, which says that the model's own draft head is left out where a server would have one follow its sequences: this route's loaders load the release's
+    /// own weights without it. A run, a server told not to draft and one with a draft model say nothing.
+    fn head_not_here(a: &Args, c: &ModelConfig, p: LoadPlan) -> LoadPlan {
+        if !served(a) || a.has("no-draft") || p.draft > 0 || p.head != Head::None {
+            return p;
+        }
+        let head = crate::runtime::describe::describe_config(c).and_then(|d| crate::dynamic::split::lowered_head(&d, p.context));
+        match head {
+            Ok(Some(_)) => LoadPlan { head: Head::Left(format!("a server does not load it at the {} level yet", p.level)), ..p },
+            _ => p,
+        }
     }
 
     /// `size_dynamic_row` at `ctx` tokens of context for `users` sequences (`c`: the config parsed once). The sequences' keys, values and states are its description's,
@@ -9671,6 +9825,7 @@ pub mod sizing {
             kv12: pages,
             work,
             draft: 0,
+            head: Head::None,
             reserve: used.len() as u64 * crate::plan::CONTEXT_FLOOR,
             free,
             gpu: used.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "),
@@ -10164,6 +10319,7 @@ mod tests {
             kv12: false,
             work: 0,
             draft: 0,
+            head: Head::None,
             reserve: 0,
             free: 0,
             gpu: String::new(),
