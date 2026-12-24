@@ -11474,7 +11474,7 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
         e.set_lookup(Some(crate::draft::PromptLookup { min: 1, max: 32 })).map_err(Error)?;
     }
     let (vocab, cuts, unit) = (e.desc().vocab as u32, e.cuts(), e.whole_start());
-    let groups = crate::dynamic::host_groups(e.desc());
+    let groups = e.host_sections();
     let exact = e.rows_exact() && cuts;
     if lookup && !e.rows_exact() {
         return err(format!("usercheck {case} --kv-host-memory --lookup: experts take the rows of a pass together, and which rows share one turns on the drafts: no reply is held to the bit"));

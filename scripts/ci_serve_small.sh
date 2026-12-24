@@ -5,9 +5,10 @@
 # packed into the cache at penguin and its load then ended at the first expert it asked for, and a dense one was packed again at every start.
 # The first start makes what the level needs; the second must find it and pack nothing.
 # CASE+head is the case's model with its own draft head, at wren, a lossy level a server loads the head at. The pools its plan makes
-# beside the head are made here alone (the checks that load a directory themselves size theirs from the GPU's free memory), and so are the blocks of
-# a conversation, the head's keys among them, that go to the computer's memory. The start must say that the head guesses, the server must be there
-# after the reply, and the reply must be the one that `--no-draft` gives.
+# beside the head are made here alone (the checks that load a directory themselves size theirs from the GPU's free memory), and a server at its own
+# settings sends the blocks of a conversation, the head's keys among them, to the computer's memory. The start must say that the head guesses, the
+# server must be there after the reply, and the reply must be the one that `--no-draft` gives; then so must those of four conversations of several
+# turns, which leave the GPU between their turns and come back (tests/clients/turns_check.py).
 # usage: ci_serve_small.sh ENGINE [CASE[+head]...]     env PORT (8353)
 set -euo pipefail
 E=$1
@@ -19,15 +20,20 @@ trap 'rm -rf "$tmp"' EXIT
 # (the packed copies go with the models: nothing is left in the machine's cache)
 export GLYD_CACHE="$tmp/cache"
 for c in "$@"; do
-    head=() level=penguin tokens=8
-    [ "${c%+head}" = "$c" ] || head=(--draft-head) level=wren tokens=200
+    head=() level=penguin tokens=8 users=1 ctx=1024
+    # (a recurrent model goes on from the states kept at the end of a prompt's piece, 2,048 tokens: its conversations are longer than that)
+    [ "${c%+head}" = "$c" ] || head=(--draft-head) level=wren tokens=200 users=4 ctx=4096
     "$E" logitsmodel "${c%+head}" "$tmp/$c" --servable ${head[@]+"${head[@]}"} > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
-    for start in 1 2; do
+    # (a start whose server found every copy back dearer than running the prompt again, which it measures as it starts, says nothing of a conversation that
+    # comes back: it is made again, four times at most)
+    passed=0 again=0
+    for start in 1 1 1 1 1 2 2 2 2 2; do
+        [ "$start" -gt "$passed" ] || continue
         log="$tmp/serve-$c-$start.log"
         # (the second start of a model with a head runs without it)
         plain=()
         [ "${#head[@]}" = 0 ] || [ "$start" = 1 ] || plain=(--no-draft)
-        "$E" serve "$tmp/$c:$level" --port "$PORT" --ctx 1024 --users 1 ${plain[@]+"${plain[@]}"} > "$log" 2>&1 &
+        "$E" serve "$tmp/$c:$level" --port "$PORT" --ctx "$ctx" --users "$users" ${plain[@]+"${plain[@]}"} > "$log" 2>&1 &
         server=$!
         up=0
         for _ in $(seq 1 150); do
@@ -56,6 +62,12 @@ for c in "$@"; do
                 echo "$c: with the draft head the tokens $first, without it $words"
                 status=1
             fi
+            # (the conversations of several turns)
+            python3 "$(dirname "$0")/../tests/clients/turns_check.py" "http://127.0.0.1:$PORT" "$ctx" "$tmp/turns-$c-$start" || status=$?
+            if [ "$start" = 2 ] && [ "$status" = 0 ] && ! diff "$tmp/turns-$c-1" "$tmp/turns-$c-2"; then
+                echo "$c: a reply above with the draft head (<) is another without it (>)"
+                status=1
+            fi
         fi
         # (the second start reads what the first made)
         if [ "$start" = 2 ] && grep -qi "packing" "$log"; then
@@ -64,11 +76,16 @@ for c in "$@"; do
         fi
         kill "$server" 2> /dev/null || true
         wait "$server" 2> /dev/null || true
+        if [ "$status" = 3 ] && [ "$again" -lt 4 ]; then
+            again=$((again + 1))
+            continue
+        fi
         if [ "$status" != 0 ]; then
             echo "$c at $level through serve, start $start: failed (the reply: ${reply:-none})"
             tail -40 "$log"
             exit 1
         fi
+        passed=$start again=0
         echo "ok   $c at $level through serve, start $start: $tokens tokens"
     done
 done

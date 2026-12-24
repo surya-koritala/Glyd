@@ -2321,8 +2321,9 @@ that tier, so that a request that begins with them after a restart has them copi
   room. Answer: `{"name", "tokens", "blocks"}`. A request that begins with those tokens, in the same `cache_salt`'s scope, then has them copied back (the
   usage counts them as cached tokens by the usual rule: Endpoints, above). Refused: a file that is not there (404); a file of another model, revision or
   level, said by name (`the KV file NAME holds org/m (revision R) at level L; this server serves ...`, 409); blocks of another engine's form (its
-  fingerprint: the model's description, its rings' groups and forms, its 12-bit tables, its states' sizes; 409); a file that is damaged, cut short or not
-  of this format (400).
+  fingerprint: the model's description, its rings' groups and forms, its 12-bit tables, its states' sizes, and the draft head's description where the
+  server guesses with the model's own, whose keys and values are in the blocks beside the model's: such a file goes to a server with the head, and one
+  saved under `--no-draft` to one without; 409); a file that is damaged, cut short or not of this format (400).
 - The file (version 1, every number little-endian): `GLYDKV\r\n`, the version, a JSON header (`model`, `revision`, `level`, `engine`, `form`: `bf16` or
   `lossless12`, `block_tokens`: 16, `scope`: the chain's root, not the salt, `saved_at`), the token ids, the blocks (each its name, its bytes as the host
   tier holds them: bf16 pages as their bytes, 12-bit pages as they are, and a recurrent model's states at its end where they are kept), and the SHA-256 of
