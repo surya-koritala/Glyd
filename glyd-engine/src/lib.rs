@@ -197,6 +197,8 @@ pub mod packcheck;
 pub mod pixels;
 pub mod plan;
 pub mod plancheck;
+#[cfg(feature = "dev")]
+pub mod promptbench;
 /// The quality bar of the lossy levels: the suite, the cards, publish or refuse (R14, docs/quality.md).
 pub mod quality;
 pub mod quantized;

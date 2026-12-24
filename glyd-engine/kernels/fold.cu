@@ -782,6 +782,7 @@ FOLD_BIG_12(twelve, Nib, 2, 4, 2, 1, false, v4)
 #else
 FOLD_BIG_T(tiered, Tiered, 4, 4, 3, 2, false, v1)
 FOLD_BIG_T(tiered, Tiered, 4, 4, 2, 1, false, v2)
+FOLD_BIG_T(tiered, Tiered, 8, 4, 2, 2, false, v3)
 FOLD_SK_T(tiered, Tiered, 4, 4, 3, 2, 64, v1)
 FOLD_SK_T(tiered, Tiered, 8, 4, 2, 1, 32, v2)
 FOLD_BIG_T(compact, Compact, 4, 4, 3, 2, false, v1)
