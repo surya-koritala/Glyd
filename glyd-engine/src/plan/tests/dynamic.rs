@@ -25,7 +25,9 @@ fn a_qwen35_server_is_planned_for_its_users() {
     let each = s2.kv - s1.kv;
     assert_eq!(eight.kv, s1.kv + 7 * each, "each of the eight's states and context");
     assert!(each > one.kv && s1.kv > each, "a server's sequence holds more than run's one (its mark), and its pools something once: {each} {one:?} {s1:?}");
-    assert_eq!(eight.gpu_total() - eight.kv, one.gpu_total() - one.kv);
+    // (beside its sequences' and the room of a round of guesses, which run's one sequence has and a server without guesses has not)
+    assert!(eight.guesses == 0 && one.guesses > 0, "{eight:?} {one:?}");
+    assert_eq!(eight.gpu_total() - eight.kv, one.gpu_total() - one.kv - one.guesses);
     assert_eq!(plan_of(&["fit", &tag, "--users", "8", "--no-draft", "--machine", "a100-80g"]), eight, "fit --users plans the server");
     // (Qwen3.5-9B to 64 users on a 24 GB card: the context the room gives each, within what is free)
     let dir9 = model_dir("q35users", "Qwen3.5-9B", &q35["Qwen/Qwen3.5-9B"].to_string());
