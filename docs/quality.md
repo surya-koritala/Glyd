@@ -12,6 +12,7 @@ the bars are in `glyd-engine/src/levels.rs` (`Bar`).
 | Part | What | Size |
 | :--- | :--- | :--- |
 | Next-token KL | after fixed prefixes of four texts written for this suite (prose, a Python program, instructions, a dialogue), the top 20 log-probabilities of a one-token raw completion | 48 prefixes a text, 192 in all |
+| Next-token KL in a chat | the same after 179 paragraphs of this documentation, each as the beginning of a chat's reply (below) | 179 |
 | Reasoning | word problems of two or three steps (five kinds), made from a fixed seed; the answer is the reply's last number | 40 (`--n`) |
 | Code | what a short Python program prints (six kinds: loops, list comprehensions, a Collatz count, string tests, nested functions, a digit sum), worked out by the suite, never run | 40 (`--n`) |
 | Long context | four lockers' six-digit codes among 4K or 16K tokens of filler words (`--long 4k,16k,32k`), and the question of one, whose code sits at 10%, 35%, 65% or 90% of the text | 4 a length |
@@ -26,9 +27,34 @@ glyd-engine quality Qwen/Qwen3.8-27B:linnet --out linnet.json
 glyd-engine quality --card ref.json linnet.json --out card.json  # exit 0: publish, 1: refuse (the reasons on stderr)
 ```
 
+### Raw text, or the reply of a chat
+
+A release tuned for chat may not follow a text that stands outside its template. Rounding alone then moves its next token far, and a level's KL on such a
+text says nothing of the level. So the suite measures a second set beside the four texts: the paragraphs in `glyd-engine/src/quality_paragraphs.txt`, each
+read as the beginning of a reply. In front of each stand the token ids of one user message, "Write a page of plain text.", as the server's own template
+renders it up to where the reply begins, with thinking off; the paragraph's ids follow, without special tokens. The paragraphs are cut after 100, 200, 400 or
+800 characters in turn and have many different first words, where the four texts have four. The server must give token ids at `/tokenize` (this one and vLLM
+do); for one that does not, and for a model without a chat template, the result says that the set is missing.
+
+Which of the two sets a card is judged on goes by the **floor**: what the lossless level differs from itself when it is computed another way. Measure it a
+second time on another GPU or with another engine, and give that result to the card:
+
+```bash
+glyd-engine quality --against http://127.0.0.1:8000 --engine vllm --out ref2.json   # the release's own weights, computed another way
+glyd-engine quality --card ref.json linnet.json --floor ref2.json --out card.json
+```
+
+- A mean floor of at most 0.01 on the raw texts: the card is judged on them, as every card without a floor is.
+- A higher one: the card is judged on the paragraphs as a chat's reply.
+- A floor over 0.01 on both, or no chat's reply to judge: the card is refused, because no figure on it would speak of the level.
+
+The choice is made by these figures and never by a model's name. The floor stands beside the KL wherever a card's figures are printed, or "floor not measured".
+The two results must not be the same digit for digit: that is one way of computing, run twice. The bars below are the same for both sets; they were taken from
+raw text, and no card has tested them on the chat set yet.
+
 ## The card and the bar
 
-`quality --card REF CAND` compares a candidate's result with the lossless level's: the mean KL over the 192 prefixes (each the KL of the reference's
+`quality --card REF CAND` compares a candidate's result with the lossless level's: the mean KL over the set's prefixes (192 of the raw texts, 179 of the chat's reply; each the KL of the reference's
 20 likeliest tokens and the rest as one bin, a lower bound of the full divergence), the share of prefixes whose best token is the reference's, each
 text's figures, and each task's accuracy beside the reference's and how many answers were the same. The card (`glyd-quality-card/1`) says
 **publish** where all of these are within the level's bar, else **refuse** with the reasons. A reference that is not the lossless level is refused;
@@ -53,7 +79,7 @@ are a choice, held until the first cards' task figures, and changed the same way
 ## Publish or refuse
 
 `glyd-engine ship MODEL LEVEL DIR` runs the suite in its `quality` step: on the model's lossless level (or `--quality-ref FILE`, a result taken on a
-GPU that holds the lossless level) and on the pack, and writes the card into the pack as `quality.json`, so it is uploaded with it, and as a
+GPU that holds the lossless level) and on the pack, with the floor of `--quality-floor FILE` where one was measured, and writes the card into the pack as `quality.json`, so it is uploaded with it, and as a
 "Quality" section of the pack's README. Its `upload` step refuses a lossy pack whose `quality.json` is missing, is of another level, or says refuse.
 A penguin pack needs no card: its weights are the release's, bit for bit (`glyd verify`).
 

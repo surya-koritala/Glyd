@@ -581,8 +581,10 @@ mod tests {
             let g = Args::from(["glmrandom", "out", "--fp8", "--real", "--layers", "4"].map(String::from));
             assert_eq!((g.pos.len(), g.flag("fp8"), g.has("real"), g.flag("layers")), (2, Some(""), true, Some("4")));
         }
-        let q = Args::from(["quality", "--card", "ref.json", "q4.json", "--level", "Q4_K_M", "--bar", "wren", "--out", "card.json"].map(String::from));
-        assert_eq!((q.pos.len(), q.flag("bar"), q.flag("out")), (3, Some("wren"), Some("card.json")));
+        let q = Args::from(
+            ["quality", "--card", "ref.json", "q4.json", "--level", "Q4_K_M", "--bar", "wren", "--floor", "ref2.json", "--out", "card.json"].map(String::from),
+        );
+        assert_eq!((q.pos.len(), q.flag("bar"), q.flag("floor"), q.flag("out")), (3, Some("wren"), Some("ref2.json"), Some("card.json")));
         let b = Args::from(["bench", "--bar", "a.json", "b.json"].map(String::from));
         assert_eq!((b.pos.len(), b.flag("bar")), (3, Some("")));
         assert_eq!(Args::from(["dsv4gen", "dir", "--score", "text.txt"].map(String::from)).flag("score"), Some("text.txt"));
