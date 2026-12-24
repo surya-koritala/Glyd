@@ -3773,26 +3773,6 @@ impl Dyn {
         Ok(Some(t.into_iter().map(|t| t as u32).zip(x).collect()))
     }
 
-    /// `ModelStep::logit`: token `t`'s logit in head row `row`'s row its draw sees (4 bytes).
-    fn row_logit(&mut self, row: usize, t: u32) -> Result<Option<f32>> {
-        let v = self.big.d.vocab;
-        if t as usize >= v || !self.row_queryable(row) {
-            return Ok(None);
-        }
-        let Some((w, _, f32)) = self.sum_row(row) else { return Ok(None) };
-        self.dev.sync()?;
-        if f32 {
-            let mut x = [0f32; 1];
-            // SAFETY: device memory this engine made and the stream wrote (synchronized above), of the size read.
-            unsafe { crate::dev::read_dev(w + 4 * t as u64, &mut x)? };
-            return Ok(Some(x[0]));
-        }
-        let mut x = [0u16; 1];
-        // SAFETY: device memory this engine made and the stream wrote (synchronized above), of the size read.
-        unsafe { crate::dev::read_dev(w + 2 * t as u64, &mut x)? };
-        Ok(Some(f32::from_bits((x[0] as u32) << 16)))
-    }
-
     /// `ModelStep::remake`: head row `row`'s candidates made again, of the model's row or of the row with `res` put on it (`ProcGpu`), as a step's are (a drafted row's, checked
     /// after the rows before it); the model's own kept for its log-probabilities. False where they cannot be made.
     fn remake_row(&mut self, row: usize, res: Option<&crate::sampler::Resolved>) -> Result<bool> {
@@ -4297,9 +4277,6 @@ impl ModelStep for Dyn {
     fn tokens(&mut self, row: usize, q: &crate::sampler::Query, cap: usize) -> Option<Vec<(u32, f32)>> {
         self.row_tokens(row, q, cap).unwrap_or(None)
     }
-    fn logit(&mut self, row: usize, t: u32) -> Option<f32> {
-        self.row_logit(row, t).unwrap_or(None)
-    }
     fn remake(&mut self, row: usize, proc: Option<crate::sampler::Proc>) -> bool {
         let res = proc.map(|p| p.resolve(self.big.d.vocab));
         self.remake_row(row, res.as_ref()).unwrap_or(false)
@@ -4440,7 +4417,7 @@ impl ModelStep for Dyn {
     /// round of its drafts where it finds any (`lookup_round`).
     fn draft(&mut self, row: &Row, ctx: &[u32], sampler: Option<&mut crate::sampler::Sampler>) -> Result<Option<Vec<u32>>> {
         // (a description whose guesses are only taken in a step's rows (`rides`) is not drafted a round at a time)
-        if self.draft.is_none() && (self.lookup.is_none() || super::unverifiable_op(&self.big.d).is_some()) {
+        if self.draft.is_none() && !self.drafts_alone() {
             return Ok(None);
         }
         self.select(row.pages[0] as usize)?;

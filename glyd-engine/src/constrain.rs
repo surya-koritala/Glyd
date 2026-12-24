@@ -2308,16 +2308,16 @@ mod tests {
         }
     }
 
-    /// A draft token the grammar does not allow is never kept; one it does is.
+    /// A token the grammar does not allow is never drawn, so a draft of it is never kept.
     #[test]
-    fn a_draft_is_kept_only_where_the_grammar_allows_it() {
+    fn a_token_is_drawn_only_where_the_grammar_allows_it() {
         use crate::sampler::{Params, Sampler};
         let c = grammars().compile(&Spec::Choice(vec!["abc".into()])).unwrap();
         let width = vocab().len() + 5;
         let mut s = Sampler::new(Params { temperature: 1.0, constraint: Some(c), seed: 3, ..Params::default() }, &[]);
         let logits = vec![0.0f32; width];
-        let (t, same) = s.check_draft(&logits, id("yes"));
-        assert!(!same && t != id("yes"));
+        let t = s.sample(&logits);
+        assert!(t != id("yes"));
         assert_eq!(vocab()[t as usize][0], b'a');
     }
 

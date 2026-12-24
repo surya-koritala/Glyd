@@ -273,6 +273,36 @@ pub(crate) fn walk(
     Ok(groups)
 }
 
+/// What a save holds of the model `d`'s draft head of the joined form (none where the description names none): a group for each of its blocks, as the model's
+/// are (`walk`), then its front's product of the two normed rows, that product's norms and the head's final norm. The embedding and the LM head it reads
+/// are the model's, saved once.
+fn head_groups(d: &Described, shape: &dyn Fn(&str) -> Option<Vec<usize>>) -> Result<Vec<Group>> {
+    let (true, Some(mut h), Some((_, own))) = (d.joined_head(), d.head_alone(), d.mtp.first()) else { return Ok(Vec::new()) };
+    h.extra.clear();
+    (h.vision, h.tower, h.desc.vision) = (None, None, None);
+    let mut groups = walk(&h, h.desc.blocks.len(), shape, false, &|_, _| false).map_err(|e| e.context("the draft head"))?;
+    let Some(last) = groups.last_mut() else { return Ok(groups) };
+    last.packs.clear();
+    last.kept.clear();
+    for (r, src) in own {
+        for n in src.names() {
+            let s = shape(&n).ok_or_else(|| Error(format!("the description has no shape for {n}")))?;
+            match s[..] {
+                [rows, cols] if r == "eh_proj" => {
+                    let p = Pack35 { key: Pack35::saved(&n).to_string(), parts: vec![(n.clone(), rows)], cols };
+                    if p.packable() {
+                        last.packs.push((p, Own::Rest));
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            last.kept.push(Tensor35 { name: n, dtype: "BF16", shape: s.iter().map(|&x| x as u64).collect() });
+        }
+    }
+    Ok(groups)
+}
+
 /// The blocks of each of the `layers` layers of the model `d`, in order: as many a layer where they divide evenly; else each layer its mixer, the blocks of
 /// no mixer before it that read the layer's input (an n-gram embedding before its layer, Qwen4's: `Body::Ngram`, `Body::PerLayer`), and the feed-forwards
 /// after it. Refused in words where the blocks are not so many layers.
@@ -401,7 +431,11 @@ fn planned(
     };
     let layers = c.layers().ok_or_else(|| Error("config.json: no num_hidden_layers, and no list of its layers to count".into()))?;
     let dims = |n: &str| d.shapes.get(n).cloned().or_else(|| shape(n));
-    let groups = walk(&d, layers, &dims, form.parts_last, &|_, _| false)?;
+    let mut groups = walk(&d, layers, &dims, form.parts_last, &|_, _| false)?;
+    // (the draft head where the checkpoint holds one: `held` left it out where it does not. An export of calibrated experts has none of the head's)
+    if form.heads && !export && held.is_none_or(Described::joined_head) {
+        groups.extend(head_groups(&d, &dims)?);
+    }
     let q = |n: &str| format!("\"{n}\"");
     let from = |n: &str| match rows.get(n) {
         Some((t, a, b)) => format!("{{\"tensor\": {}, \"rows\": [{a}, {b}]}}", q(t)),
@@ -475,6 +509,25 @@ pub(crate) fn level_plan(dir: &Path, level: Layout, config: Option<&ModelConfig>
     planned(c, level, &form, Some(&held), &f32, &shape, &quantized, false).map(Some).map_err(|e| e.context(&label))
 }
 
+/// Each matrix a save of the release in `dir` at `level` packs, by its tensor's name, with the layout it is packed in, which the loader holds it in too: what a
+/// reference of the packed model reads in the place of the release's values (`logits::ref_head_at`). None where no plan of the level packs the family.
+#[cfg(feature = "dev")]
+pub(crate) fn packed_layouts(dir: &Path, level: Layout) -> Result<std::collections::BTreeMap<String, Layout>> {
+    let Some(text) = level_plan(dir, level, Some(&ModelConfig::load(dir)?), None)? else { return Ok(Default::default()) };
+    let plan = glyd_gpu::json::parse(&text).map_err(|e| Error(format!("the save plan: {e}")))?;
+    let mut out = std::collections::BTreeMap::new();
+    for put in plan.get("puts").and_then(|p| p.as_array()).unwrap_or_default() {
+        let own = match put.get("layout").and_then(|x| x.as_str()) {
+            Some(name) => Layout::by_name(name).ok_or_else(|| Error(format!("the save plan: a layout {name:?}")))?,
+            None => level,
+        };
+        for m in put.get("linear").and_then(|x| x.as_array()).unwrap_or_default() {
+            out.extend(m.as_str().map(|m| (format!("{m}.weight"), own)));
+        }
+    }
+    Ok(out)
+}
+
 /// The plan `run_of` saves the release in `dir` by at `layout`: the level's plan where the family's row makes one, else the plain layouts' (the same choice).
 fn plan_of(dir: &Path, layout: Layout, config: Option<&ModelConfig>) -> Result<String> {
     let level = matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4 | Layout::Int4H | Layout::Int3)
@@ -493,7 +546,23 @@ pub fn lacks(source: &Source, config: Option<&ModelConfig>, kept: &Path, layout:
     let plan = glyd_gpu::json::parse(&plan_of(&source.dir, layout, config)?).map_err(|e| Error(format!("the save plan: {e}")))?;
     let have = io(Checkpoint::open(kept))?;
     let puts = plan.get("puts").and_then(glyd_gpu::json::Value::as_array).ok_or_else(|| Error("the save plan has no puts".into()))?;
-    Ok(puts.iter().filter_map(|p| p.get("copy").and_then(glyd_gpu::json::Value::as_str)).filter(|n| have.get(n).is_none()).map(str::to_string).collect())
+    // (a draft head's: a copy made before its head was kept runs as it did, without one, and is not made again for it)
+    let head: std::collections::BTreeSet<String> = match config {
+        Some(c) => crate::runtime::describe::describe_dir_of(&source.dir, c)?
+            .0
+            .mtp
+            .iter()
+            .flat_map(|(blocks, own)| blocks.iter().flatten().chain(own))
+            .flat_map(|(_, s)| s.names())
+            .collect(),
+        None => Default::default(),
+    };
+    Ok(puts
+        .iter()
+        .filter_map(|p| p.get("copy").and_then(glyd_gpu::json::Value::as_str))
+        .filter(|n| have.get(n).is_none() && !head.contains(*n))
+        .map(str::to_string)
+        .collect())
 }
 
 /// How the packer saves the model of config `c`: its family's row's `saves` (src/support.rs), where it has one.
@@ -963,12 +1032,80 @@ mod tests {
     }
 
     /// The plan of a real config whose checkpoint's tensors (name, dtype, shape) a fixture lists: their dtypes cast as the row says, their shapes where the
-    /// description gives none.
+    /// description gives none. The model's own puts: a draft head's are `a_draft_head_is_saved_after_the_models_own`'s.
     fn plan_of(text: &str, level: Layout, family: Family, tensors: &[(String, String, Vec<u64>)]) -> String {
         let t: std::collections::HashMap<&str, (&str, Vec<usize>)> =
             tensors.iter().map(|(n, d, s)| (n.as_str(), (d.as_str(), s.iter().map(|&x| x as usize).collect()))).collect();
         let (f32, shape) = (|n: &str| t.get(n).is_some_and(|x| x.0 == "F32"), |n: &str| t.get(n).map(|x| x.1.clone()));
-        plan(&ModelConfig::parse(text).unwrap(), level, &form(family), None, &f32, &shape).unwrap_or_else(|e| panic!("{}", e.msg))
+        plan(&ModelConfig::parse(text).unwrap(), level, &Saves { heads: false, ..form(family) }, None, &f32, &shape).unwrap_or_else(|e| panic!("{}", e.msg))
+    }
+
+    /// Nemotron 3's plan with its draft head (an attention and a mixture of 512 experts in a latent, the front in the first, the final norm in the last): the model's own
+    /// puts as they are without it, in their order, and every tensor of the head the pinned checkpoint holds once, its matrices in the layouts the model's are in
+    /// at the level (at wren its experts four-bit codes, the rest six-bit). A checkpoint without the head: the model's own puts alone.
+    #[test]
+    fn a_draft_head_is_saved_after_the_models_own() {
+        let text = include_str!("../tests/fixtures/nemotron_h_config.json");
+        let have = crate::nemotron::tests::tensors();
+        let mc = ModelConfig::parse(text).unwrap();
+        let shapes: std::collections::HashMap<&str, Vec<usize>> = have.iter().map(|(n, _, s)| (n.as_str(), s.iter().map(|&x| x as usize).collect())).collect();
+        let bias = |n: &str| n.ends_with("e_score_correction_bias");
+        let puts = |form: &Saves, held: Option<&Described>| -> Vec<String> {
+            let p = plan(&mc, Layout::Int4, form, held, &bias, &|n| shapes.get(n).cloned()).unwrap_or_else(|e| panic!("{}", e.msg));
+            glyd_gpu::json::parse(&p).unwrap().get("puts").unwrap().as_array().unwrap().iter().map(glyd_gpu::json::to_compact).collect()
+        };
+        let row = form(Family::NemotronH);
+        let (alone, whole) = (puts(&Saves { heads: false, ..row }, None), puts(&row, None));
+        let (head, model): (Vec<String>, Vec<String>) = whole.into_iter().partition(|p| p.contains("\"mtp."));
+        assert_eq!(model, alone);
+        let (packed, kept): (Vec<&String>, Vec<&String>) = head.iter().partition(|p| p.contains("\"linear\""));
+        // (q, k and v one pack and o; the two latent projections, the shared expert's two and each expert's two; the front's product. The router and its bias, the
+        // blocks' two norms, the front's two and the head's own)
+        assert_eq!((packed.len(), kept.len()), (2 + 4 + 2 * 512 + 1, 2 + 2 + 2 + 1), "{kept:?}");
+        for p in &packed {
+            let own = match (p.contains(".mixer.experts."), p.contains(".down_proj")) {
+                (true, true) => Some("i4r"),
+                (true, false) => None,
+                _ => Some("i6"),
+            };
+            assert_eq!(p.split_once("\"layout\":").map(|x| x.1.trim_matches([' ', '"', '}'])), own, "{p}");
+        }
+        let d = crate::runtime::describe::describe_config(&mc).unwrap();
+        let names: usize = d.mtp.iter().flat_map(|(b, own)| b.iter().flatten().chain(own)).map(|(_, s)| s.names().len()).sum();
+        assert_eq!(names, packed.len() + 2 + kept.len(), "q, k and v are one pack of three");
+        let without: std::collections::BTreeSet<String> = d.names().into_iter().filter(|n| !n.starts_with("mtp.")).collect();
+        let held = crate::runtime::describe::describe_config_in(&mc, Some(&without)).unwrap();
+        assert_eq!((held.mtp_layers, held.desc.mtp.len(), puts(&row, Some(&held))), (1, 0, alone));
+    }
+
+    /// A save of a release with its draft head, and one made before the head was kept (the same release, its head's tensors not there): the later one holds every tensor of
+    /// the earlier, byte for byte, and the head's beside them; it is described with the head, the earlier one without, and the earlier is not made again for it.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_save_made_before_its_draft_head_was_kept_loads_without_one() {
+        let root = std::env::temp_dir().join(format!("glyd-pack-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (now, before) = (root.join("now"), root.join("before"));
+        crate::logits::qwen35_mtp_random(&now).unwrap();
+        crate::logits::qwen35_random(&before).unwrap();
+        std::fs::copy(now.join("config.json"), before.join("config.json")).unwrap();
+        for layout in [Layout::Int6, Layout::Int4] {
+            let saved = |src: &Path| {
+                let out = src.with_extension(layout.name());
+                run_with(src.to_str().unwrap(), &out, 4, layout, true).unwrap();
+                (Checkpoint::open(&out).unwrap(), crate::runtime::describe::describe_dir_of(&out, &ModelConfig::load(&out).unwrap()).unwrap().0, out)
+            };
+            let ((new, with, _), (old, without, kept)) = (saved(&now), saved(&before));
+            assert_eq!([(with.mtp_layers, with.desc.mtp.len()), (without.mtp_layers, without.desc.mtp.len())], [(1, 1), (1, 0)], "{layout:?}");
+            for n in old.names() {
+                assert!(old.read(n).unwrap() == new.read(n).unwrap(), "{layout:?} {n}");
+            }
+            let more: Vec<&str> = new.names().filter(|n| old.get(n).is_none()).collect();
+            assert!(!more.is_empty() && more.iter().all(|n| n.starts_with("mtp.")), "{layout:?} {more:?}");
+            let source = Source::find(now.to_str().unwrap()).unwrap();
+            assert_eq!(lacks(&source, Some(&ModelConfig::load(&now).unwrap()), &kept, layout).unwrap(), Vec::<String>::new(), "{layout:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// What the engine writes, the crate's reader reads back: names, dtypes, shapes, bytes and the metadata.
@@ -1006,8 +1143,19 @@ mod tests {
             let c = Config35::parse(&text, name, None).unwrap();
             let tensors = have.get(name).and_then(|t| t.as_object());
             let f32 = |n: &str| tensors.is_some_and(|t| t.iter().any(|(k, v)| k == n && v.as_array().unwrap()[0].as_str() == Some("F32")));
-            let made = plan(&ModelConfig::parse(&text).unwrap(), Layout::Int6, &form(Family::Qwen35), None, &f32, &|_| None).unwrap();
+            let row = form(Family::Qwen35);
+            let mc = ModelConfig::parse(&text).unwrap();
+            let made = plan(&mc, Layout::Int6, &Saves { heads: false, ..row }, None, &f32, &|_| None).unwrap();
             assert_eq!(made, listed(&c.packs(), &c.kept(), &f32), "{name}");
+            // (the row's own plan: the same puts in the same order, and the draft head's 15 tensors, its matrices at the level: q, k and v one pack, gate and up)
+            let whole = glyd_gpu::json::parse(&plan(&mc, Layout::Int6, &row, None, &f32, &|_| None).unwrap()).unwrap();
+            let (model, head): (Vec<_>, Vec<_>) =
+                whole.get("puts").unwrap().as_array().unwrap().iter().map(glyd_gpu::json::to_compact).partition(|p| !p.contains("\"mtp."));
+            let alone = glyd_gpu::json::parse(&made).unwrap();
+            assert_eq!(model, alone.get("puts").unwrap().as_array().unwrap().iter().map(glyd_gpu::json::to_compact).collect::<Vec<_>>(), "{name}");
+            let packed: Vec<&String> = head.iter().filter(|p| p.contains("\"linear\"")).collect();
+            assert_eq!((packed.len(), head.len() - packed.len()), (5, 7), "{name}: {head:?}");
+            assert!(packed[4].contains("[\"mtp.fc\"]") && packed[0].contains("mtp.layers.0.self_attn.k_proj"), "{name}: {head:?}");
             let plan = glyd_gpu::json::parse(&made).unwrap();
             let (mut linear, mut copy) = (Vec::new(), Vec::new());
             for it in plan.get("puts").unwrap().as_array().unwrap() {
@@ -1035,7 +1183,7 @@ mod tests {
     }
 
     /// The Qwen3.5 layout with experts packs by its description (the random case's config and the two releases' of the fixtures): every tensor the description
-    /// reads once (none of the MTP head's or the vision tower's), each expert's gate and up as one pack and its down as another, the shared expert's two packs,
+    /// reads once (its draft head's too, none of the vision tower's), each expert's gate and up as one pack and its down as another, the shared expert's two packs,
     /// the routers and the shared expert's gate copied as saved, and every other matrix and small tensor as the dense layout names them (no MLP's).
     #[test]
     fn the_qwen35_layout_with_experts_packs_by_its_description() {
@@ -1059,8 +1207,9 @@ mod tests {
             let named: std::collections::BTreeSet<String> = linear.iter().flatten().chain(&copy).cloned().collect();
             assert_eq!(named.len(), linear.iter().map(Vec::len).sum::<usize>() + copy.len(), "{what}: a tensor twice");
             assert_eq!(named, d.names(), "{what}");
-            assert!(!named.iter().any(|n| n.starts_with("mtp.") || n.contains(".visual.") || n.contains(".mlp.gate_proj.")), "{what}");
-            let (e, layers) = (mc.shared.experts(), d.desc.blocks.len() / 2);
+            assert!(!named.iter().any(|n| n.contains(".visual.") || n.contains(".mlp.gate_proj.")), "{what}");
+            // (the draft head's layer is one more of them)
+            let (e, layers) = (mc.shared.experts(), d.desc.blocks.len() / 2 + d.desc.mtp.len());
             let expert =
                 |l: &Vec<String>, tail: &[&str]| l.len() == tail.len() && l.iter().zip(tail).all(|(n, t)| n.contains(".mlp.experts.") && n.ends_with(t));
             let gate_up = linear.iter().filter(|l| expert(l, &[".gate_proj.weight", ".up_proj.weight"])).count();

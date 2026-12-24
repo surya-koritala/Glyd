@@ -93,6 +93,7 @@ pub mod dynamic;
 pub mod embed;
 pub mod engine_api;
 pub mod entry;
+pub mod experts_core;
 pub mod f8;
 #[cfg(test)]
 mod families;
@@ -196,6 +197,8 @@ pub mod packcheck;
 pub mod pixels;
 pub mod plan;
 pub mod plancheck;
+#[cfg(feature = "dev")]
+pub mod promptbench;
 /// The quality bar of the lossy levels: the suite, the cards, publish or refuse (R14, docs/quality.md).
 pub mod quality;
 pub mod quantized;

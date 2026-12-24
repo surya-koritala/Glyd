@@ -585,6 +585,13 @@ pub fn run() -> Result<bool> {
         }
     }
 
+    // the prompt kernel's wide block against the narrow one
+    {
+        let (n, bad) = crate::fold::wide_check(&dev)?;
+        let ok = t.keep(bad.is_empty(), "the prompt kernel's wide block");
+        println!("{ok} the prompt kernel's wide block: {n} products, {} differ{}", bad.len(), bad.first().map_or(String::new(), |b| format!(" (first: {b})")));
+    }
+
     if t.failed.is_empty() {
         println!("all of Qwen3.5's kernels within their bounds");
         Ok(true)

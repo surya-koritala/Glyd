@@ -1465,11 +1465,12 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   chat may run to the context's end, a plain completion stops at 16 tokens (the legacy default).
 - Sampling: temperature 0 is greedy; seed, top_p, top_k, min_p, the penalties, logit_bias, allowed_token_ids, stop,
   stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
-- `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. Drafted
-  or not, a greedy reply is the same tokens and a sampled one is drawn from the same distribution, but for what several requests at once change in any reply's
-  last bits (above): a step of up to 16 rows, drafts among them, gives each the bits of its own on a model with no experts (of up to 48 where the
-  engine's own few-row products suit the model's matrices: Ada GPUs of 58 processors and more), and one that reads a
-  prompt beside them, or has more, may part a reply at a near tie, with drafts or without. `--no-draft` turns it off for every request.
+- `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. A draft is
+  kept only where it is the model's own token at that place, or the request's own draw there, so a reply is the same tokens drafted or not, a sampled one for
+  the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. On a model with no experts a step
+  of up to 16 rows, drafts among them, gives each the bits of its own (of up to 48 where the engine's own few-row products suit the model's matrices: Ada GPUs
+  of 58 processors and more); a step of more rows, one that reads a prompt beside them, and on a model with experts any step of several rows may part a reply
+  where two tokens are nearly as likely, or a draw falls next to the edge between two. `--no-draft` turns it off for every request.
   With no draft model the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
   are likely enough to be kept to pay for their rows. A model with recurrent layers or latent attention, and a request with a grammar or a penalty, is drafted

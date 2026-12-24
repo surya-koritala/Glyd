@@ -44,6 +44,9 @@
 //!                                                             --floor: the draw against itself with its experts' sums split over K, at a tenth of the kind's bound; --pairs: each host pair against the GPU's
 //!   glyd-engine floortrace MODEL [--tokens 16 | --sequence T,T,...] [--ops L] [--chunk N]   where a draw amplifies a reordering of its sums: each layer's residual (and layer L's operations) against the
 //!                                                             same prompt with the experts' sums split over K, or (--chunk) in passes of N rows (src/tiering.rs)
+//!   glyd-engine draftcheck [CASE[:LEVEL] ...]   the draft heads (src/dynamic/head.rs) on small random models: a head's passes against its CPU reference, and a run that drafts against plain steps
+//!   glyd-engine headkeep MODEL PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7]   how many of its draft head's first, second and third guesses the model in MODEL keeps, by kind of prompt
+//!   glyd-engine headcost MODEL PROMPTS.json [--users 1,4,8,16] [--steps 64] [--model]   the time of one pass of its draft head for several users, and (--model) of the model's own step
 //!   glyd-engine pack MODEL OUT --layout hummingbird --usage FILE [--threads N]   a mixture of experts the description builder maps (Kimi-K3, DeepSeek-V4, GLM-5.3, Muse Spark, Qwen4, the described layers' Flint) at the
 //!                                                             hummingbird level (src/hb_pack.rs): each expert's bits from FILE's counts (calibrate-experts), its rows coded in Rust, the rest copied
 //!   glyd-engine pack MODEL OUT --layout hummingbird --codes DIR [--threads N]   Nemotron 3 Super at the Hummingbird level (src/hbpack.rs): its routed experts' neuron rows from the export in DIR (nemotron_hbr.py --export) in codebook rows of 3 and 2 bits,
@@ -122,6 +125,7 @@
 //!   glyd-engine kv12check [--dir DIR] [--case gemma4] [--level L] [--positions N] [--prompts K] [--prompt-tokens P] [--new T]   a model the executor runs (the case's random one, or DIR's) in bf16 pages and in the lossless 12-bit ones: the same bits (src/dynamic/kvpages.rs)
 //!   glyd-engine tpcheck DIR [--tp 0,0] [--split CUT] [--tokens 24] [--chunk 64] [--ctx 1024] [--users N] [--exact]   the model of DIR on one GPU, then with every layer across the GPUs of --tp (src/dynamic/tp.rs)
 //!                                                             --users N: N sequences at once as well, against one GPU's, and the passes and gathers of a decode step of them
+//!   glyd-engine promptbench [--shapes 30720x3840,...] [--m 380,1024,...] [--bits 11,4] [--mb 512] [--reps 20] [--rest 100]   a prompt's product on one random matrix by each way there is, ms, and the wide blocks' bits against the narrow one's (no model; src/promptbench.rs)
 //!   glyd-engine tpbench DIR --users 1,4,8 [--tp 0,1 | --one] [--steps 128] [--prompt-tokens 64] [--ctx 4096]   decode steps of that many sequences at once: ms a step, passes and gathers a step (src/dynamic/tp.rs)
 //!   glyd-engine plancheck [--models M,M,...] [--loads 1k:1,4k:1,8k:1,1k:8] [--users 8] [--ctx N] [--runs 3] [--out DIR] [--records FILE] [--predict-only]   the planner against what this machine measures (src/plancheck.rs)
 //!   glyd-engine ship MODEL LEVEL DIR [--steps fetch,pack,draft,verify,measure,quality,card,upload] [--usage FILE] [--repo glyd/NAME]   a Hugging Face model to its Glyd repo; a lossy pack is uploaded only with a quality card that says publish (src/ship.rs)
@@ -238,7 +242,9 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "cpuexperts" => glyd_engine::cpu_bench::run(a),
         "glmfmtcheck" => glyd_engine::cpu_cb::check_formats(Path::new(a.need(1, "FIXTURE_DIR")?)),
         "cb2prefill" => glyd_engine::cb2_prefill::run(a),
+        "expertsbench" => glyd_engine::experts_core::run(a),
         "skinnybench" => glyd_engine::skinny::run(a),
+        "promptbench" => glyd_engine::promptbench::run(a),
         "prodbench" => glyd_engine::dynamic::prodbench(a),
         "prodcheck" => glyd_engine::dynamic::prodcheck(a),
         "fp4bench" => glyd_engine::cpu_fp4::bench(&a),
@@ -270,6 +276,8 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "listeners" => glyd_engine::opscheck::listeners_cmd(a),
         "kindcheck" => glyd_engine::dynamic::kindcheck::run(&a),
         "draftcheck" => glyd_engine::dynamic::head::check(&a),
+        "headkeep" => glyd_engine::dynamic::head::keep(&a),
+        "headcost" => glyd_engine::dynamic::head::cost(&a),
         "servecheck" => glyd_engine::dynamic::qwen4x::serve_check(&a),
         "servescore" => glyd_engine::dynamic::qwen4x::serve_score(&a),
         "roundcheck" => glyd_engine::logits::round_check(a),

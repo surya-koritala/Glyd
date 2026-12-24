@@ -14,6 +14,7 @@
 //! into it (a clamp, relu squared) and the activation rounded once, each pair's down sums times its weight added in fp32 and rounded once.
 
 use crate::dev::{Buf, Dev};
+use crate::experts_core::{self, ExpertsCore};
 use crate::ffi::{err, Lib, Pack, Result, Stream, Words};
 use crate::gpu_ops::GpuOps;
 use crate::kern::steps::{lists, RowKern, Rows, StepList, OUT};
@@ -948,6 +949,8 @@ pub(crate) struct JoinDiff {
 /// The layer's kernels (kernels/moe.cu) with typed launches. Device addresses are `u64`.
 pub struct MoeKern {
     logits: crate::kt::moe_logits,
+    // the same bits for a pass of many tokens (`LOGITS_MANY`)
+    logits_many: crate::kt::moe_logits_many,
     select: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_select8>>; 4],
     // the activations between the experts' products, and the sums added a value at a time
     rows: RowKern,
@@ -975,6 +978,10 @@ pub struct MoeKern {
     xp_rows: crate::kt::xp_rows,
 }
 
+/// The tokens of a call from which the router's logits take the kernel that reads the tokens' rows once for 4 experts (kernels/moe.cu: moe_logits_many): a pass of many rows. (A decode
+/// step's few rows are spread over more blocks by the other.)
+const LOGITS_MANY: usize = 64;
+
 /// The widest rows `MoeKern::out_norm_sum` norms (kernels/moe.cu `moe_out_norm_sum`: 32 values a thread of 256).
 pub const OUT_NORM_WIDTH: usize = 8192;
 
@@ -1000,6 +1007,7 @@ impl MoeKern {
     pub fn load(dev: &Dev) -> Result<MoeKern> {
         Ok(MoeKern {
             logits: dev.typed()?,
+            logits_many: dev.typed()?,
             select: [
                 dev.by_args::<crate::kt::moe_select8>()?,
                 dev.by_args::<crate::kt::moe_select16>()?,
@@ -1038,6 +1046,9 @@ impl MoeKern {
         aligned(w, "the router's weights")?;
         if t == 0 || e == 0 {
             return Ok(());
+        }
+        if t >= LOGITS_MANY && e >= 8 && crate::experts_core::measured()? {
+            return launch!(self.logits_many, [(e as u32).div_ceil(4), (t as u32).div_ceil(8), 1], [128, 1, 1], s; x, xs as i32, w, logits, t as i32, e as i32, h as i32);
         }
         launch!(self.logits, [(e as u32).div_ceil(2), (t as u32).div_ceil(8), 1], [256, 1, 1], s; x, xs as i32, w, logits, t as i32, e as i32, h as i32)
     }
@@ -2221,6 +2232,31 @@ impl MoeLayer {
             return Ok(());
         }
         self.check_room(sc, t)?;
+        // (the experts in one launch, the same bits, where that was measured to be the faster: `ExpertsCore::choice`)
+        if let (None, true, Down::Block(down)) = (way, calls <= 1 && self.cache.is_none() && c.router.zero == 0, &self.w.down) {
+            let whole = [&self.w.up, down].iter().all(|st| st.tp_rows == 0 && st.placed == 0);
+            let (kk, act) = (c.router.top_k, c.fused());
+            let room = sc.ws.bytes >= pairs * c.hidden * 4 && sc.board.bytes >= experts_core::board_ints(t, kk, c.hidden) * 4;
+            if whole && room && ExpertsCore::choice(&self.w.up.pack, &down.pack, c.experts, act, t, kk)?.is_some() {
+                let call = experts_core::Call {
+                    up: &self.w.up.pack,
+                    down: &down.pack,
+                    experts: c.experts,
+                    act,
+                    t,
+                    k: kk,
+                    x,
+                    ids: sc.ids.ptr,
+                    wts: sc.wts.ptr,
+                    plan: sc.plan.ptr,
+                    board: sc.board.ptr,
+                    a: sc.a.ptr,
+                    slots: sc.ws.ptr,
+                    y,
+                };
+                return sc.core.run(s, &call);
+            }
+        }
         self.waves_keep(lib, sc, t, calls, c.fused())?;
         lib.moe_way(way.unwrap_or(sc.ids.ptr), pairs as i64, e, sc.plan.ptr, s)?;
         moe_tp(lib, &self.w.up, e, x, tt, k, true, sc.plan.ptr, c.fused(), 0, 0, sc.a.ptr, pairs, sc, sc.up_ws(), s)?;
@@ -2975,6 +3011,9 @@ pub struct MoeScratch {
     pub inv: Buf,
     ws: Buf,
     done: Buf,
+    /// The experts in one launch, and the board it takes its work from (`experts_core::board_ints`)
+    core: ExpertsCore,
+    board: Buf,
     /// The first products' workspace where a layer's experts are in the expert cache (`MoeLayer::cache`, a second matrix in a block layout): a call computed in waves keeps the sums of its earlier waves in `ws` (the
     /// weighted second product's rows, fp32), where a first product whose K is split over blocks (a call of few pairs: a decode step's) would write its parts.
     ws1: Option<Buf>,
@@ -3052,6 +3091,8 @@ pub struct Sizes {
     pub hb_part: usize,
     pub hb_rows: usize,
     pub units: usize,
+    /// the board of the experts in one launch (`experts_core::board_ints`)
+    pub board: usize,
     /// (twelve, experts, rows, cols, k, act, weighted) of the grouped products; (twelve, rows, cols) of the dense ones
     pub grouped: Vec<[i64; 7]>,
     pub dense: Vec<[i64; 3]>,
@@ -3099,6 +3140,9 @@ impl Sizes {
             z.plan = z.plan.max((2 + 2 * c.experts + pairs) * 4);
             let (a, h) = pair_bytes(sh);
             (z.a, z.h) = (z.a.max(pairs * a), z.h.max(pairs * h));
+            if fused != 0 && !sh.sparse && sh.slice <= 1 {
+                z.board = z.board.max(experts_core::board_ints(max_tokens, c.router.top_k, c.hidden) * 4);
+            }
             if sh.sparse {
                 z.part = z.part.max(RowsKern::part_bytes(pairs, c.hidden));
             }
@@ -3263,6 +3307,8 @@ impl MoeScratch {
             inv: Buf::new(z.pairs * 4)?,
             ws: Buf::zeroed(need.max(16))?,
             done: Buf::zeroed(z.units * 4)?,
+            core: ExpertsCore::load()?,
+            board: Buf::new(z.board.max(16))?,
             rk: RowsKern::load(dev)?,
             part: Buf::new(z.part.max(16))?,
             cpu: Buf::new(z.cpu.max(16))?,
@@ -3299,6 +3345,8 @@ impl MoeScratch {
             inv: Buf::new(pairs * 4)?,
             ws: Buf::zeroed(16)?,
             done: Buf::zeroed(16)?,
+            core: ExpertsCore::load()?,
+            board: Buf::new(16)?,
             rk: RowsKern::load(dev)?,
             part: Buf::new(16)?,
             cpu: Buf::new(max_tokens.min(CPU_TOKENS) * hidden * 4)?,
@@ -3327,6 +3375,7 @@ impl MoeScratch {
             &self.h,
             &self.ws,
             &self.done,
+            &self.board,
             &self.part,
             &self.cpu,
             &self.hb_xr,

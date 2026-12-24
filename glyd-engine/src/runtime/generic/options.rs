@@ -57,9 +57,10 @@ pub const OPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "draft_layers",
-        "\"unread\"",
-        "the draft layers the config counts (`mtp_num_hidden_layers`, `num_nextn_predict_layers`, `num_mtp_layers`), under `mtp.` or after the layers, \
-         left unread as the family's own text model leaves them",
+        "\"unread\" | \"joined\"",
+        "the draft layers the config counts (`mtp_num_hidden_layers`, `num_nextn_predict_layers`, `num_mtp_layers`), under `mtp.` or after the layers: \
+         left unread as the family's own text model leaves them, or a draft head of one layer under `mtp.` read (`mtp.fc` of the next token's embedding and \
+         the model's state, each normed, then a layer as the model's own) and any other left unread",
     ),
     (
         "tied_head",
@@ -123,6 +124,7 @@ pub enum Turns {
 #[serde(rename_all = "snake_case")]
 pub enum Draft {
     Unread,
+    Joined,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]

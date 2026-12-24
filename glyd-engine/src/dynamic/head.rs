@@ -51,9 +51,44 @@ fn block_of(h: &ModelDesc) -> Option<(usize, u32, (usize, usize), usize)> {
 /// final normed hidden state (a joined head: its final norm's output, which the LM head reads).
 pub(super) fn state(h: &ModelDesc) -> Slot {
     match h.first {
-        Op::MtpIn { front: MtpFront::Joined { .. }, .. } => Slot::H,
+        _ if joined(h) => Slot::H,
         _ => Slot::S,
     }
+}
+
+/// Whether a draft head's description is of the joined form (`MtpFront::Joined`).
+pub(super) fn joined(h: &ModelDesc) -> bool {
+    matches!(h.first, Op::MtpIn { front: MtpFront::Joined { .. }, .. })
+}
+
+/// The final norm of `d` as the last operation of its last layer, on every row of a pass into H, where the description leaves it to the LM head's rows
+/// (`ModelDesc::final_norm`, whose arithmetic `Op::NormAdd` is): the state a joined head reads is every row's (`state`), the model's and the head's own.
+pub(super) fn norm_rows(d: &mut ModelDesc) {
+    if let (Some((w, y, plus1)), Some(last)) = (d.final_norm, d.layers.last_mut()) {
+        last.push(Op::NormAdd { y, w, plus1 });
+        d.final_norm = None;
+    }
+}
+
+/// A joined head's description as a model of its own, whose passes take the rows of several sequences as any model's do: its front in operations of a row
+/// each, the embedding's norm, the state's (which the caller writes to Hid's rows before a pass) and the product of the two side by side, before its blocks.
+#[cfg(feature = "dev")]
+pub(super) fn alone(mut h: ModelDesc) -> Result<ModelDesc> {
+    let Op::MtpIn { norm_embed, norm_hidden, front: MtpFront::Joined { eh, norm: weight } } = h.first else {
+        return err(format!("{}: a head alone is of the joined form", h.family));
+    };
+    norm_rows(&mut h);
+    let eps = h.eps;
+    h.widths[Slot::Blk as usize] = 2 * h.hidden;
+    h.first = Op::RmsNorm { x: Slot::X, w: norm_embed, y: Slot::X, weight, eps };
+    let front = [
+        Op::Tap { at: 0, of: 2 },
+        Op::RmsNorm { x: Slot::Hid, w: norm_hidden, y: Slot::X, weight, eps },
+        Op::Tap { at: 1, of: 2 },
+        Op::Linear { w: eh, x: Slot::Blk, y: Slot::X, name: "draft head: input" },
+    ];
+    h.layers.first_mut().ok_or_else(|| Error("a draft head of no layers".into()))?.splice(0..0, front);
+    Ok(h)
 }
 
 /// Whether a draft head's description `h` runs beside the model's `big`: the model's width, vocabulary and streams, its rotary tables the model's (it names
@@ -497,13 +532,339 @@ impl Dyn {
     }
 }
 
+#[cfg(feature = "dev")]
+impl Dyn {
+    /// `step(token)`, its row then waiting for the head as a prompt's last row waits (`draft_after_chunk`): the head follows the model's plain steps, which no
+    /// verify pass checks (`head_guesses`). What a model whose verify pass is refused (`verify_rows`) has its head held and measured by.
+    pub fn step_followed(&mut self, token: u32) -> Result<super::Sample> {
+        let at = self.n;
+        let s = self.step(token)?;
+        let Some((dr, hs)) = self.draft.as_ref().and_then(|d| d.head.as_ref().map(|h| (d, h))) else { return err("a step followed by no draft head") };
+        if block_of(&dr.p.d).is_some() {
+            return err("a step followed by a block head: its context is a pass's rows (`head_context`)");
+        }
+        let w = dr.p.d.width(Slot::Hid) * 2;
+        // SAFETY: the step's row is the first of the model's state slot (its pass ran on the engine's stream); the head's Hid holds a row at least.
+        unsafe { copy_d2d_async(dr.p.slot(Slot::Hid), self.big.slot(state(&dr.p.d)), w, self.dev.stream)? };
+        (hs.last.set(None), hs.pending.set(Some(at)));
+        Ok(s)
+    }
+
+    /// The head's guesses of the `k` tokens after `last` (the token after the cache's, which `step_followed` or a prompt gave), the model's own passes left to say
+    /// which are right. `step_followed(last)` is the next call.
+    pub fn head_guesses(&mut self, last: u32, k: usize) -> Result<Vec<u32>> {
+        let Some(dr) = self.draft.take() else { return err("guesses asked of an engine without a draft head") };
+        let most = k.min(self.ctx.saturating_sub(self.n + 1));
+        let r = self.head_drafts(&dr, last, most);
+        self.draft = Some(dr);
+        r
+    }
+}
+
+/// How often a draft head's guesses are the tokens the model then writes (`headkeep`): of the places asked, the places whose first j guesses all are (`kept[j - 1]`),
+/// and the rounds drafting j a round would have run over the same tokens (`rounds[j - 1]`, of `tokens` tokens written in them).
+#[cfg(feature = "dev")]
+#[derive(Clone, Debug, Default)]
+struct Kept {
+    places: usize,
+    kept: Vec<usize>,
+    rounds: Vec<usize>,
+    tokens: usize,
+}
+
+#[cfg(feature = "dev")]
+impl Kept {
+    /// The counts of a reply `tokens` whose place i's guesses (of tokens i + 1 on) are `guesses[i]`, k of them: the places with k tokens after them alone, so that
+    /// each count of guesses is asked of the same places. A round begins at a place, writes its kept guesses and the model's token after them, and the next begins there.
+    fn of(tokens: &[u32], guesses: &[Vec<u32>], k: usize) -> Kept {
+        let places = guesses.len().min(tokens.len().saturating_sub(k));
+        let right: Vec<usize> = (0..places).map(|i| guesses[i].iter().zip(&tokens[i + 1..]).take(k).take_while(|(a, b)| a == b).count()).collect();
+        let kept = (1..=k).map(|j| right.iter().filter(|&&r| r >= j).count()).collect();
+        let rounds = (1..=k)
+            .map(|j| {
+                let (mut at, mut n) = (0, 0);
+                while at < places {
+                    (at, n) = (at + right[at].min(j) + 1, n + 1);
+                }
+                n
+            })
+            .collect();
+        Kept { places, kept, rounds, tokens: places }
+    }
+
+    fn add(&mut self, o: &Kept) {
+        let k = o.kept.len();
+        (self.kept.resize(k, 0), self.rounds.resize(k, 0));
+        (self.places, self.tokens) = (self.places + o.places, self.tokens + o.tokens);
+        self.kept.iter_mut().zip(&o.kept).for_each(|(a, b)| *a += b);
+        self.rounds.iter_mut().zip(&o.rounds).for_each(|(a, b)| *a += b);
+    }
+
+    fn line(&self) -> String {
+        let of = |a: usize, b: usize| a as f64 / b.max(1) as f64;
+        let kept: Vec<String> = self.kept.iter().map(|&n| format!("{:.1}%", 100.0 * of(n, self.places))).collect();
+        let round: Vec<String> = self.rounds.iter().map(|&n| format!("{:.2}", of(self.tokens, n))).collect();
+        format!(
+            "{} places: the first {} guesses kept {}; tokens a round drafting 1 to {}: {}",
+            self.places,
+            kept.len(),
+            kept.join(", "),
+            kept.len(),
+            round.join(", ")
+        )
+    }
+}
+
+/// `glyd-engine headkeep DIR PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7] [--ctx N]` (development): how many of its draft head's guesses the
+/// model in DIR keeps. PROMPTS.json: a list of {"kind", "text"} (a user's message each, through the model's chat template; "thinking": the template's own way
+/// where it is absent). For each prompt and temperature the model writes a reply by its plain steps, and before each step its head guesses the next k tokens from the
+/// state a drafting round would give it (`head_guesses`): a guess is kept where it and every guess before it is the token the model then writes, greedy or drawn, which is
+/// a drafting round's own rule (`accept`). The counts by prompt as each reply ends, then by kind and temperature.
+#[cfg(feature = "dev")]
+pub fn keep(a: &crate::args::Args) -> Result<()> {
+    use crate::sampler::{Params, Sampler};
+    let t0 = std::time::Instant::now();
+    let dir = std::path::Path::new(a.need(1, "DIR")?);
+    let file = a.need(2, "PROMPTS.json")?;
+    let asked: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(file).map_err(|e| Error(format!("{file}: {e}")))?).map_err(|e| Error(format!("{file}: {e}")))?;
+    let (k, tokens): (usize, usize) = (a.num("k", 3usize)?, a.num("tokens", 256usize)?);
+    let temperatures: Vec<f32> = a
+        .flag("temperature")
+        .unwrap_or("0,0.7")
+        .split(',')
+        .map(|x| x.trim().parse().map_err(|_| Error(format!("--temperature {x}: a number"))))
+        .collect::<Result<_>>()?;
+    let o = super::Opts { ctx: a.num("ctx", 8192usize)?, chunk: a.num("chunk", 512usize)?, graph: true, device: 0, layout: a.layout()? };
+    let tok = crate::tok::Tok::load(dir)?;
+    let chat = crate::chat::Chat::load(dir)?.ok_or_else(|| Error(format!("{}: no chat template", dir.display())))?;
+    let mut e = load_joined(dir, &o, k)?;
+    println!("{}: loaded in {:.1} s", dir.display(), t0.elapsed().as_secs_f64());
+    let eos = e.big.d.eos.clone();
+    let mut by: std::collections::BTreeMap<(String, String), Kept> = std::collections::BTreeMap::new();
+    for (i, p) in asked.iter().enumerate() {
+        let (kind, text) = (p["kind"].as_str().unwrap_or("text").to_string(), p["text"].as_str().unwrap_or_default());
+        let ids = tok.encode_with(&chat.render(&[crate::chat::Message::new("user", text)], true, p["thinking"].as_bool())?, false)?;
+        for &t in &temperatures {
+            e.reset()?;
+            let mut sampler = Sampler::new(Params { temperature: t, seed: 1 + i as u64, ..Params::default() }, &ids);
+            let draw = |e: &mut Dyn, s: &mut Sampler| crate::sched::draw_row(&mut crate::sched::Step(e), 0, s).map(|x| x.0);
+            e.row_procs = vec![sampler.proc()];
+            let mut s = e.prefill(&ids)?;
+            let (mut out, mut guesses) = (Vec::new(), Vec::new());
+            while out.len() < tokens && e.n + k + 1 < e.ctx {
+                let next = if t == 0.0 { s.token } else { draw(&mut e, &mut sampler)? };
+                out.push(next);
+                if eos.contains(&(next as i64)) {
+                    break;
+                }
+                guesses.push(e.head_guesses(next, k)?);
+                e.row_procs = vec![sampler.proc()];
+                s = e.step_followed(next)?;
+            }
+            let c = Kept::of(&out, &guesses, k);
+            println!("{kind} [{i}] of {} tokens at temperature {t}, {} written: {}", ids.len(), out.len(), c.line());
+            by.entry((kind.clone(), format!("{t}"))).or_default().add(&c);
+        }
+    }
+    for ((kind, t), c) in &by {
+        println!("KEPT {kind}, temperature {t}: {}", c.line());
+    }
+    println!("done in {:.1} s", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// A sequence as the draft head read it: each row's token and the model's state there, and the head's guess after the rows a pass ended at.
+#[cfg(feature = "dev")]
+#[derive(Default)]
+struct Read {
+    tokens: Vec<u32>,
+    states: Vec<u16>,
+    guess: std::collections::BTreeMap<usize, u32>,
+}
+
+/// `glyd-engine headcost DIR PROMPTS.json [--users 1,4,8,16] [--steps 64] [--ctx 1024] [--model]` (development): the time of one pass of the
+/// model's draft head for that many users at once, a row each. The model first writes a reply a user (temperature 0.7, seeds apart) to the file's chat
+/// prompts, its head following, and the tokens and states the head read are kept. The head then runs alone (`alone`) on them, the users' sequences side by side in the
+/// scheduler's own step, and each pass is timed from its launch to its guesses read; the guesses it gives are counted against the ones it made of a sequence
+/// alone. With `--model`, the model's own step at the same users and at twice as many rows, on the same tokens: what a round of a guess a user is made of.
+#[cfg(feature = "dev")]
+pub fn cost(a: &crate::args::Args) -> Result<()> {
+    use crate::sampler::{Params, Sampler};
+    const WARM: usize = 8;
+    let dir = std::path::Path::new(a.need(1, "DIR")?);
+    let file = a.need(2, "PROMPTS.json")?;
+    let asked: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(file).map_err(|e| Error(format!("{file}: {e}")))?).map_err(|e| Error(format!("{file}: {e}")))?;
+    let users: Vec<usize> = a
+        .flag("users")
+        .unwrap_or("1,4,8,16")
+        .split(',')
+        .map(|x| x.trim().parse().map_err(|_| Error(format!("--users {x}: a number"))))
+        .collect::<Result<_>>()?;
+    let (most, steps) = (users.iter().copied().max().unwrap_or(1).max(1), a.num("steps", 64usize)?);
+    let o = super::Opts { ctx: a.num("ctx", 1024usize)?, chunk: a.num("chunk", 256usize)?, graph: true, device: 0, layout: a.layout()? };
+    let (tok, chat) = (crate::tok::Tok::load(dir)?, crate::chat::Chat::load(dir)?.ok_or_else(|| Error(format!("{}: no chat template", dir.display())))?);
+    let prompts: Vec<Vec<u32>> = asked
+        .iter()
+        .filter(|p| p["kind"].as_str() == Some("chat"))
+        .map(|p| {
+            let text = p["text"].as_str().unwrap_or_default();
+            tok.encode_with(&chat.render(&[crate::chat::Message::new("user", text)], true, p["thinking"].as_bool())?, false)
+        })
+        .collect::<Result<_>>()?;
+    if prompts.is_empty() {
+        return err(format!("{file}: no prompt of the kind \"chat\""));
+    }
+    let mut e = load_joined(dir, &o, 1)?;
+    let mut read: Vec<Read> = Vec::new();
+    for u in 0..most {
+        let ids = &prompts[u % prompts.len()];
+        e.reset()?;
+        e.trace_head(true);
+        let mut sampler = Sampler::new(Params { temperature: 0.7, seed: 1 + u as u64, ..Params::default() }, ids);
+        e.row_procs = vec![sampler.proc()];
+        e.prefill(ids)?;
+        // (a reply past its end goes on: the rows are wanted, not the words)
+        for _ in 0..WARM + steps {
+            let next = crate::sched::draw_row(&mut crate::sched::Step(&mut e), 0, &mut sampler).map(|x| x.0)?;
+            e.head_guesses(next, 1)?;
+            e.row_procs = vec![sampler.proc()];
+            e.step_followed(next)?;
+        }
+        let mut r = Read::default();
+        for p in e.trace_head(false) {
+            if p.pos != r.tokens.len() {
+                return err(format!("the head's pass at {} of a sequence of {} rows", p.pos, r.tokens.len()));
+            }
+            r.tokens.extend(&p.tokens);
+            r.states.extend(&p.streams);
+            r.guess.insert(r.tokens.len() - 1, p.draft);
+        }
+        read.push(r);
+    }
+    drop(e);
+    let line = |what: &str, n: usize, mut ms: Vec<f64>| {
+        ms.sort_by(f64::total_cmp);
+        println!(
+            "{what}, {n} rows: {:.3} ms a pass (median; {:.3} the fastest, {:.3} the mean of {})",
+            ms[ms.len() / 2],
+            ms[0],
+            ms.iter().sum::<f64>() / ms.len() as f64,
+            ms.len()
+        );
+    };
+    let mut h = if mamba(dir)? { super::nemotron::load_head(dir, &o, o.layout.unwrap_or(super::Layout::Tiered))? } else { super::qwen35::load_head(dir, &o)? };
+    for &n in &users {
+        let (ms, same, of) = rows_timed(&mut h, &read, n, WARM, true)?;
+        line("the draft head", n, ms);
+        println!("     its guesses the ones it made of each sequence alone: {same} of {of}");
+    }
+    drop(h);
+    if a.has("model") {
+        let level = o.layout.unwrap_or(super::Layout::Tiered);
+        let mut m = if mamba(dir)? { super::nemotron::load(dir, &o, level)? } else { super::qwen35::load(dir, &o)? };
+        let rows: std::collections::BTreeSet<usize> = users.iter().flat_map(|&n| [n, 2 * n]).collect();
+        // (every number's sequences in one engine, made ready for the most of them)
+        for &n in rows.iter().rev() {
+            line("the model's step", n, rows_timed(&mut m, &read, n, WARM, false)?.0);
+        }
+    }
+    Ok(())
+}
+
+/// `n` sequences of `read` (the first again where there are fewer) side by side through `e`'s scheduler's step: each one's rows but its last as its prompt, then a row
+/// a sequence a step, its token the one that was read, where `states` with the state that was read in the row's place of Hid. The time of each step after `warm` of
+/// them, from its launch to its samples read, and of those steps' samples how many are the guess kept there, of how many.
+#[cfg(feature = "dev")]
+fn rows_timed(e: &mut Dyn, read: &[Read], n: usize, warm: usize, states: bool) -> Result<(Vec<f64>, usize, usize)> {
+    use crate::sched::{ModelStep, Row};
+    // (made ready once, for the most rows it is asked for: the first call's)
+    let room = e.serve_rows(64)?.unwrap_or(0);
+    if room < n {
+        return err(format!("{n} sequences at once, where the GPU holds {room}"));
+    }
+    let w = e.big.d.width(Slot::Hid);
+    let put = |e: &Dyn, rows: &[u16]| -> Result<()> {
+        if states {
+            // SAFETY: Hid holds a chunk's rows, `rows` no more of them; the copy ends before the next line (synchronized).
+            unsafe { super::copy_h2d_async(e.big.slot(Slot::Hid), rows.as_ptr() as *const _, rows.len() * 2, e.dev.stream)? };
+            e.dev.sync()?;
+        }
+        Ok(())
+    };
+    let seqs: Vec<&Read> = (0..n).map(|u| &read[u % read.len()]).collect();
+    let timed = seqs.iter().map(|r| r.guess.len().saturating_sub(1)).min().unwrap_or(0).min(e.ctx.saturating_sub(1));
+    if timed <= warm {
+        return err(format!("{timed} steps kept, where {warm} go before the timed ones"));
+    }
+    let slots: Vec<[i32; 1]> = (0..n as i32).map(|s| [s]).collect();
+    let starts: Vec<usize> = seqs.iter().map(|r| r.tokens.len() - timed).collect();
+    for ((r, slot), &start) in seqs.iter().zip(&slots).zip(&starts) {
+        for (k, c) in r.tokens[..start].chunks(ModelStep::chunk(e)).enumerate() {
+            let at = k * ModelStep::chunk(e);
+            e.grow(slot[0], at + c.len())?;
+            put(e, if states { &r.states[at * w..(at + c.len()) * w] } else { &[] })?;
+            ModelStep::prefill(e, slot, at, c, at + c.len() == start)?;
+        }
+    }
+    let (mut ms, mut same, mut of) = (Vec::new(), 0, 0);
+    for i in 0..timed {
+        let mut hid = Vec::new();
+        for ((r, slot), &start) in seqs.iter().zip(&slots).zip(&starts) {
+            e.grow(slot[0], start + i + 1)?;
+            if states {
+                hid.extend_from_slice(&r.states[(start + i) * w..(start + i + 1) * w]);
+            }
+        }
+        put(e, &hid)?;
+        let rows: Vec<Row> = seqs.iter().zip(&slots).zip(&starts).map(|((r, slot), &s)| Row::new(r.tokens[s + i], s + i, slot)).collect();
+        let t0 = std::time::Instant::now();
+        let out = ModelStep::decode(e, &rows)?;
+        if i >= warm {
+            ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            for ((r, s), &start) in seqs.iter().zip(&out).zip(&starts) {
+                if let Some(&g) = r.guess.get(&(start + i)) {
+                    (same, of) = (same + (g == s.token) as usize, of + 1);
+                }
+            }
+        }
+    }
+    for slot in &slots {
+        ModelStep::release(e, slot)?;
+    }
+    Ok((ms, same, of))
+}
+
+/// Whether the model in `dir` has Mamba-2 layers: the Nemotron-H lowering's, whose experts' level is given apart; the rest here the Qwen3.5 layout's.
+#[cfg(feature = "dev")]
+fn mamba(dir: &std::path::Path) -> Result<bool> {
+    use crate::runtime::kinds::{Body, Mixer};
+    let (kinds, label) = crate::runtime::describe::describe_dir(dir)?;
+    if !kinds.joined_head() {
+        return err(format!("{label}: no draft head of the joined form in {}", dir.display()));
+    }
+    Ok(kinds.desc.blocks.iter().any(|b| matches!(b.body, Body::Mixer(Mixer::Mamba2(_)))))
+}
+
+/// The model in `dir` with its joined draft head drafting `k` tokens a round, by its layout's loader.
+#[cfg(feature = "dev")]
+fn load_joined(dir: &std::path::Path, o: &super::Opts, k: usize) -> Result<Dyn> {
+    match mamba(dir)? {
+        true => super::nemotron::load_drafting(dir, o, o.layout.unwrap_or(super::Layout::Tiered), k),
+        false => super::qwen35::load_drafting(dir, o, k),
+    }
+}
+
 /// `glyd-engine draftcheck CASE [--level L] [--k K] [--tokens N] [--sim] [--split CUT,.. --devices GPU,..]`: a family's draft head on the executor (`lower::draft_head`),
 /// on its random case with its MTP layer: CASE `qwen4x` (`logits::qwen4x_mtp_random`: the `qwen4x` case's model to the bit and its head of the model's
 /// streams), `glm-dsa` and `glm-dsa-f8` (`logits::glm_dsa_mtp_random`: those cases' models to the bit, bf16 and as released in FP8, and their joined head: a
 /// latent attention with an indexer of its own and the experts), `deepseek-v4` and `deepseek-v41` (`logits::deepseek_v4_dspark_random`, `deepseek_v41_random`:
 /// those cases' models to the bit and their DSpark drafters, a block head over the compressed attention: its verify pass and rewind, the windows' and the
-/// compressors' across their blocks' boundaries; `--sim`: deepseek-v4 and deepseek-v41 with their releases' simulated quantizations, the head's figures said, not judged,
-/// as logitscheck's third part). For a short prompt and one past two chunks: (1) the drafted greedy generation against the model alone, N tokens:
+/// compressors' across their blocks' boundaries), `qwen35` (`logits::qwen35_mtp_random`: a full-attention layer and its MLP) and `nemotron-h`
+/// (`kcheck_nh::random_mtp`: an attention and a mixture of experts), those cases' models to the bit and their joined heads (`--sim`: deepseek-v4 and deepseek-v41 with their releases' simulated quantizations, the head's figures said, not judged,
+/// as logitscheck's third part). A model whose verify pass is refused (`verify_rows`) is stepped, its head following (`step_followed`), in place of (1)'s
+/// rounds. For a short prompt and one past two chunks: (1) the drafted greedy generation against the model alone, N tokens:
 /// every token and every one of its rows of logits the same bits (the round's verify rows are the steps'), the drafts and how many were kept said (the
 /// acceptance of a random head's own drafts: no quality); (2) the head held to the CPU reference of the kinds (`RefMtp::step_streams`, `RefMtp::step`,
 /// `RefDSpark::draft_taking`) on the states and tokens it read: each of its passes' last row (a block's every draft) against the reference's on the head's
@@ -522,9 +883,11 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         "glm-dsa-f8" => |d| crate::logits::glm_dsa_mtp_random(d, true),
         "deepseek-v4" => crate::logits::deepseek_v4_dspark_random,
         "deepseek-v41" => crate::logits::deepseek_v41_random,
+        "qwen35" => crate::logits::qwen35_mtp_random,
+        "nemotron-h" => crate::kcheck_nh::random_mtp,
         _ => {
             return err(format!(
-                "draftcheck {case}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4 and deepseek-v41 (each family's random model with its MTP layer or DSpark drafter)"
+                "draftcheck {case}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h (each family's random model with its MTP layer or DSpark drafter)"
             ))
         }
     };
@@ -618,8 +981,8 @@ fn drafted_run(
     Ok((got, rows, rounds))
 }
 
-/// Drafted replies with a sampler (each draft kept by its draw: `Sampler::check_draft`, the round's last token drawn): with the drafts' checks and draws made of each verify
-/// row on the GPU (`sched::check_row`: the row's candidates and its weights and tokens by range, no row read) against the same reply with every row read on the host
+/// Drafted replies with a sampler (each draft kept where it is the token drawn: `super::accept`): with the draws made of each verify
+/// row on the GPU (`sched::draw_row_again`: the row's candidates and its weights and tokens by range, no row read) against the same reply with every row read on the host
 /// (GLYD_ENGINE_HOST_SAMPLING's), seed for seed, at a top-p with penalties and at a min-p with a bias; and across the stages, the one GPU's. Whether every one holds, and no
 /// row was read on the host but the host's runs'.
 #[cfg(feature = "dev")]
@@ -682,6 +1045,11 @@ fn engines(case: &str, dir: &std::path::Path, o: &super::Opts, k: usize, sim: bo
             (super::qwen4x::load_level(dir, o, experts)?, super::qwen4x::load_drafting(dir, o, experts, k)?)
         }
         "deepseek-v4" | "deepseek-v41" => (super::deepseek_v4::load_sim(dir, o, sim)?, super::deepseek_v4::load_drafting(dir, o, k, Some(sim))?),
+        "qwen35" => (super::qwen35::load(dir, o)?, super::qwen35::load_drafting(dir, o, k)?),
+        "nemotron-h" => {
+            let level = o.layout.unwrap_or(super::Layout::Tiered);
+            (super::nemotron::load(dir, o, level)?, super::nemotron::load_drafting(dir, o, level, k)?)
+        }
         _ => (super::glm::load_plain(dir, o)?, super::glm::load_plain_drafting(dir, o, k)?),
     })
 }
@@ -716,6 +1084,9 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
         plain.big.d.layers.iter().flatten().filter_map(|op| if let Op::Compress { ratio, .. } = *op { Some(ratio) } else { None }).filter(|&r| r > 1).collect();
     let (mut bits_ok, mut held_ok) = (true, true);
     drafted.trace_head(true);
+    // (a model whose verify pass is refused, a state in it that `rewind` does not go back in: its head follows the model's steps, and the steps' rows are held to
+    // the model's alone)
+    let follows = super::unverifiable_op(&drafted.big.d).map(super::rows::op_name);
     for (what, prompt) in [("a prompt of 24", &short), ("a prompt of 150", &long)] {
         // the model alone: its greedy tokens and each one's row of logits
         plain.reset()?;
@@ -726,6 +1097,26 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
             s = plain.step(s.token)?;
             want.push(s.token);
             want_rows.push(plain.logit_words()?);
+        }
+        if let Some(op) = &follows {
+            drafted.reset()?;
+            let mut s = drafted.prefill(prompt)?;
+            let (mut got, mut rows) = (vec![s.token], vec![drafted.logit_words()?]);
+            while got.len() < tokens {
+                drafted.head_guesses(s.token, k)?;
+                s = drafted.step_followed(s.token)?;
+                got.push(s.token);
+                rows.push(drafted.logit_words()?);
+            }
+            let same = rows.iter().zip(&want_rows).filter(|(a, b)| a == b).count();
+            let ok = got == want[..tokens] && same == tokens;
+            bits_ok &= ok;
+            println!(
+                "{} followed by its head (no verify pass: {op}), {what}, {tokens} tokens: {} the model's alone, rows of logits the same bits {same} of {tokens}",
+                if ok { "PASS" } else { "FAIL" },
+                if ok { "every token" } else { "NOT" }
+            );
+            continue;
         }
         // (the drafts given: the model's own next tokens, round r's (r mod (k + 1))-th changed (none where that is k), so that every count of drafts kept, 0 to
         // k, is gone back to: a random head's own drafts are seldom the model's)
@@ -820,7 +1211,9 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
     // the head against the reference, a row of each pass on the state and the token it read, its experts and its indexer's picks the head's own
     let blocks = drafted.trace_block();
     let passes = drafted.trace_head(false);
-    bits_ok &= sampled_drafts(&mut drafted, staged.as_mut(), &[&short, &long], tokens)?;
+    if follows.is_none() {
+        bits_ok &= sampled_drafts(&mut drafted, staged.as_mut(), &[&short, &long], tokens)?;
+    }
     if !blocks.is_empty() {
         held_ok &= blocks_held(dir, &blocks, &fx, &bound, sim)?;
         return Ok((bits_ok, held_ok));
@@ -839,13 +1232,22 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
     }
     let engine: Vec<Vec<f32>> = passes.iter().map(|p| widen(&p.logits)).collect();
     // (a prompt run after the other begins a new sequence: the reference's head too)
+    // (at a lossy level the reference's matrices are the ones the engine holds, decoded: the bound is of the arithmetic, not of the level's codes, whose own
+    // distance is said after it, against the reference with the release's values)
+    let lossy = matches!(layout, Some(super::Layout::Int6 | super::Layout::Int5 | super::Layout::Int4));
+    let packed = if lossy { crate::pack::packed_layouts(dir, layout.unwrap_or(super::Layout::Tiered))? } else { Default::default() };
     let mut on_choices = Vec::new();
+    let mut on_release = Vec::new();
     let mut own = Vec::new();
     let (mut apart, mut picks_apart) = (0, 0);
     for part in split_sequences(&rows, &last_of) {
-        let HeadRef { logits: r, routes, .. } = crate::logits::ref_head(dir, &part.rows, |_| {})?;
+        let HeadRef { logits: r, routes, .. } = crate::logits::ref_head_at(dir, &part.rows, |_| {}, &packed)?;
+        if lossy {
+            let r = crate::logits::ref_head(dir, &part.rows, |_| {})?.logits;
+            on_release.extend(part.last.iter().map(|&i| r[i].clone()));
+        }
         let free: Vec<HeadRow> = part.rows.iter().map(|x| HeadRow { take: None, picks: None, ..x.clone() }).collect();
-        let HeadRef { logits: f, routes: froutes, picks: fpicks, .. } = crate::logits::ref_head(dir, &free, |_| {})?;
+        let HeadRef { logits: f, routes: froutes, picks: fpicks, .. } = crate::logits::ref_head_at(dir, &free, |_| {}, &packed)?;
         let set = |v: &[usize]| {
             let mut v = v.to_vec();
             v.sort_unstable();
@@ -886,6 +1288,17 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
         raw.top1.1,
         rows.len()
     );
+    if lossy {
+        let v = held(&on_release)?;
+        println!(
+            "     (the reference's {} matrices as {level} holds them; with the release's values: KL mean {:.2e} max {:.2e}, best token {}/{})",
+            packed.len(),
+            v.mean_kl,
+            v.max_kl,
+            v.top1.0,
+            v.top1.1
+        );
+    }
     Ok((bits_ok, held_ok))
 }
 
@@ -1092,4 +1505,26 @@ fn split_sequences(rows: &[crate::logits::HeadRow], last_of: &[usize]) -> Vec<Se
         }
     }
     out
+}
+
+#[cfg(all(test, feature = "dev"))]
+mod tests {
+    use super::Kept;
+
+    /// The counts of a reply of seven tokens and the guesses made before each: a guess counts where it and those before it are the tokens written, the places without
+    /// all their tokens after them left out, and a round goes on from the token after its kept guesses.
+    #[test]
+    fn the_guesses_kept_are_the_tokens_written() {
+        let tokens = [5, 6, 7, 8, 9, 10, 11];
+        // (places 0 to 6: both right; the first right; none, though the second is; both; one; and two past the last place that has two tokens after it)
+        let guesses: Vec<Vec<u32>> = [[6, 7], [7, 0], [0, 9], [9, 10], [10, 0], [11, 0], [0, 0]].iter().map(|g| g.to_vec()).collect();
+        let k = Kept::of(&tokens, &guesses, 2);
+        assert_eq!((k.places, k.kept.clone(), k.tokens), (5, vec![4, 2], 5));
+        // (a guess a round: from place 0 to 2, 3, 5; two guesses a round: from 0 to 3, then past the end)
+        assert_eq!(k.rounds, [3, 2]);
+        let mut sum = Kept::default();
+        (sum.add(&k), sum.add(&k));
+        assert_eq!((sum.places, sum.kept, sum.rounds, sum.tokens), (10, vec![8, 4], vec![6, 4], 10));
+        assert_eq!(Kept::of(&tokens[..2], &guesses[..2], 2).places, 0);
+    }
 }

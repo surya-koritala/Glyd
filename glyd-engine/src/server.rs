@@ -1413,7 +1413,7 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
     r.include_stop = v.get("include_stop_str_in_output").and_then(Value::as_bool) == Some(true);
     r.skip_special = v.get("skip_special_tokens").and_then(Value::as_bool) != Some(false);
     p.min_tokens = num(v, "min_tokens").map_or(0, |x| x.max(0.0) as usize);
-    // (`draft: false`: no speculative decoding for this request, its tokens made a step each; the same tokens greedy, the same distribution sampled)
+    // (`draft: false`: no speculative decoding for this request, its tokens made a step each; the same tokens, greedy or drawn)
     p.no_draft = v.get("draft").and_then(Value::as_bool) == Some(false);
     p.allowed = ids_of(v, "allowed_token_ids");
     samplers_into(v, p);
@@ -4337,6 +4337,7 @@ const DONE: &[&str] = &[
     "logit_bias",
     "logprobs",
     "top_logprobs",
+    "prompt_logprobs",
     "logprob_token_ids",
     "max_tokens",
     "max_completion_tokens",
@@ -4430,13 +4431,16 @@ const NO_EFFECT: &[&str] = &[
     "mm_processor_kwargs",
 ];
 
+/// The fields of a request that are in none of the lists above.
+fn unknown(v: &Value) -> impl Iterator<Item = &String> {
+    let known = |k: &str| DONE.contains(&k) || NO_EFFECT.contains(&k) || NOT_DONE.iter().any(|(n, _)| *n == k) || CONSTRAINED.contains(&k);
+    v.as_object().unwrap_or(&[]).iter().map(|(k, _)| k).filter(move |k| !known(k))
+}
+
 /// A field of a request that the server does not know, said once.
 fn warn_unknown(v: &Value, chat: bool) {
     static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    for (k, _) in v.as_object().unwrap_or(&[]) {
-        if DONE.contains(&k.as_str()) || NO_EFFECT.contains(&k.as_str()) || NOT_DONE.iter().any(|(n, _)| n == k) || CONSTRAINED.contains(&k.as_str()) {
-            continue;
-        }
+    for k in unknown(v) {
         if let Ok(mut said) = SAID.lock() {
             if said.len() < 64 && !said.contains(k) {
                 // (a client that sends names without end is told of the first few: the list and its search stay small)
@@ -6857,6 +6861,33 @@ fn device_lost(err: &crate::ffi::Error) {
 pub(crate) mod tests {
     use super::*;
     use std::io::BufReader;
+
+    /// Every field that a completions or a chat request is read for (the names this file's own text looks up in the request, from the first function that reads one to the route's) is one the server
+    /// knows: no request that carries them all has it say that a field has no effect. A name that is misspelt is said.
+    #[test]
+    fn no_field_that_is_read_is_said_to_be_unknown() {
+        let all = include_str!("server.rs");
+        let from = all.find("fn constraint_spec(").unwrap();
+        let end = all.find("fn handle_completion(").unwrap();
+        let text = &all[from..end + all[end..].find("\n}\n").unwrap()];
+        let word = |t: &str| t.split('"').next().unwrap().to_string();
+        let mut read: Vec<String> = ["v.get(\"", "(v, \"", "(&v, \""].iter().flat_map(|w| text.split(w).skip(1).map(word)).collect();
+        // (names looked up in turn: a list of them, or of them and where each goes)
+        for l in text.lines().map(str::trim) {
+            if let Some(names) = l.strip_prefix("for k in [").and_then(|l| l.split(']').next()) {
+                read.extend(names.split('"').skip(1).step_by(2).map(str::to_string));
+            }
+            read.extend(l.strip_prefix("(\"").filter(|l| l.contains("\", &")).map(word));
+        }
+        read.sort();
+        read.dedup();
+        for k in ["prompt", "messages", "logit_bias", "prompt_logprobs", "mirostat_tau", "guided_json", "presence_penalty"] {
+            assert!(read.iter().any(|r| r == k), "{k} is not among the names found: {read:?}");
+        }
+        let request = |names: &[String]| Value::Object(names.iter().map(|k| (k.clone(), Value::Null)).collect());
+        assert_eq!(unknown(&request(&read)).collect::<Vec<_>>(), Vec::<&String>::new());
+        assert_eq!(unknown(&request(&["promt".to_string(), "prompt".to_string()])).collect::<Vec<_>>(), ["promt"]);
+    }
 
     /// A listener on `host` at the port of a server `start` makes, for the tests that need one port on two addresses (a relay beside the real server): the
     /// server binds port 0 itself and says its address, and where `host` at that port is another's, the server is started again on another port; a port

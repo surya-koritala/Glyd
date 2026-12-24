@@ -81,9 +81,9 @@
   },
   "nemotron_h_config.json": {
     "blocks": 88,
-    "tensors": 41643,
-    "kinds": "b4abbc3efab21433",
-    "weights": "9d6b19e313a02646",
+    "tensors": 42683,
+    "kinds": "1da82ef1630c14b8",
+    "weights": "f9447eecadc42f4b",
     "plan": "407a6a487ad41820",
     "family": "NemotronH"
   },
@@ -97,73 +97,73 @@
   },
   "qwen35_configs.json:Qwen/Qwen3.5-0.8B": {
     "blocks": 48,
-    "tensors": 320,
-    "kinds": "7ebe26116e1cc644",
-    "weights": "c3729361f78b75ae",
+    "tensors": 335,
+    "kinds": "503d034cf4b7084c",
+    "weights": "4c9830d532d3780c",
     "plan": "1055959b93e551d2",
     "family": "Qwen35"
   },
   "qwen35_configs.json:Qwen/Qwen3.5-2B": {
     "blocks": 48,
-    "tensors": 320,
-    "kinds": "648d3249b643885b",
-    "weights": "f1491fd9db13c7c3",
+    "tensors": 335,
+    "kinds": "15c00ab5df42051c",
+    "weights": "13b94af381bd852c",
     "plan": "c748494c1ab2d6f5",
     "family": "Qwen35"
   },
   "qwen35_configs.json:Qwen/Qwen3.5-4B": {
     "blocks": 64,
-    "tensors": 426,
-    "kinds": "0094ddc9aece633d",
-    "weights": "10f702e20466e2f2",
+    "tensors": 441,
+    "kinds": "ea083fccf61bb4dd",
+    "weights": "3628f31f4c1b3572",
     "plan": "a5ede9be874b6789",
     "family": "Qwen35"
   },
   "qwen35_configs.json:Qwen/Qwen3.5-9B": {
     "blocks": 64,
-    "tensors": 427,
-    "kinds": "fca6a15a9077b79a",
-    "weights": "76ccd88e7379918a",
+    "tensors": 442,
+    "kinds": "92d35aa85d3f8ee4",
+    "weights": "f345788650688d84",
     "plan": "65f30b70b90bc42f",
     "family": "Qwen35"
   },
   "qwen35_configs.json:Qwen/Qwen3.5-27B": {
     "blocks": 128,
-    "tensors": 851,
-    "kinds": "d2bbafb297339f2c",
-    "weights": "8220db925f51857e",
+    "tensors": 866,
+    "kinds": "3f7479d6a5dca6c7",
+    "weights": "4559d3928a090944",
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
   },
   "qwen35_configs.json:Qwen/Qwen3.6-27B": {
     "blocks": 128,
-    "tensors": 851,
-    "kinds": "d2bbafb297339f2c",
-    "weights": "8220db925f51857e",
+    "tensors": 866,
+    "kinds": "3f7479d6a5dca6c7",
+    "weights": "4559d3928a090944",
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
   },
   "qwen35_configs.json:Qwen/Qwen3.5-35B-A3B": {
     "blocks": 80,
-    "tensors": 31333,
-    "kinds": "a8bfc849f3f45d8a",
-    "weights": "50315f61daf3a38b",
+    "tensors": 32118,
+    "kinds": "10ac5efcda24cbdd",
+    "weights": "b6624fd021dd2e32",
     "plan": "a40f6e602f26012f",
     "family": "Qwen35"
   },
   "qwen35_configs.json:Qwen/Qwen3.8-27B": {
     "blocks": 128,
-    "tensors": 851,
-    "kinds": "d2bbafb297339f2c",
-    "weights": "8220db925f51857e",
+    "tensors": 866,
+    "kinds": "3f7479d6a5dca6c7",
+    "weights": "4559d3928a090944",
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
   },
   "qwen35_configs.json:Qwen/Qwen3.8-2.4T-A95B": {
     "blocks": 184,
-    "tensors": 142718,
-    "kinds": "31d081cf5812b339",
-    "weights": "c71d637d2707d4a0",
+    "tensors": 144271,
+    "kinds": "35360cd91b4f4b57",
+    "weights": "b2df0c7c48117bc1",
     "plan": "987243fb38a4bf19",
     "family": "Qwen35"
   },
@@ -641,17 +641,17 @@
   },
   "headers/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json": {
     "blocks": 52,
-    "tensors": 6243,
-    "kinds": "a04479e89c38e648",
-    "weights": "4e85c6f222c9a171",
+    "tensors": 6513,
+    "kinds": "2170158f44892d81",
+    "weights": "923b2d4565e7440b",
     "plan": "177571f6bb9e5f4d",
     "family": "NemotronH"
   },
   "headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json": {
     "blocks": 88,
-    "tensors": 42035,
-    "kinds": "1da8a1f16e27963f",
-    "weights": "91618e5d1b133c99",
+    "tensors": 43075,
+    "kinds": "2e1864784f2f5ce9",
+    "weights": "fd4b0ddf2c66db3f",
     "plan": "dd7e1bb9dd78f44e",
     "family": "NemotronH"
   },
@@ -737,17 +737,17 @@
   },
   "headers/Qwen3.8-2.4T-A95B.json": {
     "blocks": 184,
-    "tensors": 142718,
-    "kinds": "31d081cf5812b339",
-    "weights": "c71d637d2707d4a0",
+    "tensors": 144271,
+    "kinds": "35360cd91b4f4b57",
+    "weights": "b2df0c7c48117bc1",
     "plan": "987243fb38a4bf19",
     "family": "Qwen35"
   },
   "headers/Qwen3.8-27B.json": {
     "blocks": 128,
-    "tensors": 851,
-    "kinds": "d2bbafb297339f2c",
-    "weights": "8220db925f51857e",
+    "tensors": 866,
+    "kinds": "3f7479d6a5dca6c7",
+    "weights": "4559d3928a090944",
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
   },

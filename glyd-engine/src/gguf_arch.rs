@@ -4581,6 +4581,14 @@ mod tests {
             .unwrap_or_else(|| panic!("no row of {arch} for {mt}"));
         let dir = temp(arch);
         let mut ts = release_with(&cfg, wide, 0x5eed_0000 + arch.len() as u64, more);
+        // (a draft layer the reading leaves: the release's other tensors, and the model runs without its head)
+        if draft {
+            let mut d = crate::runtime::describe::describe(&cfg).unwrap();
+            let with = d.names();
+            d.leave_heads();
+            let without = d.names();
+            ts.retain(|n, _| without.contains(n) || !with.contains(n));
+        }
         held_by_blocks(row, &cfg, &mut ts);
         // (a classifier's score head, which the description leaves to the embedding path)
         if class == "ModernBertForSequenceClassification" {
@@ -5980,7 +5988,7 @@ mod tests {
 
     /// Nemotron 3's GGUF: its layers' kinds from their KV heads and feed-forward widths, the Mamba-2 heads from the time step's rank, A_log (stored as
     /// -exp(A_log)) within an ulp, the convolution, D and the gated norm at the release's shapes, the attention's queries and keys turned back, the
-    /// experts' latent projections; with a draft layer, which the description leaves.
+    /// experts' latent projections; with a draft layer, which the reading leaves.
     #[test]
     fn a_nemotron3_gguf_is_its_release() {
         let cfg = fixture("nemotron_h_moetoy_config.json");

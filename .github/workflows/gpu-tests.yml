@@ -182,6 +182,11 @@ jobs:
           # the step products; then as a layer is run, where the second products are the ones the prompt kernel takes)
           GLYD_GPU_MOE_SLOTS=1 "$E" moecheck --kernels
           "$E" moecheck --kernels
+      - name: A layer's experts in one launch give the step products' bits (random layers of ten shapes, 1 to 2,048 rows, even and uneven choices; experts_core.rs expertsbench)
+        if: matrix.part == 2 && inputs.scope == 'all'
+        run: |
+          set -e
+          "$E" expertsbench --no-speed
       - name: ${{ inputs.model }} end to end
         if: matrix.part == 2 && inputs.scope == 'all'
         run: |
@@ -444,6 +449,9 @@ jobs:
           GLYD_ENGINE_BATCH_PREFILL=0 "$E" usercheck gemma4 --users 32 --level penguin
           # (paged keys and values run out: 8 users on 24 blocks a group, each sequence sent back gives its blocks back and runs again; every reply comes, none fails)
           GLYD_ENGINE_PAGES=24 "$E" usercheck gemma4 --users 8 --level penguin
+          # (requests that draw, with the tokens they are guessed to go on with: alone, where a round checks the guesses, and four at once, where they ride in the step, every reply is the one its
+          # seed gives with no guess, under a grammar too. Each way counts guesses kept and guesses not kept, and fails with none of either)
+          for l in penguin wren; do "$E" usercheck qwen35 --lookup --users 4 --level "$l"; done
           # (#1075, random mixtures of experts with every expert on the GPU, the Qwen3.5 layout's and Kimi-K3's, prompts one a pass: the KV cache made a quarter at
           # round 12 and whole at round 40, every sequence that runs sent back and run again as it first ran (the prompt as a prompt, what it wrote a step each), each
           # reply the reply alone; then pools too small for 8 at once, the sequences sent back swapped, by cost and run again from their tokens, each the reply alone)

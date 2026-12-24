@@ -735,9 +735,9 @@ pub enum MtpFront {
     /// `MtpInput::Streams`: the embedding normed (1 + w) into H and its product by `embed` into O; the model's last streams (Hid: n of the hidden width)
     /// normed as one vector (1 + w) into Hq and each stream's part multiplied by `hidden` into S; then O added to each stream of S, the head's streams.
     Streams { embed: usize, hidden: usize },
-    /// `MtpInput::Joined`: the embedding and the model's final normed hidden state (Hid) each normed (plain weight, rounded as `NormW::Rounded`) into
-    /// the halves of In's row [2 hidden], the embedding's first; eh_proj (`eh`) of it into X, the head's residual.
-    Joined { eh: usize },
+    /// `MtpInput::Joined`: the embedding and the model's final normed hidden state (Hid) each normed as `norm` says (a plain weight or 1 + w, rounded as
+    /// the family's norms are) into the halves of In's row [2 hidden], the embedding's first; eh_proj (`eh`) of it into X, the head's residual.
+    Joined { eh: usize, norm: NormW },
     /// `kinds::DSpark`'s block of `block` tokens (the last token the model chose, then `noise` tokens), drafted in one pass whose rows see each other: each
     /// token's embedding row as the head's streams (`Op::Streams`'s copies), its keys of the context the head's own (`ModelDesc::context`, of the model's taps
     /// `Op::Tap`); after the head's LM head, each draft's logits plus the Markov head's (`markov`: matrices [vocab, rank], the embedding of the token before it
@@ -1220,7 +1220,7 @@ impl Op {
             // (a matrix a group, one after another)
             Op::OGroupLora { w, in_f8: false, groups, .. } => (w..w + groups.max(1)).collect(),
             Op::MtpIn { front: MtpFront::Streams { embed, hidden }, .. } => vec![embed, hidden],
-            Op::MtpIn { front: MtpFront::Joined { eh }, .. } => vec![eh],
+            Op::MtpIn { front: MtpFront::Joined { eh, .. }, .. } => vec![eh],
             Op::MtpIn { front: MtpFront::Block { markov: (e, h), .. }, .. } => vec![e, h],
             Op::StreamsPre { mix: StreamsMix::Gated { down, up, inject }, .. } => vec![down, up, inject],
             Op::StreamsHead { mix: HeadMix::Gated { down, up }, .. } => vec![down, up],
@@ -3262,6 +3262,11 @@ impl Dyn {
                 Ok((upload_bytes(crate::weights::as_bytes(&c))?, upload_bytes(crate::weights::as_bytes(&s))?))
             })
             .collect::<Result<_>>()?;
+        // (a joined head's row reads the model's state of every row, the final normed one: the final norm an operation of the last layer, `head::norm_rows`)
+        let mut d = d;
+        if draft.as_ref().is_some_and(|x| head::joined(&x.desc)) {
+            head::norm_rows(&mut d);
+        }
         let mut want = d.wanted(&st);
         // (a last stage that drafts with the head holds the embedding too: the head reads the row of the token after the model's)
         if head_drafts {
@@ -3279,6 +3284,7 @@ impl Dyn {
             None => None,
             Some(x) if matches!(x.desc.first, Op::MtpIn { .. }) => {
                 let mut hd = x.desc;
+                head::norm_rows(&mut hd);
                 head::fits(&big.d, &hd)?;
                 head::shift_rings(&mut hd, big.d.rings.len())?;
                 let mut want = hd.wanted(&Stage::whole(hd.layers.len()));
@@ -4406,12 +4412,21 @@ impl Dyn {
                 k.hc_post(s, p.slot(Slot::S), p.slot(Slot::O), ones.ptr, n, d, hc)?;
                 self.mark("draft head: input")
             }
-            Op::MtpIn { norm_embed, norm_hidden, front: MtpFront::Joined { eh } } => {
+            Op::MtpIn { norm_embed, norm_hidden, front: MtpFront::Joined { eh, norm } } => {
                 // (the two normed rows side by side in In, rows 2 hidden apart: the embedding's, then the model's state's)
                 let (cat, w) = (p.slot(Slot::In), 2 * hid);
-                let norm = |x: u64, by: usize, y: u64| Rows::norm(lists::NORM_ROUNDED, (x, hid), p.small[by].ptr, (y, w), nu, hid, eps).threads(512);
-                self.kern.rows.run(s, &norm(self.big.slot(Slot::X), norm_embed, cat))?;
-                self.kern.rows.run(s, &norm(p.slot(Slot::Hid), norm_hidden, cat + (hid * 2) as u64))?;
+                let half = |x: u64, by: usize, y: u64| {
+                    let rows = |list| Rows::norm(list, (x, hid), p.small[by].ptr, (y, w), nu, hid, eps);
+                    // (each weight's list and threads as a norm of the layers runs it: `Op::RmsNorm`)
+                    match norm {
+                        NormW::Plain => rows(lists::NORM),
+                        NormW::PlusOne => rows(lists::NORM_PLUS_ONE),
+                        NormW::Input => rows(lists::NORM_INPUT).threads(256),
+                        NormW::Rounded => rows(lists::NORM_ROUNDED).threads(512),
+                    }
+                };
+                self.kern.rows.run(s, &half(self.big.slot(Slot::X), norm_embed, cat))?;
+                self.kern.rows.run(s, &half(p.slot(Slot::Hid), norm_hidden, cat + (hid * 2) as u64))?;
                 self.lin(&p.mats[eh], cat, n, p.slot(Slot::X))?;
                 self.mark("draft head: input")
             }
@@ -6089,6 +6104,11 @@ impl Dyn {
         (self.lookup_n[0], self.lookup_n[1], self.lookup_n[2])
     }
 
+    /// Whether a sequence that decodes alone is drafted a round at a time (`ModelStep::draft`), where a drafter is set: its operations are checked in a verify pass and gone back in.
+    pub fn drafts_alone(&self) -> bool {
+        self.lookup.is_some() && unverifiable_op(&self.big.d).is_none()
+    }
+
     /// Whether the drafter's drafts ride in the scheduler's steps, for as many replies as run at once (`sched::Row::drafts`); else one is drafted while it runs alone.
     /// Where a step's rows are one pass and every operation takes them (`rides`), of drafts looked up in the sequence's own tokens; a model with recurrent states where
     /// there are places for those after a guessed row (`places`).
@@ -6237,31 +6257,26 @@ impl Dyn {
     }
 }
 
-/// A drafted round's tokens from the model's check of `seq` (the last token, then the drafts): greedy (no `sampler`), the drafts kept up to the model's first
-/// disagreement (its own token a row: `big`) and its token there; with `sampler`, each draft checked against its row of the pass's head rows (`rows`) as the draw sees it,
-/// made on the GPU (`sched::check_row`), and the sampler's token where it is not kept, or after the last (`sched::draw_row_again`). The tokens and how many drafts were kept.
+/// A drafted round's tokens from the model's check of `seq` (the last token, then the drafts), and how many drafts were kept. Greedy (no `sampler`): the drafts up to the model's first
+/// disagreement (its own token a row: `big`) and its token there. With `sampler`: each row of the pass's head rows (`rows`) is drawn from as the row of a plain step is (`sched::draw_row_again`: of the row
+/// as the draw sees it after the tokens before), and a draft is kept where it is the token drawn. So a request's seed gives the tokens it gives with no drafts, whether it runs alone or beside others.
+///
+/// A draft is kept with the probability the draw gives it, which is the most a draft can be kept with that was not itself drawn: prompt lookup's, a head's and a draft model's are all one fixed token
+/// (the one that followed before, or the drafter's likeliest). A drafter that drew its drafts could have more of them kept, checked against the chance it drew each with; it would pay for that with
+/// the seed, whose tokens would then depend on the drafts.
 pub(crate) fn accept(seq: &[u32], big: &[u32], rows: &mut dyn crate::sched::Rows, sampler: Option<&mut crate::sampler::Sampler>) -> Result<(Vec<u32>, usize)> {
-    let k = seq.len() - 1;
-    match sampler {
-        None => {
-            let kept = (0..k).take_while(|&i| seq[i + 1] == big[i]).count();
-            Ok((big[..=kept].to_vec(), kept))
-        }
-        Some(sm) => {
-            let mut out = Vec::with_capacity(k + 1);
-            for i in 0..=k {
-                if i == k {
-                    out.push(crate::sched::draw_row_again(rows, i, sm)?.0);
-                    break;
-                }
-                let (t, same, _) = crate::sched::check_row(rows, i, sm, seq[i + 1])?;
-                out.push(t);
-                if !same {
-                    break;
-                }
-            }
-            let kept = out.len() - 1;
-            Ok((out, kept))
+    let drafts = &seq[1..];
+    let Some(sm) = sampler else {
+        let kept = drafts.iter().zip(big).take_while(|(d, t)| d == t).count();
+        return Ok((big[..=kept].to_vec(), kept));
+    };
+    let mut out = Vec::with_capacity(seq.len());
+    loop {
+        let i = out.len();
+        let t = crate::sched::draw_row_again(rows, i, sm)?.0;
+        out.push(t);
+        if drafts.get(i) != Some(&t) {
+            return Ok((out, i));
         }
     }
 }

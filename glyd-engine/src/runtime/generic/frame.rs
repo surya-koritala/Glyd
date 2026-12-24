@@ -152,9 +152,10 @@ impl Reading<'_> {
 
     /// The draft layers the config counts (`num_nextn_predict_layers`, `mtp_num_hidden_layers`, or a family's own `num_mtp_layers`): their tensors
     /// (under `mtp.`, or the layers after the model's `layers`, under the text model's prefix) left unread where the family's options file says so
-    /// (`draft_layers`), else refused; their count, by the two keys the engine counts draft layers by (`Shared::mtp_layers`, the plan's). A wrapper's parts
-    /// its options file names (`unread`) are left unread too.
-    pub(super) fn drafts(&mut self, prefix: &str, layers: usize) -> usize {
+    /// (`draft_layers`), else refused; their count, by the two keys the engine counts draft layers by (`Shared::mtp_layers`, the plan's), and whether they are a
+    /// draft head to read (`head_parts`): one layer under `mtp.` that the checkpoint holds, with no embedding of its own, of a family whose options file says the
+    /// form. A wrapper's parts its options file names (`unread`) are left unread too.
+    pub(super) fn drafts(&mut self, prefix: &str, layers: usize) -> (usize, bool) {
         let t = self.t;
         if let Some(u) = self.o.unread.clone() {
             if let Some(p) = u.is.iter().find(|p| prefix.starts_with(p.as_str())) {
@@ -167,13 +168,14 @@ impl Reading<'_> {
             }
         }
         // (the mtp key's companion: whether the draft layers have an embedding of their own, theirs)
-        self.flag("mtp_use_dedicated_embeddings");
-        let (mut count, mut layers_after) = (0, 0);
+        let own_embedding = self.flag("mtp_use_dedicated_embeddings") == Some(true);
+        let (mut count, mut layers_after, mut joined) = (0, 0, false);
         for key in ["num_nextn_predict_layers", "mtp_num_hidden_layers", "num_mtp_layers"] {
             match self.k.opt_usize(key) {
                 Ok(Some(n)) if n > 0 => match self.o.draft_layers.as_ref().map(|o| o.is) {
-                    Some(Draft::Unread) => {
-                        self.used("draft_layers", "Unread".into());
+                    Some(form) => {
+                        self.used("draft_layers", format!("{form:?}"));
+                        joined = form == Draft::Joined && key == "mtp_num_hidden_layers" && n == 1 && !own_embedding && t.contains_key("mtp.norm.weight");
                         if key != "num_mtp_layers" {
                             count = count.max(n);
                         }
@@ -185,7 +187,7 @@ impl Reading<'_> {
                 Err(e) => self.no.push(e.msg),
             }
         }
-        if layers_after > 0 {
+        if layers_after > 0 && !joined {
             self.set_aside("mtp.", t.keys().filter(|n| n.starts_with("mtp.")).cloned().collect());
             for l in layers..layers + layers_after {
                 let at = format!("{prefix}layers.{l}.");
@@ -193,7 +195,7 @@ impl Reading<'_> {
                 self.set_aside(&at, names);
             }
         }
-        count
+        (count, joined)
     }
 
     /// The frame's keys of what the reading does not take: a reading of the tokens after a token (an encoder); training's dropout.

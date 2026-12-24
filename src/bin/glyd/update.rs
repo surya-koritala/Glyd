@@ -1595,6 +1595,9 @@ mod tests {
     /// The icon is known by the lock it holds: not where it was never shown, nor where its lock file is left and nothing holds it.
     #[test]
     fn the_icon_that_is_shown_is_known_by_its_lock() {
+        if !alone("the_icon_that_is_shown_is_known_by_its_lock") {
+            return;
+        }
         let state = std::env::temp_dir().join(format!("glyd-update-icon-{}", std::process::id()));
         assert!(!icon_shown(&state));
         std::fs::create_dir_all(state.join("glyd")).unwrap();
@@ -1751,9 +1754,8 @@ mod tests {
 
     /// Whether the test `name` of this module runs here: yes in a process of its own (this test program started again with that test alone), no in this
     /// one once that process passed. A lock let go of here is held on by a program another test's thread was starting, until that program's exec; a test
-    /// that lets go of the staging lock and asks at once whether it is free needs a process where no other thread starts programs. (On an arm64 machine of
+    /// that lets go of a lock and asks at once whether it is free needs a process where no other thread starts programs. (On an arm64 machine of
     /// CI's the lock let go of was said to be held.)
-    #[cfg(feature = "update")]
     fn alone(name: &str) -> bool {
         if std::env::var_os("GLYD_UPDATE_TEST_ALONE").is_some() {
             return true;

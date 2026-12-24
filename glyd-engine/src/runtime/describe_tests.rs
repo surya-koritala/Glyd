@@ -234,8 +234,19 @@ fn fixture(name: &str) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
 }
 
+/// A config's text model's keys.
+fn c_of(c: &serde_json::Value) -> &serde_json::Value {
+    c.get("text_config").unwrap_or(c)
+}
+
+/// The first layer of the kind `kind` in a config's `layer_types`.
+fn first_of_kind(c: &serde_json::Value, kind: &str) -> usize {
+    c["layer_types"].as_array().unwrap().iter().position(|t| t == kind).unwrap()
+}
+
 /// Every Qwen3.5-architecture release's config describes; the 0.8B and 9B weight maps are their checkpoints' tensors less the vision
-/// tower and the MTP layer (which the description does not use yet).
+/// tower, the draft head's among them (`kinds::MtpInput::Joined`: one full-attention layer and its MLP under `mtp.layers.0`, the front's product and norms, the
+/// head's final norm), each at the checkpoint's shape.
 #[test]
 fn released_qwen_configs() {
     let cfgs = fixture("qwen35_configs.json");
@@ -248,8 +259,14 @@ fn released_qwen_configs() {
     let tensors = fixture("qwen35_tensors.json");
     for repo in ["Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-9B"] {
         let d = describe(&cfgs[repo]).unwrap();
-        let want: BTreeSet<String> =
-            tensors[repo].as_object().unwrap().keys().filter(|n| !n.starts_with("model.visual.") && !n.starts_with("mtp.")).cloned().collect();
+        let want: BTreeSet<String> = tensors[repo].as_object().unwrap().keys().filter(|n| !n.starts_with("model.visual.")).cloned().collect();
+        let head = &d.desc.mtp[0];
+        let pn = super::kinds::Norm::rms_plus_one(d.desc.final_norm.eps);
+        assert_eq!((head.input, head.norm_embed, head.norm_hidden, head.final_norm), (super::kinds::MtpInput::Joined, pn, pn, pn), "{repo}");
+        // (its layer is one of the model's full-attention layers)
+        let full = first_of_kind(c_of(&cfgs[repo]), "full_attention");
+        assert_eq!(format!("{:?}", head.blocks), format!("{:?}", &d.desc.blocks[2 * full..2 * full + 2]), "{repo}");
+        assert_eq!(want.iter().filter(|n| n.starts_with("mtp.")).count(), 15, "{repo}");
         assert_eq!(d.names(), want, "{repo}");
         // (and each tensor's shape as the config makes it is the checkpoint's)
         assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), want, "{repo}: a shape for every tensor");
@@ -779,7 +796,7 @@ fn released_nemotron_config() {
     let cfg = fixture("nemotron_h_config.json");
     let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
     let t = fixture("nemotron_h_tensors.json");
-    let want: BTreeSet<String> = names_with_runs(&t).into_iter().filter(|n| !n.starts_with("mtp.")).collect();
+    let want: BTreeSet<String> = names_with_runs(&t);
     let got = d.names();
     let missing: Vec<_> = want.difference(&got).take(8).collect();
     let extra: Vec<_> = got.difference(&want).take(8).collect();
@@ -876,7 +893,8 @@ fn nemotron_config_variants() {
     c["moe_latent_size"] = serde_json::Value::Null;
     let d = describe(&c).unwrap();
     assert!(matches!(&d.desc.blocks[1].body, Body::Ffn(Ffn::Moe(m)) if m.latent.is_none()));
-    assert!(!d.names().iter().any(|n| n.contains("latent_proj")) && d.names().len() == base.names().len() - 80);
+    // (its 40 mixtures of experts' two projections each, and its draft head's)
+    assert!(!d.names().iter().any(|n| n.contains("latent_proj")) && d.names().len() == base.names().len() - 82);
     // the toy config of the project's GPU check
     let toy = describe(&fixture("nemotron_h_moetoy_config.json")).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!((toy.desc.blocks.len(), toy.desc.hidden, toy.mtp_layers), (6, 256, 0));
@@ -1541,8 +1559,8 @@ fn kimi_k31_pros_weight_map_is_its_index() {
 /// say how a checkpoint stores the experts: the description's form for one with no index names each expert's three matrices a tensor (as the layout's earlier
 /// releases are saved), and this release holds each layer's 512 experts as two stacked tensors (`mlp.experts.gate_up_proj` [512, 4096, 8192] and
 /// `down_proj` [512, 8192, 2048], transformers' own form), so a description held to its index (`describe_held`, which a directory's loader is given) names those.
-/// Every tensor it reads is there at the shape it says; every tensor there is read but the draft layer (`mtp.*`, 19 tensors: its front's norms and product
-/// and one full-attention layer with its 512 experts, which this layout's description counts and does not read, its `mtp` empty).
+/// Every tensor it reads is there at the shape it says, and every tensor there is read, the draft head's 19 too (`mtp.*`: its front's norms and product
+/// and one full-attention layer with its 512 experts stacked as the model's are).
 #[test]
 fn qwen38_2_4ts_weight_map_is_its_index() {
     use super::describe::{describe_held, Source};
@@ -1555,15 +1573,14 @@ fn qwen38_2_4ts_weight_map_is_its_index() {
     // (the config alone: each expert's matrices a tensor, 92 layers of 512 experts of three, none of which the checkpoint has)
     let alone = describe(&cfg).unwrap();
     let e = alone.check(&have, true).unwrap_err().msg;
-    assert!(e.contains(&format!("{} tensors", 92 * 512 * 3)), "{e}");
+    assert!(e.contains(&format!("{} tensors", 93 * 512 * 3)), "{e}");
     let d = describe_held(&cfg, &have).unwrap_or_else(|e| panic!("{}", e.msg));
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(d.desc.blocks, alone.desc.blocks, "the same kinds, the experts' stored form apart");
     let names = d.names();
-    assert_eq!(names.len(), 1609 - 19);
-    let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
-    assert!(left.len() == 19 && left.iter().all(|n| n.starts_with("mtp.")), "{left:?}");
-    assert_eq!((d.mtp_layers, d.desc.mtp.len()), (1, 0));
+    assert_eq!((names.len(), names.iter().filter(|n| n.starts_with("mtp.")).count()), (1609, 19));
+    assert!(have.iter().all(|n| names.contains(n)));
+    assert_eq!((d.mtp_layers, d.desc.mtp.len()), (1, 1));
     // (every tensor read at its shape: a shape said for each, and the header's)
     assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), names, "a shape for every tensor described");
     for (n, s) in &d.shapes {
@@ -1595,9 +1612,9 @@ fn qwen38_2_4ts_weight_map_is_its_index() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #333, Qwen3.8-2.4T-A95B's stacked experts as the lossy route's packer reads them (`stacked_rows`): each of the 92 x 512 experts' three matrices the
+/// #333, Qwen3.8-2.4T-A95B's stacked experts as the lossy route's packer reads them (`stacked_rows`): each of the 92 layers' and the draft head's 512 experts' three matrices the
 /// config alone names (the names its save gives them) is its rows of the layer's stacked tensor in its recorded headers, gate then up then the next expert,
-/// every row of the 92 x 2 stacked tensors one matrix's; the release's lossy plan reads each from those rows (`pack::plan`). A description held
+/// every row of the 93 x 2 stacked tensors one matrix's; the release's lossy plan reads each from those rows (`pack::plan`). A description held
 /// to a checkpoint of a tensor an expert's matrix gives none, and one whose experts do not cover the stacked tensor's rows is refused.
 #[test]
 fn qwen38_2_4ts_stacked_experts_are_rows_of_its_tensors() {
@@ -1607,7 +1624,8 @@ fn qwen38_2_4ts_stacked_experts_are_rows_of_its_tensors() {
     let (t, have) = (header_tensors(&h), header_names(&h));
     let (alone, held) = (describe(&cfg).unwrap(), describe_held(&cfg, &have).unwrap());
     let rows = stacked_rows(&alone, &held).unwrap();
-    assert_eq!(rows.len(), 92 * 512 * 3);
+    assert_eq!(rows.len(), 93 * 512 * 3);
+    assert_eq!(rows["mtp.layers.0.mlp.experts.1.gate_proj.weight"], ("mtp.layers.0.mlp.experts.gate_up_proj".to_string(), 4096, 6144));
     let at = |n: &str| rows[n].clone();
     let gu = "model.layers.7.mlp.experts.gate_up_proj".to_string();
     assert_eq!(at("model.layers.7.mlp.experts.0.gate_proj.weight"), (gu.clone(), 0, 2048));
@@ -1619,7 +1637,8 @@ fn qwen38_2_4ts_stacked_experts_are_rows_of_its_tensors() {
     for (tensor, a, b) in rows.values() {
         *covered.entry(tensor.as_str()).or_default() += b - a;
     }
-    assert_eq!(covered.len(), 92 * 2);
+    // (the draft head's layer's two stacks after the 92 layers')
+    assert_eq!(covered.len(), 93 * 2);
     for (n, r) in covered {
         assert_eq!(r as u64, t[n].1[0] as u64 * t[n].1[1] as u64, "{n}");
     }
@@ -1720,10 +1739,11 @@ fn nemotron_h_shared_expert_overlap_is_read_either_way() {
 
 /// Nemotron 3.5 Lightning's released config (the recorded header, tests/fixtures/headers/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json) says
 /// `mtp_layers_block_type` (["attention", "moe"]: the layers of its multi-token-prediction head, one step of `num_nextn_predict_layers` 1). The head refused it for that
-/// key. It describes: 52 layers (23 Mamba-2, 6 attention, 23 mixtures of experts with no latent), the draft head counted and its tensors (`mtp.*`) left, every other tensor of the
-/// checkpoint read at the shape the config makes it; and what the key says changes nothing of the description (absent, another list, the older string form).
+/// key. It describes: 52 layers (23 Mamba-2, 6 attention, 23 mixtures of experts with no latent) and its draft head of the joined form (an attention and a mixture of experts of the
+/// model's kinds, the front in its first layer, the final norm in its last), every tensor of the checkpoint read at the shape the config makes it. The key absent and the older
+/// string form say the same head; a head of a layer kind this does not run is counted and left by name, the model described all the same.
 #[test]
-fn nemotron_3_5_lightning_describes_and_leaves_its_draft_head() {
+fn nemotron_3_5_lightning_describes_with_its_draft_head() {
     use super::kinds::*;
     let h = fixture("headers/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json");
     let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
@@ -1734,8 +1754,13 @@ fn nemotron_3_5_lightning_describes_and_leaves_its_draft_head() {
     assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Mamba2(_)))), 23);
     assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(_)))), 6);
     assert_eq!(count(&|b| matches!(b, Body::Ffn(Ffn::Moe(m)) if m.experts == 128 && m.latent.is_none())), 23);
-    // (the head: counted, none in the description, its tensors the unread `mtp.`)
-    assert_eq!((d.mtp_layers, d.desc.mtp.len(), d.mtp.len(), d.unread.as_slice()), (1, 0, 0, &["mtp.".to_string()][..]));
+    // (the head: its blocks two of the model's own kinds, its norms the model's)
+    let [head] = &d.desc.mtp[..] else { panic!("{}", d.desc.mtp.len()) };
+    assert_eq!((d.mtp_layers, d.mtp.len(), head.input, head.blocks.len()), (1, 1, MtpInput::Joined, 2));
+    assert_eq!((head.norm_embed, head.norm_hidden, head.final_norm), (d.desc.final_norm, d.desc.final_norm, d.desc.final_norm));
+    let like = |b: &Block| d.desc.blocks.iter().any(|x| format!("{x:?}") == format!("{b:?}"));
+    assert!(like(&head.blocks[0]) && like(&head.blocks[1]));
+    assert!(matches!(head.blocks[0].body, Body::Mixer(Mixer::Attention(_))) && matches!(head.blocks[1].body, Body::Ffn(Ffn::Moe(_))));
     let have = header_names(&h);
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     let (names, draft): (Vec<&String>, Vec<&String>) = have.iter().partition(|n| !n.starts_with("mtp."));
@@ -1744,7 +1769,7 @@ fn nemotron_3_5_lightning_describes_and_leaves_its_draft_head() {
         4 + 2 * 128 + 2 + 2 + 4 + 2,
         "the head's tensors: eh_proj, enorm, hnorm, final_layernorm; 128 experts of two; the router's two; the shared expert's two; q k v o; two norms"
     );
-    assert!(draft.iter().all(|n| !d.names().contains(*n)) && names.iter().all(|n| d.names().contains(*n)));
+    assert!(draft.iter().chain(&names).all(|n| d.names().contains(*n)));
     // (each tensor read, at the header's shape)
     let mut shape = std::collections::BTreeMap::new();
     for g in h["groups"].as_array().unwrap() {
@@ -1761,11 +1786,10 @@ fn nemotron_3_5_lightning_describes_and_leaves_its_draft_head() {
     for (n, want) in &d.shapes {
         assert_eq!(&shape[n], want, "{n}");
     }
-    // (the key is read and says nothing the description uses)
+    // (the head the key lists, the family's own where it is absent; the model's layers whatever it says)
     let same = format!("{:?}", (&d.desc, &d.blocks, &d.shapes, d.mtp_layers));
     for edit in [
         |c: &mut serde_json::Value| drop(c.as_object_mut().unwrap().remove("mtp_layers_block_type")),
-        |c: &mut serde_json::Value| c["mtp_layers_block_type"] = serde_json::json!(["linear_attention", "mlp"]),
         |c: &mut serde_json::Value| {
             c.as_object_mut().unwrap().remove("mtp_layers_block_type");
             c["mtp_hybrid_override_pattern"] = "*E".into();
@@ -1776,13 +1800,20 @@ fn nemotron_3_5_lightning_describes_and_leaves_its_draft_head() {
         let e = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!(format!("{:?}", (&e.desc, &e.blocks, &e.shapes, e.mtp_layers)), same);
     }
+    let mut c = cfg.clone();
+    c["mtp_layers_block_type"] = serde_json::json!(["linear_attention", "mlp"]);
+    let e = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((e.mtp_layers, e.desc.mtp.len(), e.mtp.len(), e.unread.as_slice()), (1, 0, 0, &["mtp.".to_string()][..]));
+    assert_eq!(format!("{:?}", (&e.desc.blocks, &e.blocks)), format!("{:?}", (&d.desc.blocks, &d.blocks)));
+    assert!(e.shapes.keys().all(|n| !n.starts_with("mtp.")));
+    e.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
 }
 
 /// Nemotron 3.5 Super-VL's release (the recorded header, tests/fixtures/headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json) describes as its text
 /// model alone under the omni wrapper: the config under `llm_config`, 88 layers (40 Mamba-2, 8 attention, 40 of 512 experts in a latent of 1024, 22 a
 /// token), each tensor under `language_model.` at the header's shape; and its RADIO tower (`describe::radio_tower`): 32 layers of 16 heads over 1,280
 /// with q, k and v one product, a table of 128 x 128 rows, ten rows before the patches, the final LayerNorm (its text model has a draft layer), the
-/// projector of 20,480 into the text's 4,096 with relu2, every tensor at the header's shape. Left by name: the draft head, the tower's video product,
+/// projector of 20,480 into the text's 4,096 with relu2, every tensor at the header's shape, its text model's draft head's too. Left by name: the tower's video product,
 /// its pixels' normalization and the summary's indices. The description is the one the text model's own config gives but for the names. An audio
 /// encoder, a text model of another type, a tower of SwiGLU MLPs, a layer scale and a pixel shuffle other than v2 are refused; a wrapper's key nobody
 /// knows is named.
@@ -1800,7 +1831,7 @@ fn nemotron_super_vl_describes_its_text_model_under_the_wrapper() {
     assert_eq!(count(&|b| matches!(b, Body::Ffn(Ffn::Moe(m)) if m.experts == 512 && m.router.top_k == 22 && latent(m) == Some(1024))), 40);
     assert!(d.desc.vision.is_none(), "its tower is one of stages");
     let left: Vec<String> = ["language_model.mtp."].into_iter().chain(super::names::part::RADIO_UNREAD.iter().copied()).map(String::from).collect();
-    assert_eq!((d.mtp_layers, d.desc.mtp.len(), d.unread.as_slice()), (1, 0, &left[..]));
+    assert_eq!((d.mtp_layers, d.desc.mtp.len(), d.unread.as_slice()), (1, 1, &left[..]));
     {
         use super::kinds::{Act, ImagePositions, PatchEmbed, Shuffle, TowerMixer, TowerOut};
         let t = d.tower.as_ref().expect("its tower is described");
@@ -9631,7 +9662,10 @@ fn minicpm_v_reads_its_wrapper_as_the_releases_code_does() {
     let mut q = minicpm_tiny(serde_json::json!({}));
     q["architectures"] = serde_json::json!(["Qwen3_5ForConditionalGeneration"]);
     q["model_type"] = "qwen3_5".into();
-    let q = describe(&q).unwrap_or_else(|e| panic!("{}", e.msg));
+    let mut q = describe(&q).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (the same text model without the draft head, which no MiniCPM-V release holds)
+    assert!(d.desc.mtp.is_empty());
+    q.leave_heads();
     assert_eq!(
         (format!("{:?}", d.desc), d.names(), d.unread.clone()),
         (format!("{:?}", q.desc), q.names(), vec!["model.vision_tower.".to_string(), "model.merger.".into(), "mtp.".into()])
