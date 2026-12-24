@@ -4343,26 +4343,61 @@ impl Dyn {
         self.kqx.as_ref().ok_or_else(|| Error("a gated residual, n-gram embedding or mean-pooled indexer in a model loaded without its kernels".into()))
     }
 
-    /// The gated residuals' mix of the streams S into H on n rows (`StreamsMix::Gated`, `HeadMix::Gated`): each stream normed by `norm` into Hq, `down`'s product into
-    /// Mid and its activation, `up`'s into Cp, the gated mean into H; with `inject`, its product into Kv and the streams' weights into hcp.
-    unsafe fn gated_mix(&self, p: &Part, n: usize, norm: usize, down: usize, up: usize, inject: Option<usize>) -> Result<()> {
+    /// The gated residuals' mix of the streams S into H on n rows (`StreamsMix::Gated`, `HeadMix::Gated`): each stream normed by `norm` into Hq (None: the update of the
+    /// streams before has done it), `down`'s product into Mid and its activation, `up`'s into Cp, the gated mean into H; with `inject`, its product into Kv and the streams'
+    /// weights into hcp.
+    unsafe fn gated_mix(&self, p: &Part, n: usize, norm: Option<usize>, down: usize, up: usize, inject: Option<usize>) -> Result<()> {
         let (k, s, d, hc) = (self.kqx()?, self.dev.stream, p.d.hidden, p.d.streams());
         let (sn, mid, gw) = (p.slot(Slot::Hq), p.slot(Slot::Mid), p.slot(Slot::Cp));
-        k.hc_norm(s, p.slot(Slot::S), p.small[norm].ptr, sn, n, d, p.d.eps, hc)?;
+        if let Some(w) = norm {
+            self.kern.rows.run(s, &Rows::stream_norm(p.slot(Slot::S), p.small[w].ptr, sn, n as u32, d as i32, hc as u32, p.d.eps))?;
+        }
         self.lin(&p.mats[down], sn, n, mid)?;
         k.silu4(s, mid, n * p.d.width(Slot::Mid), hc)?;
         self.lin(&p.mats[up], mid, n, gw)?;
-        let (il, inj) = match inject {
-            Some(w) => {
-                self.lin(&p.mats[w], sn, n, p.slot(Slot::Kv))?;
-                (p.slot(Slot::Kv), self.hcp.ptr)
+        // (a bf16 matrix's product is made in the mix's own launch: both read the normed streams, and its sums are those of its own launch)
+        let inject = match inject.map(|w| &p.mats[w]) {
+            None => residual::Inject::None,
+            Some(w @ Mat::Dense(b, ..)) => {
+                if crate::hb_dense::recording() {
+                    self.record_input(w, sn, n)?;
+                }
+                residual::Inject::By(b.ptr)
             }
-            None => (0, 0),
+            Some(w) => {
+                self.lin(w, sn, n, p.slot(Slot::Kv))?;
+                residual::Inject::Made(p.slot(Slot::Kv))
+            }
         };
-        k.hc_mix(s, gw, sn, il, p.slot(Slot::H), inj, n, d, hc)
+        self.kres.gated(s, gw, sn, inject, p.slot(Slot::H), self.hcp.ptr, n as u32, d as i32, hc)
+    }
+
+    /// The gated residual streams S after a block on n rows: each += the block's output O times its weight in hcp, and then the steps joined to the update (`fuse::finish`),
+    /// whose slots are the streams' rows too.
+    unsafe fn gated_post(&self, p: &Part, n: usize, finish: &fuse::Joined) -> Result<()> {
+        let (d, hc) = (p.d.hidden as i32, p.d.streams());
+        let mut call = Rows::stream_update(p.slot(Slot::S), p.slot(Slot::O), self.hcp.ptr, n as u32, d, hc as u32).then(&finish.steps).eps(finish.eps);
+        for &(k, of) in &finish.slots {
+            call = match of {
+                fuse::Operand::Rows(slot) => call.slot(k, p.slot(slot), hc as i32 * d),
+                fuse::Operand::Small(w) => call.slot(k, p.small[w].ptr, 0),
+            }
+            .group(k, d);
+        }
+        self.kern.rows.run(self.dev.stream, &call)
     }
 
     unsafe fn op(&self, p: &Part, l: usize, i: usize, op: &Op, n: usize, pos: (u64, u64)) -> Result<()> {
+        self.run_stage(p, l, &fuse::Stage::alone(i), op, n, pos)
+    }
+
+    /// Stage `stage` of layer `l`, its core the operation `op`, on the pass's n rows, with what the pass joined to it (src/dynamic/fuse.rs).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_stage(&self, p: &Part, l: usize, stage: &fuse::Stage, op: &Op, n: usize, pos: (u64, u64)) -> Result<()> {
+        if !stage.runs(op) {
+            return err(format!("layer {l}, operations {:?}: steps joined to a core that does not take them", stage.ops));
+        }
+        let i = stage.core;
         let s = self.dev.stream;
         let (nu, eps, hid) = (n as u32, p.d.eps, p.d.hidden as i32);
         let nt = norm_threads(hid)?;
@@ -4407,9 +4442,9 @@ impl Dyn {
                 let ones = self.head_ones.as_ref().ok_or_else(|| Error("a draft head's input in an engine without its weights of one".into()))?;
                 self.k35.rmsnorm(s, self.big.slot(Slot::X), p.small[norm_embed].ptr, p.slot(Slot::H), nu, hid, eps)?;
                 self.lin(&p.mats[embed], p.slot(Slot::H), n, p.slot(Slot::O))?;
-                k.norm4(s, p.slot(Slot::Hid), p.small[norm_hidden].ptr, p.slot(Slot::Hq), n, d, eps, true, hc)?;
+                k.hc_norm(s, p.slot(Slot::Hid), p.small[norm_hidden].ptr, p.slot(Slot::Hq), n, d, eps, hc)?;
                 self.lin(&p.mats[hidden], p.slot(Slot::Hq), hc * n, p.slot(Slot::S))?;
-                k.hc_post(s, p.slot(Slot::S), p.slot(Slot::O), ones.ptr, n, d, hc)?;
+                self.kern.rows.run(s, &Rows::stream_update(p.slot(Slot::S), p.slot(Slot::O), ones.ptr, nu, hid, hc as u32))?;
                 self.mark("draft head: input")
             }
             Op::MtpIn { norm_embed, norm_hidden, front: MtpFront::Joined { eh, norm } } => {
@@ -4632,11 +4667,11 @@ impl Dyn {
                 self.mark("hyper-connections")
             }
             Op::StreamsPre { mix: StreamsMix::Gated { down, up, inject }, norm, .. } => {
-                self.gated_mix(p, n, norm, down, up, Some(inject))?;
+                self.gated_mix(p, n, (!stage.begun).then_some(norm), down, up, Some(inject))?;
                 self.mark("gated residuals")
             }
             Op::StreamsPost { gated: true, .. } => {
-                self.kqx()?.hc_post(s, p.slot(Slot::S), p.slot(Slot::O), self.hcp.ptr, n, p.d.hidden, p.d.streams())?;
+                self.gated_post(p, n, &stage.finish)?;
                 self.mark("gated residuals")
             }
             Op::StreamsPost { round, .. } => {
@@ -4644,7 +4679,7 @@ impl Dyn {
                 self.mark("hyper-connections")
             }
             Op::StreamsHead { mix: HeadMix::Gated { down, up }, norm, .. } => {
-                self.gated_mix(p, n, norm, down, up, None)?;
+                self.gated_mix(p, n, (!stage.begun).then_some(norm), down, up, None)?;
                 self.mark("gated residuals")
             }
             Op::StreamsHead { mix, norm, round } => {
@@ -5166,7 +5201,7 @@ impl Dyn {
         if let Some(d) = self.dump.as_ref().filter(|_| dump) {
             d.borrow_mut().1 += 1;
         }
-        if st.first && !self.in_piece(&mut pc, p, 0, 0, &p.d.first, n, pos)? {
+        if st.first && !self.in_piece(&mut pc, &p.d.first, || self.op(p, 0, 0, &p.d.first, n, pos))? {
             self.op(p, 0, 0, &p.d.first, n, pos)?;
             if dump {
                 self.dump_op(p, usize::MAX, 0, &p.d.first, n)?;
@@ -5175,7 +5210,7 @@ impl Dyn {
         // (a development build's GLYD_OP_PROBE: after each op, the slots' first rows read back; the first op that leaves a slot not finite named)
         let probe = crate::tune!("GLYD_OP_PROBE").is_some();
         let mut seen = false;
-        let plan = p.plans.of(&p.d.layers, &p.d.widths, n, fuse::Gpu { cc: self.dev.cc, sms: self.dev.sms });
+        let plan = p.plans.of(&p.d.layers, st.layers.0..st.layers.1, (&p.d.widths, p.d.eps), n, fuse::Gpu { cc: self.dev.cc, sms: self.dev.sms });
         for (l, ops) in p.d.layers.iter().enumerate().take(st.layers.1).skip(st.layers.0) {
             if self.prof.is_some() {
                 self.layer.set(Some((l, layer_kind(ops))));
@@ -5185,11 +5220,8 @@ impl Dyn {
                 r.fetch(l, s)?;
             }
             for stage in &plan[l] {
-                if !stage.is_alone() {
-                    return err(format!("layer {l}, operations {:?}: steps joined to a core, which no core of this engine takes", stage.ops));
-                }
                 let (i, op) = (stage.core, &ops[stage.core]);
-                if self.in_piece(&mut pc, p, l, i, op, n, pos)? {
+                if self.in_piece(&mut pc, op, || self.run_stage(p, l, stage, op, n, pos))? {
                     continue;
                 }
                 // (a preparation whose keys and values go to 12-bit pages writes staging rows and no sequence's ring: the pass's rows at once, and one
@@ -5222,7 +5254,7 @@ impl Dyn {
                         self.at.set(Some(k));
                         self.start.set(part.start);
                         let off = 4 * part.row0 as u64;
-                        r = self.op(p, l, i, op, part.rows, (pos.0 + off, pos.1 + off));
+                        r = self.run_stage(p, l, stage, op, part.rows, (pos.0 + off, pos.1 + off));
                         self.at.set(None);
                         if r.is_err() {
                             break;
@@ -5238,7 +5270,7 @@ impl Dyn {
                 }
                 let input = self.route_input(p, op, n)?;
                 let kept = self.kept_input(p, op, n)?;
-                self.op(p, l, i, op, n, pos)?;
+                self.run_stage(p, l, stage, op, n, pos)?;
                 self.trace_op(p, l, op, n)?;
                 self.trace_route(p, l, op, n, input)?;
                 self.trace_pick(p, l, op, n, pos.0)?;

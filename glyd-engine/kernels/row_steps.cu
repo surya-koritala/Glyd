@@ -4,7 +4,7 @@
 // sooner than a read one (1.8 in the middle), a compiled activation or add 0.4 to 2.3 (0.9 in the middle). A list that runs once a step is left to be read. Included by
 // engine.cu after moe.cu and mla.cu.
 //
-// Two shapes. A list with a norm needs the whole row in one block: a thread holds the row's values t, t + T, t + 2 T, ... (T threads a block), and adds their squares in
+// Two shapes. A list with a norm needs the whole row in one block (or the whole of one head of it, where a row is several: a residual's streams): a thread holds the row's values t, t + T, t + 2 T, ... (T threads a block), and adds their squares in
 // that order, then the block adds the threads' sums (`block_sum`); so T is part of what a norm's bits are, and the caller names it. A list without one takes any blocks:
 // a value a thread, or 8 in a row, read and written 16 bytes at a time where the rows' places allow it (`per`: src/kern/steps.rs `StepList` says which is sooner).
 #include "steps.h"
@@ -73,7 +73,23 @@ struct RowAt {
         return r * a.mem[k].rs + head * a.mem[k].hs;
     }
     __device__ __forceinline__ bool f32(unsigned k) const { return (a.f32 >> k) & 1u; }
+    // The first value of slot k for the row (`st_values`).
+    __device__ __forceinline__ const void* own(unsigned k) const { return static_cast<const char*>(a.mem[k].p) + first(k) * (f32(k) ? 4 : 2); }
 };
+
+// The sum over a block with the warps' sums added one after another (`block_sum`: in halves).
+__device__ __forceinline__ float line_sum(float v) {
+    __shared__ float sh[32];
+    __syncthreads();
+    v = warp_sum(v);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float t = 0.f;
+#pragma unroll 1
+    for (unsigned i = 0; i < (blockDim.x >> 5); i++) t += sh[i];
+    return t;
+}
+__device__ __forceinline__ float row_total(unsigned op, float part) { return op == ST_RMSL ? line_sum(part) : block_sum(part); }
 
 // ---- a list with a norm: a block a row --------------------------------------------------------------------------------------------------------------------------------
 // The values base + t, base + t + T, ... of the row that this thread holds, N at a time; the first SURE of them are in the row whatever the thread.
@@ -132,14 +148,14 @@ struct RowSums {
     }
 
     __device__ __forceinline__ void other(unsigned b) {
-        const RowMem& s = at.a.mem[st_arg(b)];
-        st_values<N>(b, v, m, at.a.num, static_cast<const bf16*>(s.p) + at.row * s.rs);
+        const unsigned k = st_arg(b);
+        st_values<N>(b, v, m, at.a.num, at.own(k), at.f32(k));
     }
 
     // A step of a row whose every value is held at once.
     __device__ __forceinline__ void step(unsigned b) {
         const unsigned op = st_op(b);
-        if (op >= ST_RMS) take(op, whole(op, block_sum(part(op, 0.f))));
+        if (st_sums(op)) take(op, whole(op, row_total(op, part(op, 0.f))));
         else if (op == ST_STORE) store(st_arg(b));
         else other(b);
     }
@@ -169,7 +185,7 @@ __device__ __forceinline__ void row_passes(const RowAt& at) {
     float f[4];  // (a list has at most four sums: src/kern/steps.rs)
     int sums = 0;
 #pragma unroll UNROLL
-    for (int s = 0; s < ST_STEPS; s++) sums += st_op(L::at(at.a, s)) >= ST_RMS ? 1 : 0;
+    for (int s = 0; s < ST_STEPS; s++) sums += st_sums(st_op(L::at(at.a, s))) ? 1 : 0;
 #pragma unroll 1
     for (int pass = 0; pass <= sums; pass++) {
         float acc = 0.f;
@@ -182,7 +198,7 @@ __device__ __forceinline__ void row_passes(const RowAt& at) {
             for (int s = 0; s < ST_STEPS; s++) {
                 const unsigned b = L::at(at.a, s), op = st_op(b);
                 if (!b) break;
-                if (op >= ST_RMS) {
+                if (st_sums(op)) {
                     if (g == pass) {
                         acc = r.part(op, acc);
                         of = op;
@@ -196,7 +212,7 @@ __device__ __forceinline__ void row_passes(const RowAt& at) {
                 }
             }
         }
-        if (pass < sums) f[pass] = RowSums<L, 8, 0>(at, 0).whole(of, block_sum(acc));
+        if (pass < sums) f[pass] = RowSums<L, 8, 0>(at, 0).whole(of, row_total(of, acc));
     }
 }
 
@@ -263,10 +279,7 @@ __device__ __forceinline__ void row_each_n(const RowArgs& a) {
     for (int j = 0; j < N; j++) v[j] = m[0][j];
     const auto step = [&](unsigned b) {
         const unsigned k = st_arg(b);
-        if (st_op(b) != ST_STORE) {
-            const RowMem& s = a.mem[k];
-            return st_values<N>(b, v, m, a.num, static_cast<const bf16*>(s.p) + at.row * s.rs);
-        }
+        if (st_op(b) != ST_STORE) return st_values<N>(b, v, m, a.num, at.own(k), at.f32(k));
         bf16* p = static_cast<bf16*>(const_cast<void*>(a.mem[k].p)) + at.first(k) + c;
         if (quad(p)) {
             uint4 q;
@@ -318,15 +331,16 @@ __device__ __forceinline__ void row_one(const RowArgs& a) {
     row_fixed<L, 0>([&](unsigned b) {
         const unsigned k = st_arg(b);
         if (st_op(b) != ST_STORE) {
-            const RowMem& s = a.mem[k];
-            return st_values<1>(b, v, m, a.num, static_cast<const bf16*>(s.p) + (unsigned long long)row * (unsigned)s.rs);
+            const bool wide = (F32 >> k) & 1u;
+            return st_values<1>(b, v, m, a.num, static_cast<const char*>(a.mem[k].p) + from(k) * (wide ? 4 : 2), wide);
         }
         static_cast<bf16*>(const_cast<void*>(a.mem[k].p))[from(k) + c] = f2b(v[0]);
     });
 }
 
 // ---- the kernels --------------------------------------------------------------------------------------------------------------------------------------------------------
-// Any list: with a norm (grid rows x heads), without one (grid rows x blocks of `per` x 256 values).
+// Any list: a block a row and head (grid rows x heads), as every list with a norm runs and every one on rows of heads; or, without a norm, a row's values shared out over
+// blocks (grid rows x blocks of `per` x 256 values).
 extern "C" __global__ void __launch_bounds__(1024) row_steps(RowArgs a) { row_sums_t<ListRead, 8>(a); }
 extern "C" __global__ void __launch_bounds__(256) row_each(RowArgs a) { row_each_t<ListRead>(a); }
 
@@ -350,6 +364,9 @@ ROW_SUMS(2201aa012301441c, e2641c)  // SANDWICH_SCALED
 ROW_LONG(e224011b, 0)               // NORM_ROUNDED
 ROW_LONG(e2261b1d, 0)               // LAYER_NORM
 ROW_LONG(e21b0124, 0)               // NORM_INPUT
+ROW_LONG(e2251a, 0)                 // NORM_PLUS_ONE_IN_TURN
+ROW_LONG(2223016a, 0)               // STREAM_UPDATE
+ROW_LONG(e2451a012223016a, 0)       // STREAM_UPDATE_NORM
 ROW_EACH(223, 0)                    // ADD
 ROW_EACH(24724, 0)                  // GATED_ADD
 ROW_EACH(e2240f, 0)                 // SILU_GATE

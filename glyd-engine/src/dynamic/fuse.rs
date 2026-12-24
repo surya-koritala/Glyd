@@ -3,10 +3,11 @@
 //! its output (`finish`: a norm). What is joined follows from the operations, the shapes, how the matrices are held, the rows of the pass and the GPU. No name of a model or a
 //! family is among the pass's inputs, so a speed step made here is every family's that has such a layer.
 //!
-//! No core takes a head, a tail or a finish yet, so nothing is joined: each operation is a stage of its own, in its place, and the executor runs what it ran.
+//! One join is made so far (`finish`), in a pass of few rows: the gated residual streams' update after a block ends with the norm that the next block, or the head, takes of the
+//! streams first. No core takes a head or a tail yet. Every other operation is a stage of its own, in its place.
 
-use super::{Op, Slot};
-use crate::kern::steps::Step;
+use super::{HeadMix, Op, Slot, StreamsMix};
+use crate::kern::steps::{Step, OUT};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -34,10 +35,11 @@ pub struct Matrix {
     pub level: Level,
 }
 
-/// What the pass knows of the model beside its operations: the slots' widths and the matrices the operations name by number.
+/// What the pass knows of the model beside its operations: the slots' widths, the norms' epsilon and the matrices the operations name by number.
 #[derive(Clone, Copy, Debug)]
 pub struct Shapes<'a> {
     pub widths: &'a [usize],
+    pub eps: f32,
     pub mats: &'a [Matrix],
 }
 
@@ -68,7 +70,7 @@ pub struct Joined {
 }
 
 /// A stage: the operations of its layer that it does (`ops`, places in the layer's list, one after another), the one of them that is its core, and the row steps that the
-/// others became.
+/// others became. `begun`: what the core does first, a norm of the rows the stage before it wrote, is that stage's finish, and the core goes on from there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stage {
     pub ops: Range<usize>,
@@ -76,23 +78,74 @@ pub struct Stage {
     pub head: Joined,
     pub tail: Joined,
     pub finish: Joined,
+    pub begun: bool,
 }
 
 impl Stage {
     /// Operation `i` by itself, with nothing joined to it.
     pub fn alone(i: usize) -> Stage {
-        Stage { ops: i..i + 1, core: i, head: Joined::default(), tail: Joined::default(), finish: Joined::default() }
+        Stage { ops: i..i + 1, core: i, head: Joined::default(), tail: Joined::default(), finish: Joined::default(), begun: false }
     }
 
-    /// Whether the stage is its core and nothing else: what the executor can run today.
+    /// Whether the stage is its core and nothing else, the whole of it.
     pub fn is_alone(&self) -> bool {
-        self.ops.len() == 1 && [&self.head, &self.tail, &self.finish].iter().all(|j| j.steps.is_empty())
+        !self.begun && self.ops.len() == 1 && [&self.head, &self.tail, &self.finish].iter().all(|j| j.steps.is_empty())
+    }
+
+    /// Whether the executor's core for `op`, the stage's, takes what is joined to it.
+    pub fn runs(&self, op: &Op) -> bool {
+        let bare = self.ops.len() == 1 && self.head.steps.is_empty() && self.tail.steps.is_empty();
+        bare && (self.finish.steps.is_empty() || takes_finish(op)) && (!self.begun || begins(op).is_some())
     }
 }
 
-/// The stages of a layer's operations for a pass of `rows` rows (`class`). Every operation is in one stage, and the stages are in the operations' order.
-pub fn fuse(ops: &[Op], _shapes: Shapes, _rows: usize, _gpu: Gpu) -> Vec<Stage> {
-    (0..ops.len()).map(Stage::alone).collect()
+/// Whether the core of `op` can end with steps on whole rows of what it wrote: the update of the gated residual streams, a row of the row kernels itself.
+fn takes_finish(op: &Op) -> bool {
+    matches!(op, Op::StreamsPost { gated: true, .. })
+}
+
+/// The weight of the norm that `op` takes of each of the gated residual streams before all else, its rows into Hq.
+fn begins(op: &Op) -> Option<usize> {
+    match *op {
+        Op::StreamsPre { mix: StreamsMix::Gated { .. }, norm, .. } | Op::StreamsHead { mix: HeadMix::Gated { .. }, norm, .. } => Some(norm),
+        _ => None,
+    }
+}
+
+/// What the stage of `op` ends with of `next`, the operation after it: the norm of the streams that `op` updates. The kernel holds the streams' values as it writes them, so
+/// the norm reads nothing again and is no launch of its own. (The list goes on from the update's, `lists::STREAM_UPDATE`.)
+fn finish(op: &Op, next: &Op, eps: f32) -> Option<Joined> {
+    let norm = begins(next).filter(|_| takes_finish(op))?;
+    Some(Joined {
+        steps: vec![Step::Round, Step::RmsInTurn, Step::MulPlusOne(2), Step::Store(OUT as u8)],
+        slots: vec![(2, Operand::Small(norm)), (OUT, Operand::Rows(Slot::Hq))],
+        eps,
+        ..Joined::default()
+    })
+}
+
+/// The most rows of a pass whose streams' updates end with the next norm. Timed with four streams of 2,048 and of 2,560 on 58 and 80 multiprocessors, the rows taken out of the
+/// L2 by copies in turn (`rowcheck --speed`): up to here the one launch ends before the two on both, at 64 rows by little on the 58, and at 128 rows after them there.
+const JOINED_ROWS: usize = 48;
+
+/// The stages of each layer's operations for a pass of `rows` rows (`class`) over the layers `own`, those this GPU runs. Every operation is in one stage, and a layer's
+/// stages are in its operations' order. Steps may be joined across the end of a layer, not across the end of `own`: the layer after it is another GPU's.
+pub fn fuse(layers: &[Vec<Op>], own: Range<usize>, shapes: Shapes, rows: usize, _gpu: Gpu) -> Vec<Vec<Stage>> {
+    let mut plan: Vec<Vec<Stage>> = layers.iter().map(|ops| (0..ops.len()).map(Stage::alone).collect()).collect();
+    if rows > JOINED_ROWS {
+        return plan;
+    }
+    let mut before: Option<(usize, usize)> = None;
+    for l in own {
+        for (i, op) in layers[l].iter().enumerate().filter(|(_, op)| !matches!(op, Op::Nop)) {
+            if let Some((m, j)) = before.replace((l, i)) {
+                if let Some(steps) = finish(&layers[m][j], op, shapes.eps) {
+                    (plan[m][j].finish, plan[l][i].begun) = (steps, true);
+                }
+            }
+        }
+    }
+    plan
 }
 
 /// The most rows that passes are told apart by: a pass of more rows (a prompt's) has the plan of this many. One more than the 64 rows of the largest product for a few rows.
@@ -118,14 +171,14 @@ impl Plans {
         Plans { mats, made: RefCell::new(vec![None; MOST_ROWS + 1]) }
     }
 
-    /// The plan of a pass of `rows` rows over `layers`, the model's own at every call, its slots `widths` wide, on `gpu`.
-    pub fn of(&self, layers: &[Vec<Op>], widths: &[usize], rows: usize, gpu: Gpu) -> Plan {
+    /// The plan of a pass of `rows` rows on `gpu` over `layers`, of which this GPU runs `own`, their slots `widths` wide and their norms' epsilon `eps`: the model's own at
+    /// every call.
+    pub fn of(&self, layers: &[Vec<Op>], own: Range<usize>, (widths, eps): (&[usize], f32), rows: usize, gpu: Gpu) -> Plan {
         let (at, mut made) = (class(rows), self.made.borrow_mut());
         if let Some(plan) = &made[at] {
             return plan.clone();
         }
-        let shapes = Shapes { widths, mats: &self.mats };
-        let plan: Vec<Vec<Stage>> = layers.iter().map(|ops| fuse(ops, shapes, at, gpu)).collect();
+        let plan = fuse(layers, own, Shapes { widths, eps, mats: &self.mats }, at, gpu);
         let plan = made.iter().flatten().find(|p| ***p == plan).cloned().unwrap_or_else(|| Rc::new(plan));
         made[at] = Some(plan.clone());
         plan
@@ -135,8 +188,11 @@ impl Plans {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kern::steps::{lists, StepList};
+    use crate::runtime::kinds::Rounding;
 
     const GPU: Gpu = Gpu { cc: (8, 9), sms: 80 };
+    const EPS: f32 = 1e-6;
 
     /// A gated MLP and its residual, the operations of any dense model's.
     fn layer() -> Vec<Op> {
@@ -151,39 +207,114 @@ mod tests {
         vec![Matrix { rows: 1024, cols: 256, level }, Matrix { rows: 256, cols: 512, level }]
     }
 
-    /// Whatever the rows, the layouts and the GPU, each operation is in one stage, in its place, with nothing joined to it.
+    fn shapes(mats: &[Matrix]) -> Shapes<'_> {
+        Shapes { widths: &[256; 24], eps: EPS, mats }
+    }
+
+    /// A block inside gated residual streams, its norm the small tensor `norm`: the mix, a product, the update.
+    fn block(norm: usize) -> [Op; 3] {
+        [
+            Op::StreamsPre { mix: StreamsMix::Gated { down: 0, up: 1, inject: 2 }, norm, round: Rounding::Twice },
+            Op::Linear { w: 3, x: Slot::H, y: Slot::O, name: "a block" },
+            Op::StreamsPost { round: Rounding::Twice, gated: true },
+        ]
+    }
+
+    fn head(norm: usize) -> Op {
+        Op::StreamsHead { mix: HeadMix::Gated { down: 0, up: 1 }, norm, round: Rounding::Twice }
+    }
+
+    /// The norm of the small tensor `norm` at the end of a streams' update.
+    fn normed(norm: usize) -> Joined {
+        Joined {
+            steps: vec![Step::Round, Step::RmsInTurn, Step::MulPlusOne(2), Step::Store(7)],
+            slots: vec![(2, Operand::Small(norm)), (7, Operand::Rows(Slot::Hq))],
+            eps: EPS,
+            ..Joined::default()
+        }
+    }
+
+    /// The operations of `plan` that end with a norm and those that find theirs done, each as (layer, place).
+    fn joins(plan: &[Vec<Stage>]) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+        let at = |of: fn(&Stage) -> bool| {
+            plan.iter().enumerate().flat_map(|(l, v)| v.iter().filter(|s| of(s)).map(move |s| (l, s.core)).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        (at(|s| !s.finish.steps.is_empty()), at(|s| s.begun))
+    }
+
+    /// Whatever the rows, the layouts and the GPU, each operation that nothing can be joined to is one stage, in its place, alone.
     #[test]
     fn each_operation_is_a_stage_of_its_own() {
-        let ops = layer();
+        let ops = [layer(), Vec::new(), layer()];
         for level in [Level::Blocks(8), Level::Twelve, Level::Dense, Level::Fp8, Level::Codebook] {
             for gpu in [GPU, Gpu { cc: (12, 0), sms: 170 }] {
                 for rows in [1, 2, 4, 16, 64, 65, 2048] {
-                    let stages = fuse(&ops, Shapes { widths: &[256; 24], mats: &mats(level) }, rows, gpu);
-                    assert_eq!(stages.len(), ops.len());
-                    for (i, s) in stages.iter().enumerate() {
+                    let plan = fuse(&ops, 0..3, shapes(&mats(level)), rows, gpu);
+                    assert_eq!(plan.iter().map(Vec::len).collect::<Vec<_>>(), [3, 0, 3]);
+                    for (i, s) in plan.iter().flat_map(|v| v.iter().enumerate()) {
                         assert!(s.is_alone() && s.core == i && s.ops == (i..i + 1), "{s:?}");
-                        assert!(s.head.steps.is_empty() && s.tail.steps.is_empty() && s.finish.steps.is_empty(), "{s:?}");
                     }
                 }
             }
         }
-        assert!(fuse(&[], Shapes { widths: &[], mats: &[] }, 1, GPU).is_empty());
+        assert!(fuse(&[], 0..0, shapes(&[]), 1, GPU).is_empty());
     }
 
-    /// A stage with a step joined to its core is not one the executor may run as its core alone.
+    /// The streams' update ends with the norm the next block takes of them, inside a layer, across the end of one and before the head, and with no other's.
     #[test]
-    fn a_joined_stage_is_not_its_core_alone() {
-        let mut s = Stage::alone(2);
-        assert!(s.is_alone());
-        s.ops = 1..3;
-        assert!(!s.is_alone());
-        s = Stage::alone(2);
-        s.finish = Joined {
-            steps: vec![Step::Rms, Step::Mul(1), Step::Store(2)],
-            slots: vec![(1, Operand::Small(3)), (2, Operand::Rows(Slot::H))],
-            ..Joined::default()
-        };
-        assert!(!s.is_alone());
+    fn a_streams_update_ends_with_the_next_blocks_norm() {
+        let layers = vec![[block(10), block(11)].concat(), [&block(12)[..], &block(13)[..], &[head(14)]].concat()];
+        let plan = fuse(&layers, 0..2, shapes(&[]), 1, GPU);
+        assert_eq!(joins(&plan), (vec![(0, 2), (0, 5), (1, 2), (1, 5)], vec![(0, 3), (1, 0), (1, 3), (1, 6)]));
+        assert_eq!([(0, 2), (0, 5), (1, 2), (1, 5)].map(|(l, i): (usize, usize)| plan[l][i].finish.clone()), [11, 12, 13, 14].map(normed));
+        for (ops, stages) in layers.iter().zip(&plan) {
+            assert!(ops.iter().zip(stages).enumerate().all(|(i, (op, s))| s.core == i && s.ops == (i..i + 1) && s.runs(op)));
+        }
+        // (the two lists together are the one compiled for a decode step)
+        let all = [lists::STREAM_UPDATE.steps(), &plan[0][2].finish.steps].concat();
+        assert_eq!(StepList::of(&all), lists::STREAM_UPDATE_NORM);
+    }
+
+    /// A prompt's pass keeps the update and the norm apart; every number of rows of a decode step joins them.
+    #[test]
+    fn a_prompts_pass_joins_nothing() {
+        let layers = vec![block(10).to_vec(), vec![head(11)]];
+        for rows in 1..=JOINED_ROWS {
+            assert_eq!(joins(&fuse(&layers, 0..2, shapes(&[]), rows, GPU)), (vec![(0, 2)], vec![(1, 0)]), "{rows}");
+        }
+        for rows in [JOINED_ROWS + 1, MOST_ROWS - 1, MOST_ROWS, 2048] {
+            assert!(fuse(&layers, 0..2, shapes(&[]), rows, GPU).iter().flatten().all(Stage::is_alone), "{rows}");
+        }
+    }
+
+    /// Where the layers after are another GPU's, or an operation stands between the update and the norm, the norm is a launch of its own.
+    #[test]
+    fn a_norm_is_not_joined_across_another_operation_or_the_last_layer() {
+        let one = || block(10).to_vec();
+        let layers = vec![one(), one(), one(), one()];
+        let of = |own| joins(&fuse(&layers, own, shapes(&[]), 1, GPU));
+        assert_eq!(of(0..2), (vec![(0, 2)], vec![(1, 0)]));
+        assert_eq!(of(2..4), (vec![(2, 2)], vec![(3, 0)]));
+        assert_eq!(of(3..3), (vec![], vec![]));
+        let between = |op: Op| joins(&fuse(&[one(), [vec![op], one()].concat()], 0..2, shapes(&[]), 1, GPU)).0;
+        assert!(between(layer()[1].clone()).is_empty());
+        assert_eq!(between(Op::Nop), [(0, 2)]);
+        // (streams that mix, whose collapse takes no norm of each)
+        let mixing = Op::StreamsPost { round: Rounding::Twice, gated: false };
+        assert_eq!(joins(&fuse(&[vec![mixing, head(1)]], 0..1, shapes(&[]), 1, GPU)), (vec![], vec![]));
+    }
+
+    /// A stage with something joined to it is not its core alone, and the executor refuses it where the core does not take it.
+    #[test]
+    fn a_core_runs_only_what_it_takes() {
+        let (product, [pre, _, post]) = (layer()[1].clone(), block(10));
+        assert!(Stage::alone(2).is_alone() && Stage::alone(2).runs(&product));
+        let (finished, begun) = (Stage { finish: normed(3), ..Stage::alone(2) }, Stage { begun: true, ..Stage::alone(2) });
+        assert!(!finished.is_alone() && finished.runs(&post) && !finished.runs(&product) && !finished.runs(&pre));
+        assert!(!begun.is_alone() && begun.runs(&pre) && begun.runs(&head(1)) && !begun.runs(&product) && !begun.runs(&post));
+        for s in [Stage { ops: 1..3, ..Stage::alone(2) }, Stage { head: normed(3), ..Stage::alone(2) }, Stage { tail: normed(3), ..Stage::alone(2) }] {
+            assert!(!s.is_alone() && ![&product, &pre, &post].iter().any(|op| s.runs(op)));
+        }
     }
 
     /// A pass's rows are told apart up to 64; numbers of rows with the same stages hold one plan, made once.
@@ -191,9 +322,10 @@ mod tests {
     fn the_same_plan_is_held_once() {
         assert_eq!([0, 1, 16, 64, 65, 4096].map(class), [1, 1, 16, 64, 65, 65]);
         let (layers, plans) = (vec![layer(), layer()], Plans::new(mats(Level::Dense)));
-        let one = plans.of(&layers, &[256; 24], 1, GPU);
+        let of = |rows| plans.of(&layers, 0..2, (&[256; 24], EPS), rows, GPU);
+        let one = of(1);
         assert_eq!((one.len(), one[1].len()), (2, 3));
-        assert!(Rc::ptr_eq(&one, &plans.of(&layers, &[256; 24], 1, GPU)));
-        assert!(Rc::ptr_eq(&one, &plans.of(&layers, &[256; 24], 4096, GPU)));
+        assert!(Rc::ptr_eq(&one, &of(1)));
+        assert!(Rc::ptr_eq(&one, &of(4096)));
     }
 }
