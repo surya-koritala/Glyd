@@ -510,6 +510,10 @@ pub struct HeadWorth {
     tried: u32,
     left: u32,
     wait: u32,
+    /// How far a plain round's time was from the one kept for its size, at most, as a share of it: half as much at each later trial.
+    varied: f32,
+    /// What a plain round takes of a step of as many rows that was waited for (`Plain::waited`), by the trials so far; 0: none told.
+    share: f32,
 }
 
 /// A size's plain rounds: their time (`Pace::seen`'s unit; 0: none was measured), the head's rounds of that size since, and the trials that measured it.
@@ -518,17 +522,30 @@ struct Plain {
     time: f32,
     since: u32,
     trials: u32,
+    /// The rounds `time` is the mean of, the time before the last trial as one.
+    of: u32,
+    /// The steps that ran no guess and were not launched ahead, a trial's first among them: their mean time and how many they are. No less than a plain round's: the GPU waited for the host before them.
+    waited: (f32, u32),
+    /// The head's rounds of late: the tokens each made a sequence and its time, their means, and the rounds they stand for.
+    made: f32,
+    took: f32,
+    rounds: u32,
 }
 
 impl Default for HeadWorth {
     fn default() -> HeadWorth {
-        HeadWorth { on: true, plain: Default::default(), behind: 0.0, asked: 0, tried: 0, left: 0, wait: Self::WAIT }
+        HeadWorth { on: true, plain: Default::default(), behind: 0.0, asked: 0, tried: 0, left: 0, wait: Self::WAIT, varied: 0.0, share: 0.0 }
     }
 }
 
 impl HeadWorth {
-    /// The plain steps of a trial: the first is not launched ahead, so the others' times count.
-    pub const TRIAL: usize = 6;
+    /// The plain steps of a trial: the first is not launched ahead, and pays for what the round before it left, so the times of the `TIMED` others count.
+    pub const TRIAL: usize = Self::TIMED as usize + 1;
+    const TIMED: u32 = 3;
+    /// How many times what plain rounds' times have varied by the head's gain is to be for no trial to be made: a gain that no plain round's time so far would turn into a loss needs no new one.
+    const CLEAR: f32 = 3.0;
+    /// The rounds of late whose tokens and times say what the head gains.
+    const LATE: u32 = 32;
     /// The head's rounds of a size before the first trial (there is nothing to hold a plain round's time against before them), and to the second; each later one waits four times as long, up to the last:
     /// texts grow, and a step's time with them.
     const FIRST: u32 = 8;
@@ -549,9 +566,24 @@ impl HeadWorth {
         self.on
     }
 
-    /// The time of a plain round of `users` sequences at present; None: not measured.
+    /// The time of a plain round of `users` sequences at present; None: not known.
     pub fn plain(&self, users: usize, pace: &Pace) -> Option<f32> {
-        Some(self.plain[Pace::size(users)].time * pace.now).filter(|&t| t > 0.0)
+        self.figure(&self.plain[Pace::size(users)]).map(|x| x.0 * pace.now)
+    }
+
+    /// The time of a size's plain round and by what share of it that may be wrong: as a trial measured it, else by the steps of the size that ran no guess and were waited for, where a trial of another
+    /// size told what a plain round takes of such a step. The whole difference between the two kinds of step counts as doubt then.
+    fn figure(&self, p: &Plain) -> Option<(f32, f32)> {
+        match p.time > 0.0 {
+            true => Some((p.time, self.varied)),
+            false => (self.share > 0.0 && p.waited.1 >= Self::TIMED).then(|| (p.waited.0 * self.share, self.varied.max((1.0 - self.share).abs()))),
+        }
+    }
+
+    /// Whether the head gains so much on a size's plain rounds that measuring them again would not change what is chosen: more than `CLEAR` times what their time has varied by.
+    fn clear(&self, p: &Plain) -> bool {
+        let counted = p.time == 0.0 || p.of >= Self::TIMED;
+        counted && p.rounds >= Self::FIRST && self.figure(p).is_some_and(|(time, doubt)| p.made * time / p.took - 1.0 > Self::CLEAR * doubt)
     }
 
     /// Whether a plain round of `users` sequences is to be measured now.
@@ -561,18 +593,36 @@ impl HeadWorth {
             0 => Self::FIRST,
             n => Self::AGAIN.min(Self::SECOND << (2 * (n - 1)).min(5)),
         };
-        self.on && (self.asked > 0 || p.since >= after)
+        self.on && (self.asked > 0 || p.since >= after && !self.clear(p))
+    }
+
+    /// A step of `users` sequences that ran no guess and was launched once the one before it had landed took `ns` until its own: a trial's first, or one in which no sequence had a guess.
+    pub fn saw_waited(&mut self, users: usize, ns: u64, pace: &Pace) {
+        let (t, n) = &mut self.plain[Pace::size(users)].waited;
+        let ns = ns as f32 / pace.now;
+        *n = (*n + 1).min(Self::TIMED + 1);
+        *t += (if *n > 1 { ns.min(2.0 * *t) } else { ns } - *t) / *n as f32;
     }
 
     /// A plain round of `users` sequences took `ns`, from the landing of the one before it to its own; `pace`: the head's rounds'. Whether the head is to be tried again from now on.
     pub fn saw_plain(&mut self, users: usize, ns: u64, pace: &mut Pace) -> bool {
         let (ns, p) = (ns as f32, &mut self.plain[Pace::size(users)]);
         if self.on || p.time == 0.0 {
-            p.trials += (p.since > 0 || p.time == 0.0) as u32;
+            if p.since > 0 || p.time == 0.0 {
+                (p.trials, p.of) = (p.trials + 1, p.of.min(1));
+                self.varied /= 2.0;
+            }
             p.since = 0;
             // (a round that met something else on the machine is not a size's time)
-            let t = ns / pace.now;
-            p.time = if p.time > 0.0 { p.time + (t.min(2.0 * p.time) - p.time) / 4.0 } else { t };
+            let t = if p.time > 0.0 { (ns / pace.now).min(2.0 * p.time) } else { ns / pace.now };
+            if p.of > 0 {
+                self.varied = self.varied.max((t / p.time - 1.0).abs());
+            }
+            p.of = (p.of + 1).min(Self::TIMED + 1);
+            p.time += (t - p.time) / p.of as f32;
+            if p.of >= Self::TIMED && p.waited.1 > 0 {
+                self.share = p.time / p.waited.0;
+            }
         } else {
             pace.at(ns / p.time);
         }
@@ -584,7 +634,7 @@ impl HeadWorth {
         if self.left == 0 {
             (self.on, self.behind, self.tried) = (true, 0.0, 0);
             // (every size's time is taken anew, after the first rounds)
-            self.plain.iter_mut().filter(|p| p.time > 0.0).for_each(|p| (p.since, p.trials) = (Self::SECOND - Self::FIRST, 1));
+            self.plain.iter_mut().filter(|p| p.time > 0.0).for_each(|p| (p.since, p.trials, p.of, p.rounds) = (Self::SECOND - Self::FIRST, 1, 0, 0));
         }
         self.on
     }
@@ -593,10 +643,11 @@ impl HeadWorth {
     pub fn saw(&mut self, users: usize, followed: usize, ns: u64, made: usize, pace: &Pace) -> bool {
         let p = &mut self.plain[Pace::size(users)];
         p.since += 1;
-        if p.time == 0.0 || !self.on {
-            return false;
-        }
-        let (plain, since) = (p.time * pace.now, p.since);
+        p.rounds = (p.rounds + 1).min(Self::LATE);
+        p.made += (made as f32 / users as f32 - p.made) / p.rounds as f32;
+        p.took += (ns as f32 / pace.now - p.took) / p.rounds as f32;
+        let since = p.since;
+        let Some(plain) = self.plain(users, pace).filter(|_| self.on) else { return false };
         let lost = (ns as f32).min(4.0 * plain) / plain - made as f32 / users as f32;
         let part = if lost > 0.0 { (followed as f32 / users as f32).max(Self::PART) } else { 1.0 };
         self.behind = (self.behind + part * lost).max(0.0);
@@ -621,7 +672,7 @@ impl HeadWorth {
     /// Every plain round's time as given: the head behind by it, or never.
     #[cfg(test)]
     pub fn known(ns: f32) -> HeadWorth {
-        HeadWorth { plain: [Plain { time: ns, since: 0, trials: 9 }; LADDER.len()], ..HeadWorth::default() }
+        HeadWorth { plain: [Plain { time: ns, trials: 9, ..Plain::default() }; LADDER.len()], ..HeadWorth::default() }
     }
 }
 
@@ -945,7 +996,7 @@ mod tests {
     /// runs a draft head (at most `HEAD_GUESSES` guesses, no more in all than `head_places`), from what it has seen so far as `Sched::heads_ask` and `Sched::weigh` do. A user's reply is of 256 tokens and the next one's follows it; the first ones end
     /// at different times.
     /// `clock`: the GPU's clock falls under load as recorded of the second model: every 3 seconds a pause, after which a step takes two thirds of its time, and all of it 0.3 seconds later.
-    fn rate(m: &Recorded, users: usize, fixed: Option<usize>, kept: f32, rounds: usize, clock: bool, seed: u64) -> f32 {
+    fn rate(m: &Recorded, users: usize, fixed: Option<usize>, kept: f32, tokens: usize, clock: bool, seed: u64) -> f32 {
         struct User {
             own: Kept,
             left: usize,
@@ -963,18 +1014,21 @@ mod tests {
         let (mut pace, mut heads, mut all, mut worth) = (Pace::of_heads(), HeadPace::default(), Kept::default(), HeadWorth::default());
         let mut of: Vec<User> = (0..users).map(|k| User { own: Kept::default(), left: 256 - 200 * k / users, followed: true }).collect();
         let (mut made, mut spent, mut trial) = (0, 0.0, 0);
-        for _ in 0..rounds {
+        while made < tokens * users {
             let since: f32 = spent % 3000.0;
             let noise = (0.98 + 0.04 * chance()) * if clock { (0.66 + (since - 130.0).max(0.0) / 500.0).min(1.0) } else { 1.0 };
             let plain = took(&m.plain, users);
             // (plain steps, launched ahead: no head at all, one that follows no one, or a trial of it)
             if fixed == Some(0) || fixed.is_none() && (trial > 0 || of.iter().all(|u| !u.followed)) {
-                let ns = plain * noise;
+                // (a trial's first step was not launched ahead)
+                let waited = fixed.is_none() && trial == HeadWorth::TRIAL;
+                let ns = plain * noise * if waited { m.read } else { 1.0 };
                 spent += ns;
                 made += users;
                 of.iter_mut().for_each(|u| u.left = u.left.saturating_sub(1));
-                // (a trial's first step was not launched ahead)
-                if fixed.is_none() && trial != HeadWorth::TRIAL && worth.saw_plain(users, (ns * 1e6) as u64, &mut pace) {
+                if waited {
+                    worth.saw_waited(users, (ns * 1e6) as u64, &pace);
+                } else if fixed.is_none() && worth.saw_plain(users, (ns * 1e6) as u64, &mut pace) {
                     all = Kept::default();
                 }
                 trial = trial.saturating_sub(1);
@@ -1005,6 +1059,9 @@ mod tests {
                 spent += step + pass;
                 made += round;
                 if fixed.is_none() {
+                    if rows == users {
+                        worth.saw_waited(users, (step * 1e6) as u64, &pace);
+                    }
                     let followed = of.iter().filter(|u| u.followed).count();
                     if worth.saw(users, followed, ((step + pass) * 1e6) as u64, round, &pace) {
                         of.iter_mut().for_each(|u| u.followed = false);
@@ -1018,9 +1075,9 @@ mod tests {
         made as f32 / spent
     }
 
-    /// The mean of `rate` over several runs.
-    fn mean_rate(m: &Recorded, users: usize, fixed: Option<usize>, kept: f32, rounds: usize, clock: bool) -> f32 {
-        (0..12).map(|s| rate(m, users, fixed, kept, rounds, clock, 1 + 977 * s)).sum::<f32>() / 12.0
+    /// The mean of `rate` over `runs` runs of `tokens` tokens a user.
+    fn mean_rate(m: &Recorded, users: usize, fixed: Option<usize>, kept: f32, (tokens, runs): (usize, u64), clock: bool) -> f32 {
+        (0..runs).map(|s| rate(m, users, fixed, kept, tokens, clock, 1 + 977 * s)).sum::<f32>() / runs as f32
     }
 
     /// As many guesses as pay are never more than two parts in a hundred behind the best number of guesses for every sequence that the places hold (`head_places`), chosen beforehand: on the recorded
@@ -1030,7 +1087,7 @@ mod tests {
         let mut bad = Vec::new();
         for (i, m) in RECORDED.iter().enumerate() {
             for (users, clock) in [1, 4, 8, 16].into_iter().flat_map(|u| [(u, false), (u, true)]) {
-                let mean = |fixed: Option<usize>| mean_rate(m, users, fixed, m.kept[0], 600, clock);
+                let mean = |fixed: Option<usize>| mean_rate(m, users, fixed, m.kept[0], (1200, 192 / users as u64), clock);
                 let known: Vec<f32> = (0..=HEAD_GUESSES).filter(|k| k * users <= head_places(users)).map(|k| mean(Some(k))).collect();
                 let (best, own) = (known.iter().copied().fold(0.0, f32::max), mean(None));
                 println!("model {i}, {users} users, a falling clock {clock}: {:.3} of the best of {known:?}", own / best);
@@ -1042,6 +1099,58 @@ mod tests {
         assert!(bad.is_empty(), "{bad:?}");
     }
 
+    /// The first replies after a start, in which the choice is learnt and a plain step timed: no more than five parts in a hundred behind the best number of guesses known beforehand in their first 128 tokens,
+    /// and two in their first 512.
+    #[test]
+    fn the_first_replies_lose_little_to_the_steps_that_time_plain_ones() {
+        let mut bad = Vec::new();
+        for (i, m) in RECORDED.iter().enumerate() {
+            for (users, (tokens, least)) in [1, 4, 8, 16].into_iter().flat_map(|u| [(u, (128, 0.95)), (u, (512, 0.98))]) {
+                let mean = |fixed: Option<usize>| mean_rate(m, users, fixed, m.kept[0], (tokens, 400), false);
+                let best = (0..=HEAD_GUESSES).filter(|k| k * users <= head_places(users)).map(|k| mean(Some(k))).fold(0.0, f32::max);
+                let own = mean(None) / best;
+                println!("model {i}, {users} users, the first {tokens} tokens: {own:.3} of the best");
+                if own < least {
+                    bad.push((i, users, tokens, own));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// Plain steps are timed among the head's rounds only while their time could change what is chosen: not where the head gains more than three times what that time has varied by, again once it gains no
+    /// more than that, and not for a size whose steps without a guess said what a plain one takes there.
+    #[test]
+    fn plain_steps_are_timed_again_only_where_the_gain_is_not_clear() {
+        let (mut w, mut p) = (HeadWorth::default(), Pace::of_heads());
+        // (`n` rounds of eight sequences, `made` tokens in each, with the trials asked for: a plain round takes 1000, four parts in a hundred more or less at every other one, and 1100 where it is waited for)
+        let run = |w: &mut HeadWorth, p: &mut Pace, users: usize, n: usize, made: usize| {
+            (0..n)
+                .filter(|_| {
+                    p.saw(2 * users, 1200);
+                    assert!(!w.saw(users, users, 1200, made, p));
+                    let trial = w.trial(users);
+                    if trial {
+                        w.saw_waited(users, 1100, p);
+                        [1000, 1040, 960].into_iter().for_each(|ns| assert!(!w.saw_plain(users, ns, p)));
+                    }
+                    trial
+                })
+                .count()
+        };
+        // (15 tokens in the time of 9.6: the one trial at the start is enough)
+        assert_eq!(run(&mut w, &mut p, 8, 10_000, 15), 1);
+        // (10 in that time are four parts in a hundred more: the trials come again, each after a longer while)
+        let narrow = run(&mut w, &mut p, 8, 10_000, 10);
+        assert!((4..=10).contains(&narrow), "{narrow} trials");
+        assert_eq!(run(&mut w, &mut p, 8, 10_000, 15), 0);
+        // (another size: its own trial where nothing is known of it, none where three steps ran no guess)
+        assert_eq!(run(&mut w, &mut p, 4, 1000, 8), 1);
+        (0..3).for_each(|_| w.saw_waited(16, 1100, &p));
+        assert_eq!(run(&mut w, &mut p, 16, 1000, 32), 0);
+        assert!(w.plain(16, &p).is_some_and(|t| (t / w.plain(8, &p).unwrap() - 1.0).abs() < 0.02), "{:?} against {:?}", w.plain(16, &p), w.plain(8, &p));
+    }
+
     /// A draft head costs next to nothing where its guesses are of no use: with a first guess kept 0, 20, 40 or 60 times in a hundred, the replies come no more than one part in a hundred slower than with
     /// plain steps launched ahead of each other, as recorded of the same two models with no head, for 1, 4, 8 and 16 users, with the GPU's clock steady and with one that falls under load.
     #[test]
@@ -1050,7 +1159,7 @@ mod tests {
         for (i, m) in RECORDED.iter().enumerate() {
             for (users, clock) in [1, 4, 8, 16].into_iter().flat_map(|u| [(u, false), (u, true)]) {
                 for kept in [0.0, 0.2, 0.4, 0.6] {
-                    let mean = |fixed: Option<usize>| mean_rate(m, users, fixed, kept, 3000, clock);
+                    let mean = |fixed: Option<usize>| mean_rate(m, users, fixed, kept, (4000, 96 / users as u64), clock);
                     let (plain, own) = (mean(Some(0)), mean(None));
                     println!("model {i}, {users} users, {kept} kept, a falling clock {clock}: {:.3} of the plain steps' tokens a ms", own / plain);
                     if own < 0.99 * plain {

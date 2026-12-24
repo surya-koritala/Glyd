@@ -6020,6 +6020,7 @@ impl<B: ModelStep> Sched<B> {
         // (its own time: from its launch, or from the landing of the step before it where it was launched ahead of that)
         let now = std::time::Instant::now();
         let took = now.duration_since(self.landed.map_or(f.t, |l| l.max(f.t)));
+        let waited = self.landed.is_none_or(|l| f.t >= l);
         self.landed = Some(now);
         let n_rows = f.rows.len();
         if self.trace {
@@ -6043,6 +6044,10 @@ impl<B: ModelStep> Sched<B> {
             0 if self.heads > 0 && plain => {}
             0 => self.pace.saw(heads(&f.rows), took),
             n => self.ahead.pass_took(n, took),
+        }
+        // (a step no sequence had a guess in says what a plain one takes at the most, whether it is a trial's first or came so by itself)
+        if self.heads > 0 && waited && n_rows > 0 && f.used == 0 && heads(&f.rows) == n_rows {
+            self.worth.saw_waited(n_rows, took, &self.pace);
         }
         // (a round's whole time, the host's part and the head's passes in it: from the landing before, of a step of the same kind)
         let round = self.round_from.take().filter(|r| r.1 == plain && f.used == 0).map(|r| now.duration_since(r.0).as_nanos() as u64);
