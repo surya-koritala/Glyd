@@ -1175,6 +1175,7 @@ pub fn run(a: &Args) -> Result<bool> {
         }
         if tally.failed.is_empty() {
             println!("all of the mixture-of-experts layer's stages within their bounds");
+            println!("calls that took a layer's experts in one launch: {}", crate::experts_core::taken());
         } else {
             println!("FAILED: {}", tally.failed.join("; "));
         }

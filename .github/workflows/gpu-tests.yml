@@ -175,6 +175,11 @@ jobs:
           # the step products; then as a layer is run, where the second products are the ones the prompt kernel takes)
           GLYD_GPU_MOE_SLOTS=1 "$E" moecheck --kernels
           "$E" moecheck --kernels
+      - name: A layer's experts in one launch give the step products' bits (random layers of ten shapes, 1 to 2,048 rows, even and uneven choices; experts_core.rs expertsbench)
+        if: matrix.part == 2 && inputs.scope == 'all'
+        run: |
+          set -e
+          "$E" expertsbench --no-speed
       - name: ${{ inputs.model }} end to end
         if: matrix.part == 2 && inputs.scope == 'all'
         run: |

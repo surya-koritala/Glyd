@@ -14,12 +14,12 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 /// The most rows of `Form::Few`. (A unit has 8 pairs of an expert at most, so an expert many rows choose is read once for each 8 of them.) On an L40S `Form::Many` was 9 to 11% slower at
 /// 4 and 8 rows, so that a decode step keeps a kernel of its own.
 pub const ROWS: usize = 16;
-/// The pairs an expert, on average over a layer's experts, up to which a pass of many rows takes `Form::Many`: as far as it was measured, and faster (32 to 171 pairs an expert, 256
-/// experts of 2048 by 512 and 48 of 1280 by 512 at 1,024 and 2,048 rows). The more pairs, the better the step products' prompt kernel does, which unpacks a weight once for 128 of them:
-/// an L4 is faster with it at 171 and slower at 85, so it has a bound of its own. Measured, not derived from the GPU's properties. (It is not the weighted rows leaving the L2 cache:
-/// the L4 gains where they do, 256 experts at 1,024 rows, and loses where they fit, 48 at 2,048.)
-const PAIRS_AN_EXPERT: usize = 171;
-const PAIRS_AN_EXPERT_L4: usize = 96;
+/// The pairs an expert, on average over a layer's experts, below which a pass of many rows takes `Form::Many`: as far as it was measured, and faster (up to 32 pairs an expert on 256
+/// experts of 2048 by 512 and 171 on 48 of 1280 by 512, at 2,048 rows, even choices and uneven ones). Measured on an RTX 4080 SUPER and an L40S, not derived from their properties.
+const PAIRS_AN_EXPERT: usize = 172;
+/// The same on an L4: where the step products' first goes to their prompt kernel, which unpacks a weight once for 128 pairs. Up to there one launch was the faster at every count
+/// measured; past it 7 to 9% slower at 107 pairs an expert spread evenly, and 2 to 10% faster at 107 uneven ones, 128 and 171 (whole layers, 48 experts of 1280 by 512).
+const PAIRS_AN_EXPERT_L4: usize = crate::fold::MOE_PROMPT_FROM[0] as usize;
 /// The shared memory of a block of `Form::Many`'s launch beside its own arrays: its sums (kernels/experts.cu: `part`, 8 of 64 rows by 24 pairs, fp32).
 const MANY_SHARED: u32 = 8 * 64 * 24 * 4;
 /// The matrix rows of a unit of `Form::Many`'s second product: a layer's width is a multiple of it.
@@ -71,7 +71,7 @@ fn forced() -> Option<bool> {
     }
 }
 
-/// The pairs an expert up to which a GPU of this code (`fold::gpu_code`) takes a pass of many rows in one launch; None: a class it was not measured on, which keeps the step products for
+/// The pairs an expert below which a GPU of this code (`fold::gpu_code`) takes a pass of many rows in one launch; None: a class it was not measured on, which keeps the step products for
 /// few rows and many. Measured: GeForce Ada (an RTX 4080 SUPER), an L4 and an L40S.
 fn pairs_an_expert(code: i64) -> Option<usize> {
     match code - 89 {
@@ -171,7 +171,7 @@ impl ExpertsCore {
     pub fn choice(up: &Pack, down: &Pack, experts: usize, act: i64, t: usize, k: usize) -> Result<Option<Form>> {
         let wanted = match forced() {
             Some(f) => f,
-            None => pairs_an_expert(crate::fold::this_gpu()?).is_some_and(|most| t <= ROWS || t * k <= most * experts),
+            None => pairs_an_expert(crate::fold::this_gpu()?).is_some_and(|most| t <= ROWS || t * k < most * experts),
         };
         if wanted {
             ExpertsCore::form(up, down, experts, act, t, k)
@@ -403,7 +403,39 @@ mod bench {
             println!("ok   {name}: 1024 and 2048 rows, even and uneven choices, the step products' bits");
         }
         println!("{seen} runs, every value the step products' bit for bit");
+        println!("{} calls of the router's logits for many tokens, every value the few tokens' kernel's bit for bit", router_held(dev, &mut r)?);
         Ok(())
+    }
+
+    /// The router's logits of many tokens by both kernels (`MoeKern::logits`): the experts, the tokens and the width fill the last block's lanes and do not.
+    fn router_held(dev: &Dev, r: &mut Rng) -> Result<usize> {
+        let kern = crate::moe::MoeKern::load(dev)?;
+        let mut seen = 0;
+        for (e, h) in [(256, 2048), (48, 1280), (61, 1288), (9, 264)] {
+            let w = Buf::new(e * h * 2)?;
+            w.write(0, &r.rows(e * h))?;
+            for t in [64, 65, 1000, 2048] {
+                let (x, out) = (Buf::new(t * h * 2)?, Buf::new(t * e * 4)?);
+                x.write(0, &r.rows(t * h))?;
+                let by = |many: bool| -> Result<Vec<u32>> {
+                    out.fill_async(0xFF, dev.stream)?;
+                    force(Some(many));
+                    // SAFETY: live device buffers of the sizes the kernel reads and writes.
+                    let ran = unsafe { kern.logits(dev.stream, x.ptr, h, w.ptr, out.ptr, t, e, h) };
+                    force(None);
+                    ran?;
+                    dev.sync()?;
+                    let mut got = vec![0u32; t * e];
+                    out.read(0, &mut got)?;
+                    Ok(got)
+                };
+                if by(false)? != by(true)? {
+                    return err(format!("the logits of {t} tokens over {e} experts, {h} wide: the two kernels' bits differ"));
+                }
+                seen += 1;
+            }
+        }
+        Ok(seen)
     }
 
     /// `choices` drawn one way.
@@ -774,8 +806,8 @@ mod tests {
     fn a_class_that_was_not_measured_keeps_the_step_products() {
         use crate::fold::{gpu_code, A10, GEFORCE, H100, L4, L40S};
         for (name, most) in [
-            ("NVIDIA GeForce RTX 4080 SUPER", Some(171)),
-            ("NVIDIA L40S", Some(171)),
+            ("NVIDIA GeForce RTX 4080 SUPER", Some(172)),
+            ("NVIDIA L40S", Some(172)),
             ("NVIDIA L4", Some(96)),
             ("NVIDIA L40", None),
             ("NVIDIA RTX 6000 Ada Generation", None),
