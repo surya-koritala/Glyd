@@ -1,13 +1,65 @@
-//! Qwen3.5's kernels (kernels/qwen35.cu) with typed launches: the gated delta rule, its convolution and gated norm, the zero-centered norms (`Kern35`), which the executor's
+//! Qwen3.5's kernels (kernels/qwen35.cu, delta.cu) with typed launches: the gated delta rule, its convolution and gated norm, the zero-centered norms (`Kern35`), which the executor's
 //! Qwen3.5 layout and Ibis run.
 
-use crate::dev::Dev;
+use crate::dev::{Buf, Dev};
 use crate::ffi::{Result, Stream};
 use crate::kern::norm_threads;
 use crate::launch;
 
 /// Bytes of dynamic shared memory gdn_chunk takes (kernels/qwen35.cu).
 const GDN_CHUNK_SMEM: u32 = (2 * 64 * 65 + 64 * 64 + 64 * 64 + 128 * 64 + 2 * 64) * 4;
+/// Those of the two-pass delta rule (kernels/delta.cu): `gdn_prep`, `gdn_scan`.
+const GDN_PREP_SMEM: u32 = 2 * 64 * 128 * 2 + (3 * 64 * 68 + 192) * 4;
+const GDN_SCAN_SMEM: u32 = (2 * 64 * 128 + 3 * 64 * 64 + 2 * 128 * 32 + 4 * 64 * 32) * 2 + 64 * 4;
+/// Tokens a chunk of the delta rule's chunked forms.
+const GDN_CHUNK: usize = 64;
+
+/// Whether a prompt's delta rule runs in two passes on a GPU of this code (`fold::gpu_code`): the classes both ways were measured on, where two passes took a
+/// third to a tenth of the time from 65 to 2,048 tokens and at every count of heads tried (`kcheck35` prints both). The other classes keep the one pass until
+/// they are measured: an L40, Ampere, Hopper, Blackwell. The two ways differ in the last bits, so this is a table: two GPUs of one class answer alike.
+pub fn two_passes(code: i64) -> bool {
+    use crate::fold::{GEFORCE, L4, L40S};
+    const ADA: i64 = 89;
+    [L4 + ADA, L40S + ADA, GEFORCE + ADA].contains(&code)
+}
+
+/// The two-pass delta rule's scratch, for a prompt's rows: a chunk and value head's T' (two bf16 parts) and M [64, 64] and its decays [64] fp32, then a chunk
+/// and key head's normed keys and queries bf16 [64, 128].
+pub struct GdnWs {
+    buf: Buf,
+    /// What it was made for: rows, key heads, value heads.
+    of: (usize, usize, usize),
+}
+
+impl GdnWs {
+    pub fn sized(nk: usize, nv: usize, rows: usize) -> Result<GdnWs> {
+        debug_assert!(nk > 0 && nv >= nk, "{nv} value heads to {nk} key heads (`lower::delta_heads`)");
+        Ok(GdnWs { buf: Buf::new(Self::room(nk, nv, rows).iter().sum())?, of: (rows, nk, nv) })
+    }
+
+    /// The bytes of its parts: T' (its two parts and M take as much each, three times this), the decays, the normed keys, the normed queries.
+    fn room(nk: usize, nv: usize, rows: usize) -> [usize; 6] {
+        let c = rows.div_ceil(GDN_CHUNK).max(1);
+        let (mat, keys) = (c * nv * GDN_CHUNK * GDN_CHUNK * 2, c * nk * GDN_CHUNK * 128 * 2);
+        [mat, mat, mat, c * nv * GDN_CHUNK * 4, keys, keys]
+    }
+
+    /// Whether it holds a call of `rows` rows and these heads.
+    fn holds(&self, nk: usize, nv: usize, rows: usize) -> bool {
+        rows <= self.of.0 && nk <= self.of.1 && nv <= self.of.2
+    }
+
+    /// Where its parts begin for a call of `rows` rows.
+    fn parts(&self, nk: usize, nv: usize, rows: usize) -> [u64; 6] {
+        let mut at = self.buf.ptr;
+        Self::room(nk, nv, rows).map(|b| {
+            let p = at;
+            at += b as u64;
+            p
+        })
+    }
+}
+
 /// Qwen3.5's kernels with typed launches.
 pub struct Kern35 {
     rmsnorm: crate::kt::rmsnorm1p,
@@ -17,6 +69,8 @@ pub struct Kern35 {
     rec: crate::kt::gdn_recurrent,
     rec_rows: crate::kt::gdn_recurrent_rows,
     chunk: crate::kt::gdn_chunk,
+    prep: crate::kt::gdn_prep,
+    scan: crate::kt::gdn_scan,
     gnorm: crate::kt::gated_norm,
     small: crate::kt::small_linear,
 }
@@ -24,8 +78,11 @@ pub struct Kern35 {
 impl Kern35 {
     pub fn load(dev: &Dev) -> Result<Kern35> {
         let chunk = dev.typed::<crate::kt::gdn_chunk>()?;
+        let (prep, scan) = (dev.typed::<crate::kt::gdn_prep>()?, dev.typed::<crate::kt::gdn_scan>()?);
         if !crate::dev::smem64() {
             chunk.allow_smem(GDN_CHUNK_SMEM)?;
+            prep.allow_smem(GDN_PREP_SMEM)?;
+            scan.allow_smem(GDN_SCAN_SMEM)?;
         }
         Ok(Kern35 {
             rmsnorm: dev.typed()?,
@@ -35,6 +92,8 @@ impl Kern35 {
             rec: dev.typed()?,
             rec_rows: dev.typed()?,
             chunk,
+            prep,
+            scan,
             gnorm: dev.typed()?,
             small: dev.typed()?,
         })
@@ -130,6 +189,38 @@ impl Kern35 {
         }
     }
 
+    /// `delta` in chunks for a prompt's n rows, in two passes where `ws` holds them: what does not depend on the state for every chunk at once, then the
+    /// chunks in order with the state, on the tensor cores. The same rule, its sums in another order.
+    ///
+    /// # Safety
+    /// As `rmsnorm`; `ws` in use by no other launch of another stream.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn delta_prompt(
+        &self,
+        s: Stream,
+        ws: Option<&GdnWs>,
+        xc: u64,
+        c: i32,
+        ba: u64,
+        sba: i32,
+        a_log: u64,
+        dt_bias: u64,
+        state: u64,
+        core: u64,
+        n: i32,
+        nk: i32,
+        nv: i32,
+    ) -> Result<()> {
+        let (rows, kh, vh) = (n as usize, nk as usize, nv as usize);
+        let Some(w) = ws.filter(|w| rows > GDN_CHUNK && w.holds(kh, vh, rows) && !crate::dev::smem64()) else {
+            return self.delta(s, true, xc, c, ba, sba, a_log, dt_bias, state, core, n, nk, nv);
+        };
+        let [th, tl, m, g, kn, qn] = w.parts(kh, vh, rows);
+        let chunks = rows.div_ceil(GDN_CHUNK) as u32;
+        launch!(self.prep, [chunks, nv as u32, 1], [256, 1, 1], smem GDN_PREP_SMEM, s; xc, c, ba, sba, a_log, dt_bias, n, nk, nv, th, tl, m, g, kn, qn)?;
+        launch!(self.scan, [nv as u32, 4, 1], [256, 1, 1], smem GDN_SCAN_SMEM, s; th, tl, m, g, kn, qn, xc, c, state, core, n, nk, nv)
+    }
+
     /// The gated norm of n rows of nv value heads, in place.
     ///
     /// # Safety
@@ -146,5 +237,28 @@ impl Kern35 {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn small_linear(&self, s: Stream, x: u64, xs: i32, w: u64, y: u64, ys: i32, m: u32, rows: i32, cols: i32) -> Result<()> {
         launch!(self.small, [m, (rows.max(1) as u32).div_ceil(8), 1], [256, 1, 1], s; x, xs, w, y, ys, rows, cols)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The classes both ways were measured on take the two passes, and every other keeps the one pass.
+    #[test]
+    fn a_class_nobody_measured_keeps_the_one_pass() {
+        let of = |cc, name| super::two_passes(crate::fold::gpu_code(cc, name));
+        for name in ["NVIDIA L4", "NVIDIA L40S", "NVIDIA GeForce RTX 4080 SUPER", "NVIDIA GeForce RTX 4090"] {
+            assert!(of((8, 9), name), "{name}");
+        }
+        for (cc, name) in [
+            ((8, 9), "NVIDIA L40"),
+            ((8, 9), "NVIDIA RTX 6000 Ada Generation"),
+            ((8, 0), "NVIDIA A100-SXM4-80GB"),
+            ((8, 6), "NVIDIA A10G"),
+            ((8, 6), "NVIDIA GeForce RTX 3090"),
+            ((9, 0), "NVIDIA H100 80GB HBM3"),
+            ((12, 0), "NVIDIA GeForce RTX 5090"),
+        ] {
+            assert!(!of(cc, name), "{name}");
+        }
     }
 }
