@@ -1315,7 +1315,7 @@ How the model is served, so that a client does not have to guess it (`info_versi
   some efforts (both `{}` where there is none: Requests, The chat template's arguments); `reasoning_budget`, the most tokens a reply's thinking may be where the request names
   no budget (`--reasoning-budget`; null: no bound); `max_logprobs` (version 8), the most likeliest tokens a place's log-probabilities may list
   (`--max-logprobs`, 20 unless set); `exact_replies` (version 13), whether a request's reply is the same bits alone, beside other requests and going on from the
-  cache (`--exact-replies`: Exact replies, below). The context is `limits.context_tokens`.
+  cache (`--exact-replies`: Exact replies, below); true only where the engine holds it. The context is `limits.context_tokens`.
 - `tool_calls.reader`: which reader takes the model's calls, by the markup its template writes (the table in Tool calls and thinking by family): `derived` (a row derived from the
   template: Qwen3, Qwen3.5 to Qwen4, Nemotron 3, GLM-5.3, DeepSeek-V4 and the others it reads), `hermes`, `ergo`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's), `inkling`
   (Inkling's blocks); null where the template has no tools or its calls are refused. `row` says whose row it is: `written` (the table's, where it says more than the derivation or
@@ -2011,6 +2011,10 @@ conversation's next turn, or is sent back to wait and run again (for room in the
 KV cache made smaller while another program wants the GPU's memory). It is one mode for every model, on one GPU or several, taken one of
 two ways by what the model is, and refused in words for the models neither way holds (below). It is off by default, and a server without it runs as
 it did.
+
+Where it is: on NVIDIA GPUs. The CPU backend and a Mac's GPU (Metal) do not have the mode: nothing there checks that a reply is the reply
+alone, so `serve` and `run` with it are refused before the model is loaded, with the backend's name and the setting to leave out. Versions up to
+v0.43.0 started there, said `Exact replies:` and answered `"exact_replies": true` in `/v1/glyd/info`.
 
 Who reads what: `serve` and `service` take the flag, the variable `GLYD_EXACT_REPLIES` (1, true, yes or on) and the config file's
 `exact_replies = true`, in `[global]` or a model's section, a flag over the variable and the variable over the file, as every setting
