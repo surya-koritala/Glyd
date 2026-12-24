@@ -822,8 +822,8 @@ impl Dyn {
 
     /// How many of the first of n rows of one sequence are a prompt's that read every token up to their own (`PickRun::whole`). They take plain attention, the kind's own
     /// for prompts, which reads the keys and values once for many rows, where the picks' kernel reads them again for each. By a row's position alone, so that a prompt read
-    /// in other pieces, or beside other sequences, has the same kernel for the same row. No row that decodes: each is its own sequence's, with nothing to share, and over
-    /// every token up to its own the picks' kernel adds up what plain attention's decode does, part for part. Nor in a captured graph, which runs again at other positions.
+    /// in other pieces, or beside other sequences, has the same kernel for the same row (kindcheck cuts one there). No row that decodes: each is its own sequence's, with
+    /// nothing to share. Nor in a captured graph, which runs again at other positions.
     fn whole_rows(&self, p: &Part, n: usize) -> usize {
         match &self.picks {
             Some(r) if !self.verifying.get() && !self.capturing.get() && !self.picked_decodes(p, n) => r.whole.saturating_sub(self.start.get()).min(n),
