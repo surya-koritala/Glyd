@@ -24,6 +24,7 @@
 use super::{head, op_rides, pools_ride, rides, rows, unverifiable_op, Draft, Dyn, ModelDesc, MtpFront, Op, Slot, SLOTS};
 use crate::dev::{copy_d2d_async, Buf};
 use crate::ffi::{err, Error, Result};
+use crate::gpu_ops::GpuOps;
 use crate::sched::{Followed, Following, ModelStep};
 
 /// A sequence's rows of a pass: its slot, their first row in the pass, the first one's position, and how many.

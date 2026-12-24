@@ -6479,9 +6479,10 @@ impl Dyn {
         // (each guess goes on from the state the one before left: the model's is put back for the round itself)
         let (state, w) = (dr.p.slot(Slot::Hid), dr.p.d.width(Slot::Hid) * 2);
         let r = Buf::new(w).and_then(|kept| {
-            copy_d2d_async(kept.ptr, state, w, self.dev.stream)?;
+            // SAFETY: both hold a state's bytes, and the last copy ends before `kept` goes.
+            unsafe { copy_d2d_async(kept.ptr, state, w, self.dev.stream)? };
             let seq = self.round_drafts(&dr, last)?;
-            copy_d2d_async(state, kept.ptr, w, self.dev.stream)?;
+            unsafe { copy_d2d_async(state, kept.ptr, w, self.dev.stream)? };
             self.dev.sync()?;
             Ok(seq[1..].to_vec())
         });

@@ -796,6 +796,7 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
         assert!(h.bytes > 300 << 20 && h.bytes < 640 << 20, "{} bytes", h.bytes);
         assert_eq!((with.context, with.kv, with.users), (without.context, without.kv, without.users), "{with:?} against {without:?}");
         assert!(with.text().contains("its draft model (") && !with.text().contains("draft head"), "{}", with.text());
+        assert!(with.json(&m).contains("\"draft_model\"") && !with.json(&m).contains("draft_head"), "{}", with.json(&m));
     }
     let one = plan(&["--users", "1", "--context", "8192"]);
     assert_eq!((one.draft, &one.head), (GEMMA_DRAFT_BYTES, &Head::None), "{one:?}");

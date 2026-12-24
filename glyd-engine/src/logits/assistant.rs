@@ -69,7 +69,6 @@ pub(super) fn load(dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
 /// the window its sliding layers read: read one a pass and all in one, and once more after a step whose rows carried guesses. Nine in ten of them are to be the same at least (a prompt read beside others may
 /// leave its last state another last bit, and the guesses of a random model are nearly ties now and then); and the same again when the sequences are read again. How many failed (1 or none).
 pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
-    use crate::conv::Gen;
     use crate::sched::{Followed, ModelStep, PrefillJob, Row};
     let k = crate::plan::HEAD_GUESSES;
     let o = DynOpts { chunk: 512, ctx: 1024, ..*o };

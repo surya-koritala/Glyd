@@ -1548,7 +1548,22 @@ fn split_sequences(rows: &[crate::logits::HeadRow], last_of: &[usize]) -> Vec<Se
 
 #[cfg(all(test, feature = "dev"))]
 mod tests {
-    use super::Kept;
+    use super::{left, reads_rings, state, Kept};
+    use crate::dynamic::{gemma4, Op, Slot};
+
+    /// Which draft model follows several sequences with no keys of its own: Gemma 4's, each of whose attentions reads a ring of the model's. Not one of which a layer writes keys, as every layer of the
+    /// model itself does.
+    #[test]
+    fn a_draft_model_follows_where_it_only_reads_the_models_keys() {
+        let c = crate::gemma4::ConfigG4::parse(crate::logits::GEMMA4_RANDOM_CONFIG, None, false).unwrap();
+        let mut d = gemma4::describe_draft(&c, &c);
+        assert!(reads_rings(&d) && !reads_rings(&gemma4::describe(&c)));
+        // (it goes on from the model's normed state, and leaves the next guess's where its own input is)
+        assert!(state(&d) == Slot::H && left(&d) == Slot::Hid);
+        let writes = d.layers.iter_mut().flatten().find_map(|op| if let Op::Attn(a) = op { Some(&mut a.writes) } else { None });
+        *writes.expect("an attention") = true;
+        assert!(!reads_rings(&d));
+    }
 
     /// The counts of a reply of seven tokens and the guesses made before each: a guess counts where it and those before it are the tokens written, the places without
     /// all their tokens after them left out, and a round goes on from the token after its kept guesses.

@@ -2900,16 +2900,17 @@ impl LoadPlan {
         if self.notes > 0 {
             plan["state_notes_bytes"] = self.notes.into();
         }
-        // (the draft head of a model that has one: the other plans read as they did before the field)
+        // (the draft head of a model that has one, or the draft model that follows a server's users: the other plans read as they did before the field)
+        let field = self.drafter().replace(' ', "_");
         match &self.head {
             Head::None => {}
             Head::Held(h) => {
-                plan["draft_head"] = serde_json::json!({"bytes": h.bytes, "guesses": h.guesses, "places": h.places, "place_bytes": h.place});
+                plan[&field] = serde_json::json!({"bytes": h.bytes, "guesses": h.guesses, "places": h.places, "place_bytes": h.place});
                 if let Some(ctx) = h.instead_of {
-                    plan["draft_head"]["context_without"] = ctx.into();
+                    plan[&field]["context_without"] = ctx.into();
                 }
             }
-            Head::Left(why) => plan["draft_head"] = serde_json::json!({"left_out": why}),
+            Head::Left(why) => plan[&field] = serde_json::json!({"left_out": why}),
         }
         plan.to_string()
     }
