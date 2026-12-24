@@ -2927,7 +2927,7 @@ impl Dyn {
             // (its graph and its own buffers selected: no wait where it is selected already, the sequences' steps before it waited for where not)
             self.select(rows[0].pages[0] as usize)?;
         }
-        let graph = one && self.graph.is_some() && !self.verifying.get();
+        let graph = one && self.one_graph().is_some() && !self.verifying.get();
         // (the pass's rows as `pass` has them: the leading rows of one token a sequence, which take one launch a layer through the rows' tables, and a step of nothing else
         // the graph of its padded rows)
         let room = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);

@@ -3890,6 +3890,11 @@ impl Dyn {
         self.graph.is_some()
     }
 
+    /// The selected sequence's graph of a step of one row where the step may replay it: a traced pass, and one with the graphs off, runs eager, launched ahead or not.
+    pub(super) fn one_graph(&self) -> Option<&Graph> {
+        self.graph.as_ref().filter(|_| !self.graphs_off.get() && !self.tracing())
+    }
+
     /// Whether the model's arithmetic simulates its release's quantizations (DeepSeek-V4's, `V4Dims::sim`); None for a model that has none to simulate.
     pub fn simulates(&self) -> Option<bool> {
         self.v4.as_ref().map(|v| v.dims.sim != crate::cpu_fp4::Sim::Off)
@@ -5464,8 +5469,8 @@ impl Dyn {
                     off += n * w;
                 }
             }
-            match &self.graph {
-                Some(g) if one && !self.graphs_off.get() && !self.tracing() => {
+            match self.one_graph() {
+                Some(g) if one => {
                     self.replay(g)?;
                     self.one_replays.set(self.one_replays.get() + 1);
                     self.rplayed.set(None);
@@ -6017,15 +6022,15 @@ impl Dyn {
         // SAFETY: live buffers; the graph was captured on them.
         unsafe {
             self.embed(&[token])?;
-            match &self.graph {
-                Some(g) if !self.graphs_off.get() && !self.tracing() => {
+            match self.one_graph() {
+                Some(g) => {
                     self.replay(g)?;
                     self.one_replays.set(self.one_replays.get() + 1);
                     self.rplayed.set(None);
                     self.dcalls.set(self.gcalls);
                     self.gap_end()?;
                 }
-                _ => self.forward(&self.big, 1, (st, st), 1)?,
+                None => self.forward(&self.big, 1, (st, st), 1)?,
             }
         }
         self.n += 1;
