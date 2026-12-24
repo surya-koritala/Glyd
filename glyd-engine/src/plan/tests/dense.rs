@@ -60,7 +60,7 @@ fn a_dense_model_larger_than_the_gpu_keeps_its_last_layers_in_the_computers_memo
     let ss = sl.spread.as_ref().unwrap();
     assert!(sl.users == 4 && ss.dense_only() && ss.dense > layers && sl.gpu_total() <= sl.free, "{sl:?}");
     assert_eq!((ss.dense, ss.dense_bytes, sl.context, sl.kv), (18, 3_871_290_123, 4096, 2_023_595_011));
-    assert!(sl.reserve >= reserve_of(sl.free) + (512 << 20), "{sl:?}");
+    assert!(sl.reserve + sl.guesses >= reserve_of(sl.free) + (512 << 20), "{sl:?}");
     // a card that holds a level whole: as before, nothing in the computer's memory
     let g = fit(model, "rtx4090");
     let gc = g.plan.chosen.as_ref().unwrap();

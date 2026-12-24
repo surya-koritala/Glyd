@@ -6,7 +6,8 @@
 //! more of them run at once there, and a row's last bits may turn on how many prompt rows its step holds.) `usercheck` holds its swapped requests to
 //! the bit only with prompts one a pass or with exact replies, and neither launches a step ahead.
 //!
-//! Two schedulers run on the one engine, the second with fewer requests: the copies of the second are waited for as the first's are (`Dyn::swap_strays`).
+//! Two schedulers run on the one engine, the second with fewer requests: the copies of the second are waited for as the first's are (`Dyn::swap_strays`). A third swaps nothing: its
+//! sequences sent back run again from their first token, as one with a token in the step in flight does under any mode (`Sched::preempt`), so that this way is tried in every run.
 use crate::conv::Gen;
 use crate::dynamic::Dyn;
 use crate::ffi::{err, Error, Result};
@@ -35,10 +36,13 @@ struct Ran {
     told: BTreeMap<u64, Told>,
     steps: Vec<StepMade>,
     swapped: u64,
+    /// Times one was sent back and not swapped: it ran again from its first token.
+    rerun: u64,
 }
 
-/// `n` requests on `e`, `users` of them running at once, by a scheduler of their own: the sequences by their number, the steps, and how many times one was swapped.
-fn swapped(e: &mut Dyn, users: usize, n: usize) -> Result<Ran> {
+/// `n` requests on `e`, `users` of them running at once, by a scheduler of their own that gives one sent back up as `mode` says: the sequences by their number, the steps, and how many times one
+/// was swapped, or ran again.
+fn squeezed(e: &mut Dyn, users: usize, n: usize, mode: SwapMode) -> Result<Ran> {
     let vocab = e.desc().vocab as u32;
     let Some((k, st)) = e.as_step(16)? else { return err("swapcheck: no scheduler's step") };
     if k < n {
@@ -46,7 +50,7 @@ fn swapped(e: &mut Dyn, users: usize, n: usize) -> Result<Ran> {
     }
     let st: &mut dyn ModelStep = st;
     let mut s = Sched::new(st, users).keeping(false).recording(true).overlapping(true);
-    s.set_swapping(SwapMode::Always);
+    s.set_swapping(mode);
     s.steps = Some(Vec::new());
     let lens = [9usize, 70, 23, 130, 41, 17, 33, 64, 65, 12, 100];
     let (mut live, mut round) = (Vec::new(), 0usize);
@@ -102,15 +106,25 @@ fn swapped(e: &mut Dyn, users: usize, n: usize) -> Result<Ran> {
     }
     // (the scheduler numbers the requests in the order they came)
     let told = by.into_iter().zip(live).map(|((id, logits), (_, prompt, tokens, _))| (id, Told { prompt, tokens, logits })).collect();
-    Ok(Ran { told, steps: s.steps.take().unwrap_or_default(), swapped: s.stats.swapped })
+    Ok(Ran { told, steps: s.steps.take().unwrap_or_default(), swapped: s.stats.swapped, rerun: s.stats.preempted - s.stats.swapped })
 }
 
-/// The same steps on `e`, whose pools hold every sequence whole: each sequence's choices, with their logits' bits.
-fn again(e: &mut Dyn, told: &BTreeMap<u64, Told>, steps: &[StepMade]) -> Result<BTreeMap<u64, Vec<(u32, u32)>>> {
+/// Each sequence's choices with their logits' bits, by their place in its reply.
+type Choices = BTreeMap<u64, BTreeMap<usize, (u32, u32)>>;
+
+/// The same steps on `e`, whose pools hold every sequence whole.
+fn again(e: &mut Dyn, told: &BTreeMap<u64, Told>, steps: &[StepMade]) -> Result<Choices> {
     let Some((_, st)) = e.as_step(16)? else { return err("swapcheck: no scheduler's step") };
     let mut slot: BTreeMap<u64, [i32; 1]> = BTreeMap::new();
-    let mut got: BTreeMap<u64, Vec<(u32, u32)>> = BTreeMap::new();
+    let mut got = Choices::new();
     for m in steps {
+        // (a sequence that runs again from its first token does so in an emptied slot. What the step in flight chose as it was sent back was not taken: the choice made again at that place counts)
+        for (id, ..) in m.jobs.iter().filter(|j| j.1 == 0) {
+            if let (Some(s), Some(of)) = (slot.get(id), told.get(id)) {
+                st.release(s)?;
+                st.prompt_len(s[0], of.prompt)?;
+            }
+        }
         for (id, upto) in m.rows.iter().map(|&(id, pos)| (id, pos + 1)).chain(m.jobs.iter().map(|&(id, start, n, _)| (id, start + n))) {
             let of = told.get(&id).ok_or_else(|| Error(format!("swapcheck: a step of sequence {id}, which no request is")))?;
             if !slot.contains_key(&id) {
@@ -129,9 +143,11 @@ fn again(e: &mut Dyn, told: &BTreeMap<u64, Told>, steps: &[StepMade]) -> Result<
             m.jobs.iter().map(|&(id, start, n, last)| PrefillJob { pages: &slot[&id], start, tokens: &told[&id].tokens[start..start + n], last }).collect();
         let l = st.launch(&rows, &jobs)?;
         let (rows, ends) = st.finish(l)?;
-        let ends = m.jobs.iter().zip(ends).filter_map(|(j, s)| s.map(|s| (j.0, s)));
-        for (id, s) in m.rows.iter().map(|r| r.0).zip(rows).chain(ends) {
-            got.entry(id).or_default().push((s.token, s.logit.to_bits()));
+        // (a row at a place chooses the token of the next, a prompt's last piece the one after it)
+        let ends = m.jobs.iter().zip(ends).filter_map(|(j, s)| s.map(|s| (j.0, j.1 + j.2, s)));
+        for (id, next, s) in m.rows.iter().zip(rows).map(|(r, s)| (r.0, r.1 + 1, s)).chain(ends) {
+            let at = next.checked_sub(told[&id].prompt).ok_or_else(|| Error(format!("swapcheck: sequence {id} chose a token at {next}, inside its prompt")))?;
+            got.entry(id).or_default().insert(at, (s.token, s.logit.to_bits()));
         }
     }
     let used: Vec<i32> = slot.values().map(|s| s[0]).collect();
@@ -140,12 +156,12 @@ fn again(e: &mut Dyn, told: &BTreeMap<u64, Told>, steps: &[StepMade]) -> Result<
 }
 
 /// The replies of `told` that `got` does not hold to the bit: which, and at which of their tokens first.
-fn other(told: &BTreeMap<u64, Told>, got: &BTreeMap<u64, Vec<(u32, u32)>>) -> Vec<(u64, usize)> {
-    let none = Vec::new();
+fn other(told: &BTreeMap<u64, Told>, got: &Choices) -> Vec<(u64, usize)> {
+    let none = BTreeMap::new();
     told.iter()
         .filter_map(|(id, t)| {
             let (g, reply) = (got.get(id).unwrap_or(&none), &t.tokens[t.prompt..]);
-            let at = (0..reply.len()).find(|&i| g.get(i) != Some(&(reply[i], t.logits[i])));
+            let at = (0..reply.len()).find(|&i| g.get(&i) != Some(&(reply[i], t.logits[i])));
             at.map(|i| (*id, i))
         })
         .collect()
@@ -158,16 +174,20 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     std::env::set_var("GLYD_ENGINE_PAGES", FEW);
     let mut e = random_dyn_at(case, level, level_layout(level)?, "swapcheck", None)?;
     let (mut ran, mut before) = (Vec::new(), 0);
-    for n in [2 * users, 2 * users - users / 2] {
-        let r = swapped(&mut e, users, n)?;
+    for (n, mode) in [(2 * users, SwapMode::Always), (2 * users - users / 2, SwapMode::Always), (2 * users - users / 4, SwapMode::Never)] {
+        let r = squeezed(&mut e, users, n, mode)?;
         let beside = e.swaps_beside() - before;
         before += beside;
         println!(
-            "{case} at {level}: {n} requests, {} steps; swapped {} times, {beside} of them copied back while a step or a copy of block tables was queued",
+            "{case} at {level}: {n} requests, {} steps; swapped {} times, {beside} of them copied back while a step or a copy of block tables was queued; run again from the first token {} times",
             r.steps.len(),
-            r.swapped
+            r.swapped,
+            r.rerun
         );
-        if beside == 0 {
+        if mode == SwapMode::Never && r.rerun == 0 {
+            return err("swapcheck: no sequence ran again from its first token, so that way was not tried");
+        }
+        if mode == SwapMode::Always && beside == 0 {
             return err("swapcheck: no sequence came back while anything was queued, so the order of its table was not tried");
         }
         ran.push(r);
@@ -189,7 +209,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
             return err("swapcheck: a logit's last bit turned on purpose was not seen");
         }
     }
-    println!("{case} at {level}: {tokens} tokens of {replies} replies chosen again by the same steps where nothing was swapped, each with its logit; a last bit turned on purpose was seen");
+    println!("{case} at {level}: {tokens} tokens of {replies} replies chosen again by the same steps with room for every sequence, each with its logit; a last bit turned on purpose was seen");
     if !bad.is_empty() {
         return err(format!(
             "swapcheck: {} of {replies} replies are not the same steps' with nothing swapped (scheduler, reply, first token): {bad:?}",
