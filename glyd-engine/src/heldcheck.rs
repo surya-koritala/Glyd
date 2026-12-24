@@ -7,7 +7,7 @@
 //!     from the reply's end, however many rows are held there, and its reply is the one the same steps give on the second engine, with all that ran in them; where a row's bits do not turn on that (no experts, or
 //!     exact replies), the one the same passes give by hand as well;
 //!   - a request that begins as a running one does, from the states kept at a boundary that the running one's reply reached by a step;
-//!   - an engine whose guessed tokens ride in its steps: it holds no rows.
+//!   - an engine asked to guess ahead: it holds no rows where the guessed tokens ride in its steps, and holds them where it guesses for a reply alone.
 //!
 //! The first two are run once more on an engine that leaves out the oldest held row (GLYD_ENGINE_HELD=drop), a planted mistake, and have to differ then. Every line says what it tried (rows run
 //! again, states written, sequences swapped, prompt tokens found), and fails where that is nothing. `--plant drop`: every line on that engine; `--plant wide`: the last with two prompts in one
@@ -583,8 +583,8 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
             ),
         );
     }
-    // (an engine whose guessed tokens ride in its steps has a place for the states after each of them and holds no rows: where rows are held, no step has a guess to refuse. Exact replies are
-    // not guessed ahead)
+    // (an engine whose guessed tokens ride in its steps has a place for the states after each of them and holds no rows: where rows are held, no step has a guess to refuse. One whose operations
+    // take none in a step guesses for a reply alone, and its other steps hold rows. Exact replies are not guessed ahead)
     if !exact {
         std::env::set_var("GLYD_ENGINE_HELD", "1");
         std::env::remove_var("GLYD_ENGINE_PAGES");
@@ -592,7 +592,8 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         e.set_lookup(Some(crate::draft::PromptLookup::default())).map_err(Error)?;
         step(&mut e)?;
         let (rides, (holds, why)) = (e.drafts_several(), e.holds());
-        say(rides && !holds, format!("an engine whose guessed tokens ride in its steps ({rides}): states {why}"));
+        let how = if rides { "whose guessed tokens ride in its steps" } else { "that guesses ahead for a reply alone" };
+        say(rides != holds && e.drafts_alone(), format!("an engine {how}: states {why}"));
     }
     std::env::remove_var("GLYD_ENGINE_HELD");
     std::env::remove_var("GLYD_ENGINE_PAGES");
