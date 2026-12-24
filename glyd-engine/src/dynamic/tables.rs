@@ -11,6 +11,7 @@
 //! GLYD_TABLES=gpu or =host (a development build's, or `force` in a check) holds every such table on the GPU (a stored form as the bf16 it decodes to), or on
 //! the host.
 
+use super::held::HeldPart;
 use super::ngram::NgramRows;
 use super::{Dyn, ModelDesc, Op, Part};
 use crate::dev::{copy_d2h_async, copy_h2d_async, Pinned};
@@ -136,6 +137,7 @@ struct Piece {
     at: usize,
     stride: usize,
     form: Form,
+    held: Arc<HeldPart>,
 }
 
 /// How a member's rows are stored: bf16 as read, at 4 bits (`formats::nf4_row`), or FP8 with its block scales' tensor (its mapping and offset, the blocks' rows
@@ -143,7 +145,7 @@ struct Piece {
 enum Form {
     Bf16,
     Q4,
-    Fp8 { map: Arc<Mapping>, off: usize, block: [usize; 2], stride: usize },
+    Fp8 { map: Arc<Mapping>, off: usize, block: [usize; 2], stride: usize, held: Arc<HeldPart> },
 }
 
 impl Form {
@@ -214,8 +216,11 @@ impl HostTable {
                     if soff + rows.div_ceil(block[0]) * sstride > sm.len {
                         return err(format!("{sn}: past the end of {}", sf.path.display()));
                     }
-                    sm.random(soff, rows.div_ceil(block[0]) * sstride);
-                    (it.cols, Form::Fp8 { map: sm, off: soff, block, stride: sstride })
+                    let bytes = rows.div_ceil(block[0]) * sstride;
+                    sm.random(soff, bytes);
+                    let locked = sm.lock_range(soff, bytes, &format!("the scales of the table {name}"));
+                    let held = HeldPart::new(&sm, &sf.path, soff, bytes, locked);
+                    (it.cols, Form::Fp8 { map: sm, off: soff, block, stride: sstride, held })
                 }
                 None => return err(format!("{m}: {} {:?}, where a bf16 or FP8 table of {} columns is read by rows on the host", t.dtype, t.shape, it.cols)),
             };
@@ -226,11 +231,9 @@ impl HostTable {
             }
             map.random(off, rows * stride);
             // (the host tier's: locked in RAM where the load mode locks it, src/load_mode.rs)
-            map.lock_range(off, rows * stride, &format!("the table {name}"));
-            if let Form::Fp8 { map: sm, off: soff, block, stride: sstride } = &form {
-                sm.lock_range(*soff, rows.div_ceil(block[0]) * sstride, &format!("the scales of the table {name}"));
-            }
-            pieces.push(Piece { map, off, at, stride, form });
+            let locked = map.lock_range(off, rows * stride, &format!("the table {name}"));
+            let held = HeldPart::new(&map, &f.path, off, rows * stride, locked);
+            pieces.push(Piece { map, off, at, stride, form, held });
             at += rows;
         }
         if pieces.is_empty() || at > it.rows {
@@ -257,17 +260,31 @@ impl HostTable {
         }
         let p = &self.pieces[self.pieces.partition_point(|p| p.at <= r) - 1];
         p.map.will_need(p.off + (r - p.at) * p.stride, p.stride);
-        if let Form::Fp8 { map, off, block, stride } = &p.form {
+        if let Form::Fp8 { map, off, block, stride, .. } = &p.form {
             map.will_need(off + (r - p.at) / block[0] * stride, *stride);
         }
     }
 
-    /// Row `r` into `o`, bf16, where it (and its row of scales, where it has one) is in memory now (`Mapping::read_now`), or, to `wait` for, wherever it is
-    /// (`Mapping::read_waiting`): whether every value of it is finite; None where it was not read.
-    fn read(&self, r: usize, o: &mut [u8], wait: bool) -> Option<bool> {
+    /// Row `r` into `o`, bf16, where the blocks of the files it lies in are held in memory (src/dynamic/held.rs): whether every value of it is finite.
+    fn in_memory(&self, r: usize, o: &mut [u8]) -> Option<bool> {
         if r >= self.held {
             o.fill(0);
             return Some(true);
+        }
+        let p = &self.pieces[self.pieces.partition_point(|p| p.at <= r) - 1];
+        let q = p.held.bytes((r - p.at) * p.stride, p.stride)?;
+        let sc = match &p.form {
+            Form::Fp8 { block, stride, held, .. } => held.bytes((r - p.at) / block[0] * stride, *stride)?,
+            _ => &[],
+        };
+        Some(p.form.row(q, sc, o))
+    }
+
+    /// Row `r` into `o`, bf16, where it (and its row of scales, where it has one) is in memory now, held there or not (`Mapping::read_now`), or, to `wait` for,
+    /// wherever it is (`Mapping::read_waiting`): whether every value of it is finite; None where it was not read.
+    fn read(&self, r: usize, o: &mut [u8], wait: bool) -> Option<bool> {
+        if let Some(finite) = self.in_memory(r, o) {
+            return Some(finite);
         }
         let p = &self.pieces[self.pieces.partition_point(|p| p.at <= r) - 1];
         let at = p.off + (r - p.at) * p.stride;
@@ -278,7 +295,7 @@ impl HostTable {
         let mut q = vec![0u8; p.stride];
         let mut sc = Vec::new();
         let mut there = read(&p.map, at, &mut q);
-        if let Form::Fp8 { map, off, block, stride } = &p.form {
+        if let Form::Fp8 { map, off, block, stride, .. } = &p.form {
             sc.resize(*stride, 0u8);
             there = there && read(map, off + (r - p.at) / block[0] * stride, &mut sc);
         }
@@ -298,9 +315,18 @@ impl HostTable {
                 bad.fetch_min(ids[i], Ordering::Relaxed);
             }
         };
+        // (rows held in memory cost less to copy than threads to start: this thread copies them, up to the first that is not held)
+        let out = &mut out[..ids.len() * rb];
+        let mut first = 0;
+        for (i, o) in out.chunks_mut(rb).enumerate() {
+            let Some(finite) = self.in_memory(ids[i] as usize, o) else { break };
+            note(i, finite);
+            first = i + 1;
+        }
+        let ids = &ids[first..];
         let now = |i: usize, o: &mut [u8]| match self.read(ids[i] as usize, o, false) {
             Some(finite) => {
-                note(i, finite);
+                note(first + i, finite);
                 true
             }
             None => {
@@ -308,21 +334,21 @@ impl HostTable {
                 false
             }
         };
-        fill(&mut out[..ids.len() * rb], rb, now, |i, o| {
+        fill(&mut out[first * rb..], rb, now, |i, o| {
             // (a row the disk has just read, by a read again: `Mapping::read_waiting`; through the mapping where there are no such reads)
             if let Some(finite) = self.read(ids[i] as usize, o, true) {
-                return note(i, finite);
+                return note(first + i, finite);
             }
             match self.row(ids[i] as usize) {
                 Some((q, form, at)) => {
                     let sc = match form {
                         // SAFETY: the row's block row of scales, inside the scales' mapping (checked at `open`), read-only.
-                        Form::Fp8 { map, off, block, stride } => unsafe {
+                        Form::Fp8 { map, off, block, stride, .. } => unsafe {
                             std::slice::from_raw_parts((map.ptr as *const u8).add(off + at / block[0] * stride), *stride)
                         },
                         _ => &[],
                     };
-                    note(i, form.row(q, sc, o));
+                    note(first + i, form.row(q, sc, o));
                 }
                 None => o.fill(0),
             }
@@ -732,7 +758,7 @@ mod tests {
         );
     }
 
-    /// A table's rows are its file's bytes however they are had: from memory by the reads that do not wait, by the mapping where there are no such reads (another
+    /// A table's rows are its file's bytes however they are had: from the blocks held in memory, from memory by the reads that do not wait, by the mapping where there are no such reads (another
     /// system, a file system that takes none), and from the disk either way, more rows than one thread takes, rows asked for twice and zero rows among them.
     #[test]
     fn rows_are_the_file_s_bytes_from_memory_and_from_the_disk() {
@@ -750,7 +776,7 @@ mod tests {
         let file = std::fs::File::open(dir.join("model.safetensors")).unwrap();
         // (only pages the disk has are let go)
         file.sync_all().unwrap();
-        for (on_disk, waits) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (on_disk, waits, held) in [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (true, false, true)] {
             let table = HostTable::open(&ck, &it, &mut HashMap::new()).unwrap();
             if waits {
                 table.pieces.iter().for_each(|p| p.map.refuse_now());
@@ -760,13 +786,18 @@ mod tests {
             } else {
                 std::fs::read(dir.join("model.safetensors")).unwrap();
             }
+            // (the first member held in memory, the second not: a pass's rows of both)
+            if held {
+                table.pieces[0].held.hold_all();
+                assert!(table.in_memory(7, &mut vec![0u8; cols * 2]).is_some() && table.in_memory(rows - 1, &mut vec![0u8; cols * 2]).is_none());
+            }
             let mut got = vec![0xEEu8; ids.len() * cols * 2];
             table.gather(&ids, &mut got).unwrap();
             for (r, o) in ids.iter().zip(got.chunks(cols * 2)) {
                 let r = *r as usize * cols * 2;
                 assert!(
                     if r < bytes.len() { o == &bytes[r..r + cols * 2] } else { o.iter().all(|&x| x == 0) },
-                    "from the disk {on_disk}, waits {waits}: byte {r}"
+                    "from the disk {on_disk}, waits {waits}, held {held}: byte {r}"
                 );
             }
         }
@@ -826,6 +857,16 @@ mod tests {
         let mut waited = vec![0xEEu8; got.len()];
         table.gather(&ids, &mut waited).unwrap();
         assert!(waited == got);
+        // (and from the blocks held in memory)
+        for p in &table.pieces {
+            p.held.hold_all();
+            if let Form::Fp8 { held, .. } = &p.form {
+                held.hold_all();
+            }
+        }
+        waited.fill(0xEE);
+        table.gather(&ids, &mut waited).unwrap();
+        assert!(waited == got && ids.iter().all(|&r| table.in_memory(r as usize, &mut vec![0u8; cols * 2]).is_some()));
         let words = crate::weights::item_words(&ck, &it).unwrap();
         assert!(words.iter().flat_map(|w| w.to_le_bytes()).eq(want.iter().copied()));
         let odd = Item { members: vec!["u.weight".into()], rows, cols };
@@ -878,6 +919,16 @@ mod tests {
         let mut waited = vec![0xEEu8; got.len()];
         table.gather(&ids, &mut waited).unwrap();
         assert!(waited == got);
+        // (and from the blocks held in memory)
+        for p in &table.pieces {
+            p.held.hold_all();
+            if let Form::Fp8 { held, .. } = &p.form {
+                held.hold_all();
+            }
+        }
+        waited.fill(0xEE);
+        table.gather(&ids, &mut waited).unwrap();
+        assert!(waited == got && ids.iter().all(|&r| table.in_memory(r as usize, &mut vec![0u8; cols * 2]).is_some()));
         let e = table.gather(&[2, 5], &mut got[..2 * cols * 2]).unwrap_err().msg;
         assert!(e.contains("row 5") && e.contains("not finite"), "{e}");
         std::fs::remove_dir_all(&dir).ok();

@@ -352,6 +352,25 @@ impl Mapping {
     }
 }
 
+impl Mapping {
+    /// `random` taken back: what is read through these bytes is counted as used again.
+    pub fn ordinary(&self, offset: usize, len: usize) {
+        #[cfg(unix)]
+        {
+            const MADV_NORMAL: i32 = 0;
+            let start = offset / 4096 * 4096;
+            let end = (offset + len).min(self.len);
+            if end > start {
+                // SAFETY: a range inside the mapping, page aligned at its start; an advice only.
+                unsafe { madvise((self.ptr as *mut u8).add(start) as *mut c_void, end - start, MADV_NORMAL) };
+            }
+        }
+        // (Windows: no advice was given)
+        #[cfg(not(unix))]
+        let _ = (offset, len);
+    }
+}
+
 impl Drop for Mapping {
     fn drop(&mut self) {
         for (offset, len) in std::mem::take(self.locked.get_mut().unwrap_or_else(|e| e.into_inner())) {

@@ -2209,6 +2209,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         }
         (None, None) => unreachable!("a server listens on a socket or a port"),
     }
+    hold_tables(ui);
     // (#451: one turn for each engine: a server that slept with its weights off the GPU loads another in this one's place)
     let mut engine = Some(e);
     let (mut kept, mut first) = (None, Vec::new());
@@ -2264,6 +2265,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                     engine = Some(e);
                     rest.awake(t.elapsed());
                     ui.borrow_mut().line(&format!("Awake after {:.1} s.", t.elapsed().as_secs_f64()));
+                    hold_tables(ui);
                     server::sleep::tell(who, Ok(()));
                 }
                 Err(r) => {
@@ -2277,6 +2279,14 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             }
         }
         drop(files);
+    }
+}
+
+/// The model's tables read by rows brought into the computer's memory behind a server that is up, where it has the room (src/dynamic/held.rs), and what is
+/// said of it.
+fn hold_tables(ui: &RefCell<Ui>) {
+    if let Some(l) = crate::dynamic::held::begin(|l| eprintln!("glyd: {l}")) {
+        ui.borrow_mut().line(&l);
     }
 }
 

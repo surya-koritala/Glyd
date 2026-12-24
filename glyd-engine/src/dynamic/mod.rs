@@ -19,6 +19,7 @@ pub mod gemma4;
 pub mod glm;
 pub mod head;
 mod heads;
+pub mod held;
 pub mod hunyuan;
 pub mod images;
 #[cfg(feature = "dev")]

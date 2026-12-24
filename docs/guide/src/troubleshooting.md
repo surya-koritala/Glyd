@@ -66,6 +66,13 @@ These are exit 3 unless noted. The message says what to do; the usual ones:
 | `the Hugging Face Hub would not show X` (exit 1) | The name is wrong, or the model is gated or private. | Check the name (`ORG/NAME`). For a gated model, accept the licence and run `glyd login`. |
 | `X is a gated model on the Hugging Face Hub` (exit 1) | The Hub gives its files only to an account that has accepted its terms, and your token is not one (or no token is set). | Open the model's page signed in to the Hub and accept its terms (some models' authors grant access by hand: the page says when), then `glyd login` with a read token of that account. |
 
+## The server seems to use far more memory than its weights
+
+A model with tables read by rows (the n-gram tables of Qwen 4: 41 GB for Qwen 4 35B-A3B) keeps them in the computer's memory where there is room for all of them, and the
+start says so: "Its tables read by rows (38.1 GiB) are read into the computer's memory behind the start". `top` then shows them as the server's memory (RES, and
+SHR beside it). They are file pages: `free` still counts them as `available`, and the system hands them to any program that asks for memory; the server then
+reads its rows from the disk again. To keep more memory out of their reach, raise the margin: `glyd serve MODEL --host-margin 32` (GiB).
+
 ## Still stuck
 
 Run `glyd doctor` and `glyd preflight MODEL` and put what they print in an
