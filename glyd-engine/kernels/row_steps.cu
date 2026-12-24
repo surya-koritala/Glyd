@@ -1,7 +1,8 @@
 // The row kernels: a list of small steps (kernels/steps.h) run on every row of a call, whichever family's layer the row is of. `row_steps` takes any list: it reads the
 // list as it runs. The others are the same source compiled for one list each, for the lists a layer runs (the ROW_SUMS, ROW_LONG and ROW_EACH lines at the end); a launch
-// takes the compiled kernel by its list, which ends sooner than the one that reads it, and gives the same bits by either. A list that runs once a step is left to be read.
-// Included by engine.cu after moe.cu and mla.cu.
+// takes the compiled kernel by its list, and gives the same bits by either. Measured on one GPU of 58 multiprocessors, 1 to 16 rows: a compiled norm ends 0.6 to 7.9 us
+// sooner than a read one (1.8 in the middle), a compiled activation or add 0.4 to 2.3 (0.9 in the middle). A list that runs once a step is left to be read. Included by
+// engine.cu after moe.cu and mla.cu.
 //
 // Two shapes. A list with a norm needs the whole row in one block: a thread holds the row's values t, t + T, t + 2 T, ... (T threads a block), and adds their squares in
 // that order, then the block adds the threads' sums (`block_sum`); so T is part of what a norm's bits are, and the caller names it. A list without one takes any blocks:
@@ -294,6 +295,36 @@ __device__ __forceinline__ void row_each_t(const RowArgs& a) {
     a.per == 1 ? row_each_n<L, 1>(a) : row_each_n<L, 8>(a);
 }
 
+// A call of a value a thread whose rows are neither a plan's nor a cache's, the slots of F32 (a bit a slot) fp32: what the shortest lists do in a few rows. Such a block
+// ends before its instructions and arguments are all in the GPU's first caches, so what counts is how few of them it has: the rows' places are unsigned, and what the
+// general form asks of its arguments as it runs is known here as it is compiled. Measured on 58 multiprocessors, 1 to 16 rows: an add, a GELU's gate and a mean's SiLU end up
+// to 0.38 us sooner than by the general form (0.15 in the middle).
+template <class L, unsigned F32>
+__device__ __forceinline__ void row_one(const RowArgs& a) {
+    const unsigned c = blockIdx.y * blockDim.x + threadIdx.x, row = blockIdx.x;
+    if (c >= (unsigned)a.K) return;
+    const auto from = [&](unsigned k) { return (unsigned long long)row * (unsigned)a.mem[k].rs; };
+    float v[1], m[ST_READS][1];
+#pragma unroll
+    for (unsigned k = 0; k < ST_READS; k++) {
+        if (!L::reads(k)) continue;
+        if ((F32 >> k) & 1u) {
+            m[k][0] = static_cast<const float*>(a.mem[k].p)[from(k) + c];
+        } else {
+            m[k][0] = b2f(static_cast<const bf16*>(a.mem[k].p)[from(k) + c]);
+        }
+    }
+    v[0] = m[0][0];
+    row_fixed<L, 0>([&](unsigned b) {
+        const unsigned k = st_arg(b);
+        if (st_op(b) != ST_STORE) {
+            const RowMem& s = a.mem[k];
+            return st_values<1>(b, v, m, a.num, static_cast<const bf16*>(s.p) + (unsigned long long)row * (unsigned)s.rs);
+        }
+        static_cast<bf16*>(const_cast<void*>(a.mem[k].p))[from(k) + c] = f2b(v[0]);
+    });
+}
+
 // ---- the kernels --------------------------------------------------------------------------------------------------------------------------------------------------------
 // Any list: with a norm (grid rows x heads), without one (grid rows x blocks of `per` x 256 values).
 extern "C" __global__ void __launch_bounds__(1024) row_steps(RowArgs a) { row_sums_t<ListRead, 8>(a); }
@@ -307,6 +338,9 @@ extern "C" __global__ void __launch_bounds__(256) row_each(RowArgs a) { row_each
     extern "C" __global__ void __launch_bounds__(512) row_long_##LO##_##HI(RowArgs a) { row_sums_t<ListOf<0x##LO##ull, 0x##HI##ull>, 16>(a); }
 #define ROW_EACH(LO, HI) \
     extern "C" __global__ void __launch_bounds__(256) row_each_##LO##_##HI(RowArgs a) { row_each_t<ListOf<0x##LO##ull, 0x##HI##ull>>(a); }
+// ROW_ONE: a list of a decode step in the form of a call of few rows (`row_one`), with its fp32 slots.
+#define ROW_ONE(LO, HI, F32) \
+    extern "C" __global__ void row_one_##LO##_##HI##_##F32(RowArgs a) { row_one<ListOf<0x##LO##ull, 0x##HI##ull>, 0x##F32##u>(a); }
 ROW_SUMS(e2241b, 0)                 // NORM
 ROW_SUMS(e2251b, 0)                 // NORM_PLUS_ONE
 ROW_SUMS(e2441b0223, 0)             // ADD_NORM
@@ -334,3 +368,13 @@ ROW_EACH(e2b8, 0)                   // XIELU
 ROW_EACH(210, 0)                    // SILU
 ROW_EACH(2100109, 0)                // MEAN_SILU
 ROW_EACH(22240112, 0)               // SIGMOID_GATE
+ROW_ONE(223, 0, 0)                  // ADD
+ROW_ONE(223, 0, 2)                  // ADD, of an fp32 slot
+ROW_ONE(24724, 0, 6)                // GATED_ADD, its factors fp32
+ROW_ONE(e2240f, 0, 0)               // SILU_GATE
+ROW_ONE(e2240110, 0, 0)             // SILU_PRODUCT_GATE_ROUNDED
+ROW_ONE(e2240113, 0, 0)             // GELU_GATE_ROUNDED
+ROW_ONE(e215, 0, 0)                 // RELU2
+ROW_ONE(e2b8, 0, 0)                 // XIELU
+ROW_ONE(210, 0, 0)                  // SILU
+ROW_ONE(2100109, 0, 0)              // MEAN_SILU
