@@ -1010,7 +1010,8 @@ fn big_name(u: Unpacker) -> Option<&'static str> {
 /// The prompt kernel's plan for W [o, k] of layout `u` and `m` tokens on this GPU (mma_gemm_big_any, variant 0: blocks of 128 tokens by two row blocks, of 256 by
 /// one past 128 tokens where the last block of 256 is more than half full or past the layout's most, the 12-bit layout's 256 by two on an A100; on GeForce Ada
 /// stream-K): its kernel, launch and workspace (mma_gemm_grid_run, mma_gemm_big_run). None: no kernel of the layout.
-struct PromptRun {
+#[derive(Clone, Copy)]
+pub(crate) struct PromptRun {
     name: &'static str,
     grid: [u32; 3],
     threads: u32,
@@ -1070,6 +1071,58 @@ fn grid_run(tag: &str, (o, m): (i64, i64), variant: i32, twelve: bool, turing: b
     PromptRun { name: leaked(format!("fold_big_{tag}_{v}")), grid, threads, smem, splits, per, shared: false, bytes }
 }
 
+/// The parts K (`stages` of it) is cut in where a product has `blocks` blocks at one part and the GPU runs `cap` at once: the fewest whose blocks fill `full` of their
+/// last wave, else those that fill it most.
+fn parts_to_fill(blocks: i64, stages: i64, cap: i64, full: f64) -> i64 {
+    let (mut splits, mut best) = (1i64, 0f64);
+    for sp in 1..=(stages / 4).max(1) {
+        let n = blocks * sp;
+        let fill = n as f64 / (((n + cap - 1) / cap) * cap) as f64;
+        if fill > best + 1e-9 {
+            (best, splits) = (fill, sp);
+        }
+        if fill >= full {
+            break;
+        }
+    }
+    splits
+}
+
+/// The wide block of the prompt kernel that layout `u` has a kernel for, whatever the GPU (`wide_class` and `wide_pays` say where it is taken).
+#[cfg(feature = "dev")]
+fn wide_of(u: Unpacker) -> Option<i32> {
+    matches!(u, Unpacker::Tiered).then_some(WIDE)
+}
+
+/// The prompt product of W by `m` tokens in one shape of block whatever the GPU's class: the layout's wide one (`wide`) or 256 tokens by 64 rows, K in the parts the
+/// latter is cut in on this GPU, so that the two give the same bits. Its launches for `run_block`, and the workspace they take. None: the layout has no wide block, or
+/// the GPU has one shape of block alone. For `promptbench`.
+#[cfg(feature = "dev")]
+pub(crate) fn block_run(w: &Pack, m: i64, wide: bool) -> Result<Option<(PromptRun, usize)>> {
+    let (u, cc) = (unpacker(w)?, current_cc()?.1);
+    let (Some(tag), Some(v)) = (big_name(u), wide_of(u)) else { return Ok(None) };
+    if cc.0 < 8 {
+        return Ok(None);
+    }
+    let (o, stages) = (w.rows, w.cols / 64);
+    let narrow = grid_run(tag, (o, m), 2, false, false, (1, stages));
+    let (a_block, sms) = per_sm(narrow.name, narrow.threads, narrow.smem)?;
+    let splits = parts_to_fill(o / 64 * ((m + 255) / 256), stages, a_block * sms, 0.85);
+    let per = (stages + splits - 1) / splits;
+    let r = grid_run(tag, (o, m), if wide { v } else { 2 }, false, false, ((stages + per - 1) / per, per));
+    per_sm(r.name, r.threads, r.smem)?;
+    Ok(Some((r, r.bytes)))
+}
+
+/// The launches of a plan of `block_run`'s for W; false where they are refused.
+///
+/// # Safety
+/// As `linear`; `ws` holds the plan's bytes, and W and `m` are the plan's.
+#[cfg(feature = "dev")]
+pub(crate) unsafe fn run_block(r: PromptRun, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes): (u64, usize), cs: Stream) -> Result<bool> {
+    prompt_launch(r, unpacker(w)?, w, x, m, y, (ws, ws_bytes, 0), cs)
+}
+
 /// `even`: the whole matrix's rows, where K is cut alike in every unit of rows (`tile_parts`), in tiles of 128 tokens at any `m`.
 fn prompt_run(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<PromptRun>> {
     let Some(tag) = big_name(u) else { return Ok(None) };
@@ -1114,18 +1167,7 @@ fn prompt_run(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<
     }
     // K split so the blocks fill their last wave: the fewest splits that leave under 15% of it idle (25% with eight consumer warps), else the fullest
     let cap = per_sm_blocks * sms;
-    let (mut splits, mut best) = (1i64, 0f64);
-    for sp in 1..=(if parts.is_some() { 0 } else { (stages / 4).max(1) }) {
-        let nblocks = row_units * tiles * sp;
-        let fill = nblocks as f64 / (((nblocks + cap - 1) / cap) * cap) as f64;
-        if fill > best + 1e-9 {
-            (best, splits) = (fill, sp);
-        }
-        if fill >= if cw >= 8 { 0.75 } else { 0.85 } {
-            break;
-        }
-    }
-    let splits = parts.unwrap_or(splits);
+    let splits = parts.unwrap_or_else(|| parts_to_fill(row_units * tiles, stages, cap, if cw >= 8 { 0.75 } else { 0.85 }));
     let per = (stages + splits - 1) / splits;
     let splits = (stages + per - 1) / per;
     let run = |variant| grid_run(tag, (o, m), variant, twelve, cc.0 < 8, (splits, per));
@@ -3654,13 +3696,13 @@ pub fn wide_check(dev: &crate::dev::Dev) -> Result<(usize, Vec<String>)> {
         for (name, p) in test_packs(rows, cols, &mut next) {
             let Some(pb) = p.map(crate::weights::upload_packed).transpose()? else { continue };
             let u = unpacker(&pb.pack)?;
-            let (Unpacker::Tiered, Some(tag)) = (u, big_name(u)) else { continue };
+            let (Some(tag), Some(wide)) = (big_name(u), wide_of(u)) else { continue };
             let (o, stages) = (rows as i64, cols as i64 / 64);
             for (&m, splits) in ms.iter().flat_map(|m| [1, 3, 4].map(|q| (m, q))) {
                 let per = (stages + splits - 1) / splits;
                 let cut = ((stages + per - 1) / per, per);
                 let mut y = Vec::new();
-                for v in [2, WIDE] {
+                for v in [2, wide] {
                     let r = grid_run(tag, (o, m), v, false, false, cut);
                     per_sm(r.name, r.threads, r.smem)?;
                     let (ws, ws_bytes) = (Buf::new(r.bytes.max(16))?, r.bytes.max(16));

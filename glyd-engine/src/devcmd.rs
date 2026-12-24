@@ -122,6 +122,7 @@
 //!   glyd-engine kv12check [--dir DIR] [--case gemma4] [--level L] [--positions N] [--prompts K] [--prompt-tokens P] [--new T]   a model the executor runs (the case's random one, or DIR's) in bf16 pages and in the lossless 12-bit ones: the same bits (src/dynamic/kvpages.rs)
 //!   glyd-engine tpcheck DIR [--tp 0,0] [--split CUT] [--tokens 24] [--chunk 64] [--ctx 1024] [--users N] [--exact]   the model of DIR on one GPU, then with every layer across the GPUs of --tp (src/dynamic/tp.rs)
 //!                                                             --users N: N sequences at once as well, against one GPU's, and the passes and gathers of a decode step of them
+//!   glyd-engine promptbench [--shapes 30720x3840,...] [--m 380,1024,...] [--bits 11,4] [--mb 512] [--reps 20] [--rest 100]   a prompt's product on one random matrix by each way there is, ms, and the wide blocks' bits against the narrow one's (no model; src/promptbench.rs)
 //!   glyd-engine tpbench DIR --users 1,4,8 [--tp 0,1 | --one] [--steps 128] [--prompt-tokens 64] [--ctx 4096]   decode steps of that many sequences at once: ms a step, passes and gathers a step (src/dynamic/tp.rs)
 //!   glyd-engine plancheck [--models M,M,...] [--loads 1k:1,4k:1,8k:1,1k:8] [--users 8] [--ctx N] [--runs 3] [--out DIR] [--records FILE] [--predict-only]   the planner against what this machine measures (src/plancheck.rs)
 //!   glyd-engine ship MODEL LEVEL DIR [--steps fetch,pack,draft,verify,measure,quality,card,upload] [--usage FILE] [--repo glyd/NAME]   a Hugging Face model to its Glyd repo; a lossy pack is uploaded only with a quality card that says publish (src/ship.rs)
@@ -239,6 +240,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "glmfmtcheck" => glyd_engine::cpu_cb::check_formats(Path::new(a.need(1, "FIXTURE_DIR")?)),
         "cb2prefill" => glyd_engine::cb2_prefill::run(a),
         "skinnybench" => glyd_engine::skinny::run(a),
+        "promptbench" => glyd_engine::promptbench::run(a),
         "prodbench" => glyd_engine::dynamic::prodbench(a),
         "prodcheck" => glyd_engine::dynamic::prodcheck(a),
         "fp4bench" => glyd_engine::cpu_fp4::bench(&a),
