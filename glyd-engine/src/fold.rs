@@ -1746,6 +1746,12 @@ fn sm_count() -> Result<i64> {
     Ok((D::attribute(D::current_device()?, Attr::Sms)? as i64).max(1))
 }
 
+/// The CTAs a sequence of `pages` pages is split over where the grid has them (glyd_gpu_kernels.h plan_splits): one for every `ppc` pages, or `floor` where it has 4
+/// pages (one a warp) for each.
+pub(crate) fn kv_shares(pages: i64, ppc: i64, floor: i64) -> i64 {
+    ((pages + ppc - 1) / ppc).max(floor.min((pages + KV_NW - 1) / KV_NW)).max(1)
+}
+
 /// The most CTAs a (sequence, head) is split over (glyd_gpu_kv_decode_shares, kv_splits): enough for GLYD_KV_WAVES (6) waves of the machine of the kernel that
 /// loads a page ahead with the merge in it, at the batch rounded up to a power of two, capped by the longest sequence's pages (ppc_min a CTA, or the floor at 4 a
 /// warp).
@@ -1761,10 +1767,8 @@ pub fn kv_decode_splits(b: i64, h: i64, max_pages: i64) -> Result<Option<i64>> {
 pub(crate) fn decode_splits_on(b: i64, h: i64, max_pages: i64, at_once: i64, floor: i32) -> i64 {
     let waves = atoi(crate::tune!("GLYD_KV_WAVES")).filter(|w| (1..=64).contains(w)).unwrap_or(6) as i64;
     let bb = (b as u64).next_power_of_two() as i64;
-    let ppc = kv_ppc_min() as i64;
     let want = ((at_once * waves + bb * h - 1) / (bb * h)).max(1);
-    let cap = ((max_pages + ppc - 1) / ppc).max((floor as i64).min((max_pages + KV_NW - 1) / KV_NW)).max(1);
-    want.min(cap)
+    want.min(kv_shares(max_pages, kv_ppc_min() as i64, floor as i64))
 }
 
 /// Whether a development build asks for a decode kernel that is not folded (GLYD_KV_PIPE=1: the next page loaded ahead; GLYD_KV_FUSE=0: the merge a kernel of its own).

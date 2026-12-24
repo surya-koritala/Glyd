@@ -1,0 +1,1 @@
+- Decoding for several users at once is faster for models with sliding-window attention (Gemma 4 and others), the more so the longer the context the server is started with. Replies are the same.

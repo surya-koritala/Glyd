@@ -2043,6 +2043,10 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         }
         Err(err) => return fail(ui, &cannot(err)),
     };
+    // (exact replies asked for, and an engine that took neither way of holding them nor refused: not served with a promise no one keeps)
+    if crate::dynamic::exact() && crate::dynamic::exact_way_taken().is_none() {
+        return fail(ui, &exact_not_held("the engine this model runs on"));
+    }
     e.share_memory(1.0);
     if let Some(line) = e.drafting() {
         ui.borrow_mut().line(&line);
@@ -2120,10 +2124,10 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         if window < e.capacity() {
             ui.borrow_mut().line(&format!("A request holds up to {window} tokens of the {} of context: the GPU's memory holds no more for one.", e.capacity()));
         }
-        if crate::dynamic::exact() {
-            ui.borrow_mut().line(match crate::dynamic::exact_way_taken() {
-                Some(crate::dynamic::ExactWay::OneAPass) => EXACT_ONE_A_PASS,
-                _ => EXACT_ON,
+        if let Some(way) = crate::dynamic::exact_way_taken().filter(|_| crate::dynamic::exact()) {
+            ui.borrow_mut().line(match way {
+                crate::dynamic::ExactWay::OneAPass => EXACT_ONE_A_PASS,
+                crate::dynamic::ExactWay::Batched => EXACT_ON,
             });
         }
         if let Some(i) = &mut info {
@@ -2211,6 +2215,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         }
         (None, None) => unreachable!("a server listens on a socket or a port"),
     }
+    hold_tables(ui);
     // (#451: one turn for each engine: a server that slept with its weights off the GPU loads another in this one's place)
     let mut engine = Some(e);
     let (mut kept, mut first) = (None, Vec::new());
@@ -2266,6 +2271,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                     engine = Some(e);
                     rest.awake(t.elapsed());
                     ui.borrow_mut().line(&format!("Awake after {:.1} s.", t.elapsed().as_secs_f64()));
+                    hold_tables(ui);
                     server::sleep::tell(who, Ok(()));
                 }
                 Err(r) => {
@@ -2279,6 +2285,14 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             }
         }
         drop(files);
+    }
+}
+
+/// The model's tables read by rows brought into the computer's memory behind a server that is up, where it has the room (src/dynamic/held.rs), and what is
+/// said of it.
+fn hold_tables(ui: &RefCell<Ui>) {
+    if let Some(l) = crate::dynamic::held::begin(|l| eprintln!("glyd: {l}")) {
+        ui.borrow_mut().line(&l);
     }
 }
 
@@ -3189,6 +3203,10 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let most = sh.max_ctx.min(fam.max_ctx.unwrap_or(usize::MAX));
     // (a Mac's GPU where it runs the model at the level: the Metal backend, planned within the GPU's working-set limit)
     let metal = crate::plan::metal_choice(a, &c, crate::plan::HostWeights::of(layout, saved.is_some(), true))?;
+    // (exact replies: held by the engine for NVIDIA GPUs alone; refused here before anything is downloaded or packed)
+    if a.has("exact-replies") {
+        return Err(exact_not_held(if metal.is_some() { "the Metal backend" } else { "the CPU backend" }));
+    }
     let held = crate::plan::HostWeights::of(layout, saved.is_some(), metal.is_some());
     let free = crate::offload::host_memory().unwrap_or(8 << 30);
     let free = metal.as_ref().map_or(free, |g| crate::runtime::metal::budget(g, free));
@@ -3358,6 +3376,17 @@ fn cpu_level_line(level: &str, fit: &str) -> String {
 
 /// What a refusal of a model on the CPU backend says to do instead.
 const ANOTHER_ON_CPU: &str = "Run another model on the CPU, or this one on an NVIDIA GPU";
+
+/// `--exact-replies` (or its variable, or the config file's key) for a model on `backend`, which nothing holds to it: a refusal, never a server that says
+/// what no one checked.
+fn exact_not_held(backend: &str) -> Refusal {
+    Refusal::unsupported(
+        format!(
+            "exact replies (--exact-replies) are not held on {backend}: nothing there checks that a reply has the same bits beside other requests as alone"
+        ),
+        "Leave out --exact-replies (GLYD_EXACT_REPLIES, or exact_replies in the config file)",
+    )
+}
 
 /// `--lora` on the CPU backend, refused (`load_cpu`).
 const CPU_NO_ADAPTERS: &str = "--lora: the CPU backend runs no LoRA adapter yet (a request that named one would run the model without it)";
@@ -5708,6 +5737,35 @@ mod tests {
         // (without --lora the same arguments reach the model, which is not there)
         let r = load_cpu(&args(&["serve", "/nonexistent/model", "--device", "cpu"]), Layout::Tiered, "m", &ui).err().expect("no model");
         assert!(r.what != CPU_NO_ADAPTERS, "{r}");
+    }
+
+    /// Exact replies are held on NVIDIA GPUs alone: `--exact-replies` on the CPU backend, and on a Mac's GPU, is refused in words that name the backend and the
+    /// flag to leave out, for `serve` and `run`, before the model's weights are read. Before, the server started, said `Exact replies: a request's reply is the
+    /// same bits alone, beside other requests` and `/v1/glyd/info` said true, and nothing there held it.
+    #[test]
+    fn exact_replies_are_refused_where_nothing_holds_them() {
+        let ui = RefCell::new(Ui::silent());
+        let d = dir_with("exact-refused", DENSE);
+        let m = d.to_str().unwrap();
+        let c = model_config(m).unwrap();
+        for command in ["serve", "run"] {
+            for device in [&["--device", "cpu"][..], &[]] {
+                let plain = args(&[&[command, m][..], device].concat());
+                let asked = args(&[&[command, m, "--exact-replies"][..], device].concat());
+                let on = match crate::plan::metal_choice(&plain, &c, crate::plan::HostWeights::of(Layout::Tiered, false, true)).unwrap() {
+                    Some(_) => "the Metal backend",
+                    None => "the CPU backend",
+                };
+                assert!(device.is_empty() || on == "the CPU backend", "--device cpu is the CPU backend");
+                let r = load_cpu(&asked, Layout::Tiered, "m", &ui).err().expect("refused");
+                assert!(r.code == 3 && r.what.starts_with(&format!("exact replies (--exact-replies) are not held on {on}: ")), "{command} {device:?}: {r}");
+                assert!(r.fix.contains("Leave out --exact-replies") && r.fix.contains("GLYD_EXACT_REPLIES"), "{command} {device:?}: {r}");
+                // (without the flag the same arguments go on to the weights, which are not there)
+                let r = load_cpu(&plain, Layout::Tiered, "m", &ui).err().expect("no weights");
+                assert!(!r.what.contains("exact replies"), "{command} {device:?}: {r}");
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// `--cpu-threads N` is the CPU backend's thread count: a count that is no number of threads (0, a word) is refused in words before the model is

@@ -40,6 +40,8 @@ pub(super) struct LibDecode {
     pub splits: i64,
     ws: crate::dev::Buf,
     kinds: Vec<(usize, usize)>,
+    /// Each kind's splits: what a row of its window can use at most (`splits_of`).
+    grid: Vec<i64>,
     lens: Vec<crate::dev::Buf>,
     first: Vec<crate::dev::Buf>,
     /// The shapes its calls have (the workspace's: `calls_room`).
@@ -104,10 +106,18 @@ impl LibDecode {
         }
         let of_all = all.filter(|a| a.lib_decode()).map(AttnOp::kv_heads).chain(calls.iter().map(|c| c.1)).max().unwrap_or(1);
         let splits = lib.kv_decode_splits(1, of_all as i64, ctx.div_ceil(16) as i64)?;
+        let grid = kinds.iter().map(|k| Ok(splits.min(lib.kv_decode_splits(1, of_all as i64, pages_read(k.0, ctx) as i64)?))).collect::<Result<_>>()?;
         let ws = crate::dev::Buf::zeroed(calls_room(&calls, drows, splits, |b, h, g, d, s| lib.kv_decode_workspace(b, h, g, d, s))?)?;
         let lens = kinds.iter().map(|k| crate::dev::Buf::new(4 * rows * k.1)).collect::<Result<_>>()?;
         let first = kinds.iter().map(|k| crate::dev::Buf::new(4 * rows * k.1)).collect::<Result<_>>()?;
-        Ok(Some(LibDecode { splits, ws, kinds, lens, first, calls }))
+        Ok(Some(LibDecode { splits, ws, kinds, grid, lens, first, calls }))
+    }
+
+    /// The splits of a call's grid for attention of window `window` (0: every token). A sequence's own length says how many of them it uses (`plan_splits`), and those
+    /// past them are blocks that start and return: a window's row is given the few its pages can use, and not a whole context's. The parts a row's keys are cut into
+    /// are the same either way, and so are its bits.
+    pub fn splits_of(&self, window: usize) -> i64 {
+        self.kinds.iter().position(|k| k.0 == window).map_or(self.splits, |i| self.grid[i])
     }
 
     /// The bytes of its workspace.
@@ -123,6 +133,16 @@ impl LibDecode {
             self.ws = crate::dev::Buf::zeroed(need)?;
         }
         Ok(())
+    }
+}
+
+/// The most pages of 16 tokens a row reads in a context of `ctx` tokens: its window's (0: none, the whole context), which starts anywhere in a page.
+fn pages_read(window: usize, ctx: usize) -> usize {
+    let whole = ctx.div_ceil(16);
+    if window == 0 {
+        whole
+    } else {
+        whole.min((window + 15).div_ceil(16))
     }
 }
 
@@ -1194,7 +1214,7 @@ impl Dyn {
             x.qo,
             stride,
             (x.kc, x.vc, tab.0, tab.1 as i64, x.cap as i64),
-            (ld.lens[k].ptr + at, ld.first[k].ptr + at, (n * sp) as i64, ld.splits),
+            (ld.lens[k].ptr + at, ld.first[k].ptr + at, (n * sp) as i64, ld.splits_of(a.window)),
             (a.nk as i64, (a.nq / a.nk / sp) as i64, a.d as i64),
             (a.scale as f64, a.sbf16),
             x.out,
@@ -1873,11 +1893,12 @@ pub fn check() -> Result<bool> {
     Ok(ok)
 }
 
-/// `glyd-engine attndecode [--lens 64,170,1024,4096,16384] [--ctx 32768] [--reps 200]`: a decode row's attention over bf16 pages, microseconds a call, at gemma-4-12B's sliding
-/// layers (8 kv heads of 256, 16 query heads, a window of 1,024, the scores in bf16) and global ones (1 of 512, 16 query heads in two calls' 8) and the Qwen3.5 layout's (2 of 256,
-/// 8 query heads): the engine's parts kernel and its merge (the decode before the library's took these shapes) and the library's (glyd_gpu_kv_decode_bf16, with the plan the engine
-/// makes for a context of --ctx). Each a CUDA graph of --reps calls, as a step's graph runs them; and how many of the library's outputs are not the parts kernel's bits (their
-/// sums are in another order: some).
+/// `glyd-engine attndecode [--lens 64,170,1024,4096,16384] [--rows 1,4,16] [--ctx 32768] [--reps 200] [--mb 256] [--whole]`: the attention of a decode step's rows over bf16 pages,
+/// microseconds a call, at gemma-4-12B's sliding layers (8 kv heads of 256, 16 query heads, a window of 1,024, the scores in bf16) and global ones (1 of 512, 16 query heads in two calls' 8) and the Qwen3.5 layout's (2 of 256,
+/// 8 query heads) and a dense model's (8 of 128, 32 query heads): the engine's parts kernel and its merge (the decode before the library's took these shapes) and the library's (glyd_gpu_kv_decode_bf16, with the plan the engine
+/// makes for a context of --ctx; --whole: a window's grid as wide as the whole context's). Each a CUDA graph of --reps calls, as a step's graph runs them, over as many copies of the keys and values as make --mb megabytes, in turn,
+/// so that they are read from memory and not from L2; and how many of the library's outputs are not the parts kernel's bits (their sums are in another order: some), with a
+/// digest of the library's, which two builds' runs are compared by.
 #[cfg(feature = "dev")]
 pub fn time_decode(a: &crate::args::Args) -> Result<()> {
     use crate::dev::{Buf, Timer};
@@ -1885,19 +1906,23 @@ pub fn time_decode(a: &crate::args::Args) -> Result<()> {
     let (k, lib) = (KernAttn::load(&dev)?, crate::ffi::Lib::find()?);
     let s = dev.stream;
     let (ctx, reps) = (a.num("ctx", 32768usize)?, a.num("reps", 200usize)?);
-    let lens: Vec<usize> = a.flag("lens").unwrap_or("64,170,1024,4096,16384").split(',').filter_map(|x| x.trim().parse().ok()).filter(|&x| x >= 1).collect();
+    let list = |name: &str, or: &'static str| -> Vec<usize> {
+        a.flag(name).unwrap_or(or).split(',').filter_map(|x| x.trim().parse().ok()).filter(|&x| x >= 1).collect()
+    };
+    let (lens, rows, mb) = (list("lens", "64,170,1024,4096,16384"), list("rows", "1,4,16"), a.num("mb", 256usize)?);
     if std::env::var_os("GLYD_KV_FLOOR").is_none() {
         lib.kv_floor_set(super::kvpages::DECODE_FLOOR)?;
     }
     println!(
-        "{} (sm_{}{}): a decode row's attention over bf16 pages, a context of {ctx} planned, {reps} calls a graph (us a call)",
+        "{} (sm_{}{}): the attention of a decode step's rows over bf16 pages, a context of {ctx} planned, {reps} calls a graph (us a call)",
         dev.name, dev.cc.0, dev.cc.1
     );
     // (what, kv heads, head, query heads, window, the scores in bf16, the model's most kv heads: the engine plans its splits for them)
-    let shapes: [(&str, usize, usize, usize, usize, bool, usize); 3] = [
+    let shapes: [(&str, usize, usize, usize, usize, bool, usize); 4] = [
         ("gemma-4-12B sliding (8 x 256, 16 queries, window 1024)", 8, 256, 16, 1024, true, 8),
         ("gemma-4-12B global (1 x 512, 16 queries)", 1, 512, 16, 0, true, 8),
         ("the Qwen3.5 layout (2 x 256, 8 queries)", 2, 256, 8, 0, false, 2),
+        ("a dense model's (8 x 128, 32 queries)", 8, 128, 32, 0, false, 8),
     ];
     let mut seed = 0x2026_1123_0d0c_0001u64;
     let mut bits = |m: usize| -> Vec<u16> {
@@ -1913,39 +1938,44 @@ pub fn time_decode(a: &crate::args::Args) -> Result<()> {
     };
     for (what, nk, d, nq, window, sbf16, heads) in shapes {
         let (g, sp) = (nq / nk, (nq / nk).div_ceil(MAX_DG));
-        let splits = lib.kv_decode_splits(1, heads as i64, ctx.div_ceil(16) as i64)?;
-        for &len in &lens {
+        for (&len, &n) in lens.iter().flat_map(|l| rows.iter().map(move |n| (l, n))) {
+            // (planned for one row, as the engine plans: a sequence's bits do not depend on the batch)
+            let splits = lib.kv_decode_splits(1, heads as i64, pages_read(if a.has("whole") { 0 } else { window }, ctx) as i64)?;
             let blocks = len.div_ceil(16);
-            // (the pages in reverse order of the table's)
-            let tab: Vec<i32> = (0..blocks).map(|b| (blocks - 1 - b) as i32).collect();
+            // (each row's blocks in reverse order, the rows' dealt in turn, as sequences that grow together take them; a row of the table for each of the library's calls' parts)
+            let tab: Vec<i32> = (0..n * sp).flat_map(|r| (0..blocks).map(move |b| ((blocks - 1 - b) * n + r / sp) as i32)).collect();
+            let own: Vec<i32> = tab.chunks(blocks).step_by(sp).flatten().copied().collect();
             let up = |x: &[u16]| -> Result<Buf> {
                 let b = Buf::new(2 * x.len())?;
                 b.write(0, x)?;
                 Ok(b)
             };
-            let (qb, kb, vb) = (up(&bits(nq * d))?, up(&bits(blocks * 16 * nk * d))?, up(&bits(blocks * 16 * nk * d))?);
-            let (tb, pb) = (Buf::new(4 * blocks)?, Buf::new(4)?);
+            let kv = n * blocks * 16 * nk * d;
+            let copies = ((mb << 20) / (4 * kv)).clamp(1, 32);
+            let (qb, kh, vh) = (up(&bits(n * nq * d))?, bits(kv), bits(kv));
+            let caches: Vec<(Buf, Buf)> = (0..copies).map(|_| Ok((up(&kh)?, up(&vh)?))).collect::<Result<_>>()?;
+            let (tb, ob, pb) = (Buf::new(4 * tab.len())?, Buf::new(4 * own.len())?, Buf::new(4 * n)?);
             tb.write(0, &tab)?;
-            pb.write(0, &[(len - 1) as i32])?;
+            ob.write(0, &own)?;
+            pb.write(0, &vec![(len - 1) as i32; n])?;
             let first = if window > 0 { len.saturating_sub(window) } else { 0 };
-            let (lb, fb) = (Buf::new(4 * sp)?, Buf::new(4 * sp)?);
-            lb.write(0, &vec![len as i32; sp])?;
-            fb.write(0, &vec![first as i32; sp])?;
-            let part = Buf::zeroed(nq * SPLITS * (d + 2) * 4)?;
-            let ws_bytes = lib.kv_decode_workspace(sp as i64, nk as i64, (g / sp) as i64, d as i64, splits)?;
+            let (lb, fb) = (Buf::new(4 * n * sp)?, Buf::new(4 * n * sp)?);
+            lb.write(0, &vec![len as i32; n * sp])?;
+            fb.write(0, &vec![first as i32; n * sp])?;
+            let part = Buf::zeroed(n * nq * SPLITS * (d + 2) * 4)?;
+            let ws_bytes = lib.kv_decode_workspace((n * sp) as i64, nk as i64, (g / sp) as i64, d as i64, splits)?;
             let ws = Buf::zeroed(ws_bytes)?;
-            let (o_old, o_lib) = (Buf::zeroed(2 * nq * d)?, Buf::zeroed(2 * nq * d)?);
+            let (o_old, o_lib) = (Buf::zeroed(2 * n * nq * d)?, Buf::zeroed(2 * n * nq * d)?);
             let scale = 1f32;
             let x = AttnArgs {
                 qo: qb.ptr,
-                kc: kb.ptr,
-                vc: vb.ptr,
-                tab: tb.ptr,
-                cap: (blocks * 16) as i32,
+                tab: ob.ptr,
+                tstride: blocks as i64,
+                cap: (n * blocks * 16) as i32,
                 kpos: pb.ptr,
                 part: part.ptr,
                 d: d as i32,
-                n: 1,
+                n: n as i32,
                 nq: nq as i32,
                 nk: nk as i32,
                 window: window as i32,
@@ -1959,13 +1989,13 @@ pub fn time_decode(a: &crate::args::Args) -> Result<()> {
             };
             let stride = (nq * d / sp) as i64;
             // SAFETY: buffers made here of the sizes the kernels read and write, alive while the graphs run; read after a synchronize.
-            let old = || unsafe { k.decode(s, &AttnArgs { out: o_old.ptr, ..x }) };
-            let new = || unsafe {
+            let old = |i: usize| unsafe { k.decode(s, &AttnArgs { out: o_old.ptr, kc: caches[i % copies].0.ptr, vc: caches[i % copies].1.ptr, ..x }) };
+            let new = |i: usize| unsafe {
                 lib.kv_decode_bf16(
                     qb.ptr,
                     stride,
-                    (kb.ptr, vb.ptr, tb.ptr, 0, 0),
-                    (lb.ptr, fb.ptr, sp as i64, splits),
+                    (caches[i % copies].0.ptr, caches[i % copies].1.ptr, tb.ptr, blocks as i64, 0),
+                    (lb.ptr, fb.ptr, (n * sp) as i64, splits),
                     (nk as i64, (g / sp) as i64, d as i64),
                     (scale as f64, sbf16),
                     o_lib.ptr,
@@ -1974,24 +2004,31 @@ pub fn time_decode(a: &crate::args::Args) -> Result<()> {
                     s,
                 )
             };
-            let time = |f: &dyn Fn() -> Result<()>| -> Result<f64> {
-                let graph = dev.capture(|| (0..reps).try_for_each(|_| f()))?;
+            let time = |f: &dyn Fn(usize) -> Result<()>| -> Result<f64> {
+                let graph = dev.capture(|| (0..reps).try_for_each(f))?;
                 // SAFETY: the graph's buffers are alive (above).
                 unsafe { graph.launch(s)? };
                 dev.sync()?;
                 let t = Timer::new()?;
-                t.start(s)?;
-                unsafe { graph.launch(s)? };
-                Ok(t.stop(s)? as f64 * 1e3 / reps as f64)
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    t.start(s)?;
+                    unsafe { graph.launch(s)? };
+                    best = best.min(t.stop(s)? as f64 * 1e3 / reps as f64);
+                }
+                Ok(best)
             };
             let (t_old, t_new) = (time(&old)?, time(&new)?);
-            let (mut y, mut z) = (vec![0u16; nq * d], vec![0u16; nq * d]);
+            let (mut y, mut z) = (vec![0u16; n * nq * d], vec![0u16; n * nq * d]);
             o_old.read(0, &mut y)?;
             o_lib.read(0, &mut z)?;
             let differ = y.iter().zip(&z).filter(|(p, q)| p != q).count();
+            let digest = z.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &v| (h ^ v as u64).wrapping_mul(0x100_0000_01B3));
+            let read = 4 * n * nk * d * if window > 0 { len.min(window) } else { len };
             println!(
-                "{what}, {len:>6} tokens: parts kernel + merge {t_old:>7.2}; library ({splits} splits) {t_new:>7.2} ({:+.0}%); {differ} of {} outputs not the parts kernel's bits",
+                "{what}, {len:>6} tokens, {n:>2} rows: parts kernel + merge {t_old:>7.2}; library ({splits} splits) {t_new:>7.2} ({:+.0}%), {:.0} GB/s; {differ} of {} outputs not the parts kernel's bits; digest {digest:016x}",
                 100.0 * (t_new / t_old - 1.0),
+                read as f64 / t_new / 1e3,
                 y.len()
             );
         }
@@ -2051,6 +2088,29 @@ mod tests {
         for d in [64usize, 128, 256, 512] {
             assert_eq!(sl2((d as f32).powf(-0.5)), old(d as f64), "head {d}");
         }
+    }
+
+    /// A window's grid has every block a row of that window uses, whatever its length: the row's keys are cut into the parts a whole context's grid cuts them into.
+    #[test]
+    fn a_window_s_grid_cuts_a_row_as_the_whole_context_s() {
+        let floor = super::super::kvpages::DECODE_FLOOR as i64;
+        for (window, ctx) in [(1usize, 4096usize), (2, 4096), (64, 32768), (1000, 8192), (1024, 262144), (4096, 32768), (4096, 2048)] {
+            let most = pages_read(window, ctx);
+            let read = |len: usize| len.div_ceil(16) - len.saturating_sub(window) / 16;
+            let lens = 1..=ctx.min(3 * window + 64);
+            assert_eq!(lens.clone().map(read).max(), Some(most), "a window of {window} in {ctx} tokens");
+            // (a GPU so small that its waves and not the pages bound the grid, and larger ones)
+            for want in [3i64, 20, 639] {
+                let grid = |pages: usize| want.min(crate::fold::kv_shares(pages as i64, 16, floor));
+                for len in lens.clone() {
+                    let parts = crate::fold::kv_shares(read(len) as i64, 16, floor);
+                    assert_eq!(parts.min(grid(most)), parts.min(grid(ctx.div_ceil(16))), "{len} tokens, a window of {window} in {ctx}");
+                }
+            }
+        }
+        assert_eq!(pages_read(0, 32768), 2048);
+        // (Gemma 4's sliding layers: 65 pages at most, 17 blocks, where a context of 32,768 tokens gave the grid 128)
+        assert_eq!((pages_read(1024, 32768), crate::fold::kv_shares(65, 16, floor), crate::fold::kv_shares(2048, 16, floor)), (65, 17, 128));
     }
 
     /// Where a kind's q, k, v and gate are in the fused projection's rows: an in-query gate interleaved with the queries (the Qwen3.5 layout), an own gate after the

@@ -475,7 +475,7 @@ const PART: usize = 32 << 20;
 const PARTS: usize = 256 << 20;
 /// The most memory of the GPU's blocks are gathered in: as many parts as it holds, four at the most, and one of a model whose recurrent states are large (151 MB a
 /// sequence's of Qwen 3.8 27B). The plan has it: beside the most the executor's work was measured to hold (`DYNAMIC_WORK`).
-const GATHER: usize = 176 << 20;
+pub(super) const GATHER: usize = 176 << 20;
 const _: () = assert!(1_423_060_216 + GATHER as u64 <= crate::plan::DYNAMIC_WORK);
 
 /// The memory blocks go through on their way to the host (`Dyn::host_send`): memory of the GPU's that a step's blocks are gathered in (`gpu`, each as large as a

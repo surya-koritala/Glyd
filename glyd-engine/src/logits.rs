@@ -17,6 +17,7 @@ mod exact;
 mod guess_room;
 mod guesses;
 mod judge;
+mod promptlp;
 mod written;
 
 use crate::cpu_cb::Fmt;
@@ -30,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use judge::{first_apart, Hold, OPEN_PAST_16};
 pub(crate) use judge::{Hist, Judge, Judged};
+pub use promptlp::prompt_lp_check;
 
 pub const FORMAT: &str = "glyd-logits/1";
 /// The words of a case's engine that is not built yet (its fixture the CPU reference's): logitscheck skips its levels.
@@ -1566,6 +1568,10 @@ pub fn held_on_choices(
                     .map(|d| format!("indexer {} pools {:?} for {:?} ({:.1e})", d.layer, d.engine, d.reference, d.own_margin)),
             )
             .collect();
+        // (a long text's rows with no choice apart are not listed one by one)
+        if rows.len() > 64 && here.is_empty() {
+            continue;
+        }
         println!(
             "       row {i:2}: KL {:.2e} against the reference's own choices, {:.2e} against the engine's; {}",
             kl_of(o, g),
@@ -14085,151 +14091,6 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
         return err(format!("{fails} checks failed"));
     }
     println!("PASS samplecheck {case}: {users} requests, no row read on the host");
-    Ok(())
-}
-
-/// `promptlpcheck CASE [--tokens N] [--top K]` (development, #576: a prompt's log-probabilities against the CPU reference): the case's random model on the
-/// executor at the lossless level, one request through the scheduler that asks for its prompt's log-probabilities (`Params::prompt_logprobs`, the path
-/// `prompt_logprobs` takes on the server) with the scheduler recording the row each is read from. Held: one `Lp` for each of the prompt's tokens after the
-/// first, of that token; each within 1e-5 of the log-probabilities of the engine's own row (what `samplecheck` holds the GPU's to the host's by); the rows
-/// against the case's CPU f32 reference fed the same tokens (the first as its prompt, the rest a step each, as the scheduler reads them), within the kind's
-/// bound (`KIND_BOUND`, as `logitscheck` holds a row); and the same request again, its prompt then in the cache, the same log-probabilities to the bit, so
-/// that a text's sum is the same on a second run. Printed beside them: how far each token's log-probability is from the reference's own, the largest and the mean.
-pub fn prompt_lp_check(a: &crate::args::Args) -> Result<()> {
-    use crate::conv::Gen;
-    use crate::sampler::{logprobs_of, Lp, Params};
-    use crate::sched::{Ev, Reply, Sched, Submit};
-    let case = a.need(1, "CASE")?;
-    let (n, k): (usize, usize) = (a.num("tokens", 48usize)?, a.num("top", 5usize)?);
-    if n < 2 {
-        return err("promptlpcheck: --tokens of 2 at least (the first token has no log-probability)");
-    }
-    let Some(cpu) = find_case(case)?.cpu else { return err(format!("{case}: no CPU reference")) };
-    let dir = std::env::temp_dir().join(format!("glyd-promptlpcheck-{case}-{}", std::process::id()));
-    let ran: Result<usize> = (|| {
-        random_model(case, &dir)?;
-        let mut e = load_dyn(case, &dir, &dyn_opts(None), "penguin")?;
-        let p = token_list(n, e.desc().vocab, 0);
-        let Some((users, step)) = e.as_step(1)? else { return err(format!("{case}: no scheduler's step")) };
-        let mut s = Sched::new(step, users).recording_rows(true);
-        // one request for `p` with its prompt's log-probabilities: they, and the rows the scheduler read (the last is the reply's one token's)
-        let ask = |s: &mut Sched<_>| -> Result<(Vec<Lp>, Vec<Vec<f32>>)> {
-            let (tx, rx) = std::sync::mpsc::channel();
-            s.rows = Some(Vec::new());
-            s.submit(Submit {
-                prompt: p.clone(),
-                reply: Reply {
-                    params: Params { temperature: 0.0, prompt_logprobs: Some(k), ..Params::default() },
-                    max_new: 1,
-                    ignore_eos: true,
-                    logprobs: None,
-                    stop_ids: Vec::new(),
-                    progress: false,
-                    adapter: 0,
-                },
-                out: tx,
-                abort: Default::default(),
-                resumed: Default::default(),
-                cached: Default::default(),
-                created: Default::default(),
-                salt: 0,
-                pin: 0,
-                priority: 0,
-                key: 0,
-                images: Vec::new(),
-            });
-            while !s.idle() {
-                s.tick()?;
-            }
-            let mut lps = Vec::new();
-            loop {
-                match rx.recv().map_err(|_| Error("the scheduler dropped the sequence".into()))? {
-                    Ev::Lp(l) => lps.push(l),
-                    Ev::Token(_) | Ev::Progress(_) => {}
-                    Ev::End(f) => {
-                        f.map_err(|e| Error(e.msg))?;
-                        break;
-                    }
-                }
-            }
-            Ok((lps, s.rows.take().unwrap_or_default().into_iter().map(|r| r.1).collect()))
-        };
-        let (lps, rows) = ask(&mut s)?;
-        let (again, _) = ask(&mut s)?;
-        let mut fails = 0;
-        if lps.len() != n - 1 || rows.len() != n {
-            return err(format!("{case}: {} log-probabilities and {} rows for a prompt of {n} tokens ({} and {n} are to be)", lps.len(), rows.len(), n - 1));
-        }
-        if let Some(j) = (0..n - 1).find(|&j| lps[j].token != p[j + 1] || lps[j].top.len() != k) {
-            println!(
-                "FAIL place {}: the log-probability is token {}'s with {} likeliest, where the prompt's is {} and {k} were asked",
-                j + 1,
-                lps[j].token,
-                lps[j].top.len(),
-                p[j + 1]
-            );
-            fails += 1;
-        }
-        // each against the engine's own row
-        let off = |x: &Lp, y: &Lp| {
-            let tops = x.top.iter().zip(&y.top).map(|(u, v)| if u.0 == v.0 { (u.1 - v.1).abs() } else { f64::INFINITY }).fold(0f64, f64::max);
-            (x.logprob - y.logprob).abs().max(tops)
-        };
-        let own = (0..n - 1).map(|j| off(&lps[j], &logprobs_of(&rows[j], p[j + 1], k, None))).fold(0f64, f64::max);
-        let ok = own < 1e-5;
-        fails += !ok as usize;
-        println!(
-            "{} {} log-probabilities of the prompt's tokens, each with its {k} likeliest: {own:.2e} at most from the engine's own rows' (1e-5)",
-            if ok { "PASS" } else { "FAIL" },
-            n - 1
-        );
-        // the rows against the CPU reference's, and each token's log-probability beside the reference's own
-        let mut r = cpu(&dir)?;
-        r.reset()?;
-        r.prefill(&p[..1])?;
-        let mut want = vec![r.logits()?];
-        for &t in &p[1..n - 1] {
-            r.step(t)?;
-            want.push(r.logits()?);
-        }
-        let apart: Vec<f64> = (0..n - 1).map(|j| (lps[j].logprob - logprobs_of(&want[j], p[j + 1], 0, None).logprob).abs()).collect();
-        let want_rows = want.iter().map(|w| Row::from_logits(w)).collect::<Result<Vec<Row>>>()?;
-        let v = compare_rows(&want_rows, &KIND_BOUND, &rows[..n - 1]);
-        fails += !v.ok as usize;
-        println!(
-            "{} the rows they are read from against {} ({}): KL mean {:.3e}, max {:.3e}; the best token the reference's at {} of {} places with a clear lead; the prompt's tokens' log-probabilities {:.3e} from the reference's at most, {:.3e} on average",
-            if v.ok { "PASS" } else { "FAIL" },
-            r.describe(),
-            bound_words(&KIND_BOUND),
-            v.mean_kl,
-            v.max_kl,
-            v.top1.0,
-            v.top1.1,
-            apart.iter().cloned().fold(0f64, f64::max),
-            apart.iter().sum::<f64>() / apart.len() as f64
-        );
-        v.notes.iter().for_each(|x| println!("  {x}"));
-        // the same text again, its prompt in the cache: read whole again, the same bits, the same sum
-        let bits =
-            |l: &[Lp]| l.iter().map(|x| (x.token, x.logprob.to_bits(), x.top.iter().map(|&(t, y)| (t, y.to_bits())).collect::<Vec<_>>())).collect::<Vec<_>>();
-        let sum = |l: &[Lp]| l.iter().map(|x| x.logprob).sum::<f64>();
-        let ok = bits(&lps) == bits(&again);
-        fails += !ok as usize;
-        println!(
-            "{} a second run of the same text: {} log-probabilities, their sum {:.6} against the first's {:.6}",
-            if ok { "PASS" } else { "FAIL" },
-            again.len(),
-            sum(&again),
-            sum(&lps)
-        );
-        Ok(fails)
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    let fails = ran?;
-    if fails > 0 {
-        return err(format!("{fails} checks failed"));
-    }
-    println!("promptlpcheck {case}: PASS");
     Ok(())
 }
 

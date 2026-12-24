@@ -1803,11 +1803,12 @@ pub fn dynamic_work_for(users: usize, ctx: usize) -> u64 {
 
 /// The executor's work a plan holds whatever its users (#1081): the most it held of any model, 1,423,060,216 bytes (Qwen3.8-Flash-Next at hummingbird
 /// for 4 users of 32,768 tokens, RTX 4080 SUPER; Qwen4 at wren for 4 users of 4,096 on an L4, 1,409,085,736), rounded up to the half GiB, the reserve
-/// (`CONTEXT_FLOOR`) the margin, as for the plan's other parts. The rounding has room for the memory a server's blocks leave for the host tier through
-/// (`dynamic::kvhost`, 176 MiB at most), which was not among what was measured. The CUDA context, the kernels' code and cuBLAS's own workspace, which the
-/// engine does not count (364 MiB beside MiniCPM-V-4.7-1B's on an L4), are the reserve's: the probe a plan is made from finds the GPU's free memory with
-/// its context made. Before, the route kept 3 GiB less the reserve and a twentieth of the GPU's free memory (3,591,487,488 bytes on an L4), what it kept
-/// free beside the pools it made of the rest before the planner drove it and counted its keys and values apart.
+/// (`CONTEXT_FLOOR`) the margin, as for the plan's other parts. The rounding and those 4 users' own share have room for the memory a server's blocks
+/// leave for the host tier through (`dynamic::kvhost`, 176 MiB at most) and for the logits of a scored prompt's rows (`dynamic::score`, 40 MiB at most),
+/// which were not among what was measured. The CUDA context, the kernels' code and cuBLAS's own workspace, which the engine does not count (364 MiB
+/// beside MiniCPM-V-4.7-1B's on an L4), are the reserve's: the probe a plan is made from finds the GPU's free memory with its context made. Before, the
+/// route kept 3 GiB less the reserve and a twentieth of the GPU's free memory (3,591,487,488 bytes on an L4), what it kept free beside the pools it made
+/// of the rest before the planner drove it and counted its keys and values apart.
 pub const DYNAMIC_WORK: u64 = 3 << 29;
 
 /// An engine's work on a GPU for `users` sequences of `ctx` tokens: `floor`, the figure its path was measured at, or, where that is more, what the buffers of its steps come to by the model's
@@ -3847,7 +3848,7 @@ fn keep(w: &Watch, prompt: usize, first_s: f64, made: usize, decode_s: f64) {
 
 // ---- the command ------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-fn gb(b: u64) -> String {
+pub(crate) fn gb(b: u64) -> String {
     format!("{:.1} GiB", b as f64 / GIB)
 }
 

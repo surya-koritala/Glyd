@@ -392,6 +392,75 @@ fn as_many_as_pay(case: &str, e: &mut Dyn, prompts: &[Vec<u32>], adapters: u32, 
     Ok(fails)
 }
 
+/// Prompts whose log-probabilities are made in passes of their own (`ModelStep::score`), which are prompts like any other to the draft head: a request that asks for them and the next turn of its
+/// conversation, which does not, one after the other; then all of `prompts` at once, every second one asking. Held to the same requests with none that asks: the head lacks no row, and guesses the
+/// same, alone token for token where the rows' bits are their own (`one_exact`) and beside others nine times in ten after the same tokens. How many failed.
+fn after_scored_prompts(case: &str, e: &mut Dyn, prompts: &[Vec<u32>], k: usize, one_exact: bool) -> Result<usize> {
+    use crate::conv::Gen;
+    use crate::sched::{Reply, Sched};
+    let all = prompts.len();
+    let ask = |prompt: Vec<u32>, scored: bool| {
+        let params = crate::sampler::Params { temperature: 0.0, prompt_logprobs: scored.then_some(0), ..Default::default() };
+        (prompt, Reply { params, max_new: 24, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 })
+    };
+    let mut runs = Vec::new();
+    for asks in [false, true] {
+        let Some((slots, step)) = e.as_step(all)? else { return err(format!("{case}: no scheduler's step")) };
+        if let Err(why) = step.scores() {
+            return err(format!("{case}: no log-probabilities made in a prompt's own passes: {why}"));
+        }
+        let mut s = Sched::new(step, slots).keeping(true).recording(true);
+        s.heads_most(Some(k));
+        // (the blocks of the two parts are named in scopes of their own, so that the second reads every prompt whole; and in no other check's, for the states kept at a boundary are found by name: another
+        // check of the same prompts would compare those that these passes made)
+        let scope = 0x5c0 + 2 * asks as u64;
+        let first = replies_of(&mut s, &[ask(prompts[0].clone(), asks)], 0, scope)?.remove(0);
+        let turn: Vec<u32> = prompts[0].iter().chain(&first).chain(prompts[0].iter().take(5)).copied().collect();
+        let second = replies_of(&mut s, &[ask(turn, false)], 0, scope)?.remove(0);
+        let (alone, kept) = (s.guessed.replace(Vec::new()).unwrap_or_default(), s.stats.drafts);
+        let reqs: Vec<(Vec<u32>, Reply)> = prompts.iter().enumerate().map(|(u, p)| ask(p.clone(), asks && u % 2 == 0)).collect();
+        let once = replies_of(&mut s, &reqs, 0, scope + 1)?;
+        runs.push(([first, second], alone, kept, once, s.guessed.take().unwrap_or_default(), s.stats));
+        // (the slots this scheduler kept for a next turn are the next one's, which knows nothing of them)
+        drop(s);
+        crate::sched::ModelStep::release(e, &(0..slots as i32).collect::<Vec<_>>())?;
+    }
+    let (plain, scored) = (&runs[0], &runs[1]);
+    let same = scored.1.iter().zip(&plain.1).filter(|(a, b)| a == b).count();
+    let (of, lost) = (plain.1.len().max(scored.1.len()), plain.5.follow_lost + scored.5.follow_lost);
+    let word = match scored.0 == plain.0 && same == of {
+        _ if of == 0 || lost > 0 => "FAIL",
+        true => "PASS",
+        false if one_exact => "FAIL",
+        false => "COUNTED",
+    };
+    let mut fails = (word == "FAIL") as usize;
+    println!(
+        "{word} {case}: a prompt scored in its own passes, then the conversation's next turn: {same} of {of} rounds of guesses those with nothing scored, {} of {} kept, {} of {} with nothing scored; \
+         {lost} sequences whose rows the head lacked",
+        scored.2[2], scored.2[1], plain.2[2], plain.2[1]
+    );
+    if all > 1 {
+        let first: std::collections::HashMap<&[u32], u32> = plain.4.iter().map(|(read, toks)| (&read[..], toks[0])).collect();
+        let after: Vec<bool> = scored.4.iter().filter_map(|(read, toks)| Some(*first.get(&read[..])? == toks[0])).collect();
+        let (same, of) = (after.iter().filter(|&&x| x).count(), after.len());
+        let ok = of > 0 && 10 * same >= 9 * of && lost == 0;
+        fails += !ok as usize;
+        println!(
+            "{} {case}: {all} at once, {} of them scored: {same} of the {of} first guesses after the same tokens as with nothing scored are the same, {} of {} replies; {} of {} guesses kept, {} of {}",
+            if ok { "PASS" } else { "FAIL" },
+            all.div_ceil(2),
+            scored.3.iter().zip(&plain.3).filter(|(a, b)| a == b).count(),
+            all,
+            scored.5.drafts[2] - scored.2[2],
+            scored.5.drafts[1] - scored.2[1],
+            plain.5.drafts[2] - plain.2[2],
+            plain.5.drafts[1] - plain.2[1]
+        );
+    }
+    Ok(fails)
+}
+
 /// Each of the replies `got` is its own adapter's, guesses or not. `alone[a][u]` is prompt `u`'s reply by adapter `a` (0: the model's) asked alone with no guess, `together[a][u]` the one with every
 /// prompt at once by that adapter, and `own(u)` the adapter request `u` named. Where the steps' rows have the bits of their own passes (`held`) the reply is that one, token for token: the one alone for
 /// one request, the one together for several, whose prompts are read in one pass and round otherwise there than alone, with adapters or none. Beside that no reply follows another adapter's alone for
@@ -959,6 +1028,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     }
     drop(s);
     if let (By::Head(k), Some(dir)) = (who, dir) {
+        fails += after_scored_prompts(case, &mut e, &prompts, k, own_bits)?;
         fails += as_many_as_pay(case, &mut e, &prompts, 0, [own_bits, exact])?;
         // (and with adapters, whose steps are not launched ahead: the head guesses for their requests too, by the model's own matrices)
         let adapters = crate::loracheck::random_adapters(dir, &dir.join("adapters"), 2)?;
