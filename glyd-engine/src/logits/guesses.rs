@@ -870,7 +870,17 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         }
     }
     let bits = e.exact_rows_most();
+    let (places, experts) = (if headed { e.head_beside(users) } else { 0 }, e.has_experts());
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+    if headed && !step.head_alone() {
+        // (a head beside experts has a row for every guess the plan keeps a place for, in a step of all the users too; else within the rows that keep their bits)
+        let (rows, due) = (step.draft_rows(users, false).saturating_sub(users), if experts { places } else { places.min(bits.saturating_sub(users)) });
+        fails += (rows != due) as usize;
+        println!(
+            "{} {case}: a step of all {users} users has rows for {rows} guesses, where {due} are due and places are kept for {places}",
+            if rows == due { "PASS" } else { "FAIL" }
+        );
+    }
     let rides = headed || crate::sched::ModelStep::rides(&step).is_some();
     // (the replies at once are held where every row of their steps has the bits of its own pass, those of the guesses among them: a draft head beside experts may have more rows than that,
     // `draft_rows`. One reply alone never has: a row and its guesses are few)

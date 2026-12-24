@@ -231,7 +231,7 @@ impl Dyn {
 
     /// The most guesses that ride in a step of `users` sequences: as many as a plan has places for (`plan::head_places`; a development build's GLYD_ENGINE_GUESS_PLACES says how many), or all the head
     /// makes where they are fewer.
-    pub(super) fn head_beside(&self, users: usize) -> usize {
+    pub(crate) fn head_beside(&self, users: usize) -> usize {
         let places = crate::tune!("GLYD_ENGINE_GUESS_PLACES").and_then(|v| v.parse().ok()).unwrap_or(crate::plan::head_places(users));
         places.min(users * self.head_guesses_most())
     }
