@@ -13,37 +13,31 @@ __device__ __forceinline__ float warp_max(float v) {
 
 // ---- the linear-attention layer (Gated DeltaNet) ---------------------------------------------------------------------------------------
 // The causal depthwise convolution of kernel 4 over the first C channels of the rows x [n, xs], then SiLU (fp32, one rounding, as vLLM's): w [C, 4] (the oldest tap first),
-// st [3, C] the channel's last three inputs (the oldest first), read and left holding the last three of these rows; y [n, C]. A thread a channel.
+// st [3, C] the channel's last three inputs (the oldest first), read and left holding the last three of these rows; y [n, C]. A thread a channel and a run of `cut` rows (causal_conv.h).
 __device__ __forceinline__ float wval(bf16 v) { return b2f(v); }
 __device__ __forceinline__ float wval(float v) { return v; }
 
 template <typename W>
-__device__ __forceinline__ void conv_silu_of(const bf16* x, int xs, const W* w, bf16* st, bf16* y, int n, int C) {
+__device__ __forceinline__ void conv_silu_of(const bf16* x, int xs, const W* w, bf16* st, bf16* y, int run, int cut, int n, int C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const float w0 = wval(w[c * 4]), w1 = wval(w[c * 4 + 1]), w2 = wval(w[c * 4 + 2]), w3 = wval(w[c * 4 + 3]);
-    float s0 = b2f(st[c]), s1 = b2f(st[C + c]), s2 = b2f(st[2 * C + c]);
-    for (int t = 0; t < n; t++) {
-        const float xv = b2f(x[(size_t)t * xs + c]);
+    auto in = [&](int t) { return b2f(x[(size_t)t * xs + c]); };
+    causal_walk<3>(run, cut, n, 3, in, [&](int j) { return b2f(st[j * C + c]); }, [&](int j, float v) { st[j * C + c] = f2b(v); }, [&](int t, const float* s, float xv) {
         // (the reference's order: the taps oldest first, no fused multiply-add)
-        float acc = __fmul_rn(w0, s0);
-        acc = __fadd_rn(acc, __fmul_rn(w1, s1));
-        acc = __fadd_rn(acc, __fmul_rn(w2, s2));
+        float acc = __fmul_rn(w0, s[0]);
+        acc = __fadd_rn(acc, __fmul_rn(w1, s[1]));
+        acc = __fadd_rn(acc, __fmul_rn(w2, s[2]));
         acc = __fadd_rn(acc, __fmul_rn(w3, xv));
         y[(size_t)t * C + c] = f2b(acc / (1.f + expf(-acc)));
-        s0 = s1;
-        s1 = s2;
-        s2 = xv;
-    }
-    st[c] = f2b(s0);
-    st[C + c] = f2b(s1);
-    st[2 * C + c] = f2b(s2);
+    });
 }
 
-extern "C" __global__ void conv_silu(const bf16* x, int xs, const bf16* w, bf16* st, bf16* y, int n, int C) { conv_silu_of(x, xs, w, st, y, n, C); }
+// (grid C / 256 by the pass's runs)
+extern "C" __global__ void conv_silu(const bf16* x, int xs, const bf16* w, bf16* st, bf16* y, int n, int C, int cut) { conv_silu_of(x, xs, w, st, y, blockIdx.y, cut, n, C); }
 
 // conv_silu with fp32 weights (Kimi-K3 releases them so; each tap as it is).
-extern "C" __global__ void conv_silu_w32(const bf16* x, int xs, const float* w, bf16* st, bf16* y, int n, int C) { conv_silu_of(x, xs, w, st, y, n, C); }
+extern "C" __global__ void conv_silu_w32(const bf16* x, int xs, const float* w, bf16* st, bf16* y, int n, int C, int cut) { conv_silu_of(x, xs, w, st, y, blockIdx.y, cut, n, C); }
 
 // conv_silu of a step's rows that decode, a token of a sequence each (grid C / 256 by rows): row r's state at sts[r ss] (a table of addresses, as vLLM's conv_state_indices
 // pick a request's slot; 0: a padding row, whose output is zeroed and which reads and writes no state), its input row r of x, its output row r of y. Each row's arithmetic
@@ -57,7 +51,7 @@ __device__ __forceinline__ void conv_silu_rows_of(const bf16* x, int xs, const W
         if (c < C) y[(size_t)r * C + c] = f2b(0.f);
         return;
     }
-    conv_silu_of(x + (size_t)r * xs, xs, w, st, y + (size_t)r * C, 1, C);
+    conv_silu_of(x + (size_t)r * xs, xs, w, st, y + (size_t)r * C, 0, 1, 1, C);
 }
 
 extern "C" __global__ void conv_silu_rows(const bf16* x, int xs, const bf16* w, const unsigned long long* sts, int ss, bf16* y, int C) { conv_silu_rows_of(x, xs, w, sts, ss, y, C); }

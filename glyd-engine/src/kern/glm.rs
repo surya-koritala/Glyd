@@ -4,6 +4,7 @@
 
 use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Result, Stream};
+use crate::kern::causal_conv::conv_runs;
 use crate::launch;
 
 /// A Kimi delta head's channels (and the state's side), the residual streams (kernels/residual.cu's), the tokens of a chunk of the chunked delta rule and its dynamic shared memory in bytes (kernels/glm.cu).
@@ -82,7 +83,8 @@ impl KernGlm {
     /// As `streams`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn conv(&self, s: Stream, x: u64, xs: i32, w: u64, w32: bool, st: u64, y: u64, n: i32, c: i32) -> Result<()> {
-        launch!(if w32 { self.conv_w32.sig() } else { self.conv.sig() }, [(c as u32).div_ceil(256), 1, 1], [256, 1, 1], s; x, xs, w, st, y, n, c)
+        let (runs, cut) = conv_runs(n, 4);
+        launch!(if w32 { self.conv_w32.sig() } else { self.conv.sig() }, [(c as u32).div_ceil(256), runs, 1], [256, 1, 1], s; x, xs, w, st, y, n, c, cut)
     }
 
     /// `conv` of a step's `rows` rows that decode, a token of a sequence each: row r's state at the address `sts` holds at entry r ss (0: a padding row, its output zeroed).

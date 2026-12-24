@@ -5,6 +5,7 @@
 
 use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Result, Stream};
+use crate::kern::causal_conv::conv_runs;
 use crate::launch;
 
 /// The kernels' limits (kernels/nemotron.cu compiles them in): a Mamba-2 head's channels, the state a channel has, the tokens of a chunk of the chunked scan.
@@ -75,7 +76,8 @@ impl KernMamba2 {
     /// Live device buffers of the sizes the kernels read and write (their comments in kernels/nemotron.cu).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn conv(&self, s: Stream, x: u64, xs: i32, w: u64, bias: u64, st: u64, y: u64, n: i32, c: i32) -> Result<()> {
-        launch!(self.conv, [(c as u32).div_ceil(256), 1, 1], [256, 1, 1], s; x, xs, w, bias, st, y, n, c)
+        let (runs, cut) = conv_runs(n, 4);
+        launch!(self.conv, [(c as u32).div_ceil(256), runs, 1], [256, 1, 1], s; x, xs, w, bias, st, y, n, c, cut)
     }
 
     /// `conv` of `rows` sequences' rows, a token each: row r's state at the address `sts` holds at entry r ss (0: a padding row, its output zeroed).
