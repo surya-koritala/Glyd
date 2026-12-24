@@ -1,0 +1,1 @@
+- On a Mac's GPU a step that writes for several users takes less time: up to 48 rows go by kernels that decode a weight once for eight or sixteen of them, in groups that do not wait for one another. All of these kernels add in one order, so a token's products have the same bits whether it is alone or beside others.
