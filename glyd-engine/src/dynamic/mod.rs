@@ -40,6 +40,7 @@ pub(crate) use kvpages::room_of as kv12_room;
 #[cfg(feature = "dev")]
 pub(crate) use rows::batch_prefill;
 pub(crate) use rows::exact;
+pub(crate) use rows::exact_held;
 #[cfg(feature = "dev")]
 pub(crate) use rows::exact_refused;
 #[cfg(test)]

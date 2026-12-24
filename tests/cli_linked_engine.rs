@@ -147,6 +147,38 @@ fn the_help_the_man_page_and_the_flag_refusals_are_made_from_the_command_table()
     assert!(text(&o.stdout).starts_with("{\"models\":["), "{}", text(&o.stdout));
 }
 
+/// Exact replies are not held on the CPU backend: `serve` is refused before it listens, whichever way the setting is given (the flag, its variable, the config
+/// file), and `run` with the flag; the words name the backend and what to leave out. A model whose weights are not there: without the setting the refusal is
+/// another.
+#[test]
+fn exact_replies_on_the_cpu_are_refused_by_the_flag_the_variable_and_the_file() {
+    let d = install("exact");
+    let g = d.join("glyd");
+    let m = d.join("model");
+    fs::create_dir_all(&m).unwrap();
+    fs::write(
+        m.join("config.json"),
+        r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "head_dim": 16, "intermediate_size": 128, "vocab_size": 256, "rms_norm_eps": 1e-06, "rope_theta": 1000000, "max_position_embeddings": 2048,
+        "tie_word_embeddings": false}"#,
+    )
+    .unwrap();
+    let file = d.join("exact.toml");
+    fs::write(&file, "[global]\nexact_replies = true\n").unwrap();
+    let (m, file) = (m.to_str().unwrap(), file.to_str().unwrap());
+    let refused = |words: &[&str], env: &[(&str, &str)]| {
+        let o = run(&g, words, &d, &[&[("GLYD_OFFLINE", "1")][..], env].concat());
+        let said = format!("{}{}", text(&o.stdout), text(&o.stderr));
+        assert!(!o.status.success() && !said.contains("is served at"), "{words:?} {env:?}: {said}");
+        said.contains("exact replies (--exact-replies) are not held on the CPU backend") && said.contains("Leave out --exact-replies")
+    };
+    assert!(refused(&["serve", m, "--device", "cpu", "--exact-replies"], &[]));
+    assert!(refused(&["serve", m, "--device", "cpu"], &[("GLYD_EXACT_REPLIES", "1")]));
+    assert!(refused(&["serve", m, "--device", "cpu", "--config", file], &[]));
+    assert!(refused(&["run", m, "--device", "cpu", "--exact-replies", "--prompt", "hi"], &[]));
+    assert!(!refused(&["serve", m, "--device", "cpu"], &[]));
+}
+
 #[test]
 fn the_names_are_listed_and_an_update_that_cannot_be_fetched_says_why() {
     let d = install("names");
