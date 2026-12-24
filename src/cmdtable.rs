@@ -940,6 +940,8 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("dump"),
     DevFlag::value("eff"),
     DevFlag::switch("encode"),
+    DevFlag::switch("ended"),
+    DevFlag::switch("ends"),
     DevFlag::value("engine").but(&["packcheck"]),
     DevFlag::value("engines"),
     DevFlag::switch("errors"),

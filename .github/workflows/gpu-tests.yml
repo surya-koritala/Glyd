@@ -482,6 +482,10 @@ jobs:
           # (and with the way to the host busy at all times, where a conversation that comes back waits for its copies: with a sliding window, recurrent states, experts)
           for c in gemma4 qwen35 qwen35moe; do GLYD_ENGINE_KV_HOST_BUSY=1 GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1; done
           for c in gemma4 qwen35; do GLYD_ENGINE_KV_HOST_BUSY=1 GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1 --lookup; done
+          # (recurrent states: conversations that gave their slots up go on from the states after their last token, copied to the host and back, beside others; and a reply its
+          # end token ended, where the next step had run that token already)
+          for c in qwen35 kimi nemotron qwen35moe; do "$E" usercheck "$c" --ends --users 5; done
+          for c in qwen35 nemotron; do "$E" usercheck "$c" --ended --users 4; done
           # (a sliding window's blocks are written before they are read, where drafted conversations are cut back near their ends)
           for c in domynedge granite-swa; do "$E" usercheck "$c" --cut-back --users 2; done
           # (a model of the dynamic route with its layers cut into stages, as `run` cuts them over GPUs: both stages on this GPU, each its own thread, every pass's logits the

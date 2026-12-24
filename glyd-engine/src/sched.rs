@@ -359,8 +359,31 @@ pub trait ModelStep {
     /// named as they were: the tokens it then holds. Where the copies reach no further than it holds by name, the start it holds alone (`adopt`). None, the slot
     /// still empty and nothing changed: it has no room for the copies now beside what its sequences hold (a kept one's blocks are no one's to take until its slot is
     /// emptied): the caller gives room and asks again, or takes `adopt`.
-    fn adopt_host(&mut self, slot: i32, keys: &[u128], _blocks: &[(u128, Arc<crate::kv_host::HostBlock>)]) -> Result<Option<usize>> {
+    /// With `end` (`host_end_reach`'s, `keys` then all the full blocks before it): it goes on from the last token of that end, and holds as many tokens.
+    fn adopt_host(
+        &mut self,
+        slot: i32,
+        keys: &[u128],
+        _blocks: &[(u128, Arc<crate::kv_host::HostBlock>)],
+        _end: Option<crate::kv_host::ends::Held>,
+    ) -> Result<Option<usize>> {
         self.adopt(slot, keys).map(Some)
+    }
+    /// A slot step with recurrent states, as the finished sequence of `n` tokens in `slot` gives the slot up: what a later prompt that begins with all of them goes on from and finds by no
+    /// block's name (the states after the last token, and the last block where it is not full) copied to the host under `key`, for `host_spilled` to give. The slot may be emptied at
+    /// once. False: there is nothing of it to copy, or it cannot be copied.
+    fn host_end(&mut self, _slot: i32, _key: u128, _n: usize) -> Result<bool> {
+        Ok(false)
+    }
+    /// Whether a sequence can go on from `end`, with the blocks `host` gives by name copied back, after the start named `keys` (all the full blocks before the end): the indices among
+    /// `keys` of the blocks to copy back. None: some block of that start is nowhere.
+    fn host_end_reach<'a>(
+        &self,
+        _keys: &[u128],
+        _end: crate::kv_host::ends::Held,
+        _host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>,
+    ) -> Option<Vec<usize>> {
+        None
     }
     /// A slot step may copy a named block it lets go to the host later than it lets it go, before the step that writes over it and beside the steps it runs
     /// (the description executor's: src/dynamic/kvhost.rs), so that the request that took the block does not wait for the copy; `host_spilled` gives a block
@@ -373,7 +396,7 @@ pub trait ModelStep {
         false
     }
     /// The host tier let the blocks named `keys` go for room: a block of one of those names that the step holds, and held as on the host already (copied
-    /// back from it, or copied ahead), is copied again when it is let go.
+    /// back from it, or copied ahead), is copied again once a request has asked for it since.
     fn host_dropped(&mut self, _keys: &[u128]) {}
     /// The sequences that give their blocks up next, the first first (the scheduler's kept ones, the oldest first, then those writing their replies): a step
     /// that copies blocks to the host ahead of their going copies the ends of the first of these beside its steps, so that the prompt that takes their
@@ -1076,8 +1099,25 @@ impl ModelStep for &mut dyn ModelStep {
     fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
         (**self).host_reach(keys, host)
     }
-    fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, Arc<crate::kv_host::HostBlock>)]) -> Result<Option<usize>> {
-        (**self).adopt_host(slot, keys, blocks)
+    fn adopt_host(
+        &mut self,
+        slot: i32,
+        keys: &[u128],
+        blocks: &[(u128, Arc<crate::kv_host::HostBlock>)],
+        end: Option<crate::kv_host::ends::Held>,
+    ) -> Result<Option<usize>> {
+        (**self).adopt_host(slot, keys, blocks, end)
+    }
+    fn host_end(&mut self, slot: i32, key: u128, n: usize) -> Result<bool> {
+        (**self).host_end(slot, key, n)
+    }
+    fn host_end_reach<'a>(
+        &self,
+        keys: &[u128],
+        end: crate::kv_host::ends::Held,
+        host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>,
+    ) -> Option<Vec<usize>> {
+        (**self).host_end_reach(keys, end, host)
     }
     fn host_settle(&mut self, keys: &[u128]) -> Result<()> {
         (**self).host_settle(keys)
@@ -1461,6 +1501,8 @@ struct Seq {
     /// Exact replies and prompts one a pass (`Sched::replay`): the tokens it had written when it was sent back to run again, read again a step each after its prompt, each standing for its
     /// step's sample (not drawn, not sent, not counted: the request has them), so that their keys and values are a decode step's as they were. Empty otherwise.
     replay: VecDeque<u32>,
+    /// The token that ended its reply and is not of it (`accept`): the end-of-sequence token, or the one chosen as its request was given up.
+    ending: Option<u32>,
     /// The places of its tokens, for the lookup of its drafts, and what the tokens looked up were worth so far (`Sched::guess`).
     index: crate::draft::Index,
     trust: crate::draft::Trust,
@@ -1931,6 +1973,8 @@ pub struct Sched<B: ModelStep> {
     /// A slot step's finished sequences kept in their slots, the oldest first: neither free nor running. A request that begins with one's tokens goes on in its slot; a request that
     /// finds no free slot, or no room, has the oldest emptied.
     kept: VecDeque<Kept>,
+    /// Whether the ends of conversations that give their slots up go to the host tier (`keeping_ends`).
+    ends: bool,
     /// Whether finished sequences are kept (a slot step that `keeps`, unless `keeping(false)`).
     keep: bool,
     /// Exact replies (`ModelStep::exact`): a reply is the same bits alone, beside others and going on from the cache. The step computes a prompt's rows and the rows
@@ -2089,6 +2133,17 @@ struct HostTier {
     /// longer finds the name (`ModelStep::take_removed`), or, where the step still owes the block's copy then (`ModelStep::host_owes`), when it comes (`late`).
     named: std::collections::HashMap<u128, Named>,
     late: std::collections::HashMap<u128, Named>,
+    /// The ends of conversations on their way to the store (`ModelStep::host_end`), by their names.
+    ends: std::collections::HashMap<u128, crate::kv_host::ends::End>,
+}
+
+/// A start the host tier's blocks reach, weighed (`Sched::host_weigh`): the tokens the step would hold, the indices of the names whose blocks are copied back, the end of a conversation
+/// it goes on from (`kv_host::ends`; None: it ends with a full block), and whether the copy is priced under running those tokens again.
+struct Reach {
+    tokens: usize,
+    want: Vec<usize>,
+    end: Option<u128>,
+    paid: bool,
 }
 
 /// A slot step's named block, as the host tier keeps it (`HostTier::named`).
@@ -2167,6 +2222,7 @@ impl<B: ModelStep> Sched<B> {
             block: None,
             free: slots.map(|k| (0..k as i32).rev().collect()),
             kept: VecDeque::new(),
+            ends: crate::tune!("GLYD_ENGINE_KV_HOST_ENDS").is_none_or(|v| v != "0"),
             keep,
             exact,
             replay,
@@ -2275,7 +2331,7 @@ impl<B: ModelStep> Sched<B> {
                     self.be.host_spill(limit);
                 }
                 self.store.set_named_limit(limit);
-                self.host = Some(HostTier { bytes, rates: Default::default(), named: Default::default(), late: Default::default() });
+                self.host = Some(HostTier { bytes, rates: Default::default(), named: Default::default(), late: Default::default(), ends: Default::default() });
                 g.limit.store(limit, Relaxed);
                 return self;
             }
@@ -2515,11 +2571,34 @@ impl<B: ModelStep> Sched<B> {
         let all: Vec<(&[u32], u64, usize, bool)> = self.kept.iter().map(|k| (&k.tokens[..], k.salt, k.shared, free(k))).collect();
         let Some(i) = victim(&all).or_else(|| self.kept.iter().position(|k| Some(k.slot) != spare)) else { return Ok(false) };
         let k = self.kept.remove(i).expect("a kept sequence");
+        self.end_leaves(&k)?;
         self.be.release(&[k.slot])?;
         let free = self.free.as_mut().expect("a slot step");
         free.push(k.slot);
         free.sort_unstable_by(|a, b| b.cmp(a));
         Ok(true)
+    }
+
+    /// The finished sequence `k` is about to give its slot up. With the host tier on, a step whose model has recurrent states copies there what its next turn goes on from and finds by no
+    /// block's name (`kv_host::ends`), unless the tier has it (its slot was given up before, and it was only read since).
+    fn end_leaves(&mut self, k: &Kept) -> Result<()> {
+        if self.host.is_none() || !self.ends || self.be.snap_every() == 0 {
+            return Ok(());
+        }
+        let end = crate::kv_host::ends::End::of(block_root(k.salt), k.tokens.clone());
+        if self.store.peek(end.key).is_some() {
+            self.store.touch(end.key);
+        } else if self.be.host_end(k.slot, end.key, end.after())? {
+            self.host.as_mut().expect("on").ends.insert(end.key, end);
+        }
+        Ok(())
+    }
+
+    /// The scheduler with the ends of conversations that give their slots up kept in the host tier or not (kept by default, where the tier is on and the model has recurrent states): off for
+    /// a check of what blocks alone bring back.
+    pub fn keeping_ends(mut self, on: bool) -> Sched<B> {
+        self.ends = on;
+        self
     }
 
     /// A slot for a sequence of `tokens` in the scope `salt`, and the tokens of it the slot already holds.
@@ -2538,7 +2617,7 @@ impl<B: ModelStep> Sched<B> {
         // one has it.
         let names = self.names();
         // (with the host tier, what it holds of the start copied back where that pays: #569)
-        let by_name = if names { self.held_named(keys) } else { self.be.held_by_name(keys) };
+        let by_name = if names { self.held_named(salt, keys, head) } else { self.be.held_by_name(keys) };
         if let Some((n, i)) = best.filter(|&(n, i)| n >= KEEP_LEAST && 2 * n >= self.kept[i].tokens.len() && n >= by_name) {
             let slot = self.kept[i].slot;
             let held = self.be.resume(slot, n)?;
@@ -2596,11 +2675,11 @@ impl<B: ModelStep> Sched<B> {
                     if h > 0 {
                         self.be.release(&[slot])?;
                     }
-                    self.adopt_named(slot, keys, tokens)?
+                    self.adopt_named(slot, salt, keys, tokens)?
                 }
                 h => h,
             },
-            None if names => self.adopt_named(slot, keys, tokens)?,
+            None if names => self.adopt_named(slot, salt, keys, tokens)?,
             None => 0,
         };
         Ok(Some((slot, held)))
@@ -2856,6 +2935,7 @@ impl<B: ModelStep> Sched<B> {
             scoring,
             scored: own.then_some(0),
             replay: VecDeque::new(),
+            ending: None,
             index: Default::default(),
             trust: Default::default(),
             starts: Default::default(),
@@ -4223,6 +4303,11 @@ impl<B: ModelStep> Sched<B> {
     fn host_keep(&mut self) {
         let Some(h) = self.host.as_mut().filter(|_| self.free.is_some()) else { return };
         for (key, block) in self.be.host_spilled() {
+            if let Some(end) = h.ends.remove(&key) {
+                // (one the store has no room for goes, as a block does)
+                let _ = self.store.put_end(&end, block);
+                continue;
+            }
             let late = h.late.remove(&key);
             if self.store.contains(key) && !self.store.lacks_states(key, &block) {
                 self.store.touch(key);
@@ -4237,27 +4322,49 @@ impl<B: ModelStep> Sched<B> {
             }
         }
         // (a block that was owed and left without a copy after all: what it was named with goes too)
-        if h.late.len() > self.be.host_copies().map_or(0, |c| c.owed) {
+        let owed = self.be.host_copies().map_or(0, |c| c.owed);
+        if h.late.len() > owed {
             h.late.retain(|k, _| self.be.host_owes(*k));
+        }
+        if h.ends.len() > owed {
+            h.ends.retain(|k, _| self.be.host_owes(*k));
         }
     }
 
-    /// With the host tier on a slot step that finds blocks by name: the tokens of the start named `keys` the step would hold with the blocks the store holds copied
-    /// back (`ModelStep::host_reach`), and those blocks (their indices among `keys`), where that is more than the step holds by name now; and whether the copy is
+    /// With the host tier on a slot step that finds blocks by name: the start of the prompt that begins with `head` (its full blocks named `keys`, in the scope `salt`) the step would hold with
+    /// the blocks the store holds copied back (`ModelStep::host_reach`), or the end of a conversation it begins with all of where that is further and every block before it is on the GPU
+    /// or in the store (`kv_host::ends`, `ModelStep::host_end_reach`), where that is more than the step holds by name now (`Reach`); and whether the copy is
     /// priced under running their tokens again (`kv_host::pays`): the bytes the step says it moves, back and of the blocks the copies take the place of
     /// (`ModelStep::host_price`), at the rates its copies have gone at (`ModelStep::host_copies`), against the tokens the copy saves at the rate the prompt
     /// passes have run at. None: the host holds nothing more of it.
-    fn host_weigh(&self, keys: &[u128]) -> Option<(usize, Vec<usize>, bool)> {
-        let h = self.host.as_ref().filter(|_| self.free.is_some() && self.store.blocks() > 0)?;
+    fn host_weigh(&self, salt: u64, keys: &[u128], head: &[u32]) -> Option<Reach> {
+        let h = self.host.as_ref().filter(|_| self.free.is_some() && self.store.held() > 0)?;
         if keys.is_empty() {
             return None;
         }
-        let (n, want) = self.be.host_reach(keys, &|k| self.store.peek(k));
-        let gpu = self.be.held_by_name(keys);
-        if want.is_empty() || n <= gpu {
+        let host = |k: u128| self.store.peek(k);
+        let (mut n, mut want) = self.be.host_reach(keys, &host);
+        let (gpu, mut end, mut own) = (self.be.held_by_name(keys), None, 0);
+        for (key, tokens) in self.store.ends_of(block_root(salt), keys, head) {
+            let Some(block) = self.store.peek(key).filter(|_| tokens > n.max(gpu)) else { break };
+            let reach = self.be.host_end_reach(&keys[..tokens / PAGE], crate::kv_host::ends::Held { key, block, tokens }, &host);
+            if self.trace {
+                eprintln!(
+                    "sched {:.4} host tier: the end of a conversation after {tokens} tokens, its blocks {}",
+                    crate::monitor::clock(),
+                    if reach.is_some() { "held" } else { "gone" }
+                );
+            }
+            if let Some(w) = reach {
+                (n, want, end, own) = (tokens, w, Some(key), block.size() as usize);
+                break;
+            }
+        }
+        if n <= gpu || (want.is_empty() && end.is_none()) {
             return None;
         }
-        let (back, out) = self.be.host_price(keys, n).unwrap_or((want.len() * h.bytes, want.len() * h.bytes));
+        let (back, out) = self.be.host_price(&keys[..n / PAGE], n).unwrap_or((want.len() * h.bytes, want.len() * h.bytes));
+        let back = back + own;
         let rates = self.be.host_copies().map_or(h.rates, |c| c.rates);
         let copy = rates.secs(back, out);
         let paid = crate::kv_host::pays(copy, n - gpu, self.stats.pass_tokens, self.stats.pass_ns);
@@ -4275,25 +4382,25 @@ impl<B: ModelStep> Sched<B> {
                 if paid { "copied back" } else { "run again" }
             );
         }
-        Some((n, want, paid))
+        Some(Reach { tokens: n, want, end, paid })
     }
 
-    /// The tokens of the start named `keys` a slot step finds by name: on the GPU (`held_by_name`), or with the host tier's blocks copied back where that pays
-    /// (`host_weigh`).
-    fn held_named(&self, keys: &[u128]) -> usize {
+    /// The tokens of the prompt that begins with `head` (its full blocks named `keys`, in the scope `salt`) a slot step finds by name: on the GPU (`held_by_name`), or with what the host tier
+    /// holds copied back where that pays (`host_weigh`).
+    fn held_named(&self, salt: u64, keys: &[u128], head: &[u32]) -> usize {
         let gpu = self.be.held_by_name(keys);
-        self.host_weigh(keys).filter(|x| x.2).map_or(gpu, |(n, _, _)| n.max(gpu))
+        self.host_weigh(salt, keys, head).filter(|r| r.paid).map_or(gpu, |r| r.tokens.max(gpu))
     }
 
-    /// The empty slot `slot` given the longest start of `tokens` (whose full blocks are named `keys`) the step finds by name (`adopt`), with the host tier's blocks of
+    /// The empty slot `slot` given the longest start of `tokens` (whose full blocks are named `keys` in the scope `salt`) the step finds by name (`adopt`), with the host tier's blocks of
     /// it copied back first where that pays (`host_weigh`, `ModelStep::adopt_host`): the tokens it holds. The blocks copied back are counted as returned, and kept
     /// named for when the step lets them go again; a copy priced out is counted as declined, and costs the request nothing: the store's blocks are not touched,
     /// and its prompt runs as with the tier off. Where the step has no room for the copies beside what the kept sequences hold, those give theirs up, the oldest
     /// first, as they do for a prompt's room (`admit_slot`: the prompt's tokens take those blocks whether they are copied back or run again); with none left to
     /// give, the start the step holds by name alone.
-    fn adopt_named(&mut self, slot: i32, keys: &[u128], tokens: &[u32]) -> Result<usize> {
-        let (reach, want) = match self.host_weigh(keys) {
-            Some((reach, want, true)) => (reach, want),
+    fn adopt_named(&mut self, slot: i32, salt: u64, keys: &[u128], tokens: &[u32]) -> Result<usize> {
+        let reach = match self.host_weigh(salt, keys, &tokens[..tokens.len().saturating_sub(1)]) {
+            Some(r) if r.paid => r,
             Some(_) => {
                 self.store.stats.declined += 1;
                 return self.be.adopt(slot, keys);
@@ -4301,42 +4408,55 @@ impl<B: ModelStep> Sched<B> {
             None => return self.be.adopt(slot, keys),
         };
         self.store.tick();
-        let names: Vec<u128> = want.iter().map(|&i| keys[i]).collect();
+        let names: Vec<u128> = reach.want.iter().map(|&i| keys[i]).collect();
         let got = self.store.take(&names);
-        if got.len() != names.len() {
+        let end = match reach.end {
+            Some(key) => self.store.take_end(key).map(|b| Some((key, b))),
+            None => Some(None),
+        };
+        let Some(end) = end.filter(|_| got.len() == names.len()) else {
             self.store.unreturned(got.len());
             return self.be.adopt(slot, keys);
-        }
+        };
         let blocks: Vec<(u128, Arc<crate::kv_host::HostBlock>)> = names.iter().copied().zip(got).collect();
         // (a block this engine cannot read is let go from the tier and the prompt runs as with the tier off: it fails no request, and no round)
-        let bad: Vec<u128> = blocks.iter().filter(|(k, b)| self.be.host_check(*k, b).is_err()).map(|(k, _)| *k).collect();
+        let bad: Vec<u128> = blocks.iter().chain(&end).filter(|(k, b)| self.be.host_check(*k, b).is_err()).map(|(k, _)| *k).collect();
         if !bad.is_empty() {
             eprintln!("glyd: {} KV blocks of the host tier this engine cannot read: let go, and their tokens run again", bad.len());
             for k in &bad {
                 self.store.remove(*k);
             }
-            self.store.unreturned(blocks.len());
+            self.not_back(blocks.len(), end.is_some());
             return self.be.adopt(slot, keys);
         }
+        let from = end.as_ref().map(|(key, b)| crate::kv_host::ends::Held { key: *key, block: b, tokens: reach.tokens });
+        // (an end is after the full blocks before it, whatever the prompt goes on with)
+        let start = if from.is_some() { &keys[..reach.tokens / PAGE] } else { keys };
         let held = loop {
-            match self.be.adopt_host(slot, keys, &blocks)? {
+            match self.be.adopt_host(slot, start, &blocks, from)? {
                 Some(held) => break held,
                 None if self.drop_kept()? => {}
                 None => break self.be.adopt(slot, keys)?,
             }
         };
-        if held < reach {
+        if held < reach.tokens {
             // (not copied back after all: the step held what it finds by name alone)
-            self.store.unreturned(blocks.len());
+            self.not_back(blocks.len(), end.is_some());
             return Ok(held);
         }
         let h = self.host.as_mut().expect("on");
-        for &i in &want {
+        for &i in &reach.want {
             if let Ok(toks) = tokens[i * PAGE..(i + 1) * PAGE].try_into() {
                 h.named.entry(keys[i]).or_insert(Named { parent: i.checked_sub(1).map(|p| keys[p]), reply: false, toks });
             }
         }
         Ok(held)
+    }
+
+    /// `blocks` blocks the store gave out, and an end with them, that were not copied back after all.
+    fn not_back(&mut self, blocks: usize, end: bool) {
+        self.store.unreturned(blocks);
+        self.store.stats.ends_returned -= end as u64;
     }
 
     /// The blocks of `s`'s prompt after the `pages` the GPU's cache gave it (of its first `most`, in the scope whose chains begin at `root`) that the host tier holds,
@@ -4407,11 +4527,19 @@ impl<B: ModelStep> Sched<B> {
         let keys = self.waiting[k].head_names.clone().unwrap_or_default();
         if self.host.is_some() && !keys.is_empty() {
             // (the blocks of this start the step let go and has not copied to the host yet: copied now, so that the store is asked for what it will hold)
-            self.be.host_settle(&keys)?;
+            let (root, head) = (block_root(self.waiting[k].salt), head_of(&self.waiting[k]));
+            let ends = &self.host.as_ref().expect("on").ends;
+            // (and the end of the conversation it goes on with, where that has just given its slot up)
+            let due: Vec<u128> = keys.iter().copied().chain(ends.values().filter(|e| e.begins(root, head)).map(|e| e.key)).collect();
+            self.be.host_settle(&due)?;
             self.host_keep();
         }
         let held_by = if self.waiting[k].scored.is_some() { Vec::new() } else { self.waiting[k].tokens.clone() };
         let Some((slot, held)) = self.take_slot(&held_by, self.waiting[k].salt, &keys)? else { return Ok(false) };
+        if self.host.is_some() {
+            // (what the prompt goes on from is in use, the host tier's copy of it too)
+            self.store.found_on_gpu(&keys[..keys.len().min(held / PAGE)]);
+        }
         let lost = self.be.window_lost(slot, &keys, held);
         // (room for the whole prompt and a token after it now: an admitted prompt runs; where there is none the kept sequences give theirs up, the oldest first, then it waits for
         // the running ones, and with nothing running it never fits)
@@ -4818,7 +4946,14 @@ impl<B: ModelStep> Sched<B> {
     }
 
     fn finish(&mut self, i: usize, f: Finish) -> Result<()> {
+        // (a step launched before the reply was known to end has run the token that ended it too: the slot holds it, and recurrent states are the ones after it, so it is kept with the others. A
+        // conversation's next turn has the end-of-sequence token there)
+        let ran = self.active[i].ending.take().filter(|_| !self.exact && self.flying(self.active[i].id));
         let mut s = self.unrun(i);
+        if let Some(tok) = ran.filter(|_| s.tokens.len() == s.done) {
+            s.tokens.push(tok);
+            s.done += 1;
+        }
         if self.keep && s.done >= KEEP_LEAST && s.pages.len() == 1 {
             // (kept in its slot: the conversation's next turn begins with these tokens)
             if self.names() {
@@ -5142,9 +5277,11 @@ impl<B: ModelStep> Sched<B> {
             if let Some(e) = &s.reply.params.end_token {
                 e.store(tok, Relaxed);
             }
+            s.ending = Some(tok);
             return Some(Finish::Stop);
         }
         if s.abort.load(Relaxed) {
+            s.ending = Some(tok);
             return Some(Finish::Stopped);
         }
         self.pending.push((s.out.clone(), Ev::Token(tok)));
@@ -10861,10 +10998,46 @@ pub(crate) mod tests {
             self.rates.map(|rates| crate::kv_host::Copies { owed: self.owed.len(), waited: 0, uncopied: 0, rates })
         }
         fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
-            let n = keys.iter().take_while(|&&k| self.named.contains_key(&k) || host(k).is_some()).count();
+            let mut n = keys.iter().take_while(|&&k| self.named.contains_key(&k) || host(k).is_some()).count();
+            if self.whole_only {
+                // (blocks are gone on from only where a state is held after the last of them)
+                n = (1..=n).rev().find(|&j| self.snaps.contains_key(&keys[j - 1])).unwrap_or(0);
+            }
             (n * PAGE, (0..n).filter(|&i| !self.named.contains_key(&keys[i])).collect())
         }
-        fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, Arc<crate::kv_host::HostBlock>)]) -> Result<Option<usize>> {
+        fn host_check(&self, _key: u128, block: &crate::kv_host::HostBlock) -> std::result::Result<(), String> {
+            // (an end's block, which has states, is of the tokens past its last full one)
+            let fits = if block.states.is_some() { block.bytes.len() < 4 * PAGE } else { self.host_block_bytes().is_none_or(|b| b == block.bytes.len()) };
+            fits.then_some(()).ok_or_else(|| format!("a block of {} bytes", block.bytes.len()))
+        }
+        fn host_end(&mut self, slot: i32, key: u128, n: usize) -> Result<bool> {
+            let room = &self.rooms[slot as usize];
+            if !self.whole_only || !self.hosting || room.len() != n {
+                return Ok(false);
+            }
+            // (its last block where that is not full, and the state: every token it stands for)
+            let bytes = |t: &[u32]| -> Vec<u8> { t.iter().flat_map(|t| t.to_le_bytes()).collect() };
+            let (past, state) = (bytes(&room[n / PAGE * PAGE..]), bytes(room));
+            self.spilled.push((key, crate::kv_host::HostBlock { form: crate::kv_host::Form::Bf16, bytes: past, states: Some(state) }));
+            Ok(true)
+        }
+        fn host_end_reach<'a>(
+            &self,
+            keys: &[u128],
+            end: crate::kv_host::ends::Held,
+            host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>,
+        ) -> Option<Vec<usize>> {
+            assert_eq!(keys.len(), end.tokens / PAGE);
+            let lacks = (0..keys.len()).filter(|&i| !self.named.contains_key(&keys[i]));
+            lacks.map(|i| host(keys[i]).map(|_| i)).collect()
+        }
+        fn adopt_host(
+            &mut self,
+            slot: i32,
+            keys: &[u128],
+            blocks: &[(u128, Arc<crate::kv_host::HostBlock>)],
+            end: Option<crate::kv_host::ends::Held>,
+        ) -> Result<Option<usize>> {
             // (rooms of a budget, as the executor's pools are: a copy takes a block of its own, and what the other slots hold, a kept sequence's too, is not to take)
             if let Some(budget) = self.budget {
                 if self.held.iter().sum::<usize>() + blocks.len() * PAGE > budget {
@@ -10882,6 +11055,16 @@ pub(crate) mod tests {
                     self.name_order.push_back(*k);
                 }
                 self.back += 1;
+            }
+            if let Some(end) = end {
+                let toks = |b: &[u8]| -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+                let state = toks(end.block.states.as_ref().expect("an end has states"));
+                let blocks = keys.iter().flat_map(|k| self.named[k].iter().copied()).chain(toks(&end.block.bytes));
+                assert_eq!(state, blocks.collect::<Vec<u32>>(), "an end's state that is not its blocks' tokens");
+                assert_eq!(state.len(), end.tokens);
+                self.adopted.push((slot, end.tokens));
+                self.rooms[slot as usize] = state;
+                return Ok(Some(end.tokens));
             }
             self.adopt(slot, keys).map(Some)
         }
@@ -12046,6 +12229,121 @@ pub(crate) mod tests {
         assert_eq!(ask_in(&mut s, &next, 12, 0), (reference(&next, 12), 5 * PAGE as u32));
         assert_eq!((s.be.ran - ran, s.be.back, s.be.no_room), (next.len() - 5 * PAGE, 5, 1));
         assert_eq!(s.store.stats.returned, 5);
+    }
+
+    /// A step with recurrent states, which finds a start by name only where a state was kept at a boundary, whose conversations are all shorter than the first of those: each of a dozen that
+    /// take turns in two slots leaves the state after its last token to the host as it gives its slot up, and its next turn goes on from there, having run only the tokens
+    /// after it. Every reply is the prompt's alone. Without the ends each turn runs from its first token, as it did.
+    #[test]
+    fn a_conversation_that_gave_its_slot_up_goes_on_from_its_end() {
+        for ends in [true, false] {
+            let mut f = SlotFake::new(2, 1024, 16);
+            (f.keeps, f.whole_only, f.snap_every, f.name_cap) = (true, true, 512, Some(24));
+            let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(1 << 20).keeping_ends(ends);
+            (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+            // (each its own length, so that the last block is filled every way)
+            let mut talks: Vec<(Vec<u32>, usize)> = (0..12).map(|k| (prompt(k + 1, 27 + 7 * k as usize), 0)).collect();
+            for turn in 0..4 {
+                for (k, (p, before)) in talks.iter_mut().enumerate() {
+                    let ran = s.be.ran;
+                    let (r, found) = ask_in(&mut s, p, 9 + k, 0);
+                    assert_eq!(r, reference(p, 9 + k), "conversation {k}, turn {turn}");
+                    let expected = if ends { *before } else { 0 };
+                    assert_eq!((found as usize, s.be.ran - ran), (expected, p.len() - expected), "conversation {k}, turn {turn}");
+                    // (all but the reply's last token, which was not run)
+                    *before = p.len() + r.len() - 1;
+                    p.extend(r);
+                    p.extend(prompt(100 + k as u32 + 40 * turn, 5 + k));
+                }
+            }
+            // one end a conversation: the two in the slots now have none of this turn's yet
+            let of = s.store.stats;
+            assert_eq!((s.store.ends(), of.ends_stored, of.ends_returned), if ends { (12, 46, 36) } else { (0, 0, 0) });
+        }
+    }
+
+    /// Where steps are launched before the one before them is read, the step after a reply's last token has run the end-of-sequence token that ended it: the slot holds that one too, and its states are
+    /// the ones after it. The conversation's next turn, which has the token there, goes on from after it, in its slot and from its end in the host tier alike.
+    #[test]
+    fn a_reply_that_an_end_token_ended_is_gone_on_with_after_that_token() {
+        for (ahead, away) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut f = SlotFake::new(2, 1024, 16);
+            (f.keeps, f.whole_only, f.snap_every, f.name_cap, f.one_step, f.overlap) = (true, true, 512, Some(24), true, true);
+            let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(1 << 20).overlapping(ahead);
+            (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+            for (k, n) in [(1, 40), (2, 41), (3, 47), (4, 55)] {
+                let p = prompt(k, n);
+                let full = reference(&p, 30);
+                let stop = (8..30).find(|&i| !full[..i].contains(&full[i])).expect("a token it said for the first time");
+                let rx = add_reply(&mut s, p.clone(), Reply { stop_ids: vec![full[stop]], ..reply(30) });
+                run(&mut s);
+                assert_eq!(collect(&rx), (full[..stop].to_vec(), Finish::Stop));
+                if away {
+                    for j in 0..2 {
+                        let q = prompt(60 + 2 * k + j, 40);
+                        assert_eq!(ask_in(&mut s, &q, 8, 0).0, reference(&q, 8));
+                    }
+                }
+                let next = [&p[..], &full[..=stop], &prompt(30 + k, 9)[..]].concat();
+                assert_eq!(
+                    ask_in(&mut s, &next, 7, 0),
+                    (reference(&next, 7), (n + stop + ahead as usize) as u32),
+                    "launched ahead {ahead}, slot given up {away}, {n} tokens"
+                );
+            }
+        }
+    }
+
+    /// What finds no end: a prompt that parts from the conversation in its last block, one that parts in the last token of it, and the same tokens in another scope.
+    /// Two conversations that go on differently from one end each keep theirs, and every reply is the prompt's alone.
+    #[test]
+    fn a_prompt_that_parts_from_a_conversation_does_not_find_its_end() {
+        let mut f = SlotFake::new(2, 1024, 16);
+        (f.keeps, f.whole_only, f.snap_every, f.name_cap) = (true, true, 512, Some(24));
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(1 << 20);
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        // (others take both slots, so that nothing is found in one)
+        let mut seed = 50;
+        let mut away = |s: &mut Sched<SlotFake>| {
+            for _ in 0..2 {
+                seed += 1;
+                let q = prompt(seed, 40);
+                assert_eq!(ask_in(s, &q, 8, 0), (reference(&q, 8), 0));
+            }
+        };
+        let p = prompt(1, 41);
+        let r = ask_in(&mut s, &p, 13, 5).0;
+        assert_eq!(r, reference(&p, 13));
+        let all: Vec<u32> = [&p[..], &r[..12]].concat();
+        assert_eq!(all.len(), 53);
+        let more = |seed: u32| [&all[..], &prompt(seed, 20)[..]].concat();
+        away(&mut s);
+        for at in [49, 52] {
+            let mut q = more(2);
+            q[at] = q[at] % 1000 + 1;
+            assert_ne!(q[at], all[at]);
+            assert_eq!(ask_in(&mut s, &q, 6, 5), (reference(&q, 6), 0), "another token at {at}");
+            away(&mut s);
+        }
+        for scope in [0, 6] {
+            assert_eq!(ask_in(&mut s, &more(2), 6, scope), (reference(&more(2), 6), 0), "in scope {scope}");
+            away(&mut s);
+        }
+        // the same start gone on with twice: the first finds the end, and leaves its own in its place; the second finds nothing, and from then on each has its own
+        let (a, b) = (more(2), more(3));
+        assert_eq!(ask_in(&mut s, &a, 6, 5), (reference(&a, 6), 53));
+        away(&mut s);
+        assert_eq!(ask_in(&mut s, &b, 6, 5), (reference(&b, 6), 0));
+        away(&mut s);
+        for q in [&a, &b] {
+            let next = [&q[..], &reference(q, 6)[..], &prompt(9, 4)[..]].concat();
+            assert_eq!(ask_in(&mut s, &next, 6, 5), (reference(&next, 6), q.len() as u32 + 5));
+            away(&mut s);
+        }
+        // (an end's own tokens and no more: a prompt's last token is run, so it does not go on from after it)
+        let next = [&a[..], &reference(&a, 6)[..], &prompt(9, 4)[..]].concat();
+        let own = [&next[..], &reference(&next, 6)[..5]].concat();
+        assert_eq!(ask_in(&mut s, &own, 6, 5), (reference(&own, 6), 0));
     }
 
     /// #569, a step that copies a block to the host after it lets it go (the description executor: beside the steps it runs, so that the request that took the

@@ -30,6 +30,11 @@
 //! states into the pool of them and the sequence, and it goes on from there: the bytes are what they were, bit for bit. The blocks have their names again once
 //! the bytes are there and not before (`Pages::landed`): a copy that fails leaves nothing another prompt could find.
 //!
+//! The end of a conversation (src/kv_host/ends.rs). A model with recurrent states goes on only from a place whose states were kept, and the pool of them keeps a prompt's at boundaries a
+//! chunk apart: a conversation shorter than that has none. So as a finished sequence gives its slot up, the states after its last token go to the host with the block they are in the
+//! middle of (`Dyn::host_end_of`), the way a block goes: gathered on the engine's stream, before the slot is another's. One set of states a conversation that leaves, and none for one that
+//! goes on in its slot. Its next turn holds the start by name as above, a block of its own for the last tokens, and the states in its own room, not in the pool of them.
+//!
 //! A host block is this engine's bytes (`encode`): a mark, the engine's fingerprint (its description, its rings' groups and forms, its 12-bit tables and its
 //! states' sizes: `Shape`), the block's name, then each group's section, its rings in order. Before any is used it is read whole against this engine's shape
 //! (`decode`): a length, a layout, a name or a fingerprint that is not this engine's is refused in words, and nothing past the block's bytes is read.
@@ -38,7 +43,7 @@ use super::pages::{Lack, Leaving, BLOCK};
 use super::Dyn;
 use crate::dev::{copy_d2d_async, Buf, Ev};
 use crate::ffi::{Error, Result};
-use crate::kv_host::{Copies, Form, HostBlock, Rates};
+use crate::kv_host::{ends::Held, Copies, Form, HostBlock, Rates};
 use crate::sched::ModelStep;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -330,11 +335,13 @@ struct Owed {
     key: u128,
     blocks: Vec<(usize, u32)>,
     back: bool,
+    /// The end of a conversation (`Dyn::host_end_of`): where the states after its last token are. None: a named block, whose states are the pool of them's to say.
+    states: Option<Vec<u64>>,
 }
 
 impl From<Leaving> for Owed {
     fn from(l: Leaving) -> Owed {
-        Owed { key: l.key, blocks: l.blocks, back: l.back }
+        Owed { key: l.key, blocks: l.blocks, back: l.back, states: None }
     }
 }
 
@@ -610,6 +617,8 @@ pub(crate) enum Fault {
     BeforeCopy = 1,
     AfterCopy = 2,
     SpoiledStates = 3,
+    /// An end's last block, which is not full, taken for a full one (`Dyn::adopt_host_of`).
+    EndAsFull = 4,
 }
 
 /// The place the next copy back fails at (0: none).
@@ -712,7 +721,7 @@ fn layout(shape: &Shape, take: &[Owed], rings: usize) -> (Vec<usize>, Vec<Vec<(u
 }
 
 /// A block sent as the host keeps it (`encode`'s bytes): its head, then each group's section of `nth` out of the staging memory's bytes `mem` (`layout`), its
-/// rings in order. A group whose 12-bit page of the block is void goes without it; None where no group is left.
+/// rings in order. A group whose 12-bit page of the block is void goes without it; None where no group is left (an end's that has states alone never had one).
 fn assemble(shape: &Shape, key: u128, nth: &[(usize, usize)], at: &[usize], mem: &[u8]) -> Option<Vec<u8>> {
     let size: usize = nth.iter().map(|&(g, _)| 4 + shape.groups[g].1.iter().map(|r| r.1.bytes()).sum::<usize>()).sum();
     let mut b = Vec::with_capacity(HEAD + size);
@@ -743,7 +752,7 @@ fn assemble(shape: &Shape, key: u128, nth: &[(usize, usize)], at: &[usize], mem:
         }
     }
     b[HEAD - 4..HEAD].copy_from_slice(&sections.to_le_bytes());
-    (sections > 0).then_some(b)
+    (sections > 0 || nth.is_empty()).then_some(b)
 }
 
 impl Dyn {
@@ -824,7 +833,7 @@ impl Dyn {
             return Ok(());
         }
         self.dev.sync()?;
-        let block = Owed { key: 0, blocks: (0..hx.shape.groups.len()).map(|g| (g, 0)).collect(), back: true };
+        let block = Owed { key: 0, blocks: (0..hx.shape.groups.len()).map(|g| (g, 0)).collect(), back: true, states: None };
         let n = (hx.stage.borrow().part / self.host_cost(hx, &block)).clamp(1, CALIBRATE_BLOCKS);
         for _ in 0..CALIBRATE {
             self.host_send(hx, vec![block.clone(); n])?;
@@ -861,7 +870,7 @@ impl Dyn {
             for &key in keys.iter().filter(|k| !owed.contains(k)) {
                 let blocks: Vec<(usize, u32)> = (0..pg.pages.groups()).filter_map(|g| pg.pages.named(g, key).map(|b| (g, b))).collect();
                 if !blocks.is_empty() {
-                    q.owed.push_back(Owed { key, blocks, back: true });
+                    q.owed.push_back(Owed { key, blocks, back: true, states: None });
                 }
             }
         }
@@ -911,9 +920,9 @@ impl Dyn {
         Ok(())
     }
 
-    /// The copy the pool of states keeps of a recurrent model's states at `o`'s end, made while group 0's block held the name: None where it keeps none.
+    /// The copy the pool of states keeps of a recurrent model's states at `o`'s end, made while group 0's block held the name: None where it keeps none, or `o` brings its own.
     fn host_states(&self, o: &Owed) -> Option<usize> {
-        if self.cuts() || !self.pooled() {
+        if self.cuts() || !self.pooled() || o.states.is_some() {
             return None;
         }
         o.blocks.iter().find(|x| x.0 == 0).and_then(|x| self.named.lru.find(o.key, x.1))
@@ -921,7 +930,7 @@ impl Dyn {
 
     /// The bytes of a part of the staging memory `o` takes, with the words that say what is copied.
     fn host_cost(&self, hx: &HostKv, o: &Owed) -> usize {
-        let states = if self.host_states(o).is_some() { hx.shape.staged_states() } else { 0 };
+        let states = if o.states.is_some() || self.host_states(o).is_some() { hx.shape.staged_states() } else { 0 };
         states + o.blocks.iter().map(|x| hx.shape.staged(x.0)).sum::<usize>()
     }
 
@@ -1033,16 +1042,18 @@ impl Dyn {
         }
         let mut sent = VecDeque::with_capacity(take.len());
         for (o, nth) in take.iter().zip(nth) {
-            let states = self.host_states(o).map(|i| {
+            let kept = self.host_states(o);
+            let of = o.states.clone().or_else(|| kept.map(|i| self.named.bufs[i].iter().map(|b| b.ptr).collect()));
+            let states = of.map(|at| {
                 let from = to;
-                for (j, &n) in shape.states.iter().enumerate() {
+                for (&at, &n) in at.iter().zip(&shape.states) {
                     // (whole words of 16 bytes: a state's buffer is as long, `Buf::zeroed_parts`)
-                    items.push([self.named.bufs[i][j].ptr, to as u64, n.next_multiple_of(16) as u64]);
+                    items.push([at, to as u64, n.next_multiple_of(16) as u64]);
                     to += n.next_multiple_of(16);
                 }
-                self.named.lru.sent(i);
                 from
             });
+            kept.into_iter().for_each(|i| self.named.lru.sent(i));
             sent.push_back(Sent { key: o.key, nth, states });
         }
         let mut stage = hx.stage.borrow_mut();
@@ -1169,7 +1180,8 @@ impl Dyn {
         }
         let (Some(hx), Some(pg)) = (&self.host_kv, &self.paged) else { return Ok(()) };
         let gone = |key: u128, g: usize| pg.pages.named(g, key).is_none();
-        let wanted = |b: &Sent| owed.contains(&b.key) || keys.contains(&b.key) && b.nth.iter().any(|x| gone(b.key, x.0));
+        // (an end of a conversation, which no block has the name of: its states may be all of it)
+        let wanted = |b: &Sent| owed.contains(&b.key) || keys.contains(&b.key) && (b.nth.is_empty() || b.nth.iter().any(|x| gone(b.key, x.0)));
         while hx.stage.borrow().sent().any(wanted) {
             self.host_land(Land::First)?;
         }
@@ -1297,7 +1309,7 @@ impl Dyn {
         }
     }
 
-    /// `ModelStep::host_dropped`: the host tier let the blocks named `keys` go: the pools' blocks of those names are copied again when they leave.
+    /// `ModelStep::host_dropped`: the host tier let the blocks named `keys` go: the pools' blocks of those names are copied again once a request has asked for them since.
     pub(super) fn host_dropped_of(&mut self, keys: &[u128]) {
         if let (Some(_), Some(pg)) = (&self.host_kv, self.paged.as_mut()) {
             pg.pages.host_dropped(keys);
@@ -1350,6 +1362,52 @@ impl Dyn {
         (n * BLOCK, want)
     }
 
+    /// `ModelStep::host_end`: the end of the sequence in `slot`, which holds `n` tokens and is about to give the slot up, sent to the host under `key`: the states after its last token, and in
+    /// each group its last block where that is not full. The GPU gathers them after every step it was given and before anything it is given next, so the slot may be another's as soon as this
+    /// returns. False, and nothing is sent: the model has no states or the tier is off, or the sequence has run past those tokens (a step launched before its last token was known to be that).
+    pub(super) fn host_end_of(&mut self, slot: usize, key: u128, n: usize) -> Result<bool> {
+        let (Some(hx), Some(pg)) = (&self.host_kv, &self.paged) else { return Ok(false) };
+        if self.cuts() || n == 0 || self.seq_n(slot) != n || !hx.stage.borrow().ahead() {
+            return Ok(false);
+        }
+        let Some(place) = self.states_after(slot, n) else { return Ok(false) };
+        let blocks: Vec<(usize, u32)> = (0..pg.pages.groups()).filter_map(|g| pg.pages.partial(g, n).map(|e| (g, pg.pages.table(slot, g)[e]))).collect();
+        if blocks.iter().any(|x| x.1 == 0) {
+            return Ok(false);
+        }
+        let end = Owed { key, blocks, back: true, states: Some(self.states_in(slot, place)?) };
+        let (open, quiet) = (hx.stage.borrow().open(), hx.stage.borrow().quiet()?);
+        if !open {
+            self.host_land(Land::First)?;
+        }
+        hx.q.borrow_mut().waited += !quiet as u64;
+        self.host_send(hx, vec![end])?;
+        Ok(true)
+    }
+
+    /// `ModelStep::host_end_reach`: whether a sequence can go on from `end` with the blocks `host` holds copied back, where it begins with the start named `keys`, all the full blocks
+    /// before that end: the indices of the names whose blocks are to be copied back (those a group lacks by name). None: a block a step there reads is neither on the GPU nor on the host, or
+    /// the end does not read as this engine's.
+    pub(super) fn host_end_reach_of<'a>(&self, keys: &[u128], end: Held, host: &dyn Fn(u128) -> Option<&'a HostBlock>) -> Option<Vec<usize>> {
+        let (hx, pg) = (self.host_kv.as_ref()?, self.paged.as_ref()?);
+        if self.cuts() || keys.len() != end.tokens / BLOCK {
+            return None;
+        }
+        let d = decode(&hx.shape, end.key, end.block).ok()?;
+        d.states.as_ref()?;
+        if (0..pg.pages.groups()).any(|g| pg.pages.partial(g, end.tokens).is_some() && d.section(g).is_none()) {
+            return None;
+        }
+        let mut want = Vec::new();
+        for l in pg.pages.lacks(keys, keys.len(), self.chunk) {
+            decode(&hx.shape, keys[l.key], host(keys[l.key])?).ok()?.section(l.group)?;
+            want.push(l.key);
+        }
+        want.sort_unstable();
+        want.dedup();
+        Some(want)
+    }
+
     /// `ModelStep::adopt_host`: the empty slot `t` given the start named `keys` that the pools hold by name with `blocks` (the host tier's, `host_reach`'s) copied
     /// back: the tokens it holds. Every block given is read whole as this engine's first (one that is not is refused in words, before anything changes). The
     /// blocks the copies take are written here: what is owed of them goes to the host first; the blocks copied back are the host's still, and are not copied
@@ -1357,7 +1415,10 @@ impl Dyn {
     /// the copies reach no further than the pools hold, the start the pools hold is taken as `adopt` takes it. None, the slot empty as it was: the pools have no
     /// room for the copies now (a block for each a group lacks, free or named and held by no one; a 12-bit page's slab and chunks): what a kept sequence holds is
     /// not to take until its slot is emptied, which is the scheduler's to do before it asks again.
-    pub(super) fn adopt_host_of(&mut self, t: usize, keys: &[u128], blocks: &[(u128, Arc<HostBlock>)]) -> Result<Option<usize>> {
+    ///
+    /// With `end` (`host_end_reach`'s, of the start named `keys`): the sequence goes on from the last token of a conversation that gave its slot up. It holds the start as
+    /// above, a block of its own in each group whose last one is not full, filled from the end's, and the end's states.
+    pub(super) fn adopt_host_of(&mut self, t: usize, keys: &[u128], blocks: &[(u128, Arc<HostBlock>)], end: Option<Held>) -> Result<Option<usize>> {
         let alone = |e: &mut Dyn| ModelStep::adopt(e, t as i32, keys).map(Some);
         let Some(hx) = &self.host_kv else { return alone(self) };
         if !ModelStep::shares_starts(self) || self.seq_n(t) != 0 {
@@ -1369,16 +1430,29 @@ impl Dyn {
             read.push((*k, decode(&shape, *k, b).map_err(|e| Error(format!("the host tier's block {k:032x}: {e}")))?));
         }
         let find = |k: u128| blocks.iter().find(|x| x.0 == k).map(|x| &*x.1);
-        let (to, want) = self.host_reach_of(keys, &find);
+        let (to, want) = match end {
+            None => self.host_reach_of(keys, &find),
+            Some(e) => self.host_end_reach_of(keys, e, &find).map_or((0, Vec::new()), |want| (e.tokens, want)),
+        };
         if to <= ModelStep::held_by_name(self, keys) || want.iter().any(|&i| find(keys[i]).is_none()) {
             return alone(self);
         }
         self.settle_slot(t)?;
         let (n, chunk) = (to / BLOCK, self.chunk);
+        // (the end's block is read as one more after the start's, under the end's own name, which no block of the pools is given: `landed` names the start's alone)
+        let (mut names, starts) = (keys[..n].to_vec(), n);
+        if let Some(e) = end {
+            read.push((e.key, decode(&shape, e.key, e.block).map_err(|w| Error(format!("the host tier's end {:032x}: {w}", e.key)))?));
+            names.push(e.key);
+        }
+        let keys = &names[..];
         let pg = self.paged.as_mut().expect("paged");
-        let lacks = pg.pages.lacks(keys, n, chunk);
-        if !pg.pages.hold_named(t, keys, n, chunk) {
+        let mut lacks = pg.pages.lacks(&keys[..starts], n, chunk);
+        if !pg.pages.hold_named(t, &keys[..starts], n, chunk) {
             return alone(self);
+        }
+        if end.is_some() {
+            lacks.extend((0..pg.pages.groups()).filter_map(|g| pg.pages.partial(g, to).map(|entry| Lack { group: g, entry, key: starts })));
         }
         // (from here the slot holds blocks: whatever fails, it is emptied before the error is said, and no block has a name it does not hold the bytes of)
         let room = match self.host_fits(&shape, t, keys, &lacks, &read) {
@@ -1396,11 +1470,16 @@ impl Dyn {
             self.upload_tables(t)?;
             return alone(self);
         };
-        match self.host_fill(&shape, t, keys, n, &fresh, &read) {
-            Ok(()) => Ok(Some(n * BLOCK)),
+        match self.host_fill(&shape, t, keys, to, &fresh, &read) {
+            // (a check's: the end's last block taken for a full one, and the tokens to its end for ones the sequence has run)
+            Ok(()) if end.is_some() && asked(Fault::EndAsFull) => {
+                self.set_seq_n(t, to.next_multiple_of(BLOCK));
+                Ok(Some(to.next_multiple_of(BLOCK)))
+            }
+            Ok(()) => Ok(Some(to)),
             Err(e) => {
                 // (nor are the states that came with them anyone's: a copy that landed in part has the name of a block that holds no one's bytes)
-                let own = fresh.iter().find(|x| x.0 == 0 && x.2 == n - 1).and_then(|x| self.named.lru.find(keys[n - 1], x.1));
+                let own = fresh.iter().find(|x| end.is_none() && x.0 == 0 && x.2 == n - 1).and_then(|x| self.named.lru.find(keys[n - 1], x.1));
                 own.into_iter().for_each(|i| self.named.lru.let_go(i));
                 Err(self.host_undo(t, e))
             }
@@ -1418,25 +1497,29 @@ impl Dyn {
         fits
     }
 
-    /// `adopt_host_of`'s blocks `fresh` filled (`host_load`) once what they held has gone to the host, slot `t` made as long as the start's `n` blocks, and, all of it
-    /// complete on the GPU, the blocks given their names. Err: some of it failed, no block has a name, and the slot is to be emptied (`host_undo`).
-    fn host_fill(&mut self, shape: &Shape, t: usize, keys: &[u128], n: usize, fresh: &[(usize, u32, usize)], read: &[(u128, Decoded)]) -> Result<()> {
+    /// `adopt_host_of`'s blocks `fresh` filled (`host_load`) once what they held has gone to the host, slot `t` made as long as the start's `to` tokens, and, all of it
+    /// complete on the GPU, the blocks given their names (not an end's, which is the last of `keys` past the `to` tokens' full blocks). Err: some of it failed, no block has a name, and
+    /// the slot is to be emptied (`host_undo`).
+    fn host_fill(&mut self, shape: &Shape, t: usize, keys: &[u128], to: usize, fresh: &[(usize, u32, usize)], read: &[(u128, Decoded)]) -> Result<()> {
+        let n = to / BLOCK;
         // (the blocks taken from names no one held go to the host before they are written: those owed among the blocks the copies take)
         let mut taken: Vec<(usize, u32)> = fresh.iter().map(|x| (x.0, x.1)).collect();
         taken.sort_unstable();
         self.host_note()?;
         self.host_copy(Which::Blocks(&taken), false)?;
-        if !self.cuts() && self.kept_copy(keys, n).is_none() {
+        let end = keys.len() > n;
+        if !end && !self.cuts() && self.kept_copy(keys, n).is_none() {
             self.host_states_leave(keys[n - 1])?;
         }
         fault(Fault::BeforeCopy)?;
         let began = std::time::Instant::now();
         let loaded = self.host_load(shape, t, keys, n, fresh, read)?;
-        self.set_seq_n(t, n * BLOCK);
+        self.set_seq_n(t, to);
         fault(Fault::AfterCopy)?;
         self.dev.sync()?;
         let secs = began.elapsed().as_secs_f64();
-        self.paged.as_mut().expect("paged").pages.landed(keys, fresh);
+        let full: Vec<(usize, u32, usize)> = fresh.iter().copied().filter(|x| x.2 < n).collect();
+        self.paged.as_mut().expect("paged").pages.landed(&keys[..n], &full);
         if let Some(hx) = self.host_kv.as_mut() {
             hx.q.get_mut().rates.back(loaded, secs);
         }
@@ -1533,7 +1616,7 @@ impl Dyn {
 
     /// The host's bytes of the blocks `fresh` ((group, block, index of its name)) copied into them, which slot `t` holds by those names: each bf16 ring's keys and
     /// values, each 12-bit ring's pages loaded with chunks and slabs lent anew (`Lib::kv_load`); and a recurrent model's states at the start's end of `n` blocks,
-    /// from the pool where it keeps them, else from the host's block into the pool, then into the slot. The bytes copied.
+    /// from the pool where it keeps them, else from the host's block into the pool, then into the slot; or, with a name past those `n` (an end's), that end's into the slot. The bytes copied.
     fn host_load(&mut self, shape: &Shape, t: usize, keys: &[u128], n: usize, fresh: &[(usize, u32, usize)], read: &[(u128, Decoded)]) -> Result<usize> {
         // (the steps queued and the swap's copies are done: the blocks taken are no one's, and a copy out that read one has read it)
         self.dev.sync()?;
@@ -1581,7 +1664,27 @@ impl Dyn {
         }
         self.kc.writes_done()?;
         self.host_pages_load(&twelve)?;
-        if !self.cuts() {
+        if let Some(&key) = keys.get(n) {
+            // (an end: its states are the sequence's own, and no boundary's)
+            let states = read
+                .iter()
+                .find(|x| x.0 == key)
+                .and_then(|x| x.1.states.as_ref())
+                .ok_or_else(|| Error(format!("the host tier's end {key:032x} has no states")))?;
+            let (to, spoiled) = (self.part_of(t, 0, 0, 0)?.states, asked(Fault::SpoiledStates));
+            for (&dst, s) in to.iter().zip(states) {
+                // SAFETY: the sequence's state, of as many bytes as the shape's (`decode` read each at that length), and the host's bytes, which live until the stream was waited for
+                // below.
+                unsafe {
+                    match spoiled {
+                        true => crate::dev::memset_async(dst, 0, s.len(), self.dev.stream)?,
+                        false => crate::dev::copy_h2d_async(dst, s.as_ptr() as *const _, s.len(), self.dev.stream)?,
+                    }
+                }
+                bytes += s.len();
+            }
+            self.dev.sync()?;
+        } else if !self.cuts() {
             let key = keys[n - 1];
             let i = match self.kept_copy(keys, n) {
                 Some(i) => i,
@@ -1684,7 +1787,7 @@ mod tests {
         let s = shape();
         let take: Vec<Owed> = [(11, vec![(0, 5), (1, 9)]), (12, vec![(0, 6), (1, 3)]), (13, vec![(1, 4)]), (14, vec![(0, 8)]), (15, vec![(0, 7), (1, 10)])]
             .into_iter()
-            .map(|(key, blocks)| Owed { key, blocks, back: false })
+            .map(|(key, blocks)| Owed { key, blocks, back: false, states: None })
             .collect();
         // (the made-up GPU: a ring's bytes of a block; the 12-bit ring's of block 6 raw, of 7 and 8 void)
         let pool = |ring: usize, form: RingForm, blk: u32| -> Vec<u8> {
