@@ -1081,6 +1081,7 @@ impl MetalModel {
                 return Err(refused("a reply beside another has other last bits than alone"));
             }
         }
+        crate::dynamic::exact_way_is(crate::dynamic::ExactWay::Batched);
         Ok(())
     }
 

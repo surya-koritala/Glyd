@@ -3201,9 +3201,10 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let most = sh.max_ctx.min(fam.max_ctx.unwrap_or(usize::MAX));
     // (a Mac's GPU where it runs the model at the level: the Metal backend, planned within the GPU's working-set limit)
     let metal = crate::plan::metal_choice(a, &c, crate::plan::HostWeights::of(layout, saved.is_some(), true))?;
-    // (exact replies: held by the engine for NVIDIA GPUs alone; refused here before anything is downloaded or packed)
-    if a.has("exact-replies") {
-        return Err(exact_not_held(if metal.is_some() { "the Metal backend" } else { "the CPU backend" }));
+    // (exact replies: a Mac's GPU holds them, checked as the model loads (`MetalModel::take_exact`); the CPU backend has nothing that does, and is refused here
+    // before anything is downloaded or packed)
+    if a.has("exact-replies") && metal.is_none() {
+        return Err(exact_not_held("the CPU backend"));
     }
     let held = crate::plan::HostWeights::of(layout, saved.is_some(), metal.is_some());
     let free = crate::offload::host_memory().unwrap_or(8 << 30);
@@ -5716,9 +5717,9 @@ mod tests {
         assert!(r.what != CPU_NO_ADAPTERS, "{r}");
     }
 
-    /// Exact replies are held on NVIDIA GPUs alone: `--exact-replies` on the CPU backend, and on a Mac's GPU, is refused in words that name the backend and the
-    /// flag to leave out, for `serve` and `run`, before the model's weights are read. Before, the server started, said `Exact replies: a request's reply is the
-    /// same bits alone, beside other requests` and `/v1/glyd/info` said true, and nothing there held it.
+    /// The CPU backend does not hold exact replies: `--exact-replies` there is refused in words that name the backend and the flag to leave out, for `serve` and
+    /// `run`, before the model's weights are read. Before, the server started, said `Exact replies: a request's reply is the same bits alone, beside other
+    /// requests` and `/v1/glyd/info` said true, and nothing there held it. A Mac's GPU holds them, checked as the weights are loaded: it goes on to them.
     #[test]
     fn exact_replies_are_refused_where_nothing_holds_them() {
         let ui = RefCell::new(Ui::silent());
@@ -5735,6 +5736,10 @@ mod tests {
                 };
                 assert!(device.is_empty() || on == "the CPU backend", "--device cpu is the CPU backend");
                 let r = load_cpu(&asked, Layout::Tiered, "m", &ui).err().expect("refused");
+                if on == "the Metal backend" {
+                    assert!(!r.what.contains("exact replies"), "{command} {device:?}: the weights, which are not there: {r}");
+                    continue;
+                }
                 assert!(r.code == 3 && r.what.starts_with(&format!("exact replies (--exact-replies) are not held on {on}: ")), "{command} {device:?}: {r}");
                 assert!(r.fix.contains("Leave out --exact-replies") && r.fix.contains("GLYD_EXACT_REPLIES"), "{command} {device:?}: {r}");
                 // (without the flag the same arguments go on to the weights, which are not there)

@@ -44,6 +44,8 @@ pub(crate) use rows::exact;
 pub(crate) use rows::exact_held;
 #[cfg(any(feature = "dev", target_os = "macos"))]
 pub(crate) use rows::exact_refused;
+#[cfg(target_os = "macos")]
+pub(crate) use rows::exact_way_is;
 #[cfg(test)]
 pub(crate) use rows::pool_blocks;
 pub(crate) use rows::seq_blocks;
