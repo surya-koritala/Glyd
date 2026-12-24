@@ -431,7 +431,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /metrics` | with a key | Prometheus text (version 0.0.4): see Operations |
 | `GET /v1/models`, `GET /v1/models/ID` | yes | the model: `id` is MODEL as typed (with its tag, or the directory's path), `max_model_len` the context; then each LoRA adapter served with it (`--lora`, see LoRA adapters), `id` its name, `parent` the model, `root` its directory, as vLLM lists its adapters; another id is 404 |
 | `POST /v1/chat/completions` | yes | a chat, JSON or SSE |
-| `POST /v1/completions` | yes | a plain completion, JSON or SSE; `suffix` makes it a fill in the middle (see below) |
+| `POST /v1/completions` | yes | a plain completion, JSON or SSE; `suffix` makes it a fill in the middle (see below). The text is given to the model as it is, with the special tokens the model's own tokenizer files add and no chat template: a release's safetensors and its GGUF file can differ in the start token, because their publishers' files do. A release tuned for chat may not follow such a text; ask it through `/v1/chat/completions`, which writes its template |
 | `POST /v1/responses` | yes | OpenAI's Responses API: JSON or SSE, or run in the background (`background: true`); its finished responses kept for `previous_response_id` (see below) |
 | `GET`, `DELETE /v1/responses/ID` | yes | a kept response as it was answered (one in the background as it stands), or let go (`{"id", "object": "response", "deleted": true}`; one in the background is stopped); 404 where it is not kept for the request's key, with why where a bound let it go (see /v1/responses) |
 | `GET /v1/responses/ID/input_items` | yes | its own input items, OpenAI's list (`limit`, `order`, `after`) |
