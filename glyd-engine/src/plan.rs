@@ -6950,7 +6950,9 @@ pub mod sizing {
             let (weights, room) = match dir {
                 None => (flat, None),
                 Some(d) => {
-                    let h = crate::dynamic::gemma4::draft_of(d, c).ok().filter(crate::dynamic::follows_rings)?;
+                    // (a draft model of another kind has keys and values of its own: `draft_model_bytes`)
+                    let own = crate::cli::own_draft_kind(d).then(|| crate::dynamic::gemma4::draft_of(d, c).ok()).flatten();
+                    let h = own.filter(crate::dynamic::follows_rings)?;
                     let values: usize = h.mats.iter().map(|m| m.rows * m.cols).sum();
                     ((values as f64 * bits(Layout::Int6) / 8.0) as u64, Some(crate::dynamic::HeadRoom::of(&h, low, chunk)))
                 }

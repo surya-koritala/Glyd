@@ -767,6 +767,58 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     assert_eq!(LoadPlan { head: Head::None, ..exact }, six("--no-draft"));
 }
 
+/// A draft model that reads the model's keys, for more users than one: planned as a draft head that follows them is, its weights at 6.5 bits a value and the room of its few rows, with no keys, no places and no
+/// notes of its own, so every user keeps its context. For one user the plan is what it was, the drafting in rounds of its own; and where the replies are not guessed it says why.
+#[test]
+fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
+    let dir = model_dir("assistant-planned", "gemma-4-12B-it", &fixture("gemma4_12b_config.json"));
+    let own = dir.join("draft");
+    std::fs::create_dir_all(&own).unwrap();
+    // (the release's draft model: 1,024 wide, four layers, the model's heads, window and vocabulary)
+    let mut small: serde_json::Value = serde_json::from_str(&fixture("gemma4_12b_config.json")).unwrap();
+    let text = small["text_config"].as_object_mut().unwrap();
+    let kinds = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"];
+    text.extend([
+        ("hidden_size".into(), 1024.into()),
+        ("intermediate_size".into(), 8192.into()),
+        ("num_hidden_layers".into(), 4.into()),
+        ("layer_types".into(), kinds.as_slice().into()),
+    ]);
+    small["model_type"] = "gemma4_unified_assistant".into();
+    std::fs::write(own.join("config.json"), small.to_string()).unwrap();
+    let m = format!("{}:wren", dir.to_str().unwrap());
+    let plan =
+        |words: &[&str]| planned(&args(&[&["serve", &m, "--machine", "h100"], words].concat())).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+    for users in ["2", "4", "16"] {
+        let (with, without) = (plan(&["--users", users, "--context", "8192"]), plan(&["--users", users, "--context", "8192", "--no-draft"]));
+        let h = with.head.held().unwrap_or_else(|| panic!("{with:?}"));
+        assert_eq!((h.guesses, h.place, with.draft, with.notes), (HEAD_GUESSES, 0, 0, 0), "{with:?}");
+        assert!(h.bytes > 300 << 20 && h.bytes < 640 << 20, "{} bytes", h.bytes);
+        assert_eq!((with.context, with.kv, with.users), (without.context, without.kv, without.users), "{with:?} against {without:?}");
+        assert!(with.text().contains("its draft model (") && !with.text().contains("draft head"), "{}", with.text());
+    }
+    let one = plan(&["--users", "1", "--context", "8192"]);
+    assert_eq!((one.draft, &one.head), (GEMMA_DRAFT_BYTES, &Head::None), "{one:?}");
+    let exact = plan(&["--users", "4", "--context", "8192", "--exact-replies"]);
+    assert!(matches!(&exact.head, Head::Left(why) if why.contains("--exact-replies")) && exact.text().contains("without its draft model"), "{exact:?}");
+    // (one that is still to come with the download is planned at the most it can be)
+    let c = mc(&fixture("gemma4_12b_config.json"));
+    let lv = sizing::level_of(
+        &args(&["serve", "google/gemma-4-12B-it"]),
+        "google/gemma-4-12B-it",
+        "google/gemma-4-12B-it",
+        crate::weights::Layout::Int4,
+        &c,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let h = lv.beside.expect("a draft model").expect("its bytes");
+    assert_eq!((h.weights, h.bytes(16, 8192), h.per_token, h.places()), (GEMMA_DRAFT_BYTES, GEMMA_DRAFT_BYTES, 0, true));
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
 /// The room of a round of guesses (`dynamic::guess_room`), which a model with recurrent states needs once for the whole engine: in the plan's work, the same whatever the users, and none where
 /// guessing is turned off or the model's own draft head follows the sequences, whose guesses need places and no round. It takes little of what a reply needs more (`guessed_or_plain`): on a card that the plan fills, the level and the context stay what they are without it, and the
 /// room comes out of what the plan keeps free.

@@ -6472,27 +6472,26 @@ impl Dyn {
         r
     }
 
+    /// What the draft model proposes after `last` in a round of its own, and nothing more of the round.
+    #[cfg(feature = "dev")]
+    pub(crate) fn round_guesses(&mut self, last: u32) -> Result<Vec<u32>> {
+        let Some(dr) = self.draft.take() else { return err("no draft model") };
+        // (each guess goes on from the state the one before left: the model's is put back for the round itself)
+        let (state, w) = (dr.p.slot(Slot::Hid), dr.p.d.width(Slot::Hid) * 2);
+        let r = Buf::new(w).and_then(|kept| {
+            copy_d2d_async(kept.ptr, state, w, self.dev.stream)?;
+            let seq = self.round_drafts(&dr, last)?;
+            copy_d2d_async(state, kept.ptr, w, self.dev.stream)?;
+            self.dev.sync()?;
+            Ok(seq[1..].to_vec())
+        });
+        self.draft = Some(dr);
+        r
+    }
+
     fn spec_round_with(&mut self, dr: &Draft, last: u32, sampler: Option<&mut crate::sampler::Sampler>) -> Result<Vec<u32>> {
         let n0 = self.n;
-        let k = dr.k.min(self.ctx.saturating_sub(n0 + 1));
-        if n0 == 0 {
-            return err("spec_round before a prompt");
-        }
-        let mut seq = vec![last];
-        self.dev.sync()?;
-        dr.pos.write(0, &[n0 as i32, n0 as i32 - 1])?;
-        for _ in 0..k {
-            let t = *seq.last().expect("a token");
-            // SAFETY: live buffers of the engine and the draft model; the token is read back after the synchronize.
-            unsafe {
-                self.embed(&[t])?;
-                self.forward(&dr.p, 1, (dr.pos.ptr, dr.pos.ptr + 4), 1)?;
-                copy_d2h_async(self.host.ptr, dr.p.tok.ptr, 4, self.dev.stream)?;
-            }
-            self.dev.sync()?;
-            // SAFETY: the pinned bytes were just written.
-            seq.push(unsafe { *(self.host.ptr as *const i32) } as u32);
-        }
+        let seq = self.round_drafts(dr, last)?;
         let n = seq.len();
         let pos: Vec<i32> = (0..n).map(|i| (n0 + i) as i32).collect();
         self.pos.write(0, &pos)?;
@@ -6517,6 +6516,31 @@ impl Dyn {
         // (GLYD_PROF=1: a drafting round as a pass of its rows, the draft model's passes in it)
         self.prof_pass(n, 0)?;
         Ok(out)
+    }
+
+    /// `last` and the tokens the draft model `dr` proposes after it, as many as a round has: a pass of one row each, all at the place of `last` and over the keys before it.
+    fn round_drafts(&mut self, dr: &Draft, last: u32) -> Result<Vec<u32>> {
+        let n0 = self.n;
+        let k = dr.k.min(self.ctx.saturating_sub(n0 + 1));
+        if n0 == 0 {
+            return err("spec_round before a prompt");
+        }
+        let mut seq = vec![last];
+        self.dev.sync()?;
+        dr.pos.write(0, &[n0 as i32, n0 as i32 - 1])?;
+        for _ in 0..k {
+            let t = *seq.last().expect("a token");
+            // SAFETY: live buffers of the engine and the draft model; the token is read back after the synchronize.
+            unsafe {
+                self.embed(&[t])?;
+                self.forward(&dr.p, 1, (dr.pos.ptr, dr.pos.ptr + 4), 1)?;
+                copy_d2h_async(self.host.ptr, dr.p.tok.ptr, 4, self.dev.stream)?;
+            }
+            self.dev.sync()?;
+            // SAFETY: the pinned bytes were just written.
+            seq.push(unsafe { *(self.host.ptr as *const i32) } as u32);
+        }
+        Ok(seq)
     }
 }
 

@@ -876,10 +876,14 @@ fn load_joined(dir: &std::path::Path, o: &super::Opts, k: usize) -> Result<Dyn> 
     load_of(dir, o, Some(k))
 }
 
-/// The model in `dir`, which has a joined draft head, with it drafting `k` tokens a round or without it (None: a dense decoder with no head too).
+/// The model in `dir`, which has a joined draft head or a draft model of its own kind in its `draft` directory, with it drafting `k` tokens a round or without it (None: a dense decoder with no head too).
 #[cfg(feature = "dev")]
 pub(super) fn load_of(dir: &std::path::Path, o: &super::Opts, k: Option<usize>) -> Result<Dyn> {
     let level = o.layout.unwrap_or(super::Layout::Tiered);
+    let beside = dir.join("draft");
+    if beside.join("config.json").exists() && crate::cli::own_draft_kind(&beside) {
+        return super::gemma4::load_of(dir, &crate::runtime::config::ModelConfig::load(dir)?, k.map(|k| (beside.as_path(), k)), o);
+    }
     if k.is_none() && !crate::runtime::describe::describe_dir(dir)?.0.joined_head() {
         return super::dense::load(dir, o);
     }

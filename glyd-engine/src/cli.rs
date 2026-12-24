@@ -6013,13 +6013,22 @@ mod tests {
         assert!(eight.weights + LOSSY_WORK + eight.reserve + eight.kv <= free, "8 users at {} tokens", eight.context);
         assert_eq!(at(&["serve", model, "--users", "1", "--no-draft"]).context, LOSSY_CTX);
         assert_eq!(at(&["serve", model, "--users", "8", "--no-draft", "--ctx", "8192"]).context, 8192);
-        // (a draft model to come with the download: one user drafted, the context of one; eight held as asked, with no draft model (a drafted engine runs one
-        // sequence at a time), the same plan as --no-draft's)
+        // (a draft model to come with the download: one user drafted in rounds of its own, the context of one; eight held as asked, the draft model following them all as a draft head does, whose room comes
+        // before a context nobody named and after one that was)
         let (one, eight_drafted) = (at(&["serve", model, "--users", "1"]), at(&["serve", model, "--users", "8"]));
         assert!(one.users == 1 && one.draft > 0, "{one:?}");
-        assert_eq!(eight_drafted, eight);
-        // (fit --users N plans that server: N users, no draft model where N > 1; fit alone run's one user, drafted)
-        assert_eq!(at(&["fit", model, "--users", "8"]), eight);
+        let follows = |p: &LoadPlan| p.head.held().map(|h| (h.bytes, h.instead_of));
+        assert_eq!(
+            (follows(&eight_drafted), eight_drafted.users, eight_drafted.draft),
+            (Some((crate::plan::GEMMA_DRAFT_BYTES, Some(eight.context))), 8, 0),
+            "{eight_drafted:?} against {eight:?}"
+        );
+        assert!(
+            eight_drafted.context >= crate::plan::PREFERRED_CTX && eight_drafted.context < eight.context && eight_drafted.gpu_total() <= free,
+            "{eight_drafted:?}"
+        );
+        // (fit --users N plans that server; fit alone run's one user, drafted)
+        assert_eq!(at(&["fit", model, "--users", "8"]), eight_drafted);
         assert!(at(&["fit", model]).users == 1 && at(&["fit", model]).draft > 0);
         // (run, serve and preflight alike: Gemma 4 without a tag is penguin, with one the level asked; so is a plain dense decoder, on the executor too)
         // (the config in a directory: by its Hub name this asked the Hub for the file where no cache held it, and one answer that did not come failed the test)

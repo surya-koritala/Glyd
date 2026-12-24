@@ -3187,7 +3187,8 @@ impl Dyn {
         self.take_exact_way()?;
         // (the pools are made on this engine's GPU, whatever looked at another one on this thread since the load)
         self.dev.make_current()?;
-        self.drafts_beside = self.planned.map_or(users, |p| users.min(p.0)) > 1;
+        // (once several sequences are there, they stay)
+        self.drafts_beside |= self.planned.map_or(users, |p| users.min(p.0)) > 1;
         let follows = self.head_follows();
         if self.draft.is_some() && !follows && self.stage.first && self.stage.last {
             // (a drafted model: its one sequence, each decode step a drafting round, `ModelStep::draft`; more of them where its drafter follows them, `Dyn::head_follows`)

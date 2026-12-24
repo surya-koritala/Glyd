@@ -817,7 +817,8 @@ impl Asked {
 }
 
 /// `glyd-engine headusers DIR PROMPTS.json [--loads chat:1,4,8,16] [--k 1,2,auto] [--rounds 2] [--tokens 128] [--temperature 0] [--ctx 8192] [--chunk N] [--level L] [--prompts-first] [--score]`
-/// (development): the tokens a second of the model in DIR through the scheduler for several users at once, by plain steps (its engine without the head) and with its draft head, K guesses a sequence
+/// (development): the tokens a second of the model in DIR through the scheduler for several users at once, by plain steps (its engine without the head) and with its draft head (or the draft model in its
+/// `draft` directory, which one user alone has in rounds of its own, where no load has more), K guesses a sequence
 /// (`auto`: as many as pay, at most the largest K beside it; `read`: none, though the head reads every row). Each engine is loaded alone, the two in turn, `rounds` times. A load is a kind of PROMPTS.json's (`headkeep`'s) and the numbers of users,
 /// several of them with `;` between; each user has a prompt of the kind, the first ones again where there are fewer. The rate is of the time in which every user has its first token and none its last;
 /// beside it the median first token, the guesses made and kept, the head's time, the GPU's waits for the host around it, and how many of the replies are the plain ones of the first round. Last, the
