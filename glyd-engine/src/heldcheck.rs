@@ -549,8 +549,12 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     // other begins; None: they are asked)
     let bound = (1..).map(|i| i * EVERY).find(|b| b % held.whole_start() == 0).expect("a boundary");
     let begun = bound + 8 - 15;
-    let shared = |e: &mut Dyn, k: usize, known: Option<&[u32]>| -> Result<(Vec<u32>, Vec<Got>)> {
-        let mut s = Sched::new(step(e)?, 3).keeping(true).recording(true).overlapping(ahead);
+    // (`guessed`: the running one's tokens are guessed ahead from those, one guess in five another token, each step to its end)
+    let shared = |e: &mut Dyn, k: usize, known: Option<&[u32]>, guessed: bool| -> Result<(Vec<u32>, Vec<Got>)> {
+        let mut s = Sched::new(step(e)?, 3).keeping(true).recording(true).overlapping(ahead && !guessed);
+        if let Some(known) = known.filter(|_| guessed) {
+            s.knowing(vec![[&prompt(k)[..], known].concat()]);
+        }
         let rider = submit(&mut s, &Ask::new(user_prompt(120, 16, vocab), 300, At::Round(0)));
         // (its own prompt is read before the running one's comes: the two in one pass would be more than `EXACT_ROWS` rows)
         for _ in 0..if plant == "wide" { 0 } else { 4 } {
@@ -569,10 +573,11 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     };
     // (a conversation neither engine has seen, its first tokens those a third one gives in the same steps: the blocks of one run before keep its names, and a boundary's states are kept with the
     // block its name finds)
-    let known = |e: &mut Dyn, k: usize| -> Result<Vec<u32>> { Ok(shared(e, k, None)?.1.remove(0).tokens[..begun].to_vec()) };
-    let known = known(&mut today_small, TURNS)?;
+    let known = |e: &mut Dyn, k: usize| -> Result<Vec<u32>> { Ok(shared(e, k, None, false)?.1.remove(0).tokens[..begun].to_vec()) };
+    let begins = known(&mut today_small, TURNS)?;
+    let known = &begins;
     let was = held.held_done();
-    let ((_, want), (text, got)) = (shared(&mut today, TURNS, Some(&known))?, shared(&mut held, TURNS, Some(&known))?);
+    let ((_, want), (text, got)) = (shared(&mut today, TURNS, Some(known), false)?, shared(&mut held, TURNS, Some(known), false)?);
     let (again, _) = since(&held, &was);
     let widest = got.iter().map(|g| g.widest).max().unwrap_or(0);
     let hand = if alone { Some(by_hand(step(&mut today)?, &text, &got[0], &got[1])?) } else { None };
@@ -646,6 +651,19 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
                             Back::Again => format!(", {sent} sent back in the middle and run again"),
                             Back::Swapped(_) => format!(", {sent} sent back in the middle and swapped to the host"),
                         },
+                    ),
+                );
+            }
+            if !small && !planted {
+                let (want, was) = (shared(&mut places, TURNS, Some(&begins), true)?.1, guess.held_done());
+                let got = shared(&mut guess, TURNS, Some(&begins), true)?.1;
+                let ((again, _), refused) = (since(&guess, &was), guess.held_done().refused - was.refused);
+                say(
+                    want == got && got[1].found == bound && again > 0 && refused > 0,
+                    format!(
+                        "a request that begins as a running one does, whose tokens are guessed ahead: {} of its prompt tokens found, at a boundary the other's reply passed ({bound}); both replies those of the engine with places: {}; {refused} guesses refused, {again} rows run again",
+                        got[1].found,
+                        want == got
                     ),
                 );
             }
