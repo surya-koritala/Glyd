@@ -11,14 +11,14 @@ use crate::launch;
 use glyd_gpu::pack::INT4_TAG;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
-/// The most rows of `Form::Few`. (A unit has 8 pairs of an expert at most, so an expert many rows choose is read once for each 8 of them.) On an L40S `Form::Many` was 9 to 11% slower at
-/// 4 and 8 rows, so that a decode step keeps a kernel of its own.
+/// The most rows of `Form::Few`. (A unit has 8 pairs of an expert at most, so an expert many rows choose is read once for each 8 of them.) On an L40S `Form::Many` was
+/// the slower at 4 and 8 rows, so that a decode step keeps a kernel of its own.
 pub const ROWS: usize = 16;
-/// The pairs an expert, on average over a layer's experts, below which a pass of many rows takes `Form::Many`: as far as it was measured, and faster (up to 32 pairs an expert on 256
-/// experts of 2048 by 512 and 171 on 48 of 1280 by 512, at 2,048 rows, even choices and uneven ones). Measured on an RTX 4080 SUPER and an L40S, not derived from their properties.
+/// The pairs an expert, on average over a layer's experts, below which a pass of many rows takes `Form::Many`: as far as it was measured, and faster (up to 64 pairs an expert on 256
+/// experts of 2048 by 512 and 171 on 48 of 1280 by 512, both at 2,048 rows, even choices and uneven ones). Measured on an RTX 4080 SUPER and an L40S, not derived from their properties.
 const PAIRS_AN_EXPERT: usize = 172;
 /// The same on an L4: where the step products' first goes to their prompt kernel, which unpacks a weight once for 128 pairs. Up to there one launch was the faster at every count
-/// measured; past it 7 to 9% slower at 107 pairs an expert spread evenly, and 2 to 10% faster at 107 uneven ones, 128 and 171 (whole layers, 48 experts of 1280 by 512).
+/// measured; past it the slower at 107 pairs an expert spread evenly, and the faster at 107 uneven ones, 128 and 171 (whole layers, 48 experts of 1280 by 512).
 const PAIRS_AN_EXPERT_L4: usize = crate::fold::MOE_PROMPT_FROM[0] as usize;
 /// The shared memory of a block of `Form::Many`'s launch beside its own arrays: its sums (kernels/experts.cu: `part`, 8 of 64 rows by 24 pairs, fp32).
 const MANY_SHARED: u32 = 8 * 64 * 24 * 4;
