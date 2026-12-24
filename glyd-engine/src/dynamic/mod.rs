@@ -63,6 +63,9 @@ pub(crate) use rows::Hold;
 pub(crate) use rows::BATCH_PREFILL_ASKED;
 pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{free_sized, layer_rooms, marks_kept, one_sequence_op, stage_holds, twelve_bit_rings, unplanned, HeadRoom, SeqRoom, StepRoom};
+mod held_rows;
+#[cfg(feature = "dev")]
+pub(crate) use held_rows::Done as HeldDone;
 pub mod lower;
 pub mod lower_comp;
 pub mod mla;
@@ -2453,6 +2456,8 @@ pub struct Dyn {
     named: snaps::Snaps,
     /// Where each sequence's states are while guessed tokens ride in the steps (src/dynamic/places.rs): none for a model without states, or whose drafts do not ride.
     places: places::Places,
+    /// The rows each sequence holds beside its states, where those are written now and then (src/dynamic/held_rows.rs): none where they are written at every step.
+    held: held_rows::Held,
     /// A draft head that follows every sequence of the scheduler's steps (src/dynamic/follow.rs): what it needs of the step that ran last; None where the engine has no such
     /// head or was not made ready for a scheduler. `guess_rows`: the rows of its pass whose guesses are asked for, as `head_rows` are the model's (empty: the pass's last ones).
     follows: Option<follow::Follows>,
@@ -3918,6 +3923,7 @@ impl Dyn {
             snaps: Vec::new(),
             named: snaps::Snaps::none(),
             places: places::Places::default(),
+            held: held_rows::Held::default(),
             follows: None,
             guess_rows: Vec::new(),
             head_whole: false,
@@ -4046,11 +4052,12 @@ impl Dyn {
     /// `prefill` / `step` (the scheduler's rounds: `ModelStep::make_current`): a look at another GPU on this thread since the last pass leaves this one's work its own.
     pub fn reset(&mut self) -> Result<()> {
         self.dev.make_current()?;
-        self.n = 0;
+        self.set_seq_n(self.seq, 0);
         self.pending = None;
         self.prompt_is(self.seq, None);
         self.head_reset();
         self.places.home(self.seq);
+        self.held.whole(self.seq);
         for b in &self.states {
             b.fill_async(0, self.dev.stream)?;
         }
@@ -5911,7 +5918,7 @@ impl Dyn {
             }
             self.dev.sync()?;
         }
-        self.n = start + keep;
+        self.set_seq_n(self.seq, start + keep);
         Ok(())
     }
 
@@ -5994,12 +6001,46 @@ impl Dyn {
         (self.seqs.len(), self.seq)
     }
 
-    /// The states of the sequence in `slot` in its own buffers: copied there, on the stream, where they are in a place of the guessed rows' (src/dynamic/places.rs).
+    /// The states of the sequence in `slot`, after all its tokens, in its own buffers: copied there, on the stream, where they are in a place of the guessed rows'
+    /// (src/dynamic/places.rs); written there where it holds rows beside them (src/dynamic/held_rows.rs).
     pub(super) fn states_home(&mut self, slot: usize) -> Result<()> {
+        if self.held.on() {
+            let own = self.states_in(slot, None)?;
+            self.states_to(slot, self.seq_n(slot), &own)?;
+            self.held.whole(slot);
+        }
         match self.places.home(slot) {
             Some(p) => self.copy_home(slot, p),
             None => Ok(()),
         }
+    }
+
+    /// The states of the sequence in `slot` after its first `upto` tokens, written to the buffers at `to`, queued on the stream: a copy of its states, those run on over the rows it holds up to
+    /// there (src/dynamic/held_rows.rs). Its states and its rows stay as they are, where `to` is not their own buffers.
+    pub(super) fn states_to(&self, slot: usize, upto: usize, to: &[u64]) -> Result<()> {
+        let (from, s) = (self.states_in(slot, self.places.at(slot))?, self.dev.stream);
+        let Some(word) = self.held.up_to(slot, upto)? else {
+            for ((&dst, &src), b) in to.iter().zip(&from).zip(&self.states).filter(|((d, f), _)| d != f) {
+                // SAFETY: the sequence's state and a live buffer of its bytes; the stream orders the copy after the steps that wrote it.
+                unsafe { copy_d2d_async(dst, src, b.bytes, s)? };
+            }
+            return Ok(());
+        };
+        let rings = self.held.rings_of(slot);
+        for op in std::iter::once(&self.big.d.first).chain(self.big.d.layers.iter().flatten()) {
+            // SAFETY: the sequence's state and its ring of the rows the word names, `to` a live buffer of the state's bytes; the stream orders the launch after the steps that wrote them.
+            unsafe {
+                match *op {
+                    Op::GdnDelta { state: i, nk, nv, .. } => self.k35.delta_held_state(s, from[i], rings[i], word, to[i], nk as i32, nv as i32)?,
+                    ref op => {
+                        if let Some((i, c, h)) = held_rows::inputs(op, self.big.d.hidden) {
+                            self.k35.inputs_held_state(s, from[i], rings[i], word, to[i], c, h)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Place `p`'s states copied to the own buffers of the sequence in `slot`, queued on the stream: before the step that writes the place again.
@@ -6556,7 +6597,8 @@ impl crate::conv::Gen for Dyn {
             } else {
                 k * (self.kc.bytes + self.vc.bytes) as u64
             },
-            state: k * self.states.iter().map(|b| b.bytes as u64).sum::<u64>(),
+            // (and the rows they hold beside their states, src/dynamic/held_rows.rs)
+            state: k * self.states.iter().map(|b| b.bytes as u64).sum::<u64>() + self.held.room() as u64,
             kv_type: crate::plan::kv_format_of(self.holds_12bit_pages()),
             state_type,
         })
