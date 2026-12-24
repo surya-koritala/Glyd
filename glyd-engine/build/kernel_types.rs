@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 /// The C types of the kernels' arguments that are not pointers, and the Rust type passed for each.
-const TYPES: [(&str, &str); 31] = [
+const TYPES: [(&str, &str); 30] = [
     ("int", "i32"),
     ("int32_t", "i32"),
     ("unsigned", "u32"),
@@ -24,7 +24,6 @@ const TYPES: [(&str, &str); 31] = [
     ("signed char", "i8"),
     ("unsigned char", "u8"),
     ("bool", "bool"),
-    ("NextPf", "crate::kern::NextPf"),
     ("RowArgs", "crate::kern::steps::RowArgs"),
     ("C2Segs", "crate::cb2_prefill::Segs"),
     ("AttnArgs", "crate::dynamic::attn::AttnArgs"),

@@ -346,7 +346,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         states: Vec::new(),
         final_norm: None,
         decoded: true,
-        skinny: false,
+        few_rows_as_before: false,
         embed,
         lm,
         softcap: m.head.softcap.unwrap_or(0.0),

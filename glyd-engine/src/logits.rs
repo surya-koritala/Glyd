@@ -9547,6 +9547,7 @@ mod tests {
     /// the Hummingbird digests of tests/packs are `packcheck::hb_digest`'s. The two sm89 cards of the M2 gate have their own: the RTX 4080 SUPER's (the CI runner's,
     /// its first 13 rows the ones recorded on 2026-11-20 under the name sm89, the long prompt's row recorded again on 2026-11-26 after the attention kind's prompt
     /// kernels: the first and last hashes below; its qwen35 pin and Hummingbird digest recorded on 2026-11-26) and the L4's; the A10's as recorded on 2026-11-25.
+    /// Both cards' pins of nemotron-h at kestrel recorded again on 2026-12-24, when the products of a few rows became the engine's own by shape (src/skinny.rs).
     /// The RTX 4080 SUPER's qwen35 pin recorded again on 2026-12-05 on that case's new draw (`QWEN35_HEAD`); the L4's pin of the case was of the draw
     /// before it and is gone until an L4 records the new one (`logitsrecord qwen35 --from engine --bound bits --out tests/logits` there): an L4 holds
     /// qwen35 to its reference alone till then.
@@ -9569,7 +9570,7 @@ mod tests {
                 let want = match (fx.case.as_str(), level.as_str()) {
                     ("dense", "penguin") => ("c10bf3a7802bd57f", "26899fdc2b62608f"),
                     ("nemotron-h", "penguin") => ("6d103e0f42360970", "12d93c41a0347be4"),
-                    ("nemotron-h", "kestrel") => ("3e37ca1da26d4ccd", "821f510efcda820e"),
+                    ("nemotron-h", "kestrel") => ("13fa3fd340737af0", "85c7ba60847f1c90"),
                     ("qwen35", "penguin") => ("1dc07bb64d5a584a", "b3e49a58f57f4984"),
                     other => panic!("{other:?}: a pin of the RTX 4080 SUPER not named here"),
                 };
@@ -11615,7 +11616,7 @@ fn planned_for(case: &str, level: &str, users: usize) -> Result<(crate::plan::Lo
                 let gpu = l.first_gpu(c.placement.as_ref());
                 (l, gpu)
             })
-            .ok_or_else(|| Error(format!("the planner has no plan of the loader for the random {case} model (an estimate alone)")))
+            .ok_or_else(|| Error(format!("the planner has no plan of the loader for the random {case} model (an estimate alone): {}", f.plan.notes.join("; "))))
     })();
     let _ = std::fs::remove_dir_all(&dir);
     got
@@ -14440,6 +14441,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     let ones_before = e.one_replays.get();
     // (GLYD_ENGINE_PLACES: the expert cache's places the scheduler makes another number, where the engine has such places: held below)
     let places_made = e.expert_cache_bytes();
+    e.time_steps()?;
     let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let chunk = crate::sched::ModelStep::chunk(step);
     // (whether a sequence sent back and run again from its tokens reads what it wrote a step each, as it was first made: with prompts one a pass, #1075)
@@ -14881,6 +14883,11 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     s.stop_rows();
     drop(s);
+    // (every step above, a graph's replay, pieces, a prompt's chunk beside rows that decode and a step launched ahead alike, has a time on the GPU above zero and at most
+    // the host's since it began (rows.rs `Gaps`), which GLYD_ENGINE_STEP_PROF=1 and GLYD_PROF=1 report)
+    let [timed, untimed] = e.steps_read();
+    println!("{} the GPU's time of each step: measured of {timed}, not of {untimed}", if timed > 0 && untimed == 0 { "PASS" } else { "FAIL" });
+    fails += (timed == 0 || untimed > 0) as usize;
     // (decode steps of several rows replay a CUDA graph of their padded rows where the description takes one (src/dynamic/rows.rs `rows_bucket`), every kind's (`capturable`),
     // up to the ladder's top (`rows_top`: the head's rows, or the expert cache's plan on the GPU's, 64, each row count its own); with prompts one a pass, a description with experts decodes a
     // sequence a step. A step of one row replays its sequence's own graph)

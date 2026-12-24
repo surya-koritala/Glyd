@@ -82,8 +82,8 @@ use crate::ffi::{err, Error, Lib, Result};
 use crate::gemma4::{rotary, EMBED_GROUPS};
 use crate::gpu_ops::{Gemm, GpuOps};
 use crate::kern::embed_plan;
+use crate::kern::KernG4;
 use crate::kern::{lists, norm_threads, Kern, Rows};
-use crate::kern::{pf_kib, KernG4, NextPf};
 use crate::kern::{GdnWs, KernMamba2, KernShortConv, SsdWs};
 use crate::kern35::{Kern35, Mat};
 use crate::launch;
@@ -978,8 +978,9 @@ pub struct ModelDesc {
     pub final_norm: Option<(usize, Slot, bool)>,
     /// Long prompt chunks decode a matrix and multiply it dense (where the library's route says so), as Qwen3.5's engine does.
     pub decoded: bool,
-    /// Products of up to 16 rows take the skinny kernels where they take the layout (else the library's: Qwen3.5's engine's, to the digit).
-    pub skinny: bool,
+    /// Read on a GPU class alone whose products of a few rows nobody has timed (`SkinnyKern::chosen`): whether those of 2,048 rows and up are the engine's own there, as this description's were before the choice went by the matrix's shape.
+    /// A class that is measured no longer reads it, and it goes with the last one.
+    pub few_rows_as_before: bool,
     /// The embedding's matrix (its rows read by token), and the LM head's (the same where they are tied).
     pub embed: usize,
     pub lm: usize,
@@ -1038,7 +1039,7 @@ impl std::fmt::Debug for ModelDesc {
             .field("states", &self.states)
             .field("final_norm", &self.final_norm)
             .field("decoded", &self.decoded)
-            .field("skinny", &self.skinny)
+            .field("few_rows_as_before", &self.few_rows_as_before)
             .field("embed", &self.embed)
             .field("lm", &self.lm)
             .field("softcap", &self.softcap)
@@ -2289,7 +2290,6 @@ pub struct Dyn {
     ldec: Option<attn::LibDecode>,
     km: mla::KernMla,
     skinny: crate::skinny::SkinnyKern,
-    skinny_on: bool,
     big: Part,
     draft: Option<Draft>,
     /// The drafter of the scheduler's lone sequence (src/draft.rs: prompt lookup, a draft model of any family), where `set_lookup` or `set_drafter` turned
@@ -2350,8 +2350,6 @@ pub struct Dyn {
     planned: Option<(usize, u64)>,
     /// Passes of up to this many rows take the decode step's split attention (1, or a drafted round's k + 1: the same kernel, so drafted = plain).
     split_rows: usize,
-    pf_kib: [usize; 3],
-    pf_shift: i32,
     pub bytes: usize,
     /// `--prof` (and GLYD_PROF=1, src/dynamic/prof.rs): an event after each stage of an eager pass (`prof_take`); the step graph's own (`gmarks`), captured with it
     /// where it was captured with these on, recorded by each replay. The events of eager passes taken are kept for the next (`spare`).
@@ -3691,7 +3689,6 @@ impl Dyn {
             ldec,
             km,
             skinny,
-            skinny_on: crate::tune!("GLYD_G4_SKINNY").map_or(big.d.skinny, |v| v != "0"),
             big,
             draft,
             lookup: None,
@@ -3734,8 +3731,6 @@ impl Dyn {
             planned: None,
             ctx,
             split_rows: rows_out,
-            pf_kib: pf_kib(crate::tune!("GLYD_G4_PF").as_deref())?,
-            pf_shift: crate::tune!("GLYD_G4_PF_SHIFT").and_then(|v| v.parse().ok()).filter(|v| (5..=7).contains(v)).unwrap_or(7),
             bytes,
             // (GLYD_PROF=1: every pass's operations timed, the step graph's inside it)
             prof: prof::on().then(Default::default),
@@ -4025,20 +4020,7 @@ impl Dyn {
     }
 
     fn skinny_takes(&self, p: &PackBuf, m: usize) -> bool {
-        self.skinny_on && (1..=16).contains(&m) && p.whole_rows() >= 2048 && crate::skinny::SkinnyKern::takes(&p.pack)
-    }
-
-    /// The L2 prefetch of `kib` KiB of each first-wave block of `p` (where `lin` takes it skinny) and the spare blocks of `threads` that issue it (GLY-312).
-    fn pf(&self, w: &Mat, m: usize, kib: usize, threads: u32) -> (NextPf, u32) {
-        let Mat::Packed(p) = w else { return (NextPf::default(), 0) };
-        let Some((data, scales, ds, ss)) = crate::skinny::SkinnyKern::regions(&p.pack).filter(|_| kib > 0 && self.skinny_takes(p, m)) else {
-            return (NextPf::default(), 0);
-        };
-        let dhead = ((kib as u64 * 1024).min(ds) / 128 * 128) as i32;
-        let shead = ((dhead as u64 * ss / ds).div_ceil(128) * 128).min(ss) as i32;
-        let regions = ((p.pack.rows / 64) as i32).min(2 * self.dev.sms);
-        let lines = regions as u32 * ((dhead + shead) >> self.pf_shift) as u32;
-        (NextPf { data, scales, dstride: ds as i64, sstride: ss as i64, dhead, shead, regions, shift: self.pf_shift }, lines.div_ceil(4 * threads))
+        (1..=16).contains(&m) && self.skinny.chosen(&p.pack, p.whole_rows(), self.big.d.few_rows_as_before)
     }
 
     unsafe fn lin(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
@@ -4184,17 +4166,6 @@ impl Dyn {
         decodes_by(m, twelve, from, &|rows| lib.route(gpu, twelve, o, k, rows))
     }
 
-    /// The matrix the next product after op `i` of layer `l` of `p` reads, and its rows (the LM head's after the last layer: `head`).
-    fn next_linear(p: &Part, l: usize, i: usize, n: usize, head: usize) -> (&Mat, usize) {
-        let later = p.d.layers[l][i + 1..].iter().chain(p.d.layers[l + 1..].iter().flatten());
-        for op in later {
-            if let Op::Linear { w, .. } = op {
-                return (&p.mats[*w], n);
-            }
-        }
-        (&p.mats[p.d.post.unwrap_or(p.d.lm)], head.max(1))
-    }
-
     /// The tokens' raw embedding rows into the big model's X.
     unsafe fn embed(&self, tokens: &[u32]) -> Result<()> {
         tp::pass_begun();
@@ -4324,7 +4295,7 @@ impl Dyn {
         k.hc_mix(s, gw, sn, il, p.slot(Slot::H), inj, n, d, hc)
     }
 
-    unsafe fn op(&self, p: &Part, l: usize, i: usize, op: &Op, n: usize, pos: (u64, u64), head: usize) -> Result<()> {
+    unsafe fn op(&self, p: &Part, l: usize, i: usize, op: &Op, n: usize, pos: (u64, u64)) -> Result<()> {
         let s = self.dev.stream;
         let (nu, eps, hid) = (n as u32, p.d.eps, p.d.hidden as i32);
         let nt = norm_threads(hid)?;
@@ -4344,20 +4315,16 @@ impl Dyn {
             }
             Op::Attn(ref a) => match a.picked {
                 true => self.attn_picked(p, a, n, pos.0),
-                false => self.attn(p, l, i, a, n, pos, head),
+                false => self.attn(p, a, n, pos),
             },
             Op::AddNorm { y, post, scalar, next } => {
-                let (nx, rows) = Self::next_linear(p, l, i, n, head);
-                let (pf, pfb) = self.pf(nx, rows, self.pf_kib[1], nt);
                 let sc = scalar.map_or(0u64, |k| p.small[k].ptr);
                 let call = Rows::sandwich(p.slot(Slot::X), p.slot(y), p.small[post].ptr, sc, p.small[next].ptr, p.slot(Slot::H), nu, hid, eps);
-                self.kern.rows.run(s, &call.prefetch(pf, pfb))?;
+                self.kern.rows.run(s, &call)?;
                 self.mark("norms")
             }
             Op::GeluMul { inter } => {
-                let (nx, rows) = Self::next_linear(p, l, i, n, head);
-                let (pf, pfb) = self.pf(nx, rows, self.pf_kib[2], 256);
-                self.kern.rows.run(s, &Rows::gate(lists::GELU_GATE_ROUNDED, p.slot(Slot::Gu), p.slot(Slot::M), nu, inter as i32).prefetch(pf, pfb))?;
+                self.kern.rows.run(s, &Rows::gate(lists::GELU_GATE_ROUNDED, p.slot(Slot::Gu), p.slot(Slot::M), nu, inter as i32))?;
                 self.mark("gelu")
             }
             Op::Norm { x, w, y } => {
@@ -5123,8 +5090,8 @@ impl Dyn {
         if let Some(d) = self.dump.as_ref().filter(|_| dump) {
             d.borrow_mut().1 += 1;
         }
-        if st.first && !self.in_piece(&mut pc, p, 0, 0, &p.d.first, n, pos, head)? {
-            self.op(p, 0, 0, &p.d.first, n, pos, head)?;
+        if st.first && !self.in_piece(&mut pc, p, 0, 0, &p.d.first, n, pos)? {
+            self.op(p, 0, 0, &p.d.first, n, pos)?;
             if dump {
                 self.dump_op(p, usize::MAX, 0, &p.d.first, n)?;
             }
@@ -5146,7 +5113,7 @@ impl Dyn {
                     return err(format!("layer {l}, operations {:?}: steps joined to a core, which no core of this engine takes", stage.ops));
                 }
                 let (i, op) = (stage.core, &ops[stage.core]);
-                if self.in_piece(&mut pc, p, l, i, op, n, pos, head)? {
+                if self.in_piece(&mut pc, p, l, i, op, n, pos)? {
                     continue;
                 }
                 // (a preparation whose keys and values go to 12-bit pages writes staging rows and no sequence's ring: the pass's rows at once, and one
@@ -5159,13 +5126,13 @@ impl Dyn {
                     let mut r = Ok(());
                     if let Op::Attn(a) = op {
                         if a.writes && self.pages12(p, a.ring).is_some() {
-                            self.attn_prep(p, l, i, a, n, pos, head)?;
+                            self.attn_prep(p, a, n, pos)?;
                             self.prepped.set(true);
                         }
                         if lead > 0 {
                             r = match a.picked {
                                 true => self.attn_picked_lead(p, a, (lead, n), pos.0),
-                                false => self.attn_lead(p, l, i, a, (lead, n), pos, head),
+                                false => self.attn_lead(p, a, (lead, n), pos),
                             };
                         }
                     } else if lead > 0 {
@@ -5179,7 +5146,7 @@ impl Dyn {
                         self.at.set(Some(k));
                         self.start.set(part.start);
                         let off = 4 * part.row0 as u64;
-                        r = self.op(p, l, i, op, part.rows, (pos.0 + off, pos.1 + off), head);
+                        r = self.op(p, l, i, op, part.rows, (pos.0 + off, pos.1 + off));
                         self.at.set(None);
                         if r.is_err() {
                             break;
@@ -5195,7 +5162,7 @@ impl Dyn {
                 }
                 let input = self.route_input(p, op, n)?;
                 let kept = self.kept_input(p, op, n)?;
-                self.op(p, l, i, op, n, pos, head)?;
+                self.op(p, l, i, op, n, pos)?;
                 self.trace_op(p, l, op, n)?;
                 self.trace_route(p, l, op, n, input)?;
                 self.trace_pick(p, l, op, n, pos.0)?;
@@ -5242,9 +5209,8 @@ impl Dyn {
         if head > 0 {
             self.logits_pass(p, n, head)?;
         }
-        if std::ptr::eq(p, &self.big) {
-            self.gap_end()?;
-        }
+        // (`Gaps`: a draft model's or a draft head's pass too, whose round is one step)
+        self.gap_end()?;
         self.queued.set(queue.elapsed().as_secs_f64() * 1e3);
         Ok(())
     }
@@ -5475,6 +5441,7 @@ impl Dyn {
                     self.one_replays.set(self.one_replays.get() + 1);
                     self.rplayed.set(None);
                     self.dcalls.set(self.gcalls);
+                    self.gap_end()?;
                 }
                 _ => self.forward(&self.big, n, (pp, pp), head)?,
             }
@@ -6472,7 +6439,7 @@ pub fn prodbench(a: &crate::args::Args) -> Result<()> {
         let run = |m: &PackBuf| -> Result<()> {
             // SAFETY: live buffers of the sizes the product reads and writes.
             unsafe {
-                if crate::skinny::SkinnyKern::takes(&m.pack) && m.pack.rows >= 2048 {
+                if skinny.chosen(&m.pack, m.pack.rows as usize, d.few_rows_as_before) {
                     skinny.gemv(dev.stream, &m.pack, x.ptr, y.ptr, 1)
                 } else {
                     lib.linear(&m.pack, x.ptr, 1, y.ptr, ws.ptr, ws.bytes, done.ptr, dev.stream)

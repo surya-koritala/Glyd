@@ -47,6 +47,8 @@ pub struct SkinnyKern {
     known: bool,
     /// GLYD_SKINNY_FORM=0, 1 or 2 (a development build's): every product by its own loads, asking ahead, or split where the GPU splits at all, whatever `form` says.
     pick: Option<Form>,
+    /// GLYD_SKINNY (a development build's): 0, no product of the engine's is one of these; all, every one they take, of any size (a small random model's too, for the checks against a reference); else `faster` decides.
+    engine: Option<String>,
 }
 
 /// A step's bytes in a layout (kernels/skinny.cu).
@@ -113,6 +115,37 @@ fn form(blocks: usize, cols: usize, layout: u32, m: usize, sms: i32) -> Form {
     }
 }
 
+/// Whether the products of 1 to 16 rows by a matrix of `rows` rows (the whole one's) and `cols` columns in `layout` are these and not the library's, on a GPU of `sms` processors whose class was measured. The two differ in their
+/// bits, so this is a table and never timed on the machine: equal machines answer alike. One answer for all of 1 to 16 rows, so that a row's bits are its own in every pass.
+///
+/// Measured 2026-12-23 as `limits`, on the L4, the 4080 SUPER and the L40S, each product against the library's at 1, 4, 8 and 16 rows. These from 2,048 rows, up to 35% faster:
+/// - Int4, Int5 and Int6 from 22 row blocks for each 100 processors: up to 14% slower at 14 (L4), up to 18% faster at 22 (L40S) but for two shapes there: 2,048 x 4,096 of Int6 2% slower at 1 row, 2,048 x 6,144 of Int4 4% slower at 16.
+/// - The exact four-bit layout from 28: up to 14% slower at 22 (L40S). Under 2,560 rows it takes up to 4,096 columns, or any from 50 blocks: at 40 (4080 SUPER) longer ones gained up to 6% and lost 5 to 11% at 16 rows.
+/// - Not where a few more row blocks than run at once, two a processor, leave a short second wave: up to 9% slower with 192 blocks and up to 6% with 161 where 160 run (4080 SUPER), up to 5% with 128 where 116 do (L4).
+/// - Not six bits of 12,288 columns and more with more row blocks than processors: 3% slower at 16 rows (L4), as the processors with two blocks finish last. The exact four-bit layout loses more there at 16 rows than it gains at fewer, and
+///   keeps the product it had.
+fn faster(layout: u32, rows: usize, cols: usize, sms: i32) -> bool {
+    let (blocks, sms) = (rows / 64, sms.max(1) as usize);
+    let short_wave = blocks > 2 * sms && blocks < 3 * sms;
+    let uneven = layout == INT6 && blocks > sms && cols >= 12288;
+    if rows < 2048 || short_wave || uneven {
+        return false;
+    }
+    match layout {
+        INT4H => 100 * blocks >= 28 * sms && (rows >= 2560 || cols <= 4096 || 100 * blocks >= 50 * sms),
+        _ => 100 * blocks >= 22 * sms,
+    }
+}
+
+/// Whether the products of a few rows by such a matrix are these: by `faster` on a GPU class that was measured (`known`), else as they were (`before`: these from 2,048 rows, or the library's).
+fn ours(layout: u32, rows: usize, cols: usize, known: bool, sms: i32, before: bool) -> bool {
+    if known {
+        faster(layout, rows, cols, sms)
+    } else {
+        before && rows >= 2048
+    }
+}
+
 impl SkinnyKern {
     pub fn load(dev: &Dev) -> Result<SkinnyKern> {
         Ok(SkinnyKern {
@@ -132,6 +165,7 @@ impl SkinnyKern {
                 "1" => Form::Asks,
                 _ => Form::Split,
             }),
+            engine: crate::tune!("GLYD_SKINNY"),
         })
     }
 
@@ -144,14 +178,17 @@ impl SkinnyKern {
             && w.cols % 32 == 0
     }
 
-    /// Where a block of 64 rows of `w` starts (as `gemv` reads it): its steps at data + r * .2 and its scale words at .1 + r * .3, for the L2 prefetch of a product to come.
-    pub fn regions(w: &Pack) -> Option<(u64, u64, u64, u64)> {
-        let Words::Tiered { blocks, tiers, .. } = w.words else { return None };
-        if !SkinnyKern::takes(w) {
-            return None;
-        }
-        let (sb, ks) = (step_bytes(tiers[0] >> 24) as u64, (w.cols / 16) as u64);
-        Some((w.data, blocks, ks * sb, ks / 2 * 128))
+    /// Whether the engine's products of 1 to 16 rows by `w` are these and not the library's, `whole` the rows of the whole matrix (`w` may be a slice of it). A GPU class nobody measured keeps the product it had: these
+    /// from 2,048 rows if `before` (`few_rows_as_before`), else the library's. Never a matter of how many of the 16 rows there are: a row's bits are
+    /// then its own in every pass of up to 16.
+    pub fn chosen(&self, w: &Pack, whole: usize, before: bool) -> bool {
+        let Words::Tiered { tiers, .. } = w.words else { return false };
+        SkinnyKern::takes(w)
+            && match self.engine.as_deref() {
+                Some("0") => false,
+                Some("all") => true,
+                _ => ours(tiers[0] >> 24, whole, w.cols as usize, self.known, self.sms, before),
+            }
     }
 
     /// y [m, rows] (bf16) = x [m, cols] (bf16) W^T for `w` in the Int4, Int5 or Int6 layout, `m` from 1 to 8, on `s`: the same bf16 weights and fp32 sums as `Lib::linear` makes (the same error against the exact product), from
@@ -231,6 +268,29 @@ mod tests {
         assert!([58, 80, 142].iter().all(|&sms| measured((8, 9), sms)));
         assert!([(7, 5, 40), (8, 0, 108), (8, 6, 72), (8, 9, 24), (9, 0, 132), (12, 0, 188)].iter().all(|&(a, b, sms)| !measured((a, b), sms)));
     }
+
+    /// Which products are the engine's: a matter of the layout, the whole matrix's shape and the GPU's generation and processors, never of the rows multiplied.
+    #[test]
+    fn the_products_of_few_rows_are_these_where_they_were_measured_faster() {
+        let of = |rows, cols, sms| [INT4H, INT4, INT5, INT6].map(|l| faster(l, rows, cols, sms));
+        for sms in [58, 80, 142] {
+            assert_eq!([1984, 2560, 3840, 30720].map(|r| of(r, 4096, sms)), [[false; 4], [true; 4], [true; 4], [true; 4]]);
+        }
+        // (2,048 rows: 55, 40 and 23 row blocks for 100 processors)
+        assert_eq!([58, 80, 142].map(|sms| of(2048, 4096, sms)), [[true; 4], [true; 4], [false, true, true, true]]);
+        assert_eq!([58, 80, 142].map(|sms| of(2048, 8192, sms)), [[true; 4], [false, true, true, true], [false, true, true, true]]);
+        // (a short second wave, and six bits on long columns where some processors have two blocks)
+        assert_eq!([58, 80, 142].map(|sms| of(8192, 4096, sms)), [[false; 4], [true; 4], [true; 4]]);
+        assert_eq!([58, 80, 142].map(|sms| of(10304, 2688, sms)), [[false; 4], [false; 4], [true; 4]]);
+        assert_eq!([58, 80].map(|sms| of(3840, 15360, sms)), [[true, true, true, false], [true; 4]]);
+        // (a class not measured: every layout as the description had it, and a measured one never by the description)
+        for l in [INT4H, INT4, INT5, INT6] {
+            for rows in [1984, 2048, 8192, 30720] {
+                assert!([24, 72, 108, 132, 188].iter().all(|&sms| [false, true].iter().all(|&b| ours(l, rows, 4096, false, sms, b) == (b && rows >= 2048))));
+                assert!([58, 80, 142].iter().all(|&sms| ours(l, rows, 4096, true, sms, false) == ours(l, rows, 4096, true, sms, true)));
+            }
+        }
+    }
 }
 
 #[cfg(feature = "dev")]
@@ -287,7 +347,9 @@ mod bench {
         ("qx attn qkv", 13312, 2560),
         ("qx attn o", 2560, 6144),
         ("qx head", 248320, 2560),
-        // (matrices of few row blocks: Gemma 4 12B's, Granite 4.2 3B's and LFM3-1.7B's, hidden sizes of 3,840, 2,560 and 2,048)
+        // (matrices of few row blocks: a hidden size of 5,376, where a few of 80 processors have two blocks, and Gemma 4 12B's, Granite 4.2 3B's and LFM3-1.7B's, hidden sizes of 3,840, 2,560 and 2,048)
+        ("few 5376 down", 5376, 21504),
+        ("few 5376 o", 5376, 8192),
         ("few 3840 down", 3840, 15360),
         ("few 3840 o", 3840, 4096),
         ("few 2560 down", 2560, 8192),

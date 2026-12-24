@@ -525,7 +525,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage, vo: &V4Op
         states,
         final_norm: None,
         decoded: false,
-        skinny: false,
+        few_rows_as_before: false,
         embed,
         lm,
         softcap: 0.0,
@@ -985,7 +985,9 @@ mod v4_today {
             .replace("fp8: 0", "fp8: false")
             // (fields added since, at the values that leave the lowering as it was: an indexer that keeps no group of its own, a ring read by its rows)
             .replace(", own: false", "")
-            .replace(", by_position: false", "");
+            .replace(", by_position: false", "")
+            // (a field by the name it had then)
+            .replace(", few_rows_as_before: ", ", skinny: ");
         text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
     }
 

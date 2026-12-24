@@ -466,7 +466,7 @@ pub(crate) fn kimi_desc(k: &KimiDims, ls: &[KimiLayer], starts: &[bool], st: &St
         states,
         final_norm: None,
         decoded: false,
-        skinny: false,
+        few_rows_as_before: false,
         embed: n_mats,
         lm: n_mats + 1,
         softcap: 0.0,

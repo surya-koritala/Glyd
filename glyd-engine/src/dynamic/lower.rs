@@ -279,7 +279,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         states: Vec::new(),
         final_norm: None,
         decoded: false,
-        skinny: true,
+        few_rows_as_before: true,
         embed,
         lm: embed,
         softcap: m.head.softcap.unwrap_or(0.0),
@@ -1747,7 +1747,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         // (and LayerNorms' last one in H too, after the last layer's adds)
         final_norm: ((!sandwich || own_post) && scaled.is_none() && !mixed && !gated && !layer_norm).then_some((final_norm, Slot::D, plus1)),
         decoded: true,
-        skinny: false,
+        few_rows_as_before: false,
         embed,
         lm,
         softcap: m.head.softcap.unwrap_or(0.0),
@@ -2058,7 +2058,7 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
         states,
         final_norm: None,
         decoded: false,
-        skinny: false,
+        few_rows_as_before: false,
         embed,
         lm,
         softcap: 0.0,
@@ -2521,7 +2521,7 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
         states,
         final_norm: Some((n_small, Slot::D, true)),
         decoded: true,
-        skinny: false,
+        few_rows_as_before: false,
         embed: e,
         lm,
         softcap: 0.0,
@@ -2692,7 +2692,7 @@ pub fn nemotron(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage)
         states,
         final_norm: Some((n_small, Slot::O, false)),
         decoded: true,
-        skinny: false,
+        few_rows_as_before: false,
         embed: e,
         lm,
         softcap: 0.0,
@@ -2866,7 +2866,7 @@ pub fn muse(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> 
         states: Vec::new(),
         final_norm: None,
         decoded: false,
-        skinny: false,
+        few_rows_as_before: false,
         embed: n_mats,
         lm: n_mats + 1,
         softcap: m.head.softcap.unwrap_or(0.0),
@@ -3747,7 +3747,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         states,
         final_norm: None,
         decoded: false,
-        skinny: false,
+        few_rows_as_before: false,
         embed: e,
         lm,
         softcap: m.head.softcap.unwrap_or(0.0),
@@ -4336,7 +4336,7 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
         states,
         final_norm: None,
         decoded: false,
-        skinny: false,
+        few_rows_as_before: false,
         embed: e,
         lm,
         softcap: 0.0,
@@ -4824,7 +4824,7 @@ pub fn depth_gated(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Sta
         states,
         final_norm: None,
         decoded: false,
-        skinny: false,
+        few_rows_as_before: false,
         embed: e,
         lm,
         softcap: 0.0,
@@ -8682,7 +8682,7 @@ mod tests {
             assert_eq!((d.embed, d.lm), (4 * layers, if tied { 4 * layers } else { 4 * layers + 1 }), "{what}");
             assert_eq!(d.mats.len(), d.lm + 1);
             assert_eq!(d.final_norm, Some((d.small.len() - 1, Slot::D, false)));
-            assert!(d.decoded && !d.skinny && d.states.is_empty());
+            assert!(d.decoded && !d.few_rows_as_before && d.states.is_empty());
             for (s, w) in [(Slot::Proj, (heads + 2 * kv) * hd), (Slot::Att, heads * hd), (Slot::Gu, 2 * inter), (Slot::M, inter), (Slot::Hlast, hid)] {
                 assert_eq!(d.width(s), w, "{what}: {s:?}");
             }
