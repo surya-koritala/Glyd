@@ -558,8 +558,8 @@ impl Dyn {
     pub(super) fn stage_ngram(&self, tokens: &[u32]) -> Result<()> {
         let Some(h) = self.hosted.as_ref().filter(|h| !h.ngram.is_empty()) else { return Ok(()) };
         self.dev.sync()?;
-        let seqs: Vec<(usize, usize, Option<&[u64]>)> =
-            if self.parts.is_empty() { vec![(0, tokens.len(), None)] } else { self.parts.iter().map(|p| (p.row0, p.rows, Some(&p.states[..]))).collect() };
+        let seqs: Vec<(usize, usize, Option<&super::rows::Part>)> =
+            if self.parts.is_empty() { vec![(0, tokens.len(), None)] } else { self.parts.iter().map(|p| (p.row0, p.rows, Some(p))).collect() };
         for g in &h.ngram {
             let t = self.big.host_table(g.op.table).ok_or_else(|| Error("an n-gram block's table is not on the host".into()))?;
             let (per, k) = (g.sizes.len(), g.op.order - 1);
@@ -576,11 +576,17 @@ impl Dyn {
                 }
             }
             // (every sequence's last tokens copied, then waited for once)
-            for (i, &(_, _, states)) in seqs.iter().enumerate() {
-                let at = states.map_or(self.states[g.op.hist].ptr, |s| s[g.op.hist]);
-                // SAFETY: the state's `order` - 1 ints, read after the passes before it (synchronized above), to the sequence's place in the pinned room
-                // (checked above), which lives with the engine and is read once the copies are waited for.
-                unsafe { copy_d2h_async((g.last.ptr as *mut i32).add(i * k) as *mut _, at, k * 4, self.dev.stream)? };
+            for (i, &(_, _, part)) in seqs.iter().enumerate() {
+                // (where its sequence holds rows beside its state, the last of them are in its ring: src/dynamic/held_rows.rs)
+                let (at, word) =
+                    part.map_or(((self.states[g.op.hist].ptr, 0), 0), |p| ((p.states[g.op.hist], p.to.as_ref().map_or(0, |r| r[g.op.hist])), p.word));
+                let mut to = i * k;
+                for (from, n) in super::held_rows::before(at, word, k, 4) {
+                    // SAFETY: ints of the state's `order` - 1 and of its ring, read after the passes before it (synchronized above), to the sequence's place in the pinned
+                    // room (checked above), which lives with the engine and is read once the copies are waited for.
+                    unsafe { copy_d2h_async((g.last.ptr as *mut i32).add(to) as *mut _, from, n * 4, self.dev.stream)? };
+                    to += n;
+                }
             }
             self.dev.sync()?;
             // SAFETY: the ints the copies above wrote, no copy writing them now.
