@@ -22,9 +22,9 @@ __device__ __forceinline__ float qx_quarter_sum(float v, float* sh) {
 }
 
 // ---- the Gated Residual ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
-// xn [n, hc D] = each stream of x [n, hc, D] normed (rms over its D values; `whole`: over the row's hc D, as the MTP head's pre_fc_norm_hidden) times (1 + w [hc D]), one rounding; a block of 256 hc threads a
-// row, 256 of them a stream (D at most 256 * 16, hc 1 to 4).
-extern "C" __global__ void __launch_bounds__(1024) qx_hc_norm(const bf16* x, const bf16* w, bf16* xn, int D, float eps, int whole, int hc) {
+// xn [n, hc D] = x [n, hc, D] normed over the row's hc D values (the MTP head's pre_fc_norm_hidden) times (1 + w [hc D]), one rounding; a block of 256 hc threads a row, 256 of them a stream
+// (D at most 256 * 16, hc 1 to 4). A block's streams, each normed by itself, are a list of the row kernels (row_steps.cu, NORM_PLUS_ONE_IN_TURN), and so is their update.
+extern "C" __global__ void __launch_bounds__(1024) qx_hc_norm(const bf16* x, const bf16* w, bf16* xn, int D, float eps, int hc) {
     __shared__ float sh[32];
     __shared__ float tot[4];
     const int q = threadIdx.x >> 8, j = threadIdx.x & 255;
@@ -36,43 +36,17 @@ extern "C" __global__ void __launch_bounds__(1024) qx_hc_norm(const bf16* x, con
         v[k] = c < D ? b2f(x[row + c]) : 0.f;
         acc += v[k] * v[k];
     }
-    float sum = qx_quarter_sum(acc, sh);
-    if (whole) {
-        if (j == 0) tot[q] = sum;
-        __syncthreads();
-        // (in pairs, as four streams' sums were added)
-        const float a = hc > 1 ? tot[0] + tot[1] : tot[0];
-        sum = hc > 3 ? a + (tot[2] + tot[3]) : hc > 2 ? a + tot[2] : a;
-    }
-    const float s = rsqrtf(sum / (whole ? hc * D : D) + eps);
+    const float part = qx_quarter_sum(acc, sh);
+    if (j == 0) tot[q] = part;
+    __syncthreads();
+    // (in pairs, as four streams' sums were added)
+    const float a = hc > 1 ? tot[0] + tot[1] : tot[0];
+    const float sum = hc > 3 ? a + (tot[2] + tot[3]) : hc > 2 ? a + tot[2] : a;
+    const float s = rsqrtf(sum / (hc * D) + eps);
 #pragma unroll
     for (int k = 0; k < 16; k++) {
         const int c = j + k * 256;
         if (c < D) xn[row + c] = f2b(v[k] * s * (1.f + b2f(w[q * D + c])));
-    }
-}
-
-// The mix of a row's hc streams into the block's input: h [n, D] = mean over the streams s of bf16(bf16(sigmoid(gw[s])) * xn[s]) (gw [n, hc D] the up product, xn [n, hc D]), the sum in fp32, one
-// rounding; where injl (bf16 [n, hc], the inject product) is given, inj [n, hc] = 2 bf16(sigmoid(bf16(injl / hc))) as fp32 (the quotient rounded: exact for 4). Block
-// (row, 256 columns).
-extern "C" __global__ void qx_hc_mix(const bf16* gw, const bf16* xn, const bf16* injl, bf16* h, float* inj, int D, int hc) {
-    const int t = blockIdx.x, c = blockIdx.y * blockDim.x + threadIdx.x;
-    if (injl && blockIdx.y == 0 && threadIdx.x < hc) inj[t * hc + threadIdx.x] = 2.f * qx_r(qx_sig(qx_r(b2f(injl[t * hc + threadIdx.x]) / (float)hc)));
-    if (c >= D) return;
-    const size_t r = (size_t)t * hc * D + c;
-    float s = 0.f;
-    for (int k = 0; k < hc; k++) s += qx_r(qx_r(qx_sig(b2f(gw[r + k * D]))) * b2f(xn[r + k * D]));
-    h[(size_t)t * D + c] = f2b(s / (float)hc);
-}
-
-// The hc streams after a block: x[s] = bf16(x[s] + bf16(o * inj[s])) for o [n, D] the block's output, inj [n, hc] fp32. Block (row, 256 columns).
-extern "C" __global__ void qx_hc_post(bf16* x, const bf16* o, const float* inj, int D, int hc) {
-    const int t = blockIdx.x, c = blockIdx.y * blockDim.x + threadIdx.x;
-    if (c >= D) return;
-    const float ov = b2f(o[(size_t)t * D + c]);
-    for (int k = 0; k < hc; k++) {
-        const size_t i = ((size_t)t * hc + k) * D + c;
-        x[i] = f2b(b2f(x[i]) + qx_r(ov * inj[t * hc + k]));
     }
 }
 
@@ -2248,7 +2222,7 @@ __device__ __forceinline__ float qx_host_f32(const float* p) {
 }
 
 // The decode step's sum of the experts and what follows it, in one launch: qx_cb_sum_rot's output (the pairs' partial sums, the host's, R^T), the shared expert's output added (bf16(y + sh)), and the
-// streams' update (qx_hc_post: x += bf16(y inj)). Block (row, 512 outputs), 512 threads. Where `hword` is given, the launch was queued before the host's sums were made: `extra` is then the host's memory, read
+// streams' update (STREAM_UPDATE: x += bf16(y inj)). Block (row, 512 outputs), 512 threads. Where `hword` is given, the launch was queued before the host's sums were made: `extra` is then the host's memory, read
 // once its word hword[0] reads the front's count (`gen`; hword[1]: whether there are sums, 0: none), looked at for about 2 s at most (a host that failed leaves the GPU going on).
 extern "C" __global__ void __launch_bounds__(512) qx_cb_back(const float* part, const float* wts, const float* extra, const long long* skip, const signed char* sg, const bf16* sh, const float* inj, bf16* x, int k, int S, const unsigned* hword, const unsigned* gen) {
     __shared__ float v[512];
@@ -2380,7 +2354,7 @@ __device__ __forceinline__ void qx_gr1_t(const bf16* x, const bf16* w, const sig
                 float xv[8];
                 qx_bf8v(x + (size_t)t * W + col, xv);
                 if (po) {
-                    // (the update the mixer's half left pending, as qx_hc_post makes it: x + bf16(o inj))
+                    // (the update the mixer's half left pending, as STREAM_UPDATE makes it: x + bf16(o inj))
                     float ov[8];
                     qx_bf8v(po + (size_t)t * D + c, ov);
                     const float pj = pinj[t * QX_HC + st];

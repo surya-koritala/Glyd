@@ -2319,7 +2319,7 @@ impl Dyn {
     fn hidden_one_pass(&mut self, inputs: &[Vec<u32>], both_ways: bool) -> Result<Vec<Vec<f32>>> {
         let n: usize = inputs.iter().map(Vec::len).sum();
         let writes: Vec<(usize, usize, usize)> = inputs.iter().enumerate().map(|(s, t)| (s, 0, t.len())).collect();
-        self.host_before(&writes, false)?;
+        self.host_before(&writes)?;
         let (mut parts, mut pos, mut last, mut ropes, mut tokens) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (slot, t) in inputs.iter().enumerate() {
             parts.push(self.part_of(slot, tokens.len(), t.len(), 0)?);
@@ -2404,7 +2404,7 @@ impl Dyn {
     fn hidden_long(&mut self, slot: usize, tokens: &[u32]) -> Result<Vec<f32>> {
         self.select(slot)?;
         let (total, ch) = (tokens.len(), self.chunk.max(1));
-        self.host_before(&[(slot, 0, total)], false)?;
+        self.host_before(&[(slot, 0, total)])?;
         let bound = self.boundary();
         let keep: Vec<(super::Slot, usize, Buf)> = bound.iter().map(|&(s, w)| Ok((s, w, Buf::new(total * w * 2)?))).collect::<Result<_>>()?;
         let pos = Buf::new(4 * total)?;
@@ -2521,7 +2521,7 @@ impl Dyn {
         while at < total {
             let n = self.chunk.min(total - at);
             let chunk = &tokens[at..at + n];
-            self.host_before(&[(slot, self.n, n)], false)?;
+            self.host_before(&[(slot, self.n, n)])?;
             let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
             self.dev.sync()?;
             self.pos.write(0, &pos)?;
@@ -3098,6 +3098,9 @@ impl Dyn {
             return Ok(());
         }
         let from = self.states_in(t, place)?;
+        if self.named.lru.find(key, blk).is_none() {
+            self.host_states_leave(key)?;
+        }
         let Some(i) = self.named.lru.place(key, blk) else { return Ok(()) };
         self.fill_copy(i, |e, i| {
             for (j, &src) in from.iter().enumerate() {
@@ -4184,7 +4187,7 @@ impl ModelStep for Dyn {
             return err(format!("a chunk at {start} of sequence {slot}, which holds {}", self.seq_n(slot)));
         }
         let timed = super::prof::begin();
-        self.host_before(&[(slot, start, tokens.len())], last)?;
+        self.host_before(&[(slot, start, tokens.len())])?;
         let r = self.chunk_alone(slot, tokens, last)?;
         self.host_window()?;
         self.kv12_stepped();
@@ -4221,7 +4224,7 @@ impl ModelStep for Dyn {
                 return err(format!("a chunk at {} of sequence {}, which holds {}", j.start, j.pages[0], self.seq_n(j.pages[0] as usize)));
             }
         }
-        self.host_before(&jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())).collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
+        self.host_before(&jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())).collect::<Vec<_>>())?;
         let jobs: Vec<(usize, &[u32], bool)> = jobs.iter().map(|j| (j.pages[0] as usize, j.tokens, j.last)).collect();
         let timed = super::prof::begin();
         let r = self.pass(&jobs, 0)?;
@@ -4248,7 +4251,7 @@ impl ModelStep for Dyn {
         let (p, timed) = (StepProf::begin(), super::prof::begin());
         let n: usize = rows.iter().map(Row::heads).sum();
         let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
-        self.host_before(&writes.collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
+        self.host_before(&writes.collect::<Vec<_>>())?;
         let r = self.round_rows(rows, jobs);
         self.host_window()?;
         self.kv12_stepped();
@@ -4263,7 +4266,7 @@ impl ModelStep for Dyn {
         let _step = self.gap_step();
         let (p, timed) = (StepProf::begin(), super::prof::begin());
         let n: usize = rows.iter().map(Row::heads).sum();
-        self.host_before(&rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).collect::<Vec<_>>(), false)?;
+        self.host_before(&rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).collect::<Vec<_>>())?;
         let r = self.decode_rows(rows);
         self.host_window()?;
         self.kv12_stepped();
@@ -4357,7 +4360,7 @@ impl ModelStep for Dyn {
             return Ok(crate::sched::Launched { done: Some(done?.0), tag: 0 });
         }
         let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
-        self.host_before(&writes.collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
+        self.host_before(&writes.collect::<Vec<_>>())?;
         let l = self.queue_step(rows, jobs, asks, draws)?;
         self.host_window()?;
         Ok(l)
@@ -4839,6 +4842,9 @@ impl ModelStep for Dyn {
         let s = slot as usize;
         let n = self.seq_n(s);
         if upto > 0 && upto == n {
+            if let Some(pg) = &mut self.paged {
+                pg.pages.goes_on(s);
+            }
             return Ok(n);
         }
         let marked = self.snap_n.get(s).copied().filter(|&m| m > 0 && m <= upto);
@@ -4859,6 +4865,7 @@ impl ModelStep for Dyn {
         }
         if let Some(pg) = &mut self.paged {
             pg.pages.shrink(s, kept, chunk);
+            pg.pages.goes_on(s);
         }
         if !self.cuts() {
             let states = self.part_of(s, 0, 0, 0)?.states;
@@ -4918,8 +4925,8 @@ impl ModelStep for Dyn {
     fn host_block_bytes(&self) -> Option<usize> {
         self.host_bytes()
     }
-    fn host_spill(&mut self, on: bool) {
-        self.host_on(on);
+    fn host_spill(&mut self, limit: u64) {
+        self.host_on(limit);
     }
     fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
         self.host_made()

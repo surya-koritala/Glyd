@@ -44,12 +44,91 @@ const PIPELINE_CAP: usize = MAX_HEAD;
 /// The listen queue's length asked for: connections that arrive together wait in it until they are accepted (the system holds it to its own limit: Linux's 4096, macOS's 128).
 const BACKLOG: u32 = 4096;
 
+/// How long a listener's runtime may take to start.
+const STARTS_WITHIN: Duration = Duration::from_secs(10);
+
+/// What is said where the system refuses a thread, for `_why`.
+pub(super) fn no_threads<E>(_why: E) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "the system gives this process no more threads (its limit of processes: `ulimit -u`, or a container's pids limit)",
+    )
+}
+
+/// A listener's runtime, its threads named `name`: two of them, and what answers requests beside.
+pub(super) fn runtime(name: &'static str) -> std::io::Result<tokio::runtime::Runtime> {
+    let build = move || tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name(name).enable_io().enable_time().build();
+    started(build, STARTS_WITHIN)
+}
+
+/// `build`'s runtime, built on a thread of its own and waited for `within` at most. Where the system refuses one of a runtime's threads, tokio's start panics, and with one thread started
+/// already it then waits for that one for ever: a server that cannot have its threads says so and does not stand still. (No crash, here and in `on_a_thread`: none is recorded.)
+fn started<T: Send + 'static>(build: impl FnOnce() -> std::io::Result<T> + Send + 'static, within: Duration) -> std::io::Result<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("glyd-start".into()).spawn(move || drop(tx.send(crate::crash::expected(build)))).map_err(no_threads)?;
+    rx.recv_timeout(within).unwrap_or_else(|e| Err(no_threads(e)))
+}
+
+/// Runs a listener's `accept` until `ends`: for the rest of the process, or of the test that started it (`until_its_test_ends`).
+pub(super) fn run(rt: tokio::runtime::Runtime, accept: impl std::future::Future<Output = ()>, ends: impl std::future::Future<Output = ()>) {
+    rt.block_on(async {
+        tokio::select! {
+            _ = accept => {}
+            _ = ends => {}
+        }
+    });
+    rt.shutdown_background();
+}
+
+/// Never, in a server's own process.
+#[cfg(not(test))]
+pub(super) fn until_its_test_ends(_engine: &Sender<Job>) -> impl std::future::Future<Output = ()> {
+    std::future::pending()
+}
+
+/// When the thread that called this (a test's) ends; the engine that reads `engine` is told to stop then. A run of thousands of tests otherwise holds every server it ever made, which is
+/// more threads than some systems give a process.
+#[cfg(test)]
+pub(super) fn until_its_test_ends(engine: &Sender<Job>) -> impl std::future::Future<Output = ()> {
+    use tokio::sync::oneshot;
+    struct Servers(std::cell::RefCell<Vec<(Sender<Job>, oneshot::Sender<()>)>>);
+    impl Drop for Servers {
+        fn drop(&mut self) {
+            for (engine, _listener) in self.0.take() {
+                let _ = engine.send(Job::Stop);
+            }
+        }
+    }
+    thread_local!(static SERVERS: Servers = const { Servers(std::cell::RefCell::new(Vec::new())) });
+    let (tx, rx) = oneshot::channel();
+    SERVERS.with(|s| s.0.borrow_mut().push((engine.clone(), tx)));
+    async move { drop(rx.await) }
+}
+
+/// Hands `take` (an answer's pipe, and its request) to `run` on a thread of the runtime's, or gives it back where the system has no thread for it and none is there that will be free: tokio
+/// panics then, with the work left in its queue, so that what it would run is taken out of `cell` first.
+fn on_a_thread<T: Send + 'static>(take: T, run: impl FnOnce(T) + Send + 'static) -> std::result::Result<(), Option<T>> {
+    let cell = Arc::new(std::sync::Mutex::new(Some(take)));
+    let mine = cell.clone();
+    let work = move || {
+        let taken = mine.lock().ok().and_then(|mut g| g.take());
+        if let Some(t) = taken {
+            run(t);
+        }
+    };
+    let hand = || crate::crash::expected(|| drop(tokio::task::spawn_blocking(work)));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(hand)) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(cell.lock().ok().and_then(|mut g| g.take())),
+    }
+}
+
 /// Starts the front end on `addr` (host:port): binds and listens (an address in use is an error here, said as it was), and runs a thread that owns the runtime for the rest of the process.
 /// `make` builds what a request is answered under from the port that was bound (a port 0 is whichever the system gave).
 pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Result<std::net::SocketAddr> {
     use std::net::ToSocketAddrs;
     let want = addr.to_socket_addrs()?.next().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no address"))?;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("glyd-http").enable_io().enable_time().build()?;
+    let rt = runtime("glyd-http")?;
     let listener = rt.block_on(async {
         let sock = if want.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
         #[cfg(unix)]
@@ -61,8 +140,9 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
     let ctx = make(bound.port());
     // (memory freed after requests given back once the server is idle: src/server/trim.rs)
     super::trim::start();
-    std::thread::Builder::new().name("glyd-http-accept".into()).spawn(move || {
-        rt.block_on(async move {
+    let ends = until_its_test_ends(&ctx.tx);
+    let accept = move || {
+        let work = async move {
             loop {
                 match listener.accept().await {
                     Ok((sock, from)) => {
@@ -123,8 +203,10 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                     Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
                 }
             }
-        })
-    })?;
+        };
+        run(rt, work, ends)
+    };
+    std::thread::Builder::new().name("glyd-http-accept".into()).spawn(accept).map_err(no_threads)?;
     Ok(bound)
 }
 
@@ -137,13 +219,14 @@ pub(crate) const UNIX_CLIENT: std::net::IpAddr = std::net::IpAddr::V4(std::net::
 /// `make` builds what a request is answered under (no port, no TLS).
 #[cfg(unix)]
 pub(crate) fn serve_unix(listener: std::os::unix::net::UnixListener, make: impl FnOnce() -> Ctx) -> std::io::Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("glyd-http").enable_io().enable_time().build()?;
+    let rt = runtime("glyd-http")?;
     listener.set_nonblocking(true)?;
     let listener = rt.block_on(async { tokio::net::UnixListener::from_std(listener) })?;
     let ctx = make();
     super::trim::start();
-    std::thread::Builder::new().name("glyd-http-accept".into()).spawn(move || {
-        rt.block_on(async move {
+    let ends = until_its_test_ends(&ctx.tx);
+    let accept = move || {
+        let work = async move {
             loop {
                 match listener.accept().await {
                     Ok((sock, _)) => {
@@ -182,8 +265,10 @@ pub(crate) fn serve_unix(listener: std::os::unix::net::UnixListener, make: impl 
                     Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
                 }
             }
-        })
-    })?;
+        };
+        run(rt, work, ends)
+    };
+    std::thread::Builder::new().name("glyd-http-accept".into()).spawn(accept).map_err(no_threads)?;
     Ok(())
 }
 
@@ -487,7 +572,13 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let (piped, mut rx, gone) = Piped::new();
         let ctx2 = ctx.clone();
         // (what answers runs on a thread: it writes with a blocking send, and the handlers of an answer that is generated wait for its pieces)
-        tokio::task::spawn_blocking(move || dispatch(Box::new(piped), req, &ctx2, id));
+        if let Err(back) = on_a_thread((piped, req), move |(piped, req)| dispatch(Box::new(piped), req, &ctx2, id)) {
+            crate::ops::refused_for(503, "threads");
+            if let Some((piped, _)) = back {
+                let body = error_body("the server cannot start another thread for this request: try again", 503);
+                piped.say_now(response_bytes(503, "application/json", "Retry-After: 1\r\n", body.as_bytes()));
+            }
+        }
         // the answer, as it is written, while the client is watched for going (what it sends meanwhile is the next request's beginning)
         let mut state = Answer::Waiting(Vec::new());
         let mut body_left: Option<usize> = None;
@@ -595,4 +686,59 @@ enum Answer {
     /// The answer's bytes so far, before its head is whole.
     Waiting(Vec<u8>),
     Sent,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A listener's runtime that panics as it starts, or never comes back, is an error in words, in time; one that starts, or fails with its own error, is as it was.
+    #[test]
+    fn a_runtime_that_cannot_start_is_said_and_never_waited_for() {
+        let refused = |r: std::io::Result<u8>| r.unwrap_err().to_string().contains("no more threads");
+        assert!(refused(started(|| panic!("OS can't spawn worker thread"), Duration::from_secs(60))));
+        let t = std::time::Instant::now();
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        assert!(refused(started(move || Ok(held.recv().map_or(1, |_| 2)), Duration::from_millis(50))));
+        assert!(t.elapsed() < Duration::from_secs(30));
+        drop(hold);
+        // (a panic of the start is caught on purpose: `crash` writes none of it down)
+        assert!(started(|| Ok(crate::crash::is_expected()), Duration::from_secs(60)).unwrap());
+        let own = started::<u8>(|| Err(std::io::ErrorKind::AddrInUse.into()), Duration::from_secs(60));
+        assert_eq!(own.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    /// A request the runtime has no thread for comes back whole, to be answered, and is not run later (here there is no runtime at all, which tokio refuses the same way: with a panic).
+    #[test]
+    fn a_request_there_is_no_thread_for_is_given_back() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let r = ran.clone();
+        let (piped, mut rx, _) = Piped::new();
+        let back = on_a_thread((piped, 7), move |_| r.store(true, Ordering::Relaxed)).unwrap_err();
+        let (piped, n) = back.unwrap();
+        piped.say_now(b"HTTP/1.1 503 ".to_vec());
+        assert_eq!((n, rx.blocking_recv(), rx.blocking_recv()), (7, Some(b"HTTP/1.1 503 ".to_vec()), None));
+        assert!(!ran.load(Ordering::Relaxed));
+        // and with a runtime it is run
+        let rt = runtime("glyd-test").unwrap();
+        let (tx, got) = std::sync::mpsc::channel();
+        rt.block_on(async { on_a_thread(8, move |n| tx.send(n).unwrap()).unwrap() });
+        assert_eq!(got.recv_timeout(Duration::from_secs(30)), Ok(8));
+    }
+
+    /// A test's server answers while the test runs and is gone after it, its engine's thread with it.
+    #[test]
+    fn a_tests_server_ends_with_the_test() {
+        let addr = std::thread::spawn(|| {
+            let addr = super::super::tests::serve_fake(super::super::tests::Fake::new(64, 32), None, 1);
+            std::net::TcpStream::connect(addr).unwrap();
+            addr
+        });
+        let addr = addr.join().unwrap();
+        let t = std::time::Instant::now();
+        while std::net::TcpStream::connect(addr).is_ok() {
+            assert!(t.elapsed() < Duration::from_secs(30), "the server outlives its test");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
