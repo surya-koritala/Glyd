@@ -320,8 +320,8 @@ fn replies_at_once(
 
 /// The draft head with as many guesses as pay, which the scheduler finds by trials of plain steps whose rows the head reads after them (`sched::Trial`), on the engine `e` as a server has it: one sequence,
 /// all of `prompts` at once, and the last of them come in the middle of a trial. The replies are those with no guess, held for one alone where `one_exact` and at once where `exact`; beside a prompt
-/// that comes they are counted, as with no head. A run that met no trial says nothing of one, and fails; so does one where the head lacked a row it was to read. The requests are of the model and of
-/// its first `adapters` adapters in turn, and each is held to the one of its own adapter too (`of_their_adapters`). How many failed.
+/// that comes they are counted, as with no head. A run that met no trial says nothing of one, and fails; so does one where the head lacked a row it was to read. The requests are of
+/// the first `adapters` adapters and of the model in turn, and each is held to the one of its own adapter too (`of_their_adapters`). How many failed.
 fn as_many_as_pay(case: &str, e: &mut Dyn, prompts: &[Vec<u32>], adapters: u32, [one_exact, exact]: [bool; 2]) -> Result<usize> {
     use crate::conv::Gen;
     use crate::sched::{Reply, Sched};
@@ -331,16 +331,17 @@ fn as_many_as_pay(case: &str, e: &mut Dyn, prompts: &[Vec<u32>], adapters: u32, 
         let params = crate::sampler::Params { temperature: 0.0, no_draft, ..Default::default() };
         (prompts[u].clone(), Reply { params, max_new: 48, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter })
     };
-    let own = |u: usize| u as u32 % (adapters + 1);
-    // (each prompt alone with no guess, by the model and by every adapter: what a user of its own has)
-    let mut alone = Vec::new();
-    for u in 0..if adapters > 0 { all } else { 0 } {
-        let mut by = Vec::new();
-        for a in 0..=adapters {
+    // (the first of them by an adapter, so that one alone is; the model's own requests come after the adapters')
+    let own = |u: usize| (u as u32 + 1) % (adapters + 1);
+    // (every prompt with no guess by each adapter and by the model, 0: asked alone, and all at once with every one of them by that same adapter, where there is no other to be mixed up with)
+    let (mut alone, mut together) = (Vec::new(), Vec::new());
+    for a in 0..if adapters > 0 { adapters + 1 } else { 0 } {
+        let mut by = |us: std::ops::Range<usize>| {
             let Some((slots, step)) = e.as_step(all)? else { return err(format!("{case}: no scheduler's step")) };
-            by.extend(replies_of(&mut Sched::new(step, slots).keeping(false), &[ask(u, a, true)], 0, 0)?);
-        }
-        alone.push(by);
+            replies_of(&mut Sched::new(step, slots).keeping(false), &us.map(|u| ask(u, a, true)).collect::<Vec<_>>(), 0, 0)
+        };
+        alone.push((0..all).map(|u| by(u..u + 1).map(|mut r| r.remove(0))).collect::<Result<Vec<_>>>()?);
+        together.push(by(0..all)?);
     }
     for (n, comes) in [(1, false), (all, false), (all, true)].into_iter().take(if all > 1 { 3 } else { 1 }) {
         let mut runs = Vec::new();
@@ -385,29 +386,33 @@ fn as_many_as_pay(case: &str, e: &mut Dyn, prompts: &[Vec<u32>], adapters: u32, 
         );
         if adapters > 0 {
             let which = format!("{n} at once{}", if comes { ", the last come in a trial" } else { "" });
-            fails += of_their_adapters(case, &which, got, &alone, own, held);
+            fails += of_their_adapters(case, &which, got, [&alone, &together], own, held);
         }
     }
     Ok(fails)
 }
 
-/// Each of the replies `got` is its own adapter's, guesses or not: `alone[u][a]` is prompt `u`'s reply by adapter `a` (0: the model's) asked alone with no guess, and `own(u)` the one request `u`
-/// named. Where the steps' rows have the bits of their own passes (`held`) the reply is that one, token for token. Elsewhere two rounded otherwise may part, and then no other adapter's reply is
-/// followed for longer. A prompt to which two adapters reply the same tells them not apart, and fails. How many failed (1 or none).
-fn of_their_adapters(case: &str, which: &str, got: &[Vec<u32>], alone: &[Vec<Vec<u32>>], own: impl Fn(usize) -> u32, held: bool) -> usize {
+/// Each of the replies `got` is its own adapter's, guesses or not. `alone[a][u]` is prompt `u`'s reply by adapter `a` (0: the model's) asked alone with no guess, `together[a][u]` the one with every
+/// prompt at once by that adapter, and `own(u)` the adapter request `u` named. Where the steps' rows have the bits of their own passes (`held`) the reply is that one, token for token: the one alone for
+/// one request, the one together for several, whose prompts are read in one pass and round otherwise there than alone, with adapters or none. Beside that no reply follows another adapter's alone for
+/// longer than its own's. A prompt to which two adapters reply the same tells them not apart, and fails. How many failed (1 or none).
+fn of_their_adapters(case: &str, which: &str, got: &[Vec<u32>], [alone, together]: [&[Vec<Vec<u32>>]; 2], own: impl Fn(usize) -> u32, held: bool) -> usize {
     let with = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let (mut whole, mut theirs, mut apart) = (0, 0, 0);
-    for (u, (g, by)) in got.iter().zip(alone).enumerate() {
+    let (n, of) = (got.len(), if got.len() == 1 { alone } else { together });
+    let (mut whole, mut as_alone, mut longer, mut astray, mut apart) = (0, 0, 0, 0, 0);
+    for (u, g) in got.iter().enumerate() {
         let mine = own(u) as usize;
-        let others = || by.iter().enumerate().filter(|(a, _)| *a != mine).map(|(_, x)| x);
-        whole += (*g == by[mine]) as usize;
-        theirs += others().all(|x| with(g, &by[mine]) >= with(g, x)) as usize;
-        apart += others().all(|x| *x != by[mine]) as usize;
+        let other = |by: &[Vec<Vec<u32>>], f: &dyn Fn(&[u32]) -> bool| by.iter().enumerate().any(|(a, x)| a != mine && f(&x[u]));
+        let to_own = with(g, &alone[mine][u]);
+        whole += (*g == of[mine][u]) as usize;
+        as_alone += (*g == alone[mine][u]) as usize;
+        longer += !other(alone, &|x| with(g, x) >= to_own) as usize;
+        astray += other(alone, &|x| with(g, x) > to_own) as usize;
+        apart += !(other(alone, &|x| *x == alone[mine][u]) || other(of, &|x| *x == of[mine][u])) as usize;
     }
-    let n = got.len();
-    let ok = apart == n && if held { whole == n } else { theirs == n };
+    let ok = apart == n && astray == 0 && (whole == n || !held);
     println!(
-        "{} {case}: as many guesses as pay with adapters, {which}: {whole} of {n} replies those of their own adapter alone, {theirs} no nearer to another's; {apart} of {n} prompts tell the adapters apart",
+        "{} {case}: as many guesses as pay with adapters, {which}: {whole} of {n} replies those of their own adapter with no other beside it, {as_alone} of {n} the one alone; {longer} follow their own adapter's alone for longer than any other's, {astray} another's for longer; {apart} of {n} prompts tell the adapters apart",
         if ok { "PASS" } else { "FAIL" }
     );
     !ok as usize
