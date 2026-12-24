@@ -4851,6 +4851,15 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
     }
 }
 
+/// A model's name or path as a word of a command: in quotes only where a shell would read it otherwise. A Windows path's separators are a path's own, not a
+/// shell's, and so is the ~ inside a short name (`RUNNER~1`), which means the home folder only as a word's first character.
+fn shell_word(word: &str) -> String {
+    match !word.starts_with('~') && word.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-:@+\\~".contains(ch)) {
+        true => word.to_string(),
+        false => format!("'{}'", word.replace('\'', "'\\''")),
+    }
+}
+
 /// The commands that run a plan as `fit` planned it (#194): the server's on one computer, the cluster's where the machines are a cluster's
 /// (`Machine::cluster`), and the Helm chart's values for one pod. Each names the level, the context and the users of the plan, and the GPUs and the
 /// cuts where the plan spreads the model over several GPUs of one computer, so that what loads is the plan and not what a later look at the
@@ -4869,12 +4878,7 @@ impl Launch {
     pub fn of(given: &str, c: &Candidate, m: &Machine) -> Option<Launch> {
         let lp = c.load.as_ref().filter(|l| l.context > 0)?;
         let model = format!("{}:{}", levels::split_tag(given).0, lp.level);
-        // (a Windows path's separators are a path's own, not a shell's: left as they are)
-        let quoted = if model.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-:@+\\".contains(ch)) {
-            model.clone()
-        } else {
-            format!("'{}'", model.replace('\'', "'\\''"))
-        };
+        let quoted = shell_word(&model);
         let base = format!("{quoted} --context {} --users {}", lp.context, lp.users);
         let list = |v: &[String]| v.join(",");
         // (the GPUs and the cuts, where the plan uses more than one of a computer's, or one that is not the first)
