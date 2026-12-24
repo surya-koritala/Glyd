@@ -287,7 +287,7 @@ fn gemma4_reads(c: &ModelConfig, generation: Option<&str>) -> crate::ffi::Result
 
 /// How `glyd-engine pack` saves a family at a lossy level (and at penguin where it says so): one plan for every family, made from the model's description
 /// (src/pack.rs `plan`). The plain form: each layer's matrices packed in the order its weight map names them, every pack before every tensor kept, a
-/// tensor the checkpoint holds as F32 cast to bf16, a layer's matrices the library does not pack kept beside their own block's tensors, every matrix in the
+/// tensor the checkpoint holds as F32 cast to bf16 (but a router's choice bias, F32 in every save: src/pack.rs `kept_wide`), a layer's matrices the library does not pack kept beside their own block's tensors, every matrix in the
 /// level's layout but the routed experts' second matrices where their activation is relu squared (the row layout, src/moe_rows.rs). Where a family's
 /// published saves differ from that, its row says how: they are read back by those bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

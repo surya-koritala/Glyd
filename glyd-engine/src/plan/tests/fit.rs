@@ -91,7 +91,13 @@ fn the_cpu_backend_plans_in_the_computers_memory() {
     assert_eq!((k.weights, k.decoding), ((1e9 * sizing::bits(crate::weights::Layout::Int6) / 8.0) as u64, 0));
     assert_eq!(f.decoding, 0);
     // (four users: four sequences' keys and values)
-    assert_eq!(cpu_fit_at(&sh, 64 * gib, None, 32768, HostWeights::Stored, 4).unwrap().kv, 4 * f.kv);
+    let four = cpu_fit_at(&sh, 64 * gib, None, 32768, HostWeights::Stored, 4).unwrap();
+    assert_eq!((four.kv, four.need()), (4 * f.kv, f.need() + 3 * f.kv));
+    assert!(four.text().contains(" for 8192 tokens for each of 4 users in ") && f.text().contains(" for 8192 tokens in "), "{}", four.text());
+    // (what helps is less than what was asked: no context below the shortest one tried, no fewer users than one)
+    assert_eq!(host_advice(None, 1), "a smaller model, more memory");
+    assert_eq!(host_advice(Some(1024), 16), "a smaller model, more memory, fewer users (--users 8)");
+    assert_eq!(host_advice(Some(8192), 1), "a smaller model, more memory, less context (--context 2048)");
     // (room for 4,096 tokens and not 8,192: the shorter context; asked for 8,192: refused)
     let tight = f.need() - f.kv + cpu_bytes(&sh, 4096).1;
     assert_eq!(cpu_fit(&sh, tight, None, 32768).unwrap().context, 4096);
@@ -961,6 +967,16 @@ fn a_macs_gpu_plans_every_level_it_runs() {
     assert_eq!(p.options.iter().find(|o| o.level == "hummingbird").and_then(|o| o.why.as_deref()), Some(METAL_NO_HUMMINGBIRD));
     let tight = on(sizes[0] + host_margin());
     assert_eq!(chosen(&tight).level, "kestrel");
+    // (a server's users: each has keys and values of its own, so a level that fits for one may not fit for sixteen, as `serve` has it)
+    let served = |users: usize, free: u64| {
+        let ask = Ask { context: Some(32768), users, ..Ask::default() };
+        host_plan(&sh, &Machine { ram_free: free, ram_total: 24 << 30, ..Machine::cpu_only() }, ask, Some(&g))
+    };
+    let one = chosen(&served(1, 18 << 30)).host.clone().unwrap();
+    let sixteen = served(16, one.need());
+    assert_eq!((chosen(&served(1, one.need())).level, chosen(&served(16, one.need() + 15 * one.kv)).level), ("penguin", "penguin"));
+    let penguin = sixteen.options.iter().find(|o| o.level == "penguin").unwrap();
+    assert!(penguin.why.as_deref().is_some_and(|w| w.contains("for 32768 tokens for each of 16 users")), "{:?}", penguin.why);
 }
 
 /// The Metal backend's plan counts what it holds: a bf16 release's weights at two bytes, an f16 release's at four (held as f32), an f32 release's at four;

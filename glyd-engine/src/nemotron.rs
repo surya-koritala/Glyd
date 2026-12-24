@@ -824,6 +824,32 @@ pub(crate) mod tests {
         by
     }
 
+    /// The tiny model of mixture-of-experts layers in `dir`, its routers' choice biases near `at` and a few thousandths apart: every one `at` and then a
+    /// value of its own among 16 (0 to 0.045), in fp32, as releases hold them (Nemotron 3.5's are 34 to 47). `at` is the same for every expert, so it
+    /// changes no choice.
+    #[cfg(feature = "dev")]
+    pub(crate) fn biased(dir: &Path, at: f32) {
+        let text = include_str!("../tests/fixtures/nemotron_h_moetoy_config.json");
+        let c = ConfigNemotronH::parse(text, "moetoy", None).unwrap();
+        checkpoint(dir, text, &c);
+        let ck = glyd_gpu::safetensors::Checkpoint::open(dir).unwrap();
+        let held: Vec<(String, String, Vec<u64>, Vec<u8>)> = ck.files[0]
+            .tensors
+            .iter()
+            .enumerate()
+            .map(|(layer, (n, t))| {
+                let bytes = match n.ends_with("e_score_correction_bias") {
+                    true => (0..t.shape[0]).flat_map(|e| (at + ((e * 7 + layer as u64) % 16) as f32 * 0.003).to_le_bytes()).collect(),
+                    false => ck.read(n).unwrap(),
+                };
+                (n.clone(), t.dtype.clone(), t.shape.clone(), bytes)
+            })
+            .collect();
+        drop(ck);
+        let tensors: Vec<(&str, &str, Vec<u64>, &[u8])> = held.iter().map(|(n, d, s, b)| (n.as_str(), d.as_str(), s.clone(), &b[..])).collect();
+        crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &tensors).unwrap();
+    }
+
     #[test]
     fn the_super_config() {
         let c = parse();
