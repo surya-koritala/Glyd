@@ -1079,14 +1079,28 @@ mod tests {
 /// 4,096; with a latent of N, Super's kind of layer), every tensor the loader reads in its dtype and shape (config.json, model.safetensors): where the real model does not fit, `nhtoy` and `nhoffload` run it
 /// (the GPU job does).
 pub fn random(out: &Path, latent: usize, experts: usize) -> Result<()> {
+    random_of(out, &small_config(latent, experts), 0x2026_1017_0000_0001)
+}
+
+/// `random`'s model of 16 experts with its draft head (`kinds::MtpInput::Joined`), an attention and a mixture of experts as the family's: the same seed and the
+/// same tensors first, so its model's weights are that model's to the bit, then the head's at the shapes its description says. The `draftcheck` case `nemotron-h`.
+pub fn random_mtp(out: &Path) -> Result<()> {
+    let mut c: serde_json::Value = serde_json::from_str(&small_config(0, 16)).map_err(|e| Error(e.to_string()))?;
+    (c["num_nextn_predict_layers"], c["mtp_layers_block_type"]) = (1.into(), serde_json::json!(["attention", "moe"]));
+    let head = crate::logits::head_shapes(&crate::runtime::describe::describe(&c)?)?;
+    let head: Vec<(String, Vec<u64>)> = head.into_iter().map(|(n, s)| (n, s.into_iter().map(|x| x as u64).collect())).collect();
+    random_with(out, &c.to_string(), 0x2026_1017_0000_0001, &head)
+}
+
+/// The config of `random`'s model.
+fn small_config(latent: usize, experts: usize) -> String {
     let lat = if latent > 0 { latent.to_string() } else { "null".into() };
-    let text = format!(
+    format!(
         r#"{{"architectures": ["NemotronHForCausalLM"], "model_type": "nemotron_h", "hidden_size": 2688, "num_hidden_layers": 4, "hybrid_override_pattern": "M*ME", "vocab_size": 4096,
         "layer_norm_epsilon": 1e-5, "max_position_embeddings": 8192, "mamba_num_heads": 64, "mamba_head_dim": 64, "n_groups": 8, "ssm_state_size": 128, "conv_kernel": 4, "num_attention_heads": 32,
         "num_key_value_heads": 2, "head_dim": 128, "n_routed_experts": {experts}, "num_experts_per_tok": 6, "moe_intermediate_size": 1856, "moe_shared_expert_intermediate_size": 3712, "moe_latent_size": {lat},
         "routed_scaling_factor": 2.5, "norm_topk_prob": true, "n_group": 1, "topk_group": 1, "n_shared_experts": 1, "mlp_hidden_act": "relu2", "tie_word_embeddings": false, "eos_token_id": 2}}"#
-    );
-    random_of(out, &text, 0x2026_1017_0000_0001)
+    )
 }
 
 /// `nhrandom OUT --puzzle`: a random puzzle Nemotron-H under the omni wrapper, Nemotron 3.5 Bolt's kind at the widths of `random`: six layers "ME*EME" whose
@@ -1123,7 +1137,7 @@ fn random_of(out: &Path, text: &str, seed: u64) -> Result<()> {
     random_with(out, text, seed, &[])
 }
 
-/// `random_of`, with the tensors `extra` (a vision tower's: names and shapes, bf16) after the text model's.
+/// `random_of`, with the tensors `extra` (a vision tower's, or a draft head's: names and shapes, bf16, a router's choice bias fp32) after the text model's.
 fn random_with(out: &Path, text: &str, seed: u64, extra: &[(String, Vec<u64>)]) -> Result<()> {
     let c = ConfigNemotronH::parse(text, "random", None)?;
     let mut r = seed;
@@ -1171,6 +1185,7 @@ fn random_with(out: &Path, text: &str, seed: u64, extra: &[(String, Vec<u64>)]) 
         let n: u64 = shape.iter().product();
         let (lo, hi) = match name {
             _ if name.ends_with(".bias") => (-0.1, 0.1),
+            _ if name.ends_with("e_score_correction_bias") => (0.0, 0.1),
             _ if shape.len() == 1 => (0.9, 1.1),
             _ if name.contains("pos_embed") || name.contains("cls_token") => (-0.5, 0.5),
             _ => {
@@ -1178,6 +1193,10 @@ fn random_with(out: &Path, text: &str, seed: u64, extra: &[(String, Vec<u64>)]) 
                 (-a, a)
             }
         };
+        if name.ends_with("e_score_correction_bias") {
+            tensors.push((name.clone(), "F32", shape.clone(), (0..n).flat_map(|_| uni(lo, hi).to_le_bytes()).collect()));
+            continue;
+        }
         let bytes = crate::weights::as_bytes(&(0..n).map(|_| bf(uni(lo, hi))).collect::<Vec<u16>>()).to_vec();
         tensors.push((name.clone(), "BF16", shape.clone(), bytes));
     }

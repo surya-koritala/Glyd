@@ -362,6 +362,16 @@ pub fn of_head(d: &Described, i: usize) -> impl Iterator<Item = (usize, &kinds::
     })
 }
 
+/// The model's first draft head's blocks of experts, held as the stage's are (`held`, at `level`): `after` the model's layers, the blocks a layer has, and the
+/// model's blocks of experts, which the head's are numbered after.
+pub fn blocks_of_head(d: &Described, after: (usize, usize, usize), ck: &Checkpoint, level: Layout, held: &Held) -> Result<Vec<Box<dyn MoeBlock>>> {
+    let (layers, per, moes) = after;
+    of_head(d, 0)
+        .enumerate()
+        .map(|(i, (b, m, roles))| block(m, roles, d.desc.hidden, ck, level, (Ix { layer: layers + b / per.max(1), moe: moes + i }, held)))
+        .collect()
+}
+
 /// How a stage holds its blocks of experts beyond their level: a hummingbird directory's (src/hb_pack.rs; None: the release's), the expert cache (the stage's
 /// caching and its store: src/hbg_store.rs, src/tiering.rs; a cache of as many places as a layer has experts holds them all on the GPU), on the GPU `ordinal`;
 /// FP8 matrices as released where `f8` is given (`F8`); the block's matrices besides the routed experts' (the shared expert's, a latent's own projections) at

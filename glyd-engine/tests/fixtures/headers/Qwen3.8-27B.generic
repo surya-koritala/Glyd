@@ -1,2 +1,2 @@
 outcome: equal
-why: the release's header with families/qwen3_5.toml and qwen3_5_vl.toml (the vision tower and the draft layer left unread) reads as the Qwen3.5 layout's builder reads it
+why: the release's header with families/qwen3_5.toml and qwen3_5_vl.toml (the vision tower left unread, the draft head read) reads as the Qwen3.5 layout's builder reads it

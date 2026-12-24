@@ -224,12 +224,20 @@ impl Described {
         };
         let scales: BTreeSet<&String> = self.scales.values().collect();
         let routed = if !all && self.slim(have) { self.routed_experts() } else { BTreeSet::new() };
-        let missing: Vec<String> = self.names().into_iter().filter(|n| !stored(have, n, all) && (all || !scales.contains(n)) && !routed.contains(n)).collect();
+        // (a draft head the config counts and the checkpoint does not hold is not asked for: the model runs without it)
+        let names = match self.joined_head() && !self.holds_head(have) {
+            true => {
+                let mut d = self.clone();
+                d.leave_heads();
+                d.names()
+            }
+            false => self.names(),
+        };
+        let missing: Vec<String> = names.iter().filter(|n| !stored(have, n, all) && (all || !scales.contains(n)) && !routed.contains(*n)).cloned().collect();
         if !missing.is_empty() {
             return err(format!("the description reads tensors that are not in the checkpoint ({} names), {}", self.convention, few(&missing)));
         }
         self.rows_read_once()?;
-        let names = self.names();
         let unread = |n: &str| self.unread.iter().any(|p| p.strip_prefix('*').map_or(n.starts_with(p.as_str()), |sfx| n.ends_with(sfx)));
         let left: Vec<String> = have.iter().filter(|n| !names.contains(*n) && !unread(n)).cloned().collect();
         if all && !left.is_empty() {
@@ -240,6 +248,42 @@ impl Described {
 }
 
 impl Described {
+    /// Whether it names a draft head of the joined form (`kinds::MtpInput::Joined`).
+    pub fn joined_head(&self) -> bool {
+        self.desc.mtp.first().is_some_and(|h| h.dspark.is_none() && h.input == MtpInput::Joined) && !self.mtp.is_empty()
+    }
+
+    /// Whether a checkpoint of the tensors `have` holds the draft heads' own tensors: each head's final norm, which a release and every packed copy keep
+    /// by its own name (a pack's matrices are under names of their own).
+    fn holds_head(&self, have: &BTreeSet<String>) -> bool {
+        self.mtp.iter().all(|(_, own)| own.iter().any(|(r, s)| r == "final_norm" && s.names().iter().all(|n| have.contains(n))))
+    }
+
+    /// Its first draft head as a model of its own blocks and final norm beside the model's embedding and LM head: what the head's lowering lowers
+    /// (`dynamic::lower::draft_head`) and a save packs (`pack::walk`). The head's front, and the model's other own tensors, are the caller's. None: no head, or
+    /// one whose final norm is not one tensor.
+    pub fn head_alone(&self) -> Option<Described> {
+        let (h, (blocks, own)) = (self.desc.mtp.first()?, self.mtp.first()?);
+        let final_norm = own.iter().find_map(|(r, s)| if let (true, Source::Tensor(n)) = (r == "final_norm", s) { Some(n.clone()) } else { None })?;
+        let mut d = self.clone();
+        (d.desc.blocks, d.blocks) = (h.blocks.clone(), blocks.clone());
+        (d.desc.final_norm, d.final_norm) = (h.final_norm, final_norm);
+        d.desc.mtp.clear();
+        d.mtp.clear();
+        Some(d)
+    }
+
+    /// The draft heads taken out of the description, their tensors' shapes with them: `mtp_layers` still counts them, and the model runs without them.
+    pub(crate) fn leave_heads(&mut self) {
+        for (blocks, own) in std::mem::take(&mut self.mtp) {
+            for n in blocks.iter().flatten().chain(&own).flat_map(|(_, s)| s.names()) {
+                self.shapes.remove(&n);
+                self.scales.remove(&n);
+            }
+        }
+        self.desc.mtp.clear();
+    }
+
     /// Whether a block of experts reads its routed experts' matrices as the checkpoint stacks them, one tensor of them all a layer [experts, rows, cols]
     /// as stored (the description's shape of it three-dimensional: Granite Swash's `gate_up_proj` and `down_proj`), not a tensor an expert's. A stack whose
     /// rows are two halves interleaved (`Source::Deinterleaved`, Inkling's) is not this; a stack whose every matrix is stored turned (`Source::Transposed`,
@@ -452,6 +496,11 @@ pub fn describe_dir_of(dir: &std::path::Path, c: &ModelConfig) -> Result<(Descri
     let hub = !dir.join("glyd.json").exists() && glyd_gpu::safetensors::holds_checkpoint(dir);
     let have = if hub { Some(names::index_names(dir)?) } else { None };
     let mut d = describe_config_in(c, have.as_ref())?;
+    // (a copy packed before its draft head was kept holds none of it: it runs without one, as it did; a directory of a config alone, a plan's, has no
+    // tensors to ask)
+    if have.is_none() && d.joined_head() && glyd_gpu::safetensors::holds_checkpoint(dir) && !d.holds_head(&names::index_names(dir)?) {
+        d.leave_heads();
+    }
     if let Some(have) = &have {
         d.check(have, false).map_err(|e| e.context(&label))?;
     }
@@ -870,7 +919,9 @@ pub fn stacked_rows(named: &Described, held: &Described) -> Result<BTreeMap<Stri
     }
     let shape = |d: &Described, n: &str| d.shapes.get(n).cloned().ok_or_else(|| Error(format!("the description has no shape for {n}")));
     let mut out = BTreeMap::new();
-    for (b, (nr, hr)) in named.blocks.iter().zip(&held.blocks).enumerate() {
+    // (the draft heads' blocks after the model's)
+    let blocks = |d: &'_ Described| -> Vec<Vec<(String, Source)>> { d.blocks.iter().chain(d.mtp.iter().flat_map(|(b, _)| b)).cloned().collect() };
+    for (b, (nr, hr)) in blocks(named).iter().zip(&blocks(held)).enumerate() {
         for (role, hs) in hr {
             let (Source::Tensor(t), Some((_, Source::Experts(each)))) = (hs, nr.iter().find(|(r, _)| r == role)) else { continue };
             let [n, rows, cols] = shape(held, t)?[..] else {
@@ -908,15 +959,28 @@ pub fn describe_config(c: &ModelConfig) -> Result<Described> {
 /// an expert's matrix (the Qwen3.5 layout's: transformers' form, the one Qwen3.8-2.4T-A95B is released in); else the config's own.
 pub fn describe_stacked(c: &ModelConfig) -> Result<Described> {
     let first = names::HF.layer(c.prefix(), 0);
-    let have: BTreeSet<String> = names::roles(part::QWEN_MOE_STACKED, &first, 0, |r| r == "experts_gate_up").iter().flat_map(|(_, s)| s.names()).collect();
+    let experts = names::roles(part::QWEN_MOE_STACKED, &first, 0, |r| r == "experts_gate_up");
+    // (its draft head there too, by the tensor that says so: `Described::holds_head`)
+    let head = names::roles(part::QWEN_MTP, "mtp", 0, |r| r == "final_norm");
+    let have: BTreeSet<String> = experts.iter().chain(&head).flat_map(|(_, s)| s.names()).collect();
     describe_config_in(c, Some(&have))
 }
 
 /// The description of a config.json parsed once, in the stored form of the checkpoint whose tensor names are `have` where its config does not say how it
 /// stores them: the Qwen3.5 layout's routed experts are one tensor an expert's matrix (as its earlier releases are saved) unless the checkpoint holds each
 /// layer's experts as two stacked tensors (`mlp.experts.gate_up_proj`, `mlp.experts.down_proj`: the form transformers keeps them in, and the one
-/// Qwen3.8-2.4T-A95B is released in). With no `have`, the form the config alone gives.
+/// Qwen3.8-2.4T-A95B is released in). With no `have`, the form the config alone gives. A draft head of the joined form that the config counts and the
+/// checkpoint does not hold (a release's text model saved without it) is left out: the model is described all the same.
 pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
+    let mut d = described_as(c, have)?;
+    if have.is_some_and(|h| d.joined_head() && !d.holds_head(h)) {
+        d.leave_heads();
+    }
+    Ok(d)
+}
+
+/// `describe_config_in`, by the config's type, its draft head as the config counts it.
+fn described_as(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
     let (tc, prefix) = (&c.text, c.prefix());
     // (a DSpark draft model released apart from the model it drafts for, whatever type its layers are (Ergo-dspark's `qwen3`): refused by name)
     if c.arch == "DSparkDraftModel" {
@@ -8786,7 +8850,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
     };
     k.expect("mlp_only_layers", &Value::Array(Vec::new()))?;
     let mtp_layers = k.opt_usize("mtp_num_hidden_layers")?.unwrap_or(0);
-    k.bool("mtp_use_dedicated_embeddings", false)?;
+    let own_embeddings = k.bool("mtp_use_dedicated_embeddings", false)?;
     // Intern-S2-Mobius (`interns2_mobius_text`): the layout with its routers and routed experts in `num_blocks` banks beside the layers, layer l
     // reading bank l mod `num_blocks`, and each layer's own gated shared expert; with `layer_scale`, each part's output times one plus a weight a
     // channel before its add. Its draft layer's experts (`mtp_num_experts`, `mtp_num_experts_per_tok`) are the draft layer's, left by name
@@ -8812,6 +8876,70 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
     let mut shapes = std::collections::BTreeMap::new();
     let (kh, vh, kd, vd) = (lin.k_heads, lin.v_heads, lin.k_dim, lin.v_dim);
     let qkv = 2 * kh * kd + vh * vd;
+    // (a full-attention block's mixer, roles and shapes under the path `p`: the model's layers' and the draft head's)
+    let full = |p: &str| {
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: None,
+            sinks: false,
+            rope: Some(rp.clone()),
+            q_norm: Some(pn),
+            k_norm: Some(pn),
+            v_norm: None,
+            gate: gate.then_some(OutGate { act: Act::Sigmoid, from: GateFrom::InQuery, norm: None }),
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::FlashTable,
+            kv_from: None,
+            v_scale: 1.0,
+            q_pos_scale: None,
+            v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
+            prompt_kept: false,
+            two_sided: false,
+        };
+        let sh = vec![
+            ("q", vec![heads * hd * if gate { 2 } else { 1 }, d]),
+            ("k", vec![kv * hd, d]),
+            ("v", vec![kv * hd, d]),
+            ("o", vec![d, heads * hd]),
+            ("q_norm", vec![hd]),
+            ("k_norm", vec![hd]),
+        ];
+        (Mixer::Attention(a), names::roles(part::ATTN, p, 0, |r| !r.ends_with("_bias")), sh)
+    };
+    // (the shapes of a feed-forward's tensors, `stacked`: its routed experts one tensor a matrix of them all)
+    let ffn_shapes = |stacked: bool| match (dense_inter, &moe) {
+        (Some(inter), _) => vec![("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])],
+        (None, Some(m)) => vec![
+            ("norm_in", vec![d]),
+            ("router", vec![m.experts, d]),
+            // (a tensor an expert's matrix, or the stacked [experts, 2 inter, in] and [experts, out, inter])
+            ("experts_gate_up", if stacked { vec![m.experts, 2 * moe_inter, d] } else { vec![moe_inter, d] }),
+            ("experts_down", if stacked { vec![m.experts, d, moe_inter] } else { vec![d, moe_inter] }),
+            ("shared_gate", vec![shared_inter, d]),
+            ("shared_up", vec![shared_inter, d]),
+            ("shared_down", vec![d, shared_inter]),
+            ("shared_router", vec![1, d]),
+            ("norm_out", vec![1, 1, d]),
+        ],
+        (None, None) => unreachable!("a dense width or experts"),
+    };
     for (l, ty) in types.iter().enumerate() {
         let p = names::HF.layer(prefix, l);
         let (mixer, r, sh) = match ty.as_str() {
@@ -8830,52 +8958,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                     ("o", vec![d, vh * vd]),
                 ],
             ),
-            "full_attention" => {
-                let a = Attn {
-                    heads,
-                    kv_heads: kv,
-                    head_dim: hd,
-                    v_head_dim: hd,
-                    window: None,
-                    sinks: false,
-                    rope: Some(rp.clone()),
-                    q_norm: Some(pn),
-                    k_norm: Some(pn),
-                    v_norm: None,
-                    gate: gate.then_some(OutGate { act: Act::Sigmoid, from: GateFrom::InQuery, norm: None }),
-                    softcap: None,
-                    bias: false,
-                    scale: (hd as f32).powf(-0.5),
-                    k_eq_v: false,
-                    indexer: None,
-                    rounding: AttnRounding::FlashTable,
-                    kv_from: None,
-                    v_scale: 1.0,
-                    q_pos_scale: None,
-                    v_res: false,
-                    q_chan: None,
-                    gate_scale: None,
-                    o_norm: None,
-                    rel: None,
-                    log_scale: None,
-                    conv: None,
-                    clip: None,
-                    kv_dyn: false,
-                    token_sinks: false,
-                    kv_in: false,
-                    prompt_kept: false,
-                    two_sided: false,
-                };
-                let sh = vec![
-                    ("q", vec![heads * hd * if gate { 2 } else { 1 }, d]),
-                    ("k", vec![kv * hd, d]),
-                    ("v", vec![kv * hd, d]),
-                    ("o", vec![d, heads * hd]),
-                    ("q_norm", vec![hd]),
-                    ("k_norm", vec![hd]),
-                ];
-                (Mixer::Attention(a), names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias")), sh)
-            }
+            "full_attention" => full(&p),
             other => return err(format!("{mt}: layer type {other} at layer {l}")),
         };
         let mut r = r;
@@ -8910,30 +8993,39 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         };
         let stacked = stacked || banks.is_some();
         shape_roles(&mut shapes, &r, &[sh, vec![("norm_in", vec![d]), ("norm_out", vec![1, 1, d])]].concat());
-        match (dense_inter, &moe) {
-            (Some(inter), _) => {
-                shape_roles(&mut shapes, &f, &[("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])])
-            }
-            (None, Some(m)) => shape_roles(
-                &mut shapes,
-                &f,
-                &[
-                    ("norm_in", vec![d]),
-                    ("router", vec![m.experts, d]),
-                    // (a tensor an expert's matrix, or the stacked [experts, 2 inter, in] and [experts, out, inter])
-                    ("experts_gate_up", if stacked { vec![m.experts, 2 * moe_inter, d] } else { vec![moe_inter, d] }),
-                    ("experts_down", if stacked { vec![m.experts, d, moe_inter] } else { vec![d, moe_inter] }),
-                    ("shared_gate", vec![shared_inter, d]),
-                    ("shared_up", vec![shared_inter, d]),
-                    ("shared_down", vec![d, shared_inter]),
-                    ("shared_router", vec![1, d]),
-                    ("norm_out", vec![1, 1, d]),
-                ],
-            ),
-            (None, None) => unreachable!("a dense width or experts"),
-        }
+        shape_roles(&mut shapes, &f, &ffn_shapes(stacked));
         roles.push(r);
         roles.push(f);
+    }
+    // the draft head (`MtpInput::Joined`): one full-attention layer under `mtp.layers.0`, its feed-forward the model's kind, the front's two norms (1 + w) as
+    // every norm of the layout, `mtp.fc` their joined product, `mtp.norm` the head's final norm (vLLM's and SGLang's qwen3_5_mtp.py). A head of several layers
+    // (each a draft step's), of embeddings of its own, or of a model whose layers share banks of experts is counted and left by name
+    let described = mtp_layers == 1 && !own_embeddings && !s2;
+    let (mut mtp, mut mtp_roles) = (Vec::new(), Vec::new());
+    if described {
+        let p = "mtp.layers.0";
+        let (mixer, r, sh) = full(p);
+        let (body, f) = match &moe {
+            None => (Body::Ffn(Ffn::Mlp(gated(act))), names::roles(part::MLP, p, 0, all)),
+            Some(m) => (
+                Body::Ffn(Ffn::Moe(m.clone())),
+                names::roles(if stacked { part::QWEN_MOE_STACKED } else { part::QWEN_MOE }, p, m.experts, |r| m.shared.is_some() || !r.starts_with("shared_")),
+            ),
+        };
+        let own = names::roles(part::QWEN_MTP, "mtp", 0, all);
+        shape_roles(&mut shapes, &r, &[sh, vec![("norm_in", vec![d])]].concat());
+        shape_roles(&mut shapes, &f, &ffn_shapes(stacked));
+        shape_roles(&mut shapes, &own, &[("eh_proj", vec![d, 2 * d]), ("norm_embed", vec![d]), ("norm_hidden", vec![d]), ("final_norm", vec![d])]);
+        let block = |body| Block { norm_in: pn, body, norm_out: None, residual: Residual::Add };
+        mtp.push(MtpHead {
+            blocks: vec![block(Body::Mixer(mixer)), block(body)],
+            norm_embed: pn,
+            norm_hidden: pn,
+            final_norm: pn,
+            dspark: None,
+            input: MtpInput::Joined,
+        });
+        mtp_roles.push((vec![r, f], own));
     }
     let desc = ModelDesc {
         hidden: d,
@@ -8942,7 +9034,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         blocks,
         final_norm: pn,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None, masked: None },
-        mtp: Vec::new(),
+        mtp,
         vision: None,
         rope: Some(rp),
     };
@@ -8951,7 +9043,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         shapes.insert(n.clone(), vec![vocab, d]);
     }
     shapes.insert(out.final_norm.clone(), vec![d]);
-    out.shapes = shapes;
+    (out.shapes, out.mtp) = (shapes, mtp_roles);
     Ok(out)
 }
 
@@ -8978,6 +9070,8 @@ fn minicpm_v(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Describ
     top_keys(&c.top, top, &known)?;
     let mut d = qwen35(&c.text, c.prefix(), mt, c.top.get("tie_word_embeddings").and_then(Value::as_bool), have)?;
     (d.convention, d.unread) = (names::MINICPM.name, names::MINICPM.unread());
+    // (the text config counts a draft layer that no release holds: `names::MINICPM`)
+    d.leave_heads();
     if matches!(top, "minicpmv4_7" | "minicpm_ocr") {
         return minicpm_v_tower(d, c);
     }
@@ -16795,7 +16889,8 @@ const NEMOTRON_OMNI_KEYS: &[&str] = &[
 /// Mamba-2 (`M`), attention without any position embedding (`*`), or a mixture of experts (`E`) whose routed experts run in a latent
 /// (two projections around them; none where `moe_latent_size` is null) with a shared expert on the full vector. The router is
 /// DeepSeek-V3's: sigmoid scores, a bias for the choice, the chosen scores normed and times `routed_scaling_factor`. The pattern is
-/// `hybrid_override_pattern`, or a list of types (`layers_block_type`). The draft head (`mtp.*`, `mtp_layers_block_type`) is counted and left unread: see below.
+/// `hybrid_override_pattern`, or a list of types (`layers_block_type`). The draft head (`mtp.*`, `mtp_layers_block_type`) is one of the joined form
+/// (`kinds::MtpInput::Joined`), its blocks the model's kinds.
 ///
 /// A puzzle config (`mt` `nemotron_h_puzzle`, NemotronHPuzzleForCausalLM: Nemotron 3.5 Bolt's text model) is the same model with layers that differ:
 /// `block_configs` holds a dict a layer, and a mixture-of-experts layer's dict gives its own count of experts, their width inside and how many a token
@@ -16882,15 +16977,22 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Desc
     ] {
         k.raw(x);
     }
-    // (the draft head's, multi-token prediction: `num_nextn_predict_layers` steps, each the layers `mtp_layers_block_type` lists, the release's ["attention", "moe"]: an
-    // attention block that takes `eh_proj` of [enorm(embedding), hnorm(hidden)], then a mixture of experts and `final_layernorm`; `mtp_hybrid_override_pattern` is the
-    // same list as a string ("*E"), an older config's; tensors `mtp.layers.*`. It drafts the token after the next one (vLLM nemotron_h_mtp.py, SGLang nemotron_h_mtp.py)
-    // and the model's own logits do not depend on it, so the keys are read and the layers left: the tree has no draft head of this layout (`draftcheck`'s cases are
-    // Qwen3.8-Flash-Next's, GLM's and DeepSeek's), `mtp_layers` counts the steps and `unread` names the checkpoint's `mtp.`. transformers' config fills the key in
-    // (["full_attention", "moe"]) where a config has none, whether or not the model has a head: it is read with `num_nextn_predict_layers` 0 as well)
-    for x in ["mtp_layers_block_type", "mtp_hybrid_override_pattern"] {
-        k.raw(x);
-    }
+    // (the draft head's, multi-token prediction: `num_nextn_predict_layers` steps, each the layers `mtp_layers_block_type` lists (["attention", "moe"] where
+    // the config says none, as the family's config class has it), or `mtp_hybrid_override_pattern`, the same list as a string ("*E"), an older config's; a
+    // config without a head may fill the key in too: it counts for nothing with `num_nextn_predict_layers` 0)
+    let head_kinds: Vec<char> = match (k.raw("mtp_layers_block_type"), k.raw("mtp_hybrid_override_pattern")) {
+        (Some(Value::Array(a)), _) => a
+            .iter()
+            .map(|x| match x.as_str() {
+                Some("mamba" | "linear_attention") => 'M',
+                Some("attention" | "full_attention") => '*',
+                Some("moe") => 'E',
+                _ => '?',
+            })
+            .collect(),
+        (_, Some(Value::String(p))) => p.chars().collect(),
+        _ => vec!['*', 'E'],
+    };
     let has = |c: char| kinds.contains(&c);
     let mamba = if has('M') {
         let (heads, head_dim, groups) = (k.usize("mamba_num_heads")?, k.usize("mamba_head_dim")?, k.usize("n_groups")?);
@@ -17085,10 +17187,10 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Desc
     let mtp_layers = k.opt_usize("num_nextn_predict_layers")?.unwrap_or(0);
     let n = Norm::rms(eps);
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
-    for (l, c) in kinds.iter().enumerate() {
-        let p = cv.layer("", l);
+    // (a layer of kind `c` under the path `p`, a mixture of experts' as `moe` gives it, its roles, and their shapes said: the model's and the draft head's)
+    let layer = |c: char, p: &str, moe: &Option<(Moe, usize)>, shapes: &mut std::collections::BTreeMap<String, Vec<usize>>| {
         // (the shapes: each matrix [rows, columns] as the heads and widths make it, each norm, bias and per-head value its width)
-        let (body, r, want) = match (c, &mamba, &moes[l]) {
+        let (body, r, want) = match (c, &mamba, moe) {
             ('M', Some(mb), _) => {
                 let (nh, inner) = (mb.heads, mb.heads * mb.head_dim);
                 let cd = inner + 2 * mb.groups * mb.state;
@@ -17102,7 +17204,7 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Desc
                     ("norm", vec![inner]),
                     ("o", vec![d, inner]),
                 ];
-                (Body::Mixer(Mixer::Mamba2(mb.clone())), names::roles(part::NH_MAMBA, &p, 0, all), want)
+                (Body::Mixer(Mixer::Mamba2(mb.clone())), names::roles(part::NH_MAMBA, p, 0, all), want)
             }
             // (no latent: the experts read the model's width, and there are no projections around them)
             ('E', _, Some((me, inter))) => {
@@ -17118,19 +17220,39 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Desc
                     ("experts_up", vec![inter, w]),
                     ("experts_down", vec![w, inter]),
                 ];
-                let r = names::roles(part::NH_MOE, &p, me.experts, |x| me.latent.is_some() || !x.starts_with("latent_"));
+                let r = names::roles(part::NH_MOE, p, me.experts, |x| me.latent.is_some() || !x.starts_with("latent_"));
                 (Body::Ffn(Ffn::Moe(me.clone())), r, want)
             }
             _ => {
                 let (q, kv) = (attn.heads * attn.head_dim, attn.kv_heads * attn.head_dim);
                 let want = vec![("q", vec![q, d]), ("k", vec![kv, d]), ("v", vec![kv, d]), ("o", vec![d, q])];
-                (Body::Mixer(Mixer::Attention(attn.clone())), names::roles(part::NH_ATTN, &p, 0, all), want)
+                (Body::Mixer(Mixer::Attention(attn.clone())), names::roles(part::NH_ATTN, p, 0, all), want)
             }
         };
-        shape_roles(&mut shapes, &r, &want);
-        shape_roles(&mut shapes, &r, &[("norm_in", vec![d])]);
-        blocks.push(Block { norm_in: n, body, norm_out: None, residual: Residual::Add });
+        shape_roles(shapes, &r, &want);
+        shape_roles(shapes, &r, &[("norm_in", vec![d])]);
+        (Block { norm_in: n, body, norm_out: None, residual: Residual::Add }, r)
+    };
+    for (l, &c) in kinds.iter().enumerate() {
+        let (b, r) = layer(c, &cv.layer("", l), &moes[l], &mut shapes);
+        blocks.push(b);
         roles.push(r);
+    }
+    // the draft head (`MtpInput::Joined`; vLLM's and SGLang's nemotron_h_mtp.py): its layers under `mtp.layers.` as the model's kinds, its front's two norms and
+    // their product in the first, its final norm in the last; its experts the model's, as every mixture-of-experts layer's are where the layers do not
+    // differ. A head of several steps, one with a Mamba-2 layer (a state of its own beside the model's), or a puzzle config's (`mtp_block_configs`: its
+    // experts have numbers of their own) is counted and left by name
+    let head_moe = moes.iter().flatten().next().cloned();
+    let runs = !head_kinds.is_empty() && head_kinds.iter().all(|&c| c == '*' || (c == 'E' && head_moe.is_some()));
+    let (mut mtp, mut mtp_roles) = (Vec::new(), Vec::new());
+    if mtp_layers == 1 && runs && !puzzle {
+        let at = |j: usize| format!("{}mtp.layers.{j}", cv.layers.trim_end_matches("backbone.layers."));
+        let (b, r): (Vec<Block>, Vec<_>) = head_kinds.iter().enumerate().map(|(j, &c)| layer(c, &at(j), &head_moe, &mut shapes)).unzip();
+        let mut own = names::roles(part::NH_MTP_FIRST, &at(0), 0, all);
+        own.extend(names::roles(part::NH_MTP_LAST, &at(head_kinds.len() - 1), 0, all));
+        shape_roles(&mut shapes, &own, &[("eh_proj", vec![d, 2 * d]), ("norm_embed", vec![d]), ("norm_hidden", vec![d]), ("final_norm", vec![d])]);
+        mtp.push(MtpHead { blocks: b, norm_embed: n, norm_hidden: n, final_norm: n, dspark: None, input: MtpInput::Joined });
+        mtp_roles.push((r, own));
     }
     let desc = ModelDesc {
         hidden: d,
@@ -17139,7 +17261,7 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Desc
         blocks,
         final_norm: n,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None, masked: None },
-        mtp: Vec::new(),
+        mtp,
         vision: None,
         rope: None,
     };
@@ -17149,6 +17271,6 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Desc
     if let Some(h) = &out.head {
         shapes.insert(h.clone(), vec![vocab, d]);
     }
-    out.shapes = shapes;
+    (out.shapes, out.mtp) = (shapes, mtp_roles);
     Ok(out)
 }

@@ -1,2 +1,2 @@
 outcome: equal
-why: Gated DeltaNet and gated attention layers, (1+w) norms, draft layers left unread: the files with families/qwen3_5.toml read as the Qwen3.5 layout's builder reads them
+why: Gated DeltaNet and gated attention layers, (1+w) norms, draft heads: the files with families/qwen3_5.toml read as the Qwen3.5 layout's builder reads them

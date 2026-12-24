@@ -1,0 +1,1 @@
+- A packed copy of a Qwen3.5, Qwen3.6, Qwen3.8 or Nemotron 3 model keeps the release's draft head (its `mtp.*` tensors), packed at the copy's level. The model's own weights are the same bytes as before, a copy made earlier loads as it did, and nothing drafts with the head yet.
