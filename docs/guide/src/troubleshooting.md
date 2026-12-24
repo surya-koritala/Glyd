@@ -68,10 +68,16 @@ These are exit 3 unless noted. The message says what to do; the usual ones:
 
 ## The server seems to use far more memory than its weights
 
-A model with tables read by rows (the n-gram tables of Qwen 4: 41 GB for Qwen 4 35B-A3B) keeps them in the computer's memory where there is room for all of them, and the
-start says so: "Its tables read by rows (38.1 GiB) are read into the computer's memory behind the start". `top` then shows them as the server's memory (RES, and
+A model with tables read by rows (Qwen 4's n-gram tables and its embedding: 42 GB for Qwen 4 35B-A3B) keeps them in the computer's memory where there is room for all of them, and the
+start says so: "Its tables read by rows (39.1 GiB) are read into the computer's memory behind the start". `top` then shows them as the server's memory (RES, and
 SHR beside it). They are file pages: `free` still counts them as `available`, and the system hands them to any program that asks for memory; the server then
 reads its rows from the disk again. To keep more memory out of their reach, raise the margin: `glyd serve MODEL --host-margin 32` (GiB).
+
+## The first minutes of a server on a cloud volume are slower
+
+The same tables are read from the disk until they are in memory. A local drive brings them in within a minute; a cloud volume of 125 MB/s needs five to six minutes for
+Qwen 4 35B-A3B. The server answers from the start, and says when it is at its full speed: "Its tables read by rows are in the computer's memory now".
+Where the computer has no room for them, the start says that too, and every prompt waits for its rows: a faster disk or more memory helps, a faster GPU does not.
 
 ## Still stuck
 
