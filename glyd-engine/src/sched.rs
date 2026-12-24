@@ -912,6 +912,8 @@ pub struct Stats {
     pub drafts: [u64; 3],
     /// The time of the draft head's passes between the steps (`ModelStep::follow`).
     pub follow_ns: u64,
+    /// The sequences whose rows were kept for the draft head and were not of the slot they run in when it came to read them (`Trial`): 0, or a fault, which costs guesses and no reply.
+    pub follow_lost: u64,
 }
 
 /// Why a sequence is sent back to wait (`Stats::sent_back`, `ops::SENT_BACK`).
@@ -1761,6 +1763,8 @@ const SILENT: usize = 64;
 /// A trial of plain steps beside a draft head (`HeadWorth::trial`), and all that the head has not read because of it: nothing else keeps rows for later. It begins once (`begin`) and ends once (`end`):
 /// when the last of its steps has landed or a prompt comes, and the head then reads the rows (`Sched::read_trial`); or when nothing is sure of the slots any more, and they are dropped. The rows are
 /// those of the slots they ran in, so a sequence that leaves its slot has none here from then on. There are two ways out of a slot: `Sched::unrun`, of one sequence, and `Sched::empty_all`, of all.
+/// What else is read after its step by the slot it ran in, for who keeps more: the backend's rows for the head (`Follows` in dynamic/follow.rs: those of the step that landed, of the steps of a trial,
+/// and the guesses of a pass still behind its step), the tokens those guesses are held against (`Seq::ahead`), and the places of the states after a guess (dynamic/places.rs).
 #[derive(Default)]
 struct Trial {
     /// The steps still to launch.
@@ -6023,9 +6027,17 @@ impl<B: ModelStep> Sched<B> {
 
     /// The trial is over, with none of its steps in flight: the head reads their rows. `ended`: the sequences the last of them ended.
     fn read_trial(&mut self, ended: &[(u64, Finish)]) -> Result<()> {
-        // (of the sequences that run, in the slots they run in: a row that is not would be an error in the step, for all of them)
+        // (of the sequences that run, in the slots they run in, as they all are: one that is not is a fault of what is kept here, and would be an error in the step for every sequence of it. A server
+        // leaves it out, says so once and counts it; a check fails for the count)
         let here = |r: &(u64, i32, usize)| self.active.iter().any(|s| s.id == r.0 && s.pages.first() == Some(&r.1));
-        let ran: Vec<(u64, usize)> = self.trial.end().into_iter().filter(here).map(|r| (r.0, r.2)).collect();
+        let (ran, lost): (Vec<_>, Vec<_>) = self.trial.end().into_iter().partition(here);
+        if let Some(r) = lost.first() {
+            if self.stats.follow_lost == 0 {
+                eprintln!("glyd: a draft head was to read rows of request {} in slot {}, where it does not run: they are left out, and this is a fault of the scheduler's", r.0, r.1);
+            }
+            self.stats.follow_lost += lost.len() as u64;
+        }
+        let ran: Vec<(u64, usize)> = ran.into_iter().map(|r| (r.0, r.2)).collect();
         if ran.is_empty() {
             return Ok(());
         }
@@ -7748,6 +7760,7 @@ pub(crate) mod tests {
             s.tick().unwrap();
         }
         assert!(at.is_none(), "no such trial");
+        assert_eq!(s.stats.follow_lost, 0, "rows kept for the head of a sequence that left its slot");
     }
 
     /// A sequence that leaves its slot while plain steps are timed, and runs in another before the head reads their rows: sent to the computer's memory for room, sent back by a step that found no GPU
@@ -7905,6 +7918,7 @@ pub(crate) mod tests {
                 rounds += 1;
                 assert!(rounds < 10_000, "seed {seed}: the scheduler does not finish");
             }
+            assert_eq!(s.stats.follow_lost, 0, "seed {seed}: rows kept for the head of a sequence that left its slot");
             (swapped, kept) = (swapped + s.stats.swapped, kept + s.stats.drafts[2]);
             for (k, (p, n, rx, _, cut)) in sent.iter().enumerate() {
                 let (mut got, mut end) = (Vec::new(), None);

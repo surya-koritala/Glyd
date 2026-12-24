@@ -11714,6 +11714,10 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
             println!("FAIL {preempted} sequences were sent back for room, so what they found is another start: more blocks are needed (GLYD_ENGINE_PAGES)");
             fails += 1;
         }
+        if sched.stats.follow_lost > 0 {
+            println!("FAIL the rows of {} sequences were kept for the draft head past their slots", sched.stats.follow_lost);
+            fails += 1;
+        }
         if lookup && !plain && drafts[0] == 0 {
             println!("FAIL no round was drafted");
             fails += 1;
