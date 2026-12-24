@@ -263,6 +263,10 @@ const QUIET_EVERY: usize = 16;
 /// How many steps' rooms `Lanes` keeps: one running, the next queued behind it, and the one before them, whose GPU times `Gaps` still reads.
 const LANES: usize = 3;
 
+/// The bytes of a draw a step makes itself (kernels/engine.cu `RowDraw`).
+const DRAW_BYTES: usize = std::mem::size_of::<crate::sampler::Draw>();
+const _: () = assert!(DRAW_BYTES == 32);
+
 /// What a step that `overlaps` is launched with (`ModelStep::launch`, docs/design/runtime.md section 5, "Launch and finish"): the GPU's token ids for the embedding's lookup
 /// (`Lib::rows`, which reads them on the GPU: a row's token may be the one the step before chose, `Row::after`) and their sources, and a lane for each of LANES steps in turn:
 /// the host's pinned room for the step's inputs (positions, the ids' sources, the block tables it changed) and for its samples, and an event after its last work, which
@@ -270,6 +274,8 @@ const LANES: usize = 3;
 pub(super) struct Lanes {
     ids: Buf,
     src: Buf,
+    /// The draws the step makes itself (`sampler::Draw`), a head's rows at most.
+    draws: Buf,
     lane: Vec<Lane>,
     next: usize,
     /// Steps launched and not finished.
@@ -289,6 +295,8 @@ struct Lane {
     rgraph: Option<usize>,
     /// The head rows' tokens (int32) and largest logits (f32).
     outs: crate::dev::Pinned,
+    /// The draws the step makes itself, from which `Lanes::draws` is written.
+    draws: crate::dev::Pinned,
     /// The block tables as this step's inputs have them ([slot][group][entry], int32), from which the entries a step changed are copied.
     tabs: crate::dev::Pinned,
     done: crate::dev::Ev,
@@ -325,6 +333,7 @@ impl Lanes {
                     meta: crate::dev::Pinned::new(meta)?,
                     rgraph: None,
                     outs: crate::dev::Pinned::new(8 * head)?,
+                    draws: crate::dev::Pinned::new(DRAW_BYTES * head)?,
                     tabs: crate::dev::Pinned::new(4 * tab_words)?,
                     done: crate::dev::Ev::untimed()?,
                     rows: 0,
@@ -344,7 +353,8 @@ impl Lanes {
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(Lanes { ids: Buf::zeroed(8 * chunk)?, src: Buf::zeroed(4 * chunk)?, lane, next: 0, out: 0, stale: false, gap: [None; LANES] })
+        let (ids, src, draws) = (Buf::zeroed(8 * chunk)?, Buf::zeroed(4 * chunk)?, Buf::zeroed(DRAW_BYTES * head)?);
+        Ok(Lanes { ids, src, draws, lane, next: 0, out: 0, stale: false, gap: [None; LANES] })
     }
 }
 
@@ -3036,8 +3046,24 @@ impl Dyn {
         let evs = self.prof.as_ref().map(|p| std::mem::take(&mut *p.borrow_mut())).unwrap_or_default();
         let (replays, loose) = (crate::launches::replays(), self.loose.replace(0));
         let rgraph = self.rplayed.replace(None);
+        // (the draws the step makes itself: each drawn row's token in the place of its largest logit's, where the next step's rows and this one's samples read it)
+        let draws: Vec<crate::sampler::Draw> = std::mem::take(&mut self.row_draws)
+            .into_iter()
+            .take(asked)
+            .enumerate()
+            .filter_map(|(r, d)| d.map(|d| crate::sampler::Draw { row: r as i32, ..d }))
+            .collect();
         let lanes = self.lanes.as_mut().expect("lanes");
         let lane = &mut lanes.lane[k];
+        if !draws.is_empty() {
+            lane.draws.as_slice_mut::<crate::sampler::Draw>()[..draws.len()].copy_from_slice(&draws);
+            // SAFETY: the lane's pinned room, last read by a copy three steps ago, and the lanes' own, a head's draws each (`asked` rows at most, one draw a row); the
+            // head's logits, val and tok hold the step's `asked` rows of the vocabulary, written by the work queued before.
+            unsafe {
+                crate::dev::copy_h2d_async(lanes.draws.ptr, lane.draws.ptr as *const _, DRAW_BYTES * draws.len(), s)?;
+                self.kern.draw_rows(s, self.big.logits.ptr, self.big.d.vocab, lanes.draws.ptr, draws.len(), self.big.val.ptr, self.big.tok.ptr)?;
+            }
+        }
         // SAFETY: the head's tok and val hold `asked` rows (written by this step's head); the lane's pinned room holds `head` of each, read after its event.
         unsafe {
             crate::dev::copy_d2h_async(lane.outs.ptr, self.big.tok.ptr, 4 * asked, s)?;
@@ -3800,6 +3826,13 @@ impl ModelStep for Dyn {
     }
     fn draws(&mut self, asks: &[Option<crate::sched::Sum>]) {
         self.draws = asks.to_vec();
+    }
+    /// Where its steps are launched ahead (`Lanes`): a draw is a kernel after the head, which takes the vocabulary by eights.
+    fn draws_rows(&self) -> bool {
+        self.lanes.is_some() && !self.host_sampling && self.big.d.vocab.is_multiple_of(8)
+    }
+    fn draw_rows(&mut self, draws: Vec<Option<crate::sampler::Draw>>) {
+        self.row_draws = draws;
     }
     /// An expert cache's end of a step owed for QUIET_EVERY steps launched ahead (`land_step`): the next step is launched after this one lands.
     fn quiet(&self) -> bool {

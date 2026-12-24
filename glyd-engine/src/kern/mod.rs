@@ -120,6 +120,7 @@ pub struct Kern {
     draw_bins: (crate::kt::draw_bins_bf16, crate::kt::draw_bins_f32),
     draw_tokens: (crate::kt::draw_tokens_bf16, crate::kt::draw_tokens_f32),
     draw_weight_sums: crate::kt::draw_weight_sums,
+    draw_rows: crate::kt::draw_rows_bf16,
     kv12_rows: crate::kt::kv12_rows,
     row_tables: crate::kt::row_tables,
     swap_copy: crate::kt::swap_copy,
@@ -156,6 +157,7 @@ impl Kern {
             draw_bins: (dev.typed()?, dev.typed()?),
             draw_tokens: (dev.typed()?, dev.typed()?),
             draw_weight_sums: dev.typed()?,
+            draw_rows: dev.typed()?,
             kv12_rows: dev.typed()?,
             row_tables: dev.typed()?,
             swap_copy: dev.typed()?,
@@ -522,6 +524,18 @@ impl Kern {
             true => launch!(self.draw_total.1, [rows, 1, 1], [1024, 1, 1], s; rows_at, v as i32, maxv, temperature, out),
             false => launch!(self.draw_total.0, [rows, 1, 1], [1024, 1, 1], s; rows_at, v as i32, maxv, temperature, out),
         }
+    }
+
+    /// The draws of a step's head rows made on the GPU (`sampler::Draw`): draw i of the `n` at `draws` from row `draw.row` of the bf16 logits (`v` a row), whose largest is
+    /// `maxv`[row] (f32), its token into `tok`[row] (int32), which holds the largest logit's (the head's own).
+    ///
+    /// # Safety
+    /// As `copy_row`; `draws` holds `n` of them, each row one that `logits`, `maxv` and `tok` hold, and no two of one row.
+    pub unsafe fn draw_rows(&self, s: Stream, logits: u64, v: usize, draws: u64, n: usize, maxv: u64, tok: u64) -> Result<()> {
+        if !v.is_multiple_of(8) || n == 0 {
+            return crate::ffi::err(format!("the draws of {n} rows of {v} logits: not supported"));
+        }
+        launch!(self.draw_rows, [n as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, draws, maxv, tok)
     }
 
     /// A query's bins of the row of `v` at `row` (bf16 logits, or floats where `f32`), into `out` (`DRAW_BINS_BYTES`: 256 counts, u32, then 256 weights, least and greatest keys, u64).
