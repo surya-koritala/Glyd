@@ -1023,19 +1023,51 @@ struct PromptRun {
     bytes: usize,
 }
 
-/// The prompt kernel's shape for its variant (1, 2 or 3: prompt_run's), on GeForce Ada (stream-K) or not, of the 12-bit layout or not: (CW, PW, NB, RBB, CR,
-/// the kernel's tag; stream-K or a grid). `turing`: a block has 64 KiB of shared memory at most: one shape at any variant, 128
-/// tokens by one row block, two stages in 48 KiB.
+/// The prompt kernel's shape for its variant (1, 2 or 3: prompt_run's; 3 is the wide block, `wide_class`'s and an A100's for the 12-bit layout), on GeForce
+/// Ada (stream-K) or not, of the 12-bit layout or not: (CW, PW, NB, RBB, CR, the kernel's tag; stream-K or a grid). `turing`: a block has 64 KiB of shared memory at
+/// most: one shape at any variant, 128 tokens by one row block, two stages in 48 KiB.
 fn big_plan(variant: i32, ada: bool, twelve: bool, turing: bool) -> (i64, i64, i64, i64, i64, &'static str, bool) {
     match (variant, ada) {
         _ if turing => (2, 4, 2, 1, 64, "v4", false),
-        (3, _) if twelve => (8, 4, 2, 2, 64, "v3", false),
+        (WIDE, _) => (8, 4, 2, 2, 64, "v3", false),
         (2, false) => (4, 4, 2, 1, 64, "v2", false),
         (_, false) => (4, 4, 3, 2, 64, "v1", false),
         (2, true) => (8, 4, 2, 1, 32, "v2", true),
         (_, true) if twelve => (8, 4, 2, 2, 32, "v1", true),
         _ => (4, 4, 3, 2, 64, "v1", true),
     }
+}
+
+/// `big_plan`'s wide block: 256 tokens by 128 matrix rows, twice the work of the block of 256 by 64 (it decodes twice the rows for the tokens it has staged).
+const WIDE: i32 = 3;
+
+/// Whether layout `u` may take the wide block on the GPU of code `gpu`, for more than 128 tokens: the classes both blocks were timed on. It keeps the parts K is cut in, so
+/// every sum is added in the same order and the bits are the same: a matter of time alone, and a class may join this list without a reply changing. A GeForce card's
+/// stream-K blocks were faster (an RTX 4080 SUPER). The layouts of four to six bits, which decode faster, gained nothing by it at most shapes.
+fn wide_class(gpu: i64, u: Unpacker) -> bool {
+    const ADA: i64 = 89;
+    [L4 + ADA, L40S + ADA].contains(&gpu) && matches!(u, Unpacker::Tiered)
+}
+
+/// Whether a product is faster by the wide block, where its blocks run in `wide` waves (a GPU's multiprocessors, each with the blocks it holds at once) and the block of 256
+/// tokens by 64 rows would run in `narrow`. A wave takes its time whether or not it is full, and a wide one took 1.6 to 1.8 narrow ones in the median of every table: so at
+/// most 8 wide waves for 15 narrow ones, and not where half the blocks leave more of the last wave idle.
+///
+/// Measured 2026-12-24 on an L40S and an L4, each matrix alone on the GPU, random weights in the tiered layout, 130 to 4,096 tokens, matrices of 2,624 to 34,816 rows: the
+/// rule was fitted to both, then held on eight shapes at nine row counts it had not seen, where every product it takes was faster on both. It leaves
+/// some that gained: nearly all of 5 wide waves for 9 narrow ones, on both, and most of 4 for 7 on the L4, which were mixed on the L40S. Measure again when the prompt kernels
+/// change (`promptbench`), and on shapes not seen before where the rule is made wider.
+fn wide_pays(narrow: i64, wide: i64) -> bool {
+    15 * wide <= 8 * narrow
+}
+
+/// The prompt kernel in a grid at `variant`'s block (`big_plan`; never stream-K), K in `splits` parts of `per` stages.
+fn grid_run(tag: &str, (o, m): (i64, i64), variant: i32, twelve: bool, turing: bool, (splits, per): (i64, i64)) -> PromptRun {
+    let (cw, pw, nb, rbb, cr, v, _) = big_plan(variant, false, twelve, turing);
+    let (threads, tm, smem) = big_shape(cw, pw, nb, rbb, cr);
+    let grid = [((m + tm - 1) / tm) as u32, ((o / 64 + rbb - 1) / rbb) as u32, splits as u32];
+    let bytes = if splits > 1 { (splits * m * o * 4) as usize } else { 0 };
+    PromptRun { name: leaked(format!("fold_big_{tag}_{v}")), grid, threads, smem, splits, per, shared: false, bytes }
 }
 
 /// `even`: the whole matrix's rows, where K is cut alike in every unit of rows (`tile_parts`), in tiles of 128 tokens at any `m`.
@@ -1054,7 +1086,7 @@ fn prompt_run(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<
     };
     let variant = if even.is_none() && m > 128 && (m % 256 == 0 || m % 256 > 128 || m > most || !(ada || a100)) {
         if a100 {
-            3
+            WIDE
         } else {
             2
         }
@@ -1096,8 +1128,23 @@ fn prompt_run(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<
     let splits = parts.unwrap_or(splits);
     let per = (stages + splits - 1) / splits;
     let splits = (stages + per - 1) / per;
-    let bytes = if splits > 1 { (splits * m * o * 4) as usize } else { 0 };
-    Ok(Some(PromptRun { name, grid: [tiles as u32, row_units as u32, splits as u32], threads, smem, splits, per, shared: false, bytes }))
+    let run = |variant| grid_run(tag, (o, m), variant, twelve, cc.0 < 8, (splits, per));
+    let r = run(variant);
+    if variant == 2 && wide_blocks() && wide_class(this_gpu()?, u) {
+        // (`per_sm` allows the wide block's shared memory before its first launch, as it did the narrow one's above)
+        let wide = run(WIDE);
+        let waves = |r: &PromptRun, a_block: i64| (r.grid.iter().map(|&n| n as i64).product::<i64>() + a_block * sms - 1) / (a_block * sms);
+        if wide_pays(waves(&r, per_sm_blocks), waves(&wide, per_sm(wide.name, wide.threads, wide.smem)?.0)) {
+            return Ok(Some(wide));
+        }
+    }
+    Ok(Some(r))
+}
+
+/// Whether a product may take the wide block (`wide_class`). GLYD_ENGINE_WIDE_BLOCKS=0 (a development build's) keeps the narrow one, to compare.
+fn wide_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::tune!("GLYD_ENGINE_WIDE_BLOCKS").as_deref() != Some("0"))
 }
 
 /// A launch of an engine kernel by name with its arguments in `a` (and the prompt kernel's plan last, where given).
@@ -1120,14 +1167,24 @@ unsafe fn launch_slots(name: &'static str, grid: [u32; 3], threads: u32, smem: u
 /// As `linear`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn prompt_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), even: Option<i64>, cs: Stream) -> Result<bool> {
-    use crate::dev::here;
-    use crate::kt;
-    use crate::launch;
     let (o, k) = (w.rows, w.cols);
     if o % 64 != 0 || k < 1 || k % 64 != 0 || m < 0 || x % 16 != 0 {
         return Ok(false);
     }
     let Some(r) = prompt_run(u, o, k, m, even)? else { return Ok(false) };
+    prompt_launch(r, u, w, x, m, y, (ws, ws_bytes, done), cs)
+}
+
+/// The launches of a prompt product by its plan `r`; false where the call is refused (as `prompt_linear`).
+///
+/// # Safety
+/// As `prompt_linear`, whose checks of W's shape and X's address the caller has made; `r` is a plan for this product.
+#[allow(clippy::too_many_arguments)]
+unsafe fn prompt_launch(r: PromptRun, u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
+    use crate::dev::here;
+    use crate::kt;
+    use crate::launch;
+    let (o, k) = (w.rows, w.cols);
     let Some(lead) = layout_args(u, w, None) else { return Ok(false) };
     if !fits(ws, ws_bytes, r.bytes as i64) || (r.shared && done == 0) {
         return Ok(false);
@@ -3571,6 +3628,62 @@ fn linear_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, 
     Ok((n, bad))
 }
 
+/// `kcheck35`'s wide block of the prompt kernel (`wide_class`) against the block of 256 tokens by 64 rows, K in the same parts, in the tiered layout: on matrices whose
+/// row blocks fill the last wide one and on those that leave one over, at token counts that fill the last tile and that do not, K in one part and in several: every bf16
+/// the same. On any GPU, whether or not its class takes it. (compared, differences)
+#[cfg(feature = "dev")]
+pub fn wide_check(dev: &crate::dev::Dev) -> Result<(usize, Vec<String>)> {
+    use crate::dev::Buf;
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (mut n, mut bad) = (0, Vec::new());
+    if dev.cc.0 < 8 {
+        // (one shape of block there, `big_plan`)
+        return Ok((n, bad));
+    }
+    let ms = [130i64, 256, 257, 300, 512, 640, 1000];
+    for (rows, cols) in [(512usize, 1024usize), (576, 1024), (640, 512), (192, 4096)] {
+        let x: Vec<u16> = (0..1000 * cols).map(|_| (((next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5).to_bits() >> 16) as u16).collect();
+        let xb = Buf::new(x.len() * 2)?;
+        xb.write(0, &x)?;
+        for (name, p) in test_packs(rows, cols, &mut next) {
+            let Some(pb) = p.map(crate::weights::upload_packed).transpose()? else { continue };
+            let u = unpacker(&pb.pack)?;
+            let (Unpacker::Tiered, Some(tag)) = (u, big_name(u)) else { continue };
+            let (o, stages) = (rows as i64, cols as i64 / 64);
+            for (&m, splits) in ms.iter().flat_map(|m| [1, 3, 4].map(|q| (m, q))) {
+                let per = (stages + splits - 1) / splits;
+                let cut = ((stages + per - 1) / per, per);
+                let mut y = Vec::new();
+                for v in [2, WIDE] {
+                    let r = grid_run(tag, (o, m), v, false, false, cut);
+                    per_sm(r.name, r.threads, r.smem)?;
+                    let (ws, ws_bytes) = (Buf::new(r.bytes.max(16))?, r.bytes.max(16));
+                    let out = Buf::new(m as usize * rows * 2)?;
+                    out.fill_async(if v == 2 { 0xA5 } else { 0x5A }, dev.stream)?;
+                    // SAFETY: the pack, X [1000, cols], Y [m, rows] and the plan's own workspace, all live until the synchronize; one stream.
+                    let ran = unsafe { prompt_launch(r, u, &pb.pack, xb.ptr, m, out.ptr, (ws.ptr, ws_bytes, 0), dev.stream)? };
+                    synced(dev, || format!("the prompt product by block {v}, {name} {rows} x {cols}, {m} tokens"))?;
+                    let mut got = vec![0u16; m as usize * rows];
+                    out.read(0, &mut got)?;
+                    y.push((ran, got));
+                }
+                n += 1;
+                let differ = y[0].1.iter().zip(&y[1].1).filter(|(a, b)| a != b).count();
+                if !(y[0].0 && y[1].0) || differ > 0 {
+                    bad.push(format!("{name} {rows} x {cols}, {m} tokens, K in {} parts: {differ} of {} bf16 differ", cut.0, y[0].1.len()));
+                }
+            }
+        }
+    }
+    Ok((n, bad))
+}
+
 /// `foldcheck`'s 12-bit route MID given (the library's product takes a route; the engine's is `mid12_linear`), 1 to 200 tokens: every tile of the route on
 /// this GPU runs, those no route of its own reaches included: the 16-token tile (a development build's GLYD_MID_MIN under 17 alone asks it), the
 /// tiles of four warpgroups (where a block's shared memory holds 153 KB: given the route, an H100) and the A100's four. Every bf16 and the workspace
@@ -5231,7 +5344,10 @@ mod tests {
             Unpacker::Int3,
             Unpacker::Twelve { hb4: 0, xmax: 4 },
         ];
-        for (u, variant, ada) in layouts.into_iter().flat_map(|u| (1..=3).flat_map(move |v| [(u, v, false), (u, v, true)])) {
+        // (the wide block: the two layouts that have it)
+        let has = |u, v| v != WIDE || matches!(u, Unpacker::Tiered | Unpacker::Twelve { .. });
+        let shapes = layouts.into_iter().flat_map(|u| [1, 2, WIDE].map(|v| (u, v))).filter(|&(u, v)| has(u, v));
+        for (u, variant, ada) in shapes.flat_map(|(u, v)| [(u, v, false), (u, v, true)]) {
             for turing in [false, true] {
                 let (cw, pw, nb, rbb, cr, v, sk) = big_plan(variant, ada, matches!(u, Unpacker::Twelve { .. }), turing);
                 let name = format!("fold_{}_{}_{v}", if sk { "sk" } else { "big" }, big_name(u).unwrap());
@@ -5250,6 +5366,35 @@ mod tests {
         }
         for nt in [192, 256] {
             assert!(WGP_THREADS as i64 <= bound(&format!("fold_wgp12_{nt}")), "fold_wgp12_{nt}");
+        }
+    }
+
+    /// The wide block is taken by how many waves of blocks the product takes either way and by the GPU's class: on the two classes measured, never on a GeForce card or on a
+    /// class not measured, and never by a layout with no such kernel.
+    #[test]
+    fn the_wide_prompt_block_goes_by_waves_and_class() {
+        // (one block of either shape a multiprocessor of 142, K in one part: the matrix's rows and the tokens)
+        let take = |o: i64, m: i64| {
+            let (tiles, waves) = ((m + 255) / 256, |n: i64| (n + 141) / 142);
+            wide_pays(waves(o / 64 * tiles), waves((o + 127) / 128 * tiles))
+        };
+        // (half the waves; then seven narrow waves that would be four wide ones, and three that would be two)
+        assert_eq!([take(34816, 512), take(30720, 1024), take(8192, 512), take(30720, 512), take(8192, 768)], [true, true, true, false, false]);
+        // (a matrix whose blocks do not fill one wave gains nothing by half of them)
+        assert!(!take(1024, 1024));
+        for name in ["NVIDIA L4", "NVIDIA L40S"] {
+            let gpu = gpu_code((8, 9), name);
+            assert!(wide_class(gpu, Unpacker::Tiered), "{name}");
+            for u in
+                [Unpacker::Compact, Unpacker::Int6, Unpacker::Int5, Unpacker::Int4, Unpacker::Int4H(110), Unpacker::Int3, Unpacker::Twelve { hb4: 0, xmax: 4 }]
+            {
+                assert!(!wide_class(gpu, u), "{name}");
+            }
+        }
+        for (cc, name) in
+            [((8, 9), "NVIDIA GeForce RTX 4080 SUPER"), ((8, 6), "NVIDIA A10G"), ((9, 0), "NVIDIA H100 80GB HBM3"), ((12, 0), "NVIDIA GeForce RTX 5090")]
+        {
+            assert!(!wide_class(gpu_code(cc, name), Unpacker::Tiered), "{name}");
         }
     }
 
