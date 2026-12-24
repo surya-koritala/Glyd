@@ -140,6 +140,15 @@ impl IdxPick {
             IdxScore::Release => 128,
         }
     }
+
+    /// The first position whose row may leave out a token it sees, by the pick's own description: the row of a position before it has no more complete entries than
+    /// the pick keeps, so it reads all of them, as their tokens, and the tokens of the open entry after them (kernels/mla.cu `idx_pick`). None where the description
+    /// does not say so: entries that are not read as their tokens, an open entry left out, candidates another pick made, a row's own entry kept beside the others,
+    /// the picks that are masks, whose heads keep each its own, and a latent attention's, whose operation takes its rows by itself (`Op::Mla`).
+    pub fn whole_below(&self) -> Option<usize> {
+        let tokens = matches!(self.keys, IdxKeys::Pools(_)) && self.expand && self.tail;
+        (tokens && self.cand.is_none() && !self.own).then(|| (self.top_k + 1) * self.ratio.max(1) - 1)
+    }
 }
 
 /// A latent attention's indexer: its pick, and its small tensors (bf16 as released): the queries' product `q_b` [heads dim, q_rank] (of the normed q latent), the
@@ -1765,6 +1774,42 @@ pub(super) fn windowed_rings(layers: &[Vec<Op>], rings: &mut [super::Ring]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first position whose row may leave a token out: with pools of 4 and 2 of them kept, position 10 sees two whole pools and the three tokens after them and reads all
+    /// eleven, position 11 completes a third pool and has to choose. Asked only of picks read as their tokens with the open pool's after them: candidates of another pick, a
+    /// row's own group kept, blocks read as entries, and the picks that are masks have no such position.
+    #[test]
+    fn a_row_reads_every_token_until_its_whole_pools_are_more_than_the_pick_keeps() {
+        let x = IdxPick {
+            heads: 4,
+            ratio: 4,
+            top_k: 2,
+            expand: true,
+            tail: true,
+            wscale: 1.0,
+            score: IdxScore::F32 { dim: 128, scale: 1.0 },
+            keys: IdxKeys::Pools(2),
+            weighted: false,
+            cand: None,
+            own: false,
+        };
+        assert_eq!(x.whole_below(), Some(11));
+        // (kernels/mla.cu `idx_pick`'s own count: a row at `pos` has (pos + 1) / ratio whole pools and keeps them all where they are at most top_k)
+        for (ratio, top_k) in [(1usize, 3usize), (2, 4), (4, 2), (4, 512), (8, 5)] {
+            let whole = IdxPick { ratio, top_k, ..x.clone() }.whole_below().unwrap();
+            assert!((0..whole).all(|pos| (pos + 1) / ratio <= top_k) && (whole + 1) / ratio > top_k, "pools of {ratio}, {top_k} kept: {whole}");
+        }
+        for y in [
+            IdxPick { expand: false, ..x.clone() },
+            IdxPick { tail: false, ..x.clone() },
+            IdxPick { own: true, ..x.clone() },
+            IdxPick { cand: Some(Cand::Inside { block: 4, top: 2 }), ..x.clone() },
+            IdxPick { keys: IdxKeys::Entries(2), ..x.clone() },
+            IdxPick { keys: IdxKeys::Ring(2), ..x.clone() },
+        ] {
+            assert_eq!(y.whole_below(), None, "{y:?}");
+        }
+    }
 
     /// dots3.note's indexed layers have an indexer and a gate a head: the gate's product, written after the picks, has a room of its own, and the indexer's
     /// head weights' room (which a pick trace reads after the operation) holds the indexer's heads alone. Its sliding layers' gate and its indexed layers'
