@@ -11378,17 +11378,20 @@ pub const LOOKUP_CASES: &[&str] = &[
 
 /// `usercheck CASE --lookup [--users N] [--tokens T]` (CASE `all`: every case of `LOOKUP_CASES`): the case's random model drafted by prompt lookup (src/draft.rs,
 /// `Dyn::set_lookup`), its greedy replies held to the model's own undrafted ones token for token: each prompt through the scheduler alone (each decode step a
-/// round of drafts where the lookup finds any, matches of one token on), then all at once (drafted while one runs alone; held with GLYD_ENGINE_BATCH_PREFILL=0,
-/// else counted). The prompts repeat themselves, so that the lookup finds matches; the rounds, the drafts and those kept are printed. A model prompt lookup does not draft is said with why (`Dyn::lookup_refusal`), and passes:
+/// round of drafts where the lookup finds any, matches of one token on), then all at once (held with GLYD_ENGINE_BATCH_PREFILL=0, else counted). Where drafts ride in
+/// the rows of a step of several (`ModelStep::rides`) the replies at once are held to those of the same prompts at once with no drafts. The prompts repeat themselves, so that the lookup finds matches; the rounds, the drafts and those kept are printed. A model prompt lookup does not draft is said with why (`Dyn::lookup_refusal`), and passes:
 /// it runs undrafted. Then a sampled reply (temperature 0.8, top-k 40) through the drafted scheduler, which must end at its length.
+///
+/// With `dir` (`--dir DIR`): the model in DIR at `level` in place of the random one, each prompt a stretch of the bench's passage and its first words again, which a
+/// model goes on copying for a while and then leaves for its own words.
 ///
 /// With `model` (`--draft-model`): the drafter a draft model (src/dynamic/draft_model.rs) of the case's random model loaded again at four bits (wren, its
 /// level where the case has no wren: then its drafts are mostly kept), so that its drafts are the model's own tokens often and not always.
-fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: bool) -> Result<()> {
+fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: bool, dir: Option<&Path>) -> Result<()> {
     if case == "all" {
         let mut failed = Vec::new();
         for c in LOOKUP_CASES {
-            if let Err(e) = users_looked_up(c, level, users, tokens, model) {
+            if let Err(e) = users_looked_up(c, level, users, tokens, model, None) {
                 println!("FAIL {c}: {}", e.msg);
                 failed.push(*c);
             }
@@ -11399,16 +11402,33 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
     use crate::sched::{Ev, Finish, Reply, Sched, Submit};
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
-    let o = DynOpts { ctx: 1024, ..dyn_opts(level_layout(level)?) };
-    let (mut e, _) = random_dyn_with(case, level, "lookupcheck", &o)?;
+    let o = DynOpts { ctx: 2048, ..dyn_opts(level_layout(level)?) };
+    let load = |chunk: usize| -> Result<Dyn> {
+        match dir {
+            Some(d) => load_dyn(case, d, &DynOpts { chunk, ..o }, level),
+            None => Ok(random_dyn_with(case, level, "lookupcheck", &DynOpts { chunk, ..o })?.0),
+        }
+    };
+    let mut e = load(o.chunk)?;
+    if crate::dynamic::rides(e.desc()) {
+        // (a pass that holds every prompt whole: at once they are all read before a row decodes, so the steps that follow are rows alone, drafted and not)
+        let words: usize = (0..users).map(|u| if dir.is_some() { 52 + 9 * u } else { 3 * (7 + 5 * u) + 3 }).sum();
+        drop(e);
+        e = load((words + users).next_power_of_two().max(o.chunk))?;
+    }
     if let Some(why) = e.lookup_refusal() {
         println!("NOT DRAFTED {case} at {level}: {why}");
         return Ok(());
     }
     let vocab = e.desc().vocab as u32;
     // (each prompt a stretch of tokens said three times, then its first few again: a lookup finds the rest)
+    let text = dir.map(|d| crate::tok::Tok::load(d)?.encode(crate::bench::PASSAGE)).transpose()?;
     let prompts: Vec<Vec<u32>> = (0..users)
         .map(|u| {
+            if let Some(t) = &text {
+                let part: Vec<u32> = (0..40 + 9 * u).map(|i| t[(31 * u + i) % t.len()]).collect();
+                return part.iter().chain(&part[..12]).copied().collect();
+            }
             let part: Vec<u32> = (0..7 + 5 * u as u32).map(|i| 3 + (i * 7919 + u as u32 * 104_729) % (vocab - 3)).collect();
             part.iter().chain(&part).chain(&part).chain(&part[..3]).copied().collect()
         })
@@ -11437,11 +11457,14 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
         let dm = crate::dynamic::DraftModel::new(d, "the random model", vocab as usize, crate::dynamic::VERIFY_ROWS).map_err(Error)?;
         e.set_drafter(Some(Box::new(dm))).map_err(Error)?;
     } else {
-        e.set_lookup(Some(crate::draft::PromptLookup { min: 1, max: 4 })).map_err(Error)?;
+        e.set_lookup(Some(crate::draft::PromptLookup { min: 1, max: 32 })).map_err(Error)?;
     }
+    let exact = e.rows_exact();
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+    let rides = crate::sched::ModelStep::rides(&step).is_some();
     let mut s = Sched::new(step, slots).keeping(false);
-    let mut ask = |ps: &[Vec<u32>], reply: &Reply| -> Result<Vec<Vec<u32>>> {
+    // (`wait`: the steps run between one prompt's coming and the next one's; 0, all at once)
+    let mut ask_after = |ps: &[Vec<u32>], reply: &Reply, wait: usize| -> Result<Vec<Vec<u32>>> {
         let mut rx = Vec::new();
         for p in ps {
             let (tx, r) = std::sync::mpsc::channel();
@@ -11460,6 +11483,9 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
                 images: Vec::new(),
             });
             rx.push(r);
+            for _ in 0..wait {
+                s.tick()?;
+            }
         }
         while !s.idle() {
             s.tick()?;
@@ -11480,7 +11506,7 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
     };
     let mut fails = 0usize;
     for (i, p) in prompts.iter().enumerate() {
-        let got = ask(std::slice::from_ref(p), &greedy)?.remove(0);
+        let got = ask_after(std::slice::from_ref(p), &greedy, 0)?.remove(0);
         let ok = got == want[i];
         fails += !ok as usize;
         println!(
@@ -11492,10 +11518,34 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
     // (at once: every reply the model's own where prompts run one a pass (GLYD_ENGINE_BATCH_PREFILL=0); with prompts together a reply may part from it at a
     // near tie whatever drafts (`users_check`), so counted)
     let one_a_pass = std::env::var_os("GLYD_ENGINE_BATCH_PREFILL").is_some_and(|v| v == "0");
-    let together = ask(&prompts, &greedy)?;
+    let undrafted = Reply { params: crate::sampler::Params { temperature: 0.0, no_draft: true, ..Default::default() }, ..greedy.clone() };
+    let plain = ask_after(&prompts, &undrafted, 0)?;
+    let together = ask_after(&prompts, &greedy, 0)?;
     let same = together.iter().zip(&want).filter(|(a, b)| a == b).count();
     if one_a_pass {
         fails += prompts.len() - same;
+    }
+    if rides {
+        // (the prompts are read by one pass in both runs, and a step of 16 rows or fewer gives each row the bits of its own; experts' products take a step's rows
+        // together, so there a reply may part at a near tie, as it may beside others with no drafts)
+        let own = together.iter().zip(&plain).filter(|(a, b)| a == b).count();
+        if exact {
+            fails += prompts.len() - own;
+        }
+        let held = match own == prompts.len() {
+            true => "PASS",
+            false if exact => "FAIL",
+            false => "COUNTED",
+        };
+        println!("{held} {case}: {} prompts at once, their drafts in one pass: {own} of {} replies those at once with no drafts", prompts.len(), prompts.len());
+        // (each prompt read beside the drafted rows of those before it: such a pass's rows are not their own passes' to the last bit, with drafts or without, so
+        // both are counted against the model's own replies)
+        let of = |got: Vec<Vec<u32>>| got.iter().zip(&want).filter(|(a, b)| a == b).count();
+        let (bare, drafted) = (of(ask_after(&prompts, &undrafted, 5)?), of(ask_after(&prompts, &greedy, 5)?));
+        println!(
+            "COUNTED {case}: {} prompts one after another, beside those before them: {drafted} replies the model's own with drafts, {bare} with none",
+            prompts.len()
+        );
     }
     println!(
         "{} {case}: {} prompts at once{}: {same} of {} replies the model's own",
@@ -11511,10 +11561,12 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
         prompts.len()
     );
     let sampled = Reply { params: crate::sampler::Params { temperature: 0.8, top_k: 40, seed: 7, ..Default::default() }, ..greedy.clone() };
-    let n = ask(&prompts[..1], &sampled)?.remove(0).len();
+    let n = ask_after(&prompts[..1], &sampled, 0)?.remove(0).len();
     println!("PASS {case}: a sampled reply through the drafted scheduler, {n} tokens");
+    let rode = s.stats.drafts;
     drop(s);
-    let (rounds, drafted, kept) = e.lookup_stats();
+    let own = e.lookup_stats();
+    let (rounds, drafted, kept) = (own.0 + rode[0], own.1 + rode[1], own.2 + rode[2]);
     println!("  {case}: {rounds} rounds of drafts by {how}, {drafted} tokens drafted, {kept} kept");
     let flag = if model { "--draft-model" } else { "--lookup" };
     if fails > 0 {
@@ -12577,7 +12629,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
     let alone_then_step = |s: &mut dyn ModelStep, p: &[u32]| -> Result<Two> {
         let after = fill(s, 0, p, chunk, true)?.expect("the prompt's logits");
         room(s, 0, p.len() + 2)?;
-        s.decode(&[Row { token: fa[0], pos: p.len(), pages: &[0], after: None }])?;
+        s.decode(&[Row::new(fa[0], p.len(), &[0])])?;
         let next = s.logits(0)?;
         let ch = [hist(s, 0, p.len() - 1), hist(s, 0, p.len())];
         s.release(&[0])?;
@@ -12593,7 +12645,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         let after: Vec<Vec<f32>> = (0..ps.len()).map(|j| s.logits(j)).collect::<Result<_>>()?;
         let mut out = Vec::new();
         for ((p, sl), a) in ps.iter().zip(&slots).zip(after) {
-            s.decode(&[Row { token: fa[0], pos: p.len(), pages: sl, after: None }])?;
+            s.decode(&[Row::new(fa[0], p.len(), sl)])?;
             let ch = [hist(s, sl[0], p.len() - 1), hist(s, sl[0], p.len())];
             out.push((a, s.logits(0)?, ch));
         }
@@ -13223,6 +13275,11 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
 ///   - both replies are, token for token, the same passes' by hand in a slot that never lost a block: the first turn's (its prompt's end marked, as the scheduler
 ///     marks it), the slot cut back to the start found, then the second turn's pieces. The blocks came back bit for bit, or a token would part. (Where the engine
 ///     computes experts on the host, a token apart only where the row's lead is a near tie: `keepcheck`'s rule.)
+///   - before that, the second turn is asked twice with the copy back made to fail: each time its request ends with the error, and no block is found by a name whose
+///     bytes did not come.
+///   - before all that, for a model with recurrent states, a conversation's blocks are copied back by hand so that the block its states end in comes into the place it left: its
+///     second turn is the one of a slot that never lost a block, its tokens and its rows of logits to the bit, the one from states made zeros on purpose is not, and
+///     the one copied back over those is again.
 pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
     use crate::conv::Gen;
     use crate::sched::{Ev, Finish, ModelStep, Reply, Row, Sched, Submit};
@@ -13315,6 +13372,114 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
         serde_json::from_str::<serde_json::Value>(&crate::sched::stats_json_of(sched.context())).map_or(serde_json::Value::Null, |v| v["kv_host"].clone())
     };
     let mut fails = 0;
+    let as_by_hand = |by_hand: &(Vec<u32>, Vec<f32>), r: &[u32]| -> bool {
+        by_hand.0.len() == r.len()
+            && by_hand.0.iter().zip(r).enumerate().all(|(j, (a, b))| a == b || (host && by_hand.1.get(j).is_some_and(|&l| l <= CLEAR_LEAD)))
+    };
+    if cuts {
+        println!("SKIPPED a conversation's states back from the host with the block they end in, into the place it left: this model's layers keep no states by block");
+    } else {
+        // The case put together by hand, for no conversation through the scheduler was seen to come to it: the block a conversation's states end in comes back into the
+        // very place it left, where the pool of states, kept by name and block, still lists what it held.
+        let q = toks(p.len(), 5);
+        let q2: Vec<u32> = [&q[..], &toks(32, 6)[..]].concat();
+        let names = crate::kv::block_names(crate::kv::block_root(9), &q);
+        let end = names.len() - 1;
+        // (the second turn in slot 0 from the end of the first, and twelve tokens of its own choice, with each row's lead and the hash of its logits' bits: a random
+        // model may choose the same tokens from states that are wrong, and its rows are other rows; the slot emptied)
+        type Turn = ((Vec<u32>, Vec<f32>), Vec<u64>);
+        let go = |s: &mut dyn ModelStep| -> Result<Turn> {
+            let (mut at, mut last, mut leads, mut rows) = (q.len(), None, Vec::new(), Vec::new());
+            for c in pieces(&q2, q.len(), chunk, every) {
+                room(s, 0, at + c.len() + 1)?;
+                last = s.prefill(&[0], at, c, at + c.len() == q2.len())?;
+                at += c.len();
+            }
+            let mut out = vec![last.ok_or_else(|| Error("no sample after a chunk".into()))?.token];
+            loop {
+                let row = s.logits(0)?;
+                leads.push(lead_of(&row));
+                rows.push(hash_of(&row));
+                if out.len() == 12 {
+                    break;
+                }
+                room(s, 0, at + out.len() + 1)?;
+                out.push(s.decode(&[Row::new(out[out.len() - 1], at + out.len() - 1, &[0])])?[0].token);
+            }
+            s.release(&[0])?;
+            Ok(((out, leads), rows))
+        };
+        // (the first turn, its blocks named and copied to the host, and the second in the slot that never lost them)
+        s.host_spill(true);
+        let mut at = 0;
+        for c in pieces(&q, 0, chunk, every) {
+            room(s, 0, at + c.len() + 1)?;
+            s.prefill(&[0], at, c, at + c.len() == q.len())?;
+            at += c.len();
+        }
+        s.name(0, 0, &names)?;
+        let was = s.block_named(names[end]);
+        s.host_save(&names)?;
+        let blocks: Vec<_> = s.host_spilled().into_iter().map(|(k, b)| (k, Arc::new(b))).collect();
+        let hand = go(s)?;
+        // (pushed out: one slot takes every block and gives them back; a second then holds those that would be given before the place left. Copied back, and gone on with)
+        let back = |s: &mut dyn ModelStep| -> Result<(bool, Turn)> {
+            room(s, 1, window)?;
+            let left = names.iter().all(|&n| s.block_named(n).is_none());
+            s.release(&[1])?;
+            drop(s.host_spilled());
+            let mut before = 0;
+            while s.block_next(end) != was && before + 16 < window {
+                before += 16;
+                room(s, 2, before)?;
+            }
+            let got = s.adopt_host(0, &names, &blocks);
+            s.release(&[2])?;
+            let same = left && was.is_some() && got? == Some(q.len()) && s.block_named(names[end]) == was;
+            Ok((same, go(s)?))
+        };
+        let plain = back(s);
+        // (then with states made zeros on purpose, which the comparison must see; and once more, over those zeros)
+        let rest = match &plain {
+            Ok(_) => {
+                crate::dynamic::fail_copy_back(crate::dynamic::Fault::SpoiledStates);
+                Some((back(s)?, back(s)?))
+            }
+            Err(_) => None,
+        };
+        s.host_spill(false);
+        let (ok, said) = match (&plain, &rest) {
+            (Ok(a), Some((zeros, over))) => {
+                // (experts computed on the host round a pass as they are shared out: held to its tokens alone there)
+                let as_hand = |t: &Turn| as_by_hand(&hand.0, &t.0 .0) && (host || hand.1 == t.1);
+                let (first, seen, then) = (as_hand(&a.1), !as_hand(&zeros.1), as_hand(&over.1));
+                let same = a.0 && zeros.0 && over.0;
+                let apart = |t: &Turn| hand.1.iter().zip(&t.1).filter(|(a, b)| a != b).count();
+                let word = |t: &Turn| {
+                    let tokens = if hand.0 .0 == t.0 .0 { "the same tokens" } else { "NOT the same tokens" };
+                    format!("{tokens}, {} of {} rows of logits not the same to the bit", apart(t), hand.1.len())
+                };
+                (
+                    first && seen && then && same,
+                    format!(
+                        "in the place it left all three times: {same}; the second turn against the same passes in a slot that never lost a block: {}; from states made zeros on purpose: {}{}; copied back again over those: {}",
+                        word(&a.1),
+                        word(&zeros.1),
+                        if seen { ", as it must be" } else { ": this comparison does not see wrong states" },
+                        word(&over.1)
+                    ),
+                )
+            }
+            (Err(e), _) => (false, format!("the copy back ended with an error: {}", e.msg)),
+            (Ok(_), None) => (false, "not run to its end".to_string()),
+        };
+        fails += !ok as usize;
+        println!(
+            "{} a conversation's states back from the host with the block they end in ({:?}), into the place it left: {said}",
+            if ok { "PASS" } else { "FAIL" },
+            was
+        );
+    }
     let (r1, r2, p2, found, stored, returned) = {
         let lent: &mut dyn ModelStep = &mut *s;
         let mut sched = Sched::new(lent, 2).host_tier(1 << 30);
@@ -13329,6 +13494,29 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
         // (prompts priced at 1,000 tokens a second, as the scheduler's own test prices them: the copy back pays, whatever this GPU's rates)
         (sched.stats.pass_tokens, sched.stats.pass_ns) = (1000, 1_000_000_000);
         let p2: Vec<u32> = [&p[..], &r1[..], &toks(12, 9)[..]].concat();
+        // (first asked twice with the copy back made to fail, before the bytes are copied and after: the request ends with the error, as a server ends it, and no
+        // block the copy took is found by the name it was for, or the turn asked again would go on from another conversation's keys and values)
+        let names = crate::kv::block_names(crate::kv::block_root(7), &p2);
+        for at in [crate::dynamic::Fault::BeforeCopy, crate::dynamic::Fault::AfterCopy] {
+            let before = sched.held_by_name(&names);
+            crate::dynamic::fail_copy_back(at);
+            let failed = match ask(&mut sched, &p2, 12, 7) {
+                Ok(_) => false,
+                Err(e) => {
+                    let ours = e.msg.contains("a check's failure");
+                    sched.fail(&e);
+                    ours
+                }
+            };
+            let after = sched.held_by_name(&names);
+            let ok = failed && after == before && after < found_want;
+            fails += !ok as usize;
+            println!(
+                "{} a copy back that fails ({at:?}): {}, and the names find {after} tokens on the GPU, as before it ({before})",
+                if ok { "PASS" } else { "FAIL" },
+                if failed { "its request ended with the error" } else { "it did not fail" }
+            );
+        }
         let (r2, found) = ask(&mut sched, &p2, 12, 7)?;
         let h = kv_host(&sched);
         println!("  /stats kv_host after the second turn: {h}");
@@ -13378,10 +13566,6 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             }
         }
         Ok((tokens, leads))
-    };
-    let as_by_hand = |by_hand: &(Vec<u32>, Vec<f32>), r: &[u32]| -> bool {
-        by_hand.0.len() == r.len()
-            && by_hand.0.iter().zip(r).enumerate().all(|(j, (a, b))| a == b || (host && by_hand.1.get(j).is_some_and(|&l| l <= CLEAR_LEAD)))
     };
     let first = replay(s, 0, &pieces(&p, 0, chunk, every), &r1, true)?;
     // (a turn that found nothing, or a slot that cannot be gone on in from there, runs from an empty slot)
@@ -14068,7 +14252,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         return users_drafted(case, level, users, tokens, k);
     }
     if a.has("lookup") || a.has("draft-model") {
-        return users_looked_up(case, level, users, a.num("tokens", 48usize)?, a.has("draft-model"));
+        return users_looked_up(case, level, users, a.num("tokens", 48usize)?, a.has("draft-model"), a.flag("dir").map(Path::new));
     }
     // (--ctx plan: the random model at the context the planner gives it on this GPU, each prompt filling it to within half a chunk with its reply: the long-context check;
     // with --kv12 the plan made for 12-bit pages wherever the planner makes one (GLYD_KV=lossless asks for them, and GLYD_KV12_ALWAYS takes their plan also where a

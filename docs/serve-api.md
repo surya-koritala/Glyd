@@ -280,7 +280,8 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 | `glyd_request_queue_time_seconds`, `glyd_request_prefill_time_seconds`, `glyd_request_decode_time_seconds`, `glyd_request_inference_time_seconds` | histogram | a sequence's time by phase, as vLLM names them: waiting before it was first let in to run, from then to its first token, from its first token to its end, and from being let in to its end (observed as it ends) |
 | `glyd_step_duration_seconds` | histogram | each scheduler step (one model pass of rows that decode and prompt chunks), from its launch to its results read; its `_count` is the steps |
 | `glyd_iteration_tokens_total` | histogram | each step's tokens: its prompt tokens and its rows that decode (vLLM's name) |
-| `glyd_step_prefill_tokens_total`, `glyd_step_decode_rows_total`, `glyd_step_decode_kv_tokens_total` | counter | over the steps: the prompt tokens run, the rows that decode (a token of a sequence each; a drafting round is one row), and the tokens in the KV cache those rows read (each row's sequence's length at its step) |
+| `glyd_step_prefill_tokens_total`, `glyd_step_decode_rows_total`, `glyd_step_decode_kv_tokens_total` | counter | over the steps: the prompt tokens run, the rows that decode (a token of a sequence each; a row and its drafts are one row), and the tokens in the KV cache those rows read (each row's sequence's length at its step) |
+| `glyd_draft_rounds_total`, `glyd_draft_tokens_total`, `glyd_draft_tokens_kept_total` | counter | speculative decoding: the rows that decode with drafts, the tokens drafted, and those the model kept (`/stats`' `drafts`) |
 | `glyd_kv_cache_bytes`, `glyd_kv_cache_planned_bytes`, `glyd_expert_cache_bytes`, `glyd_expert_cache_planned_bytes` | gauge | the KV cache's pools now and as planned (smaller while another program wants the GPU's memory), the expert cache's places on the GPU now and as loaded (where a model has them) |
 | `glyd_sequences_most`, `glyd_capacity_sequences{tokens}` | gauge | the sequences the scheduler runs at once at most, and how many more sequences of `tokens` tokens fit now (Capacity, below) |
 | `glyd_kv_cache_pages`, `glyd_kv_cache_pages_used`, `glyd_kv_cache_usage_ratio` | gauge | the KV cache's pages (for a model whose sequences are slots, its slots) |
@@ -317,10 +318,11 @@ exit, and a stage stuck on a machine with several GPUs (the stage timers are hel
 Steps. Each step of the scheduler is one model pass: the rows that decode (a token of a sequence each) and the prompt chunks that run with them. Its
 figures are what a fleet planner fits a model of a step's time to (Dynamo's planner reads the same of each step: its time, its prompt tokens and the
 KV tokens its rows read), and they add up, over a run, to the requests' own: the steps' prompt tokens to the prompt tokens run (`glyd_prompt_tokens_total`
-less what the cache held; a sequence sent back and run again from its tokens runs them again), their rows to the tokens written less each sequence's first
-(its prompt's pass writes it). They are atomics added to as a step lands, with no lock on the step. `/stats` has them as `step`: `count`, `ms` (their time
+less what the cache held; a sequence sent back and run again from its tokens runs them again), their rows and the drafts kept to the tokens written less each
+sequence's first (its prompt's pass writes it). They are atomics added to as a step lands, with no lock on the step. `/stats` has them as `step`: `count`, `ms` (their time
 in all), `prefill_tokens`, `decode_rows`, `decode_kv_tokens`, and `last`, the last step's own (`ms`, `prefill_tokens`, `decode_rows`, `decode_kv_tokens`,
-and the sequences `queued` and their `queued_uncached_tokens` as it ended); and `sent_back` by why.
+and the sequences `queued` and their `queued_uncached_tokens` as it ended); `sent_back` by why; and `drafts`: the `rounds` of speculative decoding (a row
+that decodes with drafts), the `tokens` drafted and those `kept`.
 
 Capacity. `GET /v1/glyd/status` (with the key) has `capacity`, how many more sequences fit now, as the scheduler's last round left it (said once the
 server has set its scheduler to work, before any request):
@@ -1464,7 +1466,14 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 - Sampling: temperature 0 is greedy; seed, top_p, top_k, min_p, the penalties, logit_bias, allowed_token_ids, stop,
   stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
 - `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. Drafted
-  or not, a greedy reply is the same tokens and a sampled one is drawn from the same distribution; `--no-draft` turns it off for every request.
+  or not, a greedy reply is the same tokens and a sampled one is drawn from the same distribution, but for what several requests at once change in any reply's
+  last bits (above): a step of up to 16 rows, drafts among them, gives each the bits of its own on a model with no experts, and one that reads a
+  prompt beside them, or has more, may part a reply at a near tie, with drafts or without. `--no-draft` turns it off for every request.
+  With no draft model the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
+  file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
+  are likely enough to be kept to pay for their rows. A model with recurrent layers or latent attention, and a request with a grammar or a penalty, is drafted
+  while it runs alone; a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted, nor is a model with short convolutions or
+  Mamba layers.
 - `bad_words` (vLLM's field, chat and completions): a list of words the reply may not write. Each is made tokens as vLLM makes them (its start's white
   space taken off, as it begins a text, and after a space where that is another first token of as many tokens), and a word's last token is taken out of
   each step's row where the reply's tokens so far end with the rest of the word (a word of one token: always), on the host's row and on what a GPU puts on

@@ -1,0 +1,2 @@
+- Replies that repeat their prompt are guessed ahead for several users at once, not only when one reply runs alone: a file written out again with one change comes much faster with 4 and 8 users, and faster with one. A reply in the model's own words is as fast as before or a little faster: guesses run only where they are likely enough to pay for their place in the step.
+- `/stats` has `drafts` and `/metrics` has `glyd_draft_rounds_total`, `glyd_draft_tokens_total` and `glyd_draft_tokens_kept_total`: the rounds of guesses, the tokens guessed and those the model kept.
