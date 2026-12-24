@@ -604,6 +604,45 @@ fn head_keys_are_whole(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     Ok(fails)
 }
 
+/// The blocks of a conversation sent to the computer's memory, as a server keeps them there by default, and brought back into pools whose every byte was made zero meanwhile: the draft head's keys and
+/// values are in them beside the model's, byte for byte. The replies would not say so: a guess made from wrong keys is refused, and the reply is what it was. How many failed (1 or none).
+fn head_comes_back(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
+    use crate::conv::Gen;
+    use crate::sched::{Followed, ModelStep, PrefillJob};
+    let (chunk, n) = (64, 192);
+    let mut e = load_drafting_dyn(case, dir, &DynOpts { chunk, ctx: 512, ..*o }, crate::plan::HEAD_GUESSES)?;
+    // (a recurrent model goes on from the states kept at the end of a chunk)
+    e.ask_state_every(chunk);
+    if e.as_step(2)?.is_none_or(|x| x.0 < 2) {
+        return err(format!("{case}: no scheduler's step for two sequences"));
+    }
+    e.host_spill(1 << 28);
+    let vocab = e.desc().vocab;
+    let text: Vec<u32> = (0..=n).map(|i| ((i * 7919) % (vocab - 3) + 3) as u32).collect();
+    let keys = crate::kv::block_names(crate::kv::block_root(0), &text[..n]);
+    for at in (0..n).step_by(chunk) {
+        e.grow(0, at + chunk)?;
+        e.prefill_many(&[PrefillJob { pages: &[0], start: at, tokens: &text[at..at + chunk], last: at + chunk == n }])?;
+        e.follow(&[Followed { slot: 0, pos: at, next: &text[at + 1..at + chunk + 1], guesses: 0 }])?;
+        e.name(0, at / 16, &keys[at / 16..(at + chunk) / 16])?;
+    }
+    let went = e.head_kv(0, n)?;
+    e.host_save(&keys)?;
+    let blocks: Vec<_> = e.host_spilled().into_iter().map(|(k, b)| (k, std::sync::Arc::new(b))).collect();
+    e.release(&[0])?;
+    e.forget_pools()?;
+    let back = e.adopt_host(1, &keys, &blocks)?.unwrap_or(0);
+    let came = e.head_kv(1, back)?;
+    let (all, same) = (went.iter().map(Vec::len).sum::<usize>(), went.iter().flatten().zip(came.iter().flatten()).filter(|(a, b)| a == b).count());
+    let good = back == n && all > 0 && went == came && went.iter().flatten().any(|&b| b != 0);
+    println!(
+        "{} {case}: a conversation of {n} tokens sent to the computer's memory in {} blocks and brought back to {back}: {same} of the {all} bytes of the draft head's keys and values those that went",
+        if good { "PASS" } else { "FAIL" },
+        blocks.len()
+    );
+    Ok(!good as usize)
+}
+
 /// `users_looked_up` of one case, or of the model in `dir`; `worded`: its prompts stretches of the bench's passage.
 fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, dir: Option<&Path>, worded: bool) -> Result<()> {
     use crate::conv::Gen;
@@ -1011,7 +1050,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         fails += guessed_to_the_end(case, &mut e, users, k, [own_bits, exact])?;
         drop(e);
         if let (By::Head(_), Some(dir)) = (who, dir) {
-            fails += head_is_counted(case, dir, &o)? + head_keys_are_whole(case, dir, &o)?;
+            fails += head_is_counted(case, dir, &o)? + head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)?;
         }
     }
     let (rounds, drafted, kept) = (own.0 + rode[0], own.1 + rode[1], own.2 + rode[2]);
