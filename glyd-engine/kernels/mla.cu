@@ -9,7 +9,7 @@
 // reference (checked there against transformers 5.19.0's Glm5NextTextAttention and Glm5NextTextIndexer).
 
 #define GM_NOPE_MAX 256    // a query head's width (nope) at most
-#define GM_IDX_W 8         // pools a block of idx_score scores (a warp each)
+#define GM_IDX_POOLS 32    // pools a tile of idx_score's (a lane each)
 #define GM_RB 8            // rows a block of mla_absorb takes
 #define GM_VB 4            // rows a block of mla_expand_v takes
 #define ML_IDX 128         // an indexer head's channels in the release's arithmetic (DeepSeek-V4's: its Hadamard rotation's size)
@@ -192,92 +192,144 @@ extern "C" __global__ void __launch_bounds__(128) idx_pool(const bf16* ik, int i
 }
 
 // scores [n, Pmax] fp32: for each row i (a query at pos[i]) and each complete pool p < P_i = (pos[i] + 1) / kp: sum over the indexer's heads h of w_h relu(scale iq[i][h] . pk[p]), w_h = wscale wts[i][h] (iq rows iqs
-// apart, IH heads of D channels; pool p's key at pk's row of position p pstep + poff, pks apart, through tab: as idx_pool wrote it). The head weights wts fp32 where wf32 (a latent attention's, small_linear_f32's
-// product), else bf16 (a slot's, or the unweighted indexer's ones). Rows with P_i <= ksel take every pool and need no scores. A block of GM_IDX_W pools (a warp each) of a row, grid (ceil(Pmax / GM_IDX_W), n), 256
-// threads; the lanes are heads (IH > 32: a lane takes several), so a lane's sum is over its head's D channels and a warp_sum adds the heads. Dynamic shared memory (IH (D + 1) + IH + GM_IDX_W D) floats. Row i's keys
-// through its table (ml_row_tab).
+// apart, IH heads of D channels, D a multiple of 8; pool p's key at pk's row of position p pstep + poff, pks apart, through tab: as idx_pool wrote it). The head weights wts fp32 where wf32 (a latent attention's,
+// small_linear_f32's product), else bf16 (a slot's, or the unweighted indexer's ones). Rows with P_i <= ksel take every pool and need no scores.
+// A block takes R rows that read one table (R = 1 where each row reads its own sequence's, ts apart: ml_row_tab) and goes on over their pools, so that a call costs what its rows' positions have and not what the
+// context could hold, and the pools' keys are read once for the R rows. Grid (S, ceil(n / R)), S blocks a group of rows; blockDim.x / 32 warps, a multiple of R: a turn takes T = warps / R tiles of 32 pools, a warp a
+// row and a tile, a lane a pool. A head's sum is in its channels' order and the heads' in warp_sum's pairs (a lane a head), whatever R, S and T are: a row's scores are the same bits however a pass is cut.
+// Dynamic shared memory (32 T (D / 2 + 1) + R IH (D / 2 + 1)) words. H (4 or 32): the heads a turn's sums take at once.
+template <int H>
+__device__ __forceinline__ void idx_score_t(const bf16* iq, int iqs, const void* wts, int wsr, int wf32, const bf16* pk, int pks, int pstep, int poff, const int* tab, long long ts, const int* pos,
+                                            float* scores, int Pmax, int n, int R, int IH, int D, int kp, int ksel, float scale, float wscale) {
+    GM_DYN_FLOATS(is_sm)
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, T = (blockDim.x >> 5) / R, r = w % R, tw = w / R, hw = D / 2, stride = hw + 1;
+    const int i0 = blockIdx.y * R, i = i0 + r;
+    int top = 0;
+    for (int e = i0; e < min(i0 + R, n); e++) top = max(top, (pos[e] + 1) / kp);
+    if (top <= ksel) return;
+    const int P = i < n ? (pos[i] + 1) / kp : 0, mine = P > ksel ? P : 0;
+    tab = ml_row_tab(tab, ts, i0);
+    uint32_t* ks = reinterpret_cast<uint32_t*>(is_sm);  // [32 T][D / 2 + 1]: a tile's keys, two channels a word
+    uint32_t* qs = ks + T * GM_IDX_POOLS * stride;          // [R][IH][D / 2]
+    float* wh = is_sm + T * GM_IDX_POOLS * stride + R * IH * hw;  // [R][IH]
+    if (tw == 0 && i < n) {
+        const uint32_t* q = reinterpret_cast<const uint32_t*>(iq + (size_t)i * iqs);
+        for (int e = lane; e < IH * hw; e += 32) qs[r * IH * hw + e] = q[e];
+        for (int h = lane; h < IH; h += 32) {
+            const size_t at = (size_t)i * wsr + h;
+            wh[r * IH + h] = (wf32 ? static_cast<const float*>(wts)[at] : b2f(static_cast<const bf16*>(wts)[at])) * wscale;
+        }
+    }
+    const uint32_t *kr = ks + (tw * GM_IDX_POOLS + lane) * stride, *qr = qs + r * IH * hw;
+    const float* wr = wh + r * IH;
+    const int c8 = D / 8, turn = T * GM_IDX_POOLS;
+    for (int p0 = blockIdx.x * turn; p0 < top; p0 += gridDim.x * turn) {
+        __syncthreads();
+        for (int c = tid; c < turn * c8; c += blockDim.x) {
+            const int j = c / c8, o = c % c8;
+            if (p0 + j >= top) break;
+            const uint4 v = reinterpret_cast<const uint4*>(pk + ml_place(tab, (p0 + j) * pstep + poff) * pks)[o];
+            uint32_t* d = ks + j * stride + 4 * o;
+            d[0] = v.x;
+            d[1] = v.y;
+            d[2] = v.z;
+            d[3] = v.w;
+        }
+        __syncthreads();
+        const int p = p0 + tw * GM_IDX_POOLS + lane;
+        if (p - lane >= mine) continue;
+        float t[H];
+#pragma unroll
+        for (int h = 0; h < H; h++) t[h] = 0.f;
+        for (int b = 0; b < IH; b += H) {
+#pragma unroll
+            for (int g = 0; g < H; g += 4) {
+                const int h0 = b + g;
+                if (h0 < IH) {
+                    // (four heads beside each other over one read of the key; a head past the last is the last one's sum, left out below)
+                    const uint32_t *q0 = qr + h0 * hw, *q1 = qr + min(h0 + 1, IH - 1) * hw, *q2 = qr + min(h0 + 2, IH - 1) * hw, *q3 = qr + min(h0 + 3, IH - 1) * hw;
+                    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+#pragma unroll 8
+                    for (int c = 0; c < hw; c++) {
+                        const float2 k = bf2(kr[c]), a0 = bf2(q0[c]), a1 = bf2(q1[c]), a2 = bf2(q2[c]), a3 = bf2(q3[c]);
+                        s0 = fmaf(a0.y, k.y, fmaf(a0.x, k.x, s0));
+                        s1 = fmaf(a1.y, k.y, fmaf(a1.x, k.x, s1));
+                        s2 = fmaf(a2.y, k.y, fmaf(a2.x, k.x, s2));
+                        s3 = fmaf(a3.y, k.y, fmaf(a3.x, k.x, s3));
+                    }
+                    t[g] = fmaf(wr[h0], fmaxf(s0 * scale, 0.f), t[g]);
+                    if (h0 + 1 < IH) t[g + 1] = fmaf(wr[h0 + 1], fmaxf(s1 * scale, 0.f), t[g + 1]);
+                    if (h0 + 2 < IH) t[g + 2] = fmaf(wr[h0 + 2], fmaxf(s2 * scale, 0.f), t[g + 2]);
+                    if (h0 + 3 < IH) t[g + 3] = fmaf(wr[h0 + 3], fmaxf(s3 * scale, 0.f), t[g + 3]);
+                }
+            }
+        }
+        // (the pairs a warp_sum over 32 lanes of a head each adds: lanes of no head add +0)
+#pragma unroll
+        for (int o = H / 2; o > 0; o >>= 1)
+#pragma unroll
+            for (int h = 0; h < o; h++) t[h] += t[h + o];
+        if (p < mine) scores[(size_t)i * Pmax + p] = t[0] + 0.f;
+    }
+}
 extern "C" __global__ void __launch_bounds__(256) idx_score(const bf16* iq, int iqs, const void* wts, int wsr, int wf32, const bf16* pk, int pks, int pstep, int poff, const int* tab, long long ts, const int* pos,
-                                                            float* scores, int Pmax, int IH, int D, int kp, int ksel, float scale, float wscale) {
-    GM_DYN_FLOATS(smi)
-    const int i = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
-    tab = ml_row_tab(tab, ts, i);
-    const int P = (pos[i] + 1) / kp;
-    if (P <= ksel || (int)blockIdx.x * GM_IDX_W >= P) return;
-    float* qs = smi;                      // [IH][D + 1]
-    float* wh = qs + IH * (D + 1);        // [IH]
-    float* pkw = wh + IH;                 // [GM_IDX_W][D]
-    for (int e = tid; e < IH * D; e += blockDim.x) qs[(e / D) * (D + 1) + e % D] = b2f(iq[(size_t)i * iqs + e]);
-    for (int h = tid; h < IH; h += blockDim.x) {
-        const size_t at = (size_t)i * wsr + h;
-        wh[h] = (wf32 ? static_cast<const float*>(wts)[at] : b2f(static_cast<const bf16*>(wts)[at])) * wscale;
-    }
-    const int p = blockIdx.x * GM_IDX_W + w;
-    if (p < P) {
-        const bf16* key = pk + ml_place(tab, p * pstep + poff) * pks;
-        for (int d = lane; d < D; d += 32) pkw[w * D + d] = b2f(key[d]);
-    }
-    __syncthreads();
-    if (p >= P) return;
-    float s = 0.f;
-    for (int h = lane; h < IH; h += 32) {
-        float dot = 0.f;
-        for (int d = 0; d < D; d++) dot = fmaf(qs[h * (D + 1) + d], pkw[w * D + d], dot);
-        s = fmaf(wh[h], fmaxf(dot * scale, 0.f), s);
-    }
-    s = warp_sum(s);
-    if (lane == 0) scores[(size_t)i * Pmax + p] = s;
+                                                            float* scores, int Pmax, int n, int R, int IH, int D, int kp, int ksel, float scale, float wscale) {
+    idx_score_t<4>(iq, iqs, wts, wsr, wf32, pk, pks, pstep, poff, tab, ts, pos, scores, Pmax, n, R, IH, D, kp, ksel, scale, wscale);
+}
+// (more than four heads)
+extern "C" __global__ void __launch_bounds__(256) idx_score_wide(const bf16* iq, int iqs, const void* wts, int wsr, int wf32, const bf16* pk, int pks, int pstep, int poff, const int* tab, long long ts, const int* pos,
+                                                                 float* scores, int Pmax, int n, int R, int IH, int D, int kp, int ksel, float scale, float wscale) {
+    idx_score_t<32>(iq, iqs, wts, wsr, wf32, pk, pks, pstep, poff, tab, ts, pos, scores, Pmax, n, R, IH, D, kp, ksel, scale, wscale);
 }
 
 // The indexer's scores in the release's bf16 arithmetic (DeepSeek-V4's): for row t and each entry e of its cache [entries, 128] (entry e's row through tab) it may read (e < (pos + 1) / ratio), sum over heads h of bf16(relu(bf16(q_h . k_e)) w_h), each product and the sum rounded to
-// bf16 as the release's bf16 tensors are, with w_h = bf16(wp_h x wscale) (wp [n, IH], the weights' product, bf16); scores [n, emax] fp32 (-inf past the entries). Block (row, ML_EC entries), 8 warps: a warp an
-// entry, a lane 4 of its channels, the queries in shared memory; at most ML_IH heads. Row t's entries through its table (ml_row_tab).
+// bf16 as the release's bf16 tensors are, with w_h = bf16(wp_h x wscale) (wp [n, IH], the weights' product, bf16); scores [n, emax] fp32, nothing past the row's entries. Grid (row, S blocks that take its entries in turn, ML_EC at a time),
+// 8 warps: a warp an entry, a lane 4 of its channels, the queries in shared memory; at most ML_IH heads. Row t's entries through its table (ml_row_tab).
 extern "C" __global__ void __launch_bounds__(256) idx_score_bf16(const bf16* q, const bf16* wp, float wscale, const bf16* cache, const int* tab, long long ts, const int* pos, float* scores, int IH, int ratio,
                                                                  int emax) {
     const int t = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     tab = ml_row_tab(tab, ts, t);
     extern __shared__ float qs[];  // [IH][128] then [IH] weights, then the warps' terms [8][ML_IH]
-    const int ne = (pos[t] + 1) / ratio;
+    const int ne = min((pos[t] + 1) / ratio, emax);
     for (int i = threadIdx.x; i < IH * ML_IDX; i += 256) qs[i] = b2f(q[(size_t)t * IH * ML_IDX + i]);
     for (int i = threadIdx.x; i < IH; i += 256) qs[IH * ML_IDX + i] = b2f(f2b(b2f(wp[(size_t)t * IH + i]) * wscale));
     __syncthreads();
-    const int e = blockIdx.y * ML_EC + w;
-    if (e >= emax) return;
-    if (e >= ne) {
-        if (lane == 0) scores[(size_t)t * emax + e] = -INFINITY;
-        return;
-    }
-    const uint2 kv = *reinterpret_cast<const uint2*>(cache + ml_place(tab, e) * ML_IDX + lane * 4);
-    const float2 k0 = bf2(kv.x), k1 = bf2(kv.y);
-    // (every head's dot product a lane's 4 channels at once, then summed across the lanes as warp_sum's butterfly pairs them, each lane keeping half of its heads a stage: lane l ends with
-    // heads 2l and 2l + 1, the same additions in the same order, in 62 shuffles where a warp_sum a head took 320, one after another)
-    float v[ML_IH];
-#pragma unroll
-    for (int h = 0; h < ML_IH; h++) {
-        const float* qh = qs + h * ML_IDX + lane * 4;
-        v[h] = h < IH ? qh[0] * k0.x + qh[1] * k0.y + qh[2] * k1.x + qh[3] * k1.y : 0.f;
-    }
-#pragma unroll
-    for (int m = ML_IH, o = 16; m > 2; m >>= 1, o >>= 1) {
-        const bool hi = lane & o;
-#pragma unroll
-        for (int i = 0; i < m / 2; i++) {
-            const float give = hi ? v[i] : v[i + m / 2];
-            const float keep = hi ? v[i + m / 2] : v[i];
-            v[i] = keep + __shfl_xor_sync(0xffffffffu, give, o);
-        }
-    }
-    // (the heads' terms, then their sum in the heads' order, as one thread took them)
     float* term = qs + IH * ML_IDX + IH + w * ML_IH;
+    // (over the entries the row may read and not those the context has room for: the rest hold nothing, and the pick reads none of them)
+    for (int e = blockIdx.y * ML_EC + w; e < ne; e += gridDim.y * ML_EC) {
+        const uint2 kv = *reinterpret_cast<const uint2*>(cache + ml_place(tab, e) * ML_IDX + lane * 4);
+        const float2 k0 = bf2(kv.x), k1 = bf2(kv.y);
+        // (every head's dot product a lane's 4 channels at once, then summed across the lanes as warp_sum's butterfly pairs them, each lane keeping half of its heads a stage: lane l ends with
+        // heads 2l and 2l + 1, the same additions in the same order, in 62 shuffles where a warp_sum a head took 320, one after another)
+        float v[ML_IH];
 #pragma unroll
-    for (int u = 0; u < 2; u++) {
-        const int h = 2 * lane + u;
-        if (h < IH) term[h] = b2f(f2b(fmaxf(b2f(f2b(v[u])), 0.f) * qs[IH * ML_IDX + h]));
-    }
-    __syncwarp();
-    if (lane == 0) {
-        float sum = 0.f;
-        for (int h = 0; h < IH; h++) sum += term[h];
-        scores[(size_t)t * emax + e] = b2f(f2b(sum));
+        for (int h = 0; h < ML_IH; h++) {
+            const float* qh = qs + h * ML_IDX + lane * 4;
+            v[h] = h < IH ? qh[0] * k0.x + qh[1] * k0.y + qh[2] * k1.x + qh[3] * k1.y : 0.f;
+        }
+#pragma unroll
+        for (int m = ML_IH, o = 16; m > 2; m >>= 1, o >>= 1) {
+            const bool hi = lane & o;
+#pragma unroll
+            for (int i = 0; i < m / 2; i++) {
+                const float give = hi ? v[i] : v[i + m / 2];
+                const float keep = hi ? v[i + m / 2] : v[i];
+                v[i] = keep + __shfl_xor_sync(0xffffffffu, give, o);
+            }
+        }
+        // (the heads' terms, then their sum in the heads' order, as one thread took them)
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            const int h = 2 * lane + u;
+            if (h < IH) term[h] = b2f(f2b(fmaxf(b2f(f2b(v[u])), 0.f) * qs[IH * ML_IDX + h]));
+        }
+        __syncwarp();
+        if (lane == 0) {
+            float sum = 0.f;
+            for (int h = 0; h < IH; h++) sum += term[h];
+            scores[(size_t)t * emax + e] = b2f(f2b(sum));
+        }
+        __syncwarp();
     }
 }
 
