@@ -377,7 +377,7 @@ const TIMED: usize = 3;
 struct Queue {
     out: Vec<(u128, HostBlock)>,
     owed: VecDeque<Owed>,
-    armed: Option<usize>,
+    armed: Option<Step>,
     expect: f64,
     ahead: Vec<usize>,
     next: Vec<u128>,
@@ -415,7 +415,21 @@ impl Paces {
     }
 }
 
+/// The step under way (`Dyn::host_before`): its rows, and whether its time tells how long a step of as many takes (`Paces`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Step {
+    rows: usize,
+    tells: bool,
+}
+
 impl Queue {
+    /// The step under way does more with its rows than a step does: its time is not taken for one's.
+    fn aside(&mut self) {
+        if let Some(s) = &mut self.armed {
+            s.tells = false;
+        }
+    }
+
     /// The owed blocks `which` names, taken off the queue in the order they were noted.
     fn take(&mut self, which: Which) -> VecDeque<Owed> {
         let named = |o: &Owed| match which {
@@ -1205,7 +1219,7 @@ impl Dyn {
         self.host_send_ahead()?;
         let hx = self.host_kv.as_mut().expect("on");
         let q = hx.q.get_mut();
-        q.armed = Some(rows);
+        q.armed = Some(Step { rows, tells: true });
         hx.steps.iter().find(|t| t.rows.get().is_none()).map_or(Ok(()), |t| t.began.record(self.dev.stream))
     }
 
@@ -1279,16 +1293,24 @@ impl Dyn {
         Ok(())
     }
 
+    /// The step `host_before` began keeps or reads back every one of its rows, where a prompt's pass reads its last: what is sent beside it is weighed as beside any
+    /// step, but its own time is not taken for the pace of a prompt's passes, which it would make too long (`Paces`).
+    pub(super) fn host_aside(&self) {
+        if let Some(hx) = &self.host_kv {
+            hx.q.borrow_mut().aside();
+        }
+    }
+
     /// A step's work is queued and the host is about to wait for it, or to go on beside it: its end marked on the stream, and while the GPU runs it, the blocks to be
     /// sent before the next one found (`host_look_ahead`), and those that have landed given memory of their own, within FIT of the time such steps have taken
     /// (`host_land`). Once a step.
     pub(super) fn host_window(&self) -> Result<()> {
         let Some(hx) = &self.host_kv else { return Ok(()) };
-        let Some(rows) = hx.q.borrow_mut().armed.take() else { return Ok(()) };
-        // (the pair `host_before` began: the first that waits to be read by no one)
-        if let Some(t) = hx.steps.iter().find(|t| t.rows.get().is_none()) {
+        let Some(step) = hx.q.borrow_mut().armed.take() else { return Ok(()) };
+        // (the pair `host_before` began: the first that waits to be read by no one. One whose time tells nothing is left to the next step, which begins it again)
+        if let Some(t) = hx.steps.iter().find(|t| step.tells && t.rows.get().is_none()) {
             t.ended.record(self.dev.stream)?;
-            t.rows.set(Some(rows));
+            t.rows.set(Some(step.rows));
         }
         let secs = FIT * hx.q.borrow().expect;
         self.host_look_ahead();
@@ -1779,6 +1801,19 @@ mod tests {
         // (the largest size takes every larger one)
         p.took(usize::MAX / 2, 1.0);
         assert!(near(p.expect(usize::MAX / 2), 1.0));
+    }
+
+    /// A pass that reads every row back (`Dyn::host_aside`) is no measure of a step of as many rows, and the step after it is one again.
+    #[test]
+    fn a_pass_that_reads_every_row_back_tells_no_pace() {
+        let mut q = Queue::default();
+        q.aside();
+        assert_eq!(q.armed, None);
+        q.armed = Some(Step { rows: 512, tells: true });
+        q.aside();
+        assert_eq!(q.armed.take(), Some(Step { rows: 512, tells: false }));
+        q.armed = Some(Step { rows: 8, tells: true });
+        assert_eq!(q.armed.take(), Some(Step { rows: 8, tells: true }));
     }
 
     /// What a check puts wrong in a block on its way back (`with_a_wrong_value`): other bytes of the same length, in a block that is read as a right one is, in bf16, in

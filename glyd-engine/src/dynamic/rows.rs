@@ -2372,6 +2372,7 @@ impl Dyn {
         let n: usize = inputs.iter().map(Vec::len).sum();
         let writes: Vec<(usize, usize, usize)> = inputs.iter().enumerate().map(|(s, t)| (s, 0, t.len())).collect();
         self.host_before(&writes)?;
+        self.host_aside();
         let (mut parts, mut pos, mut last, mut ropes, mut tokens) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (slot, t) in inputs.iter().enumerate() {
             parts.push(self.part_of(slot, tokens.len(), t.len(), 0)?);
@@ -2457,6 +2458,7 @@ impl Dyn {
         self.select(slot)?;
         let (total, ch) = (tokens.len(), self.chunk.max(1));
         self.host_before(&[(slot, 0, total)])?;
+        self.host_aside();
         let bound = self.boundary();
         let keep: Vec<(super::Slot, usize, Buf)> = bound.iter().map(|&(s, w)| Ok((s, w, Buf::new(total * w * 2)?))).collect::<Result<_>>()?;
         let pos = Buf::new(4 * total)?;
@@ -2574,6 +2576,7 @@ impl Dyn {
             let n = self.chunk.min(total - at);
             let chunk = &tokens[at..at + n];
             self.host_before(&[(slot, self.n, n)])?;
+            self.host_aside();
             let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
             self.dev.sync()?;
             self.pos.write(0, &pos)?;
@@ -2687,6 +2690,9 @@ impl Dyn {
         }
         let timed = super::prof::begin();
         self.host_before(&[(slot, start, tokens.len())])?;
+        if score.is_some() {
+            self.host_aside();
+        }
         let r = self.chunk_alone(slot, tokens, last, score)?;
         self.host_window()?;
         self.kv12_stepped();
