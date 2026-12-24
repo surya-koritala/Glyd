@@ -413,6 +413,82 @@ extern "C" __global__ void expsum_bf16(const bf16* logits, int V, const float* m
     }
 }
 
+// ---- A prompt's log-probabilities (src/dynamic/score.rs): the head on every row of a prompt's pass, its logits fp32 and made a block of B vocabulary entries at a time (`gemm3o`), what a
+// log-probability takes of a row carried from block to block, so that no row's whole logits are ever held.
+
+// The head's steps after its product on such a block x [n, B] of the entries from v0 on, in the order the head has them and with no rounding between them: an entry's factor (chan [V], null: none),
+// the multiplier (0: none), the soft-cap (0: none), the four-part correction (fix: r0 .. r3, then t0 .. t3, as `logit_fix`'s; null: none), and the entries m0 to m1, which the head never writes
+// (`kinds::Head::MASKED`).
+extern "C" __global__ void __launch_bounds__(256) logits_steps_f32(float* x, int n, int B, int v0, const float* chan, float mult, float cap, const float* fix, int m0, int m1) {
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n * B; i += gridDim.x * 256) {
+        const int t = v0 + i % B;
+        float v = x[i];
+        if (chan) v = __fmul_rn(v, chan[t]);
+        if (mult > 0.f) v = __fmul_rn(v, mult);
+        if (cap > 0.f) v = __fmul_rn(cap, tanhf(__fdiv_rn(v, cap)));
+        if (fix) {
+            const float lo = fmaxf(fix[0] - v, 0.f), hi = fmaxf(v - fix[1], 0.f), lo2 = fmaxf(fix[2] - v, 0.f), hi2 = fmaxf(v - fix[3], 0.f);
+            v = v + fix[4] * lo + fix[5] * hi + fix[6] * lo2 * lo2 + fix[7] * hi2 * hi2;
+        }
+        x[i] = t >= m0 && t < m1 ? __uint_as_float(0xfefe0000u) : v;
+    }
+}
+
+// A block's part of each row's figures, x [n, B] the entries from v0 on (B a multiple of 8) and tok, val [n, TOPK] its largest (`topk64_f32`), into what the blocks before left (v0 0: nothing yet):
+// the TOPK largest of both, largest first, equal values by the smaller entry (ctok, cval); the sum of exp(x - the largest of both), eight terms added in fp32 and the eights in fp64 as `expsum_bf16`'s,
+// the sum before brought to the new largest; and the logit of the row's token next[row], where it is one of the block's. One block of 1024 threads a row.
+extern "C" __global__ void __launch_bounds__(1024) logits_fold_f32(const float* x, int B, int v0, const int* next, const int* tok, const float* val, int* ctok, float* cval, double* sum, float* own) {
+    __shared__ float a[TOPK], b[TOPK];
+    __shared__ int at[TOPK], bt[TOPK];
+    __shared__ double sh[32];
+    const size_t r = blockIdx.x;
+    const float* row = x + r * B;
+    const int tid = threadIdx.x;
+    const bool more = v0 > 0;
+    if (tid < TOPK) {
+        a[tid] = more ? cval[r * TOPK + tid] : -INFINITY;
+        at[tid] = more ? ctok[r * TOPK + tid] : 0;
+        b[tid] = val[r * TOPK + tid];
+        bt[tid] = v0 + tok[r * TOPK + tid];
+    }
+    __syncthreads();
+    const float mx = more ? fmaxf(a[0], b[0]) : b[0];
+    double acc = 0.0;
+    for (int c = tid; c * 8 < B; c += blockDim.x) {
+        const float4 p = *reinterpret_cast<const float4*>(row + (size_t)c * 8), q = *reinterpret_cast<const float4*>(row + (size_t)c * 8 + 4);
+        const float s = expf(p.x - mx) + expf(p.y - mx) + expf(p.z - mx) + expf(p.w - mx) + expf(q.x - mx) + expf(q.y - mx) + expf(q.z - mx) + expf(q.w - mx);
+        acc += (double)s;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if ((tid & 31) == 0) sh[tid >> 5] = acc;
+    __syncthreads();
+    if (tid < 32) {
+        double t = tid < (blockDim.x >> 5) ? sh[tid] : 0.0;
+        for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+        if (tid == 0) {
+            sum[r] = more ? t + sum[r] * exp((double)a[0] - (double)mx) : t;
+            const int k = next[r] - v0;
+            if (k >= 0 && k < B) own[r] = row[k];
+        }
+    }
+    // (each of the two lists is in order: an entry's place is its own plus those of the other list before it, where equal values are the earlier block's first)
+    if (tid < TOPK) {
+        int ra = tid, rb = tid;
+        for (int k = 0; k < TOPK; k++) {
+            ra += b[k] > a[tid] ? 1 : 0;
+            rb += more && a[k] >= b[tid] ? 1 : 0;
+        }
+        if (more && ra < TOPK) {
+            cval[r * TOPK + ra] = a[tid];
+            ctok[r * TOPK + ra] = at[tid];
+        }
+        if (rb < TOPK) {
+            cval[r * TOPK + rb] = b[tid];
+            ctok[r * TOPK + rb] = bt[tid];
+        }
+    }
+}
+
 // ---- The row a request's draw sees, made on the GPU (src/sampler.rs `Proc`, `Resolved`; src/kern/mod.rs `ProcGpu`): the penalties, a bias and the tokens taken out (an allowed list,
 // a grammar's mask, a least length) put on the model's row before its candidates, sums and buckets are made, so that the host draws from those of the row it would have made and
 // never reads the row. Row r of W (floats, V a row) is made from row src[r] of the step's bf16 logits; mask: `words` words a row (1 + (V + 31) / 32), the first nonzero where the row
@@ -1612,6 +1688,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) gemm3_256x128_b64_s2(const 
 // a small tile for the products a big tile leaves the GPU half idle with (few columns: Qwen3.8-Flash-Next's Gated Residual bottleneck of 384, its router's 512), two blocks an SM; and the same with fp32 sums out (the router's logits)
 extern "C" __global__ void __launch_bounds__(128, 2) gemm3_64x64_b64_s3(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K) { gemm3_nt_t<64, 64, 64, 2, 2, 3, 8, false>(X, W, Y, M, N, K); }
 extern "C" __global__ void __launch_bounds__(128, 2) gemm3o_64x64_b64_s3(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K) { gemm3_nt_t<64, 64, 64, 2, 2, 3, 8, false, true>(X, W, Y, M, N, K); }
+// (and a big one, for the head's product with fp32 logits on a prompt's rows: src/dynamic/score.rs)
+extern "C" __global__ void __launch_bounds__(256, 1) gemm3o_128x256_b64_s2(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K) { gemm3_nt_t<128, 256, 64, 2, 4, 2, 8, false, true>(X, W, Y, M, N, K); }
 extern "C" __global__ void __launch_bounds__(256, 1) gemm3f_256x128_s3(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K) { gemm3_nt_t<256, 128, 32, 4, 2, 3, 8, true>(X, W, Y, M, N, K); }
 extern "C" __global__ void __launch_bounds__(256, 1) gemm3f_128x256_b64_s2(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K) { gemm3_nt_t<128, 256, 64, 2, 4, 2, 8, true>(X, W, Y, M, N, K); }
 extern "C" __global__ void __launch_bounds__(256, 1) gemm3f_128x256_s3(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K) { gemm3_nt_t<128, 256, 32, 2, 4, 3, 8, true>(X, W, Y, M, N, K); }

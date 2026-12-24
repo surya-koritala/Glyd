@@ -295,8 +295,8 @@ pub struct Pace {
     /// the better.
     now: f32,
     clocked: bool,
-    /// A test's own times, which no step changes.
-    #[cfg(test)]
+    /// A check's own times, which no step changes.
+    #[cfg(any(test, feature = "dev"))]
     still: bool,
 }
 
@@ -308,7 +308,7 @@ impl Default for Pace {
             down: Pace::ROW,
             now: 1.0,
             clocked: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "dev"))]
             still: false,
         }
     }
@@ -365,7 +365,7 @@ impl Pace {
 
     /// A step of `rows` rows and nothing else took `ns`.
     pub fn saw(&mut self, rows: usize, ns: u64) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "dev"))]
         if self.still {
             return;
         }
@@ -383,7 +383,7 @@ impl Pace {
     }
 
     /// Times that stay as given, by the rows of a size.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "dev"))]
     pub fn still(time: impl Fn(usize) -> f32) -> Pace {
         Pace { seen: LADDER.map(|rows| (1e6, time(rows))), still: true, ..Pace::default() }
     }
@@ -459,8 +459,8 @@ pub struct HeadPace {
     seen: [(f32, f32); DEPTHS + 1],
     /// The host's part of a round whose rows the head reads: the steps it stands for, and its mean time.
     host: (f32, f32),
-    /// A test's own times, which no step changes.
-    #[cfg(test)]
+    /// A check's own times, which no step changes.
+    #[cfg(any(test, feature = "dev"))]
     still: bool,
 }
 
@@ -478,7 +478,7 @@ impl HeadPace {
     }
 
     pub fn saw(&mut self, depth: usize, ns: u64) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "dev"))]
         if self.still {
             return;
         }
@@ -507,7 +507,7 @@ impl HeadPace {
     }
 
     /// A time a pass that stays as given.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "dev"))]
     pub fn still(pass: f32) -> HeadPace {
         HeadPace { seen: std::array::from_fn(|d| (1.0, pass * d.max(1) as f32)), host: (0.0, 0.0), still: true }
     }
@@ -701,6 +701,12 @@ impl HeadWorth {
     #[cfg(test)]
     pub fn known(ns: f32) -> HeadWorth {
         HeadWorth { plain: [Plain { time: ns, trials: 9, ..Plain::default() }; LADDER.len()], ..HeadWorth::default() }
+    }
+
+    /// A trial is asked for at the next round of any size, with nothing measured before.
+    #[cfg(test)]
+    pub fn due(&mut self) {
+        *self = HeadWorth { asked: 1, ..HeadWorth::default() };
     }
 }
 
