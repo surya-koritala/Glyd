@@ -6,7 +6,7 @@
 //!
 //! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--m 1,2,4,8 (to 48)] [--shapes all|NAME,...] [--mb N (1024)]` (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
 //! of the kernels against each other (the same bits), then the time of all of them at the always-on shapes of several hidden sizes with the weights cycled through MB megabytes, so that they come from memory and not from the cache (several times the
-//! card's L2: a card of 96 MB of it gives rates 12% too high with 256 MB of weights), and the bytes a second as a share of the card's 736 GB/s.
+//! card's L2: a card of 96 MB of it gives rates that are too high with 256 MB of weights), and the bytes a second as a share of the card's 736 GB/s.
 
 use crate::dev::Dev;
 use crate::ffi::{err, Pack, Result, Stream, Words};
@@ -272,8 +272,8 @@ impl SkinnyKern {
             }
     }
 
-    /// y [m, rows] (bf16) = x [m, cols] (bf16) W^T for `w` in the Int4, Int5 or Int6 layout, `m` from 1 to `MOST_ROWS`, on `s`: the same bf16 weights and fp32 sums as `Lib::linear` makes (the same error against the exact product), from
-    /// 95 to 101% of the card's bandwidth on the matrices of 18 MB and more at any `m`, against the library's 80 to 89%; also faster than the library on the small ones (a 5 MB matrix 0 to 40%).
+    /// y [m, rows] (bf16) = x [m, cols] (bf16) W^T for `w` in the Int4, Int5 or Int6 layout, `m` from 1 to `MOST_ROWS`, on `s`: the same bf16 weights and fp32 sums as `Lib::linear` makes (the same error against the exact product).
+    /// On a large matrix they take about the time the card's memory needs to give its bytes, at up to 16 rows; the library's products take longer.
     ///
     /// # Safety
     /// Live device buffers: `w`'s, x of m x cols bf16 words (4-byte aligned), y of m x rows.
