@@ -5,7 +5,9 @@ Small saved checkpoints (a tiny Qwen3: one 128-wide layer, random bf16 weights f
 
 - `committed_packs_verify`: `verify` decodes every pack of each directory and compares each tensor with the sha256 that the release that saved it wrote into `glyd.json`
   (the weights for a lossless layout, the decoded weights for a lossy one).
-- `the_current_packer_writes_the_released_files`: this glyd's packer, on the same checkpoint, writes the same bytes as the release's.
+- `the_current_packer_writes_the_released_files`: this glyd's packer, on the same checkpoint, writes the same bytes as the release's. In the block layouts it is held to the
+  directories of its own fit (below).
+- `the_block_layouts_are_the_released_ones`: the codes and scales of every block pack here, laid out again by this glyd, are the bytes of its file.
 
 | Directory | Written by | Format and layout |
 |---|---|---|
@@ -13,6 +15,7 @@ Small saved checkpoints (a tiny Qwen3: one 128-wide layer, random bf16 weights f
 | `v0.33.1-mma12` | the same | glyd-v3, 12-bit, lossless |
 | `v0.33.1-a` | the same | glyd-v6, candidate A (three fraction bits), lossy |
 | `v0.33.1-i6`, `-i5`, `-i4`, `-i3` | the same | glyd-v7, six, five, four and three-bit block codes (kestrel, linnet, wren; i3 has no level) |
+| `main-i6`, `-i4` | this glyd | glyd-v7, the six and four-bit block codes with the codes and scales of the second fit (`"fit": 2` in a pack's entry) |
 | `main-i6r`, `-i5r`, `-i4r` | this glyd (no release writes them yet) | glyd-v7, the block layout of the same bits, with o_proj and down_proj in the row layout (each row one input's weights) |
 | `main-hb` | this glyd, from a synthetic Hummingbird export | glyd-v7 at the level hummingbird: two experts' matrices in codebook rows (c3r at three bits, c2r at two), a dense linear at i6 |
 | `v1-0.27.0-mma` | glyd 0.27's packer (`glyd_gpu::v1`) | glyd-v1, the tiered layout of glyd 0.20 to 0.27 |
@@ -26,6 +29,10 @@ Each save's decoded tensors are held bit for bit to `glyd-engine/tests/packs/ten
 directory in are made from random models and held to `glyd-engine/tests/logits` (`packcheck --engine`, the GPU job): src/packcheck.rs.
 
 The release's `glyd pack` wrote the checkpoint's path into each `glyd.json` (`source.repo`); it is `tiny-qwen3` here (nothing reads it).
+
+A block layout says where codes and scales lie, not which ones: those are the packer's choice, its fit, which a pack's entry in `glyd.json` names (`fit`; none is 1, release 0.43's and before, and still
+the five and three-bit layouts').
+A better fit is no new format: every glyd that reads the layout reads its packs. It is a new number (`pack::fit_of`) and new fixtures beside the old ones, which stay as they are.
 
 A change to a layout's bytes is a new format version with a new fixture; it must not edit these. To add a release's (the one that introduces a layout):
 build its `glyd` and `glyd-gpu`, run `GLYD_PACK_SRC=DIR cargo test -p glyd-gpu write_pack_sources -- --ignored` (it writes the tiny checkpoint to `DIR/src`),

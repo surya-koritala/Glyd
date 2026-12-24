@@ -14,6 +14,7 @@
 
 mod exact;
 mod guess_room;
+mod written;
 
 use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
@@ -9627,7 +9628,7 @@ mod tests {
                 let want = match (fx.case.as_str(), level.as_str()) {
                     ("dense", "penguin") => ("c10bf3a7802bd57f", "26899fdc2b62608f"),
                     ("nemotron-h", "penguin") => ("6d103e0f42360970", "12d93c41a0347be4"),
-                    ("nemotron-h", "kestrel") => ("13fa3fd340737af0", "85c7ba60847f1c90"),
+                    ("nemotron-h", "kestrel") => ("34d5145cc7cbcafa", "948a3e63162b8853"),
                     ("qwen35", "penguin") => ("1dc07bb64d5a584a", "b3e49a58f57f4984"),
                     other => panic!("{other:?}: a pin of the RTX 4080 SUPER not named here"),
                 };
@@ -11390,6 +11391,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
 const USERCHECK_FLAGS: &[&str] = &[
     "chunk",
     "ctx",
+    "cut-back",
     "device-plan",
     "dir",
     "draft",
@@ -15114,6 +15116,9 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     if let Some(limit) = crate::kv_host::asked(a).map_err(|r| Error(r.what))? {
         return users_from_host(case, level, users, a.num("tokens", 20usize)?, a.has("kv12"), a.has("lookup"), limit);
+    }
+    if a.has("cut-back") {
+        return written::users_cut_back(case, level, users);
     }
     if a.has("lookup") || a.has("draft-model") {
         return users_looked_up(case, level, users, a.num("tokens", 48usize)?, a.has("draft-model"), a.flag("dir").map(Path::new));
