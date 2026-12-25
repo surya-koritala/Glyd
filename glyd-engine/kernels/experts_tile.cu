@@ -25,7 +25,7 @@ constexpr int RUN = CODES + SCALES;
 constexpr int SLOT = RUNS * RUN + GROUP * 256;        // a stage: the runs, then the pairs' values
 constexpr int BARRIERS = 1024;                        // the barriers' room before the stages
 constexpr int SUMS = 2 * RUNS * 64 * GROUP * 4;       // each half's sums
-constexpr int A_PAIR = 16 + 4 + 4 + 4;                // the call's tables: a group, a place, an expert and a weight a pair (src/experts_core.rs: tile_shared)
+constexpr int A_PAIR = 4 + 4 + 2 + 2;                 // the call's tables: a group, a weight, a place and whether it has an expert a pair (src/experts_core.rs: tile_shared)
 
 struct Unit {
     int gr, u, e, p0, n;  // its group, the outputs' number, the group's expert, first pair in the plan's order and pairs
@@ -41,9 +41,10 @@ __device__ __forceinline__ void core(const uint8_t* up, const uint8_t* up_scales
     const int P = A.T * A.k, U1 = A.I / 128, R2 = A.H / 64, U2 = A.H / 256;
     const Board B(A.units, P, A.T);
     float(*part)[RUNS][64][GROUP] = (float(*)[RUNS][64][GROUP])(raw + BARRIERS + STAGES * SLOT);
-    int4* group = (int4*)((uint8_t*)part + SUMS);
-    int *order = (int*)(group + P), *to = order + P;  // the pair at a place of the plan's order; the pair's expert (-1: none)
-    float* weight = (float*)(to + P);
+    // (the call's tables, small enough that two blocks with the pairs of 128 rows fit a processor. A group is one word: its expert, its first place in 12 bits, its pairs in 4)
+    uint32_t* group = (uint32_t*)((uint8_t*)part + SUMS);
+    float* weight = (float*)(group + P);
+    uint16_t *order = (uint16_t*)(weight + P), *held = order + P;  // the pair at a place of the plan's order; whether a pair has an expert
     if (tid == 0) {
         for (int i = 0; i < STAGES; i++) {
             glib::mbar_init(full + 8 * i, 2 * RUNS);
@@ -57,7 +58,7 @@ __device__ __forceinline__ void core(const uint8_t* up, const uint8_t* up_scales
         const int oi = __ldg(A.plan + 2 + 2 * A.E + i);
         const int64_t ei = __ldg(A.ids + i);
         weight[i] = __ldg(A.w + i);
-        group[i] = gi, order[i] = oi, to[i] = ei >= 0 && ei < A.E ? (int)ei : -1;
+        group[i] = (uint32_t)gi.x << 16 | (uint32_t)(gi.y & 0xfff) << 4 | (uint32_t)(gi.z & 0xf), order[i] = (uint16_t)oi, held[i] = ei >= 0 && ei < A.E;
     }
 
     // The block's next unit, whose number was asked for a unit ago; the one after it is asked for now. (A block that waits, in a second unit, holds second ones alone: the numbers it is given grow. So the wait ends,
@@ -75,8 +76,8 @@ __device__ __forceinline__ void core(const uint8_t* up, const uint8_t* up_scales
         if (!v.none) {
             const int at = v.first ? no : no - G * U1, per = v.first ? U1 : U2;
             v.gr = at / per, v.u = at - v.gr * per;
-            const int4 q = group[v.gr];
-            v.e = q.x, v.p0 = q.y, v.n = q.z;
+            const uint32_t q = group[v.gr];
+            v.e = (int)(q >> 16), v.p0 = (int)(q >> 4 & 0xfff), v.n = (int)(q & 0xf);
         }
         return v;
     };
@@ -182,7 +183,7 @@ __device__ __forceinline__ void core(const uint8_t* up, const uint8_t* up_scales
 #pragma unroll
                 for (int i = 0; i < GROUP; i++) {
                     v[i] = make_float2(0.f, 0.f);
-                    if (i < A.k && to[done * A.k + i] >= 0) v[i] = __ldcg((const float2*)(A.slots + (int64_t)(done * A.k + i) * A.H + o));
+                    if (i < A.k && held[done * A.k + i]) v[i] = __ldcg((const float2*)(A.slots + (int64_t)(done * A.k + i) * A.H + o));
                 }
                 float v0 = 0.f, v1 = 0.f;
 #pragma unroll

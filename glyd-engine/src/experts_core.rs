@@ -4,7 +4,7 @@
 //! the activation's rows in the plan's order and the tokens' sums. (Each pair's weighted row too, which `Form::Many` keeps in an order of its own.)
 //!
 //! A third form has bits of its own: `Form::Tile` (kernels/experts_tile.cu), for a round of many users on Hopper. A row's are the same whatever rows share its pass, but they are not those it has in a pass of
-//! `TILE_PAST` rows or fewer, so a call takes it only where it is let (`Call::tile`): never under `--exact-replies`, nor in a pass whose rows are to have the bits they have alone.
+//! `TILE_PAST` rows or fewer or of more than `TILE_ROWS`, so a call takes it only where it is let (`Call::tile`): never under `--exact-replies`, nor in a pass whose rows are to have the bits they have alone.
 //!
 //! `glyd-engine expertsbench [--rows 1,4,8,16] [--shapes all|NAME,...] [--reps N (200)] [--mb N (2000)] [--no-speed]` (a development build's) holds both to the step products' bits on
 //! random layers, then times a layer's experts both ways; `expertsbench launches [--rows 64,256,1024,2048] [--skew 0,1]` says where a pass's time goes, launch by launch, before and after.
@@ -21,12 +21,17 @@ pub const ROWS: usize = 16;
 /// From 24 rows on that was the faster beside the step products, and took less energy; up to 16 rows two blocks are clearly the faster on some layers (an H100 PCIe, 2026-12-25, four
 /// layers' shapes, even choices and uneven ones, each launch held on the card for some seconds).
 const ROWS_HOPPER: usize = 64;
+/// The processors of a Hopper GPU from which that is so, and from which it takes one launch at all: a whole one's. A slice of one has fewer, was not measured, and keeps the step products.
+const SMS_HOPPER: i64 = 114;
 /// The most pairs an expert, on average over a layer's experts, of such a call: as far as four blocks were the faster on every layer. (With 8, where every expert has a whole unit of pairs in each of
 /// the step products' groups, they were not.)
 const PAIRS_AN_EXPERT_FOUR: usize = 6;
 /// The rows past which such a call takes `Form::Tile`, where it is let (`Call::tile`) and the layer's shape has it (`tiled`). On an H100 PCIe (2026-12-25), 256 experts of 2048 by 512 and 8 a row, the tile was
 /// the faster at 48 and 64 rows, even choices and uneven ones, about even at 32 and the slower at 24 and fewer. One layer's shape: the others that take it were not timed.
 const TILE_PAST: usize = 32;
+/// The most rows of `Form::Tile`: a round of 32 users with three guesses each. Past 64 rows it was not timed. It is taken there for what it reads: of 256 experts with 8 a row, drawn evenly, 64 rows choose 87 in 100
+/// and 128 rows 98, so that nearly the same weights serve twice the rows.
+const TILE_ROWS: usize = 128;
 /// The shared memory of a block of `Form::Tile` beside its tables (kernels/experts_tile.cu): the barriers' room, four stages of four runs of 4,608 bytes and 8 pairs' 256, and the sums.
 const TILE_SHARED: u32 = 1024 + 4 * (4 * 4608 + 8 * 256) + 2 * 4 * 64 * 8 * 4;
 /// The pairs an expert, on average over a layer's experts, below which a pass of many rows takes `Form::Many`: as far as it was measured, and faster (up to 64 pairs an expert on 256
@@ -45,6 +50,8 @@ const MANY_SHARED: u32 = 8 * 64 * 24 * 4;
 const MANY_ROWS: usize = 128;
 /// The most pairs of a call of few rows (a pair: a row and one of its choices), which the tables in a block's shared memory have room for.
 const PAIRS: usize = 512;
+/// The same of a call by the wider tile, whose tables are smaller. (A pair's place has 12 bits in them.)
+const TILE_PAIRS: usize = 1024;
 /// The shared memory a launch may ask for with no more said (CUDA's own limit for a kernel nobody allowed more), which the plan's keeps to.
 const PLAIN_SHARED: u32 = 48 << 10;
 /// A block's threads.
@@ -55,7 +62,7 @@ const THREADS: u32 = 256;
 pub enum Form {
     /// few rows (`few`)
     Few,
-    /// few rows, more than `TILE_PAST` of them, by the wider tile: sums of other bits
+    /// more than `TILE_PAST` rows and up to `TILE_ROWS`, by the wider tile: sums of other bits
     Tile,
     /// more
     Many,
@@ -109,39 +116,48 @@ fn forced() -> Option<bool> {
 }
 
 /// The pairs an expert with which a GPU of this code (`fold::gpu_code`) takes a pass of many rows in one launch; None: a class it was not measured on, which keeps the step products for
-/// few rows and many. Measured: GeForce Ada (an RTX 4080 SUPER), an L4, an L40S and Hopper (an H100 PCIe).
-fn pairs_an_expert(code: i64) -> Option<std::ops::Range<usize>> {
+/// few rows and many. Measured: GeForce Ada (an RTX 4080 SUPER), an L4, an L40S and a whole Hopper GPU of `sms` processors (an H100 PCIe; a slice of one keeps the step products).
+pub(crate) fn pairs_an_expert(code: i64, sms: i64) -> Option<std::ops::Range<usize>> {
     use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4, L40S};
     match code {
-        _ if generation(code) == HOPPER => Some(PAIRS_AN_EXPERT_HOPPER),
+        _ if generation(code) == HOPPER => (sms >= SMS_HOPPER).then_some(PAIRS_AN_EXPERT_HOPPER),
         _ if [GEFORCE + ADA, L40S + ADA].contains(&code) => Some(0..PAIRS_AN_EXPERT),
         _ if code == L4 + ADA => Some(0..PAIRS_AN_EXPERT_L4),
         _ => None,
     }
 }
 
-/// Whether a call of `t` rows of `k` choices is one of few rows on a GPU of this code (`fold::gpu_code`).
-fn few(code: i64, experts: usize, t: usize, k: usize) -> bool {
+/// Whether a call of `t` rows of `k` choices is one of few rows on a GPU of this code (`fold::gpu_code`) and so many processors: `most` rows at most past `ROWS`.
+fn few(code: i64, sms: i64, experts: usize, (t, k): (usize, usize), most: usize) -> bool {
     use crate::fold::{generation, HOPPER};
-    t <= ROWS || (generation(code) == HOPPER && t <= ROWS_HOPPER && t * k <= PAIRS_AN_EXPERT_FOUR * experts)
+    t <= ROWS || (generation(code) == HOPPER && sms >= SMS_HOPPER && t <= most && t * k <= PAIRS_AN_EXPERT_FOUR * experts)
 }
 
-/// `few` on the current GPU. A development build's GLYD_ENGINE_EXPERTS_FOUR=0 leaves the steps of more than `ROWS` rows to the step products, as they were.
-fn few_here(experts: usize, t: usize, k: usize) -> Result<bool> {
-    Ok(few(crate::fold::this_gpu()?, experts, t, k) && (t <= ROWS || crate::tune!("GLYD_ENGINE_EXPERTS_FOUR").as_deref() != Some("0")))
+/// The form of a call of few rows on the current GPU, `wide` where it may take the wider tile and its layer's shape has it (`tiled`); None: it is not one of few rows. A development build's
+/// GLYD_ENGINE_EXPERTS_FOUR=0 leaves the steps of more than `ROWS` rows to the step products, as they were, and its GLYD_ENGINE_EXPERTS_TILE=0 lets no call have the tile.
+fn few_here(experts: usize, (t, k): (usize, usize), wide: bool) -> Result<Option<Form>> {
+    if t <= ROWS {
+        return Ok(Some(Form::Few));
+    }
+    if crate::tune!("GLYD_ENGINE_EXPERTS_FOUR").as_deref() == Some("0") {
+        return Ok(None);
+    }
+    let (code, sms) = (crate::fold::this_gpu()?, crate::fold::sm_count()?);
+    let wide = wide && crate::tune!("GLYD_ENGINE_EXPERTS_TILE").as_deref() != Some("0");
+    Ok(if wide && few(code, sms, experts, (t, k), TILE_ROWS) { Some(Form::Tile) } else { few(code, sms, experts, (t, k), ROWS_HOPPER).then_some(Form::Few) })
 }
 
 /// Whether a call of few rows (`few`) that may have the wider tile's bits takes it: its rows, its choices a row and the layer's two widths. The tile's units are 128 outputs of the first product and 256 of the second,
 /// its groups 8 pairs, and each unit has the four stages of 128 columns it keeps in flight.
 fn tiled(t: usize, k: usize, h: usize, i: usize) -> bool {
-    t > TILE_PAST && k <= 8 && h >= 512 && h.is_multiple_of(256) && i >= 512 && i.is_multiple_of(128)
+    (TILE_PAST + 1..=TILE_ROWS).contains(&t) && k <= 8 && h >= 512 && h.is_multiple_of(256) && i >= 512 && i.is_multiple_of(128)
 }
 
 /// Whether the current GPU is of a class the kernels of this file, and the router's for many tokens, were measured on (or a check asks for them: `force`).
 pub(crate) fn measured() -> Result<bool> {
     Ok(match forced() {
         Some(f) => f,
-        None => pairs_an_expert(crate::fold::this_gpu()?).is_some(),
+        None => pairs_an_expert(crate::fold::this_gpu()?, crate::fold::sm_count()?).is_some(),
     })
 }
 
@@ -156,9 +172,9 @@ fn core_shared(pairs: usize) -> u32 {
     (8 * 1040 + pairs * (16 + 4 + 4 + 4)) as u32
 }
 
-/// The shared memory a block of `Form::Tile` takes: its own and the tables of the pairs (`core_shared`'s).
+/// The shared memory a block of `Form::Tile` takes: its own and the tables of the pairs (a group, a weight, a place and whether it has an expert a pair).
 fn tile_shared(pairs: usize) -> u32 {
-    TILE_SHARED + (pairs * (16 + 4 + 4 + 4)) as u32
+    TILE_SHARED + (pairs * (4 + 4 + 2 + 2)) as u32
 }
 
 /// A layer's call: its stacks (experts end to end: [experts 2 inter, hidden], the gate's rows and then the up's an expert, and [experts hidden, inter]), the activation (1 SiLU,
@@ -222,23 +238,21 @@ impl ExpertsCore {
                 let name = if t > ROWS { crate::kt::experts_core4_int4::NAME } else { crate::kt::experts_core_int4::NAME };
                 crate::fold::per_sm_most(name, THREADS, core_shared(pairs), core_shared(PAIRS))?
             }
-            Form::Tile => crate::fold::per_sm_most(crate::kt::experts_tile_int4::NAME, THREADS, tile_shared(pairs), tile_shared(PAIRS))?,
+            Form::Tile => crate::fold::per_sm_most(crate::kt::experts_tile_int4::NAME, THREADS, tile_shared(pairs), tile_shared(TILE_PAIRS))?,
             Form::Many => crate::fold::per_sm_most(crate::kt::experts_many_int4::NAME, THREADS, MANY_SHARED, MANY_SHARED)?,
         };
         Ok((a_sm * sms) as usize)
     }
 
     /// The form that can take a call: `shape`'s stacks, a fused activation, and products whose K the step products leave whole (few experts of few rows: they split it over blocks, and the
-    /// parts' sum has another order). None: the step products alone. `tile`: `Call::tile` (a development build's GLYD_ENGINE_EXPERTS_TILE=0 lets no call have it).
+    /// parts' sum has another order). None: the step products alone. `tile`: `Call::tile`.
     pub fn form(up: &Pack, down: &Pack, experts: usize, act: i64, (t, k): (usize, usize), tile: bool) -> Result<Option<Form>> {
         let Some((h, i)) = shape(up, down, experts) else { return Ok(None) };
-        let form = match few_here(experts, t, k)? {
-            true if tile && tiled(t, k, h, i) && crate::tune!("GLYD_ENGINE_EXPERTS_TILE").as_deref() != Some("0") => Form::Tile,
-            true => Form::Few,
-            false => Form::Many,
-        };
+        let form = few_here(experts, (t, k), tile && tiled(t, k, h, i))?.unwrap_or(Form::Many);
         let fits = match form {
-            Form::Few | Form::Tile => t * k <= PAIRS && plan_shared(experts, t * k) <= PLAIN_SHARED,
+            Form::Few => t * k <= PAIRS && plan_shared(experts, t * k) <= PLAIN_SHARED,
+            // (a group's expert has 16 bits in the tables; the plan's room is less than so many would take)
+            Form::Tile => t * k <= TILE_PAIRS && plan_shared(experts, t * k) <= PLAIN_SHARED,
             Form::Many => h.is_multiple_of(MANY_ROWS) && t * k <= i32::MAX as usize / (h / 64 + i / 64),
         };
         let whole = t * k > 0 && fits && matches!(act, 1 | 2) && !crate::dev::smem64();
@@ -250,9 +264,9 @@ impl ExpertsCore {
         let wanted = match forced() {
             Some(f) => f,
             None => {
-                let code = crate::fold::this_gpu()?;
-                let few = few_here(experts, t, k)?;
-                pairs_an_expert(code).is_some_and(|pairs| few || (pairs.start * experts..pairs.end * experts).contains(&(t * k)))
+                let few = few_here(experts, (t, k), tile && shape(up, down, experts).is_some_and(|(h, i)| tiled(t, k, h, i)))?.is_some();
+                pairs_an_expert(crate::fold::this_gpu()?, crate::fold::sm_count()?)
+                    .is_some_and(|pairs| few || (pairs.start * experts..pairs.end * experts).contains(&(t * k)))
             }
         };
         if wanted {
@@ -543,7 +557,7 @@ mod bench {
         let (mut runs, mut worst) = (0usize, 0f64);
         for (experts, h, i, k, act) in TILES {
             let (up, down) = (stack(dev, experts, 2 * i, h, Some(r))?, stack(dev, experts, h, i, Some(r))?);
-            for t in [33, 48, 64] {
+            for t in [33, 48, 64, 65, 96, 128] {
                 if ExpertsCore::form(&up.pack, &down.pack, experts, act, (t, k), true)? != Some(Form::Tile) {
                     continue;
                 }
@@ -1028,20 +1042,29 @@ mod tests {
         assert!(plan_shared(512, PAIRS) <= PLAIN_SHARED, "{}", plan_shared(512, PAIRS));
         // (four in the 227 KB that Hopper gives, and two of the wider tile's, whose own is a word)
         assert!(4 * (own + core_shared(PAIRS)) <= 227 << 10, "{}", core_shared(PAIRS));
-        assert!(2 * (tile_shared(PAIRS) + 16) <= 227 << 10, "{}", tile_shared(PAIRS));
+        assert!(2 * (tile_shared(TILE_PAIRS) + 16) <= 226 << 10, "{}", tile_shared(TILE_PAIRS));
     }
 
     #[test]
     fn a_step_of_many_users_is_one_of_few_rows_on_hopper_alone() {
         use crate::fold::gpu_code;
-        let on = |cc, name| move |experts, t, k| few(gpu_code(cc, name), experts, t, k);
-        let hopper = on((9, 0), "NVIDIA H100 PCIe");
+        let on = |cc, name, sms| move |experts, t, k| few(gpu_code(cc, name), sms, experts, (t, k), ROWS_HOPPER);
+        let hopper = on((9, 0), "NVIDIA H100 PCIe", 114);
         assert!(hopper(256, 16, 8) && hopper(256, 17, 8) && hopper(256, 64, 8));
         assert!(!hopper(256, 65, 8), "past the rows that were timed");
         // (with more than six pairs an expert the others have the call, at however few rows past 16)
         assert!(hopper(64, 48, 8) && !hopper(64, 49, 8) && !hopper(64, 64, 8) && hopper(48, 64, 4) && hopper(8, 16, 8) && !hopper(8, 17, 8));
-        for (cc, name) in [((8, 9), "NVIDIA L40S"), ((8, 9), "NVIDIA L4"), ((8, 9), "NVIDIA GeForce RTX 4080 SUPER"), ((10, 0), "NVIDIA B200")] {
-            let other = on(cc, name);
+        // (the wider tile's rows end later, by the same pairs an expert)
+        let wide = |experts, t, k| few(gpu_code((9, 0), "NVIDIA H100 PCIe"), 114, experts, (t, k), TILE_ROWS);
+        assert!(wide(256, 128, 8) && !wide(256, 129, 8) && wide(128, 96, 8) && !wide(128, 97, 8));
+        for (cc, name, sms) in [
+            ((8, 9), "NVIDIA L40S", 142),
+            ((8, 9), "NVIDIA L4", 58),
+            ((8, 9), "NVIDIA GeForce RTX 4080 SUPER", 80),
+            ((10, 0), "NVIDIA B200", 148),
+            ((9, 0), "NVIDIA H100 PCIe MIG 3g.40gb", 46),
+        ] {
+            let other = on(cc, name, sms);
             assert!(other(256, 16, 8) && !other(256, 17, 8), "{name}");
         }
     }
@@ -1049,6 +1072,7 @@ mod tests {
     #[test]
     fn the_wider_tile_takes_the_layers_whose_units_it_fills() {
         assert!(tiled(33, 8, 2048, 512) && tiled(64, 8, 2048, 512) && tiled(48, 4, 1280, 512) && tiled(48, 8, 2304, 896));
+        assert!(tiled(65, 8, 2048, 512) && tiled(128, 8, 2048, 512) && !tiled(129, 8, 2048, 512), "a round of 32 users with three guesses each is the largest");
         assert!(!tiled(32, 8, 2048, 512), "a round of 32 rows and fewer keeps the bits it has");
         assert!(!tiled(64, 9, 2048, 512), "more choices than a token's sum adds");
         // (704 and 640 leave a part of a unit; 256 is two stages, where four are in flight)
@@ -1066,11 +1090,13 @@ mod tests {
             "int SLOT = RUNS * RUN + GROUP * 256;",
             "int BARRIERS = 1024;",
             "int SUMS = 2 * RUNS * 64 * GROUP * 4;",
-            "int A_PAIR = 16 + 4 + 4 + 4;",
+            "int A_PAIR = 4 + 4 + 2 + 2;",
         ] {
             assert!(src.contains(line), "{line}");
         }
-        assert_eq!((TILE_SHARED, tile_shared(512)), (99_328, 113_664));
+        assert_eq!((TILE_SHARED, tile_shared(512), tile_shared(1024)), (99_328, 105_472, 111_616));
+        // (a pair's place in 12 bits of a group's word, and its expert in 16: the plan's room ends before either)
+        assert!(TILE_PAIRS <= 1 << 12 && plan_shared(1 << 16, 1) > PLAIN_SHARED);
     }
 
     #[test]
@@ -1089,13 +1115,14 @@ mod tests {
             ("NVIDIA L40", None),
             ("NVIDIA RTX 6000 Ada Generation", None),
         ] {
-            assert_eq!(pairs_an_expert(gpu_code((8, 9), name)), most, "{name}");
+            assert_eq!(pairs_an_expert(gpu_code((8, 9), name), 80), most, "{name}");
         }
         for (cc, name) in [((8, 6), "NVIDIA GeForce RTX 3090"), ((8, 6), "NVIDIA A10G"), ((10, 0), "NVIDIA B200"), ((12, 0), "NVIDIA GeForce RTX 5090")] {
-            assert_eq!(pairs_an_expert(gpu_code(cc, name)), None, "{name}");
+            assert_eq!(pairs_an_expert(gpu_code(cc, name), 148), None, "{name}");
         }
         for name in ["NVIDIA H100 PCIe", "NVIDIA H100 80GB HBM3", "NVIDIA H200"] {
-            assert_eq!(pairs_an_expert(gpu_code((9, 0), name)), Some(12..96), "{name}");
+            assert_eq!(pairs_an_expert(gpu_code((9, 0), name), 114), Some(12..96), "{name}");
+            assert_eq!(pairs_an_expert(gpu_code((9, 0), name), 113), None, "a slice of {name}");
         }
         assert!([GEFORCE, L4, L40S, A10, H100].iter().all(|c| c % 1000 == 0), "a class and a generation are told apart by their digits");
     }

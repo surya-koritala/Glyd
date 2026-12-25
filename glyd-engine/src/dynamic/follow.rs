@@ -245,7 +245,12 @@ pub(super) fn runs_of(rows: &[(usize, usize, usize)], single: impl Fn(usize) -> 
     out
 }
 
-/// Whether all of the head's passes are queued behind the step they follow, on the current GPU: on Hopper. On the others, and with a development build's GLYD_ENGINE_HEAD_BEHIND=0, the first of them is,
+/// Whether a GPU of this code (`fold::gpu_code`) and so many processors queues all of the head's passes behind the step they follow by itself: a whole Hopper GPU, an H100 PCIe's 114 or more.
+pub(crate) fn behind_on(code: i64, sms: i64) -> bool {
+    crate::fold::generation(code) == crate::fold::HOPPER && sms >= 114
+}
+
+/// Whether all of the head's passes are queued behind the step they follow, on the current GPU (`behind_on`). On the others, and with a development build's GLYD_ENGINE_HEAD_BEHIND=0, the first of them is,
 /// where it can be, and each further one is queued once the guess before it was read (GLYD_ENGINE_HEAD_BEHIND=1: all of them on any GPU).
 pub(super) fn queues_behind() -> Result<bool> {
     #[cfg(feature = "dev")]
@@ -254,7 +259,7 @@ pub(super) fn queues_behind() -> Result<bool> {
     }
     match crate::tune!("GLYD_ENGINE_HEAD_BEHIND") {
         Some(v) => Ok(v != "0"),
-        None => Ok(crate::fold::generation(crate::fold::this_gpu()?) == crate::fold::HOPPER),
+        None => Ok(behind_on(crate::fold::this_gpu()?, crate::fold::sm_count()?)),
     }
 }
 
