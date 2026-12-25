@@ -489,15 +489,21 @@ impl Sure {
             // (as many more as `WEIGHT`, kept as often as those seen were said to be)
             let more = if n > 0.0 { Self::WEIGHT * sum / n } else { 0.0 };
             let by = if more > 0.0 { (kept + more) / (sum + more) } else { 1.0 };
-            (p * by).min(Self::MOST)
+            // (a chance that is no number is none: `min` alone would make it the most a guess is sure)
+            if p > 0.0 {
+                (p * by).min(Self::MOST)
+            } else {
+                0.0
+            }
         };
-        said.iter().zip(&self.0).map(of).map(|p| if p > 0.0 { p } else { 0.0 }).collect()
+        said.iter().zip(&self.0).map(of).collect()
     }
 
     /// Of guesses of the chances `said` the first `run` were checked, and the first `kept` were the model's own tokens.
     pub fn saw(&mut self, said: &[f32], run: usize, kept: usize) {
         for (j, (seen, &p)) in self.0.iter_mut().zip(said).enumerate().take(run.min(kept + 1)) {
-            for (s, x) in seen.iter_mut().zip([(j < kept) as u8 as f32, p, 1.0]) {
+            // (`p.max(0.0)`: 0 for one that is no number, which would stay in the sum for good)
+            for (s, x) in seen.iter_mut().zip([(j < kept) as u8 as f32, p.max(0.0), 1.0]) {
                 *s = *s * Kept::ALL + x;
             }
         }
@@ -1182,9 +1188,13 @@ mod tests {
         let each = s.each(&[0.9, 0.9, 0.9]);
         assert!((each[0] - 0.5).abs() < 0.05 && each[1] < 0.1 && each[2] == 0.9, "{each:?}");
         assert_eq!(Sure::gains(&[0.5, 0.5, 1.0]), [0.5, 0.25, 0.25]);
-        // (a head whose every chance is far too low is believed as soon as some of its guesses were kept)
+        // (and one that was no number stays in no sum)
+        let mut odd = Sure::default();
+        odd.saw(&[f32::NAN], 1, 1);
+        assert_eq!(odd.each(&[0.5]), [0.5]);
+        // (a head whose every chance is far too low is believed once enough of its guesses were seen kept)
         let mut low = Sure::default();
-        (0..40).for_each(|i| low.saw(&[0.002], 1, i % 2));
+        (0..400).for_each(|i| low.saw(&[0.002], 1, i % 2));
         let p = low.each(&[0.002])[0];
         assert!((p - 0.5).abs() < 0.05, "{p}");
         // (every second guess is kept nine times in ten and the others one time in ten, and the sure ones alone run)

@@ -2448,7 +2448,7 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
     let content = format!("{}{prompt}", crate::tools::image_place().repeat(images.len()));
     let messages = vec![Message::new("user", &content)];
     let mut request = Request { params: defaults.clone(), thinking, max_new: bounds.max_new, ..Request::default() };
-    request.params.seed = sampler::fresh_seed();
+    request.params.seeded(None);
     let mut split = talk.splitter(&messages, &request);
     // (the part shown last, and whether its line has ended)
     let (mut thought, mut answered, mut last) = (false, false, None::<(Part, bool)>);
@@ -2597,7 +2597,7 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
         sig::INTERRUPT.store(false, Ordering::Relaxed);
         sig::BUSY.store(true, Ordering::Relaxed);
         let mut request = Request { params: defaults.clone(), thinking, ..Request::default() };
-        request.params.seed = sampler::fresh_seed();
+        request.params.seeded(None);
         if tx.send(Job::Term { messages: messages.clone(), request, out: otx, abort: abort.clone() }).is_err() {
             break;
         }

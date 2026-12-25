@@ -7,6 +7,7 @@
 //! before it (`kinds::PairPick`, kernels/block_draft.cu), which a DSpark drafter's Markov head is too.
 
 use super::attn::AttnOp;
+use super::drawn::Guess;
 use super::follow::Said;
 use super::lower::{item, role, Shape};
 use super::{copy_d2h_async, Draft, Dyn, ModelDesc, MtpFront, NormW, Op, Pairs, Ring, Rope, Slot, SmallForm, EXACT_ROWS, SLOTS, VERIFY_ROWS};
@@ -848,7 +849,7 @@ impl Dyn {
     ///
     /// # Safety
     /// The pass's rows are in the drafter's slots, their logits in its room, and their work is queued on the engine's stream.
-    unsafe fn block_pairs(&self, dr: &Draft, p: &Pairs, last: u32, (at, out, rows): (usize, usize, usize), drawn: (u64, u64)) -> Result<()> {
+    unsafe fn block_pairs(&self, dr: &Draft, p: &Pairs, last: u32, (at, out, rows): (usize, usize, usize), drawn: (u64, u64, u64)) -> Result<()> {
         let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
         let (Some(super::Mat::Dense(before, ..)), Some(super::Mat::Dense(after, ..))) = (dr.p.mats.get(p.before), dr.p.mats.get(p.after)) else {
             return err(format!("{WHAT}: its tables of pairs are not held as they are"));
@@ -999,17 +1000,20 @@ impl Dyn {
             r?;
             if let Some(p) = pairs {
                 // (the guessing rows are the pass's last now, each sequence's after those of the one before it: `logits_pass`)
-                let firsts: Vec<(usize, usize, usize)> =
-                    some.iter().enumerate().map(|(j, &(i, _))| (seqs[i].slot as usize, token_of(&seqs[i], 0), j)).collect();
+                let first =
+                    |(row, &(i, many)): (usize, &(usize, usize))| Guess { slot: seqs[i].slot as usize, token: token_of(&seqs[i], 0), row, nth: Some(0), many };
+                let firsts: Vec<Guess> = some.iter().enumerate().map(first).collect();
                 let laid = self.lay_draws(&firsts)?;
                 let mut at = 0;
                 for (j, &(i, k)) in some.iter().enumerate() {
-                    self.block_pairs(dr, &p, seqs[i].next[seqs[i].next.len() - 1], (nb - asked + at, at, k), laid.map_or((0, 0), |l| l.of(j)))?;
+                    self.block_pairs(dr, &p, seqs[i].next[seqs[i].next.len() - 1], (nb - asked + at, at, k), laid.map_or((0, 0, 0), |l| l.of(j)))?;
                     at += k;
                 }
             } else {
-                let of = |&(i, k): &(usize, usize)| (0..k).map(move |g| (seqs[i].slot as usize, token_of(&seqs[i], g)));
-                let guesses: Vec<(usize, usize, usize)> = some.iter().flat_map(of).enumerate().map(|(row, (slot, token))| (slot, token, row)).collect();
+                let of = |&(i, k): &(usize, usize)| {
+                    (0..k).map(move |g| Guess { slot: seqs[i].slot as usize, token: token_of(&seqs[i], g), row: 0, nth: Some(g), many: 1 })
+                };
+                let guesses: Vec<Guess> = some.iter().flat_map(of).enumerate().map(|(row, g)| Guess { row, ..g }).collect();
                 self.draw_guesses(dr, &guesses, 0)?;
             }
             self.mark("draft head: the blocks' tokens")?;
@@ -1096,12 +1100,13 @@ impl Dyn {
             let r = self.forward(&dr.p, block, (self.pos.ptr, self.pos.ptr + 4 * block as u64), rows);
             self.both.set(false);
             r?;
+            let guess = |g: usize, many: usize| Guess { slot: self.seq, token: n0 + 1 + g, row: g, nth: Some(g), many };
             match pairs {
                 Some(p) => {
-                    let laid = self.lay_draws(&[(self.seq, n0 + 1, 0)])?;
-                    self.block_pairs(dr, &p, last, (first, 0, rows), laid.map_or((0, 0), |l| l.of(0)))?;
+                    let laid = self.lay_draws(&[guess(0, rows)])?;
+                    self.block_pairs(dr, &p, last, (first, 0, rows), laid.map_or((0, 0, 0), |l| l.of(0)))?;
                 }
-                None => self.draw_guesses(dr, &(0..rows).map(|g| (self.seq, n0 + 1 + g, g)).collect::<Vec<_>>(), 0)?,
+                None => self.draw_guesses(dr, &(0..rows).map(|g| guess(g, 1)).collect::<Vec<_>>(), 0)?,
             }
             copy_d2h_async(self.host.ptr, dr.p.tok.ptr, 4 * rows, s)?;
         }

@@ -22,6 +22,7 @@
 //! goes on from the model's state there and the token after it, its query stands at that token's place and reads the keys up to the row before. Every further guess of the round is asked at the same
 //! place, over the same keys, from the state the pass before left. So a prompt costs it nothing, a row it did not see leaves no hole, and no block has to be there for its guesses.
 use super::behind::Queue;
+use super::drawn::Guess;
 use super::{head, op_rides, pools_ride, rides, rows, Draft, Dyn, LogitRows, ModelDesc, MtpFront, Op, Slot, SLOTS};
 use crate::dev::{copy_d2d_async, Buf};
 use crate::ffi::{err, Error, Result};
@@ -354,9 +355,9 @@ impl Dyn {
         places.min(crate::plan::head_places(users, self.guess_rows_most(), each)).min(users * self.head_guesses_most())
     }
 
-    /// The head's room to follow the scheduler's sequences: its logits and guesses for as many rows as the model's own, and the states of a pass's rows. Before the pools of keys and values take
+    /// The head's room to follow the scheduler's `users` sequences: its logits and guesses for as many rows as the model's own, and the states of a pass's rows. Before the pools of keys and values take
     /// what is left.
-    pub(super) fn follow_room(&mut self) -> Result<()> {
+    pub(super) fn follow_room(&mut self, users: usize) -> Result<()> {
         let rows = self.head_room();
         let blocks = self.head_in_blocks();
         // (a block after a step is of the tokens the step kept, which the host says: none is queued behind it)
@@ -403,7 +404,7 @@ impl Dyn {
         }
         // (before the room there is given back: a pass's guesses, those queued behind a step a row of it each)
         self.drawn = None;
-        self.drawn = super::drawn::Drawn::new(&dr.p.d, dr.p.tok.bytes / 4, dr.k)?;
+        self.drawn = super::drawn::Drawn::new(&dr.p.d, (dr.p.tok.bytes / 4, rows), dr.k, users)?;
         let (normed, w) = (head::state(&dr.p.d) == Slot::H, dr.p.d.width(Slot::Hid) * 2);
         let sums = says_chances(&dr.p.d).then(|| Buf::zeroed(8 * (dr.p.tok.bytes / 4))).transpose()?;
         self.follows = Some(Follows {
@@ -605,12 +606,12 @@ impl Dyn {
     /// The draws of the last pass's `rows` head rows that the scheduler asked of the step (`ModelStep::draw_rows`) queued after its head: each in the place of its row's largest logit's token. Whether
     /// there were any.
     pub(super) fn queue_draws(&mut self, rows: usize) -> Result<bool> {
-        let draws: Vec<crate::sampler::Draw> = std::mem::take(&mut self.row_draws)
-            .into_iter()
-            .take(rows)
-            .enumerate()
-            .filter_map(|(r, d)| d.map(|d| crate::sampler::Draw { row: r as i32, ..d }))
-            .collect();
+        let told = self.drawn.as_mut().map_or(Vec::new(), |x| x.take_checks());
+        let (mut draws, mut checks) = (Vec::new(), Vec::new());
+        for (r, d) in std::mem::take(&mut self.row_draws).into_iter().take(rows).enumerate().filter_map(|(r, d)| Some((r, d?))) {
+            checks.extend(told.get(r).copied().flatten().map(|c| crate::sampler::GuessCheck { draw: draws.len() as i32, ..c }));
+            draws.push(crate::sampler::Draw { row: r as i32, ..d });
+        }
         if draws.is_empty() {
             return Ok(false);
         }
@@ -625,7 +626,7 @@ impl Dyn {
             let host = q.host.ptr as *mut u8;
             std::ptr::copy_nonoverlapping(draws.as_ptr() as *const u8, host, bytes);
             crate::dev::copy_h2d_async(q.at.ptr, host as *const _, bytes, self.dev.stream)?;
-            self.kern.draw_rows(self.dev.stream, self.big.logits.at(0, rows)?, self.big.d.vocab, q.at.ptr, draws.len(), self.big.val.ptr, self.big.tok.ptr)?;
+            self.draw_checked((q.at.ptr, draws.len()), &checks, rows)?;
         }
         Ok(true)
     }
@@ -677,7 +678,11 @@ impl Dyn {
         self.lead.set(0);
         r?;
         // (every row of the step guesses the token after the one it chose: the number of each is that of its own place)
-        self.draw_guesses(dr, &ran.iter().enumerate().map(|(i, &(slot, _, pos, _))| (slot, pos + 2, i)).collect::<Vec<_>>(), 0)
+        self.draw_guesses(
+            dr,
+            &ran.iter().enumerate().map(|(row, &(slot, _, pos, _))| Guess { slot, token: pos + 2, row, nth: None, many: 1 }).collect::<Vec<_>>(),
+            0,
+        )
     }
 
     /// A step's samples were read, and with them the guesses of the head's pass behind it (`queued`), `rows` of each: `tokens` those the step chose.
@@ -829,9 +834,12 @@ impl Dyn {
         }
         let mut out: Vec<Vec<Said>> = vec![Vec::new(); seqs.len()];
         // (a sequence's first guess is of the token behind those it has, made at row `j` of a pass's guesses)
-        let first_of = |q: &Followed, j: usize| (q.slot as usize, q.pos + q.next.len() + 1, j);
+        let first_of = |q: &Followed, row: usize| Guess { slot: q.slot as usize, token: q.pos + q.next.len() + 1, row, nth: Some(0), many: 1 };
         // (the guesses of the pass that ran last, the sequences that asked for them, and the rows of that pass they were made at)
         let (mut guessed, mut at_rows) = if let Some(b) = behind {
+            if let Some(x) = &self.drawn {
+                last.iter().zip(&b).for_each(|(&(i, _), g)| x.first_at(g.0, seqs[i].slot as usize));
+            }
             (b.iter().map(|x| x.1).collect::<Vec<Said>>(), b.iter().map(|x| x.0).collect::<Vec<usize>>())
         } else {
             // (the rows not kept leave gaps: the runs between them copied one after another)
@@ -877,7 +885,7 @@ impl Dyn {
                 last.iter().zip(guesses).for_each(|(&(i, _), g)| out[i] = g);
                 return Ok(out);
             }
-            let guesses: Vec<(usize, usize, usize)> = last.iter().enumerate().map(|(j, &(i, _))| first_of(&seqs[i], j)).collect();
+            let guesses: Vec<Guess> = last.iter().enumerate().map(|(j, &(i, _))| first_of(&seqs[i], j)).collect();
             self.draw_guesses(dr, &guesses, 0)?;
             (self.head_said(dr, ask.len())?, left)
         };
@@ -905,8 +913,8 @@ impl Dyn {
                 asked.iter().enumerate().map(|(row, &i)| (seqs[i].slot as usize, row, seqs[i].pos + seqs[i].next.len() + further(i) - 1, 1)).collect();
             let tokens: Vec<u32> = asked.iter().map(|&i| out[i][out[i].len() - 1].0).collect();
             self.launch_pass(dr, &runs, &tokens, (0..n).collect(), false)?;
-            let further = |(slot, token, row): (usize, usize, usize), made: usize| (slot, token + made, row);
-            let guesses: Vec<(usize, usize, usize)> = asked.iter().enumerate().map(|(j, &i)| further(first_of(&seqs[i], j), out[i].len())).collect();
+            let further = |g: Guess, made: usize| Guess { token: g.token + made, nth: Some(made), ..g };
+            let guesses: Vec<Guess> = asked.iter().enumerate().map(|(j, &i)| further(first_of(&seqs[i], j), out[i].len())).collect();
             self.draw_guesses(dr, &guesses, 0)?;
             guessed = self.head_said(dr, n)?;
             at_rows = (0..n).collect();

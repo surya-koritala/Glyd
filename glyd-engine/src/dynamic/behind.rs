@@ -10,6 +10,7 @@
 //! The host holds what it reads to what the scheduler kept (`Landed::answer`): the same row, the same tokens. Where they are others the passes are run again from the step's rows. The guesses belong
 //! to the step they were made after and are read once, so none is left for a sequence that takes a slot later; and no sequence gives its blocks back before the passes that write them have run
 //! (`Dyn::head_settle`).
+use super::drawn::{Guess, Places};
 use super::follow::{every_rows_slots, last_keys, Brief, Run, Said};
 use super::{head, rows, Draft, Dyn, ModelDesc, Slot};
 use crate::dev::{copy_d2d_async, copy_d2h_async, copy_h2d_async, Buf, Ev, Pinned};
@@ -508,7 +509,14 @@ impl Dyn {
         #[cfg(not(feature = "dev"))]
         let astray = false;
         // (for the replies that draw: a sequence's first row alone has a place the host knows, from which each pass counts on to the one it guesses at. The passes before these have run)
-        let drawn = self.lay_draws(&seqs.iter().take(wanted(0)).enumerate().map(|(i, a)| (a.slot, a.pos + 2, i)).collect::<Vec<_>>())?;
+        let drawn = self.lay_draws(
+            &seqs
+                .iter()
+                .take(wanted(0))
+                .enumerate()
+                .map(|(i, a)| Guess { slot: a.slot, token: a.pos + 2, row: i, nth: Some(0), many: a.want })
+                .collect::<Vec<_>>(),
+        )?;
         for d in 0.. {
             let (made, n) = (wanted(d), wanted(d + 1));
             if made == 0 {
@@ -517,7 +525,7 @@ impl Dyn {
             // (the first pass may have made a guess at every row of the step)
             let (from, rows) = if let Left::Named(_) = left { (at.from, first) } else { (at.own, made) };
             if let Some(laid) = drawn {
-                self.draw_laid(dr, laid, super::drawn::Places { rows: from, pos: at.pos_of(0), guess: d }, made, (0, rows))?;
+                self.draw_laid(dr, laid, Places { rows: from, pos: at.pos_of(0), guess: d }, made, (0, rows))?;
             }
             self.kern.step_ids(s, from, dr.p.tok.ptr, at.ids, at.guesses_of(d), made)?;
             // (the rows of a pass whose chances nobody makes: the list keeps the zeros it was made with)

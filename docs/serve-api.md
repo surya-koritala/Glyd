@@ -1451,7 +1451,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   prompt as the reply's first tokens: a stream does not send them again, and a reply that is not streamed is the whole reply, read from all its
   tokens. They count in `max_tokens` and in `completion_tokens`, and the reply's state is as after them: its thinking and tool calls read, its
   grammar and stop strings where they were, a draw of the seed's generator passed for each, so the next token is the one the first server was to
-  write (greedy; sampled with the same `seed`, where the server runs with `--exact-replies`). Refused: with `continue_final_message`, `echo` or `prompt_logprobs`, an id past the vocabulary,
+  write (greedy; sampled with the same `seed`, where the server runs with `--exact-replies`; a sampled request that names no seed goes on by draws of its own). Refused: with `continue_final_message`, `echo` or `prompt_logprobs`, an id past the vocabulary,
   as many ids as `max_tokens`, or no room left in the context. `glyd service` uses it to go on with a stream on another replica.
 - The prompt's log-probabilities (`prompt_logprobs: N`, 0 to the cap above, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token past the 64
@@ -1492,7 +1492,10 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   kept only where it is the model's own token at that place, or the request's own draw there, so a reply is the same tokens drafted or not, a sampled one for
   the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. What a draft head or a draft model
   guesses for a sampled reply is itself drawn, from its own row at the request's temperature, `top_k`, `top_p` and `min_p` and with the number of the seed
-  that the request's draw of that token takes. On a model with no experts, or with
+  that the request's draw of that token takes. For a sampled request that has no `seed`, neither its own nor from the server's defaults, more of these are kept
+  where the step draws its rows' tokens on the GPU: each with the chance that the model's row, as the request cuts it, gives the token over the drafter's, and
+  in the place of one that is not kept stands a token drawn from what the model's row has over the drafter's. Every token is then as likely as with no drafts,
+  but no seed says which reply it is. On a model with no experts, or with
   all of them in one GPU's memory, a step of up to 16 rows, drafts among them, gives each the bits of its own. From 17 to 64 rows
   that all decode it is one other set of bits, the same at any of those counts (with no experts, where the engine's own few-row products suit the model's matrices: Ada GPUs of 58 processors and
   more). So a step of more than 16 rows, one that reads a prompt beside them, and on a model with experts in the expert cache, across GPUs or at the hummingbird level any step of several rows may part a reply

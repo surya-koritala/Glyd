@@ -12,6 +12,7 @@
 //! A model split across GPUs (src/dynamic/split.rs) drafts with the head on its last stage, which holds the model's last state, its LM head and the embedding
 //! the head reads: the same steps, a round's in its parts (`stage_chunk`, `stage_drafts`, every stage's verify pass and rewind, `stage_head_again`).
 
+use super::drawn::Guess;
 use super::{copy_d2d_async, copy_d2h_async, Draft, Dyn, HeadLast, IdxKeys, IdxPick, ModelDesc, MtpFront, Op, Slot};
 use crate::ffi::{err, Error, Result};
 
@@ -301,7 +302,9 @@ impl Dyn {
         let run = self.forward(&dr.p, m, (pp, pp), 1);
         let picks = others.map_or(Vec::new(), |o| self.pick_trace.replace(o).unwrap_or_default());
         run?;
-        self.draw_guesses(dr, &[(self.seq, pos + m + 1, 0)], 0)?;
+        // (the first guess is of the token after the next one)
+        let token = pos + m + 1;
+        self.draw_guesses(dr, &[Guess { slot: self.seq, token, row: 0, nth: Some(token.saturating_sub(self.n + 1)), many: 1 }], 0)?;
         copy_d2h_async(self.host.ptr, dr.p.tok.ptr, 4, s)?;
         self.dev.sync()?;
         let draft = *(self.host.ptr as *const i32) as u32;
@@ -433,7 +436,7 @@ impl Dyn {
                 self.lin_wide(markov, dr.p.slot(Slot::Proj), 1, bias)?;
                 self.kern.logits_add(s, row, bias, vocab)?;
                 self.kern.argmax_rows(s, row, vocab as i32, 1, dr.p.tok.ptr + (j * 4) as u64, dr.p.val.ptr + (j * 4) as u64)?;
-                self.draw_guesses(dr, &[(self.seq, n0 + 1 + j, 0)], j)?;
+                self.draw_guesses(dr, &[Guess { slot: self.seq, token: n0 + 1 + j, row: 0, nth: Some(j), many: 1 }], j)?;
                 copy_d2h_async(self.host.ptr, dr.p.tok.ptr + (j * 4) as u64, 4, s)?;
             }
             self.dev.sync()?;
@@ -546,7 +549,10 @@ impl Dyn {
         let big: Vec<u32> = rows.iter().map(|r| r.0).collect();
         // (each draft's check made of its row of the pass's head rows on the GPU: `verify_rows` marked them)
         let mut sampler = sampler;
-        let (out, kept) = super::accept(&seq, &big, &mut crate::sched::Step(self), sampler.as_deref_mut())?;
+        let (out, kept) = match self.round_tokens(&seq, sampler.as_deref_mut())? {
+            Some(made) => made,
+            None => super::accept(&seq, &big, &mut crate::sched::Step(self), sampler.as_deref_mut())?,
+        };
         self.rewind(kept + 1)?;
         self.count_round(n - 1, kept);
         if by_blocks(&dr.p.d) {

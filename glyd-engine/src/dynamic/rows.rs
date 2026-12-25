@@ -1572,6 +1572,7 @@ impl HeadRoom {
         self.chunk
             + ((self.few * 2 + self.row) * rows + 12 * pass + wider) as u64
             + StepRoom::logits(self.vocab, rows) as u64
+            + super::drawn::list_bytes(rows, self.each, users) as u64
             + of(rows).saturating_sub(of(counted))
     }
 }
@@ -3553,7 +3554,7 @@ impl Dyn {
             self.set_head_rows(head)?;
         }
         if follows {
-            self.follow_room()?;
+            self.follow_room(users)?;
         }
         // (a model with recurrent states and no latent cache keeps each sequence's states at its prompt's end too: a second copy of them a sequence)
         let marks = ModelStep::keeps(self) && self.can_mark();
@@ -4299,7 +4300,15 @@ impl Dyn {
             // head's logits, val and tok hold the step's `asked` rows of the vocabulary, written by the work queued before.
             unsafe {
                 crate::dev::copy_h2d_async(lanes.draws.ptr, lane.draws.ptr as *const _, DRAW_BYTES * draws.len(), s)?;
-                self.kern.draw_rows(s, self.big.logits.at(0, asked)?, self.big.d.vocab, lanes.draws.ptr, draws.len(), self.big.val.ptr, self.big.tok.ptr)?;
+                self.kern.draw_rows(
+                    s,
+                    self.big.logits.at(0, asked)?,
+                    self.big.d.vocab,
+                    lanes.draws.ptr,
+                    draws.len(),
+                    (self.big.val.ptr, self.big.tok.ptr),
+                    0,
+                )?;
             }
         }
         // SAFETY: the head's tok and val hold `asked` rows (written by this step's head); the lane's pinned room holds `head` of each, read after its event.
@@ -5104,6 +5113,8 @@ impl ModelStep for Dyn {
             let mut done = match done {
                 Ok(d) if left => {
                     // (a prompt alone, or rows run in several passes: every row's logits are in its place of the head now, and its draw takes the place of its likeliest token)
+                    // (with the draws of rows run in several passes no guess is checked by what it was drawn from: the head's passes behind the first ones may have written over that)
+                    self.drawn.as_mut().into_iter().for_each(|x| x.drop_checks());
                     let asked = d.0.len() + d.1.iter().flatten().count();
                     self.queue_draws(asked).and_then(|drawn| Ok(if drawn { (d, self.head_out(asked, false)?.0) } else { (d, Vec::new()) }))
                 }
@@ -5151,6 +5162,9 @@ impl ModelStep for Dyn {
     }
     fn guess_draws(&mut self, of: Vec<(i32, crate::sampler::GuessDraws)>) {
         self.tell_draws(of)
+    }
+    fn check_guesses(&mut self, of: Vec<Option<crate::sampler::Checked>>) {
+        self.tell_checks(of)
     }
     /// An expert cache's end of a step owed for QUIET_EVERY steps launched ahead (`land_step`): the next step is launched after this one lands.
     fn quiet(&self) -> bool {

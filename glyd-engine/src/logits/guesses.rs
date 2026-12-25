@@ -240,6 +240,68 @@ fn drawn_as_with_no_drafts(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec
     Ok(fails)
 }
 
+/// Requests that draw and name no seed, beside the draft head of `e` that makes `k` guesses a sequence, one after another and all at once: every guess that ran is checked by what it was drawn from, so the
+/// lists that the head's passes left are the guesses' own, in whichever pass and at whichever row each was made. The kernel says so of each (`Dyn::count_checks`); nothing else would, for where it cannot
+/// check one the step's own draw stands. In the same run, as a fault: by the list beside its own hardly a guess is checked. And with top-k 1, where each row leaves its likeliest token alone, the replies are
+/// those at temperature 0 with no guess, whatever the numbers are: a guess checked by another row than its own, or a token drawn from one, would part them. To the last token where `held` (alone, at once),
+/// else counted. How many of these failed.
+fn checked_beside_a_head(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec<u32>], k: usize, like: &crate::sched::Reply, held: [bool; 2]) -> Result<usize> {
+    use crate::conv::Gen;
+    use crate::sampler::Params;
+    use crate::sched::{Reply, Sched};
+    let kinds = drawing_requests(e.desc().vocab, &e.desc().eos, like)?;
+    let with = |r: &Reply| Reply { params: Params { any_seed: true, ..r.params.clone() }, ..r.clone() };
+    let drawing: Vec<(Vec<u32>, Reply)> = prompts.iter().zip(kinds[..2].iter().cycle()).map(|(p, (_, r))| (p.clone(), with(r))).collect();
+    let all = |params: Params| -> Vec<(Vec<u32>, Reply)> { prompts.iter().map(|p| (p.clone(), Reply { params: params.clone(), ..like.clone() })).collect() };
+    let (plain, likeliest) = (
+        all(Params { temperature: 0.0, no_draft: true, ..Params::default() }),
+        all(Params { temperature: 1.0, top_k: 1, any_seed: true, ..Params::default() }),
+    );
+    let mut run = |asks: &[(Vec<u32>, Reply)], once: bool, astray: bool| -> Result<(Vec<Vec<u32>>, [u64; 2], (u64, u64))> {
+        let before = e.lookup_stats();
+        e.count_checks(true, astray);
+        let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+        let mut s = Sched::new(step, slots).keeping(false);
+        s.heads_most(Some(k));
+        let got = match once {
+            true => replies_of(&mut s, asks, 0, 0)?,
+            false => asks.iter().map(|a| Ok(replies_of(&mut s, std::slice::from_ref(a), 0, 0)?.remove(0))).collect::<Result<_>>()?,
+        };
+        let n = s.stats.drafts;
+        drop(s);
+        let own = e.lookup_stats();
+        Ok((got, [n[1] + own.1 - before.1, n[2] + own.2 - before.2], e.count_checks(false, false)))
+    };
+    let mut fails = 0;
+    for (once, held) in [false, true].into_iter().zip(held).take(if prompts.len() > 1 { 2 } else { 1 }) {
+        let how = if once { "at once" } else { "alone" };
+        let ((_, [ran, kept], (asked, made)), (.., (all, astray))) = (run(&drawing, once, false)?, run(&drawing, once, true)?);
+        let seen = 2 * astray < all;
+        let ok = asked > 0 && made == asked && seen;
+        fails += !ok as usize;
+        println!(
+            "{} {case}: requests that draw and name no seed, {}: {made} of {asked} guesses checked by what they were drawn from ({ran} ran, {kept} kept); by the list beside each one's own, a fault: {astray} of {all}{}",
+            if ok { "PASS" } else { "FAIL" },
+            how,
+            if seen { " (seen)" } else { " (NOT seen)" }
+        );
+        let (want, (got, [ran, kept], (asked, made))) = (run(&plain, once, false)?.0, run(&likeliest, once, false)?);
+        let same = got.iter().zip(&want).filter(|(a, b)| a == b).count();
+        let word = match same == got.len() {
+            _ if asked == 0 || made != asked => "FAIL",
+            true => "PASS",
+            false if held => "FAIL",
+            false => "COUNTED",
+        };
+        fails += (word == "FAIL") as usize;
+        println!(
+            "{word} {case}: the same of each row's likeliest token alone (top-k 1), {how}: {same} of {} replies those at temperature 0 with no guess, {made} of {asked} guesses checked ({ran} ran, {kept} kept)",
+            got.len()
+        );
+    }
+    Ok(fails)
+}
+
 /// `usercheck CASE --lookup [--users N] [--tokens T]` (CASE `all`: every case of `LOOKUP_CASES`): the case's random model drafted by prompt lookup (src/draft.rs,
 /// `Dyn::set_lookup`), its greedy replies held to the model's own undrafted ones token for token: each prompt through the scheduler alone (each decode step a
 /// round of drafts where the lookup finds any, matches of one token on), then all at once (held with GLYD_ENGINE_BATCH_PREFILL=0, else counted). Where drafts ride in
@@ -255,7 +317,7 @@ fn drawn_as_with_no_drafts(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec
 ///
 /// With `By::Head` (`--draft K`, the cases of a joined head: `HEAD_CASES`): the model's own draft head, which follows every sequence of the steps (`Dyn::head_follows`), K guesses at most a sequence.
 /// The replies are held to those of the engine without its head; and what the head guesses beside others to what it guessed after the same tokens of a sequence alone, nine in ten of them the
-/// same at least (its passes' rows are in kernels of other shapes there, whose last bits part at a near tie of a random head).
+/// same at least (its passes' rows are in kernels of other shapes there, whose last bits part at a near tie of a random head). Then requests that draw and name no seed (`checked_beside_a_head`).
 pub(super) fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, by: By, dir: Option<&Path>) -> Result<()> {
     if case == "all" {
         let mut failed = Vec::new();
@@ -1405,6 +1467,9 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         println!("{word} {case}: its head's first guesses beside others: {same} of {of} the ones it made after the same tokens before");
     }
     drop(s);
+    if let By::Head(k) = who {
+        fails += checked_beside_a_head(case, &mut e, users, &prompts, k, &greedy, [own_bits, exact])?;
+    }
     if let (By::Head(k), Some(dir)) = (who, dir) {
         fails += after_scored_prompts(case, &mut e, &prompts, k, own_bits)?;
         fails += as_many_as_pay(case, dir, &mut e, &prompts, 0, [own_bits, exact])?;

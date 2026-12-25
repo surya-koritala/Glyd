@@ -766,11 +766,16 @@ __device__ __forceinline__ DrawList draw_list(unsigned long long* sh, int n, flo
     return l;
 }
 
-// One block of 1024 threads a draw. maxv: each head row's largest, tok: its token, the largest logit's (the head's own), which the draw's takes the place of.
-extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits, int V, const RowDraw* draws, const float* maxv, int* tok) {
+// What a draw cut its row to, for the check of a guess at its place (guesses.cu): the tokens left weigh `kept` together, and are those at the floor or above whose keys are `low` or more.
+struct DrawCut {
+    unsigned long long kept, low;
+};
+
+// One block of 1024 threads a draw. maxv: each head row's largest, tok: its token, the largest logit's (the head's own), which the draw's takes the place of. cuts: each draw's cut, or 0.
+extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits, int V, const RowDraw* draws, const float* maxv, int* tok, DrawCut* cuts) {
     __shared__ unsigned long long room[256 * 16];  // the first count, a lane's counters apart from the other lanes' (as topk64_f32's); then a list's keys, or a narrowing's bins
     __shared__ unsigned long long part[32][2];     // a warp's sums: the weight of the whole row, and of the tokens at the floor or above
-    __shared__ unsigned long long want, kept, list, lo, hi, before, upto, hit;
+    __shared__ unsigned long long want, kept, list, lo, hi, before, upto, hit, low;
     __shared__ unsigned n, held, tokens;           // tokens: of the order before lo's range
     __shared__ int task;                           // what is looked for next (0: nothing left, 1: the top-k's last token, 2: the top-p's, 3: the draw's)
     __shared__ float edge;
@@ -827,6 +832,8 @@ extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits
         n = in;
         held = 0;
         list = a;
+        low = 0;
+        if (cuts) cuts[blockIdx.x].kept = 0ull;
         kept = min(a, f);
         // (a top-k that takes every token that weighs takes no weight away)
         if (d.k > 0 && (unsigned)d.k < weigh) {
@@ -870,6 +877,10 @@ extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits
                 } else {
                     want = ((__umul64hi(d.point, kept) << 11) | ((d.point * kept) >> 53)) + 1;
                 }
+            }
+            if (cuts && (task == 3 || task == 0)) {
+                cuts[blockIdx.x].kept = task ? kept : 0ull;
+                cuts[blockIdx.x].low = low;
             }
             hit = 0;
         }
@@ -999,6 +1010,7 @@ extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits
         if (tid == 0) {
             if (doing == 1) list = upto;
             kept = min(kept, upto);
+            low = max(low, hit);
             task = doing == 1 && d.ps >= 0 ? 2 : 3;
         }
         __syncthreads();

@@ -67,7 +67,7 @@ impl KernBlockDraft {
         last: u32,
         rows: usize,
         (out, scores, sums): (u64, u64, u64),
-        drawn: (u64, u64),
+        drawn: (u64, u64, u64),
     ) -> Result<()> {
         if let Some(why) = pairs_refused(p) {
             return err(why);
@@ -77,6 +77,6 @@ impl KernBlockDraft {
         }
         let threads = p.rank.div_ceil(32) as u32 * 32;
         let (cs, rank, top) = (crate::kern::TOPK as i32, p.rank as i32, p.top as i32);
-        launch!(self.pairs, [1, 1, 1], [threads.max(p.top.div_ceil(32) as u32 * 32), 1, 1], s; cand, val, cs, h, before, after, vocab as i32, rank, top, last as i32, rows as i32, out, scores, sums, drawn.0, drawn.1)
+        launch!(self.pairs, [1, 1, 1], [threads.max(p.top.div_ceil(32) as u32 * 32), 1, 1], s; cand, val, cs, h, before, after, vocab as i32, rank, top, last as i32, rows as i32, out, scores, sums, drawn.0, drawn.1, drawn.2)
     }
 }

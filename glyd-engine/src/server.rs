@@ -9,7 +9,7 @@ use crate::conn::Conn;
 use crate::constrain::{Hold, Spec};
 use crate::conv::{Gen, Outcome, Request, Talk};
 use crate::ffi::{err, Error, Result};
-use crate::sampler::{fresh_seed, Dry, Lp, Params};
+use crate::sampler::{Dry, Lp, Params};
 use crate::sched::{Ev, ModelStep, Sched, Submit, Thinking};
 use crate::sched::{Finish, Reply};
 use crate::tok::Tok;
@@ -1393,10 +1393,7 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
     if let Some(x) = num(v, "repetition_penalty") {
         p.repetition_penalty = x as f32;
     }
-    p.seed = fresh_seed();
-    if let Some(x) = num(v, "seed").filter(|&x| x != -1.0) {
-        p.seed = x as i64 as u64;
-    }
+    p.seeded(num(v, "seed").filter(|&x| x != -1.0).map(|x| x as i64 as u64));
     p.logit_bias = logit_bias_of(v, usize::MAX).unwrap_or_default();
     if let Some(b) = v.get("ignore_eos").and_then(Value::as_bool) {
         r.ignore_eos = b;

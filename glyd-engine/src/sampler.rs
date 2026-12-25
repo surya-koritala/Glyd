@@ -250,12 +250,16 @@ pub struct Params {
     /// The request's own steps are plain ones, a token each: no drafted tokens checked in a round (src/draft.rs). Not a sampling parameter: how the reply is made,
     /// whose tokens are the same either way, greedy or drawn.
     pub no_draft: bool,
+    /// Neither the request nor the server named a seed: `seed` is a fresh one (`Params::seeded`). Such a reply's guesses are checked by the rule that keeps the most of them (`Sampler::by_ratio`), by
+    /// which its tokens are drawn from the model's rows as ever, but not by its seed's numbers alone.
+    pub any_seed: bool,
 }
 
 impl Default for Params {
     fn default() -> Params {
         Params {
             no_draft: false,
+            any_seed: false,
             prompt_logprobs: None,
             bad_words: Vec::new(),
             end_token: None,
@@ -638,6 +642,8 @@ unsafe impl crate::dev::Plain for Draw {}
 pub struct GuessDraws {
     /// The temperature and the cuts; of no row, and its number unused.
     pub draw: Draw,
+    /// What each guess is drawn from is kept, for a reply whose guesses are checked by it (`Sampler::by_ratio`).
+    pub ratio: bool,
     /// The position of the token that the first of `points` is for: those of the tokens after it follow.
     pub from: usize,
     pub points: Vec<u64>,
@@ -657,10 +663,55 @@ pub struct GuessAsk {
     /// Its numbers: `n` of the list's from `at` on.
     pub at: i32,
     pub n: i32,
+    /// Where what its guesses are drawn from is kept (`GuessList`), the first one's: -1, nowhere.
+    pub list: i32,
+    pub pad: i32,
 }
 
-// SAFETY: eight numbers of four bytes each: any bits are a value.
+// SAFETY: ten numbers of four bytes each: any bits are a value.
 unsafe impl crate::dev::Plain for GuessAsk {}
+
+/// What a guess was drawn from, as the kernels keep it on the GPU: the first `n` tokens of `id` with their weights, `sum` in all, and the one drawn.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GuessList {
+    pub n: i32,
+    pub tok: i32,
+    pub sum: u64,
+    pub w: [u64; crate::kern::TOPK],
+    pub id: [i32; crate::kern::TOPK],
+}
+
+// SAFETY: numbers alone with none of their bytes between them unused (two of 4 bytes, then 65 of 8, then 64 of 4): any bits are a value.
+unsafe impl crate::dev::Plain for GuessList {}
+
+/// A guess for the step to check by what it was drawn from, as the kernel reads it (kernels/guesses.cu): the step's draw of the token at its place, by its number among the step's draws; its `GuessList`'s
+/// place; the guess; the number that decides whether it is kept, and the one that a token in its place is drawn with.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuessCheck {
+    pub draw: i32,
+    pub list: i32,
+    pub guess: i32,
+    /// 0; the kernel makes it 1 where the rule decided over the guess, and not the step's own draw.
+    pub seen: i32,
+    pub coin: u64,
+    pub point: u64,
+}
+
+// SAFETY: four numbers of 4 bytes and two of 8, at multiples of their 8: any bits are a value.
+unsafe impl crate::dev::Plain for GuessCheck {}
+
+/// A guess in a row of the step to come that is to be checked by what it was drawn from (`ModelStep::check_guesses`): the slot of its sequence, which of the sequence's guesses it is (from 0 on), the
+/// token, the number that decides, and the one that a token in its place is drawn with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Checked {
+    pub slot: i32,
+    pub place: usize,
+    pub guess: u32,
+    pub coin: u64,
+    pub point: u64,
+}
 
 impl GuessDraws {
     /// Its ask, the numbers at `at` of the list; the guesses' temperature `heat` times the reply's own (a dial for measures: a guess drawn at a lower one is nearer the drafter's likeliest token).
@@ -675,6 +726,8 @@ impl GuessDraws {
             from: self.from as i32,
             at: at as i32,
             n: self.points.len() as i32,
+            list: -1,
+            pad: 0,
         }
     }
 }
@@ -875,6 +928,13 @@ pub fn generation_defaults_of(text: &str, mut p: Params) -> Params {
     p
 }
 
+impl Params {
+    /// The seed the request names, or with none a fresh one that nobody is held to (`any_seed`).
+    pub fn seeded(&mut self, named: Option<u64>) {
+        (self.seed, self.any_seed) = (named.unwrap_or_else(fresh_seed), named.is_none());
+    }
+}
+
 /// A seed for a request that gives none (so that a draw is not the same twice, as vLLM's are not): the clock, the process and a counter, mixed.
 pub fn fresh_seed() -> u64 {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -970,6 +1030,8 @@ pub struct Sampler {
     host: bool,
     /// `Params::drawn_by_the_step`.
     step_draws: bool,
+    /// The generator of what a drafter's guesses for the reply are checked with (`by_ratio`): none of its numbers is a draw's.
+    guesses: Rng,
     /// XTC's own generator (its chance, each step it is on), so that the draw's takes one number a token as it always has.
     xtc: Rng,
     /// Mirostat's largest surprise kept (2 tau at the start), moved after each draw toward the target.
@@ -1100,6 +1162,7 @@ impl Sampler {
         let ema = (p.adaptive_target as f64 / (1.0 - decay), 1.0 / (1.0 - decay));
         let (xtc, mu, host) = (Rng::new(p.seed ^ 0x5854_435F_5854_435F), 2.0 * p.mirostat_tau as f64, p.host_reason().is_some());
         let (rng, step_draws) = (Rng::new(p.seed), p.drawn_by_the_step());
+        let guesses = Rng::new(p.seed ^ 0x4755_4553_5345_535F);
         // (a reply whose thinking is followed and begins inside it has its grammar wait for the thinking to close: `server::thinking_of` gives a grammar's reply the
         // thinking to follow only so)
         let gate = match (&p.constraint, &p.thinking) {
@@ -1141,6 +1204,7 @@ impl Sampler {
             chain,
             host,
             step_draws,
+            guesses,
             xtc,
             mu,
             ema,
@@ -1437,13 +1501,27 @@ impl Sampler {
         }
     }
 
+    /// Whether the reply's guesses are checked by the rule that keeps the most of them (kernels/guesses.cu `check_guesses`): a guess drawn from the drafter's row is kept with the chance that the
+    /// model's row gives it over the drafter's, and a token drawn from what the model's row has over the drafter's stands in the place of one that is not. Each token is then as likely as in a reply with
+    /// no guesses, but the numbers of the seed no longer say which it is: so for a reply whose request names no seed (`Params::any_seed`). One that names it has the draw of its seed with guesses and
+    /// without. Where a step cannot check a guess so, it is kept where it is the token the row's own draw gives, which the guess was drawn to meet (`guess_draws`), for the one reply as for the other.
+    /// GLYD_ENGINE_GUESS_RATIO=0 in a development build: that for every reply.
+    pub fn by_ratio(&self) -> bool {
+        self.step_draws && self.p.any_seed && crate::dynamic::guesses_drawn() && crate::tune!("GLYD_ENGINE_GUESS_RATIO").as_deref() != Some("0")
+    }
+
+    /// A number (53 bits) that no draw of the reply takes, each time another: what decides over a guess, and draws the token in its place (`Checked`).
+    pub fn coin(&mut self) -> u64 {
+        self.guesses.u64() >> 11
+    }
+
     /// What a drafter's guesses at `n` of this request's next tokens are drawn with (`GuessDraws`), the first of them the token at `from`, which the draw `ahead` draws after the next one chooses. None
     /// for a request whose tokens a step does not draw by itself (`Params::drawn_by_the_step`): its guesses are the drafter's likeliest tokens.
     pub fn guess_draws(&self, from: usize, ahead: usize, n: usize) -> Option<GuessDraws> {
         let draw = Draw { point: 0, ..self.step_draw(0) };
         let mut rng = Rng(self.rng.0);
         (0..ahead).for_each(|_| _ = rng.u64());
-        self.step_draws.then(|| GuessDraws { draw, from, points: (0..n).map(|_| rng.u64() >> 11).collect() })
+        self.step_draws.then(|| GuessDraws { draw, ratio: self.by_ratio(), from, points: (0..n).map(|_| rng.u64() >> 11).collect() })
     }
 
     /// The token a step drew for this request (`step_draw`), held by the answer as one drawn here is.
@@ -1983,6 +2061,18 @@ pub mod emu {
     /// The token the step's kernel draws from a row (kernels/engine.cu `draw_rows`): what it computes, in the draw's order (the largest first, equal values by the smaller token).
     /// A value's tokens weigh the same; a place in the list is then a value and how many of its tokens come before.
     pub fn draw_of(row: &[f32], d: &Draw) -> u32 {
+        draw_and_cut(row, d).0
+    }
+
+    /// What a draw leaves of its row (kernels/engine.cu `DrawCut`): the tokens at the floor or above whose keys are `low` or more, which weigh `kept` together.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Cut {
+        pub kept: u64,
+        pub low: u64,
+    }
+
+    /// `draw_of`, and what the draw left of the row.
+    pub fn draw_and_cut(row: &[f32], d: &Draw) -> (u32, Cut) {
         let first = top(row)[0];
         let q = |x: f32| (x - first.1) / d.temperature;
         // (each value the row has, not -inf, in the draw's order: the value and its tokens, ascending)
@@ -1991,33 +2081,114 @@ pub mod emu {
             values.entry(std::cmp::Reverse(key32(x))).or_insert((x, Vec::new())).1.push(t as u32);
         }
         // the first token at which the list holds `want` of the count or of the weight: the weight up to and with it, and the token
-        let find = |by_count: bool, want: u64| -> Option<(u64, u32)> {
+        let find = |by_count: bool, want: u64| -> Option<(u64, u64, u32)> {
             let (mut n, mut w) = (0u64, 0u64);
             for (x, toks) in values.values() {
                 let (c, each) = (toks.len() as u64, weight(q(*x)));
                 if (if by_count { n + c } else { w + c * each }) >= want {
                     let j = if by_count { want - n } else { (want - w).div_ceil(each) };
-                    return Some((w + j * each, toks[j as usize - 1]));
+                    let t = toks[j as usize - 1];
+                    return Some((w + j * each, key(*x, t), t));
                 }
                 (n, w) = (n + c, w + c * each);
             }
             None
         };
         let sum = |keep: &dyn Fn(f32) -> bool| values.values().filter(|v| keep(v.0)).map(|v| v.1.len() as u64 * weight(q(v.0))).sum::<u64>();
-        let mut list = sum(&|_| true);
+        let (mut list, mut low) = (sum(&|_| true), 0);
         if d.top_k > 0 {
-            list = find(true, d.top_k as u64).map_or(list, |x| x.0);
+            (list, low) = find(true, d.top_k as u64).map_or((list, low), |x| (x.0, x.1));
         }
         let mut kept = list.min(sum(&|x| q(x) >= d.floor));
         if d.shift >= 0 && list > 0 {
             let x = d.share as u128 * list as u128;
             let cut = if d.shift < 128 { (x + (1u128 << d.shift) - 1) >> d.shift } else { (x > 0) as u128 };
-            kept = kept.min(find(false, (cut as u64).max(1)).map_or(list, |x| x.0));
+            let end = find(false, (cut as u64).max(1));
+            kept = kept.min(end.map_or(list, |x| x.0));
+            low = low.max(end.map_or(0, |x| x.1));
         }
         if kept == 0 {
-            return first.0;
+            return (first.0, Cut::default());
         }
-        find(false, ((d.point as u128 * kept as u128) >> 53) as u64 + 1).map_or(first.0, |x| x.1)
+        (find(false, ((d.point as u128 * kept as u128) >> 53) as u64 + 1).map_or(first.0, |x| x.2), Cut { kept, low })
+    }
+
+    /// The parts of a guess's check in whole numbers (kernels/guesses.cu `check_guesses`), of the model's row as its draw cuts it and of what the guess was drawn from.
+    pub struct Parts {
+        /// Of each token that the guess was drawn among: the token, its weight there, its weight in the model's cut row, and how much of that is covered.
+        pub of: Vec<(u32, u64, u64, u64)>,
+        /// What those of the first weights weigh together, and the model's cut row.
+        pub sum: u64,
+        pub kept: u64,
+    }
+
+    impl Parts {
+        /// What the token `t` of `row` weighs as the draw `d` cuts it.
+        pub fn weight(row: &[f32], d: &Draw, cut: &Cut, max: f32, t: u32) -> u64 {
+            let x = row.get(t as usize).copied().unwrap_or(f32::NEG_INFINITY);
+            let q = (x - max) / d.temperature;
+            if x > f32::NEG_INFINITY && key(x, t) >= cut.low && q >= d.floor {
+                weight(q)
+            } else {
+                0
+            }
+        }
+
+        pub fn new(row: &[f32], d: &Draw, cut: &Cut, list: &[(u32, u64)]) -> Parts {
+            let (sum, max) = (list.iter().map(|x| x.1).sum::<u64>(), top(row)[0].1);
+            let of = list.iter().map(|&(t, v)| {
+                let w = Parts::weight(row, d, cut, max, t);
+                (t, v, w, w.min((v as f64 * (cut.kept as f64 / sum as f64)) as u64))
+            });
+            Parts { of: of.collect(), sum, kept: cut.kept }
+        }
+
+        /// Of the 2^53 numbers that decide over the `i`th token as the guess, those below this one keep it.
+        pub fn keeps(&self, i: usize) -> f64 {
+            let (_, v, _, m) = self.of[i];
+            if v == 0 {
+                return 0.0;
+            }
+            (m as f64 * self.sum as f64) / (v as f64 * self.kept as f64) * 9007199254740992.0
+        }
+
+        /// What is not covered of the model's cut row: the weight that a token is drawn from in the place of a guess that is not kept.
+        pub fn left(&self) -> u64 {
+            self.kept - self.of.iter().map(|x| x.3).sum::<u64>()
+        }
+
+        /// That weight as the kernel goes through it, each token with its own: those the guess was drawn among, then the others, by what is left of their numbers by 1,024 and then by the numbers.
+        pub fn rest(&self, row: &[f32], d: &Draw, cut: &Cut) -> Vec<(u32, u64)> {
+            let max = top(row)[0].1;
+            let mut others: Vec<u32> = (0..row.len() as u32).filter(|t| self.of.iter().all(|x| x.0 != *t)).collect();
+            others.sort_by_key(|t| (t % 1024, *t));
+            let own = self.of.iter().map(|x| (x.0, x.2 - x.3));
+            own.chain(others.into_iter().map(|t| (t, Parts::weight(row, d, cut, max, t)))).collect()
+        }
+    }
+
+    /// The token at the place of the guess `guess`, drawn as the `at`th of `list`, as the kernel makes it: `d` the step's draw there, `coin` the number that decides, `point` the one
+    /// that a token in the guess's place is drawn with.
+    pub fn check_of(row: &[f32], d: &Draw, list: &[(u32, u64)], at: usize, (coin, point): (u64, u64)) -> u32 {
+        let (tok, cut) = draw_and_cut(row, d);
+        if list.iter().all(|x| x.1 == 0) || cut.kept == 0 {
+            return tok;
+        }
+        let p = Parts::new(row, d, &cut, list);
+        if (coin as f64) < p.keeps(at) {
+            return list[at].0;
+        }
+        let left = p.left();
+        if left == 0 {
+            return tok;
+        }
+        let r = ((point as u128 * left as u128) >> 53) as u64;
+        let mut acc = 0u64;
+        let hit = p.rest(row, d, &cut).into_iter().find(|x| {
+            acc += x.1;
+            acc > r
+        });
+        hit.map_or(tok, |x| x.0)
     }
 
     /// The guess the kernels draw from a drafter's row (kernels/guesses.cu): its `TOPK` largest logits cut as the ask says and `point` landed on what is left; with the tokens left, their weights, and the
@@ -2040,6 +2211,9 @@ pub mod emu {
             list.truncate(end.map_or(list.len(), |i| i + 1));
         }
         let kept: u64 = list.iter().map(|x| x.1).sum();
+        if kept == 0 {
+            return (list, 0);
+        }
         let r = ((point as u128 * kept as u128) >> 53) as u64;
         let mut acc = 0u64;
         let at = list.iter().position(|x| {
@@ -2102,6 +2276,93 @@ mod tests {
             x ^= x << 17;
             x
         }
+    }
+
+    /// A guess checked by what it was drawn from leaves every token its own chance: over small rows, however the model's row is cut and whatever the guess was drawn from, all the ways that a token can come
+    /// out are added up, the guesses each with their chance, kept and not, and each token's sum is its share of the model's cut row, to rounding. A guess that the model's cut leaves out is never kept.
+    /// Fault: with the token that takes the place of a guess drawn from the model's row itself, and not from what it has over the other, the sums are others, by far.
+    #[test]
+    fn a_checked_guess_leaves_each_token_its_chance() {
+        let mut next = xorshift(0x2026_1225_0000_0007);
+        let mut noise = |n: usize, by: f32| (0..n).map(|_| ((next() >> 40) as f32 / 16_777_216.0 - 0.5) * by).collect::<Vec<f32>>();
+        let (mut cases, mut barred, mut seen) = (0, 0, 0);
+        for (vocab, near) in [(16, 0.3), (72, 1.0), (72, 8.0), (2056, 3.0)] {
+            let row = noise(vocab, 9.0);
+            // (the drafter's row: the model's with other noise on it, from nearly the same to nothing of it)
+            let its: Vec<f32> = row.iter().zip(noise(vocab, near)).map(|(x, y)| if near > 4.0 { y } else { x + y }).collect();
+            for (temperature, top_k, top_p, min_p) in
+                [(1.0, 0, 1.0, 0.0), (0.7, 5, 1.0, 0.0), (1.3, 0, 0.8, 0.0), (1.0, 12, 0.9, 0.05), (2.5, 0, 1.0, 0.0), (0.05, 0, 0.99, 0.0)]
+            {
+                let s = Sampler::new(Params { temperature, top_k, top_p, min_p, ..Params::default() }, &[]);
+                let d = s.step_draw(0);
+                let ask = GuessDraws { draw: d, ratio: true, from: 0, points: vec![0] }.ask(0, 1.0);
+                let (list, _) = emu::guess_of(&its, &ask, 0);
+                let (_, cut) = emu::draw_and_cut(&row, &d);
+                let p = emu::Parts::new(&row, &d, &cut, &list);
+                let (rest, left) = (p.rest(&row, &d, &cut), p.left());
+                assert_eq!(rest.iter().map(|x| x.1).sum::<u64>(), left, "what is drawn from in a guess's place weighs what is not covered");
+                let two53 = 9007199254740992.0;
+                let (mut out, mut wrong, mut lost) = (vec![0f64; vocab], vec![0f64; vocab], 0.0);
+                for (i, &(t, v, w, _)) in p.of.iter().enumerate() {
+                    let (drawn, kept) = (v as f64 / p.sum as f64, (p.keeps(i) / two53).min(1.0));
+                    assert!(w > 0 || kept == 0.0, "a guess the model's row has no weight for is kept");
+                    barred += (w == 0) as usize;
+                    out[t as usize] += drawn * kept;
+                    lost += drawn * (1.0 - kept);
+                }
+                wrong.copy_from_slice(&out);
+                let max = emu::top(&row)[0].1;
+                let own = |t: usize| emu::Parts::weight(&row, &d, &cut, max, t as u32) as f64 / cut.kept as f64;
+                rest.iter().filter(|_| left > 0).for_each(|x| out[x.0 as usize] += lost * x.1 as f64 / left as f64);
+                (0..vocab).for_each(|t| wrong[t] += lost * own(t));
+                let apart = |x: &[f64]| (0..vocab).map(|t| (x[t] - own(t)).abs()).fold(0.0, f64::max);
+                assert!(apart(&out) < 1e-9, "{vocab} tokens, {near} apart, {temperature} {top_k} {top_p} {min_p}: a chance {} off", apart(&out));
+                seen += (apart(&wrong) > 1e-3) as usize;
+                cases += 1;
+                // (and the token by the numbers themselves: at both ends of what keeps a guess, and at both ends of each token's part of the rest)
+                for (i, x) in p.of.iter().enumerate().step_by(if vocab > 100 { 13 } else { 3 }) {
+                    let edge = p.keeps(i).ceil() as u64;
+                    if edge > 0 {
+                        assert_eq!(emu::check_of(&row, &d, &list, i, (edge - 1, 0)), x.0);
+                    }
+                    if edge < 1 << 53 && left > 0 {
+                        let mut acc = 0u64;
+                        for &(t, w) in rest.iter().filter(|x| x.1 > left >> 40) {
+                            // (the least number whose place in the rest is this token's first)
+                            let before: u64 = rest.iter().take_while(|y| y.0 != t).map(|y| y.1).sum();
+                            let point = (((before as u128) << 53).div_ceil(left as u128)) as u64;
+                            assert_eq!(emu::check_of(&row, &d, &list, i, (edge, point)), t, "{w} of {left}");
+                            acc += 1;
+                            if acc > 5 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases == 24 && barred > 20 && seen > 8, "{cases} cases, {barred} guesses the model's cut leaves out, the fault seen in {seen}");
+    }
+
+    /// A reply's guesses are checked by the ratio only where its request names no seed and its draws turn on the rows alone. They are drawn with the numbers of its draws, whichever rule checks them; the
+    /// numbers they are checked with are none of those, and others each time.
+    #[test]
+    fn a_seed_named_keeps_its_draws() {
+        let of = |named: Option<u64>, penalty: f32| {
+            let mut p = Params { temperature: 1.0, presence_penalty: penalty, ..Params::default() };
+            p.seeded(named);
+            Sampler::new(p, &[])
+        };
+        let (named, mut any, changed) = (of(Some(7), 0.0), of(None, 0.0), of(None, 0.5));
+        assert_eq!((named.by_ratio(), any.by_ratio(), changed.by_ratio()), (false, true, false));
+        let draws = |s: &Sampler| (0..4).map(|k| s.step_draw(k).point).collect::<Vec<_>>();
+        let own = draws(&named);
+        assert_eq!(named.guess_draws(9, 1, 3).map(|g| (g.ratio, g.from, g.points)), Some((false, 9, own[1..].to_vec())));
+        let own = draws(&any);
+        let coins: Vec<u64> = (0..64).map(|_| any.coin()).collect();
+        assert!(coins.iter().enumerate().all(|(i, x)| !own.contains(x) && !coins[..i].contains(x)));
+        assert_eq!(any.guess_draws(9, 0, 4).map(|g| (g.ratio, g.points)), Some((true, own)));
+        assert_eq!(changed.guess_draws(9, 0, 4), None);
     }
 
     /// A weight is exp(q) to within its float's rounding (4e-7 of it) and a unit of 2^-40 of the largest's, at the floats from -32 to 0 (every 61st, each k's boundaries on the

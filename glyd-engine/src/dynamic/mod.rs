@@ -3927,7 +3927,7 @@ impl Dyn {
         let kblock = draft.as_ref().map(|x| block::BlockRun::new(&dev, &x.p.d)).transpose()?.flatten();
         // (a round of one sequence: as many guesses in a pass as a block has. A head that follows a server's sequences has room for theirs, `Dyn::follow_room`)
         let guesses = |x: &Draft| block::front(&x.p.d).map_or(1, |f| f.0);
-        let drawn = draft.as_ref().map(|x| drawn::Drawn::new(&x.p.d, guesses(x), x.k)).transpose()?.flatten();
+        let drawn = draft.as_ref().map(|x| drawn::Drawn::new(&x.p.d, (guesses(x), x.k + 1), x.k, 1)).transpose()?.flatten();
         let moe_inv = Buf::zeroed(ch * 32 * 4)?;
         let moes = || d.layers.iter().flatten().filter_map(|op| if let Op::Moe(m) = op { Some(m) } else { None });
         let ngram = d.layers.iter().flatten().any(|op| matches!(op, Op::NgramRows(_)));
@@ -7092,7 +7092,7 @@ impl Dyn {
     }
 
     /// The model's pass of a round over `seq`, the last token and the guesses after it: those it keeps and its own token behind them. The draft model goes on from the state after the last one kept.
-    fn round_checked(&mut self, dr: &Draft, seq: &[u32], sampler: Option<&mut crate::sampler::Sampler>) -> Result<Vec<u32>> {
+    fn round_checked(&mut self, dr: &Draft, seq: &[u32], mut sampler: Option<&mut crate::sampler::Sampler>) -> Result<Vec<u32>> {
         let n0 = self.n;
         let n = seq.len();
         let pos: Vec<i32> = (0..n).map(|i| (n0 + i) as i32).collect();
@@ -7111,7 +7111,10 @@ impl Dyn {
         let big: Vec<u32> = unsafe { std::slice::from_raw_parts(self.host.ptr as *const i32, n) }.iter().map(|&t| t as u32).collect();
         // (the pass's n head rows: each draft's check made of its row on the GPU)
         self.cands.fresh(n);
-        let (out, kept) = accept(seq, &big, &mut crate::sched::Step(self), sampler)?;
+        let (out, kept) = match self.round_tokens(seq, sampler.as_deref_mut())? {
+            Some(made) => made,
+            None => accept(seq, &big, &mut crate::sched::Step(self), sampler)?,
+        };
         // SAFETY: h holds the n rows' final hidden states.
         unsafe { self.kern.copy_row(self.dev.stream, self.big.slot(Slot::H), kept as i32, self.big.d.hidden as i32, dr.p.slot(Slot::Hid))? };
         self.n = n0 + kept + 1;
@@ -7137,7 +7140,7 @@ impl Dyn {
             unsafe {
                 self.embed(&[t])?;
                 self.forward(&dr.p, 1, (dr.pos.ptr, dr.pos.ptr + 4), 1)?;
-                self.draw_guesses(dr, &[(self.seq, n0 + seq.len(), 0)], 0)?;
+                self.draw_guesses(dr, &[drawn::Guess { slot: self.seq, token: n0 + seq.len(), row: 0, nth: Some(seq.len() - 1), many: 1 }], 0)?;
                 copy_d2h_async(self.host.ptr, dr.p.tok.ptr, 4, self.dev.stream)?;
             }
             self.dev.sync()?;
@@ -7154,7 +7157,8 @@ impl Dyn {
 /// as the draw sees it after the tokens before), and a draft is kept where it is the token drawn. So a request's seed gives the tokens it gives with no drafts, whether it runs alone or beside others.
 ///
 /// A draft that is one fixed token (one that followed before: prompt lookup's) is kept with the probability the draw gives it. A drafter's own for a reply that draws are draws too, each from its row with
-/// the number this draw takes (`sampler::GuessDraws`), so that more of them are the token drawn here; what is drawn is the same with them and without.
+/// the number this draw takes (`sampler::GuessDraws`), so that more of them are the token drawn here; what is drawn is the same with them and without. (Those of a reply that no seed was named for are
+/// checked by what they were drawn from, on the GPU: `Dyn::round_tokens`.)
 pub(crate) fn accept(seq: &[u32], big: &[u32], rows: &mut dyn crate::sched::Rows, sampler: Option<&mut crate::sampler::Sampler>) -> Result<(Vec<u32>, usize)> {
     let drafts = &seq[1..];
     let Some(sm) = sampler else {

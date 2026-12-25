@@ -31,12 +31,14 @@ pub use short_conv::{KernShortConv, SHORT_CONV_TAPS};
 pub use steps::{lists, RowKern, Rows};
 
 use crate::dev::{copy_h2d_async, ArgsOf, Buf, ByArgs, Dev, Pinned, Typed};
-use crate::ffi::{Result, Stream};
+use crate::ffi::{err, Result, Stream};
 use crate::launch;
 use crate::sampler::{Query, Resolved};
 
 /// Candidates the sampling kernel returns for a row of logits (kernels/engine.cu).
 pub const TOPK: usize = 64;
+/// The most logits of a row that `Kern::check_guesses` reads: as many as a block's threads have threads.
+pub const CHECKED_ROW: usize = 1024 * 1024;
 
 /// The bytes of a query's bins (`Kern::draw_bins`): 256 counts (u32), then 256 weights, least keys and greatest keys (u64).
 pub const DRAW_BINS_BYTES: usize = 256 * (4 + 8 * 3);
@@ -168,6 +170,7 @@ pub struct Kern {
     draw_weight_sums: crate::kt::draw_weight_sums,
     draw_rows: crate::kt::draw_rows,
     guess_rows: crate::kt::guess_rows,
+    check_guesses: crate::kt::check_guesses,
     kv12_rows: crate::kt::kv12_rows,
     row_tables: crate::kt::row_tables,
     swap_copy: crate::kt::swap_copy,
@@ -211,6 +214,7 @@ impl Kern {
             draw_weight_sums: dev.typed()?,
             draw_rows: dev.typed()?,
             guess_rows: dev.typed()?,
+            check_guesses: dev.typed()?,
             kv12_rows: dev.typed()?,
             row_tables: dev.typed()?,
             swap_copy: dev.typed()?,
@@ -665,16 +669,40 @@ impl Kern {
     ///
     /// # Safety
     /// As `copy_row`; `draws` holds `n` of them, each row one that `logits`, `maxv` and `tok` hold, and no two of one row.
-    pub unsafe fn draw_rows(&self, s: Stream, logits: u64, v: usize, draws: u64, n: usize, maxv: u64, tok: u64) -> Result<()> {
+    pub unsafe fn draw_rows(&self, s: Stream, logits: u64, v: usize, draws: u64, n: usize, (maxv, tok): (u64, u64), cuts: u64) -> Result<()> {
         if !v.is_multiple_of(8) || n == 0 {
             return crate::ffi::err(format!("the draws of {n} rows of {v} logits: not supported"));
         }
-        launch!(self.draw_rows, [n as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, draws, maxv, tok)
+        launch!(self.draw_rows, [n as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, draws, maxv, tok, cuts)
+    }
+
+    /// The guesses at `n` of the rows whose draws `draw_rows` made last (`draws`, and its `cuts`) checked by what they were drawn from, behind those draws (the check_guesses kernel): each row's token is then
+    /// its guess, or is drawn from what the row has over what the guess was drawn from. `checks`: a `sampler::GuessCheck` each; `lists`: the `sampler::GuessList` they name.
+    ///
+    /// # Safety
+    /// As `draw_rows`, whose lists these are; `checks` holds n, each of a draw and a list that are there.
+    pub unsafe fn check_guesses(
+        &self,
+        s: Stream,
+        (logits, v): (u64, usize),
+        (draws, cuts): (u64, u64),
+        (checks, lists): (u64, u64),
+        n: usize,
+        (maxv, tok): (u64, u64),
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        if v > CHECKED_ROW {
+            return err(format!("guesses checked by a row of {v} logits, where the kernel reads {CHECKED_ROW}"));
+        }
+        launch!(self.check_guesses, [n as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, draws, cuts, checks, lists, maxv, tok)
     }
 
     /// The guesses of `n` sequences drawn behind a pass of a drafter (the guess_rows kernel): each at the row that `src` names as `step_ids` reads it (0: sequence i's is row i), among the row's candidates
     /// `cand` and `val` (`topk_rows`), by its ask (`asks`, a `sampler::GuessAsk` each) with the number in `points` that is for the token `guess` + 2 after its position in `pos` (0: for its first number's).
-    /// Into `tok`, in the place of the row's largest, and `sums` (f64; 0: not kept) 1 over the guess's share of what it was drawn from.
+    /// Into `tok`, in the place of the row's largest, and `sums` (f64; 0: not kept) 1 over the guess's share of what it was drawn from; and what that was into `lists` (a `sampler::GuessList` each; 0: none),
+    /// at the place that the ask names.
     ///
     /// # Safety
     /// The lists hold n sequences on the device and the numbers their asks name; `cand` and `val` `TOPK` for every row named, `tok` and `sums` a value.
@@ -688,11 +716,12 @@ impl Kern {
         (pos, guess): (u64, usize),
         n: usize,
         (tok, sums): (u64, u64),
+        lists: u64,
     ) -> Result<()> {
         if n == 0 {
             return Ok(());
         }
-        launch!(self.guess_rows, [n as u32, 1, 1], [TOPK as u32, 1, 1], s; cand, val, src, asks, points, pos, guess as i32, tok, sums)
+        launch!(self.guess_rows, [n as u32, 1, 1], [TOPK as u32, 1, 1], s; cand, val, src, asks, points, pos, guess as i32, tok, sums, lists)
     }
 
     /// A query's bins of the row of `v` at `row` (floats: logits, or W's), into `out` (`DRAW_BINS_BYTES`: 256 counts, u32, then 256 weights, least and greatest keys, u64).
