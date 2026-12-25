@@ -33,6 +33,8 @@ pub(crate) struct KernV4 {
     pub(crate) attn_scores: crate::kt::v4_attn_scores,
     pub(crate) attn_soft: crate::kt::v4_attn_soft,
     pub(crate) attn_out: crate::kt::v4_attn_out,
+    /// The attention in tiles, on the GPUs that take it (src/kern/mla_tiles.rs), in place of the three above.
+    pub(crate) tiles: Option<crate::kern::mla_tiles::MlaTiles>,
     pub(crate) ogather: crate::kt::v4_ogather,
     pub(crate) idx_keys: crate::kt::v4_idx_keys,
 }
@@ -52,6 +54,7 @@ impl KernV4 {
             attn_scores: dev.typed()?,
             attn_soft: dev.typed()?,
             attn_out: dev.typed()?,
+            tiles: crate::kern::mla_tiles::MlaTiles::load(dev)?,
             ogather: dev.typed()?,
             idx_keys: dev.typed()?,
         })

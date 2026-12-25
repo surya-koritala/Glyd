@@ -30,8 +30,8 @@ template <int D, int HV, int RG, int KT, bool QS, bool PARTS = false>
 __device__ __forceinline__ void attn_tile_t(const AttnArgs& a, const TileRows& at_rows) {
     constexpr int ST = PT_ST;
     constexpr int KS = D + 8, C8 = D / 8, KW = KT / HV, NK = KW / 8, NW = RG * HV, NT = 32 * NW, DV = D / HV, PS = KT + 8, BM = 16 * RG, NB = KT / 16;
-    constexpr int NF = NT < 16 * C8 ? NT : 16 * C8, STEP = NF / C8;  // the threads that copy, and the keys they copy at once
-    static_assert(NF % C8 == 0 && 16 % STEP == 0, "a copy's threads take whole keys");
+    constexpr int KC = NT / C8, STEP = KC >= 16 ? 16 : KC >= 8 ? 8 : KC >= 4 ? 4 : KC >= 2 ? 2 : 1, NF = STEP * C8;  // the keys that the threads copy at once, and the threads that do
+    static_assert(NF <= NT, "a copy's threads take whole keys");
     static_assert(pt_smem(D, HV, RG, KT, QS) <= 232448, "a block's shared memory");
     // a warp keeps a row's sum in parts of 16 keys of a tile where a head's width has forms of one warp a group and of two (256): added in the same order, they are the same bits
     constexpr int NS = D == 256 ? KW / 16 : 1;

@@ -74,7 +74,7 @@ struct Form {
 }
 
 /// The forms' shapes (kernels/step_attn.cu): a head's width, the warps that share 16 rows, how many times 16 rows a block has, and the keys of a tile.
-const FORMS: [(u32, u32, u32, u32); 4] = [(64, 1, 4, 64), (128, 1, 4, 32), (256, 2, 2, 32), (512, 4, 2, 32)];
+const FORMS: [(u32, u32, u32, u32); 5] = [(64, 1, 4, 64), (128, 1, 4, 32), (192, 1, 4, 32), (256, 2, 2, 32), (512, 4, 2, 32)];
 
 /// The forms, loaded where a GPU takes them.
 pub(crate) struct StepTiles {
@@ -103,6 +103,7 @@ impl StepTiles {
         let kernels = [
             dev.by_args::<crate::kt::attn_step_64>()?,
             dev.by_args::<crate::kt::attn_step_128>()?,
+            dev.by_args::<crate::kt::attn_step_192>()?,
             dev.by_args::<crate::kt::attn_step_256>()?,
             dev.by_args::<crate::kt::attn_step_512>()?,
         ];
@@ -117,10 +118,11 @@ impl StepTiles {
         Ok(StepTiles { forms, merge: dev.typed()? })
     }
 
-    /// The form of an attention: by its shape alone. None for one that reads its keys by a mask, a bias or a window on both sides, whose values are narrower than its heads or whose scores are rounded to
+    /// The form of an attention: by its shape alone. None for one that reads its keys by a mask, a bias or a window on both sides or whose scores are rounded to
     /// bf16, and for heads of other widths or numbers.
     fn form(&self, a: &AttnArgs) -> Option<&Form> {
-        let plain = a.pick == 0 && a.rel == 0 && a.pbias == 0 && a.two == 0 && a.sbf16 == 0 && (a.dv == 0 || a.dv == a.d) && a.S as usize >= PLACES;
+        let plain =
+            a.pick == 0 && a.rel == 0 && a.pbias == 0 && a.two == 0 && a.sbf16 == 0 && (a.dv == 0 || a.dv == a.d || a.gate == 0) && a.S as usize >= PLACES;
         let heads = a.nq / a.nk;
         self.forms.iter().find(|f| f.d == a.d && plain && (FEWEST_HEADS..=f.rows).contains(&heads))
     }
@@ -152,11 +154,12 @@ impl StepTiles {
 
 /// attncheck's shapes: what, a head's width, the query heads, the key heads, the window, the soft-cap, whether there is a sink a query head and whether there is a gate.
 #[cfg(feature = "dev")]
-const SHAPES: [(&str, usize, usize, usize, usize, f32, bool, bool); 6] = [
+const SHAPES: [(&str, usize, usize, usize, usize, f32, bool, bool); 7] = [
     ("32 query heads of 128 over 2", 128, 32, 2, 0, 0.0, false, false),
     ("20 query heads of 64 over 4, a sink each", 64, 20, 4, 0, 0.0, true, false),
     ("20 query heads of 64 over 4, a window of 1,024, a sink each", 64, 20, 4, 1_024, 0.0, true, false),
     ("32 query heads of 128 over 2, a window of 4,000, gated", 128, 32, 2, 4_000, 0.0, false, true),
+    ("64 query heads of 192 over 4, a window of 128, a sink each", 192, 64, 4, 128, 0.0, true, false),
     ("8 query heads of 256 over 2, scores capped at 5", 256, 8, 2, 0, 5.0, false, false),
     ("16 query heads of 512 over 2", 512, 16, 2, 0, 0.0, false, false),
 ];

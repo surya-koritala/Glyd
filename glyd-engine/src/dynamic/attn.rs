@@ -1463,11 +1463,16 @@ impl Dyn {
     }
 
     /// `run`, the launch of attention `a` for `n` rows; a development build says the kernels it launched where it says the products' (GLYD_ENGINE_NAME_PRODUCTS).
-    #[cfg_attr(not(feature = "dev"), allow(unused_variables))]
     fn attn_named(&self, a: &AttnOp, n: usize, run: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.read_named(|| format!("attention of {} heads of {} over {}", a.nq, a.d, a.nk), n, run)
+    }
+
+    /// `attn_named` of any attention, by its name.
+    #[cfg_attr(not(feature = "dev"), allow(unused_variables))]
+    pub(super) fn read_named(&self, what: impl FnOnce() -> String, n: usize, run: impl FnOnce() -> Result<()>) -> Result<()> {
         #[cfg(feature = "dev")]
         if self.products.named() {
-            return self.launches_named(&format!("attention of {} heads of {} over {}", a.nq, a.d, a.nk), n, run);
+            return self.launches_named(&what(), n, run);
         }
         run()
     }
@@ -2087,6 +2092,7 @@ pub fn check() -> Result<bool> {
     }
     ok &= crate::kern::prompt_attn::check(&dev, &mut k, &lib, &mut rnd)?;
     ok &= crate::kern::step_attn::check(&dev, &mut rnd)?;
+    ok &= crate::kern::mla_tiles::check(&dev, &mut rnd)?;
     println!("{}", if ok { "all of the attention kind's kernels within their bounds" } else { "an attention kernel past its bound" });
     Ok(ok)
 }

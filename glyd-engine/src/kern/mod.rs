@@ -6,6 +6,7 @@ pub mod gemma4;
 pub mod glm;
 pub mod lora;
 pub mod mamba2;
+pub(crate) mod mla_tiles;
 pub(crate) mod picks;
 pub(crate) mod prompt_attn;
 pub mod qwen35;

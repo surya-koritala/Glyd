@@ -44,14 +44,17 @@ __device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots,
     extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit) { attn_step_t<D, HV, RG, KT, QS>(a, slots, unit); }
 ATTN_STEP(64, 64, 1, 4, 64, false)
 ATTN_STEP(128, 128, 1, 4, 32, false)
+ATTN_STEP(192, 192, 1, 4, 32, false)
 ATTN_STEP(256, 256, 2, 2, 32, false)
 ATTN_STEP(512, 512, 4, 2, 32, false)
 
 // The parts of each row added in the order of their keys, each times 2^(its largest score less the largest of all), over the probabilities' sums added likewise, with a sink's share; then the gate
-// where there is one. Block (row, query head), a thread a channel. A row of no keys (a graph's padding) is zeros, as attn_merge gives it.
+// where there is one. Block (row, query head), a thread a channel; values narrower than the head (`dv`; the cache holds zeros past them) are its first ones, which no gate follows. A row of no keys (a graph's
+// padding) is zeros, as attn_merge gives it.
 extern "C" __global__ void attn_step_merge(const __grid_constant__ AttnArgs a, int unit, int places) {
     constexpr int MOST = 16;  // (src/kern/step_attn.rs `PLACES`)
-    const int D = a.d, t = blockIdx.x, h = blockIdx.y, d = threadIdx.x, p = a.kpos[t], u = sa_unit(p, unit);
+    const int D = a.d, DV = at_dv(a), t = blockIdx.x, h = blockIdx.y, d = threadIdx.x, p = a.kpos[t], u = sa_unit(p, unit);
+    if (d >= DV) return;
     const float* parts = a.part + ((size_t)t * a.nq + h) * a.S * (D + 2);
     const int s0 = p >= 0 && a.window > 0 ? max(0, p - a.window + 1) / u : 0, n = p < 0 ? 0 : p / u - s0 + 1;
     float v[MOST];
@@ -78,5 +81,5 @@ extern "C" __global__ void attn_step_merge(const __grid_constant__ AttnArgs a, i
         }
     if (mx > -INFINITY) l += at_sink(a, t, h, mx);
     const float o = l > 0.f ? acc / l : 0.f;
-    a.out[(size_t)t * a.os + h * D + d] = a.gate ? f2b(at_gated(a, b2f(f2b(o)), t, h, d)) : f2b(o);
+    a.out[(size_t)t * a.os + h * DV + d] = a.gate ? f2b(at_gated(a, b2f(f2b(o)), t, h, d)) : f2b(o);
 }

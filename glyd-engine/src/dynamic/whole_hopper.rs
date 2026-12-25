@@ -2,7 +2,7 @@
 //! do exact replies. Each rule is said and tested where it is made; here is that none of them is missing one of the two.
 
 use crate::fold::gpu_code;
-use crate::kern::{causal_conv, mamba2, prompt_attn, qwen35, small_linear, step_attn};
+use crate::kern::{causal_conv, mamba2, mla_tiles, prompt_attn, qwen35, small_linear, step_attn};
 
 /// A GPU: its compute capability, processors and name.
 type Gpu = ((i32, i32), i32, &'static str);
@@ -18,7 +18,7 @@ fn code((cc, _, name): Gpu) -> i64 {
     gpu_code(cc, name)
 }
 
-const PARTS: [Part; 15] = [
+const PARTS: [Part; 16] = [
     Part { name: "the products of 1 to 16 rows by a shared tile", takes: |(cc, sms, _)| crate::skinny::first_measured(cc, sms), also: &[] },
     Part { name: "the products of a step's 17 to 64 rows, and of a prompt's many", takes: |(cc, sms, _)| crate::dense_hopper::measured(cc, sms), also: &[] },
     Part { name: "the experts' products of many rows", takes: |g| crate::experts_hopper::rows_of(code(g), g.1.into()).is_some(), also: &[] },
@@ -36,6 +36,7 @@ const PARTS: [Part; 15] = [
         also: &["NVIDIA L4", "NVIDIA GeForce RTX 4080 SUPER", "NVIDIA L40S"],
     },
     Part { name: "the attention of a step's rows", takes: |(cc, sms, _)| step_attn::class_takes(cc, sms), also: &[] },
+    Part { name: "an attention over latents in tiles", takes: |(cc, sms, _)| mla_tiles::class_takes(cc, sms), also: &[] },
     Part { name: "a prompt's attention in tiles", takes: |g| prompt_attn::tiles_on(code(g), g.1), also: &["NVIDIA L40S"] },
     Part { name: "prompts that share a pass by its cost", takes: |(cc, sms, _)| super::rows::shares_by_cost(cc, sms), also: &[] },
     Part {

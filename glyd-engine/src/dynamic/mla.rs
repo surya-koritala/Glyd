@@ -924,6 +924,8 @@ pub(crate) struct KernMla {
     blocks: crate::kt::idx_blocks,
     inside: crate::kt::idx_inside,
     attn: crate::kt::mla_attn,
+    /// The attention in tiles, for the latents and on the GPUs that take it (src/kern/mla_tiles.rs), in place of `attn`.
+    tiles: Option<crate::kern::mla_tiles::MlaTiles>,
     /// The shared memory a block of `attn` may take here (the GPU's most, opted in to at load).
     smem: u32,
     merge: crate::kt::mla_merge,
@@ -961,6 +963,7 @@ impl KernMla {
             blocks: dev.typed()?,
             inside: dev.typed()?,
             attn,
+            tiles: crate::kern::mla_tiles::MlaTiles::load(dev)?,
             smem,
             merge: dev.typed()?,
             expand: dev.typed()?,
@@ -1783,12 +1786,42 @@ impl Dyn {
         }
         let smem = ((ks + 2 * tile) * 4) as u32;
         let (sinks, window) = (a.sinks.map_or(0, |i| p.small[i].ptr), a.window.map_or(0, |w| w.min(i32::MAX as usize) as i32));
-        launch!(k.attn, [nh as u32, m as u32, splits as u32], [256, 1, 1], smem smem, s;
-            r.qa.ptr, lat.0, lat.1 as i32, tab, ts as i64, sel, cnt, r.olat.ptr, r.part.ptr, tmax, nh, kr, ks, a.scale, splits, tile, sinks, window)?;
-        if splits > 1 {
-            launch!(k.merge, [nh as u32, m as u32, 1], [256, 1, 1], s; r.part.ptr, r.olat.ptr, nh, kr, splits, sinks)?;
-        }
-        Ok(())
+        // (the heads together in tiles where the GPU and the latents have that; rows whose sums are to be exact keep the kernel of a head a block)
+        let ask = crate::kern::mla_tiles::Ask {
+            qa: r.qa.ptr,
+            lat,
+            tab: (tab, ts),
+            sel,
+            cnt,
+            olat: r.olat.ptr,
+            part: r.part.ptr,
+            tmax,
+            rows: m as i32,
+            heads: nh,
+            widths: (kr, ks),
+            scale: a.scale,
+            splits,
+            sinks,
+            window,
+        };
+        self.read_named(
+            || format!("attention of {nh} heads over latents of {kr} and {ks}"),
+            m,
+            || {
+                let taken = match k.tiles.as_ref().filter(|_| !self.even_sums()) {
+                    Some(tiles) => tiles.launch(s, &ask)?,
+                    None => false,
+                };
+                if !taken {
+                    launch!(k.attn, [nh as u32, m as u32, splits as u32], [256, 1, 1], smem smem, s;
+                        r.qa.ptr, lat.0, lat.1 as i32, tab, ts as i64, sel, cnt, r.olat.ptr, r.part.ptr, tmax, nh, kr, ks, a.scale, splits, tile, sinks, window)?;
+                }
+                if splits > 1 {
+                    launch!(k.merge, [nh as u32, m as u32, 1], [256, 1, 1], s; r.part.ptr, r.olat.ptr, nh, kr, splits, sinks)?;
+                }
+                Ok(())
+            },
+        )
     }
 }
 

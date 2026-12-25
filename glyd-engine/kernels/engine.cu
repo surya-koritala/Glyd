@@ -1622,6 +1622,7 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "glm_cb.cu"  // GLM-5.3-Flash's routed experts as codebook rows (after glm.cu)
 #include "kimi.cu"  // Kimi-K3's kernels (after glm.cu and moe.cu)
 #include "dsv4.cu"  // DeepSeek-V4's kernels (after glm.cu and moe.cu: they use their helpers)
+#include "mla_tiles.cu"  // the attention over latents in tiles, many query heads a block (after mla.cu, dsv4.cu and prompt_attn.cu: it uses their helpers)
 #include "muse.cu"  // Muse Spark's kernels
 #include "cb2_prefill.cu"  // GLM-5.3-Flash's experts as codebook rows for the tokens of a prompt chunk (after moe_hb.cu: its tile helpers)
 #include "qwen4x.cu"  // Qwen3.8-Flash-Next's kernels (after qwen35.cu and glm.cu: they use their helpers)
