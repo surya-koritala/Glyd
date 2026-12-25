@@ -1604,7 +1604,7 @@ fn split_sequences(rows: &[crate::logits::HeadRow], last_of: &[usize]) -> Vec<Se
 #[cfg(all(test, feature = "dev"))]
 mod tests {
     use super::{left, reads_rings, state, Kept};
-    use crate::dynamic::{gemma4, Op, Slot};
+    use crate::dynamic::{gemma4, MtpFront, NormW, Op, Slot};
 
     /// Which draft model follows several sequences with no keys of its own: Gemma 4's, each of whose attentions reads a ring of the model's. Not one of which a layer writes keys, as every layer of the
     /// model itself does.
@@ -1614,10 +1614,28 @@ mod tests {
         let mut d = gemma4::describe_draft(&c, &c);
         assert!(reads_rings(&d) && !reads_rings(&gemma4::describe(&c)));
         // (it goes on from the model's normed state, and leaves the next guess's where its own input is)
-        assert!(state(&d) == Slot::H && left(&d) == Slot::Hid);
+        assert!(state(&d) == Slot::H && left(&d, 9, &[2, 5, 8], false) == (Slot::Hid, vec![0, 1, 2]));
         let writes = d.layers.iter_mut().flatten().find_map(|op| if let Op::Attn(a) = op { Some(&mut a.writes) } else { None });
         *writes.expect("an attention") = true;
         assert!(!reads_rings(&d));
+    }
+
+    /// Where the next guesses go on from, by what a head goes on from: the residual streams stay at the rows they were made at, the final normed state moves with the logits' input to the pass's last
+    /// rows, and a brief pass moves the rows asked for to its first with all that is left at them.
+    #[test]
+    fn a_next_guess_goes_on_from_its_own_row() {
+        let c = crate::gemma4::ConfigG4::parse(crate::logits::GEMMA4_RANDOM_CONFIG, None, false).unwrap();
+        let with = |front: MtpFront| {
+            let mut d = gemma4::describe_draft(&c, &c);
+            d.post = None;
+            d.first = Op::MtpIn { norm_embed: 0, norm_hidden: 1, front };
+            d
+        };
+        let (streams, joined) = (MtpFront::Streams { embed: 0, hidden: 1 }, MtpFront::Joined { eh: 0, norm: NormW::Plain });
+        let ask = [2, 5, 8];
+        for (d, slot, whole) in [(with(streams), Slot::S, vec![2, 5, 8]), (with(joined), Slot::H, vec![9, 10, 11])] {
+            assert!(left(&d, 12, &ask, false) == (slot, whole) && left(&d, 12, &ask, true) == (slot, vec![0, 1, 2]) && state(&d) == slot);
+        }
     }
 
     /// The counts of a reply of seven tokens and the guesses made before each: a guess counts where it and those before it are the tokens written, the places without
