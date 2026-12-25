@@ -5,16 +5,16 @@
 /// The rows of a run: the least that holds the history of the most taps a kernel takes (16: `SHORT_CONV_TAPS`). Measured on an RTX 4080 SUPER (2026-12-23), a launch's
 /// microseconds with the rows in one run and in runs of 16, 32, 64 and 128: 2,048 rows of the gated convolution of 2,048 channels and 7 taps 886, then 78, 80, 88 and 74, of
 /// 3 taps 634, then 35, 38, 36 and 45; 64 rows of it (3 taps) 21.7, then 7.2, 12.2, 22.1 and 22.1; 2,048 rows of the delta rule's of 10,240 channels 651, then 133, 135, 132
-/// and 145. Shorter runs than 32 cost nothing in long passes and are the fastest in short ones. A row alone takes 2.6 us either way.
+/// and 145. Shorter runs than 32 cost nothing in long passes and are the fastest in short ones. A row alone takes 2.6 us either way. An H100 PCIe (2026-12-25), in passes
+/// of 1,025 to 2,048 rows of a Mamba-2 model: 524 us a layer with the rows in one run, 29 in runs of 16.
 const CONV_RUN: i32 = 16;
 
 /// Whether a pass is cut into runs on a GPU of this code (`fold::gpu_code`): the classes both ways were timed on. The other classes walk a pass's rows in one run, as every
-/// GPU did, until they are timed: an L40, Ampere, Hopper, Blackwell (`kcheck35` prints a pass's time on any GPU, and with GLYD_ENGINE_CONV_RUN either way's). The bits are the
+/// GPU did, until they are timed: an L40, Ampere, Blackwell (`kcheck35` prints a pass's time on any GPU, and with GLYD_ENGINE_CONV_RUN either way's). The bits are the
 /// same both ways, so a class may join this table without a reply changing.
 fn across_rows(code: i64) -> bool {
-    use crate::fold::{GEFORCE, L4, L40S};
-    const ADA: i64 = 89;
-    [L4 + ADA, L40S + ADA, GEFORCE + ADA].contains(&code)
+    use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4, L40S};
+    generation(code) == HOPPER || [L4 + ADA, L40S + ADA, GEFORCE + ADA].contains(&code)
 }
 
 /// The runs a pass of `n` rows is cut into on this GPU and the rows of each, for convolutions of `taps` taps. A run after the first finds its history, the `taps` - 1 inputs
@@ -65,6 +65,9 @@ mod tests {
         for name in ["NVIDIA GeForce RTX 4080 SUPER", "NVIDIA L4", "NVIDIA L40S"] {
             assert!(across_rows(gpu_code((8, 9), name)), "{name}");
         }
+        for name in ["NVIDIA H100 PCIe", "NVIDIA H100 80GB HBM3", "NVIDIA GH200 480GB"] {
+            assert!(across_rows(gpu_code((9, 0), name)), "{name}");
+        }
         let others = [
             ((8, 9), "NVIDIA L40"),
             ((8, 9), "NVIDIA RTX 6000 Ada Generation"),
@@ -72,7 +75,7 @@ mod tests {
             ((8, 6), "NVIDIA A10G"),
             ((8, 0), "NVIDIA A100-SXM4-80GB"),
         ];
-        let newer = [((9, 0), "NVIDIA H100 80GB HBM3"), ((9, 0), "NVIDIA GH200 480GB"), ((12, 0), "NVIDIA GeForce RTX 5090"), ((7, 5), "Tesla T4")];
+        let newer = [((10, 0), "NVIDIA B200"), ((12, 0), "NVIDIA GeForce RTX 5090"), ((7, 5), "Tesla T4")];
         for (cc, name) in others.into_iter().chain(newer) {
             assert!(!across_rows(gpu_code(cc, name)), "{name}");
         }

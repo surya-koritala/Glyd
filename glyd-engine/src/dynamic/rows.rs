@@ -2247,13 +2247,14 @@ impl Dyn {
         !self.has_experts() || super::tp::comm().is_none() && self.big.moe.iter().all(|b| b.resident().is_some_and(|(l, _)| l.store().is_none()))
     }
 
-    /// Whether passes of 17 to `TILE_ROWS` rows that all decode have their products made by the tile that all of the GPU's processors share, where it takes the matrix (`Dyn::tile_takes`). A row's bits are
-    /// then the same at any of those counts, and others than in a pass of 16 rows or fewer. So not where every reply is to be the reply alone, whose rows keep the few-row products at every count.
+    /// Whether passes of up to `TILE_ROWS` rows that all decode have their products made by the tile that all of the GPU's processors share, where it takes the matrix (`Dyn::tile_takes`): from 17 rows, or on
+    /// some GPUs from the first (`SkinnyKern::tile_first`). A row's bits are then the same at any of those counts, and where they begin at 17 others than in a pass of 16 rows or fewer. So not where every reply is to be the reply alone, whose rows keep the few-row products at every count.
     pub(super) fn tiles(&self) -> bool {
         self.skinny.tile_on() && !exact() && self.prompts_together()
     }
 
-    /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `few_rows_most`, but for the tile's passes (`tiles`), which end that at `EXACT_ROWS`.
+    /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `few_rows_most`, but for the tile's passes (`tiles`), which end that at `EXACT_ROWS` where
+    /// the tile begins past it, and hold it as far as the tile goes where it takes the first row too.
     pub(crate) fn exact_rows_most(&self) -> usize {
         self.few_rows().own_bits()
     }
@@ -2264,22 +2265,28 @@ impl Dyn {
     }
 
     fn few_rows(&self) -> FewRows {
-        FewRows { most: self.few_rows_most(), tiles: self.tiles() }
+        FewRows { most: self.few_rows_most(), tiles: self.tiles(), first: self.skinny.tile_first() }
     }
 
     /// The most rows of a pass, all of them rows that decode, that the engine takes as few rows, and so the most of a step with its guesses: `EXACT_ROWS`; or as many as the engine's few-row products take on
-    /// a GPU class they were measured on, where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with
+    /// a GPU class they were measured on (or the tile, where it takes the first row too), where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with
     /// experts keeps `EXACT_ROWS` (`may_hold_more`).
     pub(crate) fn few_rows_most(&self) -> usize {
         *self.exact_most.get_or_init(|| {
             let (mut ours, mut theirs) = (0, 0);
+            let tile = self.tiles() && self.skinny.tile_first();
+            let most = if tile { crate::skinny::MOST_ROWS } else { self.skinny.most() };
             for p in self.big.mats.iter().filter_map(Mat::packed_opt) {
                 let area = p.whole_rows() * p.pack.cols as usize;
-                let gains = self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, self.skinny.most());
+                let gains = if tile {
+                    self.skinny.tiled(&p.pack, p.whole_rows(), most, self.big.d.few_rows_as_before)
+                } else {
+                    self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, most)
+                };
                 *(if gains { &mut ours } else { &mut theirs }) += area;
             }
             if may_hold_more(&self.big.d) && holds_more_rows(ours, theirs) {
-                self.skinny.most().max(EXACT_ROWS)
+                most.max(EXACT_ROWS)
             } else {
                 EXACT_ROWS
             }
@@ -3504,20 +3511,22 @@ pub(crate) const EXACT_ROWS: usize = 16;
 /// The most rows of a step whose logits are read (`Dyn::set_head_rows`).
 pub(crate) const HEAD_ROWS: usize = 64;
 
-/// What a pass gives rows that all decode, by the most of them the engine takes as few (`Dyn::few_rows_most`) and by whether the shared tile makes the products of more than `EXACT_ROWS` (`Dyn::tiles`).
+/// What a pass gives rows that all decode, by the most of them the engine takes as few (`Dyn::few_rows_most`), by whether the shared tile makes the products of more than `EXACT_ROWS` (`Dyn::tiles`), and by
+/// whether it makes those from the first row on (`SkinnyKern::tile_first`).
 #[derive(Clone, Copy)]
 struct FewRows {
     most: usize,
     tiles: bool,
+    first: bool,
 }
 
 impl FewRows {
     /// The most rows that each have the bits of their own pass (`Dyn::exact_rows_most`).
     fn own_bits(self) -> usize {
-        if self.tiles {
-            EXACT_ROWS
-        } else {
-            self.most
+        match (self.tiles, self.first) {
+            (true, true) => self.same_bits(),
+            (true, false) => EXACT_ROWS,
+            (false, _) => self.most,
         }
     }
 
@@ -5789,7 +5798,7 @@ mod step_room_tests {
     /// where the shared tile makes the products of more: every reply would still be right, and most of the guesses of 8 users would never be made.
     #[test]
     fn a_step_with_guesses_holds_the_rows_that_are_taken_as_few_not_those_that_keep_their_own_bits() {
-        let rows = |most, tiles| FewRows { most, tiles };
+        let rows = |most, tiles| FewRows { most, tiles, first: false };
         let shared = rows(crate::skinny::MOST_ROWS, true);
         assert_eq!((shared.guessed(false), shared.own_bits(), shared.same_bits()), (48, 16, 64));
         assert_eq!([4, 8, 16].map(|users| crate::plan::head_places(users, shared.guessed(false))), [12, 24, 36]);
@@ -5801,6 +5810,10 @@ mod step_room_tests {
             let r = rows(EXACT_ROWS, tiles);
             assert_eq!((r.guessed(false), r.own_bits(), r.same_bits()), (16, 16, 16));
             assert_eq!([r, shared].map(|r| r.guessed(true)), [HEAD_ROWS; 2]);
+            // (the tile from the first row on: a row's bits are one set as far as the tile goes, and guesses ride in no more rows than are taken as few)
+            let first = FewRows { first: true, ..rows(crate::skinny::MOST_ROWS, tiles) };
+            assert_eq!((first.guessed(false), first.own_bits(), first.same_bits()), if tiles { (48, 64, 64) } else { (48, 48, 48) });
+            assert_eq!(FewRows { first: true, ..r }.own_bits(), 16);
         }
     }
 }

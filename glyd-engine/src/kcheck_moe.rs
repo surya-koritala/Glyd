@@ -1374,6 +1374,10 @@ pub fn run(a: &Args) -> Result<bool> {
                 }
             }
         }
+        if let Some(why) = crate::experts_core::asked_and_never_ran() {
+            println!("FAIL {why}");
+            tally.failed.push(why.into());
+        }
         if tally.failed.is_empty() {
             println!("all of the mixture-of-experts layer's stages within their bounds");
             println!("calls that took a layer's experts in one launch: {}", crate::experts_core::taken());

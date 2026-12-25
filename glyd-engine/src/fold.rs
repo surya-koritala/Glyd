@@ -44,6 +44,9 @@ pub const L40S: i64 = 4000;
 pub const PCIE: i64 = 5000;
 pub const GH200: i64 = 6000;
 pub const H100: i64 = 7000;
+/// The generations of a GPU's code (`generation`) that a table of measured classes names.
+pub const ADA: i64 = 89;
+pub const HOPPER: i64 = 90;
 /// A flag in a GPU's code: its routes with SPLIT, which the caller runs (opt-in; the engine never sets it).
 pub const WITH_SPLIT: i64 = 1 << 20;
 
@@ -124,6 +127,11 @@ pub fn kernel_set(cc: (i32, i32), name: &str, sms: i32) -> String {
 /// A GPU's code as the routes take it: its compute capability, major * 10 + minor, plus its class by name.
 pub fn gpu_code(cc: (i32, i32), name: &str) -> i64 {
     (cc.0 * 10 + cc.1) as i64 + gpu_class(name)
+}
+
+/// The compute capability in a GPU's code, whatever its class by name.
+pub(crate) fn generation(code: i64) -> i64 {
+    code % 1000
 }
 
 /// The current context's GPU, and the compute capability whose kernels and launches it takes: its own on NVIDIA's, on AMD's the generation they are built like
@@ -1094,7 +1102,6 @@ const WIDE: i32 = 3;
 /// every sum is added in the same order and the bits are the same: a matter of time alone, and a class may join this list without a reply changing. A GeForce card's
 /// stream-K blocks were faster (an RTX 4080 SUPER). The layouts of four to six bits, which decode faster, gained nothing by it at most shapes.
 fn wide_class(gpu: i64, u: Unpacker) -> bool {
-    const ADA: i64 = 89;
     [L4 + ADA, L40S + ADA].contains(&gpu) && matches!(u, Unpacker::Tiered)
 }
 
@@ -2799,8 +2806,9 @@ pub fn moe_prompt_force(prompt: Option<bool>) {
 /// Whether the experts' products of a call of `p` pairs over `experts` experts take the prompt kernel (mma_moe_prompt_body: 128 pairs of an expert a block, a
 /// weight decoded once for them), and its grid's tiles of pairs an expert; None: the step products. Either kernel gives a pair the same bits (the prompt kernel
 /// adds each sum's terms in the step products' order), so the choice follows what is faster alone: from `MOE_PROMPT_FROM` pairs an expert on average, on
-/// GeForce Ada (sm_89), where it was measured; a layer whose step products split K over blocks (few experts of few rows) keeps them, as do AMD's build,
-/// the 64 KiB mode and an expert cache's places (the caller's).
+/// the generations where it was measured: Ada, and Hopper by an H100 PCIe (the first product of 128 experts of 1856 by 2688: the step products at 48 pairs
+/// an expert, this one at 96). A layer whose step products split K over blocks (few experts of few rows) keeps them, as do AMD's build, the 64 KiB mode and
+/// an expert cache's places (the caller's).
 fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bool) -> Result<Option<i64>> {
     if crate::dev::smem64() || splits != 1 || x % 16 != 0 || p < 1 {
         return Ok(None);
@@ -2812,7 +2820,7 @@ fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bo
     if force == 1 || (force == 0 && (from < 0 || p < from * experts)) {
         return Ok(None);
     }
-    if force == 0 && current_cc()?.1 != (8, 9) {
+    if force == 0 && !matches!(current_cc()?.1, (8, 9) | (9, 0)) {
         return Ok(None);
     }
     // (a tile a block along x, and every tiles-th on by the same block while the expert has pairs: twice the average expert's tiles, so that few blocks find

@@ -1,0 +1,3 @@
+- Part of #1516. Faster on an H100: choices of kernel that were made for GeForce RTX 40 cards, the L4 and the L40S alone are now measured on Hopper and made there too (H100, H200, GH200). A layer's gated experts run in one
+  launch for up to 16 tokens at a time and again for passes of several hundred. A long prompt's short convolutions run over its tokens side by side, and the small products beside them take eight tokens a block. Replies are the
+  same to the last digit by these. The gated delta rule of Qwen 3.5, 3.6, 3.8 and 4 reads a prompt in two passes, as on those cards; there the last digits of a reply can differ from the version before.

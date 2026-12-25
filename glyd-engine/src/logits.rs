@@ -6452,6 +6452,11 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     }
     failed.extend(tally.failed());
     println!("{ran} comparisons in {:.1} s against {}: {}", t_all.elapsed().as_secs_f64(), fixtures.display(), tally.summary());
+    if let Some(why) = crate::experts_core::asked_and_never_ran() {
+        println!("FAIL {why}");
+        failed.push(why.into());
+    }
+    println!("calls that took a layer's experts in one launch: {}", crate::experts_core::taken());
     if failed.is_empty() {
         println!("every comparison made is kept: a reference's bound, or a pin's bits unchanged (a pin does not show the logits are right)");
         Ok(())
