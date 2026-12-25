@@ -25,7 +25,9 @@ rcgen = { version = "0.14.10", default-features = false, features = ["ring", "cr
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 ring = "0.17.14"
 x509-parser = "0.18.1"
-private-fs = "0.1"
+# a copy of private-fs 0.1.0 with one change (third_party/README.md): an ordinary user's files are saved
+# on a kernel that lets only a privileged process name a new file by its descriptor
+private-fs = { package = "starlings-private-fs", path = "../../../third_party/private-fs", version = "0.1.0" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 socket2 = "0.6.5"

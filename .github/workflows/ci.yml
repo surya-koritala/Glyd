@@ -2082,14 +2082,15 @@ jobs:
   # The Metal backend's tests (glyd-engine/src/runtime/metal: the kernels compiled from source at run time, the dense model held to the CPU reference) on
   # GitHub's macOS arm64, a virtual machine whose Metal device is Apple's paravirtual one (the host's Apple GPU through the hypervisor: unified memory, a
   # working set of about 5 GB of the machine's 7, Metal's mac2 family and none of the apple GPU families): what the tests need, never a speed. The
-  # build about 5 minutes, the tests seconds (2026-12-16: macos-15, 4 min 40 s and 6 s). Free for a public repository; never the owner's Mac (no
+  # build about 5 minutes, the tests seconds (2026-12-16: macos-15, 4 min 40 s and 6 s); on 2026-12-25 the build took 13 minutes and the 51 tests more than
+  # 7 on a slow one of these machines, past the 20 minutes the step had. Free for a public repository; never the owner's Mac (no
   # self-hosted label), and a fork's pull request runs it on GitHub's machine as any other. Where `changes` says the backend or what it runs changed.
   metal:
     name: Metal backend (GitHub's macOS)
     needs: changes
     if: needs.changes.outputs.metal == 'true'
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2112,7 +2113,7 @@ jobs:
           SWIFT
           swift "$RUNNER_TEMP/device.swift"
       - name: The Metal backend's tests
-        timeout-minutes: 20
+        timeout-minutes: 40
         run: cargo test -p glyd-engine --lib runtime::metal -- --test-threads=1
 
   # The systems the gate does not build on, once each, in the release build (what ships: the engine with --no-default-features, the program and the store):

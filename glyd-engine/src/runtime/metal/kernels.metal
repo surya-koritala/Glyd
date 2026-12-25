@@ -107,15 +107,16 @@ kernel void rope(device float* x [[buffer(0)]], device const uint* pos [[buffer(
     }
 }
 
-// Rows of W values of src [T, W] into the cache [ctx, W] at their tokens' positions pos[t]; a position at or past ctx writes nothing (the host
+// Rows of W values of src [T, W] into the cache [ctx, W] at their tokens' positions pos[t], each value rounded once to the nearest bf16 (ties to even), as
+// an NVIDIA GPU's cache holds them: half the bytes to keep and to read. A position at or past ctx writes nothing (the host
 // refuses it first: this holds the cache's bound whatever the buffer holds when the pass runs). Groups (T).
-kernel void kv_store(device const float* src [[buffer(0)]], device float* cache [[buffer(1)]], device const uint* pos [[buffer(2)]],
+kernel void kv_store(device const float* src [[buffer(0)]], device bfloat* cache [[buffer(1)]], device const uint* pos [[buffer(2)]],
                      constant uint& W [[buffer(3)]], constant uint& ctx [[buffer(4)]],
                      uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
     if (pos[g.x] >= ctx) return;
     device const float* s = src + (ulong)g.x * W;
-    device float* d = cache + (ulong)pos[g.x] * W;
-    for (uint i = l; i < W; i += 32) d[i] = s[i];
+    device bfloat* d = cache + (ulong)pos[g.x] * W;
+    for (uint i = l; i < W; i += 32) d[i] = bfloat(s[i]);
 }
 
 // The tokens of a batch that an earlier pass chose: token[i] = chosen[after[i]] where after[i] is one of that pass's `rows` head rows; the others stay as the

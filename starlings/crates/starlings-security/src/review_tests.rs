@@ -199,3 +199,26 @@ fn private_state_tampering_and_invitation_caps_are_refused() {
     drop(authority);
     assert!(Authority::open(&path).is_err());
 }
+
+/// Where a kernel names an ordinary user's new files through /proc alone and /proc is not there,
+/// it is said as that; every other failure to save says nothing of its cause.
+#[test]
+fn a_missing_proc_is_told_apart_from_other_failures_to_save() {
+    let commit = |capability| private_fs::Error::AtomicCommit {
+        may_have_published: false,
+        source: Box::new(private_fs::Error::UnsupportedFilesystem { capability }),
+    };
+    assert_eq!(
+        Error::from(commit(private_fs::LINK_THROUGH_PROC)),
+        Error::ProcMissing
+    );
+    assert_eq!(Error::from(commit("persistent ACLs")), Error::Storage);
+    let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+    assert_eq!(
+        Error::from(private_fs::Error::AtomicCommit {
+            may_have_published: false,
+            source: Box::new(private_fs::Error::Io(missing)),
+        }),
+        Error::Storage
+    );
+}

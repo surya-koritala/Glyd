@@ -8,12 +8,16 @@
 //!     from the reply's end, however many rows are held there, and its reply is the one the same steps give on the second engine, with all that ran in them; where a row's bits do not turn on that (no experts, or
 //!     exact replies), the one the same passes give by hand as well;
 //!   - a request that begins as a running one does, from the states kept at a boundary that the running one's reply reached by a step;
-//!   - an engine asked to guess ahead: it holds no rows where the guessed tokens ride in its steps, and holds them where it guesses for a reply alone.
+//!   - replies whose tokens are guessed ahead in their steps, one guess in five another token, so that a step's guesses are kept, refused and refused in part, and a sequence goes from steps with
+//!     guesses to steps without and back while it holds rows: against an engine that has a place for the states after each guess, by the same steps; with the sequences sent back in the middle too,
+//!     run again and swapped to the host; and, where a row's bits do not turn on the rows beside it, against the replies without guesses, launched ahead between the steps with some. An engine that
+//!     guesses for a reply alone runs no guess in its steps and holds rows, and one of exact replies takes no guesses at all.
 //!
-//! The first two are run once more on an engine that leaves out the oldest held row (GLYD_ENGINE_HELD=drop), a planted mistake, and have to differ then. Every line says what it tried (rows run
-//! again, states written, sequences swapped, prompt tokens found), and fails where that is nothing. `--plant drop`: every line on that engine; `--plant wide`: the last with two prompts in one
-//! pass of more rows than have the bits of their own. Both are to fail. `--exact`: with exact replies on, which are not launched ahead and go on from a prompt's end (not a model whose
-//! steps are then a pass a sequence: they hold no rows).
+//! The first two are run once more on an engine that leaves out the oldest held row (GLYD_ENGINE_HELD=drop), and those with guesses on one that leaves the row of a refused guess among the held ones
+//! (GLYD_ENGINE_HELD=refused): planted mistakes, which have to differ. Every line says what it tried (rows run again, states written, sequences swapped, prompt tokens found, guesses refused), and
+//! fails where that is nothing. `--plant drop`: every line on that engine; `--plant refused`: those with guesses on that one; `--plant wide`: the last without guesses with two prompts in one pass of
+//! more rows than have the bits of their own. All of them are to fail. `--exact`: with exact replies on, which are not launched ahead nor guessed, and go on from a prompt's end (not a model
+//! whose steps are then a pass a sequence: they hold no rows).
 use crate::conv::Gen;
 use crate::dynamic::{Dyn, HeldDone, EXACT_ROWS};
 use crate::ffi::{err, Error, Result};
@@ -69,6 +73,8 @@ struct Got {
     astray: bool,
     /// The most rows of a step that had one of its own: past `EXACT_ROWS` a row has not the bits of its own pass, and by hand is no answer.
     widest: usize,
+    /// How many of its tokens came of guessing rounds of its own, as the last sequence that runs has them where a row alone carries no guess: those have no logits to compare.
+    apart: usize,
 }
 
 impl Got {
@@ -124,6 +130,7 @@ fn submit(s: &mut Step, a: &Ask) -> Live {
 fn serve(s: &mut Step, asks: &[Ask]) -> Result<Vec<Got>> {
     if let Some(c) = s.chosen.as_mut() {
         c.clear();
+        s.chosen_apart.clear();
     }
     let from = s.steps.get_or_insert_with(Vec::new).len();
     let mut live: Vec<Live> = Vec::new();
@@ -179,6 +186,7 @@ fn serve(s: &mut Step, asks: &[Ask]) -> Result<Vec<Got>> {
         l.got.chose = chose;
         l.got.logits = bits;
         l.got.logits.truncate(l.got.tokens.len());
+        l.got.apart = s.chosen_apart.get(&id).copied().unwrap_or(0);
         l.got.cuts = steps.iter().flat_map(|m| &m.jobs).filter(|j| j.0 == id).map(|j| j.2).collect();
         let has = |m: &&StepMade| m.rows.iter().any(|r| r.0 == id) || m.jobs.iter().any(|j| j.0 == id);
         l.got.widest = steps.iter().filter(has).map(|m| m.rows.len() + m.jobs.iter().map(|j| j.2).sum::<usize>()).max().unwrap_or(0);
@@ -215,13 +223,34 @@ enum Back {
     Again,
 }
 
+/// What the replies are guessed from.
+#[derive(Clone, Copy)]
+enum Guessed<'a> {
+    No,
+    /// What they are known to be, one guess in five another token: some of them all along, the others for a while.
+    From(&'a [Got]),
+}
+
 /// Replies of mixed lengths at `users` users; with the sequences swapped to the host.
 fn replies(e: &mut Dyn, users: usize, ahead: bool, back: Back) -> Result<(Vec<Got>, u64)> {
+    replies_of(e, users, false, ahead, back, Guessed::No).map(|(got, n, ..)| (got, n))
+}
+
+/// `replies`, their tokens guessed ahead; the rows that carried guesses, the tokens guessed and those kept; and the steps they took. `once`: no more requests than users and all of them at the start, their prompts together
+/// no more than a pass reads, so that every prompt is read in the first step, before a token is guessed.
+fn replies_of(e: &mut Dyn, users: usize, once: bool, ahead: bool, back: Back, from: Guessed) -> Result<(Vec<Got>, u64, [u64; 3], Vec<StepMade>)> {
     let vocab = e.desc().vocab as u32;
     let lens = [9usize, 70, 23, 130, 41, 17, 33, 64, 65, 12, 100];
-    let asks: Vec<Ask> =
-        (0..2 * users + 1).map(|i| Ask::new(user_prompt(i, lens[i % lens.len()] + i / lens.len(), vocab), 24 + 5 * (i % 7), At::Round(i))).collect();
+    let pass = step(e)?.chunk();
+    let len = |i: usize| if once { pass / users - i % 3 } else { lens[i % lens.len()] + i / lens.len() };
+    let asks: Vec<Ask> = (0..if once { users } else { 2 * users + 1 })
+        .map(|i| Ask::new(user_prompt(i, len(i), vocab), 24 + 5 * (i % 7), At::Round(if once { 0 } else { i })))
+        .collect();
     let mut s = Sched::new(step(e)?, users).keeping(false).recording(true).overlapping(ahead);
+    if let Guessed::From(known) = from {
+        let part = |i: usize, k: &Got| k.tokens.len() * [4, 2, 3][i % 3] / 4;
+        s.knowing(asks.iter().zip(known).enumerate().map(|(i, (a, k))| [&a.prompt[..], &k.tokens[..part(i, k)]].concat()).collect());
+    }
     match back {
         Back::No => {}
         // (the pools' too few blocks send them back: `SMALL`)
@@ -236,12 +265,21 @@ fn replies(e: &mut Dyn, users: usize, ahead: bool, back: Back) -> Result<(Vec<Go
     }
     let got = serve(&mut s, &asks)?;
     let n = if matches!(back, Back::Swapped(_)) { s.stats.swapped } else { s.stats.preempted };
-    Ok((got, n))
+    Ok((got, n, s.stats.drafts, s.steps.take().unwrap_or_default()))
 }
 
+/// How many replies are not the same, token for token and logit for logit; one without tokens, or with a token that has no logit and did not come of a round of its own (`Got::apart`), is none.
 fn differ(a: &[Got], b: &[Got]) -> usize {
-    a.len().abs_diff(b.len())
-        + a.iter().zip(b).filter(|(x, y)| (&x.tokens, &x.logits) != (&y.tokens, &y.logits) || x.tokens.is_empty() || x.logits.len() != x.tokens.len()).count()
+    let whole = |g: &Got| !g.tokens.is_empty() && g.logits.len() + g.apart == g.tokens.len();
+    a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(x, y)| (&x.tokens, &x.logits) != (&y.tokens, &y.logits) || !whole(x) || !whole(y)).count()
+}
+
+/// What a line says of how two runs came to be compared: whether both took the same steps (a row's bits may turn on the rows beside it), and how many tokens had no logit to compare.
+fn alike(a: &[StepMade], b: &[StepMade], got: &[Got]) -> String {
+    let parted = a.iter().zip(b).position(|(x, y)| x != y).or((a.len() != b.len()).then_some(a.len().min(b.len())));
+    let steps = parted.map_or(format!(" in the same {} steps", a.len()), |k| format!(", their steps the same up to number {k} of {} and {}", a.len(), b.len()));
+    let (apart, all) = got.iter().fold((0, 0), |(n, all), g| (n + g.apart, all + g.tokens.len()));
+    format!("{steps}, {apart} of {all} tokens compared without a logit (those of a sequence left alone, guessed in rounds of its own)")
 }
 
 /// `two`'s reply by hand, in a slot of its own with no other row beside it: `prompt`'s start as `one` ran it (its prompt in the scheduler's pieces, its reply a token a step) up to what
@@ -349,7 +387,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     let exact = a.has("exact");
     crate::dynamic::set_exact(exact);
     // (how the states are written is read where the step's rooms are made, `as_step`)
-    let engine = |how: &str, small: bool| -> Result<Dyn> {
+    let engine = |how: &str, small: bool, guesses: bool| -> Result<Dyn> {
         std::env::set_var("GLYD_ENGINE_HELD", how);
         match small {
             true => std::env::set_var("GLYD_ENGINE_PAGES", SMALL),
@@ -357,23 +395,30 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         }
         let mut e = random_dyn_at(case, level, level_layout(level)?, "heldcheck", None)?;
         e.ask_state_every(EVERY);
+        e.set_lookup(guesses.then(crate::draft::PromptLookup::default)).map_err(Error)?;
         step(&mut e)?;
         let (holds, why) = e.holds();
         if holds != (how != "0") {
             return err(format!("heldcheck {case}: GLYD_ENGINE_HELD={how}, and its states are {why}"));
         }
-        println!("GLYD_ENGINE_HELD={how}{}: states {why}", if small { ", small pools" } else { "" });
+        println!("GLYD_ENGINE_HELD={how}{}{}: states {why}", if small { ", small pools" } else { "" }, if guesses { ", guessed ahead" } else { "" });
         Ok(e)
     };
-    // (the lines below on an engine that leaves out the oldest held row, or with a pass wider than one whose rows have their own bits: each that tries it has to fail)
+    // (the lines below on an engine that leaves out the oldest held row, those with guesses on one that leaves a refused guess's row among the held ones, or a pass wider than one whose rows have
+    // their own bits: each that tries it has to fail)
     let plant = a.flag("plant").unwrap_or("");
-    if !["", "drop", "wide"].contains(&plant) {
-        return err(format!("heldcheck --plant {plant}: drop or wide"));
+    if !["", "drop", "refused", "wide"].contains(&plant) {
+        return err(format!("heldcheck --plant {plant}: drop, refused or wide"));
     }
     let now = if plant == "drop" { "drop" } else { "1" };
-    let (mut today, mut held) = (engine("0", false)?, engine(now, false)?);
+    let (mut today, mut held) = (engine("0", false, false)?, engine(now, false, false)?);
     // (by hand is an answer where a row's bits do not turn on what runs beside it: with experts they may, beside a prompt)
     let (alone, vocab) = (exact || !held.has_experts(), held.desc().vocab as u32);
+    if plant == "wide" && (exact || !alone) {
+        return err(format!(
+            "heldcheck {case} --plant wide: only without experts and without --exact are replies held to passes by hand that a wider pass parts from"
+        ));
+    }
     // (whether a row has the bits of a pass of its own in steps of at most so many rows: with exact replies in any)
     let of_one = |widest: usize| exact || widest <= EXACT_ROWS;
     let mut fails = 0;
@@ -405,16 +450,17 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     }
     // (in a plan's bytes: every sequence's whole context and no more, of which the notes would take more than their part, so that the states are written at every step; and the notes' room beside those,
     // as a plan has it on a GPU with more memory than the conversations can fill. The same replies, and the rings as many bytes as the plan counted)
-    let planned = |noted: bool| -> Result<(Dyn, u64)> {
+    let planned = |noted: bool, guesses: bool| -> Result<(Dyn, u64)> {
         std::env::set_var("GLYD_ENGINE_HELD", now);
         let mut e = random_dyn_at(case, level, level_layout(level)?, "heldcheck", Some(CONTEXT))?;
         e.ask_state_every(EVERY);
-        let (kv, notes) = e.whole_contexts(USERS);
+        e.set_lookup(guesses.then(crate::draft::PromptLookup::default)).map_err(Error)?;
+        let (kv, notes) = e.whole_contexts(USERS, guesses);
         e.take_plan(USERS, kv + if noted { notes } else { 0 });
         step(&mut e)?;
         Ok((e, notes))
     };
-    let ((mut full, notes), (mut roomy, _)) = (planned(false)?, planned(true)?);
+    let ((mut full, notes), (mut roomy, _)) = (planned(false, false)?, planned(true, false)?);
     let want = replies(&mut full, USERS, ahead, Back::No)?.0;
     let got = replies(&mut roomy, USERS, ahead, Back::No)?.0;
     let ((again, _), n) = (since(&roomy, &HeldDone::default()), differ(&want, &got));
@@ -429,7 +475,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         ),
     );
     drop((full, roomy));
-    let (mut today_small, mut held_small) = (engine("0", true)?, engine(now, true)?);
+    let (mut today_small, mut held_small) = (engine("0", true, false)?, engine(now, true, false)?);
     for (back, how) in [(Back::Swapped(true), "swapped to the host"), (Back::Again, "run again from their tokens")] {
         let (today, held) = if back == Back::Again { (&mut today, &mut held) } else { (&mut today_small, &mut held_small) };
         let (want, _) = replies(today, 8, ahead, back)?;
@@ -553,8 +599,12 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     // other begins; None: they are asked)
     let bound = (1..).map(|i| i * EVERY).find(|b| b % held.whole_start() == 0).expect("a boundary");
     let begun = bound + 8 - 15;
-    let shared = |e: &mut Dyn, k: usize, known: Option<&[u32]>| -> Result<(Vec<u32>, Vec<Got>)> {
-        let mut s = Sched::new(step(e)?, 3).keeping(true).recording(true).overlapping(ahead);
+    // (`guessed`: the running one's tokens are guessed ahead from those, one guess in five another token, each step to its end)
+    let shared = |e: &mut Dyn, k: usize, known: Option<&[u32]>, guessed: bool| -> Result<(Vec<u32>, Vec<Got>)> {
+        let mut s = Sched::new(step(e)?, 3).keeping(true).recording(true).overlapping(ahead && !guessed);
+        if let Some(known) = known.filter(|_| guessed) {
+            s.knowing(vec![[&prompt(k)[..], known].concat()]);
+        }
         let rider = submit(&mut s, &Ask::new(user_prompt(120, 16, vocab), 300, At::Round(0)));
         // (its own prompt is read before the running one's comes: the two in one pass would be more than `EXACT_ROWS` rows)
         for _ in 0..if plant == "wide" { 0 } else { 4 } {
@@ -573,10 +623,11 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     };
     // (a conversation neither engine has seen, its first tokens those a third one gives in the same steps: the blocks of one run before keep its names, and a boundary's states are kept with the
     // block its name finds)
-    let known = |e: &mut Dyn, k: usize| -> Result<Vec<u32>> { Ok(shared(e, k, None)?.1.remove(0).tokens[..begun].to_vec()) };
-    let known = known(&mut today_small, TURNS)?;
+    let known = |e: &mut Dyn, k: usize| -> Result<Vec<u32>> { Ok(shared(e, k, None, false)?.1.remove(0).tokens[..begun].to_vec()) };
+    let begins = known(&mut today_small, TURNS)?;
+    let known = &begins;
     let was = held.held_done();
-    let ((_, want), (text, got)) = (shared(&mut today, TURNS, Some(&known))?, shared(&mut held, TURNS, Some(&known))?);
+    let ((_, want), (text, got)) = (shared(&mut today, TURNS, Some(known), false)?, shared(&mut held, TURNS, Some(known), false)?);
     let (again, _) = since(&held, &was);
     let widest = got.iter().map(|g| g.widest).max().unwrap_or(0);
     let hand = if alone { Some(by_hand(step(&mut today)?, &text, &got[0], &got[1])?) } else { None };
@@ -599,7 +650,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     );
     drop((held, held_small));
     for (back, today) in [(Back::No, &mut today), (Back::Swapped(true), &mut today_small)] {
-        let mut planted = engine("drop", back != Back::No)?;
+        let mut planted = engine("drop", back != Back::No, false)?;
         let want = replies(today, 8, ahead, back)?.0;
         let (got, sent) = replies(&mut planted, 8, ahead, back)?;
         let n = differ(&want, &got);
@@ -612,17 +663,97 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
             ),
         );
     }
-    // (an engine whose guessed tokens ride in its steps has a place for the states after each of them and holds no rows: where rows are held, no step has a guess to refuse. One whose operations
-    // take none in a step guesses for a reply alone, and its other steps hold rows. Exact replies are not guessed ahead)
-    if !exact {
-        std::env::set_var("GLYD_ENGINE_HELD", "1");
-        std::env::remove_var("GLYD_ENGINE_PAGES");
-        let mut e = random_dyn_at(case, level, level_layout(level)?, "heldcheck", None)?;
-        e.set_lookup(Some(crate::draft::PromptLookup::default())).map_err(Error)?;
-        step(&mut e)?;
-        let (rides, (holds, why)) = (e.drafts_several(), e.holds());
-        let how = if rides { "whose guessed tokens ride in its steps" } else { "that guesses ahead for a reply alone" };
-        say(rides != holds && e.drafts_alone(), format!("an engine {how}: states {why}"));
+    // (exact replies are not guessed ahead: an engine asked for both says so and does not start. A description of which an operation takes no guessed row is guessed ahead for a reply alone)
+    let rides = match engine("1", false, true).map(|e| (e.drafts_several(), e.drafts_alone())) {
+        Err(why) if exact => {
+            let why = why.to_string();
+            say(why.contains("not drafted"), format!("exact replies asked for guesses too: no engine: {why}"));
+            false
+        }
+        got => {
+            let (rides, alone) = got?;
+            if exact || !rides {
+                let how = if exact { "exact replies asked for guesses too" } else { "a model that is guessed ahead for a reply alone" };
+                say(!exact && alone, format!("{how}: a guess rides in their steps: {rides}, and their sequences hold rows"));
+            }
+            rides && !exact
+        }
+    };
+    // (the plan's count of them where guesses ride in the steps: rings with room for the guessed rows too)
+    if rides {
+        let (e, with) = planned(true, true)?;
+        say(
+            e.notes_held() == with && with > notes,
+            format!("in a plan's bytes, guessed ahead: with {with} for the notes {} held in rings, {notes} without guesses", e.notes_held()),
+        );
+    }
+    // (guessed tokens beside each reply's own: where one is not kept, its sequence's length is set back and that is all. Each step to its end: launched ahead, which steps have guesses turns on how
+    // long they take, and with other rows beside it a row may have other bits)
+    let now = if plant.is_empty() || plant == "wide" { "1" } else { plant };
+    let lines = [(2usize, Back::No), (4, Back::No), (8, Back::No), (16, Back::No), (8, Back::Again), (8, Back::Swapped(true))];
+    for (how, planted) in if rides { vec![(now, false), ("refused", true)] } else { vec![] } {
+        for small in [false, true] {
+            let mut places = engine("0", small, true)?;
+            let mut guess = engine(how, small, true)?;
+            let plain = if small { &mut today_small } else { &mut today };
+            for &(users, back) in lines.iter().filter(|l| matches!(l.1, Back::Swapped(_)) == small && (!planted || l.0 == 8)) {
+                let known = replies(plain, users, false, back)?.0;
+                let (want, _, _, theirs) = replies_of(&mut places, users, false, false, back, Guessed::From(&known))?;
+                let was = guess.held_done();
+                let (got, sent, [rounds, guessed, kept], ours) = replies_of(&mut guess, users, false, false, back, Guessed::From(&known))?;
+                let ((again, wrote), n) = (since(&guess, &was), differ(&want, &got));
+                let is = guess.held_done();
+                let (refused, turned) = (is.refused - was.refused, is.turned - was.turned);
+                let tried = kept > 0 && refused > 0 && turned > 0 && again > 0 && wrote > 0 && (back == Back::No || sent > 0);
+                say(
+                    tried && (n > 0) == planted,
+                    format!(
+                        "{}{} replies at {users} users, guessed ahead{}: {n} differ{}; {rounds} rows carried {guessed} guesses, {kept} of them kept, {refused} refused; {turned} times from a step with guesses to one without or back with rows held at both, {again} rows run again, states written {wrote} times",
+                        if planted { "a planted mistake, a refused guess's row left among the held ones: " } else { "" },
+                        want.len(),
+                        match back {
+                            Back::No => String::new(),
+                            Back::Again => format!(", {sent} sent back in the middle and run again"),
+                            Back::Swapped(_) => format!(", {sent} sent back in the middle and swapped to the host"),
+                        },
+                        alike(&theirs, &ours, &got),
+                    ),
+                );
+            }
+            if !small && !planted {
+                let (want, was) = (shared(&mut places, TURNS, Some(&begins), true)?.1, guess.held_done());
+                let got = shared(&mut guess, TURNS, Some(&begins), true)?.1;
+                let ((again, _), refused) = (since(&guess, &was), guess.held_done().refused - was.refused);
+                say(
+                    want == got && got[1].found == bound && again > 0 && refused > 0,
+                    format!(
+                        "a request that begins as a running one does, whose tokens are guessed ahead: {} of its prompt tokens found, at a boundary the other's reply passed ({bound}); both replies those of the engine with places: {}; {refused} guesses refused, {again} rows run again",
+                        got[1].found,
+                        want == got
+                    ),
+                );
+            }
+            // (every prompt read whole in the first step, which no guess has changed; then steps of so few rows that each has the bits of its own pass)
+            if small || planted || !guess.rows_exact() {
+                continue;
+            }
+            for users in [4usize, 8] {
+                let (want, ..) = replies_of(plain, users, true, ahead, Back::No, Guessed::No)?;
+                let was = guess.held_done();
+                let (got, _, [_, guessed, kept], _) = replies_of(&mut guess, users, true, ahead, Back::No, Guessed::From(&want))?;
+                let ((again, wrote), n) = (since(&guess, &was), differ(&want, &got));
+                let (is, cuts) = (guess.held_done(), want.iter().zip(&got).all(|(a, b)| a.cuts.len() == 1 && a.cuts == b.cuts));
+                let (refused, turned) = (is.refused - was.refused, is.turned - was.turned);
+                say(
+                    n == 0 && cuts && kept > 0 && refused > 0 && turned > 0 && again > 0 && wrote > 0,
+                    format!(
+                        "{users} replies at once, guessed ahead{}, against the replies without guesses: {n} differ{}; {guessed} guesses, {kept} of them kept, {refused} refused; {turned} times from a step with guesses to one without or back with rows held at both, {again} rows run again, states written {wrote} times",
+                        if ahead { " and the steps without guesses launched ahead" } else { "" },
+                        if cuts { ", every prompt read whole in the first step" } else { ", their prompts not each read whole in the first step" },
+                    ),
+                );
+            }
+        }
     }
     std::env::remove_var("GLYD_ENGINE_HELD");
     std::env::remove_var("GLYD_ENGINE_PAGES");
