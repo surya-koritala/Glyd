@@ -1481,9 +1481,9 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 - `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. A draft is
   kept only where it is the model's own token at that place, or the request's own draw there, so a reply is the same tokens drafted or not, a sampled one for
   the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. On a model with no experts, or with
-  all of them in one GPU's memory, a step of up to 16 rows, drafts among them, gives each the bits of its own (with no experts, of up to 48 where the engine's own
-  few-row products suit the model's matrices: Ada GPUs of 58 processors and more); a step of more rows, one that reads a prompt beside them, and on a model with
-  experts in the expert cache, across GPUs or at the hummingbird level any step of several rows may part a reply
+  all of them in one GPU's memory, a step of up to 16 rows, drafts among them, gives each the bits of its own. From 17 to 64 rows
+  that all decode it is one other set of bits, the same at any of those counts (with no experts, where the engine's own few-row products suit the model's matrices: Ada GPUs of 58 processors and
+  more). So a step of more than 16 rows, one that reads a prompt beside them, and on a model with experts in the expert cache, across GPUs or at the hummingbird level any step of several rows may part a reply
   where two tokens are nearly as likely, or a draw falls next to the edge between two. `--exact-replies` holds every reply to the reply alone and drafts
   nothing: prompt lookup is off, the model's own draft head is left out, and a model that has a draft model needs `--no-draft` beside it. A server whose model
   it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
