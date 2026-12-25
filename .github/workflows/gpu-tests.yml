@@ -159,7 +159,7 @@ jobs:
           for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l" --users 8; done
           "$E" usercheck qwen4x --draft 3 --level wren --users 1
           # (a block draft model of a checkpoint of its own, which guesses a whole block in one pass, on random models with one: every guess it makes for four sequences at once is the one it makes for that sequence
-          # alone, with one block in a pass, with three and with all four, each row with the bits it has alone, and a planted fault has to show there; with the engine's own products at most twice as many
+          # alone, with one block in a pass, with three and with all four, each row with the bits it has alone, and a planted fault has to show there; with the engine's own products only as many blocks'
           # guesses are others as another order of the sums changes by itself, and near ties alone; then the replies beside those with no guess, greedy and drawn, alone and at once, and its room against the plan's)
           for c in muse-glimmer dense; do "$E" usercheck "$c" --draft 15 --level linnet --users 8; done
           "$E" usercheck dense --draft 15 --level penguin --users 4

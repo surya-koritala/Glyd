@@ -2341,12 +2341,13 @@ impl Dyn {
         self.exact_rows_most()
     }
 
-    /// The passes from now on have every product of a packed matrix made in another order of its sums, or in their own again: by the shared tile where it takes the matrix, else by the kernel of a prompt's rows.
-    /// A check's, to see what such a change of the last bits does by itself.
+    /// The passes from now on have the products of packed matrices made in another order of their sums, or in their own again (None): by the shared tile where it takes the matrix, else by the kernel of a
+    /// prompt's rows, all of them in order 0. In any other each product is so or the other way, at random by the order's number and its place in the pass: by a prompt's kernel where the tile would take
+    /// it, by its own where the tile would not. A check's, to see what such a change of the last bits does by itself.
     #[cfg(feature = "dev")]
-    pub(crate) fn round_otherwise(&self, on: bool) {
-        self.skinny.all_tile(on);
-        self.other_order.set(on);
+    pub(crate) fn round_otherwise(&self, order: Option<u32>) {
+        self.skinny.all_tile(order.is_some());
+        self.other_order.set(order.map(|n| (n, 0)));
     }
 
     /// Every pass from now on gives each row the bits it has alone, of however many rows that decode it is (`Dyn::lin_exact`), or as before again: a check's.
