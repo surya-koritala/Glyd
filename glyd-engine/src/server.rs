@@ -2506,7 +2506,9 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
         }
         let mut ids = match segmented {
             Some(ids) => ids,
-            None => sh.tok.encode_with(&text, api.add_special.unwrap_or(false))?,
+            // (the turns of the conversation that were read for a request before it are not read again)
+            None if !api.add_special.unwrap_or(false) => sh.tok.encode_turns(&text, salt_of(v))?,
+            None => sh.tok.encode_with(&text, true)?,
         };
         // (the images and clips read here, on the request's thread, each within the budget of memory for decoding media (`media::read`): each one's place
         // made as long as its tokens; the media in the order of their places)
@@ -2856,7 +2858,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
         }
     }
     text.push_str(&prefix);
-    let ids = rendered.and_then(|(m, o)| crate::qwen4_chat::ids(&sh.tok, &text, &m, &o));
+    let ids = rendered.and_then(|(m, o)| crate::qwen4_chat::ids(&sh.tok, &text, &m, &o, salt_of(v)));
     Ok((text, in_thinking, prefix, urls, ids))
 }
 
