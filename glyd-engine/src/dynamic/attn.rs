@@ -1030,6 +1030,8 @@ pub(crate) struct KernAttn {
     prompt_mask: crate::kt::attn_prompt_mask,
     /// The kernel of a prompt's rows on the GPUs that take it (src/kern/prompt_attn.rs), in place of `pf64`, `pf128` and the library's.
     pub(crate) tiles: Option<crate::kern::prompt_attn::PromptTiles>,
+    /// The kernel of a step's rows on the GPUs that take it (src/kern/step_attn.rs), in place of the parts kernel for the shapes it has.
+    steps: Option<crate::kern::step_attn::StepTiles>,
     block64: bool,
     /// Whether prompt chunks take the tensor-core kernels (the kind's own for heads of 64 and 128, the library's for 256 and 512; a development build's GLYD_ATTN_FA=0:
     /// the warp kernels).
@@ -1067,6 +1069,7 @@ impl KernAttn {
             pf128: dev.typed()?,
             prompt_mask: dev.typed()?,
             tiles: crate::kern::prompt_attn::PromptTiles::load(dev)?,
+            steps: crate::kern::step_attn::StepTiles::load(dev)?,
             block64: dev.block64(),
             // (on. The figures that chose it are the kernels' before these, research/gemma4-kld/results-fa-2026-10-15: against transformers bf16 on gemma-4-31B QAT,
             // wikitext 32 x 512, KLD 0.0192 for g4_fa256 + g4_fa512b where g4_attn_t's was 0.0225. The kernel that runs now is not measured this way)
@@ -1138,6 +1141,20 @@ impl KernAttn {
         };
         launch!(parts, grid, block, smem smem, s; *a)?;
         launch!(self.merge, [n, nq, 1], [d as u32, 1, 1], s; *a)
+    }
+
+    /// The attention of a step's rows that the library's decode does not take: the rows of a sequence together in tiles (`steps`) where the GPU and the shape have that, else `decode`, as for rows that are to be
+    /// `exact`, which keep its bits. of: the rows' sequences; None: one sequence's rows.
+    ///
+    /// # Safety
+    /// As `decode` and `StepTiles::launch`.
+    unsafe fn step(&self, s: Stream, a: &AttnArgs, of: Option<crate::kern::step_attn::Slots>, exact: bool) -> Result<()> {
+        if let Some(k) = self.steps.as_ref().filter(|_| !exact) {
+            if k.launch(s, a, of)? {
+                return Ok(());
+            }
+        }
+        self.decode(s, a)
     }
 
     /// Whether a prompt chunk of heads of `d` takes the kind's own prompt kernel (attn_pf_t), else the GPU library's.
@@ -1250,6 +1267,15 @@ impl KernAttn {
         }
         launch!(self.gate, [a.n as u32, a.nq as u32, 1], [a.d as u32, 1, 1], s; *a)
     }
+}
+
+/// What a check reads of the passes whose leading rows a sequence's rows read together (`Dyn::read_beside`): whether the rows' slots are taken from the pass's own list whatever their tables were made from
+/// (its planted fault), and of each such attention its rows, whether their list is another than the pass's own, and how far the furthest head of a row is from the parts kernel's, a share of its size.
+#[cfg(feature = "dev")]
+#[derive(Default)]
+pub(crate) struct Beside {
+    pub first_slots: bool,
+    pub read: Vec<(usize, bool, f64)>,
 }
 
 impl Dyn {
@@ -1386,12 +1412,64 @@ impl Dyn {
             self.lib_decode_at(a, k, &x, (tab, dup / a.dparts() * t), 0, true)?;
             self.ka.gate(s, &x)?;
         } else {
-            // (the parts kernel, a block a row, each row's keys through its own table; its merge gates)
+            // (a sequence's rows together in tiles, through its slot's table; or the parts kernel, a block a row, each row's keys through its own table. Either one's merge gates)
             (x.tab, x.tstride, x.part) = (tab, (dup * t) as i64, self.part.ptr);
             self.dcalls.set(self.dcalls.get() + 1);
-            self.ka.decode(s, &x)?;
+            // (rows whose tables are not this pass's first ones have no list of slots: the parts kernel, through the tables)
+            let of = self.row_slots(a.ring, k);
+            let exact = super::rows::exact() || self.exact_rows() || of.is_none();
+            self.attn_named(a, k, || self.ka.step(s, &x, of, exact))?;
+            #[cfg(feature = "dev")]
+            if !exact {
+                self.read_beside(&x)?;
+            }
         }
         self.mark(if a.window > 0 { "attention (sliding)" } else { "attention (global)" })
+    }
+
+    /// The leading rows `x`, which a sequence's rows read together (`KernAttn::step`), read again by the parts kernel, each through its own table, where a check asks for it (`Beside`): how far the furthest
+    /// head of a row is from it.
+    ///
+    /// # Safety
+    /// As `KernAttn::decode`.
+    #[cfg(feature = "dev")]
+    unsafe fn read_beside(&self, x: &AttnArgs) -> Result<()> {
+        if self.beside.borrow().is_none() || !self.ka.steps.as_ref().is_some_and(|k| k.takes(x)) {
+            return Ok(());
+        }
+        let (rows, heads, d, os) = (x.n as usize, x.nq as usize, if x.dv == 0 { x.d } else { x.dv } as usize, x.os as usize);
+        let room = Buf::zeroed(2 * rows * os)?;
+        self.ka.decode(self.dev.stream, &AttnArgs { out: room.ptr, ..*x })?;
+        self.dev.sync()?;
+        let (mut got, mut want) = (vec![0u16; (rows - 1) * os + heads * d], vec![0u16; (rows - 1) * os + heads * d]);
+        crate::dev::read_dev(x.out, &mut got)?;
+        crate::dev::read_dev(room.ptr, &mut want)?;
+        let of = |v: u16| f32::from_bits((v as u32) << 16) as f64;
+        let off = |at: usize| -> f64 {
+            let (e, w) = got[at..at + d].iter().zip(&want[at..at + d]).fold((0f64, 0f64), |(e, w), (&g, &x)| (e + (of(g) - of(x)).powi(2), w + of(x).powi(2)));
+            match e == 0.0 {
+                true => 0.0,
+                false if (e / w).is_finite() => (e / w).sqrt(),
+                false => f64::INFINITY,
+            }
+        };
+        let furthest = (0..rows * heads).map(|i| off(i / heads * os + i % heads * d)).fold(0f64, f64::max);
+        let rt = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).expect("a pass's decode rows have their tables");
+        let own = rt.made.get().0 != rt.slot_at();
+        if let Some(b) = self.beside.borrow_mut().as_mut() {
+            b.read.push((rows, own, furthest));
+        }
+        Ok(())
+    }
+
+    /// `run`, the launch of attention `a` for `n` rows; a development build says the kernels it launched where it says the products' (GLYD_ENGINE_NAME_PRODUCTS).
+    #[cfg_attr(not(feature = "dev"), allow(unused_variables))]
+    fn attn_named(&self, a: &AttnOp, n: usize, run: impl FnOnce() -> Result<()>) -> Result<()> {
+        #[cfg(feature = "dev")]
+        if self.products.named() {
+            return self.launches_named(&format!("attention of {} heads of {} over {}", a.nq, a.d, a.nk), n, run);
+        }
+        run()
     }
 
     /// The preparation of the pass's first `k` rows in one launch, each through its own block table (`attn_lead`): their queries, their keys and values, or both.
@@ -1673,11 +1751,11 @@ impl Dyn {
                 _ => self.part.ptr,
             };
             self.dcalls.set(self.dcalls.get() + 1);
-            self.ka.decode(s, &x)?;
+            self.attn_named(a, n, || self.ka.step(s, &x, None, super::rows::exact() || self.exact_rows()))?;
         } else if both {
             self.ka.rows(s, &x)?;
         } else {
-            self.ka.prompt(&self.lib, s, &x, self.start.get(), self.exact_rows())?;
+            self.attn_named(a, n, || self.ka.prompt(&self.lib, s, &x, self.start.get(), self.exact_rows()))?;
         }
         self.mark(if a.window > 0 { "attention (sliding)" } else { "attention (global)" })
     }
@@ -2004,6 +2082,7 @@ pub fn check() -> Result<bool> {
         }
     }
     ok &= crate::kern::prompt_attn::check(&dev, &mut k, &lib, &mut rnd)?;
+    ok &= crate::kern::step_attn::check(&dev, &mut rnd)?;
     println!("{}", if ok { "all of the attention kind's kernels within their bounds" } else { "an attention kernel past its bound" });
     Ok(ok)
 }

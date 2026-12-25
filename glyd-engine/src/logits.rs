@@ -23,6 +23,7 @@ mod guesses;
 mod head_parts;
 mod judge;
 mod parted;
+pub mod pass_rows;
 mod priced;
 mod promptlp;
 mod remade;
@@ -2800,14 +2801,17 @@ pub fn block_drafter_random(of: &Path, out: &Path) -> Result<()> {
 /// `block_drafter_random`'s drafter in DFlash's first form: without the convolutions and the choice among pairs, every row guessing the token after its own, its
 /// first layer windowed and causal inside the block and its second neither, the embedding and the logits times factors of its own and the logits capped.
 pub fn plain_block_drafter_random(of: &Path, out: &Path) -> Result<()> {
-    block_drafter(of, out, |mut c, layers| {
-        c["architectures"] = json!(["DFlashDraftModel"]);
-        c["layer_types"] = json!(["sliding_attention", "full_attention"]);
-        c.as_object_mut().expect("a config").remove("is_causal");
-        c["dflash_config"] = json!({"block_size": 16, "mask_token_id": c["vocab_size"].as_u64().unwrap_or(1) - 1, "target_layer_ids": layers,
-            "sample_from_anchor": true, "input_embedding_scale": 1.5, "output_multiplier": 0.5, "final_logit_softcapping": 20.0});
-        c
-    })
+    block_drafter(of, out, plain_block)
+}
+
+/// The config of `plain_block_drafter_random`, from `block_drafter_random`'s.
+fn plain_block(mut c: Value, layers: &[usize]) -> Value {
+    c["architectures"] = json!(["DFlashDraftModel"]);
+    c["layer_types"] = json!(["sliding_attention", "full_attention"]);
+    c.as_object_mut().expect("a config").remove("is_causal");
+    c["dflash_config"] = json!({"block_size": 16, "mask_token_id": c["vocab_size"].as_u64().unwrap_or(1) - 1, "target_layer_ids": layers,
+        "sample_from_anchor": true, "input_embedding_scale": 1.5, "output_multiplier": 0.5, "final_logit_softcapping": 20.0});
+    c
 }
 
 /// The drafter of `block_drafter_random`, its config through `edit` (given the model's layers it reads).

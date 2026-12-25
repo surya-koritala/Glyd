@@ -184,6 +184,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/gemma4.cu");
     println!("cargo:rerun-if-changed=kernels/attn.cu");
     println!("cargo:rerun-if-changed=kernels/prompt_attn.cu");
+    println!("cargo:rerun-if-changed=kernels/step_attn.cu");
     println!("cargo:rerun-if-changed=kernels/row_steps.cu");
     println!("cargo:rerun-if-changed=kernels/steps.h");
     println!("cargo:rerun-if-changed=kernels/tp.cu");

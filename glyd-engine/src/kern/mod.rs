@@ -15,6 +15,7 @@ pub(crate) mod scores;
 mod shared;
 pub mod short_conv;
 pub(crate) mod small_linear;
+pub(crate) mod step_attn;
 pub mod steps;
 
 pub use block_draft::KernBlockDraft;
@@ -50,6 +51,13 @@ pub(crate) fn norm_threads(k: i32) -> Result<u32> {
         return crate::ffi::err(format!("a norm over {k} elements: not supported"));
     }
     Ok(if k >= 1024 { 1024 } else { (k as u32).div_ceil(32) * 32 })
+}
+
+/// What a check says of a kernel whose block takes `needs` bytes of shared memory on a GPU whose blocks have `room`: None where it fits, so that it is checked. Else how its line begins and whether the check
+/// still holds: it does where the engine never takes the kernel there, and fails on a GPU that takes it (`takes`: by its class).
+#[cfg(feature = "dev")]
+pub(crate) fn no_room(needs: u32, room: u32, takes: bool) -> Option<(bool, String)> {
+    (needs > room).then(|| (!takes, format!("{} not on this GPU, {needs} bytes of shared memory a block of {room}:", if takes { "FAIL" } else { "    " })))
 }
 
 /// A dense product kernel (kernels/engine.cu, gemm3) and its tile: rows of X and rows of W a block takes, its threads and its dynamic shared memory.
@@ -808,6 +816,17 @@ impl ProcGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_check_leaves_a_kernel_out_only_on_a_gpu_that_never_takes_it() {
+        // (it fits, to the last byte: it is checked, on every GPU)
+        assert!([true, false].iter().all(|&takes| no_room(101_376, 101_376, takes).is_none()));
+        let (held, line) = no_room(139_520, 101_376, false).unwrap();
+        assert!(held && line == "     not on this GPU, 139520 bytes of shared memory a block of 101376:");
+        let (held, line) = no_room(139_520, 101_376, true).unwrap();
+        assert!(!held && line.starts_with("FAIL "), "a GPU that takes it has to have room for it");
+    }
 
     /// No two tiles go by one name, and each tile's name is a kernel kernels/engine.cu defines (the launch's type is the build's, made from that source; the name
     /// is what a product's choice is logged and overridden by).

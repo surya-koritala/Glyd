@@ -66,6 +66,9 @@ pub(super) struct RowTabs {
     pub(super) held: bool,
     pub(super) rows: usize,
     pub(super) graphs: bool,
+    /// Where the slots are that the tables were made from last, on the GPU, and of how many rows (`Dyn::row_tables_of`): the pass's own list (`slot_at`), or that of rows a draft head's pass moved to
+    /// its first or of its blocks. A kernel that reads keys by a row's slot takes them from there (`Dyn::row_slots`).
+    pub(super) made: std::cell::Cell<(u64, usize)>,
 }
 
 impl RowTabs {
@@ -1720,6 +1723,17 @@ impl Dyn {
         (rt.tab[g].ptr, pg.tlen, rt.dup[g])
     }
 
+    /// The sequences of the pass's first `n` rows, for a kernel that reads ring `ring`'s keys by a row's slot: each row's slot, from the list the rows' tables were made from (`RowTabs::made`), and the
+    /// slots' own block tables. None where the tables are of fewer rows. (A graph holds the launch that makes the tables beside those that read the list, all with the address they were captured with.)
+    pub(super) fn row_slots(&self, ring: usize, n: usize) -> Option<crate::kern::step_attn::Slots> {
+        let pg = self.paged.as_ref()?;
+        let rt = pg.rows.as_ref()?;
+        let (slots, rows) = rt.made.get();
+        #[cfg(feature = "dev")]
+        let slots = if self.beside.borrow().as_ref().is_some_and(|b| b.first_slots) { rt.slot_at() } else { slots };
+        (n <= rows).then(|| crate::kern::step_attn::Slots { slots, tab: pg.tabs[pg.group[ring]].ptr, stride: pg.tlen })
+    }
+
     /// The tables of the pass's first `self.lead` rows, each its sequence's (`RowTabs`), from the slots written to `RowTabs::slot` and the rows' positions `pos`: a launch a
     /// group, on the GPU (a graph's replay makes them for the rows it is replayed with).
     pub(super) unsafe fn row_tables(&self, pos: u64) -> Result<()> {
@@ -1736,6 +1750,7 @@ impl Dyn {
             let window = if rt.win[g] > 0 { rt.win[g] + more } else { 0 };
             self.kern.row_tables(self.dev.stream, pg.tabs[g].ptr, pg.tlen, slots, pos, n, window, rt.dup[g], tab.ptr)?;
         }
+        rt.made.set((slots, n));
         Ok(())
     }
 
@@ -2298,7 +2313,7 @@ impl Dyn {
         let graphs = self.rgraph_on && graphable_all(ops()) && !latent12;
         let (nst, pcap) = (self.states.len(), self.chunk);
         let meta = Buf::zeroed(meta_states(pcap, most) + 8 * most * (2 * nst.max(1) + 1))?;
-        Ok(Some(RowTabs { tab, dup, win, meta, pcap, nst, held: self.held.on(), rows: most, graphs }))
+        Ok(Some(RowTabs { tab, dup, win, meta, pcap, nst, held: self.held.on(), rows: most, graphs, made: Default::default() }))
     }
 
     /// Ring `ring`'s room in the pools, and the tables of the pass's rows that decode in its group (`RowTabs`): the first row's, and the entries from one row's to the

@@ -19,7 +19,7 @@ struct Form {
 
 /// Bytes of shared memory of a block of `groups` groups of `warps` warps over heads of `d` (kernels/prompt_attn.cu `pt_smem`): two tiles of `keys` keys and as many values, the block's
 /// queries where they are there, and its probabilities where a group has more than a warp. 16 bytes past each row.
-const fn smem(d: u32, warps: u32, groups: u32, keys: u32, queries: bool) -> u32 {
+pub(super) const fn smem(d: u32, warps: u32, groups: u32, keys: u32, queries: bool) -> u32 {
     let rows = groups * 16;
     (2 * 2 * keys * (d + 8) + if queries { rows * (d + 8) } else { 0 } + if warps > 1 { rows * (keys + 8) } else { 0 }) * 2
 }

@@ -2588,6 +2588,9 @@ pub struct Dyn {
     /// Where Some: each eager pass adds, after each latent attention with an indexer and each compressed attention's indexer pick, its picks and the inputs
     /// they were made from (`trace_picks`).
     pick_trace: std::cell::RefCell<Option<Vec<mla::PickTrace>>>,
+    /// Where Some: each attention of leading rows that a sequence's rows read together is read by the parts kernel too, row by row, and how far the two are apart is noted (`attn::Beside`).
+    #[cfg(feature = "dev")]
+    pub(crate) beside: std::cell::RefCell<Option<attn::Beside>>,
     /// The attention's decode calls of the pass being made or last made (a launch of the parts kernel or a call of the library's decode: GLYD_PROF's count), and the one-row
     /// step graph's as it was captured.
     dcalls: std::cell::Cell<usize>,
@@ -4110,6 +4113,8 @@ impl Dyn {
             piece_replays: std::cell::Cell::new(0),
             graphs_off: std::cell::Cell::new(false),
             pick_trace: std::cell::RefCell::new(None),
+            #[cfg(feature = "dev")]
+            beside: Default::default(),
             rows_late: std::cell::Cell::new(0),
             dcalls: std::cell::Cell::new(0),
             gcalls: 0,

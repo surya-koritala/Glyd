@@ -18,8 +18,16 @@ constexpr int PT_ST = 2;  // the tiles in shared memory: the one that is multipl
 // meet no bank twice; the maxima lie in those of the first tile.
 __host__ __device__ constexpr int pt_smem(int d, int hv, int rg, int kt, bool qs) { return (PT_ST * 2 * kt * (d + 8) + (qs ? rg * 16 * (d + 8) : 0) + (hv > 1 ? rg * 16 * (kt + 8) : 0)) * 2; }
 
-template <int D, int HV, int RG, int KT, bool QS>
-__device__ __forceinline__ void attn_tile_t(const AttnArgs& a) {
+// The rows of one sequence that a block takes some of, and the keys it reads of them: n rows from row t0 of the launch on, the block's first packed row r0 of theirs, the sequence's block table, the
+// positions from .. to (every key of the rows: 0 and none past the last), and, of a step whose keys are cut into parts (`PARTS`: step_attn.cu), the place of this part's sums in `AttnArgs::part`.
+struct TileRows {
+    int n, t0, r0;
+    const int* tab;
+    int from, to, place;
+};
+
+template <int D, int HV, int RG, int KT, bool QS, bool PARTS = false>
+__device__ __forceinline__ void attn_tile_t(const AttnArgs& a, const TileRows& at_rows) {
     constexpr int ST = PT_ST;
     constexpr int KS = D + 8, C8 = D / 8, KW = KT / HV, NK = KW / 8, NW = RG * HV, NT = 32 * NW, DV = D / HV, PS = KT + 8, BM = 16 * RG, NB = KT / 16;
     constexpr int NF = NT < 16 * C8 ? NT : 16 * C8, STEP = NF / C8;  // the threads that copy, and the keys they copy at once
@@ -31,21 +39,23 @@ __device__ __forceinline__ void attn_tile_t(const AttnArgs& a) {
     bf16* const tiles = reinterpret_cast<bf16*>(at_pt_sm);
     [[maybe_unused]] bf16* const Qs = tiles + ST * 2 * KT * KS;  // [BM][KS]
     [[maybe_unused]] bf16* const Ps = Qs + (QS ? BM * KS : 0);   // [BM][PS]
-    const int n = a.n, nq = a.nq, nk = a.nk, G = nq / nk, W = a.window, nr = n * G, cap = a.cap;
+    const int n = at_rows.n, t0 = at_rows.t0, r0 = at_rows.r0, nq = a.nq, nk = a.nk, G = nq / nk, W = a.window, nr = n * G, cap = a.cap;
+    const int* const tab = at_rows.tab;
+    const int* const kpos = a.kpos + t0;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3, m8 = lane >> 3;
     const int rg = warp / HV, hf = warp % HV;
     // warp h of the group's largest score (at the end its sum) of the group's row r: 4 of them in the 16 bytes past a row of the first tile
     static_assert(NW * 4 <= ST * 2 * KT, "a warp's 16 numbers in the padding of 4 rows");
     [[maybe_unused]] const auto Ms = [&](int h, int r) -> float& { return reinterpret_cast<float*>(tiles + (((rg * HV + h) * 4 + (r >> 2)) * KS + D))[r & 3]; };
-    const int kvh = blockIdx.y, r0 = (gridDim.x - 1 - blockIdx.x) * BM;  // (the blocks with the most keys first)
+    const int kvh = blockIdx.y;
     // the block's keys lo (its first row's first) .. hi (past its last row's), and in0 .. in1, those that every row of it takes: a row's last key is at or after the row before's
-    const int pf = a.kpos[min(r0 / G, n - 1)], pl = a.kpos[min((r0 + BM - 1) / G, n - 1)];
-    const int lo = W > 0 ? max(0, pf - W + 1) : 0, hi = pl + 1, in0 = W > 0 ? max(0, pl - W + 1) : 0, in1 = pf + 1;
+    const int pf = kpos[min(r0 / G, n - 1)], pl = kpos[min((r0 + BM - 1) / G, n - 1)];
+    const int lo = max(at_rows.from, W > 0 ? pf - W + 1 : 0), hi = min(at_rows.to, pl + 1), in0 = W > 0 ? max(0, pl - W + 1) : 0, in1 = pf + 1;
     // the warp's rows ra (g) and rb (g + 8): their tokens, query heads, positions and windows' first keys
     const int ra = r0 + rg * 16 + g, rb = ra + 8;
     const bool ia = ra < nr, ib = rb < nr;
-    const int ta = ia ? ra / G : 0, tb = ib ? rb / G : 0, ha = kvh * G + ra % G, hb = kvh * G + rb % G;
-    const int pa = ia ? a.kpos[ta] : -1, pb = ib ? a.kpos[tb] : -1;
+    const int wa = ia ? ra / G : 0, wb = ib ? rb / G : 0, ta = t0 + wa, tb = t0 + wb, ha = kvh * G + ra % G, hb = kvh * G + rb % G;
+    const int pa = ia ? kpos[wa] : -1, pb = ib ? kpos[wb] : -1;
     const int la = W > 0 ? pa - W + 1 : 0, lb = W > 0 ? pb - W + 1 : 0;
     // a score is its dot product times sl, in log2 units, or at_score's where it is capped. (Scores that an attention rounds to bf16 are not for this kernel: a dot product that lies near the middle
     // of two values goes to one or the other by its last bits, which the order of the channels' sum decides, and the row is then a sixteenth of a score off)
@@ -55,13 +65,13 @@ __device__ __forceinline__ void attn_tile_t(const AttnArgs& a) {
     // tile i holds the keys from (j0 + i) KT on. at: where the next tile's blocks of 16 keys begin in the cache, found a tile before the copy that uses them (its table's entry, or the next
     // place of the ring)
     const int j0 = lo / KT, nt = (hi + KT - 1) / KT - j0;
-    int at[NB], ring = a.tab ? 0 : (j0 * KT) % cap;
+    int at[NB], ring = tab ? 0 : (j0 * KT) % cap;
     const auto look = [&](int i) {
 #pragma unroll
         for (int b = 0; b < NB; b++) {
-            if (a.tab) {
+            if (tab) {
                 const int kb = (j0 + i) * NB + b;
-                at[b] = i < nt && kb * 16 < hi ? __ldg(a.tab + kb) * 16 : 0;
+                at[b] = i < nt && kb * 16 < hi ? __ldg(tab + kb) * 16 : 0;
             } else {
                 at[b] = ring;
                 ring += 16;
@@ -80,7 +90,7 @@ __device__ __forceinline__ void attn_tile_t(const AttnArgs& a) {
         // (a ring whose places are no multiple of 16 ends inside a block)
         bool whole = k0 >= lo && k0 + KT <= hi;
 #pragma unroll
-        for (int b = 0; b < NB; b++) whole = whole && (a.tab || at[b] + 16 <= cap);
+        for (int b = 0; b < NB; b++) whole = whole && (tab || at[b] + 16 <= cap);
         if (whole) {
             const size_t off = (size_t)kvh * D + row0 * stride + c8 * 8;
 #pragma unroll
@@ -95,7 +105,7 @@ __device__ __forceinline__ void attn_tile_t(const AttnArgs& a) {
             for (int r = 0; r < KT; r += STEP) {
                 const int kp = k0 + r + row0;
                 int place = at[r / 16] + r % 16 + row0;
-                if (!a.tab && place >= cap) place -= cap;
+                if (!tab && place >= cap) place -= cap;
                 const bool ok = kp >= lo && kp < hi;
                 const size_t from = ok ? ((size_t)(unsigned)place * nk + kvh) * D + c8 * 8 : 0;
                 cp16(d0 + r * KS * 2, a.kc + from, ok);
@@ -126,7 +136,7 @@ __device__ __forceinline__ void attn_tile_t(const AttnArgs& a) {
         for (int c = threadIdx.x; c < BM * C8; c += NT) {
             const int r = c / C8, q8 = c % C8, x = r0 + r;
             uint4 v = make_uint4(0, 0, 0, 0);
-            if (x < nr) v = *reinterpret_cast<const uint4*>(a.qo + ((size_t)(x / G) * nq + kvh * G + x % G) * D + q8 * 8);
+            if (x < nr) v = *reinterpret_cast<const uint4*>(a.qo + ((size_t)(t0 + x / G) * nq + kvh * G + x % G) * D + q8 * 8);
             *reinterpret_cast<uint4*>(Qs + r * KS + q8 * 8) = v;
         }
     }
@@ -298,6 +308,21 @@ __device__ __forceinline__ void attn_tile_t(const AttnArgs& a) {
             yb += Ms(h, g + 8);
         }
     }
+    if constexpr (PARTS) {
+        // (this part's sums as they are, each row's with its largest score and the probabilities' sum behind it: attn_step_merge divides, and adds a sink)
+        const size_t row = D + 2;
+        float *const qx = a.part + (((size_t)ta * nq + ha) * a.S + at_rows.place) * row, *const qy = a.part + (((size_t)tb * nq + hb) * a.S + at_rows.place) * row;
+#pragma unroll
+        for (int j = 0; j < DV / 8; j++) {
+            if (ia) *reinterpret_cast<float2*>(qx + hf * DV + 2 * t4 + j * 8) = make_float2(acc[j][0], acc[j][1]);
+            if (ib) *reinterpret_cast<float2*>(qy + hf * DV + 2 * t4 + j * 8) = make_float2(acc[j][2], acc[j][3]);
+        }
+        if (hf == 0 && t4 == 0) {
+            if (ia) *reinterpret_cast<float2*>(qx + D) = make_float2(ma, ya);
+            if (ib) *reinterpret_cast<float2*>(qy + D) = make_float2(mb, yb);
+        }
+        return;
+    }
     // (a sink's share of each row's sum, as attn_rows_t adds it)
     if (a.sink) {
         if (ia) ya += at_sink(a, ta, ha, ma);
@@ -315,7 +340,9 @@ __device__ __forceinline__ void attn_tile_t(const AttnArgs& a) {
 
 // (each launched as its form in src/kern/prompt_attn.rs says)
 #define ATTN_TILE(NAME, D, HV, RG, KT, QS) \
-    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_tile_##NAME(const __grid_constant__ AttnArgs a) { attn_tile_t<D, HV, RG, KT, QS>(a); }
+    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_tile_##NAME(const __grid_constant__ AttnArgs a) { \
+        attn_tile_t<D, HV, RG, KT, QS>(a, {a.n, 0, (int)(gridDim.x - 1 - blockIdx.x) * 16 * RG, a.tab, 0, 0x7fffffff, 0}); /* (the blocks with the most keys first) */ \
+    }
 ATTN_TILE(64, 64, 1, 4, 64, false)
 ATTN_TILE(128, 128, 1, 4, 32, false)
 ATTN_TILE(256, 256, 1, 4, 32, true)

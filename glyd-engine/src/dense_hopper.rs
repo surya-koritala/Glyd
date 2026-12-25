@@ -194,6 +194,8 @@ impl DenseHopper {
 
     /// `run` for a step's rows, which `takes_step` said yes to. A row's bits are its own at any number of them: the blocks' shares are a matter of the matrix and the GPU's processors.
     ///
+    /// The blocks that share a tile wait for one another to add it up: there is one a processor, so all of them run at once, and no launch that waits in the same way may run beside it on another stream.
+    ///
     /// # Safety
     /// As `run`.
     pub unsafe fn run_step(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, ws: &Buf, done: &Buf) -> Result<()> {

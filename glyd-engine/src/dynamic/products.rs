@@ -211,13 +211,16 @@ impl Dyn {
     /// `run`, a product of `m` rows by `w`, and the kernels it launched said once for each shape, choice of kernels and span of row counts (GLYD_ENGINE_NAME_PRODUCTS): what a pass launched, or captured for its replays,
     /// and not what the rules of the choice say of it.
     pub(super) fn lin_named<R>(&self, w: &Mat, m: usize, run: impl FnOnce() -> Result<R>) -> Result<R> {
+        let (rows, cols) = w.whole_shape();
+        self.launches_named(&format!("products by {rows} x {cols}"), m, run)
+    }
+
+    /// `run`, whose launches are `what` for `m` rows, and the kernels it launched, said as `lin_named` says a product's.
+    pub(super) fn launches_named<R>(&self, what: &str, m: usize, run: impl FnOnce() -> Result<R>) -> Result<R> {
         let (ran, kernels) = crate::dev::launched_in(run);
-        let ((rows, cols), (from, to)) = (w.whole_shape(), counts_of(m));
+        let (from, to) = counts_of(m);
         let whose = if self.dec.get() >= m { "rows that decode" } else { "rows, a prompt's among them" };
-        self.products.say(format!(
-            "products by {rows} x {cols}, {from} to {to} {whose}: {}",
-            if kernels.is_empty() { "no launch".to_string() } else { kernels.join(" + ") }
-        ));
+        self.products.say(format!("{what}, {from} to {to} {whose}: {}", if kernels.is_empty() { "no launch".to_string() } else { kernels.join(" + ") }));
         ran
     }
 

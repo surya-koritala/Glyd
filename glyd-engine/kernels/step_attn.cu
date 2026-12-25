@@ -1,0 +1,82 @@
+// The attention of a step's rows: the rows of a sequence that stand together (its own token and the guesses after it) in one block a key head, which reads the keys once for all of them, the keys cut
+// into parts, a block each, and a launch that adds the parts (after prompt_attn.cu: its tiles).
+//
+// Written after vLLM's kernel_unified_attention and reduce_segments (vllm/v1/attention/ops/triton_unified_attention.py; Apache License 2.0; Copyright contributors to the vLLM project; its authors
+// Burkhard Ringlein, Jan van Lunteren, Chih-Chieh Yang and Thomas Parnell). Taken from there: a block is some rows of one sequence with every query head of one key head, and one segment of the
+// sequence's keys; it leaves its sums undivided, its largest score and its probabilities' sum; a second kernel weighs the segments by their largest scores and divides. Changed: the block's loop is
+// the one of a prompt's rows (`attn_tile_t`: products on the tensor cores in a fixed order, the next tile copied while one is multiplied); a block finds its rows in the launch's own list of
+// sequences, so that a graph holds the launch and the host makes no table for it; and the segments' lengths follow from a row's position, where vLLM's follow the sequence's length and the number of
+// sequences in the launch. So a row's sums are the same bits whatever rows are beside it, of its own sequence or of others.
+
+// The positions of a part of the keys of a row whose last key is at p: `unit` where that is above 0 (a window's), else a sixteenth of the power of two that holds p + 1 keys, and at least 256, so that
+// a row has 16 parts at most (src/kern/step_attn.rs `unit_at`, the same).
+__device__ __forceinline__ int sa_unit(int p, int unit) { return unit > 0 ? unit : p < 4096 ? 256 : (1 << (32 - __clz(p))) >> 4; }
+
+// How many of the 32 lanes from the first on say `yes`, without one between that does not.
+__device__ __forceinline__ int sa_run(bool yes) {
+    const unsigned no = __ballot_sync(0xffffffffu, !yes);
+    return no ? __ffs(no) - 1 : 32;
+}
+
+// Grid (the step's rows, the key heads, the places of parts). A block takes the rows from row blockIdx.x on where that is the first of its run or a whole number of blocks after it, and else nothing; a
+// run is rows side by side of one sequence whose parts are equally long. slots: each row's sequence, whose block table is at tab + slot tstride (negative: no row, a graph's padding); null: the rows
+// are one sequence's, tab its table. A block takes the part of the keys that has the place blockIdx.z where the parts are counted round, so that the few parts of a window have places of their own
+// wherever it lies.
+template <int D, int HV, int RG, int KT, bool QS>
+__device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots, int unit) {
+    const int t = blockIdx.x, places = gridDim.z, most = 16 * RG / (a.nq / a.nk), lane = threadIdx.x & 31;
+    const int slot = slots ? slots[t] : 0, p = a.kpos[t];
+    if (slot < 0 || p < 0) return;
+    const int u = sa_unit(p, unit);
+    const auto ours = [&](int i) { return i >= 0 && i < a.n && (!slots || slots[i] == slot) && a.kpos[i] >= 0 && sa_unit(a.kpos[i], unit) == u; };
+    int before = 0, n = 1;
+    for (int m = 32; m == 32; before += m) m = sa_run(ours(t - 1 - before - lane));
+    if (before % most) return;
+    for (int m = 32; m == 32 && n < most; n += m) m = sa_run(ours(t + n + lane));
+    n = min(n, most);
+    const int s0 = a.window > 0 ? max(0, p - a.window + 1) / u : 0, s = s0 + (blockIdx.z + places - s0 % places) % places;
+    if (s > a.kpos[t + n - 1] / u) return;
+    attn_tile_t<D, HV, RG, KT, QS, true>(a, {n, t, 0, a.tab ? a.tab + (size_t)slot * a.tstride : nullptr, s * u, (s + 1) * u, (int)blockIdx.z});
+}
+
+// (each launched as its form in src/kern/step_attn.rs says)
+#define ATTN_STEP(NAME, D, HV, RG, KT, QS) \
+    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit) { attn_step_t<D, HV, RG, KT, QS>(a, slots, unit); }
+ATTN_STEP(64, 64, 1, 4, 64, false)
+ATTN_STEP(128, 128, 1, 4, 32, false)
+ATTN_STEP(256, 256, 2, 2, 32, false)
+ATTN_STEP(512, 512, 4, 2, 32, false)
+
+// The parts of each row added in the order of their keys, each times 2^(its largest score less the largest of all), over the probabilities' sums added likewise, with a sink's share; then the gate
+// where there is one. Block (row, query head), a thread a channel. A row of no keys (a graph's padding) is zeros, as attn_merge gives it.
+extern "C" __global__ void attn_step_merge(const __grid_constant__ AttnArgs a, int unit, int places) {
+    constexpr int MOST = 16;  // (src/kern/step_attn.rs `PLACES`)
+    const int D = a.d, t = blockIdx.x, h = blockIdx.y, d = threadIdx.x, p = a.kpos[t], u = sa_unit(p, unit);
+    const float* parts = a.part + ((size_t)t * a.nq + h) * a.S * (D + 2);
+    const int s0 = p >= 0 && a.window > 0 ? max(0, p - a.window + 1) / u : 0, n = p < 0 ? 0 : p / u - s0 + 1;
+    float v[MOST];
+    float2 ms[MOST];
+    // (every part's numbers asked for before the first is used)
+#pragma unroll
+    for (int i = 0; i < MOST; i++)
+        if (i < n) {
+            const float* q = parts + (size_t)((s0 + i) % places) * (D + 2);
+            v[i] = q[d];
+            ms[i] = *reinterpret_cast<const float2*>(q + D);
+        }
+    float mx = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < MOST; i++)
+        if (i < n) mx = fmaxf(mx, ms[i].x);
+    float l = 0.f, acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < MOST; i++)
+        if (i < n && ms[i].x > -INFINITY) {
+            const float w = exp2f(ms[i].x - mx);
+            l = fmaf(ms[i].y, w, l);
+            acc = fmaf(v[i], w, acc);
+        }
+    if (mx > -INFINITY) l += at_sink(a, t, h, mx);
+    const float o = l > 0.f ? acc / l : 0.f;
+    a.out[(size_t)t * a.os + h * D + d] = a.gate ? f2b(at_gated(a, b2f(f2b(o)), t, h, d)) : f2b(o);
+}
