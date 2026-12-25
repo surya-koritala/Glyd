@@ -19,9 +19,6 @@ use glyd_gpu::json::{self, Value};
 use glyd_gpu::safetensors::Checkpoint;
 use std::path::Path;
 
-/// 64-row groups of the embedding decoded at once for a prompt chunk.
-pub(crate) const EMBED_GROUPS: usize = 32;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KindG4 {
     Sliding,

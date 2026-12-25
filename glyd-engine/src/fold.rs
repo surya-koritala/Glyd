@@ -3501,7 +3501,7 @@ pub fn check(only: Option<&str>) -> Result<()> {
     }
     say("the KV cache's sizes, a page's image and the decode's workspace", n, bad);
     type Check = fn(&crate::dev::Dev, &crate::ffi::Lib) -> Result<(usize, Vec<String>)>;
-    let checks: [(&str, Check); 10] = [
+    let checks: [(&str, Check); 11] = [
         ("the experts' plan (moe_way), the engine's kernels against the library's (one warp and one block, ids out of range among them)", route_check),
         (
             "the 12-bit pages' write, unpack and gather, and the decode and prompt attention over them and over a bf16 cache: the engine's kernels against the library's",
@@ -3524,6 +3524,7 @@ pub fn check(only: Option<&str>) -> Result<()> {
             mid_check,
         ),
         ("the mma layouts' unpacking and rows by id, the engine's kernels against the library's (every bf16 of each layout, whole and a row block)", unpack_check),
+        ("an embedding's rows for a prompt's tokens, read by id, against the matrix unpacked in blocks (rows of each layout)", lookup_check),
     ];
     // (a census of the launches: which of kernels/fold.cu's kernels these checks ran on this GPU)
     crate::dev::kprof_start();
@@ -5103,6 +5104,56 @@ fn unpack_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, 
                 if ra.is_ok() || !matches!(rb, Ok(false)) {
                     bad.push(format!("{name}: rows by id of an unknown layout number: the library {}, the engine {:?}", ra.is_ok(), rb.map_err(|e| e.msg)));
                 }
+            }
+        }
+    }
+    Ok((n, bad))
+}
+
+/// `foldcheck`'s lookup of a prompt's tokens (`Dyn::embed`): random weights of each layout, their rows read by id in one launch against the same matrix unpacked in blocks of 64 rows: one token many
+/// times with the vocabulary's last among them, and every row once in a shuffled order. (rows compared, differences)
+#[cfg(feature = "dev")]
+fn lookup_check(dev: &crate::dev::Dev, _: &crate::ffi::Lib) -> Result<(usize, Vec<String>)> {
+    use crate::dev::Buf;
+    let mut seed = 0x1F83_D9AB_FB41_BD6Bu64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (mut n, mut bad) = (0, Vec::new());
+    let (rows, cols) = (256usize, 1024usize);
+    let mut every: Vec<i64> = (0..rows as i64).collect();
+    (1..rows).rev().for_each(|i| every.swap(i, (next() % (i as u64 + 1)) as usize));
+    let one: Vec<i64> = (0..rows).map(|i| if i % 10 == 3 { rows as i64 - 1 } else { 5 }).collect();
+    for (name, p) in test_packs(rows, cols, &mut next) {
+        let Some(p) = p else {
+            bad.push(format!("{name}: glyd-gpu's packer did not pack the random weights"));
+            continue;
+        };
+        let pb = crate::weights::upload_packed(p)?;
+        let (blocks, got) = (Buf::new(rows * cols * 2)?, Buf::new(rows * cols * 2)?);
+        for at in (0..rows).step_by(64) {
+            // SAFETY: the pack's buffers and room for the matrix, live.
+            unsafe { unpacker(&pb.pack).and_then(|u| unpack(u, &pb.pack, at as i64, 64, blocks.ptr + (at * cols * 2) as u64, dev.stream))? };
+        }
+        synced(dev, || format!("the blocks unpacked, {name}"))?;
+        let mut whole = vec![0u16; rows * cols];
+        blocks.read(0, &mut whole)?;
+        for (kind, ids) in [("one token many times, and the last", &one), ("every token once", &every)] {
+            let idb = Buf::new(8 * rows)?;
+            idb.write(0, ids)?;
+            got.fill_async(0x5A, dev.stream)?;
+            // SAFETY: the pack's buffers, the ids and an output of as many rows, live; the same stream.
+            let took = unsafe { self::rows(&pb.pack, idb.ptr, rows as i64, got.ptr, dev.stream) };
+            synced(dev, || format!("a prompt's rows by id, {name}"))?;
+            let mut v = vec![0u16; rows * cols];
+            got.read(0, &mut v)?;
+            let wrong = ids.iter().zip(v.chunks(cols)).filter(|(&id, row)| whole[id as usize * cols..(id as usize + 1) * cols] != **row).count();
+            n += rows;
+            if !matches!(took, Ok(true)) || wrong > 0 {
+                bad.push(format!("{name}, {kind}: {wrong} of {rows} rows are not the unpacked matrix's"));
             }
         }
     }

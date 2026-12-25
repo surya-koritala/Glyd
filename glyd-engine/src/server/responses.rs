@@ -1664,6 +1664,21 @@ mod tests {
         );
     }
 
+    /// A thought that a family with a reader of its own (Gemma 4) writes after its answer has begun is an item between two messages, in the events and in the
+    /// response they end with.
+    #[test]
+    fn a_thought_within_the_answer_is_an_item_of_its_own() {
+        let reply = "Let me look.\n<|channel>thought\nIs it a string?<channel|>It is mended.<turn|>";
+        let addr = crate::server::tests::serve_script_marked(reply, crate::server::tests::gemma_template(), "<turn|>");
+        let (st, body) = ask(addr, r#"{"input":"hi","stream":true,"max_output_tokens":200,"temperature":0}"#);
+        assert!(st == 200 && !body.contains("think>"), "{body}");
+        let evs = events(&body);
+        let done = evs.iter().find(|e| at(e, &["type"]).as_str() == Some("response.completed")).unwrap();
+        let items = at(done, &["response", "output"]).as_array().unwrap();
+        let said: Vec<(&str, &str)> = items.iter().map(|i| (at(i, &["type"]).as_str().unwrap(), at(i, &["content", "0", "text"]).as_str().unwrap())).collect();
+        assert_eq!(said, [("message", "Let me look.\n"), ("reasoning", "Is it a string?"), ("message", "It is mended.")], "{body}");
+    }
+
     /// The stream the SDK reads: `response.created` first, each item opened, its deltas, closed, and `response.completed` last with the whole response; every event numbered in order, and the output the deltas make the output the response has.
     #[test]
     fn a_response_streamed() {
