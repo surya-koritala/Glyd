@@ -499,6 +499,7 @@ impl Dyn {
         // (each draft's check made of its row of the pass's head rows on the GPU: `verify_rows` marked them)
         let (out, kept) = super::accept(&seq, &big, &mut crate::sched::Step(self), sampler)?;
         self.rewind(kept + 1)?;
+        self.count_round(n - 1, kept);
         if block_of(&dr.p.d).is_some() {
             // (a block head: its context of the kept rows, the round's last token and the kept drafts)
             // SAFETY: the model's Blk holds the verify pass's rows (`rewind` writes other buffers).

@@ -4647,7 +4647,7 @@ impl ModelStep for Dyn {
         Ok(())
     }
     fn drafted(&self) -> [u64; 3] {
-        self.lookup_n
+        self.rounds_n
     }
     /// A draft head that follows every sequence of the step (`Dyn::head_follows`).
     fn head_most(&self) -> usize {

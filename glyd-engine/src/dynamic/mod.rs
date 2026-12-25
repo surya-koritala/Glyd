@@ -2291,9 +2291,10 @@ pub struct Dyn {
     big: Part,
     draft: Option<Draft>,
     /// The drafter of the scheduler's lone sequence (src/draft.rs: prompt lookup, a draft model of any family), where `set_lookup` or `set_drafter` turned
-    /// one on; its rounds, tokens drafted and kept.
+    /// one on.
     lookup: Option<Box<dyn crate::draft::Drafter>>,
-    lookup_n: [u64; 3],
+    /// The drafting rounds the engine ran itself (`lookup`'s, a draft model's or a head's: not the guesses that rode in a scheduler's step), the tokens they drafted and those kept.
+    rounds_n: [u64; 3],
     /// The drafter as the start names it, and the most tokens it guesses a round (`say_drafter`).
     drafter_said: Option<(String, usize)>,
     pub layout: Layout,
@@ -3812,7 +3813,7 @@ impl Dyn {
             draft,
             lookup: None,
             drafter_said: None,
-            lookup_n: [0; 3],
+            rounds_n: [0; 3],
             layout,
             ropes,
             ring_off,
@@ -6397,9 +6398,16 @@ impl Dyn {
         self.lookup.is_some()
     }
 
-    /// Prompt lookup's rounds so far, the tokens they drafted, and those the model kept.
+    /// The engine's own drafting rounds so far, the tokens they drafted, and those the model kept: prompt lookup's where it drafts.
     pub fn lookup_stats(&self) -> (u64, u64, u64) {
-        (self.lookup_n[0], self.lookup_n[1], self.lookup_n[2])
+        (self.rounds_n[0], self.rounds_n[1], self.rounds_n[2])
+    }
+
+    /// A drafting round of the engine's own drafted `guessed` tokens, `kept` of them the model's.
+    fn count_round(&mut self, guessed: usize, kept: usize) {
+        for (c, v) in self.rounds_n.iter_mut().zip([1, guessed as u64, kept as u64]) {
+            *c += v;
+        }
     }
 
     /// Whether a sequence that decodes alone is drafted a round at a time (`ModelStep::draft`), where a drafter is set: its operations are checked in a verify pass and gone back in.
@@ -6500,9 +6508,7 @@ impl Dyn {
         let big: Vec<u32> = big.into_iter().map(|t| t as u32).collect();
         let (out, kept) = accept(&seq, &big, &mut crate::sched::Step(self), sampler)?;
         self.rewind(kept + 1)?;
-        for (c, v) in self.lookup_n.iter_mut().zip([1, n as u64 - 1, kept as u64]) {
-            *c += v;
-        }
+        self.count_round(n - 1, kept);
         Ok(Some(out))
     }
 
@@ -6598,6 +6604,7 @@ impl Dyn {
         // SAFETY: h holds the n rows' final hidden states.
         unsafe { self.kern.copy_row(self.dev.stream, self.big.slot(Slot::H), kept as i32, self.big.d.hidden as i32, dr.p.slot(Slot::Hid))? };
         self.n = n0 + kept + 1;
+        self.count_round(n - 1, kept);
         // (GLYD_PROF=1: a drafting round as a pass of its rows, the draft model's passes in it)
         self.prof_pass(n, 0)?;
         Ok(out)
