@@ -39,6 +39,11 @@ pub struct KvCache {
     pub prompt: Option<u32>,
     /// With DASH's router (`IndexForm::Dash`): what the sequence's last query read (`DashRead`: its keys, their biases, the blocks and their priors).
     pub dash: Option<DashRead>,
+    /// Of an attention that computes in f32 and keeps bf16 (`AttnRounding::Kept`), where a check asks: `kept`, the key and the value another engine kept of
+    /// each token to come, each token's in turn, which stand in the place of the rounding of the reference's own (none left: its own); and `made`, each
+    /// token's key and value as the reference made them, before any rounding, which the check holds the other engine's to (`testing::rounds_to`).
+    pub kept: std::collections::VecDeque<(Vec<f32>, Vec<f32>)>,
+    pub made: Option<Vec<(Vec<f32>, Vec<f32>)>>,
     /// The input is read both ways (an embedding model's pass, `model::RefModel::hidden_rows`): a query reads every key of the cache, those at positions
     /// after its own too, within its window on either side where the window is two-sided (`Attn::two_sided`). False: a key at or before the query alone.
     pub both: bool,
@@ -520,7 +525,7 @@ pub enum RopeArith {
 impl RopeArith {
     fn of(r: AttnRounding) -> RopeArith {
         match r {
-            AttnRounding::F32 | AttnRounding::Flash => RopeArith::F32,
+            AttnRounding::F32 | AttnRounding::Kept | AttnRounding::Flash => RopeArith::F32,
             AttnRounding::FlashTable => RopeArith::Table,
             AttnRounding::Eager | AttnRounding::Sdpa => RopeArith::Bf16,
         }
@@ -584,7 +589,8 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     }
     // (a bf16 engine's activation: rounded where the kind names its rounding points, as it is otherwise; the variants' other points below)
     use AttnRounding::*;
-    let r16 = |v: f32| if a.rounding == F32 { v } else { bf16(v) };
+    let plain = matches!(a.rounding, F32 | Kept);
+    let r16 = |v: f32| if plain { v } else { bf16(v) };
     let (rope16, score16, probs16, prescale) =
         (RopeArith::of(a.rounding), a.rounding == Eager, matches!(a.rounding, Flash | FlashTable | Eager), a.rounding == Sdpa);
     // (keys and values of inputs of their own, Inkling 2's full layers: `h` is the queries', the keys' and the values' normed inputs side by side)
@@ -664,7 +670,7 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     let raw_k = if store.is_some() { vec![0.0; nk * hd] } else { prod_of("k", hk)? };
     let mut v = match x0.filter(|_| a.v_res) {
         // (the value residual: the values' product of the blend of the block's input and the value source)
-        Some(x0) => p.prod("v", &value_input(h, x0, p.vec("v_res")?[0], a.rounding != F32))?.into_iter().map(r16).collect(),
+        Some(x0) => p.prod("v", &value_input(h, x0, p.vec("v_res")?[0], !plain))?.into_iter().map(r16).collect(),
         None if a.k_eq_v || store.is_some() => raw_k.clone(),
         None => prod_of("v", hv)?,
     };
@@ -939,6 +945,20 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         }
     };
     if store.is_none() {
+        // (the cache of an engine that computes in f32 and keeps bf16: this token reads its own key and value from it too)
+        let (k, v) = match a.rounding {
+            Kept => {
+                if let Some(made) = c.made.as_mut() {
+                    made.push((k.clone(), v.clone()));
+                }
+                match c.kept.pop_front() {
+                    Some((ok, ov)) if ok.len() == k.len() && ov.len() == v.len() => (ok, ov),
+                    Some((ok, ov)) => return err(format!("attention: a kept key of {} and value of {} for {} and {}", ok.len(), ov.len(), k.len(), v.len())),
+                    None => (k.into_iter().map(bf16).collect(), v.into_iter().map(bf16).collect()),
+                }
+            }
+            _ => (k, v),
+        };
         c.pos.push(pos);
         c.k.push(k);
         c.v.push(v);
