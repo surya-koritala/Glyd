@@ -5857,7 +5857,7 @@ mod tests {
 
         let mut before = SavedUp::read(record).unwrap();
         before.roster.clear();
-        assert!(before.name(&[1]).unwrap_err().contains("too old"));
+        assert!(before.name(&[1, 2]).unwrap_err().contains("too old"));
     }
 
     #[test]

@@ -8237,7 +8237,9 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 return;
             }
         }
-        let deadline = Instant::now() + Duration::from_secs(45);
+        // (one machine's part starts again at a time, six seconds apart)
+        let long = 45 + 10 * (machines as u64).saturating_sub(2);
+        let deadline = Instant::now() + Duration::from_secs(long);
         loop {
             let text = log_text(&log_path);
             if text.contains("READY: open ") {

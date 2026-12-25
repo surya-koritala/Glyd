@@ -50,10 +50,13 @@ pub(crate) fn follow(routes: usize) -> Duration {
 const TERM: u32 = 32;
 /// The epochs of a term that are one standby's.
 const SEAT: u32 = 26;
-/// How many terms a number may be above what is known here. One machine that reaches two standbys
-/// and nobody else gives its word to one after the other, a term higher each `PATIENCE`: this is
-/// a year of that. One more than a few terms ahead is taken once in `PATIENCE`, so that a machine
-/// that says what is not so cannot use up the terms, which would leave none for a takeover.
+/// How many terms a number may be above what is known here, and how many one machine may raise a
+/// standby's by in all. One that reaches two standbys and nobody else gives its word to one after
+/// the other, a term higher each `PATIENCE`: this is a year of that. The 64 machines of a cluster
+/// together, each saying what is not so, use up 2^26 of the 2^32 terms.
+///
+/// Nothing that a machine says here is kept on disk: a standby keeps a number once it went on at
+/// it, with the words of most of the machines, and a machine the one it gave its own word to.
 const FAR: u64 = 1 << 20;
 /// Whether a machine can have heard the epoch `number` where `known` is the highest known here.
 pub(crate) fn possible(number: u64, known: u64) -> bool {
@@ -102,8 +105,8 @@ pub(crate) struct Waiting {
     above: u64,
     next: u64,
     words: BTreeMap<NodeId, (Instant, u64)>,
-    /// When a number many terms ahead was last taken.
-    leapt: Option<Instant>,
+    /// By how many terms each machine raised `above`.
+    raised: BTreeMap<NodeId, u64>,
 }
 impl Waiting {
     /// `holders`: how many hold a copy, this one at place `seat` among them.
@@ -114,7 +117,7 @@ impl Waiting {
             above: 0,
             next: 0,
             words: BTreeMap::new(),
-            leapt: None,
+            raised: BTreeMap::new(),
         };
         waiting.among(seat, holders)?;
         Ok(waiting)
@@ -159,15 +162,13 @@ impl Waiting {
         // one this copy does not name yet, or this one before it was started again)
         let known = self.above.max(self.next).max(own.0);
         let highest = epoch.max(word.promised.0);
-        if !possible(highest, known) || word.promised.0 & ((1 << SEAT) - 1) != 0 {
+        let raises = (highest >> TERM).saturating_sub(known >> TERM);
+        let raised = self.raised.get(&node).map_or(raises, |r| r + raises);
+        if raised > FAR || word.promised.0 & ((1 << SEAT) - 1) != 0 {
             return Err(Error::Denied);
         }
-        if highest >> TERM > (known >> TERM) + MOST_HOLDERS as u64 {
-            let since = |at| now.saturating_duration_since(at);
-            if self.leapt.is_some_and(|at| since(at) < PATIENCE) {
-                return Err(Error::Denied);
-            }
-            self.leapt = Some(now);
+        if raises > 0 {
+            self.raised.insert(node, raised);
         }
         self.number(epoch)?;
         self.number(word.promised.0)?;
@@ -329,23 +330,22 @@ mod tests {
         assert!(Waiting::new(2, 2).is_err() && Waiting::new(0, MOST_HOLDERS + 1).is_err());
     }
 
-    /// What no machine can have heard is refused and changes nothing, and what is far ahead is
-    /// taken once in a while: one machine alone does not use up the numbers.
+    /// What no machine can have heard is refused and changes nothing, and one machine raises the
+    /// number only so far in all, however often it asks: it does not use up the terms.
     #[test]
     fn a_number_that_nobody_can_have_heard_changes_nothing() {
         let from = Instant::now();
         let mut w = Waiting::new(1, 3).unwrap();
-        let ask = |w: &mut Waiting, epoch: u64, promised: u64, s: u64| {
+        let ask = |w: &mut Waiting, epoch: u64, promised: u64, n: usize| {
             let word = Vote {
                 promised: Decimal(promised),
                 ..Vote::default()
             };
-            let now = from + Duration::from_secs(s);
             let own = (5, Edition::default());
-            w.heard(node(1), (epoch, SILENT, word), own, now)
+            w.heard(node(n), (epoch, SILENT, word), own, from)
                 .map(|offer| offer.next.0)
         };
-        let first = ask(&mut w, 5, 0, 0).unwrap();
+        let first = ask(&mut w, 5, 0, 1).unwrap();
         for (epoch, promised) in [
             (u64::MAX, 0),
             (5, u64::MAX),
@@ -354,19 +354,24 @@ mod tests {
             (5, (2 + FAR) << TERM),
             (5, first + 1),
         ] {
-            let said = ask(&mut w, epoch, promised, 0);
+            let said = ask(&mut w, epoch, promised, 1);
             assert_eq!(said, Err(Error::Denied), "{epoch:x} {promised:x}");
-            assert_eq!(ask(&mut w, 5, 0, 0), Ok(first), "{epoch:x} {promised:x}");
+            assert_eq!(ask(&mut w, 5, 0, 1), Ok(first), "{epoch:x} {promised:x}");
         }
-        // the next standby's own is a term ahead, a year's a leap
-        let second = ask(&mut w, 5, first + (1 << SEAT), 0).unwrap();
-        assert_eq!(second >> TERM, (first >> TERM) + 1);
-        let far = |n: u64| ((n >> TERM) + FAR) << TERM;
-        let third = ask(&mut w, 5, far(second), 0).unwrap();
-        assert!(third > far(second));
-        assert_eq!(ask(&mut w, 5, far(third), 29), Err(Error::Denied));
-        assert_eq!(ask(&mut w, 5, 0, 29), Ok(third));
-        assert!(ask(&mut w, 5, far(third), 30).unwrap() > far(third));
+        // the next standby's own is a term ahead; and so on until its share is used up
+        let mut next = ask(&mut w, 5, first + (1 << SEAT), 1).unwrap();
+        assert_eq!(next >> TERM, (first >> TERM) + 1);
+        let start = next >> TERM;
+        for step in [1 << 6, 1 << 12, 1 << 19, 1 << 19] {
+            let told = ((next >> TERM) + step) << TERM;
+            next = ask(&mut w, 5, told, 1).unwrap_or(next);
+        }
+        assert!((next >> TERM) - start < FAR, "{next:x}");
+        let more = ((next >> TERM) + FAR - 1) << TERM;
+        assert_eq!(ask(&mut w, 5, more, 1), Err(Error::Denied));
+        assert_eq!(ask(&mut w, 5, next, 1), Ok(next), "its word counts still");
+        let raised = ask(&mut w, 5, more, 2).unwrap();
+        assert!(raised > more, "another machine has a share of its own");
     }
 
     /// A word counts for the number it was given to, from a machine that does not hear the

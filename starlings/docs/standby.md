@@ -1,20 +1,31 @@
 # A standby coordinator
 
 The machine that runs `up` coordinates the cluster: it holds the members, the plan, the API and the web
-UI. `up --standby K` names machine K (2 to N, of a cluster of three machines or more) to go on in its
-place where it is lost.
+UI. `up --standby` names the machines that go on in its place where it is lost, of a cluster of three
+machines or more: one by its number (2 to N), several with commas between them, or `any`.
 
 ```sh
 starlings up --model M --machines 3 --standby 2
+starlings up --model M --machines 5 --standby 2,4
+starlings up --model M --machines 5 --standby any
 ```
 
-Nothing else changes in setting the cluster up: machine K joins as any other, and its `join` says
-`STANDING BY to coordinate the cluster, at ADDRESS`. `cluster nodes` (`glyd cluster ls`) says each
+Nothing else changes in setting the cluster up: a standby joins as any other machine, and its `join`
+says `STANDING BY to coordinate the cluster, at ADDRESS`. `cluster nodes` (`glyd cluster ls`) says each
 machine's `duty`: `coordinator`, `standby`, or none.
 
-## What the standby holds
+One of them coordinates at a time. Where that one is lost too, the next goes on, as long as more than
+half of the cluster's machines are left:
 
-The coordinator gives a copy of itself to the machine the operator named and to no other, over the
+| machines | may be lost one after the other |
+|---|---|
+| 3 or 4 | 1 |
+| 5 or 6 | 2 |
+| 7 or 8 | 3 |
+
+## What a standby holds
+
+The coordinator gives a copy of itself to the machines the operator named and to no other, over the
 cluster's authenticated channel, with a heartbeat's answer and only when the copy has changed:
 
 - the cluster's certificate authority with its private key, and the coordinator's own identity;
@@ -23,25 +34,39 @@ cluster's authenticated channel, with a heartbeat's answer and only when the cop
 
 Open invitations are not copied: a machine that was invited but not approved is invited again.
 
-The standby therefore holds the cluster's secrets, as the first machine does. Name a machine you trust
-as much as the first one. The copy is in a file only its account can read, in the state directory of its
-`join`. A standby cannot be changed later: a cluster with another one is set up again with a new
-`--state-dir`.
+A standby therefore holds the cluster's secrets, as the first machine does. Name only machines you trust
+as much as the first one, and `any` only where that is true of all of them. The copy is in a file only
+its account can read, in the state directory of its `join`.
+
+More standbys may be named later: start `up` again with all of them. None can be left out again, since it
+has the keys: a cluster without it is set up again with a new `--state-dir`.
 
 ## When it goes on
 
-Every machine asks the coordinator every 2 to 3 seconds. One that gets no answer asks the standby next,
-which counts it. The standby goes on as the coordinator once more than half of the cluster's machines
-have asked it, and not the coordinator, for 10 seconds. So:
+Every machine asks the coordinator every 2 to 3 seconds. One that gets no answer asks the standbys, and
+after 10 seconds without the coordinator it gives its word to one of them. A standby that has the word of
+more than half of the cluster's machines goes on as the coordinator. So:
 
 - a standby that cannot reach most machines never goes on, whatever it sees itself;
+- a machine's word is with one standby at a time. Another gets it only once the first can no longer
+  count it, and one that has it and does not go on in 30 seconds is passed over for the next;
 - a coordinator that has a standby places work only while most machines ask it. One that lost them
   says `HOLDING` and answers new requests 503 until they are back;
-- both halves of a split network cannot hold more than half of the machines, so at most one of the two
-  places work.
+- two parts of a split network cannot each hold more than half of the machines, so at most one of them
+  has a coordinator that places work.
 
-It goes on under an epoch far above any the coordinator before it can reach by starting again. A machine
-that has heard it refuses every lower epoch from then on, so nothing the old coordinator sends is taken.
+It goes on under an epoch that no other standby ever uses, far above any the coordinator before it can
+reach by starting again. A machine keeps the number it gave its word to on its disk and tells it to the
+next standby, which has to go above it. A machine that has heard the new coordinator refuses every lower
+epoch from then on, so nothing the old one sends is taken.
+
+The machines may be back at the old coordinator by the time a standby goes on. It therefore plans nothing
+before most of them follow it. Where they do not (within 30 seconds with one standby, 15 more for each
+one past that), it stands by again, and the layers stay where they are.
+
+The coordinator numbers what it gives its standbys, and tells every machine the newest that one of them
+has confirmed. A standby with an older copy is given no word by a machine that knows of a newer one. A
+machine that was revoked therefore does not come back with a takeover.
 
 The standby then plans the cluster again over the machines that answer it, as
 [a lost machine](daemon-pipeline.md#a-machine-lost-and-one-that-is-back) is planned without, and serves
@@ -68,7 +93,7 @@ UI is on the coordinator alone.
 
 The machine asked keeps the request and the tokens its client has. Where the coordinator is lost before
 the answer's end, the client's connection stays open and says `: waiting` every 10 seconds, and the
-answer goes on, after those tokens, at the machine that coordinates next: the standby, or the first one
+answer goes on, after those tokens, at the machine that coordinates next: a standby, or the first one
 where only its process ended and `up` started it again. The client gets one answer, with one id, each
 piece once and one usage. An answer of which the client has nothing yet, and one that does not stream,
 is asked for again from its start.
@@ -86,15 +111,19 @@ since their connections were to it. A client asks again, at any machine that is 
 
 Its `up`, started again with the same `--state-dir`, starts as the coordinator it was. The machines do
 not ask it, or refuse its epoch, so it places nothing. It finds the one that went on, follows it as the
-other machines do, and becomes its standby. It is planned with again under the same rule as any machine
-that is back. Where the machine that went on is lost in its turn, it coordinates again.
+other machines do, and becomes one of its standbys. It is planned with again under the same rule as any
+machine that is back. Where the machine that went on is lost in its turn, it may coordinate again. The
+machine that coordinates stays the one while most machines follow it: one that is back takes nothing
+over.
 
-Each machine keeps which of the two it is, so after a stop of the whole cluster each is started with the
+Each machine keeps what it is, so after a stop of the whole cluster each is started with the
 command it was started with first.
 
 ## Limits
 
-- One standby; it is not consensus among many. Where the coordinator and the standby are both lost, the
-  cluster waits for one of them.
-- A cluster of two machines has none: with one lost, neither side is more than half.
-- A machine with root access to either of the two can act as the cluster's authority, as before.
+- More than half of the machines must be left, however many of them stand by. Where they are not, or
+  where every machine that holds a copy is lost, the cluster waits for one to come back.
+- A cluster of two machines has no standby: with one lost, neither side is more than half.
+- What the operator changes in the last seconds before the coordinator is lost may not have reached a
+  standby yet. `cluster nodes` on the new one says what holds.
+- Whoever has root access to the first machine or to a standby can act as the cluster's authority.
