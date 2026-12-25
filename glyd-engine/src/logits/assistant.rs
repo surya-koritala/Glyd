@@ -281,36 +281,3 @@ pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<us
     }
     Ok((fails > 0) as usize)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dynamic::gemma4::made_for;
-    use crate::gemma4::ConfigG4;
-
-    /// A draft model is one of the model it was made for: one for another width, with other tokens, or whose query heads the model's key-value heads do not share evenly is told apart before anything of it is
-    /// loaded, and what does not fit is said. The model's own is taken, whether its config names the width or not, and so is one with more query heads that are shared evenly.
-    #[test]
-    fn a_draft_model_of_another_model_is_named_as_one() {
-        let c = ConfigG4::parse(super::super::GEMMA4_RANDOM_CONFIG, None, false).unwrap();
-        let of = |from: &str, to: &str, width: Option<u64>| {
-            assert!(CONFIG.contains(from), "{from}");
-            made_for(&ConfigG4::parse(&CONFIG.replacen(from, to, 1), None, true).unwrap(), width, &c).map_err(|e| e.msg)
-        };
-        let (heads, tokens) = (r#""num_attention_heads": 4"#, r#""vocab_size": 4096"#);
-        for r in [of(heads, heads, Some(512)), of(heads, heads, None), of(heads, r#""num_attention_heads": 8"#, Some(512))] {
-            assert_eq!(r, Ok(()));
-        }
-        let said = |r: std::result::Result<(), String>, why: &str| assert!(r.as_ref().is_err_and(|e| e.contains(why)), "{r:?}");
-        said(of(heads, heads, Some(384)), "made for a model 384 wide, and this one is 512 wide");
-        said(of(tokens, r#""vocab_size": 8192"#, Some(512)), "writes 8192 tokens, and this model has 4096");
-        said(
-            of(heads, r#""num_attention_heads": 1"#, Some(512)),
-            "its number of query heads (1) is not a multiple of the 2 key-value heads of this model's sliding attention",
-        );
-        said(of(heads, r#""num_attention_heads": 3"#, Some(512)), "its number of query heads (3) is not a multiple of the 2");
-        let global = ConfigG4 { kinds: vec![crate::gemma4::KindG4::Global; c.layers], ..c.clone() };
-        let own = ConfigG4::parse(CONFIG, None, true).unwrap();
-        said(made_for(&own, Some(512), &global).map_err(|e| e.msg), "reads the keys of a sliding attention layer, and this model has none");
-    }
-}

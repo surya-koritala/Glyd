@@ -336,3 +336,29 @@ pub fn describe_draft(dc: &ConfigG4, c: &ConfigG4) -> ModelDesc {
         masked: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A draft model is one of the model it was made for: one for another width, with other tokens, or whose query heads are no multiple of the model's key-value heads is told apart before anything of it is
+    /// loaded, and what does not fit is said. The model's own is taken, whether its config names the width or not, and so is one with twice the query heads.
+    #[test]
+    fn a_draft_model_of_another_model_is_named_as_one() {
+        let of = |draft| ConfigG4::parse(crate::logits::GEMMA4_RANDOM_CONFIG, None, draft).unwrap();
+        let (c, own) = (of(false), of(true));
+        assert_eq!((c.hidden, c.vocab, c.heads, c.kv_heads, c.global_kv_heads), (512, 4096, 4, 2, 1));
+        let why = |dc: &ConfigG4, width: Option<u64>, c: &ConfigG4| made_for(dc, width, c).map_err(|e| e.msg);
+        for (dc, width) in [(own.clone(), Some(512)), (own.clone(), None), (ConfigG4 { heads: 8, ..own.clone() }, Some(512))] {
+            assert_eq!(why(&dc, width, &c), Ok(()));
+        }
+        assert_eq!(why(&own, Some(384), &c), Err("it was made for a model 384 wide, and this one is 512 wide".to_string()));
+        assert_eq!(why(&ConfigG4 { vocab: 8192, ..own.clone() }, Some(512), &c), Err("it writes 8192 tokens, and this model has 4096".to_string()));
+        for heads in [0, 1, 3] {
+            let said = format!("its number of query heads ({heads}) is not a multiple of the 2 key-value heads of this model's sliding attention");
+            assert_eq!(why(&ConfigG4 { heads, ..own.clone() }, Some(512), &c), Err(said));
+        }
+        let global = ConfigG4 { kinds: vec![KindG4::Global; c.layers], ..c.clone() };
+        assert_eq!(why(&own, Some(512), &global), Err("it reads the keys of a sliding attention layer, and this model has none".to_string()));
+    }
+}
