@@ -13,10 +13,11 @@
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
 mod agreeing;
-mod alone;
 mod exact;
+mod follow_alone;
 mod guess_room;
 mod guesses;
+mod head_parts;
 mod judge;
 mod promptlp;
 mod written;
@@ -25,7 +26,6 @@ use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
 use crate::ffi::{err, Error, Result};
 use crate::weights::Layout;
-use alone::{head_alone, ALONE_CASES};
 use guesses::{users_looked_up, By, HEAD_CASES};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -14520,10 +14520,6 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         // (a joined head follows every sequence of the steps; the others draft one sequence alone)
         if case == "all" || HEAD_CASES.contains(&case) {
             return users_looked_up(case, level, users, a.num("tokens", 48usize)?, By::Head(k), a.flag("dir").map(Path::new));
-        }
-        // (one that follows the sequence that runs alone)
-        if ALONE_CASES.contains(&case) {
-            return head_alone(case, level, a.num("tokens", 48usize)?, k, a.flag("dir").map(Path::new));
         }
         return users_drafted(case, level, users, tokens, k);
     }
