@@ -44,6 +44,9 @@ pub const L40S: i64 = 4000;
 pub const PCIE: i64 = 5000;
 pub const GH200: i64 = 6000;
 pub const H100: i64 = 7000;
+/// The generations of a GPU's code (`generation`) that a table of measured classes names.
+pub const ADA: i64 = 89;
+pub const HOPPER: i64 = 90;
 /// A flag in a GPU's code: its routes with SPLIT, which the caller runs (opt-in; the engine never sets it).
 pub const WITH_SPLIT: i64 = 1 << 20;
 
@@ -114,6 +117,11 @@ pub fn kernel_set(cc: (i32, i32), name: &str, sms: i32) -> String {
 /// A GPU's code as the routes take it: its compute capability, major * 10 + minor, plus its class by name.
 pub fn gpu_code(cc: (i32, i32), name: &str) -> i64 {
     (cc.0 * 10 + cc.1) as i64 + gpu_class(name)
+}
+
+/// The compute capability in a GPU's code, whatever its class by name.
+pub(crate) fn generation(code: i64) -> i64 {
+    code % 1000
 }
 
 /// The current context's GPU, and the compute capability whose kernels and launches it takes: its own on NVIDIA's, on AMD's the generation they are built like
@@ -1084,7 +1092,6 @@ const WIDE: i32 = 3;
 /// every sum is added in the same order and the bits are the same: a matter of time alone, and a class may join this list without a reply changing. A GeForce card's
 /// stream-K blocks were faster (an RTX 4080 SUPER). The layouts of four to six bits, which decode faster, gained nothing by it at most shapes.
 fn wide_class(gpu: i64, u: Unpacker) -> bool {
-    const ADA: i64 = 89;
     [L4 + ADA, L40S + ADA].contains(&gpu) && matches!(u, Unpacker::Tiered)
 }
 

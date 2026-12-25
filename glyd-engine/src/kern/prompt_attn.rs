@@ -35,18 +35,21 @@ pub(crate) struct PromptTiles {
     d64: Form,
     d128: Form,
     d256: Form,
-    /// Heads of 256 in blocks of half the rows and as many warps: for a pass of so few rows that each such block has a processor of its own. Its sums are `d256`'s bits.
+    /// Heads of 256 in blocks of half the rows and as many warps, for a pass whose blocks of this form all run at once (`few_most`). Its sums are `d256`'s bits.
     d256_few: Form,
     d512: Form,
-    sms: u32,
+    /// The blocks of `d256_few` this GPU runs at once: its processors, times those a processor has room for. Up to that many the smaller blocks took less time on an L40S (one a processor) and an
+    /// H100 (two), past it more.
+    few_most: u32,
 }
 
-/// Whether a prompt's attention takes this kernel on a GPU of this code (`fold::gpu_code`): the classes where it was timed beside the kernels before it, at heads of 64 to 512, passes of
-/// 64 to 512 rows and 0 to 3,000 tokens before them, and took less every time. The others keep those until they are timed. The two differ in the last bits, so this is a table: two GPUs of
-/// one class answer alike.
+/// Whether a prompt's attention takes this kernel on a GPU of this code (`fold::gpu_code`). It was timed beside the kernels before it on an L40S and an H100, at heads of 64 to 512, passes
+/// of 64 to 512 rows and 0 to 3,000 tokens before them, and took less every time. A card of either generation that nobody timed has the same processors, so it takes it too, by its
+/// generation and not by its name (an H200, a GH200, an L40), and `attncheck` holds its sums to the exact ones on any card. Not so an L4 and GeForce Ada: their recorded results are of the
+/// kernels before, which they keep until they are timed and recorded again. The two differ in the last bits, so this is a table: two GPUs of one class answer alike.
 fn tiles_on(code: i64) -> bool {
-    use crate::fold::{H100, L40S, PCIE};
-    [L40S + 89, PCIE + 90, H100 + 90].contains(&code)
+    use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4};
+    generation(code) == HOPPER || (generation(code) == ADA && ![L4 + ADA, GEFORCE + ADA].contains(&code))
 }
 
 impl PromptTiles {
@@ -61,17 +64,19 @@ impl PromptTiles {
             return Ok(None);
         }
         let wide = smem(512, 4, 2, 32, false);
+        let few = form::<crate::kt::attn_tile_256_few>(dev, (2, 2, smem(256, 2, 2, 32, false)))?;
+        let few_most = dev.sms.max(1) as u32 * few.kern.blocks_per_sm_allowed(32 * few.warps * few.groups, few.smem)? as u32;
         Ok(Some(PromptTiles {
             d64: form::<crate::kt::attn_tile_64>(dev, (1, 4, smem(64, 1, 4, 64, false)))?,
             d128: form::<crate::kt::attn_tile_128>(dev, (1, 4, smem(128, 1, 4, 32, false)))?,
             d256: form::<crate::kt::attn_tile_256>(dev, (1, 4, smem(256, 1, 4, 32, true)))?,
-            d256_few: form::<crate::kt::attn_tile_256_few>(dev, (2, 2, smem(256, 2, 2, 32, false)))?,
+            d256_few: few,
             d512: if dev.smem_optin()? >= wide {
                 form::<crate::kt::attn_tile_512_wide>(dev, (4, 2, wide))?
             } else {
                 form::<crate::kt::attn_tile_512>(dev, (2, 2, smem(512, 2, 2, 16, true)))?
             },
-            sms: dev.sms.max(1) as u32,
+            few_most,
         }))
     }
 
@@ -86,7 +91,7 @@ impl PromptTiles {
         let f = match a.d {
             64 => &self.d64,
             128 => &self.d128,
-            256 if blocks(&self.d256_few) * nk <= self.sms => &self.d256_few,
+            256 if blocks(&self.d256_few) * nk <= self.few_most => &self.d256_few,
             256 => &self.d256,
             512 => &self.d512,
             d => return err(format!("a prompt's attention of heads of {d}")),
@@ -204,7 +209,7 @@ pub(crate) fn check(
                 kpos: pb.ptr,
                 ..AttnArgs::default()
             };
-            let mut run = |k: &crate::dynamic::attn::KernAttn, a: &AttnArgs, cuts: &[usize]| -> Result<Vec<u16>> {
+            let run = |k: &crate::dynamic::attn::KernAttn, a: &AttnArgs, cuts: &[usize]| -> Result<Vec<u16>> {
                 let out = Buf::zeroed(ROWS * nq * d * 2)?;
                 for c in cuts.windows(2) {
                     let row = (c[0] * nq * d * 2) as u64;
@@ -249,15 +254,26 @@ pub(crate) fn check(
 mod tests {
     use super::*;
 
-    /// An L40S and an H100 take the kernel; an A100's PCIe card (a class by its name alone) and every other class keep the kernels before.
+    /// Every card of Hopper and of Ada takes the kernel, whatever its name, but an L4 and GeForce; an A100's PCIe card (a class by its name alone) and the other generations keep the
+    /// kernels before.
     #[test]
-    fn a_prompts_attention_takes_the_tiles_on_an_l40s_and_an_h100() {
+    fn a_prompts_attention_takes_the_tiles_on_ada_and_hopper() {
         let of = |cc, name| tiles_on(crate::fold::gpu_code(cc, name));
-        assert!(of((8, 9), "NVIDIA L40S") && of((9, 0), "NVIDIA H100 PCIe") && of((9, 0), "NVIDIA H100 80GB HBM3"));
+        for (cc, name) in [
+            ((8, 9), "NVIDIA L40S"),
+            ((8, 9), "NVIDIA L40"),
+            ((8, 9), "NVIDIA RTX 6000 Ada Generation"),
+            ((9, 0), "NVIDIA H100 PCIe"),
+            ((9, 0), "NVIDIA H100 80GB HBM3"),
+            ((9, 0), "NVIDIA H100 NVL"),
+            ((9, 0), "NVIDIA H200"),
+            ((9, 0), "NVIDIA GH200 480GB"),
+        ] {
+            assert!(of(cc, name), "{name}");
+        }
         for (cc, name) in [
             ((8, 9), "NVIDIA L4"),
             ((8, 9), "NVIDIA GeForce RTX 4090"),
-            ((8, 9), "NVIDIA L40"),
             ((8, 6), "NVIDIA A10"),
             ((8, 0), "NVIDIA A100-PCIE-40GB"),
             ((12, 0), "NVIDIA GeForce RTX 5090"),
