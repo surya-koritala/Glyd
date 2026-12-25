@@ -763,6 +763,10 @@ pub trait ModelStep {
     fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
         Ok(vec![Vec::new(); seqs.len()])
     }
+    /// Whether the draft head's guesses for a sequence come of one pass, however many it makes (a block draft model's); else each further one takes a pass.
+    fn head_in_one_pass(&self) -> bool {
+        false
+    }
     /// The sequences the passes of `follow` left out since this was asked last, because a row of theirs to read was kept nowhere: none, or a fault.
     fn follow_lost(&mut self) -> u64 {
         0
@@ -1311,6 +1315,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
         (**self).follow(seqs)
+    }
+    fn head_in_one_pass(&self) -> bool {
+        (**self).head_in_one_pass()
     }
     fn follow_lost(&mut self) -> u64 {
         (**self).follow_lost()
@@ -2284,7 +2291,7 @@ impl<B: ModelStep> Sched<B> {
         let (exact, replay) = (be.exact(), be.replays());
         let overlap = be.one_step() && be.overlaps() && overlap_asked() && !exact;
         let lookup = if be.one_step() { be.rides() } else { None };
-        let heads = if be.one_step() { be.head_most() } else { 0 };
+        let (heads, one_pass) = (if be.one_step() { be.head_most() } else { 0 }, be.head_in_one_pass());
         let (emit, batches) = std::sync::mpsc::channel::<Vec<(Sender<Ev>, Ev)>>();
         std::thread::spawn(move || {
             for batch in batches {
@@ -2345,7 +2352,7 @@ impl<B: ModelStep> Sched<B> {
             heads,
             heads_all: false,
             heads_kept: Default::default(),
-            heads_pace: Default::default(),
+            heads_pace: crate::draft::HeadPace::by_passes(one_pass),
             worth: Default::default(),
             trial: Trial::default(),
             round_from: None,

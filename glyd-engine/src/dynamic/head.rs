@@ -57,9 +57,11 @@ pub(super) fn by_blocks(h: &ModelDesc) -> bool {
 }
 
 /// The slot of the state a draft head's row continues, the model's and the head's own alike: the residual streams (a head of the model's streams), or the
-/// final normed hidden state (a joined head: its final norm's output, which the LM head reads).
+/// final normed hidden state (a joined head: its final norm's output, which the LM head reads). Of a block draft model of its own checkpoint, what the model
+/// leaves for its context (`Op::Tap`).
 pub(super) fn state(h: &ModelDesc) -> Slot {
     match h.first {
+        _ if super::block::front(h).is_some() => Slot::Blk,
         _ if joined(h) => Slot::H,
         _ => Slot::S,
     }

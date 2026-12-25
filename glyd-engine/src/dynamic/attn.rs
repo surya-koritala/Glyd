@@ -1304,6 +1304,8 @@ impl Dyn {
     /// the 12-bit pages' decode is the bf16 cache's).
     pub(super) unsafe fn attn_lead(&self, p: &Part, a: &AttnOp, rows: (usize, usize), pos: (u64, u64)) -> Result<()> {
         let (s, k) = (self.dev.stream, rows.0);
+        // (as `attn`: a layer whose rows read none after them)
+        let pos = if a.in_order { (pos.0, pos.0) } else { pos };
         let (tab, t, dup) = self.row_tab(a.ring);
         let (kc, vc) = self.cache(a.ring);
         if !self.prepped.get() {
@@ -1384,17 +1386,7 @@ impl Dyn {
     /// sequence's; then the rows asked for a guess are moved to the pass's first and attend, each a row of its own sequence. The rows stand where a whole pass has them until their keys are made: a
     /// product of many rows sums a row by its place among them.
     pub(super) unsafe fn attn_brief(&self, p: &Part, a: &AttnOp, brief: &super::follow::Brief, pos: u64) -> Result<()> {
-        let (rows, parts) = brief.tabled;
-        if rows > 0 {
-            self.attn_prep_lead(p, a, rows, pos, (false, true))?;
-        }
-        for (k, part) in self.parts.iter().enumerate().skip(parts) {
-            self.at.set(Some(k));
-            let at = pos + 4 * part.row0 as u64;
-            let r = self.attn_prep_of(p, a, part.rows, (at, at), (false, true));
-            self.at.set(None);
-            r?;
-        }
+        self.attn_keys(p, a, brief.tabled, pos)?;
         let n = self.guess_rows.len();
         if n == 0 {
             return Ok(());
@@ -1408,12 +1400,28 @@ impl Dyn {
                 super::copy_d2d_async(at + (to * w) as u64, at + (from * w) as u64, w, self.dev.stream)?;
             }
         }
-        self.row_tables_of(brief.asked.0, brief.asked.1, n)?;
+        self.row_tables_of(brief.asked.0, brief.asked.1, n, 0)?;
         self.attn_prep_lead(p, a, n, brief.asked.1, (true, false))?;
         self.prepped.set(true);
         let r = self.attn_lead(p, a, (n, n), (brief.asked.1, brief.asked.1));
         self.prepped.set(false);
         r
+    }
+
+    /// The keys and values of a pass's every row, at the positions `pos`: those of the leading `rows`, which are the first `parts` parts, in one launch, each row's through its own table; then each
+    /// other part's.
+    pub(super) unsafe fn attn_keys(&self, p: &Part, a: &AttnOp, (rows, parts): (usize, usize), pos: u64) -> Result<()> {
+        if rows > 0 {
+            self.attn_prep_lead(p, a, rows, pos, (false, true))?;
+        }
+        for (k, part) in self.parts.iter().enumerate().skip(parts) {
+            self.at.set(Some(k));
+            let at = pos + 4 * part.row0 as u64;
+            let r = self.attn_prep_of(p, a, part.rows, (at, at), (false, true));
+            self.at.set(None);
+            r?;
+        }
+        Ok(())
     }
 
     /// The preparation: the queries into Qo, the keys and values into the ring (or a 12-bit ring's staging rows, then its pages).

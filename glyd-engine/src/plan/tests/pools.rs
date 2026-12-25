@@ -776,9 +776,11 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
         assert!(seen[0] > 0 && seen[1] > 0 && (seen[2] > 0) == !rings && before == most, "{seen:?}, {before} places on the largest, rings {rings}");
     }
     // (every guess of as many sequences as a step has rows for: all of them of few users, some of many)
-    assert_eq!([1, 4, 8, 12, 16, 48, 64].map(|u| head_places(u, 64)), [3, 12, 24, 36, 48, 48, 48]);
-    assert_eq!([1, 4, 8, 12, 16, 48].map(|u| head_places(u, 48)), [3, 12, 24, 36, 36, 36]);
-    assert_eq!([1, 4, 8, 48].map(|u| head_places(u, 16)), [3, 12, 12, 12]);
+    assert_eq!([1, 4, 8, 12, 16, 48, 64].map(|u| head_places(u, 64, 3)), [3, 12, 24, 36, 48, 48, 48]);
+    assert_eq!([1, 4, 8, 12, 16, 48].map(|u| head_places(u, 48, 3)), [3, 12, 24, 36, 36, 36]);
+    assert_eq!([1, 4, 8, 48].map(|u| head_places(u, 16, 3)), [3, 12, 12, 12]);
+    // (a block drafter's fifteen: one user's whole block, then the step's rows shared)
+    assert_eq!([1, 2, 4, 8, 16, 64].map(|u| head_places(u, 64, 15)), [15, 30, 60, 60, 60, 60]);
     // (`--no-draft` leaves it out, and `run`, whose one reply the scheduler does not hold, is planned as it was)
     let off = sizing::level_of(&args(&["serve", "q", "--no-draft"]), "q", "q", level, &mc(&text), None, None, Some(ctx)).unwrap();
     assert!(off.head.is_none());
@@ -807,7 +809,7 @@ fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
     let of = |words: &[&str]| {
         let a = args(&[words, &["--machine", "h100", "--context", "2048"][..]].concat());
         let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
-        (p.users, p.draft > 0, crate::cli::draft_left(&a, &dir))
+        (p.users, p.draft > 0, crate::cli::draft_left(&a, &dir, &p.head))
     };
     // (with no number of users a server takes four)
     for (users, n) in [(None, 4), (Some("1"), 1), (Some("2"), 2), (Some("4"), 4), (Some("16"), 16)] {
@@ -827,7 +829,7 @@ fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
         .unwrap();
     std::fs::create_dir_all(packed.join("draft")).unwrap();
     std::fs::write(packed.join("draft/config.json"), r#"{"model_type": "gemma4_unified_assistant"}"#).unwrap();
-    let said = crate::cli::draft_left(&args(&["serve", packed.to_str().unwrap()]), &packed).unwrap();
+    let said = crate::cli::draft_left(&args(&["serve", packed.to_str().unwrap()]), &packed, &Head::None).unwrap();
     assert!(said.contains(" google/gemma-4-12B-it-qat-assistant,"), "{said}");
 }
 
@@ -958,7 +960,7 @@ fn guesses_past_one_a_user_take_nothing_from_the_conversations() {
         {
             let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", level, &mc(text), None, None, asked).unwrap_or_else(|r| panic!("{name}: {}", r.what));
             let h = lv.head.clone().expect("a model with a head").expect("its bytes");
-            let rows = (1..=64).find(|&r| head_places(users, r) == users).expect("the rows of a step with one guess a user");
+            let rows = (1..=64).find(|&r| head_places(users, r, 3) == users).expect("the rows of a step with one guess a user");
             let one = sizing::HeadOf { room: h.room.of_rows(rows), ..h.clone() };
             let n = lv.needs(level, users, false, true, 0);
             for (gpu, free) in [(0, 56..=64u64), (1, 84..=96), (2, 168..=184)].into_iter().flat_map(|(g, r)| r.map(move |q| (g, q << 28))) {

@@ -16,9 +16,9 @@ pub(crate) mod entry;
 pub mod ernie;
 pub mod experts;
 mod follow;
-pub(crate) use follow::never_follows;
 #[cfg(feature = "dev")]
 pub use follow::speed as follow_speed;
+pub(crate) use follow::{follows_in, never_follows};
 pub mod fuse;
 pub mod gemma4;
 pub mod glm;
@@ -4705,7 +4705,7 @@ impl Dyn {
             }
             Op::BlockConv { conv, side, base, block, x, y } => {
                 let k = self.kblock.as_ref().ok_or_else(|| Error("a block draft model's convolution in an engine without its kernels".into()))?;
-                k.kern.conv(s, &conv, side, (p.slot(x), p.slot(Slot::Cp), p.small[base].ptr), p.slot(y), n, p.d.hidden, block)?;
+                k.kern.conv(s, &conv, side, (p.slot(x), p.slot(Slot::Cp), p.small[base].ptr), p.slot(y), n, p.d.hidden, k.rows.get().unwrap_or(block))?;
                 self.mark("draft head: a convolution over the block")
             }
             Op::Tap { at, of } => {
@@ -5497,7 +5497,8 @@ impl Dyn {
                 }
                 // (a preparation whose keys and values go to 12-bit pages writes staging rows and no sequence's ring: the pass's rows at once, and one
                 // write of them; the slots of each sequence's rows the pass made)
-                if !self.parts.is_empty() && !rows::row_wise(op) {
+                // (a block draft model's convolutions take a pass's blocks one after another, each of a sequence: `Dyn::follow_blocks`)
+                if !self.parts.is_empty() && !rows::row_wise(op) && !matches!(op, Op::BlockConv { .. }) {
                     // (the pass's first rows that decode, a token of a sequence each: an attention layer's, or a recurrent layer's operation that takes them (`rows::rows_state`),
                     // for all of them at once, each through its own table or state, which is what each row's own pass computes, bit for bit (the decode's plan is a sequence's
                     // own; the recurrent kernels the one-sequence ones' on a token))

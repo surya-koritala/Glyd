@@ -413,8 +413,8 @@ pub fn spread(gains: &[Vec<f32>], room: usize, pace: &Pace) -> Vec<usize> {
     out
 }
 
-/// The most guesses a draft head makes for a sequence after a step.
-pub const DEPTHS: usize = 8;
+/// The most guesses a draft head makes for a sequence after a step: a block of 16 rows' (`runtime::drafter`).
+pub const DEPTHS: usize = 16;
 
 /// How often a draft head's guesses are the model's own tokens, by their place after the row's token: of the steps in which every guess before it was kept, those that kept it too, the older ones
 /// for less.
@@ -459,6 +459,8 @@ pub struct HeadPace {
     seen: [(f32, f32); DEPTHS + 1],
     /// The host's part of a round whose rows the head reads: the steps it stands for, and its mean time.
     host: (f32, f32),
+    /// All of a sequence's guesses come of one pass (`HeadPace::of_blocks`).
+    one: bool,
     /// A check's own times, which no step changes.
     #[cfg(any(test, feature = "dev"))]
     still: bool,
@@ -468,10 +470,17 @@ impl HeadPace {
     /// A pass's time as a share of the step's before any was seen.
     const SHARE: f32 = 0.05;
 
-    /// The time for `depth` guesses beside a step of `step`: where none ran so deep, that of the nearest that did, by the passes.
+    /// Of a head whose guesses for a sequence come of one pass, however many, or of one more each (`one`: `ModelStep::head_in_one_pass`).
+    pub fn by_passes(one: bool) -> HeadPace {
+        HeadPace { one, ..Default::default() }
+    }
+
+    /// The time for `depth` guesses beside a step of `step`: where none ran so deep, that of the nearest that did, by the passes. One pass for all of them takes the time of any that guessed; only one
+    /// that guessed nothing is another.
     pub fn of(&self, depth: usize, step: f32) -> f32 {
-        let passes = |d: usize| d.max(1) as f32;
-        match self.seen.iter().enumerate().filter(|(_, x)| x.0 > 0.0).min_by_key(|(d, _)| d.abs_diff(depth)) {
+        let passes = |d: usize| if self.one { 1.0 } else { d.max(1) as f32 };
+        let like = |d: usize| !self.one || (d == 0) == (depth == 0);
+        match self.seen.iter().enumerate().filter(|(d, x)| x.0 > 0.0 && like(*d)).min_by_key(|(d, _)| d.abs_diff(depth)) {
             Some((d, &(_, t))) => t * passes(depth) / passes(d),
             None => Self::SHARE * step * passes(depth),
         }
@@ -509,7 +518,7 @@ impl HeadPace {
     /// A time a pass that stays as given.
     #[cfg(any(test, feature = "dev"))]
     pub fn still(pass: f32) -> HeadPace {
-        HeadPace { seen: std::array::from_fn(|d| (1.0, pass * d.max(1) as f32)), host: (0.0, 0.0), still: true }
+        HeadPace { seen: std::array::from_fn(|d| (1.0, pass * d.max(1) as f32)), host: (0.0, 0.0), one: false, still: true }
     }
 }
 
@@ -1037,7 +1046,7 @@ mod tests {
 
     /// The guesses a step of `users` sequences takes: `head_places`, in steps of up to the model's `rows`.
     fn places(m: &Recorded, users: usize) -> usize {
-        head_places(users, m.rows)
+        head_places(users, m.rows, HEAD_GUESSES)
     }
 
     /// The tokens a ms of `rounds` rounds of `users` users as `m` was recorded, the first guess of a sequence kept `kept` as often as recorded: with `fixed` guesses each or, with none, as the scheduler
@@ -1207,7 +1216,7 @@ mod tests {
     fn room_for_more_guesses_than_pay_costs_next_to_nothing() {
         let (all, users) = (&RECORDED[1], 16);
         // (the rows of a step that give so many users one guess each)
-        let rows = (1..=64).find(|&r| head_places(users, r) == users).unwrap();
+        let rows = (1..=64).find(|&r| head_places(users, r, HEAD_GUESSES) == users).unwrap();
         let one = &Recorded { rows, ..RECORDED[1] };
         assert_eq!((places(all, users), places(one, users)), (3 * users, users));
         for (clock, host) in [(false, 0.0), (true, 0.0), (false, 1.0)] {
