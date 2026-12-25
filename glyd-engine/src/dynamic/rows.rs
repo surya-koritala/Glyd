@@ -1815,13 +1815,21 @@ impl Dyn {
             }
             Op::MambaConv { w, bias, state, cd, row, x_off } => {
                 let x = p.slot(Slot::Mix) + (x_off * 2) as u64;
-                self.kmamba.conv_rows(s, x, row as i32, p.small[w].ptr, p.small[bias].ptr, sts(state), ss, p.slot(Slot::Xc), ru, cd as i32)?;
+                let (row, w, y, cd) = (row as i32, (p.small[w].ptr, p.small[bias].ptr), p.slot(Slot::Xc), cd as i32);
+                match self.held_table(state) {
+                    Some(tab) => self.kmamba.conv_held(s, x, row, w, tab, y, ru, cd)?,
+                    None => self.kmamba.conv_rows(s, x, row, w.0, w.1, sts(state), ss, y, ru, cd)?,
+                }
                 self.mark("Mamba-2: convolution")
             }
             Op::MambaScan { dt_bias, a_log, d, state, cd, row, dt_off, nh, ng } => {
                 let (xc, dtr, core) = (p.slot(Slot::Xc), p.slot(Slot::Mix) + (dt_off * 2) as u64, p.slot(Slot::Core));
                 let (dtb, al, dd) = (p.small[dt_bias].ptr, p.small[a_log].ptr, p.small[d].ptr);
-                self.kmamba.ssm_rows(s, xc, cd as i32, dtr, row as i32, dtb, al, dd, sts(state), ss, core, ru, nh as i32, ng as i32, 0.0)?;
+                let (cd, row, nh, ng) = (cd as i32, row as i32, nh as i32, ng as i32);
+                match self.held_table(state) {
+                    Some(tab) => self.kmamba.ssm_held(s, (xc, cd), (dtr, row), (dtb, al, dd), tab, core, ru, (nh, ng), 0.0)?,
+                    None => self.kmamba.ssm_rows(s, xc, cd, dtr, row, dtb, al, dd, sts(state), ss, core, ru, nh, ng, 0.0)?,
+                }
                 self.mark("Mamba-2: scan")
             }
             Op::ShortConv { w, state, d, taps, row } => {

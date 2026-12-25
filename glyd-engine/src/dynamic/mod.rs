@@ -6532,6 +6532,7 @@ impl Dyn {
             unsafe {
                 match *op {
                     Op::GdnDelta { state: i, nk, nv, .. } => self.k35.delta_held_state(s, from[i], rings[i], word, to[i], nk as i32, nv as i32)?,
+                    Op::MambaScan { state: i, nh, ng, .. } => self.kmamba.scan_held_state(s, from[i], rings[i], word, to[i], nh as i32, ng as i32)?,
                     ref op => {
                         if let Some((i, c, h)) = held_rows::inputs(op, self.big.d.hidden) {
                             self.k35.inputs_held_state(s, from[i], rings[i], word, to[i], c, h)?;

@@ -8,8 +8,10 @@
 
 use crate::dev::{Buf, Dev};
 use crate::dynamic::attn::{AttnArgs, KernAttn, SPLITS};
-use crate::ffi::Result;
-use crate::kern::{held_word, noted_bytes, GdnWs, Kern35, KernGlm, KernMamba2, KernShortConv, HELD, SHORT_CONV_TAPS};
+use crate::ffi::{err, Result};
+use crate::kern::{
+    held_word, noted_bytes, scan_noted_bytes, GdnWs, Kern35, KernGlm, KernMamba2, KernShortConv, HELD, MAMBA2_HEAD, MAMBA2_STATE, SHORT_CONV_TAPS,
+};
 use crate::qwen35_ref::{bf16, conv_step, delta_step, gated_norm, l2norm, sigmoid, softplus};
 
 struct Rng(u64);
@@ -428,6 +430,127 @@ fn delta_case(t: &mut Tally, k: &Kern35, dev: &Dev, r: &mut Rng, nk: usize, nv: 
 const NEW: usize = 8;
 const RING: usize = HELD + NEW;
 
+/// A kind of layer whose two states, its convolution's and its recurrence's, are written now and then: the gated delta rule of `nk` key heads and `nv` value heads, the selective scan of `nh`
+/// heads in `ng` groups.
+#[derive(Clone, Copy)]
+enum HeldKind {
+    Delta { nk: usize, nv: usize },
+    Scan { nh: usize, ng: usize },
+}
+
+impl HeldKind {
+    fn say(&self) -> String {
+        match *self {
+            HeldKind::Delta { nk, nv } => format!("gated delta rule ({nk} key heads, {nv} value heads)"),
+            HeldKind::Scan { nh, ng } => format!("selective scan ({nh} heads in {ng} groups)"),
+        }
+    }
+
+    /// A row's values: the convolution's, the recurrence's other inputs (the gates, or dt), and its outputs.
+    fn widths(&self) -> (usize, usize, usize) {
+        match *self {
+            HeldKind::Delta { nk, nv } => ((2 * nk + nv) * 128, 2 * nv, nv * 128),
+            HeldKind::Scan { nh, ng } => (nh * MAMBA2_HEAD + 2 * ng * MAMBA2_STATE, nh, nh * MAMBA2_HEAD),
+        }
+    }
+
+    /// The bytes of the two states, and of a row's notes for each.
+    fn bytes(&self) -> ([usize; 2], [usize; 2]) {
+        let c = self.widths().0;
+        let (state, note) = match *self {
+            HeldKind::Delta { nk, nv } => (4 * nv * 128 * 128, noted_bytes(nk, nv)),
+            HeldKind::Scan { nh, ng } => (4 * nh * MAMBA2_HEAD * MAMBA2_STATE, scan_noted_bytes(nh, ng)),
+        };
+        ([3 * c * 2, state], [2 * c, note])
+    }
+}
+
+/// Such a layer with its kernels and its random parameters: the convolution's taps and biases, and the recurrence's log A, dt's bias and D.
+struct HeldLayer<'a> {
+    kind: HeldKind,
+    k: &'a Kern35,
+    m: &'a KernMamba2,
+    s: crate::ffi::Stream,
+    w: Buf,
+    bias: Buf,
+    a_log: Buf,
+    dt: Buf,
+    d: Buf,
+}
+
+impl<'a> HeldLayer<'a> {
+    fn new(kind: HeldKind, (k, m): (&'a Kern35, &'a KernMamba2), dev: &Dev, r: &mut Rng) -> Result<HeldLayer<'a>> {
+        let (c, heads) = (kind.widths().0, if let HeldKind::Delta { nv, .. } = kind { nv } else { kind.widths().1 });
+        let a_log = r.v(heads, -1.0, 1.0);
+        // (the delta rule's is fp32)
+        let a_log = if let HeldKind::Delta { .. } = kind { up32(&a_log)? } else { up(&a_log)? };
+        let (dt, w, bias, d) = (up(&r.v(heads, -1.0, 1.0))?, up(&r.v(c * 4, -0.6, 0.6))?, up(&r.v(c, -0.3, 0.3))?, up(&r.v(heads, -1.0, 1.0))?);
+        Ok(HeldLayer { kind, k, m, s: dev.stream, w, bias, a_log, dt, d })
+    }
+
+    /// The convolution of `rows` rows at `x`, their states written after each (`sts`, a table `ss` entries a row).
+    ///
+    /// # Safety
+    /// Live buffers of the sizes the kernels read and write.
+    unsafe fn conv_each(&self, x: u64, (sts, ss): (u64, i32), y: u64, rows: u32) -> Result<()> {
+        let c = self.kind.widths().0 as i32;
+        match self.kind {
+            HeldKind::Delta { .. } => self.k.conv_rows(self.s, x, c, self.w.ptr, sts, ss, y, rows, c),
+            HeldKind::Scan { .. } => self.m.conv_rows(self.s, x, c, self.w.ptr, self.bias.ptr, sts, ss, y, rows, c),
+        }
+    }
+
+    /// The recurrence of `rows` rows, the convolution's at `xc` and the other inputs at `b`, their states written after each.
+    ///
+    /// # Safety
+    /// As `conv_each`.
+    unsafe fn each(&self, (xc, b): (u64, u64), (sts, ss): (u64, i32), y: u64, rows: u32) -> Result<()> {
+        let (c, sb) = (self.kind.widths().0 as i32, self.kind.widths().1 as i32);
+        let (al, dt) = (self.a_log.ptr, self.dt.ptr);
+        match self.kind {
+            HeldKind::Delta { nk, nv } => self.k.delta_rows(self.s, xc, c, b, sb, al, dt, sts, ss, y, rows, nk as i32, nv as i32),
+            HeldKind::Scan { nh, ng } => self.m.ssm_rows(self.s, xc, c, b, sb, dt, al, self.d.ptr, sts, ss, y, rows, nh as i32, ng as i32, 0.0),
+        }
+    }
+
+    /// `conv_each` with the states written now and then, by the table of states, rings and words.
+    ///
+    /// # Safety
+    /// As `conv_each`.
+    unsafe fn conv_held(&self, x: u64, table: (u64, i32, i32), y: u64, rows: u32) -> Result<()> {
+        let c = self.kind.widths().0 as i32;
+        match self.kind {
+            HeldKind::Delta { .. } => self.k.conv_held(self.s, x, c, self.w.ptr, table, y, rows, c),
+            HeldKind::Scan { .. } => self.m.conv_held(self.s, x, c, (self.w.ptr, self.bias.ptr), table, y, rows, c),
+        }
+    }
+
+    /// `each` with the states written now and then.
+    ///
+    /// # Safety
+    /// As `conv_each`.
+    unsafe fn held(&self, (xc, b): (u64, u64), table: (u64, i32, i32), y: u64, rows: u32) -> Result<()> {
+        let (x, b) = ((xc, self.kind.widths().0 as i32), (b, self.kind.widths().1 as i32));
+        let (al, dt) = (self.a_log.ptr, self.dt.ptr);
+        match self.kind {
+            HeldKind::Delta { nk, nv } => self.k.delta_held(self.s, x, b, al, dt, table, y, rows, nk as i32, nv as i32),
+            HeldKind::Scan { nh, ng } => self.m.ssm_held(self.s, x, b, (dt, al, self.d.ptr), table, y, rows, (nh as i32, ng as i32), 0.0),
+        }
+    }
+
+    /// Both states after the held rows `word` names, from those at `st` and the rings at `notes`, written to `to`.
+    ///
+    /// # Safety
+    /// As `conv_each`.
+    unsafe fn states(&self, st: [u64; 2], notes: [u64; 2], word: u64, to: [u64; 2]) -> Result<()> {
+        self.k.inputs_held_state(self.s, st[0], notes[0], word, to[0], self.kind.widths().0, 3)?;
+        match self.kind {
+            HeldKind::Delta { nk, nv } => self.k.delta_held_state(self.s, st[1], notes[1], word, to[1], nk as i32, nv as i32),
+            HeldKind::Scan { nh, ng } => self.m.scan_held_state(self.s, st[1], notes[1], word, to[1], nh as i32, ng as i32),
+        }
+    }
+}
+
 /// What `held_bits` ran and found.
 #[derive(Default)]
 struct HeldRun {
@@ -440,11 +563,10 @@ struct HeldRun {
     differ: usize,
 }
 
-/// The convolution and the gated delta rule with states written now and then (`Kern35::conv_held`, `delta_held`) against states written after every row (`conv_rows`, `delta_rows`), bit for bit, on
-/// random rows: `users` sequences over `steps` steps, each step 1 to 8 rows of each (its own token, then guesses), of which 1 to all are kept; the states written after the sequence's own token,
+/// A layer's convolution and recurrence with states written now and then (`HeldLayer::held`) against states written after every row (`HeldLayer::each`), bit for bit, on random rows: `users` sequences over `steps` steps, each step 1 to 8 rows of each (its own token, then guesses), of which 1 to all are kept; the states written after the sequence's own token,
 /// after its held rows, after all but the last of them or not at all, by chance, another for each sequence. Now and then a sequence's states after its held rows are written to a copy too.
 /// `skip`: a planted mistake, the oldest held row left out.
-fn held_bits(k: &Kern35, dev: &Dev, r: &mut Rng, (nk, nv): (usize, usize), users: usize, steps: usize, skip: bool) -> Result<HeldRun> {
+fn held_bits(l: &HeldLayer, dev: &Dev, r: &mut Rng, users: usize, steps: usize, skip: bool) -> Result<HeldRun> {
     // (a sequence: a place of its two states after each of a step's rows and one more, the place they are in; the states written now and then, their rings, the first held row and how many)
     struct Seq {
         places: Vec<[Buf; 2]>,
@@ -454,16 +576,13 @@ fn held_bits(k: &Kern35, dev: &Dev, r: &mut Rng, (nk, nv): (usize, usize), users
         first: usize,
         held: usize,
     }
-    let c = (2 * nk + nv) * 128;
-    let (sizes, notes) = ([3 * c * 2, 4 * nv * 128 * 128], [2 * c, noted_bytes(nk, nv)]);
-    let (al, dt) = (up32(&(0..nv).map(|_| r.f(-1.0, 1.0)).collect::<Vec<_>>())?, up(&r.v(nv, -1.0, 1.0))?);
-    let w = up(&r.v(c * 4, -0.6, 0.6))?;
+    let ((c, b, out), (sizes, notes)) = (l.kind.widths(), l.kind.bytes());
     let mut pick = |n: usize| (r.f(0.0, n as f32) as usize).min(n - 1);
     let mut start = Rng(0x2026_1224_0035_0002);
     let two = |n: [usize; 2]| -> Result<[Buf; 2]> { Ok([Buf::zeroed(n[0])?, Buf::zeroed(n[1])?]) };
     let mut seqs = (0..users)
         .map(|_| {
-            let (s0, s1): (Vec<f32>, Vec<f32>) = (start.v(3 * c, -3.0, 3.0), (0..nv * 128 * 128).map(|_| start.f(-0.1, 0.1)).collect());
+            let (s0, s1): (Vec<f32>, Vec<f32>) = (start.v(3 * c, -3.0, 3.0), (0..sizes[1] / 4).map(|_| start.f(-0.1, 0.1)).collect());
             let mut places = vec![[up(&s0)?, up32(&s1)?]];
             for _ in 0..NEW {
                 places.push(two(sizes)?);
@@ -478,7 +597,7 @@ fn held_bits(k: &Kern35, dev: &Dev, r: &mut Rng, (nk, nv): (usize, usize), users
         Ok(v)
     };
     let differ = |a: &Buf, b: &Buf, bytes: usize| -> Result<usize> { Ok(read(a, bytes)?.iter().zip(&read(b, bytes)?).filter(|(x, y)| x != y).count()) };
-    let (ci, sba, ki, vi) = (c as i32, 2 * nv as i32, nk as i32, nv as i32);
+    let at = |b: &[Buf; 2]| [b[0].ptr, b[1].ptr];
     let mut n = HeldRun::default();
     for step in 0..steps {
         let (mut sts, mut words) = (Vec::<u64>::new(), Vec::<u64>::new());
@@ -509,10 +628,7 @@ fn held_bits(k: &Kern35, dev: &Dev, r: &mut Rng, (nk, nv): (usize, usize), users
             if q.held > 0 && pick(3) == 0 {
                 let word = held_word(q.first, q.held, 0, q.held, RING);
                 // SAFETY: the sequence's states and rings, and the copy's buffers, of the sizes the kernels read and write; read after a synchronize.
-                unsafe {
-                    k.inputs_held_state(dev.stream, q.states[0].ptr, q.rings[0].ptr, word, copy[0].ptr, c, 3)?;
-                    k.delta_held_state(dev.stream, q.states[1].ptr, q.rings[1].ptr, word, copy[1].ptr, ki, vi)?;
-                }
+                unsafe { l.states(at(&q.states), at(&q.rings), word, at(&copy))? };
                 dev.sync()?;
                 n.copies += 1;
                 n.differ += differ(&copy[0], &q.places[q.at][0], sizes[0])? + differ(&copy[1], &q.places[q.at][1], sizes[1])?;
@@ -520,21 +636,21 @@ fn held_bits(k: &Kern35, dev: &Dev, r: &mut Rng, (nk, nv): (usize, usize), users
             did.push((rows, keep, free));
         }
         let rows = sts.len() / 4;
-        let (x, ba) = (up(&start.v(rows * c, -3.0, 3.0))?, up(&start.v(rows * 2 * nv, -3.0, 3.0))?);
+        let (x, ba) = (up(&start.v(rows * c, -3.0, 3.0))?, up(&start.v(rows * b, -3.0, 3.0))?);
         let (places, table) = (Buf::new(8 * sts.len())?, Buf::new(8 * words.len())?);
         places.write(0, &sts)?;
         table.write(0, &words)?;
-        let (want, got) = (two([rows * c * 2, rows * nv * 256])?, two([rows * c * 2, rows * nv * 256])?);
-        let (s, ru, at) = (dev.stream, rows as u32, |i: usize| places.ptr + 8 * i as u64);
+        let (want, got) = (two([rows * c * 2, rows * out * 2])?, two([rows * c * 2, rows * out * 2])?);
+        let ru = rows as u32;
         // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
         unsafe {
-            k.conv_rows(s, x.ptr, ci, w.ptr, at(0), 4, want[0].ptr, ru, ci)?;
-            k.delta_rows(s, want[0].ptr, ci, ba.ptr, sba, al.ptr, dt.ptr, at(1), 4, want[1].ptr, ru, ki, vi)?;
-            k.conv_held(s, x.ptr, ci, w.ptr, (table.ptr, 0, 2), got[0].ptr, ru, ci)?;
-            k.delta_held(s, (got[0].ptr, ci), (ba.ptr, sba), al.ptr, dt.ptr, (table.ptr, 1, 2), got[1].ptr, ru, ki, vi)?;
+            l.conv_each(x.ptr, (places.ptr, 4), want[0].ptr, ru)?;
+            l.each((want[0].ptr, ba.ptr), (places.ptr + 8, 4), want[1].ptr, ru)?;
+            l.conv_held(x.ptr, (table.ptr, 0, 2), got[0].ptr, ru)?;
+            l.held((got[0].ptr, ba.ptr), (table.ptr, 1, 2), got[1].ptr, ru)?;
         }
         dev.sync()?;
-        n.differ += differ(&want[0], &got[0], rows * c * 2)? + differ(&want[1], &got[1], rows * nv * 256)?;
+        n.differ += differ(&want[0], &got[0], rows * c * 2)? + differ(&want[1], &got[1], rows * out * 2)?;
         for (q, (rows, keep, free)) in seqs.iter_mut().zip(did) {
             let kept = 1 + pick(rows);
             n.rows += rows;
@@ -555,54 +671,91 @@ fn held_bits(k: &Kern35, dev: &Dev, r: &mut Rng, (nk, nv): (usize, usize), users
     Ok(n)
 }
 
-/// `held_bits` of nk key heads and nv value heads, and with its planted mistake, which it has to see.
-fn held_case(t: &mut Tally, k: &Kern35, dev: &Dev, r: &mut Rng, nk: usize, nv: usize) -> Result<()> {
-    let n = held_bits(k, dev, r, (nk, nv), 5, 60, false)?;
+/// `held_bits` of a kind of layer, and with its planted mistake, which it has to see.
+fn held_case(t: &mut Tally, k: (&Kern35, &KernMamba2), dev: &Dev, r: &mut Rng, kind: HeldKind) -> Result<()> {
+    let l = HeldLayer::new(kind, k, dev, r)?;
+    let n = held_bits(&l, dev, r, 5, 60, false)?;
     let tried = n.again > 0 && n.wrote > 0 && n.copies > 0;
     let what = format!(
-        "convolution and gated delta rule ({nk} key heads, {nv} value heads), states written now and then: {} rows, {} run again, {} states written, {} made for a copy: {} values not those of states written after every row",
-        n.rows, n.again, n.wrote, n.copies, n.differ
+        "convolution and {}, states written now and then: {} rows, {} run again, {} states written, {} made for a copy: {} values not those of states written after every row",
+        kind.say(),
+        n.rows,
+        n.again,
+        n.wrote,
+        n.copies,
+        n.differ
     );
     t.say(&what, tried && n.differ == 0);
-    let n = held_bits(k, dev, r, (nk, nv), 5, 12, true)?;
+    let n = held_bits(&l, dev, r, 5, 12, true)?;
     t.say(&format!("the same with the oldest held row left out, a planted mistake: {} values differ", n.differ), n.differ > 0);
     Ok(())
 }
 
-/// `glyd-engine deltabench [--users 1,4,8,16] [--heads 16x48] [--layers 48] [--mb 604] [--rounds 5] [--no-check]`: a decode step's gated delta rule over `--layers` layers, the state written after
-/// every row (guesses each to a place of its own) against states written now and then, the rows since run again from their notes. The bits first. Then the times, ms a step: graphs of as many calls
+/// The selective scan's states written now and then (`held_case`), at a small model's heads and at large ones' (`scancheck`).
+pub(crate) fn held_scans(dev: &Dev) -> Result<()> {
+    let (k, m) = (Kern35::load(dev)?, KernMamba2::load(dev)?);
+    let mut t = Tally { failed: Vec::new() };
+    let mut r = Rng(0x2026_1225_0035_0001);
+    // (the heads of a group are whole ones: a model of others is refused as it is read, `runtime::describe`)
+    for (nh, ng) in [(64, 8), (3, 1), (128, 8), (24, 4)] {
+        held_case(&mut t, (&k, &m), dev, &mut r, HeldKind::Scan { nh, ng })?;
+    }
+    match t.failed.is_empty() {
+        true => Ok(()),
+        false => err("a scan with states written now and then: not the same bits"),
+    }
+}
+
+/// `glyd-engine deltabench [--users 1,4,8,16] [--heads 16x48 | --scan 64x8] [--layers 48] [--mb 604] [--rounds 5] [--no-check]`: a decode step's gated delta rule (or its selective scan, of so many
+/// heads in so many groups) over `--layers` layers, the state written after every row (guesses each to a place of its own) against states written now and then, the rows since run again from their notes. The bits first. Then the times, ms a step: graphs of as many calls
 /// as make `--mb` megabytes of states (each call its own, so that they come from the card's memory), the ways in turn, the median of `--rounds`.
 pub fn time_held(a: &crate::args::Args) -> Result<()> {
     use crate::dev::{Graph, Timer};
     let dev = Dev::new(0)?;
-    let k = Kern35::load(&dev)?;
+    let (k, m) = (Kern35::load(&dev)?, KernMamba2::load(&dev)?);
     let s = dev.stream;
     let mut r = Rng(0x2026_1224_0035_0001);
-    let (nk, nv) = a.flag("heads").unwrap_or("16x48").split_once('x').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))).unwrap_or((16usize, 48usize));
+    let two = |v: &str| {
+        v.split_once('x')
+            .and_then(|(x, y)| Some((x.parse::<usize>().ok()?, y.parse::<usize>().ok()?)))
+            .ok_or_else(|| crate::ffi::Error(format!("{v}: two numbers, as 16x48")))
+    };
+    let kind = match a.flag("scan") {
+        Some(v) => match two(v)? {
+            (nh, ng) if ng > 0 && nh >= ng && nh % ng == 0 => HeldKind::Scan { nh, ng },
+            _ => return err(format!("--scan {v}: heads in whole groups, as 64x8")),
+        },
+        None => two(a.flag("heads").unwrap_or("16x48")).map(|(nk, nv)| HeldKind::Delta { nk, nv })?,
+    };
     let (layers, mb, rounds) = (a.num("layers", 48usize)?, a.num("mb", 604usize)?, a.num("rounds", 5usize)?);
     let users: Vec<usize> = a.flag("users").unwrap_or("1,4,8,16").split(',').filter_map(|x| x.trim().parse().ok()).collect();
-    let (c, size, note) = ((2 * nk + nv) * 128, 4 * nv * 128 * 128, noted_bytes(nk, nv));
+    let ((c, b, out), ([_, size], [_, note])) = (kind.widths(), kind.bytes());
     println!(
-        "{} (sm_{}{}): the delta rule of {nk} key heads and {nv} value heads; a state {size} bytes a layer, a row's notes {note} ({:.2}%); {layers} layers: {:.1} MB and {:.2} MB",
+        "{} (sm_{}{}): the {}; a state {size} bytes a layer, a row's notes {note} ({:.2}%); {layers} layers: {:.1} MB and {:.2} MB",
         dev.name,
         dev.cc.0,
         dev.cc.1,
+        kind.say(),
         100.0 * note as f64 / size as f64,
         (layers * size) as f64 / 1e6,
         (layers * note) as f64 / 1e6
     );
     if !a.has("no-check") {
         let mut t = Tally { failed: Vec::new() };
-        for (nk, nv) in [(nk, nv), (4, 8), (16, 32)] {
-            held_case(&mut t, &k, &dev, &mut r, nk, nv)?;
+        let others = match kind {
+            HeldKind::Delta { .. } => [(4, 8), (16, 32)].map(|(nk, nv)| HeldKind::Delta { nk, nv }),
+            HeldKind::Scan { .. } => [(3, 1), (24, 4)].map(|(nh, ng)| HeldKind::Scan { nh, ng }),
+        };
+        for of in std::iter::once(kind).chain(others) {
+            held_case(&mut t, (&k, &m), &dev, &mut r, of)?;
         }
         if !t.failed.is_empty() {
             return Err(crate::ffi::Error("deltabench: not the same bits".into()));
         }
     }
-    let (al, dt) = (up32(&(0..nv).map(|_| r.f(-1.0, 1.0)).collect::<Vec<_>>())?, up(&r.v(nv, -1.0, 1.0))?);
+    let layer = HeldLayer::new(kind, (&k, &m), &dev, &mut r)?;
     let most = 4 * users.iter().max().copied().unwrap_or(1);
-    let (xc, ba, core) = (up(&r.v(most * c, -1.0, 1.0))?, up(&r.v(most * 2 * nv, -3.0, 3.0))?, Buf::zeroed(most * nv * 256)?);
+    let (xc, ba, core) = (up(&r.v(most * c, -1.0, 1.0))?, up(&r.v(most * b, -3.0, 3.0))?, Buf::zeroed(most * out * 2)?);
     for &u in &users {
         let calls = (mb * 1_000_000 / (u * size)).max(1);
         // (a place more than the most rows: the one read is not written)
@@ -610,7 +763,6 @@ pub fn time_held(a: &crate::args::Args) -> Result<()> {
         let notes = Buf::zeroed(calls * u * RING * note)?;
         let state = |l: usize, i: usize, p: usize| states.ptr + ((p * calls + l) * u + i) as u64 * size as u64;
         let mut tabs = Vec::new();
-        let (ci, sba, ki, vi) = (c as i32, 2 * nv as i32, nk as i32, nv as i32);
         let mut graph = |words: Vec<u64>, way: usize, rows: usize| -> Result<Graph> {
             let tab = Buf::new(8 * words.len())?;
             tab.write(0, &words)?;
@@ -619,9 +771,9 @@ pub fn time_held(a: &crate::args::Args) -> Result<()> {
             let g = dev.capture(|| {
                 (0..calls).try_for_each(|l| unsafe {
                     if way == 2 {
-                        k.delta_rows(s, xc.ptr, ci, ba.ptr, sba, al.ptr, dt.ptr, at(l), 2, core.ptr, rows as u32, ki, vi)
+                        layer.each((xc.ptr, ba.ptr), (at(l), 2), core.ptr, rows as u32)
                     } else {
-                        k.delta_held(s, (xc.ptr, ci), (ba.ptr, sba), al.ptr, dt.ptr, (at(l), 0, 1), core.ptr, rows as u32, ki, vi)
+                        layer.held((xc.ptr, ba.ptr), (at(l), 0, 1), core.ptr, rows as u32)
                     }
                 })
             })?;
@@ -823,8 +975,9 @@ pub fn run() -> Result<bool> {
     delta_case(&mut t, &k, &dev, &mut r, 2, 6, "(6 over 2)")?;
     delta_case(&mut t, &k, &dev, &mut r, 16, 32, "(32 over 16)")?;
     // (the states written now and then, the rows since run again from their notes: the 27B's heads, a small model's, the 35B's)
+    let mamba = KernMamba2::load(&dev)?;
     for (nk, nv) in [(16, 48), (4, 8), (16, 32)] {
-        held_case(&mut t, &k, &dev, &mut r, nk, nv)?;
+        held_case(&mut t, (&k, &mamba), &dev, &mut r, HeldKind::Delta { nk, nv })?;
     }
 
     // the gated norm (32 value heads; its weight in bf16, as the loader holds it) and the small product

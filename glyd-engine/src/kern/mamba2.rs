@@ -141,12 +141,23 @@ impl ScanParts {
     }
 }
 
+/// The bytes of a row's notes in the scan of `nh` heads in `ng` groups (kernels/held.cu `ScanHeld::size`).
+pub(crate) fn scan_noted_bytes(nh: usize, ng: usize) -> usize {
+    4 * ((nh * (MAMBA2_HEAD + 1)).next_multiple_of(4) + ng * MAMBA2_STATE / 2)
+}
+
+/// The channels of a head a warp of the scan with held rows has (kernels/held.cu `NH_W`).
+const HELD_CHANNELS: usize = 4;
+
 /// The Mamba-2 kind's kernels with typed launches.
 pub struct KernMamba2 {
     conv: crate::kt::nh_conv,
     conv_rows: crate::kt::nh_conv_rows,
     ssm: crate::kt::nh_ssm,
     ssm_rows: crate::kt::nh_ssm_rows,
+    conv_held: crate::kt::nh_conv_held,
+    ssm_held: crate::kt::nh_ssm_held,
+    held_state: crate::kt::nh_held_state,
     cum: crate::kt::nh_ssd_cum,
     gmat: crate::kt::nh_ssd_g,
     states: crate::kt::nh_ssd_states,
@@ -167,6 +178,9 @@ impl KernMamba2 {
             conv_rows: dev.typed()?,
             ssm: dev.typed()?,
             ssm_rows: dev.typed()?,
+            conv_held: dev.typed()?,
+            ssm_held: dev.typed()?,
+            held_state: dev.typed()?,
             cum: dev.typed()?,
             gmat: dev.typed()?,
             states: dev.typed()?,
@@ -220,6 +234,45 @@ impl KernMamba2 {
         dt_min: f32,
     ) -> Result<()> {
         launch!(self.ssm_rows, [nh as u32, (MAMBA2_HEAD / 8) as u32, rows], [256, 1, 1], s; xc, cs, dtr, dts, dt_bias, a_log, d, sts, ss, y, nh, ng, dt_min)
+    }
+
+    /// `conv_rows` of sequences whose states are written now and then: `table` is the rows' table of states, rings and words, which state this is and of how many.
+    ///
+    /// # Safety
+    /// As `conv`; the table holds `rows` rows of the layout of kernels/causal_conv.h `HeldStates`, their addresses 0 or a live state and a live ring of the rows their word says.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn conv_held(&self, s: Stream, x: u64, xs: i32, (w, bias): (u64, u64), table: (u64, i32, i32), y: u64, rows: u32, c: i32) -> Result<()> {
+        launch!(self.conv_held, [(c as u32).div_ceil(256), rows, 1], [256, 1, 1], s; x, xs, w, bias, table.0, table.1, table.2, y, c)
+    }
+
+    /// `ssm_rows` of sequences whose states are written now and then, as `conv_held` of `conv_rows`: `x` the convolution's rows and the entries from one to the next, `dt` the dt columns' too.
+    ///
+    /// # Safety
+    /// As `conv_held`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn ssm_held(
+        &self,
+        s: Stream,
+        x: (u64, i32),
+        dt: (u64, i32),
+        (dt_bias, a_log, d): (u64, u64, u64),
+        table: (u64, i32, i32),
+        y: u64,
+        rows: u32,
+        (nh, ng): (i32, i32),
+        dt_min: f32,
+    ) -> Result<()> {
+        let grid = [nh as u32, (MAMBA2_HEAD / (8 * HELD_CHANNELS)) as u32, rows];
+        launch!(self.ssm_held, grid, [256, 1, 1], s; x.0, x.1, dt.0, dt.1, dt_bias, a_log, d, table.0, table.1, table.2, y, nh, ng, dt_min)
+    }
+
+    /// The scan's state after the held rows `word` names: from the one at `st` and the ring at `notes`, written to `to`.
+    ///
+    /// # Safety
+    /// As `conv`: two live states (or one) and a live ring of the rows the word says.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scan_held_state(&self, s: Stream, st: u64, notes: u64, word: u64, to: u64, nh: i32, ng: i32) -> Result<()> {
+        launch!(self.held_state, [nh as u32, (MAMBA2_HEAD / (8 * HELD_CHANNELS)) as u32, 1], [256, 1, 1], s; st, notes, word, to, nh, ng)
     }
 
     /// The selective state update of n rows, one token after another (a decode step: n = 1): xc [n, cs] the convolution's output, dtr the dt columns of the in_proj's output (rows `dts` apart),

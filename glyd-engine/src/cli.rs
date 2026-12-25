@@ -6604,7 +6604,10 @@ mod tests {
         };
         let (one, two, many) = (served("1"), served("2"), served("8"));
         let (c1, c8) = (one.experts.expect("a cache"), many.experts.expect("a cache"));
-        assert!((one.users, many.users) == (1, 8) && many.kv == one.kv + 7 * (two.kv - one.kv) && c8.slots < c1.slots, "{one:?} {many:?}");
+        // (beside them, where what the cache leaves has the room, the rows held beside the states: `with_notes`)
+        let own = |p: &LoadPlan| p.kv - p.notes;
+        assert!((one.users, many.users) == (1, 8) && own(&many) == own(&one) + 7 * (own(&two) - own(&one)) && c8.slots < c1.slots, "{one:?} {two:?} {many:?}");
+        assert!(one.notes == 0 && two.notes > 0, "{one:?} {two:?}");
         assert!(many.gpu_total() <= 23 << 30, "{}", many.text());
     }
 

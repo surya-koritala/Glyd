@@ -400,6 +400,7 @@ fn scan_off(nh: usize, (state, y): &(Vec<f64>, Vec<f64>), got: &(Vec<f32>, Vec<u
 /// says which a GPU takes by itself, and this runs them all on any; on a whole Hopper GPU also in three with the chunks beside one another, `ScanParts`), against the recurrence in 64 bits on the host: prompts shorter and longer than a chunk, and one in two calls, whose state
 /// goes from the first to the second; the same with a release's steep heads among the others (`ScanIn::steep`). Then two planted mistakes that the same bounds have to see: the last way with one head's dt a
 /// bf16 step off at one token, and against a recurrence whose sums have a limit (`SCAN_LIMIT`).
+/// Last a reply's rows with the states written now and then (`kcheck35::held_scans`), bit for bit those of states written after every row.
 pub fn scan_check() -> Result<()> {
     let dev = Dev::new(0)?;
     let k = KernMamba2::load(&dev)?;
@@ -485,6 +486,7 @@ pub fn scan_check() -> Result<()> {
     if bad > 0 {
         return err(format!("scancheck: {bad} of its cases failed"));
     }
+    crate::kcheck35::held_scans(&dev)?;
     println!("scancheck: every way holds");
     Ok(())
 }
