@@ -609,7 +609,14 @@ fn a_front_end_opens_on_a_models_directory() {
     let dir = serving_dir("afar-open", &qwen3_template());
     std::fs::write(dir.join("generation_config.json"), r#"{"do_sample":true,"temperature":0.6,"top_k":20,"repetition_penalty":1.1}"#).unwrap();
     std::fs::write(dir.join("config.json"), r#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","vocab_size":300}"#).unwrap();
-    let made = |listen: SocketAddr| Made { dir: dir.clone(), names: vec!["org/tiny".into(), "f00d".into()], window: 512, listen, times: Times::default() };
+    let made = |listen: SocketAddr| Made {
+        dir: dir.clone(),
+        names: vec!["org/tiny".into(), "f00d".into()],
+        window: 512,
+        responses: 1,
+        listen,
+        times: Times::default(),
+    };
     let cluster = |tok: &Tok| Arc::new(drawn(5, 100, vec![])(tok));
     let tok = Tok::load(&dir).unwrap();
     assert!(open(made(([10, 0, 0, 1], 0).into()), cluster(&tok)).is_err());
@@ -626,9 +633,18 @@ fn a_front_end_opens_on_a_models_directory() {
         let (status, _, body) =
             say(open.at, "POST", "/v1/chat/completions", &[("Authorization", &bearer)], r#"{"model":"f00d","messages":[{"role":"user","content":"Hi"}]}"#);
         assert_eq!(status, 200, "{body}");
+        // (as many replies kept for `previous_response_id` as were asked for: one, the newest)
+        let stored = |input: &str| {
+            let (status, _, body) = say(open.at, "POST", "/v1/responses", &[("Authorization", &bearer)], &format!(r#"{{"input":"{input}"}}"#));
+            assert_eq!(status, 200, "{body}");
+            format!("/v1/responses/{}", json::parse(&body).unwrap().get("id").and_then(Value::as_str).unwrap())
+        };
+        let (first, second) = (stored("One"), stored("Two"));
+        let found = |path: &str| say(open.at, "GET", path, &[("Authorization", &bearer)], "").0;
+        assert_eq!((found(&first), found(&second)), (404, 200));
     });
     asks.join().unwrap();
-    assert_eq!(kept.runs.lock().unwrap().len(), 1);
+    assert_eq!(kept.runs.lock().unwrap().len(), 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

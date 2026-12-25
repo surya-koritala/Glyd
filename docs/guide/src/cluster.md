@@ -49,8 +49,10 @@ A request that asks for one of these is refused (400, or 501 for the routes) wit
 ## Long replies, and a machine that is lost
 
 A machine runs a reply for a minute at a time, and at most 1,024 tokens of it. A longer reply goes on in the next run, after the tokens it
-has: with the same seed it is the reply it would have been in one, no token is there twice or missing, and the usage counts each once. The
-next run reads the prompt and the reply so far again before its first token, so a long prompt has a pause there.
+has: the draws go on with the same seed at the count of tokens made, no token is there twice or missing, and the usage counts each once.
+The next run reads the prompt and the reply so far again before its first token, so a long prompt has a pause there. What is read in one
+go rounds otherwise in the last bits than what was written a token at a time, so from there on a choice between two nearly equal tokens
+can fall the other way than it would have in one run.
 
 A reply whose machine is lost waits, up to five minutes, until the cluster has planned without it, and then goes on in the same way. If the
 cluster does not come back the stream ends with an error in its API's own form, never as if it were whole.

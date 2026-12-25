@@ -4956,6 +4956,7 @@ mod tests {
             context: 4096,
             sessions: 1,
             drafts: 7,
+            responses: 0,
             yes: true,
             model_files: starlings_protocol::byte_digest(b"checkpoint"),
             assets: Default::default(),
