@@ -875,18 +875,24 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     std::fs::create_dir_all(&own).unwrap();
     std::fs::write(own.join("config.json"), assistant_config()).unwrap();
     let m = format!("{}:wren", dir.to_str().unwrap());
-    let plan =
-        |words: &[&str]| planned(&args(&[&["serve", &m, "--machine", "h100"], words].concat())).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
-    for users in ["2", "4", "16"] {
-        let named = plan(&["--users", users, "--context", "8192", "--draft", own.to_str().unwrap()]);
-        let (with, without) = (named, plan(&["--users", users, "--context", "8192", "--no-draft"]));
+    let on = |machine: &str, words: &[&str]| {
+        planned(&args(&[&["serve", &m, "--machine", machine], words].concat())).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan")
+    };
+    let plan = |words: &[&str]| on("h100", words);
+    // (the rows of a step with guesses: as many as a model without experts takes as few, and on a GPU that takes every guess as many as have their logits read)
+    let machines = [("a100-80g", crate::skinny::MOST_ROWS), ("h100", crate::dynamic::BLOCK_ROWS)];
+    let cases = machines.iter().flat_map(|m| ["2", "4", "16"].map(|users| (*m, users))).chain([(machines[1], "32")]);
+    for ((machine, rows), users) in cases {
+        let named = on(machine, &["--users", users, "--context", "8192", "--draft", own.to_str().unwrap()]);
+        let (with, without) = (named, on(machine, &["--users", users, "--context", "8192", "--no-draft"]));
         let h = with.head.held().unwrap_or_else(|| panic!("{with:?}"));
         assert_eq!((h.guesses, h.place, with.draft, with.notes), (HEAD_GUESSES, 0, 0, 0), "{with:?}");
-        assert!(h.bytes > 300 << 20 && h.bytes < 640 << 20, "{} bytes", h.bytes);
+        // (128 rows of a step of 32 users have twice the room of the 64 of 16)
+        assert!(h.bytes > 300 << 20 && h.bytes < if users == "32" { 800 } else { 640 } << 20, "{users} users: {} bytes", h.bytes);
         assert_eq!((with.context, with.kv, with.users), (without.context, without.kv, without.users), "{with:?} against {without:?}");
         assert!(with.text().contains("its draft model (") && !with.text().contains("draft head"), "{}", with.text());
-        // (the guesses take no copies of states and no notes: the plan counts the ones its steps have rows for, as many as a model without experts takes, and names no memory for them)
-        assert_eq!(h.places, head_places(with.users, crate::skinny::MOST_ROWS, HEAD_GUESSES), "{with:?}");
+        // (the guesses take no copies of states and no notes: the plan counts the ones its steps have rows for, and names no memory for them)
+        assert_eq!(h.places, head_places(with.users, rows, HEAD_GUESSES), "{with:?}");
         assert!(
             with.text().contains(&format!(", with room for up to {} guesses a step", h.places)) && !with.text().contains("in the notes"),
             "{}",
@@ -906,7 +912,7 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     let sixteen = |p: LoadPlan| p.head.held().map(|h| h.places);
     let come = sixteen(plan(&["--users", "16", "--context", "8192"]));
     std::fs::rename(dir.join("elsewhere"), &own).unwrap();
-    assert_eq!((come, sixteen(plan(&["--users", "16", "--context", "8192"]))), (Some(36), Some(36)));
+    assert_eq!((come, sixteen(plan(&["--users", "16", "--context", "8192"]))), (Some(48), Some(48)));
     let exact = plan(&["--users", "4", "--context", "8192", "--exact-replies"]);
     assert!(matches!(&exact.head, Head::Left(why) if why.contains("--exact-replies")) && exact.text().contains("without its draft model"), "{exact:?}");
     // (one that is still to come with the download is planned at the most it can be)
@@ -936,19 +942,28 @@ fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
     let m = format!("{}:wren", dir.display());
     let own = model_dir("draftleft", "assistant", &assistant_config());
     let own = own.to_str().unwrap();
-    let of = |words: &[&str]| {
-        let a = args(&[words, &["--machine", "h100", "--context", "2048"][..]].concat());
+    let on = |machine: &str, words: &[&str]| {
+        let a = args(&[words, &["--machine", machine, "--context", "2048"][..]].concat());
         let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
-        (p.users, p.draft > 0 || p.head.held().is_some(), crate::cli::draft_left(&a, &dir))
+        (p.users, p.draft > 0 || p.head.held().is_some(), crate::cli::draft_left(&a, &dir, machine == "h100"))
     };
-    // (with no number of users a server takes four)
-    for (users, n) in [(None, 4), (Some("1"), 1), (Some("2"), 2), (Some("16"), 16), (Some("17"), 17), (Some("64"), 64)] {
-        let mut words = vec!["serve", &m, "--draft", own];
-        words.extend(users.iter().flat_map(|u| ["--users", u]));
-        let (planned, held, said) = of(&words);
-        assert_eq!((planned, held), (n, n <= DRAFT_USERS));
-        assert_eq!(held, said.is_none(), "{n} users: {said:?}");
-        assert!(said.is_none_or(|s| s.contains(&format!("for {n} users")) && s.contains(&format!("--users {DRAFT_USERS} "))));
+    let of = |words: &[&str]| on("h100", words);
+    // (with no number of users a server takes four; a GPU that takes every guess has them for as many users as its steps have rows for)
+    for (machine, most) in [("a100-80g", DRAFT_USERS), ("h100", DRAFT_USERS_EVERY)] {
+        for (users, n) in [(None, 4), (Some("1"), 1), (Some("2"), 2), (Some("16"), 16), (Some("17"), 17), (Some("64"), 64)] {
+            let mut words = vec!["serve", &m, "--draft", own];
+            words.extend(users.iter().flat_map(|u| ["--users", u]));
+            let (planned, held, said) = on(machine, &words);
+            assert_eq!((planned, held), (n, n <= most), "{machine}");
+            assert_eq!(held, said.is_none(), "{machine}, {n} users: {said:?}");
+            assert!(said.is_none_or(|s| s.contains(&format!("for {n} users")) && s.contains(&format!("--users {most} "))));
+        }
+    }
+    // (three guesses for each of 16 and 32 users there)
+    for (users, places) in [("16", 48), ("32", 96)] {
+        let a = args(&["serve", &m, "--draft", own, "--machine", "h100", "--context", "2048", "--users", users]);
+        let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+        assert_eq!(p.head.held().map(|h| (h.guesses, h.places)), Some((HEAD_GUESSES, places)), "{users} users");
     }
     assert_eq!(of(&["serve", &m, "--users", "32", "--no-draft"]), (32, false, None));
     // (one whose config describes no draft model, or that of a model of another width, is left out of a server's plan, and the plan says why)
@@ -968,7 +983,7 @@ fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
         .unwrap();
     std::fs::create_dir_all(packed.join("draft")).unwrap();
     std::fs::write(packed.join("draft/config.json"), r#"{"model_type": "gemma4_unified_assistant"}"#).unwrap();
-    let said = crate::cli::draft_left(&args(&["serve", packed.to_str().unwrap(), "--users", "32"]), &packed).unwrap();
+    let said = crate::cli::draft_left(&args(&["serve", packed.to_str().unwrap(), "--users", "32"]), &packed, false).unwrap();
     assert!(said.contains(" google/gemma-4-12B-it-qat-assistant,"), "{said}");
 }
 
@@ -984,7 +999,7 @@ fn a_block_draft_model_is_planned_for_every_user() {
     let of = |words: &[&str]| {
         let a = args(&[words, &["--draft", &own, "--machine", "h100", "--context", "256"][..]].concat());
         let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
-        let left = crate::cli::draft_left(&a, &dir);
+        let left = crate::cli::draft_left(&a, &dir, true);
         (p, left)
     };
     // (this one's blocks guess from the token chosen last too, 16 of 16; and a step has rows for all of a block's guesses for each of 15 sequences, whatever a pass takes as few)

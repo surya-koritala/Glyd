@@ -356,11 +356,15 @@ impl Pace {
         self.now += (ratio.clamp(self.now / 2.0, 2.0 * self.now) - self.now) / 4.0;
     }
 
+    /// Whether steps of as many rows ran of late, so that `of` is their own time and no guess by the other sizes'.
+    pub fn knows(&self, rows: usize) -> bool {
+        self.seen[Self::size(rows)].0 > 0.5
+    }
+
     /// The time of the steps of `rows` rows that ran of late; None: none did.
     #[cfg(feature = "dev")]
     pub fn seen(&self, rows: usize) -> Option<f32> {
-        let (w, t) = self.seen[Self::size(rows)];
-        (w > 0.5).then_some(self.now * t)
+        self.knows(rows).then(|| self.now * self.seen[Self::size(rows)].1)
     }
 
     /// A step of `rows` rows and nothing else took `ns`.
@@ -752,6 +756,31 @@ pub fn ahead(gains: &[Vec<f32>], room: usize, time: impl Fn(usize, usize) -> f32
     out
 }
 
+/// How much more tokens fewer guesses must make in their time than all of them for a step to have fewer (`each_all`): what a guess is worth and what its row costs are known no better than that. (By the
+/// times of the steps and what is kept of each guess, one guess a sequence and three were nearer to each other than this at 16 sequences on an H100 PCIe.)
+const CLEARLY: f32 = 1.1;
+
+/// How many guesses each sequence of a step has where its GPU takes them all (`ModelStep::every_guess`): as many as the head makes for each, of at most `room` in all, but where fewer make clearly more
+/// tokens (`CLEARLY`). `gains` and `time` as `ahead`'s; `known`: whether steps of so many rows ran of late (`Pace::knows`). All of them run until their time is known, and again when it no longer is. A
+/// smaller step whose own time is not known counts with what `time` takes it for, which is little (`Pace::of_heads`): so it runs once now and then, and shows whether it is the better one. First how many
+/// each sequence is worth, whatever the room (0: its guesses do not pay), then how many it has.
+pub fn each_all(gains: &[Vec<f32>], room: usize, known: impl Fn(usize) -> bool, time: impl Fn(usize, usize) -> f32) -> (Vec<usize>, Vec<usize>) {
+    let n = gains.len();
+    let most: Vec<usize> = gains.iter().map(Vec::len).collect();
+    let all = even(&most, room);
+    let size = |runs: &[usize]| (n + runs.iter().sum::<usize>(), runs.iter().copied().max().unwrap_or(0));
+    let rate = |runs: &[usize]| {
+        let (rows, depth) = size(runs);
+        (n as f32 + gains.iter().zip(runs).map(|(g, &k)| g[..k].iter().sum::<f32>()).sum::<f32>()) / time(rows, depth)
+    };
+    let fewer = ahead(gains, room, &time);
+    if known(size(&all).0) && rate(&fewer) > CLEARLY * rate(&all) {
+        (ahead(gains, usize::MAX, &time), fewer)
+    } else {
+        (most, all)
+    }
+}
+
 /// The guesses each row runs of those it has (`most`), of at most `room` in all: every row's first, then every row's second, and on.
 pub fn even(most: &[usize], room: usize) -> Vec<usize> {
     let mut out = vec![0; most.len()];
@@ -988,6 +1017,54 @@ mod tests {
             _ => 2.0,
         };
         assert_eq!(ahead(&vec![vec![0.8, 0.5]; 16], 48, ladder), [1; 16]);
+    }
+
+    /// Where a GPU takes every guess, each sequence has all its head makes, as many of them as there is room for and as evenly; fewer only where the time of all is known and fewer make clearly more
+    /// tokens. A sequence that has none for want of room is not said to be worth none.
+    #[test]
+    fn every_sequence_has_all_its_guesses_unless_fewer_make_clearly_more() {
+        let gains = vec![vec![0.7, 0.45, 0.3]; 16];
+        // (each further 16 rows as long as the first: a step without guesses makes the most, once a step of all was timed)
+        let dear = |rows: usize, _: usize| rows as f32;
+        assert_eq!(ahead(&gains, 48, dear), [0; 16]);
+        assert_eq!(each_all(&gains, 48, |rows| rows < 64, dear), (vec![3; 16], vec![3; 16]));
+        assert_eq!(each_all(&gains, 48, |rows| rows == 64, dear), (vec![0; 16], vec![0; 16]));
+        // (one each in half the time of all)
+        let half = |rows: usize, _: usize| if rows <= 32 { 1.0 } else { 2.0 };
+        assert_eq!(each_all(&gains, 48, |_| true, half), (vec![1; 16], vec![1; 16]));
+        // (a twentieth more is not clearly more: 1.7 tokens in 1.0, and 2.45 in 1.5)
+        let near = |rows: usize, _: usize| if rows <= 32 { 1.0 } else { 1.5 };
+        assert_eq!((ahead(&gains, 48, near), each_all(&gains, 48, |_| true, near).1), (vec![1; 16], vec![3; 16]));
+        // (128 rows of 32 sequences; and room for 20 guesses: every one's first, then four seconds)
+        let many = vec![vec![0.7, 0.45, 0.3]; 32];
+        assert_eq!(each_all(&many, 96, |_| true, near).1, [3; 32]);
+        let few = each_all(&gains, 20, |_| false, near);
+        assert_eq!((few.0, few.1.iter().sum::<usize>(), few.1[0], few.1[15]), (vec![3; 16], 20, 2, 1));
+        assert_eq!(each_all(&gains, 0, |_| true, near), (vec![3; 16], vec![0; 16]));
+        // (a reply that is nearly at its end has fewer, or none)
+        assert_eq!(each_all(&[vec![0.7, 0.45, 0.3], vec![0.7], vec![]], 9, |_| false, near).1, [3, 1, 0]);
+    }
+
+    /// The choice settles by the steps it runs, from a start that knows no time: 32 sequences have all three guesses where one each takes three quarters of that time, and one each where it takes half, as
+    /// where a GPU's products of 65 rows and more are slow. Neither is held for good: a time of long ago is no longer known, and the steps of that size run again.
+    #[test]
+    fn the_choice_of_all_guesses_or_fewer_settles_by_the_steps_that_run() {
+        let gains = vec![vec![0.7, 0.45, 0.3]; 32];
+        let mut pace = Pace::of_heads();
+        let mut run = |steps: usize, one: f32| {
+            let mut full = 0;
+            for _ in 0..steps {
+                let asks = each_all(&gains, 96, |rows| pace.knows(rows), |rows, _| pace.of(rows)).1;
+                let rows = 32 + asks.iter().sum::<usize>();
+                full += (rows == 128) as usize;
+                // (a step of no guesses in nearly the time of one each)
+                let time = if rows > 64 { 1.0 } else { one * (0.8 + 0.2 * (rows - 32) as f32 / 32.0) };
+                pace.saw(rows, (time * 20e6) as u64);
+            }
+            full as f32 / steps as f32
+        };
+        let (first, _, slow, _, again) = (run(600, 0.75), run(600, 0.5), run(600, 0.5), run(2500, 0.75), run(600, 0.75));
+        assert!(first > 0.9 && slow < 0.1 && again > 0.9, "{first} {slow} {again}");
     }
 
     /// What a head's guesses are worth: the start's word until some were seen, then every sequence's, then the sequence's own; a guess after one not kept says nothing.

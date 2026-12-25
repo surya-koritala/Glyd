@@ -2694,14 +2694,15 @@ fn drafter_said(d: &Path, dir: &Path) -> String {
 
 /// What a server of several users says of a draft model of the row's own kind that lies in `dir`, or that `--draft` names, and that its plan leaves out
 /// (`sizing::own_draft_for`: the one rule), and how it is loaded. None where the plan holds it, or there is none, or it is a block draft model, whose plan says itself why it is left out.
-pub(crate) fn draft_left(a: &Args, dir: &Path) -> Option<String> {
+/// `every`: the GPU takes every guess of a head (`dynamic::takes_every_guess`), for more users.
+pub(crate) fn draft_left(a: &Args, dir: &Path, every: bool) -> Option<String> {
     use crate::plan::sizing::{own_draft_for, users_asked};
-    let users = users_asked(a).ok().filter(|&n| !own_draft_for(n))?;
+    let users = users_asked(a).ok().filter(|&n| !own_draft_for(n, every))?;
     let d = draft_dir(a, Some(dir)).filter(|d| own_draft_kind(d) && !block_draft_kind(d))?;
     let drafter = drafter_said(&d, dir);
     Some(format!(
         "Not loaded for {users} users: {drafter}, which guesses for {most} at once and no more. With --users {most} it is loaded, and further requests wait in order.",
-        most = crate::plan::DRAFT_USERS
+        most = crate::plan::sizing::draft_users(every)
     ))
 }
 
@@ -3564,7 +3565,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
             "Not loaded for {} users: {by}, which guesses for one at a time beside {name}. The model's own draft head guesses for them all.",
             plan.users
         ));
-    } else if let Some(left) = draft_left(a, dir).filter(|_| one.drafts) {
+    } else if let Some(left) = draft_left(a, dir, crate::dynamic::takes_every_guess((crate::vendor::here().like)(gpu.cc), gpu.sms)).filter(|_| one.drafts) {
         ui.borrow_mut().line(&left);
     }
     let store = ExpertStore::new();

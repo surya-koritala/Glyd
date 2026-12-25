@@ -1771,6 +1771,9 @@ pub const HEAD_GUESSES: usize = 3;
 /// The most users a draft model of the row's own kind guesses for (`sizing::own_draft_for`): as many as have a guess each in the rows a step has for them (`head_places`).
 pub const DRAFT_USERS: usize = 16;
 
+/// The same on a GPU that takes every guess (`dynamic::takes_every_guess`): as many as have all `HEAD_GUESSES` in a step of `dynamic::BLOCK_ROWS` rows.
+pub const DRAFT_USERS_EVERY: usize = 64;
+
 /// The most guesses of a draft head that ride in a step of a server of `users` sequences, whose steps have at most `rows` rows: `each` (`HEAD_GUESSES`, or a block drafter's own) for each of as many
 /// sequences as leave their guesses the rows.
 /// More are of no use, and how many of them pay is chosen while the server runs (src/draft.rs). Where each takes a place of its own for the states after it, a plan gives them only a share of the
@@ -7058,6 +7061,11 @@ pub mod sizing {
             self.room.as_ref().map_or_else(|| super::head_places(users, self.rows, super::HEAD_GUESSES), |r| r.places(users))
         }
 
+        /// The same on a GPU that takes every guess of a head (`dynamic::takes_every_guess`), in steps of as many rows as a block draft model's.
+        pub(crate) fn every_guess(&self) -> HeadOf {
+            HeadOf { rows: crate::dynamic::BLOCK_ROWS, room: self.room.clone().map(|r| r.on(true)), ..self.clone() }
+        }
+
         /// The draft model in `dir` (None: one that comes with the download, of `flat` bytes at the most) beside `model` (its description and its config), lowered as `low`: what it takes as the drafter that follows every
         /// sequence of a server (`Dyn::head_follows`). It is packed at 6.5 bits whatever the model's level, and has no keys or values: it reads the model's. None for a draft model of another kind, and why where one of this kind does not follow them.
         fn beside(
@@ -7251,8 +7259,17 @@ pub mod sizing {
     /// Whether a plan of `users` holds a draft model of the row's own kind (Gemma 4's "-assistant"): for one user it drafts in rounds of its own, and for up to `DRAFT_USERS` it follows them all and
     /// guesses what rides in their steps (src/dynamic/follow.rs). A step of more users is left without its guesses, so a plan of them does not pay for it. What a server says at its start is by this
     /// rule too (`cli::draft_left`). A block draft model that guesses for every user is planned as a draft head is (`HeadOf::block`).
-    pub(crate) fn own_draft_for(users: usize) -> bool {
-        users <= super::DRAFT_USERS
+    pub(crate) fn own_draft_for(users: usize, every: bool) -> bool {
+        users <= draft_users(every)
+    }
+
+    /// The most users that rule has a draft model of the row's own kind guess for, on a GPU that takes `every` guess (`dynamic::takes_every_guess`) or on another.
+    pub(crate) fn draft_users(every: bool) -> usize {
+        if every {
+            super::DRAFT_USERS_EVERY
+        } else {
+            super::DRAFT_USERS
+        }
     }
 
     /// The GPU bytes a draft model of any family takes beside the model (`--draft DIR`, or the model directory's `draft/`; not a row's own draft kind,
@@ -7828,7 +7845,11 @@ pub mod sizing {
         // that follows them is, where it can follow them (`LevelOf::beside`). For more users than it guesses for (`own_draft_for`), or where it cannot follow, the plan has none, and the loader loads
         // none (src/cli.rs `open_lossy`))
         let draft = lv.draft.filter(|_| users == 1).unwrap_or(0) + lv.draft_model;
-        let head = lv.head.as_ref().or(lv.beside.as_ref().filter(|_| users > 1 && own_draft_for(users)));
+        // (on a GPU that takes every guess a head has steps of more rows. A plan has the GPU's compute capability and not its processors: a slice of such a GPU keeps room that it does not use)
+        let every = devs.iter().any(|d| d.name == gpu && crate::dynamic::takes_every_guess(d.cc, i32::MAX));
+        let head = lv.head.as_ref().or(lv.beside.as_ref().filter(|_| users > 1 && own_draft_for(users, every)));
+        let wider = head.filter(|_| every).map(|h| h.as_ref().map(HeadOf::every_guess).map_err(String::clone));
+        let head = wider.as_ref().or(head);
         // (a server's keys and values in the executor's 12-bit pages where GLYD_KV=lossless asks for them, it has no draft model and its description has rings they
         // take, by its attention kinds: those rings at the pages' bytes a token, the others bf16, and what their pools spend once; taken by `one_gpu_pages`' rule)
         let twelve = twelve_pages(a) && draft == 0 && !lv.rings12.is_empty();

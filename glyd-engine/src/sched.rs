@@ -789,6 +789,11 @@ pub trait ModelStep {
     fn head_in_one_pass(&self) -> bool {
         false
     }
+    /// Whether each of `rows` sequences has all the guesses the head makes for it in a step, but where fewer make clearly more tokens by the steps' times (`draft::each_all`); else as many as pay
+    /// (`draft::ahead`).
+    fn every_guess(&self, _rows: usize) -> bool {
+        false
+    }
     /// The sequences the passes of `follow` left out since this was asked last, because a row of theirs to read was kept nowhere: none, or a fault.
     fn follow_lost(&mut self) -> u64 {
         0
@@ -1364,6 +1369,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn head_in_one_pass(&self) -> bool {
         (**self).head_in_one_pass()
+    }
+    fn every_guess(&self, rows: usize) -> bool {
+        (**self).every_guess(rows)
     }
     fn follow_lost(&mut self) -> u64 {
         (**self).follow_lost()
@@ -6486,7 +6494,11 @@ impl<B: ModelStep> Sched<B> {
         // (the host's part of a round is the same however many guesses it has: where it is long, more of them pay)
         let time = |rows: usize, depth: usize| beside + self.heads_pace.host() + self.pace.of(rows) + self.heads_pace.of(depth, self.pace.of(n));
         let room = self.be.draft_rows(n, false).saturating_sub(n).min(self.be.chunk().saturating_sub(n));
-        let (free, asks) = (crate::draft::ahead(&gains, usize::MAX, time), crate::draft::ahead(&gains, room, time));
+        let (free, asks) = if self.be.every_guess(n) {
+            crate::draft::each_all(&gains, room, |rows| self.pace.knows(rows), time)
+        } else {
+            (crate::draft::ahead(&gains, usize::MAX, time), crate::draft::ahead(&gains, room, time))
+        };
         let ids: Vec<u64> = next.iter().map(|s| s.id).collect();
         for ((id, &worth), _) in ids.iter().zip(&free).zip(&gains).filter(|x| !x.1.is_empty() && prompt == 0) {
             let s = self.active.iter_mut().find(|s| s.id == *id).expect("a sequence that decodes");
@@ -8283,6 +8295,35 @@ pub(crate) mod tests {
             let read: usize = s.be.follows.iter().sum();
             let every: usize = ps.iter().map(|p| p.len() + 199).sum();
             assert_eq!((s.stats.drafts[2] > 100, read < every), (!dear, dear), "{:?}, {read} of {every} rows read", s.stats.drafts);
+        }
+    }
+
+    /// On a GPU that takes every guess each of 16 and of 32 sequences has all that its head makes in the steps, though one each makes a little more by the times (and is what another GPU has); where one
+    /// each was seen to make clearly more, the steps have no more. The replies are the ones with none, always.
+    #[test]
+    fn every_sequence_of_a_step_has_all_its_guesses_where_the_gpu_takes_them() {
+        // (a step of up to one guess each in 1, and one of more in `most`. Two each, for the fake's head has every third guess wrong: of three each the last would be, always. So the first is kept two times
+        // in three and both one time in three: 2 tokens a step in place of 1.67)
+        let served = |users: usize, every: bool, most: f32| {
+            let mut f = riding(users, 1024, 256, 3 * users);
+            (f.head, f.every) = (2, every);
+            let mut s = Sched::new(f, users);
+            s.pace = crate::draft::Pace::still(|rows| if rows <= 2 * users { 1.0 } else { most });
+            s.heads_pace = crate::draft::HeadPace::still(0.0);
+            s.worth = crate::draft::HeadWorth::known(1e15);
+            let ps: Vec<Vec<u32>> = (0..users).map(|k| prompt(k as u32 + 31, 14 + k)).collect();
+            let rx: Vec<_> = ps.iter().map(|p| add(&mut s, p.clone(), 200).0).collect();
+            run(&mut s);
+            for (k, r) in rx.iter().enumerate() {
+                assert_eq!(collect(r), (echoed(&ps[k], 200), Finish::Length), "request {k} of {users}, every guess {every}, {most}");
+            }
+            // (the steps in which every sequence has all its guesses, of those with any)
+            let some: Vec<usize> = s.be.carried.iter().copied().filter(|&n| n > 0).collect();
+            some.iter().filter(|&&n| n == 2 * users).count() as f32 / some.len() as f32
+        };
+        for users in [16, 32] {
+            let shares = [(true, 1.0), (true, 1.26), (false, 1.26), (true, 4.0)].map(|(every, most)| served(users, every, most));
+            assert!(shares[0] > 0.5 && shares[1] > 0.5 && shares[2] < 0.1 && shares[3] < 0.1, "{users} users: {shares:?}");
         }
     }
 
@@ -11271,6 +11312,8 @@ pub(crate) mod tests {
         /// A draft head that follows its sequences (`ModelStep::follow`), this many guesses at most for each (0: none), every third of them wrong; the tokens it read after each slot's
         /// positions (every one of them, in order, once), the rows of each of its passes, and the guesses it made.
         pub head: usize,
+        /// Every sequence has all its guesses (`ModelStep::every_guess`).
+        pub every: bool,
         pub followed: Vec<Vec<u32>>,
         pub follows: Vec<usize>,
         /// The rows run since the head could read them last, by their slots and positions: it is asked for no other. `gaps`: its keys may have holes, where sequences are sent back with rows it has
@@ -11424,6 +11467,7 @@ pub(crate) mod tests {
                 rides: 0,
                 carried: Vec::new(),
                 head: 0,
+                every: false,
                 followed: vec![Vec::new(); slots],
                 follows: Vec::new(),
                 unread: Vec::new(),
@@ -11777,6 +11821,9 @@ pub(crate) mod tests {
         }
         fn head_most(&self) -> usize {
             self.head
+        }
+        fn every_guess(&self, _rows: usize) -> bool {
+            self.every
         }
         fn following(&mut self, how: Following) {
             self.behind += (how == Following::Behind) as usize;

@@ -64,11 +64,10 @@ pub use rows::size_by_free_memory;
 pub(crate) use rows::Hold;
 #[cfg(test)]
 pub(crate) use rows::BATCH_PREFILL_ASKED;
-#[cfg(all(test, feature = "dev"))]
 pub(crate) use rows::BLOCK_ROWS;
 pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{
-    free_sized, guess_rows, layer_rooms, marks_kept, one_sequence_op, stage_holds, twelve_bit_rings, unplanned, HeadRoom, SeqRoom, StepRoom,
+    free_sized, guess_rows, layer_rooms, marks_kept, one_sequence_op, stage_holds, takes_every_guess, twelve_bit_rings, unplanned, HeadRoom, SeqRoom, StepRoom,
 };
 pub(crate) use rows::{longer_pass, ExpertRow};
 mod held_rows;
@@ -6442,7 +6441,7 @@ impl Dyn {
         if self.seqs.len() > 1 {
             return err("set_head_rows before add_seqs (each sequence's graph is captured on the head's buffers)");
         }
-        let most = self.chunk.min(rows::head_rows(self.head_in_blocks()));
+        let most = self.chunk.min(rows::head_rows(self.wide_steps()));
         if rows > most {
             return err(format!("the head on {rows} rows: at most {most} (the chunk's rows, and those of a step whose logits are read)"));
         }
