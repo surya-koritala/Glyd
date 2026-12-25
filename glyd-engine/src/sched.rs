@@ -8624,6 +8624,35 @@ pub(crate) mod tests {
         assert!(headed.1 > 150 && headed.2 > 60, "{} tokens drawn by the steps, {} guesses kept", headed.1, headed.2);
     }
 
+    /// What a reply writes behind its thinking (`Thinking::after`) stands there beside a draft head too, whose steps choose for requests that change no row yet: the tokens put in are not the step's.
+    #[test]
+    fn what_stands_behind_the_thinking_is_no_choice_of_a_step() {
+        let served = |head: usize, close: &[u32]| {
+            let mut f = riding(4, 1024, 64, 32);
+            (f.head, f.own_draws, f.head_knows) = (head, true, true);
+            let mut s = Sched::new(f, 4);
+            s.heads_most((head > 0).then_some(head));
+            let thinking = |k: usize| {
+                let close = vec![*close.get(k)?];
+                Some(Thinking { open: vec![0], close, inside: true, budget: None, count: Arc::default(), message: Vec::new(), after: vec![20, 21] })
+            };
+            // (a word none of them says, so that a step launched ahead of the request is not what draws for it)
+            let params =
+                |k: usize| Params { temperature: 5.0, top_k: 2, seed: 70 + k as u64, bad_words: vec![vec![5; 9]], thinking: thinking(k), ..Params::default() };
+            let rx: Vec<_> = (0..4).map(|k| add_reply(&mut s, prompt(k as u32 + 3, 9 + 5 * k), Reply { params: params(k), ..reply(150) })).collect();
+            run(&mut s);
+            rx.iter().map(collect).map(|r| r.0).collect::<Vec<_>>()
+        };
+        let free = served(3, &[]);
+        let close: Vec<u32> = free.iter().map(|r| r[40]).collect();
+        let (plain, headed) = (served(0, &close), served(3, &close));
+        for ((r, close), free) in headed.iter().zip(&close).zip(&free) {
+            let at = free.iter().position(|t| t == close).unwrap();
+            assert_eq!((&r[..=at], &r[at + 1..at + 3]), (&free[..=at], &[20, 21][..]));
+        }
+        assert_eq!(plain, headed);
+    }
+
     /// The guesses for a reply that no seed was named for are checked by what each was drawn from, wherever the step draws: of a head whose rows are the model's own every one of them is then kept, with
     /// whatever numbers it is checked. A reply whose request names its seed has none of that.
     #[test]

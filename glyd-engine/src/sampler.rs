@@ -1483,9 +1483,10 @@ impl Sampler {
 
     /// Whether a step can choose this request's next token itself as the request stands now: from the model's row as it is, and by that row alone. So can it for a request with tools while no call is open,
     /// for one whose grammar holds from the end of the thinking on, or with words it may not say, until the tokens so far begin one. Each of its tokens may change that: who takes several of a step's looks
-    /// again behind each (`changes`), and a step is launched ahead of one only where none can (`drawn_by_the_step`).
+    /// again behind each (`changes`), and a step is launched ahead of one only where none can (`drawn_by_the_step`). Not for one whose thinking is closed for it, or has tokens put behind it
+    /// (`sched::Thinking::budget`, `after`): those stand in the place of what a row gives.
     pub fn chosen_by_the_step(&self) -> bool {
-        !self.host && !self.changes() && self.p.thinking.as_ref().is_none_or(|t| t.budget.is_none())
+        !self.host && !self.changes() && self.p.thinking.as_ref().is_none_or(|t| t.budget.is_none() && t.after.is_empty())
     }
 
     /// The draw for a step to make, `ahead` draws after the next one (a step in flight has those): the generator is left where it is, and goes on as each token is taken
@@ -2397,6 +2398,10 @@ mod tests {
             assert!(!s.chosen_by_the_step() && !s.by_ratio() && s.guess_draws(0, 0, 1).is_none());
         }
         assert!(of(Params::default()).chosen_by_the_step());
+        for (budget, after, stands) in [(None, vec![], true), (Some(5), vec![], false), (None, vec![20, 21], false)] {
+            let t = crate::sched::Thinking { open: vec![7], close: vec![8], inside: true, budget, count: Default::default(), message: Vec::new(), after };
+            assert_eq!(of(Params { thinking: Some(t), ..Params::default() }).chosen_by_the_step(), stands);
+        }
     }
 
     /// A weight is exp(q) to within its float's rounding (4e-7 of it) and a unit of 2^-40 of the largest's, at the floats from -32 to 0 (every 61st, each k's boundaries on the
