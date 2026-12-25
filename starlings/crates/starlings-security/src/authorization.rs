@@ -630,7 +630,7 @@ impl State {
     /// makes that matter.
     pub(crate) fn count_machines(&mut self) -> Result<()> {
         if let Some(registry) = &mut self.registry
-            && registry.standby.is_some()
+            && registry.shared()
         {
             registry.machines = crate::standby::machines(&self.database)?.len();
         }

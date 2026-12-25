@@ -410,17 +410,21 @@ impl Runtime {
                     .map_err(security)?;
                 Reply::ok("PLAN_PUBLISHED", format!("revision={revision}"))
             }
-            Command::Standby { here, node, text } => {
+            Command::Standby { here, nodes, text } => {
                 let authority = self.authority.as_ref().ok_or("COORDINATOR_REQUIRED")?;
                 authority.keep_text(&text).map_err(security)?;
-                authority.name_standby(here, node).map_err(security)?;
+                authority.name_standbys(here, &nodes).map_err(security)?;
+                let nodes: Vec<String> = nodes.iter().map(NodeId::to_string).collect();
                 Reply::ok(
                     "STANDBY_NAMED",
-                    format!("{node} is given a copy of this coordinator, its keys included"),
+                    format!(
+                        "{}: each is given a copy of this coordinator, its keys included",
+                        nodes.join(" ")
+                    ),
                 )
             }
             Command::Standing => {
-                let (standing, standby, places) = self
+                let (standing, standbys, places) = self
                     .authority
                     .as_ref()
                     .ok_or("COORDINATOR_REQUIRED")?
@@ -429,7 +433,8 @@ impl Runtime {
                 Reply::ok(
                     "STANDING",
                     serde_json::json!({
-                        "standing": standing, "standby": standby, "places": places,
+                        "standing": standing, "standby": standbys.first(), "places": places,
+                        "standbys": standbys,
                     })
                     .to_string(),
                 )
@@ -791,7 +796,7 @@ pub fn run(
         if config.role == Role::Worker {
             let held = Notice::load(lock.directory()).map_err(security)?;
             client.ask_notice(held.map_or(0, |n| n.revision.0));
-            // (its coordinator gives a copy of itself to the standby the operator named, and to no
+            // (its coordinator gives a copy of itself to the standbys the operator named, and to no
             // other machine: every worker asks)
             let copy = cluster::copy_bytes(&paths.state.join(cluster::COPY_FILE));
             client.ask_copy(copy.map_or_else(
@@ -1112,7 +1117,7 @@ fn serve(
                                 }
                             }
                         }
-                        // (#582: this machine is the cluster's standby: its coordinator reads it)
+                        // (#582: this machine is a standby of the cluster: its coordinator reads it)
                         if let Some(copy) = registry.take_copy()
                             && let Err(error) = kept.write_atomic_durable(cluster::COPY_FILE, &copy)
                         {

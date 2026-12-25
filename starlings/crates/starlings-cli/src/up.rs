@@ -42,7 +42,8 @@ pub(crate) use meet::joining;
 type Result<T> = std::result::Result<T, String>;
 
 const USAGE: &str = "usage: starlings up --model DIR|HUB_NAME[:LEVEL] [--engine FILE] [--gpu-lib FILE] \
-                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1-16] [--drafts N] [--standby 2-8] \
+                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1-16] [--drafts N] \
+                     [--standby 2-8[,2-8...]|any] \
                      [--cluster NAME] [--no-announce] [--verify-files] [--yes]\n\
                      \x20      starlings join [--model DIR|HUB_NAME[:LEVEL] | --from-first] [--cluster NAME] \
                      [--at IP[:PORT]] [--engine FILE] [--gpu-lib FILE] [--host IP] [--verify-files] [--yes]\n\
@@ -210,9 +211,9 @@ struct Options {
     at: Option<SocketAddr>,
     /// Not with `up --no-announce`.
     announce: bool,
-    /// `--standby`: the place of the machine that goes on as the coordinator where the first is
-    /// lost (#582).
-    standby: Option<u32>,
+    /// `--standby`: the places of the machines of which one goes on as the coordinator where the
+    /// first is lost (#582).
+    standbys: Vec<u32>,
     context: u32,
     /// The sessions every stage holds at once: the plan's, 0 until there is one where
     /// `--sessions` named none (then as many as fit, #200).
@@ -259,7 +260,7 @@ impl Options {
             cluster: None,
             at: None,
             announce: true,
-            standby: None,
+            standbys: Vec::new(),
             context: 4096,
             sessions: 0,
             most: 0,
@@ -274,6 +275,7 @@ impl Options {
             files: String::new(),
             form: cluster_plan::Form::default(),
         };
+        let mut standby = None;
         let mut args = args.iter();
         while let Some(flag) = args.next() {
             if flag == "--yes" {
@@ -329,10 +331,7 @@ impl Options {
                         .map_err(|_| USAGE)?;
                     options.at = Some(at);
                 }
-                "--standby" => {
-                    let machine: u32 = number()?;
-                    options.standby = Some(machine.checked_sub(1).ok_or(USAGE)?);
-                }
+                "--standby" => standby = Some(value.to_str().ok_or(USAGE)?.to_owned()),
                 "--ctx" => options.context = number()?,
                 "--sessions" => {
                     (options.sessions, options.named) = (number()?, true);
@@ -353,15 +352,8 @@ impl Options {
         }
         // (#582: it goes on once most of the machines say that they lost the first: of two, one
         // alone is not most, and could not tell a lost machine from a lost network)
-        if let Some(standby) = options.standby
-            && (options.machines < 3 || !(1..options.machines).contains(&standby))
-        {
-            return Err(format!(
-                "--standby names one of machines 2 to N of a cluster of three or more, not machine \
-                 {} of {}",
-                standby + 1,
-                options.machines
-            ));
+        if let Some(words) = standby {
+            options.standbys = standbys(&words, options.machines)?;
         }
         // (a pipeline of more than two stages drafts nothing: a middle stage predicts its steps
         // from the plan alone)
@@ -1818,6 +1810,46 @@ fn ports(hosts: &[IpAddr], places: &[u32], most: u32) -> Vec<String> {
         .collect()
 }
 
+/// `--standby`'s words: machines of a cluster of `machines`, by their numbers, or `any` of them.
+fn standbys(words: &str, machines: u32) -> Result<Vec<u32>> {
+    let refused = || {
+        format!(
+            "--standby names machines 2 to N of a cluster of three or more, or any: not {words} of \
+             {machines}"
+        )
+    };
+    let mut places: Vec<u32> = match words {
+        "any" => (1..machines).collect(),
+        _ => words
+            .split(',')
+            .map(|w| w.parse::<u32>().ok()?.checked_sub(1))
+            .collect::<Option<_>>()
+            .ok_or_else(refused)?,
+    };
+    places.sort_unstable();
+    places.dedup();
+    let named = places.iter().all(|p| (1..machines).contains(p));
+    (machines > 2 && named)
+        .then_some(places)
+        .ok_or_else(refused)
+}
+/// What giving `places`, machines of the cluster by their numbers, the coordinator's part means.
+fn standby_words(places: &[u32]) -> String {
+    let names: Vec<String> = places.iter().map(|p| (p + 1).to_string()).collect();
+    match places {
+        [_] => format!(
+            "machine {}: it is given a copy of this machine's part in the cluster, its keys \
+             included, and coordinates in its place where most of the machines lose this one",
+            names[0]
+        ),
+        _ => format!(
+            "machines {}: each is given a copy of this machine's part in the cluster, its keys \
+             included, and one of them coordinates in its place where most of the machines lose \
+             this one",
+            names.join(", ")
+        ),
+    }
+}
 /// Prints `ports`, for a cluster of more than one machine; `coordinators`: where its coordinator
 /// can be, where it has a standby (#582).
 fn print_ports(hosts: &[IpAddr], places: &[u32], most: u32, coordinators: &[SocketAddr]) {
@@ -1834,15 +1866,15 @@ fn print_ports(hosts: &[IpAddr], places: &[u32], most: u32, coordinators: &[Sock
              where one is lost)"
         );
     }
-    if let [first, second] = coordinators {
+    if coordinators.len() > 1 {
+        let places: Vec<String> = coordinators
+            .iter()
+            .map(|c| format!("TCP {} on {}", port_words(c.port(), 2), c.ip()))
+            .collect();
         println!(
-            "    (for either of two machines to coordinate: TCP {} on {} and TCP {} on {} from \
-             every other machine, and each machine's requests port, the first's TCP {} too, from \
-             both)",
-            port_words(first.port(), 2),
-            first.ip(),
-            port_words(second.port(), 2),
-            second.ip(),
+            "    (for each of these machines to be able to coordinate: {} from every other \
+             machine, and each machine's requests port, the first's TCP {} too, from each of them)",
+            places.join(", "),
             stage_port(0)
         );
     }
@@ -2242,10 +2274,13 @@ struct SavedUp {
     #[serde(default)]
     revision: u64,
     /// #582: the place of the machine that coordinates (this one, whose record this is), and of
-    /// the one that stands by to.
+    /// all that hold the coordinator's part, with it, in order: none where there is no standby.
     #[serde(default)]
     me: u32,
     #[serde(default)]
+    holders: Vec<u32>,
+    /// The one standby of a record of 0.43's (`SavedUp::read`).
+    #[serde(default, skip_serializing)]
     standby: Option<u32>,
     /// The level the operator named, which every later plan is at too.
     #[serde(default)]
@@ -2265,6 +2300,41 @@ struct SavedUp {
     moved: bool,
 }
 impl SavedUp {
+    fn read(saved: serde_json::Value) -> Result<Self> {
+        let mut saved: Self = serde_json::from_value(saved)
+            .map_err(|e| format!("invalid or older up.json; use a new --state-dir: {e}"))?;
+        if let Some(standby) = saved.standby.take()
+            && saved.holders.is_empty()
+        {
+            saved.holders = vec![saved.me, standby];
+            saved.holders.sort_unstable();
+        }
+        Ok(saved)
+    }
+    /// The machines `named` hold the coordinator's part too from now on: whether that is new.
+    fn name(&mut self, named: &[u32]) -> Result<bool> {
+        if named.is_empty() {
+            return Ok(false);
+        }
+        // (the first machine is one of them, whichever coordinates now)
+        let mut all = named.to_vec();
+        all.extend([0, self.me]);
+        all.sort_unstable();
+        all.dedup();
+        if let Some(left) = self.holders.iter().find(|h| !all.contains(h)) {
+            return Err(format!(
+                "machine {} holds a copy of the cluster's keys already, and stays a standby: name \
+                 it with the others, or set the cluster up again without it in a new --state-dir",
+                left + 1
+            ));
+        }
+        if self.roster.is_empty() {
+            return Err("the saved setup is too old for a standby; use a new --state-dir".into());
+        }
+        let new = all != self.holders;
+        self.holders = all;
+        Ok(new)
+    }
     /// This machine is at `host` from now on: its coordinator listens there, and the next plan
     /// says it to the others.
     fn rehost(&mut self, state: &Path, host: IpAddr) -> Result<()> {
@@ -2305,9 +2375,13 @@ impl SavedUp {
                 && self.roster.iter().enumerate().all(|(k, m)| {
                     m.place as usize == k && m.remote.is_none() == (m.place == self.me)
                 }));
-        let holders = self.standby.is_none_or(|s| {
-            self.roster.len() == all && s != self.me && (s as usize) < all && all > 2
-        });
+        let holders = self.holders.is_empty()
+            || (self.roster.len() == all
+                && all > 2
+                && self.holders.len() > 1
+                && self.holders.contains(&self.me)
+                && self.holders.is_sorted_by(|a, b| a < b)
+                && self.holders.iter().all(|&p| (p as usize) < all));
         let nodes: std::collections::BTreeSet<_> = self.nodes.iter().collect();
         if self.machines != o.machines
             || self.manifest != o.model_files
@@ -2587,10 +2661,9 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
     let stop;
     let was_saved = !saved.is_null();
     // The plan, the nodes and the other machines.
-    let (me, standby, level, announced, moved);
+    let (me, holders, level, announced, moved);
     let (ranges, bytes, limits, nodes, remotes, form, roster, places, revision) = if was_saved {
-        let mut saved: SavedUp = serde_json::from_value(saved)
-            .map_err(|e| format!("invalid or older up.json; use a new --state-dir: {e}"))?;
+        let mut saved = SavedUp::read(saved)?;
         saved.validate(&o, layers, gpus.len().min(2))?;
         if many && host != saved.host && saved.roster.is_empty() {
             return Err(format!(
@@ -2599,11 +2672,9 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
                 saved.host
             ));
         }
-        if o.standby.is_some() && saved.standby.is_none() {
-            return Err("the saved cluster has no standby; use a new --state-dir".into());
-        }
+        let named = saved.name(&o.standbys)?;
         saved.held(&mut o);
-        (me, standby, level) = (saved.me, saved.standby, saved.level.clone());
+        (me, level) = (saved.me, saved.level.clone());
         announced = saved.announced.take().filter(|_| o.announce);
         println!("Starlings, the saved setup:");
         summary(&o, Some(layers))?;
@@ -2628,13 +2699,21 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
                 saved.host
             );
         }
+        if named {
+            println!("  standby  {}", standby_words(&o.standbys));
+        }
         confirm("Start the saved setup again?", o.yes)?;
         stop = stop_flag()?;
         saved.announced = announced.clone();
+        if named {
+            // (each machine hears with the plan where it can be coordinated from)
+            saved.revision = saved.revision.checked_add(1).ok_or("the plan's revision")?;
+            write(state, "up.json", &saved)?;
+        }
         if many && host != saved.host {
             saved.rehost(state, host)?;
         }
-        moved = saved.moved;
+        (moved, holders) = (saved.moved, saved.holders);
         (
             saved.ranges,
             saved.bytes,
@@ -2647,7 +2726,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             saved.revision,
         )
     } else if !many {
-        (me, standby, level) = (0, None, o.level.clone());
+        (me, holders, level) = (0, Vec::new(), o.level.clone());
         (announced, moved) = (None, false);
         let mut gpus = gpus.clone();
         for (gpu, member) in gpus.iter_mut().enumerate().take(2) {
@@ -2725,16 +2804,17 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             "  cluster  on {} (this LAN); a machine joins it by a yes typed here",
             SocketAddr::new(host, registry_port())
         );
-        (me, standby, level) = (0, o.standby, o.level.clone());
+        (me, level) = (0, o.level.clone());
+        holders = match o.standbys.is_empty() {
+            true => Vec::new(),
+            false => std::iter::once(0)
+                .chain(o.standbys.iter().copied())
+                .collect(),
+        };
         let name = || o.cluster.clone().unwrap_or_else(crate::nearby::own_name);
         (announced, moved) = (o.announce.then(name), false);
-        if let Some(standby) = standby {
-            println!(
-                "  standby  machine {}: it is given a copy of this machine's part in the cluster, \
-                 its keys included, and coordinates in its place where most of the machines lose \
-                 this one",
-                standby + 1
-            );
+        if !o.standbys.is_empty() {
+            println!("  standby  {}", standby_words(&o.standbys));
         }
         confirm("Start the cluster?", o.yes)?;
         stop = stop_flag()?;
@@ -2803,11 +2883,10 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             short(&plan_check(&plan.form, &plan.ranges, &hosts, &manifest)?)
         );
         let places: Vec<u32> = (0..stages as u32).collect();
-        let coordinators: Vec<SocketAddr> = o.standby.map_or_else(Vec::new, |s| {
-            [0, s as usize]
-                .map(|p| SocketAddr::from((hosts[p], coordinator_port(p))))
-                .into()
-        });
+        let coordinators: Vec<SocketAddr> = holders
+            .iter()
+            .map(|&p| (hosts[p as usize], coordinator_port(p as usize)).into())
+            .collect();
         print_ports(&hosts, &places, o.most, &coordinators);
         // (#582: over the cluster's own channel, with the answer to each machine's heartbeat; the
         // coordinator keeps it over its restart below)
@@ -2913,7 +2992,8 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             },
             revision,
             me,
-            standby,
+            holders,
+            standby: None,
             level,
             announced,
             moved,
@@ -3080,15 +3160,15 @@ impl Cluster {
             .collect()
     }
     /// Where the cluster's coordinator can be (#582): this machine's address for it and the
-    /// other's, in the order of their places; none where the cluster has no standby and this
+    /// others', in the order of their places; none where the cluster has no standby and this
     /// machine is where the others enrolled.
     fn coordinators(&self) -> Vec<SocketAddr> {
-        let mut places = vec![self.saved.me];
-        places.extend(self.saved.standby);
-        places.sort_unstable();
-        if places.len() < 2 && !self.saved.moved {
-            return Vec::new();
-        }
+        let own = [self.saved.me];
+        let places = match &self.saved.holders[..] {
+            [] if !self.saved.moved => return Vec::new(),
+            [] => &own[..],
+            holders => holders,
+        };
         places
             .iter()
             .map(|&p| {
@@ -3122,12 +3202,12 @@ impl Cluster {
             most: self.saved.most,
         })
     }
-    /// #582: names the standby, and gives it this setup, which it goes on with: each time the
-    /// setup changes.
+    /// #582: names the standbys, and gives them this setup, which one of them goes on with: each
+    /// time the setup changes.
     fn hand_over(&self) -> Result<()> {
-        let Some(standby) = self.saved.standby else {
+        if self.saved.holders.is_empty() {
             return Ok(());
-        };
+        }
         let mut saved = self.saved.clone();
         let me = saved.me as usize;
         // (as another machine sees this one)
@@ -3137,20 +3217,15 @@ impl Cluster {
         });
         let coordinator = &self.coordinator();
         let file = write(coordinator, "standby-words.json", &encode(&saved)?)?;
-        let node = |place: usize| saved.roster[place].node.as_str();
-        let named = cli(
-            coordinator,
-            &[
-                "cluster",
-                "standby",
-                node(me),
-                node(standby as usize),
-                &file.to_string_lossy(),
-            ],
-        );
-        named
+        let (file, node) = (file.to_string_lossy(), |place: usize| {
+            saved.roster[place].node.as_str()
+        });
+        let mut args = vec!["cluster", "standby", node(me), &file];
+        let others = saved.holders.iter().map(|&p| p as usize);
+        args.extend(others.filter(|p| *p != me).map(node));
+        cli(coordinator, &args)
             .map(drop)
-            .map_err(|e| format!("machine {} cannot stand by: {e}", standby + 1))
+            .map_err(|e| format!("no machine can stand by: {e}"))
     }
     /// This machine's stages, and the pipeline's plan template (filled for each request).
     fn records(&self) -> Result<Records> {
@@ -3686,7 +3761,7 @@ impl Cluster {
     /// #582: whether another machine coordinates now: this machine's worker was given a plan that
     /// is not this coordinator's.
     fn replaced(&self) -> bool {
-        self.saved.standby.is_some() && planned_again(&self.local[0].0, self.saved.revision)
+        !self.saved.holders.is_empty() && planned_again(&self.local[0].0, self.saved.revision)
     }
     /// Coordinates until a stop, or until another machine does, or this one has another address.
     fn lead(
@@ -3954,12 +4029,12 @@ impl Cluster {
             let Some(set) = next.or_else(|| stale.then(|| serving.clone())) else {
                 continue;
             };
-            // (#582: the others may be with the standby by now, which plans then)
-            if self.saved.standby.is_some() && !places_work(&coordinator) {
+            // (#582: the others may be with a standby by now, which plans then)
+            if !self.saved.holders.is_empty() && !places_work(&coordinator) {
                 if !std::mem::replace(&mut holds, true) {
                     println!(
                         "HOLDING: most of the machines do not answer this one, so it takes no \
-                         work and plans nothing: the standby goes on where it hears them."
+                         work and plans nothing: a standby goes on where it hears them."
                     );
                 }
                 continue;
@@ -4447,8 +4522,8 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     let range = saved.range;
     if joined.standby_at(&saved).is_some() {
         println!(
-            "  This machine is the cluster's standby: the first machine gives it a copy of its \
-             part in the cluster, its keys included, and it coordinates in its place where most \
+            "  This machine is a standby of the cluster: the first machine gives it a copy of its \
+             part in the cluster, its keys included, for it to coordinate in its place where most \
              of the machines lose the first."
         );
     }
@@ -4654,7 +4729,7 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
             .find_map(answers)
             .ok_or_else(|| {
                 format!(
-                    "this cluster's first machine (or its standby) does not answer at {}",
+                    "this cluster's first machine (or a standby) does not answer at {}",
                     at.ip()
                 )
             })?;
@@ -4765,7 +4840,7 @@ enum Went {
     Found(SocketAddr),
     /// A later plan is here.
     Planned,
-    /// This machine, the standby, coordinates from now on (#582).
+    /// This machine, a standby, coordinates from now on (#582).
     Leads,
 }
 impl Joined {
@@ -4956,7 +5031,7 @@ impl Joined {
             }
         }
     }
-    /// Where this machine's coordinator listens, where it is the cluster's standby (#582).
+    /// Where this machine's coordinator listens, where it is a standby of the cluster (#582).
     fn standby_at(&self, saved: &SavedJoin) -> Option<SocketAddr> {
         let mine = SocketAddr::from((self.host, coordinator_port(self.index as usize)));
         saved.coordinators.iter().copied().find(|a| *a == mine)
@@ -5037,23 +5112,26 @@ impl Joined {
             .ok_or("the coordinator gave no setup to go on with")?;
         let mut saved: SavedUp = decode(text)?;
         let (lost, me) = (saved.me as usize, self.index as usize);
-        if saved.standby != Some(self.index)
+        if lost == me
+            || !saved.holders.contains(&self.index)
             || saved.roster.get(me).is_none_or(|m| m.node != self.node)
         {
             return Err("the copy is not of this cluster's coordinator".into());
         }
-        (saved.me, saved.standby) = (self.index, Some(lost as u32));
+        saved.me = self.index;
         saved.roster[me].remote = None;
         (saved.host, saved.gpus) = (self.host, self.gpus);
         saved.peers = (0..saved.places.len())
             .filter_map(|k| saved.remote(k).cloned())
             .collect();
-        // (above every plan the coordinator before this one can have given)
+        // (above every plan that a coordinator before this one can have given, one that this
+        // machine heard nothing of included: no two of them have the same epoch, and a later one
+        // stands above by more than there are plans)
+        let taken = fs::read_to_string(self.coordinator().join(crate::cluster::TAKEN_FILE));
+        let taken = taken.ok().and_then(|n| n.trim().parse::<u64>().ok());
         let held = kept_plan(&self.worker).map_or(0, |(revision, _)| revision);
-        saved.revision = saved
-            .revision
-            .max(held)
-            .checked_add(1 << 32)
+        saved.revision = taken
+            .filter(|epoch| *epoch > saved.revision.max(held))
             .ok_or("the plan's revision")?;
         let mut o = Options {
             form: saved.form.clone(),
@@ -5076,7 +5154,7 @@ impl Joined {
         Ok((cluster, lost))
     }
     /// Serves the stage `saved` until a stop (None), and each later plan's as the coordinator
-    /// gives one (#200); or until this machine, the standby, coordinates (#582).
+    /// gives one (#200); or until this machine, a standby, coordinates (#582).
     fn serve(
         &mut self,
         mut saved: SavedJoin,
@@ -5703,7 +5781,7 @@ mod tests {
             cluster: None,
             at: None,
             announce: true,
-            standby: None,
+            standbys: Vec::new(),
             context: 4096,
             sessions: 1,
             most: 1,
@@ -5717,6 +5795,29 @@ mod tests {
             level: None,
             files: "a release of 1 weight file (0.0 GB)".into(),
             form: cluster_plan::Form::default(),
+        }
+    }
+
+    /// #582: which machines may coordinate is named by number or `any`, and only of a cluster in
+    /// which most machines can be told from the rest.
+    #[test]
+    fn standbys_are_machines_two_to_n_or_any_of_them() {
+        assert_eq!(standbys("2", 3), Ok(vec![1]));
+        assert_eq!(standbys("4,2,2", 4), Ok(vec![1, 3]));
+        assert_eq!(standbys("any", 4), Ok(vec![1, 2, 3]));
+        for (words, machines) in [
+            ("1", 3),
+            ("4", 3),
+            ("0", 3),
+            ("", 3),
+            ("2,", 3),
+            ("all", 3),
+            ("-1", 3),
+            ("2", 2),
+            ("any", 2),
+        ] {
+            let refused = standbys(words, machines).unwrap_err();
+            assert!(refused.contains("machines 2 to N"), "{words}: {refused}");
         }
     }
 
@@ -5742,6 +5843,7 @@ mod tests {
             places: vec![0, 1],
             revision: 0,
             me: 0,
+            holders: Vec::new(),
             standby: None,
             level: None,
             most: 1,

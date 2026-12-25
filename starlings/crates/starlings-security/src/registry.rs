@@ -6,6 +6,7 @@ use crate::{
     presence::{End, Presences, Word},
     receive, send,
     transport::{self, Turn},
+    votes::{Choice, Edition, Offer, Vote},
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -131,6 +132,9 @@ struct Heartbeat {
     /// absent where it asks for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copy: Option<String>,
+    /// With `silent_ms`, where several can coordinate: which of them this machine follows next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vote: Option<Vote>,
     /// This machine's address for the others, which may be another one than when it joined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at: Option<IpAddr>,
@@ -201,6 +205,31 @@ struct HeartbeatReply {
     notice: Option<Notice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copy: Option<CopyHead>,
+    /// The newest edition of the coordinator that a standby has confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newest: Option<Edition>,
+    /// A standby's answer, which is no coordinator's: nothing else in it counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offer: Option<Offer>,
+}
+impl HeartbeatReply {
+    fn new(request: &Heartbeat, epoch: AuthorityEpoch, status: NodeStatus) -> Self {
+        Self {
+            version: Version,
+            boot_id: request.boot_id,
+            sequence: request.sequence,
+            epoch,
+            status,
+            reconciled: false,
+            certificate: None,
+            reenrollment_required: false,
+            sample_sequence_floor: None,
+            notice: None,
+            copy: None,
+            newest: None,
+            offer: None,
+        }
+    }
 }
 // Instant may pause across OS suspend. The wall clock can only shorten freshness:
 // forward jumps expire it; backward jumps refuse it until a new authenticated exchange.
@@ -239,11 +268,15 @@ pub(crate) struct Registry {
     nodes: BTreeMap<NodeId, Observation>,
     last_worker_restart: Option<Instant>,
     pub notice: Option<Notice>,
-    /// #582: the machine that holds a copy of this coordinator, the machines enrolled, their
-    /// words while this one waits, and whether one of them named a later epoch than this one's.
-    pub standby: Option<NodeId>,
+    /// #582: the machines that hold what this coordinator is, with its own among them; the
+    /// machines enrolled, their words while this one waits, and whether one of them named a later
+    /// epoch than this one's.
+    pub holders: Vec<NodeId>,
     pub machines: usize,
-    pub waiting: Option<crate::standby::Waiting>,
+    pub waiting: Option<crate::votes::Waiting>,
+    /// Which edition of the coordinator this is, and the newest that a standby has confirmed.
+    pub edition: Edition,
+    pub confirmed: Edition,
     pub superseded: bool,
     pub asked: crate::standby::Asked,
     /// Where each says that it is.
@@ -285,9 +318,11 @@ impl Registry {
             nodes: BTreeMap::new(),
             last_worker_restart: None,
             notice: None,
-            standby: crate::standby::standby_of(database)?,
+            holders: crate::standby::holders(database)?,
             machines: 0,
             waiting: None,
+            edition: crate::standby::edition(database)?.0,
+            confirmed: Edition::default(),
             superseded: false,
             asked: Default::default(),
             places: BTreeMap::new(),
@@ -312,9 +347,11 @@ impl Registry {
             nodes: BTreeMap::new(),
             last_worker_restart: None,
             notice: Notice::load(directory)?,
-            standby: crate::standby::standby_of(database)?,
+            holders: crate::standby::holders(database)?,
             machines: 0,
-            waiting: Some(Default::default()),
+            waiting: Some(crate::standby::waiting(database)?),
+            edition: crate::standby::edition(database)?.0,
+            confirmed: Edition::default(),
             superseded: false,
             asked: Default::default(),
             places: BTreeMap::new(),
@@ -322,14 +359,18 @@ impl Registry {
             passed: Instant::now(),
         })
     }
+    /// Whether another machine can go on as the coordinator.
+    pub(crate) fn shared(&self) -> bool {
+        self.holders.len() > 1
+    }
     /// Whether this coordinator may place work now: always where it has no standby; where it has
     /// one, while most of the machines answer it at its epoch and none has named a later one, so
     /// that no two coordinators can.
     pub(crate) fn places(&self, now: Instant) -> bool {
         self.waiting.is_none()
             && !self.superseded
-            && (self.standby.is_none()
-                || crate::standby::most(
+            && (!self.shared()
+                || crate::votes::most(
                     self.nodes
                         .values()
                         .filter(|o| o.worker && o.epoch == self.epoch && fresh(now, o.received, 0))
@@ -350,24 +391,36 @@ impl Registry {
         if let Some(sample) = &request.sample {
             validate_sample(sample, member)?;
         }
-        // (#582: a standby hears a machine's word and gives nothing: the machine asks the
-        // coordinator's own address next)
+        // (#582: a standby hears a machine's word and gives nothing but its own: the machine asks
+        // the next address)
         if let Some(waiting) = &mut self.waiting {
-            if member.role == Role::Worker {
-                let silent = Duration::from_millis(request.silent_ms.unwrap_or(0).into());
-                waiting.heard(member.node, request.epoch, silent, now);
+            if member.role != Role::Worker {
+                return Err(Error::Denied);
             }
-            return Err(Error::Denied);
+            let silent = Duration::from_millis(request.silent_ms.unwrap_or(0).into());
+            let said = (
+                request.epoch.number.0,
+                silent,
+                request.vote.unwrap_or_default(),
+            );
+            let own = (self.epoch.number.0, self.edition);
+            let offer = waiting.heard(member.node, said, own, now)?;
+            return Ok(HeartbeatReply {
+                offer: Some(offer),
+                ..HeartbeatReply::new(request, self.epoch, NodeStatus::Offline)
+            });
         }
-        if self.standby.is_some() && request.epoch.number.0 > self.epoch.number.0 {
+        if self.shared() && request.epoch.number.0 > self.epoch.number.0 {
             self.superseded = true;
         }
         // (where most machines have not asked this coordinator for a while, the ones that do are
-        // sent to its standby, which may have gone on without it)
+        // sent to its standbys, one of which may have gone on without it)
         if self.superseded
-            || (self.standby.is_some()
+            || (self.shared()
                 && member.role == Role::Worker
-                && !self.asked.by(member.node, self.machines, now))
+                && !self
+                    .asked
+                    .by(member.node, (self.machines, self.holders.len()), now))
         {
             return Err(Error::Denied);
         }
@@ -390,17 +443,8 @@ impl Registry {
             && (request.boot.0 < counter || (request.boot.0 == counter && request.boot_id != id))
         {
             return Ok(HeartbeatReply {
-                version: Version,
-                boot_id: request.boot_id,
-                sequence: request.sequence,
-                epoch: self.epoch,
-                status: NodeStatus::Offline,
-                reconciled: false,
-                certificate: None,
                 reenrollment_required: true,
-                sample_sequence_floor: None,
-                notice: None,
-                copy: None,
+                ..HeartbeatReply::new(request, self.epoch, NodeStatus::Offline)
             });
         }
         if previous.is_some_and(|(counter, _)| request.boot.0 > counter)
@@ -507,19 +551,12 @@ impl Registry {
                 },
             );
         }
+        let status = match request.draining {
+            true => NodeStatus::Draining,
+            false => NodeStatus::Online,
+        };
         Ok(HeartbeatReply {
-            version: Version,
-            boot_id: request.boot_id,
-            sequence: request.sequence,
-            epoch: self.epoch,
-            status: if request.draining {
-                NodeStatus::Draining
-            } else {
-                NodeStatus::Online
-            },
             reconciled,
-            certificate: None,
-            reenrollment_required: false,
             sample_sequence_floor,
             notice: self
                 .notice
@@ -529,7 +566,7 @@ impl Registry {
                         && request.notice.is_some_and(|held| n.revision.0 > held.0)
                 })
                 .cloned(),
-            copy: None,
+            ..HeartbeatReply::new(request, self.epoch, status)
         })
     }
     pub(crate) fn online(&self, node: NodeId, epoch: AuthorityEpoch) -> bool {
@@ -711,15 +748,11 @@ impl Authority {
                 } else {
                     0
                 },
-                duty: registry.standby.and_then(|standby| {
-                    if member.node == standby {
-                        Some(crate::standby::Duty::Standby)
-                    } else if Some(member.node) == here {
-                        Some(crate::standby::Duty::Coordinator)
-                    } else {
-                        None
-                    }
-                }),
+                duty: Some(match Some(member.node) == here {
+                    true => crate::standby::Duty::Coordinator,
+                    false => crate::standby::Duty::Standby,
+                })
+                .filter(|_| registry.shared() && registry.holders.contains(&member.node)),
                 presence: registry.presences.of(member.node).filter(|_| !revoked),
                 at: registry
                     .places
@@ -922,9 +955,8 @@ impl PendingHeartbeat {
     /// A machine whose connection stays open is there, however long it says nothing (its disk or
     /// its load holds it up): it is waited for, and the system asks it meanwhile. A client is not.
     pub fn respond_next(mut self) -> Result<Option<Self>> {
-        let keep = self.request.keep_alive;
-        self.reply()?;
-        if !keep {
+        // (a standby keeps none: the machine asks the next address)
+        if self.reply()? || !self.request.keep_alive {
             return Ok(None);
         }
         let began = Instant::now();
@@ -968,9 +1000,10 @@ impl PendingHeartbeat {
         Ok(self)
     }
     pub fn respond(mut self) -> Result<()> {
-        self.reply()
+        self.reply().map(drop)
     }
-    fn reply(&mut self) -> Result<()> {
+    /// Whether it was answered as a standby answers.
+    fn reply(&mut self) -> Result<bool> {
         let mut trace = None;
         #[cfg(debug_assertions)]
         if std::env::var_os("STARLINGS_TEST_REGISTRY_TRACE").is_some() {
@@ -992,7 +1025,7 @@ impl PendingHeartbeat {
         write_reply_trace(&trace, result.is_err(), std::io::stderr());
         result
     }
-    fn reply_measured(&mut self, trace: &mut ReplyTrace) -> Result<()> {
+    fn reply_measured(&mut self, trace: &mut ReplyTrace) -> Result<bool> {
         let mut copy = None;
         let reply = {
             let mut state = reply_step(trace, "policy_lock", || self.access.lock())?;
@@ -1006,32 +1039,23 @@ impl PendingHeartbeat {
                 Ok((revoked, epoch))
             })?;
             if revoked || state.draining {
-                HeartbeatReply {
-                    version: Version,
-                    boot_id: self.request.boot_id,
-                    sequence: self.request.sequence,
-                    epoch,
-                    status: if revoked {
-                        NodeStatus::Revoked
-                    } else {
-                        NodeStatus::Draining
-                    },
-                    reconciled: false,
-                    certificate: None,
-                    reenrollment_required: false,
-                    sample_sequence_floor: None,
-                    notice: None,
-                    copy: None,
-                }
+                let status = match revoked {
+                    true => NodeStatus::Revoked,
+                    false => NodeStatus::Draining,
+                };
+                HeartbeatReply::new(&self.request, epoch, status)
             } else {
                 reply_step(trace, "credential_check", || state.credential(&self.member))?;
                 let crate::authorization::State {
                     database, registry, ..
                 } = &mut *state;
-                let reply = reply_step(trace, "registry_update", || {
+                let mut reply = reply_step(trace, "registry_update", || {
                     let registry = registry.as_mut().ok_or(Error::Denied)?;
                     let reply =
                         registry.heartbeat(database, &self.member, &self.request, self.received)?;
+                    if reply.offer.is_some() {
+                        return Ok(reply);
+                    }
                     let word = match (self.request.draining, self.request.again) {
                         (false, _) => Word::Stays,
                         (true, false) => Word::Stops,
@@ -1053,26 +1077,35 @@ impl PendingHeartbeat {
                 })?;
                 reply_step(trace, "policy_reconcile", || state.reconcile())?;
                 state.count_machines()?;
-                // (#582: its standby alone is given what this coordinator is)
+                // (#582: its standbys alone are given what this coordinator is; what one of them
+                // says it holds, it has on its disk)
                 if let Some(held) = &self.request.copy
-                    && state
-                        .registry
-                        .as_ref()
-                        .is_some_and(|r| r.standby == Some(self.member.node))
+                    && state.gives(self.member.node)?
                 {
-                    let bytes = state.copy()?;
+                    let bytes = state.copy(self.member.node)?;
                     let sha256 = crate::hash(&bytes);
-                    copy = (sha256 != *held).then_some((sha256, bytes));
+                    let registry = state.registry.as_mut().ok_or(Error::Denied)?;
+                    if sha256 == *held {
+                        registry.confirmed = registry.confirmed.max(registry.edition);
+                    } else {
+                        copy = Some((sha256, bytes));
+                    }
                 }
+                reply.newest = state
+                    .registry
+                    .as_ref()
+                    .filter(|r| r.shared() && r.waiting.is_none())
+                    .map(|r| r.confirmed);
                 reply
             }
         };
         let mut reply = reply;
+        let offered = reply.offer.is_some();
         reply.copy = copy.as_ref().map(|(sha256, bytes)| CopyHead {
             sha256: sha256.clone(),
             bytes: bytes.len() as u32,
         });
-        if reply.status != NodeStatus::Revoked {
+        if reply.status != NodeStatus::Revoked && !offered {
             reply.certificate = self.certificate.take();
         }
         reply_step(trace, "frame_send", || send(&mut self.stream, &reply))?;
@@ -1086,11 +1119,11 @@ impl PendingHeartbeat {
         if let Some(member) = reply.certificate {
             self.member = member;
         }
-        Ok(())
+        Ok(offered)
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedFence {
     version: Version,
@@ -1099,6 +1132,17 @@ struct SavedFence {
     coordinator: NodeId,
     boot: Decimal,
     epoch: AuthorityEpoch,
+    /// Where several can coordinate: the highest number this machine gave its word to, and the
+    /// newest edition of the coordinator that a standby is known to hold (`votes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promised: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newest: Option<Edition>,
+}
+impl SavedFence {
+    fn save(&self, directory: &PrivateDir) -> Result<()> {
+        Ok(directory.write_atomic_durable("registry-fence.json", &serde_json::to_vec(self)?)?)
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct RouteSummary {
@@ -1266,6 +1310,8 @@ pub struct RegistryClient {
     at: Option<IpAddr>,
     silence: Duration,
     asked: Instant,
+    /// Which of those that can coordinate has this machine's word, where none does.
+    choice: Choice,
     stream: Option<transport::Wire>,
     _lock: crate::authorization::FileLock,
 }
@@ -1292,6 +1338,8 @@ impl RegistryClient {
                     coordinator: invitation.coordinator.node,
                     boot: Decimal(0),
                     epoch: AuthorityEpoch::initial(),
+                    promised: None,
+                    newest: None,
                 }
             }
             Err(error) => return Err(error.into()),
@@ -1304,7 +1352,7 @@ impl RegistryClient {
             return Err(Error::Denied);
         }
         saved.boot.0 = saved.boot.0.checked_add(1).ok_or(Error::Capacity)?;
-        directory.write_atomic_durable("registry-fence.json", &serde_json::to_vec(&saved)?)?;
+        saved.save(&directory)?;
         let fence = RegistryFence(Arc::new(Mutex::new(FenceState {
             node: identity.node(),
             cluster: identity.cluster(),
@@ -1331,6 +1379,7 @@ impl RegistryClient {
             at: None,
             silence: Duration::ZERO,
             asked: Instant::now(),
+            choice: Choice::default(),
             stream: None,
             invitation,
             saved,
@@ -1397,6 +1446,7 @@ impl RegistryClient {
         self.routes = routes;
         self.source = source;
         self.next_route = 0;
+        self.choice = Choice::default();
         Ok(())
     }
     /// Tells the coordinator with each heartbeat where this machine is for the others.
@@ -1427,7 +1477,8 @@ impl RegistryClient {
         self.fence.lock()?.routes[index] = (summary, Some(started));
         if result.is_err() {
             self.stream = None;
-            self.next_route = (index + 1) % self.routes.len();
+            let next = (index + 1) % self.routes.len();
+            self.next_route = self.choice.wants().unwrap_or(next);
         }
         result
     }
@@ -1449,6 +1500,7 @@ impl RegistryClient {
             let fence = self.fence.0.lock().map_err(|_| Error::Denied)?;
             (fence.draining, fence.again)
         };
+        let vote = self.vote(started.monotonic)?;
         let request = Heartbeat {
             version: Version,
             boot: self.saved.boot,
@@ -1464,8 +1516,12 @@ impl RegistryClient {
                 .filter(|silent| *silent >= REGISTRY_TTL)
                 .map(|silent| silent.as_millis().try_into().unwrap_or(u32::MAX)),
             copy: self.holds.clone(),
+            vote,
             at: self.at,
         };
+        // (until it answers as one, nobody does there)
+        let route = self.next_route;
+        self.choice.offered(route, None, started.monotonic);
         self.sent_sample = request
             .sample
             .as_ref()
@@ -1497,6 +1553,13 @@ impl RegistryClient {
             .inspect_err(|e| crate::registry_failure("client_frame_send", e))?;
         let reply: HeartbeatReply = receive(&mut stream)
             .inspect_err(|e| crate::registry_failure("client_frame_receive", e))?;
+        if let Some(offer) = reply.offer {
+            if reply.boot_id != self.boot_id || reply.sequence.0 != self.sequence {
+                return Err(Error::Replay);
+            }
+            self.choice.offered(route, Some(offer), started.monotonic);
+            return Err(Error::Denied);
+        }
         let mut copy = None;
         if let Some(head) = &reply.copy {
             if self.holds.is_none() || head.bytes as usize > crate::standby::MOST {
@@ -1514,10 +1577,33 @@ impl RegistryClient {
         }
         self.accept(reply, started)?;
         self.silence = Duration::ZERO;
+        self.choice.heard(started.monotonic);
         if let Some((sha256, bytes)) = copy {
             (self.holds, self.copy) = (Some(sha256), Some(bytes));
         }
         Ok(())
+    }
+    /// What this machine says beside its silence, where several can coordinate. A number it gives
+    /// its word to is on its disk before it is said.
+    fn vote(&mut self, now: Instant) -> Result<Option<Vote>> {
+        if self.routes.len() < 2 || self.silence < REGISTRY_TTL {
+            return Ok(None);
+        }
+        let given = self
+            .choice
+            .word(self.next_route, self.routes.len(), self.silence, now)
+            .filter(|number| Some(*number) >= self.saved.promised);
+        if given.is_some() && given != self.saved.promised {
+            let mut saved = self.saved.clone();
+            saved.promised = given;
+            saved.save(&self.directory)?;
+            self.saved = saved;
+        }
+        Ok(Some(Vote {
+            promised: self.saved.promised.unwrap_or_default(),
+            given: given.is_some(),
+            newest: self.saved.newest.unwrap_or_default(),
+        }))
     }
     fn accept(&mut self, reply: HeartbeatReply, started: Observed) -> Result<()> {
         if reply.boot_id != self.boot_id
@@ -1566,18 +1652,16 @@ impl RegistryClient {
         if fence.status == NodeStatus::Revoked {
             return Err(Error::Denied);
         }
-        if reply.epoch != self.saved.epoch {
-            fence.observed = None;
-            drop(fence);
-            let previous = self.saved.epoch;
-            self.saved.epoch = reply.epoch;
-            if let Err(error) = self
-                .directory
-                .write_atomic_durable("registry-fence.json", &serde_json::to_vec(&self.saved)?)
-            {
-                self.saved.epoch = previous;
-                return Err(error.into());
+        let newest = reply.newest.filter(|n| Some(*n) > self.saved.newest);
+        if reply.epoch != self.saved.epoch || newest.is_some() {
+            if reply.epoch != self.saved.epoch {
+                fence.observed = None;
             }
+            drop(fence);
+            let mut saved = self.saved.clone();
+            (saved.epoch, saved.newest) = (reply.epoch, newest.or(saved.newest));
+            saved.save(&self.directory)?;
+            self.saved = saved;
             fence = self.fence.lock()?;
         }
         fence.epoch = reply.epoch;
@@ -1616,6 +1700,13 @@ fn sample_floor(
 impl RegistryClient {
     pub(crate) fn test_silent(&mut self, silent: Duration) {
         self.silence = silent;
+    }
+    /// The next heartbeat goes to the address at `route`.
+    pub(crate) fn test_next(&mut self, route: usize) {
+        self.next_route = route;
+    }
+    pub(crate) fn test_saved(&self) -> (Option<Decimal>, Option<Edition>) {
+        (self.saved.promised, self.saved.newest)
     }
 }
 #[cfg(test)]
@@ -1687,6 +1778,7 @@ mod tests {
             notice: None,
             silent_ms: None,
             copy: None,
+            vote: None,
             at: None,
         }
     }

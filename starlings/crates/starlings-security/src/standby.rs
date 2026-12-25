@@ -1,15 +1,16 @@
-//! A standby coordinator (#582): a machine of the cluster that holds a copy of the coordinator's
-//! authority, and goes on as the coordinator once most of the machines no longer hear it.
+//! Standby coordinators (#582): machines of the cluster that hold a copy of the coordinator's
+//! authority. One of them goes on as the coordinator once most of the machines no longer hear it.
 //!
 //! What keeps two coordinators apart is not who believes itself one. Each machine takes work from
 //! the highest epoch it has heard and refuses a lower one from then on, a takeover's epoch is
-//! above any the coordinator before it can reach by starting again, and a coordinator that has a
-//! standby places work only while most of the machines answer it.
+//! above any that a coordinator before it can reach by starting again (`votes`), and a coordinator
+//! that has a standby places work only while most of the machines answer it.
 use crate::authorization::{Scope, State};
 use crate::enrollment::{
     Identity, Member, SavedAuthority, SavedIdentity, create_record, open_database, read_record,
 };
 use crate::registry::{AuthorityEpoch, Notice, REGISTRY_TTL};
+use crate::votes::{Edition, MOST_HOLDERS, SILENT, Waiting, counts, most};
 use crate::{Authority, Error, PrivateDir, Result, Role, transport};
 use rcgen::KeyPair;
 use rusqlite::{Connection, OptionalExtension};
@@ -22,20 +23,11 @@ use std::{
 };
 use uuid::Uuid;
 
-/// How long a machine must not have heard the coordinator for its word to count: longer than the
-/// coordinator can count on that machine (`REGISTRY_TTL`), with an exchange's time beside it.
-pub const SILENT: Duration = Duration::from_secs(10);
-/// How long a word counts: a machine asks one address after the other, and one that does not
-/// answer takes it an exchange's whole time.
-const WORD: Duration = Duration::from_secs(10);
-/// What a takeover adds to the epoch: more than the coordinator before it ever adds by starting
-/// again and by its machines' restarts.
-const TAKEOVER: u64 = 1 << 32;
 /// The largest copy: 64 members' certificates, twice each while they are renewed, are under it.
 pub(crate) const MOST: usize = 1 << 20;
 const TEXT: &str = "standby-text.json";
 
-/// The coordinator as its standby holds it: its keys, its members and what each may do, its epoch
+/// The coordinator as a standby holds it: its keys, its members and what each may do, its epoch
 /// and its notice. Secret, as the coordinator's own files are: no `Debug`.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +36,10 @@ pub struct Copy {
     ca: Vec<u8>,
     key: Vec<u8>,
     coordinator: SavedIdentity,
+    /// Whom this copy is for, and all that hold one with it: each has its place for good.
     standby: NodeId,
+    holders: Vec<NodeId>,
+    edition: Edition,
     epoch: AuthorityEpoch,
     members: Vec<Member>,
     revoked: Vec<NodeId>,
@@ -84,6 +79,10 @@ impl Copy {
                 .members
                 .iter()
                 .any(|m| m.node == copy.standby && m.role == Role::Worker)
+            || !copy.holders.contains(&copy.standby)
+            || copy.holders.len() > MOST_HOLDERS
+            || !copy.holders.iter().all(known)
+            || !distinct(&copy.holders)
             || !copy.boots.iter().all(|(node, _, _)| known(node))
             || copy.epoch.number.0 == 0
             || copy.epoch.incarnation.is_nil()
@@ -159,7 +158,9 @@ impl Copy {
         }
         for (name, value) in [
             ("coordinator", identity.to_owned()),
-            ("standby", self.standby.to_string()),
+            ("here", self.standby.to_string()),
+            ("holders", serde_json::to_string(&self.holders)?),
+            ("edition", serde_json::to_string(&(self.edition, ""))?),
             ("registry_epoch", serde_json::to_string(&self.epoch)?),
         ] {
             database.execute("INSERT INTO settings VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value", (name, value))?;
@@ -168,34 +169,6 @@ impl Copy {
     }
 }
 
-/// The machines' word while this coordinator stands by: when each last said that it had not heard
-/// the coordinator, and the highest epoch any of them named.
-#[derive(Default)]
-pub(crate) struct Waiting {
-    words: BTreeMap<NodeId, Instant>,
-    epoch: u64,
-}
-impl Waiting {
-    /// `node` asks here at `now`, `silent` after it last heard the coordinator.
-    pub(crate) fn heard(
-        &mut self,
-        node: NodeId,
-        epoch: AuthorityEpoch,
-        silent: Duration,
-        now: Instant,
-    ) {
-        self.epoch = self.epoch.max(epoch.number.0);
-        if silent >= SILENT {
-            self.words.insert(node, now);
-        } else {
-            self.words.remove(&node);
-        }
-    }
-    fn count(&self, now: Instant) -> usize {
-        let counts = |at: &&Instant| now.saturating_duration_since(**at) < WORD;
-        self.words.values().filter(counts).count()
-    }
-}
 /// When each machine last asked this coordinator, which has a standby, and when most of them last
 /// had.
 pub(crate) struct Asked {
@@ -211,23 +184,24 @@ impl Default for Asked {
     }
 }
 impl Asked {
-    /// `node` asks at `now`: whether it is answered. It is not where most of the machines have not
-    /// asked for `SILENT`; it asks the standby next, then here again, so that it counts here.
-    pub(crate) fn by(&mut self, node: NodeId, all: usize, now: Instant) -> bool {
+    /// `node`, one of `all`, asks at `now`: whether it is answered. It is not where most of the
+    /// machines have not asked for `SILENT`; it asks the others of the `holders` next, then here
+    /// again, so that it counts here.
+    pub(crate) fn by(
+        &mut self,
+        node: NodeId,
+        (all, holders): (usize, usize),
+        now: Instant,
+    ) -> bool {
         self.machines.insert(node, now);
         self.machines
-            .retain(|_, at| now.saturating_duration_since(*at) < WORD);
+            .retain(|_, at| now.saturating_duration_since(*at) < counts(holders));
         if most(self.machines.len(), all) {
             self.most = now;
         }
         now.saturating_duration_since(self.most) < SILENT
     }
 }
-/// Whether `some` machines of `all` are most of them: of two such counts, one machine is in both.
-pub(crate) fn most(some: usize, all: usize) -> bool {
-    some * 2 > all
-}
-
 fn setting(database: &Connection, name: &str) -> Result<Option<String>> {
     Ok(database
         .query_row("SELECT value FROM settings WHERE name=?1", [name], |r| {
@@ -235,16 +209,55 @@ fn setting(database: &Connection, name: &str) -> Result<Option<String>> {
         })
         .optional()?)
 }
-pub(crate) fn standby_of(database: &Connection) -> Result<Option<NodeId>> {
-    setting(database, "standby")?
+fn node_in(database: &Connection, name: &str) -> Result<Option<NodeId>> {
+    setting(database, name)?
         .map(|node| node.parse().map_err(|_| Error::Storage))
         .transpose()
 }
+fn distinct(nodes: &[NodeId]) -> bool {
+    (1..nodes.len()).all(|k| !nodes[..k].contains(&nodes[k]))
+}
+/// The workers whose machines hold what the coordinator is, with its own: none where the operator
+/// named no standby. The places are for good, a new one comes last.
+pub(crate) fn holders(database: &Connection) -> Result<Vec<NodeId>> {
+    if let Some(holders) = setting(database, "holders")? {
+        return crate::decode(holders.as_bytes());
+    }
+    // (as 0.43 kept its one standby)
+    let standby = node_in(database, "standby")?;
+    Ok(match (here(database)?, standby) {
+        (Some(here), Some(standby)) if here != standby => vec![here, standby],
+        _ => Vec::new(),
+    })
+}
 /// The worker on this coordinator's own machine, as the operator's program named it.
 pub(crate) fn here(database: &Connection) -> Result<Option<NodeId>> {
-    setting(database, "here")?
-        .map(|node| node.parse().map_err(|_| Error::Storage))
-        .transpose()
+    node_in(database, "here")
+}
+/// Which edition of the coordinator this is, and the digest of what is in it.
+pub(crate) fn edition(database: &Connection) -> Result<(Edition, String)> {
+    Ok(setting(database, "edition")?
+        .map(|saved| crate::decode(saved.as_bytes()))
+        .transpose()?
+        .unwrap_or_default())
+}
+fn set(database: &Connection, name: &str, value: &str) -> Result<()> {
+    database.execute(
+        "INSERT INTO settings VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+        (name, value),
+    )?;
+    Ok(())
+}
+/// This profile's own place among those that hold a copy, and how many do.
+fn seat(database: &Connection) -> Result<(usize, usize)> {
+    let (here, holders) = (here(database)?, holders(database)?);
+    let seat = holders.iter().position(|n| Some(*n) == here);
+    // (a standby of 0.43's knows neither, until it holds its next copy: it was the only one)
+    Ok(seat.map_or((1, 2), |seat| (seat, holders.len())))
+}
+pub(crate) fn waiting(database: &Connection) -> Result<Waiting> {
+    let (seat, holders) = seat(database)?;
+    Waiting::new(seat, holders)
 }
 /// The machines that take work: enrolled workers, none revoked.
 pub(crate) fn machines(database: &Connection) -> Result<Vec<NodeId>> {
@@ -262,11 +275,24 @@ pub(crate) fn machines(database: &Connection) -> Result<Vec<NodeId>> {
 }
 
 impl State {
-    /// This coordinator as its standby is to hold it (`Copy`).
-    pub(crate) fn copy(&self) -> Result<Vec<u8>> {
-        let database = &self.database;
+    /// Whether `node`'s machine is given what this coordinator is.
+    pub(crate) fn gives(&self, node: NodeId) -> Result<bool> {
         let registry = self.registry.as_ref().ok_or(Error::Denied)?;
-        let authority: SavedAuthority = read_record(&self.directory, "authority.json")?;
+        Ok(registry.waiting.is_none()
+            && registry.holders.contains(&node)
+            && here(&self.database)? != Some(node))
+    }
+    /// This coordinator as `standby` is to hold it (`Copy`). It is a new edition where anything
+    /// is another than the last time but what each start of a machine changes.
+    pub(crate) fn copy(&mut self, standby: NodeId) -> Result<Vec<u8>> {
+        let State {
+            database,
+            registry,
+            directory,
+            ..
+        } = self;
+        let registry = registry.as_mut().ok_or(Error::Denied)?;
+        let authority: SavedAuthority = read_record(directory, "authority.json")?;
         let identity = setting(database, "coordinator")?.unwrap_or("coordinator.json".into());
         let node = |text: String| text.parse::<NodeId>().map_err(|_| Error::Storage);
         let rows = |sql: &str| -> Result<Vec<Vec<u8>>> {
@@ -338,26 +364,39 @@ impl State {
                 ))
             })
             .collect::<Result<_>>()?;
-        let bytes = serde_json::to_vec(&Copy {
+        let coordinator: SavedIdentity = read_record(directory, &identity)?;
+        let mut copy = Copy {
             version: Version,
             ca: authority.ca,
             key: authority.key,
-            coordinator: read_record(&self.directory, &identity)?,
-            standby: registry.standby.ok_or(Error::Denied)?,
-            epoch: registry.epoch,
+            standby: coordinator.member.node,
+            coordinator,
+            holders: registry.holders.clone(),
+            edition: Edition::default(),
+            epoch: AuthorityEpoch::initial(),
             members,
             revoked,
             grants,
             tokens,
             previous,
-            boots,
+            boots: Vec::new(),
             notice: registry.notice.clone(),
-            text: match self.directory.open_file(TEXT) {
-                Ok(_) => Some(read_record(&self.directory, TEXT)?),
+            text: match directory.open_file(TEXT) {
+                Ok(_) => Some(read_record(directory, TEXT)?),
                 Err(private_fs::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
             },
-        })?;
+        };
+        let (mut last, digest) = edition(database)?;
+        let now = crate::hash(&serde_json::to_vec(&copy)?);
+        if digest != now {
+            last.change.0 = last.change.0.checked_add(1).ok_or(Error::Capacity)?;
+            set(database, "edition", &serde_json::to_string(&(last, now))?)?;
+        }
+        registry.edition = last;
+        (copy.edition, copy.standby) = (last, standby);
+        (copy.epoch, copy.boots) = (registry.epoch, boots);
+        let bytes = serde_json::to_vec(&copy)?;
         if bytes.len() > MOST {
             return Err(Error::Capacity);
         }
@@ -386,27 +425,41 @@ pub enum Duty {
 }
 
 impl Authority {
-    /// The worker `node` is to hold a copy of this coordinator from now on: each of its
-    /// heartbeats that asks for one is given it where it changed. It can do then all that this
-    /// machine can, so naming it is the operator's to do. `here` is the worker on this machine.
-    pub fn name_standby(&self, here: NodeId, node: NodeId) -> Result<()> {
+    /// The workers `nodes` are to hold a copy of this coordinator from now on: each of their
+    /// heartbeats that asks for one is given it where it changed. They can do then all that this
+    /// machine can, so naming them is the operator's to do, and one that was named stays one: it
+    /// has the keys. `here` is the worker on this machine.
+    pub fn name_standbys(&self, here: NodeId, nodes: &[NodeId]) -> Result<()> {
         let mut state = self.access.lock()?;
-        for worker in [here, node] {
+        if nodes.is_empty() || nodes.contains(&here) {
+            return Err(Error::Denied);
+        }
+        let mut holders = holders(&state.database)?;
+        for worker in std::iter::once(here).chain(nodes.iter().copied()) {
             let member = state.member(worker)?;
             state.credential(&member)?;
-            if member.role != Role::Worker || here == node {
+            if member.role != Role::Worker {
                 return Err(Error::Denied);
             }
+            if !holders.contains(&worker) {
+                holders.push(worker);
+            }
+        }
+        if holders.len() > MOST_HOLDERS {
+            return Err(Error::Capacity);
         }
         // (a standby that waits names none: it is one)
         if state.registry.as_ref().is_some_and(|r| r.waiting.is_some()) {
             return Err(Error::Denied);
         }
-        for (name, node) in [("here", here), ("standby", node)] {
-            state.database.execute("INSERT INTO settings VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value", [name.to_owned(), node.to_string()])?;
-        }
+        set(&state.database, "here", &here.to_string())?;
+        set(
+            &state.database,
+            "holders",
+            &serde_json::to_string(&holders)?,
+        )?;
         if let Some(registry) = &mut state.registry {
-            registry.standby = Some(node);
+            registry.holders = holders;
         }
         state.count_machines()
     }
@@ -475,8 +528,9 @@ impl Authority {
         }
         {
             let mut state = self.access.lock()?;
-            if state.registry.as_ref().is_none_or(|r| r.waiting.is_none()) {
-                return Err(Error::Denied);
+            let held = state.registry.as_ref().filter(|r| r.waiting.is_some());
+            if copy.edition < held.ok_or(Error::Denied)?.edition {
+                return Err(Error::Replay);
             }
             let current = setting(&state.database, "coordinator")?;
             let mut file = current.unwrap_or("coordinator.json".into());
@@ -490,19 +544,23 @@ impl Authority {
             let transaction = state.database.unchecked_transaction()?;
             copy.put(&transaction, &file)?;
             transaction.commit()?;
+            let (seat, holders) = seat(&state.database)?;
             let registry = state.registry.as_mut().ok_or(Error::Denied)?;
+            let waiting = registry.waiting.as_mut().ok_or(Error::Denied)?;
+            waiting.among(seat, holders)?;
             registry.epoch = copy.epoch;
             registry.notice = copy.notice.clone();
-            registry.standby = Some(copy.standby);
+            registry.holders = copy.holders.clone();
+            registry.edition = copy.edition;
             state.count_machines()?;
             state.reconcile()?;
         }
         self.identity = identity;
         self.keep(copy)
     }
-    /// Goes on as the coordinator where most of the machines have said within `WORD` that they
-    /// have not heard it for `SILENT`, at an epoch it cannot reach; None where they have not. A
-    /// standby that reaches only some of the machines stays one.
+    /// Goes on as the coordinator where most of the machines, which have not heard it for
+    /// `SILENT`, gave this one their word (`votes`); None where they have not. A standby that
+    /// reaches only some of the machines stays one.
     pub fn take_over(&self) -> Result<Option<AuthorityEpoch>> {
         self.take_over_at(Instant::now())
     }
@@ -516,27 +574,40 @@ impl Authority {
         let Some(waiting) = &registry.waiting else {
             return Err(Error::Denied);
         };
-        if !most(waiting.count(now), registry.machines) {
+        let Some(number) = waiting
+            .goes_on(registry.machines, now)
+            .filter(|number| *number > registry.epoch.number.0)
+        else {
             return Ok(None);
-        }
-        let number = registry
-            .epoch
-            .number
-            .0
-            .max(waiting.epoch)
-            .checked_add(TAKEOVER)
-            .ok_or(Error::Capacity)?;
+        };
         let epoch = AuthorityEpoch {
             number: Decimal(number),
             incarnation: Uuid::new_v4(),
         };
-        database.execute("INSERT INTO settings VALUES ('registry_epoch',?1) ON CONFLICT(name) DO UPDATE SET value=excluded.value", [serde_json::to_string(&epoch)?])?;
-        registry.epoch = epoch;
+        // (its editions are above all of the coordinator before it)
+        let edition = Edition {
+            epoch: epoch.number,
+            change: Decimal(0),
+        };
+        let transaction = database.unchecked_transaction()?;
+        set(
+            &transaction,
+            "registry_epoch",
+            &serde_json::to_string(&epoch)?,
+        )?;
+        set(
+            &transaction,
+            "edition",
+            &serde_json::to_string(&(edition, ""))?,
+        )?;
+        transaction.commit()?;
+        (registry.epoch, registry.edition) = (epoch, edition);
+        registry.confirmed = Edition::default();
         registry.waiting = None;
         Ok(Some(epoch))
     }
-    /// What this coordinator is now, its standby where it has one, and whether it may place work.
-    pub fn standing(&self) -> Result<(Standing, Option<NodeId>, bool)> {
+    /// What this coordinator is now, its standbys where it has any, and whether it may place work.
+    pub fn standing(&self) -> Result<(Standing, Vec<NodeId>, bool)> {
         let state = self.access.lock()?;
         let registry = state.registry.as_ref().ok_or(Error::Denied)?;
         let standing = if registry.waiting.is_some() {
@@ -546,7 +617,10 @@ impl Authority {
         } else {
             Standing::Acting
         };
-        Ok((standing, registry.standby, registry.places(Instant::now())))
+        let here = here(&state.database)?;
+        let standbys = registry.holders.iter().copied();
+        let standbys = standbys.filter(|n| Some(*n) != here).collect();
+        Ok((standing, standbys, registry.places(Instant::now())))
     }
 }
 
@@ -564,11 +638,20 @@ mod tests {
 
     /// One heartbeat of `client` to `authority`, over loopback TLS.
     fn ask(client: &mut RegistryClient, authority: &Authority) -> Result<()> {
-        let listener =
-            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
+        let listener = bind();
         client
             .configure_routes(vec![listener.local_addr().unwrap()], None)
             .unwrap();
+        ask_at(client, &listener, authority)
+    }
+    fn bind() -> PeerListener {
+        PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap()
+    }
+    fn ask_at(
+        client: &mut RegistryClient,
+        listener: &PeerListener,
+        authority: &Authority,
+    ) -> Result<()> {
         thread::scope(|s| {
             let reader = authority.enrollment_reader().unwrap();
             let server = s.spawn(|| {
@@ -630,7 +713,7 @@ mod tests {
             assert!(online(machine));
         }
         assert!(places(&authority), "no standby: nothing to count");
-        authority.name_standby(nodes[0], nodes[1]).unwrap();
+        authority.name_standbys(nodes[0], &nodes[1..2]).unwrap();
         Cluster {
             _temp: temp,
             root,
@@ -670,7 +753,7 @@ mod tests {
         c.authority.publish_notice(notice.clone()).unwrap();
         c.authority.keep_text("the machines' addresses").unwrap();
         assert_eq!(
-            c.authority.name_standby(c.nodes[0], c.client),
+            c.authority.name_standbys(c.nodes[0], &[c.client]),
             Err(Error::Denied)
         );
 
@@ -686,8 +769,8 @@ mod tests {
         assert_eq!(standby.hold(&copy), Err(Error::Denied), "not waiting yet");
         standby.stand_by().unwrap();
         assert_eq!(
-            standby.standing().map(|(s, node, _)| (s, node)).unwrap(),
-            (Standing::Waiting, Some(c.nodes[1]))
+            standby.standing().map(|(s, nodes, _)| (s, nodes)).unwrap(),
+            (Standing::Waiting, vec![c.nodes[0]])
         );
         assert_eq!(standby.identity().node(), c.authority.identity().node());
         assert_eq!(standby.with_client_access(&token, &infer, || 7), Ok(7));
@@ -744,19 +827,40 @@ mod tests {
             Authority::create_from(&c.root.join("standby"), &Copy::read(&bytes).unwrap()).unwrap();
         standby.stand_by().unwrap();
 
+        // (each machine asks at both addresses, the coordinator's first)
+        let sites = [bind(), bind()];
+        let routes: Vec<_> = sites.iter().map(|s| s.local_addr().unwrap()).collect();
+        let word = |machine: &mut RegistryClient, silent: Duration| {
+            machine.test_silent(silent);
+            machine.test_next(1);
+            assert!(ask_at(machine, &sites[1], &standby).is_err());
+        };
+        for machine in &mut c.machines {
+            machine.configure_routes(routes.clone(), None).unwrap();
+        }
+
         // a machine that heard the coordinator a moment ago says nothing by asking here
-        assert!(ask(&mut c.machines[1], &standby).is_err());
-        assert!(ask(&mut c.machines[2], &standby).is_err());
+        for k in [1, 2] {
+            for _ in 0..2 {
+                word(&mut c.machines[k], Duration::ZERO);
+            }
+        }
         assert_eq!(standby.take_over().unwrap(), None);
-        // one of three: the standby is the one cut off
-        c.machines[1].test_silent(SILENT);
-        assert!(ask(&mut c.machines[1], &standby).is_err());
+        // it learns the number to give its word to, and gives it with the next: one of three, the
+        // standby is the one cut off
+        word(&mut c.machines[1], SILENT);
+        assert_eq!(c.machines[1].test_saved().0, None);
+        word(&mut c.machines[1], SILENT);
+        let promised = c.machines[1].test_saved().0;
+        assert!(promised.is_some());
         assert_eq!(standby.take_over().unwrap(), None);
         // two of three, and their words last only so long
-        c.machines[2].test_silent(SILENT);
-        assert!(ask(&mut c.machines[2], &standby).is_err());
-        assert_eq!(standby.take_over_at(Instant::now() + WORD), Ok(None));
+        word(&mut c.machines[2], SILENT);
+        assert_eq!(standby.take_over().unwrap(), None);
+        word(&mut c.machines[2], SILENT);
+        assert_eq!(standby.take_over_at(Instant::now() + counts(2)), Ok(None));
         let epoch = standby.take_over().unwrap().unwrap();
+        assert_eq!(Some(epoch.number), promised);
         assert!(epoch.number.0 > c.epoch.number.0 + u64::from(u32::MAX));
         assert_eq!(standby.standing().unwrap().0, Standing::Acting);
         assert_eq!(standby.take_over(), Err(Error::Denied), "once");
@@ -810,20 +914,20 @@ mod tests {
             most: at(0),
             ..Default::default()
         };
-        assert!(asked.by(nodes[0], 3, at(1)), "just started");
-        assert!(asked.by(nodes[1], 3, at(2)), "two of three");
+        assert!(asked.by(nodes[0], (3, 2), at(1)), "just started");
+        assert!(asked.by(nodes[1], (3, 2), at(2)), "two of three");
         assert!(
-            asked.by(nodes[0], 3, at(11)),
+            asked.by(nodes[0], (3, 2), at(11)),
             "the second's word still counts"
         );
-        assert!(asked.by(nodes[0], 3, at(20)));
+        assert!(asked.by(nodes[0], (3, 2), at(20)));
         assert!(
-            !asked.by(nodes[0], 3, at(21)),
+            !asked.by(nodes[0], (3, 2), at(21)),
             "SILENT after most last asked"
         );
-        assert!(!asked.by(nodes[0], 3, at(25)));
-        assert!(asked.by(nodes[2], 3, at(26)), "most ask again");
-        assert!(asked.by(nodes[0], 3, at(27)));
+        assert!(!asked.by(nodes[0], (3, 2), at(25)));
+        assert!(asked.by(nodes[2], (3, 2), at(26)), "most ask again");
+        assert!(asked.by(nodes[0], (3, 2), at(27)));
     }
 
     /// A coordinator that has a standby places work while most of the machines answer it.

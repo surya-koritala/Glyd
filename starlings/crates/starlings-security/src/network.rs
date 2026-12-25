@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-pub const MAX_ROUTES: usize = 4;
+pub const MAX_ROUTES: usize = 8;
 pub const POLICY: &str =
     "explicit-local-unicast; no DNS, auto-enrollment, router changes or public destinations";
 
