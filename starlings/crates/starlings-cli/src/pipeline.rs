@@ -43,8 +43,10 @@ const POLL_WAIT: Duration = Duration::from_millis(150);
 /// Grants last two seconds from the request that renewed them.
 const RENEW: Duration = Duration::from_millis(900);
 /// The longest a stage waits for its next step's data: a lease's time. The stage before it may
-/// have other requests' passes to run first; one that is gone, or whose grant is no longer
-/// renewed, ends the wait long before.
+/// have other requests' passes to run first. One that closes ends the wait at once. One that
+/// falls silent does not answer the coordinator's next poll either: that one gives up on it after
+/// a record's two seconds, ends the request on every stage, and the wait ends with its grant, at
+/// most two seconds later.
 const DATA_WAIT: Duration = Duration::from_secs(60);
 /// The longest a stage waits for the stage before it to connect: that one may have to wait for a
 /// pass of the engine first.
@@ -62,7 +64,8 @@ const COUNT_WAIT: Duration = Duration::from_secs(60);
 /// engine that is running is let end. The coordinator hears that it waits.
 const CLAIM_WAIT: Duration = Duration::from_secs(30);
 /// The longest a stage that is claimed waits for the first command of the request: the other
-/// stages are claimed and the prompt is counted meanwhile.
+/// stages are claimed and the prompt is counted meanwhile, and the coordinator says so all along
+/// (`Command::Wait`).
 const SETUP_WAIT: Duration = Duration::from_secs(100);
 /// Stages in one pipeline: the route grants number stages 0 to 7.
 pub const MAX_STAGES: usize = 8;
@@ -99,6 +102,9 @@ enum Command {
     },
     /// To every stage but the first: the prompt is counted, and the request's records follow.
     Counted,
+    /// To a stage that is claimed: the coordinator is at the others still. It says so as often as
+    /// it hears that from them, so a stage gives up on a silent coordinator in a record's time.
+    Wait,
     Apply {
         request: Box<ControlRequest>,
     },
@@ -165,6 +171,18 @@ fn claim<'a>(channel: &mut GenerationStream, held: &'a AtomicBool) -> Result<Slo
         thread::sleep(Duration::from_millis(1));
     }
     Ok(Slotted(held))
+}
+
+/// A claimed stage's next command, for which the coordinator may be at the other stages first.
+fn next_command(channel: &mut GenerationStream) -> Result<Command> {
+    let from = Instant::now();
+    loop {
+        match channel.receive_record()? {
+            Command::Wait if from.elapsed() < SETUP_WAIT => {}
+            Command::Wait => return Err(Error::Expired),
+            next => return Ok(next),
+        }
+    }
 }
 
 /// What one stage executed for one request, and the engine's own account of the session it
@@ -795,7 +813,7 @@ impl Warm {
         let (_, listener, held) = stage.data.get(slot as usize).ok_or(Error::Invalid)?;
         let _release = claim(channel, held)?;
         channel.send_record(&Reply::Claimed)?;
-        let next = channel.receive_record_within(SETUP_WAIT)?;
+        let next = at("setup", next_command(channel))?;
         // (every stage is claimed by now: the request before has unwound everywhere, and none
         // connects here for this one before its `Start`. What that one left here goes)
         while let Ok(Some(stale)) = listener.try_accept() {
@@ -2814,19 +2832,25 @@ impl Drop for Watches {
     }
 }
 
-/// A stage's reply that it may take up to `wait` for, saying `Pending` meanwhile, for as long as
-/// the client is there.
+/// Stage `of`'s reply that it may take up to `wait` for, saying `Pending` meanwhile, for as long as
+/// the client is there. The other stages, which wait for their next command, hear it each time.
 fn awaited(
-    stream: &mut GenerationStream,
+    streams: &mut [GenerationStream],
+    of: usize,
     client: &starlings_security::ClientStream,
     wait: Duration,
 ) -> Result<Reply> {
     let (asked, watch) = (Instant::now(), client.watch()?);
     loop {
-        match stream.receive_record()? {
+        match streams[of].receive_record()? {
             Reply::Pending if asked.elapsed() < wait => watch.check()?,
             Reply::Pending => return Err(Error::Expired),
             reply => return Ok(reply),
+        }
+        for (i, other) in streams.iter_mut().enumerate() {
+            if i != of {
+                other.send_record(&Command::Wait)?;
+            }
         }
     }
 }
@@ -2868,15 +2892,18 @@ fn relay_pipeline(
         };
         // Every stage first: one that has not unwound the request that had this slot before says
         // when it has.
-        let mut streams = Vec::new();
+        let mut streams: Vec<GenerationStream> = Vec::new();
         for i in 0..route.stages.len() {
             let mut stream = connect(i)?;
             stream.send_record(&Command::Claim { slot: slot as u32 })?;
+            for claimed in &mut streams {
+                claimed.send_record(&Command::Wait)?;
+            }
             streams.push(stream);
         }
         connected = true;
-        for stream in &mut streams {
-            let claimed = awaited(stream, client, CLAIM_WAIT + GRACE)?;
+        for of in 0..streams.len() {
+            let claimed = awaited(&mut streams, of, client, CLAIM_WAIT + GRACE)?;
             if !matches!(claimed, Reply::Claimed) {
                 return Err(Error::Invalid);
             }
@@ -2889,7 +2916,7 @@ fn relay_pipeline(
             ids: drafting,
             made: answer.made.clone(),
         })?;
-        let counted = awaited(&mut streams[0], client, COUNT_WAIT)?;
+        let counted = awaited(&mut streams, 0, client, COUNT_WAIT)?;
         let (prompt, ids) = match counted {
             Reply::Counted {
                 request,

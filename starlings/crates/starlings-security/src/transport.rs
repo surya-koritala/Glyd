@@ -260,7 +260,13 @@ impl PeerStream {
         if self.failed {
             return Err(Error::Expired);
         }
-        let deadline = deadline.min(Instant::now() + TIMEOUT);
+        self.frame(deadline.min(Instant::now() + TIMEOUT), operation)
+    }
+    fn frame<T>(
+        &mut self,
+        deadline: Instant,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         self.frame_deadline = Some(deadline);
         self.checked = None;
         let result = frame_operation(deadline, Instant::now, || operation(self));
@@ -279,18 +285,52 @@ impl PeerStream {
         deadline: Instant,
         operation: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        self.with_grant(admission, |io| io.frame_until(deadline, operation))
+    }
+    fn with_grant<T>(
+        &mut self,
+        admission: &crate::DataAdmission<'_>,
+        frame: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         let Some(grant) = admission.transport_grant() else {
-            return self.frame_until(deadline, operation);
+            return frame(self);
         };
         if !grant.same(self.stage_grant()?) {
             return Err(Error::Denied);
         }
         let old = std::mem::replace(&mut self.policy, PeerPolicy::Stage(grant.clone()));
         let old_socket = self.wire.socket.stage.replace(grant);
-        let result = self.frame_until(deadline, operation);
+        let result = frame(self);
         self.policy = old;
         self.wire.socket.stage = old_socket;
         result
+    }
+    /// `admitted_frame` for a frame that may be long in coming: up to `wait` until its first bytes
+    /// are here, on the socket itself, and from then a frame's usual time for all of it. Gives
+    /// that later deadline too.
+    pub(crate) fn awaited_frame<T>(
+        &mut self,
+        admission: &crate::DataAdmission<'_>,
+        wait: Instant,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, Instant)> {
+        let operation = |io: &mut Self| {
+            let value = operation(io)?;
+            let by = io.frame_deadline.ok_or(Error::Expired)?;
+            if Instant::now() >= by {
+                return Err(Error::Expired);
+            }
+            Ok((value, by))
+        };
+        self.with_grant(admission, |io| {
+            if io.failed {
+                return Err(Error::Expired);
+            }
+            io.wire.socket.first = Some(TIMEOUT);
+            let result = io.frame(wait, operation);
+            io.wire.socket.first = None;
+            result
+        })
     }
     #[cfg(test)]
     pub(crate) fn io_deadline(&self) -> Instant {
@@ -343,6 +383,10 @@ impl Read for PeerStream {
         self.check_io()?;
         self.operation_deadline();
         let result = self.wire.read(bytes).map_err(redacted_io);
+        if let Some(deadline) = &mut self.frame_deadline {
+            // (`awaited_frame`: sooner once the first bytes are here)
+            *deadline = self.wire.socket.deadline;
+        }
         if self.check_io().is_err() {
             bytes.fill(0);
             return Err(io::Error::new(
@@ -649,6 +693,7 @@ impl Wire {
             deadline: handshake_by.min(deadline),
             handshake_bytes: Some(128 * 1024),
             stage: None,
+            first: None,
         };
         connection.set_buffer_limit(Some(64 * 1024));
         connection.complete_io(&mut socket)?;
@@ -698,10 +743,13 @@ impl Wire {
 impl Read for Wire {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.socket.remaining()?;
-        match &mut self.connection {
+        let count = match &mut self.connection {
             Connection::Client(conn) => rustls::Stream::new(conn, &mut self.socket).read(bytes),
             Connection::Server(conn) => rustls::Stream::new(conn, &mut self.socket).read(bytes),
-        }
+        }?;
+        // (what the last read of the socket brought along is not read from it again)
+        self.socket.begun(count);
+        Ok(count)
     }
 }
 impl Write for Wire {
@@ -725,8 +773,18 @@ pub(crate) struct DeadlineSocket {
     pub(crate) deadline: Instant,
     pub(crate) handshake_bytes: Option<usize>,
     pub(crate) stage: Option<crate::StageGrant>,
+    /// While a frame is waited for: the time all of it has once its first bytes are here.
+    pub(crate) first: Option<Duration>,
 }
 impl DeadlineSocket {
+    /// `count` bytes came: where they are the first of a frame waited for, its time begins.
+    fn begun(&mut self, count: usize) {
+        if count > 0
+            && let Some(time) = self.first.take()
+        {
+            self.deadline = self.deadline.min(Instant::now() + time);
+        }
+    }
     fn wait_budget(&self) -> io::Result<Duration> {
         let remaining = self.remaining()?;
         let Some(grant) = &self.stage else {
@@ -771,6 +829,7 @@ impl Read for DeadlineSocket {
                 result => break result?,
             }
         };
+        self.begun(count);
         if let Some(left) = &mut self.handshake_bytes {
             *left -= count;
         }
@@ -886,6 +945,7 @@ mod limits_tests {
             deadline: Instant::now() + Duration::from_millis(100),
             handshake_bytes: Some(8),
             stage: None,
+            first: None,
         };
         client.write_all(&[0; 16]).unwrap();
         let mut bytes = [0; 16];
