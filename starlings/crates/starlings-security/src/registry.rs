@@ -2738,6 +2738,43 @@ mod tests {
         }
     }
 
+    /// A silent machine's connection says whether it is there: open however long nothing comes,
+    /// over as soon as its side is closed, and one byte is enough to be heard.
+    #[test]
+    fn an_open_connection_a_closed_one_and_a_word_are_told_apart() {
+        use crate::{presence::End, transport::Turn};
+        use std::io::Write as _;
+        let (_temp, _path, authority, _files) = setup();
+        let trust = authority.trust().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let (mut ours, mut theirs) = thread::scope(|s| {
+            let server = s.spawn(|| {
+                let until = Instant::now() + EXCHANGE_TIME;
+                let socket = listener.accept().unwrap().0;
+                transport::server_until(socket, &authority.identity, None, ALPN, until).unwrap()
+            });
+            let socket = TcpStream::connect(at).unwrap();
+            let member = &authority.identity.member;
+            let theirs = transport::client(socket, &trust, member, None, ALPN).unwrap();
+            (server.join().unwrap(), theirs)
+        });
+        let wait = Duration::from_millis(60);
+        for _ in 0..3 {
+            let asked = Instant::now();
+            assert_eq!(ours.turn(wait), Turn::Waits);
+            assert!(asked.elapsed() >= wait);
+        }
+        theirs.write_all(b"x").unwrap();
+        theirs.flush().unwrap();
+        assert_eq!(ours.turn(EXCHANGE_TIME), Turn::Taken);
+        let mut word = [0];
+        ours.reset_deadline();
+        std::io::Read::read_exact(&mut ours, &mut word).unwrap();
+        assert_eq!(ours.turn(wait), Turn::Waits);
+        drop(theirs);
+        assert_eq!(ours.turn(EXCHANGE_TIME), Turn::Over(End::Closed));
+    }
     #[test]
     fn registry_tls_requires_exact_membership_and_revocation_reaches_client() {
         let (_temp, path, mut authority, files) = setup();
