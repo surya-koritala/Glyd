@@ -466,6 +466,9 @@ pub(super) struct BlockRun {
     scores: Buf,
     /// The rows of its embedding that are its own (`Dyn::own_rows`); none where every row is the model's.
     own: Option<OwnRows>,
+    /// Whether a block has the rows of the guesses asked of it and no more (`rows_for`), and the rows of each block of the pass that runs.
+    cut: bool,
+    each: std::cell::Cell<usize>,
     /// A check's planted fault in the choice among pairs, or in those rows (`Astray`).
     pub astray: std::cell::Cell<Option<Astray>>,
 }
@@ -493,6 +496,8 @@ pub(super) enum Astray {
     Taps,
     /// The drafter's own rows of its embedding are left out, and the model's are read: its mask token's among them.
     Mask,
+    /// A block is cut to the guesses asked of it though its rows read those after them (`rows_for`).
+    Cut,
 }
 
 impl BlockRun {
@@ -500,7 +505,30 @@ impl BlockRun {
     pub(super) fn new(dev: &Dev, h: &ModelDesc) -> Result<Option<BlockRun>> {
         let Some((block, _, first, _)) = front(h) else { return Ok(None) };
         let [cand, val, scores] = Self::room(h, block - first)?;
-        Ok(Some(BlockRun { kern: KernBlockDraft::load(dev)?, cand, val, scores, own: None, astray: Default::default() }))
+        let cut = match cut_asked() {
+            Some(way) => way > 0 && (way > 1 || cuts(h)),
+            None => cuts(h),
+        };
+        Ok(Some(BlockRun { kern: KernBlockDraft::load(dev)?, cand, val, scores, own: None, cut, each: block.into(), astray: Default::default() }))
+    }
+
+    /// The rows of a block of the drafter `h` of which `k` guesses are asked: those up to the last of them where the rows after it change nothing before them (`cuts`), else all of it.
+    fn rows_for(&self, h: &ModelDesc, k: usize) -> usize {
+        let Some((block, _, first, _)) = front(h) else { return 0 };
+        match self.cut || self.astray.get() == Some(Astray::Cut) {
+            true => rows_asked(block, first, k),
+            false => block,
+        }
+    }
+
+    /// Whether blocks are cut to the guesses asked of them.
+    pub(super) fn is_cut(&self) -> bool {
+        self.cut
+    }
+
+    /// The rows of each block of the pass that runs, which its convolutions begin again at.
+    pub(super) fn rows_now(&self) -> usize {
+        self.each.get()
     }
 
     /// Whether the drafter has rows of its embedding of its own.
@@ -547,10 +575,26 @@ pub(super) fn rides(h: &ModelDesc) -> bool {
     front(h).is_some() && h.layers.iter().chain([&h.context]).flatten().all(|op| super::op_rides(op) || matches!(op, Op::BlockConv { .. }))
 }
 
-/// The rows of a pass of whole blocks of the drafter `h` where a step has `rows` rows: as many blocks as those hold, and one at least. 0 for a head of another form.
-///
-/// A block is never cut. Its rows read each other in both directions, so that a shorter one is an input the drafter was not trained on: a step that has rows for fewer guesses checks the
-/// first of them.
+/// Whether a block of the drafter `h` may be cut after any of its rows with the rows before it as they were: in each layer a row reads none after it (its convolutions' taps are of the rows before a
+/// row in every drafter). A drafter whose rows read each other in both directions was trained on whole blocks, and a shorter one is another input: it runs whole, and a step that has rows for fewer
+/// guesses checks the first of them.
+pub(super) fn cuts(h: &ModelDesc) -> bool {
+    front(h).is_some() && h.layers.iter().flatten().all(|op| !matches!(op, Op::Attn(a) if !a.in_order))
+}
+
+/// The rows of a block of `block` whose first `first` guess nothing that make its first `k` guesses: two at least, for the block's convolutions and its tables are made for more than a row.
+fn rows_asked(block: usize, first: usize, k: usize) -> usize {
+    (first + k).max(2).min(block)
+}
+
+/// A development build's GLYD_ENGINE_BLOCK_CUT: blocks always whole (0), cut to the guesses asked where `cuts` says so (1, as without it), or cut whatever the form (2, as another engine runs them: for
+/// a comparison with it).
+pub(super) fn cut_asked() -> Option<u8> {
+    crate::tune!("GLYD_ENGINE_BLOCK_CUT").and_then(|v| v.parse().ok())
+}
+
+/// The rows of a pass of whole blocks of the drafter `h` where a step has `rows` rows: as many blocks as those hold, and one at least. 0 for a head of another form. What the passes' room is made for:
+/// blocks that are cut (`BlockRun::rows_for`) are as many rows at most.
 pub(crate) fn pass_rows(h: &ModelDesc, rows: usize) -> usize {
     front(h).map_or(0, |f| (rows / f.0.max(1)).max(1) * f.0)
 }
@@ -740,8 +784,8 @@ impl Dyn {
         self.ctx.min(self.big.d.max_pos)
     }
 
-    /// Whether a block of `each` rows may run after the first `n` tokens of the sequence in `slot`: all of it lies before `blocks_end`, and its places are taken where the keys are in pools. A block
-    /// is never cut, so that a sequence with no room for a whole one has no guess: the last tokens of a full context are the model's alone.
+    /// Whether a block of `each` rows may run after the first `n` tokens of the sequence in `slot`: all of it lies before `blocks_end`, and its places are taken where the keys are in pools. Asked
+    /// of a whole block, of one that is cut too (`BlockRun::rows_for`): a sequence with no room for a whole one has no guess, and the last tokens of a full context are the model's alone.
     pub(super) fn block_fits(&mut self, slot: usize, n: usize, each: usize) -> Result<bool> {
         let end = self.blocks_end();
         let fits = n + each <= end;
@@ -851,6 +895,8 @@ impl Dyn {
         from: u64,
     ) -> Result<Vec<Vec<Said>>> {
         let (each, noise, first, pairs) = front(&dr.p.d).ok_or_else(|| Error("a block's guesses of a head of another form".into()))?;
+        // (blocks of as many rows as the most guesses asked of one need, where the drafter's rows read none after them)
+        let each = self.kblock.as_ref().map_or(each, |b| b.rows_for(&dr.p.d, asks.iter().map(|a| a.1).max().unwrap_or(0)));
         let (n, s, w) = (rows.len(), self.dev.stream, dr.p.d.width(Slot::Hid) * 2);
         if n > self.chunk {
             return err(format!("{WHAT}: a context of {n} rows, where a pass holds {}", self.chunk));
@@ -939,6 +985,7 @@ impl Dyn {
             let (bs, bp, bl) = (f.asked.ptr, f.asked.ptr + 4 * nb as u64, f.asked.ptr + 8 * nb as u64);
             (self.parts, self.guess_rows) = (parts_of(self, &blocks)?, guessing);
             self.lead.set(nb);
+            self.kblock.iter().for_each(|b| b.each.set(each));
             self.both.set(true);
             // (a row in order reads keys from a window before its own position on, up to a block before the last key's)
             let r = self.embed_block(&toks).and_then(|()| self.row_tables_of(bs, bl, nb, each)).and_then(|()| self.forward(&dr.p, nb, (bp, bl), asked));
@@ -1019,8 +1066,9 @@ impl Dyn {
     /// before them and each other (`Dyn::both`; a causal layer's in order), then its tokens' choice. With `seen`, what a check reads of them.
     pub(super) fn flash_drafts(&self, dr: &Draft, last: u32, k: usize, seen: Option<&mut Seen>) -> Result<Vec<u32>> {
         let (block, noise, first, pairs) = front(&dr.p.d).ok_or_else(|| Error("a block's guesses of a head of another form".into()))?;
+        let k = k.min(block - first);
+        let block = self.kblock.as_ref().map_or(block, |b| b.rows_for(&dr.p.d, k));
         let (n0, s, vocab, rows) = (self.n, self.dev.stream, dr.p.d.vocab, block - first);
-        let k = k.min(rows);
         if 2 * block > self.chunk {
             return err(format!("{WHAT}: a block of {block} tokens, where a pass holds {} rows: twice the block at least", self.chunk));
         }
@@ -1030,6 +1078,7 @@ impl Dyn {
         self.dev.sync()?;
         self.pos.write(0, &at)?;
         self.start.set(n0);
+        self.kblock.iter().for_each(|b| b.each.set(block));
         // SAFETY: live buffers of the engine, sized for a chunk, which holds the block twice; the drafter's slots are its own; the stream is synchronized below.
         unsafe {
             self.embed_block(&toks)?;
@@ -1099,6 +1148,27 @@ mod tests {
         assert!(at(2048, 16.0) - at(2048, 4.53) > (sixteen - four) * 99 / 100);
         assert!(at(2048, 4.53) > at(512, 4.53));
         assert_eq!(super::planned(&big, 32_768, 2048, 4.53), 0);
+    }
+
+    /// Which releases' blocks are cut to the guesses asked: those whose every layer reads in order, and the rows of a cut one are the first row, which guesses nothing, and one a guess. One whose rows
+    /// read each other in both directions runs whole.
+    #[test]
+    fn a_block_in_order_has_the_rows_of_the_guesses_asked() {
+        let all = crate::runtime::reference::testing::Fixture::load("drafters").j;
+        let of = |name: &str, hidden: usize, vocab: usize, layers: usize| {
+            let mut big = lowered("Muse-Glimmer-30B").1;
+            (big.hidden, big.vocab) = (hidden, vocab);
+            let c = crate::runtime::config::ModelConfig::from_value(&all[name]).unwrap();
+            let d = crate::runtime::drafter::describe_drafter(&c, crate::runtime::drafter::Target { hidden, vocab, layers }, None).unwrap();
+            let h = super::lower(&d, &big).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+            let (block, _, first, _) = super::front(&h).unwrap();
+            (super::cuts(&h), (1..=block - first).map(|k| super::rows_asked(block, first, k)).collect::<Vec<_>>())
+        };
+        assert_eq!(of("a DSpark release", 2688, 131_072, 52), (true, vec![2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(of("a DFlash2 release", 2048, 248_320, 40), (true, vec![2, 3, 4, 5, 6, 7, 8]));
+        assert!(!of("a DFlash release", 2688, 131_072, 52).0);
+        // (a block whose first row guesses too: one guess has two rows)
+        assert_eq!((super::rows_asked(16, 0, 1), super::rows_asked(16, 0, 16)), (2, 16));
     }
 
     /// The taps of a model of several residual streams: the mean at the end of each target layer, before the head's mix after the last; the one row of them after the next layer's first mix, which is

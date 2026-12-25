@@ -523,7 +523,7 @@ pub struct HeadPace {
     seen: [[(f32, f32); DEPTHS + 1]; LADDER.len()],
     /// The host's part of a round whose rows the head reads: the steps it stands for, and its mean time.
     host: (f32, f32),
-    /// All of a sequence's guesses come of one pass (`HeadPace::by_passes`).
+    /// All of a sequence's guesses come of one pass, as long for any number of them (`HeadPace::by_passes`).
     one: bool,
     /// A check's own times, which no step changes.
     #[cfg(any(test, feature = "dev"))]
@@ -536,7 +536,7 @@ impl HeadPace {
     /// The weight above which a time is known (`Pace::knows`).
     const KNOWN: f32 = 0.5;
 
-    /// Of a head whose guesses for a sequence come of one pass, however many, or of one more each (`one`: `ModelStep::head_in_one_pass`).
+    /// Of a head whose guesses for a sequence come of one pass that takes as long however many, or of one more each or a longer one (`one`: `ModelStep::head_pass_fixed`).
     pub fn by_passes(one: bool) -> HeadPace {
         HeadPace { one, ..Default::default() }
     }

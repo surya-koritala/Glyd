@@ -136,6 +136,9 @@ pub(super) struct Against {
     own: [usize; 4],
     /// The reference's guesses, first ones and later ones, and those that are another token where it chooses among the whole vocabulary (`Reading::Whole`).
     whole: [(usize, usize); 2],
+    /// The guessing rows of the engine's blocks, and those of a whole one.
+    rows: std::collections::BTreeSet<usize>,
+    guesses: usize,
     /// The rows held to the reference: how many, those with the same best token, and the furthest; and the nearest of the same rows to the reference on the taps in the other order.
     held: (usize, usize, f64, f64),
     /// The last tap's rows read by the model's own head, and those that give the token written.
@@ -211,6 +214,8 @@ impl Against {
             kept: Reading::ALL.iter().map(|&r| (r, [0; 4])).collect(),
             own: [0; 4],
             whole: Default::default(),
+            rows: Default::default(),
+            guesses: d.form().guesses(),
             held: (0, 0, 0.0, f64::INFINITY),
             read: (0, 0),
         })
@@ -256,7 +261,12 @@ impl Against {
             let sizes: Vec<String> = row.chunks(row.len() / self.targets).map(|t| format!("{:.3}", rms(t))).collect();
             println!("TAPS of the prompt's last token, the root mean square of each: {}", sizes.join(", "));
         }
+        let form = self.ds.head.dspark.clone().ok_or_else(|| Error("--against: a draft model without a block".into()))?;
         for a in &at {
+            // (the reference's block is whole, so that one the engine cut has to be the first rows of it; where a drafter that reads both ways is cut by hand, the reference is cut with it)
+            if let Some(x) = self.ds.head.dspark.as_mut().filter(|_| super::block::cut_asked() == Some(2)) {
+                x.block = form.block - form.guesses() + a.logits.len();
+            }
             let ctx = taps.get(..a.pos).ok_or_else(|| Error(format!("--against: a block at {} on a context of {}", a.pos, taps.len())))?;
             // (the tokens written after the block's own)
             let next = &out[a.out + 1..];
@@ -264,10 +274,12 @@ impl Against {
                 continue;
             }
             let count = |n: &mut [usize; 4], guesses: &[u32]| {
-                let right = guesses.iter().zip(next).take_while(|(g, t)| g == t).count();
+                // (of a whole block's guesses those the engine was asked for)
+                let right = guesses.iter().take(a.drafts.len()).zip(next).take_while(|(g, t)| g == t).count();
                 *n = [n[0] + 1, n[1] + (right > 0) as usize, n[2] + (right > 1) as usize, n[3] + right];
             };
             count(&mut self.own, &a.drafts);
+            self.rows.insert(a.logits.len());
             if let (Some((n, w)), Some(row)) = (&self.last, ctx.last()) {
                 // (the residual after the last layer, through the model's own norm and head: the token it wrote there)
                 let x = norm(n, &row[row.len() - self.ds.hidden..], Some(w), None);
@@ -367,6 +379,7 @@ impl Against {
             self.own[2],
             self.own[3] as f64 / self.own[0].max(1) as f64
         );
+        println!("     the rows of a block that guess: {:?} of {}", self.rows, self.guesses);
         let table = match &self.other {
             Some(_) => "its own row of the mask token, which is not the model's",
             None => "the model's row of the mask token, and none of its own",

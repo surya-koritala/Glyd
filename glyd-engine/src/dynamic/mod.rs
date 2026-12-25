@@ -5015,6 +5015,8 @@ impl Dyn {
             }
             Op::BlockConv { conv, side, base, block, x, y } => {
                 let k = self.kblock.as_ref().ok_or_else(|| Error("a block draft model's convolution in an engine without its kernels".into()))?;
+                // (a block of the pass that runs may be cut: `BlockRun::rows_for`)
+                let block = k.rows_now().min(block);
                 k.kern.conv(s, &conv, side, (p.slot(x), p.slot(Slot::Cp), p.small[base].ptr), p.slot(y), n, p.d.hidden, block)?;
                 self.mark("draft head: a convolution over the block")
             }

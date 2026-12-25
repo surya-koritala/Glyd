@@ -5062,6 +5062,9 @@ impl ModelStep for Dyn {
     fn head_in_one_pass(&self) -> bool {
         self.head_in_blocks()
     }
+    fn head_pass_fixed(&self) -> bool {
+        self.head_in_blocks() && !self.head_blocks_cut()
+    }
     /// (a block's guesses are made whether a step checks them or not, sixteen of them: how many of those pay goes by the times on every GPU)
     fn every_guess(&self, rows: usize) -> bool {
         rows >= EVERY_FROM && self.follows.is_some() && !self.head_in_blocks() && self.every_guess_here()

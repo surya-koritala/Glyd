@@ -339,6 +339,11 @@ impl Dyn {
         self.draft.as_ref().is_some_and(|x| super::block::front(&x.p.d).is_some())
     }
 
+    /// Whether a block has the rows of the guesses asked of it and no more (`block::BlockRun::rows_for`), so that a pass for fewer guesses is a shorter one.
+    pub(super) fn head_blocks_cut(&self) -> bool {
+        self.kblock.as_ref().is_some_and(|b| b.is_cut())
+    }
+
     /// The most guesses that ride in a step of `users` sequences: as many as its steps have rows for (`plan::head_places`), and no more than the plan has places for (`take_guesses`; a development
     /// build's GLYD_ENGINE_GUESS_PLACES says how many) or the head makes.
     pub(crate) fn head_beside(&self, users: usize) -> usize {
@@ -364,6 +369,13 @@ impl Dyn {
             (Some(_), _) => eprintln!("HEAD_BEHIND: the draft head's passes are queued behind the steps"),
             (None, Some(_)) => eprintln!("HEAD_BEHIND: the draft head's first pass alone is queued behind the steps: {}", self.behind_not()),
             (None, None) => eprintln!("HEAD_BEHIND: the draft head's passes follow each step once it was read: {}", self.behind_not()),
+        }
+        #[cfg(feature = "dev")]
+        if blocks {
+            eprintln!(
+                "HEAD_BLOCK: a block has {}",
+                if self.head_blocks_cut() { "the rows of the guesses asked of it" } else { "all its rows, however many guesses are asked" }
+            );
         }
         self.draft_workspace(rows)?;
         let Some(dr) = self.draft.as_mut() else { return err("room to follow several sequences for an engine without a draft head") };

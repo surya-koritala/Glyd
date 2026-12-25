@@ -798,6 +798,10 @@ pub trait ModelStep {
     fn head_in_one_pass(&self) -> bool {
         false
     }
+    /// Whether that pass takes as long however many guesses a sequence are asked of it; else a pass for fewer is a shorter one, and each number of them has a time of its own (`draft::HeadPace`).
+    fn head_pass_fixed(&self) -> bool {
+        self.head_in_one_pass()
+    }
     /// Whether each of `rows` sequences has all the guesses the head makes for it in a step, but where fewer make clearly more tokens by the steps' times (`draft::each_all`); else as many as pay
     /// (`draft::ahead`).
     fn every_guess(&self, _rows: usize) -> bool {
@@ -1390,6 +1394,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn head_in_one_pass(&self) -> bool {
         (**self).head_in_one_pass()
+    }
+    fn head_pass_fixed(&self) -> bool {
+        (**self).head_pass_fixed()
     }
     fn every_guess(&self, rows: usize) -> bool {
         (**self).every_guess(rows)
@@ -2422,7 +2429,7 @@ impl<B: ModelStep> Sched<B> {
         let overlap = be.one_step() && be.overlaps() && overlap_asked() && !exact;
         let lookup = if be.one_step() { be.rides() } else { None };
         let copies = if be.one_step() && be.head_most() > 0 { be.rides_beside() } else { None };
-        let (heads, one_pass) = (if be.one_step() { be.head_most() } else { 0 }, be.head_in_one_pass());
+        let (heads, one_pass) = (if be.one_step() { be.head_most() } else { 0 }, be.head_pass_fixed());
         let (emit, batches) = std::sync::mpsc::channel::<Vec<(Sender<Ev>, Ev)>>();
         std::thread::spawn(move || {
             for batch in batches {

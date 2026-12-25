@@ -1133,10 +1133,11 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         Some("scores") => Some(super::block::Astray::Scores),
         Some("taps") => Some(super::block::Astray::Taps),
         Some("mask") => Some(super::block::Astray::Mask),
+        Some("cut") => Some(super::block::Astray::Cut),
         Some(x) => {
             return err(format!(
-                "draftcheck --plant {x}: candidates (each row's best token left out of them), scores (the two tables of pairs changed about), taps (each read before its layer's output is added) or mask (the \
-                 model's row of the mask token in the place of the draft model's own)"
+                "draftcheck --plant {x}: candidates (each row's best token left out of them), scores (the two tables of pairs changed about), taps (each read before its layer's output is added), mask (the \
+                 model's row of the mask token in the place of the draft model's own) or cut (a block whose rows read each other in both directions cut to the guesses asked)"
             ))
         }
     };
@@ -1359,6 +1360,12 @@ fn check_on(
         match &drafted.kblock {
             Some(b) if b.has_own_rows() => b.astray.set(plant),
             _ => return err(format!("draftcheck {case} --plant mask: its draft model has no row of the embedding of its own (CASE+own's has)")),
+        }
+    } else if plant == Some(super::block::Astray::Cut) {
+        let front = drafted.draft.as_ref().and_then(|x| super::block::front(&x.p.d).map(|f| (f.0 - f.2, super::block::cuts(&x.p.d))));
+        match (&drafted.kblock, front) {
+            (Some(b), Some((guesses, false))) if own_k < guesses => b.astray.set(plant),
+            _ => return err(format!("draftcheck {case} --plant cut: a drafter whose rows read each other in both directions (CASE+block's do) and fewer guesses than its block makes")),
         }
     } else if plant.is_some() {
         match &drafted.kblock {
@@ -1740,6 +1747,7 @@ fn blocks_held(
         most: f32,
     }
     let mut pairs = PairsSeen::default();
+    let mut rows_of = std::collections::BTreeSet::new();
     // (the head on a context: each draft's logits on the head's own choices, on the reference's own, and the counts apart; `take`: on the head's choices)
     let mut draft_on = |c: &[Vec<f32>], t: &BlockTrace, take: bool| -> Result<(Vec<Vec<f32>>, usize, usize, Vec<u32>)> {
         let BlockTrace::Block { anchor, drafts, logits, scores, routes, .. } = t else { unreachable!() };
@@ -1751,6 +1759,11 @@ fn blocks_held(
             ds.blocks[b].take = if take { ids.chunks(k).map(|r| r.iter().map(|&e| e as usize).collect()).collect() } else { Default::default() };
             ds.blocks[b].routed = Some(Vec::new());
         }
+        // (the reference's block is whole, so that one the engine cut has to be the first rows of it; where a drafter that reads both ways is cut by hand, the reference is cut with it)
+        if let Some(x) = ds.head.dspark.as_mut().filter(|_| own_dir.is_some() && super::block::cut_asked() == Some(2)) {
+            x.block = form.block - form.guesses() + logits.len();
+        }
+        rows_of.insert(logits.len());
         let r = ds.draft_taking(c, *anchor, &embed, &head, if take { drafts } else { &[] })?;
         let (mut rows, mut apart) = (0, 0);
         for &b in &moe {
@@ -1836,6 +1849,7 @@ fn blocks_held(
         if sim { " (the release's quantizations simulated: not judged)" } else { "" },
         if v.notes.is_empty() { String::new() } else { format!(" ({})", v.notes.join("; ")) }
     );
+    println!("     the rows of a block that guess: {rows_of:?} of {}", form.guesses());
     println!(
         "     on the reference's own choices: KL mean {:.2e} max {:.2e}, best token {}/{}; its experts apart from the head's at {routes_apart} of {routed} rows, its drafts at {tokens_apart} of {}",
         raw.mean_kl,
