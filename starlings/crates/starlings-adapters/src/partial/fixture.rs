@@ -231,6 +231,45 @@ fn files(model: &std::path::Path, layers: &[u64]) -> Option<Value> {
     Some(json!({"all": withheld.is_empty(), "read": read, "withheld": withheld}))
 }
 
+/// The folder of the GPU kernels a default installation fetches, by the engine's rule: `backends`
+/// in Glyd's cache folder, else in the folder this process happens to run in.
+fn kernels() -> std::path::PathBuf {
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let under =
+        |name: &str, folder: &str| set(name).map(|at| std::path::PathBuf::from(at).join(folder));
+    under("GLYD_CACHE", "")
+        .or_else(|| under("XDG_CACHE_HOME", "glyd"))
+        .or_else(|| under("HOME", ".cache/glyd"))
+        .unwrap_or_else(|| ".cache/glyd".into())
+        .join("backends")
+}
+/// The names of what this process was given of the environment, a line each.
+fn given() -> String {
+    let names: Vec<String> = std::env::vars().map(|(name, _)| name).collect();
+    names.join("\n")
+}
+
+/// `backend fetch`: the kernels that COMPUTE_FIXTURE_KERNELS names are fetched where they are not
+/// here, unless the user is offline; without it this engine has its kernels in the program.
+pub fn backend() {
+    let Ok(name) = std::env::var("COMPUTE_FIXTURE_KERNELS") else {
+        println!("fixture is in the program: nothing to fetch.");
+        return;
+    };
+    let file = kernels().join(&name);
+    if file.exists() {
+        println!("{name} is here already: {}", file.display());
+        return;
+    }
+    if std::env::var_os("HF_HUB_OFFLINE").is_some() {
+        eprintln!("the kernels {name} could not be fetched: nothing is downloaded offline");
+        std::process::exit(1);
+    }
+    println!("Fetching this GPU's kernels: {name}");
+    std::fs::create_dir_all(kernels()).unwrap();
+    std::fs::write(file, given()).unwrap();
+}
+
 /// Explicit fault-injection barrier, compiled only in the development fixture. The test arms a
 /// phase, observes this engine's PID, then kills or releases it.
 fn gate(phase: Option<&str>, position: Option<u64>) {
@@ -423,6 +462,21 @@ pub fn run() {
                 std::process::exit(9);
             }
         }
+        // A model directory with a file `fixture-kernels` (their name) loads only where they are
+        // on this computer, as the engine that has none in the program does; what the stage was
+        // given of the environment is left beside them.
+        let lacks = std::fs::read_to_string(
+            std::path::Path::new(&value("--model")).join("fixture-kernels"),
+        )
+        .ok()
+        .map(|name| kernels().join(name.trim()))
+        .filter(|file| {
+            let here = file.exists();
+            if here {
+                std::fs::write(file.with_extension("given"), given()).unwrap();
+            }
+            !here
+        });
         let reply = match request["op"].as_str().unwrap_or("") {
             "describe" => json!({"protocol": "glyd-range/1", "build": {"version": "fixture"},
                 "incarnation": incarnation, "pid": std::process::id(),
@@ -442,6 +496,9 @@ pub fn run() {
                 "topology": {"gpus": [{"address": "0000:01:00.0", "vendor": "NVIDIA",
                     "link": {"generation": 4, "width": 16}, "numa_node": 0}], "pairs": [],
                     "numa_nodes": 1, "nics": [{"name": "fix0", "mbps": 25000, "rdma": true}]}}),
+            "prepare" if let Some(file) = &lacks => {
+                json!({"error": format!("the kernels {} are not on this computer", file.display())})
+            }
             // A model directory with a file `fixture-prepare-error` is refused at prepare in its
             // words (as the engine refuses an allocation the GPU does not have).
             "prepare"
