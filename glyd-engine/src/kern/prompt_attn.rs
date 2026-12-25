@@ -45,20 +45,28 @@ pub(crate) struct PromptTiles {
 
 /// Whether a prompt's attention takes this kernel on a GPU of this code (`fold::gpu_code`). Two things decide it. A model's words, which follow from the kernel's bits: a generation's GPUs compute
 /// the same ones (a head's width chooses the tile, and the two forms of 256 that a GPU's processors choose between are each other's bits), so they are read on one card of it. They were read
-/// beside the kernels before, against the release, and held on Ada; on Hopper one of the four readings (Gemma 4 on plain texts of 127 tokens) was further from the release, so it keeps the
-/// kernels before until a larger reading says which it is, and so does every generation where none was made. And the time, which is a class's own: the L4 and GeForce, whose processors and memory are
-/// other than those it was timed on, keep them until it is timed there.
-fn tiles_on(code: i64) -> bool {
-    use crate::fold::{generation, ADA, GEFORCE, L4};
-    generation(code) == ADA && ![ADA + L4, ADA + GEFORCE].contains(&code)
+/// beside the kernels before, against the release, and held on Ada; on Hopper one of four short readings (Gemma 4 on plain texts of 127 tokens) was further from the release, with scores that were still
+/// rounded to bf16. They are kept in 32 bits since, and single rows are as often far from the exact sums in the kernels before as in this one. A generation where no reading was made keeps the kernels before.
+/// And the time, which is a class's own: the L4 and GeForce, whose processors and memory are other than those it was timed on, keep them until it is timed there, and so does a Hopper GPU of fewer than
+/// `HOPPER_SMS` processors.
+fn tiles_on(code: i64, sms: i32) -> bool {
+    use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4};
+    match generation(code) {
+        ADA => ![ADA + L4, ADA + GEFORCE].contains(&code),
+        HOPPER => sms >= HOPPER_SMS,
+        _ => false,
+    }
 }
+
+/// The processors of the smallest whole Hopper GPU, the H100 PCIe, which the kernel was timed on; a part of a GPU has fewer.
+const HOPPER_SMS: i32 = 114;
 
 impl PromptTiles {
     /// The forms for the GPU `dev`, None where its class keeps the kernels before (`tiles_on`); a development build's GLYD_ENGINE_PROMPT_ATTN=tiles and =before ask for either.
     pub fn load(dev: &Dev) -> Result<Option<PromptTiles>> {
         let on = match crate::tune!("GLYD_ENGINE_PROMPT_ATTN").as_deref() {
             Some(way) => way == "tiles",
-            None => tiles_on(crate::fold::gpu_code(dev.cc_pair(), &dev.name)),
+            None => tiles_on(crate::fold::gpu_code(dev.cc_pair(), &dev.name), dev.sms),
         };
         // (blocks of 64 KiB, AMD's and Turing's, hold none of the wide heads' forms)
         if !on || crate::dev::smem64() {
@@ -373,26 +381,27 @@ fn check_every_row(
 mod tests {
     use super::*;
 
-    /// Ada's cards take the kernel but the L4 and GeForce, where it was not timed; every other generation keeps the kernels before.
+    /// Ada's cards take the kernel but the L4 and GeForce, where it was not timed, and Hopper's whole ones; every other generation keeps the kernels before, and so does a part of a Hopper GPU.
     #[test]
     fn a_prompts_attention_takes_the_tiles_where_its_words_were_read() {
-        let of = |cc, name| tiles_on(crate::fold::gpu_code(cc, name));
+        let on = |cc, name, sms| tiles_on(crate::fold::gpu_code(cc, name), sms);
+        let of = |cc, name| on(cc, name, 142);
         for name in ["NVIDIA L40S", "NVIDIA L40", "NVIDIA RTX 6000 Ada Generation"] {
             assert!(of((8, 9), name), "{name}");
         }
         for (cc, name) in [
             ((8, 9), "NVIDIA L4"),
             ((8, 9), "NVIDIA GeForce RTX 4090"),
-            ((9, 0), "NVIDIA H100 PCIe"),
-            ((9, 0), "NVIDIA H100 80GB HBM3"),
-            ((9, 0), "NVIDIA H200"),
-            ((9, 0), "NVIDIA GH200 480GB"),
             ((8, 6), "NVIDIA A10"),
             ((8, 0), "NVIDIA A100-PCIE-40GB"),
             ((12, 0), "NVIDIA GeForce RTX 5090"),
         ] {
             assert!(!of(cc, name), "{name}");
         }
+        for (name, sms) in [("NVIDIA H100 PCIe", 114), ("NVIDIA H100 80GB HBM3", 132), ("NVIDIA H200", 132), ("NVIDIA GH200 480GB", 132)] {
+            assert!(on((9, 0), name, sms), "{name}");
+        }
+        assert!(!on((9, 0), "NVIDIA H100 PCIe", 60));
     }
 
     /// Every form but the wide one of heads of 512 fits an Ada block's shared memory, and that one a Hopper block's.
