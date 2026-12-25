@@ -232,7 +232,7 @@ pub(super) fn row_dups(groups: usize, sp: impl Iterator<Item = (usize, usize)>) 
 }
 
 /// The rows a CUDA graph of a step of `n` rows that decode is captured for (`Dyn::rows_bucket`): the least power of two at or above n, or 24 or 48 (the few-row products' own
-/// sizes: src/skinny.rs, `Tiles`), below `most`, else `most` (the head's rows, which a step never passes); None for one row (the sequence's own graph) or more than `most`.
+/// sizes: src/skinny.rs, `Tiles`) or 192 (the products of many rows take them in groups of 64), below `most`, else `most` (the head's rows, which a step never passes); None for one row (the sequence's own graph) or more than `most`.
 pub(super) fn bucket(n: usize, most: usize) -> Option<usize> {
     if n < 2 || n > most {
         return None;
@@ -240,6 +240,7 @@ pub(super) fn bucket(n: usize, most: usize) -> Option<usize> {
     let size = match n {
         17..=24 => 24,
         33..=48 => 48,
+        129..=192 => 192,
         _ => n.next_power_of_two(),
     };
     Some(size.min(most))
@@ -5496,6 +5497,9 @@ mod tests {
         assert_eq!((bucket(5, 6), bucket(6, 6), bucket(3, 6)), (Some(6), Some(6), Some(4)));
         assert_eq!([16, 17, 24, 25, 32, 33, 48, 49, 64].map(|n| bucket(n, 64)), [16, 24, 24, 32, 32, 48, 48, 64, 64].map(Some));
         assert_eq!((bucket(17, 20), bucket(33, 40)), (Some(20), Some(40)));
+        // (a step's time is kept by the rows it is run in: the sizes `draft::Pace` keeps apart are these)
+        let sizes: std::collections::BTreeSet<usize> = (2..=BLOCK_ROWS).filter_map(|n| bucket(n, BLOCK_ROWS)).chain([1]).collect();
+        assert!(sizes.iter().eq(crate::draft::LADDER.iter()), "{sizes:?}");
     }
 
     /// A model's passes of 17 rows and more are held to each row's bits where at most a sixth of its matrices' entries would be slower for it: Gemma 4 12B's are but for the layers' query, key and value matrix (8,192 rows) where that is

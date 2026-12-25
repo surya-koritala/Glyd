@@ -689,7 +689,6 @@ impl Dyn {
         self.dev.sync()?;
         self.pos.write(0, &at)?;
         self.start.set(n0);
-        let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
         // SAFETY: live buffers of the engine, sized for a chunk, which holds the block twice; the drafter's slots are its own; the stream is synchronized below.
         unsafe {
             self.embed(&toks)?;
