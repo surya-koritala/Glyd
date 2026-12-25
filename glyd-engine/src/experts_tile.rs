@@ -1,4 +1,4 @@
-//! The experts of a round of replies in one launch on a whole Hopper GPU (kernels/experts_tile.cu), for any layer whose stacks are in the four-, five- or six-bit block layouts: a first
+//! The experts of a round of replies in one launch on a whole Hopper GPU (kernels/experts_tile.cu), for any layer whose stacks are in the four-, five- or six-bit block layouts or in the lossless 12-bit one: a first
 //! product with a gate or without one, whatever activation the layer has, and the second product with each token's weighted sum in the same launch, or the first product alone where the second matrix is by rows
 //! (`moe_rows`, which reads the neurons that are not zero alone). The launch of a step's plan (kernels/experts.cu: experts_plan) before it makes the board its blocks take their work from. What it leaves behind is what the step products
 //! leave: the plan, the activation's rows in the plan's order (bf16), each pair's weighted row at its own place (fp32) and the tokens' sums (bf16).
@@ -35,12 +35,13 @@ const PAST_FEW: usize = 65;
 /// The weights a call reads at the least, a pair of a row and one of its choices for as many as an expert has of them: under so many the products there were are as fast or faster, since a unit of this launch waits for
 /// the one before it and a small call has no other to go on with. (There too, at five and six bits: experts of 3 million weights and 8 a row gained from 4 rows, those of 2 million and 4 a row from 16.)
 const WORTH: usize = 96 << 20;
-/// The rows from which experts without a gate take it at six bits, where fewer were no faster.
+/// The rows from which experts without a gate take it at six bits, where fewer were no faster. (The lossless layout has the six-bit one's borders until it is timed.)
 const PLAIN_SIX: usize = 33;
-/// The layouts in the kernels' order.
+/// The block layouts in the kernels' order, and behind them the lossless 12-bit layout's number.
 const LAYOUTS: [u32; 3] = [INT4_TAG, INT5_TAG, INT6_TAG];
+const LOSSLESS: usize = 3;
 /// A block's shared memory by the layout's number (kernels/experts_tile.cu: Stage::SHARED, held to these by its own assertions). Two blocks fit a processor.
-const SHARED: [u32; 3] = [107_008, 96_768, 109_056];
+const SHARED: [u32; 4] = [107_008, 96_768, 109_056, 105_728];
 const THREADS: u32 = 256;
 /// The shared memory a launch may ask for with no more said, which the plan's keeps to.
 const PLAIN_SHARED: u32 = 48 << 10;
@@ -72,18 +73,20 @@ pub struct Layer {
     pub second: bool,
 }
 
-/// The number of a layout the kernels read, and where its scales are.
-fn layout(w: &Pack) -> Option<(usize, u64)> {
-    let Words::Tiered { tiers, blocks, .. } = w.words else { return None };
-    Some((LAYOUTS.iter().position(|&tag| tag == tiers[0] >> 24)?, blocks))
+/// The number of a layout the kernels read. (The lossless one's arrays where copies of 16 bytes may start from them; a development build's GLYD_ENGINE_FEW_LOSSLESS=0 leaves that layout to the products there were.)
+fn layout(w: &Pack) -> Option<usize> {
+    match w.words {
+        Words::Tiered { tiers, .. } => LAYOUTS.iter().position(|&tag| tag == tiers[0] >> 24),
+        Words::Twelve { .. } => (crate::dense_hopper::exceptions(w).is_some() && crate::skinny::few_lossless()).then_some(LOSSLESS),
+    }
 }
 
 /// A layer's stacks (experts end to end) as this launch takes them; `down` None: a second matrix that another product reads. None: a layout or an activation it does not have, or widths its units do not fit.
 pub fn layer(up: &Pack, down: Option<&Pack>, experts: usize, inter: usize, act: &Act) -> Option<Layer> {
-    let (at, _) = layout(up).filter(|_| activation(act).is_some())?;
+    let at = layout(up).filter(|_| activation(act).is_some())?;
     let gated = act.gated();
     let hidden = usize::try_from(up.cols).ok()?;
-    let same = down.is_none_or(|d| layout(d).is_some_and(|(l, _)| l == at) && (d.rows, d.cols) == ((experts * hidden) as i64, inter as i64));
+    let same = down.is_none_or(|d| layout(d) == Some(at) && (d.rows, d.cols) == ((experts * hidden) as i64, inter as i64));
     let whole = experts > 0 && up.rows == (experts * inter * if gated { 2 } else { 1 }) as i64;
     let l = Layer { layout: at, experts, hidden, inter, gated, second: down.is_some() };
     (same && whole && fits(&l)).then_some(l)
@@ -100,7 +103,7 @@ pub(crate) fn rows_of(code: i64, sms: i64, l: &Layer, k: usize) -> Option<std::o
     let weights = l.hidden * l.inter * (1 + l.gated as usize + l.second as usize);
     let from = match (l.gated, l.layout) {
         (true, 0) => PAST_FEW,
-        (false, 2) => PLAIN_SIX,
+        (false, 2 | LOSSLESS) => PLAIN_SIX,
         _ => 2,
     };
     let from = from.max(WORTH.div_ceil((k * weights).max(1)));
@@ -173,18 +176,27 @@ pub struct Call<'a> {
 pub struct ExpertsTile {
     plan: kt::experts_plan,
     tile: [ByArgs<ArgsOf<kt::experts_tile_int4>>; 3],
+    lossless: ByArgs<ArgsOf<kt::experts_tile_lossless>>,
 }
 
 /// Their names, by the layout's number.
-const NAMES: [&str; 3] = [kt::experts_tile_int4::NAME, kt::experts_tile_int5::NAME, kt::experts_tile_int6::NAME];
+const NAMES: [&str; 4] = [kt::experts_tile_int4::NAME, kt::experts_tile_int5::NAME, kt::experts_tile_int6::NAME, kt::experts_tile_lossless::NAME];
 
 impl ExpertsTile {
     /// The kernels in the device's module.
     pub fn load(dev: &Dev) -> Result<ExpertsTile> {
-        Ok(ExpertsTile {
+        let k = ExpertsTile {
             plan: dev.typed()?,
             tile: [dev.by_args::<kt::experts_tile_int4>()?, dev.by_args::<kt::experts_tile_int5>()?, dev.by_args::<kt::experts_tile_int6>()?],
-        })
+            lossless: dev.by_args::<kt::experts_tile_lossless>()?,
+        };
+        // (more than other GPUs' blocks have, where they are not launched. Allowed here and not only by `run`'s look at the blocks a processor holds, `fold::per_sm_most`: an allowance is one module's, and that look asks the first
+        // module opened in the context, which is not this one where something opened the GPU before the model's engine did)
+        if crate::fold::hopper_gpu()? {
+            k.tile.iter().zip(SHARED).try_for_each(|(k, most)| k.allow_smem(most))?;
+            k.lossless.allow_smem(SHARED[LOSSLESS])?;
+        }
+        Ok(k)
     }
 
     /// The layer's experts queued on `s`: both products and the sums, or the first product alone.
@@ -193,13 +205,12 @@ impl ExpertsTile {
     /// Live device buffers of the sizes `Call` says, the board alone in use by this call.
     pub unsafe fn run(&self, s: Stream, c: &Call) -> Result<()> {
         let l = &c.layer;
-        let (Some((up_at, up_scales)), Some((act, lim, num))) = (layout(c.up), activation(&c.act)) else {
+        let (Some(up_at), Some((act, lim, num))) = (layout(c.up), activation(&c.act)) else {
             return err("the experts' tile: a layout or an activation its kernels do not have");
         };
         if !holds(l, (c.t, c.k)) || up_at != l.layout || c.act.gated() != l.gated || c.down.is_some() != l.second {
             return err(format!("the experts' tile does not take {} rows of {} choices over {l:?}, activation {:?}", c.t, c.k, c.act));
         }
-        let (down, down_scales) = c.down.map_or((0, 0), |d| (d.data, layout(d).map_or(0, |x| x.1)));
         let pairs = c.t * c.k;
         let (a_sm, sms) = crate::fold::per_sm_most(NAMES[l.layout], THREADS, SHARED[l.layout], SHARED[l.layout])?;
         // (a block for every unit at most, were each pair a group of its own)
@@ -208,8 +219,20 @@ impl ExpertsTile {
         let (e, t, k, h, i) = (l.experts as i32, c.t as i32, c.k as i32, l.hidden as i32, l.inter as i32);
         TAKEN.fetch_add(1, Ordering::Relaxed);
         launch!(self.plan, [1, 1, 1], [32, 1, 1], smem plan_shared(l.experts, pairs), s; c.ids, t, k, e, h, GROUP, c.plan, c.board, c.y)?;
-        launch!(self.tile[l.layout], [blocks, 1, 1], [THREADS, 1, 1], smem SHARED[l.layout], s;
-            c.up.data, up_scales, down, down_scales, e, h, i, t, k, l.gated as i32, l.second as i32, act, lim, num, c.ids, c.plan, c.board, c.x, c.wts, c.a, c.slots, c.y)
+        let (grid, smem, gated, second) = ([blocks, 1, 1], SHARED[l.layout], l.gated as i32, l.second as i32);
+        match (c.up.words, c.down.map(|d| (d.data, d.words))) {
+            (Words::Tiered { blocks: scales, .. }, down @ (None | Some((_, Words::Tiered { .. })))) => {
+                let (down, down_scales) = if let Some((data, Words::Tiered { blocks, .. })) = down { (data, blocks) } else { (0, 0) };
+                launch!(self.tile[l.layout], grid, [THREADS, 1, 1], smem smem, s;
+                    c.up.data, scales, down, down_scales, e, h, i, t, k, gated, second, act, lim, num, c.ids, c.plan, c.board, c.x, c.wts, c.a, c.slots, c.y)
+            }
+            (Words::Twelve { exc, exc_base, sym }, down @ (None | Some((_, Words::Twelve { .. })))) => {
+                let (down, d) = if let Some((data, Words::Twelve { exc, exc_base, sym })) = down { (data, (exc, exc_base, sym[0])) } else { (0, (0, 0, 0)) };
+                launch!(self.lossless, grid, [THREADS, 1, 1], smem smem, s;
+                    c.up.data, exc, exc_base, sym[0], down, d.0, d.1, d.2, e, h, i, t, k, gated, second, act, lim, num, c.ids, c.plan, c.board, c.x, c.wts, c.a, c.slots, c.y)
+            }
+            _ => err("the experts' tile: two matrices of two layouts"),
+        }
     }
 }
 
@@ -230,8 +253,9 @@ mod bench {
     use crate::moe_rows::{row_strides, Down, RowStack};
     use glyd_gpu::pack::{INT4_ROW_TAG, INT5_ROW_TAG, INT6_ROW_TAG};
 
-    /// The layouts by the kernels' numbers: a name, the block layout's tag, the row layout's of the same codes.
-    const LAYOUTS: [(&str, u32, u32); 3] = [("int4", INT4_TAG, INT4_ROW_TAG), ("int5", INT5_TAG, INT5_ROW_TAG), ("int6", INT6_TAG, INT6_ROW_TAG)];
+    /// The layouts by the kernels' numbers: a name, the block layout's tag, the row layout's of the same codes; the lossless one has no such tags, and no layout by rows.
+    const LAYOUTS: [(&str, u32, u32); 4] =
+        [("int4", INT4_TAG, INT4_ROW_TAG), ("int5", INT5_TAG, INT5_ROW_TAG), ("int6", INT6_TAG, INT6_ROW_TAG), ("lossless", 0, 0)];
 
     /// A layer of random experts: how many, their two widths, the choices of a row, the activation, and whether the second matrix is by rows.
     #[derive(Clone, Copy, Debug)]
@@ -300,11 +324,43 @@ mod bench {
         }
     }
 
+    /// The bytes of an expert's matrix in a layout, but for a lossless one's exceptions.
+    fn bytes(tag: u32, rows: usize, cols: usize) -> Result<usize> {
+        if tag == 0 {
+            return Ok(rows / 64 * (cols / 16) * (1536 + 4));
+        }
+        expert_strides(tag, rows, cols).map(|(data, scales)| (data + scales) as usize)
+    }
+
+    /// Experts in the lossless layout, one pack, its bytes random: weights of either sign under 2 in 16 exponents; and exceptions, whose high byte is changed to that of a smaller weight, one to three in every fifth step
+    /// and 300 in one of 4,096.
+    fn lossless(r: &mut Rng, experts: usize, rows: usize, cols: usize) -> Result<ExpertStack> {
+        let steps = experts * rows / 64 * (cols / 16);
+        let (mut exc, mut bounds) = (Vec::<i32>::new(), vec![0i32]);
+        for step in 0..steps {
+            let n = if step % 4096 == 7 { 300 } else { usize::from(step % 5 == 0) * (1 + r.below(3)) };
+            // (each at a place of its own)
+            let from = r.below(1024);
+            exc.extend((0..n).map(|i| (((from + 3 * i) % 1024) | r.below(0x38) << 16) as i32));
+            bounds.push(exc.len() as i32);
+        }
+        exc.resize(exc.len() + 4 - exc.len() % 4, 0);
+        let bufs = [Buf::new(steps * 1536)?, Buf::new(exc.len() * 4)?, Buf::new(bounds.len() * 4)?];
+        bufs[0].write(0, &(0..steps * 192).map(|_| r.next()).collect::<Vec<u64>>())?;
+        bufs[1].write(0, &exc)?;
+        bufs[2].write(0, &bounds)?;
+        let words = Words::Twelve { exc: 0, exc_base: 0, sym: glyd_gpu::pack::twelve_words(0x38) };
+        ExpertStack::lossless(crate::weights::PackBuf::of(bufs, words, experts * rows, cols), experts)
+    }
+
     /// A layer of the kind in a layout (by the kernels' number), its bytes random.
     fn layer_of(c: &Kind, layout: usize, r: &mut Rng) -> Result<MoeLayer> {
         let (_, tag, by_rows) = LAYOUTS[layout];
         let cfg = MoeCfg { experts: c.experts, router_hidden: c.h, hidden: c.h, inter: c.i, router: Router::softmax(c.k), act: c.act };
         let mut stack = |rows: usize, cols: usize| -> Result<ExpertStack> {
+            if layout == LOSSLESS {
+                return lossless(r, c.experts, rows, cols);
+            }
             let (n, m) = expert_strides(tag, rows, cols)?;
             let (data, scales) = r.matrix(n * c.experts as u64, m * c.experts as u64)?;
             ExpertStack::from_buffers(tag, [tag << 24, 0, 0], c.experts, rows, cols, data, scales)
@@ -383,7 +439,7 @@ mod bench {
         const ROWS: [usize; 9] = [1, 2, 3, 8, 17, 33, 64, 128, 255];
         let (mut r, mut fails) = (Rng(0x2026_1225_0000_0021), 0);
         for (at, (layout, ..)) in LAYOUTS.iter().enumerate() {
-            for c in &HELD {
+            for c in HELD.iter().filter(|c| at != LOSSLESS || !c.rows) {
                 let l = layer_of(c, at, &mut r)?;
                 let sc = MoeScratch::new(dev, lib, &[&l], MOST)?;
                 sc.may_tile(true);
@@ -611,9 +667,11 @@ mod bench {
         let mut r = Rng(0x2026_1225_0000_0022);
         for c in TIMED.iter().filter(|c| shapes.is_empty() || shapes.iter().any(|s| s == c.name)) {
             for (at, (layout, tag, _)) in LAYOUTS.iter().enumerate().filter(|(_, l)| layouts.is_empty() || layouts.iter().any(|s| s == l.0)) {
+                if at == LOSSLESS && c.rows {
+                    continue;
+                }
                 let gate = if c.act.gated() { 2 } else { 1 };
-                let ((ud, us), (dd, ds)) = (expert_strides(*tag, gate * c.i, c.h)?, expert_strides(*tag, c.h, c.i)?);
-                let n = (mb * 1_000_000).div_ceil((ud + us + dd + ds) as usize * c.experts).max(3);
+                let n = (mb * 1_000_000).div_ceil((bytes(*tag, gate * c.i, c.h)? + bytes(*tag, c.h, c.i)?) * c.experts).max(3);
                 let layers = (0..n).map(|_| layer_of(c, at, &mut r)).collect::<Result<Vec<_>>>()?;
                 let sc = MoeScratch::new(&dev, &lib, &layers.iter().collect::<Vec<_>>(), MOST)?;
                 sc.may_tile(true);
@@ -657,9 +715,10 @@ mod tests {
     fn the_shared_memory_is_the_kernels_and_two_blocks_fit_a_processor() {
         for (kernel, bytes) in ["experts_tile_int4, Int4", "experts_tile_int5, Int5", "experts_tile_int6, Int6"].iter().zip(SHARED) {
             assert!(SRC.contains(&format!("\nEXPERTS_TILE({kernel}, {bytes})")), "{kernel}");
-            // (227 KB a processor, and a word of the kernel's own beside)
-            assert!(2 * (bytes + 256) <= 227 << 10, "{kernel}");
         }
+        assert!(SRC.contains(&format!("static_assert(xt::Stage<rowtile::Lossless>::SHARED == {},", SHARED[LOSSLESS])));
+        // (227 KB a processor, and a word of the kernel's own beside)
+        assert!(SHARED.iter().all(|bytes| 2 * (bytes + 256) <= 227 << 10));
         assert!(SRC.contains("constexpr int TILE = 8, GROUP = 16;"));
     }
 
@@ -678,6 +737,11 @@ mod tests {
             assert_eq!(layer(&both, Some(&down), 48, 512, &Act::GeGluErf), None, "an activation the kernels do not have");
             assert_eq!(layer(&up, Some(&down), 0, 512, &relu), None);
         }
+        let twelve = |rows: usize, cols: usize, exc: u64| Pack { words: Words::Twelve { exc, exc_base: 32, sym: [58, 0, 0, 0] }, ..pack(0, rows, cols) };
+        let want = Layer { layout: LOSSLESS, experts: 48, hidden: 1280, inter: 512, gated: false, second: true };
+        assert_eq!(layer(&twelve(48 * 512, 1280, 16), Some(&twelve(48 * 1280, 512, 16)), 48, 512, &relu), Some(want));
+        assert_eq!(layer(&twelve(48 * 512, 1280, 20), None, 48, 512, &relu), None, "exceptions no copy may start from");
+        assert_eq!(layer(&twelve(48 * 512, 1280, 16), Some(&pack(INT4_TAG, 48 * 1280, 512)), 48, 512, &relu), None, "two layouts");
         let (up, other) = (pack(INT5_TAG, 48 * 512, 1280), pack(INT4_TAG, 48 * 1280, 512));
         assert_eq!(layer(&up, Some(&other), 48, 512, &relu), None, "two layouts");
         assert_eq!(layer(&pack(glyd_gpu::pack::FP4_TAG, 48 * 512, 1280), None, 48, 512, &relu), None, "a layout the kernels do not read");
@@ -696,7 +760,7 @@ mod tests {
         // (at five bits and at six the older launch is not there: from 4 rows of large experts, from 16 of small ones)
         let small = Layer { experts: 48, hidden: 1280, ..gated };
         assert_eq!([1, 2].map(|layout| [from(Layer { layout, ..gated }, 8), from(Layer { layout, ..small }, 4)]), [[4, 13]; 2]);
-        assert_eq!([0, 1, 2].map(|layout| from(Layer { layout, ..plain }, 6)), [4, 4, 33]);
+        assert_eq!([0, 1, 2, LOSSLESS].map(|layout| from(Layer { layout, ..plain }, 6)), [4, 4, 33, 33]);
         // (one row never, however much it reads)
         assert_eq!(from(Layer { layout: 2, experts: 256, hidden: 7168, inter: 2048, ..gated }, 8), 2);
         assert_eq!(rows_of(H100.0, 113, &plain, 6), None, "a slice of one");
