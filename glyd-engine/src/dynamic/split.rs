@@ -2095,12 +2095,13 @@ impl OneGpuLoad<'_> {
 }
 
 /// A loader of the one-GPU route's lossy levels (src/cli.rs `open_lossy`): the whole model on the plan's GPU at its level (`load`), and what it takes of the
-/// plan besides: a draft model of its own (`drafts`), the model's own draft head, which follows every sequence of the scheduler's (`heads`: src/dynamic/follow.rs), the form it keeps the experts the GPU does not hold in (`kept`), and whether a load that fails is said
+/// plan besides: a draft model of its own (`drafts`), a block draft model of any release (`blocks`: src/dynamic/block.rs), the model's own draft head, which follows every sequence of the scheduler's (`heads`: src/dynamic/follow.rs), the form it keeps the experts the GPU does not hold in (`kept`), and whether a load that fails is said
 /// with what the plan needs of the GPU and what its driver runs (`need_words`: src/cli.rs `engine_refusal`), else as the GPU's memory alone.
 #[derive(Clone, Copy)]
 pub struct OneGpu {
     pub load: fn(&Path, &ModelConfig, &OneGpuLoad) -> Result<Dyn>,
     pub drafts: bool,
+    pub blocks: bool,
     pub heads: bool,
     pub kept: KeptIn,
     pub need_words: bool,
@@ -2113,12 +2114,22 @@ pub struct OneGpu {
 /// (`qwen35::stage`, the whole model). A description of other kinds is refused in words: its loader is the dynamic route's alone.
 pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
     Ok(match one_gpu_own(d) {
-        Some(OneGpuOwn::ScaledAdd) => {
-            OneGpu { load: |dir, m, l| super::gemma4::load_of(dir, m, l.draft, &l.o), drafts: true, heads: false, kept: KeptIn::Gpu, need_words: false }
-        }
+        Some(OneGpuOwn::ScaledAdd) => OneGpu {
+            load: |dir, m, l| super::gemma4::load_of(dir, m, l.draft, &l.o),
+            drafts: true,
+            blocks: false,
+            heads: false,
+            kept: KeptIn::Gpu,
+            need_words: false,
+        },
         Some(OneGpuOwn::Dense) => OneGpu {
-            load: |dir, m, l| super::dense::load_cached(dir, m, &l.o, l.caching()),
+            load: |dir, m, l| match (l.draft, l.caching()) {
+                (Some((drafter, k)), None) => super::dense::load_drafting(dir, m, &l.o, drafter, k),
+                (Some(_), Some(_)) => err("a block draft model beside a model part of which the computer's memory holds"),
+                (None, caching) => super::dense::load_cached(dir, m, &l.o, caching),
+            },
             drafts: false,
+            blocks: true,
             heads: false,
             kept: KeptIn::Cache,
             need_words: true,
@@ -2131,6 +2142,7 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                         None => super::nemotron::load_whole_of(dir, m, &l.o, l.level, l.store()),
                     },
                     drafts: false,
+                    blocks: false,
                     heads: true,
                     kept: KeptIn::Store,
                     need_words: false,
@@ -2139,6 +2151,7 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                 Lowering::GatedStreams => OneGpu {
                     load: |dir, m, l| super::qwen4x::stage_held(dir, m, &l.o, l.caching(), l.saved, l.head),
                     drafts: false,
+                    blocks: false,
                     heads: true,
                     kept: KeptIn::Cache,
                     need_words: false,
@@ -2149,6 +2162,7 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                         None => super::qwen35::stage(dir, m, &l.o, Stage::whole(super::qwen35::ends(dir, m)?.0), l.caching()),
                     },
                     drafts: false,
+                    blocks: false,
                     heads: true,
                     kept: KeptIn::Cache,
                     need_words: false,
@@ -2722,6 +2736,8 @@ mod tests {
                 Kind::Dynamic => panic!("{name}: a row of the one-GPU route whose plans the dynamic route loads"),
             };
             assert_eq!((arm, (one.drafts, one.kept, one.need_words)), want, "{name}: {kind:?}");
+            // (a block draft model beside the dense lowering's layers alone)
+            assert_eq!(one.blocks, kind == Kind::Qwen3, "{name}: {kind:?}");
             *seen.entry(format!("{kind:?}")).or_default() += 1;
         }
         assert_eq!(seen.keys().map(String::as_str).collect::<Vec<_>>(), ["Gemma4", "NemotronH", "Qwen3", "Qwen35"], "{seen:?}");

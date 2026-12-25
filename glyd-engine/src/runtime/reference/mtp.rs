@@ -12,10 +12,11 @@
 //! `out_mix_down`, `out_mix_up`). Roles `norm_embed` [hidden], `norm_hidden` [n hidden], `fc_embedding`, `fc_hidden` [hidden, hidden],
 //! `final_norm` [n hidden], `out_mix_down` [rank, n hidden], `out_mix_up` [n hidden, rank].
 
-use super::{comp, dot, gated_mix, hc_weights, matvec, norm::norm, sigmoid, Params, RefLayer};
+use super::{attention, comp, dot, gated_mix, hc_weights, matvec, norm::norm, sigmoid, Params, RefLayer};
 use crate::ffi::{err, Result};
 use crate::runtime::describe::Described;
-use crate::runtime::kinds::{Body, Collapse, Mixer, MtpHead, MtpInput, Residual};
+use crate::runtime::drafter::Drafter;
+use crate::runtime::kinds::{Attn, BlockConv, Body, Collapse, Mixer, MtpHead, MtpInput, PairPick, Residual};
 
 pub struct RefMtp {
     pub head: MtpHead,
@@ -112,8 +113,9 @@ pub struct RefDSpark {
     pub logits: Option<super::model::Logits>,
 }
 
-/// One drafted block: each position's base logits (the blocks' and the model's head), its logits with the Markov bias, the chosen token and, with
-/// a confidence head, the estimate of its acceptance.
+/// One drafted block: each guess's base logits (the blocks' and the model's head), the logits its token is chosen by (with the Markov bias; or the scores of
+/// its candidates after the token before it, the other tokens' minus infinity: `kinds::PairPick`), the chosen token and, with a confidence head, the
+/// estimate of its acceptance.
 pub struct Drafted {
     pub base: Vec<Vec<f32>>,
     pub logits: Vec<Vec<f32>>,
@@ -150,8 +152,23 @@ impl RefDSpark {
         Ok(RefDSpark { head: head.clone(), hidden: d.desc.hidden, p: params(own)?, blocks: layers, collapse: d.desc.head.collapse, logits: Some(logits) })
     }
 
-    /// The block after the context `ctx` (for each position before the anchor, the target's attention inputs at the head's target layers,
-    /// concatenated), the anchor `anchor` at position ctx.len(); `embed` and `head` the model's [vocab, hidden]. Greedy: each position's token the
+    /// A draft model of its own checkpoint (`drafter::Drafter`, DFlash's) with its weights from `src`: its blocks and its own roles, the logits' arithmetic
+    /// its own (`kinds::DFlash`).
+    pub fn apart(d: &Drafter, src: super::model::Tensors) -> Result<RefDSpark> {
+        let params = |roles: &[(String, crate::runtime::describe::Source)]| -> Result<Params> {
+            let mut p = Params::new();
+            for (role, s) in roles {
+                let (shape, v) = super::model::load(src, role, s)?;
+                p.put(role, &shape, v);
+            }
+            Ok(p)
+        };
+        let blocks = d.head.blocks.iter().zip(&d.blocks).map(|(b, r)| Ok(RefLayer::new(b.clone(), d.hidden, params(r)?))).collect::<Result<Vec<_>>>()?;
+        Ok(RefDSpark { head: d.head.clone(), hidden: d.hidden, p: params(&d.own)?, blocks, collapse: Collapse::None, logits: None })
+    }
+
+    /// The block after the context `ctx` (for each position before the anchor, the target's attention inputs at the head's target layers (its layers'
+    /// outputs where the drafter reads its targets after them), concatenated), the anchor `anchor` at position ctx.len(); `embed` and `head` the model's [vocab, hidden]. Greedy: each position's token the
     /// largest of its logits (the first of equals).
     pub fn draft(&mut self, ctx: &[Vec<f32>], anchor: u32, embed: &[f32], head: &[f32]) -> Result<Drafted> {
         self.draft_taking(ctx, anchor, embed, head, &[])
@@ -169,12 +186,15 @@ impl RefDSpark {
             _ => 1,
         };
         let toks: Vec<u32> = std::iter::once(anchor).chain(std::iter::repeat_n(ds.noise, ds.block - 1)).collect();
+        let flash = ds.flash.clone();
+        let scale = flash.as_ref().map_or(1.0, |f| f.embed_scale);
         let row = |t: u32| {
-            embed.get(t as usize * d..(t as usize + 1) * d).map(|r| r.repeat(n)).ok_or_else(|| crate::ffi::Error(format!("token {t} past the embedding")))
+            let r = embed.get(t as usize * d..(t as usize + 1) * d).ok_or_else(|| crate::ffi::Error(format!("token {t} past the embedding")))?;
+            Ok(r.iter().map(|v| v * scale).collect::<Vec<f32>>().repeat(n))
         };
         let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| row(t)).collect::<Result<_>>()?;
         let mut lag: Vec<Vec<f32>> = vec![(0..n).map(|j| (j == 0) as u32 as f32).collect(); toks.len()];
-        for l in &mut self.blocks {
+        for (i, l) in self.blocks.iter_mut().enumerate() {
             // (each position's input: mHC's weighted streams, lagged where the block says, or the residual itself)
             let mut post = Vec::new();
             let mut hs = Vec::new();
@@ -193,7 +213,19 @@ impl RefDSpark {
                 };
                 hs.push(l.norm_in(&input));
             }
+            // (a block between its two convolutions: both sides' weights from the normed input, the first side's over it)
+            let conv = flash.as_ref().and_then(|f| f.conv);
+            let sides = conv.map(|cv| conv_weights(&cv, &l.p, &hs)).transpose()?;
+            if let (Some(cv), Some(w)) = (&conv, &sides) {
+                hs = block_conv(cv, l.p.vec("conv_base")?, 0, w, &hs)?;
+            }
             let outs: Vec<Vec<f32>> = match &l.block.body {
+                // (a plain attention: the context's keys and values from main_x, then every row of the block over them and over the block's own, those
+                // after the row too but in a causal layer)
+                Body::Mixer(Mixer::Attention(a)) => {
+                    let ahead = !flash.as_ref().is_some_and(|f| f.causal.contains(&(i / 2)));
+                    both_ways(a, &l.p, &main, &hs, ahead)?
+                }
                 // (the window's keys of the context from main_x, and every token of the block: not causal inside it)
                 Body::Mixer(Mixer::Compressed(c)) if c.ratio == 0 => {
                     let ctx_keys: Vec<Vec<f32>> = main.iter().enumerate().map(|(t, m)| comp::key(c, &l.p, m, t as u32)).collect::<Result<_>>()?;
@@ -211,12 +243,16 @@ impl RefDSpark {
                 Body::Ffn(_) => hs.iter().enumerate().map(|(j, h)| l.body(0, p0 + j as u32, toks[j], h)).collect::<Result<_>>()?,
                 b => return err(format!("a DSpark block of {b:?}: its blocks are the window's attention and the feed-forward")),
             };
+            let outs = match (&conv, &sides) {
+                (Some(cv), Some(w)) => block_conv(cv, l.p.vec("conv_base")?, 1, w, &outs)?,
+                _ => outs,
+            };
             for ((x, o), po) in xs.iter_mut().zip(outs).zip(post) {
                 l.post(x, &l.norm_out(o), po)?;
             }
         }
         let (rank, mut prev) = (ds.markov_rank, anchor);
-        let (w1, w2) = (self.p.vec("markov_embed")?, self.p.vec("markov_head")?);
+        let (w1, w2) = if rank == 0 { (&[][..], &[][..]) } else { (self.p.vec("markov_embed")?, self.p.vec("markov_head")?) };
         let mut out = Drafted { base: Vec::new(), logits: Vec::new(), tokens: Vec::new(), confidence: Vec::new() };
         // (the head's collapse rounds as its blocks' streams do)
         let sp = self.blocks.iter().find_map(|b| if let Residual::Streams(s) = b.block.residual { Some(s) } else { None });
@@ -224,7 +260,9 @@ impl RefDSpark {
             Some(s) => super::collapse(s, w, x, d),
             None => (0..d).map(|i| (0..n).map(|k| w[k] * x[k * d + i]).sum()).collect(),
         };
-        for (j, x) in xs.iter().enumerate() {
+        // (the anchor's row guesses nothing where the noise rows fill in their own places)
+        let first = ds.block - ds.guesses();
+        for (j, x) in xs.iter().enumerate().skip(first) {
             let h: Vec<f32> = match self.collapse {
                 Collapse::LastPre => fold(&lag[j], x),
                 Collapse::Weighted { eps, norm_eps } => {
@@ -245,14 +283,34 @@ impl RefDSpark {
                 Collapse::None if n == 1 => x.clone(),
                 c => return err(format!("a DSpark head's collapse {c:?}")),
             };
-            let mut base = matvec(head, d, &norm(&self.head.final_norm, &h, self.p.opt("final_norm"), None));
+            let normed = norm(&self.head.final_norm, &h, self.p.opt("final_norm"), None);
+            let mut base = matvec(head, d, &normed);
             if let Some(l) = &self.logits {
                 base.iter_mut().for_each(|z| *z = l.one(*z));
+            }
+            if let Some(f) = &flash {
+                base.iter_mut().for_each(|z| {
+                    *z *= f.logit_scale;
+                    *z = f.logit_cap.map_or(*z, |c| c * (*z / c).tanh());
+                });
+            }
+            let largest = |z: &[f32]| (0..z.len()).fold(0, |best, t| if z[t] > z[best] { t } else { best }) as u32;
+            // (a drafter without a Markov head: the row's largest logit, or the best pair of a candidate and the token before it)
+            if rank == 0 {
+                let logits = match flash.as_ref().and_then(|f| f.pairs) {
+                    Some(pp) => pair_scores(&pp, &self.p, &normed, prev, &base)?,
+                    None => base.clone(),
+                };
+                prev = take.get(j - first).copied().unwrap_or_else(|| largest(&logits));
+                out.base.push(base);
+                out.logits.push(logits);
+                out.tokens.push(prev);
+                continue;
             }
             let e =
                 w1.get(prev as usize * rank..(prev as usize + 1) * rank).ok_or_else(|| crate::ffi::Error(format!("token {prev} past the Markov embedding")))?;
             let logits: Vec<f32> = base.iter().zip(matvec(w2, rank, e)).map(|(a, b)| a + b).collect();
-            let tok = take.get(j).copied().unwrap_or_else(|| (0..logits.len()).fold(0, |best, t| if logits[t] > logits[best] { t } else { best }) as u32);
+            let tok = take.get(j - first).copied().unwrap_or_else(|| largest(&logits));
             if ds.confidence {
                 let cat: Vec<f32> = h.iter().chain(e).copied().collect();
                 out.confidence.push(sigmoid(dot(self.p.vec("confidence")?, &cat)));
@@ -264,6 +322,88 @@ impl RefDSpark {
         }
         Ok(out)
     }
+}
+
+/// The outputs of the attention `a` for the drafted block's normed inputs `x`, after the context `main` (one normed row a position from 0): the
+/// context's keys and values are `a`'s own products of `main`; each row of the block reads them and the block's (`ahead`: the rows after it too).
+fn both_ways(a: &Attn, p: &Params, main: &[Vec<f32>], x: &[Vec<f32>], ahead: bool) -> Result<Vec<Vec<f32>>> {
+    let from = main.len();
+    // (a row's key and value, normed and rotated at its position: a step on a cache of its own, whose output is dropped)
+    let entry = |h: &[f32], pos: usize| -> Result<(u32, Vec<f32>, Vec<f32>)> {
+        let mut c = attention::KvCache::default();
+        attention::step(a, p, &mut c, h, pos as u32)?;
+        match (c.pos.pop(), c.k.pop(), c.v.pop()) {
+            (Some(at), Some(k), Some(v)) if c.pos.is_empty() => Ok((at, k, v)),
+            _ => err("a drafted block's attention that does not hold one key and value a row"),
+        }
+    };
+    let context = main.iter().enumerate().map(|(t, h)| entry(h, t)).collect::<Result<Vec<_>>>()?;
+    let block = x.iter().enumerate().map(|(j, h)| entry(h, from + j)).collect::<Result<Vec<_>>>()?;
+    (0..x.len())
+        .map(|j| {
+            // (the step makes the row's own key and value and adds them last)
+            let mut c = attention::KvCache { both: ahead, ..Default::default() };
+            let others = block.iter().enumerate().filter(|&(i, _)| if ahead { i != j } else { i < j }).map(|(_, e)| e);
+            for (at, k, v) in context.iter().chain(others) {
+                c.pos.push(*at);
+                c.k.push(k.clone());
+                c.v.push(v.clone());
+            }
+            attention::step(a, p, &mut c, &x[j], (from + j) as u32)
+        })
+        .collect()
+}
+
+/// The weights of a block's two convolutions (`kinds::BlockConv`) for its rows' normed inputs `x`: a row's [2, taps, hidden / group].
+pub fn conv_weights(cv: &BlockConv, p: &Params, x: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+    x.iter().map(|h| p.prod("conv_proj", h)).collect::<Result<Vec<_>>>().and_then(|w| {
+        let want = 2 * cv.taps * x.first().map_or(0, |h| h.len() / cv.group);
+        match w.iter().find(|r| r.len() != want) {
+            Some(r) => err(format!("a block's convolutions: {} weights a row, where {} taps in groups of {} take {want}", r.len(), cv.taps, cv.group)),
+            None => Ok(w),
+        }
+    })
+}
+
+/// One side of a block's convolutions over the drafted block's rows `x`, the weights as `conv_weights` gives them.
+pub fn block_conv(cv: &BlockConv, base: &[f32], side: usize, w: &[Vec<f32>], x: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+    let d = x.first().map_or(0, Vec::len);
+    if base.len() != 2 * cv.taps * d || w.len() != x.len() {
+        return err(format!("a block's convolutions: {} base values and {} rows of weights for {} rows of {d}", base.len(), w.len(), x.len()));
+    }
+    let groups = d / cv.group;
+    Ok((0..x.len())
+        .map(|row| {
+            (0..d)
+                .map(|c| {
+                    (0..cv.taps.min(row + 1))
+                        .map(|t| (base[(side * cv.taps + t) * d + c] + w[row][(side * cv.taps + t) * groups + c / cv.group]) * x[row - t][c])
+                        .sum()
+                })
+                .collect()
+        })
+        .collect())
+}
+
+/// The scores a DFlash2 row chooses its token by (`kinds::PairPick`): its candidates' after the token `before` chosen before it, minus infinity for every
+/// other token. `h`: the row's final normed state; `logits`: its logits, whose first entries are the drafter's vocabulary. Of equal logits the earlier
+/// token is the candidate.
+pub fn pair_scores(pp: &PairPick, p: &Params, h: &[f32], before: u32, logits: &[f32]) -> Result<Vec<f32>> {
+    let (prev, next) = (p.vec("pair_before")?, p.vec("pair_after")?);
+    let vocab = (next.len() / pp.rank).min(logits.len());
+    if vocab == 0 || prev.len() != next.len() {
+        return err(format!("the choice among pairs: tables of {} and {} values of rank {}", prev.len(), next.len(), pp.rank));
+    }
+    // (a token past the drafter's vocabulary takes its last row, as the reference reads it: the guesses after such a token are poor, and checked)
+    let at = (before as usize).min(prev.len() / pp.rank - 1);
+    let m: Vec<f32> = p.prod("pair_hidden", h)?.iter().zip(&prev[at * pp.rank..][..pp.rank]).map(|(a, b)| a * b).collect();
+    let mut order: Vec<usize> = (0..vocab).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+    let mut out = vec![f32::NEG_INFINITY; logits.len()];
+    for &c in order.iter().take(pp.top) {
+        out[c] = logits[c] + dot(&m, &next[c * pp.rank..][..pp.rank]);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -341,7 +481,7 @@ mod tests {
         }
         p.put("main_norm", &[D], fill("ds.main_norm", D, 0.5, 1.5));
         p.put("final_norm", &[D], fill("ds.final_norm", D, 0.5, 1.5));
-        let dspark = DSpark { block, noise: 23, targets: vec![5, 6], markov_rank: 4, confidence: true, after: false };
+        let dspark = DSpark { block, noise: 23, targets: vec![5, 6], markov_rank: 4, confidence: true, after: false, flash: None };
         let h = MtpHead {
             blocks,
             norm_embed: Norm::rms(1e-6),

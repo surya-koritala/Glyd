@@ -55,6 +55,34 @@ pub fn load_cached(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate
     load_part(dir, m, o, caching, None)
 }
 
+/// `load_of`, drafted by the block draft model of a checkpoint of its own in `drafter` (src/dynamic/block.rs), `k` tokens a round: the whole model on one GPU,
+/// which leaves the drafter the residual after each of its target layers (`block::taps`). A model whose layers hold experts is refused.
+pub fn load_drafting(dir: &Path, m: &ModelConfig, o: &Opts, drafter: &Path, k: usize) -> Result<Dyn> {
+    let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
+    if super::experts::of_layers(&kinds, (0, kinds.desc.blocks.len() / 2), 2).next().is_some() {
+        return crate::ffi::err(format!("{label}: a block draft model beside a model whose layers hold experts, which it is not run with"));
+    }
+    if let Some(most) = super::lower::whole_within(&kinds).filter(|&most| o.ctx > most) {
+        return crate::ffi::err(format!("{label}: {}", super::lower::past_whole(o.ctx, most, super::lower::whole_why(&kinds))));
+    }
+    let (eos, max_pos) = ends(dir, m);
+    let mut d = super::lower::dense(&kinds, eos, max_pos).map_err(|e| e.context(&label))?;
+    let target = crate::runtime::drafter::Target { hidden: d.hidden, vocab: kinds.desc.vocab, layers: d.layers.len() };
+    let x = crate::runtime::drafter::drafter_in(drafter, target)?;
+    if o.chunk < 2 * x.form().block {
+        return crate::ffi::err(format!(
+            "{label}: a draft model's block of {} tokens, where a pass holds {} rows: twice the block at least",
+            x.form().block,
+            o.chunk
+        ));
+    }
+    let desc = super::block::lower(&x, &d)?;
+    super::block::taps(&mut d, &x.form().targets)?;
+    let st = super::Stage::whole(d.layers.len());
+    let spec = super::DraftSpec { dir: drafter, desc, k, experts: None };
+    Dyn::new_placed(dir, m, d, Some(spec), st, o, &|_, _| Ok(Vec::new()), &super::Placing::default()).map_err(|e| e.context(&label))
+}
+
 /// `load_cached` of a stage of the model's layers (`part`: the first stage holds the embedding, the last the head; none: the whole model): a model cut into
 /// stages over GPUs (src/dynamic/split.rs), each stage's experts and its last layers' matrices where the caching says.
 pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::hbg_store::HbCaching>, part: Option<super::Stage>) -> Result<Dyn> {

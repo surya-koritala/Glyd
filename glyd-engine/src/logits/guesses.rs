@@ -283,6 +283,13 @@ pub(super) const HEAD_CASES: &[&str] = &["qwen35", "nemotron-h", "qwen4x", "gemm
 /// Those of them that are drafted by a draft model with no keys and values of its own, which one sequence alone has in rounds of its own.
 pub(super) const KEYLESS: &[&str] = &["gemma4"];
 
+/// Those with a block draft model that does (`dynamic::block`), whose guesses for a sequence come of one pass.
+pub(super) const BLOCK_CASES: &[&str] = &["muse-glimmer", "dense"];
+
+/// One whose head takes the embedding of the token after its row, and whose layers keep recurrent states beside the attention's keys: its rounds are run to the context's last place too
+/// (`block_end::to_the_last_place`).
+const LAST_PLACE: &str = "qwen35";
+
 /// What guesses the tokens of `users_looked_up`'s replies.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum By {
@@ -827,12 +834,12 @@ pub(super) fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Optio
 
 /// What the engine makes for a draft head that follows a server's sequences, and what a plan counts for it (`Dyn::head_made`), at a server's own sizes: a prompt's piece of 2,048 tokens, whose activations
 /// are the most of it, and the most rows a step has, whose logits and decode are the most of it where the piece is short. A plan that counts less fills the GPU's reserve, so more made than counted fails.
-pub(super) fn head_is_counted(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
+pub(super) fn head_is_counted(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<usize> {
     use crate::conv::Gen;
     let mut fails = 0;
     let sizes = [(crate::plan::LOSSY_CHUNK, 1), (crate::plan::LOSSY_CHUNK, 4), (crate::plan::LOSSY_CHUNK, 64), (64, 64)];
     for (chunk, users) in sizes.into_iter().skip(KEYLESS.contains(&case) as usize) {
-        let mut e = load_drafting_dyn(case, dir, &DynOpts { chunk, ctx: 2 * crate::plan::LOSSY_CHUNK, ..*o }, crate::plan::HEAD_GUESSES)?;
+        let mut e = load_drafting_dyn(case, dir, &DynOpts { chunk, ctx: 2 * crate::plan::LOSSY_CHUNK, ..*o }, k.max(crate::plan::HEAD_GUESSES))?;
         let Some(users) = e.as_step(users)?.map(|x| x.0) else { return err(format!("{case}: no scheduler's step")) };
         let Some((made, counted)) = e.head_made(users) else { return err(format!("{case}: no draft head that follows {users} sequences")) };
         let kib = |b: u64| b as f64 / 1024.0;
@@ -934,7 +941,7 @@ fn head_keys_are_whole(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
                 (0..lens.len()).map(|u| Followed { slot: slots[u][0], pos: lens[u], next: &texts[u][lens[u] + 1..], guesses: k - u % 2 }).collect();
             guesses.push(e.follow(&seqs)?);
             for (u, t) in texts.iter().enumerate() {
-                keys.push(e.head_kv(u, t.len() - 1)?);
+                keys.push(e.head_kv(u, t.len() - 1, false)?);
             }
             Ok((keys, guesses, texts))
         };
@@ -993,17 +1000,19 @@ pub(super) fn head_comes_back(case: &str, dir: &Path, o: &DynOpts) -> Result<usi
         e.follow(&[Followed { slot: 0, pos: at, next: &text[at + 1..at + chunk + 1], guesses: 0 }])?;
         e.name(0, at / 16, &keys[at / 16..(at + chunk) / 16])?;
     }
-    let went = e.head_kv(0, n)?;
+    // (what a later pass reads: a layer's keys before its window stay where they were, and are not brought back)
+    let went = e.head_kv(0, n, true)?;
     e.host_save(&keys)?;
     let blocks: Vec<_> = e.host_spilled().into_iter().map(|(k, b)| (k, std::sync::Arc::new(b))).collect();
     e.release(&[0])?;
     e.forget_pools()?;
     let back = e.adopt_host(1, &keys, &blocks)?.unwrap_or(0);
-    let came = e.head_kv(1, back)?;
+    let came = e.head_kv(1, back, true)?;
     let (all, same) = (went.iter().map(Vec::len).sum::<usize>(), went.iter().flatten().zip(came.iter().flatten()).filter(|(a, b)| a == b).count());
+    let kept = went.iter().filter(|p| !p.is_empty()).count();
     let good = back == n && all > 0 && went == came && went.iter().flatten().any(|&b| b != 0);
     println!(
-        "{} {case}: a conversation of {n} tokens sent to the computer's memory in {} blocks and brought back to {back}: {same} of the {all} bytes of the draft head's keys and values those that went",
+        "{} {case}: a conversation of {n} tokens sent to the computer's memory in {} blocks and brought back to {back}: {same} of the {all} bytes of the draft head's keys and values that a later pass reads, of {kept} positions, those that went",
         if good { "PASS" } else { "FAIL" },
         blocks.len()
     );
@@ -1159,6 +1168,10 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     if states {
         e.ask_state_every(BOUNDARY);
     }
+    // (first of all, with its planted fault: whatever fails later does not hide whether this check sees it)
+    if let (By::Head(k), Some(dir), false) = (who, dir, worded || KEYLESS.contains(&case)) {
+        fails += super::follow_alone::guesses_as_alone(case, dir, &o, k)?;
+    }
     if headed {
         if e.serve_rows(users)?.unwrap_or(0) < users {
             return err(format!("{case} at {level}: not {users} sequences at once beside its draft head"));
@@ -1169,13 +1182,15 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     }
     let (bits, few) = (e.exact_rows_most(), e.few_rows_most());
     // (the guesses a step of all of them has room for in the plan: `plan::head_places`, which counts the steps of fewer users too)
-    let most = crate::dynamic::guess_rows(e.desc());
-    let planned = crate::plan::head_places(users, most).min(most.saturating_sub(users));
+    let blocks = BLOCK_CASES.contains(&case);
+    let most = crate::dynamic::guess_rows(e.desc(), blocks).min(crate::sched::ModelStep::chunk(&e));
+    let each = if let (By::Head(k), true) = (who, blocks) { k } else { crate::plan::HEAD_GUESSES };
+    let planned = crate::plan::head_places(users, most, each).min(most.saturating_sub(users));
     let (places, experts) = (if headed { e.head_beside(users) } else { 0 }, e.has_experts());
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     if headed {
-        // (a head beside experts has a row for every guess the plan keeps a place for, in a step of all the users too; else within the rows of a pass of few)
-        let (rows, due) = (step.draft_rows(users, false).saturating_sub(users), if experts { places } else { places.min(few.saturating_sub(users)) });
+        // (a head beside experts, or a block draft model, has a row for every guess the plan keeps a place for, in a step of all the users too; else within the rows of a pass of few)
+        let (rows, due) = (step.draft_rows(users, false).saturating_sub(users), if experts || blocks { places } else { places.min(few.saturating_sub(users)) });
         fails += (rows != due) as usize;
         println!(
             "{} {case}: a step of all {users} users has rows for {rows} guesses, where {due} are due and places are kept for {places}",
@@ -1349,12 +1364,14 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
                 }
             }
         }
-        let ok = of > 0 && 10 * same >= 9 * of;
-        fails += !ok as usize;
-        println!(
-            "{} {case}: its head's first guesses beside others: {same} of {of} the ones it made after the same tokens before",
-            if ok { "PASS" } else { "FAIL" }
-        );
+        // (of a block draft model a count: `guesses_as_alone` is the verdict, which asks for every guess)
+        let word = match of > 0 && 10 * same >= 9 * of {
+            _ if of > 0 && BLOCK_CASES.contains(&case) => "COUNTED",
+            true => "PASS",
+            false => "FAIL",
+        };
+        fails += (word == "FAIL") as usize;
+        println!("{word} {case}: its head's first guesses beside others: {same} of {of} the ones it made after the same tokens before");
     }
     drop(s);
     if let (By::Head(k), Some(dir)) = (who, dir) {
@@ -1431,9 +1448,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let head = e.head_made(users).map(|x| ("its draft head's and a step's rows'", x));
         for (what, (made, planned)) in kinds.iter().copied().zip(e.step_room(users)).chain(head) {
             println!("{} {case}: {what} buffers, {:.1} MiB, of {:.1} the plan counts", if made <= planned { "PASS" } else { "FAIL" }, mib(made), mib(planned));
-            if made > planned {
-                return err(format!("usercheck {case} {}: {what} buffers take more than a plan counts for them", who.flag()));
-            }
+            fails += (made > planned) as usize;
         }
     }
     if rides && !worded {
@@ -1451,15 +1466,16 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let exact = own_bits && 64 * users <= crate::sched::PROMPTS_TOGETHER && within;
         fails += guessed_to_the_end(case, &mut e, users, k, [own_bits, exact])?;
         drop(e);
+        // (and of a head that takes the next token's embedding, on a model whose layers keep recurrent states too: `LAST_PLACE`)
+        if let (By::Head(k), Some(dir), true) = (who, dir, super::BLOCK_CASES.contains(&case) || case == LAST_PLACE) {
+            fails += super::block_end::to_the_last_place(case, level, dir, &short, (users, k), [own_bits, exact])?;
+        }
         if let (By::Head(k), Some(dir)) = (who, dir) {
-            fails += head_is_counted(case, dir, &o)? + head_past_its_room(case, dir, &o)? + super::busy::left_by_many_and_back_for_few(case, dir, &o)?;
+            fails += head_is_counted(case, dir, &o, k)? + head_past_its_room(case, dir, &o)? + super::busy::left_by_many_and_back_for_few(case, dir, &o)?;
             fails += if KEYLESS.contains(&case) {
                 assistant::as_in_its_rounds(case, &dir.join("plain"), &o)?
             } else {
-                head_keys_are_whole(case, dir, &o)?
-                    + head_comes_back(case, dir, &o)?
-                    + super::head_parts::head_parts(case, level, dir, &o, k, own_bits)?
-                    + super::follow_alone::guesses_as_alone(case, dir, &o)?
+                head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)? + super::head_parts::head_parts(case, level, dir, &o, k, own_bits)?
             };
         }
     }

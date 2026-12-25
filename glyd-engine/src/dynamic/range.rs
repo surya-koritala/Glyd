@@ -1501,7 +1501,8 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             if n == 0 || n > s.o.chunk || (phase == "decode" && n > if verify { verify_rows } else { 1 }) {
                 return err(format!("{n} rows: a prefill chunk has 1 to {} tokens, a decode step one, a verify chunk 1 to {verify_rows}", s.o.chunk));
             }
-            if at + n + 1 > e.capacity() {
+            // (the last row may stand at the context's last place: `Dyn::stage_rows`)
+            if at + n > e.capacity() {
                 return err(format!("{n} rows at {at}: the context holds {}", e.capacity()));
             }
             if !s.st.first && f.body.len() != n * bpr {

@@ -7,6 +7,8 @@ and range, never its values, so it stays a few KB.
 
     python glyd-engine/tests/runtime/record.py [CASE ...]
 
+The block drafters' cases (dflash, dflash2) also need vLLM's source, its folder in VLLM_SRC: they run its own functions, read out of its files, not a copy.
+
 Needs torch and transformers (the version is written into each fixture). Run with -I from a directory of its own.
 """
 
@@ -555,7 +557,193 @@ def dsv4_model():
                   M.DeepseekV4ForCausalLM(c))
 
 
+def vllm_functions(path, names):
+    """The functions `names` of vLLM's file `path` (under VLLM_SRC), compiled from its source alone: the package itself needs a GPU build to import."""
+    import ast
+
+    src = os.path.join(os.environ["VLLM_SRC"], path)
+    tree = ast.parse(open(src).read())
+    found = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    assert sorted(n.name for n in found) == sorted(names), f"{src}: {[n.name for n in found]}"
+    for n in found:  # (the annotations name types that are not imported here)
+        n.returns = None
+        for a in n.args.args:
+            a.annotation = None
+    space = {"torch": torch, "F": torch.nn.functional, "_SLIDING_ATTENTION": "sliding_attention"}
+    exec(compile(ast.Module(found, []), src, "exec"), space)
+    return [space[n] for n in names]
+
+
+def dflash(case, what, dflash_config, **keys):
+    """A block drafter on a context of 9 positions, from the parts of transformers' Qwen3 layer in the order of vLLM's DFlash (DFlash2) decoder layer, with
+    vLLM's own convolution, pair scores and rule for a layer's window and causality."""
+    from transformers.models.qwen3 import modeling_qwen3 as M
+    from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+
+    layer_attention, _ = vllm_functions("vllm/model_executor/models/qwen3_dflash.py", ["_resolve_layer_attention", "_dflash_layer_causal"])
+    layer_attention.__globals__["Qwen3Config"] = Qwen3Config
+    conv, score = vllm_functions("vllm/model_executor/models/qwen3_dflash2.py", ["_grouped_conv", "_score_edges_reference"])
+    config = dict(architectures=["DFlash2DraftModel" if "selector_rank" in dflash_config else "DFlashDraftModel"], model_type="qwen3", hidden_size=32,
+                  intermediate_size=48, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=8, rms_norm_eps=1e-5, vocab_size=61,
+                  hidden_act="silu", attention_bias=False, tie_word_embeddings=False, max_position_embeddings=4096,
+                  rope_parameters={"rope_type": "default", "rope_theta": 500000.0}, num_target_layers=6, dflash_config=dflash_config, **keys)
+    c = Qwen3Config(**{k: v for k, v in config.items() if k not in ("architectures", "model_type")})
+    c._attn_implementation = "eager"
+    d, block, ctx_len, targets, top = c.hidden_size, dflash_config["block_size"], 9, len(dflash_config["target_layer_ids"]), dflash_config.get("selector_top_k")
+    specs = {}
+
+    def tensor(name, *shape, lo=None, hi=None):
+        a, b = ranges(name, list(shape)) if lo is None else (lo, hi)
+        specs[name] = {"shape": list(shape), "lo": a, "hi": b}
+        return torch.from_numpy(fill(name, math.prod(shape), a, b)).view(*shape)
+
+    layers = [M.Qwen3DecoderLayer(c, i) for i in range(c.num_hidden_layers)]
+    for i, l in enumerate(layers):
+        specs.update(fill_module(l, prefix=f"layers.{i}."))
+    rotary, eps = M.Qwen3RotaryEmbedding(c), c.rms_norm_eps
+
+    def rms(name, x):
+        n = M.Qwen3RMSNorm(d, eps)
+        n.weight.copy_(tensor(name, d))
+        return n(x)
+
+    pos = torch.arange(ctx_len + block)
+    states = torch.from_numpy(fill("context", ctx_len * targets * d, -1.0, 1.0)).view(ctx_len, targets * d)
+    main = rms("hidden_norm.weight", states @ tensor("fc.weight", d, targets * d).T)
+    embed, head = tensor("embed", c.vocab_size, d), tensor("head", c.vocab_size, d, lo=-1.0, hi=1.0)
+    anchor = 7
+    x = embed[torch.tensor([anchor] + [dflash_config["mask_token_id"]] * (block - 1))] * dflash_config.get("input_embedding_scale", 1.0)
+    attentions = []
+
+    def attend(l, i, h):
+        window, causal = layer_attention(c, i)
+        attentions.append([window, causal])
+        a, both = l.self_attn, torch.cat([main, h])[None]
+        shape = lambda y: y.view(1, y.shape[1], -1, c.head_dim)
+        q, k, v = a.q_norm(shape(a.q_proj(h[None]))).transpose(1, 2), a.k_norm(shape(a.k_proj(both))).transpose(1, 2), shape(a.v_proj(both)).transpose(1, 2)
+        cos, sin = rotary(both, pos[None])
+        k = M.apply_rotary_pos_emb(k, k, cos, sin)[0]
+        q = M.apply_rotary_pos_emb(q, q, cos[:, ctx_len:], sin[:, ctx_len:])[0]
+        back = pos[ctx_len:, None] - pos[None, :]
+        seen = (back < window if window else torch.ones_like(back, dtype=torch.bool)) & (back >= 0 if causal else torch.ones_like(back, dtype=torch.bool))
+        mask = torch.where(seen, 0.0, float("-inf"))[None, None]
+        o, _ = M.eager_attention_forward(a, q, k, v, mask, scaling=a.scaling, dropout=0.0)
+        return a.o_proj(o.reshape(1, block, -1))[0]
+
+    def between(name, h, body):
+        taps, group = dflash_config.get("conv_kernel_size"), dflash_config.get("conv_group_size")
+        if not taps:
+            return body(h)
+        w = (h @ tensor(f"{name}.kernel_projection.weight", 2 * taps * d // group, d).T).view(block, 2, taps, d // group)
+        base = tensor(f"{name}.base_kernel", 2, taps, d, lo=-0.5, hi=1.0)
+        side = lambda y, s: conv(y, w[:, s], base[s], block, d // group, group, taps)
+        return side(body(side(h, 0)), 1)
+
+    for i, l in enumerate(layers):
+        x = x + between(f"layers.{i}.attention_conv", l.input_layernorm(x), lambda h: attend(l, i, h))
+        x = x + between(f"layers.{i}.mlp_conv", l.post_attention_layernorm(x), l.mlp)
+    first = 0 if dflash_config.get("sample_from_anchor") else 1
+    h = rms("norm.weight", x)[first:]
+    logits = h @ head.T * dflash_config.get("output_multiplier", 1.0)
+    if cap := dflash_config.get("final_logit_softcapping"):
+        logits = cap * torch.tanh(logits / cap)
+    extra = {"config": config, "layer_attentions": attentions, "context": ctx_len, "anchor": anchor}
+    if top:
+        rank = dflash_config["selector_rank"]
+        unary, cand = logits.topk(top)
+        p, s = (tensor(f"candidate_selector.{n}_codebook", c.vocab_size, rank, lo=-1.0, hi=1.0) for n in ("predecessor", "successor"))
+        proj = h @ tensor("candidate_selector.hidden_projection.weight", rank, d).T
+        edges = score(p, s, cand[None], unary[None], proj[None], torch.tensor([anchor]), top)[0]
+        at, tokens = 0, []
+        for j in range(len(h)):
+            at = int(edges[j, at].argmax())
+            tokens.append(int(cand[j, at]))
+        extra |= {"candidates": cand.tolist(), "scores": [float(v) for v in edges.reshape(-1)]}
+    else:
+        tokens = logits.argmax(-1).tolist()
+    write(case, what, "Qwen3's layers with vLLM's qwen3_dflash.py and qwen3_dflash2.py", d, specs, logits, extra | {"tokens_drafted": tokens})
+
+
+def muse_glimmer_assistant():
+    """A block drafter by the class its release is made for (transformers' MuseGlimmerAssistantModel), its cache driven as its candidate generator drives it: a first
+    block on a context longer than the window, then a second one after 3 more positions, whose logits are the ones written."""
+    from transformers.cache_utils import DFlashCache
+    from transformers.models.muse_glimmer_assistant import modeling_muse_glimmer_assistant as M
+    from transformers.models.muse_glimmer_assistant.configuration_muse_glimmer_assistant import MuseGlimmerAssistantConfig
+
+    config = dict(architectures=["MuseGlimmerAssistantModel"], model_type="muse_glimmer_assistant", hidden_size=32, intermediate_size=48, num_hidden_layers=2,
+                  num_attention_heads=4, num_key_value_heads=2, head_dim=8, rms_norm_eps=1e-5, hidden_act="silu", max_position_embeddings=4096,
+                  rope_parameters={"rope_type": "default", "rope_theta": 500000.0}, sliding_window=8, layer_types=["sliding_attention"] * 2, block_size=6,
+                  mask_token_id=60, target_layer_ids=[0, 2, 5])
+    c = MuseGlimmerAssistantConfig(**{k: v for k, v in config.items() if k not in ("architectures", "model_type")})
+    c._attn_implementation = "eager"
+    m = M.MuseGlimmerAssistantModel(c).float().eval()
+    specs = fill_module(m)
+    d, block, vocab, first, ctx_len, targets, anchor = c.hidden_size, c.block_size, 61, 12, 15, len(c.target_layer_ids), 7
+
+    def tensor(name, *shape, lo=None, hi=None):
+        a, b = ranges(name, list(shape)) if lo is None else (lo, hi)
+        specs[name] = {"shape": list(shape), "lo": a, "hi": b}
+        return torch.from_numpy(fill(name, math.prod(shape), a, b)).view(*shape)
+
+    embed, head = tensor("embed", vocab, d), tensor("head", vocab, d, lo=-1.0, hi=1.0)
+    states = torch.from_numpy(fill("context", ctx_len * targets * d, -1.0, 1.0)).view(1, ctx_len, targets * d)
+    cache = DFlashCache(config=c)
+    cache.activate_past_recording()
+
+    def run(at, to, last):
+        cache.set_previous_accepted_tokens(to - at)
+        x = embed[torch.tensor([last] + [c.mask_token_id] * (block - 1))][None]
+        h = m(noise_embeds=x, context_hidden_states=states[:, at:to], position_ids=torch.arange(at, to + block)[None], attention_mask=torch.ones(1, to + block), past_key_values=cache)
+        return (h.last_hidden_state[0, 1:] @ head.T)
+
+    alone = run(0, first, 5)
+    cache.crop(-block)
+    logits = run(first, ctx_len, anchor)
+    write("muse_glimmer_assistant", "a DFlash drafter by its release's own class at reduced widths: a block of 6, a window of 8 on either side, 15 positions of context in two passes",
+          "transformers' modeling_muse_glimmer_assistant.py", d, specs, logits,
+          {"config": config, "context": ctx_len, "anchor": anchor, "tokens_drafted": logits.argmax(-1).tolist(), "first_context": first, "first_anchor": 5,
+           "first_output": [float(v) for v in alone.reshape(-1)]})
+
+
+def dflash_layers():
+    """Each layer's window and causality as vLLM's rule reads them from the forms the releases' configs have: no tensors, the configs and the answers."""
+    from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+
+    layer_attention, _ = vllm_functions("vllm/model_executor/models/qwen3_dflash.py", ["_resolve_layer_attention", "_dflash_layer_causal"])
+    full, slide = "full_attention", "sliding_attention"
+    forms = [
+        (dict(is_causal=False, sliding_window=32, use_sliding_window=True, max_window_layers=3, layer_types=[slide] * 3), {}),
+        (dict(), dict(use_swa=True, swa_window_size=64)),
+        (dict(sliding_window=32, use_sliding_window=True, layer_types=[slide, slide, full]), {}),
+        (dict(layer_types=[full] * 3), {}),
+        (dict(sliding_window=32, use_sliding_window=True, max_window_layers=1), {}),
+        (dict(layer_types=[full] * 3), dict(causal=True)),
+        (dict(is_causal=True, sliding_window=32, use_sliding_window=True, layer_types=[slide, full, full]), dict(causal=False)),
+        (dict(sliding_window=32, use_sliding_window=True, layer_types=[full, slide, full]), dict(use_swa=True, swa_window_size=16)),
+    ]
+    out = []
+    for keys, nested in forms:
+        c = Qwen3Config(num_hidden_layers=3, dflash_config=nested, **keys)
+        out.append({"config": keys, "dflash_config": nested, "layers": [list(layer_attention(c, i)) for i in range(3)]})
+        print(out[-1])
+    with open(os.path.join(HERE, "dflash_layers.json"), "w") as f:
+        json.dump({"what": "a DFlash drafter's layers: [window, causal] by vLLM's _resolve_layer_attention", "forms": out}, f, indent=1)
+        f.write("\n")
+
+
 CASES = {
+    "dflash_layers": dflash_layers,
+    "muse_glimmer_assistant": muse_glimmer_assistant,
+    "dflash2": lambda: dflash(
+        "dflash2", "a DFlash2 drafter at reduced widths: a block of 6 filled in, no layer causal, a window of 8, convolutions of 2 taps, 5 candidates of rank 4",
+        dict(block_size=6, mask_token_id=60, target_layer_ids=[0, 2, 5], conv_kernel_size=2, conv_group_size=8, selector_rank=4, selector_top_k=5),
+        is_causal=False, sliding_window=8, use_sliding_window=True, max_window_layers=2, layer_types=["sliding_attention"] * 2),
+    "dflash": lambda: dflash(
+        "dflash", "a DFlash drafter at reduced widths: a block of 4 whose every row guesses the next token, a causal layer with a window of 6 and a full one, scales",
+        dict(block_size=4, mask_token_id=60, target_layer_ids=[3], sample_from_anchor=True, input_embedding_scale=2.0, output_multiplier=0.5,
+             final_logit_softcapping=3.0),
+        sliding_window=6, use_sliding_window=True, max_window_layers=0, layer_types=["sliding_attention", "full_attention"]),
     "dsv4_model": dsv4_model,
     "glm53_model": glm53_model,
     "glm53flash_model": glm53flash_model,

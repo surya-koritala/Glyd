@@ -1,0 +1,162 @@
+//! `glyd-engine blockdraftcheck [--plant conv|walk]`: a block draft model's kernels (kernels/block_draft.cu) against the CPU reference's definitions
+//! (src/runtime/reference/mtp.rs) on made-up values: the convolutions of both sides at several widths, taps, groups and counts of rows (blocks of a pass one after
+//! another, the last one cut short), each value bf16 of the reference's sum or the one beside it; and the tokens chosen among pairs, with every candidate's
+//! score. `--plant conv` gives the kernel the other side of the weights and `--plant walk` another token before the first row: each must fail.
+
+use crate::dev::{Buf, Dev};
+use crate::ffi::{err, Result};
+use crate::kern::{Kern, KernBlockDraft, TOPK};
+use crate::runtime::kinds::{BlockConv, PairPick};
+use crate::runtime::reference::mtp::{block_conv, pair_scores};
+use crate::runtime::reference::Params;
+
+/// The largest difference of a value from the reference's, in units of bf16's last place at it: a rounding of a sum that differs in its last fp32 places.
+const ULPS: f32 = 1.0;
+/// The largest difference of a score, relative to the largest term's size: sums of up to a rank's products in another order.
+const SCORE: f32 = 1e-5;
+
+fn bf16(x: f32) -> f32 {
+    f32::from_bits((x.to_bits().wrapping_add(0x7fff + ((x.to_bits() >> 16) & 1))) & 0xffff_0000)
+}
+
+fn words(v: &[f32]) -> Vec<u16> {
+    v.iter().map(|x| (x.to_bits() >> 16) as u16).collect()
+}
+
+/// Values of about `size`, bf16, from a seed.
+struct Values(u64);
+
+impl Values {
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    }
+
+    fn some(&mut self, n: usize, size: f32) -> Vec<f32> {
+        (0..n).map(|_| bf16(self.next() * size)).collect()
+    }
+}
+
+fn held(v: &[f32]) -> Result<Buf> {
+    let b = Buf::new(2 * v.len())?;
+    b.write(0, &words(v))?;
+    Ok(b)
+}
+
+/// One form of the convolutions, both sides over `n` rows of blocks of `block`: the largest difference in units of the last place, and how many values differ.
+fn conv(dev: &Dev, k: &KernBlockDraft, r: &mut Values, c: BlockConv, (d, n, block): (usize, usize, usize), plant: bool) -> Result<(f32, usize)> {
+    let x: Vec<f32> = r.some(n * d, 2.0);
+    let base = r.some(2 * c.taps * d, 1.0);
+    let width = 2 * c.taps * d / c.group;
+    let own = r.some(n * width, 0.5);
+    let (gx, gb, gw, gy) = (held(&x)?, held(&base)?, held(&own)?, Buf::zeroed(2 * n * d)?);
+    let (mut worst, mut apart) = (0f32, 0usize);
+    for side in 0..2 {
+        let given = if plant { 1 - side } else { side };
+        // SAFETY: live buffers of the sizes the kernel reads and writes; the stream is synchronized before they are read.
+        unsafe { k.conv(dev.stream, &c, given, (gx.ptr, gw.ptr, gb.ptr), gy.ptr, n, d, block)? };
+        dev.sync()?;
+        let mut got = vec![0u16; n * d];
+        gy.read(0, &mut got)?;
+        for at in (0..n).step_by(block) {
+            let rows = |v: &[f32], w: usize| v[at * w..n.min(at + block) * w].chunks(w).map(<[f32]>::to_vec).collect::<Vec<_>>();
+            let want = block_conv(&c, &base, side, &rows(&own, width), &rows(&x, d))?;
+            for (t, row) in want.iter().enumerate() {
+                for (i, &w) in row.iter().enumerate() {
+                    let g = f32::from_bits((got[(at + t) * d + i] as u32) << 16);
+                    let w = bf16(w);
+                    // (a value near zero is the difference of larger terms: the last place of the terms' size, 2^-8 of a sixteenth)
+                    let place = f32::from_bits((w.abs().max(0.0625).to_bits() & 0x7f80_0000).wrapping_sub(7 << 23));
+                    apart += (g != w) as usize;
+                    worst = worst.max((g - w).abs() / place);
+                }
+            }
+        }
+    }
+    Ok((worst, apart))
+}
+
+/// One form of the choice among pairs over `rows` rows of `vocab` logits: the largest relative difference of a score, whether every token is the reference's,
+/// and in how many rows it is not the row's largest logit.
+fn pairs(dev: &Dev, kern: &Kern, k: &KernBlockDraft, r: &mut Values, p: PairPick, (vocab, rows): (usize, usize), plant: bool) -> Result<(f32, bool, usize)> {
+    let logits: Vec<f32> = (0..rows * vocab).map(|_| 4.0 * r.next()).collect();
+    let (h, before, after) = (r.some(rows * p.rank, 1.0), r.some(vocab * p.rank, 0.5), r.some(vocab * p.rank, 0.5));
+    let last = 7u32;
+    let gl = Buf::new(4 * logits.len())?;
+    gl.write(0, &logits)?;
+    let (cand, val) = (Buf::zeroed(4 * rows * TOPK)?, Buf::zeroed(4 * rows * TOPK)?);
+    let (gh, gb, ga) = (held(&h)?, held(&before)?, held(&after)?);
+    let (out, scores) = (Buf::zeroed(4 * rows)?, Buf::zeroed(4 * rows * p.top)?);
+    // SAFETY: live buffers of the sizes the kernels read and write; the stream is synchronized before they are read.
+    unsafe {
+        kern.topk_rows(dev.stream, gl.ptr, vocab as i32, rows as u32, cand.ptr, val.ptr)?;
+        let from = if plant { last + 1 } else { last };
+        k.pairs(dev.stream, &p, (cand.ptr, val.ptr), gh.ptr, (gb.ptr, ga.ptr, vocab), from, rows, (out.ptr, scores.ptr))?;
+    }
+    dev.sync()?;
+    let (mut gt, mut gs, mut gc) = (vec![0i32; rows], vec![0f32; rows * p.top], vec![0i32; rows * TOPK]);
+    out.read(0, &mut gt)?;
+    scores.read(0, &mut gs)?;
+    cand.read(0, &mut gc)?;
+    // (the reference projects a state: the projection here is the identity)
+    let one: Vec<f32> = (0..p.rank * p.rank).map(|i| (i % (p.rank + 1) == 0) as u8 as f32).collect();
+    let mut w = Params::new();
+    w.put("pair_hidden", &[p.rank, p.rank], one);
+    w.put("pair_before", &[vocab, p.rank], before);
+    w.put("pair_after", &[vocab, p.rank], after);
+    let (mut worst, mut same, mut moved, mut prev) = (0f32, true, 0usize, last);
+    for j in 0..rows {
+        let want = pair_scores(&p, &w, &h[j * p.rank..][..p.rank], prev, &logits[j * vocab..][..vocab])?;
+        let mut best = 0;
+        for c in 0..p.top {
+            let t = gc[j * TOPK + c] as usize;
+            worst = worst.max((gs[j * p.top + c] - want[t]).abs() / want[t].abs().max(1.0));
+            if want[t] > want[gc[j * TOPK + best] as usize] {
+                best = c;
+            }
+        }
+        prev = gc[j * TOPK + best] as u32;
+        same &= gt[j] == prev as i32;
+        moved += (best > 0) as usize;
+    }
+    // (a score of a token that is no candidate is minus infinity in the reference, so a candidate list that is not its own fails above)
+    Ok((worst, same, moved))
+}
+
+/// The check: whether every line passed.
+pub fn run(a: &crate::args::Args) -> Result<bool> {
+    let plant = match a.flag("plant") {
+        None => (false, false),
+        Some("conv") => (true, false),
+        Some("walk") => (false, true),
+        Some(p) => return err(format!("--plant {p}: conv or walk")),
+    };
+    let dev = Dev::new(0)?;
+    let (kern, k) = (Kern::load(&dev)?, KernBlockDraft::load(&dev)?);
+    let mut r = Values(0x2026_1225_0000_0002);
+    let mut ok = true;
+    for (taps, group, d, n, block) in [(2, 16, 6656, 16, 16), (2, 16, 6656, 40, 16), (1, 8, 1024, 5, 8), (3, 32, 4096, 16, 16), (4, 16, 1040, 9, 4)] {
+        let (worst, apart) = conv(&dev, &k, &mut r, BlockConv { taps, group }, (d, n, block), plant.0)?;
+        let good = worst <= ULPS;
+        ok &= good;
+        println!(
+            "{} the convolutions, {taps} taps in groups of {group}, {n} rows of {d} in blocks of {block}: {apart} of {} values not the reference's bits, the farthest {worst:.2} units of the last place apart (at most {ULPS})",
+            if good { "ok  " } else { "FAIL" },
+            2 * n * d
+        );
+    }
+    for (rank, top, vocab, rows) in [(256, 16, 202_048, 15), (64, 16, 4096, 15), (40, 5, 4096, 7), (512, 64, 32_768, 4)] {
+        let (worst, same, moved) = pairs(&dev, &kern, &k, &mut r, PairPick { rank, top }, (vocab, rows), plant.1)?;
+        let good = worst <= SCORE && same && moved > 0;
+        ok &= good;
+        println!(
+            "{} the choice among pairs, {top} candidates at rank {rank}, {rows} rows of {vocab}: {} the reference's, {moved} of them not their row's largest logit, the farthest score {worst:.1e} apart (at most {SCORE:.0e})",
+            if good { "ok  " } else { "FAIL" },
+            if same { "every token" } else { "NOT every token" }
+        );
+    }
+    println!("{} blockdraftcheck", if ok { "PASS" } else { "FAIL" });
+    Ok(ok)
+}
