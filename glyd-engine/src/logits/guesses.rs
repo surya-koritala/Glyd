@@ -1174,11 +1174,11 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         fails += guessed_to_the_end(case, &mut e, users, k, [own_bits, exact])?;
         drop(e);
         if let (By::Head(_), Some(dir)) = (who, dir) {
-            fails += head_is_counted(case, dir, &o)?;
+            fails += head_is_counted(case, dir, &o)? + head_past_its_room(case, dir, &o)? + super::busy::left_by_many_and_back_for_few(case, dir, &o)?;
             fails += if KEYLESS.contains(&case) {
                 assistant::as_in_its_rounds(case, &dir.join("plain"), &o)?
             } else {
-                head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)? + head_past_its_room(case, dir, &o)?
+                head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)?
             };
         }
     }

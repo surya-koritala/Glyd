@@ -15,6 +15,7 @@
 mod agreeing;
 mod alone;
 mod assistant;
+mod busy;
 mod exact;
 mod guess_room;
 mod guesses;
