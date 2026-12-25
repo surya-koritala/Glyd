@@ -15,7 +15,8 @@ const STEPS: usize = 12;
 /// row (`Dyn::head_astray`): the first guesses are to be the same all the same, and some of the later ones others, or the check could not see such a fault. How many failed.
 ///
 /// A block draft model makes `most` guesses of a sequence's whole block: the planted fault puts each block behind the context of another sequence, which is to show at any place. It runs three times
-/// (`Passes`): with as many blocks in a pass as have the bits they have alone, here one, then with several (`Dyn::hold_rows`), and with the passes that the engine takes itself.
+/// (`Passes`): with as many blocks in a pass as have the bits they have alone, here one, then with several (`Dyn::hold_rows`), and with all of them in one pass, as the engine takes them: there too each row is
+/// first given the bits it has alone (`Dyn::rows_as_alone`), then the engine's own (`Otherwise`).
 pub(super) fn guesses_as_alone(case: &str, dir: &Path, o: &DynOpts, most: usize) -> Result<usize> {
     let blocks = super::BLOCK_CASES.contains(&case);
     let passes: &[Passes] = if blocks { &[Passes::Own, Passes::More, Passes::Wide] } else { &[Passes::Own] };
@@ -29,9 +30,31 @@ enum Passes {
     Own,
     /// Of more rows, each row's bits still its own (`Dyn::hold_rows`).
     More,
-    /// Of all the blocks that the engine takes at once. Its rows may have other bits than alone, so of two guesses with nearly the same score now and then the other one is taken: the others than alone are to be
-    /// a tenth of those with the planted fault at the most.
+    /// Of all the blocks that the engine takes at once.
     Wide,
+}
+
+/// The guesses of a block draft model that are others than those of its sequence alone, where nothing but the last bits of the products' sums is another. A guess changes no reply by itself: the model checks each
+/// one, and a worse one is only kept less often.
+#[derive(Default)]
+struct Otherwise {
+    guesses: usize,
+    others: usize,
+    /// How far the first other guess of a block lay behind the sequence's own in the scores of the sequence alone, at the most (infinite where it was no candidate). The guesses after it follow another token, so
+    /// their scores are not to be compared.
+    behind: f32,
+}
+
+impl Otherwise {
+    /// The guesses `a` of a block against `alone`, those of its sequence alone, which had `scores`.
+    fn add(&mut self, a: &[u32], alone: &[u32], scores: &[Vec<(u32, f32)>]) {
+        self.guesses += alone.len();
+        self.others += (0..alone.len()).filter(|&i| a.get(i) != alone.get(i)).count();
+        let Some(first) = (0..alone.len()).find(|&i| a.get(i) != alone.get(i)) else { return };
+        let of = |t: Option<&u32>| scores[first].iter().find(|s| Some(&s.0) == t).map(|s| s.1);
+        let behind = of(alone.get(first)).zip(of(a.get(first))).map_or(f32::INFINITY, |(x, y)| x - y);
+        self.behind = self.behind.max(behind);
+    }
 }
 
 /// `guesses_as_alone` of one engine.
@@ -59,6 +82,7 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
     }
     // (by the place of a guess: how many there were, how many were not those of the sequence alone, how many another when all were asked again, and how many another with the planted fault)
     let mut at = vec![[0usize; 4]; k];
+    let (mut wide, mut rounded) = (Otherwise::default(), Otherwise::default());
     for step in 0..STEPS {
         // (every third step has all the guesses there are for every sequence)
         let ahead: Vec<Vec<u32>> =
@@ -84,12 +108,27 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
                 guesses: if step % 2 == 1 && u == step % SEQS { 1 } else { k },
             })
             .collect();
+        if passes == Passes::Wide {
+            // (the engine's own pass of all the blocks, and each sequence alone with its sums rounded in another order, both against each sequence alone)
+            let all = e.follow(&asks)?;
+            for (q, a) in asks.iter().zip(&all) {
+                let alone = e.follow(std::slice::from_ref(q))?.remove(0);
+                let scores = e.guess_scores(q.guesses)?;
+                e.round_otherwise(true);
+                let other = e.follow(std::slice::from_ref(q));
+                e.round_otherwise(false);
+                wide.add(a, &alone, &scores);
+                rounded.add(&other?.remove(0), &alone, &scores);
+            }
+            e.rows_as_alone(true);
+        }
         let all = e.follow(&asks)?;
         let alone = asks.iter().map(|q| Ok(e.follow(std::slice::from_ref(q))?.remove(0))).collect::<Result<Vec<_>>>()?;
         e.head_astray(true);
         let astray = e.follow(&asks);
         e.head_astray(false);
         let (astray, again) = (astray?, e.follow(&asks)?);
+        e.rows_as_alone(false);
         for (u, q) in asks.iter().enumerate() {
             for (d, n) in at.iter_mut().enumerate().take(q.guesses) {
                 n[0] += 1;
@@ -101,21 +140,34 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
         }
     }
     let shows = if blocks { at.iter().any(|n| n[3] > 0) } else { at[0][3] == 0 && at[1..].iter().any(|n| n[3] > 0) };
-    let sum = |i: usize| at.iter().map(|n| n[i]).sum::<usize>();
-    let as_alone = if passes == Passes::Wide { 10 * sum(1) <= sum(3) } else { sum(1) == 0 };
-    let good = at.iter().all(|n| n[0] > 0 && n[2] == 0) && as_alone && shows;
+    let good = at.iter().all(|n| n[0] > 0 && n[1] == 0 && n[2] == 0) && shows;
     let of = |i: usize| at.iter().map(|n| format!("{} of {}", n[i], n[0])).collect::<Vec<_>>().join(", ");
     println!(
-        "{} {case}: the draft head's guesses for {SEQS} sequences at once over {STEPS} steps{}, at the first place and at each later one: {} others than for each alone{}, {} when asked again; {} with the {} planted, which has \
+        "{} {case}: the draft head's guesses for {SEQS} sequences at once over {STEPS} steps{}, at the first place and at each later one: {} others than for each alone, {} when asked again; {} with the {} planted, which has \
          to show {}",
         if good { "PASS" } else { "FAIL" },
-        e.blocks_a_pass().map_or(String::new(), |n| format!(", {n} whole block{} in a pass of the head, {}", if n == 1 { "" } else { "s" }, if passes == Passes::Wide { "the engine's own passes" } else { "each row's bits its own" })),
+        e.blocks_a_pass().map_or(String::new(), |n| format!(", {n} whole block{} in a pass of the head, each row's bits its own", if n == 1 { "" } else { "s" })),
         of(1),
-        if passes == Passes::Wide { " (of rows with other bits than alone: a tenth of the planted fault's at the most)" } else { "" },
         of(2),
         of(3),
         if blocks { "context of another sequence" } else { "state of another row" },
         if blocks { "at some place" } else { "at a later place and at no first one" }
     );
-    Ok(!good as usize)
+    let mut failed = !good as usize;
+    if passes == Passes::Wide {
+        let near = wide.others <= 2 * rounded.others && (wide.others == 0 || wide.behind <= 2.0 * rounded.behind);
+        println!(
+            "{} {case}: the draft head's guesses for {SEQS} sequences at once by the engine's own products, whole blocks in a pass of the head: {} of {} others than for each alone, the first of a block at most {} behind \
+             in the scores alone; the same sequences alone with their sums rounded in another order: {} of {}, at most {} behind (twice as many and twice as far are allowed)",
+            if near { "PASS" } else { "FAIL" },
+            wide.others,
+            wide.guesses,
+            wide.behind,
+            rounded.others,
+            rounded.guesses,
+            rounded.behind
+        );
+        failed += !near as usize;
+    }
+    Ok(failed)
 }

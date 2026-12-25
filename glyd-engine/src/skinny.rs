@@ -85,6 +85,9 @@ pub struct SkinnyKern {
     /// The rows from which a product of up to `TILE_ROWS` is the tile's, where it takes the matrix: 17 on a GPU class it was measured on, and none on another. GLYD_ENGINE_TILES=N (a development
     /// build's): from N rows, 0 for none.
     tiles_from: usize,
+    /// A check's: every product that the tile takes is the tile's, of however few rows (`SkinnyKern::all_tile`).
+    #[cfg(feature = "dev")]
+    tiles_all: std::cell::Cell<bool>,
     // the split products' sums and counts, and the tile's (`tile_sums`, two for each of `TILE_GROUPS`): never at once, one stream runs them in turn, and each leaves its counts at 0
     parts: crate::dev::Buf,
     done: crate::dev::Buf,
@@ -257,6 +260,8 @@ impl SkinnyKern {
                 tiles!(dev, rowtile1l6, rowtile2l6, rowtile3l6, rowtile4l6),
                 tiles!(dev, rowtile1l4h, rowtile2l4h, rowtile3l4h, rowtile4l4h),
             ],
+            #[cfg(feature = "dev")]
+            tiles_all: Default::default(),
             tiles_from: if known {
                 crate::tune!("GLYD_ENGINE_TILES").and_then(|v| v.parse().ok()).map_or(17, |n: usize| if n == 0 { usize::MAX } else { n.max(17) })
             } else {
@@ -293,6 +298,10 @@ impl SkinnyKern {
 
     /// Whether the engine's products of `m` rows, all of them rows that decode, are the tile's for `w`, which has the few-row products (`chosen`).
     pub fn tiled(&self, w: &Pack, whole: usize, m: usize) -> bool {
+        #[cfg(feature = "dev")]
+        if self.tiles_all.get() && m <= TILE_ROWS {
+            return self.tile_fits(w, whole);
+        }
         (17..=TILE_ROWS).contains(&m) && m >= self.tiles_from && self.tile_fits(w, whole)
     }
 
@@ -300,6 +309,12 @@ impl SkinnyKern {
     #[cfg(feature = "dev")]
     pub fn no_tile(&mut self) {
         self.tiles_from = usize::MAX;
+    }
+
+    /// The products of 16 rows and fewer are the tile's too from now on, or as before again: a check's, for a pass whose sums are rounded in another order and nothing else is changed.
+    #[cfg(feature = "dev")]
+    pub fn all_tile(&self, on: bool) {
+        self.tiles_all.set(on);
     }
 
     /// Whether products of 17 to `TILE_ROWS` rows are the tile's here, where it takes the matrix.

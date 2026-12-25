@@ -2337,6 +2337,18 @@ impl Dyn {
         self.exact_rows_most()
     }
 
+    /// The passes from now on have the products of few rows made in another order of their sums, the shared tile's, or in their own again: a check's, to see what such a change of the last bits does by itself.
+    #[cfg(feature = "dev")]
+    pub(crate) fn round_otherwise(&self, on: bool) {
+        self.skinny.all_tile(on);
+    }
+
+    /// Every pass from now on gives each row the bits it has alone, of however many rows that decode it is (`Dyn::lin_exact`), or as before again: a check's.
+    #[cfg(feature = "dev")]
+    pub(crate) fn rows_as_alone(&self, on: bool) {
+        self.exact_pass.set(on);
+    }
+
     /// The most rows of a step with guesses of the draft head (`guess_rows`): of a dense model as many as this GPU takes as few, with a block draft model a block for each sequence.
     pub(super) fn guess_rows_most(&self) -> usize {
         self.few_rows().guessed(self.has_experts(), self.head_in_blocks()).min(self.chunk)

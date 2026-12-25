@@ -647,6 +647,33 @@ impl Dyn {
         self.mark("draft head: the context's keys")
     }
 
+    /// The candidates of each of the last pass's first `rows` guessing rows with their scores; of a drafter that takes its largest logit, every token with its own.
+    fn block_scores(&self, dr: &Draft, rows: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+        let Some(p) = front(&dr.p.d).and_then(|f| f.3) else {
+            return (0..rows)
+                .map(|j| {
+                    let mut w = vec![0f32; dr.p.d.vocab];
+                    dr.p.logits.read(j, &mut w)?;
+                    Ok(w.into_iter().enumerate().map(|(t, x)| (t as u32, x)).collect())
+                })
+                .collect();
+        };
+        let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
+        let (mut cand, mut scores) = (vec![0i32; rows * TOPK], vec![0f32; rows * p.pick.top]);
+        kb.cand.read(0, &mut cand)?;
+        kb.scores.read(0, &mut scores)?;
+        let skip = left_out(kb);
+        let row = |j: usize| cand[j * TOPK + skip..].iter().map(|&c| c as u32).zip(scores[j * p.pick.top..][..p.pick.top].iter().copied()).collect();
+        Ok((0..rows).map(row).collect())
+    }
+
+    /// `block_scores` of the first `rows` guesses of the last pass that followed a step, for a check.
+    #[cfg(feature = "dev")]
+    pub(crate) fn guess_scores(&self, rows: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+        let dr = self.draft.as_ref().ok_or_else(|| Error("the scores of no draft head".into()))?;
+        self.block_scores(dr, rows)
+    }
+
     /// The first `k` guesses of the block drafter `dr` after `last`, the token after the cache's `self.n`: one pass of the block, its rows reading the context
     /// before them and each other (`Dyn::both`; a causal layer's in order), then its tokens' choice. With `seen`, what a check reads of them.
     pub(super) fn flash_drafts(&self, dr: &Draft, last: u32, k: usize, seen: Option<&mut Seen>) -> Result<Vec<u32>> {
@@ -689,13 +716,8 @@ impl Dyn {
                 dr.p.logits.read(j, &mut w)?;
                 seen.logits.push(w);
             }
-            if let Some(p) = pairs {
-                let (mut cand, mut scores) = (vec![0i32; rows * TOPK], vec![0f32; rows * p.pick.top]);
-                kb.cand.read(0, &mut cand)?;
-                kb.scores.read(0, &mut scores)?;
-                let skip = left_out(kb);
-                let row = |j: usize| cand[j * TOPK + skip..].iter().map(|&c| c as u32).zip(scores[j * p.pick.top..][..p.pick.top].iter().copied()).collect();
-                seen.scores = (0..rows).map(row).collect();
+            if pairs.is_some() {
+                seen.scores = self.block_scores(dr, rows)?;
             }
         }
         Ok(out[..k].to_vec())
