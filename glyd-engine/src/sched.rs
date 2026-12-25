@@ -3793,6 +3793,8 @@ impl<B: ModelStep> Sched<B> {
             s.published = 0;
             s.chain = block_root(s.salt);
             s.head_names = None;
+            // (as `unrun` has it)
+            s.ahead = Default::default();
             s.prefilling = true;
             self.replays(&mut s);
             s.resumed.fetch_add(1, Relaxed);
