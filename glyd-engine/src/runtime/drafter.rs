@@ -3,7 +3,7 @@
 //!
 //! It is a draft head like DSpark's (`kinds::DSpark`), with DFlash's parts (`kinds::DFlash`): it reads the hidden states that model leaves after some of its
 //! layers, drafts a block of tokens in one pass, and takes that model's embedding and head, of which it holds neither. So its description is an `MtpHead`
-//! and the names of its tensors, and it is only made beside the model's own: alone, such a checkpoint is refused (`describe::DFLASH_DRAFTER_NOT_DESCRIBED`).
+//! and the names of its tensors, and it is only made beside the model's own: alone, such a checkpoint is refused (`describe::block_drafter_alone`).
 //!
 //! Its layers are Qwen3's (an attention with normed queries and keys, a gated MLP), read by the builder of that kind. Which layers have a window and in
 //! which a row of the block reads the rows after it is said by several keys in the releases, in the order `layer_attentions` gives.

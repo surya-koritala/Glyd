@@ -1601,6 +1601,8 @@ fn read_at_least(d: &ModelDesc) -> Vec<(usize, usize)> {
                 Op::ShortConv { w, d, taps, .. } => v.push((w, d * taps)),
                 Op::ConvRes { w, d, taps, .. } | Op::ConvDyn { w, d, taps, .. } => v.push((w, d * taps)),
                 Op::HeadClip { w: Some(w), heads, dim, .. } => v.push((w, heads * dim)),
+                // (a block draft model's convolutions: a weight a tap and a value of the state, both sides' in one tensor)
+                Op::BlockConv { conv, base, .. } => v.push((base, 2 * conv.taps * d.hidden)),
                 // (a latent attention's queries' scale by position, a value a head; its indexer's, a value an index head, and the weight and bias of the
                 // norm its queries read the layer's input through, as wide as the model)
                 Op::Mla(ref a) => {

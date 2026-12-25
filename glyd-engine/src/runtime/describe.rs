@@ -996,9 +996,9 @@ fn described_as(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Desc
     if c.arch == "DSparkDraftModel" {
         return err(format!("{}: {DSPARK_DRAFTER_NOT_DESCRIBED}", c.model_type));
     }
-    // (a DFlash draft model released apart from the model it drafts for (Nanbeige4.3-3B-Dflash2's, its config of the `qwen3` type): refused by name)
-    if c.arch == "DFlash2DraftModel" {
-        return err(format!("{}: {DFLASH_DRAFTER_NOT_DESCRIBED}", c.model_type));
+    // (a block draft model released apart from the model it drafts for, whatever type its config names: refused by its class)
+    if super::drafter::is_block_drafter(c) {
+        return err(block_drafter_alone(&c.model_type, &c.arch));
     }
     // (the Kimi-K3 layout by its text model's, not the wrapper's release name: Kimi-K3's wrapper is `kimi_k3`, Kimi-K3.1's `kimi_k31`)
     if c.nested && c.text_type == "kimi_linear" {
@@ -2099,14 +2099,16 @@ pub const DSPARK_DRAFTER_NOT_DESCRIBED: &str = "a DSpark draft model released ap
      embedding and no head of its own; a description holds a DSpark drafter as the draft head of the model it drafts for, inside that model's \
      checkpoint (DeepSeek-V4's), and none apart from it yet";
 
-/// The refusal of a DFlash draft model released as a checkpoint of its own (`DFlash2DraftModel`: Nanbeige4.3-3B-Dflash2, its config of the `qwen3` type):
-/// llama.cpp runs one only beside the model it drafts for (`draft-dflash`, `draft-dflash2`), denoising a block of `block_size` positions at once with
-/// attention that is not causal, from that model's hidden states at the layers `dflash_config.target_layer_ids` (its `fc` reads them side by side) and
-/// that model's embedding and head, of which it holds neither.
-pub const DFLASH_DRAFTER_NOT_DESCRIBED: &str = "a DFlash draft model released apart from the model it drafts for (DFlash2DraftModel): it drafts a block \
-     of `block_size` tokens at once from that model's hidden states at the layers `dflash_config.target_layer_ids`, with attention that is not causal, \
-     and holds no embedding and no head of its own; it runs only beside the model it drafts for, as speculative decoding, which no description \
-     holds yet: run the model it drafts for";
+/// The refusal of a block draft model asked to run alone (`runtime::drafter::CLASSES`, `arch` its class, `model_type` its config's): it denoises a block of
+/// `block_size` positions at once with attention that is not causal, from its model's hidden states at the layers `dflash_config.target_layer_ids`, side by
+/// side, and reads that model's embedding and head.
+pub fn block_drafter_alone(model_type: &str, arch: &str) -> String {
+    format!(
+        "{model_type}: a block draft model released apart from the model it drafts for ({arch}): it drafts a block of `block_size` tokens at once from that \
+         model's hidden states, with attention that is not causal, and reads that model's embedding and head; it runs only beside the model it drafts \
+         for, not alone: run the model it drafts for"
+    )
+}
 
 /// DASH sparse attention's settings (`sparse_attention_config` of Unlimited OCR's second release) for a model of `layers` layers of heads of `hd`: the
 /// attention's rotary, each layer's router (`kinds::Dash`) and the local window in positions. Read as the family's two readers read them (vLLM's
