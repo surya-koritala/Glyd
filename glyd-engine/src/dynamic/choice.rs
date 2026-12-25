@@ -11,9 +11,9 @@ use crate::ffi::Result;
 pub(super) enum Way {
     /// The tile of 1 to 16 rows on Hopper (`SkinnyKern::first`).
     First,
-    /// The tile of 17 to 64 rows that decode, on Ada (`SkinnyKern::tile`).
+    /// The tile of 17 to 64 rows that decode, on Ada (`SkinnyKern::tile`); on Hopper, of any so many, where it is asked for (`dense_hopper::Steps`).
     Tile,
-    /// Hopper's of 17 to 64 rows that decode (`DenseHopper::run_step`).
+    /// Hopper's of 17 to 64 rows (`DenseHopper::run_step`), where it is asked for.
     Step,
     /// The few-row products (`SkinnyKern::gemv`).
     Few,
@@ -76,7 +76,7 @@ pub(super) fn head_by_tile(first: bool, sliced: bool) -> bool {
 }
 
 /// Whether a head's `m` rows are the library's product all at once, by one of its kernels at every number of them (`fold::linear_wide_alike`): where Hopper's own product makes the rows of a step past 16
-/// (`steps`), which writes no floats, and a row's bits are not to turn on how many such rows there are (`same`). `sliced`: in launches of 16 rows by their own tile (GLYD_ENGINE_HEAD_SLICES=1, a development build's).
+/// (`steps`), which is not the head's, and a row's bits are not to turn on how many such rows there are (`same`). `sliced`: in launches of 16 rows by their own tile (GLYD_ENGINE_HEAD_SLICES=1, a development build's).
 pub(super) fn head_at_once(m: usize, same: bool, steps: bool, sliced: bool) -> bool {
     same && steps && !sliced && (EXACT_ROWS + 1..=crate::fold::WIDE_ROWS as usize).contains(&m)
 }
@@ -84,6 +84,7 @@ pub(super) fn head_at_once(m: usize, same: bool, steps: bool, sliced: bool) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dense_hopper::Steps;
     use crate::experts_core::{self, Form};
     use crate::{dense_hopper, experts_hopper, fold, skinny};
     use glyd_gpu::pack::{INT4H_TAG, INT4_TAG, INT5_TAG, INT6_TAG};
@@ -109,14 +110,15 @@ mod tests {
     const LAYOUTS: [Option<u32>; 5] = [Some(INT4_TAG), Some(INT5_TAG), Some(INT6_TAG), Some(INT4H_TAG), None];
 
     /// What a pass is of (rows that decode, or a prompt's), and what the model says: whether it has experts, and whether its products of a few rows are the engine's on a GPU nobody measured
-    /// (`ModelDesc::few_rows_as_before`).
+    /// (`ModelDesc::few_rows_as_before`); and which kernels a whole Hopper GPU's steps past 16 rows are to have.
     #[derive(Clone, Copy, Debug)]
     struct Pass {
         step: bool,
         experts: bool,
         before: bool,
+        steps: Steps,
     }
-    const STEP: Pass = Pass { step: true, experts: false, before: false };
+    const STEP: Pass = Pass { step: true, experts: false, before: false, steps: Steps::Library };
     const PROMPT: Pass = Pass { step: false, ..STEP };
     const EXPERTS: Pass = Pass { experts: true, ..STEP };
     const BEFORE: Pass = Pass { before: true, ..STEP };
@@ -138,15 +140,21 @@ mod tests {
             Some(INT6_TAG) => fold::Unpacker::Int6,
             Some(_) => fold::Unpacker::Int4H(16),
         };
-        way(m, if pass.step { m } else { 0 }, |ask| {
+        // (`Dyn::first_takes` at a row, and a step's rows past 16)
+        let shaped = blocks && first && skinny::first_shape(rows, cols);
+        let steps = if many { pass.steps } else { Steps::Library };
+        // (`Dyn::as_a_step`: where Hopper's are asked for, a prompt's pass of so few rows too)
+        let past = (pass.step || steps != Steps::Library) && (EXACT_ROWS + 1..=dense_hopper::STEP_ROWS).contains(&m);
+        let slices = past && shaped && steps == Steps::First;
+        way(m, if pass.step || slices { m } else { 0 }, |ask| {
             Ok(match ask {
-                Ask::First => m <= skinny::FIRST_ROWS && blocks && first && skinny::first_shape(rows, cols),
-                Ask::Tile => pass.step && known && (EXACT_ROWS + 1..=skinny::TILE_ROWS).contains(&m) && few(1),
-                Ask::Step => pass.step && blocks && many && (EXACT_ROWS + 1..=dense_hopper::STEP_ROWS).contains(&m) && dense_hopper::step_shape(rows, cols),
+                Ask::First => m <= skinny::FIRST_ROWS && shaped,
+                Ask::Tile => past && (known && few(1) || steps == Steps::Shared && shaped),
+                Ask::Step => past && blocks && steps == Steps::Own && dense_hopper::step_shape(rows, cols),
                 Ask::Few => few(m),
                 Ask::Lags => skinny::lagging(rows, cols, m, sms),
                 // (a model in the 12-bit layout has no product of its own at 17 to 64 rows: `Dyn::few_rows_most`)
-                Ask::Same => m <= if pass.experts || !blocks || !(known || many) { EXACT_ROWS } else { skinny::TILE_ROWS },
+                Ask::Same => m <= if pass.experts || !blocks || !(known || steps != Steps::Library) { EXACT_ROWS } else { skinny::TILE_ROWS } || slices,
                 Ask::Many => many && dense_hopper::enough(rows, cols, m, !blocks),
                 Ask::Decoded => !(blocks && many) && m > 64 && super::super::decodes_by(m, !blocks, super::super::unpacks_from(code, unpacker), &route)?,
             })
@@ -161,17 +169,25 @@ mod tests {
         use Way::*;
         const M: [usize; 13] = [1, 16, 17, 64, 65, 128, 255, 256, 512, 1024, 2048, 4096, 8192];
         let row = |layout, shape, pass| M.map(|m| of(H100, layout, shape, m, pass));
+        // (17 to 64 rows of a step or of a prompt: the library's, and what each of the others is where it is asked for)
+        let ways = [(Steps::Library, Library), (Steps::Own, Step), (Steps::Shared, Tile), (Steps::First, Sixteens)];
         for layout in &LAYOUTS[..4] {
-            for pass in [STEP, EXPERTS, BEFORE] {
-                assert_eq!(row(*layout, (30720, 3840), pass), [First, First, Step, Step, Many, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
-                assert_eq!(row(*layout, (3840, 4096), pass), [First, First, Step, Step, Library, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
+            for (steps, by) in ways {
+                for pass in [STEP, EXPERTS, BEFORE, PROMPT].map(|p| Pass { steps, ..p }) {
+                    assert_eq!(row(*layout, (30720, 3840), pass), [First, First, by, by, Many, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
+                    assert_eq!(row(*layout, (3840, 4096), pass), [First, First, by, by, Library, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
+                }
             }
-            // (a prompt's 17 to 64 rows have no kernel of their own there: the library's)
-            assert_eq!(row(*layout, (30720, 3840), PROMPT), [First, First, Library, Library, Many, Many, Many, Many, Many, Many, Many, Many, Many]);
             let small = |few| [Library, Library, few, few, Library, Library, Library, Library, Library, Many, Many, Many, Many];
-            assert_eq!(row(*layout, (512, 4096), STEP), small(Sixteens));
+            assert_eq!(row(*layout, (512, 4096), STEP), small(Library));
+            for (steps, _) in &ways[1..] {
+                assert_eq!(row(*layout, (512, 4096), Pass { steps: *steps, ..STEP }), small(Sixteens));
+            }
             assert_eq!(row(*layout, (512, 4096), EXPERTS), small(Library));
-            assert_eq!(row(*layout, (512, 4096), PROMPT), small(Library));
+            // (a prompt's rows by a matrix that none of them takes: the library's, all at once)
+            for (steps, _) in ways {
+                assert_eq!(row(*layout, (512, 4096), Pass { steps, ..PROMPT }), small(Library));
+            }
         }
         // (the 12-bit layout: Hopper's from 129 rows on, or as many as have the work, and the library's below)
         for (shape, at) in [((30720, 3840), 6), ((3840, 4096), 6), ((512, 4096), 9)] {
@@ -182,19 +198,21 @@ mod tests {
         }
     }
 
-    /// A shared expert's two matrices, which the engine asks for as it does for its own (src/dynamic/shared.rs): a step's rows by Hopper's step products, a prompt's by its product of many rows from the work that
+    /// A shared expert's two matrices, which the engine asks for as it does for its own (src/dynamic/shared.rs): a step's rows by the products of a step, a prompt's by its product of many rows from the work that
     /// is worth a launch, and one too small for them by the library's as before.
     #[test]
     fn a_shared_experts_matrices_have_their_kernels_on_hopper() {
         use Way::*;
         const M: [usize; 11] = [1, 16, 17, 64, 65, 180, 181, 859, 1024, 2048, 8192];
         let row = |shape, pass| M.map(|m| of(H100, Some(INT6_TAG), shape, m, pass));
+        let own = Pass { steps: Steps::Own, ..EXPERTS };
         for shape in [(3712, 2688), (2688, 3712)] {
-            assert_eq!(row(shape, EXPERTS), [First, First, Step, Step, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+            assert_eq!(row(shape, own), [First, First, Step, Step, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+            assert_eq!(row(shape, EXPERTS), [First, First, Library, Library, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
             assert_eq!(row(shape, PROMPT), [First, First, Library, Library, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
         }
-        assert_eq!(row((2048, 512), EXPERTS), [First, First, Step, Step, Library, Library, Library, Library, Library, Many, Many]);
-        assert_eq!(row((1024, 2048), EXPERTS), [Library, Library, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
+        assert_eq!(row((2048, 512), own), [First, First, Step, Step, Library, Library, Library, Library, Library, Many, Many]);
+        assert_eq!(row((1024, 2048), own), [Library, Library, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
     }
 
     /// No other class of GPU takes a kernel of Hopper's, at any shape, layout or number of rows, and a slice of a Hopper GPU keeps the few-row products of a model that has them.
@@ -204,7 +222,7 @@ mod tests {
             for layout in LAYOUTS {
                 for shape in [(30720, 3840), (3840, 15360), (3840, 4096), (2048, 512), (512, 4096), (262_144, 2688)] {
                     for m in (1..=70).chain([128, 255, 256, 512, 1024, 2048, 4096, 8192]) {
-                        for pass in [STEP, PROMPT, EXPERTS, BEFORE] {
+                        for pass in [STEP, PROMPT, EXPERTS, BEFORE, Pass { steps: Steps::Own, ..STEP }, Pass { steps: Steps::First, ..STEP }] {
                             let w = of(gpu, layout, shape, m, pass);
                             assert!(!matches!(w, Way::First | Way::Step | Way::Many), "{gpu:?}, {layout:?}, {shape:?}, {m} rows, {pass:?}: {w:?}");
                         }

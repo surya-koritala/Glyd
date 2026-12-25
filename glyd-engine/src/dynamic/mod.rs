@@ -113,6 +113,7 @@ mod whole_hopper;
 
 use self::choice::{Ask, Way};
 use self::logit_rows::LogitRows;
+use crate::dense_hopper::Steps;
 use crate::dev::{copy_d2d_async, copy_d2h_async, copy_h2d_async, Buf, Dev, Ev, Graph, Pinned};
 use crate::dynamic::experts::MoeBlock;
 use crate::ffi::{err, Error, Lib, Result};
@@ -4349,14 +4350,25 @@ impl Dyn {
         m <= crate::skinny::FIRST_ROWS && !self.even_sums() && self.skinny.first_takes(&p.pack, p.whole_rows())
     }
 
-    /// Whether the products of `m` rows by `p`, all of them rows that decode, are by the tile that all processors share (src/skinny.rs `tile`): of the matrices whose few-row products are the engine's.
-    fn tile_takes(&self, p: &PackBuf, m: usize) -> bool {
-        self.dec.get() >= m && self.tiles() && self.skinny.tiled(&p.pack, p.whole_rows(), m) && self.skinny_takes(p, 1)
+    /// Whether a pass of `m` rows, over 16, has the kernels of a step's rows: one whose rows all decode; and on Hopper, where those are asked for (`dense_hopper::Steps`), any pass of so many rows, a short
+    /// prompt's or the end of a long one too.
+    fn as_a_step(&self, m: usize) -> bool {
+        self.dec.get() >= m || self.hopper_steps()
     }
 
-    /// Hopper's own product of a step's rows (src/dense_hopper.rs `run_step`), where the products of `m` rows by `p`, all of them rows that decode, are by it.
+    /// Whether the products of `m` rows by `p`, a step's, are by the tile that all processors share (src/skinny.rs `tile`): of the matrices whose few-row products are the engine's.
+    fn tile_takes(&self, p: &PackBuf, m: usize) -> bool {
+        self.as_a_step(m) && self.tiles() && self.skinny.tiled(&p.pack, p.whole_rows(), m) && (self.skinny_takes(p, 1) || self.first_takes(p, 1))
+    }
+
+    /// Whether the products of `m` rows by `p`, over 16, are by the tile of 1 to 16 rows in launches of so many (`dense_hopper::Steps::First`).
+    fn first_slices(&self, p: &PackBuf, m: usize) -> bool {
+        self.step_way() == Steps::First && self.tiles() && (rows::EXACT_ROWS + 1..=crate::dense_hopper::STEP_ROWS).contains(&m) && self.first_takes(p, 1)
+    }
+
+    /// Hopper's own product of a step's rows (src/dense_hopper.rs `run_step`), where the products of `m` rows by `p` are by it.
     fn step_takes(&self, p: &PackBuf, m: usize) -> Option<&crate::dense_hopper::DenseHopper> {
-        self.many.as_ref().filter(|k| self.dec.get() >= m && self.tiles() && p.whole_rows() == p.pack.rows as usize && k.takes_step(&p.pack, m))
+        self.many.as_ref().filter(|k| self.tiles() && p.whole_rows() == p.pack.rows as usize && k.takes_step(&p.pack, m))
     }
 
     /// Whether the next product of `m` rows by `p` is made as rows of a prompt's, whatever they are, in the order of sums that a check asked for (`Dyn::round_otherwise`); the tile is told whether it is its.
@@ -4507,7 +4519,8 @@ impl Dyn {
         if first(m) {
             return self.skinny.first(s, &p.pack, x, (y, true), m).map(|_| true);
         }
-        if self.tile_takes(p, m) {
+        // (on Hopper a head's rows past 16 are the library's, whatever its layers' are: below)
+        if !self.hopper_steps() && self.tile_takes(p, m) {
             return self.skinny.tile(s, &p.pack, x, (y, true), m).map(|_| true);
         }
         let few = m <= rows::EXACT_ROWS || self.dec.get() >= m;
@@ -4620,13 +4633,14 @@ impl Dyn {
     /// (`room`). Such a one is never decoded into memory first: the room for that is made for the model's own matrices.
     unsafe fn lin_by(&self, p: &PackBuf, x: u64, m: usize, y: u64, room: Option<(&Buf, &Buf)>) -> Result<()> {
         let s = self.dev.stream;
-        // (src/dynamic/choice.rs: the order the kernels are asked in, and why)
-        let way = choice::way(m, self.dec.get(), |ask| {
+        // (src/dynamic/choice.rs: the order the kernels are asked in, and why; a prompt's rows by launches of 16 are asked for as a step's)
+        let dec = if self.first_slices(p, m) { m } else { self.dec.get() };
+        let way = choice::way(m, dec, |ask| {
             Ok(match ask {
                 Ask::First => self.first_takes(p, m),
                 Ask::Tile => self.tile_takes(p, m),
                 Ask::Step => self.step_takes(p, m).is_some(),
-                Ask::Same => m <= self.same_rows_most(),
+                Ask::Same => m <= self.same_rows_most() || self.first_slices(p, m),
                 Ask::Few => self.skinny_takes(p, m),
                 Ask::Lags => self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m),
                 Ask::Many => self.many.as_ref().is_some_and(|k| k.takes(&p.pack, m)),

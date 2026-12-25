@@ -102,6 +102,8 @@ pub struct SkinnyKern {
     sms: i32,
     /// Whether the GPU's class was measured (`measured`): its products are chosen a form.
     known: bool,
+    /// Whether products of 17 rows and more can be the tile's that all processors share (`tile`): on a class measured, and on Hopper where it is asked for (`dense_hopper::Steps::Shared`).
+    shared_here: bool,
     /// Whether the GPU is of the class whose first rows have a tile (`first_measured`).
     hopper: bool,
     /// GLYD_SKINNY_FORM=0, 1 or 2 (a development build's): every product by its own loads, asking ahead, or split where the GPU splits at all, whatever `form` says.
@@ -278,6 +280,8 @@ impl SkinnyKern {
         let (tiles, engine) = (crate::tune!("GLYD_ENGINE_TILES"), crate::tune!("GLYD_SKINNY"));
         let kept = crate::tune!("GLYD_ENGINE_FIRST_ROWS").as_deref() == Some("0");
         let first = first_measured(dev.cc, dev.sms) && !kept && tiles.as_deref() != Some("0") && engine.is_none();
+        // (Hopper's steps of 17 rows and more by the shared tile, where a development build asks for it: `dense_hopper::Steps`)
+        let shared = known || first && crate::dense_hopper::Steps::asked() == crate::dense_hopper::Steps::Shared;
         let kern = SkinnyKern {
             x: [
                 [dev.by_args::<crate::kt::skinnyx4>()?, dev.by_args::<crate::kt::skinnyx5>()?, dev.by_args::<crate::kt::skinnyx6>()?],
@@ -301,12 +305,13 @@ impl SkinnyKern {
             tiles_all: Default::default(),
             first: if first { Some(tiles!(dev, rowtile1wl4, rowtile1wl5, rowtile1wl6, rowtile1wl4h)) } else { None },
             first_all: tiles.as_deref() == Some("all"),
-            tiles_from: if known { tiles.and_then(|v| v.parse().ok()).map_or(17, |n: usize| if n == 0 { usize::MAX } else { n.max(17) }) } else { usize::MAX },
+            tiles_from: if shared { tiles.and_then(|v| v.parse().ok()).map_or(17, |n: usize| if n == 0 { usize::MAX } else { n.max(17) }) } else { usize::MAX },
             // (fp32 sums of 8 warps, 16 rows of x and 64 of W a row block)
             parts: crate::dev::Buf::new((split_blocks(dev.sms) * 8 * 16 * 64 * 4).max(if known || first { tile_sums(dev.sms) } else { 0 }))?,
             done: crate::dev::Buf::zeroed(split_blocks(dev.sms).max(if known || first { 2 * TILE_GROUPS } else { 0 }) * 4)?,
             sms: dev.sms,
             known,
+            shared_here: shared,
             hopper: first_measured(dev.cc, dev.sms) && !kept,
             pick: crate::tune!("GLYD_SKINNY_FORM").map(|v| match v.as_str() {
                 "0" => Form::Loads,
@@ -316,7 +321,7 @@ impl SkinnyKern {
             engine,
         };
         // (the tile's stages are more than the 48 KiB a kernel may ask for unasked)
-        if known {
+        if shared {
             for (kernels, layout) in kern.shared.iter().zip([INT4, INT5, INT6, INT4H]) {
                 for (k, m) in kernels.iter().zip([16, 32, 48, 64]) {
                     k.allow_smem(tile_shared(layout, m))?;
@@ -332,7 +337,7 @@ impl SkinnyKern {
     /// Whether the tile that all processors share takes `w`, a matrix of `whole` rows: the whole matrix here (a slice's share of the processors would be another, and so its sums), columns a multiple
     /// of the tile's 64, and a GPU class it was measured on.
     fn tile_fits(&self, w: &Pack, whole: usize) -> bool {
-        self.known && SkinnyKern::takes(w) && w.rows as usize == whole && w.cols % 64 == 0 && whole.div_ceil(64 * TILE_BLOCKS) <= TILE_GROUPS
+        self.shared_here && SkinnyKern::takes(w) && w.rows as usize == whole && w.cols % 64 == 0 && whole.div_ceil(64 * TILE_BLOCKS) <= TILE_GROUPS
     }
 
     /// Whether the engine's products of `m` rows, all of them rows that decode, are the tile's for `w`, which has the few-row products (`chosen`).

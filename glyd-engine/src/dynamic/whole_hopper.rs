@@ -20,7 +20,7 @@ fn code((cc, _, name): Gpu) -> i64 {
 
 const PARTS: [Part; 16] = [
     Part { name: "the products of 1 to 16 rows by a shared tile", takes: |(cc, sms, _)| crate::skinny::first_measured(cc, sms), also: &[] },
-    Part { name: "the products of a step's 17 to 64 rows, and of a prompt's many", takes: |(cc, sms, _)| crate::dense_hopper::measured(cc, sms), also: &[] },
+    Part { name: "the products of a prompt's many rows", takes: |(cc, sms, _)| crate::dense_hopper::measured(cc, sms), also: &[] },
     Part { name: "the experts' products of many rows", takes: |g| crate::experts_hopper::rows_of(code(g), g.1.into()).is_some(), also: &[] },
     Part {
         name: "a layer's gated experts in one launch",

@@ -43,6 +43,31 @@ const SHARED: [[u32; 3]; 4] = [[194_816, 201_984, 218_368], [205_056, 210_176, 2
 pub const STEP_ROWS: usize = 64;
 const STEP_SHARED: [u32; 4] = [138_496, 150_784, 163_072, 138_496];
 
+/// Which kernels make the products of 17 to `STEP_ROWS` rows on a whole Hopper GPU, a step's and those of a prompt's pass of so few. The library's, until a model's replies by one of the others have been read
+/// against the release's and held: with `Own` those of one model did not, though the sums of its matrices did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Steps {
+    Library,
+    /// These kernels' (`DenseHopper::run_step`).
+    Own,
+    /// The tile that Ada's processors share (`SkinnyKern::tile`).
+    Shared,
+    /// The tile of 1 to 16 rows (`SkinnyKern::first`), in launches of so many: a row then has the same bits at every number of rows up to 64.
+    First,
+}
+
+impl Steps {
+    /// What a development build's GLYD_ENGINE_STEP_ROWS asks for, to read each: `own`, `shared` or `first`; anything else, and every release build, the library's.
+    pub fn asked() -> Steps {
+        match crate::tune!("GLYD_ENGINE_STEP_ROWS").as_deref() {
+            Some("own") => Steps::Own,
+            Some("shared") => Steps::Shared,
+            Some("first") => Steps::First,
+            _ => Steps::Library,
+        }
+    }
+}
+
 /// The stages of 64 inputs that a block adds to its sums in a row: 2,048 inputs. The tensor cores round each addition towards zero, so the more of them in a row the more a sum leans that way.
 /// So the sums of a wider matrix are begun anew every so many stages (kernels/dense_hopper.cu: `set_aside`).
 const RUN: i32 = 32;
@@ -54,8 +79,10 @@ const COUNTS: usize = 1 << 16;
 pub struct DenseHopper {
     // [as `SHARED`][`TILES`]
     kernels: [[ByArgs<ArgsOf<crate::kt::manyrows128l4>>; 3]; 4],
-    // [as `SHARED`]: a step's rows (None: a development build keeps the older products)
+    // [as `SHARED`]: a step's rows (None: they are not by these, `Steps`)
     steps: Option<[ByArgs<ArgsOf<crate::kt::steprowsl4>>; 4]>,
+    /// Which kernels a step's rows have.
+    step_way: Steps,
     // [as `TILES`]: the lossless layout's (None: a development build keeps the older products)
     lossless: Option<[ByArgs<ArgsOf<crate::kt::manyrows128l12>>; LOSSLESS_TILES]>,
     /// Whether a prompt's pass takes these kernels (false: a development build keeps the older products).
@@ -142,7 +169,7 @@ macro_rules! kernels {
 }
 
 impl DenseHopper {
-    /// The kernels where the GPU's class was measured; None elsewhere. In a development build GLYD_ENGINE_MANY_ROWS=0 keeps the older products for a pass of many rows, and GLYD_ENGINE_STEP_ROWS=0 for a step's.
+    /// The kernels where the GPU's class was measured; None elsewhere. In a development build GLYD_ENGINE_MANY_ROWS=0 keeps the older products for a pass of many rows; GLYD_ENGINE_STEP_ROWS says which a step's have (`Steps`).
     pub fn load(dev: &Dev) -> Result<Option<DenseHopper>> {
         let off = |v: Option<String>| v.as_deref() == Some("0");
         if !measured(dev.cc, dev.sms) {
@@ -175,7 +202,9 @@ impl DenseHopper {
             None
         };
         // (GLYD_ENGINE_TILES=0 and any GLYD_SKINNY leave a step's rows to the products they name as well)
-        let steps = if off(crate::tune!("GLYD_ENGINE_STEP_ROWS")) || off(crate::tune!("GLYD_ENGINE_TILES")) || crate::tune!("GLYD_SKINNY").is_some() {
+        let named = off(crate::tune!("GLYD_ENGINE_TILES")) || crate::tune!("GLYD_SKINNY").is_some();
+        let step_way = if named { Steps::Library } else { Steps::asked() };
+        let steps = if step_way != Steps::Own {
             None
         } else {
             let steps = kernels!(dev, steprowsl4, steprowsl5, steprowsl6, steprowsl4h);
@@ -184,7 +213,7 @@ impl DenseHopper {
             }
             Some(steps)
         };
-        Ok(Some(DenseHopper { kernels, steps, lossless, on, sms, blocks }))
+        Ok(Some(DenseHopper { kernels, steps, step_way, lossless, on, sms, blocks }))
     }
 
     /// The bytes of the workspace a product takes at most, where the blocks that share a tile add it up: two of a tile's sums a block, of the tile it ends and the one it begins (a step's tiles are smaller).
@@ -222,14 +251,14 @@ impl DenseHopper {
         self.reads(w) && enough(w.rows as usize, w.cols as usize, m, w.is_twelve())
     }
 
-    /// Whether a step's products are `run_step` here, where it takes the matrix.
-    pub fn steps(&self) -> bool {
-        self.steps.is_some()
+    /// Which kernels a step's products of 17 rows and more have here, where they take the matrix.
+    pub(crate) fn step_way(&self) -> Steps {
+        self.step_way
     }
 
-    /// Whether a product of `m` rows by `w`, all of them rows that decode, is `run_step`.
+    /// Whether a product of `m` rows by `w` is `run_step`.
     pub fn takes_step(&self, w: &Pack, m: usize) -> bool {
-        self.steps() && (17..=STEP_ROWS).contains(&m) && DenseHopper::fits(w) && step_shape(w.rows as usize, w.cols as usize)
+        self.steps.is_some() && (17..=STEP_ROWS).contains(&m) && DenseHopper::fits(w) && step_shape(w.rows as usize, w.cols as usize)
     }
 
     /// `run` for a step's rows, which `takes_step` said yes to. A row's bits are its own at any number of them: the blocks' shares are a matter of the matrix and the GPU's processors.

@@ -26,6 +26,7 @@
 use super::pages::{Pages, BLOCK};
 use super::snaps;
 use super::{Dyn, Mat, Op};
+use crate::dense_hopper::Steps;
 use crate::dev::{copy_d2d_async, Buf};
 use crate::ffi::{err, Result};
 use crate::sched::{ModelStep, PrefillJob, Row, Sample, FUSED_ROWS, PROMPTS_TOGETHER};
@@ -2407,9 +2408,14 @@ impl Dyn {
         (self.skinny.tile_on() || self.hopper_steps()) && !exact() && self.prompts_together()
     }
 
-    /// Whether the products of 17 rows and more that all decode are Hopper's own here, where the matrix's shape has them (`Dyn::step_takes`): in all else as the tile's are (`tiles`).
+    /// Which kernels make the products of a step's 17 rows and more on a whole Hopper GPU, where the matrix's shape has them (`dense_hopper::Steps`); the library's on every other.
+    pub(super) fn step_way(&self) -> Steps {
+        self.many.as_ref().map_or(Steps::Library, crate::dense_hopper::DenseHopper::step_way)
+    }
+
+    /// Whether those are the engine's own on Hopper: in all else than the kernel as the tile's are (`tiles`).
     pub(super) fn hopper_steps(&self) -> bool {
-        self.many.as_ref().is_some_and(crate::dense_hopper::DenseHopper::steps)
+        self.step_way() != Steps::Library
     }
 
     /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `few_rows_most`, but for the tile's passes (`tiles`), which end that at `EXACT_ROWS`.
@@ -2432,13 +2438,15 @@ impl Dyn {
     pub(crate) fn few_rows_most(&self) -> usize {
         *self.exact_most.get_or_init(|| {
             let (mut ours, mut theirs) = (0, 0);
-            let steps = self.many.as_ref().filter(|k| k.steps() && self.tiles());
-            let most = if steps.is_some() { crate::skinny::MOST_ROWS } else { self.skinny.most() };
+            let hopper = self.hopper_steps() && self.tiles();
+            let most = if hopper { crate::skinny::MOST_ROWS } else { self.skinny.most() };
             for p in self.big.mats.iter().filter_map(Mat::packed_opt) {
                 let area = p.whole_rows() * p.pack.cols as usize;
-                let gains = match steps {
-                    Some(k) => k.takes_step(&p.pack, most),
-                    None => self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, most),
+                let gains = match self.step_way() {
+                    Steps::Own if hopper => self.many.as_ref().is_some_and(|k| k.takes_step(&p.pack, most)),
+                    Steps::Shared if hopper => self.skinny.tiled(&p.pack, p.whole_rows(), most) && self.first_takes(p, 1),
+                    Steps::First if hopper => self.first_takes(p, 1),
+                    _ => self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, most),
                 };
                 *(if gains { &mut ours } else { &mut theirs }) += area;
             }
