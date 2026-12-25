@@ -154,6 +154,9 @@ jobs:
           "$E" draftcheck qwen4x --level penguin --k 1 --chunk 4
           for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l" --users 8; done
           "$E" usercheck qwen4x --draft 3 --level wren --users 1
+          # (Qwen 4's head beside other requests: a reply that is not the one made alone is judged where it parts, by its rows' scores and the choices of experts and picks before them, and passes for a
+          # near tie alone; a wrong word planted in a reply must be seen)
+          for l in penguin wren; do "$E" usercheck qwen4 --draft 2 --level "$l"; done
           # (a random Gemma 4 in 12-bit KV pages: the prompt's tokens read back the plain bf16 cache's values bit for bit, the same first token)
           "$E" kv12check --case gemma4
           # (the scheduler on 12-bit pages, then with pools made too small for four at once: void pages taken back and run again, every reply the one alone)
