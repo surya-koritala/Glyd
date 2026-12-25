@@ -183,6 +183,7 @@ fn label(b: &Block) -> (Class, String) {
                 a.scale,
                 match a.rounding {
                     AttnRounding::F32 => "f32",
+                    AttnRounding::Kept => "f32 over bf16 keys and values",
                     AttnRounding::Flash => "bf16 probabilities",
                     AttnRounding::FlashTable => "bf16 probabilities, bf16 cos and sin",
                     AttnRounding::Eager => "bf16 scores",

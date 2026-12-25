@@ -1,7 +1,7 @@
 //! The plan of a cluster with Macs in it (`glyd cluster`, #200): `fit MODEL --machine FILE` where a GPU of FILE is an Apple GPU, all of them or some beside
 //! NVIDIA's. Each GPU is one stage. An Apple GPU's runs on the Metal backend (`rangeworker` on a Mac), sized as that backend holds the model: the weights as the
 //! files store them (a matrix stored bf16 as bf16; f16, f32 and FP8 as f32, the backend's form of them; a save's packs as saved), every layer's keys and values
-//! in f32 for each session, and the process's own (`host_own`), within what the GPU may take of the computer's memory: its free bytes in the machine file (the
+//! in bf16 for each session, and the process's own (`host_own`), within what the GPU may take of the computer's memory: its free bytes in the machine file (the
 //! working-set limit at most) and the computer's free memory less the margin kept for the system, the same memory, counted once. An NVIDIA GPU's runs on the
 //! dynamic engine, sized as its own planner sizes a stage of it: penguin's packs, keys, values and states in bf16, the engine's work and the GPU's reserve
 //! (`nvidia_held`). Every weight is resident: nothing is kept in the computer's memory apart, experts included (a stage that does not hold its layers whole is
@@ -39,7 +39,7 @@ pub fn bounded(m: &Machine) -> Result<(), String> {
     Ok(())
 }
 
-/// What the Metal backend holds of a model: each layer's weights' bytes and its keys' and values' bytes a token (f32), the embedding's bytes, and the
+/// What the Metal backend holds of a model: each layer's weights' bytes and its keys' and values' bytes a token (bf16), the embedding's bytes, and the
 /// rest's (the head and the final norm) on the last stage; with a tied head the last stage holds the embedding as its head too.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Held {
@@ -104,7 +104,7 @@ pub fn held(dir: &Path, d: &Described) -> Result<Held, String> {
     for b in &d.desc.blocks {
         if let Body::Mixer(m) = &b.body {
             if let Mixer::Attention(a) = m {
-                layers[seen].1 += 4 * (a.kv_heads * (a.head_dim + a.v_head_dim)) as u64;
+                layers[seen].1 += 2 * (a.kv_heads * (a.head_dim + a.v_head_dim)) as u64;
             }
             seen += 1;
         }
@@ -396,7 +396,7 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
         .collect();
     let mut json = serde_json::json!({
         "schema": SCHEMA, "model": given, "level": level, "backend": backend, "context": ctx, "users": users,
-        "weights_bytes": st.iter().map(|s| s.weights).sum::<u64>(), "kv_bytes": st.iter().map(|s| s.kv).sum::<u64>(), "kv_format": if mixed { "f32 on a Mac, bf16 on an NVIDIA GPU" } else { "f32" },
+        "weights_bytes": st.iter().map(|s| s.weights).sum::<u64>(), "kv_bytes": st.iter().map(|s| s.kv).sum::<u64>(), "kv_format": "bf16",
         "margin_bytes": margin, "experts": null,
         "spread": {
             "cuts": cuts, "devices": devices, "across": false, "coded": false, "twelve": false, "places": [], "experts_per_layer": 0,
@@ -412,7 +412,7 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
     let mut text = match mixed {
         false => format!(
             "{name} at {level} on the Metal backend of {} Apple GPU(s) (unified memory: each holds its stage in the computer's memory, within the GPU's \
-             working-set limit), {ctx} tokens of context for {users} session(s); keys and values in f32:\n",
+             working-set limit), {ctx} tokens of context for {users} session(s); keys and values in bf16:\n",
             st.len()
         ),
         // (one GPU of them holds it whole)
@@ -463,8 +463,8 @@ mod tests {
         super::stages(&vec![&h.costs(ctx, users); room.len()], room, rates, starts)
     }
 
-    /// A Mac beside an NVIDIA GPU, each stage counted as its own backend holds it: the same layers are more bytes on the Mac (bf16 whole, keys and values in
-    /// f32) than on the GPU (penguin's packs, bf16), whose engine and reserve are the same whatever its layers. Every layer is on one of them and each fits;
+    /// A Mac beside an NVIDIA GPU, each stage counted as its own backend holds it: the same layers are more bytes on the Mac (bf16 whole) than on the
+    /// GPU (penguin's packs), whose engine and reserve are the same whatever its layers. Every layer is on one of them and each fits;
     /// the faster GPU takes what its room holds, in either order; one that holds the model whole is given it; a stage too large is named with its bytes.
     #[test]
     fn a_mac_and_an_nvidia_gpu_are_each_counted_as_they_hold_a_stage() {
@@ -594,19 +594,19 @@ mod tests {
             let words = vec!["fit".to_string(), format!("{}{tag}", model.display()), "--machine".into(), m.display().to_string(), "--json".into()];
             report(&crate::args::Args::from(words.into_iter().chain(["--context", ctx, "--users", "2"].map(String::from))))
         };
-        // (the random Granite: 4 layers of 4.5 MiB, 4 MiB of embedding and 4 MiB of head; at 16,384 positions and two sessions 64 MiB of keys and values
-        // a layer, and 1 GiB the process's own a stage: 1.28 GiB whole, 1.14 GiB a stage of two layers, with 1.2 GiB a GPU)
-        let r = fit(&machine(1.2, "apple"), "", "16384").unwrap().unwrap();
+        // (the random Granite: 4 layers of 4.5 MiB, 4 MiB of embedding and 4 MiB of head; at 16,384 positions and two sessions 32 MiB of keys and values
+        // a layer, and 1 GiB the process's own a stage: 1.15 GiB whole, 1.08 GiB a stage of two layers, with 1.1 GiB a GPU)
+        let r = fit(&machine(1.1, "apple"), "", "16384").unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&root);
         assert!(r.refusal.is_none(), "{:?}", r.refusal.map(|x| x.what));
         let j = &r.json;
-        assert_eq!((j["level"].as_str(), j["backend"].as_str(), j["kv_format"].as_str()), (Some("penguin"), Some("metal"), Some("f32")), "{j}");
+        assert_eq!((j["level"].as_str(), j["backend"].as_str(), j["kv_format"].as_str()), (Some("penguin"), Some("metal"), Some("bf16")), "{j}");
         assert_eq!(j["spread"]["devices"], serde_json::json!([0, 1]), "{j}");
         let cut = j["spread"]["cuts"][0].as_u64().unwrap();
         assert!((1..4).contains(&cut), "{j}");
         let d = &j["placement_gpus"]["devices"];
         assert_eq!((d[0]["layers"].clone(), d[1]["layers"].clone()), (serde_json::json!([[0, cut]]), serde_json::json!([[cut, 4]])), "{j}");
-        let room = (1.2 * GIB as f64) as u64;
+        let room = (1.1 * GIB as f64) as u64;
         assert!(d.as_array().unwrap().iter().all(|x| x["bytes"].as_u64().is_some_and(|b| b > 0 && b <= room)), "{j}");
         assert!(r.text.contains("on the Metal backend of 2 Apple GPU(s)"), "{}", r.text);
     }
@@ -673,11 +673,11 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let model = root.join("granite");
         crate::logits::granite_random(&model).unwrap();
-        // (four layers, 21 MB of weights and at 16,384 tokens 64 MiB of keys and values in bf16, 128 in f32: the GPU has room for 60 MiB of it beside its engine
-        // and reserve, the Mac for 100 beside its process's own GiB, so neither holds it whole)
+        // (four layers, 21 MB of weights and at 16,384 tokens 64 MiB of keys and values: the GPU has room for 60 MiB of it beside its engine
+        // and reserve, the Mac for 60 beside its process's own GiB, so neither holds it whole)
         let free = (0..8192u64).map(|m| m << 20).find(|&f| super::super::dynamic_room_for(f, 1, 16384) >= 60 << 20).unwrap() as f64 / GIB as f64;
         let file = |other: &str| {
-            let mac = serde_json::json!({"name": "Apple M4", "vendor": "apple", "cc": [0, 0], "total_gib": 17.76, "free_gib": 1.0 + 100.0 / 1024.0, "unified": true, "ram_free_gib": 9.0});
+            let mac = serde_json::json!({"name": "Apple M4", "vendor": "apple", "cc": [0, 0], "total_gib": 17.76, "free_gib": 1.0 + 60.0 / 1024.0, "unified": true, "ram_free_gib": 9.0});
             let gpu =
                 serde_json::json!({"name": "G", "vendor": other, "cc": [8, 9], "total_gib": 8.0, "free_gib": free, "unified": false, "ram_free_gib": 9.0});
             let f = root.join(format!("{other}.json"));

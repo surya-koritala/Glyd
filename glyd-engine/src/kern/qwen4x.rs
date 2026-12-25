@@ -1,15 +1,11 @@
 //! Qwen3.8-Flash-Next's own kernels (kernels/qwen4x.cu) with typed launches, as the description executor runs them: the gated residuals' norm, mix and update
 //! (src/dynamic/mod.rs), the delta rule's gated norm with the sigmoid gate, the n-gram embedding's rows, gate and convolution (src/dynamic/ngram.rs), the sparse
-//! attention's indexer and its attention over the picked tokens (src/dynamic/picked.rs).
+//! attention's indexer (src/dynamic/picked.rs; its attention over the picked tokens: src/kern/picks.rs).
 
 use crate::dev::Dev;
 use crate::ffi::{err, Result, Stream};
 use crate::kern::{lists, RowKern, Rows};
 use crate::launch;
-
-/// Keys a tile of `qx_attn_sel` and its padded row (kernels/qwen4x.cu).
-const QX_KB: u32 = 32;
-const QX_KS: u32 = 129;
 
 /// What Hunyuan's form of the n-gram gate reads besides Engram's (`KernQx::ple_gate`): the keys' and the value's biases (fp32 [5 d]), the value's weight
 /// (fp32 [d]), each stream's scale (fp32 [4 d]), the rows' tokens (int32 [n]) and the pad token, whose rows add nothing.
@@ -50,26 +46,8 @@ pub(crate) struct KernQx {
     ds_prep: crate::kt::qx_ds_prep,
     ds_sum: crate::kt::qx_ds_sum,
     ds_pick: crate::kt::qx_ds_pick,
-    attn_sel: crate::kt::qx_attn_sel,
-    /// (the gated merge of a split attention's parts: the attention kind's, src/dynamic/attn.rs)
-    merge: crate::kt::attn_merge,
-}
-
-/// The attention kind's merge of `splits` parts of nq heads of 256 into `out` (rows `os` apart), times sigmoid of each query head's gate (`gate`: the rows of q, `gs` apart,
-/// each head's 256 queries then its 256 gates).
-fn merge_args(part: u64, splits: usize, gate: u64, gs: usize, out: u64, os: usize, nq: usize) -> crate::dynamic::attn::AttnArgs {
-    crate::dynamic::attn::AttnArgs {
-        part,
-        S: splits as i32,
-        d: 256,
-        nq: nq as i32,
-        out,
-        os: os as i32,
-        gate: gate + 512,
-        gs: gs as i32,
-        g_step: 512,
-        ..Default::default()
-    }
+    /// (the attention over the picks an indexer gives a row)
+    pub(crate) picks: crate::kern::picks::Picks,
 }
 
 impl KernQx {
@@ -96,8 +74,7 @@ impl KernQx {
             ds_prep: dev.typed()?,
             ds_sum: dev.typed()?,
             ds_pick: dev.typed()?,
-            attn_sel: dev.typed()?,
-            merge: dev.typed()?,
+            picks: crate::kern::picks::Picks::load(dev)?,
         })
     }
 
@@ -593,42 +570,6 @@ impl KernQx {
         launch!(self.ds_pick, [n as u32, 1, 1], [256, 1, 1], s;
             iq, tk.0, tk.1, tk.2 as i64, sm.0, sm.1, sm.2 as i64, cls, pos, scores, mask, row0 as i32, nk as i32, dim as i32, block as i32, span as i32,
             keep as i32, top_m as i32, local as i32, prompt, by, floor, sigma, nb as i32, words as i32, rpos)
-    }
-
-    /// The gated attention of the n rows over the tokens sel/cnt picked (in `splits` parts merged by attn_merge where more than one: `part` holds n nq splits 258
-    /// floats), over a cache of the executor's pages: kc and vc's rows through their block table (`kv.2`, 0: none), position p's at row tab[p / 16] 16 + p % 16; row r's
-    /// table at `kv.2` + r `kv.3` entries where a step's rows that decode each read their own sequence's.
-    ///
-    /// # Safety
-    /// As `hc_norm`; the table names a block for every position picked.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn attn_sel_at(
-        &self,
-        s: Stream,
-        q: u64,
-        qs: usize,
-        gate: u64,
-        gs: usize,
-        kv: (u64, u64, u64, usize),
-        sel: u64,
-        cnt: u64,
-        tmax: usize,
-        out: u64,
-        os: usize,
-        nq: usize,
-        nk: usize,
-        part: u64,
-        splits: usize,
-        n: usize,
-    ) -> Result<()> {
-        let g = (nq / nk) as u32;
-        let smem = (QX_KB * (QX_KS + 128) + 128 * g) * 4;
-        let sl2 = (1.0f64 / 16.0 * std::f64::consts::LOG2_E) as f32;
-        launch!(self.attn_sel, [n as u32, nk as u32, splits as u32], [32 * g, 1, 1], smem smem, s; q, qs as i32, gate, gs as i32, kv.0, kv.1, kv.2, kv.3 as i64, sel, cnt, tmax as i32, out, os as i32, nq as i32, nk as i32, sl2, part, splits as i32)?;
-        if splits > 1 {
-            launch!(self.merge, [n as u32, nq as u32, 1], [256, 1, 1], s; merge_args(part, splits, gate, gs, out, os, nq))?;
-        }
-        Ok(())
     }
 }
 

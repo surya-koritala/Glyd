@@ -517,6 +517,8 @@ pub struct Shape {
     /// The bytes its weights are held in where they are no whole number of bytes a parameter: an MLX checkpoint's, which a Mac's GPU multiplies as its files
     /// store them (`quantized::native_held`, set by `metal_shape`); None: `cpu_bytes`' rule.
     pub held: Option<u64>,
+    /// Whether a backend in the computer's memory keeps its keys and values bf16, as this shape counts them (a Mac's GPU's, `metal_shape`), not f32.
+    pub kv_bf16: bool,
     pub experts: usize,
     pub topk: usize,
     pub moe_layers: usize,
@@ -1963,11 +1965,12 @@ pub const METAL_UNMODELLED: &str = "a Mac's GPU's speed is not predicted";
 
 /// What the CPU backend holds of the computer's memory for the model `sh` at `ctx` tokens: its weights as the reference holds them (two bytes a
 /// parameter, bf16 as most releases store them and as an FP8 or FP4 matrix decodes to; four for a release stored in f32; or `Shape::held`), and its sequence's keys,
-/// values and recurrent states, which it keeps in f32 (twice the bytes the shape counts, its bf16's), every position of a window's layers too.
+/// values and recurrent states, which it keeps in f32 (twice the bytes the shape counts, its bf16's; `Shape::kv_bf16`: the keys and values as counted),
+/// every position of a window's layers too.
 pub fn cpu_bytes(sh: &Shape, ctx: usize) -> (u64, u64) {
     let per = if sh.release_bits > 16.0 { 4.0 } else { 2.0 };
     let weights = sh.held.map_or((sh.embed + sh.head + sh.dense + sh.routed) * per, |h| h as f64);
-    let kv = 2.0 * ((sh.kv_full + sh.kv_sliding) * ctx as f64 + sh.state);
+    let kv = if sh.kv_bf16 { 1.0 } else { 2.0 } * (sh.kv_full + sh.kv_sliding) * ctx as f64 + 2.0 * sh.state;
     (weights as u64, kv as u64)
 }
 
@@ -2205,7 +2208,7 @@ fn metal_runs(c: &crate::runtime::config::ModelConfig, held: HostWeights) -> Res
 }
 
 /// `sh` as the Metal backend holds it: a 16-bit release's matrices as bf16 where they are bf16 (two bytes a weight), else as f32 (four: an f16 release, whose
-/// values are not bf16's; `runtime::metal::seam::Mat`). Its keys and values are f32 as the CPU backend's are (`cpu_bytes`). The release's tensors say
+/// values are not bf16's; `runtime::metal::seam::Mat`). Its keys and values are bf16, half the CPU backend's (`cpu_bytes`). The release's tensors say
 /// which where its files are at `dir` (any matrix stored F16 or F32), else its config's `torch_dtype`. An MLX checkpoint held as stored takes what its
 /// codes, scales and biases do (`Shape::held`).
 pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Option<&std::path::Path>) -> Shape {
@@ -2219,7 +2222,7 @@ pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Opt
     let tied = [&c.text, &c.top].iter().any(|m| m.get("tie_word_embeddings").and_then(|v| v.as_bool()) == Some(true));
     let head = if tied && (sh.head - sh.embed).abs() < 1.0 { 0.0 } else { sh.head };
     let release_bits = if bf16 || sh.release_bits > 16.0 { sh.release_bits } else { 32.0 };
-    Shape { release_bits, head, own: Some(METAL_OWN), held: dir.and_then(crate::quantized::native_held), ..sh.clone() }
+    Shape { release_bits, head, own: Some(METAL_OWN), held: dir.and_then(crate::quantized::native_held), kv_bf16: true, ..sh.clone() }
 }
 
 /// What a server on the Metal backend holds of the unified memory besides its weights and its sequences' keys and values: 256 MiB. Measured on an
@@ -2719,7 +2722,8 @@ pub struct HeadPlan {
     pub bytes: u64,
     /// The most guesses a sequence takes in a step.
     pub guesses: usize,
-    /// The places for a sequence's recurrent states after a guess, a guess of a step each, and the bytes of one (among the plan's `kv`; 0 of 0 bytes: a model with no such states).
+    /// The guesses a step has room for beside the sequences' recurrent states (0: a model with no such states), and the bytes of the place that each has for the states after it, among the plan's
+    /// `kv`; 0 bytes: none, their rows are held beside the states (`LoadPlan::notes`).
     pub places: usize,
     pub place: u64,
     /// The context each user has without the head, where nobody named one and the head took its room first (`sizing::head_first`). None: the context is what it is without a head.
@@ -2973,8 +2977,10 @@ impl LoadPlan {
             Head::None => {}
             Head::Held(h) => {
                 s += &format!("; its draft head ({})", gb(h.bytes));
-                if h.place > 0 {
-                    s += &format!(", with places for up to {} guesses a step ({} of the cache)", h.places, gb(h.places as u64 * h.place));
+                if h.places > 0 {
+                    let (what, room) =
+                        if h.place > 0 { ("places", format!("{} of the cache", gb(h.places as u64 * h.place))) } else { ("room", "in the notes".to_string()) };
+                    s += &format!(", with {what} for up to {} guesses a step ({room})", h.places);
                 }
                 if let Some(ctx) = h.instead_of {
                     s += &format!(
@@ -6147,7 +6153,8 @@ pub mod sizing {
     /// values of every token the pools hold, and places for the states after its guesses. It is loaded only where the pools then hold as many whole contexts as they did, so no user and no token of
     /// context is given up for it; else it is left out, and the plan says why. The places come from what those contexts leave: one a user first, then, where every user's whole context is held, as many
     /// as `head_places` says. Fewer places are fewer guesses a step, never a refusal; a model with experts has one a user at least, or no head (`HeadOf::experts`). A plan of a context that
-    /// nobody named gives it its room first: `head_first`.
+    /// nobody named gives it its room first: `head_first`. States whose rows can be held beside them (`HeadOf::held`) take that room, for every user and as many guesses as `head_places` says,
+    /// where there is so much; else places as the others.
     pub(crate) fn with_head(p: LoadPlan, n: &Needs, h: &HeadOf, state: u64) -> LoadPlan {
         let (users, ctx) = (n.users.max(1) as u64, p.context as u64);
         let bytes = h.weights + h.room.bytes(users as usize, p.context);
@@ -6157,6 +6164,12 @@ pub mod sizing {
         let headed = |held: u64| plain(held) + held * ctx * h.per_token + h.zero;
         let held = (1..=users).rev().find(|&c| plain(c) <= p.kv).unwrap_or(1);
         let room = p.free.saturating_sub(p.weights + p.draft + p.work + p.reserve + bytes);
+        let notes = if users > 1 { users * h.held } else { 0 };
+        if notes > 0 && headed(held) + notes <= room {
+            let kv = if held == users { headed(users) + notes } else { room };
+            let head = HeadPlan { bytes, guesses: HEAD_GUESSES, places: super::head_places(users as usize), place: 0, instead_of: None };
+            return LoadPlan { kv, notes, head: Head::Held(head), ..p };
+        }
         let least = headed(held) + if h.experts { users * state } else { state };
         if least > room {
             let whole = if held < users { format!("the {held} whole contexts its {users} users share") } else { "every user's whole context".to_string() };
@@ -6220,19 +6233,21 @@ pub mod sizing {
                 }
                 r
             }
-            (None, head) => LoadPlan { kv: kept.kv, head, ..p },
+            (None, head) => LoadPlan { kv: kept.kv, notes: kept.notes, head, ..p },
         }
     }
 
     /// The plan `p` of a server of the model `low` (`head`: the rings of its own draft head's keys and values) with the notes its sequences keep beside their recurrent states, where they have room
-    /// (`SeqRoom::noted`, the engine's own rule). They come last: of what the GPU has left after all the plan counts, every user's whole context and the reserve among it, so that no context, user or
+    /// (`SeqRoom::noted`, the engine's own rule). But for those of a head whose guesses ride in the steps, which `with_head` has counted, they come last: of what the GPU has left after all the plan counts, every user's whole context and the reserve among it, so that no context, user or
     /// level is given up for them. Where the GPU is full they are of the conversations' room, a small part of it at most, and the plan's bytes are what they were. Not for two models that share the GPU
     /// (`--with`), of which the first is to leave the second its part; not beside 12-bit pages.
     pub(crate) fn with_notes(a: &Args, p: LoadPlan, low: &crate::dynamic::ModelDesc, head: &[crate::dynamic::Ring]) -> LoadPlan {
         let whole = p.spread.as_ref().is_none_or(|s| s.devices.len() <= 1 && s.cuts.is_empty() && !s.across);
         // (exact replies of experts that are in the expert cache or in the hummingbird level's block are a pass a sequence: `Dyn::rows_apart`)
         let apart = a.has("exact-replies") && (p.experts.is_some() || p.level == "hummingbird");
-        if !served(a) || !whole || apart || p.draft > 0 || p.kv12 || a.has("with") {
+        // (a head's guesses that ride in the steps have had their room: in the notes, which are counted, or in places for the states after each, beside which there are none: `with_head`)
+        let headed = p.notes > 0 || p.head.held().is_some_and(|h| h.place > 0);
+        if !served(a) || !whole || apart || headed || p.draft > 0 || p.kv12 || a.has("with") {
             return p;
         }
         // (a loader of the dynamic route turns no guessing on: `cli::open_dynamic`)
@@ -6904,6 +6919,8 @@ pub mod sizing {
         pub rings: Vec<crate::dynamic::Ring>,
         /// Its keys' and values' block 0 in the pools (`block_zero`), taken once: a row of a ring of compressed entries stands for several tokens.
         pub zero: u64,
+        /// The bytes of the rows a sequence holds beside its recurrent states, its own and its guesses' (`dynamic::notes_planned`); 0: its model has none, or an operation on them that takes no such rows.
+        pub held: u64,
         /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
         /// they save, where a dense model gains by them too.
         pub experts: bool,
@@ -7241,6 +7258,8 @@ pub mod sizing {
                 Some(Ok(HeadOf {
                     weights: items.iter().map(|x| x.1).sum(),
                     per_token: h.rings.iter().map(|r| r.token_bytes() as u64).sum(),
+                    // (one that follows the sequence that runs alone goes back in its states, and holds nothing beside them for its guesses)
+                    held: if room.places() { crate::dynamic::notes_planned(&low, 2, true).map_or(0, |n| n / 2) } else { 0 },
                     zero: block_zero(&h.rings.iter().map(|r| ((1 + r.values as usize) * r.nk * r.d * 2) as u64).collect::<Vec<_>>()),
                     // (one that follows the sequence that runs alone takes no row beside others')
                     experts: moe.is_some() && room.places(),
