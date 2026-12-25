@@ -1288,27 +1288,40 @@ struct Engine<'a> {
     /// This request's engine call in progress, for the watchdogs.
     calls: &'a Calls,
 }
+/// What a step came in (a queued step): its bytes, and whether its grant stands.
+trait Came {
+    fn bytes(&self) -> &[u8];
+    fn stands(&self) -> Result<()>;
+}
+impl Came for Queued {
+    fn bytes(&self) -> &[u8] {
+        &self.input().tensors()[0]
+    }
+    fn stands(&self) -> Result<()> {
+        self.check_dispatch()
+    }
+}
 /// A request's step on its way to the engine: what a thread of another request needs to run it.
-struct Row {
+struct Row<C = Queued> {
     session: String,
     call: RunChunk,
-    chunk: Queued,
+    chunk: C,
     first: bool,
     /// The step's rows give tokens (the last stage's head).
     head: bool,
     abort: Arc<AtomicBool>,
 }
 /// What a step gave: its queued step, for what is sent on, its output and its pass's time.
-struct StepRan {
-    chunk: Queued,
+struct StepRan<C = Queued> {
+    chunk: C,
     output: Option<Output>,
     took: Duration,
 }
-impl Row {
+impl<C: Came> Row<C> {
     /// The step's inputs: the token ids, or the boundary's tensors one after the other, each as
     /// long as its layout says.
     fn inputs(&self) -> Result<Vec<&[u8]>> {
-        let bytes: &[u8] = &self.chunk.input().tensors()[0];
+        let bytes = self.chunk.bytes();
         if self.first {
             return Ok(vec![bytes]);
         }
@@ -1334,10 +1347,10 @@ impl Row {
         if self.abort.load(Ordering::Acquire) {
             return Err(Error::Expired);
         }
-        self.chunk.check_dispatch()
+        self.chunk.stands()
     }
     /// The step in a pass of its own.
-    fn alone(self, worker: &mut EngineWorker) -> Result<StepRan> {
+    fn alone(self, worker: &mut EngineWorker) -> Result<StepRan<C>> {
         self.may_start()?;
         let started = Instant::now();
         let (session, call) = (&self.session, &self.call);
@@ -1389,13 +1402,17 @@ impl Row {
     /// #200: the next rows of several requests, in one pass of the engine: what each gave, or
     /// why it did not run (the others did). A request torn down before the pass is not in it; one
     /// torn down during it has its row's result dropped by its own thread, so a pass is never
-    /// cancelled for one of its requests. A row that cannot go with the others (it goes back over
+    /// cancelled for one of its requests. Nor is one in it whose bytes are not what its step says:
+    /// that request ends, by itself. A row that cannot go with the others (it goes back over
     /// drafts that failed) has a pass of its own after theirs, as does one that is by itself.
-    fn together(worker: &mut EngineWorker, rows: Vec<(u64, Self)>) -> Vec<(u64, Result<StepRan>)> {
+    fn together(
+        worker: &mut EngineWorker,
+        rows: Vec<(u64, Self)>,
+    ) -> Vec<(u64, Result<StepRan<C>>)> {
         let mut out = Vec::with_capacity(rows.len());
         let mut ready = Vec::with_capacity(rows.len());
         for (request, row) in rows {
-            match row.may_start() {
+            match row.may_start().and_then(|()| row.inputs().map(drop)) {
                 Ok(()) => ready.push((request, row)),
                 Err(error) => out.push((request, Err(error))),
             }
@@ -3293,6 +3310,170 @@ fn records(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A step's bytes, for a pass without a daemon.
+    #[cfg(unix)]
+    struct Bytes(Vec<u8>);
+    #[cfg(unix)]
+    impl Came for Bytes {
+        fn bytes(&self) -> &[u8] {
+            &self.0
+        }
+        fn stands(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+    /// Three requests' rows in one pass, the middle one's a byte short: the other two have their
+    /// tokens, and only that one ends. (An engine whose replies are written beforehand: a last
+    /// stage of three sessions, each past its prompt.)
+    #[cfg(unix)]
+    #[test]
+    fn a_row_whose_bytes_do_not_fit_ends_its_own_request_alone() {
+        use serde_json::{Value, json};
+        use starlings_adapters::partial::{Dimension, OutputTokens, TensorPattern, glyd::Approval};
+        use std::{io::Write as _, os::fd::OwnedFd};
+        let mut boundary = BoundaryContract::decode(
+            include_bytes!("../../../examples/partial-boundary.json"),
+            FixtureMode::Simulation,
+        )
+        .unwrap();
+        for patterns in [&mut boundary.inputs, &mut boundary.outputs] {
+            patterns[0].role = TensorHeaderTensorRole::Residual;
+            patterns[1].role = TensorHeaderTensorRole::Hidden;
+            for p in patterns {
+                p.shape = vec![Dimension::Tokens, Dimension::Fixed(bounded(2).unwrap())];
+            }
+        }
+        boundary.outputs = vec![TensorPattern {
+            role: TensorHeaderTensorRole::TokenIds,
+            dtype: TensorHeaderDtype::U32,
+            shape: vec![Dimension::Tokens],
+        }];
+        boundary.output_tokens = OutputTokens::SampledOne;
+        let workload = &mut boundary.key.workload;
+        workload.sessions = bounded(3).unwrap();
+        let context = workload.context_tokens.get();
+        let about = json!({"protocol": "glyd-range/1", "incarnation": "6649fc7bbb44e0f9",
+            "pid": 123, "build": {"version": "synthetic"}, "model": {"vocab": 16, "hidden": 2},
+            "stage": {"first": false, "last": true}, "boundary": {"dtype": "bf16",
+            "bytes_per_row": 8, "tensors": [{"name": "residual", "shape": ["rows", 2]},
+            {"name": "mlp_out", "shape": ["rows", 2]}], "tokens": false},
+            "state": {"reset": "synthetic"}, "ops": ["describe", "prepare", "commit",
+            "begin_session", "run_chunk", "status", "cancel", "end_session", "unload"],
+            "device": 0, "limits": {"sessions": 3, "context_tokens": context,
+            "chunk_tokens": workload.prefill_chunk_tokens.get(), "max_head_bytes": 1 << 20,
+            "max_body_bytes": 1 << 26}});
+        let mut replies = vec![
+            about.clone(),
+            json!({"instance": "i", "weights_bytes": 100, "kv_bytes": 21, "state_bytes": 30,
+                "scratch_bytes": 40, "engine_bytes": 191, "peak_bytes": 200}),
+            json!({"committed": true, "ready": true}),
+        ];
+        replies.extend((0..3).map(|i| {
+            json!({"session": format!("s{i}"), "context_tokens": context, "tokens": 0,
+                "kv_bytes": 7, "state_bytes": 10})
+        }));
+        let prompt = json!({"rows": 2, "position_end": 2, "token": 5, "logit": 0.5});
+        replies.extend(std::iter::repeat_n(prompt, 3));
+        let token = |t: u32| json!({"ok": true, "position_end": 3, "token": t, "logit": 0.5});
+        replies.push(json!({"rows": [token(6), token(7)], "passes": 1}));
+        let ((from, mut engine), (_requests, to)) =
+            (std::io::pipe().unwrap(), std::io::pipe().unwrap());
+        for (i, mut reply) in replies.into_iter().enumerate() {
+            (reply["id"], reply["ok"]) = (format!("c{}", i + 1).into(), true.into());
+            let head = serde_json::to_vec(&reply).unwrap();
+            engine
+                .write_all(&(head.len() as u32).to_le_bytes())
+                .unwrap();
+            engine.write_all(&[0; 4]).unwrap();
+            engine.write_all(&head).unwrap();
+        }
+        let mut worker: EngineWorker = glyd::Worker::new(
+            OwnedFd::from(from).into(),
+            OwnedFd::from(to).into(),
+            Approval {
+                descriptor: glyd::descriptor_digest(&about).unwrap(),
+                engine_bytes_limit: 1000,
+                payload_bytes_limit: 1024,
+                first: false,
+                last: true,
+                vocabulary: 16,
+                boundary: boundary.clone(),
+            },
+            FixtureMode::Simulation,
+        )
+        .unwrap();
+        worker.describe().unwrap();
+        worker.receive().unwrap();
+        worker.prepare().unwrap();
+        worker.receive().unwrap();
+        worker.commit().unwrap();
+        worker.receive().unwrap();
+        let header: Value =
+            serde_json::from_slice(include_bytes!("../../../examples/tensor-header.json")).unwrap();
+        let call = |i: u32, decode: bool| {
+            let id = |n: u32| json!(format!("00000000-0000-4000-9000-{n:012x}"));
+            let mut header = header.clone();
+            (header["session_id"], header["generation_id"]) = (id(i), id(i));
+            header["invocation_id"] = id(10 * (i + 1) + u32::from(decode));
+            let header: TensorHeader = serde_json::from_value(header).unwrap();
+            let mut scope = DataScope::from(&header);
+            scope.sequence = Decimal(decode.into());
+            let (start, rows) = if decode { (2, 1) } else { (0, 2) };
+            RunChunk {
+                version: Version,
+                inputs: boundary.layouts(rows, 1024).unwrap().0,
+                step: StepIdentity {
+                    scope,
+                    phase: match decode {
+                        true => TensorHeaderPhase::Decode,
+                        false => TensorHeaderPhase::Prefill,
+                    },
+                    position_start: bounded(start).unwrap(),
+                    token_count: bounded(rows).unwrap(),
+                },
+            }
+        };
+        for i in 0..3 {
+            let owner = call(i, false).step.scope;
+            worker.begin_session(owner, 2, 2, None).unwrap();
+            worker.receive().unwrap();
+        }
+        for i in 0..3 {
+            let c = call(i, false);
+            worker
+                .run_chunk(
+                    &format!("s{i}"),
+                    &c,
+                    &c.step,
+                    &[[0; 8], [0; 8]],
+                    true,
+                    false,
+                )
+                .unwrap();
+            worker.receive().unwrap();
+        }
+        let rows = (0..3).map(|i| {
+            let row = Row {
+                session: format!("s{i}"),
+                call: call(i, true),
+                chunk: Bytes(vec![0; if i == 1 { 7 } else { 8 }]),
+                first: false,
+                head: true,
+                abort: Default::default(),
+            };
+            (u64::from(i), row)
+        });
+        let mut ran = Row::together(&mut worker, rows.collect());
+        ran.sort_by_key(|(request, _)| *request);
+        let ran: Vec<_> = (ran.into_iter())
+            .map(|(_, ran)| match ran?.output {
+                Some(Output::Token { token, .. }) => Ok(token),
+                _ => panic!("a last stage gives tokens"),
+            })
+            .collect();
+        assert_eq!(ran, [Ok(6), Err(Error::Invalid), Ok(7)]);
+        assert!(!worker.is_ambiguous());
+    }
     fn client(n: u64) -> starlings_protocol::NodeId {
         format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap()
     }
