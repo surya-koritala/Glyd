@@ -23,6 +23,11 @@ pub(super) fn head_parts(case: &str, level: &str, dir: &Path, o: &DynOpts, k: us
 /// The different tokens a reply holds more than, for its guesses to be some kept and some not.
 const WORDS: usize = 8;
 
+/// The guesses of every single reply that have to be kept, and as many that have to be refused, for a comparison of the replies to say anything of a head that agrees with its model at times. (A count a reply,
+/// not a share of the rounds: how many of a hundred rounds keep a guess is the draw's and the GPU's own, a quarter for one family's random model, and a bound beside that share is met on one card and missed
+/// on another.)
+const BOTH_WAYS: usize = 8;
+
 /// A scheduler of `users` sequences on `e`.
 fn sched(e: &mut Dyn, users: usize) -> Result<Sched<&mut dyn ModelStep>> {
     use crate::conv::Gen;
@@ -110,23 +115,27 @@ fn agreed(case: &str, level: &str, k: usize, one_exact: bool) -> Result<usize> {
         s.heads_most(None);
         s.heads_cost_nothing();
         // (how many trials there are is the choice's own: one is enough where the guesses gain clearly. Counted: the rounds of the replies that begin after one)
-        let (mut got, mut after) = (Vec::new(), 0);
+        let (mut got, mut after, mut fewest) = (Vec::new(), 0, [usize::MAX; 2]);
         for a in &asks {
-            let (trials, rounds) = (s.stats.trials, s.stats.drafts[0]);
+            let (trials, [rounds, guessed, kept]) = (s.stats.trials, s.stats.drafts);
             got.push(replies_of(&mut s, std::slice::from_ref(a), 0, 0)?.remove(0));
             after += if trials > 0 { s.stats.drafts[0] - rounds } else { 0 };
+            let kept = s.stats.drafts[2] - kept;
+            fewest = [fewest[0].min(kept as usize), fewest[1].min((s.stats.drafts[1] - guessed - kept) as usize)];
         }
         let ([rounds, guessed, kept], trials, lost) = (s.stats.drafts, s.stats.trials, s.stats.follow_lost);
         let words = several(&want);
-        let judged = 4 * kept > rounds && kept < guessed && words > WORDS;
+        let judged = fewest.iter().all(|&n| n >= BOTH_WAYS) && words > WORDS;
         let good = (got == want || !one_exact) && after > 0 && lost == 0 && judged;
         println!(
-            "{} {case}: a head that often agrees with its model: {} of {} replies the model's own, {kept} of {guessed} guesses kept in {rounds} rounds, {after} of them after a trial of plain steps, {trials} trials, {lost} \
-             rows the head lacked; {words} different tokens at least in a reply, drawn at a temperature of {drawn}{}",
+            "{} {case}: a head that often agrees with its model: {} of {} replies the model's own, {kept} of {guessed} guesses kept in {rounds} rounds, at least {} kept and {} refused in a reply, {after} rounds after a trial \
+             of plain steps, {trials} trials, {lost} rows the head lacked; {words} different tokens at least in a reply, drawn at a temperature of {drawn}{}",
             if good { "PASS" } else { "FAIL" },
             got.iter().zip(&want).filter(|(a, b)| a == b).count(),
             want.len(),
-            if judged { "" } else { "; its guesses are not both kept and refused, or its replies go round in a few tokens: this judged nothing" }
+            fewest[0],
+            fewest[1],
+            if judged { "" } else { "; a reply has too few guesses kept or too few refused, or its replies go round in a few tokens: this judged nothing" }
         );
         Ok(!good as usize)
     });
