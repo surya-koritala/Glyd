@@ -61,9 +61,10 @@ be an extra launch on the sender for nothing; the engine carries the pair.
 Byte layout of a chunk's boundary (`rows` tokens): the residual, row-major, `rows x hidden` u16 little-endian (the bf16
 bits), then mlp_out the same; `2 x rows x hidden x 2` bytes in all. Qwen3.5-9B (hidden 4,096): 16,384 bytes a token; a
 1,024-token chunk is 16 MiB. The last stage takes the pair in and gives the token and its logit back, and the logits of
-the last row as a body where asked (`vocab` u16 bf16 words: 496,640 bytes for Qwen3.5-9B). With `head_rows` k it runs the
+the last row as a body where asked (`logits` true: `vocab` u16 bf16 words, 496,640 bytes for Qwen3.5-9B; `logits` `"f32"`:
+the floats as the head left them, twice the bytes). With `head_rows` k it runs the
 head on the last k rows of the chunk (a draft's check): a greedy token a row, and the k rows' logits as the body
-(`k x vocab` words, row after row) where asked. A stage that is not the last gives no logits.
+(`k x vocab` values, row after row) where asked. A stage that is not the last gives no logits.
 
 Positions: explicit. A chunk carries `position_start`; row `i` is position `position_start + i`. Each stage holds the
 rotary tables and applies the rotary embedding to its own full-attention layers' queries and keys; nothing about
@@ -123,7 +124,7 @@ before anything is allocated, and the worker ends (the stream is not trusted pas
 | `prepare` | | loads the stage: `instance` (a handle), `load_s`, `describe`, `weights_bytes`, `kv_bytes`, `state_bytes`, `scratch_bytes`, `engine_bytes`, `peak_bytes`, `device` {name, compute_capability, free_bytes, total_bytes}. A second `prepare` is refused until `unload` |
 | `commit` | `instance` | `committed`, `ready`. Nothing runs before it |
 | `begin_session` | `instance` | `session` (a handle), `context_tokens`, `kv_bytes`, `state_bytes` (the session's own), `tokens` 0. The states zeroed. While fewer than `limits.sessions` are open |
-| `run_chunk` | `session`, `phase` (prefill, decode), `position_start`, `head` (true: the last stage runs the head on the last row), the first stage: `tokens` [ids]; a later stage: `rows` and the body (the boundary of the stage before); the last stage: `logits` true for the body, `head_rows` k (1 by default: the head on the last k rows, at most the chunk and `--head-rows`), `sampling` {temperature, top_p, top_k, min_p, seed, step} (below; with head_rows 1); any stage: `verify` true (a verify chunk: phase decode, 1 to `verify_rows` rows), `keep_previous` K (below: drafted tokens) | `rows`, `position_end`; a stage that is not the last: the body (the boundary) and `body` {what, rows, bytes}; the last, with `head`: `token`, `logit` (the last row's: the greedy token, or the drawn one and its logit), `tokens` [the greedy token of each of the k rows] where `head_rows` was given, and the logits' body where asked (`body` {what, dtype, rows k, width, bytes}) |
+| `run_chunk` | `session`, `phase` (prefill, decode), `position_start`, `head` (true: the last stage runs the head on the last row), the first stage: `tokens` [ids]; a later stage: `rows` and the body (the boundary of the stage before); the last stage: `logits` true for the body in bf16, `"f32"` for it in floats (`body` {dtype} says which), `head_rows` k (1 by default: the head on the last k rows, at most the chunk and `--head-rows`), `sampling` {temperature, top_p, top_k, min_p, seed, step} (below; with head_rows 1); any stage: `verify` true (a verify chunk: phase decode, 1 to `verify_rows` rows), `keep_previous` K (below: drafted tokens) | `rows`, `position_end`; a stage that is not the last: the body (the boundary) and `body` {what, rows, bytes}; the last, with `head`: `token`, `logit` (the last row's: the greedy token, or the drawn one and its logit), `tokens` [the greedy token of each of the k rows] where `head_rows` was given, and the logits' body where asked (`body` {what, dtype, rows k, width, bytes}) |
 | `status` | `session` (optional) | `state` (empty, idle, running, cancelling, cancelled), `incarnation`, `instance`, `session`, `session_cancelled`, `tokens` (the named session's, else the earliest begun open one's), `running` {id, op, ms, session} or null, `sessions` [{session, tokens, cancelled}] (every open one, in the order begun), `draws` {from_gpu, read_row} (the sampled tokens this process drew from what its GPU made of the row, and by reading the whole row: none is to be of the second). Answered by the control thread at once, whatever runs |
 | `cancel` | `session` | the status (that session's). The session takes no more chunks; a chunk under way runs to its end, its output is withdrawn (its reply is an error), the state has it. Another session is not touched. `end_session` closes it |
 | `end_session` | `session` | `ended`, `tokens`, `cancelled`. Waits its turn behind a chunk under way |
@@ -259,7 +260,7 @@ from another build of the program (a release build's) against this build's whole
 `describe`, `tokenize`, `detokenize`, `inspect` before `prepare`, a refused handle and `exit`.
 
 One process, one GPU: the whole model loaded, a prompt of N random tokens (`report::random_prompt`, the bench's) and
-`--new` greedy tokens, every step's logits (the bf16 words) and token kept; the whole model freed; the stages loaded
+`--new` greedy tokens, every step's logits and token kept; the whole model freed; the stages loaded
 (`Split`, each stage's weights once, cut before each of `--cuts`, or in the middle), the same run, every step's logits and
 token compared bit for bit; with `--workers`, the whole model once more (the scheduler's sampled replies made between the two), and the stages again as `glyd-engine rangeworker` processes chained through the
 protocol, compared the same way, then the protocol's rules: a repeated request id, a conflicting repeat, a stale position,
@@ -343,7 +344,7 @@ nothing on the command line changes. What differs from a stage on an NVIDIA GPU:
   head whose logit is not finite is refused in words, never written into a reply.
 - `rangecheck` on a Mac checks the whole model on the Apple GPU, the stages in one process (each its own model of its own
   layers) and, with `--workers`, a worker process a stage: the workers give the in-process stages' tokens, each reply's
-  `logit` to the bit and the same bf16 logits. With `--sessions 2` each worker holds a second session, on another prompt,
+  `logit` to the bit and the same logits. With `--sessions 2` each worker holds a second session, on another prompt,
   drawn by serve's sampler between the first's steps: its draws are the in-process stages' to the bit.
 
 ## Against Compute's proposal (partial-worker-contract.md)

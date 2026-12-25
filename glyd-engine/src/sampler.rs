@@ -607,9 +607,9 @@ pub fn key(x: f32, token: u32) -> u64 {
     ((key32(x) as u64) << 32) | (u32::MAX - token) as u64
 }
 
-/// A draw a step makes itself, on the GPU, of the model's own row (`Params::drawn_by_the_step`; kernels/engine.cu `draw_rows_bf16`, whose `RowDraw` it is), so that the step after
-/// it can read the token there and be launched before this one lands. The token is `Sampler::sample`'s, seed for seed (`emu::draw_of` is the kernel's way in words):
-/// the row's bf16 values in the draw's order, equal ones by the smaller token, are the list; the top-k, the min-p's floor and the top-p's share each keep a first part of
+/// A draw a step makes itself, on the GPU, of the model's own row (`Params::drawn_by_the_step`; kernels/engine.cu `draw_rows`, whose `RowDraw` it is), so that the step after
+/// it can read the token there and be launched before this one lands. The token is `Sampler::sample`'s, seed for seed (`emu::draw_of` says what the kernel computes):
+/// the row's values in the draw's order, equal ones by the smaller token, are the list; the top-k, the min-p's floor and the top-p's share each keep a first part of
 /// it, so what all three keep is the lightest of the three, and the token is where the draw's point falls in its weight.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1860,13 +1860,13 @@ pub fn argmax(l: &[f32]) -> u32 {
     at as u32
 }
 
-/// What a GPU's kernels make of a row of logits, made on the host (the tests, and the kernels' checks: kcheck.rs): its candidates (`topk64_*`), its total, bins and tokens of a
-/// query (`draw_total_*`, `draw_bins_*`, `draw_tokens_*`), a row as their view, and the draw an engine makes from them.
+/// What a GPU's kernels make of a row of logits, made on the host (the tests, and the kernels' checks: kcheck.rs): its candidates (`topk64_f32`), its total, bins and tokens of a
+/// query (`draw_total`, `draw_bins`, `draw_tokens`), a row as their view, and the draw an engine makes from them.
 #[cfg(any(test, feature = "dev"))]
 pub mod emu {
     use super::*;
 
-    /// The `kern::TOPK` largest of a row, largest first, equal ones by the smaller token (`topk64_f32`, `topk64_bf16`).
+    /// The `kern::TOPK` largest of a row, largest first, equal ones by the smaller token (`topk64_f32`).
     pub fn top(w: &[f32]) -> Vec<(u32, f32)> {
         let mut i: Vec<u32> = (0..w.len() as u32).collect();
         i.sort_by(|&a, &b| key32(w[b as usize]).cmp(&key32(w[a as usize])).then(a.cmp(&b)));
@@ -1923,8 +1923,8 @@ pub mod emu {
         out
     }
 
-    /// The token the step's kernel draws from a row of bf16 values (`draw_rows_bf16`): its way, in words. The row's values are counted by their 16 bits in the draw's order
-    /// (`places`), a value's tokens weighing the same; a place in the list is then a value and how many of its tokens come before.
+    /// The token the step's kernel draws from a row (kernels/engine.cu `draw_rows`): what it computes, in the draw's order (the largest first, equal values by the smaller token).
+    /// A value's tokens weigh the same; a place in the list is then a value and how many of its tokens come before.
     pub fn draw_of(row: &[f32], d: &Draw) -> u32 {
         let first = top(row)[0];
         let q = |x: f32| (x - first.1) / d.temperature;

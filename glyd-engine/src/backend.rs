@@ -934,12 +934,12 @@ fn runs(ordinal: i32, m: &'static Made) -> Result<String> {
     // the largest of 4,096 numbers, at a place the numbers do not tell
     const N: usize = 4096;
     const AT: usize = 2741;
-    let logits: Vec<u16> = (0..N).map(|i| (if i == AT { 7.5f32 } else { -1.0 - (i % 97) as f32 }).to_bits()).map(|b| (b >> 16) as u16).collect();
-    let (x, tok, val) = (crate::dev::Buf::new(2 * N)?, crate::dev::Buf::zeroed(4)?, crate::dev::Buf::zeroed(4)?);
+    let logits: Vec<f32> = (0..N).map(|i| if i == AT { 7.5 } else { -1.0 - (i % 97) as f32 }).collect();
+    let (x, tok, val) = (crate::dev::Buf::new(4 * N)?, crate::dev::Buf::zeroed(4)?, crate::dev::Buf::zeroed(4)?);
     x.write(0, &logits)?;
-    let k = dev.typed::<crate::kt::argmax_bf16>()?;
-    // SAFETY: live buffers of the sizes the kernel reads and writes (N bf16, an int, a float), its block as src/kern/mod.rs launches it.
-    unsafe { crate::launch!(k, [1, 1, 1], [1024, 1, 1], dev.stream; x.ptr, N as i32, tok.ptr, val.ptr)? };
+    let k = dev.typed::<crate::kt::argmax_f32>()?;
+    // SAFETY: live buffers of the sizes the kernel reads and writes (N floats, an int, a float), its block as src/kern/mod.rs launches it, one a row, which touches no other.
+    unsafe { crate::launch!(k, [1, 1, 1], [1024, 1, 1], dev.stream; x.ptr, N as i32, tok.ptr, val.ptr, 0, 0)? };
     dev.sync()?;
     let (mut t, mut f) = ([0i32], [0f32]);
     tok.read(0, &mut t)?;

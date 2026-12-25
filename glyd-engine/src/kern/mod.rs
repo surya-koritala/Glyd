@@ -102,7 +102,7 @@ fn tiles(dev: &Dev, list: &[(&'static str, TileLoad, u32, u32, u32, u32, u32)]) 
         .collect()
 }
 
-/// What a head does to its product's logits, where they are made in fp32 (`Kern::logits_steps`): each entry's factor (fp32, on the device; 0: none), the multiplier and the soft-cap (0: none),
+/// What a head does to its product's logits (`Kern::logits_steps`): each entry's factor (fp32, on the device; 0: none), the multiplier and the soft-cap (0: none),
 /// the correction's eight numbers (on the device; 0: none), the entries it never writes (from, to).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeadSteps {
@@ -134,28 +134,31 @@ pub struct Kern {
     parts_rows: crate::kt::parts_rows,
     pub(crate) rows: RowKern,
     qk_norm_rope: crate::kt::qk_norm_rope,
-    argmax: crate::kt::argmax_bf16,
-    topk: crate::kt::topk64_bf16,
-    gather: crate::kt::gather_bf16,
-    /// The row a draw sees (`ProcGpu`), and its candidates made of it; a draw's total, bins and tokens of a row of bf16 logits or of floats (`sampler::View`).
+    argmax: crate::kt::argmax_f32,
+    /// What the blocks that share a row's argmax leave each other (`Kern::argmax_rows`), a row's largest so far (u64) for each multiprocessor, then the blocks that have ended (i32): zero between launches.
+    argmax_parts: Buf,
+    gather: crate::kt::gather_f32,
+    widen: crate::kt::widen_bf16,
+    /// The row a draw sees (`ProcGpu`), and its candidates made of it; a draw's total, bins and tokens of a row (`sampler::View`).
     proc_fill: crate::kt::proc_fill,
     proc_entries: crate::kt::proc_entries,
-    topk_f32: crate::kt::topk64_f32,
-    /// A block of a prompt's fp32 logits: the head's steps after its product, and its part of each row's figures (src/dynamic/score.rs).
+    topk: crate::kt::topk64_f32,
+    /// The head's steps after its product, and a block of a prompt's logits' part of each row's figures (src/dynamic/score.rs).
     logits_steps: crate::kt::logits_steps_f32,
     logits_fold: crate::kt::logits_fold_f32,
-    draw_total: (crate::kt::draw_total_bf16, crate::kt::draw_total_f32),
-    draw_bins: (crate::kt::draw_bins_bf16, crate::kt::draw_bins_f32),
-    draw_tokens: (crate::kt::draw_tokens_bf16, crate::kt::draw_tokens_f32),
+    logits_add: crate::kt::logits_add_f32,
+    draw_total: crate::kt::draw_total,
+    draw_bins: crate::kt::draw_bins,
+    draw_tokens: crate::kt::draw_tokens,
     draw_weight_sums: crate::kt::draw_weight_sums,
-    draw_rows: crate::kt::draw_rows_bf16,
+    draw_rows: crate::kt::draw_rows,
     kv12_rows: crate::kt::kv12_rows,
     row_tables: crate::kt::row_tables,
     swap_copy: crate::kt::swap_copy,
     /// None in a table made without it (a step is then not launched before the one before it is read); `load` always has it.
     step_ids: Option<crate::kt::step_ids>,
-    expsum: crate::kt::expsum_bf16,
-    logsumexp: crate::kt::logsumexp_bf16,
+    expsum: crate::kt::expsum_f32,
+    logsumexp: crate::kt::logsumexp_f32,
     read_stream: crate::kt::read_stream,
 }
 
@@ -175,16 +178,18 @@ impl Kern {
             rows: RowKern::load(dev)?,
             qk_norm_rope: dev.typed()?,
             argmax: dev.typed()?,
-            topk: dev.typed()?,
+            argmax_parts: Buf::zeroed(12 * dev.sms.max(1) as usize)?,
             gather: dev.typed()?,
+            widen: dev.typed()?,
             proc_fill: dev.typed()?,
             proc_entries: dev.typed()?,
-            topk_f32: dev.typed()?,
+            topk: dev.typed()?,
             logits_steps: dev.typed()?,
             logits_fold: dev.typed()?,
-            draw_total: (dev.typed()?, dev.typed()?),
-            draw_bins: (dev.typed()?, dev.typed()?),
-            draw_tokens: (dev.typed()?, dev.typed()?),
+            logits_add: dev.typed()?,
+            draw_total: dev.typed()?,
+            draw_bins: dev.typed()?,
+            draw_tokens: dev.typed()?,
             draw_weight_sums: dev.typed()?,
             draw_rows: dev.typed()?,
             kv12_rows: dev.typed()?,
@@ -425,7 +430,12 @@ impl Kern {
         if v % 8 != 0 {
             return crate::ffi::err(format!("vocabulary {v}: not supported"));
         }
-        launch!(self.argmax, [rows, 1, 1], [1024, 1, 1], s; logits, v, token, value)
+        // (as many blocks a row as the GPU has multiprocessors for. A block's 1,024 threads read 4 entries each in one go, so a row is handed out 4,096 entries in turn, and to no more
+        // blocks than it has turns; that size follows from the launch, no other was timed. A row is shared at all because whole steps on an L4 and an RTX 4080 SUPER took longer where one
+        // block read it as floats than where it read 16-bit values)
+        let parts = (self.sms / rows.max(1)).clamp(1, (v as u32 / 4096).max(1));
+        let (most, ended) = (self.argmax_parts.ptr, self.argmax_parts.ptr + 8 * self.sms as u64);
+        launch!(self.argmax, [rows, parts, 1], [1024, 1, 1], s; logits, v, token, value, most, ended)
     }
 
     /// The `TOPK` largest of each of `rows` rows of v logits, largest first (equal values by the smaller index first), as the host's sampler orders its candidates: row r's token indices into `tok`[r * TOPK ..] (int32) and
@@ -434,13 +444,10 @@ impl Kern {
     /// # Safety
     /// As `copy_row`.
     pub unsafe fn topk_rows(&self, s: Stream, logits: u64, v: i32, rows: u32, tok: u64, val: u64) -> Result<()> {
-        if v % 8 != 0 || v < TOPK as i32 {
-            return crate::ffi::err(format!("vocabulary {v}: not supported"));
-        }
-        launch!(self.topk, [rows, 1, 1], [1024, 1, 1], s; logits, v, tok, val)
+        self.topk_into(s, logits, v as usize, rows as usize, 0, tok, val)
     }
 
-    /// Row `row`'s (`v` bf16 logits at `logits`) values at the `n` tokens `idx` (int, each below v) into `out` (f32).
+    /// Row `row`'s (`v` logits at `logits`) values at the `n` tokens `idx` (int, each below v) into `out` (f32).
     ///
     /// # Safety
     /// As `copy_row`; `idx` holds n ints below v and `out` room for n f32.
@@ -500,11 +507,15 @@ impl Kern {
         self.step_ids.is_some()
     }
 
-    pub unsafe fn gather_row(&self, s: Stream, logits: u64, v: usize, row: usize, idx: u64, n: usize, out: u64) -> Result<()> {
-        launch!(self.gather, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; logits + (row * v * 2) as u64, idx, n as i32, out)
+    /// The entries `idx` (n tokens, int32) of the row of logits at `row`, into `out` (f32).
+    ///
+    /// # Safety
+    /// As `copy_row`; every token is one of the row's, or of the rows that follow it where they were made together.
+    pub unsafe fn gather_row(&self, s: Stream, row: u64, idx: u64, n: usize, out: u64) -> Result<()> {
+        launch!(self.gather, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; row, idx, n as i32, out)
     }
 
-    /// Rows of W (`rows` rows of `v` floats at `w`) from the step's bf16 `logits`: row r from logits row `src`[r] (int32 on the device), each token's logit where row r's mask (`words`
+    /// Rows of W (`rows` rows of `v` floats at `w`) from the step's `logits`: row r from logits row `src`[r] (int32 on the device), each token's logit where row r's mask (`words`
     /// u32 a row at `mask`: the first nonzero where the row has one, then token t's bit in word 1 + t / 32) allows it, else -inf (`proc_fill`).
     ///
     /// # Safety
@@ -543,18 +554,26 @@ impl Kern {
         launch!(self.proc_entries, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; logits, v as i32, src, mask, words as i32, ent, bias, n as i32, scal, w)
     }
 
-    /// `topk_rows` of rows of floats (W, `rows` of `v`): row r's TOPK into `tok` and `val` at row `dst`[r] (int32 on the device; 0: r).
+    /// `topk_rows` of `rows` rows of `v` at `w` (the logits, or W): row r's TOPK into `tok` and `val` at row `dst`[r] (int32 on the device; 0: r).
     ///
     /// # Safety
     /// As `copy_row`; `dst` holds `rows` rows and `tok` and `val` TOPK for every row it names.
-    pub unsafe fn topk_f32(&self, s: Stream, w: u64, v: usize, rows: usize, dst: u64, tok: u64, val: u64) -> Result<()> {
+    pub unsafe fn topk_into(&self, s: Stream, w: u64, v: usize, rows: usize, dst: u64, tok: u64, val: u64) -> Result<()> {
         if !v.is_multiple_of(8) || v < TOPK || rows == 0 {
-            return crate::ffi::err(format!("the candidates of {rows} rows of {v} floats: not supported"));
+            return crate::ffi::err(format!("the candidates of {rows} rows of a vocabulary of {v}: not supported"));
         }
-        launch!(self.topk_f32, [rows as u32, 1, 1], [1024, 1, 1], s; w, v as i32, dst, tok, val)
+        launch!(self.topk, [rows as u32, 1, 1], [1024, 1, 1], s; w, v as i32, dst, tok, val)
     }
 
-    /// The head's steps after its product on `n` rows of `b` fp32 logits at `x`, the vocabulary's entries from `v0` on (kernels/engine.cu `logits_steps_f32`).
+    /// A rounded product's `n` values at `y` (bf16) widened into the logits' floats at `x` (kernels/engine.cu `widen_bf16`).
+    ///
+    /// # Safety
+    /// As `copy_row`; both on 16 bytes, `n` a multiple of 8.
+    pub unsafe fn widen(&self, s: Stream, y: u64, n: usize, x: u64) -> Result<()> {
+        launch!(self.widen, [(n as u32).div_ceil(2048).min(4096), 1, 1], [256, 1, 1], s; y, n as i64, x)
+    }
+
+    /// The head's steps after its product on `n` rows of `b` logits at `x`, the vocabulary's entries from `v0` on (kernels/engine.cu `logits_steps_f32`).
     ///
     /// # Safety
     /// As `copy_row`; `st.chan` holds the vocabulary's factors and `st.fix` eight numbers, where they are not 0.
@@ -563,7 +582,15 @@ impl Kern {
         launch!(self.logits_steps, [((n * b) as u32).div_ceil(256).min(4096), 1, 1], [256, 1, 1], s; x, n as i32, b as i32, v0 as i32, st.chan, st.mult, st.cap, st.fix, m0, m1)
     }
 
-    /// The part of `n` rows' figures that `b` fp32 logits a row at `x` add, the vocabulary's entries from `v0` on, whose largest are at `top` (`topk_f32`'s tokens and values): into the
+    /// `n` values at `x` plus those at `y`, floats, into `x`: a drafting head's second matrix's output on the logits of its first (kernels/engine.cu `logits_add_f32`).
+    ///
+    /// # Safety
+    /// As `copy_row`.
+    pub unsafe fn logits_add(&self, s: Stream, x: u64, y: u64, n: usize) -> Result<()> {
+        launch!(self.logits_add, [(n as u32).div_ceil(256).min(4096), 1, 1], [256, 1, 1], s; x, y, n as i32)
+    }
+
+    /// The part of `n` rows' figures that `b` logits a row at `x` add, the vocabulary's entries from `v0` on, whose largest are at `top` (`topk_into`'s tokens and values): into the
     /// figures `into` of the blocks before (the largest's tokens and values, the sums of exponentials, the logit of each row's token at `next`; kernels/engine.cu `logits_fold_f32`).
     ///
     /// # Safety
@@ -577,20 +604,17 @@ impl Kern {
         launch!(self.logits_fold, [n as u32, 1, 1], [1024, 1, 1], s; x, b as i32, v0 as i32, next, tok, val, ctok, cval, sum, own)
     }
 
-    /// A draw's total (`sampler::View::total`) of each of `rows` rows of `v` (bf16 logits, or floats where `f32`) at `rows_at`: row r's sum of its tokens' weights about `maxv`[r]
+    /// A draw's total (`sampler::View::total`) of each of `rows` rows of `v` floats (logits, or W) at `rows_at`: row r's sum of its tokens' weights about `maxv`[r]
     /// (f32, its largest) at `temperature` into `out`[r] (u64).
     ///
     /// # Safety
     /// As `copy_row`; `maxv` and `out` hold `rows` values.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn draw_total(&self, s: Stream, rows_at: u64, f32: bool, v: usize, rows: u32, maxv: u64, temperature: f32, out: u64) -> Result<()> {
-        match f32 {
-            true => launch!(self.draw_total.1, [rows, 1, 1], [1024, 1, 1], s; rows_at, v as i32, maxv, temperature, out),
-            false => launch!(self.draw_total.0, [rows, 1, 1], [1024, 1, 1], s; rows_at, v as i32, maxv, temperature, out),
-        }
+    pub unsafe fn draw_total(&self, s: Stream, rows_at: u64, v: usize, rows: u32, maxv: u64, temperature: f32, out: u64) -> Result<()> {
+        launch!(self.draw_total, [rows, 1, 1], [1024, 1, 1], s; rows_at, v as i32, maxv, temperature, out)
     }
 
-    /// The draws of a step's head rows made on the GPU (`sampler::Draw`): draw i of the `n` at `draws` from row `draw.row` of the bf16 logits (`v` a row), whose largest is
+    /// The draws of a step's head rows made on the GPU (`sampler::Draw`): draw i of the `n` at `draws` from row `draw.row` of the logits (`v` a row), whose largest is
     /// `maxv`[row] (f32), its token into `tok`[row] (int32), which holds the largest logit's (the head's own).
     ///
     /// # Safety
@@ -602,32 +626,26 @@ impl Kern {
         launch!(self.draw_rows, [n as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, draws, maxv, tok)
     }
 
-    /// A query's bins of the row of `v` at `row` (bf16 logits, or floats where `f32`), into `out` (`DRAW_BINS_BYTES`: 256 counts, u32, then 256 weights, least and greatest keys, u64).
+    /// A query's bins of the row of `v` at `row` (floats: logits, or W's), into `out` (`DRAW_BINS_BYTES`: 256 counts, u32, then 256 weights, least and greatest keys, u64).
     ///
     /// # Safety
     /// As `copy_row`; `out` holds DRAW_BINS_BYTES.
-    pub unsafe fn draw_bins(&self, s: Stream, row: u64, f32: bool, v: usize, q: &Query, out: u64) -> Result<()> {
+    pub unsafe fn draw_bins(&self, s: Stream, row: u64, v: usize, q: &Query, out: u64) -> Result<()> {
         let (mx, t, lo, hi, qmin, shift) = (q.max, q.temperature, q.lo, q.hi, q.floor, q.shift as i32);
-        match f32 {
-            true => launch!(self.draw_bins.1, [1, 1, 1], [1024, 1, 1], s; row, v as i32, mx, t, lo, hi, qmin, shift, out),
-            false => launch!(self.draw_bins.0, [1, 1, 1], [1024, 1, 1], s; row, v as i32, mx, t, lo, hi, qmin, shift, out),
-        }
+        launch!(self.draw_bins, [1, 1, 1], [1024, 1, 1], s; row, v as i32, mx, t, lo, hi, qmin, shift, out)
     }
 
-    /// A query's tokens of the row of `v` at `row` (bf16 logits, or floats where `f32`): at most `cap`, token (int32) and logit (f32) into `tok` and `val`, how many there are into `n`
+    /// A query's tokens of the row of `v` at `row` (floats: logits, or W's): at most `cap`, token (int32) and logit (f32) into `tok` and `val`, how many there are into `n`
     /// (u32, zeroed here).
     ///
     /// # Safety
     /// As `copy_row`; `tok` and `val` hold `cap` values.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn draw_tokens(&self, s: Stream, row: u64, f32: bool, v: usize, q: &Query, cap: usize, n: u64, tok: u64, val: u64) -> Result<()> {
+    pub unsafe fn draw_tokens(&self, s: Stream, row: u64, v: usize, q: &Query, cap: usize, n: u64, tok: u64, val: u64) -> Result<()> {
         crate::dev::memset_async(n, 0, 4, s)?;
         let (mx, t, lo, hi, qmin, c) = (q.max, q.temperature, q.lo, q.hi, q.floor, cap as i32);
         let blocks = (v as u32).div_ceil(256).min(1024);
-        match f32 {
-            true => launch!(self.draw_tokens.1, [blocks, 1, 1], [256, 1, 1], s; row, v as i32, mx, t, lo, hi, qmin, c, n, tok, val),
-            false => launch!(self.draw_tokens.0, [blocks, 1, 1], [256, 1, 1], s; row, v as i32, mx, t, lo, hi, qmin, c, n, tok, val),
-        }
+        launch!(self.draw_tokens, [blocks, 1, 1], [256, 1, 1], s; row, v as i32, mx, t, lo, hi, qmin, c, n, tok, val)
     }
 
     /// Every float from -0 to -32 weighed on the GPU (`draw_weight_sums`): the sum of the weights and of each times its float's bits, mod 2^64, into `out` (two u64, zeroed here).
@@ -735,7 +753,7 @@ impl ProcGpu {
     /// queued on the stream. The room is made first (none is queued where it cannot be had: the caller's candidates are then the model's rows' own).
     ///
     /// # Safety
-    /// `logits` holds the head rows named (the vocabulary's bf16 each), `tok` and `val` TOPK for each, all live and on the engine's stream; the stream has run every copy the last call
+    /// `logits` holds the head rows named (the vocabulary's floats each), `tok` and `val` TOPK for each, all live and on the engine's stream; the stream has run every copy the last call
     /// queued (its pinned bytes are free), and no work it queued that reads W is still to run.
     pub unsafe fn queue(&mut self, kern: &Kern, dev: &Dev, rows: &[(usize, &Resolved)], logits: u64, tok: u64, val: u64) -> Result<()> {
         let (v, n) = (self.vocab, rows.len());
@@ -782,7 +800,7 @@ impl ProcGpu {
         let at = |o: usize| inp + 4 * o as u64;
         kern.proc_fill(s, logits, v, inp, at(o_mask), self.words, self.w.ptr, n)?;
         kern.proc_entries(s, logits, v, inp, at(o_mask), self.words, at(o_ent), at(o_bias), ents, at(o_scal), self.w.ptr)?;
-        kern.topk_f32(s, self.w.ptr, v, n, inp, tok, val)?;
+        kern.topk_into(s, self.w.ptr, v, n, inp, tok, val)?;
         self.made = rows.iter().map(|r| r.0).collect();
         Ok(())
     }

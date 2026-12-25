@@ -851,13 +851,25 @@ pub fn run() -> Result<bool> {
                     let at = std::time::Instant::now();
                     for _ in 0..40 {
                         // SAFETY: live buffers of these sizes; the stream orders the launches and is synchronized before they are read.
-                        unsafe { k.small.by(i == 1, s, xb.ptr, xs as i32, wb.ptr, y.ptr, ys as i32, m as u32, rows as i32, cols as i32)? };
+                        unsafe { k.small.by(i == 1, s, xb.ptr, xs as i32, wb.ptr, (y.ptr, false), ys as i32, m as u32, rows as i32, cols as i32)? };
                     }
                     dev.sync()?;
                     each.push(at.elapsed().as_secs_f64() * 1e6 / 40.0);
                 }
                 each.sort_by(f64::total_cmp);
                 us[i] = each[2];
+            }
+            for (many, y) in [(false, &a), (true, &b)] {
+                let f = Buf::zeroed(m * ys * 4)?;
+                // SAFETY: as above, of floats.
+                unsafe { k.small.by(many, s, xb.ptr, xs as i32, wb.ptr, (f.ptr, true), ys as i32, m as u32, rows as i32, cols as i32)? };
+                dev.sync()?;
+                let rounded: Vec<f32> = down32(&f, m * ys)?.into_iter().map(bf16).collect();
+                t.exact(
+                    &format!("the small product in floats, {m} rows by {rows} outputs, {}: rounded", if many { "8 rows a block" } else { "a row a block" }),
+                    &rounded,
+                    &down(y, m * ys)?,
+                );
             }
             t.exact(
                 &format!("the small product, {m} rows by {rows} outputs of {cols} columns: 8 rows a block against one"),
@@ -873,6 +885,17 @@ pub fn run() -> Result<bool> {
         let (n, bad) = crate::fold::wide_check(&dev)?;
         let ok = t.keep(bad.is_empty(), "the prompt kernel's wide block");
         println!("{ok} the prompt kernel's wide block: {n} products, {} differ{}", bad.len(), bad.first().map_or(String::new(), |b| format!(" (first: {b})")));
+    }
+
+    // a head's products, their sums as they are, against the same products rounded
+    {
+        let (n, bad) = crate::fold::floats_check(&dev, &lib)?;
+        let ok = t.keep(bad.is_empty() && n > 0, "the products in floats");
+        println!(
+            "{ok} the products in floats: {n}, {} not the rounded product's{}",
+            bad.len(),
+            bad.first().map_or(String::new(), |b| format!(" (first: {b})"))
+        );
     }
 
     if t.failed.is_empty() {
