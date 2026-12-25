@@ -388,14 +388,15 @@ mod tests {
     /// The recorded drafter `case` in fp32 with its drawn weights, the context it was recorded on, and its embedding and head.
     fn recorded(case: &str) -> (Fixture, RefDSpark, Vec<Vec<f32>>, Vec<f32>, Vec<f32>) {
         let f = Fixture::load(case);
-        let mut d = described(&f.j["config"], target(32, 61, 6)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let drawn: BTreeSet<String> = f.j["tensors"].as_object().unwrap().keys().filter(|n| *n != "embed" && *n != "head").cloned().collect();
+        let c = ModelConfig::from_value(&f.j["config"]).unwrap();
+        let mut d = describe_drafter(&c, target(32, 61, 6), Some(&drawn)).unwrap_or_else(|e| panic!("{}", e.msg));
         for b in &mut d.head.blocks {
             if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
                 a.rounding = AttnRounding::F32;
             }
         }
         // (every tensor the description names is one of the recorded drafter's at its shape, and the other way about, the model's two aside)
-        let drawn: BTreeSet<String> = f.j["tensors"].as_object().unwrap().keys().filter(|n| *n != "embed" && *n != "head").cloned().collect();
         assert_eq!(d.names(), drawn, "{case}");
         assert_eq!(d.shapes, drawn.iter().map(|n| (n.clone(), f.tensor(n).0)).collect(), "{case}");
         let (n, width) = (f.usize("context"), d.form().targets.len() * 32);

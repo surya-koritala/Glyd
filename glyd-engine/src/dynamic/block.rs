@@ -492,7 +492,8 @@ mod tests {
     #[test]
     fn a_tap_reads_the_residual_after_its_layer() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers");
-        let mut seen = Vec::new();
+        // (the releases whose layers add their last output themselves, and those whose next layer does)
+        let (mut themselves, mut the_next) = (Vec::new(), Vec::new());
         for f in std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "json")) {
             let name = f.file_stem().unwrap().to_string_lossy().into_owned();
             let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
@@ -504,21 +505,22 @@ mod tests {
                 continue;
             }
             let (mut added, mut taps) = (0, 0);
-            for op in d.layers.iter().flatten() {
+            for (l, op) in d.layers.iter().enumerate().flat_map(|(l, ops)| ops.iter().map(move |op| (l, op))) {
                 match op {
                     Op::NormAdd { .. } | Op::AddNorm { .. } | Op::Add { .. } | Op::GatedResidual { .. } => added += 1,
                     Op::Tap { at, of } => {
                         assert_eq!((*at, *of, added), (taps, layers, 2 * (taps + 1)), "{name}");
+                        if *at == 0 {
+                            [&mut themselves, &mut the_next][l.min(1)].push(name.clone());
+                        }
                         taps += 1;
                     }
                     _ => {}
                 }
             }
             assert_eq!(taps, layers, "{name}");
-            seen.push(name);
         }
-        for want in ["Muse-Glimmer-30B", "Nanbeige4.3-3B"] {
-            assert!(seen.iter().any(|s| s == want), "{want} is not among {seen:?}");
-        }
+        assert!(!themselves.is_empty(), "no release's layer adds its last output itself: {the_next:?}");
+        assert!(the_next.iter().any(|s| s == "Muse-Glimmer-30B"), "{the_next:?}, and by themselves {themselves:?}");
     }
 }
