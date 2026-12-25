@@ -983,7 +983,10 @@ fn serve(
                     .map(|address| {
                         PeerListener::bind(
                             address,
-                            ListenerBudget::with_share(crate::pipeline::CALLERS),
+                            ListenerBudget::with_share(crate::pipeline::CALLERS).for_approved(
+                                crate::pipeline::MAX_STAGES,
+                                route.stages[0].more_data.len() + 1,
+                            ),
                         )
                     })
                     .transpose()
