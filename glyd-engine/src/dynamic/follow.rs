@@ -282,11 +282,10 @@ pub(crate) fn never_follows(exact: bool) -> Option<&'static str> {
 }
 
 /// Whether a head of the description `h` follows the sequences of a server of the model `big`, by what the two are: what the plan has room for by and the loaded engine takes it by
-/// (`Dyn::head_follows`, which has the rest: how this engine was started). A block draft model follows a model with no recurrent states alone, more guesses than
-/// one of those holds the rows of; its windows are its own, whose pools are groups of their own.
+/// (`Dyn::head_follows`, which has the rest: how this engine was started). A block draft model's windows are its own, whose pools are groups of their own; its guesses ride in the steps of a model with
+/// recurrent states as a head's do, by the rows held beside those or by a place for the states after each.
 pub(crate) fn follows_in(big: &ModelDesc, h: &ModelDesc) -> bool {
-    let blocks = super::block::rides(h) && big.states.is_empty();
-    (blocks || head::by_rows(h) && in_one_pass(big, h)) && rows::pages_all(big) && rides(big)
+    (super::block::rides(h) || head::by_rows(h) && in_one_pass(big, h)) && rows::pages_all(big) && rides(big)
 }
 
 /// Whether a pass of the head or draft model `h` takes rows of several sequences of the model `big`: every operation of it does, and its keys are in rings of the kinds the model has.

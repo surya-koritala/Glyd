@@ -28,14 +28,10 @@ const WHAT: &str = "a block draft model";
 pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
     let (form, h) = (d.form(), &d.head);
     let flash = form.flash.as_ref().ok_or_else(|| Error(format!("{WHAT}: a drafter with none of DFlash's parts")))?;
-    if d.hidden != big.hidden || d.vocab > big.vocab || big.streams() > 1 {
+    if d.hidden != big.hidden || d.vocab > big.vocab {
         return err(format!(
-            "{WHAT}: {} wide over {} tokens, for a model {} wide of {} tokens and {} residual streams, where it takes the model's width and one residual",
-            d.hidden,
-            d.vocab,
-            big.hidden,
-            big.vocab,
-            big.streams().max(1)
+            "{WHAT}: {} wide over {} tokens, for a model {} wide of {} tokens, where it takes the model's width and no more than its tokens",
+            d.hidden, d.vocab, big.hidden, big.vocab
         ));
     }
     let eps = h.final_norm.eps;
@@ -264,11 +260,20 @@ pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
 
 /// The model `d`'s taps for a block drafter of its own checkpoint: the residual after each of the layers `targets`, the k-th in its place of Blk
 /// (`Op::Tap`). Where a layer leaves its output for the next layer's first operation to add, the tap comes after that add. A layer whose output is added in
-/// neither place, or a model whose passes use Blk, is refused.
-pub fn taps(d: &mut ModelDesc, targets: &[usize]) -> Result<()> {
+/// neither place, or a model whose passes use Blk, is refused. Of a model of several residual streams each is one row of them: `mixed` (`kinds::DFlash::mixed`).
+pub fn taps(d: &mut ModelDesc, targets: &[usize], mixed: bool) -> Result<()> {
     let (family, of, layers) = (d.family, targets.len(), d.layers.len());
-    if d.width(Slot::Blk) > 0 || d.width(Slot::S) > 0 {
+    if d.width(Slot::Blk) > 0 {
         return err(format!("{family}: its layers keep other rows where {WHAT}'s context is read from"));
+    }
+    if d.width(Slot::S) > 0 {
+        for (at, &l) in targets.iter().enumerate() {
+            let (list, place) =
+                streams_after(d, l, mixed).ok_or_else(|| Error(format!("{family}: layer {l} of its {layers} leaves no streams where {WHAT} reads them")))?;
+            d.layers[list].insert(place, Op::Tap { at, of, mixed });
+        }
+        d.widths[Slot::Blk as usize] = of * d.hidden;
+        return Ok(());
     }
     if targets.contains(&(layers.wrapping_sub(1))) {
         // (the last layer's output is on the residual once the final norm is an operation of the layer's rows)
@@ -288,10 +293,21 @@ pub fn taps(d: &mut ModelDesc, targets: &[usize]) -> Result<()> {
             Some(Op::NormAdd { .. } | Op::Add { .. }) => (l + 1, 1),
             _ => return err(format!("{family}: layer {l}'s output is not on the residual where {WHAT} reads it, after the layer or the next one's first add")),
         };
-        d.layers[list].insert(place, Op::Tap { at, of });
+        d.layers[list].insert(place, Op::Tap { at, of, mixed: false });
     }
     d.widths[Slot::Blk as usize] = of * d.hidden;
     Ok(())
+}
+
+/// Where in the layers of `d` the streams that layer `l` leaves are read (`taps`): the layer whose list takes the tap, and its place there. The mean of them is taken at the layer's own end; the one row
+/// of them after the operation that mixes it, the next layer's first or the head's.
+fn streams_after(d: &ModelDesc, l: usize, mixed: bool) -> Option<(usize, usize)> {
+    let head = |ops: &[Op]| ops.iter().position(|op| matches!(op, Op::StreamsHead { .. }));
+    match (d.layers.get(l)?, d.layers.get(l + 1)) {
+        (ops, _) if !mixed => Some((l, head(ops).unwrap_or(ops.len()))),
+        (_, Some(next)) => Some((l + 1, next.iter().position(|op| matches!(op, Op::StreamsPre { .. }))? + 1)),
+        (ops, None) => Some((l, head(ops)? + 1)),
+    }
 }
 
 /// The rotary tables `d`'s operations name moved `by` places: a drafter's tables after the model's.
@@ -313,12 +329,12 @@ pub(super) fn front(h: &ModelDesc) -> Option<(usize, u32, usize, Option<Pairs>)>
 
 /// The most rows of a pass that checks the guesses of the draft head `h` on the model `d`, each row the bits of its own step: `VERIFY_ROWS`, or as many as a
 /// block drafter's block has, up to `EXACT_ROWS`. More than `VERIFY_ROWS` only where every operation of `d`'s layers has them so: its experts' few-row kernels and
-/// the residual streams' take eight rows, and the picks of a compressed attention are made for as many.
+/// the residual streams' take eight rows, the picks of a compressed attention are made for as many, and the rows held beside recurrent states are of steps of as many (`held_rows::a_step`).
 pub(super) fn checked_rows(d: &ModelDesc, h: &ModelDesc) -> usize {
     let eight =
         |op: &Op| matches!(op, Op::Moe(_) | Op::Compress { .. } | Op::IdxPick(_) | Op::NgramAdd(_) | Op::NgramRows(_) | Op::DepthMix(_)) || d.streams() > 1;
     match front(h) {
-        Some((block, ..)) if !d.layers.iter().flatten().any(eight) => block.clamp(VERIFY_ROWS, EXACT_ROWS),
+        Some((block, ..)) if d.states.is_empty() && !d.layers.iter().flatten().any(eight) => block.clamp(VERIFY_ROWS, EXACT_ROWS),
         _ => VERIFY_ROWS,
     }
 }
@@ -347,15 +363,79 @@ pub(crate) fn guesses(h: &ModelDesc) -> usize {
     front(h).map_or(0, |(block, _, first, _)| block - first)
 }
 
+/// The most of them that a server's steps check for a sequence of the model `d`: all of a block's, whose rows are the steps' own; beside recurrent states as many as a step of
+/// `VERIFY_ROWS` rows has after the sequence's own, the rows its states are held for.
+pub(crate) fn guesses_beside(d: &ModelDesc, h: &ModelDesc) -> usize {
+    match d.states.is_empty() {
+        true => guesses(h),
+        false => guesses(h).min(VERIFY_ROWS - 1),
+    }
+}
+
 /// The bytes a guessing row of the drafter `h` takes beside its logits: its choice among pairs (`BlockRun::room`).
 pub(super) fn row_bytes(h: &ModelDesc) -> usize {
     front(h).and_then(|f| f.3).map_or(0, |p| 4 * (2 * TOPK + p.pick.top))
 }
 
+/// What drafts beside a model that its family's loader loads whole on one GPU, and the tokens it guesses a round: the model's own draft head, or the block draft model in a directory of its own.
+#[derive(Clone, Copy, Debug)]
+pub enum Drafts<'a> {
+    Own(usize),
+    Block(&'a std::path::Path, usize),
+}
+
+/// Whether a block draft model is refused beside experts that the GPU does not hold whole: the pass that checks its guesses takes them all there. Not for `headkeep`, which checks none: it only
+/// asks what the guesses after the model's own steps would have been.
+pub(super) fn checks_its_guesses() -> bool {
+    #[cfg(feature = "dev")]
+    if UNCHECKED.with(std::cell::Cell::get) {
+        return false;
+    }
+    true
+}
+
+#[cfg(feature = "dev")]
+thread_local! {
+    /// The engines this thread loads check no guess of their block draft model (`checks_its_guesses`).
+    pub(super) static UNCHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The block draft model in `dir`, `k` tokens a round, beside the model described by `kinds` and lowered to `d`, whose layers leave it what its context reads from now on (`taps`), for passes of
+/// `chunk` rows. Whatever the model's layers are: its context is the residual after some of them.
+pub(super) fn beside<'a>(
+    dir: &'a std::path::Path,
+    k: usize,
+    kinds: &crate::runtime::describe::Described,
+    d: &mut ModelDesc,
+    chunk: usize,
+) -> Result<super::DraftSpec<'a>> {
+    let target = crate::runtime::drafter::Target { hidden: d.hidden, vocab: kinds.desc.vocab, layers: d.layers.len() };
+    let x = crate::runtime::drafter::drafter_for(dir, kinds, target)?;
+    let (form, block) = (x.form(), x.form().block);
+    if chunk < 2 * block {
+        return err(format!("a draft model's block of {block} tokens, where a pass holds {chunk} rows: twice the block at least"));
+    }
+    let desc = lower(&x, d)?;
+    taps(d, &form.targets, form.flash.as_ref().is_some_and(|f| f.mixed))?;
+    Ok(super::DraftSpec { dir, desc, k, experts: None })
+}
+
+/// A check's planted fault in the taps of the model `d`: each reads the residual before the operation it comes after, which adds its layer's output.
+#[cfg(feature = "dev")]
+pub(super) fn taps_before_the_add(d: &mut ModelDesc) {
+    for ops in &mut d.layers {
+        for i in 1..ops.len() {
+            if matches!(ops[i], Op::Tap { .. }) {
+                ops.swap(i - 1, i);
+            }
+        }
+    }
+}
+
 /// The drafter in `dir` lowered for the model described by `kinds` and lowered to `low`. Refused in words where the engine does not draft with it there.
 pub(crate) fn lowered_in(dir: &std::path::Path, kinds: &crate::runtime::describe::Described, low: &ModelDesc) -> Result<ModelDesc> {
     let target = crate::runtime::drafter::Target { hidden: low.hidden, vocab: kinds.desc.vocab, layers: low.layers.len() };
-    lower(&crate::runtime::drafter::drafter_in(dir, target)?, low)
+    lower(&crate::runtime::drafter::drafter_for(dir, kinds, target)?, low)
 }
 
 /// Each matrix of the drafter `x` in `dir` that a load packs at the lossy `level`, by its tensor's name (`load_part`): all its products' but those held as saved.
@@ -363,10 +443,10 @@ pub(crate) fn lowered_in(dir: &std::path::Path, kinds: &crate::runtime::describe
 pub(crate) fn packed_at(
     dir: &std::path::Path,
     x: &Drafter,
-    model: &crate::runtime::describe::Described,
+    (model, layers): (&crate::runtime::describe::Described, usize),
     level: super::Layout,
 ) -> Result<std::collections::BTreeMap<String, super::Layout>> {
-    let h = lower(x, &super::lower::dense(model, Vec::new(), usize::MAX)?)?;
+    let h = lower(x, &super::split::lowered_described(model, layers, usize::MAX)?)?;
     let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
     let rows_of = |n: &str| ck.get(n).map(|(_, t)| t.shape[0] as usize);
     let packed = (0..h.mats.len()).filter(|&k| !super::held_as_saved(&h, k, &rows_of));
@@ -383,7 +463,7 @@ pub(super) struct BlockRun {
     pub astray: std::cell::Cell<Option<Astray>>,
 }
 
-/// A fault planted in a block's choice among pairs, which its check is to name.
+/// A fault planted in a block's choice among pairs, or in what its context reads, which its check is to name.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(not(feature = "dev"), allow(dead_code))]
 pub(super) enum Astray {
@@ -391,6 +471,8 @@ pub(super) enum Astray {
     Candidates,
     /// Each candidate is scored after the token before it by the wrong table of the two.
     Scores,
+    /// The model's taps are read before their layers' outputs are added (`taps_before_the_add`): planted in the model's description, not here.
+    Taps,
 }
 
 impl BlockRun {
@@ -775,7 +857,8 @@ impl Dyn {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Op, EXACT_ROWS, VERIFY_ROWS};
+    use super::super::{HeadMix, Op, Slot, StreamsMix, EXACT_ROWS, VERIFY_ROWS};
+    use crate::runtime::kinds::Rounding;
 
     /// A release's model by the dense lowering, from its config and nothing else.
     fn lowered(name: &str) -> (crate::runtime::describe::Described, super::ModelDesc) {
@@ -809,29 +892,66 @@ mod tests {
         assert_eq!(super::planned(&big, 32_768, 2048, 4.53), 0);
     }
 
-    /// Every release's config the dense lowering takes, a tap after each of its layers: the residual there holds what the layer's two blocks and all before
+    /// The taps of a model of several residual streams: the mean at the end of each target layer, before the head's mix after the last; the one row of them after the next layer's first mix, which is
+    /// after that layer's n-gram embedding, and after the head's.
+    #[test]
+    fn a_tap_of_streams_is_their_mean_or_the_row_mixed_of_them() {
+        let post = Op::StreamsPost { round: Rounding::Twice, gated: true };
+        let pre = Op::StreamsPre { mix: StreamsMix::Gated { down: 0, up: 1, inject: 2 }, norm: 0, round: Rounding::Twice };
+        let head = Op::StreamsHead { mix: HeadMix::Gated { down: 3, up: 4 }, norm: 1, round: Rounding::Twice };
+        let ngram = Op::Linear { w: 5, x: Slot::In, y: Slot::Gu, name: "n-gram embedding" };
+        let at = |mixed: bool| {
+            let mut d = lowered("Muse-Glimmer-30B").1;
+            d.layers = vec![vec![pre.clone(), post.clone()], vec![ngram.clone(), pre.clone(), post.clone()], vec![pre.clone(), post.clone(), head.clone()]];
+            d.widths[Slot::S as usize] = 4 * d.hidden;
+            super::taps(&mut d, &[0, 1, 2], mixed).unwrap();
+            assert_eq!(d.width(Slot::Blk), 3 * d.hidden);
+            let of = |(i, op): (usize, &Op)| if let Op::Tap { at, of: 3, mixed } = *op { Some((i, at, mixed)) } else { None };
+            d.layers.iter().map(|ops| ops.iter().enumerate().filter_map(of).collect()).collect::<Vec<Vec<_>>>()
+        };
+        assert_eq!(at(false), [vec![(2, 0, false)], vec![(3, 1, false)], vec![(2, 2, false)]]);
+        assert_eq!(at(true), [vec![], vec![(2, 0, true)], vec![(1, 1, true), (4, 2, true)]]);
+    }
+
+    /// Every release's config that a loader of the one-GPU route takes (`split::one_gpu`), a tap after each of its layers: the residual there holds what the layer's two blocks and all before
     /// them wrote, whether the layer adds its last output itself or leaves it to the next one's first operation, and nothing of a later block.
     #[test]
     fn a_tap_reads_the_residual_after_its_layer() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers");
         // (the releases whose layers add their last output themselves, and those whose next layer does)
-        let (mut themselves, mut the_next) = (Vec::new(), Vec::new());
+        let (mut themselves, mut the_next, mut refused) = (Vec::new(), Vec::new(), std::collections::BTreeSet::new());
         for f in std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "json")) {
             let name = f.file_stem().unwrap().to_string_lossy().into_owned();
             let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
             let Some(c) = h["config"].as_str().and_then(|c| serde_json::from_str(c).ok()) else { continue };
             let Ok(kinds) = crate::runtime::describe::describe(&c) else { continue };
-            let Ok(mut d) = super::super::lower::dense(&kinds, Vec::new(), 4096) else { continue };
-            let layers = d.layers.len();
-            if kinds.desc.blocks.len() != 2 * layers || super::taps(&mut d, &(0..layers).collect::<Vec<_>>()).is_err() {
+            let Some(layers) = crate::runtime::config::ModelConfig::from_value(&c).ok().and_then(|c| c.layers()) else { continue };
+            if super::super::split::one_gpu(&kinds).is_err() {
+                continue;
+            }
+            let Ok(mut d) = super::super::split::lowered_described(&kinds, layers, 4096) else { continue };
+            // (a config that counts its layers otherwise than they run: a layer that runs again once, and Dory's an attention and its feed-forward as two)
+            assert_eq!(crate::runtime::drafter::runs_again(&kinds), d.layers.len() > layers, "{name}: {} layers run, of {layers}", d.layers.len());
+            if d.layers.len() != layers {
+                continue;
+            }
+            // (the streams' are `a_tap_of_streams_is_their_mean_or_the_row_mixed_of_them`'s)
+            let blocks =
+                kinds.desc.blocks.iter().filter(|b| matches!(b.body, crate::runtime::kinds::Body::Mixer(_) | crate::runtime::kinds::Body::Ffn(_))).count();
+            if d.streams() > 1 || blocks % layers != 0 {
+                continue;
+            }
+            if let Err(e) = super::taps(&mut d, &(0..layers).collect::<Vec<_>>(), true) {
+                assert!(e.msg.contains("a block draft model"), "{name}: {}", e.msg);
+                refused.insert(name);
                 continue;
             }
             let (mut added, mut taps) = (0, 0);
             for (l, op) in d.layers.iter().enumerate().flat_map(|(l, ops)| ops.iter().map(move |op| (l, op))) {
                 match op {
                     Op::NormAdd { .. } | Op::AddNorm { .. } | Op::Add { .. } | Op::GatedResidual { .. } => added += 1,
-                    Op::Tap { at, of } => {
-                        assert_eq!((*at, *of, added), (taps, layers, 2 * (taps + 1)), "{name}");
+                    Op::Tap { at, of, mixed } => {
+                        assert_eq!((*at, *of, *mixed, added), (taps, layers, false, blocks / layers * (taps + 1)), "{name}");
                         if *at == 0 {
                             [&mut themselves, &mut the_next][l.min(1)].push(name.clone());
                         }
@@ -842,6 +962,10 @@ mod tests {
             }
             assert_eq!(taps, layers, "{name}");
         }
+        // (those whose layers leave no such row: a layer that adds its two blocks' outputs together, an encoder's norm after the add, and one that keeps other rows there; refused in words, before anything
+        // is loaded)
+        let words: Vec<&str> = refused.iter().map(String::as_str).collect();
+        assert_eq!(words, ["North-Micro-Vision-Instruct", "Ripple-65B-Preview", "multilingual-reranker-small"]);
         assert!(!themselves.is_empty(), "no release's layer adds its last output itself: {the_next:?}");
         assert!(the_next.iter().any(|s| s == "Muse-Glimmer-30B"), "{the_next:?}, and by themselves {themselves:?}");
     }

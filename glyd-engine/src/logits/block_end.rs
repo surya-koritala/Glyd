@@ -90,8 +90,9 @@ fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, us
             ends.join(", ")
         );
     };
-    // one sequence alone, in rounds of its own
-    let alone = asks(3, true);
+    // one sequence alone, in rounds of its own (a model that takes none has a block draft model beside a server's steps alone: `dynamic::takes_rounds`)
+    let rounds = crate::dynamic::takes_rounds(e.desc());
+    let alone = asks(if rounds { 3 } else { 0 }, true);
     let mut same = 0;
     let plain = {
         // (an engine that drafts drafts every reply made so: the model's own come of one without its drafter)
@@ -104,17 +105,21 @@ fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, us
     for ((p, r), want) in asks(3, false).iter().zip(&plain) {
         same += (e.reply(p, r, &mut |_| true)?.0 == *want) as usize;
     }
-    let ends = [("round's row", e.furthest_round()), ("block", e.furthest_block(blocks))];
-    said("one alone in rounds of its own,", same, 3, &ends[..1 + blocks as usize], exact[0]);
-    // (the other side of the same rule: the sequence that holds the last reply)
-    let past = e.verify_rows(&[3, 4], LONGEST - 1, &mut Vec::new(), 1).map_or_else(|e| e.to_string(), |()| "no error".into());
-    let refused = past.contains("a chunk holds");
-    println!("{} {case}: two rows from the context's last place on are refused: {past}", if refused { "PASS" } else { "FAIL" });
-    if !blocks {
-        return Ok(fails + !refused as usize);
+    let ends = [("round's row", e.furthest_round()), ("block", e.furthest_block(blocks && rounds))];
+    let mut refused = true;
+    let mut past_the_end = Vec::new();
+    if rounds {
+        said("one alone in rounds of its own,", same, 3, &ends[..1 + blocks as usize], exact[0]);
+        // (the other side of the same rule: the sequence that holds the last reply)
+        let past = e.verify_rows(&[3, 4], LONGEST - 1, &mut Vec::new(), 1).map_or_else(|e| e.to_string(), |()| "no error".into());
+        refused = past.contains("a chunk holds");
+        println!("{} {case}: two rows from the context's last place on are refused: {past}", if refused { "PASS" } else { "FAIL" });
+        if !blocks {
+            return Ok(fails + !refused as usize);
+        }
+        let (p, r) = asks(1, false).remove(0);
+        past_the_end.push(("one alone", e.reply(&p, &r, &mut |_| true).map(|x| x.0.len())));
     }
-    let (p, r) = asks(1, false).remove(0);
-    let alone_past = e.reply(&p, &r, &mut |_| true).map(|x| x.0.len());
     e.furthest_block(false);
     // a server's steps
     let users = if e.head_follows() { users } else { 1 };
@@ -130,7 +135,8 @@ fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, us
     let mut s = Sched::new(step, slots).keeping(false);
     s.heads_most(Some(k));
     let past = replies_of(&mut s, &asks(users, false), 0, 3).map(|x| x.len());
-    for (how, r) in [("one alone", alone_past), ("a server's steps", past)] {
+    past_the_end.push(("a server's steps", past));
+    for (how, r) in past_the_end {
         let words = r.map_or_else(|e| e.to_string(), |n| format!("no error, {n} made"));
         let ok = words.contains("where the context ends");
         fails += !ok as usize;

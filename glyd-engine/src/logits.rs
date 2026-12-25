@@ -2723,13 +2723,14 @@ pub fn ref_drafter(dir: &Path, drafter: &Path, layout: Option<Layout>) -> Result
     use crate::runtime::reference::{model::described_source, mtp::RefDSpark};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
     let desc = described_from(&cfg, dir)?;
-    let target = crate::runtime::drafter::Target { hidden: desc.desc.hidden, vocab: desc.desc.vocab, layers: desc.desc.blocks.len() / 2 };
+    let target = drafted_for(dir, &desc)?;
+    let layers = target.layers;
     let d = crate::runtime::drafter::drafter_in(drafter, target)?;
     let (ck, own) = (io(glyd_gpu::safetensors::Checkpoint::open(dir))?, io(glyd_gpu::safetensors::Checkpoint::open(drafter))?);
     let src = described_source(&ck, &desc);
     let (of, own_of) = match layout {
         None => Default::default(),
-        Some(l) => (crate::pack::packed_layouts(dir, l)?, crate::dynamic::block::packed_at(drafter, &d, &desc, l)?),
+        Some(l) => (crate::pack::packed_layouts(dir, l)?, crate::dynamic::block::packed_at(drafter, &d, (&desc, layers), l)?),
     };
     let held = |n: &str, (shape, v): (Vec<usize>, Vec<f32>), at: &std::collections::BTreeMap<String, Layout>| match at.get(n) {
         Some(&l) => as_held(&v, shape[0], *shape.get(1)?, l).map(|v| (shape, v)),
@@ -2754,36 +2755,61 @@ pub fn ref_drafter(dir: &Path, drafter: &Path, layout: Option<Layout>) -> Result
 pub fn ref_taps(dir: &Path, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
     let m = ref_model(dir)?;
     let ds = m.desc.mtp.first().and_then(|h| h.dspark.clone()).ok_or_else(|| Error("the description has no DSpark drafter".into()))?;
-    ref_taps_of(m, tokens, &ds.targets, ds.after)
+    let (mixers, blocks) = (mixers_of(&m), m.desc.blocks.len());
+    let at = ds.targets.iter().map(|&t| {
+        let own = mixers.get(t).copied().ok_or_else(|| Error(format!("target layer {t} of {}", mixers.len())))?;
+        Ok(if ds.after { mixers.get(t + 1).copied().unwrap_or(blocks) } else { own })
+    });
+    let at = at.collect::<Result<Vec<usize>>>()?;
+    ref_taps_of(m, tokens, &at, false)
 }
 
-/// `ref_taps` of the model `m` at the layers `targets`, what they leave (`after`) or what their attention reads.
-pub fn ref_taps_of(mut m: crate::runtime::reference::model::RefModel, tokens: &[u32], targets: &[usize], after: bool) -> Result<Vec<Vec<f32>>> {
-    // (the block of each target layer's attention: a layer's mixer the l-th of the blocks')
-    let mixers: Vec<usize> =
-        m.desc.blocks.iter().enumerate().filter(|(_, b)| matches!(b.body, crate::runtime::kinds::Body::Mixer(_))).map(|(i, _)| i).collect();
+/// The blocks of the model `m` that are mixers: each layer's first, where a layer is a mixer and its feed-forward.
+fn mixers_of(m: &crate::runtime::reference::model::RefModel) -> Vec<usize> {
+    m.desc.blocks.iter().enumerate().filter(|(_, b)| matches!(b.body, crate::runtime::kinds::Body::Mixer(_))).map(|(i, _)| i).collect()
+}
+
+/// `ref_taps` of the model in `dir` for a block draft model of a checkpoint of its own (`form`): what each of its target layers leaves, as the config counts them, a mixer and its feed-forward each or one
+/// block. Of several residual streams their mean there, or (`DFlash::mixed`) the one row that the next layer's mixer makes of them, after the last layer the model's final mixer.
+#[cfg(feature = "dev")]
+pub fn ref_taps_beside(dir: &Path, tokens: &[u32], form: &crate::runtime::kinds::DSpark) -> Result<Vec<Vec<f32>>> {
+    let m = ref_model(dir)?;
     let blocks = m.desc.blocks.len();
-    let at: Vec<usize> = targets
-        .iter()
-        .map(|&t| match (mixers.get(t), after) {
-            (Some(&a), false) => Ok(a),
-            (Some(_), true) => Ok(mixers.get(t + 1).copied().unwrap_or(blocks)),
-            (None, _) => err(format!("target layer {t} of {}", mixers.len())),
-        })
-        .collect::<Result<_>>()?;
+    // (a layer's first block and the one after its last)
+    let one = crate::runtime::config::ModelConfig::load(dir)?.layers() == Some(blocks);
+    let layers: Vec<(usize, usize)> = if one { (0..blocks).map(|b| (b, b + 1)).collect() } else { mixers_of(&m).into_iter().map(|b| (b, b + 2)).collect() };
+    let mixed = m.desc.embed.streams > 1 && form.flash.as_ref().is_some_and(|f| f.mixed);
+    let at = form.targets.iter().map(|&t| {
+        let (_, end) = layers.get(t).ok_or_else(|| Error(format!("target layer {t} of {}", layers.len())))?;
+        Ok(if mixed { layers.get(t + 1).map_or(blocks, |next| next.0) } else { *end })
+    });
+    let at = at.collect::<Result<Vec<usize>>>()?;
+    ref_taps_of(m, tokens, &at, mixed)
+}
+
+/// The residual of the model `m` before each of its blocks `at` (its count of blocks: after the last) over `tokens`, one row a token, theirs side by side: of several streams the mean, or the one row
+/// (`mixed`) that the block's own rule makes of them, or the head's after the last.
+fn ref_taps_of(mut m: crate::runtime::reference::model::RefModel, tokens: &[u32], at: &[usize], mixed: bool) -> Result<Vec<Vec<f32>>> {
     let (n, d) = (m.desc.embed.streams.max(1), m.desc.hidden);
-    let mut out = vec![vec![0f32; at.len() * d]; tokens.len()];
+    let mut kept = vec![Vec::new(); at.len()];
     let mut b = 0usize;
     m.forward_seen(tokens, 0, &mut |x| {
-        for (k, _) in at.iter().enumerate().filter(|(_, &a)| a == b) {
-            for (t, xt) in x.chunks(n * d).enumerate() {
-                for c in 0..d {
-                    out[t][k * d + c] = (0..n).map(|s| xt[s * d + c]).sum::<f32>() / n as f32;
-                }
-            }
-        }
+        at.iter().zip(&mut kept).filter(|(&a, _)| a == b).for_each(|(_, k)| *k = x.to_vec());
         b += 1;
     })?;
+    let row = |a: usize, xt: &[f32]| -> Result<Vec<f32>> {
+        match m.layers.get(a) {
+            _ if !mixed => Ok((0..d).map(|c| (0..n).map(|s| xt[s * d + c]).sum::<f32>() / n as f32).collect()),
+            Some(block) => Ok(block.pre(xt)?.0),
+            None => m.final_h(xt, None),
+        }
+    };
+    let mut out = vec![Vec::with_capacity(at.len() * d); tokens.len()];
+    for (&a, x) in at.iter().zip(&kept) {
+        for (o, xt) in out.iter_mut().zip(x.chunks(n * d)) {
+            o.extend(row(a, xt)?);
+        }
+    }
     Ok(out)
 }
 
@@ -2826,8 +2852,7 @@ fn plain_block(mut c: Value, layers: &[usize]) -> Value {
 fn block_drafter(of: &Path, out: &Path, edit: fn(Value, &[usize]) -> Value) -> Result<()> {
     use crate::runtime::{config::ModelConfig, drafter};
     let (d, _) = crate::runtime::describe::describe_dir(of)?;
-    // (a layer is a mixer's block and its feed-forward's)
-    let target = drafter::Target { hidden: d.desc.hidden, vocab: d.desc.vocab, layers: d.desc.blocks.len() / 2 };
+    let target = drafted_for(of, &d)?;
     let mut layers = vec![0, target.layers / 2, target.layers.saturating_sub(1)];
     layers.dedup();
     let config = json!({
@@ -4213,8 +4238,33 @@ fn qwen35moe_draw(text: &str, out: &Path, head: f64) -> Result<()> {
 pub fn case_of_form(case: &str) -> &str {
     match case {
         "qwen35moe-st" => "qwen35moe",
-        other => other,
+        other => block_beside(other).unwrap_or(other),
     }
+}
+
+/// `CASE+block`: the case's model with a small random block draft model of a checkpoint of its own beside it (`plain_block_drafter_random`), CASE a model that has more than the dense kinds' layers:
+/// experts, recurrent states, a scalar after a layer's add, several residual streams. `CASE+block-mean`: one that reads the mean of those streams (`kinds::DFlash::mixed` false).
+pub fn block_beside(case: &str) -> Option<&str> {
+    case.strip_suffix("+block").or(case.strip_suffix(MEAN))
+}
+
+/// What ends a case's name whose block draft model reads the mean of the model's residual streams.
+const MEAN: &str = "+block-mean";
+
+/// The model of a case `CASE+block` in `dir` with the block draft model beside it guessing `k` tokens a round, by the loader that a user's start takes (`split::one_gpu`).
+fn load_beside(dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
+    let m = crate::runtime::config::ModelConfig::load(dir)?;
+    let one = crate::dynamic::split::one_gpu(&crate::runtime::describe::describe_dir_of(dir, &m)?.0)?;
+    let (own, level) = (dir.join("drafter"), o.layout.unwrap_or(Layout::Tiered));
+    let load = crate::dynamic::split::OneGpuLoad { o: o.clone(), level, draft: Some((&own, k)), head: None, experts: None, saved: None, embed: false };
+    (one.load)(dir, &m, &load)
+}
+
+/// The model in `dir`, described by `d`, as a block draft model is described for it: its layers as its config counts them, whether a layer is one block of the description or a mixer's and its
+/// feed-forward's.
+fn drafted_for(dir: &Path, d: &crate::runtime::describe::Described) -> Result<crate::runtime::drafter::Target> {
+    let layers = crate::runtime::config::ModelConfig::load(dir)?.layers().ok_or_else(|| Error(format!("{}: a config that counts no layers", dir.display())))?;
+    Ok(crate::runtime::drafter::Target { hidden: d.desc.hidden, vocab: d.desc.vocab, layers })
 }
 
 /// GLM-5.3's layout as a small random model (tests/fixtures/glm_moe_dsa_toy_config.json, `glm_moe_dsa`: four layers 256 wide of the latent attention, two heads
@@ -11449,7 +11499,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
 }
 
 /// The draft heads' cases' random models with their heads (`draftcheck`'s): the case's model to the bit and its MTP layer or DSpark drafter.
-fn draft_model(case: &str, dir: &Path) -> Result<()> {
+pub(crate) fn draft_model(case: &str, dir: &Path) -> Result<()> {
     match case {
         "qwen4x" => qwen4x_mtp_random(dir),
         "qwen4" => qwen4_mtp_random(dir),
@@ -11463,16 +11513,25 @@ fn draft_model(case: &str, dir: &Path) -> Result<()> {
         // (a block draft model of a checkpoint of its own beside the model: DFlash2's, with convolutions and a choice among pairs, and DFlash's, plain)
         "dense" => dense_random(dir).and_then(|()| block_drafter_random(dir, &dir.join("drafter"))),
         "muse-glimmer" => muse_glimmer_random(dir).and_then(|()| plain_block_drafter_random(dir, &dir.join("drafter"))),
+        other if block_beside(other).is_some() => {
+            random_model_of(case_of_form(other), dir)?;
+            let mean = |c: Value, layers: &[usize]| {
+                let mut c = plain_block(c, layers);
+                c["aux_hidden_state"] = json!("hc_mean");
+                c
+            };
+            block_drafter(dir, &dir.join("drafter"), if other.ends_with(MEAN) { mean } else { plain_block })
+        }
         other => err(format!("{other}: the draft heads' cases are {}", DRAFT_CASES)),
     }
 }
 
 /// The cases of `draft_model`, in words.
 const DRAFT_CASES: &str =
-    "qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4, and with a block draft model dense and muse-glimmer";
+    "qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4, and with a block draft model dense, muse-glimmer and CASE+block (the model of the case CASE)";
 
 /// The model of a draft head's case in `dir` drafting with its head `k` tokens a round, by its family's loader.
-fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
+pub(crate) fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
     match case {
         "qwen4x" | "qwen4" => crate::dynamic::qwen4x::load_drafting(dir, o, crate::dynamic::qwen4x::experts_at(o.layout), k),
         "glm-dsa" | "glm-dsa-f8" => crate::dynamic::glm::load_plain_drafting(dir, o, k),
@@ -11484,6 +11543,7 @@ fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dy
             let m = crate::runtime::config::ModelConfig::load(dir)?;
             crate::dynamic::dense::load_drafting(dir, &m, o, &dir.join("drafter"), k)
         }
+        other if block_beside(other).is_some() => load_beside(dir, o, k),
         other => err(format!("{other}: the draft heads' cases are {}", DRAFT_CASES)),
     }
 }

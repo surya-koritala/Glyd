@@ -1103,6 +1103,30 @@ fn a_block_draft_model_is_planned_for_every_user() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A block draft model named beside a model with recurrent states that has a draft head of its own: it is planned in that head's place, for one sequence of `run` and for every user of a server,
+/// with as many guesses for each as the rows its states are held for; without it the model's own head is planned.
+#[cfg(feature = "dev")]
+#[test]
+fn a_block_draft_model_takes_the_place_of_the_models_own_head() {
+    let dir = std::env::temp_dir().join(format!("glyd-plan-block-head-{}", std::process::id()));
+    crate::logits::qwen35_mtp_random(&dir).unwrap();
+    crate::logits::plain_block_drafter_random(&dir, &dir.join("drafter")).unwrap();
+    let (m, own) = (format!("{}:wren", dir.display()), dir.join("drafter").display().to_string());
+    let of = |words: &[&str]| {
+        let a = args(&[words, &["--machine", "h100", "--context", "256"][..]].concat());
+        planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan")
+    };
+    for users in ["1", "4", "16"] {
+        let (with, without) = (of(&["serve", &m, "--users", users, "--draft", &own]), of(&["serve", &m, "--users", users]));
+        let h = *with.head.held().unwrap_or_else(|| panic!("{users} users: {with:?}"));
+        assert_eq!((h.block, h.guesses, with.draft), (true, crate::dynamic::VERIFY_ROWS - 1, 0), "{users} users");
+        assert!(without.head.held().is_some_and(|h| !h.block), "{users} users: {without:?}");
+    }
+    let alone = of(&["run", &m, "--draft", &own]);
+    assert!(alone.draft > 0 && alone.head == Head::None, "{alone:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The room of a round of guesses (`dynamic::guess_room`), which a model with recurrent states needs once for the whole engine: in the plan's work, the same whatever the users, and none where
 /// guessing is turned off or the model's own draft head follows the sequences, whose guesses need places and no round. It takes little of what a reply needs more (`guessed_or_plain`): on a card that the plan fills, the level and the context stay what they are without it, and the
 /// room comes out of what the plan keeps free.

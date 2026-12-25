@@ -47,6 +47,9 @@ struct Otherwise {
     blocks: Vec<bool>,
     /// How far the first other guess of a block lay behind the sequence's own in the scores of the sequence alone, at the most (infinite where it was no candidate). The scores after it are not to be compared.
     behind: f32,
+    /// How far a score of a row lay from the same one of the sequence alone, at the most, over the rows up to the first other guess (`scored`): two tokens as near to each other as twice this may change
+    /// places by the order of the sums, whether or not any did.
+    moved: f32,
 }
 
 impl Otherwise {
@@ -58,6 +61,16 @@ impl Otherwise {
         let of = |t: Option<&u32>| scores[first].iter().find(|s| Some(&s.0) == t).map(|s| s.1);
         let behind = of(alone.get(first)).zip(of(a.get(first))).map_or(f32::INFINITY, |(x, y)| x - y);
         self.behind = self.behind.max(behind);
+    }
+
+    /// The `scores` of the block added last, against those of the sequence alone.
+    fn scored(&mut self, a: &[u32], alone: &[u32], scores: &[Vec<(u32, f32)>], own: &[Vec<(u32, f32)>]) {
+        let same = (0..alone.len()).take_while(|&i| a.get(i) == alone.get(i)).count();
+        for (x, y) in own.iter().zip(scores).take(same + 1) {
+            let of = |t: u32| y.iter().find(|s| s.0 == t).map(|s| s.1);
+            let far = x.iter().filter_map(|&(t, v)| of(t).map(|w| (v - w).abs())).filter(|d| d.is_finite());
+            self.moved = far.fold(self.moved, f32::max);
+        }
     }
 
     fn others(&self) -> usize {
@@ -148,7 +161,9 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
                     e.round_otherwise(Some(n as u32));
                     let other = e.follow(std::slice::from_ref(q));
                     e.round_otherwise(None);
-                    o.add(&other?.remove(0), &alone, &scores);
+                    let other = other?.remove(0);
+                    o.add(&other, &alone, &scores);
+                    o.scored(&other, &alone, &scores, &e.guess_scores(q.guesses)?);
                 }
             }
             e.rows_as_alone(true);
@@ -187,18 +202,19 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
     let mut failed = !good as usize;
     if passes == Passes::Wide {
         let (by_chance, seen) = (chance(&wide, &orders), chance(&planted, &orders));
-        let far = 2.0 * orders.iter().map(|o| o.behind).fold(0.0, f32::max);
+        // (no other order changes a guess of some models: then what they move the scores by says how far behind another one may lie)
+        let (behind, moved) = orders.iter().fold((0.0, 0.0), |(b, m): (f32, f32), o| (b.max(o.behind), m.max(o.moved)));
+        let far = 2.0 * behind.max(moved);
         let near = by_chance >= FALSE_ALARM && wide.behind <= far && seen < FALSE_ALARM;
         println!(
             "{} {case}: the draft head's guesses for {SEQS} sequences at once by the engine's own products, whole blocks in a pass of the head: {} of {} blocks with others than for each alone, the first at most {} \
-             behind in the scores alone; the same sequences alone with their sums rounded in {ORDERS} other orders: {} blocks, at most {} behind; {} of the blocks are others in none of these. The chance of so many \
-             by the sums' order alone is {by_chance:.1e}, a fault from {FALSE_ALARM:.0e} down (and past twice as far); with the context of another sequence planted {} blocks, {seen:.1e}, which has to be a fault",
+             behind in the scores alone; the same sequences alone with their sums rounded in {ORDERS} other orders: {} blocks, at most {behind} behind, and scores at most {moved} apart; {} of the blocks are others in none of these. The \
+             chance of so many by the sums' order alone is {by_chance:.1e}, a fault from {FALSE_ALARM:.0e} down (and past twice as far); with the context of another sequence planted {} blocks, {seen:.1e}, which has to be a fault",
             if near { "PASS" } else { "FAIL" },
             wide.others(),
             wide.blocks.len(),
             wide.behind,
             orders.iter().map(|o| o.others().to_string()).collect::<Vec<_>>().join(", "),
-            far / 2.0,
             (0..wide.blocks.len()).filter(|&b| wide.blocks[b] && !orders.iter().any(|o| o.blocks[b])).count(),
             planted.others(),
         );
@@ -214,7 +230,7 @@ mod tests {
     /// A count of the other blocks as the other orders have it is no alarm, whichever blocks they are; one of blocks that no other order changes is, from a few on.
     #[test]
     fn blocks_that_only_the_shared_pass_changes_are_an_alarm() {
-        let of = |blocks: &[usize]| Otherwise { blocks: (0..48).map(|b| blocks.contains(&b)).collect(), behind: 0.0 };
+        let of = |blocks: &[usize]| Otherwise { blocks: (0..48).map(|b| blocks.contains(&b)).collect(), ..Default::default() };
         // (four near ties: every order changes two or three of them)
         let orders: Vec<Otherwise> = (0..ORDERS).map(|n| of(&[3, 11, 20 + n % 2, 40][n % 2..])).collect();
         assert!((chance(&of(&[]), &orders) - 1.0).abs() < 1e-12);

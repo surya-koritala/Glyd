@@ -7,6 +7,7 @@
 //! hummingbird), which `Op::Moe` runs.
 
 use super::attn::{AttnOp, QkNorm};
+use super::block::Drafts;
 use super::{Dyn, ModelDesc, MoeOp, NormW, Op, Opts, Placing, Ring, Slot, Stage};
 use crate::dynamic::experts::MoeBlock;
 use crate::ffi::{err, Result};
@@ -55,7 +56,13 @@ pub fn load_drafting(dir: &Path, o: &Opts, level: Layout, k: usize) -> Result<Dy
 /// `load_drafting` of a config.json parsed once (`m`: `dir`'s).
 pub fn load_drafting_of(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, k: usize) -> Result<Dyn> {
     let layers = m.read_with(dir, crate::nemotron::ConfigNemotronH::of)?.layers;
-    loaded(dir, m, o, level, None, Stage::whole(layers), Some(k))
+    loaded(dir, m, o, level, None, Stage::whole(layers), Some(Drafts::Own(k)))
+}
+
+/// `load_whole_of` with every expert on the GPU, drafted as `by` says: by its own draft head, or by a block draft model of a checkpoint of its own (src/dynamic/block.rs).
+pub fn load_drafted_of(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, by: Drafts) -> Result<Dyn> {
+    let layers = m.read_with(dir, crate::nemotron::ConfigNemotronH::of)?.layers;
+    loaded(dir, m, o, level, None, Stage::whole(layers), Some(by))
 }
 
 /// The model's draft head as a model of its own (`head::alone`), its experts at `level` as the model's are: what times its passes for several users (`headcost`).
@@ -104,21 +111,20 @@ pub fn load_cached_of(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, cach
     loaded(dir, m, o, level, cache, st, None)
 }
 
-/// `load_cached_of`, with the model's draft head drafting `draft` tokens a round where given (not with the expert cache: its verify pass takes the experts on
-/// the GPU).
-fn loaded(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, cache: Option<(usize, &Rc<ExpertStore>)>, st: Stage, draft: Option<usize>) -> Result<Dyn> {
-    if draft.is_some() && cache.is_some() {
+/// `load_cached_of`, drafted as `draft` says where given (not with the expert cache: the verify pass takes the experts on the GPU).
+fn loaded(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, cache: Option<(usize, &Rc<ExpertStore>)>, st: Stage, draft: Option<Drafts>) -> Result<Dyn> {
+    if draft.is_some() && cache.is_some() && super::block::checks_its_guesses() {
         return err("a draft head with the model's experts in the expert cache: its verify pass takes the experts on the GPU");
     }
     let c = m.read_with(dir, crate::nemotron::ConfigNemotronH::of)?;
     let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
-    let d = lowered_of(&kinds, &label, &c, &st)?;
+    let mut d = lowered_of(&kinds, &label, &c, &st)?;
     let head = match draft {
-        Some(_) => {
+        Some(Drafts::Own(_)) => {
             let whole = |d: &Described, eos, max_pos| super::lower::nemotron(d, eos, max_pos, &Stage::whole(d.desc.blocks.len()));
             Some(super::lower::draft_head(&kinds, c.eos.clone(), c.max_pos, whole).map_err(|e| e.context(&label))?)
         }
-        None => None,
+        _ => None,
     };
     let caching = cache.map(|(places, store)| crate::hbg_store::HbCaching { places, ram: store.host_memory(), offload: store.offload(), dense: 0 });
     let codebooks = Rc::new(crate::moe_hb::HbShared::default());
@@ -144,7 +150,11 @@ fn loaded(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, cache: Option<(u
     };
     let (layers, model_moe) = (kinds.desc.blocks.len(), super::experts::of_layers(&kinds, (0, kinds.desc.blocks.len()), 1).count());
     let head_experts = |ck: &Checkpoint, _: Layout| super::experts::blocks_of_head(&kinds, (layers, 1, model_moe), ck, level, &held);
-    let spec = head.zip(draft).map(|(desc, k)| super::DraftSpec { dir, desc, k, experts: Some(&head_experts) });
+    let spec = match (draft, head) {
+        (Some(Drafts::Own(k)), Some(desc)) => Some(super::DraftSpec { dir, desc, k, experts: Some(&head_experts) }),
+        (Some(Drafts::Block(at, k)), _) => Some(super::block::beside(at, k, &kinds, &mut d, o.chunk).map_err(|e| e.context(&label))?),
+        _ => None,
+    };
     let o = Opts { layout: o.layout.map(crate::nemotron::dense_layout), ..o.clone() };
     Dyn::new_placed(dir, m, d, spec, st, &o, &experts, &Placing { across: true, ..Default::default() })
 }

@@ -284,7 +284,8 @@ pub(super) const HEAD_CASES: &[&str] = &["qwen35", "nemotron-h", "qwen4x", "gemm
 pub(super) const KEYLESS: &[&str] = &["gemma4"];
 
 /// Those with a block draft model that does (`dynamic::block`), whose guesses for a sequence come of one pass.
-pub(super) const BLOCK_CASES: &[&str] = &["muse-glimmer", "dense"];
+pub(super) const BLOCK_CASES: &[&str] =
+    &["muse-glimmer", "dense", "granite-moe+block", "qwen35+block", "qwen35moe+block", "nemotron-h+block", "gemma4+block", "qwen4x+block", "qwen4x+block-mean"];
 
 /// One whose head takes the embedding of the token after its row, and whose layers keep recurrent states beside the attention's keys: its rounds are run to the context's last place too
 /// (`block_end::to_the_last_place`).
@@ -720,11 +721,21 @@ fn of_their_adapters(
         Ok((theirs, most, least))
     };
     let (theirs, most, least) = judge(got)?;
-    let ok = theirs == n && (whole == n || !held);
+    // (the scores tell the adapters apart only where every other one replies otherwise: a random model whose best token leads by far says the same whatever adapts it, and there the bits of the rows
+    // alone are held: `rows_beside_others`)
+    let told = (0..n).any(|u| (0..of.len()).filter(|&a| a != own(u) as usize).all(|a| of[a][u] != of[own(u) as usize][u]));
+    let ok = (theirs == n || !told) && (whole == n || !held);
     println!(
         "{} {case}: as many guesses as pay with adapters, {which}: {whole} of {n} replies those of their own adapter with no other beside it, {as_alone} of {n} the one alone; {theirs} of {n} are their own adapter's by the scores, no token more than {most:.5} behind the best by it and one at least {least:.5} by any other",
-        if ok { "PASS" } else { "FAIL" }
+        match ok {
+            true if !told => "COUNTED",
+            true => "PASS",
+            false => "FAIL",
+        }
     );
+    if !told {
+        return Ok(!ok as usize);
+    }
     let wrong: Vec<Vec<u32>> = (0..n).map(|u| alone[(own(u) as usize + 1) % alone.len()][u].clone()).collect();
     let (missed, _, _) = judge(&wrong)?;
     println!("{} {case}: another adapter's replies planted in their place, {which}: {} of {n} are seen", if missed == 0 { "PASS" } else { "FAIL" }, n - missed);
@@ -1401,7 +1412,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let exact = own_bits;
         // (the states kept at boundaries: with drafts, those after a guessed row that is not the step's last too, which are to be the bytes the run without them keeps.
         // Prompts that end before the first boundary, read by one pass in both runs, so that every row after it is its own pass's; four of them, two boundaries each: the pool of
-        // such copies holds both runs', `snaps::count`)
+        // such copies holds both runs', `snaps::count`. Of a block draft model one after another: a step of several with a block of guesses each has more rows than have the bits of their own passes)
         let few: Vec<Vec<u32>> = prompts.iter().filter(|p| p.len() < BOUNDARY).take(4).cloned().collect();
         // (one scheduler for both: it holds the slots of the replies it keeps; each run names its blocks in a scope of its own, so neither finds the other's)
         let mut kept = Vec::new();
@@ -1410,7 +1421,10 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         // (every guess run, whatever the steps took: replies with none can have a draft head found slower than plain steps, which are then launched ahead with no guesses in them)
         s.heads_most(Some(usize::MAX));
         for (salt, reply) in [(1u64, &undrafted), (2, &greedy)] {
-            let got = ask(&mut s, &few, &Reply { max_new: 2 * BOUNDARY, ..reply.clone() }, 0, salt)?;
+            let mut got = Vec::new();
+            for some in few.chunks(if BLOCK_CASES.contains(&case) { 1 } else { few.len().max(1) }) {
+                got.extend(ask(&mut s, some, &Reply { max_new: 2 * BOUNDARY, ..reply.clone() }, 0, salt)?);
+            }
             // (the second run guesses from the first's replies, so that states are kept after drafts that were the model's own and gone back to after those that were not)
             s.knowing(few.iter().zip(&got).map(|(p, r)| p.iter().chain(r).copied().collect()).collect());
             kept.push(got);

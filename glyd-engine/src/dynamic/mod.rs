@@ -249,10 +249,11 @@ pub enum Op {
         front: MtpFront,
     },
     /// A block draft head's tap of a layer's input (`kinds::DSpark::targets`): the mean of the row's streams S (X where the model has none), rounded, into its place
-    /// `at` of `of` in Blk (the taps of a row side by side), which the head's context reads.
+    /// `at` of `of` in Blk (the taps of a row side by side), which the head's context reads. `mixed`: the row H in their place, which the operation before it mixed of the streams.
     Tap {
         at: usize,
         of: usize,
+        mixed: bool,
     },
     /// One side of a block draft model's convolutions (`kinds::BlockConv`; kernels/block_draft.cu): y = the sum over the taps of x's rows, this one and those before
     /// it in the block of `block` rows, each times the small tensor `base` plus the row's own weights (Cp, one product for both sides); y another slot.
@@ -2685,6 +2686,12 @@ fn unverifiable_op(d: &ModelDesc) -> Option<&Op> {
     std::iter::once(&d.first).chain(d.layers.iter().flatten()).find(|op| unverifiable(op))
 }
 
+/// Whether a model's drafts are checked in rounds of one sequence alone (`Dyn::spec_round`), which `run` and a server that guesses in no steps take: not where the states after a guess are kept
+/// in places of the scheduler's steps alone (Mamba-2's, src/dynamic/places.rs).
+pub(crate) fn takes_rounds(d: &ModelDesc) -> bool {
+    unverifiable_op(d).is_none()
+}
+
 /// `unverifiable_op`'s word on one operation.
 fn unverifiable(op: &Op) -> bool {
     match op {
@@ -4981,8 +4988,14 @@ impl Dyn {
                 k.kern.conv(s, &conv, side, (p.slot(x), p.slot(Slot::Cp), p.small[base].ptr), p.slot(y), n, p.d.hidden, block)?;
                 self.mark("draft head: a convolution over the block")
             }
-            Op::Tap { at, of } => {
-                let (x, ns) = if p.d.width(Slot::S) > 0 { (p.slot(Slot::S), p.d.streams()) } else { (p.slot(Slot::X), 1) };
+            Op::Tap { at, of, mixed } => {
+                let (x, ns) = if mixed {
+                    (p.slot(Slot::H), 1)
+                } else if p.d.width(Slot::S) > 0 {
+                    (p.slot(Slot::S), p.d.streams())
+                } else {
+                    (p.slot(Slot::X), 1)
+                };
                 self.kres.tap(s, x, p.slot(Slot::Blk), nu, hid, ns, at, of)?;
                 self.mark("draft head: the model's taps")
             }
@@ -7176,7 +7189,7 @@ impl crate::conv::Gen for Dyn {
         let mut s = self.prefill(prompt)?;
         let mut out = Vec::new();
         let eos = self.big.d.eos.clone();
-        if self.drafting() {
+        if self.drafting() && takes_rounds(&self.big.d) {
             // drafted: the big model's tokens a round at a time (the last of a round is not in the cache yet: the next round starts from it)
             let first = if greedy { s.token } else { draw(self, &mut sampler)? };
             let mut pending = std::collections::VecDeque::from([first]);

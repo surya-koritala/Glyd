@@ -2381,6 +2381,9 @@ pub struct DFlash {
     /// cap) is not applied.
     pub logit_scale: f32,
     pub logit_cap: Option<f32>,
+    /// Beside a model of several residual streams: what a target layer leaves is read as the one row that the next layer's first mixer makes of the streams (after an n-gram embedding before it),
+    /// and after the model's last layer as its final mixer's. False: as the streams' mean. A model of one residual has that alone.
+    pub mixed: bool,
 }
 
 /// The convolution a DFlash2 block has on either side of its body, over the rows of the drafted block: y[row][c] = the sum over the taps t of

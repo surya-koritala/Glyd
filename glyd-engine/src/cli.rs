@@ -3525,6 +3525,19 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
             "Run without it: --no-draft",
         ));
     }
+    // (one that guesses beside a model that the GPU holds whole alone: the pass that checks a round's guesses takes every expert and every layer there. A server's plan has left it out and says so)
+    let apart = block.filter(|_| plan.experts.is_some() || dense_only.is_some());
+    if let Some(d) = apart.filter(|_| !matches!(plan.head, Head::Left(_))) {
+        ui.borrow_mut().line(&format!(
+            "Not loaded: {}, which guesses beside a model that the GPU holds whole. Part of {name} is in the computer's memory.",
+            drafter_said(d, dir)
+        ));
+    }
+    // (nor beside a model that a reply alone is not guessed for: `plan::sizing::level_of`)
+    let served_only = block.filter(|_| apart.is_none() && plan.draft == 0 && plan.head == Head::None && a.pos.first().is_some_and(|c| c == "run"));
+    if let Some(d) = served_only {
+        ui.borrow_mut().line(&format!("Not loaded: {}, whose guesses beside {name} are made by a server: glyd serve.", drafter_said(d, dir)));
+    }
     // (beside several users it follows them all, and guesses what rides in their steps: `Dyn::head_follows`; a block draft model beside one user too)
     let beside = plan.head.held().filter(|h| one.drafts || h.block);
     // (a block draft model's guesses a round: its whole block's, where no number is asked)
@@ -3532,7 +3545,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     let most = beside.map_or_else(whole, |h| h.guesses);
     let draft = named
         .clone()
-        .filter(|d| (one.drafts || block.is_some()) && (plan.draft > 0 || beside.is_some()) && own_draft_kind(d))
+        .filter(|d| apart.is_none() && (one.drafts || block.is_some()) && (plan.draft > 0 || beside.is_some()) && own_draft_kind(d))
         .map(|d| (d, a.num("draft-tokens", most).unwrap_or(most).clamp(1, if beside.is_some() { most } else { plan.chunk - 1 })));
     // (one made for another model is named before anything is loaded: where --draft asks for it the start ends here, and one that lies beside the model is left out. Several users' plan has left that one
     // out already, and says so itself)
@@ -3551,7 +3564,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     // (a draft model of any family, where one is named or found beside the model and is not the row's own kind: the plan kept its memory)
     let other = named.clone().filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
     // (a release's folder without the draft model its download would bring: planned for, and not there)
-    if draft.is_none() && misfit.is_none() && other.is_none() && (plan.draft > 0 || beside.is_some()) {
+    if draft.is_none() && misfit.is_none() && other.is_none() && apart.is_none() && (plan.draft > 0 || beside.is_some()) {
         ui.borrow_mut()
             .line(&format!("No draft model lies beside {name}, though the plan has room for one: --draft DIR names it, --no-draft plans without one."));
     }

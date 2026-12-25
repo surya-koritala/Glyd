@@ -7457,7 +7457,8 @@ pub mod sizing {
                     following = Some(h);
                     None
                 } else {
-                    Some(crate::dynamic::block::planned(&h, ctx, lossy.chunk, bits(layout)))
+                    // (for one sequence alone, in rounds of its own, which not every model takes: `cli::open_lossy` says so)
+                    crate::dynamic::takes_rounds(&low).then(|| crate::dynamic::block::planned(&h, ctx, lossy.chunk, bits(layout)))
                 }
             }
             Some(_) => None,
@@ -7479,7 +7480,7 @@ pub mod sizing {
         let head = match crate::dynamic::split::lowered_head(&d, max_pos).map_err(refuse)?.filter(|_| !a.has("no-draft")) {
             _ if following.is_some() => following
                 .map(|h| {
-                    let most = crate::dynamic::block::guesses(&h);
+                    let most = crate::dynamic::block::guesses_beside(&low, &h);
                     let asked = a.num("draft-tokens", most).map_err(|x| Refusal::new(x.msg, "--draft-tokens takes a number: --draft-tokens 4"))?;
                     let room = crate::dynamic::HeadRoom::of(&h, &low, lossy.chunk).of_guesses(asked.max(1));
                     let (per_token, last, zero) = keys(&h);
@@ -7489,8 +7490,8 @@ pub mod sizing {
                         per_token,
                         last,
                         block: true,
-                        held: 0,
-                        held_alone: false,
+                        held: crate::dynamic::notes_planned(&low, 2, true).map_or(0, |n| n / 2),
+                        held_alone: crate::dynamic::held_alone(&low),
                         zero,
                         experts: moe.is_some(),
                         room: Some(room),
@@ -7499,6 +7500,8 @@ pub mod sizing {
                     }))
                 })
                 .transpose()?,
+            // (for one sequence alone the block draft model named is loaded, planned above, in the place of a head of the model's own)
+            _ if block.is_some() && draft.is_some() && users_asked(a)? <= 1 => None,
             // (one that drafts for one sequence alone, which a server of more says)
             None if block.is_some() && users_asked(a)? > 1 => Some(Err(never.unwrap_or("it guesses for one request at a time beside this model").to_string())),
             None => None,

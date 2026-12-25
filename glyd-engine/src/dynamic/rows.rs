@@ -1525,7 +1525,7 @@ impl HeadRoom {
             heads: head_rows(blocks),
             // (the slot and the position: `follow::Follows`)
             row: if blocks { super::block::row_bytes(head) } else { 8 },
-            each: if blocks { super::block::guesses(head) } else { crate::plan::HEAD_GUESSES },
+            each: if blocks { super::block::guesses_beside(model, head) } else { crate::plan::HEAD_GUESSES },
             tokens: chunk,
         }
     }

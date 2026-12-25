@@ -9,7 +9,7 @@
 //! which a row of the block reads the rows after it is said by several keys in the releases, in the order `layer_attentions` gives.
 
 use super::config::ModelConfig;
-use super::describe::{llama, Keys, Source};
+use super::describe::{llama, Described, Keys, Source};
 use super::kinds::{BlockConv, Body, DFlash, DSpark, Mixer, MtpHead, MtpInput, Norm, PairPick};
 use super::names::{self, all, part};
 use crate::ffi::{err, Error, Result};
@@ -28,7 +28,28 @@ const ASSISTANT: &str = "muse_glimmer_assistant";
 pub struct Target {
     pub hidden: usize,
     pub vocab: usize,
+    /// Its layers as they run, one that runs again counted again.
     pub layers: usize,
+}
+
+/// Whether the model described by `d` runs a layer more than once: two of its blocks are made of the same tensors.
+pub(crate) fn runs_again(d: &Described) -> bool {
+    let blocks: Vec<_> = d.blocks.iter().filter(|b| !b.is_empty()).collect();
+    (1..blocks.len()).any(|i| blocks[..i].contains(&blocks[i]))
+}
+
+/// The drafter in `dir` for the model described by `d`, whose layers run as `target` counts them. Its target layers are numbers of layers, and of a model that runs some again (`runs_again`) only the
+/// drafter can say whether it counts those again: by the number of the model's layers.
+pub(crate) fn drafter_for(dir: &std::path::Path, d: &Described, target: Target) -> Result<Drafter> {
+    let c = ModelConfig::load(dir)?;
+    let says = |m: &Map<String, Value>| m.get("num_target_layers").is_some_and(|v| !v.is_null());
+    if runs_again(d) && !says(&c.text) && !c.text.get("dflash_config").and_then(Value::as_object).is_some_and(says) {
+        return err(format!(
+            "{}: the model it drafts for runs its layers more than once, and its config does not say how many it counts (num_target_layers)",
+            dir.display()
+        ));
+    }
+    drafter_in(dir, target)
 }
 
 /// A drafter's description and its weight map.
@@ -120,6 +141,8 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     // (the same token as a word, which the number says)
     f.raw("mask_token");
     k.raw("mask_token");
+    // (who made the file)
+    k.raw("specforge_artifact");
     if noise >= target.vocab {
         return err(format!("{what}: mask_token_id {noise} past the vocabulary of the model it drafts for ({})", target.vocab));
     }
@@ -140,6 +163,8 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     f.expect("attention_mode", &Value::from("gqa"))?;
     f.expect("is_mla", &Value::Bool(false))?;
     k.expect("is_neox_style", &Value::Bool(true))?;
+    k.expect("rope_is_neox_style", &Value::Bool(true))?;
+    k.expect("use_gemma_norm", &Value::Bool(false))?;
     k.expect("has_own_lm_head", &Value::Bool(false))?;
     k.expect("use_aux_hidden_state", &Value::Bool(true))?;
     k.expect("logit_scale", &Value::from(1.0))?;
@@ -185,6 +210,12 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
 
     let layers = k.usize("num_hidden_layers")?;
     let (windows, causal) = layer_attentions(&k, &f, layers, block, assistant.then_some(false), &what)?;
+    // (vLLM's key, and the reading of SGLang, which knows the one alone, where a config does not say)
+    let mixed = match k.str("aux_hidden_state")?.or(f.str("aux_hidden_state")?) {
+        None | Some("" | "hc_mix") => true,
+        Some("hc_mean") => false,
+        Some(x) => return err(format!("{what}: aux_hidden_state {x}, where what it reads of several residual streams is hc_mix or hc_mean")),
+    };
     let v_scale = f.opt_f64("attention_value_scale")?.unwrap_or(1.0) as f32;
     let (embed_scale, logit_scale) = (f.opt_f64("input_embedding_scale")?.unwrap_or(1.0) as f32, f.opt_f64("output_multiplier")?.unwrap_or(1.0) as f32);
     let logit_cap = f.opt_f64("final_logit_softcapping")?.filter(|&c| c > 0.0).map(|c| c as f32);
@@ -200,6 +231,23 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     own.insert("use_sliding_window".into(), Value::from(window.is_some()));
     own.insert("tie_word_embeddings".into(), Value::from(true));
     own.insert("vocab_size".into(), Value::from(vocab));
+    // (the rotary's settings said once more, at the top or under the older name: taken out where they say the same; and a kind of rotary none has on)
+    for name in ["rope_parameters", "rope_scaling"] {
+        let Some(r) = own.get_mut(name).and_then(Value::as_object_mut) else { continue };
+        if r.get("use_fope").is_some_and(|v| *v == Value::Bool(false) || v.is_null()) {
+            r.remove("use_fope");
+        }
+    }
+    if let Some(Value::Object(r)) = own.get("rope_parameters").cloned() {
+        if own.get("rope_scaling").and_then(Value::as_object) == Some(&r) {
+            own.remove("rope_scaling");
+        }
+        for name in ["rope_theta", "partial_rotary_factor"] {
+            if own.get(name).and_then(Value::as_f64).is_some_and(|v| r.get(name).and_then(Value::as_f64) == Some(v)) {
+                own.remove(name);
+            }
+        }
+    }
     if !["rope_parameters", "rope_theta"].iter().any(|n| own.get(*n).is_some_and(|v| !v.is_null())) {
         return err(format!("{what}: no rope_parameters and no rope_theta, whose default its readers differ on"));
     }
@@ -259,6 +307,7 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
         embed_scale,
         logit_scale,
         logit_cap,
+        mixed,
     };
     let dspark = DSpark { block, noise: noise as u32, targets, markov_rank: 0, confidence: false, after: true, flash: Some(flash) };
     let norm = Norm::rms(eps);
@@ -270,6 +319,7 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
 const DRAFTERS: &[&str] = &[
     "architectures",
     "auto_map",
+    "aux_hidden_state",
     "block_size",
     "dflash_config",
     "draft_vocab_size",
