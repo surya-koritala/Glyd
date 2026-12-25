@@ -30,6 +30,8 @@ use crate::dev::{copy_d2d_async, Buf};
 use crate::ffi::{err, Result};
 use crate::sched::{ModelStep, PrefillJob, Row, Sample, FUSED_ROWS, PROMPTS_TOGETHER};
 
+pub(super) mod stage;
+
 /// Paged keys and values: the blocks every sequence holds, each ring's layer group, and each sequence's block tables on the GPU (a buffer a group: every slot's row of `tlen`
 /// entries, int32 a BLOCK of tokens, slot after slot), and the tables of a pass's decode rows (`RowTabs`; None where an attention layer's calls cannot take them).
 pub(super) struct Paged {

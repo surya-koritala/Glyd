@@ -101,10 +101,11 @@ impl Pipeline {
             || config.members != self.config.members
             || config.plan.cluster_id != self.config.plan.cluster_id
             || config.plan.manifest_digest != self.config.plan.manifest_digest
-            || config.stages[0].more_data.len() != self.config.stages[0].more_data.len()
         {
-            return Err("PIPELINE_REFUSED: another cluster, model, address or sessions".into());
+            return Err("PIPELINE_REFUSED: another cluster, model or address".into());
         }
+        // (the machines left may hold fewer sessions than all of them did, or more again)
+        self.sessions.set(config.stages[0].more_data.len() + 1);
         *self
             .serving
             .write()
@@ -957,12 +958,12 @@ fn serve(
             }
             runtime.pipeline = Some(Pipeline {
                 // #1316: on loopback every local caller is one address, so the share of one is
-                // what the pipeline serves and queues at once (two sessions and `MAX_WAITING`):
+                // what the pipeline serves and queues at once (its sessions and `MAX_WAITING`):
                 // a fifth local caller is not refused while the queue has room. Fairness among
                 // them is the queue's, by verified client token.
                 listener: starlings_security::ClientListener::bind(
                     route.listen,
-                    ListenerBudget::with_share(crate::pipeline::MAX_WAITING + 2),
+                    ListenerBudget::with_share(crate::pipeline::CALLERS),
                 )
                 .map_err(security)?,
                 // (a machine's share is what one machine's own clients have here)
@@ -971,7 +972,7 @@ fn serve(
                     .map(|address| {
                         PeerListener::bind(
                             address,
-                            ListenerBudget::with_share(crate::pipeline::MAX_WAITING + 2),
+                            ListenerBudget::with_share(crate::pipeline::CALLERS),
                         )
                     })
                     .transpose()
