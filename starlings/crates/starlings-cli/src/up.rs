@@ -1135,7 +1135,7 @@ impl Daemons {
     fn end(&mut self, dir: &Path) {
         if let Some(i) = self.running.iter().position(|(d, ..)| d == dir) {
             let (_, _, child) = self.running.remove(i);
-            Self::stop_one(dir, child);
+            Self::stop_one(dir, child, true);
         }
     }
     /// Another approved launch for the daemon in `dir`, started in place of the one that runs.
@@ -1150,9 +1150,11 @@ impl Daemons {
             d.1 = args;
         }
     }
-    fn stop_one(state: &Path, mut child: Child) {
+    /// `again`: it is started again at once, and its last word says so.
+    fn stop_one(state: &Path, mut child: Child, again: bool) {
         if child.try_wait().ok().flatten().is_none() {
-            let _ = cli(state, &["cluster", "stop"]);
+            let args = ["cluster", "stop", "--again"];
+            let _ = cli(state, if again { &args } else { &args[..2] });
             let deadline = Instant::now() + Duration::from_secs(20);
             while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(100));
@@ -1163,7 +1165,7 @@ impl Daemons {
     }
     fn stop(&mut self) {
         for (state, _, child) in self.running.drain(..).rev() {
-            Self::stop_one(&state, child);
+            Self::stop_one(&state, child, false);
         }
     }
     /// Until a stop (false), or until `until` says so (true, asked five times a second). A daemon
@@ -1214,7 +1216,7 @@ impl Daemons {
                     dir.display()
                 );
                 let ui = args.iter().any(|a| a == "--ui");
-                Self::stop_one(&dir, child);
+                Self::stop_one(&dir, child, true);
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 self.start(&dir, &args)?;
                 if ui {
@@ -3870,6 +3872,7 @@ fn away_words(p: &Presence) -> String {
     match (p.state, p.why) {
         (PresenceState::Returning, _) => format!("it is back since {} s", p.steady_ms.0 / 1000),
         (_, Some(Why::Left)) => format!("it was stopped there, {s} s ago"),
+        (_, Some(Why::Restarts)) => format!("it starts again there, since {s} s"),
         (_, Some(Why::Busy)) => format!(
             "its connection is open, and nothing has come over it for {s} s: the machine is there, \
              and busy or stuck"

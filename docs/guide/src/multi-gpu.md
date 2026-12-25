@@ -168,7 +168,8 @@ How another machine joins:
   every ten minutes.
 - When a machine counts as lost depends on what became of its connection, and `up` says which it was. One that was stopped
   there, whose program ended or that the network does not reach is lost after 30 seconds. One whose
-  connection is open while it says nothing is there and busy (it loads a model, its disk holds it up): it has 90 seconds.
+  connection is open while it says nothing is there and busy (it loads a model, its disk holds it up): it has 90 seconds,
+  and so has one that starts its part again for a new plan.
   Where the network reaches no more than half of the machines, it is rather the network than so many machines at once:
   `up` says `HOLDING` and moves no layers for three minutes. The time for which the first machine itself slept or stood
   still is held against no other. `glyd cluster nodes` gives the same for each machine in its field `presence`.
