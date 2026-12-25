@@ -2703,8 +2703,9 @@ pub fn moe_prompt_force(prompt: Option<bool>) {
 /// Whether the experts' products of a call of `p` pairs over `experts` experts take the prompt kernel (mma_moe_prompt_body: 128 pairs of an expert a block, a
 /// weight decoded once for them), and its grid's tiles of pairs an expert; None: the step products. Either kernel gives a pair the same bits (the prompt kernel
 /// adds each sum's terms in the step products' order), so the choice follows what is faster alone: from `MOE_PROMPT_FROM` pairs an expert on average, on
-/// GeForce Ada (sm_89), where it was measured; a layer whose step products split K over blocks (few experts of few rows) keeps them, as do AMD's build,
-/// the 64 KiB mode and an expert cache's places (the caller's).
+/// the generations where it was measured: Ada, and Hopper by an H100 PCIe (the first product of 128 experts of 1856 by 2688: the step products at 48 pairs
+/// an expert, this one at 96). A layer whose step products split K over blocks (few experts of few rows) keeps them, as do AMD's build, the 64 KiB mode and
+/// an expert cache's places (the caller's).
 fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bool) -> Result<Option<i64>> {
     if crate::dev::smem64() || splits != 1 || x % 16 != 0 || p < 1 {
         return Ok(None);
