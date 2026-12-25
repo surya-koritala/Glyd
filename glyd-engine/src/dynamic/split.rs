@@ -115,6 +115,8 @@ pub struct Split {
     eos: Vec<i64>,
     /// The last stage drafts with a head of the model (`spec_round`).
     drafting: bool,
+    /// Its drafting rounds, the tokens they drafted and those kept.
+    rounds_n: [u64; 3],
     /// The images of the next reply's prompt (`Gen::see`).
     next: Vec<std::sync::Arc<crate::vision::Image>>,
 }
@@ -265,8 +267,18 @@ impl Split {
                 _ => return Err(gone()),
             }
         }
-        let mut s =
-            Split { w, n: 0, more: Vec::new(), planned: None, ctx: o.ctx.div_ceil(16) * 16, chunk: o.chunk.max(1), eos, drafting: false, next: Vec::new() };
+        let mut s = Split {
+            w,
+            n: 0,
+            more: Vec::new(),
+            planned: None,
+            ctx: o.ctx.div_ceil(16) * 16,
+            chunk: o.chunk.max(1),
+            eos,
+            drafting: false,
+            rounds_n: [0; 3],
+            next: Vec::new(),
+        };
         let last = s.w.len() - 1;
         s.drafting = matches!(s.ask(last, Cmd::Drafting)?, Out::Flag(true));
         Ok(s)
@@ -451,6 +463,9 @@ impl Split {
             _ => return Err(gone()),
         }
         self.n = n0 + kept + 1;
+        for (c, v) in self.rounds_n.iter_mut().zip([1, seq.len() - 1, kept]) {
+            *c += v as u64;
+        }
         Ok(out)
     }
 
@@ -1185,6 +1200,13 @@ impl crate::sched::ModelStep for Run {
             }
             Run::Tp(e) => e.reset_slot(pages.first().map_or(0, |&p| p.max(0) as usize)),
             Run::One(_) => self.reset(),
+        }
+    }
+    fn drafted(&self) -> [u64; 3] {
+        match self {
+            Run::One(e) => crate::sched::ModelStep::drafted(e),
+            Run::Split(e) => e.rounds_n,
+            Run::Tp(_) => [0; 3],
         }
     }
     /// Stages whose last drafts with a head of the model: the sequence's decode a drafting round (`Split::spec_round`), as a reply alone runs it.
@@ -2177,6 +2199,12 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
         }
         Lowering::LatentStreams => lower::latent_streams(d, Vec::new(), max_pos, &st),
     }
+}
+
+/// The draft model in `dir` as it runs beside the model described as `d` (config `m`), neither of them loaded: what a plan counts of it. None where that model's loader takes no draft model of its own
+/// kind (`OneGpu::drafts`), an error where the directory's config describes none for this model.
+pub fn described_draft(d: &crate::runtime::describe::Described, dir: &Path, m: &ModelConfig) -> Option<Result<ModelDesc>> {
+    one_gpu(d).is_ok_and(|x| x.drafts).then(|| super::gemma4::draft_of(dir, m))
 }
 
 /// The draft head of the model `d` describes, lowered beside it as its one-GPU loader lowers it (`OneGpu::heads`), for sequences of up to `max_pos` positions: its rings are what a plan that loads it

@@ -12,11 +12,14 @@
 # Before that such a model is served for one user (`--users 1`), whose memory for conversations is one whole context and the room for the head's guesses,
 # and no more: the head must have guessed by the server's own count (/stats), and the reply must be the one that `--no-draft` gives. A model that keeps
 # states after each guess is started once more with no place for them: its start must not say that the head guesses.
-# usage: ci_serve_small.sh ENGINE [CASE[+head]...]     env PORT (8353)
+# CASE+draft is the case's model with a draft model in the release's own draft/, which the level's packed copy does not hold: checked as a head is, and
+# CASE+draft1 for a server of one user, without the conversations of several turns. With a head and with a draft model /stats must count the rounds, the tokens
+# guessed and the tokens kept, and none of them with `--no-draft`.
+# usage: ci_serve_small.sh ENGINE [CASE[+head|+draft|+draft1]...]     env PORT (8353)
 set -euo pipefail
 E=$1
 shift
-[ $# -gt 0 ] || set -- granite unlimited-ocr unlimited-ocr-2 mellum cohere2-moe qwen35+head qwen4+head
+[ $# -gt 0 ] || set -- granite unlimited-ocr unlimited-ocr-2 mellum cohere2-moe qwen35+head qwen4+head gemma4+draft gemma4+draft1
 PORT=${PORT:-8353}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -65,9 +68,13 @@ one_user() {
 for c in "$@"; do
     head=() level=penguin tokens=8 users=1 ctx=1024
     # (a recurrent model goes on from the states kept at the end of a prompt's piece, 2,048 tokens: its conversations are longer than that)
-    [ "${c%+head}" = "$c" ] || head=(--draft-head) level=wren tokens=200 users=4 ctx=4096
-    "$E" logitsmodel "${c%+head}" "$tmp/$c" --servable ${head[@]+"${head[@]}"} > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
-    if [ "${#head[@]}" != 0 ]; then
+    [ "${c%+*}" = "$c" ] || head=(--draft-head) level=wren tokens=200 users=4 ctx=4096
+    [ "${c%+draft1}" = "$c" ] || users=1
+    # (the start names a draft model by the folder it lies in)
+    by="the model's own draft head" named="the model's own draft head"
+    [ "${c%+draft*}" = "$c" ] || by="the draft model" named=".*$c/draft"
+    "$E" logitsmodel "${c%+*}" "$tmp/$c" --servable ${head[@]+"${head[@]}"} > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
+    if [ "${c%+head}" != "$c" ]; then
         one_user "$c" "$tokens" "$ctx" plain
         one_user "$c" "$tokens" "$ctx" places
         # (a head that guesses in a pass of its own, for a request that runs alone, needs no places)
@@ -75,16 +82,13 @@ for c in "$@"; do
             one_user "$c" "$tokens" "$ctx" none
         fi
     fi
-    # (a start whose server found every copy back dearer than running the prompt again, which it measures as it starts, says nothing of a conversation that
-    # comes back: it is made again, four times at most)
-    passed=0 again=0
-    for start in 1 1 1 1 1 2 2 2 2 2; do
-        [ "$start" -gt "$passed" ] || continue
+    for start in 1 2; do
         log="$tmp/serve-$c-$start.log"
         # (the second start of a model with a head runs without it)
         plain=()
         [ "${#head[@]}" = 0 ] || [ "$start" = 1 ] || plain=(--no-draft)
-        "$E" serve "$tmp/$c:$level" --port "$PORT" --ctx "$ctx" --users "$users" ${plain[@]+"${plain[@]}"} > "$log" 2>&1 &
+        # (a server weighs a copy back from the computer's memory against running the prompt again; the conversations below are there for the copies, so every one is taken)
+        GLYD_ENGINE_KV_HOST_BACK=1 "$E" serve "$tmp/$c:$level" --port "$PORT" --ctx "$ctx" --users "$users" ${plain[@]+"${plain[@]}"} > "$log" 2>&1 &
         server=$!
         up=0
         for _ in $(seq 1 150); do
@@ -92,7 +96,7 @@ for c in "$@"; do
             kill -0 "$server" 2> /dev/null || break
             sleep 1
         done
-        status=0
+        status=0 counted=
         reply=""
         if [ "$up" = 1 ]; then
             reply=$(curl -sf -H 'Content-Type: application/json' -d '{"prompt":"abc abc","max_tokens":'"$tokens"',"temperature":0,"ignore_eos":true,"return_token_ids":true}' \
@@ -108,15 +112,25 @@ for c in "$@"; do
             curl -sf "http://127.0.0.1:$PORT/v1/models" > /dev/null || { echo "$c: the server is not there after its reply"; status=1; }
             if [ "$start" = 1 ]; then
                 first=$words
-                grep -q "with the model's own draft head" "$log" || { echo "$c: the start does not say that the draft head guesses"; status=1; }
+                grep -q "Drafting with $named" "$log" || { echo "$c: the start does not say that $by guesses"; status=1; }
             elif [ "$words" != "$first" ]; then
-                echo "$c: with the draft head the tokens $first, without it $words"
+                echo "$c: with $by the tokens $first, without it $words"
                 status=1
             fi
             # (the conversations of several turns)
-            python3 "$(dirname "$0")/../tests/clients/turns_check.py" "http://127.0.0.1:$PORT" "$ctx" "$tmp/turns-$c-$start" || status=$?
-            if [ "$start" = 2 ] && [ "$status" = 0 ] && ! diff "$tmp/turns-$c-1" "$tmp/turns-$c-2"; then
-                echo "$c: a reply above with the draft head (<) is another without it (>)"
+            [ "$users" = 1 ] || python3 "$(dirname "$0")/../tests/clients/turns_check.py" "http://127.0.0.1:$PORT" "$ctx" "$tmp/turns-$c-$start" || status=1
+            if [ "$start" = 2 ] && [ "$status" = 0 ] && [ "$users" != 1 ] && ! diff "$tmp/turns-$c-1" "$tmp/turns-$c-2"; then
+                echo "$c: a reply above with $by (<) is another without it (>)"
+                status=1
+            fi
+            # (what was guessed, as whoever tries it sees it: a server without the head or the draft model counts none)
+            counted=$(curl -sf "http://127.0.0.1:$PORT/stats" | python3 -c 'import json, sys; d = json.load(sys.stdin)["drafts"]; print(d["rounds"], d["tokens"], d["kept"])') || status=1
+            read -r rounds guessed kept <<< "$counted"
+            if [ "$start" = 1 ] && ! { [ "$rounds" -gt 0 ] && [ "$guessed" -ge "$rounds" ] && [ "$kept" -gt 0 ] && [ "$kept" -le "$guessed" ]; }; then
+                echo "$c: /stats counts $rounds rounds, $guessed guessed and $kept kept tokens with $by"
+                status=1
+            elif [ "$start" = 2 ] && [ "$counted" != "0 0 0" ]; then
+                echo "$c: /stats counts $rounds rounds, $guessed guessed and $kept kept tokens with --no-draft"
                 status=1
             fi
         fi
@@ -127,17 +141,11 @@ for c in "$@"; do
         fi
         kill "$server" 2> /dev/null || true
         wait "$server" 2> /dev/null || true
-        if [ "$status" = 3 ] && [ "$again" -lt 4 ]; then
-            again=$((again + 1))
-            echo "     $c at $level through serve, start $start: made again ($again of 4)"
-            continue
-        fi
         if [ "$status" != 0 ]; then
             echo "$c at $level through serve, start $start: failed (the reply: ${reply:-none})"
             tail -40 "$log"
             exit 1
         fi
-        echo "ok   $c at $level through serve, start $start: $tokens tokens$([ "$again" = 0 ] || echo ", at the $((again + 1)). try")"
-        passed=$start again=0
+        echo "ok   $c at $level through serve, start $start: $tokens tokens${counted:+, drafts $counted}"
     done
 done
