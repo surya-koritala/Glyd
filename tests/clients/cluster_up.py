@@ -9,7 +9,7 @@ little of the GPU free that the planner puts a part of the model on each.
         python3 tests/clients/cluster_check.py --key-file {key} --letters {letters} {urls}
 
 `{key}`, `{urls}`, `{url1}` (the first machine's), `{url2}`..., `{letters}` in the command are filled in. `--fault forget` plants one: each run that goes on with a reply has
-lost the reply's last token. The command's exit status is this program's.
+lost the reply's last token; `--fault key-ends` another: the API's key, good for half a minute at a time here, is not renewed. The command's exit status is this program's.
 """
 import argparse
 import json
@@ -30,7 +30,7 @@ p.add_argument("--model", required=True, help="a directory `logitsmodel ... --se
 p.add_argument("--machines", type=int, default=2)
 p.add_argument("--ctx", type=int, default=4096)
 p.add_argument("--drafts", type=int, default=0)
-p.add_argument("--fault", choices=["forget"])
+p.add_argument("--fault", choices=["forget", "key-ends"])
 p.add_argument("--wait", type=int, default=180, help="the seconds until the cluster must serve")
 p.add_argument("command", nargs="+")
 args = p.parse_args()
@@ -117,8 +117,12 @@ for k, free in enumerate(frees):
     with open(driver, "w") as f:
         f.write(f"#!/bin/sh\nprintf 'NVIDIA L4, 8.9, 24576, {free}, 580.0\\n'\n")
     os.chmod(driver, 0o755)
+# (a key that is good for half a minute at a time: every check that lasts longer needs it renewed)
+env["STARLINGS_TEST_KEY_SECONDS"] = "30"
 if args.fault == "forget":
     env["STARLINGS_TEST_FORGETS"] = "1"
+if args.fault == "key-ends":
+    env["STARLINGS_TEST_KEY_ENDS"] = "1"
 base = ports()
 env["STARLINGS_TEST_PORT_BASE"] = str(base)
 running = []

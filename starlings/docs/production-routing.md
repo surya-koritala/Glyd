@@ -78,6 +78,9 @@ The worker rechecks this target before each request.
    narrower token for 1–3600 seconds. SQLite retains only its hash; the secret goes
    in a new protected file. Failed publication revokes the new token.
    `cluster revoke-token PRIVATE_TOKEN` withdraws its live output grants.
+   `cluster renew-token PRIVATE_TOKEN SECONDS` lets one that is still good be so for
+   1–3600 seconds from now, with the rights it has; one that has ended or was revoked
+   is refused.
 6. Enable `cluster route PRIVATE_COORDINATOR_RECORD --approve FULL_DIGEST`, or
    supply the same record to `daemon --route ... --approve ...` at startup.
    Live activation avoids a coordinator restart, which would fence the warm worker.

@@ -414,6 +414,9 @@ pub(crate) fn help() {
     println!("Service state: cluster service (readiness, retained pin and process-group cleanup)");
     println!("Token activation snapshot: cluster token-status PRIVATE_TOKEN (no secret output)");
     println!(
+        "A token that is still good, for longer: cluster renew-token PRIVATE_TOKEN SECONDS (1 to 3600 from now)"
+    );
+    println!(
         "Inactive descriptor export: service template NEW_PRIVATE_DIRECTORY (no install or start)"
     );
     println!(

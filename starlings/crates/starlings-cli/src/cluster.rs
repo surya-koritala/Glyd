@@ -269,6 +269,10 @@ pub enum Command {
     TokenStatus {
         input: PathBuf,
     },
+    RenewToken {
+        input: PathBuf,
+        lifetime: u32,
+    },
     Route {
         config: Box<crate::routes::CoordinatorRoute>,
         approved: starlings_protocol::Digest,
@@ -653,6 +657,10 @@ pub fn run(args: &[OsString]) -> Result<()> {
         },
         [cmd, input] if cmd == "token-status" => Command::TokenStatus {
             input: PathBuf::from(input),
+        },
+        [cmd, input, lifetime] if cmd == "renew-token" => Command::RenewToken {
+            input: PathBuf::from(input),
+            lifetime: lifetime.to_str().ok_or(USAGE)?.parse().map_err(|_| USAGE)?,
         },
         [cmd, file, flag, digest]
             if (cmd == "route" || cmd == "pipeline") && flag == "--approve" =>

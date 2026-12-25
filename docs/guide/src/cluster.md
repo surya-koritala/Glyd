@@ -9,8 +9,12 @@ reply is the same whichever machine is asked, and a program on any of them asks 
 ```
 READY: open http://127.0.0.1:9751/...
   API: http://127.0.0.1:9750/v1 (OpenAI's and Anthropic's; Ollama's at /api), model glyd/Qwen3.8-27B-linnet
-  its key (one hour): .../coordinator/api-key
+  its key (good while the cluster runs here): .../coordinator/api-key
 ```
+
+The key is good for an hour at a time, and `up` makes it good for another as long as it runs: a program that read it once keeps its
+access. An hour after `up` has ended the key opens nothing any more, and the next start writes a new one. To take it back at once:
+`glyd cluster revoke-token .../coordinator/token.json --state-dir .../coordinator`.
 
 ```bash
 export OPENAI_BASE_URL=http://127.0.0.1:9750/v1 OPENAI_API_KEY=$(cat .../coordinator/api-key)
@@ -61,7 +65,7 @@ cluster does not come back the stream ends with an error in its API's own form, 
 
 | What happened | Status | `code` | `Retry-After` |
 | --- | --- | --- | --- |
-| No key, a wrong one, or one whose hour is over | 401 | `invalid_api_key` | |
+| No key, a wrong one, or one that has ended | 401 | `invalid_api_key` | |
 | The key does not allow it | 403 | `forbidden` | |
 | The request itself: a field, a prompt longer than the context | 400 | `invalid_request` | |
 | The model loads (a request waits 30 seconds for it first) | 503 | `model_not_ready` | 5 |

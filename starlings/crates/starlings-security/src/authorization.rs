@@ -893,6 +893,32 @@ impl ClientTokenIssuer {
     }
 }
 impl Authority {
+    /// Lets `token` be good for `lifetime_seconds` from now, with the rights it has. Only one that
+    /// is good now: one that has ended or was revoked is not brought back, and none ends sooner.
+    pub fn renew_client_token(&self, token: &ClientToken, lifetime_seconds: u32) -> Result<()> {
+        if !(1..=3600).contains(&lifetime_seconds) {
+            return Err(Error::Invalid);
+        }
+        if !self.client_token_active(token)? {
+            return Err(Error::Denied);
+        }
+        let expires = now()?
+            .checked_add(i64::from(lifetime_seconds))
+            .ok_or(Error::Invalid)?;
+        let mut state = self.access.lock()?;
+        if state.clock_floor() >= expires {
+            return Err(Error::Expired);
+        }
+        // (one revoked since the look above has no row any more)
+        let renewed = state.database.execute(
+            "UPDATE tokens SET expires=MAX(expires,?2) WHERE hash=?1 AND expires>?3",
+            (hash(&token.secret), expires, state.clock_floor()),
+        )?;
+        if renewed != 1 {
+            return Err(Error::Denied);
+        }
+        state.reconcile()
+    }
     pub fn revoke_client_token(&self, token: &ClientToken) -> Result<()> {
         let mut state = self.access.lock()?;
         state
@@ -1276,6 +1302,91 @@ mod review_regressions {
             state.allows(worker.node(), &model, Action::Infer),
             Err(Error::Denied)
         );
+    }
+    /// A key that is renewed is good past its first end; one that ended, was revoked, was never
+    /// issued or whose rights were taken is not brought back, and a renewal never ends one sooner.
+    #[test]
+    fn a_token_is_renewed_only_while_it_is_good() {
+        let (_temp, _path, mut authority, files) = crate::enrollment::tests::setup();
+        let controller = crate::enrollment::tests::enrolled(
+            &mut authority,
+            &files,
+            Role::Controller,
+            "renewed-controller",
+        );
+        let scopes = [Scope {
+            model: starlings_protocol::byte_digest(b"a model of a renewed token"),
+            action: Action::Infer,
+        }];
+        authority
+            .set_permissions(controller.node(), &scopes)
+            .unwrap();
+        let issue = |lifetime| {
+            authority
+                .issue_client_token(controller.node(), &scopes, lifetime)
+                .unwrap()
+        };
+        let ends = |token: &ClientToken| -> Option<i64> {
+            let state = authority.access.lock().unwrap();
+            state
+                .database
+                .query_row(
+                    "SELECT expires FROM tokens WHERE hash=?1",
+                    [hash(&token.secret)],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap()
+        };
+        let token = issue(60);
+        let first = ends(&token).unwrap();
+        for lifetime in [0, 3601, u32::MAX] {
+            assert_eq!(
+                authority.renew_client_token(&token, lifetime),
+                Err(Error::Invalid)
+            );
+        }
+        authority.renew_client_token(&token, 3600).unwrap();
+        let later = ends(&token).unwrap();
+        assert!(later >= first + 3500, "{first} {later}");
+        authority.renew_client_token(&token, 1).unwrap();
+        assert_eq!(ends(&token), Some(later));
+        assert!(authority.client_token_active(&token).unwrap());
+
+        let unknown = ClientToken {
+            version: Version,
+            secret: [7; 32],
+        };
+        assert_eq!(
+            authority.renew_client_token(&unknown, 60),
+            Err(Error::Denied)
+        );
+        assert_eq!(ends(&unknown), None);
+        let revoked = issue(60);
+        authority.revoke_client_token(&revoked).unwrap();
+        assert_eq!(
+            authority.renew_client_token(&revoked, 60),
+            Err(Error::Denied)
+        );
+        assert_eq!(ends(&revoked), None);
+        authority.set_permissions(controller.node(), &[]).unwrap();
+        assert_eq!(authority.renew_client_token(&token, 60), Err(Error::Denied));
+        authority
+            .set_permissions(controller.node(), &scopes)
+            .unwrap();
+        // (its end has passed: the row may still be there)
+        authority
+            .access
+            .lock()
+            .unwrap()
+            .database
+            .execute("UPDATE tokens SET expires=1", [])
+            .unwrap();
+        assert_eq!(authority.renew_client_token(&token, 60), Err(Error::Denied));
+        assert!(!authority.client_token_active(&token).unwrap());
+        let last = issue(60);
+        authority.drain().unwrap();
+        assert_eq!(authority.renew_client_token(&last, 60), Err(Error::Denied));
     }
     #[test]
     fn token_activation_snapshot_is_read_only_and_file_presence_is_not_activation() {

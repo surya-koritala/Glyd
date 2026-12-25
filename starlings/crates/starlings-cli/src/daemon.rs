@@ -603,6 +603,17 @@ impl Runtime {
                 let active = authority.client_token_active(&token).map_err(security)?;
                 Reply::ok("TOKEN_STATUS", format!("active={active}"))
             }
+            Command::RenewToken { input, lifetime } => {
+                let (files, name) = cluster::private_parent(&input)?;
+                let token =
+                    starlings_security::ClientToken::load(&files, &name).map_err(security)?;
+                self.authority
+                    .as_ref()
+                    .ok_or("COORDINATOR_REQUIRED")?
+                    .renew_client_token(&token, lifetime)
+                    .map_err(security)?;
+                Reply::ok("TOKEN_RENEWED", format!("lifetime={lifetime}"))
+            }
             Command::RevokeToken { input } => {
                 let (files, name) = cluster::private_parent(&input)?;
                 let token =
