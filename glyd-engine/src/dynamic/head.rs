@@ -374,9 +374,10 @@ impl Dyn {
         if hs.ctx.get() != n0 {
             return err(format!("a block draft head's context holds {} positions, where the sequence holds {n0} (a pass the head did not see?)", hs.ctx.get()));
         }
-        if n0 + block > self.ctx + self.chunk {
-            return err(format!("a block of {block} at {n0}, past the context of {}", self.ctx));
+        if k == 0 {
+            return Ok(Vec::new());
         }
+        self.block_within(n0, block)?;
         if own.is_some() {
             let mut seen = hs.blocks.borrow().is_some().then(super::block::Seen::default);
             let drafts = self.flash_drafts(dr, last, k, seen.as_mut())?;
@@ -466,8 +467,21 @@ impl Dyn {
             return err("spec_round before a prompt");
         }
         let k = dr.k.min(self.checked - 1).min(self.ctx.saturating_sub(n0 + 1));
+        let k = self.guesses_that_fit(dr, k)?;
         let drafts = self.head_drafts(dr, last, k)?;
         self.verify_drafts(dr, last, &drafts, sampler)
+    }
+
+    /// How many of `k` guesses the head may make after the tokens the selected sequence holds, in a round of its own: all of them, but none where it guesses in blocks and has no room for a whole one
+    /// (`Dyn::block_fits`). The round then runs the model's own row alone.
+    fn guesses_that_fit(&mut self, dr: &Draft, k: usize) -> Result<usize> {
+        let block = super::block::front(&dr.p.d).map(|f| f.0).or_else(|| block_of(&dr.p.d).map(|b| b.0));
+        let Some(block) = block.filter(|_| k > 0) else { return Ok(k) };
+        // (outside the scheduler's steps: what the pass before promised, then what the host tier is owed of the blocks taken, as `hold_blocks` has it)
+        self.kv12_stepped();
+        let fits = self.block_fits(self.seq, self.n, block)?;
+        self.host_out()?;
+        Ok(if fits { k } else { 0 })
     }
 
     /// The head's k drafts after `last`: its first from its waiting row given `last` (a prompt's last row), or the one it made after `last` at the end of the round
@@ -568,6 +582,7 @@ impl Dyn {
         let Some(dr) = self.draft.take() else { return err("drafts asked of a stage that does not draft") };
         let most = dr.k.min(self.checked - 1).min(self.ctx.saturating_sub(self.n + 1));
         let r = match (&dr.head, given) {
+            _ if by_blocks(&dr.p.d) => err("a block draft head's round across GPUs"),
             (None, _) => err("drafts across GPUs are a draft head's of the model (a draft model's are not split)"),
             _ if self.n == 0 => err("a drafting round before a prompt"),
             (Some(_), None) => self.head_drafts(&dr, last, most),
@@ -596,7 +611,7 @@ impl Dyn {
             Some(_) if self.n == 0 || drafts.len() > dr.k.min(self.checked - 1) => {
                 err(format!("{} drafts given after {} tokens: 1 to {} after a prompt", drafts.len(), self.n, dr.k.min(self.checked - 1)))
             }
-            Some(_) => self.head_drafts(&dr, last, 1).and_then(|_| self.verify_drafts(&dr, last, drafts, None)),
+            Some(_) => self.guesses_that_fit(&dr, 1).and_then(|k| self.head_drafts(&dr, last, k)).and_then(|_| self.verify_drafts(&dr, last, drafts, None)),
         };
         self.draft = Some(dr);
         r
@@ -626,7 +641,7 @@ impl Dyn {
     pub fn head_guesses(&mut self, last: u32, k: usize) -> Result<Vec<u32>> {
         let Some(dr) = self.draft.take() else { return err("guesses asked of an engine without a draft head") };
         let most = k.min(self.ctx.saturating_sub(self.n + 1));
-        let r = self.head_drafts(&dr, last, most);
+        let r = self.guesses_that_fit(&dr, most).and_then(|k| self.head_drafts(&dr, last, k));
         self.draft = Some(dr);
         r
     }

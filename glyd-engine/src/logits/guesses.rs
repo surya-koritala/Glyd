@@ -1462,6 +1462,9 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let exact = own_bits && 64 * users <= crate::sched::PROMPTS_TOGETHER && within;
         fails += guessed_to_the_end(case, &mut e, users, k, [own_bits, exact])?;
         drop(e);
+        if let (By::Head(k), Some(dir), true) = (who, dir, super::BLOCK_CASES.contains(&case)) {
+            fails += super::block_end::blocks_to_the_end(case, level, dir, &short, (users, k), [own_bits, exact])?;
+        }
         if let (By::Head(k), Some(dir)) = (who, dir) {
             fails += head_is_counted(case, dir, &o, k)? + head_past_its_room(case, dir, &o)? + super::busy::left_by_many_and_back_for_few(case, dir, &o)?;
             fails += if KEYLESS.contains(&case) {

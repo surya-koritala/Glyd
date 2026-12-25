@@ -590,7 +590,7 @@ impl Dyn {
             if let Some((each, first)) = block {
                 let (n, most) = (q.pos + q.next.len(), q.guesses.min(each.saturating_sub(first)));
                 // (every row of a block writes its keys: a sequence with no room for them all has no guess)
-                let room = most > 0 && !q.next.is_empty() && n + each <= self.ctx && ModelStep::grow(self, q.slot, n + each)?;
+                let room = most > 0 && !q.next.is_empty() && self.block_fits(q.slot as usize, n, each)?;
                 want.push(if room { most } else { 0 });
                 continue;
             }

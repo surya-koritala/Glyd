@@ -448,6 +448,38 @@ pub(crate) fn pass_rows(h: &ModelDesc, rows: usize) -> usize {
 }
 
 impl Dyn {
+    /// The end of the places a block's rows may stand at: the context's, which the windows and the sequences' tables of blocks are made for, or before it the longest context the model takes, where
+    /// the rotary tables end.
+    fn blocks_end(&self) -> usize {
+        self.ctx.min(self.big.d.max_pos)
+    }
+
+    /// Whether a block of `each` rows may run after the first `n` tokens of the sequence in `slot`: all of it lies before `blocks_end`, and its places are taken where the keys are in pools. A block
+    /// is never cut, so that a sequence with no room for a whole one has no guess: the last tokens of a full context are the model's alone.
+    pub(super) fn block_fits(&mut self, slot: usize, n: usize, each: usize) -> Result<bool> {
+        let end = self.blocks_end();
+        let fits = n + each <= end;
+        #[cfg(feature = "dev")]
+        let fits = fits || self.blocks_past.get().1;
+        Ok(fits && crate::sched::ModelStep::grow(self, slot as i32, (n + each).min(end))?)
+    }
+
+    /// A block of `each` rows after `n` tokens is refused where it would pass `blocks_end`: whoever asked for it did not ask `block_fits`.
+    pub(super) fn block_within(&self, n: usize, each: usize) -> Result<()> {
+        if n + each > self.blocks_end() {
+            return err(format!("a block of {each} guesses' rows after {n} tokens, where the context ends at {}", self.blocks_end()));
+        }
+        #[cfg(feature = "dev")]
+        self.blocks_past.set((self.blocks_past.get().0.max(n + each), self.blocks_past.get().1));
+        Ok(())
+    }
+
+    /// The end of the furthest block that ran since this was asked last, and from now on whether blocks are asked for past their end too (`past`): the planted fault of the check that none is.
+    #[cfg(feature = "dev")]
+    pub(crate) fn furthest_block(&self, past: bool) -> usize {
+        self.blocks_past.replace((0, past)).0
+    }
+
     /// The blocks of `each` rows in a pass of the drafter that follows several sequences: as many as its rows' slots and positions have room for, and their tables.
     fn blocks_of_pass(&self, each: usize) -> usize {
         let tables = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
@@ -581,6 +613,7 @@ impl Dyn {
                 if k == 0 || first + k > each {
                     return err(format!("{WHAT}: {k} guesses asked of a block of {each} rows"));
                 }
+                self.block_within(at, each)?;
                 toks.extend(std::iter::once(last).chain(std::iter::repeat_n(noise, each - 1)));
                 for r in 0..each {
                     blocks.push((slot, j * each + r, at + r, 1));

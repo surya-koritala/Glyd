@@ -2533,6 +2533,9 @@ pub struct Dyn {
     /// A check's: the most rows of a pass of a block draft model from now on (`Dyn::hold_block_passes`).
     #[cfg(feature = "dev")]
     blocks_held: Option<usize>,
+    /// A check's: the end of the furthest block of guesses that ran, and whether blocks are asked for past the end of their places too (`Dyn::furthest_block`).
+    #[cfg(feature = "dev")]
+    blocks_past: std::cell::Cell<(usize, bool)>,
     /// A check's own most tokens of a pass that prompts share (`Dyn::ask_prompts_together`); 0: `sched::PROMPTS_TOGETHER`.
     together: usize,
     pmode: std::cell::Cell<pieces::Mode>,
@@ -4016,6 +4019,8 @@ impl Dyn {
             exact_most: std::cell::OnceCell::new(),
             #[cfg(feature = "dev")]
             blocks_held: None,
+            #[cfg(feature = "dev")]
+            blocks_past: Default::default(),
             together: 0,
             pmode: std::cell::Cell::new(pieces::Mode::Eager),
             pcap: Default::default(),

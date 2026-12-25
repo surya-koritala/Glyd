@@ -14,6 +14,7 @@
 
 mod agreeing;
 mod assistant;
+mod block_end;
 mod busy;
 mod exact;
 mod follow_alone;
@@ -11474,8 +11475,10 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("glyd-usercheck-draft-{case}-{}", std::process::id()));
     let o = DynOpts { ctx: 1024, ..dyn_opts(level_layout(level)?) };
-    let r: Result<(Vec<Vec<u32>>, Dyn, Option<Routers>, Vec<Vec<u32>>)> = (|| {
+    let r: Result<(usize, (Vec<Vec<u32>>, Dyn, Option<Routers>, Vec<Vec<u32>>))> = (|| {
         draft_model(case, &dir)?;
+        // (a head that guesses in blocks, to the end of the longest context of its model)
+        let ends = if case.starts_with("deepseek-v4") { block_end::blocks_to_the_end(case, level, &dir, &o, (1, k), [true; 2])? } else { 0 };
         let vocab = crate::runtime::describe::describe_dir(&dir)?.0.desc.vocab as u32;
         let prompts: Vec<Vec<u32>> = (0..users).map(|u| (0..5 + 29 * u as u32).map(|i| 3 + (i * 7919 + u as u32 * 104_729) % (vocab - 3)).collect()).collect();
         let reply = Reply {
@@ -11493,10 +11496,10 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
         drop(plain);
         let e = load_drafting_dyn(case, &dir, &o, k)?;
         let routers = routers_of(&dir, &e)?;
-        Ok((want, e, routers, prompts))
+        Ok((ends, (want, e, routers, prompts)))
     })();
     let _ = std::fs::remove_dir_all(&dir);
-    let (want, mut e, routers, prompts) = r?;
+    let (ends, (want, mut e, routers, prompts)) = r?;
     let reply = Reply {
         params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
         max_new: tokens,
@@ -11510,7 +11513,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
         "{case} at {level}: drafting {k} tokens a round with its draft head, {users} prompts of {:?} tokens, {tokens} tokens each",
         prompts.iter().map(Vec::len).collect::<Vec<_>>()
     );
-    let mut fails = 0usize;
+    let mut fails = ends;
     for (i, p) in prompts.iter().enumerate() {
         let got = e.reply(p, &reply, &mut |_| true)?.0;
         let ok = got == want[i];
