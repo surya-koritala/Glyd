@@ -74,6 +74,8 @@ pub enum Error {
     Transport,
     ProfileInUse,
     AddressInUse,
+    /// This kernel names an ordinary user's new files through /proc alone, and /proc is not there.
+    ProcMissing,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -86,7 +88,22 @@ macro_rules! redacted {
         impl From<$ty> for Error { fn from(_: $ty) -> Self { Self::$kind } }
     )+};
 }
-redacted!(Storage: private_fs::Error);
+impl From<private_fs::Error> for Error {
+    fn from(error: private_fs::Error) -> Self {
+        let cause = match error {
+            private_fs::Error::AtomicCommit { source, .. } => *source,
+            error => error,
+        };
+        match cause {
+            private_fs::Error::UnsupportedFilesystem { capability }
+                if capability == private_fs::LINK_THROUGH_PROC =>
+            {
+                Self::ProcMissing
+            }
+            _ => Self::Storage,
+        }
+    }
+}
 impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Self {
         match error {

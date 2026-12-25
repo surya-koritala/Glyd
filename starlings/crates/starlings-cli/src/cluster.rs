@@ -20,6 +20,10 @@ pub fn security(error: starlings_security::Error) -> String {
         starlings_security::Error::AddressInUse => {
             "PORT_IN_USE: selected endpoint is already occupied".into()
         }
+        starlings_security::Error::ProcMissing => "PROC_NOT_MOUNTED: this Linux kernel saves \
+            private files through /proc for all but a privileged process, and /proc is not mounted \
+            here; nothing was saved. Mount it (mount -t proc proc /proc) and try again"
+            .into(),
         _ => format!("SECURITY_{error:?}: operation refused"),
     }
 }
@@ -701,6 +705,19 @@ pub fn run(args: &[OsString]) -> Result<()> {
         format_args!("{}: {}", reply.code, reply.message),
     )
 }
+/// A key's file (`name`) that is there and empty was never written: an earlier try took the name and
+/// could not save. It is not used again (nothing of a half-made setup is), and said in words. Called
+/// under the state's lock, so no other process is about to write it.
+fn finished(state: &Path, name: &str) -> Result<()> {
+    match std::fs::symlink_metadata(state.join(name)) {
+        Ok(there) if there.is_file() && there.len() == 0 => Err(format!(
+            "UNFINISHED_SETUP: {} holds an earlier try that could not save its keys: remove it to \
+             start over, or use a new --state-dir",
+            state.display()
+        )),
+        _ => Ok(()),
+    }
+}
 fn init(paths: Paths, addresses: Vec<SocketAddr>) -> Result<()> {
     if addresses.is_empty()
         || addresses.len() > starlings_security::network::MAX_ROUTES
@@ -726,6 +743,7 @@ fn init(paths: Paths, addresses: Vec<SocketAddr>) -> Result<()> {
     if trace_exit {
         eprintln!("INIT_START_PHASE=cache");
     }
+    finished(&paths.state, "authority.json")?;
     paths.cache()?;
     #[cfg(any(debug_assertions, feature = "test-backend"))]
     if trace_exit {
@@ -788,6 +806,7 @@ fn prepare(paths: Paths, invite: &Path) -> Result<()> {
     if paths.state.join("config.json").exists() || paths.state.join("left.json").exists() {
         return Err("ALREADY_INITIALIZED: use a separate state directory".into());
     }
+    finished(&paths.state, "pending.json")?;
     let identity = if paths.state.join("pending.json").exists() {
         Identity::load(lock.directory(), "pending.json").map_err(security)?
     } else {
@@ -1071,6 +1090,34 @@ mod tests {
                 Err("OUTPUT_UNAVAILABLE: command completed but output failed; inspect state before retrying".into())
             );
         }
+    }
+
+    /// What a try that could not save leaves is named, and neither used nor touched; a key that was
+    /// written is no unfinished setup.
+    #[test]
+    fn an_unfinished_setup_is_said_in_words_and_left_as_it_is() {
+        let temp = crate::private_tempdir().unwrap();
+        let state = temp.path().canonicalize().unwrap().join("state");
+        let directory = starlings_security::PrivateDir::ensure(&state).unwrap();
+        super::finished(&state, "authority.json").unwrap();
+        for name in ["authority.json", "enrollment.sqlite"] {
+            directory.create(name).unwrap();
+        }
+        let paths = super::Paths {
+            state: state.clone(),
+            cache: state.join("cache"),
+        };
+        let refused = super::init(paths, vec!["127.0.0.1:0".parse().unwrap()]).unwrap_err();
+        assert!(refused.starts_with("UNFINISHED_SETUP: "), "{refused}");
+        assert!(refused.contains(&state.display().to_string()), "{refused}");
+        for name in ["authority.json", "enrollment.sqlite"] {
+            assert_eq!(std::fs::metadata(state.join(name)).unwrap().len(), 0);
+        }
+        assert!(!state.join("cache").exists());
+        directory
+            .write_atomic_durable("authority.json", b"{}")
+            .unwrap();
+        super::finished(&state, "authority.json").unwrap();
     }
 
     #[test]
