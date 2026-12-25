@@ -10,10 +10,11 @@ use std::path::Path;
 const MANY: usize = 16;
 const FEW: usize = 4;
 
-/// The drafting model in `dir` run by one scheduler for four users, then for sixteen, then for four again, with given times (`Sched::heads_priced`), for on so small a model no guess is worth its row: a
-/// step of up to sixteen rows takes one time and a larger one ten, and the head's part a fifth of the sixteen users' step. So a guess pays for four and never for sixteen, whose rounds with the head
-/// fall behind plain ones until it is left: the first four are guessed for, and the last four have to be again. The same with the sixteen first. And once more with ten times the time from the fifth
-/// row on, by which it pays for neither: then none may ride for the last four, or the count would say nothing. What the choice does is checked here, not the replies. How many failed.
+/// The drafting model in `dir` run by one scheduler for four users, then for sixteen, then for four again, with given times (`Sched::heads_priced`), for on so small a model no guess is worth its row:
+/// a step of up to sixteen rows takes one time and a larger one ten, and the head's part a fifth of the sixteen users' step and next to nothing of the four's (a random model's guesses are seldom
+/// kept, and how seldom goes by the GPU's own last digits). So a guess pays for four and never for sixteen, whose rounds with the head fall behind plain ones until it is left: the first four are
+/// guessed for, and the last four have to be again. The same with the sixteen first. And once more with ten times the time from the fifth row on, by which it pays for neither: then none may ride for
+/// the last four, or the count would say nothing. What the choice does is checked here, not the replies. How many failed.
 pub(super) fn left_by_many_and_back_for_few(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     use crate::conv::Gen;
     let k = crate::plan::HEAD_GUESSES;
@@ -33,11 +34,12 @@ pub(super) fn left_by_many_and_back_for_few(case: &str, dir: &Path, o: &DynOpts)
         let mut s = Sched::new(step, slots).keeping(false);
         s.heads_most(None);
         let step = |rows: usize| if rows <= most { 1e6 } else { 1e7 };
-        s.heads_priced(step, step(MANY) / 5.0);
+        s.heads_priced(step, |users| if users > FEW { 0.2 } else { 0.001 });
         let mut guessed = [0; 2];
         if first > 0 {
             replies_of(&mut s, &asks(first), 0, 1)?;
             guessed[0] = s.stats.drafts[1];
+            println!("  {case}: {FEW} users with a draft head whose guess pays: {:?}", s.stats.drafts);
         }
         replies_of(&mut s, &asks(MANY), 0, 2)?;
         let (left, few, before) = (!s.heads_on(MANY), s.heads_on(FEW), s.stats.drafts[1]);
