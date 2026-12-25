@@ -29,6 +29,7 @@ mod service_template;
 #[cfg(feature = "test-backend")]
 mod simulation;
 mod stage;
+mod surroundings;
 mod task_routing;
 mod up;
 

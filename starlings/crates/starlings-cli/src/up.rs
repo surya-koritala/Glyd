@@ -446,11 +446,7 @@ fn model_dir(model: &Path, engine: &Path, yes: bool) -> Result<PathBuf> {
             .canonicalize()
             .map_err(|e| format!("{}: {e}", model.display()));
     };
-    let hub = std::env::var_os("HF_HUB_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub")))
-        .or_else(|| dirs::home_dir().map(|h| h.join(".cache/huggingface/hub")))
-        .ok_or("no Hugging Face cache directory")?;
+    let hub = crate::surroundings::hub_cache().ok_or("no Hugging Face cache directory")?;
     let repo = hub.join(format!("models--{}", name.replace('/', "--")));
     if !repo.join("refs/main").exists() {
         let digest =
@@ -1291,10 +1287,8 @@ fn stage_route(
     (bytes, kept): (u64, Option<cluster_plan::Kept>),
     (control, host, place, gpu): (IpAddr, IpAddr, usize, usize),
 ) -> Result<StageRoute> {
-    let mut environment = BTreeMap::from([("CUDA_VISIBLE_DEVICES".to_owned(), gpu.to_string())]);
-    if let Some(lib) = &o.gpu_lib {
-        environment.insert("GLYD_GPU_LIB".into(), lib.to_string_lossy().into_owned());
-    }
+    let mut environment = engine_environment(o);
+    environment.insert("CUDA_VISIBLE_DEVICES".into(), gpu.to_string());
     // (#1316: `--verify-files` reads every file at every check, and the stage's engine may open
     // every weight file, not only its layers')
     if o.verify_files {
@@ -2350,14 +2344,8 @@ fn reads_at(o: &Options, gpu: usize) -> u32 {
         .env("CUDA_VISIBLE_DEVICES", gpu.to_string())
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // (where the engine keeps what it measured, and whether it may measure)
-    for name in [
-        "PATH",
-        "HOME",
-        "XDG_CACHE_HOME",
-        "GLYD_CACHE",
-        "GLYD_NO_PROBE",
-    ] {
+    // (whether it may measure; where it keeps what it measured is in `engine_environment`)
+    for name in ["PATH", "HOME", "GLYD_NO_PROBE"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
@@ -2405,7 +2393,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
     }
     let describe_dir = state.join("describe");
     let (layers, boundary, device) = model_of(&o, &describe_dir)?;
-    let gpus = gpus(&device)?;
+    let gpus = gpus_ready(&o, Some(&device))?;
     for g in &gpus {
         same_kind(g, &boundary, "this machine")?;
     }
@@ -4041,10 +4029,8 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         true => None,
         false => Some(model_of(&o, &describe_dir)?),
     };
-    let me = match &described {
-        Some((_, _, device)) => gpus(device)?.swap_remove(0),
-        None => nvidia_gpus()?.swap_remove(0),
-    };
+    let device = described.as_ref().map(|(_, _, device)| device);
+    let me = gpus_ready(&o, device)?.swap_remove(0);
     let me = Member {
         reads: reads_at(&o, 0),
         ..me
@@ -4232,6 +4218,7 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
         saved.form.words()
     );
     confirm("Serve the saved stage again?", o.yes)?;
+    let gpus = gpus_ready(&o, Some(&device))?.len().min(2);
     let config: serde_json::Value = crate::cluster::read(&private(worker)?, "config.json")?;
     let joined = Joined {
         node: config["node"]
@@ -4248,7 +4235,7 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
         o,
         layers,
         boundary,
-        gpus: gpus(&device)?.len().min(2),
+        gpus,
     };
     let stop = stop_flag()?;
     turns(
@@ -4261,10 +4248,19 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
     )
 }
 fn engine_environment(o: &Options) -> BTreeMap<String, String> {
-    o.gpu_lib
+    crate::surroundings::of_engine(&o.engine, o.gpu_lib.as_deref())
+}
+/// This machine's GPUs (`gpus`; an NVIDIA machine's where the engine has not described its device
+/// yet), with the kernels an NVIDIA one takes made ready for its stages.
+fn gpus_ready(o: &Options, device: Option<&serde_json::Value>) -> Result<Vec<Member>> {
+    let found = device.map_or_else(nvidia_gpus, gpus)?;
+    if found
         .iter()
-        .map(|l| ("GLYD_GPU_LIB".to_owned(), l.to_string_lossy().into_owned()))
-        .collect()
+        .any(|g| g.vendor == cluster_plan::Vendor::Nvidia)
+    {
+        crate::surroundings::kernels(&o.engine, o.gpu_lib.as_deref());
+    }
+    Ok(found)
 }
 
 /// Another machine of a cluster, as it knows itself and the first one: what a plan is checked
