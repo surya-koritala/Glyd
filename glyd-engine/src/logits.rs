@@ -7205,6 +7205,10 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
     if a.has("sidecar") {
         codes_sidecar(dir)?;
     }
+    // (`--drafter`: a small random block draft model for it, a checkpoint of its own in DIR/drafter: what `--draft DIR/drafter` reads)
+    if a.has("drafter") {
+        plain_block_drafter_random(dir, &dir.join("drafter"))?;
+    }
     // (`--servable`: the files a server needs besides the weights, for a client to talk to it: a tokenizer, the chat template and the end token; the
     // family's chat template where one is made: Qwen's for the Qwen3.5 layout's and Qwen3.8-Flash-Next's cases (Qwen3.8-2.4T-A95B's own for its
     // layout's), GLM-5.3-Flash's for its case and GLM-5.3's own for its layout's, Kimi-K3's own (src/chat.rs `KIMI_CHAT`) for its cases,
