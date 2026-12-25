@@ -5,7 +5,8 @@ COUNT), so a token dropped, doubled or out of its place changes all that follow.
 
     python3 tests/clients/cluster_check.py --key-file FILE --letters FIRST COUNT URL [URL ...] [--only NAME]
 
-With `--real URL0` in place of `--letters` the stages are the engine's own: a reply is held to what `glyd serve` at URL0 answers for the same model (greedy).
+With `--real URL0` in place of `--letters` the stages are the engine's own: a reply is held to what `glyd serve` at URL0 answers for the same model (greedy), and past the
+first run, where a prompt read in one go rounds otherwise than a token at a time, each token to the most likely one there after the same tokens.
 
 Every check prints PASS or FAIL; the exit status is the number of failures.
 """
@@ -262,7 +263,6 @@ def the_thinking_is_told_apart():
         same(m["reasoning_content"], right("Think of it", 50, True).strip(), url)
 
 
-@check
 def a_reply_of_several_runs_has_every_token_once():
     for url in args.urls:
         for api in APIS[:3]:
@@ -270,7 +270,6 @@ def a_reply_of_several_runs_has_every_token_once():
                 whole(url, api, "A long tale", args.long, stream)
 
 
-@check
 def a_stop_string_is_found_where_two_runs_meet():
     want = right("A long tale", args.long)
     # (a run of the coordinator's makes 1,024 tokens at most: letters 1020 to 1028 are of two)
@@ -284,6 +283,29 @@ def a_stop_string_is_found_where_two_runs_meet():
             said, _, ended = read_chat(text, stream)
             same(said, want[:until], f"{url} streamed: {stream}")
             assert ended == "stop", ended
+
+
+def every_token_of_a_long_reply_is_one_computers_too():
+    """Each token of a reply of several runs is the most likely one at `glyd serve` after the tokens before it, or as likely but for the rounding."""
+    for url in args.urls:
+        body = {"prompt": "A long tale", "max_tokens": args.long, "temperature": 0, "ignore_eos": True, "return_token_ids": True}
+        made = ok(url, "/v1/completions", body)
+        assert made["usage"]["completion_tokens"] == args.long, made["usage"]
+        made = made["choices"][0]
+        prompt, own = made["prompt_token_ids"], made["token_ids"]
+        assert len(own) == args.long, len(own)
+        read = {"prompt": prompt + own, "max_tokens": 1, "temperature": 0, "prompt_logprobs": 1}
+        seen = ok(args.real, "/v1/completions", read, token=None)["choices"][0]["prompt_logprobs"][len(prompt) :]
+        less = [max(p["logprob"] for p in at.values()) - at[str(t)]["logprob"] for t, at in zip(own, seen, strict=True)]
+        off = [(i, round(x, 3)) for i, x in enumerate(less) if x > 0.05]
+        assert not off, f"{url}: {len(off)} tokens of {args.long} are not the likely ones there; the first (place, by how much): {off[:4]}"
+
+
+if args.letters:
+    check(a_reply_of_several_runs_has_every_token_once)
+    check(a_stop_string_is_found_where_two_runs_meet)
+else:
+    check(every_token_of_a_long_reply_is_one_computers_too)
 
 
 @check
