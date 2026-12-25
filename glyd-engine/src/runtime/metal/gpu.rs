@@ -36,6 +36,8 @@ pub struct Gpu {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipes: HashMap<&'static str, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     pub name: String,
+    /// Its kernels make matrices in the registers (`open`).
+    pub registers: bool,
     /// The most any pass is waited for, in microseconds (none where unset: each pass's own deadline; a check sets it to make a pass time out).
     deadline_us: std::sync::atomic::AtomicU64,
 }
@@ -111,7 +113,9 @@ pub const KERNELS: &[&str] = &[
     "own_5_2",
     "own_4_1",
     "own_4_2",
+    "own_16_1",
     "own_16_2",
+    "places",
     "many_6_1",
     "many_6_2",
     "many_6_4",
@@ -142,13 +146,26 @@ fn library(device: &ProtocolObject<dyn MTLDevice>, source: &str) -> Result<Retai
 }
 
 impl Gpu {
-    /// The system's GPU with the engine's kernels compiled; the refusal where Metal names no GPU or a kernel does not compile.
+    /// The system's GPU with the engine's kernels compiled; the refusal where Metal names no GPU or a kernel does not compile. The kernels that make matrices in
+    /// the registers (products.metal, `GLYD_REGISTERS`) where they build here and the GPU keeps a matrix as they take it, else those that load them from memory.
     pub fn open() -> Result<Gpu> {
+        let why = match Gpu::built(true).and_then(|g| g.places().map(|()| g)) {
+            Ok(g) => return Ok(g),
+            Err(why) => why,
+        };
+        let g = Gpu::built(false)?;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("glyd: {} runs the kernels that need less of a GPU, slower for five or more users at once ({})", g.name, why.msg));
+        Ok(g)
+    }
+
+    /// The GPU with its kernels in one of their two forms.
+    fn built(registers: bool) -> Result<Gpu> {
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| Error("Metal names no GPU on this computer".into()))?;
         let queue = device.newCommandQueue().ok_or_else(|| Error("Metal: no command queue".into()))?;
-        let lib = library(&device, SOURCE)?;
+        let lib = library(&device, &format!("#define GLYD_REGISTERS {}\n{SOURCE}", registers as u8))?;
         let mut pipes = HashMap::new();
-        for &k in KERNELS {
+        for &k in KERNELS.iter().filter(|&&k| registers || k != "places") {
             let f = lib.newFunctionWithName(&NSString::from_str(k)).ok_or_else(|| Error(format!("Metal: no kernel {k}")))?;
             let p = device.newComputePipelineStateWithFunction_error(&f).map_err(|e| Error(format!("Metal: kernel {k}: {}", e.localizedDescription())))?;
             if p.maxTotalThreadsPerThreadgroup() < LANES {
@@ -157,7 +174,20 @@ impl Gpu {
             pipes.insert(k, p);
         }
         let name = device.name().to_string();
-        Ok(Gpu { device, queue, pipes, name, deadline_us: std::sync::atomic::AtomicU64::new(u64::MAX) })
+        Ok(Gpu { device, queue, pipes, name, registers, deadline_us: std::sync::atomic::AtomicU64::new(u64::MAX) })
+    }
+
+    /// Which lane of a SIMD group holds which values of a matrix is the GPU's own matter, and a kernel that fills a matrix itself takes it as products.metal's
+    /// `place` says: a GPU that has them otherwise is found out here, for its products would be wrong without a word.
+    fn places(&self) -> Result<()> {
+        let wrong = self.buffer(4 * LANES)?;
+        let mut p = self.pass()?;
+        p.run("places", &[Arg::B(&wrong)], (1, 1, 1))?;
+        p.wait()?;
+        match wrong.read::<u32>().iter().all(|&w| w == 0) {
+            true => Ok(()),
+            false => err(format!("Metal: {} keeps a matrix's values in other registers than the engine's kernels fill", self.name)),
+        }
     }
 
     /// The most SIMD groups this GPU gives a group of `kernel`, as a power of two: a kernel that holds much in registers gets fewer on an older GPU (the
@@ -297,9 +327,15 @@ const RUN: usize = 16;
 const FEW_PAIRS: usize = 4;
 
 /// The parts an expert's matrix has its columns cut in, whatever its rows, a SIMD group each: a token's experts run at once, so their groups keep a GPU's
-/// cores at work however few rows each has. And the threadgroup memory a part of a run takes in bytes (OWN_APART's floats, products.metal).
+/// cores at work however few rows each has. And the threadgroup memory a part of a run takes in bytes: its sums, 64 rows of `RUN` tokens; or where matrices are
+/// loaded from a tile (`Gpu::registers`), that tile and the activations beside it (OWN_APART's floats, products.metal).
 const EXPERT_PARTS: usize = 4;
-const RUN_ROOM: usize = 4 * (64 * 16 + 256);
+const RUN_ROOM: [usize; 2] = [4 * (64 * 16 + 256), 4 * 64 * RUN];
+
+/// The most tokens left over groups of sixteen that go by `few`, by the bits of the weights (16: dense); more go by `own`. A matter of time alone: both have the
+/// same bits. From an Apple M2 (10 cores), over matrices of 256 to 8,192 rows and 1,024 to 8,192 columns; no other GPU has been timed, and one that differs
+/// needs only another table.
+const FEW_MOST: [(u32, usize); 4] = [(4, 4), (5, 4), (6, 4), (16, 12)];
 
 /// The most runs a plan of `pairs` pairs over `experts` experts has: one for each expert chosen (those past the last count as one), one more for every whole
 /// `RUN` of pairs.
@@ -360,22 +396,22 @@ struct Cut {
 
 /// How the `tokens` of a product by a matrix of `rows` rows (whole blocks of 64) in `bits` (16: dense) are cut among the kernels. Of a prompt, past `ONE_ORDER`
 /// tokens, groups of 128, 64 and 32 go by the kernel of many. What is left, and every token of a shorter pass, goes by the kernels of one order: which of
-/// them is a matter of time alone. Sixteen at a time by `own`, whose tile of decoded weights serves them all; what is left over them by one more such
-/// group from nine on, by one of eight, or by `few`, four, two or one at a time. A dense weight needs no decoding: up to twelve tokens go by `few`. `held` is
-/// the rows the input's buffer holds: where it has eight, five to seven tokens go by the group of eight too, which reads the rows past them. The first
-/// `written` tokens of a longer pass are rows of replies: cut apart from the prompt's after them, they go by the kernels of one order as well.
-fn cut(bits: u32, rows: usize, tokens: usize, written: usize, held: usize) -> Vec<Cut> {
+/// them is a matter of time alone. Sixteen at a time by `own`, which reads a weight once for them all; what is left over them by `few`, four, two or one at a
+/// time, up to `FEW_MOST`, else by one more group of `own`, of eight or of sixteen. The first `written` tokens of a longer pass are rows of replies: cut apart
+/// from the prompt's after them, they go by the kernels of one order as well. Without `registers` (`Gpu::registers`) `own` decodes into a tile, which a dense
+/// weight pays for from thirteen tokens on; and its group of eight reads eight rows, which the input's buffer has to hold (it holds `held`).
+fn cut(registers: bool, bits: u32, rows: usize, tokens: usize, written: usize, held: usize) -> Vec<Cut> {
     if tokens <= ONE_ORDER || written == 0 {
-        return cut_alike(bits, rows, tokens, held, tokens > ONE_ORDER);
+        return cut_alike(registers, bits, rows, tokens, held, tokens > ONE_ORDER);
     }
     let written = written.min(tokens);
-    let mut out = cut_alike(bits, rows, written, held, false);
-    out.extend(cut_alike(bits, rows, tokens - written, held - written, true).into_iter().map(|c| Cut { at: written + c.at, ..c }));
+    let mut out = cut_alike(registers, bits, rows, written, held, false);
+    out.extend(cut_alike(registers, bits, rows, tokens - written, held - written, true).into_iter().map(|c| Cut { at: written + c.at, ..c }));
     out
 }
 
 /// `cut` of tokens that are all rows of replies or all a prompt's: whole groups by the kernel of many where `many` says so.
-fn cut_alike(bits: u32, rows: usize, tokens: usize, held: usize, many: bool) -> Vec<Cut> {
+fn cut_alike(registers: bool, bits: u32, rows: usize, tokens: usize, held: usize, many: bool) -> Vec<Cut> {
     let (parts, dense, mut at, mut out) = (parts_of(rows), bits == 16, 0, Vec::new());
     // (`n` tokens by `kernel` in groups of `each`, a group's rows `high`)
     let mut launch = |kernel: String, n: usize, each: usize, high: usize, wide: usize, room: usize| {
@@ -392,22 +428,21 @@ fn cut_alike(bits: u32, rows: usize, tokens: usize, held: usize, many: bool) -> 
             left %= each;
         }
     }
-    // (a tile of 64 rows and 16 columns for each part, whose place its tokens' sums take after it)
-    let tiles = parts * 4096;
-    let over = left % 16;
-    let few = match dense {
-        true if left <= 12 => left,
-        false if over <= 8 => over,
-        _ => 0,
+    // (a part's sums, 64 rows of a group's tokens; a tile of 64 rows and 16 columns, whose place the sums take after it, is as large as those of sixteen)
+    let sums = |tokens: usize| parts * 4 * 64 * if registers { tokens } else { 16 };
+    let (over, most) = (left % 16, FEW_MOST.iter().find(|f| f.0 == bits).map_or(0, |f| f.1));
+    let (few, eight) = match registers {
+        true if over <= most => (over, 0),
+        true => (0, if over <= 8 { over } else { 0 }),
+        false if dense => (if left <= 12 { left } else { 0 }, 0),
+        false if over == 8 || (5..8).contains(&over) && tokens - over + 8 <= held => (0, over),
+        false => (if over <= 8 { over } else { 0 }, 0),
     };
-    launch(format!("own_{bits}_2"), left - few, 16, 64, parts, tiles);
+    launch(format!("own_{bits}_2"), left - few - eight, 16, 64, parts, sums(16));
+    launch(format!("own_{bits}_1"), eight, 8, 64, parts, sums(8));
     if dense {
         let each = few.min(4).next_power_of_two();
         launch(format!("few_16_{each}"), few, each, 32, parts, parts * each * 128);
-        return out;
-    }
-    if few == 8 || few > 4 && tokens - few + 8 <= held {
-        launch(format!("own_{bits}_1"), few, 8, 64, parts, tiles);
         return out;
     }
     // (three by a group of four; one or two after fours by a launch of their own)
@@ -718,7 +753,8 @@ impl Pass<'_> {
     /// The products made for speed (products.metal) of `m`'s whole blocks of 64 rows: y [tokens, m.rows] = x [tokens, m.cols] times m turned, by the launches
     /// `cut` says, together. The caller has held every buffer to these numbers.
     fn fast_product(&mut self, x: &Buf, m: &Fast, y: &Buf, tokens: usize) -> Result<()> {
-        let launches = cut(m.bits, m.rows, tokens, if self.exact { tokens } else { self.written }, x.bytes / (4 * m.cols));
+        let written = if self.exact { tokens } else { self.written };
+        let launches = cut(self.gpu.registers, m.bits, m.rows, tokens, written, x.bytes / (4 * m.cols));
         self.beside(|p| {
             launches.iter().try_for_each(|&Cut { ref kernel, at, n, groups, wide, room }| {
                 let a = [
@@ -772,7 +808,9 @@ impl Pass<'_> {
         self.beside(|p| {
             p.run_with(&format!("experts_{}_{FEW_PAIRS}", m.bits), &a, (rows / 64, runs, 1), EXPERT_PARTS, EXPERT_PARTS * FEW_PAIRS * 4 * 64)?;
             match most > FEW_PAIRS {
-                true => p.run_with(&format!("experts_{}_{RUN}", m.bits), &a, (rows / 64, runs, 1), EXPERT_PARTS, EXPERT_PARTS * RUN_ROOM),
+                true => {
+                    p.run_with(&format!("experts_{}_{RUN}", m.bits), &a, (rows / 64, runs, 1), EXPERT_PARTS, EXPERT_PARTS * RUN_ROOM[p.gpu.registers as usize])
+                }
                 false => Ok(()),
             }
         })
@@ -1305,7 +1343,11 @@ mod tests {
     /// groups on this one: only the attention of a few tokens asks how large they may be (`widest`).
     #[test]
     fn the_kernels_of_fixed_groups_get_them_on_this_gpu() {
-        let g = Gpu::open().unwrap();
+        // (in both forms of the kernels: `Gpu::registers`)
+        [Gpu::open().unwrap(), Gpu::built(false).unwrap()].iter().for_each(fixed_groups);
+    }
+
+    fn fixed_groups(g: &Gpu) {
         for (kernel, p) in &g.pipes {
             let ours = |names: &[&str]| names.iter().any(|n| kernel.starts_with(n));
             let wide = if ours(&["few_", "own_", "largest"]) {
@@ -1327,18 +1369,19 @@ mod tests {
         assert!(super::super::HEADS_AT_ONCE.iter().all(|h| g.widest(&format!("attention_few_{h}")).unwrap() >= 1));
     }
 
-    /// The launches a product's tokens are cut in take each token once and in order, from 1 to 300 tokens, in groups that hold them all; `own` and `many`
-    /// never read a row the input does not hold, eight at once; and up to `ONE_ORDER` tokens every launch is of a kernel of one order, with the matrix's own
+    /// The launches a product's tokens are cut in take each token once and in order, from 1 to 300 tokens, in groups that hold them all; `many`, and `own`
+    /// with a tile, never read a row the input does not hold, eight at once; and up to `ONE_ORDER` tokens every launch is of a kernel of one order, with the matrix's own
     /// parts, as is every launch of the rows of replies in a longer pass. Rows beside a prompt's 128 tokens take no launch more than the same tokens of a prompt.
     #[test]
     fn a_products_tokens_are_each_cut_into_one_launch() {
         for (bits, rows) in [(6, 64), (5, 512), (4, 576), (4, 1088), (16, 1024), (16, 8192), (6, 12288), (6, 32768)] {
-            assert!((1..=48).all(|w| cut(bits, rows, w + 128, w, 512).len() <= cut(bits, rows, w + 128, 0, 512).len()), "{bits} bits, {rows} rows");
+            let fewer = |registers| (1..=48).all(|w| cut(registers, bits, rows, w + 128, w, 512).len() <= cut(registers, bits, rows, w + 128, 0, 512).len());
+            assert!(fewer(true) && fewer(false), "{bits} bits, {rows} rows");
             let written = |t: usize| [0, 1, 3, 6, 16, 50, t].into_iter().filter(move |&w| w <= t);
             let counts = (1..=300).flat_map(|t| written(t).flat_map(move |w| [(t, w, t), (t, w, t + 2), (t, w, 512)]));
-            for (tokens, written, held) in counts {
-                let (mut at, what) = (0, format!("{bits} bits, {rows} rows, {tokens} tokens of {held}, {written} of them written"));
-                for c in cut(bits, rows, tokens, written, held) {
+            for ((tokens, written, held), registers) in counts.flat_map(|c| [(c, true), (c, false)]) {
+                let (mut at, what) = (0, format!("{bits} bits, {rows} rows, {tokens} tokens of {held}, {written} of them written, registers {registers}"));
+                for c in cut(registers, bits, rows, tokens, written, held) {
                     let (name, size) = c.kernel.rsplit_once('_').map(|(k, n)| (k, n.parse::<usize>().unwrap())).unwrap();
                     let (kind, of) = name.split_once('_').unwrap();
                     let (each, high, wide) = match kind {
@@ -1348,7 +1391,7 @@ mod tests {
                     };
                     assert!(c.at == at && c.n > 0 && c.groups == (rows / high, c.n.div_ceil(each)) && c.wide == wide, "{what}: {c:?}");
                     assert!(of == bits.to_string() && super::KERNELS.contains(&c.kernel.as_str()), "{what}: {c:?}");
-                    assert!(kind == "few" || c.n >= 8 || (kind, size) == ("own", 1) && c.at + 8 <= held, "{what}: {c:?}");
+                    assert!(kind == "few" || c.n >= 8 || kind == "own" && (registers || size == 1 && c.at + 8 <= held), "{what}: {c:?}");
                     assert!(kind != "many" || tokens > ONE_ORDER && c.at >= written, "{what}: {c:?}");
                     assert!(c.at >= written || c.at + c.n <= written || tokens <= ONE_ORDER, "{what}: {c:?}");
                     at += c.n;
@@ -1459,8 +1502,11 @@ mod tests {
     /// gives zeros. Nothing is written past the last pair, and a plan of other pairs is refused.
     #[test]
     fn an_experts_product_is_each_pairs_own() {
+        [Gpu::open().unwrap(), Gpu::built(false).unwrap()].iter().for_each(of_each_pair);
+    }
+
+    fn of_each_pair(g: &Gpu) {
         const PAST: f32 = 12345.0;
-        let g = Gpu::open().unwrap();
         let mut met = [false; RUN + 1];
         for (o, cols, experts, topk, most) in
             [(128usize, 256usize, 6usize, 3usize, 130usize), (448, 96, 40, 8, 40), (1792, 160, 12, 4, 40), (64, 176, 9, 2, 130)]
@@ -1493,7 +1539,7 @@ mod tests {
                         _ => pack::unpack_int4(p, &mut held),
                     });
                 }
-                let (packed, dense) = (pack.map(|p| QMat::of_tiered(&g, &p).unwrap()), g.upload(&held).unwrap());
+                let (packed, dense) = (pack.map(|p| QMat::of_tiered(g, &p).unwrap()), g.upload(&held).unwrap());
                 let gather = |p: &mut super::Pass, x: &super::Buf, y: &super::Buf, of: &Pairs| match &packed {
                     Some(m) => m.gather(p, x, y, of),
                     None => p.gather(x, &DenseRef { buf: &dense, bf16: true, rows, cols }, y, of),
@@ -1510,7 +1556,7 @@ mod tests {
                     let (xb, ib) = (g.upload(&x).unwrap(), g.upload(&ids).unwrap());
                     for tokens in [1usize, 2, 3, 5, 16, 40, 130].into_iter().filter(|&t| t <= most) {
                         let n = tokens * topk;
-                        let plan = Plan::new(&g, n).unwrap();
+                        let plan = Plan::new(g, n).unwrap();
                         let what = format!("{bits} bits, {experts} experts of {o} x {cols}, {n} pairs, {each} a row");
                         let y = g.upload(&vec![PAST; (n + 4) * o]).unwrap();
                         let of = Pairs { ids: &ib, plan: Some(&plan), n, experts, topk, each };
@@ -1638,8 +1684,13 @@ mod tests {
     /// replies (`Pass::written`) beside a prompt's 48 to 132 tokens; every other is the reference's to 1e-5 of the largest. Nothing is written past the last.
     #[test]
     fn a_product_of_any_count_of_tokens_is_each_tokens_own() {
+        // (in both forms of the kernels: `Gpu::registers`)
+        [Gpu::open().unwrap(), Gpu::built(false).unwrap()].iter().for_each(of_any_count);
+    }
+
+    fn of_any_count(g: &Gpu) {
         const PAST: f32 = 12345.0;
-        let (g, most) = (Gpu::open().unwrap(), 148);
+        let most = 148;
         for (rows, cols, layouts) in
             [(192usize, 160usize, &[16u32, 6, 5, 4][..]), (1088, 416, &[16, 6, 5, 4]), (2112, 288, &[16, 6, 5, 4]), (4160, 96, &[16, 6]), (576, 176, &[16])]
         {
@@ -1665,8 +1716,8 @@ mod tests {
                 let want: Vec<f32> = x.chunks(cols).flat_map(|r| matvec(&held_f, cols, r)).collect();
                 let ours: Vec<f32> =
                     x.chunks(cols).take(ONE_ORDER).flat_map(|r| held_f.chunks(cols).map(|w| in_order(w, r, parts_of(rows))).collect::<Vec<_>>()).collect();
-                let (m, dense) = (pack.map(|p| QMat::of_tiered(&g, &p).unwrap()), g.upload(&held).unwrap());
-                // (five to seven tokens a second time, of an input that holds no more: by the kernel of a few)
+                let (m, dense) = (pack.map(|p| QMat::of_tiered(g, &p).unwrap()), g.upload(&held).unwrap());
+                // (five to seven tokens a second time, of an input that holds no more)
                 let beside = [(49, 1), (60, 7), (132, 4), (136, 8), (143, 11), (148, 16)].map(|(t, w)| (t, w, most));
                 for (tokens, written, held) in (1..=56).map(|t| (t, 0, most)).chain([(5, 0, 5), (6, 0, 6), (7, 0, 7)]).chain(beside) {
                     let what = format!("{bits} bits, {rows} x {cols}, {tokens} tokens of {held}, {written} written");
