@@ -54,16 +54,20 @@ pub(crate) enum Steps {
     Own,
     /// The tile that Ada's processors share (`SkinnyKern::tile`).
     Shared,
+    /// That tile with its sums begun anew every 512 inputs, for the block layouts: the library's product, with 880 inputs in a row where the tile had 1,760, leaned by less. The lossless layout keeps the library's, which was the
+    /// faster one at 64 rows of nearly every shape.
+    Anew,
     /// The tile of 1 to 16 rows (`SkinnyKern::first`), in launches of so many: a row then has the same bits at every number of rows up to 64.
     First,
 }
 
 impl Steps {
-    /// What a development build's GLYD_ENGINE_STEP_ROWS asks for, to read each: `own`, `shared` or `first`; anything else, and every release build, the library's. (`null`: `Steps::null`.)
+    /// What a development build's GLYD_ENGINE_STEP_ROWS asks for, to read each: `own`, `shared`, `anew` or `first`; anything else, and every release build, the library's. (`null`: `Steps::null`.)
     pub fn asked() -> Steps {
         match crate::tune!("GLYD_ENGINE_STEP_ROWS").as_deref() {
             Some("own") => Steps::Own,
             Some("shared") => Steps::Shared,
+            Some("anew") => Steps::Anew,
             Some("first") => Steps::First,
             _ => Steps::Library,
         }

@@ -129,11 +129,17 @@ fn few_here(experts: usize, (t, k): (usize, usize)) -> Result<bool> {
     Ok(few(crate::fold::this_gpu()?, crate::fold::sm_count()?, experts, (t, k)))
 }
 
+/// `pairs_an_expert` for replies that are `exact` or not. On Hopper exact replies keep the step products: one launch writes the same bits, but they are what those replies had there before it, and
+/// `--exact-replies` promises the kernels a GPU had.
+pub(crate) fn pairs_for(code: i64, sms: i64, exact: bool) -> Option<std::ops::Range<usize>> {
+    pairs_an_expert(code, sms).filter(|_| !(exact && crate::fold::generation(code) == crate::fold::HOPPER))
+}
+
 /// Whether the current GPU is of a class the kernels of this file, and the router's for many tokens, were measured on (or a check asks for them: `force`).
 pub(crate) fn measured() -> Result<bool> {
     Ok(match forced() {
         Some(f) => f,
-        None => pairs_an_expert(crate::fold::this_gpu()?, crate::fold::sm_count()?).is_some(),
+        None => pairs_for(crate::fold::this_gpu()?, crate::fold::sm_count()?, crate::dynamic::exact()).is_some(),
     })
 }
 
@@ -230,7 +236,7 @@ impl ExpertsCore {
             Some(f) => f,
             None => {
                 let few = few_here(experts, (t, k))?;
-                pairs_an_expert(crate::fold::this_gpu()?, crate::fold::sm_count()?)
+                pairs_for(crate::fold::this_gpu()?, crate::fold::sm_count()?, crate::dynamic::exact())
                     .is_some_and(|pairs| few || (pairs.start * experts..pairs.end * experts).contains(&(t * k)))
             }
         };

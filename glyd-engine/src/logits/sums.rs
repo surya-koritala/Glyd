@@ -160,7 +160,9 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize))
         return Some((32 * stages).min(ANEW));
     }
     if let Some(tiles) = kernel.strip_prefix("rowtile").and_then(number) {
-        return Some(32 * run(128, 16 * tiles, blocks));
+        // (`rowtile4al4`: the same tile, its sums begun anew every 16 stages)
+        let anew = kernel["rowtile".len()..].trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('a');
+        return Some((32 * run(128, 16 * tiles, blocks)).min(if anew { 512 } else { usize::MAX }));
     }
     // (kernels/dense_hopper.cu: a stage's columns one after another; tiles of 176 rows by two blocks of 256 outputs)
     if kernel.starts_with("steprows") {
@@ -731,6 +733,11 @@ mod tests {
         assert_eq!((in_a_row("skinnyx4h", 480, up), in_a_row("skinnyt6o4", 60, down)), (Some(480), Some(1920)));
         assert_eq!((in_a_row("rowtile1wl4h", 114, up), in_a_row("rowtile3l4", 114, down)), (Some(1920), Some(32 * 64)));
         assert_eq!(in_a_row("rowtile1wl4h", 114, (30_720, 3840, 48)), Some(1920));
+        let full = (3840, 15_360, 64);
+        assert_eq!(
+            (in_a_row("rowtile4l4h", 132, full), in_a_row("rowtile4al4h", 132, full), in_a_row("fold_gemm_int4h_4", 132, full)),
+            (Some(1760), Some(512), Some(880))
+        );
         assert_eq!((in_a_row("steprowsl4h", 114, up), in_a_row("steprowsl4", 114, down)), (Some(2048), Some(64 * 32)));
         assert_eq!((in_a_row("rowtile1wl4", 114, (26_624, 6656, 16)), in_a_row("skinnyx4", 416, (26_624, 6656, 16))), (Some(2048), Some(832)));
         assert_eq!((in_a_row("manyrows176l4", 114, (3840, 15_360, 176)), in_a_row("another", 1, up)), (Some(2048), None));

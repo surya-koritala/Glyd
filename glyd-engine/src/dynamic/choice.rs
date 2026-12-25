@@ -148,12 +148,15 @@ mod tests {
         way(m, if pass.step || slices { m } else { 0 }, |ask| {
             Ok(match ask {
                 Ask::First => m <= skinny::FIRST_ROWS && shaped,
-                Ask::Tile => past && (known && few(1) || steps == Steps::Shared && shaped),
+                Ask::Tile => past && (known && few(1) || steps == Steps::Shared && shaped || steps == Steps::Anew && shaped && blocks),
                 Ask::Step => past && steps == Steps::Own && dense_hopper::step_shape(rows, cols),
                 Ask::Few => few(m),
                 Ask::Lags => skinny::lagging(rows, cols, m, sms),
-                // (a model in the 12-bit layout has a product of its own at 17 to 64 rows where Hopper's steps have one alone: `Dyn::few_rows_most`)
-                Ask::Same => m <= if pass.experts || !(known && blocks || steps != Steps::Library) { EXACT_ROWS } else { skinny::TILE_ROWS } || slices,
+                // (a model in the 12-bit layout has a product of its own at 17 to 64 rows where Hopper's steps have one alone, all but the tile whose sums are begun anew: `Dyn::few_rows_most`)
+                Ask::Same => {
+                    let one = known && blocks || steps != Steps::Library && (blocks || steps != Steps::Anew);
+                    m <= if pass.experts || !one { EXACT_ROWS } else { skinny::TILE_ROWS } || slices
+                }
                 Ask::Many => many && dense_hopper::enough(rows, cols, m, !blocks),
                 Ask::Decoded => !(blocks && many) && m > 64 && super::super::decodes_by(m, !blocks, super::super::unpacks_from(code, unpacker), &route)?,
             })
@@ -169,18 +172,23 @@ mod tests {
         const M: [usize; 13] = [1, 16, 17, 64, 65, 128, 255, 256, 512, 1024, 2048, 4096, 8192];
         let row = |layout, shape, pass| M.map(|m| of(H100, layout, shape, m, pass));
         // (17 to 64 rows of a step or of a prompt: the library's, and what each of the others is where it is asked for)
-        let ways = [(Steps::Library, Library), (Steps::Own, Step), (Steps::Shared, Tile), (Steps::First, Sixteens)];
         for layout in &LAYOUTS {
-            for (steps, by) in ways {
+            // (the tile whose sums are begun anew is the block layouts': a lossless matrix has the library's product there)
+            let anew = if layout.is_some() { Tile } else { Library };
+            for (steps, by) in [(Steps::Library, Library), (Steps::Own, Step), (Steps::Shared, Tile), (Steps::Anew, anew), (Steps::First, Sixteens)] {
                 for pass in [STEP, EXPERTS, BEFORE, PROMPT].map(|p| Pass { steps, ..p }) {
                     assert_eq!(row(*layout, (30720, 3840), pass), [First, First, by, by, Many, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
                     assert_eq!(row(*layout, (3840, 4096), pass), [First, First, by, by, Library, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
                 }
             }
             let small = |first, few| [first, first, few, few, Library, Library, Library, Library, Library, Many, Many, Many, Many];
-            for (steps, of_replies, of_a_prompt) in
-                [(Steps::Library, Library, Library), (Steps::Own, Sixteens, Library), (Steps::Shared, Tile, Tile), (Steps::First, Sixteens, Library)]
-            {
+            for (steps, of_replies, of_a_prompt) in [
+                (Steps::Library, Library, Library),
+                (Steps::Own, Sixteens, Library),
+                (Steps::Shared, Tile, Tile),
+                (Steps::Anew, anew, anew),
+                (Steps::First, Sixteens, Library),
+            ] {
                 assert_eq!(row(*layout, (512, 4096), Pass { steps, ..STEP }), small(First, of_replies), "{steps:?}");
                 // (a prompt's rows by a matrix that the form asked for does not take: the library's, all at once)
                 assert_eq!(row(*layout, (512, 4096), Pass { steps, ..PROMPT }), small(First, of_a_prompt), "{steps:?}");
@@ -214,7 +222,15 @@ mod tests {
             for layout in LAYOUTS {
                 for shape in [(30720, 3840), (3840, 15360), (3840, 4096), (2048, 512), (512, 4096), (262_144, 2688)] {
                     for m in (1..=70).chain([128, 255, 256, 512, 1024, 2048, 4096, 8192]) {
-                        for pass in [STEP, PROMPT, EXPERTS, BEFORE, Pass { steps: Steps::Own, ..STEP }, Pass { steps: Steps::First, ..STEP }] {
+                        for pass in [
+                            STEP,
+                            PROMPT,
+                            EXPERTS,
+                            BEFORE,
+                            Pass { steps: Steps::Own, ..STEP },
+                            Pass { steps: Steps::Anew, ..STEP },
+                            Pass { steps: Steps::First, ..STEP },
+                        ] {
                             let w = of(gpu, layout, shape, m, pass);
                             assert!(!matches!(w, Way::First | Way::Step | Way::Many), "{gpu:?}, {layout:?}, {shape:?}, {m} rows, {pass:?}: {w:?}");
                         }
@@ -272,7 +288,7 @@ mod tests {
         }
         // (the other launches are for experts with a gate, at four bits, both of whose matrices are in blocks)
         let (e, core) = (l.tile.experts, l.tile.gated && l.tile.layout == 0 && l.tile.second);
-        match experts_core::pairs_an_expert(code, sms).filter(|_| core) {
+        match experts_core::pairs_for(code, sms, exact).filter(|_| core) {
             Some(_) if t <= experts_core::ROWS => Experts::Two,
             Some(_) if experts_core::few(code, sms, e, (t, l.k)) => Experts::Four,
             Some(pairs) if (pairs.start * e..pairs.end * e).contains(&(t * l.k)) => Experts::Many,
@@ -280,7 +296,7 @@ mod tests {
         }
     }
 
-    /// The experts of any number of rows on a whole Hopper GPU; where replies are exact and in an embedding's pass only launches whose bits are the step products'; and none of Hopper's on another GPU.
+    /// The experts of any number of rows on a whole Hopper GPU; where replies are exact the step products it had, and in an embedding's pass only launches with their bits; and none of Hopper's on another GPU.
     #[test]
     fn the_experts_of_any_number_of_rows_have_their_products() {
         use Experts::*;
@@ -297,6 +313,8 @@ mod tests {
         for l in [gated, few, six, plain] {
             for (may, exact) in [(true, true), (false, false), (false, true)] {
                 assert!((1..=8192).all(|t| !matches!(experts(H100, l, t, may, exact), Hopper | Tile)), "{l:?}");
+                // (exact replies have what they had on a Hopper GPU before any of these)
+                assert!(!exact || (1..=8192).all(|t| experts(H100, l, t, may, exact) == Steps), "{l:?}");
             }
             for gpu in OTHERS {
                 assert!((1..=8192).all(|t| !matches!(experts(gpu, l, t, true, false), Hopper | Four | Tile)), "{gpu:?}, {l:?}");

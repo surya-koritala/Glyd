@@ -92,6 +92,8 @@ pub struct SkinnyKern {
     tiles: [[By<crate::kt::skinnyt3l4>; 5]; 4],
     // [Int4, Int5, Int6, Int4H][16, 32, 48, 64 rows] (kernels/tile.cu)
     shared: [[By<crate::kt::rowtile2l4>; 4]; 4],
+    /// Whether those are the ones whose sums are begun anew (`dense_hopper::Steps::Anew`), which the lossless layout has none of.
+    anew: bool,
     /// [Int4, Int5, Int6, Int4H]: the tile of 1 to 16 rows, on the GPU class it was measured on (`first_measured`; kernels/tile.cu, `FIRST_ROWS`).
     first: Option<[By<crate::kt::rowtile1wl4>; 4]>,
     /// The lossless layout's tile of 1 to 16 rows there, and its tiles of 32, 48 and 64 (kernels/tile.cu, `LOSSLESS_TILE`). GLYD_ENGINE_FEW_LOSSLESS=0 (a development build's) keeps the library's.
@@ -112,7 +114,7 @@ pub struct SkinnyKern {
     sms: i32,
     /// Whether the GPU's class was measured (`measured`): its products are chosen a form.
     known: bool,
-    /// Whether products of 17 rows and more can be the tile's that all processors share (`tile`): on a class measured, and on Hopper where it is asked for (`dense_hopper::Steps::Shared`).
+    /// Whether products of 17 rows and more can be the tile's that all processors share (`tile`): on a class measured, and on Hopper where it is asked for (`dense_hopper::Steps::Shared`, `Anew`).
     shared_here: bool,
     /// Whether the GPU is of the class whose first rows have a tile (`first_measured`).
     hopper: bool,
@@ -131,9 +133,11 @@ fn step_bytes(layout: u32) -> usize {
     }
 }
 
-/// The shared memory of a block of the tile of `m` rows (kernels/tile.cu, whose assertions hold each kernel to it): four stages of the rows' values, the codes and the scales, and a warp's sums.
-fn tile_shared(layout: u32, m: usize) -> u32 {
-    (4 * (tile_tiles(m) * 16 * 128 + TILE_BLOCKS * (4 * step_bytes(layout) + 256)) + 16 * 256 * TILE_BLOCKS) as u32
+/// The shared memory of a block of the tile of `m` rows (kernels/tile.cu, whose assertions hold each kernel to it): four stages of the rows' values, the codes and the scales, and a warp's sums of 16 rows; `anew`: of every 16 rows,
+/// for the parts of them that are set aside.
+fn tile_shared(layout: u32, m: usize, anew: bool) -> u32 {
+    let places = if anew { tile_tiles(m) } else { 1 };
+    (4 * (tile_tiles(m) * 16 * 128 + TILE_BLOCKS * (4 * step_bytes(layout) + 256)) + 16 * 256 * TILE_BLOCKS * places) as u32
 }
 
 /// Its bytes for the tile of the first 16 rows: twice the outputs.
@@ -307,7 +311,9 @@ impl SkinnyKern {
         let kept = crate::tune!("GLYD_ENGINE_FIRST_ROWS").as_deref() == Some("0");
         let first = first_measured(dev.cc, dev.sms) && !kept && tiles.as_deref() != Some("0") && engine.is_none();
         // (Hopper's steps of 17 rows and more by the shared tile, where a development build asks for it: `dense_hopper::Steps`)
-        let shared = known || first && crate::dense_hopper::Steps::asked() == crate::dense_hopper::Steps::Shared;
+        let steps = crate::dense_hopper::Steps::asked();
+        let anew = first && steps == crate::dense_hopper::Steps::Anew;
+        let shared = known || anew || first && steps == crate::dense_hopper::Steps::Shared;
         let kern = SkinnyKern {
             x: [
                 [dev.by_args::<crate::kt::skinnyx4>()?, dev.by_args::<crate::kt::skinnyx5>()?, dev.by_args::<crate::kt::skinnyx6>()?],
@@ -321,12 +327,22 @@ impl SkinnyKern {
                 tiles!(dev, skinnyt3l6, skinnyt3a6, skinnyt4l6, skinnyt4o6, skinnyt6o6),
                 tiles!(dev, skinnyt3l4h, skinnyt3a4h, skinnyt4l4h, skinnyt4o4h, skinnyt6o4h),
             ],
-            shared: [
-                tiles!(dev, rowtile1l4, rowtile2l4, rowtile3l4, rowtile4l4),
-                tiles!(dev, rowtile1l5, rowtile2l5, rowtile3l5, rowtile4l5),
-                tiles!(dev, rowtile1l6, rowtile2l6, rowtile3l6, rowtile4l6),
-                tiles!(dev, rowtile1l4h, rowtile2l4h, rowtile3l4h, rowtile4l4h),
-            ],
+            shared: if anew {
+                [
+                    tiles!(dev, rowtile1al4, rowtile2al4, rowtile3al4, rowtile4al4),
+                    tiles!(dev, rowtile1al5, rowtile2al5, rowtile3al5, rowtile4al5),
+                    tiles!(dev, rowtile1al6, rowtile2al6, rowtile3al6, rowtile4al6),
+                    tiles!(dev, rowtile1al4h, rowtile2al4h, rowtile3al4h, rowtile4al4h),
+                ]
+            } else {
+                [
+                    tiles!(dev, rowtile1l4, rowtile2l4, rowtile3l4, rowtile4l4),
+                    tiles!(dev, rowtile1l5, rowtile2l5, rowtile3l5, rowtile4l5),
+                    tiles!(dev, rowtile1l6, rowtile2l6, rowtile3l6, rowtile4l6),
+                    tiles!(dev, rowtile1l4h, rowtile2l4h, rowtile3l4h, rowtile4l4h),
+                ]
+            },
+            anew,
             #[cfg(feature = "dev")]
             tiles_all: Default::default(),
             first: if first { Some(tiles!(dev, rowtile1wl4, rowtile1wl5, rowtile1wl6, rowtile1wl4h)) } else { None },
@@ -356,7 +372,7 @@ impl SkinnyKern {
         if shared {
             for (kernels, layout) in kern.shared.iter().zip([INT4, INT5, INT6, INT4H]) {
                 for (k, m) in kernels.iter().zip([16, 32, 48, 64]) {
-                    k.allow_smem(tile_shared(layout, m))?;
+                    k.allow_smem(tile_shared(layout, m, anew))?;
                 }
             }
         }
@@ -381,7 +397,7 @@ impl SkinnyKern {
     /// of the tile's 64, and a GPU class it was measured on.
     fn tile_fits(&self, w: &Pack, whole: usize) -> bool {
         self.shared_here
-            && (SkinnyKern::takes(w) || self.reads_lossless(w))
+            && (SkinnyKern::takes(w) || !self.anew && self.reads_lossless(w))
             && w.rows as usize == whole
             && w.cols % 64 == 0
             && whole.div_ceil(64 * TILE_BLOCKS) <= TILE_GROUPS
@@ -475,7 +491,7 @@ impl SkinnyKern {
         let layout = tiers[0] >> 24;
         let b = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
         let base = if layout == INT4H { tiers[1] } else { 0 };
-        launch!(self.shared[b][tile_tiles(m) - 1], [grid, 1, 1], [128, 1, 1], smem tile_shared(layout, m), s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, self.parts.ptr, self.done.ptr)
+        launch!(self.shared[b][tile_tiles(m) - 1], [grid, 1, 1], [128, 1, 1], smem tile_shared(layout, m, self.anew), s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, self.parts.ptr, self.done.ptr)
     }
 
     /// Whether `w` is a matrix these products take: the Int4, Int5 or Int6 layout (tiered words), rows a multiple of 64, columns of 32.
@@ -626,10 +642,13 @@ mod tests {
             [(1, FIRST_BLOCKS), (2, TILE_BLOCKS), (3, TILE_BLOCKS), (4, TILE_BLOCKS)].map(|(t, b)| lossless_shared(t, b)),
             [147_456, 86_016, 94_208, 102_400]
         );
-        assert_eq!([32, 48, 64].map(|m| tile_shared(INT4, m)), [43008, 51200, 59392]);
-        assert_eq!([32, 48, 64].map(|m| tile_shared(INT5, m)), [47104, 55296, 63488]);
-        assert_eq!([32, 48, 64].map(|m| tile_shared(INT6, m)), [51200, 59392, 67584]);
-        assert!([32, 48, 64].iter().all(|&m| tile_shared(INT4H, m) == tile_shared(INT4, m)));
+        assert_eq!([32, 48, 64].map(|m| tile_shared(INT4, m, false)), [43008, 51200, 59392]);
+        assert_eq!([32, 48, 64].map(|m| tile_shared(INT5, m, false)), [47104, 55296, 63488]);
+        assert_eq!([32, 48, 64].map(|m| tile_shared(INT6, m, false)), [51200, 59392, 67584]);
+        assert_eq!([16, 32, 48, 64].map(|m| tile_shared(INT4, m, true)), [34816, 51200, 67584, 83968]);
+        assert_eq!([16, 32, 48, 64].map(|m| tile_shared(INT5, m, true)), [38912, 55296, 71680, 88064]);
+        assert_eq!([16, 32, 48, 64].map(|m| tile_shared(INT6, m, true)), [43008, 59392, 75776, 92160]);
+        assert!([false, true].iter().all(|&a| [32, 48, 64].iter().all(|&m| tile_shared(INT4H, m, a) == tile_shared(INT4, m, a))));
         assert_eq!([1, 16, 17, 32, 33, 48, 49, 64].map(tile_tiles), [1, 1, 2, 2, 3, 3, 4, 4]);
         assert_eq!([58, 80, 142].map(tile_sums), [3_801_088, 5_242_880, 9_306_112]);
     }
@@ -1315,7 +1334,11 @@ mod bench {
                         let kind = |m: usize| match &many {
                             _ if (1..=FIRST_ROWS).contains(&m) && kern.first_takes(&d.pack, rows) => Some((0, FIRST_ROWS)),
                             Some(k) if k.takes_step(&d.pack, m) => Some((1, k.tile_rows(&d.pack, m))),
-                            Some(k) if k.step_way() == Steps::Shared && kern.first_takes(&d.pack, rows) && kern.tiled(&d.pack, rows, m) => Some((3, TILE_ROWS)),
+                            Some(k)
+                                if matches!(k.step_way(), Steps::Shared | Steps::Anew) && kern.first_takes(&d.pack, rows) && kern.tiled(&d.pack, rows, m) =>
+                            {
+                                Some((3, TILE_ROWS))
+                            }
                             Some(k) if k.step_way() == Steps::First && (17..=TILE_ROWS).contains(&m) && kern.first_takes(&d.pack, rows) => Some((4, TILE_ROWS)),
                             Some(k) if k.takes(&d.pack, m) => Some((2, k.tile_rows(&d.pack, m))),
                             _ => None,

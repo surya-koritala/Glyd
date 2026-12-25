@@ -169,15 +169,17 @@ template <> constexpr bool LOSSLESS<Lossless> = true;
 template <class Fmt> __device__ __forceinline__ const unsigned char* scales_of(const Fmt& f) { return f.scales; }
 __device__ __forceinline__ const unsigned char* scales_of(const Lossless&) { return nullptr; }
 
-// The sizes of a tile of MT times 16 rows by RBB row blocks, KW warps along the columns and NB stages in shared memory; in pieces of 16 bytes.
-template <class Fmt, int MT, int RBB, int KW, int NB> struct Tile {
+// The sizes of a tile of MT times 16 rows by RBB row blocks, KW warps along the columns and NB stages in shared memory; in pieces of 16 bytes. ANEW: its sums are begun anew, and each 16 rows' have a place for the part set aside
+// (one is where the warps meet, which nobody uses until a tile is done).
+template <class Fmt, int MT, int RBB, int KW, int NB, bool ANEW = false> struct Tile {
     static constexpr int THREADS = 32 * RBB * KW, TM = 16 * MT;
     static constexpr int XR = 4 * KW, X = TM * XR, XN = (X + THREADS - 1) / THREADS;                                     // a row of x's columns of a stage, all of them, copies a thread
     static constexpr int SB = Step<Fmt>::BYTES / 16, WR = 2 * KW * SB, W = RBB * WR, WN = (W + THREADS - 1) / THREADS;  // a step's codes, a row block's, all of them, copies a thread
     static constexpr int SR = LOSSLESS<Fmt> ? 32 * KW : 8 * KW, S = RBB * SR, STAGE = X + W + S;                         // a row block's scales, or its exceptions, a piece a thread; all of them
     static constexpr int SUMS = 8 * 32 * RBB, PART = MT * SUMS;                                                         // a warp a row block's sums of 16 rows, and of the tile
     static constexpr int SCRATCH = LOSSLESS<Fmt> ? 2 * THREADS : 0;                                                     // (`load_lossless`)
-    static constexpr int SHARED = 16 * (NB * STAGE + SUMS + SCRATCH);
+    static constexpr int PLACES = ANEW ? PART : SUMS;
+    static constexpr int SHARED = 16 * (NB * STAGE + PLACES + SCRATCH);
     static_assert(S <= THREADS && KW == 2 && (!LOSSLESS<Fmt> || 16 * 32 == Lossless::EXC));
 };
 
@@ -185,7 +187,7 @@ template <class Fmt, int MT, int RBB, int KW, int NB> struct Tile {
 // RUN: the stages after which a tile of 16 rows begins its sums anew (32 inputs of a sum each, one after another), or 0 for sums in one run however long.
 template <class Fmt, int MT, int RBB, int KW, int NB, int RUN = 0>
 __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restrict__ x, unsigned short* __restrict__ y, int N, int K, int M, bool wide, float4* __restrict__ parts, int* __restrict__ done) {
-    using C = Tile<Fmt, MT, RBB, KW, NB>;
+    using C = Tile<Fmt, MT, RBB, KW, NB, (RUN > 0)>;
     extern __shared__ int4 sh[];
     __shared__ int came;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, rb = warp % RBB, kw = warp / RBB, RB = N / 64, G = (RB + RBB - 1) / RBB, S = K / (32 * KW);
@@ -263,7 +265,7 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
     const int r8 = lane & 7 & (C::XR - 1), c0 = 4 * kw + (lane >> 4);
     const uint32_t x_rd = base + 16 * ((lane & 15) * C::XR + (c0 ^ r8)), x_rd1 = base + 16 * ((lane & 15) * C::XR + ((c0 + 2) ^ r8));
     const uint8_t *const w_rd = (uint8_t*)sh + 16 * (C::X + rb * C::WR + 2 * kw * C::SB), *const s_rd = (uint8_t*)sh + 16 * (C::X + C::W + rb * C::SR + 8 * kw + (lane >> 2));
-    [[maybe_unused]] uint32_t* const scratch = (uint32_t*)(sh + NB * C::STAGE + C::SUMS) + 256 * warp;
+    [[maybe_unused]] uint32_t* const scratch = (uint32_t*)(sh + NB * C::STAGE + C::PLACES) + 256 * warp;
     if constexpr (LL) {
         ((uint4*)scratch)[2 * lane] = ((uint4*)scratch)[2 * lane + 1] = make_uint4(0u, 0u, 0u, 0u);
         __syncwarp();  // (before a lane hands another one an exception)
@@ -307,10 +309,9 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
     wait();
     load(0, 0, 0);
     uint32_t p = 0, before = 16 * C::STAGE * (NB - 1);  // the stage that is read, and the one before it, which is free for the copies: their places
-    [[maybe_unused]] int from = u0;       // (the stage the sums were begun at, and whether a part of them is set aside: in the places of `met` that this thread writes its half to when the tile is done)
+    [[maybe_unused]] int from = u0;       // (the stage the sums were begun at, and whether a part of them is set aside: the first 16 rows' in the places of `met` that this thread writes its half to when the tile is done, the others' behind them)
     [[maybe_unused]] bool kept = false;
     [[maybe_unused]] int4* const aside = (int4*)met + (kw ? 0 : 4) * 32 * RBB + own;
-    static_assert(RUN == 0 || MT == 1, "the places of `met` hold the part set aside of 16 rows' sums");
     for (int u = u0; u < u1;) {
         const uint32_t next = p == 16 * C::STAGE * (NB - 1) ? 0 : p + 16 * C::STAGE;
         load(1, p, 0);
@@ -325,11 +326,17 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
             for (int i = 0; i < 3 * (NB - 1); i++) runs[i / 3][i % 3] = runs[i / 3 + 1][i % 3];
         if (++s < S && u < u1) {
             if constexpr (RUN > 0)
-                if ((u - from) % RUN == 0) set_aside(acc[0], aside, 32 * RBB, kept, true), kept = true;
+                if ((u - from) % RUN == 0) {
+#pragma unroll
+                    for (int j = 0; j < MT; j++) set_aside(acc[j], aside + j * C::SUMS, 32 * RBB, kept, true);
+                    kept = true;
+                }
             continue;
         }
         if constexpr (RUN > 0) {
-            if (kept) set_aside(acc[0], aside, 32 * RBB, true, false);
+            if (kept)
+#pragma unroll
+                for (int j = 0; j < MT; j++) set_aside(acc[j], aside + j * C::SUMS, 32 * RBB, true, false);
             from = u, kept = false;
         }
 
@@ -463,6 +470,37 @@ ROW_TILE(2l4h, Int4H, 2, 43008)
 ROW_TILE(3l4h, Int4H, 3, 51200)
 ROW_TILE(4l4h, Int4H, 4, 59392)
 #undef ROW_TILE
+// The same tiles with their sums begun anew every 16 stages, 512 inputs of a warp's, for Hopper: a block's run of stages there can be 64 long, and the sums of 2,048 inputs in a row lean by more than those of the library's product, which
+// adds a row up in more parts. Each 16 rows past the first take 8 KB more of shared memory (src/skinny.rs `tile_shared`).
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#define ANEW_BODY(FMT, MT, SHARED_) \
+    static_assert(rowtile::Tile<glib::FMT, MT, 2, 2, 4, true>::SHARED == SHARED_, "tile_shared"); \
+    rowtile::tile_body<glib::FMT, MT, 2, 2, 4, 16>(rowtile::of((const glib::FMT*)nullptr, data, scales, base), x, y, N, K, M, wide != 0, (float4*)parts, done);
+#else
+#define ANEW_BODY(FMT, MT, SHARED_)
+#endif
+#define ANEW_TILE(NAME, FMT, MT, SHARED_) \
+    extern "C" __global__ void __launch_bounds__(128, 1) NAME(const unsigned char* data, const unsigned char* scales, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, int wide, float* parts, int* done) { \
+        ANEW_BODY(FMT, MT, SHARED_) \
+    }
+ANEW_TILE(rowtile1al4, Int4, 1, 34816)
+ANEW_TILE(rowtile2al4, Int4, 2, 51200)
+ANEW_TILE(rowtile3al4, Int4, 3, 67584)
+ANEW_TILE(rowtile4al4, Int4, 4, 83968)
+ANEW_TILE(rowtile1al5, Int5, 1, 38912)
+ANEW_TILE(rowtile2al5, Int5, 2, 55296)
+ANEW_TILE(rowtile3al5, Int5, 3, 71680)
+ANEW_TILE(rowtile4al5, Int5, 4, 88064)
+ANEW_TILE(rowtile1al6, Int6, 1, 43008)
+ANEW_TILE(rowtile2al6, Int6, 2, 59392)
+ANEW_TILE(rowtile3al6, Int6, 3, 75776)
+ANEW_TILE(rowtile4al6, Int6, 4, 92160)
+ANEW_TILE(rowtile1al4h, Int4H, 1, 34816)
+ANEW_TILE(rowtile2al4h, Int4H, 2, 51200)
+ANEW_TILE(rowtile3al4h, Int4H, 3, 67584)
+ANEW_TILE(rowtile4al4h, Int4H, 4, 83968)
+#undef ANEW_TILE
+#undef ANEW_BODY
 // The lossless layout's, on Hopper alone.
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 #define LOSSLESS_BODY(MT, RBB, RUN, SHARED_) \
