@@ -63,7 +63,7 @@ pub struct Outcome {
     pub thinking_cut: bool,
 }
 
-/// Where Kimi-K3's generation prompt ends inside the think channel (`xtml::Xtml` then starts the reply with `<think>`).
+/// Where Kimi-K3's generation prompt ends inside the think channel (`xtml::Xtml` then starts the reply with the thinking's mark).
 pub const XTML_THINK: &str = "<|open|>think<|sep|>";
 
 /// Text from tokens as they come: the part of the decoding that is complete (it does not end in half a character) and new since the last.
@@ -154,12 +154,14 @@ impl Stream {
         }
     }
 
-    /// Text the model wrote as text: where marks are read by their ids, a character of theirs in it is U+FFFD (the reader finds no mark that is not its token).
+    /// Text the model wrote as text: where marks are read by their ids, a character of theirs in it is U+FFFD (the reader finds no mark that is not its token), and
+    /// so is one of a reader's own marks of the thinking (the split finds none that the reader did not put there).
     fn plain(&self, text: &str) -> String {
-        if self.marks.is_empty() {
+        let read = self.reader.is_some();
+        if self.marks.is_empty() && !read {
             return text.to_string();
         }
-        text.chars().map(|c| if self.marks.iter().any(|m| m.1 == c) { '\u{FFFD}' } else { c }).collect()
+        text.chars().map(|c| if self.marks.iter().any(|m| m.1 == c) || (read && crate::reader::is_mark(c)) { '\u{FFFD}' } else { c }).collect()
     }
 
     /// What is left where the reply ended (a character that never finished comes out as it decodes).
@@ -253,11 +255,16 @@ enum Phase {
 }
 
 /// A reply's text split into thinking and answer where the model writes `<think>` ... `</think>` first (Qwen3's way): what a reasoning parser does on a server. Text that may still be the
-/// start of a tag is held back until it is not.
+/// start of a tag is held back until it is not. A reader's text (`Splitter::read`) has marks that no text has, so its thinking is found wherever it stands.
 pub struct Splitter {
     phase: Phase,
     buf: String,
     fresh: bool,
+    /// Thinking may come again after the answer has begun (a reader's text).
+    again: bool,
+    /// What has come: text of the answer, and of a thought.
+    answered: bool,
+    thought: bool,
     /// The marks of the thinking (`<think>`, `</think>`; a row derived from a template may have others: `tools::Row::split_marks`).
     open: String,
     close: String,
@@ -272,12 +279,20 @@ impl Splitter {
         Splitter::with_marks(in_thinking, OPEN, CLOSE)
     }
 
+    /// The splitter of a text that a family's reader read (`reader::THINK`).
+    pub fn read() -> Splitter {
+        Splitter { again: true, ..Splitter::with_marks(false, crate::reader::THINK, crate::reader::THOUGHT) }
+    }
+
     /// A splitter of a thinking between `open` and `close`.
     pub fn with_marks(in_thinking: bool, open: &str, close: &str) -> Splitter {
         Splitter {
             phase: if in_thinking { Phase::Thinking } else { Phase::Start },
             buf: String::new(),
             fresh: in_thinking,
+            again: false,
+            answered: false,
+            thought: false,
             open: open.to_string(),
             close: close.to_string(),
         }
@@ -320,10 +335,15 @@ impl Splitter {
                             break;
                         }
                         self.fresh = false;
+                        // (another thought than the one before: a line of its own)
+                        if self.thought && !self.buf.starts_with(self.close.as_str()) {
+                            out.push((Part::Reasoning, "\n".to_string()));
+                        }
                     }
                     if let Some(i) = self.buf.find(self.close.as_str()) {
                         let r = self.buf[..i].trim_end_matches(['\n', ' ']).to_string();
                         if !r.is_empty() {
+                            self.thought = true;
                             out.push((Part::Reasoning, r));
                         }
                         self.buf = self.buf[i + self.close.len()..].to_string();
@@ -335,11 +355,14 @@ impl Splitter {
                     let tag_at = body.len() - Self::held_tag(body, &self.close);
                     let cut = body[..tag_at].trim_end_matches(['\n', ' ', '\t']).len();
                     if cut > 0 {
+                        self.thought = true;
                         out.push((Part::Reasoning, self.buf[..cut].to_string()));
                         self.buf.drain(..cut);
                     }
                     break;
                 }
+                // (between two pieces of the answer what the model wrote stands as it is)
+                Phase::After if self.answered => self.phase = Phase::Answer,
                 Phase::After => {
                     let t = self.buf.trim_start().to_string();
                     if t.is_empty() {
@@ -350,10 +373,16 @@ impl Splitter {
                     self.phase = Phase::Answer;
                 }
                 Phase::Answer => {
+                    let next = if self.again { self.buf.find(self.open.as_str()) } else { None };
+                    let rest = next.map(|i| self.buf.split_off(i));
                     if !self.buf.is_empty() {
+                        self.answered = true;
                         out.push((Part::Content, std::mem::take(&mut self.buf)));
                     }
-                    break;
+                    let Some(rest) = rest else { break };
+                    self.buf = rest[self.open.len()..].to_string();
+                    self.phase = Phase::Thinking;
+                    self.fresh = true;
                 }
             }
         }
@@ -372,9 +401,13 @@ impl Splitter {
 
     /// A whole reply split at once: (thinking, answer).
     pub fn split(text: &str, in_thinking: bool) -> (String, String) {
-        let mut s = Splitter::new(in_thinking);
+        Splitter::new(in_thinking).whole(text)
+    }
+
+    /// `text`, all there is, split at once: (thinking, answer).
+    pub fn whole(mut self, text: &str) -> (String, String) {
         let (mut think, mut answer) = (String::new(), String::new());
-        for (part, t) in s.feed(text).into_iter().chain(s.finish()) {
+        for (part, t) in self.feed(text).into_iter().chain(self.finish()) {
             match part {
                 Part::Reasoning => think.push_str(&t),
                 Part::Content => answer.push_str(&t),
@@ -505,19 +538,27 @@ impl Talk<'_> {
         }
     }
 
-    /// A reply to `messages`, its text given to `on_text` as it comes (which says whether to go on).
+    /// A reply to `messages`, its text given to `on_text` as it comes (which says whether to go on), the thinking's marks in it (`splitter` reads them).
     pub fn reply(&mut self, messages: &[Message], r: &Request, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Outcome> {
         let prompt = self.prompt_ids(messages, r)?;
         self.reply_to(&prompt, r, on_text)
     }
 
-    /// `reply`, as the terminal's chat is given it: where the prompt opened the thinking (`opens_thinking`) the opening mark comes first, since the model's own text
-    /// has the closing one alone, and a reader who is not told took the whole thinking, and its mark, for the answer.
-    pub fn reply_marked(&mut self, messages: &[Message], r: &Request, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Outcome> {
-        if self.opens_thinking(messages, r) {
-            on_text(OPEN);
+    /// What splits the text of a reply to `messages` into thinking and answer: a family's reader has marks of its own for it, and a prompt may have opened the
+    /// thinking (`opens_thinking`: the model's own text then has the closing mark alone).
+    pub fn splitter(&self, messages: &[Message], r: &Request) -> Splitter {
+        match self.chat {
+            Some(c) if c.row().turn.is_some() => Splitter::read(),
+            _ => Splitter::new(self.opens_thinking(messages, r)),
         }
-        self.reply(messages, r, on_text)
+    }
+
+    /// `reply`, as the terminal's chat is given it: its thinking and its answer as they come (`on_part` says whether to go on).
+    pub fn reply_parts(&mut self, messages: &[Message], r: &Request, on_part: &mut dyn FnMut(Part, &str) -> bool) -> Result<Outcome> {
+        let mut split = self.splitter(messages, r);
+        let done = self.reply(messages, r, &mut |t| split.feed(t).into_iter().all(|(part, t)| on_part(part, &t)))?;
+        split.finish().into_iter().all(|(part, t)| on_part(part, &t));
+        Ok(done)
     }
 
     /// The thinking of a reply to `messages` held to `budget` tokens (`reply_bounded`): the marks' tokens and whether the prompt ends inside the thinking, as
@@ -576,7 +617,8 @@ impl Talk<'_> {
         let cut = std::cell::Cell::new(false);
         // (a family's markup, Kimi-K3's tags or Gemma 4's, through its reader, from inside the think channel where the prompt ends in it)
         let reader = self.chat.and_then(|c| crate::reader::ReaderKind::of(c.row(), &tok.decode(&prompt[prompt.len().saturating_sub(6)..]).unwrap_or_default()));
-        let (mut stream, mut stops) = (Stream::new().with_reader(reader), Stops::new(&r.stop));
+        let (mut stream, mut stops) =
+            (Stream::new().with_reader(reader), Stops::new(&if reader.is_some() { crate::reader::stops(&r.stop) } else { r.stop.clone() }));
         let mut text = String::new();
         let mut failure: Option<crate::ffi::Error> = None;
         let mut each = |t: u32| -> bool {
@@ -652,6 +694,9 @@ impl Talk<'_> {
                 text.push_str(&tail);
                 on_text(&tail);
             }
+        }
+        if reader.is_some() {
+            text = crate::reader::named(&text);
         }
         let thinking_cut = think.borrow().as_ref().is_some_and(|th| th.cut());
         Ok(Outcome { text, finish, prompt_tokens: prompt.len(), completion_tokens: made, thinking_cut })

@@ -11,9 +11,9 @@
 //! before (`kernels`), in a process that does have the user's settings (a proxy, a company's
 //! certificates, a mirror, offline) and says on the screen what it downloads.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::{OsStr, OsString},
-    io::BufRead,
+    io::{BufRead, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -124,7 +124,9 @@ pub fn kernels(program: &Path, gpu_lib: Option<&Path>) {
     let Ok(mut child) = command.spawn() else {
         return;
     };
-    // (its reason, where it fails, is a few lines: less than a pipe holds)
+    // (both pipes are read at once: one that is full would hold the engine up, and `up` with it)
+    let errors = child.stderr.take();
+    let why = std::thread::spawn(move || errors.map(last_of).unwrap_or_default());
     if let Some(out) = child.stdout.take() {
         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
             // (what is here already needs no line at every start)
@@ -133,15 +135,26 @@ pub fn kernels(program: &Path, gpu_lib: Option<&Path>) {
             }
         }
     }
-    let Ok(done) = child.wait_with_output() else {
-        return;
-    };
-    if !done.status.success() {
-        let why = String::from_utf8_lossy(&done.stderr);
-        for line in why.lines().filter(|l| !l.trim().is_empty()).take(4) {
-            eprintln!("{}", plain(line));
+    let (done, why) = (child.wait(), why.join().unwrap_or_default());
+    if !done.is_ok_and(|status| status.success()) {
+        for line in why {
+            eprintln!("{line}");
         }
     }
+}
+
+/// The last lines of `errors`, which is read to its end.
+fn last_of(errors: impl Read) -> VecDeque<String> {
+    let mut last = VecDeque::new();
+    let lines = std::io::BufReader::new(errors).split(b'\n');
+    for line in lines.map_while(Result::ok) {
+        let line = plain(&String::from_utf8_lossy(&line));
+        if !line.trim().is_empty() {
+            last.push_back(line);
+            last.drain(..last.len().saturating_sub(4));
+        }
+    }
+    last
 }
 
 /// A line of the engine's for the screen: cut, its control characters escaped.
@@ -233,6 +246,16 @@ mod tests {
         let given = of_engine_in(&user, &program, None);
         let own = dir.path().canonicalize().unwrap();
         assert_eq!(Path::new(&given["GLYD_BESIDE"]), own);
+    }
+
+    /// All that the engine writes is read, and its last words are kept.
+    #[test]
+    fn the_engines_last_words_are_kept_however_much_it_writes() {
+        let mut wrote = b"a driver's warning\n".repeat(20_000);
+        wrote.extend(b"glyd: nothing is downloaded offline");
+        let kept = last_of(std::io::Cursor::new(wrote));
+        assert_eq!(kept.len(), 4);
+        assert_eq!(kept[3], "glyd: nothing is downloaded offline");
     }
 
     /// The Hub's cache is found where the engine puts it.
