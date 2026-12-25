@@ -1,0 +1,1 @@
+- Replies of Gemma 4 may be worded differently from the last release's: its attention scores stay in 32 bits, as the release's own class computes them by itself, where they were rounded to 16 before. Measured on the same texts, the distance to the release's own model in 32 bits is no larger than before.

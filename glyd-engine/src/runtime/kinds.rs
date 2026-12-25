@@ -670,11 +670,12 @@ pub enum AttnRounding {
     /// less than its readers round hides a release's real fault behind the rounding's difference.
     FlashTable,
     /// transformers' eager attention in bf16: as `Flash`, the rope in bf16 arithmetic (cos and sin bf16, each product and their sum
-    /// rounded), and each score the bf16 of its dot product, times the scale and rounded again (and so through a soft-cap) (Gemma 4).
+    /// rounded), and each score the bf16 of its dot product, times the scale and rounded again (and so through a soft-cap). No builder names it: a class
+    /// that has a scaled-dot-product attention takes that one unless it is told otherwise, and a score of tens is a sixteenth to an eighth from the next bf16.
     Eager,
     /// transformers in bf16 around an attention whose scores and softmax are f32 (SDPA): the queries times the scale before the rope,
     /// rounded; the rope in bf16 arithmetic; the probabilities f32; the output rounded, its norm rounded, the gate's activation rounded and
-    /// its product rounded (Muse Spark).
+    /// its product rounded (Muse Spark; Gemma 4, whose scale is 1).
     Sdpa,
 }
 
