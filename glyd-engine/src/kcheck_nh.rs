@@ -300,11 +300,11 @@ pub fn toy(dir: &Path, outd: &Path, cache: Option<(&str, Offload)>) -> Result<()
         }
         println!("{tag}: {}", e.describe());
         e.reset()?;
-        let (mut logits, mut tokens) = (Vec::<u16>::new(), Vec::<String>::new());
+        let (mut logits, mut tokens) = (Vec::<f32>::new(), Vec::<String>::new());
         // the sampler's candidates for each step, as `Gen::reply` asks for them with a top-p alone (the 64 largest logits and the total of the weights, at temperature 0.7), against the row the step left
         let mut tops = 0usize;
-        let mut grab = |e: &mut crate::dynamic::Dyn, logits: &mut Vec<u16>| -> Result<()> {
-            let row: Vec<u16> = e.logits()?.into_iter().map(|f| (f.to_bits() >> 16) as u16).collect();
+        let mut grab = |e: &mut crate::dynamic::Dyn, logits: &mut Vec<f32>| -> Result<()> {
+            let row = e.logits()?;
             if let Some(c) = crate::sched::ModelStep::top(e, 0) {
                 let total = crate::sched::ModelStep::total(e, 0, c[0].1, 0.7).map(|t| (t, 0.7));
                 top_vs_row(&c, total, &row)
@@ -339,7 +339,9 @@ pub fn toy(dir: &Path, outd: &Path, cache: Option<(&str, Offload)>) -> Result<()
         } else {
             println!("{tag}: candidates: the 64 largest logits and the total of the weights, as the sampler is given them, are the row's in all {tops} rows");
         }
-        save_bytes(outd, &format!("toy_{tag}_logits.bin"), &logits)?;
+        // (the reference's script reads bf16 rows)
+        let words: Vec<u16> = logits.iter().map(|&x| (crate::runtime::reference::bf16(x).to_bits() >> 16) as u16).collect();
+        save_bytes(outd, &format!("toy_{tag}_logits.bin"), &words)?;
         io(std::fs::write(outd.join(format!("toy_{tag}_tokens.txt")), tokens.join(" ")))?;
     }
     Ok(())
@@ -446,27 +448,27 @@ pub fn host_setup(plan: Option<&CachePlan>, variants: &mut [Offload]) -> Result<
 /// finds the layer's output the same to the bit or within 6e-5 of its norm); the weights it does not round to bf16 are 1.5e-3 to 3.7e-3 of a pair's norm on weights off the grid.
 pub const LOGITS_BOUND: f32 = 1.0 / 64.0;
 
-/// Two runs' logits (`positions` rows of bf16 words, `got` the run to be held, `want` the run with every expert on the GPU): Err with the first thing wrong, else a line of what they are: every logit of `got` finite and within
+/// Two runs' logits (`positions` rows, `got` the run to be held, `want` the run with every expert on the GPU): Err with the first thing wrong, else a line of what they are: every logit of `got` finite and within
 /// `bound` of the largest logit of its row in `want`, and the token `got` picks (the largest logit) one that `want` has within `bound` of its own best.
-pub fn logits_within(got: &[u16], want: &[u16], positions: usize, bound: f32) -> std::result::Result<String, String> {
+pub fn logits_within(got: &[f32], want: &[f32], positions: usize, bound: f32) -> std::result::Result<String, String> {
     if positions == 0 || got.len() != want.len() || want.len() % positions != 0 {
         return Err(format!("{} logits against {}, for {positions} positions", got.len(), want.len()));
     }
-    let (vocab, f) = (want.len() / positions, |w: u16| f32::from_bits((w as u32) << 16));
+    let vocab = want.len() / positions;
     let (mut worst, mut same, mut top1) = (0f32, 0usize, 0usize);
     for p in 0..positions {
         let (g, w) = (&got[p * vocab..(p + 1) * vocab], &want[p * vocab..(p + 1) * vocab]);
-        if g.iter().any(|&x| !f(x).is_finite()) {
+        if g.iter().any(|x| !x.is_finite()) {
             return Err(format!("position {p}: a logit that is not a number"));
         }
-        let top = w.iter().map(|&x| f(x).abs()).fold(0f32, f32::max).max(f32::MIN_POSITIVE);
-        let dev = g.iter().zip(w).map(|(&a, &b)| (f(a) - f(b)).abs()).fold(0f32, f32::max) / top;
+        let top = w.iter().map(|x| x.abs()).fold(0f32, f32::max).max(f32::MIN_POSITIVE);
+        let dev = g.iter().zip(w).map(|(&a, &b)| (a - b).abs()).fold(0f32, f32::max) / top;
         if dev > bound {
             return Err(format!("position {p}: a logit {dev:.3e} of the largest away from the run with every expert on the GPU's (the bound is {bound:.3e})"));
         }
-        let arg = |v: &[u16]| v.iter().enumerate().fold(0, |m, (i, &x)| if f(x) > f(v[m]) { i } else { m });
+        let arg = |v: &[f32]| v.iter().enumerate().fold(0, |m, (i, &x)| if x > v[m] { i } else { m });
         let (a, b) = (arg(g), arg(w));
-        let margin = (f(w[b]) - f(w[a])) / top;
+        let margin = (w[b] - w[a]) / top;
         if margin > bound {
             return Err(format!("position {p}: the token picked ({a}) is {margin:.3e} of the largest logit below the best ({b}), past the bound {bound:.3e}"));
         }
@@ -540,12 +542,12 @@ pub fn offload(dir: &Path, outd: &Path, slots: &[usize], host: Option<Offload>, 
             ids[p..total].iter().take(8).copied().collect(),
         ),
     ];
-    // the prefill and the steps: the logits after each (bf16 words) and the tokens chosen; `hints` (the store and the experts of each layer of experts, 0 where every one is on the GPU and the store holds none) put experts in the places between steps
-    let run = |e: &mut dyn Pass, prompt: &[u32], steps: &[u32], hints: Option<(&ExpertStore, &[usize])>| -> Result<(Vec<u16>, Vec<u32>)> {
+    // the prefill and the steps: the logits after each and the tokens chosen; `hints` (the store and the experts of each layer of experts, 0 where every one is on the GPU and the store holds none) put experts in the places between steps
+    let run = |e: &mut dyn Pass, prompt: &[u32], steps: &[u32], hints: Option<(&ExpertStore, &[usize])>| -> Result<(Vec<f32>, Vec<u32>)> {
         e.reset()?;
-        let (mut logits, mut tokens) = (Vec::<u16>::new(), Vec::<u32>::new());
-        let grab = |e: &dyn Pass, logits: &mut Vec<u16>| -> Result<()> {
-            logits.extend(e.logits()?.into_iter().map(|f| (f.to_bits() >> 16) as u16));
+        let (mut logits, mut tokens) = (Vec::<f32>::new(), Vec::<u32>::new());
+        let grab = |e: &dyn Pass, logits: &mut Vec<f32>| -> Result<()> {
+            logits.extend(e.logits()?);
             Ok(())
         };
         tokens.push(e.prefill(prompt)?.token);
@@ -570,7 +572,7 @@ pub fn offload(dir: &Path, outd: &Path, slots: &[usize], host: Option<Offload>, 
         }
         Ok((logits, tokens))
     };
-    let verdict = |what: &str, got: &(Vec<u16>, Vec<u32>), want: &(Vec<u16>, Vec<u32>)| -> bool {
+    let verdict = |what: &str, got: &(Vec<f32>, Vec<u32>), want: &(Vec<f32>, Vec<u32>)| -> bool {
         if tolerant {
             return match logits_within(&got.0, &want.0, want.1.len(), LOGITS_BOUND) {
                 Ok(m) => {
@@ -588,8 +590,7 @@ pub fn offload(dir: &Path, outd: &Path, slots: &[usize], host: Option<Offload>, 
             println!("ok   {what}: {} logits and {} tokens as the run with every expert there", got.0.len(), got.1.len());
         } else {
             let at = got.0.iter().zip(&want.0).position(|(a, b)| a != b);
-            let worst =
-                got.0.iter().zip(&want.0).map(|(a, b)| (f32::from_bits((*a as u32) << 16) - f32::from_bits((*b as u32) << 16)).abs()).fold(0f32, f32::max);
+            let worst = got.0.iter().zip(&want.0).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
             println!(
                 "FAIL {what}: the logits differ from the first at {at:?} (of {} per step), by {worst} at most; tokens {}",
                 want.0.len() / want.1.len().max(1),
@@ -692,7 +693,7 @@ pub fn offload(dir: &Path, outd: &Path, slots: &[usize], host: Option<Offload>, 
 }
 
 /// The tiny model's passes (what `offload`'s `run` does with a prompt and steps).
-type Run<'a> = &'a dyn Fn(&mut dyn Pass, &[u32], &[u32], Option<(&crate::offload::ExpertStore, &[usize])>) -> Result<(Vec<u16>, Vec<u32>)>;
+type Run<'a> = &'a dyn Fn(&mut dyn Pass, &[u32], &[u32], Option<(&crate::offload::ExpertStore, &[usize])>) -> Result<(Vec<f32>, Vec<u32>)>;
 
 /// The cache of `n` places run through its passes twice (see `offload`'s `memory`): with every expert in the computer's memory and with `budget` bytes of the directory's `all` bytes of experts, in `mode` with the planner's times
 /// held; true if every pass of the second is the first's to the bit and it read experts from the packed directory.
@@ -1012,34 +1013,30 @@ mod tests {
         assert!(level_of(Some(3)).unwrap_err().msg.contains("3 bits"));
     }
 
-    fn row(v: &[f32]) -> Vec<u16> {
-        v.iter().map(|x| (x.to_bits() >> 16) as u16).collect()
-    }
-
     /// A run held to the run with every expert on the GPU: the same logits are within it; a logit a place of bf16 away, or two, is; one further than the bound is not; a number that is not one is not; a token picked
     /// that the best has by less than the bound is; by more is not; and rows that are not the same shape are refused.
     #[test]
     fn logits_are_held_to_the_run_with_every_expert_on_the_gpu() {
-        let want = [row(&[16.0, 15.0, -3.0, 0.5]), row(&[1.0, 2.0, 8.0, 7.0])].concat();
+        let want = [16.0, 15.0, -3.0, 0.5, 1.0, 2.0, 8.0, 7.0];
         let ok = logits_within(&want, &want, 2, 0.05).unwrap();
         assert!(ok.contains("bit for bit at 2") && ok.contains("the same at 2"), "{ok}");
         // a place of bf16 at the largest (16.0 to 16.125) and in another (7.0 to 7.03125), the same token
-        let near = [row(&[16.125, 15.0, -3.0, 0.5]), row(&[1.0, 2.0, 8.0, 7.03125])].concat();
+        let near = [16.125, 15.0, -3.0, 0.5, 1.0, 2.0, 8.0, 7.03125];
         let ok = logits_within(&near, &want, 2, 1.0 / 64.0).unwrap();
         assert!(ok.contains("bit for bit at 0") && ok.contains("the same at 2"), "{ok}");
         // 16.0 to 17.0 is 1/16 of the largest: past 1/64, within 1/8
-        let far = [row(&[17.0, 15.0, -3.0, 0.5]), row(&[1.0, 2.0, 8.0, 7.0])].concat();
+        let far = [17.0, 15.0, -3.0, 0.5, 1.0, 2.0, 8.0, 7.0];
         assert!(logits_within(&far, &want, 2, 1.0 / 64.0).unwrap_err().contains("position 0"));
         assert!(logits_within(&far, &want, 2, 0.125).is_ok());
-        let nan = [row(&[16.0, f32::NAN, -3.0, 0.5]), row(&[1.0, 2.0, 8.0, 7.0])].concat();
+        let nan = [16.0, f32::NAN, -3.0, 0.5, 1.0, 2.0, 8.0, 7.0];
         assert!(logits_within(&nan, &want, 2, 0.5).unwrap_err().contains("not a number"));
         // another token picked: 15.3 and 15.75 against 16 and 15 (a 16th of the largest below the best, past 0.05)
-        let flip = [row(&[15.3125, 15.75, -3.0, 0.5]), row(&[1.0, 2.0, 8.0, 7.0])].concat();
+        let flip = [15.3125, 15.75, -3.0, 0.5, 1.0, 2.0, 8.0, 7.0];
         let e = logits_within(&flip, &want, 2, 0.05).unwrap_err();
         assert!(e.contains("position 0") && e.contains("the token picked (1)"), "{e}");
         // the same flip is fine where the two logits are within the bound of each other in the reference
-        let tied = [row(&[16.0, 15.9375, -3.0, 0.5]), row(&[1.0, 2.0, 8.0, 7.0])].concat();
-        let flipped = [row(&[15.5, 16.0, -3.0, 0.5]), row(&[1.0, 2.0, 8.0, 7.0])].concat();
+        let tied = [16.0, 15.9375, -3.0, 0.5, 1.0, 2.0, 8.0, 7.0];
+        let flipped = [15.5, 16.0, -3.0, 0.5, 1.0, 2.0, 8.0, 7.0];
         let ok = logits_within(&flipped, &tied, 2, 0.05).unwrap();
         assert!(ok.contains("the same at 1"), "{ok}");
         assert!(

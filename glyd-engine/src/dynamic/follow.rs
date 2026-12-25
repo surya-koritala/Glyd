@@ -17,7 +17,7 @@
 //! A model some of whose recurrent states no row of a step leaves apart (`rides`: an n-gram embedding's last tokens and its convolution's) takes no guesses beside others' rows. There the head follows
 //! the one sequence that runs alone (`Dyn::follows_one`): its guesses are checked in a verify pass (`Dyn::verify_rows`), whose states are gone back in where they are not all kept (`Dyn::rewind`).
 //! While others run beside it nothing is guessed and the head reads nothing. The rows it did not read leave holes in its keys: worse guesses once the sequence is alone again, and no other token.
-use super::{head, op_rides, pools_ride, rides, rows, unverifiable_op, Draft, Dyn, ModelDesc, MtpFront, Op, Slot, SLOTS};
+use super::{head, op_rides, pools_ride, rides, rows, unverifiable_op, Draft, Dyn, LogitRows, ModelDesc, MtpFront, Op, Slot, SLOTS};
 use crate::dev::{copy_d2d_async, Buf};
 use crate::ffi::{err, Error, Result};
 use crate::sched::{Followed, Following, ModelStep};
@@ -248,7 +248,7 @@ impl Dyn {
         }
         let Some(dr) = self.draft.as_mut() else { return err("room to follow several sequences for an engine without a draft head") };
         if dr.p.tok.bytes < 4 * rows {
-            dr.p.logits = Buf::new(dr.p.d.vocab * rows * 2)?;
+            dr.p.logits = LogitRows::new(dr.p.d.vocab, rows)?;
             (dr.p.tok, dr.p.val) = (Buf::zeroed(4 * rows)?, Buf::zeroed(4 * rows)?);
         }
         let keys = last_keys(&dr.p.d).filter(|_| !self.head_whole);
@@ -296,6 +296,15 @@ impl Dyn {
         // SAFETY: the embedding's pack; ids holds one id (0, a row of it), the slot a chunk's rows of the hidden width.
         let ok = unsafe { self.lib.rows(&e, q.ids.ptr, 1, self.big.slot(Slot::X), self.dev.stream) }.is_ok() && self.dev.sync().is_ok();
         Ok(ok.then_some(q))
+    }
+
+    /// A draft head's logits made anew with room for `rows` rows, and nothing else of it: what a room of the wrong size does is a check's.
+    #[cfg(feature = "dev")]
+    pub(crate) fn head_logits_for(&mut self, rows: usize) -> Result<()> {
+        self.dev.sync()?;
+        let Some(dr) = self.draft.as_mut() else { return err("a draft head's room for an engine without one") };
+        dr.p.logits = LogitRows::new(dr.p.d.vocab, rows)?;
+        Ok(())
     }
 
     /// Every pass of a head that is to follow a scheduler's sequences runs its rows whole (`head_whole`).
@@ -412,7 +421,15 @@ impl Dyn {
             let host = (q.host.ptr as *mut u8).add(q.src.bytes);
             std::ptr::copy_nonoverlapping(draws.as_ptr() as *const u8, host, bytes);
             crate::dev::copy_h2d_async(q.draws.ptr, host as *const _, bytes, self.dev.stream)?;
-            self.kern.draw_rows(self.dev.stream, self.big.logits.ptr, self.big.d.vocab, q.draws.ptr, draws.len(), self.big.val.ptr, self.big.tok.ptr)?;
+            self.kern.draw_rows(
+                self.dev.stream,
+                self.big.logits.at(0, rows)?,
+                self.big.d.vocab,
+                q.draws.ptr,
+                draws.len(),
+                self.big.val.ptr,
+                self.big.tok.ptr,
+            )?;
         }
         Ok(true)
     }
