@@ -6532,10 +6532,9 @@ impl Dyn {
             self.dev.sync()?;
             let mut leads = Vec::new();
             let seq = self.round_drafts(&dr, last, &mut |p| {
-                let mut row = vec![0u16; p.d.vocab];
+                let mut row = vec![0.0; p.d.vocab];
                 p.logits.read(0, &mut row)?;
-                let of = |b: &u16| f32::from_bits((*b as u32) << 16);
-                let (a, b) = row.iter().map(of).fold((f32::MIN, f32::MIN), |(a, b), x| if x > a { (x, a) } else { (a, b.max(x)) });
+                let (a, b) = row.iter().fold((f32::MIN, f32::MIN), |(a, b), &x| if x > a { (x, a) } else { (a, b.max(x)) });
                 leads.push(a - b);
                 Ok(())
             })?;
@@ -6545,6 +6544,19 @@ impl Dyn {
         });
         self.draft = Some(dr);
         r
+    }
+
+    /// `round_guesses`' guesses for the sequence in `slot`, one of several that this engine runs, whose cache holds `n` tokens: from `state`, over the keys and values its passes left.
+    #[cfg(feature = "dev")]
+    pub(crate) fn round_guesses_in(&mut self, slot: usize, n: usize, state: &[u16], last: u32) -> Result<Vec<u32>> {
+        self.select(slot)?;
+        self.set_seq_n(slot, n);
+        let Some(dr) = self.draft.as_ref() else { return err("no draft model") };
+        self.dev.sync()?;
+        // SAFETY: a state of the draft model's own width into its slot's first row, on a stream with nothing left to run, and waited for.
+        unsafe { copy_h2d_async(dr.p.slot(Slot::Hid), state.as_ptr() as *const _, state.len() * 2, self.dev.stream)? };
+        self.dev.sync()?;
+        Ok(self.round_guesses(last)?.0)
     }
 
     /// A round of the draft model whose guesses after `last` are `given`: the tokens it keeps, and the model's own behind them.

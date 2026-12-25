@@ -10,10 +10,10 @@ use std::path::Path;
 const MANY: usize = 16;
 const FEW: usize = 4;
 
-/// The drafting model in `dir` run for sixteen users and then for four by one scheduler, with given times (`Sched::heads_priced`), for on so small a model no guess is worth its row: a step of up to
-/// sixteen rows takes one time and a larger one ten, and the head's part a fifth of the sixteen users' step. So a guess never pays for sixteen, whose rounds with the head fall behind plain ones until
-/// it is left, and pays for four, for whom it has to guess again. And once more with ten times the time from the fifth row on, by which it pays for neither: then none may ride for the four, or the
-/// count would say nothing. What the choice does is checked here, not the replies. How many failed.
+/// The drafting model in `dir` run by one scheduler for four users, then for sixteen, then for four again, with given times (`Sched::heads_priced`), for on so small a model no guess is worth its row: a
+/// step of up to sixteen rows takes one time and a larger one ten, and the head's part a fifth of the sixteen users' step. So a guess pays for four and never for sixteen, whose rounds with the head
+/// fall behind plain ones until it is left: the first four are guessed for, and the last four have to be again. The same with the sixteen first. And once more with ten times the time from the fifth
+/// row on, by which it pays for neither: then none may ride for the last four, or the count would say nothing. What the choice does is checked here, not the replies. How many failed.
 pub(super) fn left_by_many_and_back_for_few(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     use crate::conv::Gen;
     let k = crate::plan::HEAD_GUESSES;
@@ -28,22 +28,29 @@ pub(super) fn left_by_many_and_back_for_few(case: &str, dir: &Path, o: &DynOpts)
         return err(format!("{case}: no scheduler's step for {MANY} sequences beside its draft head"));
     }
     let mut fails = 0;
-    for (pays, most) in [(true, MANY), (false, FEW)] {
+    for (pays, most, first) in [(true, MANY, FEW), (true, MANY, 0), (false, FEW, 0)] {
         let Some((slots, step)) = e.as_step(MANY)? else { return err(format!("{case}: no scheduler's step")) };
         let mut s = Sched::new(step, slots).keeping(false);
         s.heads_most(None);
         let step = |rows: usize| if rows <= most { 1e6 } else { 1e7 };
         s.heads_priced(step, step(MANY) / 5.0);
-        replies_of(&mut s, &asks(MANY), 0, 1)?;
-        let (left, few, many) = (!s.heads_on(MANY), s.heads_on(FEW), s.stats.drafts[1]);
-        replies_of(&mut s, &asks(FEW), 0, 2)?;
-        let guessed = s.stats.drafts[1] - many;
-        let good = left && few && (guessed > 0) == pays;
+        let mut guessed = [0; 2];
+        if first > 0 {
+            replies_of(&mut s, &asks(first), 0, 1)?;
+            guessed[0] = s.stats.drafts[1];
+        }
+        replies_of(&mut s, &asks(MANY), 0, 2)?;
+        let (left, few, before) = (!s.heads_on(MANY), s.heads_on(FEW), s.stats.drafts[1]);
+        replies_of(&mut s, &asks(FEW), 0, 3)?;
+        guessed[1] = s.stats.drafts[1] - before;
+        let good = left && few && (guessed[1] > 0) == pays && (guessed[0] > 0) == (first > 0);
         fails += !good as usize;
         println!(
-            "{} {case}: a draft head that {MANY} users' steps left ({}) guesses {guessed} tokens for the {FEW} that come after them, where a guess {} for so few{}",
+            "{} {case}: a draft head that {MANY} users' steps left ({}{}) guesses {} tokens for the {FEW} that come after them, where a guess {} for so few{}",
             if good { "PASS" } else { "FAIL" },
             if left { "it was" } else { "it was not" },
+            if first > 0 { format!("; {} guesses for {first} users before them", guessed[0]) } else { String::new() },
+            guessed[1],
             if pays { "pays" } else { "does not pay" },
             if few { "" } else { "; it was left for them too" }
         );
