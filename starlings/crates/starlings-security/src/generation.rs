@@ -86,9 +86,11 @@ impl Guard {
         let began = Instant::now();
         let mut _phase = "clock";
         let result = (|| {
-            let wall = crate::now()?;
-            _phase = "clock_lock";
+            // (the clock is read with the lock held: a thread set aside between the two would find
+            // another's later second, and take that for a clock that went back)
             let mut high = self.wall_high.lock().map_err(|_| Error::Denied)?;
+            _phase = "clock_read";
+            let wall = crate::now()?;
             _phase = "closed";
             if self.closed.load(Ordering::Acquire) {
                 return Err(Error::Expired);

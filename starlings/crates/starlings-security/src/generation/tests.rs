@@ -98,6 +98,30 @@ fn generation_first_refusal_diagnostics_are_opt_in_and_do_not_revive_channels() 
     assert_eq!(coordinator.send_record(&true), Err(Error::Expired));
 }
 
+/// Two threads check one channel as a second ends: the one that waited for the other finds a later
+/// second noted than the one it came in, and that is no clock that went back.
+#[test]
+fn a_check_that_waited_across_a_second_is_no_rollback() {
+    let f = Fixture::new();
+    let (_coordinator, worker) = f.pair();
+    let guard = &worker.guard;
+    // (from early in a second, so that the thread has come to the lock before its end)
+    let second = crate::now().unwrap();
+    while crate::now().unwrap() == second {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut high = guard.wall_high.lock().unwrap();
+    std::thread::scope(|threads| {
+        let waits = threads.spawn(|| guard.check());
+        while crate::now().unwrap() < second + 3 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        *high = crate::now().unwrap();
+        drop(high);
+        assert_eq!(waits.join().unwrap(), Ok(()));
+    });
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     authority: Authority,
