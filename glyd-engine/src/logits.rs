@@ -2747,6 +2747,32 @@ pub fn dense_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/dense_tiny_manifest.json"), out, 0x2026_1120_0000_0006, true, "plain dense model")
 }
 
+/// A small DFlash2 drafter for the model in `of` (any whose config is described), written to `out`: a block of 16 tokens over three of the model's layers,
+/// its first, a middle one and its last; two layers of 8 query and 4 key-value heads of 128 windowed to 40 positions, each row of the block reading the rows
+/// after it; convolutions of two taps in groups of 16; the choice among pairs of 16 candidates at rank 64. Its tensors are those its description names. No
+/// release's.
+pub fn block_drafter_random(of: &Path, out: &Path) -> Result<()> {
+    use crate::runtime::{config::ModelConfig, drafter};
+    let (d, _) = crate::runtime::describe::describe_dir(of)?;
+    // (a layer is a mixer's block and its feed-forward's)
+    let target = drafter::Target { hidden: d.desc.hidden, vocab: d.desc.vocab, layers: d.desc.blocks.len() / 2 };
+    let mut layers = vec![0, target.layers / 2, target.layers.saturating_sub(1)];
+    layers.dedup();
+    let config = json!({
+        "architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": target.hidden, "intermediate_size": 2 * target.hidden,
+        "num_hidden_layers": 2, "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 128, "rms_norm_eps": 1e-6, "hidden_act": "silu",
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}, "vocab_size": target.vocab, "max_position_embeddings": 40960,
+        "attention_bias": false, "tie_word_embeddings": false, "is_causal": false, "num_target_layers": target.layers,
+        "sliding_window": 40, "use_sliding_window": true, "max_window_layers": 2, "layer_types": ["sliding_attention", "sliding_attention"],
+        "dflash_config": {"block_size": 16, "mask_token_id": target.vocab - 1, "target_layer_ids": layers, "conv_kernel_size": 2, "conv_group_size": 16,
+            "selector_rank": 64, "selector_top_k": 16},
+    });
+    let shapes = drafter::describe_drafter(&ModelConfig::from_value(&config)?, target, None)?.shapes;
+    let tensors: Vec<Value> = shapes.iter().map(|(n, s)| json!([n, "BF16", s])).collect();
+    let manifest = json!({"config": serde_json::to_string_pretty(&config).unwrap_or_default(), "tensors": tensors});
+    manifest_random(&manifest.to_string(), out, 0x2026_1225_0000_0016, true, "block draft model")
+}
+
 /// Domyn Edge's small model (the plain dense kind with a norm after each block as well as before it, queries normed with no weight and keys with one: four
 /// layers, the first and last over the whole context with heads of 256 and no positions, the two between windowed to 9 positions with heads of 64 and rotary
 /// positions; 8 query and 4 key-value heads, a vocabulary of 4096): the family's case, no release's.
@@ -4864,6 +4890,14 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             (0..n).map(|_| (u01() * 15.0 + 1.0).ln() as f32).collect()
         } else if name.ends_with("dt_bias") {
             (0..n).map(|_| (gauss(&mut u01) + dt_bias) as f32).collect()
+        } else if name.ends_with("_conv.base_kernel") {
+            // (a block drafter's convolutions, [their two sides, taps, channels]: a row's own tap about 1, so that its values lead, and the rows' before it a
+            // quarter)
+            let taps = shape[1] as usize;
+            (0..n).map(|i| (gauss(&mut u01) * 0.25 + if (i / cols) % taps == 0 { 1.0 } else { 0.0 }) as f32).collect()
+        } else if name.ends_with("_conv.kernel_projection.weight") {
+            // (and what a row's own input adds to its taps, a quarter too)
+            (0..n).map(|_| (gauss(&mut u01) * 0.25 / (cols as f64).sqrt()) as f32).collect()
         } else if name.contains("conv1d") || name.ends_with(".conv.conv.weight") || name.ends_with(".conv.spatial_conv.weight") {
             // (a convolution's taps a channel: a linear attention's, Mamba-2's, the gated short convolution's, a vision tower's over its grid)
             (0..n).map(|_| (gauss(&mut u01) * 0.4) as f32).collect()

@@ -59,6 +59,22 @@ pub fn is_block_drafter(c: &ModelConfig) -> bool {
     CLASSES.contains(&c.arch.as_str())
 }
 
+/// The description of the drafter in `dir`, for the model `target`, from its config and its checkpoint's headers: every tensor it reads is there, at the
+/// shape the config makes.
+pub fn drafter_in(dir: &std::path::Path, target: Target) -> Result<Drafter> {
+    let label = dir.join("config.json").display().to_string();
+    let have = names::index_names(dir)?;
+    let d = describe_drafter(&ModelConfig::load(dir)?, target, Some(&have)).map_err(|e| e.context(&label))?;
+    let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+    for (name, shape) in &d.shapes {
+        let held = ck.get(name).map(|(_, t)| t.shape.iter().map(|&n| n as usize).collect::<Vec<_>>());
+        if held.as_ref() != Some(shape) {
+            return err(format!("{label}: the draft model's tensor {name} is {held:?} in its files, where its config makes it {shape:?}"));
+        }
+    }
+    Ok(d)
+}
+
 /// The description of the drafter whose config is `c`, for the model `target`. `have`: the checkpoint's tensor names, where they are known: a release may
 /// name the context's product and norm as an encoder's (`encoder.fc`, `encoder.output_norm_enc`) and its first layer `midlayer`.
 pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<String>>) -> Result<Drafter> {
@@ -496,5 +512,43 @@ mod tests {
         assert_eq!((d.names(), d.shapes["encoder.fc.weight"].clone()), (have.clone(), vec![32, 96]));
         assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), have);
         assert_eq!(describe_drafter(&c, target(32, 61, 6), Some(&plain.names())).unwrap().names(), plain.names());
+    }
+
+    /// The checks' small random drafter opens from its files beside the model it was drawn for, and drafts on the reference: not one token over and over, and
+    /// other ones after another context. Files of another shape than its config makes are refused by the tensor's name.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_small_random_drafter_opens_and_drafts() {
+        let dir = std::env::temp_dir().join(format!("glyd-block-drafter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (model, own) = (dir.join("model"), dir.join("drafter"));
+        crate::logits::dense_random(&model).unwrap_or_else(|e| panic!("{}", e.msg));
+        crate::logits::block_drafter_random(&model, &own).unwrap_or_else(|e| panic!("{}", e.msg));
+        let t = target(1024, 4096, 4);
+        let d = drafter_in(&own, t).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((d.form().block, d.form().guesses(), d.form().targets.clone()), (16, 15, vec![0, 2, 3]));
+        let (of, ck) = (glyd_gpu::safetensors::Checkpoint::open(&model).unwrap(), glyd_gpu::safetensors::Checkpoint::open(&own).unwrap());
+        let read = |ck: &glyd_gpu::safetensors::Checkpoint, n: &str| {
+            let shape: Vec<usize> = ck.get(n)?.1.shape.iter().map(|&x| x as usize).collect();
+            let mut v = vec![0u16; shape.iter().product()];
+            ck.read_bf16(n, &mut v).ok()?;
+            Some((shape, v.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect::<Vec<f32>>()))
+        };
+        let table = |n: &str| read(&of, n).unwrap_or_else(|| panic!("no {n}")).1;
+        let (embed, head) = (table("model.embed_tokens.weight"), table("lm_head.weight"));
+        let draft = |seed: &str| {
+            let context: Vec<Vec<f32>> = fill(seed, 5 * 3 * 1024, -1.0, 1.0).chunks(3 * 1024).map(<[f32]>::to_vec).collect();
+            let mut r = RefDSpark::apart(&d, &|n: &str| read(&ck, n)).unwrap_or_else(|e| panic!("{}", e.msg));
+            r.draft(&context, 17, &embed, &head).unwrap_or_else(|e| panic!("{}", e.msg)).tokens
+        };
+        let (a, b) = (draft("one"), draft("another"));
+        assert_eq!((a.len(), b.len()), (15, 15));
+        assert!(a.iter().collect::<BTreeSet<_>>().len() > 4, "{a:?}");
+        assert_ne!(a, b);
+        let config = std::fs::read_to_string(own.join("config.json")).unwrap();
+        std::fs::write(own.join("config.json"), config.replace("\"selector_rank\": 64", "\"selector_rank\": 32")).unwrap();
+        let e = drafter_in(&own, t).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("candidate_selector.") && e.contains("where its config makes it"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
