@@ -1471,10 +1471,10 @@ index 0bf3bf4a..aa1cecda 100644
    setBody(stack)
    if (url.toString().length <= MAX_URL_LENGTH) return url
 diff --git a/packages/tui/src/component/logo.tsx b/packages/tui/src/component/logo.tsx
-index db9df11f..e6fabf55 100644
+index db9df11f..b7219d69 100644
 --- a/packages/tui/src/component/logo.tsx
 +++ b/packages/tui/src/component/logo.tsx
-@@ -1,79 +1,75 @@
+@@ -1,79 +1,74 @@
 -import { RGBA, TextAttributes } from "@opentui/core"
 -import { For, type JSX } from "solid-js"
 +import { CliRenderEvents, RGBA, TextAttributes } from "@opentui/core"
@@ -1485,7 +1485,7 @@ index db9df11f..e6fabf55 100644
 -import { tint } from "../theme/color"
 -import { go, logo } from "../logo"
 +import { useTheme, useThemes } from "../context/theme"
-+import { code, few, glyd, icon, lines, paints, small, whole, type Art, type Paint } from "../glyd-logo"
++import { code, few, glyd, lines, paints, small, whole, type Art, type Paint } from "../glyd-logo"
 +
 +function Drawn(props: { art: Art; paint: Paint; ground: RGBA; soft: boolean }) {
 +  return (
@@ -1563,7 +1563,6 @@ index db9df11f..e6fabf55 100644
 +  const ground = () => (theme.background.base.a > 0 ? theme.background.base : RGBA.fromHex(light() ? "#ffffff" : "#000000"))
 +  const mark = (): { art: Art; paint: Paint } | undefined => {
 +    const { width, height } = dimensions()
-+    if (process.env.GLYD_CODE_LOGO === "icon" && height >= 31 && width >= 94) return { art: icon, paint: colours().icon }
 +    if (height >= 32 && width >= 85) return { art: whole, paint: paint().mark }
 +    if (height >= 24 && width >= 78) return { art: small, paint: paint().mark }
 +    return undefined
