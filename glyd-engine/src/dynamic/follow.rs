@@ -968,12 +968,19 @@ pub fn speed(a: &crate::args::Args) -> Result<()> {
             println!("round {round}, {}: loaded in {:.1} s", if head { "with the head" } else { "plain steps" }, t0.elapsed().as_secs_f64());
             for (i, l) in loads.iter().enumerate() {
                 for &k in if head { &ks[..] } else { &[0] } {
+                    // (GLYD_PROF=1: each run with its own profile under it)
+                    if super::prof::on() {
+                        super::prof::snapshot(true);
+                    }
                     let r = run(&mut e, l, k, false)?;
                     let plain = said.entry((i, 0)).or_insert_with(|| r.replies.clone());
                     let same = r.replies.iter().zip(plain).filter(|(a, b)| a == b).count();
                     println!("{}, {} users, {}: {}; {same} of {} replies the plain ones", l.0, l.1, named(k), r.line(), l.1);
                     if tokens > PART && k != 0 && k != READ {
                         r.parts.iter().for_each(|p| println!("     {p}"));
+                    }
+                    if super::prof::on() {
+                        print!("{}", super::prof::text(&super::prof::snapshot(true)));
                     }
                     runs.entry((i, k)).or_default().push((r.rate, r.first, r.drafts[2] as f64 / r.drafts[1].max(1) as f64));
                     said.entry((i, k)).or_insert(r.replies);
