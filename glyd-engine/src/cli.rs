@@ -2231,8 +2231,10 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                 // (the step watchdog's bound: the operator's, else sized where the engine runs from the longest pass a round may hold)
                 crate::runtime::context::Context::current().watch.set_operator(watchdog_of(a).unwrap_or(None));
                 let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
-                if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
-                    ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));
+                match (sched.host_tier_state(), a.has("kv-host-memory")) {
+                    ((false, Some(why)), true) => ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}.")),
+                    ((true, _), _) => ui.borrow_mut().line(&crate::runtime::context::Context::current().figures.kv_host.line()),
+                    _ => {}
                 }
                 if let Some(k) = kept.take() {
                     sched.take_in(k);
