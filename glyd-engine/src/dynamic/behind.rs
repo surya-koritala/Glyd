@@ -437,7 +437,7 @@ impl Dyn {
                 self.lib.rows(&e, at.ids, asked as i64, self.big.slot(Slot::X), s)?;
                 self.queued_pass(dr, at, &seqs[..asked], (at.pos_of(!early as usize), at.pos_of(0)))?;
                 let left = Left::First(dr.p.slot(head::left(&dr.p.d, asked, &(0..asked).collect::<Vec<_>>(), false).0));
-                self.later_passes(dr, at, &seqs, left)?;
+                self.later_passes(dr, at, &seqs, (asked, left))?;
             }
         } else {
             copy_d2d_async(hid, from, n * w, s)?;
@@ -469,7 +469,7 @@ impl Dyn {
                 Some(_) => Left::First(dr.p.slot(head::left(&dr.p.d, n, &(0..asked).collect::<Vec<_>>(), true).0)),
                 None => Left::Named(dr.p.slot(head::left(&dr.p.d, n, &(0..n).collect::<Vec<_>>(), false).0)),
             };
-            self.later_passes(dr, at, &seqs, left)?;
+            self.later_passes(dr, at, &seqs, (if last.is_some() { asked } else { n }, left))?;
         }
         let Some(q) = self.follows.as_mut().and_then(|f| f.queue.as_mut()) else { return err("a draft head's queue gone while it was used") };
         copy_d2h_async(q.host(q.back_at(), 1).as_mut_ptr() as *mut _, at.pairs, 4 * q.rows * Queue::back(deep), s)?;
@@ -494,11 +494,11 @@ impl Dyn {
     }
 
     /// The passes after the head's first over `seqs`, those that want the most first: each reads its tokens where the pass before chose them and goes on from the states it left (`left`), and its
-    /// guesses are kept in their list.
+    /// guesses are kept in their list. `first`: the rows the first pass made guesses at.
     ///
     /// # Safety
     /// The first pass is queued on the engine's stream, its guesses in the head's tokens; the lists hold what `kept_rows` makes.
-    unsafe fn later_passes(&mut self, dr: &Draft, at: Lists, seqs: &[Asked], mut left: Left) -> Result<()> {
+    unsafe fn later_passes(&mut self, dr: &Draft, at: Lists, seqs: &[Asked], (first, mut left): (usize, Left)) -> Result<()> {
         let (s, w, hid) = (self.dev.stream, dr.p.d.width(Slot::Hid) * 2, dr.p.slot(Slot::Hid));
         let Some(e) = self.big.mats[self.big.d.embed].packed_opt().map(|p| p.pack) else { return err("the embedding is not packed") };
         let (one_place, early) = (head::reads_rings(&dr.p.d), self.follows.as_ref().is_some_and(|f| f.asks_early()));
@@ -507,12 +507,18 @@ impl Dyn {
         let astray = self.follows.as_ref().and_then(|f| f.queue.as_ref()).is_some_and(|q| q.plant == Some(Plant::Astray));
         #[cfg(not(feature = "dev"))]
         let astray = false;
+        // (for the replies that draw: a sequence's first row alone has a place the host knows, from which each pass counts on to the one it guesses at. The passes before these have run)
+        let drawn = self.lay_draws(&seqs.iter().take(wanted(0)).enumerate().map(|(i, a)| (a.slot, a.pos + 2, i)).collect::<Vec<_>>())?;
         for d in 0.. {
             let (made, n) = (wanted(d), wanted(d + 1));
             if made == 0 {
                 break;
             }
-            let from = if let Left::Named(_) = left { at.from } else { at.own };
+            // (the first pass may have made a guess at every row of the step)
+            let (from, rows) = if let Left::Named(_) = left { (at.from, first) } else { (at.own, made) };
+            if let Some(laid) = drawn {
+                self.draw_laid(dr, laid, super::drawn::Places { rows: from, pos: at.pos_of(0), guess: d }, made, (0, rows))?;
+            }
             self.kern.step_ids(s, from, dr.p.tok.ptr, at.ids, at.guesses_of(d), made)?;
             // (the rows of a pass whose chances nobody makes: the list keeps the zeros it was made with)
             match self.sums_at(0, dr.p.tok.bytes / 4) {
@@ -569,7 +575,7 @@ impl Dyn {
         }
         copy_h2d_async(at.slots, up.as_ptr() as *const _, 4 * r, s)?;
         copy_h2d_async(at.pairs, back.as_ptr() as *const _, 4 * back.len(), s)?;
-        self.later_passes(dr, at, &asked, Left::Named(dr.p.slot(left.0)))?;
+        self.later_passes(dr, at, &asked, (asked.len(), Left::Named(dr.p.slot(left.0))))?;
         let Some(q) = self.follows.as_ref().and_then(|f| f.queue.as_ref()) else { return err("a draft head's queue gone while it was used") };
         copy_d2h_async(q.host(q.back_at(), 1).as_mut_ptr() as *mut _, at.pairs, 4 * r * Queue::back(deep), s)?;
         self.dev.sync()?;

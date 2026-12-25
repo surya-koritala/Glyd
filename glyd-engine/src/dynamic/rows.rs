@@ -1514,6 +1514,7 @@ impl HeadRoom {
         let blocks = super::block::front(head).is_some();
         // (the states of a chunk twice: those the pass moves, which a head of the model's streams needs no copy of, and those read later. Of a block draft model, those the model leaves for it and those read later)
         let states = head.width(super::Slot::Hid) * (1 + (blocks || super::head::state(head) == super::Slot::H) as usize);
+        let each = if blocks { super::block::guesses_beside(model, head) } else { crate::plan::HEAD_GUESSES };
         HeadRoom {
             chunk: ((width(true) + states) * chunk * 2) as u64,
             few: width(false),
@@ -1523,9 +1524,9 @@ impl HeadRoom {
             block: super::block::pass_rows(head, 0),
             most: guess_rows(model, blocks).min(chunk),
             heads: head_rows(blocks),
-            // (the slot and the position: `follow::Follows`)
-            row: if blocks { super::block::row_bytes(head) } else { 8 },
-            each: if blocks { super::block::guesses_beside(model, head) } else { crate::plan::HEAD_GUESSES },
+            // (the slot and the position: `follow::Follows`; and what a guess for a reply that draws is drawn with)
+            row: (if blocks { super::block::row_bytes(head) } else { 8 }) + super::drawn::row_bytes(head, each),
+            each,
             tokens: chunk,
         }
     }
@@ -2171,7 +2172,8 @@ impl Dyn {
         let [(rows, _), _] = self.step_room(users);
         // (what the model leaves for a block draft model's context, and that one's choice among pairs)
         let blocks = if self.head_in_blocks() { self.chunk * self.big.d.width(super::Slot::Blk) * 2 } else { 0 };
-        let made = dr.p.slots.iter().map(|b| b.bytes).sum::<usize>() + dr.p.logits.bytes() + f.held() + blocks + self.kblock.as_ref().map_or(0, |k| k.bytes());
+        let chosen = self.kblock.as_ref().map_or(0, |k| k.bytes()) + self.drawn.as_ref().map_or(0, |x| x.bytes());
+        let made = dr.p.slots.iter().map(|b| b.bytes).sum::<usize>() + dr.p.logits.bytes() + f.held() + blocks + chosen;
         let counted = steps.rows_bytes(step_rows(users, Some(steps.guesses)), steps.splits(self.ctx), false);
         Some((
             made as u64 + rows,
@@ -5146,6 +5148,9 @@ impl ModelStep for Dyn {
     }
     fn draw_rows(&mut self, draws: Vec<Option<crate::sampler::Draw>>) {
         self.row_draws = draws;
+    }
+    fn guess_draws(&mut self, of: Vec<(i32, crate::sampler::GuessDraws)>) {
+        self.tell_draws(of)
     }
     /// An expert cache's end of a step owed for QUIET_EVERY steps launched ahead (`land_step`): the next step is launched after this one lands.
     fn quiet(&self) -> bool {

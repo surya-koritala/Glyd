@@ -817,6 +817,9 @@ pub trait ModelStep {
     }
     /// What the draft head does with the rows of the step launched next.
     fn following(&mut self, _how: Following) {}
+    /// What the draft head's guesses for the replies that draw are drawn with, by their slots (`sampler::GuessDraws`), in place of what was said before: before the step launched next where the head's passes
+    /// are queued behind it (`Following::Behind`), and before each `follow`. The guesses of a slot that is not named are the head's likeliest tokens. A step may leave it: any guess leaves the reply as it is.
+    fn guess_draws(&mut self, _of: Vec<(i32, crate::sampler::GuessDraws)>) {}
     /// What the draws of the rows the next `decode`, `prefill_many` or `round` samples put on their rows (one for each, in order; None: nothing, `Sampler::proc`), for a backend
     /// that makes the sampler's candidates on the GPU: of the row each draw sees, the changes put on it there first (`processed`), so that no row is read for them.
     fn procs(&mut self, _procs: Vec<Option<crate::sampler::Proc>>) {}
@@ -1409,6 +1412,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn following(&mut self, how: Following) {
         (**self).following(how)
+    }
+    fn guess_draws(&mut self, of: Vec<(i32, crate::sampler::GuessDraws)>) {
+        (**self).guess_draws(of)
     }
     fn procs(&mut self, procs: Vec<Option<crate::sampler::Proc>>) {
         (**self).procs(procs)
@@ -6407,6 +6413,15 @@ impl<B: ModelStep> Sched<B> {
             true => Following::Landed,
         };
         self.tell_following(how);
+        if self.heads > 0 {
+            // (a guess behind row `j` of a sequence is of the token after the one that row chooses, by the draw after that row's: which of its rows is the last kept the step finds by itself)
+            let of = |r: &Riding| {
+                let s = at(&self.active, r.id).map(|i| &self.active[i]).filter(|s| how == Following::Behind && !s.greedy)?;
+                Some((*s.pages.first()?, s.sampler.guess_draws(s.done + 2, 1, r.run + self.heads)?))
+            };
+            let told = plan.rows.iter().filter_map(of).filter(|_| crate::dynamic::guesses_drawn()).collect();
+            self.be.guess_draws(told);
+        }
         // (what each sampled row asks of the step beside its token: its candidates (of the row its draw sees where the request changes it: what is put on it, `procs`), and the total
         // of that row's weights a draw with no top-k takes, or the model's row's sum of exponentials for log-probabilities)
         let (mut procs, mut asks) = (Vec::with_capacity(sampled.len()), Vec::with_capacity(sampled.len()));
@@ -6784,6 +6799,13 @@ impl<B: ModelStep> Sched<B> {
             // (what was queued behind the step for sequences that are gone runs to its end before their room is given back)
             return self.be.follow(&seqs).map(drop);
         }
+        // (the guesses for a reply that draws are of the tokens behind its last, by the draws it makes next)
+        let drawn = |q: &Followed, id: u64| {
+            let s = self.active.iter().find(|s| s.id == id).filter(|s| q.guesses > 0 && !s.greedy)?;
+            Some((q.slot, s.sampler.guess_draws(q.pos + q.next.len() + 1, 0, q.guesses)?))
+        };
+        let told = seqs.iter().zip(&ids).filter_map(|(q, &id)| drawn(q, id)).filter(|_| crate::dynamic::guesses_drawn()).collect();
+        self.be.guess_draws(told);
         let t = std::time::Instant::now();
         let guessed = self.be.follow(&seqs)?;
         let mut sure = self.be.follow_sure();
@@ -8492,6 +8514,28 @@ pub(crate) mod tests {
         assert!(draws.2 > 60, "{} tokens drawn by the steps", draws.2);
         assert_eq!(draws.0, served(&own, 0, false, false, false).0);
         assert_ne!(draws.0, dropped.0, "a step that drops its draws gives the same replies");
+    }
+
+    /// The guesses for a reply that draws are drawn too, each with the number that the model's own draw of its token takes: of a head whose rows are the model's own, all of them are the tokens drawn, where
+    /// of its likeliest tokens a good part is not; each number is said the same before a step and after it; and the replies are those with no guesses. A number that belongs to the token after is seen.
+    #[test]
+    fn a_drawn_reply_is_guessed_by_its_own_draws() {
+        // (this made-up model's second token weighs a third of its first here, and no other is drawn)
+        let params = |k: u64| Params { temperature: 5.0, top_k: 2, seed: 70 + k, ..Params::default() };
+        let served = |head: usize, knows: bool, off: usize| {
+            let mut f = riding(4, 1024, 64, 32);
+            (f.head, f.own_draws, f.head_knows, f.numbers_off) = (head, true, knows, off);
+            let mut s = Sched::new(f, 4);
+            s.heads_most((head > 0).then_some(head));
+            let rx: Vec<_> = (0..4).map(|k| add_reply(&mut s, prompt(k as u32 + 3, 9 + 5 * k), Reply { params: params(k as u64), ..reply(150) })).collect();
+            run(&mut s);
+            let [_, run, kept] = s.stats.drafts;
+            (rx.iter().map(collect).collect::<Vec<_>>(), kept as f32 / run.max(1) as f32, s.be.drawn_guesses)
+        };
+        let (plain, drawn, off) = (served(0, true, 0), served(3, true, 0), served(3, true, 1));
+        assert_eq!((&plain.0, &plain.0), (&drawn.0, &off.0));
+        assert!(drawn.2 > 300 && drawn.1 == 1.0, "{} guesses drawn, {} of those that ran kept", drawn.2, drawn.1);
+        assert!(off.1 < 0.8, "{} of the guesses drawn with another token's number kept", off.1);
     }
 
     /// A draft head's guesses are run where they pay: with rows that cost nothing next to a step every sequence has them; with rows as dear as steps none is run, and once a sequence's were worth
@@ -11656,6 +11700,14 @@ pub(crate) mod tests {
         /// A fault: it drops the draws asked of it, each row's token its largest logit's.
         pub drops_draws: bool,
         pub made_draws: usize,
+        /// Its draft head has the model's own rows, so that no guess of its is wrong but for the draws, and draws its guesses for the replies that draw as the executor's does (`ModelStep::guess_draws`,
+        /// `sampler::emu::guess_of`); what it was told last, and the number of each token of a slot's sequence, which every telling has to agree on.
+        pub head_knows: bool,
+        pub guess_told: Vec<(i32, crate::sampler::GuessDraws)>,
+        pub numbers: std::collections::HashMap<(i32, usize), u64>,
+        pub drawn_guesses: usize,
+        /// A fault: each guess is drawn with the number of the token so many after its own (0: none).
+        pub numbers_off: usize,
     }
 
     impl SlotFake {
@@ -11803,6 +11855,11 @@ pub(crate) mod tests {
                 to_draw: Vec::new(),
                 drops_draws: false,
                 made_draws: 0,
+                head_knows: false,
+                guess_told: Vec::new(),
+                numbers: Default::default(),
+                drawn_guesses: 0,
+                numbers_off: 0,
                 says: None,
             }
         }
@@ -12183,9 +12240,18 @@ pub(crate) mod tests {
                 let mut read = self.rooms[slot][..n].to_vec();
                 read.extend(q.next.last());
                 let mut toks = Vec::new();
-                for _ in 0..q.guesses {
+                let told = self.guess_told.iter().find(|t| t.0 == q.slot).map(|t| t.1.clone()).filter(|_| self.head_knows);
+                for g in 0..q.guesses {
                     self.guessed += 1;
-                    let t = echo_of(&read) + (self.guessed % 3 == 0) as u32;
+                    let number = told.as_ref().and_then(|d| Some((d, *d.points.get((n + 1 + g + self.numbers_off).checked_sub(d.from)?)?)));
+                    self.drawn_guesses += number.is_some() as usize;
+                    let t = match number {
+                        Some((d, point)) => {
+                            let (list, at) = crate::sampler::emu::guess_of(&row_of(echo_of(&read)), &d.ask(0, 1.0), point);
+                            list[at].0
+                        }
+                        None => echo_of(&read) + (self.guessed % 3 == 0 && !self.head_knows) as u32,
+                    };
                     read.push(t);
                     toks.push(t);
                 }
@@ -12271,6 +12337,15 @@ pub(crate) mod tests {
         fn draw_rows(&mut self, draws: Vec<Option<crate::sampler::Draw>>) {
             self.to_draw = if self.drops_draws { Vec::new() } else { draws };
         }
+        fn guess_draws(&mut self, of: Vec<(i32, crate::sampler::GuessDraws)>) {
+            for (slot, d) in &of {
+                for (at, &point) in (d.from..).zip(&d.points) {
+                    let was = *self.numbers.entry((*slot, at)).or_insert(point);
+                    assert_eq!(was, point, "slot {slot}: the token at {at} has another number than it was told with before");
+                }
+            }
+            self.guess_told = of;
+        }
         fn abandon(&mut self) {
             self.abandoned += self.out.len();
             self.out.clear();
@@ -12297,6 +12372,7 @@ pub(crate) mod tests {
         fn release(&mut self, pages: &[i32]) -> Result<()> {
             for &p in pages {
                 self.rooms[p as usize].clear();
+                self.numbers.retain(|k, _| k.0 != p);
                 self.adapter_of[p as usize] = 0;
                 self.base_last[p as usize] = 0;
                 self.held[p as usize] = 0;

@@ -844,11 +844,11 @@ impl Dyn {
     }
 
     /// The tokens of the `rows` guessing rows of a pass of the drafter `dr` from its row `at` on, whose logits are its rows' from `out` on: each its candidate of the best score
-    /// after the token chosen before it, `last` before the first (`Pairs`), into `Part::tok`.
+    /// after the token chosen before it, `last` before the first (`Pairs`), into `Part::tok`; or drawn by those scores, where `drawn` has the ask of the sequence and the numbers (`Dyn::lay_draws`).
     ///
     /// # Safety
     /// The pass's rows are in the drafter's slots, their logits in its room, and their work is queued on the engine's stream.
-    unsafe fn block_pairs(&self, dr: &Draft, p: &Pairs, last: u32, (at, out, rows): (usize, usize, usize)) -> Result<()> {
+    unsafe fn block_pairs(&self, dr: &Draft, p: &Pairs, last: u32, (at, out, rows): (usize, usize, usize), drawn: (u64, u64)) -> Result<()> {
         let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
         let (Some(super::Mat::Dense(before, ..)), Some(super::Mat::Dense(after, ..))) = (dr.p.mats.get(p.before), dr.p.mats.get(p.after)) else {
             return err(format!("{WHAT}: its tables of pairs are not held as they are"));
@@ -875,6 +875,7 @@ impl Dyn {
             last,
             rows,
             (dr.p.tok.ptr + 4 * out as u64, kb.scores.ptr + (4 * out * p.pick.top) as u64, self.sums_at(out, rows)),
+            drawn,
         )
     }
 
@@ -946,6 +947,8 @@ impl Dyn {
         self.parts.clear();
         r?;
         let mut out = vec![Vec::new(); seqs.len()];
+        // (guess `g` of a sequence is of the token so far behind those it has)
+        let token_of = |q: &crate::sched::Followed, g: usize| q.pos + q.next.len() + 1 + g;
         if asks.is_empty() {
             self.gap_end()?;
             self.dev.sync()?;
@@ -996,11 +999,18 @@ impl Dyn {
             r?;
             if let Some(p) = pairs {
                 // (the guessing rows are the pass's last now, each sequence's after those of the one before it: `logits_pass`)
+                let firsts: Vec<(usize, usize, usize)> =
+                    some.iter().enumerate().map(|(j, &(i, _))| (seqs[i].slot as usize, token_of(&seqs[i], 0), j)).collect();
+                let laid = self.lay_draws(&firsts)?;
                 let mut at = 0;
-                for &(i, k) in some {
-                    self.block_pairs(dr, &p, seqs[i].next[seqs[i].next.len() - 1], (nb - asked + at, at, k))?;
+                for (j, &(i, k)) in some.iter().enumerate() {
+                    self.block_pairs(dr, &p, seqs[i].next[seqs[i].next.len() - 1], (nb - asked + at, at, k), laid.map_or((0, 0), |l| l.of(j)))?;
                     at += k;
                 }
+            } else {
+                let of = |&(i, k): &(usize, usize)| (0..k).map(move |g| (seqs[i].slot as usize, token_of(&seqs[i], g)));
+                let guesses: Vec<(usize, usize, usize)> = some.iter().flat_map(of).enumerate().map(|(row, (slot, token))| (slot, token, row)).collect();
+                self.draw_guesses(dr, &guesses, 0)?;
             }
             self.mark("draft head: the blocks' tokens")?;
             self.dev.sync()?;
@@ -1086,8 +1096,12 @@ impl Dyn {
             let r = self.forward(&dr.p, block, (self.pos.ptr, self.pos.ptr + 4 * block as u64), rows);
             self.both.set(false);
             r?;
-            if let Some(p) = pairs {
-                self.block_pairs(dr, &p, last, (first, 0, rows))?;
+            match pairs {
+                Some(p) => {
+                    let laid = self.lay_draws(&[(self.seq, n0 + 1, 0)])?;
+                    self.block_pairs(dr, &p, last, (first, 0, rows), laid.map_or((0, 0), |l| l.of(0)))?;
+                }
+                None => self.draw_guesses(dr, &(0..rows).map(|g| (self.seq, n0 + 1 + g, g)).collect::<Vec<_>>(), 0)?,
             }
             copy_d2h_async(self.host.ptr, dr.p.tok.ptr, 4 * rows, s)?;
         }

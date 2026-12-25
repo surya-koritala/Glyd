@@ -502,7 +502,9 @@ from the host's tokens and step N's head (`tok`, the argmax), and the library's 
 bit for bit the rows `unpack` gives. A draw that turns on its own row alone (a temperature, top-k, top-p and min-p: `Params::drawn_by_the_step`) is made by the step
 (`ModelStep::draw_rows`, kernel `draw_rows`) from the generator's next number (`sampler::Draw`), seed for seed the host's token: the row's tokens are counted into 256 bins by how
 far below the largest they lie, those of the first bins that hold at most 1,024 tokens are sorted, and the top-k's, the top-p's and the draw's place are read off
-their sums; a place past them is found by narrowing the tokens left, 64 bins at a time. A step's logits are floats from the head's product on: neither the product, nor
+their sums; a place past them is found by narrowing the tokens left, 64 bins at a time. What a draft head or a draft model guesses for such a request is drawn
+the same way behind its pass (`ModelStep::guess_draws`, kernel `guess_rows`): among the 64 largest logits of its row, with the number that the step's draw of
+that token takes, so that the two are one token the more often the nearer the two rows are. A step's logits are floats from the head's product on: neither the product, nor
 the multiplier, the soft-cap or a correction after it, is rounded to bf16. A step with any other draw, or that asks for log-probabilities, lands before
 the next is launched: its draws are made on the host from what the GPU made of its rows; its candidates (the 64 largest logits a row, `top`) and the total of a draw's weights
 or a row's log-sum-exp (`Sum`) are queued with the step and copied back with its samples (`ModelStep::draws`), so a draw whose cut and

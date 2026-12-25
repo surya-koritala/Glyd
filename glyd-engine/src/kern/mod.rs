@@ -167,6 +167,7 @@ pub struct Kern {
     draw_tokens: crate::kt::draw_tokens,
     draw_weight_sums: crate::kt::draw_weight_sums,
     draw_rows: crate::kt::draw_rows,
+    guess_rows: crate::kt::guess_rows,
     kv12_rows: crate::kt::kv12_rows,
     row_tables: crate::kt::row_tables,
     swap_copy: crate::kt::swap_copy,
@@ -209,6 +210,7 @@ impl Kern {
             draw_tokens: dev.typed()?,
             draw_weight_sums: dev.typed()?,
             draw_rows: dev.typed()?,
+            guess_rows: dev.typed()?,
             kv12_rows: dev.typed()?,
             row_tables: dev.typed()?,
             swap_copy: dev.typed()?,
@@ -668,6 +670,29 @@ impl Kern {
             return crate::ffi::err(format!("the draws of {n} rows of {v} logits: not supported"));
         }
         launch!(self.draw_rows, [n as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, draws, maxv, tok)
+    }
+
+    /// The guesses of `n` sequences drawn behind a pass of a drafter (the guess_rows kernel): each at the row that `src` names as `step_ids` reads it (0: sequence i's is row i), among the row's candidates
+    /// `cand` and `val` (`topk_rows`), by its ask (`asks`, a `sampler::GuessAsk` each) with the number in `points` that is for the token `guess` + 2 after its position in `pos` (0: for its first number's).
+    /// Into `tok`, in the place of the row's largest, and `sums` (f64; 0: not kept) 1 over the guess's share of what it was drawn from.
+    ///
+    /// # Safety
+    /// The lists hold n sequences on the device and the numbers their asks name; `cand` and `val` `TOPK` for every row named, `tok` and `sums` a value.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn guess_rows(
+        &self,
+        s: Stream,
+        (cand, val): (u64, u64),
+        src: u64,
+        (asks, points): (u64, u64),
+        (pos, guess): (u64, usize),
+        n: usize,
+        (tok, sums): (u64, u64),
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        launch!(self.guess_rows, [n as u32, 1, 1], [TOPK as u32, 1, 1], s; cand, val, src, asks, points, pos, guess as i32, tok, sums)
     }
 
     /// A query's bins of the row of `v` at `row` (floats: logits, or W's), into `out` (`DRAW_BINS_BYTES`: 256 counts, u32, then 256 weights, least and greatest keys, u64).

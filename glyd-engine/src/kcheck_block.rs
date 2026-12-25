@@ -104,7 +104,7 @@ fn pairs(
         kern.topk_rows(dev.stream, gl.ptr, vocab as i32, rows as u32, cand.ptr, val.ptr)?;
         let from = if plant { last + 1 } else { last };
         let state = if p.state { gh.ptr } else { 0 };
-        k.pairs(dev.stream, &p, (cand.ptr, val.ptr), state, (gb.ptr, ga.ptr, vocab), from, rows, (out.ptr, scores.ptr, sums.ptr))?;
+        k.pairs(dev.stream, &p, (cand.ptr, val.ptr), state, (gb.ptr, ga.ptr, vocab), from, rows, (out.ptr, scores.ptr, sums.ptr), (0, 0))?;
     }
     dev.sync()?;
     let (mut gt, mut gs, mut gc, mut sum) = (vec![0i32; rows], vec![0f32; rows * p.top], vec![0i32; rows * TOPK], vec![0f64; rows]);
@@ -138,6 +138,54 @@ fn pairs(
     }
     // (a score of a token that is no candidate is minus infinity in the reference, so a candidate list that is not its own fails above)
     Ok((worst, same, moved, far))
+}
+
+/// The same choice for replies that draw: each row's token drawn among its candidates by their scores, whose row is the kernel's own, with the number of its place (`sampler::emu::guess_of`): how many
+/// tokens or sums are others than the host's, of how many. A row past the numbers takes its best score.
+fn drawn(dev: &Dev, kern: &Kern, k: &KernBlockDraft, r: &mut Values, p: PairPick, (vocab, rows): (usize, usize)) -> Result<(usize, usize)> {
+    use crate::sampler::{emu, Sampler};
+    let logits: Vec<f32> = (0..rows * vocab).map(|_| 4.0 * r.next()).collect();
+    let (h, before, after) = (r.some(rows * p.rank, 1.0), r.some(vocab * p.rank, 0.5), r.some(vocab * p.rank, 0.5));
+    let gl = Buf::new(4 * logits.len())?;
+    gl.write(0, &logits)?;
+    let (cand, val) = (Buf::zeroed(4 * rows * TOPK)?, Buf::zeroed(4 * rows * TOPK)?);
+    let (gh, gb, ga) = (held(&h)?, held(&before)?, held(&after)?);
+    let (out, scores, sums) = (Buf::zeroed(4 * rows)?, Buf::zeroed(4 * rows * p.top)?, Buf::zeroed(8 * rows)?);
+    let (asks, points) = (Buf::zeroed(std::mem::size_of::<crate::sampler::GuessAsk>())?, Buf::zeroed(8 * rows)?);
+    let (mut made, mut apart) = (0, 0);
+    for (turn, base) in emu::samplings().into_iter().filter(|p| p.temperature > 0.0).enumerate() {
+        let s = Sampler::new(crate::sampler::Params { seed: turn as u64, ..base }, &[]);
+        let told = s.guess_draws(0, 0, rows - 1).expect("a draw that turns on the row alone");
+        asks.write(0, &[told.ask(0, 1.0)])?;
+        points.write(0, &told.points)?;
+        // SAFETY: live buffers of the sizes the kernels read and write; the stream is synchronized before they are read.
+        unsafe {
+            kern.topk_rows(dev.stream, gl.ptr, vocab as i32, rows as u32, cand.ptr, val.ptr)?;
+            let state = if p.state { gh.ptr } else { 0 };
+            let given = (out.ptr, scores.ptr, sums.ptr);
+            k.pairs(dev.stream, &p, (cand.ptr, val.ptr), state, (gb.ptr, ga.ptr, vocab), 7, rows, given, (asks.ptr, points.ptr))?;
+        }
+        dev.sync()?;
+        let (mut gt, mut gs, mut gc, mut sum) = (vec![0i32; rows], vec![0f32; rows * p.top], vec![0i32; rows * TOPK], vec![0f64; rows]);
+        sums.read(0, &mut sum)?;
+        out.read(0, &mut gt)?;
+        scores.read(0, &mut gs)?;
+        cand.read(0, &mut gc)?;
+        for j in 0..rows {
+            let mut row = vec![f32::NEG_INFINITY; vocab];
+            (0..p.top).for_each(|c| row[gc[j * TOPK + c] as usize] = gs[j * p.top + c]);
+            let (want, share) = match told.points.get(j) {
+                Some(&point) => {
+                    let (list, at) = emu::guess_of(&row, &told.ask(0, 1.0), point);
+                    (list[at].0 as i32, list.iter().map(|x| x.1).sum::<u64>() as f64 / list[at].1 as f64)
+                }
+                None => (emu::top(&row)[0].0 as i32, sum[j]),
+            };
+            made += 1;
+            apart += (gt[j] != want || sum[j] != share) as usize;
+        }
+    }
+    Ok((apart, made))
 }
 
 /// The check: whether every line passed.
@@ -174,6 +222,9 @@ pub fn run(a: &crate::args::Args) -> Result<bool> {
             if state { "" } else { " without the rows' states" },
             if same { "every token" } else { "NOT every token" }
         );
+        let (apart, made) = drawn(&dev, &kern, &k, &mut r, PairPick { rank, top, state }, (vocab, rows))?;
+        ok &= apart == 0;
+        println!("{} the same drawn for replies that draw: {apart} of {made} not the host's", if apart == 0 { "ok  " } else { "FAIL" });
     }
     println!("{} blockdraftcheck", if ok { "PASS" } else { "FAIL" });
     Ok(ok)

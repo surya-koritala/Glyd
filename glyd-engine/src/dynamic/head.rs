@@ -301,6 +301,7 @@ impl Dyn {
         let run = self.forward(&dr.p, m, (pp, pp), 1);
         let picks = others.map_or(Vec::new(), |o| self.pick_trace.replace(o).unwrap_or_default());
         run?;
+        self.draw_guesses(dr, &[(self.seq, pos + m + 1, 0)], 0)?;
         copy_d2h_async(self.host.ptr, dr.p.tok.ptr, 4, s)?;
         self.dev.sync()?;
         let draft = *(self.host.ptr as *const i32) as u32;
@@ -432,6 +433,7 @@ impl Dyn {
                 self.lin_wide(markov, dr.p.slot(Slot::Proj), 1, bias)?;
                 self.kern.logits_add(s, row, bias, vocab)?;
                 self.kern.argmax_rows(s, row, vocab as i32, 1, dr.p.tok.ptr + (j * 4) as u64, dr.p.val.ptr + (j * 4) as u64)?;
+                self.draw_guesses(dr, &[(self.seq, n0 + 1 + j, 0)], j)?;
                 copy_d2h_async(self.host.ptr, dr.p.tok.ptr + (j * 4) as u64, 4, s)?;
             }
             self.dev.sync()?;
@@ -476,8 +478,10 @@ impl Dyn {
         }
         let k = dr.k.min(self.checked - 1).min(self.ctx.saturating_sub(n0 + 1));
         let k = self.guesses_that_fit(dr, k)?;
-        let drafts = self.head_drafts(dr, last, k)?;
-        self.verify_drafts(dr, last, &drafts, sampler)
+        self.tell_round(sampler.as_deref(), n0 + 1, k);
+        let drafts = self.head_drafts(dr, last, k);
+        self.tell_round(None, 0, 0);
+        self.verify_drafts(dr, last, &drafts?, sampler)
     }
 
     /// How many of `k` guesses the head may make after the tokens the selected sequence holds, in a round of its own: all of them, but none where it guesses in blocks and has no room for a whole one
@@ -541,7 +545,8 @@ impl Dyn {
         let (rows, _) = self.head_out(n, false)?;
         let big: Vec<u32> = rows.iter().map(|r| r.0).collect();
         // (each draft's check made of its row of the pass's head rows on the GPU: `verify_rows` marked them)
-        let (out, kept) = super::accept(&seq, &big, &mut crate::sched::Step(self), sampler)?;
+        let mut sampler = sampler;
+        let (out, kept) = super::accept(&seq, &big, &mut crate::sched::Step(self), sampler.as_deref_mut())?;
         self.rewind(kept + 1)?;
         self.count_round(n - 1, kept);
         if by_blocks(&dr.p.d) {
@@ -550,7 +555,11 @@ impl Dyn {
             unsafe { self.head_context(dr, n0, &seq[..=kept])? };
         } else {
             let next: Vec<u32> = seq[1..=kept].iter().copied().chain(out.last().copied()).collect();
-            self.head_again(dr, n0, kept, &next)?;
+            // (its last row's draft is the first of the round to come)
+            self.tell_round(sampler.as_deref(), n0 + kept + 2, 1);
+            let again = self.head_again(dr, n0, kept, &next);
+            self.tell_round(None, 0, 0);
+            again?;
         }
         self.prof_pass(n, 0)?;
         Ok(out)

@@ -405,6 +405,65 @@ fn step_draws(k: &Kern, dev: &Dev, logits: u64, v: usize, rows: &[(String, Vec<f
     Ok((made, bad))
 }
 
+/// The guesses drawn behind a drafter's pass (`Kern::guess_rows`) on the `rows` of v floats at `logits`, two sequences at each of them in the two ways the passes name their rows: for every sampling with a
+/// temperature and three numbers each guess is the one the host draws from the row's largest logits (`sampler::emu::guess_of`), and its sum 1 over the share it was drawn with. A sequence that does not
+/// draw, and one that has no number for its token, keep the row's largest. The guesses drawn and those that differ (each said).
+fn guess_draws(k: &Kern, dev: &Dev, logits: u64, v: usize, rows: &[(String, Vec<f32>)], name: &str) -> Result<(usize, usize)> {
+    use crate::sampler::{emu, GuessAsk, GuessDraws, Params, Sampler};
+    let n = rows.len();
+    let of: Vec<usize> = (0..n).filter(|&i| !rows[i].1.iter().any(|x| x.is_nan() || *x == f32::INFINITY)).collect();
+    let (cand, val, tok, sums) = (Buf::new(4 * n * crate::kern::TOPK)?, Buf::new(4 * n * crate::kern::TOPK)?, Buf::new(4 * n)?, Buf::new(8 * n)?);
+    let (src, asks, points, pos) = (Buf::new(4 * n)?, Buf::new(std::mem::size_of::<GuessAsk>() * n)?, Buf::new(8 * 3 * n)?, Buf::new(4 * n)?);
+    // SAFETY: n rows of v values and room for their candidates; synchronized below.
+    unsafe { k.topk_rows(dev.stream, logits, v as i32, n as u32, cand.ptr, val.ptr)? };
+    let largest: Vec<i32> = rows.iter().map(|r| emu::top(&r.1)[0].0 as i32).collect();
+    let (mut made, mut bad) = (0, 0);
+    for (turn, base) in emu::samplings().into_iter().filter(|p| p.temperature > 0.0).enumerate() {
+        for guess in 0..3usize {
+            // (each sequence's guess is made at a row of another place, and at the first of them a sequence stands `turn` tokens past where its numbers begin)
+            let at = |i: usize| (i + turn) % of.len();
+            let seeded = |i: usize| Sampler::new(Params { seed: (1000 * turn + i) as u64, ..base.clone() }, &[]);
+            let told: Vec<GuessDraws> = (0..of.len()).map(|i| seeded(i).guess_draws(10 + i, 0, 3).expect("a draw that turns on the row alone")).collect();
+            // (two that keep their rows' largest: one that does not draw, one whose token is past its numbers)
+            let ask = |i: usize| if i == 0 { GuessAsk::default() } else { told[i].ask(3 * i, 1.0) };
+            asks.write(0, &(0..of.len()).map(ask).collect::<Vec<_>>())?;
+            points.write(0, &told.iter().flat_map(|t| t.points.clone()).collect::<Vec<u64>>())?;
+            src.write(0, &(0..of.len()).map(|i| -1 - of[at(i)] as i32).collect::<Vec<i32>>())?;
+            let past = |i: usize| if i == 1 { 3 } else { 0 };
+            pos.write(0, &(0..of.len()).map(|i| (8 + i + past(i)) as i32).collect::<Vec<i32>>())?;
+            tok.write(0, &largest)?;
+            sums.write(0, &vec![-1f64; n])?;
+            // SAFETY: a list of each value for every sequence, their rows below n, three numbers each; synchronized before the guesses are read.
+            unsafe { k.guess_rows(dev.stream, (cand.ptr, val.ptr), src.ptr, (asks.ptr, points.ptr), (pos.ptr, guess), of.len(), (tok.ptr, sums.ptr))? };
+            dev.sync()?;
+            let (mut got, mut share) = (vec![0i32; n], vec![0f64; n]);
+            tok.read(0, &mut got)?;
+            sums.read(0, &mut share)?;
+            for i in 0..of.len() {
+                let (row, a) = (of[at(i)], told[i].ask(3 * i, 1.0));
+                let (list, place) = emu::guess_of(&rows[row].1, &a, told[i].points[guess]);
+                let all: u64 = list.iter().map(|x| x.1).sum();
+                let (want, sum) = match i {
+                    0 | 1 => (largest[row], -1.0),
+                    _ if all == 0 => (largest[row], -1.0),
+                    _ => (list[place].0 as i32, all as f64 / list[place].1 as f64),
+                };
+                made += 1;
+                if got[row] != want || share[row] != sum {
+                    bad += 1;
+                    if bad <= 20 {
+                        println!(
+                            "DIFFERENT: {name}, {}, {base:?}, guess {guess}: {} at {} on the GPU, {want} at {sum} on the host",
+                            rows[row].0, got[row], share[row]
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok((made, bad))
+}
+
 /// Every float from -0 down to -32 weighed on the GPU (`Kern::draw_weight_sums`) against the host's `sampler::weight`: the sums of the weights, and of each times its float's bits,
 /// the same (mod 2^64; 1.1 billion floats). False where they differ.
 pub fn weights_check(dev: &Dev) -> Result<bool> {
@@ -477,6 +536,7 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
     let (mut sums, mut off, mut worst) = (0usize, 0usize, 0f64);
     let (mut pchecked, mut pbad, mut psums, mut poff, mut pworst) = (0usize, 0usize, 0usize, 0usize, 0f64);
     let (mut made, mut unlike) = (0usize, 0usize);
+    let (mut guessed, mut astray) = (0usize, 0usize);
     for (v, name) in [(151_936usize, "a vocabulary"), (64, "64 values"), (72, "72 values"), (4096, "4,096 values")] {
         let mut rows: Vec<(String, Vec<f32>)> = Vec::new();
         // a spread of values (the sum of three uniforms: roughly a bell)
@@ -619,6 +679,11 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
         // the draws a step makes itself, on all the rows at once
         let (c, o) = step_draws(&k, dev, logits.ptr, v, &rows, name)?;
         (made, unlike) = (made + c, unlike + o);
+        // the guesses a drafter draws from them, where there are sequences enough for each case
+        if rows.len() > 3 {
+            let (c, o) = guess_draws(&k, dev, logits.ptr, v, &rows, name)?;
+            (guessed, astray) = (guessed + c, astray + o);
+        }
         // the sum of the exponentials, on the rows with no infinity, at three temperatures (each row's largest, as the argmax leaves it, given)
         let maxes: Vec<f32> = rows.iter().map(|r| r.1.iter().copied().fold(f32::NEG_INFINITY, f32::max)).collect();
         let (maxv, out) = (Buf::new(4 * n)?, Buf::zeroed(8 * n)?);
@@ -705,6 +770,7 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
                 t.stop(dev.stream)? / 50.0
             };
         }
+        println!("a drafter's drawn guesses: {guessed} against the host's, {astray} differ");
         println!(
             "a step's own draws: {made} against the host's, {unlike} differ; {rows} rows of {v} logits take {:.3} ms, with a top-k and a top-p {:.3} ms",
             ms[0], ms[1]
@@ -756,7 +822,7 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
         "the rows the draws see: {pchecked} rows with changes of {CHANGES} kinds (masks, penalties, biases, ends put back, each change alone) checked against the host's, {pbad} differ (the row bit for bit, its 64 largest); \
          {psums} draw's questions of those rows and the model's (totals, bins, tokens) checked, {poff} not the host's bit for bit; {ms:.3} ms to make a step's {rows} rows of {v} and their candidates"
     );
-    Ok(bad == 0 && off == 0 && pbad == 0 && poff == 0 && unlike == 0)
+    Ok(bad == 0 && off == 0 && pbad == 0 && poff == 0 && unlike == 0 && astray == 0)
 }
 
 #[cfg(test)]

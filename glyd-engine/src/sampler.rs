@@ -631,6 +631,54 @@ pub struct Draw {
 // SAFETY: numbers alone, 32 bytes of them with none between (the last is at 24, a multiple of its 8): any bits are a value.
 unsafe impl crate::dev::Plain for Draw {}
 
+/// What the guesses at a drawn reply's next tokens are drawn with, by a draft head or a draft model (`Sampler::guess_draws`): the temperature and the cuts of the reply's own draws, and the numbers those
+/// take. A guess is a draw from the drafter's own row, with the number that the model's draw of the same token takes; both go through their rows from the likeliest token on, so where the two rows are near
+/// one another the two draws are mostly one token, more often than the drafter's likeliest token is the model's draw. The reply is the model's draws alone: no guess changes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuessDraws {
+    /// The temperature and the cuts; of no row, and its number unused.
+    pub draw: Draw,
+    /// The position of the token that the first of `points` is for: those of the tokens after it follow.
+    pub from: usize,
+    pub points: Vec<u64>,
+}
+
+/// `GuessDraws` as the kernels read it, a sequence's (kernels/guesses.cu): its numbers are in a list beside.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GuessAsk {
+    /// 0: the sequence's guesses are not drawn.
+    pub temperature: f32,
+    pub floor: f32,
+    pub top_k: i32,
+    pub share: u32,
+    pub shift: i32,
+    pub from: i32,
+    /// Its numbers: `n` of the list's from `at` on.
+    pub at: i32,
+    pub n: i32,
+}
+
+// SAFETY: eight numbers of four bytes each: any bits are a value.
+unsafe impl crate::dev::Plain for GuessAsk {}
+
+impl GuessDraws {
+    /// Its ask, the numbers at `at` of the list; the guesses' temperature `heat` times the reply's own (a dial for measures: a guess drawn at a lower one is nearer the drafter's likeliest token).
+    pub fn ask(&self, at: usize, heat: f32) -> GuessAsk {
+        let d = &self.draw;
+        GuessAsk {
+            temperature: d.temperature * heat,
+            floor: d.floor,
+            top_k: d.top_k,
+            share: d.share,
+            shift: d.shift,
+            from: self.from as i32,
+            at: at as i32,
+            n: self.points.len() as i32,
+        }
+    }
+}
+
 /// Draws made from rows read on the host and from what a GPU made of them (src/sched.rs `draw_row`).
 pub static DRAWS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -1389,6 +1437,15 @@ impl Sampler {
         }
     }
 
+    /// What a drafter's guesses at `n` of this request's next tokens are drawn with (`GuessDraws`), the first of them the token at `from`, which the draw `ahead` draws after the next one chooses. None
+    /// for a request whose tokens a step does not draw by itself (`Params::drawn_by_the_step`): its guesses are the drafter's likeliest tokens.
+    pub fn guess_draws(&self, from: usize, ahead: usize, n: usize) -> Option<GuessDraws> {
+        let draw = Draw { point: 0, ..self.step_draw(0) };
+        let mut rng = Rng(self.rng.0);
+        (0..ahead).for_each(|_| _ = rng.u64());
+        self.step_draws.then(|| GuessDraws { draw, from, points: (0..n).map(|_| rng.u64() >> 11).collect() })
+    }
+
     /// The token a step drew for this request (`step_draw`), held by the answer as one drawn here is.
     pub fn took(&mut self, tok: u32) {
         self.rng.u64();
@@ -1961,6 +2018,35 @@ pub mod emu {
             return first.0;
         }
         find(false, ((d.point as u128 * kept as u128) >> 53) as u64 + 1).map_or(first.0, |x| x.1)
+    }
+
+    /// The guess the kernels draw from a drafter's row (kernels/guesses.cu): its `TOPK` largest logits cut as the ask says and `point` landed on what is left; with the tokens left, their weights, and the
+    /// place of the guess among them.
+    pub fn guess_of(row: &[f32], a: &GuessAsk, point: u64) -> (Vec<(u32, u64)>, usize) {
+        let c = top(row);
+        let q = |x: f32| (x - c[0].1) / a.temperature;
+        let mut list: Vec<(u32, u64)> = c.iter().map(|x| (x.0, weight(q(x.1)))).collect();
+        list.truncate(if a.top_k > 0 { a.top_k as usize } else { c.len() });
+        let all: u64 = list.iter().map(|x| x.1).sum();
+        list.truncate(c.iter().skip(1).take_while(|x| q(x.1) >= a.floor).count() + 1);
+        if a.shift >= 0 {
+            let x = a.share as u128 * all as u128;
+            let want = if a.shift < 128 { (x + (1u128 << a.shift) - 1) >> a.shift } else { (x > 0) as u128 }.max(1);
+            let mut acc = 0u128;
+            let end = list.iter().position(|x| {
+                acc += x.1 as u128;
+                acc >= want
+            });
+            list.truncate(end.map_or(list.len(), |i| i + 1));
+        }
+        let kept: u64 = list.iter().map(|x| x.1).sum();
+        let r = ((point as u128 * kept as u128) >> 53) as u64;
+        let mut acc = 0u64;
+        let at = list.iter().position(|x| {
+            acc += x.1;
+            acc > r
+        });
+        (list, at.unwrap_or(0))
     }
 
     /// A row on the host as a GPU's view of it, counting the queries past the candidates it answers (its total is made with the step's candidates, as a GPU's is: not counted).

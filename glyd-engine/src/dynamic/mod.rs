@@ -15,7 +15,9 @@ mod choice;
 mod comp;
 pub mod deepseek_v4;
 mod draft_model;
+mod drawn;
 pub use draft_model::DraftModel;
+pub(crate) use drawn::asked as guesses_drawn;
 pub mod dense;
 pub mod encoder;
 pub(crate) mod entry;
@@ -2471,6 +2473,8 @@ pub struct Dyn {
     kres: residual::KernRes,
     /// A block draft model's kernels and its choices' room (src/dynamic/block.rs), where the engine drafts with one.
     kblock: Option<block::BlockRun>,
+    /// The room a drafter's guesses for replies that draw are drawn in (src/dynamic/drawn.rs).
+    drawn: Option<drawn::Drawn>,
     hcp: Buf,
     hc_part: Buf,
     /// The mixture-of-experts kind's: the pairs' rows of experts whose outputs are normed (int32 [chunk, 32]); where a block is hash-routed, the pass's tokens
@@ -3921,6 +3925,9 @@ impl Dyn {
         let hc_part = Buf::zeroed(round.map_or(Ok(1), |r| residual::part_words(r, ch, d.hidden))? * 4)?;
         let kres = residual::KernRes::load(&dev)?;
         let kblock = draft.as_ref().map(|x| block::BlockRun::new(&dev, &x.p.d)).transpose()?.flatten();
+        // (a round of one sequence: as many guesses in a pass as a block has. A head that follows a server's sequences has room for theirs, `Dyn::follow_room`)
+        let guesses = |x: &Draft| block::front(&x.p.d).map_or(1, |f| f.0);
+        let drawn = draft.as_ref().map(|x| drawn::Drawn::new(&x.p.d, guesses(x), x.k)).transpose()?.flatten();
         let moe_inv = Buf::zeroed(ch * 32 * 4)?;
         let moes = || d.layers.iter().flatten().filter_map(|op| if let Op::Moe(m) = op { Some(m) } else { None });
         let ngram = d.layers.iter().flatten().any(|op| matches!(op, Op::NgramRows(_)));
@@ -4098,6 +4105,7 @@ impl Dyn {
             kmoe,
             kres,
             kblock,
+            drawn,
             hcp,
             hc_part,
             moe_inv,
@@ -7077,8 +7085,10 @@ impl Dyn {
     }
 
     fn spec_round_with(&mut self, dr: &Draft, last: u32, sampler: Option<&mut crate::sampler::Sampler>) -> Result<Vec<u32>> {
-        let seq = self.round_drafts(dr, last, &mut |_| Ok(()))?;
-        self.round_checked(dr, &seq, sampler)
+        self.tell_round(sampler.as_deref(), self.n + 1, dr.k);
+        let seq = self.round_drafts(dr, last, &mut |_| Ok(()));
+        self.tell_round(None, 0, 0);
+        self.round_checked(dr, &seq?, sampler)
     }
 
     /// The model's pass of a round over `seq`, the last token and the guesses after it: those it keeps and its own token behind them. The draft model goes on from the state after the last one kept.
@@ -7127,6 +7137,7 @@ impl Dyn {
             unsafe {
                 self.embed(&[t])?;
                 self.forward(&dr.p, 1, (dr.pos.ptr, dr.pos.ptr + 4), 1)?;
+                self.draw_guesses(dr, &[(self.seq, n0 + seq.len(), 0)], 0)?;
                 copy_d2h_async(self.host.ptr, dr.p.tok.ptr, 4, self.dev.stream)?;
             }
             self.dev.sync()?;
@@ -7142,9 +7153,8 @@ impl Dyn {
 /// disagreement (its own token a row: `big`) and its token there. With `sampler`: each row of the pass's head rows (`rows`) is drawn from as the row of a plain step is (`sched::draw_row_again`: of the row
 /// as the draw sees it after the tokens before), and a draft is kept where it is the token drawn. So a request's seed gives the tokens it gives with no drafts, whether it runs alone or beside others.
 ///
-/// A draft is kept with the probability the draw gives it, which is the most a draft can be kept with that was not itself drawn: prompt lookup's, a head's and a draft model's are all one fixed token
-/// (the one that followed before, or the drafter's likeliest). A drafter that drew its drafts could have more of them kept, checked against the chance it drew each with; it would pay for that with
-/// the seed, whose tokens would then depend on the drafts.
+/// A draft that is one fixed token (one that followed before: prompt lookup's) is kept with the probability the draw gives it. A drafter's own for a reply that draws are draws too, each from its row with
+/// the number this draw takes (`sampler::GuessDraws`), so that more of them are the token drawn here; what is drawn is the same with them and without.
 pub(crate) fn accept(seq: &[u32], big: &[u32], rows: &mut dyn crate::sched::Rows, sampler: Option<&mut crate::sampler::Sampler>) -> Result<(Vec<u32>, usize)> {
     let drafts = &seq[1..];
     let Some(sm) = sampler else {

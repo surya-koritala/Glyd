@@ -40,12 +40,15 @@ extern "C" __global__ void __launch_bounds__(256) bd_conv(const bf16* x, const b
 
 // The tokens of a block's `rows` rows, one after another: row j's candidates are the first `top` of its `cs` in cand and val [rows, cs] (tokens below `vocab` and their logits, the largest
 // first), and its token the first of the largest val + sum over r of h[j][r] before[p][r] after[c][r], p the token chosen for the row before (`last` for the first; one past the vocabulary takes the
-// last row). h [rows, rank] bf16, or 0: no factor of the score (a DSpark drafter's Markov head); before, after [vocab, rank] bf16. out [rows] the tokens; scores [rows, top] fp32 where given; sums [rows] fp64 where given: the sum of exp(score - the largest) over a row's candidates. One block of `rank` threads rounded up to
-// a multiple of 32 (at most 1,024).
+// last row). h [rows, rank] bf16, or 0: no factor of the score (a DSpark drafter's Markov head); before, after [vocab, rank] bf16. out [rows] the tokens; scores [rows, top] fp32 where given; sums [rows] fp64 where given: the sum of exp(score - the largest) over a row's candidates. Where the
+// reply draws (`ask`, with a number in `points` for row j: guesses.cu), row j's token is drawn among its candidates by their scores instead, and sums[j] is 1 over its share of what it was drawn from.
+// One block of `rank` threads rounded up to a multiple of 32 (at most 1,024), `top` of them at least.
 extern "C" __global__ void __launch_bounds__(1024) bd_pairs(const int* cand, const float* val, int cs, const bf16* h, const bf16* before, const bf16* after, int vocab, int rank, int top, int last,
-                                                            int rows, int* out, float* scores, double* sums) {
+                                                            int rows, int* out, float* scores, double* sums, const GuessAsk* ask, const unsigned long long* points) {
+    __shared__ unsigned long long w[GUESS_TOP];
     __shared__ float part[32 * BD_TOP];  // each warp's part of each candidate's sum
-    __shared__ float z[BD_TOP];
+    __shared__ float z[BD_TOP], sorted[GUESS_TOP];
+    __shared__ int ids[GUESS_TOP];
     __shared__ int chosen;
     const int r = threadIdx.x, lane = r & 31, warp = r >> 5, warps = blockDim.x >> 5;
     if (top > BD_TOP) return;
@@ -68,7 +71,27 @@ extern "C" __global__ void __launch_bounds__(1024) bd_pairs(const int* cand, con
             if (scores) scores[(size_t)j * top + r] = z[r];
         }
         __syncthreads();
-        if (r == 0) {
+        if (ask && ask->temp > 0.f && j < ask->n) {
+            if (r < top) {
+                // (in the draw's order: the larger score first, the smaller token of equal ones)
+                const unsigned mine = f32_key(__float_as_uint(z[r]));
+                int k = 0;
+                for (int m = 0; m < top; m++) {
+                    const unsigned its = f32_key(__float_as_uint(z[m]));
+                    k += its > mine || (its == mine && c[m] < c[r]);
+                }
+                sorted[k] = z[r];
+                ids[k] = c[r];
+            }
+            __syncthreads();
+            unsigned long long sum;
+            const int at = guess_place(sorted, top, *ask, points[ask->at + j], w, sum);
+            if (r == 0) {
+                chosen = ids[at];
+                out[j] = chosen;
+                if (sums) sums[j] = w[at] ? (double)sum / (double)w[at] : 1.0;
+            }
+        } else if (r == 0) {
             int best = 0;
             for (int k = 1; k < top; k++)
                 if (z[k] > z[best]) best = k;

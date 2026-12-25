@@ -1490,7 +1490,9 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
 - `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. A draft is
   kept only where it is the model's own token at that place, or the request's own draw there, so a reply is the same tokens drafted or not, a sampled one for
-  the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. On a model with no experts, or with
+  the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. What a draft head or a draft model
+  guesses for a sampled reply is itself drawn, from its own row at the request's temperature, `top_k`, `top_p` and `min_p` and with the number of the seed
+  that the request's draw of that token takes. On a model with no experts, or with
   all of them in one GPU's memory, a step of up to 16 rows, drafts among them, gives each the bits of its own. From 17 to 64 rows
   that all decode it is one other set of bits, the same at any of those counts (with no experts, where the engine's own few-row products suit the model's matrices: Ada GPUs of 58 processors and
   more). So a step of more than 16 rows, one that reads a prompt beside them, and on a model with experts in the expert cache, across GPUs or at the hummingbird level any step of several rows may part a reply

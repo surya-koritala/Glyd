@@ -401,6 +401,9 @@ impl Dyn {
                 *b = Buf::zeroed(dr.p.d.widths[k].max(1) * rows * 2)?;
             }
         }
+        // (before the room there is given back: a pass's guesses, those queued behind a step a row of it each)
+        self.drawn = None;
+        self.drawn = super::drawn::Drawn::new(&dr.p.d, dr.p.tok.bytes / 4, dr.k)?;
         let (normed, w) = (head::state(&dr.p.d) == Slot::H, dr.p.d.width(Slot::Hid) * 2);
         let sums = says_chances(&dr.p.d).then(|| Buf::zeroed(8 * (dr.p.tok.bytes / 4))).transpose()?;
         self.follows = Some(Follows {
@@ -672,7 +675,9 @@ impl Dyn {
         let r = self.row_tables(pp).and_then(|_| self.forward(&dr.p, n, (queries, pp), n));
         self.parts.clear();
         self.lead.set(0);
-        r
+        r?;
+        // (every row of the step guesses the token after the one it chose: the number of each is that of its own place)
+        self.draw_guesses(dr, &ran.iter().enumerate().map(|(i, &(slot, _, pos, _))| (slot, pos + 2, i)).collect::<Vec<_>>(), 0)
     }
 
     /// A step's samples were read, and with them the guesses of the head's pass behind it (`queued`), `rows` of each: `tokens` those the step chose.
@@ -822,7 +827,9 @@ impl Dyn {
             let asks: Vec<(usize, usize)> = last.iter().map(|&(i, _)| (i, want[i])).collect();
             return self.follow_blocks(dr, seqs, &asks, &rows, from);
         }
-        let mut out = vec![Vec::new(); seqs.len()];
+        let mut out: Vec<Vec<Said>> = vec![Vec::new(); seqs.len()];
+        // (a sequence's first guess is of the token behind those it has, made at row `j` of a pass's guesses)
+        let first_of = |q: &Followed, j: usize| (q.slot as usize, q.pos + q.next.len() + 1, j);
         // (the guesses of the pass that ran last, the sequences that asked for them, and the rows of that pass they were made at)
         let (mut guessed, mut at_rows) = if let Some(b) = behind {
             (b.iter().map(|x| x.1).collect::<Vec<Said>>(), b.iter().map(|x| x.0).collect::<Vec<usize>>())
@@ -870,6 +877,8 @@ impl Dyn {
                 last.iter().zip(guesses).for_each(|(&(i, _), g)| out[i] = g);
                 return Ok(out);
             }
+            let guesses: Vec<(usize, usize, usize)> = last.iter().enumerate().map(|(j, &(i, _))| first_of(&seqs[i], j)).collect();
+            self.draw_guesses(dr, &guesses, 0)?;
             (self.head_said(dr, ask.len())?, left)
         };
         // (the slot is one for all passes; of the later ones every row is asked for)
@@ -896,6 +905,9 @@ impl Dyn {
                 asked.iter().enumerate().map(|(row, &i)| (seqs[i].slot as usize, row, seqs[i].pos + seqs[i].next.len() + further(i) - 1, 1)).collect();
             let tokens: Vec<u32> = asked.iter().map(|&i| out[i][out[i].len() - 1].0).collect();
             self.launch_pass(dr, &runs, &tokens, (0..n).collect(), false)?;
+            let further = |(slot, token, row): (usize, usize, usize), made: usize| (slot, token + made, row);
+            let guesses: Vec<(usize, usize, usize)> = asked.iter().enumerate().map(|(j, &i)| further(first_of(&seqs[i], j), out[i].len())).collect();
+            self.draw_guesses(dr, &guesses, 0)?;
             guessed = self.head_said(dr, n)?;
             at_rows = (0..n).collect();
         }
