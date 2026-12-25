@@ -102,6 +102,9 @@ always bit for bit one card's `glyd serve` answer. `glyd cluster` reads a prompt
 model, which is the one `serve` reads it in (the plan prints it); where the context is too short for that chunk it reads 32
 tokens a pass, and then a greedy answer can part at a near tie (seen once in 128 tokens on two L4s against one).
 
+`glyd.exe` has the same commands as `glyd cluster`, but no cluster has been run on Windows with a GPU yet: use Linux, or a Mac
+(below), for each machine.
+
 Build it (from the repository root; the binary is `target/release/starlings`):
 
 ```bash
@@ -112,9 +115,32 @@ Run it, from the [beta guide](https://github.com/surya-koritala/Glyd/blob/main/s
 
 ```bash
 starlings up --model glyd/Qwen3.8-27B-linnet                 # one machine, its GPUs
-starlings up --model glyd/Qwen3.8-27B-linnet --machines 2    # first machine: prints a join code
-starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: enter the code, approve on the first
+starlings up --model glyd/Qwen3.8-27B-linnet --machines 2    # first machine: waits for the second
+starlings join                                               # second machine: finds the first; a yes on both lets it in
 ```
+
+How another machine joins:
+
+- `join` lists the clusters that wait for machines on its networks, with each one's name, address and release; Enter asks the
+  only one, a number one of several. `--cluster NAME` picks one by its name (`up --cluster NAME` gives it, else it is the first
+  machine's own name). A cluster of another release is listed with what to do, and not joined: a cluster runs one release.
+- Both screens then show the same four check words, and both operators are asked. Say yes only where the words are the same:
+  other words mean that another machine stands between the two. Without the yes on the first machine nothing joins, and being
+  seen on the network gives a machine nothing. The first machine asks about one machine at a time. A machine it said no to is
+  heard again after 30 seconds, then a minute, then two, up to ten: one that keeps asking and is always told no is on the
+  screen five times in the first ten minutes, and after that once in ten minutes at most. No address is heard more than six
+  times in ten minutes, and all of them together not more than forty.
+- The machine uses its own copy of the model where its Hugging Face cache has the same files, else it asks whether to take them
+  from the first machine. `--model DIR|NAME` names a copy; a Mac needs one of its own.
+- While the first machine waits for others, and only then, it is announced by multicast DNS on its private networks and listens
+  on TCP 9743. What is announced is the cluster's name, its Glyd release and its address, to everyone on those networks, so
+  anyone there sees which release waits. Where the machine's own name is not for them, give `--cluster NAME`, or start `up`
+  with `--no-announce`. Once all are there both end. `glyd cluster status` says whether it is open; `glyd cluster ls` has it as `joining` in each entry.
+- Where nothing is found, the likely reasons are a Mac that has not let the program onto the local network (System Settings >
+  Privacy & Security > Local Network), a firewall or a network that stops multicast (guest Wi-Fi, most VPNs), and an `up` that does
+  not wait for machines. `join --at ADDRESS`, the address the first machine shows, needs no multicast.
+- The codes carried by hand work as before, on any network: press Enter on the first machine for a join code, paste it at `join`'s
+  prompt, and paste the approval code back.
 
 - It opens a web UI and an API on loopback (port 9750). As `glyd cluster` the API is the whole one that `glyd serve` answers, on every
   machine: [A cluster's API](cluster.md). The `starlings` program answers `/v1/chat/completions` alone.
@@ -154,8 +180,8 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
 - The chat listener of `starlings` on 127.0.0.1 takes 32 connections at once from all local callers together (what the sessions and the
   queue hold); one more is answered 503 with `Retry-After`.
 - The machines need one LAN with private addresses, and a request crosses every machine in a ring: the last stage sends to the
-  first. The first machine accepts TCP 9741-9742 (the cluster) from every other machine and its stage's data ports, one a
-  session, from the last machine; machine k+1 accepts its stage's port (9760 + 10k) from the first machine and its data ports
+  first. The first machine accepts TCP 9743 from the others until they have joined, TCP 9741-9742 (the cluster) from every
+  other machine and its stage's data ports, one a session, from the last machine; machine k+1 accepts its stage's port (9760 + 10k) from the first machine and its data ports
   from machine k. Machine k+1's data ports start at 9841 + 16k (with one or two sessions they are the ports after its stage's:
   9761 + 10k). Two machines with 8 sessions: 9741-9742 and 9841-9848 from the second to the first, 9770 and 9857-9864 the
   other way. `up` and `join` print this table for the machines at hand. Before it says READY, `up` tries every path a
@@ -169,6 +195,12 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
   that stage does not start. Its engine reads no other file's tensors. The files the engine names are in its `describe`
   (`files`). A model in a plain folder, or on macOS or Windows, is read whole on every machine before the codes, as
   before; `--verify-files` reads every file at every check.
+- `up` and `join` fetch the [GPU kernels](backends.md) this computer's GPU takes where they are not here yet, with your proxy,
+  certificates or mirror, before anything starts. A stage itself downloads nothing and does not see your environment: no token,
+  no proxy and no library path reaches it, only Glyd's cache folder and the package of kernels you chose (`GLYD_BACKEND`). With
+  `HF_HUB_OFFLINE=1` nothing is fetched, and `glyd backend install FILE` takes the kernels from a file. A driver that only
+  `LD_LIBRARY_PATH` finds is not found by a stage: add its folder to the system's own list (a file in `/etc/ld.so.conf.d`, then
+  `ldconfig`).
 - Each GPU needs about half the model free (the 27B: about 10 GB) plus 1 GiB.
 - Measurements are in [starlings/benchmarks](https://github.com/surya-koritala/Glyd/tree/main/starlings/benchmarks).
 - One GPU for both halves works and is slower than the whole model: it proves the setup.

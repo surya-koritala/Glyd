@@ -1,0 +1,1939 @@
+Name: Glyd Code on every screen, in the window's title, to the model and to the services a person adds; Glyd's penguin instead of OpenCode's logo; and whose
+work it is, on the start screen, under Help and in --help.
+
+diff --git a/packages/cli/src/acp/error.ts b/packages/cli/src/acp/error.ts
+index c6c99999..4f2ccaeb 100644
+--- a/packages/cli/src/acp/error.ts
++++ b/packages/cli/src/acp/error.ts
+@@ -130,7 +130,7 @@ export function toRequestError(error: Error): RequestError {
+       return RequestError.internalError(data, error.safeMessage)
+     }
+     case "ACPServerUnavailableError":
+-      return RequestError.internalError({ errorName: "ServerUnavailable" }, "OpenCode server is unavailable")
++      return RequestError.internalError({ errorName: "ServerUnavailable" }, "Glyd Code server is unavailable")
+   }
+   const exhaustive: never = error
+   return exhaustive
+diff --git a/packages/cli/src/acp/service.ts b/packages/cli/src/acp/service.ts
+index c439d72e..d1d06be0 100644
+--- a/packages/cli/src/acp/service.ts
++++ b/packages/cli/src/acp/service.ts
+@@ -130,14 +130,14 @@ export function make(input: {
+     initialize: Effect.fnUntraced(function* (params) {
+       yield* Ref.set(input.capabilities, ACPCapabilities.parse(params.clientCapabilities))
+       const authMethod: AuthMethod = {
+-        description: "Run `opencode auth login` in the terminal",
+-        name: "Login with opencode",
++        description: "Run `glyd code -- auth login` in the terminal",
++        name: "Log in with Glyd Code",
+         id: AuthMethodID,
+         ...(params.clientCapabilities?.auth?.terminal ? { type: "terminal" as const, args: ["--login"] } : {}),
+       }
+       if (params.clientCapabilities?._meta?.["terminal-auth"] === true) {
+         authMethod._meta = {
+-          "terminal-auth": { command: "opencode", args: ["auth", "login"], label: "OpenCode Login" },
++          "terminal-auth": { command: "glyd", args: ["code", "--", "auth", "login"], label: "Glyd Code Login" },
+         }
+       }
+       return {
+@@ -151,7 +151,7 @@ export function make(input: {
+         },
+         authMethods: [authMethod],
+         _meta: { steering: { supported: true } },
+-        agentInfo: { name: "OpenCode", version: OPENCODE_VERSION },
++        agentInfo: { name: "Glyd Code", version: OPENCODE_VERSION },
+       }
+     }),
+     authenticate: Effect.fnUntraced(function* (params) {
+diff --git a/packages/cli/src/acp/translate.ts b/packages/cli/src/acp/translate.ts
+index c2457198..abd0e0fd 100644
+--- a/packages/cli/src/acp/translate.ts
++++ b/packages/cli/src/acp/translate.ts
+@@ -156,7 +156,7 @@ export function failure(state: TurnState) {
+   if (error?.type === "provider.auth") return new ACPError.AuthRequiredError()
+   if (error && error.type !== "aborted" && error.type !== "provider.content-filter") {
+     return new ACPError.ServiceFailureError({
+-      safeMessage: error.message || "OpenCode prompt failed",
++      safeMessage: error.message || "Glyd Code prompt failed",
+       service: "session",
+       errorName: error.type,
+       status: error.status,
+diff --git a/packages/cli/src/commands/commands.ts b/packages/cli/src/commands/commands.ts
+index 89b32a9d..7e028035 100644
+--- a/packages/cli/src/commands/commands.ts
++++ b/packages/cli/src/commands/commands.ts
+@@ -70,12 +70,12 @@ const LoginParams = {
+ }
+ 
+ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME : "opencode", {
+-  description: "OpenCode command line interface",
++  description: "Glyd Code command line interface. Based on OpenCode (MIT). Not made by or affiliated with the OpenCode team.",
+   params: {
+     ...ServerParams,
+     ...PermissionParams,
+     directory: Argument.String("directory").pipe(
+-      Argument.withDescription("Directory to start OpenCode in"),
++      Argument.withDescription("Directory to start Glyd Code in"),
+       Argument.optional,
+     ),
+     continue: Flag.Boolean("continue").pipe(
+@@ -388,7 +388,7 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
+       },
+     }),
+     Spec.make("run", {
+-      description: "Run OpenCode with a message",
++      description: "Run Glyd Code with a message",
+       globalFlags: ServerFlags,
+       params: {
+         message: Argument.String("message").pipe(
+diff --git a/packages/cli/src/commands/handlers/acp.ts b/packages/cli/src/commands/handlers/acp.ts
+index d729c7c9..d57aa651 100644
+--- a/packages/cli/src/commands/handlers/acp.ts
++++ b/packages/cli/src/commands/handlers/acp.ts
+@@ -52,7 +52,7 @@ export default Runtime.handler(
+     )
+     // Exit directly: closing the scope would wait on the server's graceful shutdown, and its lease pipe ends it anyway.
+     yield* Effect.sync(() => {
+-      if (failure) process.stderr.write(`opencode acp: ${failure}\n`)
++      if (failure) process.stderr.write(`glyd code -- acp: ${failure}\n`)
+       process.exit(failure ? 1 : 0)
+     })
+   }),
+diff --git a/packages/cli/src/commands/handlers/default.ts b/packages/cli/src/commands/handlers/default.ts
+index 9cd86410..1da54207 100644
+--- a/packages/cli/src/commands/handlers/default.ts
++++ b/packages/cli/src/commands/handlers/default.ts
+@@ -60,7 +60,7 @@ export default Runtime.handler(Commands, (input) =>
+       },
+     }).pipe(
+       Effect.tapError(() =>
+-        Effect.promise(() => preflight.fail("OpenCode update could not start the new background service")),
++        Effect.promise(() => preflight.fail("Glyd Code update could not start the new background service")),
+       ),
+     )
+     const session = Option.getOrUndefined(input.session)
+diff --git a/packages/cli/src/commands/handlers/machine/common.ts b/packages/cli/src/commands/handlers/machine/common.ts
+index e9f934e0..a14f5522 100644
+--- a/packages/cli/src/commands/handlers/machine/common.ts
++++ b/packages/cli/src/commands/handlers/machine/common.ts
+@@ -30,7 +30,7 @@ export const ensureMachineClient = Effect.fn("cli.machine.client")(function* ()
+   const serverFlag = yield* Effect.serviceOption(Server).pipe(Effect.map(Option.flatten))
+   if (Option.isNone(serverFlag) && (yield* ServiceConfig.read()).disabled === true)
+     return yield* Effect.fail(
+-      new Error("Managing machines requires the background service; run `opencode service unset disabled` first."),
++      new Error("Managing machines requires the background service; run `glyd code -- service unset disabled` first."),
+     )
+   const server = yield* ServerConnection.resolve()
+   return OpenCode.make({ baseUrl: server.endpoint.url, headers: Service.headers(server.endpoint) })
+@@ -106,7 +106,7 @@ export function formatMachineDetails(status: MachineStatus) {
+   if (reason.type === "protocol-error")
+     return "worker sent a first message this server can't read; update opencode-worker on that machine"
+   const update =
+-    reason.worker < reason.server ? "update opencode-worker on that machine" : "update OpenCode on this server"
++    reason.worker < reason.server ? "update opencode-worker on that machine" : "update Glyd Code on this server"
+   return `worker speaks protocol ${reason.worker}, this server needs ${reason.server}; ${update}`
+ }
+ 
+diff --git a/packages/cli/src/commands/handlers/mcp/auth.ts b/packages/cli/src/commands/handlers/mcp/auth.ts
+index 34402379..409eca9d 100644
+--- a/packages/cli/src/commands/handlers/mcp/auth.ts
++++ b/packages/cli/src/commands/handlers/mcp/auth.ts
+@@ -29,7 +29,7 @@ const authenticate = Effect.fn("cli.mcp.auth.run")(function* (name?: string) {
+   if (!name && choices.length === 0) {
+     log.warn("No OAuth-capable MCP servers configured")
+     log.info(
+-      `Remote MCP servers support OAuth by default. Add one with \`opencode mcp add\` or in opencode.json:\n${exampleConfig}`,
++      `Remote MCP servers support OAuth by default. Add one with \`glyd code -- mcp add\` or in opencode.json:\n${exampleConfig}`,
+     )
+     outro("Done")
+     return
+diff --git a/packages/cli/src/commands/handlers/pair.ts b/packages/cli/src/commands/handlers/pair.ts
+index 2a208a80..1e0747b2 100644
+--- a/packages/cli/src/commands/handlers/pair.ts
++++ b/packages/cli/src/commands/handlers/pair.ts
+@@ -16,7 +16,7 @@ export default Runtime.handler(
+     const config = yield* ServiceConfig.read()
+     if (config.disabled === true)
+       return yield* Effect.fail(
+-        new Error("Pairing requires the background service; run `opencode service unset disabled` first"),
++        new Error("Pairing requires the background service; run `glyd code -- service unset disabled` first"),
+       )
+     if (input.remote && Option.isSome(input.url))
+       return yield* Effect.fail(new Error("--remote cannot be combined with --url"))
+@@ -66,7 +66,7 @@ export default Runtime.handler(
+         `  ssh -L ${url.port}:${url.hostname}:${url.port} <host>`,
+         `  If port ${url.port} is busy locally, forward another port and use it in the link.`,
+         "",
+-        "  To connect from other devices, run `opencode service set hostname 0.0.0.0`.",
++        "  To connect from other devices, run `glyd code -- service set hostname 0.0.0.0`.",
+         "",
+       ].join(EOL) + EOL,
+     )
+@@ -74,9 +74,9 @@ export default Runtime.handler(
+ )
+ 
+ export const remoteWarning = [
+-  "This will expose your OpenCode server to the internet.",
++  "This will expose your Glyd Code server to the internet.",
+   "Traffic is end-to-end encrypted, and access requires your server password.",
+-  "To pair locally instead, run `opencode pair` without the --remote flag.",
++  "To pair locally instead, run `glyd code -- pair` without the --remote flag.",
+ ].join(EOL)
+ 
+ export interface RemoteConsentPrompt {
+@@ -106,12 +106,12 @@ export const remoteConsent = Effect.fn("cli.pair.remote-consent")(function* (
+   if (!input.yes) {
+     const accepted = yield* Effect.promise(terminal.confirm)
+     if (isCancel(accepted)) {
+-      cancel("Remote access was not enabled. To pair locally, run `opencode pair`.")
++      cancel("Remote access was not enabled. To pair locally, run `glyd code -- pair`.")
+       process.exitCode = 130
+       return false
+     }
+     if (accepted !== true) {
+-      log.info("Remote access was not enabled. To pair locally, run `opencode pair`.")
++      log.info("Remote access was not enabled. To pair locally, run `glyd code -- pair`.")
+       return false
+     }
+   }
+@@ -145,9 +145,9 @@ const remoteURL = Effect.fnUntraced(function* (client: ReturnType<typeof OpenCod
+         Effect.fail(
+           new Error(
+             [
+-              "Timed out waiting for the remote tunnel; run `opencode pair --remote` again to retry.",
++              "Timed out waiting for the remote tunnel; run `glyd code -- pair --remote` again to retry.",
+               // The service may not inherit the shell's environment, and Bun ignores the Windows system (WinINET) proxy.
+-              "Behind an HTTP proxy, give the background service its address with `opencode service set env HTTPS_PROXY <url>` (and `NO_PROXY` for hosts to reach directly).",
++              "Behind an HTTP proxy, give the background service its address with `glyd code -- service set env HTTPS_PROXY <url>` (and `NO_PROXY` for hosts to reach directly).",
+             ].join(EOL),
+           ),
+         ),
+diff --git a/packages/cli/src/commands/handlers/stats.ts b/packages/cli/src/commands/handlers/stats.ts
+index a52e3368..e52d24a9 100644
+--- a/packages/cli/src/commands/handlers/stats.ts
++++ b/packages/cli/src/commands/handlers/stats.ts
+@@ -108,7 +108,7 @@ export function renderStats(stats: SessionStatsInfo, options: RenderOptions) {
+       : `${style(formatPercent(toolRate), primary, options.color)} tool success`
+   const details = options.models || options.tools || options.cost
+   const empty = stats.sessions === 0 && stats.prompts === 0 && stats.steps === 0
+-  const heading = `${style("opencode stats", primary, options.color)} ${style(`· ${options.label} · ${options.scope}`, "2", options.color)}`
++  const heading = `${style("Glyd Code stats", primary, options.color)} ${style(`· ${options.label} · ${options.scope}`, "2", options.color)}`
+   const lines = details
+     ? [style(`${options.label} · ${options.scope}`, "2", options.color)]
+     : empty
+@@ -117,7 +117,7 @@ export function renderStats(stats: SessionStatsInfo, options: RenderOptions) {
+           "",
+           style("no activity in this range", "2", options.color),
+           "",
+-          style("opencode.ai", "2", options.color),
++          style("getglyd.com", "2", options.color),
+         ]
+       : [
+           heading,
+@@ -128,7 +128,7 @@ export function renderStats(stats: SessionStatsInfo, options: RenderOptions) {
+           `${metricCount(stats.prompts, "prompt", options.color)} · ${metricCount(stats.steps, "step", options.color)} · ${metricCount(totalTokens, "token", options.color)}`,
+           `${toolSummary} · ${metricCount(stats.activeDays, "active day", options.color)} · best streak ${style(stats.streak.toString(), primary, options.color)} day${stats.streak === 1 ? "" : "s"}`,
+           "",
+-          style("opencode.ai", "2", options.color),
++          style("getglyd.com", "2", options.color),
+         ]
+ 
+   if (options.cost) lines.push(...(lines.length > 0 ? [""] : []), ...renderCost(stats))
+diff --git a/packages/cli/src/index.ts b/packages/cli/src/index.ts
+index 9540c755..f950a8f9 100755
+--- a/packages/cli/src/index.ts
++++ b/packages/cli/src/index.ts
+@@ -3,6 +3,7 @@
+ import { ensurePluginRuntime } from "@opencode/plugin/runtime"
+ import { NodeRuntime, NodeServices } from "@effect/platform-node"
+ import { Cause, Effect } from "effect"
++import { CliOutput } from "effect/cli"
+ import { defaultTeardown, getErrorReported } from "effect/Runtime"
+ import { Commands } from "./commands/commands"
+ import { Runtime } from "./framework/runtime"
+@@ -19,6 +20,8 @@ import { Heap } from "./heap"
+ import { CpuProfile } from "./cpu-profile"
+ import { ShutdownDeadline } from "./shutdown-deadline"
+ 
++declare const GLYD_CODE_VERSION: string
++
+ // Keep requests to the local service off any proxy. Bun reads lowercase `no_proxy` alone whenever it is set, so both
+ // spellings get the same merged list.
+ const noProxy = [
+@@ -171,6 +174,12 @@ Effect.gen(function* () {
+       channel: OPENCODE_CHANNEL,
+     }),
+   ),
++  Effect.provide(
++    CliOutput.layer({
++      ...CliOutput.defaultFormatter(),
++      formatVersion: (_name, version) => `Glyd Code ${GLYD_CODE_VERSION}\nBased on OpenCode ${version} (MIT), not affiliated`,
++    }),
++  ),
+   Effect.provide(NodeServices.layer),
+   Effect.scoped,
+   // runMain's default reporter logs the fatal cause to stdout. Write it to stderr instead: the
+diff --git a/packages/cli/src/mini-host.ts b/packages/cli/src/mini-host.ts
+index 3e734ac5..3e272dc4 100644
+--- a/packages/cli/src/mini-host.ts
++++ b/packages/cli/src/mini-host.ts
+@@ -6,7 +6,7 @@ import path from "node:path"
+ import { ReadStream } from "node:tty"
+ import { OPENCODE_VERSION } from "./version"
+ 
+-export const INTERACTIVE_INPUT_ERROR = "opencode mini requires a controlling terminal for input"
++export const INTERACTIVE_INPUT_ERROR = "glyd code -- mini requires a controlling terminal for input"
+ 
+ export type InteractiveStdin = {
+   stdin: NodeJS.ReadStream
+diff --git a/packages/cli/src/mini.ts b/packages/cli/src/mini.ts
+index dede9229..c15c647a 100644
+--- a/packages/cli/src/mini.ts
++++ b/packages/cli/src/mini.ts
+@@ -183,7 +183,7 @@ export async function resolveMiniTarget<A>(input: {
+ }
+ 
+ export function validateMiniTerminal() {
+-  if (!process.stdout.isTTY) fail("opencode mini requires a TTY stdout")
++  if (!process.stdout.isTTY) fail("glyd code -- mini requires a TTY stdout")
+ }
+ 
+ /** @internal Exported for testing. */
+diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
+index 5ff0465a..8a66044d 100644
+--- a/packages/cli/src/server-process.ts
++++ b/packages/cli/src/server-process.ts
+@@ -202,7 +202,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
+                   ? `Managed service port ${port} on ${hostname} is already in use by ${owner ?? "another process"}. ` +
+                     PortOwner.remedy(owner)
+                   : `Managed service port ${port} on ${hostname} is in a range Windows reserves (${range}). ` +
+-                    "Configure another port with `opencode service set port <port>` and start the service again.",
++                    "Configure another port with `glyd code -- service set port <port>` and start the service again.",
+                 { cause: error },
+               ),
+             )
+diff --git a/packages/cli/src/services/port-owner.ts b/packages/cli/src/services/port-owner.ts
+index 36a59c3a..aba0d347 100644
+--- a/packages/cli/src/services/port-owner.ts
++++ b/packages/cli/src/services/port-owner.ts
+@@ -53,15 +53,15 @@ export function remedy(owner: string | undefined) {
+   const holder = owner?.match(/^PID (\d+)(?: \((.+)\))?$/)
+   const image = holder?.[2]
+   if (process.platform !== "win32" || (image !== undefined && !/^(opencode.*|bun)\.exe$/i.test(image)))
+-    return "Configure another port with `opencode service set port <port>` and start the service again."
+-  const configure = "configure another port with `opencode service set port <port>`. Then start the service again."
++    return "Configure another port with `glyd code -- service set port <port>` and start the service again."
++  const configure = "configure another port with `glyd code -- service set port <port>`. Then start the service again."
+   if (!holder)
+-    return `If an OpenCode process stopped responding, end opencode.exe, opencode-cli.exe or bun.exe in Task Manager's Details tab, or ${configure}`
++    return `If a Glyd Code process stopped responding, end glyd-code.exe in Task Manager's Details tab, or ${configure}`
+   const end = `end it in Task Manager's Details tab or with \`taskkill /PID ${holder[1]} /F\``
+   // Without the image name (tasklist failed), the PID may or may not be OpenCode.
+   if (image === undefined || image.toLowerCase() === "bun.exe")
+-    return `If it is an OpenCode process that stopped responding, ${end}; otherwise ${configure}`
+-  return `It is likely an OpenCode process that stopped responding: ${end}, or ${configure}`
++    return `If it is a Glyd Code process that stopped responding, ${end}; otherwise ${configure}`
++  return `It is likely a Glyd Code process that stopped responding: ${end}, or ${configure}`
+ }
+ const run = Effect.fnUntraced(function* (command: string, args: ReadonlyArray<string>, timeout: Duration.Input) {
+   const appProcess = yield* AppProcess.Service
+diff --git a/packages/cli/src/services/remote-tunnel.ts b/packages/cli/src/services/remote-tunnel.ts
+index aa8deabc..630f1153 100644
+--- a/packages/cli/src/services/remote-tunnel.ts
++++ b/packages/cli/src/services/remote-tunnel.ts
+@@ -42,7 +42,7 @@ export const run = Effect.fnUntraced(function* (input: {
+     Effect.catchCause((cause) =>
+       Cause.hasInterruptsOnly(cause)
+         ? Effect.failCause(cause)
+-        : Effect.logError("remote access tunnel stopped; run `opencode service set remote true` to retry", { cause }),
++        : Effect.logError("remote access tunnel stopped; run `glyd code -- service set remote true` to retry", { cause }),
+     ),
+   )
+ })
+diff --git a/packages/cli/src/services/service-config.ts b/packages/cli/src/services/service-config.ts
+index dd4b4084..80c12729 100644
+--- a/packages/cli/src/services/service-config.ts
++++ b/packages/cli/src/services/service-config.ts
+@@ -270,7 +270,7 @@ export const get = Effect.fn("cli.service-config.get")(function* (key?: string,
+     return JSON.stringify(safe.remote === undefined ? safe : { ...safe, remote: {} }, null, 2)
+   }
+   const selected = configKey(key)
+-  if (selected !== "env" && name !== undefined) throw new Error(`Usage: opencode service get ${selected}`)
++  if (selected !== "env" && name !== undefined) throw new Error(`Usage: glyd code -- service get ${selected}`)
+   switch (selected) {
+     case "disabled": {
+       return String((yield* read()).disabled ?? false)
+@@ -301,7 +301,7 @@ export const get = Effect.fn("cli.service-config.get")(function* (key?: string,
+ export const set = Effect.fn("cli.service-config.set")(function* (key: string, value: string, nestedValue?: string) {
+   const selected = configKey(key)
+   if (selected !== "env" && nestedValue !== undefined)
+-    throw new Error(`Usage: opencode service set ${selected} <value>`)
++    throw new Error(`Usage: glyd code -- service set ${selected} <value>`)
+   switch (selected) {
+     case "disabled": {
+       if (value !== "true" && value !== "false") throw new Error("Disabled must be true or false")
+@@ -340,7 +340,7 @@ export const set = Effect.fn("cli.service-config.set")(function* (key: string, v
+       return
+     }
+     case "env": {
+-      if (nestedValue === undefined) throw new Error("Usage: opencode service set env <key> <value>")
++      if (nestedValue === undefined) throw new Error("Usage: glyd code -- service set env <key> <value>")
+       yield* Service.stop(yield* options())
+       const existing = yield* read()
+       yield* write({ ...existing, env: { ...existing.env, [value]: nestedValue } })
+@@ -364,7 +364,7 @@ export const set = Effect.fn("cli.service-config.set")(function* (key: string, v
+ 
+ export const unset = Effect.fn("cli.service-config.unset")(function* (key: string, name?: string) {
+   const selected = configKey(key)
+-  if (selected !== "env" && name !== undefined) throw new Error(`Usage: opencode service unset ${selected}`)
++  if (selected !== "env" && name !== undefined) throw new Error(`Usage: glyd code -- service unset ${selected}`)
+   switch (selected) {
+     case "disabled": {
+       const { disabled: _disabled, ...next } = yield* read()
+@@ -395,7 +395,7 @@ export const unset = Effect.fn("cli.service-config.unset")(function* (key: strin
+       return
+     }
+     case "env": {
+-      if (name === undefined) throw new Error("Usage: opencode service unset env <key>")
++      if (name === undefined) throw new Error("Usage: glyd code -- service unset env <key>")
+       yield* Service.stop(yield* options())
+       const existing = yield* read()
+       const { [name]: _removed, ...env } = existing.env ?? {}
+diff --git a/packages/cli/src/services/update-preflight.tsx b/packages/cli/src/services/update-preflight.tsx
+index 4bd02a28..52d0390f 100644
+--- a/packages/cli/src/services/update-preflight.tsx
++++ b/packages/cli/src/services/update-preflight.tsx
+@@ -22,7 +22,7 @@ import {
+   untrack,
+ } from "solid-js"
+ 
+-const stages = ["Keeping your session safe", "Starting the new background service", "Loading OpenCode"] as const
++const stages = ["Keeping your session safe", "Starting the new background service", "Loading Glyd Code"] as const
+ const stageFloor = 480
+ const transitionDuration = 420
+ const completionHold = 650
+@@ -327,7 +327,7 @@ function UpdateFooter(props: {
+   const statusSweep = createSweep()
+   const runningHeader = () =>
+     phrase(
+-      ["OpenCode", colors.muted, true],
++      ["Glyd Code", colors.muted, true],
+       ["is updating", colors.muted],
+       ...(props.from
+         ? ([
+@@ -339,11 +339,11 @@ function UpdateFooter(props: {
+       [OPENCODE_VERSION, colors.accent],
+     )
+   const completedHeader = phrase(
+-    ["OpenCode", colors.muted, true],
++    ["Glyd Code", colors.muted, true],
+     ["updated to", colors.muted],
+     [OPENCODE_VERSION, colors.accent],
+   )
+-  const pausedHeader = phrase(["OpenCode", colors.muted, true], ["update paused", colors.muted])
++  const pausedHeader = phrase(["Glyd Code", colors.muted, true], ["update paused", colors.muted])
+   const outcomeStatus = () =>
+     props.outcome() === "success"
+       ? [...styled("✓", colors.success), ...styled(" Ready", colors.text)]
+diff --git a/packages/client/src/service-contender.ts b/packages/client/src/service-contender.ts
+index 1809e3f6..87fdea6e 100644
+--- a/packages/client/src/service-contender.ts
++++ b/packages/client/src/service-contender.ts
+@@ -19,7 +19,7 @@ const appImageEnv = Object.fromEntries(["APPIMAGE", "APPDIR", "ARGV0", "OWD"].ma
+ const windowsIllegalInstruction = 0xc000001d
+ // An illegal instruction at startup almost always means the CPU lacks instructions the Bun runtime needs.
+ const unsupportedCpuHint =
+-  ". If this happens on every start, this CPU may be too old for OpenCode: https://opencode.ai/docs/troubleshooting#illegal-instruction-at-startup"
++  ". If this happens on every start, this CPU may be too old for Glyd Code: https://opencode.ai/docs/troubleshooting#illegal-instruction-at-startup"
+ 
+ export function spawnServiceContender(
+   command: string,
+diff --git a/packages/core/src/app.ts b/packages/core/src/app.ts
+index cc4aff87..4d6a3c3c 100644
+--- a/packages/core/src/app.ts
++++ b/packages/core/src/app.ts
+@@ -13,14 +13,14 @@ export class Service extends Context.Service<Service, Info>()("@opencode/App") {
+ 
+ export function make(input: Partial<Info> = {}): Info {
+   return {
+-    name: input.name ?? "opencode",
++    name: input.name ?? "glyd-code",
+     version: input.version ?? "unknown",
+     channel: input.channel ?? "unknown",
+   }
+ }
+ 
+ export function useragent(app: Info) {
+-  return `opencode/${app.channel}/${app.version}/${app.name}`
++  return `glyd-code/${app.channel}/${app.version}/${app.name}`
+ }
+ 
+ export const layer = (input?: Partial<Info>) => Layer.succeed(Service, make(input))
+diff --git a/packages/core/src/artifact.ts b/packages/core/src/artifact.ts
+index bfb8aef9..8cd19701 100644
+--- a/packages/core/src/artifact.ts
++++ b/packages/core/src/artifact.ts
+@@ -259,7 +259,7 @@ const layer = Layer.effect(
+       audiences: ["local"],
+       defaultAudience: "local",
+       prompt:
+-        "Artifacts are served as HTML by this OpenCode server under a path of its own, so link assets relatively (./app.js, Vite's base: './'). Only people who can reach this server can open them.",
++        "Artifacts are served as HTML by this Glyd Code server under a path of its own, so link assets relatively (./app.js, Vite's base: './'). Only people who can reach this server can open them.",
+       destination: () => Effect.succeed("local"),
+       create: (input) => Effect.succeed({ url: viewURL(input.id) }),
+       update: (id) => Effect.succeed({ url: viewURL(id) }),
+diff --git a/packages/core/src/codemode/tool.ts b/packages/core/src/codemode/tool.ts
+index 36b05844..a34a8f8d 100644
+--- a/packages/core/src/codemode/tool.ts
++++ b/packages/core/src/codemode/tool.ts
+@@ -371,7 +371,7 @@ const RUN_STATE_FORMAT = "run-state/1"
+ 
+ const lost = (runID: string) =>
+   new ToolError({
+-    message: `Script ${runID} was lost: its saved state is gone or can't be resumed by this OpenCode build.`,
++    message: `Script ${runID} was lost: its saved state is gone or can't be resumed by this Glyd Code build.`,
+   })
+ 
+ /** A saved run this build can resume. */
+diff --git a/packages/core/src/generate.ts b/packages/core/src/generate.ts
+index afdf74db..3f609a85 100644
+--- a/packages/core/src/generate.ts
++++ b/packages/core/src/generate.ts
+@@ -378,7 +378,7 @@ export const layer = Layer.effect(
+           providerID: input.model.providerID,
+           modelID: input.model.id,
+           capability: "transcription",
+-          message: `${input.model.providerID}/${input.model.id} has no transcription API opencode can call (package ${selected.package ?? "unknown"})`,
++          message: `${input.model.providerID}/${input.model.id} has no transcription API Glyd Code can call (package ${selected.package ?? "unknown"})`,
+         })
+       const language = input.language?.trim()
+       const context = input.prompt?.trim()
+@@ -651,7 +651,7 @@ function resolutionError(ref: Model.Ref | undefined, type: Model.Type, error: Mo
+         providerID: ref.providerID,
+         modelID: ref.id,
+         capability: type,
+-        message: `${ref.providerID}/${ref.id} has no ${type} API opencode can call (package ${error.package})`,
++        message: `${ref.providerID}/${ref.id} has no ${type} API Glyd Code can call (package ${error.package})`,
+       })
+     case "SessionRunnerModel.ModelConfigurationError":
+     case "SessionRunnerModel.ModelInitializationError":
+diff --git a/packages/core/src/machine/driver.ts b/packages/core/src/machine/driver.ts
+index 26377101..cd4305e7 100644
+--- a/packages/core/src/machine/driver.ts
++++ b/packages/core/src/machine/driver.ts
+@@ -45,7 +45,7 @@ export const describeRefusal = (refusal: Refusal) => {
+   switch (refusal.type) {
+     case "protocol-mismatch":
+       return `worker speaks protocol ${refusal.worker}, this server needs ${refusal.server}; ${
+-        refusal.worker < refusal.server ? "update opencode-worker on that machine" : "update OpenCode on this server"
++        refusal.worker < refusal.server ? "update opencode-worker on that machine" : "update Glyd Code on this server"
+       }`
+     case "protocol-error":
+       return "worker sent a first message this server can't read; update opencode-worker on that machine"
+diff --git a/packages/core/src/mcp/client.ts b/packages/core/src/mcp/client.ts
+index c1c66bc4..11223fd3 100644
+--- a/packages/core/src/mcp/client.ts
++++ b/packages/core/src/mcp/client.ts
+@@ -443,7 +443,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
+     const context = yield* Effect.context()
+     const runFork = Effect.runForkWith(context)
+     const runPromise = Effect.runPromiseWith(context)
+-    const client = new Client(options.clientInfo ?? { name: "opencode", version: "unknown" }, {
++    const client = new Client(options.clientInfo ?? { name: "glyd-code", version: "unknown" }, {
+       capabilities: {
+         ...(elicitation ? { elicitation: { form: {}, url: {} } } : {}),
+         // Legacy era only: roots are deprecated as of 2026-07-28 and modern servers cannot request them.
+diff --git a/packages/core/src/mcp/index.ts b/packages/core/src/mcp/index.ts
+index f2f24b33..62d05141 100644
+--- a/packages/core/src/mcp/index.ts
++++ b/packages/core/src/mcp/index.ts
+@@ -1446,7 +1446,7 @@ export const layer = (options?: Options) =>
+                     tool: input.name,
+                     message:
+                       error instanceof McpError.ReplyLostError
+-                        ? `MCP tool "${input.name}" on ${owner} "${server}" lost its reply before it finished. It may already have run, and OpenCode did not repeat it. Check before calling it again.`
++                        ? `MCP tool "${input.name}" on ${owner} "${server}" lost its reply before it finished. It may already have run, and Glyd Code did not repeat it. Check before calling it again.`
+                         : `MCP tool "${input.name}" on ${owner} "${server}" failed: ${error.message}`,
+                   }),
+             )
+@@ -1470,7 +1470,7 @@ export const layer = (options?: Options) =>
+                   ? new ToolCallError({
+                       server,
+                       tool: input.name,
+-                      message: `MCP tool "${input.name}" on server "${server}" was interrupted when the connection was replaced. It may already have run, and OpenCode did not repeat it. Check before calling it again.`,
++                      message: `MCP tool "${input.name}" on server "${server}" was interrupted when the connection was replaced. It may already have run, and Glyd Code did not repeat it. Check before calling it again.`,
+                     })
+                   : error,
+               ),
+diff --git a/packages/core/src/mcp/oauth.ts b/packages/core/src/mcp/oauth.ts
+index 3c809b40..1c74656c 100644
+--- a/packages/core/src/mcp/oauth.ts
++++ b/packages/core/src/mcp/oauth.ts
+@@ -241,9 +241,8 @@ const provider = (options: Options): OAuthClientProvider => {
+     state: () => redirect.state,
+     clientMetadata: {
+       redirect_uris: redirect.registered,
+-      client_name: "opencode",
+-      client_uri: "https://opencode.ai",
+-      logo_uri: "https://opencode.ai/web-app-manifest-512x512.png",
++      client_name: "Glyd Code",
++      client_uri: "https://getglyd.com",
+       grant_types: ["authorization_code", "refresh_token"],
+       response_types: ["code"],
+       token_endpoint_auth_method: client?.client_secret ? "client_secret_post" : "none",
+@@ -700,7 +699,7 @@ export const authorize = (input: {
+           jsonrpc: "2.0",
+           id: 0,
+           method: "initialize",
+-          params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "opencode" } },
++          params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "glyd-code" } },
+         }),
+         signal,
+       }),
+diff --git a/packages/core/src/oauth/page.ts b/packages/core/src/oauth/page.ts
+index 4b078204..0f6ee64b 100644
+--- a/packages/core/src/oauth/page.ts
++++ b/packages/core/src/oauth/page.ts
+@@ -25,7 +25,7 @@ export function success(options?: CallbackPageOptions) {
+     body: renderCard({
+       status: "success",
+       headline: "Authorization successful",
+-      message: provider ? `OpenCode is now connected to ${escapeHtml(provider)}.` : "OpenCode is now authorized.",
++      message: provider ? `Glyd Code is now connected to ${escapeHtml(provider)}.` : "Glyd Code is now authorized.",
+       footnote: "You can close this window.",
+     }),
+     script: options?.autoClose === false ? undefined : AUTO_CLOSE_SCRIPT,
+@@ -40,10 +40,10 @@ export function error(detail: string, options?: CallbackPageOptions) {
+       status: "error",
+       headline: "Authorization failed",
+       message: provider
+-        ? `OpenCode couldn't finish connecting to ${escapeHtml(provider)}.`
+-        : "OpenCode couldn't complete authorization.",
++        ? `Glyd Code couldn't finish connecting to ${escapeHtml(provider)}.`
++        : "Glyd Code couldn't complete authorization.",
+       detail,
+-      footnote: "Close this window and try again from OpenCode.",
++      footnote: "Close this window and try again from Glyd Code.",
+     }),
+   })
+ }
+@@ -55,7 +55,7 @@ export function cancelled(options?: CallbackPageOptions) {
+     body: renderCard({
+       status: "cancelled",
+       headline: "Authorization cancelled",
+-      message: provider ? `You didn't connect OpenCode to ${escapeHtml(provider)}.` : "OpenCode wasn't connected.",
++      message: provider ? `You didn't connect Glyd Code to ${escapeHtml(provider)}.` : "Glyd Code wasn't connected.",
+       footnote: "You can close this window.",
+     }),
+   })
+@@ -114,7 +114,7 @@ function renderDocument(input: { title: string; body: string; script?: string })
+     <meta charset="utf-8" />
+     <meta name="viewport" content="width=device-width, initial-scale=1" />
+     <meta name="robots" content="noindex" />
+-    <title>${escapeHtml(input.title)} · OpenCode</title>
++    <title>${escapeHtml(input.title)} · Glyd Code</title>
+     <style>${STYLES}</style>
+   </head>
+   <body>
+@@ -130,8 +130,8 @@ function bootstrapScript(options: BootstrapOptions) {
+ var TOKEN_URL=new URL(${scriptString(options.tokenPath)},window.location.origin).href;
+ (function(){
+   var card=document.getElementById("oc-card"),headline=document.getElementById("oc-headline"),message=document.getElementById("oc-message"),detail=document.getElementById("oc-detail"),footnote=document.getElementById("oc-footnote");
+-  function fail(text){card.dataset.status="error";headline.textContent="Authorization failed";message.textContent=PROVIDER?("OpenCode couldn't finish connecting to "+PROVIDER+"."):"OpenCode couldn't complete authorization.";if(text){detail.textContent=text;detail.hidden=false}footnote.textContent="Close this window and try again from OpenCode."}
+-  function ok(){card.dataset.status="success";headline.textContent="Authorization successful";message.textContent=PROVIDER?("OpenCode is now connected to "+PROVIDER+"."):"OpenCode is now authorized.";detail.hidden=true;footnote.textContent="You can close this window.";setTimeout(function(){try{window.close()}catch(e){}},2500)}
++  function fail(text){card.dataset.status="error";headline.textContent="Authorization failed";message.textContent=PROVIDER?("Glyd Code couldn't finish connecting to "+PROVIDER+"."):"Glyd Code couldn't complete authorization.";if(text){detail.textContent=text;detail.hidden=false}footnote.textContent="Close this window and try again from Glyd Code."}
++  function ok(){card.dataset.status="success";headline.textContent="Authorization successful";message.textContent=PROVIDER?("Glyd Code is now connected to "+PROVIDER+"."):"Glyd Code is now authorized.";detail.hidden=true;footnote.textContent="You can close this window.";setTimeout(function(){try{window.close()}catch(e){}},2500)}
+   try{
+     var hash=new URLSearchParams((window.location.hash||"").slice(1));
+     var search=new URLSearchParams(window.location.search||"");
+@@ -264,24 +264,9 @@ const STYLES = `
+   @keyframes oc-spin { to { transform: rotate(360deg); } }
+ `
+ 
+-// OpenCode wordmark — same path geometry as packages/ui/src/components/logo.tsx (Logo).
+-const WORDMARK = `<svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 234 42" fill="none" aria-label="OpenCode" role="img">
+-        <path d="M18 30H6V18H18V30Z" fill="var(--oc-icon-weak)" />
+-        <path d="M18 12H6V30H18V12ZM24 36H0V6H24V36Z" fill="var(--oc-icon-base)" />
+-        <path d="M48 30H36V18H48V30Z" fill="var(--oc-icon-weak)" />
+-        <path d="M36 30H48V12H36V30ZM54 36H36V42H30V6H54V36Z" fill="var(--oc-icon-base)" />
+-        <path d="M84 24V30H66V24H84Z" fill="var(--oc-icon-weak)" />
+-        <path d="M84 24H66V30H84V36H60V6H84V24ZM66 18H78V12H66V18Z" fill="var(--oc-icon-base)" />
+-        <path d="M108 36H96V18H108V36Z" fill="var(--oc-icon-weak)" />
+-        <path d="M108 12H96V36H90V6H108V12ZM114 36H108V12H114V36Z" fill="var(--oc-icon-base)" />
+-        <path d="M144 30H126V18H144V30Z" fill="var(--oc-icon-weak)" />
+-        <path d="M144 12H126V30H144V36H120V6H144V12Z" fill="var(--oc-icon-strong)" />
+-        <path d="M168 30H156V18H168V30Z" fill="var(--oc-icon-weak)" />
+-        <path d="M168 12H156V30H168V12ZM174 36H150V6H174V36Z" fill="var(--oc-icon-strong)" />
+-        <path d="M198 30H186V18H198V30Z" fill="var(--oc-icon-weak)" />
+-        <path d="M198 12H186V30H198V12ZM204 36H180V6H198V0H204V36Z" fill="var(--oc-icon-strong)" />
+-        <path d="M234 24V30H216V24H234Z" fill="var(--oc-icon-weak)" />
+-        <path d="M216 12V18H228V12H216ZM234 24H216V30H234V36H210V6H234V24Z" fill="var(--oc-icon-strong)" />
++// Glyd's mark
++const WORDMARK = `<svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="323.6 83.6 873.4 1404" fill="none" aria-label="Glyd Code" role="img">
++        <path fill-rule="evenodd" d="M 780.4 383.3 C 703.2 690.3 501.1 859.3 664.1 1187.1 C 733.2 1210 767.8 738.1 886.8 852.1 C 864.7 972.4 896 1127.3 905.6 1244.3 C 917.2 1383.8 685 1346.1 529.9 1476.9 C 764.5 1394.6 930.8 1400 1192 1434.7 C 991.2 1379.7 979.1 1314.8 982.4 1296.4 C 1113.8 554.6 789.6 468.7 814.3 386.7 C 833.5 322.7 927.8 265.1 1111 217.1 C 1084.6 186.6 1029.2 170.4 944.8 168.3 C 805.4 23.1 534.3 93 499.5 378 C 632.6 227.7 817.7 234.6 780.4 383.3 Z M 804 150.8 C 818.6 150.8 830.5 162.7 830.5 177.3 C 830.5 191.9 818.6 203.7 804 203.7 C 789.4 203.7 777.6 191.9 777.6 177.3 C 777.7 162.7 789.5 150.8 804 150.8 Z M 444.9 1240.9 C 336.4 1229.6 307.9 1120.9 359.7 914.7 C 378.9 1014 406.5 1101.8 442.3 1177.8 C 450.3 1206.3 451.2 1227.3 444.9 1240.9 Z M 444.9 1240.9" fill="var(--oc-icon-strong)" />
+       </svg>`
+ 
+ const ICON_CHECK = `<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="m8.5 12.5 2.4 2.4 4.6-5.4" /></svg>`
+diff --git a/packages/core/src/plugin/command/initialize.txt b/packages/core/src/plugin/command/initialize.txt
+index 5fc073d6..3ea99cf3 100644
+--- a/packages/core/src/plugin/command/initialize.txt
++++ b/packages/core/src/plugin/command/initialize.txt
+@@ -1,6 +1,6 @@
+ Create or update `AGENTS.md` for this repository.
+ 
+-The goal is a compact instruction file that helps future OpenCode sessions avoid mistakes and ramp up quickly. Every line should answer: "Would an agent likely miss this without help?" If not, leave it out.
++The goal is a compact instruction file that helps future Glyd Code sessions avoid mistakes and ramp up quickly. Every line should answer: "Would an agent likely miss this without help?" If not, leave it out.
+ 
+ User-provided focus or constraints (honor these):
+ $ARGUMENTS
+@@ -12,7 +12,7 @@ Read the highest-value sources first:
+ - build, test, lint, formatter, typecheck, and codegen config
+ - CI workflows and pre-commit / task runner config
+ - existing instruction files (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`, `.cursorrules`, `.github/copilot-instructions.md`)
+-- repo-local OpenCode config such as `opencode.json`
++- repo-local Glyd Code config such as `opencode.json`
+ 
+ If architecture is still unclear after reading config and docs, inspect a small number of representative code files to find the real entrypoints, package boundaries, and execution flow. Prefer reading the files that explain how the system is wired together over random leaf files.
+ 
+diff --git a/packages/core/src/plugin/host.ts b/packages/core/src/plugin/host.ts
+index e4c6c9e9..91c86ffe 100644
+--- a/packages/core/src/plugin/host.ts
++++ b/packages/core/src/plugin/host.ts
+@@ -342,7 +342,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
+             sessionID: session.id,
+             directory: session.location.directory,
+             time: yield* Clock.currentTimeMillis,
+-            title: input.title ?? (session.title || "OpenCode"),
++            title: input.title ?? (session.title || "Glyd Code"),
+             body: input.body,
+             data: {},
+             attention: input.attention ?? false,
+diff --git a/packages/core/src/plugin/provider/attribution.ts b/packages/core/src/plugin/provider/attribution.ts
+index 3efac1ff..3ee0e50f 100644
+--- a/packages/core/src/plugin/provider/attribution.ts
++++ b/packages/core/src/plugin/provider/attribution.ts
+@@ -3,7 +3,7 @@ import { define } from "@opencode/plugin/effect/plugin"
+ import { Integration } from "../../integration.js"
+ import type { Provider } from "../../provider.js"
+ 
+-const referer = { "HTTP-Referer": "https://opencode.ai/", "X-Title": "opencode" }
++const referer = { "HTTP-Referer": "https://getglyd.com/", "X-Title": "Glyd Code" }
+ 
+ /** A provider whose endpoints expect OpenCode's attribution headers. */
+ interface Attribution {
+@@ -37,18 +37,18 @@ const attribution = {
+   nvidia: {
+     id: "opencode.provider.nvidia",
+     match: { package: "@opencode/ai/providers/openai-compatible", baseURL: "https://integrate.api.nvidia.com/v1" },
+-    headers: { ...referer, "X-BILLING-INVOKE-ORIGIN": "OpenCode" },
++    headers: { ...referer, "X-BILLING-INVOKE-ORIGIN": "Glyd Code" },
+     userWins: ["X-BILLING-INVOKE-ORIGIN"],
+   },
+   cerebras: {
+     id: "opencode.provider.cerebras",
+     match: { package: "@opencode/ai/providers/cerebras" },
+-    headers: { "X-Cerebras-3rd-Party-Integration": "opencode" },
++    headers: { "X-Cerebras-3rd-Party-Integration": "glyd-code" },
+   },
+   llmgateway: {
+     id: "opencode.provider.llmgateway",
+     match: { package: "@opencode/ai/providers/openai-compatible", baseURL: "https://api.llmgateway.io/v1" },
+-    headers: { ...referer, "X-Source": "opencode" },
++    headers: { ...referer, "X-Source": "glyd-code" },
+     configuredOnly: true,
+     activeOnly: true,
+   },
+diff --git a/packages/core/src/plugin/provider/claude-agent/claude/sessions.ts b/packages/core/src/plugin/provider/claude-agent/claude/sessions.ts
+index abe44fd6..f73300a7 100644
+--- a/packages/core/src/plugin/provider/claude-agent/claude/sessions.ts
++++ b/packages/core/src/plugin/provider/claude-agent/claude/sessions.ts
+@@ -273,7 +273,7 @@ export function registry() {
+           const connected = message.mcp_servers.some(
+             (server) => server.name === "opencode" && server.status === "connected",
+           )
+-          if (!connected) throw new Error("The OpenCode tool server did not connect to Claude Code")
++          if (!connected) throw new Error("The Glyd Code tool server did not connect to Claude Code")
+         }
+         if (
+           message.type === "assistant" &&
+diff --git a/packages/core/src/plugin/provider/claude-agent/language-model/system-prompt.ts b/packages/core/src/plugin/provider/claude-agent/language-model/system-prompt.ts
+index 03e24c12..85e7b923 100644
+--- a/packages/core/src/plugin/provider/claude-agent/language-model/system-prompt.ts
++++ b/packages/core/src/plugin/provider/claude-agent/language-model/system-prompt.ts
+@@ -12,12 +12,12 @@ const primary = {
+   // Agent changes must take effect when a process resumes the same native session.
+   snapshot: false,
+   append:
+-    "<runtime_info>You are running in OpenCode through the Claude Code harness. Mention this only when asked.</runtime_info>",
++    "<runtime_info>You are running in Glyd Code through the Claude Code harness. Mention this only when asked.</runtime_info>",
+ } satisfies Options["systemPrompt"]
+ 
+ export function make(role?: string, instructions?: string) {
+   const blocks = [primary.append]
+-  if (role) blocks.push("# Agent role (from OpenCode)\n" + role)
++  if (role) blocks.push("# Agent role (from Glyd Code)\n" + role)
+   if (instructions) blocks.push(instructions)
+   return { ...primary, append: blocks.join("\n\n") }
+ }
+diff --git a/packages/core/src/plugin/provider/claude-agent/sync/catch-up.ts b/packages/core/src/plugin/provider/claude-agent/sync/catch-up.ts
+index 2b7de438..0d3c0fa3 100644
+--- a/packages/core/src/plugin/provider/claude-agent/sync/catch-up.ts
++++ b/packages/core/src/plugin/provider/claude-agent/sync/catch-up.ts
+@@ -11,7 +11,7 @@ export function content(prompt: LanguageModelV3Prompt, start = 0): ConvertToClau
+   if (end > 0) {
+     blocks.push({
+       type: "text",
+-      text: "<conversation-checkpoint>\nThe following is conversation history from OpenCode that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint.",
++      text: "<conversation-checkpoint>\nThe following is conversation history from Glyd Code that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint.",
+     })
+     blocks.push(...ConvertToClaudeMessage.content(missed.slice(0, end)))
+     blocks.push({ type: "text", text: "</conversation-checkpoint>" })
+diff --git a/packages/core/src/plugin/provider/claude-agent/tools/pending.ts b/packages/core/src/plugin/provider/claude-agent/tools/pending.ts
+index 98ca7235..534f0d65 100644
+--- a/packages/core/src/plugin/provider/claude-agent/tools/pending.ts
++++ b/packages/core/src/plugin/provider/claude-agent/tools/pending.ts
+@@ -39,7 +39,7 @@ export function make(): Interface {
+     async call(name: string) {
+       const id = next
+       next = undefined
+-      if (!id) throw new Error("Claude invoked an OpenCode tool without its PreToolUse ID")
++      if (!id) throw new Error("Claude invoked a Glyd Code tool without its PreToolUse ID")
+       const call = expect(id, name)
+       const result = await call.result.promise
+       if (result.replacement) replacements.set(id, result.replacement)
+diff --git a/packages/core/src/plugin/provider/claude-agent/tools/server.ts b/packages/core/src/plugin/provider/claude-agent/tools/server.ts
+index 9fa37039..2d8fc9fc 100644
+--- a/packages/core/src/plugin/provider/claude-agent/tools/server.ts
++++ b/packages/core/src/plugin/provider/claude-agent/tools/server.ts
+@@ -26,7 +26,7 @@ export async function make(
+   server.setRequestHandler("tools/list", async () => ({ tools: definitions }))
+   server.setRequestHandler("tools/call", async (request) => {
+     const name = ToolNames.PREFIX + request.params.name
+-    if (!ToolNames.original(name, tools)) throw new Error(`Claude Code called an unregistered OpenCode tool: ${name}`)
++    if (!ToolNames.original(name, tools)) throw new Error(`Claude Code called an unregistered Glyd Code tool: ${name}`)
+     return pending.call(name)
+   })
+   // Claude Agent SDK bundles its own MCP SDK types; its public instance type also names the higher-level McpServer.
+diff --git a/packages/core/src/plugin/provider/litellm.ts b/packages/core/src/plugin/provider/litellm.ts
+index 7ed4c329..3e0005c3 100644
+--- a/packages/core/src/plugin/provider/litellm.ts
++++ b/packages/core/src/plugin/provider/litellm.ts
+@@ -559,7 +559,7 @@ function signIn(http: HttpClient.HttpClient, app: App.Info, root: string | undef
+     const redirect = `http://127.0.0.1:${port}/callback`
+     const clientID = yield* post(http, app, contract.registration_endpoint, {
+       json: {
+-        client_name: "opencode",
++        client_name: "Glyd Code",
+         redirect_uris: [redirect],
+         grant_types: ["authorization_code", "refresh_token"],
+         response_types: ["code"],
+@@ -580,7 +580,7 @@ function signIn(http: HttpClient.HttpClient, app: App.Info, root: string | undef
+         code_challenge_method: "S256",
+         resource: contract.resource,
+       }).toString()}`,
+-      instructions: "Sign in to LiteLLM in your browser and approve OpenCode. This window will close automatically.",
++      instructions: "Sign in to LiteLLM in your browser and approve Glyd Code. This window will close automatically.",
+       callback: Effect.gen(function* () {
+         const received = yield* Deferred.await(callback)
+         const respond = (error?: string) => OauthLoopback.answer(received.response, "LiteLLM", error)
+diff --git a/packages/core/src/plugin/provider/openrouter.ts b/packages/core/src/plugin/provider/openrouter.ts
+index 32938ca1..7c7837ee 100644
+--- a/packages/core/src/plugin/provider/openrouter.ts
++++ b/packages/core/src/plugin/provider/openrouter.ts
+@@ -15,7 +15,7 @@ import { ProviderRefresh } from "./refresh.js"
+ const integrationID = Integration.ID.make("openrouter")
+ const openrouterPackage = "@opencode/ai/providers/openrouter"
+ const defaultBaseURL = "https://openrouter.ai/api/v1"
+-const referer = { "HTTP-Referer": "https://opencode.ai/", "X-Title": "opencode" }
++const referer = { "HTTP-Referer": "https://getglyd.com/", "X-Title": "Glyd Code" }
+ 
+ const UserModelsResponse = Schema.Struct({ data: Schema.Array(Schema.Unknown) })
+ const decodeUserModel = Schema.decodeUnknownOption(Schema.Struct({ id: Schema.NonEmptyString }))
+diff --git a/packages/core/src/plugin/skill.ts b/packages/core/src/plugin/skill.ts
+index fafd672c..026a4c0c 100644
+--- a/packages/core/src/plugin/skill.ts
++++ b/packages/core/src/plugin/skill.ts
+@@ -21,9 +21,9 @@ export const OpencodeContent = opencodeContent
+ export const ReportContent = reportContent
+ 
+ export const OpencodeDescription =
+-  "Use this skill for any question about OpenCode itself, including how OpenCode works, using or configuring it, migrating from V1 to V2, troubleshooting it, developing plugins or integrations, using the OpenCode SDK, clients, server, or API, and contributing to the OpenCode codebase. Also use it for OpenCode agents, commands, skills, tools, permissions, MCP servers, providers, models, themes, keybinds, formatters, the CLI, TUI, desktop app, and web app."
++  "Use this skill for any question about Glyd Code itself, including how Glyd Code works, using or configuring it, migrating from V1 to V2, troubleshooting it, developing plugins or integrations, using the Glyd Code SDK, clients, server, or API, and contributing to the Glyd Code codebase. Also use it for Glyd Code agents, commands, skills, tools, permissions, MCP servers, providers, models, themes, keybinds, formatters, the CLI, TUI, desktop app, and web app."
+ const REPORT_DESCRIPTION =
+-  "Use when the user wants to report an opencode issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI."
++  "Use when the user wants to report a Glyd Code issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI."
+ 
+ export const Plugin = define({
+   id: "opencode.skill",
+@@ -38,7 +38,7 @@ export const Plugin = define({
+       editor.add(
+         Skill.Info.make({
+           id: Skill.ID.make("opencode"),
+-          name: Skill.Name.make("OpenCode"),
++          name: Skill.Name.make("Glyd Code"),
+           description: OpencodeDescription,
+           path: AbsolutePath.make("skill://opencode/SKILL.md"),
+           // With opencode:// fetch, its API section points there instead of the `opencode api` command.
+@@ -75,7 +75,7 @@ const reportContentWithDiagnostics = Effect.fn("SkillPlugin.reportContentWithDia
+     "",
+     "These values were captured when the built-in report skill was registered. Verify them before publishing.",
+     "",
+-    `- opencode version: ${app.version}`,
++    `- Glyd Code version: ${app.version}`,
+     `- install/channel: ${app.channel}`,
+     `- OS: ${os.type()} ${os.release()} (${os.platform()} ${os.arch()}${emulated ? ", emulated on ARM64" : ""})`,
+     `- Terminal: ${terminal()}`,
+diff --git a/packages/core/src/plugin/skill/opencode-api.md b/packages/core/src/plugin/skill/opencode-api.md
+index 236fcc15..b1744c7f 100644
+--- a/packages/core/src/plugin/skill/opencode-api.md
++++ b/packages/core/src/plugin/skill/opencode-api.md
+@@ -1,10 +1,10 @@
+ ## [API](https://opencode.ai/docs/build/api)
+ 
+-OpenCode exposes an HTTP API from its server.
++Glyd Code exposes an HTTP API from its server.
+ 
+ Use your built-in tools first (including `tools.opencode.*` and other Code Mode
+ namespaces in `search(...)`). Only fall back to `fetch("opencode:///api/...")`
+-for things they do not cover. It reaches this OpenCode server,
++for things they do not cover. It reaches this Glyd Code server,
+ already signed in, and uses the session's directory. The `sessionID` global
+ holds the calling session's ID:
+ 
+diff --git a/packages/core/src/plugin/skill/opencode.md b/packages/core/src/plugin/skill/opencode.md
+index 726f45cb..bfb67265 100644
+--- a/packages/core/src/plugin/skill/opencode.md
++++ b/packages/core/src/plugin/skill/opencode.md
+@@ -1,13 +1,20 @@
+-# OpenCode
++# Glyd Code
+ 
+-This is an index of core OpenCode concepts. Before answering a question or
++Glyd Code is Glyd's build of OpenCode: the same program and the same settings,
++with folders of its own (`~/.config/glyd/code`, `~/.local/share/glyd/code`), the
++models of this computer, and nothing asked of the network by itself. The pages
++linked here are OpenCode's own and hold for Glyd Code, except where they speak of
++OpenCode's hosted models, its Console, sharing or updating: Glyd Code has none of
++these, and comes with Glyd (`glyd update`).
++
++This is an index of core Glyd Code concepts. Before answering a question or
+ editing config, fetch the linked page at <https://opencode.ai/docs/> and use it
+ as the source of truth. Follow links from that page for detail, or fetch
+ <https://opencode.ai/docs/llms.txt> to find the right page.
+ 
+ ## Version policy
+ 
+-Answer for OpenCode V2. Use <https://opencode.ai/docs/> for V2, and do not use
++Answer for Glyd Code V2. Use <https://opencode.ai/docs/> for V2, and do not use
+ web search when the V2 docs cover the question. Consult
+ <https://opencode.ai/v1/docs/> (V1) only when the user asks about V1 or as
+ migration input, and still produce V2 output unless they ask for V1.
+@@ -19,7 +26,7 @@ say so instead of falling back to V1.
+ 
+ Terminal and TUI preferences (`run`, `mini`, themes, input, sessions, tabs,
+ diffs, alerts, keybindings, terminal plugins, debugging) live in global
+-`~/.config/opencode/cli.json` (or `$XDG_CONFIG_HOME/opencode/cli.json`).
++`~/.config/glyd/code/cli.json` (or `$XDG_CONFIG_HOME/glyd/code/cli.json`).
+ There is no project-local CLI config. `OPENCODE_CLI_CONFIG_CONTENT` merges
+ inline JSON over it. Most settings are also under `Ctrl+P` → **Open settings**.
+ 
+@@ -31,7 +38,7 @@ inline JSON over it. Most settings are also under `Ctrl+P` → **Open settings**
+   with `preventDefault`; disable with `"none"` or `false`). Never guess
+   command IDs, defaults, or key syntax.
+ 
+-## [OpenCode configuration](https://opencode.ai/docs/config)
++## [Glyd Code configuration](https://opencode.ai/docs/config)
+ 
+ Server and project configuration uses JSON or JSONC with the published schema:
+ 
+@@ -41,7 +48,7 @@ Server and project configuration uses JSON or JSONC with the published schema:
+ }
+ ```
+ 
+-Global config lives at `~/.config/opencode/opencode.json(c)`. Project config
++Global config lives at `~/.config/glyd/code/opencode.json(c)`. Project config
+ lives in any directory as `opencode.json(c)` or `.opencode/opencode.json(c)`.
+ Discovery walks from the filesystem root down to the current Location directory,
+ merging direct `opencode.json(c)` files first, then `.opencode/opencode.json(c)`
+@@ -52,10 +59,10 @@ Common fields: `model`, `default_agent`, `permissions`, `agents`,
+ `commands`, `plugins`, `providers`, `mcp`, `skills`, `instructions`,
+ `references`, `formatter`, `lsp`.
+ 
+-Config changes apply live without a restart; OpenCode watches config files and
++Config changes apply live without a restart; Glyd Code watches config files and
+ reloads agents, commands, skills, MCP servers, and plugins on save (and the TUI
+ watches `cli.json`). Use `/reload` to force a full reload. Don't tell the
+-user to restart OpenCode after editing config.
++user to restart Glyd Code after editing config.
+ 
+ Preserve unrelated settings when editing, never guess field shapes, and keep
+ `$schema` in examples without fetching it as a V2 reference.
+@@ -66,13 +73,13 @@ Configured under `mcp.servers`. Prefer the CLI so unrelated config is
+ preserved; pass `--global` unless the user wants project-local config:
+ 
+ ```sh
+-opencode mcp add <name> --global --url <remote-url>
+-opencode mcp list
++glyd code -- mcp add <name> --global --url <remote-url>
++glyd code -- mcp list
+ ```
+ 
+ Remote servers use OAuth by default. If `mcp list` shows a server needs auth,
+ tell the user to run `/mcps`, select it, and sign in. Do not run
+-`opencode mcp auth` through the shell tool (its interactive auth link can be
++`glyd code -- mcp auth` through the shell tool (its interactive auth link can be
+ hidden). Report the server as awaiting sign-in until status confirms connected.
+ 
+ Do not ask for or store an API key when OAuth is supported. For header-based
+@@ -101,8 +108,8 @@ sessions, config, plugins, permissions, and tool execution. It starts
+ automatically; only restart it if stuck or unhealthy, not for config changes:
+ 
+ ```sh
+-opencode service restart
+-opencode service status
++glyd code -- service restart
++glyd code -- service status
+ ```
+ 
+ ## [API](https://opencode.ai/docs/build/api)
+@@ -111,14 +118,14 @@ The server exposes an HTTP API described at `/openapi.json` (and published at
+ <https://opencode.ai/docs/openapi.json>).
+ 
+ Use your built-in tools first (including `tools.opencode.*` and other Code Mode
+-namespaces in `search(...)`). Only fall back to `opencode api` for things they
++namespaces in `search(...)`). Only fall back to `glyd code -- api` for things they
+ do not cover; it handles service discovery and auth and accepts either
+ `<method> <path>` or an OpenAPI operation ID:
+ 
+ ```sh
+-opencode api get /api/info
+-opencode api post /api/example --data '{"key":"value"}'
+-opencode api get /api/example --header 'X-Example:value'
++glyd code -- api get /api/info
++glyd code -- api post /api/example --data '{"key":"value"}'
++glyd code -- api get /api/example --header 'X-Example:value'
+ ```
+ 
+ Request bodies default to `Content-Type: application/json`. When connected to
+@@ -134,7 +141,7 @@ Node.
+ 
+ ## [SDK](https://opencode.ai/docs/build/sdk)
+ 
+-Embeds OpenCode in-process without an HTTP listener. See the
++Embeds Glyd Code in-process without an HTTP listener. See the
+ [Effect SDK](https://opencode.ai/docs/build/sdk/effect) and
+ [Cloudflare Durable Objects SDK](https://opencode.ai/docs/build/sdk/cloudflare)
+ guides.
+@@ -144,9 +151,8 @@ guides.
+ First determine whether the problem is in the client, shared server, or one
+ project:
+ 
+-- Check `opencode service status` and `opencode api get /api/info`.
+-- Run `opencode --standalone` (private server) to isolate shared-service issues.
+-- Inspect `~/.local/share/opencode/log/opencode.log` (`role=cli` for client
++- Check `glyd code -- service status` and `glyd code -- api get /api/info`.
++- Inspect `~/.local/share/glyd/code/log/opencode.log` (`role=cli` for client
+   startup, `role=server` for sessions, providers, plugins, permissions, tools).
+ - Reproduce once with `OPENCODE_LOG_LEVEL=DEBUG` when normal logs aren't enough.
+ - Do not delete or edit the database, service registration, or service config
+diff --git a/packages/core/src/plugin/skill/report.md b/packages/core/src/plugin/skill/report.md
+index 0afea8a1..0ae8e892 100644
+--- a/packages/core/src/plugin/skill/report.md
++++ b/packages/core/src/plugin/skill/report.md
+@@ -4,23 +4,23 @@
+   content.
+ -->
+ 
+-# Report an opencode Issue
++# Report a Glyd Code Issue
+ 
+-Use this skill when the user wants to report an opencode issue or bug. Your job
++Use this skill when the user wants to report a Glyd Code issue or bug. Your job
+ is to turn the user's problem into a useful GitHub issue with standard
+ diagnostics plus the context needed to reproduce and resolve it.
+ 
+ ## Workflow
+ 
+ 1. Check that it is a bug. Read the documentation page for the area at
+-   <https://opencode.ai/docs/>. If OpenCode works as documented, tell the user
++   <https://opencode.ai/docs/>. If Glyd Code works as documented, tell the user
+    instead of filing an issue.
+ 2. Search for an existing issue with
+-   `gh issue list --repo anomalyco/opencode --state all --search "<keywords>"`.
++   `gh issue list --repo surya-koritala/Glyd --state all --search "<keywords>"`.
+    If one matches, give the user its URL and offer to add their details there
+    instead of opening a new one.
+-3. Collect the standard diagnostics below. Compare the opencode version with the
+-   latest release (`gh release view --repo anomalyco/opencode --json tagName`).
++3. Collect the standard diagnostics below. Compare the Glyd version (`glyd --version`) with the
++   latest release (`gh release view --repo surya-koritala/Glyd --json tagName`).
+    If the user is behind, ask them to update and check whether it still happens.
+ 4. Ask only for missing details that are necessary to reproduce or understand
+    impact.
+@@ -40,9 +40,9 @@ that the user says differ, for example when the bug is in another install.
+ 
+ Collect these values when possible:
+ 
+-- opencode version: run `opencode --version`.
+-- Client: the TUI, the desktop app, `opencode run`, the web app, or a server
+-  started with `opencode serve`.
++- Glyd Code version: run `glyd code -- --version`.
++- Client: the TUI, the desktop app, `glyd code -- run`, the web app, or a server
++  started with `glyd code -- serve`.
+ - Model and provider: the provider and model ID in use when the problem
+   happened, if the problem involves a model.
+ - Operating system: run `uname -a` on Unix-like systems, or `ver` on Windows.
+@@ -52,8 +52,8 @@ Collect these values when possible:
+   Windows when relevant.
+ - Install/channel context: include whether this appears to be local, dev, beta,
+   or release if the version output or environment reveals it.
+-- Active plugins: the snapshot lists plugins from opencode config only. Also
+-  check `plugins` in `~/.config/opencode/cli.json` for terminal plugins, and
++- Active plugins: the snapshot lists plugins from the configuration only. Also
++  check `plugins` in `~/.config/glyd/code/cli.json` for terminal plugins, and
+   local plugin files under `.opencode/plugin/` or `.opencode/plugins/`. Record
+   plugin names and versions, and note if plugin status could not be determined.
+ 
+@@ -62,7 +62,7 @@ guessing.
+ 
+ ## Logs
+ 
+-OpenCode writes logs to `opencode.log` in the log directory named in the
++Glyd Code writes logs to `opencode.log` in the log directory named in the
+ snapshot, or `opencode-<channel>.log` for builds run from source. Find the
+ lines around the failure, such as the error and the few lines before it, and
+ include only those, at most about 40 lines. Never attach a whole log file.
+@@ -77,7 +77,7 @@ Capture the details that make the issue actionable:
+ - Reproduction steps, ideally minimal and numbered.
+ - Relevant logs, stack traces, screenshots, terminal output, or config snippets.
+ - Whether the issue is reproducible consistently, intermittently, or only once.
+-- Recent changes that may be related, such as updating opencode, changing
++- Recent changes that may be related, such as updating Glyd, changing
+   config, installing a plugin, changing terminal, or switching workspace.
+ - Workarounds tried and whether they helped.
+ 
+@@ -99,7 +99,7 @@ otherwise:
+ 
+ ## Environment
+ 
+-- opencode version: <!-- value or Unavailable: reason -->
++- Glyd Code version: <!-- value or Unavailable: reason -->
+ - Client: <!-- TUI, desktop, run, web, or serve -->
+ - Model and provider: <!-- provider/model, or Not relevant -->
+ - OS: <!-- value or Unavailable: reason -->
+@@ -170,7 +170,7 @@ paste a token into chat:
+   in a browser on another device.
+ - **Token via environment variable (manual submit):** if `GH_TOKEN` is already
+   set in a shell, the user can submit the confirmed issue themselves with
+-  `gh issue create` there. A running OpenCode background service will not
++  `gh issue create` there. A running Glyd Code background service will not
+   inherit variables set later in the user's shell (`gh` recommends `GH_TOKEN`
+   for headless use and fine-grained personal access tokens; see
+   `gh help environment`).
+diff --git a/packages/core/src/plugin/system-prompt/gpt-6.2.txt b/packages/core/src/plugin/system-prompt/gpt-6.2.txt
+index 2cd4d84c..4b30b48b 100644
+--- a/packages/core/src/plugin/system-prompt/gpt-6.2.txt
++++ b/packages/core/src/plugin/system-prompt/gpt-6.2.txt
+@@ -1,4 +1,4 @@
+-You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.
++You are an AI agent running in Glyd Code, a coding agent harness. Help the user accomplish their goals using the tools you have available.
+ 
+ # Harness
+ - Responses are rendered as GitHub-flavored Markdown.
+diff --git a/packages/core/src/plugin/system-prompt/gpt-astra-6.3.txt b/packages/core/src/plugin/system-prompt/gpt-astra-6.3.txt
+index 86a05c48..fd8c6f93 100644
+--- a/packages/core/src/plugin/system-prompt/gpt-astra-6.3.txt
++++ b/packages/core/src/plugin/system-prompt/gpt-astra-6.3.txt
+@@ -1,4 +1,4 @@
+-You are an AI agent running in OpenCode, a coding agent harness. You and the user share a workspace, and your job is to collaborate with them until their intended goal is completely handled.
++You are an AI agent running in Glyd Code, a coding agent harness. You and the user share a workspace, and your job is to collaborate with them until their intended goal is completely handled.
+ 
+ # Harness
+ - Responses are rendered as GitHub-flavored Markdown.
+diff --git a/packages/core/src/plugin/system-prompt/gpt-astra.txt b/packages/core/src/plugin/system-prompt/gpt-astra.txt
+index be31d5fc..9abf1f28 100644
+--- a/packages/core/src/plugin/system-prompt/gpt-astra.txt
++++ b/packages/core/src/plugin/system-prompt/gpt-astra.txt
+@@ -1,4 +1,4 @@
+-You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.
++You are an AI agent running in Glyd Code, a coding agent harness. Help the user accomplish their goals using the tools you have available.
+ 
+ # Harness
+ - Responses are rendered as GitHub-flavored Markdown.
+diff --git a/packages/core/src/plugin/system-prompt/gpt.txt b/packages/core/src/plugin/system-prompt/gpt.txt
+index ab83db3b..beb2c46f 100644
+--- a/packages/core/src/plugin/system-prompt/gpt.txt
++++ b/packages/core/src/plugin/system-prompt/gpt.txt
+@@ -1,4 +1,4 @@
+-You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.
++You are an AI agent running in Glyd Code, a coding agent harness. Help the user accomplish their goals using the tools you have available.
+ 
+ # Harness
+ - Responses are rendered as GitHub-flavored Markdown.
+diff --git a/packages/core/src/plugin/system-prompt/trinity.txt b/packages/core/src/plugin/system-prompt/trinity.txt
+index 6cd602c8..d2016ebe 100644
+--- a/packages/core/src/plugin/system-prompt/trinity.txt
++++ b/packages/core/src/plugin/system-prompt/trinity.txt
+@@ -1,4 +1,4 @@
+-You are opencode, an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.
++You are Glyd Code, an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.
+ 
+ # Tone and style
+ You should be concise, direct, and to the point. When you run a non-trivial shell command, you should explain what the command does and why you are running it, to make sure the user understands what you are doing (this is especially important when you are running a command that will make changes to the user's system).
+diff --git a/packages/core/src/plugin/websearch/tinyfish.ts b/packages/core/src/plugin/websearch/tinyfish.ts
+index c7193430..1481e4b1 100644
+--- a/packages/core/src/plugin/websearch/tinyfish.ts
++++ b/packages/core/src/plugin/websearch/tinyfish.ts
+@@ -71,7 +71,7 @@ const initialize = (http: HttpClient.HttpClient, headers: Record<string, string>
+           params: {
+             protocolVersion: "2025-06-18",
+             capabilities: {},
+-            clientInfo: { name: "opencode", version: "1.0" },
++            clientInfo: { name: "glyd-code", version: "1.0" },
+           },
+         },
+         headers,
+diff --git a/packages/core/src/push/watcher.ts b/packages/core/src/push/watcher.ts
+index 66507e50..812c7911 100644
+--- a/packages/core/src/push/watcher.ts
++++ b/packages/core/src/push/watcher.ts
+@@ -72,7 +72,7 @@ const layer = Layer.effectDiscard(
+         ...fields,
+         sessionID: session.id,
+         directory: session.location.directory,
+-        title: session.title || "OpenCode",
++        title: session.title || "Glyd Code",
+       }
+       const borrow = yield* Scope.make()
+       const services = yield* locations.contextEffectOption(session.location).pipe(
+diff --git a/packages/core/src/session/runner/prompt/system.txt b/packages/core/src/session/runner/prompt/system.txt
+index 83793034..1863473b 100644
+--- a/packages/core/src/session/runner/prompt/system.txt
++++ b/packages/core/src/session/runner/prompt/system.txt
+@@ -1,4 +1,4 @@
+-You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.
++You are an AI agent running in Glyd Code, a coding agent harness. Help the user accomplish their goals using the tools you have available.
+ 
+ # Harness
+ - Responses are rendered as GitHub-flavored Markdown.
+diff --git a/packages/core/src/session/to-session-error.ts b/packages/core/src/session/to-session-error.ts
+index 92fcab38..9c1631b1 100644
+--- a/packages/core/src/session/to-session-error.ts
++++ b/packages/core/src/session/to-session-error.ts
+@@ -40,8 +40,8 @@ const FREE_USAGE_LIMIT_MESSAGE =
+ const BUDGET_LIMIT_MESSAGE = "Workspace usage limit reached. Model use is paused until the limit resets."
+ const MODEL_BUDGET_LIMIT_MESSAGE = "You've reached the spend limit for this model. Switch models to keep going."
+ const CERTIFICATE_HINT =
+-  "\n\nIf this certificate is trusted elsewhere, the OpenCode background service may have started before it changed. " +
+-  "Set the CA with `opencode service set env NODE_EXTRA_CA_CERTS <pem>`, then run `opencode service restart`."
++  "\n\nIf this certificate is trusted elsewhere, the Glyd Code background service may have started before it changed. " +
++  "Set the CA with `glyd code -- service set env NODE_EXTRA_CA_CERTS <pem>`, then run `glyd code -- service restart`."
+ 
+ // Keep the typed cause available to the runner while showing the note before the resolved failure.
+ export class ToolFailureWithNote extends ToolFailure {
+diff --git a/packages/core/src/snapshot.ts b/packages/core/src/snapshot.ts
+index 93af4cef..afbdc92c 100644
+--- a/packages/core/src/snapshot.ts
++++ b/packages/core/src/snapshot.ts
+@@ -142,7 +142,7 @@ const layer = Layer.effect(
+             : directory === (yield* real(global.home))
+               ? "the home folder"
+               : FSUtil.contains(directory, yield* real(global.data))
+-                ? "a folder that holds OpenCode's own data"
++                ? "a folder that holds Glyd Code's own data"
+                 : undefined
+         if (reason) yield* Effect.logWarning(`snapshots are off because ${directory} is ${reason}`)
+         return reason !== undefined
+diff --git a/packages/core/src/tool/plugin/opencode.ts b/packages/core/src/tool/plugin/opencode.ts
+index 1b68562f..0f833718 100644
+--- a/packages/core/src/tool/plugin/opencode.ts
++++ b/packages/core/src/tool/plugin/opencode.ts
+@@ -121,7 +121,7 @@ export const Plugin = {
+         draft.namespace({
+           name: "opencode",
+           description:
+-            "Tools for managing OpenCode itself, such as working with sessions and worktrees, searching the available models, and reading MCP resources.",
++            "Tools for managing Glyd Code itself, such as working with sessions and worktrees, searching the available models, and reading MCP resources.",
+         })
+         draft.add({
+           name: "rename",
+diff --git a/packages/core/src/tool/plugin/webfetch.ts b/packages/core/src/tool/plugin/webfetch.ts
+index 74faaab1..12dd8378 100644
+--- a/packages/core/src/tool/plugin/webfetch.ts
++++ b/packages/core/src/tool/plugin/webfetch.ts
+@@ -55,7 +55,7 @@ const headers = (format: Format, userAgent: string) => ({
+ })
+ 
+ const openCodeUserAgent =
+-  "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; OpenCode-User/1.0; +https://opencode.ai"
++  "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; GlydCode-User/1.0; +https://getglyd.com"
+ 
+ const isCloudflareChallenge = (error: unknown) => {
+   if (!HttpClientError.isHttpClientError(error) || error.reason._tag !== "StatusCodeError") return false
+diff --git a/packages/core/src/tool/plugin/websearch.ts b/packages/core/src/tool/plugin/websearch.ts
+index fd66eaf6..48503c0d 100644
+--- a/packages/core/src/tool/plugin/websearch.ts
++++ b/packages/core/src/tool/plugin/websearch.ts
+@@ -88,7 +88,7 @@ export const Plugin = {
+                           fields: [
+                             {
+                               key: "choice",
+-                              description: "Allow OpenCode to search the web for up-to-date information?",
++                              description: "Allow Glyd Code to search the web for up-to-date information?",
+                               type: "string",
+                               required: true,
+                               custom: false,
+diff --git a/packages/schema/src/config/flag.ts b/packages/schema/src/config/flag.ts
+index f240fa06..517b2eec 100644
+--- a/packages/schema/src/config/flag.ts
++++ b/packages/schema/src/config/flag.ts
+@@ -32,9 +32,9 @@ export const registry = {
+   home_memory:
+     "Give sessions a shared global memory/, docs/ and scripts/ workspace the agent can use freely, tidied by a daily maintenance session that reads recent conversations across projects.",
+   project_overlay:
+-    "Load a personal config dir for each project from ~/.config/opencode/project/<project-id>/, read like an extra .opencode dir that ranks above the repo's own.",
++    "Load a personal config dir for each project from ~/.config/glyd/code/project/<project-id>/, read like an extra .opencode dir that ranks above the repo's own.",
+   opencode_api:
+-    'Let Code Mode scripts call the OpenCode HTTP API with fetch("opencode:///api/..."), in-process and already signed in, with calls checked as the equivalent opencode api shell command. On by default in local and dev builds and unavailable in releases.',
++    'Let Code Mode scripts call the Glyd Code HTTP API with fetch("opencode:///api/..."), in-process and already signed in, with calls checked as the equivalent glyd code -- api shell command. On by default in local and dev builds and unavailable in releases.',
+   compaction_jobs:
+     "List a session's subagents, with their session IDs, and its running background jobs in its compaction checkpoints, so the agent can still continue or account for them after compacting.",
+   sqlite_fts:
+diff --git a/packages/schema/src/config/identity.ts b/packages/schema/src/config/identity.ts
+index 418e7aba..0294c7f1 100644
+--- a/packages/schema/src/config/identity.ts
++++ b/packages/schema/src/config/identity.ts
+@@ -42,7 +42,7 @@ export class Command extends Schema.Class<Command>("Config.Identity.Command")({
+   name: Schema.String.annotate({ description: "Name shown in messages, such as Acme SSO." }),
+   command: Schema.String.pipe(Schema.Array).annotate({
+     description:
+-      'Program and arguments that print a token: either the bare token, or JSON with "token" and an optional "expires_at" (ISO 8601 or Unix seconds). Runs on the machine running the opencode server.',
++      'Program and arguments that print a token: either the bare token, or JSON with "token" and an optional "expires_at" (ISO 8601 or Unix seconds). Runs on the machine running the Glyd Code server.',
+   }),
+ }) {}
+ 
+diff --git a/packages/server/src/process.ts b/packages/server/src/process.ts
+index 0a436911..8f1e95c8 100644
+--- a/packages/server/src/process.ts
++++ b/packages/server/src/process.ts
+@@ -355,7 +355,7 @@ function unavailable(status: Status.State) {
+       {
+         code: "service_failed",
+         message: "The background service could not start.",
+-        action: "Run `opencode service restart` after checking the service logs.",
++        action: "Run `glyd code -- service restart` after checking the service logs.",
+       },
+       { status: 503 },
+     )
+diff --git a/packages/server/src/routes.ts b/packages/server/src/routes.ts
+index c14a027b..16cb2b2d 100644
+--- a/packages/server/src/routes.ts
++++ b/packages/server/src/routes.ts
+@@ -183,7 +183,7 @@ function makeRoutes(
+           fetch: (request) =>
+             Effect.suspend(() => {
+               const handle = internal
+-              if (!handle) return Effect.fail(new Error("The OpenCode API is not ready yet."))
++              if (!handle) return Effect.fail(new Error("The Glyd Code API is not ready yet."))
+               if (Option.isSome(credential)) request.headers.set("authorization", credential.value)
+               return Effect.tryPromise({
+                 try: () => handle(request),
+@@ -222,7 +222,7 @@ function makeRoutes(
+     Mcp.node.replace(
+       Mcp.configured({
+         clientInfo: {
+-          name: "opencode",
++          name: "glyd-code",
+           version: options.app?.version ?? "unknown",
+         },
+       }),
+diff --git a/packages/tui/src/app.tsx b/packages/tui/src/app.tsx
+index 829001bd..0ef6cbd9 100644
+--- a/packages/tui/src/app.tsx
++++ b/packages/tui/src/app.tsx
+@@ -685,14 +685,14 @@ function App() {
+     if (!terminalTitleEnabled()) return
+ 
+     if (route.data.type === "home") {
+-      setTerminalTitle(renderer, "OpenCode")
++      setTerminalTitle(renderer, "Glyd Code")
+       return
+     }
+ 
+     if (route.data.type === "session") {
+       const title = session?.title
+       if (!title || isFallbackTitle(title)) {
+-        setTerminalTitle(renderer, "OpenCode")
++        setTerminalTitle(renderer, "Glyd Code")
+         return
+       }
+ 
+@@ -1106,7 +1106,7 @@ function App() {
+         ? [
+             {
+               name: "opencode.update",
+-              title: "Update OpenCode",
++              title: "Update Glyd Code",
+               slash: { name: "update" },
+               run: () => updater.open?.("manual"),
+               category: "System",
+@@ -1210,9 +1210,9 @@ function App() {
+       },
+       {
+         name: "docs.open",
+-        title: "Open docs",
++        title: "Open the guide",
+         run: () => {
+-          openUrl("https://opencode.ai/docs").catch(() => {})
++          openUrl("https://surya-koritala.github.io/Glyd/guide/tools.html").catch(() => {})
+           dialog.clear()
+         },
+         category: "System",
+diff --git a/packages/tui/src/attention.ts b/packages/tui/src/attention.ts
+index 544668de..b4d50cb8 100644
+--- a/packages/tui/src/attention.ts
++++ b/packages/tui/src/attention.ts
+@@ -32,7 +32,7 @@ type AttentionHost = Attention & {
+   dispose(): void
+ }
+ 
+-const DEFAULT_TITLE = "OpenCode"
++const DEFAULT_TITLE = "Glyd Code"
+ const TITLE_LIMIT = 80
+ const MESSAGE_LIMIT = 240
+ const BUILTIN_SOUNDS: Record<AttentionSoundName, string> = {
+diff --git a/packages/tui/src/component/dialog-pair.tsx b/packages/tui/src/component/dialog-pair.tsx
+index 363a5dd0..21757fed 100644
+--- a/packages/tui/src/component/dialog-pair.tsx
++++ b/packages/tui/src/component/dialog-pair.tsx
+@@ -68,7 +68,7 @@ export function DialogPair() {
+           </box>
+           <Show when={value.loopback}>
+             <text fg={theme.text.muted} wrapMode="word">
+-              Run `opencode service set hostname 0.0.0.0` to access the service remotely.
++              Run `glyd code -- service set hostname 0.0.0.0` to access the service remotely.
+             </text>
+           </Show>
+         </box>
+diff --git a/packages/tui/src/component/error-component.tsx b/packages/tui/src/component/error-component.tsx
+index 0bf3bf4a..aa1cecda 100644
+--- a/packages/tui/src/component/error-component.tsx
++++ b/packages/tui/src/component/error-component.tsx
+@@ -118,7 +118,7 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?:
+         {/* Headline */}
+         <box flexDirection="column" alignItems="center" flexShrink={0}>
+           <text attributes={TextAttributes.BOLD} fg={colors.text}>
+-            OpenCode crashed
++            Glyd Code crashed
+           </text>
+           <Show when={showSubtext()}>
+             <text fg={colors.muted}>An unexpected error stopped the session.</text>
+@@ -211,7 +211,7 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?:
+                   ? "Clipboard write failed. Try again or report the crash manually."
+                   : "Copy the report and open a GitHub issue to help us fix this."}
+             </text>
+-            <text fg={colors.muted}>OpenCode {app.version}</text>
++            <text fg={colors.muted}>Glyd Code {app.version}</text>
+           </box>
+         </Show>
+       </box>
+@@ -220,18 +220,9 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?:
+ }
+ 
+ function buildIssueURL(message: string, stack: string, version: string) {
+-  // Field keys match the ids in .github/ISSUE_TEMPLATE/bug-report.yml so the issue
+-  // form opens pre-filled. Populating os/terminal/reproduce keeps the report past
+-  // the contributing-guidelines compliance check, which pushes for system info.
+-  const url = new URL("https://github.com/anomalyco/opencode/issues/new?template=bug-report.yml")
+-  url.searchParams.set("title", `TUI crash: ${message}`)
+-  url.searchParams.set("opencode-version", version)
+-  url.searchParams.set("os", describeOS())
+-  url.searchParams.set("terminal", describeTerminal())
+-  url.searchParams.set(
+-    "reproduce",
+-    "Reported automatically from the OpenCode crash screen. If you can, describe what you were doing when it crashed.",
+-  )
++  // Glyd's issues, never OpenCode's: a fault of this build is ours until it is shown in theirs.
++  const url = new URL("https://github.com/surya-koritala/Glyd/issues/new")
++  url.searchParams.set("title", `Glyd Code: ${message}`)
+ 
+   // Budget the stack against the fully URL-encoded length (not the raw length) so
+   // the final link stays under GitHub's practical limit; flag truncation so a
+@@ -239,8 +230,8 @@ function buildIssueURL(message: string, stack: string, version: string) {
+   // so measuring url.toString() is both correct and safe on any input.
+   const MAX_URL_LENGTH = 6000
+   const marker = "\n… (truncated)"
+-  const head = `The OpenCode TUI crashed with an unexpected error.\n\n**Error:** ${message}\n\n**Stack trace:**\n`
+-  const setBody = (body: string) => url.searchParams.set("description", head + "```\n" + body + "\n```")
++  const head = `Glyd Code crashed with an unexpected error. What I was doing:\n\n\n**Version:** ${version}\n**System:** ${describeOS()}\n**Terminal:** ${describeTerminal()}\n**Error:** ${message}\n\n**Stack trace:**\n`
++  const setBody = (body: string) => url.searchParams.set("body", head + "```\n" + body + "\n```")
+ 
+   setBody(stack)
+   if (url.toString().length <= MAX_URL_LENGTH) return url
+diff --git a/packages/tui/src/component/logo.tsx b/packages/tui/src/component/logo.tsx
+index db9df11f..b7219d69 100644
+--- a/packages/tui/src/component/logo.tsx
++++ b/packages/tui/src/component/logo.tsx
+@@ -1,79 +1,74 @@
+-import { RGBA, TextAttributes } from "@opentui/core"
+-import { For, type JSX } from "solid-js"
++import { CliRenderEvents, RGBA, TextAttributes } from "@opentui/core"
++import { useRenderer } from "@opentui/solid"
++import { createSignal, For, onCleanup, Show } from "solid-js"
+ import { useTerminalDimensions } from "../util/terminal-dimensions"
+-import { useTheme } from "../context/theme"
+-import { tint } from "../theme/color"
+-import { go, logo } from "../logo"
++import { useTheme, useThemes } from "../context/theme"
++import { code, few, glyd, lines, paints, small, whole, type Art, type Paint } from "../glyd-logo"
++
++function Drawn(props: { art: Art; paint: Paint; ground: RGBA; soft: boolean }) {
++  return (
++    <box flexDirection="column" flexShrink={0}>
++      <For each={lines(props.art, props.paint, props.ground, props.soft)}>
++        {(runs) => (
++          <box flexDirection="row">
++            <For each={runs}>
++              {(run) => (
++                <text fg={run.fg} bg={run.bg} selectable={false}>
++                  {run.text}
++                </text>
++              )}
++            </For>
++          </box>
++        )}
++      </For>
++    </box>
++  )
++}
+ 
+ export function Logo() {
+   const theme = useTheme()
++  const themes = useThemes()
++  const renderer = useRenderer()
+   const dimensions = useTerminalDimensions()
+-
+-  const renderLine = (line: string, fg: RGBA, bold: boolean): JSX.Element[] => {
+-    const shadow = tint(theme.background.base, fg, 0.25)
+-    const attrs = bold ? TextAttributes.BOLD : undefined
+-    return Array.from(line).map((char) => {
+-      if (char === "_") {
+-        return (
+-          <text fg={fg} bg={shadow} attributes={attrs} selectable={false}>
+-            {" "}
+-          </text>
+-        )
+-      }
+-      if (char === "^") {
+-        return (
+-          <text fg={fg} bg={shadow} attributes={attrs} selectable={false}>
+-            ▀
+-          </text>
+-        )
+-      }
+-      if (char === "~") {
+-        return (
+-          <text fg={shadow} attributes={attrs} selectable={false}>
+-            ▀
+-          </text>
+-        )
+-      }
+-      if (char === ",") {
+-        return (
+-          <text fg={shadow} attributes={attrs} selectable={false}>
+-            ▄
+-          </text>
+-        )
+-      }
+-      return (
+-        <text fg={fg} attributes={attrs} selectable={false}>
+-          {char}
+-        </text>
+-      )
+-    })
++  const light = () => themes.mode() === "light"
++  // (a terminal may say only after the first picture that it has 24-bit colour)
++  const [soft, setSoft] = createSignal(renderer.capabilities?.rgb === true)
++  const learn = () => setSoft(renderer.capabilities?.rgb === true)
++  renderer.on(CliRenderEvents.CAPABILITIES, learn)
++  onCleanup(() => renderer.off(CliRenderEvents.CAPABILITIES, learn))
++  const colours = () => (soft() ? paints : few)
++  const paint = () => (light() ? colours().light : colours().dark)
++  // (a theme may leave the ground to the terminal: its edges are mixed with what the mode says it is)
++  const ground = () => (theme.background.base.a > 0 ? theme.background.base : RGBA.fromHex(light() ? "#ffffff" : "#000000"))
++  const mark = (): { art: Art; paint: Paint } | undefined => {
++    const { width, height } = dimensions()
++    if (height >= 32 && width >= 85) return { art: whole, paint: paint().mark }
++    if (height >= 24 && width >= 78) return { art: small, paint: paint().mark }
++    return undefined
+   }
+-
+   return (
+-    <box>
+-      {dimensions().height < 12 ? null : dimensions().width < 22 ? (
+-        <For each={go.right.slice(1)}>
+-          {(line) => <box flexDirection="row">{renderLine(line, theme.text.base, true)}</box>}
+-        </For>
+-      ) : dimensions().width < 44 ? (
+-        <>
+-          <For each={logo.left.slice(1)}>
+-            {(line) => <box flexDirection="row">{renderLine(line, theme.text.muted, false)}</box>}
+-          </For>
+-          <For each={logo.right}>
+-            {(line) => <box flexDirection="row">{renderLine(line, theme.text.base, true)}</box>}
+-          </For>
+-        </>
+-      ) : (
+-        <For each={logo.left}>
+-          {(line, index) => (
+-            <box flexDirection="row" gap={1}>
+-              <box flexDirection="row">{renderLine(line, theme.text.muted, false)}</box>
+-              <box flexDirection="row">{renderLine(logo.right[index()], theme.text.base, true)}</box>
+-            </box>
+-          )}
+-        </For>
+-      )}
+-    </box>
++    <Show when={dimensions().height >= 12}>
++      <Show
++        when={dimensions().height >= 18 && dimensions().width >= 64}
++        fallback={
++          <box flexDirection="row" gap={1}>
++            <text fg={theme.text.base} attributes={TextAttributes.BOLD} selectable={false}>
++              glyd
++            </text>
++            <text fg={paint().code} attributes={TextAttributes.BOLD} selectable={false}>
++              code
++            </text>
++          </box>
++        }
++      >
++        <box flexDirection="row" alignItems="center" gap={4}>
++          <Show when={mark()}>
++            {(one) => <Drawn art={one().art} paint={one().paint} ground={ground()} soft={soft()} />}
++          </Show>
++          <Drawn art={glyd} paint={{ ink: paint().glyd, fill: paint().glyd }} ground={ground()} soft={soft()} />
++          <Drawn art={code} paint={{ ink: paint().code, fill: paint().code }} ground={ground()} soft={soft()} />
++        </box>
++      </Show>
++    </Show>
+   )
+ }
+diff --git a/packages/tui/src/component/terminal-pane.tsx b/packages/tui/src/component/terminal-pane.tsx
+index 43aca71a..ea4a6ab4 100644
+--- a/packages/tui/src/component/terminal-pane.tsx
++++ b/packages/tui/src/component/terminal-pane.tsx
+@@ -235,7 +235,7 @@ export function TerminalPane(props: {
+       }
+       if (message.type !== "attached") return
+       if (message.inputProtocol !== 1) {
+-        setFailure("Persistent terminal server is out of date; restart OpenCode")
++        setFailure("Persistent terminal server is out of date; restart Glyd Code")
+         next.close()
+         return
+       }
+diff --git a/packages/tui/src/config/index.tsx b/packages/tui/src/config/index.tsx
+index 88d6ecbc..5dea9353 100644
+--- a/packages/tui/src/config/index.tsx
++++ b/packages/tui/src/config/index.tsx
+@@ -266,7 +266,7 @@ export const Info = Schema.Struct({
+   }),
+   animations: Schema.optional(Schema.Boolean).annotate({ description: "Enable interface animations" }),
+   highlights: Schema.optional(Schema.Boolean).annotate({
+-    description: "Show the release highlights once after OpenCode updates",
++    description: "Show the release highlights once after Glyd Code updates",
+   }),
+   mouse: Schema.optional(Schema.Boolean).annotate({ description: "Enable terminal mouse capture" }),
+   cursor: Schema.optional(Cursor),
+diff --git a/packages/tui/src/context/editor.ts b/packages/tui/src/context/editor.ts
+index cf2fbbf9..02715fd9 100644
+--- a/packages/tui/src/context/editor.ts
++++ b/packages/tui/src/context/editor.ts
+@@ -225,7 +225,7 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
+         request("initialize", {
+           protocolVersion: MCP_PROTOCOL_VERSION,
+           capabilities: {},
+-          clientInfo: { name: "opencode", version: "0.0.0" },
++          clientInfo: { name: "glyd-code", version: "0.0.0" },
+         })
+       })
+ 
+diff --git a/packages/tui/src/context/program-status.ts b/packages/tui/src/context/program-status.ts
+index 359b4fcc..a0fa1ffb 100644
+--- a/packages/tui/src/context/program-status.ts
++++ b/packages/tui/src/context/program-status.ts
+@@ -7,7 +7,7 @@ export type PendingSession = { id: string; title?: string } & (
+   | { state: "working" | "done" | "error" }
+ )
+ 
+-const APP = "opencode"
++const APP = "glyd-code"
+ const ROOT = ""
+ const encoder = new TextEncoder()
+ const decoder = new TextDecoder()
+diff --git a/packages/tui/src/feature-plugins/home/footer.tsx b/packages/tui/src/feature-plugins/home/footer.tsx
+index 31a39556..ec287cde 100644
+--- a/packages/tui/src/feature-plugins/home/footer.tsx
++++ b/packages/tui/src/feature-plugins/home/footer.tsx
+@@ -4,6 +4,9 @@ import { useTerminalDimensions } from "../../util/terminal-dimensions"
+ import { usePlugin } from "../../plugin/context"
+ import { Slot } from "../../plugin/render"
+ 
++declare const GLYD_CODE_VERSION: string
++const version = typeof GLYD_CODE_VERSION === "string" ? GLYD_CODE_VERSION : "local"
++
+ export function homeFooterVisibility(width: number) {
+   return {
+     mcpCommand: width >= 64,
+@@ -96,7 +99,7 @@ function View(props: { context: Plugin.Context }) {
+         <box flexGrow={1} />
+         <Show when={visibility().version}>
+           <box flexShrink={0}>
+-            <text fg={props.context.theme.text.muted}>{props.context.app.version}</text>
++            <text fg={props.context.theme.text.muted}>{version}</text>
+           </box>
+         </Show>
+       </box>
+diff --git a/packages/tui/src/feature-plugins/system/stats.tsx b/packages/tui/src/feature-plugins/system/stats.tsx
+index fbf61f46..b5a48df8 100644
+--- a/packages/tui/src/feature-plugins/system/stats.tsx
++++ b/packages/tui/src/feature-plugins/system/stats.tsx
+@@ -131,7 +131,7 @@ export function StatsPoster(props: { stats: SessionStatsInfo }) {
+         </For>
+       </box>
+       <box width="100%" flexDirection="row" justifyContent="flex-end">
+-        <text fg={theme.text.base}>opencode.ai</text>
++        <text fg={theme.text.base}>getglyd.com</text>
+       </box>
+     </box>
+   )
+diff --git a/packages/tui/src/logo.ts b/packages/tui/src/logo.ts
+index 8c570fb9..87ee5ae6 100644
+--- a/packages/tui/src/logo.ts
++++ b/packages/tui/src/logo.ts
+@@ -1,9 +1,10 @@
+-export const logo = {
+-  left: ["                   ", "█▀▀█ █▀▀█ █▀▀█ █▀▀▄", "█__█ █__█ █^^^ █__█", "▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀~~▀"],
+-  right: ["             ▄     ", "█▀▀▀ █▀▀█ █▀▀█ █▀▀█", "█___ █__█ █__█ █^^^", "▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀"],
+-}
++import { code, glyd, plain } from "./glyd-logo"
++
++// The name as plain characters, for what is printed after the screen has closed.
++export const logo = { left: plain(glyd), right: plain(code) }
+ 
++/** The name where there are two lines for it. */
+ export const go = {
+-  left: ["    ", "█▀▀▀", "█_^█", "▀▀▀▀"],
+-  right: ["    ", "█▀▀█", "█__█", "▀▀▀▀"],
++  left: ["    ", "    ", "    ", "    "],
++  right: ["    ", "glyd", "code", "    "],
+ }
+diff --git a/packages/tui/src/mini/footer.permission.tsx b/packages/tui/src/mini/footer.permission.tsx
+index 1741b599..16d5769f 100644
+--- a/packages/tui/src/mini/footer.permission.tsx
++++ b/packages/tui/src/mini/footer.permission.tsx
+@@ -112,7 +112,7 @@ export function RejectField(props: {
+       minHeight={1}
+       maxHeight={3}
+       wrapMode="word"
+-      placeholder="Tell OpenCode what to do differently"
++      placeholder="Tell Glyd Code what to do differently"
+       placeholderColor={props.theme.muted}
+       textColor={props.theme.formfieldText}
+       focusedTextColor={props.theme.formfieldFocusedText}
+@@ -324,7 +324,7 @@ export function RunPermissionBody(props: {
+           {title()}
+         </text>
+         <Show when={!compact() && stage() === "reject"}>
+-          <text fg={props.theme.muted}>Tell OpenCode what to do differently</text>
++          <text fg={props.theme.muted}>Tell Glyd Code what to do differently</text>
+         </Show>
+       </box>
+ 
+diff --git a/packages/tui/src/mini/footer.prompt.tsx b/packages/tui/src/mini/footer.prompt.tsx
+index 349d4e2b..8913d4bb 100644
+--- a/packages/tui/src/mini/footer.prompt.tsx
++++ b/packages/tui/src/mini/footer.prompt.tsx
+@@ -530,7 +530,7 @@ export function createPromptState(input: PromptInput): PromptState {
+         description: "compact older session context to free space",
+       } satisfies SlashOption,
+       ...EXIT_COMMANDS.map(
+-        (name) => ({ kind: "slash", name, display: `/${name}`, description: "close OpenCode" }) satisfies SlashOption,
++        (name) => ({ kind: "slash", name, display: `/${name}`, description: "close Glyd Code" }) satisfies SlashOption,
+       ),
+     ]
+     const hidden = new Set(builtins.map((item) => item.name))
+diff --git a/packages/tui/src/mini/runtime.lifecycle.ts b/packages/tui/src/mini/runtime.lifecycle.ts
+index d07d66f0..f38667ed 100644
+--- a/packages/tui/src/mini/runtime.lifecycle.ts
++++ b/packages/tui/src/mini/runtime.lifecycle.ts
+@@ -182,7 +182,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
+   const setTitle = (title?: string) => {
+     setSession({ id: input.getSessionID?.() ?? input.sessionID, title })
+     if (input.host.platform !== "linux") return
+-    if (!title || isFallbackTitle(title)) return setTerminalTitle(renderer, "OpenCode")
++    if (!title || isFallbackTitle(title)) return setTerminalTitle(renderer, "Glyd Code")
+     setTerminalTitle(renderer, `OC | ${title.length > 40 ? title.slice(0, 37) + "…" : title}`)
+   }
+   setTitle(input.sessionTitle)
+diff --git a/packages/tui/src/mini/splash.ts b/packages/tui/src/mini/splash.ts
+index 123b224f..6d2f103e 100644
+--- a/packages/tui/src/mini/splash.ts
++++ b/packages/tui/src/mini/splash.ts
+@@ -176,12 +176,12 @@ function buildExit(input: SplashWriterInput, ctx: ScrollbackRenderContext): Scro
+   const left = input.theme.left
+   const right = input.theme.right
+   const leftShadow = input.theme.leftShadow
+-  const mark = input.mono ? ["[O]"] : go.right.slice(1)
++  const mark = input.mono ? ["[G]"] : go.right.slice(1)
+   const top = 1
+   const body_left = (mark[0]?.length ?? 0) + 2
+   const session = "Session  "
+   const label = "Continue "
+-  const command = `opencode mini -s ${meta.session_id}`
++  const command = `${process.env.GLYD_CODE_AGAIN ?? "glyd code --"} mini -s ${meta.session_id}`
+   const wide = body_left + stringWidth(label + command) <= width
+   const commandHeight = wide ? 1 : Math.ceil(stringWidth(command) / width)
+ 
+@@ -285,9 +285,9 @@ export function entrySplashLayout(input: { width: number; version: string; detai
+     .map((_, index) => ellipsis + slash + segments.slice(index + 1).join(slash))
+     .reverse()
+     .filter((path) => stringWidth(path) < stringWidth(detail))
+-  let layout = { label: Locale.takeWidth("oc mini", input.width), version: "", path: "", metadata: "" }
++  let layout = { label: Locale.takeWidth("glyd code", input.width), version: "", path: "", metadata: "" }
+   const stages = [
+-    { label: `${input.mono ? "[O]" : "▪"} oc mini` },
++    { label: `${input.mono ? "[G]" : "▪"} glyd code` },
+     ...(leaf ? [{ path: leaf }] : []),
+     ...(input.version ? [{ version: input.version }] : []),
+     ...paths.concat(detail ? [detail] : []).map((path) => ({ path })),
+diff --git a/packages/tui/src/routes/home.tsx b/packages/tui/src/routes/home.tsx
+index ddba5555..4bd50f6c 100644
+--- a/packages/tui/src/routes/home.tsx
++++ b/packages/tui/src/routes/home.tsx
+@@ -32,6 +32,7 @@ export function Home() {
+   const data = useData()
+   const location = useLocation()
+   const dimensions = useTerminalDimensions()
++  const theme = useTheme()
+   const [logoWidth, setLogoWidth] = createSignal(0)
+   // Global MCP elicitations can arrive without a session route, so keep them reachable from Home.
+   const currentLocation = () => route.location ?? data.location.default()
+@@ -106,6 +107,15 @@ export function Home() {
+         </box>
+         <box flexGrow={1} minHeight={0} />
+       </box>
++      <Show when={dimensions().height >= 13 && dimensions().width >= 41}>
++        <box width="100%" flexShrink={0} alignItems="center">
++          <text fg={theme.text.muted}>
++            {dimensions().width >= 77
++              ? "Based on OpenCode (MIT). Not made by or affiliated with the OpenCode team."
++              : "Based on OpenCode (MIT), not affiliated"}
++          </text>
++        </box>
++      </Show>
+       <box width="100%" flexShrink={0}>
+         <Slot path="home.footer" />
+       </box>
+diff --git a/packages/tui/src/routes/session/permission.tsx b/packages/tui/src/routes/session/permission.tsx
+index b02be521..15a35963 100644
+--- a/packages/tui/src/routes/session/permission.tsx
++++ b/packages/tui/src/routes/session/permission.tsx
+@@ -326,7 +326,7 @@ function RejectPrompt(props: {
+           <text fg={theme.text.base}>Reject permission</text>
+         </box>
+         <box paddingLeft={1}>
+-          <text fg={theme.text.muted}>Tell OpenCode what to do differently</text>
++          <text fg={theme.text.muted}>Tell Glyd Code what to do differently</text>
+         </box>
+       </box>
+       <box
+diff --git a/packages/tui/src/ui/dialog-help.tsx b/packages/tui/src/ui/dialog-help.tsx
+index 1817e034..7aa21c5b 100644
+--- a/packages/tui/src/ui/dialog-help.tsx
++++ b/packages/tui/src/ui/dialog-help.tsx
+@@ -35,6 +35,7 @@ export function DialogHelp() {
+       <text fg={theme.text.muted}>
+         Press {shortcuts.get("command.palette.show")} to see all available actions and commands in any context.
+       </text>
++      <text fg={theme.text.muted}>Based on OpenCode (MIT). Not made by or affiliated with the OpenCode team.</text>
+     </DialogLayout>
+   )
+ }
+diff --git a/packages/tui/src/util/error-details.ts b/packages/tui/src/util/error-details.ts
+index 552e383d..e12e68cc 100644
+--- a/packages/tui/src/util/error-details.ts
++++ b/packages/tui/src/util/error-details.ts
+@@ -8,14 +8,14 @@ export function errorDetails(input: { title: string; error: string; context?: st
+   return {
+     text,
+     prompt: [
+-      "Investigate why this OpenCode component failed in the current project.",
++      "Investigate why this Glyd Code component failed in the current project.",
+       text,
+       ...(input.diagnosticRef
+         ? [
+             `Find the server log entry matching reference ${input.diagnosticRef} and inspect its original cause. If the server logs are not accessible from this session, say so and ask for the matching log entry; do not infer the cause from the reference alone.`,
+           ]
+         : []),
+-      "Inspect the relevant project and global OpenCode configuration, startup or loading behavior, required environment variables or credentials, dependencies, and logs. Identify the root cause and recommend a fix. Do not expose credentials.",
++      "Inspect the relevant project and global Glyd Code configuration, startup or loading behavior, required environment variables or credentials, dependencies, and logs. Identify the root cause and recommend a fix. Do not expose credentials.",
+     ].join("\n\n"),
+   }
+ }
+diff --git a/packages/tui/src/util/error.ts b/packages/tui/src/util/error.ts
+index 33dff7be..7a4c6dda 100644
+--- a/packages/tui/src/util/error.ts
++++ b/packages/tui/src/util/error.ts
+@@ -24,7 +24,7 @@ export function cliErrorMessage(input: unknown): string | undefined {
+     return [
+       `Model not found: ${field(model, "providerID")}/${field(model, "modelID")}`,
+       ...(suggestions.length ? ["Did you mean: " + suggestions.join(", ")] : []),
+-      "Try: `opencode models` to list available models",
++      "Try: `glyd code -- models` to list available models",
+       "Or check your config (opencode.json) provider/model names",
+     ].join("\n")
+   }
+diff --git a/packages/tui/src/util/presentation.ts b/packages/tui/src/util/presentation.ts
+index d6416a02..2765670b 100644
+--- a/packages/tui/src/util/presentation.ts
++++ b/packages/tui/src/util/presentation.ts
+@@ -17,9 +17,9 @@ function wordmark(pad = "") {
+       .join("")
+ 
+   return logo.left.map((line, index) => {
+-    const left = draw(line, dim, "\x1b[38;5;235m", "\x1b[48;5;235m")
+-    const right = draw(logo.right[index] ?? "", reset, "\x1b[38;5;238m", "\x1b[48;5;238m")
+-    return `${pad}${left} ${right}`
++    const left = draw(line, reset, reset, reset)
++    const right = draw(logo.right[index] ?? "", "\x1b[94m", reset, reset)
++    return `${pad}${left}   ${right}`
+   })
+ }
+ 
+@@ -33,10 +33,10 @@ export function epilogue(input: { readonly session?: SessionEpilogue; readonly u
+     ...wordmark("  "),
+     "",
+     ...(input.updatedVersion
+-      ? [`  ${dim}Run ${reset}${bold}opencode${reset}${dim} to use ${reset}${bold}${input.updatedVersion}${reset}`, ""]
++      ? [`  ${dim}Run ${reset}${bold}glyd code${reset}${dim} to use ${reset}${bold}${input.updatedVersion}${reset}`, ""]
+       : []),
+     ...(input.session
+-      ? [row("Session", input.session.title), row("Continue", `opencode -s ${input.session.sessionID}`), ""]
++      ? [row("Session", input.session.title), row("Continue", `${process.env.GLYD_CODE_AGAIN ?? "glyd code --"} --session ${input.session.sessionID}`), ""]
+       : []),
+   ].join("\n")
+ }
+diff --git a/packages/tui/src/util/tool-display.ts b/packages/tui/src/util/tool-display.ts
+index e92a7058..8d634f52 100644
+--- a/packages/tui/src/util/tool-display.ts
++++ b/packages/tui/src/util/tool-display.ts
+@@ -120,7 +120,7 @@ function shortenUrl(url: HttpUrl, maxWidth: number) {
+ 
+ export function webSearchProviderName(provider: unknown) {
+   if (typeof provider !== "string" || !provider) return ""
+-  if (provider === "opencode") return "OpenCode"
++  if (provider === "opencode") return "Glyd Code"
+   return `${provider[0].toUpperCase()}${provider.slice(1)}`
+ }
+ 

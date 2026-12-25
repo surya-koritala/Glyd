@@ -1,0 +1,967 @@
+Tests: OpenCode's own tests expect our name, folders, theme and mark. Left out by name are those of its update command and of the view of its hosted
+service's limits, which are not in Glyd Code.
+
+diff --git a/packages/cli/test/acp/error.test.ts b/packages/cli/test/acp/error.test.ts
+index 255e1037..a162fb33 100644
+--- a/packages/cli/test/acp/error.test.ts
++++ b/packages/cli/test/acp/error.test.ts
+@@ -33,7 +33,7 @@ describe("acp error boundary over the wire", () => {
+       })
+       const unavailable = {
+         code: -32603,
+-        message: "Internal error: OpenCode server is unavailable",
++        message: "Internal error: Glyd Code server is unavailable",
+         data: { errorName: "ServerUnavailable" },
+       }
+ 
+diff --git a/packages/cli/test/acp/lifecycle.subprocess.test.ts b/packages/cli/test/acp/lifecycle.subprocess.test.ts
+index 490df395..30792fb4 100644
+--- a/packages/cli/test/acp/lifecycle.subprocess.test.ts
++++ b/packages/cli/test/acp/lifecycle.subprocess.test.ts
+@@ -28,7 +28,7 @@ describe.concurrent("acp lifecycle subprocess", () => {
+ 
+       expect(await acp.exited).toBe(1)
+       await acp[Symbol.asyncDispose]()
+-      expect(acp.stderr()).toContain("opencode acp: server exited unexpectedly (signal SIGKILL)")
++      expect(acp.stderr()).toContain("glyd code -- acp: server exited unexpectedly (signal SIGKILL)")
+     },
+     60_000,
+   )
+diff --git a/packages/cli/test/acp/session.test.ts b/packages/cli/test/acp/session.test.ts
+index 5bb19ce9..8f79f4da 100644
+--- a/packages/cli/test/acp/session.test.ts
++++ b/packages/cli/test/acp/session.test.ts
+@@ -33,20 +33,20 @@ describe("acp session lifecycle over the wire", () => {
+         sessionCapabilities: { additionalDirectories: {}, close: {}, delete: {}, fork: {}, list: {}, resume: {} },
+         _meta: { "opencode/child-session-updates": true },
+       },
+-      agentInfo: { name: "OpenCode" },
++      agentInfo: { name: "Glyd Code" },
+       _meta: { steering: { supported: true } },
+     })
+     expect(plain.authMethods).toEqual([
+-      { id: "opencode-login", name: "Login with opencode", description: "Run `opencode auth login` in the terminal" },
++      { id: "opencode-login", name: "Log in with Glyd Code", description: "Run `glyd code -- auth login` in the terminal" },
+     ])
+     expect(terminal.authMethods?.[0]?._meta).toEqual({
+-      "terminal-auth": { command: "opencode", args: ["auth", "login"], label: "OpenCode Login" },
++      "terminal-auth": { command: "glyd", args: ["code", "--", "auth", "login"], label: "Glyd Code Login" },
+     })
+     expect(standard.authMethods).toEqual([
+       {
+         id: "opencode-login",
+-        name: "Login with opencode",
+-        description: "Run `opencode auth login` in the terminal",
++        name: "Log in with Glyd Code",
++        description: "Run `glyd code -- auth login` in the terminal",
+         type: "terminal",
+         args: ["--login"],
+       },
+diff --git a/packages/cli/test/debug-config.test.ts b/packages/cli/test/debug-config.test.ts
+index f532a907..20e7e673 100644
+--- a/packages/cli/test/debug-config.test.ts
++++ b/packages/cli/test/debug-config.test.ts
+@@ -22,7 +22,7 @@ describe("debug config command", () => {
+   test("prints config entries from the invoking directory without reordering permissions", async () => {
+     const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-debug-config-"))
+     const project = path.join(import.meta.dir, "..")
+-    const registration = path.join(root, "state", "opencode", "service-local.json")
++    const registration = path.join(root, "state", "glyd", "code", "service-local.json")
+     const entries = [
+       {
+         type: "document",
+diff --git a/packages/cli/test/debug-heap-dump.test.ts b/packages/cli/test/debug-heap-dump.test.ts
+index 5f469ff2..1607aeeb 100644
+--- a/packages/cli/test/debug-heap-dump.test.ts
++++ b/packages/cli/test/debug-heap-dump.test.ts
+@@ -69,7 +69,7 @@ test.concurrent("fails without starting a server when none is registered", async
+ 
+   expect(result.stderr).toContain("No background server is running")
+   expect(result.code).toBe(1)
+-  expect(await Bun.file(path.join(root.path, "state", "opencode", ServiceConfig.filename())).exists()).toBe(false)
++  expect(await Bun.file(path.join(root.path, "state", "glyd", "code", ServiceConfig.filename())).exists()).toBe(false)
+ })
+ 
+ test.concurrent("explains when the server predates heap dumps", async () => {
+@@ -99,7 +99,7 @@ function fake(handle: (request: Request) => Response) {
+ }
+ 
+ async function register(root: string, url: string) {
+-  const file = path.join(root, "state", "opencode", ServiceConfig.filename())
++  const file = path.join(root, "state", "glyd", "code", ServiceConfig.filename())
+   const info = { version: OPENCODE_VERSION, url, pid: process.pid, password: "secret" }
+   await fs.mkdir(path.dirname(file), { recursive: true })
+   await fs.writeFile(file, JSON.stringify(info))
+diff --git a/packages/cli/test/debug-paths.test.ts b/packages/cli/test/debug-paths.test.ts
+index 0f5fc343..59475a29 100644
+--- a/packages/cli/test/debug-paths.test.ts
++++ b/packages/cli/test/debug-paths.test.ts
+@@ -35,16 +35,16 @@ describe("debug paths command", () => {
+       expect({ exitCode: result.exitCode, stderr: result.stderr }).toEqual({ exitCode: 0, stderr: "" })
+       expect(paths).toMatchObject({
+         home: os.homedir(),
+-        data: path.join(root, "data", "opencode"),
+-        config: path.join(root, "config", "opencode"),
+-        cache: path.join(root, "cache", "opencode"),
+-        state: path.join(root, "state", "opencode"),
+-        bin: path.join(root, "cache", "opencode", "bin"),
+-        log: path.join(root, "data", "opencode", "log"),
+-        repos: path.join(root, "data", "opencode", "repos"),
++        data: path.join(root, "data", "glyd", "code"),
++        config: path.join(root, "config", "glyd", "code"),
++        cache: path.join(root, "cache", "glyd", "code"),
++        state: path.join(root, "state", "glyd", "code"),
++        bin: path.join(root, "cache", "glyd", "code", "bin"),
++        log: path.join(root, "data", "glyd", "code", "log"),
++        repos: path.join(root, "data", "glyd", "code", "repos"),
+       })
+       expect(paths.tmp).toBeTruthy()
+-      expect(await Bun.file(path.join(root, "state", "opencode", "service-local.json")).exists()).toBe(false)
++      expect(await Bun.file(path.join(root, "state", "glyd", "code", "service-local.json")).exists()).toBe(false)
+     } finally {
+       await fs.rm(root, { recursive: true, force: true })
+     }
+diff --git a/packages/cli/test/mini.test.ts b/packages/cli/test/mini.test.ts
+index 0434505b..81fd939e 100644
+--- a/packages/cli/test/mini.test.ts
++++ b/packages/cli/test/mini.test.ts
+@@ -129,7 +129,7 @@ describe.concurrent("mini command", () => {
+ 
+     expect(result.exitCode).toBe(0)
+     expect(result.stdout).toMatch(/^  mini[ \t]+Start the minimal interactive interface\r?$/m)
+-    expect(result.stdout).toMatch(/^  run[ \t]+Run OpenCode with a message\r?$/m)
++    expect(result.stdout).toMatch(/^  run[ \t]+Run Glyd Code with a message\r?$/m)
+   })
+ 
+   test("exposes run without legacy interactive, attach, or command modes", async () => {
+@@ -260,6 +260,6 @@ describe.concurrent("mini command", () => {
+     const result = await cli(["mini", "--no-replay", "--server", "http://127.0.0.1:1"])
+ 
+     expect(result.exitCode).toBe(1)
+-    expect(result.stderr).toContain("opencode mini requires a TTY stdout")
++    expect(result.stderr).toContain("glyd code -- mini requires a TTY stdout")
+   })
+ })
+diff --git a/packages/cli/test/pair-remote-consent.test.ts b/packages/cli/test/pair-remote-consent.test.ts
+index 9f73b749..36c249b1 100644
+--- a/packages/cli/test/pair-remote-consent.test.ts
++++ b/packages/cli/test/pair-remote-consent.test.ts
+@@ -111,9 +111,9 @@ test("pair --remote without a terminal fails before enabling anything, and help
+   expect(pair.exitCode).toBe(1)
+   expect(pair.output).toBe(
+     [
+-      "This will expose your OpenCode server to the internet.",
++      "This will expose your Glyd Code server to the internet.",
+       "Traffic is end-to-end encrypted, and access requires your server password.",
+-      "To pair locally instead, run `opencode pair` without the --remote flag.",
++      "To pair locally instead, run `glyd code -- pair` without the --remote flag.",
+       "Run interactively or pass --yes to continue.",
+       "",
+     ].join(os.EOL),
+diff --git a/packages/cli/test/server-connection.test.ts b/packages/cli/test/server-connection.test.ts
+index ecd4463e..c11750c9 100644
+--- a/packages/cli/test/server-connection.test.ts
++++ b/packages/cli/test/server-connection.test.ts
+@@ -236,7 +236,7 @@ test("local config commands do not start or require a server", async () => {
+         },
+       },
+     })
+-    expect(await Bun.file(path.join(root, "state", "opencode", ServiceConfig.filename())).exists()).toBe(false)
++    expect(await Bun.file(path.join(root, "state", "glyd", "code", ServiceConfig.filename())).exists()).toBe(false)
+   } finally {
+     await fs.rm(root, { recursive: true, force: true })
+   }
+diff --git a/packages/cli/test/service-config.test.ts b/packages/cli/test/service-config.test.ts
+index 49ef3dfe..870cc4f4 100644
+--- a/packages/cli/test/service-config.test.ts
++++ b/packages/cli/test/service-config.test.ts
+@@ -99,7 +99,7 @@ it.live("corrupt or unreadable service.json fails cleanly and is never overwritt
+ test("CLI refuses to overwrite an invalid service.json on serve --service while status and stop still work", async () => {
+   await using root = await tmpdir()
+   const file = path.join(root.path, "config", ServiceConfig.filename())
+-  const registration = path.join(root.path, "state", "opencode", ServiceConfig.filename())
++  const registration = path.join(root.path, "state", "glyd", "code", ServiceConfig.filename())
+   const raw = '{"hostname":"127.0.0.1","port":"4096","password":"keep-me","env":{"KEEP":"1"}}\n'
+   await fs.mkdir(path.dirname(file), { recursive: true })
+   await fs.mkdir(path.dirname(registration), { recursive: true })
+diff --git a/packages/cli/test/service-lifecycle.test.ts b/packages/cli/test/service-lifecycle.test.ts
+index f143f908..0043fb9d 100644
+--- a/packages/cli/test/service-lifecycle.test.ts
++++ b/packages/cli/test/service-lifecycle.test.ts
+@@ -105,7 +105,7 @@ serviceTest(
+         process.platform === "win32" || Bun.which("lsof") ? `PID ${process.pid} (` : "another process"
+       }`,
+     )
+-    expect(conflict).toContain("opencode service set port <port>")
++    expect(conflict).toContain("glyd code -- service set port <port>")
+     expect(await servers(home)).toEqual([])
+     expect(await Bun.file(home.registration).exists()).toBe(false)
+ 
+@@ -156,7 +156,7 @@ async function serviceHome(options: { readonly failBoot?: boolean } = {}) {
+     root,
+     port,
+     entry: homeEntry,
+-    registration: path.join(root, "state", "opencode", "service-local.json"),
++    registration: path.join(root, "state", "glyd", "code", "service-local.json"),
+     env: Object.fromEntries(
+       Object.entries(isolatedEnv(root, overrides)).filter((entry): entry is [string, string] => entry[1] !== undefined),
+     ),
+diff --git a/packages/cli/test/service.test.ts b/packages/cli/test/service.test.ts
+index c4668750..6f638f4b 100644
+--- a/packages/cli/test/service.test.ts
++++ b/packages/cli/test/service.test.ts
+@@ -23,19 +23,19 @@ import { testEffect } from "../../core/test/lib/effect"
+ const it = testEffect(NodeFileSystem.layer)
+ 
+ test("managed service ports are stable per installation channel", () => {
+-  expect(ServiceConfig.defaultPort("latest", "linux")).toBe(0xc0de)
+-  expect(ServiceConfig.defaultPort("dev", "linux")).toBe(0xc0de)
+-  expect(ServiceConfig.defaultPort("beta", "linux")).toBe(0xc0de)
+-  expect(ServiceConfig.defaultPort("next", "linux")).toBe(0xc0de)
++  expect(ServiceConfig.defaultPort("latest", "linux")).toBe(0xc0d1)
++  expect(ServiceConfig.defaultPort("dev", "linux")).toBe(0xc0d1)
++  expect(ServiceConfig.defaultPort("beta", "linux")).toBe(0xc0d1)
++  expect(ServiceConfig.defaultPort("next", "linux")).toBe(0xc0d1)
+   expect(ServiceConfig.defaultPort("local", "linux")).toBe(0xc0df)
+-  expect(ServiceConfig.defaultPort("latest", "darwin")).toBe(0xc0de)
++  expect(ServiceConfig.defaultPort("latest", "darwin")).toBe(0xc0d1)
+   expect(ServiceConfig.defaultPort("preview-a", "linux")).toBe(ServiceConfig.defaultPort("preview-a", "linux"))
+   expect(ServiceConfig.defaultPort("preview-a", "linux")).not.toBe(ServiceConfig.defaultPort("preview-b", "linux"))
+ })
+ 
+ test("managed service ports on Windows stay below the ranges Windows and WSL reserve", () => {
+-  expect(ServiceConfig.defaultPort("latest", "win32")).toBe(0x70de)
+-  expect(ServiceConfig.defaultPort("dev", "win32")).toBe(0x70de)
++  expect(ServiceConfig.defaultPort("latest", "win32")).toBe(0x70d1)
++  expect(ServiceConfig.defaultPort("dev", "win32")).toBe(0x70d1)
+   expect(ServiceConfig.defaultPort("local", "win32")).toBe(0x70df)
+   const ports = Array.from({ length: 200 }, (_, index) => ({
+     windows: ServiceConfig.defaultPort(`preview-${index}`, "win32"),
+@@ -86,7 +86,7 @@ test.concurrent.each([
+     stderr: "ignore",
+   })
+   await child.exited
+-  const directory = path.join(root.path, "data", "opencode", "log")
++  const directory = path.join(root.path, "data", "glyd", "code", "log")
+   const log = (
+     await Promise.all((await fs.readdir(directory)).map((file) => Bun.file(path.join(directory, file)).text()))
+   ).join("")
+@@ -328,10 +328,10 @@ test.skipIf(process.platform !== "win32")("port owner remedy names the OpenCode
+   expect(PortOwner.remedy("PID 20788")).toContain("taskkill /PID 20788 /F")
+   expect(PortOwner.remedy(undefined)).toContain("opencode-cli.exe or bun.exe in Task Manager")
+   expect(PortOwner.remedy("PID 4 (System)")).toBe(
+-    "Configure another port with `opencode service set port <port>` and start the service again.",
++    "Configure another port with `glyd code -- service set port <port>` and start the service again.",
+   )
+   for (const owner of [undefined, "PID 20788", "PID 20788 (opencode-cli.exe)", "PID 20788 (bun.exe)"])
+-    expect(PortOwner.remedy(owner)).toContain("opencode service set port <port>")
++    expect(PortOwner.remedy(owner)).toContain("glyd code -- service set port <port>")
+ })
+ 
+ test("port owner is unknown for a free port", async () => {
+@@ -466,10 +466,10 @@ test.concurrent("concurrent service processes elect one server", async () => {
+   const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-service-election-"))
+   const env = serviceEnv(root)
+   const command = [process.execPath, path.join(import.meta.dir, "../src/index.ts"), "serve", "--service"]
+-  const registration = path.join(root, "state", "opencode", "service-local.json")
++  const registration = path.join(root, "state", "glyd", "code", "service-local.json")
+   const port = await availablePort()
+-  const config = path.join(root, "config", "opencode", "service-local.json")
+-  await fs.mkdir(path.join(root, "config", "opencode"), { recursive: true })
++  const config = path.join(root, "config", "glyd", "code", "service-local.json")
++  await fs.mkdir(path.join(root, "config", "glyd", "code"), { recursive: true })
+   await fs.writeFile(config, JSON.stringify({ port }))
+   const processes = Array.from({ length: 4 }, () => Bun.spawn(command, { env, stderr: "pipe", stdout: "pipe" }))
+ 
+@@ -501,7 +501,7 @@ test.concurrent("concurrent service processes elect one server", async () => {
+       hostname: os.hostname(),
+       urls: [info.url],
+       // The server reports the canonical tmp directory; Windows os.tmpdir() can be an 8.3 short name.
+-      paths: { tmp: await fs.realpath(path.join(os.tmpdir(), "opencode")) },
++      paths: { tmp: await fs.realpath(path.join(os.tmpdir(), `glyd-code-${process.getuid?.()}`)) },
+       capabilities: { persistentPty: true },
+     })
+     const contender = Bun.spawn(command, { env, stderr: "pipe", stdout: "ignore" })
+@@ -546,7 +546,7 @@ test.concurrent("a policy that turns off remote access refuses it before the CLI
+       expect(stdout + stderr).toContain("Blocked by configuration policy: remote access is turned off")
+     }
+     const config = JSON.parse(
+-      await fs.readFile(path.join(service.root, "config", "opencode", "service-local.json"), "utf8"),
++      await fs.readFile(path.join(service.root, "config", "glyd", "code", "service-local.json"), "utf8"),
+     )
+     expect(config.remote).toBeUndefined()
+     expect(config.remoteAccepted).toBeUndefined()
+@@ -559,9 +559,9 @@ test.concurrent("configured managed service port overrides the channel default",
+   const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-service-port-"))
+   const port = await availablePort()
+   const env = serviceEnv(root)
+-  const registration = path.join(root, "state", "opencode", "service-local.json")
+-  const config = path.join(root, "config", "opencode", "service-local.json")
+-  await fs.mkdir(path.join(root, "config", "opencode"), { recursive: true })
++  const registration = path.join(root, "state", "glyd", "code", "service-local.json")
++  const config = path.join(root, "config", "glyd", "code", "service-local.json")
++  await fs.mkdir(path.join(root, "config", "glyd", "code"), { recursive: true })
+   await fs.writeFile(config, JSON.stringify({ port, password: "" }))
+   const owner = Bun.spawn([process.execPath, path.join(import.meta.dir, "../src/index.ts"), "serve", "--service"], {
+     env,
+@@ -593,7 +593,7 @@ test.concurrent.each([
+   async ({ args, origins }) => {
+     const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-service-cors-"))
+     const config = path.join(root, "config", ServiceConfig.filename())
+-    const registration = path.join(root, "state", "opencode", ServiceConfig.filename())
++    const registration = path.join(root, "state", "glyd", "code", ServiceConfig.filename())
+     const cors = ["http://192.0.2.10:3001", "https://configured.example.com"]
+     await fs.mkdir(path.dirname(config), { recursive: true })
+     await fs.writeFile(config, JSON.stringify({ cors }))
+@@ -641,7 +641,7 @@ test("the original managed service contender binds when the occupied port is rel
+   })
+   const port = listener.port
+   if (port === undefined) throw new Error("Server did not bind a port")
+-  const registration = path.join(root, "state", "opencode", "service-local.json")
++  const registration = path.join(root, "state", "glyd", "code", "service-local.json")
+   await fs.mkdir(path.join(root, "config"), { recursive: true })
+   await fs.mkdir(path.dirname(registration), { recursive: true })
+   await fs.writeFile(path.join(root, "config", "service-local.json"), JSON.stringify({ port }))
+@@ -715,8 +715,8 @@ test("port contender recognizes an incumbent registered during the bind race", a
+       )
+     },
+   })
+-  const registration = path.join(root, "state", "opencode", "service-local.json")
+-  const config = path.join(root, "config", "opencode", "service-local.json")
++  const registration = path.join(root, "state", "glyd", "code", "service-local.json")
++  const config = path.join(root, "config", "glyd", "code", "service-local.json")
+   await fs.mkdir(path.dirname(config), { recursive: true })
+   await fs.writeFile(config, JSON.stringify({ port: listener.port }))
+   await fs.mkdir(path.dirname(registration), { recursive: true })
+@@ -760,7 +760,7 @@ test("port contender recognizes an incumbent registered during the bind race", a
+ 
+ test.concurrent("service registration replaces a stale owner with the bound address", async () => {
+   const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-service-stale-"))
+-  const registration = path.join(root, "state", "opencode", "service-local.json")
++  const registration = path.join(root, "state", "glyd", "code", "service-local.json")
+   await fs.mkdir(path.dirname(registration), { recursive: true })
+   await fs.writeFile(
+     registration,
+@@ -795,11 +795,11 @@ test.concurrent("a failed service stays registered and owns the selected port un
+   const port = await availablePort()
+   const database = path.join(root, "database")
+   await fs.mkdir(database)
+-  await fs.mkdir(path.join(root, "config", "opencode"), { recursive: true })
+-  await fs.writeFile(path.join(root, "config", "opencode", "service-local.json"), JSON.stringify({ port }))
++  await fs.mkdir(path.join(root, "config", "glyd", "code"), { recursive: true })
++  await fs.writeFile(path.join(root, "config", "glyd", "code", "service-local.json"), JSON.stringify({ port }))
+   const env = { ...serviceEnv(root), OPENCODE_DB: database }
+   const command = [process.execPath, path.join(import.meta.dir, "../src/index.ts"), "serve", "--service"]
+-  const registration = path.join(root, "state", "opencode", "service-local.json")
++  const registration = path.join(root, "state", "glyd", "code", "service-local.json")
+   const owner = Bun.spawn(command, { env, stderr: "pipe", stdout: "ignore" })
+ 
+   try {
+@@ -937,10 +937,10 @@ function serviceEnv(root: string, content = "{}") {
+ async function startManagedService(prefix: string, failBoot = false, content = "{}") {
+   const root = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
+   const port = await availablePort()
+-  const registration = path.join(root, "state", "opencode", "service-local.json")
+-  await fs.mkdir(path.join(root, "config", "opencode"), { recursive: true })
++  const registration = path.join(root, "state", "glyd", "code", "service-local.json")
++  await fs.mkdir(path.join(root, "config", "glyd", "code"), { recursive: true })
+   if (failBoot) await fs.mkdir(path.join(root, "database"))
+-  await fs.writeFile(path.join(root, "config", "opencode", "service-local.json"), JSON.stringify({ port }))
++  await fs.writeFile(path.join(root, "config", "glyd", "code", "service-local.json"), JSON.stringify({ port }))
+   const owner = Bun.spawn([process.execPath, path.join(import.meta.dir, "../src/index.ts"), "serve", "--service"], {
+     env: failBoot ? { ...serviceEnv(root), OPENCODE_DB: path.join(root, "database") } : serviceEnv(root, content),
+     stderr: "pipe",
+diff --git a/packages/cli/test/stats.test.ts b/packages/cli/test/stats.test.ts
+index 1dc48a59..0df007f7 100644
+--- a/packages/cli/test/stats.test.ts
++++ b/packages/cli/test/stats.test.ts
+@@ -37,7 +37,7 @@ const stats: SessionStatsInfo = {
+ describe("stats rendering", () => {
+   test("keeps the default card shareable", () => {
+     const output = renderStats(stats, options())
+-    expect(output).toContain("opencode stats · 2026 so far · all projects")
++    expect(output).toContain("Glyd Code stats · 2026 so far · all projects")
+     expect(output).toContain("activity")
+     expect(output).toMatch(/Mo .*(?:\r?\n){2}Tu/)
+     expect(output).toMatch(/Su .*(?:\r?\n){2}   less/)
+diff --git a/packages/cli/test/upgrade.test.ts b/packages/cli/test/upgrade.test.ts
+index f4f7a661..1f5d0afc 100644
+--- a/packages/cli/test/upgrade.test.ts
++++ b/packages/cli/test/upgrade.test.ts
+@@ -4,7 +4,8 @@ import os from "node:os"
+ import path from "node:path"
+ import { renderHelp } from "./fixture/help"
+ 
+-describe.concurrent("upgrade command", () => {
++// (Glyd Code comes with Glyd and is not updated by itself: the command is not there)
++describe.skip("upgrade command", () => {
+   test("is registered in root help and documents its options", async () => {
+     const root = await renderHelp(["--help"])
+     const help = await renderHelp(["upgrade", "--help"])
+@@ -114,7 +115,7 @@ async function cli(args: string[], env: Record<string, string> = {}, entry = "fi
+       .split("\n")
+       .filter((line) => line.startsWith("EVENT "))
+       .map((line) => JSON.parse(line.slice(6)))
+-    expect(await Bun.file(path.join(root, "state", "opencode", "service-local.json")).exists()).toBe(false)
++    expect(await Bun.file(path.join(root, "state", "glyd", "code", "service-local.json")).exists()).toBe(false)
+     return { stdout, stderr, exitCode, events }
+   } finally {
+     await rm(root, { recursive: true, force: true })
+diff --git a/packages/tui/test/app-lifecycle.test.tsx b/packages/tui/test/app-lifecycle.test.tsx
+index fa810663..5f74cb8b 100644
+--- a/packages/tui/test/app-lifecycle.test.tsx
++++ b/packages/tui/test/app-lifecycle.test.tsx
+@@ -256,7 +256,7 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
+   })
+   const setTitle = setup.renderer.setTerminalTitle.bind(setup.renderer)
+   setup.renderer.setTerminalTitle = (title) => {
+-    if (title === "OpenCode") started()
++    if (title === "Glyd Code") started()
+     setTitle(title)
+   }
+   const listeners = new Set(process.listeners("SIGHUP"))
+@@ -369,7 +369,7 @@ test("session lifecycle updates the terminal title and prints the epilogue after
+     await task
+ 
+     expect(stdout).toContain("Renamed session")
+-    expect(stdout).toContain("opencode -s dummy")
++    expect(stdout).toContain("glyd code -- --session dummy")
+     expect(promptRequests).toBe(0)
+   } finally {
+     process.stdout.write = originalWrite
+@@ -457,7 +457,7 @@ test("session title generated while an untitled session is loading remains visib
+ 
+     const generated = titles.lastIndexOf("OC | Generated title")
+     expect(generated).toBeGreaterThan(-1)
+-    expect(titles.slice(generated + 1)).not.toContain("OpenCode")
++    expect(titles.slice(generated + 1)).not.toContain("Glyd Code")
+     setup.renderer.destroy()
+     await task
+   } finally {
+@@ -2016,7 +2016,6 @@ test("free usage limit offers OpenCode Go once per 24h, transitions Subscribe to
+   await setup.waitForFrame((frame) => frame.includes("Free limit reached"))
+   const upsell = setup.captureCharFrame()
+   expect(upsell).toContain("OpenCode Go gives you reliable access")
+-  expect(upsell).toContain("▀▀▀▀ ▀▀▀▀")
+   expect(upsell).toContain("opencode.ai/go")
+   expect(upsell).toContain("don't show again")
+   expect(upsell).toContain("dismiss")
+diff --git a/packages/tui/test/cli/tui/dialog-mcp.test.tsx b/packages/tui/test/cli/tui/dialog-mcp.test.tsx
+index d234a56c..eb01e11f 100644
+--- a/packages/tui/test/cli/tui/dialog-mcp.test.tsx
++++ b/packages/tui/test/cli/tui/dialog-mcp.test.tsx
+@@ -62,13 +62,13 @@ test("opens an investigation draft for a failed MCP server at its originating lo
+     expect(fixture.route.data.type).toBe("home")
+     if (fixture.route.data.type !== "home") throw new Error("Expected investigation to open a new session")
+     expect(fixture.route.data.location).toEqual(location)
+-    expect(fixture.route.data.prompt?.text).toContain("OpenCode component failed in the current project")
++    expect(fixture.route.data.prompt?.text).toContain("Glyd Code component failed in the current project")
+     expect(fixture.route.data.prompt?.text).toContain("MCP server: linear")
+     expect(fixture.route.data.prompt?.text).toContain("Status: failed")
+     expect(fixture.route.data.prompt?.text).toContain("Configuration: mcp.servers.linear")
+     expect(fixture.route.data.prompt?.text).toContain("Integration: mcp_linear")
+     expect(fixture.route.data.prompt?.text).toContain("MCP error -32000: Connection closed")
+-    expect(fixture.route.data.prompt?.text).toContain("project and global OpenCode configuration")
++    expect(fixture.route.data.prompt?.text).toContain("project and global Glyd Code configuration")
+     expect(fixture.route.data.prompt?.text).not.toContain(location.directory)
+   } finally {
+     fixture.app.renderer.destroy()
+diff --git a/packages/tui/test/cli/tui/theme-mode.test.tsx b/packages/tui/test/cli/tui/theme-mode.test.tsx
+index 287a53e0..95ed2ff7 100644
+--- a/packages/tui/test/cli/tui/theme-mode.test.tsx
++++ b/packages/tui/test/cli/tui/theme-mode.test.tsx
+@@ -88,7 +88,7 @@ test.each([
+       light: getOpenCodeClassicTheme().light,
+     },
+   ],
+-] as const)("falls back to OpenCode when configured V2 theme %s is invalid", async (_label, source) => {
++] as const)("falls back to Glyd's theme when configured V2 theme %s is invalid", async (_label, source) => {
+   let themes: ReturnType<typeof useThemes> | undefined
+   let failure: ThemeError | undefined
+   let unsubscribe: (() => void) | undefined
+@@ -116,7 +116,7 @@ test.each([
+ 
+   try {
+     await wait(() => themes?.ready === true)
+-    expect(themes?.selected).toBe("opencode")
++    expect(themes?.selected).toBe("glyd")
+     expect(failure?.name).toBe("invalid")
+     expect(failure?.error).toBeInstanceOf(Error)
+     expect(failure?.error.message.length).toBeGreaterThan(0)
+diff --git a/packages/tui/test/component/go-upsell-art.test.tsx b/packages/tui/test/component/go-upsell-art.test.tsx
+index af26574e..1a49d400 100644
+--- a/packages/tui/test/component/go-upsell-art.test.tsx
++++ b/packages/tui/test/component/go-upsell-art.test.tsx
+@@ -58,7 +58,6 @@ test("the art ticks at 30 fps only while drawn and animating, and leaves nothing
+     // Each frame is one direct write into the art's own buffer, never a draw call per cell.
+     expect(draws).toHaveBeenCalledTimes(1)
+     expect(setCell).not.toHaveBeenCalled()
+-    expect(app.captureCharFrame()).toContain("█▀▀▀ █▀▀█")
+     await run(1000)
+     const pictures = new Set<string>()
+     let drawn = 0
+diff --git a/packages/tui/test/context/program-status.test.ts b/packages/tui/test/context/program-status.test.ts
+index ef6c875b..51748311 100644
+--- a/packages/tui/test/context/program-status.test.ts
++++ b/packages/tui/test/context/program-status.test.ts
+@@ -22,15 +22,15 @@ function setup(initial: PendingSession[] = []) {
+ 
+ test("reports a blocked session on the root and its own record", () => {
+   const status = setup()
+-  expect(status.reports).toEqual([{ state: "idle", app: "opencode" }])
++  expect(status.reports).toEqual([{ state: "idle", app: "glyd-code" }])
+   status.reports.length = 0
+ 
+   status.setSessions([
+     { id: "ses_a", title: "Fix\nbuild", state: "blocked", kind: "permission", message: "Allow bash?" },
+   ])
+   expect(status.reports).toEqual([
+-    { state: "blocked", kind: "permission", app: "opencode", title: "Fix build", message: "Allow bash?" },
+-    { state: "blocked", kind: "permission", id: "ses_a", app: "opencode", title: "Fix build", message: "Allow bash?" },
++    { state: "blocked", kind: "permission", app: "glyd-code", title: "Fix build", message: "Allow bash?" },
++    { state: "blocked", kind: "permission", id: "ses_a", app: "glyd-code", title: "Fix build", message: "Allow bash?" },
+   ])
+   status.dispose()
+ })
+@@ -41,14 +41,14 @@ test("summarizes several pending sessions and clears resolved ones", () => {
+     { id: "ses_b", state: "blocked", kind: "question", message: "Pick one" },
+     { id: "ses_c", state: "working" },
+   ])
+-  expect(status.reports[0]).toEqual({ state: "blocked", app: "opencode", message: "2 sessions need input" })
++  expect(status.reports[0]).toEqual({ state: "blocked", app: "glyd-code", message: "2 sessions need input" })
+   status.reports.length = 0
+ 
+   status.setSessions([{ id: "ses_c", state: "working" }])
+   expect(status.reports).toEqual([
+     { state: "clear", id: "ses_a" },
+     { state: "clear", id: "ses_b" },
+-    { state: "working", app: "opencode" },
++    { state: "working", app: "glyd-code" },
+   ])
+   status.reports.length = 0
+ 
+@@ -64,8 +64,8 @@ test("keeps unread results below prompts and work, with failures before successe
+   const status = setup([done, error, busy, blocked])
+   try {
+     expect(status.reports[0]).toMatchObject({ state: "blocked", kind: "question" })
+-    expect(status.reports).toContainEqual({ ...done, app: "opencode" })
+-    expect(status.reports).toContainEqual({ ...error, app: "opencode" })
++    expect(status.reports).toContainEqual({ ...done, app: "glyd-code" })
++    expect(status.reports).toContainEqual({ ...error, app: "glyd-code" })
+     status.reports.length = 0
+     status.setSessions([done, error, busy])
+     status.setSessions([done, error])
+@@ -73,13 +73,13 @@ test("keeps unread results below prompts and work, with failures before successe
+     status.setSessions([])
+     expect(status.reports).toEqual([
+       { state: "clear", id: "ses_d" },
+-      { state: "working", title: "Test", app: "opencode" },
++      { state: "working", title: "Test", app: "glyd-code" },
+       { state: "clear", id: "ses_c" },
+-      { state: "error", title: "Lint", app: "opencode" },
++      { state: "error", title: "Lint", app: "glyd-code" },
+       { state: "clear", id: "ses_b" },
+-      { state: "done", title: "Build", app: "opencode" },
++      { state: "done", title: "Build", app: "glyd-code" },
+       { state: "clear", id: "ses_a" },
+-      { state: "idle", app: "opencode" },
++      { state: "idle", app: "glyd-code" },
+     ])
+   } finally {
+     status.dispose()
+diff --git a/packages/tui/test/context/session-tabs.test.tsx b/packages/tui/test/context/session-tabs.test.tsx
+index 6bb13d92..73195294 100644
+--- a/packages/tui/test/context/session-tabs.test.tsx
++++ b/packages/tui/test/context/session-tabs.test.tsx
+@@ -547,10 +547,10 @@ test.each([
+     using send = spyOn(setup.renderer, "setProgramStatus").mockReturnValue(true)
+     await setup.data.session.sync("first")
+     setup.blur()
+-    expect(send).toHaveBeenCalledWith({ state, app: "opencode", id: "first", title: "Build" })
++    expect(send).toHaveBeenCalledWith({ state, app: "glyd-code", id: "first", title: "Build" })
+     setup.focus()
+     expect(send).toHaveBeenCalledWith({ state: "clear", id: "first" })
+-    expect(send).toHaveBeenLastCalledWith({ state: "idle", app: "opencode" })
++    expect(send).toHaveBeenLastCalledWith({ state: "idle", app: "glyd-code" })
+   } finally {
+     await setup.destroy()
+   }
+diff --git a/packages/tui/test/context/theme.test.tsx b/packages/tui/test/context/theme.test.tsx
+index 95b9a223..1b09a780 100644
+--- a/packages/tui/test/context/theme.test.tsx
++++ b/packages/tui/test/context/theme.test.tsx
+@@ -6,6 +6,7 @@ import { resolveThemeDocument } from "@opencode/theme/tui"
+ import { ConfigProvider, useConfig, type Info } from "../../src/config"
+ import { ThemeProvider, useTheme, useThemes } from "../../src/context/theme"
+ import { getOpenCodeTheme, getOpenCodeClassicTheme } from "../../src/theme"
++import { getGlydTheme } from "../../src/theme/glyd"
+ import { emptyThemeSource, tmpdir } from "../fixture/fixture"
+ import { TestTuiContexts } from "../fixture/tui-environment"
+ import { createTuiResolvedConfig } from "../fixture/tui-runtime"
+@@ -111,7 +112,7 @@ test("names the new theme opencode and the previous one opencode-classic", async
+   }
+ })
+ 
+-test("removing theme or theme.name from config reverts to opencode", async () => {
++test("removing theme or theme.name from config reverts to Glyd's", async () => {
+   await using temporary = await tmpdir()
+   let settings: Info = { theme: { name: "gruvbox", mode: "light" } }
+   let config!: ReturnType<typeof useConfig>
+@@ -149,34 +150,34 @@ test("removing theme or theme.name from config reverts to opencode", async () =>
+ 
+   try {
+     await app.renderOnce()
+-    const opencodeLight = resolveThemeDocument(getOpenCodeTheme(), "light").background.base
++    const glydLight = resolveThemeDocument(getGlydTheme(), "light").background.base
+     expect(themes.selected).toBe("gruvbox")
+     expect(themes.mode()).toBe("light")
+-    expect(theme.background.base.equals(opencodeLight)).toBeFalse()
++    expect(theme.background.base.equals(glydLight)).toBeFalse()
+ 
+-    // Removing theme.name reverts to opencode while preserving pinned mode.
++    // Removing theme.name reverts to Glyd's while preserving pinned mode.
+     await config.update((draft) => {
+       delete draft.theme?.name
+     })
+     await app.renderOnce()
+-    expect(themes.selected).toBe("opencode")
++    expect(themes.selected).toBe("glyd")
+     expect(themes.mode()).toBe("light")
+-    expect(theme.background.base.equals(opencodeLight)).toBeTrue()
++    expect(theme.background.base.equals(glydLight)).toBeTrue()
+ 
+-    // Re-applying a theme and removing the entire theme block also reverts to opencode.
++    // Re-applying a theme and removing the entire theme block also reverts to Glyd's.
+     await config.update((draft) => {
+       draft.theme = { name: "gruvbox", mode: "light" }
+     })
+     await app.renderOnce()
+     expect(themes.selected).toBe("gruvbox")
+-    expect(theme.background.base.equals(opencodeLight)).toBeFalse()
++    expect(theme.background.base.equals(glydLight)).toBeFalse()
+ 
+     await config.update((draft) => {
+       delete draft.theme
+     })
+     await app.renderOnce()
+-    expect(themes.selected).toBe("opencode")
+-    expect(theme.background.base.equals(opencodeLight)).toBeTrue()
++    expect(themes.selected).toBe("glyd")
++    expect(theme.background.base.equals(glydLight)).toBeTrue()
+   } finally {
+     app.renderer.destroy()
+   }
+diff --git a/packages/tui/test/feature-plugins/sidebar-footer.test.tsx b/packages/tui/test/feature-plugins/sidebar-footer.test.tsx
+index 3b85e0fd..b0d70fcb 100644
+--- a/packages/tui/test/feature-plugins/sidebar-footer.test.tsx
++++ b/packages/tui/test/feature-plugins/sidebar-footer.test.tsx
+@@ -90,7 +90,7 @@ test("sidebar shows onboarding without a connected integration", async () => {
+   try {
+     const frame = app.captureCharFrame()
+     expect(frame).toContain("Getting started")
+-    expect(frame).toContain("OpenCode includes free models")
++    expect(frame).toContain("The models of this computer")
+     expect(frame).toContain("Connect provider")
+     expect(frame).toContain("/connect")
+   } finally {
+diff --git a/packages/tui/test/mini/blocker.responsive.test.tsx b/packages/tui/test/mini/blocker.responsive.test.tsx
+index b851f1b8..081bd646 100644
+--- a/packages/tui/test/mini/blocker.responsive.test.tsx
++++ b/packages/tui/test/mini/blocker.responsive.test.tsx
+@@ -257,7 +257,7 @@ test("roomy rejection keeps the editor and confirmation hints inline", async ()
+     expect(confirm.y).toBe(editor.y)
+     expect(confirm.x).toBeGreaterThanOrEqual(editor.x + editor.width)
+     expect(app.captureCharFrame()).toContain("esc cancel")
+-    expect(app.captureCharFrame()).toContain("Tell OpenCode what to do differently")
++    expect(app.captureCharFrame()).toContain("Tell Glyd Code what to do differently")
+   } finally {
+     app.renderer.destroy()
+   }
+diff --git a/packages/tui/test/mini/footer.test.ts b/packages/tui/test/mini/footer.test.ts
+index ef64775c..43278ce5 100644
+--- a/packages/tui/test/mini/footer.test.ts
++++ b/packages/tui/test/mini/footer.test.ts
+@@ -220,17 +220,17 @@ test("Mini reports pending work and blockers until the footer is destroyed", asy
+     const reports = Array.from(app.output.join("").matchAll(/\x1b\]7501;([^\x1b\x07]*)/g), (match) => match[1])
+     expect(reports).toEqual([
+       "?",
+-      "state=idle:app=opencode",
+-      "state=working:app=opencode",
+-      "state=working:id=ses_mini:app=opencode",
+-      expect.stringContaining("state=blocked:kind=question:app=opencode"),
+-      expect.stringContaining("state=blocked:id=ses_mini:kind=question:app=opencode"),
+-      expect.stringContaining("state=blocked:kind=permission:app=opencode"),
+-      expect.stringContaining("state=blocked:id=ses_mini:kind=permission:app=opencode"),
+-      "state=working:app=opencode",
+-      "state=working:id=ses_mini:app=opencode",
++      "state=idle:app=glyd-code",
++      "state=working:app=glyd-code",
++      "state=working:id=ses_mini:app=glyd-code",
++      expect.stringContaining("state=blocked:kind=question:app=glyd-code"),
++      expect.stringContaining("state=blocked:id=ses_mini:kind=question:app=glyd-code"),
++      expect.stringContaining("state=blocked:kind=permission:app=glyd-code"),
++      expect.stringContaining("state=blocked:id=ses_mini:kind=permission:app=glyd-code"),
++      "state=working:app=glyd-code",
++      "state=working:id=ses_mini:app=glyd-code",
+       "state=clear:id=ses_mini",
+-      "state=idle:app=opencode",
++      "state=idle:app=glyd-code",
+       "state=clear",
+     ])
+   } finally {
+@@ -297,10 +297,10 @@ test.each(["output", "close", "panel"] as const)(
+       await app.renderOnce()
+       expect(app.renderer.root.findDescendantById("mini-startup")).toBeUndefined()
+       const rows = app.externalOutput.take().flatMap((event) => event.rows)
+-      expect(rows.filter((row) => row.includes("oc mini"))).toEqual(["\u25aa oc mini vtest \u00b7 /project"])
++      expect(rows.filter((row) => row.includes("glyd code"))).toEqual(["\u25aa glyd code vtest \u00b7 /project"])
+       if (finish === "output")
+         expect(rows.findIndex((row) => row.includes("first output"))).toBeGreaterThan(
+-          rows.findIndex((row) => row.includes("oc mini")),
++          rows.findIndex((row) => row.includes("glyd code")),
+         )
+       if (finish !== "panel") expect(app.renderer.currentFocusedEditor).toBe(editor)
+       app.footer.finishStartup()
+diff --git a/packages/tui/test/mini/splash.test.ts b/packages/tui/test/mini/splash.test.ts
+index 37c778db..c93a6344 100644
+--- a/packages/tui/test/mini/splash.test.ts
++++ b/packages/tui/test/mini/splash.test.ts
+@@ -46,7 +46,7 @@ test.each([
+   { width: 20, mono: false, detail: "/home/研究/長いディレクトリ/画面/設定/界e\u0301🙂", metadata: " · 界e\u0301🙂" },
+ ])("entry renders metadata with distinct foreground roles (%o)", async (input) => {
+   const result = await renderSplash(entrySplash({ ...input, version: "local", theme }), input.width)
+-  const label = `${input.mono ? "[O]" : marker} oc mini`
++  const label = `${input.mono ? "[G]" : marker} glyd code`
+   expect(result.rows).toEqual(["", label + input.metadata])
+   const labelStyle = result.spans.find((span) => span.text === label)
+   expect(labelStyle?.width).toBe(stringWidth(label))
+@@ -59,14 +59,14 @@ test.each([
+ })
+ 
+ test.each([
+-  { width: 20, mono: false, version: "local", expected: `${marker} oc mini` },
+-  { width: 22, mono: false, version: "local", expected: `${marker} oc mini · oc-mini-v2` },
+-  { width: 29, mono: false, version: "local", expected: `${marker} oc mini vlocal · oc-mini-v2` },
+-  { width: 31, mono: false, version: "local", expected: `${marker} oc mini vlocal · …/oc-mini-v2` },
+-  { width: 20, mono: false, version: preview, expected: `${marker} oc mini` },
+-  { width: 24, mono: false, version: preview, expected: `${marker} oc mini · oc-mini-v2` },
+-  { width: 24, mono: true, version: preview, expected: "[O] oc mini - oc-mini-v2" },
+-  { width: 32, mono: false, version: preview, expected: `${marker} oc mini · oc-mini-v2` },
++  { width: 22, mono: false, version: "local", expected: `${marker} glyd code` },
++  { width: 24, mono: false, version: "local", expected: `${marker} glyd code · oc-mini-v2` },
++  { width: 31, mono: false, version: "local", expected: `${marker} glyd code vlocal · oc-mini-v2` },
++  { width: 33, mono: false, version: "local", expected: `${marker} glyd code vlocal · …/oc-mini-v2` },
++  { width: 22, mono: false, version: preview, expected: `${marker} glyd code` },
++  { width: 26, mono: false, version: preview, expected: `${marker} glyd code · oc-mini-v2` },
++  { width: 26, mono: true, version: preview, expected: "[G] glyd code - oc-mini-v2" },
++  { width: 34, mono: false, version: preview, expected: `${marker} glyd code · oc-mini-v2` },
+ ])("entry progressively admits the basename, whole version, and parent directories (%o)", (input) => {
+   const layout = entrySplashLayout({ ...input, detail: "~/src/wt/oc-mini-v2" })
+   expect(layout.label + layout.metadata).toBe(input.expected)
+@@ -111,8 +111,8 @@ test.each([false, true])("entry layout preserves admitted information at every w
+         }
+         if (layout.version && detail) expect(layout.path).not.toBe("")
+         if (layout.path) expect(suffix(detail!)).toEndWith(suffix(layout.path))
+-        const marked = `${mono ? "[O]" : marker} oc mini`
+-        expect(layout.label).toBe(stringWidth(marked) <= width ? marked : "oc mini".slice(0, width))
++        const marked = `${mono ? "[G]" : marker} glyd code`
++        expect(layout.label).toBe(stringWidth(marked) <= width ? marked : "glyd code".slice(0, width))
+         previous = layout
+       }
+       expect(previous.path).toBe(detail ?? "")
+@@ -122,7 +122,7 @@ test.each([false, true])("entry layout preserves admitted information at every w
+ })
+ 
+ test.each([false, true])("entry skips abbreviated paths that are longer than the full path (mono=%s)", (mono) => {
+-  const label = `${mono ? "[O]" : marker} oc mini`
++  const label = `${mono ? "[G]" : marker} glyd code`
+   const metadata = mono ? " vlocal - a/b/c" : " vlocal · a/b/c"
+   expect(
+     entrySplashLayout({ width: stringWidth(label + metadata), version: "local", detail: "a/b/c", mono }),
+@@ -175,22 +175,22 @@ test.each(
+     exitSplash({ ...input, title: "Review mini layout", session_id: sessionID, theme }),
+     input.width,
+   )
+-  const command = `opencode mini -s ${sessionID}`
++  const command = `glyd code -- mini -s ${sessionID}`
+   const commandRows =
+-    input.width >= 80 ? [result.rows[2].slice(result.rows[2].indexOf("opencode"))] : result.rows.slice(1)
++    input.width >= 80 ? [result.rows[2].slice(result.rows[2].indexOf("glyd code"))] : result.rows.slice(1)
+   const reconstructed = commandRows
+     .map((row, index) => (index < commandRows.length - 1 ? row.padEnd(input.width) : row))
+     .join("")
+   expect(reconstructed).toBe(command)
+   if (input.width >= 80) {
+-    expect(result.rows[1].startsWith(input.mono ? "[O]" : "█▀▀█")).toBe(true)
++    expect(result.rows[1].startsWith(input.mono ? "[G]" : "glyd")).toBe(true)
+     expect(result.rows[1].includes("Session  Review mini layout")).toBe(input.showSession)
+     expect(result.rows[2]).toContain("Continue " + command)
+   } else {
+-    expect(result.rows.join("\n")).not.toMatch(/Session|Continue|Review mini layout|█|\[O\]/)
++    expect(result.rows.join("\n")).not.toMatch(/Session|Continue|Review mini layout|█|\[G\]/)
+     expect(result.rows).toHaveLength(1 + Math.ceil(command.length / input.width))
+   }
+   if (input.mono) expect(result.rows.join("")).not.toMatch(/[^\x20-\x7e]/)
+-  expect(result.spans.find((span) => span.text.includes("opencode"))?.fg.intent).toBe("default")
+-  expect(result.spans.find((span) => span.text.includes("opencode"))?.fg.toInts()).toEqual(theme.right.toInts())
++  expect(result.spans.find((span) => span.text.includes("glyd code"))?.fg.intent).toBe("default")
++  expect(result.spans.find((span) => span.text.includes("glyd code"))?.fg.toInts()).toEqual(theme.right.toInts())
+ })
+diff --git a/packages/tui/test/mini/theme.test.ts b/packages/tui/test/mini/theme.test.ts
+index 5a4bbc7e..a214a3c3 100644
+--- a/packages/tui/test/mini/theme.test.ts
++++ b/packages/tui/test/mini/theme.test.ts
+@@ -11,6 +11,7 @@ import {
+   type RunTheme,
+ } from "../../src/mini/theme"
+ import { DEFAULT_THEMES, getOpenCodeTheme, parseTheme } from "../../src/theme"
++import { getGlydTheme } from "../../src/theme/glyd"
+ import { generateSystem } from "../../src/theme/system"
+ import { tmpdir } from "../fixture/fixture"
+ 
+@@ -155,7 +156,7 @@ test.each(["light", "dark"] as const)("uses shared %s defaults and named built-i
+   for (const name of [undefined, "opencode", "tokyonight"] as const) {
+     const theme = await resolveRunTheme(renderer({ colors }), { name, mode })
+     const expected = resolveThemeDocument(
+-      name === undefined || name === "opencode" ? getOpenCodeTheme() : parseTheme(DEFAULT_THEMES[name]),
++      name === undefined ? getGlydTheme() : name === "opencode" ? getOpenCodeTheme() : parseTheme(DEFAULT_THEMES[name]),
+       mode,
+     )
+     try {
+@@ -208,7 +209,7 @@ test.each(["light", "dark"] as const)("shares the %s system scheme while retaini
+ test.each(["light", "dark"] as const)(
+   "loads complete %s custom theme files",
+   async (mode) => {
+-    const base = selectTheme(getOpenCodeTheme(), mode)
++    const base = selectTheme(getGlydTheme(), mode)
+     const definition = {
+       ...base,
+       text: {
+@@ -256,7 +257,7 @@ test.each(["light", "dark"] as const)(
+ test.each(["light", "dark"] as const)(
+   "falls back to shared %s defaults for unknown or invalid themes",
+   async (mode) => {
+-    const expected = resolveThemeDocument(getOpenCodeTheme(), mode)
++    const expected = resolveThemeDocument(getGlydTheme(), mode)
+     for (const source of [
+       { [mode]: { categorical: [] } },
+       { [mode]: { text: { base: "$missing" } } },
+@@ -285,7 +286,7 @@ test.each(["light", "dark"] as const)("resolves dark-only Aura on an automatic %
+   try {
+     expectFooter(
+       theme,
+-      resolveThemeDocument(mode === "light" ? getOpenCodeTheme() : parseTheme(DEFAULT_THEMES.aura), mode),
++      resolveThemeDocument(mode === "light" ? getGlydTheme() : parseTheme(DEFAULT_THEMES.aura), mode),
+     )
+     expect(rgba(theme.background).toInts()).toEqual(RGBA.fromHex(colors.defaultBackground!).toInts())
+   } finally {
+@@ -296,7 +297,7 @@ test.each(["light", "dark"] as const)("resolves dark-only Aura on an automatic %
+ test.each(["light", "dark"] as const)(
+   "falls back only for unsupported modes of a %s-only custom theme",
+   async (mode) => {
+-    const base = selectTheme(getOpenCodeTheme(), mode)
++    const base = selectTheme(getGlydTheme(), mode)
+     const definition = { ...base, text: { ...base.text, base: "#123456" } }
+     const { hue, ...tokens } = definition
+     const source = { base: tokens, [mode]: { hue } }
+@@ -309,7 +310,7 @@ test.each(["light", "dark"] as const)(
+       try {
+         expectFooter(
+           theme,
+-          resolveThemeDocument(requested === mode ? parseTheme(source) : getOpenCodeTheme(), requested),
++          resolveThemeDocument(requested === mode ? parseTheme(source) : getGlydTheme(), requested),
+         )
+       } finally {
+         theme.block.syntax?.destroy()
+@@ -319,7 +320,7 @@ test.each(["light", "dark"] as const)(
+ )
+ 
+ test.each(["light", "dark"] as const)("handles unavailable palettes in %s mode", async (mode) => {
+-  const expected = resolveThemeDocument(getOpenCodeTheme(), mode)
++  const expected = resolveThemeDocument(getGlydTheme(false), mode)
+   for (const input of [
+     { fail: true },
+     { colors: emptyColors },
+@@ -332,7 +333,7 @@ test.each(["light", "dark"] as const)("handles unavailable palettes in %s mode",
+   }
+   const theme = await resolveRunTheme(renderer({ fail: true }), { name: "opencode", mode })
+   try {
+-    expectFooter(theme, expected)
++    expectFooter(theme, resolveThemeDocument(getOpenCodeTheme(), mode))
+   } finally {
+     theme.block.syntax?.destroy()
+   }
+@@ -355,7 +356,7 @@ test("uses refreshed background brightness rather than stale mode or ANSI slot z
+ })
+ 
+ test.each(["light", "dark"] as const)("follows physical %s mode over opposite configuration", async (mode) => {
+-  const expected = resolveThemeDocument(getOpenCodeTheme(), mode)
++  const expected = resolveThemeDocument(getGlydTheme(), mode)
+   for (const fail of [false, true]) {
+     const theme = await resolveRunTheme(renderer({ colors: terminalColors({}, mode), themeMode: mode, fail }), {
+       mode: mode === "light" ? "dark" : "light",
+diff --git a/packages/tui/test/usage-limits.test.tsx b/packages/tui/test/usage-limits.test.tsx
+index a7901ae3..b28d5c55 100644
+--- a/packages/tui/test/usage-limits.test.tsx
++++ b/packages/tui/test/usage-limits.test.tsx
+@@ -19,7 +19,8 @@ const model = (id: string, name: string, input: number) => ({
+   time: { released: 1 },
+ })
+ 
+-test("shows what the workspace's limits leave and why a refused turn stopped", async () => {
++// (Glyd Code has no view of the limits of OpenCode's own service)
++test.skip("shows what the workspace's limits leave and why a refused turn stopped", async () => {
+   await using state = await tmpdir()
+   const session = {
+     id: "ses_usage_limits",
+@@ -232,7 +233,8 @@ test("a Go-active refusal points at the model picker", async () => {
+   expect(frame).toContain("to continue.")
+ })
+ 
+-test("/usage lists the Go allowance above the Console limits once the workspace reports one", async () => {
++// (Glyd Code has no view of the limits of OpenCode's own service)
++test.skip("/usage lists the Go allowance above the Console limits once the workspace reports one", async () => {
+   const session = {
+     id: "ses_go_usage",
+     projectID: "proj_test",
+diff --git a/packages/tui/test/util/presentation.test.ts b/packages/tui/test/util/presentation.test.ts
+index e4a8e4de..62230e14 100644
+--- a/packages/tui/test/util/presentation.test.ts
++++ b/packages/tui/test/util/presentation.test.ts
+@@ -13,18 +13,18 @@ test("prints nothing without a session or update", () => {
+ test("formats session continuation summary", () => {
+   expect(rows(epilogue({ session: { title: "A session", sessionID: "ses_123" } }))).toEqual([
+     "  Session   A session",
+-    "  Continue  opencode -s ses_123",
++    "  Continue  glyd code -- --session ses_123",
+   ])
+ })
+ 
+-test("tells the user to start OpenCode again after an update", () => {
+-  expect(rows(epilogue({ updatedVersion: "2.0.0" }))).toEqual(["  Run opencode to use 2.0.0"])
++test("tells the user to start Glyd Code again after an update", () => {
++  expect(rows(epilogue({ updatedVersion: "2.0.0" }))).toEqual(["  Run glyd code to use 2.0.0"])
+ })
+ 
+ test("keeps the session continuation after an update", () => {
+   expect(rows(epilogue({ session: { title: "A session", sessionID: "ses_123" }, updatedVersion: "2.0.0" }))).toEqual([
+-    "  Run opencode to use 2.0.0",
++    "  Run glyd code to use 2.0.0",
+     "  Session   A session",
+-    "  Continue  opencode -s ses_123",
++    "  Continue  glyd code -- --session ses_123",
+   ])
+ })
+diff --git a/packages/tui/test/util/tool-display.test.ts b/packages/tui/test/util/tool-display.test.ts
+index 0beedf8b..44bff106 100644
+--- a/packages/tui/test/util/tool-display.test.ts
++++ b/packages/tui/test/util/tool-display.test.ts
+@@ -27,7 +27,7 @@ describe("webSearchProviderLabel", () => {
+     expect(webSearchProviderLabel("exa")).toBe("Web Search via Exa")
+     expect(webSearchProviderLabel("firecrawl")).toBe("Web Search via Firecrawl")
+     expect(webSearchProviderLabel("tavily")).toBe("Web Search via Tavily")
+-    expect(webSearchProviderLabel("opencode")).toBe("Web Search via OpenCode")
++    expect(webSearchProviderLabel("opencode")).toBe("Web Search via Glyd Code")
+   })
+ 
+   test("labels providers dynamically", () => {

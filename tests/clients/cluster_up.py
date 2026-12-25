@@ -179,20 +179,23 @@ def logs():
 status = 99
 sessions = ["--sessions", str(args.sessions)] if args.sessions else []
 try:
-    first, first_log = start(1, ["up", "--model", NAMED, "--machines", str(args.machines), "--ctx", str(args.ctx), "--drafts", str(args.drafts), *sessions])
-    urls = [f"http://127.0.0.1:{base + 9}"]
-    for k in range(1, args.machines):
-        code = os.path.join(root, "machine1", f"join-code-{k}.json")
-        until("the join code", lambda: os.path.exists(code))
-        front = base + 49 + k
-        c, log = start(k + 1, ["join", "--model", NAMED], front)
-        with open(code) as f:
-            c.stdin.write(json.load(f) + "\n")
-        c.stdin.flush()
-        said = until("the approval code", lambda: re.search(r"Paste this on the first machine:\s+(\S+)[\s\S]*type it there: (\S+)", read(log)))
-        first.stdin.write(f"{said[1]}\n{said[2]}\n")
-        first.stdin.flush()
-        urls.append(f"http://127.0.0.1:{front}")
+    # (not announced: a cluster of a check is not to be seen on the network, and a machine of it asks at this address alone)
+    first, first_log = start(1, ["up", "--model", NAMED, "--machines", str(args.machines), "--ctx", str(args.ctx), "--drafts", str(args.drafts), "--no-announce", *sessions])
+    until("the first machine hears others", lambda: "this machine hears those that ask" in read(first_log))
+    fronts = {}
+    for k in reversed(range(1, args.machines)):  # (each is given the last free place)
+        fronts[k] = base + 49 + k
+        # (the last machine to come names no model, and takes the files from the first one)
+        named = ["--model", NAMED] if k > 1 or args.machines == 2 else ["--from-first"]
+        c, log = start(k + 1, ["join", "--at", f"127.0.0.1:{base + 2}", *named], fronts[k])
+        words = lambda path: re.findall(r"check words: (.+)", read(path))[-1:]
+        until("the same check words on both screens", lambda: words(log) and words(log) == words(first_log))
+        time.sleep(1.5)  # (a yes sooner than a person can have read the question is not taken)
+        for screen in (first, c):
+            screen.stdin.write("y\n")
+            screen.stdin.flush()
+        until("the machine's place", lambda: f"is machine {k + 1} of {args.machines}." in read(first_log))
+    urls = [f"http://127.0.0.1:{base + 9}"] + [f"http://127.0.0.1:{fronts[k]}" for k in range(1, args.machines)]
     until("the cluster", lambda: "READY: open " in read(first_log))
     for k in range(1, args.machines):
         until("a machine's API", lambda: "The cluster's API is " in read(os.path.join(root, f"machine{k + 1}.log")), 30)

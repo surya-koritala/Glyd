@@ -638,7 +638,7 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "update",
-        args: "[VERSION] [--check | --download]",
+        args: "[VERSION] [--check | --download | --glyd-code]",
         summary: "move this glyd to the latest release, or to the one named (to go back)",
         detail: "For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a \
                  download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, \
@@ -649,11 +649,13 @@ pub const CMDS: &[Cmd] = &[
                  (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless a release is staged or GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run \
                  and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update --download in \
                  the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, \
-                 and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged.",
+                 and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged. --glyd-code moves nothing \
+                 of the install: it downloads Glyd Code, the coding agent that glyd code opens, of this glyd's own version, checked as the other files are.",
         flags: &[],
         own: &[
             Flag::new("check", "", "say what is installed, what is staged and what is newest, and change nothing"),
             Flag::new("download", "", "download and check the release into the staging folder, and change nothing of the install"),
+            Flag::new("glyd-code", "", "download Glyd Code, the coding agent glyd code opens, of this version"),
         ],
     },
     Cmd {
@@ -841,17 +843,20 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "code",
-        args: "[MODEL] [-- WORDS]",
-        summary: "OpenCode, a coding agent, opened on a model that runs on this computer",
-        detail: "OpenCode (https://opencode.ai) is a project of its own and is installed from there; Glyd gives it the model and changes none of its files. A server or \
-                 the background service that runs here already is used, once it has proved that it is this account's; else MODEL is served for as long as OpenCode is \
-                 open. The other providers you have set up in OpenCode stay in its list of models. WORDS go to OpenCode as they are (--auto, --prompt TEXT, \
-                 run TASK), but for those that would replace the model, the server or the folder; -- --session ID goes on with a conversation, and the line to do \
-                 so is printed when OpenCode ends.",
+        args: "[MODEL] [-- WORDS] | --remove",
+        summary: "a coding agent in this folder, on a model that runs on this computer",
+        detail: "The agent is Glyd Code: Glyd's own build of OpenCode (https://opencode.ai, MIT), a project of its own that neither makes it nor stands behind it. It is \
+                 downloaded once, on a yes, and checked as Glyd's other files are; it asks nothing of the network by itself, and keeps its settings and conversations \
+                 in folders of its own. An OpenCode that is installed here is opened where Glyd Code is not wanted (say no) or where nobody is there to ask, with the \
+                 model given to it and none of its files changed. A server or the background service that runs here already is used, once it has proved that it is \
+                 this account's; else MODEL is served for as long as the agent is open. Glyd Code lists every model of this computer that calls tools, and choosing \
+                 one loads it. WORDS go to the agent as they are (--auto, --prompt TEXT, run TASK), but for those that would replace the model, the server or the \
+                 folder; -- --session ID goes on with a conversation, and the line to do so is printed when it ends.",
         flags: &[],
         own: &[
             Flag::new("dir", "FOLDER", "the folder to work in (this one)"),
-            Flag::new("web", "", "OpenCode's page in the browser in place of its screen in this terminal"),
+            Flag::new("remove", "", "take Glyd Code's program away again; its settings and conversations stay"),
+            Flag::new("web", "", "the page in the browser of an OpenCode that is installed here, in place of the screen in this terminal"),
         ],
     },
     Cmd {
@@ -875,7 +880,7 @@ pub const CMDS: &[Cmd] = &[
         name: "cluster",
         args: "COMMAND",
         summary: "one model across computers: up, join, ls, leave and the rest of the cluster tool (glyd cluster --help)",
-        detail: "A machine joins with a one-time invitation and only after the operator approves its key's fingerprint on the coordinator; machines then speak TLS 1.3, each checking the other's certificate. glyd cluster up --model M --machines 2 on the first machine, glyd cluster join --model M on the second (or --from-first, which takes the model's files from the first machine); glyd cluster ls lists the members, glyd cluster leave leaves. These were the starlings program's commands (same words, same state directory).",
+        detail: "A machine joins only after the operator's yes on the first one; machines then speak TLS 1.3, each checking the other's certificate. glyd cluster up --model M --machines 2 on the first machine, glyd cluster join on the second: it finds the first on the local network (announced only while it waits, on TCP 9743; --no-announce to not), both screens show the same check words, and a yes on both lets it in (join --at ADDRESS where nothing is found, or the codes carried by hand). It uses its own copy of the model (--model M names one) or takes the first machine's files; glyd cluster ls lists the members, glyd cluster leave leaves. These were the starlings program's commands (same words, same state directory).",
         flags: &[],
         own: &[],
     },

@@ -151,10 +151,25 @@ pub fn folder() -> PathBuf {
     std::env::var_os("GLYD_BACKENDS").filter(|v| !v.is_empty()).map_or_else(|| crate::store::cache_root().join("backends"), PathBuf::from)
 }
 
-/// The folders a package is looked for in: `backends` beside the program (an install made for computers with no network, a container), then `folder`.
+/// The folders a package is looked for in: `backends` beside the program (an install made for computers with no network, a container), then `folder`. A stage of
+/// a cluster runs as a sealed copy of the program, which lies beside nothing: GLYD_BESIDE names the folder the copy was made from.
 fn folders() -> Vec<PathBuf> {
-    let beside = std::env::current_exe().ok().and_then(|e| std::fs::canonicalize(e).ok()).and_then(|e| e.parent().map(|d| d.join("backends")));
+    let beside = program_folder(std::env::var_os("GLYD_BESIDE"), std::env::current_exe().ok()).map(|d| d.join("backends"));
     beside.into_iter().filter(|d| d.is_dir()).chain([folder()]).collect()
+}
+
+/// The folder of this program: the one `from` names (absolute), else `exe`'s own.
+fn program_folder(from: Option<std::ffi::OsString>, exe: Option<PathBuf>) -> Option<PathBuf> {
+    let own = || exe.and_then(|e| std::fs::canonicalize(e).ok()).and_then(|e| e.parent().map(Path::to_path_buf));
+    from.map(PathBuf::from).filter(|d| d.is_absolute()).or_else(own)
+}
+
+/// This program, to be started again. A sealed copy (a cluster's stage) is a file of the memory with no name in any folder, which `current_exe` gives a path that
+/// is not there: Linux starts it again by the running process's own link.
+fn this_program() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let link = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
+    Some(if cfg!(target_os = "linux") && !exe.exists() && link.exists() { link } else { exe })
 }
 
 /// A package's file: its name and the first of its sha256, so that two releases' packages lie beside each other, and one that did not change is not fetched again.
@@ -481,7 +496,7 @@ impl Children {
             return None;
         }
         let secs = std::env::var("GLYD_PROBE_TIMEOUT").ok().and_then(|v| v.trim().parse().ok()).filter(|s| *s > 0).unwrap_or(30);
-        Some(Children { program: std::env::current_exe().ok()?, words: vec!["backendprobe".into()], limit: Duration::from_secs(secs) })
+        Some(Children { program: this_program()?, words: vec!["backendprobe".into()], limit: Duration::from_secs(secs) })
     }
 }
 
@@ -1359,6 +1374,49 @@ mod tests {
             size: kernels.len() as u64,
             image: &[],
         }
+    }
+
+    /// A stage of a cluster is a sealed copy of the program: the folder beside it is the one it was copied from, which its environment names by a whole path.
+    #[test]
+    fn a_copy_of_the_program_looks_beside_the_one_it_was_made_from() {
+        let dir = at("beside");
+        let exe = dir.join("glyd");
+        std::fs::write(&exe, b"").unwrap();
+        let own = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(program_folder(None, Some(exe.clone())), Some(own.clone()));
+        assert_eq!(program_folder(None, Some(dir.join("memfd:starlings-engine (deleted)"))), None);
+        let named = std::env::temp_dir().join("where glyd is");
+        assert_eq!(program_folder(Some(named.clone().into()), Some(dir.join("memfd:starlings-engine (deleted)"))), Some(named));
+        assert_eq!(program_folder(Some("bin".into()), Some(exe.clone())), Some(own.clone()));
+        assert_eq!(program_folder(Some("".into()), Some(exe)), Some(own));
+    }
+
+    /// A program whose file has no name any more (a sealed copy, or one deleted while it runs) starts itself again: a package of kernels is asked in a process of
+    /// its own, and where that could not start, every package was said not to run.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_without_a_name_starts_itself_again() {
+        if std::env::var_os("GLYD_NAMELESS_CHILD").is_some() {
+            let me = std::env::current_exe().unwrap();
+            std::fs::remove_file(&me).unwrap();
+            assert!(!std::env::current_exe().unwrap().exists());
+            let out = std::process::Command::new(this_program().unwrap()).arg("--help").env_remove("GLYD_NAMELESS_CHILD").output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            println!("STARTED AGAIN");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(this_program().unwrap(), exe);
+        let link = exe.with_file_name(format!("glyd-nameless-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(&exe, &link).unwrap();
+        let out = std::process::Command::new(&link)
+            .args(["--exact", "backend::tests::a_program_without_a_name_starts_itself_again", "--nocapture"])
+            .env("GLYD_NAMELESS_CHILD", "1")
+            .output();
+        let _ = std::fs::remove_file(&link);
+        let out = out.unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("STARTED AGAIN"), "{out:?}");
     }
 
     /// A package written as the release's file, the same bytes each time, is installed from the file or from a folder of them and read back; one that is changed,
