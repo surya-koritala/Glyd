@@ -75,16 +75,13 @@ for c in "$@"; do
             one_user "$c" "$tokens" "$ctx" none
         fi
     fi
-    # (a start whose server found every copy back dearer than running the prompt again, which it measures as it starts, says nothing of a conversation that
-    # comes back: it is made again, four times at most)
-    passed=0 again=0
-    for start in 1 1 1 1 1 2 2 2 2 2; do
-        [ "$start" -gt "$passed" ] || continue
+    for start in 1 2; do
         log="$tmp/serve-$c-$start.log"
         # (the second start of a model with a head runs without it)
         plain=()
         [ "${#head[@]}" = 0 ] || [ "$start" = 1 ] || plain=(--no-draft)
-        "$E" serve "$tmp/$c:$level" --port "$PORT" --ctx "$ctx" --users "$users" ${plain[@]+"${plain[@]}"} > "$log" 2>&1 &
+        # (a server weighs a copy back from the computer's memory against running the prompt again; the conversations below are there for the copies, so every one is taken)
+        GLYD_ENGINE_KV_HOST_BACK=1 "$E" serve "$tmp/$c:$level" --port "$PORT" --ctx "$ctx" --users "$users" ${plain[@]+"${plain[@]}"} > "$log" 2>&1 &
         server=$!
         up=0
         for _ in $(seq 1 150); do
@@ -114,7 +111,7 @@ for c in "$@"; do
                 status=1
             fi
             # (the conversations of several turns)
-            python3 "$(dirname "$0")/../tests/clients/turns_check.py" "http://127.0.0.1:$PORT" "$ctx" "$tmp/turns-$c-$start" || status=$?
+            python3 "$(dirname "$0")/../tests/clients/turns_check.py" "http://127.0.0.1:$PORT" "$ctx" "$tmp/turns-$c-$start" || status=1
             if [ "$start" = 2 ] && [ "$status" = 0 ] && ! diff "$tmp/turns-$c-1" "$tmp/turns-$c-2"; then
                 echo "$c: a reply above with the draft head (<) is another without it (>)"
                 status=1
@@ -127,17 +124,11 @@ for c in "$@"; do
         fi
         kill "$server" 2> /dev/null || true
         wait "$server" 2> /dev/null || true
-        if [ "$status" = 3 ] && [ "$again" -lt 4 ]; then
-            again=$((again + 1))
-            echo "     $c at $level through serve, start $start: made again ($again of 4)"
-            continue
-        fi
         if [ "$status" != 0 ]; then
             echo "$c at $level through serve, start $start: failed (the reply: ${reply:-none})"
             tail -40 "$log"
             exit 1
         fi
-        echo "ok   $c at $level through serve, start $start: $tokens tokens$([ "$again" = 0 ] || echo ", at the $((again + 1)). try")"
-        passed=$start again=0
+        echo "ok   $c at $level through serve, start $start: $tokens tokens"
     done
 done
