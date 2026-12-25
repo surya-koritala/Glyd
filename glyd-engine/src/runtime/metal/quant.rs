@@ -478,7 +478,7 @@ mod tests {
         for bits in [6u32, 5, 4] {
             for s in 0..=u16::MAX {
                 let v = f32::from_bits((s as u32) << 16);
-                let all = v.is_finite() && (1..=1 << (bits - 1)).all(|c| normal(crate::qwen35_ref::bf16(v * c as f32) * 4096.0));
+                let all = v.is_finite() && (1..=1 << (bits - 1)).all(|c| normal(crate::runtime::reference::bf16(v * c as f32) * 4096.0));
                 assert_eq!(in_halves(&s.to_le_bytes(), bits), all, "{bits} bits, a scale of {v:e}");
             }
         }
