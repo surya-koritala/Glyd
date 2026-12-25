@@ -2005,10 +2005,10 @@ pub struct Joined {
     pub tiles: usize,
 }
 
-/// The tiles of 8 columns the CTAs of a call of `seqs` sequences take, `group` query heads of each to a kv head: two where the rows of a conversation can fill them.
+/// The tiles of 8 columns the CTAs of a call of `seqs` sequences take, `group` query heads of each to a kv head: two from 256 columns (128 rows of 2 heads, 16 of 16). Measured at five shapes of kv
+/// heads on an RTX 4080 SUPER and an L40S: from there two are the faster on both, and below it one, unless a few conversations have all of the rows.
 pub fn joined_tiles(group: usize, seqs: usize) -> usize {
-    let columns = group * seqs;
-    1 + (columns >= 256 || (group > 4 && columns >= 64)) as usize
+    1 + (group * seqs >= 256) as usize
 }
 
 /// The sequences of `group` query heads a kv head that a CTA of `tiles` tiles can take.
@@ -5365,7 +5365,7 @@ mod tests {
     #[test]
     fn a_blocks_tiles_follow_the_calls_shape_and_sequences() {
         assert_eq!([1, 16, 64, 127, 128].map(|seqs| joined_tiles(2, seqs)), [1, 1, 1, 1, 2]);
-        assert_eq!([1, 7, 8, 128].map(|seqs| joined_tiles(8, seqs)), [1, 1, 2, 2]);
+        assert_eq!([1, 16, 31, 32, 128].map(|seqs| joined_tiles(8, seqs)), [1, 1, 1, 2, 2]);
         for (group, tiles) in (1..=8).flat_map(|g| [(g, 1), (g, 2)]) {
             let most = joined_most(group, tiles);
             assert!(most >= 1 && most * group <= 8 * tiles && (most + 1) * group > 8 * tiles, "{group} {tiles}: {most}");
