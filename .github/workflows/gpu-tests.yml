@@ -145,14 +145,15 @@ jobs:
             GLYD_ENGINE_OVERLAP=0 "$E" usercheck "$c" --draft 3 --level wren --users 4
           done
           "$E" usercheck qwen35 --draft 3 --level wren --users 1
-          # (a head whose model keeps states that no guess can yet be taken back in beside other requests: it guesses for the request that runs alone, in a pass that is gone back in, and every reply is the one
-          # with no head, greedy and drawn, with guesses refused at the last place of a pool of keys and to the context's last places; and nothing is guessed while another request comes and goes)
+          # (a head that goes on from the model's streams, whose pools of keys are a mean of four, beside states that no place takes: a guessed row is held beside them until it is known whether it stays,
+          # for one request alone too)
           "$E" draftcheck qwen4x --level penguin
           # (that head has an indexed attention of its own, whose prompt rows under the indexer's budget read every token by plain attention, as the model's do. The check holds a pass's last row, which
           # at 64 tokens a pass lies past the budget. At 4 tokens a pass the head's first passes lie under it and begin past position 0: each is held to the same rows by their picks, and a run that
           # holds no such row fails)
           "$E" draftcheck qwen4x --level penguin --k 1 --chunk 4
-          for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l"; done
+          for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l" --users 8; done
+          "$E" usercheck qwen4x --draft 3 --level wren --users 1
           # (Qwen 4's head beside other requests: a reply that is not the one made alone is judged where it parts, by its rows' scores and the choices of experts and picks before them, and passes for a
           # near tie alone; a wrong word planted in a reply must be seen)
           for l in penguin wren; do "$E" usercheck qwen4 --draft 2 --level "$l"; done
@@ -630,6 +631,10 @@ jobs:
           "$E" nhrandom "$d/model"
           echo "4 12 6" > "$d/io/toy.txt"
           seq 1 12 > "$d/io/ids.txt"
+          # (a prompt's scan, every way the kernels have it, held to the recurrence in 64 bits; its last line is a planted mistake, which it has to see. This card takes
+          # the five launches by itself, so the one launch of other cards runs here alone, and in a whole model held to its reference's logits)
+          "$E" scancheck
+          GLYD_ENGINE_SCAN=one "$E" logitscheck nemotron-puzzle --fixtures glyd-engine/tests/logits
           "$E" nhtoy "$d/model" "$d/io"
           "$E" nhoffload "$d/model" "$d/io"
           # (the puzzle: layers of 16, 24 and 12 experts. 3 and 8 places are fewer than every layer's experts; 14 hold every expert of the layer of 12

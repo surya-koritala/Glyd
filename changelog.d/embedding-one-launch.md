@@ -1,0 +1,1 @@
+- A prompt's tokens are read from the packed embedding in one launch, where every block of 64 vocabulary rows they touch was unpacked in a launch of its own. The engine no longer keeps GPU memory for the unpacked blocks. Replies are the same.
