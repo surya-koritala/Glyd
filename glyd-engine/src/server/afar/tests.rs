@@ -553,22 +553,32 @@ fn a_client_that_leaves_ends_its_run() {
         drop(c);
         gone(&s);
     }
-    let s = slow("cancelled");
-    let body = asked(fields, 3000, false).replacen('{', "{\"request_id\":\"mine\",", 1);
-    std::thread::scope(|sc| {
-        let asked = sc.spawn(|| post(&s, path, &body));
-        let t = Instant::now();
-        loop {
-            let (status, _, _) = post(&s, "/v1/glyd/requests/chatcmpl-mine/cancel", "");
-            if status == 200 {
-                break;
+    // (cancelled while its run makes tokens, and as soon as its id is known: a run that has not begun by then never does, and the reply ends all the same)
+    for begun in [true, false] {
+        let s = slow("cancelled");
+        let body = asked(fields, 3000, false).replacen('{', "{\"request_id\":\"mine\",", 1);
+        std::thread::scope(|sc| {
+            let asked = sc.spawn(|| post(&s, path, &body));
+            let t = Instant::now();
+            while begun && s.cluster.runs.lock().unwrap().is_empty() {
+                assert!(t.elapsed() < Duration::from_secs(20), "no run began");
+                std::thread::sleep(Duration::from_millis(5));
             }
-            assert!(t.elapsed() < Duration::from_secs(20));
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        gone(&s);
-        asked.join().unwrap();
-    });
+            while post(&s, "/v1/glyd/requests/chatcmpl-mine/cancel", "").0 != 200 {
+                assert!(t.elapsed() < Duration::from_secs(20), "the request is not known by its id");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // (its 3,000 tokens take a minute: a reply that ends in a third of that was ended)
+            while !asked.is_finished() {
+                assert!(t.elapsed() < Duration::from_secs(20), "the reply goes on after it was cancelled");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            asked.join().unwrap();
+            if begun || !s.cluster.runs.lock().unwrap().is_empty() {
+                gone(&s);
+            }
+        });
+    }
 }
 
 /// More than a hundred streams at once are all answered, each its own.
