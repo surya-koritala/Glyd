@@ -1,37 +1,59 @@
 PARTS OF GLYD CODE UNDER THE GNU LESSER GENERAL PUBLIC LICENSE
 
-Glyd Code is one program file. Three parts inside it are under the GNU Lesser (or Library) General Public License. You may change them and use Glyd Code
-with your changed copy, and take the program apart to find faults in that. Glyd changed none of the three.
+Glyd Code is one program file. Four parts inside it are under the GNU Lesser (or Library) General Public License. You may change them and use Glyd Code
+with your changed copy, and take the program apart to find faults in that. Glyd changed none of the four.
 
-1. JavaScriptCore, with the parts of WebKit it needs (WTF, files of WebCore)
-   Licence: LGPL, version 2 or 2.1 as each file says, "or any later version"; other files are under BSD licences.
+1. JavaScriptCore, with the parts of WebKit it stands on (WTF, bmalloc)
+   Licence: LGPL, version 2 or any later version, in some files version 2.1 or any later version; two files on dates offer a choice of licences, of which
+            the LGPL 2.1 or later is the one taken here; the other files are under BSD and similar licences.
    Where:   in Bun 1.4.4, the runtime, linked statically. It is the copy of WebKit that the makers of Bun keep.
    Source:  https://github.com/oven-sh/WebKit/tree/d6375c72affe0f70222cdcb45012b10f0bf3a9d5
             GitHub packs no archive of a repository of this size; in an empty folder, git fetches it:
               git init && git fetch --depth 1 https://github.com/oven-sh/WebKit d6375c72affe0f70222cdcb45012b10f0bf3a9d5 && git checkout FETCH_HEAD
    Sum:     the 40 characters in the address are git's own sum of that source.
 
-2. TinyCC
-   Licence: LGPL, version 2.1 (its file COPYING).
-   Where:   in Bun 1.4.4, linked statically, with one patch of Bun's: patches/tinycc/tcc.h.patch in
-            https://github.com/oven-sh/bun/tree/38afee6c84fcf48c0edb2466aa4b27d287a59c30
+2. Files of WebKit's WebCore in Bun's own source: 180 files in src/jsc/bindings, most in its folders webcore and webcrypto
+   Licence: LGPL, version 2 or any later version, in some files version 2.1 or any later version.
+   Where:   in Bun 1.4.4, compiled with it.
+   Source:  https://github.com/oven-sh/bun/tree/38afee6c84fcf48c0edb2466aa4b27d287a59c30
+   Sum:     the 40 characters in the address are git's own sum of that source.
+
+3. TinyCC
+   Licence: LGPL, version 2 or any later version. The file libtcc1.c that goes with it (src/runtime/ffi in Bun's source; its text is in the program) is under
+            the GPL, version 2 or any later version, with the permission to link it into any program and pass that on without restriction.
+   Where:   in Bun 1.4.4, linked statically, with one patch of Bun's: patches/tinycc/tcc.h.patch in its source above.
    Source:  https://github.com/oven-sh/tinycc/archive/05f0fafaa3be31e31d7b4b5c17dc60f62c991171.tar.gz
    Sum:     the 40 characters in the address are git's own sum of that source.
 
-3. FFmpeg 9.0.2: the MP4 reader, the H.264 and AAC decoders, libswscale and libswresample
+4. FFmpeg 9.0.2: the MP4 reader, the H.264 and AAC decoders, libswscale and libswresample
    Licence: LGPL, version 2.1 or any later version. The parts of FFmpeg under the GPL are not in it.
    Where:   in the library libopentui of @opentui/core 0.9.18, linked statically. The library is a file inside the program.
    Source:  https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
    Sum:     sha256 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
    Its settings: packages/native/scripts/build-ffmpeg.ts in https://github.com/anomalyco/opentui/tree/514532afbe14fa133a3ad3ec381d7d5053b72e52
 
+THE SOURCES BESIDE A RELEASE
+
+Planned, before the first release of Glyd Code: these sources are files of each release of ours, with their sums in its SHA256SUMS, and not only addresses
+of others. Measured on 2026-12-25: WebKit's folders JavaScriptCore, WTF, bmalloc and cmake with its top files, 10.0 MB packed; Bun without its tests,
+benchmarks and documents, 25.7 MB; TinyCC 1.0 MB; FFmpeg's own archive 12.0 MB. Together 48.8 MB.
+
+WHAT WAS CHECKED, AND WHAT NOT
+
+The licence of each file of 1, 2 and 3 was taken by a program from its first lines, and the few files with other words were looked at one by one; of FFmpeg
+its own licence file and the settings it is built with were read. Bun was built once from its source with a change in TinyCC's source, and Glyd Code with that
+Bun (Linux, x86-64): the change is in the finished program, which does its test task. WebKit and FFmpeg were not built from a changed source; for them only
+a change in the finished files was tried. Nobody who knows licences by profession has read this.
+
 TO BUILD GLYD CODE WITH A CHANGED COPY
 
 The folder code/ of https://github.com/surya-koritala/Glyd has all that Glyd Code is built from: the version of OpenCode, our patches and the script
-build.sh. For WebKit or TinyCC, first build Bun with your change: take the source of Bun at the commit above and follow its LICENSE.md (for WebKit:
-clone it to vendor/WebKit, "bun sync-webkit-source", your change, "bun run build:local"). Then name your Bun to our script, which puts that very Bun into
-the program: "BUN_PROGRAM=/path/to/your/bun code/build.sh". It asks for the version in code/pin; write yours there if it says another. For FFmpeg, take
-the source of OpenTUI at the commit above, change FFmpeg or its address in build-ffmpeg.ts, build the library as its FFMPEG-SOURCE.md says, and name the
+build.sh. For 1, 2 or 3, first build Bun with your change: take the source of Bun at the commit above and follow its CONTRIBUTING.md. For TinyCC, put your
+change as a patch into patches/tinycc/, name it in the list "patches" of scripts/build/deps/tinycc.ts, and "bun install && bun run build:release" makes
+build/release/bun; with less than 16 GB of memory, "bun scripts/build.ts --profile=release --lto=off -j3" does. For WebKit, its LICENSE.md says how: clone
+it to vendor/WebKit, "bun sync-webkit-source", your change, "bun run build:local". Then name your Bun to our script, which puts that very Bun into the
+program: "BUN_PROGRAM=/path/to/your/bun code/build.sh". It asks for the version in code/pin; write yours there if it says another. For FFmpeg, take the
+source of OpenTUI at the commit above, change FFmpeg or its address in build-ffmpeg.ts, build the library as its FFMPEG-SOURCE.md says, and name the
 library to our script: "OPENTUI_LIBRARY=/path/to/your/libopentui.so code/build.sh". Start your program with "GLYD_CODE_PROGRAM=/path/to/it glyd code".
 
 The texts of version 2 and of version 2.1 follow.
