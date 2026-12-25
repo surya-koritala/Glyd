@@ -12,6 +12,8 @@ const STEPS: usize = 12;
 /// engine's own passes is held to (`chance`).
 const ORDERS: usize = 16;
 const FALSE_ALARM: f64 = 1e-6;
+/// The largest relative difference of a guess's chance from the softmax of its row, computed here from the row's scores in fp64: the GPU's exponentials are fp32.
+const CHANCE: f32 = 1e-4;
 
 /// The head follows four sequences through steps whose rows carry from none to all of the guesses it makes, each kept, so that a sequence's last row lies at another place of the pass at every step. After
 /// each step it is asked for the guesses of all four at once, then for each sequence's by itself, and for all four again. A pass here has at most the rows that each have the bits they have alone, so the
@@ -121,6 +123,8 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
     // (the engine's own passes of all the blocks, the same with the fault planted, and each sequence alone in the other orders)
     let (mut wide, mut planted) = (Otherwise::default(), Otherwise::default());
     let mut orders: Vec<Otherwise> = (0..ORDERS).map(|_| Otherwise::default()).collect();
+    // (the chances the head gave its guesses, those that were others for a sequence alone, how far one lay from the softmax of its row at the most, and how far the next sequence's did)
+    let (mut given, mut other_chances, mut off, mut off_planted) = (0usize, 0usize, 0f32, 0f32);
     for step in 0..STEPS {
         // (every third step has all the guesses there are for every sequence)
         let ahead: Vec<Vec<u32>> =
@@ -168,8 +172,29 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
             }
             e.rows_as_alone(true);
         }
-        let all = e.follow(&asks)?;
-        let alone = asks.iter().map(|q| Ok(e.follow(std::slice::from_ref(q))?.remove(0))).collect::<Result<Vec<_>>>()?;
+        let (all, said) = (e.follow(&asks)?, e.follow_sure());
+        let (mut alone, mut soft) = (Vec::new(), Vec::new());
+        for (u, q) in asks.iter().enumerate() {
+            alone.push(e.follow(std::slice::from_ref(q))?.remove(0));
+            let own = e.follow_sure().pop().unwrap_or_default();
+            let with = said.get(u).cloned().unwrap_or_default();
+            given += with.len();
+            other_chances +=
+                if own.len() == with.len() { own.iter().zip(&with).filter(|(a, b)| a.to_bits() != b.to_bits()).count() } else { own.len().max(with.len()) };
+            // (its first guess once more, whose row's scores are the last made)
+            e.follow(&[Followed { guesses: 1, ..*q }])?;
+            let scores = e.guess_scores(1)?.remove(0);
+            let most = scores.iter().map(|s| s.1).fold(f32::NEG_INFINITY, f32::max) as f64;
+            soft.push((1.0 / scores.iter().map(|s| (s.1 as f64 - most).exp()).sum::<f64>()) as f32);
+        }
+        if !said.is_empty() {
+            for (u, s) in said.iter().enumerate() {
+                // (a chance that is missing is another one)
+                let first = s.first().copied().unwrap_or(f32::INFINITY);
+                off = off.max((first / soft[u] - 1.0).abs());
+                off_planted = off_planted.max((first / soft[(u + 1) % SEQS] - 1.0).abs());
+            }
+        }
         e.head_astray(true);
         let astray = e.follow(&asks);
         e.head_astray(false);
@@ -200,6 +225,14 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
         if blocks { "at some place" } else { "at a later place and at no first one" }
     );
     let mut failed = !good as usize;
+    let sure = other_chances == 0 && off <= CHANCE && (given == 0 || off_planted > CHANCE);
+    println!(
+        "{} {case}: the chance the draft head gives each of {given} guesses, {}: {other_chances} others than for each sequence alone; the farthest first one {off:.1e} from the softmax of its own row (at most {CHANCE:.0e}), and \
+         {off_planted:.1e} from that of the next sequence's, which has to be past it",
+        if sure { "PASS" } else { "FAIL" },
+        if given == 0 { "which says none" } else { "by which they ride" },
+    );
+    failed += !sure as usize;
     if passes == Passes::Wide {
         let (by_chance, seen) = (chance(&wide, &orders), chance(&planted, &orders));
         // (no other order changes a guess of some models: then what they move the scores by says how far behind another one may lie)

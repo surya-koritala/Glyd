@@ -1,4 +1,4 @@
-//! `glyd-engine blockdraftcheck [--plant conv|walk]`: a block draft model's kernels (kernels/block_draft.cu) against the CPU reference's definitions
+//! `glyd-engine blockdraftcheck [--plant conv|walk|sure]`: a block draft model's kernels (kernels/block_draft.cu) against the CPU reference's definitions
 //! (src/runtime/reference/mtp.rs) on made-up values: the convolutions of both sides at several widths, taps, groups and counts of rows (blocks of a pass one after
 //! another, the last one cut short), each value bf16 of the reference's sum or the one beside it; and the tokens chosen among pairs, with every candidate's
 //! score. `--plant conv` gives the kernel the other side of the weights and `--plant walk` another token before the first row: each must fail.
@@ -14,6 +14,8 @@ use crate::runtime::reference::Params;
 const ULPS: f32 = 1.0;
 /// The largest difference of a score, relative to the largest term's size: sums of up to a rank's products in another order.
 const SCORE: f32 = 1e-5;
+/// The largest relative difference of a row's sum over its candidates, whose exponentials are of scores as far apart as `SCORE` lets them be.
+const SURE: f64 = 1e-3;
 
 fn bf16(x: f32) -> f32 {
     f32::from_bits((x.to_bits().wrapping_add(0x7fff + ((x.to_bits() >> 16) & 1))) & 0xffff_0000)
@@ -79,8 +81,16 @@ fn conv(dev: &Dev, k: &KernBlockDraft, r: &mut Values, c: BlockConv, (d, n, bloc
 }
 
 /// One form of the choice among pairs over `rows` rows of `vocab` logits: the largest relative difference of a score, whether every token is the reference's,
-/// and in how many rows it is not the row's largest logit.
-fn pairs(dev: &Dev, kern: &Kern, k: &KernBlockDraft, r: &mut Values, p: PairPick, (vocab, rows): (usize, usize), plant: bool) -> Result<(f32, bool, usize)> {
+/// in how many rows it is not the row's largest logit, and the largest relative difference of a row's sum over its candidates. `plant`: the walk's fault; `short`: the sum's, a candidate left out.
+fn pairs(
+    dev: &Dev,
+    kern: &Kern,
+    k: &KernBlockDraft,
+    r: &mut Values,
+    p: PairPick,
+    (vocab, rows): (usize, usize),
+    (plant, short): (bool, bool),
+) -> Result<(f32, bool, usize, f64)> {
     let logits: Vec<f32> = (0..rows * vocab).map(|_| 4.0 * r.next()).collect();
     let (h, before, after) = (r.some(rows * p.rank, 1.0), r.some(vocab * p.rank, 0.5), r.some(vocab * p.rank, 0.5));
     let last = 7u32;
@@ -88,16 +98,17 @@ fn pairs(dev: &Dev, kern: &Kern, k: &KernBlockDraft, r: &mut Values, p: PairPick
     gl.write(0, &logits)?;
     let (cand, val) = (Buf::zeroed(4 * rows * TOPK)?, Buf::zeroed(4 * rows * TOPK)?);
     let (gh, gb, ga) = (held(&h)?, held(&before)?, held(&after)?);
-    let (out, scores) = (Buf::zeroed(4 * rows)?, Buf::zeroed(4 * rows * p.top)?);
+    let (out, scores, sums) = (Buf::zeroed(4 * rows)?, Buf::zeroed(4 * rows * p.top)?, Buf::zeroed(8 * rows)?);
     // SAFETY: live buffers of the sizes the kernels read and write; the stream is synchronized before they are read.
     unsafe {
         kern.topk_rows(dev.stream, gl.ptr, vocab as i32, rows as u32, cand.ptr, val.ptr)?;
         let from = if plant { last + 1 } else { last };
         let state = if p.state { gh.ptr } else { 0 };
-        k.pairs(dev.stream, &p, (cand.ptr, val.ptr), state, (gb.ptr, ga.ptr, vocab), from, rows, (out.ptr, scores.ptr))?;
+        k.pairs(dev.stream, &p, (cand.ptr, val.ptr), state, (gb.ptr, ga.ptr, vocab), from, rows, (out.ptr, scores.ptr, sums.ptr))?;
     }
     dev.sync()?;
-    let (mut gt, mut gs, mut gc) = (vec![0i32; rows], vec![0f32; rows * p.top], vec![0i32; rows * TOPK]);
+    let (mut gt, mut gs, mut gc, mut sum) = (vec![0i32; rows], vec![0f32; rows * p.top], vec![0i32; rows * TOPK], vec![0f64; rows]);
+    sums.read(0, &mut sum)?;
     out.read(0, &mut gt)?;
     scores.read(0, &mut gs)?;
     cand.read(0, &mut gc)?;
@@ -107,7 +118,7 @@ fn pairs(dev: &Dev, kern: &Kern, k: &KernBlockDraft, r: &mut Values, p: PairPick
     w.put("pair_hidden", &[p.rank, p.rank], one);
     w.put("pair_before", &[vocab, p.rank], before);
     w.put("pair_after", &[vocab, p.rank], after);
-    let (mut worst, mut same, mut moved, mut prev) = (0f32, true, 0usize, last);
+    let (mut worst, mut same, mut moved, mut prev, mut far) = (0f32, true, 0usize, last, 0f64);
     for j in 0..rows {
         let want = pair_scores(&p, &w, &h[j * p.rank..][..p.rank], prev, &logits[j * vocab..][..vocab])?;
         let mut best = 0;
@@ -118,21 +129,25 @@ fn pairs(dev: &Dev, kern: &Kern, k: &KernBlockDraft, r: &mut Values, p: PairPick
                 best = c;
             }
         }
+        let of = |c: usize| want[gc[j * TOPK + c] as usize] as f64;
+        let all: f64 = (0..p.top - short as usize).map(|c| (of(c) - of(best)).exp()).sum();
+        far = far.max((sum[j] / all - 1.0).abs());
         prev = gc[j * TOPK + best] as u32;
         same &= gt[j] == prev as i32;
         moved += (best > 0) as usize;
     }
     // (a score of a token that is no candidate is minus infinity in the reference, so a candidate list that is not its own fails above)
-    Ok((worst, same, moved))
+    Ok((worst, same, moved, far))
 }
 
 /// The check: whether every line passed.
 pub fn run(a: &crate::args::Args) -> Result<bool> {
     let plant = match a.flag("plant") {
-        None => (false, false),
-        Some("conv") => (true, false),
-        Some("walk") => (false, true),
-        Some(p) => return err(format!("--plant {p}: conv or walk")),
+        None => (false, false, false),
+        Some("conv") => (true, false, false),
+        Some("walk") => (false, true, false),
+        Some("sure") => (false, false, true),
+        Some(p) => return err(format!("--plant {p}: conv, walk or sure")),
     };
     let dev = Dev::new(0)?;
     let (kern, k) = (Kern::load(&dev)?, KernBlockDraft::load(&dev)?);
@@ -150,11 +165,11 @@ pub fn run(a: &crate::args::Args) -> Result<bool> {
     }
     let forms = [(256, 16, 202_048, 15, true), (64, 16, 4096, 15, true), (40, 5, 4096, 7, true), (512, 64, 32_768, 4, true), (512, 64, 131_072, 7, false)];
     for (rank, top, vocab, rows, state) in forms {
-        let (worst, same, moved) = pairs(&dev, &kern, &k, &mut r, PairPick { rank, top, state }, (vocab, rows), plant.1)?;
-        let good = worst <= SCORE && same && moved > 0;
+        let (worst, same, moved, far) = pairs(&dev, &kern, &k, &mut r, PairPick { rank, top, state }, (vocab, rows), (plant.1, plant.2))?;
+        let good = worst <= SCORE && same && moved > 0 && far <= SURE;
         ok &= good;
         println!(
-            "{} the choice among pairs{}, {top} candidates at rank {rank}, {rows} rows of {vocab}: {} the reference's, {moved} of them not their row's largest logit, the farthest score {worst:.1e} apart (at most {SCORE:.0e})",
+            "{} the choice among pairs{}, {top} candidates at rank {rank}, {rows} rows of {vocab}: {} the reference's, {moved} of them not their row's largest logit, the farthest score {worst:.1e} apart (at most {SCORE:.0e}), the farthest sum {far:.1e} (at most {SURE:.0e})",
             if good { "ok  " } else { "FAIL" },
             if state { "" } else { " without the rows' states" },
             if same { "every token" } else { "NOT every token" }

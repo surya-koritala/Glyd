@@ -89,8 +89,15 @@ pub(super) fn every_rows_slots(d: &ModelDesc, at: (usize, usize)) -> [bool; SLOT
     held
 }
 
+/// A guess and the chance the draft head gives it: its share of the softmax of the row it was chosen at (0: not known).
+pub(super) type Said = (u32, f32);
+
 /// What the head needs of the step before it.
 pub(super) struct Follows {
+    /// Of each row whose guess was chosen, the sum of exp(x - max) over the logits it was chosen among (f64): its chance is one over that. None: no chance is made (`says_chances`).
+    sums: Option<Buf>,
+    /// The chances of the guesses of the last `follow`, sequence by sequence; none where they are not known.
+    pub(super) sure: Vec<Vec<f32>>,
     /// The last pass's rows, in its order.
     ran: Vec<Run>,
     /// The state of the last pass's every row where the pass moved some of its rows to its end for the LM head (`logits_pass`), and whether it did; else they are in the model's own slot.
@@ -108,7 +115,7 @@ pub(super) struct Follows {
     /// step's rows with the head's guess after that one, None where no pass was queued behind the last step.
     pub(super) queue: Option<Queue>,
     first: Option<First>,
-    read: Option<Vec<(u32, u32)>>,
+    read: Option<Vec<(u32, Said)>>,
     draws: Draws,
     /// Whether a pass is given its tokens' embeddings and nothing the host stages for the model's own operations (`Dyn::embed_head`): where all of the passes are queued.
     pub(super) bare: bool,
@@ -150,6 +157,13 @@ struct Draws {
 
 /// The bytes of a draw a step makes itself.
 const DRAW: usize = std::mem::size_of::<crate::sampler::Draw>();
+
+/// Whether the draft head or draft model `h` says how sure it is of each guess it makes for a server's sequences: 1 over the sum of its row's exponentials, which is made of rows of a multiple of 8
+/// logits (`exp_sum_rows`), or of the candidates its own kernel chooses among. GLYD_ENGINE_HEAD_SURE=0 turns it off: how many guesses ride then goes by their places alone.
+fn says_chances(h: &ModelDesc) -> bool {
+    let pairs = super::block::front(h).is_some_and(|f| f.3.is_some());
+    (pairs || h.vocab.is_multiple_of(8)) && crate::tune!("GLYD_ENGINE_HEAD_SURE").as_deref() != Some("0")
+}
 
 impl Follows {
     /// The bytes of its states, which a plan counts (`HeadRoom`).
@@ -376,7 +390,10 @@ impl Dyn {
             }
         }
         let (normed, w) = (head::state(&dr.p.d) == Slot::H, dr.p.d.width(Slot::Hid) * 2);
+        let sums = says_chances(&dr.p.d).then(|| Buf::zeroed(8 * (dr.p.tok.bytes / 4))).transpose()?;
         self.follows = Some(Follows {
+            sums,
+            sure: Vec::new(),
             ran: Vec::new(),
             states: normed.then(|| Buf::new(self.chunk * w)).transpose()?,
             moved: false,
@@ -648,16 +665,32 @@ impl Dyn {
 
     /// A step's samples were read, and with them the guesses of the head's pass behind it (`queued`), `rows` of each: `tokens` those the step chose.
     pub(super) fn behind_read(&mut self, queued: bool, tokens: impl Iterator<Item = u32>, rows: usize) -> Result<()> {
-        let mut guesses = vec![0i32; if queued { rows } else { 0 }];
-        if let Some(dr) = self.draft.as_ref().filter(|_| queued) {
-            dr.p.tok.read(0, &mut guesses)?;
-        }
+        let guesses = match self.draft.as_ref().filter(|_| queued) {
+            Some(dr) => self.said(dr, rows)?,
+            None => Vec::new(),
+        };
         if let Some(f) = &mut self.follows {
-            f.read = queued.then(|| tokens.zip(guesses.iter().map(|&g| g as u32)).collect());
+            f.read = queued.then(|| tokens.zip(guesses).collect());
             f.wait(0);
             f.wait(1);
         }
         Ok(())
+    }
+
+    /// Where the sums of the `rows` guesses of a draft head's pass from its `at`th on go (`Follows::sums`); 0: none are made.
+    pub(super) fn sums_at(&self, at: usize, rows: usize) -> u64 {
+        let sums = self.follows.as_ref().and_then(|f| f.sums.as_ref()).filter(|b| 8 * (at + rows) <= b.bytes);
+        sums.map_or(0, |b| b.ptr + 8 * at as u64)
+    }
+
+    /// The first `n` guesses of the pass of the draft head `dr` that ran last, each with its chance.
+    pub(super) fn said(&self, dr: &Draft, n: usize) -> Result<Vec<Said>> {
+        let (mut tok, mut sums) = (vec![0i32; n], vec![f64::INFINITY; n]);
+        dr.p.tok.read(0, &mut tok)?;
+        if let Some(b) = self.follows.as_ref().and_then(|f| f.sums.as_ref()) {
+            b.read(0, &mut sums)?;
+        }
+        Ok(tok.into_iter().zip(sums).map(|(t, s)| (t as u32, (1.0 / s) as f32)).collect())
     }
 
     /// A pass of the model ran `ran`'s rows; `moved`: it moved some to its end for the LM head. Nothing where no head follows. Each pass of a step that is not launched ahead comes by here, so its rows
@@ -677,6 +710,16 @@ impl Dyn {
 
     /// `ModelStep::follow` with a draft head that follows (`head_follows`): `seqs` in the order of the last pass's rows.
     pub(super) fn follow_rows(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
+        let said = self.follow_said(seqs)?;
+        if let Some(f) = &mut self.follows {
+            let known = f.sums.is_some();
+            f.sure = said.iter().map(|g| g.iter().filter(|_| known).map(|x| x.1).collect()).collect();
+        }
+        Ok(said.into_iter().map(|g| g.into_iter().map(|x| x.0).collect()).collect())
+    }
+
+    /// The guesses of `follow_rows`, each with its chance.
+    fn follow_said(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<Said>>> {
         // (the passes queued behind the step waited for first, whoever is still there to take their guesses: what they write is done before anything is given back)
         if let Some(out) = self.behind_answer(seqs)? {
             if let Some(f) = &self.follows {
@@ -719,7 +762,7 @@ impl Dyn {
     ///
     /// # Safety
     /// The model's slots hold the last pass's rows.
-    unsafe fn follow_passes(&mut self, dr: &Draft, seqs: &[Followed], want: &[usize]) -> Result<Vec<Vec<u32>>> {
+    unsafe fn follow_passes(&mut self, dr: &Draft, seqs: &[Followed], want: &[usize]) -> Result<Vec<Vec<Said>>> {
         let (s, w) = (self.dev.stream, dr.p.d.width(Slot::Hid) * 2);
         let f = self.follows.as_ref().ok_or_else(|| Error("a step followed by a head with no room for it".into()))?;
         let at = |p: u64, row: usize| p + (row * w) as u64;
@@ -757,7 +800,7 @@ impl Dyn {
         }
         // (the pass queued behind the step read these rows, with these tokens: its guesses are the first. A row whose token the host chose otherwise is read again, with all the others)
         let read = f.read.as_ref().filter(|r| !later && rows.iter().zip(&next).all(|(row, &t)| r.get(row.0).is_some_and(|x| x.0 == t)));
-        let behind: Option<Vec<(usize, u32)>> = read.map(|r| last.iter().map(|&(_, l)| (rows[l].0, r[rows[l].0].1)).collect());
+        let behind: Option<Vec<(usize, Said)>> = read.map(|r| last.iter().map(|&(_, l)| (rows[l].0, r[rows[l].0].1)).collect());
         let from = match (later, f.moved) {
             (true, _) => f.kept.ptr,
             (_, true) => f.states.as_ref().ok_or_else(|| Error("rows moved for a head that keeps none of them".into()))?.ptr,
@@ -770,7 +813,7 @@ impl Dyn {
         let mut out = vec![Vec::new(); seqs.len()];
         // (the guesses of the pass that ran last, the sequences that asked for them, and the rows of that pass they were made at)
         let (mut guessed, mut at_rows) = if let Some(b) = behind {
-            (b.iter().map(|x| x.1).collect::<Vec<u32>>(), b.iter().map(|x| x.0).collect::<Vec<usize>>())
+            (b.iter().map(|x| x.1).collect::<Vec<Said>>(), b.iter().map(|x| x.0).collect::<Vec<usize>>())
         } else {
             // (the rows not kept leave gaps: the runs between them copied one after another)
             let mut i = 0;
@@ -815,7 +858,7 @@ impl Dyn {
                 last.iter().zip(guesses).for_each(|(&(i, _), g)| out[i] = g);
                 return Ok(out);
             }
-            (self.read_pass(dr, ask.len())?, left)
+            (self.head_said(dr, ask.len())?, left)
         };
         // (the slot is one for all passes; of the later ones every row is asked for)
         let left = head::left(&dr.p.d, 0, &[], false).0;
@@ -839,9 +882,9 @@ impl Dyn {
             let further = |i: usize| if one_place { 0 } else { out[i].len() };
             let runs: Vec<Run> =
                 asked.iter().enumerate().map(|(row, &i)| (seqs[i].slot as usize, row, seqs[i].pos + seqs[i].next.len() + further(i) - 1, 1)).collect();
-            let tokens: Vec<u32> = asked.iter().map(|&i| out[i][out[i].len() - 1]).collect();
+            let tokens: Vec<u32> = asked.iter().map(|&i| out[i][out[i].len() - 1].0).collect();
             self.launch_pass(dr, &runs, &tokens, (0..n).collect(), false)?;
-            guessed = self.read_pass(dr, n)?;
+            guessed = self.head_said(dr, n)?;
             at_rows = (0..n).collect();
         }
     }
@@ -910,14 +953,13 @@ impl Dyn {
     }
 
     /// The `asked` guesses of the head's pass queued last, once it has run.
-    fn read_pass(&self, dr: &Draft, asked: usize) -> Result<Vec<u32>> {
+    fn head_said(&self, dr: &Draft, asked: usize) -> Result<Vec<Said>> {
         self.dev.sync()?;
-        let mut tok = vec![0i32; asked];
-        dr.p.tok.read(0, &mut tok)?;
+        let said = self.said(dr, asked)?;
         if let Some(f) = &self.follows {
             f.wait(1);
         }
-        Ok(tok.into_iter().map(|t| t as u32).collect())
+        Ok(said)
     }
 
     /// What the guesses in the steps' rows take on this engine, in words, for its start: the head that follows its sequences, and the guessed rows held beside the states, or the places for the states
@@ -1046,6 +1088,7 @@ pub fn speed(a: &crate::args::Args) -> Result<()> {
         let mut s = crate::sched::Sched::new(step, slots).keeping(false);
         // (`read`: no request is drafted, and the head reads all their rows)
         s.heads_most((k != AUTO).then_some(if k == READ { 1 } else { k }));
+        s.heads_by_place();
         s.heads_wait(first);
         let reply = |u: usize| crate::sched::Reply {
             params: Params { temperature: t, seed: 1 + u as u64, no_draft: k == READ, ..Params::default() },

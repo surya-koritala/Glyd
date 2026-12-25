@@ -40,10 +40,10 @@ extern "C" __global__ void __launch_bounds__(256) bd_conv(const bf16* x, const b
 
 // The tokens of a block's `rows` rows, one after another: row j's candidates are the first `top` of its `cs` in cand and val [rows, cs] (tokens below `vocab` and their logits, the largest
 // first), and its token the first of the largest val + sum over r of h[j][r] before[p][r] after[c][r], p the token chosen for the row before (`last` for the first; one past the vocabulary takes the
-// last row). h [rows, rank] bf16, or 0: no factor of the score (a DSpark drafter's Markov head); before, after [vocab, rank] bf16. out [rows] the tokens; scores [rows, top] fp32 where given. One block of `rank` threads rounded up to
+// last row). h [rows, rank] bf16, or 0: no factor of the score (a DSpark drafter's Markov head); before, after [vocab, rank] bf16. out [rows] the tokens; scores [rows, top] fp32 where given; sums [rows] fp64 where given: the sum of exp(score - the largest) over a row's candidates. One block of `rank` threads rounded up to
 // a multiple of 32 (at most 1,024).
 extern "C" __global__ void __launch_bounds__(1024) bd_pairs(const int* cand, const float* val, int cs, const bf16* h, const bf16* before, const bf16* after, int vocab, int rank, int top, int last,
-                                                            int rows, int* out, float* scores) {
+                                                            int rows, int* out, float* scores, double* sums) {
     __shared__ float part[32 * BD_TOP];  // each warp's part of each candidate's sum
     __shared__ float z[BD_TOP];
     __shared__ int chosen;
@@ -74,6 +74,11 @@ extern "C" __global__ void __launch_bounds__(1024) bd_pairs(const int* cand, con
                 if (z[k] > z[best]) best = k;
             chosen = c[best];
             out[j] = chosen;
+            if (sums) {
+                double all = 0.0;
+                for (int k = 0; k < top; k++) all += (double)expf(z[k] - z[best]);
+                sums[j] = all;
+            }
         }
         __syncthreads();
         prev = chosen;

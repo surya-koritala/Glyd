@@ -6012,7 +6012,14 @@ impl Dyn {
         if !steps.none() {
             self.kern.logits_steps(s, logits, head, p.d.vocab, 0, &steps)?;
         }
-        self.kern.argmax_rows(s, logits, p.d.vocab as i32, head as u32, tok, val)
+        self.kern.argmax_rows(s, logits, p.d.vocab as i32, head as u32, tok, val)?;
+        // (a draft head that follows a server's sequences says how sure it is of each token, where it chooses the largest logit: among pairs their kernel does)
+        match self.sums_at(0, head) {
+            sums if sums != 0 && !std::ptr::eq(p, &self.big) && block::front(&p.d).is_none_or(|f| f.3.is_none()) => {
+                self.kern.exp_sum_rows(s, logits, p.d.vocab as i32, head as u32, val, 1.0, sums)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The rows the LM head multiplies, of the `head` rows of part `p`'s last pass from its row `from` on: the draft model's post projection, and the final norm

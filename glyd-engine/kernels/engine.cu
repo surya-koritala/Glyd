@@ -254,6 +254,12 @@ extern "C" __global__ void __launch_bounds__(256) step_ids(const int* src, const
     if (ids32) ids32[i] = t;
 }
 
+// The chance a draft head gives the token it chose, for n rows of a list as `step_ids` reads it (src[i] = -1 - row): 1 over the row's sum of exp(x - max) (`expsum_f32`), as fp32.
+extern "C" __global__ void __launch_bounds__(256) row_chances(const int* src, const double* sums, int n, float* out) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) out[i] = src[i] < 0 ? (float)(1.0 / sums[-1 - src[i]]) : 0.f;
+}
+
 // The row each of n sequences keeps last of a step whose rows carry guesses (src/dynamic/behind.rs `last_kept`): sequence i's rows are the `seqs[3 i + 1]` from row `seqs[3 i]` on, the first at position
 // `seqs[3 i + 2]`; row r was run with the token given[r], and tok[r] was chosen after it. A guess stays where it is the token chosen after the row before it and every guess before it stayed. Into `out`,
 // in lists of `cap` values: two of the pairs (i, its row) that `copy_rows` reads, one of -1 - its row as `step_ids` reads it, and `places` of the positions from its row's on.

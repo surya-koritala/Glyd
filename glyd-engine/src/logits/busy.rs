@@ -33,6 +33,7 @@ pub(super) fn left_by_many_and_back_for_few(case: &str, dir: &Path, o: &DynOpts)
         let Some((slots, step)) = e.as_step(MANY)? else { return err(format!("{case}: no scheduler's step")) };
         let mut s = Sched::new(step, slots).keeping(false);
         s.heads_most(None);
+        s.heads_by_place();
         let step = |rows: usize| if rows <= most { 1e6 } else { 1e7 };
         s.heads_priced(step, |users| if users > FEW { 0.2 } else { 0.001 });
         let mut guessed = [0; 2];

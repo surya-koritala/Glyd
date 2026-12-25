@@ -173,6 +173,7 @@ pub struct Kern {
     /// None in a table made without it (a step is then not launched before the one before it is read); `load` always has it.
     step_ids: Option<crate::kt::step_ids>,
     kept_rows: crate::kt::kept_rows,
+    row_chances: crate::kt::row_chances,
     expsum: crate::kt::expsum_f32,
     logsumexp: crate::kt::logsumexp_f32,
     read_stream: crate::kt::read_stream,
@@ -214,6 +215,7 @@ impl Kern {
             // (kernels of every build of kernels/engine.cu: one that does not load is this load's error, not a table without it)
             step_ids: Some(dev.typed()?),
             kept_rows: dev.typed()?,
+            row_chances: dev.typed()?,
             expsum: dev.typed()?,
             logsumexp: dev.typed()?,
             read_stream: dev.typed()?,
@@ -530,6 +532,18 @@ impl Kern {
             return Ok(());
         }
         launch!(self.kept_rows, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; seqs, given, tok, n as i32, cap as i32, places as i32, out)
+    }
+
+    /// The chance of the token chosen at each of the `n` rows that `src` names as `step_ids` reads them, into `out` (f32): 1 over the row's sum (f64) in `sums` (`exp_sum_rows` at temperature 1, of the
+    /// row's largest, which is the token).
+    ///
+    /// # Safety
+    /// `src` and `out` hold n entries on the device, `sums` every row `src` names.
+    pub unsafe fn row_chances(&self, s: Stream, src: u64, sums: u64, n: usize, out: u64) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        launch!(self.row_chances, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; src, sums, n as i32, out)
     }
 
     /// Whether the kernels have `step_ids`.

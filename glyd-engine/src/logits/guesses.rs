@@ -1370,6 +1370,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     if headed {
         // (and with as many as pay, the head falling silent where none does)
         s.heads_most(None);
+        s.heads_by_place();
         let own = ask(&mut s, &prompts, &greedy, 0, 0)?.iter().zip(&plain).filter(|(a, b)| a == b).count();
         fails += if exact { prompts.len() - own } else { 0 };
         let word = match own == prompts.len() {

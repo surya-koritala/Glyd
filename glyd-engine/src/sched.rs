@@ -785,6 +785,11 @@ pub trait ModelStep {
     fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
         Ok(vec![Vec::new(); seqs.len()])
     }
+    /// How sure the draft head is of each guess of the last `follow`, sequence by sequence as that gave them: the token's share of the softmax it was chosen by. None: it does not say, and which guesses
+    /// ride goes by their places alone.
+    fn follow_sure(&mut self) -> Vec<Vec<f32>> {
+        Vec::new()
+    }
     /// Whether the draft head's guesses for a sequence come of one pass, however many it makes (a block draft model's); else each further one takes a pass.
     fn head_in_one_pass(&self) -> bool {
         false
@@ -1371,6 +1376,9 @@ impl ModelStep for &mut dyn ModelStep {
     fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
         (**self).follow(seqs)
     }
+    fn follow_sure(&mut self) -> Vec<Vec<f32>> {
+        (**self).follow_sure()
+    }
     fn head_in_one_pass(&self) -> bool {
         (**self).head_in_one_pass()
     }
@@ -1592,8 +1600,8 @@ struct Seq {
     /// The places of its tokens, for the lookup of its drafts, and what the tokens looked up were worth so far (`Sched::guess`).
     index: crate::draft::Index,
     trust: crate::draft::Trust,
-    /// The tokens the step's draft head guessed to follow its first so many (`Sched::follow`): of no use once it has more.
-    ahead: (usize, Vec<u32>),
+    /// The tokens the step's draft head guessed to follow its first so many (`Sched::follow`), with their chances where it says them: of no use once it has more.
+    ahead: (usize, Vec<u32>, Vec<f32>),
     /// How many of its draft head's guesses were kept, and the steps on end in which none was worth its row (`Sched::heads_ask`): after `SILENT` of them the head does not read this sequence's
     /// rows any more, so it guesses nothing for it from then on.
     kept: crate::draft::Kept,
@@ -2208,6 +2216,11 @@ pub struct Sched<B: ModelStep> {
     /// How many of its guesses are made a sequence: `heads` for every one (`heads_most`), or as many as pay (`Sched::heads_ask`), by what every sequence kept of them and the times of its passes.
     heads_all: bool,
     heads_kept: crate::draft::Kept,
+    /// How well the chances the head gives its guesses say what is kept of them, of the replies that take the likeliest token and of those that draw it, and whether it gave any after the last step.
+    heads_sure: [crate::draft::Sure; 2],
+    heads_say: bool,
+    /// The chances are left out (`Sched::heads_by_place`).
+    heads_mute: bool,
     heads_pace: crate::draft::HeadPace,
     /// Whether the head is worth following at all, and the trial of plain steps that says so.
     worth: crate::draft::HeadWorth,
@@ -2453,6 +2466,9 @@ impl<B: ModelStep> Sched<B> {
             heads,
             heads_all: false,
             heads_kept: Default::default(),
+            heads_sure: Default::default(),
+            heads_say: false,
+            heads_mute: false,
             heads_pace: crate::draft::HeadPace::by_passes(one_pass),
             worth: Default::default(),
             trial: Trial::default(),
@@ -2618,6 +2634,13 @@ impl<B: ModelStep> Sched<B> {
     pub fn heads_priced(&mut self, step: impl Fn(usize) -> f32, beside: fn(usize) -> f32) {
         (self.pace, self.heads_pace) = (crate::draft::Pace::still(step), crate::draft::HeadPace::still(0.0));
         self.heads_price = Some(beside);
+    }
+
+    /// For checks: which of the head's guesses ride goes by their places, as where it does not say how sure it is of them: a random model's says of nearly none that it is worth a row, and a check of the
+    /// rounds with guesses would have none.
+    #[cfg(feature = "dev")]
+    pub fn heads_by_place(&mut self) {
+        self.heads_mute = true;
     }
 
     /// For checks: whether a request that comes while `users` run with it has the draft head (`HeadWorth::on`).
@@ -6112,7 +6135,7 @@ impl<B: ModelStep> Sched<B> {
                     (Some(g), _) => g,
                     // (the draft head's, made as the step before landed)
                     (None, _) if self.heads > 0 => match s.ahead.0 == s.tokens.len() {
-                        true => crate::draft::Guess { toks: std::mem::take(&mut s.ahead.1), ..Default::default() },
+                        true => crate::draft::Guess { toks: std::mem::take(&mut s.ahead.1), sure: std::mem::take(&mut s.ahead.2), ..Default::default() },
                         false => Default::default(),
                     },
                     (None, Some(l)) => s.index.guess(&s.tokens, l, DRAFT_MOST),
@@ -6122,20 +6145,74 @@ impl<B: ModelStep> Sched<B> {
         }
         let n = rows.len();
         let left = self.be.chunk().saturating_sub(n);
+        // (a sequence none of whose guesses was worth its row, however much room there was, and how many steps on end: `SILENT`)
+        if !prompts && !self.heads_all && self.active.iter().all(|s| !s.prefilling) {
+            if let Some(gains) = self.sure_gains(rows) {
+                for (r, worth) in rows.iter().zip(crate::draft::ahead(&gains, usize::MAX, self.round_time(n, Self::deep(rows)))) {
+                    if let Some(s) = self.active.iter_mut().find(|s| s.id == r.id).filter(|_| !r.guess.toks.is_empty()) {
+                        s.silent = if worth > 0 { 0 } else { s.silent + 1 };
+                    }
+                }
+            }
+        }
         self.portion(rows, self.be.draft_rows(n, prompts).saturating_sub(n).min(if prompts { left / 2 } else { left }));
     }
 
+    /// How many guesses deep the head's passes went that made the guesses of `rows`.
+    fn deep(rows: &[Riding]) -> usize {
+        rows.iter().map(|r| r.guess.toks.len()).max().unwrap_or(0)
+    }
+
+    /// What each guess of each of `rows` is expected to add, by the chances the head gave them; None where it gave none for some.
+    fn sure_gains(&self, rows: &[Riding]) -> Option<Vec<Vec<f32>>> {
+        let said = self.heads > 0 && Self::deep(rows) > 0 && rows.iter().all(|r| r.guess.sure.len() == r.guess.toks.len());
+        said.then(|| {
+            let of = |r: &Riding| {
+                let Some(s) = self.active.iter().find(|s| s.id == r.id) else { return Vec::new() };
+                let mut each = self.heads_sure[!s.greedy as usize].each(&r.guess.sure);
+                each.truncate(self.drafts_most(s));
+                crate::draft::Sure::gains(&each)
+            };
+            rows.iter().map(of).collect()
+        })
+    }
+
+    /// The most tokens guessed ahead for `s` that its reply may still have after its row's own, and its context.
+    fn drafts_most(&self, s: &Seq) -> usize {
+        s.reply.max_new.saturating_sub(s.generated + 1).min(self.be.window().saturating_sub(s.tokens.len() + 1))
+    }
+
+    /// The time of a round of `n` sequences by the rows of its step, the head's passes made `deep` guesses deep: beside a prompt that is read in the same step, whose rows take their time whatever rides
+    /// beside them, more guesses pay; and so do they where the host's part of a round is long, which is the same however many there are.
+    fn round_time(&self, n: usize, deep: usize) -> impl Fn(usize, usize) -> f32 + '_ {
+        let followed = self.active.iter().filter(|s| !s.prefilling && s.silent < SILENT).count();
+        let fixed = self.beside(n).0 + self.heads_pace.host() + self.heads_pace.of(deep, followed);
+        move |rows, _| fixed + self.pace.of(rows)
+    }
+
+    /// The time that the prompts read in the next step take beside its `n` rows that decode, and their rows.
+    fn beside(&self, n: usize) -> (f32, usize) {
+        let prompt: usize = self.active.iter().filter(|s| s.prefilling).map(|s| s.tokens.len().saturating_sub(s.done)).sum();
+        let prompt = prompt.min(self.be.chunk().saturating_sub(n));
+        (if prompt > 0 { self.ahead.pass(prompt).map_or(0.0, |t| (t - self.pace.of(n)).max(0.0)) } else { 0.0 }, prompt)
+    }
+
     /// How many tokens of its guess each row runs, `room` in all at most (`draft::spread`): by what the sequence's guesses were worth so far, and no more than the
-    /// tokens its reply may still have after the row's own, and its context. A draft head's guesses: every sequence's first, then every one's second, while there is room.
+    /// tokens its reply may still have after the row's own, and its context. A draft head's guesses go by how sure it is of each (`ModelStep::follow_sure`).
     fn portion(&self, rows: &mut [Riding], room: usize) {
         if room == 0 || rows.iter().all(|r| r.guess.toks.is_empty()) {
             rows.iter_mut().for_each(|r| r.run = 0);
             return;
         }
-        let window = self.be.window();
-        // (the tokens a reply may still have after its row's own, and its context)
-        let most = |s: &Seq| s.reply.max_new.saturating_sub(s.generated + 1).min(window.saturating_sub(s.tokens.len() + 1));
+        let most = |s: &Seq| self.drafts_most(s);
         if self.heads > 0 {
+            // (by how sure the head is of each, the surest of all sequences first and as many as make the most tokens in the round's time; where it does not say, or a check has them all run, every
+            // sequence's first, then every one's second)
+            if let Some(gains) = self.sure_gains(rows).filter(|_| !self.heads_all) {
+                let runs = crate::draft::ahead(&gains, room, self.round_time(rows.len(), Self::deep(rows)));
+                rows.iter_mut().zip(runs).for_each(|(r, k)| r.run = k);
+                return;
+            }
             let of = |r: &Riding| self.active.iter().find(|s| s.id == r.id).map_or(0, |s| r.guess.toks.len().min(most(s)));
             let runs = crate::draft::even(&rows.iter().map(of).collect::<Vec<_>>(), room);
             rows.iter_mut().zip(runs).for_each(|(r, k)| r.run = k);
@@ -6377,7 +6454,8 @@ impl<B: ModelStep> Sched<B> {
             let Some(i) = at(&self.active, r.id) else { continue };
             // (the row's token, then its drafts up to the first the model would not have chosen: each row's sample is chosen as a step's is, seed for seed, and
             // the next row stands only where it is the token that row was run with. The tokens the cache holds are counted one more before each, as a step's are)
-            let (base, mut kept) = (self.active[i].done, 0);
+            // (`right`: the guesses that are the model's own tokens, the first one that did not run among them)
+            let (base, mut kept, mut right) = (self.active[i].done, 0, 0);
             ran.push((r.id, base));
             for (j, &sample) in decoded[first..row].iter().enumerate() {
                 self.active[i].done = base + j + 1;
@@ -6389,6 +6467,7 @@ impl<B: ModelStep> Sched<B> {
                 if let Some(same) = guessed.filter(|_| self.heads == 0) {
                     self.active[i].trust.saw(r.guess.len + j, r.guess.others, same);
                 }
+                right += (guessed == Some(true)) as usize;
                 let same = j < r.run && guessed == Some(true);
                 kept += same as usize;
                 made += 1;
@@ -6401,6 +6480,14 @@ impl<B: ModelStep> Sched<B> {
                 }
             }
             self.active[i].starts.saw(r.run, kept);
+            // (a reply that ended among its guesses says nothing of those after its end)
+            if self.heads > 0 && !r.guess.sure.is_empty() && ended.last().is_none_or(|e| e.0 != r.id) {
+                let sure = &mut self.heads_sure[!self.active[i].greedy as usize];
+                let (each, seen) = (sure.each(&r.guess.sure), (r.run + 1).min(r.guess.toks.len()));
+                sure.saw(&r.guess.sure, seen, right);
+                self.active[i].kept.saw_some(seen, right, &each, crate::draft::Kept::OWN);
+                self.heads_kept.saw_some(seen, right, &each, crate::draft::Kept::ALL);
+            }
             if r.run > 0 {
                 if self.active[i].done < base + 1 + r.run {
                     self.be.keep_first(&self.active[i].pages, self.active[i].done)?;
@@ -6408,8 +6495,7 @@ impl<B: ModelStep> Sched<B> {
                 for (c, v) in self.stats.drafts.iter_mut().zip([1, r.run, kept]) {
                     *c += v as u64;
                 }
-                // (a reply that ended among its guesses says nothing of those after its end)
-                if self.heads > 0 && ended.last().is_none_or(|e| e.0 != r.id) {
+                if self.heads > 0 && r.guess.sure.is_empty() && ended.last().is_none_or(|e| e.0 != r.id) {
                     self.active[i].kept.saw(r.run, kept, crate::draft::Kept::OWN);
                     self.heads_kept.saw(r.run, kept, crate::draft::Kept::ALL);
                 }
@@ -6502,12 +6588,14 @@ impl<B: ModelStep> Sched<B> {
             self.trial.begin(crate::draft::HeadWorth::TRIAL.min(self.be.chunk() / next.len()));
             return next.iter().map(|s| (s.id, 0)).collect();
         }
+        // (one pass makes all of a sequence's guesses, and says how sure it is of each: which of them are worth their rows is chosen then, `Sched::portion`)
+        if self.heads_say && self.be.head_in_one_pass() {
+            return next.iter().map(|s| (s.id, most(s))).collect();
+        }
         let n = next.len();
         let gains: Vec<Vec<f32>> = next.iter().map(|s| s.kept.gains(&self.heads_kept, most(s))).collect();
         // (a prompt read in the same step takes its time whatever rows ride beside it, so that more guesses pay there)
-        let prompt: usize = self.active.iter().filter(|s| s.prefilling).map(|s| s.tokens.len().saturating_sub(s.done)).sum();
-        let prompt = prompt.min(self.be.chunk().saturating_sub(n));
-        let beside = if prompt > 0 { self.ahead.pass(prompt).map_or(0.0, |t| (t - self.pace.of(n)).max(0.0)) } else { 0.0 };
+        let (beside, prompt) = self.beside(n);
         // (the host's part of a round is the same however many guesses it has: where it is long, more of them pay)
         let followed = next.iter().filter(|s| s.silent < SILENT).count();
         let time = |rows: usize, depth: usize| beside + self.heads_pace.host() + self.pace.of(rows) + self.heads_pace.of(depth, followed);
@@ -6520,7 +6608,12 @@ impl<B: ModelStep> Sched<B> {
         let ids: Vec<u64> = next.iter().map(|s| s.id).collect();
         for ((id, &worth), _) in ids.iter().zip(&free).zip(&gains).filter(|x| !x.1.is_empty() && prompt == 0) {
             let s = self.active.iter_mut().find(|s| s.id == *id).expect("a sequence that decodes");
-            s.silent = if worth > 0 { 0 } else { s.silent + 1 };
+            s.silent = match worth {
+                0 => s.silent + 1,
+                // (what they are worth is said by the chances they are given: `Sched::guess`)
+                _ if self.heads_say => s.silent,
+                _ => 0,
+            };
         }
         ids.into_iter().zip(asks).collect()
     }
@@ -6590,6 +6683,12 @@ impl<B: ModelStep> Sched<B> {
         }
         let t = std::time::Instant::now();
         let guessed = self.be.follow(&seqs)?;
+        let mut sure = self.be.follow_sure();
+        if self.heads_mute {
+            sure.clear();
+        }
+        self.heads_say = !sure.is_empty() && (self.heads_say || sure.iter().any(|x| !x.is_empty()));
+        sure.resize(guessed.len(), Vec::new());
         let depth = self.be.follow_deep().unwrap_or_else(|| seqs.iter().map(|q| q.guesses).max().unwrap_or(0));
         let lost = self.be.follow_lost();
         let ns = t.elapsed().as_nanos() as u64;
@@ -6604,12 +6703,12 @@ impl<B: ModelStep> Sched<B> {
         if one && seqs.iter().all(|q| q.next.len() <= 1 + self.heads) {
             self.heads_pace.saw(depth, seqs.len(), ns);
         }
-        for (id, toks) in ids.into_iter().zip(guessed) {
+        for ((id, toks), sure) in ids.into_iter().zip(guessed).zip(sure) {
             if let Some(s) = self.active.iter_mut().find(|s| s.id == id) {
                 if let Some(g) = self.guessed.as_mut().filter(|_| !toks.is_empty()) {
                     g.push((s.tokens.clone(), toks.clone()));
                 }
-                s.ahead = (s.tokens.len(), toks);
+                s.ahead = (s.tokens.len(), toks, sure);
             }
         }
         self.left_out(lost);
@@ -8314,6 +8413,36 @@ pub(crate) mod tests {
             let read: usize = s.be.follows.iter().sum();
             let every: usize = ps.iter().map(|p| p.len() + 199).sum();
             assert_eq!((s.stats.drafts[2] > 100, read < every), (!dear, dear), "{:?}, {read} of {every} rows read", s.stats.drafts);
+        }
+    }
+
+    /// Where a draft head says how sure it is of each guess, the ones that are worth their rows ride, whichever sequence's they are: nearly all of those that run are kept, and more tokens are made in a
+    /// row's and a step's time than by the guesses' places alone. A head that says the same of every guess says nothing, and one that is wrong about all of them is not believed for long. The replies are
+    /// the ones with none, always.
+    #[test]
+    fn the_guesses_a_draft_head_is_sure_of_ride() {
+        for every in [false, true] {
+            // (every third guess of the fake's head is wrong. A step costs a row's time for each of eight)
+            let served = |sure: Option<[f32; 2]>| {
+                let mut f = riding(8, 1024, 64, 48);
+                (f.head, f.every, f.sure) = (3, every, sure);
+                let mut s = Sched::new(f, 8);
+                let time = |rows: usize| 8.0 + rows as f32;
+                s.pace = crate::draft::Pace::still(time);
+                s.heads_pace = crate::draft::HeadPace::still(0.0);
+                s.worth = crate::draft::HeadWorth::known(1e15);
+                let ps: Vec<Vec<u32>> = (0..8).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+                let rx: Vec<_> = ps.iter().map(|p| add(&mut s, p.clone(), 200).0).collect();
+                run(&mut s);
+                for (k, r) in rx.iter().enumerate() {
+                    assert_eq!(collect(r), (echoed(&ps[k], 200), Finish::Length), "request {k}, sure {sure:?}, every guess {every}");
+                }
+                let [rounds, run, kept] = s.stats.drafts.map(|n| n as f32);
+                assert!(rounds > 100.0, "{:?}", s.stats.drafts);
+                kept / run
+            };
+            let [none, same, sure, wrong] = [None, Some([0.7; 2]), Some([0.95, 0.05]), Some([0.05, 0.95])].map(served);
+            assert!(sure > 0.95 && none < 0.8 && same < 0.8 && wrong < 0.8, "kept of those that ran: {none} by their places, {same}, {sure}, {wrong}");
         }
     }
 
@@ -11331,6 +11460,9 @@ pub(crate) mod tests {
         /// A draft head that follows its sequences (`ModelStep::follow`), this many guesses at most for each (0: none), every third of them wrong; the tokens it read after each slot's
         /// positions (every one of them, in order, once), the rows of each of its passes, and the guesses it made.
         pub head: usize,
+        /// The chance the head gives a guess that is what the model goes on with, and one that is not; None: it says none. Those of the last pass's guesses.
+        pub sure: Option<[f32; 2]>,
+        pub said: Vec<Vec<f32>>,
         /// Every sequence has all its guesses (`ModelStep::every_guess`).
         pub every: bool,
         pub followed: Vec<Vec<u32>>,
@@ -11486,6 +11618,8 @@ pub(crate) mod tests {
                 rides: 0,
                 carried: Vec::new(),
                 head: 0,
+                sure: None,
+                said: Vec::new(),
                 every: false,
                 followed: vec![Vec::new(); slots],
                 follows: Vec::new(),
@@ -11885,7 +12019,21 @@ pub(crate) mod tests {
                 out.push(toks);
             }
             self.unread.clear();
+            let right = |read: &[u32], toks: &[u32]| (0..toks.len()).map(|i| echo_of(&[read, &toks[..i]].concat()) == toks[i]).collect::<Vec<bool>>();
+            self.said = match self.sure {
+                Some([yes, no]) => {
+                    let of = |(q, toks): (&Followed, &Vec<u32>)| {
+                        let read = [&self.rooms[q.slot as usize][..q.pos + q.next.len()], &q.next[q.next.len() - 1..]].concat();
+                        right(&read, toks).into_iter().map(|r| if r { yes } else { no }).collect()
+                    };
+                    seqs.iter().zip(&out).map(of).collect()
+                }
+                None => Vec::new(),
+            };
             Ok(out)
+        }
+        fn follow_sure(&mut self) -> Vec<Vec<f32>> {
+            std::mem::take(&mut self.said)
         }
         fn draft_rows(&self, _rows: usize, _prompt: bool) -> usize {
             self.rides

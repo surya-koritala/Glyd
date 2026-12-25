@@ -134,6 +134,8 @@ pub struct Guess {
     pub toks: Vec<u32>,
     pub len: usize,
     pub others: Others,
+    /// Of a draft head's guesses, the chance it gives each (`ModelStep::follow_sure`); none where it does not say.
+    pub sure: Vec<f32>,
 }
 
 /// A check's guess at what follows `ctx`: the next `k` tokens of the text of `texts` that begins with it (a prompt and the reply known to follow), every fifth of them another
@@ -142,7 +144,7 @@ pub struct Guess {
 pub fn known(texts: &[Vec<u32>], ctx: &[u32], k: usize, wrong: u32) -> Option<Guess> {
     let text = texts.iter().find(|t| t.len() > ctx.len() && t.starts_with(ctx))?;
     let toks = text.iter().enumerate().skip(ctx.len()).take(k).map(|(at, &t)| if wrong == 0 { t ^ (at % 5 == 4) as u32 } else { t ^ wrong }).collect();
-    Some(Guess { toks, len: 32, others: Others::Same })
+    Some(Guess { toks, len: 32, others: Others::Same, ..Default::default() })
 }
 
 /// Where the runs of `PromptLookup::min` tokens of one sequence are, by their hash, kept as its tokens arrive (`guess` takes in those it has not seen): a lookup
@@ -229,7 +231,7 @@ impl Index {
         for at in from..from + k {
             toks.push(if at < len { ctx[at] } else { toks[at - len] });
         }
-        Guess { toks, len: best, others }
+        Guess { toks, len: best, others, ..Default::default() }
     }
 }
 
@@ -444,6 +446,18 @@ impl Kept {
         }
     }
 
+    /// `saw` of a step that was given `each`, the chance of every guess the head made (`Sure::each`), of which it checked the first `run`. Which it checked was chosen by those chances, so that the kept ones among
+    /// them alone would speak for guesses that are surer than most: each other one counts for as much as it would have been reached, and is kept as often as its chance says.
+    pub fn saw_some(&mut self, run: usize, kept: usize, each: &[f32], keep: f32) {
+        self.saw(run, kept, keep);
+        let mut reached = if kept < run { 0.0 } else { 1.0 };
+        for ((k, n), &p) in self.0.iter_mut().zip(each).skip(run).take_while(|_| kept >= run) {
+            let left = 1.0 - (1.0 - keep) * reached;
+            (*k, *n) = (*k * left + reached * p, *n * left + reached);
+            reached *= p;
+        }
+    }
+
     /// What each of a sequence's next `k` guesses is expected to add to its reply: the chance that it and every one before it are kept, by its own guesses so far and by every sequence's (`all`).
     pub fn gains(&self, all: &Kept, k: usize) -> Vec<f32> {
         let of = |(kept, seen): (f32, f32), first: f32, weight: f32| (kept + first * weight) / (seen + weight);
@@ -452,6 +466,49 @@ impl Kept {
             .map(|j| {
                 chance *= of(self.0[j], of(all.0[j], Self::FIRST, Self::WEIGHT), Self::OTHERS);
                 chance
+            })
+            .collect()
+    }
+}
+
+/// How far the chances a draft head gives its guesses lie from how often those are kept, by a guess's place: of the guesses that ran after others that were all kept, how many were kept, how many the
+/// chances said, and how many there were, the older ones for less. A softmax's share says it well by itself (on one block draft model, of guesses of a share of 0.95 kept 97 in 100, of 0.5 58, of 0.2 40 at every place); what another
+/// draft model says too high or too low is mended here as its guesses are checked.
+#[derive(Clone, Debug, Default)]
+pub struct Sure([[f32; 3]; DEPTHS]);
+
+impl Sure {
+    /// The guesses that speak for the chances as they are given.
+    const WEIGHT: f32 = 16.0;
+    /// The most a guess is sure.
+    const MOST: f32 = 0.99;
+
+    /// The chance of each guess that it is kept where every one before it is, of `said`, those the head gave.
+    pub fn each(&self, said: &[f32]) -> Vec<f32> {
+        let of = |(&p, &[kept, sum, n]): (&f32, &[f32; 3])| {
+            // (as many more as `WEIGHT`, kept as often as those seen were said to be)
+            let more = if n > 0.0 { Self::WEIGHT * sum / n } else { 0.0 };
+            let by = if more > 0.0 { (kept + more) / (sum + more) } else { 1.0 };
+            (p * by).min(Self::MOST)
+        };
+        said.iter().zip(&self.0).map(of).map(|p| if p > 0.0 { p } else { 0.0 }).collect()
+    }
+
+    /// Of guesses of the chances `said` the first `run` were checked, and the first `kept` were the model's own tokens.
+    pub fn saw(&mut self, said: &[f32], run: usize, kept: usize) {
+        for (j, (seen, &p)) in self.0.iter_mut().zip(said).enumerate().take(run.min(kept + 1)) {
+            for (s, x) in seen.iter_mut().zip([(j < kept) as u8 as f32, p, 1.0]) {
+                *s = *s * Kept::ALL + x;
+            }
+        }
+    }
+
+    /// What each guess is expected to add, of the chances `each` of a sequence's: that it and every one before it are kept.
+    pub fn gains(each: &[f32]) -> Vec<f32> {
+        each.iter()
+            .scan(1.0, |all, &p| {
+                *all *= p;
+                Some(*all)
             })
             .collect()
     }
@@ -919,7 +976,7 @@ mod tests {
                         _ => Others::Another,
                     };
                     let toks: Vec<u32> = (0..7).map(|j| ctx[from + j % (len - from)]).collect();
-                    assert_eq!(got, Guess { toks, len: best, others }, "at {len}");
+                    assert_eq!(got, Guess { toks, len: best, others, ..Default::default() }, "at {len}");
                     last = Some((from, len));
                     found[others as usize] += 1;
                 }
@@ -938,7 +995,7 @@ mod tests {
     #[test]
     fn a_guess_is_worth_what_those_before_it_were() {
         let mut t = Trust::default();
-        let g = Guess { toks: vec![1, 2, 3, 4], len: 2, others: Others::None };
+        let g = Guess { toks: vec![1, 2, 3, 4], len: 2, others: Others::None, ..Default::default() };
         let first = t.gains(&g, 7);
         assert_eq!(first.len(), 4);
         assert!(first.windows(2).all(|w| w[1] < w[0]) && first[0] == 0.3, "{first:?}");
@@ -1113,6 +1170,34 @@ mod tests {
         let mut one = HeadPace::by_passes(true);
         one.saw(9, 4, 70);
         assert_eq!([15, 3, 0].map(|d| one.of(d, 4)), [70.0, 70.0, 0.0]);
+    }
+
+    /// The chances a head gives its guesses are taken as they are until some were checked, and mended by what is kept of them; and what a head's guesses are worth by their places is not what the ones
+    /// that ran were worth, where those were chosen for being sure.
+    #[test]
+    fn a_heads_chances_are_held_to_what_is_kept() {
+        let mut s = Sure::default();
+        assert_eq!(s.each(&[0.9, 0.5, f32::NAN]), [0.9, 0.5, 0.0]);
+        (0..2000).for_each(|i| s.saw(&[0.9, 0.9], 2, i % 2));
+        let each = s.each(&[0.9, 0.9, 0.9]);
+        assert!((each[0] - 0.5).abs() < 0.05 && each[1] < 0.1 && each[2] == 0.9, "{each:?}");
+        assert_eq!(Sure::gains(&[0.5, 0.5, 1.0]), [0.5, 0.25, 0.25]);
+        // (a head whose every chance is far too low is believed as soon as some of its guesses were kept)
+        let mut low = Sure::default();
+        (0..40).for_each(|i| low.saw(&[0.002], 1, i % 2));
+        let p = low.each(&[0.002])[0];
+        assert!((p - 0.5).abs() < 0.05, "{p}");
+        // (every second guess is kept nine times in ten and the others one time in ten, and the sure ones alone run)
+        let (mut ran, mut all) = (Kept::default(), Kept::default());
+        for i in 0..4000 {
+            let p = [0.9, 0.1][i % 2];
+            let run = (p > 0.5) as usize;
+            let kept = run * ((i / 2) % 10 != 0) as usize;
+            ran.saw(run, kept, Kept::ALL);
+            all.saw_some(run, kept, &[p], Kept::ALL);
+        }
+        let [ran, all] = [ran, all].map(|k| k.gains(&k, 1)[0]);
+        assert!((ran - 0.9).abs() < 0.03 && (all - 0.5).abs() < 0.03, "{ran} {all}");
     }
 
     /// Two models' recorded runs: the time in ms of a step by its rows (the head's first pass queued behind it), of a step without the head, of a pass of the head after its first, and how often a guess was

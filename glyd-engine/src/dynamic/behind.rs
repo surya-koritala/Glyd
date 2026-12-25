@@ -10,7 +10,7 @@
 //! The host holds what it reads to what the scheduler kept (`Landed::answer`): the same row, the same tokens. Where they are others the passes are run again from the step's rows. The guesses belong
 //! to the step they were made after and are read once, so none is left for a sequence that takes a slot later; and no sequence gives its blocks back before the passes that write them have run
 //! (`Dyn::head_settle`).
-use super::follow::{every_rows_slots, last_keys, Brief, Run};
+use super::follow::{every_rows_slots, last_keys, Brief, Run, Said};
 use super::{head, rows, Draft, Dyn, ModelDesc, Slot};
 use crate::dev::{copy_d2d_async, copy_d2h_async, copy_h2d_async, Buf, Ev, Pinned};
 use crate::ffi::{err, Result};
@@ -70,8 +70,9 @@ struct Lists {
     pairs: u64,
     from: u64,
     pos: u64,
-    /// The guesses, a list for each place.
+    /// The guesses, a list for each place, and their chances (f32), the same way.
     guesses: u64,
+    sure: u64,
 }
 
 impl Lists {
@@ -81,6 +82,10 @@ impl Lists {
 
     fn guesses_of(&self, d: usize) -> u64 {
         self.guesses + (4 * self.rows * d) as u64
+    }
+
+    fn sure_of(&self, d: usize) -> u64 {
+        self.sure + (4 * self.rows * d) as u64
     }
 }
 
@@ -148,7 +153,7 @@ pub(super) struct Landed {
     chosen: Vec<u32>,
     /// Of each sequence the row the head went on from, and its guesses.
     kept: Vec<usize>,
-    guesses: Vec<Vec<u32>>,
+    guesses: Vec<Vec<Said>>,
 }
 
 /// Faults a check plants in the passes behind a step.
@@ -178,7 +183,7 @@ impl Plant {
 
 impl Landed {
     /// The guesses of each of `seqs`, no more than it asks, where the head went on from the rows the scheduler kept: None where one of them has others.
-    pub(super) fn answer(&self, seqs: &[Followed]) -> Option<Vec<Vec<u32>>> {
+    pub(super) fn answer(&self, seqs: &[Followed]) -> Option<Vec<Vec<Said>>> {
         let of = |q: &Followed| {
             let i = self.seqs.iter().position(|a| a.slot == q.slot as usize && a.pos == q.pos)?;
             let (a, n) = (&self.seqs[i], q.next.len());
@@ -221,9 +226,9 @@ impl Queue {
     /// The lists the host writes, in lists of a value a row: three of the sequences, the tokens given, the slots.
     const UP: usize = 5;
 
-    /// The lists that come back for `deep` guesses, the same way: two of the pairs, their rows, a position for every guess and one more, the guesses.
+    /// The lists that come back for `deep` guesses, the same way: two of the pairs, their rows, a position for every guess and one more, the guesses and their chances.
     const fn back(deep: usize) -> usize {
-        4 + 2 * deep
+        4 + 3 * deep
     }
 
     fn lists(&self) -> Lists {
@@ -239,6 +244,7 @@ impl Queue {
             from: at(2),
             pos: at(3),
             guesses: at(4 + self.deep),
+            sure: at(4 + 2 * self.deep),
         }
     }
 
@@ -269,7 +275,8 @@ impl Queue {
     fn landed(&self, b: Behind) -> Landed {
         // SAFETY: the copies to these lists have run (`done`).
         let back = unsafe { self.host(self.back_at(), Self::back(self.deep)) };
-        let guess = |d: usize, i: usize| back[(4 + self.deep + d) * self.rows + i] as u32;
+        let at = |d: usize, i: usize| back[(4 + d) * self.rows + i] as u32;
+        let guess = |d: usize, i: usize| (at(self.deep + d, i), f32::from_bits(at(2 * self.deep + d, i)));
         Landed {
             kept: (0..b.seqs.len()).map(|i| back[2 * i + 1] as usize).collect(),
             guesses: b.seqs.iter().enumerate().map(|(i, a)| (0..a.want).map(|d| guess(d, i)).collect()).collect(),
@@ -507,6 +514,11 @@ impl Dyn {
             }
             let from = if let Left::Named(_) = left { at.from } else { at.own };
             self.kern.step_ids(s, from, dr.p.tok.ptr, at.ids, at.guesses_of(d), made)?;
+            // (the rows of a pass whose chances nobody makes: the list keeps the zeros it was made with)
+            match self.sums_at(0, dr.p.tok.bytes / 4) {
+                0 => {}
+                sums => self.kern.row_chances(s, from, sums, made, at.sure_of(d))?,
+            }
             if n == 0 {
                 break;
             }
@@ -538,7 +550,7 @@ impl Dyn {
     ///
     /// # Safety
     /// The first pass is queued on the engine's stream, its guesses in the head's tokens in the order of `seqs`.
-    pub(super) unsafe fn passes_after(&mut self, dr: &Draft, seqs: &[(usize, usize, usize)], left: (Slot, &[usize])) -> Result<Vec<Vec<u32>>> {
+    pub(super) unsafe fn passes_after(&mut self, dr: &Draft, seqs: &[(usize, usize, usize)], left: (Slot, &[usize])) -> Result<Vec<Vec<Said>>> {
         let s = self.dev.stream;
         let Some(q) = self.follows.as_ref().and_then(|f| f.queue.as_ref()) else { return err("a draft head's passes queued with no room for them") };
         if seqs.len() > q.rows || left.1.len() != seqs.len() || seqs.iter().any(|x| x.2 > q.deep) {
@@ -596,7 +608,7 @@ impl Dyn {
     }
 
     /// The guesses of the passes queued behind the last step, for `seqs`: None where none were queued, or where the head has to read the step's rows again.
-    pub(super) fn behind_answer(&mut self, seqs: &[Followed]) -> Result<Option<Vec<Vec<u32>>>> {
+    pub(super) fn behind_answer(&mut self, seqs: &[Followed]) -> Result<Option<Vec<Vec<Said>>>> {
         self.head_settle()?;
         let Some(q) = self.follows.as_mut().and_then(|f| f.queue.as_mut()) else { return Ok(None) };
         seqs.iter().for_each(|x| q.asks.told(x.slot as usize, x.guesses));
@@ -699,7 +711,7 @@ impl Dyn {
 #[cfg(feature = "dev")]
 impl Landed {
     /// The guesses made for whichever sequence was in `slot`, whatever it held.
-    fn by_slot(&self, slot: usize, n: usize) -> Vec<u32> {
+    fn by_slot(&self, slot: usize, n: usize) -> Vec<Said> {
         self.seqs.iter().position(|a| a.slot == slot).map_or(Vec::new(), |i| self.guesses[i].iter().copied().take(n).collect())
     }
 }
@@ -787,7 +799,12 @@ mod tests {
     fn landed() -> Landed {
         // (slot 2 ran the token 5 at position 10 and the guesses 6 and 7, the model chose 6, 8 and 1; slot 0 ran 3 at position 4)
         let seqs = vec![Asked { slot: 2, row: 0, rows: 3, pos: 10, want: 3 }, Asked { slot: 0, row: 3, rows: 1, pos: 4, want: 1 }];
-        Landed { seqs, chosen: vec![6, 8, 1, 9], kept: vec![1, 3], guesses: vec![vec![20, 21, 22], vec![30]] }
+        Landed { seqs, chosen: vec![6, 8, 1, 9], kept: vec![1, 3], guesses: vec![said(&[20, 21, 22]), said(&[30])] }
+    }
+
+    /// Guesses with a chance each that says which one it is.
+    fn said(tokens: &[u32]) -> Vec<Said> {
+        tokens.iter().map(|&t| (t, 1.0 / t as f32)).collect()
     }
 
     #[test]
@@ -795,7 +812,7 @@ mod tests {
         let q = |slot, pos, next, guesses| Followed { slot, pos, next, guesses };
         let l = landed();
         // (in the order asked, and no more than asked)
-        assert_eq!(l.answer(&[q(0, 4, &[9], 3), q(2, 10, &[6, 8], 2)]), Some(vec![vec![30], vec![20, 21]]));
+        assert_eq!(l.answer(&[q(0, 4, &[9], 3), q(2, 10, &[6, 8], 2)]), Some(vec![said(&[30]), said(&[20, 21])]));
         assert_eq!(l.answer(&[]), Some(vec![]));
         // (a reply that ended at its first token wants none, whatever row the head went on from)
         assert_eq!(l.answer(&[q(2, 10, &[6], 0)]), Some(vec![vec![]]));

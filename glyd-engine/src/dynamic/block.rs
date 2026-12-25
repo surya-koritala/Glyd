@@ -7,6 +7,7 @@
 //! before it (`kinds::PairPick`, kernels/block_draft.cu), which a DSpark drafter's Markov head is too.
 
 use super::attn::AttnOp;
+use super::follow::Said;
 use super::lower::{item, role, Shape};
 use super::{copy_d2h_async, Draft, Dyn, ModelDesc, MtpFront, NormW, Op, Pairs, Ring, Rope, Slot, SmallForm, EXACT_ROWS, SLOTS, VERIFY_ROWS};
 use crate::dev::{Buf, Dev};
@@ -630,7 +631,7 @@ impl Dyn {
             tables,
             last,
             rows,
-            (dr.p.tok.ptr + 4 * out as u64, kb.scores.ptr + (4 * out * p.pick.top) as u64),
+            (dr.p.tok.ptr + 4 * out as u64, kb.scores.ptr + (4 * out * p.pick.top) as u64, self.sums_at(out, rows)),
         )
     }
 
@@ -649,7 +650,7 @@ impl Dyn {
         asks: &[(usize, usize)],
         rows: &[(usize, usize, usize)],
         from: u64,
-    ) -> Result<Vec<Vec<u32>>> {
+    ) -> Result<Vec<Vec<Said>>> {
         let (each, noise, first, pairs) = front(&dr.p.d).ok_or_else(|| Error("a block's guesses of a head of another form".into()))?;
         let (n, s, w) = (rows.len(), self.dev.stream, dr.p.d.width(Slot::Hid) * 2);
         if n > self.chunk {
@@ -757,17 +758,15 @@ impl Dyn {
             }
             self.mark("draft head: the blocks' tokens")?;
             self.dev.sync()?;
-            let mut tok = vec![0i32; asked];
-            dr.p.tok.read(0, &mut tok)?;
-            let mut tok = tok.into_iter().map(|t| t as u32);
+            let mut said = self.said(dr, asked)?.into_iter();
             for &(i, k) in some {
-                out[i] = tok.by_ref().take(k).collect();
+                out[i] = said.by_ref().take(k).collect();
             }
         }
         if let Some(f) = &self.follows {
             f.wait(1);
         }
-        match out.iter().flatten().find(|&&t| t as usize >= dr.p.d.vocab) {
+        match out.iter().flatten().map(|x| x.0).find(|&t| t as usize >= dr.p.d.vocab) {
             Some(t) => err(format!("{WHAT}: a guess of token {t}, past the vocabulary of {}", dr.p.d.vocab)),
             None => Ok(out),
         }

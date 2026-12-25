@@ -5052,6 +5052,9 @@ impl ModelStep for Dyn {
     fn follow(&mut self, seqs: &[crate::sched::Followed]) -> Result<Vec<Vec<u32>>> {
         self.follow_rows(seqs)
     }
+    fn follow_sure(&mut self) -> Vec<Vec<f32>> {
+        self.follows.as_mut().map_or(Vec::new(), |f| std::mem::take(&mut f.sure))
+    }
     fn head_in_one_pass(&self) -> bool {
         self.head_in_blocks()
     }

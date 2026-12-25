@@ -115,6 +115,7 @@ fn agreed(case: &str, level: &str, k: usize, one_exact: bool) -> Result<usize> {
         let mut e = load_drafting_dyn(case, &dir, &o, k)?;
         let mut s = sched(&mut e, 2)?;
         s.heads_most(None);
+        s.heads_by_place();
         s.heads_cost_nothing();
         // (how many trials there are is the choice's own: one is enough where the guesses gain clearly. Counted: the rounds of the replies that begin after one)
         let (mut got, mut after, mut fewest) = (Vec::new(), 0, [usize::MAX; 2]);
