@@ -1167,7 +1167,7 @@ Flags:
 .B glyd connect [TOOL]
 What to give a program so that it talks to the server on this computer.
 .br
-Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed. A server with \-\-tls\-cert is found over HTTPS with \-\-tls\-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines then say https and name the file to trust.
+Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, OpenCode and curl; nothing is changed. A server with \-\-tls\-cert is found over HTTPS with \-\-tls\-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines then say https and name the file to trust.
 .br
 Flags:
 .br
@@ -1176,6 +1176,19 @@ Flags:
 \-\-port N
 .br
 \-\-tls\-ca FILE: the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS
+.TP
+.B glyd code [MODEL]
+OpenCode, a coding agent, opened on a model that runs on this computer.
+.br
+OpenCode (https://opencode.ai) is a project of its own and is installed from there; Glyd gives it the model and changes none of its files. A server or the background service that runs here already is used, once it has proved that it is this account's; else MODEL is served for as long as OpenCode is open. The other providers you have set up in OpenCode stay in its list of models.
+.br
+Flags:
+.br
+\-\-context N
+.br
+\-\-dir FOLDER: the folder to work in (this one)
+.br
+\-\-web: OpenCode's page in the browser in place of its screen in this terminal
 .TP
 .B glyd verify MODEL | PATH
 Check a model's packed weights bit for bit.

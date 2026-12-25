@@ -420,6 +420,7 @@ mod tests {
             ("doctor.rs", "", &["doctor"], &[]),
             ("backend.rs", "", &["backend"], &[]),
             ("connect.rs", "", &["connect"], &[]),
+            ("code.rs", "", &["code"], &[]),
             ("costs.rs", "costs_json", &["costs", "preflight"], &[]),
             ("costs.rs", "tiers_cmd", &["rates"], &[]),
             // (the server a batch run starts is given the TLS flags empty: plain HTTP on 127.0.0.1, whatever the config file sets for serve)
