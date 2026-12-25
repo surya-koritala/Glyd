@@ -1258,7 +1258,7 @@ fn pass(
     if l + 1 == layers {
         // the head (`Piece::Head`) on the pass's last row: where the description adds the final norm in the head (`ModelDesc::final_norm`), its input against the
         // reference's final norm of the row's residual; then the logits against the reference's head on the GPU's own input. The head is one product of that input by
-        // the head's matrix rounded into the bf16 logits, then the soft-cap: an MLP's product's arithmetic, so the MLP's class and bound.
+        // the head's matrix, then the soft-cap, all in floats: an MLP's product's arithmetic, so the MLP's class and bound.
         if let Some((pb, o)) = pending.take() {
             post(m, &mut rows, pb, &o)?;
         }
@@ -1273,11 +1273,13 @@ fn pass(
             }
             None => dy.kc_get(Slot::H, n)?[(n - 1) * d..].to_vec(),
         };
-        let mut w = vec![0u16; m.desc.vocab];
-        dy.big.logits.read(0, &mut w)?;
-        let logits: Vec<f32> = w.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+        let mut logits = vec![0f32; m.desc.vocab];
+        dy.big.logits.read(0, &mut logits)?;
+        if logits.iter().all(|&x| x == bf16(x)) {
+            return err("the head's logits are all bf16 values: its product was rounded");
+        }
         let h = &m.desc.head;
-        let want: Vec<f32> = m.logits_of(&hin)?;
+        let want: Vec<f32> = m.logits_unrounded(&hin)?;
         let kind = format!(
             "head: the LM head{}{}{}",
             if h.scale != 1.0 { format!(", times {}", h.scale) } else { String::new() },

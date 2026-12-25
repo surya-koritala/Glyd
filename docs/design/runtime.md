@@ -496,8 +496,10 @@ step `overlaps` and every sequence that samples in step N takes a token the step
 step N chose names its head row (`Row::after`, the `Tok::Prev` above); the executor's `step_ids` kernel makes the step's int64 token ids
 from the host's tokens and step N's head (`tok`, the argmax), and the library's `mma_rows` looks the embedding's rows up by them on the GPU,
 bit for bit the rows `unpack` gives. A draw that turns on its own row alone (a temperature, top-k, top-p and min-p: `Params::drawn_by_the_step`) is made by the step
-(`ModelStep::draw_rows`, kernel `draw_rows_bf16`) from the generator's next number (`sampler::Draw`), seed for seed the host's token: the row is counted by its 16-bit
-values, and a place in the draw's order is a value and how many of its tokens come before. A step with any other draw, or that asks for log-probabilities, lands before
+(`ModelStep::draw_rows`, kernel `draw_rows`) from the generator's next number (`sampler::Draw`), seed for seed the host's token: the row's tokens are counted into 256 bins by how
+far below the largest they lie, those of the first bins that hold at most 1,024 tokens are sorted, and the top-k's, the top-p's and the draw's place are read off
+their sums; a place past them is found by narrowing the tokens left, 64 bins at a time. A step's logits are floats from the head's product on: neither the product, nor
+the multiplier, the soft-cap or a correction after it, is rounded to bf16. A step with any other draw, or that asks for log-probabilities, lands before
 the next is launched: its draws are made on the host from what the GPU made of its rows; its candidates (the 64 largest logits a row, `top`) and the total of a draw's weights
 or a row's log-sum-exp (`Sum`) are queued with the step and copied back with its samples (`ModelStep::draws`), so a draw whose cut and
 point lie among the candidates waits for nothing more (one past them asks the GPU for ranges of the row: `sampler::select`). Every step of the scheduler goes through `launch` and `finish` (a model whose

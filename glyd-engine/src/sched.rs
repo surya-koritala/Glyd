@@ -2051,7 +2051,8 @@ pub struct Sched<B: ModelStep> {
     /// Events for the requests, sent in batches by a thread of their own.
     pending: Vec<(Sender<Ev>, Ev)>,
     emit: Sender<Vec<(Sender<Ev>, Ev)>>,
-    /// GLYD_ENGINE_TRACE_SCHED: a line to stderr for every step taken back and every request ended for it (to see why), and for every prompt pass.
+    /// GLYD_ENGINE_TRACE_SCHED: a line to stderr for every step taken back and every request ended for it (to see why), and for every prompt pass. It changes nothing but the
+    /// host's time: a line's printing counts as the host's part of a step, so that steps of less than a millisecond are launched ahead of each other where they would not be without the lines.
     #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     trace: bool,
     /// The tokens of the last prompt pass, and the rounds in a row that gave their decode step up for the prompts that came in (see `tick`).
@@ -2122,6 +2123,8 @@ pub struct Sched<B: ModelStep> {
     trial: Trial,
     /// The last landing of a step of rows that decode alone, and whether the head read its rows: the time from it to the next one's is a round's.
     round_from: Option<(std::time::Instant, bool)>,
+    /// The time of the draft head's pass after the last step that landed (0: none ran), which is in the round of the step to come.
+    passed: u64,
     /// For checks: no guess while a prompt waits or is read (`Sched::heads_wait`).
     heads_wait: bool,
     /// For checks: the draft head costs nothing (`Sched::heads_cost_nothing`).
@@ -2353,6 +2356,7 @@ impl<B: ModelStep> Sched<B> {
             worth: Default::default(),
             trial: Trial::default(),
             round_from: None,
+            passed: 0,
             heads_wait: false,
             heads_free: false,
             pace: if heads > 0 { crate::draft::Pace::of_heads() } else { Default::default() },
@@ -2483,7 +2487,7 @@ impl<B: ModelStep> Sched<B> {
     pub fn heads_learnt(&self, users: usize) -> String {
         let ms = |t: Option<f32>| t.map_or("no".to_string(), |t| format!("{:.2} ms", t / 1e6));
         let sizes: Vec<String> = [1, 2, 3].map(|k| ms(self.pace.seen(k * users))).to_vec();
-        let on = if self.worth.on() { "followed" } else { "left" };
+        let on = if self.worth.on(users) { "followed" } else { "left" };
         format!("a plain round {}, a step of 1, 2 and 3 rows a user {}, the head {on} at the end", ms(self.worth.plain(users, &self.pace)), sizes.join(", "))
     }
 
@@ -3077,7 +3081,7 @@ impl<B: ModelStep> Sched<B> {
             trust: Default::default(),
             ahead: Default::default(),
             kept: Default::default(),
-            silent: if self.worth.on() { 0 } else { SILENT },
+            silent: if self.worth.on((self.active.len() + self.loading.len() + self.waiting.len() + 1).min(self.users)) { 0 } else { SILENT },
             starts: Default::default(),
             nameable: if self.exact { prompt_len } else { usize::MAX },
             id: self.next_id,
@@ -6068,6 +6072,7 @@ impl<B: ModelStep> Sched<B> {
         // (its own time: from its launch, or from the landing of the step before it where it was launched ahead of that)
         let now = std::time::Instant::now();
         let took = now.duration_since(self.landed.map_or(f.t, |l| l.max(f.t)));
+        let waited = self.landed.is_none_or(|l| f.t >= l);
         self.landed = Some(now);
         let n_rows = f.rows.len();
         if self.trace {
@@ -6092,8 +6097,16 @@ impl<B: ModelStep> Sched<B> {
             0 => self.pace.saw(heads(&f.rows), took),
             n => self.ahead.pass_took(n, took),
         }
+        // (a step no sequence had a guess in says what a plain one takes at the most, whether it is a trial's first or came so by itself)
+        if self.heads > 0 && waited && n_rows > 0 && f.used == 0 && heads(&f.rows) == n_rows {
+            self.worth.saw_waited(n_rows, took, &self.pace);
+        }
         // (a round's whole time, the host's part and the head's passes in it: from the landing before, of a step of the same kind)
         let round = self.round_from.take().filter(|r| r.1 == plain && f.used == 0).map(|r| now.duration_since(r.0).as_nanos() as u64);
+        let passed = std::mem::take(&mut self.passed);
+        if let Some(ns) = round.filter(|_| self.heads > 0 && !plain) {
+            self.heads_pace.waited(ns.saturating_sub(took + passed));
+        }
         if n_rows > 0 {
             self.stats.decode_ns += took;
             self.stats.steps += 1;
@@ -6256,7 +6269,8 @@ impl<B: ModelStep> Sched<B> {
         let prompt: usize = self.active.iter().filter(|s| s.prefilling).map(|s| s.tokens.len().saturating_sub(s.done)).sum();
         let prompt = prompt.min(self.be.chunk().saturating_sub(n));
         let beside = if prompt > 0 { self.ahead.pass(prompt).map_or(0.0, |t| (t - self.pace.of(n)).max(0.0)) } else { 0.0 };
-        let time = |rows: usize, depth: usize| beside + self.pace.of(rows) + self.heads_pace.of(depth, self.pace.of(n));
+        // (the host's part of a round is the same however many guesses it has: where it is long, more of them pay)
+        let time = |rows: usize, depth: usize| beside + self.heads_pace.host() + self.pace.of(rows) + self.heads_pace.of(depth, self.pace.of(n));
         let room = self.be.draft_rows(n, false).saturating_sub(n).min(self.be.chunk().saturating_sub(n));
         let (free, asks) = (crate::draft::ahead(&gains, usize::MAX, time), crate::draft::ahead(&gains, room, time));
         let ids: Vec<u64> = next.iter().map(|s| s.id).collect();
@@ -6335,6 +6349,7 @@ impl<B: ModelStep> Sched<B> {
         let lost = self.be.follow_lost();
         let ns = t.elapsed().as_nanos() as u64;
         self.stats.follow_ns += ns;
+        self.passed = ns;
         if self.trace {
             let rows: usize = seqs.iter().map(|q| q.next.len()).sum();
             let read: usize = seqs.iter().filter(|q| q.next.len() > 1 + self.heads).map(|q| q.next.len()).sum();
@@ -8147,8 +8162,8 @@ pub(crate) mod tests {
     }
 
     /// A draft head beside steps launched ahead. A few plain steps are timed first, launched before the ones before them land, and the head reads their rows after the last: every row once and in order.
-    /// A head that falls behind plain steps is left: the sequences that run have plain steps launched ahead from then on, and it reads nothing of a request that comes later. The replies are the ones
-    /// with none, always.
+    /// A head that falls behind plain steps is left: the sequences that run have plain steps launched ahead from then on. A request that then comes alone has it from its prompt on, for it was left with
+    /// four; of four that come later it reads no more once they run in one step. The replies are the ones with none, always.
     #[test]
     fn a_draft_head_that_falls_behind_plain_steps_is_left() {
         for (known, overlap) in [(None, true), (None, false), (Some(1.0), true), (Some(1.0), false), (Some(1e15), true)] {
@@ -8162,19 +8177,31 @@ pub(crate) mod tests {
                 // (rows that cost nothing: by a made-up model's own times its guesses may be worth nothing for so long that the head stops reading)
                 (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
             }
-            let ps: Vec<Vec<u32>> = (0..5).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+            let ps: Vec<Vec<u32>> = (0..9).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
             let mut rx: Vec<_> = ps[..4].iter().map(|p| add(&mut s, p.clone(), 100).0).collect();
             run(&mut s);
             let read: usize = s.be.follows.iter().sum();
-            rx.push(add(&mut s, ps[4].clone(), 100).0);
-            run(&mut s);
+            let left = [1, 4].map(|users| !s.worth.on(users));
+            // (one that comes alone, then four at once again)
+            let [alone, four] = [4..5, 5..9].map(|some| {
+                let before: usize = s.be.follows.iter().sum();
+                rx.extend(ps[some].iter().map(|p| add(&mut s, p.clone(), 100).0));
+                run(&mut s);
+                s.be.follows.iter().sum::<usize>() - before
+            });
             for (k, r) in rx.iter().enumerate() {
                 assert_eq!(collect(r), (echoed(&ps[k], 100), Finish::Length), "request {k}, a plain round's time {known:?}, launched ahead {overlap}");
             }
             let every: usize = ps[..4].iter().map(|p| p.len() + 99).sum();
             match known {
                 Some(ns) if ns < 2.0 => {
-                    assert!(read < every && s.be.follows.iter().sum::<usize>() == read && !s.worth.on(), "{read} of {every} rows read");
+                    assert!(read < every && left == [false, true], "{read} of {every} rows read, left with one and with four: {left:?}");
+                    // (of the four that come later the first two are the head's until they run in a step of four: their prompts and little more)
+                    let later: usize = ps[5..].iter().map(|p| p.len() + 99).sum();
+                    assert!(
+                        alone >= ps[4].len() && 4 * four < later && !s.worth.on(4),
+                        "{alone} rows read of the request alone, {four} of the {later} of four"
+                    );
                     assert_eq!(s.be.ahead > 100, overlap, "{} steps launched ahead", s.be.ahead);
                 }
                 Some(_) => assert_eq!((read, s.be.ahead), (every, 0)),

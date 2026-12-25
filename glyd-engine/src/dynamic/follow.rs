@@ -21,7 +21,7 @@
 //! A draft model with no keys of its own, whose attentions read the model's rings (`head::reads_rings`), follows the sequences in the same rounds. A pass of it is a row a sequence, the last one kept: it
 //! goes on from the model's state there and the token after it, its query stands at that token's place and reads the keys up to the row before. Every further guess of the round is asked at the same
 //! place, over the same keys, from the state the pass before left. So a prompt costs it nothing, a row it did not see leaves no hole, and no block has to be there for its guesses.
-use super::{head, op_rides, pools_ride, rides, rows, unverifiable_op, Draft, Dyn, ModelDesc, MtpFront, Op, Slot, SLOTS};
+use super::{head, op_rides, pools_ride, rides, rows, unverifiable_op, Draft, Dyn, LogitRows, ModelDesc, MtpFront, Op, Slot, SLOTS};
 use crate::dev::{copy_d2d_async, Buf};
 use crate::ffi::{err, Error, Result};
 use crate::gpu_ops::GpuOps;
@@ -247,7 +247,7 @@ impl Dyn {
 
     /// The most guesses that ride in a step of `users` sequences: as many as a plan has places for (`plan::head_places`; a development build's GLYD_ENGINE_GUESS_PLACES says how many), or all the head
     /// makes where they are fewer.
-    pub(super) fn head_beside(&self, users: usize) -> usize {
+    pub(crate) fn head_beside(&self, users: usize) -> usize {
         let places = crate::tune!("GLYD_ENGINE_GUESS_PLACES").and_then(|v| v.parse().ok()).unwrap_or(crate::plan::head_places(users));
         places.min(users * self.head_guesses_most())
     }
@@ -265,7 +265,7 @@ impl Dyn {
         self.draft_workspace(rows)?;
         let Some(dr) = self.draft.as_mut() else { return err("room to follow several sequences for an engine without a draft head") };
         if dr.p.tok.bytes < 4 * rows {
-            dr.p.logits = Buf::new(dr.p.d.vocab * rows * 2)?;
+            dr.p.logits = LogitRows::new(dr.p.d.vocab, rows)?;
             (dr.p.tok, dr.p.val) = (Buf::zeroed(4 * rows)?, Buf::zeroed(4 * rows)?);
         }
         if head::reads_rings(&dr.p.d) {
@@ -343,6 +343,15 @@ impl Dyn {
         // SAFETY: the embedding's pack; ids holds one id (0, a row of it), the slot a chunk's rows of the hidden width.
         let ok = unsafe { self.lib.rows(&e, q.ids.ptr, 1, self.big.slot(Slot::X), self.dev.stream) }.is_ok() && self.dev.sync().is_ok();
         Ok(ok.then_some(q))
+    }
+
+    /// A draft head's logits made anew with room for `rows` rows, and nothing else of it: what a room of the wrong size does is a check's.
+    #[cfg(feature = "dev")]
+    pub(crate) fn head_logits_for(&mut self, rows: usize) -> Result<()> {
+        self.dev.sync()?;
+        let Some(dr) = self.draft.as_mut() else { return err("a draft head's room for an engine without one") };
+        dr.p.logits = LogitRows::new(dr.p.d.vocab, rows)?;
+        Ok(())
     }
 
     /// Every pass of a head that is to follow a scheduler's sequences runs its rows whole (`head_whole`).
@@ -481,7 +490,15 @@ impl Dyn {
             let host = (q.host.ptr as *mut u8).add(q.src.bytes);
             std::ptr::copy_nonoverlapping(draws.as_ptr() as *const u8, host, bytes);
             crate::dev::copy_h2d_async(q.draws.ptr, host as *const _, bytes, self.dev.stream)?;
-            self.kern.draw_rows(self.dev.stream, self.big.logits.ptr, self.big.d.vocab, q.draws.ptr, draws.len(), self.big.val.ptr, self.big.tok.ptr)?;
+            self.kern.draw_rows(
+                self.dev.stream,
+                self.big.logits.at(0, rows)?,
+                self.big.d.vocab,
+                q.draws.ptr,
+                draws.len(),
+                self.big.val.ptr,
+                self.big.tok.ptr,
+            )?;
         }
         Ok(true)
     }
@@ -815,7 +832,12 @@ impl Dyn {
             let (users, k) = (self.seqs.len(), self.head_guesses_most());
             let whom = if self.follows_one() { "the sequence that runs alone".to_string() } else { format!("{users} sequences") };
             let what = if dr.head.is_some() { "the model's draft head" } else { "the draft model" };
-            format!("{what} follows {whom}, at most {k} guesses each, {:.2} GiB of weights", gib(dr.p.bytes()))
+            // (what a step has, not what it was planned to: past the rows that keep their own bits a model without experts guesses nothing)
+            let rows = (users > 1 && !self.follows_one()).then(|| match ModelStep::draft_rows(self, users, false).saturating_sub(users) {
+                0 => format!(", none in a step of all {users}"),
+                n => format!(", {n} in all in a step of all {users}"),
+            });
+            format!("{what} follows {whom}, at most {k} guesses each{}, {:.2} GiB of weights", rows.unwrap_or_default(), gib(dr.p.bytes()))
         });
         match (head, places) {
             (Some(h), Some(p)) => Some(format!("{h}; {p}")),

@@ -650,7 +650,7 @@ impl CbMoe {
         k.rows.run(s, &Rows::gate(lists::SILU_PRODUCT_GATE_ROUNDED, cs.sgu.ptr, cs.sact.ptr, n as u32, si as i32))?;
         launch!(k.i8bf16, [((H * si / 4) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sh.dn_q.ptr, sh.dn_s.ptr, cs.sw.ptr, H as i32, si as i32, H as i32, si as i32)?;
         e.gemm(cs.sact.ptr, cs.sw.ptr, dst, n as i32, H as i32, si as i32)?;
-        launch!(k.small, [n as u32, 1, 1], [256, 1, 1], s; h, H as i32, sh.gate.ptr, cs.slog.ptr, 1i32, 1i32, H as i32)?;
+        launch!(k.small, [n as u32, 1, 1], [256, 1, 1], s; h, H as i32, sh.gate.ptr, cs.slog.ptr, 1i32, 1i32, H as i32, 0i32)?;
         launch!(k.gate_rows, [((n * H) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; dst, cs.slog.ptr, n as i32, H as i32)
     }
 

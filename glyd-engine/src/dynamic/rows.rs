@@ -1343,9 +1343,9 @@ impl StepRoom {
         }
     }
 
-    /// The bf16 logits of `rows` rows.
+    /// The logits of `rows` rows, floats.
     pub(crate) fn logits(vocab: usize, rows: usize) -> usize {
-        vocab * rows * 2
+        super::LogitRows::bytes_of(vocab, rows)
     }
 
     /// The parts kernel's partial sums of `rows` rows of (heads, head width).
@@ -1973,7 +1973,7 @@ impl Dyn {
     pub(crate) fn step_room(&self, users: usize) -> [(u64, u64); 2] {
         let (d, pages) = (StepRoom::of(&self.big.d, self.chunk), self.lossless.is_some());
         let decode = self.ldec.as_ref().map_or(0, |l| l.bytes()) + self.lossless.as_ref().map_or(0, |l| l.decode_bytes());
-        let rows = self.big.logits.bytes + self.part.bytes + decode + self.procg.as_ref().map_or(0, crate::kern::ProcGpu::bytes);
+        let rows = self.big.logits.bytes() + self.part.bytes + decode + self.procg.as_ref().map_or(0, crate::kern::ProcGpu::bytes);
         let held = crate::conv::Gen::held(self).map_or(0, |h| h.weights + h.kv + h.state);
         let splits = self.ldec.as_ref().map_or(1, |l| l.splits);
         let live = crate::dev::held_now().0.saturating_sub(held);
@@ -1992,7 +1992,7 @@ impl Dyn {
         let [(rows, _), _] = self.step_room(users);
         // (a head that follows one sequence: the room its guesses are checked and gone back in, and the attention's parts of such a pass, which a plan counts among a step's buffers)
         let verify = if self.follows_one() { self.verify.as_ref().map_or(0, super::Verify::bytes) + self.vpart.as_ref().map_or(0, |b| b.bytes) } else { 0 };
-        let made = dr.p.slots.iter().map(|b| b.bytes).sum::<usize>() + dr.p.logits.bytes + f.held() + verify;
+        let made = dr.p.slots.iter().map(|b| b.bytes).sum::<usize>() + dr.p.logits.bytes() + f.held() + verify;
         let round = if self.follows_one() { steps.round } else { 0 };
         let counted = steps.rows_bytes(step_rows(users, Some(steps.guesses)), steps.splits(self.ctx), false) + round;
         Some((made as u64 + rows, HeadRoom::of(&dr.p.d, &self.big.d, self.chunk).bytes(users, self.ctx) + counted))
@@ -2763,6 +2763,11 @@ impl Dyn {
         while at < total {
             let n = self.chunk.min(total - at);
             let chunk = &tokens[at..at + n];
+            // (this pass's room: a sliding window's blocks are the window behind the newest token, so the room asked for the whole input is the first passes' alone, and the
+            // passes after it need theirs as the window moves on)
+            if !ModelStep::grow(self, slot as i32, self.n + n)? {
+                return err(format!("the cache has no room for an input of {total} tokens"));
+            }
             self.host_before(&[(slot, self.n, n)])?;
             let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
             self.dev.sync()?;
@@ -3246,10 +3251,8 @@ impl Dyn {
         let guesses = match &self.lookup {
             // (guesses checked in one sequence's verify pass)
             _ if follows && !super::rides(&self.big.d) => Some(Guesses::Alone),
-            // (where such a step's rows are each their own pass's, or no step's are)
-            _ if follows => {
-                Some(Guesses::ByHead { beside: self.head_beside(users), most: if self.rows_exact() { self.exact_rows_most() } else { usize::MAX } })
-            }
+            // (as many as `draft_rows` lets a step have, by the one rule: a head with fewer rows than places is served and guesses nothing with many users)
+            _ if follows => Some(Guesses::ByHead { beside: self.head_beside(users), most: guessed_rows(true, self.has_experts(), self.exact_rows_most()) }),
             d => d.as_ref().map(|d| if d.looks_up().is_some() { Guesses::of(&self.big.d, self.exact_rows_most()) } else { Guesses::Alone }),
         };
         let head = step_rows(users, guesses).min(self.chunk.min(64));
@@ -3476,15 +3479,25 @@ fn drafted_rows(most: usize) -> usize {
     N.get_or_init(|| crate::tune!("GLYD_ENGINE_DRAFT_ROWS").and_then(|v| v.parse().ok())).unwrap_or(most)
 }
 
+/// The most rows of a step in which guesses ride, by who guesses (`followed`: the model's own draft head) and whether the description has experts: `exact`, those that keep their bits
+/// (`Dyn::exact_rows_most`); all there is room for with a head beside experts, whether such a model's steps of `exact` rows keep their bits or not. The rows a server makes room for and those a step
+/// takes go by this both. (Where every reply is held to the bits of the reply alone no head follows the steps: `Dyn::head_follows`.)
+fn guessed_rows(followed: bool, experts: bool, exact: usize) -> usize {
+    if followed && experts {
+        usize::MAX
+    } else {
+        exact
+    }
+}
+
 /// The most rows a step of `rows` sequences that decode has with their guesses, where the head has room for `head`; `prompt`: it reads a prompt's chunk too. `followed`: the model's own draft head makes the
 /// guesses; `experts`, `rewinds`: the description has experts, or states that a round of `draft` goes back in; `exact`: `Dyn::exact_rows_most`.
 /// One sequence alone drafts by itself where it can (`draft`), but no head that follows the steps does: its guesses have only the step's rows to run in, one sequence's too. And beside experts such a head
 /// has all the room there is: past `exact` rows a reply may part from the one with no guesses where two tokens are nearly as likely, as it may beside as many other requests.
 fn rows_with_guesses((rows, prompt): (usize, bool), head: usize, followed: bool, experts: bool, rewinds: bool, exact: usize) -> usize {
     match (prompt, rows) {
-        _ if followed && experts => head,
         (false, 1) if !followed && (experts || rewinds) => 0,
-        (false, n) if n <= exact => head.min(drafted_rows(exact)),
+        (false, n) if n <= exact => head.min(drafted_rows(guessed_rows(followed, experts, exact))),
         _ => head,
     }
 }
@@ -3904,7 +3917,7 @@ impl Dyn {
             // head's logits, val and tok hold the step's `asked` rows of the vocabulary, written by the work queued before.
             unsafe {
                 crate::dev::copy_h2d_async(lanes.draws.ptr, lane.draws.ptr as *const _, DRAW_BYTES * draws.len(), s)?;
-                self.kern.draw_rows(s, self.big.logits.ptr, self.big.d.vocab, lanes.draws.ptr, draws.len(), self.big.val.ptr, self.big.tok.ptr)?;
+                self.kern.draw_rows(s, self.big.logits.at(0, asked)?, self.big.d.vocab, lanes.draws.ptr, draws.len(), self.big.val.ptr, self.big.tok.ptr)?;
             }
         }
         // SAFETY: the head's tok and val hold `asked` rows (written by this step's head); the lane's pinned room holds `head` of each, read after its event.
@@ -4078,7 +4091,7 @@ impl Dyn {
         // tokens, then from 4 TOPK cap on the logits, read after the stream has run the copies; the rows' staging was read by a copy the stream has run, and the rows it made
         // read by work it has run (a step's candidates are made once its step before landed).
         unsafe {
-            self.kern.topk_rows(s, self.big.logits.ptr, v as i32, n as u32, tok, val)?;
+            self.kern.topk_rows(s, self.big.logits.at(0, n)?, v as i32, n as u32, tok, val)?;
             if !resolved.is_empty() {
                 // (the rows' own candidates copied first, then those of the rows the draws see made over them; where the room for those cannot be had, the rows' own stay, and
                 // the draws read the rows)
@@ -4088,7 +4101,7 @@ impl Dyn {
                 self.cands.raw_rows = n;
                 let g = self.procg.get_or_insert_with(|| crate::kern::ProcGpu::new(v));
                 let rows: Vec<(usize, &crate::sampler::Resolved)> = resolved.iter().map(|(r, x)| (*r, x)).collect();
-                match g.queue(&self.kern, &self.dev, &rows, self.big.logits.ptr, tok, val) {
+                match g.queue(&self.kern, &self.dev, &rows, self.big.logits.at(0, n)?, tok, val) {
                     Ok(()) => resolved.iter().for_each(|(r, _)| self.cands.procd[*r] = true),
                     Err(e) => {
                         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4104,16 +4117,15 @@ impl Dyn {
         Ok(())
     }
 
-    /// The device address of head row `row`'s row for its draw's totals, bins and tokens, of that row's largest (f32), and whether it is the row the draw sees (floats): that row where
-    /// the step's candidates were made of it (`ProcGpu`; its largest its first candidate), else the model's (bf16; the head's own largest). None where the row the draw sees is gone.
-    fn sum_row(&self, row: usize) -> Option<(u64, u64, bool)> {
-        let v = self.big.d.vocab;
+    /// The device address of head row `row`'s row for its draw's totals, bins and tokens, of that row's largest (f32), that row being the one the draw sees where
+    /// the step's candidates were made of it (`ProcGpu`; its largest its first candidate), else the model's (the head's own largest). None where the row the draw sees is gone.
+    fn sum_row(&self, row: usize) -> Option<(u64, u64)> {
         if self.cands.procd(row) {
             let w = self.procg.as_ref()?.row_of(row)?;
             let val = self.cands.bufs.as_ref()?.1.ptr;
-            return Some((w, val + (4 * crate::kern::TOPK * row) as u64, true));
+            return Some((w, val + (4 * crate::kern::TOPK * row) as u64));
         }
-        Some((self.big.logits.ptr + (row * v * 2) as u64, self.big.val.ptr + (4 * row) as u64, false))
+        Some((self.big.logits.at(row, 1).ok()?, self.big.val.ptr + (4 * row) as u64))
     }
 
     /// Head row `row`'s sum `a` queued at `out` (8 bytes): a draw's total of the row it sees (`Kern::draw_total`), or the model's row's sum of exponentials at temperature 1 (f64).
@@ -4122,14 +4134,12 @@ impl Dyn {
         let (v, s) = (self.big.d.vocab, self.dev.stream);
         match a {
             Some(Sum::Total(t)) => {
-                let Some((w, maxv, f32)) = self.sum_row(row) else { return Ok(()) };
-                // SAFETY: head row `row`'s row (v bf16 logits, or the v floats its draw sees) and its largest (f32); one u64 at `out`.
-                unsafe { self.kern.draw_total(s, w, f32, v, 1, maxv, t, out) }
+                let Some((w, maxv)) = self.sum_row(row) else { return Ok(()) };
+                // SAFETY: head row `row`'s row (its v floats) and its largest (f32); one u64 at `out`.
+                unsafe { self.kern.draw_total(s, w, v, 1, maxv, t, out) }
             }
-            // SAFETY: the model's head row `row` (v bf16 logits) and its largest (the head's); one f64 at `out`.
-            Some(Sum::Lse) => unsafe {
-                self.kern.exp_sum_rows(s, self.big.logits.ptr + (row * v * 2) as u64, v as i32, 1, self.big.val.ptr + (4 * row) as u64, 1.0, out)
-            },
+            // SAFETY: the model's head row `row` (v logits) and its largest (the head's); one f64 at `out`.
+            Some(Sum::Lse) => unsafe { self.kern.exp_sum_rows(s, self.big.logits.at(row, 1)?, v as i32, 1, self.big.val.ptr + (4 * row) as u64, 1.0, out) },
             _ => Ok(()),
         }
     }
@@ -4181,10 +4191,10 @@ impl Dyn {
                 return Ok(Some(w));
             }
         }
-        let Some((w, maxv, f32)) = self.sum_row(row) else { return Ok(None) };
+        let Some((w, maxv)) = self.sum_row(row) else { return Ok(None) };
         let out = self.query_room()?;
         // SAFETY: as `queue_sum`; one u64 at `out`, read after the synchronize.
-        unsafe { self.kern.draw_total(self.dev.stream, w, f32, self.big.d.vocab, 1, maxv, temperature, out)? };
+        unsafe { self.kern.draw_total(self.dev.stream, w, self.big.d.vocab, 1, maxv, temperature, out)? };
         self.dev.sync()?;
         let mut t = [0u64; 1];
         // SAFETY: device memory this engine made and the stream wrote (synchronized above), of the size read.
@@ -4197,10 +4207,10 @@ impl Dyn {
         if !self.row_queryable(row) {
             return Ok(None);
         }
-        let Some((w, _, f32)) = self.sum_row(row) else { return Ok(None) };
+        let Some((w, _)) = self.sum_row(row) else { return Ok(None) };
         let out = self.query_room()?;
-        // SAFETY: the row (v bf16 logits, or the v floats its draw sees); DRAW_BINS_BYTES at `out`, read after the synchronize.
-        unsafe { self.kern.draw_bins(self.dev.stream, w, f32, self.big.d.vocab, q, out)? };
+        // SAFETY: the row (its v floats); DRAW_BINS_BYTES at `out`, read after the synchronize.
+        unsafe { self.kern.draw_bins(self.dev.stream, w, self.big.d.vocab, q, out)? };
         self.dev.sync()?;
         let mut words = vec![0u32; crate::kern::DRAW_BINS_BYTES / 4];
         // SAFETY: device memory this engine made and the stream wrote (synchronized above), of the size read.
@@ -4214,11 +4224,11 @@ impl Dyn {
         if !self.row_queryable(row) {
             return Ok(None);
         }
-        let Some((w, _, f32)) = self.sum_row(row) else { return Ok(None) };
+        let Some((w, _)) = self.sum_row(row) else { return Ok(None) };
         let out = self.query_room()?;
         let (n, tok, val) = (out, out + 4, out + 4 + 4 * cap as u64);
         // SAFETY: the row; a count, `cap` tokens and logits at `out` (its room holds them), read after the synchronize.
-        unsafe { self.kern.draw_tokens(self.dev.stream, w, f32, self.big.d.vocab, q, cap, n, tok, val)? };
+        unsafe { self.kern.draw_tokens(self.dev.stream, w, self.big.d.vocab, q, cap, n, tok, val)? };
         self.dev.sync()?;
         let mut k = [0u32; 1];
         // SAFETY: device memory this engine made and the stream wrote (synchronized above), of the size read.
@@ -4249,16 +4259,16 @@ impl Dyn {
         }
         let raw = self.cands.raw.as_ref().expect("made above").ptr as *mut u8;
         let (s, at) = (self.dev.stream, 4 * TOPK * row);
-        // SAFETY: head row `row` (v bf16 logits) and its TOPK candidates' room; the pinned rooms' row `row`, read after the synchronize; no work queued reads W.
+        // SAFETY: head row `row` (v logits) and its TOPK candidates' room; the pinned rooms' row `row`, read after the synchronize; no work queued reads W.
         unsafe {
-            self.kern.topk_rows(s, self.big.logits.ptr + (row * v * 2) as u64, v as i32, 1, tok + at as u64, val + at as u64)?;
+            self.kern.topk_rows(s, self.big.logits.at(row, 1)?, v as i32, 1, tok + at as u64, val + at as u64)?;
             crate::dev::copy_d2h_async(raw.add(at) as *mut _, tok + at as u64, 4 * TOPK, s)?;
             crate::dev::copy_d2h_async(raw.add(4 * TOPK * cap + at) as *mut _, val + at as u64, 4 * TOPK, s)?;
             let procd = match res {
                 Some(r) => self
                     .procg
                     .get_or_insert_with(|| crate::kern::ProcGpu::new(v))
-                    .queue(&self.kern, &self.dev, &[(row, r)], self.big.logits.ptr, tok, val)
+                    .queue(&self.kern, &self.dev, &[(row, r)], self.big.logits.at(0, row + 1)?, tok, val)
                     .is_ok(),
                 None => false,
             };
@@ -4283,8 +4293,8 @@ impl Dyn {
             return Ok(None);
         }
         let out = self.query_room()?;
-        let (w, maxv) = (self.big.logits.ptr + (row * v * 2) as u64, self.big.val.ptr + (4 * row) as u64);
-        // SAFETY: the step's head row `row` (v bf16 logits) and its largest (f32); one f64 out; read after the synchronize.
+        let (w, maxv) = (self.big.logits.at(row, 1)?, self.big.val.ptr + (4 * row) as u64);
+        // SAFETY: the step's head row `row` (v logits) and its largest (f32); one f64 out; read after the synchronize.
         unsafe { self.kern.exp_sum_rows(self.dev.stream, w, v as i32, 1, maxv, temperature, out)? };
         self.dev.sync()?;
         let mut m = [0f64; 1];
@@ -4314,10 +4324,10 @@ impl Dyn {
     /// the rows below it: `decode_rows`). Every sum, candidate and log-probability of a row is then of its own (a row's largest left behind gave rows past the first another
     /// row's largest: their served log-probabilities were not their own).
     pub(super) fn move_head_rows(&self, at: usize, n: usize) -> Result<()> {
-        let w = self.big.d.vocab * 2;
+        let (from, to) = (self.big.logits.at(0, n)?, self.big.logits.at(at, n)?);
         // SAFETY: the head's logits, tokens and largest hold head_room rows, at + n of them at most (the step's rows); the rows moved do not reach their place.
         unsafe {
-            copy_d2d_async(self.big.logits.ptr + (at * w) as u64, self.big.logits.ptr, n * w, self.dev.stream)?;
+            copy_d2d_async(to, from, StepRoom::logits(self.big.d.vocab, n), self.dev.stream)?;
             copy_d2d_async(self.big.tok.ptr + (4 * at) as u64, self.big.tok.ptr, 4 * n, self.dev.stream)?;
             copy_d2d_async(self.big.val.ptr + (4 * at) as u64, self.big.val.ptr, 4 * n, self.dev.stream)?;
         }
@@ -4829,9 +4839,9 @@ impl ModelStep for Dyn {
         self.rows_readable()?;
         self.dev.sync()?;
         let v = self.big.d.vocab;
-        let mut words = vec![0u16; v];
-        self.big.logits.read(row * v * 2, &mut words)?;
-        Ok(words.into_iter().map(|w| f32::from_bits((w as u32) << 16)).collect())
+        let mut out = vec![0f32; v];
+        self.big.logits.read(row, &mut out)?;
+        Ok(out)
     }
     fn gather(&mut self, row: usize, tokens: &[u32]) -> Result<Vec<(u32, f32)>> {
         self.rows_readable()?;
@@ -4843,9 +4853,9 @@ impl ModelStep for Dyn {
         let idx: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
         let (ib, ob) = (Buf::new(idx.len() * 4)?, Buf::new(idx.len() * 4)?);
         ib.write(0, &idx)?;
-        // SAFETY: the step's logits rows of v bf16 each (row is one of them, as `logits` reads it); idx holds n tokens below v, out room for n f32; the
+        // SAFETY: the step's logits rows of v floats each (row is one of them, as `logits` reads it); idx holds n tokens below v, out room for n f32; the
         // stream is synchronized before out is read.
-        unsafe { self.kern.gather_row(self.dev.stream, self.big.logits.ptr, v, row, ib.ptr, idx.len(), ob.ptr)? };
+        unsafe { self.kern.gather_row(self.dev.stream, self.big.logits.at(row, 1)?, ib.ptr, idx.len(), ob.ptr)? };
         self.dev.sync()?;
         let mut vals = vec![0f32; idx.len()];
         ob.read(0, &mut vals)?;
@@ -5670,6 +5680,12 @@ mod step_room_tests {
         let head = |users: usize, most| step_rows(users, Some(Guesses::ByHead { most, beside: crate::plan::head_places(users) }));
         assert_eq!([1, 4, 8, 16, 32].map(|u| head(u, usize::MAX)), [4, 16, 24, 32, 64]);
         assert_eq!([1, 8, 32].map(|u| head(u, 16)), [4, 16, 32]);
+        // (as a server makes them, and what a step of all its users has of them for guesses: beside experts a row for every place the plan keeps, at any number of users)
+        let guesses = |users: usize, experts| {
+            rows_with_guesses((users, false), head(users, guessed_rows(true, experts, EXACT_ROWS)), true, experts, true, EXACT_ROWS) - users
+        };
+        assert_eq!([1, 4, 8, 16, 32].map(|u| guesses(u, true)), [1, 4, 8, 16, 32].map(crate::plan::head_places));
+        assert_eq!([1, 4, 8, 16].map(|u| guesses(u, false)), [3, 12, 8, 0]);
     }
 }
 

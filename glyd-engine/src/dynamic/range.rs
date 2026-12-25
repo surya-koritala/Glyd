@@ -40,7 +40,7 @@ const ID_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123
 
 // ---- frames -------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-/// One frame: a JSON head and a raw body (tensors as bytes: bf16 words, little-endian, row-major; nothing in most frames).
+/// One frame: a JSON head and a raw body (tensors as bytes, little-endian, row-major: bf16 words, and floats where a request asks for its logits so; nothing in most frames).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
     pub head: Value,
@@ -120,6 +120,22 @@ fn get_f32(v: &Value, k: &str) -> Option<f32> {
 /// bf16 words as bytes, little-endian, and back.
 fn words_bytes(w: &[u16]) -> Vec<u8> {
     w.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// Rows of logits as bytes: bf16 words, each rounded once, or the floats themselves (`whole`); and back, by the reply's `body.dtype`.
+fn logit_bytes(w: &[f32], whole: bool) -> Vec<u8> {
+    match whole {
+        true => w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        false => w.iter().flat_map(|&x| ((crate::runtime::reference::bf16(x).to_bits() >> 16) as u16).to_le_bytes()).collect(),
+    }
+}
+
+#[cfg(feature = "dev")]
+fn bytes_logits(r: &Frame) -> Vec<f32> {
+    match r.head.get("body").and_then(|b| get_str(b, "dtype")) {
+        Some("f32") => r.body.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect(),
+        _ => bytes_words(&r.body).into_iter().map(|w| f32::from_bits((w as u32) << 16)).collect(),
+    }
 }
 
 fn bytes_words(b: &[u8]) -> Vec<u16> {
@@ -278,7 +294,7 @@ pub(crate) trait StageEngine {
     fn rewind(&mut self, keep: usize) -> Result<()>;
     fn verify_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()>;
     fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()>;
-    fn head_out(&self, rows: usize, words: bool) -> Result<super::HeadOut>;
+    fn head_out(&self, rows: usize, whole: bool) -> Result<super::HeadOut>;
     /// The token `sm` draws from row `row` of the last pass's head, and its logit.
     fn draw(&mut self, row: usize, sm: &mut Sampler) -> Result<(u32, f32)>;
 }
@@ -324,8 +340,8 @@ impl StageEngine for Dyn {
     fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
         Dyn::stage_rows(self, tokens, at, io, head)
     }
-    fn head_out(&self, rows: usize, words: bool) -> Result<super::HeadOut> {
-        Dyn::head_out(self, rows, words)
+    fn head_out(&self, rows: usize, whole: bool) -> Result<super::HeadOut> {
+        Dyn::head_out(self, rows, whole)
     }
     fn draw(&mut self, row: usize, sm: &mut Sampler) -> Result<(u32, f32)> {
         // (drawn from what this GPU makes of the row (`sched::draw_row`: its candidates, the request's changes put on it, its weights and tokens by range), as one GPU's
@@ -420,8 +436,8 @@ impl<E: StageEngine> StageEngine for Residual<E> {
     fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
         self.around(io, |e, io| e.stage_rows(tokens, at, io, head))
     }
-    fn head_out(&self, rows: usize, words: bool) -> Result<super::HeadOut> {
-        self.e.head_out(rows, words)
+    fn head_out(&self, rows: usize, whole: bool) -> Result<super::HeadOut> {
+        self.e.head_out(rows, whole)
     }
     fn draw(&mut self, row: usize, sm: &mut Sampler) -> Result<(u32, f32)> {
         self.e.draw(row, sm)
@@ -671,7 +687,7 @@ impl Setup {
             } else {
                 "the boundary tensors of the stage before"
             })),
-            ("out", text(if self.st.last { "the token (greedy, or drawn where sampling is asked) and its logit; the greedy token of each of the last head_rows rows; their bf16 logits [rows, vocab] as the body where asked" } else { "the boundary tensors for the stage after" })),
+            ("out", text(if self.st.last { "the token (greedy, or drawn where sampling is asked) and its logit; the greedy token of each of the last head_rows rows; their logits [rows, vocab] as the body where asked, bf16 (logits true) or f32 (logits \"f32\")" } else { "the boundary tensors for the stage after" })),
             ("positions", text("explicit: position_start of each chunk; row i is position_start + i; the stage holds the rotary tables and applies them itself")),
         ])
     }
@@ -993,7 +1009,7 @@ fn setup_of(a: &Args) -> Result<Setup> {
         .checked_mul(bytes_per_row)
         .filter(|&b| b <= MAX_BODY)
         .ok_or_else(|| Error(format!("--chunk {}: a chunk's boundary takes more than a frame's {MAX_BODY} bytes ({bytes_per_row} a row)", o.chunk)))?;
-    let max_body = chunk_bytes.max(model.desc.vocab.saturating_mul(2).saturating_mul(head_rows)).min(MAX_BODY);
+    let max_body = chunk_bytes.max(model.desc.vocab.saturating_mul(4).saturating_mul(head_rows)).min(MAX_BODY);
     let tokens_in = !METAL && !st.first && super::reads_tokens(&model.desc, st.layers);
     // (on a Mac a release runs as stored, the lossless level as `glyd run` holds it on the Apple GPU; a save at its own level)
     let level = match (METAL, layout, dir.join("glyd.json").exists()) {
@@ -1490,7 +1506,9 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             if !head {
                 return Ok((pairs, Vec::new()));
             }
-            let logits = get_bool(&f.head, "logits").unwrap_or(false);
+            // (true: rounded to bf16, half the bytes; "f32": as the head left them)
+            let floats = get_str(&f.head, "logits") == Some("f32");
+            let logits = floats || get_bool(&f.head, "logits").unwrap_or(false);
             let (picks, w) = match e.head_out(rows, logits) {
                 Ok(x) => x,
                 Err(x) => {
@@ -1519,17 +1537,18 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 pairs.push(("tokens", list(picks.iter().map(|p| num(p.0)))));
             }
             if logits {
+                let bytes = logit_bytes(&w, floats);
                 pairs.push((
                     "body",
                     obj(vec![
                         ("what", text("logits")),
-                        ("dtype", text("bf16")),
+                        ("dtype", text(if floats { "f32" } else { "bf16" })),
                         ("rows", num(rows)),
                         ("width", num(s.model.desc.vocab)),
-                        ("bytes", num(w.len() * 2)),
+                        ("bytes", num(bytes.len())),
                     ]),
                 ));
-                return Ok((pairs, words_bytes(&w)));
+                return Ok((pairs, bytes));
             }
             Ok((pairs, Vec::new()))
         }
@@ -1728,7 +1747,7 @@ pub fn level_name(dir: &Path, layout: Option<Layout>) -> Result<String> {
 
 // ---- rangecheck ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-/// A greedy run: the prompt in chunks, then `new` - 1 steps; each pass's token and its logits (f32 of the bf16 words), and the prompt's and a step's time (the logits' read included).
+/// A greedy run: the prompt in chunks, then `new` - 1 steps; each pass's token and its logits, and the prompt's and a step's time (the logits' read included).
 #[cfg(feature = "dev")]
 fn greedy(r: &mut Run, prompt: &[u32], new: usize) -> Result<(Vec<u32>, Vec<Vec<f32>>, f64, f64)> {
     r.reset()?;
@@ -1797,7 +1816,7 @@ fn stage_bounds(cuts: &[usize], nl: usize) -> Vec<(usize, usize)> {
 }
 
 /// A chunk through the workers in turn: the first stage's tokens, the boundary through the middle, the last stage's reply (`last`: its request's further
-/// fields; its bf16 logits come as a body where `head`).
+/// fields; its logits come as a body where `head`).
 #[cfg(feature = "dev")]
 fn chain(ws: &mut [Client], tokens: &[u32], at: usize, head: bool, last: Vec<(&str, Value)>) -> Result<Frame> {
     chain_with(ws, tokens, at, head, &[], last)
@@ -1828,7 +1847,7 @@ fn chain_with(ws: &mut [Client], tokens: &[u32], at: usize, head: bool, every: &
             // (the last stage's own `logits`, where `last` does not say: the rows' body comes back where the head ran)
             let last = last.take().unwrap_or_default();
             if !last.iter().any(|x| x.0 == "logits") {
-                pairs.push(("logits", Value::Bool(head)));
+                pairs.push(("logits", if head { text("f32") } else { Value::Bool(false) }));
             }
             pairs.extend(last);
         }
@@ -1841,11 +1860,11 @@ fn chain_with(ws: &mut [Client], tokens: &[u32], at: usize, head: bool, every: &
     err("no workers")
 }
 
-/// The last stage's token and its logits (f32 of the bf16 words, the rows one after the other).
+/// The last stage's token and its logits, the rows one after the other.
 #[cfg(feature = "dev")]
 fn picked(r: &Frame) -> Result<(u32, Vec<f32>)> {
     let tok = get_u64(&r.head, "token").ok_or_else(|| Error(format!("no token in the last stage's reply: {}", json::to_compact(&r.head))))? as u32;
-    Ok((tok, bytes_words(&r.body).into_iter().map(|w| f32::from_bits((w as u32) << 16)).collect()))
+    Ok((tok, bytes_logits(r)))
 }
 
 /// The `logit` of a last stage's reply: the model's logit of the token it gave (NaN where the reply has none).
@@ -1975,19 +1994,19 @@ fn lane_step(ws: &mut [Client], l: &mut Lane, chunk: usize, drafts: Option<(&[u3
     every.extend(l.keep.map(|x| ("keep_previous", num(x))));
     let r = chain_with(ws, &rows, l.at, true, &every, vec![("head_rows", num(hk))])?;
     let g: Vec<u32> = r.head.get("tokens").and_then(Value::as_u64s).unwrap_or_default().into_iter().map(|t| t as u32).collect();
-    let words = bytes_words(&r.body);
+    let rows_of = bytes_logits(&r);
     let took = (0..k).take_while(|&i| g.get(i) == Some(&rows[i + 1])).count();
-    if took != a || words.len() != hk * vocab {
+    if took != a || rows_of.len() != hk * vocab {
         return err(format!(
-            "drafting: the verify chunk at {}: {took} drafts kept, where the plain run's tokens give {a}: tokens {g:?}, drafts {:?}; {} logit words",
+            "drafting: the verify chunk at {}: {took} drafts kept, where the plain run's tokens give {a}: tokens {g:?}, drafts {:?}; {} logits",
             l.at,
             &rows[1..],
-            words.len()
+            rows_of.len()
         ));
     }
     for (i, &x) in g.iter().enumerate().take(a + 1) {
         l.toks.push(x);
-        l.lg.push(words[i * vocab..(i + 1) * vocab].iter().map(|&w| f32::from_bits((w as u32) << 16)).collect());
+        l.lg.push(rows_of[i * vocab..(i + 1) * vocab].to_vec());
     }
     l.seen[a] += 1;
     (l.keep, l.p0) = (Some(a + 1), l.at);
@@ -2223,7 +2242,7 @@ fn rel(got: &[f32], want: &[f32]) -> f32 {
 /// holding its own layers, the boundary bf16 rows between them), then with `--workers` one `rangeworker` process a stage through `glyd-range/1`. A
 /// random prompt of `--prompt` tokens (64), `--new` greedy tokens (16). Held: the stages give the whole model's greedy tokens, their logits within 5e-2 of
 /// the largest (the boundary rounded to bf16 where the whole model keeps it f32: printed each step); the workers give the stages' tokens, the same
-/// `logit` to the bit and the same bf16 logits. Prints the tokens a second of each. `--sessions 2`: each worker holds two sessions, and a second one,
+/// `logit` to the bit and the same logits. Prints the tokens a second of each. `--sessions 2`: each worker holds two sessions, and a second one,
 /// on the prompt reversed, is drawn by serve's sampler (`MAC_SAMPLED`) step by step between the first's steps; its tokens and each logit are the stages' in
 /// this process drawn by the same sampler, to the bit.
 #[cfg(all(feature = "dev", target_os = "macos"))]
@@ -2430,15 +2449,15 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
                     false => None,
                 };
             }
-            let (tok, words) = picked(&r)?;
-            let want: Vec<f32> = stl[i].iter().map(|&v| crate::runtime::reference::bf16(v)).collect();
+            let (tok, row) = picked(&r)?;
+            let want = &stl[i];
             let lo = logit_of(&r);
-            if tok != stt[i] || words != want || lo.to_bits() != stl[i][tok as usize].to_bits() {
+            if tok != stt[i] || row != *want || lo.to_bits() != stl[i][tok as usize].to_bits() {
                 return err(format!(
-                    "workers, token {i}: {tok} (logit {lo}) where the stages in one process gave {} ({}); the bf16 logits {}",
+                    "workers, token {i}: {tok} (logit {lo}) where the stages in one process gave {} ({}); the logits {}",
                     stt[i],
                     stl[i][stt[i] as usize],
-                    if words == want { "the same" } else { "differ" }
+                    if row == *want { "the same" } else { "differ" }
                 ));
             }
             if i + 1 < new {
@@ -2447,7 +2466,7 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
             }
         }
         println!(
-            "workers: the stages' {new} greedy tokens, each logit to the bit and the bf16 logits the same{}; {:.2} tokens a second through the pipes",
+            "workers: the stages' {new} greedy tokens, each reply's logit and every row of logits to the bit{}; {:.2} tokens a second through the pipes",
             if sessions == 2 { "; the second session's draws the same, each logit to the bit" } else { "" },
             rate(new, t)
         );
@@ -2812,7 +2831,7 @@ fn rangecheck_cuda(a: &Args) -> Result<()> {
         let want = get_u64(&req.head, "position_start").unwrap_or(0) + 1;
         if get_bool(&again.head, "ok") != Some(true)
             || get_u64(&again.head, "position_end") != Some(want)
-            || again.body.len() != vocab * 2
+            || again.body.len() != vocab * 4
             || get_u64(&st0.head, "tokens") != get_u64(&st1.head, "tokens")
         {
             return err(format!(
@@ -3105,7 +3124,7 @@ fn rangecheck_cuda(a: &Args) -> Result<()> {
         println!("workers: a sampling with a repetition penalty: refused, the session still at {at} tokens: {e}");
 
         // the head on hk rows: the prompt, then the first hk greedy tokens as one chunk; every row's token and logits the whole model's
-        if let Some((picks, words)) = &rows_ref {
+        if let Some((picks, rows_whole)) = &rows_ref {
             fresh(&mut ws)?;
             let mut at = 0;
             for ch in prompt.chunks(o.chunk) {
@@ -3115,11 +3134,11 @@ fn rangecheck_cuda(a: &Args) -> Result<()> {
             let r = chain(&mut ws, &whole.0[..hk], np, true, vec![("head_rows", num(hk))])?;
             let toks: Vec<u32> = r.head.get("tokens").and_then(Value::as_u64s).unwrap_or_default().into_iter().map(|t| t as u32).collect();
             let want: Vec<u32> = picks.iter().map(|p| p.0).collect();
-            let got = bytes_words(&r.body);
-            if toks != want || get_u64(&r.head, "token") != Some(want[hk - 1] as u64) || got != *words {
-                let d = got.iter().zip(words.iter()).position(|(x, y)| x != y);
+            let got = bytes_logits(&r);
+            if toks != want || get_u64(&r.head, "token") != Some(want[hk - 1] as u64) || got != *rows_whole {
+                let d = got.iter().zip(rows_whole.iter()).position(|(x, y)| x != y);
                 return err(format!(
-                    "head_rows {hk}: tokens {toks:?}, where the whole model gave {want:?}; {} logit words, the first different at {d:?}",
+                    "head_rows {hk}: tokens {toks:?}, where the whole model gave {want:?}; {} logits, the first different at {d:?}",
                     got.len()
                 ));
             }
@@ -3706,6 +3725,10 @@ mod tests {
         let f = reply_frame("r9", err("no"));
         assert_eq!(json::to_compact(&f.head), r#"{"id":"r9","ok":false,"error":"no"}"#);
         assert_eq!(bytes_words(&words_bytes(&[1, 0x3f80, 0xffff])), vec![1, 0x3f80, 0xffff]);
+        // logits go out rounded once to bf16 (1 + 2^-8 is halfway and goes to the even 1; a bit more goes up), or as they are
+        let row = [1.0f32, 1.00390625, 1.0039064, -2.5];
+        assert_eq!(bytes_words(&logit_bytes(&row, false)), vec![0x3f80, 0x3f80, 0x3f81, 0xc020]);
+        assert_eq!(logit_bytes(&row, true), row.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
         assert_eq!(stage_bounds(&[10, 20], 32), vec![(0, 10), (10, 20), (20, 32)]);
         assert_eq!(fmt_bytes(1234567), "1,234,567");
     }

@@ -172,7 +172,6 @@ fn host(steps: &[Step], c: &Call, r: usize, out: &mut [Vec<f32>], slack: &mut [V
                 Step::Gelu => 0.5 * u * (1.0 + (0.797_884_6 * (u + 0.044715 * u * u * u)).tanh()),
                 Step::GeluErf => (0.5 * u as f64 * (1.0 + libm::erf(u as f64 * std::f64::consts::FRAC_1_SQRT_2))) as f32,
                 Step::Relu2 => u.max(0.0) * u.max(0.0),
-                Step::Tanh => u.tanh(),
                 Step::Situ(s) => a * (u / a).tanh() * sigmoid(u) * b * (m(s, i) / b).tanh(),
                 Step::Xielu(s) => {
                     let p = &c.held[s as usize];
@@ -194,7 +193,7 @@ fn host(steps: &[Step], c: &Call, r: usize, out: &mut [Vec<f32>], slack: &mut [V
 /// Whether a list holds a step the host computes otherwise than the GPU: its library's reciprocal root, exponential, tanh and error function.
 fn near(steps: &[Step]) -> bool {
     use Step::*;
-    steps.iter().any(|s| matches!(s, Rms | RmsInTurn | Silu | SiluProduct | SiluBy(_) | Sigmoid | Gelu | GeluErf | Tanh | Situ(_) | Xielu(_)))
+    steps.iter().any(|s| matches!(s, Rms | RmsInTurn | Silu | SiluProduct | SiluBy(_) | Sigmoid | Gelu | GeluErf | Situ(_) | Xielu(_)))
 }
 
 /// Places of bf16 between two of its values.
@@ -204,7 +203,7 @@ fn places(a: u16, b: u16) -> u32 {
 }
 
 /// The lists by name, with a bit for each slot that holds one row (a weight, a scalar) for every row of the call.
-const LISTS: [(&str, StepList, u32); 33] = [
+const LISTS: [(&str, StepList, u32); 30] = [
     ("norm", lists::NORM, 0b10),
     ("norm (1 + w)", lists::NORM_PLUS_ONE, 0b10),
     ("norm, root", lists::NORM_ROOT, 0b10),
@@ -235,9 +234,6 @@ const LISTS: [(&str, StepList, u32); 33] = [
     ("silu", lists::SILU, 0),
     ("silu of the mean", lists::MEAN_SILU, 0),
     ("sigmoid gate", lists::SIGMOID_GATE, 0),
-    ("soft cap", lists::SOFT_CAP, 0),
-    ("scale, soft cap", lists::SCALE_SOFT_CAP, 0),
-    ("scale", lists::SCALE, 0),
 ];
 
 /// Lists whose calls have slots of fp32, with a bit for each of those (the gated residual's factors, the experts' sum in fp32).

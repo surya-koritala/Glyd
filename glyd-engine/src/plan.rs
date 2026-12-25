@@ -2987,8 +2987,9 @@ impl LoadPlan {
             Head::Held(h) => {
                 s += &format!("; its {} ({})", self.drafter(), gb(h.bytes));
                 if h.places > 0 {
-                    let room = if h.place > 0 { gb(h.places as u64 * h.place) } else { "in the notes".to_string() };
-                    s += &format!(", with room for {} guesses a step ({room}{})", h.places, if h.place > 0 { " of the cache" } else { "" });
+                    let (what, room) =
+                        if h.place > 0 { ("places", format!("{} of the cache", gb(h.places as u64 * h.place))) } else { ("room", "in the notes".to_string()) };
+                    s += &format!(", with {what} for up to {} guesses a step ({room})", h.places);
                 }
                 if let Some(ctx) = h.instead_of {
                     s += &format!(
@@ -6933,7 +6934,7 @@ pub mod sizing {
         /// The bytes of the rows a sequence holds beside its recurrent states, its own and its guesses' (`dynamic::notes_planned`); 0: its model has none, or an operation on them that takes no such rows.
         pub held: u64,
         /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
-        /// they save (measured on an L40S for 16 users: 0.87 times the tokens a second of plain steps with places for 8 guesses, 1.17 times with 16, where a dense model makes 1.21 and 1.39 times).
+        /// they save, where a dense model gains by them too.
         pub experts: bool,
     }
 
