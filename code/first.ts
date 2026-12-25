@@ -216,7 +216,7 @@ const program = path.join(programs, folder ?? "", windows ? "glyd-code.exe" : "g
 if (process.platform === "darwin") {
   console.log((await run(["/usr/bin/xattr", "-l", program])).said.trim() || "no mark of a download on it")
   console.log((await run(["/usr/bin/codesign", "-dv", program])).said.trim())
-  console.log((await run(["/usr/sbin/spctl", "--assess", "--type", "execute", "-vv", program])).said.trim())
+  console.log(`macOS's check of programs: ${(await run(["/usr/sbin/spctl", "--status"])).said.trim()}; of this one: ${(await run(["/usr/sbin/spctl", "--assess", "--type", "execute", "-vv", program])).said.trim()}`)
   // (as a browser would have marked it)
   const marked = path.join(root, "glyd-code")
   await copyFile(program, marked)
