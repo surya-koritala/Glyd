@@ -104,9 +104,8 @@ use self::logit_rows::LogitRows;
 use crate::dev::{copy_d2d_async, copy_d2h_async, copy_h2d_async, Buf, Dev, Ev, Graph, Pinned};
 use crate::dynamic::experts::MoeBlock;
 use crate::ffi::{err, Error, Lib, Result};
-use crate::gemma4::{rotary, EMBED_GROUPS};
+use crate::gemma4::rotary;
 use crate::gpu_ops::{Gemm, GpuOps};
-use crate::kern::embed_plan;
 use crate::kern::KernG4;
 use crate::kern::{lists, norm_threads, Kern, Rows};
 use crate::kern::{GdnWs, KernMamba2, KernShortConv, SsdWs};
@@ -2341,9 +2340,8 @@ pub struct Dyn {
     pub vc: Buf,
     /// The per-sequence states (`ModelDesc::states`), zeroed at a new sequence.
     states: Vec<Buf>,
-    scratch: Buf,
-    embed_groups: Buf,
-    embed_pairs: Buf,
+    /// The tokens of a pass whose rows `embed` reads from the packed embedding: int64, a chunk's.
+    embed_ids: Buf,
     pos: Buf,
     st: Buf,
     lse: Buf,
@@ -2351,7 +2349,7 @@ pub struct Dyn {
     pub host_sampling: bool,
     /// A decode row's attention parts (attn::SPLITS a row and query head).
     part: Buf,
-    /// Nemotron-H's chunked scan's buffers (its loader's), and the mixture-of-experts layers' scratch.
+    /// The Mamba-2 chunked scan's buffers where it runs in five launches (None: in one, which has none, or no such layer), and the mixture-of-experts layers' scratch.
     pub(crate) ssd: Option<SsdWs>,
     /// The gated delta rule's scratch for a prompt's rows.
     gdn: Option<GdnWs>,
@@ -3671,10 +3669,7 @@ impl Dyn {
         let state_bytes: Vec<usize> = d.states.iter().enumerate().map(|(i, &b)| if whole || states_used.contains(&i) { b.max(4) } else { 4 }).collect();
         let states = Buf::zeroed_parts(&state_bytes)?;
         let (heads, dmax) = heads_beside(&d, draft.as_ref().map(|x| &x.p.d));
-        let hid = d.hidden;
-        let scratch = Buf::new(64 * hid * 2)?;
-        let embed_groups = Buf::new(EMBED_GROUPS * 64 * hid * 2)?;
-        let embed_pairs = Buf::new(ch * 8)?;
+        let embed_ids = Buf::new(8 * ch)?;
         let (pos, st, lse) = (Buf::zeroed(4 * ch)?, Buf::zeroed(16)?, Buf::zeroed(4)?);
         // (and for a pass of a block draft model's whole blocks, which a round of fewer guesses has too)
         let part_rows = draft.as_ref().map_or(rows_out, |x| rows_out.max(block::pass_rows(&x.p.d, rows_out)));
@@ -3861,10 +3856,11 @@ impl Dyn {
             }
             _ => None,
         };
-        // (the Mamba-2 scan's chunked workspace, for its most heads and groups)
+        // (the Mamba-2 scan's chunked workspace, for its most heads and groups, where it runs in five launches)
         let ssd = ops()
             .filter_map(|op| if let Op::MambaScan { nh, ng, .. } = *op { Some((nh, ng)) } else { None })
             .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+            .filter(|_| !crate::kern::mamba2::one_launch(&dev))
             .map(|(nh, ng)| SsdWs::sized(nh, ng, ch))
             .transpose()?;
         // (the gated delta rule's two passes over a prompt, where this GPU takes them: their scratch, likewise)
@@ -3901,9 +3897,7 @@ impl Dyn {
             kc,
             vc,
             states,
-            scratch,
-            embed_groups,
-            embed_pairs,
+            embed_ids,
             pos,
             st,
             lse,
@@ -4494,7 +4488,6 @@ impl Dyn {
         // (a profile's first event: the embedding is timed by the pass's own first, `forward`'s; and a served step's first work, `Gaps`)
         self.mark("start")?;
         self.gap_begin()?;
-        let hid = self.big.d.hidden;
         let s = self.dev.stream;
         let x = self.big.slot(Slot::X);
         if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.big.d.vocab) {
@@ -4512,25 +4505,9 @@ impl Dyn {
             return Ok(());
         }
         let Some(e) = self.big.mats[self.big.d.embed].packed_opt().map(|p| &p.pack) else { return err("the embedding is not packed") };
-        if tokens.len() == 1 {
-            let t = tokens[0] as i64;
-            let row0 = (t / 64) * 64;
-            self.lib.unpack(e, row0, 64, self.scratch.ptr, s)?;
-            return self.kern.copy_row(s, self.scratch.ptr, (t - row0) as i32, hid as i32, x);
-        }
-        let (groups, by_batch) = embed_plan(tokens, EMBED_GROUPS);
-        let counts: Vec<usize> = by_batch.iter().map(Vec::len).collect();
-        let pairs: Vec<i32> = by_batch.iter().flatten().flat_map(|&(d, s_)| [d, s_]).collect();
-        self.embed_pairs.write(0, &pairs)?;
-        let mut done = 0usize;
-        for (b, batch) in groups.chunks(EMBED_GROUPS).enumerate() {
-            for (j, &g) in batch.iter().enumerate() {
-                self.lib.unpack(e, g * 64, 64, self.embed_groups.ptr + (j * 64 * hid * 2) as u64, s)?;
-            }
-            self.kern.copy_rows(s, self.embed_groups.ptr, self.embed_pairs.ptr + (done * 8) as u64, counts[b] as i32, hid as i32, x)?;
-            done += counts[b];
-        }
-        Ok(())
+        // (one launch, whatever the tokens are and however many; the stream was waited for before the pass's positions were written, and so before these)
+        self.embed_ids.write(0, &tokens.iter().map(|&t| t as i64).collect::<Vec<i64>>())?;
+        self.lib.rows(e, self.embed_ids.ptr, tokens.len() as i64, x, s)
     }
 
     /// The indexers' picks in the passes run between `trace_picks(true)` and `trace_picks(false)`, which returns them: for each latent attention with an
@@ -4847,6 +4824,9 @@ impl Dyn {
                 let (dtb, al, dd) = (p.small[dt_bias].ptr, p.small[a_log].ptr, p.small[d].ptr);
                 let (core, xc) = (p.slot(Slot::Core) + self.rows_before(nh * crate::kern::MAMBA2_HEAD), p.slot(Slot::Xc) + self.rows_before(cd));
                 match &self.ssd {
+                    None if self.chunked && n > 1 => {
+                        self.kmamba.scan(s, xc, cd as i32, dtr, row as i32, dtb, al, dd, st, core, n as i32, nh as i32, ng as i32, 0.0)?
+                    }
                     Some(ws) if self.chunked && n > 1 => {
                         self.kmamba.ssd(s, ws, xc, cd as i32, dtr, row as i32, dtb, al, dd, st, core, n as i32, nh as i32, ng as i32, 0.0)?
                     }

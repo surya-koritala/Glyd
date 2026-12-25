@@ -639,6 +639,10 @@ jobs:
           "$E" nhrandom "$d/model"
           echo "4 12 6" > "$d/io/toy.txt"
           seq 1 12 > "$d/io/ids.txt"
+          # (a prompt's scan, every way the kernels have it, held to the recurrence in 64 bits; its last line is a planted mistake, which it has to see. This card takes
+          # the five launches by itself, so the one launch of other cards runs here alone, and in a whole model held to its reference's logits)
+          "$E" scancheck
+          GLYD_ENGINE_SCAN=one "$E" logitscheck nemotron-puzzle --fixtures glyd-engine/tests/logits
           "$E" nhtoy "$d/model" "$d/io"
           "$E" nhoffload "$d/model" "$d/io"
           # (the puzzle: layers of 16, 24 and 12 experts. 3 and 8 places are fewer than every layer's experts; 14 hold every expert of the layer of 12
