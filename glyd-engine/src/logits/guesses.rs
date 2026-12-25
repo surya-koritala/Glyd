@@ -279,7 +279,7 @@ pub(super) fn users_looked_up(case: &str, level: &str, users: usize, tokens: usi
 }
 
 /// The random models whose draft head follows every sequence of the steps.
-pub(super) const HEAD_CASES: &[&str] = &["qwen35", "nemotron-h"];
+pub(super) const HEAD_CASES: &[&str] = &["qwen35", "nemotron-h", "qwen4x"];
 
 /// What guesses the tokens of `users_looked_up`'s replies.
 #[derive(Clone, Copy, PartialEq)]
@@ -894,7 +894,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     let bits = e.exact_rows_most();
     let (places, experts) = (if headed { e.head_beside(users) } else { 0 }, e.has_experts());
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
-    if headed && !step.head_alone() {
+    if headed {
         // (a head beside experts has a row for every guess the plan keeps a place for, in a step of all the users too; else within the rows that keep their bits)
         let (rows, due) = (step.draft_rows(users, false).saturating_sub(users), if experts { places } else { places.min(bits.saturating_sub(users)) });
         fails += (rows != due) as usize;
@@ -904,6 +904,8 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         );
     }
     let rides = headed || crate::sched::ModelStep::rides(&step).is_some();
+    // (a step that lands before the next is launched, as one that reads a table on the host by its tokens does, leaves every draw to the host)
+    let steps_draw = crate::sched::ModelStep::draws_rows(&step);
     // (the replies at once are held where every row of their steps has the bits of its own pass, those of the guesses among them: a draft head beside experts may have more rows than that,
     // `draft_rows`. One reply alone never has: a row and its guesses are few)
     let within = !headed || step.draft_rows(users, false) <= bits;
@@ -1000,7 +1002,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
             s.knowing(Vec::new());
             fails += compare(g, &format!("at once, {by}, most guesses kept, against no guess"), &told, &bare[g][1], held);
             (drafted, kept) = (drafted + s.stats.drafts[1] - before[1], kept + s.stats.drafts[2] - before[2]);
-            if (n > 0) != (g == 0) {
+            if (n > 0) != (g == 0 && steps_draw) {
                 fails += 1;
                 println!("FAIL {case}: requests that draw, {by}: {n} tokens drawn by the steps");
             }
@@ -1158,9 +1160,11 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let exact = own_bits && 64 * users <= crate::sched::PROMPTS_TOGETHER && within;
         fails += guessed_to_the_end(case, &mut e, users, k, [own_bits, exact])?;
         drop(e);
-        if let (By::Head(_), Some(dir)) = (who, dir) {
+        if let (By::Head(k), Some(dir)) = (who, dir) {
             fails +=
                 head_is_counted(case, dir, &o)? + head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)? + head_past_its_room(case, dir, &o)?;
+            fails += super::head_parts::head_parts(case, level, dir, &o, k, own_bits)?;
+            fails += super::follow_alone::guesses_as_alone(case, dir, &o)?;
         }
     }
     let (rounds, drafted, kept) = (own.0 + rode[0], own.1 + rode[1], own.2 + rode[2]);

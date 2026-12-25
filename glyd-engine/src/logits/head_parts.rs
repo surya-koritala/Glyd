@@ -1,0 +1,153 @@
+//! Parts of `usercheck CASE --draft K` of a model whose own draft head follows the sequences of the steps, for one reply at a time: what the head keeps of the plain steps of a trial, a head that often
+//! agrees with its model, and the name of the blocks that hold its keys.
+
+use super::guesses::replies_of;
+use super::{draft_model, dyn_opts, level_layout, load_drafting_dyn, load_dyn, DynOpts};
+use crate::dynamic::Dyn;
+use crate::ffi::{err, Result};
+use crate::sched::{ModelStep, Reply, Sched};
+use std::path::Path;
+
+/// All of them for the case's random model in `dir`, `k` guesses a round at most. `one_exact`: a reply alone is held to the model's own; else it is counted. How many failed.
+pub(super) fn head_parts(case: &str, level: &str, dir: &Path, o: &DynOpts, k: usize, one_exact: bool) -> Result<usize> {
+    let mut e = load_drafting_dyn(case, dir, o, k)?;
+    let vocab = e.desc().vocab as u32;
+    let prompt: Vec<u32> = (0..23).map(|i| 3 + (i * 7919 + 104_729) % (vocab - 3)).collect();
+    // (the scheduler's room, with the head's)
+    drop(sched(&mut e, 2)?);
+    let later = read_later(case, &mut e, &prompt, k)?;
+    drop(e);
+    Ok(later + head_is_named(case, level, dir, o, k)? + agreed(case, level, k, one_exact)?)
+}
+
+/// The different tokens a reply holds more than, for its guesses to be some kept and some not.
+const WORDS: usize = 8;
+
+/// A scheduler of `users` sequences on `e`.
+fn sched(e: &mut Dyn, users: usize) -> Result<Sched<&mut dyn ModelStep>> {
+    use crate::conv::Gen;
+    let Some((slots, step)) = e.as_step(users)? else { return err("no scheduler's step") };
+    Ok(Sched::new(step, slots).keeping(false))
+}
+
+/// The rows of the plain steps of a trial, which the head reads together after the last, against the same rows read as each step lands: the head's keys and values of the reply so far, byte for byte. They
+/// say which row's state was kept for which, where the guesses made from them may not (`held` counts those). The guess after them is counted too: it is made at the last of several rows of a pass, whose
+/// attention sums in another order than that of a row alone. How many failed.
+fn read_later(case: &str, e: &mut Dyn, prompt: &[u32], k: usize) -> Result<usize> {
+    use crate::sched::{Followed, Following, PrefillJob, Row};
+    let (steps, pages) = (crate::draft::HeadWorth::TRIAL, [0i32]);
+    let mut ran = |later: bool| -> Result<(Vec<Vec<u8>>, Vec<u32>, Vec<u32>)> {
+        let e: &mut Dyn = e;
+        let mut text = prompt.to_vec();
+        e.grow(0, prompt.len() + steps + k + 1)?;
+        e.following(Following::Landed);
+        let read = e.prefill_many(&[PrefillJob { pages: &pages, start: 0, tokens: prompt, last: true }])?;
+        text.extend(read.iter().flatten().map(|s| s.token));
+        e.follow(&[Followed { slot: 0, pos: 0, next: &text[1..], guesses: 1 }])?;
+        let mut guesses = Vec::new();
+        for i in 0..steps {
+            let at = prompt.len() + i;
+            e.following(if later { Following::Later } else { Following::Landed });
+            text.push(ModelStep::decode(e, &[Row::new(text[at], at, &pages)])?[0].token);
+            if !later || i + 1 == steps {
+                let from = if later { prompt.len() } else { at };
+                guesses = e.follow(&[Followed { slot: 0, pos: from, next: &text[from + 1..], guesses: if i + 1 == steps { k } else { 1 } }])?.remove(0);
+            }
+        }
+        let keys = e.head_kv(0, prompt.len() + steps)?;
+        e.following(Following::Not);
+        e.release(&pages)?;
+        Ok((keys, guesses, text))
+    };
+    // (these first: a row they left out would find its bytes there already, written by the others)
+    let after = ran(true)?;
+    let each = ran(false)?;
+    let apart: Vec<usize> = (0..each.0.len()).filter(|&p| each.0[p] != after.0[p]).collect();
+    let bytes: usize = each.0.iter().map(Vec::len).sum();
+    let good = apart.is_empty() && bytes > 0 && each.2 == after.2;
+    println!(
+        "{} {case}: {steps} steps' rows read together after the last: its keys and values of {} of {} positions ({bytes} bytes) another than read as each step lands{}; the guesses after them {}",
+        if good { "PASS" } else { "FAIL" },
+        apart.len(),
+        each.0.len(),
+        apart.first().map_or(String::new(), |p| format!(", the first at {p} (a prompt of {})", prompt.len())),
+        if each.1 == after.1 { "the same" } else { "others (counted)" }
+    );
+    Ok(!good as usize)
+}
+
+/// The case's random model with a draft head that often agrees with it (`agreeing`), so that the head's own guesses are kept, some and not all, and go on after a trial: the replies with as many guesses
+/// as pay, one after another, are the model's own. What pays is reckoned as if the head cost nothing (`Sched::heads_cost_nothing`): on so small a model its pass costs more than a step. Where greedy
+/// replies go round in a few tokens they are drawn, with a seed each. Where guesses were not both kept and refused, this says that it judged nothing, and fails. How many failed.
+fn agreed(case: &str, level: &str, k: usize, one_exact: bool) -> Result<usize> {
+    use crate::conv::Gen;
+    let dir = std::env::temp_dir().join(format!("glyd-usercheck-agreed-{case}-{}", std::process::id()));
+    let made = draft_model(case, &dir).and_then(|()| super::agreeing::agreeing(&dir));
+    let r = made.and_then(|()| {
+        let o = DynOpts { ctx: 1024, ..dyn_opts(level_layout(level)?) };
+        let mut plain = load_dyn(case, &dir, &o, level)?;
+        let vocab = plain.desc().vocab as u32;
+        let asks_at = |temperature: f32| -> Vec<(Vec<u32>, Reply)> {
+            let ask = |u: u32| {
+                let params = crate::sampler::Params { temperature, seed: u as u64 + 1, ..Default::default() };
+                let prompt = (0..13 + 7 * u).map(|i| 3 + (i * 7919 + u * 104_729) % (vocab - 3)).collect();
+                (prompt, Reply { params, max_new: 160, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 })
+            };
+            (0..4).map(ask).collect()
+        };
+        let several = |r: &[Vec<u32>]| r.iter().map(|r| r.iter().collect::<std::collections::HashSet<_>>().len()).min().unwrap_or(0);
+        let (mut asks, mut want, mut drawn) = (Vec::new(), Vec::new(), 0.0);
+        for t in [0.0, 1.0] {
+            (asks, drawn) = (asks_at(t), t);
+            want = asks.iter().map(|(p, r)| plain.reply(p, r, &mut |_| true).map(|r| r.0)).collect::<Result<Vec<_>>>()?;
+            if several(&want) > WORDS {
+                break;
+            }
+        }
+        drop(plain);
+        let mut e = load_drafting_dyn(case, &dir, &o, k)?;
+        let mut s = sched(&mut e, 2)?;
+        s.heads_most(None);
+        s.heads_cost_nothing();
+        // (how many trials there are is the choice's own: one is enough where the guesses gain clearly. Counted: the rounds of the replies that begin after one)
+        let (mut got, mut after) = (Vec::new(), 0);
+        for a in &asks {
+            let (trials, rounds) = (s.stats.trials, s.stats.drafts[0]);
+            got.push(replies_of(&mut s, std::slice::from_ref(a), 0, 0)?.remove(0));
+            after += if trials > 0 { s.stats.drafts[0] - rounds } else { 0 };
+        }
+        let ([rounds, guessed, kept], trials, lost) = (s.stats.drafts, s.stats.trials, s.stats.follow_lost);
+        let words = several(&want);
+        let judged = 4 * kept > rounds && kept < guessed && words > WORDS;
+        let good = (got == want || !one_exact) && after > 0 && lost == 0 && judged;
+        println!(
+            "{} {case}: a head that often agrees with its model: {} of {} replies the model's own, {kept} of {guessed} guesses kept in {rounds} rounds, {after} of them after a trial of plain steps, {trials} trials, {lost} \
+             rows the head lacked; {words} different tokens at least in a reply, drawn at a temperature of {drawn}{}",
+            if good { "PASS" } else { "FAIL" },
+            got.iter().zip(&want).filter(|(a, b)| a == b).count(),
+            want.len(),
+            if judged { "" } else { "; its guesses are not both kept and refused, or its replies go round in a few tokens: this judged nothing" }
+        );
+        Ok(!good as usize)
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
+/// The blocks that a server writes to the computer's memory, or to a file, say what form they are of: with the draft head's keys in them another than without, so that neither server takes the other's.
+/// How many failed (1 or none).
+fn head_is_named(case: &str, level: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<usize> {
+    use crate::conv::Gen;
+    let form = |mut e: Dyn| -> Result<Option<String>> {
+        e.as_step(2)?;
+        e.host_spill(1 << 26);
+        Ok(e.host_form())
+    };
+    let (with, without) = (form(load_drafting_dyn(case, dir, o, k)?)?, form(load_dyn(case, dir, o, level)?)?);
+    let good = with.is_some() && without.is_some() && with != without;
+    println!(
+        "{} {case}: the form of the blocks sent to the computer's memory, with the draft head {with:?}, without it {without:?}",
+        if good { "PASS" } else { "FAIL" }
+    );
+    Ok(!good as usize)
+}

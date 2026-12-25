@@ -9,9 +9,9 @@ every request is alone, and each turn is asked twice: with a penalty so large th
 small random model says its last token on and on, whatever stood before it; under the penalty it says what the whole text makes
 of it. The replies without one are those a draft head guesses in. OUT gets the token ids of all of them, a line each, for the
 script to hold to those of another server. The third turns are asked at once and held to their length alone: how their rows share
-passes is cut by when each came. Fails where a reply is short, where the server went away, or where no block came back; and with
-status 3 where none did because the server found the copies dearer than running the prompts again, which it measures at its start:
-a GPU that something else kept busy then makes it so.
+passes is cut by when each came. Fails where a reply is short, where the server went away, or where no block came back. A server
+weighs a copy back against running the prompt again and may well leave it; the one checked here is told to take every copy
+(GLYD_ENGINE_KV_HOST_BACK=1).
 """
 import json
 import random
@@ -55,8 +55,7 @@ def back(turn, before):
     with urllib.request.urlopen(url + "/stats", timeout=60) as r:
         host = json.load(r)["kv_host"]
     if host.get("returned", 0) <= before:
-        print(f"  no block came back from the computer's memory for the {turn} turns, which so say nothing of one that does: {host}")
-        sys.exit(3 if host.get("declined") else 1)
+        sys.exit(f"  no block came back from the computer's memory for the {turn} turns, which so say nothing of one that does: {host}")
     print(f"  the {turn} turns: {host['returned'] - before} blocks came back from the computer's memory")
     return host["returned"]
 

@@ -758,10 +758,6 @@ pub trait ModelStep {
     fn head_most(&self) -> usize {
         0
     }
-    /// Whether that head follows a sequence only while no other runs beside it: its guesses are checked in a pass of the one sequence, and ride beside no other's rows.
-    fn head_alone(&self) -> bool {
-        false
-    }
     /// The draft head's passes after a step that landed: `seqs` the sequences whose rows ran in it, in the order of its rows, each with the tokens after them now that they are chosen. Called once a
     /// step, before the next one and before a sequence that ended gives its room back. The tokens guessed for each, as many as it asks or fewer.
     fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
@@ -957,11 +953,12 @@ enum Sent {
 }
 
 /// A step as it was launched (`Sched::steps`), in the order of its rows: each row that decodes, its sequence and position; each prompt's piece, its sequence, its first position, its
-/// tokens and whether it ends the prompt.
+/// tokens and whether it ends the prompt. `guesses`: the tokens guessed to follow each row's, run beside it.
 #[cfg(feature = "dev")]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StepMade {
     pub rows: Vec<(u64, usize)>,
+    pub guesses: Vec<usize>,
     pub jobs: Vec<(u64, usize, usize, bool)>,
 }
 
@@ -1311,9 +1308,6 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn head_most(&self) -> usize {
         (**self).head_most()
-    }
-    fn head_alone(&self) -> bool {
-        (**self).head_alone()
     }
     fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
         (**self).follow(seqs)
@@ -2084,6 +2078,8 @@ pub struct Sched<B: ModelStep> {
     pub(crate) steps: Option<Vec<StepMade>>,
     /// A check's record of every token chosen, with its sample's logit, by sequence (`recording`): two runs compared logit for logit.
     pub chosen: Option<Vec<(u64, u32, f32)>>,
+    /// Beside `chosen`, the tokens it has not: by sequence, how many came of guessing rounds of a sequence's own (`draft_step`), which give tokens and no logits.
+    pub chosen_apart: std::collections::BTreeMap<u64, usize>,
     /// A check's record of what the draft head guessed and the tokens it followed (`recording`).
     pub guessed: Option<Vec<(Vec<u32>, Vec<u32>)>>,
     /// A check's record of the whole row of logits each token was chosen from, by sequence, with the routers' choices of that row where the step keeps them
@@ -2332,6 +2328,7 @@ impl<B: ModelStep> Sched<B> {
             #[cfg(feature = "dev")]
             steps: None,
             chosen: None,
+            chosen_apart: Default::default(),
             guessed: None,
             known: Vec::new(),
             rows: None,
@@ -2585,12 +2582,7 @@ impl<B: ModelStep> Sched<B> {
 
     /// Whether a draft head follows a sequence that runs, and reads its rows as each step lands: the step after waits for it, and is not launched ahead. Not while plain steps are timed (`trial`).
     fn followed(&self) -> bool {
-        self.heads > 0 && !self.trial.on() && self.head_reads() && self.active.iter().any(|s| s.silent < SILENT)
-    }
-
-    /// Whether the draft head follows any of the sequences as they are now: all, or the one that runs alone (`ModelStep::head_alone`).
-    fn head_reads(&self) -> bool {
-        self.active.len() == 1 || !self.be.head_alone()
+        self.heads > 0 && !self.trial.on() && self.active.iter().any(|s| s.silent < SILENT)
     }
 
     /// The time of a step of `rows` rows that decode, by those that ran so: a plain one's beside a draft head that follows none.
@@ -5480,7 +5472,11 @@ impl<B: ModelStep> Sched<B> {
         self.be.procs(procs);
         #[cfg(feature = "dev")]
         if let Some(steps) = self.steps.as_mut() {
-            steps.push(StepMade { rows: Vec::new(), jobs: picks.iter().zip(&jobs).map(|(p, j)| (p.0, j.start, j.tokens.len(), j.last)).collect() });
+            steps.push(StepMade {
+                rows: Vec::new(),
+                guesses: Vec::new(),
+                jobs: picks.iter().zip(&jobs).map(|(p, j)| (p.0, j.start, j.tokens.len(), j.last)).collect(),
+            });
         }
         let samples = self.be.launch(&[], &jobs).and_then(|l| self.be.finish(l))?.1;
         if self.trace {
@@ -5580,9 +5576,8 @@ impl<B: ModelStep> Sched<B> {
         let Some(i) = at(&self.active, id) else { return Ok(false) };
         let (end, len) = (done + n, self.active[i].tokens.len());
         let procs = if end == len { vec![self.active[i].sampler.proc()] } else { Vec::new() };
-        // (a draft head that follows this sequence reads the pass's rows as any prompt's, for its keys to have no holes; and the time to the next step's landing is not a round's)
-        let read = self.heads > 0 && self.head_reads();
-        self.tell_following(if read && self.active[i].silent < SILENT { Following::Landed } else { Following::Not });
+        // (a draft head reads this pass's rows as any prompt's, for its keys to have no holes; and the time to the next step's landing is not a round's)
+        self.tell_following(if self.heads > 0 && self.active[i].silent < SILENT { Following::Landed } else { Following::Not });
         self.round_from = None;
         let s = &self.active[i];
         let job = PrefillJob { pages: &s.pages, start: done, tokens: &s.tokens[done..end], last: end == len };
@@ -5634,7 +5629,7 @@ impl<B: ModelStep> Sched<B> {
             let (tok, lp) = self.pick(i, sample, 0)?;
             ended = self.accept(i, tok, lp).map(|f| (id, f));
         }
-        if read {
+        if self.heads > 0 {
             self.follow(&[(id, done)], ended.as_slice(), false)?;
         }
         if let (Some((_, f)), Some(i)) = (ended, at(&self.active, id)) {
@@ -5890,9 +5885,7 @@ impl<B: ModelStep> Sched<B> {
         // (the tokens a reply may still have after its row's own, and its context)
         let most = |s: &Seq| s.reply.max_new.saturating_sub(s.generated + 1).min(window.saturating_sub(s.tokens.len() + 1));
         if self.heads > 0 {
-            // (where the guesses leave no states after each of them, `ModelStep::head_alone`, the step ends at the next boundary the states are kept at, and not past it)
-            let ends = |s: &Seq| if self.be.head_alone() { self.snap_cut(s.done, 1 + self.heads) - 1 } else { usize::MAX };
-            let of = |r: &Riding| self.active.iter().find(|s| s.id == r.id).map_or(0, |s| r.guess.toks.len().min(most(s)).min(ends(s)));
+            let of = |r: &Riding| self.active.iter().find(|s| s.id == r.id).map_or(0, |s| r.guess.toks.len().min(most(s)));
             let runs = crate::draft::even(&rows.iter().map(of).collect::<Vec<_>>(), room);
             rows.iter_mut().zip(runs).for_each(|(r, k)| r.run = k);
             return;
@@ -5999,7 +5992,7 @@ impl<B: ModelStep> Sched<B> {
             self.be.draw_rows(draws);
         }
         let read = |id: u64| at(&self.active, id).is_some_and(|i| self.active[i].silent < SILENT);
-        let how = match self.heads > 0 && self.head_reads() && plan.rows.iter().map(|r| r.id).chain(picks.iter().map(|p| p.0)).any(read) {
+        let how = match self.heads > 0 && plan.rows.iter().map(|r| r.id).chain(picks.iter().map(|p| p.0)).any(read) {
             false => Following::Not,
             true if self.trial.on() => Following::Later,
             true if behind && on_device && plan.rows.iter().any(|r| read(r.id)) => Following::Behind,
@@ -6045,6 +6038,7 @@ impl<B: ModelStep> Sched<B> {
         if let Some(steps) = self.steps.as_mut() {
             steps.push(StepMade {
                 rows: plan.rows.iter().zip(&rows).map(|(r, row)| (r.id, row.pos)).collect(),
+                guesses: rows.iter().map(|row| row.drafts.len()).collect(),
                 jobs: picks.iter().zip(&jobs).map(|(p, j)| (p.0, j.start, j.tokens.len(), j.last)).collect(),
             });
         }
@@ -6239,7 +6233,7 @@ impl<B: ModelStep> Sched<B> {
     fn heads_ask(&mut self, ended: &[(u64, Finish)]) -> Vec<(u64, usize)> {
         let window = self.be.window();
         let next: Vec<&Seq> = self.active.iter().filter(|s| !s.prefilling && !ended.iter().any(|e| e.0 == s.id)).collect();
-        if !self.head_reads() || self.heads_wait && (!self.waiting.is_empty() || self.active.iter().any(|s| s.prefilling)) {
+        if self.heads_wait && (!self.waiting.is_empty() || self.active.iter().any(|s| s.prefilling)) {
             return next.iter().map(|s| (s.id, 0)).collect();
         }
         let most = |s: &Seq| match rides(s) && s.silent < SILENT {
@@ -6394,7 +6388,11 @@ impl<B: ModelStep> Sched<B> {
         self.be.procs(procs);
         #[cfg(feature = "dev")]
         if let Some(steps) = self.steps.as_mut() {
-            steps.push(StepMade { rows: idx.iter().zip(&rows).map(|(&i, r)| (self.active[i].id, r.pos)).collect(), jobs: Vec::new() });
+            steps.push(StepMade {
+                rows: idx.iter().zip(&rows).map(|(&i, r)| (self.active[i].id, r.pos)).collect(),
+                guesses: rows.iter().map(|r| r.drafts.len()).collect(),
+                jobs: Vec::new(),
+            });
         }
         let samples = self.be.launch(&rows, &[]).and_then(|l| self.be.finish(l))?.0;
         self.stepped(t.elapsed().as_nanos() as u64, 0, rows.len(), rows.iter().map(|r| r.pos as u64 + 1).sum());
@@ -6448,6 +6446,9 @@ impl<B: ModelStep> Sched<B> {
         for (j, tok) in toks.into_iter().enumerate() {
             self.active[i].done = base + j + 1;
             self.publish(i)?;
+            if self.chosen.is_some() {
+                *self.chosen_apart.entry(self.active[i].id).or_default() += 1;
+            }
             if let Some(f) = self.accept(i, tok, None) {
                 return self.finish(i, f).map(|_| true);
             }
@@ -7658,6 +7659,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// A sequence left alone that is guessed in rounds of its own has tokens without logits: a recording says how many (`chosen_apart`), and with those it keeps (`chosen`) they are the whole
+    /// reply. One that never ran alone has none.
+    #[test]
+    fn a_recording_counts_the_tokens_of_a_round_of_its_own() {
+        let mut f = SlotFake::new(2, 256, 16);
+        (f.drafts, f.one_step, f.batch) = (3, true, 2);
+        let mut s = Sched::new(f, 2).recording(true);
+        let reqs = [(prompt(5, 9), 40usize), (prompt(6, 9), 10)];
+        let rx: Vec<_> = reqs.iter().map(|(p, n)| add(&mut s, p.clone(), *n).0).collect();
+        run(&mut s);
+        for (id, ((p, n), rx)) in (1u64..).zip(reqs.iter().zip(&rx)) {
+            assert_eq!(collect(rx), (reference(p, *n), Finish::Length));
+            let (kept, apart) = (s.chosen.iter().flatten().filter(|c| c.0 == id).count(), s.chosen_apart.get(&id).copied().unwrap_or(0));
+            assert_eq!((kept + apart, apart > 0, kept > 0), (*n, id == 1, true), "sequence {id}: {kept} with a logit, {apart} without");
+        }
+    }
+
     /// A scheduler recording rows keeps, beside every token chosen, the row of logits it was chosen from, by sequence (`rows`: a check's comparison at a bound), and lands
     /// each step before it launches the next, asked to launch ahead or not (the fake step refuses a row read after a later step was launched over it).
     #[test]
@@ -7894,95 +7912,6 @@ pub(crate) mod tests {
                 continue;
             }
             assert!(rounds > 0 && kept > 0 && kept < drafted, "{rounds} rounds, {kept} of {drafted} kept");
-        }
-    }
-
-    /// A draft head that follows only the sequence that runs alone (`ModelStep::head_alone`): it reads and guesses while no other runs, makes nothing beside another, not even while that one's prompt is
-    /// read (in passes of its own too, where its log-probabilities are asked), and goes on once the other has left; the replies are those with no guesses. A step with guesses ends at a boundary where the states are kept, and at none past it, so that they are kept
-    /// at the same tokens as with no guesses.
-    #[test]
-    fn a_draft_head_that_follows_one_sequence_makes_nothing_beside_another() {
-        let boundaries = |plain: bool, scored: bool| {
-            let mut f = riding(2, 512, 64, 32);
-            (f.head, f.head_one, f.scores) = (2, true, true);
-            (f.keeps, f.whole_only, f.marking, f.snap_every) = (true, true, true, 32);
-            let mut s = Sched::new(f, 2);
-            s.heads_most(Some(2));
-            let ask = |n: usize, scored: bool| {
-                let params = Params { temperature: 0.0, no_draft: plain, prompt_logprobs: scored.then_some(0), ..Params::default() };
-                Reply { params, ..reply(n) }
-            };
-            let (pa, pb) = (prompt(31, 14), prompt(32, 70));
-            let a = add_reply(&mut s, pa.clone(), ask(200, false));
-            for _ in 0..30 {
-                s.tick().unwrap();
-            }
-            let (alone, read) = (s.stats.drafts[0], s.be.follows.len());
-            let b = add_reply(&mut s, pb.clone(), ask(9, scored));
-            while s.active.len() < 2 {
-                s.tick().unwrap();
-            }
-            // (the step that let it in may have landed one of the first sequence's own before)
-            let beside = (s.stats.drafts[0], s.be.follows.len());
-            assert!(beside.0 <= alone + 1 && beside.1 <= read + 1);
-            while s.active.len() == 2 {
-                assert_eq!((s.stats.drafts[0], s.be.follows.len()), beside, "a round of guesses beside another sequence");
-                s.tick().unwrap();
-            }
-            run(&mut s);
-            assert_eq!((collect(&a), collect(&b)), ((echoed(&pa, 200), Finish::Length), (echoed(&pb, 9), Finish::Length)), "plain {plain}, scored {scored}");
-            assert_eq!(s.be.scored.is_empty(), !scored);
-            let [rounds, drafted, kept] = s.stats.drafts;
-            if plain {
-                assert_eq!([rounds, drafted, kept], [0; 3]);
-            } else {
-                assert!(
-                    alone > 0 && rounds > beside.0 && kept > 0 && kept < drafted,
-                    "{alone} rounds before the other, {rounds} in all, {kept} of {drafted} kept"
-                );
-            }
-            let mut at: Vec<Vec<u32>> = s.be.snaps.values().cloned().collect();
-            at.sort();
-            at
-        };
-        for scored in [false, true] {
-            let (plain, guessed) = (boundaries(true, scored), boundaries(false, scored));
-            assert!(plain.len() >= 200 / 32, "states kept at {} boundaries", plain.len());
-            assert_eq!(guessed, plain, "the states kept at boundaries, scored {scored}");
-        }
-    }
-
-    /// While two sequences run, a draft head that follows only the one that runs alone has no plain steps timed beside it: no trial begins (`Trial`) and it reads no row, whatever a trial would
-    /// be worth by then. A head that follows both is tried again and again in the same rounds.
-    #[test]
-    fn no_plain_steps_are_timed_beside_two_sequences_for_a_head_that_follows_one() {
-        for (one, overlap) in [(true, true), (true, false), (false, true), (false, false)] {
-            let mut f = riding(2, 512, 64, 32);
-            (f.head, f.head_one, f.overlap) = (2, one, overlap);
-            let mut s = Sched::new(f, 2).overlapping(overlap);
-            (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
-            let ps = [prompt(41, 14), prompt(42, 30)];
-            let rx: Vec<_> = ps.iter().map(|p| add(&mut s, p.clone(), 200).0).collect();
-            let (mut trials, mut two, mut read, mut was) = (0, 0, 0, false);
-            while !s.idle() {
-                let (both, before) = (s.active.len() == 2, s.be.follows.len());
-                s.tick().unwrap();
-                if both && s.active.len() == 2 {
-                    (two, read) = (two + 1, read + s.be.follows.len() - before);
-                    trials += (s.trial.on() && !was) as usize;
-                }
-                was = s.trial.on();
-                // (plain steps are asked for at every round, and the head is never left)
-                s.worth.due();
-            }
-            for (k, r) in rx.iter().enumerate() {
-                assert_eq!(collect(r), (echoed(&ps[k], 200), Finish::Length), "request {k}, follows one {one}, launched ahead {overlap}");
-            }
-            assert!(two > 50, "{two} rounds of two sequences");
-            match one {
-                true => assert_eq!((trials, read), (0, 0), "launched ahead {overlap}: trials and rows read beside two sequences"),
-                false => assert!(trials > 2 && read > 2, "launched ahead {overlap}: {trials} trials, {read} passes of the head"),
-            }
         }
     }
 
@@ -11038,8 +10967,6 @@ pub(crate) mod tests {
         pub overlap: bool,
         pub out: VecDeque<(usize, Samples)>,
         pub heads: Vec<u32>,
-        /// Its draft head follows the sequence that runs alone, and no other (`head_alone`).
-        pub head_one: bool,
         pub launches: usize,
         pub ahead: usize,
         pub abandoned: usize,
@@ -11210,7 +11137,6 @@ pub(crate) mod tests {
                 overlap: false,
                 out: VecDeque::new(),
                 heads: Vec::new(),
-                head_one: false,
                 launches: 0,
                 ahead: 0,
                 abandoned: 0,
@@ -11592,9 +11518,6 @@ pub(crate) mod tests {
         fn head_most(&self) -> usize {
             self.head
         }
-        fn head_alone(&self) -> bool {
-            self.head_one
-        }
         fn following(&mut self, how: Following) {
             self.behind += (how == Following::Behind) as usize;
             self.how = how;
@@ -11610,11 +11533,6 @@ pub(crate) mod tests {
                 let (slot, n) = (q.slot as usize, q.pos + q.next.len());
                 if q.pos == 0 {
                     self.followed[slot].clear();
-                }
-                if self.head_one {
-                    // (the rows run beside others are a hole)
-                    assert_eq!(seqs.len(), 1, "a head that follows one sequence read {} at once", seqs.len());
-                    self.followed[slot].resize(q.pos, u32::MAX);
                 }
                 assert!(self.gaps || self.followed[slot].len() == q.pos, "slot {slot}: the head's rows have a hole or run twice");
                 let held = if self.unread.is_empty() { &self.last_ran } else { &self.unread };

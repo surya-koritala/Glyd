@@ -2377,8 +2377,8 @@ pub struct Dyn {
     share: f64,
     /// The plan the loader took (`take_plan`): the sequences `serve_rows` holds at most and the bytes of their keys, values and states.
     planned: Option<(usize, u64)>,
-    /// The places the plan makes for the states after a draft head's guesses (`take_places`; None: as many as `places::count` gives).
-    planned_places: Option<usize>,
+    /// The most guesses a step the plan has a draft head make beside recurrent states, and whether their rows are held beside those (`take_guesses`; None: the engine's own rule, `page`).
+    planned_guesses: Option<(usize, bool)>,
     /// Passes of up to this many rows take the decode step's split attention (1, or a drafted round's k + 1: the same kernel, so drafted = plain).
     split_rows: usize,
     pub bytes: usize,
@@ -2652,9 +2652,36 @@ fn unverifiable(op: &Op) -> bool {
 /// the step that would have fed it, and the rows not kept of no effect after. So every operation is one of these: it acts on each row alone; the attention kind over its
 /// ring (each row's keys and values written with every other's before any row attends, each row reading those up to its own position alone, the rows not kept written over
 /// by the next; every key of its window: no picks, no masks of a pass's rows); or it goes on from a recurrent state in rows' kernels (`rows::rows_state`), a sequence's rows
-/// one after another, each one's state written to a place of its own (src/dynamic/places.rs). The rest are drafted one sequence at a time (`Dyn::verify_rows`), or not.
+/// one after another, each one's state written to a place of its own (src/dynamic/places.rs); or it is one of a sparse attention whose pools' keys are means (`pools_ride`); or it goes on from its
+/// sequence's last inputs, held beside its state (`held_alone`). The rest are drafted one sequence at a time (`Dyn::verify_rows`), or not.
 pub(super) fn rides(d: &ModelDesc) -> bool {
-    std::iter::once(&d.first).chain(d.layers.iter().flatten()).all(op_rides)
+    let every = |rides: fn(&Op) -> bool| std::iter::once(&d.first).chain(d.layers.iter().flatten()).all(rides);
+    every(|op| op_rides(op) || pools_ride(op) || inputs_ride(op)) && (!held_alone(d) || held_rows::notes(d).is_ok())
+}
+
+/// The operations of `d` whose state is their sequence's last inputs where it holds rows (`held_rows::inputs`), one of each kind: its name, and the number of its state.
+#[cfg(feature = "dev")]
+pub(crate) fn held_inputs(d: &ModelDesc) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for op in std::iter::once(&d.first).chain(d.layers.iter().flatten()) {
+        let name = rows::op_name(op);
+        match held_rows::inputs(op, d.hidden) {
+            Some((state, ..)) if out.iter().all(|o| o.0 != name) => out.push((name, state)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether an operation reads its sequence's last inputs, those of the rows before it in the step among them, from where they are held (src/dynamic/held_rows.rs): the n-gram embedding's last tokens
+/// and its convolution. Its rows all run in one launch, so none could read a state that another of them writes to a place.
+fn inputs_ride(op: &Op) -> bool {
+    matches!(op, Op::NgramRows(_) | Op::NgramAdd(_))
+}
+
+/// Whether guessed tokens ride in the steps of `d` only where its sequences hold rows beside their states: one of its operations takes no places for the states after them (`inputs_ride`).
+pub(crate) fn held_alone(d: &ModelDesc) -> bool {
+    std::iter::once(&d.first).chain(d.layers.iter().flatten()).any(|op| inputs_ride(op) && !op.states().is_empty())
 }
 
 /// Whether an operation of the sparse attention whose indexer is mean-pooled takes rows of several sequences, guessed ones among them, as each one's own pass would: a row's raw key and its keys
@@ -2935,15 +2962,6 @@ struct Verify {
     ngram: Vec<Option<Buf>>,
     comp: Vec<Option<Buf>>,
     tokens: Vec<u32>,
-}
-
-#[cfg(feature = "dev")]
-impl Verify {
-    /// The bytes of its buffers.
-    fn bytes(&self) -> usize {
-        let kept = [&self.keep, &self.kda, &self.ngram, &self.comp];
-        self.snap.iter().map(|b| b.bytes).sum::<usize>() + kept.iter().flat_map(|v| v.iter().flatten()).map(|b| b.bytes).sum::<usize>()
-    }
 }
 
 /// The bytes of a `Verify`'s buffers for each layer, or each state (`comp`), beside the copy of a sequence's states.
@@ -3888,7 +3906,7 @@ impl Dyn {
             chunk: ch,
             share: 1.0,
             planned: None,
-            planned_places: None,
+            planned_guesses: None,
             ctx,
             split_rows: rows_out,
             bytes,
@@ -6458,24 +6476,23 @@ impl Dyn {
 
     /// Whether the drafter's drafts ride in the scheduler's steps, for as many replies as run at once (`sched::Row::drafts`); else one is drafted while it runs alone.
     /// Where a step's rows are one pass and every operation takes them (`rides`), of drafts looked up in the sequence's own tokens; a model with recurrent states where
-    /// there are places for those after a guessed row (`places`).
+    /// a guessed row is held beside them (`held`) or there are places for those after it (`places`).
     pub fn drafts_several(&self) -> bool {
         self.lookup.as_ref().is_some_and(|l| l.looks_up().is_some())
             && crate::sched::ModelStep::one_step(self)
             && rides(&self.big.d)
-            && (self.states.is_empty() || self.places.len() > 0)
+            && (self.states.is_empty() || self.guessed_most() > 0)
     }
 
     /// Which of this engine's replies are guessed ahead by the drafter it has, or its own draft head. Of a server's engine it is true once its pools are made (`serve_rows`): a model with recurrent states guesses
-    /// beside others only where they left room for the states after a guess (`places`), and one with experts too guesses nothing for a reply alone (`draft_rows`).
+    /// beside others only where they left room for that (`guessed_most`), and one with experts too guesses nothing for a reply alone (`draft_rows`).
     pub fn drafted(&self) -> crate::draft::Drafted {
         // (a draft head that follows its sequences guesses in the steps, `follow.rs`; one that does not, for a reply alone)
-        let one = self.follows_one();
-        let headed = self.follows.is_some() && !one && (self.states.is_empty() || self.places.len() > 0);
+        let headed = self.follows.is_some() && (self.states.is_empty() || self.guessed_most() > 0);
         let several = self.drafts_several() || headed;
         let alone = match self.draft.is_some() && self.follows.is_none() {
             true => true,
-            false => one || self.drafts_alone() || several && crate::sched::ModelStep::draft_rows(self, 1, false) > 1,
+            false => self.drafts_alone() || several && crate::sched::ModelStep::draft_rows(self, 1, false) > 1,
         };
         crate::draft::Drafted::of(self.seqs.len(), alone, several, || match self.seqs.len() {
             // (its recurrent states are not gone back in, and one sequence has no places to keep them in)
