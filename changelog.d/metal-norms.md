@@ -1,0 +1,1 @@
+- On a Mac's GPU a step spends less time in its layers' norms: the parts of a row are read at once, not one after another. The words of a reply can differ from those of the version before. Timed on an M2 only.

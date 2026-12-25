@@ -757,22 +757,21 @@ pub fn set_exact(on: bool) {
     EXACT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether this process's model has towers it left off for exact replies (`Dyn::see_with`): it is served for text, and a request with an image or a clip
-/// is refused with `media_off_note` after the text-only words.
-static MEDIA_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Why this process's model reads no images or clips although its config says it could (`set_media_off`), in the words a refusal of one adds.
+static MEDIA_OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-pub(super) fn set_media_off() {
-    MEDIA_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+/// Its words where the towers are left off for exact replies (`Dyn::see_with`): the model is served for text.
+pub(super) const MEDIA_OFF_EXACT: &str = " (exact replies, --exact-replies: images and clips are not held to the bit, so this server reads text alone)";
+
+/// This process's model is served for text alone, for the reason `why`: a request with an image or a clip is refused with it after the text-only words
+/// (`media_off_note`). The first reason said stands.
+pub(super) fn set_media_off(why: String) {
+    let _ = MEDIA_OFF.set(why);
 }
 
-/// What a refusal of an image or a clip adds where the model's towers were left off for exact replies (`set_media_off`): why it reads text only. Empty
-/// elsewhere.
+/// What a refusal of an image or a clip adds where the model was left to read text alone (`set_media_off`): why. Empty elsewhere.
 pub fn media_off_note() -> &'static str {
-    if MEDIA_OFF.load(std::sync::atomic::Ordering::Relaxed) {
-        " (exact replies, --exact-replies: images and clips are not held to the bit, so this server reads text alone)"
-    } else {
-        ""
-    }
+    MEDIA_OFF.get().map_or("", String::as_str)
 }
 
 /// The two ways exact replies (`exact`) are held on a model (`Dyn::exact_way`).
