@@ -11,10 +11,11 @@ const MANY: usize = 16;
 const FEW: usize = 4;
 
 /// The drafting model in `dir` run by one scheduler for four users, then for sixteen, then for four again, with given times (`Sched::heads_priced`), for on so small a model no guess is worth its row:
-/// a step of up to sixteen rows takes one time and a larger one ten, and the head's part a fifth of the sixteen users' step and next to nothing of the four's (a random model's guesses are seldom
-/// kept, and how seldom goes by the GPU's own last digits). So a guess pays for four and never for sixteen, whose rounds with the head fall behind plain ones until it is left: the first four are
-/// guessed for, and the last four have to be again. The same with the sixteen first. And once more with ten times the time from the fifth row on, by which it pays for neither: then none may ride for
-/// the last four, or the count would say nothing. What the choice does is checked here, not the replies. How many failed.
+/// a step of up to sixteen rows takes one time and a larger one ten, and the head's part a fifth of the sixteen users' step and next to nothing of the four's (how many of a random
+/// model's guesses are kept goes by the model and by the GPU's own last digits). So a guess pays for four and never for sixteen, whose rounds with the head fall behind plain ones until it is left: the
+/// first four are guessed for, and the last four have to be again. The same with the sixteen first. And once more with ten times the time from the fifth row on, and ten times that from the seventeenth, by
+/// which it pays for neither, however many are kept: then none may ride for the last four, or the count would say nothing. What the choice does is checked here, not the replies. How many failed.
+/// GLYD_ENGINE_BUSY_FAULT=free plants a step whose rows cost nothing: a guess pays for the last four of the third run too, whose line has to fail. The other two hold as they do without it.
 pub(super) fn left_by_many_and_back_for_few(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     use crate::conv::Gen;
     let k = crate::plan::HEAD_GUESSES;
@@ -28,14 +29,17 @@ pub(super) fn left_by_many_and_back_for_few(case: &str, dir: &Path, o: &DynOpts)
     if e.serve_rows(MANY)?.is_none_or(|n| n < MANY) {
         return err(format!("{case}: no scheduler's step for {MANY} sequences beside its draft head"));
     }
+    let free = crate::tune!("GLYD_ENGINE_BUSY_FAULT").as_deref() == Some("free");
     let mut fails = 0;
-    for (pays, most, first) in [(true, MANY, FEW), (true, MANY, 0), (false, FEW, 0)] {
+    // (the rows past each of which a step takes ten times as long. Without the second the sixteen users' guesses cost no time in the last run, and a head that has a row for each of them and keeps many, as a
+    // random Gemma does, is right not to be left)
+    for (pays, limits, first) in [(true, &[MANY][..], FEW), (true, &[MANY][..], 0), (false, &[FEW, MANY][..], 0)] {
         let Some((slots, step)) = e.as_step(MANY)? else { return err(format!("{case}: no scheduler's step")) };
         let mut s = Sched::new(step, slots).keeping(false);
         s.heads_most(None);
         s.heads_by_place();
         s.heads_alone();
-        let step = |rows: usize| if rows <= most { 1e6 } else { 1e7 };
+        let step = |rows: usize| limits.iter().filter(|&&l| rows > l && !free).fold(1e6, |time, _| 10.0 * time);
         s.heads_priced(step, |users| if users > FEW { 0.2 } else { 0.001 });
         let mut guessed = [0; 2];
         if first > 0 {
