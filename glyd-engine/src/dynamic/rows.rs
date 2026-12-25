@@ -1492,6 +1492,11 @@ pub(super) fn shares_by_cost(cc: (i32, i32), sms: i32) -> bool {
     cc == (9, 0) && sms >= 114
 }
 
+/// A development build's GLYD_ENGINE_BY_COST: prompts share a pass by its cost on any GPU (1) or on none (0), for the times and the replies of a class before and after. None: as its class does.
+pub(crate) fn by_cost_asked() -> Option<bool> {
+    crate::tune!("GLYD_ENGINE_BY_COST").map(|v| v != "0")
+}
+
 impl HeadRoom {
     /// What passes of `pass` rows take more of it than those of `chunk`, which it is counted for.
     pub(crate) fn longer(&self, chunk: usize, pass: usize) -> u64 {
@@ -3751,9 +3756,12 @@ const EVERY_FROM: usize = 9;
 /// Whether a GPU of the compute capability `cc` and `sms` processors runs every guess of a draft head for every sequence of a step (`ModelStep::every_guess`), in steps of up to `BLOCK_ROWS` rows: 64 for 16
 /// sequences of three guesses each, 128 for 32. The running requests have their token and all their guesses first, and the prompts what is left. That holds for a whole Hopper GPU alone (measured on an H100 PCIe of
 /// 114 processors), and the guesses are fewer where the steps' own times say that fewer make clearly more tokens (`draft::each_all`). Other GPUs have 64 rows and the number that pays by the times (`draft::ahead`).
-/// GLYD_ENGINE_EVERY_GUESS=0 (a development build's) turns it off, to compare.
+/// A development build's GLYD_ENGINE_EVERY_GUESS=0 turns it off, to compare, and =1 has it on any GPU, for the times and the replies of a class before and after.
 pub(crate) fn takes_every_guess(cc: (i32, i32), sms: i32) -> bool {
-    cc == (9, 0) && sms >= 114 && crate::tune!("GLYD_ENGINE_EVERY_GUESS").as_deref() != Some("0")
+    match crate::tune!("GLYD_ENGINE_EVERY_GUESS").as_deref() {
+        Some(way) => way != "0",
+        None => cc == (9, 0) && sms >= 114,
+    }
 }
 
 /// The most rows of a step whose logits are read, `wide`: a block draft model follows the steps, or the GPU takes every guess of a draft head (`takes_every_guess`).
@@ -4944,7 +4952,13 @@ impl ModelStep for Dyn {
     fn pass_fixed(&self) -> usize {
         // (where every reply is to be the reply alone, and for a check that says itself how many tokens share a pass, prompts share by `prefill_shared` alone, as on every other GPU)
         let bound = self.together > 0 || crate::tune!("GLYD_ENGINE_PROMPTS_TOGETHER").is_some();
-        if self.one >= self.chunk || !self.batchable() || !self.prompts_together() || bound || exact() || !shares_by_cost(self.dev.cc, self.dev.sms) {
+        if self.one >= self.chunk
+            || !self.batchable()
+            || !self.prompts_together()
+            || bound
+            || exact()
+            || !by_cost_asked().unwrap_or_else(|| shares_by_cost(self.dev.cc, self.dev.sms))
+        {
             return 0;
         }
         crate::plan::PASS_FIXED

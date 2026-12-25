@@ -7760,7 +7760,7 @@ pub mod sizing {
     /// Whether the passes of the plan `p` on the GPU `t` hold several whole prompts where they have the room (`ModelStep::pass_fixed`): a server's of more users than one, whose whole model is on a GPU of a
     /// class that was measured, a whole Hopper GPU. Not where every reply is to be the reply alone, nor for two models that share the GPU, nor in 12-bit pages, nor for an input read both ways.
     fn several_on(a: &Args, p: &LoadPlan, t: Option<&Target>) -> bool {
-        let hopper = t.is_some_and(|t| t.cc == (9, 0) && t.total >= 64 << 30);
+        let hopper = crate::dynamic::by_cost_asked().unwrap_or_else(|| t.is_some_and(|t| t.cc == (9, 0) && t.total >= 64 << 30));
         let writes = crate::runtime::context::Context::current().embedding.get().is_none();
         hopper && whole_on_one(p) && writes && served(a) && p.users > 1 && p.draft == 0 && !p.kv12 && !a.has("exact-replies") && !a.has("with")
     }
