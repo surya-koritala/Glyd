@@ -847,7 +847,16 @@ impl RefModel {
     /// The logits of the head's input `y` (a final-normed row; a draft head's output): the head's product, its scale, cap and rounding, and its
     /// four-part correction where it has one (`Logits`).
     pub fn logits_of(&self, y: &[f32]) -> Result<Vec<f32>> {
-        let l = Logits::of(&self.desc.head, &self.p)?;
+        self.logits_by(&self.desc.head, y)
+    }
+
+    /// `logits_of` with nothing rounded, wherever the release rounds: what an engine whose logits are floats computes.
+    pub fn logits_unrounded(&self, y: &[f32]) -> Result<Vec<f32>> {
+        self.logits_by(&Head { rounding: Rounding::F32, ..self.desc.head }, y)
+    }
+
+    fn logits_by(&self, head: &Head, y: &[f32]) -> Result<Vec<f32>> {
+        let l = Logits::of(head, &self.p)?;
         Ok(super::matvec_w(self.head_w(), self.desc.hidden, y).into_iter().enumerate().map(|(v, z)| l.one_at(v, z)).collect())
     }
 
@@ -1985,7 +1994,7 @@ mod tests {
     }
 
     /// The head's rounding points (`Head::rounding`): none in f32; the product's output alone; or a bf16 tensor between operations, as transformers
-    /// soft-caps a bf16 model's logits (`/ cap`, `tanh`, `* cap`, each rounded), which the engine's g4_softcap does too. By hand.
+    /// soft-caps a bf16 model's logits (`/ cap`, `tanh`, `* cap`, each rounded). By hand.
     #[test]
     fn the_head_rounds_where_it_says() {
         use crate::runtime::reference::bf16;

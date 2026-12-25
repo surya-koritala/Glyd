@@ -83,32 +83,14 @@ pub fn run(ind: &Path, outd: &Path) -> Result<()> {
     Ok(())
 }
 
-/// bf16 bits as the number that grows with the value (-0 and +0 the same), as the kernel orders them.
-fn key(b: u16) -> u32 {
-    let b = if b == 0x8000 { 0 } else { b as u32 };
-    if b & 0x8000 != 0 {
-        !b & 0xFFFF
-    } else {
-        b | 0x8000
-    }
-}
-
-/// The largest 64 of a row's bf16 values by the order the sampler takes its candidates in: largest first, equal values by the smaller index.
-fn host_top(row: &[u16]) -> Vec<(i32, f32)> {
-    let mut idx: Vec<usize> = (0..row.len()).collect();
-    idx.sort_by(|&a, &b| key(row[b]).cmp(&key(row[a])).then(a.cmp(&b)));
-    idx[..crate::kern::TOPK].iter().map(|&i| (i as i32, f32::from_bits((row[i] as u32) << 16))).collect()
-}
-
 /// The sum over a row of exp((x - max) / t), the host's way: the quotient in fp32, the exponential and the sum in fp64.
-fn host_mass(row: &[u16], t: f32) -> f64 {
-    let at = |b: u16| f32::from_bits((b as u32) << 16);
-    let max = row.iter().map(|&b| at(b)).fold(f32::NEG_INFINITY, f32::max);
-    row.iter().map(|&b| (((at(b) - max) / t) as f64).exp()).sum()
+fn host_mass(row: &[f32], t: f32) -> f64 {
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    row.iter().map(|&x| (((x - max) / t) as f64).exp()).sum()
 }
 
-/// A float's bits as the number that grows with the value (-0 and +0 the same), as `topk64_f32` orders them.
-fn key32(x: f32) -> u32 {
+/// A float's bits as the number that grows with the value (-0 and +0 the same), as the kernels order them.
+fn key(x: f32) -> u32 {
     let b = x.to_bits();
     let b = if b == 0x8000_0000 { 0 } else { b };
     if b & 0x8000_0000 != 0 {
@@ -118,10 +100,10 @@ fn key32(x: f32) -> u32 {
     }
 }
 
-/// The largest 64 of a row of floats as `topk64_f32` takes them: largest first, equal values by the smaller index.
-fn host_top32(w: &[f32]) -> Vec<(i32, f32)> {
+/// The largest 64 of a row as `topk64_f32` takes them, and the sampler its candidates: largest first, equal values by the smaller index.
+fn host_top(w: &[f32]) -> Vec<(i32, f32)> {
     let mut idx: Vec<usize> = (0..w.len()).collect();
-    idx.sort_by(|&a, &b| key32(w[b]).cmp(&key32(w[a])).then(a.cmp(&b)));
+    idx.sort_by(|&a, &b| key(w[b]).cmp(&key(w[a])).then(a.cmp(&b)));
     idx[..crate::kern::TOPK].iter().map(|&i| (i as i32, w[i])).collect()
 }
 
@@ -243,7 +225,7 @@ fn changes(kind: usize, v: usize, rnd: &mut dyn FnMut() -> u64) -> crate::sample
     Resolved { words, entries: ents.into_values().collect(), repetition: rep, presence: pres, frequency: freq }
 }
 
-/// The rows the draws see (`ProcGpu`: a row's mask, penalties and bias put on it, src/sampler.rs `Resolved`) of the rows `rows` (bf16 bits, at `logits` on the device), a round of
+/// The rows the draws see (`ProcGpu`: a row's mask, penalties and bias put on it, src/sampler.rs `Resolved`) of the rows `rows` (at `logits` on the device), a round of
 /// changes for each kind (`changes`) so that every row has each: the GPU's row against the host's (`Resolved::apply`, which src/sampler.rs holds to `Sampler::processed`) bit for bit,
 /// its 64 largest against the host's order of it, and a draw's questions of it at two temperatures (`draw_queries`: its total, bins and tokens, each the host's bit for bit).
 /// Returns the rows checked, those that differ, the questions checked, those that differ, and 0.
@@ -252,28 +234,27 @@ fn proc_check(
     dev: &Dev,
     logits: &Buf,
     v: usize,
-    rows: &[(String, Vec<u16>)],
+    rows: &[(String, Vec<f32>)],
     name: &str,
     rnd: &mut dyn FnMut() -> u64,
 ) -> Result<(usize, usize, usize, usize, f64)> {
     let n = rows.len();
     let (mut checked, mut bad, mut sums, mut off, worst) = (0, 0, 0, 0, 0f64);
-    let raw: Vec<Vec<f32>> = rows.iter().map(|r| r.1.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect()).collect();
     let mut g = crate::kern::ProcGpu::new(v);
     let (tok, val) = (Buf::zeroed(4 * n * crate::kern::TOPK)?, Buf::zeroed(4 * n * crate::kern::TOPK)?);
     for round in 0..CHANGES {
         let res: Vec<crate::sampler::Resolved> = (0..n).map(|i| changes(i + round, v, rnd)).collect();
         let list: Vec<(usize, &crate::sampler::Resolved)> = res.iter().enumerate().collect();
-        // SAFETY: n rows of v bf16 logits, and TOPK candidates' room for each; synchronized before anything is read
+        // SAFETY: n rows of v logits, and TOPK candidates' room for each; synchronized before anything is read
         unsafe { g.queue(k, dev, &list, logits.ptr, tok.ptr, val.ptr)? };
         dev.sync()?;
         let (mut gt, mut gv) = (vec![0i32; n * crate::kern::TOPK], vec![0f32; n * crate::kern::TOPK]);
         tok.read(0, &mut gt)?;
         val.read(0, &mut gv)?;
-        for (i, (label, _)) in rows.iter().enumerate() {
+        for (i, (label, row)) in rows.iter().enumerate() {
             checked += 1;
             let what = format!("{name}, {label}, changes of kind {}", (i + round) % CHANGES);
-            let host = res[i].apply(&raw[i]);
+            let host = res[i].apply(row);
             let mut w = vec![0f32; v];
             let at = g.row_of(i).expect("a row made");
             // SAFETY: W's row i holds v floats; the stream was synchronized above and is again before `w` is read
@@ -284,7 +265,7 @@ fn proc_check(
                 println!("DIFFERENT: {what}: the row's token {t} is {:?} on the GPU, {:?} on the host", w[t], host[t]);
                 continue;
             }
-            let wanted = host_top32(&host);
+            let wanted = host_top(&host);
             let got: Vec<(i32, f32)> = (0..crate::kern::TOPK).map(|j| (gt[i * crate::kern::TOPK + j], gv[i * crate::kern::TOPK + j])).collect();
             if let Some(j) = wanted.iter().zip(&got).position(|(a, b)| a.0 != b.0 || a.1.to_bits() != b.1.to_bits()) {
                 bad += 1;
@@ -298,7 +279,7 @@ fn proc_check(
             }
             let maxv = val.ptr + (4 * crate::kern::TOPK * i) as u64;
             for t in [0.7f32, 1.0] {
-                let (c, o) = draw_queries(k, dev, at, true, maxv, &host, t, &what)?;
+                let (c, o) = draw_queries(k, dev, at, maxv, &host, t, &what)?;
                 (sums, off) = (sums + c, off + o);
             }
         }
@@ -306,19 +287,18 @@ fn proc_check(
     Ok((checked, bad, sums, off, worst))
 }
 
-/// A draw's questions of the row of `v` at `row` on the GPU (bf16 logits, or floats where `f32`; its largest at `maxv`, f32) at temperature `t` against the host's of `host` (the
-/// same row widened: `sampler::emu`): the total of its weights; its bins for every token, for a min-p's floor past the 100th token's key, and for the largest bin's range by its
+/// A draw's questions of the row of `v` floats at `row` on the GPU (its largest at `maxv`) at temperature `t` against the host's of `host` (the
+/// same row: `sampler::emu`): the total of its weights; its bins for every token, for a min-p's floor past the 100th token's key, and for the largest bin's range by its
 /// keys' differing bits; and that range's tokens where they are SELECT_CAP or fewer. Each the host's bit for bit (whole numbers: no order of sums is the host's or the GPU's). The
 /// questions asked and those that differ (each said).
-#[allow(clippy::too_many_arguments)]
-pub fn draw_queries(k: &Kern, dev: &Dev, row: u64, f32: bool, maxv: u64, host: &[f32], t: f32, what: &str) -> Result<(usize, usize)> {
+pub fn draw_queries(k: &Kern, dev: &Dev, row: u64, maxv: u64, host: &[f32], t: f32, what: &str) -> Result<(usize, usize)> {
     use crate::sampler::{emu, Query, SELECT_CAP};
     let v = host.len();
     let (mut asked, mut bad) = (0, 0);
     let max = emu::top(host)[0].1;
     let out = Buf::zeroed(crate::kern::DRAW_BINS_BYTES.max(8 + 8 * (SELECT_CAP + 1)))?;
-    // SAFETY: the row of v (bf16 or f32) and its largest; one u64 at `out`, read after the synchronize
-    unsafe { k.draw_total(dev.stream, row, f32, v, 1, maxv, t, out.ptr)? };
+    // SAFETY: the row of v floats and its largest; one u64 at `out`, read after the synchronize
+    unsafe { k.draw_total(dev.stream, row, v, 1, maxv, t, out.ptr)? };
     dev.sync()?;
     let mut got = [0u64; 1];
     out.read(0, &mut got)?;
@@ -338,7 +318,7 @@ pub fn draw_queries(k: &Kern, dev: &Dev, row: u64, f32: bool, maxv: u64, host: &
     let narrow = Query { lo: least.min(most), hi: most, shift: (63 - (least ^ most).leading_zeros().min(63)).saturating_sub(7), ..all };
     for q in [all, Query { lo, floor: crate::sampler::min_floor(0.05), ..all }, narrow] {
         // SAFETY: as above; DRAW_BINS_BYTES at `out`
-        unsafe { k.draw_bins(dev.stream, row, f32, v, &q, out.ptr)? };
+        unsafe { k.draw_bins(dev.stream, row, v, &q, out.ptr)? };
         dev.sync()?;
         let mut w = vec![0u32; crate::kern::DRAW_BINS_BYTES / 4];
         out.read(0, &mut w)?;
@@ -358,7 +338,7 @@ pub fn draw_queries(k: &Kern, dev: &Dev, row: u64, f32: bool, maxv: u64, host: &
     if want.len() <= SELECT_CAP {
         let cap = SELECT_CAP + 1;
         // SAFETY: as above; a count, then `cap` tokens and logits at `out`
-        unsafe { k.draw_tokens(dev.stream, row, f32, v, &narrow, cap, out.ptr, out.ptr + 8, out.ptr + 8 + 4 * cap as u64)? };
+        unsafe { k.draw_tokens(dev.stream, row, v, &narrow, cap, out.ptr, out.ptr + 8, out.ptr + 8 + 4 * cap as u64)? };
         dev.sync()?;
         let mut n = [0u32; 1];
         out.read(0, &mut n)?;
@@ -378,12 +358,12 @@ pub fn draw_queries(k: &Kern, dev: &Dev, row: u64, f32: bool, maxv: u64, host: &
     Ok((asked, bad))
 }
 
-/// The draws a step makes itself (`Kern::draw_rows`) on the `rows` of v bf16 values at `logits`, all rows in one launch as a step's are: for every sampling with a temperature
+/// The draws a step makes itself (`Kern::draw_rows`) on the `rows` of v floats at `logits`, all rows in one launch as a step's are: for every sampling with a temperature
 /// (`sampler::emu::samplings`) and five seeds each row's token is the one the host draws from the row (`Sampler::sample`), and a row nobody draws for keeps its own. Rows with a
 /// value that is not a number or +inf are left out. The draws made and those that differ (each said).
-fn step_draws(k: &Kern, dev: &Dev, logits: u64, v: usize, rows: &[(String, Vec<u16>)], name: &str) -> Result<(usize, usize)> {
+fn step_draws(k: &Kern, dev: &Dev, logits: u64, v: usize, rows: &[(String, Vec<f32>)], name: &str) -> Result<(usize, usize)> {
     use crate::sampler::{emu, Params, Sampler};
-    let host: Vec<Vec<f32>> = rows.iter().map(|r| r.1.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect()).collect();
+    let host: Vec<&Vec<f32>> = rows.iter().map(|r| &r.1).collect();
     let first: Vec<(u32, f32)> = host.iter().map(|h| emu::top(h)[0]).collect();
     let of: Vec<usize> = (0..rows.len()).filter(|&i| !host[i].iter().any(|x| x.is_nan() || *x == f32::INFINITY)).collect();
     let (maxv, tok, room) = (Buf::new(4 * rows.len())?, Buf::new(4 * rows.len())?, Buf::new(32 * rows.len())?);
@@ -407,7 +387,7 @@ fn step_draws(k: &Kern, dev: &Dev, logits: u64, v: usize, rows: &[(String, Vec<u
             let mut got = vec![0i32; rows.len()];
             tok.read(0, &mut got)?;
             for (i, s) in who.iter_mut() {
-                let want = s.sample(&host[*i]) as i32;
+                let want = s.sample(host[*i]) as i32;
                 made += 1;
                 if got[*i] != want {
                     bad += 1;
@@ -457,9 +437,9 @@ pub fn weights_check(dev: &Dev) -> Result<bool> {
     Ok(same)
 }
 
-/// A step's candidates (what the sampler is given, `ModelStep::top`) against the row of bf16 bits they were made from: the 64 largest as the host orders them, token and logit bit
+/// A step's candidates (what the sampler is given, `ModelStep::top`) against the row they were made from: the 64 largest as the host orders them, token and logit bit
 /// for bit, and where `total` is given (a draw's total of the row's weights at its temperature, `ModelStep::total`), that the host's to the unit. The first difference, in words.
-pub fn top_vs_row(cands: &[(u32, f32)], total: Option<(u64, f32)>, row: &[u16]) -> std::result::Result<(), String> {
+pub fn top_vs_row(cands: &[(u32, f32)], total: Option<(u64, f32)>, row: &[f32]) -> std::result::Result<(), String> {
     let want = host_top(row);
     if cands.len() != want.len() {
         return Err(format!("{} candidates, not {}", cands.len(), want.len()));
@@ -470,8 +450,7 @@ pub fn top_vs_row(cands: &[(u32, f32)], total: Option<(u64, f32)>, row: &[u16]) 
         }
     }
     if let Some((got, t)) = total {
-        let host: Vec<f32> = row.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
-        let h = crate::sampler::emu::total(&host, want[0].1, t);
+        let h = crate::sampler::emu::total(row, want[0].1, t);
         if got != h {
             return Err(format!("the total of the weights at temperature {t}: the row's {h}, the GPU's {got}"));
         }
@@ -491,20 +470,21 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
         x ^= x << 17;
         x
     };
-    let bf = |f: f32| (f.to_bits() >> 16) as u16;
+    // (on bf16's grid, where many values are equal, which is what the orders and the draws have trouble with)
+    let bf = |f: f32| f32::from_bits(f.to_bits() & 0xffff_0000);
     let mut bad = 0usize;
-    let mut checked = 0usize;
+    let (mut checked, mut shapes) = (0usize, 0usize);
     let (mut sums, mut off, mut worst) = (0usize, 0usize, 0f64);
     let (mut pchecked, mut pbad, mut psums, mut poff, mut pworst) = (0usize, 0usize, 0usize, 0usize, 0f64);
     let (mut made, mut unlike) = (0usize, 0usize);
     for (v, name) in [(151_936usize, "a vocabulary"), (64, "64 values"), (72, "72 values"), (4096, "4,096 values")] {
-        let mut rows: Vec<(String, Vec<u16>)> = Vec::new();
+        let mut rows: Vec<(String, Vec<f32>)> = Vec::new();
         // a spread of values (the sum of three uniforms: roughly a bell)
         rows.push(("a spread".into(), (0..v).map(|_| bf(((rnd() % 1000 + rnd() % 1000 + rnd() % 1000) as f32 / 150.0) - 10.0)).collect()));
         // 16 levels: the 64th largest has many equals
         rows.push(("16 levels".into(), (0..v).map(|_| bf((rnd() % 16) as f32 * 0.5 - 4.0)).collect()));
         rows.push(("all equal".into(), vec![bf(1.0); v]));
-        rows.push(("both zeros".into(), (0..v).map(|_| if rnd() & 1 == 0 { 0x0000 } else { 0x8000 }).collect()));
+        rows.push(("both zeros".into(), (0..v).map(|_| if rnd() & 1 == 0 { 0.0 } else { -0.0 }).collect()));
         // exactly 70 values at the top, in places of the generator's: 64 of them are taken, the first by index
         let mut r = vec![bf(-3.0); v];
         for _ in 0..70.min(v) {
@@ -519,17 +499,45 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
         rows.push(("63 above, the rest equal".into(), r));
         rows.push(("falling".into(), (0..v).map(|i| bf(-(i as f32) / 64.0)).collect()));
         rows.push(("rising".into(), (0..v).map(|i| bf(i as f32 / 64.0)).collect()));
-        let mut r: Vec<u16> = (0..v).map(|_| bf((rnd() % 100) as f32 - 50.0)).collect();
-        r[v / 3] = 0x7f80;
-        r[v / 2] = 0xff80;
-        r[v - 1] = 0x7f80;
+        let mut r: Vec<f32> = (0..v).map(|_| bf((rnd() % 100) as f32 - 50.0)).collect();
+        r[v / 3] = f32::INFINITY;
+        r[v / 2] = f32::NEG_INFINITY;
+        r[v - 1] = f32::INFINITY;
         rows.push(("infinities".into(), r));
         rows.push(("small and negative".into(), (0..v).map(|_| bf(-100.0 - (rnd() % 64) as f32)).collect()));
         // a third of them taken out (-inf)
-        rows.push(("a third taken out".into(), (0..v).map(|_| if rnd() % 3 == 0 { 0xff80 } else { bf((rnd() % 2000) as f32 / 100.0 - 10.0) }).collect()));
+        rows.push((
+            "a third taken out".into(),
+            (0..v).map(|_| if rnd() % 3 == 0 { f32::NEG_INFINITY } else { bf((rnd() % 2000) as f32 / 100.0 - 10.0) }).collect(),
+        ));
+        // floats as a head leaves them, no two alike as a rule: over a wide range, close together, and close together under a few far above
+        let mut fine = |scale: f32| -> Vec<f32> {
+            (0..v).map(|_| ((rnd() >> 40) as f32 / (1u64 << 24) as f32 + (rnd() >> 40) as f32 / (1u64 << 24) as f32 - 1.0) * scale).collect()
+        };
+        rows.push(("floats".into(), fine(12.0)));
+        rows.push(("floats close together".into(), fine(0.01)));
+        let mut r = fine(0.5);
+        for i in 0..5 {
+            r[(i * 11 + 2) % v] = 9.0 + i as f32 * 1e-6;
+        }
+        rows.push(("a few far above floats close together".into(), r));
+        // the largest more than once, at the cuts between the blocks that share a row (`argmax_f32`, 4,096 entries a block in turn): on both sides of the first cut; first in the second
+        // block's part and again in the row's last entry, which an earlier block may read; and on both sides of every cut but the first
+        const CUT: usize = 4096;
+        let mut tied = |at: &[usize]| -> Vec<f32> {
+            let mut r = fine(3.0);
+            at.iter().for_each(|&i| r[i % v] = 7.25);
+            r
+        };
+        rows.push(("a tie across a cut".into(), tied(&[CUT - 1, CUT])));
+        rows.push(("a tie of the second block and the row's end".into(), tied(&[CUT + 1, v - 1])));
+        rows.push(("ties at every later cut".into(), tied(&(2..=v.div_ceil(CUT).max(2)).flat_map(|b| [b * CUT - 1, b * CUT]).collect::<Vec<_>>())));
+        // a tail of thousands of places with the same first bytes: a place past a draw's list is found by its later bytes
+        rows.push(("floats of one binade".into(), (0..v).map(|_| f32::from_bits(0x3f80_0000 | (rnd() % 5000) as u32)).collect()));
         let n = rows.len();
-        let data: Vec<u16> = rows.iter().flat_map(|r| r.1.iter().copied()).collect();
-        let logits = Buf::new(2 * data.len())?;
+        shapes = n;
+        let data: Vec<f32> = rows.iter().flat_map(|r| r.1.iter().copied()).collect();
+        let logits = Buf::new(4 * data.len())?;
         logits.write(0, &data)?;
         let (tok, val) = (Buf::zeroed(4 * n * crate::kern::TOPK)?, Buf::zeroed(4 * n * crate::kern::TOPK)?);
         // SAFETY: live buffers of the sizes the kernel reads and writes; the stream is synchronized before they are read.
@@ -549,8 +557,30 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
                 println!("DIFFERENT: {name}, {label}: first at {at}: host {:?}, kernel {:?}", want[at], got[at]);
             }
         }
+        // the argmax of each row alone, of three rows and of all of them (a row is shared by as many blocks as the GPU has free), each twice, since the first leaves its room for the second
+        for together in [1, 3.min(n), n] {
+            let (at, top) = (Buf::zeroed(4 * together)?, Buf::zeroed(4 * together)?);
+            for from in 0..=n - together {
+                for _ in 0..2 {
+                    checked += together;
+                    // SAFETY: the rows from `from` on of the n rows of v floats, a token and a value for each; synchronized before they are read.
+                    unsafe { k.argmax_rows(dev.stream, logits.ptr + (4 * v * from) as u64, v as i32, together as u32, at.ptr, top.ptr)? };
+                    dev.sync()?;
+                    let (mut t, mut x) = (vec![0i32; together], vec![0f32; together]);
+                    at.read(0, &mut t)?;
+                    top.read(0, &mut x)?;
+                    for (j, (label, row)) in rows[from..from + together].iter().enumerate() {
+                        let want = host_top(row)[0];
+                        if (t[j], x[j]) != want {
+                            bad += 1;
+                            println!("DIFFERENT: {name}, {label}: the largest of row {j} of {together} is {want:?}, the argmax says {:?}", (t[j], x[j]));
+                        }
+                    }
+                }
+            }
+        }
         // the gather (`Kern::gather_row`: a log-probability's token's own logit): on every row above, the first, the last and 100 tokens of the generator's
-        // places, each the row's own value bit for bit (a bf16 widened: the zeros' signs and the infinities too)
+        // places, each the row's own value bit for bit (the zeros' signs and the infinities too)
         {
             let mut idx: Vec<i32> = vec![0, v as i32 - 1];
             idx.extend((0..100).map(|_| (rnd() % v as u64) as i32));
@@ -558,19 +588,14 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
             ib.write(0, &idx)?;
             for (i, (label, row)) in rows.iter().enumerate() {
                 checked += 1;
-                // SAFETY: row i of the n rows of v bf16 values; idx holds its tokens below v and out room for as many f32; synchronized before out is read.
-                unsafe { k.gather_row(dev.stream, logits.ptr, v, i, ib.ptr, idx.len(), ob.ptr)? };
+                // SAFETY: row i of the n rows of v floats; idx holds its tokens below v and out room for as many f32; synchronized before out is read.
+                unsafe { k.gather_row(dev.stream, logits.ptr + (4 * v * i) as u64, ib.ptr, idx.len(), ob.ptr)? };
                 dev.sync()?;
                 let mut got = vec![0f32; idx.len()];
                 ob.read(0, &mut got)?;
-                if let Some(j) = idx.iter().zip(&got).position(|(&t, g)| g.to_bits() != ((row[t as usize] as u32) << 16)) {
+                if let Some(j) = idx.iter().zip(&got).position(|(&t, g)| g.to_bits() != row[t as usize].to_bits()) {
                     bad += 1;
-                    println!(
-                        "DIFFERENT: {name}, {label}: gathered token {} is {:?}, the row has {:?}",
-                        idx[j],
-                        got[j],
-                        f32::from_bits((row[idx[j] as usize] as u32) << 16)
-                    );
+                    println!("DIFFERENT: {name}, {label}: gathered token {} is {:?}, the row has {:?}", idx[j], got[j], row[idx[j] as usize]);
                 }
             }
         }
@@ -579,16 +604,15 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
             let (c, b, s, o, w) = proc_check(&k, dev, &logits, v, &rows, name, &mut rnd)?;
             (pchecked, pbad, psums, poff, pworst) = (pchecked + c, pbad + b, psums + s, poff + o, pworst.max(w));
         }
-        // a draw's questions of the model's rows (bf16), each of whose largest is a number, about the largest the argmax leaves
+        // a draw's questions of the model's rows, each of whose largest is a number, about the largest the argmax leaves
         for (i, (label, row)) in rows.iter().enumerate() {
-            let host: Vec<f32> = row.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
-            if host.iter().any(|x| x.is_nan() || x.is_infinite()) {
+            if row.iter().any(|x| x.is_nan() || x.is_infinite()) {
                 continue;
             }
             let maxv = Buf::new(4)?;
-            maxv.write(0, &[crate::sampler::emu::top(&host)[0].1])?;
+            maxv.write(0, &[crate::sampler::emu::top(row)[0].1])?;
             for t in [0.6f32, 1.0] {
-                let (c, o) = draw_queries(&k, dev, logits.ptr + (2 * v * i) as u64, false, maxv.ptr, &host, t, &format!("{name}, {label}"))?;
+                let (c, o) = draw_queries(&k, dev, logits.ptr + (4 * v * i) as u64, maxv.ptr, row, t, &format!("{name}, {label}"))?;
                 (psums, poff) = (psums + c, poff + o);
             }
         }
@@ -596,8 +620,7 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
         let (c, o) = step_draws(&k, dev, logits.ptr, v, &rows, name)?;
         (made, unlike) = (made + c, unlike + o);
         // the sum of the exponentials, on the rows with no infinity, at three temperatures (each row's largest, as the argmax leaves it, given)
-        let at = |b: u16| f32::from_bits((b as u32) << 16);
-        let maxes: Vec<f32> = rows.iter().map(|r| r.1.iter().map(|&b| at(b)).fold(f32::NEG_INFINITY, f32::max)).collect();
+        let maxes: Vec<f32> = rows.iter().map(|r| r.1.iter().copied().fold(f32::NEG_INFINITY, f32::max)).collect();
         let (maxv, out) = (Buf::new(4 * n)?, Buf::zeroed(8 * n)?);
         maxv.write(0, &maxes)?;
         for t in [0.6f32, 1.0, 1.7] {
@@ -606,7 +629,7 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
             dev.sync()?;
             let mut got = vec![0f64; n];
             out.read(0, &mut got)?;
-            for (i, (label, row)) in rows.iter().enumerate().filter(|(_, r)| r.1.iter().all(|&b| b & 0x7F80 != 0x7F80)) {
+            for (i, (label, row)) in rows.iter().enumerate().filter(|(_, r)| r.1.iter().all(|x| x.is_finite())) {
                 let want = host_mass(row, t);
                 let rel = (got[i] / want - 1.0).abs();
                 sums += 1;
@@ -624,8 +647,8 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
     // the time of a step's 8 rows of a vocabulary's size
     let v = 151_936usize;
     let rows = 8usize;
-    let logits = Buf::new(2 * v * rows)?;
-    logits.write(0, &(0..v * rows).map(|_| bf((rnd() % 1000) as f32 / 100.0)).collect::<Vec<u16>>())?;
+    let logits = Buf::new(4 * v * rows)?;
+    logits.write(0, &(0..v * rows).map(|_| (rnd() % 1_000_000) as f32 / 1e5).collect::<Vec<f32>>())?;
     let (tok, val) = (Buf::zeroed(4 * rows * crate::kern::TOPK)?, Buf::zeroed(4 * rows * crate::kern::TOPK)?);
     let t = crate::dev::Timer::new()?;
     // SAFETY: as above.
@@ -638,14 +661,28 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
         t.stop(dev.stream)? / 50.0
     };
     println!(
-        "top-64 kernel: {checked} rows of {} shapes checked against the host's order, {bad} differ; {ms:.3} ms for a step's {rows} rows of {v} logits",
-        11
+        "top-64 kernel: {checked} rows of {shapes} shapes checked against the host's order, {bad} differ; {ms:.3} ms for a step's {rows} rows of {v} logits"
     );
+    // the time of a step's argmax: a row, 8 rows, 16 and 64 of that size
+    let mut took = Vec::new();
+    for n in [1usize, 8, 16, 64] {
+        let logits = Buf::zeroed(4 * v * n)?;
+        // SAFETY: n rows of v floats, a token and a value for each.
+        took.push(unsafe {
+            k.argmax_rows(dev.stream, logits.ptr, v as i32, n as u32, tok.ptr, val.ptr)?;
+            t.start(dev.stream)?;
+            for _ in 0..200 {
+                k.argmax_rows(dev.stream, logits.ptr, v as i32, n as u32, tok.ptr, val.ptr)?;
+            }
+            1e3 * t.stop(dev.stream)? / 200.0
+        });
+    }
+    println!("a step's largest logits: {:.1} us for a row of {v}, {:.1} for 8, {:.1} for 16, {:.1} for 64", took[0], took[1], took[2], took[3]);
     // the time of a step's 16 draws of a vocabulary of 262,144, a spread of values: a plain one, and one with a top-k and a top-p
     {
         let (v, rows) = (262_144usize, 16usize);
-        let data: Vec<u16> = (0..v * rows).map(|_| bf(((rnd() % 1000 + rnd() % 1000 + rnd() % 1000) as f32 / 75.0) - 20.0)).collect();
-        let logits = Buf::new(2 * data.len())?;
+        let data: Vec<f32> = (0..v * rows).map(|_| ((rnd() % 100_000 + rnd() % 100_000 + rnd() % 100_000) as f32 / 7500.0) - 20.0).collect();
+        let logits = Buf::new(4 * data.len())?;
         logits.write(0, &data)?;
         let (maxv, tok, room) = (Buf::new(4 * rows)?, Buf::zeroed(4 * rows)?, Buf::new(32 * rows)?);
         let mut ms = [0f32; 2];
@@ -676,8 +713,8 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
     // the sum of the exponentials: a row of Nemotron 3 Super's vocabulary and of Qwen3.5's
     let mut times = Vec::new();
     for v in [131_072usize, 248_320] {
-        let logits = Buf::new(2 * v)?;
-        logits.write(0, &(0..v).map(|_| bf((rnd() % 1000) as f32 / 100.0)).collect::<Vec<u16>>())?;
+        let logits = Buf::new(4 * v)?;
+        logits.write(0, &(0..v).map(|_| (rnd() % 1_000_000) as f32 / 1e5).collect::<Vec<f32>>())?;
         let (maxv, out) = (Buf::new(4)?, Buf::zeroed(8)?);
         maxv.write(0, &[9.99f32])?;
         let t = crate::dev::Timer::new()?;
@@ -695,8 +732,8 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
     println!("sum-of-exponentials kernel: {sums} sums (the rows with no infinity, 3 temperatures) checked against the host's in fp64, the worst {worst:.2e} apart (the bound is 2e-6), {off} beyond; {}", times.join(", "));
     // the rows the draws see, made for a step's 8 rows of a vocabulary's size: four with 500 tokens' logits changed and none taken out, four with half the tokens taken out
     let (v, rows) = (151_936usize, 8usize);
-    let logits = Buf::new(2 * v * rows)?;
-    logits.write(0, &(0..v * rows).map(|_| bf((rnd() % 1000) as f32 / 100.0)).collect::<Vec<u16>>())?;
+    let logits = Buf::new(4 * v * rows)?;
+    logits.write(0, &(0..v * rows).map(|_| (rnd() % 1_000_000) as f32 / 1e5).collect::<Vec<f32>>())?;
     let res: Vec<crate::sampler::Resolved> = (0..rows).map(|i| changes(if i % 2 == 0 { 2 } else { 0 }, v, &mut rnd)).collect();
     let list: Vec<(usize, &crate::sampler::Resolved)> = res.iter().enumerate().collect();
     let (tok, val) = (Buf::zeroed(4 * rows * crate::kern::TOPK)?, Buf::zeroed(4 * rows * crate::kern::TOPK)?);
@@ -737,12 +774,11 @@ mod tests {
             x ^= x << 17;
             x
         };
-        // 5,000 bf16 values with many equal ones
-        let row: Vec<u16> = (0..5000).map(|_| (((next() % 4000) as f32 / 400.0 - 5.0).to_bits() >> 16) as u16).collect();
+        // 5,000 values of bf16's grid, with many equal ones
+        let row: Vec<f32> = (0..5000).map(|_| f32::from_bits(((next() % 4000) as f32 / 400.0 - 5.0).to_bits() & 0xffff_0000)).collect();
         let t = 0.8f32;
         let cands: Vec<(u32, f32)> = host_top(&row).iter().map(|&(i, v)| (i as u32, v)).collect();
-        let host: Vec<f32> = row.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
-        let total = crate::sampler::emu::total(&host, cands[0].1, t);
+        let total = crate::sampler::emu::total(&row, cands[0].1, t);
         assert_eq!(top_vs_row(&cands, Some((total, t)), &row), Ok(()));
         assert!(top_vs_row(&cands, Some((total + 1, t)), &row).unwrap_err().contains("total of the weights"));
         assert_eq!(top_vs_row(&cands, None, &row), Ok(()), "no total asked for");
@@ -750,7 +786,7 @@ mod tests {
         swapped.swap(3, 4);
         assert!(top_vs_row(&swapped, None, &row).unwrap_err().starts_with("candidate 3"));
         let mut off = cands.clone();
-        off[7].1 = f32::from_bits(off[7].1.to_bits() + 0x1_0000);
+        off[7].1 = f32::from_bits(off[7].1.to_bits() + 1);
         assert!(top_vs_row(&off, None, &row).unwrap_err().starts_with("candidate 7"));
         let mut short = cands.clone();
         short.pop();
