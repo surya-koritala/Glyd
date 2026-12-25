@@ -18,6 +18,7 @@ mod exact;
 mod guess_room;
 mod guesses;
 mod judge;
+mod parted;
 mod promptlp;
 mod written;
 
@@ -11361,7 +11362,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("glyd-usercheck-draft-{case}-{}", std::process::id()));
     let o = DynOpts { ctx: 1024, ..dyn_opts(level_layout(level)?) };
-    let r: Result<(Vec<Vec<u32>>, Dyn, Vec<Vec<u32>>)> = (|| {
+    let r: Result<(Vec<Vec<u32>>, Dyn, Option<Routers>, Vec<Vec<u32>>)> = (|| {
         draft_model(case, &dir)?;
         let vocab = crate::runtime::describe::describe_dir(&dir)?.0.desc.vocab as u32;
         let prompts: Vec<Vec<u32>> = (0..users).map(|u| (0..5 + 29 * u as u32).map(|i| 3 + (i * 7919 + u as u32 * 104_729) % (vocab - 3)).collect()).collect();
@@ -11378,10 +11379,12 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
         let mut plain = load_dyn(case, &dir, &o, level)?;
         let want = prompts.iter().map(|p| plain.reply(p, &reply, &mut |_| true).map(|r| r.0)).collect::<Result<Vec<_>>>()?;
         drop(plain);
-        Ok((want, load_drafting_dyn(case, &dir, &o, k)?, prompts))
+        let e = load_drafting_dyn(case, &dir, &o, k)?;
+        let routers = routers_of(&dir, &e)?;
+        Ok((want, e, routers, prompts))
     })();
     let _ = std::fs::remove_dir_all(&dir);
-    let (want, mut e, prompts) = r?;
+    let (want, mut e, routers, prompts) = r?;
     let reply = Reply {
         params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
         max_new: tokens,
@@ -11457,12 +11460,16 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
     }
     let together = ask(&prompts)?;
     let same = together.iter().zip(&want).filter(|(a, b)| a == b).count();
-    fails += prompts.len() - same;
+    drop(s);
+    // (a step of several rows has not the bits of each row alone, so a reply may part at a near tie: each that does is judged where it parts)
+    let far = parted::parted_replies(&mut e, routers.as_ref(), &prompts, &reply, &want, &together, "FAIL")?;
+    fails += far + parted::planted_word(&mut e, routers.as_ref(), &prompts, &reply, &want)?;
     println!(
-        "{} through the scheduler, drafted, {} prompts at once ({slots} sequence at a time): {same} of {} replies the model's own, token for token",
-        if same == prompts.len() { "PASS" } else { "FAIL" },
+        "{} through the scheduler, drafted, {} prompts at once ({slots} sequence at a time): {same} of {} replies the model's own, token for token, {} parted at a near tie",
+        if far == 0 { "PASS" } else { "FAIL" },
         prompts.len(),
-        prompts.len()
+        prompts.len(),
+        prompts.len() - same - far
     );
     if fails > 0 {
         return err(format!("usercheck {case} --draft {k}: {fails} replies not the model's own"));
