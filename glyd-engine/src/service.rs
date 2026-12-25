@@ -433,7 +433,7 @@ pub(crate) fn serve_proof(port: u16, query: &str, peer: Option<std::net::IpAddr>
 }
 
 /// Whose proof a challenge asks for: the service's (`proof`) or a `glyd serve`'s (`serve_proof_of`); each is taken for its own alone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Role {
     Service,
     Serve,
@@ -3980,38 +3980,121 @@ fn send_up(req: &Request, port: u16, caller: Option<&str>) -> Result<TcpStream, 
     };
     // (the request's id, the client's or the service's own, which the model's server echoes; the caller's trace context, traceparent and tracestate, passes as
     // the client sent it, so that the model's spans are the caller's span's children)
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{}", req.method, unchallenged(&req.path), id_line());
-    if let Some(c) = caller {
-        head.push_str(&format!("{CALLER_HEADER}: {c}\r\n"));
-    }
+    let caller = caller.map_or(String::new(), |c| format!("{CALLER_HEADER}: {c}\r\n"));
+    write_on(&mut up, req, port, &format!("{}{caller}", id_line()), &["x-request-id"]).map_err(|_| "the model's program is not answering")?;
+    Ok(up)
+}
+
+/// `req` written on `up`, a connection to the server on `port` of this computer that has proved itself: `lines` are its first headers, and of the client's own
+/// `not` is left out, with those that are for one connection alone.
+fn write_on(up: &mut TcpStream, req: &Request, port: u16, lines: &str, not: &[&str]) -> std::io::Result<()> {
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{lines}", req.method, unchallenged(&req.path));
     for (k, v) in &req.headers {
+        let name = k.to_ascii_lowercase();
         // (the worker is on this computer's own address: it takes the service's checks as done; hop-by-hop headers and the length, which is set below, are not passed;
         // nor a caller's line a client sent: the worker is told the caller by the service alone)
-        if [
-            "host",
-            "origin",
-            "connection",
-            "content-length",
-            "transfer-encoding",
-            "keep-alive",
-            "te",
-            "upgrade",
-            "proxy-connection",
-            "expect",
-            "x-request-id",
-            "x-glyd-caller",
-        ]
-        .contains(&k.to_ascii_lowercase().as_str())
+        if ["host", "origin", "connection", "content-length", "transfer-encoding", "keep-alive", "te", "upgrade", "proxy-connection", "expect", "x-glyd-caller"]
+            .contains(&name.as_str())
+            || not.contains(&name.as_str())
         {
             continue;
         }
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str(&format!("Content-Length: {}\r\n\r\n", req.body.len()));
-    if up.write_all(head.as_bytes()).and_then(|_| up.write_all(&req.body)).is_err() {
-        return Err("the model's program is not answering");
+    up.write_all(head.as_bytes()).and_then(|_| up.write_all(&req.body))
+}
+
+/// The way one program goes to a server of this account on this computer for as long as it runs (`glyd code`'s agent): an address of this process's own, on a port
+/// nobody else can have while it is held, and a key made for it. A server proves the account's secret for one connection; a program that keeps the server's
+/// address would send its later requests to whatever has the port by then. So every request goes on over a connection of its own that the server has proved
+/// the secret on now (`proved_conn`), and to nothing else.
+pub(crate) struct Way {
+    /// The address's listener, held here too: a program that is started with it keeps the port from every other one (`crate::os::spawn_holding`).
+    pub held: TcpListener,
+    pub port: u16,
+    /// What a request must come with (`Authorization: Bearer`).
+    pub key: String,
+}
+
+/// Every request on `l` answered with the error `code` in the words `why`, for as long as this process runs.
+pub(crate) fn answer_all(l: &TcpListener, code: u16, why: &str) {
+    loop {
+        let Ok((s, _)) = l.accept() else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        let why = why.to_string();
+        let _ = std::thread::Builder::new().spawn(move || {
+            let mut s = Stream::Plain(s);
+            // (it is read whole first: a connection closed with some of it unread takes the answer with it)
+            let _ = read_request(&mut s, &crate::server::Times::default());
+            error(&mut s, code, &why);
+        });
     }
-    Ok(up)
+}
+
+/// Where a `Way` leads: the server's port and role, and the key it asks for, if any.
+struct Towards {
+    port: u16,
+    role: Role,
+    secret: String,
+    key: Option<String>,
+    own: Option<String>,
+}
+
+impl Way {
+    pub(crate) fn open(port: u16, role: Role, secret: &str, key: Option<&str>) -> std::io::Result<Way> {
+        let held = TcpListener::bind("127.0.0.1:0")?;
+        let own = random_hex(32);
+        let to = Arc::new(Towards { port, role, secret: secret.into(), key: key.map(str::to_string), own: Some(own.clone()) });
+        let l = held.try_clone()?;
+        std::thread::Builder::new().name("way".into()).spawn(move || loop {
+            match l.accept() {
+                Ok((s, _)) => {
+                    let to = to.clone();
+                    // (a computer with no thread to give: the connection is closed, and its program asks again)
+                    let _ = std::thread::Builder::new().name("way".into()).spawn(move || to.pass(Stream::Plain(s)));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        })?;
+        Ok(Way { port: held.local_addr()?.port(), held, key: own })
+    }
+}
+
+impl Towards {
+    /// One request from `client` and its answer, as it comes. The server is told at once where the client leaves.
+    fn pass(&self, mut client: Stream) {
+        let req = match read_request(&mut client, &crate::server::Times::default()) {
+            Ok(req) => req,
+            Err((code, why)) => return error(&mut client, code, &why),
+        };
+        if !key_ok(&self.own, req.header("authorization")) {
+            return error(&mut client, 401, "this address is for the program that glyd code opened, and the request has not its key");
+        }
+        let up = proved_conn(("127.0.0.1", self.port), &self.secret, self.role);
+        let mut up = match up {
+            Ok(up) => up,
+            Err(e) => return error(&mut client, 502, &format!("the model does not answer: {}", e.words("Glyd's server", self.port))),
+        };
+        let auth = self.key.as_ref().map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+        if write_on(&mut up, &req, self.port, &auth, &["authorization"]).is_err() {
+            return error(&mut client, 502, &format!("the model does not answer: Glyd's server on port {} closed the connection", self.port));
+        }
+        let gone = client.tcp().try_clone().and_then(|c| Ok((c, up.try_clone()?)));
+        if let Ok((mut c, up)) = gone {
+            let _ = std::thread::Builder::new().name("way".into()).spawn(move || {
+                // (it says nothing more: this ends as it leaves, or as its answer has ended)
+                c.set_read_timeout(None).ok();
+                let mut b = [0u8; 256];
+                while matches!(c.read(&mut b), Ok(n) if n > 0) {}
+                let _ = up.shutdown(Shutdown::Both);
+            });
+        }
+        pour(&mut up, &mut client);
+        let _ = client.tcp().shutdown(Shutdown::Both);
+    }
 }
 
 fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) {
@@ -4019,6 +4102,11 @@ fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) 
         Ok(up) => up,
         Err(why) => return error(client, 503, why),
     };
+    pour(&mut up, client);
+}
+
+/// The answer that comes on `up` written to `client` as it comes, to its end.
+fn pour(up: &mut TcpStream, client: &mut Stream) {
     client.set_nodelay(true).ok();
     let mut buf = [0u8; 16 << 10];
     loop {
@@ -9596,5 +9684,198 @@ pub(crate) mod tests {
         assert_eq!(why_in_a_line(&of("exit status: 3", &format!("glyd: no kernels run on Tesla T4\n{plan}"))), "glyd: no kernels run on Tesla T4");
         assert_eq!(why_in_a_line(&of("exit code: 0xc0000005", plan)), "its process ended: exit code: 0xc0000005");
         assert_eq!(why_in_a_line("no such file"), "no such file");
+    }
+}
+
+#[cfg(test)]
+mod way_tests {
+    use super::*;
+    use std::sync::mpsc::{channel, Receiver};
+
+    /// A `glyd serve` of the account that has `secret`: it proves itself on each connection, and gives the connection and its request to `then`. Its port, and what it
+    /// was asked for besides the proof.
+    fn proving(secret: &'static str, then: impl Fn(TcpStream, Request) + Send + Sync + 'static) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (asked, then) = (Arc::new(Mutex::new(Vec::new())), Arc::new(then));
+        let all = asked.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let (all, then) = (all.clone(), then.clone());
+                std::thread::spawn(move || {
+                    let mut s = Stream::Plain(s);
+                    while let Ok(req) = read_request(&mut s, &crate::server::Times::default()) {
+                        if let Some(c) = req.path.split_once('?').and_then(|(_, q)| challenge_of(q)) {
+                            let body = format!("{{\"proof\":\"{}\"}}", serve_proof_of(secret, "127.0.0.1".parse().unwrap(), port, c));
+                            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len());
+                            s.write_all((head + &body).as_bytes()).unwrap();
+                            continue;
+                        }
+                        let own: Vec<String> = req.headers.iter().filter(|(k, _)| k != "Host").map(|(k, v)| format!("{k}: {v}")).collect();
+                        all.lock().unwrap().push(format!("{} {} {}", req.method, req.path, own.join(" ")));
+                        return then(s.tcp().try_clone().unwrap(), req);
+                    }
+                });
+            }
+        });
+        (port, asked)
+    }
+
+    /// `words` as a request on `way` with the key `key`.
+    fn ask(way: &Way, key: &str, words: &[u8]) -> TcpStream {
+        let mut s = TcpStream::connect(("127.0.0.1", way.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let head = format!("POST /v1/chat/completions?x=1 HTTP/1.1\r\nHost: here\r\nAuthorization: Bearer {key}\r\nX-Of-Its-Own: 7\r\n");
+        s.write_all(format!("{head}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n", words.len()).as_bytes()).unwrap();
+        s.write_all(words).unwrap();
+        s
+    }
+
+    fn all_of(mut s: TcpStream) -> Vec<u8> {
+        let mut said = Vec::new();
+        s.read_to_end(&mut said).unwrap();
+        said
+    }
+
+    fn text_of(s: TcpStream) -> String {
+        String::from_utf8(all_of(s)).unwrap()
+    }
+
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+
+    #[test]
+    fn a_way_takes_its_own_key_alone_and_gives_the_server_the_servers() {
+        let (port, asked) = proving("mine", |mut s, req| s.write_all(&[OK, &req.body].concat()).unwrap());
+        let way = Way::open(port, Role::Serve, "mine", Some("sk-server")).unwrap();
+        assert!(way.port != port && way.key.len() == 64);
+        assert!(text_of(ask(&way, &way.key, b"words")).ends_with("\r\n\r\nwords"));
+        // the server is given its own key and not the way's, and the program's other headers as they are
+        let one = "POST /v1/chat/completions?x=1 Connection: close Authorization: Bearer sk-server X-Of-Its-Own: 7 Content-Length: 5";
+        assert_eq!(*asked.lock().unwrap(), [one]);
+        // any other key, the server's too, and none: refused, and the server is not asked
+        for key in ["sk-server", "", &way.key[1..], &way.key.to_uppercase()] {
+            let said = text_of(ask(&way, key, b"words"));
+            assert!(said.starts_with("HTTP/1.1 401 ") && !said.contains(&way.key), "{key}: {said}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        // a server that asks for no key is given none
+        let (port, asked) = proving("mine", |mut s, _| s.write_all(OK).unwrap());
+        let way = Way::open(port, Role::Serve, "mine", None).unwrap();
+        text_of(ask(&way, &way.key, b""));
+        assert!(!asked.lock().unwrap()[0].contains("Authorization"), "{:?}", asked.lock().unwrap());
+    }
+
+    /// Where `glyd code` has ended, whatever is sent to its address has the one answer.
+    #[test]
+    fn an_address_whose_way_has_ended_has_one_answer() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        std::thread::spawn(move || answer_all(&l, 502, "it has ended"));
+        let sent: [&[u8]; 5] = [
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nwords",
+            b"GET /health?challenge=00&port=1 HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"\x16\x03\x01\x02\x00\x01\x00 no request at all \r\n\r\n",
+            b"",
+        ];
+        for words in sent {
+            let mut s = TcpStream::connect(at).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            s.write_all(words).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let said = text_of(s);
+            assert!(said.starts_with("HTTP/1.1 502 ") && said.contains("it has ended"), "{words:?}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_way_leads_to_nothing_that_has_not_proved_itself() {
+        // another account's Glyd; the proof of the other role; a program that answers everything the same
+        let (theirs, asked) = proving("another account's", |mut s, _| s.write_all(OK).unwrap());
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (any, got) = (l.local_addr().unwrap().port(), Arc::new(Mutex::new(String::new())));
+        let all = got.clone();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                all.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: keep-alive\r\n\r\n{\"proof\":\"00\"}");
+            }
+        });
+        for (port, role, secret) in [(theirs, Role::Serve, "mine"), (theirs, Role::Service, "another account's"), (any, Role::Serve, "mine")] {
+            let way = Way::open(port, role, secret, Some("sk-server")).unwrap();
+            let said = text_of(ask(&way, &way.key, b"my words"));
+            assert!(said.starts_with("HTTP/1.1 502 ") && said.contains("does not prove this account's secret"), "{said}");
+        }
+        assert!(asked.lock().unwrap().is_empty());
+        let got = got.lock().unwrap().clone();
+        assert!(got.starts_with("GET /health?challenge=") && !got.contains("my words") && !got.contains("sk-server"), "{got}");
+        // nothing there at all
+        let none = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let way = Way::open(none, Role::Serve, "mine", None).unwrap();
+        let said = text_of(ask(&way, &way.key, b"my words"));
+        assert!(said.starts_with("HTTP/1.1 502 ") && said.contains("the model does not answer"), "{said}");
+    }
+
+    #[test]
+    fn an_answer_comes_through_a_way_as_it_is_written() {
+        let (seen, was_seen) = channel::<()>();
+        let was_seen = Mutex::new(was_seen);
+        // (the second part is written once the first is read: an answer that is kept back comes never)
+        let (port, _) = proving("mine", move |mut s, _| {
+            s.write_all(&[OK, b"data: one\n\n"].concat()).unwrap();
+            let read: &Receiver<()> = &was_seen.lock().unwrap();
+            read.recv_timeout(Duration::from_secs(20)).expect("the first part did not come while the second was not written");
+            s.write_all(b"data: two\n\n").unwrap();
+        });
+        let way = Way::open(port, Role::Serve, "mine", None).unwrap();
+        let mut s = ask(&way, &way.key, b"words");
+        let (mut said, mut buf) = (Vec::new(), [0u8; 256]);
+        while !said.ends_with(b"one\n\n") {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "{}", String::from_utf8_lossy(&said));
+            said.extend_from_slice(&buf[..n]);
+        }
+        seen.send(()).unwrap();
+        assert_eq!(text_of(s), "data: two\n\n");
+    }
+
+    #[test]
+    fn a_server_sees_at_once_that_the_program_on_a_way_has_left() {
+        let (told, left) = channel();
+        let (come, there) = channel();
+        // (it writes nothing, as a server that still reads the prompt: only the connection itself can say it)
+        let (port, _) = proving("mine", move |mut s, _| {
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            come.send(()).unwrap();
+            told.send(matches!(s.read(&mut [0u8; 1]), Ok(0))).unwrap();
+        });
+        let way = Way::open(port, Role::Serve, "mine", None).unwrap();
+        let s = ask(&way, &way.key, b"words");
+        there.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(left.recv_timeout(Duration::from_millis(200)).is_err(), "the server was left while the program waited");
+        drop(s);
+        assert!(left.recv_timeout(Duration::from_secs(5)).expect("the server was not told"));
+    }
+
+    #[test]
+    fn pictures_and_long_answers_come_through_a_way_whole() {
+        let picture: Vec<u8> = (0..20u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        // (the answer: what came, twice)
+        let (port, _) = proving("mine", |mut s, req| s.write_all(&[OK, &req.body, &req.body].concat()).unwrap());
+        let way = Way::open(port, Role::Serve, "mine", None).unwrap();
+        let said = all_of(ask(&way, &way.key, &picture));
+        assert!(said[OK.len()..] == [&picture[..], &picture[..]].concat(), "{} bytes of {}", said.len() - OK.len(), 2 * picture.len());
+        // and several at once, each its own
+        std::thread::scope(|sc| {
+            for i in 0..8 {
+                let way = &way;
+                sc.spawn(move || {
+                    let words = vec![b'a' + i; 100_000 + i as usize];
+                    assert!(all_of(ask(way, &way.key, &words)).ends_with(&[&words[..], &words[..]].concat()));
+                });
+            }
+        });
     }
 }

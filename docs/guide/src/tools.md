@@ -102,7 +102,8 @@ No release of Glyd has Glyd Code yet. Until one has, `glyd code` opens the OpenC
   away, and leaves your settings and conversations. Its licences are beside it (`LICENSES.txt`).
 - **The model.** Where a `glyd serve` or the background service runs here already, its model is used, and `glyd code` alone is enough. Else the model you
   name is loaded (and downloaded first, where it is not here), and let go when Glyd Code ends, or is killed. The first line says which model answers, at which
-  level, and with how much context; the panel beside the conversation says it too, with the memory the model holds.
+  level, and with how much context; the panel beside the conversation says it too, with the memory the model holds. Where `glyd code` itself is killed, Glyd Code
+  and what it started end with it.
 - **Another model.** `ctrl+p`, then *Switch model*, lists every model of this computer that calls tools. Choosing one loads it, which the screen says while it lasts.
   Where a `glyd serve` of yours answers, its one model is the list.
 - **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
@@ -111,7 +112,8 @@ No release of Glyd has Glyd Code yet. Until one has, `glyd code` opens the OpenC
   a tool server or a plugin that you add is asked when you use it, and so is a page your model fetches or a search you have allowed. An agent that a project adds and
   gives another model keeps that model, so work handed to it goes to that model's provider; the two agents Glyd Code starts with, `build` and `plan`, work on
   Glyd's model whatever a project's settings say.
-- **Which servers are used.** An agent runs the commands its model asks for, so `glyd code` uses only a server that proves it was started by your own account.
+- **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it
+  was started by your own account. Where the server has ended, Glyd Code says so and nothing is sent.
 - **Its settings** are in `~/.config/glyd/code`, its conversations in `~/.local/share/glyd/code`. An OpenCode that you have installed is not touched, and touches
   nothing of it. A project's own `opencode.json` and `.opencode` folder are read, as OpenCode reads them.
 - **Its own words** follow `--`: `glyd code MODEL -- --auto`, `glyd code MODEL -- run "TASK"` for one task with no screen, `glyd code -- mcp list`. Words that would

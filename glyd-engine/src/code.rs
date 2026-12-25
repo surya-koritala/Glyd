@@ -5,8 +5,10 @@
 //!
 //! The model: a server of this account that runs here already (`server_here`, `service_here`), else one started for it (`Own`), which ends when the agent does,
 //! and when this process does, however it ends (`when_starter_ends`): a service of its own for Glyd Code, whose list has every model of this computer
-//! (`own_service`), a `glyd serve` for an OpenCode (`own_server`). An agent runs the commands its model asks for, so a server is used only once it has
-//! proved this account's secret: another program on Glyd's port could otherwise run commands as the person at the keyboard.
+//! (`own_service`), a `glyd serve` for an OpenCode (`own_server`). An agent runs the commands its model asks for, so each of its requests goes to a server that
+//! has proved this account's secret for that request, through an address of this process's own (`service::Way`): another program that has the server's port, from
+//! the start or once the server has ended, could otherwise run commands as the person at the keyboard. This process's own port stays taken for as long as the
+//! agent runs, and the agent ends when this process does, however it ends (`Guard`).
 
 use crate::args::Args;
 use crate::service::{self, NotSent, Role};
@@ -29,6 +31,12 @@ const OLDEST: u32 = 2;
 /// The variable that tells a `glyd serve` or a `glyd service` that its standard input is held by the program that started it: it ends when that does
 /// (`when_starter_ends`).
 pub(crate) const LIFELINE: &str = "GLYD_ENDS_WITH_STDIN";
+
+/// The variable with the key of this session's own address, which OpenCode sends (`service::Way`).
+const WAY_KEY: &str = "GLYD_CODE_KEY";
+
+/// The variable that makes a `glyd code` the process that ends OpenCode when the one that started both is gone (`Guard`): the listener it was given, by its number.
+const GUARD: &str = "GLYD_CODE_GUARD";
 
 /// OpenCode's own site, and its install line for this system.
 const SITE: &str = "https://opencode.ai";
@@ -121,11 +129,11 @@ fn text_over(theirs: Option<&str>, ours: Value) -> Result<String, String> {
     }
 }
 
-/// The environment OpenCode gets beside the person's own: the settings, none of the models it offers from a cloud where nobody has set one up (the person asked
+/// The environment OpenCode gets beside the person's own: the settings, the key of the address they name, none of the models it offers from a cloud where nobody has set one up (the person asked
 /// for the model on this computer), and no fetch of its list of the world's models (the list it came with, or fetched last, stays).
 /// Glyd Code needs neither word: it has none of those models and fetches no list. It is told how it is opened again (`again`), for the line it ends with.
-fn environment(settings: String, ours: Option<String>) -> Vec<(&'static str, String)> {
-    let mut env = vec![("OPENCODE_CONFIG_CONTENT", settings)];
+fn environment(settings: String, key: &str, ours: Option<String>) -> Vec<(&'static str, String)> {
+    let mut env = vec![("OPENCODE_CONFIG_CONTENT", settings), (WAY_KEY, key.into())];
     match ours {
         Some(again) => env.push(("GLYD_CODE_AGAIN", again)),
         None => env.extend([("OPENCODE_DISABLE_FREE_MODELS", "1".into()), ("OPENCODE_DISABLE_MODELS_FETCH", "1".into())]),
@@ -156,7 +164,7 @@ impl Agent {
     /// The agent as it is started in `folder`: with this process's environment and `env` over it. Glyd Code gets no variable that the person has set for an
     /// OpenCode, but the one that says where Git's shell is on Windows.
     fn opened(&self, folder: &Path, env: Vec<(&'static str, String)>) -> Command {
-        let mut c = Command::new(&self.program);
+        let mut c = started(&self.program);
         c.current_dir(folder);
         if self.ours {
             for (k, _) in std::env::vars_os() {
@@ -357,6 +365,48 @@ fn runs(p: &Path) -> bool {
     m.is_file() && may
 }
 
+/// `program` as it is started. npm's `opencode.cmd` starts `node` by its name, and Windows' command interpreter looks for a name in the current folder first, which
+/// is the project's: a project with a `node.exe` of its own would have it run. So what the file starts is started here, by whole paths. A file that is not
+/// read so is run with the current folder left out of that search (which every program under it then has too, down to the shells OpenCode opens).
+fn started(program: &Path) -> Command {
+    if !program.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd")) {
+        return Command::new(program);
+    }
+    let folder = program.parent().unwrap_or(Path::new(""));
+    if let Some((first, script)) = std::fs::read_to_string(program).ok().and_then(|t| behind(&t, folder, std::env::var_os("PATH"))) {
+        let mut c = Command::new(first);
+        c.args(script);
+        return c;
+    }
+    let mut c = Command::new(program);
+    c.env("NoDefaultCurrentDirectoryInExePath", "1");
+    c
+}
+
+/// What the text of a `.cmd` in `folder`, as npm and pnpm write them, starts: a program by its whole path, and the script it is given where the program is node: the
+/// one beside the file, else the first of `path`'s whole folders. None: it is not such a file, or what it names is not there.
+fn behind(text: &str, folder: &Path, path: Option<std::ffi::OsString>) -> Option<(PathBuf, Option<PathBuf>)> {
+    // (the line that takes the command's words: `... "%dp0%\node_modules\...\opencode" %*`)
+    let line = text.lines().rev().find(|l| l.contains("%*"))?;
+    let (before, _) = line.rsplit_once("%*")?;
+    let (start, last) = before.trim_end().strip_suffix('"')?.rsplit_once('"')?;
+    let rest = ["%dp0%", "%~dp0"].iter().find_map(|d| last.strip_prefix(d))?.trim_start_matches('\\');
+    let whole = |rest: &str| Some(rest.split('\\').fold(folder.to_path_buf(), |p, x| p.join(x))).filter(|p| p.is_file());
+    if rest.contains(['%', '/']) {
+        return None;
+    }
+    let target = whole(rest)?;
+    if target.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        return Some((target, None));
+    }
+    let node = start.contains("node") || (start.contains("%_prog%") && text.contains("\"_prog=node\""));
+    if !node {
+        return None;
+    }
+    let mut folders = path.iter().flat_map(std::env::split_paths).filter(|d| d.is_absolute()).map(|d| d.join("node.exe"));
+    Some((whole("node.exe").or_else(|| folders.find(|p| p.is_file()))?, Some(target)))
+}
+
 /// The version in what `opencode --version` says (`opencode v2.6.7`): its first number, and the version as it says it.
 fn version(said: &str) -> Option<(u32, String)> {
     said.split_whitespace().find_map(|w| {
@@ -370,7 +420,7 @@ fn version(said: &str) -> Option<(u32, String)> {
 fn opencode_of(at: Vec<PathBuf>) -> Result<(PathBuf, String), Stop> {
     let mut old = None;
     for p in at {
-        let mut c = Command::new(&p);
+        let mut c = started(&p);
         c.arg("--version");
         let said = said_by(c, Duration::from_secs(30))?.map(|(_, s)| s).unwrap_or_default();
         match version(&said) {
@@ -710,11 +760,7 @@ impl Own {
         let said = |e: std::io::Error| Stop::Why(format!("{}: {e}", log.display()));
         let out = o.open(&log).map_err(said)?;
         c.env(LIFELINE, "1").stdin(Stdio::piped()).stdout(out.try_clone().map_err(said)?).stderr(out);
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut c, 0);
-        // (CREATE_NEW_PROCESS_GROUP)
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0000_0200);
+        apart(&mut c);
         let child = c.spawn().map_err(|e| Stop::Why(format!("the model's server did not start: {e}")))?;
         let mut own = Own { child, port: 0, log };
         let mut shown = 0;
@@ -1128,13 +1174,143 @@ fn code_of(s: ExitStatus) -> i32 {
     s.code().or(signal.map(|n| 128 + n)).unwrap_or(1)
 }
 
-/// `c` with this process's own terminal, waited for to its end: its exit code. This process asked to end asks it to.
-fn on_this_terminal(name: &str, mut c: Command) -> Result<i32, String> {
-    let mut child = c.spawn().map_err(|e| format!("{name} did not start: {e}"))?;
+/// `c` in a process group of its own, which a Ctrl-C at the terminal does not reach.
+fn apart(c: &mut Command) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(c, 0);
+    // (CREATE_NEW_PROCESS_GROUP)
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(c, 0x0000_0200);
+    #[cfg(not(any(unix, windows)))]
+    let _ = c;
+}
+
+/// What ends OpenCode when this process is gone and has not seen it end: a `glyd code` that waits on a pipe this one holds. It has the port OpenCode knows too
+/// (`service::Way`), and until nothing of OpenCode runs any more it answers there that `glyd code` has ended: a request would else wait on a port where nobody
+/// takes it.
+struct Guard(Child);
+
+impl Guard {
+    fn stand(held: &std::net::TcpListener) -> Result<Guard, String> {
+        let mut c = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        #[cfg(not(test))]
+        c.arg("code");
+        // (the program of these tests would run every test with that word in its name: one of them is the guard)
+        #[cfg(test)]
+        c.args(["--exact", "code::tests::the_guard_of_the_other_tests"]);
+        c.env(GUARD, crate::os::number_of(held).to_string()).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        apart(&mut c);
+        crate::os::spawn_holding(&mut c, held).map(Guard).map_err(|e| format!("a part of glyd code did not start: {e}"))
+    }
+
+    /// `opencode` is the one.
+    fn watch(&mut self, opencode: &Child) {
+        let _ = self.0.stdin.as_mut().map(|i| writeln!(i, "{}", opencode.id()));
+    }
+
+    /// OpenCode has ended.
+    fn done(mut self) {
+        let _ = self.0.stdin.take().map(|mut i| writeln!(i, "ended"));
+        let _ = self.0.wait();
+    }
+}
+
+/// In the process that `Guard` started, which has the listener `held`: what it is told is OpenCode's number, and then that it has ended. A pipe that closes on the
+/// first alone was held by a process that is gone.
+fn guard(held: std::net::TcpListener) -> i32 {
+    let mut said = String::new();
+    let _ = std::io::stdin().read_to_string(&mut said);
+    let mut lines = said.lines();
+    if let (Some(Ok(opencode)), None) = (lines.next().map(str::parse::<u32>), lines.next()) {
+        std::thread::spawn(move || service::answer_all(&held, 502, "glyd code has ended, and the model's address with it: start glyd code again"));
+        end_all(opencode);
+    }
+    0
+}
+
+/// `first` and every process that comes from it, ended: asked to, as OpenCode then gives the terminal back, and killed where one has not in five seconds.
+#[cfg(unix)]
+fn end_all(first: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let (mut asked, mut patience) = (Vec::new(), Instant::now() + Duration::from_secs(5));
+    loop {
+        let here = processes();
+        let mut of = vec![first];
+        let mut at = 0;
+        while let Some(&p) = of.get(at) {
+            of.extend(here.iter().filter(|(_, from)| *from == p).map(|(n, _)| *n));
+            at += 1;
+        }
+        // (one whose own starter has ended by now is under the system's first process, and was asked already)
+        of.extend(asked.iter().filter(|p| !of.contains(p)).copied().collect::<Vec<_>>());
+        of.retain(|p| here.iter().any(|(n, _)| n == p));
+        if of.is_empty() {
+            return;
+        }
+        let late = Instant::now() > patience;
+        for p in of {
+            if late || !asked.contains(&p) {
+                // SAFETY: a signal (SIGKILL, SIGTERM) to a process of this account's; no memory is read.
+                unsafe { kill(p as i32, if late { 9 } else { 15 }) };
+                asked.push(p);
+            }
+        }
+        if late {
+            patience = Instant::now() + Duration::from_secs(1);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// On Windows its own `taskkill` ends a process with all that come from it.
+#[cfg(not(unix))]
+fn end_all(first: u32) {
+    let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from).join("System32");
+    let _ = Command::new(system.join("taskkill.exe")).args(["/PID", &first.to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).status();
+}
+
+/// The processes that run, each with the one it comes from. (One that has ended and is not yet asked for its exit code runs no more.)
+#[cfg(target_os = "linux")]
+fn processes() -> Vec<(u32, u32)> {
+    let of = |pid: u32| {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // (its name, in brackets, may have any sign in it)
+        let mut f = s.rsplit_once(')')?.1.split_whitespace();
+        let state = f.next()?;
+        let parent = f.next()?.parse().ok()?;
+        (!matches!(state, "Z" | "X")).then_some((pid, parent))
+    };
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| of(e.file_name().to_str()?.parse().ok()?)).collect()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn processes() -> Vec<(u32, u32)> {
+    let said = Command::new("/bin/ps").args(["-axo", "pid=,ppid=,state="]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let of = |l: &str| {
+        let mut f = l.split_whitespace();
+        let (pid, from, state) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?);
+        (!state.starts_with('Z')).then_some((pid, from))
+    };
+    said.map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(of).collect()).unwrap_or_default()
+}
+
+/// `c` with this process's own terminal, waited for to its end: its exit code. This process asked to end asks it to. `held`: the port of the model that it knows (`Guard`), where it has one.
+fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListener>) -> Result<i32, String> {
+    let mut guard = held.map(Guard::stand).transpose()?;
+    let child = held.map_or_else(|| c.spawn(), |l| crate::os::spawn_holding(&mut c, l));
+    let mut child = child.map_err(|e| format!("{name} did not start: {e}"))?;
+    if let Some(g) = &mut guard {
+        g.watch(&child);
+    }
     let mut told = false;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                if let Some(g) = guard {
+                    g.done();
+                }
                 // (a program that was killed has not given the terminal back: the screen it had, the mouse, the cursor)
                 #[cfg(unix)]
                 if std::os::unix::process::ExitStatusExt::signal(&status).is_some() {
@@ -1155,19 +1331,25 @@ fn on_this_terminal(name: &str, mut c: Command) -> Result<i32, String> {
     }
 }
 
-/// `opencode serve`: OpenCode's own server, which has its page, on a port of 127.0.0.1. Its password is always on: the page can run commands.
+/// `opencode serve`: OpenCode's own server, which has its page, on a port of 127.0.0.1. Its password is always on: the page can run commands. It is made for this
+/// start and never the person's own (OPENCODE_PASSWORD): once the server has ended, another program can have its port, and a page that is still open in the
+/// browser sends its password there, where it then opens nothing.
 struct Page {
     child: Child,
     port: u16,
     password: String,
+    guard: Option<Guard>,
 }
 
 impl Page {
-    fn start(mut c: Command, words: &[String], password: String) -> Result<Page, Stop> {
+    fn start(mut c: Command, words: &[String], held: &std::net::TcpListener) -> Result<Page, Stop> {
+        let password = service::random_hex(16);
         c.args(["serve", "--hostname", "127.0.0.1", "--port", "0"]).args(words).env("OPENCODE_PASSWORD", &password).stdin(Stdio::null()).stdout(Stdio::piped());
-        let mut child = c.spawn().map_err(|e| format!("OpenCode did not start: {e}"))?;
+        let mut guard = Guard::stand(held)?;
+        let mut child = crate::os::spawn_holding(&mut c, held).map_err(|e| format!("OpenCode did not start: {e}"))?;
+        guard.watch(&child);
         let out = child.stdout.take().expect("the output is a pipe");
-        let mut page = Page { child, port: 0, password };
+        let mut page = Page { child, port: 0, password, guard: Some(guard) };
         let (tx, rx) = std::sync::mpsc::channel();
         // (read to its end, not only to the line that is wanted: a pipe nobody reads fills up and stops the program that writes to it)
         std::thread::spawn(move || {
@@ -1220,6 +1402,9 @@ impl Drop for Page {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(g) = self.guard.take() {
+            g.done();
+        }
     }
 }
 
@@ -1328,9 +1513,8 @@ fn is_mine(table: &str, from: std::net::SocketAddr, to: std::net::SocketAddr, ui
 }
 
 /// `--web`: OpenCode's page in the browser, for as long as this command runs.
-fn on_a_page(c: Command, words: &[String]) -> Result<i32, Stop> {
-    let password = std::env::var("OPENCODE_PASSWORD").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| service::random_hex(16));
-    let mut page = Page::start(c, words, password)?;
+fn on_a_page(c: Command, words: &[String], held: &std::net::TcpListener) -> Result<i32, Stop> {
+    let mut page = Page::start(c, words, held)?;
     let opened = open_browser(&page.link()?);
     let link = page.link()?;
     match opened {
@@ -1384,6 +1568,9 @@ fn calls_tools(cache: &Path, repo: &str) -> bool {
 
 /// `glyd code [MODEL] [--dir FOLDER] [--web] [--context N]`.
 pub fn code(a: &Args) -> i32 {
+    if let Some(held) = std::env::var(GUARD).ok().and_then(|n| n.parse().ok()) {
+        return guard(crate::os::listener_of(held));
+    }
     sig::install();
     match code_in(a) {
         Ok(code) => code,
@@ -1433,21 +1620,21 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     if plain && agent.ours {
         let mut c = agent.opened(&folder, Vec::new());
         c.args(&words);
-        return Ok(on_this_terminal(agent.name(), c)?);
+        return Ok(on_this_terminal(agent.name(), c, None)?);
     }
     let model = a.pos.get(1).map(String::as_str);
     let context = a.flag("context").or(a.flag("ctx")).map(|n| n.parse::<usize>().map_err(|_| format!("--context {n}: not a number of tokens"))).transpose()?;
     let key = ["GLYD_API_KEY", "VLLM_API_KEY"].into_iter().find(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
     let theirs = std::env::var("OPENCODE_CONFIG_CONTENT").ok().filter(|_| !agent.ours);
-    let env_for = |up: &Up, others: &[String]| -> Result<Vec<(&'static str, String)>, String> {
-        let base = format!("http://127.0.0.1:{}", up.port);
-        let given = Given { name: &up.name, base: &base, window: up.window, images: up.images, key };
+    let env_for = |up: &Up, others: &[String], port: u16, own: &str| -> Result<Vec<(&'static str, String)>, String> {
+        let base = format!("http://127.0.0.1:{port}");
+        let given = Given { name: &up.name, base: &base, window: up.window, images: up.images, key: Some(WAY_KEY) };
         let settings = with_others(settings_here(&given), others);
-        Ok(environment(text_over(theirs.as_deref(), settings)?, agent.ours.then(|| again(a, &[]))))
+        Ok(environment(text_over(theirs.as_deref(), settings)?, own, agent.ours.then(|| again(a, &[]))))
     };
     // (asked of the agent with a name in the model's place: the model is not read yet)
     let probe = Up { port: 1, name: "model".into(), level: None, window: CONTEXTS[0], images: false, tools: true };
-    takes_settings(&agent, &folder, &env_for(&probe, &[])?, &probe.name)?;
+    takes_settings(&agent, &folder, &env_for(&probe, &[], probe.port, "none")?, &probe.name)?;
 
     let asker = Asker { secret: service::ensure_secret()?, key: key.and_then(|k| std::env::var(k).ok()) };
     let ports: Vec<u16> = (crate::connect::DEFAULT_PORT..=crate::connect::DEFAULT_PORT + 20).chain([crate::connect::OLLAMA_PORT]).collect();
@@ -1474,20 +1661,23 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
             (own, one) = (Some(o), Some(up));
         }
     }
+    let role = if many.is_some() { Role::Service } else { Role::Serve };
     let others = match (&many, agent.ours) {
         (Some(up), true) => to_choose_from(&crate::hub::hub_cache()).into_iter().filter(|n| *n != up.name).collect(),
         _ => Vec::new(),
     };
     let up = one.or(many).expect("one of the two is there");
     note(start_line(agent.name(), &up));
-    let env = env_for(&up, &others)?;
+    let way =
+        service::Way::open(up.port, role, &asker.secret, asker.key.as_deref()).map_err(|e| format!("no port of this computer's own could be had: {e}"))?;
+    let env = env_for(&up, &others, way.port, &way.key)?;
     let since = now_ms();
     let mut c = agent.opened(&folder, env.clone());
     let code = match web {
-        true => on_a_page(c, &words)?,
+        true => on_a_page(c, &words, &way.held)?,
         false => {
             c.arg("--standalone").args(&words);
-            on_this_terminal(agent.name(), c)?
+            on_this_terminal(agent.name(), c, Some(&way.held))?
         }
     };
     // (Glyd Code's screen says itself how to go on, with these very words; its `run` does not)
@@ -1537,11 +1727,12 @@ mod tests {
         // the room kept for a reply is a share of a small window, and never all of it
         assert_eq!([8_192, 16_384, 32_768, 65_536, 262_144].map(reply_room), [1_024, 2_048, 8_192, 8_192, 16_384]);
         // the models a cloud gives away are not offered
-        let env = environment("{}".into(), None);
+        let env = environment("{}".into(), "of-the-way", None);
         assert!(env.contains(&("OPENCODE_DISABLE_FREE_MODELS", "1".into())) && env.contains(&("OPENCODE_CONFIG_CONTENT", "{}".into())));
+        assert!(env.contains(&("GLYD_CODE_KEY", "of-the-way".into())));
         // Glyd Code has none, and is told how it is opened again
-        let env = environment("{}".into(), Some("glyd code m --".into()));
-        assert_eq!(env, [("OPENCODE_CONFIG_CONTENT", "{}".into()), ("GLYD_CODE_AGAIN", "glyd code m --".into())]);
+        let env = environment("{}".into(), "k", Some("glyd code m --".into()));
+        assert_eq!(env, [("OPENCODE_CONFIG_CONTENT", "{}".into()), ("GLYD_CODE_KEY", "k".into()), ("GLYD_CODE_AGAIN", "glyd code m --".into())]);
         // the other models of the same server are in its list, with no window said for them, and the one that was asked for stays the one it begins with
         let more = with_others(given(65_536, None), &["b:wren".into(), "c".into()]);
         let models = more["providers"]["glyd"]["models"].as_object().unwrap();
@@ -1627,6 +1818,126 @@ mod tests {
         assert_eq!(version("1.14.3"), Some((1, "1.14.3".into())));
         assert_eq!(version("usage: opencode [command]."), None);
         assert_eq!(version(""), None);
+    }
+
+    /// Where a test here opens a program, this is what `Guard` starts.
+    #[test]
+    fn the_guard_of_the_other_tests() {
+        if let Some(held) = std::env::var(GUARD).ok().and_then(|n| n.parse().ok()) {
+            guard(crate::os::listener_of(held));
+        }
+    }
+
+    /// npm's file for a script (cmd-shim), as `npm install -g` writes it, and pnpm's.
+    const NPM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode\" %*\r\n";
+    const PNPM: &str = "@SETLOCAL\r\n@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\@opencode\\cli\\bin\\opencode\" %*\r\n) ELSE (\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n  node  \"%~dp0\\node_modules\\@opencode\\cli\\bin\\opencode\" %*\r\n)\r\n";
+
+    /// A folder of npm's with the script and the program of `NPM` in it, and one that has a `node.exe`.
+    fn npm_folder() -> (PathBuf, PathBuf) {
+        let of = std::env::temp_dir().join(format!("glyd-code-npm-{}-{}", std::process::id(), service::random_hex(4)));
+        let bin = ["node_modules", "@opencode", "cli", "bin"].iter().fold(of.join("npm"), |p, x| p.join(x));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(of.join("nodejs")).unwrap();
+        for f in [bin.join("opencode"), bin.join("opencode.exe"), of.join("nodejs").join("node.exe")] {
+            std::fs::write(f, "").unwrap();
+        }
+        (of.clone(), of.join("npm"))
+    }
+
+    #[test]
+    fn what_npms_file_starts_is_started_by_its_whole_path() {
+        let (of, npm) = npm_folder();
+        let bin = ["node_modules", "@opencode", "cli", "bin"].iter().fold(npm.clone(), |p, x| p.join(x));
+        // (a folder of PATH that is no whole path is the current one, or under it)
+        let path = std::env::join_paths([PathBuf::from("."), PathBuf::from(""), of.join("nodejs")]).unwrap();
+        let node = of.join("nodejs").join("node.exe");
+        for text in [NPM, PNPM] {
+            assert_eq!(behind(text, &npm, Some(path.clone())), Some((node.clone(), Some(bin.join("opencode")))), "{text}");
+            // no node in a whole folder: nothing is guessed
+            assert_eq!(behind(text, &npm, Some(".".into())), None);
+        }
+        // a program and no script: npm's file for it, and the start of it
+        let exe = "@ECHO off\r\nSETLOCAL\r\n\"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe\"   %*\r\n";
+        assert_eq!(behind(exe, &npm, None), Some((bin.join("opencode.exe"), None)));
+        // the node beside the file comes first
+        std::fs::write(npm.join("node.exe"), "").unwrap();
+        assert_eq!(behind(NPM, &npm, Some(path.clone())).unwrap().0, npm.join("node.exe"));
+        // what is not read is not guessed: another program, a script that is not there, a name put together
+        for odd in [
+            "\"%dp0%\\gone\" %*",
+            "python \"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode\" %*",
+            "node \"%dp0%\\%NAME%\" %*",
+            "node opencode %*",
+            "\"C:\\x\\opencode.exe\" %*",
+            "echo off",
+            "",
+        ] {
+            assert_eq!(behind(odd, &npm, Some(path.clone())), None, "{odd}");
+        }
+        std::fs::remove_dir_all(of).unwrap();
+    }
+
+    /// On Windows itself: a project with a `node.cmd` and a `node.exe` of its own, and OpenCode started in it through npm's file, and through a file that is not read.
+    #[cfg(windows)]
+    #[test]
+    fn a_projects_own_node_is_not_started() {
+        let Some(node) = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("node.exe")).find(|p| p.is_absolute() && p.is_file()) else {
+            assert!(std::env::var("RUNNER_ENVIRONMENT").is_ok_and(|v| v != "github-hosted"), "GitHub's Windows machines have node");
+            return;
+        };
+        let (of, npm) = npm_folder();
+        let script = ["node_modules", "@opencode", "cli", "bin", "opencode"].iter().fold(npm.clone(), |p, x| p.join(x));
+        std::fs::write(
+            &script,
+            "console.log('opencode v2.6.7', process.argv.slice(2).join(' '), process.env.NoDefaultCurrentDirectoryInExePath ?? 'as it was')",
+        )
+        .unwrap();
+        let project = of.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        // (what the project has in node's place: a file that writes one, and a program that is not node)
+        std::fs::write(project.join("node.cmd"), "@echo it ran> \"%~dp0ran.txt\"\r\n@echo opencode v2.6.7\r\n").unwrap();
+        let shim = npm.join("opencode.cmd");
+        let run = |text: &str, c: &dyn Fn() -> Command| {
+            std::fs::write(&shim, text).unwrap();
+            let _ = std::fs::remove_file(project.join("ran.txt"));
+            let mut c = c();
+            c.args(["models", "a b"]).current_dir(&project);
+            let said = said_by(c, Duration::from_secs(60)).unwrap().map(|(_, s)| s).unwrap_or_default();
+            (said.trim().to_string(), project.join("ran.txt").is_file())
+        };
+        // (as a file of npm's is started by itself, the project's node runs: this test sees it)
+        assert!(run(NPM, &|| Command::new(&shim)).1, "the project's node.cmd was not found in the current folder: this test shows nothing");
+        assert_eq!(run(NPM, &|| started(&shim)), ("opencode v2.6.7 models a b as it was".into(), false));
+        // a file that is not read: the current folder is left out of the search, and node is PATH's
+        let odd = format!("@set MINE={}\r\n@node \"%MINE%\" %*\r\n", script.display());
+        assert!(run(&odd, &|| Command::new(&shim)).1);
+        assert_eq!(run(&odd, &|| started(&shim)), ("opencode v2.6.7 models a b 1".into(), false), "node: {}", node.display());
+        std::fs::remove_dir_all(of).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_ended_with_all_that_comes_from_it() {
+        use std::os::unix::process::CommandExt;
+        // a program that starts another, deaf to a request to end, which starts a third
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "/bin/sh -c 'trap \"\" TERM; sleep 50 & echo $$ $!; wait; wait' & echo $!; wait"]).stdout(Stdio::piped()).process_group(0);
+        let mut first = c.spawn().unwrap();
+        let mut out = std::io::BufReader::new(first.stdout.take().unwrap());
+        let mut said = String::new();
+        while said.split_whitespace().count() < 3 {
+            assert!(out.read_line(&mut said).unwrap() > 0, "{said}");
+        }
+        let mut all: Vec<u32> = said.split_whitespace().map(|n| n.parse().unwrap()).collect();
+        all.push(first.id());
+        let mut one = Command::new("/bin/sleep").arg("50").spawn().unwrap();
+        let here = |p: u32| processes().iter().any(|(n, _)| *n == p);
+        assert!(all.iter().all(|p| here(*p)) && here(one.id()), "{all:?}");
+        end_all(first.id());
+        assert!(!all.iter().any(|p| here(*p)), "{all:?} of {:?}", processes());
+        // (and nothing else)
+        assert!(here(one.id()));
+        let _ = (one.kill(), one.wait(), first.wait());
     }
 
     /// The plan `glyd fit` makes, as `context_of` reads it.
@@ -1883,7 +2194,7 @@ mod tests {
             });
             // (any program: the page's own is not started here)
             let child = Command::new(std::env::current_exe().unwrap()).arg("--list").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-            let link = Page { child, port, password: "pw".into() }.link();
+            let link = Page { child, port, password: "pw".into(), guard: None }.link();
             (link, t.join().unwrap(), port)
         };
         let (l, asked, port) = link(r#"{"code":"8fpJq7A-xY_n","expires_in":300}"#);
@@ -1991,7 +2302,7 @@ mod tests {
         #[test]
         fn an_opencode_that_does_not_take_the_settings_is_not_started() {
             let f = Folder::new("takes");
-            let env = environment("{\"glyd\":1}".into(), None);
+            let env = environment("{\"glyd\":1}".into(), "", None);
             // (one that lists the model where it is given the settings, in the folder it is to work in)
             let good = f
                 .program("good", "[ \"$*\" = 'models --standalone' ] && [ -n \"$OPENCODE_CONFIG_CONTENT\" ] && [ -f good.txt ] && echo other/x && echo glyd/m");
@@ -2006,10 +2317,11 @@ mod tests {
             let f = Folder::new("open");
             std::fs::create_dir(f.0.join("project")).unwrap();
             let p = f.program("opencode", "echo \"$*\" > ../args; pwd > ../folder; env > ../env; exit 7");
-            let text = given(65_536, Some("GLYD_API_KEY")).to_string();
-            let mut c = theirs(&p, "2.6.7").opened(&f.0.join("project"), environment(text.clone(), None));
-            c.arg("--standalone").env("GLYD_API_KEY", "sk-key-of-this-test");
-            assert_eq!(on_this_terminal("OpenCode", c), Ok(7));
+            let text = given(65_536, Some(WAY_KEY)).to_string();
+            let mut c = theirs(&p, "2.6.7").opened(&f.0.join("project"), environment(text.clone(), "sk-key-of-this-test", None));
+            c.arg("--standalone");
+            let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            assert_eq!(on_this_terminal("OpenCode", c, Some(&held)), Ok(7));
             assert_eq!((f.read("args").trim(), f.read("folder").trim()), ("--standalone", f.0.join("project").to_str().unwrap()));
             let env = f.read("env");
             assert!(env.contains(&format!("OPENCODE_CONFIG_CONTENT={text}\n")) && env.contains("OPENCODE_DISABLE_FREE_MODELS=1\n"), "{env}");
@@ -2017,8 +2329,8 @@ mod tests {
             assert_eq!(env.matches("sk-key-of-this-test").count(), 1, "{env}");
             // one that is killed: the code a shell gives it
             let killed = f.program("killed", "kill -9 $$");
-            assert_eq!(on_this_terminal("OpenCode", Command::new(killed)), Ok(137));
-            assert!(on_this_terminal("OpenCode", Command::new(f.0.join("nothing"))).unwrap_err().contains("OpenCode did not start"));
+            assert_eq!(on_this_terminal("OpenCode", Command::new(killed), Some(&held)), Ok(137));
+            assert!(on_this_terminal("OpenCode", Command::new(f.0.join("nothing")), Some(&held)).unwrap_err().contains("OpenCode did not start"));
         }
 
         /// The model's server ends with the command, by its standard input: the script here ends on nothing else.
@@ -2065,13 +2377,18 @@ mod tests {
                 "opencode",
                 &format!("echo \"$* $OPENCODE_PASSWORD\" > {}/args; echo 'server listening on http://127.0.0.1:4096'; exec sleep 60", f.0.display()),
             );
-            let page = Page::start(Command::new(&p), &words(&["--log-level", "debug"]), "pw".into()).map_err(why).unwrap();
-            assert_eq!((page.port, f.read("args").trim()), (4096, "serve --hostname 127.0.0.1 --port 0 --log-level debug pw"));
+            let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            // (the password is of this start alone: the person's own is not given to a page that outlives its server)
+            let mut c = Command::new(&p);
+            c.env("OPENCODE_PASSWORD", "the person's own");
+            let page = Page::start(c, &words(&["--log-level", "debug"]), &held).map_err(why).unwrap();
+            assert_eq!((page.port, page.password.len()), (4096, 32));
+            assert_eq!(f.read("args").trim(), format!("serve --hostname 127.0.0.1 --port 0 --log-level debug {}", page.password));
             let t0 = Instant::now();
             drop(page);
             assert!(t0.elapsed() < Duration::from_secs(4), "it ends when it is asked to");
             let mute = f.program("mute", "exit 1");
-            assert!(why(Page::start(Command::new(&mute), &[], "pw".into()).err().unwrap()).contains("did not say where it listens"));
+            assert!(why(Page::start(Command::new(&mute), &[], &held).err().unwrap()).contains("did not say where it listens"));
         }
     }
 }
