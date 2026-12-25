@@ -1110,6 +1110,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("sessions"),
     DevFlag::value("shapes"),
     DevFlag::value("share"),
+    DevFlag::switch("shared-tile"),
     DevFlag::value("side"),
     DevFlag::switch("sidecar"),
     DevFlag::switch("sim"),
