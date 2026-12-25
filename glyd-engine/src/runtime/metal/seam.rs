@@ -193,6 +193,44 @@ mod tests {
         }
     }
 
+    /// A row's norm is x / sqrt(mean(x^2) + eps) times its weight, one plus it, or neither (sums in f64), to 1e-6 of the row's largest value, for rows of one
+    /// value to more than eight SIMD groups share and widths that are no multiple of 4, 32 or 128; it has the same bits alone, among other rows and written
+    /// over its own input; and nothing past the rows is written.
+    #[test]
+    fn a_rows_norm_is_its_definition_and_its_own() {
+        let m = Metal::open().unwrap();
+        let g = &m.gpu;
+        for dim in [1usize, 3, 32, 64, 100, 127, 130, 256, 511, 768, 1024, 1027, 2048, 2560, 3000, 4099] {
+            let rows = 5;
+            let (x, w) = (fill("x", rows * dim, -3.0, 3.0), fill("w", dim, 0.5, 1.5));
+            let wb = g.upload(&w).unwrap();
+            for mode in 0..3u32 {
+                let xb = g.upload(&x).unwrap();
+                let yb = g.upload(&vec![7.0f32; (rows + 1) * dim]).unwrap();
+                let one = g.upload(&vec![7.0f32; rows * dim]).unwrap();
+                let mut p = g.pass().unwrap();
+                p.rms_norm(&xb, 0, &wb, &yb, 0, dim, rows, 1e-5, mode).unwrap();
+                for r in 0..rows {
+                    p.rms_norm(&xb, 4 * r * dim, &wb, &one, 4 * r * dim, dim, 1, 1e-5, mode).unwrap();
+                }
+                p.rms_norm(&xb, 0, &wb, &xb, 0, dim, rows, 1e-5, mode).unwrap();
+                p.wait().unwrap();
+                let got = &yb.read::<f32>()[..(rows + 1) * dim];
+                assert!(got[rows * dim..].iter().all(|&v| v == 7.0), "{dim} values, mode {mode}: written past the rows");
+                assert!(got[..rows * dim] == one.read::<f32>()[..rows * dim], "{dim} values, mode {mode}: a row alone has other bits");
+                assert!(got[..rows * dim] == xb.read::<f32>()[..rows * dim], "{dim} values, mode {mode}: a row over its input has other bits");
+                for (r, (row, got)) in x.chunks(dim).zip(got.chunks(dim)).enumerate() {
+                    let mean = row.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / dim as f64;
+                    let by = 1.0 / (mean + 1e-5f32 as f64).sqrt();
+                    let times = |i: usize| [w[i] as f64, 1.0 + w[i] as f64, 1.0][mode as usize];
+                    let want: Vec<f32> = row.iter().enumerate().map(|(i, &v)| (v as f64 * by * times(i)) as f32).collect();
+                    let off = rel(got, &want);
+                    assert!(off <= 1e-6, "{dim} values, mode {mode}, row {r}: off by {off:.2e}");
+                }
+            }
+        }
+    }
+
     /// Every launcher holds its buffers to what the kernel reaches: a product into an output of fewer than rows x tokens values, or from an input of fewer
     /// than cols x tokens, is refused before it runs; so are a cache write and an attention at a position at or past the cache's context, and key heads
     /// of none.
