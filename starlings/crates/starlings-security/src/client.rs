@@ -272,8 +272,17 @@ impl IncomingClient {
         scope: &Scope,
     ) -> Result<(Self, ClientRequest, ClientToken)> {
         // Authenticate before accepting body size, allocation or application parsing.
-        let (method, path, token, body) =
-            self.read_with(|token| admission.with_access(token, scope, || ()))?;
+        let (method, path, token, body) = self.read_with(|token| {
+            // (a token that has ended is told as one that is none: 401, not a time that ran
+            // out)
+            admission.with_access(token, scope, || ()).map_err(|e| {
+                if e == Error::Expired {
+                    Error::Denied
+                } else {
+                    e
+                }
+            })
+        })?;
         let body = if body.is_empty() {
             serde_json::Value::Null
         } else {

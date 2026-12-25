@@ -492,6 +492,19 @@ pub struct PipelineRoute {
     /// Empty: no check (a route approved before it).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stage_profiles: Vec<Vec<String>>,
+    /// What the cluster's machines answer its API with (`api`). Absent, as in records approved
+    /// before it: none asks this coordinator for tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front: Option<PipelineFront>,
+}
+/// What a machine that answers the cluster's API is held to by its coordinator.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineFront {
+    /// What it read of the model (`api::words`).
+    pub words: Digest,
+    /// Every token of a request is below it.
+    pub vocabulary: u32,
 }
 fn is_zero(n: &u32) -> bool {
     *n == 0
@@ -543,6 +556,10 @@ impl PipelineRoute {
                 .stage_profiles
                 .iter()
                 .any(|p| p.is_empty() || p.len() > 4 || p.iter().any(|w| w.len() > 128))
+            || self
+                .front
+                .as_ref()
+                .is_some_and(|f| f.vocabulary == 0 || f.vocabulary >= 1 << 24)
             || serde_json::to_vec(self)?.len() > 16 * 1024
         {
             return Err(Error::Denied);

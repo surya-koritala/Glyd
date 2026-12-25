@@ -3836,6 +3836,8 @@ struct PipelineCluster {
     token: starlings_security::ClientToken,
     manifest: starlings_protocol::Digest,
     address: String,
+    /// Where the cluster's other machines ask the coordinator.
+    members: std::net::SocketAddr,
     /// The coordinator's web UI (GLY-364): its address and this launch's secret.
     ui: (String, String),
 }
@@ -3851,7 +3853,7 @@ fn pipeline_cluster(
     link: Option<Duration>,
     draft_tokens: u32,
 ) -> PipelineCluster {
-    use starlings_cli::routes::{PipelineRoute, PipelineStage};
+    use starlings_cli::routes::{PipelineFront, PipelineRoute, PipelineStage};
     use starlings_protocol::*;
     use starlings_security::{ClientToken, PrivateDir};
     let temp = crate::private_tempdir().unwrap();
@@ -3969,10 +3971,11 @@ fn pipeline_cluster(
     }
     plan.plan_digest =
         canonical_digest(&serde_json::to_value(&plan).unwrap(), "plan_digest").unwrap();
+    let members = std::net::SocketAddr::from(([127, 0, 0, 1], test_ports(1)));
     let pipeline = PipelineRoute {
         version: Version,
         listen: "127.0.0.1:0".parse().unwrap(),
-        members: None,
+        members: Some(members),
         plan,
         stages: stages
             .iter()
@@ -3993,6 +3996,10 @@ fn pipeline_cluster(
         draft_tokens,
         stage_profiles: vec![],
         resume_seconds: 0,
+        front: Some(PipelineFront {
+            words: byte_digest(b"what a machine reads of the model"),
+            vocabulary: 64,
+        }),
     };
     let launch = |state: &Path, flag: &str, record: serde_json::Value, more: &[&str]| {
         PrivateDir::open(state)
@@ -4062,6 +4069,7 @@ fn pipeline_cluster(
         token,
         manifest: manifest.clone(),
         address,
+        members,
         ui,
     }
 }
@@ -4213,6 +4221,187 @@ fn sse_text(sse: &str) -> String {
                 .map(str::to_owned)
         })
         .collect()
+}
+
+/// The tokens of the stand-in's "REPEAT" prompt of `text`.
+#[cfg(feature = "test-backend")]
+fn repeat_prompt(text: &str) -> Vec<u32> {
+    [1, 0]
+        .into_iter()
+        .chain(text.bytes().map(|b| u32::from(b) % 60 + 2))
+        .collect()
+}
+/// A cluster asked in tokens, as the machine that answers its client's API asks it: the same
+/// tokens as the chat's own text, wherever the reply is cut into runs and whatever its length; to
+/// the request's own ends; and every request that does not fit what the coordinator serves refused
+/// in words, with nothing run for it.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
+    use starlings_security::{
+        PrivateDir,
+        tokens::{Coordinator, Ended, Fault, PassedTokens, Why},
+    };
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (stages, manifest, layers) = pipeline_stages(
+        &engine,
+        &model,
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (256, 4, 32, 40),
+    );
+    for drafts in [0, 4] {
+        let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, drafts);
+        // (as a machine of the cluster: here the first stage's)
+        let machine = PrivateDir::open(&cluster.workers[0].state).unwrap();
+        let coordinator = Coordinator {
+            state: &machine,
+            address: cluster.members,
+        };
+        let bearer = cluster.token.bearer();
+        // (the coordinator takes 8 connections a second from one machine: past them it is asked
+        // again, as the machine's own API does)
+        fn patient<T>(mut ask: impl FnMut() -> Result<T, Fault>) -> Result<T, Fault> {
+            loop {
+                match ask() {
+                    Err(fault) if fault.why == Why::Unreachable => {
+                        thread::sleep(Duration::from_millis(300))
+                    }
+                    answer => return answer,
+                }
+            }
+        }
+        let serves = |token: Option<&[u8]>| patient(|| coordinator.serves(token));
+        let served = serves(Some(bearer.as_bytes())).unwrap();
+        assert_eq!(
+            (&served.model, served.context, served.vocabulary),
+            (&manifest, 256, 64)
+        );
+        assert_eq!(served.waits, None);
+        assert_eq!(serves(None).unwrap(), served);
+        let ask = PassedTokens {
+            release: served.release.clone(),
+            model: manifest.clone(),
+            words: served.words.clone(),
+            prompt: repeat_prompt("REPEAT abc abd").into(),
+            made: vec![].into(),
+            most: 30,
+            ends: vec![],
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            seed: 7,
+        };
+        let gone = std::sync::atomic::AtomicBool::new(false);
+        let run = |ask: &PassedTokens| -> (Vec<u32>, Result<Ended, Fault>) {
+            let mut got = Vec::new();
+            let end = patient(|| {
+                coordinator.run(bearer.as_bytes(), ask, &gone, &mut |id| {
+                    got.push(id);
+                    true
+                })
+            });
+            (got, end)
+        };
+        let (made, end) = run(&ask);
+        assert_eq!(end, Ok(Ended::Length), "{}", cluster.logs());
+        let (chat, _) = cluster.chat("REPEAT abc abd", 30, (0.0, 1.0, 1), true);
+        let letters = |ids: &[u32]| -> String {
+            ids.iter()
+                .map(|id| char::from(b'a' + (id % 26) as u8))
+                .collect()
+        };
+        assert_eq!((made.len(), letters(&made)), (30, sse_text(&chat)));
+        // goes on after the tokens it is given, wherever that is: the same reply
+        for cut in [1, 2, 17, 29] {
+            let mut on = ask.clone();
+            (on.made, on.most) = (made[..cut].into(), 30 - cut as u32);
+            assert_eq!(run(&on).0, made[cut..], "cut at {cut}");
+        }
+        // a reply longer than one run makes (40), of as many runs as it takes
+        let mut long = ask.clone();
+        long.most = 200;
+        let mut whole = Vec::new();
+        let mut runs = 0;
+        while whole.len() < 200 {
+            (long.made, long.most) = (whole[..].into(), 200 - whole.len() as u32);
+            let (got, end) = run(&long);
+            assert_eq!(end, Ok(Ended::Length));
+            whole.extend(got);
+            runs += 1;
+        }
+        assert_eq!((runs, whole.len(), &whole[..30]), (5, 200, &made[..]));
+        // to an end of the request's own, which is the run's last token
+        let mut ends = ask.clone();
+        ends.ends = vec![made[9]];
+        let first = made.iter().position(|t| *t == made[9]).unwrap();
+        assert_eq!(run(&ends), (made[..=first].to_vec(), Ok(Ended::Stop)));
+        // what does not fit is refused in words
+        let refused = |change: &dyn Fn(&mut PassedTokens)| {
+            let mut other = ask.clone();
+            change(&mut other);
+            let (got, end) = run(&other);
+            assert!(got.is_empty(), "{got:?}");
+            end.unwrap_err()
+        };
+        let other = starlings_protocol::byte_digest(b"another revision");
+        for (change, why, words) in [
+            (
+                &(|a: &mut PassedTokens| a.release = "0.0.1".into()) as &dyn Fn(&mut _),
+                Why::Differs,
+                format!("Glyd 0.0.1 and the coordinator Glyd {}", served.release),
+            ),
+            (
+                &|a: &mut PassedTokens| a.words = other.clone(),
+                Why::Differs,
+                "tokenizer".into(),
+            ),
+            (
+                &|a: &mut PassedTokens| a.model = other.clone(),
+                Why::Differs,
+                "files of the model".into(),
+            ),
+            (
+                &|a: &mut PassedTokens| a.prompt = vec![1, 64].into(),
+                Why::Invalid,
+                "token 64 is not one".into(),
+            ),
+            (
+                &|a: &mut PassedTokens| a.most = 300,
+                Why::Invalid,
+                "context of 256".into(),
+            ),
+        ] {
+            let fault = refused(change);
+            assert_eq!(fault.why, why, "{}", fault.words);
+            assert!(fault.words.contains(&words), "{}", fault.words);
+        }
+        let mut nobodys = bearer.clone();
+        nobodys.replace_range(..2, if bearer.starts_with("00") { "11" } else { "00" });
+        for end in [
+            patient(|| coordinator.run(nobodys.as_bytes(), &ask, &gone, &mut |_| true))
+                .unwrap_err(),
+            serves(Some(nobodys.as_bytes())).unwrap_err(),
+        ] {
+            assert_eq!(end.why, Why::Denied, "{}", end.words);
+        }
+        // a client that leaves ends its run, and the next one runs
+        let mut few = 0;
+        let end = patient(|| {
+            coordinator.run(bearer.as_bytes(), &ask, &gone, &mut |_| {
+                few += 1;
+                few < 5
+            })
+        });
+        assert_eq!((end, few), (Ok(Ended::Gone), 5));
+        let next = run(&ask);
+        assert_eq!(next.1, Ok(Ended::Length), "{}", cluster.logs());
+        assert_eq!(next.0, made);
+        cluster.stop();
+    }
 }
 
 /// GLY-360 with the stand-in engine's history model ("REPEAT"): drafted decode gives the same
@@ -5574,6 +5763,8 @@ fn whole_model_reference(
                 temperature,
                 top_p,
                 seed: BoundedU32::new(seed).unwrap(),
+                top_k: None,
+                min_p: None,
             }),
         )
         .unwrap();

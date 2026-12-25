@@ -9,7 +9,9 @@ use crate::{
     Channel, ClientToken, EnrollmentReader, Error, Identity, IncomingClient, IncomingPeer,
     Invitation, PrivateDir, Result, Role, Trust,
     client::{MAX_BODY, REFUSED_BUSY},
-    send, transport,
+    send,
+    tokens::FRONT_PATH,
+    transport,
 };
 use serde::{Deserialize, Serialize};
 use starlings_protocol::Version;
@@ -29,12 +31,36 @@ const WRITE: Duration = Duration::from_secs(10);
 /// What a request is made of. Its body follows, `body` bytes.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Passed {
-    version: Version,
-    method: String,
-    path: String,
-    token: ClientToken,
-    body: u32,
+pub(crate) struct Passed {
+    pub(crate) version: Version,
+    pub(crate) method: String,
+    pub(crate) path: String,
+    /// The client's. None: the machine itself asks what the coordinator serves
+    /// (`tokens::FRONT_PATH`), and nothing else.
+    pub(crate) token: Option<ClientToken>,
+    pub(crate) body: u32,
+}
+/// The head of a request put to the coordinator's own API at `api`.
+pub(crate) fn head(
+    api: SocketAddr,
+    method: &str,
+    path: &str,
+    token: &ClientToken,
+    body: usize,
+) -> String {
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {api}\r\nAuthorization: Bearer {}\r\n",
+        token.bearer()
+    );
+    if body > 0 {
+        head += &format!("Content-Type: application/json\r\nContent-Length: {body}\r\n");
+    }
+    head + "\r\n"
+}
+/// The body of the answer where nothing takes a passed request (`REFUSED_BUSY`).
+pub(crate) fn nobody() -> &'static [u8] {
+    let end = REFUSED_BUSY.windows(4).position(|w| w == b"\r\n\r\n");
+    end.map_or(&[], |end| &REFUSED_BUSY[end + 4..])
 }
 
 /// A peer whose machine lost its power says nothing: the system asks it, and ends the connection
@@ -285,16 +311,16 @@ impl Relay {
     }
 }
 /// A reply's head.
-struct Head {
-    status: u16,
-    streams: bool,
+pub(crate) struct Head {
+    pub(crate) status: u16,
+    pub(crate) streams: bool,
     /// Where the head ends, and the bytes of the body after it.
-    end: usize,
-    body: usize,
+    pub(crate) end: usize,
+    pub(crate) body: usize,
 }
 impl Head {
     /// None until all of it is there.
-    fn of(bytes: &[u8]) -> Result<Option<Self>> {
+    pub(crate) fn of(bytes: &[u8]) -> Result<Option<Self>> {
         let mut headers = [httparse::EMPTY_HEADER; 16];
         let mut reply = httparse::Response::new(&mut headers);
         let httparse::Status::Complete(end) = reply.parse(bytes).map_err(|_| Error::Invalid)?
@@ -365,7 +391,7 @@ impl IncomingClient {
             version: Version,
             method,
             path: if chat { PASSED_PATH.to_owned() } else { path },
-            token,
+            token: Some(token),
             body: asked.len() as u32,
         };
         self.socket.set_write_timeout(Some(WRITE))?;
@@ -469,8 +495,14 @@ pub(crate) fn coordinator(
 impl IncomingPeer {
     /// Answers a request that a machine of the cluster passes (`IncomingClient::pass`) with what
     /// this coordinator's API at `api`, on its own loopback, answers. A machine that is no member,
-    /// or is no more, is refused, and its connection ends as it is revoked.
-    pub fn passed(self, reader: &EnrollmentReader, api: SocketAddr) -> Result<()> {
+    /// or is no more, is refused, and its connection ends as it is revoked. `serves`: what this
+    /// coordinator serves, for a machine that asks that for itself.
+    pub fn passed(
+        self,
+        reader: &EnrollmentReader,
+        api: SocketAddr,
+        serves: impl FnOnce() -> Option<crate::tokens::Served>,
+    ) -> Result<()> {
         if !api.ip().is_loopback() {
             return Err(Error::Denied);
         }
@@ -490,6 +522,23 @@ impl IncomingPeer {
         {
             return Err(Error::Invalid);
         }
+        let Some(token) = &request.token else {
+            if request.method != "GET" || request.path != FRONT_PATH || request.body != 0 {
+                return Err(Error::Denied);
+            }
+            match serves() {
+                Some(serves) => {
+                    let body = serde_json::to_vec(&serves)?;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    peer.write_all(&[head.as_bytes(), &body].concat())?;
+                }
+                None => peer.write_all(REFUSED_BUSY)?,
+            }
+            return peer.finish();
+        };
         let mut body = vec![0; request.body as usize];
         peer.frame_until(Instant::now() + crate::listener::REQUEST_TIME, |peer| {
             Ok(peer.read_exact(&mut body)?)
@@ -501,23 +550,12 @@ impl IncomingPeer {
                 return peer.finish();
             }
         };
-        let mut head = format!(
-            "{} {} HTTP/1.1\r\nHost: {api}\r\nAuthorization: Bearer {}\r\n",
-            request.method,
-            if request.path == PASSED_PATH {
-                passed_path()
-            } else {
-                &request.path
-            },
-            request.token.bearer()
-        );
-        if !body.is_empty() {
-            head += &format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                body.len()
-            );
-        }
-        head += "\r\n";
+        let path = if request.path == PASSED_PATH {
+            passed_path()
+        } else {
+            &request.path
+        };
+        let head = head(api, &request.method, path, token, body.len());
         asked.set_write_timeout(Some(WRITE))?;
         asked.write_all(head.as_bytes())?;
         asked.write_all(&body)?;
@@ -602,7 +640,7 @@ mod tests {
                 let coordinator = reaches.then(|| {
                     threads.spawn(|| {
                         let reader = self.authority.enrollment_reader().unwrap();
-                        self.peers.accept().unwrap().passed(&reader, api)
+                        self.peers.accept().unwrap().passed(&reader, api, || None)
                     })
                 });
                 let mut socket = TcpStream::connect(door).unwrap();
@@ -708,7 +746,11 @@ mod tests {
             });
             let coordinator = threads.spawn(|| {
                 let reader = cluster.authority.enrollment_reader().unwrap();
-                cluster.peers.accept().unwrap().passed(&reader, address)
+                cluster
+                    .peers
+                    .accept()
+                    .unwrap()
+                    .passed(&reader, address, || None)
             });
             let door = cluster.door.local_addr().unwrap();
             let mut socket = TcpStream::connect(door).unwrap();
@@ -837,7 +879,11 @@ mod tests {
             threads.spawn(|| {
                 let reader = cluster.authority.enrollment_reader().unwrap();
                 for _ in 0..3 {
-                    let _ = cluster.peers.accept().unwrap().passed(&reader, api);
+                    let _ = cluster
+                        .peers
+                        .accept()
+                        .unwrap()
+                        .passed(&reader, api, || None);
                 }
             });
             let coordinators = threads.spawn(|| (0..3).map(answer).collect::<Vec<_>>());
@@ -905,7 +951,11 @@ mod tests {
             threads.spawn(|| {
                 let reader = cluster.authority.enrollment_reader().unwrap();
                 for _ in 0..=AGAIN {
-                    let _ = cluster.peers.accept().unwrap().passed(&reader, api);
+                    let _ = cluster
+                        .peers
+                        .accept()
+                        .unwrap()
+                        .passed(&reader, api, || None);
                 }
             });
             threads.spawn(|| (0..=AGAIN).for_each(|_| drop(cluster.api.accept().unwrap())));

@@ -2,24 +2,27 @@
 //! worker daemons. The coordinator owns the client, the per-request plan, leases and grants;
 //! the first stage tokenizes, embeds and returns text; the last stage samples. Boundaries and
 //! tokens cross enrolled TLS directly between the stages under their delegated grants.
-use crate::routes::{PipelineRoute, StageRoute};
+use crate::{
+    api::coordinator::{Asked, Came},
+    routes::{PipelineRoute, StageRoute},
+};
 use serde::{Deserialize, Serialize};
 use starlings_adapters::partial::{
     self, BoundaryContract, RunChunk, StepIdentity,
     glyd::{self, Event, Output},
 };
 use starlings_protocol::{
-    BoundedU32, ChatMessageRole, ChatRequest, ControlRequest, DATA_PAYLOAD_LIMIT, DataControl,
-    DataScope, Decimal, Digest, FixtureMode, GenerationId, Lease, LeaseId, MAX_DECODE_ROWS,
-    Operation, PlacementPlan, ProfileWorkload, RequestId, Sampling, Session, SessionId,
-    SessionState, TensorHeader, TensorHeaderDtype, TensorHeaderPhase, TensorHeaderTensorRole,
-    Version,
+    BoundedU32, ChatMessageRole, ControlRequest, DATA_PAYLOAD_LIMIT, DataControl, DataScope,
+    Decimal, Digest, FixtureMode, GenerationId, Lease, LeaseId, MAX_DECODE_ROWS, Operation,
+    PlacementPlan, ProfileWorkload, RequestId, Sampling, Session, SessionId, SessionState,
+    TensorHeader, TensorHeaderDtype, TensorHeaderPhase, TensorHeaderTensorRole, TokenIds, Version,
 };
 use starlings_security::{
     AuthorityEpoch, ClientAdmission, ClientResponse, ClientWatch, DataAdmission, DataStream,
     EnrollmentReader, Error, FlowReceiver, GenerationBinding, GenerationStream, Identity,
     IncomingClient, Invitation, PeerListener, PeerStream, ReceiveBudget, ReceivedTensors,
     RegistryFence, StageBackend, StageChunk, StageGrant, StageIssuer, StageWorker, step_invocation,
+    tokens::{Ended, Fault, RunEvent, Served, Why},
 };
 use std::{
     net::{SocketAddr, TcpStream},
@@ -62,12 +65,12 @@ const TEARDOWN: Duration = Duration::from_secs(5);
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Count {
-        request: Box<ChatRequest>,
+        request: Asked,
         /// Return the prompt's token IDs too: only for a drafted request (GLY-360).
         ids: bool,
         /// #200: the answer's tokens so far, of a request that goes on after a stage was lost:
         /// they follow the chat's own, and the answer goes on after them.
-        made: Vec<u32>,
+        made: TokenIds,
     },
     Apply {
         request: Box<ControlRequest>,
@@ -80,7 +83,7 @@ enum Command {
         /// GLY-360: drafts a greedy decode step may carry, and the prompt's token IDs, which
         /// both stages draft from.
         drafts: u32,
-        prompt: Vec<u32>,
+        prompt: TokenIds,
         /// GLY-190: the session slot (data listener) this request uses on every stage.
         slot: u32,
         /// #200: how many of the prompt's tokens, at its end, are the answer's so far.
@@ -95,7 +98,7 @@ enum Reply {
         request: Digest,
         tokens: u32,
         /// The prompt's token IDs, for the last stage's drafts (GLY-360).
-        ids: Vec<u32>,
+        ids: TokenIds,
     },
     Rejected,
     Applied {
@@ -105,7 +108,7 @@ enum Reply {
     /// The stage renews both route grants now: two challenges follow.
     Renew,
     /// The answer's next text, and the tokens it is of: a request whose later stage is lost
-    /// goes on after them (#200).
+    /// goes on after them (#200). One asked for in tokens has them alone.
     Text {
         text: String,
         ids: Vec<u32>,
@@ -669,11 +672,25 @@ impl Warm {
     fn count(
         &self,
         route: &StageRoute,
-        chat: &ChatRequest,
+        asked: &Asked,
         made: &[u32],
         model: &Digest,
         calls: &Calls,
     ) -> Result<Vec<u32>> {
+        let Some(chat) = asked.chat() else {
+            let ask = asked.tokens().ok_or(Error::Invalid)?;
+            let ids = [&ask.prompt[..], made].concat();
+            if ask.model != *model
+                || ask.prompt.is_empty()
+                || ids.iter().any(|&t| t >= self.vocabulary)
+            {
+                return Err(Error::Invalid);
+            }
+            if ids.len() >= route.context_tokens as usize {
+                return Err(Error::Capacity);
+            }
+            return Ok(ids);
+        };
         starlings_protocol::encode(chat, FixtureMode::Reject)?;
         // The chat's system, user and assistant turns, the last the user's, through the model's
         // template (GLY-361).
@@ -725,7 +742,7 @@ impl Warm {
             return Err(Error::Denied);
         }
         // Count is read-only: the first stage tokenizes with the model's chat template.
-        let prompt = if self.first {
+        let (prompt, raw) = if self.first {
             let Command::Count {
                 request,
                 ids: send,
@@ -737,11 +754,11 @@ impl Warm {
             match self.count(route, &request, &made, &binding.model, calls) {
                 Ok(ids) => {
                     channel.send_record(&Reply::Counted {
-                        request: starlings_protocol::content_hash(request.as_ref())?,
+                        request: starlings_protocol::content_hash(&request)?,
                         tokens: ids.len() as u32,
-                        ids: if send { ids.clone() } else { Vec::new() },
+                        ids: if send { ids.clone() } else { Vec::new() }.into(),
                     })?;
-                    ids
+                    (ids, request.tokens().is_some())
                 }
                 Err(error) => {
                     let _ = channel.send_record(&Reply::Rejected);
@@ -749,7 +766,7 @@ impl Warm {
                 }
             }
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
         let node = stage.identity.node();
         // The stage's runtime is for one authority epoch; the request's must be it.
@@ -796,11 +813,10 @@ impl Warm {
                 (1, Operation::Commit { lease_id }) if Some(*lease_id) == lease => {}
                 (2, Operation::Begin { session: s }) => {
                     let (p, o) = (s.prompt_token_count.get(), s.max_output_tokens.get());
-                    // (#200: a prompt may end in the answer's tokens so far, which its output
-                    // then leaves room for; `Start` says how many)
+                    // (#200: a prompt may end in the answer's tokens so far, which the context has
+                    // room for; `Start` says how many)
                     if self.first && p as usize != prompt.len()
                         || o > route.max_output_tokens
-                        || p > route.max_prompt_tokens + (route.max_output_tokens - o)
                         || p + o > route.context_tokens
                     {
                         return Err(Error::Denied);
@@ -850,7 +866,7 @@ impl Warm {
             || if drafts > 0 {
                 session.sampling.temperature != 0.0
                     || ids.len() != session.prompt_token_count.get() as usize
-                    || self.first && ids != prompt
+                    || self.first && ids[..] != prompt[..]
                     || ids.iter().any(|&t| t >= self.vocabulary)
             } else {
                 !ids.is_empty()
@@ -858,15 +874,11 @@ impl Warm {
         {
             return Err(Error::Invalid);
         }
-        let (p, o) = (
-            session.prompt_token_count.get(),
-            session.max_output_tokens.get(),
-        );
+        // (the answer's tokens so far may be more than one run makes: `Begin` holds this run to
+        // the most of one, and the two together to the context)
         if leases.len() != stages
             || data.len() != stages
-            || p.checked_sub(made)
-                .is_none_or(|p| p == 0 || p > route.max_prompt_tokens)
-            || made + o > route.max_output_tokens
+            || made >= session.prompt_token_count.get()
         {
             return Err(Error::Invalid);
         }
@@ -935,7 +947,7 @@ impl Warm {
                 steps: &steps,
                 output,
                 stop: &stop,
-                prompt: if self.first { &prompt } else { &ids },
+                prompt: if self.first { &prompt[..] } else { &ids[..] },
                 index: here,
                 from,
                 to,
@@ -943,6 +955,7 @@ impl Warm {
                 scratch: local.scratch_budget_bytes.0,
                 drafts,
                 made,
+                raw,
             },
             calls,
         );
@@ -1150,6 +1163,8 @@ struct Plan<'a> {
     drafts: u32,
     /// How many of the prompt's tokens, at its end, are the answer's so far (#200).
     made: u32,
+    /// The first stage sends the tokens alone, which its asker reads itself.
+    raw: bool,
 }
 #[derive(Default)]
 struct Ran {
@@ -1593,13 +1608,21 @@ impl<'a> Data<'a> {
             .prompt
             .get(plan.prompt.len() - plan.made as usize..)
             .ok_or(Error::Invalid)?;
-        let mut shown = if made.is_empty() {
+        let mut shown = if made.is_empty() || plan.raw {
             String::new()
         } else {
             engine.detokenize(made)?
         };
         let mut told = 0;
         let mut show = |engine: &mut Engine<'_>, tokens: &[u32]| -> Result<()> {
+            if plan.raw {
+                if tokens.len() > told {
+                    text.try_send((String::new(), tokens[told..].to_vec()))
+                        .map_err(|_| Error::Transport)?;
+                    told = tokens.len();
+                }
+                return Ok(());
+            }
             // ponytail: the whole answer is detokenized for each step; O(n^2) in its length.
             let all = if made.is_empty() {
                 engine.detokenize(tokens)?
@@ -2136,7 +2159,9 @@ const RESUME_SAID: Duration = Duration::from_secs(10);
 /// One request's answer so far. The stages make it in one run, or in another after it where a
 /// stage was lost (#200): that one begins after the tokens made.
 struct Answer {
-    chat: ChatRequest,
+    asked: Asked,
+    /// The most tokens of all its runs.
+    output: u32,
     request_id: RequestId,
     /// Its name to the client: the first run's plan.
     id: Option<String>,
@@ -2165,12 +2190,14 @@ impl Answer {
             .ok_or(Error::Transport)
     }
     fn streams(&self) -> bool {
-        self.chat.stream == Some(true)
+        self.asked
+            .chat()
+            .is_none_or(|chat| chat.stream == Some(true))
     }
     fn chunk(&self, delta: serde_json::Value, finish: Option<&str>) -> serde_json::Value {
         serde_json::json!({
             "id": self.id, "object": "chat.completion.chunk",
-            "created": self.created, "model": self.chat.model,
+            "created": self.created, "model": self.asked.model(),
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
         })
     }
@@ -2185,7 +2212,11 @@ impl Answer {
     fn text(&mut self, text: &str, ids: &[u32]) -> Result<()> {
         self.first_text
             .get_or_insert_with(|| self.begun.elapsed().as_secs_f64() * 1e3);
-        if self.streams() {
+        if self.asked.tokens().is_some() {
+            let (at, ids) = (self.made.len() as u32, ids.into());
+            self.stream()?
+                .event(&serde_json::to_vec(&RunEvent::Made { at, ids })?)?;
+        } else if self.streams() {
             let first = self.content.is_empty() && self.made.is_empty();
             let role = first.then_some("assistant");
             let event = self.chunk(serde_json::json!({"role": role, "content": text}), None);
@@ -2200,7 +2231,7 @@ impl Answer {
         self.content.push_str(text);
         self.made.extend(ids);
         if self.content.len() > starlings_protocol::MAX_JSON_BYTES / 2
-            || self.made.len() > self.chat.max_tokens.get() as usize
+            || self.made.len() > self.output as usize
         {
             return Err(Error::Capacity);
         }
@@ -2208,6 +2239,16 @@ impl Answer {
     }
     /// The answer's end: its reason and its tokens.
     fn finish(&mut self, finish: &str, tokens: u32) -> Result<()> {
+        if self.asked.tokens().is_some() {
+            let how = if finish == "stop" {
+                Ended::Stop
+            } else {
+                Ended::Length
+            };
+            let sse = self.stream()?;
+            sse.event(&serde_json::to_vec(&RunEvent::Ended { how })?)?;
+            return sse.finish();
+        }
         let usage = serde_json::json!({"prompt_tokens": self.prompt, "completion_tokens": tokens,
             "total_tokens": self.prompt + tokens});
         if self.streams() {
@@ -2219,7 +2260,7 @@ impl Answer {
         }
         let whole = serde_json::json!({
             "id": self.id, "object": "chat.completion", "created": self.created,
-            "model": self.chat.model, "usage": usage,
+            "model": self.asked.model(), "usage": usage,
             "choices": [{"index": 0, "finish_reason": finish,
                 "message": {"role": "assistant", "content": self.content}}],
         });
@@ -2227,6 +2268,11 @@ impl Answer {
         response.json(&serde_json::to_vec(&whole)?)
     }
     fn fail(&mut self, error: Error) {
+        if self.asked.tokens().is_some() {
+            let words = "one of the machines that run the model stopped answering";
+            self.refuse(&Fault::new(Why::Lost, words));
+            return;
+        }
         let failure = crate::inference::failure(error, self.request_id);
         if let Some(sse) = &mut self.sse {
             let _ = sse.fail(&failure);
@@ -2234,8 +2280,33 @@ impl Answer {
             let _ = response.fail(&failure);
         }
     }
+    /// Why a request for tokens ends, before its stream or in it.
+    fn refuse(&mut self, fault: &Fault) {
+        if let Some(sse) = &mut self.sse {
+            let _ = sse.refuse(fault);
+        } else if let Some(response) = self.response.take() {
+            let _ = response.refuse(fault);
+        }
+    }
+    /// Refused for want of a session, to be sent again.
+    fn no_session(&mut self, why: NoSession) {
+        if self.asked.tokens().is_some() {
+            let words = match why {
+                NoSession::TimedOut => "every place of the cluster was taken for a minute",
+                _ => "every place of the cluster is taken, and so is the line for one",
+            };
+            self.refuse(&Fault::new(Why::Busy, words).after(RETRY_AFTER_SECONDS));
+        } else if let Some(response) = self.response.take() {
+            let refused = no_session(self.request_id, why);
+            let _ = response.fail_retry(&refused, RETRY_AFTER_SECONDS);
+        }
+    }
     /// Refused as a cluster that is not ready refuses, to be sent again.
     fn not_ready(&mut self) -> Error {
+        if self.asked.tokens().is_some() {
+            self.refuse(&loads("one of the machines loads its layers again"));
+            return Error::Capacity;
+        }
         if let Some(response) = self.response.take() {
             let _ = response.fail_retry(&not_ready(self.request_id), RETRY_AFTER_SECONDS);
         }
@@ -2258,11 +2329,11 @@ impl Answer {
         if self
             .made
             .last()
-            .is_some_and(|t| route.stop_tokens.contains(t))
+            .is_some_and(|t| self.asked.ends(route).contains(t))
         {
             return Some("stop");
         }
-        (self.made.len() >= self.chat.max_tokens.get() as usize).then_some("length")
+        (self.made.len() >= self.output as usize).then_some("length")
     }
     /// Until every stage serves the pipeline's plan, the same one or another, or None at `until`
     /// or once the client is gone.
@@ -2309,40 +2380,43 @@ pub fn dispatch(
     let mut serving = serving(current);
     let mut epoch = reader.registry_epoch()?;
     let route = &serving.route;
-    let (chat, passed, response) =
-        crate::inference::admit_from(incoming, admission, &binding(route, epoch), true)?;
+    let (came, response) =
+        crate::api::coordinator::admit(incoming, admission, &binding(route, epoch), route)?;
     let request_id: RequestId = id()?;
-    let temperature = chat.temperature.unwrap_or(0.0);
-    let top_p = chat.top_p.unwrap_or(1.0);
-    if chat.max_tokens.get() > route.max_output_tokens
-        || !(0.0..=2.0).contains(&temperature)
-        || !(top_p > 0.0 && top_p <= 1.0)
-    {
-        let _ = response.fail(&crate::inference::failure(Error::Invalid, request_id));
-        return Err(Error::Invalid);
-    }
-    // A session on every stage (GLY-190, #1308): its data listeners carry this request. Held
-    // until this function returns, on every path.
-    let watch = response.watch()?;
-    let taken = match sessions.take(response.client(), WAIT_LIMIT, || watch.check().is_err()) {
-        Ok(taken) => taken,
-        // (no one to answer)
-        Err(NoSession::Gone) => return Err(Error::Transport),
-        Err(why) => {
-            let _ = response.fail_retry(&no_session(request_id, why), RETRY_AFTER_SECONDS);
-            return Err(Error::Busy);
+    let (asked, passed, made) = match came {
+        Came::Front => {
+            return match serves(reader, &serving) {
+                Some(served) => response.json(&serde_json::to_vec(&served)?),
+                None => response.refuse(&Fault::new(
+                    Why::Failed,
+                    "its coordinator was started without the model's files",
+                )),
+            };
+        }
+        Came::Tokens(ask) => {
+            let (asked, made) = crate::api::coordinator::apart(ask);
+            (asked, None, made)
+        }
+        Came::Chat(chat, passed) => {
+            let temperature = chat.temperature.unwrap_or(0.0);
+            let top_p = chat.top_p.unwrap_or(1.0);
+            if chat.max_tokens.get() > route.max_output_tokens
+                || !(0.0..=2.0).contains(&temperature)
+                || !(top_p > 0.0 && top_p <= 1.0)
+            {
+                let _ = response.fail(&crate::inference::failure(Error::Invalid, request_id));
+                return Err(Error::Invalid);
+            }
+            let chat = Box::new(chat);
+            (Asked::Chat { chat }, passed, Vec::new())
         }
     };
-    drop(watch);
-    // #1297: no stage is reached, and no token made, until every stage's current sample says the
-    // plan this route was approved with (a stage that loads, or restarts, with another plan is
-    // not scheduled). The usual answer of a cluster that is not ready.
-    if !serves_plan(reader, route, epoch.number) {
-        let _ = response.fail(&not_ready(request_id));
-        return Err(Error::Capacity);
-    }
     let mut answer = Answer {
-        chat,
+        output: match &asked {
+            Asked::Chat { chat } => chat.max_tokens.get(),
+            Asked::Tokens { ask } => made.len() as u32 + crate::api::coordinator::most(ask, route),
+        },
+        asked,
         request_id,
         id: None,
         created: time::OffsetDateTime::now_utc().unix_timestamp(),
@@ -2351,11 +2425,35 @@ pub fn dispatch(
         sse: None,
         prompt: 0,
         content: String::new(),
-        made: Vec::new(),
+        made,
         first_text: None,
         resumed: 0,
         passed: passed.is_some(),
     };
+    // A session on every stage (GLY-190, #1308): its data listeners carry this request. Held
+    // until this function returns, on every path.
+    let (client, watch) = (answer.client()?.client(), answer.client()?.watch()?);
+    let taken = match sessions.take(client, WAIT_LIMIT, || watch.check().is_err()) {
+        Ok(taken) => taken,
+        // (no one to answer)
+        Err(NoSession::Gone) => return Err(Error::Transport),
+        Err(why) => {
+            answer.no_session(why);
+            return Err(Error::Busy);
+        }
+    };
+    drop(watch);
+    // #1297: no stage is reached, and no token made, until every stage's current sample says the
+    // plan this route was approved with (a stage that loads, or restarts, with another plan is
+    // not scheduled). The usual answer of a cluster that is not ready.
+    if !serves_plan(reader, route, epoch.number) {
+        if answer.asked.tokens().is_some() {
+            answer.refuse(&waits(reader, route, epoch.number));
+        } else if let Some(response) = answer.response.take() {
+            let _ = response.fail(&not_ready(request_id));
+        }
+        return Err(Error::Capacity);
+    }
     // (#582: one that another coordinator began goes on after what its client has)
     if let Some(begun) = passed.flatten() {
         log_line(&format!("PIPELINE_TAKES_OVER tokens={}", begun.made.len()));
@@ -2414,6 +2512,35 @@ pub fn dispatch(
         (serving, epoch) = next;
     }
 }
+/// What this coordinator serves now, and why nothing where it does not; None: it was started
+/// without what a machine that answers the cluster's API is held to.
+pub(crate) fn serves(reader: &EnrollmentReader, serving: &Serving) -> Option<Served> {
+    let route = &serving.route;
+    let ready = reader.registry_epoch().ok().is_some_and(|epoch| {
+        serves_plan(reader, route, epoch.number) && all_serve(reader, route, epoch.number)
+    });
+    let waits = (!ready).then(|| match reader.registry_epoch() {
+        Ok(epoch) => waits(reader, route, epoch.number),
+        Err(_) => loads("its coordinator starts"),
+    });
+    crate::api::coordinator::served(route, waits)
+}
+/// As `serves`, of the plan served now.
+pub(crate) fn serves_now(reader: &EnrollmentReader, current: &Current) -> Option<Served> {
+    serves(reader, &serving(current))
+}
+/// Why a cluster whose stages do not all serve its plan is not ready.
+fn waits(reader: &EnrollmentReader, route: &PipelineRoute, epoch: Decimal) -> Fault {
+    let stages = route.plan.stages.len();
+    let ready = (0..stages).filter(|&i| stage_serves(reader, route, i, epoch));
+    loads(&format!(
+        "{} of the {stages} parts of the model are loaded",
+        ready.count()
+    ))
+}
+fn loads(words: &str) -> Fault {
+    Fault::new(Why::NotReady, words).after(5)
+}
 fn binding(route: &PipelineRoute, epoch: AuthorityEpoch) -> GenerationBinding {
     GenerationBinding {
         version: Version,
@@ -2443,12 +2570,18 @@ fn serves_plan(reader: &EnrollmentReader, route: &PipelineRoute, epoch: Decimal)
 /// Whether the registry would schedule every stage of `route` now, each saying the words the
 /// route expects of it, or that it is ready at all where the route expects none.
 fn all_serve(reader: &EnrollmentReader, route: &PipelineRoute, epoch: Decimal) -> bool {
-    route.plan.stages.iter().enumerate().all(|(i, stage)| {
-        let words = route.stage_profiles.get(i).map_or(&[][..], Vec::as_slice);
-        reader
-            .stage_says(stage.node_id, epoch, words)
-            .unwrap_or(false)
-    })
+    (0..route.plan.stages.len()).all(|i| stage_serves(reader, route, i, epoch))
+}
+fn stage_serves(
+    reader: &EnrollmentReader,
+    route: &PipelineRoute,
+    i: usize,
+    epoch: Decimal,
+) -> bool {
+    let words = route.stage_profiles.get(i).map_or(&[][..], Vec::as_slice);
+    reader
+        .stage_says(route.plan.stages[i].node_id, epoch, words)
+        .unwrap_or(false)
 }
 /// Whether a stage of `route` stops being scheduled within `wait`: the registry no longer holds
 /// a current sample of it that says the words the route expects of it (`serves_plan`), or that
@@ -2511,7 +2644,7 @@ fn relay_pipeline(
     let route = &serving.route;
     let binding = binding(route, epoch);
     let before = answer.made.len() as u32;
-    let left = answer.chat.max_tokens.get() - before;
+    let left = answer.output - before;
     // The stages end the request with their leases; this side gives up a little later.
     let begun = Instant::now();
     let deadline = begun + Duration::from_millis(route.lifetime_ms.into()) + GRACE;
@@ -2520,7 +2653,7 @@ fn relay_pipeline(
     // out when its grants were to be made)
     let (mut connected, mut held_out) = (false, false);
     let setup = (|| -> Result<_> {
-        let (chat, client) = (&answer.chat, answer.client()?);
+        let (asked, client) = (&answer.asked, answer.client()?);
         // Each stage waits at most one record time for its next step: connect the last stage
         // only after the first has counted.
         let mut connect = |i: usize| -> Result<GenerationStream> {
@@ -2538,11 +2671,11 @@ fn relay_pipeline(
         };
         let mut first = connect(0)?;
         // Drafts are for greedy requests; only they send the prompt's IDs on (GLY-360).
-        let drafting = route.draft_tokens > 0 && chat.temperature.unwrap_or(0.0) == 0.0;
+        let drafting = route.draft_tokens > 0 && asked.temperature() == 0.0;
         first.send_record(&Command::Count {
-            request: Box::new(chat.clone()),
+            request: asked.clone(),
             ids: drafting,
-            made: answer.made.clone(),
+            made: answer.made.clone().into(),
         })?;
         let counted = first.receive_record()?;
         let mut streams = vec![first];
@@ -2555,7 +2688,7 @@ fn relay_pipeline(
                 request,
                 tokens,
                 ids,
-            } if request == starlings_protocol::content_hash(chat)?
+            } if request == starlings_protocol::content_hash(asked)?
                 && tokens > before
                 && ids.len() == if drafting { tokens as usize } else { 0 } =>
             {
@@ -2564,7 +2697,7 @@ fn relay_pipeline(
             Reply::Rejected => return Err(Error::Capacity),
             _ => return Err(Error::Invalid),
         };
-        let (plan, leases, sessions) = records(route, epoch, client, chat, (prompt, left))?;
+        let (plan, leases, sessions) = records(route, epoch, client, asked, (prompt, left))?;
         let mut issuers = Vec::new();
         for (((stream, lease), session), counter) in streams
             .iter_mut()
@@ -2628,7 +2761,7 @@ fn relay_pipeline(
                 .collect::<Option<_>>()
                 .ok_or(Error::Invalid)?,
             chunk: route.chunk_tokens,
-            stop: route.stop_tokens.clone(),
+            stop: asked.ends(route).to_vec(),
             drafts: if drafting { route.draft_tokens } else { 0 },
             prompt: ids,
             slot: slot as u32,
@@ -2835,7 +2968,11 @@ fn poll(
                 at("respond", issuer.respond(stream))?;
                 at("respond", issuer.respond(stream))?;
             }
-            Reply::Text { text: t, ids } if !t.is_empty() && t.len() <= 64 * 1024 => text(t, ids)?,
+            Reply::Text { text: t, ids }
+                if !(t.is_empty() && ids.is_empty()) && t.len() <= 64 * 1024 =>
+            {
+                text(t, ids)?
+            }
             Reply::Finished { report } => return Ok(*report),
             _ => return Err(Error::Invalid),
         }
@@ -2848,7 +2985,7 @@ fn records(
     route: &PipelineRoute,
     epoch: AuthorityEpoch,
     client: &starlings_security::ClientStream,
-    chat: &ChatRequest,
+    asked: &Asked,
     (prompt, output): (u32, u32),
 ) -> Result<(PlacementPlan, Vec<Lease>, Vec<Session>)> {
     let format = time::format_description::well_known::Rfc3339;
@@ -2898,12 +3035,7 @@ fn records(
             prompt_token_count: bounded(prompt)?,
             max_output_tokens: bounded(output)?,
             context_limit: plan.context_limit,
-            sampling: Sampling {
-                profile: "sample-v1".into(),
-                temperature: chat.temperature.unwrap_or(0.0),
-                top_p: chat.top_p.unwrap_or(1.0),
-                seed: chat.seed.ok_or(Error::Invalid)?,
-            },
+            sampling: asked.sampling()?,
             state: SessionState::Queued,
         });
         leases.push(lease);
@@ -3226,6 +3358,7 @@ mod tests {
             scratch: 0,
             drafts,
             made: 0,
+            raw: false,
         };
         let plan_10 = plan(10, 4);
         let mut d = Decoder::new(&plan_10, &[1, 2, 3, 4, 1, 2]);

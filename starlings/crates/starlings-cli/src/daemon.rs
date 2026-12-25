@@ -1309,15 +1309,18 @@ fn serve(
             if let Some(pipeline) = &runtime.pipeline
                 && let Some(members) = &pipeline.members
                 && let Ok(Some(incoming)) = members.try_accept()
+                && let Ok(api) = pipeline.listener.local_addr()
                 && let Some(Ok(reader)) = runtime.authority.as_ref().map(|a| a.enrollment_reader())
             {
-                let api = pipeline.config.listen;
+                let serving = pipeline.serving.clone();
                 workers.push(
                     thread::Builder::new()
                         .name("member-request".into())
                         .spawn(move || {
                             // (the request itself is admitted, and said, at the API's listener)
-                            let _ = incoming.passed(&reader, api);
+                            let _ = incoming.passed(&reader, api, || {
+                                crate::pipeline::serves_now(&reader, &serving)
+                            });
                         })
                         .map_err(|_| "THREAD_UNAVAILABLE")?,
                 );

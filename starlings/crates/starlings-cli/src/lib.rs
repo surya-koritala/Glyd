@@ -1,4 +1,5 @@
 //! Application integration shared by the daemon and bounded acceptance harnesses.
+pub mod api;
 pub mod app;
 pub mod benchmark;
 pub mod calibration;

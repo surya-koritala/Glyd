@@ -326,10 +326,84 @@ fn take_secret(args: &mut Vec<String>, names: &[&str]) -> Option<String> {
     found
 }
 
+/// The cluster's API on each of its machines: the engine's own server in front of the cluster, which runs the tokens.
+#[cfg(feature = "engine")]
+mod cluster_api {
+    use glyd_engine::server::afar::{self, Afar, Ask, Fault, Finish, Made, Times, Why};
+    use starlings_cli::api::front::{tokens, Front, Given, Run};
+    use std::sync::Arc;
+
+    struct Cluster(Arc<Front>);
+
+    fn fault(f: tokens::Fault) -> Fault {
+        let why = match f.why {
+            tokens::Why::Denied => Why::Denied,
+            tokens::Why::Forbidden => Why::Forbidden,
+            tokens::Why::Invalid => Why::Invalid,
+            tokens::Why::NoModel => Why::NoModel,
+            tokens::Why::Busy => Why::Busy,
+            tokens::Why::NotReady => Why::NotReady,
+            tokens::Why::Failed => Why::Failed,
+            tokens::Why::Unreachable => Why::Unreachable,
+            tokens::Why::Lost => Why::Lost,
+            tokens::Why::Stopped => Why::Stopped,
+            tokens::Why::Differs => Why::Differs,
+        };
+        let said = Fault::new(why, f.words);
+        match f.after {
+            Some(seconds) => said.after(seconds),
+            None => said,
+        }
+    }
+
+    impl Afar for Cluster {
+        fn admits(&self, token: &str) -> Result<(), Fault> {
+            self.0.admits(token).map_err(fault)
+        }
+        fn ready(&self) -> Result<(), Fault> {
+            self.0.ready().map_err(fault)
+        }
+        fn run(&self, ask: &Ask, each: &mut dyn FnMut(u32) -> bool) -> Result<Finish, Fault> {
+            let run = Run {
+                prompt: ask.prompt,
+                made: ask.made,
+                most: ask.most,
+                ends: ask.ends,
+                temperature: ask.temperature,
+                top_p: ask.top_p,
+                top_k: ask.top_k,
+                min_p: ask.min_p,
+                seed: ask.seed,
+            };
+            let ended = self.0.run(ask.token, &run, ask.gone, each).map_err(fault)?;
+            Ok(match ended {
+                tokens::Ended::Stop => Finish::Stop,
+                tokens::Ended::Length => Finish::Length,
+                tokens::Ended::Gone => Finish::Stopped,
+            })
+        }
+    }
+
+    pub fn open(given: Given) -> Result<Box<dyn std::any::Any + Send>, String> {
+        let made = Made {
+            dir: given.dir,
+            names: given.names,
+            window: given.context as usize,
+            responses: given.responses as usize,
+            listen: given.listen,
+            times: Times::default(),
+        };
+        let opened = afar::open(made, Arc::new(Cluster(given.front))).map_err(|e| e.to_string())?;
+        Ok(Box::new(opened))
+    }
+}
+
 /// `glyd cluster WORDS`: the cluster tool's commands (starlings-cli's), this program the engine of its stages where the engine is linked in.
 #[cfg(feature = "cluster")]
 fn cluster(words: &[String]) -> ! {
     use std::process::ExitCode;
+    #[cfg(feature = "engine")]
+    starlings_cli::api::front::set_opener(cluster_api::open);
     let code = starlings_cli::app::run(
         starlings_cli::app::Host::glyd(cfg!(feature = "engine"), env!("CARGO_PKG_VERSION")),
         words.iter().map(std::ffi::OsString::from).collect(),

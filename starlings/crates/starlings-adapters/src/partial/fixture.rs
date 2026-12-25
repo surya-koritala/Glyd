@@ -8,7 +8,9 @@
 //! like the real engine. A model directory's `fixture-prepare-ms` makes prepare (the load) take
 //! that long. "REPEAT" switches
 //! the sampled token to `repeat` of the tokens the session holds (the first stage writes each
-//! row's token into its boundary row), so drafts sometimes miss and a wrong rewind shows.
+//! row's token into its boundary row), so drafts sometimes miss and a wrong rewind shows. A model
+//! directory's `fixture-letters` (`FIRST COUNT`, token ids) switches it to `letter` of them, for a
+//! check that reads a reply's text through the model's own tokenizer.
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 
@@ -27,6 +29,18 @@ fn repeat(held: &[u32]) -> u32 {
     } else {
         (n as u32 * 5) % 50 + 2
     }
+}
+
+/// The next token after `held` among the `count` ids from `first`: a digest (FNV-1a, 32 bits) of
+/// every token before it, so that one dropped or doubled anywhere changes all that follow.
+fn letter(held: &[u32], (first, count): (u32, u32)) -> u32 {
+    let digest = held
+        .iter()
+        .flat_map(|t| t.to_le_bytes())
+        .fold(0x811c_9dc5_u32, |d, b| {
+            (d ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+    first + digest % count
 }
 
 fn read(input: &mut impl Read) -> Option<(Value, Vec<u8>)> {
@@ -89,12 +103,15 @@ fn device() -> Value {
 /// A model directory's layer count, as its config.json says (`num_hidden_layers`, at its top or
 /// in its `text_config`).
 pub fn config_layers(model: &std::path::Path) -> Option<u64> {
+    config_size(model, "num_hidden_layers")
+}
+fn config_size(model: &std::path::Path, key: &str) -> Option<u64> {
     let config: Value =
         serde_json::from_slice(&std::fs::read(model.join("config.json")).ok()?).ok()?;
     config
         .get("text_config")
         .unwrap_or(&config)
-        .get("num_hidden_layers")?
+        .get(key)?
         .as_u64()
 }
 
@@ -265,6 +282,18 @@ pub fn run() {
         .filter(|&n| n >= 2)
         .unwrap_or(2);
     let (first, last) = (layers.first() == Some(&0), layers.last() == Some(&total));
+    // (a model's own, where its config.json says one: its tokenizer's tokens then pass through)
+    let vocabulary =
+        config_size(std::path::Path::new(&value("--model")), "vocab_size").unwrap_or(VOCAB.into());
+    let hidden =
+        config_size(std::path::Path::new(&value("--model")), "hidden_size").unwrap_or(HIDDEN);
+    let letters =
+        std::fs::read_to_string(std::path::Path::new(&value("--model")).join("fixture-letters"))
+            .ok()
+            .and_then(|t| {
+                let mut n = t.split_whitespace().map(|n| n.parse::<u32>().ok());
+                Some((n.next()??, n.next()??.max(1)))
+            });
     // (the boundary's tensors' widths; the residual's holds a row's token in its first bytes)
     let widths: Vec<u64> = std::env::var("COMPUTE_FIXTURE_BOUNDARY")
         .ok()
@@ -274,7 +303,7 @@ pub fn run() {
                 .collect::<Vec<u64>>()
         })
         .filter(|w| !w.is_empty() && w[0] >= 2 && w.iter().all(|&n| n > 0))
-        .unwrap_or(vec![HIDDEN, HIDDEN]);
+        .unwrap_or(vec![hidden, hidden]);
     let words: u64 = widths.iter().sum();
     // (the form the stage holds its weights in, as the engine describes it: the level of its
     // `--layout`, penguin where none; a saved pack's own, its glyd.json's)
@@ -381,7 +410,7 @@ pub fn run() {
             "describe" => json!({"protocol": "glyd-range/1", "build": {"version": "fixture"},
                 "incarnation": incarnation, "pid": std::process::id(),
                 "model": {"dir": value("--model"), "family": "Fixture", "layers": total,
-                    "hidden": HIDDEN, "vocab": VOCAB, "level": "fixture",
+                    "hidden": hidden, "vocab": vocabulary, "level": "fixture",
                     "weights": weights},
                 "stage": {"layers": layers, "first": first, "last": last},
                 "boundary": {"dtype": "bf16", "bytes_per_row": 2 * words, "tensors": tensors,
@@ -507,16 +536,15 @@ pub fn run() {
                 let rows = if first {
                     let tokens = request["tokens"].as_array().cloned().unwrap_or_default();
                     held.extend(tokens.iter().filter_map(|t| t.as_u64()).map(|t| t as u32));
-                    if tokens.iter().any(|t| t.as_u64() == Some(u64::from(HANG))) {
+                    // (none of these words where the tokens are a real tokenizer's)
+                    let word =
+                        |t: &&Value, w: u32| letters.is_none() && t.as_u64() == Some(u64::from(w));
+                    if tokens.iter().any(|t| word(&t, HANG)) {
                         loop {
                             std::thread::sleep(std::time::Duration::from_secs(60));
                         }
                     }
-                    match tokens
-                        .iter()
-                        .filter(|t| t.as_u64() == Some(u64::from(SLOW)))
-                        .count()
-                    {
+                    match tokens.iter().filter(|t| word(t, SLOW)).count() {
                         0 => {}
                         1 => std::thread::sleep(std::time::Duration::from_millis(6500)),
                         _ => std::thread::sleep(std::time::Duration::from_secs(10)),
@@ -560,8 +588,9 @@ pub fn run() {
                     continue;
                 }
                 if request["head"] == true {
-                    let next = |end: u64| match held.get(1) {
-                        Some(&REPEAT) => repeat(&held[..end as usize]),
+                    let next = |end: u64| match (letters, held.get(1)) {
+                        (Some(ids), _) => letter(&held[..end as usize], ids),
+                        (None, Some(&REPEAT)) => repeat(&held[..end as usize]),
                         _ => 5,
                     };
                     let mut reply = json!({"rows": rows, "position_end": position, "token": next(position), "logit": 0.5});

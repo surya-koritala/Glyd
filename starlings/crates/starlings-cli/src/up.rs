@@ -39,9 +39,9 @@ use std::{
 type Result<T> = std::result::Result<T, String>;
 
 const USAGE: &str = "usage: starlings up --model DIR|HUB_NAME[:LEVEL] [--engine FILE] [--gpu-lib FILE] \
-                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1|2] [--drafts N] [--standby 2-8] [--verify-files] [--yes]\n\
+                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1|2] [--drafts N] [--standby 2-8] [--responses-store N] [--verify-files] [--yes]\n\
                      \x20      starlings join --model DIR|HUB_NAME[:LEVEL] [--engine FILE] [--gpu-lib FILE] \
-                     [--host IP] [--verify-files] [--yes]\n\
+                     [--host IP] [--responses-store N] [--verify-files] [--yes]\n\
                      LEVEL: penguin, kestrel, linnet or wren (none: the best the machines hold together)";
 // ponytail: fixed ports; flags when two of these run on one machine.
 const BASE: u16 = 9741;
@@ -79,6 +79,15 @@ fn own_front_port() -> Option<u16> {
 }
 fn chat_address() -> String {
     format!("127.0.0.1:{}", front_port())
+}
+/// Where the coordinator itself listens on its own machine: beside the API where this program
+/// answers that whole (`api::front`), and at it where not.
+fn coordinator_address() -> String {
+    if crate::api::front::whole_api() {
+        format!("127.0.0.1:{}", front_port() - 1)
+    } else {
+        chat_address()
+    }
 }
 fn ui_address() -> String {
     format!("127.0.0.1:{}", front_port() + 1)
@@ -189,6 +198,9 @@ struct Options {
     context: u32,
     sessions: u32,
     drafts: u32,
+    /// `--responses-store`: the replies this machine keeps for the Responses API's
+    /// `previous_response_id`; none unless asked for.
+    responses: u32,
     yes: bool,
     model_files: Digest,
     /// The files `model_files` is the digest of (#1297: a mismatch names the files that differ).
@@ -221,6 +233,7 @@ impl Options {
             context: 4096,
             sessions: 1,
             drafts: 7,
+            responses: 0,
             yes: false,
             model_files: starlings_protocol::byte_digest(b"not resolved"),
             assets: Default::default(),
@@ -268,6 +281,7 @@ impl Options {
                 "--ctx" => options.context = number()?,
                 "--sessions" => options.sessions = number()?,
                 "--drafts" => options.drafts = number()?,
+                "--responses-store" => options.responses = number()?,
                 _ => return Err(USAGE.into()),
             }
         }
@@ -3060,10 +3074,12 @@ impl Cluster {
             "plan_digest",
         )
         .map_err(|e| format!("{e:?}"))?;
+        // (a machine that answers the whole API asks its coordinator as the others do, its own too)
+        let whole = crate::api::front::whole_api();
         let pipeline = PipelineRoute {
             version: Version,
-            listen: chat_address().parse().map_err(|_| "chat address")?,
-            members: (stages > 1 && self.o.machines > 1).then(|| {
+            listen: coordinator_address().parse().map_err(|_| "chat address")?,
+            members: (whole || stages > 1 && self.o.machines > 1).then(|| {
                 let place = self.saved.me as usize;
                 members_at((self.saved.host, coordinator_port(place)).into())
             }),
@@ -3094,6 +3110,9 @@ impl Cluster {
                     .to_vec()
                 })
                 .collect(),
+            front: whole
+                .then(|| crate::api::words::held_to(&o.model, o.context))
+                .transpose()?,
         };
         Ok(Records {
             locals,
@@ -3342,12 +3361,34 @@ impl Cluster {
                 &token.to_string_lossy(),
             ],
         )?;
+        let whole = crate::api::front::whole_api();
+        if whole {
+            // (the token as a client's setting takes it, in a file of the owner's alone)
+            let own = private(coordinator)?;
+            let key = starlings_security::ClientToken::load(&own, "token.json")
+                .map_err(|e| format!("token.json: {e:?}"))?
+                .bearer();
+            own.write_atomic_durable("api-key", key.as_bytes())
+                .map_err(|e| format!("api-key: {e:?}"))?;
+        }
         println!("READY: open {}", ui_link(coordinator));
-        println!(
-            "  API: http://{}/v1/chat/completions, model {manifest}",
-            chat_address()
-        );
-        println!("  bearer token for the API (one hour): {}", token.display());
+        if whole {
+            println!(
+                "  API: http://{}/v1 (OpenAI's and Anthropic's; Ollama's at /api), model {}",
+                chat_address(),
+                crate::api::words::name(&self.o.model)
+            );
+            println!(
+                "  its key (one hour): {}",
+                coordinator.join("api-key").display()
+            );
+        } else {
+            println!(
+                "  API: http://{}/v1/chat/completions, model {manifest}",
+                chat_address()
+            );
+            println!("  bearer token for the API (one hour): {}", token.display());
+        }
         println!("Ctrl-C stops everything.");
         Ok(())
     }
@@ -3562,6 +3603,26 @@ impl Cluster {
         fs::remove_file(self.state.join("up.json")).map_err(|e| e.to_string())?;
         Ok((joined, stage))
     }
+    /// The cluster's whole API on this machine, asked of its own coordinator until what is
+    /// returned is dropped; nothing where the coordinator answers it itself.
+    fn front(&self) -> Option<crate::api::front::Places> {
+        if !crate::api::front::whole_api() {
+            return None;
+        }
+        let here = coordinator_port(self.saved.me as usize);
+        let site = crate::api::front::Site {
+            worker: &self.local.first()?.0,
+            dir: &self.o.model,
+            model: &self.saved.manifest,
+            context: self.o.context,
+            responses: self.o.responses,
+            listen: chat_address().parse().ok()?,
+        };
+        let places = vec![members_at((self.saved.host, here).into())];
+        crate::api::front::open(&site, places)
+            .inspect_err(|e| println!("The cluster's API is not on this machine: {e}"))
+            .ok()
+    }
     /// (#200) While the cluster serves: its daemons are kept running, each stage's standing is
     /// said as it changes, and where a machine is lost the ones left are planned again.
     /// False at a stop, true where another machine coordinates (#582).
@@ -3573,6 +3634,7 @@ impl Cluster {
         mut roll: Roll,
     ) -> Result<bool> {
         let coordinator = self.coordinator();
+        let _here = self.front();
         let (mut announced, mut serves) = (ready, ready);
         let mut health = Health::new(self.stages());
         let mut holds = false;
@@ -4326,7 +4388,7 @@ impl Joined {
         self.state.join("coordinator")
     }
     /// The cluster's API on this machine, while it does not coordinate.
-    fn door(&self, saved: &SavedJoin) -> Option<Door> {
+    fn door(&self, saved: &SavedJoin) -> Option<Box<dyn std::any::Any>> {
         let mut coordinators = saved.coordinators.clone();
         if coordinators.is_empty() {
             coordinators.push((self.first, registry_port()).into());
@@ -4337,6 +4399,31 @@ impl Joined {
         if own_front_port().is_none() && coordinators.iter().any(shares) {
             return None;
         }
+        if crate::api::front::whole_api() {
+            let places = coordinators.into_iter().map(members_at).collect();
+            let site = crate::api::front::Site {
+                worker: &self.worker,
+                dir: &self.o.model,
+                model: &saved.manifest,
+                context: saved.context,
+                responses: self.o.responses,
+                listen: chat_address().parse().ok()?,
+            };
+            return match crate::api::front::open(&site, places) {
+                Ok(places) => {
+                    println!(
+                        "The cluster's API is on this machine too, at http://{}/v1: the machine \
+                         that coordinates runs each request.",
+                        chat_address()
+                    );
+                    Some(Box::new(places))
+                }
+                Err(e) => {
+                    println!("The cluster's API is not on this machine: {e}");
+                    None
+                }
+            };
+        }
         match Door::open(&self.worker, &coordinators) {
             Ok(door) => {
                 println!(
@@ -4344,7 +4431,7 @@ impl Joined {
                      each request is passed to the machine that coordinates.",
                     chat_address()
                 );
-                Some(door)
+                Some(Box::new(door))
             }
             Err(e) => {
                 println!("The cluster's API is not on this machine: {e}");
