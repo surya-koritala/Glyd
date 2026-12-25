@@ -6,6 +6,7 @@ pub mod gemma4;
 pub mod glm;
 pub mod lora;
 pub mod mamba2;
+pub(crate) mod picks;
 pub mod qwen35;
 pub mod qwen4x;
 pub(crate) mod scores;

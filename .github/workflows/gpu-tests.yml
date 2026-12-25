@@ -158,6 +158,9 @@ jobs:
           "$E" draftcheck qwen4x --level penguin --k 1 --chunk 4
           for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l" --users 8; done
           "$E" usercheck qwen4x --draft 3 --level wren --users 1
+          # (Qwen 4's head beside other requests: a reply that is not the one made alone is judged where it parts, by its rows' scores and the choices of experts and picks before them, and passes for a
+          # near tie alone; a wrong word planted in a reply must be seen)
+          for l in penguin wren; do "$E" usercheck qwen4 --draft 2 --level "$l"; done
           # (a random Gemma 4 in 12-bit KV pages: the prompt's tokens read back the plain bf16 cache's values bit for bit, the same first token)
           "$E" kv12check --case gemma4
           # (the scheduler on 12-bit pages, then with pools made too small for four at once: void pages taken back and run again, every reply the one alone)
@@ -509,7 +512,7 @@ jobs:
           # (and with several users at once: 4 conversations whose blocks leave the GPU for two long prompts and come back beside each other and beside a new request, steps launched ahead: each finds
           # all its last turn left, and every reply is the reply with the tier off, to the bit; bf16 and 12-bit pages, and with drafts, with recurrent states too. A wrong value in a layer group's block,
           # and wrong states, on the way back from the host are to be found. logits.rs users_from_host)
-          for c in dense gemma4 qwen35 kimi qwen35moe; do
+          for c in dense gemma4 qwen35 kimi qwen35moe lfm3; do
             GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1
             GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1 --kv12
           done

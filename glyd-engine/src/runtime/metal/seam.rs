@@ -193,6 +193,44 @@ mod tests {
         }
     }
 
+    /// A row's norm is x / sqrt(mean(x^2) + eps) times its weight, one plus it, or neither (sums in f64), to 1e-6 of the row's largest value, for rows of one
+    /// value to more than eight SIMD groups share and widths that are no multiple of 4, 32 or 128; it has the same bits alone, among other rows and written
+    /// over its own input; and nothing past the rows is written.
+    #[test]
+    fn a_rows_norm_is_its_definition_and_its_own() {
+        let m = Metal::open().unwrap();
+        let g = &m.gpu;
+        for dim in [1usize, 3, 32, 64, 100, 127, 130, 256, 511, 768, 1024, 1027, 2048, 2560, 3000, 4099] {
+            let rows = 5;
+            let (x, w) = (fill("x", rows * dim, -3.0, 3.0), fill("w", dim, 0.5, 1.5));
+            let wb = g.upload(&w).unwrap();
+            for mode in 0..3u32 {
+                let xb = g.upload(&x).unwrap();
+                let yb = g.upload(&vec![7.0f32; (rows + 1) * dim]).unwrap();
+                let one = g.upload(&vec![7.0f32; rows * dim]).unwrap();
+                let mut p = g.pass().unwrap();
+                p.rms_norm(&xb, 0, &wb, &yb, 0, dim, rows, 1e-5, mode).unwrap();
+                for r in 0..rows {
+                    p.rms_norm(&xb, 4 * r * dim, &wb, &one, 4 * r * dim, dim, 1, 1e-5, mode).unwrap();
+                }
+                p.rms_norm(&xb, 0, &wb, &xb, 0, dim, rows, 1e-5, mode).unwrap();
+                p.wait().unwrap();
+                let got = &yb.read::<f32>()[..(rows + 1) * dim];
+                assert!(got[rows * dim..].iter().all(|&v| v == 7.0), "{dim} values, mode {mode}: written past the rows");
+                assert!(got[..rows * dim] == one.read::<f32>()[..rows * dim], "{dim} values, mode {mode}: a row alone has other bits");
+                assert!(got[..rows * dim] == xb.read::<f32>()[..rows * dim], "{dim} values, mode {mode}: a row over its input has other bits");
+                for (r, (row, got)) in x.chunks(dim).zip(got.chunks(dim)).enumerate() {
+                    let mean = row.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / dim as f64;
+                    let by = 1.0 / (mean + 1e-5f32 as f64).sqrt();
+                    let times = |i: usize| [w[i] as f64, 1.0 + w[i] as f64, 1.0][mode as usize];
+                    let want: Vec<f32> = row.iter().enumerate().map(|(i, &v)| (v as f64 * by * times(i)) as f32).collect();
+                    let off = rel(got, &want);
+                    assert!(off <= 1e-6, "{dim} values, mode {mode}, row {r}: off by {off:.2e}");
+                }
+            }
+        }
+    }
+
     /// Every launcher holds its buffers to what the kernel reaches: a product into an output of fewer than rows x tokens values, or from an input of fewer
     /// than cols x tokens, is refused before it runs; so are a cache write and an attention at a position at or past the cache's context, and key heads
     /// of none.
@@ -207,7 +245,7 @@ mod tests {
         mat.product(&mut p, &x, &y, 2).unwrap();
         assert!(mat.product(&mut p, &x, &y, 3).unwrap_err().msg.contains("needs"));
         assert!(mat.product(&mut p, &x, &g.buffer(4 * 2 * 64 - 4).unwrap(), 2).is_err());
-        let (src, cache) = (g.buffer(4 * 16).unwrap(), g.buffer(4 * 8 * 16).unwrap());
+        let (src, cache) = (g.buffer(4 * 16).unwrap(), g.buffer(2 * 8 * 16).unwrap());
         let shape = AttnShape { heads: 2, kv: 1, hd: 8, vd: 8, scale: 1.0 };
         // (a buffer of positions each: what a pass reads is the buffer as it is when the pass runs)
         let at: Vec<Buf> = [7u32, 8, u32::MAX].iter().map(|&a| g.upload(&[a]).unwrap()).collect();
@@ -227,14 +265,46 @@ mod tests {
         p.wait().unwrap();
     }
 
+    /// The cache's store rounds each value once to the nearest bf16, ties to even, to the bit of the CPU's rounding: every value of both signs halfway
+    /// between two bf16 ones, one f32 step to either side of it and at it, over the whole range of normal values; each row at its token's position and
+    /// nothing written beside them.
+    #[test]
+    fn a_stored_key_is_its_value_rounded_once() {
+        let m = Metal::open().unwrap();
+        let g = &m.gpu;
+        let (width, ctx) = (3 * 1024, 80);
+        let src: Vec<f32> =
+            (0x0080u32..0x7f7f).flat_map(|b| [0x0000, 0x0001, 0x7fff, 0x8000, 0x8001, 0xffff].map(|low| f32::from_bits(b << 16 | low))).collect();
+        let mut src: Vec<f32> = src.iter().copied().chain(src.iter().map(|x| -x)).collect();
+        src.truncate(src.len() / width * width);
+        let tokens = src.len() / width;
+        for rows in (0..tokens).collect::<Vec<_>>().chunks(ctx - 9) {
+            let part = &src[rows[0] * width..(rows[rows.len() - 1] + 1) * width];
+            let pos: Vec<u32> = (0..rows.len()).map(|i| (9 + i) as u32).collect();
+            let (xb, pb) = (g.upload(part).unwrap(), g.upload(&pos).unwrap());
+            let cache = g.upload(&vec![0x1234u16; ctx * width]).unwrap();
+            let mut p = g.pass().unwrap();
+            p.kv_store(&xb, &cache, &pb, width, 0..rows.len(), ctx).unwrap();
+            p.wait().unwrap();
+            let got = cache.read::<u16>();
+            assert!(got[..9 * width].iter().chain(&got[(9 + rows.len()) * width..ctx * width]).all(|&x| x == 0x1234), "a row beside the tokens' was written");
+            for (i, (&x, &y)) in part.iter().zip(&got[9 * width..]).enumerate() {
+                assert_eq!(y, crate::hb_codec::bf16(x), "value {i} of the rows from {}: {x:e} ({:08x})", rows[0], x.to_bits());
+            }
+        }
+    }
+
     /// Attention of a run of a batch's tokens over their sequence's caches is the sum its definition gives (in f64), to 1e-5 of the largest value: heads of
     /// 32 to 128 values and of 36 (no whole eights: the kernel of a few tokens alone), values of another width than the keys, one to eight query heads
     /// a key head (at 1,003 positions too, where the parts are bounded by the threadgroup memory or by the largest group this GPU gives the kernel), a window and learned sinks; runs of 1 to 29 tokens that begin inside the batch, at positions whose blocks are not whole.
     #[test]
     fn attention_on_metal_is_the_softmax_of_its_scores() {
+        // (in both forms of the kernels: `Gpu::registers`)
+        [Gpu::open().unwrap(), Gpu::built(false).unwrap()].iter().for_each(softmax_of_the_scores);
+    }
+
+    fn softmax_of_the_scores(g: &Gpu) {
         use crate::runtime::metal::gpu::{cache_rows, AttnShape};
-        let m = Metal::open().unwrap();
-        let g = &m.gpu;
         for (heads, kv, hd, vd, window, sunk, ctx) in [
             (16, 2, 32, 32, 0, false, 203),
             (4, 4, 64, 64, 0, true, 203),
@@ -245,17 +315,23 @@ mod tests {
             (16, 2, 128, 128, 0, false, 1003),
             (16, 2, 32, 32, 0, false, 1003),
             (40, 8, 64, 64, 0, false, 1003),
+            (12, 2, 64, 64, 50, true, 203),
+            (12, 2, 128, 64, 0, true, 1003),
+            (10, 1, 64, 128, 0, true, 1003),
         ] {
             let shape = AttnShape { heads, kv, hd, vd, scale: 0.125 };
-            let (k, v) = (fill("keys", ctx * kv * hd, -2.0, 2.0), fill("values", ctx * kv * vd, -2.0, 2.0));
+            let bf16 = |x: Vec<f32>| x.into_iter().map(crate::hb_codec::bf16).collect::<Vec<u16>>();
+            let (kept_k, kept_v) = (bf16(fill("keys", ctx * kv * hd, -2.0, 2.0)), bf16(fill("values", ctx * kv * vd, -2.0, 2.0)));
+            let wide = |x: &[u16]| x.iter().map(|&b| crate::hb_codec::f32_of(b)).collect::<Vec<f32>>();
+            let (k, v) = (wide(&kept_k), wide(&kept_v));
             let sinks = fill("sinks", heads, -1.0, 1.0);
             let sb = g.upload(&sinks).unwrap();
-            let cache = |x: &[f32], width: usize| {
-                let mut b = g.buffer(4 * cache_rows(ctx) * width).unwrap();
+            let cache = |x: &[u16], width: usize| {
+                let mut b = g.buffer(2 * cache_rows(ctx) * width).unwrap();
                 b.write(0, x);
                 b
             };
-            let (kb, vb) = (cache(&k, kv * hd), cache(&v, kv * vd));
+            let (kb, vb) = (cache(&kept_k, kv * hd), cache(&kept_v, kv * vd));
             for (tokens, last) in [(1usize, ctx - 1), (7, 60), (8, 7), (29, ctx - 1), (24, 131)] {
                 let q = fill("queries", (tokens + 3) * heads * hd, -2.0, 2.0);
                 let pos: Vec<u32> = [0u32; 3].into_iter().chain((last + 1 - tokens..=last).map(|p| p as u32)).collect();

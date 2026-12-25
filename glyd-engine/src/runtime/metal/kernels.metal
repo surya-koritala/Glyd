@@ -55,19 +55,47 @@ kernel void embed(device const uint* token [[buffer(0)]], device const Weight* w
 template [[host_name("embed_bf16")]] kernel decltype(embed<ushort>) embed<ushort>;
 template [[host_name("embed_f32")]] kernel decltype(embed<float>) embed<float>;
 
+// The most SIMD groups of a group of rms_norm.
+constant uint NORM_PARTS = 8;
+
 // The RMS norm of each row of D values of x into y (in place where they are one buffer): x / sqrt(mean(x^2) + eps), times w (mode 0), times 1 + w
-// (mode 1), or as it is (mode 2). Groups (rows).
+// (mode 1), or as it is (mode 2). Groups (rows) of 1 to NORM_PARTS SIMD groups. A lane takes four values at a time and a SIMD group every (parts)-th 128 of
+// them, so that a row is read in a few turns: one SIMD group alone, a value a lane, waits for the memory D / 32 times one after another, twice. The parts'
+// sums are added in order; their number is the host's, by D alone, so a row's norm has the same bits whatever rows are beside it.
 kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]],
                      constant uint& D [[buffer(3)]], constant float& eps [[buffer(4)]], constant uint& mode [[buffer(5)]],
-                     uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
-    device const float* xr = x + (ulong)g.x * D;
-    device float* yr = y + (ulong)g.x * D;
-    float s = 0.0f;
-    for (uint i = l; i < D; i += 32) s = fma(xr[i], xr[i], s);
-    float r = fast::rsqrt(simd_sum(s) / float(D) + eps);
-    for (uint i = l; i < D; i += 32) {
-        float v = xr[i] * r;
-        yr[i] = mode == 0 ? v * w[i] : (mode == 1 ? v * (1.0f + w[i]) : v);
+                     uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]], uint part [[simdgroup_index_in_threadgroup]],
+                     uint parts [[simdgroups_per_threadgroup]]) {
+    threadgroup float sums[NORM_PARTS];
+    if (parts > NORM_PARTS) return;
+    device const float* from = x + (ulong)g.x * D;
+    device float* to = y + (ulong)g.x * D;
+    device const packed_float4* from4 = (device const packed_float4*)from;
+    device const packed_float4* w4 = (device const packed_float4*)w;
+    device packed_float4* to4 = (device packed_float4*)to;
+    // (the values after the last four, where D is no multiple of 4: a lane of the first part each)
+    uint fours = D / 4, rest = 4 * fours + l;
+    bool more = part == 0 && rest < D;
+    float4 four = 0.0f;
+    for (uint i = 32 * part + l; i < fours; i += 32 * parts) {
+        float4 v = from4[i];
+        four = fma(v, v, four);
+    }
+    float s = four[0] + four[1] + four[2] + four[3];
+    if (more) s = fma(from[rest], from[rest], s);
+    s = simd_sum(s);
+    if (l == 0) sums[part] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float all = 0.0f;
+    for (uint p = 0; p < parts; p++) all += sums[p];
+    float r = fast::rsqrt(all / float(D) + eps);
+    for (uint i = 32 * part + l; i < fours; i += 32 * parts) {
+        float4 v = float4(from4[i]) * r;
+        to4[i] = mode == 0 ? v * float4(w4[i]) : (mode == 1 ? v * (1.0f + float4(w4[i])) : v);
+    }
+    if (more) {
+        float v = from[rest] * r;
+        to[rest] = mode == 0 ? v * w[rest] : (mode == 1 ? v * (1.0f + w[rest]) : v);
     }
 }
 
@@ -107,15 +135,16 @@ kernel void rope(device float* x [[buffer(0)]], device const uint* pos [[buffer(
     }
 }
 
-// Rows of W values of src [T, W] into the cache [ctx, W] at their tokens' positions pos[t]; a position at or past ctx writes nothing (the host
+// Rows of W values of src [T, W] into the cache [ctx, W] at their tokens' positions pos[t], each value rounded once to the nearest bf16 (ties to even), as
+// an NVIDIA GPU's cache holds them: half the bytes to keep and to read. A position at or past ctx writes nothing (the host
 // refuses it first: this holds the cache's bound whatever the buffer holds when the pass runs). Groups (T).
-kernel void kv_store(device const float* src [[buffer(0)]], device float* cache [[buffer(1)]], device const uint* pos [[buffer(2)]],
+kernel void kv_store(device const float* src [[buffer(0)]], device bfloat* cache [[buffer(1)]], device const uint* pos [[buffer(2)]],
                      constant uint& W [[buffer(3)]], constant uint& ctx [[buffer(4)]],
                      uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
     if (pos[g.x] >= ctx) return;
     device const float* s = src + (ulong)g.x * W;
-    device float* d = cache + (ulong)pos[g.x] * W;
-    for (uint i = l; i < W; i += 32) d[i] = s[i];
+    device bfloat* d = cache + (ulong)pos[g.x] * W;
+    for (uint i = l; i < W; i += 32) d[i] = bfloat(s[i]);
 }
 
 // The tokens of a batch that an earlier pass chose: token[i] = chosen[after[i]] where after[i] is one of that pass's `rows` head rows; the others stay as the

@@ -15,9 +15,14 @@
 //! the head's attention, nor what stands after it.
 //!
 //! A model some of whose operations take no guessed row beside others' (`rides`) has no head that follows: it drafts one sequence alone (`ModelStep::draft`).
+//!
+//! A draft model with no keys of its own, whose attentions read the model's rings (`head::reads_rings`), follows the sequences in the same rounds. A pass of it is a row a sequence, the last one kept: it
+//! goes on from the model's state there and the token after it, its query stands at that token's place and reads the keys up to the row before. Every further guess of the round is asked at the same
+//! place, over the same keys, from the state the pass before left. So a prompt costs it nothing, a row it did not see leaves no hole, and no block has to be there for its guesses.
 use super::{head, op_rides, pools_ride, rides, rows, Draft, Dyn, LogitRows, ModelDesc, MtpFront, Op, Slot, SLOTS};
 use crate::dev::{copy_d2d_async, Buf};
 use crate::ffi::{err, Error, Result};
+use crate::gpu_ops::GpuOps;
 use crate::sched::{Followed, Following, ModelStep};
 
 /// A sequence's rows of a pass: its slot, their first row in the pass, the first one's position, and how many.
@@ -103,6 +108,10 @@ pub(super) struct Follows {
     now: std::cell::Cell<Option<Brief>>,
     /// Whether the guesses after the first go on from the wrong rows: a check's planted fault (`Dyn::head_astray`).
     pub(super) astray: std::cell::Cell<bool>,
+    /// Whether a draft model that reads the model's rings asks a place early: a check's planted fault (`Dyn::head_early`).
+    early: std::cell::Cell<bool>,
+    /// The states the first guesses go on from, a sequence's after the other, where a check asked for them (`Dyn::head_saw`).
+    saw: std::cell::RefCell<Option<Vec<Vec<u16>>>>,
     /// The slots, then the positions, of the rows a brief pass is asked a guess at; of a block drafter's rows, their last keys' positions too.
     pub(super) asked: Buf,
     /// The GPU's waits for the host around the head's passes, for measures: from a step's samples read to the head's first pass queued, and from its last guesses read to the next step queued. Each
@@ -116,6 +125,8 @@ struct Queue {
     host: crate::dev::Pinned,
     src: Buf,
     ids: Buf,
+    /// The places the queries of a draft model that reads the model's rings are asked at: behind the sources in `host`.
+    at: Buf,
 }
 
 /// The room of the draws a step makes of its own rows, written by the host before each step and read by a copy that the step's end waits for. Every head that follows has it, whether or not a pass
@@ -218,10 +229,12 @@ impl Dyn {
     /// normed state, or its streams: every row of a pass leaves both), with no state of a sequence's but its keys, in rings of the kinds the model has; the whole model on one GPU, its keys in pools,
     /// its steps one pass whose rows take guesses.
     /// Or a block draft model of its own checkpoint, whose context is what the model leaves at every row and whose blocks of several sequences are one pass (`block::rides`).
-    /// Any other head, a draft model, and a head beside 12-bit pages (whose stored blocks a guess not kept cannot be taken from) drafts one sequence alone (`ModelStep::draft`).
+    /// So does a draft model that reads the model's rings and has none of its own (`head::reads_rings`), on a server of more than one sequence (`drafts_beside`): one alone it drafts in rounds of its own,
+    /// of more guesses than ride in a step.
+    /// Any other head or draft model, and one beside 12-bit pages (whose stored blocks a guess not kept cannot be taken from), drafts one sequence alone (`ModelStep::draft`).
     pub(crate) fn head_follows(&self) -> bool {
-        let Some(dr) = self.draft.as_ref().filter(|x| x.head.is_some()) else { return false };
-        follows_in(&self.big.d, &dr.p.d)
+        let several = |x: &Draft| self.drafts_beside && head::reads_rings(&x.p.d) && rows::pages_all(&self.big.d) && rides(&self.big.d);
+        self.draft.as_ref().is_some_and(|x| if x.head.is_some() { follows_in(&self.big.d, &x.p.d) } else { several(x) })
             && self.stage.first
             && self.stage.last
             && super::tp::comm().is_none()
@@ -258,6 +271,7 @@ impl Dyn {
         let blocks = self.head_in_blocks();
         // (a block after a step is of the tokens the step kept, which the host says: none is queued behind it)
         let queue = if blocks { None } else { self.queue_room(rows)? };
+        self.draft_workspace(rows)?;
         let Some(dr) = self.draft.as_mut() else { return err("room to follow several sequences for an engine without a draft head") };
         if dr.p.tok.bytes < 4 * rows {
             dr.p.logits = LogitRows::new(dr.p.d.vocab, rows)?;
@@ -265,6 +279,12 @@ impl Dyn {
         }
         if let Some(kb) = self.kblock.as_mut().filter(|_| blocks) {
             kb.grow(&dr.p.d, rows)?;
+        }
+        if head::reads_rings(&dr.p.d) {
+            // (loaded for the one row a round of its own has: its activations for a row of every sequence, or of every row of a step it is queued behind)
+            for (b, w) in dr.p.slots.iter_mut().zip(&dr.p.d.widths) {
+                *b = Buf::zeroed((*w).max(1) * rows * 2)?;
+            }
         }
         let keys = last_keys(&dr.p.d).filter(|_| !self.head_whole);
         if let Some(at) = keys {
@@ -275,7 +295,7 @@ impl Dyn {
                 *b = Buf::zeroed(dr.p.d.widths[k].max(1) * rows * 2)?;
             }
         }
-        let (normed, w) = (head::joined(&dr.p.d), dr.p.d.width(Slot::Hid) * 2);
+        let (normed, w) = (head::state(&dr.p.d) == Slot::H, dr.p.d.width(Slot::Hid) * 2);
         self.follows = Some(Follows {
             ran: Vec::new(),
             states: normed.then(|| Buf::new(self.chunk * w)).transpose()?,
@@ -290,9 +310,31 @@ impl Dyn {
             last_keys: keys,
             now: Default::default(),
             astray: Default::default(),
+            early: Default::default(),
+            saw: Default::default(),
             asked: Buf::zeroed(12 * if blocks { super::block::pass_rows(&dr.p.d, rows) } else { rows })?,
             waits: Default::default(),
         });
+        Ok(())
+    }
+
+    /// The products' workspace for passes of up to `rows` rows of a draft model that was loaded for the one row a round of its own has (`head::reads_rings`).
+    fn draft_workspace(&mut self, rows: usize) -> Result<()> {
+        let Some(dr) = self.draft.as_ref().filter(|x| head::reads_rings(&x.p.d)) else { return Ok(()) };
+        let mut need = 0;
+        for m in dr.p.mats.iter().filter_map(super::Mat::packed_opt) {
+            for n in 1..=rows as i64 {
+                need = need.max(self.lib.linear_workspace(m.pack.is_twelve(), m.pack.rows, m.pack.cols, n)?);
+            }
+        }
+        if need > self.ws.bytes {
+            self.dev.sync()?;
+            self.ws = Buf::zeroed(need)?;
+            // (a graph of one sequence's step was captured on the workspace before)
+            if self.graph.take().is_some() {
+                self.capture_graph()?;
+            }
+        }
         Ok(())
     }
 
@@ -303,7 +345,7 @@ impl Dyn {
         if self.reads_host_tables() || !self.kern.has_step_ids() || self.lora.is_some() || self.tok.as_ref().is_some_and(|b| b.bytes < 4 * rows) {
             return Ok(None);
         }
-        let q = Queue { host: crate::dev::Pinned::new(4 * rows)?, src: Buf::zeroed(4 * rows)?, ids: Buf::zeroed(8 * rows)? };
+        let q = Queue { host: crate::dev::Pinned::new(8 * rows)?, src: Buf::zeroed(4 * rows)?, ids: Buf::zeroed(8 * rows)?, at: Buf::zeroed(4 * rows)? };
         // SAFETY: the embedding's pack; ids holds one id (0, a row of it), the slot a chunk's rows of the hidden width.
         let ok = unsafe { self.lib.rows(&e, q.ids.ptr, 1, self.big.slot(Slot::X), self.dev.stream) }.is_ok() && self.dev.sync().is_ok();
         Ok(ok.then_some(q))
@@ -329,6 +371,20 @@ impl Dyn {
     pub(crate) fn head_astray(&self, on: bool) {
         if let Some(f) = &self.follows {
             f.astray.set(on);
+        }
+    }
+
+    /// The states the first guesses of the sequences went on from since this was called last, in the order they were read; nothing the first time, from which on they are kept.
+    #[cfg(feature = "dev")]
+    pub(crate) fn head_saw(&self) -> Vec<Vec<u16>> {
+        self.follows.as_ref().and_then(|f| f.saw.replace(Some(Vec::new()))).unwrap_or_default()
+    }
+
+    /// A draft model that reads the model's rings is asked for the token a place before the one it is to guess from now on, or for its own again: a planted fault of the same check.
+    #[cfg(feature = "dev")]
+    pub(crate) fn head_early(&self, on: bool) {
+        if let Some(f) = &self.follows {
+            f.early.set(on);
         }
     }
 
@@ -479,9 +535,17 @@ impl Dyn {
         self.lib.rows(&e, q.ids.ptr, n as i64, self.big.slot(Slot::X), s)?;
         // (the positions and the slots of the step's rows are the pass's: the step's own metadata)
         let pp = rt.pos_at();
+        let mut queries = pp;
+        if head::reads_rings(&dr.p.d) {
+            // (each row's query stands at the place of the token after it)
+            let at = (q.host.ptr as *mut u8).add(q.src.bytes) as *mut i32;
+            ran.iter().enumerate().for_each(|(i, r)| *at.add(i) = r.2 as i32 + 1);
+            crate::dev::copy_h2d_async(q.at.ptr, at as *const _, 4 * n, s)?;
+            queries = q.at.ptr;
+        }
         self.parts = ran.iter().map(|&(slot, row0, start, rows)| self.part_of(slot, row0, rows, start)).collect::<Result<Vec<_>>>()?;
         self.lead.set(n);
-        let r = self.row_tables(pp).and_then(|_| self.forward(&dr.p, n, (pp, pp), n));
+        let r = self.row_tables(pp).and_then(|_| self.forward(&dr.p, n, (queries, pp), n));
         self.parts.clear();
         self.lead.set(0);
         r
@@ -518,6 +582,7 @@ impl Dyn {
             return Ok(vec![Vec::new(); seqs.len()]);
         }
         // (room for the keys of the passes after the first: each writes at the place of the guess it reads. Where there is none a sequence has its first guess alone)
+        let writes = self.draft.as_ref().is_some_and(|x| !head::reads_rings(&x.p.d));
         let mut want = Vec::with_capacity(seqs.len());
         // (a block drafter: the rows of a block, and those of them before the first guess)
         let block = self.draft.as_ref().and_then(|dr| super::block::front(&dr.p.d)).map(|f| (f.0, f.2));
@@ -531,7 +596,7 @@ impl Dyn {
             }
             let (n, most) = (q.pos + q.next.len(), q.guesses.min(self.head_guesses_most()));
             let most = most.min(self.ctx.saturating_sub(n + 1));
-            want.push(if most > 1 && !ModelStep::grow(self, q.slot, n + most - 1)? { 1 } else { most });
+            want.push(if writes && most > 1 && !ModelStep::grow(self, q.slot, n + most - 1)? { 1 } else { most });
         }
         let Some(dr) = self.draft.take() else { return err("a step followed by no draft head") };
         // SAFETY: the last pass's rows are in the model's slots (no pass ran since: the scheduler calls this as the step lands), and the head's passes hold at most a pass's rows.
@@ -555,11 +620,17 @@ impl Dyn {
         // (the rows of the steps since the head read last, where it was to read them later; else the last step's)
         let later = !f.later.is_empty();
         let ran = if later { &f.later } else { &f.ran };
-        // the step's rows whose next token is known, in the pass's order, and each sequence's last
+        // the step's rows whose next token is known, in the pass's order, and each sequence's last. A draft model with no keys of its own has no use for the others
+        let one_place = head::reads_rings(&dr.p.d);
         let (mut rows, mut next, mut last) = (Vec::new(), Vec::new(), Vec::new());
         for (i, q) in seqs.iter().enumerate() {
             let slot = q.slot as usize;
-            let own: Option<Vec<_>> = (q.pos..q.pos + q.next.len()).map(|p| row_of(ran, slot, p).map(|row| (row, slot, p))).collect();
+            let of = match one_place {
+                true if want[i] == 0 || q.next.is_empty() => continue,
+                true => q.next.len() - 1,
+                false => 0,
+            };
+            let own: Option<Vec<_>> = (q.pos + of..q.pos + q.next.len()).map(|p| row_of(ran, slot, p).map(|row| (row, slot, p))).collect();
             let Some(own) = own else {
                 // (a row nobody kept: a fault of who was to keep it, and no reason to end the step for all its sequences. This one is left out and counted (`ModelStep::follow_lost`): it has no guess,
                 // and later ones that read the hole in the head's keys are guesses all the same)
@@ -567,7 +638,7 @@ impl Dyn {
                 continue;
             };
             rows.extend(own);
-            next.extend_from_slice(q.next);
+            next.extend_from_slice(&q.next[of..]);
             if want[i] > 0 && !q.next.is_empty() {
                 last.push((i, rows.len() - 1));
             }
@@ -602,6 +673,15 @@ impl Dyn {
                     copy_d2d_async(at(dr.p.slot(Slot::Hid), i), at(from, rows[i].0), n * w, s)?;
                     i += n;
                 }
+                if let Some(saw) = f.saw.borrow_mut().as_mut() {
+                    self.dev.sync()?;
+                    for &(_, row) in &last {
+                        let mut state = vec![0u16; w / 2];
+                        crate::dev::copy_d2h_async(state.as_mut_ptr() as *mut _, at(dr.p.slot(Slot::Hid), row), w, s)?;
+                        self.dev.sync()?;
+                        saw.push(state);
+                    }
+                }
                 let runs = runs_of(&rows, |row| !later && ran.iter().any(|r| r.1 == row && r.3 == 1));
                 // (a pass all of whose rows are asked for a guess has none to end early)
                 let (ask, brief): (Vec<usize>, bool) = (last.iter().map(|l| l.1).collect(), f.is_brief() && last.len() < rows.len());
@@ -609,7 +689,7 @@ impl Dyn {
                 let left = head::left(&dr.p.d, rows.len(), &ask, brief).1;
                 let g = self.follow_pass(dr, &runs, &next, ask.clone(), brief)?;
                 // (`astray`, a check's planted fault: a state that stays where it was made is looked for where the others go, and one that goes there where it was made; where the two are one, a
-                // row further)
+                // sequence goes on from the next one's)
                 let wrong = || {
                     let mut other = if left == ask { (rows.len() - ask.len()..rows.len()).collect() } else { ask };
                     if other == left {
@@ -620,7 +700,8 @@ impl Dyn {
                 (g, if astray { wrong() } else { left })
             }
         };
-        let slot = head::left(&dr.p.d, 0, &[], false).0;
+        // (the slot is one for all passes; of the later ones every row is asked for)
+        let left = head::left(&dr.p.d, 0, &[], false).0;
         let mut asked: Vec<usize> = last.iter().map(|l| l.0).collect();
         loop {
             asked.iter().zip(&guessed).for_each(|(&i, &t)| out[i].push(t));
@@ -631,14 +712,16 @@ impl Dyn {
             }
             for (to, &j) in more.iter().enumerate() {
                 // (of a state left where the next pass reads it, a row stands behind its new place or in it)
-                if (slot, to) != (Slot::Hid, at_rows[j]) {
-                    copy_d2d_async(at(dr.p.slot(Slot::Hid), to), at(dr.p.slot(slot), at_rows[j]), w, s)?;
+                if (left, to) != (Slot::Hid, at_rows[j]) {
+                    copy_d2d_async(at(dr.p.slot(Slot::Hid), to), at(dr.p.slot(left), at_rows[j]), w, s)?;
                 }
             }
             asked = more.iter().map(|&j| asked[j]).collect();
             let n = asked.len();
+            // (the guess before stands behind the last token kept; a draft model with no keys of its own is asked again at the last row kept)
+            let further = |i: usize| if one_place { 0 } else { out[i].len() };
             let runs: Vec<Run> =
-                asked.iter().enumerate().map(|(row, &i)| (seqs[i].slot as usize, row, seqs[i].pos + seqs[i].next.len() + out[i].len() - 1, 1)).collect();
+                asked.iter().enumerate().map(|(row, &i)| (seqs[i].slot as usize, row, seqs[i].pos + seqs[i].next.len() + further(i) - 1, 1)).collect();
             let tokens: Vec<u32> = asked.iter().map(|&i| out[i][out[i].len() - 1]).collect();
             guessed = self.follow_pass(dr, &runs, &tokens, (0..n).collect(), false)?;
             at_rows = (0..n).collect();
@@ -674,8 +757,15 @@ impl Dyn {
         let slots: Vec<i32> = runs[..tabled.1].iter().flat_map(|r| std::iter::repeat_n(r.0 as i32, r.3)).collect();
         rt.write(&pos, &slots, &[])?;
         let pp = rt.pos_at();
+        let mut queries = pp;
         if let Some(f) = &self.follows {
             f.waited(0);
+            if head::reads_rings(&dr.p.d) {
+                // (a row's query stands at the place of the token after the row whose keys it reads up to)
+                let after = !f.early.get() as i32;
+                f.asked.write(0, &pos.iter().map(|p| p + after).collect::<Vec<i32>>())?;
+                queries = f.asked.ptr;
+            }
             if let Some(at) = f.last_keys.filter(|_| brief) {
                 if asked > rt.rows {
                     return err(format!("{asked} guesses asked of a draft head's pass, where {} rows have tables", rt.rows));
@@ -691,7 +781,7 @@ impl Dyn {
         let r = self.embed(next).and_then(|_| if tabled.0 > 0 { self.row_tables(pp) } else { Ok(()) });
         // (the tables are of every row whose keys are made through them; an attention before the head's last takes the rows that decode)
         self.lead.set(lead);
-        let r = r.and_then(|_| self.forward(&dr.p, n, (pp, pp), asked));
+        let r = r.and_then(|_| self.forward(&dr.p, n, (queries, pp), asked));
         self.parts.clear();
         self.guess_rows.clear();
         self.lead.set(0);
@@ -723,16 +813,13 @@ impl Dyn {
         };
         let head = self.follows.as_ref().and(self.draft.as_ref()).map(|dr| {
             let (users, k) = (self.seqs.len(), self.head_guesses_most());
+            let what = if dr.head.is_some() { "the model's draft head" } else { "the draft model" };
             // (what a step has, not what it was planned to: past the rows that keep their own bits a model without experts guesses nothing)
             let rows = (users > 1).then(|| match ModelStep::draft_rows(self, users, false).saturating_sub(users) {
                 0 => format!(", none in a step of all {users}"),
                 n => format!(", {n} in all in a step of all {users}"),
             });
-            format!(
-                "the model's draft head follows {users} sequences, at most {k} guesses each{}, {:.2} GiB of weights",
-                rows.unwrap_or_default(),
-                gib(dr.p.bytes())
-            )
+            format!("{what} follows {users} sequences, at most {k} guesses each{}, {:.2} GiB of weights", rows.unwrap_or_default(), gib(dr.p.bytes()))
         });
         match (head, places) {
             (Some(h), Some(p)) => Some(format!("{h}; {p}")),
@@ -787,7 +874,8 @@ impl Asked {
 }
 
 /// `glyd-engine headusers DIR PROMPTS.json [--loads chat:1,4,8,16] [--k 1,2,auto] [--rounds 2] [--tokens 128] [--temperature 0] [--ctx 8192] [--chunk N] [--level L] [--prompts-first] [--score]`
-/// (development): the tokens a second of the model in DIR through the scheduler for several users at once, by plain steps (its engine without the head) and with its draft head, K guesses a sequence
+/// (development): the tokens a second of the model in DIR through the scheduler for several users at once, by plain steps (its engine without the head) and with its draft head (or the draft model in its
+/// `draft` directory, which one user alone has in rounds of its own, where no load has more), K guesses a sequence
 /// (`auto`: as many as pay, at most the largest K beside it; `read`: none, though the head reads every row). Each engine is loaded alone, the two in turn, `rounds` times. A load is a kind of PROMPTS.json's (`headkeep`'s) and the numbers of users,
 /// several of them with `;` between; each user has a prompt of the kind, the first ones again where there are fewer. The rate is of the time in which every user has its first token and none its last;
 /// beside it the median first token, the guesses made and kept, the head's time, the GPU's waits for the host around it, and how many of the replies are the plain ones of the first round. Last, the
@@ -884,12 +972,19 @@ pub fn speed(a: &crate::args::Args) -> Result<()> {
             println!("round {round}, {}: loaded in {:.1} s", if head { "with the head" } else { "plain steps" }, t0.elapsed().as_secs_f64());
             for (i, l) in loads.iter().enumerate() {
                 for &k in if head { &ks[..] } else { &[0] } {
+                    // (GLYD_PROF=1: each run with its own profile under it)
+                    if super::prof::on() {
+                        super::prof::snapshot(true);
+                    }
                     let r = run(&mut e, l, k, false)?;
                     let plain = said.entry((i, 0)).or_insert_with(|| r.replies.clone());
                     let same = r.replies.iter().zip(plain).filter(|(a, b)| a == b).count();
                     println!("{}, {} users, {}: {}; {same} of {} replies the plain ones", l.0, l.1, named(k), r.line(), l.1);
                     if tokens > PART && k != 0 && k != READ {
                         r.parts.iter().for_each(|p| println!("     {p}"));
+                    }
+                    if super::prof::on() {
+                        print!("{}", super::prof::text(&super::prof::snapshot(true)));
                     }
                     runs.entry((i, k)).or_default().push((r.rate, r.first, r.drafts[2] as f64 / r.drafts[1].max(1) as f64));
                     said.entry((i, k)).or_insert(r.replies);

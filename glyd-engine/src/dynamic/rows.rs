@@ -757,22 +757,21 @@ pub fn set_exact(on: bool) {
     EXACT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether this process's model has towers it left off for exact replies (`Dyn::see_with`): it is served for text, and a request with an image or a clip
-/// is refused with `media_off_note` after the text-only words.
-static MEDIA_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Why this process's model reads no images or clips although its config says it could (`set_media_off`), in the words a refusal of one adds.
+static MEDIA_OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-pub(super) fn set_media_off() {
-    MEDIA_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+/// Its words where the towers are left off for exact replies (`Dyn::see_with`): the model is served for text.
+pub(super) const MEDIA_OFF_EXACT: &str = " (exact replies, --exact-replies: images and clips are not held to the bit, so this server reads text alone)";
+
+/// This process's model is served for text alone, for the reason `why`: a request with an image or a clip is refused with it after the text-only words
+/// (`media_off_note`). The first reason said stands.
+pub(super) fn set_media_off(why: String) {
+    let _ = MEDIA_OFF.set(why);
 }
 
-/// What a refusal of an image or a clip adds where the model's towers were left off for exact replies (`set_media_off`): why it reads text only. Empty
-/// elsewhere.
+/// What a refusal of an image or a clip adds where the model was left to read text alone (`set_media_off`): why. Empty elsewhere.
 pub fn media_off_note() -> &'static str {
-    if MEDIA_OFF.load(std::sync::atomic::Ordering::Relaxed) {
-        " (exact replies, --exact-replies: images and clips are not held to the bit, so this server reads text alone)"
-    } else {
-        ""
-    }
+    MEDIA_OFF.get().map_or("", String::as_str)
 }
 
 /// The two ways exact replies (`exact`) are held on a model (`Dyn::exact_way`).
@@ -1411,11 +1410,16 @@ pub(crate) struct HeadRoom {
 
 impl HeadRoom {
     pub(crate) fn of(head: &super::ModelDesc, model: &super::ModelDesc, chunk: usize) -> HeadRoom {
-        let every = super::follow::last_keys(head).map_or([true; super::SLOTS], |at| super::follow::every_rows_slots(head, at));
+        let every = match super::follow::last_keys(head) {
+            // (a draft model that reads the model's rings has a row a sequence, or those of the step it is queued behind, and nothing of a chunk but the states)
+            _ if super::head::reads_rings(head) => [false; super::SLOTS],
+            Some(at) => super::follow::every_rows_slots(head, at),
+            None => [true; super::SLOTS],
+        };
         let width = |all: bool| head.widths.iter().zip(every).filter(|x| x.1 == all).map(|x| (*x.0).max(1)).sum::<usize>();
         let blocks = super::block::front(head).is_some();
         // (the states of a chunk twice: those the pass moves, which a head of the model's streams needs no copy of, and those read later. Of a block draft model, those the model leaves for it and those read later)
-        let states = head.width(super::Slot::Hid) * (1 + (blocks || super::head::joined(head)) as usize);
+        let states = head.width(super::Slot::Hid) * (1 + (blocks || super::head::state(head) == super::Slot::H) as usize);
         HeadRoom {
             chunk: ((width(true) + states) * chunk * 2) as u64,
             few: width(false),
@@ -2168,8 +2172,8 @@ impl Dyn {
         let d = &self.big.d;
         let ops = || std::iter::once(&d.first).chain(d.layers.iter().flatten());
         let rings: Vec<&super::Ring> = self.every_ring().collect();
-        // (a draft head's operations beside the model's, whose rows read the same tables: `Dyn::follow_rows`)
-        let head = self.draft.as_ref().filter(|x| x.head.is_some()).map(|x| &x.p.d);
+        // (the operations of a draft head, or of a draft model that follows the sequences, beside the model's, whose rows read the same tables: `Dyn::follow_rows`)
+        let head = self.draft.as_ref().filter(|x| x.head.is_some() || self.head_follows()).map(|x| &x.p.d);
         let head = || head.into_iter().flat_map(|h| std::iter::once(&h.first).chain(h.layers.iter().flatten()));
         // (every ring an operation reads or writes for a pass's rows that decode, its group, the sequences a row its calls take and the window it reads: an attention
         // layer's calls of the library's decode take its query heads in dparts() sequences a row, over a bf16 cache and 12-bit pages alike; every other reader one table a row)
@@ -3284,9 +3288,11 @@ impl Dyn {
         self.take_exact_way()?;
         // (the pools are made on this engine's GPU, whatever looked at another one on this thread since the load)
         self.dev.make_current()?;
+        // (once several sequences are there, they stay)
+        self.drafts_beside |= self.planned.map_or(users, |p| users.min(p.0)) > 1;
         let follows = self.head_follows();
         if self.draft.is_some() && !follows && self.stage.first && self.stage.last {
-            // (a drafted model: its one sequence, each decode step a drafting round, `ModelStep::draft`)
+            // (a drafted model: its one sequence, each decode step a drafting round, `ModelStep::draft`; more of them where its drafter follows them, `Dyn::head_follows`)
             self.reset()?;
             self.make_lanes()?;
             self.reserve_draw_rooms()?;
@@ -3522,7 +3528,7 @@ pub(super) fn prompt_budget(chunk: usize, rows: usize) -> usize {
 pub(crate) const EXACT_ROWS: usize = 16;
 
 /// The most rows of a step whose logits are read (`Dyn::set_head_rows`).
-const HEAD_ROWS: usize = 64;
+pub(crate) const HEAD_ROWS: usize = 64;
 
 /// The most rows of a step of a model `d` that has guesses of its draft head in it, for its plan: a model with experts takes them in steps of any size, a dense one while each row keeps the bits of its own
 /// pass, on the GPUs that hold the most such rows (`Dyn::guess_rows_most` is the engine's own).
@@ -4519,9 +4525,9 @@ impl ModelStep for Dyn {
             Ok(slot) => {
                 self.prompt_is(slot, Some(n));
                 // (and the window a next turn goes on from is kept: the one behind the prompt's end, `Pages::prompt_ends`)
-                let every = self.snap_every().max(BLOCK);
+                let (every, chunk) = (self.snap_every().max(BLOCK), self.chunk);
                 if let Some(pg) = self.paged.as_mut() {
-                    pg.pages.prompt_ends(slot, n, every);
+                    pg.pages.prompt_ends(slot, n, every, chunk);
                 }
             }
             Err(_) if super::keeps_prompt(&self.big.d) => {
@@ -4716,7 +4722,7 @@ impl ModelStep for Dyn {
         Ok(())
     }
     fn drafted(&self) -> [u64; 3] {
-        self.lookup_n
+        self.rounds_n
     }
     /// A draft head that follows every sequence of the step (`Dyn::head_follows`).
     fn head_most(&self) -> usize {
@@ -5347,6 +5353,9 @@ impl ModelStep for Dyn {
     }
     fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
         self.host_made()
+    }
+    fn slides(&self) -> bool {
+        self.paged.as_ref().is_some_and(|p| p.pages.slides())
     }
     fn host_settle(&mut self, keys: &[u128]) -> Result<()> {
         self.host_settle_of(keys)

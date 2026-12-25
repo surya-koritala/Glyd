@@ -1607,6 +1607,7 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "muse.cu"  // Muse Spark's kernels
 #include "cb2_prefill.cu"  // GLM-5.3-Flash's experts as codebook rows for the tokens of a prompt chunk (after moe_hb.cu: its tile helpers)
 #include "qwen4x.cu"  // Qwen3.8-Flash-Next's kernels (after qwen35.cu and glm.cu: they use their helpers)
+#include "picks.cu"   // the attention of a prompt's rows over the tokens an indexer picked for each, every family's (after mla.cu and qwen35.cu: they use their helpers)
 #include "held.cu"    // recurrent states written now and then: every family's with such a kind (after qwen35.cu and qwen4x.cu: their arithmetic of a row)
 #include "vision.cu"  // its vision tower's (after the prompt attention's helpers)
 #include "tower.cu"  // a vision tower of described stages (after vision.cu, whose LayerNorm, bias and attention it runs too)

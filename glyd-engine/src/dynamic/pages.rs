@@ -33,7 +33,9 @@
 //! With the host tier of KV pages on (#569, src/kv_host.rs; `hosted`), a named block that is taken for another use, or dropped for room, is said to be leaving
 //! (`take_leaving`): its name and its blocks in every group that holds the name then, whose bytes are still the name's until the step that writes the taken
 //! one, for the executor to copy to the host before that step (src/dynamic/kvhost.rs), and those that would go next are told ahead (`clean_next`). A block
-//! copied so while its group keeps it (`sent`) is not copied again when it goes. How often each was asked for is kept (`Asked`), and the names of the blocks
+//! copied so while its group keeps it (`sent`) is not copied again when it goes. A sliding group's block that a window has passed, and that lies in no window
+//! worth keeping, goes without a copy (`Pool::passed`): no request goes on from there but one that parts in the middle of a text, and in a model whose sliding layers
+//! hold most of a block's bytes such blocks were most of what the tier held. How often each was asked for is kept (`Asked`), and the names of the blocks
 //! that left, so that a conversation whose blocks went without a copy is known when it comes back: a step waits for the copy of such a one's blocks only. A
 //! start is then found by name on the GPU or on the host (`fit_by`): a sequence takes what the pools hold by name (`hold_named`) and is given blocks of its own
 //! for what the host holds (`take_blank`), which the executor copies back into; they have their names once the copies have landed (`landed`).
@@ -298,9 +300,14 @@ impl Pool {
             left_back: Left::default(),
         }
     }
-    /// Whether block `b` is to be copied to the host before it goes: the tier is on, and its bytes were not copied already.
+    /// Whether block `b` is to be copied to the host before it goes: the tier is on, its bytes were not copied already, and a request may go on from it (`passed`).
     fn goes(&self, b: u32) -> bool {
-        self.hosted && self.name[b as usize] != 0 && !self.sent[b as usize]
+        self.hosted && self.name[b as usize] != 0 && !self.sent[b as usize] && !self.passed(b)
+    }
+    /// Whether named block `b` is one that a sliding window has moved past and that lies in no window worth keeping: no sequence holds it, and it waits with those that are taken first
+    /// (`give`). A full group's never is. Where a later request parts from its text there, the window before that place is run again once and kept from then on (`Pages::runs_again`).
+    fn passed(&self, b: u32) -> bool {
+        self.refs[b as usize] == 0 && !self.age[b as usize].0
     }
     /// Whether block `b` was asked for more than once: a step that needs its place waits for its copy. A conversation that is never gone on with is most of what
     /// leaves a busy server's pools, and waiting for its copy took time from the replies that ran and saved none: it is copied beside the steps, or not at all.
@@ -427,6 +434,8 @@ pub struct Pages {
     /// [slot]: the places a later request is likely to go on from in the sequence, whose windows are kept as it passes them, each as the first and the last such place, in
     /// tokens (0, 0: none): its prompt's end (`prompt_ends`), and the end of a start it runs again for a window that was lost (`runs_again`).
     ends: Vec<[(usize, usize); 2]>,
+    /// [slot]: how far apart the places are that a start is gone on from, and the most tokens of a pass, as `prompt_ends` said them (None: nothing said, and `release` keeps all it gives up).
+    places: Vec<Option<(usize, usize)>>,
     /// [slot]: whether the sequence goes on with a conversation, by the last block of its start (`Pool::again`), a block of it that had left the pools, or the slot
     /// that was kept for it (`goes_on`): the blocks it adds are of a conversation that comes back, and go to the host as they leave.
     on: Vec<bool>,
@@ -452,7 +461,7 @@ impl Pages {
         let tabs = (0..slots).map(|_| pools.iter().map(|p| vec![0u32; ctx.div_ceil(p.covers)]).collect()).collect();
         let dirty = (0..slots).map(|_| vec![None; pools.len()]).collect();
         let floor = vec![vec![0; pools.len()]; slots];
-        Pages { pools, tabs, dirty, floor, ends: vec![Default::default(); slots], on: vec![false; slots], most: ctx.div_ceil(BLOCK) }
+        Pages { pools, tabs, dirty, floor, ends: vec![Default::default(); slots], places: vec![None; slots], on: vec![false; slots], most: ctx.div_ceil(BLOCK) }
     }
 
     /// Tokens a block of group `g` covers.
@@ -643,7 +652,7 @@ impl Pages {
     /// later copies' larger) until it is taken again, whoever else holds it now. A block with a fence is taken after the free ones that have none (`take_fence` then says
     /// the largest fence taken, which the step that writes them waits for); of a sequence's, its first entries first.
     pub fn release_fenced(&mut self, slot: usize, fence: impl Fn(usize, usize) -> u64) {
-        (self.ends[slot], self.on[slot]) = (Default::default(), false);
+        let from: Vec<usize> = (0..self.pools.len()).map(|g| self.goes_on_after(slot, g)).collect();
         for g in 0..self.pools.len() {
             self.floor[slot][g] = 0;
             for b in (0..self.tabs[slot][g].len()).rev() {
@@ -651,11 +660,42 @@ impl Pages {
                 if blk != 0 {
                     let f = &mut self.pools[g].fence[blk as usize];
                     *f = (*f).max(fence(g, b));
-                    self.pools[g].give(blk, false);
+                    let passed = self.ends_passed(slot, g, b, from[g]);
+                    self.pools[g].give(blk, passed);
                     self.mark(slot, g, b);
                 }
             }
         }
+        (self.ends[slot], self.places[slot], self.on[slot]) = (Default::default(), None, false);
+    }
+
+    /// Whether sequence `slot`, ended now, gives its entry `b` of group `g` up as one its window has passed: it is before `from`, the first that a request which goes on from the end of the
+    /// text reads (`goes_on_after`), and in no window behind another place requests go on from (`goes_on_from`).
+    fn ends_passed(&self, slot: usize, g: usize, b: usize, from: usize) -> bool {
+        b < from && !self.places[slot].is_some_and(|(_, slack)| self.goes_on_from(slot, g, b, slack))
+    }
+
+    /// #569: the blocks, with their groups, that the sequences `slots` alone hold and would give up as passed if they ended now (`ends_passed`): none of them is to be copied to the host,
+    /// though a sequence still holds it. A finished sequence keeps its slot until another needs it, and most of its blocks are copied while it does (`clean_next`, `tell`).
+    pub fn passing(&self, slots: &[usize]) -> Vec<(usize, u32)> {
+        let mut out = Vec::new();
+        for (g, p) in self.pools.iter().enumerate().filter(|(_, p)| p.keep.is_some()) {
+            for &s in slots {
+                let (tab, from) = (&self.tabs[s][g], self.goes_on_after(s, g));
+                let gives = |&b: &usize| tab[b] != 0 && p.refs[tab[b] as usize] == 1 && !p.kept[tab[b] as usize] && self.ends_passed(s, g, b, from);
+                out.extend((0..from.min(tab.len())).filter(gives).map(|b| (g, tab[b])));
+            }
+        }
+        out
+    }
+
+    /// The first entry of group `g` that a request which goes on from the end of sequence `slot`'s text reads: from the last place in it, or the one a block or more before its end
+    /// (`prompt_ends`). A sliding group's sequence holds a pass more than its window, and those entries no such request reads.
+    fn goes_on_after(&self, slot: usize, g: usize) -> usize {
+        let Some((every, slack)) = self.places[slot] else { return 0 };
+        let named = |(t, p): (&Vec<u32>, &Pool)| t.iter().rposition(|&b| b != 0 && p.name[b as usize] != 0).map_or(0, |b| (b + 1) * p.covers);
+        let text = self.tabs[slot].iter().zip(&self.pools).map(named).max().unwrap_or(0);
+        self.reach(g, text.saturating_sub(BLOCK) / every * every, slack)
     }
 
     /// The blocks sequence `slot` alone holds in each group that have no name (`release` gives them back free, their content read by no one again), with their entries.
@@ -705,9 +745,11 @@ impl Pages {
 
     /// The prompt of sequence `slot` ends at its token `n`, and a start is gone on from at multiples of `every` tokens (a block, or the boundaries where a model's recurrent
     /// states are kept): the windows behind the last such places are kept as the sequence passes them, from the last one a block or more before the prompt's end (the same
-    /// prompt asked again is looked for without its last token, and a next turn may part from this one within the few tokens that open the reply) to the last in it.
-    pub fn prompt_ends(&mut self, slot: usize, n: usize, every: usize) {
+    /// prompt asked again is looked for without its last token, and a next turn may part from this one within the few tokens that open the reply) to the last in it. The text's
+    /// own end is such a place too, once the sequence is released (`slack` as `shrink`'s).
+    pub fn prompt_ends(&mut self, slot: usize, n: usize, every: usize, slack: usize) {
         self.ends[slot][0] = (n.saturating_sub(BLOCK) / every * every, n / every * every);
+        self.places[slot] = Some((every, slack));
     }
 
     /// Sequence `slot` runs again tokens of its start that the full groups hold to `upto`, a sliding group having lost the window there (`whole`): a start requests share,
@@ -918,11 +960,9 @@ impl Pages {
                     continue;
                 }
                 let p = &mut self.pools[g];
-                if let Some(&b) = p.index.get(&l.key) {
-                    if !p.sent[b as usize] {
-                        p.sent[b as usize] = true;
-                        l.blocks.push((g, b));
-                    }
+                if let Some(&b) = p.index.get(&l.key).filter(|&&b| p.goes(b)) {
+                    p.sent[b as usize] = true;
+                    l.blocks.push((g, b));
                 }
             }
             l.blocks.sort_unstable();
@@ -941,10 +981,14 @@ impl Pages {
     }
 
     /// #569: group `g`'s blocks in the order it would give them out past its free ones: the named blocks no one holds, the oldest first, then those the
-    /// sequences `slots` alone hold, each one's last first (a sequence gives its blocks up so when it ends: `release`), the first of `slots` first.
-    fn next_out<'a>(&'a self, g: usize, slots: &'a [usize]) -> impl Iterator<Item = u32> + 'a {
+    /// sequences `slots` alone hold, the first of `slots` first: of each those it gives up as passed (`passing`), then the others, its last first (`release`).
+    fn next_out<'a>(&'a self, g: usize, slots: &'a [usize], passing: &'a [(usize, u32)]) -> impl Iterator<Item = u32> + 'a {
         let p = &self.pools[g];
-        let ends = slots.iter().flat_map(move |&s| self.tabs[s][g].iter().rev().copied().filter(move |&b| b != 0 && p.refs[b as usize] == 1));
+        let ends = slots.iter().flat_map(move |&s| {
+            let sole = move |&b: &u32| b != 0 && p.refs[b as usize] == 1;
+            let of = move |passed: bool| self.tabs[s][g].iter().rev().copied().filter(sole).filter(move |&b| passing.contains(&(g, b)) == passed);
+            of(true).chain(of(false))
+        });
         p.idle.values().copied().chain(ends)
     }
 
@@ -954,11 +998,11 @@ impl Pages {
     /// go first. The executor copies them to the host beside the steps it runs (`tell`; src/dynamic/kvhost.rs), so that the next prompt's passes take blocks
     /// whose bytes are on the host already and wait for no copy. None where the tier is off.
     pub fn clean_next(&self, slots: &[usize], most: usize, need: usize, first: &[usize]) -> Vec<u128> {
-        let mut out: Vec<u128> = Vec::new();
+        let (mut out, passing): (Vec<u128>, _) = (Vec::new(), self.passing(slots));
         for &g in first.iter().filter(|&&g| g < self.pools.len()) {
             let p = &self.pools[g];
             let n = if p.hosted { need.saturating_sub(p.free.len() + p.cooling.len()) } else { 0 };
-            for b in self.next_out(g, slots).take(n).filter(|&b| p.goes(b)) {
+            for b in self.next_out(g, slots, &passing).take(n).filter(|&b| p.goes(b) && !passing.contains(&(g, b))) {
                 if out.len() == most {
                     return out;
                 }
@@ -971,11 +1015,12 @@ impl Pages {
     }
 
     /// #569: the block named `key` told as `take_leaving` tells those taken, before it is, with its block in every group that holds the name: None where none does.
-    /// It is marked as sent: it stays named and found, and when it is taken it is not told again (a named block is never written again, whoever holds it).
-    pub fn tell(&mut self, key: u128) -> Option<Leaving> {
+    /// It is marked as sent: it stays named and found, and when it is taken it is not told again (a named block is never written again, whoever holds it). `passing`: the blocks that will be
+    /// given up as passed (`passing`), which are not told with it.
+    pub fn tell(&mut self, key: u128, passing: &[(usize, u32)]) -> Option<Leaving> {
         let mut l = Leaving { key, blocks: Vec::new(), at: 0, back: false };
         for (g, p) in self.pools.iter_mut().enumerate() {
-            if let Some(&b) = p.index.get(&key) {
+            if let Some(&b) = p.index.get(&key).filter(|&&b| !p.passed(b) && !passing.contains(&(g, b))) {
                 p.sent[b as usize] = true;
                 l.back |= p.comes_back(b);
                 l.blocks.push((g, b));
@@ -1007,19 +1052,20 @@ impl Pages {
     /// of that many blocks has copied to the host first. A name two groups would give up is said once. And the blocks each group is short of even so.
     pub fn displaced(&self, takes: &[usize], slots: &[usize]) -> (Vec<(u128, u64)>, Vec<usize>) {
         let (mut out, mut short): (Vec<(u128, u64)>, Vec<usize>) = (Vec::new(), vec![0; self.pools.len()]);
+        let passing = self.passing(slots);
         for (g, p) in self.pools.iter().enumerate() {
             if !p.hosted {
                 continue;
             }
             let n = takes.get(g).copied().unwrap_or(0).saturating_sub(p.free.len() + p.cooling.len());
-            short[g] = n.saturating_sub(self.next_out(g, slots).count());
-            for b in self.next_out(g, slots).take(n).filter(|&b| p.goes(b) && p.comes_back(b)) {
+            short[g] = n.saturating_sub(self.next_out(g, slots, &passing).count());
+            for b in self.next_out(g, slots, &passing).take(n).filter(|&b| p.goes(b) && p.comes_back(b) && !passing.contains(&(g, b))) {
                 let key = p.name[b as usize];
                 if out.iter().any(|x| x.0 == key) {
                     continue;
                 }
                 let also = (0..self.pools.len())
-                    .filter(|&h| h != g && self.pools[h].index.get(&key).is_some_and(|&c| !self.pools[h].sent[c as usize]))
+                    .filter(|&h| h != g && self.pools[h].index.get(&key).is_some_and(|&c| self.pools[h].goes(c) && !passing.contains(&(h, c))))
                     .fold(1u64 << g, |m, h| m | 1 << h);
                 out.push((key, also));
             }
@@ -1085,6 +1131,11 @@ impl Pages {
     /// Whether a start the full groups hold may be lost for a window: there are full groups and sliding ones.
     pub fn loses_windows(&self) -> bool {
         self.pools.iter().any(|p| p.keep.is_none()) && self.pools.iter().any(|p| p.keep.is_some())
+    }
+
+    /// Whether a group slides: what a request goes on from there is the window behind its place alone, whole or not at all.
+    pub fn slides(&self) -> bool {
+        self.pools.iter().any(|p| p.keep.is_some())
     }
 
     /// The blocks `fit` would find were no window lost (`loses_windows`): those of a start whose full blocks are named `keys` that every full group holds by name,
@@ -1264,7 +1315,8 @@ mod tests {
 
     /// The blocks to go next, told (`clean_next`, `tell`): as the executor sends them ahead.
     fn told_ahead(p: &mut Pages, slots: &[usize], most: usize, need: usize, first: &[usize]) -> Vec<Leaving> {
-        p.clean_next(slots, most, need, first).into_iter().filter_map(|k| p.tell(k)).collect()
+        let passing = p.passing(slots);
+        p.clean_next(slots, most, need, first).into_iter().filter_map(|k| p.tell(k, &passing)).collect()
     }
 
     /// A second request, in the empty `slot`, that begins with the blocks `keys` and ends: their conversation came back.
@@ -1349,7 +1401,7 @@ mod tests {
         for (slot, first) in [(0, 100u128), (1, 200)] {
             assert!(p.grow(slot, 3 * BLOCK));
             (0..3).for_each(|b| p.name(slot, b, first + b as u128));
-            assert_eq!(p.tell(first).map(|l| l.back), Some(false));
+            assert_eq!(p.tell(first, &[]).map(|l| l.back), Some(false));
         }
         p.goes_on(0);
         p.release(0);
@@ -1360,13 +1412,14 @@ mod tests {
         assert!(p.came_back(100) && !p.came_back(200));
     }
 
-    /// A sliding group's block goes and takes the full group's of its name with it to be copied, which stays. Both let go without a copy: the full group's is told
-    /// again as it goes itself, its conversation having come back by then.
+    /// A sliding group's block that lies in a window worth keeping goes and takes the full group's of its name with it to be copied, which stays. Both let go without a copy: the full
+    /// group's is told again as it goes itself, its conversation having come back by then.
     #[test]
     fn a_block_let_go_without_a_copy_is_told_again_where_a_group_still_holds_it() {
-        let mut p = Pages::new(&[12, 3], &[None, Some(BLOCK)], 2, 1024);
+        let mut p = Pages::new(&[12, 2], &[None, Some(BLOCK)], 2, 1024);
         p.host_keep(true);
-        // (the window passes the first block, and the sliding group's next blocks take its place)
+        // (the window passes the first block, the one the prompt ends in, and the sliding group's next, of one block to give, takes its place)
+        p.prompt_ends(0, BLOCK, BLOCK, 0);
         for b in 0..5 {
             assert!(p.grow(0, (b + 1) * BLOCK));
             p.name(0, b, 100 + b as u128);
@@ -1729,7 +1782,7 @@ mod tests {
 
     /// A prompt of 900 tokens no other sequence has the start of, read by sequence 2 and ended: 57 blocks go through the sliding group.
     fn long_prompt(p: &mut Pages, stream: u32) {
-        p.prompt_ends(2, 900, BLOCK);
+        p.prompt_ends(2, 900, BLOCK, 32);
         read(p, 2, &names(stream, stream, 0, 900), 0, 900, 32);
         p.release(2);
     }
@@ -1741,7 +1794,7 @@ mod tests {
         let mut p = sliding(36);
         let talks: Vec<Vec<u128>> = (1..4).map(|t| names(t, t, 0, 240)).collect();
         for keys in &talks {
-            p.prompt_ends(0, 200, BLOCK);
+            p.prompt_ends(0, 200, BLOCK, 32);
             read(&mut p, 0, keys, 0, 240, 32);
             p.release(0);
         }
@@ -1752,6 +1805,98 @@ mod tests {
         }
     }
 
+    /// With the host tier on, a sliding group's blocks go there from the windows a request may go on from alone, the one behind the prompt's end and the last: those a window passed in between are
+    /// not told, neither ahead nor as they go nor with the full group's block of their name, which goes by itself. A request that parts in between runs its start's window again, and that window is
+    /// kept and told.
+    #[test]
+    fn a_block_a_window_has_passed_goes_without_a_copy() {
+        let mut p = sliding(36);
+        p.host_keep(true);
+        let keys = names(1, 1, 0, 600);
+        // (the blocks of each group told so far, of the text's first 37)
+        let mut told = [vec![false; 37], vec![false; 37]];
+        // (those of the sequence in slot 0 told ahead of its end, too, as the scheduler has a finished one's)
+        let mut tell = |p: &mut Pages, ends: bool| {
+            for l in p.take_leaving().into_iter().chain(told_ahead(p, if ends { &[0] } else { &[] }, 400, 400, &[1, 0])) {
+                for (g, _) in l.blocks.iter().filter(|_| keys.contains(&l.key)) {
+                    told[*g][keys.iter().position(|k| *k == l.key).unwrap()] = true;
+                }
+            }
+            told.clone()
+        };
+        let picked = |t: &[bool]| (0..t.len()).filter(|&b| t[b]).collect::<Vec<_>>();
+        p.prompt_ends(0, 200, BLOCK, 32);
+        for n in (0..600).step_by(32) {
+            read(&mut p, 0, &keys, n, (n + 32).min(600), 32);
+            tell(&mut p, n + 32 >= 600);
+        }
+        p.release(0);
+        long_prompt(&mut p, 9);
+        let t = tell(&mut p, false);
+        // (the prompt ends in block 12: the window of 64 tokens before the last place a block before it, to there; and the one behind a place a block before the end of the text, whose sequence held a pass more)
+        assert_eq!(picked(&t[1]), (7..12).chain(32..37).collect::<Vec<_>>());
+        assert!(t[0].iter().all(|&x| x), "the full group's all go: {:?}", picked(&t[0]));
+        // a request that parts at token 400: its start is read again, the window before it kept as its own reply passes it
+        let parted = names(1, 2, 400, 700);
+        let (at, whole) = (p.adopt(0, &parted, 32), p.whole(&parted, 32) * BLOCK);
+        assert_eq!((at, whole), (192, 400));
+        p.runs_again(0, whole);
+        read(&mut p, 0, &parted, at, 700, 32);
+        p.release(0);
+        long_prompt(&mut p, 8);
+        assert_eq!(picked(&tell(&mut p, false)[1]), (7..12).chain(21..25).chain(32..37).collect::<Vec<_>>());
+    }
+
+    /// What a host tier holds of a model with sliding layers is what conversations go on from: sixteen that end one after another, their sliding blocks twenty times the bytes of the full group's,
+    /// are each found whole at the next turn in a tier of the size of their windows and full blocks. (With the blocks their windows had passed in it too, it held five of them, and in that order
+    /// the next turn of each found nothing.)
+    #[test]
+    fn a_tier_holds_the_windows_conversations_go_on_from() {
+        use crate::kv_host::{Form, HostBlock, HostPages, Part};
+        let size = |l: &Leaving| l.blocks.iter().map(|b| [1, 20][b.0]).sum::<usize>();
+        let talks: Vec<Vec<u128>> = (1..17).map(|t| names(t, t, 0, 640)).collect();
+        let mut p = Pages::new(&[400, 22], &[None, Some(64 + 32)], 3, 1024);
+        p.host_keep(true);
+        // (forty full blocks each; the windows behind the prompt's end and the text's, which are eight)
+        let mut tier = HostPages::new(16 * (40 + 8 * 20));
+        let out = |p: &mut Pages, tier: &mut HostPages, keys: &[u128], ends: &[usize]| {
+            for l in p.take_leaving().into_iter().chain(told_ahead(p, ends, 64, 64, &[1, 0])) {
+                let parent = keys.iter().position(|k| *k == l.key).filter(|&b| b > 0).map(|b| keys[b - 1]);
+                tier.put(
+                    l.key,
+                    parent,
+                    Part::Prompt,
+                    HostBlock { form: Form::Bf16, bytes: vec![l.blocks.iter().map(|b| 1 << b.0).sum(); size(&l)], states: None },
+                )
+                .unwrap();
+            }
+            p.host_dropped(&tier.take_removed());
+        };
+        let mut found = [0, 0];
+        for turn in 0..2 {
+            for keys in &talks {
+                tier.tick();
+                let has = |g: usize, i: usize| p.named(g, keys[i]).is_some() || tier.peek(keys[i]).is_some_and(|b| b.bytes[0] & 1 << g != 0);
+                let n = p.fit_by(keys, 32, has);
+                let lacks = p.lacks(keys, n, 32);
+                assert!(p.hold_named(0, keys, n, 32));
+                let fresh = p.take_blank(0, keys, &lacks).unwrap();
+                p.landed(keys, &fresh);
+                found[turn] += n;
+                p.prompt_ends(0, 600, BLOCK, 32);
+                for at in (n * BLOCK..640).step_by(32) {
+                    read(&mut p, 0, keys, at, at + 32, 32);
+                    out(&mut p, &mut tier, keys, &[]);
+                }
+                // (a finished sequence's blocks are told while it still holds them, which is when most of them go)
+                out(&mut p, &mut tier, keys, &[0]);
+                p.release(0);
+                out(&mut p, &mut tier, keys, &[]);
+            }
+        }
+        assert_eq!(found, [0, 16 * 40]);
+    }
+
     /// The window behind a prompt's end is kept as a long reply passes it: the next turn, whose template drops the reply's thinking, parts from this one there or a few
     /// tokens before, and is found to its last full block; a model whose recurrent states are kept every 128 tokens, to the last of those.
     #[test]
@@ -1759,7 +1904,7 @@ mod tests {
         let keys = names(1, 1, 0, 600);
         let after = |every: usize| {
             let mut p = sliding(36);
-            p.prompt_ends(0, 200, every);
+            p.prompt_ends(0, 200, every, 32);
             read(&mut p, 0, &keys, 0, 600, 32);
             p.release(0);
             long_prompt(&mut p, 9);
@@ -1856,7 +2001,7 @@ mod tests {
             }
             if len[s] == 0 {
                 keys[s] = names(stream as u32, stream as u32, 0, ctx);
-                p.prompt_ends(s, 1 + rnd(ctx), BLOCK);
+                p.prompt_ends(s, 1 + rnd(ctx), BLOCK, slack);
                 p.runs_again(s, rnd(ctx) / BLOCK * BLOCK);
             }
             let to = (len[s] + 1 + rnd(slack)).min(ctx);
@@ -2265,7 +2410,7 @@ mod tests {
                     len[s] = got;
                 }
                 5 => {
-                    p.prompt_ends(s, rnd(ctx), BLOCK * (1 + 3 * rnd(2)));
+                    p.prompt_ends(s, rnd(ctx), BLOCK * (1 + 3 * rnd(2)), slack);
                     p.runs_again(s, rnd(ctx) / BLOCK * BLOCK);
                 }
                 1 | 2 if len[s] == 0 => {

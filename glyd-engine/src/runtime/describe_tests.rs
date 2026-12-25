@@ -1453,7 +1453,8 @@ fn kimi_k3s_image_tower_is_its_releases() {
     refused("merge_kernel_size", serde_json::json!([2, 1]), "merge_kernel_size");
     refused("text_hidden_size", 4096.into(), "text_hidden_size");
     refused("qkv_hidden_size", 1000.into(), "not a tower of this kind");
-    refused("use_deepstack", true.into(), "use_deepstack");
+    // (a key nobody knows leaves the text model, which reads no images)
+    text_alone_by(&cfg, "use_deepstack");
     let mut c = cfg.clone();
     c["media_placeholder_token_id"] = 163_840.into();
     assert!(describe(&c).unwrap_err().msg.contains("one of the vocabulary's 163840"));
@@ -1889,7 +1890,7 @@ fn nemotron_super_vl_describes_its_text_model_under_the_wrapper() {
     assert!(refused(&|c| c["vision_config"]["layerscale_value"] = 0.1.into()).contains("layerscale_value"));
     assert!(refused(&|c| c["ps_version"] = "v1".into()).contains("ps_version"));
     assert!(refused(&|c| c["vision_config"]["model_type"] = "siglip".into()).contains("model_type"));
-    assert!(refused(&|c| c["vision_config"]["patch_drop"] = 0.1.into()).contains("patch_drop"));
+    text_alone_by(&cfg, "patch_drop");
     // (a release whose text model has no draft layer and that says no final norm, Bolt's: no LayerNorm before the pixel shuffle)
     let mut bolt = cfg.clone();
     bolt["vision_final_layernorm"] = false.into();
@@ -2074,7 +2075,7 @@ fn qwen4_release_is_the_previews_layers_at_its_counts() {
 
 /// The vision tower kind of a multimodal config (`describe::with_tower`): the language model alone (`language_model_only`) and a config with no tower describe
 /// none; a tower whose features go into the text's layers (deepstack), a text rotary whose M-RoPE sections are not interleaved, an image token outside the
-/// vocabulary, rows of another width than the text's, and a key the builder does not know are refused in words, each naming what it is.
+/// vocabulary and rows of another width than the text's are refused in words, each naming what it is. A key the builder does not know leaves the text model.
 #[test]
 fn a_vision_tower_is_described_or_refused_in_words() {
     let rel = fixture("qwen4x_config.json");
@@ -2099,12 +2100,12 @@ fn a_vision_tower_is_described_or_refused_in_words() {
         (Box::new(|c: &mut serde_json::Value| c["text_config"]["rope_parameters"]["mrope_interleaved"] = false.into()), "interleaved M-RoPE"),
         (Box::new(|c: &mut serde_json::Value| c["image_token_id"] = 300_000.into()), "image_token_id"),
         (Box::new(|c: &mut serde_json::Value| c["vision_config"]["out_hidden_size"] = 2048.into()), "out_hidden_size 2048"),
-        (Box::new(|c: &mut serde_json::Value| c["vision_config"]["window_size"] = 112.into()), "window_size"),
         (Box::new(|c: &mut serde_json::Value| c["vision_config"]["num_position_embeddings"] = 2000.into()), "a square table"),
     ] {
         let e = edited(&*f).err().unwrap_or_else(|| panic!("{words}: described")).msg;
         assert!(e.contains(words), "{words}: {e}");
     }
+    text_alone_by(&rel, "window_size");
 }
 
 /// Ibis's released config (tests/fixtures/qwen4x_config.json) describes every tensor Ibis's engine loads (src/qwen4x.rs: each layer's matrices, the gated
@@ -3169,12 +3170,13 @@ fn dots3_note_describes_its_two_sorts_of_latent_attention() {
         ("use_bias", serde_json::json!(true)),
         ("temporal_patch_size", serde_json::json!(2)),
         ("pyramid_num_routed", serde_json::json!([4])),
-        ("another_key", serde_json::json!(1)),
     ] {
         let mut c = cfg.clone();
         c["vision_config"][key] = value;
         assert!(describe(&c).unwrap_err().msg.contains(key), "{key}");
     }
+    // (a key nobody knows leaves the text model, which reads no images)
+    text_alone_by(&cfg, "another_key");
     let mut c = cfg.clone();
     c["vision_config"] = serde_json::Value::Null;
     let text = describe(&c).unwrap();
@@ -3568,7 +3570,7 @@ fn granite_vision_describes_its_text_model_its_tower_and_its_projectors() {
 
 /// What Granite Vision's tower builder does not take is refused in words, and a config that says no tower of the kind is the text model alone:
 /// the feature selection that drops a first row, a Q-Former of two layers, a window its queries do not divide, a tap past the tower's layers, two
-/// sets of rows for one layer of the text model, a grid that is not whole tiles, a key of the tower's config no reader knows. Fewer corners than
+/// sets of rows for one layer of the text model, a grid that is not whole tiles. A key of the tower's config no reader knows leaves the text model. Fewer corners than
 /// four leave the others' projectors unread.
 #[test]
 fn granite_vision_tower_refusals() {
@@ -3587,11 +3589,11 @@ fn granite_vision_tower_refusals() {
         (with(&|c| c["spatial_target_layers"][0] = 9.into()), "one set a layer"),
         (with(&|c| c["deepstack_layer_map"][0][1] = 40.into()), "of a model of 40 layers"),
         (with(&|c| c["image_grid_pinpoints"][3] = serde_json::json!([384, 400])), "whole tiles of 384"),
-        (with(&|c| c["vision_config"]["zz_pool"] = 1.into()), "zz_pool"),
         (with(&|c| c["image_token_index"] = 200_000.into()), "one of the vocabulary's"),
     ] {
         assert!(e.as_ref().is_err_and(|e| e.contains(word)), "{word}: {:?}", e.map(|_| ()));
     }
+    text_alone_by(&base, "zz_pool");
     // (no deepstack map, or a tower of another kind: the text model alone, its tower left by name)
     for f in [&(|c: &mut serde_json::Value| c["deepstack_layer_map"] = serde_json::Value::Null) as &dyn Fn(&mut serde_json::Value), &|c| {
         c["vision_config"]["model_type"] = "clip_vision_model".into()
@@ -4374,7 +4376,7 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
     assert!(refused(&|c| c["image_grid"] = 3.into()).contains("image_grid"));
     assert!(refused(&|c| c["vision_config"]["layer_types"][0] = "sliding_attention".into()).contains("where a tower's layers are conv or full_attention"));
     assert!(refused(&|c| c["downsample_factor"] = 3.into()).contains("where the tower's blocks are 2 patches a side"));
-    assert!(refused(&|c| c["vision_config"]["deepstack"] = 1.into()).contains("deepstack"));
+    text_alone_by(&cfg, "deepstack");
 }
 
 /// A small config of the LFM layout: heads of 8 (4 over 2), a convolution of 3 taps, the layers' sorts as given, and `keys` over them.
@@ -6237,7 +6239,8 @@ fn minimax_tower_is(d: &super::describe::Described) {
     };
     refused("vision_config", "rope_mode", "2d".into(), "rope_mode");
     refused("vision_config", "num_channels", 1.into(), "patches of 14 pixels of 1 channels");
-    refused("vision_config", "use_cls", true.into(), "use_cls");
+    // (a key nobody knows leaves the text model, which reads no images)
+    text_alone_by(&cfg, "use_cls");
     refused("", "vision_feature_layer", (-2).into(), "vision_feature_layer");
     refused("", "projector_hidden_act", "silu".into(), "take GELUs");
     refused("", "image_token_index", 200_064.into(), "one of the vocabulary's 200064");
@@ -7710,13 +7713,13 @@ fn cosmos3_edge_reads_its_config_as_the_releases_code_does() {
     let mut other = cosmos_tiny(serde_json::json!({}));
     other["text_config"]["model_type"] = "qwen3".into();
     refused(other, "where its text_config is a cosmos3_edge_text model");
-    // (its tower's config: a key nobody reads, a table that is no square, another activation, and a projector said a second time in another shape)
+    // (its tower's config: a key nobody reads, which leaves the text model; a table that is no square, another activation, and a projector said a second time in another shape)
     let of = |part: &str, key: &str, x: serde_json::Value| {
         let mut c = cosmos_tiny(serde_json::json!({}));
         c[part][key] = x;
         c
     };
-    refused(of("vision_config", "zz_tower", 1.into()), "config key zz_tower is not understood");
+    text_alone_by(&cosmos_tiny(serde_json::json!({})), "zz_tower");
     refused(of("vision_config", "num_patches", 200.into()), "a table of 200 places: not a tower of this kind");
     refused(of("vision_config", "hidden_act", "relu".into()), "activation relu is not supported");
     refused(of("vision_config", "hidden_act", "silu".into()), "where the tower's MLP takes a GELU");
@@ -8486,7 +8489,8 @@ fn inkling2s_two_sizes_have_one_tower() {
     refused(with("hidden_act", "silu".into()), "takes a GELU");
     refused(with("text_hidden_size", 99.into()), "text_hidden_size");
     refused(with("patch_size", 16.into()), "two names of one value");
-    refused(with("zz", 1.into()), "zz");
+    // (a key nobody knows leaves the text model, which reads no images)
+    text_alone_by(&made, "zz");
     let mut far = made.clone();
     far["image_token_id"] = 9_999_999.into();
     refused(far, "one of the vocabulary's");
@@ -10478,7 +10482,8 @@ fn step5_describes_its_layers_and_its_tower() {
     refused("vision_config", "use_ln_post", true.into(), "use_ln_post");
     refused("vision_config", "hidden_act", "relu2".into(), "hidden_act");
     refused("vision_config", "image_size", 700.into(), "image_token_len 169");
-    refused("vision_config", "window_size", 14.into(), "window_size");
+    // (a key nobody knows leaves the text model, which reads no images)
+    text_alone_by(&cfg, "window_size");
     refused("", "patch_token_len", 80.into(), "patch_token_len 80");
     refused("", "projector_bias", true.into(), "projector_bias");
     refused("", "understand_projector_stride", 1.into(), "understand_projector_stride");
@@ -11787,6 +11792,51 @@ fn muse_glimmer_describes_its_tower_of_windows() {
     text_alone.as_object_mut().unwrap().remove("vision_config");
     let d = describe(&text_alone).unwrap_or_else(|e| panic!("{}", e.msg));
     assert!(d.tower.is_none() && d.unread.contains(&"model.vision_tower.".to_string()));
+}
+
+/// The model of the config `cfg` with a key `key` in its vision part that no builder reads: its text model as `cfg`'s is, no tower, and the key as why it
+/// reads no images (`Described::blind`).
+fn text_alone_by(cfg: &serde_json::Value, key: &str) {
+    let mut c = cfg.clone();
+    c["vision_config"][key] = 1.into();
+    let (seen, d) = (describe(cfg).unwrap_or_else(|e| panic!("{}", e.msg)), describe(&c).unwrap_or_else(|e| panic!("{key}: {}", e.msg)));
+    assert!(seen.blind.is_none() && d.blind.as_ref().is_some_and(|why| why.contains(key)), "{key}: {:?}", d.blind);
+    assert!(d.vision.is_none() && d.tower.is_none(), "{key}: a tower");
+    assert_eq!((&d.embed, format!("{:?}", d.blocks)), (&seen.embed, format!("{:?}", seen.blocks)), "{key}");
+}
+
+/// Muse Glimmer 1.5's config says two things of its vision part that Muse Glimmer's does not (`use_ij_pos_encoding`: which side of an image's grid goes with
+/// which side of the learned table; `video_compression_ratio`): its text model is described as Muse Glimmer's is, tensor for tensor, and the model reads no
+/// images, with both keys as why. A key of the text model or of the top level that no builder reads is refused as before, and so is a vision part refused
+/// for anything but such a key.
+#[test]
+fn a_key_of_the_vision_part_nobody_knows_leaves_the_text_model() {
+    let h = fixture("headers/Muse-Glimmer-30B.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let seen = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(seen.blind.is_none() && seen.tower.is_some());
+    let mut newer = base.clone();
+    newer["vision_config"]["use_ij_pos_encoding"] = true.into();
+    newer["vision_config"]["video_compression_ratio"] = 4.into();
+    let d = describe(&newer).unwrap_or_else(|e| panic!("{}", e.msg));
+    let why = d.blind.as_deref().expect("why it reads no images");
+    assert!(why.contains("use_ij_pos_encoding and video_compression_ratio"), "{why}");
+    assert!(d.tower.is_none() && d.vision.is_none() && d.audio.is_none() && d.unread.contains(&"model.vision_tower.".to_string()));
+    assert_eq!((&d.embed, &d.final_norm, &d.head), (&seen.embed, &seen.final_norm, &seen.head));
+    assert_eq!((format!("{:?}", d.blocks), format!("{:?}", d.desc)), (format!("{:?}", seen.blocks), format!("{:?}", seen.desc)));
+    // (the release's own tensors hold the text model whole)
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let have: std::collections::BTreeSet<String> = table.rows.iter().map(|r| r.name.clone()).collect();
+    super::describe::describe_held(&newer, &have).unwrap().check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let refused = |f: &dyn Fn(&mut serde_json::Value), words: &str| {
+        let mut c = newer.clone();
+        f(&mut c);
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(&|c| c["text_config"]["zz_text"] = 1.into(), "config key zz_text is not understood");
+    refused(&|c| c["zz_top"] = 1.into(), "config key zz_top is not understood");
+    refused(&|c| c["vision_config"]["rope_parameters"]["rope_type"] = "yarn".into(), "rope_type \"yarn\"");
 }
 
 /// Muse Spark's audio tower (the release's recorded header): four stages folding 16, 6, 5 and 4 rows (1,920 samples a token, 80 ms at 24,000 a second),
