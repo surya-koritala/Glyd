@@ -43,13 +43,14 @@ pub(crate) struct PromptTiles {
     few_most: u32,
 }
 
-/// Whether a prompt's attention takes this kernel on a GPU of this code (`fold::gpu_code`): the classes where a model's words were read with it beside the kernels before, against the release,
-/// and held. That is an L40S. On an H100 it takes less time too and `attncheck` finds its sums as close to the exact ones, but one of the four readings there (Gemma 4 on plain texts of 127
-/// tokens) was further from the release than the kernels before, so Hopper keeps those until a larger reading says which it is; and so does every class where none was made. The two differ in
-/// the last bits, so this is a table: two GPUs of one class answer alike.
+/// Whether a prompt's attention takes this kernel on a GPU of this code (`fold::gpu_code`). Two things decide it. A model's words, which follow from the kernel's bits: a generation's GPUs compute
+/// the same ones (a head's width chooses the tile, and the two forms of 256 that a GPU's processors choose between are each other's bits), so they are read on one card of it. They were read
+/// beside the kernels before, against the release, and held on Ada; on Hopper one of the four readings (Gemma 4 on plain texts of 127 tokens) was further from the release, so it keeps the
+/// kernels before until a larger reading says which it is, and so does every generation where none was made. And the time, which is a class's own: the L4 and GeForce, whose processors and memory are
+/// other than those it was timed on, keep them until it is timed there.
 fn tiles_on(code: i64) -> bool {
-    use crate::fold::{ADA, L40S};
-    code == L40S + ADA
+    use crate::fold::{generation, ADA, GEFORCE, L4};
+    generation(code) == ADA && ![ADA + L4, ADA + GEFORCE].contains(&code)
 }
 
 impl PromptTiles {
@@ -372,14 +373,14 @@ fn check_every_row(
 mod tests {
     use super::*;
 
-    /// An L40S takes the kernel; every other class keeps the kernels before, the cards of its own generation too.
+    /// Ada's cards take the kernel but the L4 and GeForce, where it was not timed; every other generation keeps the kernels before.
     #[test]
     fn a_prompts_attention_takes_the_tiles_where_its_words_were_read() {
         let of = |cc, name| tiles_on(crate::fold::gpu_code(cc, name));
-        assert!(of((8, 9), "NVIDIA L40S"));
+        for name in ["NVIDIA L40S", "NVIDIA L40", "NVIDIA RTX 6000 Ada Generation"] {
+            assert!(of((8, 9), name), "{name}");
+        }
         for (cc, name) in [
-            ((8, 9), "NVIDIA L40"),
-            ((8, 9), "NVIDIA RTX 6000 Ada Generation"),
             ((8, 9), "NVIDIA L4"),
             ((8, 9), "NVIDIA GeForce RTX 4090"),
             ((9, 0), "NVIDIA H100 PCIe"),
