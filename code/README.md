@@ -16,6 +16,7 @@ This folder is no copy of their source. It says which version of it is taken, wh
 | `sources.sh` | the sources of the parts under the LGPL, as a file of a release |
 | `released.txt` | whether Glyd's releases have the program: no, until the licences of its parts are decided |
 | `test.sh`, `offline.ts`, `packets.ts`, `calls.ts` | a whole task with every call out refused and seen: one call, or one file outside its own folders, fails it |
+| `first.ts` | the first use as a person has it, with a Glyd of the same version: asked, downloaded, broken off and gone on with, checked, opened, taken away |
 | `tests.sh`, `tests-differ.txt` | OpenCode's own tests and ours on the patched source, and those of theirs that hold what Glyd Code does otherwise |
 
 ```sh

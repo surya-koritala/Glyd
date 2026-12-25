@@ -175,7 +175,10 @@ for (const [language, keyword] of [["Python", "def"], ["Rust", "fn"], ["Go", "fu
   if (![...drawn(keyword)].some((colour) => !words.has(colour))) faults.push(`${language} came without colour`)
 
 const files = (await readdir(home, { recursive: true, withFileTypes: true })).filter((one) => one.isFile()).map((one) => path.relative(home, path.join(one.parentPath, one.name)).replaceAll("\\", "/"))
-for (const file of files) if (!/^\.(cache|config|local\/share|local\/state)\/glyd\/code\//.test(file)) faults.push(`a file outside its own folders: ${file}`)
+// (Windows PowerShell keeps a file of its own there for whoever runs a command through it)
+const shells = /^AppData\/Local\/Microsoft\/(Windows\/)?PowerShell\/StartupProfileData-(Non)?Interactive$/
+for (const file of files)
+  if (!/^\.(cache|config|local\/share|local\/state)\/glyd\/code\//.test(file) && !(process.platform === "win32" && shells.test(file))) faults.push(`a file outside its own folders: ${file}`)
 // (the container's /tmp is this run's alone: what else is in it Glyd Code has put there. Bun unpacks a program's libraries there itself, named by what is in them)
 if (process.platform === "linux")
   for (const one of await readdir(root)) if (!["home", "project", "out"].includes(one) && !/^(glyd-code-\d+|\.bun-\d+-[0-9a-f]+\.(so|node))$/.test(one)) faults.push(`a folder outside its own: ${root}/${one}`)

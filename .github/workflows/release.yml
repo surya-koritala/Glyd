@@ -929,6 +929,59 @@ jobs:
             target/glyd-code/glyd-code-v*.sha256
           if-no-files-found: error
 
+  glyd-code-first:
+    # The first use of Glyd Code as a person has it (code/first.ts), with this commit's Glyd on each system, by hand alone (-f task=glyd-code): Glyd asks, downloads
+    # the program the job above made from a release that is a server on the machine itself, checks and opens it. A build without optimization: nothing is timed.
+    name: Glyd Code ${{ matrix.name }} (first use)
+    needs: [plan, glyd-code]
+    if: ${{ !cancelled() && needs.plan.outputs.task == 'glyd-code' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: linux-x64 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: linux-arm64 }
+          - { name: macos-arm64, os: macos-latest, target: darwin-arm64 }
+          - { name: windows-x86_64, os: windows-latest, target: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Files as they are (Windows' git writes other line ends)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: glyd-code-${{ matrix.name }}
+          path: ${{ runner.temp }}/made
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - name: Glyd of the same version, in which a release has Glyd Code (in this run only)
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          cargo xtask bump-version "$VERSION" && cargo xtask bump-version --check "v$VERSION"
+          echo "yes $(date -u +%F) this-run-alone" > code/released.txt
+          cargo build -p glyd --bin glyd --features engine
+      - name: Asked, downloaded, broken off, checked, opened, taken away
+        run: |
+          set -euo pipefail
+          bash code/bun.sh "$TARGET" "$RUNNER_TEMP/bun"
+          "$RUNNER_TEMP/bun/bun" code/first.ts target/debug/glyd* "$(ls "$RUNNER_TEMP"/made/glyd-code-v"$VERSION"-*.tar.gz "$RUNNER_TEMP"/made/glyd-code-v"$VERSION"-*.zip 2> /dev/null | head -1)"
+
   sign:
     # Provenance, an SBOM and keyless signatures of the compression program's files (.github/actions/sign-release): signed by this file, at the run's ref. It builds
     # nothing, takes the build's files as they are, and runs pinned actions only. docs/verify-releases.md says how to check them.
