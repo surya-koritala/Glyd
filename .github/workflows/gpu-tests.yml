@@ -508,7 +508,7 @@ jobs:
           # (and with several users at once: 4 conversations whose blocks leave the GPU for two long prompts and come back beside each other and beside a new request, steps launched ahead: each finds
           # all its last turn left, and every reply is the reply with the tier off, to the bit; bf16 and 12-bit pages, and with drafts, with recurrent states too. A wrong value in a layer group's block,
           # and wrong states, on the way back from the host are to be found. logits.rs users_from_host)
-          for c in dense gemma4 qwen35 kimi qwen35moe; do
+          for c in dense gemma4 qwen35 kimi qwen35moe lfm3; do
             GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1
             GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1 --kv12
           done
