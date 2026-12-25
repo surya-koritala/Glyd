@@ -638,7 +638,7 @@ impl<'a> Keys<'a> {
         self.raw(k).map(|v| v.as_str().ok_or_else(|| Error(format!("{}: {k} is not a string", self.what)))).transpose()
     }
     /// The key must be absent, null, or `want` (a setting the builder does not support otherwise).
-    fn expect(&self, k: &str, want: &Value) -> Result<()> {
+    pub(crate) fn expect(&self, k: &str, want: &Value) -> Result<()> {
         match self.raw(k) {
             Some(v) if v != want => err(format!("{}: {k} = {v} is not supported (only {want})", self.what)),
             _ => Ok(()),
@@ -1210,7 +1210,7 @@ fn own_class(tc: &Map<String, Value>) -> Option<&str> {
     mapped.then_some(class)
 }
 
-fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+pub(crate) fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     llama_in(tc, prefix, mt, tied_top, &names::HF)
 }
 
@@ -14803,8 +14803,15 @@ fn dspark_head(k: &Keys, layers: usize, window: Comp, moe: Moe, residual: Residu
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect())
         .ok_or_else(|| Error("dspark_target_layer_ids: a list of layers".into()))?;
-    let dspark =
-        DSpark { block, noise: k.usize("dspark_noise_token_id")? as u32, targets, markov_rank: k.usize("dspark_markov_rank")?, confidence: true, after: false };
+    let dspark = DSpark {
+        block,
+        noise: k.usize("dspark_noise_token_id")? as u32,
+        targets,
+        markov_rank: k.usize("dspark_markov_rank")?,
+        confidence: true,
+        after: false,
+        flash: None,
+    };
     let b = |body: Body| Block { norm_in: norm, body, norm_out: None, residual: residual.clone() };
     let blocks = (0..layers).flat_map(|_| [b(Body::Mixer(Mixer::Compressed(window.clone()))), b(Body::Ffn(Ffn::Moe(moe.clone())))]).collect();
     Ok(Some(MtpHead { blocks, norm_embed: norm, norm_hidden: norm, final_norm: norm, dspark: Some(dspark), input: MtpInput::Joined }))
