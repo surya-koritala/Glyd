@@ -132,7 +132,7 @@ fn goes_on(begun: &Begun, chat: &ChatRequest) -> bool {
 
 /// The fields a cluster's chat request takes, in words.
 const FIELDS: &str = "it takes model, messages (each a role and its content), max_tokens, temperature, top_p, \
-seed and stream";
+seed, stream and cache_salt";
 /// Why a chat request's body is refused, naming the field (#1316), where its fields are not the
 /// ones a cluster takes: a field it does not take, one it needs that is missing, or another
 /// model. Only field names the server knows, or one of the request's own if it is a plain short
@@ -154,7 +154,7 @@ pub(crate) fn refused_field(body: &serde_json::Value, served: &str) -> Option<(E
     let Some(fields) = body.as_object() else {
         return Some((Error::Invalid, "the body is not a JSON object".into()));
     };
-    const TAKEN: [&str; 7] = [
+    const TAKEN: [&str; 8] = [
         "model",
         "messages",
         "max_tokens",
@@ -162,6 +162,7 @@ pub(crate) fn refused_field(body: &serde_json::Value, served: &str) -> Option<(E
         "top_p",
         "seed",
         "stream",
+        "cache_salt",
     ];
     if let Some(key) = fields.keys().find(|k| !TAKEN.contains(&k.as_str())) {
         return Some((
@@ -185,6 +186,16 @@ pub(crate) fn refused_field(body: &serde_json::Value, served: &str) -> Option<(E
         return Some((
             Error::Denied,
             format!("`model` must be {served}, the model this cluster serves"),
+        ));
+    }
+    // (null is none, as `glyd serve` has it, and so are its words)
+    if fields
+        .get("cache_salt")
+        .is_some_and(|salt| !salt.is_null() && salt.as_str().is_none_or(str::is_empty))
+    {
+        return Some((
+            Error::Invalid,
+            "`cache_salt` must be a string that is not empty".into(),
         ));
     }
     for (i, message) in fields["messages"].as_array()?.iter().enumerate() {
@@ -243,11 +254,13 @@ pub fn count_prompt(
 /// The caller builds these controls from qualified placement and count_prompt on
 /// this same connection. The worker checks the count and exact request again.
 /// This relay cannot invent token counts, qualification, lease times or sequence IDs.
+/// `told`: whether the client named the scope of its request, and hears what was found in it.
 pub fn relay(
     response: ClientResponse,
     chat: &ChatRequest,
     controls: [ControlRequest; 3],
     mut worker: GenerationStream,
+    told: bool,
 ) -> Result<()> {
     check_response_scope(&response, chat)?;
     let [prepare, commit, start] = &controls;
@@ -330,7 +343,10 @@ pub fn relay(
                 }
                 event.extend_from_slice(bytes);
                 if end {
-                    starlings_protocol::parse_json(&event)?;
+                    let mut value = starlings_protocol::parse_json(&event)?;
+                    if !told && untold(&mut value) {
+                        event = serde_json::to_vec(&value)?;
+                    }
                     events += 1;
                     if let Some(stream) = &mut stream {
                         stream.event(&event)?;
@@ -367,6 +383,39 @@ pub fn relay(
         }
     }
     result
+}
+
+/// What an answer, or an event of a streamed one, says to a request without a `cache_salt`: the
+/// fields below and no other. How many of its prompt's tokens the machine had kept tells of an
+/// earlier prompt, so only a request with a `cache_salt` hears it. Whether something was left out.
+fn untold(answer: &mut serde_json::Value) -> bool {
+    const ANSWER: [&str; 8] = [
+        "id",
+        "object",
+        "created",
+        "model",
+        "system_fingerprint",
+        "choices",
+        "usage",
+        "error",
+    ];
+    const USAGE: [&str; 4] = [
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "completion_tokens_details",
+    ];
+    let keep = |fields: &mut serde_json::Map<String, serde_json::Value>, said: &[&str]| {
+        let all = fields.len();
+        fields.retain(|name, _| said.contains(&name.as_str()));
+        fields.len() < all
+    };
+    let Some(answer) = answer.as_object_mut() else {
+        return false;
+    };
+    let less = keep(answer, &ANSWER);
+    let usage = answer.get_mut("usage").and_then(|u| u.as_object_mut());
+    usage.is_some_and(|usage| keep(usage, &USAGE)) || less
 }
 
 pub fn failure(error: Error, request_id: RequestId) -> starlings_protocol::WireError {

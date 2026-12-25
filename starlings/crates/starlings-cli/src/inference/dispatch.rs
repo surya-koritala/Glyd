@@ -13,6 +13,8 @@ pub struct Dispatch {
     lifetime_ms: u32,
     sequence: u64,
     mutation_possible: bool,
+    /// What the requests' scopes of the worker's cache are named with.
+    names: starlings_security::ScopeKey,
 }
 impl Dispatch {
     pub fn new(
@@ -52,11 +54,15 @@ impl Dispatch {
             lifetime_ms,
             sequence: 0,
             mutation_possible: false,
+            names: starlings_security::ScopeKey::new()?,
         })
     }
 
     /// Exact counting and controls share one authenticated connection and mutable
     /// owner. No retry, migration, native qualification or resource release is inferred.
+    /// The worker has the request's scope in place of its `cache_salt`: its credential and its
+    /// salt under one name, as the stages of a split model have it, so that no other token's
+    /// request finds what this one leaves in the worker's cache.
     pub fn run(
         &mut self,
         response: ClientResponse,
@@ -64,6 +70,13 @@ impl Dispatch {
         mut worker: GenerationStream,
     ) -> Result<()> {
         self.mutation_possible = false;
+        let told = chat.cache_salt.is_some();
+        let credential = response.as_ref().credential();
+        let scope = self.names.scope(&credential, chat.cache_salt.as_deref());
+        let chat = &ChatRequest {
+            cache_salt: Some(scope.to_string()),
+            ..chat.clone()
+        };
         let prepared = (|| {
             if worker.binding() != &self.binding {
                 return Err(Error::Denied);
@@ -80,7 +93,7 @@ impl Dispatch {
             }
         };
         self.mutation_possible = true;
-        relay(response, chat, controls, worker)
+        relay(response, chat, controls, worker, told)
     }
     /// Inspect under this serial owner; false proves no mutating control was attempted.
     pub fn mutation_possible(&self) -> bool {

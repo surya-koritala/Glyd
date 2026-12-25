@@ -274,6 +274,7 @@ impl Cancellation {
 
 pub struct Service {
     config: ServiceConfig,
+    asked: Asked,
     key: String,
     agent: ureq::Agent,
     control: Cancellation,
@@ -283,6 +284,28 @@ pub struct Service {
     glyd_identity: Option<GlydIdentity>,
     glyd_memory: Option<GlydMemorySample>,
     request: Option<RequestCancellation>,
+}
+/// Whose requests this server has had since it was started. One that takes no `cache_salt` has its
+/// cache on for the first scope that asks it, and off for every request from the first of a second
+/// scope on.
+#[derive(Default)]
+enum Asked {
+    #[default]
+    Nobody,
+    /// The scope's name (`ChatRequest::cache_salt`; none is one of its own).
+    One(Option<String>),
+    Several,
+}
+impl Asked {
+    /// A request of `scope`: whether it may find what the requests before it left.
+    fn by(&mut self, scope: &Option<String>) -> bool {
+        match self {
+            Self::Nobody => *self = Self::One(scope.clone()),
+            Self::One(first) if first == scope => {}
+            _ => *self = Self::Several,
+        }
+        matches!(self, Self::One(_))
+    }
 }
 impl Service {
     pub fn configuration(&self) -> &ServiceConfig {
@@ -360,6 +383,7 @@ impl Service {
                 cancelled: Arc::new(AtomicBool::new(false)),
             },
             ready: false,
+            asked: Asked::default(),
             counted: None,
             properties: None,
             glyd_identity: None,
@@ -676,7 +700,7 @@ impl Service {
         }
         result
     }
-    fn request_body(&self, request: &ChatRequest) -> Result<Vec<u8>> {
+    fn request_body(&mut self, request: &ChatRequest) -> Result<Vec<u8>> {
         self.check_alive()?;
         if !self.ready || request.model != self.config.manifest_digest.as_str() {
             return Err(Error::Unapproved);
@@ -687,14 +711,21 @@ impl Service {
         encode(request, FixtureMode::Reject).map_err(|_| Error::Invalid)?;
         let mut backend = request.clone();
         backend.model.clone_from(&self.config.backend_model);
+        let salt = backend.cache_salt.take();
         let mut body = serde_json::to_value(&backend).map_err(|_| Error::Invalid)?;
-        if self.config.api == ServiceApi::GlydServeV1 {
-            body["request_id"] = self
-                .request
-                .as_ref()
-                .ok_or(Error::Unapproved)?
-                .body_id()
-                .into();
+        match self.config.api {
+            ServiceApi::GlydServeV1 => {
+                body["request_id"] = self
+                    .request
+                    .as_ref()
+                    .ok_or(Error::Unapproved)?
+                    .body_id()
+                    .into();
+                if let Some(salt) = salt {
+                    body["cache_salt"] = salt.into();
+                }
+            }
+            ServiceApi::InputTokensV1 => body["cache_prompt"] = self.asked.by(&salt).into(),
         }
         if request.stream == Some(true) {
             body["stream_options"] = serde_json::json!({"include_usage":true});

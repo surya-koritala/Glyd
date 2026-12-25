@@ -222,6 +222,74 @@ impl ClientResponse {
     }
 }
 
+/// Whose request it was, to ask about once it has ended (`EnrollmentReader::holds`): the
+/// credential its client showed, by its hash, which opens nothing and leaves this process nowhere.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credential {
+    token_hash: String,
+    client: starlings_protocol::NodeId,
+    scope: Scope,
+}
+impl Credential {
+    /// The one a token of these bytes has. It opens nothing: only an authority's own row lets a
+    /// request in, or makes this one hold.
+    pub fn of(
+        token: &str,
+        client: starlings_protocol::NodeId,
+        model: starlings_protocol::Digest,
+    ) -> Self {
+        Self {
+            token_hash: crate::hash(token.as_bytes()),
+            client,
+            scope: Scope {
+                model,
+                action: crate::Action::Infer,
+            },
+        }
+    }
+}
+/// The key of this process's cache scopes. A scope is a name that a machine compares and can tell
+/// nothing by: not the credential it is of, nor the same credential's name in another process, or
+/// in this one started again.
+pub struct ScopeKey(ring::hmac::Key);
+impl ScopeKey {
+    pub fn new() -> Result<Self> {
+        ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
+            .map(Self)
+            .map_err(|_| Error::Storage)
+    }
+    /// The scope of what `credential`'s requests with this `cache_salt` leave behind them: a
+    /// name of its own for each salt, and one for its requests that have none.
+    pub fn scope(&self, credential: &Credential, salt: Option<&str>) -> starlings_protocol::Digest {
+        let mut name = ring::hmac::Context::with_key(&self.0);
+        // (the hash has one length, so no two pairs are the same bytes)
+        name.update(credential.token_hash.as_bytes());
+        name.update(&[u8::from(salt.is_some())]);
+        name.update(salt.unwrap_or_default().as_bytes());
+        let name: String = (name.sign().as_ref().iter())
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        name.try_into().expect("a digest's digits")
+    }
+}
+impl crate::EnrollmentReader {
+    /// Whether a request with this credential would be let in now: not where it was withdrawn
+    /// or has run out, nor where its machine or that one's permission is gone.
+    pub fn holds(&self, credential: &Credential) -> Result<bool> {
+        let Credential {
+            token_hash,
+            client,
+            scope,
+        } = credential;
+        let state = self.access.lock()?;
+        match state.token(token_hash, &scope.model, scope.action) {
+            Ok((of, _)) => Ok(of == *client),
+            Err(Error::Denied | Error::Expired) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Check from a bounded supervisor while the backend blocks, including before its first byte.
 /// On failure, cancel backend work; keep reservations until trusted drain. Checking does not
 /// start a thread or call the backend. Drop the watch when its response finishes.
@@ -273,6 +341,13 @@ impl ClientStream {
     }
     pub(crate) fn token_hash(&self) -> &str {
         &self.grant.token_hash
+    }
+    pub fn credential(&self) -> Credential {
+        Credential {
+            token_hash: self.grant.token_hash.clone(),
+            client: self.grant.client,
+            scope: self.grant.scope.clone(),
+        }
     }
     /// A comment, which a client's reader of events skips: the stream is alive while its
     /// request waits.
@@ -370,11 +445,14 @@ impl ClientStream {
         if total > STREAM_BYTES {
             return Err(Error::Capacity);
         }
-        for part in parts {
-            if let Err(error) = write(&mut self.socket, &self.grant, part, self.deadline) {
-                self.abort();
-                return Err(error);
-            }
+        if let Err(error) = write(
+            &mut self.socket,
+            &self.grant,
+            &parts.concat(),
+            self.deadline,
+        ) {
+            self.abort();
+            return Err(error);
         }
         self.sent = total;
         Ok(())
@@ -502,6 +580,52 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
         assert!(head.contains("\r\nRetry-After: 1"), "{head}");
         assert!(body.contains("CAPACITY_UNAVAILABLE"), "{body}");
+    }
+    /// An event does not wait for the client to acknowledge the one before it, which a client may put
+    /// off for 40 ms and more: Linux does so on a connection that carries data both ways, others on
+    /// any. Two events in a row, then a word from the client, again and again; of the last pairs the
+    /// shortest counts, which a busy machine does not make long.
+    #[test]
+    fn an_event_does_not_wait_for_the_last_ones_acknowledgement() {
+        use std::io::{BufRead, BufReader, Write};
+        let budget = crate::ListenerBudget::with_share(2);
+        let listener = crate::ClientListener::bind("127.0.0.1:0".parse().unwrap(), budget).unwrap();
+        let reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let grant = Arc::new(
+            Grant::new(
+                String::new(),
+                "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+                Scope {
+                    model: starlings_protocol::byte_digest(b"synthetic"),
+                    action: Action::Infer,
+                },
+                now().unwrap() + 60,
+            )
+            .unwrap(),
+        );
+        let client = listener.accept().unwrap();
+        let mut stream = ClientResponse::new(client.socket.try_clone().unwrap(), grant.clone())
+            .unwrap()
+            .stream()
+            .unwrap();
+        let mut lines = BufReader::new(reader.try_clone().unwrap()).lines();
+        let mut pairs = Vec::new();
+        for _ in 0..30 {
+            grant.refresh(|| Ok(now().unwrap() + 60)).unwrap();
+            let sent = Instant::now();
+            stream.event(b"{}").unwrap();
+            stream.event(b"{}").unwrap();
+            for _ in 0..2 {
+                while lines.next().unwrap().unwrap() != "data: {}" {}
+            }
+            pairs.push(sent.elapsed());
+            (&reader).write_all(b"!").unwrap();
+        }
+        let shortest = pairs[20..].iter().min().unwrap();
+        assert!(*shortest < Duration::from_millis(20), "{pairs:?}");
     }
     #[test]
     fn invalid_events_capacity_and_deadlines_close_output_permanently() {

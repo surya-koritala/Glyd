@@ -91,6 +91,8 @@ struct Pipeline {
     sessions: Arc<crate::pipeline::Sessions>,
     /// What the requests are served with: `config`, shared with each request's thread.
     serving: Arc<crate::pipeline::Current>,
+    /// When the stages were last told what to end (`pipeline::forget`), and whether they are now.
+    forgot: (Instant, Arc<AtomicBool>),
 }
 impl Pipeline {
     /// #200: another plan of the same model at the same address, from the next request on. A
@@ -983,9 +985,11 @@ fn serve(
                     })
                     .transpose()
                     .map_err(security)?,
-                sessions: Arc::new(crate::pipeline::Sessions::new(
-                    route.stages[0].more_data.len() + 1,
-                )),
+                sessions: Arc::new(
+                    crate::pipeline::Sessions::new(route.stages[0].more_data.len() + 1)
+                        .map_err(security)?,
+                ),
+                forgot: (Instant::now(), Default::default()),
                 serving: Arc::new(crate::pipeline::Serving::new((*route).clone()).into()),
                 config: *route,
             });
@@ -1311,6 +1315,26 @@ fn serve(
                                         "PIPELINE_REQUEST_FAILED reason={error:?}"
                                     );
                                 });
+                            })
+                            .map_err(|_| "THREAD_UNAVAILABLE")?,
+                    );
+                }
+            }
+            if let Some(pipeline) = &mut runtime.pipeline
+                && pipeline.forgot.0.elapsed() >= Duration::from_secs(1)
+                && pipeline.sessions.keeps()
+                && let Some(Ok(reader)) = runtime.authority.as_ref().map(|a| a.enrollment_reader())
+            {
+                pipeline.forgot.0 = Instant::now();
+                let (sessions, serving) = (pipeline.sessions.clone(), pipeline.serving.clone());
+                let under_way = pipeline.forgot.1.clone();
+                if !under_way.swap(true, Ordering::AcqRel) {
+                    workers.push(
+                        thread::Builder::new()
+                            .name("pipeline-forget".into())
+                            .spawn(move || {
+                                crate::pipeline::forget(&reader, &serving, &sessions);
+                                under_way.store(false, Ordering::Release);
                             })
                             .map_err(|_| "THREAD_UNAVAILABLE")?,
                     );

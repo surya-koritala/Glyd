@@ -47,6 +47,8 @@ fn relay_acceptance(config: ServiceConfig) -> serde_json::Value {
         role: ChatMessageRole::User,
         content: "Reply with the single word ready.".into(),
     }];
+    // (so that the relayed answer tells all that the direct one does)
+    f.chat.cache_salt = Some("acceptance".into());
     let Operation::Prepare { plan, .. } = &f.controls[0].operation else {
         panic!("prepare")
     };
@@ -591,13 +593,18 @@ fn sustained_registry_maintenance_and_semantic_parser_are_exercised() {
 
 #[test]
 fn enrolled_relay_preserves_json_sse_and_fragmented_output() {
-    for (mode, streaming) in [
-        ("normal", false),
-        ("normal", true),
-        ("large", false),
-        ("large", true),
+    // (the service says of every answer that it had 2 of the prompt's tokens, in the usage and in
+    // figures of its own: only a request with a salt is told)
+    for (mode, streaming, salt) in [
+        ("normal", false, None),
+        ("normal", true, None),
+        ("normal", false, Some("mine")),
+        ("normal", true, Some("mine")),
+        ("large", false, None),
+        ("large", true, Some("mine")),
     ] {
-        let f = Fixture::new(mode, streaming);
+        let mut f = Fixture::new(mode, streaming);
+        f.chat.cache_salt = salt.map(str::to_owned);
         f.while_maintaining(|| {
             let mut service = f.service();
             let mut direct = Vec::new();
@@ -633,6 +640,16 @@ fn enrolled_relay_preserves_json_sse_and_fragmented_output() {
                     let done = executed.unwrap().unwrap();
                     let body = reader.join().unwrap();
                     let (_, payload) = body.split_once("\r\n\r\n").unwrap();
+                    let mut answer = starlings_protocol::parse_json(&direct).unwrap();
+                    assert_eq!(answer["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
+                    assert_eq!(answer["timings"]["cache_n"], 2);
+                    if salt.is_none() {
+                        let answer = answer.as_object_mut().unwrap();
+                        answer.remove("timings");
+                        let usage = answer["usage"].as_object_mut().unwrap();
+                        usage.remove("prompt_tokens_details");
+                    }
+                    let direct = serde_json::to_vec(&answer).unwrap();
                     if streaming {
                         assert!(body.contains("X-Compute-Session-Id:"));
                         assert_eq!(
@@ -658,6 +675,65 @@ fn enrolled_relay_preserves_json_sse_and_fragmented_output() {
                 .failed_and_drained(done.generation, done.invocation)
                 .unwrap();
             assert_eq!(f.worker.snapshot().unwrap().reserved_bytes.0, 0);
+        });
+    }
+}
+
+/// A request without a salt gets every field that `glyd serve` writes in an answer but the count of
+/// the tokens found. A field that is not one of the list is left out.
+#[test]
+fn a_request_without_a_salt_hears_the_answer_and_its_counts_alone() {
+    let answer = serde_json::json!({
+        "id": "r", "object": "chat.completion", "created": 7, "model": "m",
+        "system_fingerprint": "fp", "choices": [{"index": 0, "logprobs": null}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4,
+            "completion_tokens_details": {"reasoning_tokens": 1}},
+    });
+    let mut same = answer.clone();
+    assert!(!untold(&mut same));
+    assert_eq!(same, answer);
+    let mut more = answer.clone();
+    more["usage"]["prompt_tokens_details"] = serde_json::json!({"cached_tokens": 2});
+    more["usage"]["prompt_cache_hit_tokens"] = 2.into();
+    more["timings"] = serde_json::json!({"cache_n": 2});
+    more["prompt_progress"] = serde_json::json!({"total": 3, "cache": 2});
+    more["__verbose"] = serde_json::json!({"tokens_cached": 2});
+    assert!(untold(&mut more));
+    assert_eq!(more, answer);
+    // (an event whose usage is still to come)
+    let mut event = serde_json::json!({"id": "r", "choices": [], "usage": null, "timings": {}});
+    assert!(untold(&mut event));
+    assert_eq!(
+        event,
+        serde_json::json!({"id": "r", "choices": [], "usage": null})
+    );
+}
+
+/// The worker hears a name of the client's token and salt in place of the salt: two tokens with the
+/// same salt, or with none, have two names, so neither finds what the other left in its cache.
+#[test]
+fn a_worker_is_told_the_scope_of_a_request_and_not_its_salt() {
+    let mut f = Fixture::new("normal", false);
+    let mut names = std::collections::BTreeSet::new();
+    for salt in [None, None, Some("shared"), Some("shared")] {
+        f.chat.cache_salt = salt.map(str::to_owned);
+        let Operation::Prepare { plan, .. } = &f.controls[0].operation else {
+            panic!("prepare")
+        };
+        let mut dispatch =
+            Dispatch::new(f.binding.clone(), *plan.clone(), f.worker.profile(), 5_000).unwrap();
+        let (coordinator, mut remote) = f.pair();
+        // (each client has a token of its own)
+        let (_client, chat, response) = f.client();
+        thread::scope(|threads| {
+            let worker = threads.spawn(move || match remote.receive_record().unwrap() {
+                Command::Count { request } => request.cache_salt.unwrap(),
+                _ => panic!("a count comes first"),
+            });
+            assert!(dispatch.run(response, &chat, coordinator).is_err());
+            let name = worker.join().unwrap();
+            assert!(name.len() == 64 && !name.contains("shared"), "{name}");
+            assert!(names.insert(name), "two tokens have one scope");
         });
     }
 }
@@ -707,7 +783,7 @@ fn backend_failure_emits_one_redacted_terminal_error_without_retry() {
             thread::scope(|threads| {
                 let worker = threads.spawn(|| serve_worker(&mut service, &f.worker, remote));
                 assert_eq!(count_prompt(&response, &chat, &mut coordinator).unwrap(), 3);
-                assert!(relay(response, &chat, f.controls.clone(), coordinator).is_err());
+                assert!(relay(response, &chat, f.controls.clone(), coordinator, true).is_err());
                 assert!(worker.join().unwrap().is_err());
                 let mut body = String::new();
                 client.read_to_string(&mut body).unwrap();
@@ -829,7 +905,7 @@ fn client_disconnect_revocation_and_registry_drain_cancel_before_first_output() 
                 let worker = threads.spawn(|| serve_worker(&mut service, &f.worker, remote));
                 let relay = threads.spawn(|| {
                     count_prompt(&response, &chat, &mut coordinator)?;
-                    relay(response, &chat, f.controls.clone(), coordinator)
+                    relay(response, &chat, f.controls.clone(), coordinator, true)
                 });
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while !f.config.directory.join("started").exists() {

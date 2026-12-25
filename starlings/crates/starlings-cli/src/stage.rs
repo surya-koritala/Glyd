@@ -214,6 +214,7 @@ fn supervise(
         let mut reloading: Option<
             thread::ScopedJoinHandle<'_, Result<Option<Arc<pipeline::Warm>>>>,
         > = None;
+        let mut looked = std::time::Instant::now();
         while !stop.load(Ordering::Relaxed) {
             // Offline, the warm stage takes no connection; it stays loaded for the coordinator's
             // return.
@@ -282,6 +283,16 @@ fn supervise(
                 continue;
             }
             set(status, if busy == 0 { "ready" } else { "serving" });
+            // What the runs of another authority left goes (`Warm::leave_others`), beside this
+            // loop: the engine may be in a pass.
+            if looked.elapsed() >= Duration::from_secs(1) {
+                looked = std::time::Instant::now();
+                let epoch = fence.status().map_err(security)?.0.number.0;
+                if warm.keeps_another(epoch) {
+                    let warm = warm.clone();
+                    threads.spawn(move || warm.leave_others(epoch, stop));
+                }
+            }
             // A data connection outside a request belongs to nobody. Only while none is in
             // flight: a request's peer may connect before this stage has read its Start.
             if busy == 0 {
@@ -362,7 +373,7 @@ fn supervise(
                             channel,
                         );
                         if let Ok(mut report) = status.lock() {
-                            report.requests += 1;
+                            report.requests += u64::from(!matches!(served, Ok(None)));
                             if let Err(error) = served {
                                 report.failed_requests += 1;
                                 report.error = Some(format!("LAST_REQUEST: {error:?}"));

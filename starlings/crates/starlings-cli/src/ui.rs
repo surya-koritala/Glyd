@@ -115,6 +115,8 @@ impl Ui {
     /// Accept one connection and serve it on its own thread; past CONNECTIONS, drop it.
     pub fn try_accept(&self) -> Option<JoinHandle<()>> {
         let (socket, _) = self.listener.accept().ok()?;
+        // (an answer's events go to the browser as they come)
+        let _ = socket.set_nodelay(true);
         if self.shared.active.fetch_add(1, Ordering::AcqRel) >= CONNECTIONS {
             self.shared.active.fetch_sub(1, Ordering::AcqRel);
             return None;
@@ -292,9 +294,9 @@ impl Shared {
         };
         let upstream = TcpStream::connect_timeout(&chat.address, Duration::from_secs(2))
             .and_then(|mut upstream| {
-                let request = serde_json::to_vec(&request)?;
-                write!(upstream, "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", chat.address, request.len())?;
-                upstream.write_all(&request)?;
+                let request = serde_json::to_string(&request)?;
+                let request = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{request}", chat.address, request.len());
+                upstream.write_all(request.as_bytes())?;
                 Ok(upstream)
             });
         let Ok(upstream) = upstream else {

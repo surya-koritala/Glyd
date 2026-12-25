@@ -338,6 +338,7 @@ pub fn run() -> io::Result<()> {
             top_p: Some(session.sampling.top_p),
             seed: Some(session.sampling.seed),
             stream: Some(false),
+            cache_salt: None,
         };
         let operation = Operation::StartRequest {
             session: Box::new(session),

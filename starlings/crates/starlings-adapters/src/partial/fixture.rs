@@ -29,6 +29,17 @@ fn repeat(held: &[u32]) -> u32 {
     }
 }
 
+/// A token's text. A token made from text has the character that gives it again (`bytes` of
+/// "tokenize"), so an answer sent back as a conversation's turn is the tokens it was; 5, the
+/// answer to a prompt that is no "REPEAT", is an `f`.
+fn shown(id: u64) -> char {
+    match id {
+        5 => 'f',
+        2..=61 => char::from(58 + id as u8),
+        _ => char::from(b'a' + (id % 26) as u8),
+    }
+}
+
 fn read(input: &mut impl Read) -> Option<(Value, Vec<u8>)> {
     let mut prefix = [0; 8];
     input.read_exact(&mut prefix).ok()?;
@@ -293,8 +304,9 @@ fn gate(phase: Option<&str>, position: Option<u64>) {
 /// COMPUTE_FIXTURE_PASS: a file with how many milliseconds a pass of the answers' next tokens
 /// takes now, of however many rows (as a GPU's does, nearly); none where it is not there. Of
 /// several numbers the next pass takes the first, and the file keeps the others for those after it.
-fn pass() {
-    let Ok(file) = std::env::var("COMPUTE_FIXTURE_PASS") else {
+/// COMPUTE_FIXTURE_CHUNK: the same of a pass of a prompt's chunk.
+fn pass(of: &str) {
+    let Ok(file) = std::env::var(of) else {
         return;
     };
     let times = std::fs::read_to_string(&file).unwrap_or_default();
@@ -528,13 +540,13 @@ pub fn run() {
                 "device": {"name": "fixture", "free_bytes": 1u64 << 30, "total_bytes": 2u64 << 30}}),
             "commit" => json!({"committed": true, "ready": true}),
             "tokenize" => {
-                // A chat's turns read as their contents, one per line.
+                // A chat's turns read as their contents, one after the other: an answer and
+                // what follows it go on from the prompt it was to.
                 let joined = request["messages"].as_array().map(|turns| {
                     turns
                         .iter()
                         .filter_map(|t| t["content"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                        .collect::<String>()
                 });
                 let text = joined
                     .as_deref()
@@ -560,12 +572,44 @@ pub fn run() {
             }
             "detokenize" => {
                 let ids = request["ids"].as_array().cloned().unwrap_or_default();
-                let text: String = ids
-                    .iter()
-                    .filter_map(|id| id.as_u64())
-                    .map(|id| char::from(b'a' + (id % 26) as u8))
-                    .collect();
+                let text: String = ids.iter().filter_map(|id| id.as_u64()).map(shown).collect();
                 json!({"text": text})
+            }
+            // An open session goes on under a new handle after its first `keep` tokens. A model
+            // directory with a file `fixture-forgets-N`, where N is this stage's first layer, is
+            // one of a model that goes on at a session's end alone; with `fixture-mistakes-N`
+            // the last token it keeps is another than it was.
+            "begin_session" if !request["from"].is_null() => {
+                let from = &request["from"];
+                let named = from["session"].as_str();
+                let keep = from["keep"].as_u64().unwrap_or(0);
+                let Some(seq) = open.iter_mut().find(|s| Some(s.handle.as_str()) == named) else {
+                    return;
+                };
+                if keep == 0 || keep > seq.position || seq.cancelled {
+                    return;
+                }
+                let says = |what: &str| {
+                    let layer = layers.first().copied().unwrap_or(0);
+                    std::path::Path::new(&value("--model"))
+                        .join(format!("fixture-{what}-{layer}"))
+                        .exists()
+                };
+                let keep = match keep < seq.position && says("forgets") {
+                    true => 0,
+                    false => keep,
+                };
+                begun += 1;
+                seq.handle = format!("s-{begun}");
+                seq.held.truncate(keep as usize);
+                if says("mistakes")
+                    && let Some(token) = seq.held.last_mut()
+                {
+                    *token = *token % 50 + 3;
+                }
+                (seq.position, seq.rewind) = (keep, None);
+                json!({"session": seq.handle, "context_tokens": ctx, "tokens": keep,
+                    "kv_bytes": 1, "state_bytes": 1})
             }
             "begin_session" => {
                 if open.len() >= most {
@@ -588,9 +632,10 @@ pub fn run() {
                     request["phase"].as_str(),
                     request["position_start"].as_u64(),
                 );
-                if request["phase"] == "decode" {
-                    pass();
-                }
+                pass(match request["phase"] == "decode" {
+                    true => "COMPUTE_FIXTURE_PASS",
+                    false => "COMPUTE_FIXTURE_CHUNK",
+                });
                 // A chunk continues the session, or keeps `keep_previous` rows of a multi-row
                 // decode chunk and starts after them.
                 let start = request["position_start"].as_u64().unwrap_or(0);
@@ -682,7 +727,7 @@ pub fn run() {
                 for entry in &entries {
                     gate(Some("decode"), entry["position_start"].as_u64());
                 }
-                pass();
+                pass("COMPUTE_FIXTURE_PASS");
                 let (mut heads, mut handed) = (Vec::new(), Vec::new());
                 for (i, entry) in entries.iter().enumerate() {
                     let named = entry["session"].as_str();

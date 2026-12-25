@@ -568,7 +568,12 @@ impl State {
             Err(Error::Denied)
         }
     }
-    fn token(&self, token_hash: &str, model: &Digest, action: Action) -> Result<(NodeId, i64)> {
+    pub(crate) fn token(
+        &self,
+        token_hash: &str,
+        model: &Digest,
+        action: Action,
+    ) -> Result<(NodeId, i64)> {
         self.refresh()?;
         self.token_memo(token_hash, model, action)
     }
