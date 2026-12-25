@@ -1,0 +1,1 @@
+- `glyd cluster` takes more than eight new connections a second from one computer: short requests that follow one another quickly no longer fail with "one of the machines that run the model stopped answering".

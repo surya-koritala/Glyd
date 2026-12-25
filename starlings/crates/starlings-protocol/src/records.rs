@@ -176,6 +176,12 @@ pub struct Sampling {
     pub temperature: f64,
     pub top_p: f64,
     pub seed: BoundedU32<0, 2147483647>,
+    /// The most likely tokens a draw is of (0: all), and the least share of the most likely one's
+    /// probability a token of it has. Absent: the model's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<BoundedU32<0, 16777215>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

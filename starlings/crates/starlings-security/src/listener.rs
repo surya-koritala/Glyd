@@ -42,6 +42,11 @@ pub const ADMISSIONS_A_SECOND: usize = 32;
 pub const ADMISSIONS_PER_ADDRESS: usize = 8;
 pub const NEWCOMER_ADMISSIONS: usize = 32;
 pub const TRACKED_ADDRESSES: usize = 64;
+/// The connections a second that approved peers make at one port, for each of them and each sequence the port serves
+/// (`ListenerBudget::for_approved`; one and one where a listener does not say). A connection is counted here, and no more among the admissions above, once its handshake has named
+/// the approved peer that was asked for. A sequence's requests come one after another and each makes one, so more a second is no
+/// request's; past it nothing is dropped: the port takes no connection until the second is over.
+pub const APPROVED_A_SECOND: usize = 64;
 /// An unauthenticated enrolment (its TLS handshake and its request) ends within this from its admission; one that stalls or goes
 /// silent is cut and its place freed. Where every place is taken, a client with fewer places may have one closed of the client holding
 /// the most (`ListenerBudget::admit`).
@@ -72,6 +77,9 @@ pub struct ListenerBudget(
 struct State {
     window: Instant,
     admitted: usize,
+    /// the approved peers' connections of this window, and the most of them (`APPROVED_A_SECOND`)
+    approved: usize,
+    approved_most: usize,
     active: usize,
     handshakes: usize,
     enrolments: usize,
@@ -85,7 +93,8 @@ struct State {
     /// places closed for a client and not yet free, each reserved for that client until it takes it or the reservation lapses
     pending: Vec<(IpAddr, Instant)>,
     registry: BTreeSet<starlings_protocol::NodeId>,
-    peers: BTreeMap<IpAddr, (usize, usize)>, // active, admissions in this window
+    /// by address: the open connections, and the admissions in this window (an approved peer's are taken out again: `Permit::approved`)
+    peers: BTreeMap<IpAddr, (usize, usize)>,
     /// one client's share of the connections (`MAX_PER_IP`, or a listener's own: `with_share`)
     per_ip: usize,
 }
@@ -112,6 +121,8 @@ impl ListenerBudget {
             Arc::new(Mutex::new(State {
                 window: Instant::now(),
                 admitted: 0,
+                approved: 0,
+                approved_most: APPROVED_A_SECOND,
                 active: 0,
                 handshakes: 0,
                 enrolments: 0,
@@ -126,8 +137,30 @@ impl ListenerBudget {
             Arc::new(Mutex::new(VecDeque::new())),
         )
     }
+    /// The same budget at a port where `peers` approved machines connect, for `sequences` sequences at once.
+    pub fn for_approved(self, peers: usize, sequences: usize) -> Self {
+        if let Ok(mut s) = self.0.lock() {
+            s.approved_most = APPROVED_A_SECOND * peers.max(1) * sequences.max(1);
+        }
+        self
+    }
 }
 impl ListenerBudget {
+    /// A second that begins now and lasts as long as the test does.
+    #[cfg(test)]
+    pub(crate) fn one_second(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.window = Instant::now() + Duration::from_secs(3600);
+        (s.admitted, s.approved) = (0, 0);
+        s.peers.values_mut().for_each(|(_, rate)| *rate = 0);
+    }
+    /// Whether the port takes no connection now: as many handshakes are in progress as it makes at once, or approved peers have made
+    /// all their connections of this second. The next ones wait where they came in, until a handshake ends or the second is over.
+    fn rests(&self) -> Result<bool> {
+        let s = self.0.lock().map_err(|_| Error::Denied)?;
+        Ok(s.handshakes >= MAX_HANDSHAKES
+            || s.approved >= s.approved_most && s.window.elapsed() < Duration::from_secs(1))
+    }
     fn reconnect(&self, ip: IpAddr, node: starlings_protocol::NodeId) -> Result<Permit> {
         let ip = client_key(ip);
         let mut state = self.0.lock().map_err(|_| Error::Denied)?;
@@ -140,6 +173,7 @@ impl ListenerBudget {
             handshake: false,
             enrolment: None,
             node: Some(node),
+            counted: None,
         })
     }
     pub fn usage(&self) -> Result<ListenerUsage> {
@@ -170,6 +204,7 @@ impl ListenerBudget {
         if s.window.elapsed() >= Duration::from_secs(1) {
             s.window = Instant::now();
             s.admitted = 0;
+            s.approved = 0;
             s.peers.retain(|_, (active, rate)| {
                 *rate = 0;
                 *active != 0
@@ -275,6 +310,7 @@ impl ListenerBudget {
             handshake,
             enrolment: number,
             node: None,
+            counted: Some(s.window),
         })
     }
 }
@@ -286,6 +322,8 @@ pub(crate) struct Permit {
     /// the enrolment's number, while it holds an enrolment place
     enrolment: Option<u64>,
     node: Option<starlings_protocol::NodeId>,
+    /// the window whose admissions it is counted among, until `approved`
+    counted: Option<Instant>,
 }
 impl State {
     fn end_enrolment(&mut self, client: IpAddr, number: u64) {
@@ -337,6 +375,24 @@ impl Permit {
             }
             self.handshake = false;
             self.enrolment = None;
+        }
+    }
+
+    /// The handshake has ended and named the approved peer that was asked for: `established`, and the connection is counted as an
+    /// approved peer's instead of among the second's admissions. (A window that has turned since holds nothing of it.)
+    fn approved(&mut self) {
+        self.established();
+        let Some(window) = self.counted.take() else {
+            return;
+        };
+        if let Ok(mut s) = self.budget.0.lock() {
+            if s.window == window {
+                s.admitted -= 1;
+                if let Some((_, rate)) = s.peers.get_mut(&self.ip) {
+                    *rate -= 1;
+                }
+            }
+            s.approved += 1;
         }
     }
 }
@@ -450,6 +506,9 @@ impl PeerListener {
         Ok(self.listener.local_addr()?)
     }
     pub fn try_accept(&self) -> Result<Option<IncomingPeer>> {
+        if self.budget.rests()? {
+            return Ok(None);
+        }
         match self.listener.accept() {
             Ok((socket, peer)) => match self.accepted(socket, peer) {
                 Ok(peer) => Ok(Some(peer)),
@@ -488,6 +547,10 @@ impl PeerListener {
             grant.check()?;
             if Instant::now() >= deadline {
                 return Err(Error::Expired);
+            }
+            if self.budget.rests()? {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
             }
             let (socket, address) = match self.listener.accept() {
                 Ok(accepted) => accepted,
@@ -530,7 +593,7 @@ impl PeerListener {
             match PeerStream::accept_stage_until(incoming.socket, local, pin, grant.clone(), until)
             {
                 Ok(mut stream) => {
-                    incoming.permit.established();
+                    incoming.permit.approved();
                     stream.permit = Some(incoming.permit);
                     return Ok((stream, refused));
                 }
@@ -558,7 +621,7 @@ impl IncomingPeer {
     ) -> Result<PeerStream> {
         let mut stream =
             PeerStream::accept_stage_until(self.socket, identity, pin, grant, self.deadline)?;
-        self.permit.established();
+        self.permit.approved();
         stream.permit = Some(self.permit);
         Ok(stream)
     }
@@ -599,7 +662,7 @@ impl IncomingPeer {
             binding,
             self.deadline,
         )?;
-        self.permit.established();
+        self.permit.approved();
         Ok(stream.with_permit(self.permit))
     }
     pub fn authenticate(
@@ -610,7 +673,7 @@ impl IncomingPeer {
     ) -> Result<PeerStream> {
         let mut stream =
             PeerStream::accept_until(self.socket, local, trust, channel, self.deadline)?;
-        self.permit.established();
+        self.permit.approved();
         stream.permit = Some(self.permit);
         Ok(stream)
     }
@@ -687,6 +750,97 @@ mod tests {
                 .count();
             assert_eq!(admitted, most);
         }
+    }
+
+    /// A place given back is the connection's own: not one of a second that began after it was counted, which holds nothing of it.
+    #[test]
+    fn a_place_is_given_back_only_in_the_second_it_was_counted_in() {
+        let budget = ListenerBudget::default();
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let counts = || {
+            let s = budget.0.lock().unwrap();
+            (s.admitted, s.peers[&ip].1, s.approved)
+        };
+        budget.one_second();
+        let mut first = budget.acquire(ip, true).unwrap();
+        let mut second = budget.acquire(ip, true).unwrap();
+        assert_eq!(counts(), (2, 2, 0));
+        first.approved();
+        first.approved();
+        assert_eq!(counts(), (1, 1, 1), "one place, once");
+        budget.one_second();
+        let _third = budget.acquire(ip, true).unwrap();
+        second.approved();
+        assert_eq!(counts(), (1, 1, 1), "the third connection's place stays");
+    }
+
+    /// Approved peers have a bound too. Past it the port takes nothing until the second is over, and drops nothing: what connects waits.
+    #[test]
+    fn a_port_rests_once_approved_peers_have_made_all_their_connections_of_a_second() {
+        let budget = ListenerBudget::default().for_approved(2, 3);
+        budget.one_second();
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        for n in 0..6 * APPROVED_A_SECOND {
+            assert!(!budget.rests().unwrap(), "{n}");
+            budget.acquire(ip, true).unwrap().approved();
+        }
+        assert!(budget.rests().unwrap());
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+        let mut waits = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        waits
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert!(listener.try_accept().unwrap().is_none());
+        let still = std::io::Read::read(&mut waits, &mut [0]);
+        assert!(
+            matches!(&still, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+            "a connection past the bound is dropped: {still:?}"
+        );
+        // (the second is over)
+        budget.0.lock().unwrap().window = Instant::now() - Duration::from_secs(2);
+        let until = Instant::now() + Duration::from_secs(10);
+        while listener.try_accept().unwrap().is_none() {
+            assert!(Instant::now() < until, "it is not taken in the next second");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A port makes eight handshakes at once. What connects meanwhile waits, and is taken as soon as one of them ends.
+    #[test]
+    fn a_connection_waits_for_one_of_the_handshakes_in_progress_to_end() {
+        let budget = ListenerBudget::with_share(MAX_CONNECTIONS);
+        budget.one_second();
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+        let address = listener.local_addr().unwrap();
+        let clients: Vec<_> = (0..=MAX_HANDSHAKES)
+            .map(|_| TcpStream::connect(address).unwrap())
+            .collect();
+        let mut in_progress: Vec<_> = (0..MAX_HANDSHAKES)
+            .map(|n| {
+                listener
+                    .try_accept()
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{n}"))
+            })
+            .collect();
+        let ninth = |now: &str| {
+            let of = listener.try_accept().map(|taken| taken.is_some());
+            assert_eq!(of, Ok(false), "the ninth connection, {now}");
+            assert!(
+                !closed(&clients[MAX_HANDSHAKES]),
+                "the ninth is dropped, {now}"
+            );
+        };
+        ninth("while eight handshakes are in progress");
+        ninth("and again");
+        assert_eq!(budget.usage().unwrap().handshakes, MAX_HANDSHAKES);
+        drop(in_progress.pop());
+        let taken = listener.try_accept().map(|taken| taken.is_some());
+        assert_eq!(
+            taken,
+            Ok(true),
+            "the ninth, once one of the eight has ended"
+        );
     }
 
     #[test]

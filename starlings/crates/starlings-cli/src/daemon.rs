@@ -603,6 +603,17 @@ impl Runtime {
                 let active = authority.client_token_active(&token).map_err(security)?;
                 Reply::ok("TOKEN_STATUS", format!("active={active}"))
             }
+            Command::RenewToken { input, lifetime } => {
+                let (files, name) = cluster::private_parent(&input)?;
+                let token =
+                    starlings_security::ClientToken::load(&files, &name).map_err(security)?;
+                self.authority
+                    .as_ref()
+                    .ok_or("COORDINATOR_REQUIRED")?
+                    .renew_client_token(&token, lifetime)
+                    .map_err(security)?;
+                Reply::ok("TOKEN_RENEWED", format!("lifetime={lifetime}"))
+            }
             Command::RevokeToken { input } => {
                 let (files, name) = cluster::private_parent(&input)?;
                 let token =
@@ -972,7 +983,10 @@ fn serve(
                     .map(|address| {
                         PeerListener::bind(
                             address,
-                            ListenerBudget::with_share(crate::pipeline::CALLERS),
+                            ListenerBudget::with_share(crate::pipeline::CALLERS).for_approved(
+                                crate::pipeline::MAX_STAGES,
+                                route.stages[0].more_data.len() + 1,
+                            ),
                         )
                     })
                     .transpose()
@@ -1310,15 +1324,18 @@ fn serve(
             if let Some(pipeline) = &runtime.pipeline
                 && let Some(members) = &pipeline.members
                 && let Ok(Some(incoming)) = members.try_accept()
+                && let Ok(api) = pipeline.listener.local_addr()
                 && let Some(Ok(reader)) = runtime.authority.as_ref().map(|a| a.enrollment_reader())
             {
-                let api = pipeline.config.listen;
+                let serving = pipeline.serving.clone();
                 workers.push(
                     thread::Builder::new()
                         .name("member-request".into())
                         .spawn(move || {
                             // (the request itself is admitted, and said, at the API's listener)
-                            let _ = incoming.passed(&reader, api);
+                            let _ = incoming.passed(&reader, api, || {
+                                crate::pipeline::serves_now(&reader, &serving)
+                            });
                         })
                         .map_err(|_| "THREAD_UNAVAILABLE")?,
                 );

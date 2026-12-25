@@ -1053,4 +1053,91 @@ mod limits_tests {
         });
         assert_eq!(budget.usage().unwrap().connections, 0);
     }
+    /// A member of the cluster connects as often as it has something to ask: 40 times within one second at one port.
+    #[test]
+    fn a_member_connects_forty_times_a_second() {
+        let (_temp, _, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, crate::Role::Worker, "often");
+        let trust = authority.trust().unwrap();
+        let budget = ListenerBudget::default();
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+        let address = listener.local_addr().unwrap();
+        budget.one_second();
+        for n in 1..=40 {
+            let taken = thread::scope(|s| {
+                let port = s.spawn(|| {
+                    let incoming = listener.accept()?;
+                    incoming.authenticate(&authority.identity, &trust, Channel::Control)
+                });
+                let made = PeerStream::connect(
+                    TcpStream::connect(address).unwrap(),
+                    &worker,
+                    &trust,
+                    authority.identity.node(),
+                    Channel::Control,
+                );
+                port.join().unwrap().and(made).map(|_| ())
+            });
+            assert_eq!(taken, Ok(()), "connection {n} of a second");
+        }
+    }
+    /// Requests of sixteen members' clients that arrive at one moment at the port where members ask, each handshake on a thread of its own
+    /// as a coordinator makes them: eight are in progress before the first has ended, the others wait for their places, none is dropped.
+    #[test]
+    fn sixteen_members_that_ask_together_are_all_heard() {
+        const TOGETHER: usize = 16;
+        let (_temp, _, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, crate::Role::Worker, "together");
+        let trust = authority.trust().unwrap();
+        let budget = ListenerBudget::with_share(2 * TOGETHER);
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+        let address = listener.local_addr().unwrap();
+        budget.one_second();
+        // (all arrived; then none begins its handshake before the port has taken as many as it takes)
+        let (arrived, begin) = (
+            std::sync::Barrier::new(TOGETHER + 1),
+            std::sync::Barrier::new(TOGETHER + 1),
+        );
+        thread::scope(|threads| {
+            let asked: Vec<_> = (0..TOGETHER)
+                .map(|_| {
+                    threads.spawn(|| {
+                        let socket = TcpStream::connect(address).unwrap();
+                        arrived.wait();
+                        begin.wait();
+                        let node = authority.identity.node();
+                        PeerStream::connect(socket, &worker, &trust, node, Channel::Api).is_ok()
+                    })
+                })
+                .collect();
+            arrived.wait();
+            let (mut heard, mut dropped) = (Vec::new(), 0);
+            let mut take = |heard: &mut Vec<_>| {
+                loop {
+                    match listener.try_accept() {
+                        Ok(Some(incoming)) => heard.push(threads.spawn(|| {
+                            incoming.authenticate(&authority.identity, &trust, Channel::Api)
+                        })),
+                        Ok(None) => return dropped,
+                        Err(_) => dropped += 1,
+                    }
+                }
+            };
+            let first = take(&mut heard);
+            let in_progress = heard.len();
+            begin.wait();
+            let until = Instant::now() + Duration::from_secs(5);
+            while heard.len() + take(&mut heard) < TOGETHER && Instant::now() < until {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let heard: Vec<_> = heard.into_iter().map(|h| h.join().unwrap()).collect();
+            let heard = heard.iter().filter(|h| h.is_ok()).count();
+            let asked = asked.into_iter().map(|a| a.join().unwrap());
+            assert_eq!(
+                (in_progress, first, heard, asked.filter(|a| *a).count()),
+                (crate::listener::MAX_HANDSHAKES, 0, TOGETHER, TOGETHER),
+                "in progress before the first ends, dropped meanwhile, heard, answered"
+            );
+        });
+    }
 }

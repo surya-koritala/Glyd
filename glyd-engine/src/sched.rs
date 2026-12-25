@@ -270,6 +270,11 @@ impl Think {
         self.forcing && !self.over
     }
 
+    /// The tokens of thinking the budget still has while the reply is inside it, None where nothing bounds them now.
+    pub(crate) fn left(&self) -> Option<usize> {
+        self.spec.budget.filter(|_| self.inside && !self.over && !self.forcing).map(|b| b.saturating_sub(self.thought))
+    }
+
     /// A token the reply now holds.
     pub(crate) fn saw(&mut self, tok: u32) {
         if self.over {

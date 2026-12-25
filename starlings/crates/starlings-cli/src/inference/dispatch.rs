@@ -135,6 +135,8 @@ impl Dispatch {
                 temperature: chat.temperature.ok_or(Error::Invalid)?,
                 top_p: chat.top_p.ok_or(Error::Invalid)?,
                 seed: chat.seed.ok_or(Error::Invalid)?,
+                top_k: None,
+                min_p: None,
             },
             state: SessionState::Queued,
         };

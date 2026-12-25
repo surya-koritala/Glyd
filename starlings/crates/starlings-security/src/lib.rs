@@ -27,6 +27,7 @@ mod registry;
 mod renewal;
 mod runtime;
 mod standby;
+pub mod tokens;
 pub use registry::{
     AuthorityEpoch, LinkSample, NodeStatus, NodeSummary, Notice, PendingHeartbeat, REGISTRY_TTL,
     RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView, RouteSummary,

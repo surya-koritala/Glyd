@@ -161,6 +161,8 @@ silently reapproved. The ports are fixed:
 - registry 9741, on the first machine's LAN address, and 9742 there: the requests asked at the
   other machines, which pass them ([any machine takes a request](standby.md#any-machine-takes-a-request));
 - API 9750 and UI 9751, loopback; the API is on every machine, the UI on the one that coordinates;
+- as `glyd cluster`, the coordinator's own listener is at 9749, loopback: the API at 9750 is the engine's
+  own server there ([in tokens](#a-request-in-tokens));
 - stage k at 9760 + 10k, and its data ports, one a session: from 9841 + 16k, or from 9761 + 10k in a
   setup whose first plan had one or two sessions (a later plan of fewer keeps the ports).
 
@@ -384,6 +386,24 @@ and the rows they had (`passes`, `pass_rows`).
 Every record stays a request's own: a request has its own plan, leases, grants, data connections and
 engine session on every stage, so one that fails, or whose client leaves, ends alone. The number of
 sessions is the plan's, the same on every stage (`up` asks the engine's planner for as many as fit).
+
+## A request in tokens
+
+As `glyd cluster` every machine answers the whole API of `glyd serve` with that program's own server, whose
+model is somewhere else: it reads the request, writes the prompt with the model's chat template, and asks the
+coordinator for the tokens that follow. The request goes over the channel of 9742, the coordinator's own machine's
+too, as `POST /v1/cluster/tokens` with the client's token, which the coordinator checks before it reads the body.
+
+- Both sides say the release of Glyd, the digest of the model's files, and the digest of the tokenizer, the chat
+  templates and the settings (`api::words`); one that differs is refused in words, before anything runs.
+- The prompt, the reply's tokens so far and the ends are checked against the vocabulary and the context here,
+  whatever the machine that asks has checked.
+- No stage tokenizes: the first is given the tokens (`Start`), and the coordinator streams each token's number with
+  its place in the reply. The machine that asks ends a run whose next place is not the one it waits for.
+- A run makes at most 1,024 tokens. The machine that asks goes on after them with a new run, `made` being the tokens
+  it has: the draw of token n is of (seed, n), so it is the one the first run would have made. The new run reads the
+  prompt and the reply so far again before its first token. A run whose machine was lost goes on in the same way.
+- A machine asks for 8 runs at once, the rest wait in its line for up to 60 seconds.
 
 ## Drafted decode (GLY-360)
 

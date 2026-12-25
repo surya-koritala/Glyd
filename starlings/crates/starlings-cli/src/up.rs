@@ -33,15 +33,15 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 type Result<T> = std::result::Result<T, String>;
 
 const USAGE: &str = "usage: starlings up --model DIR|HUB_NAME[:LEVEL] [--engine FILE] [--gpu-lib FILE] \
-                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1-16] [--drafts N] [--standby 2-8] [--verify-files] [--yes]\n\
+                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1-16] [--drafts N] [--standby 2-8] [--responses-store N] [--verify-files] [--yes]\n\
                      \x20      starlings join --model DIR|HUB_NAME[:LEVEL] [--engine FILE] [--gpu-lib FILE] \
-                     [--host IP] [--verify-files] [--yes]\n\
+                     [--host IP] [--responses-store N] [--verify-files] [--yes]\n\
                      LEVEL: penguin, kestrel, linnet or wren (none: the best the machines hold together)";
 /// `--sessions` of none, or of more than a stage takes together.
 const SESSIONS: &str = "glyd cluster holds 1 to 16 sessions at once (--sessions; none named: as \
@@ -82,6 +82,15 @@ fn own_front_port() -> Option<u16> {
 }
 fn chat_address() -> String {
     format!("127.0.0.1:{}", front_port())
+}
+/// Where the coordinator itself listens on its own machine: beside the API where this program
+/// answers that whole (`api::front`), and at it where not.
+fn coordinator_address() -> String {
+    if crate::api::front::whole_api() {
+        format!("127.0.0.1:{}", front_port() - 1)
+    } else {
+        chat_address()
+    }
 }
 fn ui_address() -> String {
     format!("127.0.0.1:{}", front_port() + 1)
@@ -213,6 +222,9 @@ struct Options {
     /// `--sessions` named them: a plan of the machines `up` started with holds that many.
     named: bool,
     drafts: u32,
+    /// `--responses-store`: the replies this machine keeps for the Responses API's
+    /// `previous_response_id`; none unless asked for.
+    responses: u32,
     yes: bool,
     model_files: Digest,
     /// The files `model_files` is the digest of (#1297: a mismatch names the files that differ).
@@ -247,6 +259,7 @@ impl Options {
             most: 0,
             named: false,
             drafts: 7,
+            responses: 0,
             yes: false,
             model_files: starlings_protocol::byte_digest(b"not resolved"),
             assets: Default::default(),
@@ -299,6 +312,7 @@ impl Options {
                     }
                 }
                 "--drafts" => options.drafts = number()?,
+                "--responses-store" => options.responses = number()?,
                 _ => return Err(USAGE.into()),
             }
         }
@@ -3159,10 +3173,12 @@ impl Cluster {
             "plan_digest",
         )
         .map_err(|e| format!("{e:?}"))?;
+        // (a machine that answers the whole API asks its coordinator as the others do, its own too)
+        let whole = crate::api::front::whole_api();
         let pipeline = PipelineRoute {
             version: Version,
-            listen: chat_address().parse().map_err(|_| "chat address")?,
-            members: (stages > 1 && self.o.machines > 1).then(|| {
+            listen: coordinator_address().parse().map_err(|_| "chat address")?,
+            members: (whole || stages > 1 && self.o.machines > 1).then(|| {
                 let place = self.saved.me as usize;
                 members_at((self.saved.host, coordinator_port(place)).into())
             }),
@@ -3193,6 +3209,9 @@ impl Cluster {
                     .to_vec()
                 })
                 .collect(),
+            front: whole
+                .then(|| crate::api::words::held_to(&o.model, o.context))
+                .transpose()?,
         };
         Ok(Records {
             locals,
@@ -3418,9 +3437,9 @@ impl Cluster {
                     .any(|n| !view.get(n).is_some_and(|s| s.online))
             })
     }
-    /// Said once, when the cluster first serves: where, and a one-hour token for API clients on
-    /// this machine (the UI holds its own).
-    fn announce(&self) -> Result<()> {
+    /// A new key for API clients on this machine (the UI holds its own), in a file of the owner's
+    /// alone. `keep_key` keeps it good.
+    fn new_key(&self) -> Result<()> {
         let coordinator = &self.coordinator();
         let manifest = &self.saved.manifest;
         let token = coordinator.join("token.json");
@@ -3437,16 +3456,92 @@ impl Cluster {
                 "token",
                 self.saved.nodes.last().ok_or("no client")?,
                 &scopes.to_string_lossy(),
-                "3600",
+                &key_seconds().to_string(),
                 &token.to_string_lossy(),
             ],
         )?;
-        println!("READY: open {}", ui_link(coordinator));
-        println!(
-            "  API: http://{}/v1/chat/completions, model {manifest}",
-            chat_address()
+        if crate::api::front::whole_api() {
+            // (the token as a client's setting takes it, in a file of the owner's alone)
+            let own = private(coordinator)?;
+            let key = starlings_security::ClientToken::load(&own, "token.json")
+                .map_err(|e| format!("token.json: {e:?}"))?
+                .bearer();
+            own.write_atomic_durable("api-key", key.as_bytes())
+                .map_err(|e| format!("api-key: {e:?}"))?;
+        }
+        Ok(())
+    }
+    /// The file the key is in.
+    fn key_file(&self) -> PathBuf {
+        let name = match crate::api::front::whole_api() {
+            true => "api-key",
+            false => "token.json",
+        };
+        self.coordinator().join(name)
+    }
+    /// Makes the key good for another hour, each time a third of it is over.
+    fn keep_key(&self, key: &mut Key) {
+        let now = SystemTime::now();
+        if !key.due(now) {
+            return;
+        }
+        let coordinator = &self.coordinator();
+        let token = coordinator.join("token.json");
+        let renewed = cli(
+            coordinator,
+            &[
+                "cluster",
+                "renew-token",
+                &token.to_string_lossy(),
+                &key_seconds().to_string(),
+            ],
         );
-        println!("  bearer token for the API (one hour): {}", token.display());
+        let file = self.key_file();
+        match key.after(renewed.err().as_deref(), now) {
+            After::Good => {}
+            After::Again => match self.new_key() {
+                Ok(()) => {
+                    *key = Key::new(now);
+                    println!(
+                        "The API's key ended while this computer slept: a new one is in {}",
+                        file.display()
+                    );
+                }
+                Err(e) => println!("The API's key has ended, and there is no new one: {e}"),
+            },
+            After::Taken => println!(
+                "The API's key was taken back, and it is not renewed. `up` writes a new one to {} \
+                 when it starts.",
+                file.display()
+            ),
+        }
+    }
+    /// Said once, when the cluster first serves: where, and the key.
+    fn announce(&self) -> Result<()> {
+        self.new_key()?;
+        let coordinator = &self.coordinator();
+        println!("READY: open {}", ui_link(coordinator));
+        if crate::api::front::whole_api() {
+            println!(
+                "  API: http://{}/v1 (OpenAI's and Anthropic's; Ollama's at /api), model {}",
+                chat_address(),
+                crate::api::words::name(&self.o.model)
+            );
+            println!(
+                "  its key (good while the cluster runs here): {}",
+                self.key_file().display()
+            );
+        } else {
+            println!(
+                "  API: http://{}/v1/chat/completions, model {}",
+                chat_address(),
+                self.saved.manifest
+            );
+            println!(
+                "  bearer token for the API (good while the cluster runs here): {}",
+                self.key_file().display()
+            );
+        }
         println!("Ctrl-C stops everything.");
         Ok(())
     }
@@ -3673,6 +3768,26 @@ impl Cluster {
         fs::remove_file(self.state.join("up.json")).map_err(|e| e.to_string())?;
         Ok((joined, stage))
     }
+    /// The cluster's whole API on this machine, asked of its own coordinator until what is
+    /// returned is dropped; nothing where the coordinator answers it itself.
+    fn front(&self) -> Option<crate::api::front::Places> {
+        if !crate::api::front::whole_api() {
+            return None;
+        }
+        let here = coordinator_port(self.saved.me as usize);
+        let site = crate::api::front::Site {
+            worker: &self.local.first()?.0,
+            dir: &self.o.model,
+            model: &self.saved.manifest,
+            context: self.o.context,
+            responses: self.o.responses,
+            listen: chat_address().parse().ok()?,
+        };
+        let places = vec![members_at((self.saved.host, here).into())];
+        crate::api::front::open(&site, places)
+            .inspect_err(|e| println!("The cluster's API is not on this machine: {e}"))
+            .ok()
+    }
     /// (#200) While the cluster serves: its daemons are kept running, each stage's standing is
     /// said as it changes, and where a machine is lost the ones left are planned again.
     /// False at a stop, true where another machine coordinates (#582).
@@ -3684,7 +3799,10 @@ impl Cluster {
         mut roll: Roll,
     ) -> Result<bool> {
         let coordinator = self.coordinator();
+        let _here = self.front();
         let (mut announced, mut serves) = (ready, ready);
+        // (`announce` wrote it a moment ago)
+        let mut key = Key::new(SystemTime::now());
         let mut health = Health::new(self.stages());
         let mut holds = false;
         loop {
@@ -3719,8 +3837,12 @@ impl Cluster {
                     println!("READY again.");
                 } else {
                     self.announce()?;
+                    key = Key::new(SystemTime::now());
                     announced = true;
                 }
+            }
+            if announced {
+                self.keep_key(&mut key);
             }
             roll.seen(&online(&view, &self.saved.roster), now);
             let Some(set) = roll.next(&self.serving(), now) else {
@@ -3760,6 +3882,7 @@ impl Cluster {
                 Ok(()) if announced => println!("READY again."),
                 Ok(()) => {
                     self.announce()?;
+                    key = Key::new(SystemTime::now());
                     announced = true;
                 }
                 Err(e) => println!("NOT READY: {e}"),
@@ -3905,6 +4028,76 @@ const HEALTH_EVERY: Duration = Duration::from_secs(5);
 /// alone can miss a stage between two heartbeats (a new registry epoch withdraws every stage's
 /// standing until its next heartbeat, #1297).
 const HEALTH_MISSES: u32 = 3;
+
+/// How long the API's key is good from each renewal: the longest a token may be. One that is
+/// found after the cluster has ended opens nothing for longer than that.
+const KEY_SECONDS: u32 = 3600;
+fn key_seconds() -> u32 {
+    #[cfg(feature = "test-backend")]
+    if let Some(seconds) = std::env::var("STARLINGS_TEST_KEY_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return seconds;
+    }
+    KEY_SECONDS
+}
+
+/// When the API's key was last made good for `key_seconds`, by the clock of the wall: the other
+/// one stands still while a computer sleeps, and the key's end does not.
+struct Key {
+    renewed: SystemTime,
+    tried: SystemTime,
+    taken: bool,
+}
+#[derive(Debug, PartialEq)]
+enum After {
+    /// Renewed, or to be tried again while it is still good.
+    Good,
+    /// It has ended: a new one is written.
+    Again,
+    /// The operator took it back: that holds, and is said once.
+    Taken,
+}
+impl Key {
+    fn new(now: SystemTime) -> Self {
+        Self {
+            renewed: now,
+            tried: now,
+            taken: false,
+        }
+    }
+    /// Whether it is renewed now: a third of its time has gone since the last renewal, or the
+    /// clock was set back; one that failed is tried again after a tenth.
+    fn due(&self, now: SystemTime) -> bool {
+        let whole = Duration::from_secs(key_seconds().into());
+        let past =
+            |since: SystemTime, least| now.duration_since(since).map_or(true, |d| d >= least);
+        #[cfg(feature = "test-backend")]
+        if std::env::var_os("STARLINGS_TEST_KEY_ENDS").is_some() {
+            return false;
+        }
+        !self.taken && past(self.renewed, whole / 3) && past(self.tried, whole / 10)
+    }
+    /// What follows a renewal, or its error.
+    fn after(&mut self, error: Option<&str>, now: SystemTime) -> After {
+        self.tried = now;
+        let whole = Duration::from_secs(key_seconds().into());
+        match error {
+            None => {
+                self.renewed = now;
+                After::Good
+            }
+            Some(_) if now.duration_since(self.renewed).is_ok_and(|d| d >= whole) => After::Again,
+            Some(e) if e.contains("SECURITY_Denied") => {
+                self.taken = true;
+                After::Taken
+            }
+            // (the daemon is busy or starts again: the key is good meanwhile)
+            Some(_) => After::Good,
+        }
+    }
+}
 
 /// Each stage's standing as the views of the registry gave it, and what to say when it changes.
 struct Health {
@@ -4455,7 +4648,7 @@ impl Joined {
         self.state.join("coordinator")
     }
     /// The cluster's API on this machine, while it does not coordinate.
-    fn door(&self, saved: &SavedJoin) -> Option<Door> {
+    fn door(&self, saved: &SavedJoin) -> Option<Box<dyn std::any::Any>> {
         let mut coordinators = saved.coordinators.clone();
         if coordinators.is_empty() {
             coordinators.push((self.first, registry_port()).into());
@@ -4466,6 +4659,31 @@ impl Joined {
         if own_front_port().is_none() && coordinators.iter().any(shares) {
             return None;
         }
+        if crate::api::front::whole_api() {
+            let places = coordinators.into_iter().map(members_at).collect();
+            let site = crate::api::front::Site {
+                worker: &self.worker,
+                dir: &self.o.model,
+                model: &saved.manifest,
+                context: saved.context,
+                responses: self.o.responses,
+                listen: chat_address().parse().ok()?,
+            };
+            return match crate::api::front::open(&site, places) {
+                Ok(places) => {
+                    println!(
+                        "The cluster's API is on this machine too, at http://{}/v1: the machine \
+                         that coordinates runs each request.",
+                        chat_address()
+                    );
+                    Some(Box::new(places))
+                }
+                Err(e) => {
+                    println!("The cluster's API is not on this machine: {e}");
+                    None
+                }
+            };
+        }
         match Door::open(&self.worker, &coordinators) {
             Ok(door) => {
                 println!(
@@ -4473,7 +4691,7 @@ impl Joined {
                      each request is passed to the machine that coordinates.",
                     chat_address()
                 );
-                Some(door)
+                Some(Box::new(door))
             }
             Err(e) => {
                 println!("The cluster's API is not on this machine: {e}");
@@ -4781,6 +4999,34 @@ mod tests {
         assert_eq!(crate::stage::reach_profile(&[]), "glyd-reach:ok");
     }
     use super::*;
+
+    /// The key is renewed each third of its hour, again soon where the daemon was busy, by the
+    /// wall's clock through a sleep, and never against the operator who took it back.
+    #[test]
+    fn the_key_is_kept_good_and_a_revoked_one_is_left_alone() {
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
+        let mut key = Key::new(at(0));
+        assert!(!key.due(at(0)) && !key.due(at(19)) && key.due(at(20)));
+        assert_eq!(key.after(None, at(20)), After::Good);
+        assert!(!key.due(at(39)) && key.due(at(40)));
+        // busy: it is good for 40 minutes more, and asked for again after six
+        let busy = Some("glyd cluster renew-token: SECURITY_Busy: operation refused");
+        assert_eq!(key.after(busy, at(40)), After::Good);
+        assert!(!key.due(at(45)) && key.due(at(46)));
+        assert_eq!(key.after(None, at(46)), After::Good);
+        assert!(!key.due(at(65)) && key.due(at(66)));
+        // the computer slept: whatever the daemon says of a key that has ended, a new one is made
+        let denied = Some("glyd cluster renew-token: SECURITY_Denied: operation refused");
+        assert!(key.due(at(300)));
+        assert_eq!(key.after(denied, at(300)), After::Again);
+        // the clock was set back
+        assert!(Key::new(at(100)).due(at(0)));
+        // taken back while it was good: said once, and never asked for again
+        let mut key = Key::new(at(0));
+        assert_eq!(key.after(denied, at(20)), After::Taken);
+        assert!(!key.due(at(40)) && !key.due(at(4000)));
+    }
     /// #200: when the machines are planned again, and with which: without one that has been out
     /// long enough, and with any lost before that answers again; with one that is back, once it
     /// has been a while and the last plan is old enough; never the same refused set twice.
@@ -4998,6 +5244,7 @@ mod tests {
             most: 1,
             named: true,
             drafts: 7,
+            responses: 0,
             yes: true,
             model_files: starlings_protocol::byte_digest(b"checkpoint"),
             assets: Default::default(),

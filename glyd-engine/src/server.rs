@@ -25,6 +25,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod adapters;
+/// The front end for a model that runs on a cluster (src/server/afar.rs).
+pub mod afar;
 mod anthropic;
 /// A request's body sent in chunks (src/server/chunked.rs), which the service reads too.
 pub(crate) mod chunked;
@@ -236,6 +238,8 @@ pub enum Job {
     Term { messages: Vec<Message>, request: Request, out: Sender<Piece>, abort: Arc<AtomicBool> },
     /// A sequence for the scheduler (what a request's thread sends: `Remote`).
     Seq(Submit),
+    /// A sequence for the cluster the model runs on, with its request's bearer token (src/server/afar.rs).
+    Afar(Submit, Arc<str>),
     /// An embedding request's inputs, run on the engine's thread between the scheduler's rounds (`Sched::embed`).
     Embed(crate::sched::Embed),
     /// A page's route picked by the model's router on the engine's thread, between the scheduler's rounds (`Sched::look_page`), before its prompt is made.
@@ -1058,6 +1062,7 @@ fn error_body(msg: &str, code: u16) -> String {
         _ if msg.contains("maximum context length") => "context_length_exceeded",
         _ => "",
     };
+    let slug = afar::code_of(msg).unwrap_or(slug);
     let slug = if slug.is_empty() { "null".to_string() } else { jstr(slug) };
     format!("{{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"param\":null,\"code\":{slug}}}}}", jstr(msg))
 }
@@ -1082,7 +1087,7 @@ pub(crate) fn retry_headers(cors: &str, code: u16, msg: &str) -> String {
         return cors.to_string();
     }
     let memory = msg == crate::sched::MEMORY_TAKEN || msg.contains("out of memory");
-    format!("{cors}Retry-After: {}\r\n", if memory { 5 } else { 1 })
+    format!("{cors}Retry-After: {}\r\n", afar::after_of(msg).unwrap_or(if memory { 5 } else { 1 }))
 }
 
 /// The server runs alone (qwenserve, and `glyd serve` of a mode of the same model's published packs): `tool_choice: "none"` keeps the tools out of the prompt (the model would write calls that are not read), and a call
@@ -3958,7 +3963,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     if let Some(msg) = failure {
         eprintln!("glyd: a request failed: {msg}");
         return if started {
-            let _ = sse(s, &format!("{{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}", jstr(&msg)));
+            let code = afar::code_of(&msg).map_or(String::new(), |c| format!(",\"code\":{}", jstr(c)));
+            let _ = sse(s, &format!("{{\"error\":{{\"message\":{},\"type\":\"server_error\"{code}}}}}", jstr(&msg)));
             let _ = sse(s, "[DONE]");
             let _ = s.write_all(b"0\r\n\r\n");
         } else if fault != 400 {
@@ -5418,6 +5424,11 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET" | "HEAD", "/ready") if life.leaving() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"draining\"}"),
         // (the step watchdog fired: the server is ending, for its supervisor to start it again)
         ("GET" | "HEAD", "/ready") if ctx.rt.watch.fired() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"stuck\"}"),
+        ("GET" | "HEAD", "/ready") if ctx.rt.afar.get().is_some() => {
+            if let Some(front) = ctx.rt.afar.get() {
+                afar::ready(front, &mut *s, &cors)
+            }
+        }
         ("GET" | "HEAD", "/ready") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ready\"}"),
         // (KServe's v2 protocol, as TGI's kserve build has it: the server live, and ready (a false is 400, as the protocol has it; the body empty), and its metadata)
         ("GET", "/v2/health/live") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
@@ -6233,7 +6244,7 @@ impl Remote {
         crate::otel::adopt(&abort);
         let no_images = images.is_empty();
         self.tx
-            .send(Job::Seq(Submit {
+            .send(afar::job(Submit {
                 prompt: prompt.to_vec(),
                 reply: o.clone(),
                 out,
@@ -6335,7 +6346,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
     match job {
         Job::Http { s, req, chat, id } => spawn_handler(s, media_client(&req), move |s| {
             crate::otel::with_caller(Some(traced(&req, id)), || {
-                as_caller(req.auth.as_deref(), || match req.path.split('?').next() {
+                afar::as_client(&sh, &req, || match req.path.split('?').next() {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
                     Some(GENERATE) => generate::handle(&sh, &tx, s, &req),
                     Some(p) if renders(p) => generate::render(&sh, &tx, s, &req, p),
@@ -6369,11 +6380,11 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
             })
         }),
         Job::Messages { s, req, count, id } => spawn_handler(s, media_client(&req), move |s| {
-            crate::otel::with_caller(Some(traced(&req, id)), || as_caller(req.auth.as_deref(), || anthropic::handle(&sh, &tx, s, &req, count)))
+            crate::otel::with_caller(Some(traced(&req, id)), || afar::as_client(&sh, &req, || anthropic::handle(&sh, &tx, s, &req, count)))
         }),
         Job::Api { s, req, kind, id } => spawn_handler(s, media_client(&req), move |s| {
             crate::otel::with_caller(Some(traced(&req, id)), || {
-                as_caller(req.auth.as_deref(), || match kind {
+                afar::as_client(&sh, &req, || match kind {
                     Endpoint::Responses => responses::handle(&sh, &tx, s, &req),
                     Endpoint::Ollama => ollama::handle(&sh, &tx, s, &req),
                 })

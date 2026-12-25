@@ -85,6 +85,8 @@ pub struct Context {
     /// The users' requests this server has accepted and not yet answered (a request that generates: `server::dispatch`'s `generating`), from the
     /// moment it is accepted, before its first step: what the self-benchmark yields to (#1287).
     pub users: Arc<std::sync::atomic::AtomicUsize>,
+    /// Where the replies' tokens are made, for a server whose model runs on a cluster (src/server/afar.rs); unset: the scheduler's.
+    pub afar: OnceLock<crate::server::afar::Front>,
 }
 
 /// A page's route picked by the model's router (`sched::ModelStep::look`), asked from a request's thread: done when it returns.
@@ -316,6 +318,7 @@ impl Context {
             look: OnceLock::new(),
             watch: Default::default(),
             users: Default::default(),
+            afar: OnceLock::new(),
         })
     }
 

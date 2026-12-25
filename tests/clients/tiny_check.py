@@ -5,7 +5,9 @@ are valid (checked against the schema, its required keys too), through the OpenA
 (on chat completions and on Responses) and LlamaIndex's FunctionAgent (a forced call, its result, and the model's reply).
 
     pip install openai anthropic ollama requests jsonschema langchain-openai langchain-anthropic langchain-ollama openai-agents llama-index-llms-openai-like
-    python3 tests/clients/tiny_check.py http://127.0.0.1:8238 [--seed N] [--only NAME]
+    python3 tests/clients/tiny_check.py http://127.0.0.1:8238 [--seed N] [--only NAME] [--key-file FILE] [--cluster]
+
+`--cluster`: the server is a machine of a cluster (`glyd cluster`, its key in `api-key`), which holds no reply to a form yet: each check of a schema or of a forced call is that it is refused in words.
 
 Every check prints PASS or FAIL; the exit status is the number of failures.
 """
@@ -48,6 +50,7 @@ NOTHINK = {"chat_template_kwargs": {"enable_thinking": False}}
 SEED = 17
 CALL_TOKENS = 1500
 only = []
+cluster = []
 failures = []
 
 
@@ -62,6 +65,24 @@ def check(fn):
         print(f"FAIL {fn.__name__}")
         traceback.print_exc()
     return fn
+
+
+def held(fn):
+    """`check` of what a grammar holds: on a cluster, that it is refused, naming the reason."""
+    if not cluster:
+        return check(fn)
+
+    def refused():
+        try:
+            fn()
+        except Exception as e:
+            if "is not supported by a cluster yet" in str(e):
+                return
+            raise
+        raise AssertionError("answered")
+
+    refused.__name__ = fn.__name__ + "_or_refused"
+    return check(refused)
 
 
 def valid(doc, schema=SCHEMA):
@@ -145,11 +166,20 @@ def main():
     ap.add_argument("base")
     ap.add_argument("--seed", type=int, default=SEED, help="the seed of every forced call")
     ap.add_argument("--only", action="append", default=[], help="run only the checks whose name holds this (again for more)")
+    ap.add_argument("--key-file", help="the server's key")
+    ap.add_argument("--cluster", action="store_true", help="the server is a machine of a cluster")
     a = ap.parse_args()
     SEED = a.seed
+    key = "none"
+    if a.key_file:
+        with open(a.key_file) as f:
+            key = f.read().strip()
+    bearer = {"Authorization": f"Bearer {key}"}
+    if a.cluster:
+        cluster.append(True)
     only.extend(a.only)
     base = a.base.rstrip("/")
-    c = OpenAI(base_url=base + "/v1", api_key="none", max_retries=0, timeout=300)
+    c = OpenAI(base_url=base + "/v1", api_key=key, max_retries=0, timeout=300)
     model = c.models.list().data[0].id
     ask = [{"role": "user", "content": "What is the weather in Paris?"}]
 
@@ -204,7 +234,7 @@ def main():
         assert q() == q()
 
     # ---- OpenAI: what a grammar holds ----
-    @check
+    @held
     def openai_json_schema_is_valid():
         for stream in (False, True):
             r = c.chat.completions.create(model=model, messages=ask, max_tokens=200, temperature=1.0, extra_body=NOTHINK, stream=stream,
@@ -212,7 +242,7 @@ def main():
             text = "".join(x.choices[0].delta.content or "" for x in r if x.choices) if stream else r.choices[0].message.content
             valid(json.loads(text))
 
-    @check
+    @held
     def openai_json_object_is_json():
         r = c.chat.completions.create(model=model, messages=ask, max_tokens=200, temperature=1.0, extra_body=NOTHINK, response_format={"type": "json_object"})
         # (free strings are as long as the weights make them: a document is whole where the reply ended, else it was cut at its length)
@@ -221,7 +251,7 @@ def main():
         else:
             assert r.choices[0].finish_reason == "length" and r.choices[0].message.content.lstrip().startswith("{")
 
-    @check
+    @held
     def openai_forced_tool_calls_are_valid():
         for choice, names in (({"type": "function", "function": {"name": "get_weather"}}, ["get_weather"]), ("required", ["get_weather", "get_time"])):
             r = c.chat.completions.create(model=model, messages=ask, tools=[TOOL, OTHER], tool_choice=choice, max_tokens=CALL_TOKENS, temperature=1.0, seed=SEED, extra_body=NOTHINK)
@@ -238,7 +268,7 @@ def main():
         assert name == "get_weather"
         valid_call(json.loads(args), TOOL_SCHEMA)
 
-    @check
+    @held
     def openai_streamed_call_is_one_entry_a_chunk():
         # (#1006: a chunk's `tool_calls` has one entry for each call, as OpenAI and vLLM stream it: a call's start and the arguments the same chunk carries are one entry,
         # since LlamaIndex reads a chunk's first entry alone. `stream_interval` 64 makes each chunk carry the tokens of many steps, the start among them: the call is
@@ -246,7 +276,9 @@ def main():
         body = {"model": model, "messages": ask, "tools": [TOOL], "tool_choice": "required", "max_tokens": CALL_TOKENS, "temperature": 1.0, "seed": SEED, "stream": True,
                 "stream_interval": 64, **NOTHINK}
         entries, args = [], ""
-        with httpx.stream("POST", base + "/v1/chat/completions", json=body, timeout=300) as r:
+        with httpx.stream("POST", base + "/v1/chat/completions", json=body, headers=bearer, timeout=300) as r:
+            if r.status_code != 200:
+                raise AssertionError(r.read().decode())
             for line in r.iter_lines():
                 if not line.startswith("data: ") or line == "data: [DONE]":
                     continue
@@ -267,7 +299,7 @@ def main():
         assert r.usage.prompt_tokens > 20
 
     # ---- OpenAI: Responses ----
-    @check
+    @held
     def responses_shapes_and_forced_call():
         r = c.responses.create(model=model, input="Hi", max_output_tokens=16, reasoning={"effort": "none"})
         assert r.object == "response" and r.status in ("completed", "incomplete") and r.output and r.usage.total_tokens == r.usage.input_tokens + r.usage.output_tokens
@@ -305,7 +337,7 @@ def main():
             try:
                 f()
                 raise AssertionError("another key found a response")
-            except openai.NotFoundError:
+            except openai.AuthenticationError if cluster else openai.NotFoundError:
                 pass
         assert c.responses.retrieve(r.id).id == r.id
 
@@ -319,7 +351,7 @@ def main():
                 assert e.body["type"] == "invalid_request_error", e.body
 
     # ---- Anthropic ----
-    ac = anthropic.Anthropic(base_url=base, api_key="none", max_retries=0, timeout=300)
+    ac = anthropic.Anthropic(base_url=base, api_key=key, max_retries=0, timeout=300)
     ATOOL = {"name": "get_weather", "description": "Get the weather", "input_schema": TOOL_SCHEMA}
 
     @check
@@ -333,7 +365,7 @@ def main():
         assert final.usage.output_tokens > 0
         assert ac.messages.count_tokens(model="claude-sonnet-5-5", messages=ask, tools=[ATOOL]).input_tokens > 10
 
-    @check
+    @held
     def anthropic_forced_tool_use_is_valid():
         # (the Messages API has no seed: greedy decoding writes the same call every time)
         r = ac.messages.create(model="claude-sonnet-5-5", max_tokens=CALL_TOKENS, messages=ask, tools=[ATOOL], tool_choice={"type": "tool", "name": "get_weather"}, extra_body={"temperature": 0})
@@ -363,7 +395,7 @@ def main():
             assert e.body["error"]["type"] == "invalid_request_error", e.body
 
     # ---- Ollama ----
-    oc = ollama.Client(host=base)
+    oc = ollama.Client(host=base, headers=bearer)
 
     @check
     def ollama_chat_generate_and_names():
@@ -375,10 +407,10 @@ def main():
         assert r.done and r.eval_count > 0
         m = oc.list().models[0]
         assert oc.show(m.model).details is not None and oc.ps().models[0].model == m.model
-        r = requests.post(base + "/api/embed", json={"model": "m", "input": "x"})
+        r = requests.post(base + "/api/embed", json={"model": "m", "input": "x"}, headers=bearer)
         assert r.status_code == 400 and "not an embedding model" in r.json()["error"], r.text
 
-    @check
+    @held
     def ollama_format_schema_is_valid():
         r = oc.chat(model="m", messages=ask, format=SCHEMA, options={"num_predict": 200, "temperature": 1.0}, think=False)
         valid(json.loads(r.message.content))
@@ -388,12 +420,12 @@ def main():
     from langchain_ollama import ChatOllama
     from langchain_openai import ChatOpenAI
 
-    @check
+    @held
     def langchain_chat_models_and_forced_tools():
         models = [
-            ChatOpenAI(base_url=base + "/v1", api_key="none", model="m", max_tokens=300, max_retries=0, extra_body=NOTHINK),
-            ChatAnthropic(base_url=base, api_key="none", model="claude-sonnet-5-5", max_tokens=300, max_retries=0),
-            ChatOllama(base_url=base, model="m", num_predict=300, reasoning=False),
+            ChatOpenAI(base_url=base + "/v1", api_key=key, model="m", max_tokens=300, max_retries=0, extra_body=NOTHINK),
+            ChatAnthropic(base_url=base, api_key=key, model="claude-sonnet-5-5", max_tokens=300, max_retries=0),
+            ChatOllama(base_url=base, model="m", num_predict=300, reasoning=False, client_kwargs={"headers": bearer}),
         ]
         # (each chat model gets a reply; random weights may write only markup the reader holds back, so its text can be empty)
         for m in models:
@@ -403,9 +435,9 @@ def main():
         # days: int`, which any string and any whole number satisfy, so random weights that write a city fail a check against TOOL_SCHEMA.
         # The budget and the seed are a forced call's, as above)
         forced = [
-            ChatOpenAI(base_url=base + "/v1", api_key="none", model="m", max_tokens=CALL_TOKENS, temperature=1.0, seed=SEED, max_retries=0, extra_body=NOTHINK).bind_tools([TOOL], tool_choice="get_weather"),
+            ChatOpenAI(base_url=base + "/v1", api_key=key, model="m", max_tokens=CALL_TOKENS, temperature=1.0, seed=SEED, max_retries=0, extra_body=NOTHINK).bind_tools([TOOL], tool_choice="get_weather"),
             # (ChatAnthropic refuses a `temperature` for a model name like this one, so it goes in the request's own body)
-            ChatAnthropic(base_url=base, api_key="none", model="claude-sonnet-5-5", max_tokens=CALL_TOKENS, max_retries=0).bind_tools([TOOL], tool_choice={"type": "tool", "name": "get_weather"}, extra_body={"temperature": 0}),
+            ChatAnthropic(base_url=base, api_key=key, model="claude-sonnet-5-5", max_tokens=CALL_TOKENS, max_retries=0).bind_tools([TOOL], tool_choice={"type": "tool", "name": "get_weather"}, extra_body={"temperature": 0}),
         ]
         for m in forced:
             call = m.invoke("What is the weather in Paris?").tool_calls[0]
@@ -441,7 +473,7 @@ def main():
 
         # (a tool of its schema as it is, not the one the SDK makes strict: `strict_json_schema` adds every property to `required` and `additionalProperties: false` to the schema)
         tool = FunctionTool(name="get_weather", description="Get the weather", params_json_schema=TOOL_SCHEMA, on_invoke_tool=get_weather, strict_json_schema=False)
-        client = AsyncOpenAI(base_url=base + "/v1", api_key="none", max_retries=0, timeout=300, http_client=wire.async_client())
+        client = AsyncOpenAI(base_url=base + "/v1", api_key=key, max_retries=0, timeout=300, http_client=wire.async_client())
         if api == "chat":
             model_ = OpenAIChatCompletionsModel(model="m", openai_client=client)
             extra = {"extra_body": {**NOTHINK, "seed": SEED}}
@@ -460,11 +492,11 @@ def main():
             assert api == "responses" and "max_output_tokens" in str(e), e
         round_trip(wire, calls)
 
-    @check
+    @held
     def agents_sdk_chat_completions_forced_call_round_trip():
         agents_sdk("chat")
 
-    @check
+    @held
     def agents_sdk_responses_forced_call_round_trip():
         agents_sdk("responses")
 
@@ -493,7 +525,7 @@ def main():
             return "18 C"
 
         tool = FunctionTool.from_defaults(fn=get_weather, name="get_weather", description="Get the weather", fn_schema=Weather)
-        llm = OpenAILike(model="m", api_base=base + "/v1", api_key="none", is_chat_model=True, is_function_calling_model=True, temperature=1.0, max_tokens=CALL_TOKENS, max_retries=0, timeout=300,
+        llm = OpenAILike(model="m", api_base=base + "/v1", api_key=key, is_chat_model=True, is_function_calling_model=True, temperature=1.0, max_tokens=CALL_TOKENS, max_retries=0, timeout=300,
                          additional_kwargs={"seed": SEED, "extra_body": NOTHINK}, http_client=wire.sync_client(), async_http_client=wire.async_client())
         agent = FunctionAgent(tools=[tool], llm=llm, initial_tool_choice="get_weather", streaming=streaming)
 
@@ -504,7 +536,7 @@ def main():
         assert isinstance(str(result), str)
         round_trip(wire, calls)
 
-    @check
+    @held
     def llamaindex_streamed_required_call_in_long_chunks():
         # (#1006: LlamaIndex joins a streamed call from the first entry of each chunk's `tool_calls`; with `stream_interval` 64 the call's start and its arguments come in
         # one chunk, which it read as the start alone where the server sent them as two entries)
@@ -528,7 +560,7 @@ def main():
             return "18 C"
 
         tool = FunctionTool.from_defaults(fn=get_weather, name="get_weather", description="Get the weather", fn_schema=Weather)
-        llm = OpenAILike(model="m", api_base=base + "/v1", api_key="none", is_chat_model=True, is_function_calling_model=True, temperature=1.0, max_tokens=CALL_TOKENS, max_retries=0, timeout=300,
+        llm = OpenAILike(model="m", api_base=base + "/v1", api_key=key, is_chat_model=True, is_function_calling_model=True, temperature=1.0, max_tokens=CALL_TOKENS, max_retries=0, timeout=300,
                          additional_kwargs={"seed": SEED, "extra_body": {**NOTHINK, "stream_interval": 64}})
 
         async def run():
@@ -544,11 +576,11 @@ def main():
         print(f"     the call: {calls[0].tool_name}({raw})")
         valid_call(json.loads(raw), TOOL_SCHEMA)
 
-    @check
+    @held
     def llamaindex_function_agent_forced_call_round_trip():
         llamaindex(False)
 
-    @check
+    @held
     def llamaindex_function_agent_streamed_forced_call_round_trip():
         llamaindex(True)
 

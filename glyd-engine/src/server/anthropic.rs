@@ -376,6 +376,12 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         let (tok, pace) = (&sh.tok, api.pace());
         sc.spawn(move || drive(0, h, Choice::new(cfg), tok, pace, out_tx, None, &[]));
         if api.stream {
+            let mut early = super::afar::at_first(&sh.rt, &out_rx);
+            if let Some(Out::Failed(e, status)) = &early {
+                eprintln!("glyd: a request failed: {e}");
+                tracked.failed(e);
+                return fail(s, cors, *status, e);
+            }
             let more = super::stream_headers(req, n_in);
             let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{cors}{more}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
             let mut ok = s.write_all(head.as_bytes()).is_ok()
@@ -388,7 +394,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 ok &= blocks.begin(s, Open::Thinking, "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}");
             }
             while ok {
-                match out_rx.recv_timeout(WAIT_TICK) {
+                match early.take().map_or_else(|| out_rx.recv_timeout(WAIT_TICK), Ok) {
                     // (waiting for its turn or its prompt: a ping, as Anthropic's API sends them, and a look at the client)
                     Err(RecvTimeoutError::Timeout) => ok = event(s, "ping", "") && !client_gone(s),
                     // (how far the prompt is read, where the request asked: an event of its own, which a client that does not know it passes over as a ping)

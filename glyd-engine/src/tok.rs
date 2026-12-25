@@ -146,6 +146,15 @@ impl Tok {
         out
     }
 
+    /// Every token a reply ends at: the model's own (its config's and its tokenizer's) and the chat template's end of a turn (`turn_ends`), each once.
+    pub fn ends(&self, chat: Option<&crate::chat::Chat>) -> Vec<u32> {
+        let mut out = self.ends.clone();
+        out.extend(self.turn_ends(chat));
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// The token grammars are compiled against: the byte strings of the tokenizer's tokens, as wide as the model's rows of logits (`vocab`: the padding after the tokenizer's tokens is never chosen), and the end
     /// tokens. Made once.
     pub fn grammars(&self, vocab: usize) -> std::result::Result<std::sync::Arc<crate::constrain::Grammars>, String> {

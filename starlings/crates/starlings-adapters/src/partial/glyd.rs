@@ -683,8 +683,9 @@ impl<R: Read, W: Write> Worker<R, W> {
         self.begin_session_after(owner, prompt, output, sampling, 0)
     }
     /// `begin_session` of a request that goes on after a stage was lost (#200): the last `made` of
-    /// its `prompt` tokens are its answer's so far. The bounds hold for the request as a whole,
-    /// and each draw is the one an unbroken session makes at that token.
+    /// its `prompt` tokens are its answer's so far. The approved context bounds the two together,
+    /// the approved output this run of it, and each draw is the one an unbroken session makes at
+    /// that token.
     pub fn begin_session_after(
         &mut self,
         owner: DataScope,
@@ -699,16 +700,14 @@ impl<R: Read, W: Write> Worker<R, W> {
             !self.approval.last
                 || !(0.0..=2.0).contains(&s.temperature)
                 || !(s.top_p > 0.0 && s.top_p <= 1.0)
+                || s.min_p.is_some_and(|p| !(0.0..=1.0).contains(&p))
         }) {
             return Err(Error::Invalid);
         }
         let workload = &self.approval.boundary.key.workload;
         if prompt <= made
             || output == 0
-            || prompt - made > workload.prompt_tokens.get()
-            || made
-                .checked_add(output)
-                .is_none_or(|n| n > workload.output_tokens.get())
+            || output > workload.output_tokens.get()
             || prompt
                 .checked_add(output)
                 .is_none_or(|n| n > workload.context_tokens.get())
@@ -988,8 +987,16 @@ impl<R: Read, W: Write> Worker<R, W> {
     /// `step` is the answer's tokens before this one: 0 right after the prompt.
     fn sampling(session: &Session, end: u32) -> Option<Value> {
         let s = session.sampling.as_ref()?;
-        Some(json!({"temperature": s.temperature, "top_p": s.top_p,
-            "seed": s.seed.get(), "step": session.made + end - session.prompt}))
+        let mut sampling = json!({"temperature": s.temperature, "top_p": s.top_p,
+            "seed": s.seed.get(), "step": session.made + end - session.prompt});
+        // (a field not sent is the model's own: its generation_config.json's)
+        if let Some(k) = s.top_k {
+            sampling["top_k"] = k.get().into();
+        }
+        if let Some(p) = s.min_p {
+            sampling["min_p"] = p.into();
+        }
+        Some(sampling)
     }
     /// A chunk of the session was sent, as request `id`.
     fn ran(&mut self, handle: &str, call: &RunChunk, id: &str) -> Result<()> {
@@ -1708,7 +1715,7 @@ mod tests {
         for (p, o) in [
             (0, output),
             (prompt, 0),
-            (prompt + 1, output),
+            (workload.context_tokens.get(), output),
             (prompt, output + 1),
         ] {
             assert_eq!(
@@ -2022,6 +2029,8 @@ mod tests {
                 temperature: 0.5,
                 top_p: 0.9,
                 seed: BoundedU32::new(7).unwrap(),
+                top_k: Some(BoundedU32::new(3).unwrap()),
+                min_p: None,
             };
             let mut hot = sampling.clone();
             hot.temperature = 2.5;
@@ -2029,8 +2038,9 @@ mod tests {
                 w.begin_session(first.step.scope.clone(), 2, 2, Some(hot)),
                 Err(Error::Invalid)
             );
-            // #200: the answer's tokens so far count against its own maximum, never the prompt's.
-            for (prompt, output, made) in [(2, 2, 2), (3, 4, 1), (6, 3, 1)] {
+            // An answer longer than one run (3 + 4 with 1 made) is several, each within the
+            // approved output: the context alone bounds what the prompt has of it.
+            for (prompt, output, made) in [(2, 2, 2), (3, 5, 1), (6, 3, 1)] {
                 let owner = first.step.scope.clone();
                 assert_eq!(
                     w.begin_session_after(owner, prompt, output, None, made),
@@ -2076,7 +2086,7 @@ mod tests {
             assert!(matches!(w.receive(), Ok(Event::Chunk { .. })));
             let sent = String::from_utf8_lossy(&w.writer);
             for step in [made, made + 1] {
-                let drawn = format!(r#""seed":7,"step":{step},"temperature":0.5"#);
+                let drawn = format!(r#""seed":7,"step":{step},"temperature":0.5,"top_k":3"#);
                 assert!(sent.contains(&drawn), "{sent}");
             }
             let mut excess = call(&whole, 3, 1);
