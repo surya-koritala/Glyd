@@ -163,11 +163,17 @@ jobs:
           # (values that do not compress, pools of one chunk and the least slabs: the newest sequence paused, no page void, no request failed)
           GLYD_KV12_SHIFT=60 GLYD_KV12_POOL=1,0 "$E" usercheck gemma4 --users 8 --kv12
           # (tokens guessed by prompt lookup in the steps of several users, through recurrent states too: every reply the one with no guesses; and the buffers the engine made for a step's rows within what a plan
-          # counts for them. 16 users leave room for guesses only where the model keeps its rows' bits past 16, which so small a one does with GLYD_SKINNY=all on Ada from 58 processors. The PASS line looked for is
+          # counts for them. 16 users leave room for guesses only where a pass of more than 16 rows is one of few rows, which so small a model's is with GLYD_SKINNY=all on Ada from 58 processors; and past 16 rows the replies are
+          # held token for token only without the tile all processors share (GLYD_ENGINE_TILES=0). The PASS line looked for is
           # printed only where guesses rode in the shared steps, some of them kept and some not: a check with none is no check)
           rode() { "$E" usercheck "$1" --lookup --users "$2" --level wren > "$RUNNER_TEMP/rode.log" 2>&1 || { cat "$RUNNER_TEMP/rode.log"; return 1; }
             cat "$RUNNER_TEMP/rode.log"; grep -q "^PASS $1: the same at once, guessed from those replies" "$RUNNER_TEMP/rode.log" || { echo "$1, $2 users: no guess rode in a shared step"; return 1; }; }
-          GLYD_SKINNY=all rode gemma4 16
+          GLYD_ENGINE_TILES=0 GLYD_SKINNY=all rode gemma4 16
+          # (the tile itself, on whole matrices of the sizes models have: a row's bits the same at every count from 1 to 64 and in a second run, and no further from the exact product than the library's)
+          "$E" skinnybench --shared-tile "--shapes=few 2560,many 3840" --bits 4,13,5,6 --m 17,32,48,64 --mb 512
+          # (and with the tile: a step's rows have one set of bits up to 16 of them and another from 17 to 64; the PASS line looked for is that of the step of 64)
+          GLYD_SKINNY=all "$E" roundcheck gemma4 --level wren > "$RUNNER_TEMP/tile.log" 2>&1 || { cat "$RUNNER_TEMP/tile.log"; exit 1; }
+          cat "$RUNNER_TEMP/tile.log"; grep -q "^PASS 64 rows a step, .* against the step of 17" "$RUNNER_TEMP/tile.log" || { echo "no step of 64 rows was held to the step of 17"; exit 1; }
           rode qwen35 4
       # (its layers are toy ones: tens of megabytes of weights and scratch a case. The GPU's memory is sampled while it runs, the peak printed, and a peak of more than 12,000 MiB of the card's 16,376 fails it:
       # the margin a 16 GB card needs for the driver and the next step)
