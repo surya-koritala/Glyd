@@ -1,69 +1,81 @@
 // A whole task without a network: Glyd Code on a stand-in model, on a computer where every call out is seen and none is answered.
 //
-//   code/test.sh PROGRAM runs this in a container that has no network, whose name server is this script.
+//   code/test.sh PROGRAM runs this: on Linux in a container that has no network, whose name server is this script; on a Mac and on Windows as calls.ts says.
 //
 // The stand-in has the program read a Python, a Rust and a Go file, change one, run a command and show code of all three; then the program is left alone
 // for a while. It fails when a name is asked for, when a packet leaves for any other computer (a call to a bare address too), when the task is not done, when one of the three languages comes without
 // colour (their grammars were once fetched), and when a file lies outside Glyd Code's own folders.
 import { createSocket } from "node:dgram"
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from "node:fs/promises"
 import { connect, createServer } from "node:net"
+import { tmpdir } from "node:os"
 import path from "node:path"
-import { watch } from "./packets"
+import { closed, type Closed } from "./calls"
 
 const [program, wait = "40"] = process.argv.slice(2)
 if (!program) throw new Error("usage: bun offline.ts PROGRAM [SECONDS]")
 const calls: string[] = []
 
-// every name leads here, and here nobody answers
-const names = createSocket("udp4")
-names.on("message", (message, from) => {
-  const parts: string[] = []
-  let at = 12
-  while (message[at]) {
-    parts.push(message.subarray(at + 1, at + 1 + message[at]!).toString())
-    at += message[at]! + 1
-  }
-  const kind = message.readUInt16BE(at + 1)
-  calls.push(`the name ${parts.join(".")}`)
-  const head = Buffer.from(message.subarray(0, at + 5))
-  head.writeUInt16BE(0x8180, 2)
-  head.writeUInt16BE(kind === 1 ? 1 : 0, 6)
-  head.writeUInt32BE(0, 8)
-  const answer = kind === 1 ? Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1]) : Buffer.alloc(0)
-  names.send(Buffer.concat([head, answer]), from.port, from.address)
-})
-names.bind(53, "0.0.0.0")
-for (const port of [80, 443])
-  createServer((socket) => {
-    socket.on("error", () => {})
-    socket.once("data", (bytes) => {
-      const text = bytes.toString("latin1")
-      calls.push(`a call on port ${port}: ${port === 443 ? (text.match(/([a-z0-9-]+\.)+[a-z]{2,}/)?.[0] ?? "") : text.split("\r\n").slice(0, 2).join(" ")}`)
-      socket.destroy()
-    })
-  }).listen(port, "0.0.0.0")
-
-// calls to bare addresses, which ask for no name; first three of our own, to know that they are seen
 const packets = new Set<string>()
-watch((packet) => packets.add(packet))
-const planted = ["tcp 203.0.113.9:8443", "udp 203.0.113.9:4433", "tcp [2001:db8:0:0:0:0:0:9]:8443"]
-const call4 = connect(8443, "203.0.113.9").on("error", () => {})
-const call6 = connect(8443, "2001:db8::9").on("error", () => {})
-const datagram = createSocket("udp4")
-datagram.send("x", 4433, "203.0.113.9")
-await Bun.sleep(1000)
-call4.destroy()
-call6.destroy()
-datagram.close()
-for (const one of planted)
-  if (!packets.delete(one)) {
-    console.error(`offline: this test does not see a call to ${one}, so it can say nothing about calls out`)
-    process.exit(2)
-  }
+async function container(): Promise<Closed> {
+  // every name leads here, and here nobody answers
+  const names = createSocket("udp4")
+  names.on("message", (message, from) => {
+    const parts: string[] = []
+    let at = 12
+    while (message[at]) {
+      parts.push(message.subarray(at + 1, at + 1 + message[at]!).toString())
+      at += message[at]! + 1
+    }
+    const kind = message.readUInt16BE(at + 1)
+    calls.push(`the name ${parts.join(".")}`)
+    const head = Buffer.from(message.subarray(0, at + 5))
+    head.writeUInt16BE(0x8180, 2)
+    head.writeUInt16BE(kind === 1 ? 1 : 0, 6)
+    head.writeUInt32BE(0, 8)
+    const answer = kind === 1 ? Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1]) : Buffer.alloc(0)
+    names.send(Buffer.concat([head, answer]), from.port, from.address)
+  })
+  names.bind(53, "0.0.0.0")
+  for (const port of [80, 443])
+    createServer((socket) => {
+      socket.on("error", () => {})
+      socket.once("data", (bytes) => {
+        const text = bytes.toString("latin1")
+        calls.push(`a call on port ${port}: ${port === 443 ? (text.match(/([a-z0-9-]+\.)+[a-z]{2,}/)?.[0] ?? "") : text.split("\r\n").slice(0, 2).join(" ")}`)
+        socket.destroy()
+      })
+    }).listen(port, "0.0.0.0")
 
-const home = "/tmp/home"
-const project = "/tmp/project"
+  // calls to bare addresses, which ask for no name; first three of our own, to know that they are seen
+  const { watch } = await import("./packets")
+  watch((packet) => packets.add(packet))
+  const planted = ["tcp 203.0.113.9:8443", "udp 203.0.113.9:4433", "tcp [2001:db8:0:0:0:0:0:9]:8443"]
+  const call4 = connect(8443, "203.0.113.9").on("error", () => {})
+  const call6 = connect(8443, "2001:db8::9").on("error", () => {})
+  const datagram = createSocket("udp4")
+  datagram.send("x", 4433, "203.0.113.9")
+  await Bun.sleep(1000)
+  call4.destroy()
+  call6.destroy()
+  datagram.close()
+  for (const one of planted)
+    if (!packets.delete(one)) {
+      console.error(`offline: this test does not see a call to ${one}, so it can say nothing about calls out`)
+      process.exit(2)
+    }
+  // (an answer to a call of our own may still be on its way: they are told from the program's)
+  return { command: [program], seen: async () => [...[...packets].filter((one) => !planted.includes(one)).map((one) => `it called ${one}`), ...[...new Set(calls)].map((one) => `it asked for ${one}`)] }
+}
+const here = await (process.platform === "linux" ? container() : closed(path.resolve(program))).catch((error) => {
+  console.error(`offline: this test can say nothing about calls out here. ${error}`)
+  process.exit(2)
+})
+
+const root = process.platform === "linux" ? "/tmp" : await realpath(await mkdtemp(path.join(tmpdir(), "glyd-code-offline-")))
+const out = process.env.GLYD_CODE_OUT ?? "/tmp/out"
+const home = path.join(root, "home")
+const project = path.join(root, "project")
 await mkdir(home, { recursive: true })
 await mkdir(project, { recursive: true })
 const code = {
@@ -79,7 +91,7 @@ const call = (id: string, name: string, args: object) => ({ id, type: "function"
 const steps = [
   { tool_calls: [call("a", "read", { path: `${project}/a.py` }), call("b", "read", { path: `${project}/b.rs` }), call("c", "read", { path: `${project}/c.go` })] },
   { tool_calls: [call("d", "edit", { path: `${project}/a.py`, oldString: "number + number", newString: "number * 2" })] },
-  { tool_calls: [call("e", "shell", { command: "cat a.py b.rs c.go > all.txt" })] },
+  { tool_calls: [call("e", "shell", { command: "echo package_main > all.txt" })] },
   { content: `Done.\n\n${Object.entries({ ...code, python: code.python.replace("number + number", "number * 2") }).map(([name, text]) => `\`\`\`${name}\n${text}\`\`\`\n`).join("\n")}\nALL THREE SHOWN` },
 ]
 let tools: unknown
@@ -88,6 +100,7 @@ Bun.serve({
   port: 9100,
   async fetch(request) {
     if (new URL(request.url).pathname === "/v1/models") return Response.json({ object: "list", data: [{ id: "stand-in", object: "model" }] })
+    if (request.method !== "POST") return new Response("no such page", { status: 404 })
     const asked = (await request.json()) as { messages: { role: string }[]; tools?: unknown[] }
     const since = asked.messages.slice(asked.messages.findLastIndex((one) => one.role === "user") + 1).filter((one) => one.role === "assistant").length
     if (asked.tools?.length) tools = asked.tools
@@ -111,8 +124,10 @@ const settings = {
   },
 }
 let screen = ""
-const env = { PATH: process.env.PATH!, HOME: home, TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "C.UTF-8", OPENCODE_CONFIG_CONTENT: JSON.stringify(settings) }
-const child = Bun.spawn([program, "--standalone"], {
+const env = {
+  ...(process.platform === "win32" ? { ...process.env, USERPROFILE: home, APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local") } : {}),
+  PATH: process.env.PATH!, HOME: home, TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "C.UTF-8", OPENCODE_CONFIG_CONTENT: JSON.stringify(settings) }
+const child = Bun.spawn([...here.command, "--standalone"], {
   cwd: project,
   env,
   terminal: { cols: 120, rows: 50, data: (_terminal, bytes) => void (screen += new TextDecoder().decode(bytes)) },
@@ -142,7 +157,8 @@ await Promise.race([child.exited, Bun.sleep(10_000)])
 child.kill()
 
 if (!(await readFile(`${project}/a.py`, "utf8")).includes("number * 2")) faults.push("the edit did not reach a.py")
-if (!(await readFile(`${project}/all.txt`, "utf8").catch(() => "")).includes("package main")) faults.push("the command did not run")
+// (PowerShell writes two bytes a letter)
+if (!(await readFile(`${project}/all.txt`, "utf8").catch(() => "")).replaceAll("\0", "").includes("package_main")) faults.push("the command did not run")
 
 // the colours in which a word was drawn
 const drawn = (word: string) => {
@@ -158,12 +174,14 @@ const words = drawn("number")
 for (const [language, keyword] of [["Python", "def"], ["Rust", "fn"], ["Go", "func"]] as const)
   if (![...drawn(keyword)].some((colour) => !words.has(colour))) faults.push(`${language} came without colour`)
 
-const files = (await readdir(home, { recursive: true, withFileTypes: true })).filter((one) => one.isFile()).map((one) => path.relative(home, path.join(one.parentPath, one.name)))
+const files = (await readdir(home, { recursive: true, withFileTypes: true })).filter((one) => one.isFile()).map((one) => path.relative(home, path.join(one.parentPath, one.name)).replaceAll("\\", "/"))
 for (const file of files) if (!/^\.(cache|config|local\/share|local\/state)\/glyd\/code\//.test(file)) faults.push(`a file outside its own folders: ${file}`)
-for (const one of packets) if (!planted.includes(one)) faults.push(`it called ${one}`)
-for (const one of new Set(calls)) faults.push(`it asked for ${one}`)
-await writeFile("/tmp/out/screen.raw", screen).catch(() => {})
-await writeFile("/tmp/out/tools.json", JSON.stringify(tools, null, 1)).catch(() => {})
+// (the container's /tmp is this run's alone: what else is in it Glyd Code has put there. Bun unpacks a program's libraries there itself, named by what is in them)
+if (process.platform === "linux")
+  for (const one of await readdir(root)) if (!["home", "project", "out"].includes(one) && !/^(glyd-code-\d+|\.bun-\d+-[0-9a-f]+\.(so|node))$/.test(one)) faults.push(`a folder outside its own: ${root}/${one}`)
+faults.push(...new Set(await here.seen()))
+await writeFile(path.join(out, "screen.raw"), screen).catch(() => {})
+await writeFile(path.join(out, "tools.json"), JSON.stringify(tools, null, 1)).catch(() => {})
 if (faults.length > 0) {
   console.error(`offline: ${faults.length} fault(s):\n${faults.map((one) => `  ${one}`).join("\n")}`)
   process.exit(1)
