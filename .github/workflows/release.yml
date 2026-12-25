@@ -980,7 +980,8 @@ jobs:
         run: |
           set -euo pipefail
           bash code/bun.sh "$TARGET" "$RUNNER_TEMP/bun"
-          "$RUNNER_TEMP/bun/bun" code/first.ts target/debug/glyd* "$(ls "$RUNNER_TEMP"/made/glyd-code-v"$VERSION"-*.tar.gz "$RUNNER_TEMP"/made/glyd-code-v"$VERSION"-*.zip 2> /dev/null | head -1)"
+          case "$RUNNER_OS" in Windows) glyd=target/debug/glyd.exe made=("$RUNNER_TEMP"/made/glyd-code-v"$VERSION"-*.zip) ;; *) glyd=target/debug/glyd made=("$RUNNER_TEMP"/made/glyd-code-v"$VERSION"-*.tar.gz) ;; esac
+          "$RUNNER_TEMP/bun/bun" code/first.ts "$glyd" "${made[0]}"
 
   sign:
     # Provenance, an SBOM and keyless signatures of the compression program's files (.github/actions/sign-release): signed by this file, at the run's ref. It builds
