@@ -14,18 +14,33 @@ const STEPS: usize = 12;
 /// guesses are to be the same, token for token, at the first place and at the later ones, which go on from the state the pass before left. Then once more with that state taken from a wrong
 /// row (`Dyn::head_astray`): the first guesses are to be the same all the same, and some of the later ones others, or the check could not see such a fault. How many failed.
 ///
-/// A block draft model makes `most` guesses of a sequence's whole block, as many blocks in a pass as it holds: the planted fault puts each block behind the context of another sequence, which is to show at any
-/// place. It runs twice, once with the passes that the engine takes here and once with passes of more rows, each row's bits still its own (`Dyn::hold_rows`): a small model's hold one block, a release's
-/// several.
+/// A block draft model makes `most` guesses of a sequence's whole block: the planted fault puts each block behind the context of another sequence, which is to show at any place. It runs three times
+/// (`Passes`): with as many blocks in a pass as have the bits they have alone, here one, then with several (`Dyn::hold_rows`), and with the passes that the engine takes itself.
 pub(super) fn guesses_as_alone(case: &str, dir: &Path, o: &DynOpts, most: usize) -> Result<usize> {
     let blocks = super::BLOCK_CASES.contains(&case);
-    (0..1 + blocks as usize).map(|more| as_alone(case, dir, o, if blocks { most } else { crate::plan::HEAD_GUESSES }, blocks, more > 0)).sum()
+    let passes: &[Passes] = if blocks { &[Passes::Own, Passes::More, Passes::Wide] } else { &[Passes::Own] };
+    passes.iter().map(|&p| as_alone(case, dir, o, if blocks { most } else { crate::plan::HEAD_GUESSES }, blocks, p)).sum()
 }
 
-/// `guesses_as_alone` of one engine, `more`: with passes of more rows.
-fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, more: bool) -> Result<usize> {
+/// The passes of the head that a run of the check has.
+#[derive(Clone, Copy, PartialEq)]
+enum Passes {
+    /// Of the rows that each have the bits they have alone.
+    Own,
+    /// Of more rows, each row's bits still its own (`Dyn::hold_rows`).
+    More,
+    /// Of all the blocks that the engine takes at once. Its rows may have other bits than alone, so of two guesses with nearly the same score now and then the other one is taken: the others than alone are to be
+    /// a tenth of those with the planted fault at the most.
+    Wide,
+}
+
+/// `guesses_as_alone` of one engine.
+fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes: Passes) -> Result<usize> {
     let mut e = load_drafting_dyn(case, dir, &DynOpts { ctx: 256, chunk: 64, ..*o }, k)?;
-    let held = if more { e.hold_rows() } else { e.exact_rows_most() };
+    let held = if passes == Passes::More { e.hold_rows() } else { e.exact_rows_most() };
+    if blocks && passes != Passes::Wide {
+        e.hold_blocks(held);
+    }
     if e.serve_rows(SEQS)?.is_none_or(|n| n < SEQS) {
         return err(format!("{case}: no scheduler's step for {SEQS} sequences"));
     }
@@ -86,14 +101,17 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, more: b
         }
     }
     let shows = if blocks { at.iter().any(|n| n[3] > 0) } else { at[0][3] == 0 && at[1..].iter().any(|n| n[3] > 0) };
-    let good = at.iter().all(|n| n[0] > 0 && n[1] == 0 && n[2] == 0) && shows;
+    let sum = |i: usize| at.iter().map(|n| n[i]).sum::<usize>();
+    let as_alone = if passes == Passes::Wide { 10 * sum(1) <= sum(3) } else { sum(1) == 0 };
+    let good = at.iter().all(|n| n[0] > 0 && n[2] == 0) && as_alone && shows;
     let of = |i: usize| at.iter().map(|n| format!("{} of {}", n[i], n[0])).collect::<Vec<_>>().join(", ");
     println!(
-        "{} {case}: the draft head's guesses for {SEQS} sequences at once over {STEPS} steps of up to {held} rows{}, at the first place and at each later one: {} others than for each alone, {} when asked again; {} with the {} \
-         planted, which has to show {}",
+        "{} {case}: the draft head's guesses for {SEQS} sequences at once over {STEPS} steps{}, at the first place and at each later one: {} others than for each alone{}, {} when asked again; {} with the {} planted, which has \
+         to show {}",
         if good { "PASS" } else { "FAIL" },
-        e.blocks_a_pass().map_or(String::new(), |n| format!(", {n} whole block{} in a pass of the head", if n == 1 { "" } else { "s" })),
+        e.blocks_a_pass().map_or(String::new(), |n| format!(", {n} whole block{} in a pass of the head, {}", if n == 1 { "" } else { "s" }, if passes == Passes::Wide { "the engine's own passes" } else { "each row's bits its own" })),
         of(1),
+        if passes == Passes::Wide { " (of rows with other bits than alone: a tenth of the planted fault's at the most)" } else { "" },
         of(2),
         of(3),
         if blocks { "context of another sequence" } else { "state of another row" },

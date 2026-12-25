@@ -451,7 +451,16 @@ impl Dyn {
     /// The blocks of `each` rows in a pass of the drafter that follows several sequences: as many as its rows' slots and positions have room for, and their tables.
     fn blocks_of_pass(&self, each: usize) -> usize {
         let tables = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
-        self.follows.as_ref().map_or(0, |f| f.asked.bytes / 12).min(tables).min(self.chunk) / each.max(1)
+        let rows = self.follows.as_ref().map_or(0, |f| f.asked.bytes / 12).min(tables).min(self.chunk);
+        #[cfg(feature = "dev")]
+        let rows = self.blocks_held.map_or(rows, |most| rows.min(most));
+        rows / each.max(1)
+    }
+
+    /// No pass of a block draft model has more than `rows` rows from now on: a check's, which holds its guesses to those of each sequence alone where a pass's rows have the bits of their own.
+    #[cfg(feature = "dev")]
+    pub(crate) fn hold_blocks(&mut self, rows: usize) {
+        self.blocks_held = Some(rows);
     }
 
     /// The same of this engine's drafter, for a check to say; None beside a head of another form.
