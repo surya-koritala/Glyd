@@ -2671,6 +2671,29 @@ pub(crate) fn own_draft_kind(d: &Path) -> bool {
     ModelConfig::load(d).is_ok_and(|c| c.model_type.ends_with("_assistant") || c.text_type.ends_with("_assistant"))
 }
 
+/// The draft model in `d`, beside the model in `dir`, by its name: `--draft`'s directory, else the repo published beside the release that `dir` was packed from,
+/// which its glyd.json names (a pre-packed repo's own name is a shorter one, and beside it no draft model is published); never a folder of the cache.
+fn drafter_said(a: &Args, d: &Path, dir: &Path) -> String {
+    if a.flag("draft").is_some() {
+        return dir_said(d);
+    }
+    let from = v7_manifest(dir).ok().flatten().and_then(|(_, m)| Some(m.get("source")?.get("repo")?.as_str()?.to_string()));
+    from.as_deref().and_then(levels::draft_repo).unwrap_or_else(|| "the draft model packed with it".to_string())
+}
+
+/// What a server of several users says of a draft model of the row's own kind that lies in `dir`, or that `--draft` names, and that its plan leaves out
+/// (`sizing::own_draft_for`: the one rule), and how it is loaded. None where the plan holds it, or there is none.
+pub(crate) fn draft_left(a: &Args, dir: &Path) -> Option<String> {
+    use crate::plan::sizing::{own_draft_for, users_asked};
+    let users = users_asked(a).ok().filter(|&n| !own_draft_for(n))?;
+    let d = draft_dir(a, Some(dir)).filter(|d| own_draft_kind(d))?;
+    let drafter = drafter_said(a, &d, dir);
+    Some(format!(
+        "Not loaded for {users} users: {drafter}, which guesses for {most} at once and no more. With --users {most} it is loaded, and further requests wait in order.",
+        most = crate::plan::DRAFT_USERS
+    ))
+}
+
 /// The draft model in `d` (a model of any family the one-GPU route loads, `own_draft_kind` not), loaded on the served model's GPU at the plan's level for
 /// one sequence of the plan's context (or its own longest, where that is shorter), drafting for the served model in `served` (config `m`, `vocab` tokens):
 /// the memory the plan kept for it (src/plan.rs `sizing::draft_model_bytes`). Refused in words where its tokenizer is not the served model's
@@ -3481,13 +3504,12 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         .map(|d| (d, a.num("draft-tokens", most).unwrap_or(most).clamp(1, if beside.is_some() { most } else { plan.chunk - 1 })));
     // (a draft model of any family, where one is named or found beside the model and is not the row's own kind: the plan kept its memory)
     let other = draft_dir(a, Some(dir)).filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
-    // (the draft model by its name: --draft's directory, else the one packed with the model, by its repo; never a folder of the cache)
-    let drafter = draft.as_ref().map(|(d, _)| match a.flag("draft") {
-        Some(_) => dir_said(d),
-        None => levels::draft_repo(name).unwrap_or_else(|| "the draft model packed with it".to_string()),
-    });
+    // (the draft model by its name; what a server's guesses for all its users is said below, once the engine is there)
+    let drafter = draft.as_ref().map(|(d, _)| drafter_said(a, d, dir));
     if let (Some(by), Some((_, k)), None) = (&drafter, &draft, beside) {
         ui.borrow_mut().line(&format!("Drafting with {by} ({k} tokens a round; --no-draft runs without it)."));
+    } else if let Some(left) = draft_left(a, dir).filter(|_| one.drafts) {
+        ui.borrow_mut().line(&left);
     }
     let store = ExpertStore::new();
     let experts = match one.kept {

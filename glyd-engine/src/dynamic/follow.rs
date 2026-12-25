@@ -642,13 +642,14 @@ impl Dyn {
                 }
                 let runs = runs_of(&rows, |row| !later && ran.iter().any(|r| r.1 == row && r.3 == 1));
                 // (a pass all of whose rows are asked for a guess has none to end early)
-                let (k, brief) = (last.len(), f.is_brief() && last.len() < rows.len());
-                let g = self.follow_pass(dr, &runs, &next, last.iter().map(|l| l.1).collect(), brief)?;
-                // (the rows asked for are moved to the pass's last, a brief one's to its first; a state projected back to the model's width is written from the first row on)
-                (g, if brief || head::left(&dr.p.d) == Slot::Hid { (0..k).collect() } else { (rows.len() - k..rows.len()).collect() })
+                let brief = f.is_brief() && last.len() < rows.len();
+                let ask: Vec<usize> = last.iter().map(|l| l.1).collect();
+                let g = self.follow_pass(dr, &runs, &next, ask.clone(), brief)?;
+                (g, head::left(&dr.p.d, rows.len(), &ask, brief).1)
             }
         };
-        let left = head::left(&dr.p.d);
+        // (the slot is one for all passes; of the later ones every row is asked for)
+        let left = head::left(&dr.p.d, 0, &[], false).0;
         let mut asked: Vec<usize> = last.iter().map(|l| l.0).collect();
         loop {
             asked.iter().zip(&guessed).for_each(|(&i, &t)| out[i].push(t));

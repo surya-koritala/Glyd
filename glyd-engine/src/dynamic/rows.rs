@@ -970,7 +970,7 @@ impl Dyn {
     /// (`serve_rows`). The mode's kernels were measured on one GPU class (benchmarks/gpu/rtx4080s-exact-replies-2026-12-06); on any GPU a kernel that gave a row
     /// other bits by the rows launched with it would break the promise unseen, so a few passes are compared here, bit for bit, and a difference refuses the mode in
     /// words. A prompt of 40 tokens whole, in chunks of 17 and 23, and its last token again from the kept prompt; the step after it alone, with another
-    /// sequence's row (16 more where the step holds 17), and with another sequence's prompt chunk of up to 200 rows in the pass. About a dozen passes; every slot is
+    /// sequence's row (16 more where the step holds 17), and with another sequence's prompt chunk of up to 200 rows in the pass; and longer prompts cut at 32, 48 and 1,040. About two dozen passes; every slot is
     /// left empty. Held one a pass (`ExactWay::OneAPass`), where a prompt runs as it does alone and nothing is kept, the step alone and beside other rows only.
     pub(super) fn exact_self_check(&mut self, k: usize) -> Result<()> {
         let (vocab, chunk, window) = (self.big.d.vocab as u32, self.chunk, ModelStep::window(self));
@@ -1035,6 +1035,31 @@ impl Dyn {
             same("a prompt's last token run again from the kept prompt", &whole, &fill(self, 0, p.len() - 1, &p[p.len() - 1..], 1)?)?;
         }
         ModelStep::release(self, &[0])?;
+        // (a prompt cut where the scheduler cuts one beside replies, and gone on with from a kept start: at 32 and 48, and at 1,040, past a chunk, where a sequence and the cache
+        // hold one so long. The last row's logits rest on every row before it)
+        for cut in [32usize, 48, 1_040].into_iter().filter(|&c| !self.exact_one && c + 24 <= window).collect::<Vec<_>>() {
+            let long = toks(cut + 23, 4);
+            if !ModelStep::grow(self, 0, long.len() + 1)? {
+                ModelStep::release(self, &[0])?;
+                break;
+            }
+            let whole = fill(self, 0, 0, &long, chunk.min(long.len()))?;
+            ModelStep::release(self, &[0])?;
+            // (up to the cut without a last row, then on from it)
+            let mut from = 0;
+            while from < cut {
+                let to = cut.min(from + chunk);
+                room(self, 0, to + 1)?;
+                ModelStep::prefill(self, &[0], from, &long[from..to], false)?;
+                from = to;
+            }
+            same(
+                &format!("a prompt of {} tokens cut at {cut} against the prompt whole", long.len()),
+                &whole,
+                &fill(self, 0, cut, &long[cut..], chunk.min(23))?,
+            )?;
+            ModelStep::release(self, &[0])?;
+        }
         // (the step beside other sequences' rows: one, and 16 where the step holds them)
         for n in [1usize, 16].into_iter().filter(|&n| n < k) {
             fill(self, 0, 0, &p, chunk.min(p.len()))?;
@@ -4667,6 +4692,7 @@ impl ModelStep for Dyn {
         }
         let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
         self.host_before(&writes.collect::<Vec<_>>())?;
+        self.host_beside()?;
         let l = self.queue_step(rows, jobs, asks, draws)?;
         self.host_window()?;
         Ok(l)

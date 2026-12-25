@@ -410,16 +410,19 @@ extern "C" __global__ void moe_add(bf16* y, const bf16* sh, const float* gate, f
 }
 
 // The experts' sum where each pair's row is its own (the FP8 experts' second product, src/f8.rs): inv[pair] = its row in the plan's order (plan [2 + 2E + P]: glyd_gpu_moe_way's), then
-// y [T, H] = each token's rows [P, H] times its choices' weights wts [T k], summed in fp32 in the order of its choices, rounded once. A thread a pair; a thread 8 columns of a token.
+// y [T, H] = each token's rows [P, H] times its choices' weights wts [T k], summed in fp32 in the order of its choices, rounded once. A pair whose id (ids [T k]: what the plan was made of) is outside
+// 0 to E - 1 has no row and adds nothing. A thread a pair; a thread 8 columns of a token.
 extern "C" __global__ void moe_inv(const int* plan, int* inv, int P, int E) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r < P && r < plan[1 + E + plan[0]]) inv[plan[2 + 2 * E + r]] = r;  // (a row past the routed pairs is none)
 }
-extern "C" __global__ void moe_wsum(const bf16* rows, const int* inv, const float* wts, bf16* y, int k, int H) {
+extern "C" __global__ void moe_wsum(const bf16* rows, const int* inv, const long long* ids, const float* wts, bf16* y, int k, int H, int E) {
     const int t = blockIdx.x, c = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
     if (c >= H) return;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int j = 0; j < k; j++) {
+        const long long e = ids[(size_t)t * k + j];
+        if (e < 0 || e >= E) continue;
         const float w = wts[(size_t)t * k + j];
         const uint4 v = *(const uint4*)(rows + (size_t)inv[t * k + j] * H + c);
         const bf16* b = (const bf16*)&v;

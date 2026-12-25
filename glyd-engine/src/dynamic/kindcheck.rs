@@ -469,10 +469,145 @@ impl Dyn {
         Ok(())
     }
 
+    /// Operations `ops` of layer `l` on a pass over several sequences (`Dyn::parts`, the rows' positions written by `entry_begin`): each sequence's rows by themselves, as the
+    /// executor runs an operation on a sequence's cache.
+    fn kc_parts(&self, l: usize, ops: Range<usize>) -> Result<()> {
+        let mut r = Ok(());
+        for i in ops {
+            for (k, part) in self.parts.iter().enumerate() {
+                self.at.set(Some(k));
+                self.start.set(part.start);
+                let pos = self.pos.ptr + 4 * part.row0 as u64;
+                // SAFETY: the engine's own buffers, sized for a chunk, which holds the pass's rows (`entry_begin`); the stream orders the launches.
+                r = r.and_then(|_| unsafe { self.op(&self.big, l, i, &self.big.d.layers[l][i], part.rows, (pos, pos)) });
+            }
+        }
+        self.at.set(None);
+        r
+    }
+
     /// Lagged mHC's weights for the rows of the next pass (`Slot::Lag` [rows, 4] fp32, which the first lagged block of a layer reads).
     fn kc_put_lag(&self, lag: &[f32]) -> Result<()> {
         self.big.slots[Slot::Lag as usize].write(0, lag)
     }
+}
+
+/// A prompt's rows about the position where an indexer begins to leave tokens out (`IdxPick::whole_below`): the rows before it take plain attention, the rows from it on the
+/// attention over their picks, and which of the two a row takes may depend on its position alone. The indexer's and the attention's operations of the first layer with such an
+/// indexer, on `n` rows of products made at random: the prompt whole, then in two pieces cut before, at and after that position and well to either side of it, then whole
+/// with another sequence's rows before it in the pass. Every row's attention, the indexer's raw keys and its pools have to be the first run's to the bit. Then once with every
+/// row on the attention over its picks: the rows before that position within a bound of it, all else the same to the bit. The line that says so, or what differed; None for
+/// a model with no such indexer.
+fn cuts(dy: &mut Dyn, id: &str, most: usize, vocab: usize) -> Result<Option<std::result::Result<String, String>>> {
+    // (the other sequence's rows in the pass, at positions past the prompt's)
+    const BESIDE: usize = 9;
+    // (of the largest value, some two steps of bf16 there: the bound `attncheck` has for one kernel's rows against another's)
+    const OVER_PICKS: f32 = 1.0e-2;
+    let found = dy.big.d.layers.iter().enumerate().find_map(|(l, ops)| {
+        ops.windows(3).enumerate().find_map(|(i, w)| match w {
+            [Op::IdxMean { heads, dim, block, keys, pools, .. }, Op::IdxPick(x), Op::Attn(a)] if a.picked => {
+                x.whole_below().map(|whole| (l, i, whole, ((heads + 1) * dim, a.stride, a.nq * a.d), (*keys, *pools, *dim, *block)))
+            }
+            _ => None,
+        })
+    });
+    let Some((l, first, whole, (iw, mw, aw), (keys, pools, dim, block))) = found else { return Ok(None) };
+    let n = most.min(dy.chunk - BESIDE).min(dy.ctx - BESIDE);
+    if whole + 2 >= n {
+        println!("     {id:11} L{l} attention: its indexer leaves tokens out from position {whole} on; a prompt of {n} rows is not cut there (--prompt, --chunk, --ctx)");
+        return Ok(None);
+    }
+    let mut rng = Rng(0x2026_1224_0000_0001);
+    let mut words = |k: usize| -> Vec<u16> { rng.v(k).into_iter().map(|x| (bf16(x).to_bits() >> 16) as u16).collect() };
+    let (index, mix) = (words((n + BESIDE) * iw), words((n + BESIDE) * mw));
+    // the passes of a run, each its sequences' rows (the positions they start at and how many): every row's attention at its position, then the raw keys and the pools
+    let run = |dy: &mut Dyn, passes: &[&[(usize, usize)]]| -> Result<(Vec<u16>, Vec<u16>)> {
+        dy.kc.fill_async(0, dy.dev.stream)?;
+        let mut out = vec![0u16; (n + BESIDE) * aw];
+        for parts in passes {
+            let pos: Vec<u32> = parts.iter().flat_map(|&(at, rows)| (at..at + rows).map(|x| x as u32)).collect();
+            let tok: Vec<u32> = pos.iter().map(|&x| (x * 37 + 11) % vocab as u32).collect();
+            dy.entry_begin(&pos, &tok)?;
+            let of = |v: &[u16], w: usize| -> Vec<u16> { pos.iter().flat_map(|&x| v[x as usize * w..][..w].iter().copied()).collect() };
+            dy.big.slots[Slot::Qr as usize].write(0, &of(&index, iw))?;
+            dy.big.slots[Slot::Mix as usize].write(0, &of(&mix, mw))?;
+            if let [_] = parts[..] {
+                dy.entry_ops(l, first..first + 3, pos.len())?;
+            } else {
+                let (slot, kc, vc) = (dy.seq, dy.kc.ptr, dy.vc.ptr);
+                let mut row0 = 0;
+                for &(start, rows) in *parts {
+                    dy.parts.push(super::rows::Part { slot, row0, rows, start, kc, vc, states: Vec::new(), to: None, word: 0 });
+                    row0 += rows;
+                }
+                let ran = dy.kc_parts(l, first..first + 3);
+                dy.parts.clear();
+                ran?;
+            }
+            dy.dev.sync()?;
+            let mut got = vec![0u16; pos.len() * aw];
+            dy.big.slots[Slot::Att as usize].read(0, &mut got)?;
+            for (&x, row) in pos.iter().zip(got.chunks(aw)) {
+                out[x as usize * aw..][..aw].copy_from_slice(row);
+            }
+        }
+        // (the other sequence's rows are in no comparison)
+        out.truncate(n * aw);
+        let (mut raw, mut pooled) = (vec![0u16; n * dim], vec![0u16; n / block * dim]);
+        dy.kc.read(dy.ring_off[keys].0 as usize, &mut raw)?;
+        dy.kc.read(dy.ring_off[pools].0 as usize, &mut pooled)?;
+        raw.extend(pooled);
+        Ok((out, raw))
+    };
+    let before = dy.whole_took().unwrap_or(0);
+    let want = run(dy, &[&[(0, n)]])?;
+    let mut at: Vec<usize> = vec![whole / 2, whole - 1, whole, whole + 1, (whole + n) / 2];
+    at.retain(|&c| c > 1 && c + 1 < n);
+    let mut apart = Vec::new();
+    let mut hold = |what: String, got: &(Vec<u16>, Vec<u16>)| {
+        let rows: Vec<usize> = (0..n).filter(|t| want.0[t * aw..][..aw] != got.0[t * aw..][..aw]).collect();
+        if let (Some(a), Some(b)) = (rows.first(), rows.last()) {
+            apart.push(format!("{what}: the attention of {} rows differs, positions {a} to {b}", rows.len()));
+        }
+        if want.1 != got.1 {
+            apart.push(format!("{what}: the indexer's keys differ"));
+        }
+    };
+    for &c in &at {
+        hold(format!("cut at {c}"), &run(dy, &[&[(0, c)], &[(c, n - c)]])?);
+    }
+    hold("beside another sequence's rows".into(), &run(dy, &[&[(n, BESIDE), (0, n)]])?);
+    let (took, runs) = (dy.whole_took().unwrap_or(0) - before, at.len() + 2);
+    if took != runs * whole {
+        apart.push(format!("{took} rows took plain attention in {runs} runs, where {whole} of each are under the indexer's budget"));
+    }
+    // (the same rows over their picks, which are all the tokens up to their own: two kernels' sums of the same terms, so near and seldom the same to the last bit)
+    let by = dy.picks.as_ref().map_or(0, |r| r.whole.replace(0));
+    let picks = run(dy, &[&[(0, n)]]);
+    if let Some(r) = &dy.picks {
+        r.whole.set(by);
+    }
+    let picks = picks?;
+    let (plain, past) = want.0.split_at(whole * aw);
+    if past != &picks.0[whole * aw..] || want.1 != picks.1 {
+        apart.push("over the picks alone: the rows past the budget or the indexer's keys differ".into());
+    }
+    let value = |x: u16| f32::from_bits((x as u32) << 16);
+    let most = plain.iter().fold(0f32, |m, &x| m.max(value(x).abs()));
+    let gaps: Vec<f32> = plain.iter().zip(&picks.0).map(|(&x, &y)| (value(x) - value(y)).abs() / most).collect();
+    let (far, other) = (gaps.iter().fold(0f32, |m, &g| m.max(g)), plain.iter().zip(&picks.0).filter(|(x, y)| x != y).count());
+    if !gaps.iter().all(|&g| g <= OVER_PICKS) {
+        apart.push(format!("over the picks alone: a value of the rows under the budget is {far:.2e} of the largest away (bound {OVER_PICKS:.1e})"));
+    }
+    dy.reset()?;
+    let head = format!("{id:11} {:22} a prompt of {n} rows, its indexer leaving tokens out from position {whole} on", format!("L{l} attention"));
+    Ok(Some(match apart.is_empty() {
+        true => Ok(format!(
+            "{head}, {took} rows by plain attention: the same to the bit whole, cut at {at:?} and beside another sequence's rows; over the picks alone {other} of the {} values under the budget are other bits, by {far:.2e} of the largest at most (bound {OVER_PICKS:.1e})",
+            plain.len()
+        )),
+        false => Err(format!("{head}: {}", apart.join("; "))),
+    }))
 }
 
 /// Sequence `seq`'s latent cache in a block of the reference (made where the block has not run it yet).
@@ -1200,6 +1335,13 @@ fn case(
         _ => crate::logits::load_dyn(id, dir, &o, "penguin")?,
     };
     dy.reset()?;
+    // (before any pass: the rows about an indexer's limit, on made-up products, which need no reference)
+    let vocab = dy.big.d.vocab;
+    match cuts(&mut dy, id, prompt, vocab)? {
+        Some(Ok(said)) => println!("ok   {said}"),
+        Some(Err(why)) => return err(why),
+        None => {}
+    }
     let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(e.to_string()))?)
         .map_err(|e| Error(format!("config.json: {e}")))?;
     let d = crate::logits::described_from(&cfg, dir)?;

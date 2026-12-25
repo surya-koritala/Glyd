@@ -502,6 +502,10 @@ pub trait Run {
     fn held_experts(&mut self) -> Result<Option<Vec<(Vec<u16>, Vec<u16>)>>> {
         Ok(None)
     }
+    /// How many prompt rows read every token their indexer had by plain attention; None: no such indexer, or no view of it.
+    fn whole_rows(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// One row of an engine's indexer in a traced pass (`dynamic::PickTrace`): its position, its picks (the positions its query attends to, in order), and the
@@ -673,6 +677,9 @@ fn widen(v: Vec<Vec<u16>>) -> Vec<Vec<f32>> {
 impl Run for Dyn {
     fn describe(&self) -> String {
         Dyn::describe(self)
+    }
+    fn whole_rows(&self) -> Option<usize> {
+        self.whole_took()
     }
     fn reset(&mut self) -> Result<()> {
         Dyn::reset(self)
@@ -6378,7 +6385,8 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
                     (Some(f), false, None) => f(&dir, &fx, lb)?,
                     _ => true,
                 };
-                let ok = chosen.unwrap_or(v.ok) && experts.as_ref().is_none_or(|e| e.0) && also;
+                let whole = run.whole_rows();
+                let ok = chosen.unwrap_or(v.ok) && experts.as_ref().is_none_or(|e| e.0) && also && whole != Some(0);
                 let bound = format!("{}; {}", bound_words(&lb.bound), held.tag());
                 let name = path.file_name().unwrap_or_default().to_string_lossy().replace(".json.gz", "");
                 println!(
@@ -6408,6 +6416,9 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
                 }
                 if let Some((good, line)) = &experts {
                     println!("       {}{line}", if *good { "" } else { "FAIL " });
+                }
+                if let Some(rows) = whole {
+                    println!("       {}{rows} rows of prompts under their indexer's budget by plain attention", if rows > 0 { "" } else { "FAIL " });
                 }
                 if !ok {
                     failed.push(format!("{name} at {}", lb.level));

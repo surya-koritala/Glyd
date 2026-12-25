@@ -1766,6 +1766,9 @@ pub fn room_of(free: u64) -> u64 {
 /// The most guesses of a sequence a step runs of a model's own draft head (measured on an L40S with two models: three make the most tokens a second of one user, four never more than three).
 pub const HEAD_GUESSES: usize = 3;
 
+/// The most users a draft model of the row's own kind guesses for (`sizing::own_draft_for`): as many as have a guess each in the rows a step has for them (`head_places`).
+pub const DRAFT_USERS: usize = 16;
+
 /// The most places a server of `users` users has for the states after a guess: `HEAD_GUESSES` a user, but past `HEAD_ROWS` in all no more than one a user, for a step of many rows pays more for a
 /// sequence's second guess than that one is worth (measured on an L40S: for 16 users one guess each makes more tokens a second than two, for 8 users two at least as many as three).
 pub fn head_places(users: usize) -> usize {
@@ -2989,9 +2992,9 @@ impl LoadPlan {
                 }
                 if let Some(ctx) = h.instead_of {
                     s += &format!(
-                        ", loaded before the context took the memory: each user has {} tokens and not {ctx} (--context {ctx} gives them, without the {})",
+                        ", loaded before the context took the memory: each user has {} tokens and not {ctx} (--no-draft gives them, or --context {ctx}, without the {})",
                         self.context,
-                        self.drafter().trim_start_matches("draft ")
+                        self.drafter()
                     );
                 }
             }
@@ -7119,6 +7122,13 @@ pub mod sizing {
     /// layer's bytes for its stages. Refused in the table's words for a level its row does not run (`support::check_in`), in its family's reader's for a config
     /// the engine does not run (`Lossy::reads`), and in its experts' for a level they are not held at.
 
+    /// Whether a plan of `users` holds a draft model of the row's own kind (Gemma 4's "-assistant"): for one user it drafts in rounds of its own, and for up to `DRAFT_USERS` it follows them all and
+    /// guesses what rides in their steps (src/dynamic/follow.rs). A step of more users is left without its guesses, so a plan of them does not pay for it. What a server says at its start is by this
+    /// rule too (`cli::draft_left`).
+    pub(crate) fn own_draft_for(users: usize) -> bool {
+        users <= super::DRAFT_USERS
+    }
+
     /// The GPU bytes a draft model of any family takes beside the model (`--draft DIR`, or the model directory's `draft/`; not a row's own draft kind,
     /// `cli::own_draft_kind`, which its row's `Lossy::draft` counts): its weights at the model's level (`level_of` of its own config: refused in its words
     /// where this route does not run it at that level), one sequence's states and keys and values at the context asked (else `LOSSY_CTX`; its own longest
@@ -7546,9 +7556,10 @@ pub mod sizing {
         // plan counts them. Measured on an A100: Qwen3.5-0.8B served to 8 took 5,054 MiB, planned for one at 3,037)
         let users = users_asked(a)?;
         // (one user's draft model drafts in rounds of its own, of which an engine runs one sequence's at a time (src/dynamic/rows.rs `serve_rows`). That of more users than one is planned as a draft head
-        // that follows them is, where it can follow them (`LevelOf::beside`); else the plan has none, and the loader loads none (src/cli.rs `open_lossy`))
+        // that follows them is, where it can follow them (`LevelOf::beside`). For more users than it guesses for (`own_draft_for`), or where it cannot follow, the plan has none, and the loader loads
+        // none (src/cli.rs `open_lossy`))
         let draft = lv.draft.filter(|_| users == 1).unwrap_or(0) + lv.draft_model;
-        let head = lv.head.as_ref().or(lv.beside.as_ref().filter(|_| users > 1));
+        let head = lv.head.as_ref().or(lv.beside.as_ref().filter(|_| users > 1 && own_draft_for(users)));
         // (a server's keys and values in the executor's 12-bit pages where GLYD_KV=lossless asks for them, it has no draft model and its description has rings they
         // take, by its attention kinds: those rings at the pages' bytes a token, the others bf16, and what their pools spend once; taken by `one_gpu_pages`' rule)
         let twelve = twelve_pages(a) && draft == 0 && !lv.rings12.is_empty();
