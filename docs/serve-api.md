@@ -554,6 +554,7 @@ The default address is `http://127.0.0.1:8000` (`--port N` for another; if 8000 
 | `ollama` libraries, LangChain `ChatOllama`, programs with an Ollama setting | `OLLAMA_HOST=http://127.0.0.1:8000` (`--ollama-port 11434` for the programs that look at Ollama's own port) | `ollama` |
 | Open WebUI (container) | its Ollama and OpenAI connections set to the server (below) | `open-webui` |
 | Continue | `~/.continue/config.yaml`: a chat model through the OpenAI API, autocomplete through Ollama's | `continue` |
+| OpenCode | a provider of its own in `opencode.json`, through the OpenAI API; `glyd code` opens it with nothing to set up | `opencode` |
 
 A container on Linux reaches a server on this computer's own address only from the host's network: `docker run --network=host -e PORT=3000 -e OLLAMA_BASE_URL=http://127.0.0.1:8000 -e OPENAI_API_BASE_URL=http://127.0.0.1:8000/v1 ... ghcr.io/open-webui/open-webui:main`.
 Docker Desktop (macOS, Windows) and Podman reach it as `host.docker.internal` and `host.containers.internal`; the Host check answers those two names (it still refuses every other name and every other site's Origin), and

@@ -11,6 +11,7 @@ what each tool needs, with the real port and model. It changes nothing and never
 | `ollama` libraries, LangChain `ChatOllama` | `OLLAMA_HOST=http://127.0.0.1:8000` (`--ollama-port 11434` for programs that look at Ollama's port) | `ollama` |
 | Open WebUI (container) | its Ollama and OpenAI connections set to the server | `open-webui` |
 | Continue | `~/.continue/config.yaml`: a chat model through the OpenAI API | `continue` |
+| OpenCode | a provider of its own through the OpenAI API (`glyd code` opens it with nothing to set up, [below](#opencode-glyd-code)) | `opencode` |
 
 The model name can be anything: the server answers with the one it runs. `GET /v1/models` shows it. Without a key set, any
 key works; with `GLYD_API_KEY` set on the server, use that key.
@@ -81,6 +82,31 @@ arguments are of the schema's types, enums and bounds, and every key the schema'
 tool says `"strict": true` (both in the [API reference](api.md), Calls held to their schemas). An agent sends every tool's schema with each request, and a long
 task grows the chat: start the server with a context to fit it (`--context N`, above).
 
+## OpenCode: glyd code
+
+```sh
+cd my-project
+glyd code qwen3.8:27b
+```
+
+opens [OpenCode](https://opencode.ai), a coding agent for the terminal, in this folder and already working on that model, on this computer. OpenCode is a
+project of its own, with its own licence and its own releases: Glyd ships none of it, and where it is not installed `glyd code` prints its install line and ends.
+
+- **The model.** Where a `glyd serve` or the background service runs here already, its model is used, and `glyd code` alone is enough. Else the model you
+  name is loaded, and let go when OpenCode ends. The first line says which model answers, at which level, and with how much context.
+- **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
+  them at the same level, and says so where fewer than 32,768 are left. `--context N` sets it. OpenCode is told the server's window, and shortens its
+  history before that is full.
+- **Your own settings stay yours.** Glyd's settings are given to that one start of OpenCode, in its environment. No file of yours is changed, and your other providers
+  stay in its list of models. Its free cloud models are hidden for that start.
+- **What can leave this computer.** OpenCode's own two agents, `build` and `plan`, work on Glyd's model whatever a project's `opencode.json` says. An agent
+  that a project adds and gives another model keeps that model, so work handed to it goes to that model's provider.
+- **Which servers are used.** An agent runs the commands its model asks for, so `glyd code` uses only a server that proves it was started by your own account.
+  Another server you trust can be put in OpenCode's own settings: `glyd connect opencode` prints them.
+
+`--dir FOLDER` works in another folder. `--web` opens OpenCode's page in the browser in place of its screen in the terminal: it listens on this computer alone,
+behind a password made for that start, and the link that opens it signs you in once, within five minutes; Ctrl-C in the terminal ends it. `glyd code` needs OpenCode 2 or later.
+
 ## Coding agents
 
 An agent sends its instructions and every tool's schema with each request: Claude Code's are about 11,800 tokens before the task's first word, so start
@@ -93,6 +119,9 @@ does not call its maker's other services. `claude -p "TASK" --allowedTools Read 
 **Continue** (its editor extension and its command line `cn`, `npm i -g @continuedev/cli`). Both read `~/.continue/config.yaml`, which `glyd connect continue`
 prints; `cn` called its tools with those settings as they are. `cn -p "TASK" --auto` runs one task with its tools allowed; each session is kept in
 `~/.continue/sessions/`.
+
+**OpenCode** (`curl -fsSL https://opencode.ai/v2/install | bash`). `glyd code` opens it with nothing to set up (above); `glyd connect opencode` prints the
+settings for `~/.config/opencode/opencode.json`, for a session you start yourself. `opencode run --standalone --auto "TASK"` runs one task with its tools allowed.
 
 **Hermes Agent** (`pip install hermes-agent`, Python 3.11 to 3.13, in a virtual environment of its own: it pins its packages). Give it the server as a custom
 provider in `~/.hermes/config.yaml`:
@@ -119,9 +148,9 @@ is `high`, `max` is `xhigh`). `--reasoning-effort-map` changes it effort by effo
 
 The clients are checked in [tests/clients/](https://github.com/surya-koritala/Glyd/tree/main/tests/clients): `run.sh URL [KEY]`
 runs the OpenAI, Anthropic, Ollama, LangChain and Open Responses checks, each with the newest release of its library, against a
-running server; `agents_check.sh URL` runs Claude Code, Continue's `cn` and Hermes Agent, each in a throwaway environment, through the task above and
+running server; `agents_check.sh URL` runs Claude Code, Continue's `cn`, OpenCode and Hermes Agent, each in a throwaway environment, through the task above and
 checks the file each wrote, its reply and its record of the session; `openwebui_check.py URL --tools` checks an Open WebUI container, a tool of its own
-called through each of its connections. All of them ran against Qwen4-35B-A3B at wren on a 24 GB card on 2026-12-10
+called through each of its connections. All of them but OpenCode ran against Qwen4-35B-A3B at wren on a 24 GB card on 2026-12-10
 ([the record](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/m3-verification-2026-12-10/clients)). Open WebUI runs a tool and asks for the
 reply in a chat of its own page; to a caller of its API it hands the model's call, which is what the check sees.
 
