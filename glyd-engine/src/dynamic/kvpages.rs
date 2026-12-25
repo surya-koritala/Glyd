@@ -63,12 +63,13 @@ pub(super) struct Lossless {
     pub seen: Vec<u32>,
     pub rows_k: Buf,
     pub rows_v: Buf,
-    /// A pass's rows' slots in each group's blocks, and for each kind of decode (window, sequences a row) the rows' lengths and first tokens: made
-    /// once a pass (`kv12_prepare`), every layer's write and decode reading its part's rows.
+    /// A pass's rows' slots in each group's blocks, and for each kind of decode (window, sequences a row, query heads a kv head in a sequence) the rows' lengths and first tokens and
+    /// which are read together (`Dyn::joined_prepare`): made once a pass (`kv12_prepare`), every layer's write and decode reading its part's rows.
     pub slots: Vec<Buf>,
-    pub kinds: Vec<(usize, usize)>,
+    pub kinds: Vec<(usize, usize, usize)>,
     pub lens: Vec<Buf>,
     pub first: Vec<Buf>,
+    pub led: Vec<Buf>,
     pub stage_k: Buf,
     pub stage_v: Buf,
     /// The pages a latent's attention unpacks for a sequence (`kv12_latents`): its blocks up to its rows' last position, -1 past them; a context's blocks.
@@ -237,11 +238,11 @@ impl Lossless {
             let (g, parts) = if s.one { (1, 1) } else { (nq / s.heads, (nq / s.heads).div_ceil(MAX_G)) };
             widest = widest.max(s.heads * s.channels);
             let stage_blocks = super::kv12::stage_blocks(&s, ctx, chunk);
-            let kind = match kinds.iter().position(|&k| k == (s.window, parts)) {
+            let kind = match kinds.iter().position(|&k| k == (s.window, parts, g / parts)) {
                 _ if s.one => 0,
                 Some(i) => i,
                 None => {
-                    kinds.push((s.window, parts));
+                    kinds.push((s.window, parts, g / parts));
                     kinds.len() - 1
                 }
             };
@@ -271,6 +272,7 @@ impl Lossless {
         let slots: Vec<Buf> = (0..groups).map(|_| Buf::new(8 * rows)).collect::<Result<_>>()?;
         let lens: Vec<Buf> = kinds.iter().map(|k| Buf::new(4 * rows * k.1)).collect::<Result<_>>()?;
         let first: Vec<Buf> = kinds.iter().map(|k| Buf::new(4 * rows * k.1)).collect::<Result<_>>()?;
+        let led: Vec<Buf> = kinds.iter().map(|k| Buf::new(4 * rows * k.1)).collect::<Result<_>>()?;
         let (stage_k, stage_v) = (Buf::new(stage(false))?, Buf::new(stage(true))?);
         let list = Buf::new(4 * (ctx.div_ceil(16) + 1))?;
         // the decode's plan: the same splits for every call (a sequence's bits depend on them), the bf16 cache's decode's (attn::LibDecode)
@@ -298,7 +300,7 @@ impl Lossless {
             + stage_v.bytes
             + list.bytes
             + ws.bytes
-            + slots.iter().chain(&lens).chain(&first).chain(&status).map(|b| b.bytes).sum::<usize>();
+            + slots.iter().chain(&lens).chain(&first).chain(&led).chain(&status).map(|b| b.bytes).sum::<usize>();
         Ok(Lossless {
             rings: out,
             _escape: escape,
@@ -311,6 +313,7 @@ impl Lossless {
             kinds,
             lens,
             first,
+            led,
             stage_k,
             stage_v,
             list,
@@ -396,8 +399,10 @@ impl Dyn {
             }
         }
         self.at.set(None);
-        for (i, &(window, sp)) in lx.kinds.iter().enumerate() {
+        for (i, &(window, sp, g)) in lx.kinds.iter().enumerate() {
             self.kern.kv12_rows(s, pos.1, n, (0, 0), window, sp, 0, lx.lens[i].ptr, lx.first[i].ptr)?;
+            let splits = self.ldec.as_ref().map_or(lx.splits, |d| d.splits_of(window));
+            self.joined_prepare((sp, g), (lx.lens[i].ptr, lx.first[i].ptr), splits, lx.led[i].ptr)?;
         }
         Ok(())
     }
@@ -437,18 +442,41 @@ impl Dyn {
     /// The decode attention of n rows (queries `q`, out `att`, [n, nq d] each) over ring `ring`'s pages, at the lengths and first tokens the pass made.
     pub(super) unsafe fn kv12_decode(&self, ring: usize, n: usize, nq: usize, q: u64, att: u64) -> Result<()> {
         // (every row a sequence of the decode's, its parts of query heads more; all of them the same sequence's pages: its table, rows 0 apart)
-        self.kv12_decode_at(ring, n, nq, q, att, (self.table(ring), 0), self.row0())
+        self.kv12_decode_at(ring, n, nq, q, att, (self.table(ring), 0), self.row0(), false)
     }
 
-    /// `kv12_decode` of the n rows from row `row0` of the pass, the call's sequence b (row b / parts's query heads' part b % parts) through table `tab.0` + b `tab.1`.
+    /// `kv12_decode` of the n rows from row `row0` of the pass, the call's sequence b (row b / parts's query heads' part b % parts) through table `tab.0` + b `tab.1`; `lead`: as
+    /// `lib_decode_at`'s.
     #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn kv12_decode_at(&self, ring: usize, n: usize, nq: usize, q: u64, att: u64, tab: (u64, usize), row0: usize) -> Result<()> {
+    pub(super) unsafe fn kv12_decode_at(&self, ring: usize, n: usize, nq: usize, q: u64, att: u64, tab: (u64, usize), row0: usize, lead: bool) -> Result<()> {
         let lx = self.lossless.as_ref().expect("a ring with pages");
         let rp = lx.rings[ring].as_ref().expect("a ring with pages");
         let s = self.dev.stream;
         let at = 4 * (row0 * rp.parts) as u64;
         let stride = (nq * rp.shape.channels / rp.parts) as i64;
         self.dcalls.set(self.dcalls.get() + 1);
+        let splits = self.ldec.as_ref().map_or(lx.splits, |d| d.splits_of(rp.shape.window));
+        if lead && super::attn::joins_rows() {
+            let joined = crate::fold::Joined { led: lx.led[rp.kind].ptr + at, tiles: crate::fold::joined_room(rp.g).0 };
+            let tables = (tab.0, tab.1 as i64, lx.lens[rp.kind].ptr + at, lx.first[rp.kind].ptr + at, rp.shape.round);
+            let (pages, ws) = ((rp.pool.ptr, rp.kbase.ptr, rp.vbase.ptr), (lx.ws.ptr, lx.ws.bytes));
+            if crate::fold::kv_decode(
+                &rp.geom,
+                rp.g as i64,
+                pages,
+                (q, stride),
+                tables,
+                (n * rp.parts) as i64,
+                splits,
+                rp.shape.scale,
+                (att, stride),
+                ws,
+                joined,
+                s,
+            )? {
+                return Ok(());
+            }
+        }
         self.lib.kv_decode_from(
             &rp.geom,
             rp.g as i64,
@@ -463,7 +491,7 @@ impl Dyn {
             lx.first[rp.kind].ptr + at,
             rp.shape.round,
             (n * rp.parts) as i64,
-            self.ldec.as_ref().map_or(lx.splits, |d| d.splits_of(rp.shape.window)),
+            splits,
             rp.shape.scale,
             att,
             stride,

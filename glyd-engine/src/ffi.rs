@@ -2082,7 +2082,20 @@ impl GpuOps for Lib {
         // (the engine's own kernel, from the library's source: R17's `fold`)
         let tables = (block_table, bt_stride, seq_lens, 0, false);
         if crate::fold::on()
-            && crate::fold::kv_decode(g, group, (pool, kbase, vbase), (q, q_stride), tables, b, splits, scale, (out, out_stride), (ws, ws_bytes), cs)?
+            && crate::fold::kv_decode(
+                g,
+                group,
+                (pool, kbase, vbase),
+                (q, q_stride),
+                tables,
+                b,
+                splits,
+                scale,
+                (out, out_stride),
+                (ws, ws_bytes),
+                Default::default(),
+                cs,
+            )?
         {
             return Ok(());
         }
@@ -2115,7 +2128,20 @@ impl GpuOps for Lib {
         // (the engine's own kernel, from the library's source: R17's `fold`)
         let tables = (block_table, bt_stride, seq_lens, first, round);
         if crate::fold::on()
-            && crate::fold::kv_decode(g, group, (pool, kbase, vbase), (q, q_stride), tables, b, splits, scale, (out, out_stride), (ws, ws_bytes), cs)?
+            && crate::fold::kv_decode(
+                g,
+                group,
+                (pool, kbase, vbase),
+                (q, q_stride),
+                tables,
+                b,
+                splits,
+                scale,
+                (out, out_stride),
+                (ws, ws_bytes),
+                Default::default(),
+                cs,
+            )?
         {
             return Ok(());
         }
@@ -2209,7 +2235,7 @@ impl GpuOps for Lib {
         cs: Stream,
     ) -> Result<()> {
         // (the engine's own kernel, from the library's source: R17's `fold`)
-        if crate::fold::on() && crate::fold::kv_decode_bf16((q, q_stride), cache, seqs, heads, scores, (out, out_stride), workspace, cs)? {
+        if crate::fold::on() && crate::fold::kv_decode_bf16((q, q_stride), cache, seqs, heads, scores, (out, out_stride), workspace, Default::default(), cs)? {
             return Ok(());
         }
         self.library_kv_decode_bf16(q, q_stride, cache, seqs, heads, scores, out, out_stride, workspace, cs)

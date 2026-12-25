@@ -1737,6 +1737,7 @@ pub struct KvAttnParams {
     pub kc: u64,
     pub vc: u64,
     pub cap: i32,
+    pub led: u64,
 }
 
 /// The decode attention's CTA: kvc::NW warps.
@@ -1748,7 +1749,7 @@ fn atoi(v: Option<String>) -> Option<i32> {
 }
 
 /// The plan's least pages a CTA (GLYD_KV_PPC_MIN: 4 to 64, else 16), read at each call.
-fn kv_ppc_min() -> i32 {
+pub(crate) fn kv_ppc_min() -> i32 {
     atoi(crate::tune!("GLYD_KV_PPC_MIN")).filter(|v| (KV_NW as i32..=64).contains(v)).unwrap_or(4 * KV_NW as i32)
 }
 
@@ -1848,6 +1849,7 @@ pub unsafe fn kv_decode(
     scale: f64,
     (out, out_stride): (u64, i64),
     (ws, ws_bytes): (u64, usize),
+    joined: Joined,
     cs: Stream,
 ) -> Result<bool> {
     let (h, d, a) = (g.heads, g.dim, g.arena);
@@ -1908,9 +1910,10 @@ pub unsafe fn kv_decode(
         out_stride,
         first,
         round: round as i32,
+        led: joined.led,
         ..KvAttnParams::default()
     };
-    kv_attn(p, b, d, splits, cs)?;
+    kv_attn(p, b, d, splits, joined.tiles, cs)?;
     Ok(true)
 }
 
@@ -1927,6 +1930,7 @@ pub unsafe fn kv_decode_bf16(
     (scale, round): (f64, bool),
     (out, out_stride): (u64, i64),
     (ws, ws_bytes): (u64, usize),
+    joined: Joined,
     cs: Stream,
 ) -> Result<bool> {
     if kv_variant() || d % KV_D != 0 || d < KV_D || d > 4 * KV_D || d == 3 * KV_D || !(0..=65535).contains(&b) {
@@ -1977,18 +1981,59 @@ pub unsafe fn kv_decode_bf16(
         kc,
         vc,
         cap: cap.min(i32::MAX as i64) as i32,
+        led: joined.led,
         ..KvAttnParams::default()
     };
-    kv_attn(p, b, d, splits, cs)?;
+    kv_attn(p, b, d, splits, joined.tiles, cs)?;
     Ok(true)
 }
 
-/// kv_attn_launch's default kernel (the merge in it, no page ahead): grid (H, B, splits), 4 warps, by the head's width and the cache's kind.
-unsafe fn kv_attn(p: KvAttnParams, b: i64, d: i64, splits: i64, cs: Stream) -> Result<()> {
+/// The sequences of a decode attention call that one CTA takes together, their keys and values read once for all of them (AttnParams `led`, made by `kv_joined`; 0: each sequence by itself),
+/// and the tiles of 8 query heads a CTA scores against each page (1 or 2).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Joined {
+    pub led: u64,
+    pub tiles: usize,
+}
+
+/// The tiles of 8 columns a call's CTAs take where `group` query heads stand to a kv head, and the sequences that fill them.
+pub fn joined_room(group: usize) -> (usize, usize) {
+    let tiles = if group > 2 { 2 } else { 1 };
+    (tiles, (8 * tiles / group.max(1)).max(1))
+}
+
+/// The sequences the CTAs of a decode attention call take together (`Joined::led`, int32 [n parts]), by the fold_kv_joined kernel: of `n` rows of the conversations `slot`
+/// (int32 each, negative for a padding row), a row's query heads in `parts` sequences whose lengths and first tokens are `lens` and `first`, for calls of `splits` splits, at most `most`
+/// sequences together. (Which go together changes what is read, never a sequence's bits.)
+///
+/// # Safety
+/// Live buffers of those sizes; a context with the engine's module is current.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn kv_joined(slot: u64, (n, parts): (usize, usize), (lens, first): (u64, u64), splits: i64, most: usize, led: u64, cs: Stream) -> Result<()> {
+    use crate::dev::here;
+    use crate::kt;
+    use crate::launch;
+    let g = [((n * parts) as u32).div_ceil(256), 1, 1];
+    let floor = kv_floor((n * parts) as i64, 1, sm_count()?);
+    launch!(here::<kt::fold_kv_joined>()?, g, [256, 1, 1], cs; slot, n as i32, parts as i32, lens, first, splits as i32, kv_ppc_min(), floor, most as i32, led)
+}
+
+/// kv_attn_launch's default kernel (the merge in it, no page ahead): grid (H, B, splits), 4 warps, by the head's width, the cache's kind and the tiles a CTA scores (`Joined`).
+unsafe fn kv_attn(p: KvAttnParams, b: i64, d: i64, splits: i64, tiles: usize, cs: Stream) -> Result<()> {
     use crate::dev::here;
     use crate::kt;
     use crate::launch;
     let (g, blk) = ([p.h as u32, b as u32, splits as u32], [32 * KV_NW as u32, 1, 1]);
+    if tiles > 1 {
+        return match (p.kc != 0, d / KV_D) {
+            (false, 1) => launch!(here::<kt::fold_kv_attn_two_1>()?, g, blk, cs; p),
+            (false, 2) => launch!(here::<kt::fold_kv_attn_two_2>()?, g, blk, cs; p),
+            (false, _) => launch!(here::<kt::fold_kv_attn_two_4>()?, g, blk, cs; p),
+            (true, 1) => launch!(here::<kt::fold_kv_attn_bf16_two_1>()?, g, blk, cs; p),
+            (true, 2) => launch!(here::<kt::fold_kv_attn_bf16_two_2>()?, g, blk, cs; p),
+            (true, _) => launch!(here::<kt::fold_kv_attn_bf16_two_4>()?, g, blk, cs; p),
+        };
+    }
     match (p.kc != 0, d / KV_D) {
         (false, 1) => launch!(here::<kt::fold_kv_attn_1>()?, g, blk, cs; p),
         (false, 2) => launch!(here::<kt::fold_kv_attn_2>()?, g, blk, cs; p),
@@ -4140,7 +4185,10 @@ fn kv_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, Vec<
                         let heads = (h as i64, g as i64, d as i64);
                         let ra = lib.library_kv_decode_bf16(qb.ptr, w, cache, seqs, heads, (0.0883883, round), oa.ptr, w, (wa.ptr, ws_bytes), dev.stream);
                         synced(dev, || format!("the library's decode attention, {what}"))?;
-                        (ra, kv_decode_bf16((qb.ptr, w), cache, seqs, heads, (0.0883883, round), (ob.ptr, w), (wb.ptr, ws_bytes), dev.stream))
+                        (
+                            ra,
+                            kv_decode_bf16((qb.ptr, w), cache, seqs, heads, (0.0883883, round), (ob.ptr, w), (wb.ptr, ws_bytes), Joined::default(), dev.stream),
+                        )
                     } else {
                         let ra = lib.library_kv_decode_from(
                             &geom,
@@ -4179,6 +4227,7 @@ fn kv_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, Vec<
                                 0.0883883,
                                 (ob.ptr, w),
                                 (wb.ptr, ws_bytes),
+                                Joined::default(),
                                 dev.stream,
                             ),
                         )
@@ -5354,7 +5403,7 @@ mod tests {
         use std::mem::{offset_of, size_of};
         assert_eq!(size_of::<KvRawPool>(), 40);
         assert_eq!((offset_of!(KvRawPool, ns), offset_of!(KvRawPool, plane)), (24, 32));
-        assert_eq!(size_of::<KvAttnParams>(), 248);
+        assert_eq!(size_of::<KvAttnParams>(), 256);
         let at = [
             offset_of!(KvAttnParams, nc),
             offset_of!(KvAttnParams, raw),
@@ -5365,8 +5414,9 @@ mod tests {
             offset_of!(KvAttnParams, round),
             offset_of!(KvAttnParams, kc),
             offset_of!(KvAttnParams, cap),
+            offset_of!(KvAttnParams, led),
         ];
-        assert_eq!(at, [80, 88, 128, 144, 176, 184, 216, 224, 240]);
+        assert_eq!(at, [80, 88, 128, 144, 176, 184, 216, 224, 240, 248]);
         assert_eq!(size_of::<KvPrefillParams>(), 232);
         let pf = [
             offset_of!(KvPrefillParams, nc),

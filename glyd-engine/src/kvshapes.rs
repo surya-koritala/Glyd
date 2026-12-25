@@ -1,12 +1,14 @@
 //! A known answer for the lossless KV cache of every head dimension the library holds (128, 256 and 512 channels; 256 and 512 are held as two and four of the page's heads of 128): bf16 keys and values made on the host
 //! (in the windows of their channels, and out of them, and with every kind of special value), written through `glyd_gpu_kv_write`, read back through `glyd_gpu_kv_gather` and compared bit for bit with what was written, and
 //! the decode attention (`glyd_gpu_kv_decode`) and the prompt attention (`glyd_gpu_kv_prefill`) against attention computed on the host from the same values; a batch of sequences in one decode
-//! call against each alone and against a bf16 cache (`decode_batch`). No model: `glyd-engine kvshapes`, in the GPU job.
+//! call against each alone and against a bf16 cache (`decode_batch`), and the rows of one conversation read together against each read alone (`joined`). No model: `glyd-engine kvshapes`, in the GPU job.
 //! `glyd-engine kvprefill` times the prompt attention against the unpack of the pages to a bf16 ring and the bf16 kernel on it.
 
 use crate::dev::{Buf, Dev};
 use crate::ffi::{KvGeom, Lib, Result, KV_ONE_STREAM};
 use crate::gpu_ops::GpuOps;
+
+mod joined;
 
 struct Rng(u64);
 
@@ -1425,6 +1427,20 @@ pub fn run() -> Result<bool> {
     // layout's (2 x 256, 4) and heads of 128
     for (h, d, g, round) in [(8, 256, 2, true), (1, 512, 8, true), (2, 256, 4, false), (4, 128, 8, false)] {
         ok &= decode_batch(&lib, &dev, h, d, g, round)?;
+    }
+    // a step's rows of one conversation read together: the same layers', a window of 1,024 as one of 100 tokens, a row's query heads in one call's sequences or two
+    for (shape, parts, window, round) in [
+        ((8, 256, 2), 1, 100, true),
+        ((1, 512, 8), 2, 0, true),
+        ((2, 256, 4), 1, 0, false),
+        ((4, 128, 8), 1, 0, false),
+        ((8, 128, 4), 1, 100, false),
+        ((8, 128, 1), 1, 0, false),
+    ] {
+        // (the floor a model's decode sets, and a plan of few shares)
+        for floor in [32, 1] {
+            ok &= joined::check(&lib, &dev, shape, parts, (window, floor), round)?;
+        }
     }
     // the prompt attention: gemma-4-12B's sliding (8 x 256, 2 queries a head) and global (1 x 512, 16) layers among them
     for (h, d, g) in [(8, 128, 4), (4, 256, 4), (8, 256, 2), (1, 512, 16), (2, 512, 4)] {
