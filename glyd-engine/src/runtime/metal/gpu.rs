@@ -327,6 +327,12 @@ fn parts_of(rows: usize) -> usize {
     (128 * 64usize).div_ceil(rows.max(1)).next_power_of_two().clamp(2, PARTS)
 }
 
+/// The SIMD groups that share a row of `dim` values in its norm (kernels.metal): 256 values each, eight at most (NORM_PARTS). Part of the order of adding, as
+/// `parts_of` is: by the row's width alone.
+fn norm_parts(dim: usize) -> usize {
+    (dim / 256).clamp(1, 8)
+}
+
 /// The pairs of one expert at most that a group of `experts` (products.metal) takes together, and those that a group of its kernel of few takes.
 const RUN: usize = 16;
 const FEW_PAIRS: usize = 4;
@@ -847,7 +853,8 @@ impl Pass<'_> {
     #[allow(clippy::too_many_arguments)]
     pub fn rms_norm(&mut self, x: &Buf, at: usize, w: &Buf, y: &Buf, to: usize, dim: usize, rows: usize, eps: f32, mode: u32) -> Result<()> {
         need("rms_norm", &[(x, at, sz(&[4, dim, rows]), "input"), (w, 0, sz(&[4, dim]), "weight"), (y, to, sz(&[4, dim, rows]), "output")])?;
-        self.run("rms_norm", &[Arg::At(x, at), Arg::B(w), Arg::At(y, to), Arg::U32(u(dim)?), Arg::F32(eps), Arg::U32(mode)], (rows, 1, 1))
+        let a = [Arg::At(x, at), Arg::B(w), Arg::At(y, to), Arg::U32(u(dim)?), Arg::F32(eps), Arg::U32(mode)];
+        self.run_wide("rms_norm", &a, (rows, 1, 1), norm_parts(dim).min(self.gpu.widest("rms_norm")?))
     }
 
     /// out = silu(g) u, n values.
