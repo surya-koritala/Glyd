@@ -356,7 +356,7 @@ pub fn cu(call: &str, status: c_int) -> Result<()> {
 }
 
 /// The C API version this binding is written for (glyd_gpu.h's GLYD_GPU_API_VERSION).
-pub const API_VERSION: c_int = 26;
+pub const API_VERSION: c_int = 27;
 
 /// The name a library call goes by in an error: the function's own.
 macro_rules! call {
@@ -1112,6 +1112,7 @@ impl Lib {
         (workspace, workspace_bytes): (u64, usize),
         cs: Stream,
     ) -> Result<()> {
+        crate::fold::bf16_cache_on_a_line(kc, vc)?;
         let r = (self.api(call!("kv_decode_bf16"))?.glyd_gpu_kv_decode_bf16)(
             q as *const u16,
             q_stride,
@@ -2082,7 +2083,20 @@ impl GpuOps for Lib {
         // (the engine's own kernel, from the library's source: R17's `fold`)
         let tables = (block_table, bt_stride, seq_lens, 0, false);
         if crate::fold::on()
-            && crate::fold::kv_decode(g, group, (pool, kbase, vbase), (q, q_stride), tables, b, splits, scale, (out, out_stride), (ws, ws_bytes), cs)?
+            && crate::fold::kv_decode(
+                g,
+                group,
+                (pool, kbase, vbase),
+                (q, q_stride),
+                tables,
+                b,
+                splits,
+                scale,
+                (out, out_stride),
+                (ws, ws_bytes),
+                Default::default(),
+                cs,
+            )?
         {
             return Ok(());
         }
@@ -2115,7 +2129,20 @@ impl GpuOps for Lib {
         // (the engine's own kernel, from the library's source: R17's `fold`)
         let tables = (block_table, bt_stride, seq_lens, first, round);
         if crate::fold::on()
-            && crate::fold::kv_decode(g, group, (pool, kbase, vbase), (q, q_stride), tables, b, splits, scale, (out, out_stride), (ws, ws_bytes), cs)?
+            && crate::fold::kv_decode(
+                g,
+                group,
+                (pool, kbase, vbase),
+                (q, q_stride),
+                tables,
+                b,
+                splits,
+                scale,
+                (out, out_stride),
+                (ws, ws_bytes),
+                Default::default(),
+                cs,
+            )?
         {
             return Ok(());
         }
@@ -2209,7 +2236,7 @@ impl GpuOps for Lib {
         cs: Stream,
     ) -> Result<()> {
         // (the engine's own kernel, from the library's source: R17's `fold`)
-        if crate::fold::on() && crate::fold::kv_decode_bf16((q, q_stride), cache, seqs, heads, scores, (out, out_stride), workspace, cs)? {
+        if crate::fold::on() && crate::fold::kv_decode_bf16((q, q_stride), cache, seqs, heads, scores, (out, out_stride), workspace, Default::default(), cs)? {
             return Ok(());
         }
         self.library_kv_decode_bf16(q, q_stride, cache, seqs, heads, scores, out, out_stride, workspace, cs)

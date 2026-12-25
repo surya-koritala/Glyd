@@ -1,12 +1,14 @@
 //! A known answer for the lossless KV cache of every head dimension the library holds (128, 256 and 512 channels; 256 and 512 are held as two and four of the page's heads of 128): bf16 keys and values made on the host
 //! (in the windows of their channels, and out of them, and with every kind of special value), written through `glyd_gpu_kv_write`, read back through `glyd_gpu_kv_gather` and compared bit for bit with what was written, and
 //! the decode attention (`glyd_gpu_kv_decode`) and the prompt attention (`glyd_gpu_kv_prefill`) against attention computed on the host from the same values; a batch of sequences in one decode
-//! call against each alone and against a bf16 cache (`decode_batch`). No model: `glyd-engine kvshapes`, in the GPU job.
+//! call against each alone and against a bf16 cache (`decode_batch`), and the rows of one conversation read together against each read alone (`joined`). No model: `glyd-engine kvshapes`, in the GPU job.
 //! `glyd-engine kvprefill` times the prompt attention against the unpack of the pages to a bf16 ring and the bf16 kernel on it.
 
 use crate::dev::{Buf, Dev};
 use crate::ffi::{KvGeom, Lib, Result, KV_ONE_STREAM};
 use crate::gpu_ops::GpuOps;
+
+mod joined;
 
 struct Rng(u64);
 
@@ -116,8 +118,10 @@ fn shape(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize) -> Result<bool> {
     let geom = KvGeom { heads: h as i64, dim: d as i64, arena: A, page_stride: page, escape: escape.ptr, nchunks, raw: raw.ptr, nslabs };
     let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ (h * 1000 + d) as u64);
     let mut bad = 0;
-    for (label, far, wild) in [("tame", 15, 0), ("wild", 15, 5)] {
-        let (k, v) = (values(&mut r, n, h, d, far, wild), values(&mut r, n, h, d, far, wild));
+    // (the third kind for the decode attention's sake: among `values`' far keys one is so large that its token takes the whole softmax, and no output then shows whether the others were read)
+    for (label, far, wild) in [("tame", 15, 0), ("wild", 15, 5), ("tame, none far above", 15, 0)] {
+        let mut made = || if label.ends_with("above") { near(&mut r, n, h, d, far) } else { values(&mut r, n, h, d, far, wild) };
+        let (k, v) = (made(), made());
         let (kb, vb) = (bases(&k, n, h, d), bases(&v, n, h, d));
         let (kbuf, vbuf) = (Buf::new(2 * k.len())?, Buf::new(2 * v.len())?);
         kbuf.write(0, &k)?;
@@ -264,7 +268,7 @@ fn shape(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize) -> Result<bool> {
                     needed += (tight > 1.0) as usize;
                 }
                 let fine = off == 0 && needed <= rounding_allowed(got.len());
-                println!("{} {h} heads x {d}, {g} queries to a head, {len} tokens from {first}: decode attention, {off} of {} values past 1.5% + 0.002 + 2^-8 of their terms (worst {worst:.2} of the bound), {needed} needed the 2^-8 term (at most {})", if fine { "ok  " } else { "FAIL" }, got.len(), rounding_allowed(got.len()));
+                println!("{} {h} heads x {d}, {g} queries to a head, {label}, {len} tokens from {first}: decode attention, {off} of {} values past 1.5% + 0.002 + 2^-8 of their terms (worst {worst:.2} of the bound), {needed} needed the 2^-8 term (at most {})", if fine { "ok  " } else { "FAIL" }, got.len(), rounding_allowed(got.len()));
                 if !fine {
                     bad += 1;
                 }
@@ -330,7 +334,13 @@ fn decode_batch(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize, round: bool)
     }
     // (each sequence's keys and values; the pages written through the table; a bf16 cache of the pool's places, the places past a sequence's end infinities and not-a-numbers)
     let w = h * d;
-    let kv: Vec<(Vec<u16>, Vec<u16>)> = BATCH.iter().map(|s| (values(&mut r, s.0, h, d, 15, 0), values(&mut r, s.0, h, d, 15, 0))).collect();
+    // (`near`: every token has a part of the softmax, so that one left out shows)
+    let mut kv: Vec<(Vec<u16>, Vec<u16>)> = BATCH.iter().map(|s| (near(&mut r, s.0, h, d, 15), near(&mut r, s.0, h, d, 15))).collect();
+    // (every second channel's values have one sign, so that its outputs are as large as their terms. A mean over a few such tokens with signs of their own is far smaller than its terms, and the
+    // rounding of the probabilities is then most of its difference from the host's. The other channels keep their signs: there a token left out shows)
+    for (_, v) in kv.iter_mut() {
+        v.iter_mut().enumerate().filter(|(i, _)| i % 2 == 0).for_each(|(i, x)| *x = (*x & 0x7FFF) | (((i % d) / 2 % 2) as u16) << 15);
+    }
     let (mut kc, mut vc) = (vec![0u16; blocks * 16 * w], vec![0u16; blocks * 16 * w]);
     for (i, x) in kc.iter_mut().chain(vc.iter_mut()).enumerate() {
         *x = [0x7FC0, 0x7F80, 0xFF80, 0xFFC1][i % 4];
@@ -569,6 +579,41 @@ fn decode_batch(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize, round: bool)
                 if bf16 { ", over the bf16 cache" } else { "" }
             ),
         );
+    }
+    // (a bf16 cache that begins inside a 16-byte line, which the kernel would read from the line's start: refused in words, by the engine and by the library's own call, and nothing written)
+    for (what, kc, vc) in [("keys", kcb.ptr + 4, vcb.ptr), ("values", kcb.ptr, vcb.ptr + 8)] {
+        for library in [false, true] {
+            let o3 = Buf::zeroed(2 * rows * width)?;
+            let (cache, seqs, heads) = ((kc, vc, t2b.ptr, 2 * stride as i64, 0), (l2b.ptr, f2b.ptr, rows as i64, splits), (h as i64, g as i64, d as i64));
+            // SAFETY: as above; the call is to be refused before it reads or writes.
+            let r = unsafe {
+                if library {
+                    lib.library_kv_decode_bf16(
+                        q2b.ptr,
+                        width as i64,
+                        cache,
+                        seqs,
+                        heads,
+                        (scale, round),
+                        o3.ptr,
+                        width as i64,
+                        (ws2.ptr, ws2_bytes),
+                        dev.stream,
+                    )
+                } else {
+                    lib.kv_decode_bf16(q2b.ptr, width as i64, cache, seqs, heads, (scale, round), o3.ptr, width as i64, (ws2.ptr, ws2_bytes), dev.stream)
+                }
+            };
+            let said = r.err().map(|e| e.to_string()).unwrap_or_default();
+            let written = read(&o3)?.iter().filter(|&&x| x != 0).count();
+            say(
+                said.contains(&format!("the cache's {what} begin")) && written == 0,
+                format!(
+                    "{what} that begin inside a 16-byte line, {}: {written} values written, the answer \"{said}\"",
+                    if library { "the library's call" } else { "the engine's call" }
+                ),
+            );
+        }
     }
     lib.kv_floor_set(0)?;
     Ok(bad == 0)
@@ -1426,6 +1471,20 @@ pub fn run() -> Result<bool> {
     for (h, d, g, round) in [(8, 256, 2, true), (1, 512, 8, true), (2, 256, 4, false), (4, 128, 8, false)] {
         ok &= decode_batch(&lib, &dev, h, d, g, round)?;
     }
+    // a step's rows of one conversation read together: the same layers', a window of 1,024 as one of 100 tokens, a row's query heads in one call's sequences or two
+    for (shape, parts, window, round) in [
+        ((8, 256, 2), 1, 100, true),
+        ((1, 512, 8), 2, 0, true),
+        ((2, 256, 4), 1, 0, false),
+        ((4, 128, 8), 1, 0, false),
+        ((8, 128, 4), 1, 100, false),
+        ((8, 128, 1), 1, 0, false),
+    ] {
+        // (the floor a model's decode sets, and the GPU's own: a plan of few shares, by the call's sequences and kv heads)
+        for floor in [32, 0] {
+            ok &= joined::check(&lib, &dev, shape, parts, (window, floor), round)?;
+        }
+    }
     // the prompt attention: gemma-4-12B's sliding (8 x 256, 2 queries a head) and global (1 x 512, 16) layers among them
     for (h, d, g) in [(8, 128, 4), (4, 256, 4), (8, 256, 2), (1, 512, 16), (2, 512, 4)] {
         ok &= prefill(&lib, &dev, h, d, g)?;
@@ -1468,29 +1527,35 @@ mod tests {
         assert_eq!((rounding_allowed(50), rounding_allowed(100), rounding_allowed(4096)), (1, 1, 40));
     }
 
-    /// An index proof on paper, which runs no kernel (the kernel's own values are what `kvshapes` holds on a GPU): the two closures below are this test's, so a
-    /// change to the kernel cannot fail it. The bf16 decode's values (gpu/glyd_gpu_kernels.h `bf16_words`, then `transpose8x8` in attn_kernel): a lane reads words 8 i + q and 8 i + 4 + q of the page's tokens g and g + 8, as
-    /// it reads the keys, and one 8 x 8 transpose (movmatrix .trans: lane l holds row l / 4, columns 2 (l % 4) and the next, the first in the low half, before and after) makes each
-    /// of V^T's fragments, which the kernel read a value at a time before: f[i].x channel 16 i + g of tokens 2 q and 2 q + 1, .y the channel 8 on, .z and .w the tokens 8 on.
+    /// An index proof on paper, which runs no kernel (the kernel's own values are what `kvshapes` holds on a GPU): the closures below are this test's, so a change to the kernel cannot fail it. The
+    /// bf16 decode's page (gpu/glyd_gpu_kernels.h `bf16_rows`, `tile_put`, `tile_frag`): a lane reads channels 8 (l % 16) on of tokens 2 j + l / 16, puts them in a row of the tile a token, and
+    /// takes the products' fragments from it with ldmatrix (lane l names a row; the four matrices' rows are lanes 0-7, 8-15, 16-23 and 24-31's; lane l then holds row l / 4, columns 2 (l % 4)
+    /// and the next, the first in the low half; .trans the same of each matrix turned): the keys' .x, .z of tokens l / 4 and .y, .w 8 on, channels 16 i + 2 q (.x, .y) and 8 on; the values' .x, .y
+    /// of tokens 2 q and the next and .z, .w 8 on, channels 16 i + g (.x, .z) and 8 on.
     #[test]
-    fn the_values_words_transposed_are_the_gathered_fragments() {
+    fn a_page_put_down_in_rows_gives_the_keys_and_the_turned_values() {
         let v = |t: usize, c: usize| (t * 128 + c) as u32; // (a page's values [16 tokens][128 channels], each its own)
-        let word = |t: usize, w: usize| v(t, 2 * w) | v(t, 2 * w + 1) << 16;
-        let trans = |w: [u32; 32]| -> [u32; 32] {
-            let m = |r: usize, c: usize| (w[4 * r + c / 2] >> (16 * (c % 2))) & 0xFFFF;
-            std::array::from_fn(|l| m(2 * (l % 4), l / 4) | m(2 * (l % 4) + 1, l / 4) << 16)
-        };
+        let mut tile = [[u32::MAX; 128]; 16];
+        for (j, l, c) in (0..8).flat_map(|j| (0..32).flat_map(move |l| (0..8).map(move |c| (j, l, c)))) {
+            tile[2 * j + l / 16][8 * (l % 16) + c] = v(2 * j + l / 16, 8 * (l % 16) + c);
+        }
         for i in 0..8 {
-            // (the words bf16_words gives a lane (g, q) = (l / 4, l % 4): .x row g word 8 i + q, .y word 8 i + 4 + q, .z and .w row g + 8)
-            let read = |row8: usize, w4: usize| trans(std::array::from_fn(|l| word(l / 4 + row8, 8 * i + w4 + l % 4)));
-            let (x, y, z, w) = (read(0, 0), read(0, 4), read(8, 0), read(8, 4));
+            // (matrix m's row r, column c: from the address lane 8 m + r names)
+            let at = |m: usize, r: usize, c: usize| tile[(8 * m + r) % 16][16 * i + 8 * ((8 * m + r) / 16) + c];
             for l in 0..32 {
                 let (g, q) = (l / 4, l % 4);
-                let gathered = |t: usize, c: usize| v(t, c) | v(t + 1, c) << 16;
-                assert_eq!(x[l], gathered(2 * q, 16 * i + g), "x, step {i}, lane {l}");
-                assert_eq!(y[l], gathered(2 * q, 16 * i + 8 + g), "y, step {i}, lane {l}");
-                assert_eq!(z[l], gathered(8 + 2 * q, 16 * i + g), "z, step {i}, lane {l}");
-                assert_eq!(w[l], gathered(8 + 2 * q, 16 * i + 8 + g), "w, step {i}, lane {l}");
+                let plain = |m: usize| at(m, g, 2 * q) | at(m, g, 2 * q + 1) << 16;
+                let turned = |m: usize| at(m, 2 * q, g) | at(m, 2 * q + 1, g) << 16;
+                let key = |t: usize, c: usize| v(t, c) | v(t, c + 1) << 16;
+                let value = |t: usize, c: usize| v(t, c) | v(t + 1, c) << 16;
+                let c = 16 * i + 2 * q;
+                assert_eq!([0, 1, 2, 3].map(plain), [key(g, c), key(g + 8, c), key(g, c + 8), key(g + 8, c + 8)], "keys, step {i}, lane {l}");
+                let c = 16 * i + g;
+                assert_eq!(
+                    [0, 2, 1, 3].map(turned),
+                    [value(2 * q, c), value(2 * q, c + 8), value(8 + 2 * q, c), value(8 + 2 * q, c + 8)],
+                    "values, step {i}, lane {l}"
+                );
             }
         }
     }
