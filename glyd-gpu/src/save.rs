@@ -544,6 +544,8 @@ impl Layout {
 /// A save's plan: what it puts, in order.
 struct Plan {
     puts: Vec<Put>,
+    /// What glyd.json says of the levels of the model's parts (its `parts`), in the plan's own words; None: it says nothing of them.
+    parts: Option<String>,
 }
 
 fn dims(t: &TensorInfo) -> (usize, usize) {
@@ -673,7 +675,7 @@ impl Plan {
             });
         }
         puts.extend(rest);
-        Ok(Plan { puts })
+        Ok(Plan { puts, parts: None })
     }
 }
 
@@ -686,7 +688,7 @@ impl Plan {
     /// read from rows of a bf16 tensor, `{"tensor": NAME, "rows": [a, b]}` in its "from" (an expert's matrix of experts stacked in one tensor,
     /// [`Place::Rows`]): its pack and glyd.json's entry are the member's as if the source held those rows as its weight. With `"turned": true`,
     /// `"halves": true` or `"scales": NAME`, or with no rows (the tensor whole, of any of the types [`Read`] reads: an fp32 one), it is read as [`Read`]
-    /// says.
+    /// says. A plan's own `"parts"`, words, are glyd.json's as they are: at what level the engine holds each kind of matrix, those the save keeps in bf16 too.
     fn from_json(text: &str, src: &Checkpoint) -> io::Result<Plan> {
         let v = json::parse(text).map_err(|e| bad(format!("plan: {e}")))?;
         let items = v.get("puts").and_then(Value::as_array).ok_or_else(|| bad("plan: no \"puts\""))?;
@@ -818,7 +820,11 @@ impl Plan {
                 return Err(bad("plan: a put is neither a linear, a codebook matrix, signs nor a copy"));
             }
         }
-        Ok(Plan { puts })
+        let parts = match v.get("parts") {
+            None => None,
+            Some(p) => Some(p.as_str().ok_or_else(|| bad("plan: its \"parts\" are not words"))?.to_string()),
+        };
+        Ok(Plan { puts, parts })
     }
 }
 
@@ -1821,6 +1827,9 @@ fn save_as<const EXTRAS: bool>(
     ) {
         o.push(("level".into(), Value::from(level))); // (the level the lossy layout serves)
     }
+    if let (Value::Object(o), Some(parts)) = (&mut m, &plan.parts) {
+        o.push(("parts".into(), Value::from(parts.as_str()))); // (the levels of the model's parts, where the plan says them)
+    }
     if let (true, Value::Object(o), Some((_, cal))) = (EXTRAS, &mut m, &codes) {
         o.push(("calibration".into(), cal.clone())); // (how the codes were made: calibration.json as it is)
     }
@@ -1865,9 +1874,9 @@ fn save_as<const EXTRAS: bool>(
 /// before (format.py's OLD_FORMATS: [`crate::v1`]).
 const FORMATS: &[&str] = &["glyd-v1", "glyd-v2", "glyd-v3", "glyd-v4", "glyd-v5", "glyd-v6", "glyd-v7"];
 const OLD_FORMATS: &[&str] = &["glyd-v1", "glyd-v2"];
-/// glyd.json's keys (glyd 0.21 on; "tensors" from 0.25), format.py's KEYS: verify refuses any other in a save of this
+/// glyd.json's keys (glyd 0.21 on; "tensors" from 0.25; "parts" where the save's plan says them), format.py's KEYS: verify refuses any other in a save of this
 /// glyd or an older one (a key damaged), and skips it in a newer one's.
-const KEYS: &[&str] = &["format", "glyd", "source", "layout", "packs", "tensors", "level", "calibration"];
+const KEYS: &[&str] = &["format", "glyd", "source", "layout", "packs", "tensors", "level", "parts", "calibration"];
 /// The first glyd whose saves carry "tensors" (format.py's MAP_FROM): a glyd-v1 or v2 saved by it or later without
 /// them is refused, as a glyd-v3 or v4 is.
 const MAP_FROM: (u64, u64) = (0, 25);

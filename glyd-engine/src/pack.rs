@@ -413,7 +413,7 @@ pub(crate) fn plan(
     f32: &dyn Fn(&str) -> bool,
     shape: &dyn Fn(&str) -> Option<Vec<usize>>,
 ) -> Result<String> {
-    planned(c, level, form, held, f32, shape, &|_| true, false)
+    planned(c, level, form, held, f32, shape, &|_| true, false, None)
 }
 
 /// The save plan at the hummingbird level from a calibration export of the routed experts (glyd-gpu's `save_hummingbird`, src/hbpack.rs): `plan`'s at
@@ -423,7 +423,7 @@ pub(crate) fn plan(
 /// experts' module path).
 #[cfg(feature = "dev")]
 pub(crate) fn hb_plan(c: &ModelConfig, form: &Saves, f32: &dyn Fn(&str) -> bool, shape: &dyn Fn(&str) -> Option<Vec<usize>>) -> Result<String> {
-    planned(c, Layout::Hummingbird, form, None, f32, shape, &|_| true, true)
+    planned(c, Layout::Hummingbird, form, None, f32, shape, &|_| true, true, None)
 }
 
 /// What each matrix a level's save of the model in `dir` packs is chosen by (`Own`) and the layer it is of, by its name in the plan (its first member's): the model's own, not its draft
@@ -439,7 +439,8 @@ pub(crate) fn kinds_of(dir: &Path, c: &ModelConfig) -> Result<std::collections::
 }
 
 /// `plan`, or (`export`) `hb_plan`. `quantized`: whether the checkpoint holds a matrix the description names scales for in its stored form (`formats::Stored::
-/// quantized`; a random model of a release's config may hold it in bf16): a stack of experts so held is read by its scales (`read_from`).
+/// quantized`; a random model of a release's config may hold it in bf16): a stack of experts so held is read by its scales (`read_from`). `table`: the levels
+/// of the model's parts, None the family's (`Parts::of`); the plan says them where they are not the family's own (`Parts::to_say`), and so does the save.
 #[allow(clippy::too_many_arguments)]
 fn planned(
     c: &ModelConfig,
@@ -450,6 +451,7 @@ fn planned(
     shape: &dyn Fn(&str) -> Option<Vec<usize>>,
     quantized: &dyn Fn(&str) -> bool,
     export: bool,
+    table: Option<Parts>,
 ) -> Result<String> {
     let mut d = crate::runtime::describe::describe_config(c)?;
     // (a copy of the text model alone, whose config says a vision tower all the same: the checkpoint holds none, and its save copies none)
@@ -467,9 +469,10 @@ fn planned(
     if form.heads && !export && d.own_head() && held.is_none_or(Described::own_head) {
         groups.extend(head_groups(&d, &dims)?);
     }
-    // (the layout of each part of the model at the level, by the family's table)
+    // (the layout of each part of the model at the level, by the table given or the family's)
     let experts = groups.iter().flat_map(|g| &g.packs).any(|(_, own)| matches!(own, Own::Expert { .. }));
-    let parts = c.family().map_or(Parts::all(level), |f| Parts::of(f, experts, level));
+    let parts = table.unwrap_or_else(|| c.family().map_or(Parts::all(level), |f| Parts::of(f, experts, level)));
+    let said = c.family().and_then(|f| parts.to_say(f, experts, level));
     let q = |n: &str| format!("\"{n}\"");
     let from = |n: &str| match rows.get(n) {
         Some((t, a, b)) => format!("{{\"tensor\": {}, \"rows\": [{a}, {b}]}}", q(t)),
@@ -509,7 +512,8 @@ fn planned(
             }
         }
     }
-    Ok(format!("{{\"puts\": [{}]}}", puts.join(", ")))
+    let said = said.map_or(String::new(), |s| format!(", {}: {}", q(crate::parts::SAID), q(&s)));
+    Ok(format!("{{\"puts\": [{}]{said}}}", puts.join(", ")))
 }
 
 /// The save plan of the level `level` for the model in `dir` (`plan`, from its description), where the support table's row of its family says how the packer
@@ -517,6 +521,11 @@ fn planned(
 /// refuses, or a kind the plan does not save, is an error that says why. `config`: the directory's config.json parsed once. Where there is none, or its keys do
 /// not parse, there is no plan, but for a GLM-5.3-Flash release's (its names tell it): `glm`, its error, which names the key.
 pub(crate) fn level_plan(dir: &Path, level: Layout, config: Option<&ModelConfig>, glm: Option<Error>) -> Result<Option<String>> {
+    level_plan_by(dir, level, config, glm, None)
+}
+
+/// `level_plan` with the model's parts at the levels `table` gives them (None: the family's, `Parts::of`).
+pub(crate) fn level_plan_by(dir: &Path, level: Layout, config: Option<&ModelConfig>, glm: Option<Error>, table: Option<Parts>) -> Result<Option<String>> {
     let Some(c) = config else { return glm.map_or(Ok(None), Err) };
     let Some(form) = saves_of(c) else { return Ok(None) };
     let label = dir.join("config.json").display().to_string();
@@ -542,7 +551,7 @@ pub(crate) fn level_plan(dir: &Path, level: Layout, config: Option<&ModelConfig>
     let f32 = |n: &str| ck.get(n).is_some_and(|(_, t)| t.dtype == "F32");
     let shape = |n: &str| ck.get(n).map(|(_, t)| t.shape.iter().map(|&x| x as usize).collect());
     let quantized = |n: &str| stored.quantized(&ck, n);
-    planned(c, level, &form, Some(&held), &f32, &shape, &quantized, false).map(Some).map_err(|e| e.context(&label))
+    planned(c, level, &form, Some(&held), &f32, &shape, &quantized, false, table).map(Some).map_err(|e| e.context(&label))
 }
 
 /// Each matrix a save of the release in `dir` at `level` packs, by its tensor's name, with the layout it is packed in, which the loader holds it in too: what a

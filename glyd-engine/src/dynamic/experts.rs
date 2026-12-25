@@ -405,7 +405,8 @@ pub struct Held<'a> {
 }
 
 impl Held<'_> {
-    /// The layout of a block's matrices besides its routed experts', which are at `level`.
+    /// The layout of a block's matrices besides its routed experts', which are at `level`, where they are packed here. A saved directory holds each of them as a pack, read in the layout it was
+    /// saved in (`pack_as`), whatever this says.
     fn dense(&self, level: Layout) -> Layout {
         self.family.map_or(level, |f| crate::parts::Parts::of(f, true, level).at(crate::parts::Part::Shared))
     }

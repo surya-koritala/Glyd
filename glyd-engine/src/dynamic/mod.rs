@@ -1519,17 +1519,23 @@ pub struct Placing {
     pub embed: bool,
 }
 
-/// The layouts of the parts of the model in `dir` at `layout`, where they are not all that one, and what each of its tensors is a part of: the family's table (`Parts::of`) where the model has
-/// routed experts, whether or not a stage of it has any, with the attention and the LM head at `placing.hi` where it says one.
+/// The layouts of the parts of the model in `dir` at `layout`, where they are not all that one, and what each of its tensors is a part of: the table a saved directory says it was made by
+/// (`Parts::of_save`), before any other, for the matrices it keeps in bf16 are packed here and belong at the levels of its packs; else the family's (`Parts::of`) where the model has routed
+/// experts, whether or not a stage of it has any, with the attention and the LM head at `placing.hi` where it says one.
 fn apart(dir: &Path, m: &ModelConfig, layout: Layout, placing: &Placing) -> Result<Option<(Parts, std::collections::BTreeMap<String, ModelPart>)>> {
+    let saved = stored(dir)?;
+    let said = match &saved {
+        Some((level, manifest)) => Parts::of_save(manifest, *level).map_err(|e| e.context(dir.display()))?,
+        None => None,
+    };
     let of = |experts: bool| {
-        let p = m.family().map_or(Parts::all(layout), |f| Parts::of(f, experts, layout));
+        let p = said.unwrap_or_else(|| m.family().map_or(Parts::all(layout), |f| Parts::of(f, experts, layout)));
         placing.hi.map_or(p, |hi| p.with(ModelPart::Attention, hi).with(ModelPart::Head, hi))
     };
     if of(true).one() == Some(layout) {
         return Ok(None);
     }
-    if placing.hi.is_some() && stored(dir)?.is_some() {
+    if placing.hi.is_some() && saved.is_some() {
         return err(format!("{}: a saved directory's matrices are at its saved layout, not a second one", dir.display()));
     }
     let d = crate::runtime::describe::describe_dir_of(dir, m)?.0;
@@ -1539,6 +1545,33 @@ fn apart(dir: &Path, m: &ModelConfig, layout: Layout, placing: &Placing) -> Resu
 /// The layout of each of `d`'s matrices: its part's in `parts` (`of`: `Described::parts` of the same model).
 pub fn layouts_of(d: &ModelDesc, parts: &Parts, of: &std::collections::BTreeMap<String, ModelPart>) -> Vec<Layout> {
     d.mats.iter().map(|it| parts.at(crate::parts::of_members(of, &it.members))).collect()
+}
+
+/// The matrices of the saved directory `dir` that the loader packs itself, since the save keeps them in bf16 (no product of a block: the mixers of residual streams, an attention's indexer's
+/// product), its draft head's too, each with the layout it is then in: what `load_part` makes of them (`apart`, `host_pack`), told without a GPU. Not those held as saved (`held_as_saved`) or
+/// on the host.
+pub(crate) fn packed_as_loaded(dir: &Path, m: &ModelConfig) -> Result<Vec<(Item, Layout)>> {
+    let Some((level, _)) = stored(dir)? else { return Ok(Vec::new()) };
+    let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
+    let max_pos = m.shared.max_position_embeddings.unwrap_or(4096);
+    let model = split::lowered_described(&kinds, m.layers().unwrap_or(0), max_pos).map_err(|e| e.context(&label))?;
+    let head = split::lowered_head(&kinds, max_pos).map_err(|e| e.context(&label))?;
+    let table = apart(dir, m, level, &Placing::default())?;
+    let ck = Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
+    let rows_of = |n: &str| ck.get(n).and_then(|(_, t)| t.shape.first().map(|&r| r as usize));
+    let packed = |it: &Item| ck.get(&format!("{}.glyd_data", it.members[0].trim_end_matches(".weight"))).is_some();
+    let mut kept: Vec<(Item, Layout)> = Vec::new();
+    for d in [Some(model), head].into_iter().flatten() {
+        let own = table.as_ref().map_or(Vec::new(), |(parts, of)| layouts_of(&d, parts, of));
+        for (k, it) in d.mats.iter().enumerate() {
+            // (the head reads the model's embedding and LM head too)
+            if tables::on_host(&d, k) || packed(it) || held_as_saved(&d, k, &rows_of) || kept.iter().any(|x| x.0.members == it.members) {
+                continue;
+            }
+            kept.push((it.clone(), own.get(k).copied().unwrap_or(level)));
+        }
+    }
+    Ok(kept)
 }
 
 /// What reads a description's blocks of experts (`Op::Moe`'s, in its order) from its checkpoint, the matrices' layout given.

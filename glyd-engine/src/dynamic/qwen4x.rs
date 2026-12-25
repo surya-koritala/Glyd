@@ -1340,6 +1340,78 @@ mod tests {
         assert!(others.clone().any(|n| n.contains("hyper_connection")) && others.clone().any(|n| n.contains("linear_attn")));
     }
 
+    /// A save whose experts are at four bits and everything else at six is loaded so without being told: the matrices it keeps in bf16 and the loader packs itself, the mixers of the residual
+    /// streams and the attention's indexer's product, are packed in six-bit codes, for its glyd.json says the levels of its parts. The same save without that line is loaded by the family's
+    /// table, all at four bits, as before saves said it, and `verify` says that it is; one whose line this glyd does not know is refused. What is packed is what `host_pack` makes, on the
+    /// processor alone.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_save_with_the_rest_at_six_bits_is_loaded_with_its_mixers_at_six() {
+        use super::super::{host_pack, packed_as_loaded, stored};
+        use crate::ffi::Words;
+        use crate::parts::{kept_words, Part, Parts};
+        use crate::weights::{Item, Layout};
+        use glyd_gpu::json::{to_python, Value};
+        use glyd_gpu::pack::{INT4_TAG, INT6_TAG};
+        use glyd_gpu::safetensors::Checkpoint;
+        let dir = std::env::temp_dir().join(format!("glyd-qwen4-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (src, out) = (dir.join("src"), dir.join("out"));
+        crate::logits::qwen4_random(&src).unwrap();
+        let config = crate::runtime::config::ModelConfig::load(&src).unwrap();
+        let table = Parts::parse("mlp=wren,rest=kestrel", Layout::Int4).unwrap();
+        let plan = crate::pack::level_plan_by(&src, Layout::Int4, Some(&config), None, Some(table)).unwrap().unwrap();
+        let source = glyd_gpu::save::Source::find(src.to_str().unwrap()).unwrap();
+        glyd_gpu::save::save_planned(&source, &out, 2, 5 << 30, Layout::Int4, &plan).unwrap();
+        glyd_gpu::save::verify(&out, 2, &glyd_gpu::save::Decoder::Cpu).unwrap();
+        // (its packs: the routed experts at four bits, the others at six)
+        let of = crate::runtime::describe::describe_config(&config).unwrap().parts();
+        let (level, manifest) = stored(&out).unwrap().unwrap();
+        let held = Parts::held(&manifest, level, &of).expect("a table");
+        assert_eq!(
+            [Part::Experts, Part::Shared, Part::Attention, Part::Recurrent].map(|p| held.at(p)),
+            [Layout::Int4, Layout::Int6, Layout::Int6, Layout::Int6]
+        );
+        // (what the loader packs itself: each matrix at the layout it says, and packed in it)
+        let check = |want: Layout, tag: u32| {
+            let kept = packed_as_loaded(&out, &config).unwrap();
+            let named = |s: &str| kept.iter().filter(|(it, _)| it.members[0].contains(s)).count();
+            assert!(named("hyper_connection") > 0 && named("indexer") > 0, "{:?}", kept.iter().map(|x| &x.0.members).collect::<Vec<_>>());
+            let (ck, v7) = (Checkpoint::open(&out).unwrap(), stored(&out).unwrap());
+            let d = super::lowered_of(&out, &config, 1100).unwrap();
+            for (it, layout) in &kept {
+                assert_eq!(*layout, want, "{:?}", it.members);
+                let same = |x: &Item| x.members == it.members;
+                let k = d.mats.iter().position(same).expect("a matrix of the loader's");
+                let Words::Tiered { tiers, .. } = host_pack(&ck, v7.as_ref(), &d, k, *layout).unwrap().words else {
+                    panic!("{:?}: no block layout", it.members)
+                };
+                assert_eq!(tiers[0] >> 24, tag, "{:?}", it.members);
+            }
+            kept.len()
+        };
+        let n = check(Layout::Int6, INT6_TAG);
+        assert_eq!(kept_words(&out).unwrap().unwrap(), format!("{n} matrices it keeps in 16 bits are packed as the model loads: {n} at the kestrel level"));
+        assert_eq!(manifest.get("parts").and_then(Value::as_str), Some("experts=wren,mlp=wren,rest=kestrel"), "the save says its table");
+        // (the same save with another line in the place of its own, or none)
+        let say = |parts: Option<&str>| {
+            let Value::Object(mut top) = manifest.clone() else { panic!("glyd.json is an object") };
+            top.retain(|(k, _)| k != "parts");
+            top.extend(parts.map(|p| ("parts".to_string(), Value::from(p))));
+            std::fs::write(out.join("glyd.json"), to_python(&Value::Object(top), 1)).unwrap();
+        };
+        say(Some("experts=wren,mixers=kestrel,rest=wren"));
+        let e = packed_as_loaded(&out, &config).unwrap_err().msg;
+        assert!(e.contains("no kind of part \"mixers\"") && e.contains("which this glyd does not know"), "{e}");
+        say(None);
+        if crate::tune!("GLYD_ENGINE_PARTS").is_none() {
+            assert_eq!(check(Layout::Int4, INT4_TAG), n);
+            let words = kept_words(&out).unwrap().unwrap();
+            assert!(words.contains(&format!("{n} at the wren level")) && words.contains(&format!("{n} of them are at another level")), "{words}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A block layout's share of a matrix's bf16 bytes is its step's: four bits about 28%, five 35%, six 41%; penguin's are its own.
     #[test]
     fn a_layouts_share_of_the_bf16_bytes_is_its_steps() {

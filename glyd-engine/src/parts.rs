@@ -1,9 +1,10 @@
 //! The layout each kind of part of a model is held in at a level (`Parts`): the routed experts and the feed-forwards at the level's bits, attention and everything else at more, where a
 //! level is split so. The feed-forwards are most of a model's weights; the rest is what every token reads whatever it is, and a small share. A part is what a matrix is by its block's kind and
 //! its role there (`Part`), never a layer's number or a model's name. One table for the packer (src/pack.rs), the planner (src/plan.rs, src/costs.rs) and the loader (src/dynamic/mod.rs
-//! `load_part`, src/dynamic/experts.rs `held`), so that what is planned is what is saved and loaded.
+//! `load_part`, src/dynamic/experts.rs `held`), so that what is planned is what is saved and loaded. A save made by another table than its family's says it (`Parts::to_say`), for the loader
+//! packs some matrices itself, which the save keeps in bf16.
 
-use crate::ffi::{err, Result};
+use crate::ffi::{err, Error, Result};
 use crate::runtime::config::ModelConfig;
 use crate::runtime::kinds::{Block, Body, Ffn, Mixer};
 use crate::support::Family;
@@ -56,6 +57,9 @@ impl Part {
     }
 }
 
+/// The key of glyd.json under which a save says the levels of its parts (`Parts::to_say`), and of the save plan it is made from.
+pub const SAID: &str = "parts";
+
 /// What a matrix of the tensors `members` is a part of, by `of` (`Described::parts`): the first of them it names, where each is read as stored, turned, from two halves or as rows of a stack.
 pub fn of_members<'a>(of: &BTreeMap<String, Part>, members: impl IntoIterator<Item = &'a String>) -> Part {
     members.into_iter().find_map(|m| of.get(tensor_of(m)).copied()).unwrap_or(Part::Other)
@@ -99,10 +103,37 @@ impl Parts {
         if let Some(said) = crate::tune!("GLYD_ENGINE_PARTS") {
             return Parts::parse(&said, level).unwrap_or_else(|e| panic!("GLYD_ENGINE_PARTS: {}", e.msg));
         }
-        match splits(family, level) {
+        Parts::of_family(family, experts, level)
+    }
+
+    /// `of` by the family alone, whatever a development build is told.
+    fn of_family(family: Family, experts: bool, level: Layout) -> Parts {
+        match splits(family, level) && (experts || level != Layout::Hummingbird) {
             true => Parts::all(Layout::Int6).with(Part::Experts, level).with(Part::Mlp, level),
             false => Parts::all(level),
         }
+    }
+
+    /// What the glyd.json of a save made by this table says of it (`SAID`), in the words `parse` reads. A save keeps in bf16 the matrices that are none of a block's products (the mixers of
+    /// residual streams, an attention's indexer's), and the loader packs those itself: by this table where the save says it, else by the family's. None where the two are the same: nothing is
+    /// to be said, and such a save is the one made before saves said it, byte for byte.
+    pub fn to_say(&self, family: Family, experts: bool, level: Layout) -> Option<String> {
+        let own = Parts::of_family(family, experts, level);
+        NAMED.iter().map(|x| x.0).chain([Part::Other]).any(|p| self.at(p) != own.at(p)).then(|| self.to_string())
+    }
+
+    /// The table the glyd.json `manifest` of a save at `level` says it was made by (`to_say`). None where it says none. One this glyd does not know is refused: the matrices the loader packs
+    /// itself would be at other levels than the save was made for.
+    pub fn of_save(manifest: &glyd_gpu::json::Value, level: Layout) -> Result<Option<Parts>> {
+        let Some(said) = manifest.get(SAID) else { return Ok(None) };
+        let table = said.as_str().map_or_else(|| err("not a line of words"), |words| Parts::parse(words, level));
+        table.map(Some).map_err(|e| {
+            let line = glyd_gpu::json::to_compact(said);
+            Error(format!(
+                "its glyd.json says that its parts are at the levels {line}, which this glyd does not know ({}): a newer glyd made it (`glyd update` brings this one up to date), or the file is damaged",
+                e.msg
+            ))
+        })
     }
 
     /// `of` the model of a config.json: whether it has routed experts by its description (a model no builder takes has none that is known).
@@ -238,6 +269,37 @@ pub fn said(dir: Option<&std::path::Path>, m: &ModelConfig, level: Layout) -> Op
     parts.words(of.values().any(|&p| p == Part::Experts))
 }
 
+/// What `glyd verify` says of the matrices the save in `dir` keeps in 16 bits and the loader packs as it loads them (`dynamic::packed_as_loaded`), for a save at a block level whose parts are not
+/// all in one layout: how many go to how many bits, and whether that is what the save's own packs of the same parts are in. None where it is no such save or keeps no such matrix.
+pub fn kept_words(dir: &std::path::Path) -> Result<Option<String>> {
+    let Some((level, manifest)) = crate::weights::v7_manifest(dir)? else { return Ok(None) };
+    let m = ModelConfig::load(dir)?;
+    let of = crate::runtime::describe::describe_config(&m)?.parts();
+    let Some(held) = Parts::held(&manifest, level, &of).filter(|h| h.one().is_none() && matches!(level, Layout::Int6 | Layout::Int5 | Layout::Int4)) else {
+        return Ok(None);
+    };
+    let mut to: BTreeMap<&str, usize> = BTreeMap::new();
+    let (mut kept, mut otherwise) = (0, 0);
+    for (it, layout) in crate::dynamic::packed_as_loaded(dir, &m)? {
+        *to.entry(word(layout)).or_default() += 1;
+        kept += 1;
+        otherwise += usize::from(held.at(of_members(&of, &it.members)) != layout);
+    }
+    if kept == 0 {
+        return Ok(None);
+    }
+    let levels: Vec<String> = to.iter().map(|(l, n)| format!("{n} at the {l} level")).collect();
+    let all = format!("{kept} matrices it keeps in 16 bits are packed as the model loads: {}", levels.join(", "));
+    let why = match manifest.get(SAID) {
+        None => "its glyd.json does not say the levels of its parts",
+        Some(_) => "its glyd.json says other levels than its packs are at",
+    };
+    Ok(Some(match otherwise {
+        0 => all,
+        n => format!("{all}. {n} of them are at another level than its packs of the same parts, for {why}: pack the model again with this glyd"),
+    }))
+}
+
 /// The table in words, as `Parts::parse` reads it: the kinds that are not at the rest's level, then the rest.
 impl std::fmt::Display for Parts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -335,6 +397,37 @@ mod tests {
         assert_eq!(split.words(true).unwrap(), "the routed experts in four bits, everything else in six bits");
         assert_eq!([Part::Experts, Part::Shared, Part::Head, Part::Other].map(|p| split.at(p)), [Layout::Int4, Layout::Int6, Layout::Int6, Layout::Int6]);
         assert!(table("i6", "i6").is_none(), "the experts' two matrices in two layouts");
+    }
+
+    /// A save made by another table than its family's says it in the words the loader reads back, every part at the level it was; one made by its family's says nothing. A save that says nothing has
+    /// no table of its own, and one that says a kind or a level this glyd does not know, or no words, is refused with what it says.
+    #[test]
+    fn a_save_says_its_table_where_it_is_not_its_familys() {
+        let every = || NAMED.iter().map(|x| x.0).chain([Part::Other]);
+        let manifest = |parts: &str| glyd_gpu::json::parse(&format!(r#"{{"format": "glyd-v7", "layout": "i4"{parts}}}"#)).unwrap();
+        for text in ["mlp=wren,rest=kestrel", "rest=kestrel", "attention=linnet,head=kestrel,rest=wren"] {
+            let table = Parts::parse(text, Layout::Int4).unwrap();
+            let said = table.to_say(Family::Qwen4, true, Layout::Int4).expect(text);
+            let back = Parts::of_save(&manifest(&format!(r#", "parts": "{said}""#)), Layout::Int4).unwrap().expect(text);
+            assert!(every().all(|p| back.at(p) == table.at(p)), "{text}: {said}");
+        }
+        // (the family's own table, by whichever words)
+        let split = Parts::parse("mlp=wren,rest=kestrel", Layout::Int4).unwrap();
+        assert_eq!(split.to_say(Family::NemotronH, true, Layout::Int4), None);
+        assert_eq!(Parts::all(Layout::Int4).to_say(Family::NemotronH, true, Layout::Int4).as_deref(), Some("rest=wren"));
+        for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            assert_eq!(Parts::all(level).to_say(Family::Qwen4, true, level), None, "{level:?}");
+        }
+        assert_eq!(Parts::of_family(Family::NemotronH, true, Layout::Hummingbird).to_say(Family::NemotronH, true, Layout::Hummingbird), None);
+        assert_eq!(Parts::of_save(&manifest(""), Layout::Int4).unwrap(), None);
+        for (parts, why) in [
+            (r#""lora=wren,rest=kestrel""#, "no kind of part \"lora\""),
+            (r#""mlp=owl,rest=kestrel""#, "\"owl\" is not a level a part can be held at"),
+            (r#"{"rest": "i6"}"#, "not a line of words"),
+        ] {
+            let e = Parts::of_save(&manifest(&format!(r#", "parts": {parts}"#)), Layout::Int4).unwrap_err().msg;
+            assert!(e.contains(why) && e.contains("which this glyd does not know") && e.contains("glyd update"), "{parts}: {e}");
+        }
     }
 
     /// The packer, the planner and the loader read one table by the same parts: over every fixture config whose layers are described and lowered, what the packer takes a matrix for (its

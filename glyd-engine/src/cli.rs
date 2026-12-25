@@ -4707,6 +4707,12 @@ pub fn verify(a: &Args) -> i32 {
                     format!("level {level}: the save is intact (its weights are rounded from {source}'s, as the level says)")
                 }
             );
+            // (what becomes of the matrices such a save keeps in 16 bits is the loader's to say; a save it cannot tell of is as intact)
+            match crate::parts::kept_words(&dir) {
+                Ok(Some(words)) => println!("{words}"),
+                Ok(None) => {}
+                Err(e) => eprintln!("glyd verify: at what levels its matrices kept in 16 bits are loaded could not be told: {e}"),
+            }
             for k in &v.skipped {
                 eprintln!("glyd verify: {k:?}: a key of a newer glyd's save than this one ({VERSION}), skipped");
             }
