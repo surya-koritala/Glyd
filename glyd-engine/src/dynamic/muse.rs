@@ -8,7 +8,6 @@
 //! src/muse_ref.rs is the CPU reference it is checked against (`musecheck`).
 
 use super::{Dyn, ModelDesc, Opts, Placing, ResidentMoe, Stage};
-use crate::dev::Dev;
 use crate::dynamic::experts::MoeBlock;
 use crate::ffi::Result;
 use crate::muse::ConfigMuse;
@@ -16,18 +15,6 @@ use crate::runtime::config::ModelConfig;
 use crate::weights::Layout;
 use glyd_gpu::safetensors::Checkpoint;
 use std::path::Path;
-
-/// kernels/muse.cu's kernel the executor launches for the head (the experts' are moe.rs's, the attention's the attention kind's, the norms' and residual gates' the residual kinds').
-pub struct KernMuse {
-    /// the logits' four-part correction (`ModelDesc::correction`), the head's other pointwise step after its product
-    pub(crate) fix: crate::kt::logit_fix,
-}
-
-impl KernMuse {
-    pub fn load(dev: &Dev) -> Result<KernMuse> {
-        Ok(KernMuse { fix: dev.typed()? })
-    }
-}
 
 pub fn load(dir: &Path, o: &Opts) -> Result<Dyn> {
     load_stage(dir, o, Stage::whole(ConfigMuse::load(dir)?.layers))

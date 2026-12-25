@@ -10,7 +10,7 @@
 //! the CUDA path makes before its decode), a 12-bit pack's exception runs rising and inside its list. A launch is held to the numbers its loops use
 //! (`QMat::product`, `QMat::unpack`: the activations', the output's and the pack's buffers against the rows, columns and tokens), and the kernels read a
 //! step's variable-length parts only below the lengths given.
-use super::gpu::{AfRef, Buf, CbRef, Gpu, PackRef, Pass, RowsRef};
+use super::gpu::{AfRef, Buf, CbRef, Gpu, PackRef, Pairs, Pass, RowsRef};
 use crate::ffi::{err, Result};
 use glyd_gpu::pack::{self, Tiered, Twelve};
 
@@ -242,19 +242,18 @@ impl QMat {
         }
     }
 
-    /// The experts' gather, in `p`: this pack holding `experts` matrices [O, cols] end to end (O = rows / experts, whole row blocks of 64), y [pairs, O]
-    /// = for each pair j, x's row j / topk times expert ids[j]'s matrix turned. x [pairs / topk, cols] f32, ids [pairs] u32 (an expert past the last gives
-    /// zeros and reads no weight), y [pairs, O]: the launcher holds the buffers to those numbers.
-    #[allow(clippy::too_many_arguments)]
-    pub fn gather(&self, p: &mut Pass, x: &Buf, ids: &Buf, y: &Buf, pairs: usize, topk: usize, experts: usize) -> Result<()> {
-        if pairs == 0 {
+    /// The experts' gather, in `p`: this pack holding every expert's matrix [O, cols] end to end (O = rows / experts, whole row blocks of 64), y [pairs, O]
+    /// = for each pair its row of x, f32, times its expert's matrix turned (`Pairs`; an expert past the last gives zeros and reads no weight): the launcher
+    /// holds the buffers to those numbers.
+    pub fn gather(&self, p: &mut Pass, x: &Buf, y: &Buf, of: &Pairs) -> Result<()> {
+        if of.n == 0 {
             return Ok(());
         }
         if matches!(self.fmt, Fmt::Rows(_)) {
             return err("Metal: a gather of experts in a row layout, which the Metal backend does not run");
         }
         self.held()?;
-        p.gq_gather(x, &self.pack(), ids, y, pairs, topk, experts)
+        p.gq_gather(x, &self.pack(), y, of)
     }
 
     /// Whether the pack is in a block layout: every weight's code and scale at a place its row and column give.
@@ -345,12 +344,11 @@ impl AfMat {
         }
     }
 
-    /// The experts' gather, in `p`, this matrix holding `experts` matrices end to end (`Pass::gq_affine_gather`): `place` is y's width and where in it.
-    #[allow(clippy::too_many_arguments)]
-    pub fn gather(&self, p: &mut Pass, x: &Buf, ids: &Buf, y: &Buf, pairs: usize, topk: usize, experts: usize, place: (usize, usize)) -> Result<()> {
-        match pairs {
+    /// The experts' gather, in `p`, this matrix holding every expert's end to end (`Pass::gq_affine_gather`): `place` is y's width and where in it.
+    pub fn gather(&self, p: &mut Pass, x: &Buf, y: &Buf, of: &Pairs, place: (usize, usize)) -> Result<()> {
+        match of.n {
             0 => Ok(()),
-            _ => p.gq_affine_gather(x, &self.af_ref(), ids, y, pairs, topk, experts, place),
+            _ => p.gq_affine_gather(x, &self.af_ref(), y, of, place),
         }
     }
 
@@ -434,6 +432,7 @@ impl CbMat {
 
 #[cfg(test)]
 mod tests {
+    use super::super::gpu::Plan;
     use super::super::saved::Lin;
     use super::super::seam::Mat;
     use super::*;
@@ -610,10 +609,13 @@ mod tests {
         let values: Vec<f32> = w.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
         all.push(("bf16", Lin::Dense(Mat::new(&g, e * o, k, &values).unwrap()), w.clone()));
         all.push(("f32", Lin::Dense(Mat { buf: g.upload(&values).unwrap(), rows: e * o, cols: k, bf16: false }), w.clone()));
+        let plan = Plan::new(&g, tokens * topk).unwrap();
+        let of = |ids, n, experts| Pairs { ids, plan: Some(&plan), n, experts, topk: 3, each: 3 };
         for (what, m, cpu) in &all {
             let yb = g.buffer(4 * tokens * topk * o).unwrap();
             let mut p = g.pass().unwrap();
-            m.gather(&mut p, &xb, &ib, &yb, tokens * topk, topk, e).unwrap();
+            p.moe_plan(&ib, &plan, tokens * topk, e).unwrap();
+            m.gather(&mut p, &xb, &yb, &of(&ib, tokens * topk, e)).unwrap();
             p.wait().unwrap();
             let got = yb.read::<f32>();
             let mut worst = 0f32;
@@ -633,10 +635,10 @@ mod tests {
         let m = &all[0].1;
         let mut p = g.pass().unwrap();
         let short = g.buffer(4 * (tokens * topk - 1)).unwrap();
-        assert!(m.gather(&mut p, &xb, &short, &g.buffer(4 * tokens * topk * o).unwrap(), tokens * topk, topk, e).is_err());
-        assert!(m.gather(&mut p, &xb, &ib, &g.buffer(4 * tokens * topk * o - 4).unwrap(), tokens * topk, topk, e).is_err());
-        assert!(m.gather(&mut p, &xb, &ib, &g.buffer(4 * tokens * topk * o).unwrap(), tokens * topk, topk, 5).is_err());
-        assert!(m.gather(&mut p, &g.buffer(4 * tokens * k - 4).unwrap(), &ib, &g.buffer(4 * tokens * topk * o).unwrap(), tokens * topk, topk, e).is_err());
+        assert!(m.gather(&mut p, &xb, &g.buffer(4 * tokens * topk * o).unwrap(), &of(&short, tokens * topk, e)).is_err());
+        assert!(m.gather(&mut p, &xb, &g.buffer(4 * tokens * topk * o - 4).unwrap(), &of(&ib, tokens * topk, e)).is_err());
+        assert!(m.gather(&mut p, &xb, &g.buffer(4 * tokens * topk * o).unwrap(), &of(&ib, tokens * topk, 5)).is_err());
+        assert!(m.gather(&mut p, &g.buffer(4 * tokens * k - 4).unwrap(), &g.buffer(4 * tokens * topk * o).unwrap(), &of(&ib, tokens * topk, e)).is_err());
         p.wait().unwrap();
     }
 
@@ -780,7 +782,7 @@ mod tests {
         let ids = [2u32, 0, 7, 1];
         let (xb, ib, yb) = (g.upload(&x).unwrap(), g.upload(&ids).unwrap(), g.buffer(4 * 4 * width).unwrap());
         let mut p = g.pass().unwrap();
-        m.gather(&mut p, &xb, &ib, &yb, 4, topk, e, (width, at)).unwrap();
+        m.gather(&mut p, &xb, &yb, &Pairs { ids: &ib, plan: None, n: 4, experts: e, topk, each: topk }, (width, at)).unwrap();
         p.wait().unwrap();
         for (j, &id) in ids.iter().enumerate() {
             let y = &yb.read::<f32>()[j * width..(j + 1) * width];

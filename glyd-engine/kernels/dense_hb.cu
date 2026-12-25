@@ -3,7 +3,7 @@
 // basis of the matrix's own rotation R = (I x H_b) diag(signs): hbg_rot_in turns a token's input once (x' = R x, fp32), and y_n = <R w_n, x'> = <w_n, x> is in the model's basis, nothing rotated back.
 //
 // hbd_lin2, hbd_lin3 (grid (tokens, ceil(rows / 64)), 256 threads: 8 warps of 8 rows each): y [token][n] (bf16, rows `ys` elements apart) = the sum over row n's runs of scale * (the run's 32 entries times
-// x' in order from 0, fmaf), the runs of a lane in order (lane l has the runs l, l + 32, .. of each piece), the 32 lanes' sums by an xor-shuffle tree, one rounding to bf16. A token's x' is staged in
+// x' in order from 0, fmaf), the runs of a lane in order (lane l has the runs l, l + 32, .. of each piece), the 32 lanes' sums by an xor-shuffle tree, one rounding to bf16 (`wide`: none, y of floats). A token's x' is staged in
 // shared memory a piece of 8,192 values at a time (a run in 36 floats, hbg_up's layout), so a row may be as wide as the matrix's input (an MLP's intermediate width). No atomics: a row's sum depends
 // on the row and the token alone (the same bits at any number of tokens).
 // hbd_unpack2, hbd_unpack3 (grid (n, ceil(R / 8)), 256 threads: a warp a run): w16 [j][c] (bf16) = bf16(scale * entry) of rows r0 + j, j < n: the rows in the rotated basis decoded for a dense
@@ -16,7 +16,7 @@
 #define HBD_PIECE 256   // runs of 32 of x' a block stages at a time: 8,192 values
 
 template <int BITS>
-__device__ __forceinline__ void hbd_lin_t(const float* xr, const unsigned char* codes, const unsigned char* scales, const unsigned char* cb, bf16* y, int rows, int W, int ys) {
+__device__ __forceinline__ void hbd_lin_t(const float* xr, const unsigned char* codes, const unsigned char* scales, const unsigned char* cb, bf16* y, int rows, int W, int ys, int wide) {
     constexpr int NCB = 1 << BITS;
     __shared__ __align__(16) float xs[HBD_PIECE * HBG_XPAD];
     __shared__ float tab[8][NCB];
@@ -69,15 +69,15 @@ __device__ __forceinline__ void hbd_lin_t(const float* xr, const unsigned char* 
     for (int u = 0; u < 8; u++) {
         float a = acc[u];
         for (int off = 1; off < 32; off <<= 1) a += __shfl_xor_sync(MOE_FULL, a, off);
-        if (lane == 0 && n0 + u < rows) y[(size_t)t * ys + n0 + u] = f2b(a);
+        if (lane == 0 && n0 + u < rows) small_put(y, (size_t)t * ys + n0 + u, a, wide);
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256) hbd_lin2(const float* xr, const unsigned char* codes, const unsigned char* scales, const unsigned char* cb, bf16* y, int rows, int W, int ys) {
-    hbd_lin_t<2>(xr, codes, scales, cb, y, rows, W, ys);
+extern "C" __global__ void __launch_bounds__(256) hbd_lin2(const float* xr, const unsigned char* codes, const unsigned char* scales, const unsigned char* cb, bf16* y, int rows, int W, int ys, int wide) {
+    hbd_lin_t<2>(xr, codes, scales, cb, y, rows, W, ys, wide);
 }
-extern "C" __global__ void __launch_bounds__(256) hbd_lin3(const float* xr, const unsigned char* codes, const unsigned char* scales, const unsigned char* cb, bf16* y, int rows, int W, int ys) {
-    hbd_lin_t<3>(xr, codes, scales, cb, y, rows, W, ys);
+extern "C" __global__ void __launch_bounds__(256) hbd_lin3(const float* xr, const unsigned char* codes, const unsigned char* scales, const unsigned char* cb, bf16* y, int rows, int W, int ys, int wide) {
+    hbd_lin_t<3>(xr, codes, scales, cb, y, rows, W, ys, wide);
 }
 
 template <int BITS>

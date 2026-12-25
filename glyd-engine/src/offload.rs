@@ -532,8 +532,8 @@ pub fn plan_groups(mode: Mode, misses: &[Vec<Miss>], rooms: &[usize], sizes: &[f
 }
 
 /// Whether a call whose misses are more than the places its hits leave (`room`) is quicker with every miss copied, in waves of as many as the places hold (`LayerCache::waves`), than as `plan` serves it (at most
-/// `room` copies, the host the rest), by the times expected in `costs`. Only `Auto` decides so: with many rows a miss has many pairs, and the host's time for them can pass the copies' (DeepSeek-V4 at 32 rows on the
-/// 4080 SUPER, 32 places for 64 experts: 334 ms a step with the host against 280 copying all, `storebench`).
+/// `room` copies, the host the rest), by the times expected in `costs`. Only `Auto` decides so: with many rows a miss has many pairs, and the host's time for them can pass the copies' (DeepSeek-V4 at 32 rows,
+/// 32 places for 64 experts, is slower with the host than copying all: `storebench`).
 pub fn waves_quicker(mode: Mode, misses: &[Miss], room: usize, costs: &Costs) -> bool {
     if mode != Mode::Auto || misses.len() <= room {
         return false;

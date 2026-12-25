@@ -157,7 +157,11 @@ impl Dyn {
         let hash = if x.mean.is_some() { [0; 3] } else { x.hash.map(|i| p.small[i].ptr) };
         let map = x.map.map_or(0, |m| p.small[m].ptr);
         let h = (x.order - 1) * x.per;
-        k.ngram_lead(self.dev.stream, tok.ptr, self.lead_states(x.hist), hash, table, e, rows, h, x.per, x.row, x.eos, (x.order, map, x.segments))?;
+        let of = (x.order, map, x.segments);
+        match self.held_table(x.hist) {
+            Some(tab) => k.ngram_held(self.dev.stream, tok.ptr, tab, hash, table, e, rows, h, x.per, x.row, x.eos, of)?,
+            None => k.ngram_lead(self.dev.stream, tok.ptr, self.lead_states(x.hist), hash, table, e, rows, h, x.per, x.row, x.eos, of)?,
+        }
         // (Hunyuan's: each table's row normed in place; a padding row's zeros stay zeros)
         if let Some(w) = x.norm {
             k.ngram_norm(self.dev.stream, e, p.small[w].ptr, rows, h, x.row)?;
@@ -177,7 +181,11 @@ impl Dyn {
         match x.conv {
             Some(cv) if x.plus_one && normed.is_none() => {
                 k.ple_gate(s, kv, st, kn, q, p.small[cv.norm].ptr, gv, gvn, rows, d, p.d.eps, false, None)?;
-                k.ple_conv_rows(s, gvn, gv, p.small[cv.taps].ptr, self.lead_states(cv.state), st, rows, w, (cv.taps_n, cv.dilation))?;
+                let (taps, of) = (p.small[cv.taps].ptr, (cv.taps_n, cv.dilation));
+                match self.held_table(cv.state) {
+                    Some(tab) => k.ple_conv_held(s, gvn, gv, taps, tab, st, rows, w, of)?,
+                    None => k.ple_conv_rows(s, gvn, gv, taps, self.lead_states(cv.state), st, rows, w, of)?,
+                }
             }
             None if !x.plus_one => k.ple_gate(s, kv, st, kn, q, 0, gv, gvn, rows, d, x.eps, true, normed)?,
             _ => {

@@ -55,7 +55,7 @@ enum Cmd {
     /// The last pass's head on its last rows (each row's greedy token and logit; its logits where asked).
     HeadOut {
         rows: usize,
-        words: bool,
+        whole: bool,
     },
     Rewind(usize),
     /// The drafting stage's head again on a round's kept rows.
@@ -230,7 +230,7 @@ impl Split {
                             }
                             Cmd::Verify { tokens, at, mut io } => Out::Rows(e.verify_rows(&tokens, at, &mut io, tokens.len()).map(|_| io)),
                             Cmd::Drafts { last, given } => Out::Tokens(e.stage_drafts(last, given.as_deref())),
-                            Cmd::HeadOut { rows, words } => Out::Head(e.head_out(rows, words)),
+                            Cmd::HeadOut { rows, whole } => Out::Head(e.head_out(rows, whole)),
                             Cmd::Rewind(keep) => Out::Done(e.rewind(keep)),
                             Cmd::HeadAgain { at, kept, next } => Out::Done(e.stage_head_again(at, kept, &next)),
                             Cmd::Drafting => Out::Flag(e.drafts_with_head()),
@@ -460,8 +460,8 @@ impl Split {
     }
 
     /// The last pass's head on its last `rows` rows (the last stage's `Dyn::head_out`): each row's greedy token and logit, and where `words` the rows' logits.
-    pub fn head_out(&self, rows: usize, words: bool) -> Result<HeadOut> {
-        match self.ask(self.w.len() - 1, Cmd::HeadOut { rows, words })? {
+    pub fn head_out(&self, rows: usize, whole: bool) -> Result<HeadOut> {
+        match self.ask(self.w.len() - 1, Cmd::HeadOut { rows, whole })? {
             Out::Head(r) => r,
             _ => Err(gone()),
         }

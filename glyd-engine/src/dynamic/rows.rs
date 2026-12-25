@@ -60,6 +60,8 @@ pub(super) struct RowTabs {
     pub(super) meta: Buf,
     pub(super) pcap: usize,
     pub(super) nst: usize,
+    /// Whether the sequences hold rows beside their states (src/dynamic/held_rows.rs): the table then says so of each row (`state_table`).
+    pub(super) held: bool,
     pub(super) rows: usize,
     pub(super) graphs: bool,
 }
@@ -85,9 +87,14 @@ impl RowTabs {
         self.meta.write(0, &meta_bytes(self.pcap, self.rows, pos, slots, states))
     }
 
+    /// The entries of a row in the rows' state table (`state_table`).
+    pub(super) fn per(&self) -> usize {
+        2 * self.nst + self.held as usize
+    }
+
     /// The bytes `meta` holds, and so a lane's room for them.
     fn meta_room(&self) -> usize {
-        meta_states(self.pcap, self.rows) + 16 * self.rows * self.nst
+        meta_states(self.pcap, self.rows) + 8 * self.rows * self.per()
     }
 
     /// `write`, queued on `s` from the pinned `room` (`meta_room` bytes of it): after the steps launched before, which read what is there.
@@ -190,12 +197,17 @@ pub(super) fn tab_at(tab: u64, ts: usize, r: usize) -> u64 {
 }
 
 /// The entries of the rows' state table (`RowTabs::states`) for a pass whose first rows decode, `lead` (`Part::states`, `Part::to`), the rest of `rows` padding (0): the
-/// address row r's state i is read at, entry 2 r nst + i, and the one it is written to, nst entries on.
-pub(super) fn state_table(lead: &[Part], rows: usize, nst: usize) -> Vec<u64> {
-    let mut t = vec![0u64; 2 * rows * nst];
-    for (p, e) in lead.iter().zip(t.chunks_mut((2 * nst).max(1))) {
+/// address row r's state i is read at, entry 2 r nst + i, and the one it is written to, nst entries on. Where the sequences hold rows (`held`: src/dynamic/held_rows.rs), `Part::to` is where their
+/// rings are, and a row has one entry more, its word (`Part::word`).
+pub(super) fn state_table(lead: &[Part], rows: usize, nst: usize, held: bool) -> Vec<u64> {
+    let per = 2 * nst + held as usize;
+    let mut t = vec![0u64; rows * per];
+    for (p, e) in lead.iter().zip(t.chunks_mut(per.max(1))) {
         e[..nst].copy_from_slice(&p.states);
-        e[nst..].copy_from_slice(p.to.as_ref().unwrap_or(&p.states));
+        e[nst..2 * nst].copy_from_slice(p.to.as_ref().unwrap_or(&p.states));
+        if held {
+            e[2 * nst] = p.word;
+        }
     }
     t
 }
@@ -515,8 +527,10 @@ pub(super) struct Part {
     pub kc: u64,
     pub vc: u64,
     pub states: Vec<u64>,
-    /// Where its states are written, for a row whose are not where they were read: a guessed token's (src/dynamic/places.rs).
+    /// Where its states are written, for a row whose are not where they were read: a guessed token's (src/dynamic/places.rs); or where its rings of held rows are, and the word that says
+    /// what the step does with them (src/dynamic/held_rows.rs).
     pub to: Option<Vec<u64>>,
+    pub word: u64,
 }
 
 /// Whether every operation of `ops` is capturable (`capturable`).
@@ -623,17 +637,17 @@ pub(crate) fn seq_blocks(keep: Option<usize>, ctx: usize, covers: usize) -> usiz
 /// always fits, as long as the plan's context, which is sized for one where the users share the pools), then every group as many tokens' blocks again (a block of group g
 /// is `covers[g]` tokens of each of its rings, `per[g]` bytes a token), none more than `most[g]`; what the groups capped there leave goes to the full groups (`keep[g]`
 /// None), as many tokens' again. (As many tokens' blocks alone gave a sliding group, whose bytes a token are most of a model's, as many tokens as the full group
-/// where the budget was short of every user's: one sequence then held less than the context the plan gave it.)
-pub(crate) fn pool_blocks(budget: usize, per: &[usize], covers: &[usize], keep: &[Option<usize>], most: &[usize], least: &[usize]) -> Vec<usize> {
-    let bytes = |b: &[usize]| (0..per.len()).map(|g| b[g] * covers[g] * per[g]).sum::<usize>();
+/// where the budget was short of every user's: one sequence then held less than the context the plan gave it.) The bytes are counted in 64 bits: the planner runs in a browser's 32 too.
+pub(crate) fn pool_blocks(budget: u64, per: &[usize], covers: &[usize], keep: &[Option<usize>], most: &[usize], least: &[usize]) -> Vec<usize> {
+    let bytes = |b: &[usize]| (0..per.len()).map(|g| b[g] as u64 * (covers[g] * per[g]) as u64).sum::<u64>();
     let one: Vec<usize> = (0..per.len()).map(|g| least[g].min(most[g])).collect();
     let base = if bytes(&one) <= budget { one } else { vec![0; per.len()] };
-    let even = (budget - bytes(&base)) / per.iter().sum::<usize>().max(1);
+    let even = ((budget - bytes(&base)) / per.iter().sum::<usize>().max(1) as u64) as usize;
     let mut blocks: Vec<usize> = (0..per.len()).map(|g| (base[g] + even / covers[g]).min(most[g])).collect();
     let left = budget - bytes(&blocks);
     let full: usize = (0..per.len()).filter(|&g| keep[g].is_none()).map(|g| per[g]).sum();
     if full > 0 {
-        let more = left / full;
+        let more = (left / full as u64) as usize;
         for g in (0..per.len()).filter(|&g| keep[g].is_none()) {
             blocks[g] = (blocks[g] + more / covers[g]).min(most[g]);
         }
@@ -683,6 +697,9 @@ pub(crate) struct SeqRoom {
     pub covers: Vec<usize>,
     pub least: Vec<usize>,
     pub block: Vec<u64>,
+    /// A sliding group's window and a chunk (None: a full group), and the context.
+    keep: Vec<Option<usize>>,
+    ctx: usize,
     /// What the pools spend once whatever the sequences where their keys and values are in 12-bit pages (`kv12::once_bytes` of the rings the pages take:
     /// `SeqRoom::pages`); none in bf16.
     pub once: u64,
@@ -777,6 +794,16 @@ pub fn exact_way_taken() -> Option<ExactWay> {
 }
 
 static EXACT_WAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The way the model made ready now holds them (`exact_way_taken`): said by an engine of another kind than `Dyn`, a Mac's.
+#[cfg(target_os = "macos")]
+pub(crate) fn exact_way_is(way: ExactWay) {
+    let n = match way {
+        ExactWay::Batched => 1,
+        ExactWay::OneAPass => 2,
+    };
+    EXACT_WAY.store(n, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Whether this process's model holds exact replies: they were asked for (`exact`) and the engine took a way of holding them (`exact_way_taken`). What a
 /// server says of itself.
@@ -943,7 +970,7 @@ impl Dyn {
     /// (`serve_rows`). The mode's kernels were measured on one GPU class (benchmarks/gpu/rtx4080s-exact-replies-2026-12-06); on any GPU a kernel that gave a row
     /// other bits by the rows launched with it would break the promise unseen, so a few passes are compared here, bit for bit, and a difference refuses the mode in
     /// words. A prompt of 40 tokens whole, in chunks of 17 and 23, and its last token again from the kept prompt; the step after it alone, with another
-    /// sequence's row (16 more where the step holds 17), and with another sequence's prompt chunk of up to 200 rows in the pass. About a dozen passes; every slot is
+    /// sequence's row (16 more where the step holds 17), and with another sequence's prompt chunk of up to 200 rows in the pass; and longer prompts cut at 32, 48 and 1,040. About two dozen passes; every slot is
     /// left empty. Held one a pass (`ExactWay::OneAPass`), where a prompt runs as it does alone and nothing is kept, the step alone and beside other rows only.
     pub(super) fn exact_self_check(&mut self, k: usize) -> Result<()> {
         let (vocab, chunk, window) = (self.big.d.vocab as u32, self.chunk, ModelStep::window(self));
@@ -1008,6 +1035,31 @@ impl Dyn {
             same("a prompt's last token run again from the kept prompt", &whole, &fill(self, 0, p.len() - 1, &p[p.len() - 1..], 1)?)?;
         }
         ModelStep::release(self, &[0])?;
+        // (a prompt cut where the scheduler cuts one beside replies, and gone on with from a kept start: at 32 and 48, and at 1,040, past a chunk, where a sequence and the cache
+        // hold one so long. The last row's logits rest on every row before it)
+        for cut in [32usize, 48, 1_040].into_iter().filter(|&c| !self.exact_one && c + 24 <= window).collect::<Vec<_>>() {
+            let long = toks(cut + 23, 4);
+            if !ModelStep::grow(self, 0, long.len() + 1)? {
+                ModelStep::release(self, &[0])?;
+                break;
+            }
+            let whole = fill(self, 0, 0, &long, chunk.min(long.len()))?;
+            ModelStep::release(self, &[0])?;
+            // (up to the cut without a last row, then on from it)
+            let mut from = 0;
+            while from < cut {
+                let to = cut.min(from + chunk);
+                room(self, 0, to + 1)?;
+                ModelStep::prefill(self, &[0], from, &long[from..to], false)?;
+                from = to;
+            }
+            same(
+                &format!("a prompt of {} tokens cut at {cut} against the prompt whole", long.len()),
+                &whole,
+                &fill(self, 0, cut, &long[cut..], chunk.min(23))?,
+            )?;
+            ModelStep::release(self, &[0])?;
+        }
         // (the step beside other sequences' rows: one, and 16 where the step holds them)
         for n in [1usize, 16].into_iter().filter(|&n| n < k) {
             fill(self, 0, 0, &p, chunk.min(p.len()))?;
@@ -1100,7 +1152,7 @@ impl SeqRoom {
         let covers: Vec<usize> = windows.iter().map(|w| BLOCK * w.1).collect();
         let keep: Vec<Option<usize>> = windows.iter().map(|&(w, _)| (w > 0 && w != usize::MAX).then_some(w + chunk)).collect();
         let least = keep.iter().zip(&covers).map(|(&k, &c)| seq_blocks(k, ctx, c)).collect();
-        SeqRoom { hold, state, marks: !d.states.is_empty() && marks_kept(), rings, per, covers, least, block, once: 0 }
+        SeqRoom { hold, state, marks: !d.states.is_empty() && marks_kept(), rings, per, covers, least, block, keep, ctx, once: 0 }
     }
 
     /// The rule for `d` with its keys and values in the executor's 12-bit lossless pages, as `Dyn::page` makes the pools of a loader that set the model's tables
@@ -1133,7 +1185,7 @@ impl SeqRoom {
     }
 
     /// The pools' budget (`pool_blocks`'s) of `k` sequences' blocks in every group, each one's at most (`least`): what one sequence's context takes, and every user's.
-    fn budget_of(&self, k: usize) -> u64 {
+    pub(crate) fn budget_of(&self, k: usize) -> u64 {
         (0..self.per.len()).map(|g| k as u64 * self.least[g] as u64 * self.covers[g] as u64 * self.per[g] as u64).sum()
     }
 
@@ -1180,8 +1232,27 @@ impl SeqRoom {
 
     /// The pools' budget (`pool_blocks`') a plan gives `users` sequences in `kv` bytes, of which `once` the 12-bit pages spend once (`kv12::once_bytes`): what their
     /// states, marks and each group's block 0 leave. (The bf16 rule's, `of`: the loader's own `once`, which `pages` counts in `fixed`.)
-    pub(crate) fn pool_budget(&self, users: usize, kv: u64, once: u64) -> usize {
-        kv.saturating_sub(self.fixed(users) + once) as usize
+    pub(crate) fn pool_budget(&self, users: usize, kv: u64, once: u64) -> u64 {
+        kv.saturating_sub(self.fixed(users) + once)
+    }
+
+    /// Whether `users` sequences keep `notes` bytes of notes beside their recurrent states in a plan's `kv` bytes, by the engine's own rule (`Dyn::page`): there is room for them
+    /// (`held_rows::has_room`), and the pools of what is left hold one sequence's whole context in every group.
+    pub(crate) fn holds_notes(&self, users: usize, kv: u64, notes: u64) -> bool {
+        let budget = self.pool_budget(users, kv, 0);
+        let need = |g: usize| if self.keep[g].is_some() { self.least[g] } else { self.ctx.div_ceil(self.covers[g]) };
+        let most: Vec<usize> = self.least.iter().map(|l| users * l).collect();
+        matches!(self.hold, Hold::Pooled)
+            && super::held_rows::has_room(notes, budget, self.budget_of(users))
+            && pool_blocks(budget.saturating_sub(notes), &self.per, &self.covers, &self.keep, &most, &self.least).iter().enumerate().all(|(g, &b)| b >= need(g))
+    }
+
+    /// What a plan of `kv` bytes for `users` sequences takes more of the GPU for their `notes`, of the `spare` bytes it leaves there: as much as the conversations' own room does not already have beside
+    /// every sequence's whole context. None: the notes have no room (`holds_notes`), and the plan takes nothing for them.
+    pub(crate) fn noted(&self, users: usize, kv: u64, notes: u64, spare: u64) -> Option<u64> {
+        let beside = self.pool_budget(users, kv, 0).saturating_sub(self.budget_of(users));
+        let more = notes.saturating_sub(beside).min(spare);
+        self.holds_notes(users, kv + more, notes).then_some(more)
     }
 
     /// The sequences a plan of `kv` bytes holds where each has rings of its own: as many as it has the bytes of, at most `users`, at least one.
@@ -1272,9 +1343,9 @@ impl StepRoom {
         }
     }
 
-    /// The bf16 logits of `rows` rows.
+    /// The logits of `rows` rows, floats.
     pub(crate) fn logits(vocab: usize, rows: usize) -> usize {
-        vocab * rows * 2
+        super::LogitRows::bytes_of(vocab, rows)
     }
 
     /// The parts kernel's partial sums of `rows` rows of (heads, head width).
@@ -1547,8 +1618,18 @@ impl Dyn {
         let sts = |i: usize| rt.states_at() + 8 * i as u64;
         match *op {
             Op::GdnConv { w, state, cd, row } => {
-                self.k35.conv_rows(s, p.slot(Slot::Mix), row as i32, p.small[w].ptr, sts(state), ss, p.slot(Slot::Xc), ru, cd as i32)?;
+                let (x, row, w, y, cd) = (p.slot(Slot::Mix), row as i32, p.small[w].ptr, p.slot(Slot::Xc), cd as i32);
+                match self.held_table(state) {
+                    Some(tab) => self.k35.conv_held(s, x, row, w, tab, y, ru, cd)?,
+                    None => self.k35.conv_rows(s, x, row, w, sts(state), ss, y, ru, cd)?,
+                }
                 self.mark("linear attention: convolution")
+            }
+            Op::GdnDelta { a_log, dt_bias, state, cd, nk, nv } if rt.held => {
+                let (xc, ba, core) = (p.slot(Slot::Xc), p.slot(Slot::Ba), p.slot(Slot::Core));
+                let (al, dtb, tab) = (p.small[a_log].ptr, p.small[dt_bias].ptr, (rt.states_at(), state as i32, rt.nst as i32));
+                self.k35.delta_held(s, (xc, cd as i32), (ba, 2 * nv as i32), al, dtb, tab, core, ru, nk as i32, nv as i32)?;
+                self.mark("linear attention: delta rule")
             }
             Op::GdnDelta { a_log, dt_bias, state, cd, nk, nv } => {
                 let (xc, ba, core) = (p.slot(Slot::Xc), p.slot(Slot::Ba), p.slot(Slot::Core));
@@ -1623,10 +1704,10 @@ impl Dyn {
         self.planned = Some((users.max(1), kv));
     }
 
-    /// The places for the states after a draft head's guesses the plan's bytes hold (`LoadPlan::head`), beside `take_plan`'s: the pools are what is left of the plan's bytes after them, which is what
-    /// the plan gave the tokens.
-    pub fn take_places(&mut self, places: usize) {
-        self.planned_places = Some(places);
+    /// The most guesses of a draft head in a step, and whether the plan's bytes hold their rows beside the sequences' states or places for the states after each (`LoadPlan::head`), beside
+    /// `take_plan`'s: the pools are what is left of the plan's bytes after them, which is what the plan gave the tokens.
+    pub fn take_guesses(&mut self, most: usize, held: bool) {
+        self.planned_guesses = Some((most, held));
     }
 
     /// The rings' keys and values moved to pools of blocks shared by `users` sequences: as large as the plan says (`take_plan`: its bytes less what the sequences'
@@ -1660,6 +1741,11 @@ impl Dyn {
         self.dev.sync()?;
         let graphed = self.graph.take().is_some();
         (self.kc, self.vc) = (Buf::zeroed(4)?, Buf::zeroed(4)?);
+        // (the places of guessed rows and the rings of held rows too, where they are made anew below. A server makes its engine ready twice, and one of a single sequence comes here both times: with the old
+        // ones still counted, a plan of one whole context had no room for new ones, and the draft head guessed nothing)
+        if resize.is_none() {
+            (self.places, self.held) = Default::default();
+        }
         let tab_bytes = users * windows.len() * self.ctx.div_ceil(BLOCK) * 4;
         // (12-bit pages: what their pools spend once whatever the sequences, the planner's `kv12::once_bytes`: the raw slabs one sequence alone may take, every page of it raw
         // (`Lossless::alone_slabs`, which the raw pools hold at the least), a prompt chunk's pages unpacked to bf16 (keys and values; a latent's alone, its row in heads
@@ -1679,8 +1765,8 @@ impl Dyn {
             Some((_, kv)) => {
                 let kv = resize.map_or(kv, |share| (kv as f64 * share) as u64);
                 let sr = SeqRoom::beside(&self.big.d, &rings[own..], self.ctx, self.chunk);
-                // (made again while it serves: the guessed rows' places are of the plan's bytes and stay as they are)
-                let b = sr.pool_budget(users, kv, once as u64).saturating_sub(self.places.len() * state);
+                // (made again while it serves: the guessed rows' places and the rings of held rows are of the plan's bytes and stay as they are)
+                let b = (sr.pool_budget(users, kv, once as u64) as usize).saturating_sub(self.places.len() * state + self.held.room());
                 // (made again while it serves: the later sequences' states are made already, and what is free now holds them out)
                 let later = if resize.is_some() { 0 } else { (users - 1) * self.states.iter().map(|s| s.bytes).sum::<usize>() };
                 let zero: usize = sr.block.iter().sum::<u64>() as usize;
@@ -1699,18 +1785,39 @@ impl Dyn {
         };
         // as many tokens' blocks in every group (a block of a group is its `covers` tokens of every layer in it), the sliding groups capped and what they leave to the full ones
         let least: Vec<usize> = keep.iter().zip(&covers).map(|(&k, &c)| seq_blocks(k, self.ctx, c)).collect();
-        let blocks_of = |budget: usize| pool_blocks(budget, &per, &covers, &keep, &most, &least);
+        let blocks_of = |budget: usize| pool_blocks(budget as u64, &per, &covers, &keep, &most, &least);
         // (a plan's pools hold one sequence's context in every group: a sliding group's window and a chunk and the block it straddles, a full group's every token. A
         // plan that gives less promised more than its pools hold)
         let need = |g: usize| if keep[g].is_some() { least[g] } else { self.ctx.div_ceil(covers[g]) };
-        // (a model with states whose guessed tokens ride in the steps: their places first, of the same bytes, as many as leave one sequence's whole context)
-        let guesses =
-            if resize.is_none() { self.guesses_states(users).map_or(0, |most| super::places::count(state, budget, most, self.planned_places)) } else { 0 };
-        let fits = |n: usize| blocks_of(budget.saturating_sub(n * state)).iter().enumerate().all(|(g, &b)| b >= need(g));
-        let guesses = (0..=guesses).rev().find(|&n| n == 0 || fits(n)).unwrap_or(0);
-        let mut blocks = blocks_of(budget.saturating_sub(guesses * state));
+        let fits = |bytes: usize| blocks_of(budget.saturating_sub(bytes)).iter().enumerate().all(|(g, &b)| b >= need(g));
+        // (a model with states: the rings of the rows its sequences hold beside them, of what every sequence's whole context leaves of the same bytes, else an eighth of them at most
+        // (`SeqRoom::noted`), or what the plan counted, as leave one sequence's whole context. A step has a sequence's own row, and up to seven of tokens guessed to follow it where guesses ride
+        // in the steps. Where the rings do not fit, the states are written at every step)
+        let guesses = self.guesses_states(users);
+        let a_step = super::held_rows::a_step(guesses.is_some());
+        let held = self.holds_rows(users).and_then(|n| {
+            let bytes = super::held_rows::Held::bytes(&n, super::held_rows::Held::ring(a_step)) * users;
+            let whole: usize = (0..per.len()).map(|g| most[g] * covers[g] * per[g]).sum();
+            match (self.planned_guesses.is_some_and(|p| p.1) || super::held_rows::has_room(bytes as u64, budget as u64, whole as u64)) && fits(bytes) {
+                _ if users < 2 => Err("its steps are of one sequence".to_string()),
+                true => Ok((bytes, n)),
+                false => Err(format!("the notes of {users} sequences take {bytes} bytes, more than the pools of {budget} leave them")),
+            }
+        });
+        let held = held.map_err(|why| self.held.why = why).ok().filter(|_| resize.is_none());
+        // (or places for the states after each guessed row, as many as fit the same way)
+        let places = guesses.filter(|_| resize.is_none() && held.is_none());
+        let places = places.map_or(0, |most| super::places::count(state, budget, most, self.planned_guesses.map(|p| p.0)));
+        let places = (0..=places).rev().find(|&n| n == 0 || fits(n * state)).unwrap_or(0);
+        let mut blocks = blocks_of(budget.saturating_sub(places * state + held.as_ref().map_or(0, |h| h.0)));
+        if let Some((_, notes)) = held {
+            self.held = super::held_rows::Held::new(&notes, a_step, guesses.unwrap_or(0), users)?;
+        }
+        if state > 0 && super::prof::on() {
+            super::prof::states(self.held.say());
+        }
         if resize.is_none() {
-            self.places = super::places::Places::new(guesses, users, &self.states.iter().map(|b| b.bytes).collect::<Vec<_>>())?;
+            self.places = super::places::Places::new(places, users, &self.states.iter().map(|b| b.bytes).collect::<Vec<_>>())?;
         }
         if resize.is_some() {
             // (made smaller while it serves: one sequence's whole context at the least, as the plan held at the start)
@@ -1786,8 +1893,8 @@ impl Dyn {
     }
 
     /// The most guessed rows a step of `users` sequences can have where this engine takes guessed tokens as rows of its steps through recurrent states (`Dyn::drafts_several`,
-    /// `Dyn::head_follows`), so that it makes places for the states after each (src/dynamic/places.rs); None where it takes none. Not in a group of GPUs, whose steps are planned
-    /// for all of them.
+    /// `Dyn::head_follows`): held beside them until it is known which are kept (src/dynamic/held_rows.rs), or with places for the states after each (src/dynamic/places.rs); None where it
+    /// takes none. Not in a group of GPUs, whose steps are planned for all of them.
     fn guesses_states(&self, users: usize) -> Option<usize> {
         if self.states.is_empty() || !super::rides(&self.big.d) || !ModelStep::one_step(self) || super::tp::comm().is_some() {
             return None;
@@ -1798,13 +1905,75 @@ impl Dyn {
         self.lookup.as_ref().filter(|l| l.looks_up().is_some()).map(|_| super::places::MOST)
     }
 
+    /// The guessed rows a step can have beside its sequences' own, of a model with recurrent states: as many as are held beside those, or as there are places for the states after them.
+    pub(super) fn guessed_most(&self) -> usize {
+        self.held.guesses().max(self.places.len())
+    }
+
+    /// The bytes of a row's notes for each state, where this engine's sequences hold rows beside their states (src/dynamic/held_rows.rs): every operation on them takes notes, the steps are one
+    /// pass of a whole model on one GPU, and the plan did not count places for the states after guessed rows instead; or why they do not. A development build's GLYD_ENGINE_HELD=0: none do.
+    fn holds_rows(&self, users: usize) -> std::result::Result<Vec<usize>, String> {
+        let notes = super::held_rows::notes(&self.big.d)?;
+        if super::tp::comm().is_some() {
+            return Err("its layers are across several GPUs".into());
+        }
+        if let Some(why) = self.rows_apart() {
+            return Err(format!("a step is a pass a sequence: {why}"));
+        }
+        if self.guesses_states(users).is_some() && self.planned_guesses.is_some_and(|p| !p.1) {
+            return Err("the plan has places for the states after each guessed token".into());
+        }
+        if crate::tune!("GLYD_ENGINE_HELD").is_some_and(|v| v == "0") {
+            return Err("GLYD_ENGINE_HELD=0".into());
+        }
+        Ok(notes)
+    }
+
+    /// The bytes of the rings of the rows its sequences hold (`LoadPlan::notes`).
+    #[cfg(feature = "dev")]
+    pub(crate) fn notes_held(&self) -> u64 {
+        self.held.room() as u64
+    }
+
+    /// What a plan of `users` sequences' whole contexts gives them beside the weights, and what their notes take (`sizing::with_notes`), where they are `guessed` ahead or not.
+    #[cfg(feature = "dev")]
+    pub(crate) fn whole_contexts(&self, users: usize, guessed: bool) -> (u64, u64) {
+        (SeqRoom::of(&self.big.d, self.ctx, self.chunk).most_bytes(users), super::held_rows::planned(&self.big.d, users, guessed).unwrap_or(0))
+    }
+
+    /// Whether this engine's sequences hold rows beside their states, and that in words, with why not.
+    #[cfg(feature = "dev")]
+    pub(crate) fn holds(&self) -> (bool, String) {
+        (self.held.on(), self.held.say())
+    }
+
+    /// What the sequences' held rows did so far.
+    #[cfg(feature = "dev")]
+    pub(crate) fn held_done(&self) -> super::HeldDone {
+        self.held.done()
+    }
+
+    /// `part`'s rings and word, where the sequences hold rows: its sequence's first of `rows` rows in the step, which has `sure` tokens whatever becomes of the step; 0 `rows`: a row that follows
+    /// another of its sequence's, or a prompt's piece, whose kernels go on from the states themselves, which are written first.
+    fn held_part(&mut self, part: &mut Part, rows: usize, sure: usize) -> Result<()> {
+        if !self.held.on() {
+            return Ok(());
+        }
+        if part.rows > 1 || rows == 0 && part.start == self.seq_n(part.slot) {
+            return self.states_home(part.slot);
+        }
+        part.to = Some(self.held.rings_of(part.slot));
+        part.word = if rows > 0 { self.held.step(part.slot, part.start, rows, sure)? } else { 0 };
+        Ok(())
+    }
+
     /// What the engine made for a step's rows (`StepRoom`), and all it holds beside its weights, keys, values and states; with what a plan counts for each, for `users` sequences whose tokens
     /// prompt lookup guesses: the checks hold the one to the other. (Not of a model with recurrent states, whose copies are among them: they are of the sequences' bytes.)
     #[cfg(feature = "dev")]
     pub(crate) fn step_room(&self, users: usize) -> [(u64, u64); 2] {
         let (d, pages) = (StepRoom::of(&self.big.d, self.chunk), self.lossless.is_some());
         let decode = self.ldec.as_ref().map_or(0, |l| l.bytes()) + self.lossless.as_ref().map_or(0, |l| l.decode_bytes());
-        let rows = self.big.logits.bytes + self.part.bytes + decode + self.procg.as_ref().map_or(0, crate::kern::ProcGpu::bytes);
+        let rows = self.big.logits.bytes() + self.part.bytes + decode + self.procg.as_ref().map_or(0, crate::kern::ProcGpu::bytes);
         let held = crate::conv::Gen::held(self).map_or(0, |h| h.weights + h.kv + h.state);
         let splits = self.ldec.as_ref().map_or(1, |l| l.splits);
         let live = crate::dev::held_now().0.saturating_sub(held);
@@ -1823,7 +1992,7 @@ impl Dyn {
         let [(rows, _), _] = self.step_room(users);
         // (a head that follows one sequence: the room its guesses are checked and gone back in, and the attention's parts of such a pass, which a plan counts among a step's buffers)
         let verify = if self.follows_one() { self.verify.as_ref().map_or(0, super::Verify::bytes) + self.vpart.as_ref().map_or(0, |b| b.bytes) } else { 0 };
-        let made = dr.p.slots.iter().map(|b| b.bytes).sum::<usize>() + dr.p.logits.bytes + f.held() + verify;
+        let made = dr.p.slots.iter().map(|b| b.bytes).sum::<usize>() + dr.p.logits.bytes() + f.held() + verify;
         let round = if self.follows_one() { steps.round } else { 0 };
         let counted = steps.rows_bytes(step_rows(users, Some(steps.guesses)), steps.splits(self.ctx), false) + round;
         Some((made as u64 + rows, HeadRoom::of(&dr.p.d, &self.big.d, self.chunk).bytes(users, self.ctx) + counted))
@@ -1991,8 +2160,8 @@ impl Dyn {
         let latent12 = ops().any(|op| matches!(op, Op::Mla(a) if self.lossless.as_ref().is_some_and(|lx| lx.rings.get(a.ring).is_some_and(Option::is_some))));
         let graphs = self.rgraph_on && graphable_all(ops()) && !latent12;
         let (nst, pcap) = (self.states.len(), self.chunk);
-        let meta = Buf::zeroed(meta_states(pcap, most) + 16 * most * nst.max(1))?;
-        Ok(Some(RowTabs { tab, dup, win, meta, pcap, nst, rows: most, graphs }))
+        let meta = Buf::zeroed(meta_states(pcap, most) + 8 * most * (2 * nst.max(1) + 1))?;
+        Ok(Some(RowTabs { tab, dup, win, meta, pcap, nst, held: self.held.on(), rows: most, graphs }))
     }
 
     /// Ring `ring`'s room in the pools, and the tables of the pass's rows that decode in its group (`RowTabs`): the first row's, and the entries from one row's to the
@@ -2007,6 +2176,13 @@ impl Dyn {
     pub(super) fn lead_states(&self, i: usize) -> (u64, usize) {
         let rt = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).expect("a pass's decode rows have their tables");
         (rt.states_at() + 8 * i as u64, 2 * rt.nst)
+    }
+
+    /// State `i` of the pass's rows that decode where their sequences hold rows beside their states: the rows' table, which state and of how many (`held::notes`: every operation with a state
+    /// takes its rows so, or none does).
+    pub(super) fn held_table(&self, i: usize) -> Option<(u64, i32, i32)> {
+        let rt = self.paged.as_ref().and_then(|pg| pg.rows.as_ref())?;
+        rt.held.then(|| (rt.states_at(), i as i32, rt.nst as i32))
     }
 
     /// The entries of sequence `slot`'s tables changed since they were last copied, copied to the GPU past the engine's stream; the next step after the copies out that still
@@ -2184,10 +2360,17 @@ impl Dyn {
         }
     }
 
+    /// Sequence `slot` holds `n` tokens now. Every path that leaves it fewer than it had comes through here, so its mark goes here where it is past them: the states there are of tokens the
+    /// sequence no longer has, whatever it runs next. (What else names a place of a sequence: the rows it holds beside its states reach no further back than their own count,
+    /// `held_rows::Held::reaches`; the states kept at boundaries, on the GPU and in the computer's memory, are found by their block's name, which carries the text, and `Pages::shrink` takes the name
+    /// off the block the end is in; keys and values, the drafting head's and 12-bit pages' too, are written again from the end on before a row reads them.)
     pub(super) fn set_seq_n(&mut self, slot: usize, n: usize) {
+        if let Some(m) = self.snap_n.get_mut(slot).filter(|m| **m > n) {
+            *m = 0;
+        }
         if slot == self.seq {
             self.n = n;
-        } else if let Some(s) = self.seqs[slot].as_mut() {
+        } else if let Some(s) = self.seqs.get_mut(slot).and_then(Option::as_mut) {
             s.n = n;
         }
     }
@@ -2200,7 +2383,7 @@ impl Dyn {
             None if slot == self.seq => (self.kc.ptr, self.vc.ptr),
             None => self.other(slot).map(|s| (s.kc.ptr, s.vc.ptr))?,
         };
-        Ok(Part { slot, row0, rows, start, kc, vc, states: self.states_in(slot, self.places.at(slot))?, to: None })
+        Ok(Part { slot, row0, rows, start, kc, vc, states: self.states_in(slot, self.places.at(slot))?, to: None, word: 0 })
     }
 
     /// A sequence that is not the selected one.
@@ -2224,17 +2407,14 @@ impl Dyn {
         self.unsettled_wait(slot)?;
         self.prompt_is(slot, None);
         self.places.home(slot);
-        if let Some(m) = self.snap_n.get_mut(slot) {
-            *m = 0;
-        }
+        self.held.whole(slot);
+        self.set_seq_n(slot, 0);
         if slot == self.seq {
-            self.n = 0;
             self.pending = None;
             for b in &self.states {
                 b.fill_async(0, self.dev.stream)?;
             }
         } else if let Some(s) = self.seqs.get_mut(slot).and_then(Option::as_mut) {
-            s.n = 0;
             s.pending = None;
             for b in &s.states {
                 b.fill_async(0, self.dev.stream)?;
@@ -2583,6 +2763,11 @@ impl Dyn {
         while at < total {
             let n = self.chunk.min(total - at);
             let chunk = &tokens[at..at + n];
+            // (this pass's room: a sliding window's blocks are the window behind the newest token, so the room asked for the whole input is the first passes' alone, and the
+            // passes after it need theirs as the window moves on)
+            if !ModelStep::grow(self, slot as i32, self.n + n)? {
+                return err(format!("the cache has no room for an input of {total} tokens"));
+            }
             self.host_before(&[(slot, self.n, n)])?;
             let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
             self.dev.sync()?;
@@ -2720,7 +2905,8 @@ impl Dyn {
             }
             asks.push((run[0].0, self.seq_n(run[0].0), run.len() - 1));
         }
-        if asks.is_empty() {
+        // (rows held beside the states need no place: `held_part`)
+        if asks.is_empty() || self.held.on() {
             return Ok(Vec::new());
         }
         let own: Vec<super::places::Place> = asks.iter().map(|a| self.places.at(a.0)).collect();
@@ -2750,14 +2936,18 @@ impl Dyn {
         let (mut parts, mut pos, mut tokens, mut head_rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut spans, mut ropes) = (Vec::new(), Vec::new());
         let guessed = self.guessed(jobs)?;
+        // (the leading rows that decode, a token of a sequence each: `lead` below)
+        let room = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
+        let exact = self.exact_rows();
+        let lead = if exact { decoding.min(room) } else { jobs.iter().take_while(|j| j.1.len() == 1).count().min(room) };
         // (the sequence of the job before and where it ended: a row's drafts are jobs of a token each after it, at the positions that follow)
         let mut before: Option<(usize, usize)> = None;
-        for &(slot, t, last) in jobs {
-            let start = match before {
-                Some((s, end)) if s == slot => end,
+        for (i, &(slot, t, last)) in jobs.iter().enumerate() {
+            let (first, start) = match before {
+                Some((s, end)) if s == slot => (false, end),
                 _ => {
                     self.settle_slot(slot)?;
-                    self.seq_n(slot)
+                    (true, self.seq_n(slot))
                 }
             };
             before = Some((slot, start + t.len()));
@@ -2768,6 +2958,11 @@ impl Dyn {
             }
             self.pages_told(slot, start, t)?;
             let mut part = self.part_of(slot, tokens.len(), t.len(), start)?;
+            if self.held.on() {
+                // (the sequence's rows, its own token's the one that is sure: the step runs to its end)
+                let rows = jobs[i..lead.max(i)].iter().take_while(|j| j.0 == slot).count();
+                self.held_part(&mut part, if first { rows } else { 0 }, start + 1)?;
+            }
             if let Some((_, at)) = guessed.iter().find(|g| g.0 == slot) {
                 // (its own row's states stay where they are; a guessed row goes on from those after the row before it, and leaves its own in its place)
                 let row = start - self.seq_n(slot);
@@ -2785,9 +2980,6 @@ impl Dyn {
         }
         // (the leading rows that decode, a token of a sequence each: their attention one launch, or one call of the library's decode, a layer, each row through its own table
         // (`RowTabs`); a step of nothing else, padded to a graph's rows, that graph's replay (`rows_bucket`): its padding rows at position -1, which write and read no key)
-        let room = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
-        let exact = self.exact_rows();
-        let lead = if exact { decoding.min(room) } else { jobs.iter().take_while(|j| j.1.len() == 1).count().min(room) };
         let decode = if exact { decoding == jobs.len() && lead == decoding } else { lead == jobs.len() && asked == lead };
         if parts[lead..].iter().any(|p| p.to.is_some()) {
             return err(format!("a guessed token past the {lead} rows of a step whose states its table names"));
@@ -2813,7 +3005,7 @@ impl Dyn {
                 let height = if graph.is_some() { rows } else { lead };
                 let mut slots: Vec<i32> = jobs[..lead].iter().map(|j| j.0 as i32).collect();
                 slots.resize(height, -1);
-                let states = if rt.nst > 0 && height > 0 { state_table(&parts[..lead], height, rt.nst) } else { Vec::new() };
+                let states = if rt.nst > 0 && height > 0 { state_table(&parts[..lead], height, rt.nst, rt.held) } else { Vec::new() };
                 rt.write(&pos, &slots, &states)?;
                 rt.pos_at()
             }
@@ -2951,7 +3143,7 @@ impl Dyn {
             self.dev.sync()?;
             // (positions and slots -1, no row's state: no key read or written, the recurrent layers' kernels skip every row)
             let rt = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).expect("room for the rows' tables");
-            rt.write(&vec![-1i32; k], &vec![-1i32; k], &vec![0u64; 2 * k * rt.nst])?;
+            rt.write(&vec![-1i32; k], &vec![-1i32; k], &vec![0u64; k * rt.per()])?;
             self.rope_write(&vec![(0, -1); k])?;
             // (a part of no row of its own: the pass is one over several sequences, its rows all the lead's)
             (self.parts, self.head_rows) = (vec![self.part_of(self.seq, 0, 1, 0)?], (0..k).collect());
@@ -3057,10 +3249,8 @@ impl Dyn {
         let guesses = match &self.lookup {
             // (guesses checked in one sequence's verify pass)
             _ if follows && !super::rides(&self.big.d) => Some(Guesses::Alone),
-            // (where such a step's rows are each their own pass's, or no step's are)
-            _ if follows => {
-                Some(Guesses::ByHead { beside: self.head_beside(users), most: if self.rows_exact() { self.exact_rows_most() } else { usize::MAX } })
-            }
+            // (as many as `draft_rows` lets a step have, by the one rule: a head with fewer rows than places is served and guesses nothing with many users)
+            _ if follows => Some(Guesses::ByHead { beside: self.head_beside(users), most: guessed_rows(true, self.has_experts(), self.exact_rows_most()) }),
             d => d.as_ref().map(|d| if d.looks_up().is_some() { Guesses::of(&self.big.d, self.exact_rows_most()) } else { Guesses::Alone }),
         };
         let head = step_rows(users, guesses).min(self.chunk.min(64));
@@ -3173,6 +3363,9 @@ impl Dyn {
     /// Where the states after the first `n` tokens of the sequence in `slot` are: now, where those are all it has, or after a row of the step that landed last (a guessed
     /// one kept is not its last). None: held nowhere.
     fn states_after(&self, slot: usize, n: usize) -> Option<super::places::Place> {
+        if self.held.on() {
+            return self.held.reaches(slot, self.seq_n(slot), n).then_some(None);
+        }
         if n == self.seq_n(slot) {
             return Some(self.places.at(slot));
         }
@@ -3193,6 +3386,10 @@ impl Dyn {
         }
         let Some(i) = self.named.lru.place(key, blk) else { return Ok(()) };
         self.fill_copy(i, |e, i| {
+            if e.held.on() {
+                let to: Vec<u64> = e.named.bufs[i].iter().map(|b| b.ptr).collect();
+                return e.states_to(t, (b + 1) * BLOCK, &to);
+            }
             for (j, &src) in from.iter().enumerate() {
                 // SAFETY: the sequence's state and its kept copy's buffer, of the state's bytes.
                 unsafe { copy_d2d_async(e.named.bufs[i][j].ptr, src, e.states[j].bytes, e.dev.stream)? };
@@ -3280,15 +3477,25 @@ fn drafted_rows(most: usize) -> usize {
     N.get_or_init(|| crate::tune!("GLYD_ENGINE_DRAFT_ROWS").and_then(|v| v.parse().ok())).unwrap_or(most)
 }
 
+/// The most rows of a step in which guesses ride, by who guesses (`followed`: the model's own draft head) and whether the description has experts: `exact`, those that keep their bits
+/// (`Dyn::exact_rows_most`); all there is room for with a head beside experts, whether such a model's steps of `exact` rows keep their bits or not. The rows a server makes room for and those a step
+/// takes go by this both. (Where every reply is held to the bits of the reply alone no head follows the steps: `Dyn::head_follows`.)
+fn guessed_rows(followed: bool, experts: bool, exact: usize) -> usize {
+    if followed && experts {
+        usize::MAX
+    } else {
+        exact
+    }
+}
+
 /// The most rows a step of `rows` sequences that decode has with their guesses, where the head has room for `head`; `prompt`: it reads a prompt's chunk too. `followed`: the model's own draft head makes the
 /// guesses; `experts`, `rewinds`: the description has experts, or states that a round of `draft` goes back in; `exact`: `Dyn::exact_rows_most`.
 /// One sequence alone drafts by itself where it can (`draft`), but no head that follows the steps does: its guesses have only the step's rows to run in, one sequence's too. And beside experts such a head
 /// has all the room there is: past `exact` rows a reply may part from the one with no guesses where two tokens are nearly as likely, as it may beside as many other requests.
 fn rows_with_guesses((rows, prompt): (usize, bool), head: usize, followed: bool, experts: bool, rewinds: bool, exact: usize) -> usize {
     match (prompt, rows) {
-        _ if followed && experts => head,
         (false, 1) if !followed && (experts || rewinds) => 0,
-        (false, n) if n <= exact => head.min(drafted_rows(exact)),
+        (false, n) if n <= exact => head.min(drafted_rows(guessed_rows(followed, experts, exact))),
         _ => head,
     }
 }
@@ -3626,12 +3833,18 @@ impl Dyn {
             self.places.moved_on();
             let (mut parts, mut head_rows, mut row0) = (Vec::new(), Vec::new(), 0);
             for r in rows {
-                parts.push(self.part_of(r.pages[0] as usize, row0, 1, r.pos)?);
+                let mut part = self.part_of(r.pages[0] as usize, row0, 1, r.pos)?;
+                // (what is sure of the sequence is what has landed: not this row, nor the one of the step in flight, which this one's token comes from)
+                self.held_part(&mut part, (row0 < lead) as usize, r.pos - r.after.is_some() as usize)?;
+                parts.push(part);
                 head_rows.push(row0);
                 row0 += 1;
             }
             for j in jobs {
-                parts.push(self.part_of(j.pages[0] as usize, row0, j.tokens.len(), j.start)?);
+                let mut part = self.part_of(j.pages[0] as usize, row0, j.tokens.len(), j.start)?;
+                // (a prompt's tokens are its own whatever becomes of the step)
+                self.held_part(&mut part, (parts.len() < lead) as usize, j.start + 1)?;
+                parts.push(part);
                 row0 += j.tokens.len();
                 if j.last {
                     head_rows.push(row0 - 1);
@@ -3642,7 +3855,7 @@ impl Dyn {
                 let height = if bucket.is_some() { wide } else { lead };
                 let mut slots: Vec<i32> = rows.iter().map(|r| r.pages[0]).chain(jobs.iter().map(|j| j.pages[0])).take(lead).collect();
                 slots.resize(height, -1);
-                let states = if rt.nst > 0 && height > 0 { state_table(&parts[..lead], height, rt.nst) } else { Vec::new() };
+                let states = if rt.nst > 0 && height > 0 { state_table(&parts[..lead], height, rt.nst, rt.held) } else { Vec::new() };
                 let lane = &self.lanes.as_ref().expect("lanes").lane[k];
                 // SAFETY: the lane's room, last read by the copy of three steps ago; the copy is after the steps before on the stream, and before this one's work.
                 unsafe { rt.write_queued(&lane.meta, &pos, &slots, &states, s)? };
@@ -3702,7 +3915,7 @@ impl Dyn {
             // head's logits, val and tok hold the step's `asked` rows of the vocabulary, written by the work queued before.
             unsafe {
                 crate::dev::copy_h2d_async(lanes.draws.ptr, lane.draws.ptr as *const _, DRAW_BYTES * draws.len(), s)?;
-                self.kern.draw_rows(s, self.big.logits.ptr, self.big.d.vocab, lanes.draws.ptr, draws.len(), self.big.val.ptr, self.big.tok.ptr)?;
+                self.kern.draw_rows(s, self.big.logits.at(0, asked)?, self.big.d.vocab, lanes.draws.ptr, draws.len(), self.big.val.ptr, self.big.tok.ptr)?;
             }
         }
         // SAFETY: the head's tok and val hold `asked` rows (written by this step's head); the lane's pinned room holds `head` of each, read after its event.
@@ -3876,7 +4089,7 @@ impl Dyn {
         // tokens, then from 4 TOPK cap on the logits, read after the stream has run the copies; the rows' staging was read by a copy the stream has run, and the rows it made
         // read by work it has run (a step's candidates are made once its step before landed).
         unsafe {
-            self.kern.topk_rows(s, self.big.logits.ptr, v as i32, n as u32, tok, val)?;
+            self.kern.topk_rows(s, self.big.logits.at(0, n)?, v as i32, n as u32, tok, val)?;
             if !resolved.is_empty() {
                 // (the rows' own candidates copied first, then those of the rows the draws see made over them; where the room for those cannot be had, the rows' own stay, and
                 // the draws read the rows)
@@ -3886,7 +4099,7 @@ impl Dyn {
                 self.cands.raw_rows = n;
                 let g = self.procg.get_or_insert_with(|| crate::kern::ProcGpu::new(v));
                 let rows: Vec<(usize, &crate::sampler::Resolved)> = resolved.iter().map(|(r, x)| (*r, x)).collect();
-                match g.queue(&self.kern, &self.dev, &rows, self.big.logits.ptr, tok, val) {
+                match g.queue(&self.kern, &self.dev, &rows, self.big.logits.at(0, n)?, tok, val) {
                     Ok(()) => resolved.iter().for_each(|(r, _)| self.cands.procd[*r] = true),
                     Err(e) => {
                         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3902,16 +4115,15 @@ impl Dyn {
         Ok(())
     }
 
-    /// The device address of head row `row`'s row for its draw's totals, bins and tokens, of that row's largest (f32), and whether it is the row the draw sees (floats): that row where
-    /// the step's candidates were made of it (`ProcGpu`; its largest its first candidate), else the model's (bf16; the head's own largest). None where the row the draw sees is gone.
-    fn sum_row(&self, row: usize) -> Option<(u64, u64, bool)> {
-        let v = self.big.d.vocab;
+    /// The device address of head row `row`'s row for its draw's totals, bins and tokens, of that row's largest (f32), that row being the one the draw sees where
+    /// the step's candidates were made of it (`ProcGpu`; its largest its first candidate), else the model's (the head's own largest). None where the row the draw sees is gone.
+    fn sum_row(&self, row: usize) -> Option<(u64, u64)> {
         if self.cands.procd(row) {
             let w = self.procg.as_ref()?.row_of(row)?;
             let val = self.cands.bufs.as_ref()?.1.ptr;
-            return Some((w, val + (4 * crate::kern::TOPK * row) as u64, true));
+            return Some((w, val + (4 * crate::kern::TOPK * row) as u64));
         }
-        Some((self.big.logits.ptr + (row * v * 2) as u64, self.big.val.ptr + (4 * row) as u64, false))
+        Some((self.big.logits.at(row, 1).ok()?, self.big.val.ptr + (4 * row) as u64))
     }
 
     /// Head row `row`'s sum `a` queued at `out` (8 bytes): a draw's total of the row it sees (`Kern::draw_total`), or the model's row's sum of exponentials at temperature 1 (f64).
@@ -3920,14 +4132,12 @@ impl Dyn {
         let (v, s) = (self.big.d.vocab, self.dev.stream);
         match a {
             Some(Sum::Total(t)) => {
-                let Some((w, maxv, f32)) = self.sum_row(row) else { return Ok(()) };
-                // SAFETY: head row `row`'s row (v bf16 logits, or the v floats its draw sees) and its largest (f32); one u64 at `out`.
-                unsafe { self.kern.draw_total(s, w, f32, v, 1, maxv, t, out) }
+                let Some((w, maxv)) = self.sum_row(row) else { return Ok(()) };
+                // SAFETY: head row `row`'s row (its v floats) and its largest (f32); one u64 at `out`.
+                unsafe { self.kern.draw_total(s, w, v, 1, maxv, t, out) }
             }
-            // SAFETY: the model's head row `row` (v bf16 logits) and its largest (the head's); one f64 at `out`.
-            Some(Sum::Lse) => unsafe {
-                self.kern.exp_sum_rows(s, self.big.logits.ptr + (row * v * 2) as u64, v as i32, 1, self.big.val.ptr + (4 * row) as u64, 1.0, out)
-            },
+            // SAFETY: the model's head row `row` (v logits) and its largest (the head's); one f64 at `out`.
+            Some(Sum::Lse) => unsafe { self.kern.exp_sum_rows(s, self.big.logits.at(row, 1)?, v as i32, 1, self.big.val.ptr + (4 * row) as u64, 1.0, out) },
             _ => Ok(()),
         }
     }
@@ -3979,10 +4189,10 @@ impl Dyn {
                 return Ok(Some(w));
             }
         }
-        let Some((w, maxv, f32)) = self.sum_row(row) else { return Ok(None) };
+        let Some((w, maxv)) = self.sum_row(row) else { return Ok(None) };
         let out = self.query_room()?;
         // SAFETY: as `queue_sum`; one u64 at `out`, read after the synchronize.
-        unsafe { self.kern.draw_total(self.dev.stream, w, f32, self.big.d.vocab, 1, maxv, temperature, out)? };
+        unsafe { self.kern.draw_total(self.dev.stream, w, self.big.d.vocab, 1, maxv, temperature, out)? };
         self.dev.sync()?;
         let mut t = [0u64; 1];
         // SAFETY: device memory this engine made and the stream wrote (synchronized above), of the size read.
@@ -3995,10 +4205,10 @@ impl Dyn {
         if !self.row_queryable(row) {
             return Ok(None);
         }
-        let Some((w, _, f32)) = self.sum_row(row) else { return Ok(None) };
+        let Some((w, _)) = self.sum_row(row) else { return Ok(None) };
         let out = self.query_room()?;
-        // SAFETY: the row (v bf16 logits, or the v floats its draw sees); DRAW_BINS_BYTES at `out`, read after the synchronize.
-        unsafe { self.kern.draw_bins(self.dev.stream, w, f32, self.big.d.vocab, q, out)? };
+        // SAFETY: the row (its v floats); DRAW_BINS_BYTES at `out`, read after the synchronize.
+        unsafe { self.kern.draw_bins(self.dev.stream, w, self.big.d.vocab, q, out)? };
         self.dev.sync()?;
         let mut words = vec![0u32; crate::kern::DRAW_BINS_BYTES / 4];
         // SAFETY: device memory this engine made and the stream wrote (synchronized above), of the size read.
@@ -4012,11 +4222,11 @@ impl Dyn {
         if !self.row_queryable(row) {
             return Ok(None);
         }
-        let Some((w, _, f32)) = self.sum_row(row) else { return Ok(None) };
+        let Some((w, _)) = self.sum_row(row) else { return Ok(None) };
         let out = self.query_room()?;
         let (n, tok, val) = (out, out + 4, out + 4 + 4 * cap as u64);
         // SAFETY: the row; a count, `cap` tokens and logits at `out` (its room holds them), read after the synchronize.
-        unsafe { self.kern.draw_tokens(self.dev.stream, w, f32, self.big.d.vocab, q, cap, n, tok, val)? };
+        unsafe { self.kern.draw_tokens(self.dev.stream, w, self.big.d.vocab, q, cap, n, tok, val)? };
         self.dev.sync()?;
         let mut k = [0u32; 1];
         // SAFETY: device memory this engine made and the stream wrote (synchronized above), of the size read.
@@ -4047,16 +4257,16 @@ impl Dyn {
         }
         let raw = self.cands.raw.as_ref().expect("made above").ptr as *mut u8;
         let (s, at) = (self.dev.stream, 4 * TOPK * row);
-        // SAFETY: head row `row` (v bf16 logits) and its TOPK candidates' room; the pinned rooms' row `row`, read after the synchronize; no work queued reads W.
+        // SAFETY: head row `row` (v logits) and its TOPK candidates' room; the pinned rooms' row `row`, read after the synchronize; no work queued reads W.
         unsafe {
-            self.kern.topk_rows(s, self.big.logits.ptr + (row * v * 2) as u64, v as i32, 1, tok + at as u64, val + at as u64)?;
+            self.kern.topk_rows(s, self.big.logits.at(row, 1)?, v as i32, 1, tok + at as u64, val + at as u64)?;
             crate::dev::copy_d2h_async(raw.add(at) as *mut _, tok + at as u64, 4 * TOPK, s)?;
             crate::dev::copy_d2h_async(raw.add(4 * TOPK * cap + at) as *mut _, val + at as u64, 4 * TOPK, s)?;
             let procd = match res {
                 Some(r) => self
                     .procg
                     .get_or_insert_with(|| crate::kern::ProcGpu::new(v))
-                    .queue(&self.kern, &self.dev, &[(row, r)], self.big.logits.ptr, tok, val)
+                    .queue(&self.kern, &self.dev, &[(row, r)], self.big.logits.at(0, row + 1)?, tok, val)
                     .is_ok(),
                 None => false,
             };
@@ -4081,8 +4291,8 @@ impl Dyn {
             return Ok(None);
         }
         let out = self.query_room()?;
-        let (w, maxv) = (self.big.logits.ptr + (row * v * 2) as u64, self.big.val.ptr + (4 * row) as u64);
-        // SAFETY: the step's head row `row` (v bf16 logits) and its largest (f32); one f64 out; read after the synchronize.
+        let (w, maxv) = (self.big.logits.at(row, 1)?, self.big.val.ptr + (4 * row) as u64);
+        // SAFETY: the step's head row `row` (v logits) and its largest (f32); one f64 out; read after the synchronize.
         unsafe { self.kern.exp_sum_rows(self.dev.stream, w, v as i32, 1, maxv, temperature, out)? };
         self.dev.sync()?;
         let mut m = [0f64; 1];
@@ -4112,10 +4322,10 @@ impl Dyn {
     /// the rows below it: `decode_rows`). Every sum, candidate and log-probability of a row is then of its own (a row's largest left behind gave rows past the first another
     /// row's largest: their served log-probabilities were not their own).
     pub(super) fn move_head_rows(&self, at: usize, n: usize) -> Result<()> {
-        let w = self.big.d.vocab * 2;
+        let (from, to) = (self.big.logits.at(0, n)?, self.big.logits.at(at, n)?);
         // SAFETY: the head's logits, tokens and largest hold head_room rows, at + n of them at most (the step's rows); the rows moved do not reach their place.
         unsafe {
-            copy_d2d_async(self.big.logits.ptr + (at * w) as u64, self.big.logits.ptr, n * w, self.dev.stream)?;
+            copy_d2d_async(to, from, StepRoom::logits(self.big.d.vocab, n), self.dev.stream)?;
             copy_d2d_async(self.big.tok.ptr + (4 * at) as u64, self.big.tok.ptr, 4 * n, self.dev.stream)?;
             copy_d2d_async(self.big.val.ptr + (4 * at) as u64, self.big.val.ptr, 4 * n, self.dev.stream)?;
         }
@@ -4138,8 +4348,12 @@ impl Dyn {
         if n > rows.len() && ModelStep::rides(self).is_none() && self.follows.is_none() {
             return err("rows with drafts, on a step whose rows carry none");
         }
+        // (a sequence's held rows are written into its states as it is selected)
         if let ([r], true) = (rows, n > 1 && self.follows_one()) {
             return self.checked_step(r);
+        }
+        if self.held.on() && n - rows.len() > self.held.guesses() {
+            return err(format!("a step with {} guessed tokens, on sequences that hold the rows of {}", n - rows.len(), self.held.guesses()));
         }
         if n == 1 || self.rows_apart().is_some() {
             // (one sequence's step as a reply alone takes it, its graph where it has one, on the blocks the scheduler's growth took; several one after another, the last
@@ -4165,6 +4379,9 @@ impl Dyn {
         let jobs: Vec<(usize, &[u32], bool)> = jobs.iter().map(|(s, t)| (*s, &t[..], true)).collect();
         let most = self.exact_rows_most();
         if !self.prompts_together() && rows.len() > most {
+            if n > rows.len() && self.held.on() {
+                return err("rows with drafts, in passes that part a sequence's rows, on sequences that hold rows beside their states");
+            }
             // (GLYD_ENGINE_BATCH_PREFILL=0, where every reply is to be the reply alone bit for bit: passes of at most `exact_rows_most` rows, the last first, each one's logits rows moved to
             // their place in the head's rows before the next writes its own over the first)
             let mut out = vec![None; rows.len()];
@@ -4398,7 +4615,7 @@ impl ModelStep for Dyn {
     /// kept to them, and its replies are those with no drafts, bit for bit. A step of more, or one with a prompt's chunk beside, has the head's rows: its rows are not
     /// their own passes' to the last bit with drafts or without. One row alone of a description with experts carries none: `draft` runs its drafts a row
     /// at a time; nor one of a description with states that `draft` can go back in (`rewind`), which guesses
-    /// more there than there are places. A model with states: a guessed row a place at most.
+    /// more there than there are places. A model with states: as many guessed rows as they are held for (`guessed_most`).
     fn draft_rows(&self, rows: usize, prompt: bool) -> usize {
         if self.follows_one() {
             // (the guesses of the sequence that runs alone, checked in a pass of their own)
@@ -4406,12 +4623,12 @@ impl ModelStep for Dyn {
         }
         let states = !self.states.is_empty();
         let head = self.head_room().min(self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows));
-        let head = if states { head.min(rows + self.places.len()) } else { head };
+        let head = if states { head.min(rows + self.guessed_most()) } else { head };
         let rewinds = states && super::unverifiable_op(&self.big.d).is_none();
         rows_with_guesses((rows, prompt), head, self.follows.is_some(), self.has_experts(), rewinds, self.exact_rows_most())
     }
     /// The rows past the first `n` tokens are written over by the sequence's next before any row reads them: every attention's keys end at its row's position. The states
-    /// are those after the last row kept, in its place (`Places::keep`).
+    /// are those after the last row kept, in its place (`Places::keep`), or those its rows are held beside, fewer of them now (src/dynamic/held_rows.rs).
     fn keep_first(&mut self, pages: &[i32], n: usize) -> Result<()> {
         let slot = pages[0] as usize;
         if n == 0 || n > self.seq_n(slot) {
@@ -4420,7 +4637,8 @@ impl ModelStep for Dyn {
         if self.cut_checked(slot, n)? {
             return Ok(());
         }
-        if !self.states.is_empty() && !self.places.keep(slot, n) {
+        let holds = self.states.is_empty() || if self.held.on() { self.held.keep(slot, self.seq_n(slot), n) } else { self.places.keep(slot, n) };
+        if !holds {
             return err(format!("sequence {slot} cut back to {n} tokens, whose states are not held"));
         }
         self.set_seq_n(slot, n);
@@ -4482,6 +4700,7 @@ impl ModelStep for Dyn {
         }
         let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
         self.host_before(&writes.collect::<Vec<_>>())?;
+        self.host_beside()?;
         let l = self.queue_step(rows, jobs, asks, draws)?;
         self.host_window()?;
         Ok(l)
@@ -4618,9 +4837,9 @@ impl ModelStep for Dyn {
         self.rows_readable()?;
         self.dev.sync()?;
         let v = self.big.d.vocab;
-        let mut words = vec![0u16; v];
-        self.big.logits.read(row * v * 2, &mut words)?;
-        Ok(words.into_iter().map(|w| f32::from_bits((w as u32) << 16)).collect())
+        let mut out = vec![0f32; v];
+        self.big.logits.read(row, &mut out)?;
+        Ok(out)
     }
     fn gather(&mut self, row: usize, tokens: &[u32]) -> Result<Vec<(u32, f32)>> {
         self.rows_readable()?;
@@ -4632,9 +4851,9 @@ impl ModelStep for Dyn {
         let idx: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
         let (ib, ob) = (Buf::new(idx.len() * 4)?, Buf::new(idx.len() * 4)?);
         ib.write(0, &idx)?;
-        // SAFETY: the step's logits rows of v bf16 each (row is one of them, as `logits` reads it); idx holds n tokens below v, out room for n f32; the
+        // SAFETY: the step's logits rows of v floats each (row is one of them, as `logits` reads it); idx holds n tokens below v, out room for n f32; the
         // stream is synchronized before out is read.
-        unsafe { self.kern.gather_row(self.dev.stream, self.big.logits.ptr, v, row, ib.ptr, idx.len(), ob.ptr)? };
+        unsafe { self.kern.gather_row(self.dev.stream, self.big.logits.at(row, 1)?, ib.ptr, idx.len(), ob.ptr)? };
         self.dev.sync()?;
         let mut vals = vec![0f32; idx.len()];
         ob.read(0, &mut vals)?;
@@ -4947,11 +5166,8 @@ impl ModelStep for Dyn {
         if self.snaps.is_empty() || n == 0 || n != self.seq_n(s) {
             return Ok(());
         }
-        let from = self.part_of(s, 0, 0, 0)?.states;
-        for (i, &src) in from.iter().enumerate() {
-            // SAFETY: the sequence's state and its copy's buffer, of the state's bytes.
-            unsafe { copy_d2d_async(self.snaps[s][i].ptr, src, self.states[i].bytes, self.dev.stream)? };
-        }
+        let to: Vec<u64> = self.snaps[s].iter().map(|b| b.ptr).collect();
+        self.states_to(s, n, &to)?;
         self.snap_n[s] = n;
         Ok(())
     }
@@ -4969,7 +5185,10 @@ impl ModelStep for Dyn {
             return Ok(n);
         }
         let marked = self.snap_n.get(s).copied().filter(|&m| m > 0 && m <= upto);
-        let to = match (upto > 0 && upto < n, self.cuts(), marked) {
+        // (or where its states and the rows it holds beside them reach: a reply that ended while a step past its end was on its way)
+        let whole = |to: usize| self.paged.as_ref().is_some_and(|pg| pg.pages.cut_len(s, to, self.chunk) == to);
+        let within = self.held.on() && self.held.reaches(s, n, upto) && whole(upto);
+        let to = match (upto > 0 && upto < n, self.cuts() || within, marked) {
             (true, true, _) => upto,
             (true, false, Some(m)) => m,
             _ => 0,
@@ -4990,7 +5209,11 @@ impl ModelStep for Dyn {
             super::pages::CUT_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             pg.pages.goes_on(s);
         }
-        if !self.cuts() {
+        if within {
+            self.held.set_back(s, kept);
+        }
+        if !self.cuts() && !within {
+            self.held.whole(s);
             let states = self.part_of(s, 0, 0, 0)?.states;
             for (i, &dst) in states.iter().enumerate() {
                 // SAFETY: the sequence's state and its copy's buffer, of the state's bytes.
@@ -5182,11 +5405,14 @@ mod tests {
             vc: 0,
             states: states.to_vec(),
             to: to.map(|t| t.to_vec()),
+            word: 7,
         };
         let rows = [row([10, 11], None), row([20, 21], None), row([20, 21], Some([30, 31])), row([30, 31], Some([40, 41]))];
-        assert_eq!(state_table(&rows[..1], 1, 2), [10, 11, 10, 11]);
-        assert_eq!(state_table(&rows[..2], 3, 2), [10, 11, 10, 11, 20, 21, 20, 21, 0, 0, 0, 0]);
-        assert_eq!(state_table(&rows, 4, 2)[8..], [20, 21, 30, 31, 30, 31, 40, 41]);
+        assert_eq!(state_table(&rows[..1], 1, 2, false), [10, 11, 10, 11]);
+        assert_eq!(state_table(&rows[..2], 3, 2, false), [10, 11, 10, 11, 20, 21, 20, 21, 0, 0, 0, 0]);
+        assert_eq!(state_table(&rows, 4, 2, false)[8..], [20, 21, 30, 31, 30, 31, 40, 41]);
+        // (the sequences hold rows: each row's word after its two addresses a state, a padding row's 0)
+        assert_eq!(state_table(&rows[2..3], 2, 2, true), [20, 21, 30, 31, 7, 0, 0, 0, 0, 0]);
     }
 
     /// A row's table is copied as many times as the decode's calls on the group make sequences of a row, every count of them dividing it (Gemma 4's global layers:
@@ -5204,27 +5430,30 @@ mod tests {
     #[test]
     fn every_group_holds_as_many_tokens() {
         // (bytes a token: a full group 2,048, a sliding one 1,024; 60 MiB)
-        let budget = 60 << 20;
+        let budget = 60u64 << 20;
         let (per, keep) = ([2048, 1024], [None, Some(1024 + 256)]);
         let b = pool_blocks(budget, &per, &[BLOCK, BLOCK], &keep, &[usize::MAX, 4 * 81], &[0, 0]);
         // (as many blocks a group: 60 MiB / (3,072 B x 16) = 1,280, the sliding group capped at 324 and its rest to the full group)
         assert_eq!(b, vec![1280 + (1280 - 324) * 1024 / 2048, 324]);
-        assert!(b[0] * BLOCK * 2048 + b[1] * BLOCK * 1024 <= budget);
+        assert!((b[0] * BLOCK * 2048 + b[1] * BLOCK * 1024) as u64 <= budget);
+        // (a pool of 12 GiB, more bytes than 32 bits count: a planner in a browser has no wider `usize`)
+        let most = [1 << 20; 2];
+        assert_eq!(pool_blocks(12 << 30, &per, &[BLOCK, BLOCK], &[None, None], &most, &[0, 0]), vec![(12usize << 30 >> 4) / 3072; 2]);
         // a compressed group of 4 tokens an entry (256 bytes a token) beside them: its blocks hold 64 tokens, so a fourth as many hold as many tokens
         let b =
             pool_blocks(budget, &[2048, 1024, 256], &[BLOCK, BLOCK, 4 * BLOCK], &[None, Some(1024 + 256), None], &[usize::MAX, 4 * 81, usize::MAX], &[0, 0, 0]);
         // (18,904 tokens each: 1,181 blocks, 324, 295; the 6,108 tokens' bytes the sliding group leaves to the two full ones: 381 blocks and 95)
         assert_eq!(b, vec![1181 + 381, 324, 295 + 95]);
         assert!(b[0] * BLOCK - b[2] * 4 * BLOCK < 4 * BLOCK, "the full groups hold as many tokens, to a block");
-        assert!(b[0] * BLOCK * 2048 + b[1] * BLOCK * 1024 + b[2] * 4 * BLOCK * 256 <= budget);
+        assert!((b[0] * BLOCK * 2048 + b[1] * BLOCK * 1024 + b[2] * 4 * BLOCK * 256) as u64 <= budget);
         // one sequence's blocks first: a sliding group of 64 times the full group's bytes a token, eight users, a budget short of every user's window: as many tokens'
         // blocks alone gave the full group 147 (2,352 tokens), less than one sequence's context of 4,096; with the sequence's 257 and 97 first, it holds the context
         let (per, keep, most, one) = ([2048, 64 * 2048], [None, Some(1024 + 512)], [8 * 257, 8 * 97], [257, 97]);
-        let budget = 300 << 20;
+        let budget = 300u64 << 20;
         let b = pool_blocks(budget, &per, &[BLOCK, BLOCK], &keep, &most, &[0, 0]);
         assert!(b[0] * BLOCK < 4096, "{b:?}");
         let b = pool_blocks(budget, &per, &[BLOCK, BLOCK], &keep, &most, &one);
-        assert!(b[0] >= 257 && b[1] >= 97 && b[0] * BLOCK * per[0] + b[1] * BLOCK * per[1] <= budget, "{b:?}");
+        assert!(b[0] >= 257 && b[1] >= 97 && (b[0] * BLOCK * per[0] + b[1] * BLOCK * per[1]) as u64 <= budget, "{b:?}");
         // (a budget that holds no sequence: as many tokens' blocks, as before)
         assert_eq!(pool_blocks(1 << 20, &per, &[BLOCK, BLOCK], &keep, &most, &one), pool_blocks(1 << 20, &per, &[BLOCK, BLOCK], &keep, &most, &[0, 0]));
     }
@@ -5449,6 +5678,12 @@ mod step_room_tests {
         let head = |users: usize, most| step_rows(users, Some(Guesses::ByHead { most, beside: crate::plan::head_places(users) }));
         assert_eq!([1, 4, 8, 16, 32].map(|u| head(u, usize::MAX)), [4, 16, 24, 32, 64]);
         assert_eq!([1, 8, 32].map(|u| head(u, 16)), [4, 16, 32]);
+        // (as a server makes them, and what a step of all its users has of them for guesses: beside experts a row for every place the plan keeps, at any number of users)
+        let guesses = |users: usize, experts| {
+            rows_with_guesses((users, false), head(users, guessed_rows(true, experts, EXACT_ROWS)), true, experts, true, EXACT_ROWS) - users
+        };
+        assert_eq!([1, 4, 8, 16, 32].map(|u| guesses(u, true)), [1, 4, 8, 16, 32].map(crate::plan::head_places));
+        assert_eq!([1, 4, 8, 16].map(|u| guesses(u, false)), [3, 12, 8, 0]);
     }
 }
 

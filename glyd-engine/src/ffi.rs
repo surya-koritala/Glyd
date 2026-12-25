@@ -1854,7 +1854,7 @@ impl GpuOps for Lib {
         cs: Stream,
     ) -> Result<()> {
         // (the engine's own kernels, from the library's source, at the library's default plans: R17's `fold`)
-        if crate::fold::on() && crate::fold::f8_linear(h, (core, heads, var), (n, k, kind, scale, lds), (x, m, y), (ws, ws_bytes, done), cs)? {
+        if crate::fold::on() && crate::fold::f8_linear(h, (core, heads, var), (n, k, kind, scale, lds), (x, m, (y, false)), (ws, ws_bytes, done), cs)? {
             return Ok(());
         }
         self.library_f8_linear(h, core, heads, var, n, k, kind, scale, lds, x, m, y, ws, ws_bytes, done, cs)

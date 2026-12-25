@@ -1,0 +1,1 @@
+- A server started for one user (`--users 1`) uses the draft head that comes with a Qwen3.5, Qwen3.6, Qwen3.8 or Nemotron 3 model, as one for several users does.

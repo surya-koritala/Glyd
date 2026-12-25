@@ -30,10 +30,12 @@ pub(crate) struct KernQx {
     ple_gate: crate::kt::qx_ple_gate,
     ple_conv: crate::kt::qx_ple_conv,
     ple_conv_rows: crate::kt::qx_ple_conv_rows,
+    conv_held: crate::kt::ngram_conv_held,
     /// (the n-gram embedding: its rows from the tokens, and the sequence's last tokens after a call; both for a step's rows that decode, each through its sequence's state)
     ngram_rows: crate::kt::qx_ngram_rows,
     ngram_hist: crate::kt::qx_ngram_hist,
     ngram_lead: crate::kt::qx_ngram_rows_lead,
+    ngram_held: crate::kt::ngram_rows_held,
     /// (Hunyuan's: each table's row normed with its weights)
     ngram_norm: crate::kt::qx_ngram_norm,
     ix_prep: crate::kt::qx_ix_prep,
@@ -79,9 +81,11 @@ impl KernQx {
             ple_gate: dev.typed()?,
             ple_conv: dev.typed()?,
             ple_conv_rows: dev.typed()?,
+            conv_held: dev.typed()?,
             ngram_rows: dev.typed()?,
             ngram_hist: dev.typed()?,
             ngram_lead: dev.typed()?,
+            ngram_held: dev.typed()?,
             ngram_norm: dev.typed()?,
             ix_prep: dev.typed()?,
             ix_cmp: dev.typed()?,
@@ -211,6 +215,29 @@ impl KernQx {
         launch!(self.ple_conv_rows, [(c as u32).div_ceil(256), rows as u32, 1], [256, 1, 1], s; gvn, gv, w, sts, ss as i32, x, c as i32, taps as i32, dilation as i32)
     }
 
+    /// `ple_conv_rows` of sequences whose states are written now and then (kernels/held.cu): `tab` the rows' table of states, rings and words, which state this is and of how many.
+    ///
+    /// # Safety
+    /// As `ple_conv`; the table as `Kern35::conv_held`'s.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn ple_conv_held(
+        &self,
+        s: Stream,
+        gvn: u64,
+        gv: u64,
+        w: u64,
+        tab: (u64, i32, i32),
+        x: u64,
+        rows: usize,
+        c: usize,
+        (taps, dilation): (usize, usize),
+    ) -> Result<()> {
+        if taps == 0 || (taps - 1) * dilation > 32 {
+            return err(format!("a convolution of {taps} taps {dilation} apart: the kernel keeps up to 32 rows before a row"));
+        }
+        launch!(self.conv_held, [(c as u32).div_ceil(256), rows as u32, 1], [256, 1, 1], s; gvn, gv, w, tab.0, tab.1, tab.2, x, c as i32, taps as i32, dilation as i32)
+    }
+
     /// The n-gram embedding's rows e [n, H row] of a call's n rows of one sequence: their tokens tok (int32), the sequence's `order` - 1 ids before them hist (int32, + 1;
     /// 0: none), the hash's numbers (`hash`: its `order` multipliers, H sizes and H offsets, int64), the table [rows, row] bf16; each token its compressed id first where
     /// `map` (int32 [vocabulary]; 0: none), a segment ended by `eos` where `segments`; then hist moved on past the call (`qx_ngram_rows`, `qx_ngram_hist`).
@@ -278,6 +305,33 @@ impl KernQx {
         }
         let [mult, sizes, offsets] = hash;
         launch!(self.ngram_lead, [rows as u32, 1, 1], [256, 1, 1], s; tok, sts, ss as i32, mult, sizes, offsets, table, e, h as i32, per as i32, row as i32, eos as i32, order as i32, map, segments as i32)
+    }
+
+    /// `ngram_lead` of sequences whose states are written now and then (kernels/held.cu): `tab` as `ple_conv_held`'s.
+    ///
+    /// # Safety
+    /// As `ngram_lead`; the table as `Kern35::conv_held`'s.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn ngram_held(
+        &self,
+        s: Stream,
+        tok: u64,
+        tab: (u64, i32, i32),
+        hash: [u64; 3],
+        table: u64,
+        e: u64,
+        rows: usize,
+        h: usize,
+        per: usize,
+        row: usize,
+        eos: u32,
+        (order, map, segments): (usize, u64, bool),
+    ) -> Result<()> {
+        if !(2..=4).contains(&order) && (table != 0 || !(2..=9).contains(&order)) {
+            return err(format!("n-grams of order {order}: the kernel takes 2 to 4"));
+        }
+        let [mult, sizes, offsets] = hash;
+        launch!(self.ngram_held, [rows as u32, 1, 1], [256, 1, 1], s; tok, tab.0, tab.1, tab.2, mult, sizes, offsets, table, e, h as i32, per as i32, row as i32, eos as i32, order as i32, map, segments as i32)
     }
 
     /// The indexer's queries (normed, turned) into iq [n, ih dim] and its raw keys into the cache of the executor's pages `ik` at the rows' positions (its

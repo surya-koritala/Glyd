@@ -44,20 +44,30 @@ impl SmallLinear {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn run(&self, s: Stream, x: u64, xs: i32, w: u64, y: u64, ys: i32, m: u32, rows: i32, cols: i32) -> Result<()> {
         let many = self.sms.is_some_and(|sms| fills(sms, m, rows, cols, xs, x, w));
-        self.by(many, s, x, xs, w, y, ys, m, rows, cols)
+        self.by(many, s, x, xs, w, (y, false), ys, m, rows, cols)
     }
 
-    /// `run` by the kernel of many rows or the other, whatever the GPU and the shape (`kcheck35` holds one to the other and times both).
+    /// `run` with its sums not rounded: y [m, rows] of floats, its rows `rows` apart (a head's logits).
+    ///
+    /// # Safety
+    /// As `run`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_wide(&self, s: Stream, x: u64, xs: i32, w: u64, y: u64, m: u32, rows: i32, cols: i32) -> Result<()> {
+        let many = self.sms.is_some_and(|sms| fills(sms, m, rows, cols, xs, x, w));
+        self.by(many, s, x, xs, w, (y, true), rows, m, rows, cols)
+    }
+
+    /// `run` (`run_wide` where y's flag is set) by the kernel of many rows or the other, whatever the GPU and the shape (`kcheck35` holds one to the other and times both).
     ///
     /// # Safety
     /// As `run`; with `many`, `cols` and `xs` multiples of 8, `x` and `w` on 16 bytes.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn by(&self, many: bool, s: Stream, x: u64, xs: i32, w: u64, y: u64, ys: i32, m: u32, rows: i32, cols: i32) -> Result<()> {
+    pub unsafe fn by(&self, many: bool, s: Stream, x: u64, xs: i32, w: u64, (y, wide): (u64, bool), ys: i32, m: u32, rows: i32, cols: i32) -> Result<()> {
         let outputs = rows.max(1) as u32;
         if many {
-            return launch!(self.many, [m.div_ceil(X_ROWS), outputs.div_ceil(W_ROWS), 1], [256, 1, 1], s; x, xs, w, y, ys, m as i32, rows, cols);
+            return launch!(self.many, [m.div_ceil(X_ROWS), outputs.div_ceil(W_ROWS), 1], [256, 1, 1], s; x, xs, w, y, ys, m as i32, rows, cols, wide as i32);
         }
-        launch!(self.one, [m, outputs.div_ceil(8), 1], [256, 1, 1], s; x, xs, w, y, ys, rows, cols)
+        launch!(self.one, [m, outputs.div_ceil(8), 1], [256, 1, 1], s; x, xs, w, y, ys, rows, cols, wide as i32)
     }
 }
 

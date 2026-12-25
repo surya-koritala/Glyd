@@ -1,11 +1,13 @@
 """Embeddings through the clients against glyd serve of a small random embedding model (scripts/ci_serve_embed.sh).
 
-usage: embed_check.py MODE URL
+usage: embed_check.py MODE URL [WINDOW]
   clients    the mean, normalised: OpenAI's client (its default base64 and float), Ollama's client (embed and the older embeddings), Cohere's
              /v2/embed as vLLM serves it (float and base64),
              a batch against each input alone, the same input twice, a request for text refused in words
   in-order   the first token's row of a model that reads its tokens in order: inputs that begin with the same token have one vector
   both-ways  the first token's row of a model whose config says is_causal false: the tokens after the first change its vector
+  window     a model whose layers all have a sliding window of WINDOW tokens, inputs longer than the window and a pass: the vector is that of the input's
+             end alone
   images     a model with an image tower: an image's vector by /v2/embed's `images` and `inputs` and by vLLM's chat form of /v1/embeddings, its tokens
              counted, an image beside a text, a batch against each input alone, an input too long for its image refused in words
 """
@@ -94,6 +96,32 @@ def first_token(url, both):
     print(f"ok   {'both ways' if both else 'in order'}: the first token's vectors of 'ab' and 'ac' {'differ' if both else 'are one'}")
 
 
+def window(url, width):
+    # (four layers with a window of `width` tokens: the last token's row reads the 4 (width - 1) tokens before it and no more, and the rotary goes by how far
+    # apart two tokens are, so an input's vector is that of its last 400 tokens alone but for rounding)
+    assert 4 * (width - 1) < 400, width
+    with urllib.request.urlopen(url + "/v1/glyd/info", timeout=60) as r:
+        info = r.read().decode()
+    a_pass = int(info.split('"prefill_chunk_tokens":')[1].split(",")[0].split("}")[0])
+    past = width + a_pass
+    lengths = [500, a_pass, past, past + 40, past + 200, past + 1000, 8000]
+    assert past + 1000 < 8000, f"a pass of {a_pass} tokens: no input of this check is longer than the window and a pass"
+    ids = [3 + (i * 7919 + 11) % 4000 for i in range(8000)]
+    whole = [vectors(url, [ids[:n]])[0] for n in lengths]
+    end = [vectors(url, [ids[n - 400 : n]])[0] for n in lengths]
+    # (each is divided by its length: the product is the cosine)
+    cos = [sum(x * y for x, y in zip(a, b)) for a, b in zip(whole, end)]
+    said = ", ".join(f"{n} tokens {c:.5f}" for n, c in zip(lengths, cos))
+    assert min(cos) > 0.999, f"an input's vector is not that of its end, which is all its last token reads: {said}"
+    # (two inputs' vectors are not alike, or nothing was compared)
+    apart = max(sum(x * y for x, y in zip(end[i], end[j])) for i in range(len(end)) for j in range(i))
+    assert apart < 0.99, f"the vectors of two inputs are alike: {apart:.5f}"
+    # (and a window there is: the vector of the input's last 40 tokens, fewer than the window, is another)
+    short = sum(x * y for x, y in zip(whole[0], vectors(url, [ids[460:500]])[0]))
+    assert short < 0.99, f"the last 40 tokens alone give the vector of 500: {short:.5f}"
+    print(f"ok   a window of {width} tokens and a pass of {a_pass}: the cosine of an input's vector and its end's, {said}; of two inputs' at most {apart:.5f}")
+
+
 def images(url):
     # (the small model's longest side is 224 pixels, a token a block of 28: tests/clients/image_check.py's wide picture is 8 x 6 blocks, its tall one 3 x 8)
     sizes = {"wide": (320, 230), "tall": (150, 420), "other": (320, 230)}
@@ -160,6 +188,8 @@ def main():
         first_token(url, False)
     elif mode == "both-ways":
         first_token(url, True)
+    elif mode == "window":
+        window(url, int(sys.argv[3]))
     elif mode == "images":
         images(url)
     else:

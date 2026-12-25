@@ -1,0 +1,1 @@
+- `glyd fit` prints a Windows path with a short folder name (`C:\Users\RUNNER~1\...`) in its commands as it is. It stood in single quotes, which the Windows command prompt takes as part of the name.

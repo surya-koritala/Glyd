@@ -73,9 +73,17 @@ pub(crate) fn described(d: &Described, lowered: &ModelDesc) -> Result<(Vec<Pack3
 /// its layout is chosen by (`Own`): what a cost profile counts a layer's bytes by (src/costs.rs).
 pub(crate) fn described_groups(d: &Described, lowered: &ModelDesc) -> Result<Vec<Group>> {
     let small: std::collections::HashMap<&str, usize> = lowered.small.iter().enumerate().flat_map(|(i, s)| s.split('|').map(move |n| (n, i))).collect();
-    let f32 = |n: &str, role: &str| small.get(n).map_or(role == "choice_bias", |&i| crate::dynamic::small_f32(lowered, i));
+    let f32 = |n: &str, role: &str| small.get(n).map_or(kept_wide(role), |&i| crate::dynamic::small_f32(lowered, i));
     // (the layers whose weights the description names: a looped run's once, however many passes the executor's layers run them in)
     walk(d, d.named_layers(lowered.layers.len()), &|n: &str| d.shapes.get(n).cloned(), false, &f32)
+}
+
+/// Whether a tensor of the role `role` that the release holds in fp32 is saved in fp32 by every family's save. A router's choice bias: one value an expert, added to the experts' scores
+/// before the largest are taken, so what counts is the differences between the values and not the values. Releases hold values of up to 50 that differ by hundredths (Nemotron 3.5's
+/// 34 to 47, MiniMax M3.1's 10 to 37), where bf16's step is a quarter: cast, a layer's 128 values became one or two, and the router chose as if it had no bias. Every other small tensor is
+/// read by its values, which bf16 keeps to 0.4%, as it does the weights'.
+fn kept_wide(role: &str) -> bool {
+    role == "choice_bias"
 }
 
 /// What a save holds of one layer of the model (or, the last, of the model's own tensors: the embedding, the head, the final norm): its packs, each with
@@ -280,7 +288,7 @@ fn head_groups(d: &Described, shape: &dyn Fn(&str) -> Option<Vec<usize>>) -> Res
     let (true, Some(mut h), Some((_, own))) = (d.own_head(), d.head_alone(), d.mtp.first()) else { return Ok(Vec::new()) };
     h.extra.clear();
     (h.vision, h.tower, h.desc.vision) = (None, None, None);
-    let mut groups = walk(&h, h.desc.blocks.len(), shape, false, &|_, _| false).map_err(|e| e.context("the draft head"))?;
+    let mut groups = walk(&h, h.desc.blocks.len(), shape, false, &|_, role| kept_wide(role)).map_err(|e| e.context("the draft head"))?;
     let Some(last) = groups.last_mut() else { return Ok(groups) };
     last.packs.clear();
     last.kept.clear();
@@ -390,7 +398,7 @@ fn read_from(
 /// (`walk`): one linear for each pack, its members under their own names and read from the checkpoint's (or, where `held` holds a layer's experts stacked
 /// in one tensor, from their rows there: `describe::stacked_rows`; the save is then the one of the same weights held a tensor an expert's matrix), each in
 /// its layout where that is not the level's (`Own::layout`); one copy for each tensor kept, cast to bf16 where the checkpoint holds it as F32 (`f32`) but
-/// where `form` keeps F32; every pack before every tensor, or each layer's then the next's (`form.by_layer`). `shape`: each tensor's as the checkpoint
+/// where `form` keeps F32, or every save does (`kept_wide`); every pack before every tensor, or each layer's then the next's (`form.by_layer`). `shape`: each tensor's as the checkpoint
 /// holds it, where the description gives none. (The packer's own saves take `level_plan`'s, which reads a stack the checkpoint holds quantized by its
 /// scales; this one, the tests', reads every matrix the description names scales for so.)
 #[cfg(test)]
@@ -439,7 +447,7 @@ fn planned(
     };
     let layers = c.layers().ok_or_else(|| Error("config.json: no num_hidden_layers, and no list of its layers to count".into()))?;
     let dims = |n: &str| d.shapes.get(n).cloned().or_else(|| shape(n));
-    let mut groups = walk(&d, layers, &dims, form.parts_last, &|_, _| false)?;
+    let mut groups = walk(&d, layers, &dims, form.parts_last, &|_, role| kept_wide(role))?;
     // (the draft head where the checkpoint holds one: `held` left it out where it does not. An export of calibrated experts has none of the head's)
     if form.heads && !export && d.joined_head() && held.is_none_or(Described::joined_head) {
         groups.extend(head_groups(&d, &dims)?);
@@ -455,7 +463,9 @@ fn planned(
         let layout = own.layout(level, form).map_or(String::new(), |l| format!(", \"layout\": {}", q(l.name())));
         format!("{{\"linear\": [{names}], \"from\": [{froms}]{layout}}}")
     };
-    let copy = |t: &Tensor35| format!("{{\"copy\": {}{}}}", q(&t.name), if f32(&t.name) && !form.f32_kept { ", \"cast\": \"BF16\"" } else { "" });
+    // (`walk` gives a tensor F32 where every save keeps it so: `kept_wide`)
+    let cast = |t: &Tensor35| f32(&t.name) && !form.f32_kept && t.dtype != "F32";
+    let copy = |t: &Tensor35| format!("{{\"copy\": {}{}}}", q(&t.name), if cast(t) { ", \"cast\": \"BF16\"" } else { "" });
     // (from an export, the routed experts are its: after everything else, each block's experts then its rotation's signs)
     let packs = |g: &Group| g.packs.iter().filter(|(_, own)| !export || *own == Own::Rest).map(linear).collect::<Vec<_>>();
     let mut puts: Vec<String> = if form.by_layer {
@@ -546,11 +556,26 @@ fn plan_of(dir: &Path, layout: Layout, config: Option<&ModelConfig>) -> Result<S
     }
 }
 
-/// The tensors a save of the release `source` made now at `layout` would keep as they are (its plan's copies) that the save in `kept` does not hold, by
-/// name: a save an earlier glyd made of a model whose vision tower it did not yet read holds the text model alone, and the model then answers text alone
-/// from it for ever. None lacking for a save this glyd made. An error where the plan cannot be made (the release's files are not all here) or the save
-/// cannot be read: then it cannot be told.
-pub fn lacks(source: &Source, config: Option<&ModelConfig>, kept: &Path, layout: Layout) -> Result<Vec<String>> {
+/// What a save an earlier glyd made holds otherwise than one made now would (`lacks`), by the tensors' names in the plan's order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Behind {
+    /// Kept by a save made now, and not in this one.
+    pub gone: Vec<String>,
+    /// Kept by a save made now in fp32 as the release holds them, and in this one rounded to bf16 (`kept_wide`: a router's choice bias).
+    pub rounded: Vec<String>,
+}
+
+impl Behind {
+    pub fn is_empty(&self) -> bool {
+        self.gone.is_empty() && self.rounded.is_empty()
+    }
+}
+
+/// The tensors a save of the release `source` made now at `layout` would keep as they are (its plan's copies) that the save in `kept` does not hold, or
+/// holds rounded: a save an earlier glyd made of a model whose vision tower it did not yet read holds the text model alone, and the model then answers
+/// text alone from it for ever; one of a model whose routers have a choice bias in fp32 holds it in bf16, and chooses other experts for ever. None for a
+/// save this glyd made. An error where the plan cannot be made (the release's files are not all here) or the save cannot be read: then it cannot be told.
+pub fn lacks(source: &Source, config: Option<&ModelConfig>, kept: &Path, layout: Layout) -> Result<Behind> {
     let plan = glyd_gpu::json::parse(&plan_of(&source.dir, layout, config)?).map_err(|e| Error(format!("the save plan: {e}")))?;
     let have = io(Checkpoint::open(kept))?;
     let puts = plan.get("puts").and_then(glyd_gpu::json::Value::as_array).ok_or_else(|| Error("the save plan has no puts".into()))?;
@@ -565,12 +590,67 @@ pub fn lacks(source: &Source, config: Option<&ModelConfig>, kept: &Path, layout:
             .collect(),
         None => Default::default(),
     };
-    Ok(puts
-        .iter()
-        .filter_map(|p| p.get("copy").and_then(glyd_gpu::json::Value::as_str))
-        .filter(|n| have.get(n).is_none() && !head.contains(*n))
-        .map(str::to_string)
-        .collect())
+    let release = io(Checkpoint::open(&source.dir))?;
+    let is = |c: &Checkpoint, n: &str, dtype: &str| c.get(n).is_some_and(|(_, t)| t.dtype == dtype);
+    let mut behind = Behind::default();
+    for p in puts {
+        let Some(n) = p.get("copy").and_then(glyd_gpu::json::Value::as_str) else { continue };
+        if have.get(n).is_none() {
+            if !head.contains(n) {
+                behind.gone.push(n.to_string());
+            }
+        } else if p.get("cast").is_none() && is(&release, n, "F32") && is(&have, n, "BF16") {
+            behind.rounded.push(n.to_string());
+        }
+    }
+    Ok(behind)
+}
+
+/// What the routers' choice biases of a save are left with (`rounded_biases`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rounded {
+    /// The layers whose bias lost its differences, of the layers with one.
+    pub layers: usize,
+    pub of: usize,
+    /// The most values any of those layers has left, for its experts.
+    pub values: usize,
+    pub experts: usize,
+}
+
+/// The most values a bias in bf16 has left of its experts' for it to have lost its differences (`lost`): one to this many experts.
+const LEFT_OF: usize = 8;
+
+/// Whether a router's choice bias held in bf16 (`words`) lost its experts' differences when it was rounded: an eighth as many values as experts or fewer, where
+/// the values are so large that bf16's step at the largest is a 64th or more (from 2 on). A bias of small values keeps the differences that count in bf16, and
+/// one that a release holds in bf16 with a value all its experts share (0.03125) lost none here.
+fn lost(words: &[u16]) -> bool {
+    let largest = words.iter().map(|w| f32::from_bits(((w & 0x7fff) as u32) << 16)).fold(0f32, f32::max);
+    let values: std::collections::BTreeSet<u16> = words.iter().copied().collect();
+    largest >= 2.0 && values.len() * LEFT_OF <= words.len()
+}
+
+/// The routers whose choice bias the save in `dir` (its config.json parsed: `c`) holds rounded so far that its differences are lost, where there is one: packs
+/// made up to v0.43.0 of a release that holds the bias in fp32 (`kept_wide`). None for any other directory, a release's own too.
+pub fn rounded_biases(dir: &Path, c: &ModelConfig) -> Option<Rounded> {
+    if !dir.join("glyd.json").exists() {
+        return None;
+    }
+    let (d, _) = crate::runtime::describe::describe_dir_of(dir, c).ok()?;
+    let ck = Checkpoint::open(dir).ok()?;
+    let mut r = Rounded { layers: 0, of: 0, values: 0, experts: 0 };
+    for n in d.blocks.iter().flatten().filter(|(role, _)| kept_wide(role)).flat_map(|(_, s)| s.names()) {
+        r.of += 1;
+        if ck.get(&n).is_none_or(|(_, t)| t.dtype != "BF16") {
+            continue;
+        }
+        let words: Vec<u16> = ck.read(&n).ok()?.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        if lost(&words) {
+            r.layers += 1;
+            r.values = r.values.max(words.iter().collect::<std::collections::BTreeSet<_>>().len());
+            r.experts = r.experts.max(words.len());
+        }
+    }
+    (r.layers > 0).then_some(r)
 }
 
 /// How the packer saves the model of config `c`: its family's row's `saves` (src/support.rs), where it has one.
@@ -859,6 +939,19 @@ pub(crate) fn run_as_an_earlier(source: &Source, config: &ModelConfig, out: &Pat
     Ok(left.get())
 }
 
+/// A save as glyd made it up to v0.43.0 of a model whose routers have a choice bias in fp32: `run_of` by the plan with each of them cast to bf16. How many.
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn run_as_rounding(source: &Source, config: &ModelConfig, out: &Path, layout: Layout) -> Result<usize> {
+    let cast = std::cell::Cell::new(0);
+    let rounding = |plan: String| {
+        let end = "e_score_correction_bias\"}";
+        cast.set(plan.matches(end).count());
+        plan.replace(end, "e_score_correction_bias\", \"cast\": \"BF16\"}")
+    };
+    run_by(source, Some(config), None, out, 2, layout, true, &rounding)?;
+    Ok(cast.get())
+}
+
 /// `run_of`, the save made by its plan as `plan_as` gives it back (the plan itself; a test's, with tensors left out).
 #[allow(clippy::too_many_arguments)]
 fn run_by(
@@ -1111,7 +1204,7 @@ mod tests {
             let more: Vec<&str> = new.names().filter(|n| old.get(n).is_none()).collect();
             assert!(!more.is_empty() && more.iter().all(|n| n.starts_with("mtp.")), "{layout:?} {more:?}");
             let source = Source::find(now.to_str().unwrap()).unwrap();
-            assert_eq!(lacks(&source, Some(&ModelConfig::load(&now).unwrap()), &kept, layout).unwrap(), Vec::<String>::new(), "{layout:?}");
+            assert_eq!(lacks(&source, Some(&ModelConfig::load(&now).unwrap()), &kept, layout).unwrap(), Behind::default(), "{layout:?}");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1137,6 +1230,75 @@ mod tests {
         assert_eq!(f.read(f.get("b").unwrap()).unwrap(), b);
         assert!(f.metadata.iter().any(|(k, v)| k == "meta" && v == "{\"a\":1}"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A router's choice bias goes into a lossy save as the release holds it, in fp32, and the model saved chooses the release's experts. The check: the same
+    /// value added to every expert's bias changes no choice, so the save of a model whose biases are 47 and a few thousandths gives the logits of the save of
+    /// the one whose biases are those thousandths alone, every one to the bit, on the CPU backend, at every lossy level. By the packer's rule up to v0.43.0, the
+    /// biases cast to bf16 (planted: `run_as_rounding`), the first is left with one value for its 16 experts and its logits part from the second's, and the
+    /// save is told as such (`rounded_biases`, `lacks`); biases of thousandths alone lose nothing that counts and are not.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_choice_bias_is_saved_as_the_release_holds_it() {
+        use crate::logits::{CpuBackend, Run};
+        let dir = std::env::temp_dir().join(format!("glyd-engine-bias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (far, near) = (dir.join("far"), dir.join("near"));
+        crate::nemotron::tests::biased(&far, 47.0);
+        crate::nemotron::tests::biased(&near, 0.0);
+        let c = ModelConfig::load(&far).unwrap();
+        let source = |d: &Path| Source::find(d.to_str().unwrap()).unwrap();
+        let logits = |save: &Path| -> Vec<Vec<u32>> {
+            let mut run = CpuBackend::saved(save, 16);
+            (1..=24u32)
+                .map(|t| {
+                    run.prefill(&[(t * 37) % c.num("vocab_size").unwrap() as u32]).unwrap();
+                    run.logits().unwrap().iter().map(|x| x.to_bits()).collect()
+                })
+                .collect()
+        };
+        for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let (now, small, old, old_small) = (dir.join("now"), dir.join("small"), dir.join("old"), dir.join("old-small"));
+            run_with(far.to_str().unwrap(), &now, 2, level, true).unwrap();
+            run_with(near.to_str().unwrap(), &small, 2, level, true).unwrap();
+            assert_eq!(run_as_rounding(&source(&far), &c, &old, level).unwrap(), 3);
+            run_as_rounding(&source(&near), &c, &old_small, level).unwrap();
+            let (release, saved) = (Checkpoint::open(&far).unwrap(), Checkpoint::open(&now).unwrap());
+            for l in [1, 3, 5] {
+                let n = format!("backbone.layers.{l}.mixer.gate.e_score_correction_bias");
+                assert_eq!((saved.get(&n).unwrap().1.dtype.as_str(), saved.read(&n).unwrap()), ("F32", release.read(&n).unwrap()), "{n}");
+            }
+            let want = logits(&small);
+            assert!(logits(&now) == want, "{}: the save chooses other experts than the release's biases say", level.name());
+            let planted = logits(&old);
+            assert!(planted != want, "{}: the old rule's save gives the same logits: this check would not have found it", level.name());
+            // the save by the old rule is told by what its biases are left with, and as behind the release's; the others are not
+            assert_eq!(rounded_biases(&old, &c), Some(Rounded { layers: 3, of: 3, values: 1, experts: 16 }));
+            assert_eq!([&now, &small, &old_small, &far].map(|d| rounded_biases(d, &c)), [None; 4]);
+            let behind = lacks(&source(&far), Some(&c), &old, level).unwrap();
+            assert!(behind.gone.is_empty() && behind.rounded.len() == 3, "{behind:?}");
+            assert!(lacks(&source(&far), Some(&c), &now, level).unwrap().is_empty());
+            for d in [now, small, old, old_small] {
+                std::fs::remove_dir_all(d).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What is told as a bias that lost its differences: few values for many experts, and large ones. Values that releases hold, in bf16: one that a release
+    /// itself holds for every expert (0.03125), and many values, are not.
+    #[test]
+    fn a_bias_that_lost_its_differences_is_told_by_its_values() {
+        let bf = |v: f32| (v.to_bits() >> 16) as u16;
+        let of = |n: usize, values: &[f32]| (0..n).map(|e| bf(values[e % values.len()])).collect::<Vec<u16>>();
+        for (n, values) in [(128, &[47.0f32][..]), (128, &[42.75, 43.0]), (256, &[-2.5, -2.0, 4.0, 13.0]), (16, &[47.0, 47.25])] {
+            assert!(lost(&of(n, values)), "{n} experts, {values:?}");
+        }
+        let many: Vec<f32> = (0..64).map(|i| 1.0 + i as f32 / 32.0).collect();
+        for (n, values) in [(512, &[0.03125f32][..]), (128, &[0.0]), (16, &[47.0, 47.25, 47.5]), (256, &many[..])] {
+            assert!(!lost(&of(n, values)), "{n} experts, {values:?}");
+        }
+        assert!(!lost(&[]));
     }
 
     /// The Qwen3.5 plan, made from the description, names every pack part and every kept tensor of the dense configs once, in the checkpoint's names, and
@@ -1232,8 +1394,8 @@ mod tests {
     }
 
     /// The NemotronH plan, made from the description, names every pack part (every expert's two matrices) and every kept tensor of the pinned checkpoint once, in
-    /// its names, in the order of the family's own lists (`ConfigNemotronH::packs` and `kept`, which the packer read before), and nothing of the MTP head; its one
-    /// fp32 class is cast.
+    /// its names, in the order of the family's own lists (`ConfigNemotronH::packs` and `kept`, which the packer read before), and nothing of the MTP head; none is
+    /// cast, its one fp32 class, the routers' choice biases, saved as the release holds it (`kept_wide`).
     #[test]
     fn nemotron_plan_lists_what_the_loader_reads() {
         let c = crate::nemotron::tests::parse();
@@ -1254,8 +1416,8 @@ mod tests {
         assert_eq!(linear, parts);
         assert_eq!(linear.len(), 40 * 2 + 8 * 4 + 40 * (4 + 1024) + 2);
         assert_eq!(copy.iter().map(|c| c.0.clone()).collect::<Vec<_>>(), c.kept().into_iter().map(|t| t.name).collect::<Vec<_>>());
-        assert_eq!(copy.iter().filter(|c| c.1).count(), 40);
-        assert!(copy.iter().filter(|c| c.1).all(|c| c.0.ends_with("e_score_correction_bias")));
+        assert_eq!(copy.iter().filter(|c| c.0.ends_with("e_score_correction_bias")).count(), 40);
+        assert!(copy.iter().all(|c| !c.1), "a tensor of the release's cast");
         // the split by kind of tensor: packed, the matrices (Mamba-2's two a layer, attention's four, a mixture of experts' four and its 512 experts' two, the embedding and the head); kept, the routers
         // (bf16, used in fp32) and everything small: the norms, Mamba-2's convolution, A_log, D, dt_bias and gated norm
         let (packed, kept): (Vec<&str>, Vec<&str>) = (linear.iter().map(String::as_str).collect(), copy.iter().map(|c| c.0.as_str()).collect());
@@ -1396,9 +1558,9 @@ mod tests {
             // (the level's layout and the row layout of its bits at kestrel and linnet, the experts' four-bit layout, its row layout and the six-bit one at wren)
             assert_eq!(layouts.len(), if asked == Layout::Int4 { 3 } else { 2 }, "{layouts:?}");
             for t in c.kept() {
-                assert_eq!(saved.get(&t.name).unwrap().1.dtype, "BF16", "{}", t.name);
+                assert_eq!(saved.get(&t.name).unwrap().1.dtype, t.dtype, "{}", t.name);
             }
-            // the loader's check of the directory: every matrix held saved, every small tensor there (the bias, fp32 in the source, bf16 here)
+            // the loader's check of the directory: every matrix held saved, every small tensor there (the bias, fp32 in the source and here)
             let held = c.saved(&saved);
             assert_eq!(held.len(), c.packs().iter().map(|p| p.parts.len()).sum::<usize>());
             let have: Vec<(String, String, Vec<u64>)> =

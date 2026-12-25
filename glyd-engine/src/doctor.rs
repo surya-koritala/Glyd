@@ -23,6 +23,13 @@ fn sample_config() -> String {
     serde_json::from_str::<serde_json::Value>(SAMPLE_HEADER).ok().and_then(|h| h["config"].as_str().map(str::to_string)).unwrap_or_default()
 }
 
+/// The sample given to the planner by its recorded header, its tensors too, until this is dropped: a plan made then reads nothing on this computer and asks nothing of
+/// the network.
+fn sample_given() -> plan::GivenFor {
+    let table = serde_json::from_str(SAMPLE_HEADER).ok().and_then(|h: serde_json::Value| crate::sizes::groups_of(&h)).map(|g| crate::sizes::Table::expand(&g));
+    plan::GivenFor::new(plan::Given { model: SAMPLE_MODEL.into(), config: sample_config(), table, machine: None, packs: None })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     /// Fine.
@@ -358,6 +365,7 @@ pub fn sample_cpu(m: &Machine) -> Result<plan::CpuFit, String> {
 /// The plan `run` would load for the sample model on this machine (the level the ladder takes), or why none fits.
 pub fn sample_plan(m: &Machine) -> Result<LoadPlan, String> {
     let a = Args::from(["fit".to_string(), SAMPLE_MODEL.to_string()]);
+    let _given = sample_given();
     // (the sample's config.json parsed once)
     let c = crate::support::parsed(&sample_config(), SAMPLE_MODEL).map_err(|r| r.what)?;
     let row = crate::support::row(crate::support::family_in(&c, SAMPLE_MODEL).map_err(|r| r.what)?);
@@ -747,23 +755,77 @@ fn memlock_check(l: &crate::os::LockLimit) -> Check {
     }
 }
 
+/// A check as the terminal shows it: its label and what was found, and under it the fix where it is not fine.
+fn line(label: &str, c: &Check) -> String {
+    let mut s = format!("  {label:<14}{}\n", c.found);
+    if let (Some(fix), true) = (&c.fix, c.status != Status::Ok) {
+        s += &format!("  {:<14}fix: {fix}\n", "");
+    }
+    s
+}
+
+/// The last line, and `doctor`'s exit code: 1 where something a run needs is missing.
+fn verdict(cs: &[Check]) -> (String, i32) {
+    match cs.iter().filter(|c| c.status == Status::Fail).count() {
+        0 => ("Everything glyd run needs is here.\n".to_string(), 0),
+        bad => (format!("{bad} thing(s) to fix.\n"), 1),
+    }
+}
+
 /// The checks as the terminal shows them: the lines `doctor` has always printed (a label and what was found), the fix under a line that is not fine, and the verdict.
 pub fn text(cs: &[Check]) -> (String, i32) {
-    let mut s = format!("glyd engine {VERSION}\n");
-    for c in cs {
-        s += &format!("  {:<14}{}\n", c.label, c.found);
-        if let (Some(fix), true) = (&c.fix, c.status != Status::Ok) {
-            s += &format!("  {:<14}fix: {fix}\n", "");
-        }
+    let (end, code) = verdict(cs);
+    (format!("glyd engine {VERSION}\n{}{end}", cs.iter().map(|c| line(c.label, c)).collect::<String>()), code)
+}
+
+/// The notes that `short` says in full, beside the failures: each asks something of who is about to run a first model. What the others say is worth knowing later.
+const SHORT_NOTES: &[&str] = &["gpu", "plan", "cache", "models"];
+
+/// The checks in a few lines (`--short`; the installers end on it): the GPU, the RAM and the disk, each with what is free, then in full, as `text` says it, each
+/// check that asks something of the user (a failure, or one of `SHORT_NOTES`), and the verdict and the exit code of `text`. Where a note is among them, the verdict of
+/// a computer that has all a run needs says so beside it: in a few lines "Everything ... is here" would read as if it denied the note. A folder under `home` is said from `~`.
+pub fn short(f: &Facts, cs: &[Check], home: &str) -> (String, i32) {
+    // (a Mac's GPU line is a note that asks for nothing: the Apple GPU or the CPU backend runs the models)
+    let asks = |c: &Check| match c.status {
+        Status::Ok => false,
+        Status::Note => SHORT_NOTES.contains(&c.id) && !(c.id == "gpu" && f.os == "macos"),
+        Status::Fail => true,
+    };
+    let fine = |id: &str| !cs.iter().any(|c| c.id == id && asks(c));
+    let mut s = String::new();
+    let mut say = |label: &str, found: String| s += &format!("  {label:<14}{found}\n");
+    if fine("gpu") {
+        let all = f.gpus.as_deref().unwrap_or_default();
+        say(
+            "GPU",
+            match (machine::pick(all), &f.apple) {
+                (Some(g), _) => {
+                    let of = if all.len() > 1 { format!(" (one of {} GPUs)", all.len()) } else { String::new() };
+                    format!("{}, {} free of {}{of}", g.name, gib(g.free), gib(g.total))
+                }
+                (None, Some(g)) => format!("{} (Metal), up to {} of the RAM", g.name, gib(g.working_set)),
+                (None, None) => "none for models: the CPU backend runs them (correct and slow)".to_string(),
+            },
+        );
     }
-    let bad = cs.iter().filter(|c| c.status == Status::Fail).count();
-    if bad == 0 {
-        s += "Everything glyd run needs is here.\n";
-        (s, 0)
-    } else {
-        s += &format!("{bad} thing(s) to fix.\n");
-        (s, 1)
+    if let Some((total, free)) = f.ram {
+        say("RAM", format!("{} free of {}", gib(free), gib(total)));
     }
+    // (one line where the downloads and the packed models are on one disk)
+    let free = |d: &Dir| d.free.map_or("unknown".to_string(), gb);
+    let at = |d: &Dir| crate::os::tilde_in(Path::new(&d.path), Path::new(home));
+    let one = free(&f.models) == free(&f.cache);
+    if fine("models") {
+        say("disk", format!("{} free for {} ({})", free(&f.models), if one { "models" } else { "downloads" }, at(&f.models)));
+    }
+    if fine("cache") && !one {
+        say("disk", format!("{} free for packed models ({})", free(&f.cache), at(&f.cache)));
+    }
+    // (the GPU's age goes on from the GPU's line in `text`, with no label of its own)
+    s.extend(cs.iter().filter(|c| asks(c)).map(|c| line(if c.label.is_empty() { "GPU" } else { c.label }, c)));
+    let (end, code) = verdict(cs);
+    let end = if code == 0 && cs.iter().any(asks) { "Nothing glyd run needs is missing; each fix: line says what would help.\n".to_string() } else { end };
+    (s + &end, code)
 }
 
 // ---- the bundle --------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -1099,19 +1161,18 @@ pub fn report(cs: &[Check], named: &[String], home: &str, secrets: &[String], cr
             crate::crash::for_report(record)
         );
     }
-    let bad = cs.iter().filter(|c| c.status == Status::Fail).count();
-    s += &if bad == 0 { "Everything glyd run needs is here.\n".to_string() } else { format!("{bad} thing(s) to fix.\n") };
+    s += &verdict(cs).0;
     no_home_paths(&redact_with(&s, home, secrets))
 }
 
-/// `glyd doctor [--json] [--bundle [FILE]] [--report [MODEL ...]]`: the checks on the terminal; with `--json` the bundle on standard output instead; with `--bundle` the bundle in a
+/// `glyd doctor [--short] [--json] [--bundle [FILE]] [--report [MODEL ...]]`: the checks on the terminal, in a few lines with `--short` (`short`); with `--json` the bundle on standard output instead; with `--bundle` the bundle in a
 /// file (`glyd-bundle-UNIXTIME.json` here where none is named) and where it is; with `--report` the short report to share (`report`, with the latest crash record where there is one) in the checks' place. Exit 0 where everything a run needs is here, else 1.
 pub fn run(a: &Args) -> i32 {
     let f = Facts::probe();
     let cs = checks(&f);
-    let (words, code) = text(&cs);
-    let want_file = a.flag("bundle").is_some() || a.has("bundle");
     let home = crate::os::home().to_string_lossy().into_owned();
+    let (words, code) = if a.has("short") { short(&f, &cs, &home) } else { text(&cs) };
+    let want_file = a.flag("bundle").is_some() || a.has("bundle");
     if a.has("report") {
         let record = crate::crash::latest().map(|(_, text)| text);
         print!("{}", report(&cs, a.pos.get(1..).unwrap_or_default(), &home, &secrets(), record.as_deref()));
@@ -1205,6 +1266,82 @@ mod tests {
         assert!(plan.status == Status::Ok && plan.found.contains("tokens of context") && plan.found.contains("granite-4.2-3b"), "{plan:?}");
         assert!(get(&cs, "backend-cuda")[0].found.contains("accepted"));
         assert!(get(&cs, "budget")[0].found.contains("for the weights and the cache"));
+    }
+
+    /// `--short` on a computer with all a run needs: three lines and the verdict, within 80 columns, whatever is only worth knowing (no cuBLAS, a low lock limit, no
+    /// token, a port taken); with several GPUs, and with the downloads and the packed models on two disks, a line says so.
+    #[test]
+    fn the_short_form_is_a_few_lines_where_nothing_is_missing() {
+        let mut f = healthy();
+        (f.cublas, f.hub_token) = (None, false);
+        f.memlock = crate::os::LockLimit { bytes: Some(8 << 20), what: "RLIMIT_MEMLOCK (ulimit -l)".into() };
+        f.listeners[0].held_by = Some("glyd".into());
+        // (the folder as the system writes it: Windows puts its own separator after the `~`, src/os.rs `tilde_in`)
+        let hub = format!("~{}.cache/huggingface/hub", std::path::MAIN_SEPARATOR);
+        let (words, code) = short(&f, &checks(&f), "/home/u");
+        let want = format!(
+            "  GPU           NVIDIA GeForce RTX 4080 SUPER, 15.0 GiB free of 16.0 GiB\n  RAM           56.0 GiB free of 64.0 GiB\n  \
+             disk          536.9 GB free for models ({hub})\nEverything glyd run needs is here.\n"
+        );
+        assert_eq!((words, code), (want, 0));
+        f.gpus = Ok(vec![gpu("NVIDIA H100 80GB HBM3", (9, 0), 80, 79, 13000), gpu("NVIDIA H100 80GB HBM3", (9, 0), 80, 12, 13000)]);
+        f.cache = Dir { path: "/fast/glyd".into(), free: Some(90 << 30) };
+        let (words, code) = short(&f, &checks(&f), "/home/u");
+        assert!(words.starts_with("  GPU           NVIDIA H100 80GB HBM3, 79.0 GiB free of 80.0 GiB (one of 2 GPUs)\n"), "{words}");
+        assert!(words.contains(&format!("536.9 GB free for downloads ({hub})\n")) && words.contains("96.6 GB free for packed models (/fast/glyd)\n"));
+        assert!(code == 0 && words.lines().count() == 5 && words.lines().all(|l| l.chars().count() <= 80), "{words}");
+    }
+
+    /// `--short` where something is missing: the same line and the same fix as `text` says for each failure, the same verdict and exit code, and of the notes those
+    /// that a first run needs (no GPU, a disk nearly full, a model that does not load).
+    #[test]
+    fn the_short_form_says_in_full_what_asks_something_of_the_user() {
+        type Change = fn(&mut Facts);
+        let cases: [(&str, Change, i32); 9] = [
+            ("gpu", |f| f.gpus = Err("CUDA error 999".into()), 1),
+            ("gpu-age", |f| f.gpus = Ok(vec![gpu("NVIDIA GeForce GTX 1080", (6, 1), 8, 7, 13000)]), 1),
+            ("driver", |f| f.gpus = Ok(vec![gpu("NVIDIA GeForce RTX 4080 SUPER", (8, 9), 16, 15, 11040)]), 1),
+            ("kernels", |f| f.kernels = vec![(false, "none runs here".into())], 1),
+            ("hub", |f| f.hub = HubState::Unreachable("https://huggingface.co".into(), "no route".into()), 1),
+            ("proxy", |f| f.network.proxy = Err("HTTPS_PROXY is no address".into()), 1),
+            ("gpu", |f| f.gpus = Ok(Vec::new()), 0),
+            ("models", |f| f.models.free = Some(3 << 30), 0),
+            ("cache", |f| f.cache.free = Some(3 << 30), 0),
+        ];
+        for (id, change, code) in cases {
+            let mut f = healthy();
+            change(&mut f);
+            let cs = checks(&f);
+            let (all, all_code) = text(&cs);
+            let (words, short_code) = short(&f, &cs, "/home/u");
+            assert_eq!((short_code, all_code), (code, code), "{id}: {words}");
+            let c = get(&cs, id)[0];
+            let fix = format!("fix: {}\n", c.fix.as_deref().unwrap());
+            assert!(words.contains(&format!("{}\n", c.found)) && words.contains(&fix) && all.contains(&fix), "{id}: {words}");
+            let end = if code == 0 { Some("Nothing glyd run needs is missing; each fix: line says what would help.") } else { all.lines().last() };
+            assert_eq!(words.lines().last(), end, "{id}");
+            // (each thing once: a line in full takes the place of the short one)
+            assert_eq!(words.matches("  GPU  ").count(), if id == "gpu-age" { 2 } else { 1 }, "{id}: {words}");
+            assert!(cs.iter().filter(|c| c.status == Status::Fail).all(|c| words.contains(&c.found)), "{id}: {words}");
+        }
+        // (a Mac: its GPU, or that the CPU backend runs the models, and nothing to fix)
+        let mut f = healthy();
+        (f.os, f.arch, f.gpus) = ("macos".into(), "aarch64".into(), Ok(Vec::new()));
+        let mac = |f: &Facts| short(f, &checks(f), "/home/u");
+        assert!(mac(&f).0.starts_with("  GPU           none for models: the CPU backend runs them (correct and slow)\n") && mac(&f).1 == 0);
+        f.apple = Some(crate::runtime::metal::AppleGpu { name: "Apple M4".into(), unified: true, working_set: 22 << 30, allocated: 0, max_buffer: 16 << 30 });
+        let (words, code) = mac(&f);
+        assert!(words.starts_with("  GPU           Apple M4 (Metal), up to 22.0 GiB of the RAM\n") && !words.contains("fix:") && code == 0, "{words}");
+    }
+
+    /// The sample's plan is made from the header in the program: with its tensors, and as a plan of a release given by its files, which asks nothing of the network.
+    #[test]
+    fn the_sample_is_planned_from_its_recorded_header() {
+        let _given = sample_given();
+        let g = plan::given_release(Some(SAMPLE_MODEL)).expect("the sample is given");
+        let bytes: u64 = g.table.as_ref().expect("its tensors").rows.iter().map(|r| r.bytes).sum();
+        let whole = serde_json::from_str::<serde_json::Value>(SAMPLE_HEADER).unwrap()["index_total_size"].as_u64().unwrap();
+        assert!(bytes >= whole && crate::hub::offline(), "{bytes} {whole}");
     }
 
     /// The network's lines: the proxy with the variable that names it and never its user or password, the sources of the certificate authorities with their

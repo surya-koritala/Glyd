@@ -3,7 +3,8 @@
 # tokenizer) given sentence-transformers' files (modules.json, 1_Pooling/config.json, a Normalize module), served three ways, each checked by
 # tests/clients/embed_check.py: the mean, normalised, through OpenAI's and Ollama's clients (float and base64, a batch against each input alone, a
 # request for text refused); the first token's row read in order (two inputs that begin with the same token have the same vector); and the first
-# token's row of the same weights with `is_causal: false` in the config (the input read both ways: the two vectors differ). Then the same weights as a
+# token's row of the same weights with `is_causal: false` in the config (the input read both ways: the two vectors differ). The same weights with a sliding
+# window of 64 tokens, read in order: inputs longer than the window and a pass, each vector that of the input's end alone. Then the same weights as a
 # reranker (tests/clients/rerank_check.py): sentence-transformers' CrossEncoder files (a mean Pooling, a Dense module of one score, its pairs as query and
 # document messages through a chat template), every reranking shape, /score and /classify agreeing; and its scores against the same weights served as an
 # embedding model (the mean read both ways), its vector through the Dense module's weights. Then images on the embedding routes: Nemotron 3.5 Embed's
@@ -41,6 +42,20 @@ json.dump({"embedding_dimension": c["hidden_size"], "pooling_mode": pooling, "in
 EOF
 }
 
+# a copy of the model as an embedding model whose layers all have a sliding window, read in order (Mistral's layout: `sliding_window` a number): NAME WINDOW
+windowed() {
+    embedding "$1" lasttoken 1 0
+    "$PY" - "$tmp/$1/config.json" "$2" << 'EOF'
+import json, sys
+c = json.load(open(sys.argv[1]))
+c["model_type"], c["architectures"], c["sliding_window"] = "mistral", ["MistralForCausalLM"], int(sys.argv[2])
+# (Qwen's keys of its window, off in the small model's config: left out, as Mistral's configs have none)
+for k in ("use_sliding_window", "max_window_layers", "layer_types"):
+    c.pop(k, None)
+json.dump(c, open(sys.argv[1], "w"))
+EOF
+}
+
 # a copy of the model as a reranker: NAME (read both ways; the mean, a Dense module of one score and no bias, raw scores; pairs as query and document
 # messages through its template)
 reranker() {
@@ -74,10 +89,10 @@ open(os.path.join(d, "chat_template.jinja"), "w").write("query: {{ messages[0]['
 EOF
 }
 
-# serve DIR, then the check's mode against it (CHECK: the client check, embed_check.py where not given)
+# serve DIR, then the check's mode against it (CHECK: the client check, embed_check.py where not given; `ctx`: the context, 2,048 where not set)
 served() {
     local c=$1 mode=$2 check=${3:-embed} log="$tmp/serve-$1.log" server up=0 status=0
-    "$E" serve "$tmp/$c" --port "$PORT" --ctx 2048 > "$log" 2>&1 &
+    "$E" serve "$tmp/$c" --port "$PORT" --ctx "${ctx:-2048}" > "$log" 2>&1 &
     server=$!
     for _ in $(seq 1 150); do
         if curl -sf "http://127.0.0.1:$PORT/v1/models" > /dev/null; then up=1; break; fi
@@ -86,7 +101,7 @@ served() {
     done
     if [ "$up" = 1 ]; then
         if [ "$check" = embed ]; then
-            "$PY" "$here/tests/clients/embed_check.py" "$mode" "http://127.0.0.1:$PORT" || status=1
+            "$PY" "$here/tests/clients/embed_check.py" "$mode" "http://127.0.0.1:$PORT" "${width:-}" || status=1
         else
             "$PY" "$here/tests/clients/rerank_check.py" "$mode" "http://127.0.0.1:$PORT" "$tmp/rerank" "$tmp/scores.json" || status=1
         fi
@@ -108,6 +123,8 @@ embedding cls cls 0 0
 served cls in-order
 embedding both cls 0 1
 served both both-ways
+windowed window 64
+ctx=8192 width=64 served window window
 # (Nemotron 3.5 Embed's small model: its Pixtral tower stage by stage against the CPU reference, then images on the embedding routes)
 "$E" logitsmodel retrieval-vl "$tmp/seeing" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
 mkdir "$tmp/img"

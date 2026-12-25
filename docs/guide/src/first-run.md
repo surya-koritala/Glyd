@@ -256,7 +256,7 @@ As with a GGUF file:
 ## doctor
 
 `doctor` prints one line for each thing the engine needs and ends with "Everything glyd run needs is here." (exit 0) or
-"N thing(s) to fix." (exit 1). [Troubleshooting](troubleshooting.md) goes through each line.
+"N thing(s) to fix." (exit 1); `glyd doctor --short` says the same in a few lines. [Troubleshooting](troubleshooting.md) goes through each line.
 
 ## fit
 

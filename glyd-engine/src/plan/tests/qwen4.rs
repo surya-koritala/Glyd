@@ -247,3 +247,96 @@ fn the_pools_of_a_plan_with_the_draft_head_hold_a_whole_context() {
         }
     }
 }
+
+/// The notes a server's sequences keep beside their recurrent states (`sizing::with_notes`) come after everything else the plan counts. Over GPUs from one that just holds the model to one with room to
+/// spare, for a context that was asked and one that was not, with the model's draft head and without: the plan with them is the plan without them in every other word; on a full GPU they are of the
+/// conversations' room, an eighth of it at most, and the plan's bytes do not move; between the two they take what is left and the rest from there; and where there is enough left, all of it. The engine
+/// decides the same of the same bytes (`SeqRoom::holds_notes`, which `Dyn::page` goes by); a plan that counts notes and has no bytes for them, and one that has the bytes and does not say so, are seen
+/// not to agree with it.
+#[test]
+fn the_notes_of_the_states_take_what_everything_else_leaves() {
+    let (config, _) = recorded_release("Qwen4-35B-A3B");
+    let (c, layout, users, notes) = (mc(&config), crate::weights::Layout::Int4, 16usize, 179_863_552u64);
+    let name = "Qwen/Qwen4-35B-A3B";
+    // (how many plans leave the notes no room, have them of the conversations' room, of what is left and of that, and of what is left alone)
+    let (mut seen, mut planted) = ([0usize; 4], 0);
+    for (ctx, more) in [(Some(2048usize), "--no-draft"), (Some(2048), ""), (Some(12_288), "--no-draft"), (None, "--no-draft"), (None, "")] {
+        let asked = ctx.map(|c| c.to_string());
+        let words: Vec<&str> =
+            ["serve", name, "--users", "16", more].into_iter().filter(|w| !w.is_empty()).chain(asked.iter().flat_map(|c| ["--context", c.as_str()])).collect();
+        let a = args(&words);
+        let lv = sizing::level_of(&a, name, "Qwen4-35B-A3B", layout, &c, None, None, ctx).unwrap_or_else(|r| panic!("{}", r.what));
+        let low = &lv.layers.as_ref().expect("its layers").low;
+        let rings = lv.head.as_ref().map_or(Vec::new(), |h| h.as_ref().expect("its head").rings.clone());
+        let plan = |free: u64| sizing::lossy_plan_of(&a, "Qwen4-35B-A3B", layout, &c, free, "g", Some(0), &[], ctx, &lv).ok().filter(|p| p.experts.is_none());
+        let least = (60..800u64).map(|x| x << 26).find(|&free| plan(free).is_some()).expect("a GPU that holds the model");
+        for free in (0..=160u64).map(|x| least + (x << 25)) {
+            let p = plan(free).expect("a larger GPU holds it too");
+            let w = sizing::with_notes(&a, p.clone(), low, &rings);
+            let said = format!("{words:?} on {free} bytes: {}", w.text());
+            assert!(p.notes == 0 && w.gpu_total() <= free.max(p.gpu_total()), "{said}");
+            // (nothing is given up for them: the context, the users, the head, the work and the reserve are as they were)
+            assert_eq!(LoadPlan { kv: p.kv, notes: 0, ..w.clone() }, p, "{said}");
+            let head = if w.head.held().is_some() { &rings[..] } else { &[] };
+            let sr = crate::dynamic::SeqRoom::beside(low, head, w.context, w.chunk);
+            let agrees = |w: &LoadPlan| sr.holds_notes(users, w.kv, notes) == (w.notes > 0);
+            assert!(agrees(&w) && [0, notes].contains(&w.notes), "{said}");
+            let (spare, more) = (free.saturating_sub(p.gpu_total()), w.kv - p.kv);
+            // (what the conversations can never fill of the bytes the plan had: a group's last block may be more than the tokens the plan counts, or fewer)
+            let (budget, whole) = (sr.pool_budget(users, p.kv, 0), sr.budget_of(users));
+            let beside = budget.saturating_sub(whole);
+            // (a full GPU: an eighth of the pools at most, as long as one whole context stays)
+            if spare == 0 && beside == 0 && budget >= sr.budget_of(1) + notes {
+                assert_eq!(w.notes > 0, notes <= budget / 8, "{said}");
+            }
+            match w.notes {
+                0 => {
+                    assert!(spare + beside < notes && more == 0, "{said}: {spare} bytes left, {budget} of the pools");
+                    seen[0] += 1;
+                }
+                _ if more == 0 => {
+                    assert!(spare == 0 || beside >= notes, "{said}");
+                    seen[1] += 1;
+                }
+                _ => {
+                    assert_eq!(more, spare.min(notes - beside), "{said}");
+                    seen[if more + beside < notes { 2 } else { 3 }] += 1;
+                    // (planted: counted and not given the bytes; given them and not said)
+                    if notes > budget / 8 && beside == 0 {
+                        assert!(!agrees(&LoadPlan { kv: p.kv, ..w.clone() }), "{said}");
+                        planted += 1;
+                    }
+                    assert!(!agrees(&LoadPlan { notes: 0, ..w.clone() }), "{said}");
+                }
+            }
+            assert_eq!(w.text().contains("171 MiB of it for notes"), w.notes > 0, "{said}");
+            assert_eq!(w.json("m").contains("\"state_notes_bytes\":179863552"), w.notes > 0, "{said}");
+        }
+    }
+    assert!(seen.iter().all(|&n| n > 0) && planted > 0, "{seen:?}, {planted} planted");
+}
+
+/// Where a plan counts no notes (`sizing::with_notes`): `run`, one user, two models on one GPU, and a model none of whose states a step moves; and the whole way, of a machine, `serve` at the context the
+/// graph of many short conversations has.
+#[test]
+fn the_notes_of_the_states_are_a_servers_of_several_users() {
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let dir = model_dir("qwen4-notes", "Qwen4-35B-A3B", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let model = format!("{}:wren", dir.to_str().unwrap());
+    let plan = |words: &[&str]| planned(&args(words)).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+    for (users, notes) in [("1", 0), ("2", 22_482_944), ("16", 179_863_552)] {
+        for more in [&[][..], &["--no-draft"]] {
+            let words = [&["serve", &model, "--machine", "a6000", "--context", "2048", "--users", users][..], more].concat();
+            assert_eq!(plan(&words).notes, notes, "{words:?}: {}", plan(&words).text());
+        }
+    }
+    // (the release's own weights, whose plan says its GPU's bytes: the notes among them)
+    let lossless = plan(&["serve", &model.replace(":wren", ":penguin"), "--machine", "h100", "--context", "2048", "--users", "16"]);
+    let on_gpu = |p: &LoadPlan| p.spread.as_ref().map(|s| s.stage_bytes[0]).expect("its GPU's bytes");
+    let one = plan(&["serve", &model.replace(":wren", ":penguin"), "--machine", "h100", "--context", "2048", "--users", "1"]);
+    assert!(lossless.notes == 179_863_552 && one.notes == 0 && on_gpu(&lossless) >= on_gpu(&one) + lossless.notes, "{}", lossless.text());
+    assert_eq!(plan(&["run", &model, "--machine", "a6000", "--context", "2048"]).notes, 0);
+    assert_eq!(plan(&["serve", &model, "--machine", "a6000", "--context", "2048", "--users", "16", "--with", "m"]).notes, 0);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}

@@ -346,26 +346,73 @@ struct Got {
 ///   - at once with the KV cache made a quarter of its size and whole again, as another program's memory makes it (`Sched::resize_in`): every sequence that
 ///     runs then sent back and run again from its tokens.
 /// Held one a pass (`ExactWay::OneAPass`: a model the batched way does not hold), no step holds a prompt's chunk beside rows that decode and nothing is kept, so
-/// a reply asked again and a next turn find nothing in the cache; the replies are held to the replies alone all the same.
+/// a reply asked again and a next turn find nothing in the cache; the replies are held to the replies alone all the same. The batched way's run fails where
+/// nothing was found in the cache from its start to its end.
 /// `--refuse`: the case is one exact replies are not held for, and the check passes where the engine refuses it in words.
 pub fn users(a: &crate::args::Args) -> Result<()> {
     use crate::conv::Gen;
-    use crate::sched::{Ev, Finish, ModelStep, Reply, Sched, Submit, SwapMode};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-    use std::sync::Arc;
     let case = a.need(1, "CASE")?;
     let users: usize = a.num("users", 4usize)?;
     let tokens: usize = a.num("tokens", 24usize)?;
+    // (a Mac: the model on its Apple GPU as `serve` loads it, which reads every row one way; `ExactWay` is the NVIDIA engine's)
+    if crate::runtime::metal::probe().is_some() {
+        let mut m = open_metal(a, users)?;
+        let vocab = m.1;
+        let Some((k, step)) = m.0.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+        return replies(a, case, vocab, (false, true), (users, tokens), (k, step));
+    }
     let Some(mut e) = open(a, "exactusers", users)? else { return Ok(()) };
     let vocab = e.desc().vocab as u32;
     // (held one a pass: no step holds a prompt's chunk beside rows that decode, a model with experts not held to the bit beside others decodes a sequence a step, and nothing is kept to go on from)
     let one = e.exact_way() == Ok(crate::dynamic::ExactWay::OneAPass);
     let several_rows = !one || (e.rows_exact() && e.batchable());
+    let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+    replies(a, case, vocab, (one, several_rows), (users, tokens), (k, step))
+}
+
+/// The case's random model, or the one in `--dir`, on a Mac's Apple GPU with exact replies on, by the loader `serve` takes (a lossy level's packs made
+/// first), and its vocabulary.
+fn open_metal(a: &crate::args::Args, users: usize) -> Result<(Box<dyn crate::conv::Gen>, u32)> {
+    let (case, level) = (a.need(1, "CASE")?, a.flag("level").unwrap_or("penguin"));
+    crate::dynamic::set_exact(true);
+    let made = std::env::temp_dir().join(format!("glyd-exactusers-{case}-{}", std::process::id()));
+    let loaded = (|| {
+        let mut dir = a.flag("dir").map(std::path::PathBuf::from).unwrap_or_else(|| made.clone());
+        if a.flag("dir").is_none() {
+            super::random_model(case, &dir)?;
+        }
+        if let (Some(l), false) = (level_layout(level)?, dir.join("glyd.json").exists()) {
+            let save = made.join(l.name());
+            crate::pack::run_with(&dir.to_string_lossy(), &save, 4, l, true)?;
+            dir = save;
+        }
+        let c = crate::runtime::config::ModelConfig::load(&dir)?;
+        let m = crate::runtime::metal::load(&dir, &c, a.num("ctx", 1024usize)?, users)?;
+        println!("{case} at {level}: on the Apple GPU, exact replies held at its load; every token by the kernels of a reply's rows");
+        Ok((m, c.num("vocab_size").unwrap_or(0) as u32))
+    })();
+    let _ = std::fs::remove_dir_all(&made);
+    loaded
+}
+
+/// `users` on the step `on.1` of up to `on.0` sequences: `ways`, whether it holds replies one a pass and whether its rows run several a step; `ask`, the
+/// requests and the tokens each writes.
+fn replies(
+    a: &crate::args::Args,
+    case: &str,
+    vocab: u32,
+    ways: (bool, bool),
+    ask: (usize, usize),
+    on: (usize, &mut dyn crate::sched::ModelStep),
+) -> Result<()> {
+    use crate::sched::{Ev, Finish, ModelStep, Reply, Sched, Submit, SwapMode};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    use std::sync::Arc;
+    let ((one, several_rows), (users, tokens), (k, step)) = (ways, ask, on);
     let text: Option<Vec<u32>> = match a.flag("dir") {
         Some(dir) => Some(crate::tok::Tok::load(Path::new(dir))?.encode(crate::bench::PASSAGE)?),
         None => None,
     };
-    let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     if k < users {
         return err(format!("{case}: the step runs {k} sequences, {users} asked"));
     }
@@ -461,6 +508,8 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
             .collect()
     };
     let mut fails = 0usize;
+    // (the prompt tokens every asking found in the cache, together)
+    let all_found = std::cell::Cell::new(0u64);
     // (each reply against its reference: the tokens, and every logit of every row; the prompt tokens found in the cache where `found` asks for some)
     let held = |what: &str, want: &[Got], got: &[Got], found: Option<bool>| -> usize {
         let same = want.iter().zip(got).filter(|(w, g)| w.tokens == g.tokens).count();
@@ -468,6 +517,7 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
         let logits: usize = want.iter().zip(got).map(|(w, g)| differ(&w.rows, &g.rows).0).sum();
         let whole = got.iter().all(|g| g.rows.len() == g.tokens.len() && !g.tokens.is_empty());
         let cached: u32 = got.iter().map(|g| g.cached).sum();
+        all_found.set(all_found.get() + cached as u64);
         let cache_ok = found.is_none_or(|f| f == (cached > 0));
         let ok = same == want.len() && want.len() == got.len() && logits == 0 && whole && cache_ok;
         println!(
@@ -530,6 +580,11 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
         // held one a pass nothing is kept, and nothing is found
         let keeps = prompts.iter().any(|p| p.len() > 48) && !squeezed && !one;
         let found = |keeps: bool| if one { Some(false) } else { keeps.then_some(true) };
+        // (a step with a slot a user and none to spare, a Mac's: the requests of the other scopes since have had every slot, so the first asking's prompts are gone.
+        // They are asked once more, and what is kept is theirs when they are asked the second time)
+        if k <= users {
+            ask(&mut s, &prompts, 0, base + 2, drawn)?;
+        }
         fails += held(&format!("{how}, at once a second time"), &alone, &ask(&mut s, &prompts, 0, base + 2, drawn)?, found(keeps));
         let mut again = Vec::new();
         for p in &prompts {
@@ -618,6 +673,12 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
         }
     }
     drop(s);
+    // (a run that found nothing has not compared a prompt gone on from the cache with one that was read: it does not pass by that. Held one a pass nothing is
+    // kept, and with too few pages for all what is kept is given up)
+    if !one && !squeezed && all_found.get() == 0 {
+        println!("FAIL no prompt token was found in the cache in the whole run: nothing gone on from was compared (one of more than 48 tokens is kept: --prompt-tokens)");
+        fails += 1;
+    }
     if fails > 0 {
         return err(format!("usercheck {case} --exact: {fails} failed"));
     }

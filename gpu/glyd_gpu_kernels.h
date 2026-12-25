@@ -1437,6 +1437,12 @@ __device__ __forceinline__ bool last_of(int* done, int64_t n, int& last) {
     return last;
 }
 
+// Output i of a product: its sum rounded to bf16, or, where `wide`, as it is, Y then floats (a head's logits, which are read as they are).
+__device__ __forceinline__ void put_sum(__nv_bfloat16* Y, int64_t i, float v, bool wide) {
+    if (wide) reinterpret_cast<float*>(Y)[i] = v;
+    else Y[i] = __float2bfloat16(v);
+}
+
 // A one-token product's blocks an SM (mma_gemm_kernel, MT 1): 3 on Ada (sm_89), measured on an RTX 4080 SUPER (Gemma 4 12B wren, a step 12.12 -> 11.96 ms;
 // 4 is slower); 2 elsewhere until measured there (GLY-312). mma_gemm_mt sizes its grid from the occupancy the build gives.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
@@ -1445,7 +1451,7 @@ __device__ __forceinline__ bool last_of(int* done, int64_t n, int& last) {
 #define GEMM1_BLOCKS 2
 #endif
 template <class Fmt, int MT, bool B = false, bool PF = false>
-__device__ __forceinline__ void mma_gemm_body(Fmt f, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ Y, float* __restrict__ parts, int* __restrict__ done, int pf) {
+__device__ __forceinline__ void mma_gemm_body(Fmt f, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ Y, float* __restrict__ parts, int* __restrict__ done, int pf, bool wide = false) {
     extern __shared__ __align__(128) float red[];  // [4 warps][16 MT rows][65], then (tiered) the warps' scratch [8][S2_BYTES]
     __shared__ int last;
     __shared__ uint32_t tab[Fmt::kTable ? 256 : 1];
@@ -1501,7 +1507,7 @@ __device__ __forceinline__ void mma_gemm_body(Fmt f, int64_t O, int64_t K, int64
             float v = 0.f;
 #pragma unroll
             for (int ww = 0; ww < 4; ww++) v += red[(ww * MT * 16 + r) * 65 + c];
-            if (first == fin) Y[r * O + rb * 64 + c] = __float2bfloat16(v + (bias ? __bfloat162float(bias[rb * 64 + c]) : 0.f));
+            if (first == fin) put_sum(Y, r * O + rb * 64 + c, v + (bias ? __bfloat162float(bias[rb * 64 + c]) : 0.f), wide);
             else parts[((blockIdx.x + rb) * M + r) * 64 + c] = v;  // slot b + rb: distinct for every (block, row block) pair
         }
         if (first != fin && last_of(done + rb, fin - first + 1, last))
@@ -1509,7 +1515,7 @@ __device__ __forceinline__ void mma_gemm_body(Fmt f, int64_t O, int64_t K, int64
                 int r = i / 64, c = i % 64;
                 float v = 0.f;
                 for (int64_t b = first; b <= fin; b++) v += __ldcg(parts + ((b + rb) * M + r) * 64 + c);
-                Y[r * O + rb * 64 + c] = __float2bfloat16(v + (bias ? __bfloat162float(bias[rb * 64 + c]) : 0.f));
+                put_sum(Y, r * O + rb * 64 + c, v + (bias ? __bfloat162float(bias[rb * 64 + c]) : 0.f), wide);
             }
         __syncthreads();  // red and last are reused
     }
@@ -1678,7 +1684,7 @@ __device__ __forceinline__ void step_steps(const Tiered& f, int64_t base, int s0
 }
 
 template <bool SW>
-__device__ __forceinline__ void step_body(Tiered f, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ Y, float* __restrict__ parts, int* __restrict__ done) {
+__device__ __forceinline__ void step_body(Tiered f, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ Y, float* __restrict__ parts, int* __restrict__ done, bool wide = false) {
     constexpr int NW = STEP_WARPS, ROWS = SW ? 8 : 16;  // warps a block, tokens a pass
     extern __shared__ __align__(128) float red[];  // [NW warps][ROWS][65] sums, then the warps' scratch [NW][S2_BYTES]
     __shared__ int last;
@@ -1731,7 +1737,7 @@ __device__ __forceinline__ void step_body(Tiered f, int64_t O, int64_t K, int64_
             float v = 0.f;
 #pragma unroll
             for (int ww = 0; ww < NW; ww++) v += red[(ww * ROWS + r) * 65 + c];
-            if (first == fin) Y[r * O + rb * 64 + c] = __float2bfloat16(v + (bias ? __bfloat162float(bias[rb * 64 + c]) : 0.f));
+            if (first == fin) put_sum(Y, r * O + rb * 64 + c, v + (bias ? __bfloat162float(bias[rb * 64 + c]) : 0.f), wide);
             else parts[((blockIdx.x + rb) * M + r) * 64 + c] = v;  // slot b + rb: distinct for every (block, row block) pair
         }
         if (first != fin && last_of(done + rb, fin - first + 1, last))
@@ -1739,7 +1745,7 @@ __device__ __forceinline__ void step_body(Tiered f, int64_t O, int64_t K, int64_
                 int r = i / 64, c = i % 64;
                 float v = 0.f;
                 for (int64_t b = first; b <= fin; b++) v += __ldcg(parts + ((b + rb) * M + r) * 64 + c);
-                Y[r * O + rb * 64 + c] = __float2bfloat16(v + (bias ? __bfloat162float(bias[rb * 64 + c]) : 0.f));
+                put_sum(Y, r * O + rb * 64 + c, v + (bias ? __bfloat162float(bias[rb * 64 + c]) : 0.f), wide);
             }
         __syncthreads();  // red and last are reused
     }
@@ -4680,6 +4686,7 @@ struct F8Lin {
     const int* plan;
     const int* order;
     int E, gk, gather;
+    int wide;  // not 0: y is of floats, the sums as they are (a head's logits)
 };
 
 // cp.async of 4, 8 and 16 bytes (global to shared, not waited for: the 16 bytes past L1), a commit of the thread's copies so far, a wait for all of them
@@ -5415,6 +5422,12 @@ __device__ __forceinline__ bool f8_slot(const F8Lin& P0, F8Lin& P) {
     return true;
 }
 
+// Output i of an FP8 product: its sum rounded to bf16, or, where `wide`, as it is, y then floats.
+__device__ __forceinline__ void f8_put(uint16_t* y, int64_t i, float v, int wide) {
+    if (wide) reinterpret_cast<float*>(y)[i] = v;
+    else y[i] = f8_to_bf16(v);
+}
+
 // AHEAD (32-64 tokens): a warp decodes the granule of the step after its products' (copies two steps ahead), and of the two warps of an SM's
 // quarter (w and w + 4) one does its products first and the other its decode, so that the tensor cores and the rest of the SM work at once.
 // KIND | F8_A8: the W8A8 product (block, tensor and channel scales), never AHEAD or DENSE.
@@ -5681,7 +5694,7 @@ __device__ __forceinline__ void f8_linear_body(const F8Lin& P0) {
 #pragma unroll
                         for (int i = 0; i < 4; i++) {
                             const int mm = 8 * nt + 2 * t + (i & 1), nn = row0 + 8 * (i >> 1);
-                            if (mm < P.M && nn < P.N) P.y[(int64_t)mm * P.ldy + nn] = f8_to_bf16(acc[nt][i] * rs[i >> 1]);
+                            if (mm < P.M && nn < P.N) f8_put(P.y, (int64_t)mm * P.ldy + nn, acc[nt][i] * rs[i >> 1], P.wide);
                         }
             } else {  // part of it: the sums into this CTA's first (0) or last (1) slot of parts; the last CTA of the row group adds them
                 float* pt = P.parts + (int64_t)(2 * (int)cta + (rg == rg0 ? 0 : 1)) * P.M * 128;
@@ -5708,7 +5721,7 @@ __device__ __forceinline__ void f8_linear_body(const F8Lin& P0) {
                         if (n0 + r >= P.N) continue;
                         float s = 0.f;
                         for (int c = cf; c <= cl; c++) s += __ldcg(P.parts + ((int64_t)(2 * c + (c == cf ? wf : 0)) * P.M + mm) * 128 + r);
-                        P.y[(int64_t)mm * P.ldy + n0 + r] = f8_to_bf16(s);
+                        f8_put(P.y, (int64_t)mm * P.ldy + n0 + r, s, P.wide);
                     }
                 }
             }
@@ -5842,8 +5855,8 @@ __device__ __forceinline__ void f8h_lin1_body(const F8Lin& P) {
             const int cf = (int)(((i0 + 1) * P.ctas - 1) / W), cl = (int)(((i0 + KT) * P.ctas - 1) / W);
             if (cf == cl) {
                 if (rb < RB && t == 0) {
-                    if (row0 < P.N) y[row0] = f8_to_bf16(acc[0] * f);
-                    if (row0 + 8 < P.N) y[row0 + 8] = f8_to_bf16(acc[2] * f);
+                    if (row0 < P.N) f8_put(y, row0, acc[0] * f, P.wide);
+                    if (row0 + 8 < P.N) f8_put(y, row0 + 8, acc[2] * f, P.wide);
                 }
             } else {
                 float* pt = parts + (int64_t)(2 * (int)cta + (rgA == rg0 ? 0 : 1)) * 128;
@@ -5862,7 +5875,7 @@ __device__ __forceinline__ void f8h_lin1_body(const F8Lin& P) {
                         if (n0 + r >= P.N) continue;
                         float sum = 0.f;
                         for (int c = cf; c <= cl; c++) sum += __ldcg(parts + (int64_t)(2 * c + (c == cf ? wf : 0)) * 128 + r);
-                        y[n0 + r] = f8_to_bf16(sum);
+                        f8_put(y, n0 + r, sum, P.wide);
                     }
                 }
             }
@@ -6181,8 +6194,8 @@ __device__ __forceinline__ void f8b_lin1_body(const F8Lin& P) {
             const int cf = (int)(((i0 + 1) * P.ctas - 1) / W), cl = (int)(((i0 + KT) * P.ctas - 1) / W);
             if (cf == cl) {
                 if (rb < RB && t == 0) {
-                    if (row0 < P.N) y[row0] = f8_to_bf16(acc[0] * f);
-                    if (row0 + 8 < P.N) y[row0 + 8] = f8_to_bf16(acc[2] * f);
+                    if (row0 < P.N) f8_put(y, row0, acc[0] * f, P.wide);
+                    if (row0 + 8 < P.N) f8_put(y, row0 + 8, acc[2] * f, P.wide);
                 }
             } else {
                 float* pt = parts + (int64_t)(2 * (int)cta + (rgA == rg0 ? 0 : 1)) * 128;
@@ -6201,7 +6214,7 @@ __device__ __forceinline__ void f8b_lin1_body(const F8Lin& P) {
                         if (n0 + r >= P.N) continue;
                         float sum = 0.f;
                         for (int c = cf; c <= cl; c++) sum += __ldcg(parts + (int64_t)(2 * c + (c == cf ? wf : 0)) * 128 + r);
-                        y[n0 + r] = f8_to_bf16(sum);
+                        f8_put(y, n0 + r, sum, P.wide);
                     }
                 }
             }
@@ -7462,7 +7475,7 @@ __device__ __forceinline__ void exc_copy(int lo, int hi, int cap, int& a, int& n
 // every run). A block's slots: 2b for its first unit, 2b + 1 for its last (only those two may be shared). The WG
 // warpgroups' threads (ct), named barrier 1.
 template <int NT, int WG>
-__device__ __forceinline__ void sum_out12(float (&r)[NT / 2], int64_t p, int64_t pr, int64_t m0, int S, int64_t nb, int64_t U, float* parts, int* done, int& last, int ct, int64_t O, int64_t M, const __nv_bfloat16* bias, __nv_bfloat16* Y) {
+__device__ __forceinline__ void sum_out12(float (&r)[NT / 2], int64_t p, int64_t pr, int64_t m0, int S, int64_t nb, int64_t U, float* parts, int* done, int& last, int ct, int64_t O, int64_t M, const __nv_bfloat16* bias, __nv_bfloat16* Y, bool wide = false) {
     constexpr int R = 64 * WG;
     int wg = ct >> 7, w = (ct >> 5) & 3, g = (ct & 31) >> 2, t = ct & 3;
     int64_t first = block_of_step(p * S, nb, U), fin = block_of_step(p * S + S - 1, nb, U);
@@ -7510,7 +7523,7 @@ __device__ __forceinline__ void sum_out12(float (&r)[NT / 2], int64_t p, int64_t
 #pragma unroll
                 for (int c = 0; c < 2; c++) {
                     int64_t m = m0 + 8 * jn + 2 * t + c;
-                    if (o < O && m < M) Y[m * O + o] = __float2bfloat16(r[4 * jn + 2 * h + c] + bo);
+                    if (o < O && m < M) put_sum(Y, m * O + o, r[4 * jn + 2 * h + c] + bo, wide);
                 }
             }
     }
@@ -7528,7 +7541,7 @@ template <int NT, int WG> struct Tma12 {
 };
 
 template <int NT, int WG>
-__device__ __forceinline__ void mma12_tma_body(const CUtensorMap& xmap, Nib f, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ Y, float* __restrict__ parts, int* __restrict__ done) {
+__device__ __forceinline__ void mma12_tma_body(const CUtensorMap& xmap, Nib f, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ Y, float* __restrict__ parts, int* __restrict__ done, bool wide = false) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     using C = Tma12<NT, WG>;
     // (aligned as the MID and WS bodies declare it, 128: the base is aligned to 1024 by hand below, in the 1024 SHARED leaves for it; a 1024 here pads the
@@ -7669,7 +7682,7 @@ __device__ __forceinline__ void mma12_tma_body(const CUtensorMap& xmap, Nib f, i
         keep_d();
         if (held >= 0) release(held);
         held = -1;
-        sum_out12<NT, WG>(d, p, p % RU, (int64_t)(p / RU) * NT, S, nb, U, parts, done, last, ct, O, M, bias, Y);  // (d, summed in place: the next unit's first product sets it)
+        sum_out12<NT, WG>(d, p, p % RU, (int64_t)(p / RU) * NT, S, nb, U, parts, done, last, ct, O, M, bias, Y, wide);  // (d, summed in place: the next unit's first product sets it)
         j += len;
     }
 #elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
@@ -7755,7 +7768,7 @@ __device__ __forceinline__ void tiered_step_smem(const Tiered& f, const uint8_t*
 }
 
 template <int NT, int WG, int BPS, bool SS>
-__device__ __forceinline__ void tiered_tma_body(const CUtensorMap& xmap, Tiered f, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ Y, float* __restrict__ parts, int* __restrict__ done, int bb) {
+__device__ __forceinline__ void tiered_tma_body(const CUtensorMap& xmap, Tiered f, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ Y, float* __restrict__ parts, int* __restrict__ done, int bb, bool wide = false) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     using C = TmaT<NT, WG, BPS>;
     extern __shared__ __align__(128) uint8_t smem_raw[];  // NS slots [X tile | a row block's steps, blocks' bytes, bounds | the others'], the trade buffers, the barriers, the scratch
@@ -7933,7 +7946,7 @@ __device__ __forceinline__ void tiered_tma_body(const CUtensorMap& xmap, Tiered 
         keep_d();
         if (held >= 0) release(held);
         held = -1;
-        sum_out12<NT, WG>(d, p, p % RU, (int64_t)(p / RU) * NT, S, nb, U, parts, done, last, ct, O, M, bias, Y);
+        sum_out12<NT, WG>(d, p, p % RU, (int64_t)(p / RU) * NT, S, nb, U, parts, done, last, ct, O, M, bias, Y, wide);
         j += len;
     }
 #elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
@@ -8290,7 +8303,7 @@ template <int NT, int WG> struct Mid12 {
 };
 
 template <int NT, int WG>
-__device__ __forceinline__ void mma12_mid_body(Nib f, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ Y, float* __restrict__ parts, int* __restrict__ done) {
+__device__ __forceinline__ void mma12_mid_body(Nib f, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ Y, float* __restrict__ parts, int* __restrict__ done, bool wide = false) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using C = Mid12<NT, WG>;
     extern __shared__ __align__(128) uint8_t smem_raw[];  // NS slots [X tile | a row block's steps, exceptions, bounds | ...], the barriers
@@ -8402,7 +8415,7 @@ __device__ __forceinline__ void mma12_mid_body(Nib f, int64_t O, int64_t K, int6
             __syncwarp();
             if (lane == 0) mbar_arrive(empty + 8 * sl);  // the slot is free for stage jj + NS
         }
-        sum_out12<NT, WG>(d, p, p, 0, S, nb, U, parts, done, last, ct, O, M, bias, Y);
+        sum_out12<NT, WG>(d, p, p, 0, S, nb, U, parts, done, last, ct, O, M, bias, Y, wide);
         j += len;
     }
 #elif defined(__HIP_DEVICE_COMPILE__)
@@ -8450,7 +8463,7 @@ template <int CW, int NB, int NW, int RBB, int MT> struct Ws12 {
 };
 
 template <int CW, int NB, int NW, int RBB, int MT>
-__device__ __forceinline__ void mma12_ws_body(Nib f, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ Y, float* __restrict__ parts, int* __restrict__ done) {
+__device__ __forceinline__ void mma12_ws_body(Nib f, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ Y, float* __restrict__ parts, int* __restrict__ done, bool wide = false) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using C = Ws12<CW, NB, NW, RBB, MT>;
     constexpr int FULL0 = 1, EMPTY0 = 1 + NB, CBAR = 1 + 2 * NB;  // named barriers
@@ -8666,7 +8679,10 @@ __device__ __forceinline__ void mma12_ws_body(Nib f, int64_t O, int64_t K, int64
 #pragma unroll
                             for (int h = 0; h < 2; h++) {
                                 int64_t m = m0 + mt * 16 + h * 8;
-                                if (m < M) *(__nv_bfloat162*)(Y + m * O + o) = __floats2bfloat162_rn(acc[mt][nn][2 * h] + b0, acc[mt][nn][2 * h + 1] + b1);
+                                if (m >= M) continue;
+                                const float2 v = make_float2(acc[mt][nn][2 * h] + b0, acc[mt][nn][2 * h + 1] + b1);
+                                if (wide) *(float2*)((float*)Y + m * O + o) = v;
+                                else *(__nv_bfloat162*)(Y + m * O + o) = __floats2bfloat162_rn(v.x, v.y);
                             }
                     }
             }

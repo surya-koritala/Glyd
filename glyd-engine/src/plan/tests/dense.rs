@@ -114,6 +114,18 @@ fn the_server_command_fit_prints_is_of_a_servers_plan() {
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
+/// A model's name or path stands in a printed command as it is, a Windows path and the short names in it too, and in quotes where a shell would read it
+/// otherwise.
+#[test]
+fn a_command_quotes_a_model_only_where_a_shell_would_read_it_otherwise() {
+    for word in ["google/gemma-4-12B-it:kestrel", r"C:\Users\RUNNER~1\models\Qwen3.5-9B:penguin"] {
+        assert_eq!(shell_word(word), word);
+    }
+    for (word, quoted) in [("~/models/a:wren", "'~/models/a:wren'"), ("my models/a:wren", "'my models/a:wren'"), ("it's:wren", r"'it'\''s:wren'")] {
+        assert_eq!(shell_word(word), quoted);
+    }
+}
+
 /// A machine of one 12 GB card (an RTX 4070's), described: the presets have none.
 fn twelve_gb(dir: &std::path::Path, ram_free_gib: u32) -> String {
     let file = dir.join(format!("rtx4070-{ram_free_gib}.json"));

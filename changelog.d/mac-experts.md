@@ -1,0 +1,1 @@
+- Mixtures of experts on a Mac's GPU: at penguin, kestrel, linnet and wren the experts' products take the same kernels as a dense model's, and those of several tokens that chose one expert are computed together. Until now they took the plain ones. The experts of an MLX checkpoint still do, and long prompts are still slow for such models.

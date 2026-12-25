@@ -21,7 +21,8 @@ curl -LsSf https://getglyd.com/install.sh | sh
 ```
 
 On Linux x86_64 with an NVIDIA GPU, the script installs `glyd` with the engine in one folder (its kernels are in the program: no GPU library)
-(about 100 MB, no Python, no PyTorch), checks each download against the release's sha256, and ends with `glyd doctor`. It
+(about 100 MB, no Python, no PyTorch), checks each download against the release's sha256, and ends with what `glyd doctor` finds, in short, and
+the command to type next. Where the folder of the links (`~/.local/bin`) is not on your PATH, the line that puts it there comes right before that command. It
 also sets up the background service as a user unit of your account (see [Serving](serve.md)); `GLYD_NO_SERVICE=1` in front of
 `sh` leaves that out. Nothing it installs is Python, and no command of this guide starts Python.
 
@@ -36,8 +37,8 @@ On Linux its first line says the GPU it found and what it installs for it, from 
 
 `--engine=gpu`, `--engine=cpu` or `--engine=none` chooses instead (`curl -LsSf https://getglyd.com/install.sh | sh -s -- --engine=cpu`, or
 `GLYD_ENGINE=cpu` in front of `sh`): `gpu` installs the engine for an NVIDIA GPU, with the background service and `glyd doctor`, even where no GPU
-answers yet (a driver you install after; where none answers, the install ends on a line that says so and that `glyd run` uses the CPU backend until one does,
-not on the `glyd run granite4.2:3b` of a machine with a GPU); `cpu` the engine for the CPU backend; `none` the compression program alone. `glyd doctor` names the
+answers yet (a driver you install after; where none answers, the install says so and that `glyd run` uses the CPU backend until one does, and ends on
+`glyd fit granite4.2:3b`, not on the `glyd run granite4.2:3b` of a machine with a GPU); `cpu` the engine for the CPU backend; `none` the compression program alone. `glyd doctor` names the
 same GPU on its `GPU` line. (`GLYD_CPU_ENGINE=1`, from earlier releases, is `--engine=cpu` where no GPU answers.)
 
 ## On a Mac
@@ -96,7 +97,7 @@ irm https://getglyd.com/install.ps1 | iex
 ```
 
 The script downloads the release's `glyd-core-vX.Y.Z-windows-x86_64.zip`, checks it against the `.sha256` beside it, puts `glyd.exe` in `%LOCALAPPDATA%\Glyd`,
-fetches [the package of kernels](backends.md) this computer's GPU takes, adds that folder to your user PATH, and runs `glyd doctor`. Of a release up to 0.41.0 it
+fetches [the package of kernels](backends.md) this computer's GPU takes, adds that folder to your user PATH, and ends with what `glyd doctor` finds, in short, and the command to type next. Of a release up to 0.41.0 it
 takes `glyd-engine-vX.Y.Z-windows-x86_64.zip`, which has every kernel in the program. No administrator rights. `$env:GLYD_RELEASE_URL` (a mirror or a folder), `$env:GLYD_VERSION`, `$env:GLYD_HOME` and `$env:GLYD_NO_PATH = '1'`
 change where it reads from and writes to.
 Type it in a PowerShell window, or keep it in a `.ps1` file: Windows Defender has stopped `powershell -Command "irm ... | iex"` started by another program, for its command line.

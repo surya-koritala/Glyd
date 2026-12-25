@@ -1898,7 +1898,24 @@ mod tests {
         assert_eq!(resolve("gemma4", &manifest().aged("2026-12-08")).unwrap().unwrap().repo, "google/gemma-4-12B-it");
     }
 
-    /// The model a new install is sent to (the install scripts' next step, the first-run page's first commands, doctor's sample plan) is a release of the catalog
+    /// The models an install script names after `glyd run` or `glyd fit`, in a command to type or in a sentence: a word with a digit in it is a model's name there,
+    /// where one without is the sentence's ("glyd run uses the CPU").
+    fn models_named(script: &str) -> Vec<(&'static str, &str)> {
+        let mut found = Vec::new();
+        for (cmd, words) in [("run", "glyd run "), ("fit", "glyd fit ")] {
+            for (at, _) in script.match_indices(words) {
+                let rest = &script[at + words.len()..];
+                let word =
+                    rest[..rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '$' | '`')).unwrap_or(rest.len())].trim_end_matches(['.', ',', ')']);
+                if word.contains(|c: char| c.is_ascii_digit()) {
+                    found.push((cmd, word));
+                }
+            }
+        }
+        found
+    }
+
+    /// The model a new install is sent to (the commands the install scripts end on, the first-run page's first commands, doctor's sample plan) is a release of the catalog
     /// inside the window as of the catalog's date. Before, each was Gemma 4 12B (released 2026-05-23), older than six months from 2026-06-08 on.
     #[test]
     fn the_model_a_new_install_is_sent_to_is_a_recent_one() {
@@ -1908,9 +1925,13 @@ mod tests {
         let mut named: Vec<(String, String)> = vec![("doctor's sample plan".into(), crate::doctor::SAMPLE_MODEL.to_string())];
         for file in ["scripts/install.sh", "scripts/install.ps1"] {
             let text = std::fs::read_to_string(root.join(file)).unwrap();
-            let next = text.lines().find_map(|l| Some(l.split_once("Next: glyd run ")?.1.split_whitespace().next()?.to_string()));
-            named.push((file.into(), next.unwrap_or_else(|| panic!("{file}: no next step"))));
+            let next = models_named(&text);
+            assert!(["run", "fit"].iter().all(|c| next.iter().any(|n| n.0 == *c)), "{file}: no next step that runs a model, and one that fits it: {next:?}");
+            named.extend(next.into_iter().map(|(_, model)| (file.to_string(), model.to_string())));
         }
+        let said =
+            "next_is \"glyd run qwen4:9b${found:+ x}\" \"glyd run uses the CPU\"\n{ \"$glyd fit gemma4\", \"So glyd run gemma3`nruns.\" } # (glyd run MODEL)";
+        assert_eq!(models_named(said), [("run", "qwen4:9b"), ("run", "gemma3"), ("fit", "gemma4")]);
         let first = std::fs::read_to_string(root.join("docs/guide/src/first-run.md")).unwrap();
         for l in first.split("```").nth(1).unwrap().lines().filter_map(|l| l.strip_prefix("glyd run ").or_else(|| l.strip_prefix("glyd fit "))) {
             named.push(("docs/guide/src/first-run.md".into(), l.split_whitespace().next().unwrap().to_string()));

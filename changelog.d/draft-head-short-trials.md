@@ -1,0 +1,1 @@
+- A server that guesses ahead with a release's own draft head runs fewer steps without a guess to learn what the guesses are worth: a trial is shorter, a step that had no guess anyway counts as part of one, and no new trial is made while the guesses gain clearly more than the time of a plain step varies by.

@@ -418,9 +418,6 @@ impl Dyn {
         sw.outs.extend([(f0, mid), (f1, end)]);
         // the slot: empty, its states filled when it is used again, after the copy (`empty`); its blocks given back with the part that reads them as their fence
         self.set_seq_n(slot, 0);
-        if let Some(m) = self.snap_n.get_mut(slot) {
-            *m = 0;
-        }
         sw.unsettled.push((slot, f1));
         self.paged.as_mut().expect("paged").pages.release_fenced(slot, |g, b| match entries[g].binary_search(&b) {
             Ok(j) if j < head => f0,
@@ -511,6 +508,7 @@ impl Dyn {
         // (and the slot's states, where it was swapped out itself and not used since: this copy writes them, after that copy; in its own buffers)
         sw.unsettled.retain(|u| u.0 != slot);
         self.places.home(slot);
+        self.held.whole(slot);
         let img = sw.images.remove(&ticket).expect("found above");
         let moved = Self::exact(self.lossless.as_ref(), img.at, &img.lay, &img.entries);
         sw.count(moved, &img.began, &img.out);

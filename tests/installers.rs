@@ -366,30 +366,96 @@ fn install_sh_says_a_mac_gets_the_engine_not_the_compression_program_alone() {
 }
 
 /// The audit of 2026-12-10: install.sh said "Installing Glyd's engine and its GPU library" where the engine runs its own kernels (doctor says "GPU library none"), and
-/// with `--engine=cpu` no GPU is involved at all; and `--engine=gpu` where no GPU answers ended on doctor's "Everything glyd run needs is here" and "Next: glyd run
-/// granite4.2:3b", the missing GPU shown only as a note above. `next_said` is the ending: run by sh with and without a GPU found.
-#[cfg(unix)]
+/// with `--engine=cpu` no GPU is involved at all.
 #[test]
-fn install_sh_names_no_gpu_library_and_ends_on_the_cpu_where_no_gpu_answered() {
+fn install_sh_names_no_gpu_library() {
     let install = script("install.sh");
     assert!(install.contains(r#"say "Installing Glyd's engine, $GLYD_VERSION for $eplat (the release's tarball, checked against its sha256)""#));
     assert!(!install.contains("Installing Glyd's engine and its GPU library"), "the engine loads no GPU library");
     assert!(install.contains(r#"say "Installing Glyd on Linux${found:+ with an NVIDIA GPU}: "#), "no GPU is named where none answered");
-    assert!(install.contains("      say \"$(next_said)\"\n"), "main ends an install for a GPU by `next_said`");
-    let body = sh_function(&install, "next_said");
-    let said = |found: &str| {
-        let out = std::process::Command::new("sh").arg("-c").arg(format!("DRIVER_MIN=580\nfound='{found}'\n{body}\nnext_said")).output().expect("sh runs");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// The end of install.sh for a GPU (`ended`), run by sh with a glyd of the test's own: doctor's short form where the release has one, all of doctor where it has
+/// not; then the command to type, `glyd run` only where a GPU answered and nothing is missing (the audit of 2026-12-10: with `--engine=gpu` and no GPU it was
+/// `glyd run granite4.2:3b` all the same). The PATH line comes last, right before that command, and only where typing glyd does not reach the one installed.
+#[cfg(unix)]
+#[test]
+fn install_sh_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
+    use std::os::unix::fs::PermissionsExt;
+    let install = script("install.sh");
+    assert!(install.contains("\n    ended\n"), "main ends an install for a GPU by `ended`");
+    let funcs = ["glyd_reached", "check_first", "next_is", "ended"].map(|n| sh_function(&install, n)).concat();
+    let dir = std::env::temp_dir().join(format!("glyd-install-end-{}", std::process::id()));
+    let (bin, other) = (dir.join("bin"), dir.join("other"));
+    let program = |d: &Path, text: &str| {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("glyd"), text).unwrap();
+        std::fs::set_permissions(d.join("glyd"), std::fs::Permissions::from_mode(0o755)).unwrap();
     };
-    let none = said("");
-    assert!(none.starts_with("No NVIDIA GPU answered here (nvidia-smi), so glyd run uses the CPU backend"), "{none}");
-    assert!(
-        none.contains("sudo apt install nvidia-driver-580") && none.contains("then run: glyd doctor") && !none.contains("Next: glyd run granite4.2:3b"),
-        "{none}"
+    program(
+        &bin,
+        "#!/bin/sh\ncase \"$1 ${2:-}\" in\n  'help doctor') echo \"Usage: glyd doctor $FORMS\" ;;\n  *) echo \"asked: $*\"; exit $MISSING ;;\nesac\n",
     );
-    let gpu = said("NVIDIA L4|580.1|8.9");
-    assert!(gpu.starts_with("Next: glyd run granite4.2:3b ("), "{gpu}");
+    program(&other, "#!/bin/sh\n");
+    let run = |found: &str, path: &str, shell: &str, forms: &str, missing: &str| {
+        let head = "set -eu\nsay() { printf '==> %s\\n' \"$*\"; }\nwarn() { printf 'warn: %s\\n' \"$*\"; }\nos=Linux DRIVER_MIN=580\n";
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{head}{funcs}\ncheck_first\nended"))
+            .env("PATH", format!("{path}/usr/bin:/bin"))
+            .envs([("bin", bin.to_str().unwrap()), ("found", found), ("SHELL", shell), ("FORMS", forms), ("MISSING", missing)])
+            .output()
+            .expect("sh runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let (here, export) = (format!("{}:", bin.display()), format!("export PATH=\"{}:$PATH\"", bin.display()));
+    let gpu = "NVIDIA L4|580.1|8.9";
+
+    let all_well = run(gpu, &here, "/bin/bash", "[--short]", "0");
+    assert!(
+        all_well.starts_with("==> This computer (glyd doctor says all of it):\nasked: doctor --short\n==> Next:\n\n    glyd run granite4.2:3b\n\n"),
+        "{all_well}"
+    );
+    assert!(!all_well.contains("PATH") && !all_well.contains("warn"), "{all_well}");
+    // (a release from before the short form: all of doctor)
+    assert!(run(gpu, &here, "/bin/bash", "", "0").starts_with("==> This computer:\nasked: doctor\n==> Next:\n"));
+
+    // (the folder is not on PATH: the two lines work as they are copied, and what every new terminal needs is for the user's own shell)
+    let copied = format!("==> Next:\n\n    {export}\n    glyd run granite4.2:3b\n\n");
+    let bash = run(gpu, "", "/usr/bin/bash", "[--short]", "0");
+    assert!(bash.contains(&copied) && bash.ends_with(&format!("\n    echo '{export}' >> ~/.bashrc\n")), "{bash}");
+    assert!(run(gpu, "", "/bin/zsh", "[--short]", "0").ends_with(">> ~/.zshrc\n"));
+    let unknown = run(gpu, "", "", "[--short]", "0");
+    assert!(unknown.contains(&copied) && unknown.ends_with("startup file (~/.bashrc for bash, ~/.zshrc for zsh).\n"), "{unknown}");
+    // (another glyd comes first: said, and the same two lines)
+    let second = run(gpu, &format!("{}:{here}", other.display()), "/bin/bash", "[--short]", "0");
+    assert!(second.starts_with("warn: another glyd comes first on your PATH: ") && second.contains(&copied), "{second}");
+
+    // (something is missing: glyd doctor again, once it is mended; no GPU answered: the driver, and no `glyd run` as if there were one)
+    let missing = run(gpu, &here, "/bin/bash", "[--short]", "1");
+    assert!(missing.contains("\n    glyd doctor\n") && missing.contains("fix: line above") && !missing.contains("glyd run"), "{missing}");
+    let none = run("", &here, "/bin/bash", "[--short]", "0");
+    assert!(
+        none.contains("==> No NVIDIA GPU answered here (nvidia-smi), so glyd run uses the CPU backend") && none.contains("sudo apt install nvidia-driver-580")
+    );
+    assert!(none.contains("==> Next:\n\n    glyd fit granite4.2:3b\n") && !none.contains("    glyd run"), "{none}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The end of install.ps1, read as text: the short form where the release has one, doctor's exit code the last there is, and the next command by its path where
+/// typing glyd does not reach the program installed.
+#[test]
+fn install_ps1_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
+    let ps1 = script("install.ps1");
+    let end = &ps1[ps1.find("        $exe = Join-Path $Home_ 'glyd.exe'\n        # (nvidia-smi").expect("the end of the install")..];
+    let at = |t: &str| end.find(t).unwrap_or_else(|| panic!("no {t}"));
+    assert!(at("nvidia-smi -L") < at("& $exe doctor --short") && at("& $exe doctor --short") < at("$ready = $LASTEXITCODE -eq 0"));
+    assert!(end.contains("else { Say 'This computer:'; & $exe doctor }") && end.contains("& $exe help doctor | Out-String) -match '--short'"));
+    assert!(end.contains("$reached.Source -eq $exe) { 'glyd' }"), "the command works as it is copied");
+    let (run, fit) = (at("$glyd run granite4.2:3b\""), at("$glyd fit granite4.2:3b\""));
+    assert!(at("elseif ($gpu)") < run && run < at("else { \"$glyd fit") && fit < at("Say 'Next:'"), "glyd run only where a GPU answers");
+    assert!(!ps1.contains("marked NO"), "doctor marks no line NO");
 }
 
 /// #160: install.sh on Linux takes the engine without its GPU kernels where the release has it, and asks the glyd it put in for this GPU's; a release from before

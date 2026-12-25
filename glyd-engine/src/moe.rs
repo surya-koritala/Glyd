@@ -1201,12 +1201,13 @@ impl MoeKern {
     ///
     /// # Safety
     /// As `logits`.
-    /// y [t, h] = each token's rows of `rows` [t k, h] (each pair's own, in the plan's order) times its weights `wts` [t, k], summed in fp32 in its choices' order; `inv` int32 [t k] scratch.
+    /// y [t, h] = each token's rows of `rows` [t k, h] (each pair's own, in the plan's order) times its weights `wts` [t, k], summed in fp32 in its choices' order; `ids` int64 [t k] what the plan was made
+    /// of, a pair whose id is no expert adding nothing; `inv` int32 [t k] scratch.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn wsum(&self, s: Stream, rows: u64, plan: u64, inv: u64, wts: u64, y: u64, t: usize, k: usize, e: usize, h: usize) -> Result<()> {
+    pub unsafe fn wsum(&self, s: Stream, rows: u64, plan: u64, inv: u64, ids: u64, wts: u64, y: u64, t: usize, k: usize, e: usize, h: usize) -> Result<()> {
         let p = t * k;
         launch!(self.inv, [(p as u32).div_ceil(256), 1, 1], [256, 1, 1], s; plan, inv, p as i32, e as i32)?;
-        launch!(self.wsum, [t as u32, (h as u32 / 8).div_ceil(256), 1], [256, 1, 1], s; rows, inv, wts, y, k as i32, h as i32)
+        launch!(self.wsum, [t as u32, (h as u32 / 8).div_ceil(256), 1], [256, 1, 1], s; rows, inv, ids, wts, y, k as i32, h as i32, e as i32)
     }
 
     /// The heads of an FP8 stack's places (`F8Mat::place_heads`: `n` heads at `heads`, `per` a place, a place's var `vmax` words) made their own place's, after the store's copies.
@@ -1966,7 +1967,7 @@ impl MoeLayer {
                 f.up.moe(lib, e, xs, sc.plan.ptr, tn, k, true, sc.a.ptr, sc.ws.ptr, sc.ws.bytes, sc.done.ptr, s)?;
                 sc.k.act_of(s, sc.a.ptr, sc.h.ptr, sc.plan.ptr, e, pairs, c.inter, &c.act)?;
                 f.down.moe(lib, e, sc.h.ptr, sc.plan.ptr, tn, k, false, sc.a.ptr, sc.ws.ptr, sc.ws.bytes, sc.done.ptr, s)?;
-                sc.k.wsum(s, sc.a.ptr, sc.plan.ptr, sc.inv.ptr, wts, ys, tn, k, e, c.hidden)
+                sc.k.wsum(s, sc.a.ptr, sc.plan.ptr, sc.inv.ptr, sc.way.ptr, wts, ys, tn, k, e, c.hidden)
             })?;
         }
         Ok(())
@@ -2227,7 +2228,7 @@ impl MoeLayer {
                 f.up.moe(lib, ee, x + (t0 * c.hidden * 2) as u64, sc.plan.ptr, tn, kk, true, sc.a.ptr, sc.ws.ptr, sc.ws.bytes, sc.done.ptr, s)?;
                 sc.k.act_of(s, sc.a.ptr, sc.h.ptr, sc.plan.ptr, ee, tn * kk, c.inter, &c.act)?;
                 f.down.moe(lib, ee, sc.h.ptr, sc.plan.ptr, tn, kk, false, sc.a.ptr, sc.ws.ptr, sc.ws.bytes, sc.done.ptr, s)?;
-                sc.k.wsum(s, sc.a.ptr, sc.plan.ptr, sc.inv.ptr, sc.wts.ptr + (t0 * kk * 4) as u64, y + (t0 * c.hidden * 2) as u64, tn, kk, ee, c.hidden)?;
+                sc.k.wsum(s, sc.a.ptr, sc.plan.ptr, sc.inv.ptr, ids, sc.wts.ptr + (t0 * kk * 4) as u64, y + (t0 * c.hidden * 2) as u64, tn, kk, ee, c.hidden)?;
             }
             return Ok(());
         }

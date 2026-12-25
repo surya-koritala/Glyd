@@ -33,8 +33,9 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
 - The GPU is the one with the most free memory of those CUDA_VISIBLE_DEVICES shows. The context is `--ctx N` (`--context`);
   without it, what fits, up to 32,768 at a level (served to several users, what fits each of them, at least 4,096). `--users N`
   (4 if not given) is how many requests run at once: 1 to 64 for a model on one GPU, as many as the GPU's memory holds (the server says how many); a model
-  over several GPUs (in stages, or every layer across them) as many as every GPU holds beside its part of the model; a model with a draft model, or one with an
-  operation that takes one sequence, runs one request at a time (the others wait in order).
+  over several GPUs (in stages, or every layer across them) as many as every GPU holds beside its part of the model; a model with an operation that takes
+  one sequence runs one request at a time (the others wait in order). A model's own draft model (Gemma 4's) guesses for one user at a time: a server of
+  several does not load it and says so at its start, and one of `--users 1` loads it.
 - The keys and values are in bf16 pages, or in the lossless 12-bit pages where `GLYD_KV=lossless` asks for them (where the model's attention has heads of 128, 256 or 512 channels or is a latent attention, and no draft model runs beside it) and the plan finds that
   they reserve no more than bf16 pages for the context and users asked: both formats are lossless, so the plan never takes a lower level for the 12-bit pages. The plan chooses and the loader
   follows it. The start's `Plan:` line says which (`keys and values in bf16` / `in 12-bit pages`) and `fit --json` has it as `kv_format` (`bf16` or `12-bit`); `/v1/glyd/info`'s `precision.kv` says what was loaded.
@@ -1446,8 +1447,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token past the 64
   likeliest of its place is ranked 65, the least its rank can be, where the GPU gives those alone) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
   own `prompt_logprobs`. A plain completion's `echo` with `logprobs` takes the same path: its `logprobs` list the prompt's tokens first, the first with `null`.
-  Such a prompt is read whole, since a block found in the cache holds no logits, in its own prompt passes with the model's head on every row, its logits
-  kept in fp32 where a step's are rounded to bf16 (a head kept as FP8 or at the ibis level gives bf16 logits here too): the figures are those passes', the
+  Such a prompt is read whole, since a block found in the cache holds no logits, in its own prompt passes with the model's head on every row: the figures are those passes', the
   reply after them is the one the request has without the option, and the first choice reads the prompt for all of its choices. The passes hold that prompt
   alone, and shorter pieces of it while other requests' replies are written, so those go on between them: such a reply waits about as long for one as for a
   plain prompt's pass, and longer where more than 64 likeliest tokens a place are asked for. A piece of another size may give a figure other last bits: the
@@ -1493,7 +1493,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   head loaded where there is room beside it; where it does not, the head has its room before the context grows over the GPU, down to 8,192 tokens a user, and
   the plan says what the context would be without it. The head takes memory: on a GPU the model and its conversations fill, each conversation is shorter with
   it than without, and `--no-draft` leaves it out and gives the room back. It guesses for every user at once, as many tokens as its guesses so far and the
-  times of the steps say pay; on a model with experts these can make a step of several users more than 16 rows (above). Qwen4's guesses only for a request that runs alone, since a guess
+  times of the steps say pay. On a model with experts they can make a step more than 16 rows (above) from 5 users on, where without a head that begins at 17: from there a reply may
+  part from the one with no guesses where two tokens are nearly as likely, and `--exact-replies`, which leaves the head out, holds the words. Qwen4's guesses only for a request that runs alone, since a guess
   cannot yet be taken back in its n-gram memory beside other requests; while several run nothing is guessed. Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
   are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone;
@@ -2033,9 +2034,9 @@ KV cache made smaller while another program wants the GPU's memory). It is one m
 two ways by what the model is, and refused in words for the models neither way holds (below). It is off by default, and a server without it runs as
 it did.
 
-Where it is: on NVIDIA GPUs. The CPU backend and a Mac's GPU (Metal) do not have the mode: nothing there checks that a reply is the reply
-alone, so `serve` and `run` with it are refused before the model is loaded, with the backend's name and the setting to leave out. Versions up to
-v0.43.0 started there, said `Exact replies:` and answered `"exact_replies": true` in `/v1/glyd/info`.
+Where it is: on NVIDIA GPUs, and on a Mac's GPU (Metal: On a Mac's GPU, below). The CPU backend does not have the mode: nothing there checks that
+a reply is the reply alone, so `serve` and `run` with it are refused before the model is loaded, with the backend's name and the setting to leave
+out. Versions up to v0.43.0 started on both, said `Exact replies:` and answered `"exact_replies": true` in `/v1/glyd/info`, with nothing to hold it.
 
 Who reads what: `serve` and `service` take the flag, the variable `GLYD_EXACT_REPLIES` (1, true, yes or on) and the config file's
 `exact_replies = true`, in `[global]` or a model's section, a flag over the variable and the variable over the file, as every setting
@@ -2079,6 +2080,12 @@ read a prompt in chunks of one length and hold a context of one length: a row's 
 whole matrix does. Without the mode a slice is cut to fill its GPU, and its sums can differ from one GPU's in their last bits. A model
 whose matrices are held as released in FP8 is refused where they are sliced across the GPUs (its layers cut over them, `--split`, run), as
 the product of that format cuts its sums by the rows it is given. A cluster's machines (`glyd cluster`) do not take the flag.
+
+**On a Mac's GPU** every token, a prompt's too, is computed by the kernels a reply's row takes, which add in one order however many rows they are
+given, and its attention adds as its own position says. So requests are batched, prompts are read beside replies, and a next turn goes on from the
+whole conversation that is kept, its reply too, with the same bits. Prompts are read slower, as their own kernels are not used. When the model
+loads, the server reads a prompt of 150 tokens whole, in parts and beside another sequence, and refuses the mode in words if one bit differs. Longer
+conversations, up to about 3,000 tokens, have been compared bit for bit on an M2; other chips and longer ones have not.
 
 Both ways, a request sent back to wait and run again from its tokens reads its prompt as a prompt and each token it wrote a step, as it
 first ran (by default the tokens it wrote are read in one prompt pass, whose kernels can round otherwise); one swapped to the computer's
@@ -2509,8 +2516,8 @@ the model's server, so that nothing of it stays on the GPU.
 ### Requests at once and the prompt cache on a Mac (the Metal backend)
 
 On the Apple GPU each step decodes a token of up to eight sequences in one pass: the products, the norms and the MLPs run over the sequences
-together, and each sequence's attention reads its own keys and values. A sequence's numbers can differ in their last bits from those it gets
-alone (Exact replies, above).
+together, and each sequence's attention reads its own keys and values. Without `--exact-replies` a sequence's numbers can differ in
+their last bits from those it gets alone (Exact replies, above).
 
 A finished conversation stays in its slot (`--users` slots), in the memory the GPU and the computer share, so nothing is copied to keep it: its
 next turn goes on from the tokens it already ran, and a request that begins with the same system prompt as a kept or running one takes that

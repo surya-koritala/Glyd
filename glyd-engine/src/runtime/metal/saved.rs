@@ -2,7 +2,7 @@
 //! are saved, each held to its shape first (`QMat::of_tiered`, `QMat::of_twelve`), and named by the tensors they hold: a merged pack (the queries, keys
 //! and values; the MLP's gate and up) is one pack on the GPU, each tensor a part of its rows. glyd.json and the safetensors are read as a file from
 //! anywhere: every number in them is checked before it sizes a read or a buffer.
-use super::gpu::{Buf, Gpu, Pass};
+use super::gpu::{Buf, Gpu, Pairs, Pass};
 use super::quant::{AfMat, Fmt, QMat};
 use super::seam::Mat;
 use crate::ffi::{err, Error, Result};
@@ -64,6 +64,20 @@ impl Lin {
         times * self.weights() as f64
     }
 
+    /// The same where it is a stack of experts that a pass gathers from (`gather`).
+    pub fn gather_work(&self) -> f64 {
+        self.weights() as f64 * if self.takes_plans() { super::EXPERTS } else { super::PLAIN_PACK }
+    }
+
+    /// Whether a stack of experts goes by the kernels that take the pairs of one expert together (`Pairs::plan`).
+    pub fn takes_plans(&self) -> bool {
+        match self {
+            Lin::Dense(m) => m.bf16 && m.cols % 16 == 0,
+            Lin::Packed { m, .. } => matches!(m.fmt, Fmt::Int6 | Fmt::Int5 | Fmt::Int4),
+            Lin::Affine(_) => false,
+        }
+    }
+
     /// The matrix as an embedding, whose rows `embed` reads: as it is held, but for a pack whose rows are not at a place their number gives (penguin's
     /// layouts, whose steps point into their blocks), which is decoded once on the GPU to bf16 (`QMat::unpack`, the CPU's bits).
     pub fn as_embedding(self, gpu: &Gpu) -> Result<Lin> {
@@ -89,14 +103,13 @@ impl Lin {
         }
     }
 
-    /// The experts' gather over this stack of `experts` matrices end to end, whole (`Pass::gather`): y [pairs, rows / experts].
-    #[allow(clippy::too_many_arguments)]
-    pub fn gather(&self, p: &mut Pass, x: &Buf, ids: &Buf, y: &Buf, pairs: usize, topk: usize, experts: usize) -> Result<()> {
+    /// The experts' gather over this stack of every expert's matrix end to end, whole (`Pass::gather`): y [pairs, rows / experts].
+    pub fn gather(&self, p: &mut Pass, x: &Buf, y: &Buf, of: &Pairs) -> Result<()> {
         match self {
-            Lin::Dense(m) => p.gather(x, &m.dense_ref(), ids, y, pairs, topk, experts),
-            Lin::Packed { m, row0: 0, rows } if *rows == m.rows => m.gather(p, x, ids, y, pairs, topk, experts),
+            Lin::Dense(m) => p.gather(x, &m.dense_ref(), y, of),
+            Lin::Packed { m, row0: 0, rows } if *rows == m.rows => m.gather(p, x, y, of),
             Lin::Packed { .. } => err("experts in a part of a pack"),
-            Lin::Affine(m) => m.gather(p, x, ids, y, pairs, topk, experts, (m.rows / experts.max(1), 0)),
+            Lin::Affine(m) => m.gather(p, x, y, of, (m.rows / of.experts.max(1), 0)),
         }
     }
 

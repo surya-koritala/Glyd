@@ -56,6 +56,17 @@ impl Mat {
         Matrix { rows: self.rows(), cols, level }
     }
 
+    /// Its product's rows (`whole_rows`) and its columns.
+    pub fn whole_shape(&self) -> (usize, usize) {
+        let cols = match self {
+            Mat::Packed(p) => p.pack.cols as usize,
+            Mat::Dense(_, _, c) => *c,
+            Mat::F8(m) => m.k,
+            Mat::Hb(h) => h.cols,
+        };
+        (self.whole_rows(), cols)
+    }
+
     /// Its product's rows: the whole matrix's where this GPU holds a slice of them.
     pub fn whole_rows(&self) -> usize {
         match self {

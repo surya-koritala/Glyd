@@ -22,8 +22,10 @@ fn a_qwen35_server_is_planned_for_its_users() {
         plan_of(&["serve", &tag, "--users", "2", "--no-draft", "--machine", "a100-80g"]),
     );
     assert_eq!((one.users, eight.users, eight.context, s1.context), (1, 8, one.context, one.context));
-    let each = s2.kv - s1.kv;
-    assert_eq!(eight.kv, s1.kv + 7 * each, "each of the eight's states and context");
+    // (and the notes that several users' steps keep beside the states: as much for each of them)
+    let each = s2.kv - s2.notes - s1.kv;
+    assert_eq!(eight.kv - eight.notes, s1.kv + 7 * each, "each of the eight's states and context");
+    assert!(s1.notes == 0 && s2.notes > 0 && eight.notes == 4 * s2.notes, "{s1:?} {s2:?} {eight:?}");
     assert!(each > one.kv && s1.kv > each, "a server's sequence holds more than run's one (its mark), and its pools something once: {each} {one:?} {s1:?}");
     // (beside its sequences' and the room of a round of guesses, which run's one sequence has and a server without guesses has not)
     assert!(eight.guesses == 0 && one.guesses > 0, "{eight:?} {one:?}");

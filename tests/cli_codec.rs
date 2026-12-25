@@ -56,6 +56,24 @@ fn help_compress_and_decompress_print_the_codecs_options() {
     }
 }
 
+/// `glyd` alone and `glyd help` are the first screen, in which every line fits 80 columns; `glyd help --all` is everything `glyd --help` says, on the standard output (for
+/// `less` and `grep`). `glyd` alone writes nothing there: its help is not taken for data by the next program of a pipe.
+#[test]
+fn glyd_alone_is_a_first_screen_and_help_all_is_everything() {
+    let d = std::env::temp_dir();
+    let said = |args: &[&str]| {
+        let o = glyd(&d, args);
+        assert!(o.status.success(), "{args:?}");
+        (String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap())
+    };
+    let (out, first) = said(&[]);
+    assert!(out.is_empty() && first.contains("glyd help --all") && first.lines().all(|l| l.chars().count() <= 80), "{out}{first}");
+    assert_eq!(said(&["help"]), (first, String::new()));
+    let (all, err) = said(&["help", "--all"]);
+    assert!(err.is_empty() && all.contains("-9, --max") && all.contains("glyd backend"), "{all}{err}");
+    assert_eq!(said(&["--help"]).1.trim_end(), all.trim_end());
+}
+
 /// The program's own output (the help, the manual page) on a file that refuses writes (Linux's /dev/full: a full disk) is one line that says so and status 1, not a
 /// panic (status 101).
 #[cfg(target_os = "linux")]

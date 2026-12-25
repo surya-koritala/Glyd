@@ -2671,6 +2671,28 @@ pub(crate) fn own_draft_kind(d: &Path) -> bool {
     ModelConfig::load(d).is_ok_and(|c| c.model_type.ends_with("_assistant") || c.text_type.ends_with("_assistant"))
 }
 
+/// The draft model in `d`, beside the model in `dir`, by its name: `--draft`'s directory, else the repo published beside the release that `dir` was packed from,
+/// which its glyd.json names (a pre-packed repo's own name is a shorter one, and beside it no draft model is published); never a folder of the cache.
+fn drafter_said(a: &Args, d: &Path, dir: &Path) -> String {
+    if a.flag("draft").is_some() {
+        return dir_said(d);
+    }
+    let from = v7_manifest(dir).ok().flatten().and_then(|(_, m)| Some(m.get("source")?.get("repo")?.as_str()?.to_string()));
+    from.as_deref().and_then(levels::draft_repo).unwrap_or_else(|| "the draft model packed with it".to_string())
+}
+
+/// What a server of several users says of a draft model of the row's own kind that lies in `dir`, or that `--draft` names, and that its plan leaves out
+/// (`sizing::own_draft_for`: the one rule), and how it is loaded. None where the plan holds it, or there is none.
+pub(crate) fn draft_left(a: &Args, dir: &Path) -> Option<String> {
+    use crate::plan::sizing::{own_draft_for, users_asked};
+    let users = users_asked(a).ok().filter(|&n| !own_draft_for(n))?;
+    let d = draft_dir(a, Some(dir)).filter(|d| own_draft_kind(d))?;
+    let drafter = drafter_said(a, &d, dir);
+    Some(format!(
+        "Not loaded for {users} users: {drafter}, which guesses for one user at a time. With --users 1 it is loaded, and further requests wait in order."
+    ))
+}
+
 /// The draft model in `d` (a model of any family the one-GPU route loads, `own_draft_kind` not), loaded on the served model's GPU at the plan's level for
 /// one sequence of the plan's context (or its own longest, where that is shorter), drafting for the served model in `served` (config `m`, `vocab` tokens):
 /// the memory the plan kept for it (src/plan.rs `sizing::draft_model_bytes`). Refused in words where its tokenizer is not the served model's
@@ -2808,7 +2830,7 @@ fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<Path
     if let Ok(s) = Source::find(model) {
         let dir = store::packed_dir(&s, layout);
         if store::cached_pack(&dir, layout) {
-            // (a copy an earlier glyd made that lacks tensors this one keeps, a vision tower's: `store::pack` makes it again from the release's files, which are
+            // (a copy an earlier glyd made that lacks tensors this one keeps, a vision tower's, or rounded a router's choice bias: `store::pack` makes it again from the release's files, which are
             // here, and no pre-packed repo is asked for in its place)
             let current = store::lacking(&s, &*model_config(model)?, layout).is_empty();
             return Ok(current.then_some(dir));
@@ -2894,6 +2916,7 @@ fn load_lossy(
     let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: known before the load, which then readies nothing for a reply, neither drafting nor its first reply timed)
     embedding_of(&model, &dir, served)?;
+    say_rounded(&name, &dir, ui);
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
     // (the directory's config.json parsed once: the plan's, and the report's after the load; with its files' tensors where no builder takes it)
     let c = dir_config(&dir, &name)?;
@@ -3203,9 +3226,10 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let most = sh.max_ctx.min(fam.max_ctx.unwrap_or(usize::MAX));
     // (a Mac's GPU where it runs the model at the level: the Metal backend, planned within the GPU's working-set limit)
     let metal = crate::plan::metal_choice(a, &c, crate::plan::HostWeights::of(layout, saved.is_some(), true))?;
-    // (exact replies: held by the engine for NVIDIA GPUs alone; refused here before anything is downloaded or packed)
-    if a.has("exact-replies") {
-        return Err(exact_not_held(if metal.is_some() { "the Metal backend" } else { "the CPU backend" }));
+    // (exact replies: a Mac's GPU holds them, checked as the model loads (`MetalModel::take_exact`); the CPU backend has nothing that does, and is refused here
+    // before anything is downloaded or packed)
+    if a.has("exact-replies") && metal.is_none() {
+        return Err(exact_not_held("the CPU backend"));
     }
     let held = crate::plan::HostWeights::of(layout, saved.is_some(), metal.is_some());
     let free = crate::offload::host_memory().unwrap_or(8 << 30);
@@ -3215,7 +3239,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     // (an MLX checkpoint read as stored: its codes' bytes; another directory's tensors are looked at below, once its files are here)
     let native = Some(Path::new(&base)).filter(|p| metal.is_some() && !packed && crate::quantized::native_held(p).is_some());
     let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, native) } else { sh };
-    let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
+    let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why, asked, users))?;
     let why = match crate::plan::device_asked(a)? {
         Some(crate::plan::RunsOn::Cpu) => "--device cpu".to_string(),
         // (a driver without a GPU may be a GPU that is lost: its words are said)
@@ -3277,6 +3301,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: its pooling from the release's files, its inputs run whole by the reference, read both ways where it reads so)
     embedding_of(&model, &dir, served)?;
+    say_rounded(&name, &dir, ui);
     let cd = dir_config(&dir, &name)?;
     ui.borrow_mut().status(&loading_status(&name, packed));
     crate::runtime::reference::set_threads(threads);
@@ -3286,7 +3311,8 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
         // refused where it no longer fits)
         if !packed && sh.release_bits <= 16.0 && crate::runtime::metal::wide_matrices(&dir) == Some(true) {
             let wide = crate::plan::Shape { release_bits: 32.0, ..sh.clone() };
-            crate::plan::cpu_fit_at(&wide, free, Some(fit.context), most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
+            crate::plan::cpu_fit_at(&wide, free, Some(fit.context), most, held, users)
+                .map_err(|why| crate::plan::cpu_refusal(&name, &why, Some(fit.context), users))?;
         }
         let e = crate::runtime::metal::load(&dir, &cd, fit.context, users)
             .map_err(|e| Refusal::unsupported(format!("{name} on the Metal backend: {}", e.msg), "Run it on the CPU backend: --device cpu"))?;
@@ -3391,6 +3417,13 @@ fn exact_not_held(backend: &str) -> Refusal {
 /// `--lora` on the CPU backend, refused (`load_cpu`).
 const CPU_NO_ADAPTERS: &str = "--lora: the CPU backend runs no LoRA adapter yet (a request that named one would run the model without it)";
 
+/// The line of a pack whose routers' choice biases an earlier glyd rounded, before it loads (`store::rounded_words`): it runs as it is.
+fn say_rounded(name: &str, dir: &Path, ui: &RefCell<Ui>) {
+    if let Some(line) = store::rounded_words(name, dir) {
+        ui.borrow_mut().line(&line);
+    }
+}
+
 /// An embedding model's pooling, as its release's files say it (src/embed.rs): kept in the model's context, where `serve` answers `/v1/embeddings` and
 /// Ollama's `/api/embed` with it and refuses a request for text; refused where nothing is served (`run`, which writes text). The release's own files are
 /// read (the directory `model` names, or its download), and the level's directory `dir` where neither is there: a packed directory holds the top files alone.
@@ -3468,12 +3501,10 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     // (a draft model of any family, where one is named or found beside the model and is not the row's own kind: the plan kept its memory)
     let other = draft_dir(a, Some(dir)).filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
     if let Some((d, k)) = &draft {
-        // (the draft model by its name: --draft's directory, else the one packed with the model, by its repo; never a folder of the cache)
-        let drafter = match a.flag("draft") {
-            Some(_) => dir_said(d),
-            None => levels::draft_repo(name).unwrap_or_else(|| "the draft model packed with it".to_string()),
-        };
+        let drafter = drafter_said(a, d, dir);
         ui.borrow_mut().line(&format!("Drafting with {drafter} ({k} tokens a round; --no-draft runs without it)."));
+    } else if let Some(left) = draft_left(a, dir).filter(|_| one.drafts) {
+        ui.borrow_mut().line(&left);
     }
     let store = ExpertStore::new();
     let experts = match one.kept {
@@ -3546,7 +3577,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         e.make_guess_room().map_err(oom)?;
     }
     if let Some(h) = head {
-        e.take_places(h.places);
+        e.take_guesses(h.places, plan.notes > 0);
         e.say_drafter("with the model's own draft head".to_string(), h.guesses);
     } else if draft.is_none() {
         if let Head::Left(why) = &plan.head {
@@ -3977,6 +4008,7 @@ fn load_dynamic(
     let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: known before the load, as `load`'s is)
     embedding_of(model, &dir, served)?;
+    say_rounded(&name, &dir, ui);
     let (c, gpus, first, plan) = dynamic_plan(a, &name, family, &dir, hb)?;
     let nl = c.layers().unwrap_or(0);
     let sp = plan.spread.clone().expect("the dynamic route's plan spreads the model");
@@ -5739,9 +5771,9 @@ mod tests {
         assert!(r.what != CPU_NO_ADAPTERS, "{r}");
     }
 
-    /// Exact replies are held on NVIDIA GPUs alone: `--exact-replies` on the CPU backend, and on a Mac's GPU, is refused in words that name the backend and the
-    /// flag to leave out, for `serve` and `run`, before the model's weights are read. Before, the server started, said `Exact replies: a request's reply is the
-    /// same bits alone, beside other requests` and `/v1/glyd/info` said true, and nothing there held it.
+    /// The CPU backend does not hold exact replies: `--exact-replies` there is refused in words that name the backend and the flag to leave out, for `serve` and
+    /// `run`, before the model's weights are read. Before, the server started, said `Exact replies: a request's reply is the same bits alone, beside other
+    /// requests` and `/v1/glyd/info` said true, and nothing there held it. A Mac's GPU holds them, checked as the weights are loaded: it goes on to them.
     #[test]
     fn exact_replies_are_refused_where_nothing_holds_them() {
         let ui = RefCell::new(Ui::silent());
@@ -5758,6 +5790,10 @@ mod tests {
                 };
                 assert!(device.is_empty() || on == "the CPU backend", "--device cpu is the CPU backend");
                 let r = load_cpu(&asked, Layout::Tiered, "m", &ui).err().expect("refused");
+                if on == "the Metal backend" {
+                    assert!(!r.what.contains("exact replies"), "{command} {device:?}: the weights, which are not there: {r}");
+                    continue;
+                }
                 assert!(r.code == 3 && r.what.starts_with(&format!("exact replies (--exact-replies) are not held on {on}: ")), "{command} {device:?}: {r}");
                 assert!(r.fix.contains("Leave out --exact-replies") && r.fix.contains("GLYD_EXACT_REPLIES"), "{command} {device:?}: {r}");
                 // (without the flag the same arguments go on to the weights, which are not there)

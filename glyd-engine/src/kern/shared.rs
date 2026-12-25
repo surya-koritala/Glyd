@@ -11,10 +11,10 @@ const FAMILY_KERNELS: [(&str, usize); 9] = [
     ("glm.cu", 5),
     ("glm_cb.cu", 7),
     ("kimi.cu", 2),
-    ("muse.cu", 3),
+    ("muse.cu", 2),
     ("nemotron.cu", 10),
     ("qwen35.cu", 8),
-    ("qwen4x.cu", 68),
+    ("qwen4x.cu", 65),
 ];
 
 /// The families that have no row of their own in the support table (src/support.rs), whose rows' names are looked for too.

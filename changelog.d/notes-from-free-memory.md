@@ -1,0 +1,1 @@
+- `glyd fit` and the line a server prints as it starts name the GPU memory that the notes beside recurrent states take (`state_notes_bytes` in the JSON of `glyd fit`). It comes from what is left after every user's whole context, so short contexts have the notes too, and no context, user or level is given up for them. A GPU with nothing left keeps the plan it had.

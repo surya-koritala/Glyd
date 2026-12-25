@@ -143,31 +143,32 @@ extern "C" __global__ void __launch_bounds__(1024) fold_moe_route_block(const in
 
 // glyd_gpu_mma_linear's and _mma12_linear's route GEMM (1 to 64 tokens, mma_gemm_run): mma_gemm_body of a layout for MT tiles of 16 tokens (1, 2 or 4;
 // MT 1 with GEMM1_BLOCKS blocks an SM, as the library's kernel), and the tiered layout's step loop for 1 to 16 tokens (step_body; _w: W as the A operand,
-// to 8 tokens). The default plans alone (no GLYD_GPU_PATCH_B or GLYD_GPU_PFD variant). Their grids and workspace as the library's (src/fold.rs).
+// to 8 tokens). No product of the engine's has a bias: where the library's kernels take one, these take `wide`, not 0 where Y is of floats and the sums are
+// not rounded (a head's logits). The default plans alone (no GLYD_GPU_PATCH_B or GLYD_GPU_PFD variant). Their grids and workspace as the library's (src/fold.rs).
 #define FOLD_GEMM_T(NAME, FMT, MT, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_gemm_##NAME##_##MT(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, \
-        uint32_t s2, uint32_t s3, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
-        glib::mma_gemm_body<glib::FMT, MT>(glib::FMT{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, M, X, bias, Y, parts, done, pf); \
+        uint32_t s2, uint32_t s3, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
+        glib::mma_gemm_body<glib::FMT, MT>(glib::FMT{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, M, X, nullptr, Y, parts, done, pf, wide != 0); \
     }
 #define FOLD_GEMM_B(NAME, FMT, MT, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_gemm_##NAME##_##MT(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, int64_t M, \
-        const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
-        glib::mma_gemm_body<glib::FMT, MT>(glib::FMT{data, scales}, O, K, M, X, bias, Y, parts, done, pf); \
+        const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
+        glib::mma_gemm_body<glib::FMT, MT>(glib::FMT{data, scales}, O, K, M, X, nullptr, Y, parts, done, pf, wide != 0); \
     }
 #define FOLD_GEMM_4H(MT, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_gemm_int4h_##MT(const uint8_t* data, const uint8_t* scales, uint32_t base, int64_t O, int64_t K, int64_t M, \
-        const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
-        glib::mma_gemm_body<glib::Int4H, MT>(glib::Int4H{{data, scales}, base}, O, K, M, X, bias, Y, parts, done, pf); \
+        const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
+        glib::mma_gemm_body<glib::Int4H, MT>(glib::Int4H{{data, scales}, base}, O, K, M, X, nullptr, Y, parts, done, pf, wide != 0); \
     }
 #define FOLD_GEMM_4R(MT, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_gemm_fp4r_##MT(const uint8_t* data, const uint8_t* scales, uint32_t ks, uint32_t mg, uint32_t sh, int64_t O, \
-        int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
-        glib::mma_gemm_body<glib::Fp4R, MT>(glib::Fp4R{data, scales, ks, mg, sh}, O, K, M, X, bias, Y, parts, done, pf); \
+        int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
+        glib::mma_gemm_body<glib::Fp4R, MT>(glib::Fp4R{data, scales, ks, mg, sh}, O, K, M, X, nullptr, Y, parts, done, pf, wide != 0); \
     }
 #define FOLD_GEMM_12(MT, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_gemm_twelve_##MT(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, \
-        int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
-        glib::mma_gemm_body<glib::Nib, MT>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, M, X, bias, Y, parts, done, pf); \
+        int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
+        glib::mma_gemm_body<glib::Nib, MT>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, M, X, nullptr, Y, parts, done, pf, wide != 0); \
     }
 // (64 tokens a group take 73 KiB of shared memory with the warps' tables: a GPU whose blocks have 64 KiB runs 32 at a time, src/fold.rs)
 FOLD_GEMM_T(tiered, Tiered, 1, GEMM1_BLOCKS)
@@ -223,9 +224,9 @@ FOLD_GEMM_12(4, 1)
 
 #define FOLD_STEP(NAME, SW) \
     extern "C" __global__ void __launch_bounds__(32 * glib::STEP_WARPS, glib::STEP_BLOCKS) fold_step_tiered_##NAME(const uint8_t* data, const uint8_t* blocks, \
-        const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, \
+        const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, \
         __nv_bfloat16* Y, float* parts, int* done) { \
-        glib::step_body<SW>(glib::Tiered{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, M, X, bias, Y, parts, done); \
+        glib::step_body<SW>(glib::Tiered{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, M, X, nullptr, Y, parts, done, wide != 0); \
     }
 FOLD_STEP(w, true)
 FOLD_STEP(x, false)
@@ -823,8 +824,8 @@ FOLD_BIG_12(twelve, Nib, 8, 4, 2, 2, false, v3)
 FOLD_SK_12(twelve, Nib, 8, 4, 2, 2, 32, v1)
 FOLD_SK_12(twelve, Nib, 8, 4, 2, 1, 32, v2)
 #define FOLD_MID12(NT, WG) \
-    extern "C" __global__ void __launch_bounds__(128 * WG + 32, 1) fold_mid12_##NT##_##WG(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done) { \
-        glib::mma12_mid_body<NT, WG>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, M, X, bias, Y, parts, done); \
+    extern "C" __global__ void __launch_bounds__(128 * WG + 32, 1) fold_mid12_##NT##_##WG(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done) { \
+        glib::mma12_mid_body<NT, WG>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, M, X, nullptr, Y, parts, done, wide != 0); \
     }
 FOLD_MID12(16, 2)
 FOLD_MID12(16, 4)
@@ -833,8 +834,8 @@ FOLD_MID12(32, 4)
 FOLD_MID12(64, 2)
 FOLD_MID12(64, 4)
 #define FOLD_WS12(CW, NB, NW, RBB, MT, TM) \
-    extern "C" __global__ void __launch_bounds__(32 * (CW + 4 * RBB), 1) fold_ws12_##TM(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done) { \
-        glib::mma12_ws_body<CW, NB, NW, RBB, MT>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, M, X, bias, Y, parts, done); \
+    extern "C" __global__ void __launch_bounds__(32 * (CW + 4 * RBB), 1) fold_ws12_##TM(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done) { \
+        glib::mma12_ws_body<CW, NB, NW, RBB, MT>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, M, X, nullptr, Y, parts, done, wide != 0); \
     }
 FOLD_WS12(4, 4, 5, 2, 1, 32)
 FOLD_WS12(4, 4, 4, 2, 2, 64)
@@ -848,8 +849,8 @@ FOLD_WS12(8, 3, 4, 2, 2, 128)
 // the host with the driver's cuTensorMapEncodeTiled). Compiled for sm_90a; elsewhere their bodies trap and the host never launches them.
 #define FOLD_TMA12(NT) \
     extern "C" __global__ void __launch_bounds__((glib::Tma12<NT, 2>::THREADS), 1) fold_tma12_##NT(const __grid_constant__ CUtensorMap xmap, const uint8_t* data, \
-        const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done) { \
-        glib::mma12_tma_body<NT, 2>(xmap, glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, M, bias, Y, parts, done); \
+        const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, int64_t M, int64_t wide, __nv_bfloat16* Y, float* parts, int* done) { \
+        glib::mma12_tma_body<NT, 2>(xmap, glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, M, nullptr, Y, parts, done, wide != 0); \
     }
 FOLD_TMA12(16)
 FOLD_TMA12(32)
@@ -867,9 +868,9 @@ FOLD_WGP12(192)
 FOLD_WGP12(256)
 #define FOLD_TMAT(NT) \
     extern "C" __global__ void __launch_bounds__((glib::TmaT<NT, 2, 1>::THREADS), 1) fold_tmat_##NT(const __grid_constant__ CUtensorMap xmap, const uint8_t* data, \
-        const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* bias, \
+        const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, int64_t M, int64_t wide, \
         __nv_bfloat16* Y, float* parts, int* done, int bb) { \
-        glib::tiered_tma_body<NT, 2, 1, true>(xmap, glib::Tiered{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, M, bias, Y, parts, done, bb); \
+        glib::tiered_tma_body<NT, 2, 1, true>(xmap, glib::Tiered{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, M, nullptr, Y, parts, done, bb, wide != 0); \
     }
 FOLD_TMAT(16)
 FOLD_TMAT(32)

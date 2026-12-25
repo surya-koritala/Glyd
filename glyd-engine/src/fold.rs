@@ -862,6 +862,25 @@ pub fn linear_workspace(twelve: bool, o: i64, k: i64, m: i64) -> Result<Option<u
 /// As `GpuOps::linear`; a context with the engine's module is current.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn linear(w: &Pack, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize, done: u64, cs: Stream) -> Result<bool> {
+    linear_to(w, x, m, y, false, (ws, ws_bytes, done), cs)
+}
+
+/// The rows a launch of `linear_wide` takes at most: the step products', whose kernels alone write their sums as they are.
+pub const WIDE_ROWS: i64 = 64;
+
+/// `linear` with its sums not rounded, Y [m, rows] of floats (a head's logits, which every reader takes at 32 bits), at most `WIDE_ROWS` rows: the step kernel that `linear` picks
+/// for so many, and where it picks a prompt's, which rounds, the step kernel all the same. False where `linear` gives false: the caller widens the rounded product.
+///
+/// # Safety
+/// As `linear`.
+pub unsafe fn linear_wide(w: &Pack, x: u64, m: i64, y: u64, ws: (u64, usize, u64), cs: Stream) -> Result<bool> {
+    if !on() || m > WIDE_ROWS {
+        return Ok(false);
+    }
+    linear_to(w, x, m, y, true, ws, cs)
+}
+
+unsafe fn linear_to(w: &Pack, x: u64, m: i64, y: u64, wide: bool, (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
     let (o, k) = (w.rows, w.cols);
     let u = match unpacker(w) {
         Ok(Unpacker::V1) | Err(_) => return Ok(false),
@@ -870,22 +889,41 @@ pub unsafe fn linear(w: &Pack, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize,
     let twelve = w.is_twelve();
     let Some(r) = this_route(twelve, o, k, m)? else { return Ok(false) };
     match way(u, r, o, k, m) {
-        Some(Way::Step) => step_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs),
-        Some(Way::Mid) => mid12_linear(u, w, x, m, y, (ws, ws_bytes, done), cs),
-        Some(Way::Wg) => wg_linear(u, w, x, m, y, (ws, ws_bytes, done), cs),
+        Some(Way::Step) => step_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), None, cs),
+        Some(Way::Mid) => mid12_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), cs),
+        Some(Way::Wg) => wg_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), cs),
+        Some(Way::Prompt) if wide => step_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), None, cs),
         Some(Way::Prompt) => prompt_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs),
         // (what the library refuses: its own error)
         None => Ok(false),
     }
 }
 
+/// The bytes of an output of a product: a float where `wide`, else bf16.
+fn out_bytes(wide: bool) -> i64 {
+    if wide {
+        4
+    } else {
+        2
+    }
+}
+
 /// The step product (mma_gemm_run, the route GEMM: 1 to 64 tokens) by the engine's kernels at the library's default plan, or with K cut alike in every row
-/// block of the whole matrix (`even`: its rows; `step_grid`).
+/// block of the whole matrix (`even`: its rows; `step_grid`). `wide`: Y of floats, the sums as they are.
 ///
 /// # Safety
 /// As `linear`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn step_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), even: Option<i64>, cs: Stream) -> Result<bool> {
+unsafe fn step_linear(
+    u: Unpacker,
+    w: &Pack,
+    x: u64,
+    m: i64,
+    (y, wide): (u64, bool),
+    (ws, ws_bytes, done): (u64, usize, u64),
+    even: Option<i64>,
+    cs: Stream,
+) -> Result<bool> {
     let (o, k) = (w.rows, w.cols);
     if !step_ok(o, k, m) {
         return Ok(false);
@@ -898,9 +936,9 @@ unsafe fn step_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_byt
     // (more than one run in the stream's order, one after the other in the same workspace; their blocks are the first's: of the kernel and W's shape)
     let mut at = 0;
     loop {
-        let from = |a: u64, row: i64| if a == 0 { 0 } else { a + (at * row * 2) as u64 };
+        let from = |a: u64, row: i64| if a == 0 { 0 } else { a + (at * row) as u64 };
         let t = (m - at).min(one);
-        if !step_launch(u, w, (p, first), from(x, k), t, from(y, o), (ws, done), cs)? {
+        if !step_launch(u, w, (p, first), from(x, 2 * k), t, (from(y, o * out_bytes(wide)), wide), (ws, done), cs)? {
             return Ok(false);
         }
         at += t;
@@ -921,7 +959,7 @@ unsafe fn step_launch(
     (p, (_, threads, smem, nb, _)): (StepK, StepGrid),
     x: u64,
     m: i64,
-    y: u64,
+    (y, wide): (u64, bool),
     (ws, done): (u64, u64),
     cs: Stream,
 ) -> Result<bool> {
@@ -933,19 +971,19 @@ unsafe fn step_launch(
     macro_rules! mt {
         ($k1:ty, $k2:ty, $k4:ty; $($a:expr),+) => {
             match p {
-                StepK::Mt(1) => launch!(here::<$k1>()?, g, b, smem smem, cs; $($a),+, o, k, m, x, 0u64, y, ws, done, pf),
-                StepK::Mt(2) => launch!(here::<$k2>()?, g, b, smem smem, cs; $($a),+, o, k, m, x, 0u64, y, ws, done, pf),
-                _ => launch!(here::<$k4>()?, g, b, smem smem, cs; $($a),+, o, k, m, x, 0u64, y, ws, done, pf),
+                StepK::Mt(1) => launch!(here::<$k1>()?, g, b, smem smem, cs; $($a),+, o, k, m, x, wide as i64, y, ws, done, pf),
+                StepK::Mt(2) => launch!(here::<$k2>()?, g, b, smem smem, cs; $($a),+, o, k, m, x, wide as i64, y, ws, done, pf),
+                _ => launch!(here::<$k4>()?, g, b, smem smem, cs; $($a),+, o, k, m, x, wide as i64, y, ws, done, pf),
             }
         };
     }
     match (u, w.words) {
         (Unpacker::Tiered, Words::Tiered { blocks, block_base, tiers: t }) => match p {
             StepK::Tiered(true) => {
-                launch!(here::<kt::fold_step_tiered_w>()?, g, b, smem smem, cs; w.data, blocks, block_base, t[0], t[1], t[2], o, k, m, x, 0u64, y, ws, done)
+                launch!(here::<kt::fold_step_tiered_w>()?, g, b, smem smem, cs; w.data, blocks, block_base, t[0], t[1], t[2], o, k, m, x, wide as i64, y, ws, done)
             }
             StepK::Tiered(false) => {
-                launch!(here::<kt::fold_step_tiered_x>()?, g, b, smem smem, cs; w.data, blocks, block_base, t[0], t[1], t[2], o, k, m, x, 0u64, y, ws, done)
+                launch!(here::<kt::fold_step_tiered_x>()?, g, b, smem smem, cs; w.data, blocks, block_base, t[0], t[1], t[2], o, k, m, x, wide as i64, y, ws, done)
             }
             _ => mt!(kt::fold_gemm_tiered_1, kt::fold_gemm_tiered_2, kt::fold_gemm_tiered_4; w.data, blocks, block_base, t[0], t[1], t[2]),
         },
@@ -1297,17 +1335,17 @@ pub unsafe fn tile_linear(w: &Pack, whole: usize, x: u64, m: i64, y: u64, ws: u6
 pub const ROW_MOST: i64 = 16;
 
 /// Y [m, rows] = X [m, cols] W^T for at most `ROW_MOST` rows by the step product, K split as `tile_linear`'s is: alike in every row block of the whole matrix, of `whole` rows.
-/// False where the engine has no step kernel for W or the workspace does not hold it.
+/// False where the engine has no step kernel for W or the workspace does not hold it. `wide`: as `step_linear`'s.
 ///
 /// # Safety
 /// As `linear`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn row_linear(w: &Pack, whole: usize, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize, done: u64, cs: Stream) -> Result<bool> {
+pub unsafe fn row_linear(w: &Pack, whole: usize, x: u64, m: i64, (y, wide): (u64, bool), ws: (u64, usize, u64), cs: Stream) -> Result<bool> {
     if !(1..=ROW_MOST).contains(&m) || !on() {
         return Ok(false);
     }
     let Ok(u) = unpacker(w) else { return Ok(false) };
-    step_linear(u, w, x, m, y, (ws, ws_bytes, done), Some(whole as i64), cs)
+    step_linear(u, w, x, m, (y, wide), ws, Some(whole as i64), cs)
 }
 
 /// Y [m, rows] = X [m, cols] W^T with every sum cut as the whole matrix's (`whole` rows) is on this GPU (`even_parts`): the first `dec` rows, and all of them where W has no prompt
@@ -1339,7 +1377,7 @@ pub unsafe fn even_linear(
         let (xa, ya) = (x + (at * w.cols as usize * 2) as u64, y + (at * w.rows as usize * 2) as u64);
         let took = match prompt {
             true => tile_linear(w, whole, xa, n as i64, ya, ws, ws_bytes, done, s)?,
-            false => row_linear(w, whole, xa, n as i64, ya, ws, ws_bytes, done, s)?,
+            false => row_linear(w, whole, xa, n as i64, (ya, false), (ws, ws_bytes, done), s)?,
         };
         if !took && (prompt || whole as i64 != w.rows) {
             return err(format!(
@@ -1417,7 +1455,7 @@ fn mid12_runs(o: i64, k: i64, m: i64) -> Result<Option<(Vec<(&'static str, u32, 
 ///
 /// # Safety
 /// As `linear`.
-unsafe fn mid12_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
+unsafe fn mid12_linear(u: Unpacker, w: &Pack, x: u64, m: i64, (y, wide): (u64, bool), (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
     let (o, k) = (w.rows, w.cols);
     let Words::Twelve { exc, .. } = w.words else { return Ok(false) };
     if x % 16 != 0 || w.data % 16 != 0 || exc % 16 != 0 {
@@ -1429,7 +1467,7 @@ unsafe fn mid12_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_by
     }
     for (name, threads, smem, nb, m0, mc) in runs {
         let Some(lead) = layout_args(u, w, None) else { return Ok(false) };
-        let a = lead.i64(o).i64(k).i64(mc).p(x + (m0 * k * 2) as u64).p(0).p(y + (m0 * o * 2) as u64).p(ws).p(done);
+        let a = lead.i64(o).i64(k).i64(mc).p(x + (m0 * k * 2) as u64).i64(wide as i64).p(y + (m0 * o * out_bytes(wide)) as u64).p(ws).p(done);
         launch_slots(name, [nb as u32, 1, 1], threads, smem, a, None, cs)?;
     }
     Ok(true)
@@ -1590,7 +1628,7 @@ unsafe fn hop_launch(r: &HopRun, x: u64, k: i64, m: i64, a: Slots, cs: Stream) -
 ///
 /// # Safety
 /// As `linear`.
-unsafe fn wg_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
+unsafe fn wg_linear(u: Unpacker, w: &Pack, x: u64, m: i64, (y, wide): (u64, bool), (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
     let (o, k) = (w.rows, w.cols);
     if !hopper_gpu()? || o < 64 || o % 64 != 0 || k < 1 || k % 64 != 0 || m < 0 {
         return Ok(false);
@@ -1609,7 +1647,7 @@ unsafe fn wg_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes
             let Some(lead) = layout_args(u, w, None) else { return Ok(false) };
             let a = match r.wgp {
                 Some((d, ncs)) => lead.i64(o).i64(k).i64(m).i64(d).i32(ncs).p(0).p(y).p(ws).p(done),
-                None => lead.i64(o).i64(k).i64(m).p(0).p(y).p(ws).p(done),
+                None => lead.i64(o).i64(k).i64(m).i64(wide as i64).p(y).p(ws).p(done),
             };
             hop_launch(&r, x, k, m, a, cs)?;
             Ok(true)
@@ -1625,12 +1663,12 @@ unsafe fn wg_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes
                 return Ok(false);
             }
             if x % 16 != 0 {
-                return step_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs);
+                return step_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), None, cs);
             }
             let Some(r) = r else { return Ok(true) };
             let Some(lead) = layout_args(u, w, None) else { return Ok(false) };
             let bb = tuned(crate::tune!("GLYD_GPU_HT_BB"), 2048).min(2048) as i32;
-            hop_launch(&r, x, k, m, lead.i64(o).i64(k).i64(m).p(0).p(y).p(ws).p(done).i32(bb), cs)?;
+            hop_launch(&r, x, k, m, lead.i64(o).i64(k).i64(m).i64(wide as i64).p(y).p(ws).p(done).i32(bb), cs)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -3025,6 +3063,7 @@ pub struct F8Lin {
     pub e: i32,
     pub gk: i32,
     pub gather: i32,
+    pub wide: i32,
 }
 
 /// The FP8 product's threads a CTA (f8c::LNT, 8 warps), its shared memory before the X slots (f8_lsmem<2>: three slots of heads, a warp's two of core and two
@@ -3180,7 +3219,7 @@ pub unsafe fn f8_linear(
     h: bool,
     (core, heads, var): (u64, u64, u64),
     (n, k, kind, scale, lds): (i64, i64, i64, u64, i64),
-    (x, m, y): (u64, i64, u64),
+    (x, m, (y, wide)): (u64, i64, (u64, bool)),
     (ws, ws_bytes, done): (u64, usize, u64),
     cs: Stream,
 ) -> Result<bool> {
@@ -3235,6 +3274,7 @@ pub unsafe fn f8_linear(
         rg: (((n + 63) / 64 * 4 + 7) / 8) as i32,
         ctas: ctas as i32,
         xvec: (x % 16 == 0 && ldx % 8 == 0) as i32,
+        wide: wide as i32,
         ..Default::default()
     };
     if h && m == 1 && f8h_one()? != 0 {
@@ -3740,6 +3780,104 @@ pub fn wide_check(dev: &crate::dev::Dev) -> Result<(usize, Vec<String>)> {
     Ok((n, bad))
 }
 
+/// `kcheck35`'s products whose sums are not rounded (a head's logits) against the same products rounded, for every layout: at 1 to 64 rows by the step product (`linear_wide` against
+/// `linear`), by the one whose sums are cut the same way at any number of rows (`row_linear`), by the few-row products (src/skinny.rs) and, of a matrix in FP8, by its own: each float
+/// rounded once is the 16-bit product's value to the bit, and they are floats (some lies between two bf16 numbers). (compared, differences)
+#[cfg(feature = "dev")]
+pub fn floats_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, Vec<String>)> {
+    use crate::dev::Buf;
+    use crate::gpu_ops::GpuOps;
+    use crate::skinny::SkinnyKern;
+    let mut seed = 0xA076_1D64_78BD_642Fu64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (mut n, mut bad) = (0, Vec::new());
+    let skinny = SkinnyKern::load(dev)?;
+    // (what: the rounded product into its first buffer, the unrounded into its second; false where the kernels do not take the matrix)
+    let mut held = |what: String, values: usize, run: &dyn Fn(u64, u64) -> Result<[bool; 2]>| -> Result<bool> {
+        let (a, b) = (Buf::new(2 * values)?, Buf::new(4 * values)?);
+        a.fill_async(0xA5, dev.stream)?;
+        b.fill_async(0x5A, dev.stream)?;
+        let took = run(a.ptr, b.ptr)?;
+        synced(dev, || what.clone())?;
+        if took == [false; 2] {
+            return Ok(false);
+        }
+        n += 1;
+        let (mut va, mut vb) = (vec![0u16; values], vec![0f32; values]);
+        a.read(0, &mut va)?;
+        b.read(0, &mut vb)?;
+        let round = |x: f32| (crate::runtime::reference::bf16(x).to_bits() >> 16) as u16;
+        let differ = va.iter().zip(&vb).filter(|(&x, &y)| x != round(y)).count();
+        if took != [true; 2] || differ > 0 || vb.iter().all(|x| x.to_bits() & 0xffff == 0) {
+            bad.push(format!("{what}: taken {took:?}, {differ} of {values} not the rounded product's"));
+        }
+        Ok(true)
+    };
+    let ms = [1usize, 2, 7, 8, 9, 15, 16, 17, 24, 32, 33, 48, 64];
+    let mut without = Vec::new();
+    for (rows, cols) in [(256usize, 1024usize), (128, 4096)] {
+        let x: Vec<u16> = (0..64 * cols).map(|_| (((next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5).to_bits() >> 16) as u16).collect();
+        let xb = Buf::new(x.len() * 2)?;
+        xb.write(0, &x)?;
+        let done = Buf::zeroed(4 * rows / 64 + 64)?;
+        for (name, p) in test_packs(rows, cols, &mut next) {
+            let Some(pb) = p.map(crate::weights::upload_packed).transpose()? else { continue };
+            let w = &pb.pack;
+            let room = ms.iter().map(|&m| lib.linear_workspace(w.is_twelve(), w.rows, w.cols, m as i64)).collect::<Result<Vec<_>>>()?;
+            let ws = Buf::new(room.into_iter().max().unwrap_or(0).max(even_room(rows, cols)).max(16))?;
+            let at = (ws.ptr, ws.bytes, done.ptr);
+            for &m in &ms {
+                let what = |by: &str| format!("{by}, {name} {rows} x {cols}, {m} rows");
+                // SAFETY: the pack, X [64, cols], Y [m, rows] of 16 bits and of 32, the workspace the products ask and zeroed counters; one stream.
+                let took = held(what("the step product"), m * rows, &|a, b| unsafe {
+                    Ok([linear(w, xb.ptr, m as i64, a, at.0, at.1, at.2, dev.stream)?, linear_wide(w, xb.ptr, m as i64, b, at, dev.stream)?])
+                })?;
+                if !took && !without.contains(&name) {
+                    without.push(name);
+                }
+                if m <= ROW_MOST as usize {
+                    // SAFETY: as above.
+                    held(what("the product cut by the shape alone"), m * rows, &|a, b| unsafe {
+                        Ok([
+                            row_linear(w, rows, xb.ptr, m as i64, (a, false), at, dev.stream)?,
+                            row_linear(w, rows, xb.ptr, m as i64, (b, true), at, dev.stream)?,
+                        ])
+                    })?;
+                }
+                if SkinnyKern::takes(w) && m <= crate::skinny::MOST_ROWS {
+                    // SAFETY: as above.
+                    held(what("the few-row product"), m * rows, &|a, b| unsafe {
+                        skinny.gemv(dev.stream, w, xb.ptr, a, m)?;
+                        skinny.gemv_wide(dev.stream, w, xb.ptr, b, m)?;
+                        Ok([true; 2])
+                    })?;
+                }
+            }
+        }
+        // (FP8 as released: any byte but the two that are not numbers, fp32 scales of 128 x 128 blocks)
+        let q: Vec<u8> = (0..rows * cols).map(|_| next() as u8).map(|b| if b & 0x7f == 0x7f { b ^ 1 } else { b }).collect();
+        let scales: Vec<f32> = (0..rows.div_ceil(128) * cols.div_ceil(128)).map(|i| 1e-3 * (1.0 + (i % 5) as f32 / 8.0)).collect();
+        let f = crate::f8::F8Mat::pack(dev, lib, &q, &scales, rows, cols, false)?;
+        let ws = Buf::new(f.workspace(lib, 64)?.max(16))?;
+        for &m in &ms {
+            // SAFETY: as above.
+            held(format!("the FP8 product, {rows} x {cols}, {m} rows"), m * rows, &|a, b| unsafe {
+                f.linear(lib, xb.ptr, m, a, ws.ptr, ws.bytes, done.ptr, dev.stream)?;
+                Ok([true, f.linear_wide(xb.ptr, m, b, (ws.ptr, ws.bytes, done.ptr), dev.stream)?])
+            })?;
+        }
+    }
+    if !without.is_empty() {
+        println!("  (the engine's kernels do not take these layouts on this GPU: {})", without.join(", "));
+    }
+    Ok((n, bad))
+}
+
 /// `foldcheck`'s 12-bit route MID given (the library's product takes a route; the engine's is `mid12_linear`), 1 to 200 tokens: every tile of the route on
 /// this GPU runs, those no route of its own reaches included: the 16-token tile (a development build's GLYD_MID_MIN under 17 alone asks it), the
 /// tiles of four warpgroups (where a block's shared memory holds 153 KB: given the route, an H100) and the A100's four. Every bf16 and the workspace
@@ -3785,7 +3923,7 @@ fn mid_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, Vec
             let (ra, rb) = unsafe {
                 let ra = lib.library_linear(&pb.pack, xb.ptr, m, ya.ptr, ws.ptr, ws_bytes, da.ptr, ROUTE_MID as i64, dev.stream);
                 synced(dev, || format!("the library's route MID, {rows} x {cols}, {m} tokens"))?;
-                (ra, mid12_linear(u, &pb.pack, xb.ptr, m, yb.ptr, (ws.ptr, ws_bytes, db.ptr), dev.stream))
+                (ra, mid12_linear(u, &pb.pack, xb.ptr, m, (yb.ptr, false), (ws.ptr, ws_bytes, db.ptr), dev.stream))
             };
             synced(dev, || format!("the engine's route MID, {rows} x {cols}, {m} tokens"))?;
             match (&ra, &rb) {
@@ -4759,7 +4897,7 @@ fn f8_product_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usi
                     let rb = unsafe {
                         lib.library_f8_linear(h, w.0, w.1, w.2, o, k, kind, sb.ptr, lds, xb.ptr, m, ya.ptr, ws.ptr, ws_bytes, da.ptr, dev.stream)?;
                         synced(dev, || format!("the library's FP8 product, {what}"))?;
-                        let r = f8_linear(h, w, (o, k, kind, sb.ptr, lds), (xb.ptr, m, yb.ptr), (ws.ptr, ws_bytes, db.ptr), dev.stream)?;
+                        let r = f8_linear(h, w, (o, k, kind, sb.ptr, lds), (xb.ptr, m, (yb.ptr, false)), (ws.ptr, ws_bytes, db.ptr), dev.stream)?;
                         synced(dev, || format!("the engine's FP8 product, {what}"))?;
                         r
                     };

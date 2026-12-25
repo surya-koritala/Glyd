@@ -207,7 +207,7 @@ impl StageEngine for MetalStage {
         Ok(())
     }
 
-    fn head_out(&self, rows: usize, words: bool) -> Result<crate::dynamic::HeadOut> {
+    fn head_out(&self, rows: usize, whole: bool) -> Result<crate::dynamic::HeadOut> {
         if rows == 0 || rows > self.head.len() {
             return err(format!("the head's {rows} rows, where the last chunk's head ran on {}", self.head.len()));
         }
@@ -219,10 +219,7 @@ impl StageEngine for MetalStage {
                 (s.token, s.logit)
             })
             .collect();
-        let w = match words {
-            true => take.iter().flatten().map(|&v| (crate::runtime::reference::bf16(v).to_bits() >> 16) as u16).collect(),
-            false => Vec::new(),
-        };
+        let w = if whole { take.iter().flatten().copied().collect() } else { Vec::new() };
         Ok((picks, w))
     }
 
@@ -328,15 +325,15 @@ mod tests {
         s1.stage_rows(&[], 0, &mut io, 3).unwrap();
         let (picks, w) = s1.head_out(3, true).unwrap();
         assert_eq!((picks.len(), w.len()), (3, 3 * 512));
-        // (each pick the largest of its row's logits, as the words give them to within their rounding)
+        // (each pick the largest of its row's logits, which come as the floats they are)
         for (r, &(tok, logit)) in picks.iter().enumerate() {
-            let row: Vec<f32> = w[r * 512..(r + 1) * 512].iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
-            assert_eq!(crate::runtime::reference::bf16(logit), row[tok as usize], "row {r}");
+            let row = &w[r * 512..(r + 1) * 512];
+            assert_eq!(logit, row[tok as usize], "row {r}");
             assert!(row.iter().all(|&v| v <= row[tok as usize]), "row {r}");
         }
         assert!(s1.head_out(4, false).is_err());
         // (a draw is serve's sampler's on the row: greedy at temperature 0, else `Sampler::sample`'s token for the seed, and that token's logit)
-        let row_of = |r: usize| -> Vec<f32> { w[r * 512..(r + 1) * 512].iter().map(|&h| f32::from_bits((h as u32) << 16)).collect() };
+        let row_of = |r: usize| -> Vec<f32> { w[r * 512..(r + 1) * 512].to_vec() };
         let greedy = crate::sampler::Params { temperature: 0.0, ..crate::sampler::Params::default() };
         let (t, l) = s1.draw(2, &mut crate::sampler::Sampler::new(greedy, &[])).unwrap();
         assert_eq!((t, l), picks[2]);
@@ -350,7 +347,7 @@ mod tests {
             want.skip(step);
             assert_eq!(t, want.sample(&s1.head[2]), "step {step}");
             assert_eq!(l.to_bits(), s1.head[2][t as usize].to_bits());
-            assert_eq!(crate::runtime::reference::bf16(l), row_of(2)[t as usize]);
+            assert_eq!(l, row_of(2)[t as usize]);
             drawn.push(t);
         }
         assert!(drawn.iter().any(|&t| t != picks[2].0), "a warm draw is not always the greedy token: {drawn:?}");

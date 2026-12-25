@@ -1,8 +1,8 @@
-//! Qwen3.5's kernels (kernels/qwen35.cu, delta.cu) with typed launches: the gated delta rule, its convolution and gated norm, the zero-centered norms (`Kern35`), which the executor's
+//! Qwen3.5's kernels (kernels/qwen35.cu, delta.cu, held.cu) with typed launches: the gated delta rule, its convolution and gated norm, the zero-centered norms (`Kern35`), which the executor's
 //! Qwen3.5 layout and Ibis run.
 
 use crate::dev::{Buf, Dev};
-use crate::ffi::{Result, Stream};
+use crate::ffi::{err, Result, Stream};
 use crate::kern::causal_conv::conv_runs;
 use crate::kern::{lists, RowKern, Rows};
 use crate::launch;
@@ -61,6 +61,26 @@ impl GdnWs {
     }
 }
 
+/// The most rows a sequence holds beside its states, which a step runs again before its own (kernels/causal_conv.h `HELD`).
+pub(crate) const HELD: usize = 8;
+
+/// The most inputs a state of a sequence's last ones holds, where its rows are held (kernels/causal_conv.h `HELD_INPUTS`).
+const HELD_INPUTS: usize = 32;
+
+/// The bytes of a row's notes in the delta rule of `nk` key heads and `nv` value heads (kernels/held.cu `GdnHeld`).
+pub(crate) fn noted_bytes(nk: usize, nv: usize) -> usize {
+    4 * (nk * 128 + nv * 129)
+}
+
+/// The word that says what a step does with a sequence's held rows (kernels/causal_conv.h `HeldStates`): the `held` rows from the ring's row `first` on are run again, then the step's `rows`; the
+/// states are written after `keep` of them all (0: not); the ring has `ring` rows.
+pub(crate) fn held_word(first: usize, held: usize, rows: usize, keep: usize, ring: usize) -> u64 {
+    debug_assert!(held <= HELD && held + rows <= ring && ring < 256 && first < ring && keep <= held + rows);
+    // (in 64 bits whatever the computer's own word: the fit calculator is this crate on a 32-bit one)
+    let at = |v: usize, bit: u32| (v as u64) << bit;
+    first as u64 | at(held, 8) | at(rows, 16) | at(keep, 24) | at(ring, 32)
+}
+
 /// Qwen3.5's kernels with typed launches.
 pub struct Kern35 {
     rows: RowKern,
@@ -68,6 +88,10 @@ pub struct Kern35 {
     conv_rows: crate::kt::conv_silu_rows,
     rec: crate::kt::gdn_recurrent,
     rec_rows: crate::kt::gdn_recurrent_rows,
+    conv_held: crate::kt::conv_silu_held,
+    inputs_held: crate::kt::inputs_held_state,
+    held_rows: crate::kt::gdn_held_rows,
+    held_state: crate::kt::gdn_held_state,
     chunk: crate::kt::gdn_chunk,
     prep: crate::kt::gdn_prep,
     scan: crate::kt::gdn_scan,
@@ -90,6 +114,10 @@ impl Kern35 {
             conv_rows: dev.typed()?,
             rec: dev.typed()?,
             rec_rows: dev.typed()?,
+            conv_held: dev.typed()?,
+            inputs_held: dev.typed()?,
+            held_rows: dev.typed()?,
+            held_state: dev.typed()?,
             chunk,
             prep,
             scan,
@@ -158,6 +186,58 @@ impl Kern35 {
         nv: i32,
     ) -> Result<()> {
         launch!(self.rec_rows, [nv as u32, rows, 1], [128, 1, 1], s; xc, c, ba, sba, a_log, dt_bias, sts, ss, core, nk, nv)
+    }
+
+    /// `conv_rows` of sequences whose states are written now and then: `table` is the rows' table of states, rings and words, which state this is and of how many.
+    ///
+    /// # Safety
+    /// As `rmsnorm`; the table holds `rows` rows of the layout of kernels/causal_conv.h `HeldStates`, their addresses 0 or a live state and a live ring of the rows their word says.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn conv_held(&self, s: Stream, x: u64, xs: i32, w: u64, table: (u64, i32, i32), y: u64, rows: u32, c: i32) -> Result<()> {
+        launch!(self.conv_held, [(c as u32).div_ceil(256), rows, 1], [256, 1, 1], s; x, xs, w, table.0, table.1, table.2, y, c)
+    }
+
+    /// A state that is a sequence's last `h` inputs of `c` bf16 values (a causal convolution's; an n-gram's last ids, an int two of them), after the held rows `word` names: from the one at `st`
+    /// and the ring at `notes`, written to `to`.
+    ///
+    /// # Safety
+    /// As `rmsnorm`: two live states (or one) and a live ring of the rows the word says.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn inputs_held_state(&self, s: Stream, st: u64, notes: u64, word: u64, to: u64, c: usize, h: usize) -> Result<()> {
+        if h > HELD_INPUTS {
+            return err(format!("a state of the last {h} inputs: the kernel takes up to {HELD_INPUTS}"));
+        }
+        launch!(self.inputs_held, [(c as u32).div_ceil(256), 1, 1], [256, 1, 1], s; st, notes, word, to, c as i32, h as i32)
+    }
+
+    /// `delta_rows` of sequences whose states are written now and then, as `conv_held` of `conv_rows`: `x` the convolved rows and the entries from one to the next, `ba` the gates'.
+    ///
+    /// # Safety
+    /// As `conv_held`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn delta_held(
+        &self,
+        s: Stream,
+        x: (u64, i32),
+        ba: (u64, i32),
+        a_log: u64,
+        dt_bias: u64,
+        table: (u64, i32, i32),
+        core: u64,
+        rows: u32,
+        nk: i32,
+        nv: i32,
+    ) -> Result<()> {
+        launch!(self.held_rows, [nv as u32, rows, 1], [128, 1, 1], s; x.0, x.1, ba.0, ba.1, a_log, dt_bias, table.0, table.1, table.2, core, nk, nv)
+    }
+
+    /// The delta rule's state after the held rows `word` names, as `inputs_held_state`.
+    ///
+    /// # Safety
+    /// As `inputs_held_state`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn delta_held_state(&self, s: Stream, st: u64, notes: u64, word: u64, to: u64, nk: i32, nv: i32) -> Result<()> {
+        launch!(self.held_state, [nv as u32, 1, 1], [128, 1, 1], s; st, notes, word, to, nk, nv)
     }
 
     /// The gated delta rule over n tokens: one after another, or in chunks of 64 (`chunked`; one after another too where a block has less shared memory than

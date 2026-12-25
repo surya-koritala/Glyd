@@ -15,8 +15,8 @@
 //! Muse Spark's decode the parts kernel.
 
 use super::{Dyn, Part, Slot};
-use crate::dev::Dev;
-use crate::ffi::{err, Result, Stream};
+use crate::dev::{copy_d2d_async, Buf, Dev};
+use crate::ffi::{err, Error, Result, Stream};
 use crate::gpu_ops::GpuOps;
 use crate::launch;
 use crate::runtime::kinds;
@@ -505,7 +505,7 @@ impl AttnOp {
         };
         use kinds::AttnRounding::*;
         let (round, sbf16, prescale) = match a.rounding {
-            F32 | Flash | FlashTable => (false, false, false),
+            F32 | Kept | Flash | FlashTable => (false, false, false),
             Eager => (true, true, false),
             Sdpa => (true, false, true),
         };
@@ -1009,7 +1009,14 @@ pub(crate) struct KernAttn {
     /// Whether prompt chunks take the tensor-core kernels (the kind's own for heads of 64 and 128, the library's for 256 and 512; a development build's GLYD_ATTN_FA=0:
     /// the warp kernels).
     pub fa: bool,
+    /// PROMPT_KEYS rows of queries and as many of their attention, for a prompt's first rows (`prompt`), and the bytes of a row; None where no attention of the model has
+    /// heads the library's prompt kernel takes.
+    first: Option<(Buf, usize)>,
 }
+
+/// The keys a tile of the GPU library's prompt kernel, which begins its tiles at the first row it is given (glyd_gpu_kv_prefill_bf16: 32, or 16 for heads of 512 on a GPU
+/// whose blocks have 64 KiB: a multiple of 32 begins a tile of either).
+const PROMPT_KEYS: usize = 32;
 
 impl KernAttn {
     pub fn load(dev: &Dev) -> Result<KernAttn> {
@@ -1045,6 +1052,7 @@ impl KernAttn {
                 let on = true;
                 on
             },
+            first: None,
         };
         for (kern, d) in [
             (&*k.rows256, 256),
@@ -1059,6 +1067,13 @@ impl KernAttn {
             kern.allow_smem(rows_smem(d, MAX_G, k.block64))?;
         }
         Ok(k)
+    }
+
+    /// Room for a prompt's first rows (`first`), for the widest of the attentions `heads` (the width of a head and the query heads) whose prompts take the library's kernel.
+    pub fn first_rows(&mut self, heads: impl Iterator<Item = (usize, usize)>) -> Result<()> {
+        let row = heads.filter(|(d, _)| *d > 192).map(|(d, nq)| nq * d * 2).max();
+        self.first = row.map(|row| Ok::<_, Error>((Buf::zeroed(2 * PROMPT_KEYS * row)?, row))).transpose()?;
+        Ok(())
     }
 
     /// The preparation of `a.n` rows (`heads`: nq, and nk more where the keys and values are written).
@@ -1108,9 +1123,14 @@ impl KernAttn {
     /// rows of a key-value head's query heads), the GPU library's for heads of 256 and 512 (`lib`'s glyd_gpu_kv_prefill_bf16, the one its 12-bit pages' prompt
     /// attention is: `start` the rows' first position, as it takes them), the warp kernels where the tensor-core ones are off.
     ///
+    /// `alone`: each row's sums are to be those of its position alone, wherever its prompt was cut (exact replies, and a prompt's rows under an indexer's budget). The kind's
+    /// own kernel has its tiles of keys at multiples of their size whatever the piece, so it does that always. The library's begins them at the first row it is given, so it is given
+    /// one at a multiple of PROMPT_KEYS: the piece's rows up to the next such position in room of their own (`first`), behind rows no one reads, then the others where
+    /// they are. For an attention that reads every key: a window's first key lies where its row is.
+    ///
     /// # Safety
     /// As `prep`; the rows are at positions `start` .. `start + a.n` (`a.kpos` holds them).
-    pub(crate) unsafe fn prompt(&self, lib: &crate::ffi::Lib, s: Stream, a: &AttnArgs, start: usize) -> Result<()> {
+    pub(crate) unsafe fn prompt(&self, lib: &crate::ffi::Lib, s: Stream, a: &AttnArgs, start: usize, alone: bool) -> Result<()> {
         let (n, d, g, nk) = (a.n as usize, a.d as usize, (a.nq / a.nk) as usize, a.nk as i64);
         // (heads of 192, values narrower than the head, a block-max indexer's masks and relative logits: the warp kernels alone, `AttnOp::warp_only`; an
         // attention with sinks too where the heads are the GPU library's, which adds none: the kind's own prompt kernel adds the sink to each row's sum as
@@ -1124,17 +1144,34 @@ impl KernAttn {
             launch!(pf, grid, [(32 * PF_ROWS / 16) as u32, 1, 1], smem pf_smem(d), s; *a)?;
         } else {
             let w = (a.nq * a.d) as i64;
-            lib.kv_prefill_bf16(
-                a.qo,
-                w,
-                (a.kc, a.vc, a.tab, a.cap as i64),
-                (n as i64, start as i64, a.window as i64),
-                (nk, (a.nq / a.nk) as i64, d as i64),
-                (a.scale as f64, a.sbf16 != 0, a.softcap as f64),
-                a.out,
-                a.os as i64,
-                s,
-            )?;
+            let rows = |(q, out, os): (u64, u64, i64), n: usize, start: usize| {
+                lib.kv_prefill_bf16(
+                    q,
+                    w,
+                    (a.kc, a.vc, a.tab, a.cap as i64),
+                    (n as i64, start as i64, a.window as i64),
+                    (nk, (a.nq / a.nk) as i64, d as i64),
+                    (a.scale as f64, a.sbf16 != 0, a.softcap as f64),
+                    out,
+                    os,
+                    s,
+                )
+            };
+            let (lead, row, os) = (if alone { start % PROMPT_KEYS } else { 0 }, 2 * w as usize, a.os as i64);
+            let first = if lead == 0 { 0 } else { n.min(PROMPT_KEYS - lead) };
+            if first > 0 {
+                let Some((room, most)) = self.first.as_ref().filter(|f| row <= f.1 && os == w) else {
+                    return err(format!("no room for a prompt's first rows of {row} bytes of queries"));
+                };
+                let (q, out) = (room.ptr, room.ptr + (PROMPT_KEYS * most) as u64);
+                copy_d2d_async(q + (lead * row) as u64, a.qo, first * row, s)?;
+                rows((q, out, w), lead + first, start - lead)?;
+                copy_d2d_async(a.out, out + (lead * row) as u64, first * row, s)?;
+            }
+            if n > first {
+                let at = (first * row) as u64;
+                rows((a.qo + at, a.out + at, os), n - first, start + first)?;
+            }
         }
         self.gate(s, a)
     }
@@ -1525,7 +1562,8 @@ impl Dyn {
             (x.pick, x.pwords, x.pbias, x.bnb) = (pick, words as i32, bias, nb as i32);
         }
         // (exact replies: the kernel by what the rows are, a prompt's the prompt kernel's whatever the chunk's length and a row that decodes the decode kernel's, so
-        // that a prompt's last token run again from the cache, or a chunk cut elsewhere, is the same sums)
+        // that a prompt's last token run again from the cache, or a chunk cut elsewhere, is the same sums. A cut anywhere, and every width of a head, for an attention that reads
+        // every key: the only kind whose prompts are cut by what runs beside them (`batched_refusal`). Heads of 256 and 512 have it from `KernAttn::prompt`'s `alone`)
         let short = if self.exact_rows() && std::ptr::eq(p, &self.big) { self.decodes_here() } else { n <= self.split_rows };
         // (a pass whose rows read every key of their input, those after them too (`Dyn::both`: an embedding model whose attention is not causal, each row's
         // last key the input's last): the warp kernels below, which bound a row's keys by that alone; the library's prompt and decode attention bound them by
@@ -1576,15 +1614,21 @@ impl Dyn {
         } else if both {
             self.ka.rows(s, &x)?;
         } else {
-            self.ka.prompt(&self.lib, s, &x, self.start.get())?;
+            self.ka.prompt(&self.lib, s, &x, self.start.get(), self.exact_rows())?;
         }
         self.mark(if a.window > 0 { "attention (sliding)" } else { "attention (global)" })
     }
 }
 
-/// attncheck's prompt rows in two calls (the kind's own prompt kernel: a row's bits are its position's and window's alone).
+/// attncheck's prompt rows whose sums are to be those of their positions alone (`KernAttn::prompt`'s `alone`): in one call, and cut into several.
 #[cfg(feature = "dev")]
-const SPLIT: &str = "the same rows in two calls (the one call's bits)";
+const ALONE: &str = "a prompt's rows, each by its position alone";
+#[cfg(feature = "dev")]
+const SPLIT: &str = "the same rows in several calls (the one call's bits)";
+/// Where attncheck cuts them, in rows after the first: at a multiple of the 16 positions a kept prompt ends at and at none, at a multiple of the 32 keys a tile holds and at none,
+/// and past a chunk's length.
+#[cfg(feature = "dev")]
+const CUTS: [usize; 5] = [17, 32, 48, 1_040, 1_061];
 
 /// `glyd-engine attncheck`: the attention kind's kernels against an fp64 attention on the CPU, on random queries, keys, values and gates, with each family's head width
 /// and arithmetic (Gemma 4's sliding and global heads with their scores in bf16, heads of 128 with 16 query heads a kv head, Muse Spark's window and normed gate, a soft-capped head,
@@ -1593,9 +1637,8 @@ const SPLIT: &str = "the same rows in two calls (the one call's bits)";
 /// to the largest value (the kernels round their probabilities to bf16 for the values, the CPU does not). Exit status 1 where one is past it.
 #[cfg(feature = "dev")]
 pub fn check() -> Result<bool> {
-    use crate::dev::Buf;
     let dev = Dev::new(0)?;
-    let (k, lib) = (KernAttn::load(&dev)?, crate::ffi::Lib::find()?);
+    let (mut k, lib) = (KernAttn::load(&dev)?, crate::ffi::Lib::find()?);
     println!("{} (sm_{}{}): the attention kind's kernels against the CPU", dev.name, dev.cc.0, dev.cc.1);
     let mut seed = 0x2026_1123_0e00_0001u64;
     let mut rnd = |m: usize, lo: f32, hi: f32| -> Vec<f32> {
@@ -1616,11 +1659,13 @@ pub fn check() -> Result<bool> {
     let bf = |x: f64| crate::muse::bf(x as f32) as f64;
     // (what, head, query heads, kv heads, window, the scores in bf16, scale, soft-cap, gate (normed), round, first position, rows, a sink a query head)
     type Case = (&'static str, usize, usize, usize, usize, bool, f32, f32, Option<bool>, bool, usize, usize, bool);
-    let cases: [Case; 10] = [
+    let cases: [Case; 12] = [
         ("Gemma 4's sliding layers (head 256, window 64, scores in bf16)", 256, 16, 8, 64, true, 1.0, 0.0, None, true, 100, 70, false),
         ("Gemma 4's global layers (head 512, scores in bf16)", 512, 16, 2, 0, true, 1.0, 0.0, None, true, 40, 37, false),
         ("a head of 128, 32 query heads over 2", 128, 32, 2, 0, false, 128f32.powf(-0.5), 0.0, None, false, 124, 62, false),
         ("the Qwen3.5 layout's (head 256, gated)", 256, 16, 4, 0, false, 1.0 / 16.0, 0.0, Some(false), false, 50, 20, false),
+        ("a head of 256, 4 query heads over 1, a long prompt", 256, 4, 1, 0, false, 1.0 / 16.0, 0.0, None, false, 0, 1_100, false),
+        ("a head of 512, 2 query heads over 1, a long prompt gone on with", 512, 2, 1, 0, false, 512f32.powf(-0.5), 0.0, None, false, 16, 1_084, false),
         ("Muse Spark's (head 64, window 32, the gate normed)", 64, 8, 2, 32, false, 0.125, 0.0, Some(true), true, 90, 40, false),
         ("a soft-capped head of 128 (cap 5)", 128, 8, 2, 0, false, 128f32.powf(-0.5), 5.0, None, false, 60, 33, false),
         ("a head of 128, 32 query heads over 2, a whole chunk", 128, 32, 2, 0, false, 128f32.powf(-0.5), 0.0, None, false, 128, 64, false),
@@ -1656,6 +1701,7 @@ pub fn check() -> Result<bool> {
             true,
         ),
     ];
+    k.first_rows(cases.iter().map(|c| (c.1, c.2)))?;
     let mut ok = true;
     for (what, d, nq, nk, window, sbf16, scale, softcap, gnorm, round, p0, n, sinks) in cases {
         let cap = p0 + n;
@@ -1764,10 +1810,13 @@ pub fn check() -> Result<bool> {
             if lib_dec {
                 hows.push("each row a decode step of the library's");
             }
-            // (the kind's own prompt kernel: the same rows in two calls, the second's first row not at a tile's, give the one call's bits)
-            let split = KernAttn::own_prompt(d).then_some(n / 2 - 3);
-            if split.is_some() {
-                hows.push(SPLIT);
+            // (the rows in several calls, whose first rows are not at a tile's, give the one call's bits: always with the kind's own prompt kernel, and with the library's where
+            // it is asked for an attention that reads every key)
+            let mut cuts: Vec<usize> = CUTS.into_iter().chain([n / 2 - 3]).filter(|&c| c < n).collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            if KernAttn::own_prompt(d) || window == 0 {
+                hows.extend([ALONE, SPLIT]);
             }
             let mut whole: Vec<u16> = Vec::new();
             let mut alone: Vec<(&str, Vec<u16>)> = Vec::new();
@@ -1777,20 +1826,22 @@ pub fn check() -> Result<bool> {
                 // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
                 unsafe {
                     match how {
-                        "a prompt's rows on the tensor cores" => k.prompt(&lib, dev.stream, &x, p0)?,
+                        "a prompt's rows on the tensor cores" => k.prompt(&lib, dev.stream, &x, p0, false)?,
+                        ALONE => k.prompt(&lib, dev.stream, &x, p0, true)?,
                         SPLIT => {
-                            let h = split.unwrap_or(0);
-                            let row = (h * nq * d * 2) as u64;
-                            k.prompt(&lib, dev.stream, &AttnArgs { n: h as i32, ..x }, p0)?;
-                            let rest = AttnArgs {
-                                n: (n - h) as i32,
-                                qo: x.qo + row,
-                                out: x.out + row,
-                                kpos: x.kpos + 4 * h as u64,
-                                gate: if x.gate == 0 { 0 } else { x.gate + row },
-                                ..x
-                            };
-                            k.prompt(&lib, dev.stream, &rest, p0 + h)?
+                            for (i, &from) in [0].iter().chain(&cuts).enumerate() {
+                                let to = cuts.get(i).copied().unwrap_or(n);
+                                let row = (from * nq * d * 2) as u64;
+                                let piece = AttnArgs {
+                                    n: (to - from) as i32,
+                                    qo: x.qo + row,
+                                    out: x.out + row,
+                                    kpos: x.kpos + 4 * from as u64,
+                                    gate: if x.gate == 0 { 0 } else { x.gate + row },
+                                    ..x
+                                };
+                                k.prompt(&lib, dev.stream, &piece, p0 + from, true)?;
+                            }
                         }
                         "a prompt's rows, a warp a head" => k.rows(dev.stream, &x)?,
                         "each row a decode step" => k.decode(dev.stream, &x)?,
@@ -1816,9 +1867,9 @@ pub fn check() -> Result<bool> {
                 let mut got = vec![0u16; n * nq * d];
                 out.read(0, &mut got)?;
                 let worst = got.iter().zip(&want).map(|(g, w)| (f32::from_bits((*g as u32) << 16) as f64 - w).abs()).fold(0f64, f64::max) / peak.max(1e-30);
-                // (the two calls: the one call's bits, every value)
+                // (the several calls: the one call's bits, every value)
                 let differ = if how == SPLIT { got.iter().zip(&whole).filter(|(g, w)| g != w).count() } else { 0 };
-                if how == "a prompt's rows on the tensor cores" {
+                if how == ALONE {
                     whole = got.clone();
                 }
                 let pass = worst <= 1e-2 && differ == 0;

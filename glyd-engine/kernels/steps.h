@@ -31,7 +31,6 @@ enum : unsigned {
     ST_GELU = 19,     // GELU by tanh
     ST_GELUE = 20,    // GELU by erf
     ST_RELU2 = 21,    // max(v, 0)^2
-    ST_TANH = 22,     // tanh(v)
     ST_SITU = 23,     // num[0] tanh(v / num[0]) sigmoid(v) num[1] tanh(m / num[1]) (moe.cu's moe_situ: the host computes it to the bit)
     ST_XIELU = 24,    // the xIELU of the slot's four numbers (alpha_p, alpha_n, beta, eps: bf16)
     // the steps that need the whole row (a sum over it): a norm's factor
@@ -137,7 +136,6 @@ __device__ __forceinline__ void st_values(unsigned b, float (&v)[N], const float
         case ST_GELU: ST_EACH(st_gelu(x))
         case ST_GELUE: ST_EACH(st_gelu_erf(x))
         case ST_RELU2: ST_EACH(__fmul_rn(fmaxf(x, 0.f), fmaxf(x, 0.f)))
-        case ST_TANH: ST_EACH(tanhf(x))
         case ST_SITU: {
             const float lim = num[0], lin = num[1];
             ST_EACH(moe_situ(x, ST_M, lim, lin))
