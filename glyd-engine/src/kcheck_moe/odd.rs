@@ -185,6 +185,7 @@ pub(super) fn picks(dev: &Dev, tally: &mut Tally) -> Result<()> {
     ];
     let n = forms.len();
     let pick: crate::kt::idx_pick = dev.typed()?;
+    let (smem, room) = crate::kern::scores::held_keys(emax);
     for (masked, ratio, expand) in [(true, 1usize, false), (false, 1, false), (false, 4, true)] {
         let mut scores = vec![0f32; n * emax];
         for (i, (name, number, sign)) in forms.iter().enumerate() {
@@ -224,7 +225,7 @@ pub(super) fn picks(dev: &Dev, tally: &mut Tally) -> Result<()> {
         let (sc, po, sel, cnt) = (up_f32(&scores)?, up(&pos)?, up(&vec![MARK; want.len()])?, up(&vec![MARK; n])?);
         // SAFETY: buffers of the sizes the kernel reads and writes, the picks' with room behind the rows.
         unsafe {
-            launch!(pick, [n as u32, 1, 1], [1024, 1, 1], s; sc.ptr, emax as i32, po.ptr, ratio as i32, k as i32, wide as i32, expand as i32, sel.ptr, sk as i32, cnt.ptr, 0u64, masked as i32, 0i32, 0i32)?
+            launch!(pick, [n as u32, 1, 1], [1024, 1, 1], smem smem, s; sc.ptr, emax as i32, po.ptr, ratio as i32, k as i32, wide as i32, expand as i32, sel.ptr, sk as i32, cnt.ptr, 0u64, masked as i32, 0i32, 0i32, room)?
         };
         dev.sync()?;
         let (got, counts): (Vec<i32>, Vec<i32>) = (rd(&sel, want.len())?, rd(&cnt, n)?);

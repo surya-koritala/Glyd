@@ -53,7 +53,6 @@ pub enum Step {
     GeluErf,
     /// max(v, 0) squared.
     Relu2,
-    Tanh,
     /// a tanh(v / a) sigmoid(v) times b tanh(m / b), a and b the call's first two numbers.
     Situ(u8),
     /// The xIELU of the slot's four numbers.
@@ -94,7 +93,6 @@ impl Step {
             Gelu => (19, 0),
             GeluErf => (20, 0),
             Relu2 => (21, 0),
-            Tanh => (22, 0),
             Situ(k) => (23, k),
             Xielu(k) => (24, k),
             RmsInTurn => (26, 0),
@@ -230,11 +228,6 @@ pub mod lists {
     pub const MEAN_SILU: StepList = StepList::of(&[Divide(0), Round, SiluProduct, Store(0)]);
     /// An output's gate: slot 1 times the sigmoid of slot 0, rounded.
     pub const SIGMOID_GATE: StepList = StepList::of(&[Sigmoid, Round, Mul(1), Store(1)]);
-
-    /// The logits in place: the soft cap (the first number), after the output multiplier (the second), and the multiplier alone.
-    pub const SOFT_CAP: StepList = StepList::of(&[Divide(0), Round, Tanh, Round, Scale(0), Store(0)]);
-    pub const SCALE_SOFT_CAP: StepList = StepList::of(&[Scale(1), Round, Divide(0), Round, Tanh, Round, Scale(0), Store(0)]);
-    pub const SCALE: StepList = StepList::of(&[Scale(1), Store(0)]);
 }
 
 /// A slot's memory: its first value, and the values from a row to the next and from a row's group to the next (0: every row's, every group's the same). kernels/row_steps.cu's `RowMem`.
@@ -651,7 +644,6 @@ mod tests {
             (Gelu, "GELU"),
             (GeluErf, "GELUE"),
             (Relu2, "RELU2"),
-            (Tanh, "TANH"),
             (Situ(0), "SITU"),
             (Xielu(0), "XIELU"),
             (RmsInTurn, "RMSL"),

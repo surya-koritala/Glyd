@@ -166,13 +166,19 @@ fn agreed(case: &str, level: &str, k: usize) -> Result<usize> {
         let mut s = sched(&mut e, 2)?;
         s.heads_most(None);
         s.heads_cost_nothing();
-        let got = asks.iter().map(|a| Ok(replies_of(&mut s, std::slice::from_ref(a), 0, 0)?.remove(0))).collect::<Result<Vec<_>>>()?;
+        // (how many trials there are is the choice's own: one is enough where the guesses gain clearly. Counted: the rounds of the replies that begin after one)
+        let (mut got, mut after) = (Vec::new(), 0);
+        for a in &asks {
+            let (trials, rounds) = (s.stats.trials, s.stats.drafts[0]);
+            got.push(replies_of(&mut s, std::slice::from_ref(a), 0, 0)?.remove(0));
+            after += if trials > 0 { s.stats.drafts[0] - rounds } else { 0 };
+        }
         let ([rounds, guessed, kept], trials, lost) = (s.stats.drafts, s.stats.trials, s.stats.follow_lost);
         let words = want.iter().map(|r| r.iter().collect::<std::collections::HashSet<_>>().len()).min().unwrap_or(0);
-        let good = got == want && trials > 1 && lost == 0 && 4 * kept > rounds && kept < guessed && words > 8;
+        let good = got == want && after > 0 && lost == 0 && 4 * kept > rounds && kept < guessed && words > 8;
         println!(
-            "{} {case}: a head that often agrees with its model: {} of {} replies the model's own, {kept} of {guessed} guesses kept in {rounds} rounds, {trials} trials of plain steps, {lost} rows the head \
-             lacked; {words} tokens apart at least in a reply",
+            "{} {case}: a head that often agrees with its model: {} of {} replies the model's own, {kept} of {guessed} guesses kept in {rounds} rounds, {after} of them after a trial of plain steps, {trials} trials, {lost} rows \
+             the head lacked; {words} tokens apart at least in a reply",
             if good { "PASS" } else { "FAIL" },
             got.iter().zip(&want).filter(|(a, b)| a == b).count(),
             want.len()

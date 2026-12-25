@@ -7,8 +7,8 @@
 // the last part's); a part's sum is one chain of fused multiply-adds from zero, column after column; the parts' sums are added in order, to zero. P is the
 // matrix's alone (`parts_of`, gpu.rs). A product of 8 x 8 matrices added to a sum is that chain too.
 //
-// `few`: a weight is read once, decoded in registers and multiplied there: no tile. `own`: a SIMD group a part, each with a tile of decoded weights that
-// serves its 8 or 16 tokens. `many` (a prompt's chunk): SIMD groups that decode for one another, so that a tile serves up to 128 tokens, in one chain.
+// `few` and `own`: a weight is read once, decoded in registers and multiplied there, for up to 4 tokens a value at a time, for 8 or 16 in 8 x 8 matrices.
+// `many` (a prompt's chunk): SIMD groups that decode into tiles for one another, so that a tile serves up to 128 tokens, in one chain.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -40,9 +40,11 @@ template <uint BITS> struct GqLane {
 // fused step, which take a fraction of the time of a float made a bfloat: with w = code - 2^(BITS - 1), w s has 14 bits at most and 65537 s has 24, so
 // w (65537 s) = 65536 w s + w s is rounded once, at the last bit a bf16 keeps of w s (a tie goes to the even one: 65536 w s has no bit there), and taking
 // 65536 w s off again is exact. So for every scale from 2^-97 to 2^103.
-template <uint BITS, typename V> inline V gq_weights(V codes, V s) {
-    V w = codes - float(1u << (BITS - 1));
-    return fma(w, s * -65536.0f, w * (s * 65537.0f));
+template <typename V> inline V gq_rounded(V w, V s) { return fma(w, s * -65536.0f, w * (s * 65537.0f)); }
+template <uint BITS> inline float2 gq_weights(float2 codes, float2 s) { return gq_rounded(codes - float(1u << (BITS - 1)), s); }
+// Of codes as they are read: one is made a number by its bits, a half of 1024 + code less 1024 and the offset (exact), in less time than a conversion takes.
+template <uint BITS> inline float4 gq_weights(ushort4 codes, float4 s) {
+    return gq_rounded(float4(as_type<half4>(ushort4(codes | 0x6400)) - half(1024 + (1u << (BITS - 1)))), s);
 }
 
 // The tokens of a group: where each one's input row begins, and where its products by the group's rows go. (A group of fewer tokens than it takes runs its
@@ -213,12 +215,109 @@ template <uint BITS> inline void fill(threadgroup float* tile, device const ucha
     for (uint half_ = 0; half_ < 2; half_++) {
         float4 s = float4(bfloat4(scale[half_]));
         for (uint c = 0; c < 4; c++) {
-            float4 w = gq_weights<BITS>(float4(lane.codes(half_, c / 2, c % 2)), s);
+            float4 w = gq_weights<BITS>(lane.codes(half_, c / 2, c % 2), s);
             threadgroup float* column = tile + 64 * (8 * (c / 2) + 2 * t + c % 2) + 32 * half_ + g;
             for (uint n = 0; n < 4; n++) column[8 * n] = w[n];
         }
     }
 }
+
+// The products of 5 to 48 tokens have two forms of the same bits, of which gpu.rs compiles one (`GLYD_REGISTERS`): matrices made in the registers, and matrices
+// loaded from a tile, for a GPU or a compiler on which the first does not build or does otherwise than `places` holds it to.
+#if GLYD_REGISTERS
+
+// The place of lane l's two values in the registers of an 8 x 8 matrix (`thread_elements`): their row, and the first of their two columns. `places` says what a
+// GPU does, and the engine takes none that does otherwise (gpu.rs, `open`).
+inline uint2 place(uint l) { return uint2(4 * (l / 16) + l / 2 % 4, 4 * (l / 8 % 2) + 2 * (l % 2)); }
+kernel void places(device uint* wrong [[buffer(0)]], uint l [[thread_index_in_simdgroup]]) {
+    threadgroup float value[64];
+    value[2 * l] = 2 * l;
+    value[2 * l + 1] = 2 * l + 1;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 m;
+    simdgroup_load(m, value, 8);
+    float first = 8 * place(l).x + place(l).y;
+    wrong[l] = m.thread_elements()[0] != first || m.thread_elements()[1] != first + 1;
+}
+
+// The first n of 8 `EIGHTS` tokens by 64 rows (row block `block`) of W in a block layout of `BITS` and K columns, or (`BITS` 16) dense bf16 cut in 64s of rows
+// as a pack is, K a multiple of 16, in a group of P SIMD groups, each a part of the columns. y^T = W x^T by 8 x 8 matrices that are made in the registers: a lane
+// has two columns of one row of each, as the block layouts keep them (lane 4 g + t: row g, columns 2 t and 2 t + 1), so it reads the words of the lane whose
+// place it has, and no weight goes through threadgroup memory, where the products would wait for the weights to be written and the next weights for the products.
+// Every loop over matrices is unrolled: they are a SIMD group's registers, and ones taken by a number known only as it runs are kept in memory.
+// sums: P times 512 EIGHTS floats.
+template <uint BITS, uint EIGHTS>
+inline void own_block(Rows<8 * EIGHTS> rows, uint n, device const uchar* data, device const bfloat* scales, uint K, ulong block, threadgroup float* sums, uint l,
+                      uint part, uint parts) {
+    uint row = place(l).x, column = place(l).y, runs = K / 32;
+    simdgroup_float8x8 sum[EIGHTS][8];
+    device const float* in[EIGHTS][2];
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < EIGHTS; e++) {
+#pragma clang loop unroll(full)
+        for (uint two = 0; two < 2; two++) in[e][two] = rows.in[8 * e + column + two] + row;
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < 8; r++) sum[e][r] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    device const bfloat* dense = (device const bfloat*)data + (block * 64 + row) * K + column;
+    uint end = part + 1 == parts ? K / 16 : 2 * ((part + 1) * runs / parts);
+    for (uint step = 2 * (part * runs / parts); step < end; step++) {
+        ulong at = BITS == 16 ? 0 : block * (K / 16) + step;
+        device const packed_bfloat4* scale = (device const packed_bfloat4*)(scales + (at / 2) * 64 + 8 * row);
+        GqLane<BITS == 16 ? 4 : BITS> lane(data + at * (128 * BITS), 4 * row + column / 2);
+#pragma clang loop unroll(full)
+        for (uint jh = 0; jh < 2; jh++) {
+            simdgroup_float8x8 a[EIGHTS];
+#pragma clang loop unroll(full)
+            for (uint e = 0; e < EIGHTS; e++)
+#pragma clang loop unroll(full)
+                for (uint two = 0; two < 2; two++) a[e].thread_elements()[two] = in[e][two][16 * step + 8 * jh];
+#pragma clang loop unroll(full)
+            for (uint half_ = 0; half_ < 2; half_++) {
+                float4 w[2];
+#pragma clang loop unroll(full)
+                for (uint two = 0; two < 2; two++) {
+                    if (BITS != 16) w[two] = gq_weights<BITS == 16 ? 4 : BITS>(lane.codes(half_, jh, two), float4(bfloat4(scale[half_])));
+                    else
+#pragma clang loop unroll(full)
+                        for (uint q = 0; q < 4; q++) w[two][q] = float(dense[8 * (4 * half_ + q) * K + 16 * step + 8 * jh + two]);
+                }
+#pragma clang loop unroll(full)
+                for (uint q = 0; q < 4; q++) {
+                    simdgroup_float8x8 v;
+                    v.thread_elements()[0] = w[0][q];
+                    v.thread_elements()[1] = w[1][q];
+#pragma clang loop unroll(full)
+                    for (uint e = 0; e < EIGHTS; e++) simdgroup_multiply_accumulate(sum[e][4 * half_ + q], v, a[e], sum[e][4 * half_ + q]);
+                }
+            }
+        }
+    }
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < EIGHTS; e++)
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < 8; r++)
+#pragma clang loop unroll(full)
+            for (uint two = 0; two < 2; two++) sums[(part * EIGHTS + e) * 512 + 64 * (column + two) + 8 * r + row] = sum[e][r].thread_elements()[two];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 32 * part + l; i < 64 * min(n, 8 * EIGHTS); i += 32 * parts) {
+        float v = 0.0f;
+        for (uint p = 0; p < parts; p++) v += sums[512 * EIGHTS * p + i];
+        rows.out[i / 64][i % 64] = v;
+    }
+}
+
+// 8 `EIGHTS` tokens a group by W [O, K] as `own_block` takes it, O a multiple of 64. Groups (O / 64, ceil(T / (8 EIGHTS))) as `own_block`'s.
+template <uint BITS, uint EIGHTS>
+kernel void own(device const float* x [[buffer(0)]], device const uchar* data [[buffer(1)]], device const bfloat* scales [[buffer(2)]],
+                device float* y [[buffer(3)]], constant uint& K [[buffer(4)]], constant uint& O [[buffer(5)]], constant uint& T [[buffer(6)]],
+                threadgroup float* sums [[threadgroup(0)]], uint3 at [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]],
+                uint part [[simdgroup_index_in_threadgroup]], uint parts [[simdgroups_per_threadgroup]]) {
+    uint first = at.y * 8 * EIGHTS;
+    own_block<BITS, EIGHTS>(close<8 * EIGHTS>(x, y, K, O, T, first, 64 * at.x), T - first, data, scales, K, at.x, sums, l, part, parts);
+}
+
+#else
 
 // 8 `EIGHTS` tokens a group by W as `fill` takes it, O a multiple of 64, K of 16; T at least 8, or fewer where x holds eight rows all the same (those past T
 // are read and not written). Groups (O / 64, ceil(T / (8 EIGHTS))) of P SIMD groups, each a part of the columns with a tile of its own: none waits for another
@@ -280,7 +379,7 @@ constant uint OWN_APART = TILE + 256;
 // let a SIMD group load places that the plain copy had not reached yet, in some runs and not in others.
 constant mem_flags COPIED = mem_flags::mem_device | mem_flags::mem_threadgroup;
 template <uint BITS, uint EIGHTS>
-inline void own_apart(Rows<8 * EIGHTS> rows, uint n, device const uchar* data, device const bfloat* scales, uint K, ulong block, threadgroup float* room,
+inline void own_block(Rows<8 * EIGHTS> rows, uint n, device const uchar* data, device const bfloat* scales, uint K, ulong block, threadgroup float* room,
                       uint l, uint part, uint parts) {
     threadgroup float* tile = room + OWN_APART * part;
     threadgroup float* near = tile + TILE;
@@ -325,6 +424,8 @@ inline void own_apart(Rows<8 * EIGHTS> rows, uint n, device const uchar* data, d
     }
 }
 
+#endif
+
 // The rows of the first n of up to `TOKENS` pairs of `list`: pair j reads row j / topk of x [., K] and writes row j of y [., O], from its row `at`.
 template <uint TOKENS>
 inline Rows<TOKENS> apart(device const float* x, device float* y, device const uint* list, uint K, uint O, uint topk, uint n, uint at) {
@@ -359,7 +460,7 @@ inline void few_apart(device const float* x, device float* y, device const uint*
 // `moe_plan` makes: groups (O / 64, runs), each a run's at most 16 pairs. runs [., 3]: a run's expert, its first place in `list` and its pairs (none: a run
 // left over); list: the pairs, those of one expert together. A run goes by the kernel its number of pairs takes, as `cut` (gpu.rs) has it for the products of
 // every token, in their order of adding, the parts by the launch's. `FEW_PAIRS`: the runs of up to four pairs, room P times 256 floats; else those of more, room P
-// times OWN_APART (one kernel for both would hold the memory and the registers of the larger for the smaller, and a core would run fewer groups at once).
+// times 1,024 (one kernel for both would hold the memory and the registers of the larger for the smaller, and a core would run fewer groups at once).
 template <uint BITS, bool FEW_PAIRS>
 kernel void experts(device const float* x [[buffer(0)]], device const uchar* data [[buffer(1)]], device const bfloat* scales [[buffer(2)]],
                     device float* y [[buffer(3)]], constant uint& K [[buffer(4)]], constant uint& O [[buffer(5)]], constant uint& topk [[buffer(6)]],
@@ -377,9 +478,9 @@ kernel void experts(device const float* x [[buffer(0)]], device const uchar* dat
     }
     ulong row = (ulong)e * O, block = (row + out) / 64;
     if (!FEW_PAIRS && n > 8)
-        own_apart<BITS, 2>(apart<16>(x, y, pairs, K, O, topk, n, out), n, data, scales, K, block, room, l, part, parts);
+        own_block<BITS, 2>(apart<16>(x, y, pairs, K, O, topk, n, out), n, data, scales, K, block, room, l, part, parts);
     else if (!FEW_PAIRS)
-        own_apart<BITS, 1>(apart<8>(x, y, pairs, K, O, topk, n, out), n, data, scales, K, block, room, l, part, parts);
+        own_block<BITS, 1>(apart<8>(x, y, pairs, K, O, topk, n, out), n, data, scales, K, block, room, l, part, parts);
     else if (n > 2)
         few_apart<BITS, 4>(x, y, pairs, n, data, scales, K, O, topk, row, out, room, l, part, parts);
     else if (n == 2)
@@ -462,7 +563,7 @@ MANY(6, 1) MANY(6, 2) MANY(6, 4) MANY(5, 1) MANY(5, 2) MANY(5, 4) MANY(4, 1) MAN
     template [[host_name("own_" #BITS "_" #EIGHTS)]] kernel void own<BITS, EIGHTS>( \
         device const float*, device const uchar*, device const bfloat*, device float*, constant uint&, constant uint&, constant uint&, threadgroup float*, uint3, uint, uint, uint);
 FEW(6, 1) FEW(6, 2) FEW(6, 4) FEW(5, 1) FEW(5, 2) FEW(5, 4) FEW(4, 1) FEW(4, 2) FEW(4, 4) FEW_DENSE(1) FEW_DENSE(2) FEW_DENSE(4)
-OWN(6, 1) OWN(6, 2) OWN(5, 1) OWN(5, 2) OWN(4, 1) OWN(4, 2) OWN(16, 2)
+OWN(6, 1) OWN(6, 2) OWN(5, 1) OWN(5, 2) OWN(4, 1) OWN(4, 2) OWN(16, 1) OWN(16, 2)
 
 #define EXPERTS(BITS, NAME, FEW_PAIRS) \
     template [[host_name("experts_" #BITS "_" NAME)]] kernel void experts<BITS, FEW_PAIRS>( \
