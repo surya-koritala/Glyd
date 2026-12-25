@@ -4189,7 +4189,10 @@ fn load_dynamic(
     }
     // (prompt lookup is turned on for the block levels alone, in `open_lossy`)
     if !e.drafts() && !a.has("no-draft") && crate::runtime::context::Context::current().embedding.get().is_none() {
-        ui.borrow_mut().line(&format!("Not drafted: at the {} level no reply is guessed ahead yet.", plan.level));
+        // (a block draft model that was named is said to be left out: src/dynamic/split.rs's loaders of this route take none)
+        let named = draft_dir(a, Some(&dir)).filter(|d| block_draft_kind(d));
+        let left = named.map_or(String::new(), |d| format!(", so {} is not loaded", drafter_said(&d, &dir)));
+        ui.borrow_mut().line(&format!("Not drafted: at the {} level no reply is guessed ahead yet{left}.", plan.level));
     }
     crate::kept::done().iter().chain(&server::share::loaded(a, &dir)).for_each(|l| ui.borrow_mut().line(l));
     lora_on(&mut e, &dir, &c, adapters, served, ui)?;

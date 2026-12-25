@@ -2830,8 +2830,11 @@ impl LoadPlan {
 
     /// What guesses this model's tokens where it is no lookup, in words: a draft model, the one of its row's own kind (`support::Lossy::draft`) or a block draft model, or its own draft head.
     pub(crate) fn drafter(&self) -> &'static str {
-        match crate::support::row_named(self.family).and_then(|r| r.lossy.as_ref()) {
+        let row = crate::support::row_named(self.family);
+        match row.and_then(|r| r.lossy.as_ref()) {
             _ if self.head.held().is_some_and(|h| h.block) => "draft model",
+            // (no model of that row has a draft head of its own: what its plan leaves out is a draft model that was named)
+            _ if row.is_some_and(|r| r.route.sizing == crate::support::Sizing::Dense) => "draft model",
             Some(l) if l.draft > 0 => "draft model",
             _ => "draft head",
         }
@@ -6732,6 +6735,10 @@ pub mod sizing {
             }
         }
         calibrated(&mut fit, t.free, extra);
+        // (this plan counts no draft model, for one user or for several: a block draft model that is named is left out, and the plan says so)
+        if draft_dir(a, None).is_some_and(|d| crate::cli::block_draft_kind(&d)) {
+            fit.head = Head::Left(format!("a model of the {} kind is not run with a draft model yet", row.name));
+        }
         Ok((layout, why, fit))
     }
 

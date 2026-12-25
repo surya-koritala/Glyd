@@ -1103,6 +1103,35 @@ fn a_block_draft_model_is_planned_for_every_user() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The plan of the plain dense kind counts no draft model at any level: a block draft model named beside such a model, or lying in its folder, is left out by a plan that says so, `run`'s and a server's,
+/// and is that of the model alone in everything else. With `--no-draft` nothing is said.
+#[test]
+fn a_plain_dense_models_plan_says_that_it_leaves_a_block_draft_model_out() {
+    let dir = model_dir("dense-drafter", "dense-64l", &with_rope(DENSE_64L));
+    let own = dir.join("elsewhere");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("config.json"), crate::runtime::drafter::assistant_config().to_string()).unwrap();
+    let named = ["--draft", own.to_str().unwrap()];
+    for level in ["penguin", "kestrel", "wren"] {
+        let m = format!("{}:{level}", dir.display());
+        for words in [&["run", &m][..], &["serve", &m, "--users", "1"], &["serve", &m, "--users", "4"]] {
+            let plan = |more: &[&str]| {
+                planned(&args(&[words, &["--machine", "h100", "--context", "8192"], more].concat())).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan")
+            };
+            let (with, alone) = (plan(&named), plan(&[]));
+            assert!(matches!(&with.head, Head::Left(why) if why.contains("plain dense")), "{words:?}: {:?}", with.head);
+            assert!(with.text().contains("without its draft model: a model of the plain dense kind"), "{}", with.text());
+            assert!(with.json(&m).contains("\"draft_model\""), "{}", with.json(&m));
+            assert_eq!(LoadPlan { head: Head::None, ..with }, alone, "{words:?}");
+            assert_eq!(plan(&[&named[..], &["--no-draft"]].concat()).head, Head::None, "{words:?}");
+        }
+    }
+    std::fs::rename(&own, dir.join("draft")).unwrap();
+    let m = dir.display().to_string();
+    let beside = planned(&args(&["serve", &m, "--machine", "h100"])).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+    assert!(matches!(beside.head, Head::Left(_)), "{beside:?}");
+}
+
 /// A block draft model named beside a model with recurrent states that has a draft head of its own: it is planned in that head's place, for one sequence of `run` and for every user of a server,
 /// with as many guesses for each as the rows its states are held for; without it the model's own head is planned.
 #[cfg(feature = "dev")]
