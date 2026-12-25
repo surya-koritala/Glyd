@@ -330,26 +330,25 @@ impl Described {
 
     /// The description of a save of this model (a directory the packer wrote at a level, `pack::plan`): a block of experts whose routed experts the
     /// checkpoint stacks in one tensor a layer (`stack_members`) reads them a pack an expert, each expert's matrix named by where its rows are in the
-    /// stack, as the packer saves them (`pack::walk`) and the loader reads them (`Source::Experts`, those names' shapes the description's); every other
-    /// role as it is (the experts every token takes, `sink_*`, the stacks the save keeps as they are).
+    /// stack, as the packer saves them (`pack::walk`) and the loader reads them (`Source::Experts`, those names' shapes the description's), and so do the
+    /// draft heads' blocks, whose experts the packer saves the same way (`pack::head_groups`); every other role as it is (the experts every token takes,
+    /// `sink_*`, the stacks the save keeps as they are).
     pub fn as_saved(&self) -> Result<Described> {
         let mut out = self.clone();
-        for (b, (blk, roles)) in self.desc.blocks.iter().zip(&self.blocks).enumerate() {
+        let shape = |n: &str| self.shapes.get(n).cloned();
+        let Described { blocks, mtp, shapes, .. } = &mut out;
+        let heads = self.desc.mtp.iter().zip(mtp.iter_mut()).flat_map(|(h, (roles, _))| h.blocks.iter().zip(roles.iter_mut()));
+        for (blk, roles) in self.desc.blocks.iter().zip(blocks.iter_mut()).chain(heads) {
             let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
-            for (i, (r, s)) in roles.iter().enumerate() {
-                if !r.starts_with("experts_") {
-                    continue;
-                }
-                let Some(each) = stack_members(s, &|n: &str| self.shapes.get(n).cloned(), m.experts)? else { continue };
-                for v in &each {
-                    for x in v {
-                        let inner = crate::weights::member_turned(x).or(crate::weights::member_halves(x)).unwrap_or(x);
-                        if let Some((rows, cols)) = crate::weights::member_shape(inner, &|n: &str| self.shapes.get(n).cloned()) {
-                            out.shapes.insert(inner.to_string(), vec![rows, cols]);
-                        }
+            for (_, s) in roles.iter_mut().filter(|(r, _)| r.starts_with("experts_")) {
+                let Some(each) = stack_members(s, &shape, m.experts)? else { continue };
+                for x in each.iter().flatten() {
+                    let inner = crate::weights::member_turned(x).or(crate::weights::member_halves(x)).unwrap_or(x);
+                    if let Some((rows, cols)) = crate::weights::member_shape(inner, &shape) {
+                        shapes.insert(inner.to_string(), vec![rows, cols]);
                     }
                 }
-                out.blocks[b][i].1 = Source::Experts(each);
+                *s = Source::Experts(each);
             }
         }
         Ok(out)

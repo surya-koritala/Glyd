@@ -191,7 +191,8 @@ pub fn stage_held(
             })
             .collect()
     };
-    // (the head's experts are none of the saved copy's: packed at the level from the release's tensors as they are read)
+    // (the head's experts are none of the saved copy's: read from `dir` at the level, a release's tensors packed as they are read, a packed directory's packs
+    // as saved, `Described::as_saved`)
     let own = super::experts::Held { cache: None, saved: None, ..held };
     let head = |ck: &Checkpoint, _: Layout| head_blocks(&kinds, c.layers, ck, level, &own);
     let spec = match draft {
