@@ -116,7 +116,8 @@ starlings up --model glyd/Qwen3.8-27B-linnet --machines 2    # first machine: pr
 starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: enter the code, approve on the first
 ```
 
-- It opens a web UI and an OpenAI-style `/v1/chat/completions` on loopback (port 9750).
+- It opens a web UI and an API on loopback (port 9750). As `glyd cluster` the API is the whole one that `glyd serve` answers, on every
+  machine: [A cluster's API](cluster.md). The `starlings` program answers `/v1/chat/completions` alone.
 - A mixture of experts may be larger than the machines' GPUs together: each machine then keeps the experts of its own
   layers in its own memory and copies those a step asks for to its GPU. The plan counts each machine's memory apart: a
   machine with less of it gets fewer layers, and the experts need not fit in any one machine's.
@@ -142,7 +143,7 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
 - Every machine of the cluster answers the API at its own 127.0.0.1:9750 with the cluster's token: one that does not
   coordinate passes the request to the one that does. A client on any of them asks its own machine and changes nothing where
   the standby goes on in the first machine's place; while none coordinates it is answered 503 with `Retry-After`.
-- The chat listener on 127.0.0.1 takes 18 connections at once from all local callers together (what two sessions and the
+- The chat listener of `starlings` on 127.0.0.1 takes 18 connections at once from all local callers together (what two sessions and the
   queue hold); one more is answered 503 with `Retry-After`.
 - The machines need one LAN with private addresses, and a request crosses every machine in a ring: the last stage sends to the
   first. The first machine accepts TCP 9741-9742 (the cluster) from every other machine and its stage's data ports (9761, and 9762
