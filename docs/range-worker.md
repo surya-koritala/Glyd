@@ -123,7 +123,7 @@ before anything is allocated, and the worker ends (the stream is not trusted pas
 | `inspect` | | `available` false before `prepare`; after it: `layers` [{layer, kind, weights_bytes, kv_bytes_per_token, state_bytes}], `embedding_bytes`, `lm_head_bytes`, `small_tensors_bytes`, `kv_bytes_per_token`, `state_bytes`, `boundary_bytes_per_token`, and the allocation (below) |
 | `prepare` | | loads the stage: `instance` (a handle), `load_s`, `describe`, `weights_bytes`, `kv_bytes`, `state_bytes`, `scratch_bytes`, `engine_bytes`, `peak_bytes`, `device` {name, compute_capability, free_bytes, total_bytes}. A second `prepare` is refused until `unload` |
 | `commit` | `instance` | `committed`, `ready`. Nothing runs before it |
-| `begin_session` | `instance` | `session` (a handle), `context_tokens`, `kv_bytes`, `state_bytes` (the session's own), `tokens` 0. The states zeroed. While fewer than `limits.sessions` are open |
+| `begin_session` | `instance`, `from` {`session`, `keep`} (optional: [an open session goes on as a new one](#a-session-that-goes-on-from-another-begin_sessions-from)) | `session` (a handle), `context_tokens`, `kv_bytes`, `state_bytes` (the session's own), `tokens` 0. The states zeroed. While fewer than `limits.sessions` are open. With `from`: `tokens` is how many it holds |
 | `run_chunk` | `session`, `phase` (prefill, decode), `position_start`, `head` (true: the last stage runs the head on the last row), the first stage: `tokens` [ids]; a later stage: `rows` and the body (the boundary of the stage before); the last stage: `logits` true for the body in bf16, `"f32"` for it in floats (`body` {dtype} says which), `head_rows` k (1 by default: the head on the last k rows, at most the chunk and `--head-rows`), `sampling` {temperature, top_p, top_k, min_p, seed, step} (below; with head_rows 1); any stage: `verify` true (a verify chunk: phase decode, 1 to `verify_rows` rows), `keep_previous` K (below: drafted tokens) | `rows`, `position_end`; a stage that is not the last: the body (the boundary) and `body` {what, rows, bytes}; the last, with `head`: `token`, `logit` (the last row's: the greedy token, or the drawn one and its logit), `tokens` [the greedy token of each of the k rows] where `head_rows` was given, and the logits' body where asked (`body` {what, dtype, rows k, width, bytes}) |
 | `run_step` | `rows` [{`session`, `position_start`, `token` where the stage reads the ids (the first; a later one whose layers do), `sampling` on the last stage where the token is to be drawn}]: a decode step of 1 to `step_rows` sessions, a token each, each session once; a later stage's body is the rows' boundary, one row after another (each its tensors in the declared order) | `rows` [{`ok`, `position_end`, and on the last stage `token` and `logit`; or `ok` false, `error` and `cancelled` (whether the session takes no more chunks; false: it is as it was)}], in the request's order; `passes` (how many the rows took); a stage that is not the last: the body (the boundary rows of the entries that ran, in order) and `body` {what, rows, bytes} ([below](#a-step-of-several-sessions-run_step)) |
 | `status` | `session` (optional) | `state` (empty, idle, running, cancelling, cancelled), `incarnation`, `instance`, `session`, `session_cancelled`, `tokens` (the named session's, else the earliest begun open one's), `running` {id, op, ms, session} or null, `sessions` [{session, tokens, cancelled}] (every open one, in the order begun), `draws` {from_gpu, read_row} (the sampled tokens this process drew from what its GPU made of the row, and by reading the whole row: none is to be of the second). Answered by the control thread at once, whatever runs |
@@ -240,6 +240,18 @@ scheduler's pages, each session's whole context reserved for it; elsewhere each 
 - One change for one session too: `session_cancelled` is true and `state` `cancelled` as soon as a cancel is asked. Before,
   a cancel with no chunk under way left `session_cancelled` false and `state` `idle` until the next request ran.
 
+### A session that goes on from another: begin_session's from
+
+`from` {`session`, `keep`}: that open session ends and a new one goes on in its place, on its room, after its first `keep`
+tokens (1 to the tokens it holds). Nothing is copied or computed: their keys and values are where they were, and the next
+chunk's `position_start` is the reply's `tokens`. That is `keep`, or a place before it the model can go back to, or 0 where
+there is none (the session then begins as any other): keys and values are kept by position, so an attention model goes back
+to any place; recurrent states are what they are after the last token, and a window that slid on has given up what is behind
+it, so such a model goes on at the session's end alone, or among the rows of a verify chunk that was its last. The old handle
+is not valid any more, and the new session is not cancelled and has no draft on the way. A `from` that is refused (a session
+that is not open, one that was cancelled, a `keep` of 0 or past what it holds) leaves the session as it was. The tokens
+themselves are the caller's to remember: the worker does not hold them, and the caller says how many are the same.
+
 ### A step of several sessions: run_step
 
 One pass takes the next row of each session named, whatever their positions; every row is bit for bit the one that session's
@@ -313,6 +325,18 @@ on its way. What every stage hands on for every row, and every token with its lo
 gave, to the bit. In the same run one session's passes are run twice (the control), and workers with a planted mistake (two
 sessions' caches swapped in a step) must differ; `--plant swapped` puts the mistake in the workers that are checked, and the check
 then fails.
+
+On an NVIDIA GPU also a prompt of 24 and one of 64 tokens, each one chunk (where `--chunk` has room for it): their answers must
+be the whole model's, to the bit. `run_chunk` with the phase `prefill` takes a prompt's kernels. At the levels of block words
+(kestrel, linnet, wren) 17 to 64 rows that decode can have a kernel of their own, so there, and not at penguin, a chunk run as
+decoding rows fails this check: run it with `DIR:linnet` too.
+
+Then each conversation's next turn, all at once: every other one goes on at its session's end (`begin_session`'s `from`), the
+others from inside their answer, each with new tokens and an answer of 8. On an NVIDIA GPU the tokens the session held, and
+every token with its logit, must be the whole model's that went on in the same way in one process, to the bit (a model that
+cannot go back to a place says so on every stage, and the whole model too); one next turn is run twice there (the control).
+`--plant another` lets a conversation go on in another's place, and the check then fails; workers with that mistake must also
+differ in every run.
 
 ## Macs and NVIDIA GPUs in one pipeline: `--boundary residual`
 

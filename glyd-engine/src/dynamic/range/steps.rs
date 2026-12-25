@@ -2,8 +2,10 @@
 //! cut at `--cuts` into worker processes that hold N sessions; N prompts of different lengths, each answered by itself first (`run_chunk`; on an NVIDIA GPU its tokens
 //! and logits are the whole model's in one process, bit for bit), then all at once: every session past its prompt one row of a step, the prompts' chunks between the
 //! steps, sessions joining late and sitting steps out, one drawn by a request's sampler, one cancelled on its way. What every stage hands on for every row, and every
-//! token with its logit, is what the session's own passes gave, to the bit. In the same run: a session's own passes twice (the control: the same bits), and workers with
-//! a planted mistake (two sessions' caches swapped in a step), which have to differ. `--plant swapped` puts the mistake in the first workers: the check then fails.
+//! token with its logit, is what the session's own passes gave, to the bit. Then each conversation's next turn (`begin_session`'s `from`): every other session goes on at
+//! its end, the others from inside their answer, all at once; on an NVIDIA GPU held to the whole model that went on in the same way. In the same run: a session's own
+//! passes twice (the control: the same bits), and workers with a planted mistake (two sessions' caches swapped in a step; a conversation that goes on in another's
+//! place), which have to differ. `--plant swapped` or `--plant another` puts the mistake in the first workers: the check then fails.
 use super::*;
 
 /// One pass of a session: every stage's reply to it (the boundary rows it handed on, as bytes), and on the last stage the token and its logit.
@@ -159,11 +161,12 @@ fn apart(want: &[Passed], got: &[Passed]) -> Option<String> {
     })
 }
 
-/// The workers of `bounds` ready with `sessions` sessions each; `planted`: with the mistake in their steps.
-fn ready(exe: &Path, dir: &Path, bounds: &[(usize, usize)], o: &Opts, sessions: usize, ram: &[String], planted: bool) -> Result<Vec<Client>> {
+/// The workers of `bounds` ready with `sessions` sessions each; `planted`: with that mistake in them.
+fn ready(exe: &Path, dir: &Path, bounds: &[(usize, usize)], o: &Opts, sessions: usize, ram: &[String], planted: Option<&str>) -> Result<Vec<Client>> {
+    let fault: Vec<(&str, &str)> = planted.map(|p| ("GLYD_ENGINE_STEP_FAULT", p)).into_iter().collect();
     let mut ws = Vec::new();
     for (k, &b) in bounds.iter().enumerate() {
-        ws.push(Client::spawn_with(exe, dir, b, o, 1, sessions, k, ram, if planted { &[("GLYD_ENGINE_STEP_FAULT", "swapped")] } else { &[] })?);
+        ws.push(Client::spawn_with(exe, dir, b, o, 1, sessions, k, ram, &fault)?);
     }
     for w in &mut ws {
         let d = w.call("describe", vec![], vec![])?;
@@ -228,10 +231,86 @@ fn all_at_once(ws: &mut [Client], prompts: &[(Vec<u32>, Option<&'static Draw>)],
         }
         turn += 1;
     }
-    for r in &ran.rows {
-        end_all(ws, &r.on)?;
-    }
     Ok(ran)
+}
+
+/// A conversation's next turn: after how many of its tokens it goes on, and the tokens that follow.
+struct Next {
+    keep: usize,
+    more: Vec<u32>,
+}
+
+/// The tokens of a next turn's answer.
+const NEXT_NEW: usize = 8;
+
+/// A next turn's answer: how many tokens the session held as it began, and its tokens with their logits' bits.
+type Turned = (usize, Vec<(u32, u32)>);
+
+/// `begin_session` in the place of `r`'s session on every worker, after its first `keep` tokens; the tokens each worker says it then holds.
+fn go_on(ws: &mut [Client], r: &mut Row, keep: usize) -> Result<Vec<usize>> {
+    let mut held = Vec::new();
+    for (w, on) in ws.iter_mut().zip(&mut r.on) {
+        let from = obj(vec![("session", text(on)), ("keep", num(keep))]);
+        let got = w.call("begin_session", vec![("instance", text(&w.instance.clone())), ("from", from)], vec![])?;
+        *on = get_str(&got.head, "session").unwrap_or("").to_string();
+        held.push(get_u64(&got.head, "tokens").ok_or_else(|| Error("begin_session: no tokens in the reply".into()))? as usize);
+    }
+    Ok(held)
+}
+
+/// The next turn of every conversation: each goes on in its place, its new tokens read a chunk a session in turn, then all answer in steps of all of them.
+fn next_turns(ws: &mut [Client], rows: &mut [Row], next: &[Next], chunk: usize) -> Result<Vec<Turned>> {
+    let mut held = Vec::new();
+    for (r, x) in rows.iter_mut().zip(next) {
+        let on = go_on(ws, r, x.keep)?;
+        if on.iter().any(|&h| h != on[0]) {
+            return err(format!("the stages hold {on:?} tokens of one conversation"));
+        }
+        // (the tokens before the place it goes on from are read by nothing here; the ones past it are the turn's)
+        let at = on[0];
+        *r = Row { prompt: [vec![0; at], x.more.clone()].concat(), draw: None, at, passes: Vec::new(), on: std::mem::take(&mut r.on) };
+        held.push(at);
+    }
+    while rows.iter().any(|r| !r.prompted()) {
+        for r in rows.iter_mut().filter(|r| !r.prompted()) {
+            alone(ws, r, chunk)?;
+        }
+    }
+    let all: Vec<usize> = (0..rows.len()).collect();
+    for _ in 1..NEXT_NEW {
+        together(ws, rows, &all)?;
+    }
+    Ok(held.into_iter().zip(rows.iter()).map(|(h, r)| (h, r.passes.iter().map(|p| (p.token, p.logit)).collect())).collect())
+}
+
+/// The whole model's next turn after `greedy` left it at the end of the conversation.
+fn whole_next(r: &mut Run, x: &Next) -> Result<Turned> {
+    let held = match r {
+        Run::One(e) => StageEngine::resume(e, x.keep)?,
+        _ => return err("the whole model is on one GPU"),
+    };
+    if held == 0 {
+        r.reset()?;
+    }
+    let mut s = r.prefill(&x.more)?;
+    let mut out = Vec::new();
+    for i in 0..NEXT_NEW {
+        if i > 0 {
+            s = r.step(s.token)?;
+        }
+        out.push((s.token, r.logits()?[s.token as usize].to_bits()));
+    }
+    Ok((held, out))
+}
+
+/// What a next turn on the workers has other than the whole model's, in words.
+fn turned_apart(want: &Turned, got: &Turned) -> Option<String> {
+    if want.0 != got.0 {
+        return Some(format!("it goes on after {} tokens, the whole model after {}", got.0, want.0));
+    }
+    let i = want.1.iter().zip(&got.1).position(|(a, b)| a != b)?;
+    let ((a, x), (b, y)) = (want.1[i], got.1[i]);
+    Some(format!("token {i}: {b} (logit {}), where the whole model gave {a} ({})", f32::from_bits(y), f32::from_bits(x)))
 }
 
 /// What a step refuses, on the first worker: whole requests, and single entries beside one that runs.
@@ -254,6 +333,16 @@ fn refusals(ws: &mut [Client], prompt: &[u32], chunk: usize) -> Result<()> {
         let e = get_str(&r.head, "error").unwrap_or("");
         if get_bool(&r.head, "ok") != Some(false) || !e.contains(words) {
             return err(format!("a step that is to be refused ({words}): {}", json::to_compact(&r.head)));
+        }
+        println!("{}: refused: {e}", w.tag);
+    }
+    // (a session to go on from: one that is not open, and more or fewer tokens than it holds; it is as it was after each)
+    for (session, keep, words) in [("s0-0", 1, "session"), (a.on[0].as_str(), 0, "keep 0"), (a.on[0].as_str(), a.at + 1, "the session holds")] {
+        let from = obj(vec![("session", text(session)), ("keep", num(keep))]);
+        let r = w.call_raw("begin_session", vec![("instance", text(&w.instance.clone())), ("from", from)], vec![])?;
+        let e = get_str(&r.head, "error").unwrap_or("");
+        if get_bool(&r.head, "ok") != Some(false) || !e.contains(words) {
+            return err(format!("a session that is not to go on ({words}): {}", json::to_compact(&r.head)));
         }
         println!("{}: refused: {e}", w.tag);
     }
@@ -283,8 +372,8 @@ pub(super) fn check(a: &Args, n: usize) -> Result<()> {
     if !(2..=MAX_SESSIONS).contains(&n) {
         return err(format!("--steps {n}: 2 to {MAX_SESSIONS} sessions"));
     }
-    if a.flag("plant").is_some_and(|p| p != "swapped") {
-        return err("--plant: swapped (two sessions' caches in a step)");
+    if a.flag("plant").is_some_and(|p| !["swapped", "another"].contains(&p)) {
+        return err("--plant: swapped (two sessions' caches in a step) or another (a conversation goes on in another's place)");
     }
     let (dir, layout) = resolve(a.need(1, "MODEL[:level]")?)?;
     let np = a.num("prompt", 256usize)?.max(n);
@@ -292,15 +381,20 @@ pub(super) fn check(a: &Args, n: usize) -> Result<()> {
     let lengths: Vec<usize> = (0..n).map(|i| np - i * np / (2 * n)).collect();
     // (a chunk of a prompt between two steps: the first session is still answering when the last prompt is read, so there are steps of all the sessions)
     let new = a.num("new", 32usize)?.max(lengths.iter().map(|l| l.div_ceil(chunk)).sum::<usize>() * 5 / 4 + 8);
-    let ctx = a.num("ctx", (np + new + 16).div_ceil(16) * 16)?;
+    // (each conversation's next turn: at its end, or from inside its answer; the first's new tokens are more than a chunk)
+    let more = |i: usize| if i == 0 { chunk + 5 } else { 3 + 2 * i };
+    let ctx = a.num("ctx", (np + new + more(0) + NEXT_NEW + 16).div_ceil(16) * 16)?;
     let model = Model::load(&dir, ctx, experts_ram(a)?.map(|r| r.0))?;
     let (nl, vocab) = (model.layers, model.desc.vocab);
     let bounds = stage_bounds(&cuts_of(a, nl)?, nl);
     let o = Opts { ctx, chunk, part: 0, graph: !a.has("no-graph"), device: a.num("device", 0i32)?, layout };
     // (each session's prompt of a length of its own, from another place of the same random tokens; the last is drawn by a request's sampler)
-    let all = crate::report::random_prompt(np + 7 * n, vocab);
+    let all = crate::report::random_prompt(np + 7 * n + chunk + 5, vocab);
     let prompts: Vec<(Vec<u32>, Option<&'static Draw>)> =
         (0..n).map(|i| (all[7 * i..7 * i + lengths[i]].to_vec(), (i + 1 == n).then_some(&SAMPLED[0]))).collect();
+    let next: Vec<Next> = (0..n)
+        .map(|i| Next { keep: lengths[i] + if i % 2 == 0 { new - 1 } else { new / 2 }, more: all.iter().rev().skip(i).take(more(i)).copied().collect() })
+        .collect();
     println!(
         "rangecheck, steps of {n} sessions: {} at {}, layers {bounds:?}, prompts of {:?} tokens, {new} tokens each, ctx {ctx}, passes of {} tokens",
         dir.display(),
@@ -309,13 +403,22 @@ pub(super) fn check(a: &Args, n: usize) -> Result<()> {
         o.chunk
     );
     // the whole model in this process, a prompt at a time (a Mac's rounds the boundary where its whole model does not: its sessions' own passes are the reference there)
-    let mut whole = Vec::new();
+    let (mut whole, mut turns, mut chunks) = (Vec::new(), Vec::new(), Vec::new());
     if !METAL {
         let mut r = Run::new(nl, model.eos.clone(), &[], &[o.device], &o, model.make.clone())?;
-        for (p, _) in prompts.iter().filter(|p| p.1.is_none()) {
+        for ((p, _), x) in prompts.iter().zip(&next).filter(|(p, _)| p.1.is_none()) {
             let (toks, lg, _, _) = greedy(&mut r, p, new)?;
             let logits: Vec<u32> = toks.iter().zip(&lg).map(|(&t, l)| l[t as usize].to_bits()).collect();
             whole.push((toks, logits));
+            turns.push(whole_next(&mut r, x)?);
+        }
+        // (the control of the next turns: the first conversation and its next turn a second time)
+        greedy(&mut r, &prompts[0].0, new)?;
+        turns.push(whole_next(&mut r, &next[0])?);
+        // (a prompt's rows take a prompt's kernels however few they are, not those of as many rows that decode: 17 to 64 rows are where a GPU may have others for the two)
+        for rows in [24, 64].into_iter().filter(|&rows| rows <= o.chunk.min(np)) {
+            let (toks, lg, _, _) = greedy(&mut r, &all[..rows], NEXT_NEW)?;
+            chunks.push((rows, toks.iter().zip(&lg).map(|(&t, l)| (t, l[t as usize].to_bits())).collect::<Vec<_>>()));
         }
     }
     let exe = match a.flag("worker-exe") {
@@ -330,7 +433,7 @@ pub(super) fn check(a: &Args, n: usize) -> Result<()> {
     };
 
     // each session by itself, and the first again
-    let mut ws = ready(&exe, &dir, &bounds, &o, n, &ram, a.flag("plant").is_some())?;
+    let mut ws = ready(&exe, &dir, &bounds, &o, n, &ram, a.flag("plant"))?;
     let mut own: Vec<Vec<Passed>> = Vec::new();
     let mut by_itself = (0f64, 0usize);
     for (p, d) in prompts.iter().chain(&prompts[..1]) {
@@ -361,8 +464,22 @@ pub(super) fn check(a: &Args, n: usize) -> Result<()> {
         );
     }
 
+    for (rows, want) in chunks {
+        let mut r = Row::new(&all[..rows], None, begin_all(&mut ws)?);
+        while r.passes.len() < want.len() {
+            alone(&mut ws, &mut r, o.chunk)?;
+        }
+        end_all(&mut ws, &r.on)?;
+        let got = r.passes.iter().map(|p| (p.token, p.logit)).collect();
+        let d = turned_apart(&(0, want), &(0, got));
+        say(
+            d.is_none(),
+            format!("a prompt of {rows} tokens in one chunk: {}", d.unwrap_or("its answer's tokens and logits the whole model's, to the bit".into())),
+        );
+    }
+
     // all at once
-    let ran = all_at_once(&mut ws, &prompts, o.chunk, new)?;
+    let mut ran = all_at_once(&mut ws, &prompts, o.chunk, new)?;
     for (i, r) in ran.rows.iter().enumerate() {
         let d = apart(&own[i], &r.passes);
         say(
@@ -383,15 +500,42 @@ pub(super) fn check(a: &Args, n: usize) -> Result<()> {
         ran.full.0 / ran.full.1.max(1) as f64,
         by_itself.0 / by_itself.1.max(1) as f64
     );
+    // each conversation's next turn, all at once
+    let got = next_turns(&mut ws, &mut ran.rows, &next, o.chunk)?;
+    if let Some(again) = turns.pop() {
+        say(
+            again == turns[0],
+            format!("the control: the whole model's next turn a second time: {}", turned_apart(&turns[0], &again).unwrap_or("the same bits".into())),
+        );
+    }
+    for (i, (want, got)) in turns.iter().zip(&got).enumerate() {
+        let d = turned_apart(want, got);
+        let to = format!("{NEXT_NEW} tokens and their logits the whole model's that went on so, to the bit");
+        say(d.is_none(), format!("conversation {i} goes on after {} of {} tokens: {}", got.0, lengths[i] + new - 1, d.unwrap_or(to)));
+    }
+    // (a run in which none went on would have proved nothing)
+    let on = got.iter().zip(&next).filter(|(g, x)| g.0 == x.keep).count();
+    say(on >= n.div_ceil(2), format!("{on} of {n} conversations went on where they were asked to, those at their end among them"));
+    for r in &ran.rows {
+        end_all(&mut ws, &r.on)?;
+    }
     refusals(&mut ws, &prompts[0].0, o.chunk)?;
     gone(ws)?;
 
     // the same with a mistake in the workers' steps: it has to show (a stage that runs its rows one at a time has no step to plant it in)
     if passes == 1 && !METAL {
-        let mut ws = ready(&exe, &dir, &bounds, &o, n, &ram, true)?;
+        let mut ws = ready(&exe, &dir, &bounds, &o, n, &ram, Some("swapped"))?;
         let bad = all_at_once(&mut ws, &prompts, o.chunk, new)?;
         let off = bad.rows.iter().zip(&own).filter(|(r, w)| apart(w, &r.passes).is_some()).count();
         say(off > 0, format!("a planted mistake, two sessions' caches swapped in a step: {off} of {n} sessions are not their own passes'"));
+        gone(ws)?;
+    }
+    if !METAL {
+        let mut ws = ready(&exe, &dir, &bounds, &o, n, &ram, Some("another"))?;
+        let mut bad = all_at_once(&mut ws, &prompts, o.chunk, new)?;
+        let got = next_turns(&mut ws, &mut bad.rows, &next, o.chunk)?;
+        let off = turns.iter().zip(&got).filter(|(w, g)| turned_apart(w, g).is_some()).count();
+        say(off > 0, format!("a planted mistake, conversations that go on in another's place: {off} of {} are not the whole model's", turns.len()));
         gone(ws)?;
     }
     if failed > 0 {
