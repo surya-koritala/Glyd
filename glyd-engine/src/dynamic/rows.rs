@@ -2237,18 +2237,19 @@ impl Dyn {
         !self.has_experts() || super::tp::comm().is_none() && self.big.moe.iter().all(|b| b.resident().is_some_and(|(l, _)| l.store().is_none()))
     }
 
-    /// Whether passes of 17 to `TILE_ROWS` rows that all decode have their products made by the tile that all of the GPU's processors share, where it takes the matrix (`Dyn::tile_takes`). A row's bits are
-    /// then the same at any of those counts, and others than in a pass of 16 rows or fewer. So not where every reply is to be the reply alone, whose rows keep the few-row products at every count.
+    /// Whether passes of up to `TILE_ROWS` rows that all decode have their products made by the tile that all of the GPU's processors share, where it takes the matrix (`Dyn::tile_takes`): from 17 rows, or on
+    /// some GPUs from the first (`SkinnyKern::tile_first`). A row's bits are then the same at any of those counts, and where they begin at 17 others than in a pass of 16 rows or fewer. So not where every reply is to be the reply alone, whose rows keep the few-row products at every count.
     pub(super) fn tiles(&self) -> bool {
         self.skinny.tile_on() && !exact() && self.prompts_together()
     }
 
-    /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `few_rows_most`, but for the tile's passes (`tiles`), which end that at `EXACT_ROWS`.
+    /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `few_rows_most`, but for the tile's passes (`tiles`), which end that at `EXACT_ROWS` where
+    /// the tile begins past it, and hold it as far as the tile goes where it takes the first row too.
     pub(crate) fn exact_rows_most(&self) -> usize {
-        if self.tiles() {
-            EXACT_ROWS
-        } else {
-            self.few_rows_most()
+        match (self.tiles(), self.skinny.tile_first()) {
+            (true, true) => self.same_rows_most(),
+            (true, false) => EXACT_ROWS,
+            (false, _) => self.few_rows_most(),
         }
     }
 
@@ -2261,18 +2262,24 @@ impl Dyn {
     }
 
     /// The most rows of a pass, all of them rows that decode, that the engine takes as few rows, and so the most of a step with its guesses: `EXACT_ROWS`; or as many as the engine's few-row products take on
-    /// a GPU class they were measured on, where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with
+    /// a GPU class they were measured on (or the tile, where it takes the first row too), where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with
     /// experts keeps `EXACT_ROWS` (`may_hold_more`).
     pub(crate) fn few_rows_most(&self) -> usize {
         *self.exact_most.get_or_init(|| {
             let (mut ours, mut theirs) = (0, 0);
+            let tile = self.tiles() && self.skinny.tile_first();
+            let most = if tile { crate::skinny::MOST_ROWS } else { self.skinny.most() };
             for p in self.big.mats.iter().filter_map(Mat::packed_opt) {
                 let area = p.whole_rows() * p.pack.cols as usize;
-                let gains = self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, self.skinny.most());
+                let gains = if tile {
+                    self.skinny.tiled(&p.pack, p.whole_rows(), most, self.big.d.few_rows_as_before)
+                } else {
+                    self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, most)
+                };
                 *(if gains { &mut ours } else { &mut theirs }) += area;
             }
             if may_hold_more(&self.big.d) && holds_more_rows(ours, theirs) {
-                self.skinny.most().max(EXACT_ROWS)
+                most.max(EXACT_ROWS)
             } else {
                 EXACT_ROWS
             }

@@ -1,4 +1,4 @@
-// The products of 17 to 64 rows on the four-, five- and six-bit block layouts (glyd-gpu/src/pack.rs): y [M, N] = x [M, K] W^T, the matrix cut in equal shares over all of the GPU's processors.
+// The products of 17 to 64 rows (on Hopper of 1 to 64: src/skinny.rs `tile_from`) on the four-, five- and six-bit block layouts (glyd-gpu/src/pack.rs): y [M, N] = x [M, K] W^T, the matrix cut in equal shares over all of the GPU's processors.
 //
 // After Marlin, vLLM's kernel for such products: csrc/quantization/marlin/marlin_template.h and marlin.cu of https://github.com/vllm-project/vllm, Apache License 2.0, Copyright (C) Marlin.2024 Elias Frantar,
 // modified by Neural Magic, adapted from https://github.com/IST-DASLab/marlin. Taken from it: a block a processor; rows of x and weights both staged in shared memory a few stages ahead by asynchronous
