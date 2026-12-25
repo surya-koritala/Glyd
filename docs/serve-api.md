@@ -2265,7 +2265,7 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   and the blocks the copies would take the place of, which go to the host first) at the rates its copies to the host and back have gone at (measured on a
   block as the tier is turned on, then on every copy), against the tokens the copy saves at the rate the prompt passes have run at. A copy is taken where it
   is priced under four fifths of the recompute (`kv_host::pays`, `a_copy_back_priced_over_its_recompute_is_declined_and_costs_nothing`). One that is declined
-  costs the request nothing: the store is not touched and the prompt runs as with the tier off. (A rule that priced the first copy of a start at the link's
+  costs the request nothing: nothing is copied and the prompt runs as with the tier off. (A rule that priced the first copy of a start at the link's
   nominal 25 GB/s copied a 1,000-token prefix back in 0.40 s on an RTX 4080 SUPER where running it again took 0.29 s:
   benchmarks/gpu/rtx4080s-kv-host-tier-2026-12-02.)
 - No request waits for the copy of a conversation nobody came back to. Most of what a busy server's cache lets go is asked for once, so its blocks are copied
@@ -2278,6 +2278,9 @@ counts those found on the GPU, and tells them by the same rule (a request with a
 - Eviction is by bytes: a block goes only where no block after it is held, so a system prompt several conversations share stays while any of them is held, and
   a chain goes from its end back (the tails of old answers first); the least recently used goes first, and of blocks of the same age a reply's before a prompt's.
   A server whose conversations take turns and hold more than the tier in all finds little of them there, and runs their tokens again: give it more.
+- On a model with sliding-window layers whole conversations go: the one asked for longest ago first, wherever its last request found it (on the GPU or in the
+  tier). Where conversations take turns, more of them than the tier has room for, those it holds stay and are found at every turn: one that comes back after
+  longer than any of them was away gets a place only once in 32 requests.
 - A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
 - `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...,
   "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their

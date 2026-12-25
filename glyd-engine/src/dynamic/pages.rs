@@ -1133,6 +1133,11 @@ impl Pages {
         self.pools.iter().any(|p| p.keep.is_none()) && self.pools.iter().any(|p| p.keep.is_some())
     }
 
+    /// Whether a group slides: what a request goes on from there is the window behind its place alone, whole or not at all.
+    pub fn slides(&self) -> bool {
+        self.pools.iter().any(|p| p.keep.is_some())
+    }
+
     /// The blocks `fit` would find were no window lost (`loses_windows`): those of a start whose full blocks are named `keys` that every full group holds by name,
     /// whatever the sliding ones have.
     pub fn whole(&self, keys: &[u128], slack: usize) -> usize {

@@ -5215,6 +5215,9 @@ impl ModelStep for Dyn {
     fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
         self.host_made()
     }
+    fn slides(&self) -> bool {
+        self.paged.as_ref().is_some_and(|p| p.pages.slides())
+    }
     fn host_settle(&mut self, keys: &[u128]) -> Result<()> {
         self.host_settle_of(keys)
     }
