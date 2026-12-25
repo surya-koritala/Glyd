@@ -696,16 +696,21 @@ impl Dyn {
         Ok(tok.into_iter().map(|t| t as u32).collect())
     }
 
-    /// What the guesses in the steps' rows take on this engine, in words, for its start: the head that follows its sequences, and the places for the states after guessed rows with their bytes.
+    /// What the guesses in the steps' rows take on this engine, in words, for its start: the head that follows its sequences, and the guessed rows held beside the states, or the places for the states
+    /// after them, with their bytes.
     /// None where no guess rides in a step.
     pub fn guess_note(&self) -> Option<String> {
         let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
         let state: usize = self.states.iter().map(|b| b.bytes).sum();
-        // (none where the states are gone back in)
-        let places = (state > 0 && !self.follows_one()).then(|| {
-            let n = self.places.len();
-            format!("{n} places for the states after a guess, {:.3} GiB each, {:.2} GiB in all", gib(state), gib(state * n))
-        });
+        let places = match (state, self.places.len()) {
+            (0, _) => None,
+            // (none where the states are gone back in)
+            _ if self.follows_one() => None,
+            _ if self.held.on() => {
+                Some(format!("{} guesses a step held beside the sequences' states, {:.2} GiB in all", self.guessed_most(), gib(self.held.room())))
+            }
+            (_, n) => Some(format!("{n} places for the states after a guess, {:.3} GiB each, {:.2} GiB in all", gib(state), gib(state * n))),
+        };
         let head = self.follows.as_ref().and(self.draft.as_ref()).map(|dr| {
             let (users, k) = (self.seqs.len(), self.head_guesses_most());
             let whom = if self.follows_one() { "the sequence that runs alone".to_string() } else { format!("{users} sequences") };
@@ -719,7 +724,7 @@ impl Dyn {
         match (head, places) {
             (Some(h), Some(p)) => Some(format!("{h}; {p}")),
             (Some(h), None) => Some(h),
-            (None, p) => p.filter(|_| self.places.len() > 0),
+            (None, p) => p.filter(|_| self.guessed_most() > 0),
         }
     }
 }
@@ -881,7 +886,11 @@ pub fn speed(a: &crate::args::Args) -> Result<()> {
                     turned[i] = r.replies.iter().zip(&said[&(i, 0)]).filter(|(a, b)| a == b).count();
                 }
             }
-            println!("     places for the states after a guess: {}", e.places.len());
+            println!(
+                "     guesses a step beside the states: {}, {}",
+                e.guessed_most(),
+                if e.held.on() { "their rows held" } else { "a place for the states after each" }
+            );
         }
     }
     if score {
