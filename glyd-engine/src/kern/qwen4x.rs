@@ -1,15 +1,11 @@
 //! Qwen3.8-Flash-Next's own kernels (kernels/qwen4x.cu) with typed launches, as the description executor runs them: the gated residuals' norm, mix and update
 //! (src/dynamic/mod.rs), the delta rule's gated norm with the sigmoid gate, the n-gram embedding's rows, gate and convolution (src/dynamic/ngram.rs), the sparse
-//! attention's indexer and its attention over the picked tokens (src/dynamic/picked.rs).
+//! attention's indexer (src/dynamic/picked.rs; its attention over the picked tokens: src/kern/picks.rs).
 
 use crate::dev::Dev;
 use crate::ffi::{err, Result, Stream};
 use crate::kern::{lists, RowKern, Rows};
 use crate::launch;
-
-/// Keys a tile of `qx_attn_sel` and its padded row (kernels/qwen4x.cu).
-const QX_KB: u32 = 32;
-const QX_KS: u32 = 129;
 
 /// What Hunyuan's form of the n-gram gate reads besides Engram's (`KernQx::ple_gate`): the keys' and the value's biases (fp32 [5 d]), the value's weight
 /// (fp32 [d]), each stream's scale (fp32 [4 d]), the rows' tokens (int32 [n]) and the pad token, whose rows add nothing.
@@ -30,10 +26,12 @@ pub(crate) struct KernQx {
     ple_gate: crate::kt::qx_ple_gate,
     ple_conv: crate::kt::qx_ple_conv,
     ple_conv_rows: crate::kt::qx_ple_conv_rows,
+    conv_held: crate::kt::ngram_conv_held,
     /// (the n-gram embedding: its rows from the tokens, and the sequence's last tokens after a call; both for a step's rows that decode, each through its sequence's state)
     ngram_rows: crate::kt::qx_ngram_rows,
     ngram_hist: crate::kt::qx_ngram_hist,
     ngram_lead: crate::kt::qx_ngram_rows_lead,
+    ngram_held: crate::kt::ngram_rows_held,
     /// (Hunyuan's: each table's row normed with its weights)
     ngram_norm: crate::kt::qx_ngram_norm,
     ix_prep: crate::kt::qx_ix_prep,
@@ -48,26 +46,8 @@ pub(crate) struct KernQx {
     ds_prep: crate::kt::qx_ds_prep,
     ds_sum: crate::kt::qx_ds_sum,
     ds_pick: crate::kt::qx_ds_pick,
-    attn_sel: crate::kt::qx_attn_sel,
-    /// (the gated merge of a split attention's parts: the attention kind's, src/dynamic/attn.rs)
-    merge: crate::kt::attn_merge,
-}
-
-/// The attention kind's merge of `splits` parts of nq heads of 256 into `out` (rows `os` apart), times sigmoid of each query head's gate (`gate`: the rows of q, `gs` apart,
-/// each head's 256 queries then its 256 gates).
-fn merge_args(part: u64, splits: usize, gate: u64, gs: usize, out: u64, os: usize, nq: usize) -> crate::dynamic::attn::AttnArgs {
-    crate::dynamic::attn::AttnArgs {
-        part,
-        S: splits as i32,
-        d: 256,
-        nq: nq as i32,
-        out,
-        os: os as i32,
-        gate: gate + 512,
-        gs: gs as i32,
-        g_step: 512,
-        ..Default::default()
-    }
+    /// (the attention over the picks an indexer gives a row)
+    pub(crate) picks: crate::kern::picks::Picks,
 }
 
 impl KernQx {
@@ -79,9 +59,11 @@ impl KernQx {
             ple_gate: dev.typed()?,
             ple_conv: dev.typed()?,
             ple_conv_rows: dev.typed()?,
+            conv_held: dev.typed()?,
             ngram_rows: dev.typed()?,
             ngram_hist: dev.typed()?,
             ngram_lead: dev.typed()?,
+            ngram_held: dev.typed()?,
             ngram_norm: dev.typed()?,
             ix_prep: dev.typed()?,
             ix_cmp: dev.typed()?,
@@ -92,8 +74,7 @@ impl KernQx {
             ds_prep: dev.typed()?,
             ds_sum: dev.typed()?,
             ds_pick: dev.typed()?,
-            attn_sel: dev.typed()?,
-            merge: dev.typed()?,
+            picks: crate::kern::picks::Picks::load(dev)?,
         })
     }
 
@@ -211,6 +192,29 @@ impl KernQx {
         launch!(self.ple_conv_rows, [(c as u32).div_ceil(256), rows as u32, 1], [256, 1, 1], s; gvn, gv, w, sts, ss as i32, x, c as i32, taps as i32, dilation as i32)
     }
 
+    /// `ple_conv_rows` of sequences whose states are written now and then (kernels/held.cu): `tab` the rows' table of states, rings and words, which state this is and of how many.
+    ///
+    /// # Safety
+    /// As `ple_conv`; the table as `Kern35::conv_held`'s.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn ple_conv_held(
+        &self,
+        s: Stream,
+        gvn: u64,
+        gv: u64,
+        w: u64,
+        tab: (u64, i32, i32),
+        x: u64,
+        rows: usize,
+        c: usize,
+        (taps, dilation): (usize, usize),
+    ) -> Result<()> {
+        if taps == 0 || (taps - 1) * dilation > 32 {
+            return err(format!("a convolution of {taps} taps {dilation} apart: the kernel keeps up to 32 rows before a row"));
+        }
+        launch!(self.conv_held, [(c as u32).div_ceil(256), rows as u32, 1], [256, 1, 1], s; gvn, gv, w, tab.0, tab.1, tab.2, x, c as i32, taps as i32, dilation as i32)
+    }
+
     /// The n-gram embedding's rows e [n, H row] of a call's n rows of one sequence: their tokens tok (int32), the sequence's `order` - 1 ids before them hist (int32, + 1;
     /// 0: none), the hash's numbers (`hash`: its `order` multipliers, H sizes and H offsets, int64), the table [rows, row] bf16; each token its compressed id first where
     /// `map` (int32 [vocabulary]; 0: none), a segment ended by `eos` where `segments`; then hist moved on past the call (`qx_ngram_rows`, `qx_ngram_hist`).
@@ -278,6 +282,33 @@ impl KernQx {
         }
         let [mult, sizes, offsets] = hash;
         launch!(self.ngram_lead, [rows as u32, 1, 1], [256, 1, 1], s; tok, sts, ss as i32, mult, sizes, offsets, table, e, h as i32, per as i32, row as i32, eos as i32, order as i32, map, segments as i32)
+    }
+
+    /// `ngram_lead` of sequences whose states are written now and then (kernels/held.cu): `tab` as `ple_conv_held`'s.
+    ///
+    /// # Safety
+    /// As `ngram_lead`; the table as `Kern35::conv_held`'s.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn ngram_held(
+        &self,
+        s: Stream,
+        tok: u64,
+        tab: (u64, i32, i32),
+        hash: [u64; 3],
+        table: u64,
+        e: u64,
+        rows: usize,
+        h: usize,
+        per: usize,
+        row: usize,
+        eos: u32,
+        (order, map, segments): (usize, u64, bool),
+    ) -> Result<()> {
+        if !(2..=4).contains(&order) && (table != 0 || !(2..=9).contains(&order)) {
+            return err(format!("n-grams of order {order}: the kernel takes 2 to 4"));
+        }
+        let [mult, sizes, offsets] = hash;
+        launch!(self.ngram_held, [rows as u32, 1, 1], [256, 1, 1], s; tok, tab.0, tab.1, tab.2, mult, sizes, offsets, table, e, h as i32, per as i32, row as i32, eos as i32, order as i32, map, segments as i32)
     }
 
     /// The indexer's queries (normed, turned) into iq [n, ih dim] and its raw keys into the cache of the executor's pages `ik` at the rows' positions (its
@@ -539,42 +570,6 @@ impl KernQx {
         launch!(self.ds_pick, [n as u32, 1, 1], [256, 1, 1], s;
             iq, tk.0, tk.1, tk.2 as i64, sm.0, sm.1, sm.2 as i64, cls, pos, scores, mask, row0 as i32, nk as i32, dim as i32, block as i32, span as i32,
             keep as i32, top_m as i32, local as i32, prompt, by, floor, sigma, nb as i32, words as i32, rpos)
-    }
-
-    /// The gated attention of the n rows over the tokens sel/cnt picked (in `splits` parts merged by attn_merge where more than one: `part` holds n nq splits 258
-    /// floats), over a cache of the executor's pages: kc and vc's rows through their block table (`kv.2`, 0: none), position p's at row tab[p / 16] 16 + p % 16; row r's
-    /// table at `kv.2` + r `kv.3` entries where a step's rows that decode each read their own sequence's.
-    ///
-    /// # Safety
-    /// As `hc_norm`; the table names a block for every position picked.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn attn_sel_at(
-        &self,
-        s: Stream,
-        q: u64,
-        qs: usize,
-        gate: u64,
-        gs: usize,
-        kv: (u64, u64, u64, usize),
-        sel: u64,
-        cnt: u64,
-        tmax: usize,
-        out: u64,
-        os: usize,
-        nq: usize,
-        nk: usize,
-        part: u64,
-        splits: usize,
-        n: usize,
-    ) -> Result<()> {
-        let g = (nq / nk) as u32;
-        let smem = (QX_KB * (QX_KS + 128) + 128 * g) * 4;
-        let sl2 = (1.0f64 / 16.0 * std::f64::consts::LOG2_E) as f32;
-        launch!(self.attn_sel, [n as u32, nk as u32, splits as u32], [32 * g, 1, 1], smem smem, s; q, qs as i32, gate, gs as i32, kv.0, kv.1, kv.2, kv.3 as i64, sel, cnt, tmax as i32, out, os as i32, nq as i32, nk as i32, sl2, part, splits as i32)?;
-        if splits > 1 {
-            launch!(self.merge, [n as u32, nq as u32, 1], [256, 1, 1], s; merge_args(part, splits, gate, gs, out, os, nq))?;
-        }
-        Ok(())
     }
 }
 

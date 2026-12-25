@@ -17,7 +17,8 @@ use crate::ffi::{err, Error, Result};
 
 /// One pass of the head as `Dyn::trace_head` keeps it: the position of its first row, each row's token (the one after the model's row it continues), the
 /// state each row read (bf16, [rows, the state's width]: `state`), its experts' choices ([rows, k], the router's order; empty where the block leaves none),
-/// its indexers' picks (`mla::PickTrace`, a latent attention's with an indexer), the last row's logits (bf16 words) and its draft.
+/// its indexers' picks (`mla::PickTrace`, a latent attention's with an indexer), how many of its first rows its attention over an indexer's picks read as a prompt's that
+/// read every token (`Dyn::whole_rows`), where that is all of them the last row's logits with every row reading its picks instead, the last row's logits and its draft.
 #[derive(Clone, Debug)]
 pub struct HeadPass {
     pub pos: usize,
@@ -26,17 +27,19 @@ pub struct HeadPass {
     pub routes: Vec<i64>,
     pub k: usize,
     pub picks: Vec<super::PickTrace>,
-    pub logits: Vec<u16>,
+    pub whole: usize,
+    pub by_picks: Option<Vec<f32>>,
+    pub logits: Vec<f32>,
     pub draft: u32,
 }
 
 /// A block draft head's pass as `Dyn::trace_block` keeps it (`MtpFront::Block`, DSpark's): its context of rows the model kept (their first position, tokens and
-/// taps, bf16 [rows, the taps' width]), or a block (the anchor's position and token, its drafts, each draft's logits with the Markov head's (bf16 words), and
+/// taps, bf16 [rows, the taps' width]), or a block (the anchor's position and token, its drafts, each draft's logits with the Markov head's, and
 /// each of its blocks of experts' choices of the block's rows: (its layer, [rows, k])).
 #[derive(Clone, Debug)]
 pub enum BlockTrace {
     Context { pos: usize, tokens: Vec<u32>, taps: Vec<u16> },
-    Block { pos: usize, anchor: u32, drafts: Vec<u32>, logits: Vec<Vec<u16>>, routes: Vec<(usize, Vec<i64>)> },
+    Block { pos: usize, anchor: u32, drafts: Vec<u32>, logits: Vec<Vec<f32>>, routes: Vec<(usize, Vec<i64>)> },
 }
 
 /// A block draft head's front (`MtpFront::Block`): its block, noise token, Markov matrices and rank; None for another head.
@@ -59,6 +62,11 @@ pub(super) fn state(h: &ModelDesc) -> Slot {
 /// Whether a draft head's description is of the joined form (`MtpFront::Joined`).
 pub(super) fn joined(h: &ModelDesc) -> bool {
     matches!(h.first, Op::MtpIn { front: MtpFront::Joined { .. }, .. })
+}
+
+/// Whether a draft head's rows are each a token's of the model, which go on from the state the model left at it: a head of either form, not a block head.
+pub(super) fn by_rows(h: &ModelDesc) -> bool {
+    matches!(h.first, Op::MtpIn { front: MtpFront::Joined { .. } | MtpFront::Streams { .. }, .. })
 }
 
 /// The final norm of `d` as the last operation of its last layer, on every row of a pass into H, where the description leaves it to the LM head's rows
@@ -229,10 +237,24 @@ impl Dyn {
             streams = vec![0u16; m * dr.p.d.width(Slot::Hid)];
             copy_d2h_async(streams.as_mut_ptr() as *mut _, dr.p.slot(Slot::Hid), streams.len() * 2, s)?;
         }
-        self.embed(next)?;
         let pp = self.pos.ptr;
+        // (a traced pass whose rows all read every token without a pick runs once before with every row reading its picks: the same tokens, so the same logits to the last bits. The pass
+        // proper then writes all of it again)
+        let mut by_picks = None;
+        if let Some(r) = self.picks.as_ref().filter(|_| traced && self.whole_rows(&dr.p, m) == m) {
+            let whole = r.whole.replace(0);
+            let run = self.embed(next).and_then(|_| self.forward(&dr.p, m, (pp, pp), 1)).and_then(|_| self.dev.sync());
+            r.whole.set(whole);
+            run?;
+            let mut l = vec![0f32; dr.p.d.vocab];
+            dr.p.logits.read(0, &mut l)?;
+            by_picks = Some(l);
+        }
+        self.embed(next)?;
         // (a traced pass records its indexers' picks apart from any the model's passes record)
         let others = traced.then(|| self.pick_trace.replace(Some(Vec::new())));
+        let took = || self.picks.as_ref().map_or(0, |r| r.took.get());
+        let before = took();
         let run = self.forward(&dr.p, m, (pp, pp), 1);
         let picks = others.map_or(Vec::new(), |o| self.pick_trace.replace(o).unwrap_or_default());
         run?;
@@ -246,10 +268,10 @@ impl Dyn {
             if let (true, Some(sc)) = (k > 0, self.moe_sc.get()) {
                 sc.ids.read(0, &mut routes)?;
             }
-            let mut logits = vec![0u16; dr.p.d.vocab];
+            let mut logits = vec![0f32; dr.p.d.vocab];
             dr.p.logits.read(0, &mut logits)?;
             if let Some(t) = hs.trace.borrow_mut().as_mut() {
-                t.push(HeadPass { pos, tokens: next.to_vec(), streams, routes, k, picks, logits, draft });
+                t.push(HeadPass { pos, tokens: next.to_vec(), streams, routes, k, picks, whole: took() - before, by_picks, logits, draft });
             }
         }
         Ok(draft)
@@ -346,15 +368,16 @@ impl Dyn {
                 dr.p.d.width(Slot::Proj)
             ));
         }
-        let (row, bias) = (|j: usize| dr.p.logits.ptr + (j * vocab * 2) as u64, dr.p.logits.ptr + (block * vocab * 2) as u64);
+        let bias = dr.p.logits.at(block, 1)?;
         let (mut drafts, mut prev, mut logits) = (Vec::with_capacity(k), last, Vec::new());
         for j in 0..k.min(block) {
+            let row = dr.p.logits.at(j, 1)?;
             // SAFETY: the table's row `prev` (prev below the vocabulary: a token), the head's slots and its logits' rows (block + 1 of them); synchronized below.
             unsafe {
                 copy_d2d_async(dr.p.slot(Slot::Proj), table.ptr + (prev as usize * rank * 2) as u64, rank * 2, s)?;
-                self.lin(markov, dr.p.slot(Slot::Proj), 1, bias)?;
-                self.kres.add(s, row(j), bias, vocab)?;
-                self.kern.argmax_rows(s, row(j), vocab as i32, 1, dr.p.tok.ptr + (j * 4) as u64, dr.p.val.ptr + (j * 4) as u64)?;
+                self.lin_wide(markov, dr.p.slot(Slot::Proj), 1, bias)?;
+                self.kern.logits_add(s, row, bias, vocab)?;
+                self.kern.argmax_rows(s, row, vocab as i32, 1, dr.p.tok.ptr + (j * 4) as u64, dr.p.val.ptr + (j * 4) as u64)?;
                 copy_d2h_async(self.host.ptr, dr.p.tok.ptr + (j * 4) as u64, 4, s)?;
             }
             self.dev.sync()?;
@@ -365,8 +388,8 @@ impl Dyn {
             }
             drafts.push(prev);
             if traced {
-                let mut w = vec![0u16; vocab];
-                dr.p.logits.read(j * vocab * 2, &mut w)?;
+                let mut w = vec![0f32; vocab];
+                dr.p.logits.read(j, &mut w)?;
                 logits.push(w);
             }
         }
@@ -869,7 +892,7 @@ pub(super) fn load_of(dir: &std::path::Path, o: &super::Opts, k: Option<usize>) 
     }
 }
 
-/// `glyd-engine draftcheck CASE [--level L] [--k K] [--tokens N] [--sim] [--split CUT,.. --devices GPU,..]`: a family's draft head on the executor (`lower::draft_head`),
+/// `glyd-engine draftcheck CASE [--level L] [--k K] [--tokens N] [--chunk C] [--sim] [--split CUT,.. --devices GPU,..]`: a family's draft head on the executor (`lower::draft_head`),
 /// on its random case with its MTP layer: CASE `qwen4x` (`logits::qwen4x_mtp_random`: the `qwen4x` case's model to the bit and its head of the model's
 /// streams), `glm-dsa` and `glm-dsa-f8` (`logits::glm_dsa_mtp_random`: those cases' models to the bit, bf16 and as released in FP8, and their joined head: a
 /// latent attention with an indexer of its own and the experts), `deepseek-v4` and `deepseek-v41` (`logits::deepseek_v4_dspark_random`, `deepseek_v41_random`:
@@ -882,7 +905,9 @@ pub(super) fn load_of(dir: &std::path::Path, o: &super::Opts, k: Option<usize>) 
 /// acceptance of a random head's own drafts: no quality); (2) the head held to the CPU reference of the kinds (`RefMtp::step_streams`, `RefMtp::step`,
 /// `RefDSpark::draft_taking`) on the states and tokens it read: each of its passes' last row (a block's every draft) against the reference's on the head's
 /// own choices (its experts, its indexer's picks, a block's Markov tokens), at the bound the family is held to (the case's fixture's,
-/// tests/logits/CASE.json.gz), the figures on the reference's own choices printed beside them. With `--split` (the `qwen4x` case), (1) again with the model's
+/// tests/logits/CASE.json.gz), the figures on the reference's own choices printed beside them. The prompts are read C tokens a pass (64). The head's row of a pass that is held is its last,
+/// so the rows its attention reads by no pick (`Dyn::whole_rows`: under the indexer's budget, 8 tokens in the `qwen4x` case) are held where whole passes of a prompt lie there: `--k 1 --chunk 4`,
+/// whose passes begin at positions 0, 3 and 7. Those rows are held to the same rows read by their picks too, and such a run that holds none of them fails. With `--split` (the `qwen4x` case), (1) again with the model's
 /// layers in stages (src/dynamic/split.rs; GPU 0 for each where `--devices` is not given), its head on the last: the tokens and rows the model's alone, and
 /// each round's tokens the one-GPU drafted engine's (the head drafts there as on one GPU). `CASE+q4`: the case's model with its tables on the host stored
 /// at 4 bits (the reference reads the values they decode to). An error where any fails.
@@ -906,6 +931,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     };
     let level = a.flag("level").unwrap_or("penguin");
     let (k, tokens): (usize, usize) = (a.num("k", 3usize)?, a.num("tokens", 24usize)?);
+    let chunk: usize = a.num("chunk", 64usize)?;
     let split = super::split::split_args(a)?;
     let sim = a.has("sim");
     if sim && !["deepseek-v4", "deepseek-v41"].contains(&case) {
@@ -916,7 +942,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     if q4 {
         crate::logits::tables_at_4_bits(&dir, &|_| true)?;
     }
-    let r = check_on(case, &dir, level, k, tokens, &split, sim);
+    let r = check_on(case, &dir, level, (k, tokens, chunk), &split, sim);
     std::fs::remove_dir_all(&dir).ok();
     let (bits_ok, held_ok) = r?;
     if !(bits_ok && held_ok) {
@@ -933,20 +959,20 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
 /// A drafted engine as `draftcheck` drives it: the model on one GPU (`Dyn`), or its layers in stages with the head on the last (`split::Split`).
 #[cfg(feature = "dev")]
 trait Drafted {
-    /// A new sequence's prompt: the token after it and that row's logits (bf16 words).
-    fn begin(&mut self, prompt: &[u32]) -> Result<(u32, Vec<u16>)>;
+    /// A new sequence's prompt: the token after it and that row's logits.
+    fn begin(&mut self, prompt: &[u32]) -> Result<(u32, Vec<f32>)>;
     /// A round from `last`, of the head's drafts or of those `given`: its tokens and their rows' logits.
-    fn round(&mut self, last: u32, given: Option<&[u32]>) -> Result<(Vec<u32>, Vec<u16>)>;
+    fn round(&mut self, last: u32, given: Option<&[u32]>) -> Result<(Vec<u32>, Vec<f32>)>;
 }
 
 #[cfg(feature = "dev")]
 impl Drafted for Dyn {
-    fn begin(&mut self, prompt: &[u32]) -> Result<(u32, Vec<u16>)> {
+    fn begin(&mut self, prompt: &[u32]) -> Result<(u32, Vec<f32>)> {
         self.reset()?;
         let s = self.prefill(prompt)?;
-        Ok((s.token, self.logit_words()?))
+        Ok((s.token, self.logits()?))
     }
-    fn round(&mut self, last: u32, given: Option<&[u32]>) -> Result<(Vec<u32>, Vec<u16>)> {
+    fn round(&mut self, last: u32, given: Option<&[u32]>) -> Result<(Vec<u32>, Vec<f32>)> {
         let out = match given {
             Some(d) => self.spec_round_given(last, d)?,
             None => self.spec_round(last, None)?,
@@ -958,13 +984,12 @@ impl Drafted for Dyn {
 
 #[cfg(feature = "dev")]
 impl Drafted for super::split::Split {
-    fn begin(&mut self, prompt: &[u32]) -> Result<(u32, Vec<u16>)> {
+    fn begin(&mut self, prompt: &[u32]) -> Result<(u32, Vec<f32>)> {
         self.reset()?;
         let s = self.prefill(prompt)?;
-        // (the last stage's row, widened from its bf16 words: their bits again)
-        Ok((s.token, self.logits()?.iter().map(|x| (x.to_bits() >> 16) as u16).collect()))
+        Ok((s.token, self.logits()?))
     }
-    fn round(&mut self, last: u32, given: Option<&[u32]>) -> Result<(Vec<u32>, Vec<u16>)> {
+    fn round(&mut self, last: u32, given: Option<&[u32]>) -> Result<(Vec<u32>, Vec<f32>)> {
         let out = self.spec_round_with(last, given, None)?;
         let words = self.head_out(out.len(), true)?.1;
         Ok((out, words))
@@ -980,12 +1005,12 @@ fn drafted_run(
     prompt: &[u32],
     tokens: usize,
     given: &dyn Fn(usize, usize) -> Option<Vec<u32>>,
-) -> Result<(Vec<u32>, Vec<Vec<u16>>, Vec<Vec<u32>>)> {
+) -> Result<(Vec<u32>, Vec<Vec<f32>>, Vec<Vec<u32>>)> {
     let (t, row) = e.begin(prompt)?;
     let (mut got, mut rows, mut rounds) = (vec![t], vec![row], Vec::new());
     while got.len() < tokens {
         let (out, words) = e.round(*got.last().unwrap_or(&0), given(rounds.len(), got.len()).as_deref())?;
-        rows.extend(words.chunks(words.len() / out.len().max(1)).map(<[u16]>::to_vec));
+        rows.extend(words.chunks(words.len() / out.len().max(1)).map(<[f32]>::to_vec));
         got.extend(&out);
         rounds.push(out);
     }
@@ -1070,10 +1095,17 @@ fn engines(case: &str, dir: &std::path::Path, o: &super::Opts, k: usize, sim: bo
 /// `check`'s parts on the model of `case` in `dir`: whether the drafted generations are the model's alone, bit for bit (and across the stages of `split`
 /// where it cuts any: the one GPU's rounds too), and whether the head is within its bound.
 #[cfg(feature = "dev")]
-fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: usize, split: &(Vec<usize>, Vec<i32>), sim: bool) -> Result<(bool, bool)> {
+fn check_on(
+    case: &str,
+    dir: &std::path::Path,
+    level: &str,
+    (k, tokens, chunk): (usize, usize, usize),
+    split: &(Vec<usize>, Vec<i32>),
+    sim: bool,
+) -> Result<(bool, bool)> {
     use crate::logits::{compare, level_layout, Bound, Fixture, HeadRef, HeadRow, Row};
     let layout = level_layout(level)?;
-    let o = super::Opts { ctx: 1024, chunk: 64, graph: true, device: 0, layout };
+    let o = super::Opts { ctx: 1024, chunk, graph: true, device: 0, layout };
     let fx = Fixture::read(&crate::packcheck::source_dir().join(format!("tests/logits/{case}.json.gz")))?;
     let bound = fx.bounds.first().map(|b| b.bound.clone()).ok_or_else(|| Error(format!("the {case} fixture has no bound")))?;
     let (mut plain, mut drafted) = engines(case, dir, &o, k, sim)?;
@@ -1104,22 +1136,22 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
         // the model alone: its greedy tokens and each one's row of logits
         plain.reset()?;
         let mut s = plain.prefill(prompt)?;
-        let (mut want, mut want_rows) = (vec![s.token], vec![plain.logit_words()?]);
+        let (mut want, mut want_rows) = (vec![s.token], vec![plain.logits()?]);
         // (k more than asked: the drafts given below)
         while want.len() < tokens + k + 1 {
             s = plain.step(s.token)?;
             want.push(s.token);
-            want_rows.push(plain.logit_words()?);
+            want_rows.push(plain.logits()?);
         }
         if let Some(op) = &follows {
             drafted.reset()?;
             let mut s = drafted.prefill(prompt)?;
-            let (mut got, mut rows) = (vec![s.token], vec![drafted.logit_words()?]);
+            let (mut got, mut rows) = (vec![s.token], vec![drafted.logits()?]);
             while got.len() < tokens {
                 drafted.head_guesses(s.token, k)?;
                 s = drafted.step_followed(s.token)?;
                 got.push(s.token);
-                rows.push(drafted.logit_words()?);
+                rows.push(drafted.logits()?);
             }
             let same = rows.iter().zip(&want_rows).filter(|(a, b)| a == b).count();
             let ok = got == want[..tokens] && same == tokens;
@@ -1141,7 +1173,7 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
             Some(d)
         };
         // (a run against the model alone: every token and row of logits; the rows the same and the first token apart)
-        let judge = |got: &[u32], rows: &[Vec<u16>]| {
+        let judge = |got: &[u32], rows: &[Vec<f32>]| {
             let same = rows.iter().zip(&want_rows).filter(|(a, b)| a == b).count();
             (got == &want[..tokens] && same == tokens, same, got.iter().zip(&want).position(|(a, b)| a != b))
         };
@@ -1243,7 +1275,7 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
         }
         last_of.push(rows.len() - 1);
     }
-    let engine: Vec<Vec<f32>> = passes.iter().map(|p| widen(&p.logits)).collect();
+    let engine: Vec<Vec<f32>> = passes.iter().map(|p| p.logits.clone()).collect();
     // (a prompt run after the other begins a new sequence: the reference's head too)
     // (at a lossy level the reference's matrices are the ones the engine holds, decoded: the bound is of the arithmetic, not of the level's codes, whose own
     // distance is said after it, against the reference with the release's values)
@@ -1301,6 +1333,30 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
         raw.top1.1,
         rows.len()
     );
+    // (the rows held that the head's attention read by no pick, though it has an indexer: a run whose passes are short enough for one to lie wholly under the budget holds some. A row that read one
+    // token too many or too few is still within the bound above, so each is held to itself read by its picks. The two kernels add a row's tokens in groups of their own, so a sum's last bit may
+    // differ: at most 1 in 10 of the logits may. On an RTX 4080 SUPER 0 of 24,576 did; with the start of the pass before in place of the pass's own 7,120 of 16,384, and with one position
+    // too many 15,061 of 16,384. Those were counted on logits of 16 bits, and so they are here: as floats, one last bit in a row's sum moves most of that row's logits by a little)
+    if let Some(below) = drafted.picks.as_ref().map(|r| r.whole.get()).filter(|&w| w > 1) {
+        let whole: Vec<(&HeadPass, &Vec<f32>)> =
+            passes.iter().filter(|p| p.whole == p.tokens.len()).filter_map(|p| p.by_picks.as_ref().map(|l| (p, l))).collect();
+        let (n, after) = (whole.len(), whole.iter().filter(|(p, _)| p.pos > 0).count());
+        let values = n * drafted.big.d.vocab;
+        let both = || whole.iter().flat_map(|(p, l)| p.logits.iter().zip(l.iter()));
+        let other = both().filter(|&(&a, &b)| crate::hb_codec::bf16(a) != crate::hb_codec::bf16(b)).count();
+        let most = both().map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let due = chunk > k + 1 && 2 * chunk <= below;
+        let ok = other * 10 <= values && (!due || after > 0);
+        held_ok &= ok;
+        println!(
+            "{} the head's rows that read every token by plain attention, under its indexer's budget (positions below {below}), against the same rows by their picks: {n} rows, {after} of them in passes that begin after position 0, {other} of {values} logits with other bits at 16, the largest difference {most:.2e}",
+            match (ok, n) {
+                (true, 0) => "    ",
+                (true, _) => "PASS",
+                _ => "FAIL",
+            }
+        );
+    }
     if lossy {
         let v = held(&on_release)?;
         println!(
@@ -1441,7 +1497,7 @@ fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits:
             passes += 1;
             let (r, rows, apart, _) = draft_on(c, t, true)?;
             (routed, routes_apart) = (routed + rows, routes_apart + apart);
-            engine.extend(logits[..r.len()].iter().map(|l| widen(l)));
+            engine.extend(logits[..r.len()].iter().cloned());
             let (f, _, _, toks) = draft_on(c, t, false)?;
             tokens_apart += toks.iter().zip(drafts).filter(|(a, b)| a != b).count();
             own.extend(f[..r.len()].iter().cloned());

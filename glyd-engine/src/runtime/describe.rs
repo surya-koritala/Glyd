@@ -225,7 +225,7 @@ impl Described {
         let scales: BTreeSet<&String> = self.scales.values().collect();
         let routed = if !all && self.slim(have) { self.routed_experts() } else { BTreeSet::new() };
         // (a draft head the config counts and the checkpoint does not hold is not asked for: the model runs without it)
-        let names = match self.joined_head() && !self.holds_head(have) {
+        let names = match self.own_head() && !self.holds_head(have) {
             true => {
                 let mut d = self.clone();
                 d.leave_heads();
@@ -251,6 +251,11 @@ impl Described {
     /// Whether it names a draft head of the joined form (`kinds::MtpInput::Joined`).
     pub fn joined_head(&self) -> bool {
         self.desc.mtp.first().is_some_and(|h| h.dspark.is_none() && h.input == MtpInput::Joined) && !self.mtp.is_empty()
+    }
+
+    /// Whether it names a draft head of the model's own layers, of either form (`kinds::MtpInput`): one that reads a row's state and the token after it. Not a drafter of a block of tokens.
+    pub fn own_head(&self) -> bool {
+        self.desc.mtp.first().is_some_and(|h| h.dspark.is_none()) && !self.mtp.is_empty()
     }
 
     /// Whether a checkpoint of the tensors `have` holds the draft heads' own tensors: each head's final norm, which a release and every packed copy keep
@@ -503,7 +508,7 @@ pub fn describe_dir_of(dir: &std::path::Path, c: &ModelConfig) -> Result<(Descri
     let mut d = describe_config_in(c, have.as_ref())?;
     // (a copy packed before its draft head was kept holds none of it: it runs without one, as it did; a directory of a config alone, a plan's, has no
     // tensors to ask)
-    if have.is_none() && d.joined_head() && glyd_gpu::safetensors::holds_checkpoint(dir) && !d.holds_head(&names::index_names(dir)?) {
+    if have.is_none() && d.own_head() && glyd_gpu::safetensors::holds_checkpoint(dir) && !d.holds_head(&names::index_names(dir)?) {
         d.leave_heads();
     }
     if let Some(have) = &have {
@@ -974,11 +979,11 @@ pub fn describe_stacked(c: &ModelConfig) -> Result<Described> {
 /// The description of a config.json parsed once, in the stored form of the checkpoint whose tensor names are `have` where its config does not say how it
 /// stores them: the Qwen3.5 layout's routed experts are one tensor an expert's matrix (as its earlier releases are saved) unless the checkpoint holds each
 /// layer's experts as two stacked tensors (`mlp.experts.gate_up_proj`, `mlp.experts.down_proj`: the form transformers keeps them in, and the one
-/// Qwen3.8-2.4T-A95B is released in). With no `have`, the form the config alone gives. A draft head of the joined form that the config counts and the
+/// Qwen3.8-2.4T-A95B is released in). With no `have`, the form the config alone gives. A draft head that the config counts and the
 /// checkpoint does not hold (a release's text model saved without it) is left out: the model is described all the same.
 pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
     let mut d = described_as(c, have)?;
-    if have.is_some_and(|h| d.joined_head() && !d.holds_head(h)) {
+    if have.is_some_and(|h| d.own_head() && !d.holds_head(h)) {
         d.leave_heads();
     }
     Ok(d)
@@ -1191,6 +1196,20 @@ fn finish(k: &Keys, desc: ModelDesc, cv: &Convention, prefix: &str, blocks: Vec<
     })
 }
 
+/// The class of a plain dense type's config that is the release's own code and by its name does not read or give what the type's does: `architectures` names it,
+/// the config's `auto_map` maps to it, and it says both ways (`Bi` before another word, `Bidir`, a masked language model or its training, `ForMaskedLM`,
+/// `ForMNTP`) or a ranking of its own (`ForRanking`). No key of such a config says so. Most classes of a release's own code are the type's own model under
+/// another name (a cut one, a quantized one, a draft model), which is why the name decides and not the `auto_map` alone.
+fn own_class(tc: &Map<String, Value>) -> Option<&str> {
+    let class = tc.get("architectures")?.as_array()?.first()?.as_str()?;
+    let bi = class.match_indices("Bi").any(|(i, _)| class[i + 2..].starts_with(|c: char| c.is_ascii_uppercase()));
+    if !bi && !["Bidir", "ForMaskedLM", "ForMNTP", "ForRanking"].iter().any(|w| class.contains(w)) {
+        return None;
+    }
+    let mapped = tc.get("auto_map")?.as_object()?.values().filter_map(Value::as_str).any(|v| v.rsplit('.').next() == Some(class));
+    mapped.then_some(class)
+}
+
 fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     llama_in(tc, prefix, mt, tied_top, &names::HF)
 }
@@ -1205,6 +1224,12 @@ fn llama_in(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
 /// (`part::ATTN`), or diffusers' as Cosmos3-Nano's unified checkpoint has them (`part::COSMOS_QK_ATTN`).
 fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, cv: &Convention, attn: names::Roles) -> Result<Described> {
     let k = Keys::new(tc, mt);
+    if let Some(class) = own_class(tc) {
+        return err(format!(
+            "{mt}: the release's class is {class}, code of its own (the config's auto_map), which is not run here: by its name it reads its input both ways or \
+             ranks in a way of its own, and run as a plain {mt} model it would give other results than the release"
+        ));
+    }
     let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
     // (Qwen3-VL's text model, Alpamayo 2 Super's: where the config says none, its class's head of 128 and base of 500,000, which its readers take)
     let qwen3_vl = mt == "qwen3_vl_text";
@@ -14069,8 +14094,8 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         embed: Embed { scale: 1.0, norm: Some(bare), streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
-        // (the release's head is bf16: its product, the output multiplier's product and the soft-cap's three operations each rounded, as muse_ref.rs and the
-        // engine's `lists::SCALE_SOFT_CAP` compute them)
+        // (the release's head is bf16: its product, the output multiplier's product and the soft-cap's three operations each rounded, as muse_ref.rs
+        // computes them)
         head: Head {
             tied,
             softcap: Some(softcap),

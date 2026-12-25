@@ -55,7 +55,7 @@ enum Cmd {
     /// The last pass's head on its last rows (each row's greedy token and logit; its logits where asked).
     HeadOut {
         rows: usize,
-        words: bool,
+        whole: bool,
     },
     Rewind(usize),
     /// The drafting stage's head again on a round's kept rows.
@@ -230,7 +230,7 @@ impl Split {
                             }
                             Cmd::Verify { tokens, at, mut io } => Out::Rows(e.verify_rows(&tokens, at, &mut io, tokens.len()).map(|_| io)),
                             Cmd::Drafts { last, given } => Out::Tokens(e.stage_drafts(last, given.as_deref())),
-                            Cmd::HeadOut { rows, words } => Out::Head(e.head_out(rows, words)),
+                            Cmd::HeadOut { rows, whole } => Out::Head(e.head_out(rows, whole)),
                             Cmd::Rewind(keep) => Out::Done(e.rewind(keep)),
                             Cmd::HeadAgain { at, kept, next } => Out::Done(e.stage_head_again(at, kept, &next)),
                             Cmd::Drafting => Out::Flag(e.drafts_with_head()),
@@ -460,8 +460,8 @@ impl Split {
     }
 
     /// The last pass's head on its last `rows` rows (the last stage's `Dyn::head_out`): each row's greedy token and logit, and where `words` the rows' logits.
-    pub fn head_out(&self, rows: usize, words: bool) -> Result<HeadOut> {
-        match self.ask(self.w.len() - 1, Cmd::HeadOut { rows, words })? {
+    pub fn head_out(&self, rows: usize, whole: bool) -> Result<HeadOut> {
+        match self.ask(self.w.len() - 1, Cmd::HeadOut { rows, whole })? {
             Out::Head(r) => r,
             _ => Err(gone()),
         }
@@ -2115,9 +2115,9 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                 },
                 // (the gated residuals' streams, Qwen4's: the whole model, its experts in the expert cache the plan gives where its GPU does not hold them)
                 Lowering::GatedStreams => OneGpu {
-                    load: |dir, m, l| super::qwen4x::stage_held(dir, m, &l.o, l.caching(), l.saved),
+                    load: |dir, m, l| super::qwen4x::stage_held(dir, m, &l.o, l.caching(), l.saved, l.head),
                     drafts: false,
-                    heads: false,
+                    heads: true,
                     kept: KeptIn::Cache,
                     need_words: false,
                 },
@@ -2180,14 +2180,15 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
 }
 
 /// The draft head of the model `d` describes, lowered beside it as its one-GPU loader lowers it (`OneGpu::heads`), for sequences of up to `max_pos` positions: its rings are what a plan that loads it
-/// counts of a token. None where the description names no head of the joined form, or its loader takes none.
+/// counts of a token. None where the description names no head of its own, or its loader takes none.
 pub fn lowered_head(d: &crate::runtime::describe::Described, max_pos: usize) -> Result<Option<ModelDesc>> {
     use super::lower;
-    if !d.joined_head() || one_gpu_own(d).is_some() {
+    if !d.own_head() || one_gpu_own(d).is_some() {
         return Ok(None);
     }
     let blocks = |d: &crate::runtime::describe::Described| d.desc.blocks.len();
     Ok(match lowering(d)? {
+        Lowering::GatedStreams => Some(lower::draft_head(d, Vec::new(), max_pos, lower::qwen4x)?),
         Lowering::Mamba2 => Some(lower::draft_head(d, Vec::new(), max_pos, |d, eos, p| lower::nemotron(d, eos, p, &Stage::whole(blocks(d))))?),
         Lowering::GatedDelta => Some(lower::draft_head(d, Vec::new(), max_pos, |d, eos, p| lower::qwen35(d, eos, p, &Stage::whole(blocks(d) / 2)))?),
         _ => None,

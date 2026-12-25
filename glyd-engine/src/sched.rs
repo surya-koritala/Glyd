@@ -433,6 +433,11 @@ pub trait ModelStep {
             _ => Ok(()),
         }
     }
+    /// Whether a layer group reads through a sliding window: a request goes on from a conversation by the last window of it, whole or not at all, and the host tier keeps whole conversations then
+    /// (`HostTier::whole`).
+    fn slides(&self) -> bool {
+        false
+    }
     /// What the step's host blocks are, said so that a file of them is restored only by a step whose blocks are the same: its fingerprint of their form (its
     /// description, its rings' groups and forms, its 12-bit tables, its states' sizes) where it makes one, else their size. None: it makes none.
     fn host_form(&self) -> Option<String> {
@@ -763,6 +768,10 @@ pub trait ModelStep {
     fn head_most(&self) -> usize {
         0
     }
+    /// Whether that head follows a sequence only while no other runs beside it: its guesses are checked in a pass of the one sequence, and ride beside no other's rows.
+    fn head_alone(&self) -> bool {
+        false
+    }
     /// The draft head's passes after a step that landed: `seqs` the sequences whose rows ran in it, in the order of its rows, each with the tokens after them now that they are chosen. Called once a
     /// step, before the next one and before a sequence that ended gives its room back. The tokens guessed for each, as many as it asks or fewer.
     fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
@@ -960,11 +969,12 @@ enum Sent {
 }
 
 /// A step as it was launched (`Sched::steps`), in the order of its rows: each row that decodes, its sequence and position; each prompt's piece, its sequence, its first position, its
-/// tokens and whether it ends the prompt.
+/// tokens and whether it ends the prompt. `guesses`: the tokens guessed to follow each row's, run beside it.
 #[cfg(feature = "dev")]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StepMade {
     pub rows: Vec<(u64, usize)>,
+    pub guesses: Vec<usize>,
     pub jobs: Vec<(u64, usize, usize, bool)>,
 }
 
@@ -1151,6 +1161,9 @@ impl ModelStep for &mut dyn ModelStep {
     fn host_save(&mut self, keys: &[u128]) -> Result<()> {
         (**self).host_save(keys)
     }
+    fn slides(&self) -> bool {
+        (**self).slides()
+    }
     fn host_form(&self) -> Option<String> {
         (**self).host_form()
     }
@@ -1317,6 +1330,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn head_most(&self) -> usize {
         (**self).head_most()
+    }
+    fn head_alone(&self) -> bool {
+        (**self).head_alone()
     }
     fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
         (**self).follow(seqs)
@@ -1543,6 +1559,8 @@ struct Seq {
     starts: crate::ahead::Starts,
     /// The tokens from its first whose blocks may be named and whose start a request may share: all of them, or with exact replies its prompt's (`prompt`).
     nameable: usize,
+    /// When it was let in, by the host store's clock: the use its blocks have (`Named::used`). 0 where the store has no place for them (`Sched::host_used`).
+    used: u64,
     /// When a step first found no GPU memory while it ran (`Sched::squeeze`): it waits for memory until MEMORY_PATIENCE after it.
     short: Option<std::time::Instant>,
     /// When it was last sent back for room (`Sched::preempt`), until its next token is sent (`Stats::paused`).
@@ -2044,13 +2062,17 @@ pub struct Sched<B: ModelStep> {
     loading: Vec<Seq>,
     /// How a sequence sent back for room gives its cache up.
     swap: SwapMode,
+    /// A check's: every copy back is waited for where it would be asked after (`join_loaded`), so that the same requests take the same steps each time.
+    #[cfg(feature = "dev")]
+    pub(crate) copies_waited: bool,
     next_id: u64,
     eos: Vec<i64>,
     pub stats: Stats,
     /// Events for the requests, sent in batches by a thread of their own.
     pending: Vec<(Sender<Ev>, Ev)>,
     emit: Sender<Vec<(Sender<Ev>, Ev)>>,
-    /// GLYD_ENGINE_TRACE_SCHED: a line to stderr for every step taken back and every request ended for it (to see why), and for every prompt pass.
+    /// GLYD_ENGINE_TRACE_SCHED: a line to stderr for every step taken back and every request ended for it (to see why), and for every prompt pass. It changes nothing but the
+    /// host's time: a line's printing counts as the host's part of a step, so that steps of less than a millisecond are launched ahead of each other where they would not be without the lines.
     #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     trace: bool,
     /// The tokens of the last prompt pass, and the rounds in a row that gave their decode step up for the prompts that came in (see `tick`).
@@ -2083,6 +2105,8 @@ pub struct Sched<B: ModelStep> {
     pub(crate) steps: Option<Vec<StepMade>>,
     /// A check's record of every token chosen, with its sample's logit, by sequence (`recording`): two runs compared logit for logit.
     pub chosen: Option<Vec<(u64, u32, f32)>>,
+    /// Beside `chosen`, the tokens it has not: by sequence, how many came of guessing rounds of a sequence's own (`draft_step`), which give tokens and no logits.
+    pub chosen_apart: std::collections::BTreeMap<u64, usize>,
     /// A check's record of what the draft head guessed and the tokens it followed (`recording`).
     pub guessed: Option<Vec<(Vec<u32>, Vec<u32>)>>,
     /// A check's record of the whole row of logits each token was chosen from, by sequence, with the routers' choices of that row where the step keeps them
@@ -2119,8 +2143,12 @@ pub struct Sched<B: ModelStep> {
     trial: Trial,
     /// The last landing of a step of rows that decode alone, and whether the head read its rows: the time from it to the next one's is a round's.
     round_from: Option<(std::time::Instant, bool)>,
+    /// The time of the draft head's pass after the last step that landed (0: none ran), which is in the round of the step to come.
+    passed: u64,
     /// For checks: no guess while a prompt waits or is read (`Sched::heads_wait`).
     heads_wait: bool,
+    /// For checks: the draft head costs nothing (`Sched::heads_cost_nothing`).
+    heads_free: bool,
     /// The times of the steps of rows that decode, by their rows: what a draft's row costs.
     pace: crate::draft::Pace,
     /// The host's part of a step and the time of the passes that hold prompts, by which the next step is planned while one runs (`spare`, `guessable`); when the last step
@@ -2239,6 +2267,9 @@ struct HostTier {
     /// longer finds the name (`ModelStep::take_removed`), or, where the step still owes the block's copy then (`ModelStep::host_owes`), when it comes (`late`).
     named: std::collections::HashMap<u128, Named>,
     late: std::collections::HashMap<u128, Named>,
+    /// The store is ordered by whole conversations, the one asked for longest ago first (`Sched::host_used`): on a model a layer group of which slides (`ModelStep::slides`), where a conversation
+    /// without its last blocks is found no more. On the others every part of a conversation's start is found, and the store takes the deepest blocks of all that was kept between two copies back.
+    whole: bool,
     /// When the rates are measured again, where copies back are declined for their price (`Sched::price_again`).
     again: crate::kv_host::Again,
 }
@@ -2248,6 +2279,9 @@ struct Named {
     parent: Option<u128>,
     reply: bool,
     toks: [u32; PAGE],
+    /// How many blocks come before it, and when a request last asked for a conversation that goes over it (`HostPages::clock`): what the store orders it by, however long after that its copy comes.
+    depth: u32,
+    used: u64,
 }
 
 /// A scheduler that goes (a check's between its runs, a server's at its end) has the copies of its sequences off the GPU finished and their images let go
@@ -2306,6 +2340,8 @@ impl<B: ModelStep> Sched<B> {
             active: Vec::new(),
             loading: Vec::new(),
             // (a development build's GLYD_ENGINE_SWAP: 0 recompute only, as before; 1 swap wherever the step can)
+            #[cfg(feature = "dev")]
+            copies_waited: false,
             swap: match crate::tune!("GLYD_ENGINE_SWAP").as_deref() {
                 Some("0") => SwapMode::Never,
                 Some("1") => SwapMode::Always,
@@ -2327,6 +2363,7 @@ impl<B: ModelStep> Sched<B> {
             #[cfg(feature = "dev")]
             steps: None,
             chosen: None,
+            chosen_apart: Default::default(),
             guessed: None,
             known: Vec::new(),
             rows: None,
@@ -2347,7 +2384,9 @@ impl<B: ModelStep> Sched<B> {
             worth: Default::default(),
             trial: Trial::default(),
             round_from: None,
+            passed: 0,
             heads_wait: false,
+            heads_free: false,
             pace: if heads > 0 { crate::draft::Pace::of_heads() } else { Default::default() },
             ahead: Default::default(),
             landed: None,
@@ -2438,8 +2477,9 @@ impl<B: ModelStep> Sched<B> {
                     self.be.host_spill(limit);
                 }
                 self.store.set_named_limit(limit);
+                let whole = slots && self.be.slides();
                 let again = crate::kv_host::Again::new(std::time::Instant::now());
-                self.host = Some(HostTier { bytes, rates: Default::default(), named: Default::default(), late: Default::default(), again });
+                self.host = Some(HostTier { bytes, rates: Default::default(), named: Default::default(), late: Default::default(), whole, again });
                 g.limit.store(limit, Relaxed);
                 // (the rates measured as the tier was turned on are told before the first round)
                 if let Some(c) = self.be.host_copies() {
@@ -2481,7 +2521,7 @@ impl<B: ModelStep> Sched<B> {
     pub fn heads_learnt(&self, users: usize) -> String {
         let ms = |t: Option<f32>| t.map_or("no".to_string(), |t| format!("{:.2} ms", t / 1e6));
         let sizes: Vec<String> = [1, 2, 3].map(|k| ms(self.pace.seen(k * users))).to_vec();
-        let on = if self.worth.on() { "followed" } else { "left" };
+        let on = if self.worth.on(users) { "followed" } else { "left" };
         format!("a plain round {}, a step of 1, 2 and 3 rows a user {}, the head {on} at the end", ms(self.worth.plain(users, &self.pace)), sizes.join(", "))
     }
 
@@ -2489,6 +2529,14 @@ impl<B: ModelStep> Sched<B> {
     #[cfg(feature = "dev")]
     pub fn heads_wait(&mut self, on: bool) {
         self.heads_wait = on;
+    }
+
+    /// For checks: the choice of a draft head's guesses as if its passes and the rows of its guesses took no time, so that a small random model's run does not say by the machine's speed how many
+    /// guesses ride and whether the head is left. Plain steps are still timed beside it, after as many rounds as ever.
+    #[cfg(feature = "dev")]
+    pub fn heads_cost_nothing(&mut self) {
+        self.heads_free = true;
+        (self.pace, self.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
     }
 
     /// The sequences that go on as one of `texts` does (a prompt and its reply) guessed from that text (`draft::known`), and as ever again where `texts` is empty: for checks,
@@ -2575,7 +2623,12 @@ impl<B: ModelStep> Sched<B> {
 
     /// Whether a draft head follows a sequence that runs, and reads its rows as each step lands: the step after waits for it, and is not launched ahead. Not while plain steps are timed (`trial`).
     fn followed(&self) -> bool {
-        self.heads > 0 && !self.trial.on() && self.active.iter().any(|s| s.silent < SILENT)
+        self.heads > 0 && !self.trial.on() && self.head_reads() && self.active.iter().any(|s| s.silent < SILENT)
+    }
+
+    /// Whether the draft head follows any of the sequences as they are now: all, or the one that runs alone (`ModelStep::head_alone`).
+    fn head_reads(&self) -> bool {
+        self.active.len() == 1 || !self.be.head_alone()
     }
 
     /// The time of a step of `rows` rows that decode, by those that ran so: a plain one's beside a draft head that follows none.
@@ -3075,9 +3128,10 @@ impl<B: ModelStep> Sched<B> {
             trust: Default::default(),
             ahead: Default::default(),
             kept: Default::default(),
-            silent: if self.worth.on() { 0 } else { SILENT },
+            silent: if self.worth.on((self.active.len() + self.loading.len() + self.waiting.len() + 1).min(self.users)) { 0 } else { SILENT },
             starts: Default::default(),
             nameable: if self.exact { prompt_len } else { usize::MAX },
+            used: 0,
             id: self.next_id,
             out: s.out,
             abort: s.abort,
@@ -4044,9 +4098,13 @@ impl<B: ModelStep> Sched<B> {
 
     /// The sequences whose copy back from the host is done (`ModelStep::swap_ready`) join the running ones, in the order they came back; with `wait`, the first is waited for.
     fn join_loaded(&mut self, wait: bool) -> Result<()> {
+        #[cfg(feature = "dev")]
+        let every = self.copies_waited;
+        #[cfg(not(feature = "dev"))]
+        let every = false;
         let mut i = 0;
         while i < self.loading.len() {
-            if self.be.swap_ready(self.loading[i].pages[0], wait && i == 0, &mut self.store)? {
+            if self.be.swap_ready(self.loading[i].pages[0], every || wait && i == 0, &mut self.store)? {
                 let s = self.loading.remove(i);
                 self.active.push(s);
             } else {
@@ -4447,15 +4505,24 @@ impl<B: ModelStep> Sched<B> {
         let Some(h) = self.host.as_mut().filter(|_| self.free.is_some()) else { return };
         for (key, block) in self.be.host_spilled() {
             let late = h.late.remove(&key);
+            // (one it knows no name of any more: as a prompt's first, used now)
+            let (parent, reply, depth, used, tokens) = match h.named.get(&key).or(late.as_ref()) {
+                Some(m) => (m.parent, m.reply, m.depth, m.used, m.toks.to_vec()),
+                None => (None, false, 0, self.store.clock(), Vec::new()),
+            };
             if self.store.contains(key) && !self.store.lacks_states(key, &block) {
-                self.store.touch(key);
+                match h.whole {
+                    true => self.store.used(&[key], used),
+                    false => self.store.touch(key),
+                }
                 continue;
             }
-            let meta = h.named.get(&key).or(late.as_ref());
-            let (parent, part) = meta
-                .map_or((None, crate::kv_host::Part::Prompt), |m| (m.parent, if m.reply { crate::kv_host::Part::Reply } else { crate::kv_host::Part::Prompt }));
-            let tokens = meta.map_or_else(Vec::new, |m| m.toks.to_vec());
-            if self.store.put(key, parent, part, block).unwrap_or(false) && self.rt.kv_events.is_some() {
+            let part = if reply { crate::kv_host::Part::Reply } else { crate::kv_host::Part::Prompt };
+            let kept = match h.whole {
+                true => self.store.put_used(key, parent, part, block, used, depth),
+                false => self.store.put(key, parent, part, block),
+            };
+            if kept.unwrap_or(false) && self.rt.kv_events.is_some() {
                 self.kv_out.push(crate::kv_events::Event::Stored { blocks: vec![key], parent, tokens, medium: crate::kv_events::Medium::Cpu });
             }
         }
@@ -4463,6 +4530,30 @@ impl<B: ModelStep> Sched<B> {
         if h.late.len() > self.be.host_copies().map_or(0, |c| c.owed) {
             h.late.retain(|k, _| self.be.host_owes(*k));
         }
+    }
+
+    /// A request for the conversation whose start is named `keys` was let in, and goes on from the first `held` of them: the last use, on the store's clock, of every block of that start, those the
+    /// store holds and those the step does (their copies come later), whether the request goes on from the GPU's blocks, from the store's or from none. Eviction then takes the conversation asked
+    /// for longest ago, and all of it before any of the next. That use, which the blocks named for the request have. 0, before every use, where the full store has no place for the conversation
+    /// (`HostPages::let_in`): nothing it adds takes the place of what the store holds. Nothing where the store is not ordered so (`HostTier::whole`).
+    fn host_used(&mut self, keys: &[u128], held: usize) -> u64 {
+        let Some(h) = self.host.as_mut().filter(|h| h.whole) else { return 0 };
+        if !self.store.let_in(keys, held, self.be.snap_every() / PAGE) {
+            return 0;
+        }
+        let now = self.store.clock();
+        self.store.used(keys, now);
+        for k in keys {
+            if let Some(n) = h.named.get_mut(k) {
+                n.used = now;
+            }
+        }
+        // (what it goes on from on the GPU and the store has no copy of, refused when it came or let go since: copied again as the step lets it go)
+        let gone: Vec<u128> = keys[..held.min(keys.len())].iter().copied().filter(|&k| !self.store.contains(k) && !self.be.host_owes(k)).collect();
+        if !gone.is_empty() {
+            self.be.host_dropped(&gone);
+        }
+        now
     }
 
     /// The rates copies back are priced at measured again where copies were declined for their price (`kv_host::Again`): between two rounds, at the first where no prompt waits or is read, and in the
@@ -4536,8 +4627,8 @@ impl<B: ModelStep> Sched<B> {
 
     /// The empty slot `slot` given the longest start of `tokens` (whose full blocks are named `keys`) the step finds by name (`adopt`), with the host tier's blocks of
     /// it copied back first where that pays (`host_weigh`, `ModelStep::adopt_host`): the tokens it holds. The blocks copied back are counted as returned, and kept
-    /// named for when the step lets them go again; a copy priced out (`take_slot` counts it) costs the request nothing: the store's blocks are not touched,
-    /// and its prompt runs as with the tier off. Where the step has no room for the copies beside what the kept sequences hold, those give theirs up, the oldest
+    /// named for when the step lets them go again; a copy priced out (`take_slot` counts it) costs the request nothing: its prompt runs as
+    /// with the tier off. Where the step has no room for the copies beside what the kept sequences hold, those give theirs up, the oldest
     /// first, as they do for a prompt's room (`admit_slot`: the prompt's tokens take those blocks whether they are copied back or run again); with none left to
     /// give, the start the step holds by name alone.
     fn adopt_named(&mut self, slot: i32, keys: &[u128], tokens: &[u32]) -> Result<usize> {
@@ -4545,7 +4636,9 @@ impl<B: ModelStep> Sched<B> {
             Some((reach, want, true)) => (reach, want),
             _ => return self.be.adopt(slot, keys),
         };
-        self.store.tick();
+        if self.host.as_ref().is_some_and(|h| !h.whole) {
+            self.store.tick();
+        }
         let names: Vec<u128> = want.iter().map(|&i| keys[i]).collect();
         let got = self.store.take(&names);
         if got.len() != names.len() {
@@ -4578,7 +4671,13 @@ impl<B: ModelStep> Sched<B> {
         let h = self.host.as_mut().expect("on");
         for &i in &want {
             if let Ok(toks) = tokens[i * PAGE..(i + 1) * PAGE].try_into() {
-                h.named.entry(keys[i]).or_insert(Named { parent: i.checked_sub(1).map(|p| keys[p]), reply: false, toks });
+                h.named.entry(keys[i]).or_insert(Named {
+                    parent: i.checked_sub(1).map(|p| keys[p]),
+                    reply: false,
+                    toks,
+                    depth: i as u32,
+                    used: self.store.clock(),
+                });
             }
         }
         Ok(held)
@@ -4650,17 +4749,19 @@ impl<B: ModelStep> Sched<B> {
             self.waiting[k].head_names = Some(v);
         }
         let keys = self.waiting[k].head_names.clone().unwrap_or_default();
-        if self.host.is_some() && !keys.is_empty() {
+        if let Some(whole) = self.host.as_ref().map(|h| h.whole) {
             // (the blocks of this start the step let go and has not copied to the host yet: copied now, so that the store is asked for what it will hold)
-            self.be.host_settle(&keys)?;
-            self.host_keep();
+            if !keys.is_empty() {
+                self.be.host_settle(&keys)?;
+                self.host_keep();
+            }
+            // (a use of the store of its own, whatever comes of it)
+            if whole {
+                self.store.tick();
+            }
         }
         let held_by = if self.waiting[k].scored.is_some() { Vec::new() } else { self.waiting[k].tokens.clone() };
         let Some((slot, held)) = self.take_slot(&held_by, self.waiting[k].salt, &keys)? else { return Ok(false) };
-        if self.host.is_some() {
-            // (what the prompt goes on from is in use, the host tier's copy of it too)
-            self.store.found_on_gpu(&keys[..keys.len().min(held / PAGE)]);
-        }
         let lost = self.be.window_lost(slot, &keys, held);
         // (room for the whole prompt and a token after it now: an admitted prompt runs; where there is none the kept sequences give theirs up, the oldest first, then it waits for
         // the running ones, and with nothing running it never fits)
@@ -4719,6 +4820,8 @@ impl<B: ModelStep> Sched<B> {
         self.stats.window_lost += (lost > 0) as u64;
         self.stats.window_lost_tokens += lost as u64;
         if first {
+            // (one sent back for room asks for nothing new)
+            s.used = self.host_used(&keys, held / PAGE);
             self.let_in(&s, s.tokens.len().saturating_sub(held));
         }
         if switch {
@@ -5158,7 +5261,14 @@ impl<B: ModelStep> Sched<B> {
                         let b = first + j;
                         let toks: [u32; PAGE] = s.tokens[b * PAGE..(b + 1) * PAGE].try_into().expect("a block's tokens");
                         let parent = if j == 0 { parent } else { Some(keys[j - 1]) };
-                        h.named.entry(k).or_insert(Named { parent, reply: (b + 1) * PAGE > s.prompt, toks });
+                        let used = s.used;
+                        h.named.entry(k).and_modify(|n| n.used = n.used.max(used)).or_insert(Named {
+                            parent,
+                            reply: (b + 1) * PAGE > s.prompt,
+                            toks,
+                            depth: b as u32,
+                            used,
+                        });
                     }
                 }
                 be.name(slot, first, &keys)?;
@@ -5501,6 +5611,14 @@ impl<B: ModelStep> Sched<B> {
         let t = std::time::Instant::now();
         let t0 = crate::monitor::clock();
         self.be.procs(procs);
+        #[cfg(feature = "dev")]
+        if let Some(steps) = self.steps.as_mut() {
+            steps.push(StepMade {
+                rows: Vec::new(),
+                guesses: Vec::new(),
+                jobs: picks.iter().zip(&jobs).map(|(p, j)| (p.0, j.start, j.tokens.len(), j.last)).collect(),
+            });
+        }
         let samples = self.be.launch(&[], &jobs).and_then(|l| self.be.finish(l))?.1;
         if self.trace {
             eprintln!(
@@ -5599,8 +5717,9 @@ impl<B: ModelStep> Sched<B> {
         let Some(i) = at(&self.active, id) else { return Ok(false) };
         let (end, len) = (done + n, self.active[i].tokens.len());
         let procs = if end == len { vec![self.active[i].sampler.proc()] } else { Vec::new() };
-        // (a draft head reads this pass's rows as any prompt's, for its keys to have no holes; and the time to the next step's landing is not a round's)
-        self.tell_following(if self.heads > 0 && self.active[i].silent < SILENT { Following::Landed } else { Following::Not });
+        // (a draft head that follows this sequence reads the pass's rows as any prompt's, for its keys to have no holes; and the time to the next step's landing is not a round's)
+        let read = self.heads > 0 && self.head_reads();
+        self.tell_following(if read && self.active[i].silent < SILENT { Following::Landed } else { Following::Not });
         self.round_from = None;
         let s = &self.active[i];
         let job = PrefillJob { pages: &s.pages, start: done, tokens: &s.tokens[done..end], last: end == len };
@@ -5652,7 +5771,7 @@ impl<B: ModelStep> Sched<B> {
             let (tok, lp) = self.pick(i, sample, 0)?;
             ended = self.accept(i, tok, lp).map(|f| (id, f));
         }
-        if self.heads > 0 {
+        if read {
             self.follow(&[(id, done)], ended.as_slice(), false)?;
         }
         if let (Some((_, f)), Some(i)) = (ended, at(&self.active, id)) {
@@ -5908,7 +6027,9 @@ impl<B: ModelStep> Sched<B> {
         // (the tokens a reply may still have after its row's own, and its context)
         let most = |s: &Seq| s.reply.max_new.saturating_sub(s.generated + 1).min(window.saturating_sub(s.tokens.len() + 1));
         if self.heads > 0 {
-            let of = |r: &Riding| self.active.iter().find(|s| s.id == r.id).map_or(0, |s| r.guess.toks.len().min(most(s)));
+            // (where the guesses leave no states after each of them, `ModelStep::head_alone`, the step ends at the next boundary the states are kept at, and not past it)
+            let ends = |s: &Seq| if self.be.head_alone() { self.snap_cut(s.done, 1 + self.heads) - 1 } else { usize::MAX };
+            let of = |r: &Riding| self.active.iter().find(|s| s.id == r.id).map_or(0, |s| r.guess.toks.len().min(most(s)).min(ends(s)));
             let runs = crate::draft::even(&rows.iter().map(of).collect::<Vec<_>>(), room);
             rows.iter_mut().zip(runs).for_each(|(r, k)| r.run = k);
             return;
@@ -6015,7 +6136,7 @@ impl<B: ModelStep> Sched<B> {
             self.be.draw_rows(draws);
         }
         let read = |id: u64| at(&self.active, id).is_some_and(|i| self.active[i].silent < SILENT);
-        let how = match self.heads > 0 && plan.rows.iter().map(|r| r.id).chain(picks.iter().map(|p| p.0)).any(read) {
+        let how = match self.heads > 0 && self.head_reads() && plan.rows.iter().map(|r| r.id).chain(picks.iter().map(|p| p.0)).any(read) {
             false => Following::Not,
             true if self.trial.on() => Following::Later,
             true if behind && on_device && plan.rows.iter().any(|r| read(r.id)) => Following::Behind,
@@ -6061,6 +6182,7 @@ impl<B: ModelStep> Sched<B> {
         if let Some(steps) = self.steps.as_mut() {
             steps.push(StepMade {
                 rows: plan.rows.iter().zip(&rows).map(|(r, row)| (r.id, row.pos)).collect(),
+                guesses: rows.iter().map(|row| row.drafts.len()).collect(),
                 jobs: picks.iter().zip(&jobs).map(|(p, j)| (p.0, j.start, j.tokens.len(), j.last)).collect(),
             });
         }
@@ -6079,6 +6201,7 @@ impl<B: ModelStep> Sched<B> {
         // (its own time: from its launch, or from the landing of the step before it where it was launched ahead of that)
         let now = std::time::Instant::now();
         let took = now.duration_since(self.landed.map_or(f.t, |l| l.max(f.t)));
+        let waited = self.landed.is_none_or(|l| f.t >= l);
         self.landed = Some(now);
         let n_rows = f.rows.len();
         if self.trace {
@@ -6103,8 +6226,16 @@ impl<B: ModelStep> Sched<B> {
             0 => self.pace.saw(heads(&f.rows), took),
             n => self.ahead.pass_took(n, took),
         }
+        // (a step no sequence had a guess in says what a plain one takes at the most, whether it is a trial's first or came so by itself)
+        if self.heads > 0 && waited && n_rows > 0 && f.used == 0 && heads(&f.rows) == n_rows {
+            self.worth.saw_waited(n_rows, took, &self.pace);
+        }
         // (a round's whole time, the host's part and the head's passes in it: from the landing before, of a step of the same kind)
         let round = self.round_from.take().filter(|r| r.1 == plain && f.used == 0).map(|r| now.duration_since(r.0).as_nanos() as u64);
+        let passed = std::mem::take(&mut self.passed);
+        if let Some(ns) = round.filter(|_| self.heads > 0 && !plain) {
+            self.heads_pace.waited(ns.saturating_sub(took + passed));
+        }
         if n_rows > 0 {
             self.stats.decode_ns += took;
             self.stats.steps += 1;
@@ -6198,7 +6329,8 @@ impl<B: ModelStep> Sched<B> {
         }
         if self.heads > 0 {
             if let Some(ns) = round.filter(|_| n_rows > 0 && !self.heads_all) {
-                self.weigh(&f.rows, ns, plain, made);
+                // (a check's round takes the time `heads_cost_nothing` says)
+                self.weigh(&f.rows, if self.heads_free { 1_000_000 } else { ns }, plain, made);
             }
             match f.how {
                 Following::Not => {}
@@ -6245,7 +6377,7 @@ impl<B: ModelStep> Sched<B> {
     fn heads_ask(&mut self, ended: &[(u64, Finish)]) -> Vec<(u64, usize)> {
         let window = self.be.window();
         let next: Vec<&Seq> = self.active.iter().filter(|s| !s.prefilling && !ended.iter().any(|e| e.0 == s.id)).collect();
-        if self.heads_wait && (!self.waiting.is_empty() || self.active.iter().any(|s| s.prefilling)) {
+        if !self.head_reads() || self.heads_wait && (!self.waiting.is_empty() || self.active.iter().any(|s| s.prefilling)) {
             return next.iter().map(|s| (s.id, 0)).collect();
         }
         let most = |s: &Seq| match rides(s) && s.silent < SILENT {
@@ -6266,7 +6398,8 @@ impl<B: ModelStep> Sched<B> {
         let prompt: usize = self.active.iter().filter(|s| s.prefilling).map(|s| s.tokens.len().saturating_sub(s.done)).sum();
         let prompt = prompt.min(self.be.chunk().saturating_sub(n));
         let beside = if prompt > 0 { self.ahead.pass(prompt).map_or(0.0, |t| (t - self.pace.of(n)).max(0.0)) } else { 0.0 };
-        let time = |rows: usize, depth: usize| beside + self.pace.of(rows) + self.heads_pace.of(depth, self.pace.of(n));
+        // (the host's part of a round is the same however many guesses it has: where it is long, more of them pay)
+        let time = |rows: usize, depth: usize| beside + self.heads_pace.host() + self.pace.of(rows) + self.heads_pace.of(depth, self.pace.of(n));
         let room = self.be.draft_rows(n, false).saturating_sub(n).min(self.be.chunk().saturating_sub(n));
         let (free, asks) = (crate::draft::ahead(&gains, usize::MAX, time), crate::draft::ahead(&gains, room, time));
         let ids: Vec<u64> = next.iter().map(|s| s.id).collect();
@@ -6345,6 +6478,7 @@ impl<B: ModelStep> Sched<B> {
         let lost = self.be.follow_lost();
         let ns = t.elapsed().as_nanos() as u64;
         self.stats.follow_ns += ns;
+        self.passed = ns;
         if self.trace {
             let rows: usize = seqs.iter().map(|q| q.next.len()).sum();
             let read: usize = seqs.iter().filter(|q| q.next.len() > 1 + self.heads).map(|q| q.next.len()).sum();
@@ -6396,6 +6530,14 @@ impl<B: ModelStep> Sched<B> {
         self.stats.before_ns += tb.elapsed().as_nanos() as u64;
         let t = std::time::Instant::now();
         self.be.procs(procs);
+        #[cfg(feature = "dev")]
+        if let Some(steps) = self.steps.as_mut() {
+            steps.push(StepMade {
+                rows: idx.iter().zip(&rows).map(|(&i, r)| (self.active[i].id, r.pos)).collect(),
+                guesses: rows.iter().map(|r| r.drafts.len()).collect(),
+                jobs: Vec::new(),
+            });
+        }
         let samples = self.be.launch(&rows, &[]).and_then(|l| self.be.finish(l))?.0;
         self.stepped(t.elapsed().as_nanos() as u64, 0, rows.len(), rows.iter().map(|r| r.pos as u64 + 1).sum());
         self.stats.decode_ns += t.elapsed().as_nanos() as u64;
@@ -6448,6 +6590,9 @@ impl<B: ModelStep> Sched<B> {
         for (j, tok) in toks.into_iter().enumerate() {
             self.active[i].done = base + j + 1;
             self.publish(i)?;
+            if self.chosen.is_some() {
+                *self.chosen_apart.entry(self.active[i].id).or_default() += 1;
+            }
             if let Some(f) = self.accept(i, tok, None) {
                 return self.finish(i, f).map(|_| true);
             }
@@ -7658,6 +7803,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// A sequence left alone that is guessed in rounds of its own has tokens without logits: a recording says how many (`chosen_apart`), and with those it keeps (`chosen`) they are the whole
+    /// reply. One that never ran alone has none.
+    #[test]
+    fn a_recording_counts_the_tokens_of_a_round_of_its_own() {
+        let mut f = SlotFake::new(2, 256, 16);
+        (f.drafts, f.one_step, f.batch) = (3, true, 2);
+        let mut s = Sched::new(f, 2).recording(true);
+        let reqs = [(prompt(5, 9), 40usize), (prompt(6, 9), 10)];
+        let rx: Vec<_> = reqs.iter().map(|(p, n)| add(&mut s, p.clone(), *n).0).collect();
+        run(&mut s);
+        for (id, ((p, n), rx)) in (1u64..).zip(reqs.iter().zip(&rx)) {
+            assert_eq!(collect(rx), (reference(p, *n), Finish::Length));
+            let (kept, apart) = (s.chosen.iter().flatten().filter(|c| c.0 == id).count(), s.chosen_apart.get(&id).copied().unwrap_or(0));
+            assert_eq!((kept + apart, apart > 0, kept > 0), (*n, id == 1, true), "sequence {id}: {kept} with a logit, {apart} without");
+        }
+    }
+
     /// A scheduler recording rows keeps, beside every token chosen, the row of logits it was chosen from, by sequence (`rows`: a check's comparison at a bound), and lands
     /// each step before it launches the next, asked to launch ahead or not (the fake step refuses a row read after a later step was launched over it).
     #[test]
@@ -7897,6 +8059,95 @@ pub(crate) mod tests {
         }
     }
 
+    /// A draft head that follows only the sequence that runs alone (`ModelStep::head_alone`): it reads and guesses while no other runs, makes nothing beside another, not even while that one's prompt is
+    /// read (in passes of its own too, where its log-probabilities are asked), and goes on once the other has left; the replies are those with no guesses. A step with guesses ends at a boundary where the states are kept, and at none past it, so that they are kept
+    /// at the same tokens as with no guesses.
+    #[test]
+    fn a_draft_head_that_follows_one_sequence_makes_nothing_beside_another() {
+        let boundaries = |plain: bool, scored: bool| {
+            let mut f = riding(2, 512, 64, 32);
+            (f.head, f.head_one, f.scores) = (2, true, true);
+            (f.keeps, f.whole_only, f.marking, f.snap_every) = (true, true, true, 32);
+            let mut s = Sched::new(f, 2);
+            s.heads_most(Some(2));
+            let ask = |n: usize, scored: bool| {
+                let params = Params { temperature: 0.0, no_draft: plain, prompt_logprobs: scored.then_some(0), ..Params::default() };
+                Reply { params, ..reply(n) }
+            };
+            let (pa, pb) = (prompt(31, 14), prompt(32, 70));
+            let a = add_reply(&mut s, pa.clone(), ask(200, false));
+            for _ in 0..30 {
+                s.tick().unwrap();
+            }
+            let (alone, read) = (s.stats.drafts[0], s.be.follows.len());
+            let b = add_reply(&mut s, pb.clone(), ask(9, scored));
+            while s.active.len() < 2 {
+                s.tick().unwrap();
+            }
+            // (the step that let it in may have landed one of the first sequence's own before)
+            let beside = (s.stats.drafts[0], s.be.follows.len());
+            assert!(beside.0 <= alone + 1 && beside.1 <= read + 1);
+            while s.active.len() == 2 {
+                assert_eq!((s.stats.drafts[0], s.be.follows.len()), beside, "a round of guesses beside another sequence");
+                s.tick().unwrap();
+            }
+            run(&mut s);
+            assert_eq!((collect(&a), collect(&b)), ((echoed(&pa, 200), Finish::Length), (echoed(&pb, 9), Finish::Length)), "plain {plain}, scored {scored}");
+            assert_eq!(s.be.scored.is_empty(), !scored);
+            let [rounds, drafted, kept] = s.stats.drafts;
+            if plain {
+                assert_eq!([rounds, drafted, kept], [0; 3]);
+            } else {
+                assert!(
+                    alone > 0 && rounds > beside.0 && kept > 0 && kept < drafted,
+                    "{alone} rounds before the other, {rounds} in all, {kept} of {drafted} kept"
+                );
+            }
+            let mut at: Vec<Vec<u32>> = s.be.snaps.values().cloned().collect();
+            at.sort();
+            at
+        };
+        for scored in [false, true] {
+            let (plain, guessed) = (boundaries(true, scored), boundaries(false, scored));
+            assert!(plain.len() >= 200 / 32, "states kept at {} boundaries", plain.len());
+            assert_eq!(guessed, plain, "the states kept at boundaries, scored {scored}");
+        }
+    }
+
+    /// While two sequences run, a draft head that follows only the one that runs alone has no plain steps timed beside it: no trial begins (`Trial`) and it reads no row, whatever a trial would
+    /// be worth by then. A head that follows both is tried again and again in the same rounds.
+    #[test]
+    fn no_plain_steps_are_timed_beside_two_sequences_for_a_head_that_follows_one() {
+        for (one, overlap) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut f = riding(2, 512, 64, 32);
+            (f.head, f.head_one, f.overlap) = (2, one, overlap);
+            let mut s = Sched::new(f, 2).overlapping(overlap);
+            (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
+            let ps = [prompt(41, 14), prompt(42, 30)];
+            let rx: Vec<_> = ps.iter().map(|p| add(&mut s, p.clone(), 200).0).collect();
+            let (mut trials, mut two, mut read, mut was) = (0, 0, 0, false);
+            while !s.idle() {
+                let (both, before) = (s.active.len() == 2, s.be.follows.len());
+                s.tick().unwrap();
+                if both && s.active.len() == 2 {
+                    (two, read) = (two + 1, read + s.be.follows.len() - before);
+                    trials += (s.trial.on() && !was) as usize;
+                }
+                was = s.trial.on();
+                // (plain steps are asked for at every round, and the head is never left)
+                s.worth.due();
+            }
+            for (k, r) in rx.iter().enumerate() {
+                assert_eq!(collect(r), (echoed(&ps[k], 200), Finish::Length), "request {k}, follows one {one}, launched ahead {overlap}");
+            }
+            assert!(two > 50, "{two} rounds of two sequences");
+            match one {
+                true => assert_eq!((trials, read), (0, 0), "launched ahead {overlap}: trials and rows read beside two sequences"),
+                false => assert!(trials > 2 && read > 2, "launched ahead {overlap}: {trials} trials, {read} passes of the head"),
+            }
+        }
+    }
+
     /// A prompt read for its log-probabilities in passes of its own (`score_pass`) is a prompt like any other to a draft head: it reads each row once and in order (the fake holds that), and the
     /// same guesses are kept in the reply and in the conversation's next turn as where nothing was asked of the prompt; at once too, where every second request asks, no request lacks a row.
     #[test]
@@ -8040,8 +8291,8 @@ pub(crate) mod tests {
     }
 
     /// A draft head beside steps launched ahead. A few plain steps are timed first, launched before the ones before them land, and the head reads their rows after the last: every row once and in order.
-    /// A head that falls behind plain steps is left: the sequences that run have plain steps launched ahead from then on, and it reads nothing of a request that comes later. The replies are the ones
-    /// with none, always.
+    /// A head that falls behind plain steps is left: the sequences that run have plain steps launched ahead from then on. A request that then comes alone has it from its prompt on, for it was left with
+    /// four; of four that come later it reads no more once they run in one step. The replies are the ones with none, always.
     #[test]
     fn a_draft_head_that_falls_behind_plain_steps_is_left() {
         for (known, overlap) in [(None, true), (None, false), (Some(1.0), true), (Some(1.0), false), (Some(1e15), true)] {
@@ -8055,19 +8306,31 @@ pub(crate) mod tests {
                 // (rows that cost nothing: by a made-up model's own times its guesses may be worth nothing for so long that the head stops reading)
                 (s.pace, s.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
             }
-            let ps: Vec<Vec<u32>> = (0..5).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+            let ps: Vec<Vec<u32>> = (0..9).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
             let mut rx: Vec<_> = ps[..4].iter().map(|p| add(&mut s, p.clone(), 100).0).collect();
             run(&mut s);
             let read: usize = s.be.follows.iter().sum();
-            rx.push(add(&mut s, ps[4].clone(), 100).0);
-            run(&mut s);
+            let left = [1, 4].map(|users| !s.worth.on(users));
+            // (one that comes alone, then four at once again)
+            let [alone, four] = [4..5, 5..9].map(|some| {
+                let before: usize = s.be.follows.iter().sum();
+                rx.extend(ps[some].iter().map(|p| add(&mut s, p.clone(), 100).0));
+                run(&mut s);
+                s.be.follows.iter().sum::<usize>() - before
+            });
             for (k, r) in rx.iter().enumerate() {
                 assert_eq!(collect(r), (echoed(&ps[k], 100), Finish::Length), "request {k}, a plain round's time {known:?}, launched ahead {overlap}");
             }
             let every: usize = ps[..4].iter().map(|p| p.len() + 99).sum();
             match known {
                 Some(ns) if ns < 2.0 => {
-                    assert!(read < every && s.be.follows.iter().sum::<usize>() == read && !s.worth.on(), "{read} of {every} rows read");
+                    assert!(read < every && left == [false, true], "{read} of {every} rows read, left with one and with four: {left:?}");
+                    // (of the four that come later the first two are the head's until they run in a step of four: their prompts and little more)
+                    let later: usize = ps[5..].iter().map(|p| p.len() + 99).sum();
+                    assert!(
+                        alone >= ps[4].len() && 4 * four < later && !s.worth.on(4),
+                        "{alone} rows read of the request alone, {four} of the {later} of four"
+                    );
                     assert_eq!(s.be.ahead > 100, overlap, "{} steps launched ahead", s.be.ahead);
                 }
                 Some(_) => assert_eq!((read, s.be.ahead), (every, 0)),
@@ -10898,6 +11161,8 @@ pub(crate) mod tests {
         pub measured: usize,
         pub price: Option<(usize, usize)>,
         pub host_gone: Vec<u128>,
+        /// A model with a sliding group (`slides`), as the host tier orders it: this step finds any part of a start all the same.
+        pub sliding: bool,
         /// The decode steps (counted from 1) that find no GPU memory, failing before they write anything.
         pub no_memory: std::ops::Range<usize>,
         /// A test's work as a step of rows with drafts begins, given its first row's place.
@@ -10942,6 +11207,8 @@ pub(crate) mod tests {
         pub overlap: bool,
         pub out: VecDeque<(usize, Samples)>,
         pub heads: Vec<u32>,
+        /// Its draft head follows the sequence that runs alone, and no other (`head_alone`).
+        pub head_one: bool,
         pub launches: usize,
         pub ahead: usize,
         pub abandoned: usize,
@@ -11087,6 +11354,7 @@ pub(crate) mod tests {
                 measured: 0,
                 price: None,
                 host_gone: Vec::new(),
+                sliding: false,
                 no_memory: 0..0,
                 drafting: None,
                 no_room: 0,
@@ -11114,6 +11382,7 @@ pub(crate) mod tests {
                 overlap: false,
                 out: VecDeque::new(),
                 heads: Vec::new(),
+                head_one: false,
                 launches: 0,
                 ahead: 0,
                 abandoned: 0,
@@ -11495,6 +11764,9 @@ pub(crate) mod tests {
         fn head_most(&self) -> usize {
             self.head
         }
+        fn head_alone(&self) -> bool {
+            self.head_one
+        }
         fn following(&mut self, how: Following) {
             self.behind += (how == Following::Behind) as usize;
             self.how = how;
@@ -11510,6 +11782,11 @@ pub(crate) mod tests {
                 let (slot, n) = (q.slot as usize, q.pos + q.next.len());
                 if q.pos == 0 {
                     self.followed[slot].clear();
+                }
+                if self.head_one {
+                    // (the rows run beside others are a hole)
+                    assert_eq!(seqs.len(), 1, "a head that follows one sequence read {} at once", seqs.len());
+                    self.followed[slot].resize(q.pos, u32::MAX);
                 }
                 assert!(self.gaps || self.followed[slot].len() == q.pos, "slot {slot}: the head's rows have a hole or run twice");
                 let held = if self.unread.is_empty() { &self.last_ran } else { &self.unread };
@@ -11847,6 +12124,9 @@ pub(crate) mod tests {
         }
         fn host_dropped(&mut self, keys: &[u128]) {
             self.host_gone.extend_from_slice(keys);
+        }
+        fn slides(&self) -> bool {
+            self.sliding
         }
         fn host_price(&self, _keys: &[u128], _tokens: usize) -> Option<(usize, usize)> {
             self.price
@@ -13290,6 +13570,186 @@ pub(crate) mod tests {
         let st = s.store.stats;
         assert!(st.evicted > 0 && s.be.host_gone.len() as u64 == st.evicted, "{} evicted, {} told", st.evicted, s.be.host_gone.len());
         assert!(s.be.host_gone.iter().all(|k| !s.store.contains(*k)));
+    }
+
+    /// #569: on a model with a sliding group a full host tier lets the conversation asked for longest ago go first, all of it before any of the next, though nothing was copied back from it.
+    #[test]
+    fn a_full_host_tier_lets_the_conversation_asked_for_longest_ago_go_first() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.sliding, f.name_cap) = (true, true, Some(4));
+        // (room for sixteen blocks: the last two conversations, of eight and seven, and the first block of one more)
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(16 * 4 * PAGE as u64);
+        let texts: Vec<Vec<u32>> = [4, 5, 6, 7, 8].iter().enumerate().map(|(k, n)| prompt(k as u32 + 1, n * PAGE + 1)).collect();
+        texts.iter().for_each(|p| assert_eq!(ask_in(&mut s, p, 2, 0).0, reference(p, 2)));
+        ask_in(&mut s, &prompt(9, 5 * PAGE + 1), 2, 0);
+        assert!(s.store.stats.evicted > 0 && s.store.stats.returned == 0, "{:?}", s.store.stats);
+        assert_eq!(texts.iter().map(|p| in_store(&s, p)).collect::<Vec<_>>(), [0, 0, 0, 7, 8]);
+    }
+
+    /// #569: a model without a sliding group has the host tier's order it had before whole conversations were kept on the others: a full store takes the deepest blocks of all that came between two copies
+    /// back, so the beginning of each conversation stays, which its next request finds. After every request the blocks found, and what the store holds of each of the seven; the numbers are those
+    /// that the scheduler gave for these same calls before that change.
+    #[test]
+    fn a_full_host_tier_keeps_the_beginnings_of_all_where_no_group_slides() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.name_cap) = (true, Some(6));
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(16 * 4 * PAGE as u64);
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        let mut talks: Vec<Vec<u32>> = (0..7).map(|k| prompt(k + 1, (2 + k as usize % 4) * PAGE + 1)).collect();
+        let was = "0:0000000 0:0000000 0:2100000 0:2330000 0:2341000 0:2344000 0:2344210 2:2344210 4:2114134 1:2114134 4:2114134 1:2315014 1:2315014 0:0335014 2:0344014 3:0344014 0:0341134 3:1330423 3:3330421 0:3450400 0:3454000 0:3333030 3:3212043";
+        let mut now = Vec::new();
+        for t in [0, 1, 2, 3, 4, 5, 6, 0, 3, 1, 6, 2, 5, 4, 4, 4, 0, 1, 2, 3, 5, 6, 0] {
+            let (r, found) = ask_in(&mut s, &talks[t], 2, 0);
+            assert_eq!(r, reference(&talks[t], 2));
+            let held: String = talks.iter().map(|p| in_store(&s, p).to_string()).collect();
+            now.push(format!("{}:{held}", found as usize / PAGE));
+            // (each goes on: its reply and a new question)
+            talks[t].extend(r.into_iter().chain(prompt(50 + t as u32, 10)));
+        }
+        assert_eq!(now.join(" "), was);
+        let st = &s.store.stats;
+        assert!(st.evicted > 0 && st.returned > 0 && st.refused == 0, "{st:?}");
+    }
+
+    /// #569: a conversation gone on with on the GPU is in use in the host tier too: another that was asked for before it goes first, though the blocks of both leave the GPU together.
+    #[test]
+    fn a_conversation_gone_on_with_on_the_gpu_is_in_use_in_the_host_tier() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.sliding, f.name_cap) = (true, true, Some(8));
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(12 * 4 * PAGE as u64);
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        let talks: Vec<Vec<u32>> = [3, 3, 8, 8, 8].iter().enumerate().map(|(k, n)| prompt(k as u32 + 1, n * PAGE + 1)).collect();
+        for t in [0, 1, 2] {
+            ask_in(&mut s, &talks[t], 2, 0);
+        }
+        // (both come back from the store, then the first is asked for again and found on the GPU)
+        for (t, back) in [(0, 3), (1, 6), (0, 6)] {
+            assert_eq!((ask_in(&mut s, &talks[t], 2, 0).1, s.store.stats.returned), (3 * PAGE as u32, back));
+        }
+        for t in [3, 4] {
+            ask_in(&mut s, &talks[t], 2, 0);
+        }
+        assert_eq!(talks[..4].iter().map(|p| in_store(&s, p)).collect::<Vec<_>>(), [3, 1, 0, 8]);
+    }
+
+    /// #569: a start that many conversations share (a system prompt) is used with each of them: it stays in a full host tier while the oldest of them go, one after the other and each whole. The first
+    /// one asked again then has it back, and nothing of its own.
+    #[test]
+    fn a_start_many_share_stays_in_the_host_tier_while_the_oldest_of_them_go() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.sliding, f.name_cap) = (true, true, Some(8));
+        // (room for the start's three blocks and those of six conversations, two each)
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier((3 + 6 * 2) * 4 * PAGE as u64);
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        let system = prompt(1, 3 * PAGE);
+        let talks: Vec<Vec<u32>> = (0..24).map(|k| [&system[..], &prompt(k + 2, 2 * PAGE + 1)[..]].concat()).collect();
+        for (k, p) in talks.iter().enumerate() {
+            assert_eq!(ask_in(&mut s, p, 2, 0), (reference(p, 2), if k == 0 { 0 } else { 3 * PAGE as u32 }), "conversation {k}");
+        }
+        let held: Vec<usize> = talks.iter().map(|p| in_store(&s, p)).collect();
+        // (the last four's own blocks are on the GPU still)
+        assert_eq!(held, [vec![3; 14], vec![5; 6], vec![3; 4]].concat());
+        assert_eq!(ask_in(&mut s, &talks[0], 2, 0), (reference(&talks[0], 2), 3 * PAGE as u32));
+    }
+
+    /// #569: a full host tier does not stay with what it holds: conversations asked for once each push the older ones out as they come, and one longer than the whole tier does too, of which the
+    /// beginning stays, until others come.
+    #[test]
+    fn a_full_host_tier_takes_what_is_new() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.sliding, f.name_cap) = (true, true, Some(4));
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(9 * 4 * PAGE as u64);
+        let talks: Vec<Vec<u32>> = (1..13).map(|k| prompt(k, 3 * PAGE + 1)).collect();
+        for p in &talks {
+            ask_in(&mut s, p, 2, 0);
+        }
+        let held: Vec<usize> = talks.iter().map(|p| in_store(&s, p)).collect();
+        assert!(held[..7].iter().all(|&n| n == 0) && held[8..11].iter().all(|&n| n > 0) && s.store.stats.refused == 0, "{held:?}");
+        let long = prompt(20, 24 * PAGE + 1);
+        ask_in(&mut s, &long, 2, 0);
+        ask_in(&mut s, &prompt(21, 4 * PAGE + 1), 2, 0);
+        assert!(in_store(&s, &long) == 9 && talks.iter().all(|p| in_store(&s, p) == 0), "{} of the long one", in_store(&s, &long));
+        ask_in(&mut s, &prompt(22, 4 * PAGE + 1), 2, 0);
+        assert_eq!((in_store(&s, &long), in_store(&s, &prompt(21, 4 * PAGE + 1))), (5, 4));
+    }
+
+    /// #569: conversations that take turns, more than the host tier has room for: those it holds are found at every turn, the others have no place there (`kv_host::HostPages::let_in`), and
+    /// every reply is the one it would have been.
+    #[test]
+    fn a_full_host_tier_is_found_when_conversations_take_turns() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.sliding, f.name_cap) = (true, true, Some(8));
+        // (room for some three of the six)
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(24 * 4 * PAGE as u64);
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        let mut talks: Vec<Vec<u32>> = (1..7).map(|k| prompt(k, 96)).collect();
+        let mut turns = Vec::new();
+        for _ in 0..4 {
+            let mut found = 0;
+            for t in talks.iter_mut() {
+                let (r, n) = ask_in(&mut s, t, 4, 0);
+                assert_eq!(r, reference(t, 4));
+                found += n;
+                t.extend(r);
+            }
+            turns.push(found);
+        }
+        assert_eq!(turns[0], 0);
+        assert!(turns[1..].iter().all(|n| *n >= 2 * 96), "{turns:?}");
+        assert!(turns[3] >= turns[1], "{turns:?}");
+        // (one without a place that is asked again at once has one, and the step copies again what the store did not take of it)
+        let t = talks.iter().position(|t| in_store(&s, t) == 0).expect("one without a place");
+        s.be.host_gone.clear();
+        for _ in 0..2 {
+            let (r, _) = ask_in(&mut s, &talks[t], 4, 0);
+            talks[t].extend(r);
+        }
+        assert!(s.be.host_gone.len() >= 5, "{} told again", s.be.host_gone.len());
+    }
+
+    /// #569: conversations that come back after a long break to a host tier full of others nobody asks for any more. The first is found at its second question and at its third, also where the GPU
+    /// has let it go in between. One that comes right after it has no place at its first question, is found on the GPU at the next one, and in the tier from then on.
+    #[test]
+    fn a_conversation_that_comes_back_after_a_long_break_is_found_from_its_second_question_on() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.sliding, f.name_cap) = (true, true, Some(12));
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(40 * 4 * PAGE as u64);
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        let mut back: Vec<Vec<u32>> = (1..3).map(|k| prompt(k, 64)).collect();
+        let mut ask = |s: &mut Sched<SlotFake>, t: usize| {
+            let (r, n) = ask_in(s, &back[t], 8, 0);
+            assert_eq!(r, reference(&back[t], 8));
+            // (what it could find: the full blocks of its last question's prompt)
+            let all = n as usize >= back[t].len() / PAGE * PAGE - PAGE;
+            back[t].extend(r.iter().copied().chain(prompt(90 + t as u32, 8)));
+            all
+        };
+        let mut new = 100;
+        let mut others = |s: &mut Sched<SlotFake>, n: u32| {
+            (0..n).for_each(|_| {
+                new += 1;
+                ask_in(s, &prompt(new, 64), 8, 0);
+            });
+        };
+        assert!(!ask(&mut s, 0) && !ask(&mut s, 1));
+        others(&mut s, 40);
+        assert!(s.store.stats.evicted > 0 && s.store.stats.returned == 0);
+        // (three others between two questions: the GPU keeps the names of twelve blocks, two of theirs)
+        assert!(!ask(&mut s, 0));
+        assert!(!ask(&mut s, 1) && ask(&mut s, 1), "the second one: found on the GPU at its next question");
+        others(&mut s, 3);
+        let gpu = s.store.stats.returned;
+        assert!(ask(&mut s, 0));
+        others(&mut s, 3);
+        assert!(ask(&mut s, 1));
+        others(&mut s, 3);
+        assert!(ask(&mut s, 0));
+        assert!(s.store.stats.returned >= gpu + 3 * 4, "from the tier: {:?}", s.store.stats);
+    }
+
+    /// The blocks of `p`'s start the host store of `s` holds one after the other from its first.
+    fn in_store<B: ModelStep>(s: &Sched<B>, p: &[u32]) -> usize {
+        s.store.run(&block_names(block_root(0), &p[..p.len() - 1]))
     }
 
     /// #569: the host tier holds no more than its limit: the conversation's blocks come to it from the end of its chain back, and where three fit, the three that begin it

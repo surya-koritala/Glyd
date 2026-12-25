@@ -63,6 +63,11 @@ pub(crate) use rows::Hold;
 pub(crate) use rows::BATCH_PREFILL_ASKED;
 pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{free_sized, layer_rooms, marks_kept, one_sequence_op, stage_holds, twelve_bit_rings, unplanned, HeadRoom, SeqRoom, StepRoom};
+mod held_rows;
+pub(crate) use held_rows::planned as notes_planned;
+#[cfg(feature = "dev")]
+pub(crate) use held_rows::Done as HeldDone;
+mod logit_rows;
 pub mod lower;
 pub mod lower_comp;
 pub mod mla;
@@ -88,6 +93,7 @@ pub mod tables;
 pub mod tp;
 pub mod tp_cache;
 
+use self::logit_rows::LogitRows;
 use crate::dev::{copy_d2d_async, copy_d2h_async, copy_h2d_async, Buf, Dev, Ev, Graph, Pinned};
 use crate::dynamic::experts::MoeBlock;
 use crate::ffi::{err, Error, Lib, Result};
@@ -1006,7 +1012,7 @@ pub struct ModelDesc {
     pub v4: Option<V4Dims>,
     /// The residual streams' eps and Sinkhorn rounds (`StreamsP::eps`, `sinkhorn_iters`; 0s where none).
     pub hc: (f32, i32),
-    /// The logits times this, before the soft-cap where there is one (Muse Spark's: cap tanh(x mult / cap), each step rounded); 0: none (`head_after`).
+    /// The logits times this, before the soft-cap where there is one (Muse Spark's: cap tanh(x mult / cap)); 0: none.
     pub logit_mult: f32,
     /// The tables read by rows held on the host (src/dynamic/tables.rs: the embedding's matrix, an n-gram block's table), none of them on the GPU.
     pub host: Vec<usize>,
@@ -1017,11 +1023,11 @@ pub struct ModelDesc {
     /// matrix), where its lowering hands them to the loader (the dense lowering's): a matrix the checkpoint holds so is dequantised to bf16 as it is
     /// read (`weights::item_words_as`). Empty for a lowering whose loader reads the checkpoint by its own names.
     pub(crate) stored: crate::formats::Stored,
-    /// The logits' four-part correction (`kinds::Head::correction`, ERNIE's), small tensor fp32 [8]: its ranges then its factors, the bf16 logits
-    /// corrected after the soft-cap (kernels/engine.cu `logit_fix`); None: none.
+    /// The logits' four-part correction (`kinds::Head::correction`, ERNIE's), small tensor fp32 [8]: its ranges then its factors, the logits
+    /// corrected after the soft-cap (kernels/engine.cu `logits_steps_f32`); None: none.
     pub correction: Option<usize>,
     /// The logits scaled a vocabulary entry (`kinds::Head::vocab_scale`, Dory's): the small tensor, fp32 [2 vocab] as `Op::Blend` reads its factors (each
-    /// entry's scale, then zeros: `SmallForm::Chan`), by which the head's bf16 logits are multiplied in place after its product, before its soft-cap
+    /// entry's scale, then zeros: `SmallForm::Chan`), by which the head's logits are multiplied in place after its product, before its soft-cap
     /// (`lists::GATED_ADD`); None: none.
     pub logit_chan: Option<usize>,
     /// The vocabulary entries [from, to) the head never writes (`kinds::Head::masked`): each row's logits of them filled with the bytes of
@@ -1186,29 +1192,6 @@ pub enum SmallForm {
     Rounded,
 }
 
-/// What the head does to the logits after the LM head's product.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum HeadAfter {
-    /// Times the output multiplier, then through the soft-cap where `cap` is above 0 (`lists::SCALE_SOFT_CAP`, each step rounded).
-    Scaled {
-        mult: f32,
-        cap: f32,
-    },
-    /// The soft-cap alone.
-    Capped(f32),
-    Nothing,
-}
-
-/// The head's work after its product for a model of soft-cap `softcap` and output multiplier `mult` (0: none of either): the multiplier wherever the head has
-/// one, the soft-cap with it or alone.
-fn head_after(softcap: f32, mult: f32) -> HeadAfter {
-    match (softcap > 0.0, mult > 0.0) {
-        (_, true) => HeadAfter::Scaled { mult, cap: softcap.max(0.0) },
-        (true, false) => HeadAfter::Capped(softcap),
-        (false, false) => HeadAfter::Nothing,
-    }
-}
-
 /// The layers one GPU runs of a model split across several (`split::Split`): layers `layers.0..layers.1`, the embedding where `first`, the final norm
 /// and the LM head where `last`. One stage of the whole model is the model on one GPU.
 #[derive(Clone, Copy, Debug)]
@@ -1348,8 +1331,8 @@ impl Default for Opts {
     }
 }
 
-/// The head's rows as `Dyn::head_out` reads them: each row's greedy token and its logit, and the rows' logits as bf16 words.
-pub type HeadOut = (Vec<(u32, f32)>, Vec<u16>);
+/// The head's rows as `Dyn::head_out` reads them: each row's greedy token and its logit, and the rows' logits.
+pub type HeadOut = (Vec<(u32, f32)>, Vec<f32>);
 
 /// One mixture-of-experts call as `Dyn::trace_routes` records it: its layer, the experts a row takes (k), its rows' experts ([rows, k]) and its
 /// router's input rows (bf16, [rows, the input's width]).
@@ -1408,7 +1391,7 @@ struct Part {
     /// The tables read by rows held on the host (`ModelDesc::host`, src/dynamic/tables.rs), by matrix.
     host: Vec<(usize, tables::HostTable)>,
     slots: Vec<Buf>,
-    logits: Buf,
+    logits: LogitRows,
     tok: Buf,
     val: Buf,
     /// The stages its layers run as, by a pass's rows (src/dynamic/fuse.rs).
@@ -1446,7 +1429,7 @@ impl Part {
     fn from_loaded(d: ModelDesc, l: Loaded, rows: usize, out: usize) -> Result<Part> {
         // (zeroed: a stage after the first warms its graph up, and hands its slots over, before its own layers have written every one of them)
         let slots: Vec<Buf> = d.widths.iter().map(|&w| Buf::zeroed(w.max(1) * rows * 2)).collect::<Result<_>>()?;
-        let logits = Buf::new(d.vocab * out * 2)?;
+        let logits = LogitRows::new(d.vocab, out)?;
         let (tok, val) = (Buf::zeroed(4 * out)?, Buf::zeroed(4 * out)?);
         let mut small_sc = l.small_sc;
         small_sc.resize_with(l.small.len(), || None);
@@ -2363,8 +2346,8 @@ pub struct Dyn {
     share: f64,
     /// The plan the loader took (`take_plan`): the sequences `serve_rows` holds at most and the bytes of their keys, values and states.
     planned: Option<(usize, u64)>,
-    /// The places the plan makes for the states after a draft head's guesses (`take_places`; None: as many as `places::count` gives).
-    planned_places: Option<usize>,
+    /// The most guesses a step the plan has a draft head make beside recurrent states, and whether their rows are held beside those (`take_guesses`; None: the engine's own rule, `page`).
+    planned_guesses: Option<(usize, bool)>,
     /// Passes of up to this many rows take the decode step's split attention (1, or a drafted round's k + 1: the same kernel, so drafted = plain).
     split_rows: usize,
     pub bytes: usize,
@@ -2397,8 +2380,6 @@ pub struct Dyn {
     kres: residual::KernRes,
     hcp: Buf,
     hc_part: Buf,
-    /// Muse Spark's kernels.
-    kmuse: muse::KernMuse,
     /// The mixture-of-experts kind's: the pairs' rows of experts whose outputs are normed (int32 [chunk, 32]); where a block is hash-routed, the pass's tokens
     /// (int32 [chunk]); where one weighs its activations, the weights of one its second product sums with (fp32 [chunk, k]).
     moe_inv: Buf,
@@ -2453,6 +2434,8 @@ pub struct Dyn {
     named: snaps::Snaps,
     /// Where each sequence's states are while guessed tokens ride in the steps (src/dynamic/places.rs): none for a model without states, or whose drafts do not ride.
     places: places::Places,
+    /// The rows each sequence holds beside its states, where those are written now and then (src/dynamic/held_rows.rs): none where they are written at every step.
+    held: held_rows::Held,
     /// A draft head that follows every sequence of the scheduler's steps (src/dynamic/follow.rs): what it needs of the step that ran last; None where the engine has no such
     /// head or was not made ready for a scheduler. `guess_rows`: the rows of its pass whose guesses are asked for, as `head_rows` are the model's (empty: the pass's last ones).
     follows: Option<follow::Follows>,
@@ -2641,6 +2624,18 @@ fn unverifiable(op: &Op) -> bool {
 /// one after another, each one's state written to a place of its own (src/dynamic/places.rs). The rest are drafted one sequence at a time (`Dyn::verify_rows`), or not.
 pub(super) fn rides(d: &ModelDesc) -> bool {
     std::iter::once(&d.first).chain(d.layers.iter().flatten()).all(op_rides)
+}
+
+/// Whether an operation of the sparse attention whose indexer is mean-pooled takes rows of several sequences, guessed ones among them, as each one's own pass would: a row's raw key and its keys
+/// and values are at its own position; a pool's key is made of raw keys written before it, by the row at the pool's last position; and a row picks among the pools that end before or at its own. So
+/// what a row that is not kept leaves lies past the kept ones, and is written over before any row reads it. Not of weighted pools, nor the indexers that keep masks of a pass's rows.
+fn pools_ride(op: &Op) -> bool {
+    match op {
+        Op::Attn(a) => a.picked && a.kept.is_none() && a.dash.is_none() && a.prompt_kept.is_none(),
+        Op::IdxMean { .. } => true,
+        Op::IdxPick(x) => matches!(x.keys, IdxKeys::Pools(_)) && !x.weighted,
+        _ => false,
+    }
 }
 
 /// `rides` of one operation.
@@ -2909,6 +2904,15 @@ struct Verify {
     ngram: Vec<Option<Buf>>,
     comp: Vec<Option<Buf>>,
     tokens: Vec<u32>,
+}
+
+#[cfg(feature = "dev")]
+impl Verify {
+    /// The bytes of its buffers.
+    fn bytes(&self) -> usize {
+        let kept = [&self.keep, &self.kda, &self.ngram, &self.comp];
+        self.snap.iter().map(|b| b.bytes).sum::<usize>() + kept.iter().flat_map(|v| v.iter().flatten()).map(|b| b.bytes).sum::<usize>()
+    }
 }
 
 /// The bytes of a `Verify`'s buffers for each layer, or each state (`comp`), beside the copy of a sequence's states.
@@ -3561,13 +3565,14 @@ impl Dyn {
         let k35 = Kern35::load(&dev)?;
         let kmamba = KernMamba2::load(&dev)?;
         let kconv = KernShortConv::load(&dev)?;
-        let ka = attn::KernAttn::load(&dev)?;
+        let mut ka = attn::KernAttn::load(&dev)?;
         let skinny = crate::skinny::SkinnyKern::load(&dev)?;
         let ch = o.chunk.max(1);
         let rows_out = draft.as_ref().map_or(1, |x| x.k + 1);
         let ctx = o.ctx.div_ceil(16) * 16;
         let d = &big.d;
         let ops = || d.layers[stage.layers.0..stage.layers.1].iter().flatten();
+        ka.first_rows(ops().filter_map(|op| if let Op::Attn(a) = op { Some((a.d, a.nq)) } else { None }))?;
         let rings_used: std::collections::HashSet<usize> = ops().flat_map(Op::rings).collect();
         let whole = stage.first && stage.last;
         let (mut ring_off, mut ring_cap, mut at, mut at_v) = (Vec::new(), Vec::new(), 0u64, 0u64);
@@ -3654,7 +3659,7 @@ impl Dyn {
         }
         if let Some(lm) = big.mats[d.lm].packed_opt() {
             // (and a block draft head's rows, each a draft's)
-            let rows = draft.as_ref().map_or(rows_out, |x| rows_out.max(x.p.logits.bytes / (2 * x.p.d.vocab.max(1))));
+            let rows = draft.as_ref().map_or(rows_out, |x| rows_out.max(x.p.logits.rows()));
             need = need.max(lib.linear_workspace(lm.pack.is_twelve(), lm.pack.rows, lm.pack.cols, rows as i64)?);
         }
         // (the FP8 matrices' products: every row count a call takes, up to 64; a family's own list, and the matrices held as released, the draft's too)
@@ -3709,7 +3714,7 @@ impl Dyn {
         let round = d.layers.iter().flatten().find_map(|op| if let Op::StreamsPre { round, .. } = *op { Some(round) } else { None });
         let hc_part = Buf::zeroed(round.map_or(Ok(1), |r| residual::part_words(r, ch, d.hidden))? * 4)?;
         let kres = residual::KernRes::load(&dev)?;
-        let (kmuse, moe_inv) = (muse::KernMuse::load(&dev)?, Buf::zeroed(ch * 32 * 4)?);
+        let moe_inv = Buf::zeroed(ch * 32 * 4)?;
         let moes = || d.layers.iter().flatten().filter_map(|op| if let Op::Moe(m) = op { Some(m) } else { None });
         let ngram = d.layers.iter().flatten().any(|op| matches!(op, Op::NgramRows(_)));
         let tok = if moes().any(|m| m.hash.is_some()) || ngram { Some(Buf::zeroed(ch * 4)?) } else { None };
@@ -3842,7 +3847,7 @@ impl Dyn {
             chunk: ch,
             share: 1.0,
             planned: None,
-            planned_places: None,
+            planned_guesses: None,
             ctx,
             split_rows: rows_out,
             bytes,
@@ -3872,7 +3877,6 @@ impl Dyn {
             kres,
             hcp,
             hc_part,
-            kmuse,
             moe_inv,
             tok,
             hosted,
@@ -3899,6 +3903,7 @@ impl Dyn {
             snaps: Vec::new(),
             named: snaps::Snaps::none(),
             places: places::Places::default(),
+            held: held_rows::Held::default(),
             follows: None,
             guess_rows: Vec::new(),
             head_whole: false,
@@ -4028,11 +4033,12 @@ impl Dyn {
     /// `prefill` / `step` (the scheduler's rounds: `ModelStep::make_current`): a look at another GPU on this thread since the last pass leaves this one's work its own.
     pub fn reset(&mut self) -> Result<()> {
         self.dev.make_current()?;
-        self.n = 0;
+        self.set_seq_n(self.seq, 0);
         self.pending = None;
         self.prompt_is(self.seq, None);
         self.head_reset();
         self.places.home(self.seq);
+        self.held.whole(self.seq);
         for b in &self.states {
             b.fill_async(0, self.dev.stream)?;
         }
@@ -4047,18 +4053,13 @@ impl Dyn {
         self.draft.is_some()
     }
 
-    /// The last pass's logits (soft-capped), widened.
+    /// The last pass's logits as the head left them (the last row's).
     pub fn logits(&self) -> Result<Vec<f32>> {
-        Ok(self.logit_words()?.into_iter().map(|w| f32::from_bits((w as u32) << 16)).collect())
-    }
-
-    /// The last pass's logits as the bf16 words the head wrote (the last row's).
-    pub fn logit_words(&self) -> Result<Vec<u16>> {
         self.dev.make_current()?;
         self.dev.sync()?;
-        let mut words = vec![0u16; self.big.d.vocab];
-        self.big.logits.read(0, &mut words)?;
-        Ok(words)
+        let mut row = vec![0f32; self.big.d.vocab];
+        self.big.logits.read(0, &mut row)?;
+        Ok(row)
     }
 
     fn mark(&self, what: &'static str) -> Result<()> {
@@ -4153,6 +4154,10 @@ impl Dyn {
         if crate::hb_dense::recording() {
             self.record_input(w, x, m)?;
         }
+        self.lin_as(w, x, m, y)
+    }
+
+    unsafe fn lin_as(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
         let s = self.dev.stream;
         let p = match w {
             Mat::Packed(p) => p,
@@ -4171,6 +4176,90 @@ impl Dyn {
             return c.gather(s, t, m, sl, y, p.tp_rows);
         }
         own(y)
+    }
+
+    /// `lin` of a head, y [m, rows] of floats: the same products with their sums as they are, not rounded to 16 bits, at which one or two in fifty rows' best token is not the exact
+    /// product's. In launches of `fold::WIDE_ROWS` rows, the step products' most: their kernels alone write floats, and a head has no more rows but in a check.
+    unsafe fn lin_wide(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
+        if crate::hb_dense::recording() {
+            self.record_input(w, x, m)?;
+        }
+        const MOST: usize = crate::fold::WIDE_ROWS as usize;
+        let (rows, cols) = w.whole_shape();
+        for at in (0..m).step_by(MOST) {
+            let (n, xa, ya) = (MOST.min(m - at), x + (at * cols * 2) as u64, y + LogitRows::bytes_of(rows, at) as u64);
+            if !self.wide_rows(w, xa, n, ya)? {
+                // (a product that only rounds, an old layout's: made into the second half of y, then widened from the front, each time as far as nothing still to be read is written)
+                self.lin_as(w, xa, n, ya + (n * rows * 2) as u64)?;
+                let (mut from, values) = (0, n * rows);
+                if !values.is_multiple_of(8) {
+                    return err(format!("a head of {rows} rows whose product only rounds: not a multiple of 8"));
+                }
+                while from < values {
+                    let k = if values - from <= 8 { values - from } else { (values - from) / 16 * 8 };
+                    self.kern.widen(self.dev.stream, ya + (2 * (values + from)) as u64, k, ya + (4 * from) as u64)?;
+                    from += k;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A launch of `lin_wide`; false where the matrix's product only rounds.
+    unsafe fn wide_rows(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<bool> {
+        let (s, ws) = (self.dev.stream, (self.ws.ptr, self.ws.bytes, self.done.ptr));
+        let p = match w {
+            Mat::Packed(p) => p,
+            Mat::Dense(b, rows, cols) => return self.k35.small.run_wide(s, x, *cols as i32, b.ptr, y, m as u32, *rows as i32, *cols as i32).map(|_| true),
+            Mat::F8(f) => return f.linear_wide(x, m, y, ws, s),
+            Mat::Hb(h) => {
+                let k = self.hbd.as_ref().ok_or_else(|| Error("a matrix of codebook rows, and no kernels made for it".into()))?;
+                return k.few_wide(s, h, x, m, y).map(|_| true);
+            }
+        };
+        if p.tp_rows > 0 {
+            let c = tp::comm().ok_or_else(|| Error("a matrix sliced across GPUs, on a thread of no group of them".into()))?;
+            let sl = p.pack.rows as usize;
+            let t = c.temp(s, LogitRows::bytes_of(sl, m))?;
+            // (a float is two of the 16-bit values a gather moves)
+            return Ok(self.wide_packed(p, x, m, t)? && c.gather(s, t, m, 2 * sl, y, 2 * p.tp_rows).map(|_| true)?);
+        }
+        self.wide_packed(p, x, m, y)
+    }
+
+    /// `wide_rows` of a packed matrix as it is (a slice of one: its rows alone), by the kernels `lin_whole` takes for a step's rows; where replies are exact by those `lin_exact`
+    /// gives the rows that decode, a prompt's last row too: a head's row is one token's, whatever pass it ends.
+    unsafe fn wide_packed(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<bool> {
+        let (s, xs, ys) = (self.dev.stream, (p.pack.cols * 2) as u64, LogitRows::bytes_of(p.pack.rows as usize, 1) as u64);
+        if self.even_sums() {
+            let ((ws, bytes), few) = (self.exact_ws()?, self.skinny_takes(p, 1));
+            let most = if few { self.skinny.most() } else { crate::fold::ROW_MOST as usize };
+            for at in (0..m).step_by(most) {
+                let (n, xa, ya) = (most.min(m - at), x + at as u64 * xs, y + at as u64 * ys);
+                if few {
+                    self.skinny.gemv_wide(s, &p.pack, xa, ya, n)?;
+                } else if !crate::fold::row_linear(&p.pack, p.whole_rows(), xa, n as i64, (ya, true), (ws, bytes, self.done.ptr), s)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let few = m <= rows::EXACT_ROWS || self.dec.get() >= m;
+        let own = few && m <= self.exact_rows_most();
+        if few && self.skinny_takes(p, m) && (own || !self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m)) {
+            return self.skinny.gemv_wide(s, &p.pack, x, y, m).map(|_| true);
+        }
+        let most = if own { rows::EXACT_ROWS } else { m };
+        for at in (0..m).step_by(most) {
+            let n = most.min(m - at);
+            // (sixteen rows and fewer of a head whose rows together the few-row product does not take: that product where it takes so many, as `lin_whole` has it)
+            if own && m > n && self.skinny_takes(p, n) {
+                self.skinny.gemv_wide(s, &p.pack, x + at as u64 * xs, y + at as u64 * ys, n)?;
+            } else if !crate::fold::linear_wide(&p.pack, x + at as u64 * xs, n as i64, y + at as u64 * ys, (self.ws.ptr, self.ws.bytes, self.done.ptr), s)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// `lin` of a dense model's matrix at the hummingbird level (src/hbd_mat.rs): the few-token product, in launches of 16 tokens; a prompt's chunk the
@@ -4316,8 +4405,11 @@ impl Dyn {
         if let Some(v) = &self.tok {
             v.write(0, &tokens.iter().map(|&t| t as i32).collect::<Vec<i32>>())?;
         }
-        // (the pass's rows of the tables on the host: the n-gram blocks' staged, the embedding's copied into X; src/dynamic/tables.rs)
-        self.stage_ngram(tokens)?;
+        // (the pass's rows of the tables on the host: the n-gram blocks' staged, the embedding's copied into X; src/dynamic/tables.rs. The copies of blocks to the host's
+        // cache are queued once nothing of that waits for the stream any more, and run while the rows are gathered)
+        self.ngram_last(tokens)?;
+        self.host_beside()?;
+        self.ngram_gather(tokens)?;
         if self.embed_host(tokens)? {
             return Ok(());
         }
@@ -5440,7 +5532,7 @@ impl Dyn {
             &self.guess_rows
         };
         // (a draft head that follows the step reads the state of its every row, those at the pass's end too, which the rows moved there write over)
-        if let Some(f) = self.follows.as_ref().filter(|_| std::ptr::eq(p, &self.big) && moves(rows_moved, n)) {
+        if let Some(f) = self.follows.as_ref().filter(|f| f.reads_moved() && std::ptr::eq(p, &self.big) && moves(rows_moved, n)) {
             f.keep_states(self, n)?;
         }
         for (j, &src) in rows_moved.iter().enumerate().rev() {
@@ -5451,7 +5543,11 @@ impl Dyn {
                 }
             }
         }
-        self.head_at(p, n - head, head, [p.logits.ptr, p.tok.ptr, p.val.ptr])?;
+        let (logits, room) = (p.logits.at(0, head)?, p.tok.bytes.min(p.val.bytes) / 4);
+        if head > room {
+            return err(format!("a head on {head} rows, where its tokens have room for {room}"));
+        }
+        self.head_at(p, n - head, head, [logits, p.tok.ptr, p.val.ptr])?;
         self.mark("head")
     }
 
@@ -5459,11 +5555,25 @@ impl Dyn {
     /// changes no row of the pass's residual, so it runs on other rows of the same pass after it (src/dynamic/score.rs).
     unsafe fn head_at(&self, p: &Part, from: usize, head: usize, out: [u64; 3]) -> Result<()> {
         let (s, [logits, tok, val]) = (self.dev.stream, out);
-        let first = (from * p.d.hidden * 2) as u64;
+        let hl = self.head_rows_in(p, from, head)?;
+        // (a draft head's LM head is the model's)
+        let lm = if !std::ptr::eq(p, &self.big) && matches!(p.d.first, Op::MtpIn { .. }) { &self.big.mats[self.big.d.lm] } else { &p.mats[p.d.lm] };
+        self.lin_wide(lm, hl, head, logits)?;
+        let steps = self.head_steps(p);
+        if !steps.none() {
+            self.kern.logits_steps(s, logits, head, p.d.vocab, 0, &steps)?;
+        }
+        self.kern.argmax_rows(s, logits, p.d.vocab as i32, head as u32, tok, val)
+    }
+
+    /// The rows the LM head multiplies, of the `head` rows of part `p`'s last pass from its row `from` on: the draft model's post projection, and the final norm
+    /// where the description adds it here. No row of the pass's residual changes, so it runs on other rows of the same pass after it (src/dynamic/score.rs).
+    unsafe fn head_rows_in(&self, p: &Part, from: usize, head: usize) -> Result<u64> {
+        let (s, first) = (self.dev.stream, (from * p.d.hidden * 2) as u64);
         if let Some(post) = p.d.post {
             self.lin(&p.mats[post], p.slot(Slot::H) + first, head, p.slot(Slot::Hid))?;
         }
-        let hl = match p.d.final_norm {
+        Ok(match p.d.final_norm {
             Some((w, y, plus1)) => {
                 let (x, y, w, out, rows, hid) =
                     (p.slot(Slot::X) + first, p.slot(y) + first, p.small[w].ptr, p.slot(Slot::Hlast), head as u32, p.d.hidden as i32);
@@ -5475,38 +5585,7 @@ impl Dyn {
                 p.slot(Slot::Hlast)
             }
             None => p.slot(Slot::H) + first,
-        };
-        // (a draft head's LM head is the model's)
-        let lm = if !std::ptr::eq(p, &self.big) && matches!(p.d.first, Op::MtpIn { .. }) { &self.big.mats[self.big.d.lm] } else { &p.mats[p.d.lm] };
-        self.lin(lm, hl, head, logits)?;
-        // (each logit times its vocabulary entry's scale, where the head has them: the product's bf16 logits scaled in place, rounded once)
-        if let Some(c) = p.d.logit_chan {
-            let (f, v) = (p.small[c].ptr, p.d.vocab);
-            self.kres.gate(s, logits, logits, f, f + (v * 4) as u64, head as u32, v as i32)?;
-        }
-        match head_after(p.d.softcap, p.d.logit_mult) {
-            HeadAfter::Scaled { mult, cap } => {
-                let list = if cap > 0.0 { lists::SCALE_SOFT_CAP } else { lists::SCALE };
-                let call = Rows::new(list, 1, (head * p.d.vocab) as i32).num(0, cap).num(1, mult).slot(0, logits, 0);
-                self.kern.rows.run(s, &call)?
-            }
-            HeadAfter::Capped(cap) => self.kern.rows.run(s, &Rows::new(lists::SOFT_CAP, 1, (head * p.d.vocab) as i32).num(0, cap).slot(0, logits, 0))?,
-            HeadAfter::Nothing => {}
-        }
-        // (the logits' four-part correction after the cap, where the head has one)
-        if let Some(c) = p.d.correction {
-            launch!(self.kmuse.fix, [64, 1, 1], [256, 1, 1], s; logits, (head * p.d.vocab) as i32, p.small[c].ptr)?;
-        }
-        // (the entries the head never writes, last: a byte fill of each row's, `kinds::Head::MASKED`)
-        if let Some((from, to)) = p.d.masked {
-            let (from, to) = (from as usize, (to as usize).min(p.d.vocab));
-            for row in 0..head {
-                if from < to {
-                    crate::dev::memset_async(logits + ((row * p.d.vocab + from) * 2) as u64, 0xfe, (to - from) * 2, s)?;
-                }
-            }
-        }
-        self.kern.argmax_rows(s, logits, p.d.vocab as i32, head as u32, tok, val)
+        })
     }
 
     /// What a pass of part `p` on n rows at `pos` makes once for every layer before its operations run: the tables of its rows that decode, each its sequence's
@@ -5887,7 +5966,7 @@ impl Dyn {
             }
             self.dev.sync()?;
         }
-        self.n = start + keep;
+        self.set_seq_n(self.seq, start + keep);
         Ok(())
     }
 
@@ -5970,12 +6049,46 @@ impl Dyn {
         (self.seqs.len(), self.seq)
     }
 
-    /// The states of the sequence in `slot` in its own buffers: copied there, on the stream, where they are in a place of the guessed rows' (src/dynamic/places.rs).
+    /// The states of the sequence in `slot`, after all its tokens, in its own buffers: copied there, on the stream, where they are in a place of the guessed rows'
+    /// (src/dynamic/places.rs); written there where it holds rows beside them (src/dynamic/held_rows.rs).
     pub(super) fn states_home(&mut self, slot: usize) -> Result<()> {
+        if self.held.on() {
+            let own = self.states_in(slot, None)?;
+            self.states_to(slot, self.seq_n(slot), &own)?;
+            self.held.whole(slot);
+        }
         match self.places.home(slot) {
             Some(p) => self.copy_home(slot, p),
             None => Ok(()),
         }
+    }
+
+    /// The states of the sequence in `slot` after its first `upto` tokens, written to the buffers at `to`, queued on the stream: a copy of its states, those run on over the rows it holds up to
+    /// there (src/dynamic/held_rows.rs). Its states and its rows stay as they are, where `to` is not their own buffers.
+    pub(super) fn states_to(&self, slot: usize, upto: usize, to: &[u64]) -> Result<()> {
+        let (from, s) = (self.states_in(slot, self.places.at(slot))?, self.dev.stream);
+        let Some(word) = self.held.up_to(slot, upto)? else {
+            for ((&dst, &src), b) in to.iter().zip(&from).zip(&self.states).filter(|((d, f), _)| d != f) {
+                // SAFETY: the sequence's state and a live buffer of its bytes; the stream orders the copy after the steps that wrote it.
+                unsafe { copy_d2d_async(dst, src, b.bytes, s)? };
+            }
+            return Ok(());
+        };
+        let rings = self.held.rings_of(slot);
+        for op in std::iter::once(&self.big.d.first).chain(self.big.d.layers.iter().flatten()) {
+            // SAFETY: the sequence's state and its ring of the rows the word names, `to` a live buffer of the state's bytes; the stream orders the launch after the steps that wrote them.
+            unsafe {
+                match *op {
+                    Op::GdnDelta { state: i, nk, nv, .. } => self.k35.delta_held_state(s, from[i], rings[i], word, to[i], nk as i32, nv as i32)?,
+                    ref op => {
+                        if let Some((i, c, h)) = held_rows::inputs(op, self.big.d.hidden) {
+                            self.k35.inputs_held_state(s, from[i], rings[i], word, to[i], c, h)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Place `p`'s states copied to the own buffers of the sequence in `slot`, queued on the stream: before the step that writes the place again.
@@ -6038,7 +6151,7 @@ impl Dyn {
             return err(format!("the head on {rows} rows: at most {} (the chunk, and 64)", self.chunk.min(64)));
         }
         self.dev.sync()?;
-        self.big.logits = Buf::new(rows::StepRoom::logits(self.big.d.vocab, rows))?;
+        self.big.logits = LogitRows::new(self.big.d.vocab, rows)?;
         (self.big.tok, self.big.val) = (Buf::zeroed(4 * rows)?, Buf::zeroed(4 * rows)?);
         // (the rows the draws see, a part of the plan's work: made with the head's, not when a request first changes its row)
         let v = self.big.d.vocab;
@@ -6069,9 +6182,9 @@ impl Dyn {
         self.reset()
     }
 
-    /// The last pass's head on its last `rows` rows (`stage_rows`' head): each row's greedy token and its logit, and where `words` the rows' logits as
-    /// bf16 words, row after row.
-    pub fn head_out(&self, rows: usize, words: bool) -> Result<HeadOut> {
+    /// The last pass's head on its last `rows` rows (`stage_rows`' head): each row's greedy token and its logit, and where `whole` the rows' logits,
+    /// row after row.
+    pub fn head_out(&self, rows: usize, whole: bool) -> Result<HeadOut> {
         // (the step's work is queued: the host tier's copies it may make beside it, before the wait, #569)
         self.host_window()?;
         self.dev.sync()?;
@@ -6079,8 +6192,8 @@ impl Dyn {
         self.big.tok.read(0, &mut tok)?;
         self.big.val.read(0, &mut val)?;
         let mut w = Vec::new();
-        if words {
-            w = vec![0u16; rows * self.big.d.vocab];
+        if whole {
+            w = vec![0f32; rows * self.big.d.vocab];
             self.big.logits.read(0, &mut w)?;
         }
         Ok((tok.iter().zip(&val).map(|(&t, &v)| (t as u32, v)).collect(), w))
@@ -6089,7 +6202,7 @@ impl Dyn {
     /// The log-probability of the last pass's `logit` (its largest, as `Sample::logit`).
     pub fn logprob(&self, logit: f32) -> Result<f32> {
         // SAFETY: live buffers; the lse is read after the synchronize.
-        unsafe { self.kern.logsumexp(self.dev.stream, self.big.logits.ptr, self.big.d.vocab as i32, logit, self.lse.ptr)? };
+        unsafe { self.kern.logsumexp(self.dev.stream, self.big.logits.at(0, 1)?, self.big.d.vocab as i32, logit, self.lse.ptr)? };
         self.dev.sync()?;
         let mut l = [0f32; 1];
         self.lse.read(0, &mut l)?;
@@ -6294,23 +6407,24 @@ impl Dyn {
 
     /// Whether the drafter's drafts ride in the scheduler's steps, for as many replies as run at once (`sched::Row::drafts`); else one is drafted while it runs alone.
     /// Where a step's rows are one pass and every operation takes them (`rides`), of drafts looked up in the sequence's own tokens; a model with recurrent states where
-    /// there are places for those after a guessed row (`places`).
+    /// a guessed row is held beside them (`held`) or there are places for those after it (`places`).
     pub fn drafts_several(&self) -> bool {
         self.lookup.as_ref().is_some_and(|l| l.looks_up().is_some())
             && crate::sched::ModelStep::one_step(self)
             && rides(&self.big.d)
-            && (self.states.is_empty() || self.places.len() > 0)
+            && (self.states.is_empty() || self.guessed_most() > 0)
     }
 
     /// Which of this engine's replies are guessed ahead by the drafter it has, or its own draft head. Of a server's engine it is true once its pools are made (`serve_rows`): a model with recurrent states guesses
-    /// beside others only where they left room for the states after a guess (`places`), and one with experts too guesses nothing for a reply alone (`draft_rows`).
+    /// beside others only where they left room for that (`guessed_most`), and one with experts too guesses nothing for a reply alone (`draft_rows`).
     pub fn drafted(&self) -> crate::draft::Drafted {
         // (a draft head that follows its sequences guesses in the steps, `follow.rs`; one that does not, for a reply alone)
-        let headed = self.follows.is_some() && (self.states.is_empty() || self.places.len() > 0);
+        let one = self.follows_one();
+        let headed = self.follows.is_some() && !one && (self.states.is_empty() || self.guessed_most() > 0);
         let several = self.drafts_several() || headed;
         let alone = match self.draft.is_some() && self.follows.is_none() {
             true => true,
-            false => self.drafts_alone() || several && crate::sched::ModelStep::draft_rows(self, 1, false) > 1,
+            false => one || self.drafts_alone() || several && crate::sched::ModelStep::draft_rows(self, 1, false) > 1,
         };
         crate::draft::Drafted::of(self.seqs.len(), alone, several, || match self.seqs.len() {
             // (its recurrent states are not gone back in, and one sequence has no places to keep them in)
@@ -6531,7 +6645,8 @@ impl crate::conv::Gen for Dyn {
             } else {
                 k * (self.kc.bytes + self.vc.bytes) as u64
             },
-            state: k * self.states.iter().map(|b| b.bytes as u64).sum::<u64>(),
+            // (and the rows they hold beside their states, src/dynamic/held_rows.rs)
+            state: k * self.states.iter().map(|b| b.bytes as u64).sum::<u64>() + self.held.room() as u64,
             kv_type: crate::plan::kv_format_of(self.holds_12bit_pages()),
             state_type,
         })
@@ -6915,14 +7030,6 @@ mod tests {
             assert!(small_of(&ck, name, SmallForm::TokenMap(vocab)).is_err(), "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The head's output multiplier is applied wherever the head has one, with the soft-cap or alone; the soft-cap alone where it has none.
-    #[test]
-    fn the_heads_multiplier_is_applied_with_or_without_a_soft_cap() {
-        assert_eq!(head_after(20.0, 0.25), HeadAfter::Scaled { mult: 0.25, cap: 20.0 });
-        assert_eq!(head_after(0.0, 0.25), HeadAfter::Scaled { mult: 0.25, cap: 0.0 });
-        assert_eq!((head_after(30.0, 0.0), head_after(0.0, 0.0)), (HeadAfter::Capped(30.0), HeadAfter::Nothing));
     }
 
     /// A route table as glyd_gpu.cu's `route_for` gives it past 64 rows: the prompt kernel, and from `dec` rows the decoded way (None: never).

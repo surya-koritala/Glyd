@@ -496,8 +496,10 @@ step `overlaps` and every sequence that samples in step N takes a token the step
 step N chose names its head row (`Row::after`, the `Tok::Prev` above); the executor's `step_ids` kernel makes the step's int64 token ids
 from the host's tokens and step N's head (`tok`, the argmax), and the library's `mma_rows` looks the embedding's rows up by them on the GPU,
 bit for bit the rows `unpack` gives. A draw that turns on its own row alone (a temperature, top-k, top-p and min-p: `Params::drawn_by_the_step`) is made by the step
-(`ModelStep::draw_rows`, kernel `draw_rows_bf16`) from the generator's next number (`sampler::Draw`), seed for seed the host's token: the row is counted by its 16-bit
-values, and a place in the draw's order is a value and how many of its tokens come before. A step with any other draw, or that asks for log-probabilities, lands before
+(`ModelStep::draw_rows`, kernel `draw_rows`) from the generator's next number (`sampler::Draw`), seed for seed the host's token: the row's tokens are counted into 256 bins by how
+far below the largest they lie, those of the first bins that hold at most 1,024 tokens are sorted, and the top-k's, the top-p's and the draw's place are read off
+their sums; a place past them is found by narrowing the tokens left, 64 bins at a time. A step's logits are floats from the head's product on: neither the product, nor
+the multiplier, the soft-cap or a correction after it, is rounded to bf16. A step with any other draw, or that asks for log-probabilities, lands before
 the next is launched: its draws are made on the host from what the GPU made of its rows; its candidates (the 64 largest logits a row, `top`) and the total of a draw's weights
 or a row's log-sum-exp (`Sum`) are queued with the step and copied back with its samples (`ModelStep::draws`), so a draw whose cut and
 point lie among the candidates waits for nothing more (one past them asks the GPU for ranges of the row: `sampler::select`). Every step of the scheduler goes through `launch` and `finish` (a model whose
@@ -525,7 +527,9 @@ captured graph where the step is one, the pieces of a pass's prompt rows. The ro
 lane, as the block tables are, so that the step in flight reads what was written for it. Rows that carry drafts are not launched ahead: how many of a step's drafts are kept says
 where the next step's rows start. Each drafted token is a row of the step like any other. A ring is cut back to the kept ones by writing over the rest; a recurrent state cannot be
 cut back, so a drafted row writes the states after it to a place of its own (`dynamic/places.rs`: the rows' state table says where each row reads its states and where it writes them), and
-the place after the last kept row is where the sequence's states are from then on: nothing is copied and nothing is run again. The places are an eighth of the pools' room at most. So the
+the place after the last kept row is where the sequence's states are from then on: nothing is copied and nothing is run again. The places are an eighth of the pools' room at most. Where every
+operation on the states takes notes (the gated delta rule's families), no place is needed: a row leaves its notes in a ring beside its sequence's states, which are written once in several rows and never after a
+guessed one, so a guess that is not kept only sets the sequence's length back, and the next row's notes are written over its own (`dynamic/held_rows.rs`). So the
 scheduler launches ahead while no sequence in flight has a guess worth its rows, and lands the step in flight first where one has
 (`Sched::guessable`; a sequence alone on a model with a draft method of its own, where the method would draft: `ModelStep::would_draft`). A run of guesses begins a step late
 beside a step in flight, so where sequences begin such runs often enough that this costs more than the host's part of a step, every step lands first (`ahead::Ahead`, by what the

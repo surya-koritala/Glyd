@@ -245,7 +245,7 @@ fn a_plan_never_promises_more_tokens_than_its_pool_holds() {
         let covers = vec![16; groups.len()];
         let most: Vec<usize> = keep.iter().map(|&k| p.users * crate::dynamic::seq_blocks(k, p.context, 16)).collect();
         let tables = (p.users * groups.len() * p.context.div_ceil(16) * 4) as u64;
-        let budget = p.kv.saturating_sub(once) as usize;
+        let budget = p.kv.saturating_sub(once);
         let least: Vec<usize> = keep.iter().map(|&k| crate::dynamic::seq_blocks(k, p.context, 16)).collect();
         let blocks = crate::dynamic::pool_blocks(budget, &per, &covers, &keep, &most, &least);
         tables <= reserve_of(0) - (512 << 20)
@@ -714,9 +714,9 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     // (one layer of the model's 64, and the product of its front)
     assert!((lv.weights / 80..lv.weights / 50).contains(&h.weights), "{h:?} beside {}", lv.weights);
     let n = lv.needs(level, users, false, true, 0);
-    // (the whole contexts a plan's pools hold beside every user's states and the places)
+    // (the whole contexts a plan's pools hold beside every user's states and the places or the notes)
     let whole = |p: &LoadPlan, per: u64| {
-        let places = p.head.held().map_or(0, |h| h.places as u64 * h.place);
+        let places = p.head.held().map_or(0, |h| h.places as u64 * h.place) + p.notes;
         ((p.kv - places - users as u64 * n.per_user - n.once.at(ctx)) / (ctx as u64 * per)).min(users as u64)
     };
     let (mut seen, mut before) = ([0; 2], 0);
@@ -767,6 +767,41 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     assert_eq!(LoadPlan { head: Head::None, ..exact }, six("--no-draft"));
 }
 
+/// A server says that it leaves out the draft model of the model's own kind exactly where its plan holds none (`sizing::own_draft_for`), and names how it is loaded; a plan that
+/// holds it, `run` and `--no-draft` say nothing.
+#[test]
+fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
+    let dir = model_dir("draftleft", "gemma-4-12B", &fixture("gemma4_12b_config.json"));
+    let m = format!("{}:wren", dir.display());
+    let own = model_dir("draftleft", "assistant", r#"{"model_type": "gemma4_unified_assistant"}"#);
+    let own = own.to_str().unwrap();
+    let of = |words: &[&str]| {
+        let a = args(&[words, &["--machine", "h100", "--context", "2048"][..]].concat());
+        let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+        (p.users, p.draft > 0, crate::cli::draft_left(&a, &dir))
+    };
+    // (with no number of users a server takes four)
+    for (users, n) in [(None, 4), (Some("1"), 1), (Some("2"), 2), (Some("4"), 4), (Some("16"), 16)] {
+        let mut words = vec!["serve", &m, "--draft", own];
+        words.extend(users.iter().flat_map(|u| ["--users", u]));
+        let (planned, held, said) = of(&words);
+        assert_eq!((planned, held), (n, n == 1));
+        assert_eq!(held, said.is_none(), "{n} users: {said:?}");
+        assert!(said.is_none_or(|s| s.contains(&format!("for {n} users")) && s.contains("--users 1 ")));
+    }
+    assert_eq!(of(&["serve", &m, "--users", "4", "--no-draft"]), (4, false, None));
+    let (_, held, said) = of(&["run", &m, "--draft", own]);
+    assert!(held && said.is_none(), "{said:?}");
+    // (the one packed with the model, by the repo beside the release the pack was made from, not by the pack's own name)
+    let packed = model_dir("draftnamed", "gemma-4-12B-wren", &fixture("gemma4_12b_config.json"));
+    std::fs::write(packed.join("glyd.json"), r#"{"format": "glyd-v7", "layout": "i4x", "source": {"repo": "google/gemma-4-12B-it-qat"}, "packs": {}}"#)
+        .unwrap();
+    std::fs::create_dir_all(packed.join("draft")).unwrap();
+    std::fs::write(packed.join("draft/config.json"), r#"{"model_type": "gemma4_unified_assistant"}"#).unwrap();
+    let said = crate::cli::draft_left(&args(&["serve", packed.to_str().unwrap()]), &packed).unwrap();
+    assert!(said.contains(" google/gemma-4-12B-it-qat-assistant,"), "{said}");
+}
+
 /// The room of a round of guesses (`dynamic::guess_room`), which a model with recurrent states needs once for the whole engine: in the plan's work, the same whatever the users, and none where
 /// guessing is turned off or the model's own draft head follows the sequences, whose guesses need places and no round. It takes little of what a reply needs more (`guessed_or_plain`): on a card that the plan fills, the level and the context stay what they are without it, and the
 /// room comes out of what the plan keeps free.
@@ -801,12 +836,18 @@ fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
     for users in ["1", "4", "16"] {
         let (g, p) = (load(&alone, "h100", &["--users", users]), load(&alone, "h100", &["--users", users, "--no-draft"]));
         assert_eq!((&g.head, g.guesses, p.guesses, g.work - p.work), (&Head::None, room, 0, room), "{users} users");
-        assert_eq!((g.users, g.context, g.kv), (p.users, p.context, p.kv), "{users} users: the card has the room beside them");
+        // (several users have notes beside their states, which take room of their own: with guesses in the steps those of the guessed rows too, 16 rows a user in place of 9)
+        assert_eq!((g.users, g.context, g.kv - g.notes), (p.users, p.context, p.kv - p.notes), "{users} users: the card has the room beside them");
+        assert_eq!((g.notes * 9, p.notes > 0), (p.notes * 16, users != "1"), "{users} users");
         with.push(g.work);
-        // (its own draft head follows the sequences: a guess not kept is left with the place its states are in, so the plan has places and no room for a round. Never both)
+        // (its own draft head follows the sequences: a guess not kept is left with the place its states are in, or, where several sequences' rows are held beside their states, with the
+        // sequence's length, so the plan has places or the rows' room and no room for a round. Never both)
         let (h, p) = (load(&wren, "h100", &["--users", users]), load(&wren, "h100", &["--users", users, "--no-draft"]));
         let head = h.head.held().unwrap_or_else(|| panic!("{users} users: {}", h.text()));
-        assert_eq!((h.guesses, h.work, p.guesses, head.place), (0, p.work, 0, 153_944_064), "{users} users");
+        let (n, state) = (users.parse::<u64>().unwrap(), 153_944_064);
+        assert_eq!((h.guesses, h.work, p.guesses, head.place), (0, p.work, 0, if n == 1 { state } else { 0 }), "{users} users");
+        assert_eq!(h.notes, g.notes, "{users} users: the same rows held, whoever guesses: {head:?}");
+        assert!(h.notes < head.places as u64 * state / 2, "{users} users: the held rows take less than the places: {head:?}");
         assert!(head.places > 0 && h.gpu_total() <= h.free, "{users} users: {h:?}");
     }
     assert!(with.windows(2).all(|w| w[0] == w[1]), "one room, whatever the users: {with:?}");

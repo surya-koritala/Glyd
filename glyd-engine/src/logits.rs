@@ -13,10 +13,12 @@
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
 mod agreeing;
+mod alone;
 mod exact;
 mod guess_room;
 mod guesses;
 mod judge;
+mod parted;
 mod priced;
 mod promptlp;
 mod remade;
@@ -26,6 +28,7 @@ use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
 use crate::ffi::{err, Error, Result};
 use crate::weights::Layout;
+use alone::{head_alone, ALONE_CASES};
 use guesses::{users_looked_up, By, HEAD_CASES};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -501,6 +504,10 @@ pub trait Run {
     fn held_experts(&mut self) -> Result<Option<Vec<(Vec<u16>, Vec<u16>)>>> {
         Ok(None)
     }
+    /// How many prompt rows read every token their indexer had by plain attention; None: no such indexer, or no view of it.
+    fn whole_rows(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// One row of an engine's indexer in a traced pass (`dynamic::PickTrace`): its position, its picks (the positions its query attends to, in order), and the
@@ -672,6 +679,9 @@ fn widen(v: Vec<Vec<u16>>) -> Vec<Vec<f32>> {
 impl Run for Dyn {
     fn describe(&self) -> String {
         Dyn::describe(self)
+    }
+    fn whole_rows(&self) -> Option<usize> {
+        self.whole_took()
     }
     fn reset(&mut self) -> Result<()> {
         Dyn::reset(self)
@@ -1955,6 +1965,12 @@ pub fn qwen4x_s2_random(out: &Path) -> Result<()> {
 /// and options (`qwen4_manifest`), its tensors drawn by the same rules from a seed of its own.
 pub fn qwen4_random(out: &Path) -> Result<()> {
     manifest_random(&qwen4_manifest()?, out, QWEN4_SEED, false, "Qwen4 of the tiny shape")
+}
+
+/// `qwen4_random`'s model with the draft head its config counts, by the same rules (`with_head`): the release's class, the only one of the family that a server loads at a lossy level, with its head.
+pub fn qwen4_mtp_random(out: &Path) -> Result<()> {
+    let m = with_head(&qwen4_manifest()?, |c| c["text_config"]["mtp_num_hidden_layers"] = 1.into())?;
+    manifest_random(&m, out, QWEN4_SEED, false, "Qwen4 of the tiny shape with its draft head")
 }
 
 /// The small Qwen4's seed.
@@ -6371,7 +6387,8 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
                     (Some(f), false, None) => f(&dir, &fx, lb)?,
                     _ => true,
                 };
-                let ok = chosen.unwrap_or(v.ok) && experts.as_ref().is_none_or(|e| e.0) && also;
+                let whole = run.whole_rows();
+                let ok = chosen.unwrap_or(v.ok) && experts.as_ref().is_none_or(|e| e.0) && also && whole != Some(0);
                 let bound = format!("{}; {}", bound_words(&lb.bound), held.tag());
                 let name = path.file_name().unwrap_or_default().to_string_lossy().replace(".json.gz", "");
                 println!(
@@ -6401,6 +6418,9 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
                 }
                 if let Some((good, line)) = &experts {
                     println!("       {}{line}", if *good { "" } else { "FAIL " });
+                }
+                if let Some(rows) = whole {
+                    println!("       {}{rows} rows of prompts under their indexer's budget by plain attention", if rows > 0 { "" } else { "FAIL " });
                 }
                 if !ok {
                     failed.push(format!("{name} at {}", lb.level));
@@ -6797,7 +6817,7 @@ pub const KIND_BOUND: Bound = Bound::Kl { mean: BESIDE_KL.0, max: BESIDE_KL.1, t
 
 /// How many of their grid's floor (`grid_floor`, the rows' mean) the rows of a lossless level may be from the reference's, where that is wider than the
 /// kind's bound (`grid_bound`): the KL's mean, and its largest. The kind's bound was set on the random models, whose heads are drawn small (logits of an
-/// RMS about 0.5). A release's largest logits are 8 to 32; the engine writes its logits in bf16, as the release's readers in bf16 do, and a bf16 there is
+/// RMS about 0.5). A release's largest logits are 8 to 32; a release's readers in bf16 write them in bf16 (the engine's are floats), and a bf16 there is
 /// 1/16 or 1/8 from the next: a row of f32 logits rounded to bf16 and nothing else is KL 8e-5 to 3.3e-4 from itself in the mean (1.1e-3 at a row), past
 /// the kind's bound with no engine in it. What bf16 activations between the layers add grows with the logits' size as the floor does. Measured on
 /// granite-4.2-3b at penguin, 128 rows of tokens by a rule and 256 of a text (benchmarks/gpu/rtx4080s-lossless-bound-2026-12-06), in floors: the engine
@@ -6807,7 +6827,7 @@ pub const KIND_BOUND: Bound = Bound::Kl { mean: BESIDE_KL.0, max: BESIDE_KL.1, t
 /// 2.1e-6). LFM3-1.7B is past both (6.4 to 30 and about 200) and no reader of it in bf16 was run: it fails this bound too, and that is open.
 pub const GRID_TIMES: (f64, f64) = (8.0, 100.0);
 
-/// A reference's row against itself written as an engine writes logits, each the nearest bf16: `kl_of`'s KL (its largest logits, the rest as one bin whose
+/// A reference's row against itself written as a reader in bf16 writes logits, each the nearest bf16: `kl_of`'s KL (its largest logits, the rest as one bin whose
 /// sum is left as it is). The floor of any row of bf16 logits against this one, whatever computed it: it grows with the square of the logits' size.
 pub fn grid_floor(want: &Row) -> f64 {
     let lq: Vec<f64> = want.logits.iter().map(|&l| crate::runtime::reference::bf16(l) as f64 - want.lse).collect();
@@ -9619,6 +9639,7 @@ mod tests {
     /// The RTX 4080 SUPER's qwen35 pin recorded again on 2026-12-05 on that case's new draw (`QWEN35_HEAD`); the L4's pin of the case was of the draw
     /// before it and is gone until an L4 records the new one (`logitsrecord qwen35 --from engine --bound bits --out tests/logits` there): an L4 holds
     /// qwen35 to its reference alone till then.
+    /// Both cards' pins and digests recorded again on 2026-12-24, when a step's logits became floats: a row's hash is now of its floats, where it was of the same sums rounded to 16 bits.
     #[test]
     fn a_pin_is_found_by_its_kernel_set() {
         use crate::fold::kernel_set;
@@ -9636,10 +9657,10 @@ mod tests {
             by_key.entry(key.clone()).or_default().push(format!("{}@{level}", fx.case));
             if *key == rtx {
                 let want = match (fx.case.as_str(), level.as_str()) {
-                    ("dense", "penguin") => ("c10bf3a7802bd57f", "26899fdc2b62608f"),
-                    ("nemotron-h", "penguin") => ("6d103e0f42360970", "12d93c41a0347be4"),
-                    ("nemotron-h", "kestrel") => ("34d5145cc7cbcafa", "948a3e63162b8853"),
-                    ("qwen35", "penguin") => ("1dc07bb64d5a584a", "b3e49a58f57f4984"),
+                    ("dense", "penguin") => ("4fc9d113d587c40e", "36a15a22ac826b3f"),
+                    ("nemotron-h", "penguin") => ("2ee103c9b16c0ab7", "c574995612427b50"),
+                    ("nemotron-h", "kestrel") => ("1c92be33a8c2e0b0", "a1d3cf4a4f1e6fb8"),
+                    ("qwen35", "penguin") => ("3d7cbe910dd7da6f", "f9950fb14d00bb6a"),
                     other => panic!("{other:?}: a pin of the RTX 4080 SUPER not named here"),
                 };
                 let hash = |r: &Row| format!("{:016x}", r.hash);
@@ -9907,6 +9928,59 @@ mod tests {
         fn row_choices(&self, slot: i32, pos: usize) -> Option<Vec<crate::dynamic::RowRoute>> {
             self.seen.get(&(slot as usize, pos)).cloned()
         }
+    }
+
+    /// The steps and rows `served_at_once` counts are its own scheduler's: another one is at work in the process meanwhile, one sequence at a time, and writes its
+    /// counts to the process's context at each of its rounds. None of the runs is then said to have served its four prompts one after the other.
+    #[test]
+    fn rows_served_at_once_are_counted_apart_from_another_scheduler() {
+        use crate::sched::{tests::Fake, Sched, Submit};
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let prompts: Vec<Vec<u32>> = (0..4).map(|k| token_list(3 + 4 * k, 64, 7 * k)).collect();
+        let reply = crate::sched::Reply {
+            params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+            max_new: 8,
+            ignore_eos: true,
+            logprobs: None,
+            stop_ids: Vec::new(),
+            progress: false,
+            adapter: 0,
+        };
+        let (stop, rounds) = (AtomicBool::new(false), std::sync::atomic::AtomicU64::new(0));
+        let runs: Vec<Result<Vec<String>>> = std::thread::scope(|t| {
+            let other = t.spawn(|| {
+                while !stop.load(Relaxed) {
+                    let mut s = Sched::new(Fake::new(64, 32), 1).keeping(false);
+                    let (out, _reads) = std::sync::mpsc::channel();
+                    s.submit(Submit {
+                        prompt: prompts[3].clone(),
+                        reply: reply.clone(),
+                        out,
+                        abort: Default::default(),
+                        resumed: Default::default(),
+                        cached: Default::default(),
+                        created: Default::default(),
+                        salt: 0,
+                        pin: 0,
+                        priority: 0,
+                        key: 0,
+                        images: Vec::new(),
+                    });
+                    while !s.idle() && s.tick().is_ok() {
+                        rounds.fetch_add(1, Relaxed);
+                    }
+                }
+            });
+            // (both at work: the first runs wait for the other's first rounds)
+            while rounds.load(Relaxed) < 10 && !other.is_finished() {
+                std::thread::yield_now();
+            }
+            let runs = (0..500).map(|_| served_at_once(&mut Fake::new(64, 32), 4, &prompts, &reply, false, false, None).map(|(_, fails)| fails)).collect();
+            stop.store(true, Relaxed);
+            runs
+        });
+        let said: Vec<String> = runs.into_iter().flat_map(|r| r.unwrap()).collect();
+        assert!(said.is_empty(), "{} of 500 runs: {}", said.len(), said[0]);
     }
 
     /// usercheck --ref's holding, on a step that is the reference itself: four prompts asked at once through the scheduler share its decode steps, and
@@ -11257,25 +11331,26 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
 fn draft_model(case: &str, dir: &Path) -> Result<()> {
     match case {
         "qwen4x" => qwen4x_mtp_random(dir),
+        "qwen4" => qwen4_mtp_random(dir),
         "glm-dsa" => glm_dsa_mtp_random(dir, false),
         "glm-dsa-f8" => glm_dsa_mtp_random(dir, true),
         "deepseek-v4" => deepseek_v4_dspark_random(dir),
         "deepseek-v41" => deepseek_v41_random(dir),
         "qwen35" => qwen35_mtp_random(dir),
         "nemotron-h" => crate::kcheck_nh::random_mtp(dir),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
+        other => err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
     }
 }
 
 /// The model of a draft head's case in `dir` drafting with its head `k` tokens a round, by its family's loader.
 fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
     match case {
-        "qwen4x" => crate::dynamic::qwen4x::load_drafting(dir, o, crate::dynamic::qwen4x::experts_at(o.layout), k),
+        "qwen4x" | "qwen4" => crate::dynamic::qwen4x::load_drafting(dir, o, crate::dynamic::qwen4x::experts_at(o.layout), k),
         "glm-dsa" | "glm-dsa-f8" => crate::dynamic::glm::load_plain_drafting(dir, o, k),
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load_drafting(dir, o, k, None),
         "qwen35" => crate::dynamic::qwen35::load_drafting(dir, o, k),
         "nemotron-h" => crate::dynamic::nemotron::load_drafting(dir, o, o.layout.unwrap_or(Layout::Tiered), k),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
+        other => err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
     }
 }
 
@@ -11289,7 +11364,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("glyd-usercheck-draft-{case}-{}", std::process::id()));
     let o = DynOpts { ctx: 1024, ..dyn_opts(level_layout(level)?) };
-    let r: Result<(Vec<Vec<u32>>, Dyn, Vec<Vec<u32>>)> = (|| {
+    let r: Result<(Vec<Vec<u32>>, Dyn, Option<Routers>, Vec<Vec<u32>>)> = (|| {
         draft_model(case, &dir)?;
         let vocab = crate::runtime::describe::describe_dir(&dir)?.0.desc.vocab as u32;
         let prompts: Vec<Vec<u32>> = (0..users).map(|u| (0..5 + 29 * u as u32).map(|i| 3 + (i * 7919 + u as u32 * 104_729) % (vocab - 3)).collect()).collect();
@@ -11306,10 +11381,12 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
         let mut plain = load_dyn(case, &dir, &o, level)?;
         let want = prompts.iter().map(|p| plain.reply(p, &reply, &mut |_| true).map(|r| r.0)).collect::<Result<Vec<_>>>()?;
         drop(plain);
-        Ok((want, load_drafting_dyn(case, &dir, &o, k)?, prompts))
+        let e = load_drafting_dyn(case, &dir, &o, k)?;
+        let routers = routers_of(&dir, &e)?;
+        Ok((want, e, routers, prompts))
     })();
     let _ = std::fs::remove_dir_all(&dir);
-    let (want, mut e, prompts) = r?;
+    let (want, mut e, routers, prompts) = r?;
     let reply = Reply {
         params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
         max_new: tokens,
@@ -11385,12 +11462,16 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
     }
     let together = ask(&prompts)?;
     let same = together.iter().zip(&want).filter(|(a, b)| a == b).count();
-    fails += prompts.len() - same;
+    drop(s);
+    // (a step of several rows has not the bits of each row alone, so a reply may part at a near tie: each that does is judged where it parts)
+    let far = parted::parted_replies(&mut e, routers.as_ref(), &prompts, &reply, &want, &together, "FAIL")?;
+    fails += far + parted::planted_word(&mut e, routers.as_ref(), &prompts, &reply, &want)?;
     println!(
-        "{} through the scheduler, drafted, {} prompts at once ({slots} sequence at a time): {same} of {} replies the model's own, token for token",
-        if same == prompts.len() { "PASS" } else { "FAIL" },
+        "{} through the scheduler, drafted, {} prompts at once ({slots} sequence at a time): {same} of {} replies the model's own, token for token, {} parted at a near tie",
+        if far == 0 { "PASS" } else { "FAIL" },
         prompts.len(),
-        prompts.len()
+        prompts.len(),
+        prompts.len() - same - far
     );
     if fails > 0 {
         return err(format!("usercheck {case} --draft {k}: {fails} replies not the model's own"));
@@ -11942,6 +12023,12 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
         if seen { "PASS" } else { "FAIL" },
         if seen { "other logits, as it must be" } else { "not seen by this comparison" }
     );
+    let ((holds, why), again) = (e.holds(), e.held_done().again);
+    println!("{case} at {level}: states {why}; {again} held rows run again");
+    if holds && again == 0 {
+        println!("FAIL a model that holds rows ran none of them again, so that was not tried");
+        fails += 1;
+    }
     if fails > 0 {
         return err(format!("usercheck {case} --kv-host-memory: {fails} failed"));
     }
@@ -12519,7 +12606,7 @@ pub(crate) fn replies_beside<'a>(alone: &'a [Seen], beside: &'a [Seen]) -> (Vec<
 }
 
 /// Room in a step's slot for its sequence's first `upto` tokens, as the scheduler asks for it before a pass.
-fn room(s: &mut dyn crate::sched::ModelStep, slot: i32, upto: usize) -> Result<()> {
+pub(crate) fn room(s: &mut dyn crate::sched::ModelStep, slot: i32, upto: usize) -> Result<()> {
     if s.grow(slot, upto)? {
         Ok(())
     } else {
@@ -12559,6 +12646,20 @@ fn fill_named(s: &mut dyn crate::sched::ModelStep, slot: i32, t: &[u32], by: usi
 /// A prompt alone in a step's slot from its first token (`fill_from`).
 fn fill(s: &mut dyn crate::sched::ModelStep, slot: i32, t: &[u32], by: usize, last: bool) -> Result<Option<Vec<f32>>> {
     fill_from(s, slot, 0, t, by, last)
+}
+
+/// A prompt's pieces from `start` as the scheduler runs them: a chunk's tokens at most, none across a boundary the step keeps recurrent states at (`every` tokens apart; 0: none).
+fn pieces(t: &[u32], start: usize, chunk: usize, every: usize) -> Vec<&[u32]> {
+    let (mut out, mut at) = (Vec::new(), start);
+    while at < t.len() {
+        let mut n = (t.len() - at).min(chunk);
+        if every > 0 {
+            n = n.min((at / every + 1) * every - at);
+        }
+        out.push(&t[at..at + n]);
+        at += n;
+    }
+    out
 }
 
 /// A row's history of discrete choices, where the step keeps them (`Hist`).
@@ -12960,6 +13061,8 @@ fn sizes_done(case: &str, fails: usize, open: usize) -> Result<()> {
 ///     mark (DeepSeek-V4's compressed entries);
 ///   - a long sequence (9 chunks and 24 steps) cut back by 10 tokens and to its third chunk's end, or gone on from a mark at its third chunk's end: kept, or refused where the
 ///     sliding layers' blocks behind the place were given back, and where kept the bits too;
+///   - a sequence that holds rows beside its states (src/dynamic/held_rows.rs) set back within them to before its mark and gone on past it with other tokens: neither it nor one that shares its start
+///     goes on from that mark, which is of tokens it no longer has;
 ///   - a start shared with an empty slot (`share`): the full blocks of what the two have in common, or a recurrent model's mark with its states copied, or nothing where
 ///     the states are not kept at a mark; the sharer and the sequence it shared from both go on as sequences that shared nothing do, and the sharer too after the other has ended;
 ///   - through the scheduler: a conversation's second turn (the first's prompt and reply and more) goes on from all the first left, another's second turn that leaves the reply
@@ -13016,19 +13119,6 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
     let chunk = s.chunk();
     // (the boundaries the step keeps recurrent states at, where the scheduler ends a prompt's pieces: 0 none)
     let every = s.snap_every();
-    // a prompt's pieces from `start` as the scheduler runs them: a chunk's tokens at most, none across a boundary
-    fn pieces(t: &[u32], start: usize, chunk: usize, every: usize) -> Vec<&[u32]> {
-        let (mut out, mut at) = (Vec::new(), start);
-        while at < t.len() {
-            let mut n = (t.len() - at).min(chunk);
-            if every > 0 {
-                n = n.min((at / every + 1) * every - at);
-            }
-            out.push(&t[at..at + n]);
-            at += n;
-        }
-        out
-    }
     let toks = |n: usize, seed: u32| -> Vec<u32> { (0..n as u32).map(|i| 3 + (i * 7919 + seed * 104_729) % (vocab - 3)).collect() };
     // tokens a step at a time, each a row alone
     fn steps(s: &mut dyn ModelStep, slot: i32, start: usize, t: &[u32]) -> Result<()> {
@@ -13114,6 +13204,66 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
         fails += same(&what, &want, &got)? | (whole != n) as usize;
     }
     s.release(&[0, 1])?;
+    // set back to before its mark: that is a place of tokens it no longer has, and neither it nor a sequence that shares its start may go on from there. (A sequence that holds rows beside its
+    // states is set back anywhere within them, src/dynamic/held_rows.rs: the prompt, five tokens and the mark, three tokens more, then back to three after the prompt and other tokens to past the
+    // mark. It holds them in steps of several rows alone: another sequence rides in each)
+    let mut set_back = 0;
+    if marks && !cuts {
+        let (other, rider) = (toks(24, 5), toks(p.len() + 80, 6));
+        let text = [&p[..], &g[..3], &other[..]].concat();
+        let (mark, to, within) = (p.len() + 5, p.len() + 3, p.len() + 10);
+        // (tokens `t` of slot 0 from `start` on, a step each, the rider's from `at` on beside them)
+        let pairs = |s: &mut dyn ModelStep, start: usize, t: &[u32], at: &mut usize| -> Result<()> {
+            for (i, &tok) in t.iter().enumerate() {
+                room(s, 0, start + i + 2)?;
+                room(s, 2, *at + 2)?;
+                s.decode(&[Row::new(tok, start + i, &[0]), Row::new(rider[*at], *at, &[2])])?;
+                *at += 1;
+            }
+            Ok(())
+        };
+        let begin = |s: &mut dyn ModelStep| -> Result<usize> {
+            fill(s, 0, &p, chunk, false)?;
+            fill(s, 2, &rider[..p.len()], chunk, false)?;
+            Ok(p.len())
+        };
+        for shares in [false, true] {
+            let mut at = begin(s)?;
+            pairs(s, p.len(), &g[..5], &mut at)?;
+            s.mark(0, mark)?;
+            pairs(s, mark, &g[5..8], &mut at)?;
+            if s.resume(0, to)? != to {
+                s.release(&[0, 2])?;
+                break;
+            }
+            set_back += 1;
+            pairs(s, to, &other, &mut at)?;
+            let (slot, kept) = if shares { (1, s.share(0, 1, within)?) } else { (0, s.resume(0, within)?) };
+            let more = |from: usize| [&text[from..within], &tail[..]].concat();
+            // (where it goes on from no place: from its first token, as the scheduler has it then)
+            let got = if kept > 0 {
+                fill_last(s, slot, kept, &more(kept), chunk)?
+            } else {
+                s.release(&[0, 1, 2])?;
+                fill_last(s, slot, 0, &more(0), chunk)?
+            };
+            s.release(&[0, 1, 2])?;
+            let want = if kept > 0 {
+                let mut at = begin(s)?;
+                pairs(s, p.len(), &text[p.len()..kept], &mut at)?;
+                fill_last(s, 0, kept, &more(kept), chunk)?
+            } else {
+                fill_last(s, 0, 0, &more(0), chunk)?
+            };
+            s.release(&[0, 2])?;
+            let who = if shares { "one that shares the start of a sequence" } else { "a sequence" };
+            fails += same(
+                &format!("{who} set back to {to} tokens, before its mark at {mark}, and gone on past it with others: asked to go on within {within}, from {kept}, then {} more", tail.len()),
+                &want,
+                &got,
+            )?;
+        }
+    }
     // a long sequence: 9 chunks, then 24 steps
     let long = toks(9 * chunk, 7);
     let all = long.len() + g.len();
@@ -13514,6 +13664,13 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
         told(&by_hand, &ry)
     );
     s.trace_choices(false);
+    // (a model whose sequences hold rows is set back within them, or that check tried nothing)
+    if e.holds().0 && set_back < 2 {
+        println!("FAIL a sequence that holds rows beside its states, set back to before its mark: {set_back} of 2 were");
+        fails += 1;
+    } else if !e.holds().0 {
+        println!("a sequence set back to before its mark: not asked (this model's sequences hold no rows beside their states)");
+    }
     if fails > 0 {
         return err(format!("keepcheck {case}: {fails} failed"));
     }
@@ -14206,8 +14363,8 @@ fn time_rows(e: &Dyn, rows: usize, v: usize) -> Result<(f64, f64)> {
         x ^= x << 17;
         x
     };
-    let bits: Vec<u16> = (0..rows * v).map(|_| ((((rnd() % 2000) as f32 / 100.0) - 10.0).to_bits() >> 16) as u16).collect();
-    let logits = Buf::new(2 * rows * v)?;
+    let bits: Vec<f32> = (0..rows * v).map(|_| (rnd() % 2000) as f32 / 100.0 - 10.0).collect();
+    let logits = Buf::new(4 * rows * v)?;
     logits.write(0, &bits)?;
     let samplers = || -> Vec<Sampler> {
         (0..rows)
@@ -14237,9 +14394,8 @@ fn time_rows(e: &Dyn, rows: usize, v: usize) -> Result<(f64, f64)> {
         dev.sync()?;
         let mut toks = Vec::new();
         for (r, s) in host_s.iter_mut().enumerate() {
-            let mut w = vec![0u16; v];
-            logits.read(2 * r * v, &mut w)?;
-            let row: Vec<f32> = w.into_iter().map(|b| f32::from_bits((b as u32) << 16)).collect();
+            let mut row = vec![0f32; v];
+            logits.read(4 * r * v, &mut row)?;
             toks.push(s.sample(&row));
         }
         if step >= warm {
@@ -14257,7 +14413,7 @@ fn time_rows(e: &Dyn, rows: usize, v: usize) -> Result<(f64, f64)> {
         let res: Vec<crate::sampler::Resolved> =
             gpu_s.iter_mut().map(|s| s.proc().map(|p| p.resolve(v))).collect::<Option<_>>().ok_or_else(|| Error("a request with no changes".into()))?;
         let list: Vec<(usize, &crate::sampler::Resolved)> = res.iter().enumerate().collect();
-        // SAFETY: `rows` rows of v bf16 logits and TOPK candidates' room for each; the stream is synchronized before the candidates are read and before the next step's queue
+        // SAFETY: `rows` rows of v logits and TOPK candidates' room for each; the stream is synchronized before the candidates are read and before the next step's queue
         unsafe {
             kern.topk_rows(dev.stream, logits.ptr, v as i32, rows as u32, tok.ptr, val.ptr)?;
             g.queue(kern, dev, &list, logits.ptr, tok.ptr, val.ptr)?;
@@ -14377,6 +14533,10 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         // (a joined head follows every sequence of the steps; the others draft one sequence alone)
         if case == "all" || HEAD_CASES.contains(&case) {
             return users_looked_up(case, level, users, a.num("tokens", 48usize)?, By::Head(k), a.flag("dir").map(Path::new));
+        }
+        // (one that follows the sequence that runs alone)
+        if ALONE_CASES.contains(&case) {
+            return head_alone(case, level, a.num("tokens", 48usize)?, k, a.flag("dir").map(Path::new));
         }
         return users_drafted(case, level, users, tokens, k);
     }
@@ -14580,6 +14740,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     // (GLYD_ENGINE_PLACES: the expert cache's places the scheduler makes another number, where the engine has such places: held below)
     let places_made = e.expert_cache_bytes();
     e.time_steps()?;
+    let noted = guess_room::notes_as_planned(&mut e, plan.as_ref().filter(|_| own_plan), users)?;
     let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let chunk = crate::sched::ModelStep::chunk(step);
     // (whether a sequence sent back and run again from its tokens reads what it wrote a step each, as it was first made: with prompts one a pass, #1075)
@@ -14606,7 +14767,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         );
         Ok(ok)
     };
-    let mut plan_fails = !held_to_plan("after the load and the step's sequences")? as usize;
+    let mut plan_fails = !held_to_plan("after the load and the step's sequences")? as usize + !noted as usize;
     if let Some(lp) = plan.as_ref().filter(|lp| k < lp.users.min(users)) {
         println!("FAIL the step holds {k} sequences, where the plan gives {} of the {users} asked", lp.users);
         plan_fails += 1;
@@ -15486,7 +15647,7 @@ fn ref_verdict(
 }
 
 /// The k-th prompt of `usercheck`: `n` tokens, the i-th 3 + (7919 i + 104729 k) mod (vocab - 3).
-fn user_prompt(k: usize, n: usize, vocab: u32) -> Vec<u32> {
+pub(crate) fn user_prompt(k: usize, n: usize, vocab: u32) -> Vec<u32> {
     (0..n as u32).map(|i| 3 + (i * 7919 + k as u32 * 104_729) % (vocab - 3)).collect()
 }
 
@@ -15764,7 +15925,8 @@ pub(crate) fn served_at_once(
 ) -> Result<(Vec<Served>, Vec<String>)> {
     use crate::sched::{Ev, Finish, Sched, Submit};
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    let mut s = Sched::new(step, k).keeping(false).recording_rows(true).tracing_choices(taking);
+    // (a context of its own: the process's, whose counts were read here, is written by every other scheduler at work in it)
+    let mut s = Sched::new(step, k).in_context(crate::runtime::context::Context::new()).keeping(false).recording_rows(true).tracing_choices(taking);
     if let Some(f) = forced {
         s = s.forcing(f.to_vec());
     }

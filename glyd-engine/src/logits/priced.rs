@@ -13,9 +13,21 @@ type Said = (Vec<u32>, Vec<u32>, usize);
 /// The bytes a second planted as the first reading: a thousandth of the poorest ever read beside other work, so that no copy of a small model's blocks is cheap at it.
 const POOR: f64 = 7_000.0;
 
+/// How the check serves its conversation: with no host tier; with the tier; with the tier and a first reading of the copies' rates of `POOR` bytes a second, the third turn after the first wait;
+/// with the tier, the states the second turn has back those of a boundary before (`Fault::EarlierStates`).
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Off,
+    On,
+    Poor,
+    Planted,
+}
+
 /// `keepcheck CASE --poor-rate`, a random model, with GLYD_ENGINE_PAGES so few that a conversation's blocks leave. A conversation of three turns, its blocks gone to the host after each, served with no
 /// host tier, with the tier, and with the tier and a first reading of the copies' rates of `POOR` bytes a second. Held:
-///   - the rates read as the tier is turned on are believed (`Rates::believed`), and with them the second turn has its blocks back, none declined;
+///   - the rates read as the tier is turned on are believed (`Rates::believed`), and with them the second turn has its blocks back, none declined. A model with recurrent states reads a prompt in
+///     pieces that end where its states are kept, whether its start was found or not, so there the second turn's reply is to the bit the one with no tier; and it is not where the states that
+///     came back are those of a boundary before;
 ///   - with the poor reading the second turn's copy back is declined, the turn finding what it finds with no tier; once the first wait is over the rates are measured again, once, in the middle of
 ///     another reply, whose tokens and logits are to the bit the ones it has with no tier; and the third turn has its blocks back. The rate is then the one read without the plant, within what
 ///     two readings of it differ by.
@@ -24,8 +36,8 @@ pub(super) fn poor_rate_mends(a: &crate::args::Args) -> Result<()> {
     let level = a.flag("level").unwrap_or("penguin");
     let mut e = random_dyn_routed(case, level, level_layout(level)?, "keepcheck", None)?.0;
     let vocab = e.desc().vocab as u32;
-    let unit = e.whole_start();
-    if !e.cuts() {
+    let (unit, states) = (e.whole_start(), !e.cuts());
+    if states {
         e.ask_state_every(if unit % 32 == 0 { unit } else { 2 * unit });
     }
     let bus = crate::dev::pci_address(0).and_then(|gpu| crate::topology::bus_rate(&gpu));
@@ -39,6 +51,8 @@ pub(super) fn poor_rate_mends(a: &crate::args::Args) -> Result<()> {
     let figures = |sched: &Sched<&mut dyn ModelStep>| -> serde_json::Value {
         serde_json::from_str::<serde_json::Value>(&crate::sched::stats_json_of(sched.context())).map_or(serde_json::Value::Null, |v| v["kv_host"].clone())
     };
+    // (each serving in a scope of its own: the engine is the same, and what the one before left in the pools by name is not to be found)
+    let scope = std::cell::Cell::new(0u64);
     let ask = |sched: &mut Sched<&mut dyn ModelStep>, prompt: &[u32], n: usize| -> Result<Said> {
         // (prompts priced at 1,000 tokens a second, whatever this GPU does)
         (sched.stats.pass_tokens, sched.stats.pass_ns) = (1000, 1_000_000_000);
@@ -60,7 +74,7 @@ pub(super) fn poor_rate_mends(a: &crate::args::Args) -> Result<()> {
             resumed: Default::default(),
             cached: cached.clone(),
             created: Default::default(),
-            salt: 7,
+            salt: scope.get(),
             pin: 0,
             priority: 0,
             key: 0,
@@ -82,14 +96,15 @@ pub(super) fn poor_rate_mends(a: &crate::args::Args) -> Result<()> {
     };
     // (a serving: its three turns, the reply between the second and the third, the figures after the tier was turned on, after the second turn, after that reply and at the end)
     type Served = ([Said; 3], Said, [serde_json::Value; 4]);
-    let serve = |s: &mut dyn ModelStep, tier: bool, wait: bool| -> Result<Served> {
+    let serve = |s: &mut dyn ModelStep, how: How| -> Result<Served> {
         s.release(&(0..k as i32).collect::<Vec<_>>())?;
+        scope.set(scope.get() + 1);
         let mut sched = Sched::new(s, k)
             .in_context(crate::runtime::context::Context::telling())
-            .host_tier(if tier { 1 << 30 } else { 0 })
+            .host_tier(if how == How::Off { 0 } else { 1 << 30 })
             .recording(true)
             .overlapping(true);
-        if let (true, (false, why)) = (tier, sched.host_tier_state()) {
+        if let (true, (false, why)) = (how != How::Off, sched.host_tier_state()) {
             return err(format!("keepcheck {case} --poor-rate: the host tier is off: {}", why.unwrap_or("not asked for")));
         }
         let began = std::time::Instant::now();
@@ -99,11 +114,17 @@ pub(super) fn poor_rate_mends(a: &crate::args::Args) -> Result<()> {
         let first = ask(&mut sched, &toks(4 * step, 1), 20)?;
         let second = [&toks(4 * step, 1)[..], &first.0, &toks(2 * step - 20, 2)].concat();
         leave(&mut sched, 20)?;
+        if how == How::Planted {
+            crate::dynamic::fail_copy_back(crate::dynamic::Fault::EarlierStates);
+        }
         let two = ask(&mut sched, &second, 20)?;
+        if how == How::Planted && !crate::dynamic::copy_back_spoiled() {
+            return err(format!("keepcheck {case} --poor-rate: no states came back for the plant to change"));
+        }
         let after = figures(&sched);
         let third = [&second[..], &two.0, &toks(12, 3)].concat();
         leave(&mut sched, 30)?;
-        if wait {
+        if how == How::Poor {
             std::thread::sleep(Again::FIRST.saturating_sub(began.elapsed()));
         }
         let beside = ask(&mut sched, &toks(40, 40), 60)?;
@@ -118,10 +139,11 @@ pub(super) fn poor_rate_mends(a: &crate::args::Args) -> Result<()> {
         println!("{} {what}", if ok { "PASS" } else { "FAIL" });
     };
     let n = |v: &serde_json::Value, k: &str| v[k].as_u64().unwrap_or(0);
-    let off = serve(s, false, false)?;
-    let on = serve(s, true, false)?;
+    let off = serve(s, How::Off)?;
+    let on = serve(s, How::On)?;
+    let planted = if states { Some(serve(s, How::Planted)?) } else { None };
     std::env::set_var("GLYD_ENGINE_KV_HOST_FIRST_RATE", POOR.to_string());
-    let poor = serve(s, true, true);
+    let poor = serve(s, How::Poor);
     std::env::remove_var("GLYD_ENGINE_KV_HOST_FIRST_RATE");
     let poor = poor?;
     let (out, back) = (n(&on.2[0], "out_bytes_per_s") as f64, n(&on.2[0], "back_bytes_per_s") as f64);
@@ -147,6 +169,14 @@ pub(super) fn poor_rate_mends(a: &crate::args::Args) -> Result<()> {
             returned(&on.2[1])
         ),
     );
+    let reply = |x: &Served| (x.0[1].0.clone(), x.0[1].1.clone());
+    if let Some(planted) = &planted {
+        say(reply(&on) == reply(&off), "that turn's reply is the one with no tier, its tokens and logits to the bit".into());
+        say(
+            planted.0[1].2 > 0 && reply(planted) != reply(&off),
+            format!("with the states of a boundary before put back that turn, {} tokens found, has another reply", planted.0[1].2),
+        );
+    }
     say(
         poor.0[1].2 == off.0[1].2 && returned(&poor.2[1]) == (1, 0) && (&poor.0[1].0, &poor.0[1].1) == (&off.0[1].0, &off.0[1].1),
         format!(

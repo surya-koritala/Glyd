@@ -16,12 +16,14 @@
 //!
 //! Eviction is by bytes: a block is taken out only where no block after it is held (a leaf of the chains the store holds), so a start that several conversations share
 //! (a system prompt) stays while any of them is held and is touched with each, and a chain goes from its end back: the tails of old answers go first. Among the
-//! leaves, the least recently used goes first; of the same round's, a reply's block before a prompt's, and the deeper before the shallower.
+//! leaves, the least recently used goes first; of the same round's, a reply's block before a prompt's, and the deeper before the shallower. On a model a layer
+//! group of which slides, a conversation is found whole or not at all: the use of a block is the last request for a conversation that goes over it there, not the
+//! time its copy came (`put_used`, `used`), and one that was away for too long gets no place (`let_in`).
 //!
 //! A block is found only by its name, which hashes its scope's root (a request's `cache_salt`: `kv::block_root`) with every token before it: a request of another
 //! scope never finds it. Where a recurrent model needs its states at the place it goes on from, only a block stored with them is a place to go on from (`resume`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -74,6 +76,68 @@ struct Entry {
     read: bool,
 }
 
+/// How many conversations' last requests are remembered (`Talks`), past which the half asked for longest ago are forgotten and count as new ones. A bound of its memory alone: some 5 MB.
+const TALKS: usize = 1 << 16;
+
+/// Once in how many requests a conversation has a place that would have none (`HostPages::let_in`): whether those the store holds are asked for any more is not known before they are. The number is a
+/// trade, and no figure of a model or a card: a smaller one gives somebody who comes back after a long break a place sooner, a larger one leaves more to conversations that take turns. At this one
+/// those find up to 6% less than with no such try (simulated with the pools and the store alone, 26 and 40 conversations in several orders, room for some 19 of them).
+const TRY: u64 = 32;
+
+/// The conversations asked for so far, whether the store holds anything of them or not (`HostPages::let_in`).
+#[derive(Default)]
+struct Talks {
+    /// The requests let in: each one's number is how many there were with it.
+    asks: u64,
+    /// By the name of a block of a conversation's last prompt which every later prompt of it has too: that request. It is the last full block but one: a template may end a prompt in other
+    /// tokens than those the next one has there (what opens the reply, before its text), a few at most.
+    last: HashMap<u128, u64>,
+    /// Of those the ones whose block of that name the store holds, by their requests: a conversation's end goes first, so the store has what the next prompt goes on from.
+    held: BTreeMap<u64, u128>,
+    /// The last request that had a place for a try (`TRY`).
+    tried: u64,
+}
+
+impl Talks {
+    /// The request of the conversation asked for longest ago whose end the store holds.
+    fn oldest(&self) -> Option<u64> {
+        self.held.keys().next().copied()
+    }
+    /// One more request, whose prompt's full blocks are named `keys` (`has`: whether the store holds a name): how many blocks the last prompt of its conversation had, and which request that was.
+    /// None where there was none.
+    fn asked_for(&mut self, keys: &[u128], has: impl Fn(u128) -> bool) -> Option<(usize, u64)> {
+        self.asks += 1;
+        let was = (0..keys.len()).rev().find_map(|i| self.last.remove(&keys[i]).map(|at| (i + 1, at)));
+        if let Some((_, at)) = was {
+            self.held.remove(&at);
+        }
+        if self.last.len() >= TALKS {
+            let since = self.asks.saturating_sub(TALKS as u64 / 2);
+            self.last.retain(|_, at| *at > since);
+            self.held.retain(|at, _| *at > since);
+        }
+        if let Some(&k) = keys.len().checked_sub(2).or(keys.len().checked_sub(1)).map(|i| &keys[i]) {
+            self.last.insert(k, self.asks);
+            if has(k) {
+                self.held.insert(self.asks, k);
+            }
+        }
+        was
+    }
+    /// The store holds the block named `key` from now on.
+    fn came(&mut self, key: u128) {
+        if let Some(&at) = self.last.get(&key) {
+            self.held.insert(at, key);
+        }
+    }
+    /// The store holds the block named `key` no more.
+    fn went(&mut self, key: u128) {
+        if let Some(at) = self.last.get(&key) {
+            self.held.remove(at);
+        }
+    }
+}
+
 /// A block's place in the order eviction takes them: the least recently used first, then a reply's before a prompt's, then the deepest.
 type Order = (u64, bool, std::cmp::Reverse<u32>, u128);
 
@@ -86,7 +150,7 @@ impl Entry {
 /// What the store has done since it was made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostStats {
-    /// Blocks put in, blocks copied back out for a prompt, blocks evicted for room, and blocks refused (bigger than the store, or no room that could be made);
+    /// Blocks put in, blocks copied back out for a prompt, blocks evicted for room, and blocks refused (bigger than the store, no room that could be made, or the next to go themselves: `put_used`);
     /// and the copies back not made because they were priced above running their tokens again (`pays`: a copy, not a block).
     pub stored: u64,
     pub returned: u64,
@@ -206,6 +270,7 @@ pub struct HostPages {
     clock: u64,
     removed: Vec<u128>,
     images: Images,
+    talks: Talks,
     pub stats: HostStats,
 }
 
@@ -222,6 +287,7 @@ impl HostPages {
             clock: 0,
             removed: Vec::new(),
             images: Images::default(),
+            talks: Talks::default(),
             stats: HostStats::default(),
         }
     }
@@ -372,13 +438,24 @@ impl HostPages {
     /// Block `key` (after `parent`; None: its sequence's first) kept, of `part`: true where it is stored now, false where it was held already (it is touched).
     /// Err, why it is refused: bigger than the store, or the room is held by blocks that cannot go (pinned, or with blocks after them that cannot).
     pub fn put(&mut self, key: u128, parent: Option<u128>, part: Part, block: HostBlock) -> Result<bool, String> {
+        self.put_at(key, parent, part, block, None)
+    }
+
+    /// `put`, of the block at `depth` blocks into a conversation used last at `used` (`clock` then): a block leaves the GPU some time after its request, and others were let in since. It has no
+    /// place where it would be the next to go itself: the room is held by conversations used after its own, or by the blocks before it.
+    pub fn put_used(&mut self, key: u128, parent: Option<u128>, part: Part, block: HostBlock, used: u64, depth: u32) -> Result<bool, String> {
+        self.put_at(key, parent, part, block, Some((used, depth)))
+    }
+
+    fn put_at(&mut self, key: u128, parent: Option<u128>, part: Part, block: HostBlock, at: Option<(u64, u32)>) -> Result<bool, String> {
+        let used = at.map_or(self.clock, |x| x.0);
         // (taken out for the one that has them; told as gone where that one finds no room)
         let whole = self.lacks_states(key, &block);
         if whole {
             self.remove(key);
         }
         if self.contains(key) {
-            self.touch(key);
+            self.used(&[key], used);
             return Ok(false);
         }
         let size = block.size();
@@ -391,6 +468,12 @@ impl HostPages {
             if self.held + size <= self.limit && self.images.give_back_one().is_some() {
                 continue;
             }
+            let own: Option<Order> =
+                at.filter(|_| !self.kids.contains_key(&key)).map(|(used, depth)| (used, part == Part::Prompt, std::cmp::Reverse(depth), key));
+            if own.is_some_and(|own| self.leaves.first().is_some_and(|next| own < *next)) {
+                self.stats.refused += 1;
+                return Err("the host tier's room is held by blocks that go after this one".into());
+            }
             if !self.evict_one(Some(key)) {
                 self.stats.refused += 1;
                 return Err(match self.held + size <= self.limit {
@@ -399,13 +482,14 @@ impl HostPages {
                 });
             }
         }
-        let depth = parent.and_then(|p| self.map.get(&p)).map_or(0, |p| p.depth + 1);
+        let depth = at.map_or_else(|| parent.and_then(|p| self.map.get(&p)).map_or(0, |p| p.depth + 1), |x| x.1);
         if let Some(p) = parent {
             *self.kids.entry(p).or_insert(0) += 1;
             self.change(p, |_| ());
         }
         self.held += size;
-        self.map.insert(key, Entry { block: Arc::new(block), parent, part, depth, used: self.clock, pinned: false, read: false });
+        self.map.insert(key, Entry { block: Arc::new(block), parent, part, depth, used, pinned: false, read: false });
+        self.talks.came(key);
         self.change(key, |_| ());
         if whole {
             self.removed.retain(|&k| k != key);
@@ -421,13 +505,19 @@ impl HostPages {
         self.change(key, |e| e.used = clock);
     }
 
-    /// A request goes on from the start named `keys`, which the GPU holds: the store's copy of it is used now as well, so that eviction does not take a conversation that is written on the
-    /// GPU for one nobody goes on with. Its last block that the store holds stands for all of them: a block goes only after those behind it (`leaves`).
-    pub fn found_on_gpu(&mut self, keys: &[u128]) {
-        if let Some(&k) = keys.iter().rev().find(|&&k| self.map.contains_key(&k)) {
-            self.tick();
-            self.touch(k);
+    /// The conversation whose blocks are named `keys` was used at `used`, wherever a request found them: those held are no older than that, so that eviction does not take a conversation that is
+    /// gone on with on the GPU for one nobody goes on with.
+    pub fn used(&mut self, keys: &[u128], used: u64) {
+        for &k in keys {
+            if self.map.get(&k).is_some_and(|e| e.used < used) {
+                self.change(k, |e| e.used = used);
+            }
         }
+    }
+
+    /// The use that is now (`tick`).
+    pub fn clock(&self) -> u64 {
+        self.clock
     }
 
     /// Block `key`, where it is held, changed by `f`, with its place among the blocks eviction may take (`leaves`) what it is after that.
@@ -443,6 +533,25 @@ impl HostPages {
     /// Blocks `take` gave out that were not loaded after all, taken off the count of those returned.
     pub fn unreturned(&mut self, n: usize) {
         self.stats.returned = self.stats.returned.saturating_sub(n as u64);
+    }
+
+    /// A request was let in whose prompt's full blocks are named `keys`, and goes on from the first `held` of them; a prompt is gone on from at every `every` blocks. Whether what it adds is worth
+    /// a place here. It is not where its conversation is not found and was asked for last before every conversation the store holds the end of: where conversations take turns each such one would push
+    /// out the one that comes back next, and none would be found, however many the store has room for. Those it holds stay, and are found.
+    /// One in `TRY` has a place all the same: a conversation that comes back after a long break to a store full of those nobody asks for any more.
+    pub fn let_in(&mut self, keys: &[u128], held: usize, every: usize) -> bool {
+        let oldest = self.talks.oldest().filter(|_| self.stats.evicted > 0);
+        let last = self.talks.asked_for(keys, |k| self.map.contains_key(&k));
+        // (a new conversation; or nothing was let go for room yet, and there is no choice to make)
+        let (Some((depth, at)), Some(oldest)) = (last, oldest) else { return true };
+        if at > oldest || held + every.max(1) > depth {
+            return true;
+        }
+        let due = self.talks.asks >= self.talks.tried + TRY;
+        if due {
+            self.talks.tried = self.talks.asks;
+        }
+        due
     }
 
     /// How many of `keys` the store holds one after another from the first.
@@ -498,6 +607,7 @@ impl HostPages {
             }
         }
         self.removed.push(key);
+        self.talks.went(key);
         Some(e.block)
     }
 
@@ -949,22 +1059,49 @@ mod tests {
         assert_eq!(p.take_removed(), vec![5]);
     }
 
-    /// A conversation whose start a request found on the GPU is in use in the store too: another that no request asked for since goes first, though it came later, and all of it does.
-    /// Where the store holds the first blocks of the start alone, they are.
+    /// The conversation used last longest ago goes first, all of it before any of another's: also where its blocks came after the others', and where it is the others whose blocks a request found on
+    /// the GPU. A block of a conversation older than all that is held has no place.
     #[test]
-    fn a_start_found_on_the_gpu_is_in_use_in_the_store() {
-        let mut h = HostPages::new(800);
-        let (used, idle) = (chain(1, 1, 4), chain(2, 1, 4));
-        put_chain(&mut h, &used, None, Part::Prompt, 100);
+    fn the_conversation_used_longest_ago_goes_first_and_whole() {
+        let mut h = HostPages::new(1200);
+        let talks: Vec<Vec<u128>> = (1..4).map(|t| chain(t, 1, 4)).collect();
+        // (asked for in the order 0, 1, 2; their blocks come in the order 2, 0, 1)
+        let at: Vec<u64> = (0..3)
+            .map(|_| {
+                h.tick();
+                h.clock()
+            })
+            .collect();
+        let put = |h: &mut HostPages, keys: &[u128], used: u64| {
+            (0..keys.len()).filter(|&i| h.put_used(keys[i], i.checked_sub(1).map(|p| keys[p]), Part::Prompt, block(100), used, i as u32) == Ok(true)).count()
+        };
+        for t in [2, 0, 1] {
+            assert_eq!(put(&mut h, &talks[t], at[t]), 4);
+        }
+        // (the first gone on with on the GPU: the second is the oldest now, and goes for a new one's three, from its end)
         h.tick();
-        put_chain(&mut h, &idle, None, Part::Prompt, 100);
-        h.found_on_gpu(&[&used[..], &[91, 92]].concat());
+        h.used(&[&talks[0][..], &[91, 92]].concat(), h.clock());
         h.tick();
-        put_chain(&mut h, &chain(3, 1, 3), None, Part::Prompt, 100);
-        assert_eq!((h.run(&used), h.run(&idle)), (4, 1));
-        // (nothing of it held: nothing changes)
-        h.found_on_gpu(&[91, 92]);
-        assert_eq!(h.blocks(), 8);
+        let now = h.clock();
+        assert_eq!(put(&mut h, &chain(4, 1, 3), now), 3);
+        assert_eq!(talks.iter().map(|t| h.run(t)).collect::<Vec<_>>(), [4, 1, 4]);
+        // (more of the second's own, used before all the others: they take the place of its last block, and then have none)
+        assert_eq!((put(&mut h, &chain(5, 1, 4), at[0]), h.stats.refused), (0, 4));
+        assert_eq!(talks.iter().map(|t| h.run(t)).collect::<Vec<_>>(), [4, 1, 4]);
+        // (one longer than the store: its first blocks stay, in whatever order they come)
+        let long = chain(6, 1, 20);
+        for back in [false, true] {
+            h.tick();
+            let now = h.clock();
+            for i in 0..20 {
+                let i = if back { 19 - i } else { i };
+                let _ = h.put_used(long[i], i.checked_sub(1).map(|p| long[p]), Part::Prompt, block(100), now, i as u32);
+            }
+            assert_eq!((h.run(&long), h.blocks()), (12, 12), "from its end {back}");
+            for &k in &long {
+                h.remove(k);
+            }
+        }
     }
 
     /// Whatever is put, touched, taken out, given out and pinned, eviction takes the block a look through all of them finds: of those with no block after them
@@ -1026,6 +1163,49 @@ mod tests {
 
     /// A block kept without its states has them from the copy that brings them, in its place and not told as gone; one that has them is left as it is; and where the
     /// states find no room the block is gone and told so.
+    /// Conversations asked for in turn, more than the store has room for: one that was away for longer than the one that goes next gets no place (`let_in`), so those held are found at every
+    /// turn, where each would push out the next and none would be. Also where the order is not quite the same at every turn. One asked again sooner than that has a place.
+    #[test]
+    fn a_full_store_keeps_what_it_holds_while_all_are_away_for_longer() {
+        let talks: Vec<Vec<u128>> = (0..6).map(|t| chain(100 + t as u128, 0, 4)).collect();
+        // (four of six; each a turn: whether it was found, and whether what it added got a place)
+        let mut h = HostPages::new(4 * 4 * 10);
+        let turn = |h: &mut HostPages, t: usize| {
+            let held = h.run(&talks[t]);
+            h.tick();
+            h.take(&talks[t][..held]);
+            let place = h.let_in(&talks[t], held, 0);
+            if place {
+                put_chain(h, &talks[t], None, Part::Prompt, 10);
+            }
+            (held == 4, place)
+        };
+        assert_eq!((0..6).map(|t| turn(&mut h, t)).collect::<Vec<_>>(), [(false, true); 6], "all new, the first two let go for the last two");
+        for _ in 0..3 {
+            assert_eq!((0..6).map(|t| turn(&mut h, t)).collect::<Vec<_>>(), [[(false, false); 2].as_slice(), &[(true, true); 4]].concat());
+        }
+        // (not quite the same order at every turn: each two change places)
+        assert_eq!([1, 0, 3, 2, 5, 4].map(|t| turn(&mut h, t)), [(false, false), (false, false), (true, true), (true, true), (true, true), (true, true)]);
+        assert_eq!(
+            [0, 0].map(|t| turn(&mut h, t)),
+            [(false, false), (false, true)],
+            "asked again sooner than the oldest was: a place, for which that one goes"
+        );
+        assert_eq!([0, 1, 2, 3, 4, 5].map(|t| h.run(&talks[t])), [4, 0, 4, 0, 4, 4]);
+    }
+
+    /// A conversation is known again by the last block but one of its last prompt: a template may end a prompt in tokens the next one has others in the place of.
+    #[test]
+    fn a_conversation_is_known_again_where_its_prompts_ends_part() {
+        let mut t = Talks::default();
+        // (the first prompt's six blocks, of which the next one has five, then others)
+        let (first, next) = (chain(1, 0, 6), [&chain(1, 0, 6)[..5], &chain(2, 0, 4)[..]].concat());
+        assert_eq!(t.asked_for(&first, |_| false), None);
+        assert_eq!(t.asked_for(&next, |_| false), Some((5, 1)));
+        assert_eq!(t.asked_for(&chain(3, 0, 1), |_| false), None, "a prompt of one block");
+        assert_eq!((t.asked_for(&chain(3, 0, 1), |_| false), t.last.len()), (Some((1, 3)), 2), "one entry a conversation");
+    }
+
     #[test]
     fn a_block_kept_without_its_states_has_them_from_a_later_copy() {
         let with = |n: usize| HostBlock { form: Form::Bf16, bytes: vec![7; 40], states: Some(vec![9; n]) };

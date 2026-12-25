@@ -315,10 +315,11 @@ impl HostTable {
                 bad.fetch_min(ids[i], Ordering::Relaxed);
             }
         };
-        // (rows held in memory cost less to copy than threads to start: this thread copies them, up to the first that is not held)
+        // (a step's few rows held in memory cost less to copy than threads to start: this thread copies the first HELD_ALONE bytes of them, up to a row that is not held.
+        // Where all of those are held the others are taken to be, a prompt's thousands, and a thread is started for every HELD_EACH bytes)
         let out = &mut out[..ids.len() * rb];
-        let mut first = 0;
-        for (i, o) in out.chunks_mut(rb).enumerate() {
+        let (alone, mut first) = (HELD_ALONE.div_ceil(rb), 0);
+        for (i, o) in out.chunks_mut(rb).take(alone).enumerate() {
             let Some(finite) = self.in_memory(ids[i] as usize, o) else { break };
             note(i, finite);
             first = i + 1;
@@ -334,7 +335,8 @@ impl HostTable {
                 false
             }
         };
-        fill(&mut out[first * rb..], rb, now, |i, o| {
+        let each = if first == alone { HELD_EACH.div_ceil(rb) } else { DISK_EACH };
+        fill(&mut out[first * rb..], rb, each, now, |i, o| {
             // (a row the disk has just read, by a read again: `Mapping::read_waiting`; through the mapping where there are no such reads)
             if let Some(finite) = self.read(ids[i] as usize, o, true) {
                 return note(first + i, finite);
@@ -360,18 +362,26 @@ impl HostTable {
     }
 }
 
+/// The bytes of a gathering that its own thread copies where they are held in memory (`HostTable::gather`), more than a decode step's of 16 sequences, and the bytes of the
+/// others that a thread is started for.
+const HELD_ALONE: usize = 128 << 10;
+const HELD_EACH: usize = 512 << 10;
+
+/// The rows that may have to come from the disk that a thread is started for.
+const DISK_EACH: usize = 64;
+
 /// `out` (items of `size` bytes) filled, by several threads where the items are many: each thread first has `now(i, item i)` fill those of its items whose bytes
 /// are in memory, which asks for the others and says false, and then `f(i, item i)` the others, which waits for the disk. A row of a mapped table that is not in
 /// the page cache is a read from the disk, and all of a pass's asked for before the first is waited for keep the disk busy; a decode step of 16 sequences reads
 /// 256 rows of such a table, a prompt's pass tens of thousands.
 ///
-/// As many threads as the machine runs at once, no more: it is the asking that puts the reads side by side, not a thread waiting for each, and threads past the
+/// A thread for every `each` items, and as many as the machine runs at once, no more: it is the asking that puts the reads side by side, not a thread waiting for each, and threads past the
 /// processor's only take each other's time (measured with rows in the page cache: 128 threads take longer than 16 on a server of 16 cores).
-fn fill(out: &mut [u8], size: usize, now: impl Fn(usize, &mut [u8]) -> bool + Sync, f: impl Fn(usize, &mut [u8]) + Sync) {
+fn fill(out: &mut [u8], size: usize, each: usize, now: impl Fn(usize, &mut [u8]) -> bool + Sync, f: impl Fn(usize, &mut [u8]) + Sync) {
     // (asked once: on Linux each asking reads the control group's files again, which takes longer than a step's few rows from memory)
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let n = out.len() / size.max(1);
-    let threads = (n / 64).clamp(1, *CORES.get_or_init(|| std::thread::available_parallelism().map_or(8, |c| c.get())));
+    let threads = (n / each).clamp(1, *CORES.get_or_init(|| std::thread::available_parallelism().map_or(8, |c| c.get())));
     let part = |first: usize, part: &mut [u8]| {
         let late: Vec<usize> = part.chunks_mut(size).enumerate().filter_map(|(i, o)| (!now(first + i, o)).then_some(i)).collect();
         late.into_iter().for_each(|i| f(first + i, &mut part[i * size..(i + 1) * size]));
@@ -538,14 +548,13 @@ impl Dyn {
     }
 
     /// The tokens' embedding rows from its table on the host into X (`tokens` in a chunk's rows): gathered into the pinned rows, copied up on the stream, which
-    /// the pinned rows are read by before the next pass writes them (waited for here); false where the embedding is the GPU's.
+    /// the pinned rows are read by before the next pass writes them (waited for by `ngram_last`); false where the embedding is the GPU's.
     pub(super) unsafe fn embed_host(&self, tokens: &[u32]) -> Result<bool> {
         let (Some(t), Some(rows)) = (self.big.host_table(self.big.d.embed), self.hosted.as_ref().and_then(|h| h.embed.as_ref())) else { return Ok(false) };
         let bytes = tokens.len() * t.row_bytes;
         if bytes > rows.bytes {
             return err(format!("{} rows of the embedding, where a pass stages {}", tokens.len(), rows.bytes / t.row_bytes));
         }
-        self.dev.sync()?;
         let ids: Vec<u64> = tokens.iter().map(|&x| x as u64).collect();
         t.gather(&ids, std::slice::from_raw_parts_mut(rows.ptr as *mut u8, bytes))?;
         copy_h2d_async(self.big.slot(super::Slot::X), rows.ptr, bytes, self.dev.stream)?;
@@ -556,10 +565,25 @@ impl Dyn {
     /// blocks' operations (`ngram_rows_host`): each sequence's last tokens read back from its state (the passes before it waited for), its rows' ids, the rows of
     /// all the sequences gathered together, so that a step of many waits for the disk once and not a sequence after another.
     pub(super) fn stage_ngram(&self, tokens: &[u32]) -> Result<()> {
-        let Some(h) = self.hosted.as_ref().filter(|h| !h.ngram.is_empty()) else { return Ok(()) };
+        self.ngram_last(tokens)?;
+        self.ngram_gather(tokens)
+    }
+
+    /// A pass's sequences as its n-gram rows are staged: each one's first row, its rows and its part of the pass, for where its recurrent states and the rows beside them are (None: the
+    /// selected sequence's own states).
+    fn ngram_seqs(&self, n: usize) -> Vec<(usize, usize, Option<&super::rows::Part>)> {
+        if self.parts.is_empty() {
+            return vec![(0, n, None)];
+        }
+        self.parts.iter().map(|p| (p.row0, p.rows, Some(p))).collect()
+    }
+
+    /// `stage_ngram`'s waits for the stream, all of them: the passes before this one, which wrote the sequences' states and read the pinned rows (the embedding's too:
+    /// `embed_host`), then each sequence's last tokens read back. Nothing is waited for where the stage reads no table on the host.
+    pub(super) fn ngram_last(&self, tokens: &[u32]) -> Result<()> {
+        let Some(h) = &self.hosted else { return Ok(()) };
         self.dev.sync()?;
-        let seqs: Vec<(usize, usize, Option<&[u64]>)> =
-            if self.parts.is_empty() { vec![(0, tokens.len(), None)] } else { self.parts.iter().map(|p| (p.row0, p.rows, Some(&p.states[..]))).collect() };
+        let seqs = self.ngram_seqs(tokens.len());
         for g in &h.ngram {
             let t = self.big.host_table(g.op.table).ok_or_else(|| Error("an n-gram block's table is not on the host".into()))?;
             let (per, k) = (g.sizes.len(), g.op.order - 1);
@@ -576,14 +600,34 @@ impl Dyn {
                 }
             }
             // (every sequence's last tokens copied, then waited for once)
-            for (i, &(_, _, states)) in seqs.iter().enumerate() {
-                let at = states.map_or(self.states[g.op.hist].ptr, |s| s[g.op.hist]);
-                // SAFETY: the state's `order` - 1 ints, read after the passes before it (synchronized above), to the sequence's place in the pinned room
-                // (checked above), which lives with the engine and is read once the copies are waited for.
-                unsafe { copy_d2h_async((g.last.ptr as *mut i32).add(i * k) as *mut _, at, k * 4, self.dev.stream)? };
+            for (i, &(_, _, part)) in seqs.iter().enumerate() {
+                // (where its sequence holds rows beside its state, the last of them are in its ring: src/dynamic/held_rows.rs)
+                let (at, word) =
+                    part.map_or(((self.states[g.op.hist].ptr, 0), 0), |p| ((p.states[g.op.hist], p.to.as_ref().map_or(0, |r| r[g.op.hist])), p.word));
+                let mut to = i * k;
+                for (from, n) in super::held_rows::before(at, word, k, 4) {
+                    // SAFETY: ints of the state's `order` - 1 and of its ring, read after the passes before it (synchronized above), to the sequence's place in the pinned
+                    // room (checked above), which lives with the engine and is read once the copies are waited for.
+                    unsafe { copy_d2h_async((g.last.ptr as *mut i32).add(to) as *mut _, from, n * 4, self.dev.stream)? };
+                    to += n;
+                }
             }
-            self.dev.sync()?;
-            // SAFETY: the ints the copies above wrote, no copy writing them now.
+        }
+        match h.ngram.is_empty() {
+            true => Ok(()),
+            false => self.dev.sync(),
+        }
+    }
+
+    /// `stage_ngram`'s rows, after `ngram_last` on the same tokens: their ids and the rows gathered; nothing waits for the stream.
+    pub(super) fn ngram_gather(&self, tokens: &[u32]) -> Result<()> {
+        let Some(h) = &self.hosted else { return Ok(()) };
+        let seqs = self.ngram_seqs(tokens.len());
+        for g in &h.ngram {
+            let t = self.big.host_table(g.op.table).ok_or_else(|| Error("an n-gram block's table is not on the host".into()))?;
+            let (per, k) = (g.sizes.len(), g.op.order - 1);
+            let rb = per * t.row_bytes;
+            // SAFETY: the ints `ngram_last` copied for these sequences and waited for, no copy writing them now.
             let last = unsafe { std::slice::from_raw_parts(g.last.ptr as *const i32, seqs.len() * k) };
             let ids = seqs.iter().zip(last.chunks(k)).map(|(&(row0, n, _), hist)| {
                 let tokens = &tokens[row0..row0 + n];
@@ -594,7 +638,7 @@ impl Dyn {
                 (row0, ids)
             });
             for (row0, ids) in joined(ids, per) {
-                // SAFETY: the pinned rows hold a chunk's (checked above); no copy reads them now (the stream is synchronized).
+                // SAFETY: the pinned rows hold a chunk's (`ngram_last` checked); no copy reads them now (it waited for the passes before this one).
                 t.gather(&ids, unsafe { std::slice::from_raw_parts_mut((g.rows.ptr as *mut u8).add(row0 * rb), ids.len() * t.row_bytes) })?;
             }
         }
@@ -730,7 +774,7 @@ mod tests {
                     is
                 };
                 let waited = AtomicU32::new(0);
-                fill(&mut out, 4, now, |i, o| {
+                fill(&mut out, 4, DISK_EACH, now, |i, o| {
                     assert!(asked[i].load(Ordering::SeqCst) == 1 && i % there != 0, "row {i} of {n}");
                     waited.fetch_add(1, Ordering::SeqCst);
                     o.copy_from_slice(&row(i));
@@ -776,7 +820,21 @@ mod tests {
         let ids: Vec<u64> = (0..5000u64).map(|i| i.wrapping_mul(48271) % (rows as u64 + 9)).chain([7, 7, rows as u64 + 8]).collect();
         // (only pages the disk has are let go: `write_safetensors` has waited for the disk, and Windows refuses that of a file opened for reading)
         let file = std::fs::File::open(dir.join("model.safetensors")).unwrap();
-        for (on_disk, waits, held) in [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (true, false, true)] {
+        // (held in memory: none of the members, the first, both; the rows in order last, the first thread's all held and later ones not)
+        for (on_disk, waits, held, in_order) in [
+            (false, false, 0, false),
+            (false, true, 0, false),
+            (true, false, 0, false),
+            (true, true, 0, false),
+            (true, false, 1, false),
+            (true, false, 2, false),
+            (true, false, 1, true),
+        ] {
+            let mut ids = ids.clone();
+            if in_order {
+                ids.sort_unstable();
+                assert!((ids[HELD_ALONE / (cols * 2)] as usize) < rows / 2 && ids[ids.len() / 2 + 99] as usize >= rows / 2);
+            }
             let table = HostTable::open(&ck, &it, &mut HashMap::new()).unwrap();
             if waits {
                 table.pieces.iter().for_each(|p| p.map.refuse_now());
@@ -786,10 +844,9 @@ mod tests {
             } else {
                 std::fs::read(dir.join("model.safetensors")).unwrap();
             }
-            // (the first member held in memory, the second not: a pass's rows of both)
-            if held {
-                table.pieces[0].held.hold_all();
-                assert!(table.in_memory(7, &mut vec![0u8; cols * 2]).is_some() && table.in_memory(rows - 1, &mut vec![0u8; cols * 2]).is_none());
+            table.pieces.iter().take(held).for_each(|p| p.held.hold_all());
+            for (r, there) in [(7, held > 0), (rows - 1, held > 1)] {
+                assert_eq!(table.in_memory(r, &mut vec![0u8; cols * 2]).is_some(), there);
             }
             let mut got = vec![0xEEu8; ids.len() * cols * 2];
             table.gather(&ids, &mut got).unwrap();

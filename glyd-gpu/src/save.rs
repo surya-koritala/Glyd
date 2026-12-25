@@ -905,6 +905,17 @@ fn shape_value(s: &[u64]) -> Value {
     Value::Array(s.iter().map(|&d| Value::from(d)).collect())
 }
 
+/// Which fit this packer chooses the scales and codes of `layout` by (`pack::fit_of`); 1 where the layout has none to choose.
+pub fn fit_of(layout: Layout) -> u64 {
+    match layout {
+        Layout::Int6 | Layout::Int6Row => pack::fit_of(6),
+        Layout::Int5 | Layout::Int5Row => pack::fit_of(5),
+        Layout::Int4 | Layout::Int4Row => pack::fit_of(4),
+        Layout::Int3 => pack::fit_of(3),
+        _ => 1,
+    }
+}
+
 /// A pack's glyd.json entry (format.py's entry): its layout, its matrix's shape, its words (the tiers; the 12-bit
 /// layout's base hb, an int: words[0]), its tensors (name, shape, sha256) in their order in its rows; an experts'
 /// weight's E (held as [E, out, in]); and which fit chose its codes (`pack::fit_of`) where it is not the first and this packer did (`coded`: they were given). It is the entry's and not
@@ -946,13 +957,7 @@ fn entry(layout: Layout, shape: [usize; 2], words: &[u32], tensors: Vec<(String,
         e.push(("experts".into(), Value::from(n as u64)));
         e.push(("transposed".into(), Value::Bool(false)));
     }
-    let fit = match layout {
-        Layout::Int6 | Layout::Int6Row => pack::fit_of(6),
-        Layout::Int5 | Layout::Int5Row => pack::fit_of(5),
-        Layout::Int4 | Layout::Int4Row => pack::fit_of(4),
-        Layout::Int3 => pack::fit_of(3),
-        _ => 1,
-    };
+    let fit = fit_of(layout);
     if fit > 1 && !coded {
         e.push(("fit".into(), Value::from(fit)));
     }

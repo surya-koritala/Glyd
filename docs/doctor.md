@@ -10,6 +10,9 @@ The last line is the verdict:
 - `N thing(s) to fix.` and exit code 1. N counts the lines that fail. A line that is only worth knowing (a note) shows its
   `fix:` but is not counted and does not change the exit code.
 
+`glyd doctor --short` prints a few lines, as the installers do at their end: the GPU, the memory and the disk with what is free of
+each, then in full only the lines that ask something of you (each line that fails, no GPU found, a disk nearly full, a sample model that
+does not load), and the verdict, with the same exit code.
 `glyd doctor --json` prints the same checks as JSON, each with the `id` in the brackets of the headings below.
 `glyd doctor --bundle` writes that JSON to a file for a bug report, and `glyd doctor --report` prints a short report that is
 safe to share (the last section of this page). The guide's

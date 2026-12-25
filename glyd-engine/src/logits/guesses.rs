@@ -119,7 +119,7 @@ fn replies_after(
 
 /// Requests that draw their tokens, for a check that a guess changes none: a request's draws are its seed's, so its tokens are to be those it has with no guess, whichever guesses were kept. All at
 /// temperature 1.0: draws the step can make itself (nothing else on the row, and a top-p), and draws the host makes (penalties, and a grammar). `ends`: the model's end tokens.
-fn drawing_requests(vocab: usize, ends: &[i64], like: &crate::sched::Reply) -> Result<Vec<(&'static str, crate::sched::Reply)>> {
+pub(super) fn drawing_requests(vocab: usize, ends: &[i64], like: &crate::sched::Reply) -> Result<Vec<(&'static str, crate::sched::Reply)>> {
     use crate::sampler::Params;
     let ends: Vec<u32> = ends.iter().filter(|&&t| t >= 0 && (t as usize) < vocab).map(|&t| t as u32).collect();
     let ends = if ends.is_empty() { vec![vocab as u32 - 1] } else { ends };
@@ -322,7 +322,7 @@ fn replies_at_once(
 /// all of `prompts` at once, and the last of them come in the middle of a trial. The replies are those with no guess, held for one alone where `one_exact` and at once where `exact`; beside a prompt
 /// that comes they are counted, as with no head. A run that met no trial says nothing of one, and fails; so does one where the head lacked a row it was to read. The requests are of
 /// the first `adapters` adapters and of the model in turn, and each is held to the one of its own adapter too (`of_their_adapters`). How many failed.
-fn as_many_as_pay(case: &str, e: &mut Dyn, prompts: &[Vec<u32>], adapters: u32, [one_exact, exact]: [bool; 2]) -> Result<usize> {
+pub(super) fn as_many_as_pay(case: &str, e: &mut Dyn, prompts: &[Vec<u32>], adapters: u32, [one_exact, exact]: [bool; 2]) -> Result<usize> {
     use crate::conv::Gen;
     use crate::sched::{Reply, Sched};
     let (mut fails, all) = (0, prompts.len());
@@ -491,7 +491,7 @@ fn of_their_adapters(case: &str, which: &str, got: &[Vec<u32>], [alone, together
 /// ending where the last token fills the context and one and two before it, then the same prompts asked for more than the context holds, which the scheduler ends one token after it. Guessed from the
 /// replies themselves, so that the guesses run to the end of each. The replies are those with no guesses: held where the steps' rows are their own passes' (`exact`: of one alone, of all at once), else counted. One sequence alone
 /// whose step has no row for a guess drafts by itself, not from what it is given: its replies are held the same, and no guess has to be kept. How many failed.
-fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, [one_exact, exact]: [bool; 2]) -> Result<usize> {
+pub(super) fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, [one_exact, exact]: [bool; 2]) -> Result<usize> {
     use crate::conv::Gen;
     let (ctx, tokens, vocab) = (crate::sched::ModelStep::window(e), 32, e.desc().vocab as u32);
     if k.is_some() && e.serve_rows(users)?.unwrap_or(0) < users {
@@ -552,7 +552,7 @@ fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, [
 
 /// What the engine makes for a draft head that follows a server's sequences, and what a plan counts for it (`Dyn::head_made`), at a server's own sizes: a prompt's piece of 2,048 tokens, whose activations
 /// are the most of it, and the most rows a step has, whose logits and decode are the most of it where the piece is short. A plan that counts less fills the GPU's reserve, so more made than counted fails.
-fn head_is_counted(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
+pub(super) fn head_is_counted(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     use crate::conv::Gen;
     let mut fails = 0;
     for (chunk, users) in [(crate::plan::LOSSY_CHUNK, 1), (crate::plan::LOSSY_CHUNK, 4), (crate::plan::LOSSY_CHUNK, 64), (64, 64)] {
@@ -569,6 +569,28 @@ fn head_is_counted(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
         fails += (made > counted) as usize;
     }
     Ok(fails)
+}
+
+/// A draft head that follows four sequences with room for the logits of two rows: the pass that asks for more ends in the error (`LogitRows::at`), with nothing written past the room.
+fn head_past_its_room(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
+    use crate::conv::Gen;
+    let mut e = load_drafting_dyn(case, dir, o, crate::plan::HEAD_GUESSES)?;
+    let vocab = e.desc().vocab as u32;
+    if e.as_step(4)?.is_none_or(|x| x.0 < 4) {
+        return err(format!("{case}: no scheduler's step for four sequences"));
+    }
+    e.head_logits_for(2)?;
+    let Some((slots, step)) = e.as_step(4)? else { return err(format!("{case}: no scheduler's step")) };
+    let params = crate::sampler::Params { temperature: 0.0, ..Default::default() };
+    let like = crate::sched::Reply { params, max_new: 24, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
+    let asks: Vec<_> = (0..4u32).map(|u| ((0..9).map(|i| 3 + (i * 7919 + u * 104_729) % (vocab - 3)).collect(), like.clone())).collect();
+    let said = match replies_of(&mut crate::sched::Sched::new(step, slots).keeping(false), &asks, 0, 0) {
+        Ok(_) => "no error".to_string(),
+        Err(e) => e.to_string(),
+    };
+    let ok = said.contains("have room for 2");
+    println!("{} {case}: a draft head that follows four sequences with room for the logits of two rows: {said}", if ok { "PASS" } else { "FAIL" });
+    Ok(!ok as usize)
 }
 
 /// A draft head that makes only the keys and values of the rows no guess is asked at (`follow::Brief`) against the same head running every row whole: after the prompts of three sequences, read in pieces
@@ -675,7 +697,7 @@ fn head_keys_are_whole(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
 
 /// The blocks of a conversation sent to the computer's memory, as a server keeps them there by default, and brought back into pools whose every byte was made zero meanwhile: the draft head's keys and
 /// values are in them beside the model's, byte for byte. The replies would not say so: a guess made from wrong keys is refused, and the reply is what it was. How many failed (1 or none).
-fn head_comes_back(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
+pub(super) fn head_comes_back(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     use crate::conv::Gen;
     use crate::sched::{Followed, ModelStep, PrefillJob};
     let (chunk, n) = (64, 192);
@@ -870,7 +892,17 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         }
     }
     let bits = e.exact_rows_most();
+    let (places, experts) = (if headed { e.head_beside(users) } else { 0 }, e.has_experts());
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+    if headed && !step.head_alone() {
+        // (a head beside experts has a row for every guess the plan keeps a place for, in a step of all the users too; else within the rows that keep their bits)
+        let (rows, due) = (step.draft_rows(users, false).saturating_sub(users), if experts { places } else { places.min(bits.saturating_sub(users)) });
+        fails += (rows != due) as usize;
+        println!(
+            "{} {case}: a step of all {users} users has rows for {rows} guesses, where {due} are due and places are kept for {places}",
+            if rows == due { "PASS" } else { "FAIL" }
+        );
+    }
     let rides = headed || crate::sched::ModelStep::rides(&step).is_some();
     // (the replies at once are held where every row of their steps has the bits of its own pass, those of the guesses among them: a draft head beside experts may have more rows than that,
     // `draft_rows`. One reply alone never has: a row and its guesses are few)
@@ -958,7 +990,12 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
             fails += compare(g, &format!("alone, {by}, against no guess"), &own[0], &bare[g][0], if own_bits { usize::MAX } else { 1 });
             fails += compare(g, &format!("at once, {by}, against no guess"), &own[1], &bare[g][1], held);
             let before = s.stats.drafts;
-            s.knowing(asks[g].iter().zip(&bare[g][1]).map(|(a, r)| a.0.iter().chain(r).copied().collect()).collect());
+            // (from the replies one at a time too: at once in more rows than keep their bits a random model's draws may part at their first token, and no guess of such a reply is then kept)
+            let texts = |from: &[Vec<u32>]| asks[g].iter().zip(from).map(|(a, r)| a.0.iter().chain(r).copied().collect()).collect();
+            s.knowing(texts(&bare[g][0]));
+            let told = asks[g].iter().map(|a| Ok(replies_of(&mut s, std::slice::from_ref(a), 0, 0)?.remove(0))).collect::<Result<Vec<_>>>()?;
+            fails += compare(g, &format!("alone, {by}, most guesses kept, against no guess"), &told, &bare[g][0], if own_bits { usize::MAX } else { 1 });
+            s.knowing(texts(&bare[g][1]));
             let told = replies_of(&mut s, &asks[g], 0, 0)?;
             s.knowing(Vec::new());
             fails += compare(g, &format!("at once, {by}, most guesses kept, against no guess"), &told, &bare[g][1], held);
@@ -1055,6 +1092,8 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let mut kept = Vec::new();
         let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
         let mut s = Sched::new(step, slots).keeping(true);
+        // (every guess run, whatever the steps took: replies with none can have a draft head found slower than plain steps, which are then launched ahead with no guesses in them)
+        s.heads_most(Some(usize::MAX));
         for (salt, reply) in [(1u64, &undrafted), (2, &greedy)] {
             let got = ask(&mut s, &few, &Reply { max_new: 2 * BOUNDARY, ..reply.clone() }, 0, salt)?;
             // (the second run guesses from the first's replies, so that states are kept after drafts that were the model's own and gone back to after those that were not)
@@ -1120,7 +1159,8 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         fails += guessed_to_the_end(case, &mut e, users, k, [own_bits, exact])?;
         drop(e);
         if let (By::Head(_), Some(dir)) = (who, dir) {
-            fails += head_is_counted(case, dir, &o)? + head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)?;
+            fails +=
+                head_is_counted(case, dir, &o)? + head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)? + head_past_its_room(case, dir, &o)?;
         }
     }
     let (rounds, drafted, kept) = (own.0 + rode[0], own.1 + rode[1], own.2 + rode[2]);

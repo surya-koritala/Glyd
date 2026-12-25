@@ -1,7 +1,7 @@
 //! The sparse attention whose indexer is mean-pooled (`runtime::kinds::IndexForm::Mean`, Qwen3.8-Flash-Next's QSA) on the executor: `Op::IdxMean`, the indexer's queries,
 //! its raw keys and its pools' keys (each pool of 4 tokens the mean of their raw keys, normed and rotated at its first position); `Op::IdxPick` with `IdxKeys::Pools`, every
 //! indexer's pick (kernels/mla.cu `idx_score`, `idx_pick`), unweighted: the best pools' tokens and the open pool's; then the attention kind's preparation (`Op::Attn` with
-//! `picked`) of the queries, and of the keys and values into its ring, and the attention over the picked tokens with the in-query gate (kernels/qwen4x.cu `qx_attn_sel`).
+//! `picked`) of the queries, and of the keys and values into its ring, and the attention over the picked tokens with the in-query gate (src/kern/picks.rs).
 //! The keys and values, the raw keys and the pools' keys are rings (the pools' `Ring::entries` of 4 tokens), paged as every attention's (R4b): each read and written
 //! through the sequence's block table where it has one.
 //!
@@ -26,10 +26,11 @@
 //! CPU reference of the kind. A block's summary is the rows of its last positions in a ring of the
 //! pages, so it is made once, by the row that closes it, whatever a sequence's prompt; the block a prompt ends in is summarised by the pick itself.
 
-use super::attn::{AttnOp, SPLITS};
+use super::attn::AttnOp;
 use super::{Dyn, IdxKeys, IdxPick, ModelDesc, Op, Part, Slot};
 use crate::dev::Buf;
 use crate::ffi::{err, Error, Result};
+use crate::kern::picks::Ask;
 
 /// The indexer over closed regions (`runtime::kinds::IndexForm::Regions`, Step5's) as `Op::IdxRegions` runs it on the index product's rows in Qr (`row` wide:
 /// `heads` query heads of `dim`, the token's key, its gate, a weight a head, then the zero rows the product is padded with): each query head by the RMS norm at
@@ -98,15 +99,24 @@ pub struct DashRoute {
     pub windowed: bool,
 }
 
-/// The picks' room for a chunk's rows: the pools' scores [rows, emax] fp32, each row's picked tokens [rows, sk] and their count, and a head weight of one for each
-/// of the indexer's heads (the unweighted scores read the same row for every query).
+/// The rows whose scores the picks' room holds at a time: enough that a launch of them fills a GPU (a block of 1,024 threads a row chooses among a row's scores), and
+/// an eighth of a chunk's, whose scores over a context of 262,144 tokens in blocks of four are 512 MiB.
+const SCORED: usize = 256;
+
+/// The picks' room for a chunk's rows: the pools' scores [`scored`, emax] fp32 of the rows picked for at a time, each row's picked tokens [rows, sk] and their count, and a
+/// head weight of one for each of the indexer's heads (the unweighted scores read the same row for every query).
 pub(super) struct PickRun {
     pub scores: Buf,
+    pub scored: usize,
     pub emax: usize,
     pub sel: Buf,
     pub sk: usize,
     pub cnt: Buf,
     pub ones: Buf,
+    /// The positions whose rows read every token up to their own, whatever the scores (`IdxPick::whole_below`, the same for every layer of the model).
+    pub whole: std::cell::Cell<usize>,
+    /// How many layers' prompt rows have taken plain attention for it so far (`Dyn::whole_took`).
+    pub took: std::cell::Cell<usize>,
 }
 
 impl PickRun {
@@ -126,7 +136,18 @@ impl PickRun {
         let (emax, sk) = (d.max_pos / first.ratio + 1, first.top_k * first.ratio + first.ratio - 1);
         let ones = Buf::new(first.heads * 2)?;
         ones.write(0, &vec![0x3f80u16; first.heads])?;
-        Ok(Some(PickRun { scores: Buf::new(ch * emax * 4)?, emax, sel: Buf::new(ch * sk * 4)?, sk, cnt: Buf::new(ch * 4)?, ones }))
+        let scored = ch.min(SCORED);
+        Ok(Some(PickRun {
+            scores: Buf::new(scored * emax * 4)?,
+            scored,
+            emax,
+            sel: Buf::new(ch * sk * 4)?,
+            sk,
+            cnt: Buf::new(ch * 4)?,
+            ones,
+            whole: std::cell::Cell::new(first.whole_below().unwrap_or(0)),
+            took: std::cell::Cell::new(0),
+        }))
     }
 }
 
@@ -744,10 +765,15 @@ impl Dyn {
     pub(super) unsafe fn idx_pick_pools(&self, p: &Part, l: usize, x: &IdxPick, n: usize, pos: u64) -> Result<()> {
         let r = self.picks.as_ref().ok_or_else(|| Error("an indexer's pick in a model loaded without its room".into()))?;
         let IdxKeys::Pools(pools) = x.keys else { return err("not an indexer of pooled keys") };
-        let row0 = self.rows_before(1) as usize / 2;
+        // (the prompt's rows that read every token need no pick; a check that traces the picks gets each row's all the same)
+        let past = if self.row_routes.borrow().is_some() { 0 } else { self.whole_rows(p, n) };
+        if past == n {
+            return Ok(());
+        }
+        let (n, pos, row0) = (n - past, pos + (past * 4) as u64, self.rows_before(1) as usize / 2 + past);
         let at = super::mla::PickAt {
-            q: p.slot(Slot::Iq) + self.rows_before(x.heads * x.dim()),
-            w: if x.weighted { p.slot(Slot::Iw) + self.rows_before(x.heads) } else { r.ones.ptr },
+            q: p.slot(Slot::Iq) + self.rows_before(x.heads * x.dim()) + (past * x.heads * x.dim() * 2) as u64,
+            w: if x.weighted { p.slot(Slot::Iw) + self.rows_before(x.heads) + (past * x.heads * 2) as u64 } else { r.ones.ptr },
             w32: false,
             keys: self.cache(pools).0,
             stride: x.dim(),
@@ -762,8 +788,28 @@ impl Dyn {
             cnt: r.cnt.ptr + (row0 * 4) as u64,
             cand: super::mla::CandAt::default(),
         };
-        self.idx_pick(x, &at)?;
-        self.trace_row_picked(p, l, x, &at, (n, 0), (true, 0))?;
+        self.pick_in_runs(p, l, x, at, r.scored)
+    }
+
+    /// The picks of `at`'s rows, `scored` rows at a time: each run's scores in the same room, for a row's are read by its own pick alone.
+    unsafe fn pick_in_runs(&self, p: &Part, l: usize, x: &IdxPick, at: super::mla::PickAt, scored: usize) -> Result<()> {
+        let rows = at.rows;
+        for first in (0..rows).step_by(scored.max(1)) {
+            let by = |bytes: usize| (first * bytes) as u64;
+            let run = super::mla::PickAt {
+                q: at.q + by(x.heads * x.dim() * 2),
+                w: at.w + if x.weighted { by(x.heads * 2) } else { 0 },
+                tab: if at.ts > 0 { at.tab + by(at.ts * 4) } else { at.tab },
+                pos: at.pos + by(4),
+                rows: scored.min(rows - first),
+                sel: at.sel + by(at.sk * 4),
+                cnt: at.cnt + by(4),
+                cand: super::mla::CandAt::default(),
+                ..at
+            };
+            self.idx_pick(x, &run)?;
+            self.trace_row_picked(p, l, x, &run, (rows, first), (true, 0))?;
+        }
         self.mark("indexer: picks")
     }
 
@@ -791,13 +837,39 @@ impl Dyn {
             cnt: r.cnt.ptr,
             cand: super::mla::CandAt::default(),
         };
-        self.idx_pick(x, &at)?;
-        self.trace_row_picked(p, l, x, &at, (rows, 0), (true, 0))?;
-        self.mark("indexer: picks")
+        self.pick_in_runs(p, l, x, at, r.scored)
+    }
+
+    /// Whether n rows of one sequence are taken as rows that decode, their picks read in parts (`attn_picked`), and not as a prompt's.
+    fn picked_decodes(&self, p: &Part, n: usize) -> bool {
+        if self.exact_rows() && std::ptr::eq(p, &self.big) {
+            self.decodes_here()
+        } else {
+            n <= self.split_rows
+        }
+    }
+
+    /// How many prompt rows have read every token up to their own by plain attention so far, each layer's counted (`whole_rows`), for a check to say that the thing it holds ran.
+    /// None: the model has no indexer that keeps every token of its first rows.
+    #[cfg(feature = "dev")]
+    pub(crate) fn whole_took(&self) -> Option<usize> {
+        self.picks.as_ref().filter(|r| r.whole.get() > 1).map(|r| r.took.get())
+    }
+
+    /// How many of the first of n rows of one sequence are a prompt's that read every token up to their own (`PickRun::whole`). They take plain attention, the kind's own
+    /// for prompts, which reads the keys and values once for many rows, where the picks' kernel reads them again for each. By a row's position alone, so that a prompt read
+    /// in other pieces, or beside other sequences, has the same kernel and the same sums for the same row (`KernAttn::prompt`; kindcheck cuts one there). No row that decodes: each is its own sequence's, with
+    /// nothing to share. Nor in a captured graph, which runs again at other positions.
+    pub(super) fn whole_rows(&self, p: &Part, n: usize) -> usize {
+        match &self.picks {
+            Some(r) if !self.verifying.get() && !self.capturing.get() && !self.picked_decodes(p, n) => r.whole.get().saturating_sub(self.start.get()).min(n),
+            _ => 0,
+        }
     }
 
     /// `Op::Attn` with `picked` on n rows of one sequence at positions `pos`: the queries, keys and values prepared (the keys and values into its ring, through the
-    /// sequence's block table where it has one), then the attention of each row over its picks, gated, into Att.
+    /// sequence's block table where it has one), then the attention, gated, into Att: plain attention for a prompt's rows that read every token (`whole_rows`), and
+    /// for each row after them the attention over its picks.
     pub(super) unsafe fn attn_picked(&self, p: &Part, a: &AttnOp, n: usize, pos: u64) -> Result<()> {
         let k = self.kqx.as_ref().ok_or_else(|| Error("a sparse attention in a model loaded without its kernels".into()))?;
         let r = self.picks.as_ref().ok_or_else(|| Error("a sparse attention in a model loaded without its picks' room".into()))?;
@@ -816,25 +888,39 @@ impl Dyn {
             (x.rpos, x.rax) = self.rope3(p);
         }
         self.ka.prep(s, &x, a.nq + a.nk)?;
-        let row0 = self.rows_before(1) as usize / 2;
-        let src = p.slot(a.src) + self.rows_before(a.stride);
-        let out = p.slot(Slot::Att) + self.rows_before(a.nq * a.d);
+        let past = self.whole_rows(p, n);
+        if past > 0 {
+            r.took.set(r.took.get() + past);
+            let mut w = x;
+            (w.n, w.kpos, w.out) = (past as i32, pos, p.slot(Slot::Att) + self.rows_before(a.nq * a.d));
+            w.gate = a.gate.map_or(0, |g| x.src + (g.off * 2) as u64);
+            self.ka.prompt(&self.lib, s, &w, self.start.get(), true)?;
+        }
+        if past == n {
+            return self.mark("attention (the indexer's picks)");
+        }
+        let (n, row0) = (n - past, self.rows_before(1) as usize / 2 + past);
+        let q = x.qo + (past * a.nq * a.d * 2) as u64;
+        let src = p.slot(a.src) + self.rows_before(a.stride) + (past * a.stride * 2) as u64;
+        let out = p.slot(Slot::Att) + self.rows_before(a.nq * a.d) + (past * a.nq * a.d * 2) as u64;
         let (sel, cnt) = (r.sel.ptr + (row0 * r.sk * 4) as u64, r.cnt.ptr + (row0 * 4) as u64);
         // (rows that decode in parts, as a step of several sequences runs them (`attn_picked_lead`); a prompt's rows fill the GPU as they are, each row whole)
-        let decode = if self.exact_rows() && std::ptr::eq(p, &self.big) { self.decodes_here() } else { n <= self.split_rows };
-        let (part, splits) = match &self.vpart {
+        let decode = past == 0 && self.picked_decodes(p, n);
+        let part = match &self.vpart {
             // (a verify pass's rows as the decode steps they stand for)
-            Some(v) if self.verifying.get() && n > 1 => (v.ptr, SPLITS),
-            _ if decode && n <= self.split_rows => (self.part.ptr, SPLITS),
-            _ => (0, 1),
+            Some(v) if self.verifying.get() && n > 1 => v.ptr,
+            _ if decode && n <= self.split_rows => self.part.ptr,
+            _ => 0,
         };
-        k.attn_sel_at(s, x.qo, a.nq * a.d, src, a.stride, (kc, vc, tab, 0), sel, cnt, r.sk, out, a.nq * a.d, a.nq, a.nk, part, splits, n)?;
+        let w = a.nq * a.d;
+        let ask = Ask { q, qs: w, gate: src, gs: a.stride, kc, vc, tab, ts: 0, sel, cnt, tmax: r.sk, out, os: w, nq: a.nq, nk: a.nk, part, rows: n };
+        k.picks.run(s, &ask)?;
         self.mark("attention (the indexer's picks)")
     }
 
     /// `Op::Attn` with `picked` on the pass's first `rows.0` rows (of `rows.1`), each a decode row of its own sequence (`Dyn::lead`), at positions `pos`: their preparation in
     /// one launch (the keys and values into the ring through each row's own block table, `rows::RowTabs`, as `attn_lead` prepares an attention layer's rows), then the
-    /// attention of each row over its picks, each row's positions through its own table: every row's picks in `SPLITS` parts that run beside each other, then their
+    /// attention of each row over its picks, each row's positions through its own table: every row's picks in parts that run beside each other (`picks::Form::parts`), then their
     /// merge. (One block a key-value head walks a row's picks 32 at a time: for a row or a few that leaves nearly all of the GPU idle, and a step of one row took as
     /// long as one of 16.) As many parts whatever the rows, so that a row's sums do not depend on the rows beside it.
     pub(super) unsafe fn attn_picked_lead(&self, p: &Part, a: &AttnOp, (rows, _): (usize, usize), pos: u64) -> Result<()> {
@@ -854,8 +940,10 @@ impl Dyn {
             (x.rpos, x.rax) = self.rope3(p);
         }
         self.ka.prep(s, &x, a.nq + a.nk)?;
-        let (out, w, kv) = (p.slot(Slot::Att), a.nq * a.d, (kc, vc, tab, dup * t));
-        k.attn_sel_at(s, x.qo, w, p.slot(a.src), a.stride, kv, r.sel.ptr, r.cnt.ptr, r.sk, out, w, a.nq, a.nk, self.part.ptr, SPLITS, rows)?;
+        let (out, w, gate) = (p.slot(Slot::Att), a.nq * a.d, p.slot(a.src));
+        let (sel, cnt, part) = (r.sel.ptr, r.cnt.ptr, self.part.ptr);
+        let ask = Ask { q: x.qo, qs: w, gate, gs: a.stride, kc, vc, tab, ts: dup * t, sel, cnt, tmax: r.sk, out, os: w, nq: a.nq, nk: a.nk, part, rows };
+        k.picks.run(s, &ask)?;
         self.mark("attention (the indexer's picks)")
     }
 }

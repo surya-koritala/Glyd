@@ -5,6 +5,7 @@
 
 use crate::ffi::{err, Error, Result};
 use crate::hub::{self, Entry, Hub, HubError, Remote};
+use crate::pack::Behind;
 use crate::ui::{fmt_time, gb, Bar, Done, Refusal, Ui};
 use crate::weights::Layout;
 use glyd_gpu::save::Source;
@@ -32,10 +33,31 @@ pub fn packed_name(source: &glyd_gpu::save::Source, layout: Layout) -> String {
     format!("{base}{rev}-{}", if layout == Layout::Compact { "a" } else { layout.name() })
 }
 
-/// The new packed directory `tmp` put in the place of the old one `dir`.
+/// The new packed directory `tmp`, whole, put in the place of the old one `dir`, which is moved aside first and taken out last: a run stopped at any point
+/// leaves one of the two, the new in its place or the old where `put_back` finds it. One that cannot take the old one's place leaves it there.
 fn replace_old(dir: &Path, tmp: &Path) -> Result<()> {
-    io(std::fs::remove_dir_all(dir))?;
-    io(std::fs::rename(tmp, dir))
+    let old = aside(dir);
+    io(std::fs::rename(dir, &old))?;
+    if let Err(e) = std::fs::rename(tmp, dir) {
+        let _ = std::fs::rename(&old, dir);
+        return Err(Error(e.to_string()));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// Where `replace_old` has the directory `dir` until the new one is in its place.
+fn aside(dir: &Path) -> PathBuf {
+    dir.with_file_name(format!(".old-{}", dir.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// What a run stopped in `replace_old` left of the old directory: back in its place where the new one is not there, else taken out. With the cache's lock held, so
+/// that no other run is between the two moves.
+fn put_back(dir: &Path) {
+    let old = aside(dir);
+    if old.exists() && (dir.exists() || std::fs::rename(&old, dir).is_err()) {
+        let _ = std::fs::remove_dir_all(&old);
+    }
 }
 
 // ---- the pieces of a first run, in the order `glyd run` takes them ------------------------------------------------------------------------------------------
@@ -341,6 +363,14 @@ fn remove_stale(dir: &Path, prefix: &str) {
     }
 }
 
+/// Whether files can be made in `dir`.
+fn writes(dir: &Path) -> bool {
+    let probe = dir.join(format!(".writes-{}", std::process::id()));
+    let made = std::fs::File::create(&probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    made
+}
+
 /// The bytes in the files of a directory (not below it).
 fn dir_bytes(dir: &Path) -> u64 {
     std::fs::read_dir(dir).map_or(0, |d| d.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())
@@ -387,33 +417,80 @@ pub fn pack(source: &Source, model: &str, config: &crate::runtime::config::Model
     pack_in(&packed_root(), source, model, config, layout, expect, ui)
 }
 
-/// The tensors the copy of `source` at `layout` in the cache `root` lacks that a save made now would keep as they are (`pack::lacks`), by name. None where
-/// there is no copy, where it holds them all, and where it cannot be told: the release's files are not all on this computer, so no save could be made of them now.
-pub fn lacking_in(root: &Path, source: &Source, config: &crate::runtime::config::ModelConfig, layout: Layout) -> Vec<String> {
+/// The tensors the copy of `source` at `layout` in the cache `root` lacks that a save made now would keep as they are, or holds rounded (`pack::lacks`), by
+/// name. None where there is no copy, where it holds them all, and where it cannot be told: the release's files are not all on this computer, so no save could
+/// be made of them now.
+pub fn lacking_in(root: &Path, source: &Source, config: &crate::runtime::config::ModelConfig, layout: Layout) -> Behind {
     let dir = root.join(packed_name(source, layout));
     if !dir.join("glyd.json").exists() {
-        return Vec::new();
+        return Behind::default();
     }
     crate::pack::lacks(source, Some(config), &dir, layout).unwrap_or_default()
 }
 
 /// `lacking_in` the engine's cache.
-pub fn lacking(source: &Source, config: &crate::runtime::config::ModelConfig, layout: Layout) -> Vec<String> {
+pub fn lacking(source: &Source, config: &crate::runtime::config::ModelConfig, layout: Layout) -> Behind {
     lacking_in(&packed_root(), source, config, layout)
 }
 
-/// The line that says a copy is made again for what it lacks: how many tensors, and the first by name.
-fn lacking_words(name: &str, lacking: &[String], layout: Layout, dir: &Path) -> String {
-    let more = match lacking.len() - 1 {
-        0 => String::new(),
-        n => format!(" and {n} more"),
+/// The line that says a copy is made again for what it lacks or holds rounded: how many tensors, and the first by name.
+fn lacking_words(name: &str, behind: &Behind, layout: Layout, dir: &Path) -> String {
+    let named = |n: &[String]| match n.len() {
+        0 | 1 => n.concat(),
+        k => format!("{} and {} more", n[0], k - 1),
+    };
+    let what = match (behind.gone.is_empty(), behind.rounded.is_empty()) {
+        (false, true) => format!("lacks tensors this one keeps ({})", named(&behind.gone)),
+        (true, _) => format!("holds its routers' choice biases rounded to 16 bits, where this one keeps the release's 32 ({})", named(&behind.rounded)),
+        _ => format!(
+            "lacks tensors this one keeps ({}) and holds its routers' choice biases rounded to 16 bits ({})",
+            named(&behind.gone),
+            named(&behind.rounded)
+        ),
     };
     format!(
-        "The packed copy of {name} was made by an earlier glyd and lacks tensors this one keeps ({}{more}): packing it again for this GPU ({}) from the release's files, once: {}",
-        lacking[0],
+        "The packed copy of {name} was made by an earlier glyd and {what}: packing it again for this GPU ({}) from the release's files, once: {}",
         layout.name(),
         crate::os::tilde(dir)
     )
+}
+
+/// What a run says before it loads the save in `dir` whose routers' choice biases lost their differences when it was made (`pack::rounded_biases`), and how
+/// a right one is had. None for any other directory. (A copy of the cache whose release is on this computer was made again before this: `pack`.)
+pub fn rounded_words(name: &str, dir: &Path) -> Option<String> {
+    rounded_words_in(&packed_root(), &hub::hub_cache(), name, dir)
+}
+
+fn rounded_words_in(root: &Path, hub: &Path, name: &str, dir: &Path) -> Option<String> {
+    let c = crate::runtime::config::ModelConfig::load(dir).ok()?;
+    let r = crate::pack::rounded_biases(dir, &c)?;
+    let values = if r.values == 1 { "one value".to_string() } else { format!("at most {} values", r.values) };
+    let what = format!(
+        "This pack of {name} was made by an earlier glyd, which rounded its routers' choice biases to 16 bits: in {} of {} layers {} experts are left with {values}. For some tokens it takes other experts than the release does, and its replies are further from the release's than they need be.",
+        r.layers, r.of, r.experts
+    );
+    // (a copy of the cache: made again at the next start once the release is here; a pack from the Hub: a newer one is its publisher's to make)
+    if let Some(repo) = copy_of(root, dir) {
+        return Some(format!("{what} Run: glyd pull {repo}   then start again: it is made again from the release's files, once"));
+    }
+    let published = dir
+        .strip_prefix(hub)
+        .ok()
+        .and_then(|p| p.components().next())
+        .and_then(|p| p.as_os_str().to_str()?.strip_prefix("models--").map(|n| n.replacen("--", "/", 1)));
+    if let Some(repo) = published {
+        return Some(format!("{what} Run: glyd pull {repo}   which fetches a newer one where there is one"));
+    }
+    Some(format!("{what} Pack the release again with this glyd to have them as the release holds them"))
+}
+
+/// The Hub repo whose release the copy `dir` of the cache `root` was made of, by the copy's name (ORG--NAME-REVISION-LAYOUT, `packed_name`); None for a
+/// directory elsewhere, and for the copy of a directory of the user's own.
+fn copy_of(root: &Path, dir: &Path) -> Option<String> {
+    let name = dir.strip_prefix(root).ok()?.to_str()?;
+    let mut parts = name.rsplitn(3, '-');
+    let (_, rev, base) = (parts.next()?, parts.next()?, parts.next()?);
+    (rev.len() == 8 && rev.bytes().all(|b| b.is_ascii_hexdigit())).then(|| base.replacen("--", "/", 1))
 }
 
 /// What `images are off` adds where a model's tower is not in the copy the run read, `dir`, a copy of the cache: the copy could not be brought up to date
@@ -423,11 +500,7 @@ pub fn text_alone_hint(dir: &Path) -> Option<String> {
 }
 
 fn text_alone_hint_in(root: &Path, dir: &Path) -> Option<String> {
-    let name = dir.strip_prefix(root).ok()?.to_str()?;
-    // (the copy's name: ORG--NAME-REVISION-LAYOUT, `packed_name`)
-    let mut parts = name.rsplitn(3, '-');
-    let (_, rev, base) = (parts.next()?, parts.next()?, parts.next()?);
-    let repo = (rev.len() == 8 && rev.bytes().all(|b| b.is_ascii_hexdigit())).then(|| base.replacen("--", "/", 1))?;
+    let repo = copy_of(root, dir)?;
     Some(format!(
         "this packed copy ({}) holds the text model alone, and the release's files it is made again from are not all on this computer. Run: glyd pull {repo}   then start again: the copy is made again with the tower, once",
         crate::os::tilde(dir)
@@ -469,7 +542,8 @@ fn pack_in(
     // one process makes it at a time
     let lock = std::fs::File::create(root.join(".lock")).map_err(cannot)?;
     lock.lock().map_err(cannot)?;
-    let lacking = if have(&dir) { lacking_in(root, source, config, layout) } else { Vec::new() };
+    put_back(&dir);
+    let lacking = if have(&dir) { lacking_in(root, source, config, layout) } else { Behind::default() };
     if have(&dir) && lacking.is_empty() {
         return Ok(dir);
     }
@@ -524,6 +598,9 @@ pub fn experts_saved(source: &Source, layout: Layout) -> Option<PathBuf> {
 /// row that saves no level and whose loader packs each matrix as it loads (Qwen4's: its n-gram table is read by rows from the release's files, so no save of
 /// the whole model is made): each later start reads them from there in place of packing them again (69 to 86 s a start of Qwen4's release on an RTX 4080
 /// SUPER). `expect`: about the bytes they take. Where the disk has no room for them, said, and None: the run packs them as it loads, as before.
+///
+/// A copy whose codes an earlier packer chose (`SavedExperts::earlier`) is made again, once, so that the experts and the matrices packed at every start are of one
+/// packer. The copy is there all the while, and where it cannot be made again it is what the run reads, and the run says so: never a reason not to start.
 pub fn save_experts(
     source: &Source,
     model: &str,
@@ -532,36 +609,70 @@ pub fn save_experts(
     expect: u64,
     ui: &RefCell<Ui>,
 ) -> Done<Option<PathBuf>> {
-    let root = packed_root();
-    std::fs::create_dir_all(&root)
+    save_experts_in(&packed_root(), source, model, config, layout, expect, ui)
+}
+
+fn save_experts_in(
+    root: &Path,
+    source: &Source,
+    model: &str,
+    config: &crate::runtime::config::ModelConfig,
+    layout: Layout,
+    expect: u64,
+    ui: &RefCell<Ui>,
+) -> Done<Option<PathBuf>> {
+    std::fs::create_dir_all(root)
         .map_err(|e| Refusal::unsupported(format!("{}: {e}", root.display()), "Check that the folder can be written, or set GLYD_CACHE to another"))?;
-    if let Some(d) = experts_saved(source, layout) {
-        crate::license::keep(&source.dir, &d);
-        return Ok(Some(d));
-    }
+    let dir = root.join(packed_name(source, layout));
+    // (the copy there: whether an earlier packer made it; None: no whole one)
+    let there = || crate::dynamic::experts::SavedExperts::open(&dir).ok().flatten().map(|s| s.earlier());
+    let earlier = match there() {
+        Some(false) => {
+            crate::license::keep(&source.dir, &dir);
+            return Ok(Some(dir));
+        }
+        earlier => earlier.is_some(),
+    };
     let name = &crate::plan::said_name(model);
     let level = crate::levels::name_of(layout);
-    if let Some(free) = hub::disk_free(&root) {
+    let as_it_is = |why: String| {
+        ui.borrow_mut().line(&format!("{name}'s experts at {level} are read from the packed copy an earlier glyd made, and not packed again: {why}."));
+        Ok(Some(dir.clone()))
+    };
+    if let Some(free) = hub::disk_free(root) {
         if free < expect + (1 << 30) {
+            if earlier {
+                return as_it_is(format!("the disk holding {} has {} left, and that takes about {}", crate::os::tilde(root), gb(free), gb(expect)));
+            }
             ui.borrow_mut().line(&format!(
                 "{name}'s experts at {level} are packed as it loads, at every start: the disk holding {} has {} left, and saving them once takes about {}.",
-                crate::os::tilde(&root),
+                crate::os::tilde(root),
                 gb(free),
                 gb(expect)
             ));
             return Ok(None);
         }
     }
+    // (asked before the packing: a folder given to be read alone would refuse the new copy at its end, at every start)
+    if earlier && !writes(&dir) {
+        return as_it_is(format!("{} cannot be written", crate::os::tilde(&dir)));
+    }
     // one process makes it at a time
     let lock = std::fs::File::create(root.join(".lock")).map_err(cannot)?;
     lock.lock().map_err(cannot)?;
-    if let Some(d) = experts_saved(source, layout) {
-        return Ok(Some(d));
-    }
-    let dir = packed_dir(source, layout);
-    ui.borrow_mut()
-        .line(&format!("Packing {name}'s experts for this GPU ({level}), once; every later start reads them from there: {}", crate::os::tilde(&dir)));
-    remove_stale(&root, ".packing-");
+    put_back(&dir);
+    let earlier = match there() {
+        Some(false) => return Ok(Some(dir)),
+        earlier => earlier.is_some(),
+    };
+    ui.borrow_mut().line(&match earlier {
+        true => format!(
+            "The packed copy of {name}'s experts was made by an earlier glyd, whose codes are further from the release's weights: packing them again for this GPU ({level}), once: {}",
+            crate::os::tilde(&dir)
+        ),
+        false => format!("Packing {name}'s experts for this GPU ({level}), once; every later start reads them from there: {}", crate::os::tilde(&dir)),
+    });
+    remove_stale(root, ".packing-");
     let tmp = root.join(format!(".packing-{}", std::process::id()));
     let t0 = std::time::Instant::now();
     let mut bar = Bar::new(&format!("Packing {name}'s experts"), expect);
@@ -578,13 +689,22 @@ pub fn save_experts(
         Ok(b) => b,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&tmp);
+            if earlier {
+                return as_it_is(format!("that stopped: {}", e.msg));
+            }
             return Err(cannot(format!("packing {model}'s experts at {level} stopped: {}", e.msg)));
         }
     };
     crate::license::keep(&source.dir, &tmp);
     bar.update(&mut ui.borrow_mut(), expect, true);
     if dir.exists() {
-        replace_old(&dir, &tmp).map_err(cannot)?;
+        if let Err(e) = replace_old(&dir, &tmp) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            if earlier && there().is_some() {
+                return as_it_is(format!("the new copy could not take its place: {}", e.msg));
+            }
+            return Err(cannot(e));
+        }
     } else {
         std::fs::rename(&tmp, &dir).map_err(cannot)?;
     }
@@ -637,6 +757,7 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
     // one process makes it at a time
     let lock = std::fs::File::create(root.join(".lock")).map_err(cannot)?;
     lock.lock().map_err(cannot)?;
+    put_back(&hb_dir_of(source));
     if let Some(d) = hb_made(source) {
         return Ok(d);
     }
@@ -773,7 +894,7 @@ mod tests {
         assert_eq!(crate::pack::run_as_an_earlier(&source, &config, &dir, layout).unwrap(), 43);
         assert!(saved(&dir, layout) && Checkpoint::open(&dir).unwrap().get(tower).is_none());
         let lacking = lacking_in(&cache, &source, &config, layout);
-        assert!(lacking.len() == 43 && lacking[0] == tower, "{lacking:?}");
+        assert!(lacking.gone.len() == 43 && lacking.gone[0] == tower && lacking.rounded.is_empty(), "{lacking:?}");
         assert_eq!(
             lacking_words("lfm3-vl", &lacking, layout, Path::new("/c/x")),
             "The packed copy of lfm3-vl was made by an earlier glyd and lacks tensors this one keeps (model.vision_tower.patchifier.weight and 42 more): packing it \
@@ -804,6 +925,182 @@ mod tests {
         assert!(hint.contains("holds the text model alone") && hint.contains("Run: glyd pull LiquidAI/LFM3-VL-1.6B   then start again"), "{hint}");
         // (a directory of the user's own, and a copy of one, have no release to pull)
         assert_eq!((text_alone_hint_in(&cache, &src), text_alone_hint_in(&cache, &dir)), (None, None));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A copy an earlier glyd packed of a model whose routers have a choice bias in fp32 holds it rounded to bf16, and chooses other experts than the release
+    /// for ever: it is made again from the release's files, once, in words that say why. Where the release's files are gone the copy stays and runs, and what
+    /// it lost and what to run is said (`rounded_words`); a pack downloaded from the Hub and one in a folder of the user's own are never made again, and say
+    /// how a right one is had. A copy made now says nothing.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_copy_whose_choice_biases_were_rounded_is_made_again_once() {
+        use glyd_gpu::safetensors::Checkpoint;
+        let root = std::env::temp_dir().join(format!("glyd-store-rounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, cache, hub) = (root.join("org").join("moetoy"), root.join("cache"), root.join("hub"));
+        crate::nemotron::tests::biased(&src, 47.0);
+        let config = crate::runtime::config::ModelConfig::load(&src).unwrap();
+        let source = Source::find(src.to_str().unwrap()).unwrap();
+        let layout = Layout::Int4;
+        let dir = cache.join(packed_name(&source, layout));
+        let ui = RefCell::new(Ui::silent());
+        let bias = "backbone.layers.1.mixer.gate.e_score_correction_bias";
+        assert_eq!(crate::pack::run_as_rounding(&source, &config, &dir, layout).unwrap(), 3);
+        let held = |d: &Path| Checkpoint::open(d).unwrap().get(bias).unwrap().1.dtype.clone();
+        assert!(saved(&dir, layout) && held(&dir) == "BF16");
+        let lacking = lacking_in(&cache, &source, &config, layout);
+        assert!(lacking.gone.is_empty() && lacking.rounded.len() == 3 && lacking.rounded[0] == bias, "{lacking:?}");
+        assert_eq!(
+            lacking_words("moetoy", &lacking, layout, Path::new("/c/x")),
+            format!(
+                "The packed copy of moetoy was made by an earlier glyd and holds its routers' choice biases rounded to 16 bits, where this one keeps the release's 32 \
+                 ({bias} and 2 more): packing it again for this GPU ({}) from the release's files, once: /c/x",
+                layout.name()
+            )
+        );
+        // what a run says of the same pack where it cannot be made again: downloaded from the Hub, a copy of a Hub release that is gone, a folder
+        let what = "This pack of moetoy was made by an earlier glyd, which rounded its routers' choice biases to 16 bits: in 3 of 3 layers 16 experts are left with one value.";
+        let (there, copy, own) = (
+            hub.join("models--glyd--moetoy-wren").join("snapshots").join("0123"),
+            cache.join(format!("org--moetoy-0123abcd-{}", layout.name())),
+            root.join("own"),
+        );
+        for (d, fix) in [
+            (&there, "Run: glyd pull glyd/moetoy-wren   which fetches a newer one where there is one"),
+            (&copy, "Run: glyd pull org/moetoy   then start again: it is made again from the release's files, once"),
+            (&own, "Pack the release again with this glyd to have them as the release holds them"),
+        ] {
+            crate::pack::run_as_rounding(&source, &config, d, layout).unwrap();
+            let said = rounded_words_in(&cache, &hub, "moetoy", d).unwrap();
+            assert!(said.starts_with(what) && said.ends_with(fix), "{said}");
+        }
+        // made again, with the release's biases; and once
+        assert_eq!(pack_in(&cache, &source, "org/moetoy", &config, layout, 0, &ui).ok(), Some(dir.clone()));
+        assert!(saved(&dir, layout) && held(&dir) == "F32" && lacking_in(&cache, &source, &config, layout).is_empty());
+        assert_eq!(rounded_words_in(&cache, &hub, "moetoy", &dir), None);
+        std::fs::write(dir.join("kept"), "x").unwrap();
+        assert_eq!(pack_in(&cache, &source, "org/moetoy", &config, layout, 0, &ui).ok(), Some(dir.clone()));
+        assert!(dir.join("kept").exists());
+        // (a release's own directory is no pack, whatever it holds)
+        assert_eq!(rounded_words_in(&cache, &hub, "moetoy", &src), None);
+        // stopped on the way: whatever a start left, the next one gives the pack a fresh save of the release is, byte for byte, and nothing half written is read
+        let weights = |d: &Path| -> std::collections::BTreeMap<String, Vec<u8>> {
+            let files = std::fs::read_dir(d).unwrap().flatten().map(|f| f.path()).filter(|f| f.extension().is_some_and(|x| x == "safetensors"));
+            files.map(|f| (f.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&f).unwrap())).collect()
+        };
+        let fresh = root.join("fresh");
+        crate::pack::run_of(&source, Some(&config), None, &fresh, 16, layout, true).unwrap();
+        let want = weights(&fresh);
+        assert!(!want.is_empty() && weights(&dir) == want);
+        let half = cache.join(".packing-1");
+        for moved in [false, true] {
+            // the earlier copy, still in its place or moved aside for a new one that never came; and a packing that ended in the middle of its first file
+            std::fs::remove_dir_all(&dir).unwrap();
+            crate::pack::run_as_rounding(&source, &config, &dir, layout).unwrap();
+            if moved {
+                std::fs::rename(&dir, aside(&dir)).unwrap();
+            }
+            std::fs::create_dir_all(&half).unwrap();
+            for (name, bytes) in &want {
+                std::fs::write(half.join(name), &bytes[..bytes.len() / 2]).unwrap();
+            }
+            std::fs::copy(fresh.join("glyd.json"), half.join("glyd.json")).unwrap();
+            let heard = RefCell::new(Ui::listening());
+            assert_eq!(pack_in(&cache, &source, "org/moetoy", &config, layout, 0, &heard).ok(), Some(dir.clone()), "moved aside: {moved}");
+            let again = heard.borrow().heard().iter().filter(|l| l.contains("choice biases rounded to 16 bits") && l.contains("once")).count();
+            assert!(again == 1 && weights(&dir) == want && held(&dir) == "F32", "moved aside: {moved}, {:?}", heard.borrow().heard());
+            assert!(!aside(&dir).exists() && !half.exists(), "moved aside: {moved}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The copy of a model's experts that an earlier packer made (its glyd.json names the first fit, or none, as every copy made before they were named) is packed
+    /// again from the release, once, and the start says so; one of this packer's is kept as it is, and so are one of a later packer's and one of a level whose
+    /// codes are chosen as before. Two starts at once make it once. Where it cannot be made again the start reads it as it is and says why, and a start stopped while the new copy
+    /// takes the old one's place finds the old one.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_copy_of_experts_by_an_earlier_packer_is_made_again_once() {
+        use crate::dynamic::experts::SavedExperts;
+        let root = std::env::temp_dir().join(format!("glyd-store-experts-fit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, cache) = (root.join("org").join("small"), root.join("cache"));
+        crate::logits::qwen4_random(&src).unwrap();
+        let config = crate::runtime::config::ModelConfig::load(&src).unwrap();
+        let source = Source::find(src.to_str().unwrap()).unwrap();
+        // (a start: its copy, and what it says)
+        let start = |layout: Layout| {
+            let ui = RefCell::new(Ui::listening());
+            let made = save_experts_in(&cache, &source, "org/small", &config, layout, 0, &ui).ok().unwrap();
+            let said = ui.borrow().heard().to_vec();
+            (made, said)
+        };
+        let again =
+            |said: &[String]| said.iter().filter(|l| l.contains("made by an earlier glyd") && l.contains("packing them again") && l.contains("once")).count();
+        let fit = |dir: &Path| SavedExperts::open(dir).unwrap().unwrap().fit;
+        let name_fit = |dir: &Path, fit: Option<u64>| {
+            let at = dir.join("glyd.json");
+            let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&at).unwrap()).unwrap();
+            v.as_object_mut().unwrap().remove("fit");
+            if let Some(n) = fit {
+                v["fit"] = n.into();
+            }
+            std::fs::write(at, v.to_string()).unwrap();
+        };
+        for (layout, now) in [(Layout::Int6, 2), (Layout::Int5, 1), (Layout::Int4, 2)] {
+            let dir = cache.join(packed_name(&source, layout));
+            let (made, said) = start(layout);
+            assert!(made.as_deref() == Some(&*dir) && fit(&dir) == now && again(&said) == 0 && said.iter().any(|l| l.starts_with("Packing ")), "{said:?}");
+            for planted in [None, Some(1), Some(now), Some(now + 1)] {
+                let what = format!("{layout:?}, a copy whose fit is {planted:?}");
+                name_fit(&dir, planted);
+                std::fs::write(dir.join("of-the-old-copy"), "x").unwrap();
+                let earlier = planted.unwrap_or(1) < now;
+                let (made, said) = start(layout);
+                assert_eq!(made.as_deref(), Some(&*dir), "{what}");
+                assert_eq!((again(&said), said.is_empty()), (earlier as usize, !earlier), "{what}: {said:?}");
+                assert_eq!((fit(&dir), dir.join("of-the-old-copy").exists()), (if earlier { now } else { planted.unwrap_or(1) }, !earlier), "{what}");
+                // (once: the next start finds it)
+                assert!(start(layout).1.is_empty(), "{what}");
+            }
+        }
+        let layout = Layout::Int4;
+        let dir = cache.join(packed_name(&source, layout));
+        // two starts at once: one packs, the other waits for it and reads what it made
+        name_fit(&dir, None);
+        let said: Vec<Vec<String>> = std::thread::scope(|s| [s.spawn(|| start(layout)), s.spawn(|| start(layout))].map(|t| t.join().unwrap().1).into());
+        assert!(said.iter().map(|l| again(l)).sum::<usize>() == 1 && fit(&dir) == 2, "{said:?}");
+        // a start stopped between the two moves of `replace_old`: the old copy is back, and nothing is packed; stopped after them, the old one is taken out
+        std::fs::rename(&dir, aside(&dir)).unwrap();
+        name_fit(&aside(&dir), Some(2));
+        assert!(!dir.exists());
+        let (made, said) = start(layout);
+        assert!(made.as_deref() == Some(&*dir) && said.is_empty() && !aside(&dir).exists(), "{said:?}");
+        std::fs::create_dir(aside(&dir)).unwrap();
+        put_back(&dir);
+        assert!(!aside(&dir).exists() && fit(&dir) == 2);
+        // the new copy cannot take its place (here: there is none): the old one stays
+        assert!(replace_old(&dir, &cache.join("none")).is_err() && fit(&dir) == 2 && !aside(&dir).exists());
+        // the release's experts gone: the old copy is read as it is, and said
+        name_fit(&dir, None);
+        for f in std::fs::read_dir(&src).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|x| x == "safetensors")) {
+            std::fs::remove_file(f.path()).unwrap();
+        }
+        let (made, said) = start(layout);
+        assert!(made.as_deref() == Some(&*dir) && fit(&dir) == 1, "{said:?}");
+        assert!(said.last().is_some_and(|l| l.contains("are read from the packed copy an earlier glyd made, and not packed again: that stopped")), "{said:?}");
+        // a folder that cannot be written (nothing is packed to be refused at the end); whoever may write everywhere is not refused
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            if !writes(&dir) {
+                let (made, said) = start(layout);
+                assert!(made.as_deref() == Some(&*dir) && said.len() == 1 && said[0].ends_with("cannot be written."), "{said:?}");
+            }
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -17,6 +17,15 @@ __device__ __forceinline__ float warp_max(float v) {
 __device__ __forceinline__ float wval(bf16 v) { return b2f(v); }
 __device__ __forceinline__ float wval(float v) { return v; }
 
+// The taps' sum over a row's last three inputs s and its own xv, then SiLU: the reference's order, the taps oldest first, no fused multiply-add.
+__device__ __forceinline__ bf16 silu_taps(float w0, float w1, float w2, float w3, const float* s, float xv) {
+    float acc = __fmul_rn(w0, s[0]);
+    acc = __fadd_rn(acc, __fmul_rn(w1, s[1]));
+    acc = __fadd_rn(acc, __fmul_rn(w2, s[2]));
+    acc = __fadd_rn(acc, __fmul_rn(w3, xv));
+    return f2b(acc / (1.f + expf(-acc)));
+}
+
 template <typename W, typename Keep>
 __device__ __forceinline__ void conv_silu_of(const bf16* x, int xs, const W* w, const bf16* st, const Keep& to, bf16* y, int run, int cut, int n, int C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -24,12 +33,7 @@ __device__ __forceinline__ void conv_silu_of(const bf16* x, int xs, const W* w, 
     const float w0 = wval(w[c * 4]), w1 = wval(w[c * 4 + 1]), w2 = wval(w[c * 4 + 2]), w3 = wval(w[c * 4 + 3]);
     auto in = [&](int t) { return b2f(x[(size_t)t * xs + c]); };
     causal_walk<3, Keep::each>(run, cut, n, 3, in, [&](int j) { return b2f(st[j * C + c]); }, [&](int t, int j, float v) { to.at(t)[j * C + c] = f2b(v); }, [&](int t, const float* s, float xv) {
-        // (the reference's order: the taps oldest first, no fused multiply-add)
-        float acc = __fmul_rn(w0, s[0]);
-        acc = __fadd_rn(acc, __fmul_rn(w1, s[1]));
-        acc = __fadd_rn(acc, __fmul_rn(w2, s[2]));
-        acc = __fadd_rn(acc, __fmul_rn(w3, xv));
-        y[(size_t)t * C + c] = f2b(acc / (1.f + expf(-acc)));
+        y[(size_t)t * C + c] = silu_taps(w0, w1, w2, w3, s, xv);
     });
 }
 

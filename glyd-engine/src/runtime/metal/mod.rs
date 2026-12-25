@@ -107,9 +107,12 @@ pub struct PassCost {
 /// Seconds a prompt token's product takes per parameter by the kernels made for speed (products.metal): 512 tokens x [8192, 2560] in 6.6 to 6.9 ms.
 pub const PRODUCT_S: f64 = 6.5e-13;
 /// How many times that a parameter costs by the plain kernels: a dense matrix of f32 values, or of columns not in sixteens (4.7 s for 512 tokens x 1e9);
-/// a pack of a layout with no kernel of its own, or experts gathered (0.85 s for 8 tokens x 3.7e9).
+/// a pack of a layout with no kernel of its own (0.85 s for 8 tokens x 3.7e9).
 pub const PLAIN: f64 = 14.0;
 pub const PLAIN_PACK: f64 = 45.0;
+/// How many times that a chosen expert's parameter costs by the experts' kernels (products.metal: six, five and four bits), whose pairs of one expert in a
+/// prompt's chunk are fewer than its tokens: the middle of what an Apple M2 took over chunks of 32 to 512 tokens, for 32 to 128 experts of 512 to 896 rows.
+pub const EXPERTS: f64 = 6.0;
 /// Seconds a prompt token's attention takes per position per query width (110.5 ms for 512 tokens x 32,768 positions x 2,560), and how many times that
 /// where the heads are not of the prompt's kernel (90.8 ms for 512 tokens x 3,728 positions x 2,560).
 pub const ATTN_S: f64 = 2.6e-12;
@@ -123,17 +126,30 @@ pub fn in_eights(hd: usize, vd: usize) -> bool {
 
 /// The query heads of one key head that a launch of attention.metal's `attention_few` takes together, the most first: each reads the key head's rows once.
 pub const HEADS_AT_ONCE: [usize; 6] = [8, 5, 4, 3, 2, 1];
-/// The most parts of `attention_few` (its AT_PARTS), and the threadgroup memory every Apple GPU has at least. (An older GPU may give the kernel smaller
+/// The chips on which it was timed from how many query heads of one key head on matrices whose rows are the heads (attention.metal's `attention_heads`, for
+/// widths of whole eights) take less time than `attention_few`: for heads up to 64 wide, and for wider ones. On the M2 (10 cores) a head alone, and two of
+/// 128, took longer by matrices whose other rows stand empty.
+pub const HEADS_TIMED: [(&str, [usize; 2]); 1] = [("Apple M2", [2, 3])];
+/// The same on any other chip: only where the matrices' rows are half full or more, which on the chip that was timed was far from even. What is expected
+/// there, not measured: a chip on which they take longer gets a line of its own above, and `[usize::MAX; 2]` keeps `attention_few` for every shape.
+pub const HEADS_UNTIMED: [usize; 2] = [4, 4];
+
+/// The least query heads of one key head, as wide as `width` (their keys or values, whichever are wider), that go by matrices on `chip`.
+pub fn heads_by_matrices(chip: &str, width: usize) -> usize {
+    HEADS_TIMED.iter().find(|(c, _)| *c == chip).map_or(HEADS_UNTIMED, |&(_, least)| least)[(width > 64) as usize]
+}
+
+/// The most parts of `attention_few` and `attention_heads` (their AT_PARTS), and the threadgroup memory every Apple GPU has at least. (An older GPU may give the kernel smaller
 /// groups than these parts ask for: gpu.rs, `widest`. It then has fewer parts, whose sums are added in another order.)
 const ATTENTION_PARTS: usize = 16;
 const THREADGROUP_BYTES: usize = 32 << 10;
 
-/// The parts `attention_few` cuts `positions` in, for `heads` query heads taken together on each of `kv` key heads, their values `vd` wide: enough SIMD
+/// The parts these two cut `positions` in, for `heads` query heads taken together on each of `kv` key heads, their values `vd` wide: enough SIMD
 /// groups that the GPU's cores keep reading (128 in all), each of at least 32 positions, whose sums (heads x vd values a part) fit beside the kernel's own
 /// two values a head and part. Measured on an Apple M4 for 8 key heads of 5 query heads of 64 values at 3,728 positions: 4 parts read 49 GB/s, 8 parts 73,
 /// 16 parts 92; at 256 positions 8 parts take 0.028 ms and 16 0.036.
 pub fn attention_parts(kv: usize, heads: usize, vd: usize, positions: usize) -> usize {
-    let fit = (THREADGROUP_BYTES - 4 * 2 * ATTENTION_PARTS * heads) / (4 * heads * vd).max(1);
+    let fit = (THREADGROUP_BYTES - 4 * 2 * ATTENTION_PARTS * HEADS_AT_ONCE[0]) / (4 * heads * vd).max(1);
     let most = fit.min(positions / 32).clamp(1, ATTENTION_PARTS);
     128usize.div_ceil(kv).next_power_of_two().min(1 << most.ilog2())
 }
@@ -319,6 +335,16 @@ mod tests {
                 let bytes = (4 * parts * heads * vd).next_multiple_of(16) + 4 * 2 * super::ATTENTION_PARTS * heads;
                 assert!(parts.is_power_of_two() && parts <= 16 && bytes <= 32 << 10, "{heads} heads of {vd} over {kv}, {positions}: {parts} parts, {bytes}");
             }
+        }
+    }
+
+    /// The query heads that go by matrices: the M2's own limits by its own name alone; every other chip, one of its family too, from four on.
+    #[test]
+    fn a_chip_that_was_not_timed_takes_matrices_from_four_heads() {
+        use super::heads_by_matrices;
+        assert_eq!([64, 65, 32, 128].map(|w| heads_by_matrices("Apple M2", w)), [2, 3, 2, 3]);
+        for chip in ["Apple M2 Pro", "Apple M1", "Apple M4 Max", "Apple M5", ""] {
+            assert_eq!([64, 128].map(|w| heads_by_matrices(chip, w)), [4, 4], "{chip}");
         }
     }
 

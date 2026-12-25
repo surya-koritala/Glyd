@@ -1,6 +1,7 @@
 //! The description executor's blocks in the host tier of KV pages (#569; src/kv_host.rs, docs/serve-api.md "The host tier of KV pages"). A named block that the
 //! pools will take for another use, or drop for room, is copied to the host before the step that writes it (`Pages::clean_next`, `take_leaving`):
-//! in every layer group that holds its name, each ring's bytes of it as the pools hold them, the copy a swap makes of a sequence (src/dynamic/swap.rs): a ring in
+//! in every layer group that holds its name (a sliding group's only where a request may go on from there: not a block that a window has passed and that lies in no
+//! window worth keeping, `Pool::passed`), each ring's bytes of it as the pools hold them, the copy a swap makes of a sequence (src/dynamic/swap.rs): a ring in
 //! bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its keys), a ring in 12-bit pages as `Lib::kv_save` images its page
 //! (the page, the escape chunks its directory names, its raw slab where it is raw), with the places of chunks and of a slab it does not hold left out. A model
 //! with recurrent states (the delta rule's, Mamba-2's, Kimi delta attention's, the short convolutions', DeepSeek-V4's compressors' open windows) has the states
@@ -381,6 +382,8 @@ struct Queue {
     out: Vec<(u128, HostBlock)>,
     owed: VecDeque<Owed>,
     armed: Option<Step>,
+    /// The step is counted, and the copies beside it and the event it begins with are still to be queued (`Dyn::host_beside`).
+    due: bool,
     expect: f64,
     ahead: Vec<usize>,
     next: Vec<u128>,
@@ -621,12 +624,14 @@ impl Drop for Stage {
 }
 
 /// Where a development build's check makes a copy back from the host fail (`fail_copy_back`; `glyd-engine keepcheck CASE --kv-host`): the blocks taken and nothing
-/// copied into them, or the copy made and its end not waited for; or lets it end with a recurrent model's states made zeros, which the check's comparison must see.
+/// copied into them, or the copy made and its end not waited for; or lets it end with a recurrent model's states made zeros, or with those of a boundary before, which the check's comparison
+/// must see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
     BeforeCopy = 1,
     AfterCopy = 2,
     SpoiledStates = 3,
+    EarlierStates = 4,
 }
 
 /// The place the next copy back fails at (0: none).
@@ -824,8 +829,6 @@ impl Dyn {
         if let Some(pg) = self.paged.as_mut() {
             pg.pages.host_keep(made.is_some());
         }
-        // (nor is any copy of a recurrent model's states the host's: its store begins empty)
-        self.named.lru.unsend_all();
         let block = |s: &Shape| (0..s.groups.len()).map(|g| s.staged(g)).sum::<usize>();
         self.host_kv = made.map(|(shape, stage)| HostKv {
             lead: (LEAD * (self.chunk / BLOCK + 1)).max((limit / LEAD_SHARE) as usize / block(&shape)),
@@ -1075,16 +1078,23 @@ impl Dyn {
         if !(pg.pages.came_back(k) || hx.stage.borrow().quiet()?) {
             return Ok(());
         }
-        self.host_tell(k);
+        let passing = self.host_passing();
+        self.host_tell(k, &passing);
         self.host_copy(Which::Keys(&[k]), false)
     }
 
-    /// The block named `key` owed to the host with every group's block that holds the name, where it is not already: its states are to go.
-    fn host_tell(&mut self, key: u128) {
+    /// The blocks that the sequences whose blocks go next (`Queue::ahead`) will give up as passed (`Pages::passing`).
+    fn host_passing(&self) -> Vec<(usize, u32)> {
+        self.host_kv.as_ref().zip(self.paged.as_ref()).map_or_else(Vec::new, |(hx, pg)| pg.pages.passing(&hx.q.borrow().ahead))
+    }
+
+    /// The block named `key` owed to the host with every group's block that holds the name, where it is not already: its states are to go, or it goes next itself. Not those of `passing`
+    /// (`Pages::passing`), which no request goes on from.
+    fn host_tell(&mut self, key: u128, passing: &[(usize, u32)]) {
         let (Some(hx), Some(pg)) = (self.host_kv.as_mut(), self.paged.as_mut()) else { return };
         let q = hx.q.get_mut();
         if !q.owed.iter().any(|o| o.key == key) {
-            q.owed.extend(pg.pages.tell(key).map(Owed::from));
+            q.owed.extend(pg.pages.tell(key, passing).map(Owed::from));
         }
     }
 
@@ -1260,7 +1270,7 @@ impl Dyn {
     }
 
     /// Before a step that writes `writes` (each a sequence's slot, its first token written and how many: a decode row one, a prompt's chunk its
-    /// tokens): the owed blocks it writes sent to the host first, then blocks sent ahead (`host_send_ahead`).
+    /// tokens): the owed blocks it writes sent to the host first, then the blocks to be sent ahead named, which `host_beside` sends.
     pub(super) fn host_before(&mut self, writes: &[(usize, usize, usize)]) -> Result<()> {
         #[cfg(feature = "dev")]
         if let Some(pg) = &self.paged {
@@ -1279,10 +1289,25 @@ impl Dyn {
         let rows: usize = writes.iter().map(|x| x.2).sum();
         let q = self.host_kv.as_mut().expect("on").q.get_mut();
         q.expect = q.paces.expect(rows);
-        self.host_send_ahead()?;
+        (q.armed, q.due) = (Some(Step { rows, tells: true }), true);
         let hx = self.host_kv.as_mut().expect("on");
-        let q = hx.q.get_mut();
-        q.armed = Some(Step { rows, tells: true });
+        if hx.stage.get_mut().ahead() {
+            let next = std::mem::take(&mut hx.q.get_mut().next);
+            let passing = self.host_passing();
+            self.named.lru.unsent().into_iter().chain(next).for_each(|k| self.host_tell(k, &passing));
+        }
+        Ok(())
+    }
+
+    /// The copies beside the step `host_before` counted (`host_send_ahead`) and the event it begins with, queued on the stream once: by a step launched ahead as it is
+    /// launched, which waits for nothing; by any other as its tokens are embedded (`Dyn::embed`), behind the last wait of its host's work for the stream and before its first
+    /// launch. Queued before that wait, the host waited for the copies to end, the GPU idle after them until the pass's rows were gathered and launched.
+    pub(super) fn host_beside(&self) -> Result<()> {
+        let Some(hx) = &self.host_kv else { return Ok(()) };
+        if !std::mem::take(&mut hx.q.borrow_mut().due) {
+            return Ok(());
+        }
+        self.host_send_ahead(hx)?;
         hx.steps.iter().find(|t| t.rows.get().is_none()).map_or(Ok(()), |t| t.began.record(self.dev.stream))
     }
 
@@ -1290,13 +1315,10 @@ impl Dyn {
     /// pool of them keeps among them (it writes one over at every prompt's end), then the blocks the pools would give out next (`host_look_ahead`). As many
     /// bytes as SHARE of the steps' time so far has room for at the rate this GPU gathers them (one block, where no such step was timed yet), and none while the
     /// GPU's memory for them is in use.
-    fn host_send_ahead(&mut self) -> Result<()> {
-        if !self.host_kv.as_mut().is_some_and(|hx| hx.stage.get_mut().ahead()) {
+    fn host_send_ahead(&self, hx: &HostKv) -> Result<()> {
+        if !hx.stage.borrow().ahead() {
             return Ok(());
         }
-        let next = self.host_kv.as_mut().map_or_else(Vec::new, |hx| std::mem::take(&mut hx.q.get_mut().next));
-        self.named.lru.unsent().into_iter().chain(next).for_each(|k| self.host_tell(k));
-        let hx = self.host_kv.as_ref().expect("on");
         let (at_once, part) = (hx.stage.borrow().gpu.len(), hx.stage.borrow().part);
         let (mut room, mut owed) = {
             let q = &mut *hx.q.borrow_mut();
@@ -1369,9 +1391,15 @@ impl Dyn {
     /// (`host_land`). Once a step.
     pub(super) fn host_window(&self) -> Result<()> {
         let Some(hx) = &self.host_kv else { return Ok(()) };
-        let Some(step) = hx.q.borrow_mut().armed.take() else { return Ok(()) };
-        // (the pair `host_before` began: the first that waits to be read by no one. One whose time tells nothing is left to the next step, which begins it again)
-        if let Some(t) = hx.steps.iter().find(|t| step.tells && t.rows.get().is_none()) {
+        let (Some(step), due) = ({
+            let q = &mut *hx.q.borrow_mut();
+            (q.armed.take(), std::mem::take(&mut q.due))
+        }) else {
+            return Ok(());
+        };
+        // (the pair `host_beside` began: the first that waits to be read by no one; none where the step failed before it embedded its tokens. One whose
+        // time tells nothing is left to the next step, which begins it again)
+        if let Some(t) = hx.steps.iter().find(|t| !due && step.tells && t.rows.get().is_none()) {
             t.ended.record(self.dev.stream)?;
             t.rows.set(Some(step.rows));
         }
@@ -1689,6 +1717,10 @@ impl Dyn {
                     // (the host has them)
                     self.named.lru.sent(i);
                     let spoiled = asked(Fault::SpoiledStates);
+                    // (those of a boundary before: of the sequence's start, which are zeros, where the copy brings none)
+                    let before =
+                        asked(Fault::EarlierStates).then(|| keys[..n - 1].iter().rev().find_map(|k| read.iter().find(|x| x.0 == *k)?.1.states.as_ref()));
+                    let (states, spoiled) = (before.flatten().unwrap_or(states), spoiled || before == Some(None));
                     self.fill_copy(i, |e, i| {
                         states.iter().enumerate().try_for_each(|(j, s)| if spoiled { e.named.bufs[i][j].zero() } else { e.named.bufs[i][j].write(0, s) })
                     })?;
@@ -1965,15 +1997,15 @@ mod tests {
     /// every entry a step at its end reads holds the tokens of a sequence that ran them and never lost a block. Its blocks are found by name afterwards as any are.
     #[test]
     fn a_conversations_blocks_that_left_the_pools_come_back_from_the_host() {
-        // (the whole of its start, ten blocks; and a request that shares its first six alone, whose window is of blocks the sliding group passed in the middle of the
-        // conversation: those on the host are its to read, by the same names, and hold the same tokens)
+        // (the whole of its start, ten blocks; and the first six, where its prompt ended: their window is of blocks the sliding group passed as the reply was written, which are kept for the next
+        // turn (`Pages::prompt_ends`), and come back by the same names with the same tokens)
         for start in [10, 6] {
-            come_back(start);
+            come_back(start, 6);
         }
     }
 
-    /// `a_conversations_blocks_that_left_the_pools_come_back_from_the_host` for a next request that shares the conversation's first `start` blocks.
-    fn come_back(start: usize) {
+    /// `a_conversations_blocks_that_left_the_pools_come_back_from_the_host` for a next request that shares the conversation's first `start` blocks, whose prompt was `prompt` blocks.
+    fn come_back(start: usize, prompt: usize) {
         let (slots, ctx, slack, window) = (3, 1024, 32, 48);
         let mut p = Pages::new(&[24, 24], &[None, Some(window + slack)], slots, ctx);
         p.host_keep(true);
@@ -2009,6 +2041,7 @@ mod tests {
         // the conversation: 160 tokens in passes of 32, its full blocks named after each pass (as the scheduler does)
         let conv = toks(1, 160);
         let keys = crate::kv::block_names(root, &conv);
+        p.prompt_ends(0, prompt * BLOCK, BLOCK, slack);
         for to in (32..=160).step_by(32) {
             assert!(p.grow(0, to));
             assert_eq!(out(&gpu, &mut p, &mut store), 0, "nothing leaves while there is room");
@@ -2129,7 +2162,7 @@ mod tests {
         assert_eq!(p.adopt(1, &keys, slack), 320);
         p.release(1);
         // copied ahead: of the 5 blocks a growth takes first, 3 are free, so the 2 oldest named ones (the chain's end), each in both groups; told once
-        let ahead: Vec<Leaving> = p.clean_next(&[], 8, 5, &[0, 1]).into_iter().filter_map(|k| p.tell(k)).collect();
+        let ahead: Vec<Leaving> = p.clean_next(&[], 8, 5, &[0, 1]).into_iter().filter_map(|k| p.tell(k, &[])).collect();
         assert_eq!(ahead.iter().map(|l| (l.key, l.blocks.len())).collect::<Vec<_>>(), vec![(keys[19], 2), (keys[18], 2)]);
         assert!(p.clean_next(&[], 8, 5, &[0, 1]).is_empty());
         owe(&mut q, ahead);

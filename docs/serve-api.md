@@ -33,8 +33,9 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
 - The GPU is the one with the most free memory of those CUDA_VISIBLE_DEVICES shows. The context is `--ctx N` (`--context`);
   without it, what fits, up to 32,768 at a level (served to several users, what fits each of them, at least 4,096). `--users N`
   (4 if not given) is how many requests run at once: 1 to 64 for a model on one GPU, as many as the GPU's memory holds (the server says how many); a model
-  over several GPUs (in stages, or every layer across them) as many as every GPU holds beside its part of the model; a model with a draft model, or one with an
-  operation that takes one sequence, runs one request at a time (the others wait in order).
+  over several GPUs (in stages, or every layer across them) as many as every GPU holds beside its part of the model; a model with an operation that takes
+  one sequence runs one request at a time (the others wait in order). A model's own draft model (Gemma 4's) guesses for one user at a time: a server of
+  several does not load it and says so at its start, and one of `--users 1` loads it.
 - The keys and values are in bf16 pages, or in the lossless 12-bit pages where `GLYD_KV=lossless` asks for them (where the model's attention has heads of 128, 256 or 512 channels or is a latent attention, and no draft model runs beside it) and the plan finds that
   they reserve no more than bf16 pages for the context and users asked: both formats are lossless, so the plan never takes a lower level for the 12-bit pages. The plan chooses and the loader
   follows it. The start's `Plan:` line says which (`keys and values in bf16` / `in 12-bit pages`) and `fit --json` has it as `kv_format` (`bf16` or `12-bit`); `/v1/glyd/info`'s `precision.kv` says what was loaded.
@@ -260,7 +261,7 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 ## Operations: metrics, readiness and drain
 
 `GET /metrics` (guarded by the key where there is one: Prometheus takes `authorization: {credentials: ...}` in its scrape config; `--metrics-no-auth` answers it without the key, for a router that sends none, as llm-d's) answers, from the first request on, the
-figures below. They are the operator's: some of them count what was found in the cache, whatever callers are told of it (`cache_salt`, below), so do not leave this route open to a server's users.
+figures below. They are the operator's: some of them count what was found in the cache, whatever callers are told of it, so do not leave this route open to a server's users.
 
 | metric | kind | what |
 |---|---|---|
@@ -1454,15 +1455,15 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token past the 64
   likeliest of its place is ranked 65, the least its rank can be, where the GPU gives those alone) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
   own `prompt_logprobs`. A plain completion's `echo` with `logprobs` takes the same path: its `logprobs` list the prompt's tokens first, the first with `null`.
-  Such a prompt is read whole, since a block found in the cache holds no logits, in its own prompt passes with the model's head on every row: the figures
-  are those passes', the reply after them is the one the request has without the option, and the first choice reads the prompt for all of its choices. The
-  passes hold that prompt alone, and shorter pieces of it while other requests' replies are written, so those go on between them: such a reply waits about
-  as long for one as for a plain prompt's pass, and longer where more than 64 likeliest tokens a place are asked for. A piece of another size may give a
-  figure other last bits: the same text scored on a quiet server and on a busy one may differ slightly, as a plain prompt's reply may. With
-  `--exact-replies`, and for a model over several GPUs, the prompt is read a token a step instead, a decode step for each of its tokens, and the server's
-  log says so once. A streamed request that asks for them is refused (400). Each token is named `token_id:N` where the request says
-  `return_tokens_as_token_ids`, or where the server was started with `--return-tokens-as-token-ids` and the request does not say otherwise
-  (`defaults.return_tokens_as_token_ids` in /v1/glyd/info): every token is then had back from its id, a piece of a character too.
+  Such a prompt is read whole, since a block found in the cache holds no logits, in its own prompt passes with the model's head on every row: the figures are those passes', the
+  reply after them is the one the request has without the option, and the first choice reads the prompt for all of its choices. The passes hold that prompt
+  alone, and shorter pieces of it while other requests' replies are written, so those go on between them: such a reply waits about as long for one as for a
+  plain prompt's pass, and longer where more than 64 likeliest tokens a place are asked for. A piece of another size may give a figure other last bits: the
+  same text scored on a quiet server and on a busy one may differ slightly, as a plain prompt's reply may. With `--exact-replies`, and for a model over
+  several GPUs, the prompt is read a token a step instead, a decode step for each of its tokens, and the server's log says so once. A streamed request that
+  asks for them is refused (400). Each token is named `token_id:N` where the request says `return_tokens_as_token_ids`, or where the server was started
+  with `--return-tokens-as-token-ids` and the request does not say otherwise (`defaults.return_tokens_as_token_ids` in /v1/glyd/info): every token is then
+  had back from its id, a piece of a character too.
 - `continue_final_message: true` (vLLM's field; a chat's) leaves the conversation's last message open: the reply goes on with it, a prefill of the answer. The
   prompt is what transformers makes of it: the message's text (its last text part) marked, the conversation rendered with no generation prompt, and cut where
   the mark is, so the end of the turn the template writes after it is not there (a template that strips the text's end is cut at the text's own end). The
@@ -1495,12 +1496,14 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   nothing: prompt lookup is off, the model's own draft head is left out, and a model that has a draft model needs `--no-draft` beside it. A server whose model
   it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
   `--no-draft` turns drafting off for every request.
-  The drafts are a draft model's where there is one; else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout and Nemotron 3), which the
+  The drafts are a draft model's where there is one; else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
   server loads at every level but penguin (where it does not yet, and says so). Where `--context` says how long a conversation is, that is held first and the
   head loaded where there is room beside it; where it does not, the head has its room before the context grows over the GPU, down to 8,192 tokens a user, and
   the plan says what the context would be without it. The head takes memory: on a GPU the model and its conversations fill, each conversation is shorter with
   it than without, and `--no-draft` leaves it out and gives the room back. It guesses for every user at once, as many tokens as its guesses so far and the
-  times of the steps say pay; on a model with experts these can make a step of several users more than 16 rows (above). Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
+  times of the steps say pay. On a model with experts they can make a step more than 16 rows (above) from 5 users on, where without a head that begins at 17: from there a reply may
+  part from the one with no guesses where two tokens are nearly as likely, and `--exact-replies`, which leaves the head out, holds the words. Qwen4's guesses only for a request that runs alone, since a guess
+  cannot yet be taken back in its n-gram memory beside other requests; while several run nothing is guessed. Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
   are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone;
   a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted.
@@ -2271,7 +2274,7 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   and the blocks the copies would take the place of, which go to the host first) at the rates its copies to the host and back have gone at (measured on a
   block as the tier is turned on, then on every copy), against the tokens the copy saves at the rate the prompt passes have run at. A copy is taken where it
   is priced under four fifths of the recompute (`kv_host::pays`, `a_copy_back_priced_over_its_recompute_is_declined_and_costs_nothing`). One that is declined
-  costs the request nothing: the store is not touched and the prompt runs as with the tier off. (A rule that priced the first copy of a start at the link's
+  costs the request nothing: nothing is copied and the prompt runs as with the tier off. (A rule that priced the first copy of a start at the link's
   nominal 25 GB/s copied a 1,000-token prefix back in 0.40 s on an RTX 4080 SUPER where running it again took 0.29 s:
   benchmarks/gpu/rtx4080s-kv-host-tier-2026-12-02.)
 - A poor reading of those rates does not last. At the start one far under what the GPU's bus carries (a thirty-second of it) is asked again a few times before it is used, since another program may
@@ -2290,6 +2293,9 @@ counts those found on the GPU, and tells them by the same rule (a request with a
 - Eviction is by bytes: a block goes only where no block after it is held, so a system prompt several conversations share stays while any of them is held, and
   a chain goes from its end back (the tails of old answers first); the least recently used goes first, and of blocks of the same age a reply's before a prompt's.
   A server whose conversations take turns and hold more than the tier in all finds little of them there, and runs their tokens again: give it more.
+- On a model with sliding-window layers whole conversations go: the one asked for longest ago first, wherever its last request found it (on the GPU or in the
+  tier). Where conversations take turns, more of them than the tier has room for, those it holds stay and are found at every turn: one that comes back after
+  longer than any of them was away gets a place only once in 32 requests.
 - A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
 - `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...,
   "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"measured_again":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their
@@ -2308,7 +2314,9 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   as they are kept, since the GPU keeps a few and writes one over at every prompt's end. The GPU gathers a step's blocks into memory of its own before the step's work, and one transfer brings them to the computer beside the steps: no
   step waits for the link. A block taken before it was copied is sent so before the step that writes it, where the transfers before have made way.
   What goes is every layer
-  group's copy of the block that holds its name then: a ring in bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its
+  group's copy of the block that holds its name then, of sliding-window layers only the windows a later request is likely to go on from (those the cache keeps, too: behind a prompt's
+  end, behind a conversation's last token, behind the end of a start that was found, and behind one that was lost and run again): a block that a window has only passed goes without a copy
+  (`a_tier_holds_the_windows_conversations_go_on_from`), and a request that parts from an earlier one there runs its start again once, after which the GPU keeps that window. A copy has a ring in bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its
   keys), a ring in lossless 12-bit pages as the page is (its escape chunks and its raw slab with it), and, for a model with recurrent states (Gated DeltaNet,
   Mamba-2, Kimi delta attention, short convolutions, DeepSeek-V4's compressors), the states after the block's last token where the block ends a boundary whose
   states the engine keeps; a block that ends none goes without them, and a start is found on the host only to a block that has them, as on the GPU. A block's

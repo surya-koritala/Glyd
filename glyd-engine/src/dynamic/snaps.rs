@@ -101,11 +101,6 @@ impl Lru {
         self.sent[i].set(true);
     }
 
-    /// The host tier begins with nothing: it has none of the copies.
-    pub(crate) fn unsend_all(&self) {
-        self.sent.iter().for_each(|s| s.set(false));
-    }
-
     /// The copy to write `key`'s states into as they come from the host with the bytes of `block`, which has no name until all of it is there: one kept for the
     /// same name and block is of the time before the block was someone else's, or of a copy back that failed, and is written over. None: there is no copy.
     pub(crate) fn renew(&mut self, key: u128, block: u32) -> Option<usize> {
@@ -227,7 +222,7 @@ mod tests {
     }
 
     /// The copies the host has yet to be sent are told the next to be written over first, and the one a new copy would be written over is told until it is sent; a copy
-    /// made anew is to be sent again, and every one to a tier turned on anew.
+    /// made anew is to be sent again.
     #[test]
     fn a_copy_the_host_does_not_have_is_told_before_it_is_written_over() {
         let mut l = Lru::new(2);
@@ -238,10 +233,6 @@ mod tests {
         l.sent(b);
         assert_eq!((l.unsent(), l.leaves(33)), (vec![11], None));
         assert_eq!((l.place(33, 8), l.unsent(), l.leaves(44)), (Some(b), vec![11, 33], Some(11)));
-        l.sent(a);
-        assert_eq!(l.unsent(), vec![33]);
-        l.unsend_all();
-        assert_eq!((l.unsent(), l.leaves(44)), (vec![11, 33], Some(11)), "a tier turned on anew has none of them");
         l.let_go(a);
         assert_eq!((l.unsent(), l.leaves(44), Lru::new(0).leaves(11)), (vec![33], None, None), "a free copy is written before any is written over");
     }

@@ -3,7 +3,7 @@
 //! host packs and multiplies them in a minute) and token counts from 1 (a decode step) to a prompt chunk. Each line is a case, a layout and a count of tokens, with how far the GPU is from the CPU at each stage
 //! and the bound it keeps: the router's logits (fp32), its experts and weights (equal; a tie the CPU breaks otherwise is allowed where the two scores are equal to 1e-6), the plan of the pairs sorted by expert (exact), the
 //! experts' intermediate rows, the routed sum, and the sum with the shared expert; a bf16 output is bounded by its largest value (the sums are in another order, the roundings are the same). Then single experts by their own packs at offsets in the stack (the first product of the first, a middle and the last expert against the CPU's: the strides are right), and the decode step as a
-//! CUDA graph, replayed twice, against the eager one (the same bits). `--speed`: the layer's time at the four models' real shapes (packs of arbitrary bytes: the kernels' time does not depend on them) at 1 token and up.
+//! CUDA graph, replayed twice, against the eager one (the same bits). Tokens whose router scores are not numbers beside ordinary ones, there, in the sum of FP8 experts and in the indexers' pick (src/kcheck_moe/odd.rs). `--speed`: the layer's time at the four models' real shapes (packs of arbitrary bytes: the kernels' time does not depend on them) at 1 token and up.
 //! The Nemotron case runs twice, with the second matrices in a block layout (the library's dense product) and in the row layout (the sparse product of src/moe_rows.rs, at every count of tokens, its CPU reference the same dense
 //! product on the weights the packs decode to: the sums over every neuron against the sums over the neurons that are not zero). `--speed` times both at the real shapes, on activations with the real models' shares of zeros.
 //! `--dump DIR` writes a case's inputs, the weights as decoded and the GPU's outputs for tools/moe_ref.py (a PyTorch reference); `--cpu-dump DIR` the same with the CPU reference in the GPU's place (no GPU used). Exit status 1
@@ -22,6 +22,9 @@ use glyd_gpu::pack::{
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod odd;
+mod reading;
 
 struct Rng(u64);
 
@@ -856,6 +859,9 @@ fn run_case(dev: &Dev, lib: &Lib, c: &Case, f: &Fmt, tally: &mut Tally, dump: Op
     for &t in c.tokens.iter().filter(|&&t| t > 1) {
         beside_check(dev, lib, &layer, &sc, c, f, t, &mut r, tally)?;
     }
+    for &t in c.tokens {
+        odd::tokens(dev, lib, &layer, &sc, c, f, t, &mut r, tally)?;
+    }
     for &t in c.tokens.iter().filter(|_| matches!(layer.w.down, Down::Rows(_))) {
         share_check(dev, lib, &layer, &sc, c, f, t, &mut r, tally)?;
     }
@@ -1290,6 +1296,9 @@ pub fn run(a: &Args) -> Result<bool> {
         if apart > 0 && judged {
             tally.failed.push(format!("the tensor cores' sums: {apart} of {} apart from the host's rule", p.outputs));
         }
+        odd::sums(&dev, &lib, &mut tally)?;
+        odd::picks(&dev, &mut tally)?;
+        reading::check(&dev, &mut tally)?;
         for c in cases().iter().filter(|c| want.is_empty() || want.contains(&c.name)) {
             // (each block layout, then the experts held lossless; not in the row layout; the FP4 layouts of an MX FP4 checkpoint for the situ case, Kimi-K3's)
             for f in FMTS.iter().chain((!c.rows).then_some(&LOSSLESS)).chain(if c.name.starts_with("situ") { vec![&FP4, &FP4R] } else { Vec::new() }) {
