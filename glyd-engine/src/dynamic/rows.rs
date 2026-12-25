@@ -2338,9 +2338,11 @@ impl Dyn {
     }
 
     /// The passes from now on have the products of few rows made in another order of their sums, the shared tile's, or in their own again: a check's, to see what such a change of the last bits does by itself.
+    /// Whether this GPU has such products.
     #[cfg(feature = "dev")]
-    pub(crate) fn round_otherwise(&self, on: bool) {
+    pub(crate) fn round_otherwise(&self, on: bool) -> bool {
         self.skinny.all_tile(on);
+        self.tiles()
     }
 
     /// Every pass from now on gives each row the bits it has alone, of however many rows that decode it is (`Dyn::lin_exact`), or as before again: a check's.
