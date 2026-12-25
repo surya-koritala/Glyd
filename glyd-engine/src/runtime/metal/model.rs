@@ -1324,10 +1324,28 @@ impl MetalModel {
             return err(format!("the logits of {head_rows} tokens: 1 to {} (the pass's, and {HEAD_ROWS})", HEAD_ROWS.min(len.max(1))));
         }
         let heads: Vec<usize> = if self.cut.last { (len - head_rows.min(len)..len).collect() } else { Vec::new() };
-        let f = self.launch_pass(input, &[Run { slot, start, len }], 0, &heads, &[])?;
+        self.run_stage(input, &[Run { slot, start, len }], 0, &heads)
+    }
+
+    /// A step of a stage (`stage`) of a token of each of several sequences, in one pass: `rows` each sequence's slot and the tokens it holds, `input` their
+    /// tokens or their rows of the boundary; the boundary of each, or on the last stage the logits of each, bit for bit what the sequence's own pass
+    /// of its token gives (`Pass::written`).
+    pub fn stage_step(&mut self, rows: &[(usize, usize)], input: StageIn) -> Result<StageOut> {
+        if let Some(&(slot, start)) = rows.iter().find(|r| self.seqs.get(r.0).is_none_or(|s| s.held != r.1)) {
+            return err(format!("a row at position {start} of slot {slot} of {}, which holds {} tokens", self.seqs.len(), self.held_at(slot)));
+        }
+        let runs: Vec<Run> = rows.iter().map(|&(slot, start)| Run { slot, start, len: 1 }).collect();
+        let heads: Vec<usize> = if self.cut.last { (0..rows.len()).collect() } else { Vec::new() };
+        self.run_stage(input, &runs, rows.len(), &heads)
+    }
+
+    /// `launch_pass` run to its end: the boundary of the pass's rows, or on the last stage the logits of its rows `heads`.
+    fn run_stage(&mut self, input: StageIn, runs: &[Run], written: usize, heads: &[usize]) -> Result<StageOut> {
+        let f = self.launch_pass(input, runs, written, heads, &[])?;
         self.land_pass(f)?;
         if !self.cut.last {
             // (the boundary: each value rounded to the nearest bf16, ties to even, as the reference rounds)
+            let len: usize = runs.iter().map(|r| r.len).sum();
             let x = &self.scratch.x.read::<f32>()[..len * self.desc.hidden];
             return Ok(StageOut::Rows(x.iter().map(|&v| (crate::runtime::reference::bf16(v).to_bits() >> 16) as u16).collect()));
         }
