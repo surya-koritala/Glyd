@@ -118,8 +118,10 @@ fn shape(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize) -> Result<bool> {
     let geom = KvGeom { heads: h as i64, dim: d as i64, arena: A, page_stride: page, escape: escape.ptr, nchunks, raw: raw.ptr, nslabs };
     let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ (h * 1000 + d) as u64);
     let mut bad = 0;
-    for (label, far, wild) in [("tame", 15, 0), ("wild", 15, 5)] {
-        let (k, v) = (values(&mut r, n, h, d, far, wild), values(&mut r, n, h, d, far, wild));
+    // (the third kind for the decode attention's sake: among `values`' far keys one is so large that its token takes the whole softmax, and no output then shows whether the others were read)
+    for (label, far, wild) in [("tame", 15, 0), ("wild", 15, 5), ("tame, none far above", 15, 0)] {
+        let mut made = || if label.ends_with("above") { near(&mut r, n, h, d, far) } else { values(&mut r, n, h, d, far, wild) };
+        let (k, v) = (made(), made());
         let (kb, vb) = (bases(&k, n, h, d), bases(&v, n, h, d));
         let (kbuf, vbuf) = (Buf::new(2 * k.len())?, Buf::new(2 * v.len())?);
         kbuf.write(0, &k)?;
@@ -266,7 +268,7 @@ fn shape(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize) -> Result<bool> {
                     needed += (tight > 1.0) as usize;
                 }
                 let fine = off == 0 && needed <= rounding_allowed(got.len());
-                println!("{} {h} heads x {d}, {g} queries to a head, {len} tokens from {first}: decode attention, {off} of {} values past 1.5% + 0.002 + 2^-8 of their terms (worst {worst:.2} of the bound), {needed} needed the 2^-8 term (at most {})", if fine { "ok  " } else { "FAIL" }, got.len(), rounding_allowed(got.len()));
+                println!("{} {h} heads x {d}, {g} queries to a head, {label}, {len} tokens from {first}: decode attention, {off} of {} values past 1.5% + 0.002 + 2^-8 of their terms (worst {worst:.2} of the bound), {needed} needed the 2^-8 term (at most {})", if fine { "ok  " } else { "FAIL" }, got.len(), rounding_allowed(got.len()));
                 if !fine {
                     bad += 1;
                 }
@@ -332,7 +334,8 @@ fn decode_batch(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize, round: bool)
     }
     // (each sequence's keys and values; the pages written through the table; a bf16 cache of the pool's places, the places past a sequence's end infinities and not-a-numbers)
     let w = h * d;
-    let kv: Vec<(Vec<u16>, Vec<u16>)> = BATCH.iter().map(|s| (values(&mut r, s.0, h, d, 15, 0), values(&mut r, s.0, h, d, 15, 0))).collect();
+    // (`near`: every token has a part of the softmax, so that one left out shows)
+    let kv: Vec<(Vec<u16>, Vec<u16>)> = BATCH.iter().map(|s| (near(&mut r, s.0, h, d, 15), near(&mut r, s.0, h, d, 15))).collect();
     let (mut kc, mut vc) = (vec![0u16; blocks * 16 * w], vec![0u16; blocks * 16 * w]);
     for (i, x) in kc.iter_mut().chain(vc.iter_mut()).enumerate() {
         *x = [0x7FC0, 0x7F80, 0xFF80, 0xFFC1][i % 4];
@@ -571,6 +574,41 @@ fn decode_batch(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize, round: bool)
                 if bf16 { ", over the bf16 cache" } else { "" }
             ),
         );
+    }
+    // (a bf16 cache that begins inside a 16-byte line, which the kernel would read from the line's start: refused in words, by the engine and by the library's own call, and nothing written)
+    for (what, kc, vc) in [("keys", kcb.ptr + 4, vcb.ptr), ("values", kcb.ptr, vcb.ptr + 8)] {
+        for library in [false, true] {
+            let o3 = Buf::zeroed(2 * rows * width)?;
+            let (cache, seqs, heads) = ((kc, vc, t2b.ptr, 2 * stride as i64, 0), (l2b.ptr, f2b.ptr, rows as i64, splits), (h as i64, g as i64, d as i64));
+            // SAFETY: as above; the call is to be refused before it reads or writes.
+            let r = unsafe {
+                if library {
+                    lib.library_kv_decode_bf16(
+                        q2b.ptr,
+                        width as i64,
+                        cache,
+                        seqs,
+                        heads,
+                        (scale, round),
+                        o3.ptr,
+                        width as i64,
+                        (ws2.ptr, ws2_bytes),
+                        dev.stream,
+                    )
+                } else {
+                    lib.kv_decode_bf16(q2b.ptr, width as i64, cache, seqs, heads, (scale, round), o3.ptr, width as i64, (ws2.ptr, ws2_bytes), dev.stream)
+                }
+            };
+            let said = r.err().map(|e| e.to_string()).unwrap_or_default();
+            let written = read(&o3)?.iter().filter(|&&x| x != 0).count();
+            say(
+                said.contains(&format!("the cache's {what} begin")) && written == 0,
+                format!(
+                    "{what} that begin inside a 16-byte line, {}: {written} values written, the answer \"{said}\"",
+                    if library { "the library's call" } else { "the engine's call" }
+                ),
+            );
+        }
     }
     lib.kv_floor_set(0)?;
     Ok(bad == 0)

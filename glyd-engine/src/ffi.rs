@@ -1112,6 +1112,7 @@ impl Lib {
         (workspace, workspace_bytes): (u64, usize),
         cs: Stream,
     ) -> Result<()> {
+        crate::fold::bf16_cache_on_a_line(kc, vc)?;
         let r = (self.api(call!("kv_decode_bf16"))?.glyd_gpu_kv_decode_bf16)(
             q as *const u16,
             q_stride,

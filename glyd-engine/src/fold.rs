@@ -52,6 +52,16 @@ fn invalid(call: &str) -> Error {
     Error::of(Kind::of_status(1), format!("{call}: invalid argument (1)"))
 }
 
+/// The decode attention over a bf16 cache reads its keys and values 16 bytes a lane: a cache that does not begin on a 16-byte line is refused before anything is launched.
+pub(crate) fn bf16_cache_on_a_line(kc: u64, vc: u64) -> Result<()> {
+    for (what, at) in [("keys", kc), ("values", vc)] {
+        if at % 16 != 0 {
+            return Err(Error::of(Kind::of_status(1), format!("kv_decode_bf16: the cache's {what} begin {} bytes past a 16-byte line; the decode attention reads them 16 bytes at a time, so they must begin on one", at % 16)));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `word` is in `name` between characters that are not letters, digits or '_' (Python's `\bword\b` in ASCII).
 fn has_word(name: &str, word: &str) -> bool {
     let part = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
@@ -1952,11 +1962,10 @@ pub unsafe fn kv_decode_bf16(
         || out_stride < w
         || q_stride % 2 != 0
         || q % 4 != 0
-        || kc % 16 != 0
-        || vc % 16 != 0
     {
         return Ok(false);
     }
+    bf16_cache_on_a_line(kc, vc)?;
     let ws_ml = ws + KV_CNT_BYTES as u64;
     let p = KvAttnParams {
         q,
@@ -5362,6 +5371,20 @@ mod tests {
             assert!(most >= 1 && most * group <= 8 * tiles && (most + 1) * group > 8 * tiles, "{group} {tiles}: {most}");
         }
         assert!(!merged_apart(4, 1) && merged_apart(8, 1) && merged_apart(2, 2));
+    }
+
+    /// A bf16 cache that begins inside a 16-byte line is refused in words that say which half and by how much.
+    #[test]
+    fn a_bf16_cache_off_a_16_byte_line_is_refused_in_words() {
+        assert!(bf16_cache_on_a_line(0x1000, 0x2010).is_ok());
+        for (kc, vc, words) in [
+            (0x1004, 0x2000, "keys begin 4 bytes past a 16-byte line"),
+            (0x1000, 0x2008, "values begin 8 bytes past a 16-byte line"),
+            (0x100e, 0x2002, "keys begin 14 bytes"),
+        ] {
+            let said = bf16_cache_on_a_line(kc, vc).unwrap_err().to_string();
+            assert!(said.contains(words), "{said}");
+        }
     }
 
     /// The KV cache's sizes by glyd_gpu.cu's formulas: a page is its header (16 bytes a head-page, the used word, 16 chunk words and the arena,
