@@ -967,14 +967,44 @@ mod bench {
         Ok(v)
     }
 
+    /// The weights of a matrix as the library decodes them: its rows one behind the other.
+    fn unpacked(dev: &Dev, lib: &Lib, w: &Pack) -> Result<Vec<u16>> {
+        let whole = Buf::zeroed(w.rows as usize * w.cols as usize * 2)?;
+        // SAFETY: a live pack, and room for all of its values.
+        unsafe { lib.unpack(w, 0, w.rows as i64, whole.ptr, dev.stream)? };
+        vals(dev, &whole, w.rows as usize * w.cols as usize)
+    }
+
+    /// `m` rows of inputs, and an output of each with the value it has to have, to the bit. That sum is one weight, while up to 2^15 times as much is added to it and taken off again across every 2,048th input, where a
+    /// product may begin its sums anew: each time of another size and the other sign. No partial sum needs more than the 24 bits of an fp32, so whatever is lost where a sum is cut and joined shows.
+    fn swings(hat: &[u16], rows: usize, cols: usize, m: usize) -> (Vec<u16>, Vec<(usize, u16)>) {
+        let part = if cols > 2048 { 2048 } else { cols / 2 };
+        let mut xs = vec![0u16; m * cols];
+        let mut want = Vec::with_capacity(m);
+        for (i, x) in xs.chunks_mut(cols).enumerate() {
+            let o = i * 7919 % rows;
+            let w = &hat[o * cols..][..cols];
+            let size = |c: usize| f32_of(w[c]).abs();
+            let top = |stage: usize| (stage * 64..(stage + 1) * 64).max_by(|&a, &b| size(a).total_cmp(&size(b))).unwrap_or(0);
+            let one = top(0);
+            x[one] = bf16(1.0);
+            for k in 1..cols.div_ceil(part) {
+                // (what one input adds shortly before the cut another takes off shortly behind it: each is the other's weight, so the two products are the same)
+                let (a, b) = (top(k * part / 64 - 1 - i % 3), top(k * part / 64 + i % 4));
+                let to = size(one).log2().floor() + (15 - (k - 1) * 3 % 5) as f32 - (size(a) * size(b)).log2().floor();
+                let by = to.exp2() * if (i + k) % 2 == 0 { 1.0 } else { -1.0 };
+                (x[a], x[b]) = (bf16(f32_of(w[b]) * by), bf16(f32_of(w[a]) * -by));
+            }
+            want.push((o, w[one]));
+        }
+        (xs, want)
+    }
+
     /// How far two products of `m` rows (`ys`, the one held and the library's) are from the f64 product of the matrix as the library decodes it, at up to 64 rows by 64 outputs spread over all of them, as
     /// shares of its size.
     fn far_off(dev: &Dev, lib: &Lib, w: &Pack, xs: &[u16], ys: (&[u16], &[u16]), m: usize) -> Result<(f64, f64)> {
         let (rows, cols) = (w.rows as usize, w.cols as usize);
-        let whole = Buf::zeroed(rows * cols * 2)?;
-        // SAFETY: a live pack, and room for all of its values.
-        unsafe { lib.unpack(w, 0, rows as i64, whole.ptr, dev.stream)? };
-        let hat = vals(dev, &whole, rows * cols)?;
+        let hat = unpacked(dev, lib, w)?;
         let mut e = (0f64, 0f64, 0f64);
         for j in 0..64 {
             let o = (j * rows / 64 + j) % rows;
@@ -1095,15 +1125,74 @@ mod bench {
                                 (placed, moved) = (placed + wrong.len(), moved + edge.len());
                             }
                         }
+                        // (nor on what the other rows hold: every seventh row beside others that are all zero, and beside others 2^10 times larger, of which one is infinite at one input and one has an
+                        // input that is no number. Those two come out as the library's do, and a row 2^90 times larger as 2^90 times the row, to the bit; one 2^110 times smaller as near to it as rounding lets)
+                        let times = |v: u16, by: i32| {
+                            let e = (v >> 7 & 0xFF) as i32;
+                            if e == 0 || !(1..255).contains(&(e + by)) {
+                                v & 0x8000
+                            } else {
+                                (v & 0x807F) | ((e + by) as u16) << 7
+                            }
+                        };
+                        let kept = |i: usize| i % 7 == 3;
+                        let (mut beside, mut strange) = (0, 0);
+                        for alone in [true, false] {
+                            let mut other = xs.clone();
+                            for (i, r) in other.chunks_mut(cols).enumerate().filter(|(i, _)| !kept(*i)) {
+                                match (alone, i) {
+                                    (true, _) => r.fill(0),
+                                    (_, 0) => r[cols / 3] = 0x7F80,
+                                    (_, 1) => r[cols / 3] = 0x7FC0,
+                                    (_, 2) => r.iter_mut().for_each(|v| *v = times(*v, 90)),
+                                    (_, 4) => r.iter_mut().for_each(|v| *v = times(*v, -110)),
+                                    _ => r.iter_mut().for_each(|v| *v = times(*v, 10)),
+                                }
+                            }
+                            x.write(0, &other)?;
+                            y.fill_async(0x7F, dev.stream)?;
+                            once()?;
+                            let got = vals(&dev, &y, m * rows)?;
+                            beside += (0..m).filter(|&i| kept(i) && got[i * rows..][..rows] != mine[i * rows..][..rows]).count();
+                            if !alone {
+                                // SAFETY: as the library's product above.
+                                unsafe { lib.linear(&d.pack, x.ptr, m as i64, y.ptr, ws.ptr, ws.bytes, done.ptr, dev.stream)? };
+                                let theirs = vals(&dev, &y, 2 * rows)?;
+                                let kind = |v: u16| {
+                                    if f32_of(v).is_nan() {
+                                        0x7FC0
+                                    } else if f32_of(v).is_infinite() {
+                                        v
+                                    } else {
+                                        0
+                                    }
+                                };
+                                let of = |i: usize| got[i * rows..][..rows].iter().zip(&mine[i * rows..][..rows]);
+                                strange += (0..2 * rows).filter(|&i| kind(got[i]) != kind(theirs[i])).count();
+                                strange += of(2).filter(|(g, w)| **g != times(**w, 90)).count();
+                                let far = of(4).fold((0f64, 0f64), |s, (g, w)| {
+                                    let (g, w) = (f32_of(*g) as f64, f32_of(*w) as f64 * 2f64.powi(-110));
+                                    (s.0 + (g - w) * (g - w), s.1 + w * w)
+                                });
+                                strange += usize::from(!(far.0 <= far.1 * APART * APART));
+                            }
+                        }
+                        // (nor is anything lost where a long sum is begun anew: `swings`)
+                        let (swung, want) = swings(&unpacked(&dev, &lib, &d.pack)?, rows, cols, m);
+                        x.write(0, &swung)?;
+                        y.fill_async(0x7F, dev.stream)?;
+                        once()?;
+                        let got = vals(&dev, &y, m * rows)?;
+                        let lost = want.iter().enumerate().filter(|(i, (o, v))| got[i * rows + o] != *v).count();
                         held += 1;
                         // (a fault put in by hand, the last row's first eight outputs in place of its last eight: the check must see it)
                         let (last, end) = (mine[(m - 1) * rows..][..8].to_vec(), mine.len() - 8);
                         mine[end..].copy_from_slice(&last);
                         let seen = apart(&mine, &theirs, rows) > APART;
-                        let ok = again && placed == 0 && seen && far.0 <= far.1 * 1.02 && off <= APART;
+                        let ok = again && placed == 0 && beside == 0 && strange == 0 && lost == 0 && seen && far.0 <= far.1 * 1.02 && off <= APART;
                         bad += usize::from(!ok);
                         println!(
-                            " | {own:>9.1} us, x {:.2} {} errors {:.4e} and the library's {:.4e}, apart by {:.1e} at most, {} again, {moved} rows of other bits past a tile's edge and {placed} elsewhere, a planted fault {}",
+                            " | {own:>9.1} us, x {:.2} {} errors {:.4e} and the library's {:.4e}, apart by {:.1e} at most, {} again, {moved} rows of other bits past a tile's edge and {placed} elsewhere, {beside} beside other rows, {strange} strange values wrong, {lost} of {m} swinging sums changed, a planted fault {}",
                             us / own,
                             if ok { "ok  " } else { "FAIL" },
                             far.0,

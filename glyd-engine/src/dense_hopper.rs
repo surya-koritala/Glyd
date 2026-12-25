@@ -32,6 +32,10 @@ const TILES: [Tile; 3] = [Tile { rows: 128, cluster: 1 }, Tile { rows: 160, clus
 /// A block's shared memory by layout (four, five and six bits, the exact four) and tile (the kernels' assertions hold them to these).
 const SHARED: [[u32; 3]; 4] = [[194_816, 201_984, 218_368], [205_056, 210_176, 226_560], [215_296, 218_368, 198_912], [194_816, 201_984, 218_368]];
 
+/// The stages of 64 inputs that a block adds to its sums in a row: 2,048 inputs. The tensor cores round each addition towards zero, so the more of them in a row the more a sum leans that way: over a real prompt's inputs a
+/// matrix of 15,360 inputs added in the blocks' own shares leaned twice as far as by the library's product. A wider matrix has its sums begun anew every so many stages (kernels/dense_hopper.cu: `set_aside`).
+const RUN: i32 = 32;
+
 /// The most counts a product takes of `done`: one for each of its tiles (a cluster's blocks, a group of outputs, a tile of rows).
 const COUNTS: usize = 1 << 16;
 
@@ -154,9 +158,9 @@ impl DenseHopper {
         let grid = clusters(self.blocks[i], i, rows, cols, m) * t.cluster;
         let (n, c, m) = (rows as i32, cols as i32, m as i32);
         if t.cluster == 1 {
-            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem shared, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr);
+            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem shared, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, RUN);
         }
-        let mut args = (map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr);
+        let mut args = (map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, RUN);
         crate::dev::kernel_for(k, &args).launch_clusters(grid, THREADS, shared, t.cluster, s, &mut KernelArgs::ptrs(&mut args))
     }
 }

@@ -91,10 +91,43 @@ template <class C> __device__ __forceinline__ void weights(uint32_t lo, uint32_t
         a[0] = weight(0, h0, l0), a[2] = weight(1, h0, l0), a[1] = weight(2, h1, l1), a[3] = weight(3, h1, l1);
     }
 }
+
+// Sums of many inputs. The tensor cores round towards zero each time they add products to a sum in fp32, so that a sum of many inputs in a row leans towards zero, in step with their number (over a real prompt's inputs on an
+// H100 by 3 parts in a million at 3,840 of them and 15 at 15,360, 2026-12-25). So the warps start their sums anew every so many columns: a sum is cut in two without a loss, itself rounded to bf16, which is set aside, and
+// the rest, exact and at most a 256th of it, which stays in the register. When the two are joined again they are added to nearest.
+// The part set aside is in bf16 because it lies in the shared memory the finished tile goes out by, which is empty until then and has two bytes a sum. A second set of registers would not fit: the sums take up to 176 of the
+// 232 a thread can have.
+template <class C> __device__ __forceinline__ void set_aside(float (&d)[2][C::ROWS / 2], int4* kept, bool some, bool more) {  // `some`: a part is there, to be joined first; `more`: columns follow, so set aside
+    constexpr int E = C::ROWS / 16;  // (eight sums a piece)
+#pragma unroll
+    for (int q = 0; q < 2 * E; q++) {
+        float* const v = &d[q / E][8 * (q % E)];
+        if (some) {
+            const int4 h = kept[128 * q];
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const uint32_t two = reinterpret_cast<const uint32_t*>(&h)[i >> 1];
+                v[i] += __uint_as_float(i & 1 ? two & 0xFFFF0000u : two << 16);
+            }
+        }
+        if (more) {
+            int4 h;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const uint32_t two = bits(__floats2bfloat162_rn(v[2 * i], v[2 * i + 1]));
+                reinterpret_cast<uint32_t*>(&h)[i] = two;
+                // (a sum that is infinite stays so: what is no number gives way to the other of fminf's two)
+                v[2 * i] = fminf(v[2 * i] - __uint_as_float(two << 16), 0x1p126f), v[2 * i + 1] = fminf(v[2 * i + 1] - __uint_as_float(two & 0xFFFF0000u), 0x1p126f);
+            }
+            kept[128 * q] = h;
+        }
+    }
+}
 #endif
 
+// No more than `run` stages of a tile are added up in a row.
 template <class C>
-__device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* data, const uint8_t* scales, uint32_t base_exponent, __nv_bfloat16* Y, int O, int K, int M, float4* parts, int* done) {
+__device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* data, const uint8_t* scales, uint32_t base_exponent, __nv_bfloat16* Y, int O, int K, int M, float4* parts, int* done, int run) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     constexpr int NT = C::ROWS, CL = C::CL, WG = C::WG, NS = C::NS, F = NT / 2;
     extern __shared__ __align__(128) uint8_t smem_raw[];
@@ -179,8 +212,10 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
         else asm volatile("{\n.reg .pred p;\nsetp.ne.u32 p, %1, 0;\n@p mbarrier.arrive.shared::cta.b64 _, [%0];\n}\n" ::"r"(bar), "r"(go) : "memory");
     };
     __nv_bfloat16* const out = reinterpret_cast<__nv_bfloat16*>(sm + NS * C::SLOT + wg * (C::TURN / WG));
+    int4* const aside = reinterpret_cast<int4*>(out) + ct;
     for (int j = 0, p = p0, s = s0; j < n; p++, s = 0) {
         const int len = min(S - s, n - j), end = j + len, begin = j;
+        bool kept = false;  // (whether a part of the tile's sums is set aside)
         glib::mbar_wait(full + 8 * (j % NS), (j / NS) & 1);
         read(j, 0);
         decode(A[0]);
@@ -200,6 +235,11 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                 keep_d(), keep_a(A[kk & 1]);
                 if (kk == 3) let_go(j);
             }
+            if (j + 1 < end && (s + j + 1 - begin) % run == 0) set_aside<C>(d, aside, kept, true), kept = true;
+        }
+        if (kept) {
+            set_aside<C>(d, aside, true, false);
+            glib::bar_sync<128>(2 + wg);  // (the tile goes out by the same memory: every thread has its own part back)
         }
         // the tile's sums: several blocks' are added in the blocks' order by the last to come
         const int64_t top = (int64_t)p * S;
@@ -262,9 +302,9 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
 
 #define MANY_ROWS(NAME, EXACT, BITS, ROWS, CL, MOST, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__((dh::Form<EXACT, BITS, ROWS, CL, MOST>::THREADS), 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
-        unsigned short* y, int N, int K, int M, float* parts, int* done) { \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { \
         static_assert(dh::Form<EXACT, BITS, ROWS, CL, MOST>::SHARED == SHARED_BYTES && dh::Form<EXACT, BITS, ROWS, CL, MOST>::THREADS == 384, "src/dense_hopper.rs `SHARED`"); \
-        dh::many<dh::Form<EXACT, BITS, ROWS, CL, MOST>>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done); \
+        dh::many<dh::Form<EXACT, BITS, ROWS, CL, MOST>>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run); \
     }
 MANY_ROWS(128l4, false, 4, 128, 1, 5, 194816)
 MANY_ROWS(160l4, false, 4, 160, 1, 4, 201984)
