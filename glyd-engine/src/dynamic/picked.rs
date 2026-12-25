@@ -26,7 +26,7 @@
 //! CPU reference of the kind. A block's summary is the rows of its last positions in a ring of the
 //! pages, so it is made once, by the row that closes it, whatever a sequence's prompt; the block a prompt ends in is summarised by the pick itself.
 
-use super::attn::{AttnOp, SPLITS};
+use super::attn::AttnOp;
 use super::{Dyn, IdxKeys, IdxPick, ModelDesc, Op, Part, Slot};
 use crate::dev::Buf;
 use crate::ffi::{err, Error, Result};
@@ -906,21 +906,21 @@ impl Dyn {
         let (sel, cnt) = (r.sel.ptr + (row0 * r.sk * 4) as u64, r.cnt.ptr + (row0 * 4) as u64);
         // (rows that decode in parts, as a step of several sequences runs them (`attn_picked_lead`); a prompt's rows fill the GPU as they are, each row whole)
         let decode = past == 0 && self.picked_decodes(p, n);
-        let (part, splits) = match &self.vpart {
+        let part = match &self.vpart {
             // (a verify pass's rows as the decode steps they stand for)
-            Some(v) if self.verifying.get() && n > 1 => (v.ptr, SPLITS),
-            _ if decode && n <= self.split_rows => (self.part.ptr, SPLITS),
-            _ => (0, 1),
+            Some(v) if self.verifying.get() && n > 1 => v.ptr,
+            _ if decode && n <= self.split_rows => self.part.ptr,
+            _ => 0,
         };
         let w = a.nq * a.d;
-        let ask = Ask { q, qs: w, gate: src, gs: a.stride, kc, vc, tab, ts: 0, sel, cnt, tmax: r.sk, out, os: w, nq: a.nq, nk: a.nk, part, splits, rows: n };
+        let ask = Ask { q, qs: w, gate: src, gs: a.stride, kc, vc, tab, ts: 0, sel, cnt, tmax: r.sk, out, os: w, nq: a.nq, nk: a.nk, part, rows: n };
         k.picks.run(s, &ask)?;
         self.mark("attention (the indexer's picks)")
     }
 
     /// `Op::Attn` with `picked` on the pass's first `rows.0` rows (of `rows.1`), each a decode row of its own sequence (`Dyn::lead`), at positions `pos`: their preparation in
     /// one launch (the keys and values into the ring through each row's own block table, `rows::RowTabs`, as `attn_lead` prepares an attention layer's rows), then the
-    /// attention of each row over its picks, each row's positions through its own table: every row's picks in `SPLITS` parts that run beside each other, then their
+    /// attention of each row over its picks, each row's positions through its own table: every row's picks in parts that run beside each other (`picks::Form::parts`), then their
     /// merge. (One block a key-value head walks a row's picks 32 at a time: for a row or a few that leaves nearly all of the GPU idle, and a step of one row took as
     /// long as one of 16.) As many parts whatever the rows, so that a row's sums do not depend on the rows beside it.
     pub(super) unsafe fn attn_picked_lead(&self, p: &Part, a: &AttnOp, (rows, _): (usize, usize), pos: u64) -> Result<()> {
@@ -942,26 +942,7 @@ impl Dyn {
         self.ka.prep(s, &x, a.nq + a.nk)?;
         let (out, w, gate) = (p.slot(Slot::Att), a.nq * a.d, p.slot(a.src));
         let (sel, cnt, part) = (r.sel.ptr, r.cnt.ptr, self.part.ptr);
-        let ask = Ask {
-            q: x.qo,
-            qs: w,
-            gate,
-            gs: a.stride,
-            kc,
-            vc,
-            tab,
-            ts: dup * t,
-            sel,
-            cnt,
-            tmax: r.sk,
-            out,
-            os: w,
-            nq: a.nq,
-            nk: a.nk,
-            part,
-            splits: SPLITS,
-            rows,
-        };
+        let ask = Ask { q: x.qo, qs: w, gate, gs: a.stride, kc, vc, tab, ts: dup * t, sel, cnt, tmax: r.sk, out, os: w, nq: a.nq, nk: a.nk, part, rows };
         k.picks.run(s, &ask)?;
         self.mark("attention (the indexer's picks)")
     }

@@ -98,8 +98,8 @@ fn decides(dev: &Dev, kern: &Picks, tally: &mut Tally, r: &mut Rng, c: &Cache, (
     if moves < 10.0 * NEAR || last.is_empty() {
         wrong.push(format!("a pick taken away moves some head's values by {moves:.3} only"));
     }
-    for (what, form) in [("the tensor cores' form", Form::of(nq, nk, 1, true)), ("the warps' kernel", Form::Warps("the check's other side"))] {
-        for splits in [1, SPLITS] {
+    for (what, form) in [("the tensor cores' form", Form::of(nq, nk, true)), ("the warps' kernel", Form::Warps("the check's other side"))] {
+        for (room, read) in [(0, "whole"), (part.ptr, "in parts")] {
             let run = |sel: &Buf, cnt: &Buf| -> Result<Vec<usize>> {
                 out.fill_async(0xff, s)?;
                 part.fill_async(0xff, s)?;
@@ -119,8 +119,7 @@ fn decides(dev: &Dev, kern: &Picks, tally: &mut Tally, r: &mut Rng, c: &Cache, (
                     os: w,
                     nq,
                     nk,
-                    part: part.ptr,
-                    splits,
+                    part: room,
                     rows: n,
                 };
                 // SAFETY: the buffers above, of the sizes the kernels read and write.
@@ -132,13 +131,13 @@ fn decides(dev: &Dev, kern: &Picks, tally: &mut Tally, r: &mut Rng, c: &Cache, (
             if !a.is_empty() || !b.is_empty() {
                 let first = a.first().or(b.first()).map_or((0, 0, 0), |x| (rows[x / nq].0, rows[x / nq].1, x % nq));
                 wrong.push(format!(
-                    "{what}, picks in {splits} parts: {} heads not the host's with the pick that decides and {} without it, the first of them (picks, place, head) {first:?}",
+                    "{what}, picks read {read}: {} heads not the host's with the pick that decides and {} without it, the first of them (picks, place, head) {first:?}",
                     a.len(),
                     b.len()
                 ));
             }
             if last.iter().any(|x| !dropped.contains(x)) {
-                wrong.push(format!("{what}, picks in {splits} parts: a list without its last pick is not seen in every head"));
+                wrong.push(format!("{what}, picks read {read}: a list without its last pick is not seen in every head"));
             }
         }
     }
@@ -160,7 +159,7 @@ pub(super) fn check(dev: &Dev, tally: &mut Tally) -> Result<()> {
     for (shape, (nk, per)) in [(2usize, 8usize), (2, 12), (1, 1), (3, 5), (4, 7), (1, 9), (2, 16)].into_iter().enumerate() {
         let (nq, n) = (nk * per, 17usize);
         let w = nq * W;
-        let form = Form::of(nq, nk, 1, true);
+        let form = Form::of(nq, nk, true);
         let mut wrong = Vec::new();
         // each row's picks, ascending: none, a part of a step of 16, whole steps and one more, and many
         let counts: Vec<usize> = (0..n).map(|t| [0, 1, 2, 9, 15, 16, 17, 33, 512, MOST][(t + shape) % 10]).collect();
@@ -186,66 +185,7 @@ pub(super) fn check(dev: &Dev, tally: &mut Tally) -> Result<()> {
         let gate = r.uni(n * nq * 2 * W, -3.0, 3.0);
         let (keys_b, vals_b, q_b, gate_b) = (up_bf(&keys)?, up_bf(&vals)?, up_bf(&q)?, up_bf(&gate)?);
         let count: Vec<i32> = counts.iter().map(|&c| c as i32).collect();
-        let (sel_b, cnt_b, out) = (up(&sel)?, up(&count)?, Buf::new(n * w * 2)?);
-        let ask = || Ask {
-            q: q_b.ptr,
-            qs: w,
-            gate: gate_b.ptr,
-            gs: 2 * w,
-            kc: keys_b.ptr,
-            vc: vals_b.ptr,
-            tab: 0,
-            ts: 0,
-            sel: sel_b.ptr,
-            cnt: cnt_b.ptr,
-            tmax: MOST,
-            out: out.ptr,
-            os: w,
-            nq,
-            nk,
-            part: 0,
-            splits: 1,
-            rows: n,
-        };
-        let run = |a: &Ask, f: Form| -> Result<Vec<u16>> {
-            // (what was in the output is not a number)
-            out.fill_async(0xff, s)?;
-            // SAFETY: the buffers above, of the sizes the kernels read and write.
-            unsafe { kern.run_as(s, a, f)? };
-            dev.sync()?;
-            rd(&out, a.rows * w)
-        };
-        let (new, old) = (run(&ask(), form)?, run(&ask(), warps)?);
-        // the host's sums in fp64, of the values the GPU read, two heads a row
-        let (kf, vf, qf, gf) = (floats(&super::bits(&keys)), floats(&super::bits(&vals)), floats(&super::bits(&q)), floats(&super::bits(&gate)));
-        let (newf, oldf) = (floats(&new), floats(&old));
-        let (mut from, mut held) = ([0f64; 2], 0usize);
-        for t in 0..n {
-            for h in [t % nq, (t + nq / 2 + 1) % nq] {
-                let at = (t * nq + h) * W;
-                let picks = sel[t * MOST..][..counts[t]].iter().map(|&p| (p as usize * nk + h / per) * W);
-                let want = host(&qf[at..at + W], &gf[(t * nq + h) * 2 * W + W..][..W], picks.map(|p| (&kf[p..p + W], &vf[p..p + W])));
-                for (i, want) in want.into_iter().enumerate() {
-                    from[0] += (newf[at + i] as f64 - want).abs();
-                    from[1] += (oldf[at + i] as f64 - want).abs();
-                    held += 1;
-                }
-            }
-        }
-        // (a NaN fails it too)
-        if !(from[0] <= 1.1 * from[1]) {
-            wrong.push(format!("from the host's sums by {:.3e} a value, the warps' kernel by {:.3e}", from[0] / held as f64, from[1] / held as f64));
-        }
-        let mut hold = |what: &str, got: &[u16], want: &[u16]| {
-            let (a, b) = apart(got, want, w, 0);
-            if a + b > 0 || got.is_empty() || got.len() != want.len() {
-                wrong.push(format!("{what}: {} of {} values have other bits", a + b, want.len()));
-            }
-        };
-        let none: Vec<usize> = (0..n).filter(|&t| counts[t] == 0).collect();
-        for &t in &none {
-            hold("a row of no picks is not zero", &new[t * w..(t + 1) * w].iter().map(|v| v & 0x7fff).collect::<Vec<_>>(), &vec![0; w]);
-        }
+        let (sel_b, cnt_b, out, part) = (up(&sel)?, up(&count)?, Buf::new(n * w * 2)?, Buf::new(n * nq * SPLITS * (W + 2) * 4)?);
         // the same cache behind a table of its blocks in another order: one for all, then one a row
         let blocks = CTX / 16;
         let table: Vec<i32> = (0..blocks).map(|b| (b * 37 % blocks) as i32).collect();
@@ -255,24 +195,93 @@ pub(super) fn check(dev: &Dev, tally: &mut Tally) -> Result<()> {
             to
         };
         let (keys_t, vals_t, tables) = (up_bf(&moved(&keys))?, up_bf(&moved(&vals))?, up(&table.repeat(n))?);
-        for (what, ts) in [("through a table", 0), ("through a table a row", blocks)] {
-            hold(what, &run(&Ask { kc: keys_t.ptr, vc: vals_t.ptr, tab: tables.ptr, ts, ..ask() }, form)?, &new);
+        let mut held = 0;
+        // (a prompt's rows, their picks read whole, and rows that decode, theirs read in parts)
+        for (room, read) in [(0, "whole"), (part.ptr, "in parts")] {
+            let ask = || Ask {
+                q: q_b.ptr,
+                qs: w,
+                gate: gate_b.ptr,
+                gs: 2 * w,
+                kc: keys_b.ptr,
+                vc: vals_b.ptr,
+                tab: 0,
+                ts: 0,
+                sel: sel_b.ptr,
+                cnt: cnt_b.ptr,
+                tmax: MOST,
+                out: out.ptr,
+                os: w,
+                nq,
+                nk,
+                part: room,
+                rows: n,
+            };
+            let run = |a: &Ask, f: Form| -> Result<Vec<u16>> {
+                // (what was in the output is not a number)
+                out.fill_async(0xff, s)?;
+                part.fill_async(0xff, s)?;
+                // SAFETY: the buffers above, of the sizes the kernels read and write.
+                unsafe { kern.run_as(s, a, f)? };
+                dev.sync()?;
+                rd(&out, a.rows * w)
+            };
+            let (new, old) = (run(&ask(), form)?, run(&ask(), warps)?);
+            // the host's sums in fp64, of the values the GPU read, two heads a row
+            let (kf, vf, qf, gf) = (floats(&super::bits(&keys)), floats(&super::bits(&vals)), floats(&super::bits(&q)), floats(&super::bits(&gate)));
+            let (newf, oldf) = (floats(&new), floats(&old));
+            let mut from = [0f64; 2];
+            held = 0;
+            for t in 0..n {
+                for h in [t % nq, (t + nq / 2 + 1) % nq] {
+                    let at = (t * nq + h) * W;
+                    let picks = sel[t * MOST..][..counts[t]].iter().map(|&p| (p as usize * nk + h / per) * W);
+                    let want = host(&qf[at..at + W], &gf[(t * nq + h) * 2 * W + W..][..W], picks.map(|p| (&kf[p..p + W], &vf[p..p + W])));
+                    for (i, want) in want.into_iter().enumerate() {
+                        from[0] += (newf[at + i] as f64 - want).abs();
+                        from[1] += (oldf[at + i] as f64 - want).abs();
+                        held += 1;
+                    }
+                }
+            }
+            // (a NaN fails it too)
+            if !(from[0] <= 1.1 * from[1]) {
+                wrong.push(format!(
+                    "read {read}, from the host's sums by {:.3e} a value, the warps' kernel by {:.3e}",
+                    from[0] / held as f64,
+                    from[1] / held as f64
+                ));
+            }
+            let mut hold = |what: &str, got: &[u16], want: &[u16]| {
+                let (a, b) = apart(got, want, w, 0);
+                if a + b > 0 || got.is_empty() || got.len() != want.len() {
+                    wrong.push(format!("read {read}, {what}: {} of {} values have other bits", a + b, want.len()));
+                }
+            };
+            let none: Vec<usize> = (0..n).filter(|&t| counts[t] == 0).collect();
+            for &t in &none {
+                hold("a row of no picks is not zero", &new[t * w..(t + 1) * w].iter().map(|v| v & 0x7fff).collect::<Vec<_>>(), &vec![0; w]);
+            }
+            for (what, ts) in [("through a table", 0), ("through a table a row", blocks)] {
+                hold(what, &run(&Ask { kc: keys_t.ptr, vc: vals_t.ptr, tab: tables.ptr, ts, ..ask() }, form)?, &new);
+            }
+            // the last row by itself
+            let l = n - 1;
+            let at = |b: &Buf, row: usize| b.ptr + (l * row) as u64;
+            let alone = Ask { q: at(&q_b, 2 * w), gate: at(&gate_b, 4 * w), sel: at(&sel_b, 4 * MOST), cnt: at(&cnt_b, 4), rows: 1, ..ask() };
+            hold("the last row alone", &run(&alone, form)?, &new[l * w..]);
+            // a pick fewer changes its row, and no other
+            let t = (0..n).find(|&t| counts[t] == 2).expect("a row of two picks");
+            let mut fewer = count.clone();
+            fewer[t] = 1;
+            cnt_b.write(0, &fewer)?;
+            let (of, others) = apart(&run(&ask(), form)?, &new, w, t);
+            if of == 0 || others > 0 {
+                wrong.push(format!("read {read}, a pick fewer for row {t} changes {of} of its values and {others} of other rows'"));
+            }
+            cnt_b.write(0, &count)?;
         }
-        // the last row by itself
-        let l = n - 1;
-        let at = |b: &Buf, row: usize| b.ptr + (l * row) as u64;
-        let alone = Ask { q: at(&q_b, 2 * w), gate: at(&gate_b, 4 * w), sel: at(&sel_b, 4 * MOST), cnt: at(&cnt_b, 4), rows: 1, ..ask() };
-        hold("the last row alone", &run(&alone, form)?, &new[l * w..]);
-        // a pick fewer changes its row, and no other
-        let t = (0..n).find(|&t| counts[t] == 2).expect("a row of two picks");
-        let mut fewer = count.clone();
-        fewer[t] = 1;
-        cnt_b.write(0, &fewer)?;
-        let (of, others) = apart(&run(&ask(), form)?, &new, w, t);
-        if of == 0 || others > 0 {
-            wrong.push(format!("a pick fewer for row {t} changes {of} of its values and {others} of other rows'"));
-        }
-        say(tally, format!("the attention over an indexer's picks on the tensor cores, {nq} heads over {nk}, {n} rows of 0 to {MOST} picks, {held} values held to the host's sums"), &wrong);
+        say(tally, format!("the attention over an indexer's picks on the tensor cores, {nq} heads over {nk}, {n} rows of 0 to {MOST} picks, read whole and in parts, {held} values of each held to the host's sums"), &wrong);
         decides(dev, &kern, tally, &mut r, &Cache { keys: &keys, vals: &vals, kc: keys_t.ptr, vc: vals_t.ptr, tab: tables.ptr }, (nq, nk))?;
     }
     Ok(())
