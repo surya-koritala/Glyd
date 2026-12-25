@@ -82,8 +82,8 @@ pub struct SkinnyKern {
     tiles: [[By<crate::kt::skinnyt3l4>; 5]; 4],
     // [Int4, Int5, Int6, Int4H][16, 32, 48, 64 rows] (kernels/tile.cu)
     shared: [[By<crate::kt::rowtile2l4>; 4]; 4],
-    /// The rows from which a product of up to `TILE_ROWS` is the tile's, where it takes the matrix (`tile_from`): none on a GPU class it was not measured on. GLYD_ENGINE_TILES=N (a development build's): from N
-    /// rows, 0 for none.
+    /// The rows from which a product of up to `TILE_ROWS` is the tile's, where it takes the matrix: 17 on a GPU class it was measured on, and none on another. GLYD_ENGINE_TILES=N (a development
+    /// build's): from N rows, 0 for none.
     tiles_from: usize,
     // the split products' sums and counts, and the tile's (`tile_sums`, two for each of `TILE_GROUPS`): never at once, one stream runs them in turn, and each leaves its counts at 0
     parts: crate::dev::Buf,
@@ -91,8 +91,6 @@ pub struct SkinnyKern {
     sms: i32,
     /// Whether the GPU's class was measured (`measured`): its products are chosen a form.
     known: bool,
-    /// Whether the tile that all processors share was measured on it (`tile_from`).
-    shares: bool,
     /// GLYD_SKINNY_FORM=0, 1 or 2 (a development build's): every product by its own loads, asking ahead, or split where the GPU splits at all, whatever `form` says.
     pick: Option<Form>,
     /// GLYD_SKINNY (a development build's): 0, no product of the engine's is one of these; all, every one they take, of any size (a small random model's too, for the checks against a reference); else `faster` decides.
@@ -162,24 +160,6 @@ fn limits(layout: u32, wide: bool) -> Limits {
 /// by their own loads.
 fn measured(cc: (i32, i32), sms: i32) -> bool {
     cc == (8, 9) && sms >= 58
-}
-
-/// The rows from which products are the tile's that all of a GPU's processors share, by the GPU's class; None on a class it was not measured on. On the Ada generation from 17: up to 16 rows the products of
-/// `Form` are the faster ones there. On Hopper from the first, and so one row's bits are the same at any count up to `TILE_ROWS`: measured 2026-12-25 on an H100 PCIe (114 processors at 2,000 GB/s) against the
-/// library's product, which these GPUs had, on 27 shapes at 1 to 64 rows in three layouts (Int6 on 17 of them, from 17 rows), the tile was the faster one at every count measured on each of the 26 of `tile_shape`.
-/// The products of `Form` are faster still there at 1 to 4 rows of a matrix of many outputs (8,192 and more), no faster at 16, and slower than the library's on a matrix of few. They are not taken for those: a row's
-/// bits would change with the rows beside it. Not measured: the slices of a Hopper GPU.
-fn tile_from(cc: (i32, i32), sms: i32) -> Option<usize> {
-    match cc {
-        (8, 9) if measured(cc, sms) => Some(17),
-        (9, 0) if sms >= 114 => Some(1),
-        _ => None,
-    }
-}
-
-/// Whether the tile takes a matrix of `rows` rows and `cols` columns where it takes a product's first row too: those measured the faster (`tile_from`). One of 512 rows was slower than the library's at a few rows.
-fn tile_shape(rows: usize, cols: usize) -> bool {
-    rows >= 1536 && cols >= 512
 }
 
 /// The form of a product of `m` rows by a matrix of `blocks` row blocks and `cols` columns in `layout`, on a measured GPU of `sms` processors. What the own loads have on the way: each of a block's 8 warps two pairs of
@@ -257,7 +237,7 @@ macro_rules! tiles {
 
 impl SkinnyKern {
     pub fn load(dev: &Dev) -> Result<SkinnyKern> {
-        let (known, from) = (measured(dev.cc, dev.sms), tile_from(dev.cc, dev.sms));
+        let known = measured(dev.cc, dev.sms);
         let kern = SkinnyKern {
             x: [
                 [dev.by_args::<crate::kt::skinnyx4>()?, dev.by_args::<crate::kt::skinnyx5>()?, dev.by_args::<crate::kt::skinnyx6>()?],
@@ -277,15 +257,16 @@ impl SkinnyKern {
                 tiles!(dev, rowtile1l6, rowtile2l6, rowtile3l6, rowtile4l6),
                 tiles!(dev, rowtile1l4h, rowtile2l4h, rowtile3l4h, rowtile4l4h),
             ],
-            tiles_from: from.map_or(usize::MAX, |from| {
-                crate::tune!("GLYD_ENGINE_TILES").and_then(|v| v.parse().ok()).map_or(from, |n: usize| if n == 0 { usize::MAX } else { n.max(from) })
-            }),
+            tiles_from: if known {
+                crate::tune!("GLYD_ENGINE_TILES").and_then(|v| v.parse().ok()).map_or(17, |n: usize| if n == 0 { usize::MAX } else { n.max(17) })
+            } else {
+                usize::MAX
+            },
             // (fp32 sums of 8 warps, 16 rows of x and 64 of W a row block)
-            parts: crate::dev::Buf::new((split_blocks(dev.sms) * 8 * 16 * 64 * 4).max(if from.is_some() { tile_sums(dev.sms) } else { 0 }))?,
-            done: crate::dev::Buf::zeroed(split_blocks(dev.sms).max(if from.is_some() { 2 * TILE_GROUPS } else { 0 }) * 4)?,
+            parts: crate::dev::Buf::new((split_blocks(dev.sms) * 8 * 16 * 64 * 4).max(if known { tile_sums(dev.sms) } else { 0 }))?,
+            done: crate::dev::Buf::zeroed(split_blocks(dev.sms).max(if known { 2 * TILE_GROUPS } else { 0 }) * 4)?,
             sms: dev.sms,
             known,
-            shares: from.is_some(),
             pick: crate::tune!("GLYD_SKINNY_FORM").map(|v| match v.as_str() {
                 "0" => Form::Loads,
                 "1" => Form::Asks,
@@ -294,7 +275,7 @@ impl SkinnyKern {
             engine: crate::tune!("GLYD_SKINNY"),
         };
         // (the tile's stages are more than the 48 KiB a kernel may ask for unasked)
-        if from.is_some() {
+        if known {
             for (kernels, layout) in kern.shared.iter().zip([INT4, INT5, INT6, INT4H]) {
                 for (k, m) in kernels.iter().zip([16, 32, 48, 64]) {
                     k.allow_smem(tile_shared(layout, m))?;
@@ -307,28 +288,15 @@ impl SkinnyKern {
     /// Whether the tile that all processors share takes `w`, a matrix of `whole` rows: the whole matrix here (a slice's share of the processors would be another, and so its sums), columns a multiple
     /// of the tile's 64, and a GPU class it was measured on.
     fn tile_fits(&self, w: &Pack, whole: usize) -> bool {
-        self.shares && SkinnyKern::takes(w) && w.rows as usize == whole && w.cols % 64 == 0 && whole.div_ceil(64 * TILE_BLOCKS) <= TILE_GROUPS
+        self.known && SkinnyKern::takes(w) && w.rows as usize == whole && w.cols % 64 == 0 && whole.div_ceil(64 * TILE_BLOCKS) <= TILE_GROUPS
     }
 
-    /// Whether the engine's products of `m` rows, all of them rows that decode, are the tile's for `w`, `whole` the rows of the whole matrix and `before` as `chosen` has it. Where the tile begins past `Form`'s
-    /// products, for the matrices that have those; where it takes the first row too, by the matrix's shape (`tile_shape`).
-    pub fn tiled(&self, w: &Pack, whole: usize, m: usize, before: bool) -> bool {
-        (self.tiles_from..=TILE_ROWS).contains(&m)
-            && self.tile_fits(w, whole)
-            && match self.engine.as_deref() {
-                Some("0") => false,
-                Some("all") => true,
-                _ if self.known => self.chosen(w, whole, before),
-                _ => tile_shape(whole, w.cols as usize),
-            }
+    /// Whether the engine's products of `m` rows, all of them rows that decode, are the tile's for `w`, which has the few-row products (`chosen`).
+    pub fn tiled(&self, w: &Pack, whole: usize, m: usize) -> bool {
+        (17..=TILE_ROWS).contains(&m) && m >= self.tiles_from && self.tile_fits(w, whole)
     }
 
-    /// Whether the tile takes products from their first row on: a row's bits are then the same at any number of rows up to `TILE_ROWS`.
-    pub fn tile_first(&self) -> bool {
-        self.tiles_from == 1
-    }
-
-    /// Whether products of up to `TILE_ROWS` rows are the tile's here from some count on, where it takes the matrix.
+    /// Whether products of 17 to `TILE_ROWS` rows are the tile's here, where it takes the matrix.
     pub fn tile_on(&self) -> bool {
         self.tiles_from <= TILE_ROWS
     }
@@ -489,11 +457,6 @@ mod tests {
         }
         assert!([58, 80, 142].iter().all(|&sms| measured((8, 9), sms)));
         assert!([(7, 5, 40), (8, 0, 108), (8, 6, 72), (8, 9, 24), (9, 0, 132), (12, 0, 188)].iter().all(|&(a, b, sms)| !measured((a, b), sms)));
-        // (the tile: from 17 rows where the few-row products were measured, from the first on a whole Hopper GPU, and on no other class)
-        assert!([58, 80, 142].iter().all(|&sms| tile_from((8, 9), sms) == Some(17)));
-        assert!([114, 132].iter().all(|&sms| tile_from((9, 0), sms) == Some(1)));
-        assert!([(8, 0, 108), (8, 9, 24), (9, 0, 16), (12, 0, 188)].iter().all(|&(a, b, sms)| tile_from((a, b), sms).is_none()));
-        assert!(tile_shape(3840, 4096) && tile_shape(32768, 512) && tile_shape(1536, 4096) && !tile_shape(512, 4096));
     }
 
     /// The shared tile's sizes: what kernels/tile.cu asserts of its own, the sums' room, and the kernel each number of rows takes.
