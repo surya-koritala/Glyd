@@ -227,7 +227,7 @@ impl Kept {
     fn digest(&self, token: &str) -> [u8; 32] {
         key_digest(&[&self.salt, token].concat())
     }
-    fn has(&self, token: &str, now: Instant) -> bool {
+    fn knows(&self, token: &str, now: Instant) -> bool {
         let d = self.digest(token);
         let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         held.iter().any(|(k, at)| *k == d && now.saturating_duration_since(*at) < KEPT_FOR)
@@ -259,7 +259,7 @@ impl Front {
         let token = bearer_of(auth).ok_or_else(denied)?;
         let began = Instant::now();
         loop {
-            if self.kept.has(token, Instant::now()) {
+            if self.kept.knows(token, Instant::now()) {
                 return Ok(());
             }
             let answer = {

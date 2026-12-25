@@ -462,11 +462,11 @@ fn a_token_is_asked_of_the_cluster_before_the_body() {
 fn a_kept_yes_ends() {
     let (k, now) = (Kept::new(), Instant::now());
     k.keep("one", now);
-    assert!(k.has("one", now) && !k.has("two", now) && !k.has("one", now + KEPT_FOR));
+    assert!(k.knows("one", now) && !k.knows("two", now) && !k.knows("one", now + KEPT_FOR));
     assert!(k.held.lock().unwrap().iter().all(|(d, _)| *d != key_digest("one")), "the digest is this process's own");
     (0..200).for_each(|i| k.keep(&i.to_string(), now));
     assert_eq!(k.held.lock().unwrap().len(), KEPT_MOST);
-    assert!(k.has("199", now) && !k.has("one", now));
+    assert!(k.knows("199", now) && !k.knows("one", now));
 }
 
 /// What a cluster does not do yet is refused in words, in each API that can ask for it, before anything runs; the same fields with the values that ask for nothing
