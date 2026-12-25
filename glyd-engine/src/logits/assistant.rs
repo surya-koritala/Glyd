@@ -147,10 +147,14 @@ pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<us
     let several = alone.iter().filter(|a| a.3.len() > 1).count();
     // (as many sequences a step as have their rows and guesses in one of the most rows the engine makes logits for)
     let together_in_a_step = crate::dynamic::EXACT_ROWS / (1 + k);
-    let run = |together: bool| -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
+    // (`fault`: a planted one, which guesses go on from another sequence's state, or are asked a place early)
+    let run = |together: bool, fault: Option<fn(&Dyn, bool)>| -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
         let mut e = load(dir, &o, k)?;
         if e.serve_rows(lens.len())?.is_none_or(|n| n < lens.len()) || !e.head_follows() {
             return err(format!("{case}: the draft model does not follow {} sequences", lens.len()));
+        }
+        if let Some(f) = fault {
+            f(&e, true);
         }
         let slots: Vec<[i32; 1]> = (0..lens.len() as i32).map(|s| [s]).collect();
         let passes: Vec<Vec<usize>> = if together { vec![(0..lens.len()).collect()] } else { (0..lens.len()).map(|u| vec![u]).collect() };
@@ -185,7 +189,7 @@ pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<us
     };
     let mut fails = 0;
     for together in [false, true] {
-        let (got, again) = (run(together)?, run(together)?);
+        let (got, again) = (run(together, None)?, run(together, None)?);
         let count = |f: &dyn Fn(usize) -> (Vec<u32>, Vec<u32>)| {
             let pairs: Vec<(Vec<u32>, Vec<u32>)> = (0..lens.len()).map(f).collect();
             (
@@ -204,6 +208,23 @@ pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<us
             lens.len(),
             if together { "in one pass" } else { "one a pass" },
             if got == again { "the same" } else { "OTHERS" }
+        );
+    }
+    // (the check sees a fault: with one planted the guesses are others, the first ones too where they are asked a place early, and the first ones alone the same where the later go on from another's state)
+    let faults: [(&str, fn(&Dyn, bool), bool); 2] =
+        [("the later guesses going on from another sequence's state", Dyn::head_astray, true), ("the guesses asked a place early", Dyn::head_early, false)];
+    for (said, fault, first_alike) in faults {
+        let got = run(true, Some(fault))?;
+        let at = |places: std::ops::Range<usize>| -> (usize, usize) {
+            let pairs = (0..lens.len()).flat_map(|u| [(&got[u].0, &alone[u].1), (&got[u].1, &alone[u].4)]);
+            pairs.flat_map(|(a, b)| places.clone().map(move |i| a.get(i) == b.get(i))).fold((0, 0), |(same, of), x| (same + x as usize, of + 1))
+        };
+        let ((first, of), (later, later_of)) = (at(0..1), at(1..k));
+        let good = 10 * later < 9 * later_of && (10 * first >= 9 * of) == first_alike;
+        fails += !good as usize;
+        println!(
+            "{} {case}: a planted fault, {said}: {first} of {of} first guesses and {later} of {later_of} later ones those of its own rounds",
+            if good { "PASS" } else { "FAIL" }
         );
     }
     Ok((fails > 0) as usize)

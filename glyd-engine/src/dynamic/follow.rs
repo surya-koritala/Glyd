@@ -105,6 +105,10 @@ pub(super) struct Follows {
     /// Where a brief pass's other rows end (`last_keys`; None: every pass runs its rows whole), and the brief pass that runs now.
     last_keys: Option<(usize, usize)>,
     now: std::cell::Cell<Option<Brief>>,
+    /// Whether the guesses after the first go on from the wrong rows: a check's planted fault (`Dyn::head_astray`).
+    astray: std::cell::Cell<bool>,
+    /// Whether a draft model that reads the model's rings asks a place early: a check's planted fault (`Dyn::head_early`).
+    early: std::cell::Cell<bool>,
     /// The slots, then the positions, of the rows a brief pass is asked a guess at.
     asked: Buf,
     /// The GPU's waits for the host around the head's passes, for measures: from a step's samples read to the head's first pass queued, and from its last guesses read to the next step queued. Each
@@ -291,6 +295,8 @@ impl Dyn {
             queue,
             last_keys: keys,
             now: Default::default(),
+            astray: Default::default(),
+            early: Default::default(),
             asked: Buf::zeroed(8 * rows)?,
             waits: Default::default(),
         });
@@ -340,6 +346,22 @@ impl Dyn {
     #[cfg(feature = "dev")]
     pub(crate) fn head_reads_whole(&mut self) {
         self.head_whole = true;
+    }
+
+    /// The guesses after the first go on from other rows than their own from now on, or from their own again: the planted fault of the check that they are those of a sequence followed alone.
+    #[cfg(feature = "dev")]
+    pub(crate) fn head_astray(&self, on: bool) {
+        if let Some(f) = &self.follows {
+            f.astray.set(on);
+        }
+    }
+
+    /// A draft model that reads the model's rings is asked for the token a place before the one it is to guess from now on, or for its own again: a planted fault of the same check.
+    #[cfg(feature = "dev")]
+    pub(crate) fn head_early(&self, on: bool) {
+        if let Some(f) = &self.follows {
+            f.early.set(on);
+        }
     }
 
     /// The draft head's keys and values of the first `n` positions of the sequence in `slot`, a position after the other: the bytes its later passes read.
@@ -642,10 +664,20 @@ impl Dyn {
                 }
                 let runs = runs_of(&rows, |row| !later && ran.iter().any(|r| r.1 == row && r.3 == 1));
                 // (a pass all of whose rows are asked for a guess has none to end early)
-                let brief = f.is_brief() && last.len() < rows.len();
-                let ask: Vec<usize> = last.iter().map(|l| l.1).collect();
+                let (ask, brief): (Vec<usize>, bool) = (last.iter().map(|l| l.1).collect(), f.is_brief() && last.len() < rows.len());
+                let astray = f.astray.get();
+                let left = head::left(&dr.p.d, rows.len(), &ask, brief).1;
                 let g = self.follow_pass(dr, &runs, &next, ask.clone(), brief)?;
-                (g, head::left(&dr.p.d, rows.len(), &ask, brief).1)
+                // (`astray`, a check's planted fault: a state that stays where it was made is looked for where the others go, and one that goes there where it was made; where the two are one, a
+                // sequence goes on from the next one's)
+                let wrong = || {
+                    let mut other = if left == ask { (rows.len() - ask.len()..rows.len()).collect() } else { ask };
+                    if other == left {
+                        other.rotate_left(1);
+                    }
+                    other
+                };
+                (g, if astray { wrong() } else { left })
             }
         };
         // (the slot is one for all passes; of the later ones every row is asked for)
@@ -710,7 +742,8 @@ impl Dyn {
             f.waited(0);
             if head::reads_rings(&dr.p.d) {
                 // (a row's query stands at the place of the token after the row whose keys it reads up to)
-                f.asked.write(0, &pos.iter().map(|p| p + 1).collect::<Vec<i32>>())?;
+                let after = !f.early.get() as i32;
+                f.asked.write(0, &pos.iter().map(|p| p + after).collect::<Vec<i32>>())?;
                 queries = f.asked.ptr;
             }
             if let Some(at) = f.last_keys.filter(|_| brief) {
