@@ -3498,6 +3498,19 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     let draft = draft_dir(a, Some(dir))
         .filter(|d| one.drafts && plan.draft > 0 && own_draft_kind(d))
         .map(|d| (d, a.num("draft-tokens", 8usize).unwrap_or(8).clamp(1, plan.chunk - 1)));
+    // (one made for another model is named before anything is loaded: where --draft asks for it the start ends here, and one that lies beside the model is left out)
+    let found = draft_dir(a, Some(dir)).filter(|d| one.drafts && own_draft_kind(d));
+    let misfit = found.and_then(|at| Some((drafter_said(a, &at, dir), crate::dynamic::split::described_draft(&d, &at, m)?.err()?.msg)));
+    if let Some((by, why)) = &misfit {
+        let what = format!("{by} is not a draft model of {name}: {why}");
+        if a.flag("draft").is_some() {
+            return Err(Refusal::new(what, "--draft takes the draft model that was made for this model; --no-draft starts without one"));
+        }
+        if draft.is_some() {
+            ui.borrow_mut().line(&format!("Not loaded: {what}. --draft DIR names the right one, and --no-draft leaves this one alone."));
+        }
+    }
+    let draft = draft.filter(|_| misfit.is_none());
     // (a draft model of any family, where one is named or found beside the model and is not the row's own kind: the plan kept its memory)
     let other = draft_dir(a, Some(dir)).filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
     if let Some((d, k)) = &draft {

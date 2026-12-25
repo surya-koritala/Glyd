@@ -87,10 +87,49 @@ pub fn load_of(
     }
     let c = ConfigG4::load_for_of(dir, m, false)?;
     let spec = match draft {
-        Some((d, k)) => Some(super::DraftSpec { dir: d, desc: describe_draft(&ConfigG4::load_for(d, true)?, &c), k, experts: None }),
+        Some((d, k)) => Some(super::DraftSpec { dir: d, desc: describe_draft(&draft_config(d, &c)?, &c), k, experts: None }),
         None => None,
     };
     super::Dyn::new(dir, m, lowered_of(dir, m, &c)?, spec, o)
+}
+
+/// The draft model in `dir` ("-assistant") beside the model whose config is `m`, described without loading either.
+pub fn draft_of(dir: &std::path::Path, m: &crate::runtime::config::ModelConfig) -> crate::ffi::Result<ModelDesc> {
+    let c = ConfigG4::of(m, None, false)?;
+    Ok(describe_draft(&draft_config(dir, &c)?, &c))
+}
+
+/// The config of the draft model in `dir`, which has to be one made for the model `c` (`made_for`).
+pub(crate) fn draft_config(dir: &std::path::Path, c: &ConfigG4) -> crate::ffi::Result<ConfigG4> {
+    let m = crate::runtime::config::ModelConfig::load(dir)?;
+    let dc = ConfigG4::load_for_of(dir, &m, true)?;
+    made_for(&dc, m.top.get("backbone_hidden_size").and_then(serde_json::Value::as_u64), c)?;
+    Ok(dc)
+}
+
+/// What keeps the draft model `dc` from being one of the model `c`, if anything does: the state it goes on from is as wide as that model's (`width`: what its config says of it), its tokens are that
+/// model's, and its queries read the keys and values of that model's last layer of each of its own layers' kinds, whose heads share its query heads evenly.
+pub(crate) fn made_for(dc: &ConfigG4, width: Option<u64>, c: &ConfigG4) -> crate::ffi::Result<()> {
+    if let Some(w) = width.filter(|&w| w != c.hidden as u64) {
+        return crate::ffi::err(format!("it was made for a model {w} wide, and this one is {} wide", c.hidden));
+    }
+    if dc.vocab != c.vocab {
+        return crate::ffi::err(format!("it writes {} tokens, and this model has {}", dc.vocab, c.vocab));
+    }
+    for &kind in &dc.kinds {
+        let name = if kind == KindG4::Sliding { "sliding" } else { "global" };
+        if !c.kinds.contains(&kind) {
+            return crate::ffi::err(format!("it reads the keys of a {name} attention layer, and this model has none"));
+        }
+        let shared = c.attn_of(kind).1;
+        if dc.heads < shared || dc.heads % shared != 0 {
+            return crate::ffi::err(format!(
+                "its number of query heads ({}) is not a multiple of the {shared} key-value heads of this model's {name} attention",
+                dc.heads
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether the config is EmbeddingGemma 2's (its text model's type: `embed::ENCODERS`'s), which `load_of` lowers from its description alone.
@@ -295,5 +334,31 @@ pub fn describe_draft(dc: &ConfigG4, c: &ConfigG4) -> ModelDesc {
         correction: None,
         logit_chan: None,
         masked: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A draft model is one of the model it was made for: one for another width, with other tokens, or whose query heads are no multiple of the model's key-value heads is told apart before anything of it is
+    /// loaded, and what does not fit is said. The model's own is taken, whether its config names the width or not, and so is one with twice the query heads.
+    #[test]
+    fn a_draft_model_of_another_model_is_named_as_one() {
+        let of = |draft| ConfigG4::parse(crate::logits::GEMMA4_RANDOM_CONFIG, None, draft).unwrap();
+        let (c, own) = (of(false), of(true));
+        assert_eq!((c.hidden, c.vocab, c.heads, c.kv_heads, c.global_kv_heads), (512, 4096, 4, 2, 1));
+        let why = |dc: &ConfigG4, width: Option<u64>, c: &ConfigG4| made_for(dc, width, c).map_err(|e| e.msg);
+        for (dc, width) in [(own.clone(), Some(512)), (own.clone(), None), (ConfigG4 { heads: 8, ..own.clone() }, Some(512))] {
+            assert_eq!(why(&dc, width, &c), Ok(()));
+        }
+        assert_eq!(why(&own, Some(384), &c), Err("it was made for a model 384 wide, and this one is 512 wide".to_string()));
+        assert_eq!(why(&ConfigG4 { vocab: 8192, ..own.clone() }, Some(512), &c), Err("it writes 8192 tokens, and this model has 4096".to_string()));
+        for heads in [0, 1, 3] {
+            let said = format!("its number of query heads ({heads}) is not a multiple of the 2 key-value heads of this model's sliding attention");
+            assert_eq!(why(&ConfigG4 { heads, ..own.clone() }, Some(512), &c), Err(said));
+        }
+        let global = ConfigG4 { kinds: vec![KindG4::Global; c.layers], ..c.clone() };
+        assert_eq!(why(&own, Some(512), &global), Err("it reads the keys of a sliding attention layer, and this model has none".to_string()));
     }
 }

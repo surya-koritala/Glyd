@@ -2179,6 +2179,12 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
     }
 }
 
+/// The draft model in `dir` as it runs beside the model described as `d` (config `m`), neither of them loaded. None where that model's loader takes no draft model of its own
+/// kind (`OneGpu::drafts`), an error that says what does not fit where the directory's config describes none for this model.
+pub fn described_draft(d: &crate::runtime::describe::Described, dir: &Path, m: &ModelConfig) -> Option<Result<ModelDesc>> {
+    one_gpu(d).is_ok_and(|x| x.drafts).then(|| super::gemma4::draft_of(dir, m))
+}
+
 /// The draft head of the model `d` describes, lowered beside it as its one-GPU loader lowers it (`OneGpu::heads`), for sequences of up to `max_pos` positions: its rings are what a plan that loads it
 /// counts of a token. None where the description names no head of its own, or its loader takes none.
 pub fn lowered_head(d: &crate::runtime::describe::Described, max_pos: usize) -> Result<Option<ModelDesc>> {
