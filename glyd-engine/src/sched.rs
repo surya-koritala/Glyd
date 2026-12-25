@@ -6509,7 +6509,8 @@ impl<B: ModelStep> Sched<B> {
         let prompt = prompt.min(self.be.chunk().saturating_sub(n));
         let beside = if prompt > 0 { self.ahead.pass(prompt).map_or(0.0, |t| (t - self.pace.of(n)).max(0.0)) } else { 0.0 };
         // (the host's part of a round is the same however many guesses it has: where it is long, more of them pay)
-        let time = |rows: usize, depth: usize| beside + self.heads_pace.host() + self.pace.of(rows) + self.heads_pace.of(depth, self.pace.of(n));
+        let followed = next.iter().filter(|s| s.silent < SILENT).count();
+        let time = |rows: usize, depth: usize| beside + self.heads_pace.host() + self.pace.of(rows) + self.heads_pace.of(depth, followed);
         let room = self.be.draft_rows(n, false).saturating_sub(n).min(self.be.chunk().saturating_sub(n));
         let (free, asks) = if self.be.every_guess(n) {
             crate::draft::each_all(&gains, room, |rows| self.pace.knows(rows), time)
@@ -6601,7 +6602,7 @@ impl<B: ModelStep> Sched<B> {
         }
         // (a pass that read a prompt's rows too is not the time beside a step of rows that decode)
         if one && seqs.iter().all(|q| q.next.len() <= 1 + self.heads) {
-            self.heads_pace.saw(depth, ns);
+            self.heads_pace.saw(depth, seqs.len(), ns);
         }
         for (id, toks) in ids.into_iter().zip(guessed) {
             if let Some(s) = self.active.iter_mut().find(|s| s.id == id) {
