@@ -2,6 +2,7 @@
 //! What a family's layer is, is the operation's parameters (`AttnOp`): its heads and their width, where its q, k, v and gate are in the projection's rows, its norms,
 //! rotary, window, scale, soft-cap and gate, and its ring of keys and values; its rounding points the kind's (`kinds::AttnRounding`). One set of kernels runs them all
 //! (kernels/attn.cu): the preparation, then a decode row's attention (the keys in parts, combined) or a prompt chunk's, and the gate. A prompt chunk of heads of
+//! any width takes the kernel of tiles copied ahead on the GPUs whose class has it (`KernAttn::tiles`, src/kern/prompt_attn.rs). On the others one of heads of
 //! 64 and 128 takes the kind's own FlashAttention-2 kernel (attn_pf64, attn_pf128: a token's query heads in one block, tiles of 64 keys), over 12-bit pages
 //! (src/dynamic/kvpages.rs) on the pages unpacked to a bf16 ring, so the same bits as over a bf16 cache; heads of 256 and 512 the GPU library's prompt kernel,
 //! one for both caches: over bf16 rings or pages `glyd_gpu_kv_prefill_bf16`, over 12-bit pages `glyd_gpu_kv_prefill`, the same tiles and sums, so the same
@@ -1027,6 +1028,8 @@ pub(crate) struct KernAttn {
     pf64: crate::kt::attn_pf64,
     pf128: crate::kt::attn_pf128,
     prompt_mask: crate::kt::attn_prompt_mask,
+    /// The kernel of a prompt's rows on the GPUs that take it (src/kern/prompt_attn.rs), in place of `pf64`, `pf128` and the library's.
+    pub(crate) tiles: Option<crate::kern::prompt_attn::PromptTiles>,
     block64: bool,
     /// Whether prompt chunks take the tensor-core kernels (the kind's own for heads of 64 and 128, the library's for 256 and 512; a development build's GLYD_ATTN_FA=0:
     /// the warp kernels).
@@ -1063,6 +1066,7 @@ impl KernAttn {
             pf64: dev.typed()?,
             pf128: dev.typed()?,
             prompt_mask: dev.typed()?,
+            tiles: crate::kern::prompt_attn::PromptTiles::load(dev)?,
             block64: dev.block64(),
             // (on. The figures that chose it are the kernels' before these, research/gemma4-kld/results-fa-2026-10-15: against transformers bf16 on gemma-4-31B QAT,
             // wikitext 32 x 512, KLD 0.0192 for g4_fa256 + g4_fa512b where g4_attn_t's was 0.0225. The kernel that runs now is not measured this way)
@@ -1150,6 +1154,9 @@ impl KernAttn {
     /// one at a multiple of PROMPT_KEYS: the piece's rows up to the next such position in room of their own (`first`), behind rows no one reads, then the others where
     /// they are. For an attention that reads every key: a window's first key lies where its row is.
     ///
+    /// Where the GPU's class takes the tiles that are copied ahead (`tiles`: src/kern/prompt_attn.rs), they are the attention of every width, but for rows that are to be `alone` and for
+    /// scores that are rounded to bf16: those keep the kernels above, and an exact reply the bits it had.
+    ///
     /// # Safety
     /// As `prep`; the rows are at positions `start` .. `start + a.n` (`a.kpos` holds them).
     pub(crate) unsafe fn prompt(&self, lib: &crate::ffi::Lib, s: Stream, a: &AttnArgs, start: usize, alone: bool) -> Result<()> {
@@ -1160,7 +1167,9 @@ impl KernAttn {
         if !self.fa || (a.sink != 0 && !KernAttn::own_prompt(d)) || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 || a.rel != 0 {
             return self.rows(s, a);
         }
-        if KernAttn::own_prompt(d) {
+        if let Some(tiles) = self.tiles.as_ref().filter(|_| !alone && a.sbf16 == 0) {
+            tiles.launch(s, a)?;
+        } else if KernAttn::own_prompt(d) {
             let grid = [(n * g).div_ceil(PF_ROWS) as u32, nk as u32, 1];
             let pf = if d == 64 { self.pf64.sig() } else { self.pf128.sig() };
             launch!(pf, grid, [(32 * PF_ROWS / 16) as u32, 1, 1], smem pf_smem(d), s; *a)?;
@@ -1635,7 +1644,8 @@ impl Dyn {
         }
         if twelve && !decode && !both && self.ka.fa && !KernAttn::own_prompt(a.d) {
             // (a prompt chunk of heads of 256 or 512 over 12-bit pages: the library's prompt attention reads them where they are, and the chunk's own keys and values
-            // from the staging rows the preparation wrote; the same kernel and sums as over a bf16 cache, so the same bits)
+            // from the staging rows the preparation wrote; the same kernel and sums as over a bf16 cache, so the same bits, but where a bf16 cache's takes `KernAttn::tiles`: those
+            // differ from it in their last bits)
             self.kv12_prefill(a, n, x.qo, x.out)?;
             self.ka.gate(s, &x)?;
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });
@@ -1993,6 +2003,7 @@ pub fn check() -> Result<bool> {
             }
         }
     }
+    ok &= crate::kern::prompt_attn::check(&dev, &mut k, &lib, &mut rnd)?;
     println!("{}", if ok { "all of the attention kind's kernels within their bounds" } else { "an attention kernel past its bound" });
     Ok(ok)
 }
