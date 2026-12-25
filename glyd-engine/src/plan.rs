@@ -6945,14 +6945,20 @@ pub mod sizing {
             self.room.as_ref().is_none_or(|r| r.places())
         }
 
-        /// The draft model in `dir` (None: one that comes with the download, of `flat` bytes at the most) beside the model `low`, whose config is `c`: what it takes as the drafter that follows every
+        /// The draft model in `dir` (None: one that comes with the download, of `flat` bytes at the most) beside `model` (its description and its config), lowered as `low`: what it takes as the drafter that follows every
         /// sequence of a server (`Dyn::head_follows`). It is packed at 6.5 bits whatever the model's level, and has no keys or values: it reads the model's. None for one that does not follow them.
-        fn beside(dir: Option<&Path>, c: &ModelConfig, low: &crate::dynamic::ModelDesc, chunk: usize, flat: u64) -> Option<HeadOf> {
+        fn beside(
+            dir: Option<&Path>,
+            model: (&crate::runtime::describe::Described, &ModelConfig),
+            low: &crate::dynamic::ModelDesc,
+            chunk: usize,
+            flat: u64,
+        ) -> Option<HeadOf> {
             let (weights, room) = match dir {
                 None => (flat, None),
-                Some(d) => {
+                Some(dir) => {
                     // (a draft model of another kind has keys and values of its own: `draft_model_bytes`)
-                    let own = crate::cli::own_draft_kind(d).then(|| crate::dynamic::gemma4::draft_of(d, c).ok()).flatten();
+                    let own = crate::cli::own_draft_kind(dir).then(|| crate::dynamic::split::described_draft(model.0, dir, model.1)).flatten();
                     let h = own.filter(crate::dynamic::follows_rings)?;
                     let values: usize = h.mats.iter().map(|m| m.rows * m.cols).sum();
                     ((values as f64 * bits(Layout::Int6) / 8.0) as u64, Some(crate::dynamic::HeadRoom::of(&h, low, chunk)))
@@ -7301,7 +7307,7 @@ pub mod sizing {
         // (its draft model, where it has no keys of its own and so follows several sequences as a head does)
         let beside = draft.filter(|_| head.is_none()).and_then(|flat| {
             let dir = draft_dir(a, packed);
-            let of = HeadOf::beside(dir.as_deref(), c, &low, lossy.chunk, flat)?;
+            let of = HeadOf::beside(dir.as_deref(), (&d, c), &low, lossy.chunk, flat)?;
             Some(never.map_or(Ok(of), |why| Err(why.to_string())))
         });
         // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them, `experts::held`)
@@ -10857,7 +10863,8 @@ mod tests {
     /// Written anew 2026-12-10 for Intern-S2-Mobius's plans alone: its banks of experts in the expert cache, each once, where the GPU does not hold them;
     /// and 2026-12-11 for granite-swash-3b-a600m's hummingbird plans alone (#429: its experts' level, refused before as the dense level's); and
     /// (2026-12-11) Qwen4-35B-A3B on the L4 at its block levels, served to 4 and to 8 at 4,096 tokens (#1076: the case `serve` refused after its load);
-    /// and 2026-12-22 for the field that says NCCL gathers the slices (`Spread::nccl`, #193), false in every plan of the file.
+    /// and 2026-12-22 for the field that says NCCL gathers the slices (`Spread::nccl`, #193), false in every plan of the file;
+    /// and 2026-12-25 for gemma-4-12B's plans of 4 users, which have its draft model beside them (`LevelOf::beside`).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {

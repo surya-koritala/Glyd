@@ -790,7 +790,8 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     let plan =
         |words: &[&str]| planned(&args(&[&["serve", &m, "--machine", "h100"], words].concat())).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
     for users in ["2", "4", "16"] {
-        let (with, without) = (plan(&["--users", users, "--context", "8192"]), plan(&["--users", users, "--context", "8192", "--no-draft"]));
+        let named = plan(&["--users", users, "--context", "8192", "--draft", own.to_str().unwrap()]);
+        let (with, without) = (named, plan(&["--users", users, "--context", "8192", "--no-draft"]));
         let h = with.head.held().unwrap_or_else(|| panic!("{with:?}"));
         assert_eq!((h.guesses, h.place, with.draft, with.notes), (HEAD_GUESSES, 0, 0, 0), "{with:?}");
         assert!(h.bytes > 300 << 20 && h.bytes < 640 << 20, "{} bytes", h.bytes);
@@ -800,6 +801,9 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     }
     let one = plan(&["--users", "1", "--context", "8192"]);
     assert_eq!((one.draft, &one.head), (GEMMA_DRAFT_BYTES, &Head::None), "{one:?}");
+    // (a release nobody named a draft model for, which comes as its saved level with one: planned at the most that can be)
+    let comes = plan(&["--users", "4", "--context", "8192"]);
+    assert_eq!(comes.head.held().map(|h| (h.bytes, h.place)), Some((GEMMA_DRAFT_BYTES, 0)), "{comes:?}");
     let exact = plan(&["--users", "4", "--context", "8192", "--exact-replies"]);
     assert!(matches!(&exact.head, Head::Left(why) if why.contains("--exact-replies")) && exact.text().contains("without its draft model"), "{exact:?}");
     // (one that is still to come with the download is planned at the most it can be)

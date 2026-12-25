@@ -644,8 +644,8 @@ impl Dyn {
                 // (a pass all of whose rows are asked for a guess has none to end early)
                 let (k, brief) = (last.len(), f.is_brief() && last.len() < rows.len());
                 let g = self.follow_pass(dr, &runs, &next, last.iter().map(|l| l.1).collect(), brief)?;
-                // (the rows asked for are moved to the pass's last, a brief one's to its first)
-                (g, if brief { (0..k).collect() } else { (rows.len() - k..rows.len()).collect() })
+                // (the rows asked for are moved to the pass's last, a brief one's to its first; a state projected back to the model's width is written from the first row on)
+                (g, if brief || head::left(&dr.p.d) == Slot::Hid { (0..k).collect() } else { (rows.len() - k..rows.len()).collect() })
             }
         };
         let left = head::left(&dr.p.d);

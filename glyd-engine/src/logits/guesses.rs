@@ -281,7 +281,7 @@ pub(super) fn users_looked_up(case: &str, level: &str, users: usize, tokens: usi
 /// The random models whose draft head, or draft model, follows every sequence of the steps.
 pub(super) const HEAD_CASES: &[&str] = &["qwen35", "nemotron-h", "gemma4"];
 /// Those of them that are drafted by a draft model with no keys and values of its own, which one sequence alone has in rounds of its own.
-const KEYLESS: &[&str] = &["gemma4"];
+pub(super) const KEYLESS: &[&str] = &["gemma4"];
 
 /// What guesses the tokens of `users_looked_up`'s replies.
 #[derive(Clone, Copy, PartialEq)]
@@ -1137,7 +1137,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         if let (By::Head(_), Some(dir)) = (who, dir) {
             fails += head_is_counted(case, dir, &o)?;
             fails += if KEYLESS.contains(&case) {
-                assistant::as_in_its_rounds(case, dir, &o)?
+                assistant::as_in_its_rounds(case, &dir.join("plain"), &o)?
             } else {
                 head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)?
             };

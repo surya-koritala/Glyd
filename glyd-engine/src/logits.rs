@@ -7095,7 +7095,10 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
         // (`--draft-head`: the case's model with its own draft head, one that often agrees with it: src/logits/agreeing.rs)
         Ok(Weights::Random(_)) if a.has("draft-head") => {
             draft_model(base, dir)?;
-            agreeing::agreeing(dir)?
+            // (a draft model of its own is made one that agrees where it is drawn: `assistant::random`)
+            if !guesses::KEYLESS.contains(&base) {
+                agreeing::agreeing(dir)?
+            }
         }
         Ok(Weights::Random(make)) => make(dir)?,
         Err(_) => random_model_of(base, dir)?,
@@ -11324,7 +11327,7 @@ fn draft_model(case: &str, dir: &Path) -> Result<()> {
         "deepseek-v41" => deepseek_v41_random(dir),
         "qwen35" => qwen35_mtp_random(dir),
         "nemotron-h" => crate::kcheck_nh::random_mtp(dir),
-        "gemma4" => assistant::random(dir),
+        "gemma4" => assistant::random(dir, true),
         other => {
             err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4"))
         }

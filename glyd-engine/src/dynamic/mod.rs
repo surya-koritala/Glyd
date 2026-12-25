@@ -6490,18 +6490,33 @@ impl Dyn {
         r
     }
 
+    /// A round of the draft model whose guesses after `last` are `given`: the tokens it keeps, and the model's own behind them.
+    #[cfg(feature = "dev")]
+    pub(crate) fn round_given(&mut self, last: u32, given: &[u32]) -> Result<Vec<u32>> {
+        let Some(dr) = self.draft.take() else { return err("no draft model") };
+        let seq: Vec<u32> = std::iter::once(last).chain(given.iter().copied()).collect();
+        let r = if given.len() > dr.k { err(format!("{} guesses, where a round has {}", given.len(), dr.k)) } else { self.round_checked(&dr, &seq, None) };
+        self.draft = Some(dr);
+        r
+    }
+
     fn spec_round_with(&mut self, dr: &Draft, last: u32, sampler: Option<&mut crate::sampler::Sampler>) -> Result<Vec<u32>> {
-        let n0 = self.n;
         let seq = self.round_drafts(dr, last)?;
+        self.round_checked(dr, &seq, sampler)
+    }
+
+    /// The model's pass of a round over `seq`, the last token and the guesses after it: those it keeps and its own token behind them. The draft model goes on from the state after the last one kept.
+    fn round_checked(&mut self, dr: &Draft, seq: &[u32], sampler: Option<&mut crate::sampler::Sampler>) -> Result<Vec<u32>> {
+        let n0 = self.n;
         let n = seq.len();
         let pos: Vec<i32> = (0..n).map(|i| (n0 + i) as i32).collect();
         self.pos.write(0, &pos)?;
-        self.pages_told(self.seq, n0, &seq)?;
+        self.pages_told(self.seq, n0, seq)?;
         self.rope_write(&pos.iter().map(|&p| (self.seq, p as i64)).collect::<Vec<_>>())?;
         let pp = self.pos.ptr;
         // SAFETY: live buffers sized for k + 1 rows; the tokens are read after the synchronize.
         unsafe {
-            self.embed(&seq)?;
+            self.embed(seq)?;
             self.forward(&self.big, n, (pp, pp), n)?;
             copy_d2h_async(self.host.ptr, self.big.tok.ptr, 4 * n, self.dev.stream)?;
         }
@@ -6510,7 +6525,7 @@ impl Dyn {
         let big: Vec<u32> = unsafe { std::slice::from_raw_parts(self.host.ptr as *const i32, n) }.iter().map(|&t| t as u32).collect();
         // (the pass's n head rows: each draft's check made of its row on the GPU)
         self.cands.fresh(n);
-        let (out, kept) = accept(&seq, &big, &mut crate::sched::Step(self), sampler)?;
+        let (out, kept) = accept(seq, &big, &mut crate::sched::Step(self), sampler)?;
         // SAFETY: h holds the n rows' final hidden states.
         unsafe { self.kern.copy_row(self.dev.stream, self.big.slot(Slot::H), kept as i32, self.big.d.hidden as i32, dr.p.slot(Slot::Hid))? };
         self.n = n0 + kept + 1;
