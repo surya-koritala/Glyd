@@ -17,7 +17,7 @@ use std::{
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 /// Inside one frame, a passed membership check is reused this long; revocation by this
 /// process also shuts the socket at once (`State::reconcile`).
-const RECHECK: Duration = Duration::from_millis(10);
+pub(crate) const RECHECK: Duration = Duration::from_millis(10);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {
     Control,

@@ -62,6 +62,8 @@ struct Guard {
     deadline: Instant,
     certificate_expires: i64,
     wall_high: Mutex<i64>,
+    /// When a check that the coordinator's policy passed began (`recheck`).
+    passed: Mutex<Option<Instant>>,
 }
 impl Guard {
     fn close(&self) -> bool {
@@ -70,6 +72,18 @@ impl Guard {
         first
     }
     fn check(&self) -> Result<()> {
+        self.checked(false)
+    }
+    /// `check` where one has just been made: at the start of a record that follows another. What
+    /// the coordinator's policy passed less than `RECHECK` ago is not asked again, as inside one
+    /// frame of data; the times are, and whether the channel was closed, as a revocation by this
+    /// process does at once. That policy has one lock, and the coordinator exchanges thousands of
+    /// records a second where 8 stages serve 16 requests (#200).
+    fn recheck(&self) -> Result<()> {
+        self.checked(true)
+    }
+    fn checked(&self, reuse: bool) -> Result<()> {
+        let began = Instant::now();
         let mut _phase = "clock";
         let result = (|| {
             let wall = crate::now()?;
@@ -101,6 +115,11 @@ impl Guard {
                     }
                 }
                 Authorization::Coordinator { access, live } => {
+                    _phase = "passed";
+                    let passed = *self.passed.lock().map_err(|_| Error::Denied)?;
+                    if reuse && passed.is_some_and(|at| at.elapsed() < transport::RECHECK) {
+                        return Ok(());
+                    }
                     _phase = "coordinator_policy";
                     let state = access.lock()?;
                     _phase = "coordinator_draining";
@@ -123,6 +142,7 @@ impl Guard {
                     state.allows(live.local.node, &self.binding.model, Action::Control)?;
                     _phase = "infer_permission";
                     state.allows(live.peer.node, &self.binding.model, Action::Infer)?;
+                    *self.passed.lock().map_err(|_| Error::Denied)? = Some(began);
                 }
             }
             Ok(())
@@ -275,6 +295,7 @@ impl GenerationStream {
             closed: AtomicBool::new(false),
             certificate_expires,
             wall_high: Mutex::new(wall),
+            passed: Mutex::new(None),
             deadline: Instant::now() + LIFETIME.min(Duration::from_secs(lifetime)),
         });
         guard.check()?;
@@ -297,7 +318,7 @@ impl GenerationStream {
         &self.guard.binding
     }
     pub(crate) fn coordinator_context(&self) -> Result<(Access, NodeId)> {
-        self.guard.check()?;
+        self.guard.recheck()?;
         match &self.guard.authorization {
             Authorization::Coordinator { access, live } => Ok((access.clone(), live.peer.node)),
             _ => Err(Error::Denied),
@@ -316,7 +337,7 @@ impl GenerationStream {
         Ok(())
     }
     fn start(&mut self) -> Result<()> {
-        self.guard.check()?;
+        self.guard.recheck()?;
         self.wire
             .set_deadline(self.guard.deadline.min(Instant::now() + RECORD_TIME));
         Ok(())
