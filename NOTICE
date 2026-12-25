@@ -28,3 +28,7 @@ packed models on the Hugging Face Hub carry their base model's license.
 
 The scan of a prompt in one launch in glyd-engine/kernels/scan.cu follows state-spaces/mamba's kernels (Apache License 2.0, Copyright (c) 2024, Tri Dao, Albert Gu) as
 vLLM carries them (Apache License 2.0), changed as the file says.
+
+The Hopper kernels in glyd-engine/kernels/dense_hopper.cu (the product of a step's rows by a whole matrix) are written after the dense product of humming (humming-kernels
+0.1.21, https://github.com/vllm-project/humming; Apache License 2.0; the Humming contributors), changed to our packs' own layouts and to a sum that is the same in every run; the head
+of that file says what was taken and what was changed.

@@ -1,0 +1,241 @@
+//! A pass's products by the model's own matrices, held for `sumcheck` (src/logits/sums.rs): the rows each one read, what it gave, and the kernels that ran it. The same rows can be laid in the place of
+//! a later run's, so that two ways of making a product are held to the same sums, whatever the layers before it gave.
+
+use super::{Dyn, Mat};
+use crate::ffi::{err, Error, Result};
+use crate::gpu_ops::GpuOps;
+use std::sync::Mutex;
+
+/// The inputs of a row that are laid to zero, of a hundred, in the order a product is held on them: many of a gated layer's inputs are zero or next to it, whose products lose nothing where a sum is cut, so that a
+/// kernel may be right on a model's own rows and not on those of another. The rows as they came are last, so that a pass goes on with what it gave itself.
+pub(crate) const ZEROS: [usize; 3] = [90, 99, 0];
+
+/// Input `i` of a product's rows laid to zero, where `of` in a hundred are.
+fn laid_to_zero(i: usize, of: usize) -> bool {
+    ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 33) % 100 < of as u64
+}
+
+/// A product held.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub(crate) struct Held {
+    /// The matrix's place in the model's description, and its first tensor's name.
+    pub mat: usize,
+    pub name: String,
+    pub rows: usize,
+    pub cols: usize,
+    /// The rows of the pass, x [m, cols] and y [m, rows] (bf16).
+    pub m: usize,
+    pub x: Vec<u16>,
+    pub y: Vec<u16>,
+    /// The kernels that ran, by name, and each one's blocks.
+    pub kernels: Vec<(String, usize)>,
+    /// How many of a hundred of the pass's own inputs were laid to zero (`ZEROS`).
+    pub zeros: usize,
+}
+
+/// What is asked of the passes, and what they gave.
+#[derive(Default)]
+struct Asked {
+    layers: Vec<usize>,
+    /// The inputs to lay in, in the order the products come (none: each product reads its own).
+    given: Vec<Held>,
+    /// Whether the products are held on all of `ZEROS`, and not on the rows as they came alone.
+    zeros: bool,
+    held: Vec<Held>,
+    /// The products of the layers asked for that are not by one packed or plain matrix on this GPU, by name.
+    left: Vec<String>,
+}
+
+/// The holding of a model's products, off until a check begins it; and which kernels ran them, said on stderr where a development build's GLYD_ENGINE_NAME_PRODUCTS is set.
+pub(crate) struct Products {
+    asked: Mutex<Option<Asked>>,
+    /// What was said (None: nothing is).
+    said: Option<Mutex<std::collections::BTreeSet<String>>>,
+}
+
+impl Default for Products {
+    fn default() -> Products {
+        Products { asked: Mutex::default(), said: crate::tune!("GLYD_ENGINE_NAME_PRODUCTS").map(|_| Mutex::default()) }
+    }
+}
+
+/// The row counts said together: of a step's few rows, of the counts the kernels part at, and past them by the doubled count.
+fn counts_of(m: usize) -> (usize, usize) {
+    const TO: [usize; 7] = [1, 4, 8, 16, 32, 48, 64];
+    match TO.iter().position(|&t| m <= t) {
+        Some(0) => (1, 1),
+        Some(k) => (TO[k - 1] + 1, TO[k]),
+        None => (m.next_power_of_two() / 2 + 1, m.next_power_of_two()),
+    }
+}
+
+impl Products {
+    fn with<R>(&self, f: impl FnOnce(&mut Option<Asked>) -> R) -> R {
+        f(&mut self.asked.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn named(&self) -> bool {
+        self.said.is_some()
+    }
+
+    /// A line said the first time it comes.
+    fn say(&self, line: String) {
+        if let Some(said) = &self.said {
+            if said.lock().unwrap_or_else(|e| e.into_inner()).insert(line.clone()) {
+                eprintln!("glyd-engine: {line}");
+            }
+        }
+    }
+
+    pub fn on(&self) -> bool {
+        self.with(|a| a.is_some())
+    }
+
+    /// The products of `layers` in the passes from here on, on the inputs `given` where there are any.
+    pub fn begin(&self, layers: &[usize], given: Vec<Held>) {
+        self.with(|a| *a = Some(Asked { layers: layers.to_vec(), given, ..Asked::default() }));
+    }
+
+    /// Whether the products of the passes from here on are held with a part of their inputs laid to zero too.
+    pub fn zeros(&self, on: bool) {
+        self.with(|a| a.iter_mut().for_each(|a| a.zeros = on));
+    }
+
+    /// The holding ended: the products, and the names of those that were not looked at.
+    pub fn end(&self) -> (Vec<Held>, Vec<String>) {
+        self.with(|a| a.take()).map(|a| (a.held, a.left)).unwrap_or_default()
+    }
+}
+
+/// The layer a tensor's name says it is of (`...layers.12.mlp...`).
+fn layer_of(name: &str) -> Option<usize> {
+    let (_, rest) = name.split_once("layers.")?;
+    rest.split('.').next()?.parse().ok()
+}
+
+impl Dyn {
+    /// `lin_as`, held where `products` asks for the matrix's layer.
+    ///
+    /// # Safety
+    /// As `lin`.
+    pub(super) unsafe fn lin_held(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
+        let mat = self.big.mats.iter().position(|v| std::ptr::eq(v, w));
+        let name = mat.and_then(|k| self.big.d.mats[k].members.iter().find(|n| layer_of(n).is_some()).cloned());
+        let (Some(mat), Some(name)) = (mat, name) else { return self.lin_as(w, x, m, y) };
+        let layer = layer_of(&name);
+        if !self.products.with(|a| a.as_ref().is_some_and(|a| a.layers.iter().any(|&l| Some(l) == layer))) {
+            return self.lin_as(w, x, m, y);
+        }
+        let whole = match w {
+            Mat::Packed(p) => p.tp_rows == 0,
+            Mat::Dense(..) => true,
+            Mat::F8(_) | Mat::Hb(_) => false,
+        };
+        if !whole {
+            self.products.with(|a| a.as_mut().expect("on").left.push(name));
+            return self.lin_as(w, x, m, y);
+        }
+        let (rows, cols) = w.whole_shape();
+        self.dev.sync()?;
+        let zeros = self.products.with(|a| if a.as_ref().is_some_and(|a| a.zeros) { &ZEROS[..] } else { &ZEROS[2..] });
+        let mut own = vec![0; m * cols];
+        crate::dev::read_dev(x, &mut own)?;
+        for &zeros in zeros {
+            let mut h = Held { mat, name: name.clone(), rows, cols, m, x: own.clone(), y: vec![0; m * rows], kernels: Vec::new(), zeros };
+            h.x.iter_mut().enumerate().filter(|(i, _)| laid_to_zero(*i, zeros)).for_each(|(_, v)| *v = 0);
+            let given = self.products.with(|a| {
+                let a = a.as_ref().expect("on");
+                (!a.given.is_empty()).then(|| a.given.get(a.held.len()).filter(|g| (g.mat, g.m, g.cols, g.zeros) == (mat, m, cols, zeros)).map(|g| g.x.clone()))
+            });
+            match given {
+                Some(None) => return err(format!("{}: {m} rows, which is not the product held in its place before", h.name)),
+                Some(Some(x)) => h.x = x,
+                None => {}
+            }
+            crate::dev::copy_h2d_async(x, h.x.as_ptr() as *const _, h.x.len() * 2, self.dev.stream)?;
+            self.dev.sync()?;
+            crate::dev::kprof_start();
+            let ran = self.lin_as(w, x, m, y).and_then(|_| self.dev.sync());
+            crate::dev::kprof_stop();
+            h.kernels = crate::dev::kprof_blocks().into_iter().map(|(k, blocks)| (k, blocks as usize)).collect();
+            h.kernels.sort();
+            ran?;
+            crate::dev::read_dev(y, &mut h.y)?;
+            self.products.with(|a| a.as_mut().expect("on").held.push(h));
+        }
+        Ok(())
+    }
+
+    /// `run`, a product of `m` rows by `w`, and the kernels it launched said once for each shape, choice of kernels and span of row counts (GLYD_ENGINE_NAME_PRODUCTS): what a pass launched, or captured for its replays,
+    /// and not what the rules of the choice say of it.
+    pub(super) fn lin_named<R>(&self, w: &Mat, m: usize, run: impl FnOnce() -> Result<R>) -> Result<R> {
+        let (ran, kernels) = crate::dev::launched_in(run);
+        let ((rows, cols), (from, to)) = (w.whole_shape(), counts_of(m));
+        let whose = if self.dec.get() >= m { "rows that decode" } else { "rows, a prompt's among them" };
+        self.products.say(format!(
+            "products by {rows} x {cols}, {from} to {to} {whose}: {}",
+            if kernels.is_empty() { "no launch".to_string() } else { kernels.join(" + ") }
+        ));
+        ran
+    }
+
+    /// Rows `at` to `at + n` of matrix `mat` of the model as they stand for its weights (bf16), read back by way of `room` (n rows of it).
+    pub(crate) fn weights_of(&self, mat: usize, at: usize, n: usize, room: &crate::dev::Buf) -> Result<Vec<u16>> {
+        let w = self.big.mats.get(mat).ok_or_else(|| Error(format!("no matrix {mat}")))?;
+        let cols = w.whole_shape().1;
+        let mut out = vec![0u16; n * cols];
+        // SAFETY: rows of the matrix, which the model holds; `room` takes them, and the stream is waited for before it is read.
+        unsafe {
+            match w {
+                Mat::Packed(p) => {
+                    self.lib.unpack(&p.pack, at as i64, n as i64, room.ptr, self.dev.stream)?;
+                    self.dev.sync()?;
+                    crate::dev::read_dev(room.ptr, &mut out)?;
+                }
+                Mat::Dense(b, ..) => crate::dev::read_dev(b.ptr + (at * cols * 2) as u64, &mut out)?,
+                Mat::F8(_) | Mat::Hb(_) => return err(format!("matrix {mat}: its rows are not unpacked")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The holding of this model's products (`Products::begin`, `Products::end`).
+    pub(crate) fn products(&self) -> std::sync::Arc<Products> {
+        self.products.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn as_many_inputs_are_laid_to_zero_as_are_asked() {
+        for of in ZEROS {
+            let n = (0..100_000).filter(|&i| laid_to_zero(i, of)).count();
+            assert!(n.abs_diff(1000 * of) < 300, "{n} of 100,000 for {of} in a hundred");
+        }
+    }
+
+    #[test]
+    fn every_row_count_is_said_in_one_span() {
+        let (mut spans, mut last) = (Vec::new(), 0);
+        for m in 1..=2048 {
+            let (from, to) = counts_of(m);
+            assert!((from..=to).contains(&m) && counts_of(from) == (from, to) && counts_of(to) == (from, to), "{m}: {from} to {to}");
+            if from != last {
+                spans.push((from, to));
+                last = from;
+            }
+        }
+        assert_eq!(spans, [(1, 1), (2, 4), (5, 8), (9, 16), (17, 32), (33, 48), (49, 64), (65, 128), (129, 256), (257, 512), (513, 1024), (1025, 2048)]);
+    }
+
+    #[test]
+    fn a_tensors_name_says_its_layer() {
+        assert_eq!(layer_of("model.language_model.layers.12.mlp.down_proj.weight"), Some(12));
+        assert_eq!(layer_of("backbone.layers.0.mixer.in_proj.weight"), Some(0));
+        assert_eq!(layer_of("model.embed_tokens.weight"), None);
+        assert_eq!(layer_of("model.layers.norm.weight"), None);
+    }
+}

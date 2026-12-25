@@ -114,6 +114,7 @@
 //!   glyd-engine chat MODEL [--ctx N] [--temp T] [--no-think]  a chat in the terminal, also from a pipe (run's, with --chat)
 //!   glyd-engine kcheck35                                      Qwen3.5's kernels against the CPU reference (src/kcheck35.rs)
 //!   glyd-engine heldcheck CASE [--level L] [--exact]          recurrent states written now and then, the rows since run again, through the scheduler (src/heldcheck.rs): against states written at every step, bit for bit
+//!   glyd-engine sumcheck CASE [--dir MODEL] [--layers 0,9] [--rows 1,4,16,48 | --prompt N] [--against SWITCHES] [--ways 'SWITCHES;SWITCHES']   a model's own products on the rows its running passes give them, beside sums in 64 bits and the product they replace: the size of the error, a lean, a gain, the values that are not the sum rounded once (src/logits/sums.rs)
 //!   glyd-engine deltabench [--users 1,4,8,16] [--heads 16x48] [--layers 48] [--mb 604] [--no-check]   the gated delta rule with states written now and then and rows run again from their notes, against a state written after every row: bits, then a step's time (src/kcheck35.rs)
 //!   glyd-engine attncheck                                     the attention kind's kernels against an fp64 CPU attention, each family's head and arithmetic (src/dynamic/attn.rs)
 //!   glyd-engine attndecode [--lens 64,170,1024,4096,16384] [--ctx 32768] [--reps 200]   a decode row's attention over bf16 pages at gemma-4-12B's and the Qwen3.5 layout's shapes, us a call in a graph: the parts kernel against the library's (src/dynamic/attn.rs)
@@ -229,6 +230,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
             Ok(())
         }
         "heldcheck" => glyd_engine::heldcheck::run(a),
+        "sumcheck" => glyd_engine::logits::sums::run(a),
         "deltabench" => glyd_engine::kcheck35::time_held(a),
         "attncheck" => {
             if !glyd_engine::dynamic::attn::check()? {

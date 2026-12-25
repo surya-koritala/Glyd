@@ -2294,7 +2294,12 @@ impl Dyn {
     /// Whether passes of 17 to `TILE_ROWS` rows that all decode have their products made by the tile that all of the GPU's processors share, where it takes the matrix (`Dyn::tile_takes`). A row's bits are
     /// then the same at any of those counts, and others than in a pass of 16 rows or fewer. So not where every reply is to be the reply alone, whose rows keep the few-row products at every count.
     pub(super) fn tiles(&self) -> bool {
-        self.skinny.tile_on() && !exact() && self.prompts_together()
+        (self.skinny.tile_on() || self.hopper_steps()) && !exact() && self.prompts_together()
+    }
+
+    /// Whether the products of 17 rows and more that all decode are Hopper's own here, where the matrix's shape has them (`Dyn::step_takes`): in all else as the tile's are (`tiles`).
+    fn hopper_steps(&self) -> bool {
+        self.many.is_some()
     }
 
     /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `few_rows_most`, but for the tile's passes (`tiles`), which end that at `EXACT_ROWS`.
@@ -2312,18 +2317,23 @@ impl Dyn {
     }
 
     /// The most rows of a pass, all of them rows that decode, that the engine takes as few rows, and so the most of a step with its guesses: `EXACT_ROWS`; or as many as the engine's few-row products take on
-    /// a GPU class they were measured on, where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with
+    /// a GPU class they were measured on, or Hopper's own of a step's rows, where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with
     /// experts keeps `EXACT_ROWS` (`may_hold_more`).
     pub(crate) fn few_rows_most(&self) -> usize {
         *self.exact_most.get_or_init(|| {
             let (mut ours, mut theirs) = (0, 0);
+            let steps = self.many.as_ref().filter(|_| self.tiles());
+            let most = if steps.is_some() { crate::skinny::MOST_ROWS } else { self.skinny.most() };
             for p in self.big.mats.iter().filter_map(Mat::packed_opt) {
                 let area = p.whole_rows() * p.pack.cols as usize;
-                let gains = self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, self.skinny.most());
+                let gains = match steps {
+                    Some(k) => k.takes_step(&p.pack, most),
+                    None => self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, most),
+                };
                 *(if gains { &mut ours } else { &mut theirs }) += area;
             }
             if may_hold_more(&self.big.d) && holds_more_rows(ours, theirs) {
-                self.skinny.most().max(EXACT_ROWS)
+                most.max(EXACT_ROWS)
             } else {
                 EXACT_ROWS
             }

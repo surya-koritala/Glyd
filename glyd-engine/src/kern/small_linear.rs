@@ -10,11 +10,10 @@ const X_ROWS: u32 = 8;
 const W_ROWS: u32 = 32;
 
 /// Whether a pass's rows run eight a block on a GPU of this code (`fold::gpu_code`): the classes both kernels were timed on. The other classes keep a row a block until they are
-/// timed: an L40, Ampere, Hopper, Blackwell (`kcheck35` prints both times on any GPU). The bits are the same both ways, so a class may join this table without a reply changing.
+/// timed: an L40, Ampere, Blackwell (`kcheck35` prints both times on any GPU). The bits are the same both ways, so a class may join this table without a reply changing.
 fn many_rows(code: i64) -> bool {
-    use crate::fold::{GEFORCE, L4, L40S};
-    const ADA: i64 = 89;
-    [L4 + ADA, L40S + ADA, GEFORCE + ADA].contains(&code)
+    use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4, L40S};
+    generation(code) == HOPPER || [L4 + ADA, L40S + ADA, GEFORCE + ADA].contains(&code)
 }
 
 /// Whether a product of `m` rows and a matrix of `rows` rows and `cols` columns is one for `small_linear_rows` on a GPU of `sms` multiprocessors: its 16-byte loads hold, and its
@@ -94,11 +93,14 @@ mod tests {
         for name in ["NVIDIA GeForce RTX 4080 SUPER", "NVIDIA L4", "NVIDIA L40S"] {
             assert!(many_rows(gpu_code((8, 9), name)), "{name}");
         }
+        for name in ["NVIDIA H100 PCIe", "NVIDIA H100 80GB HBM3"] {
+            assert!(many_rows(gpu_code((9, 0), name)), "{name}");
+        }
         let others = [
             ((8, 9), "NVIDIA L40"),
             ((8, 9), "NVIDIA RTX 6000 Ada Generation"),
             ((8, 6), "NVIDIA A10G"),
-            ((9, 0), "NVIDIA H100 80GB HBM3"),
+            ((10, 0), "NVIDIA B200"),
             ((12, 0), "NVIDIA GeForce RTX 5090"),
             ((7, 5), "Tesla T4"),
         ];

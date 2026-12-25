@@ -1,0 +1,1 @@
+- Replies for 1 to 16 users on an H100, by every model packed at four, five or six bits: all of the GPU's processors share the matrix products of a step. A greedy reply can be worded differently there, because the last bits of its scores differ from before; with `--exact-replies` nothing changes.

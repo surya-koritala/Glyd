@@ -1436,6 +1436,8 @@ fn int4h_run(run: &[u16]) -> Option<(f32, [i8; 32])> {
                 continue;
             }
             let k = if sign < 0.0 { k.map(|x| -x) } else { k };
+            // The lowest scale that fits is taken: what is held to the bit is each code's product with it rounded to bf16, which is the release's own weight. The product before it is rounded is
+            // smaller than that weight on average, by about a thousandth, so a kernel's sums are held to the rounded weights: beside the others every kernel looks too large.
             for e in [s_hi.log2().floor() as i32, s_lo.log2().floor() as i32] {
                 let q = 2f64.powi(e - 11);
                 let (a, b) = ((s_lo / q).floor() as i64 - 1, (s_hi / q).ceil() as i64 + 1);
@@ -3357,6 +3359,34 @@ mod int4h_tests {
             }
         }
         w
+    }
+
+    /// Of the scales whose rounded products are a run's weights the lowest is taken, so the products before they are rounded lie under the weights on average, and the rounded ones are the weights.
+    #[test]
+    fn an_exact_runs_scale_is_the_lowest_that_rounds_to_its_weights() {
+        let w = qat_like(256, 256, 11);
+        let (mut runs, mut lower, mut whole, mut plain) = (0, 0, 0f64, 0f64);
+        for run in w.chunks(32) {
+            let (s, k) = int4h_run(run).expect("a run of trained weights");
+            let fits = |s: f32| run.iter().zip(&k).all(|(&w, &k)| f32_bf16(k as f32 * s) == w);
+            assert!(fits(s), "{s} {k:?}");
+            if s == 0.0 {
+                continue;
+            }
+            // (the next 12-bit scale below, of the same exponent)
+            let below = f32::from_bits(s.to_bits() - (1 << 12));
+            if s.to_bits() & 0x7F_F000 != 0 {
+                (runs, lower) = (runs + 1, lower + fits(below) as usize);
+            }
+            for (&w, &k) in run.iter().zip(&k) {
+                whole += bf16_f32(w).abs() as f64 / s.abs() as f64;
+                plain += k.unsigned_abs() as f64;
+            }
+        }
+        assert!(runs > 1000, "{runs}");
+        assert_eq!(lower, 0, "of {runs} runs' scales, those with a lower one that fits");
+        let over = whole / plain - 1.0;
+        assert!((0.0002..0.003).contains(&over), "the weights over the products not rounded: {over}");
     }
 
     /// Four-bit-trained weights packed and decoded back bit for bit (the decode is the GPU's), at 4.5 bits a weight; other weights refused.

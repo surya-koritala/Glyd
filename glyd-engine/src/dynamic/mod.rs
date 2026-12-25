@@ -86,6 +86,8 @@ pub mod pages;
 mod picked;
 mod pieces;
 mod places;
+#[cfg(feature = "dev")]
+pub(crate) mod products;
 pub mod prof;
 pub mod qwen35;
 pub mod qwen4x;
@@ -1028,7 +1030,7 @@ pub struct ModelDesc {
     /// Long prompt chunks decode a matrix and multiply it dense (where the library's route says so), as Qwen3.5's engine does.
     pub decoded: bool,
     /// Read on a GPU class alone whose products of a few rows nobody has timed (`SkinnyKern::chosen`): whether those of 2,048 rows and up are the engine's own there, as this description's were before the choice went by the matrix's shape.
-    /// A class that is measured no longer reads it, and it goes with the last one.
+    /// A class that is measured no longer reads it (Ada's from 58 processors), and Hopper reads it for exact replies alone; it goes with the last one.
     pub few_rows_as_before: bool,
     /// The embedding's matrix (its rows read by token), and the LM head's (the same where they are tied).
     pub embed: usize,
@@ -2321,6 +2323,8 @@ pub struct Dyn {
     ldec: Option<attn::LibDecode>,
     km: mla::KernMla,
     skinny: crate::skinny::SkinnyKern,
+    /// The products of a step's 17 to 64 rows on a whole Hopper GPU (src/dense_hopper.rs); None on every other.
+    many: Option<crate::dense_hopper::DenseHopper>,
     big: Part,
     draft: Option<Draft>,
     /// The drafter of the scheduler's lone sequence (src/draft.rs: prompt lookup, a draft model of any family), where `set_lookup` or `set_drafter` turned
@@ -2433,6 +2437,9 @@ pub struct Dyn {
     trace: std::cell::RefCell<Option<Vec<Vec<u16>>>>,
     /// Where Some: the layer whose operations each eager pass records (`trace_ops`), and after each of them its name and the bf16 values of the slots `TRACED`.
     op_trace: std::cell::RefCell<Option<(usize, Vec<(String, Vec<Vec<u16>>)>)>>,
+    /// The products of a few layers held for a check (`products::Products`), each pass eager while they are.
+    #[cfg(feature = "dev")]
+    products: std::sync::Arc<products::Products>,
     /// Where Some: each eager pass adds, after each mixture-of-experts operation whose block leaves its choices in the experts' scratch
     /// (`MoeBlock::top_k`: a resident block, the expert cache's codebook block), its layer, its router's choices and its router's input rows (`trace_routes`).
     route_trace: std::cell::RefCell<Option<Vec<Routes>>>,
@@ -3076,7 +3083,15 @@ impl Dyn {
 
     /// Whether the layers are traced (`trace_layers`, `trace_ops`, `trace_routes`, `trace_row_routes`): every pass eager, a decode step too.
     pub(crate) fn tracing(&self) -> bool {
-        self.trace.borrow().is_some() || self.op_trace.borrow().is_some() || self.routes_traced() || self.pick_trace.borrow().is_some()
+        self.trace.borrow().is_some() || self.op_trace.borrow().is_some() || self.routes_traced() || self.pick_trace.borrow().is_some() || self.products_held()
+    }
+
+    /// Whether a check holds products (`products::Products`): a development build's alone.
+    fn products_held(&self) -> bool {
+        #[cfg(feature = "dev")]
+        return self.products.on();
+        #[cfg(not(feature = "dev"))]
+        false
     }
 
     /// Whether the routers' choices are traced (`trace_routes`, `trace_row_routes`).
@@ -3654,6 +3669,7 @@ impl Dyn {
         let kconv = KernShortConv::load(&dev)?;
         let mut ka = attn::KernAttn::load(&dev)?;
         let skinny = crate::skinny::SkinnyKern::load(&dev)?;
+        let many = crate::dense_hopper::DenseHopper::load(&dev)?;
         let ch = o.chunk.max(1);
         let rows_out = draft.as_ref().map_or(1, |x| x.k + 1);
         let checked = draft.as_ref().filter(|x| x.head.is_some()).map_or(VERIFY_ROWS, |x| VERIFY_ROWS.max(x.k + 1));
@@ -3793,6 +3809,10 @@ impl Dyn {
                 need = need.max(crate::fold::even_room(p.whole_rows(), p.pack.cols as usize));
             }
         }
+        // (Hopper's product of a step's rows adds up the tiles that its blocks share in the same place, whichever matrix comes to it: a layer's or a draft model's)
+        if let Some(k) = &many {
+            need = need.max(k.room());
+        }
         let ws = Buf::zeroed(need)?;
         let done = Buf::zeroed(4 << 18)?;
         let host = Pinned::new(4096)?;
@@ -3895,6 +3915,7 @@ impl Dyn {
             ldec,
             km,
             skinny,
+            many,
             big,
             draft,
             lookup: None,
@@ -3973,6 +3994,8 @@ impl Dyn {
             kqx,
             trace: std::cell::RefCell::new(None),
             op_trace: std::cell::RefCell::new(None),
+            #[cfg(feature = "dev")]
+            products: Default::default(),
             route_trace: std::cell::RefCell::new(None),
             row_routes: std::cell::RefCell::new(None),
             picks,
@@ -4244,12 +4267,24 @@ impl Dyn {
 
     /// Whether the products of `m` rows by `p` are the engine's few-row ones (src/skinny.rs), up to the rows they give a row its own bits at on this GPU's class.
     fn skinny_takes(&self, p: &PackBuf, m: usize) -> bool {
-        (1..=self.skinny.most()).contains(&m) && self.skinny.chosen(&p.pack, p.whole_rows(), self.big.d.few_rows_as_before)
+        // (on Hopper the description is read for exact replies alone, which keep the products they had)
+        let before = self.big.d.few_rows_as_before && (self.even_sums() || !self.skinny.hopper());
+        (1..=self.skinny.most()).contains(&m) && self.skinny.chosen(&p.pack, p.whole_rows(), before)
+    }
+
+    /// Whether the products of `m` rows by `p`, whatever the rows are, are by the tile of 1 to 16 rows (src/skinny.rs `first`). Exact replies keep their products, whose bits hold at any number of rows.
+    fn first_takes(&self, p: &PackBuf, m: usize) -> bool {
+        m <= crate::skinny::FIRST_ROWS && !self.even_sums() && self.skinny.first_takes(&p.pack, p.whole_rows())
     }
 
     /// Whether the products of `m` rows by `p`, all of them rows that decode, are by the tile that all processors share (src/skinny.rs `tile`): of the matrices whose few-row products are the engine's.
     fn tile_takes(&self, p: &PackBuf, m: usize) -> bool {
         self.dec.get() >= m && self.tiles() && self.skinny.tiled(&p.pack, p.whole_rows(), m) && self.skinny_takes(p, 1)
+    }
+
+    /// Hopper's own product of a step's rows (src/dense_hopper.rs `run_step`), where the products of `m` rows by `p`, all of them rows that decode, are by it.
+    fn step_takes(&self, p: &PackBuf, m: usize) -> Option<&crate::dense_hopper::DenseHopper> {
+        self.many.as_ref().filter(|k| self.dec.get() >= m && self.tiles() && p.whole_rows() == p.pack.rows as usize && k.takes_step(&p.pack, m))
     }
 
     /// Whether the next product of `m` rows by `p` is made as rows of a prompt's, whatever they are, in the order of sums that a check asked for (`Dyn::round_otherwise`); the tile is told whether it is its.
@@ -4269,6 +4304,12 @@ impl Dyn {
         // (a dense model's corpus pass: each product's input summed by column, src/hb_dense.rs)
         if crate::hb_dense::recording() {
             self.record_input(w, x, m)?;
+        }
+        #[cfg(feature = "dev")]
+        if self.products_held() {
+            return self.lin_held(w, x, m, y);
+        } else if self.products.named() {
+            return self.lin_named(w, m, || self.lin_as(w, x, m, y));
         }
         self.lin_as(w, x, m, y)
     }
@@ -4317,7 +4358,10 @@ impl Dyn {
         let (rows, cols) = w.whole_shape();
         for at in (0..m).step_by(MOST) {
             let (n, xa, ya) = (MOST.min(m - at), x + (at * cols * 2) as u64, y + LogitRows::bytes_of(rows, at) as u64);
-            if !self.wide_rows(w, xa, n, ya)? {
+            let wide = || self.wide_rows(w, xa, n, ya);
+            #[cfg(feature = "dev")]
+            let wide = || if self.products.named() { self.lin_named(w, n, wide) } else { wide() };
+            if !wide()? {
                 // (a product that only rounds, an old layout's: made into the second half of y, then widened from the front, each time as far as nothing still to be read is written)
                 self.lin_as(w, xa, n, ya + (n * rows * 2) as u64)?;
                 let (mut from, values) = (0, n * rows);
@@ -4376,6 +4420,9 @@ impl Dyn {
         // (no prompt's kernel writes floats: the tile's or its own)
         #[cfg(feature = "dev")]
         self.as_a_prompts(p, m);
+        if self.first_takes(p, m) {
+            return self.skinny.first(s, &p.pack, x, (y, true), m).map(|_| true);
+        }
         if self.tile_takes(p, m) {
             return self.skinny.tile(s, &p.pack, x, (y, true), m).map(|_| true);
         }
@@ -4387,8 +4434,10 @@ impl Dyn {
         let most = if own { rows::EXACT_ROWS } else { m };
         for at in (0..m).step_by(most) {
             let n = most.min(m - at);
-            // (sixteen rows and fewer of a head whose rows together the few-row product does not take: that product where it takes so many, as `lin_whole` has it)
-            if own && m > n && self.skinny_takes(p, n) {
+            // (sixteen rows and fewer of a head whose rows together the few-row product does not take: the products of so many rows, as `lin_whole` has them)
+            if own && m > n && self.first_takes(p, n) {
+                self.skinny.first(s, &p.pack, x + at as u64 * xs, (y + at as u64 * ys, true), n)?;
+            } else if own && m > n && self.skinny_takes(p, n) {
                 self.skinny.gemv_wide(s, &p.pack, x + at as u64 * xs, y + at as u64 * ys, n)?;
             } else if !crate::fold::linear_wide(&p.pack, x + at as u64 * xs, n as i64, y + at as u64 * ys, (self.ws.ptr, self.ws.bytes, self.done.ptr), s)? {
                 return Ok(false);
@@ -4476,8 +4525,14 @@ impl Dyn {
     /// `lin` of a packed matrix as it is (a slice of one: its rows alone).
     unsafe fn lin_whole(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
         let s = self.dev.stream;
+        if self.first_takes(p, m) {
+            return self.skinny.first(s, &p.pack, x, (y, false), m);
+        }
         if self.tile_takes(p, m) {
             return self.skinny.tile(s, &p.pack, x, (y, false), m);
+        }
+        if let Some(many) = self.step_takes(p, m) {
+            return many.run_step(s, &p.pack, x, y, m, &self.ws, &self.done);
         }
         // (over 16 rows, where every one decodes and the shared tile does not take the matrix: the few-row product where the matrix has it, and where a row's bits are not to turn on how many such rows there are
         // (`same_rows_most`) every other matrix's product in launches of 16; where it does not, the few-row product where it is the faster one. A prompt's rows over 16 take the library's product, alone or beside rows that decode)
@@ -7021,7 +7076,9 @@ pub fn prodbench(a: &crate::args::Args) -> Result<()> {
         let run = |m: &PackBuf| -> Result<()> {
             // SAFETY: live buffers of the sizes the product reads and writes.
             unsafe {
-                if skinny.chosen(&m.pack, m.pack.rows as usize, d.few_rows_as_before) {
+                if skinny.first_takes(&m.pack, m.pack.rows as usize) {
+                    skinny.first(dev.stream, &m.pack, x.ptr, (y.ptr, false), 1)
+                } else if skinny.chosen(&m.pack, m.pack.rows as usize, d.few_rows_as_before && !skinny.hopper()) {
                     skinny.gemv(dev.stream, &m.pack, x.ptr, y.ptr, 1)
                 } else {
                     lib.linear(&m.pack, x.ptr, 1, y.ptr, ws.ptr, ws.bytes, done.ptr, dev.stream)

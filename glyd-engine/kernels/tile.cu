@@ -1,4 +1,4 @@
-// The products of 17 to 64 rows on the four-, five- and six-bit block layouts (glyd-gpu/src/pack.rs): y [M, N] = x [M, K] W^T, the matrix cut in equal shares over all of the GPU's processors.
+// The products of 17 to 64 rows, and on Hopper of 1 to 16, on the four-, five- and six-bit block layouts (glyd-gpu/src/pack.rs): y [M, N] = x [M, K] W^T, the matrix cut in equal shares over all of the GPU's processors.
 //
 // After Marlin, vLLM's kernel for such products: csrc/quantization/marlin/marlin_template.h and marlin.cu of https://github.com/vllm-project/vllm, Apache License 2.0, Copyright (C) Marlin.2024 Elias Frantar,
 // modified by Neural Magic, adapted from https://github.com/IST-DASLab/marlin. Taken from it: a block a processor; rows of x and weights both staged in shared memory a few stages ahead by asynchronous
@@ -8,7 +8,7 @@
 // blocks' order, where Marlin adds under locks: the same sum in every run.
 //
 // A stage is 32 KW columns (KW warps of two steps, a run of scales each) of RBB row blocks of 64 outputs. The stages of all the matrix, row blocks first to last and columns within them, are shared out in equal
-// runs: which ones a block has is a matter of the matrix and the GPU's processors, never of the rows of x, so that a row has the same bits beside 16 others and beside 63.
+// runs: which ones a block has is a matter of the matrix and the GPU's processors, never of the rows of x, so that a row has the same bits in any product by the same kernel: beside 16 others and beside 63.
 
 namespace rowtile {
 
@@ -17,6 +17,8 @@ constexpr uint32_t AT_ONCE = 4;  // the parts of a tile that are read at once
 template <class Fmt> struct Step;  // the bytes of a step's codes: 16 columns of 64 outputs (the scales: 128 bytes a pair of steps)
 template <> struct Step<glib::Int4> { static constexpr int BYTES = 512; };
 template <> struct Step<glib::Int4H> { static constexpr int BYTES = 512; };
+struct Int4H2 : glib::Int4H {};  // glib::Int4H, its weights made another way (`weights` below): the same bits
+template <> struct Step<Int4H2> { static constexpr int BYTES = 512; };
 template <> struct Step<glib::Int5> { static constexpr int BYTES = 640; };
 template <> struct Step<glib::Int6> { static constexpr int BYTES = 768; };
 
@@ -81,6 +83,46 @@ __device__ __forceinline__ void weights(const glib::Int4H& f, const glib::Int4::
     }
 }
 
+// The exact four-bit layout's weights by bf16x2 products alone: a scale of twelve bits is the sum of two bf16s, its first eight bits and its last four, a code (four bits) by the last four is exact, and one rounding of
+// the sum of both products is the rounded product of the code and the whole scale. Five instructions a pair beside nine, and the bits of the form above.
+__device__ __forceinline__ void weights(const Int4H2& f, const glib::Int4::St& st, int q, uint32_t (&R)[4]) {
+    const uint32_t sc = st.sc[q], top = (sc & 0x80008000u) | ((((sc >> 11) & 0x000F000Fu) + f.base * 0x00010001u) << 7), least = top - 0x02000200u;
+    const uint32_t hi = top | ((sc >> 4) & 0x007F007Fu), rest = sk_fma2(least | (sc & 0x000F000Fu), 0x3F803F80u, least ^ 0x80008000u);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const uint32_t half = (i >> 1) & 1 ? 0x3232 : 0x1010, k = sk_fma2(masked(st.lo[q] >> (4 * i), 0x000F000Fu, 0x43004300u), 0x3F803F80u, 0xC308C308u);  // (the code less 8)
+        R[i] = sk_fma2(k, __byte_perm(hi, 0, half), sk_fma2(k, __byte_perm(rest, 0, half), 0x80008000u));
+    }
+}
+
+// A thread's sums begun anew, as the products of dense_hopper.cu begin theirs (`set_aside` there): each cut in two without a loss, itself rounded to bf16, which is set aside in shared memory, and the exact rest, which stays in
+// its register. `some`: a part is there, to be joined first; `more`: columns follow, so set aside.
+__device__ __forceinline__ void set_aside(float (&acc)[8][4], int4* kept, int way, bool some, bool more) {
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        if (some) {
+            const int4 h = kept[i * way];
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const uint32_t two = k < 4 ? (k < 2 ? h.x : h.y) : (k < 6 ? h.z : h.w);
+                acc[2 * i + (k >> 2)][k & 3] += __uint_as_float(k & 1 ? two & 0xFFFF0000u : two << 16);
+            }
+        }
+        if (more) {
+            uint32_t two[4];
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float &a = acc[2 * i + (k >> 1)][2 * (k & 1)], &b = acc[2 * i + (k >> 1)][2 * (k & 1) + 1];
+                const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+                two[k] = *reinterpret_cast<const uint32_t*>(&v);
+                // (a sum that is infinite stays so: what is no number gives way to the other of fminf's two)
+                a = fminf(a - __uint_as_float(two[k] << 16), 0x1p126f), b = fminf(b - __uint_as_float(two[k] & 0xFFFF0000u), 0x1p126f);
+            }
+            kept[i * way] = make_int4((int)two[0], (int)two[1], (int)two[2], (int)two[3]);
+        }
+    }
+}
+
 // The sizes of a tile of MT times 16 rows by RBB row blocks, KW warps along the columns and NB stages in shared memory; in pieces of 16 bytes.
 template <class Fmt, int MT, int RBB, int KW, int NB> struct Tile {
     static constexpr int THREADS = 32 * RBB * KW, TM = 16 * MT;
@@ -93,7 +135,8 @@ template <class Fmt, int MT, int RBB, int KW, int NB> struct Tile {
 };
 
 // K a multiple of 32 KW, N of 64, M at most the tile's rows. parts: two of the tile's sums a block of the grid; done: two counts for each group of RBB row blocks, 0 before and after. wide: y of floats, the sums as they are.
-template <class Fmt, int MT, int RBB, int KW, int NB>
+// RUN: the stages after which a tile of 16 rows begins its sums anew (32 inputs of a sum each, one after another), or 0 for sums in one run however long.
+template <class Fmt, int MT, int RBB, int KW, int NB, int RUN = 0>
 __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restrict__ x, unsigned short* __restrict__ y, int N, int K, int M, bool wide, float4* __restrict__ parts, int* __restrict__ done) {
     using C = Tile<Fmt, MT, RBB, KW, NB>;
     extern __shared__ int4 sh[];
@@ -183,6 +226,10 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
     wait();
     load(0, 0);
     uint32_t p = 0, before = 16 * C::STAGE * (NB - 1);  // the stage that is read, and the one before it, which is free for the copies: their places
+    [[maybe_unused]] int from = u0;       // (the stage the sums were begun at, and whether a part of them is set aside: in the places of `met` that this thread writes its half to when the tile is done)
+    [[maybe_unused]] bool kept = false;
+    [[maybe_unused]] int4* const aside = (int4*)met + (kw ? 0 : 4) * 32 * RBB + own;
+    static_assert(RUN == 0 || MT == 1, "the places of `met` hold the part set aside of 16 rows' sums");
     for (int u = u0; u < u1;) {
         const uint32_t next = p == 16 * C::STAGE * (NB - 1) ? 0 : p + 16 * C::STAGE;
         load(1, p);
@@ -192,7 +239,15 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
         load(0, next);
         products(1);
         before = p, p = next, u++;
-        if (++s < S && u < u1) continue;
+        if (++s < S && u < u1) {
+            if constexpr (RUN > 0)
+                if ((u - from) % RUN == 0) set_aside(acc[0], aside, 32 * RBB, kept, true), kept = true;
+            continue;
+        }
+        if constexpr (RUN > 0) {
+            if (kept) set_aside(acc[0], aside, 32 * RBB, true, false);
+            from = u, kept = false;
+        }
 
         // This block's part of the tile is done. The two warps along the columns meet in shared memory, 16 rows at a time, and each adds up half of a row block's outputs, always in the same order.
         float half[MT][4][4];
@@ -323,3 +378,33 @@ ROW_TILE(1l4h, Int4H, 1, 34816)
 ROW_TILE(2l4h, Int4H, 2, 43008)
 ROW_TILE(3l4h, Int4H, 3, 51200)
 ROW_TILE(4l4h, Int4H, 4, 59392)
+#undef ROW_TILE
+// 16 rows by 256 outputs, for the products of 1 to 16 rows on Hopper. Measured there on an H100 PCIe beside the 128 outputs above and at up to ten stages: a processor of that class needs more bytes on their way, and more warps to
+// unpack them, than a tile half as wide has. Their sums are begun anew every 64 stages, 2,048 inputs of a warp's.
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+namespace rowtile {
+using glib::Int4;
+using glib::Int5;
+using glib::Int6;
+__device__ __forceinline__ Int4H2 of(const Int4H2*, const unsigned char* data, const unsigned char* scales, unsigned base) {
+    Int4H2 f;
+    f.data = data, f.scales = scales, f.base = base;
+    return f;
+}
+}  // namespace rowtile
+#define FIRST_BODY(FMT, SHARED_) \
+    static_assert(rowtile::Tile<rowtile::FMT, 1, 4, 2, 4>::SHARED == SHARED_, "first_shared"); \
+    rowtile::tile_body<rowtile::FMT, 1, 4, 2, 4, 64>(rowtile::of((const rowtile::FMT*)nullptr, data, scales, base), x, y, N, K, M, wide != 0, (float4*)parts, done);
+#else
+#define FIRST_BODY(FMT, SHARED_)
+#endif
+#define FIRST_ROWS(NAME, FMT, SHARED_) \
+    extern "C" __global__ void __launch_bounds__(256, 1) NAME(const unsigned char* data, const unsigned char* scales, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, int wide, float* parts, int* done) { \
+        FIRST_BODY(FMT, SHARED_) \
+    }
+FIRST_ROWS(rowtile1wl4, Int4, 61440)
+FIRST_ROWS(rowtile1wl5, Int5, 69632)
+FIRST_ROWS(rowtile1wl6, Int6, 77824)
+FIRST_ROWS(rowtile1wl4h, Int4H2, 61440)
+#undef FIRST_ROWS
+#undef FIRST_BODY
