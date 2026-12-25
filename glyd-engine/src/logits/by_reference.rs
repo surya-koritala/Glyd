@@ -97,6 +97,18 @@ struct Passes {
 /// A sequence's tokens and how many of them are its prompt, with the choices taken: the experts a layer and a token, the picks an indexer and a token.
 type Taken = (Vec<u32>, usize, Vec<Vec<Vec<usize>>>, Vec<Vec<Vec<usize>>>);
 
+/// The reference's own picks of a sequence, a list an indexer of each token's, and the indexers.
+type OwnPicks = (Vec<Vec<Picked>>, Vec<Indexer>);
+
+/// The entries the reference takes for the query at token `i` where a row's history holds the whole pools `pools`; `p`: the reference's own pick of that query. The entries of the pool still
+/// open are no choice: the reference's own. A `grouped` indexer picks among the groups closed before the query's own, which the query reads up to itself whatever that scores: so its own
+/// group is no pick even where the query is the group's last token.
+fn taken_of(p: &Picked, grouped: bool, i: usize, pools: &[usize]) -> Vec<usize> {
+    let b = p.block.max(1);
+    let whole = if grouped { i / b } else { (i + 1) / b };
+    pools.iter().flat_map(|q| q * b..(q + 1) * b).chain(p.own.iter().copied().filter(|e| e / b >= whole)).collect()
+}
+
 /// The random model in `dir` on the reference, loaded once, with its routers. A pass over the same tokens and choices as one before it is not run again: most steps past 16
 /// rows give a row the same choices.
 pub(super) struct ByReference<'a> {
@@ -105,7 +117,7 @@ pub(super) struct ByReference<'a> {
     model: RefCell<Option<RefModel>>,
     /// The reference's logits and those with its rounding, by what was taken; and the reference's own picks of a sequence.
     passes: RefCell<BTreeMap<Taken, Rc<Passes>>>,
-    own: RefCell<BTreeMap<Vec<u32>, Rc<Vec<Vec<Picked>>>>>,
+    own: RefCell<BTreeMap<Vec<u32>, Rc<OwnPicks>>>,
     /// Each judged row's distance from the reference, by its tokens and its logits: a row that several comparisons repeat counts once.
     far: RefCell<BTreeMap<(Vec<u32>, Vec<u32>), f64>>,
 }
@@ -201,20 +213,24 @@ impl<'a> ByReference<'a> {
         };
         let take = by_layer((0..n).map(|i| of(ChoiceKind::Route, i)).collect())?;
         let pools = by_layer((0..n).map(|i| of(ChoiceKind::Pick, i)).collect())?;
-        // (an indexer's whole pools as the entries the reference takes. The entries of the pool still open are no choice: the reference's own, from a pass of its own)
+        // (an indexer's whole pools as the entries the reference takes: `taken_of`)
         let picks: Vec<Vec<Vec<usize>>> = match pools.is_empty() {
             true => Vec::new(),
             false => {
-                let own = self.own_picks(r)?;
-                if own.len() != pools.len() {
+                let run = self.own_picks(r)?;
+                let (own, of) = (&run.0, &run.1);
+                if own.len() != pools.len() || of.len() != pools.len() {
                     return err(format!("the picks of {} indexers, where the reference has {}", pools.len(), own.len()));
                 }
-                let entries = |l: usize, i: usize| -> Vec<usize> {
-                    let (b, p) = (own[l][i].block.max(1), &own[l][i]);
-                    let whole = (i + 1) / b;
-                    pools[l][i].iter().flat_map(|q| q * b..(q + 1) * b).chain(p.own.iter().copied().filter(|e| e / b >= whole)).collect()
+                let entries = |l: usize, i: usize| -> Result<Vec<usize>> {
+                    let v = taken_of(&own[l][i], matches!(of[l].form, IndexForm::Grouped { .. }), i, &pools[l][i]);
+                    // (a query reads as many entries whichever pools it picks: with another count the reference would be asked for a sum that no choice gives)
+                    if v.len() != own[l][i].own.len() {
+                        return err(format!("indexer {l}, token {i}: {} entries to take, where the reference's own pick has {}", v.len(), own[l][i].own.len()));
+                    }
+                    Ok(v)
                 };
-                (0..own.len()).map(|l| (0..n).map(|i| entries(l, i)).collect()).collect()
+                (0..own.len()).map(|l| (0..n).map(|i| entries(l, i)).collect()).collect::<Result<_>>()?
             }
         };
         let key: Taken = (r.tokens.clone(), r.prompt, take, picks);
@@ -257,12 +273,13 @@ impl<'a> ByReference<'a> {
         pass(m, &r.tokens, r.prompt, take, picks, rounds)
     }
 
-    /// The reference's own picks on the sequence of `r`.
-    fn own_picks(&self, r: &Kept) -> Result<Rc<Vec<Vec<Picked>>>> {
+    /// The reference's own picks on the sequence of `r`, and its indexers.
+    fn own_picks(&self, r: &Kept) -> Result<Rc<OwnPicks>> {
         if let Some(p) = self.own.borrow().get(&r.tokens) {
             return Ok(p.clone());
         }
-        let p = Rc::new(self.pass(r, None, None, None)?.picked);
+        let run = self.pass(r, None, None, None)?;
+        let p = Rc::new((run.picked, run.indexers));
         self.own.borrow_mut().insert(r.tokens.clone(), p.clone());
         Ok(p)
     }
@@ -405,6 +422,33 @@ mod tests {
             hist.push(of.collect());
         }
         (last, hist)
+    }
+
+    /// The pools a history holds of the reference's own pick are that pick again, for every indexer whose history holds pools and every query: one at the end of its pool too, which a grouped
+    /// indexer reads as its own group and every other picks or leaves.
+    #[test]
+    fn the_pools_of_a_pick_are_the_entries_it_reads() {
+        for (case, grouped) in [("hunyuan", true), ("glm", false), ("kimi-dsa", false)] {
+            let dir = std::env::temp_dir().join(format!("glyd-taken-{case}-{}", std::process::id()));
+            random_model(case, &dir).unwrap();
+            let mut m = ref_model(&dir).unwrap();
+            let tokens: Vec<u32> = (0..70u32).map(|i| 3 + (i * 7919 + 104_729) % 2000).collect();
+            let run = pass(&mut m, &tokens, tokens.len(), None, None, None).unwrap();
+            assert!(!run.picked.is_empty(), "{case}");
+            for (own, ix) in run.picked.iter().zip(&run.indexers) {
+                assert_eq!(matches!(ix.form, IndexForm::Grouped { .. }), grouped, "{case}");
+                for (i, p) in own.iter().enumerate() {
+                    let b = p.block.max(1);
+                    // (as the engine keeps them: the pools it chose among, which a grouped indexer's own group is not)
+                    let closed = |e: usize| if grouped { e / b < i / b } else { (e / b + 1) * b <= i + 1 };
+                    let mut pools: Vec<usize> = p.own.iter().filter(|&&e| closed(e)).map(|e| e / b).collect();
+                    pools.dedup();
+                    assert_eq!(taken_of(p, grouped, i, &pools), p.own, "{case}, token {i}");
+                }
+                assert!(own.iter().any(|p| !p.score.is_empty()), "{case}: no query left a pool out");
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// A row that takes its neighbour's experts fails, whether the history shows it or not; the same experts chosen because the row's input asks for them hold.
