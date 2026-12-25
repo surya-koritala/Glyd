@@ -1,4 +1,5 @@
-//! The check that the room in which a wrong guess is taken back is one for the engine, made at the start: a part of `usercheck CASE --lookup`.
+//! The check that the room in which a wrong guess is taken back is one for the engine, made at the start: a part of `usercheck CASE --lookup`; and that the notes
+//! kept beside recurrent states are the plan's: a part of `usercheck CASE --ctx plan`.
 
 use super::guesses::replies_of;
 use super::*;
@@ -31,5 +32,14 @@ pub(super) fn one_room_for_guesses(case: &str, e: &mut Dyn, users: usize, like: 
          {last} after the last",
         if ok { "PASS" } else { "FAIL" }
     );
+    Ok(ok)
+}
+
+/// `usercheck --ctx plan`'s part on the notes kept beside recurrent states: the rings the step's sequences hold are the bytes `plan` counts for them (`LoadPlan::notes`), none where it counts none.
+pub(super) fn notes_as_planned(e: &mut Dyn, plan: Option<&crate::plan::LoadPlan>, users: usize) -> Result<bool> {
+    let Some(lp) = plan else { return Ok(true) };
+    crate::conv::Gen::as_step(e, users)?;
+    let (held, ok) = (e.notes_held(), e.notes_held() == lp.notes);
+    println!("{} the plan counts {} bytes of notes, and the engine holds {held}: its states are {}", if ok { "PASS" } else { "FAIL" }, lp.notes, e.holds().1);
     Ok(ok)
 }

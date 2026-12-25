@@ -47,6 +47,20 @@ pub(super) fn notes(d: &ModelDesc) -> std::result::Result<Vec<usize>, String> {
     }
 }
 
+/// The bytes of the notes a server of `users` sequences of `d` keeps, for its plan: none where an operation of `d` takes none (`notes`), where its steps are of one sequence, or where guessed tokens
+/// ride in them (`guessed`: it guesses ahead), whose rows have places for the states after each.
+pub(crate) fn planned(d: &ModelDesc, users: usize, guessed: bool) -> Option<u64> {
+    let n = notes(d).ok().filter(|_| users > 1 && !(guessed && super::rides(d)))?;
+    Some(Held::bytes(&n, Held::ring(1)) as u64 * users as u64)
+}
+
+/// Whether `notes` bytes, every sequence's, have room in the `budget` of the pools they are taken from, of which every sequence's whole context takes `whole`. They take what the conversations can never
+/// fill, all of it where a GPU has that much; and of the conversations' own room no more than the places for guesses do (`places::SHARE`), so that a full GPU keeps its room for tokens.
+pub(crate) fn has_room(notes: u64, budget: u64, whole: u64) -> bool {
+    let tokens = budget.min(whole);
+    notes.saturating_sub(budget - tokens) <= tokens / super::places::SHARE as u64
+}
+
 /// Where the last `n` inputs before a step's row are, the oldest first, in runs (address, inputs): in the state at `state`, of `n` inputs of `bytes` each, and in the ring at `ring` where the
 /// step's word names held rows (`Held::step`).
 pub(super) fn before((state, ring): (u64, u64), word: u64, n: usize, bytes: usize) -> Vec<(u64, usize)> {

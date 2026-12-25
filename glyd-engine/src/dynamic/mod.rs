@@ -64,6 +64,7 @@ pub(crate) use rows::BATCH_PREFILL_ASKED;
 pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{free_sized, layer_rooms, marks_kept, one_sequence_op, stage_holds, twelve_bit_rings, unplanned, HeadRoom, SeqRoom, StepRoom};
 mod held_rows;
+pub(crate) use held_rows::planned as notes_planned;
 #[cfg(feature = "dev")]
 pub(crate) use held_rows::Done as HeldDone;
 pub mod lower;
