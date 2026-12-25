@@ -36,16 +36,19 @@ pub(super) struct Places {
     /// Each sequence's place now, and the rows of its last step with guesses: the tokens the sequence has after each row, and the place that row's states are in (the first its own token's).
     at: Vec<Place>,
     rows: Vec<Vec<(usize, Place)>>,
+    /// A development build's planted mistake (GLYD_ENGINE_GUESSED_STATES=refused), which the checks have to see: a sequence goes on from the states after the first guess that it did not keep.
+    refused: bool,
 }
 
 impl Places {
     /// `n` places of a sequence's states of the sizes `bytes`, for `slots` sequences.
     pub fn new(n: usize, slots: usize, bytes: &[usize]) -> Result<Places> {
-        Ok(Places { bufs: super::snaps::copies(n, bytes)?, ..Places::empty(n, slots) })
+        let refused = crate::tune!("GLYD_ENGINE_GUESSED_STATES").is_some_and(|v| v == "refused");
+        Ok(Places { bufs: super::snaps::copies(n, bytes)?, refused, ..Places::empty(n, slots) })
     }
 
     fn empty(n: usize, slots: usize) -> Places {
-        Places { bufs: Vec::new(), n, at: vec![None; slots], rows: vec![Vec::new(); slots] }
+        Places { bufs: Vec::new(), n, at: vec![None; slots], rows: vec![Vec::new(); slots], refused: false }
     }
 
     /// The guessed rows a step may have.
@@ -121,13 +124,9 @@ impl Places {
 
     /// The sequence in `slot` has its first `n` tokens and no more: its states are the ones after them. False where they are held nowhere.
     pub fn keep(&mut self, slot: usize, n: usize) -> bool {
-        match self.after(slot, n) {
-            Some(p) => {
-                self.at[slot] = p;
-                true
-            }
-            None => false,
-        }
+        let Some(kept) = self.after(slot, n) else { return false };
+        self.at[slot] = self.after(slot, n + 1).filter(|_| self.refused).unwrap_or(kept);
+        true
     }
 }
 
@@ -166,6 +165,10 @@ mod tests {
         assert!(p.keep(0, 12) && p.keep(2, 8) && !p.keep(1, 5));
         assert_eq!((p.at(0), p.at(2)), (Some(0), None));
         assert!(apart(&p));
+        // (planted: the states after the first guess that was not kept, where there is one)
+        let mut wrong = Places { refused: true, ..Places::empty(4, 3) };
+        assert!(wrong.step(&[(0, 10, 2), (2, 7, 1)]).is_some() && wrong.keep(0, 12) && wrong.keep(2, 9));
+        assert_eq!((wrong.at(0), wrong.at(2)), (Some(1), Some(2)));
         // (away from home: home is its first guess's)
         let (home, to) = p.step(&[(0, 12, 3)]).unwrap();
         assert!(home.is_empty());

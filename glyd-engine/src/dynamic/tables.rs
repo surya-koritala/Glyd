@@ -575,7 +575,15 @@ impl Dyn {
         if self.parts.is_empty() {
             return vec![(0, n, None)];
         }
-        self.parts.iter().map(|p| (p.row0, p.rows, Some(p))).collect()
+        let mut seqs: Vec<(usize, usize, Option<&super::rows::Part>)> = Vec::new();
+        for p in &self.parts {
+            match seqs.last_mut() {
+                // (a token guessed to follow the sequence's own is a part after it: its last tokens are the step's, which no state holds yet)
+                Some((row0, n, Some(q))) if q.slot == p.slot && *row0 + *n == p.row0 => *n += p.rows,
+                _ => seqs.push((p.row0, p.rows, Some(p))),
+            }
+        }
+        seqs
     }
 
     /// `stage_ngram`'s waits for the stream, all of them: the passes before this one, which wrote the sequences' states and read the pinned rows (the embedding's too:
