@@ -2357,7 +2357,8 @@ impl<B: ModelStep> Sched<B> {
             guessed: None,
             known: Vec::new(),
             rows: None,
-            score_by_steps: false,
+            // (GLYD_SCORE_STEPS=1, a development build's: a prompt's log-probabilities read a token a step, so that the products of a few rows are what is scored)
+            score_by_steps: crate::tune!("GLYD_SCORE_STEPS").as_deref() == Some("1"),
             said_scores: false,
             score_part: 4,
             scored_now: false,
