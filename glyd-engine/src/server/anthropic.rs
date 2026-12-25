@@ -654,6 +654,90 @@ mod tests {
         assert_eq!(usage(&c, "cache_creation_input_tokens"), 0);
     }
 
+    /// Claude Code writes a line before its system prompt that is another in each session, and in some releases in each request (`tools::without_client_line`). A second session finds the
+    /// agent's instructions in the cache all the same, and a next turn the turn before, on this route in each form of the line and on chat completions from a gateway; the prompt has as
+    /// many tokens as with no line at all, and `count_tokens` says as many. The control: a line that is not of the known form is part of the prompt, and there next to nothing is found.
+    #[test]
+    fn a_clients_own_line_does_not_lose_what_was_read() {
+        const SYSTEM: &str = "You are a command line tool for software engineering. Follow the conventions of the repository you are in. Read a file before you change it, and say what you changed. Ask before you delete anything, and keep an answer to what was asked.";
+        const ASKED: &str = "list the files in src and tell me which of them is the largest and which one was changed last";
+        // (a session's line, and a request's: what changes is a word the server's small tokenizer knows, a piece of its reply, and then one it does not)
+        const REPLY: &str = "donea514";
+        const NEW: [&str; 2] = ["a514", "b7c2"];
+        let session = |n: usize| format!("x-anthropic-billing-header: cc_version=2.1.358.{}; cc_entrypoint=sdk-cli;", NEW[n - 1]);
+        let line = |turn: usize| format!("x-anthropic-billing-header: cc_version=2.1.101.e51; cc_entrypoint=cli; cch={};", NEW[turn - 1]);
+        let turns = |turns: usize| {
+            let mut m = format!(r#"{{"role":"user","content":"{ASKED}"}}"#);
+            for _ in 1..turns {
+                m.push_str(&format!(r#",{{"role":"assistant","content":"{REPLY}"}},{{"role":"user","content":"and the smallest"}}"#));
+            }
+            m
+        };
+        let sessions = |n: usize| format!(r#"{{"role":"user","content":"{}"}}"#, [ASKED, "why does the second test fail when the first is left out"][n - 1]);
+        // (the forms: the request's system prompt at a turn)
+        type System = fn(&str) -> String;
+        let joined: System = |line| format!(r#""{line}{SYSTEM}""#);
+        let next_line: System = |line| match line {
+            "" => format!(r#""{SYSTEM}""#),
+            _ => format!(r#""{line}\n{SYSTEM}""#),
+        };
+        let block: System = |line| match line {
+            "" => format!(r#"[{{"type":"text","text":"{SYSTEM}"}}]"#),
+            _ => format!(r#"[{{"type":"text","text":"{line}"}},{{"type":"text","text":"{SYSTEM}","cache_control":{{"type":"ephemeral"}}}}]"#),
+        };
+        let addr = serve_script(REPLY);
+        let usage = |route: &str, body: &str| {
+            let (st, b) = call(addr, route, body);
+            assert_eq!(st, 200, "{b}");
+            let d = parse(&b);
+            let of = |keys: &[&str]| keys.iter().try_fold(&d, |d, k| d.get(k)).and_then(Value::as_u64).unwrap_or(0);
+            match route {
+                "/v1/messages" => {
+                    let found = of(&["usage", "cache_read_input_tokens"]);
+                    (found, found + of(&["usage", "input_tokens"]))
+                }
+                "/v1/messages/count_tokens" => (0, of(&["input_tokens"])),
+                _ => (of(&["usage", "prompt_tokens_details", "cached_tokens"]), of(&["usage", "prompt_tokens"])),
+            }
+        };
+        let mut scope = 0;
+        // two requests, each with its own line and messages: (what the second found, the first's prompt, the second's prompt)
+        let mut two = |route: &str, form: System, line: &dyn Fn(usize) -> String, says: &dyn Fn(usize) -> String| {
+            scope += 1;
+            let ask = |n: usize| {
+                let (system, said) = (form(&line(n)), says(n));
+                match route {
+                    "/v1/chat/completions" => {
+                        format!(
+                            r#"{{"model":"m","max_tokens":4,"temperature":0,"cache_salt":"{scope}","messages":[{{"role":"system","content":{system}}},{said}]}}"#
+                        )
+                    }
+                    _ => format!(r#"{{"model":"m","max_tokens":4,"temperature":0,"cache_salt":"{scope}","system":{system},"messages":[{said}]}}"#),
+                }
+            };
+            let ((nothing, first), (found, second)) = (usage(route, &ask(1)), usage(route, &ask(2)));
+            assert_eq!(nothing, 0);
+            if route == "/v1/messages" {
+                assert_eq!((usage("/v1/messages/count_tokens", &ask(1)).1, usage("/v1/messages/count_tokens", &ask(2)).1), (first, second));
+            }
+            (found, first, second)
+        };
+        for route in ["/v1/messages", "/v1/chat/completions"] {
+            for (name, form) in [("the prompt right behind it", joined), ("on the next line", next_line), ("a block of its own", block)] {
+                for (says, line) in [(&turns as &dyn Fn(usize) -> String, &line as &dyn Fn(usize) -> String), (&sessions, &session)] {
+                    let none = two(route, form, &|_| String::new(), says);
+                    let some = two(route, form, line, says);
+                    assert_eq!(some, none, "{route}, {name}: another prompt than with no line");
+                    let kept = two(route, form, &|n| format!("{} user=me;", line(n)), says);
+                    assert!(2 * kept.0 < some.0 && kept.1 > some.1, "{route}, {name}, a line that is not the client's: {kept:?}, and {some:?} without it");
+                }
+                // (of a turn, all but its last pages, which the template ends in another way than it goes on)
+                let turn = two(route, form, &line, &turns);
+                assert!(turn.0 + 2 * crate::kv::PAGE as u64 > turn.1, "{route}, {name}: the next turn found {} of the {} tokens read before", turn.0, turn.1);
+            }
+        }
+    }
+
     /// `cache_control` asks for what the request leaves to be held: 5 minutes, an hour with `ttl: "1h"`, the longest of a request's markers, wherever they are (a system
     /// block, a tool, a block of a message); a request with none asks for nothing, and a property of a tool's schema that happens to bear the name is no marker.
     #[test]

@@ -1,0 +1,1 @@
+- A coding agent's new session starts from the instructions and tools the server has already read: the line that Claude Code writes before its system prompt, which is another in each session, is no longer read as part of the prompt.
