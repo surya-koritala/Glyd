@@ -1,12 +1,10 @@
 # OpenCode HTTP API
-${_.owner} already shared an OpenCode Console artifact named ${f}; give this
-${n.length} updates arrived on something this session watches through OpenCode Console.
-${ue[l.method]} could not install OpenCode
-${ue[l]} did not update this copy of OpenCode
+${} already shared an OpenCode Console artifact named ${}; give this
+${} could not install OpenCode
+${} did not update this copy of OpenCode
+${} updates arrived on something this session watches through OpenCode Console.
 , which keeps its own record of the installed version, so OpenCode won
 . On macOS restore the OpenCode window if it is minimized or hidden. Th
-;export{af as ClientError,FeH as OpenCode,Pv as isConflictError,DR as isFileNotFo
-;export{jaH as OpenCode,Y6H as model,Sg as opencode};
 Artifacts are off for this OpenCode Console workspace
 Ask OpenCode to use
 Based on OpenCode (MIT). Not made by or affiliated with the OpenCode team.
@@ -20,55 +18,53 @@ Event watches are off for this OpenCode Console workspace.
 Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.
 Glyd Code command line interface. Based on OpenCode (MIT). Not made by or affiliated with t
 Installing OpenCode
-Installing OpenCode ${P.version}
+Installing OpenCode ${}
 Invalid OpenCode server URL:
-Invalid OpenCode server URL: ${s instanceof Error?s.mess
+Invalid OpenCode server URL: ${}
 No OpenCode Console artifact for
-No OpenCode Console artifact for ${R}
+No OpenCode Console artifact for ${}
 Opaque to OpenCode. Child sessions inherit the parent
 OpenCode
-OpenCode ${a} ${[Dq(i.limitName),
-OpenCode ${a} has ended
-OpenCode ${a} is paused
-OpenCode ${a} is paused until ${Cq(i.resumesAt)}
-OpenCode ${a} is waiting for its renewal
+OpenCode ${} ${}
+OpenCode ${} has ended
+OpenCode ${} is paused
+OpenCode ${} is paused until ${}
+OpenCode ${} is waiting for its renewal
 OpenCode Console
 OpenCode Console answered
-OpenCode Console answered ${T.status}
-OpenCode Console answered ${n.status}
+OpenCode Console answered ${}
 OpenCode Console budgets are unavailable:
-OpenCode Console budgets are unavailable: ${l.me
+OpenCode Console budgets are unavailable: ${}
 OpenCode Console connection changed
 OpenCode Console didn
 OpenCode Console has no artifact named
-OpenCode Console has no artifact named ${f}
+OpenCode Console has no artifact named ${}
 OpenCode Console instruction
-OpenCode Console instruction ${Ae.id}
+OpenCode Console instruction ${}
 OpenCode Console is not connected
 OpenCode Console opens artifacts at index.html o
 OpenCode Console usage limits timed out
-OpenCode Go ${[Nq(i),
-OpenCode Go ${s?
+OpenCode Go ${}
 OpenCode Go gives you reliable access to the bes
 OpenCode Go is active
 OpenCode Go is active. Switch to an OpenCode Go model to keep going.
 OpenCode Go limit used up
 OpenCode Go u
 OpenCode Go usage is unavailable:
-OpenCode Go usage is unavailable: ${f.message}
+OpenCode Go usage is unavailable: ${}
 OpenCode Web Search
 OpenCode Web Search requires payment (HTTP 402).
 OpenCode account
 OpenCode is already up to date.
 OpenCode is managed by
-OpenCode is managed by ${l.name}
+OpenCode is managed by ${}
 OpenCode mobile notifications v2
 OpenCode organization not found:
-OpenCode organization not found: ${l.org_id}
+OpenCode organization not found: ${}
 OpenCode update available
 OpenCode web search request timed out
 OpenCode web search returned provider
-OpenCode web search returned provider ${Et.provi
+OpenCode web search returned provider ${}
 OpenCode.make
 Paid models are paused until an admin adds credits in OpenCode Console.
 Reconnect OpenCode Console to continue
@@ -107,7 +103,7 @@ lists. Slack and GitHub writes through OpenCode Console,
 ll be prompted to restart OpenCode.
 s OpenCode desktop app. Its tabs show beside the c
 s members open and comment on inside OpenCode Console. Each needs an index.html or in
-th ${l.name}, which keeps its own record of the installed version, so OpenCode won
+th ${}, which keeps its own record of the installed version, so OpenCode won
 u2019s Install button to install the OpenCode web app, including when it runs behind
 updated OpenCode
 updates arrived on something this session watches through OpenCode Console.

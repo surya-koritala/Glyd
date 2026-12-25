@@ -1365,21 +1365,26 @@ index 0bf3bf4a..aa1cecda 100644
    setBody(stack)
    if (url.toString().length <= MAX_URL_LENGTH) return url
 diff --git a/packages/tui/src/component/logo.tsx b/packages/tui/src/component/logo.tsx
-index db9df11f..5b616ebc 100644
+index db9df11f..d7e20b17 100644
 --- a/packages/tui/src/component/logo.tsx
 +++ b/packages/tui/src/component/logo.tsx
-@@ -1,79 +1,44 @@
- import { RGBA, TextAttributes } from "@opentui/core"
+@@ -1,79 +1,71 @@
+-import { RGBA, TextAttributes } from "@opentui/core"
 -import { For, type JSX } from "solid-js"
-+import { For, Show } from "solid-js"
++import { CliRenderEvents, RGBA, TextAttributes } from "@opentui/core"
++import { useRenderer } from "@opentui/solid"
++import { createSignal, For, onCleanup, Show } from "solid-js"
  import { useTerminalDimensions } from "../util/terminal-dimensions"
- import { useTheme } from "../context/theme"
+-import { useTheme } from "../context/theme"
 -import { tint } from "../theme/color"
 -import { go, logo } from "../logo"
-+import { logo, mark } from "../logo"
++import { useTheme, useThemes } from "../context/theme"
++import { code, few, glyd, icon, lines, paints, small, whole, type Art, type Paint } from "../glyd-logo"
  
  export function Logo() {
    const theme = useTheme()
++  const themes = useThemes()
++  const renderer = useRenderer()
    const dimensions = useTerminalDimensions()
 -
 -  const renderLine = (line: string, fg: RGBA, bold: boolean): JSX.Element[] => {
@@ -1411,14 +1416,7 @@ index db9df11f..5b616ebc 100644
 -        return (
 -          <text fg={shadow} attributes={attrs} selectable={false}>
 -            ▄
-+  const art = () => (dimensions().height >= 30 ? mark.whole : dimensions().height >= 18 ? mark.head : undefined)
-+  const lines = (rows: readonly string[], fg: RGBA, bold?: boolean) => (
-+    <box flexDirection="column" flexShrink={0}>
-+      <For each={rows}>
-+        {(row) => (
-+          <text fg={fg} attributes={bold ? TextAttributes.BOLD : undefined} selectable={false}>
-+            {row}
-           </text>
+-          </text>
 -        )
 -      }
 -      return (
@@ -1427,7 +1425,36 @@ index db9df11f..5b616ebc 100644
 -        </text>
 -      )
 -    })
--  }
++  const light = () => themes.mode() === "light"
++  // (a terminal may say only after the first picture that it has 24-bit colour)
++  const [soft, setSoft] = createSignal(renderer.capabilities?.rgb === true)
++  const learn = () => setSoft(renderer.capabilities?.rgb === true)
++  renderer.on(CliRenderEvents.CAPABILITIES, learn)
++  onCleanup(() => renderer.off(CliRenderEvents.CAPABILITIES, learn))
++  const colours = () => (soft() ? paints : few)
++  const paint = () => (light() ? colours().light : colours().dark)
++  // (a theme may leave the ground to the terminal: its edges are mixed with what the mode says it is)
++  const ground = () => (theme.background.base.a > 0 ? theme.background.base : RGBA.fromHex(light() ? "#ffffff" : "#000000"))
++  const mark = (): { art: Art; paint: Paint } | undefined => {
++    const { width, height } = dimensions()
++    if (process.env.GLYD_CODE_LOGO === "icon" && height >= 31 && width >= 94) return { art: icon, paint: colours().icon }
++    if (height >= 32 && width >= 85) return { art: whole, paint: paint().mark }
++    if (height >= 24 && width >= 78) return { art: small, paint: paint().mark }
++    return undefined
+   }
++  const draw = (art: Art, paint: Paint) => (
++    <box flexDirection="column" flexShrink={0}>
++      <For each={lines(art, paint, ground(), soft())}>
++        {(runs) => (
++          <box flexDirection="row">
++            <For each={runs}>
++              {(run) => (
++                <text fg={run.fg} bg={run.bg} selectable={false}>
++                  {run.text}
++                </text>
++              )}
++            </For>
++          </box>
 +        )}
 +      </For>
 +    </box>
@@ -1459,22 +1486,24 @@ index db9df11f..5b616ebc 100644
 -        </For>
 -      )}
 -    </box>
-+    <Show when={dimensions().height >= 12 && dimensions().width >= 26}>
++    <Show when={dimensions().height >= 12}>
 +      <Show
-+        when={dimensions().width >= 72}
++        when={dimensions().height >= 18 && dimensions().width >= 64}
 +        fallback={
-+          <box flexDirection={dimensions().width < 52 ? "column" : "row"} gap={dimensions().width < 52 ? 0 : 2}>
-+            {lines(logo.left, theme.text.muted)}
-+            {lines(logo.right, theme.text.base)}
++          <box flexDirection="row" gap={1}>
++            <text fg={theme.text.base} attributes={TextAttributes.BOLD} selectable={false}>
++              glyd
++            </text>
++            <text fg={paint().code} attributes={TextAttributes.BOLD} selectable={false}>
++              code
++            </text>
 +          </box>
 +        }
 +      >
-+        <box flexDirection="row" alignItems="center" gap={3}>
-+          <Show when={art()}>{(rows) => lines(rows(), theme.hue.accent[400])}</Show>
-+          <box flexDirection="row" gap={2}>
-+            {lines(logo.left, theme.text.muted)}
-+            {lines(logo.right, theme.text.base)}
-+          </box>
++        <box flexDirection="row" alignItems="center" gap={4}>
++          <Show when={mark()}>{(one) => draw(one().art, one().paint)}</Show>
++          {draw(glyd, { ink: paint().glyd, fill: paint().glyd })}
++          {draw(code, { ink: paint().code, fill: paint().code })}
 +        </box>
 +      </Show>
 +    </Show>
@@ -1568,59 +1597,25 @@ index fbf61f46..b5a48df8 100644
      </box>
    )
 diff --git a/packages/tui/src/logo.ts b/packages/tui/src/logo.ts
-index 8c570fb9..12ca13e0 100644
+index 8c570fb9..87ee5ae6 100644
 --- a/packages/tui/src/logo.ts
 +++ b/packages/tui/src/logo.ts
-@@ -1,9 +1,46 @@
-+// Glyd's penguin, drawn by hand from its mark, and the name in letters of our own. Only the block characters that every
-+// terminal's font has (full, upper, lower half).
- export const logo = {
+@@ -1,9 +1,10 @@
+-export const logo = {
 -  left: ["                   ", "█▀▀█ █▀▀█ █▀▀█ █▀▀▄", "█__█ █__█ █^^^ █__█", "▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀~~▀"],
 -  right: ["             ▄     ", "█▀▀▀ █▀▀█ █▀▀█ █▀▀█", "█___ █__█ █__█ █^^^", "▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀"],
-+  left: [
-+    "▄▀▀▀▄ █    █   █ █▀▀▀▄",
-+    "█  ▄▄ █     ▀▄▀  █   █",
-+    "▀▄▄▄▀ █▄▄▄   █   █▄▄▄▀",
-+  ],
-+  right: [
-+    "▄▀▀▀▄ ▄▀▀▀▄ █▀▀▀▄ █▀▀▀",
-+    "█     █   █ █   █ █▀▀ ",
-+    "▀▄▄▄▀ ▀▄▄▄▀ █▄▄▄▀ █▄▄▄",
-+  ],
- }
- 
-+/** The mark beside the name: the whole penguin where the screen is tall, its head where it is not. */
-+export const mark = {
-+  whole: [
-+    "   ▄████▄▄  ",
-+    "  ██▄████▀▀▀",
-+    "  ▀   ██    ",
-+    "     ▄██▄   ",
-+    "    ▄████   ",
-+    "   ▄██▀██▀  ",
-+    "█  ███ ██   ",
-+    "▀█ ▀▀  ██   ",
-+    "   ▄▄█▀▀██▄ ",
-+  ],
-+  head: [
-+    "   ▄▄██████▄     ",
-+    " ▄█████▄███████▄▄",
-+    "▄██▀▀ ▀███▀▀     ",
-+    "█▀      ██       ",
-+  ],
-+}
+-}
++import { code, glyd, plain } from "./glyd-logo"
 +
-+/** The mark in three lines, below an empty one. */
++// The name as plain characters, for what is printed after the screen has closed.
++export const logo = { left: plain(glyd), right: plain(code) }
+ 
++/** The name where there are two lines for it. */
  export const go = {
 -  left: ["    ", "█▀▀▀", "█_^█", "▀▀▀▀"],
 -  right: ["    ", "█▀▀█", "█__█", "▀▀▀▀"],
-+  left: ["", "", "", ""],
-+  right: [
-+    "        ",
-+    " ▄█▀██▄▄",
-+    "▄▀▀▀██▀ ",
-+    "   ▄██▄ ",
-+  ],
++  left: ["    ", "    ", "    ", "    "],
++  right: ["    ", "glyd", "code", "    "],
  }
 diff --git a/packages/tui/src/mini/footer.permission.tsx b/packages/tui/src/mini/footer.permission.tsx
 index 1741b599..16d5769f 100644
@@ -1671,7 +1666,7 @@ index d07d66f0..f38667ed 100644
    }
    setTitle(input.sessionTitle)
 diff --git a/packages/tui/src/mini/splash.ts b/packages/tui/src/mini/splash.ts
-index 123b224f..76be8054 100644
+index 123b224f..7b39a7ec 100644
 --- a/packages/tui/src/mini/splash.ts
 +++ b/packages/tui/src/mini/splash.ts
 @@ -181,7 +181,7 @@ function buildExit(input: SplashWriterInput, ctx: ScrollbackRenderContext): Scro
@@ -1679,7 +1674,7 @@ index 123b224f..76be8054 100644
    const session = "Session  "
    const label = "Continue "
 -  const command = `opencode mini -s ${meta.session_id}`
-+  const command = `glyd code -- mini -s ${meta.session_id}`
++  const command = `${process.env.GLYD_CODE_AGAIN ?? "glyd code --"} mini -s ${meta.session_id}`
    const wide = body_left + stringWidth(label + command) <= width
    const commandHeight = wide ? 1 : Math.ceil(stringWidth(command) / width)
  
@@ -1767,15 +1762,19 @@ index 33dff7be..7a4c6dda 100644
      ].join("\n")
    }
 diff --git a/packages/tui/src/util/presentation.ts b/packages/tui/src/util/presentation.ts
-index d6416a02..8e2dbc01 100644
+index d6416a02..2765670b 100644
 --- a/packages/tui/src/util/presentation.ts
 +++ b/packages/tui/src/util/presentation.ts
-@@ -19,7 +19,7 @@ function wordmark(pad = "") {
+@@ -17,9 +17,9 @@ function wordmark(pad = "") {
+       .join("")
+ 
    return logo.left.map((line, index) => {
-     const left = draw(line, dim, "\x1b[38;5;235m", "\x1b[48;5;235m")
-     const right = draw(logo.right[index] ?? "", reset, "\x1b[38;5;238m", "\x1b[48;5;238m")
+-    const left = draw(line, dim, "\x1b[38;5;235m", "\x1b[48;5;235m")
+-    const right = draw(logo.right[index] ?? "", reset, "\x1b[38;5;238m", "\x1b[48;5;238m")
 -    return `${pad}${left} ${right}`
-+    return `${pad}${left}  ${right}`
++    const left = draw(line, reset, reset, reset)
++    const right = draw(logo.right[index] ?? "", "\x1b[94m", reset, reset)
++    return `${pad}${left}   ${right}`
    })
  }
  
