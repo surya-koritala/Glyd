@@ -1468,7 +1468,11 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     }
     drop(s);
     if let By::Head(k) = who {
-        fails += checked_beside_a_head(case, &mut e, users, &prompts, k, &greedy, [own_bits, exact])?;
+        // (where the host draws every row, it is the draw at a guess's place that decides over it)
+        match steps_draw {
+            true => fails += checked_beside_a_head(case, &mut e, users, &prompts, k, &greedy, [own_bits, exact])?,
+            false => println!("NOT CHECKED {case}: requests that draw and name no seed: its steps leave every draw to the host"),
+        }
     }
     if let (By::Head(k), Some(dir)) = (who, dir) {
         fails += after_scored_prompts(case, &mut e, &prompts, k, own_bits)?;

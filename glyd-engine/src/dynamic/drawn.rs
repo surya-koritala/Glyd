@@ -113,6 +113,16 @@ fn heat() -> f32 {
     crate::tune!("GLYD_ENGINE_GUESS_HEAT").and_then(|v| v.parse::<f32>().ok()).filter(|&v| v > 0.0).map_or(1.0, |v| v / 100.0)
 }
 
+/// The guesses that steps were given to check by what they were drawn from, for a development build's /stats (`given`).
+#[cfg(feature = "dev")]
+static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many guesses the process's steps were given to check by what they were drawn from (`Sampler::by_ratio`): none of a request that names a seed.
+#[cfg(feature = "dev")]
+pub(crate) fn given() -> u64 {
+    GIVEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the replies that draw are guessed by draws, in a development build without GLYD_ENGINE_GUESS_DRAWN=0 and in a release; else by the drafter's largest logits, as every other.
 pub(crate) fn asked() -> bool {
     crate::tune!("GLYD_ENGINE_GUESS_DRAWN").as_deref() != Some("0")
@@ -270,6 +280,8 @@ impl Dyn {
         copy_h2d_async(x.asked_at.ptr, x.asked.ptr as *const _, CHECK * checks.len(), s)?;
         self.kern.draw_rows(s, logits, v, draws, n, of, x.cuts.ptr)?;
         self.kern.check_guesses(s, (logits, v), (draws, x.cuts.ptr), (x.asked_at.ptr, x.from.ptr), checks.len(), of)?;
+        #[cfg(feature = "dev")]
+        GIVEN.fetch_add(checks.len() as u64, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "dev")]
         if x.counted.on.get() {
             self.dev.sync()?;

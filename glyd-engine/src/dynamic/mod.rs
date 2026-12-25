@@ -18,6 +18,8 @@ mod draft_model;
 mod drawn;
 pub use draft_model::DraftModel;
 pub(crate) use drawn::asked as guesses_drawn;
+#[cfg(feature = "dev")]
+pub(crate) use drawn::given as guesses_given;
 pub mod dense;
 pub mod encoder;
 pub(crate) mod entry;
