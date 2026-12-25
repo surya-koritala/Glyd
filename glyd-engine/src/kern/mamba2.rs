@@ -19,13 +19,13 @@ const SCAN_SMEM: u32 = {
     (2 * (t * (2 * state + part) + 4 * t) + 2 * MAMBA2_STATE * part + 2 * t * (2 * t + 16) + 2 * t * part + 3 * 4 * t) as u32
 };
 
-/// Whether a prompt's scan runs in one launch (kernels/scan.cu), its products on the tensor cores, on a GPU of this code (`fold::gpu_code`): an L40S and an H100 of
-/// the PCIe card, where both ways were timed and one launch took less at every length from 2 to 2,048 tokens, and an H100 of the other form, which has more of the same
-/// processors. The other classes keep the five launches until they are timed. The two ways differ in the last bits, so this is a table: two GPUs of one class answer
-/// alike.
+/// Whether a prompt's scan runs in one launch (kernels/scan.cu), its products on the tensor cores, on a GPU of this code (`fold::gpu_code`). Both ways were timed on an L40S and an
+/// H100 of the PCIe card, and one launch took less at every length from 2 to 2,048 tokens. A card of either generation that nobody timed has the same processors, so it takes one launch
+/// too, by its generation and not by its name (an H200, a GH200, an L40), and `scancheck` holds it to the exact recurrence on any card. Not so an L4 and GeForce Ada: their recorded
+/// results are of the five launches, which they keep until they are timed and recorded again. The two ways differ in the last bits, so this is a table: two GPUs of one class answer alike.
 fn one_launch_on(code: i64) -> bool {
-    use crate::fold::{H100, L40S, PCIE};
-    [L40S + 89, PCIE + 90, H100 + 90].contains(&code)
+    use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4};
+    generation(code) == HOPPER || (generation(code) == ADA && ![L4 + ADA, GEFORCE + ADA].contains(&code))
 }
 
 /// The same for the GPU `dev`, whose blocks must have the shared memory it takes; a development build's GLYD_ENGINE_SCAN=one and =five ask for one way.
@@ -245,15 +245,25 @@ impl KernMamba2 {
 
 #[cfg(test)]
 mod tests {
-    /// The classes of the table take the one launch, an A100's PCIe card (a class by its name alone) and every other keep the five.
+    /// Every card of Hopper and of Ada takes the one launch, whatever its name, but an L4 and GeForce; an A100's PCIe card (a class by its name alone) and the other generations keep
+    /// the five.
     #[test]
-    fn a_prompts_scan_runs_in_one_launch_on_an_l40s_and_an_h100() {
+    fn a_prompts_scan_runs_in_one_launch_on_ada_and_hopper() {
         let of = |cc, name| super::one_launch_on(crate::fold::gpu_code(cc, name));
-        assert!(of((8, 9), "NVIDIA L40S") && of((9, 0), "NVIDIA H100 PCIe") && of((9, 0), "NVIDIA H100 80GB HBM3"));
+        for (cc, name) in [
+            ((8, 9), "NVIDIA L40S"),
+            ((8, 9), "NVIDIA L40"),
+            ((9, 0), "NVIDIA H100 PCIe"),
+            ((9, 0), "NVIDIA H100 80GB HBM3"),
+            ((9, 0), "NVIDIA H100 NVL"),
+            ((9, 0), "NVIDIA H200"),
+            ((9, 0), "NVIDIA GH200 480GB"),
+        ] {
+            assert!(of(cc, name), "{name}");
+        }
         for (cc, name) in [
             ((8, 9), "NVIDIA L4"),
             ((8, 9), "NVIDIA GeForce RTX 4090"),
-            ((8, 9), "NVIDIA L40"),
             ((8, 6), "NVIDIA A10"),
             ((8, 0), "NVIDIA A100-PCIE-40GB"),
             ((12, 0), "NVIDIA GeForce RTX 5090"),
