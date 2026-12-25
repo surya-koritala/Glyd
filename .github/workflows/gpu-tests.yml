@@ -183,6 +183,11 @@ jobs:
           GLYD_ENGINE_TILES=0 GLYD_SKINNY=all rode gemma4 16
           # (the tile itself, on whole matrices of the sizes models have: a row's bits the same at every count from 1 to 64 and in a second run, and no further from the exact product than the library's)
           "$E" skinnybench --shared-tile "--shapes=few 2560,many 3840" --bits 4,13,5,6 --m 17,32,48,64 --mb 512
+          # (the gated residuals' mix with its products cut over all processors, on random matrices of several shapes: no sum further from the exact one than those of the launches it replaces, a row's bits the same at every
+          # count from 1 to 64 and however its parts are added. Then with one part of one row's sums lost, which it has to see. src/mix_parts.rs)
+          "$E" mixcheck --bits 4,5,6,13 --mb 256 --no-speed
+          "$E" mixcheck --bits 6 --mb 256 --no-speed --plant part > "$RUNNER_TEMP/mix.log" 2>&1 && { cat "$RUNNER_TEMP/mix.log"; echo "a lost part of a mix was not seen"; exit 1; }
+          grep -q "^MIX FAIL" "$RUNNER_TEMP/mix.log" || { cat "$RUNNER_TEMP/mix.log"; echo "the check of the mix ended red with no line of its own"; exit 1; }
           # (and with the tile: a step's rows have one set of bits up to 16 of them and another from 17 to 64; the PASS line looked for is that of the step of 64)
           GLYD_SKINNY=all "$E" roundcheck gemma4 --level wren > "$RUNNER_TEMP/tile.log" 2>&1 || { cat "$RUNNER_TEMP/tile.log"; exit 1; }
           cat "$RUNNER_TEMP/tile.log"; grep -q "^PASS 64 rows a step, .* against the step of 17" "$RUNNER_TEMP/tile.log" || { echo "no step of 64 rows was held to the step of 17"; exit 1; }

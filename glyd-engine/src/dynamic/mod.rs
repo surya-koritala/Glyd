@@ -2438,6 +2438,8 @@ pub struct Dyn {
     ones: Option<Buf>,
     /// kernels/qwen4x.cu's, and the unweighted picks' room, where the description has the gated residuals, the n-gram embedding or the mean-pooled indexer.
     kqx: Option<crate::kern::qwen4x::KernQx>,
+    /// The gated residuals' mix by parts (src/mix_parts.rs), for the passes of so few rows as it has room for (`mix_parts::most_rows`).
+    mix: Option<crate::mix_parts::MixParts>,
     /// A draft head's weights of one for its input (`Op::MtpIn`): fp32 [chunk, streams].
     head_ones: Option<Buf>,
     /// Where Some: each eager pass adds the residual (mHC's or the gated residuals' streams S, else X) of its rows after each layer, a check's view of each layer
@@ -3867,6 +3869,9 @@ impl Dyn {
             ) || matches!(op, Op::Attn(a) if a.picked)
         });
         let kqx = if qx { Some(crate::kern::qwen4x::KernQx::load(&dev)?) } else { None };
+        // (exact replies keep the launches whose sums they were made by)
+        let by_parts = if qx && d.streams() > 1 && d.width(Slot::Mid) > 0 && !rows::exact() { crate::mix_parts::most_rows(&dev).min(ch) } else { 0 };
+        let mix = if by_parts > 0 { Some(crate::mix_parts::MixParts::new(&dev, by_parts, d.width(Slot::S), d.width(Slot::Mid))?) } else { None };
         let picks = picked::PickRun::new(d, ch)?;
         // (a window that keeps the prompt: each row's mask is made of its sequence's prompt length as the host holds it when the pass is launched, which a
         // draft model's passes, a stage of a model cut over GPUs and a group of GPUs are not told)
@@ -4019,6 +4024,7 @@ impl Dyn {
             ones,
             head_ones,
             kqx,
+            mix,
             trace: std::cell::RefCell::new(None),
             op_trace: std::cell::RefCell::new(None),
             #[cfg(feature = "dev")]
@@ -4708,6 +4714,30 @@ impl Dyn {
         self.kqx.as_ref().ok_or_else(|| Error("a gated residual, n-gram embedding or mean-pooled indexer in a model loaded without its kernels".into()))
     }
 
+    /// The kernels and matrices of a mix of `n` rows by parts, where it runs so: whole matrices of the block layouts, an inject matrix in bf16, no pass whose sums are to be the other launches' (`even_sums`) and
+    /// none that records what its products read. Never a matter of what the rows are, a prompt's or a reply's: up to the rows it has room for a row's bits are its own.
+    fn mix_in_parts<'a>(
+        &'a self,
+        p: &'a Part,
+        n: usize,
+        down: usize,
+        up: usize,
+        inject: Option<usize>,
+    ) -> Option<(&'a crate::mix_parts::MixParts, crate::mix_parts::Mats<'a>)> {
+        let k = self.mix.as_ref().filter(|k| n <= k.most && !self.even_sums() && !crate::hb_dense::recording())?;
+        let whole = |w: usize| match &p.mats[w] {
+            Mat::Packed(b) if b.tp_rows == 0 => Some(&b.pack),
+            _ => None,
+        };
+        let inject = match inject.map(|w| &p.mats[w]) {
+            None => 0,
+            Some(Mat::Dense(b, ..)) => b.ptr,
+            Some(_) => return None,
+        };
+        let m = crate::mix_parts::Mats { down: whole(down)?, up: whole(up)?, inject, d: p.d.hidden, streams: p.d.streams() };
+        crate::mix_parts::MixParts::takes(&m).then_some((k, m))
+    }
+
     /// The gated residuals' mix of the streams S into H on n rows (`StreamsMix::Gated`, `HeadMix::Gated`): each stream normed by `norm` into Hq (None: the update of the
     /// streams before has done it), `down`'s product into Mid and its activation, `up`'s into Cp, the gated mean into H; with `inject`, its product into Kv and the streams'
     /// weights into hcp.
@@ -4716,6 +4746,9 @@ impl Dyn {
         let (sn, mid, gw) = (p.slot(Slot::Hq), p.slot(Slot::Mid), p.slot(Slot::Cp));
         if let Some(w) = norm {
             self.kern.rows.run(s, &Rows::stream_norm(p.slot(Slot::S), p.small[w].ptr, sn, n as u32, d as i32, hc as u32, p.d.eps))?;
+        }
+        if let Some((k, m)) = self.mix_in_parts(p, n, down, up, inject) {
+            return k.run(s, &m, crate::mix_parts::Rows { x: sn, mid, h: p.slot(Slot::H), inj: self.hcp.ptr }, n);
         }
         self.lin(&p.mats[down], sn, n, mid)?;
         k.silu4(s, mid, n * p.d.width(Slot::Mid), hc)?;

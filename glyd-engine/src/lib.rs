@@ -176,6 +176,7 @@ pub mod lora;
 pub mod loracheck;
 pub mod machine;
 pub mod mapped;
+pub mod mix_parts;
 pub mod models;
 pub mod moe;
 pub mod moe_cb;

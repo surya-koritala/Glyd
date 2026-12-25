@@ -166,6 +166,15 @@ fn memory_words(e: Error, tool: &str, dir: &str, what: &str) -> Error {
 
 /// The command a development build runs by name (`run`, `serve`, `doctor`, `login`, `supports`, `fetch` and `prepare` are main.rs's).
 pub fn run(cmd: &str, a: &Args) -> Result<()> {
+    let done = command(cmd, a);
+    // (a check of a model whose mixes are asked to run by parts says how many did: one with none checked nothing of them)
+    if let Some(n) = glyd_engine::mix_parts::asked_for() {
+        println!("mixes by parts: {n}");
+    }
+    done
+}
+
+fn command(cmd: &str, a: &Args) -> Result<()> {
     match cmd {
         // (a pack made to be put somewhere else: its pieces' hashes beside it, src/chunks.rs)
         "pack" => cmd_pack(a).and_then(|()| glyd_engine::chunks::write(Path::new(a.need(2, "OUT")?), a.num("threads", 16usize)?)),
@@ -268,6 +277,12 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "glmfmtcheck" => glyd_engine::cpu_cb::check_formats(Path::new(a.need(1, "FIXTURE_DIR")?)),
         "cb2prefill" => glyd_engine::cb2_prefill::run(a),
         "expertsbench" => glyd_engine::experts_core::run(a),
+        "mixcheck" => {
+            if !glyd_engine::mix_parts::run(a)? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         "skinnybench" => glyd_engine::skinny::run(a),
         "promptbench" => glyd_engine::promptbench::run(a),
         "prodbench" => glyd_engine::dynamic::prodbench(a),

@@ -1606,6 +1606,7 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "vision.cu"  // its vision tower's (after the prompt attention's helpers)
 #include "tower.cu"  // a vision tower of described stages (after vision.cu, whose LayerNorm, bias and attention it runs too)
 #include "skinny.cu"  // the four-, five- and six-bit block layouts' products for a few rows (a decode step's and a verification's)
+#include "mix_parts.cu"  // the gated residuals' mix with its low-rank products cut over all processors (after skinny.cu and residual.cu: their steps, products and gates)
 #include "tp.cu"  // a model's layers across the GPUs of one machine: the gather of the slices of a product's rows
 #include "fold.cu"  // R17: the GPU library's kernels the engine runs from its own fatbin (gpu/glyd_gpu_kernels.h, the library's own source)
 #include "tile.cu"  // the same layouts' products for 17 to 64 rows, cut over all processors (after fold.cu: the library's layouts and its tensor-core instructions)
