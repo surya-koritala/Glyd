@@ -6,8 +6,48 @@ use crate::{
 use starlings_protocol::{Decimal, Lease, NodeCapabilities, Session, SessionState, TensorHeader};
 use std::{net::TcpStream, thread};
 
+/// What a machine says of itself with a heartbeat.
+fn sample(node: &crate::Identity, sequence: u64) -> crate::ResourceSample {
+    let mut caps: NodeCapabilities = starlings_protocol::decode(
+        include_bytes!("../../../../../examples/node-capabilities.json"),
+        FixtureMode::Simulation,
+    )
+    .unwrap();
+    caps.fixture = false;
+    caps.node_id = node.node();
+    caps.cluster_id = node.cluster();
+    caps.snapshot_id = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    caps.backends[0].build_digest = starlings_protocol::byte_digest(b"synthetic-stage-build");
+    crate::ResourceSample {
+        sequence: Decimal(sequence),
+        capabilities: caps,
+        links: vec![],
+    }
+}
+/// One heartbeat of a machine and the coordinator's reply.
+fn heartbeat(
+    authority: &Authority,
+    listener: &PeerListener,
+    client: &mut RegistryClient,
+    sample: Option<crate::ResourceSample>,
+) {
+    thread::scope(|threads| {
+        let reader = authority.enrollment_reader().unwrap();
+        let server = threads.spawn(
+            || match listener.accept().unwrap().registry(reader).unwrap() {
+                RegistryRequest::Heartbeat(p) => p.respond().unwrap(),
+                _ => panic!("expected heartbeat"),
+            },
+        );
+        client.heartbeat(sample).unwrap();
+        server.join().unwrap();
+    });
+}
+
 struct Fixture {
     temp: tempfile::TempDir,
+    /// Where the machines' heartbeats go.
+    listener: PeerListener,
     authority: Authority,
     nodes: Vec<crate::Identity>,
     pins: Vec<Invitation>,
@@ -145,33 +185,8 @@ impl Fixture {
         // snapshot is not renewed by constructing a plan or reading its issuer.
         for (node, client) in nodes.iter().zip(&mut registry) {
             for sample_sequence in 1..=2 {
-                let mut caps: NodeCapabilities = starlings_protocol::decode(
-                    include_bytes!("../../../../../examples/node-capabilities.json"),
-                    FixtureMode::Simulation,
-                )
-                .unwrap();
-                caps.fixture = false;
-                caps.node_id = node.node();
-                caps.cluster_id = node.cluster();
-                caps.snapshot_id = uuid::Uuid::new_v4().to_string().parse().unwrap();
-                caps.backends[0].build_digest =
-                    starlings_protocol::byte_digest(b"synthetic-stage-build");
-                let sample = crate::ResourceSample {
-                    sequence: Decimal(sample_sequence),
-                    capabilities: caps,
-                    links: vec![],
-                };
-                thread::scope(|threads| {
-                    let reader = authority.enrollment_reader().unwrap();
-                    let server = threads.spawn(|| {
-                        match listener.accept().unwrap().registry(reader).unwrap() {
-                            RegistryRequest::Heartbeat(p) => p.respond().unwrap(),
-                            _ => panic!("expected heartbeat"),
-                        }
-                    });
-                    client.heartbeat(Some(sample)).unwrap();
-                    server.join().unwrap();
-                });
+                let sample = Some(sample(node, sample_sequence));
+                heartbeat(&authority, &listener, client, sample);
             }
         }
         let issuers = leases
@@ -186,6 +201,7 @@ impl Fixture {
             .collect();
         Self {
             temp,
+            listener,
             authority,
             nodes,
             pins,
@@ -1339,6 +1355,151 @@ fn renewed_authority_keeps_an_already_waiting_data_read_live() {
         started.elapsed() < Duration::from_secs(1),
         "renewal extended the absolute record deadline"
     );
+}
+
+/// How long the second stage waited for its step's data, and what came of it; how long after the
+/// last renewal that was; and how long the first stage waited for the coordinator's next record.
+struct Waited {
+    data: Result<()>,
+    whole: Duration,
+    after_renewal: Duration,
+    record: Option<(Result<bool>, Duration)>,
+}
+/// A stage waits for a step's data that the stage before it does not send, both connections open.
+/// The coordinator renews the grants for `renewed`. Then the data comes (`silent` false), or both
+/// the coordinator and the stage before stop, and close nothing.
+fn wait_for_data(renewed: Duration, silent: bool) -> Waited {
+    let mut f = Fixture::new();
+    let (mut c0, mut w0) = f.pair_at(0);
+    let (mut c1, mut w1) = f.pair_at(1);
+    let owners = [f.worker(&w0), f.worker_at(&w1, 1)];
+    let mut registry = std::mem::take(&mut f.registry);
+    let f = &f;
+    let (zero, one) = (f.template.source_stage, f.template.destination_stage);
+    let grants = [
+        f.refresh_at(&owners[0], &mut c0, &mut w0, 0, zero, one)
+            .unwrap(),
+        f.refresh_at(&owners[1], &mut c1, &mut w1, 1, zero, one)
+            .unwrap(),
+    ];
+    let mut header = f.template.clone();
+    header.lease_id = f.leases[1].lease_id;
+    let bytes = header.total_tensor_bytes.0;
+    let budget = crate::ReceiveBudget::new(bytes, bytes, bytes).unwrap();
+    let data =
+        PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
+    let longest = Instant::now() + Duration::from_secs(60);
+    let (send, told) = std::sync::mpsc::channel::<()>();
+    thread::scope(|threads| {
+        let before = threads.spawn({
+            let (owner, grant, header, data) = (&owners[0], &grants[0], &header, &data);
+            move || {
+                let peer = PeerStream::connect_stage(
+                    TcpStream::connect(data.local_addr().unwrap()).unwrap(),
+                    &f.nodes[0],
+                    &f.pins[0],
+                    grant.clone(),
+                )
+                .unwrap();
+                let admission = owner.data_admission(&peer, grant, header.clone()).unwrap();
+                let mut stream = crate::DataStream::connect(peer, &admission).unwrap();
+                // (its connection stays open until the wait at the other end is over)
+                if told.recv().is_ok() {
+                    let mut flow = stream
+                        .begin_send(std::slice::from_ref(&admission), longest)
+                        .unwrap();
+                    flow.receive_control().unwrap();
+                    flow.send_chunk(&vec![0x80; bytes as usize]).unwrap();
+                    flow.receive_control().unwrap();
+                    flow.finish().unwrap();
+                }
+            }
+        });
+        let waiting = threads.spawn({
+            let (owner, grant, header, data) = (&owners[1], &grants[1], &header, &data);
+            move || {
+                let peer = data
+                    .accept()
+                    .unwrap()
+                    .stage(&f.nodes[1], &f.pins[1], grant.clone())
+                    .unwrap();
+                let admission = owner.data_admission(&peer, grant, header.clone()).unwrap();
+                let mut stream = crate::DataStream::accept(peer, &admission).unwrap();
+                let mut flow = stream
+                    .begin_receive(std::slice::from_ref(&admission), &budget, longest)
+                    .unwrap();
+                flow.grant_credit(bytes).unwrap();
+                let from = Instant::now();
+                let got = flow.receive_chunk();
+                (got, from.elapsed(), Instant::now())
+            }
+        });
+        let from = Instant::now();
+        let mut last = from;
+        for sequence in 3.. {
+            if from.elapsed() >= renewed {
+                break;
+            }
+            for (node, client) in f.nodes.iter().zip(&mut registry) {
+                let sample = Some(sample(node, sequence));
+                heartbeat(&f.authority, &f.listener, client, sample);
+            }
+            last = Instant::now();
+            f.refresh_at(&owners[0], &mut c0, &mut w0, 0, zero, one)
+                .unwrap();
+            f.refresh_at(&owners[1], &mut c1, &mut w1, 1, zero, one)
+                .unwrap();
+            thread::sleep(Duration::from_millis(900));
+        }
+        let mut record = None;
+        if silent {
+            let from = Instant::now();
+            record = Some((w0.receive_record::<bool>(), from.elapsed()));
+        } else {
+            send.send(()).unwrap();
+        }
+        let (data, whole, ended) = waiting.join().unwrap();
+        drop(send);
+        before.join().unwrap();
+        Waited {
+            data,
+            whole,
+            after_renewal: ended - last,
+            record,
+        }
+    })
+}
+
+/// A machine that falls silent and closes nothing (a cable pulled) is seen by nothing on its
+/// connection. A wait for its data ends with the grant, two seconds after the last renewal, and a
+/// wait for its record after a record's two seconds. The control: with the grant renewed the same
+/// wait goes on past the ten seconds that a frame has, and the data is taken when it comes.
+#[test]
+fn a_silent_machine_ends_a_wait_in_two_seconds_and_a_renewed_grant_keeps_it() {
+    let (silent, control) = thread::scope(|threads| {
+        let silent = threads.spawn(|| wait_for_data(Duration::from_secs(3), true));
+        let control = threads.spawn(|| wait_for_data(Duration::from_secs(12), false));
+        (silent.join().unwrap(), control.join().unwrap())
+    });
+    let (record, record_took) = silent.record.unwrap();
+    println!(
+        "WAITS silent: data {:.2?} after the last renewal ({:.2?} in all), record {record_took:.2?}; \
+         renewed: {:.2?}, {:?}",
+        silent.after_renewal, silent.whole, control.whole, control.data
+    );
+    assert_eq!(control.data, Ok(()), "after {:.2?}", control.whole);
+    assert!(
+        control.whole > Duration::from_secs(11),
+        "{:?}",
+        control.whole
+    );
+    assert!(silent.data.is_err() && record.is_err());
+    // (it did wait: the grant's end came, and nothing sooner)
+    assert!(silent.whole > Duration::from_secs(3), "{:?}", silent.whole);
+    for took in [silent.after_renewal, record_took] {
+        let two = Duration::from_millis(1_800)..Duration::from_millis(3_500);
+        assert!(two.contains(&took), "{took:?}");
+    }
 }
 
 #[test]

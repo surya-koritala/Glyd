@@ -270,6 +270,52 @@ pub fn backend() {
     std::fs::write(file, given()).unwrap();
 }
 
+/// Explicit fault-injection barrier, compiled only in the development fixture. The test arms a
+/// phase, observes this engine's PID, then kills or releases it.
+fn gate(phase: Option<&str>, position: Option<u64>) {
+    let Ok(directory) = std::env::var("STARLINGS_TEST_PHASE_GATE") else {
+        return;
+    };
+    let directory = std::path::Path::new(&directory);
+    // ("decode", or "decode 40": from that position on)
+    if let Ok(arm) = std::fs::read_to_string(directory.join("arm"))
+        && let mut words = arm.split_whitespace()
+        && phase == words.next()
+        && position >= words.next().and_then(|n| n.parse().ok())
+    {
+        std::fs::write(directory.join("reached"), std::process::id().to_string()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while directory.join("arm").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+/// COMPUTE_FIXTURE_PASS: a file with how many milliseconds a pass of the answers' next tokens
+/// takes now, of however many rows (as a GPU's does, nearly); none where it is not there. Of
+/// several numbers the next pass takes the first, and the file keeps the others for those after it.
+fn pass() {
+    let Ok(file) = std::env::var("COMPUTE_FIXTURE_PASS") else {
+        return;
+    };
+    let times = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut times = times.split_whitespace();
+    let Some(ms) = times.next().and_then(|ms| ms.parse().ok()) else {
+        return;
+    };
+    let after: Vec<&str> = times.collect();
+    if !after.is_empty() {
+        let _ = std::fs::write(&file, after.join(" "));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+/// The token the last stage makes after the tokens `held`.
+fn made(held: &[u32]) -> u32 {
+    match held.get(1) {
+        Some(&REPEAT) => repeat(held),
+        _ => 5,
+    }
+}
+
 pub fn run() {
     // (what the engine says of its GPU before any model: `rangeworker --rate`)
     if std::env::args().any(|a| a == "--rate") {
@@ -452,7 +498,7 @@ pub fn run() {
                 "state": {"reset": "fixture"},
                 "limits": {"sessions": most, "context_tokens": ctx, "chunk_tokens": chunk,
                     "max_head_bytes": 1 << 20, "max_body_bytes": 1 << 20},
-                "ops": ["describe", "prepare", "commit", "begin_session", "run_chunk",
+                "ops": ["describe", "prepare", "commit", "begin_session", "run_chunk", "run_step",
                     "status", "end_session", "tokenize", "detokenize"],
                 "files": files(std::path::Path::new(&value("--model")), &layers),
                 "device": device(),
@@ -538,26 +584,12 @@ pub fn run() {
                     "kv_bytes": 1, "state_bytes": 1})
             }
             "run_chunk" => {
-                // Explicit fault-injection barrier, compiled only in the development fixture.
-                // The test arms a phase, observes this engine's PID, then kills or releases it.
-                if let Ok(directory) = std::env::var("STARLINGS_TEST_PHASE_GATE") {
-                    let directory = std::path::Path::new(&directory);
-                    // ("decode", or "decode 40": from that position on)
-                    if let Ok(arm) = std::fs::read_to_string(directory.join("arm"))
-                        && let mut words = arm.split_whitespace()
-                        && request["phase"].as_str() == words.next()
-                        && request["position_start"].as_u64()
-                            >= words.next().and_then(|n| n.parse().ok())
-                    {
-                        std::fs::write(directory.join("reached"), std::process::id().to_string())
-                            .unwrap();
-                        let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_secs(10);
-                        while directory.join("arm").exists() && std::time::Instant::now() < deadline
-                        {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                    }
+                gate(
+                    request["phase"].as_str(),
+                    request["position_start"].as_u64(),
+                );
+                if request["phase"] == "decode" {
+                    pass();
                 }
                 // A chunk continues the session, or keeps `keep_previous` rows of a multi-row
                 // decode chunk and starts after them.
@@ -626,10 +658,7 @@ pub fn run() {
                     continue;
                 }
                 if request["head"] == true {
-                    let next = |end: u64| match held.get(1) {
-                        Some(&REPEAT) => repeat(&held[..end as usize]),
-                        _ => 5,
-                    };
+                    let next = |end: u64| made(&held[..end as usize]);
                     let mut reply = json!({"rows": rows, "position_end": position, "token": next(position), "logit": 0.5});
                     if let Some(k) = request["head_rows"].as_u64() {
                         let tokens: Vec<u32> = (position - k + 1..=position).map(next).collect();
@@ -639,6 +668,58 @@ pub fn run() {
                 } else {
                     json!({"rows": rows, "position_end": position})
                 }
+            }
+            // The next token of several sessions, a row each, as the engine runs them together.
+            "run_step" => {
+                let entries = request["rows"].as_array().cloned().unwrap_or_default();
+                let row = 2 * words as usize;
+                if entries.is_empty()
+                    || entries.len() > most
+                    || !first && body.len() != entries.len() * row
+                {
+                    return;
+                }
+                for entry in &entries {
+                    gate(Some("decode"), entry["position_start"].as_u64());
+                }
+                pass();
+                let (mut heads, mut handed) = (Vec::new(), Vec::new());
+                for (i, entry) in entries.iter().enumerate() {
+                    let named = entry["session"].as_str();
+                    let Some(seq) = open.iter_mut().find(|s| Some(s.handle.as_str()) == named)
+                    else {
+                        return;
+                    };
+                    if entry["position_start"].as_u64() != Some(seq.position) {
+                        return;
+                    }
+                    let token = if first {
+                        entry["token"].as_u64().unwrap_or(0) as u32
+                    } else {
+                        u32::from_le_bytes(body[i * row..i * row + 4].try_into().unwrap())
+                    };
+                    seq.held.push(token);
+                    (seq.position, seq.rewind) = (seq.position + 1, None);
+                    let mut head = json!({"ok": true, "position_end": seq.position});
+                    if last {
+                        head["token"] = json!(made(&seq.held));
+                        head["logit"] = json!(0.5);
+                    } else {
+                        let at = handed.len();
+                        handed.resize(at + row, 0);
+                        handed[at..at + 4].copy_from_slice(&token.to_le_bytes());
+                    }
+                    heads.push(head);
+                }
+                let mut reply = json!({"rows": heads, "passes": 1});
+                if !last {
+                    reply["body"] =
+                        json!({"what": "boundary", "rows": entries.len(), "bytes": handed.len()});
+                }
+                if write(&mut output, reply, id, &handed).is_none() {
+                    return;
+                }
+                continue;
             }
             "status" => {
                 let named = at.map(|i| open[i].handle.clone());
