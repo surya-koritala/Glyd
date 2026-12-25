@@ -20,9 +20,9 @@ pub fn security(error: starlings_security::Error) -> String {
         starlings_security::Error::AddressInUse => {
             "PORT_IN_USE: selected endpoint is already occupied".into()
         }
-        starlings_security::Error::ProcMissing => "PROC_NOT_MOUNTED: this Linux kernel saves an \
-            ordinary user's private files through /proc, which is not mounted here; nothing was \
-            saved. Mount it (mount -t proc proc /proc) and try again"
+        starlings_security::Error::ProcMissing => "PROC_NOT_MOUNTED: this Linux kernel saves \
+            private files through /proc for all but a privileged process, and /proc is not mounted \
+            here; nothing was saved. Mount it (mount -t proc proc /proc) and try again"
             .into(),
         _ => format!("SECURITY_{error:?}: operation refused"),
     }
