@@ -456,7 +456,7 @@ pub(crate) fn help() {
     );
     println!("Resource diagnostics: cluster resources NODE (coordinator only)");
     println!(
-        "Cluster: init [--listen IP:PORT ...] | invite worker|client FILE [--via IP:PORT] | invite-status FILE | prepare FILE | approve NODE FINGERPRINT | join FILE [--via IP:PORT] | routes IP:PORT ... [--source IP:0] | discover --interface LOCAL_IPV4 | status | nodes | topology | drain | stop | leave | revoke NODE"
+        "Cluster: init [--listen IP:PORT ...] | invite worker|client FILE [--via IP:PORT] | invite-status FILE | prepare FILE | approve NODE FINGERPRINT | join FILE [--via IP:PORT] | routes IP:PORT ... [--source IP:0] [--at IP] | listen IP:PORT | discover --interface LOCAL_IPV4 | status | nodes | topology | drain | stop | leave | revoke NODE"
     );
     #[cfg(feature = "test-backend")]
     println!("Development only: fake-smoke | simulate (simulation, no model execution)");

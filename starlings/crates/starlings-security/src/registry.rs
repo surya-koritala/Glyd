@@ -1233,14 +1233,14 @@ impl RegistryFence {
         Ok(())
     }
 }
-/// One polling worker owns its protected fence file and independent process lock.
-/// No credentials, invitation secrets or resource contents are included in status output.
 /// Whether the coordinator that the machine of `state` enrolled with is at `address` now, where it
 /// takes heartbeats: it proves its key there, before this machine shows its own. Nothing is asked.
 pub fn coordinator_answers(state: &PrivateDir, address: SocketAddr) -> bool {
     crate::network::local_address(address, false)
         && crate::passed::coordinator(state, address, ALPN).is_ok()
 }
+/// One polling worker owns its protected fence file and independent process lock.
+/// No credentials, invitation secrets or resource contents are included in status output.
 pub struct RegistryClient {
     directory: PrivateDir,
     identity: Identity,
@@ -2877,6 +2877,36 @@ mod tests {
             let _ = send(&mut wire, &request(authority.registry_epoch().unwrap()));
             assert!(task.join().unwrap().is_err());
         });
+    }
+    /// A machine that looks for its cluster at another address goes to the coordinator it enrolled
+    /// with and to no other: not to another cluster's, nor to anything that says nothing.
+    #[test]
+    fn only_the_coordinator_a_machine_enrolled_with_answers_at_another_address() {
+        let (_temp, _path, mut authority, files) = setup();
+        let (_other_temp, _other_path, other, _) = setup();
+        let own = enrolled(&mut authority, &files, Role::Worker, "bootstrap.json");
+        own.save(&files, "identity.json").unwrap();
+        authority.start_registry().unwrap();
+        let listen = || {
+            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap()
+        };
+        let asked = |authority: &Authority| {
+            let (listener, reader) = (listen(), authority.enrollment_reader().unwrap());
+            let at = listener.local_addr().unwrap();
+            thread::scope(|scope| {
+                // (whoever answers there reads what a machine would have sent it)
+                scope.spawn(move || listener.accept().unwrap().registry(reader).err());
+                coordinator_answers(&files, at)
+            })
+        };
+        assert!(asked(&authority));
+        assert!(!asked(&other));
+        let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(!coordinator_answers(&files, mute.local_addr().unwrap()));
+        assert!(!coordinator_answers(
+            &files,
+            "8.8.8.8:9741".parse().unwrap()
+        ));
     }
     #[test]
     fn explicit_routes_fall_back_without_trusting_another_coordinator() {

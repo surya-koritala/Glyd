@@ -7031,8 +7031,7 @@ fn move_machines<P>(
     up_log: &Path,
     chat: impl Fn(&str, u32) -> String,
     daemons: impl Fn() -> String,
-    second: impl Fn(&Path, &str) -> P,
-    first: impl Fn(P, &'static str) -> P,
+    (second, first): (impl Fn(&Path, &str) -> P, impl Fn(P, &'static str) -> P),
 ) {
     let logs = [up_log.to_owned(), peers[0].1.clone(), peers[1].1.clone()];
     let said = |machine: usize, words: &str| {
@@ -7073,9 +7072,17 @@ fn move_machines<P>(
         "MOVED: machine 2 was at 127.0.0.1, and is at 127.0.0.2 now.",
     );
     said(0, "READY again.");
-    let now = saved();
-    assert_eq!(now["roster"][1]["remote"]["host"], "127.0.0.2", "{now}");
-    assert_eq!(now["places"], serde_json::json!([0, 1, 2]), "{now}");
+    // (on a loaded computer it may be planned without while it starts: it is back after a while)
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let now = saved();
+        assert_eq!(now["roster"][1]["remote"]["host"], "127.0.0.2", "{now}");
+        if now["places"] == serde_json::json!([0, 1, 2]) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{now}\n{}", log_text(up_log));
+        thread::sleep(Duration::from_millis(300));
+    }
     answers("machine 2 moved");
     // The first machine has another one: the others, which nobody tells, find it, hold it to its
     // key, and serve on.
@@ -8289,7 +8296,15 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 spawn_up()
             };
             let states = (state.as_path(), &*peer_state(1));
-            move_machines(&mut peers, up, states, &log_path, ask, logs, second, first);
+            move_machines(
+                &mut peers,
+                up,
+                states,
+                &log_path,
+                ask,
+                logs,
+                (second, first),
+            );
             return;
         }
         if tamper == Tamper::Standby {

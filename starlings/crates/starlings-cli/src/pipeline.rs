@@ -19,7 +19,8 @@ use starlings_security::{
     AuthorityEpoch, ClientAdmission, ClientResponse, ClientWatch, DataAdmission, DataStream,
     EnrollmentReader, Error, FlowReceiver, GenerationBinding, GenerationStream, Identity,
     IncomingClient, Invitation, PeerListener, PeerStream, ReceiveBudget, ReceivedTensors,
-    RegistryFence, StageBackend, StageChunk, StageGrant, StageIssuer, StageWorker, step_invocation,
+    RegistryFence, StageBackend, StageChunk, StageGrant, StageIssuer, StageWorker, network,
+    step_invocation,
 };
 use std::{
     net::{SocketAddr, TcpStream},
@@ -1641,8 +1642,11 @@ impl<'a> Data<'a> {
         Ok(stream)
     }
     fn outgoing(&self, address: SocketAddr, grant: &StageGrant) -> Result<PeerStream> {
+        // (from the address the plan has this machine at, which is where the next stage takes it
+        // from: on a machine with several the system may choose another)
+        let own = SocketAddr::new(self.listener.local_addr()?.ip(), 0);
         PeerStream::connect_stage(
-            TcpStream::connect_timeout(&address, Duration::from_secs(2))?,
+            network::connect(address, Some(own), Duration::from_secs(2))?,
             self.stage.identity,
             self.stage.pin,
             grant.clone(),
