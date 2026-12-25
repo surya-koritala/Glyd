@@ -9,9 +9,11 @@ name: Release
 #   kernels         the engine's kernels for NVIDIA's GPUs, compiled once for every system: a job for each generation of GPUs, side by side
 #   engine          Glyd's engine (glyd with the engine linked, CUDA 13 and CUDA 12 kernels) for Linux x86_64 and aarch64 (glibc 2.28), and engine-bundle
 #                   packs and checks its tarballs; engine-windows-exe and engine-windows the Windows x86_64 glyd.exe and zip, installed by install.ps1
+#   glyd-code       Glyd Code, the coding agent that `glyd code` opens (code/: OpenCode at a fixed version with our patches), for Linux x86_64 and aarch64, macOS arm64 and
+#                   Windows x86_64, each built and tried with every call out refused on a machine of its own system; and the sources of its parts under the LGPL
 #   sign            provenance, SBOM and Sigstore signatures of the compression program's files (this file's identity); sign-engine the engine's, in
 #                   release-gpu.yml (that file's identity, which every released verifier of the engine's files names: see its comment)
-#   release         the 76 files checked (names, sha256, signatures as the installers check them), attached to the GitHub release, which is made a draft
+#   release         the 91 files checked (names, sha256, signatures as the installers check them), attached to the GitHub release, which is made a draft
 #                   first where there is none and published once every file is there
 #   pypi            glyd on PyPI by trusted publishing (pypi.org trusts this file in the `pypi` environment; no token)
 #   docker          the images ghcr.io/surya-koritala/glyd:VERSION (the engine) and :VERSION-cpu, amd64 and arm64, built from the release's own files and
@@ -34,6 +36,7 @@ name: Release
 #   -f task=install-check [-f tag=vX.Y.Z]   a published release installed as users install it, Homebrew too (run it after the tap is updated)
 #   -f task=rocm                   glyd for AMD GPUs (Linux x86_64) and its image alone, built and checked with no AMD GPU, kept as the run's artifact. No release has it:
 #                                  it is published once it has passed on AMD's cards (job rocm).
+#   -f task=glyd-code              Glyd Code alone, built and tried on the four systems, kept as the run's artifacts; nothing is signed or published
 #   -f task=consumer-bench         the consumer benchmarks of the ref against llama.cpp and Ollama on the GPU machine (by hand only)
 #
 # Where the jobs run: a release on GitHub's fresh machines, every job: its files are signed and published, and the project's own machines keep state between
@@ -49,9 +52,9 @@ on:
   workflow_dispatch:
     inputs:
       task:
-        description: "release: on a v* tag (--ref vX.Y.Z) publish it; on any other ref a rehearsal that publishes nothing. install-check: a published release installed as users install it. consumer-bench: the consumer benchmarks on the GPU machine"
+        description: "release: on a v* tag (--ref vX.Y.Z) publish it; on any other ref a rehearsal that publishes nothing. install-check: a published release installed as users install it. glyd-code: Glyd Code alone, built and tried. consumer-bench: the consumer benchmarks on the GPU machine"
         type: choice
-        options: [release, install-check, rocm, consumer-bench]
+        options: [release, install-check, rocm, glyd-code, consumer-bench]
         default: release
       tag:
         description: "install-check: the release to check, vX.Y.Z (default: the latest release)"
@@ -128,7 +131,7 @@ jobs:
           case "$EVENT/$task" in
             push/*) tag=$REF_NAME; publish=true ;;
             workflow_dispatch/release) if [ "$REF_TYPE" = tag ]; then tag=$REF_NAME; publish=true; fi ;;
-            workflow_dispatch/install-check | workflow_dispatch/rocm | workflow_dispatch/consumer-bench) build=false ;;
+            workflow_dispatch/install-check | workflow_dispatch/rocm | workflow_dispatch/glyd-code | workflow_dispatch/consumer-bench) build=false ;;
             *) fail "release.yml does not run on $EVENT ($task)" ;;
           esac
           sha=$GITHUB_SHA
@@ -146,8 +149,8 @@ jobs:
             # (the installers name the files by the version in Python's spelling: the tag is spelled so, v0.39.0rc1, never v0.39.0-rc.1)
             [ "$tag" = "v$version" ] || fail "$tag: a release's tag is v$version (the version as the installers spell it)"
             label=$tag
-          elif [ "$build" = true ] || [ "$task" = rocm ]; then
-            # a rehearsal (the AMD build is always one): this ref's files, under a throwaway pre-release version that exists only in this run
+          elif [ "$build" = true ] || [ "$task" = rocm ] || [ "$task" = glyd-code ]; then
+            # a rehearsal (the AMD build and Glyd Code alone are always one): this ref's files, under a throwaway pre-release version that exists only in this run
             cargo xtask bump-version --check
             base=$(cargo_version); base=${base%%[!0-9.]*}
             if [ -n "$INPUT_VERSION" ]; then v=$INPUT_VERSION; else IFS=. read -r x y z <<< "$base"; v="$x.$y.$((z + 1))rc$RUN_NUMBER"; fi
@@ -851,11 +854,68 @@ jobs:
             out/*.zip.sha256
           if-no-files-found: error
 
+  glyd-code:
+    # Glyd Code (code/README.md), on GitHub's own machine of each system, in a release and a rehearsal alike: OpenCode's source and Bun fetched and held to the sums in
+    # code/pin, our patches, the build with its checks (names, licences, size), then a whole task on a stand-in model with every call out refused and seen
+    # (code/test.sh). No secret, no engine and no GPU here.
+    name: Glyd Code ${{ matrix.name }}
+    needs: plan
+    if: needs.plan.outputs.build == 'true' || needs.plan.outputs.task == 'glyd-code'
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: linux-x64 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: linux-arm64 }
+          - { name: macos-arm64, os: macos-latest, target: darwin-arm64 }
+          - { name: windows-x86_64, os: windows-latest, target: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      GLYD_CODE_RELEASE: ${{ needs.plan.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Files as they are (Windows' git writes other line ends)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - name: Bun (the version and the sum in code/pin)
+        run: |
+          bash code/bun.sh "$TARGET" "$RUNNER_TEMP/bun"
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - name: Build
+        run: bash code/build.sh "$TARGET"
+      - name: The sources of its parts under the LGPL (one file for every system)
+        if: matrix.name == 'linux-x86_64'
+        run: bash code/sources.sh target/glyd-code
+      - name: A whole task with every call out refused
+        run: |
+          set -euo pipefail
+          program=$(ls target/glyd-code/glyd-code-v"$GLYD_CODE_RELEASE"-*/glyd-code*)
+          "$program" --version
+          GLYD_CODE_OUT="$RUNNER_TEMP/seen" bash code/test.sh "$program" 40
+      - name: What the screen showed, where the task failed
+        if: failure()
+        run: cat "$RUNNER_TEMP/seen/screen.raw" 2> /dev/null | tail -c 20000 | cat -v | tail -60 || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glyd-code-${{ matrix.name }}
+          path: |
+            target/glyd-code/glyd-code-v*.tar.gz
+            target/glyd-code/glyd-code-v*.zip
+            target/glyd-code/glyd-code-v*.sha256
+          if-no-files-found: error
+
   sign:
     # Provenance, an SBOM and keyless signatures of the compression program's files (.github/actions/sign-release): signed by this file, at the run's ref. It builds
     # nothing, takes the build's files as they are, and runs pinned actions only. docs/verify-releases.md says how to check them.
     name: Sign the CLI's files
-    needs: [plan, cli]
+    needs: [plan, cli, glyd-code]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -875,6 +935,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: wheels-*
+          path: out
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: glyd-code-*
           path: out
           merge-multiple: true
       - uses: ./.github/actions/sign-release
@@ -905,12 +970,12 @@ jobs:
       label: ${{ needs.plan.outputs.label }}
 
   release:
-    # The 76 files: their names, their sha256 and their signatures checked as the installers check them (cosign, the workflow file that signed, at this run's
+    # The 91 files: their names, their sha256 and their signatures checked as the installers check them (cosign, the workflow file that signed, at this run's
     # ref), then (a release) attached to the GitHub release of the tag, a draft made first where there is none (its notes the CHANGELOG's section of the version;
     # a draft made by hand with its notes file is kept), and published once every file is there: a pre-release for an rc, "latest" for the newest version.
     # A rehearsal checks the same and prints what it would do.
-    name: The GitHub release (76 files)
-    needs: [plan, cli, sign, sign-engine]
+    name: The GitHub release (91 files)
+    needs: [plan, cli, glyd-code, sign, sign-engine]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -926,7 +991,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "{tarballs,wheels,engine-bundle}-*"
+          pattern: "{tarballs,wheels,engine-bundle,glyd-code}-*"
           path: out
           merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -951,7 +1016,7 @@ jobs:
         run: |
           cp src/glyd-engine/models.json out/models.json
           (cd out && sha256sum models.json > models.json.sha256 && cat models.json.sha256)
-      - name: The 76 files, their sha256 and their signatures
+      - name: The 91 files, their sha256 and their signatures
         run: |
           set -euo pipefail
           fail() { printf '::error::%s\n' "$*"; exit 1; }
@@ -966,11 +1031,13 @@ jobs:
           for p in linux-x86_64 linux-aarch64 windows-x86_64; do
             for c in cuda13 cuda12; do for g in turing ampere ada hopper blackwell newer; do want+=("glyd-backend-v$VERSION-$p-$c-$g.tar.gz"); done; done
           done
+          # (Glyd Code, which `glyd code` fetches, and the sources of its parts under the LGPL: code/)
+          for f in linux-x86_64.tar.gz linux-aarch64.tar.gz macos-arm64.tar.gz windows-x86_64.zip sources.tar.gz; do want+=("glyd-code-v$VERSION-$f" "glyd-code-v$VERSION-$f.sha256" "glyd-code-v$VERSION-$f.sigstore.json"); done
           want+=(SHA256SUMS-engine SHA256SUMS-engine.sigstore.json "glyd-engine-$LABEL.spdx.json" "glyd-engine-$LABEL.cdx.json")
-          [ "${#want[@]}" = 76 ] || fail "the list of a release's files has ${#want[@]}, not 76"
+          [ "${#want[@]}" = 91 ] || fail "the list of a release's files has ${#want[@]}, not 91"
           printf '%s\n' "${want[@]}" | sort > "$RUNNER_TEMP/want.txt"
           (cd out && ls -1) | sort > "$RUNNER_TEMP/have.txt"
-          diff "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/have.txt" || fail "the files are not the 76 a release has (above: < missing, > not a release's)"
+          diff "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/have.txt" || fail "the files are not the 91 a release has (above: < missing, > not a release's)"
           cd out
           for s in *.sha256; do sha256sum -c --strict "$s"; done
           sha256sum -c --strict SHA256SUMS
@@ -979,12 +1046,12 @@ jobs:
           who() { echo "$GITHUB_SERVER_URL/$REPO/.github/workflows/$1@$GITHUB_REF"; }
           verify() { cosign verify-blob --bundle "$2.sigstore.json" --certificate-identity "$(who "$1")" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$2" > /dev/null 2>&1 \
             || fail "$2 is not signed by $(who "$1")"; echo "$2: signed by $(who "$1")"; }
-          for f in glyd-"$LABEL"-*.tar.gz SHA256SUMS; do verify release.yml "$f"; done
+          for f in glyd-"$LABEL"-*.tar.gz glyd-code-v"$VERSION"-*.tar.gz glyd-code-v"$VERSION"-*.zip SHA256SUMS; do verify release.yml "$f"; done
           for f in glyd-engine-v"$VERSION"-*.tar.gz glyd-engine-v"$VERSION"-*.zip glyd-core-v"$VERSION"-*.tar.gz glyd-core-v"$VERSION"-*.zip SHA256SUMS-engine; do verify release-gpu.yml "$f"; done
           # (the build provenance GitHub keeps, as docs/verify-releases.md has a user check it)
           gh attestation verify "glyd-$LABEL-linux-x86_64.tar.gz" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "$GITHUB_REF" > /dev/null
           gh attestation verify "glyd-engine-v$VERSION-linux-x86_64.tar.gz" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release-gpu.yml" --source-ref "$GITHUB_REF" > /dev/null
-          echo "the 76 files are a release's: names, sha256, signatures and provenance checked"
+          echo "the 91 files are a release's: names, sha256, signatures and provenance checked"
       - name: The release's notes (a draft made by hand keeps its own)
         run: |
           set -euo pipefail
@@ -1023,7 +1090,7 @@ jobs:
         run: |
           echo "a rehearsal publishes nothing. A release of tag v$VERSION would run:"
           echo "  gh release create v$VERSION --draft --verify-tag --title v$VERSION --notes-file notes.md   (where no release exists yet; the notes above)"
-          echo "  gh release upload v$VERSION --clobber <the 76 files above>"
+          echo "  gh release upload v$VERSION --clobber <the 91 files above>"
           echo "  gh release edit v$VERSION --draft=false --prerelease=<an rc> --latest=<the newest version>"
           ls -l out
 
