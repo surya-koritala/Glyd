@@ -4685,6 +4685,14 @@ impl Dyn {
             (Way::Library | Way::Step | Way::Many, _) => {}
         }
         let (ws, done) = room.unwrap_or((&self.ws, &self.done));
+        // (the control of the step's forms: the library's product with its columns shared over other blocks, for the rows and the matrices that the forms take)
+        #[cfg(feature = "dev")]
+        if way == Way::Library && crate::dense_hopper::Steps::null(m) && !p.pack.is_twelve() && self.first_takes(p, 1) {
+            if !crate::fold::linear_in_fewer_blocks(&p.pack, x, m as i64, y, (ws.ptr, ws.bytes, done.ptr), s)? {
+                return err(format!("GLYD_ENGINE_STEP_ROWS=null: {m} rows by {} x {} are not the library's step product", p.pack.rows, p.pack.cols));
+            }
+            return Ok(());
+        }
         self.lib.linear(&p.pack, x, m as i64, y, ws.ptr, ws.bytes, done.ptr, s)
     }
 

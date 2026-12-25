@@ -57,7 +57,7 @@ pub(crate) enum Steps {
 }
 
 impl Steps {
-    /// What a development build's GLYD_ENGINE_STEP_ROWS asks for, to read each: `own`, `shared` or `first`; anything else, and every release build, the library's.
+    /// What a development build's GLYD_ENGINE_STEP_ROWS asks for, to read each: `own`, `shared` or `first`; anything else, and every release build, the library's. (`null`: `Steps::null`.)
     pub fn asked() -> Steps {
         match crate::tune!("GLYD_ENGINE_STEP_ROWS").as_deref() {
             Some("own") => Steps::Own,
@@ -65,6 +65,14 @@ impl Steps {
             Some("first") => Steps::First,
             _ => Steps::Library,
         }
+    }
+
+    /// Whether a pass of `m` rows, a step's or a prompt's, is to have the control: GLYD_ENGINE_STEP_ROWS=null, the library's product with a row's sum cut in other parts (`fold::linear_in_fewer_blocks`), by which a reading of replies is judged
+    /// itself. All else is as with the library's.
+    #[cfg(feature = "dev")]
+    pub fn null(m: usize) -> bool {
+        static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        (17..=STEP_ROWS).contains(&m) && *ASKED.get_or_init(|| crate::tune!("GLYD_ENGINE_STEP_ROWS").as_deref() == Some("null"))
     }
 }
 

@@ -1,11 +1,14 @@
 //! `sumcheck`: a model's own matrices, on the rows a running pass gives them, by the products that ran it, against sums in 64 bits. The first check of a product's kernel, before any words are read: words
 //! say how far a model's replies are from its release's, which moves with every order of adding, and this says whether a product errs by more than the one it replaces, or in one direction.
 //!
-//! `sumcheck CASE [--dir MODEL --level L --ctx N] [--layers 0,9,23] [--rows 1,4,16,48] [--prompt N,N] [--against SWITCHES] [--ways 'SWITCHES;SWITCHES'] [--plant cut|gain|turned]`: the model (or the case's random
+//! `sumcheck CASE [--dir MODEL --level L --ctx N] [--layers 0,9,23] [--rows 1,4,16,48] [--prompt N,N] [--against SWITCHES] [--ways 'SWITCHES;SWITCHES'] [--plant cut|gain|turned] [--values] [--before N]`: the model (or the case's random
 //! one) runs steps of so many rows that decode, 48 rows of each number in all, or passes of N tokens of a prompt, or both, and the products of the layers named are held: what they read, what they gave, and the kernels that
 //! ran (`dynamic::products`). SWITCHES are development switches, `GLYD_A=1,GLYD_B=0`, or `-` for the engine as it comes. The product that is replaced is `--against`'s; each of `--ways` is a process of its own (a
 //! switch is read once) that runs the same passes with the first one's rows laid in, so that all of them are held to the same sums. What each did is pooled by its kernels and the matrix's inputs, with how many of
 //! those a kernel adds one after another: the tensor cores cut a sum toward zero each time they add to it. One step of each number of rows is held on the same rows with most of their inputs zero as well.
+//!
+//! `--values` tells what single values are beside their sums too (`values`), and makes each product twice more, with its rows in other places and beside other rows. `--before N`: the tokens a sequence has read before the
+//! rows held (24). `--layers all`: every layer.
 //!
 //! The LM head's product is held in every such run too, whatever the layers (`--layers none`: it alone). Its kernels write their sums as floats, which are what the best token is read from, and so its error is held to a small
 //! part of a rounding to 16 bits (`HEAD`), and what it adds in one direction to the bound of every other product.
@@ -13,6 +16,9 @@
 //! A pass that is held runs an operation at a time: a product that only a captured step joins with another is not looked at, nor are the routed experts' own products, which have checks of their own (`moecheck`).
 //! A shared expert's two are held as the model's own matrices' are. The weights are the pack's as it stands for them, code times scale rounded once to bf16, which is what every product's kernel multiplies by. Against code times scale not rounded every kernel looks too large, by a
 //! thousandth, where the pack takes the lowest scale whose products round to the release's weights (`glyd_gpu::pack`'s exact four-bit runs).
+
+/// `--values`: single values beside their sums.
+mod values;
 
 use super::{level_layout, load_dyn, random_dyn_routed, room, DynOpts};
 use crate::dynamic::products::{Held, ZEROS};
@@ -214,8 +220,9 @@ fn judged(m: usize) -> Vec<usize> {
     (0..n).map(|i| i * m / n).collect()
 }
 
-/// The sums [rows judged, rows of the matrix] of each product held, by the matrices as the pack stands for them, each matrix read once.
-fn sums_of(e: &Dyn, held: &[Held]) -> Result<Vec<Vec<f64>>> {
+/// The sums [rows judged, rows of the matrix] of each product held, by the matrices as the pack stands for them, each matrix read once; `mass`: of their parts whatever the signs.
+fn sums_of(e: &Dyn, held: &[Held], mass: bool) -> Result<Vec<Vec<f64>>> {
+    let sign = if mass { 0x7fff } else { 0xffff };
     let mut out: Vec<Vec<f64>> = held.iter().map(|h| vec![0f64; judged(h.m).len() * h.rows]).collect();
     let mats: std::collections::BTreeSet<usize> = held.iter().map(|h| h.mat).collect();
     for mat in mats {
@@ -224,13 +231,14 @@ fn sums_of(e: &Dyn, held: &[Held]) -> Result<Vec<Vec<f64>>> {
         // (where each row judged goes: its product, and its place there)
         let to: Vec<(usize, usize)> = of.iter().flat_map(|&i| (0..judged(held[i].m).len()).map(move |r| (i, r))).collect();
         let x: Vec<f64> =
-            of.iter().flat_map(|&i| judged(held[i].m).into_iter().flat_map(move |r| &held[i].x[r * cols..(r + 1) * cols])).map(|&b| wide(b)).collect();
+            of.iter().flat_map(|&i| judged(held[i].m).into_iter().flat_map(move |r| &held[i].x[r * cols..(r + 1) * cols])).map(|&b| wide(b & sign)).collect();
         // (the weights a part of the rows at a time, a multiple of 64 as they are packed)
         let part = ((64 << 20) / (2 * cols)).max(64) / 64 * 64;
         let buf = crate::dev::Buf::new(part.min(rows.next_multiple_of(64)) * cols * 2)?;
         for from in (0..rows).step_by(part) {
             let n = part.min(rows - from);
-            let w = e.weights_of(mat, from, n, &buf)?;
+            let mut w = e.weights_of(mat, from, n, &buf)?;
+            w.iter_mut().for_each(|w| *w &= sign);
             let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(n);
             let each = n.div_ceil(threads);
             let parts: Vec<Vec<f64>> = std::thread::scope(|sc| {
@@ -277,7 +285,7 @@ fn write_held(f: &Path, held: &[Held], sums: &[Vec<f64>]) -> Result<()> {
     for (i, h) in held.iter().enumerate() {
         let kernels: Vec<String> = h.kernels.iter().map(|(k, blocks)| format!("{k}@{blocks}")).collect();
         let (words, sums) = ([h.name.as_str(), &kernels.join(" ")], sums.get(i).map_or(&[][..], |s| s));
-        for n in [h.mat, h.rows, h.cols, h.m, words[0].len(), words[1].len(), sums.len(), h.zeros, h.floats.len()] {
+        for n in [h.mat, h.rows, h.cols, h.m, words[0].len(), words[1].len(), sums.len(), h.zeros, h.floats.len(), h.moved[0], h.moved[1]] {
             b.extend((n as u64).to_le_bytes());
         }
         words.iter().for_each(|w| b.extend(w.as_bytes()));
@@ -296,7 +304,7 @@ fn read_held(f: &Path) -> Result<Vec<(Held, Vec<f64>)>> {
         b.get(from..from + n).ok_or_else(|| Error(format!("{}: cut short", f.display())))
     };
     while at.get() < b.len() {
-        let n: Vec<usize> = take(72)?.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")) as usize).collect();
+        let n: Vec<usize> = take(88)?.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")) as usize).collect();
         let text = |k: usize| -> Result<String> { Ok(String::from_utf8_lossy(take(k)?).into_owned()) };
         let words = |k: usize| -> Result<Vec<u16>> { Ok(take(2 * k)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()) };
         let (name, kernels) = (text(n[4])?, text(n[5])?);
@@ -304,9 +312,19 @@ fn read_held(f: &Path) -> Result<Vec<(Held, Vec<f64>)>> {
         let floats = take(4 * n[8])?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().expect("4 bytes"))).collect();
         let sums = take(8 * n[6])?.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().expect("8 bytes"))).collect();
         let kernels = kernels.split(' ').filter_map(|k| k.split_once('@')).map(|(k, blocks)| (k.to_string(), blocks.parse().unwrap_or(0))).collect();
-        out.push((Held { mat: n[0], rows: n[1], cols: n[2], m: n[3], name, x, y, floats, kernels, zeros: n[7] }, sums));
+        out.push((Held { mat: n[0], rows: n[1], cols: n[2], m: n[3], name, x, y, floats, kernels, zeros: n[7], moved: [n[9], n[10]] }, sums));
     }
     Ok(out)
+}
+
+/// Where a process that made the sums writes what their parts weigh (`--values`), beside `f`; and those numbers, one product's after another's.
+fn mass_of(f: &Path) -> std::path::PathBuf {
+    f.with_extension("mass")
+}
+
+fn read_mass(f: &Path) -> Result<Vec<f64>> {
+    let b = std::fs::read(mass_of(f)).map_err(|e| Error(format!("{}: {e}", mass_of(f).display())))?;
+    Ok(b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().expect("8 bytes"))).collect())
 }
 
 /// The numbers of a list flag (`1,4,16`).
@@ -362,6 +380,16 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
             println!("FAIL {case}: no product was held");
             fails += 1;
         }
+        let mass = if a.has("values") { read_mass(&file(0))? } else { Vec::new() };
+        let told = |way: &str, held: &[(Held, Vec<f64>)]| {
+            let sums: Vec<&[f64]> = first.iter().map(|h| h.1.as_slice()).collect();
+            let mut mass = mass.as_slice();
+            let mass: Vec<&[f64]> = sums.iter().map(|s| mass.split_off(..s.len()).unwrap_or_default()).collect();
+            values::told(way, &held.iter().map(|h| &h.0).collect::<Vec<_>>(), &sums, &mass);
+        };
+        if let Some(way) = against.filter(|_| a.has("values")) {
+            told(&format!("{way} (the replaced)"), &first);
+        }
         for (n, way) in ways.iter().enumerate() {
             let held = if against.is_none() && n == 0 { first.clone() } else { ran(n + 1, way, Some(&file(0)))? };
             let of = |h: &[(Held, Vec<f64>)]| -> Vec<_> { h.iter().map(|h| (h.0.mat, h.0.head(), h.0.m, h.0.zeros)).collect() };
@@ -369,6 +397,9 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
                 println!("FAIL {way}: it held {} products, and not the {} of the first", held.len(), first.len());
                 fails += 1;
                 continue;
+            }
+            if a.has("values") {
+                told(way, &held);
             }
             let mut by: std::collections::BTreeMap<(bool, String, usize, usize), Tally> = Default::default();
             for ((h, _), (f, sums)) in held.iter().zip(&first) {
@@ -428,6 +459,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     };
     let judged = judge();
     (0..=ways.len()).for_each(|n| drop(std::fs::remove_file(file(n))));
+    drop(std::fs::remove_file(mass_of(&file(0))));
     let (fails, judged) = judged?;
     if fails > 0 {
         return err(format!("sumcheck {case}: {fails} failed, of {judged} kernels and widths"));
@@ -462,6 +494,8 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
     let (n, vocab) = (e.desc().layers.len(), e.desc().vocab as u32);
     let layers = if a.flag("layers") == Some("none") {
         Vec::new()
+    } else if a.flag("layers") == Some("all") {
+        (0..n).collect()
     } else {
         numbers(a, "layers")?.unwrap_or_else(|| {
             let mut l: Vec<usize> = (0..5).map(|i| i * (n - 1) / 4).collect();
@@ -474,6 +508,9 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
     }
     parts.push(begun.elapsed().as_secs_f64());
     let products = e.products();
+    // (single values are told of the rows as they came alone)
+    let single = a.has("values");
+    let kinds = if single { &ZEROS[2..] } else { &ZEROS[..] };
     // a text's tokens for a real model (each sequence its own part of it), else any
     let text: Vec<u32> = match a.flag("dir") {
         Some(dir) => crate::tok::Tok::load(Path::new(dir))?.encode(crate::bench::PASSAGE)?,
@@ -490,20 +527,21 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
             return err(format!("--prompt {prompt}: a pass takes {} tokens at most", s.chunk()));
         }
         // each sequence reads a start of its own, then takes one row in a step of each number of rows
-        const HEAD: usize = 24;
+        let head = a.num("before", 24usize)?.max(1);
         if !counts.is_empty() {
             for q in 0..users {
-                let t: Vec<u32> = (0..HEAD).map(|i| token(q, i)).collect();
-                room(s, q as i32, HEAD + counts.len() + 1)?;
+                let t: Vec<u32> = (0..head).map(|i| token(q, i)).collect();
+                room(s, q as i32, head + counts.len() + 1)?;
                 s.prefill(&[q as i32], 0, &t, false)?;
             }
         }
         let slots: Vec<[i32; 1]> = (0..users).map(|q| [q as i32]).collect();
         products.begin(&layers, true, given);
+        products.turned(single);
         for (i, &m) in counts.iter().enumerate() {
             for (n, part) in slots.chunks(m).enumerate() {
-                products.zeros(n == 0);
-                let row = |p: &'_ [i32; 1]| (token(p[0] as usize, HEAD + i), HEAD + i);
+                products.zeros(n == 0 && !single);
+                let row = |p: &'_ [i32; 1]| (token(p[0] as usize, head + i), head + i);
                 let step: Vec<Row> = part.iter().map(|p| Row::new(row(p).0, row(p).1, p)).collect();
                 s.decode(&step)?;
             }
@@ -516,7 +554,7 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
         for &n in &prompts {
             let t: Vec<u32> = (0..n).map(|i| token(0, i)).collect();
             room(s, 0, n + 1)?;
-            products.zeros(true);
+            products.zeros(!single);
             s.prefill(&[0], 0, &t, true)?;
             s.release(&[0])?;
         }
@@ -524,11 +562,11 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
     let (held, left) = products.end();
     parts.push(begun.elapsed().as_secs_f64());
     // (every layer asked for has to give one on each kind of inputs, or it was not looked at)
-    if let Some(l) = layers.iter().find(|l| !ZEROS.iter().all(|&z| held.iter().any(|h| h.zeros == z && h.name.contains(&format!("layers.{l}."))))) {
+    if let Some(l) = layers.iter().find(|l| !kinds.iter().all(|&z| held.iter().any(|h| h.zeros == z && h.name.contains(&format!("layers.{l}."))))) {
         return err(format!("{case}, layer {l}: no product of it was held"));
     }
     // (and the head one at every number of rows, or be named among those whose rows are not unpacked here)
-    let at = |m: usize| ZEROS.iter().all(|&z| held.iter().any(|h| h.head() && h.m == m && h.zeros == z));
+    let at = |m: usize| kinds.iter().all(|&z| held.iter().any(|h| h.head() && h.m == m && h.zeros == z));
     let of_a_prompt = (!prompts.is_empty()).then_some(1);
     if let Some(m) = counts.iter().copied().chain(of_a_prompt).find(|&m| !at(m)).filter(|_| !left.contains(&e.head_name())) {
         return err(format!("{case}: no product of the LM head on {m} rows was held"));
@@ -540,7 +578,11 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
         left.dedup();
         left.iter().for_each(|l| println!("open {l}: its rows are not unpacked here, and it was not looked at"));
     }
-    let sums: Vec<Vec<f64>> = if given.is_none() { sums_of(&e, &held)? } else { Vec::new() };
+    let sums: Vec<Vec<f64>> = if given.is_none() { sums_of(&e, &held, false)? } else { Vec::new() };
+    if given.is_none() && single {
+        let mass: Vec<u8> = sums_of(&e, &held, true)?.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(mass_of(out), mass).map_err(|e| Error(format!("{}: {e}", out.display())))?;
+    }
     // (where a run's time goes, for whoever has to fit one between others)
     eprintln!("({:.0} s to load, {:.0} s for the steps, {:.0} s for the sums)", parts[0], parts[1] - parts[0], begun.elapsed().as_secs_f64() - parts[1]);
     write_held(out, &held, &sums)
@@ -709,6 +751,7 @@ mod tests {
             floats: Vec::new(),
             kernels: vec![("one".into(), 114), ("two".into(), i)],
             zeros: 90,
+            moved: [i, 0],
         };
         // (and the head's, of floats)
         let head = Held { name: "lm_head.weight".into(), y: Vec::new(), floats: vec![0.25, -1.5e-9, 3.0, 4.0], ..h(3) };

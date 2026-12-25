@@ -980,6 +980,25 @@ unsafe fn step_linear(
     if done == 0 || (first.4 > 0 && (ws == 0 || ws_bytes < first.4)) {
         return Ok(false);
     }
+    step_runs(u, w, x, m, (y, wide), (ws, done), (one, p, first), cs)
+}
+
+/// `step_linear`'s launches, `one` token count a launch by kernel `p` on the blocks and workspace of `first`.
+///
+/// # Safety
+/// As `linear`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_runs(
+    u: Unpacker,
+    w: &Pack,
+    x: u64,
+    m: i64,
+    (y, wide): (u64, bool),
+    (ws, done): (u64, u64),
+    (one, p, first): (i64, StepK, StepGrid),
+    cs: Stream,
+) -> Result<bool> {
+    let (o, k) = (w.rows, w.cols);
     // (more than one run in the stream's order, one after the other in the same workspace; their blocks are the first's: of the kernel and W's shape)
     let mut at = 0;
     loop {
@@ -993,6 +1012,27 @@ unsafe fn step_linear(
             return Ok(true);
         }
     }
+}
+
+/// (a development build's) `linear`'s step product of up to 64 tokens in three quarters of its blocks: the same kernel and as exact, but a row's sum is cut in other parts, so that its last bits are others. Not a candidate
+/// for anything: it is the control of a reading of replies, which must not tell this product from the other. False where `linear` is not the step product.
+///
+/// # Safety
+/// As `linear`.
+#[cfg(feature = "dev")]
+pub unsafe fn linear_in_fewer_blocks(w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
+    let (o, k) = (w.rows, w.cols);
+    let Some(u) = unpacker(w).ok().filter(|u| *u != Unpacker::V1) else { return Ok(false) };
+    let Some(r) = this_route(w.is_twelve(), o, k, m)? else { return Ok(false) };
+    if !on() || way(u, r, o, k, m) != Some(Way::Step) {
+        return Ok(false);
+    }
+    let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(false) };
+    let Some((name, threads, smem, blocks, bytes)) = step_grid(u, p, o, k, one, None)? else { return Ok(false) };
+    if done == 0 || ws == 0 || ws_bytes < bytes {
+        return Ok(false);
+    }
+    step_runs(u, w, x, m, (y, false), (ws, done), (one, p, (name, threads, smem, (blocks * 3 / 4).max(1), bytes)), cs)
 }
 
 /// One launch of `step_linear` for `m` tokens: the kernel and its blocks (`step_grid`'s, whose workspace the caller has seen to).

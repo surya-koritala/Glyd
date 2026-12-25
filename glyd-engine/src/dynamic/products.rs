@@ -32,6 +32,8 @@ pub(crate) struct Held {
     pub kernels: Vec<(String, usize)>,
     /// How many of a hundred of the pass's own inputs were laid to zero (`ZEROS`).
     pub zeros: usize,
+    /// The values that are others where the same rows lie in other places of the pass, and those of every second row that are others beside other rows (`Products::turned`).
+    pub moved: [usize; 2],
 }
 
 impl Held {
@@ -51,6 +53,8 @@ struct Asked {
     given: Vec<Held>,
     /// Whether the products are held on all of `ZEROS`, and not on the rows as they came alone.
     zeros: bool,
+    /// Whether a product is made again with its rows in other places, and beside other rows.
+    turned: bool,
     held: Vec<Held>,
     /// The products of the layers asked for that are not by one packed or plain matrix on this GPU, by name.
     left: Vec<String>,
@@ -119,6 +123,11 @@ impl Products {
     /// Whether the products of the passes from here on are held with a part of their inputs laid to zero too.
     pub fn zeros(&self, on: bool) {
         self.with(|a| a.iter_mut().for_each(|a| a.zeros = on));
+    }
+
+    /// Whether the products of the passes from here on are made again with their rows in other places, and with every second row beside other rows (`Held::moved`).
+    pub fn turned(&self, on: bool) {
+        self.with(|a| a.iter_mut().for_each(|a| a.turned = on));
     }
 
     /// The holding ended: the products, and the names of those that were not looked at.
@@ -203,7 +212,19 @@ impl Dyn {
         crate::dev::read_dev(x, &mut own)?;
         for &zeros in zeros {
             let (y16, y32) = if head { (0, m * rows) } else { (m * rows, 0) };
-            let mut h = Held { mat, name: name.clone(), rows, cols, m, x: own.clone(), y: vec![0; y16], floats: vec![0.0; y32], kernels: Vec::new(), zeros };
+            let mut h = Held {
+                mat,
+                name: name.clone(),
+                rows,
+                cols,
+                m,
+                x: own.clone(),
+                y: vec![0; y16],
+                floats: vec![0.0; y32],
+                kernels: Vec::new(),
+                zeros,
+                moved: [0; 2],
+            };
             h.x.iter_mut().enumerate().filter(|(i, _)| laid_to_zero(*i, zeros)).for_each(|(_, v)| *v = 0);
             let given = self.products.with(|a| {
                 let a = a.as_ref().expect("on");
@@ -227,9 +248,55 @@ impl Dyn {
             } else {
                 crate::dev::read_dev(y, &mut h.y)?;
             }
+            if zeros == 0 && self.products.with(|a| a.as_ref().is_some_and(|a| a.turned)) {
+                h.moved = self.turned((&h.x, m), (x, y), rows * if head { 4 } else { 2 }, run)?;
+            }
             self.products.with(|a| a.as_mut().expect("on").held.push(h));
         }
         Ok(())
+    }
+
+    /// `Held::moved` of the product `run`, whose `m` rows are `own` and lie at x, and whose values at y have `wide` bytes a row. Both are left as they were found.
+    ///
+    /// # Safety
+    /// As `hold`.
+    unsafe fn turned(&self, (own, m): (&[u16], usize), (x, y): (u64, u64), wide: usize, run: &dyn Fn() -> Result<()>) -> Result<[usize; 2]> {
+        let cols = own.len() / m;
+        let read = || -> Result<Vec<u8>> {
+            let mut b = vec![0u8; m * wide];
+            crate::dev::read_dev(y, &mut b)?;
+            Ok(b)
+        };
+        let lay = |rows: &[u16]| -> Result<()> {
+            crate::dev::copy_h2d_async(x, rows.as_ptr() as *const _, rows.len() * 2, self.dev.stream)?;
+            self.dev.sync()
+        };
+        let was = read()?;
+        // (row r in the place of row r + 5; then the rows of odd numbers those of half the pass further on)
+        let turn = 5 % m;
+        let mut turned = own.to_vec();
+        turned.rotate_right(turn * cols);
+        lay(&turned)?;
+        run()?;
+        self.dev.sync()?;
+        let mut there = read()?;
+        there.rotate_left(turn * wide);
+        let mut beside = own.to_vec();
+        (1..m).step_by(2).for_each(|r| {
+            let from = (r + m / 2) % m;
+            beside[r * cols..(r + 1) * cols].copy_from_slice(&own[from * cols..(from + 1) * cols]);
+        });
+        lay(&beside)?;
+        run()?;
+        self.dev.sync()?;
+        let other = read()?;
+        lay(own)?;
+        crate::dev::copy_h2d_async(y, was.as_ptr() as *const _, was.len(), self.dev.stream)?;
+        self.dev.sync()?;
+        // (two bytes a value, or a float's halves)
+        let apart = |a: &[u8], b: &[u8]| a.chunks(2).zip(b.chunks(2)).filter(|(a, b)| a != b).count();
+        let rows = was.chunks(wide).zip(other.chunks(wide)).step_by(2);
+        Ok([apart(&was, &there), rows.map(|(a, b)| apart(a, b)).sum()])
     }
 
     /// `run`, a product of `m` rows by `w`, and the kernels it launched said once for each shape, choice of kernels and span of row counts (GLYD_ENGINE_NAME_PRODUCTS): what a pass launched, or captured for its replays,
