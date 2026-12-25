@@ -90,27 +90,39 @@ pub fn kernels(ind: &Path, outd: &Path) -> Result<()> {
     let (state0, cstate0) = (load(ind, "state0.bin")?, load(ind, "cstate0.bin")?);
     let ws = SsdWs::sized(nh, ng, n)?;
     let first = if split > 0 && split < n { split } else { n };
-    // (first token, tokens, the scan in chunks) a call
-    type Call = (usize, usize, bool);
-    let cases: [(&str, Vec<Call>); 4] = [
-        ("chunked", [vec![(0, first, true)], if first < n { vec![(first, n - first, true)] } else { vec![] }].concat()),
-        ("recurrent", [vec![(0, first, false)], if first < n { vec![(first, n - first, false)] } else { vec![] }].concat()),
-        ("steps", (0..n).map(|t| (t, 1, false)).collect()),
-        ("mixed", [vec![(0, first, true)], (first..n).map(|t| (t, 1, false)).collect()].concat()),
+    /// How a call's scan runs: token by token, in chunks by five launches, or in one launch.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Scan {
+        Tokens,
+        Chunks,
+        One,
+    }
+    // (first token, tokens, how the scan runs) a call
+    type Call = (usize, usize, Scan);
+    let halves = |how: Scan| -> Vec<Call> { [vec![(0, first, how)], if first < n { vec![(first, n - first, how)] } else { vec![] }].concat() };
+    let mut cases: Vec<(&str, Vec<Call>)> = vec![
+        ("chunked", halves(Scan::Chunks)),
+        ("recurrent", halves(Scan::Tokens)),
+        ("steps", (0..n).map(|t| (t, 1, Scan::Tokens)).collect()),
+        ("mixed", [vec![(0, first, Scan::Chunks)], (first..n).map(|t| (t, 1, Scan::Tokens)).collect()].concat()),
     ];
+    if !crate::dev::smem64() {
+        cases.push(("one", halves(Scan::One)));
+    }
     for (name, calls) in &cases {
         let (conv, y, cst, state) = (Buf::zeroed(n * cd * 2)?, Buf::zeroed(n * di * 2)?, copy(&cstate0)?, copy(&state0)?);
         let t0 = Instant::now();
-        for &(a, len, chunked) in calls {
+        for &(a, len, how) in calls {
             let (x, dtr) = (mix.ptr + ((a * w + di) * 2) as u64, mix.ptr + ((a * w + di + cd) * 2) as u64);
             let (cv, yy) = (conv.ptr + (a * cd * 2) as u64, y.ptr + (a * di * 2) as u64);
             // SAFETY: buffers made here of the sizes the files give; the stream orders the calls and is synchronized before they are read.
             unsafe {
                 k.conv(s, x, w as i32, cw.ptr, cb.ptr, cst.ptr, cv, len as i32, cd as i32)?;
-                if chunked {
-                    k.ssd(s, &ws, cv, cd as i32, dtr, w as i32, dtb.ptr, alog.ptr, dd.ptr, state.ptr, yy, len as i32, nh as i32, ng as i32, dt_min)?;
-                } else {
-                    k.ssm(s, cv, cd as i32, dtr, w as i32, dtb.ptr, alog.ptr, dd.ptr, state.ptr, yy, len as i32, nh as i32, ng as i32, dt_min)?;
+                let (cs, dts, len, nh, ng) = (cd as i32, w as i32, len as i32, nh as i32, ng as i32);
+                match how {
+                    Scan::Chunks => k.ssd(s, &ws, cv, cs, dtr, dts, dtb.ptr, alog.ptr, dd.ptr, state.ptr, yy, len, nh, ng, dt_min)?,
+                    Scan::One => k.scan(s, cv, cs, dtr, dts, dtb.ptr, alog.ptr, dd.ptr, state.ptr, yy, len, nh, ng, dt_min)?,
+                    Scan::Tokens => k.ssm(s, cv, cs, dtr, dts, dtb.ptr, alog.ptr, dd.ptr, state.ptr, yy, len, nh, ng, dt_min)?,
                 }
             }
         }
