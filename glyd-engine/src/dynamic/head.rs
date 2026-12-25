@@ -12,7 +12,7 @@
 //! A model split across GPUs (src/dynamic/split.rs) drafts with the head on its last stage, which holds the model's last state, its LM head and the embedding
 //! the head reads: the same steps, a round's in its parts (`stage_chunk`, `stage_drafts`, every stage's verify pass and rewind, `stage_head_again`).
 
-use super::{copy_d2d_async, copy_d2h_async, Draft, Dyn, HeadLast, IdxKeys, IdxPick, ModelDesc, MtpFront, Op, Slot, VERIFY_ROWS};
+use super::{copy_d2d_async, copy_d2h_async, Draft, Dyn, HeadLast, IdxKeys, IdxPick, ModelDesc, MtpFront, Op, Slot};
 use crate::ffi::{err, Error, Result};
 
 /// One pass of the head as `Dyn::trace_head` keeps it: the position of its first row, each row's token (the one after the model's row it continues), the
@@ -455,7 +455,7 @@ impl Dyn {
         if n0 == 0 {
             return err("spec_round before a prompt");
         }
-        let k = dr.k.min(VERIFY_ROWS - 1).min(self.ctx.saturating_sub(n0 + 1));
+        let k = dr.k.min(self.checked - 1).min(self.ctx.saturating_sub(n0 + 1));
         let drafts = self.head_drafts(dr, last, k)?;
         self.verify_drafts(dr, last, &drafts, sampler)
     }
@@ -555,7 +555,7 @@ impl Dyn {
     /// `spec_round` drafts them on one GPU; or `given`, after the head's own first pass all the same (`spec_round_given`'s way to every count kept).
     pub fn stage_drafts(&mut self, last: u32, given: Option<&[u32]>) -> Result<Vec<u32>> {
         let Some(dr) = self.draft.take() else { return err("drafts asked of a stage that does not draft") };
-        let most = dr.k.min(VERIFY_ROWS - 1).min(self.ctx.saturating_sub(self.n + 1));
+        let most = dr.k.min(self.checked - 1).min(self.ctx.saturating_sub(self.n + 1));
         let r = match (&dr.head, given) {
             (None, _) => err("drafts across GPUs are a draft head's of the model (a draft model's are not split)"),
             _ if self.n == 0 => err("a drafting round before a prompt"),
@@ -582,8 +582,8 @@ impl Dyn {
         let Some(dr) = self.draft.take() else { return err("no draft model") };
         let r = match &dr.head {
             None => err("drafts given to a round of a draft model: a draft head's round takes them"),
-            Some(_) if self.n == 0 || drafts.len() > dr.k.min(VERIFY_ROWS - 1) => {
-                err(format!("{} drafts given after {} tokens: 1 to {} after a prompt", drafts.len(), self.n, dr.k.min(VERIFY_ROWS - 1)))
+            Some(_) if self.n == 0 || drafts.len() > dr.k.min(self.checked - 1) => {
+                err(format!("{} drafts given after {} tokens: 1 to {} after a prompt", drafts.len(), self.n, dr.k.min(self.checked - 1)))
             }
             Some(_) => self.head_drafts(&dr, last, 1).and_then(|_| self.verify_drafts(&dr, last, drafts, None)),
         };

@@ -7260,7 +7260,16 @@ pub mod sizing {
         let ram = layer_items(&packs_alone, low.layers.len(), &Default::default()).1;
         // (a model not on this computer yet comes as its pre-packed repo, which holds its draft model: planned with it, the larger of the two plans)
         let draft_to_come = packed.is_none() && !a.has("no-draft") && levels::draft_repo(typed).is_some(); // (the one rule that says which downloads bring a draft model: src/levels.rs)
-        let draft = (lossy.draft > 0 && (draft_dir(a, packed).is_some() || draft_to_come)).then_some(lossy.draft);
+        let own = draft_dir(a, packed);
+        let draft = match own.as_deref().filter(|d| crate::cli::block_draft_kind(d)) {
+            // (a block draft model of a checkpoint of its own, by its description beside the model's, where the model's loader takes one: `OneGpu::blocks`)
+            Some(b) if crate::dynamic::split::one_gpu(&d).is_ok_and(|o| o.blocks) => {
+                let ctx = asked.unwrap_or(LOSSY_CTX).min(max_pos);
+                Some(crate::dynamic::block::planned_in(b, &d, &low, ctx, lossy.chunk, bits(layout)).map_err(refuse)?)
+            }
+            Some(_) => None,
+            None => (lossy.draft > 0 && (own.is_some() || draft_to_come)).then_some(lossy.draft),
+        };
         let (rings, per, groups) = ring_bytes(&low, lossy.chunk, asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX));
         let never = crate::dynamic::never_follows(a.has("exact-replies"));
         // (the model's own draft head, its matrices in the layouts the model's take at the level, as a save keeps them; a directory saved before saves kept it holds none)

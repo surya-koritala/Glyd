@@ -2668,7 +2668,14 @@ pub(crate) fn draft_dir(a: &Args, dir: Option<&Path>) -> Option<PathBuf> {
 /// Whether the draft model in `d` is a row's own draft kind, which its family's loader loads beside the model (Gemma 4's "-assistant": src/dynamic/split.rs
 /// `OneGpu::drafts`); else it is a model of any family the executor loads, drafting from a cache of its own (`dynamic::DraftModel`, `draft_model`).
 pub(crate) fn own_draft_kind(d: &Path) -> bool {
-    ModelConfig::load(d).is_ok_and(|c| c.model_type.ends_with("_assistant") || c.text_type.ends_with("_assistant"))
+    ModelConfig::load(d)
+        .is_ok_and(|c| c.model_type.ends_with("_assistant") || c.text_type.ends_with("_assistant") || crate::runtime::drafter::is_block_drafter(&c))
+}
+
+/// Whether the draft model in `d` guesses a block of tokens in one pass from what the served model leaves after some of its layers (`runtime::drafter`):
+/// loaded beside the model, as a row's own draft kind is, by the loaders that take one (`split::OneGpu::blocks`).
+pub(crate) fn block_draft_kind(d: &Path) -> bool {
+    ModelConfig::load(d).is_ok_and(|c| crate::runtime::drafter::is_block_drafter(&c))
 }
 
 /// The draft model in `d`, beside the model in `dir`, by its name: `--draft`'s directory, else the repo published beside the release that `dir` was packed from,
@@ -3495,15 +3502,26 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     }
     // (drafted where its loader takes a draft model and one is found: the big model checks every draft token, so the tokens are its own; greedy replies draft,
     // sampled ones step)
-    let draft = draft_dir(a, Some(dir))
-        .filter(|d| one.drafts && plan.draft > 0 && own_draft_kind(d))
-        .map(|d| (d, a.num("draft-tokens", 8usize).unwrap_or(8).clamp(1, plan.chunk - 1)));
+    let named = draft_dir(a, Some(dir));
+    let block = named.as_deref().filter(|d| block_draft_kind(d));
+    if let Some(d) = block.filter(|_| !one.blocks) {
+        return Err(Refusal::unsupported(
+            format!("{} guesses a block of tokens at once, and {name} has layers that are not run with such a draft model yet", drafter_said(a, d, dir)),
+            "Run without it: --no-draft",
+        ));
+    }
+    // (a block draft model's guesses a round: its whole block's, where no number is asked)
+    let most = block.and_then(|d| ModelConfig::load(d).ok()).and_then(|c| crate::runtime::drafter::guesses_of(&c)).unwrap_or(8);
+    let draft = named
+        .clone()
+        .filter(|d| (one.drafts || block.is_some()) && plan.draft > 0 && own_draft_kind(d))
+        .map(|d| (d, a.num("draft-tokens", most).unwrap_or(most).clamp(1, plan.chunk - 1)));
     // (a draft model of any family, where one is named or found beside the model and is not the row's own kind: the plan kept its memory)
     let other = draft_dir(a, Some(dir)).filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
     if let Some((d, k)) = &draft {
         let drafter = drafter_said(a, d, dir);
         ui.borrow_mut().line(&format!("Drafting with {drafter} ({k} tokens a round; --no-draft runs without it)."));
-    } else if let Some(left) = draft_left(a, dir).filter(|_| one.drafts) {
+    } else if let Some(left) = draft_left(a, dir).filter(|_| one.drafts || block.is_some()) {
         ui.borrow_mut().line(&left);
     }
     let store = ExpertStore::new();

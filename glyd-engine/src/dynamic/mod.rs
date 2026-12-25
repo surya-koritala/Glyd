@@ -2446,6 +2446,8 @@ pub struct Dyn {
     /// A verify pass's room (made at the first one), whether a pass is one, and the last chunk's (start, rows) where it was one (`rewind` goes back in it).
     verify: Option<Verify>,
     verifying: std::cell::Cell<bool>,
+    /// The most rows a verify pass of this engine takes: `VERIFY_ROWS`, or a block draft model's guesses and the token before them (`block::checked_rows`).
+    checked: usize,
     /// A block draft head's pass (`MtpFront::Block`, DSpark's): its rows see each other's keys (the compressed attention's window to the pass's last row).
     ahead: std::cell::Cell<bool>,
     /// Where Some: a draft head's experts of each of its blocks of experts in the pass being made (its layer, [rows, k]), as `trace_block` keeps them.
@@ -2853,7 +2855,7 @@ fn handed_over(d: &ModelDesc) -> Vec<(Slot, usize)> {
     slots.into_iter().map(|s| (s, d.widths[s as usize])).filter(|&(_, w)| w > 0).collect()
 }
 
-/// The most rows a verify pass takes (`Dyn::verify_rows`): a product of up to 8 rows runs the kernel a one-row step's does (the library's one m-tile product; the
+/// The most rows a verify pass takes (`Dyn::verify_rows`) but one of a block draft model's guesses (`block::checked_rows`): a product of up to 8 rows runs the kernel a one-row step's does (the library's one m-tile product; the
 /// tiered layout's step kernel to 8 rows), so each row's sums are a step's. Checked bit for bit on linnet only; the range worker refuses verify on other levels.
 pub const VERIFY_ROWS: usize = 8;
 
@@ -2950,10 +2952,12 @@ fn layer_kind(ops: &[Op]) -> prof::Kind {
 }
 
 /// What `Dyn::rewind` needs of a verify pass: the per-sequence states as they were before it (`states`' sizes), each linear-attention layer's b, a rows then its
-/// convolution's input rows (Mix's whole rows) of the pass (VERIFY_ROWS rows of each; None for another kind of layer or another stage's); each n-gram layer's
+/// convolution's input rows (Mix's whole rows) of the pass (`rows` rows of each; None for another kind of layer or another stage's); each n-gram layer's
 /// convolution's input rows (its gated value normed, `ngram`); each compressor's two products of the pass's rows (fp32 [rows, 2 W]: its pooling's input, Cp's;
 /// by its first state, `comp`); the pass's tokens (the n-gram embedding's last tokens are of them).
 struct Verify {
+    /// The most rows of a pass it has room for (`Dyn::checked`).
+    rows: usize,
     snap: Vec<Buf>,
     keep: Vec<Option<Buf>>,
     /// Each Kimi delta attention layer's inputs of a verify pass's rows, for `rewind` (`kda_room`): the convolution's input rows, then the forget gate's
@@ -2972,21 +2976,21 @@ struct VerifySizes {
     comp: Vec<Option<usize>>,
 }
 
-/// Those of a stage of `d` that holds the layers `mine`.
-fn verify_sizes(d: &ModelDesc, mine: std::ops::Range<usize>) -> VerifySizes {
+/// Those of a stage of `d` that holds the layers `mine`, for passes of up to `rows` rows.
+fn verify_sizes(d: &ModelDesc, mine: std::ops::Range<usize>, rows: usize) -> VerifySizes {
     let of = |f: &dyn Fn(&[Op]) -> Option<usize>| d.layers.iter().enumerate().map(|(l, ops)| f(ops).filter(|_| mine.contains(&l))).collect::<Vec<_>>();
     let ba = d.width(Slot::Ba);
-    // (each of this stage's compressors: VERIFY_ROWS rows of its two products, fp32 [2 W] a row, W its windows' width)
+    // (each of this stage's compressors: `rows` rows of its two products, fp32 [2 W] a row, W its windows' width)
     let mut comp = vec![None; d.states.len()];
     for op in d.layers[mine.clone()].iter().flatten() {
         if let Op::Compress { d: w, overlap, state, .. } = *op {
-            comp[state] = Some(VERIFY_ROWS * 2 * (1 + overlap as usize) * w * 4);
+            comp[state] = Some(rows * 2 * (1 + overlap as usize) * w * 4);
         }
     }
     VerifySizes {
-        keep: of(&|ops| ops.iter().find_map(|op| if let Op::GdnConv { row, .. } = op { Some(VERIFY_ROWS * (ba + *row) * 2) } else { None })),
-        kda: of(&|ops| kda_room(ops).map(|(row, heads)| VERIFY_ROWS * (row + heads * 128 + heads) * 2)),
-        ngram: of(&|ops| ops.iter().any(|op| matches!(op, Op::NgramAdd(x) if x.conv.is_some())).then(|| VERIFY_ROWS * d.width(Slot::M) * 2)),
+        keep: of(&|ops| ops.iter().find_map(|op| if let Op::GdnConv { row, .. } = op { Some(rows * (ba + *row) * 2) } else { None })),
+        kda: of(&|ops| kda_room(ops).map(|(row, heads)| rows * (row + heads * 128 + heads) * 2)),
+        ngram: of(&|ops| ops.iter().any(|op| matches!(op, Op::NgramAdd(x) if x.conv.is_some())).then(|| rows * d.width(Slot::M) * 2)),
         comp,
     }
 }
@@ -3006,7 +3010,7 @@ pub(crate) fn guess_room(d: &ModelDesc) -> u64 {
     if d.states.is_empty() || unverifiable_op(d).is_some() {
         return 0;
     }
-    verify_sizes(d, 0..d.layers.len()).bytes(d) as u64
+    verify_sizes(d, 0..d.layers.len(), VERIFY_ROWS).bytes(d) as u64
 }
 
 /// The slots `Dyn::trace_ops` records after each operation: the blocks' input and output, the residual's streams and the mixers' and gated residuals' own.
@@ -3350,6 +3354,11 @@ impl Dyn {
             (None, None) => choose_layout(o.layout, dev.cc_pair(), dev.total_mem as u64, matrix_bytes, other).0,
         };
         let ch = o.chunk.max(1);
+        // (a draft head's guesses, no more than one pass checks)
+        let draft = draft.map(|x| match x.desc.first {
+            Op::MtpIn { .. } => DraftSpec { k: x.k.min(block::checked_rows(&d, &x.desc) - 1), ..x },
+            _ => x,
+        });
         let rows_out = draft.as_ref().map_or(1, |x| x.k + 1);
         if rows_out > ch {
             return err(format!("{} draft tokens a round: the chunk ({ch}) must hold them and the last token", rows_out - 1));
@@ -3411,7 +3420,7 @@ impl Dyn {
                 // (a block draft model's logits: a row each of its guesses)
                 let out = flash.map_or(1, |(block, _, first, _)| block - first);
                 let p = load_part(x.dir, hd, layout, threads, ch, out, Some(&want), x.experts.unwrap_or(none), &Placing::default(), &[], &dev)?;
-                Some(Draft { p, k: x.k.min(VERIFY_ROWS - 1), pos: Buf::zeroed(8)?, head: Some(HeadState::default()) })
+                Some(Draft { p, k: x.k, pos: Buf::zeroed(8)?, head: Some(HeadState::default()) })
             }
             Some(x) => Some(Draft {
                 p: load_part(x.dir, x.desc, Layout::Int6, threads, 1, 1, None, x.experts.unwrap_or(&|_, _| Ok(Vec::new())), &Placing::default(), &[], &dev)?,
@@ -3627,6 +3636,7 @@ impl Dyn {
         let skinny = crate::skinny::SkinnyKern::load(&dev)?;
         let ch = o.chunk.max(1);
         let rows_out = draft.as_ref().map_or(1, |x| x.k + 1);
+        let checked = draft.as_ref().filter(|x| x.head.is_some()).map_or(VERIFY_ROWS, |x| VERIFY_ROWS.max(x.k + 1));
         let ctx = o.ctx.div_ceil(16) * 16;
         let d = &big.d;
         let ops = || d.layers[stage.layers.0..stage.layers.1].iter().flatten();
@@ -3953,6 +3963,7 @@ impl Dyn {
             mla,
             verify: None,
             verifying: std::cell::Cell::new(false),
+            checked,
             ahead: std::cell::Cell::new(false),
             head_routes: std::cell::RefCell::new(None),
             pending: None,
@@ -4733,7 +4744,7 @@ impl Dyn {
                     let k = self.verify.as_ref().and_then(|v| v.keep[l].as_ref()).ok_or_else(|| Error(format!("layer {l}: no room kept for a verify pass")))?;
                     let ba = p.d.width(Slot::Ba);
                     copy_d2d_async(k.ptr, p.slot(Slot::Ba), n * ba * 2, s)?;
-                    copy_d2d_async(k.ptr + (VERIFY_ROWS * ba * 2) as u64, p.slot(Slot::Mix), n * row * 2, s)?;
+                    copy_d2d_async(k.ptr + (self.checked * ba * 2) as u64, p.slot(Slot::Mix), n * row * 2, s)?;
                 }
                 let (x, y) = (p.slot(Slot::Mix) + self.rows_before(row), p.slot(Slot::Xc) + self.rows_before(cd));
                 self.k35.conv(s, x, row as i32, p.small[w].ptr, self.state(state), y, n as i32, cd as i32)?;
@@ -4956,8 +4967,8 @@ impl Dyn {
                     // (a verify pass: the gates' product rows kept for `rewind`, after the convolution's input)
                     let k = self.verify.as_ref().and_then(|v| v.kda[l].as_ref()).ok_or_else(|| Error(format!("layer {l}: no room kept for a verify pass")))?;
                     let row = kda_room(&p.d.layers[l]).map_or(0, |r| r.0);
-                    copy_d2d_async(k.ptr + (VERIFY_ROWS * row * 2) as u64, p.slot(Slot::Qo), n * heads * 128 * 2, s)?;
-                    copy_d2d_async(k.ptr + (VERIFY_ROWS * (row + heads * 128) * 2) as u64, bb, n * heads * 2, s)?;
+                    copy_d2d_async(k.ptr + (self.checked * row * 2) as u64, p.slot(Slot::Qo), n * heads * 128 * 2, s)?;
+                    copy_d2d_async(k.ptr + (self.checked * (row + heads * 128) * 2) as u64, bb, n * heads * 2, s)?;
                 }
                 // (a verify pass's rows one after another, as steps)
                 self.kglm.delta(
@@ -5840,8 +5851,8 @@ impl Dyn {
         self.prof_pass((n == 1) as usize, if n == 1 { 0 } else { n })
     }
 
-    /// A verify pass (drafted tokens checked, docs/range-worker.md): `stage_rows` on 1 to VERIFY_ROWS rows, each row as a decode step runs it (the delta rule one row
-    /// after another, the decode step's attention, products of at most 8 rows), so each row's outputs are the step's at its position, bit for bit; and what `rewind`
+    /// A verify pass (drafted tokens checked, docs/range-worker.md): `stage_rows` on 1 to `checked` rows, each row as a decode step runs it (the delta rule one row
+    /// after another, the decode step's attention, products of few rows), so each row's outputs are the step's at its position, bit for bit; and what `rewind`
     /// needs kept (the states before the pass, each linear-attention layer's inputs). One row is a plain step (the graph): `rewind` keeps it. A description
     /// with no operation `unverifiable_op` names.
     pub fn verify_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
@@ -5853,8 +5864,8 @@ impl Dyn {
                 rows::op_name(op)
             ));
         }
-        if n == 0 || n > VERIFY_ROWS {
-            return err(format!("a verify pass of {n} rows: 1 to {VERIFY_ROWS}"));
+        if n == 0 || n > self.checked {
+            return err(format!("a verify pass of {n} rows: 1 to {}", self.checked));
         }
         // (experts whose block holds every expert on the GPU run each row as a step; the expert cache's misses are the host's, whose sums are not a step's)
         if let Some(b) = self.big.moe.iter().position(|b| b.resident().is_none()) {
@@ -5911,7 +5922,7 @@ impl Dyn {
             let (p, s) = (&self.big, self.dev.stream);
             let v = self.verify.as_ref().ok_or_else(|| Error("no room for a verify pass".into()))?;
             let ba = p.d.width(Slot::Ba);
-            // SAFETY: live buffers of the engine (the kept rows: VERIFY_ROWS of each, `keep` of them read); the stream orders the copies and the kernels.
+            // SAFETY: live buffers of the engine (the kept rows: `v.rows` of each, `keep` of them read); the stream orders the copies and the kernels.
             unsafe {
                 for (b, o) in self.states.iter().zip(&v.snap) {
                     copy_d2d_async(b.ptr, o.ptr, b.bytes, s)?;
@@ -5922,7 +5933,7 @@ impl Dyn {
                         match *op {
                             Op::GdnConv { w, state, cd, row } => self.k35.conv(
                                 s,
-                                k.ptr + (VERIFY_ROWS * ba * 2) as u64,
+                                k.ptr + (v.rows * ba * 2) as u64,
                                 row as i32,
                                 p.small[w].ptr,
                                 self.states[state].ptr,
@@ -5962,10 +5973,10 @@ impl Dyn {
                                 s,
                                 false,
                                 p.slot(Slot::Xc),
-                                k.ptr + (VERIFY_ROWS * row * 2) as u64,
+                                k.ptr + (v.rows * row * 2) as u64,
                                 p.small[dt_bias].ptr,
                                 p.small[a_log].ptr,
-                                k.ptr + (VERIFY_ROWS * (row + heads * 128) * 2) as u64,
+                                k.ptr + (v.rows * (row + heads * 128) * 2) as u64,
                                 self.states[state].ptr,
                                 p.slot(Slot::Core),
                                 keep as i32,
@@ -6045,15 +6056,15 @@ impl Dyn {
     }
 
     fn verify_room(&self) -> Result<Verify> {
-        let z = verify_sizes(&self.big.d, self.stage.layers.0..self.stage.layers.1);
+        let z = verify_sizes(&self.big.d, self.stage.layers.0..self.stage.layers.1, self.checked);
         let made = |v: Vec<Option<usize>>| v.into_iter().map(|b| b.map(Buf::new).transpose()).collect::<Result<Vec<_>>>();
         let snap = Buf::zeroed_parts(&self.states.iter().map(|b| b.bytes).collect::<Vec<_>>())?;
-        Ok(Verify { snap, keep: made(z.keep)?, kda: made(z.kda)?, ngram: made(z.ngram)?, comp: made(z.comp)?, tokens: Vec::new() })
+        Ok(Verify { rows: self.checked, snap, keep: made(z.keep)?, kda: made(z.kda)?, ngram: made(z.ngram)?, comp: made(z.comp)?, tokens: Vec::new() })
     }
 
     /// The decode attention parts of a verify pass's rows.
     fn verify_part(&self) -> Result<Buf> {
-        Buf::new(rows::StepRoom::parts(self.big.d.heads(), VERIFY_ROWS))
+        Buf::new(rows::StepRoom::parts(self.big.d.heads(), self.checked))
     }
 
     /// The bytes of `make_guess_room`'s room that the plan counts (`guess_room`).

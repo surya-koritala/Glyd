@@ -8,7 +8,7 @@
 
 use super::attn::AttnOp;
 use super::lower::{item, role, Shape};
-use super::{copy_d2h_async, Draft, Dyn, ModelDesc, MtpFront, NormW, Op, Pairs, Ring, Rope, Slot, SmallForm, SLOTS};
+use super::{copy_d2h_async, Draft, Dyn, ModelDesc, MtpFront, NormW, Op, Pairs, Ring, Rope, Slot, SmallForm, EXACT_ROWS, SLOTS, VERIFY_ROWS};
 use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Error, Result};
 use crate::kern::block_draft::{conv_refused, pairs_refused, KernBlockDraft};
@@ -309,6 +309,45 @@ pub(super) fn front(h: &ModelDesc) -> Option<(usize, u32, usize, Option<Pairs>)>
         Op::MtpIn { front: MtpFront::Flash { block, noise, fill, pairs }, .. } => Some((block, noise, fill as usize, pairs)),
         _ => None,
     }
+}
+
+/// The most rows of a pass that checks the guesses of the draft head `h` on the model `d`, each row the bits of its own step: `VERIFY_ROWS`, or as many as a
+/// block drafter's block has, up to `EXACT_ROWS`. More than `VERIFY_ROWS` only where every operation of `d`'s layers has them so: its experts' few-row kernels and
+/// the residual streams' take eight rows, and the picks of a compressed attention are made for as many.
+pub(super) fn checked_rows(d: &ModelDesc, h: &ModelDesc) -> usize {
+    let eight =
+        |op: &Op| matches!(op, Op::Moe(_) | Op::Compress { .. } | Op::IdxPick(_) | Op::NgramAdd(_) | Op::NgramRows(_) | Op::DepthMix(_)) || d.streams() > 1;
+    match front(h) {
+        Some((block, ..)) if !d.layers.iter().flatten().any(eight) => block.clamp(VERIFY_ROWS, EXACT_ROWS),
+        _ => VERIFY_ROWS,
+    }
+}
+
+/// The GPU bytes the block drafter `h` (`lower`) takes beside a model, for one sequence of `ctx` tokens and passes of `chunk` rows, its matrices at `bits` a
+/// weight: those, its keys and values, its passes' rows, the rows the model's taps keep for its context (`taps`), and the logits of its block and of the pass
+/// that checks it. A bound: `SMALL` for its norms, its rotary tables and a check pass's partial sums.
+fn planned(h: &ModelDesc, ctx: usize, chunk: usize, bits: f64) -> u64 {
+    const SMALL: usize = 48 << 20;
+    let Some((block, _, _, pairs)) = front(h) else { return 0 };
+    // (the tables of pairs are held as they are: `Dyn::flash_drafts`)
+    let whole = |i: usize| pairs.is_some_and(|p| i == p.before || i == p.after);
+    let weights: f64 = h.mats.iter().enumerate().map(|(i, m)| (m.rows * m.cols) as f64 * if whole(i) { 16.0 } else { bits } / 8.0).sum();
+    let kv: usize = h.rings.iter().map(|r| r.rows(ctx, chunk) * r.token_bytes()).sum();
+    let rows = (h.widths.iter().sum::<usize>() + h.width(Slot::Hid)) * chunk * 2;
+    weights as u64 + (kv + rows + super::LogitRows::bytes_of(h.vocab, block) + super::LogitRows::bytes_of(h.vocab, EXACT_ROWS) + SMALL) as u64
+}
+
+/// `planned` of the drafter in `dir` for the model described by `kinds` and lowered to `low`. Refused in words where the engine does not draft with it there.
+pub(crate) fn planned_in(
+    dir: &std::path::Path,
+    kinds: &crate::runtime::describe::Described,
+    low: &ModelDesc,
+    ctx: usize,
+    chunk: usize,
+    bits: f64,
+) -> Result<u64> {
+    let target = crate::runtime::drafter::Target { hidden: low.hidden, vocab: kinds.desc.vocab, layers: low.layers.len() };
+    Ok(planned(&lower(&crate::runtime::drafter::drafter_in(dir, target)?, low)?, ctx, chunk, bits))
 }
 
 /// A block drafter's kernels, and the room its choice among pairs takes: each guessing row's `TOPK` largest logits and their tokens, and its candidates' scores.

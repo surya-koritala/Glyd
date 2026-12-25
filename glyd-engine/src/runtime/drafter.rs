@@ -63,6 +63,14 @@ pub fn is_block_drafter(c: &ModelConfig) -> bool {
     CLASSES.contains(&c.arch.as_str())
 }
 
+/// The guesses a block of the drafter whose config is `c` makes, where the config says its block: every row's, or every row's after the first, which holds
+/// the last token chosen (`sample_from_anchor`). What a run asks a round for where none is asked; `describe_drafter` refuses what the config does not say.
+pub fn guesses_of(c: &ModelConfig) -> Option<usize> {
+    let said = |n: &str| c.text.get("dflash_config").and_then(|f| f.get(n)).or(c.text.get(n)).filter(|v| !v.is_null());
+    let block = said("block_size")?.as_u64()? as usize;
+    Some(block - (block > 0 && !said("sample_from_anchor").and_then(Value::as_bool).unwrap_or(false)) as usize)
+}
+
 /// The description of the drafter in `dir`, for the model `target`, from its config and its checkpoint's headers: every tensor it reads is there, at the
 /// shape the config makes.
 pub fn drafter_in(dir: &std::path::Path, target: Target) -> Result<Drafter> {
