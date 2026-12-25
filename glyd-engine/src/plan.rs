@@ -1796,6 +1796,10 @@ pub const LOSSY_CHUNK: usize = 2048;
 /// wait (`Together::pays`). Of a sequence alone a pass has a chunk at most, as elsewhere.
 pub const PASS_ROWS: usize = 8192;
 
+/// The rows such a pass may have, the most first: half as many where the room for all of them would take more of the conversations' memory than it may (`sizing::costs_little`), as where the weights leave
+/// little beside themselves. That still holds two long prompts' chunks, or three prompts of a thousand tokens.
+pub const PASSES: [usize; 2] = [PASS_ROWS, PASS_ROWS / 2];
+
 /// The prompt tokens that take a whole Hopper GPU as long as what a pass takes whatever its tokens, until the passes that ran say it (`ahead::Ahead::fixed`): on an H100, passes of one, two and four prompts
 /// of about 1,100 tokens lie on a line whose tokens take the time of its fixed part at about a thousand.
 pub const PASS_FIXED: usize = 1024;
@@ -2777,7 +2781,7 @@ pub struct LoadPlan {
     pub users: usize,
     /// Prompt tokens a pass takes at a time.
     pub chunk: usize,
-    /// The rows a pass has room for where it may hold several whole prompts, each at most a `chunk` of it (`PASS_ROWS`); 0: a pass is a chunk.
+    /// The rows a pass has room for where it may hold several whole prompts, each at most a `chunk` of it (one of `PASSES`); 0: a pass is a chunk.
     pub pass: usize,
     /// All the weights as loaded, wherever they go, and what they are in bf16.
     pub weights: u64,
@@ -6683,10 +6687,14 @@ pub mod sizing {
         // (the room of passes that hold several whole prompts, where its GPU's do and the conversations lose little for it: `several_on`)
         if several_on(a, &fit, Some(t)) {
             let mut n = dense_needs(cfg, row.name, layout, users, cublas, false, served, (asked.unwrap_or(CTX_WANT), !a.has("no-draft")));
-            let more = work(cfg, crate::plan::PASS_ROWS, cublas).saturating_sub(work(cfg, fit.chunk, cublas));
-            n.chunks = n.chunks.iter().filter(|c| c.0 == fit.chunk).map(|&(c, w)| (c, w + more)).collect();
-            if let Some(w) = one_gpu(&n, free, asked, &t.name).ok().filter(|w| costs_little(w, &fit)) {
-                fit = LoadPlan { pass: crate::plan::PASS_ROWS, ..w };
+            let chunks: Vec<(usize, u64)> = n.chunks.iter().filter(|c| c.0 == fit.chunk).copied().collect();
+            for pass in crate::plan::PASSES {
+                let more = work(cfg, pass, cublas).saturating_sub(work(cfg, fit.chunk, cublas));
+                n.chunks = chunks.iter().map(|&(c, w)| (c, w + more)).collect();
+                if let Some(w) = one_gpu(&n, free, asked, &t.name).ok().filter(|w| costs_little(w, &fit)) {
+                    fit = LoadPlan { pass, ..w };
+                    break;
+                }
             }
         }
         calibrated(&mut fit, t.free, extra);
@@ -6998,9 +7006,9 @@ pub mod sizing {
         /// The token embedding, where it is one of those tables and its loader can hold it on the GPU instead (`split::OneGpu::embeds`): its bytes as stored, among `tables`, and what the GPU
         /// takes for it (`with_embedding`).
         pub embed: Option<Embedding>,
-        /// What passes of `PASS_ROWS` rows take more of the GPU than those of a chunk: the model, and beside it a draft head whose guesses ride in a server's steps. None: its description has an operation whose
+        /// What passes of each of `PASSES` rows take more of the GPU than those of a chunk: the model, and beside it a draft head whose guesses ride in a server's steps. None: its description has an operation whose
         /// prompts share no longer pass (`dynamic::longer_pass`).
-        pub longer: Option<(u64, u64)>,
+        pub longer: Option<[(u64, u64); 2]>,
         /// Those bytes where its needs are to count them (`pass_for_several`), else 0.
         pub wider: u64,
     }
@@ -7539,7 +7547,10 @@ pub mod sizing {
         // layers leave of the weights, the embedding, the head and the final norm, not the weights less the places' bytes of every expert)
         let rest = weights.saturating_sub(whole.iter().sum());
         let experts = experts.map(|x| x.map(|k| if lossless { CacheOf { base: rest, ..k } } else { k }));
-        let longer_head = head.as_ref().and_then(|h| h.as_ref().ok()?.room.as_ref()).map_or(0, |r| r.longer(lossy.chunk, crate::plan::PASS_ROWS));
+        // (the head that guesses for several users: the model's own or a block draft model's, or else the draft model that reads the model's keys)
+        let guesses = head.as_ref().or(beside.as_ref());
+        let guesses = guesses.and_then(|h| h.as_ref().ok()?.room.as_ref());
+        let longer_head = crate::plan::PASSES.map(|pass| guesses.map_or(0, |r| r.longer(lossy.chunk, pass)));
         Ok(LevelOf {
             kind: lossy.kind,
             row,
@@ -7714,7 +7725,7 @@ pub mod sizing {
     }
 
     /// `LevelOf::longer` of the model `d`, lowered to `low`, whose prompts are read in chunks of `chunk`; `head`: its draft head's.
-    fn pass_more(d: &crate::runtime::describe::Described, low: &crate::dynamic::ModelDesc, chunk: usize, head: u64) -> Option<(u64, u64)> {
+    fn pass_more(d: &crate::runtime::describe::Described, low: &crate::dynamic::ModelDesc, chunk: usize, head: [u64; 2]) -> Option<[(u64, u64); 2]> {
         use crate::runtime::kinds::{Body, Ffn};
         let mut moe = Vec::new();
         for (blk, roles) in d.desc.blocks.iter().zip(&d.blocks) {
@@ -7737,16 +7748,21 @@ pub mod sizing {
                 moe.push(row);
             }
         }
-        Some((crate::dynamic::longer_pass(low, &moe, chunk, crate::plan::PASS_ROWS)?, head))
+        let [most, half] = crate::plan::PASSES.map(|pass| crate::dynamic::longer_pass(low, &moe, chunk, pass));
+        Some([(most?, head[0]), (half?, head[1])])
+    }
+
+    /// Whether the plan `p` has the whole model on one GPU: no stages, no layers across GPUs, and none of its matrices in the computer's memory.
+    fn whole_on_one(p: &LoadPlan) -> bool {
+        p.experts.is_none() && p.spread.as_ref().is_none_or(|s| s.devices.len() <= 1 && s.cuts.is_empty() && s.dense == 0 && !s.across)
     }
 
     /// Whether the passes of the plan `p` on the GPU `t` hold several whole prompts where they have the room (`ModelStep::pass_fixed`): a server's of more users than one, whose whole model is on a GPU of a
     /// class that was measured, a whole Hopper GPU. Not where every reply is to be the reply alone, nor for two models that share the GPU, nor in 12-bit pages, nor for an input read both ways.
     fn several_on(a: &Args, p: &LoadPlan, t: Option<&Target>) -> bool {
         let hopper = t.is_some_and(|t| t.cc == (9, 0) && t.total >= 64 << 30);
-        let whole = p.experts.is_none() && p.spread.as_ref().is_none_or(|s| s.devices.len() <= 1 && s.cuts.is_empty() && s.dense == 0 && !s.across);
         let writes = crate::runtime::context::Context::current().embedding.get().is_none();
-        hopper && whole && writes && served(a) && p.users > 1 && p.draft == 0 && !p.kv12 && !a.has("exact-replies") && !a.has("with")
+        hopper && whole_on_one(p) && writes && served(a) && p.users > 1 && p.draft == 0 && !p.kv12 && !a.has("exact-replies") && !a.has("with")
     }
 
     /// Whether the plan `w`, with a room that `p` has not, takes little for it that a reply needs more: as many users, a draft head's guesses as before, `p`'s context or at least the one a plan keeps before it
@@ -7754,25 +7770,25 @@ pub mod sizing {
     fn costs_little(w: &LoadPlan, p: &LoadPlan) -> bool {
         let guesses = |x: &LoadPlan| x.head.held().map(|h| h.places);
         w.users >= p.users
-            && w.experts.is_none()
-            && w.spread.is_none()
+            && whole_on_one(w)
             && guesses(w) == guesses(p)
             && (w.context >= p.context || w.context >= crate::plan::PREFERRED_CTX)
             && p.kv.saturating_sub(w.kv) <= p.kv / crate::dynamic::GUESS_SHARE as u64
     }
 
-    /// The plan `p` of the level `lv` with room for passes of several whole prompts (`PASS_ROWS`), where its passes hold them (`several_on`) and the room costs its conversations little (`costs_little`). Else
+    /// The plan `p` of the level `lv` with room for passes of several whole prompts (the most of `PASSES` that fits), where its passes hold them (`several_on`) and the room costs its conversations little (`costs_little`). Else
     /// `p` as it is. `plan` makes the plan of a level's needs.
     fn pass_for_several(a: &Args, mut lv: LevelOf, p: LoadPlan, devs: &[Target], plan: impl Fn(&LevelOf) -> Done<LoadPlan>) -> (LevelOf, LoadPlan) {
         if !several_on(a, &p, devs.iter().max_by_key(|t| t.free)) {
             return (lv, p);
         }
-        let Some((model, head)) = lv.longer else { return (lv, p) };
-        lv.wider = model + if p.head.held().is_some() { head } else { 0 };
-        match plan(&lv).ok().filter(|w| costs_little(w, &p)) {
-            Some(w) => (lv, LoadPlan { pass: crate::plan::PASS_ROWS, ..w }),
-            None => (LevelOf { wider: 0, ..lv }, p),
+        for ((model, head), pass) in lv.longer.into_iter().flatten().zip(crate::plan::PASSES) {
+            lv.wider = model + if p.head.held().is_some() { head } else { 0 };
+            if let Some(w) = plan(&lv).ok().filter(|w| costs_little(w, &p)) {
+                return (lv, LoadPlan { pass, ..w });
+            }
         }
+        (LevelOf { wider: 0, ..lv }, p)
     }
 
     /// Under `--load-mode lock` (#970), the computer's memory the plan `p` of the model `name` takes with the tables it reads by rows locked there: those, the
@@ -9659,14 +9675,32 @@ pub mod sizing {
         let users = users_asked(a)?;
         let mut first = None;
         for ctx in tries {
-            match size_dynamic_at(a, name, table, dir, c, row, devs, host, reach, ctx, users) {
-                Ok(p) => return Ok(head_not_here(a, c, p)),
+            let plan = |wider: u64| size_dynamic_at(a, name, table, dir, c, row, devs, host, reach, ctx, users, wider);
+            match plan(0) {
+                Ok(p) => return Ok(head_not_here(a, c, several_dynamic(a, name, c, devs, p, plan)?)),
                 Err(r) => {
                     first.get_or_insert(r);
                 }
             }
         }
         Err(first.expect("a context was tried"))
+    }
+
+    /// The dynamic route's plan `p` of the model `c` with room for passes of several whole prompts, as `pass_for_several` gives a level's: `plan` makes the plan whose engine works in so many bytes more. Each
+    /// prompt is read in chunks of `DYN_CHUNK` as before, those of several users in one pass. Not at the hummingbird level, whose experts' own buffers `ExpertRow` does not count.
+    fn several_dynamic(a: &Args, name: &str, c: &ModelConfig, devs: &[Target], p: LoadPlan, plan: impl Fn(u64) -> Done<LoadPlan>) -> Done<LoadPlan> {
+        let on = p.spread.as_ref().and_then(|s| s.devices.first()).and_then(|d| devs.iter().find(|t| t.ordinal == *d));
+        if p.level == "hummingbird" || !several_on(a, &p, on) {
+            return Ok(p);
+        }
+        let d = crate::runtime::describe::describe_config(c).map_err(cannot)?;
+        let more = pass_more(&d, &lowered(name, c, p.context + DYN_CHUNK + 16)?, DYN_CHUNK, [0; 2]);
+        for ((more, _), pass) in more.into_iter().flatten().zip(crate::plan::PASSES) {
+            if let Some(w) = plan(more).ok().filter(|w| costs_little(w, &p)) {
+                return Ok(LoadPlan { pass, ..w });
+            }
+        }
+        Ok(p)
     }
 
     /// The dynamic route's plan `p` of the model `c`, which says that the model's own draft head is left out where a server would have one follow its sequences: this route's loaders load the release's
@@ -9707,12 +9741,14 @@ pub mod sizing {
         reach: &dyn Fn(&[i32]) -> bool,
         ctx: usize,
         users: usize,
+        wider: u64,
     ) -> Done<LoadPlan> {
         // (the sequences' keys, values and states: the description's lowered as the loader lowers it, at the context, for the users)
         let low = lowered(name, c, ctx + DYN_CHUNK + 16)?;
         let bf16 = Some(crate::dynamic::SeqRoom::of(&low, ctx, DYN_CHUNK));
-        let held =
-            |seq: Option<crate::dynamic::SeqRoom>, pages: bool| size_dynamic_held(a, name, table, dir, c, row, devs, host, reach, ctx, users, &low, seq, pages);
+        let held = |seq: Option<crate::dynamic::SeqRoom>, pages: bool| {
+            size_dynamic_held(a, name, table, dir, c, row, devs, host, reach, ctx, users, wider, &low, seq, pages)
+        };
         let Some(t) = (if twelve_pages(a) { crate::dynamic::SeqRoom::pages(&low, ctx, DYN_CHUNK) } else { None }) else {
             return held(bf16, false).map(|p| with_notes(a, p, &low, &[]));
         };
@@ -9962,7 +9998,7 @@ pub mod sizing {
         (hb, if hb.is_some() { "hummingbird" } else { "penguin" })
     }
 
-    /// `size_dynamic_at` with the sequences' rule `seq` of the lowered description `low`, its keys and values in 12-bit pages where `pages` (a server's pools with
+    /// `size_dynamic_at` (`wider`: the bytes its engine works in beside what a pass of one chunk takes) with the sequences' rule `seq` of the lowered description `low`, its keys and values in 12-bit pages where `pages` (a server's pools with
     /// the whole model on one GPU, else refused: elsewhere each part holds one sequence in rings of its own, in bf16).
     #[allow(clippy::too_many_arguments)]
     fn size_dynamic_held(
@@ -9977,6 +10013,7 @@ pub mod sizing {
         reach: &dyn Fn(&[i32]) -> bool,
         ctx: usize,
         users: usize,
+        wider: u64,
         low: &crate::dynamic::ModelDesc,
         seq: Option<crate::dynamic::SeqRoom>,
         pages: bool,
@@ -9990,7 +10027,7 @@ pub mod sizing {
         let work_users = if served(a) && seq.is_some() { users } else { 1 };
         let steps = crate::dynamic::StepRoom::of(low, DYN_CHUNK).of_server(served(a)).scan_on(devs.iter().map(|t| t.cc), a.has("exact-replies"));
         let lookup = served(a) && !a.has("no-draft");
-        let work_for = |k: usize| crate::plan::work_with(crate::plan::dynamic_work_for(k, ctx), &steps, k, lookup, ctx, pages);
+        let work_for = |k: usize| crate::plan::work_with(crate::plan::dynamic_work_for(k, ctx), &steps, k, lookup, ctx, pages) + wider;
         let room_on = |free: u64| crate::plan::room_of(free).saturating_sub(work_for(work_users));
         let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, room_on(t.free))).collect();
         let hbm = hbm_of(devs);

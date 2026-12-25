@@ -1461,26 +1461,26 @@ impl ExpertRow {
 }
 
 /// The GPU memory that passes of `pass` rows take more than those of `chunk` rows, for a model of the description `d` and the blocks of experts `moe`, beside what grows with a step's rows that decode
-/// (`StepRoom`). None: an operation of it takes a room for each row that grows with the context (an indexer's picks and masks, a window that keeps the prompt) or is not counted (DeepSeek-V4's
+/// (`StepRoom`). None: an operation of it takes a room for each row that grows with the context (an indexer's masks, a window that keeps the prompt) or is not counted (weighted picks, DeepSeek-V4's
 /// compressed attention), so that a long pass would cost its conversations their room.
 pub(crate) fn longer_pass(d: &super::ModelDesc, moe: &[ExpertRow], chunk: usize, pass: usize) -> Option<u64> {
     if d.v4.is_some() || super::keeps_prompt(d) {
         return None;
     }
-    // (the positions, the ids, the lists of the rows, a picture's rows beside)
+    // (the positions, the ids, the lists of the rows, a picture's rows beside; and the larger partial sums of the library's prompt products (`Dyn`'s workspace), which grow with the rows for every matrix that
+    // the product of many rows does not read: an expert's, a shared expert's, a lossless one. Nothing else counts those)
     let mut row = 4096 + 8 * d.hidden;
-    let (mut mla, mut delta) = (0, 0);
+    let (mut mla, mut delta, mut pick) = (0, 0, 0);
     for op in d.layers.iter().flatten() {
         match op {
-            super::Op::IdxPick(_) => return None,
-            super::Op::Attn(a) if a.picked => return None,
+            super::Op::IdxPick(x) => pick = pick.max(super::picked::PickRun::row_bytes(x)?),
             super::Op::Mla(a) => mla = mla.max(super::mla::MlaRun::row_bytes(a)?),
             // (`GdnWs`)
             super::Op::GdnDelta { nk, nv, .. } => delta = delta.max(392 * nv + 512 * nk),
             _ => {}
         }
     }
-    row += mla + delta + moe.iter().map(ExpertRow::bytes).max().unwrap_or(0);
+    row += mla + delta + pick + moe.iter().map(ExpertRow::bytes).max().unwrap_or(0);
     let steps = |rows: usize| StepRoom::of(d, rows).chunk + super::score::most_bytes(d.vocab, d.hidden, rows) as u64;
     Some(steps(pass).saturating_sub(steps(chunk)) + (pass.saturating_sub(chunk) * row) as u64)
 }

@@ -120,6 +120,17 @@ pub(super) struct PickRun {
 }
 
 impl PickRun {
+    /// The picked tokens a row has room for: those of the entries it keeps, and of the open one after them.
+    fn picked(x: &IdxPick) -> usize {
+        x.top_k * x.ratio + x.ratio - 1
+    }
+
+    /// The bytes one more row of a pass takes of the picks' room for the pick `x`: its picked tokens and their count, whatever the context is, for the scores are made `SCORED` rows at a time. None: a pick
+    /// that this room does not hold (a weighted one's), or whose masks grow with the context (`KeptRun`).
+    pub(super) fn row_bytes(x: &IdxPick) -> Option<usize> {
+        (!x.weighted && !KeptRun::takes(x)).then(|| 4 * PickRun::picked(x) + 4)
+    }
+
     /// The room of the description's unweighted picks for chunks of `ch` rows (None: it has none).
     pub(super) fn new(d: &ModelDesc, ch: usize) -> Result<Option<PickRun>> {
         let picks: Vec<&IdxPick> = d
@@ -133,7 +144,7 @@ impl PickRun {
         if picks.iter().any(|x| x.ratio != first.ratio || x.top_k != first.top_k || x.heads != first.heads || !x.expand || !x.tail) {
             return err("unweighted indexers of other pools or picks in one model: not an operation of this executor");
         }
-        let (emax, sk) = (d.max_pos / first.ratio + 1, first.top_k * first.ratio + first.ratio - 1);
+        let (emax, sk) = (d.max_pos / first.ratio + 1, PickRun::picked(first));
         let ones = Buf::new(first.heads * 2)?;
         ones.write(0, &vec![0x3f80u16; first.heads])?;
         let scored = ch.min(SCORED);
@@ -951,6 +962,26 @@ impl Dyn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row of a longer pass takes its picked tokens and their count, at any context; a weighted pick has another room, and one that writes masks takes more the longer the context.
+    #[test]
+    fn a_rows_picks_take_the_same_room_at_any_context() {
+        let pools = IdxPick {
+            heads: 4,
+            ratio: 4,
+            top_k: 512,
+            expand: true,
+            tail: true,
+            wscale: 1.0,
+            score: super::super::IdxScore::F32 { dim: 128, scale: 1.0 },
+            keys: IdxKeys::Pools(2),
+            weighted: false,
+            cand: None,
+            own: false,
+        };
+        assert_eq!(PickRun::row_bytes(&pools), Some(4 * (2048 + 3) + 4));
+        assert_eq!(PickRun::row_bytes(&IdxPick { weighted: true, ..pools.clone() }), None);
+    }
 
     /// The masks' shape: a bit a block of positions for every position a sequence holds, in whole words; the last block may be part of one.
     #[test]

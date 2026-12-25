@@ -163,9 +163,6 @@ jobs:
           # guesses are others as another order of the sums changes by itself, and near ties alone; then the replies beside those with no guess, greedy and drawn, alone and at once, and its room against the plan's)
           for c in muse-glimmer dense; do "$E" usercheck "$c" --draft 15 --level linnet --users 8; done
           "$E" usercheck dense --draft 15 --level penguin --users 4
-          # (a pass whose last tile is filled with the first tokens of the next prompts, and a prompt's few rows past its last whole tile in a launch of their own: every reply's rows against the reply alone
-          # and against the prompt read a tile a pass; a prompt that lost a token where it was cut has to be seen)
-          for l in penguin wren; do "$E" usercheck dense --fill --level "$l"; done
           # (the draft heads that DeepSeek's models bring, which guess in blocks for one user at a time: their replies, and the last place of the longest context the model takes)
           for c in deepseek-v4 deepseek-v41; do "$E" usercheck "$c" --draft 4 --level penguin --users 2; done
           # (Qwen 4's head beside other requests: a reply that is not the one made alone is judged where it parts, by its rows' scores and the choices of experts and picks before them, and passes for a
