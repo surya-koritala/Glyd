@@ -4166,9 +4166,9 @@ impl Dyn {
         (1..=self.skinny.most()).contains(&m) && self.skinny.chosen(&p.pack, p.whole_rows(), self.big.d.few_rows_as_before)
     }
 
-    /// Whether the products of `m` rows by `p`, all of them rows that decode (or few enough that a prompt's take the same products), are by the tile that all processors share (src/skinny.rs `tiled`).
-    pub(crate) fn tile_takes(&self, p: &PackBuf, m: usize) -> bool {
-        (m <= rows::EXACT_ROWS || self.dec.get() >= m) && self.tiles() && self.skinny.tiled(&p.pack, p.whole_rows(), m, self.big.d.few_rows_as_before)
+    /// Whether the products of `m` rows by `p`, all of them rows that decode, are by the tile that all processors share (src/skinny.rs `tile`): of the matrices whose few-row products are the engine's.
+    fn tile_takes(&self, p: &PackBuf, m: usize) -> bool {
+        self.dec.get() >= m && self.tiles() && self.skinny.tiled(&p.pack, p.whole_rows(), m) && self.skinny_takes(p, 1)
     }
 
     unsafe fn lin(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {

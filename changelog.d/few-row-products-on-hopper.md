@@ -1,3 +1,0 @@
-- Decoding takes less time on H100 GPUs, for one user and for many: products of 1 to 64 rows that all decode go there by the kernel that all of the GPU's processors share, on every matrix of 1,536 outputs and more. On models
-  with no experts whose matrices nearly all are of such a size a reply no longer depends there on how many run beside it in a step of up to 64 rows, and replies that repeat their prompt are guessed
-  ahead at 16 users too, with up to 48 rows a step. A reply's last digits differ from the version before, so its words may at a near tie; with `--exact-replies` they are as before. Slices of a Hopper GPU decode as before.
