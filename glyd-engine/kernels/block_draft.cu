@@ -1,0 +1,81 @@
+// A block draft model's own kernels (src/runtime/kinds.rs `DFlash`; src/kern/block_draft.rs launches them): the convolutions over the rows of a drafted block (`BlockConv`) and the
+// choice of each row's token among its candidates by the token chosen before it (`PairPick`). The definitions are the CPU reference's (src/runtime/reference/mtp.rs
+// `block_conv`, `pair_scores`). Included by engine.cu after moe.cu (its 16-byte loads).
+//
+// The convolution follows vLLM's kernel (vllm/model_executor/models/qwen3_dflash2.py, `_dflash2_grouped_conv_kernel`; Apache License 2.0, Copyright contributors to the vLLM
+// project), which is adapted from LightSeek TokenSpeed (its pull request 1399; MIT License, Copyright (c) 2026 LightSeek Foundation). Changed here: written in CUDA C++, eight channels a thread, over
+// groups of a multiple of 8 channels, the rows of the engine's slots side by side. The pairs' scores are those of `_dflash2_score_edges_kernel` of the same file. Changed here: only the
+// scores after the token really chosen are formed, a row after another, in the launch that chooses, where vLLM scores every pair of candidates and then walks them with a
+// kernel of its own; and the product of the row's state and the token before it is kept in fp32, where vLLM rounds it to bf16.
+
+#define BD_TOP 64  // the most candidates a row (kern::TOPK, which `topk64_f32` gives)
+
+// One side (0 before the body, 1 after it) of a layer's convolutions over n rows of blocks of `block` rows: y [n, d] of x [n, d], y not x. Channel c of row t is the sum over the taps j that
+// stay in the row's block of (base [2, taps, d] of the side, tap and channel + w [n, 2 taps groups] of the row, side, tap and c's group of `group` channels) times x's channel c
+// of row t - j; fp32, rounded once. d and `group` multiples of 8. A thread eight channels; blocks of 256 threads, grid (d / 2048, n).
+extern "C" __global__ void __launch_bounds__(256) bd_conv(const bf16* x, const bf16* w, const bf16* base, bf16* y, int d, int taps, int group, int side, int block) {
+    const int t = blockIdx.y, c0 = 8 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (c0 >= d) return;
+    const int groups = d / group, at = t % block;
+    const bf16* own = w + (size_t)t * (2 * taps * groups) + (size_t)side * taps * groups + c0 / group;
+    const bf16* fix = base + (size_t)side * taps * d + c0;
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) acc[i] = 0.f;
+    for (int j = 0; j < taps && j <= at; j++) {
+        const float add = b2f(own[(size_t)j * groups]);
+        float b[8], u[8];
+        moe_bf8(*reinterpret_cast<const uint4*>(fix + (size_t)j * d), b);
+        moe_bf8(*reinterpret_cast<const uint4*>(x + (size_t)(t - j) * d + c0), u);
+#pragma unroll
+        for (int i = 0; i < 8; i++) acc[i] = fmaf(b[i] + add, u[i], acc[i]);
+    }
+    uint4 q;
+    bf16* o = reinterpret_cast<bf16*>(&q);
+#pragma unroll
+    for (int i = 0; i < 8; i++) o[i] = f2b(acc[i]);
+    *reinterpret_cast<uint4*>(y + (size_t)t * d + c0) = q;
+}
+
+// The tokens of a block's `rows` rows, one after another: row j's candidates are the first `top` of its `cs` in cand and val [rows, cs] (tokens below `vocab` and their logits, the largest
+// first), and its token the first of the largest val + sum over r of h[j][r] before[p][r] after[c][r], p the token chosen for the row before (`last` for the first; one past the vocabulary takes the
+// last row). h [rows, rank] bf16; before, after [vocab, rank] bf16. out [rows] the tokens; scores [rows, top] fp32 where given. One block of `rank` threads rounded up to
+// a multiple of 32 (at most 1,024).
+extern "C" __global__ void __launch_bounds__(1024) bd_pairs(const int* cand, const float* val, int cs, const bf16* h, const bf16* before, const bf16* after, int vocab, int rank, int top, int last,
+                                                            int rows, int* out, float* scores) {
+    __shared__ float part[32 * BD_TOP];  // each warp's part of each candidate's sum
+    __shared__ float z[BD_TOP];
+    __shared__ int chosen;
+    const int r = threadIdx.x, lane = r & 31, warp = r >> 5, warps = blockDim.x >> 5;
+    if (top > BD_TOP) return;
+    int prev = last;
+    for (int j = 0; j < rows; j++) {
+        const int* c = cand + (size_t)j * cs;
+        const size_t p = (size_t)min(max(prev, 0), vocab - 1) * rank;
+        const float m = r < rank ? b2f(h[(size_t)j * rank + r]) * b2f(before[p + r]) : 0.f;
+        float e[BD_TOP];
+        for (int k = 0; k < top; k++) e[k] = r < rank ? m * b2f(after[(size_t)c[k] * rank + r]) : 0.f;
+        for (int k = 0; k < top; k++) {
+            const float v = warp_sum(e[k]);
+            if (lane == 0) part[warp * BD_TOP + k] = v;
+        }
+        __syncthreads();
+        if (r < top) {
+            float v = 0.f;
+            for (int i = 0; i < warps; i++) v += part[i * BD_TOP + r];
+            z[r] = val[(size_t)j * cs + r] + v;
+            if (scores) scores[(size_t)j * top + r] = z[r];
+        }
+        __syncthreads();
+        if (r == 0) {
+            int best = 0;
+            for (int k = 1; k < top; k++)
+                if (z[k] > z[best]) best = k;
+            chosen = c[best];
+            out[j] = chosen;
+        }
+        __syncthreads();
+        prev = chosen;
+        __syncthreads();
+    }
+}

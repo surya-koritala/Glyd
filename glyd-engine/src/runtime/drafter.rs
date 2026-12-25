@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(d.shapes, drawn.iter().map(|n| (n.clone(), f.tensor(n).0)).collect(), "{case}");
         let (n, width) = (f.usize("context"), d.form().targets.len() * 32);
         let context = fill("context", n * width, -1.0, 1.0).chunks(width).map(<[f32]>::to_vec).collect();
-        let r = RefDSpark::apart(&d, &|n: &str| Ok(f.tensor(n))).unwrap_or_else(|e| panic!("{}", e.msg));
+        let r = RefDSpark::apart(&d, &|n: &str| Some(f.tensor(n))).unwrap_or_else(|e| panic!("{}", e.msg));
         let (embed, head) = (f.tensor("embed").1, f.tensor("head").1);
         (f, r, context, embed, head)
     }

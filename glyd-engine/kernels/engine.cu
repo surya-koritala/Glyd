@@ -1592,6 +1592,7 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "moe_hb.cu"    // the Hummingbird experts' (codebook rows: the rotation, the two products, the weighted sum and the rotation back)
 #include "moe_hbg.cu"   // the Hummingbird experts' for every mixture of experts (any width, gated or not, a block of 32 to 1,024; after moe_hb.cu: its helpers)
 #include "dense_hb.cu"   // Hummingbird for dense models: a matrix of codebook rows of any width, its input rotated (after moe_hbg.cu: its helpers)
+#include "block_draft.cu"  // a block draft model's own: its convolutions and its choice among pairs (after moe.cu: its loads)
 #include "nemotron.cu"  // Nemotron 3 Super's kernels (after qwen35.cu: they use its helpers)
 #include "short_conv.cu"  // the gated short convolution's (LFM's conv layers)
 #include "lora.cu"  // LoRA adapters added at a product's output, a row's adapter each (after the helpers: block_sum)

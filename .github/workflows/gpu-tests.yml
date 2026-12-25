@@ -96,6 +96,10 @@ jobs:
           "$E" --version
           "$E" bandwidth
           "$E" topkcheck
+          # (a block draft model's kernels, its convolutions and its choice among pairs, against the CPU reference; then the same with a fault put in, which must fail)
+          "$E" blockdraftcheck
+          planted() { OUT=$("$E" blockdraftcheck --plant "$1" || true); echo "$OUT"; echo "$OUT" | grep -q "^FAIL $2" || { echo "the fault planted in $1 was not found"; exit 1; }; }
+          planted conv "the convolutions"; planted walk "the choice among pairs"
           "$E" kvshapes
           # (R17: what the engine folded from the GPU library's host side, the packed products' ways for every GPU code, the GPU's class and the KV cache's sizes, against the library's own)
           GLYD_GPU_LIB="$GLYD_GPU_LIB_BUILT" "$E" foldcheck
