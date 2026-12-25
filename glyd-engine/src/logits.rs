@@ -22,7 +22,9 @@ mod guesses;
 mod head_parts;
 mod judge;
 mod parted;
+mod priced;
 mod promptlp;
+mod remade;
 mod written;
 
 use crate::cpu_cb::Fmt;
@@ -11515,6 +11517,7 @@ const USERCHECK_FLAGS: &[&str] = &[
     "ref-dir",
     "ref-from",
     "refuse",
+    "remade",
     "stagger",
     "temperature",
     "tokens",
@@ -11712,7 +11715,7 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
         let (mut turns, mut new) = (vec![Asked::new(); users], Asked::new());
         // (a context of its own: its figures are this check's alone)
         let mut sched = Sched::new(&mut *s, k)
-            .in_context(crate::runtime::context::Context::new())
+            .in_context(crate::runtime::context::Context::telling())
             .host_tier(if tier { limit } else { 0 })
             .recording(true)
             .overlapping(true);
@@ -13132,6 +13135,9 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
     if a.has("kv-host") {
         return keep_host_check(a);
     }
+    if a.has("poor-rate") {
+        return priced::poor_rate_mends(a);
+    }
     let case = a.need(1, "CASE")?;
     let level = a.flag("level").unwrap_or("penguin");
     let (mut e, routers): (Dyn, Option<Routers>) = match a.flag("dir") {
@@ -13950,7 +13956,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
     }
     let (r1, r2, p2, found, stored, returned) = {
         let lent: &mut dyn ModelStep = &mut *s;
-        let mut sched = Sched::new(lent, 2).host_tier(1 << 30);
+        let mut sched = Sched::new(lent, 2).in_context(crate::runtime::context::Context::telling()).host_tier(1 << 30);
         if let (false, why) = sched.host_tier_state() {
             return err(format!("keepcheck {case} --kv-host: the host tier is off: {}", why.unwrap_or("not asked for")));
         }
@@ -14591,6 +14597,9 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     if let Some(limit) = crate::kv_host::asked(a).map_err(|r| Error(r.what))? {
         return users_from_host(case, level, users, a.num("tokens", 20usize)?, a.has("kv12"), a.has("lookup"), limit);
+    }
+    if a.has("remade") {
+        return remade::graph_remade(case, level, a.num("tokens", 12usize)?);
     }
     if a.has("cut-back") {
         return written::users_cut_back(case, level, users);
