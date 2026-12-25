@@ -1132,8 +1132,8 @@ impl KernAttn {
     /// one at a multiple of PROMPT_KEYS: the piece's rows up to the next such position in room of their own (`first`), behind rows no one reads, then the others where
     /// they are. For an attention that reads every key: a window's first key lies where its row is.
     ///
-    /// Where the GPU's class takes the tiles that are copied ahead (`tiles`: src/kern/prompt_attn.rs), they are the attention of every width, but for rows that are to be `alone`: those
-    /// keep the kernels above, and an exact reply the bits it had.
+    /// Where the GPU's class takes the tiles that are copied ahead (`tiles`: src/kern/prompt_attn.rs), they are the attention of every width, but for rows that are to be `alone` and for
+    /// scores that are rounded to bf16: those keep the kernels above, and an exact reply the bits it had.
     ///
     /// # Safety
     /// As `prep`; the rows are at positions `start` .. `start + a.n` (`a.kpos` holds them).
@@ -1145,7 +1145,7 @@ impl KernAttn {
         if !self.fa || (a.sink != 0 && !KernAttn::own_prompt(d)) || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 || a.rel != 0 {
             return self.rows(s, a);
         }
-        if let Some(tiles) = self.tiles.as_ref().filter(|_| !alone) {
+        if let Some(tiles) = self.tiles.as_ref().filter(|_| !alone && a.sbf16 == 0) {
             tiles.launch(s, a)?;
         } else if KernAttn::own_prompt(d) {
             let grid = [(n * g).div_ceil(PF_ROWS) as u32, nk as u32, 1];

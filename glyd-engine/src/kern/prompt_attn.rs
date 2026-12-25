@@ -100,6 +100,15 @@ impl PromptTiles {
     }
 }
 
+/// attncheck's shapes, those of the layers prompts spend their time in: what, a head's width, the query heads, the key heads, the window.
+#[cfg(feature = "dev")]
+const SHAPES: [(&str, usize, usize, usize, usize); 4] = [
+    ("16 query heads of 256 over 8, a window of 1,024", 256, 16, 8, 1_024),
+    ("16 query heads of 512 over 1", 512, 16, 1, 0),
+    ("32 query heads of 128 over 8", 128, 32, 8, 0),
+    ("32 query heads of 64 over 8", 64, 32, 8, 0),
+];
+
 /// attncheck's passes of 512 rows that begin after 0, 512, 1,024 and 3,000 tokens, at the shapes of layers prompts spend their time in: a window's ring as the engine keeps it (the window and
 /// a pass, wrapped where the tokens before are more, its places no multiple of 16), a full layer's cache whole. Each query head alone is held to the sums in fp64 (some of its rows), so that a head read
 /// wrongly is not lost among the others; the rows cut into passes of other lengths, which take other forms, give the whole pass's bits; the kernels before this one are timed by no one
@@ -122,18 +131,12 @@ pub(crate) fn check(
         b.write(0, &v.iter().map(|x| (x.to_bits() >> 16) as u16).collect::<Vec<u16>>())?;
         Ok(b)
     };
-    let round = |x: f64| crate::muse::bf(x as f32) as f64;
     let mut ok = true;
-    for (what, d, nq, nk, window, rounded) in [
-        ("16 query heads of 256 over 8, a window of 1,024, scores in bf16", 256usize, 16usize, 8usize, 1_024usize, true),
-        ("16 query heads of 512 over 1, scores in bf16", 512, 16, 1, 0, true),
-        ("32 query heads of 128 over 8", 128, 32, 8, 0, false),
-        ("32 query heads of 64 over 8", 64, 32, 8, 0, false),
-    ] {
+    for (what, d, nq, nk, window) in SHAPES {
         for start in [0usize, 512, 1_024, 3_000] {
             let cap = if window > 0 { (window + ROWS + 5).min(start + ROWS) } else { start + ROWS };
             // (queries so wide that the scores spread by about 1.3 to 1.5: a row reads hundreds of its keys)
-            let scale = if rounded { 1.0 } else { (d as f32).powf(-0.5) };
+            let scale = (d as f32).powf(-0.5);
             let wide = 2.0 / (scale * (d as f32).sqrt());
             let (q, kk, vv) = (rnd(ROWS * nq * d, -wide, wide), rnd(cap * nk * d, -2.0, 2.0), rnd(cap * nk * d, -2.0, 2.0));
             let exact = |t: usize, h: usize| -> Vec<f64> {
@@ -142,11 +145,7 @@ pub(crate) fn check(
                 let at = |j: usize| ((j % cap) * nk + kv) * d;
                 let score = |j: usize| {
                     let dot: f64 = qr.iter().zip(&kk[at(j)..][..d]).map(|(a, b)| *a as f64 * *b as f64).sum();
-                    if rounded {
-                        round(round(dot) * scale as f64)
-                    } else {
-                        dot * scale as f64
-                    }
+                    dot * scale as f64
                 };
                 let sc: Vec<f64> = (first..=p).map(score).collect();
                 let most = sc.iter().cloned().fold(f64::MIN, f64::max);
@@ -197,7 +196,6 @@ pub(crate) fn check(
                 window: window as i32,
                 cap: cap as i32,
                 os: (nq * d) as i32,
-                sbf16: rounded as i32,
                 S: crate::dynamic::attn::SPLITS as i32,
                 q_scale: 1.0,
                 eps: 1e-6,
@@ -246,8 +244,128 @@ pub(crate) fn check(
                 if tiled { "tiles copied ahead" } else { "the kernels before the tiles" }
             );
         }
+        ok &= check_every_row(dev, k, lib, rnd, (what, d, nq, nk, window))?;
     }
     Ok(ok)
+}
+
+/// `check`'s passes whose rows read a few keys each, as the rows of a text do: scores of 8 to 16, the first 8 of them from one large channel that all keys share, and up to four keys with nearly all of
+/// a row's weight. One score a sixteenth off (the step between two bf16 values there) moves such a row by a hundredth or more and is lost in the mean of a head, so every row of every
+/// head is held to the sums in fp64 by itself; and the same rows with their scores rounded to bf16 have to be seen. False where one of these is not so.
+#[cfg(feature = "dev")]
+fn check_every_row(
+    dev: &Dev,
+    k: &crate::dynamic::attn::KernAttn,
+    lib: &crate::ffi::Lib,
+    rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>,
+    (what, d, nq, nk, window): (&str, usize, usize, usize, usize),
+) -> Result<bool> {
+    use crate::{dev::Buf, muse::bf};
+    // (a pass of another length than the forms' groups of rows, after 300 tokens)
+    const START: usize = 300;
+    const ROWS: usize = 404;
+    const LARGE: usize = 3;
+    // The distance of one row's values from the exact ones, a share of their size: what the rounding of its few probabilities and of its output to bf16 leaves at most.
+    const OFF: f64 = 0.006;
+    let (keys, row, g, scale) = (START + ROWS, nq * d, nq / nk, (d as f32).powf(-0.5));
+    let (mut kk, vv) = (rnd(keys * nk * d, -1.0, 1.0), rnd(keys * nk * d, -2.0, 2.0));
+    kk.iter_mut().skip(LARGE).step_by(d).for_each(|x| *x = bf(16.0 + *x));
+    // (a row's keys and how strongly it asks for each: 7 to 8 above the others, whose match is d / 3 and scatters)
+    let pick = rnd(ROWS * nq * 8, 0.0, 1.0);
+    let mut q = vec![0f32; ROWS * row];
+    for (i, x) in q.chunks_mut(d).enumerate() {
+        let (t, h) = (i / nq, i % nq);
+        let first = if window > 0 { (START + t + 1).saturating_sub(window) } else { 0 };
+        for p in pick[i * 8..][..8].chunks(2) {
+            let j = first + (p[0] * (START + t + 1 - first) as f32) as usize;
+            let gain = (7.0 + p[1]) / (d as f32 / 3.0) / scale;
+            let key = &kk[(j.min(START + t) * nk + h / g) * d..][..d];
+            x.iter_mut().zip(key).for_each(|(x, y)| *x += gain * y);
+        }
+        x[LARGE] = 0.5 / scale;
+        x.iter_mut().for_each(|x| *x = bf(*x));
+    }
+    let up = |v: &[f32]| -> Result<Buf> {
+        let b = Buf::new(v.len() * 2)?;
+        b.write(0, &v.iter().map(|x| (x.to_bits() >> 16) as u16).collect::<Vec<u16>>())?;
+        Ok(b)
+    };
+    let (qb, kb, vb, pb) = (up(&q)?, up(&kk)?, up(&vv)?, Buf::new(4 * ROWS)?);
+    pb.write(0, &(START as i32..keys as i32).collect::<Vec<i32>>())?;
+    let a = AttnArgs {
+        d: d as i32,
+        n: ROWS as i32,
+        nq: nq as i32,
+        nk: nk as i32,
+        window: window as i32,
+        cap: keys as i32,
+        os: row as i32,
+        S: crate::dynamic::attn::SPLITS as i32,
+        q_scale: 1.0,
+        eps: 1e-6,
+        scale,
+        sl2: crate::dynamic::attn::sl2(scale),
+        qo: qb.ptr,
+        kc: kb.ptr,
+        vc: vb.ptr,
+        kpos: pb.ptr,
+        ..AttnArgs::default()
+    };
+    let run = |a: AttnArgs| -> Result<Vec<u16>> {
+        let out = Buf::zeroed(ROWS * row * 2)?;
+        // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
+        unsafe { k.prompt(lib, dev.stream, &AttnArgs { out: out.ptr, ..a }, START, false)? };
+        dev.sync()?;
+        let mut got = vec![0u16; ROWS * row];
+        out.read(0, &mut got)?;
+        Ok(got)
+    };
+    let got = [run(a)?, run(AttnArgs { sbf16: 1, ..a })?];
+    // (one row of one head: its largest probability, and both outputs' distance)
+    let off = |i: usize| -> [f64; 3] {
+        let (t, kv, qr) = (i / nq, i % nq / g, &q[i * d..][..d]);
+        let first = if window > 0 { (START + t + 1).saturating_sub(window) } else { 0 };
+        let of = |j: usize| (j * nk + kv) * d;
+        let score = |j: usize| qr.iter().zip(&kk[of(j)..][..d]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() * scale as f64;
+        let sc: Vec<f64> = (first..=START + t).map(score).collect();
+        let most = sc.iter().cloned().fold(f64::MIN, f64::max);
+        let e: Vec<f64> = sc.iter().map(|x| (x - most).exp()).collect();
+        let sum: f64 = e.iter().sum();
+        let mut o = vec![0f64; d];
+        for (j, x) in e.iter().enumerate() {
+            o.iter_mut().zip(&vv[of(first + j)..][..d]).for_each(|(o, v)| *o += x / sum * *v as f64);
+        }
+        let size: f64 = o.iter().map(|x| x * x).sum();
+        let far = |got: &[u16]| {
+            let e: f64 = got[i * d..][..d].iter().zip(&o).map(|(g, x)| (f32::from_bits((*g as u32) << 16) as f64 - x).powi(2)).sum();
+            let e = (e / size).sqrt();
+            if e.is_nan() {
+                f64::INFINITY
+            } else {
+                e
+            }
+        };
+        [far(&got[0]), far(&got[1]), 1.0 / sum]
+    };
+    let threads = std::thread::available_parallelism().map_or(8, |x| x.get());
+    let off = &off;
+    let all: Vec<(usize, [f64; 3])> = std::thread::scope(|s| {
+        let parts: Vec<_> = (0..threads).map(|p| s.spawn(move || (p..ROWS * nq).step_by(threads).map(|i| (i, off(i))).collect::<Vec<_>>())).collect();
+        parts.into_iter().flat_map(|p| p.join().expect("a row's sums")).collect()
+    });
+    let worst = |x: usize| all.iter().max_by(|a, b| a.1[x].total_cmp(&b.1[x])).map_or((0, f64::INFINITY), |a| (a.0, a.1[x]));
+    let ((at, far), (_, rounded)) = (worst(0), worst(1));
+    let top = all.iter().map(|x| x.1[2]).sum::<f64>() / all.len() as f64;
+    let held = far <= OFF && rounded > OFF;
+    println!(
+        "{} every row of every head alone, rows {START} to {} of {what}, each with its weight on a few keys (the largest {top:.2} in the mean): the furthest row {far:.2e} (row {}, head {}; bound {OFF:.1e}), with the scores rounded to bf16 {rounded:.2e} ({})",
+        if held { "ok  " } else { "FAIL" },
+        keys - 1,
+        START + at / nq,
+        at % nq,
+        if rounded > OFF { "seen" } else { "NOT SEEN" }
+    );
+    Ok(held)
 }
 
 #[cfg(test)]

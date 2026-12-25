@@ -47,9 +47,10 @@ __device__ __forceinline__ void attn_tile_t(const AttnArgs& a) {
     const int ta = ia ? ra / G : 0, tb = ib ? rb / G : 0, ha = kvh * G + ra % G, hb = kvh * G + rb % G;
     const int pa = ia ? a.kpos[ta] : -1, pb = ib ? a.kpos[tb] : -1;
     const int la = W > 0 ? pa - W + 1 : 0, lb = W > 0 ? pb - W + 1 : 0;
-    // a score is its dot product times sl, in log2 units: after its roundings where it has them (scores in bf16), after at_score where it is capped
-    const bool capped = a.softcap > 0.f, rounded = a.sbf16 && !capped, scaled = a.scale != 1.f;
-    const float sl = capped ? 1.f : rounded ? 1.4426950408889634f : a.sl2;
+    // a score is its dot product times sl, in log2 units, or at_score's where it is capped. (Scores that an attention rounds to bf16 are not for this kernel: a dot product that lies near the middle
+    // of two values goes to one or the other by its last bits, which the order of the channels' sum decides, and the row is then a sixteenth of a score off)
+    const bool capped = a.softcap > 0.f;
+    const float sl = capped ? 1.f : a.sl2;
 
     // tile i holds the keys from (j0 + i) KT on. at: where the next tile's blocks of 16 keys begin in the cache, found a tile before the copy that uses them (its table's entry, or the next
     // place of the ring)
@@ -170,16 +171,6 @@ __device__ __forceinline__ void attn_tile_t(const AttnArgs& a) {
         if (capped) {
 #pragma unroll
             for (int j = 0; j < 4 * NK; j++) s[j >> 2][j & 3] = at_score(a, s[j >> 2][j & 3]);
-        } else if (rounded) {
-            // (at_score's roundings, two scores at once: the dot product, then it times its scale)
-#pragma unroll
-            for (int j = 0; j < 2 * NK; j++) {
-                float* const x = s[j >> 1] + 2 * (j & 1);
-                float2 v = bf2(pack_bf16(x[0], x[1]));
-                if (scaled) v = bf2(pack_bf16(v.x * a.scale, v.y * a.scale));
-                x[0] = v.x;
-                x[1] = v.y;
-            }
         }
         if (k0 < in0 || k0 + KT > in1) {
 #pragma unroll
