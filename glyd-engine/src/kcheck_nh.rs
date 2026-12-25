@@ -226,8 +226,6 @@ const SCAN_OUT_OFF: f64 = 0.01;
 /// The mistake the steep heads' case is for: a chunk's running sum of A dt that stands still behind so many units of ln 2. The three launches had it (a release's steepest heads pass it within a chunk), and
 /// heads that lose less a token, as `ScanIn::random`'s, never came near.
 const SCAN_LIMIT: f64 = 1e6;
-/// The tokens of a chunk of the one launch (kernels/scan.cu, `SC_T`).
-const ONE_CHUNK: usize = 32;
 
 /// A scan's inputs as a model's are: x, B and C of width one, every head's dt between 0.001 and 0.1 where its column is zero, A between -16 and -1.
 struct ScanIn {
@@ -589,10 +587,6 @@ pub fn scan_check() -> Result<()> {
         let want = i.recurrence(None);
         let heads = if steep { ", half of them steep" } else { "" };
         for &how in &ways {
-            // (the one launch's state behind a last chunk that is not full is less exact at heads as steep as these; a change of its own holds it to these bounds)
-            if steep && how == Scan::One && pieces.iter().any(|n| n % ONE_CHUNK != 0) {
-                continue;
-            }
             let (state, other, holds) = scan_off(nh, &want, &i.on_gpu(&dev, &k, how, pieces)?);
             bad += !holds as usize;
             println!(
