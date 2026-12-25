@@ -83,7 +83,16 @@ pub const KERNELS: &[&str] = &[
     "gq_affine_gather",
     "moe_route",
     "silu_halves",
+    "moe_plan",
     "moe_sum",
+    "experts_16_4",
+    "experts_16_16",
+    "experts_6_4",
+    "experts_6_16",
+    "experts_5_4",
+    "experts_5_16",
+    "experts_4_4",
+    "experts_4_16",
     "few_6_1",
     "few_6_2",
     "few_6_4",
@@ -283,6 +292,60 @@ fn parts_of(rows: usize) -> usize {
     (128 * 64usize).div_ceil(rows.max(1)).next_power_of_two().clamp(2, PARTS)
 }
 
+/// The pairs of one expert at most that a group of `experts` (products.metal) takes together, and those that a group of its kernel of few takes.
+const RUN: usize = 16;
+const FEW_PAIRS: usize = 4;
+
+/// The parts an expert's matrix has its columns cut in, whatever its rows, a SIMD group each: a token's experts run at once, so their groups keep a GPU's
+/// cores at work however few rows each has. And the threadgroup memory a part of a run takes in bytes (OWN_APART's floats, products.metal).
+const EXPERT_PARTS: usize = 4;
+const RUN_ROOM: usize = 4 * (64 * 16 + 256);
+
+/// The most runs a plan of `pairs` pairs over `experts` experts has: one for each expert chosen (those past the last count as one), one more for every whole
+/// `RUN` of pairs.
+fn plan_runs(pairs: usize, experts: usize) -> usize {
+    pairs.min(pairs.min(experts + 1) + pairs / RUN)
+}
+
+/// The pairs of a pass by their experts (`Pass::moe_plan`), for up to the pairs it was made for.
+pub struct Plan {
+    list: Buf,
+    runs: Buf,
+    /// The pairs and the experts of the last plan a pass was given.
+    held: std::sync::Mutex<(usize, usize)>,
+}
+
+impl Plan {
+    pub fn new(gpu: &Gpu, pairs: usize) -> Result<Plan> {
+        Ok(Plan { list: gpu.buffer(4 * pairs)?, runs: gpu.buffer(12 * pairs)?, held: Default::default() })
+    }
+}
+
+/// The pairs of a mixture of experts' pass: each a token and one of the `topk` experts it chose.
+#[derive(Clone, Copy)]
+pub struct Pairs<'a> {
+    /// Each pair's expert, of `experts` in a stack (one past the last gives zeros).
+    pub ids: &'a Buf,
+    /// These pairs by their experts, which the kernels made for speed take together (`Pass::moe_plan`; the plain ones go by `ids`).
+    pub plan: Option<&'a Plan>,
+    pub n: usize,
+    pub experts: usize,
+    pub topk: usize,
+    /// The pairs, one after another, that read the same row of the input: `topk` where it holds the tokens' rows, 1 where it holds the pairs' own.
+    pub each: usize,
+}
+
+impl Pairs<'_> {
+    /// The rows of one expert's matrix in a stack of `rows` rows; or the refusal of numbers that do not divide.
+    fn rows(&self, kernel: &str, rows: usize) -> Result<usize> {
+        let &Pairs { n, experts, topk, each, .. } = self;
+        match experts > 0 && rows > 0 && rows % experts == 0 && topk > 0 && each > 0 && n % each == 0 {
+            true => Ok(rows / experts),
+            false => err(format!("Metal {kernel}: {n} pairs, {each} a row, over {experts} experts of a stack of {rows} rows")),
+        }
+    }
+}
+
 /// One launch of a product: its kernel, the tokens before it and its own, its groups (by the matrix's rows, by the tokens), their SIMD groups and the bytes of
 /// threadgroup memory each takes.
 #[derive(Debug, PartialEq)]
@@ -411,15 +474,6 @@ impl DenseRef<'_> {
     }
 }
 
-/// The rows of one expert's matrix in a stack of `rows` rows holding `experts` of them, gathered for `pairs` pairs, `topk` a token; or the refusal of
-/// numbers that do not divide.
-fn expert_rows(kernel: &str, rows: usize, pairs: usize, topk: usize, experts: usize) -> Result<usize> {
-    match experts > 0 && rows > 0 && rows % experts == 0 && topk > 0 && pairs % topk == 0 {
-        true => Ok(rows / experts),
-        false => err(format!("Metal {kernel}: {pairs} pairs, {topk} a token, over {experts} experts of a stack of {rows} rows")),
-    }
-}
-
 /// The block layouts' numbers (`PackRef::fmt`): six-, five-, four- and three-bit codes, and the exact four-bit ones.
 pub const BLOCK_LAYOUTS: [u32; 5] = [6, 5, 4, 3, 13];
 
@@ -480,7 +534,7 @@ fn affine_reach(kernel: &'static str, p: &AfRef) -> Result<()> {
     need(kernel, &[(codes, 0, sz(&[4, rows, cols / 32, bits as usize]), "codes"), (scales, 0, runs, "scales"), (biases, 0, runs, "biases")])
 }
 
-/// The most experts a router's choice takes, and the most it chooses (`moe_route`'s loop: a token's choice is topk x experts x topk steps of one lane).
+/// The most experts a router's choice takes, and the most it chooses (`moe_route`: a lane holds a thirty-second of the scores, and every choice's).
 pub const MOE_EXPERTS: usize = 1024;
 pub const MOE_TOPK: usize = 32;
 
@@ -697,15 +751,45 @@ impl Pass<'_> {
         self.run(k, &[Arg::B(x), Arg::At(w, e * fast * cols), Arg::At(y, 4 * fast), Arg::U32(u(cols)?), Arg::U32(u(rows)?)], (rows - fast, tokens, 1))
     }
 
-    /// The experts' gather over a dense stack w [experts O, cols] of bf16 or f32 values: y [pairs, O], pair j the row j / topk of x times expert ids[j]'s
-    /// matrix turned (an id past the last gives zeros).
-    #[allow(clippy::too_many_arguments)]
-    pub fn gather(&mut self, x: &Buf, w: &DenseRef, ids: &Buf, y: &Buf, pairs: usize, topk: usize, experts: usize) -> Result<()> {
-        let o = expert_rows("gather", w.rows, pairs, topk, experts)?;
+    /// The experts' products made for speed (products.metal) of the stack `m` of every expert's matrix, `rows` rows each, whole blocks of 64: the pairs of
+    /// one expert together, by their plan. A pair's products have the same bits whichever are beside it. The caller has held every buffer to these numbers.
+    fn fast_gather(&mut self, x: &Buf, m: &Fast, rows: usize, y: &Buf, of: &Pairs) -> Result<()> {
+        let &Pairs { plan, n, experts, topk, each, .. } = of;
+        let Some(plan) = plan else {
+            return err(format!("Metal gather: {n} pairs over {experts} experts without a plan"));
+        };
+        let held = *plan.held.lock().unwrap();
+        if held != (n, experts) {
+            return err(format!("Metal gather: {n} pairs over {experts} experts by a plan of {} over {}", held.0, held.1));
+        }
+        let mut a = vec![Arg::B(x), Arg::B(m.data), Arg::B(m.scales), Arg::B(y)];
+        for v in [m.cols, rows, each, experts] {
+            a.push(Arg::U32(u(v)?));
+        }
+        a.extend([Arg::B(&plan.list), Arg::B(&plan.runs)]);
+        // (a token's experts are each another, so no run has more pairs than there are tokens)
+        let (runs, most) = (plan_runs(n, experts), n.div_ceil(topk));
+        self.beside(|p| {
+            p.run_with(&format!("experts_{}_{FEW_PAIRS}", m.bits), &a, (rows / 64, runs, 1), EXPERT_PARTS, EXPERT_PARTS * FEW_PAIRS * 4 * 64)?;
+            match most > FEW_PAIRS {
+                true => p.run_with(&format!("experts_{}_{RUN}", m.bits), &a, (rows / 64, runs, 1), EXPERT_PARTS, EXPERT_PARTS * RUN_ROOM),
+                false => Ok(()),
+            }
+        })
+    }
+
+    /// The experts' gather over a dense stack w [experts O, cols] of bf16 or f32 values: y [pairs, O], each pair its row of x times its expert's matrix
+    /// turned (`Pairs`).
+    pub fn gather(&mut self, x: &Buf, w: &DenseRef, y: &Buf, of: &Pairs) -> Result<()> {
+        let (o, &Pairs { ids, n, experts, each, .. }) = (of.rows("gather", w.rows)?, of);
         w.reach("gather")?;
-        need("gather", &[(x, 0, sz(&[4, pairs / topk, w.cols]), "input"), (ids, 0, sz(&[4, pairs]), "experts"), (y, 0, sz(&[4, pairs, o]), "output")])?;
-        let a = [Arg::B(x), Arg::B(w.buf), Arg::B(y), Arg::B(ids), Arg::U32(u(w.cols)?), Arg::U32(u(o)?), Arg::U32(u(experts)?), Arg::U32(u(topk)?)];
-        self.run(if w.bf16 { "gather_bf16" } else { "gather_f32" }, &a, (o, pairs, 1))
+        need("gather", &[(x, 0, sz(&[4, n / each, w.cols]), "input"), (ids, 0, sz(&[4, n]), "experts"), (y, 0, sz(&[4, n, o]), "output")])?;
+        if w.bf16 && w.cols % 16 == 0 && o % 64 == 0 {
+            let m = Fast { bits: 16, data: w.buf, data_at: 0, scales: w.buf, scales_at: 0, rows: w.rows, cols: w.cols, stride: o };
+            return self.fast_gather(x, &m, o, y, of);
+        }
+        let a = [Arg::B(x), Arg::B(w.buf), Arg::B(y), Arg::B(ids), Arg::U32(u(w.cols)?), Arg::U32(u(o)?), Arg::U32(u(experts)?), Arg::U32(u(each)?)];
+        self.run(if w.bf16 { "gather_bf16" } else { "gather_f32" }, &a, (o, n, 1))
     }
 
     /// The rows of the dense embedding w [rows, cols] of the `n` tokens in `tokens`, each times `scale`: x [n, cols].
@@ -951,16 +1035,32 @@ impl Pass<'_> {
         self.run("gq_unpack", &a, (steps, 1, 1))
     }
 
-    /// The experts' gather: `pairs` rows of y [pairs, rows / experts], pair j the row j / topk of x times expert ids[j]'s matrix (an id past the last
-    /// gives zeros).
-    #[allow(clippy::too_many_arguments)]
-    pub fn gq_gather(&mut self, x: &Buf, p: &PackRef, ids: &Buf, y: &Buf, pairs: usize, topk: usize, experts: usize) -> Result<()> {
+    /// The plan of the products of `n` pairs whose experts are `ids`, of `experts`: what `Pairs` takes those that chose one expert together by.
+    pub fn moe_plan(&mut self, ids: &Buf, plan: &Plan, n: usize, experts: usize) -> Result<()> {
+        if experts == 0 || experts > MOE_EXPERTS {
+            return err(format!("Metal moe_plan: {experts} experts (at most {MOE_EXPERTS})"));
+        }
+        let runs = plan_runs(n, experts);
+        need("moe_plan", &[(ids, 0, sz(&[4, n]), "experts"), (&plan.list, 0, sz(&[4, n]), "list"), (&plan.runs, 0, sz(&[12, runs]), "runs")])?;
+        let a = [Arg::B(ids), Arg::B(&plan.list), Arg::B(&plan.runs), Arg::U32(u(n)?), Arg::U32(u(experts)?), Arg::U32(u(runs)?)];
+        self.run_with("moe_plan", &a, (1, 1, 1), 1, 4 * (experts + 1))?;
+        *plan.held.lock().unwrap() = (n, experts);
+        Ok(())
+    }
+
+    /// The experts' gather: y [pairs, rows / experts], each pair its row of x times its expert's matrix turned (`Pairs`); the layouts of six, five and four
+    /// bits by the kernels made for speed (`fast_gather`).
+    pub fn gq_gather(&mut self, x: &Buf, p: &PackRef, y: &Buf, of: &Pairs) -> Result<()> {
         pack_reach("gq_gather", p)?;
-        let o = expert_rows("gq_gather", p.rows, pairs, topk, experts)?;
+        let (o, &Pairs { ids, n, experts, each, .. }) = (of.rows("gq_gather", p.rows)?, of);
         if o % 64 != 0 {
             return err(format!("Metal gq_gather: an expert of {o} rows, not whole row blocks of 64"));
         }
-        need("gq_gather", &[(x, 0, sz(&[4, pairs / topk, p.cols]), "input"), (ids, 0, sz(&[4, pairs]), "experts"), (y, 0, sz(&[4, pairs, o]), "output")])?;
+        need("gq_gather", &[(x, 0, sz(&[4, n / each, p.cols]), "input"), (ids, 0, sz(&[4, n]), "experts"), (y, 0, sz(&[4, n, o]), "output")])?;
+        if matches!(p.fmt, 4..=6) {
+            let m = Fast { bits: p.fmt, data: p.data, data_at: 0, scales: p.aux, scales_at: 0, rows: p.rows, cols: p.cols, stride: o };
+            return self.fast_gather(x, &m, o, y, of);
+        }
         let a = [
             Arg::B(x),
             Arg::B(p.data),
@@ -971,14 +1071,14 @@ impl Pass<'_> {
             Arg::U32(u(p.cols)?),
             Arg::U32(u(o)?),
             Arg::U32(u(experts)?),
-            Arg::U32(u(topk)?),
+            Arg::U32(u(each)?),
             Arg::U32(p.fmt),
             Arg::U32(u(p.aux.bytes)?),
             Arg::U32(p.words[0]),
             Arg::U32(p.words[1]),
             Arg::U32(p.words[2]),
         ];
-        self.run("gq_gather", &a, (o / 64, pairs, 1))
+        self.run("gq_gather", &a, (o / 64, n, 1))
     }
 
     /// A row-layout pack P [r, c] (`bits` 6, 5 or 4): y [tokens, c] = x [tokens, r] P (`product`), or P decoded to bf16 into out [r, c].
@@ -1068,29 +1168,15 @@ impl Pass<'_> {
         self.run("gq_affine_product", &a, (p.rows, tokens.div_ceil(8), 1))
     }
 
-    /// The experts' gather over the MLX affine stack `p` of `experts` matrices end to end: columns `at` to `at + rows / experts` of y [pairs, width], pair j
-    /// the row j / topk of x times expert ids[j]'s matrix turned (an id past the last gives zeros).
-    #[allow(clippy::too_many_arguments)]
-    pub fn gq_affine_gather(
-        &mut self,
-        x: &Buf,
-        p: &AfRef,
-        ids: &Buf,
-        y: &Buf,
-        pairs: usize,
-        topk: usize,
-        experts: usize,
-        (width, at): (usize, usize),
-    ) -> Result<()> {
+    /// The experts' gather over the MLX affine stack `p` of every expert's matrix end to end: columns `at` to `at + rows / experts` of y [pairs, width], each
+    /// pair its row of x times its expert's matrix turned (`Pairs`).
+    pub fn gq_affine_gather(&mut self, x: &Buf, p: &AfRef, y: &Buf, of: &Pairs, (width, at): (usize, usize)) -> Result<()> {
         affine_reach("gq_affine_gather", p)?;
-        let o = expert_rows("gq_affine_gather", p.rows, pairs, topk, experts)?;
+        let (o, &Pairs { ids, n, experts, each, .. }) = (of.rows("gq_affine_gather", p.rows)?, of);
         if at.checked_add(o).is_none_or(|e| e > width) {
             return err(format!("Metal gq_affine_gather: an expert's {o} rows at {at} of {width}"));
         }
-        need(
-            "gq_affine_gather",
-            &[(x, 0, sz(&[4, pairs / topk, p.cols]), "input"), (ids, 0, sz(&[4, pairs]), "experts"), (y, 0, sz(&[4, pairs, width]), "output")],
-        )?;
+        need("gq_affine_gather", &[(x, 0, sz(&[4, n / each, p.cols]), "input"), (ids, 0, sz(&[4, n]), "experts"), (y, 0, sz(&[4, n, width]), "output")])?;
         let a = [
             Arg::B(x),
             Arg::B(p.codes),
@@ -1101,18 +1187,19 @@ impl Pass<'_> {
             Arg::U32(u(p.cols)?),
             Arg::U32(u(o)?),
             Arg::U32(u(experts)?),
-            Arg::U32(u(topk)?),
+            Arg::U32(u(each)?),
             Arg::U32(p.bits),
             Arg::U32(u(p.group)?),
             Arg::U32(p.dt),
             Arg::U32(u(width)?),
             Arg::U32(u(at)?),
         ];
-        self.run("gq_affine_gather", &a, (o, pairs, 1))
+        self.run("gq_affine_gather", &a, (o, n, 1))
     }
 
     /// A mixture of experts' choice of each of `tokens` tokens: logits [tokens, experts] to ids and weights [tokens, topk] (`score` as moe.metal's). The
-    /// choice is one lane's loop of topk x experts x topk steps a token: experts at most `MOE_EXPERTS`, topk at most `MOE_TOPK`.
+    /// choice is topk rounds over the scores a lane holds: experts at most `MOE_EXPERTS`, topk at most `MOE_TOPK`. `plan`: made for these pairs too, by the
+    /// same launch where the pass is one token.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_route(
         &mut self,
@@ -1125,6 +1212,7 @@ impl Pass<'_> {
         renorm: bool,
         scale: f32,
         tokens: usize,
+        plan: Option<&Plan>,
     ) -> Result<()> {
         if experts == 0 || experts > MOE_EXPERTS || topk == 0 || topk > experts.min(MOE_TOPK) || score > 2 {
             return err(format!("Metal moe_route: {topk} of {experts} experts (at most {MOE_TOPK} of {MOE_EXPERTS})"));
@@ -1133,8 +1221,25 @@ impl Pass<'_> {
             "moe_route",
             &[(logits, 0, sz(&[4, tokens, experts]), "logits"), (ids, 0, sz(&[4, tokens, topk]), "choice"), (w, 0, sz(&[4, tokens, topk]), "weights")],
         )?;
-        let a = [Arg::B(logits), Arg::B(ids), Arg::B(w), Arg::U32(u(experts)?), Arg::U32(u(topk)?), Arg::U32(score), Arg::U32(renorm as u32), Arg::F32(scale)];
-        self.run("moe_route", &a, (tokens, 1, 1))
+        let mut a =
+            vec![Arg::B(logits), Arg::B(ids), Arg::B(w), Arg::U32(u(experts)?), Arg::U32(u(topk)?), Arg::U32(score), Arg::U32(renorm as u32), Arg::F32(scale)];
+        let alone = plan.filter(|_| tokens == 1);
+        a.push(Arg::U32(alone.is_some() as u32));
+        match alone {
+            Some(plan) => {
+                need("moe_route", &[(&plan.list, 0, sz(&[4, topk]), "list"), (&plan.runs, 0, sz(&[12, topk]), "runs")])?;
+                a.extend([Arg::B(&plan.list), Arg::B(&plan.runs)]);
+            }
+            // (not written)
+            None => a.extend([Arg::B(ids), Arg::B(ids)]),
+        }
+        self.run("moe_route", &a, (tokens, 1, 1))?;
+        match (alone, plan) {
+            (Some(plan), _) => *plan.held.lock().unwrap() = (topk, experts),
+            (None, Some(plan)) => self.moe_plan(ids, plan, sz(&[tokens, topk]), experts)?,
+            (None, None) => {}
+        }
+        Ok(())
     }
 
     /// out [rows, inter] = silu(x[:, :inter]) x[:, inter:] for x [rows, 2 inter].
@@ -1176,7 +1281,7 @@ impl Pass<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cut, parts_of, Arg, Gpu, ONE_ORDER, PARTS, TILES};
+    use super::{cut, parts_of, plan_runs, Arg, DenseRef, Gpu, Pairs, Plan, EXPERT_PARTS, ONE_ORDER, PARTS, RUN, TILES};
     use crate::runtime::metal::quant::QMat;
     use crate::runtime::reference::matvec;
     use crate::runtime::reference::testing::{fill, rel};
@@ -1205,6 +1310,8 @@ mod tests {
             let ours = |names: &[&str]| names.iter().any(|n| kernel.starts_with(n));
             let wide = if ours(&["few_", "own_", "largest"]) {
                 PARTS
+            } else if ours(&["experts_"]) {
+                EXPERT_PARTS
             } else if ours(&["many_"]) {
                 TILES
             } else {
@@ -1337,6 +1444,195 @@ mod tests {
         }
     }
 
+    /// A row's sum in the kernels' order (products.metal): by its parts, whole runs of 32 columns, the columns past them the last part's.
+    fn in_order(w: &[f32], x: &[f32], parts: usize) -> f32 {
+        let runs = w.len() / 32;
+        (0..parts).fold(0.0f32, |all, p| {
+            let end = if p + 1 == parts { w.len() } else { 32 * ((p + 1) * runs / parts) };
+            all + (32 * (p * runs / parts)..end).fold(0.0f32, |sum, k| w[k].mul_add(x[k], sum))
+        })
+    }
+
+    /// The experts' products of 1 to 40 tokens, of stacks of four shapes in each layout of the kernels made for speed: each pair's is to the bit what the CPU
+    /// makes of its own token and its own expert in the kernels' order, a pair a group and with those of one expert together, so whatever tokens run beside
+    /// it. The experts are chosen unevenly, so that runs of every length are met (1 to 16 pairs, and more than 16 of one expert); an expert past the last
+    /// gives zeros. Nothing is written past the last pair, and a plan of other pairs is refused.
+    #[test]
+    fn an_experts_product_is_each_pairs_own() {
+        const PAST: f32 = 12345.0;
+        let g = Gpu::open().unwrap();
+        let mut met = [false; RUN + 1];
+        for (o, cols, experts, topk, most) in
+            [(128usize, 256usize, 6usize, 3usize, 130usize), (448, 96, 40, 8, 40), (1792, 160, 12, 4, 40), (64, 176, 9, 2, 130)]
+        {
+            let rows = o * experts;
+            let w: Vec<u16> = fill("experts", rows * cols, -0.1, 0.1).iter().map(|&v| (v.to_bits() >> 16) as u16).collect();
+            let x = fill("experts x", most * topk * cols, -3.0, 3.0);
+            // (a token's experts are each another; low ones oftener than high ones; one pair's is past the last)
+            let ids: Vec<u32> = (0..most * topk)
+                .map(|j| match (j / topk, j % topk) {
+                    (t, i) if t % 2 == 0 => ((i + t / 2 * (t % 3)) % experts) as u32,
+                    (t, i) => ((i * 5 + t * 7) % experts) as u32,
+                })
+                .enumerate()
+                .map(|(j, e)| if j == 2 * topk + 1 { experts as u32 + 3 } else { e })
+                .collect();
+            // (a pack's columns are whole 32s, a dense stack's whole 16s)
+            for bits in [16u32, 6, 5, 4].into_iter().filter(|&b| b == 16 || cols % 32 == 0) {
+                let pack = match bits {
+                    6 => Some(pack::pack_int6_checked(&w, rows, cols).unwrap()),
+                    5 => Some(pack::pack_int5_checked(&w, rows, cols).unwrap()),
+                    4 => Some(pack::pack_int4_checked(&w, rows, cols).unwrap()),
+                    _ => None,
+                };
+                let mut held = w.clone();
+                if let Some(p) = &pack {
+                    assert!(match bits {
+                        6 => pack::unpack_int6(p, &mut held),
+                        5 => pack::unpack_int5(p, &mut held),
+                        _ => pack::unpack_int4(p, &mut held),
+                    });
+                }
+                let (packed, dense) = (pack.map(|p| QMat::of_tiered(&g, &p).unwrap()), g.upload(&held).unwrap());
+                let gather = |p: &mut super::Pass, x: &super::Buf, y: &super::Buf, of: &Pairs| match &packed {
+                    Some(m) => m.gather(p, x, y, of),
+                    None => p.gather(x, &DenseRef { buf: &dense, bf16: true, rows, cols }, y, of),
+                };
+                let held: Vec<f32> = held.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+                // (`each` pairs read one row: the tokens' rows, and the pairs' own)
+                for each in [topk, 1] {
+                    let want: Vec<f32> = (0..most * topk)
+                        .flat_map(|j| {
+                            let (e, x) = (ids[j] as usize, &x[j / each * cols..(j / each + 1) * cols]);
+                            (0..o).map(|r| if e < experts { in_order(&held[(e * o + r) * cols..][..cols], x, EXPERT_PARTS) } else { 0.0 }).collect::<Vec<_>>()
+                        })
+                        .collect();
+                    let (xb, ib) = (g.upload(&x).unwrap(), g.upload(&ids).unwrap());
+                    for tokens in [1usize, 2, 3, 5, 16, 40, 130].into_iter().filter(|&t| t <= most) {
+                        let n = tokens * topk;
+                        let plan = Plan::new(&g, n).unwrap();
+                        let what = format!("{bits} bits, {experts} experts of {o} x {cols}, {n} pairs, {each} a row");
+                        let y = g.upload(&vec![PAST; (n + 4) * o]).unwrap();
+                        let of = Pairs { ids: &ib, plan: Some(&plan), n, experts, topk, each };
+                        let mut p = g.pass().unwrap();
+                        assert!(gather(&mut p, &xb, &y, &of).is_err(), "{what}: a plan not made");
+                        p.moe_plan(&ib, &plan, n, experts).unwrap();
+                        assert!(gather(&mut p, &xb, &y, &Pairs { n: n - each, ..of }).is_err() || n == each, "{what}: a plan of other pairs");
+                        assert!(gather(&mut p, &xb, &y, &Pairs { plan: None, ..of }).is_err(), "{what}: no plan");
+                        gather(&mut p, &xb, &y, &of).unwrap();
+                        p.wait().unwrap();
+                        let (got, past) = y.read::<f32>().split_at(n * o);
+                        assert!(past.iter().all(|&v| v == PAST), "{what}: written past the last");
+                        let apart = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                        assert_eq!(apart, 0, "{what}: values that are not the CPU's in the kernels' order");
+                        // (the plan: each pair once, with its own expert, in runs of `RUN` at most)
+                        let (list, runs) = (plan.list.read::<u32>(), plan.runs.read::<u32>());
+                        let mut seen = vec![0; n];
+                        for run in runs.chunks(3).take(plan_runs(n, experts)) {
+                            let (e, from, n) = (run[0] as usize, run[1] as usize, run[2] as usize);
+                            met[n] = true;
+                            for &j in &list[from..from + n] {
+                                seen[j as usize] += 1;
+                                assert_eq!((ids[j as usize] as usize).min(experts), e);
+                            }
+                        }
+                        assert!(seen.iter().all(|&s| s == 1), "{n} pairs of {experts} experts: each in one run");
+                    }
+                }
+            }
+        }
+        // (a run of each number of pairs that goes another way, and one of the most)
+        for (from, to) in [(1, 1), (2, 2), (3, 4), (5, 8), (9, RUN - 1), (RUN, RUN)] {
+            assert!(met[from..=to].contains(&true), "no run of {from} to {to} pairs");
+        }
+    }
+
+    /// A token whose scores are not numbers, all of them or some, takes each of its experts once: every pair's product is written, and the tokens beside it
+    /// have the bits they have without it. (A kernel that takes the pairs of one expert is launched only where the pass has as many tokens.)
+    #[test]
+    fn a_token_whose_scores_are_not_numbers_takes_each_of_its_experts_once() {
+        const PAST: f32 = 12345.0;
+        let g = Gpu::open().unwrap();
+        let (experts, o, cols) = (48usize, 128usize, 96usize);
+        let w: Vec<u16> = fill("not numbers, w", experts * o * cols, -0.1, 0.1).iter().map(|&v| (v.to_bits() >> 16) as u16).collect();
+        let held: Vec<f32> = w.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+        let (dense, x) = (g.upload(&w).unwrap(), fill("not numbers, x", 5 * cols, -3.0, 3.0));
+        let xb = g.upload(&x).unwrap();
+        // (every score; each lane's first expert, whose second has a number or none; every fifth)
+        let kinds: [(&str, fn(usize) -> bool); 3] = [("every", |_| true), ("the first 32", |e| e < 32), ("every fifth", |e| e % 5 == 0)];
+        for (topk, tokens, score) in [4usize, 8].into_iter().flat_map(|k| (1..=5usize).flat_map(move |t| (0..3u32).map(move |s| (k, t, s)))) {
+            let n = tokens * topk;
+            let run = |logits: &[f32]| {
+                let (lb, ids, w, plan) = (g.upload(logits).unwrap(), g.buffer(4 * n).unwrap(), g.buffer(4 * n).unwrap(), Plan::new(&g, n).unwrap());
+                let y = g.upload(&vec![PAST; n * o]).unwrap();
+                let mut p = g.pass().unwrap();
+                p.moe_route(&lb, &ids, &w, experts, topk, score, true, 1.0, tokens, Some(&plan)).unwrap();
+                let of = Pairs { ids: &ids, plan: Some(&plan), n, experts, topk, each: topk };
+                p.gather(&xb, &DenseRef { buf: &dense, bf16: true, rows: experts * o, cols }, &y, &of).unwrap();
+                p.wait().unwrap();
+                (ids.read::<u32>().to_vec(), w.read::<f32>().to_vec(), y.read::<f32>().to_vec())
+            };
+            let numbers = fill("not numbers, scores", tokens * experts, -4.0, 4.0);
+            let (ids, weights, _) = run(&numbers);
+            for (kind, no) in kinds {
+                let (bad, mut scores) = (tokens / 2, numbers.clone());
+                (0..experts).filter(|&e| no(e)).for_each(|e| scores[bad * experts + e] = f32::NAN);
+                let what = format!("{topk} experts a token, {tokens} tokens, score {score}, {kind} not a number");
+                let got = run(&scores);
+                assert_eq!(got.2.iter().filter(|&&v| v == PAST).count(), 0, "{what}: values no launch has written");
+                for t in 0..tokens {
+                    let own = &got.0[t * topk..][..topk];
+                    assert!(own.iter().all(|&e| (e as usize) < experts && own.iter().filter(|&&f| f == e).count() == 1), "{what}: token {t} takes {own:?}");
+                    if t != bad {
+                        assert_eq!(own, &ids[t * topk..][..topk], "{what}: token {t}'s experts");
+                        assert_eq!(got.1[t * topk..][..topk], weights[t * topk..][..topk], "{what}: token {t}'s weights");
+                    }
+                    for (k, &e) in own.iter().enumerate() {
+                        let y = &got.2[(t * topk + k) * o..][..o];
+                        let same = (0..o).all(|r| y[r] == in_order(&held[(e as usize * o + r) * cols..][..cols], &x[t * cols..][..cols], EXPERT_PARTS));
+                        assert!(same, "{what}: token {t}'s product by expert {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A router's choice makes the plan of its pairs, for one token by itself (`moe_route`) as for several (`moe_plan`): each pair once, with its own expert.
+    #[test]
+    fn a_choice_is_planned_for_one_token_as_for_several() {
+        let g = Gpu::open().unwrap();
+        for (experts, topk) in [(6usize, 1usize), (6, 6), (48, 4), (200, 32)] {
+            let logits = fill("choice", 20 * experts, -4.0, 4.0);
+            let lb = g.upload(&logits).unwrap();
+            for tokens in [1usize, 2, 20] {
+                let n = tokens * topk;
+                let (ids, w, plan) = (g.buffer(4 * n).unwrap(), g.buffer(4 * n).unwrap(), Plan::new(&g, n).unwrap());
+                let mut p = g.pass().unwrap();
+                p.moe_route(&lb, &ids, &w, experts, topk, 0, true, 1.0, tokens, Some(&plan)).unwrap();
+                let short = Plan::new(&g, n.div_ceil(2)).unwrap();
+                assert!(p.moe_route(&lb, &ids, &w, experts, topk, 0, true, 1.0, tokens, Some(&short)).is_err() || n == 1, "a plan of fewer pairs");
+                p.wait().unwrap();
+                let ids = ids.read::<u32>();
+                for (t, own) in ids.chunks(topk).enumerate() {
+                    let mut want: Vec<u32> = (0..experts as u32).collect();
+                    want.sort_by(|&a, &b| logits[t * experts + b as usize].total_cmp(&logits[t * experts + a as usize]));
+                    assert_eq!(own, &want[..topk], "{topk} of {experts} experts, token {t}");
+                }
+                assert_eq!(*plan.held.lock().unwrap(), (n, experts));
+                let (list, runs) = (plan.list.read::<u32>(), plan.runs.read::<u32>());
+                let mut seen = vec![0; n];
+                for run in runs.chunks(3).take(plan_runs(n, experts)) {
+                    assert!(run[2] as usize <= RUN);
+                    for &j in &list[run[1] as usize..][..run[2] as usize] {
+                        seen[j as usize] += 1;
+                        assert_eq!(ids[j as usize], run[0]);
+                    }
+                }
+                assert!(seen.iter().all(|&s| s == 1), "{topk} of {experts} experts, {tokens} tokens: each pair in one run");
+            }
+        }
+    }
+
     /// Products of 1 to 56 tokens by a matrix of each layout, cut in eight, four and two parts. Up to `ONE_ORDER` tokens each token's product is to the bit
     /// what the CPU makes of it in the order the kernels are written to (products.metal), so whatever runs beside it, and so are the products of the rows of
     /// replies (`Pass::written`) beside a prompt's 48 to 132 tokens; every other is the reference's to 1e-5 of the largest. Nothing is written past the last.
@@ -1344,14 +1640,6 @@ mod tests {
     fn a_product_of_any_count_of_tokens_is_each_tokens_own() {
         const PAST: f32 = 12345.0;
         let (g, most) = (Gpu::open().unwrap(), 148);
-        // (a row's sum by its parts: whole runs of 32 columns, the columns past them the last part's)
-        let in_order = |w: &[f32], x: &[f32], parts: usize| {
-            let runs = w.len() / 32;
-            (0..parts).fold(0.0f32, |all, p| {
-                let end = if p + 1 == parts { w.len() } else { 32 * ((p + 1) * runs / parts) };
-                all + (32 * (p * runs / parts)..end).fold(0.0f32, |sum, k| w[k].mul_add(x[k], sum))
-            })
-        };
         for (rows, cols, layouts) in
             [(192usize, 160usize, &[16u32, 6, 5, 4][..]), (1088, 416, &[16, 6, 5, 4]), (2112, 288, &[16, 6, 5, 4]), (4160, 96, &[16, 6]), (576, 176, &[16])]
         {

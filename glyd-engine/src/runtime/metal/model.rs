@@ -7,7 +7,7 @@
 //!
 //! Like the CPU backend it is a scheduler's step of a sequence a slot (`ModelStep` in slot mode) and the `Gen` of `run`'s one answer: each slot has its own
 //! keys and values for the whole context, made the first time the slot is used.
-use super::gpu::{cache_rows, AttnShape, Buf, Gpu, HeadRule, Pass};
+use super::gpu::{cache_rows, AttnShape, Buf, Gpu, HeadRule, Pairs, Pass, Plan};
 use super::quant::AfMat;
 use super::saved::Lin;
 use super::seam::Mat;
@@ -151,7 +151,7 @@ impl Experts {
         Ok(inter)
     }
 
-    /// The weights of every expert, and the bytes they hold.
+    /// The weights of every expert.
     fn weights(&self) -> usize {
         match self {
             Experts::Joined { gate_up, down } => gate_up.weights() + down.weights(),
@@ -159,6 +159,20 @@ impl Experts {
         }
     }
 
+    /// Every expert's weights as a pass's cost counts them (`PassCost::params`).
+    fn work(&self) -> f64 {
+        match self {
+            Experts::Joined { gate_up, down } => gate_up.gather_work() + down.gather_work(),
+            Experts::Affine { .. } => super::PLAIN_PACK * self.weights() as f64,
+        }
+    }
+
+    /// Whether their products take the pairs of one expert together (`Lin::takes_plans`).
+    fn takes_plans(&self) -> bool {
+        matches!(self, Experts::Joined { gate_up, down } if gate_up.takes_plans() || down.takes_plans())
+    }
+
+    /// The bytes they hold.
     fn bytes(&self) -> usize {
         match self {
             Experts::Joined { gate_up, down } => gate_up.bytes() + down.bytes(),
@@ -166,24 +180,24 @@ impl Experts {
         }
     }
 
-    /// The first products of `pairs` pairs, `topk` a token, expert `ids[j]`'s: y [pairs, 2 inter], the gate's then the up's.
-    #[allow(clippy::too_many_arguments)]
-    fn gate_up(&self, p: &mut Pass, x: &Buf, ids: &Buf, y: &Buf, pairs: usize, topk: usize, e: usize, inter: usize) -> Result<()> {
+    /// The first products of the pairs of the tokens' rows `x`, each its expert's: y [pairs, 2 inter], the gate's then the up's.
+    fn gate_up(&self, p: &mut Pass, x: &Buf, y: &Buf, of: &Pairs, inter: usize) -> Result<()> {
+        let of = &Pairs { each: of.topk, ..*of };
         match self {
-            Experts::Joined { gate_up, .. } => gate_up.gather(p, x, ids, y, pairs, topk, e),
+            Experts::Joined { gate_up, .. } => gate_up.gather(p, x, y, of),
             Experts::Affine { gate, up, .. } => {
-                gate.gather(p, x, ids, y, pairs, topk, e, (2 * inter, 0))?;
-                up.gather(p, x, ids, y, pairs, topk, e, (2 * inter, inter))
+                gate.gather(p, x, y, of, (2 * inter, 0))?;
+                up.gather(p, x, y, of, (2 * inter, inter))
             }
         }
     }
 
     /// The experts' outputs of the pairs' activations `x` [pairs, inter]: y [pairs, d].
-    #[allow(clippy::too_many_arguments)]
-    fn down(&self, p: &mut Pass, x: &Buf, ids: &Buf, y: &Buf, pairs: usize, e: usize, d: usize) -> Result<()> {
+    fn down(&self, p: &mut Pass, x: &Buf, y: &Buf, of: &Pairs, d: usize) -> Result<()> {
+        let of = &Pairs { each: 1, ..*of };
         match self {
-            Experts::Joined { down, .. } => down.gather(p, x, ids, y, pairs, 1, e),
-            Experts::Affine { down, .. } => down.gather(p, x, ids, y, pairs, 1, e, (d, 0)),
+            Experts::Joined { down, .. } => down.gather(p, x, y, of),
+            Experts::Affine { down, .. } => down.gather(p, x, y, of, (d, 0)),
         }
     }
 }
@@ -231,6 +245,8 @@ struct MoeScratch {
     logits: Buf,
     ids: Buf,
     w: Buf,
+    /// The pairs by their experts, for the products of the pairs that chose one expert to be made together.
+    plan: Plan,
     gu: Buf,
     act: Buf,
     ey: Buf,
@@ -1036,8 +1052,7 @@ impl MetalModel {
                     c.attn.push((super::PassCost::attn_width(*heads, *hd, *vd), *window as usize));
                 }
                 Layer::Moe { router, held, experts, topk, shared, .. } => {
-                    let all = super::PLAIN_PACK * held.weights() as f64;
-                    c.params += lin(router) + all * *topk as f64 / (*experts).max(1) as f64;
+                    c.params += lin(router) + held.work() * *topk as f64 / (*experts).max(1) as f64;
                     if let Some((a, b, d)) = shared {
                         c.params += lin(a) + lin(b) + lin(d);
                     }
@@ -1132,7 +1147,16 @@ impl MetalModel {
             u: f(iw)?,
             last: gpu.buffer(4 * d * heads)?,
             moe: match moe {
-                true => Some(MoeScratch { logits: f(ew)?, ids: f(pk)?, w: f(pk)?, gu: f(pk * 2 * gw)?, act: f(pk * gw)?, ey: f(pk * d)?, sh: f(d)? }),
+                true => Some(MoeScratch {
+                    logits: f(ew)?,
+                    ids: f(pk)?,
+                    w: f(pk)?,
+                    plan: Plan::new(gpu, rows * pk)?,
+                    gu: f(pk * 2 * gw)?,
+                    act: f(pk * gw)?,
+                    ey: f(pk * d)?,
+                    sh: f(d)?,
+                }),
                 false => None,
             },
         })
@@ -1507,10 +1531,12 @@ impl MetalModel {
                     // (each launch below holds its buffers to the numbers it is given: the launchers' checks)
                     norm(&mut p, nw, &s.x, &s.h, d, t)?;
                     router.product(&mut p, &s.h, &ms.logits, t)?;
-                    p.moe_route(&ms.logits, &ms.ids, &ms.w, *experts, *topk, *score, *renorm, *scale, t)?;
-                    held.gate_up(&mut p, &s.h, &ms.ids, &ms.gu, pairs, *topk, *experts, i)?;
+                    let plan = held.takes_plans().then_some(&ms.plan);
+                    p.moe_route(&ms.logits, &ms.ids, &ms.w, *experts, *topk, *score, *renorm, *scale, t, plan)?;
+                    let of = Pairs { ids: &ms.ids, plan, n: pairs, experts: *experts, topk: *topk, each: *topk };
+                    held.gate_up(&mut p, &s.h, &ms.gu, &of, i)?;
                     p.silu_halves(&ms.gu, &ms.act, pairs, i)?;
-                    held.down(&mut p, &ms.act, &ms.ids, &ms.ey, pairs, *experts, d)?;
+                    held.down(&mut p, &ms.act, &ms.ey, &of, d)?;
                     if let Some((sg, su, sd)) = shared {
                         Self::gated(&mut p, (sg, su, sd), s, &ms.sh, t)?;
                     }
