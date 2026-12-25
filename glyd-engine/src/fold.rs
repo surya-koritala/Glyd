@@ -1790,6 +1790,11 @@ fn kv_floor(b: i64, h: i64, sms: i64) -> i32 {
     }
 }
 
+/// `kv_floor` of a decode call of `b` sequences and `h` kv heads on the current GPU.
+pub(crate) fn decode_floor(b: usize, h: usize) -> Result<i64> {
+    Ok(kv_floor(b as i64, h as i64, sm_count()?) as i64)
+}
+
 /// The GPU's SMs (the library's sm_count).
 fn sm_count() -> Result<i64> {
     Ok((D::attribute(D::current_device()?, Attr::Sms)? as i64).max(1))
@@ -2023,18 +2028,26 @@ fn merged_apart(group: usize, tiles: usize) -> bool {
 }
 
 /// The sequences the CTAs of a decode attention call take together (`Joined::led`, int32 [n parts]), by the fold_kv_joined kernel: of `n` rows of the conversations `slot`
-/// (int32 each, negative for a padding row), a row's query heads in `parts` sequences whose lengths and first tokens are `lens` and `first`, for calls of `splits` splits, at most `most`
-/// sequences together. (Which go together changes what is read, never a sequence's bits.)
+/// (int32 each, negative for a padding row), a row's query heads in `parts` sequences whose lengths and first tokens are `lens` and `first`, for one call of them all over `heads` kv heads and
+/// `splits` splits, at most `most` sequences together. The kernel takes a block's sequences to have shares of as many pages, so their plan here is the call's own, its floor with it.
 ///
 /// # Safety
 /// Live buffers of those sizes; a context with the engine's module is current.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn kv_joined(slot: u64, (n, parts): (usize, usize), (lens, first): (u64, u64), splits: i64, most: usize, led: u64, cs: Stream) -> Result<()> {
+pub unsafe fn kv_joined(
+    slot: u64,
+    (n, parts, heads): (usize, usize, usize),
+    (lens, first): (u64, u64),
+    splits: i64,
+    most: usize,
+    led: u64,
+    cs: Stream,
+) -> Result<()> {
     use crate::dev::here;
     use crate::kt;
     use crate::launch;
     let g = [((n * parts) as u32).div_ceil(256), 1, 1];
-    let floor = kv_floor((n * parts) as i64, 1, sm_count()?);
+    let floor = decode_floor(n * parts, heads)? as i32;
     launch!(here::<kt::fold_kv_joined>()?, g, [256, 1, 1], cs; slot, n as i32, parts as i32, lens, first, splits as i32, kv_ppc_min(), floor, most as i32, led)
 }
 

@@ -63,10 +63,10 @@ pub(super) struct Lossless {
     pub seen: Vec<u32>,
     pub rows_k: Buf,
     pub rows_v: Buf,
-    /// A pass's rows' slots in each group's blocks, and for each kind of decode (window, sequences a row, query heads a kv head in a sequence) the rows' lengths and first tokens and
+    /// A pass's rows' slots in each group's blocks, and for each kind of decode (window, sequences a row, query heads a kv head in a sequence, kv heads) the rows' lengths and first tokens and
     /// which are read together (`Dyn::joined_prepare`): made once a pass (`kv12_prepare`), every layer's write and decode reading its part's rows.
     pub slots: Vec<Buf>,
-    pub kinds: Vec<(usize, usize, usize)>,
+    pub kinds: Vec<(usize, usize, usize, usize)>,
     pub lens: Vec<Buf>,
     pub first: Vec<Buf>,
     pub led: Vec<Buf>,
@@ -238,11 +238,11 @@ impl Lossless {
             let (g, parts) = if s.one { (1, 1) } else { (nq / s.heads, (nq / s.heads).div_ceil(MAX_G)) };
             widest = widest.max(s.heads * s.channels);
             let stage_blocks = super::kv12::stage_blocks(&s, ctx, chunk);
-            let kind = match kinds.iter().position(|&k| k == (s.window, parts, g / parts)) {
+            let kind = match kinds.iter().position(|&k| k == (s.window, parts, g / parts, s.heads)) {
                 _ if s.one => 0,
                 Some(i) => i,
                 None => {
-                    kinds.push((s.window, parts, g / parts));
+                    kinds.push((s.window, parts, g / parts, s.heads));
                     kinds.len() - 1
                 }
             };
@@ -399,10 +399,10 @@ impl Dyn {
             }
         }
         self.at.set(None);
-        for (i, &(window, sp, g)) in lx.kinds.iter().enumerate() {
+        for (i, &(window, sp, g, h)) in lx.kinds.iter().enumerate() {
             self.kern.kv12_rows(s, pos.1, n, (0, 0), window, sp, 0, lx.lens[i].ptr, lx.first[i].ptr)?;
             let splits = self.ldec.as_ref().map_or(lx.splits, |d| d.splits_of(window));
-            self.joined_prepare((sp, g), (lx.lens[i].ptr, lx.first[i].ptr), splits, lx.led[i].ptr)?;
+            self.joined_prepare((sp, g, h), (lx.lens[i].ptr, lx.first[i].ptr), splits, lx.led[i].ptr)?;
         }
         Ok(())
     }

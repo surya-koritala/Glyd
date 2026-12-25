@@ -35,11 +35,11 @@ pub const MAX_DG: usize = 8;
 
 /// The GPU library's decode for the attention layers whose shapes it takes (`AttnOp::lib_decode`), over a bf16 cache (glyd_gpu_kv_decode_bf16) as over 12-bit pages
 /// (kv_decode_from): one kernel, plan and merge, so the two caches give a decode row the same bits. Its splits (the 12-bit pages' too), its workspace, and each kind of
-/// call's (window, calls a row, query heads a kv head in a call) rows' lengths and first tokens, made once a pass (`prepare`), and which of its rows are read together (`fold::Joined`).
+/// call's (window, calls a row, query heads a kv head in a call, kv heads) rows' lengths and first tokens, made once a pass (`prepare`), and which of its rows are read together (`fold::Joined`).
 pub(super) struct LibDecode {
     pub splits: i64,
     ws: crate::dev::Buf,
-    kinds: Vec<(usize, usize, usize)>,
+    kinds: Vec<(usize, usize, usize, usize)>,
     /// Each kind's splits: what a row of its window can use at most (`splits_of`).
     grid: Vec<i64>,
     lens: Vec<crate::dev::Buf>,
@@ -94,7 +94,7 @@ impl LibDecode {
         let calls = calls_of(ops.iter().copied());
         let mut kinds = Vec::new();
         for a in &ops {
-            let k = (a.window, a.dparts(), a.nq / a.nk / a.dparts());
+            let k = (a.window, a.dparts(), a.nq / a.nk / a.dparts(), a.nk);
             if !kinds.contains(&k) {
                 kinds.push(k);
             }
@@ -1234,21 +1234,21 @@ impl Dyn {
     /// rows, whatever sequences they are (a row's entries depend on its position alone, and a part's rows are at its row0 in them as in `pos`).
     pub(super) unsafe fn lib_decode_prepare(&self, n: usize, pos: (u64, u64)) -> Result<()> {
         let Some(ld) = &self.ldec else { return Ok(()) };
-        for (i, &(window, sp, g)) in ld.kinds.iter().enumerate() {
+        for (i, &(window, sp, g, h)) in ld.kinds.iter().enumerate() {
             self.kern.kv12_rows(self.dev.stream, pos.1, n, (0, 0), window, sp, 0, ld.lens[i].ptr, ld.first[i].ptr)?;
-            self.joined_prepare((sp, g), (ld.lens[i].ptr, ld.first[i].ptr), ld.grid[i], ld.led[i].ptr)?;
+            self.joined_prepare((sp, g, h), (ld.lens[i].ptr, ld.first[i].ptr), ld.grid[i], ld.led[i].ptr)?;
         }
         Ok(())
     }
 
-    /// Which of a pass's leading rows (`Dyn::lead`) the decode attention reads together (`fold::Joined`), for a kind of calls of `sp` sequences a row and `g` query heads a kv head, whose lengths and
+    /// Which of a pass's leading rows (`Dyn::lead`) the decode attention reads together (`fold::Joined`), for a kind of calls of `sp` sequences a row and `g` query heads to each of `h` kv heads, whose lengths and
     /// first tokens are made (their calls' grids of `splits` splits): a sequence's own token and the guesses after it, whose keys and values are then read once, and the sequences one row's query
     /// heads are in. To `led`.
-    pub(super) unsafe fn joined_prepare(&self, (sp, g): (usize, usize), seqs: (u64, u64), splits: i64, led: u64) -> Result<()> {
+    pub(super) unsafe fn joined_prepare(&self, (sp, g, h): (usize, usize, usize), seqs: (u64, u64), splits: i64, led: u64) -> Result<()> {
         let lead = if self.parts.is_empty() { 0 } else { self.lead.get() };
         match self.paged.as_ref().and_then(|pg| pg.rows.as_ref()) {
             Some(rt) if lead > 0 && joins_rows() => {
-                crate::fold::kv_joined(rt.slot_at(), (lead, sp), seqs, splits, crate::fold::joined_most(g, self.joined_tiles(sp, g)), led, self.dev.stream)
+                crate::fold::kv_joined(rt.slot_at(), (lead, sp, h), seqs, splits, crate::fold::joined_most(g, self.joined_tiles(sp, g)), led, self.dev.stream)
             }
             _ => Ok(()),
         }
@@ -1271,7 +1271,7 @@ impl Dyn {
     unsafe fn lib_decode_at(&self, a: &AttnOp, n: usize, x: &AttnArgs, tab: (u64, usize), row0: usize, lead: bool) -> Result<()> {
         let ld = self.ldec.as_ref().expect("a library decode");
         let (sp, g) = (a.dparts(), a.nq / a.nk / a.dparts());
-        let k = ld.kinds.iter().position(|&k| k == (a.window, sp, g)).expect("a kind of the description's");
+        let k = ld.kinds.iter().position(|&k| k == (a.window, sp, g, a.nk)).expect("a kind of the description's");
         let at = 4 * (row0 * sp) as u64;
         self.dcalls.set(self.dcalls.get() + 1);
         let stride = (a.nq * a.d / sp) as i64;

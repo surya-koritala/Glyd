@@ -1480,8 +1480,8 @@ pub fn run() -> Result<bool> {
         ((8, 128, 4), 1, 100, false),
         ((8, 128, 1), 1, 0, false),
     ] {
-        // (the floor a model's decode sets, and a plan of few shares)
-        for floor in [32, 1] {
+        // (the floor a model's decode sets, and the GPU's own: a plan of few shares, by the call's sequences and kv heads)
+        for floor in [32, 0] {
             ok &= joined::check(&lib, &dev, shape, parts, (window, floor), round)?;
         }
     }

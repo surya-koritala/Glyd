@@ -69,13 +69,14 @@ fn talk(r: &mut Rng, n: usize, h: usize, d: usize) -> (Vec<u16>, Vec<u16>) {
 }
 
 /// `h` kv heads of `d` channels, `g` query heads to each in a sequence, a row's query heads in `parts` sequences, a window of `window` tokens (0: none): over 12-bit pages and over a bf16 cache, each
-/// row together with its conversation's others, in blocks of one tile of 8 columns and of two, against the call that gives each a block of its own, the plan's floor `floor`. A row's table holds the blocks of the pages it reads and no others, as
+/// row together with its conversation's others, in blocks of one tile of 8 columns and of two, against the call that gives each a block of its own, the plan's floor `floor` (0: the GPU's own for the call's sequences and heads, which the grouping has to take too). A row's table holds the blocks of the pages it reads and no others, as
 /// a step's do: any other page of it is one of no numbers. The controls: with one row's length a token less, or a window's start at the first one's page where it begins in the next, that row's
 /// outputs change and no other's do.
 pub(super) fn check(lib: &Lib, dev: &Dev, (h, d, g): (usize, usize, usize), parts: usize, (window, floor): (usize, i64), round: bool) -> Result<bool> {
     const A: i64 = 15;
     let what = format!(
-        "{h} heads x {d}, {g} queries to a head in {parts} calls, a window of {window}, a floor of {floor}: a step's rows of one conversation read together"
+        "{h} heads x {d}, {g} queries to a head in {parts} calls, a window of {window}, {}: a step's rows of one conversation read together",
+        if floor == 0 { "the GPU's own floor".into() } else { format!("a floor of {floor}") }
     );
     if !crate::fold::on() {
         println!("ok   {what}: not run, the library's kernels asked for");
@@ -164,6 +165,8 @@ pub(super) fn check(lib: &Lib, dev: &Dev, (h, d, g): (usize, usize, usize), part
     let firsts: Vec<i32> = lens.iter().map(|&l| if window > 0 { (l - window as i32).max(0) } else { 0 }).collect();
     let (qb, tb, sb, lb, fb) = (up16(&q)?, up32(&table)?, up32(&slot_of)?, up32(&lens)?, up32(&firsts)?);
     lib.kv_floor_set(floor as i32)?;
+    // (the calls' own, where the GPU's is asked for)
+    let floor = crate::fold::decode_floor(b, h)?;
     let splits = lib.kv_decode_splits(1, h as i64, 32768 / 16)?;
     let ws = Buf::zeroed(lib.kv_decode_workspace(b as i64, h as i64, g as i64, d as i64, splits)?)?;
     let scale = 1.0 / (d as f64).sqrt();
@@ -205,7 +208,7 @@ pub(super) fn check(lib: &Lib, dev: &Dev, (h, d, g): (usize, usize, usize), part
         forms += 1;
         let led = Buf::zeroed(4 * b)?;
         // SAFETY: as above.
-        unsafe { crate::fold::kv_joined(sb.ptr, (n, parts), (lb.ptr, fb.ptr), splits, most, led.ptr, dev.stream)? };
+        unsafe { crate::fold::kv_joined(sb.ptr, (n, parts, h), (lb.ptr, fb.ptr), splits, most, led.ptr, dev.stream)? };
         dev.sync()?;
         let mut got = vec![0i32; b];
         led.read(0, &mut got)?;
