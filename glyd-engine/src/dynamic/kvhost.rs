@@ -1,6 +1,7 @@
 //! The description executor's blocks in the host tier of KV pages (#569; src/kv_host.rs, docs/serve-api.md "The host tier of KV pages"). A named block that the
 //! pools will take for another use, or drop for room, is copied to the host before the step that writes it (`Pages::clean_next`, `take_leaving`):
-//! in every layer group that holds its name, each ring's bytes of it as the pools hold them, the copy a swap makes of a sequence (src/dynamic/swap.rs): a ring in
+//! in every layer group that holds its name (a sliding group's only where a request may go on from there: not a block that a window has passed and that lies in no
+//! window worth keeping, `Pool::passed`), each ring's bytes of it as the pools hold them, the copy a swap makes of a sequence (src/dynamic/swap.rs): a ring in
 //! bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its keys), a ring in 12-bit pages as `Lib::kv_save` images its page
 //! (the page, the escape chunks its directory names, its raw slab where it is raw), with the places of chunks and of a slab it does not hold left out. A model
 //! with recurrent states (the delta rule's, Mamba-2's, Kimi delta attention's, the short convolutions', DeepSeek-V4's compressors' open windows) has the states
@@ -1000,16 +1001,23 @@ impl Dyn {
         if !(pg.pages.came_back(k) || hx.stage.borrow().quiet()?) {
             return Ok(());
         }
-        self.host_tell(k);
+        let passing = self.host_passing();
+        self.host_tell(k, &passing);
         self.host_copy(Which::Keys(&[k]), false)
     }
 
-    /// The block named `key` owed to the host with every group's block that holds the name, where it is not already: its states are to go.
-    fn host_tell(&mut self, key: u128) {
+    /// The blocks that the sequences whose blocks go next (`Queue::ahead`) will give up as passed (`Pages::passing`).
+    fn host_passing(&self) -> Vec<(usize, u32)> {
+        self.host_kv.as_ref().zip(self.paged.as_ref()).map_or_else(Vec::new, |(hx, pg)| pg.pages.passing(&hx.q.borrow().ahead))
+    }
+
+    /// The block named `key` owed to the host with every group's block that holds the name, where it is not already: its states are to go, or it goes next itself. Not those of `passing`
+    /// (`Pages::passing`), which no request goes on from.
+    fn host_tell(&mut self, key: u128, passing: &[(usize, u32)]) {
         let (Some(hx), Some(pg)) = (self.host_kv.as_mut(), self.paged.as_mut()) else { return };
         let q = hx.q.get_mut();
         if !q.owed.iter().any(|o| o.key == key) {
-            q.owed.extend(pg.pages.tell(key).map(Owed::from));
+            q.owed.extend(pg.pages.tell(key, passing).map(Owed::from));
         }
     }
 
@@ -1208,7 +1216,8 @@ impl Dyn {
         let hx = self.host_kv.as_mut().expect("on");
         if hx.stage.get_mut().ahead() {
             let next = std::mem::take(&mut hx.q.get_mut().next);
-            self.named.lru.unsent().into_iter().chain(next).for_each(|k| self.host_tell(k));
+            let passing = self.host_passing();
+            self.named.lru.unsent().into_iter().chain(next).for_each(|k| self.host_tell(k, &passing));
         }
         Ok(())
     }
@@ -1882,15 +1891,15 @@ mod tests {
     /// every entry a step at its end reads holds the tokens of a sequence that ran them and never lost a block. Its blocks are found by name afterwards as any are.
     #[test]
     fn a_conversations_blocks_that_left_the_pools_come_back_from_the_host() {
-        // (the whole of its start, ten blocks; and a request that shares its first six alone, whose window is of blocks the sliding group passed in the middle of the
-        // conversation: those on the host are its to read, by the same names, and hold the same tokens)
+        // (the whole of its start, ten blocks; and the first six, where its prompt ended: their window is of blocks the sliding group passed as the reply was written, which are kept for the next
+        // turn (`Pages::prompt_ends`), and come back by the same names with the same tokens)
         for start in [10, 6] {
-            come_back(start);
+            come_back(start, 6);
         }
     }
 
-    /// `a_conversations_blocks_that_left_the_pools_come_back_from_the_host` for a next request that shares the conversation's first `start` blocks.
-    fn come_back(start: usize) {
+    /// `a_conversations_blocks_that_left_the_pools_come_back_from_the_host` for a next request that shares the conversation's first `start` blocks, whose prompt was `prompt` blocks.
+    fn come_back(start: usize, prompt: usize) {
         let (slots, ctx, slack, window) = (3, 1024, 32, 48);
         let mut p = Pages::new(&[24, 24], &[None, Some(window + slack)], slots, ctx);
         p.host_keep(true);
@@ -1926,6 +1935,7 @@ mod tests {
         // the conversation: 160 tokens in passes of 32, its full blocks named after each pass (as the scheduler does)
         let conv = toks(1, 160);
         let keys = crate::kv::block_names(root, &conv);
+        p.prompt_ends(0, prompt * BLOCK, BLOCK, slack);
         for to in (32..=160).step_by(32) {
             assert!(p.grow(0, to));
             assert_eq!(out(&gpu, &mut p, &mut store), 0, "nothing leaves while there is room");
@@ -2046,7 +2056,7 @@ mod tests {
         assert_eq!(p.adopt(1, &keys, slack), 320);
         p.release(1);
         // copied ahead: of the 5 blocks a growth takes first, 3 are free, so the 2 oldest named ones (the chain's end), each in both groups; told once
-        let ahead: Vec<Leaving> = p.clean_next(&[], 8, 5, &[0, 1]).into_iter().filter_map(|k| p.tell(k)).collect();
+        let ahead: Vec<Leaving> = p.clean_next(&[], 8, 5, &[0, 1]).into_iter().filter_map(|k| p.tell(k, &[])).collect();
         assert_eq!(ahead.iter().map(|l| (l.key, l.blocks.len())).collect::<Vec<_>>(), vec![(keys[19], 2), (keys[18], 2)]);
         assert!(p.clean_next(&[], 8, 5, &[0, 1]).is_empty());
         owe(&mut q, ahead);
