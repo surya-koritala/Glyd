@@ -5477,6 +5477,7 @@ impl Dyn {
             return self.mark("mixture of experts");
         };
         let sc = self.moe_sc.get().ok_or_else(|| Error("no mixture-of-experts scratch".into()))?;
+        sc.may_tile(!self.even_sums());
         if let Some((post_w, pe)) = m.expert_norm {
             layer.forward_normed(&self.lib, sc, s, h, x, n, y, layer.w.router.ptr, m.logit_scale, p.small[post_w].ptr, pe, self.moe_inv.ptr)?;
         } else if let Some((norm_w, eps)) = m.out_norm {

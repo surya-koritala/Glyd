@@ -2282,12 +2282,12 @@ impl MoeLayer {
         }
         self.check_room(sc, t)?;
         let hopper = self.hopper(sc, t, way, calls)?;
-        // (the experts in one launch, the same bits, where that was measured to be the faster: `ExpertsCore::choice`)
+        // (the experts in one launch where that was measured to be the faster: `ExpertsCore::choice`. The same bits, but for a round of many users where the pass lets them be others: `MoeScratch::may_tile`)
         if let (None, None, true, Down::Block(down)) = (&hopper, way, calls <= 1 && self.cache.is_none() && c.router.zero == 0, &self.w.down) {
             let whole = [&self.w.up, down].iter().all(|st| st.tp_rows == 0 && st.placed == 0);
             let (kk, act) = (c.router.top_k, c.fused());
             let room = sc.ws.bytes >= pairs * c.hidden * 4 && sc.board.bytes >= experts_core::board_ints(t, kk, c.hidden) * 4;
-            if whole && room && ExpertsCore::choice(&self.w.up.pack, &down.pack, c.experts, act, t, kk)?.is_some() {
+            if whole && room && ExpertsCore::choice(&self.w.up.pack, &down.pack, c.experts, act, (t, kk), sc.tile.get())?.is_some() {
                 let call = experts_core::Call {
                     up: &self.w.up.pack,
                     down: &down.pack,
@@ -2303,6 +2303,7 @@ impl MoeLayer {
                     a: sc.a.ptr,
                     slots: sc.ws.ptr,
                     y,
+                    tile: sc.tile.get(),
                 };
                 return sc.core.run(s, &call);
             }
@@ -3077,6 +3078,8 @@ pub struct MoeScratch {
     /// The experts in one launch, and the board it takes its work from (`experts_core::board_ints`)
     core: ExpertsCore,
     board: Buf,
+    /// Whether the calls from now on may have the bits of the launch's wider tile (`may_tile`)
+    tile: std::cell::Cell<bool>,
     /// The experts of a pass of many rows on Hopper, and the tiles they take a plan's pairs in (`experts_hopper::tile_bytes`)
     hopper: ExpertsHopper,
     tiles: Buf,
@@ -3259,6 +3262,12 @@ impl Sizes {
 }
 
 impl MoeScratch {
+    /// Whether the calls from now on may take the wider tile of a round of many users (`experts_core::Form::Tile`): a row then has other bits in a pass of more than 32 rows than in one of fewer. Not until this is
+    /// said, and never where every row is to have the bits it has alone.
+    pub fn may_tile(&self, on: bool) {
+        self.tile.set(on);
+    }
+
     /// Where a second product in a block layout leaves the pairs' weighted sums, a pair at its place among the rows' choices (`MoeLayer::rows_sum` adds them up).
     #[cfg(feature = "dev")]
     pub(crate) fn weighted(&self) -> &Buf {
@@ -3386,6 +3395,7 @@ impl MoeScratch {
             done: Buf::zeroed(z.units * 4)?,
             core: ExpertsCore::load()?,
             board: Buf::new(z.board.max(16))?,
+            tile: Default::default(),
             hopper: ExpertsHopper::load(dev)?,
             tiles: Buf::new(z.tiles.max(16))?,
             rk: RowsKern::load(dev)?,
@@ -3426,6 +3436,7 @@ impl MoeScratch {
             done: Buf::zeroed(16)?,
             core: ExpertsCore::load()?,
             board: Buf::new(16)?,
+            tile: Default::default(),
             hopper: ExpertsHopper::load(dev)?,
             tiles: Buf::new(16)?,
             rk: RowsKern::load(dev)?,
