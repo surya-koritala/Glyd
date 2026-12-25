@@ -2289,6 +2289,8 @@ pub struct Dyn {
     ldec: Option<attn::LibDecode>,
     km: mla::KernMla,
     skinny: crate::skinny::SkinnyKern,
+    /// The products of a pass of more than 64 rows on a whole Hopper GPU (src/dense_hopper.rs); None on every other.
+    many: Option<crate::dense_hopper::DenseHopper>,
     big: Part,
     draft: Option<Draft>,
     /// The drafter of the scheduler's lone sequence (src/draft.rs: prompt lookup, a draft model of any family), where `set_lookup` or `set_drafter` turned
@@ -3588,6 +3590,7 @@ impl Dyn {
         let kconv = KernShortConv::load(&dev)?;
         let mut ka = attn::KernAttn::load(&dev)?;
         let skinny = crate::skinny::SkinnyKern::load(&dev)?;
+        let many = crate::dense_hopper::DenseHopper::load(&dev)?;
         let ch = o.chunk.max(1);
         let rows_out = draft.as_ref().map_or(1, |x| x.k + 1);
         let ctx = o.ctx.div_ceil(16) * 16;
@@ -3825,6 +3828,7 @@ impl Dyn {
             ldec,
             km,
             skinny,
+            many,
             big,
             draft,
             lookup: None,
@@ -4380,6 +4384,9 @@ impl Dyn {
             let (xs, ys) = ((p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
             return (0..m).step_by(rows::EXACT_ROWS).try_for_each(|at| self.lin_whole(p, x + at as u64 * xs, rows::EXACT_ROWS.min(m - at), y + at as u64 * ys));
         }
+        if let Some(many) = self.many.as_ref().filter(|k| k.takes(&p.pack, m)) {
+            return many.run(s, &p.pack, x, y, m);
+        }
         if self.decoded_way(p, m)? {
             self.lib.unpack(&p.pack, 0, p.pack.rows, self.scratch_w.ptr, s)?;
             self.mark(DECODED)?;
@@ -4392,10 +4399,11 @@ impl Dyn {
         self.lib.linear(&p.pack, x, m as i64, y, self.ws.ptr, self.ws.bytes, self.done.ptr, s)
     }
 
-    /// Whether a product of `m` rows decodes the matrix and multiplies dense (ModelDesc::decoded, where the model has that way: `decodes`), as Qwen3.5's engine.
+    /// Whether a product of `m` rows decodes the matrix and multiplies dense (ModelDesc::decoded, where the model has that way: `decodes`), as Qwen3.5's engine;
+    /// not where the product of many rows takes it, which decodes into registers (src/dense_hopper.rs).
     fn decoded_way(&self, p: &PackBuf, m: usize) -> Result<bool> {
         // (exact replies: never, the dense product's tile is picked by the pass's rows)
-        if (self.blas.is_none() && !self.own) || self.even_sums() {
+        if (self.blas.is_none() && !self.own) || self.even_sums() || self.many.as_ref().is_some_and(|k| k.takes(&p.pack, m)) {
             return Ok(false);
         }
         Dyn::decodes(&self.lib, self.gpu_code, self.decode_from, p, m)

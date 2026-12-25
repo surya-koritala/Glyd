@@ -959,6 +959,50 @@ mod bench {
         Ok(())
     }
 
+    /// `n` values of 16 bits, once what is queued is done.
+    fn vals(dev: &Dev, b: &Buf, n: usize) -> Result<Vec<u16>> {
+        dev.sync()?;
+        let mut v = vec![0u16; n];
+        b.read(0, &mut v)?;
+        Ok(v)
+    }
+
+    /// How far two products of `m` rows (`ys`, the one held and the library's) are from the f64 product of the matrix as the library decodes it, at up to 64 rows by 64 outputs spread over all of them, as
+    /// shares of its size.
+    fn far_off(dev: &Dev, lib: &Lib, w: &Pack, xs: &[u16], ys: (&[u16], &[u16]), m: usize) -> Result<(f64, f64)> {
+        let (rows, cols) = (w.rows as usize, w.cols as usize);
+        let whole = Buf::zeroed(rows * cols * 2)?;
+        // SAFETY: a live pack, and room for all of its values.
+        unsafe { lib.unpack(w, 0, rows as i64, whole.ptr, dev.stream)? };
+        let hat = vals(dev, &whole, rows * cols)?;
+        let mut e = (0f64, 0f64, 0f64);
+        for j in 0..64 {
+            let o = (j * rows / 64 + j) % rows;
+            let row: Vec<f64> = hat[o * cols..(o + 1) * cols].iter().map(|&v| f32_of(v) as f64).collect();
+            for i in (0..m).step_by(m.div_ceil(64)) {
+                let want: f64 = row.iter().zip(&xs[i * cols..]).map(|(w, &x)| w * f32_of(x) as f64).sum();
+                let (p, q) = (f32_of(ys.0[i * rows + o]) as f64 - want, f32_of(ys.1[i * rows + o]) as f64 - want);
+                e = (e.0 + p * p, e.1 + q * q, e.2 + want * want);
+            }
+        }
+        Ok(((e.0 / e.2).sqrt(), (e.1 / e.2).sqrt()))
+    }
+
+    /// The most that two products of `rows` outputs are apart in any 16 rows by 64 outputs of them, as a share of that piece's own size: a piece that is wrong is not lost among all the others.
+    fn apart(a: &[u16], b: &[u16], rows: usize) -> f64 {
+        let mut most = 0f64;
+        for (a, b) in a.chunks(16 * rows).zip(b.chunks(16 * rows)) {
+            let mut sums = vec![(0f64, 0f64); rows.div_ceil(64)];
+            for (k, (&a, &b)) in a.iter().zip(b).enumerate() {
+                let (a, b, s) = (f32_of(a) as f64, f32_of(b) as f64, &mut sums[k % rows / 64]);
+                // (a value that is no number is as far off as can be)
+                *s = (s.0 + if a.is_finite() { (a - b) * (a - b) } else { f64::INFINITY }, s.1 + b * b);
+            }
+            most = sums.iter().fold(most, |m, s| m.max((s.0 / s.1.max(f64::MIN_POSITIVE)).sqrt()));
+        }
+        most
+    }
+
     pub fn run(a: &Args) -> Result<()> {
         let dev = Dev::new(0)?;
         let lib = Lib::find()?;
@@ -976,7 +1020,12 @@ mod bench {
             return errors(&dev, &lib, &kern, a.flag("shapes").unwrap_or("all"));
         }
         if let Some(spec) = a.flag("prefill") {
-            // --prefill M,M,...: the library's product for a prompt chunk of M rows on each shape (TFLOPS against the card's 104 of bf16 with fp32 sums)
+            // --prefill M,M,...: the library's product for a prompt chunk of M rows on each shape (TFLOPS against the card's 104 of bf16 with fp32 sums), and on a whole Hopper GPU the engine's own
+            // for such a chunk (src/dense_hopper.rs) beside it: its values held to the library's and to the exact product, then its time
+            let many = crate::dense_hopper::DenseHopper::load(&dev)?;
+            let (mut held, mut bad) = (0, 0);
+            // (two roundings to bf16 of nearly the same sum: a tenth of this)
+            const APART: f64 = 0.01;
             let mlist: Vec<usize> =
                 spec.split(',').map(|x| x.trim().parse().map_err(|_| Error(format!("--prefill {x}: not a number")))).collect::<Result<_>>()?;
             let bits: Vec<u32> = a.flag("bits").unwrap_or("5").split(',').map(|x| x.trim().parse().unwrap_or(5)).collect();
@@ -1007,8 +1056,49 @@ mod bench {
                         }
                         let us = t.stop(dev.stream)? as f64 * 1e3 / reps as f64;
                         let tf = 2.0 * m as f64 * rows as f64 * cols as f64 / us / 1e6;
-                        println!("{name:<15} {rows:>7} {cols:>7} {b:>3} {m:>6} | {us:>9.1} {tf:>8.1} {:>5.0}%", 100.0 * tf / 104.0);
+                        print!("{name:<15} {rows:>7} {cols:>7} {b:>3} {m:>6} | {us:>9.1} {tf:>8.1} {:>5.0}%", 100.0 * tf / 104.0);
+                        let Some(many) = many.as_ref().filter(|k| k.takes(&d.pack, m)) else {
+                            println!();
+                            continue;
+                        };
+                        let theirs = vals(&dev, &y, m * rows)?;
+                        y.fill_async(0x7F, dev.stream)?;
+                        // SAFETY: as above.
+                        let once = || unsafe { many.run(dev.stream, &d.pack, x.ptr, y.ptr, m) };
+                        once()?;
+                        let mut mine = vals(&dev, &y, m * rows)?;
+                        let far = far_off(&dev, &lib, &d.pack, &xs, (&mine, &theirs), m)?;
+                        let off = apart(&mine, &theirs, rows);
+                        t.start(dev.stream)?;
+                        for _ in 0..reps {
+                            once()?;
+                        }
+                        let own = t.stop(dev.stream)? as f64 * 1e3 / reps as f64;
+                        let again = vals(&dev, &y, m * rows)? == mine;
+                        held += 1;
+                        // (a fault put in by hand, the last row's first eight outputs in place of its last eight: the check must see it)
+                        let (last, end) = (mine[(m - 1) * rows..][..8].to_vec(), mine.len() - 8);
+                        mine[end..].copy_from_slice(&last);
+                        let seen = apart(&mine, &theirs, rows) > APART;
+                        let ok = again && seen && far.0 <= far.1 * 1.02 && off <= APART;
+                        bad += usize::from(!ok);
+                        println!(
+                            " | {own:>9.1} us, x {:.2} {} errors {:.4e} and the library's {:.4e}, apart by {:.1e} at most, {} again, a planted fault {}",
+                            us / own,
+                            if ok { "ok  " } else { "FAIL" },
+                            far.0,
+                            far.1,
+                            off,
+                            if again { "the same" } else { "OTHER BITS" },
+                            if seen { "seen" } else { "NOT SEEN" }
+                        );
                     }
+                }
+            }
+            if many.is_some() {
+                println!("{} the product of many rows: {held} compared, {bad} wrong", if bad == 0 && held > 0 { "ok  " } else { "FAIL" });
+                if bad > 0 || held == 0 {
+                    return err("the product of many rows is wrong, or none was compared");
                 }
             }
             return Ok(());
