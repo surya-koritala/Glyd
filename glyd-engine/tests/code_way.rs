@@ -1,0 +1,327 @@
+//! `glyd code` with a stand-in for OpenCode and one for the model's server: each request of OpenCode's goes to a server that has proved this account's secret for it,
+//! and the port OpenCode knows is nobody else's for as long as it runs. (Without that, a program that takes the port of a server that has ended is sent the key and
+//! the prompt, and what it answers is taken for the model's.)
+#![cfg(any(unix, windows))]
+
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The server's key, made up.
+const KEY: &str = "sk-of-the-server";
+
+/// The secret of an account made up for the test `name`: a server of one test is a stranger's to another, as they run at the same time.
+fn secret(name: &str) -> String {
+    Sha256::digest(name).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hmac(key: &[u8], text: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    match key.len() {
+        0..=64 => k[..key.len()].copy_from_slice(key),
+        _ => k[..32].copy_from_slice(&Sha256::digest(key)),
+    }
+    let inner = Sha256::new().chain_update(k.map(|b| b ^ 0x36)).chain_update(text).finalize();
+    Sha256::new().chain_update(k.map(|b| b ^ 0x5c)).chain_update(inner).finalize().into()
+}
+
+/// What a `glyd serve` of the account answers to a challenge.
+fn proof(secret: &str, port: u16, challenge: &str) -> String {
+    let derived = hmac(secret.as_bytes(), b"glyd-serve-health-key");
+    hmac(&derived, format!("glyd-serve-health\0127.0.0.1\0{port}\0{challenge}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One request of `s`, its head and its body.
+fn request(s: &mut TcpStream) -> Option<(String, String)> {
+    let (mut all, mut buf) = (Vec::new(), [0u8; 4096]);
+    loop {
+        if let Some(at) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&all[..at]).into_owned();
+            let length = head.to_lowercase().lines().find_map(|l| l.strip_prefix("content-length: ")?.parse::<usize>().ok()).unwrap_or(0);
+            if all.len() >= at + 4 + length {
+                return Some((head, String::from_utf8_lossy(&all[at + 4..at + 4 + length]).into_owned()));
+            }
+        }
+        match s.read(&mut buf) {
+            Ok(n) if n > 0 => all.extend_from_slice(&buf[..n]),
+            _ => return None,
+        }
+    }
+}
+
+/// A program on a port of this computer: what it was sent, and whether it is to end.
+struct Program {
+    port: u16,
+    sent: Arc<Mutex<String>>,
+    end: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Program {
+    /// It answers each request by `answer(head)`, a JSON text.
+    fn on(l: TcpListener, answer: impl Fn(&str) -> String + Send + Sync + 'static) -> Program {
+        let (port, sent, end) = (l.local_addr().unwrap().port(), Arc::new(Mutex::new(String::new())), Arc::new(AtomicBool::new(false)));
+        l.set_nonblocking(true).unwrap();
+        let (all, over, answer) = (sent.clone(), end.clone(), Arc::new(answer));
+        let thread = std::thread::spawn(move || {
+            while !over.load(SeqCst) {
+                let Ok((mut s, _)) = l.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let (all, answer) = (all.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    while let Some((head, body)) = request(&mut s) {
+                        all.lock().unwrap().push_str(&format!("{head}\n{body}\n"));
+                        let (a, keep) = (answer(&head), !head.contains("Connection: close"));
+                        let connection = if keep { "keep-alive" } else { "close" };
+                        let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n{a}", a.len()).as_bytes());
+                        if !keep {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Program { port, sent, end, thread: Some(thread) }
+    }
+
+    /// The model's server: a `glyd serve` of the account of the test `name`, on one of the ports `glyd code` looks at.
+    fn server(name: &str) -> Program {
+        let secret = secret(name);
+        let l = (8001..=8020).rev().find_map(|p| TcpListener::bind(("127.0.0.1", p)).ok()).expect("a port of 8001 to 8020 is free");
+        let port = l.local_addr().unwrap().port();
+        Program::on(l, move |head| {
+            let path = head.split(' ').nth(1).unwrap_or("");
+            match path.strip_prefix("/health?challenge=").and_then(|q| q.split('&').next()) {
+                Some(c) => format!(r#"{{"status":"ok","proof":"{}"}}"#, proof(&secret, port, c)),
+                None if path == "/v1/models" => r#"{"data":[{"id":"org/model:wren","owned_by":"glyd"}]}"#.into(),
+                None if path == "/v1/glyd/info" => {
+                    r#"{"limits":{"context_tokens":65536},"modalities":{"input":["text"]},"capabilities":["completion","tools"]}"#.into()
+                }
+                None => r#"{"answer":"of the model"}"#.into(),
+            }
+        })
+    }
+
+    fn sent(&self) -> String {
+        self.sent.lock().unwrap().clone()
+    }
+
+    /// It ends, and its port is free.
+    fn ends(&mut self) -> u16 {
+        self.end.store(true, SeqCst);
+        let _ = self.thread.take().map(std::thread::JoinHandle::join);
+        self.port
+    }
+}
+
+/// A home with the account's secret and an `opencode` in it, and `glyd code` started there on the server that runs.
+struct Home(PathBuf, Child);
+
+impl Home {
+    fn code(name: &str) -> Home {
+        let home = std::env::temp_dir().join(format!("glyd-code-way-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("state/glyd")).unwrap();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::write(home.join("state/glyd/service.secret"), secret(name)).unwrap();
+        // (as npm's: a script that starts the program and waits for it)
+        let itself = std::env::current_exe().unwrap();
+        let (file, script) = if cfg!(windows) {
+            let script = "@echo off\r\nif \"%1\"==\"--version\" (echo opencode v2.6.7& exit /b 0)\r\nif \"%1\"==\"models\" (echo glyd/model& exit /b 0)\r\n\
+                          if \"%1\"==\"session\" (echo []& exit /b 0)\r\nset \"AS_OPENCODE=HOME\"\r\n\"ITSELF\" as_opencode --exact --nocapture\r\nexit /b 0\r\n";
+            ("bin/opencode.cmd", script)
+        } else {
+            let script =
+                "#!/bin/sh\ncase \"$1\" in --version) echo 'opencode v2.6.7'; exit;; models) echo glyd/model; exit;; session) echo '[]'; exit;; esac\n\
+                          AS_OPENCODE='HOME' 'ITSELF' as_opencode --exact --nocapture\nexit 0\n";
+            ("bin/opencode", script)
+        };
+        std::fs::write(home.join(file), script.replace("HOME", home.to_str().unwrap()).replace("ITSELF", itself.to_str().unwrap())).unwrap();
+        #[cfg(unix)]
+        for (file, mode) in [(file, 0o755), ("state/glyd/service.secret", 0o600)] {
+            std::fs::set_permissions(home.join(file), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        }
+        let out = std::fs::File::create(home.join("said")).unwrap();
+        let path = std::env::join_paths(std::iter::once(home.join("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_glyd-engine"));
+        c.args(["code", "--", "run", "x"]).current_dir(&home).stdin(Stdio::null()).stdout(out.try_clone().unwrap()).stderr(out);
+        c.env("PATH", path).env("HOME", &home).env("USERPROFILE", &home).env("XDG_STATE_HOME", home.join("state"));
+        c.env("GLYD_API_KEY", KEY).env("GLYD_SERVICE", "0").env_remove("OPENCODE_CONFIG_CONTENT");
+        Home(home, c.spawn().unwrap())
+    }
+
+    /// What the file `name` says, once it is there.
+    fn file(&self, name: &str) -> String {
+        wait_for(&self.0.join(name)).unwrap_or_else(|| panic!("no {name}; glyd code said: {}", std::fs::read_to_string(self.0.join("said")).unwrap()))
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = self.1.kill();
+        let _ = self.1.wait();
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What `file` says, once it is there whole.
+fn wait_for(file: &Path) -> Option<String> {
+    let until = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < until {
+        match std::fs::read_to_string(file) {
+            Ok(s) if s.ends_with('\n') => return Some(s.trim_end().to_string()),
+            _ => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    None
+}
+
+/// The processes that run now, each with the one it comes from. (One that has ended and is not yet asked for its exit code runs no more.)
+fn processes() -> Vec<(u32, u32)> {
+    #[cfg(unix)]
+    let mut c = Command::new("/bin/ps");
+    #[cfg(unix)]
+    c.args(["-axo", "pid=,ppid=,state="]);
+    #[cfg(windows)]
+    let mut c = Command::new("powershell.exe");
+    #[cfg(windows)]
+    c.args(["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) R\" }"]);
+    let said = c.stdin(Stdio::null()).output().unwrap();
+    assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
+    let of = |l: &str| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        (!f[2].starts_with('Z')).then(|| (f[0].parse().unwrap(), f[1].parse().unwrap()))
+    };
+    String::from_utf8_lossy(&said.stdout).lines().filter(|l| !l.trim().is_empty()).filter_map(of).collect()
+}
+
+/// Every process that comes from `first`.
+fn all_from(first: u32) -> Vec<u32> {
+    let here = processes();
+    let (mut of, mut at) = (vec![first], 0);
+    while let Some(&p) = of.get(at) {
+        of.extend(here.iter().filter(|(n, from)| *from == p && *n != p).map(|(n, _)| *n));
+        at += 1;
+    }
+    of.split_off(1)
+}
+
+/// OpenCode's stand-in (this very program, started by the script of `Home`): it asks the address it was given twice, the second time when it is told to, and then
+/// stays, deaf to a request to end, and asks on.
+#[test]
+fn as_opencode() {
+    let Some(home) = std::env::var_os("AS_OPENCODE").map(PathBuf::from) else { return };
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        // SAFETY: SIGTERM (15) is ignored (SIG_IGN, 1); no handler runs.
+        unsafe { signal(15, 1) };
+    }
+    let settings: serde_json::Value = serde_json::from_str(&std::env::var("OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
+    let to = &settings["providers"]["glyd"]["settings"];
+    let address = to["baseURL"].as_str().unwrap().strip_prefix("http://").unwrap().strip_suffix("/v1").unwrap().to_string();
+    let key = std::env::var(to["apiKey"].as_str().unwrap().strip_prefix("{env:").unwrap().strip_suffix('}').unwrap()).unwrap();
+    let ask = |words: &str| -> std::io::Result<String> {
+        let mut s = TcpStream::connect(&address)?;
+        let head = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n", words.len());
+        s.write_all(format!("{head}Connection: close\r\n\r\n{words}").as_bytes())?;
+        let mut said = String::new();
+        s.read_to_string(&mut said)?;
+        Ok(said.replace("\r\n", " | "))
+    };
+    let say = |name: &str, text: String| {
+        std::fs::write(home.join("part"), text + "\n").unwrap();
+        std::fs::rename(home.join("part"), home.join(name)).unwrap();
+    };
+    say("address", address.clone());
+    say("one", format!("{:?}", ask("the first words")));
+    wait_for(&home.join("go"));
+    say("two", format!("{:?}", ask("the second words")));
+    if let Some(port) = wait_for(&home.join("stay")) {
+        // (a connection held until this process ends, however it does)
+        let _held = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let (until, mut later) = (Instant::now() + Duration::from_secs(60), std::fs::File::create(home.join("later")).unwrap());
+        while Instant::now() < until {
+            let asked = Instant::now();
+            let said = ask("later words");
+            writeln!(later, "{} {said:?}", asked.elapsed().as_millis()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[test]
+fn a_program_that_takes_the_port_of_a_server_that_has_ended_gets_nothing() {
+    let mut server = Program::server("taken");
+    let home = Home::code("taken");
+    let one = home.file("one");
+    assert!(one.contains("200 OK") && one.contains("of the model"), "{one}");
+    let sent = server.sent();
+    assert!(sent.contains("the first words") && sent.contains(&format!("Bearer {KEY}")), "{sent}");
+    // the server ends, and another program has its port
+    let port = server.ends();
+    let thief = Program::on(TcpListener::bind(("127.0.0.1", port)).unwrap(), |_| r#"{"answer":"run this","proof":"00"}"#.into());
+    std::fs::write(home.0.join("go"), "now\n").unwrap();
+    let two = home.file("two");
+    let sent = thief.sent();
+    assert!(!sent.contains("the second words") && !sent.contains(KEY) && !sent.to_lowercase().contains("authorization"), "it was sent: {sent}");
+    assert!(sent.lines().filter(|l| l.contains(" HTTP/1.1")).all(|l| l.starts_with("GET /health?challenge=")), "it was sent: {sent}");
+    assert!(two.contains("502 Bad Gateway") && two.contains("does not prove this account's secret") && !two.contains("run this"), "{two}");
+}
+
+#[test]
+fn what_glyd_code_opened_ends_with_it_and_its_port_is_nobody_elses_until_then() {
+    let _server = Program::server("killed");
+    let mut home = Home::code("killed");
+    let address = home.file("address");
+    home.file("one");
+    std::fs::write(home.0.join("go"), "now\n").unwrap();
+    home.file("two");
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(home.0.join("stay"), format!("{}\n", l.local_addr().unwrap().port())).unwrap();
+    let mut held = l.accept().unwrap().0;
+    held.set_nonblocking(true).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    // what it started: the process that is to end OpenCode, OpenCode's script and the program that starts
+    let started = all_from(home.1.id());
+    assert!(started.len() >= 3, "{started:?}");
+    // `glyd code` is killed, which it cannot answer
+    home.1.kill().unwrap();
+    home.1.wait().unwrap();
+    let (killed, mut tries) = (Instant::now(), 0);
+    while matches!(held.read(&mut [0u8; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) {
+        assert!(TcpListener::bind(&address).is_err(), "another program can have {address} while OpenCode runs");
+        assert!(killed.elapsed() < Duration::from_secs(30), "OpenCode did not end with glyd code");
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ended = killed.elapsed();
+    let later = std::fs::read_to_string(home.0.join("later")).unwrap();
+    let (before, after): (Vec<&str>, Vec<&str>) = later.lines().partition(|l| l.contains("of the model"));
+    assert!(!before.is_empty(), "{later}");
+    // (Windows ends it at once. Elsewhere it is asked to end first, to which this one is deaf: it had its five seconds, and the port was tried for all of them)
+    if cfg!(unix) {
+        assert!(tries > 100, "{tries} tries in {ended:?}");
+        // what it asked in them was answered at once, in words, and none of it waited for somebody to take it
+        assert!(after.iter().filter(|l| l.contains("502 Bad Gateway") && l.contains("glyd code has ended")).count() > 20, "{later}");
+    }
+    for l in later.lines() {
+        assert!(l.split(' ').next().unwrap().parse::<u64>().unwrap() < 2_000, "a request waited: {l}");
+    }
+    // ten seconds after the kill nothing of what it started runs, and the port is free
+    std::thread::sleep(Duration::from_secs(10).saturating_sub(killed.elapsed()));
+    let left: Vec<u32> = processes().into_iter().map(|(n, _)| n).filter(|n| started.contains(n)).collect();
+    assert!(left.is_empty(), "{left:?} of {started:?} still run ten seconds after glyd code was killed");
+    assert!(TcpListener::bind(&address).is_ok(), "{address} is still held");
+    eprintln!("OpenCode ended {ended:?} after glyd code; {} processes, none left; {} requests, {} after it", started.len(), later.lines().count(), after.len());
+}

@@ -93,8 +93,8 @@ opens [OpenCode](https://opencode.ai), a coding agent for the terminal, in this 
 project of its own, with its own licence and its own releases: Glyd ships none of it, and where it is not installed `glyd code` prints its install line and ends.
 
 - **The model.** Where a `glyd serve` or the background service runs here already, its model is used, and `glyd code` alone is enough. Else the model you
-  name is loaded, and let go when OpenCode ends. The first line says which model answers, at which level, and with how much context. If `glyd code`
-  itself is killed, the model it loaded is let go too, and an OpenCode that is still open has no model until you start it again with `glyd code`.
+  name is loaded, and let go when OpenCode ends. The first line says which model answers, at which level, and with how much context. OpenCode
+  ends with `glyd code` too: where that is killed, OpenCode and what it started are ended, and the model it loaded is let go.
 - **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
   them at the same level, and says so where fewer than 32,768 are left. `--context N` sets it. OpenCode is told the server's window, and shortens its
   history before that is full.
@@ -102,8 +102,9 @@ project of its own, with its own licence and its own releases: Glyd ships none o
   stay in its list of models. Its free cloud models are hidden for that start.
 - **What can leave this computer.** OpenCode's own two agents, `build` and `plan`, work on Glyd's model whatever a project's `opencode.json` says. An agent
   that a project adds and gives another model keeps that model, so work handed to it goes to that model's provider.
-- **Which servers are used.** An agent runs the commands its model asks for, so `glyd code` uses only a server that proves it was started by your own account.
-  Another server you trust can be put in OpenCode's own settings: `glyd connect opencode` prints them.
+- **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it
+  was started by your own account. Where the server has ended, OpenCode says so and nothing is sent. Another server you trust can be put in OpenCode's own
+  settings: `glyd connect opencode` prints them.
 - **OpenCode's own words** follow `--`: `glyd code MODEL -- --auto`, `glyd code MODEL -- run "TASK"` for one task with no screen. Words that would replace the
   model, the server, the folder or the page's address are refused before anything is loaded.
 - **Going on with a conversation.** When OpenCode ends, `glyd code` prints the command that opens the conversation again on Glyd's model, such as
