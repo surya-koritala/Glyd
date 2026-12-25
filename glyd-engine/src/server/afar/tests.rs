@@ -207,9 +207,8 @@ const SHAPES: [(&str, &str); 6] = [
     ("/api/generate", r#""prompt":"Hi","think":false,"options":{"seed":7,"num_predict":MOST}"#),
 ];
 
-fn asked(path: &str, fields: &str, most: usize, stream: bool) -> String {
-    let options = if path == "/v1/chat/completions" || path == "/v1/completions" { fields.to_string() } else { fields.to_string() };
-    let options = if stream { options } else { options.replace(r#","stream_options":{"include_usage":true}"#, "") };
+fn asked(fields: &str, most: usize, stream: bool) -> String {
+    let options = if stream { fields.to_string() } else { fields.replace(r#","stream_options":{"include_usage":true}"#, "") };
     format!("{{\"model\":\"tiny\",\"stream\":{stream},{}}}", options.replace("MOST", &most.to_string()))
 }
 
@@ -298,7 +297,7 @@ fn a_reply_goes_on_over_runs_and_lost_machines_in_every_api() {
             for stream in [false, true] {
                 let acts = vec![Act::Then(5, lost()), Act::Then(0, lost()), Act::Then(9, lost())];
                 let torn = site(&format!("torn-{n}"), drawn(n, 7, acts));
-                let body = asked(path, fields, most, stream);
+                let body = asked(fields, most, stream);
                 let (a, b) = (post(&calm, path, &body), post(&torn, path, &body));
                 assert_eq!((a.0, b.0), (200, 200), "{path} {stream}: {} {}", a.2, b.2);
                 let (a, b) = (read(path, stream, &a.2), read(path, stream, &b.2));
@@ -321,7 +320,7 @@ fn a_token_dropped_at_a_join_is_seen() {
     let calm = site("whole", drawn(61, usize::MAX, vec![]));
     let faulty = site("dropped", drawn(61, 30, vec![Act::Then(30, lost()), Act::Forgets(1)]));
     let (path, fields) = SHAPES[0];
-    let body = asked(path, fields, 200, false);
+    let body = asked(fields, 200, false);
     let (a, b) = (read(path, false, &post(&calm, path, &body).2), read(path, false, &post(&faulty, path, &body).2));
     assert_eq!(a.0[..30], b.0[..30]);
     assert_ne!(a.0, b.0);
@@ -368,7 +367,7 @@ fn a_request_waits_for_a_model_that_loads_and_is_told_why_not() {
     let loading = || Fault::new(Why::NotReady, "loading (12 of 32 layers)");
     let (path, fields) = SHAPES[0];
     let soon = site("soon", drawn(9, 100, (0..10).map(|_| Act::Then(0, loading())).collect()));
-    let (status, _, body) = post(&soon, path, &asked(path, fields, 50, false));
+    let (status, _, body) = post(&soon, path, &asked(fields, 50, false));
     assert_eq!((status, read(path, false, &body).0.len()), (200, 9), "{body}");
     for (path, fields) in SHAPES {
         for (stream, fault, code, after, waits) in [
@@ -381,7 +380,7 @@ fn a_request_waits_for_a_model_that_loads_and_is_told_why_not() {
         ] {
             let s = site("never", drawn(9, 100, (0..2000).map(|_| Act::Then(0, fault.clone())).collect()));
             let t = Instant::now();
-            let (status, head, body) = post(&s, path, &asked(path, fields, 50, stream));
+            let (status, head, body) = post(&s, path, &asked(fields, 50, stream));
             assert_eq!(status, 503, "{path}: {body}");
             assert!(head.contains(&format!("retry-after: {after}\r\n")) || head.ends_with(&format!("retry-after: {after}")), "{path} {code}: {head}");
             assert!(body.contains(&fault.words), "{path}: {body}");
@@ -407,7 +406,7 @@ fn a_reply_that_cannot_go_on_ends_with_an_error() {
                 (vec![Act::Then(4, stopped())], "The model was stopped", 1),
             ] {
                 let s = site("ends", drawn(50, 100, acts));
-                let (status, _, body) = post(&s, path, &asked(path, fields, 100, stream));
+                let (status, _, body) = post(&s, path, &asked(fields, 100, stream));
                 assert!(body.contains(code), "{path} {stream}: {body}");
                 assert_eq!(status, if stream { 200 } else { 500 }, "{path}: {body}");
                 assert_eq!(s.cluster.runs.lock().unwrap().len(), runs, "{path} {stream}");
@@ -417,7 +416,7 @@ fn a_reply_that_cannot_go_on_ends_with_an_error() {
         }
     }
     let s = site("code", drawn(50, 100, vec![Act::Then(4, stopped())]));
-    let (_, _, body) = post(&s, SHAPES[0].0, &asked(SHAPES[0].0, SHAPES[0].1, 100, true));
+    let (_, _, body) = post(&s, SHAPES[0].0, &asked(SHAPES[0].1, 100, true));
     assert!(body.contains("\"code\":\"model_stopped\"") && body.trim_end().ends_with("data: [DONE]"), "{body}");
 }
 
@@ -427,7 +426,7 @@ fn a_reply_that_cannot_go_on_ends_with_an_error() {
 fn a_token_is_asked_of_the_cluster_before_the_body() {
     let s = site("token", drawn(5, 100, vec![]));
     let (path, fields) = SHAPES[0];
-    let body = asked(path, fields, 50, false);
+    let body = asked(fields, 50, false);
     let wrong = "Bearer another-token";
     for (path, _) in SHAPES {
         for headers in [vec![], vec![("Authorization", wrong)], vec![("Authorization", "Basic abc")], vec![("x-api-key", "another-token")]] {
@@ -537,7 +536,7 @@ fn a_client_that_leaves_ends_its_run() {
     };
     for (stream, reads) in [(true, true), (true, false), (false, false)] {
         let s = slow("leaves");
-        let body = asked(path, fields, 3000, stream);
+        let body = asked(fields, 3000, stream);
         let mut c = std::net::TcpStream::connect(s.at).unwrap();
         c.write_all(
             format!("POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n{body}", s.at, body.len()).as_bytes(),
@@ -555,7 +554,7 @@ fn a_client_that_leaves_ends_its_run() {
         gone(&s);
     }
     let s = slow("cancelled");
-    let body = asked(path, fields, 3000, false).replacen('{', "{\"request_id\":\"mine\",", 1);
+    let body = asked(fields, 3000, false).replacen('{', "{\"request_id\":\"mine\",", 1);
     std::thread::scope(|sc| {
         let asked = sc.spawn(|| post(&s, path, &body));
         let t = Instant::now();
@@ -582,7 +581,7 @@ fn a_hundred_streams_at_once_are_answered() {
             .map(|i| {
                 let s = &s;
                 sc.spawn(move || {
-                    let body = asked(path, fields, 100, true).replace("\"seed\":7", &format!("\"seed\":{i}"));
+                    let body = asked(fields, 100, true).replace("\"seed\":7", &format!("\"seed\":{i}"));
                     loop {
                         let (status, _, got) = post(s, path, &body);
                         // (one address holds a share of the connections: past it 503, and it comes back)
