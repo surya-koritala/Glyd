@@ -720,7 +720,7 @@ impl Dyn {
     /// pass: `pages_more`), and a slot that gives its blocks up before the step runs takes its promise with it (`kv12_unpromise`). The scheduler's step runs on what
     /// its growths took (`Dyn::step_with`); a pass outside the scheduler asks here before it runs (`Dyn::hold_blocks`).
     pub(super) fn kv12_room(&mut self, slot: usize, n: usize, upto: usize) -> Result<bool> {
-        let upto = upto.min(n + self.chunk);
+        let upto = upto.min(n + self.one);
         let Some(lx) = self.lossless.as_mut() else { return Ok(true) };
         let mut ledger = std::mem::take(&mut lx.ledger);
         let r = ledger.grow(&mut Gpu(self, None), slot, n, upto);
@@ -865,7 +865,8 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     let (mut e, dir, mut seqs) = match a.flag("dir") {
         Some(d) => {
             let dir = Path::new(d);
-            let o = super::Opts { ctx: positions.max(plen + new) + 64, chunk: 256, graph: true, device: 0, layout: crate::logits::level_layout(level)? };
+            let o =
+                super::Opts { ctx: positions.max(plen + new) + 64, chunk: 256, part: 0, graph: true, device: 0, layout: crate::logits::level_layout(level)? };
             let e = crate::logits::load_dyn(case, dir, &o, level)?;
             let docs = crate::calib::corpus_docs(&crate::tok::Tok::load(dir)?, None)?;
             let seqs: Vec<Vec<u32>> = crate::kvcal::sequences(&docs, positions.max(plen)).into_iter().map(|(s, _)| s).filter(|s| s.len() >= plen).collect();
@@ -1081,7 +1082,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         "once at {} tokens of context: {:.1} MiB (one sequence's raw slabs, the unpacked ring, the escape pool's least); escape chunks a page, every ring: {room:.2} given, {counted:.2} \
          counted on the tables' prompts",
         e.ctx,
-        super::kv12::once_bytes(&taken, e.ctx, e.chunk) as f64 / (1u64 << 20) as f64
+        super::kv12::once_bytes(&taken, e.ctx, e.one) as f64 / (1u64 << 20) as f64
     );
     if differ != 0 || want.first() != got.first() || lx.status()?.iter().any(|w| w[11] != 0) {
         return err("the 12-bit pages do not hold what the bf16 ones do");

@@ -1593,7 +1593,9 @@ pub fn kernels(a: &Args) -> Result<bool> {
     for case in &cases {
         for level in &levels {
             let e = match a.flag("dir") {
-                Some(dir) => load_dyn(case, Path::new(dir), &Opts { ctx: 1024, chunk: 64, graph: false, device: 0, layout: level_layout(level)? }, level)?,
+                Some(dir) => {
+                    load_dyn(case, Path::new(dir), &Opts { ctx: 1024, chunk: 64, part: 0, graph: false, device: 0, layout: level_layout(level)? }, level)?
+                }
                 None => random_dyn(case, level, "moekernels")?,
             };
             if a.has("time") {

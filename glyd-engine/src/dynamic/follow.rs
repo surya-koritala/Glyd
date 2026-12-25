@@ -900,7 +900,7 @@ pub fn speed(a: &crate::args::Args) -> Result<()> {
         None => (served_chunk(dir, layout.unwrap_or(super::Layout::Tiered), most, ctx)?, "a server's plan"),
     };
     println!("prompts read in pieces of {chunk} tokens ({whose})");
-    let o = super::Opts { ctx, chunk, graph: true, device: 0, layout };
+    let o = super::Opts { ctx, chunk, part: 0, graph: true, device: 0, layout };
     let prompts = prompts_of(dir, file)?;
     for (kind, _) in &loads {
         let Some(of) = prompts.get(kind) else { return err(format!("{file}: no prompt of the kind {kind:?}")) };

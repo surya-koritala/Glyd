@@ -311,8 +311,12 @@ pub enum Finish {
 pub trait ModelStep {
     /// The longest sequence, in tokens.
     fn window(&self) -> usize;
-    /// The most prompt tokens a chunk takes.
+    /// The most prompt tokens a pass takes, whoever they are of.
     fn chunk(&self) -> usize;
+    /// The most of them that are one sequence's (its chunk).
+    fn part(&self) -> usize {
+        self.chunk()
+    }
     /// Pages in the cache (a slot step: unused).
     fn pages(&self) -> usize;
     /// Some(k) where the cache is a room of `window()` tokens for each of k sequences, not shared pages: a row's and a chunk's `pages` is then `[slot]`, and `release(&[slot])` makes the slot empty
@@ -609,6 +613,11 @@ pub trait ModelStep {
     /// The chunks of several sequences' prompts in one pass: the sample after each that is `last`, in order (the logits and candidates of the j-th of them are row j, as a decode step's).
     fn prefill_many(&mut self, jobs: &[PrefillJob]) -> Result<Vec<Option<Sample>>> {
         jobs.iter().map(|j| self.prefill(j.pages, j.start, j.tokens, j.last)).collect()
+    }
+    /// The prompt tokens that take as long as all a pass takes whatever its tokens, on a GPU whose passes hold several whole prompts: prompts longer than `prefill_shared` has room for share a pass there
+    /// where that is the sooner for them (`Together::pays`), by this until the passes that ran say it (`Ahead::fixed`). 0: not here.
+    fn pass_fixed(&self) -> usize {
+        0
     }
     /// Whether `round` runs a round's decode rows and prompt chunks in one pass, each weight read once for both (docs/design/runtime.md section 5, "A round is one step"). False: a round is a
     /// prompt pass and then a decode step (`prefill_many`, `decode`).
@@ -938,6 +947,10 @@ pub struct Stats {
     /// The prompt tokens the passes that ran prompts ran, and their time (ns): the rate a recompute is priced at (`Sched::swap_pays`).
     pub pass_tokens: u64,
     pub pass_ns: u64,
+    /// The passes that held several prompts past `ModelStep::prefill_shared` (`Together::pays`), and the most prompts and prompt tokens one of them had.
+    pub wide_passes: u64,
+    pub wide_prompts: u64,
+    pub wide_tokens: u64,
     /// Draws that read their whole row of logits (what the GPU made of it did not show the draw, or it made none).
     pub row_reads: u64,
     /// The pauses of sequences sent back for room (swapped, or run again from their tokens): from the moment one is sent back to its next token sent, how many,
@@ -994,7 +1007,7 @@ pub enum SwapMode {
 
 /// The scheduler's figures as the last round left them (one scheduler runs in a process), for the server's /stats.
 /// How many figures a scheduler leaves each round (`Sched::gauges`): the length of a context's `sched`.
-pub const FIGURES: usize = 38;
+pub const FIGURES: usize = 41;
 
 /// The figures as JSON: prompt tokens run or found in the cache, those found, sequences sent back to wait for pages, steps, rows in them, sequences running and waiting.
 pub fn stats_json() -> String {
@@ -1023,8 +1036,8 @@ pub fn stats_json_of(rt: &Context) -> String {
         let (one, tile, many) = (crate::experts_core::taken(), crate::experts_core::by_tile(), crate::experts_hopper::taken());
         let experts = format!("{experts},\"experts_in_one_launch\":{one},\"experts_by_tile\":{tile},\"experts_on_hopper\":{many}");
         format!(
-            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"prefix_window_lost\":{lost},\"prefix_window_lost_tokens\":{lost_tokens},\"preemptions\":{},\"swapped\":{},\"swap_no_room\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{},\"decode_ms\":{},\"prefill_ms\":{},\"rounds_ms\":{},\"release_ms\":{},\"admit_ms\":{},\"after_ms\":{},\"before_ms\":{},\"lost_blocks\":{},\"heavy_blocks\":{},\"taken_back\":{},\"ended_for_loss\":{},\"steps_by_rows\":[{}],\"prefill_rounds\":{}{experts}}}",
-            v[0], v[2], v[29], v[37], v[3], v[4], v[5], v[6], v[34], v[7] / 1_000_000, v[8] / 1_000_000, v[9] / 1_000_000, v[10] / 1_000_000, v[11] / 1_000_000, v[12] / 1_000_000, v[13] / 1_000_000, v[14], v[15], v[16], v[17], v[18..27].iter().map(u64::to_string).collect::<Vec<_>>().join(","), v[27]
+            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"prefix_window_lost\":{lost},\"prefix_window_lost_tokens\":{lost_tokens},\"preemptions\":{},\"swapped\":{},\"swap_no_room\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{},\"decode_ms\":{},\"prefill_ms\":{},\"rounds_ms\":{},\"release_ms\":{},\"admit_ms\":{},\"after_ms\":{},\"before_ms\":{},\"lost_blocks\":{},\"heavy_blocks\":{},\"taken_back\":{},\"ended_for_loss\":{},\"steps_by_rows\":[{}],\"prefill_rounds\":{},\"wide_passes\":{},\"wide_prompts\":{},\"wide_tokens\":{}{experts}}}",
+            v[0], v[2], v[29], v[37], v[3], v[4], v[5], v[6], v[34], v[7] / 1_000_000, v[8] / 1_000_000, v[9] / 1_000_000, v[10] / 1_000_000, v[11] / 1_000_000, v[12] / 1_000_000, v[13] / 1_000_000, v[14], v[15], v[16], v[17], v[18..27].iter().map(u64::to_string).collect::<Vec<_>>().join(","), v[27], v[38], v[39], v[40]
         )
     } else {
         format!(
@@ -1100,6 +1113,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn chunk(&self) -> usize {
         (**self).chunk()
+    }
+    fn part(&self) -> usize {
+        (**self).part()
     }
     fn pages(&self) -> usize {
         (**self).pages()
@@ -1240,6 +1256,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn prefill_shared(&self) -> usize {
         (**self).prefill_shared()
+    }
+    fn pass_fixed(&self) -> usize {
+        (**self).pass_fixed()
     }
     fn prefill_many(&mut self, jobs: &[PrefillJob]) -> Result<Vec<Option<Sample>>> {
         (**self).prefill_many(jobs)
@@ -1947,21 +1966,36 @@ pub struct Knobs {
 
 /// Which prompts' chunks share a pass (`Sched::prefill_step`, `Sched::plan`), the oldest first: chunks of at most `short` tokens each, as many as the pass holds
 /// (`ModelStep::prefill_together`: the weights are read once for them all); and a longer chunk where the pass's prompt tokens stay within `shared` in all
-/// (`ModelStep::prefill_shared`). The first chunk is always taken, whatever its length; a chunk that does not join ends the pass's prompts (no later one goes before it).
+/// (`ModelStep::prefill_shared`); and on a GPU whose passes hold several whole prompts any chunk that is the sooner read there than in the next pass (`pays`). The first chunk is always
+/// taken, whatever its length; a chunk that does not join ends the pass's prompts (no later one goes before it).
+///
+/// How many whole prompts go together in a pass, up to the pass's room, is by what a pass costs on the GPU at hand.
 #[derive(Clone, Copy)]
 struct Together {
     short: usize,
     shared: usize,
+    /// The prompt tokens that take as long as a pass's fixed part (`ModelStep::pass_fixed`, `Ahead::fixed`); 0: prompts share by the two bounds alone.
+    fixed: f32,
 }
 
 impl Together {
-    fn of<B: ModelStep>(be: &B) -> Together {
-        Together { short: be.prefill_together(), shared: be.prefill_shared() }
+    fn of<B: ModelStep>(be: &B, ahead: &crate::ahead::Ahead) -> Together {
+        let class = be.pass_fixed();
+        Together { short: be.prefill_together(), shared: be.prefill_shared(), fixed: if class > 0 { ahead.fixed(class) } else { 0.0 } }
     }
 
-    /// Whether a chunk of `n` tokens joins the pass that has `picks` (each a sequence and its chunk's tokens), of `used` tokens in all.
-    fn joins(&self, picks: &[(u64, usize)], used: usize, n: usize) -> bool {
-        picks.is_empty() || (n <= self.short && picks.iter().all(|p| p.1 <= self.short)) || used + n <= self.shared
+    /// Whether a chunk of `n` tokens joins the pass that has `picks` (each a sequence and its chunk's tokens), of `used` tokens in all; `wait`: the prompts that are not in it, this one with them.
+    fn joins(&self, picks: &[(u64, usize)], used: usize, n: usize, wait: usize) -> bool {
+        picks.is_empty() || (n <= self.short && picks.iter().all(|p| p.1 <= self.short)) || used + n <= self.shared || self.pays(picks.len(), n, wait)
+    }
+
+    /// Whether `n` more tokens are better read in a pass that has `m` prompts than in the next one, `wait` prompts waiting with them.
+    ///
+    /// A pass takes a fixed time and its tokens' time. More prompts a pass are fewer passes, which every prompt behind them waits for, the last one for all of them; but each prompt of a pass has its first
+    /// token only when the whole pass ends. The mean of the first tokens' times and the last one's together are the least where m (m + 1) prompts' tokens take three times the fixed time of all `m + wait`:
+    /// so a few prompts that wait are read one or two a pass, and many of them in fewer and longer passes.
+    fn pays(&self, m: usize, n: usize, wait: usize) -> bool {
+        (m * (m + 1) * n) as f32 <= 3.0 * (m + wait) as f32 * self.fixed
     }
 }
 
@@ -1990,6 +2024,17 @@ fn beside_long(rests: &[usize], total: usize, most: usize) -> Option<Vec<(usize,
         room -= n;
     }
     (parts.len() > 1).then_some(parts)
+}
+
+/// The order in which prompts are taken into a pass that holds several whole ones (`Together::pays`), as places in `rests` (the tokens each has yet to run, the oldest first): as they came; but where the
+/// oldest goes on past its `part` of the pass, the ones at most a quarter as long go right behind it, the least first, so that none of them waits for the whole of the long ones (as in `beside_long`).
+fn behind_long(rests: &[usize], part: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..rests.len()).collect();
+    if let Some(&oldest) = rests.first().filter(|&&r| r > part) {
+        order[1..].sort_by_key(|&k| if rests[k] <= oldest / 4 { rests[k] } else { usize::MAX });
+        // (a stable sort: the older of two alike goes first)
+    }
+    order
 }
 
 /// The most tokens a prompt pass has for the round's decode step to wait on the prompts that are coming in, and the most rounds in a row it does.
@@ -3417,6 +3462,9 @@ impl<B: ModelStep> Sched<B> {
             st.window_lost,
             st.window_lost_tokens,
             st.swap_no_room,
+            st.wide_passes,
+            st.wide_prompts,
+            st.wide_tokens,
         ]) {
             a.store(v, Relaxed);
         }
@@ -4153,7 +4201,7 @@ impl<B: ModelStep> Sched<B> {
         if s.swapped.is_some() || !self.keep || !self.be.shares_starts() {
             return false;
         }
-        let chunk = self.be.chunk().max(KEEP_LEAST);
+        let chunk = self.be.part().max(KEEP_LEAST);
         let head = &s.tokens[..s.tokens.len().saturating_sub(1)];
         self.active.iter().any(|a| {
             let upto = a.done + chunk;
@@ -4867,7 +4915,7 @@ impl<B: ModelStep> Sched<B> {
             None => return Ok(false),
         };
         let s = &self.waiting[k];
-        let upto = if s.prefilling { s.done + (s.tokens.len() - s.done).min(self.be.chunk()) } else { s.done + 1 };
+        let upto = if s.prefilling { s.done + (s.tokens.len() - s.done).min(self.be.part()) } else { s.done + 1 };
         let held = loop {
             if let Some(n) = self.be.swap_in(slot, ticket, upto, &mut self.store)? {
                 break n;
@@ -5555,14 +5603,19 @@ impl<B: ModelStep> Sched<B> {
     /// The prompts' chunks of a pass of at most `budget` prompt tokens, with room for each: of `cands`, the sequences that are on their prompts, the oldest first, each with its tokens
     /// that have run (or are in the step in flight). The oldest first, as many as the pass takes together (`Together`); where the oldest is a long one that shorter ones wait behind,
     /// those have a part of the pass beside it (`beside_long`), unless the operator set how much of a pass a long prompt has (`Knobs::long_prefill`).
-    fn fill(&mut self, cands: &[(u64, usize)], budget: usize) -> Result<Vec<(u64, usize)>> {
+    /// `rows`: the rows that decode beside them, which take their room of the part of the pass that one sequence has.
+    fn fill(&mut self, cands: &[(u64, usize)], budget: usize, rows: usize) -> Result<Vec<(u64, usize)>> {
         let at = |a: &Vec<Seq>, id: u64| a.iter().position(|s| s.id == id);
         let most = self.be.prefill_rows().max(1);
-        let together = Together::of(&self.be);
+        let together = Together::of(&self.be, &self.ahead);
+        let part = self.be.part();
         let mut picks: Vec<(u64, usize)> = Vec::new();
+        let mut ordered = Vec::new();
         if self.knobs.long_prefill.is_none() {
             let rests: Vec<usize> = cands.iter().map(|&(id, done)| at(&self.active, id).map_or(0, |i| self.active[i].tokens.len() - done)).collect();
-            if let Some(parts) = beside_long(&rests, budget.min(together.shared), most) {
+            if together.fixed > 0.0 {
+                ordered.extend(behind_long(&rests, part).into_iter().map(|k| cands[k]));
+            } else if let Some(parts) = beside_long(&rests, budget.min(together.shared), most) {
                 for (k, n) in parts {
                     let (id, done) = cands[k];
                     let n = self.snap_cut(done, n);
@@ -5574,12 +5627,14 @@ impl<B: ModelStep> Sched<B> {
                 return Ok(picks);
             }
         }
-        let cap = self.prompt_cap(budget);
+        let cands = if ordered.is_empty() { cands } else { &ordered[..] };
+        // (one sequence's rows and the step's rows that decode are a chunk at most, whoever else is in the pass: a long prompt alone is cut as it always was)
+        let cap = self.prompt_cap(budget).min(part.saturating_sub(rows).max(1));
         let mut used = 0;
         // (vLLM's bound of the long prompts in a pass: one past it waits, and a shorter one after it goes, so every prompt is looked at)
         let looked = if self.knobs.max_long.is_some() { usize::MAX } else { most };
         let mut longs = 0;
-        for &(id, done) in cands.iter().take(looked) {
+        for (k, &(id, done)) in cands.iter().enumerate().take(looked) {
             if picks.len() >= most {
                 break;
             }
@@ -5592,7 +5647,7 @@ impl<B: ModelStep> Sched<B> {
             }
             let left = self.active[i].tokens.len() - done;
             let n = self.snap_cut(done, if picks.is_empty() { left.min(budget) } else { left }.min(cap));
-            if n == 0 || used + n > budget || !together.joins(&picks, used, n) {
+            if n == 0 || used + n > budget || !together.joins(&picks, used, n, cands.len() - k) {
                 break;
             }
             if !self.ensure_pages(id, done + n)? {
@@ -5600,6 +5655,11 @@ impl<B: ModelStep> Sched<B> {
             }
             picks.push((id, n));
             used += n;
+        }
+        if picks.len() > 1 && used > together.shared && picks.iter().any(|p| p.1 > together.short) {
+            self.stats.wide_passes += 1;
+            self.stats.wide_prompts = self.stats.wide_prompts.max(picks.len() as u64);
+            self.stats.wide_tokens = self.stats.wide_tokens.max(used as u64);
         }
         Ok(picks)
     }
@@ -5612,7 +5672,7 @@ impl<B: ModelStep> Sched<B> {
         }
         let at = |a: &Vec<Seq>, id: u64| a.iter().position(|s| s.id == id);
         let cands: Vec<(u64, usize)> = self.active.iter().filter(|s| s.prefilling && s.scored.is_none()).map(|s| (s.id, s.done)).collect();
-        let mut picks = self.fill(&cands, self.be.chunk())?;
+        let mut picks = self.fill(&cands, self.be.chunk(), 0)?;
         // (the pages of a later one may have been taken from an earlier one, which went back to wait)
         let slots = self.free.is_some();
         picks.retain(|&(id, n)| {
@@ -5729,8 +5789,8 @@ impl<B: ModelStep> Sched<B> {
         let Some(i) = at(&self.active, id) else { return Ok(false) };
         let rows = self.active.iter().filter(|s| !s.prefilling && !held(s, 0)).count();
         let plain = match self.be.one_step() && rows > 0 {
-            true => self.be.prompt_budget(rows).min(self.be.chunk().saturating_sub(rows)),
-            false => self.be.chunk(),
+            true => self.be.prompt_budget(rows).min(self.be.part().saturating_sub(rows)),
+            false => self.be.part(),
         };
         let budget = if rows > 0 { (plain * self.score_part / 8).max(SCORED_LEAST).min(plain) } else { plain };
         let done = self.active[i].done;
@@ -5924,7 +5984,7 @@ impl<B: ModelStep> Sched<B> {
         self.guess(&mut rows, !cands.is_empty());
         let n_rows = heads(&rows);
         let budget = if n_rows == 0 { self.be.chunk() } else { self.be.prompt_budget(n_rows).min(self.be.chunk().saturating_sub(n_rows)) };
-        let mut picks = self.fill(&cands, budget)?;
+        let mut picks = self.fill(&cands, budget, n_rows)?;
         // (the room of a later one may have been taken from an earlier one, or from one that was decoding: those went back to wait)
         let slots = self.free.is_some();
         picks.retain(|&(id, n)| {
@@ -10228,7 +10288,7 @@ pub(crate) mod tests {
             "running",
             "waiting",
         ];
-        let dev = ["before_ms", "lost_blocks", "heavy_blocks", "taken_back", "ended_for_loss", "prefill_rounds"];
+        let dev = ["before_ms", "lost_blocks", "heavy_blocks", "taken_back", "ended_for_loss", "prefill_rounds", "wide_passes", "wide_tokens"];
         for k in user {
             assert!(v.get(k).is_some(), "no {k}");
         }
@@ -11056,6 +11116,9 @@ pub(crate) mod tests {
         pub stepped: Vec<(usize, usize)>,
         /// Which prompts share a pass (`prefill_together`, `prefill_shared`; None: any that a pass holds), and each pass's prompt chunks in tokens, in order.
         pub together: Option<(usize, usize)>,
+        /// The prompt tokens that take as long as a pass's fixed part (`pass_fixed`; 0: prompts share a pass by `together` alone), and the most of a pass that are one sequence's (`part`; None: all).
+        pub fixed: usize,
+        pub part: Option<usize>,
         pub chunks: Vec<Vec<usize>>,
         /// A finished sequence is kept in its slot (`keeps`); one whose state is only what it is after its last token (`whole_only`: a recurrent model) goes on from its end or not at
         /// all. Each `resume`: the slot, the tokens asked for, the tokens kept.
@@ -11267,6 +11330,8 @@ pub(crate) mod tests {
                 beside: None,
                 stepped: Vec::new(),
                 together: None,
+                fixed: 0,
+                part: None,
                 chunks: Vec::new(),
                 keeps: false,
                 whole_only: false,
@@ -11596,9 +11661,16 @@ pub(crate) mod tests {
         fn prefill_shared(&self) -> usize {
             self.together.map_or(0, |t| t.1)
         }
+        fn pass_fixed(&self) -> usize {
+            self.fixed
+        }
+        fn part(&self) -> usize {
+            self.part.unwrap_or(self.chunk)
+        }
         fn prefill_many(&mut self, jobs: &[PrefillJob]) -> Result<Vec<Option<Sample>>> {
             self.clock += 1;
             jobs.iter().for_each(|j| self.within_prompt(j.pages[0], j.start, j.tokens.len()));
+            assert!(jobs.iter().map(|j| j.tokens.len()).sum::<usize>() <= self.chunk && jobs.iter().all(|j| j.tokens.len() <= self.part()));
             self.stepping(jobs.iter().map(|j| j.pages[0]));
             self.chunks.push(jobs.iter().map(|j| j.tokens.len()).collect());
             self.ran += jobs.iter().map(|j| j.tokens.len()).sum::<usize>();
@@ -11631,6 +11703,7 @@ pub(crate) mod tests {
             let tokens: usize = jobs.iter().map(|j| j.tokens.len()).sum();
             let n: usize = rows.iter().map(Row::heads).sum();
             assert!(n + tokens <= self.chunk, "{n} rows and {tokens} prompt tokens in a step that holds {}", self.chunk);
+            assert!(jobs.iter().all(|j| j.tokens.len() <= self.part()), "one sequence's tokens past {} in a step", self.part());
             let mut seen: Vec<i32> = rows.iter().map(|r| r.pages[0]).chain(jobs.iter().map(|j| j.pages[0])).collect();
             seen.sort_unstable();
             seen.dedup();
@@ -12275,6 +12348,51 @@ pub(crate) mod tests {
                 assert_eq!(ran, want, "{lens:?} with {together:?}, one step {one_step}");
             }
         }
+    }
+
+    /// On a GPU whose passes hold several whole prompts (`pass_fixed`) as many go together as are the sooner read so, whatever the bound of the short ones: many that wait in a few long passes, two that wait
+    /// one after the other where a pass's fixed part is small beside them; one sequence has its part of a pass at most, and the short ones go right behind a long one. Every reply is the reply alone, and
+    /// the figures of /stats say how many passes were such.
+    #[test]
+    fn whole_prompts_share_a_pass_where_they_are_the_sooner_read() {
+        // (the prompts' tokens, the fixed part in tokens, the passes)
+        let cases: [(&[usize], usize, &[&[usize]]); 7] = [
+            (&[1100; 16], 1024, &[&[1100; 7], &[1100; 5], &[1100; 3], &[1100]]),
+            (&[1100; 2], 1024, &[&[1100; 2]]),
+            (&[1100; 2], 300, &[&[1100], &[1100]]),
+            (&[1100; 3], 0, &[&[1100], &[1100], &[1100]]),
+            (&[1100], 1024, &[&[1100]]),
+            (&[3000], 1024, &[&[2048], &[952]]),
+            (&[5000, 1000, 1000], 1024, &[&[2048, 1000, 1000], &[2048], &[904]]),
+        ];
+        for one_step in [false, true] {
+            for (lens, fixed, passes) in cases {
+                let mut f = SlotFake::new(16, 8192, 8192);
+                (f.batch, f.together, f.one_step, f.fixed, f.part) = (16, Some((64, 512)), one_step, fixed, Some(2048));
+                let mut s = Sched::new(f, 16);
+                let reqs: Vec<Vec<u32>> = lens.iter().enumerate().map(|(k, &n)| prompt(k as u32 + 1, n)).collect();
+                let rx: Vec<_> = reqs.iter().map(|p| add(&mut s, p.clone(), 4).0).collect();
+                run(&mut s);
+                for (p, rx) in reqs.iter().zip(&rx) {
+                    assert_eq!(collect(rx), (reference(p, 4), Finish::Length), "{lens:?} at {fixed}, one step {one_step}");
+                }
+                let ran: Vec<Vec<usize>> = s.be.chunks.iter().filter(|c| !c.is_empty()).cloned().collect();
+                let want: Vec<Vec<usize>> = passes.iter().map(|p| p.to_vec()).collect();
+                assert_eq!(ran, want, "{lens:?} at {fixed}, one step {one_step}");
+                let wide: Vec<&[usize]> = passes.iter().copied().filter(|p| p.len() > 1).collect();
+                let most = |of: &dyn Fn(&[usize]) -> usize| wide.iter().map(|p| of(p)).max().unwrap_or(0) as u64;
+                let st = &s.stats;
+                assert_eq!((st.wide_passes, st.wide_prompts, st.wide_tokens), (wide.len() as u64, most(&|p| p.len()), most(&|p| p.iter().sum())), "{lens:?}");
+            }
+        }
+    }
+
+    /// Where a long prompt goes on past its part of the pass the ones at most a quarter as long go right behind it, the least first; else all as they came.
+    #[test]
+    fn the_short_prompts_go_right_behind_a_long_one() {
+        assert_eq!(behind_long(&[9000, 3000, 2000, 100, 2000], 2048), [0, 3, 2, 4, 1]);
+        assert_eq!(behind_long(&[2048, 3000, 100], 2048), [0, 1, 2]);
+        assert!(behind_long(&[], 2048).is_empty());
     }
 
     /// A pass's parts where a long prompt is being read and shorter ones wait (`beside_long`): half of it for them at most, the least rest first, and the oldest has the others.

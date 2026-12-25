@@ -1061,6 +1061,15 @@ pub(crate) struct MlaRun {
 }
 
 impl MlaRun {
+    /// The bytes one more row of a pass takes of this scratch for the attention `a`. None: it has an indexer or is lent its picks, whose room for a row grows with the context.
+    pub(super) fn row_bytes(a: &MlaOp) -> Option<usize> {
+        if a.indexer.is_some() || a.pick().is_some() {
+            return None;
+        }
+        let latents = a.kv_rank + a.rope;
+        Some(2 * (2 * a.q_in() + latents + a.heads * (a.q_head() + 2 * a.v)) + 4 * a.heads * (latents + a.kv_rank + 1))
+    }
+
     /// The scratch of `d`'s latent attentions (`mats` its matrices) for chunks of `ch` rows at a context of `ctx`; None where it has none.
     pub fn new(d: &ModelDesc, mats: &[Mat], ch: usize, ctx: usize) -> Result<Option<MlaRun>> {
         let ops: Vec<&MlaOp> = d.layers.iter().flatten().filter_map(|o| if let Op::Mla(a) = o { Some(a) } else { None }).collect();

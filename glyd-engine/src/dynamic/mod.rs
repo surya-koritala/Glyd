@@ -70,6 +70,7 @@ pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{
     free_sized, guess_rows, layer_rooms, marks_kept, one_sequence_op, stage_holds, twelve_bit_rings, unplanned, HeadRoom, SeqRoom, StepRoom,
 };
+pub(crate) use rows::{longer_pass, ExpertRow};
 mod held_rows;
 pub(crate) use held_rows::planned as notes_planned;
 #[cfg(feature = "dev")]
@@ -1143,10 +1144,24 @@ impl ModelDesc {
 #[derive(Clone)]
 pub struct Opts {
     pub ctx: usize,
+    /// The rows a pass has at most, whoever they are of.
     pub chunk: usize,
+    /// The most of them that are one sequence's (0: all): its chunk, by which its sliding windows' rings are made.
+    pub part: usize,
     pub graph: bool,
     pub device: i32,
     pub layout: Option<Layout>,
+}
+
+impl Opts {
+    /// The most rows of one sequence in a pass.
+    pub fn part_rows(&self) -> usize {
+        if self.part > 0 {
+            self.part.min(self.chunk.max(1))
+        } else {
+            self.chunk.max(1)
+        }
+    }
 }
 
 /// How a small tensor is made from the values its checkpoint holds (bf16), as the operation reading it takes it: each result rounded to bf16, but a residual
@@ -1360,7 +1375,7 @@ impl ModelDesc {
 
 impl Default for Opts {
     fn default() -> Opts {
-        Opts { ctx: 8192, chunk: 1024, graph: true, device: 0, layout: None }
+        Opts { ctx: 8192, chunk: 1024, part: 0, graph: true, device: 0, layout: None }
     }
 }
 
@@ -2387,7 +2402,9 @@ pub struct Dyn {
     graph: Option<Graph>,
     host: Pinned,
     pub n: usize,
+    /// The rows a pass has at most, and those of them that are one sequence's (`Opts::part`).
     chunk: usize,
+    one: usize,
     ctx: usize,
     /// The part of the GPU's free memory `serve_rows` takes for the sequences (`Gen::share_memory`).
     share: f64,
@@ -3419,7 +3436,7 @@ impl Dyn {
         if rows_out > ch {
             return err(format!("{} draft tokens a round: the chunk ({ch}) must hold them and the last token", rows_out - 1));
         }
-        let mp = (o.ctx + o.chunk + 16).min(d.max_pos);
+        let mp = (o.ctx + o.part_rows() + 16).min(d.max_pos);
         // (a block draft model's rotary tables after the model's: `block::shift_ropes`)
         let flash = draft.as_ref().and_then(|x| block::front(&x.desc));
         let drafters: &[Rope] = draft.as_ref().filter(|_| flash.is_some()).map_or(&[], |x| &x.desc.ropes);
@@ -3690,7 +3707,7 @@ impl Dyn {
         let mut ka = attn::KernAttn::load(&dev)?;
         let skinny = crate::skinny::SkinnyKern::load(&dev)?;
         let many = crate::dense_hopper::DenseHopper::load(&dev)?;
-        let ch = o.chunk.max(1);
+        let (ch, one) = (o.chunk.max(1), o.part_rows());
         let rows_out = draft.as_ref().map_or(1, |x| x.k + 1);
         let checked = draft.as_ref().filter(|x| x.head.is_some()).map_or(VERIFY_ROWS, |x| VERIFY_ROWS.max(x.k + 1));
         let ctx = o.ctx.div_ceil(16) * 16;
@@ -3704,7 +3721,7 @@ impl Dyn {
         let head_rings: &[Ring] = draft.as_ref().filter(|x| x.head.is_some()).map_or(&[], |x| &x.p.d.rings);
         for (i, r) in d.rings.iter().chain(head_rings).enumerate() {
             // (the stage's rings, and a draft head's on the stage that drafts)
-            let cap = if !whole && !rings_used.contains(&i) && i < d.rings.len() { 0 } else { r.rows(ctx, ch) };
+            let cap = if !whole && !rings_used.contains(&i) && i < d.rings.len() { 0 } else { r.rows(ctx, one) };
             ring_off.push((at, at_v));
             ring_cap.push(cap);
             at += (cap * r.nk * r.d * 2) as u64;
@@ -3886,7 +3903,7 @@ impl Dyn {
             ));
         }
         // (masks for every position a sequence can hold: the positions the rotary's tables are made for)
-        let kept = picked::KeptRun::new(d, ch, (ctx + ch + 16).min(d.max_pos))?;
+        let kept = picked::KeptRun::new(d, ch, (ctx + one + 16).min(d.max_pos))?;
         let ones = if moes().any(|m| m.weigh_act) {
             let k = big
                 .moe
@@ -3985,6 +4002,7 @@ impl Dyn {
             host,
             n: 0,
             chunk: ch,
+            one,
             share: 1.0,
             planned: None,
             planned_guesses: None,
@@ -6507,7 +6525,7 @@ impl Dyn {
         }
         let (mut at, timed) = (0, prof::begin());
         while at < tokens.len() {
-            let n = self.chunk.min(tokens.len() - at);
+            let n = self.one.min(tokens.len() - at);
             self.hold_blocks(self.n + n)?;
             let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
             self.dev.sync()?;

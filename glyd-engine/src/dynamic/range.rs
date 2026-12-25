@@ -994,6 +994,7 @@ fn setup_of(a: &Args) -> Result<Setup> {
     let o = Opts {
         ctx: a.num("ctx", 4096usize)?,
         chunk: a.num("chunk", 1024usize.min(chunk_most))?,
+        part: 0,
         graph: !(cfg!(feature = "dev") && a.has("no-graph")),
         device: a.num("device", 0i32)?,
         layout,
@@ -2651,7 +2652,7 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
             Some(p) => PathBuf::from(p),
             None => std::env::current_exe().map_err(|e| Error(format!("this program's path: {e}")))?,
         };
-        let o = Opts { ctx, chunk, graph: true, device: 0, layout };
+        let o = Opts { ctx, chunk, part: 0, graph: true, device: 0, layout };
         let t0 = Instant::now();
         let mut ws: Vec<Client> = bounds.iter().enumerate().map(|(k, &b)| Client::spawn(&exe, &dir, b, &o, 1, sessions, k, &[])).collect::<Result<_>>()?;
         for w in &mut ws {
@@ -2867,7 +2868,7 @@ fn rangecheck_cuda(a: &Args) -> Result<()> {
     let (nl, vocab) = (model.layers, model.desc.vocab);
     let bpr: usize = model.boundary().iter().map(|x| 2 * x.2).sum();
     let cuts = cuts_of(a, nl)?;
-    let o = Opts { ctx, chunk: a.num("chunk", 1024usize)?, graph: !a.has("no-graph"), device: a.num("device", 0i32)?, layout };
+    let o = Opts { ctx, chunk: a.num("chunk", 1024usize)?, part: 0, graph: !a.has("no-graph"), device: a.num("device", 0i32)?, layout };
     let level = level_name(&dir, layout)?;
     let sessions = a.num("sessions", 1usize)?;
     if !(1..=MAX_SESSIONS).contains(&sessions) {

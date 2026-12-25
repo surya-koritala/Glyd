@@ -3475,7 +3475,14 @@ fn embedding_of(model: &str, dir: &Path, served: &str) -> Done<()> {
 /// its layers at the level on its GPU by the description's loader, the residual handed over between them, each stage's places of the experts where the plan has
 /// them. `m`: the directory's config.json, parsed once (the plan's).
 fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu, name: &str, ui: &RefCell<Ui>) -> Done<(Box<dyn Gen>, usize, usize)> {
-    let o = crate::dynamic::Opts { ctx: plan.context, chunk: plan.chunk, graph: true, device: gpu.ordinal, layout: Some(plan.layout) };
+    let o = crate::dynamic::Opts {
+        ctx: plan.context,
+        chunk: plan.pass.max(plan.chunk),
+        part: plan.chunk,
+        graph: true,
+        device: gpu.ordinal,
+        layout: Some(plan.layout),
+    };
     let oom = |e: crate::ffi::Error| {
         if e.out_of_memory() {
             Refusal::unsupported(

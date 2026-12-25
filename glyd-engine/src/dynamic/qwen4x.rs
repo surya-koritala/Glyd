@@ -717,7 +717,7 @@ pub fn http(snap: &Path, pack: &Path, a: &crate::args::Args) -> Result<()> {
     // (the Monitor's places, as v0.34.2's server gave them: the chat page's "Experts kept on the GPU")
     let (gb, per_layer) = monitor_places(&sp, &m, pack, &form)?;
     crate::monitor::places(gb, per_layer);
-    let o = Opts { ctx, chunk, graph: true, device: sp.devices[0], layout: Some(layout) };
+    let o = Opts { ctx, chunk, part: 0, graph: true, device: sp.devices[0], layout: Some(layout) };
     if gpus.len() > 1 {
         println!(
             "{}",
@@ -1016,7 +1016,7 @@ pub fn serve_check(a: &crate::args::Args) -> Result<()> {
         got.push(ids);
     }
     // the same model, pack and places on the scheduler in this process, the same prompts one after another
-    let o = Opts { ctx, chunk, graph: true, device: 0, layout: Some(form.layout) };
+    let o = Opts { ctx, chunk, part: 0, graph: true, device: 0, layout: Some(form.layout) };
     let mut k = Caching::of_form(&pack, &form, users);
     k.places = Some(places);
     let mut e = load_cached(&dir, &o, &k)?;
@@ -1095,7 +1095,7 @@ pub fn serve_score(a: &crate::args::Args) -> Result<()> {
         return err(format!("--from {from}: 1 to {} (a prompt of the ids before it, a step of each after)", ids.len().saturating_sub(1)));
     }
     let out = a.flag("out").ok_or_else(|| Error("servescore: --out FILE".into()))?;
-    let o = Opts { ctx: a.either("context", "ctx", 4096usize)?, chunk: a.num("chunk", 1024usize)?, graph: true, device: 0, layout: Some(form.layout) };
+    let o = Opts { ctx: a.either("context", "ctx", 4096usize)?, chunk: a.num("chunk", 1024usize)?, part: 0, graph: true, device: 0, layout: Some(form.layout) };
     let mut k = Caching::of_form(pack, &form, 1);
     k.places = a.flag("places").map(|p| p.parse::<usize>().map_err(|_| Error(format!("--places {p}: a number")))).transpose()?;
     let mut e = load_cached(dir, &o, &k)?;
@@ -1568,7 +1568,7 @@ mod tests {
         crate::logits::qwen4x_random(&dir).unwrap();
         let k =
             super::Caching { places: Some(1), offload: crate::offload::Offload::default(), ..super::Caching::new(&dir.join("pack"), super::PackMode::Fast, 1) };
-        let o = super::super::Opts { ctx: 256, chunk: 64, graph: false, device: 0, layout: None };
+        let o = super::super::Opts { ctx: 256, chunk: 64, part: 0, graph: false, device: 0, layout: None };
         let e = super::load_cached(&dir, &o, &k).err().map(|e| e.msg).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(e.contains("128 neurons over a width of 256") && e.contains("exactly 640 neurons over a width of 2560"), "{e}");

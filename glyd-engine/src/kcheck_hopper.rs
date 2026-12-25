@@ -224,7 +224,7 @@ pub fn run(a: &Args) -> Result<bool> {
         .collect::<Result<_>>()?;
     let (every, reps, sample) = (a.num("layers-every", 12usize)?.max(1), a.num("reps", 9usize)?, a.num("pairs", 48usize)?);
     let most = rows.iter().map(|&(p, b)| p + b).max().unwrap_or(1);
-    let o = Opts { ctx: most + 64 + LEAD, chunk: most.max(LEAD), graph: false, device: 0, layout: crate::logits::level_layout(level)? };
+    let o = Opts { ctx: most + 64 + LEAD, chunk: most.max(LEAD), part: 0, graph: false, device: 0, layout: crate::logits::level_layout(level)? };
     let mut e = crate::logits::load_dyn(case, Path::new(dir), &o, level)?;
     let text: Vec<u32> = crate::tok::Tok::load(Path::new(dir))?.encode(crate::quality::PARAGRAPHS)?;
     if text.len() < 2 * most + LEAD {

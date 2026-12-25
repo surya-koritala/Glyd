@@ -454,7 +454,7 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
     let mut e = match a.flag("dir") {
         Some(dir) => {
             let ctx = a.num("ctx", 2048usize.max(prompt.next_multiple_of(1024) + 1024))?;
-            let o = DynOpts { ctx, chunk: a.num("chunk", 512usize.max(prompt))?, graph: true, device: 0, layout: level_layout(level)? };
+            let o = DynOpts { ctx, chunk: a.num("chunk", 512usize.max(prompt))?, part: 0, graph: true, device: 0, layout: level_layout(level)? };
             load_dyn(case, Path::new(dir), &o, level)?
         }
         None => random_dyn_routed(case, level, level_layout(level)?, "sumcheck", None)?.0,

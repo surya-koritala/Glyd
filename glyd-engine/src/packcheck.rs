@@ -580,7 +580,7 @@ fn hummingbird(scratch: &Path, record: bool) -> Result<Option<bool>> {
         crate::hbpack::toy_export(&crate::nemotron::ConfigNemotronH::load(&model)?, &export, 1, 40)?;
         crate::hbpack::run(&model.to_string_lossy(), &out, threads(), &export)?;
     }
-    let o = crate::dynamic::Opts { ctx: 1024, chunk: 64, graph: true, device: 0, layout: Some(Layout::Hummingbird) };
+    let o = crate::dynamic::Opts { ctx: 1024, chunk: 64, part: 0, graph: true, device: 0, layout: Some(Layout::Hummingbird) };
     let mut run = crate::dynamic::nemotron::load(&out, &o, Layout::Hummingbird)?;
     let (prompt, decode, long) = (logits::token_list(24, 4096, 0), logits::token_list(12, 4096, 24), logits::token_list(150, 4096, 0));
     let rows = logits::drive(&mut run, &prompt, &decode, &long)?;

@@ -975,7 +975,7 @@ impl Dyn {
     /// sequence's row (16 more where the step holds 17), and with another sequence's prompt chunk of up to 200 rows in the pass; and longer prompts cut at 32, 48 and 1,040. About two dozen passes; every slot is
     /// left empty. Held one a pass (`ExactWay::OneAPass`), where a prompt runs as it does alone and nothing is kept, the step alone and beside other rows only.
     pub(super) fn exact_self_check(&mut self, k: usize) -> Result<()> {
-        let (vocab, chunk, window) = (self.big.d.vocab as u32, self.chunk, ModelStep::window(self));
+        let (vocab, chunk, window) = (self.big.d.vocab as u32, self.one, ModelStep::window(self));
         if window < 64 || chunk < 2 {
             return Ok(());
         }
@@ -1412,7 +1412,64 @@ pub(crate) struct HeadRoom {
     each: usize,
 }
 
+/// What a row of a pass takes of the experts' scratch (`moe::Sizes`), by a block's sizes: its experts and how many of them a token takes, their width inside and the one they read, whether they are
+/// gated, and the widest matrix of the expert every token takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ExpertRow {
+    pub experts: usize,
+    pub top_k: usize,
+    pub inter: usize,
+    pub width: usize,
+    pub gated: bool,
+    pub shared: usize,
+}
+
+impl ExpertRow {
+    fn bytes(&self) -> usize {
+        let first = self.inter * (1 + self.gated as usize);
+        // (a choice: its number twice, its weight, its places in the plan and the board, its rows of the two products and of the activation, and the second product's partial sums)
+        let choice = 56 + 2 * first.max(self.width) + 2 * self.inter + 4 * self.width;
+        8 * self.experts + self.top_k * choice + self.width / 16 + 8 * self.shared + 8
+    }
+}
+
+/// The GPU memory that passes of `pass` rows take more than those of `chunk` rows, for a model of the description `d` and the blocks of experts `moe`, beside what grows with a step's rows that decode
+/// (`StepRoom`). None: an operation of it takes a room for each row that grows with the context (an indexer's picks and masks, a window that keeps the prompt) or is not counted (DeepSeek-V4's
+/// compressed attention), so that a long pass would cost its conversations their room.
+pub(crate) fn longer_pass(d: &super::ModelDesc, moe: &[ExpertRow], chunk: usize, pass: usize) -> Option<u64> {
+    if d.v4.is_some() || super::keeps_prompt(d) {
+        return None;
+    }
+    // (the positions, the ids, the lists of the rows, a picture's rows beside)
+    let mut row = 4096 + 8 * d.hidden;
+    let (mut mla, mut delta) = (0, 0);
+    for op in d.layers.iter().flatten() {
+        match op {
+            super::Op::IdxPick(_) => return None,
+            super::Op::Attn(a) if a.picked => return None,
+            super::Op::Mla(a) => mla = mla.max(super::mla::MlaRun::row_bytes(a)?),
+            // (`GdnWs`)
+            super::Op::GdnDelta { nk, nv, .. } => delta = delta.max(392 * nv + 512 * nk),
+            _ => {}
+        }
+    }
+    row += mla + delta + moe.iter().map(ExpertRow::bytes).max().unwrap_or(0);
+    let steps = |rows: usize| StepRoom::of(d, rows).chunk + super::score::most_bytes(d.vocab, d.hidden, rows) as u64;
+    Some(steps(pass).saturating_sub(steps(chunk)) + (pass.saturating_sub(chunk) * row) as u64)
+}
+
+/// Whether prompts share a pass by what it costs (`ModelStep::pass_fixed`) on a GPU of this compute capability and so many processors: a whole Hopper GPU. The other classes were not measured, and
+/// their recorded replies are of passes shared by `prefill_shared`.
+fn shares_by_cost(cc: (i32, i32), sms: i32) -> bool {
+    cc == (9, 0) && sms >= 114
+}
+
 impl HeadRoom {
+    /// What passes of `pass` rows take more of it than those of `chunk`, which it is counted for.
+    pub(crate) fn longer(&self, chunk: usize, pass: usize) -> u64 {
+        self.chunk / chunk.max(1) as u64 * pass.saturating_sub(chunk) as u64
+    }
+
     pub(crate) fn of(head: &super::ModelDesc, model: &super::ModelDesc, chunk: usize) -> HeadRoom {
         let every = match super::follow::last_keys(head) {
             // (a draft model that reads the model's rings has a row a sequence, or those of the step it is queued behind, and nothing of a chunk but the states)
@@ -1786,7 +1843,7 @@ impl Dyn {
                 per[group[r]] += twelve[r].map_or(ring.token_bytes(), |b| b.ceil() as usize);
             }
         }
-        let keep: Vec<Option<usize>> = windows.iter().map(|&(w, _)| (w > 0 && w != usize::MAX).then_some(w + self.chunk)).collect();
+        let keep: Vec<Option<usize>> = windows.iter().map(|&(w, _)| (w > 0 && w != usize::MAX).then_some(w + self.one)).collect();
         let most: Vec<usize> = keep.iter().zip(&covers).map(|(&k, &c)| users * seq_blocks(k, self.ctx, c)).collect();
         // the old rooms given back first
         self.dev.sync()?;
@@ -1802,7 +1859,7 @@ impl Dyn {
         // (`Lossless::alone_slabs`, which the raw pools hold at the least), a prompt chunk's pages unpacked to bf16 (keys and values; a latent's alone, its row in heads
         // of 128), the escape pool's least)
         let once = match self.kv12.as_ref().filter(|_| twelve.iter().any(Option::is_some)) {
-            Some(t) => super::kv12::once_bytes(&super::kvpages::Lossless::taken(&self.lib, &self.big.d, t, &self.ring_cap), self.ctx, self.chunk) as usize,
+            Some(t) => super::kv12::once_bytes(&super::kvpages::Lossless::taken(&self.lib, &self.big.d, t, &self.ring_cap), self.ctx, self.one) as usize,
             None => 0,
         };
         let (free, _) = self.dev.mem_info()?;
@@ -1815,7 +1872,7 @@ impl Dyn {
             // more than this engine holds; `serve --with`'s first model takes its share of it at most)
             Some((_, kv)) => {
                 let kv = resize.map_or(kv, |share| (kv as f64 * share) as u64);
-                let sr = SeqRoom::beside(&self.big.d, &rings[own..], self.ctx, self.chunk);
+                let sr = SeqRoom::beside(&self.big.d, &rings[own..], self.ctx, self.one);
                 // (made again while it serves: the guessed rows' places and the rings of held rows are of the plan's bytes and stay as they are)
                 let b = (sr.pool_budget(users, kv, once as u64) as usize).saturating_sub(self.places.len() * state + self.held.room());
                 // (made again while it serves: the later sequences' states are made already, and what is free now holds them out)
@@ -1916,7 +1973,7 @@ impl Dyn {
                 rows,
                 self.split_rows.max(users),
                 self.ctx,
-                self.chunk,
+                self.one,
                 self.ldec.as_ref().map(|d| d.splits),
             )?);
         }
@@ -1993,7 +2050,7 @@ impl Dyn {
     /// What a plan of `users` sequences' whole contexts gives them beside the weights, and what their notes take (`sizing::with_notes`), where they are `guessed` ahead or not.
     #[cfg(feature = "dev")]
     pub(crate) fn whole_contexts(&self, users: usize, guessed: bool) -> (u64, u64) {
-        (SeqRoom::of(&self.big.d, self.ctx, self.chunk).most_bytes(users), super::held_rows::planned(&self.big.d, users, guessed).unwrap_or(0))
+        (SeqRoom::of(&self.big.d, self.ctx, self.one).most_bytes(users), super::held_rows::planned(&self.big.d, users, guessed).unwrap_or(0))
     }
 
     /// Whether this engine's sequences hold rows beside their states, and that in words, with why not.
@@ -2394,7 +2451,7 @@ impl Dyn {
         if c.caches() {
             return Ok(Some("its experts are in a cache across the GPUs, whose places are planned for one sequence's calls".into()));
         }
-        let r = SeqRoom::of(&self.big.d, self.ctx, self.chunk);
+        let r = SeqRoom::of(&self.big.d, self.ctx, self.one);
         let (more, now) = (users.saturating_sub(1) as u64, (self.kc.bytes + self.vc.bytes) as u64);
         // (what the GPU is to have beside what it holds: the pools of every user's whole context and their tables in place of the one sequence's rings, or a
         // ring more for each; and each later sequence's states)
@@ -2422,7 +2479,7 @@ impl Dyn {
     /// on it. The group's plan counts every user's whole context on every GPU (src/plan.rs `across_users`), so the pools are made to hold it: no step then finds
     /// them short on one GPU and not on another.
     pub(super) fn serve_across(&mut self, users: usize) -> Result<super::tp::Shape> {
-        self.take_plan(users, SeqRoom::of(&self.big.d, self.ctx, self.chunk).most_bytes(users));
+        self.take_plan(users, SeqRoom::of(&self.big.d, self.ctx, self.one).most_bytes(users));
         let seqs = self.serve_rows(users)?.ok_or_else(|| crate::ffi::Error("an engine of a group of GPUs that holds no scheduler's step".into()))?;
         Ok(super::tp::Shape {
             seqs,
@@ -2882,7 +2939,7 @@ impl Dyn {
         };
         let mut at = 0;
         while at < total {
-            let n = self.chunk.min(total - at);
+            let n = self.one.min(total - at);
             let chunk = &tokens[at..at + n];
             // (this pass's room: a sliding window's blocks are the window behind the newest token, so the room asked for the whole input is the first passes' alone, and the
             // passes after it need theirs as the window moves on)
@@ -2953,8 +3010,8 @@ impl Dyn {
         self.settle_slot(slot)?;
         self.select(slot)?;
         let n = tokens.len();
-        if n == 0 || n > self.chunk || self.n + n + 1 > self.ctx {
-            return err(format!("a chunk of {n} tokens after {}, where a chunk holds {} and the cache {}", self.n, self.chunk, self.ctx));
+        if n == 0 || n > self.one || self.n + n + 1 > self.ctx {
+            return err(format!("a chunk of {n} tokens after {}, where a chunk holds {} and the cache {}", self.n, self.one, self.ctx));
         }
         let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
         self.dev.sync()?;
@@ -3057,6 +3114,10 @@ impl Dyn {
         let asked = jobs.iter().filter(|j| j.2).count();
         if n > self.chunk || asked > self.head_room() {
             return err(format!("a pass of {n} rows and {asked} samples, where a pass holds {} and the head {}", self.chunk, self.head_room()));
+        }
+        // (a sliding window's ring has room for so many of one sequence's rows beside its window)
+        if let Some(j) = jobs.iter().find(|j| j.1.len() > self.one) {
+            return err(format!("{} rows of sequence {} in a pass, where one sequence has {} at most", j.1.len(), j.0, self.one));
         }
         let (mut parts, mut pos, mut tokens, mut head_rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut spans, mut ropes) = (Vec::new(), Vec::new());
@@ -3418,7 +3479,7 @@ impl Dyn {
         // (the plan's sequences, each its own rings (`SeqRoom::own_seqs`): a GPU that holds fewer refuses the plan, which promised more than this engine holds)
         let more = match self.planned {
             Some((_, kv)) => {
-                let want = SeqRoom::of(&self.big.d, self.ctx, self.chunk).own_seqs(users, kv) - 1;
+                let want = SeqRoom::of(&self.big.d, self.ctx, self.one).own_seqs(users, kv) - 1;
                 if want > fit && self.share >= 1.0 {
                     return err(format!("the plan gives {} sequences rings of their own, and the GPU's free memory holds {}", want + 1, fit + 1));
                 }
@@ -3450,7 +3511,7 @@ impl Dyn {
     fn snap_room(&mut self) -> Result<()> {
         let bytes: Vec<usize> = self.states.iter().map(|b| b.bytes).collect();
         let n = snaps::count(bytes.iter().sum());
-        let every = if self.named.every > 0 { self.named.every } else { snaps::every(self.chunk, BLOCK) };
+        let every = if self.named.every > 0 { self.named.every } else { snaps::every(self.one, BLOCK) };
         self.named = if n > 0 { snaps::Snaps::new(n, &bytes, every)? } else { snaps::Snaps::none() };
         Ok(())
     }
@@ -3934,6 +3995,9 @@ impl Dyn {
         let asked = rows.len() + jobs.iter().filter(|j| j.last).count();
         if n == 0 || n > self.chunk || asked > self.head_room() || jobs.iter().any(|j| j.tokens.is_empty()) {
             return err(format!("a step of {n} rows and {asked} samples, where a pass holds {} and the head {}", self.chunk, self.head_room()));
+        }
+        if let Some(j) = jobs.iter().find(|j| j.tokens.len() > self.one) {
+            return err(format!("{} prompt rows of sequence {} in a step, where one sequence has {} at most", j.tokens.len(), j.pages[0], self.one));
         }
         let (mut pos, mut src) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let mut ropes: Vec<(usize, i64)> = rows.iter().map(|r| (r.pages[0] as usize, r.pos as i64)).collect();
@@ -4617,7 +4681,15 @@ impl ModelStep for Dyn {
         }
     }
     fn chunk(&self) -> usize {
-        self.chunk
+        // (where prompts do not share a pass by its cost, a pass is one sequence's chunk, whatever room it has)
+        if self.pass_fixed() > 0 {
+            self.chunk
+        } else {
+            self.one
+        }
+    }
+    fn part(&self) -> usize {
+        self.one
     }
     fn pages(&self) -> usize {
         0
@@ -4635,7 +4707,7 @@ impl ModelStep for Dyn {
             Ok(slot) => {
                 self.prompt_is(slot, Some(n));
                 // (and the window a next turn goes on from is kept: the one behind the prompt's end, `Pages::prompt_ends`)
-                let (every, chunk) = (self.snap_every().max(BLOCK), self.chunk);
+                let (every, chunk) = (self.snap_every().max(BLOCK), self.one);
                 if let Some(pg) = self.paged.as_mut() {
                     pg.pages.prompt_ends(slot, n, every, chunk);
                 }
@@ -4759,7 +4831,15 @@ impl ModelStep for Dyn {
         Self::one_step_asked() && self.batchable() && self.prompts_together()
     }
     fn prompt_budget(&self, rows: usize) -> usize {
-        prompt_budget(self.chunk, rows)
+        prompt_budget(ModelStep::chunk(self), rows)
+    }
+    fn pass_fixed(&self) -> usize {
+        // (where every reply is to be the reply alone, and for a check that says itself how many tokens share a pass, prompts share by `prefill_shared` alone, as on every other GPU)
+        let bound = self.together > 0 || crate::tune!("GLYD_ENGINE_PROMPTS_TOGETHER").is_some();
+        if self.one >= self.chunk || !self.batchable() || !self.prompts_together() || bound || exact() || !shares_by_cost(self.dev.cc, self.dev.sms) {
+            return 0;
+        }
+        crate::plan::PASS_FIXED
     }
     /// The rows that decode and the prompts' chunks in one pass (`pass`: a row is a chunk of one token whose sample is asked for): the rows' samples, then the samples of the chunks that are
     /// `last`, the head's rows in that order. Rows alone are the decode step as it is (one row: its graph), chunks alone the prompt pass.
@@ -4951,7 +5031,7 @@ impl ModelStep for Dyn {
     /// hold them compressed.
     fn room_for(&self, tokens: usize, giving: &[i32]) -> Option<usize> {
         let giving: Vec<usize> = giving.iter().filter_map(|&s| usize::try_from(s).ok()).collect();
-        self.paged.as_ref().and_then(|p| p.pages.room_for(tokens.min(self.ctx), self.chunk, &giving))
+        self.paged.as_ref().and_then(|p| p.pages.room_for(tokens.min(self.ctx), self.one, &giving))
     }
     fn resize_experts(&mut self, share: f64) -> Result<u64> {
         self.resize_experts_of(share)
@@ -5211,9 +5291,9 @@ impl ModelStep for Dyn {
 
     fn held_by_name(&self, keys: &[u128]) -> usize {
         match &self.paged {
-            Some(pg) if self.cuts() => pg.pages.fit(keys, self.chunk) * BLOCK,
+            Some(pg) if self.cuts() => pg.pages.fit(keys, self.one) * BLOCK,
             Some(pg) if self.pooled() => {
-                snaps::hit(keys, self.named.every, BLOCK, |j| self.kept_copy(keys, j).is_some(), |j| pg.pages.fit(&keys[..j], self.chunk))
+                snaps::hit(keys, self.named.every, BLOCK, |j| self.kept_copy(keys, j).is_some(), |j| pg.pages.fit(&keys[..j], self.one))
             }
             _ => 0,
         }
@@ -5223,9 +5303,9 @@ impl ModelStep for Dyn {
     fn window_lost(&mut self, slot: i32, keys: &[u128], held: usize) -> usize {
         let Some(pg) = self.paged.as_ref().filter(|pg| pg.pages.loses_windows() && self.shares_starts()) else { return 0 };
         let whole = if self.cuts() {
-            pg.pages.whole(keys, self.chunk) * BLOCK
+            pg.pages.whole(keys, self.one) * BLOCK
         } else {
-            snaps::hit(keys, self.named.every, BLOCK, |j| self.kept_copy(keys, j).is_some(), |j| pg.pages.whole(&keys[..j], self.chunk))
+            snaps::hit(keys, self.named.every, BLOCK, |j| self.kept_copy(keys, j).is_some(), |j| pg.pages.whole(&keys[..j], self.one))
         };
         if whole > held {
             self.paged.as_mut().expect("above").pages.runs_again(slot as usize, whole);
@@ -5240,7 +5320,7 @@ impl ModelStep for Dyn {
             return Ok(0);
         }
         self.settle_slot(t)?;
-        let chunk = self.chunk;
+        let chunk = self.one;
         if self.cuts() {
             let n = self.paged.as_mut().expect("paged").pages.adopt(t, keys, chunk);
             if n > 0 {
@@ -5279,7 +5359,7 @@ impl ModelStep for Dyn {
             return Ok(0);
         }
         self.settle_slot(t)?;
-        let chunk = self.chunk;
+        let chunk = self.one;
         let to_n = if self.cuts() {
             self.paged.as_mut().expect("paged").pages.share(f, t, upto, chunk)
         } else {
@@ -5374,14 +5454,14 @@ impl ModelStep for Dyn {
         }
         let marked = self.snap_n.get(s).copied().filter(|&m| m > 0 && m <= upto);
         // (or where its states and the rows it holds beside them reach: a reply that ended while a step past its end was on its way)
-        let whole = |to: usize| self.paged.as_ref().is_some_and(|pg| pg.pages.cut_len(s, to, self.chunk) == to);
+        let whole = |to: usize| self.paged.as_ref().is_some_and(|pg| pg.pages.cut_len(s, to, self.one) == to);
         let within = self.held.on() && self.held.reaches(s, n, upto) && whole(upto);
         let to = match (upto > 0 && upto < n, self.cuts() || within, marked) {
             (true, true, _) => upto,
             (true, false, Some(m)) => m,
             _ => 0,
         };
-        let chunk = self.chunk;
+        let chunk = self.one;
         let kept = match (&self.paged, to) {
             (_, 0) => 0,
             (Some(pg), _) => pg.pages.cut_len(s, to, chunk),
@@ -5417,7 +5497,7 @@ impl ModelStep for Dyn {
     /// (`Pages::grow_from`).
     fn grow(&mut self, slot: i32, upto: usize) -> Result<bool> {
         self.settle_slot(slot as usize)?;
-        let (n, chunk) = (self.seq_n(slot as usize), self.chunk);
+        let (n, chunk) = (self.seq_n(slot as usize), self.one);
         // (12-bit pages: a slab for every page its next pass writes, else the newest sequence is paused: `kv12_room`)
         if !self.kv12_room(slot as usize, n, upto)? {
             return Ok(false);

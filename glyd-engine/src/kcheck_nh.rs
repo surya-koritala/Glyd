@@ -477,7 +477,7 @@ pub fn layers(dir: &Path, outd: &Path) -> Result<()> {
         let e = match loaded.entry((l, graph)) {
             std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => {
-                let o = crate::dynamic::Opts { ctx: total + 64, chunk, graph, device: 0, layout: None };
+                let o = crate::dynamic::Opts { ctx: total + 64, chunk, part: 0, graph, device: 0, layout: None };
                 v.insert(crate::dynamic::nemotron::load_cached(dir, &o, level, None, Stage { layers: (l, l + 1), first: false, last: false })?)
             }
         };
@@ -536,7 +536,7 @@ pub fn toy(dir: &Path, outd: &Path, cache: Option<(&str, Offload)>) -> Result<()
     let mut offload = [cache.map_or(Offload::default(), |c| c.1)];
     host_setup(places.as_ref(), &mut offload)?;
     for (graph, tag) in [(true, "graph"), (false, "eager")].into_iter().filter(|(graph, _)| *graph != places.is_some()) {
-        let o = crate::dynamic::Opts { ctx: total + 16, chunk: 128, graph, device: 0, layout: None };
+        let o = crate::dynamic::Opts { ctx: total + 16, chunk: 128, part: 0, graph, device: 0, layout: None };
         let store = crate::offload::ExpertStore::new();
         store.set_offload(offload[0]);
         let cfg = ConfigNemotronH::load(dir)?;
@@ -851,7 +851,7 @@ pub fn offload(dir: &Path, outd: &Path, slots: &[usize], host: Option<Offload>, 
     let (cfg, whole) = (ConfigNemotronH::load(dir)?, |c: &ConfigNemotronH| crate::dynamic::Stage::whole(c.layers));
     for (what, chunk, prompt, steps) in &runs {
         println!("== {what}");
-        let o = |graph| crate::dynamic::Opts { ctx: prompt.len() + steps.len() + 16, chunk: *chunk, graph, device: 0, layout: None };
+        let o = |graph| crate::dynamic::Opts { ctx: prompt.len() + steps.len() + 16, chunk: *chunk, part: 0, graph, device: 0, layout: None };
         // every expert on the GPU, the decode step launched one kernel at a time: the reference every cache below is held to
         let mut e = load_cached(dir, &o(false), level, None, whole(&cfg))?;
         println!("all there: {}", e.describe());

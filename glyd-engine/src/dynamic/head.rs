@@ -721,7 +721,7 @@ pub fn keep(a: &crate::args::Args) -> Result<()> {
         .split(',')
         .map(|x| x.trim().parse().map_err(|_| Error(format!("--temperature {x}: a number"))))
         .collect::<Result<_>>()?;
-    let o = super::Opts { ctx: a.num("ctx", 8192usize)?, chunk: a.num("chunk", 512usize)?, graph: true, device: 0, layout: a.layout()? };
+    let o = super::Opts { ctx: a.num("ctx", 8192usize)?, chunk: a.num("chunk", 512usize)?, part: 0, graph: true, device: 0, layout: a.layout()? };
     let tok = crate::tok::Tok::load(dir)?;
     let chat = crate::chat::Chat::load(dir)?.ok_or_else(|| Error(format!("{}: no chat template", dir.display())))?;
     let mut e = load_joined(dir, &o, k)?;
@@ -789,7 +789,7 @@ pub fn cost(a: &crate::args::Args) -> Result<()> {
         .map(|x| x.trim().parse().map_err(|_| Error(format!("--users {x}: a number"))))
         .collect::<Result<_>>()?;
     let (most, steps) = (users.iter().copied().max().unwrap_or(1).max(1), a.num("steps", 64usize)?);
-    let o = super::Opts { ctx: a.num("ctx", 1024usize)?, chunk: a.num("chunk", 256usize)?, graph: true, device: 0, layout: a.layout()? };
+    let o = super::Opts { ctx: a.num("ctx", 1024usize)?, chunk: a.num("chunk", 256usize)?, part: 0, graph: true, device: 0, layout: a.layout()? };
     let (tok, chat) = (crate::tok::Tok::load(dir)?, crate::chat::Chat::load(dir)?.ok_or_else(|| Error(format!("{}: no chat template", dir.display())))?);
     let prompts: Vec<Vec<u32>> = asked
         .iter()
@@ -1191,7 +1191,7 @@ fn check_on(
 ) -> Result<(bool, bool)> {
     use crate::logits::{compare, level_layout, Bound, Fixture, HeadRef, HeadRow, Row};
     let layout = level_layout(level)?;
-    let o = super::Opts { ctx: 1024, chunk, graph: true, device: 0, layout };
+    let o = super::Opts { ctx: 1024, chunk, part: 0, graph: true, device: 0, layout };
     let fx = Fixture::read(&crate::packcheck::source_dir().join(format!("tests/logits/{case}.json.gz")))?;
     let bound = fx.bounds.first().map(|b| b.bound.clone()).ok_or_else(|| Error(format!("the {case} fixture has no bound")))?;
     let (mut plain, mut drafted) = engines(case, dir, &o, k, sim)?;

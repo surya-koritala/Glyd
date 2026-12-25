@@ -584,7 +584,7 @@ fn load_dyn(dir: &Path, ctx: usize, chunk: usize, graph: bool, layout: Option<La
         &ModelConfig::load(dir)?,
         crate::dynamic::gemma4::lowered(dir, &c)?,
         spec,
-        &crate::dynamic::Opts { ctx, chunk, graph, device: 0, layout },
+        &crate::dynamic::Opts { ctx, chunk, part: 0, graph, device: 0, layout },
     )
 }
 
@@ -605,7 +605,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     let graph = !a.has("no-graph") && !prof;
     let mut e: Box<dyn Pass> = if a.flag("split").is_some() {
         let c = ConfigG4::load(dir)?;
-        let so = crate::dynamic::Opts { ctx, chunk, graph, device: 0, layout };
+        let so = crate::dynamic::Opts { ctx, chunk, part: 0, graph, device: 0, layout };
         let sp = split_of(a, dir, crate::dynamic::gemma4::lowered(dir, &c)?, &so)?.expect("--split given");
         eprintln!("loaded in {:.1} s: {}", t0.elapsed().as_secs_f64(), sp.describe());
         Box::new(sp)

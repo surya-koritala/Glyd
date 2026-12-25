@@ -798,6 +798,35 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     assert_eq!(LoadPlan { head: Head::None, ..exact }, six("--no-draft"));
 }
 
+/// A server on a whole Hopper GPU has room for passes of several whole prompts, and its conversations lose a small part of theirs for it at most; on a GPU of another class, for exact replies, for one
+/// reply (`run`), and where the room would cost the conversations more, its passes are one prompt's chunk and its plan is what it was.
+#[test]
+fn a_servers_plan_on_hopper_has_room_for_several_whole_prompts_in_a_pass() {
+    let all: serde_json::Value = serde_json::from_str(&fixture("qwen35_configs.json")).unwrap();
+    let text = all["Qwen/Qwen3.8-27B"].to_string();
+    let dir = model_dir("several-prompts", "Qwen3.8-27B", &text);
+    let m = format!("{}:wren", dir.to_str().unwrap());
+    let plan = |words: &[&str]| planned(&args(words)).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+    let served = |machine: &str, flags: &[&str]| plan(&[&["serve", &m, "--machine", machine, "--users", "16", "--context", "8192"], flags].concat());
+    let p = served("h100", &[]);
+    assert_eq!((p.pass, p.chunk), (PASS_ROWS, LOSSY_CHUNK), "{p:?}");
+    assert!(p.gpu_total() <= p.free && p.head.held().is_some());
+    for (other, what) in [
+        (served("a100", &[]), "another class"),
+        (served("h100", &["--exact-replies"]), "exact replies"),
+        (served("h100", &["--users", "1"]), "one user"),
+        (plan(&["run", &m, "--machine", "h100", "--context", "8192"]), "one reply"),
+    ] {
+        assert_eq!((other.pass, other.chunk), (0, LOSSY_CHUNK), "{what}: {other:?}");
+    }
+    // (what the longer pass takes is in the plan's work: the engine's buffers of so many rows, and its draft head's)
+    let c = mc(&text);
+    let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", crate::weights::Layout::Int4, &c, None, None, Some(8192)).unwrap();
+    let (model, head) = lv.longer.expect("no operation of it keeps a pass short");
+    assert!(model > 0 && head > 0 && model + head < 8 << 30, "{model} and {head}");
+    assert_eq!(p.work, sizing::LevelOf { wider: 0, ..lv }.needs(crate::weights::Layout::Int4, 16, false, true, 0).chunks[0].1 + model + head);
+}
+
 /// The config of the 12B Gemma 4's draft model: 1,024 wide, four layers, the model's heads, window and vocabulary.
 fn assistant_config() -> String {
     let mut small: serde_json::Value = serde_json::from_str(&fixture("gemma4_12b_config.json")).unwrap();

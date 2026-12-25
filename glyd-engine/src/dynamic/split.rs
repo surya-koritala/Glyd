@@ -1409,7 +1409,7 @@ pub fn open_plan(dir: &Path, m: &ModelConfig, plan: &crate::plan::LoadPlan, offl
 pub fn plan_opts(plan: &crate::plan::LoadPlan) -> Result<Opts> {
     let device =
         plan.spread.as_ref().and_then(|sp| sp.devices.first().copied()).ok_or_else(|| Error("a plan of the dynamic route names its GPUs (Spread)".into()))?;
-    Ok(Opts { ctx: plan.context, chunk: plan.chunk, graph: true, device, layout: Some(plan.layout) })
+    Ok(Opts { ctx: plan.context, chunk: plan.pass.max(plan.chunk), part: plan.chunk, graph: true, device, layout: Some(plan.layout) })
 }
 
 /// Whether the model of `dir` has experts of the Moe kind's latent block (`experts::latent_block`: a latent of their own projections whose sum is normed),

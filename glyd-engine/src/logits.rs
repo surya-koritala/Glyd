@@ -816,7 +816,7 @@ pub(crate) fn standard_tokens(vocab: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
 }
 
 fn dyn_opts(layout: Option<Layout>) -> DynOpts {
-    DynOpts { ctx: 1024, chunk: 64, graph: true, device: 0, layout }
+    DynOpts { ctx: 1024, chunk: 64, part: 0, graph: true, device: 0, layout }
 }
 
 fn boxed<T: Run + 'static>(r: Result<T>) -> Result<Box<dyn Run>> {
@@ -1842,7 +1842,7 @@ fn gemma4_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
 
 fn gemma4_at(dir: &Path, layout: Option<Layout>) -> Result<Box<dyn Run>> {
     let c = crate::gemma4::ConfigG4::load(dir)?;
-    let o = DynOpts { ctx: 1024, chunk: 64, graph: false, device: 0, layout };
+    let o = DynOpts { ctx: 1024, chunk: 64, part: 0, graph: false, device: 0, layout };
     boxed(crate::dynamic::gemma4::lowered(dir, &c).and_then(|d| Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, d, None, &o)))
 }
 
@@ -12861,7 +12861,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
     let bound: Option<f64> = a.flag("kl").map(|b| b.parse().map_err(|_| Error(format!("--kl {b}: a number")))).transpose()?;
     let (mut e, routers): (Dyn, Option<Routers>) = match a.flag("dir") {
         Some(dir) => {
-            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 512usize)?, graph: true, device: 0, layout: level_layout(level)? };
+            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 512usize)?, part: 0, graph: true, device: 0, layout: level_layout(level)? };
             let e = load_dyn(case, Path::new(dir), &o, level)?;
             let r = routers_of(Path::new(dir), &e)?;
             (e, r)
@@ -13252,7 +13252,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
     let level = a.flag("level").unwrap_or("penguin");
     let (mut e, routers): (Dyn, Option<Routers>) = match a.flag("dir") {
         Some(dir) => {
-            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 256usize)?, graph: true, device: 0, layout: level_layout(level)? };
+            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 256usize)?, part: 0, graph: true, device: 0, layout: level_layout(level)? };
             let e = load_dyn(case, Path::new(dir), &o, level)?;
             let r = routers_of(Path::new(dir), &e)?;
             (e, r)
@@ -13873,7 +13873,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
     let level = a.flag("level").unwrap_or("penguin");
     let mut e: Dyn = match a.flag("dir") {
         Some(dir) => {
-            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 256usize)?, graph: true, device: 0, layout: level_layout(level)? };
+            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 256usize)?, part: 0, graph: true, device: 0, layout: level_layout(level)? };
             load_dyn(case, Path::new(dir), &o, level)?
         }
         None => random_dyn_routed(case, level, level_layout(level)?, "keepcheck", None)?.0,
@@ -14803,7 +14803,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         // (`--places N`: the model in DIR with its experts in the expert cache, N places a layer and every expert in the computer's memory (src/offload.rs; `--mode`, copy by default, `--device-plan`: the
         // decode calls planned on the GPU, src/devplan.rs): a model larger than the GPU, its replies alone against its replies at once)
         (Some(d), places) if places > 0 => {
-            let o = DynOpts { ctx: (len(users - 1) + tokens + 64).next_multiple_of(256), chunk: 256, graph: true, device: 0, layout };
+            let o = DynOpts { ctx: (len(users - 1) + tokens + 64).next_multiple_of(256), chunk: 256, part: 0, graph: true, device: 0, layout };
             let offload = crate::offload::Offload { mode, device: a.has("device-plan"), ..Default::default() };
             let caching = crate::hbg_store::HbCaching { places, ram: None, offload, dense: 0 };
             match crate::dynamic::split::open_cached(Path::new(d), &o, &[], &[0], vec![caching])? {
@@ -14825,7 +14825,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         }
         // (--ref: the model in DIR on one GPU at the level, as `run` opens it: by its description's loader on the dynamic route, else by its family's)
         (Some(d), _) if refd => {
-            let o = DynOpts { ctx: (len(users - 1) + tokens + 64).next_multiple_of(256), chunk: 256, graph: true, device: 0, layout };
+            let o = DynOpts { ctx: (len(users - 1) + tokens + 64).next_multiple_of(256), chunk: 256, part: 0, graph: true, device: 0, layout };
             let dir = Path::new(d);
             if crate::dynamic::split::family(&io(std::fs::read_to_string(dir.join("config.json")))?).is_none() {
                 (load_dyn(case, dir, &o, level)?, None)
@@ -14837,7 +14837,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
             }
         }
         (Some(d), _) => {
-            let o = DynOpts { ctx: (len(users - 1) + tokens + 64).next_multiple_of(256), chunk: 256, graph: true, device: 0, layout };
+            let o = DynOpts { ctx: (len(users - 1) + tokens + 64).next_multiple_of(256), chunk: 256, part: 0, graph: true, device: 0, layout };
             // (--pack P [--precise]: Ibis's experts from its pack of codebook rows in the expert cache)
             let e = match a.flag("pack") {
                 Some(p) if case == "qwen4x" => crate::dynamic::qwen4x::load_pack(Path::new(d), Path::new(p), a.has("precise"), users, &o)?,
@@ -14850,8 +14850,12 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         // (--ctx plan: as the plan says, its sequences' bytes the plan's)
         (None, _) if plan.is_some() => {
             let lp = plan.as_ref().expect("a plan");
-            let (mut e, r) =
-                random_dyn_with(case, level, "usercheck", &DynOpts { ctx: lp.context, chunk: lp.chunk, graph: true, device: gpu, layout: Some(lp.layout) })?;
+            let (mut e, r) = random_dyn_with(
+                case,
+                level,
+                "usercheck",
+                &DynOpts { ctx: lp.context, chunk: lp.chunk, part: 0, graph: true, device: gpu, layout: Some(lp.layout) },
+            )?;
             if own_plan {
                 e.take_plan(lp.users, lp.kv);
             }

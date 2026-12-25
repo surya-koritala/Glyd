@@ -710,6 +710,7 @@ fn open_nh(
     let o = glyd_engine::dynamic::Opts {
         ctx: a.num("ctx", 4096usize)?,
         chunk: a.num("chunk", 2048usize)?,
+        part: 0,
         graph: !a.has("no-graph"),
         device: 0,
         layout: Some(level),
@@ -968,6 +969,7 @@ fn open35(a: &Args, dir: &Path) -> Result<(glyd_engine::dynamic::Dyn, f64)> {
     let o = glyd_engine::dynamic::Opts {
         ctx: a.num("ctx", 4096usize)?,
         chunk: a.num("chunk", 2048usize)?,
+        part: 0,
         graph: !a.has("no-graph"),
         device: 0,
         layout: a.layout()?,
@@ -1046,7 +1048,7 @@ fn cmd_check_nh(a: &Args, dir: &Path) -> Result<()> {
     let t0 = Instant::now();
     let mut e = if let Some(cuts) = a.flag("split") {
         // --split 26[,39] [--devices 0,1]: the dynamic engine's stages on those GPUs (all on GPU 0 where none is given)
-        let o = glyd_engine::dynamic::Opts { ctx, chunk, graph: !a.has("no-graph"), device: 0, layout: Some(level) };
+        let o = glyd_engine::dynamic::Opts { ctx, chunk, part: 0, graph: !a.has("no-graph"), device: 0, layout: Some(level) };
         let num = |x: &str| x.trim().parse::<usize>().map_err(|_| Error(format!("--split/--devices {x}: not a number")));
         let cuts: Vec<usize> = cuts.split(',').map(num).collect::<Result<_>>()?;
         let devices: Vec<i32> = match a.flag("devices") {
@@ -1060,7 +1062,7 @@ fn cmd_check_nh(a: &Args, dir: &Path) -> Result<()> {
         });
         NhRun::Split(Box::new(glyd_engine::dynamic::split::Split::with(c.layers, c.eos.clone(), &cuts, &devices, &o, make)?))
     } else {
-        let o = glyd_engine::dynamic::Opts { ctx, chunk, graph: !a.has("no-graph"), device: 0, layout: Some(level) };
+        let o = glyd_engine::dynamic::Opts { ctx, chunk, part: 0, graph: !a.has("no-graph"), device: 0, layout: Some(level) };
         NhRun::New(Box::new(glyd_engine::dynamic::nemotron::load(dir, &o, level)?))
     };
     let load = t0.elapsed().as_secs_f64();
@@ -1181,6 +1183,7 @@ fn cmd_check35_dyn(a: &Args, dir: &Path) -> Result<()> {
     let o = glyd_engine::dynamic::Opts {
         ctx: a.num("ctx", 4096usize)?,
         chunk: a.num("chunk", 2048usize)?,
+        part: 0,
         graph: !a.has("no-graph"),
         device: 0,
         layout: a.layout()?,

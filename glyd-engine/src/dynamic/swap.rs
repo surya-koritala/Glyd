@@ -497,7 +497,7 @@ impl Dyn {
         }
         // (its room on to `upto` as `ModelStep::grow` takes a prompt's: from what its next pass reads. `upto` is the whole prompt's where it is still read in passes, and
         // the blocks of `upto`'s own window would give back the window before its `n` tokens: the entries copied out, whose pages the copy back writes)
-        if !pg.pages.grow_from(slot, img.n, upto.max(img.n), self.chunk) {
+        if !pg.pages.grow_from(slot, img.n, upto.max(img.n), self.one) {
             pg.pages.release(slot);
             return Ok(None);
         }
