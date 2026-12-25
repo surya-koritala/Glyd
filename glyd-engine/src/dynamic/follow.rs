@@ -312,7 +312,7 @@ impl Dyn {
             astray: Default::default(),
             early: Default::default(),
             saw: Default::default(),
-            asked: Buf::zeroed(12 * if blocks { super::block::pass_rows(&dr.p.d, rows) } else { rows })?,
+            asked: Buf::zeroed(if blocks { 12 * super::block::pass_rows(&dr.p.d, rows) } else { 8 * rows })?,
             waits: Default::default(),
         });
         Ok(())
