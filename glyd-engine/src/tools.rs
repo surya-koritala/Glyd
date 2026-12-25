@@ -28,7 +28,7 @@ pub struct Row {
     /// The text between the reply's text and a block of calls, part of neither (DeepSeek-V4's two new lines).
     pub gap: String,
     /// A family whose replies are turns of a markup of its own (channels, messages, tags), read first by its reader (`reader::Reader`: the one turn reader of its
-    /// row of the turn markups, `Turn::markup`, or Kimi-K3's tag parser), which writes the thinking as `<think>` ... `</think>` and passes its calls on in `call`'s shape.
+    /// row of the turn markups, `Turn::markup`, or Kimi-K3's tag parser), which puts the thinking between marks of its own (`reader::THINK`) and passes its calls on in `call`'s shape.
     pub turn: Option<Turn>,
     /// The markup of the calls as the model writes it, where the family's reader passes them on in another shape (`call`): the row its grammar is made from (Kimi-K3's
     /// tags, Gemma 4's function-call syntax).
@@ -71,7 +71,7 @@ impl Turn {
 }
 
 /// A row of the turn markups: how a family whose replies are parts of a markup of its own (channels, messages, blocks) sets its parts apart, read by the one
-/// turn reader (`reader::Turned`), which writes the thinking as `<think>` ... `</think>`, the answer as text, and each call in the shape the family's row of
+/// turn reader (`reader::Turned`), which puts the thinking between marks of its own (`reader::THINK`), the answer as text, and each call in the shape the family's row of
 /// the table reads, and drops the rest of the markup. A new family whose turns are parts between fixed marks is a new row here, not a new reader.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Turns {
@@ -681,9 +681,10 @@ impl Row {
             .then_some("this model's chat template writes its calls in a form the server does not derive a forced call's opening from: tool_choice \"auto\" is served, a required or a named call is not")
     }
 
-    /// The canonical marks the reasoning split reads (`conv::Splitter`): a reader writes the thinking as `<think>` ... `</think>`; the others' own (`<think>` where none).
+    /// The canonical marks the reasoning split reads (`conv::Splitter`): a reader's own (`reader::THINK`), which no text has; the others' (`<think>` where none).
     pub fn split_marks(&self) -> (String, String) {
         match (&self.reasoning, self.turn) {
+            (_, Some(_)) => (s(crate::reader::THINK), s(crate::reader::THOUGHT)),
             (Some((o, c)), None) => (o.clone(), c.clone()),
             _ => (s("<think>"), s("</think>")),
         }

@@ -262,7 +262,7 @@ pub enum Endpoint {
 }
 
 pub enum Piece {
-    Text(String),
+    Text(crate::conv::Part, String),
     End(std::result::Result<Outcome, String>),
 }
 
@@ -6381,7 +6381,8 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 let mut remote = Remote { tx, window: sh.window };
                 let mut talk = Talk { e: &mut remote, tok: &sh.tok, chat: sh.chat.as_ref() };
                 let sink = out.clone();
-                let r = talk.reply_marked(&messages, &request, &mut |t| sink.send(Piece::Text(t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
+                let r =
+                    talk.reply_parts(&messages, &request, &mut |part, t| sink.send(Piece::Text(part, t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
                 let _ = out.send(Piece::End(r.map_err(|e| e.to_string())));
             });
         }
