@@ -341,6 +341,70 @@ pub fn drop_cached(f: &std::fs::File, offset: u64, len: u64) {
     let _ = (f, offset, len);
 }
 
+/// `c` started with the listener `l` open in it too: as long as it runs, no other program can have `l`'s port, whatever becomes of this process. (It is not told of
+/// it; a program does not close what it does not know. `c` is started once.)
+#[cfg(unix)]
+pub fn spawn_holding(c: &mut std::process::Command, l: &std::net::TcpListener) -> std::io::Result<std::process::Child> {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    extern "C" {
+        fn fcntl(fd: i32, command: i32, ...) -> i32;
+    }
+    let fd = l.as_raw_fd();
+    // SAFETY: between the fork and the exec only fcntl is called, which may be there; F_SETFD (2) with no flag keeps the descriptor, open here until after the
+    // start, across the exec.
+    unsafe {
+        c.pre_exec(move || match fcntl(fd, 2, 0i32) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    c.spawn()
+}
+
+#[cfg(windows)]
+pub fn spawn_holding(c: &mut std::process::Command, l: &std::net::TcpListener) -> std::io::Result<std::process::Child> {
+    win::inherited(std::os::windows::io::AsRawSocket::as_raw_socket(l) as *mut std::ffi::c_void, || c.spawn())
+}
+
+/// The number `l` has in a program that `spawn_holding` started with it.
+pub fn number_of(l: &std::net::TcpListener) -> u64 {
+    #[cfg(unix)]
+    let n = std::os::fd::AsRawFd::as_raw_fd(l) as u64;
+    #[cfg(windows)]
+    let n = std::os::windows::io::AsRawSocket::as_raw_socket(l);
+    #[cfg(not(any(unix, windows)))]
+    let n = {
+        let _ = l;
+        0
+    };
+    n
+}
+
+/// The listener of the number `n` that this process was started with (`spawn_holding`, `number_of`).
+#[cfg(any(unix, windows))]
+pub fn listener_of(n: u64) -> std::net::TcpListener {
+    // SAFETY: the number is of a listener this process was given for this one use; nothing else here has it.
+    #[cfg(unix)]
+    return unsafe { std::os::fd::FromRawFd::from_raw_fd(n as i32) };
+    #[cfg(windows)]
+    {
+        // (Windows' sockets are started for a process by the first one std makes)
+        let _ = std::net::TcpListener::bind("127.0.0.1:0");
+        // SAFETY: as above.
+        unsafe { std::os::windows::io::FromRawSocket::from_raw_socket(n) }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn listener_of(_n: u64) -> std::net::TcpListener {
+    unreachable!("no program is started here")
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn spawn_holding(c: &mut std::process::Command, _l: &std::net::TcpListener) -> std::io::Result<std::process::Child> {
+    c.spawn()
+}
+
 #[cfg(unix)]
 mod unix {
     use std::ffi::c_void;
@@ -697,6 +761,19 @@ pub mod win {
             // SAFETY: a handle read above, still this process's.
             unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
         }
+        out
+    }
+
+    /// `spawn` run while `handle` is one that a process started now gets too.
+    pub fn inherited<T>(handle: *mut c_void, spawn: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+        const HANDLE_FLAG_INHERIT: u32 = 1;
+        // SAFETY: a handle of this process's own, open here until after the start; the call changes a flag of it.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let out = spawn();
+        // SAFETY: as above.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
         out
     }
 
