@@ -280,7 +280,8 @@ const DRAFTERS: &[&str] = &[
 ///  - a layer has a window where `layer_types` says so; with no `layer_types`, from layer `max_window_layers` on where `use_sliding_window` is set, which is
 ///    how the layers' config class fills the list in; and every layer has one where `dflash_config.use_swa` is set and no layer was given one;
 ///  - the window is `dflash_config.swa_window_size`, else `sliding_window`;
-///  - a layer is causal as `is_causal` says, else as `dflash_config.causal` says, else as the config's type does (`unsaid`), else where it has a window.
+///  - a layer is causal as `is_causal` says, else as `dflash_config.causal` says, else as the config's type does (`unsaid`), else where its type
+///    gives it a window (not where `use_swa` alone does).
 fn layer_attentions(k: &Keys, f: &Keys, layers: usize, block: usize, unsaid: Option<bool>, what: &str) -> Result<(Vec<Option<usize>>, Vec<usize>)> {
     let (top, sliding_on, from) = (k.opt_usize("sliding_window")?, k.bool("use_sliding_window", false)?, k.opt_usize("max_window_layers")?);
     let mut sliding: Vec<bool> = match k.raw("layer_types") {
@@ -299,6 +300,8 @@ fn layer_attentions(k: &Keys, f: &Keys, layers: usize, block: usize, unsaid: Opt
         }
         None => vec![false; layers],
     };
+    // (causal where nothing is said: a layer its type gives a window, not one `use_swa` alone does)
+    let typed = sliding.clone();
     if f.bool("use_swa", false)? && !sliding.contains(&true) {
         sliding.fill(true);
     }
@@ -307,7 +310,7 @@ fn layer_attentions(k: &Keys, f: &Keys, layers: usize, block: usize, unsaid: Opt
         (Some(v), _) | (None, Some(v)) => Some(v.as_bool().ok_or_else(|| Error(format!("{what}: is_causal or causal {v}: true or false")))?),
         (None, None) => unsaid,
     };
-    let causal: Vec<usize> = (0..layers).filter(|&l| said.unwrap_or(sliding[l])).collect();
+    let causal: Vec<usize> = (0..layers).filter(|&l| said.unwrap_or(typed[l])).collect();
     if !sliding.contains(&true) {
         return Ok((vec![None; layers], causal));
     }
