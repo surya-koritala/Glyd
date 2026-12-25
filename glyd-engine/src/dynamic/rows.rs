@@ -1694,6 +1694,11 @@ impl Dyn {
         self.dev.sync()?;
         let graphed = self.graph.take().is_some();
         (self.kc, self.vc) = (Buf::zeroed(4)?, Buf::zeroed(4)?);
+        // (the places of guessed rows and the rings of held rows too, where they are made anew below. A server makes its engine ready twice, and one of a single sequence comes here both times: with the old
+        // ones still counted, a plan of one whole context had no room for new ones, and the draft head guessed nothing)
+        if resize.is_none() {
+            (self.places, self.held) = Default::default();
+        }
         let tab_bytes = users * windows.len() * self.ctx.div_ceil(BLOCK) * 4;
         // (12-bit pages: what their pools spend once whatever the sequences, the planner's `kv12::once_bytes`: the raw slabs one sequence alone may take, every page of it raw
         // (`Lossless::alone_slabs`, which the raw pools hold at the least), a prompt chunk's pages unpacked to bf16 (keys and values; a latent's alone, its row in heads
