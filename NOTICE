@@ -39,8 +39,8 @@ The Hopper kernels in glyd-engine/kernels/dense_hopper.cu (the products of a pro
 of that file says what was taken and what was changed.
 
 The experts' products of a pass of many rows on Hopper GPUs, glyd-engine/kernels/experts_hopper.cu, are written after humming-kernels (https://github.com/vllm-project/humming:
-include/humming/kernel/humming_ws.cuh and src/humming/tune/sm90.py; Copyright Humming contributors; Apache License 2.0), and changed: they read our packs' own layouts, and a row's sums do not depend
-on the other rows of its pass. The head of the file says what was taken and what is ours.
+include/humming/kernel/humming_ws.cuh and src/humming/tune/sm90.py; Copyright Humming contributors; Apache License 2.0), and changed: they read our packs' own layouts, the lossless
+12-bit one and those of FP4 and FP8 releases among them, and a row's sums do not depend on the other rows of its pass. The head of the file says what was taken and what is ours.
 
 The experts' products of a round of many users on Hopper GPUs, glyd-engine/kernels/experts_tile.cu, take their tile from humming-kernels too (0.1.21, https://github.com/vllm-project/humming:
 src/humming/tune/sm90_policies.py; Copyright Humming contributors; Apache License 2.0), changed to our packs' own layout and to one launch for both of an expert's products and the sum over a token's

@@ -1,4 +1,4 @@
-// The product of a pass of many rows by a whole matrix on Hopper (sm_90a), by wgmma, on the four-, five- and six-bit block layouts (glyd-gpu/src/pack.rs): y [M, N] = x [M, K] W^T. Included by engine.cu after fold.cu, whose
+// The product of a pass of many rows by a whole matrix on Hopper (sm_90a), by wgmma, on the four-, five- and six-bit block layouts and the lossless 12-bit one (glyd-gpu/src/pack.rs): y [M, N] = x [M, K] W^T. Included by engine.cu after fold.cu, whose
 // library it takes its barriers and copies from; src/dense_hopper.rs launches it.
 //
 // After the dense product of humming (humming-kernels 0.1.21, https://github.com/vllm-project/humming, Apache License 2.0: include/humming/kernel/humming_ws.cuh, and what its tuner picks for this GPU,
@@ -20,14 +20,17 @@ namespace dh {
 // scales have twelve bits of their own form (glib::Int4H); else a scale is a bf16 (glib::Int4, Int5 and Int6, by BITS).
 // TOGETHER, a step's: a tile that several blocks share is added up by all of them, each a share of it, and the matrix goes to the tensor cores two pieces of 16 columns to a commit, one after the other to the same sums (PAIR),
 // and two commits under way at once (FLIGHT). A prompt's: by the last block to come, a piece to a commit and one commit at a time. Neither changes a bit of the sums.
+// Twelve bits are the lossless layout (glib::Nib), whose weights are the release's to the bit: where the others have a stage's scales, a row block has its exceptions (up to 128 of them, a copy of their run; a stage with more has
+// them read from global memory) and behind them the five bounds that say which are whose step's. A thread a row block fetches them, beside the one that feeds the rest, and a warp has 256 bytes, zero between two steps, that
+// its lanes hand each other the exceptions in.
 template <bool EXACT_, int BITS_, int ROWS_, int CL_, int MOST_, bool TOGETHER_ = false> struct Form {
     static constexpr bool EXACT = EXACT_;
     static constexpr bool FEW = ROWS_ <= 64;  // (a step's rows: blocks that share a tile hand over the sums of the rows there are, not of all the tile has)
     static constexpr int BITS = BITS_, HIGH = 128 * (BITS - 4);  // (a step's bytes of the bits above a code's low four, which come before those)
-    static constexpr bool TOGETHER = TOGETHER_;
-    static constexpr int PAIR = TOGETHER ? 2 : 1, FLIGHT = TOGETHER ? 2 : 1, ROWS = ROWS_, WG = 2, CL = CL_, BLOCKS = 2 * WG, STEP = 128 * BITS, BLOCK = 4 * STEP + 2 * 128;  // (a row block's bytes of a stage: four steps of codes, the scales of two pairs of steps)
-    static constexpr int XB = ROWS * 128, SLOT = (XB + BLOCKS * BLOCK + 1023) / 1024 * 1024, TURN = ROWS * 64 * BLOCKS * 2, ROOM = 227 * 1024 - 1024 - 256 - TURN;
-    static constexpr int NS = ROOM / SLOT < MOST_ ? ROOM / SLOT : MOST_, SHARED = 1024 + NS * SLOT + TURN + 256;  // (TURN: a tile's sums on their way out; 256: the barriers)
+    static constexpr bool TOGETHER = TOGETHER_, LOSSLESS = BITS_ == 12;
+    static constexpr int PAIR = TOGETHER ? 2 : 1, FLIGHT = TOGETHER ? 2 : 1, ROWS = ROWS_, WG = 2, CL = CL_, BLOCKS = 2 * WG, STEP = 128 * BITS, EXC = 512, BLOCK = 4 * STEP + (LOSSLESS ? EXC + 64 : 2 * 128);  // (a row block's bytes of a stage: four steps of codes, the scales of two pairs of steps)
+    static constexpr int XB = ROWS * 128, SLOT = (XB + BLOCKS * BLOCK + 1023) / 1024 * 1024, TURN = ROWS * 64 * BLOCKS * 2, SCRATCH = LOSSLESS ? 4 * WG * 256 : 0, ROOM = 227 * 1024 - 1024 - 256 - TURN - SCRATCH;
+    static constexpr int NS = ROOM / SLOT < MOST_ ? ROOM / SLOT : MOST_, SHARED = 1024 + NS * SLOT + TURN + 256 + SCRATCH;  // (TURN: a tile's sums on their way out; 256: the barriers)
     static constexpr int THREADS = 128 * WG + 128, FEEDS = 40, EACH = 65536 / THREADS / 8 * 8, FREE = (EACH * THREADS - 128 * FEEDS) / (128 * WG) / 8 * 8, USES = FREE < 232 ? FREE : 232;
     static constexpr int PART = ROWS * 64 * BLOCKS;  // a block's sums of a tile, floats
     static_assert(128 * FEEDS + 128 * WG * USES <= EACH * THREADS, "the multiplying warps would wait for registers for ever");
@@ -167,9 +170,40 @@ template <int P, int B, class Part, class Write> __device__ __forceinline__ void
 }
 #endif
 
-// No more than `run` stages of a tile are added up in a row.
+// The lossless layout's own arrays: the exceptions, a step's run of them from exc_base[step] on.
+struct Exceptions {
+    const uint32_t* exc;
+    const int32_t* exc_base;
+};
+
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+// The eight weights of a step of the lossless layout that a lane holds of a row block, as glib::decode12_rows takes them of four: their codes' word `nibbles` and low bytes `low`, and the step's exceptions, entries `from` to
+// `to` of the matrix's (`copy`: shared memory from entry `at` on; at < 0: read from global memory). `scratch`: the warp's 64 words, zero before and after.
+__device__ __forceinline__ void exact_weights(uint32_t nibbles, uint2 low, uint32_t hb4, const uint32_t* exc, const uint32_t* copy, int from, int to, int at, int lane, int w, uint32_t* scratch, uint32_t (&a)[4]) {
+    uint32_t h0 = glib::Nib::high1(nibbles, hb4, 0), h1 = glib::Nib::high1(nibbles, hb4, 1);
+    if (to > from) {
+        bool any = false;
+        for (int k = from + lane; k < to; k += 32) {
+            const uint32_t x = at >= 0 ? copy[k - at] : __ldg(exc + k), i = x & 31;
+            if ((int)(i >> 3) == w) reinterpret_cast<uint8_t*>(scratch)[(((x >> 5) & 31) * 2 + ((i >> 2) & 1)) * 4 + (i & 3)] = (uint8_t)(x >> 16), any = true;
+        }
+        if (__any_sync(0xffffffffu, any)) {
+            __syncwarp();
+            uint2* const mine = reinterpret_cast<uint2*>(scratch) + lane;
+            const uint2 v = *mine;
+            h0 ^= v.x, h1 ^= v.y;
+            *mine = make_uint2(0u, 0u);
+            __syncwarp();
+        }
+    }
+    a[0] = __byte_perm(low.x, h0, 0x5140), a[1] = __byte_perm(low.y, h1, 0x5140), a[2] = __byte_perm(low.x, h0, 0x7362), a[3] = __byte_perm(low.y, h1, 0x7362);
+}
+#endif
+
+// No more than `run` stages of a tile are added up in a row. The lossless layout: its high bytes' base for `base_exponent`, its exceptions in `more`, no scales.
 template <class C>
-__device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* data, const uint8_t* scales, uint32_t base_exponent, __nv_bfloat16* Y, int O, int K, int M, float4* parts, int* done, int run) {
+__device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* data, const uint8_t* scales, uint32_t base_exponent, __nv_bfloat16* Y, int O, int K, int M, float4* parts, int* done, int run,
+                                     const Exceptions& more = {nullptr, nullptr}) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     constexpr int NT = C::ROWS, CL = C::CL, WG = C::WG, NS = C::NS, F = NT / 2;
     extern __shared__ __align__(128) uint8_t smem_raw[];
@@ -186,20 +220,46 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
     const int64_t u0 = cut(me);
     const int n = (int)(cut(me + 1) - u0), p0 = (int)(u0 / S), s0 = (int)(u0 - (int64_t)p0 * S);
     if (tid == 0) {
-        for (int i = 0; i < NS; i++) glib::mbar_init(full + 8 * i, 1), glib::mbar_init(empty + 8 * i, WG * CL);
+        for (int i = 0; i < NS; i++) glib::mbar_init(full + 8 * i, C::LOSSLESS ? 1 + C::BLOCKS : 1), glib::mbar_init(empty + 8 * i, WG * CL);
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     }
     if constexpr (CL > 1) asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;\n" ::: "memory");
     else __syncthreads();
     if (warp >= 4 * WG) {
         asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(C::FEEDS));
+        if constexpr (C::LOSSLESS) {
+            // A row block's exceptions, a lane of the second feeding warp each: their bounds asked for a stage ahead, for how much is copied goes by them, and written to the stage before the lane counts itself in.
+            if (warp == 4 * WG + 1 && lane < C::BLOCKS) {
+                int g = p0 % G, s = s0, now4, soon4;
+                int4 now, soon;
+                const auto ask = [&]() {
+                    const int32_t* const e = more.exc_base + ((int64_t)min((g * CL + rank) * C::BLOCKS + lane, RB - 1) * S + s) * 4;
+                    soon = __ldg(reinterpret_cast<const int4*>(e)), soon4 = __ldg(e + 4);
+                };
+                ask();
+                for (int j = 0; j < n; j++) {
+                    const int sl = j % NS;
+                    const uint32_t bar = full + 8 * sl, off = sl * C::SLOT + C::XB + lane * C::BLOCK + 4 * C::STEP;
+                    now = soon, now4 = soon4;
+                    if (++s == S) s = 0, g = g + 1 == G ? 0 : g + 1;
+                    if (j + 1 < n) ask();
+                    int at, some;
+                    glib::exc_copy(now.x, now4, C::EXC, at, some);
+                    if (j >= NS) glib::mbar_wait(empty + 8 * sl, (j / NS - 1) & 1);
+                    *reinterpret_cast<int4*>(sm + off + C::EXC) = now, *reinterpret_cast<int*>(sm + off + C::EXC + 16) = now4;
+                    if (some > 0) glib::mbar_expect_tx(bar, 4 * some), glib::bulk_g2s(base + off, more.exc + at, 4 * some, bar);
+                    else glib::mbar_arrive(bar);
+                }
+                return;
+            }
+        }
         if (tid != 128 * WG) return;
         int g = p0 % G, t = p0 / G, s = s0;
         for (int j = 0; j < n; j++) {
             const int sl = j % NS;
             const uint32_t to = base + sl * C::SLOT, bar = full + 8 * sl;
             if (j >= NS) glib::mbar_wait(empty + 8 * sl, (j / NS - 1) & 1);
-            glib::mbar_expect_tx(bar, C::XB + C::BLOCKS * C::BLOCK);
+            glib::mbar_expect_tx(bar, C::XB + C::BLOCKS * (C::LOSSLESS ? 4 * C::STEP : C::BLOCK));
             if constexpr (CL > 1) glib::tma_2d_mc(to + rank * (C::XB / CL), &xmap, s * 64, t * NT + rank * (NT / CL), bar, (uint16_t)((1 << CL) - 1));
             else glib::tma_2d(to, &xmap, s * 64, t * NT, bar);
 #pragma unroll
@@ -207,7 +267,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                 const int64_t rb = min((g * CL + rank) * C::BLOCKS + r, RB - 1);  // (past the matrix: its last row block, whose sums are not written)
                 const uint32_t w = to + C::XB + r * C::BLOCK;
                 glib::bulk_g2s(w, data + (rb * S * 4 + 4 * s) * C::STEP, 4 * C::STEP, bar);
-                glib::bulk_g2s(w + 4 * C::STEP, scales + (rb * S * 2 + 2 * s) * 128, 256, bar);
+                if constexpr (!C::LOSSLESS) glib::bulk_g2s(w + 4 * C::STEP, scales + (rb * S * 2 + 2 * s) * 128, 256, bar);
             }
             if (++s == S) {
                 s = 0;
@@ -233,8 +293,33 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
 #pragma unroll
         for (int i = 0; i < 8 * R; i++) asm volatile("" : "+r"(a[i >> 3][i >> 2 & 1][i & 3])::"memory");
     };
+    uint32_t* const scratch = reinterpret_cast<uint32_t*>(sm + (full - base) + 256) + 64 * warp;
+    if constexpr (C::LOSSLESS) {
+        scratch[lane] = scratch[32 + lane] = 0;
+        __syncwarp();  // (before a lane hands another one an exception)
+    }
     // the weights of a commit's columns (kk of a stage's KS) of this warp's outputs of both row blocks: the codes from shared memory and, before the first and the third piece of 16, the scales, which two pieces share
     const auto decode = [&](int j, int kk, uint32_t (&a)[R][2][4]) {
+        if constexpr (C::LOSSLESS) {
+            uint32_t nibbles[R][2];
+            uint2 low[R][2];
+#pragma unroll
+            for (int i = 0; i < 2 * R; i++) {
+                const uint8_t* const step = sm + j % NS * C::SLOT + C::XB + (2 * wg + (i & 1)) * C::BLOCK + (kk * R + (i >> 1)) * C::STEP;
+                nibbles[i >> 1][i & 1] = *reinterpret_cast<const uint32_t*>(step + 16 * lane + 4 * w);
+                low[i >> 1][i & 1] = *reinterpret_cast<const uint2*>(step + 512 + 512 * (w >> 1) + 16 * lane + 8 * (w & 1));
+            }
+#pragma unroll
+            for (int i = 0; i < 2 * R; i++) {
+                const int k = kk * R + (i >> 1);
+                const uint32_t* const copy = reinterpret_cast<const uint32_t*>(sm + j % NS * C::SLOT + C::XB + (2 * wg + (i & 1)) * C::BLOCK + 4 * C::STEP);
+                const int* const e = reinterpret_cast<const int*>(copy + C::EXC / 4);
+                int at, some;
+                glib::exc_copy(e[0], e[4], C::EXC, at, some);
+                exact_weights(nibbles[i >> 1][i & 1], low[i >> 1][i & 1], base_exponent, more.exc, copy, e[k], e[k + 1], some < 0 ? -1 : at, lane, w, scratch, a[i >> 1][i & 1]);
+            }
+            return;
+        }
         uint32_t lo[R][2], hi[R][2];
 #pragma unroll
         for (int i = 0; i < 2 * R; i++) {
@@ -394,6 +479,16 @@ MANY_ROWS(176l6, false, 6, 176, 2, 4, 198912)
 MANY_ROWS(128l4h, true, 4, 128, 1, 5, 194816)
 MANY_ROWS(160l4h, true, 4, 160, 1, 4, 201984)
 MANY_ROWS(176l4h, true, 4, 176, 2, 4, 218368)
+
+// The lossless layout's: tiles of 128 and of 160 rows, of three stages. (Of 176 no more than two would have room, and one alone would be read while the other is filled.)
+#define MANY_ROWS_LOSSLESS(NAME, ROWS, MOST, SHARED_BYTES) \
+    extern "C" __global__ void __launch_bounds__(384, 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned int* exc, const int* exc_base, unsigned hb4, \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { \
+        static_assert(dh::Form<false, 12, ROWS, 1, MOST>::SHARED == SHARED_BYTES && dh::Form<false, 12, ROWS, 1, MOST>::THREADS == 384 && dh::Form<false, 12, ROWS, 1, MOST>::NS == 3, "src/dense_hopper.rs `LOSSLESS_SHARED`"); \
+        dh::many<dh::Form<false, 12, ROWS, 1, MOST>>(xmap, data, nullptr, hb4, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run, dh::Exceptions{exc, exc_base}); \
+    }
+MANY_ROWS_LOSSLESS(128l12, 128, 4, 200960)
+MANY_ROWS_LOSSLESS(160l12, 160, 4, 229632)
 
 // A step's 17 to 64 rows, all of them rows that decode: tiles of 64 rows by 256 outputs and six stages, whatever the rows, so that a row's bits are its own at any number of them. Measured on an H100 PCIe beside tiles of 128 outputs, two blocks a
 // processor, and of twice the stages. (One thread that orders copies of one kilobyte does not keep that GPU's memory busy; of two kilobytes and more, as here, it does.)

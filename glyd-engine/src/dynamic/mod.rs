@@ -4647,10 +4647,10 @@ impl Dyn {
     }
 
     /// Whether a product of `m` rows decodes the matrix and multiplies dense (ModelDesc::decoded, where the model has that way: `decodes`), as Qwen3.5's engine;
-    /// not a matrix that the product of many rows reads: that one decodes into registers, and with too little work for it the packed product is the faster one (src/dense_hopper.rs).
+    /// not a matrix in blocks that the product of many rows reads: that one decodes into registers, and with too little work for it the packed product is the faster one (src/dense_hopper.rs).
     fn decoded_way(&self, p: &PackBuf, m: usize) -> Result<bool> {
         // (exact replies: never, the dense product's tile is picked by the pass's rows)
-        if (self.blas.is_none() && !self.own) || self.even_sums() || self.many.as_ref().is_some_and(|k| k.reads(&p.pack)) {
+        if (self.blas.is_none() && !self.own) || self.even_sums() || self.many.as_ref().is_some_and(|k| !p.pack.is_twelve() && k.reads(&p.pack)) {
             return Ok(false);
         }
         Dyn::decodes(&self.lib, self.gpu_code, self.decode_from, p, m)

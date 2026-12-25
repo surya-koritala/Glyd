@@ -736,6 +736,22 @@ mod bench {
         Ok(Dev1 { data, blocks, base, pack })
     }
 
+    /// The same of the lossless 12-bit layout: its exceptions and their bounds in the places of the scales and the entries.
+    fn upload_lossless(t: &glyd_gpu::pack::Twelve) -> Result<Dev1> {
+        let (data, exc, bounds) = (Buf::new(t.data.len())?, Buf::new(t.exc.len() * 4)?, Buf::new(t.exc_base.len() * 4)?);
+        data.write(0, &t.data)?;
+        exc.write(0, &t.exc)?;
+        bounds.write(0, &t.exc_base)?;
+        let pack = Pack { data: data.ptr, words: Words::Twelve { exc: exc.ptr, exc_base: bounds.ptr, sym: t.sym }, rows: t.rows as i64, cols: t.cols as i64 };
+        Ok(Dev1 { data, blocks: exc, base: bounds, pack })
+    }
+
+    /// Random weights in the lossless layout, one in 200 of them zero and the first 64 outputs' first 64 inputs all zero: exceptions here and there, and one stage with more than a product keeps beside its codes.
+    fn random_lossless(rows: usize, cols: usize, r: &mut Rng) -> glyd_gpu::pack::Twelve {
+        let w: Vec<u16> = (0..rows * cols).map(|i| if i / cols < 64 && i % cols < 64 || r.next() % 200 == 0 { 0 } else { bf16(r.f(-0.08, 0.08)) }).collect();
+        glyd_gpu::pack::pack_twelve(&w, rows, cols)
+    }
+
     /// Random bytes in the layout's shape: codes anywhere, scales bf16 around 0.01.
     fn random_pack(bits: u32, rows: usize, cols: usize, r: &mut Rng) -> Tiered {
         let steps = rows / 64 * (cols / 16);
@@ -1178,19 +1194,27 @@ mod bench {
             println!("{:<15} {:>7} {:>7} {:>3} {:>6} | {:>7} {:>9} {:>8} {:>6}", "matrix", "rows", "cols", "bits", "M", "ws MiB", "lib us", "TFLOPS", "of 104");
             for &(name, rows, cols) in SHAPES.iter().filter(|s| want.is_empty() || want.iter().any(|w| s.0.starts_with(w))) {
                 for &b in &bits {
-                    let tier = random_pack(b, rows, cols, &mut r);
-                    let d = upload(&tier)?;
+                    // (12: the lossless layout)
+                    let exact = (b == 12).then(|| random_lossless(rows, cols, &mut r));
+                    let tier = if b == 12 { None } else { Some(random_pack(b, rows, cols, &mut r)) };
+                    let made = || match (&exact, &tier) {
+                        (Some(t), _) => upload_lossless(t),
+                        (_, Some(t)) => upload(t),
+                        _ => err("no matrix"),
+                    };
+                    let d = made()?;
+                    let one = d.data.bytes + d.blocks.bytes;
                     // (a step's few rows are timed over so many copies of the matrix that each run reads memory, not the L2; a prompt's many rows take longer than either)
                     let few = mlist.iter().any(|&m| m <= TILE_ROWS);
-                    let more = if few { ((a.num("mb", 1024usize)? << 20) / (tier.data.len() + tier.blocks.len())).clamp(1, 1024) } else { 0 };
-                    let packs: Vec<Dev1> = (0..more).map(|_| upload(&tier)).collect::<Result<_>>()?;
+                    let more = if few { ((a.num("mb", 1024usize)? << 20) / one).clamp(1, 1024) } else { 0 };
+                    let packs: Vec<Dev1> = (0..more).map(|_| made()).collect::<Result<_>>()?;
                     for &m in &mlist {
                         let at = |i: usize| if m <= TILE_ROWS { &packs[i % packs.len()].pack } else { &d.pack };
                         let xs: Vec<u16> = (0..m * cols).map(|_| bf16(r.f(-1.0, 1.0))).collect();
                         let x = Buf::new(xs.len() * 2)?;
                         x.write(0, &xs)?;
                         let y = Buf::zeroed(m * rows * 2)?;
-                        let theirs = lib.linear_workspace(false, rows as i64, cols as i64, m as i64)?;
+                        let theirs = lib.linear_workspace(b == 12, rows as i64, cols as i64, m as i64)?;
                         let ws = Buf::zeroed(theirs.max(many.as_ref().map_or(16, |k| k.room())))?;
                         let done = Buf::zeroed(1 << 20)?;
                         // SAFETY: live device buffers of the sizes the product reads and writes.

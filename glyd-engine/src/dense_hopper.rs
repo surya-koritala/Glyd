@@ -1,4 +1,4 @@
-//! The product of a pass of many rows by a whole matrix on Hopper (kernels/dense_hopper.cu): y [M, N] = x [M, K] W^T for the four-, five- and six-bit block layouts from `FROM` rows on, a prompt's pieces, and by tiles of its own (`run_step`) of a step's 17 to `STEP_ROWS`. The library's products
+//! The product of a pass of many rows by a whole matrix on Hopper (kernels/dense_hopper.cu): y [M, N] = x [M, K] W^T for the four-, five- and six-bit block layouts from `FROM` rows on and the lossless 12-bit one from `LOSSLESS_FROM`, a prompt's pieces, and by tiles of its own (`run_step`) of a step's 17 to `STEP_ROWS`. The library's products
 //! for such a pass decode the matrix into memory first and multiply it dense, or multiply by the tensor cores' older instruction; this one decodes into registers beside Hopper's own.
 //!
 //! The sums are not the older products' bits: each weight is the same bf16, but wgmma adds a row's terms in an order of its own. A row's last bits also depend on its place in the pass and on the
@@ -21,6 +21,13 @@ const LEAST: usize = 1_800_000_000;
 /// A block's threads, and the outputs it multiplies (kernels/dense_hopper.cu: `Form`).
 const THREADS: u32 = 384;
 const OUTPUTS: usize = 256;
+
+/// The same for the lossless 12-bit layout, by the first `LOSSLESS_TILES` tiles: the fewest rows that take it, the least work, and a block's shared memory. Neither border was measured yet: the rows are those past which the older
+/// product, which decodes into registers too, needs a second tile and was behind a dense product of bf16 weights on every shape; the work is the other layouts'.
+const LOSSLESS_FROM: usize = 129;
+const LOSSLESS_LEAST: usize = 1_800_000_000;
+const LOSSLESS_TILES: usize = 2;
+const LOSSLESS_SHARED: [u32; LOSSLESS_TILES] = [200_960, 229_632];
 
 /// A tile: its rows, and the blocks of a cluster that read them from memory together.
 struct Tile {
@@ -49,6 +56,8 @@ pub struct DenseHopper {
     kernels: [[ByArgs<ArgsOf<crate::kt::manyrows128l4>>; 3]; 4],
     // [as `SHARED`]: a step's rows (None: a development build keeps the older products)
     steps: Option<[ByArgs<ArgsOf<crate::kt::steprowsl4>>; 4]>,
+    // [as `TILES`]: the lossless layout's (None: a development build keeps the older products)
+    lossless: Option<[ByArgs<ArgsOf<crate::kt::manyrows128l12>>; LOSSLESS_TILES]>,
     /// Whether a prompt's pass takes these kernels (false: a development build keeps the older products).
     on: bool,
     sms: u32,
@@ -62,12 +71,12 @@ pub(crate) fn measured(cc: (i32, i32), sms: i32) -> bool {
 }
 
 /// The tile (`TILES`) of a product of `m` rows by a matrix of `rows` rows and `cols` columns: the one that holds them in the fewest tiles, the smallest of those. By the smallest one alone for a matrix under 20 million
-/// weights, whose shares a processor are short: there the larger ones were no faster.
-fn tile(rows: usize, cols: usize, m: usize) -> usize {
+/// weights, whose shares a processor are short: there the larger ones were no faster. `kinds`: how many of the tiles the layout has.
+fn tile(rows: usize, cols: usize, m: usize, kinds: usize) -> usize {
     if rows * cols < 20_000_000 {
         return 0;
     }
-    (0..TILES.len()).min_by_key(|&i| (m.div_ceil(TILES[i].rows), i)).unwrap_or(0)
+    (0..kinds).min_by_key(|&i| (m.div_ceil(TILES[i].rows), i)).unwrap_or(0)
 }
 
 /// The tiles of a product by tile `i`: of rows, by the outputs a cluster's blocks multiply.
@@ -75,10 +84,26 @@ fn tiles_of(i: usize, rows: usize, m: usize) -> usize {
     m.div_ceil(TILES[i].rows) * rows.div_ceil(OUTPUTS * TILES[i].cluster as usize)
 }
 
-/// Whether a product of `m` rows has the rows and the work for this one, and no more tiles than there are counts.
-pub(crate) fn enough(rows: usize, cols: usize, m: usize) -> bool {
-    let i = tile(rows, cols, m);
-    m >= FROM && rows * cols * m >= LEAST && tiles_of(i, rows, m) * TILES[i].cluster as usize <= COUNTS
+/// Whether a product of `m` rows has the rows and the work for this one, and no more tiles than there are counts. `exact`: the matrix is in the lossless layout.
+pub(crate) fn enough(rows: usize, cols: usize, m: usize, exact: bool) -> bool {
+    let (from, least) = if exact { (LOSSLESS_FROM, LOSSLESS_LEAST) } else { (FROM, LEAST) };
+    let i = tile(rows, cols, m, kinds(exact));
+    m >= from && rows * cols * m >= least && tiles_of(i, rows, m) * TILES[i].cluster as usize <= COUNTS
+}
+
+/// The tiles a layout has.
+fn kinds(exact: bool) -> usize {
+    if exact {
+        LOSSLESS_TILES
+    } else {
+        TILES.len()
+    }
+}
+
+/// The arrays of a matrix in the lossless layout beside its codes: its exceptions and their steps' bounds, where copies of 16 bytes may start from them.
+fn exceptions(w: &Pack) -> Option<[u64; 2]> {
+    let Words::Twelve { exc, exc_base, .. } = w.words else { return None };
+    [w.data, exc, exc_base].iter().all(|a| a.is_multiple_of(16)).then_some([exc, exc_base])
 }
 
 /// The clusters of a launch: as many as run at once, each with eight stages or more where the matrix has so many (a block with no stage at all would leave a tile's count open).
@@ -140,6 +165,15 @@ impl DenseHopper {
                 }
             }
         }
+        let on = !off(crate::tune!("GLYD_ENGINE_MANY_ROWS"));
+        // (GLYD_ENGINE_MANY_ROWS_LOSSLESS=0: the lossless layout alone keeps the older products)
+        let lossless = if on && !off(crate::tune!("GLYD_ENGINE_MANY_ROWS_LOSSLESS")) {
+            let k = kernels!(dev, manyrows128l12, manyrows160l12);
+            k.iter().zip(LOSSLESS_SHARED).try_for_each(|(k, shared)| k.allow_smem(shared))?;
+            Some(k)
+        } else {
+            None
+        };
         // (GLYD_ENGINE_TILES=0 and any GLYD_SKINNY leave a step's rows to the products they name as well)
         let steps = if off(crate::tune!("GLYD_ENGINE_STEP_ROWS")) || off(crate::tune!("GLYD_ENGINE_TILES")) || crate::tune!("GLYD_SKINNY").is_some() {
             None
@@ -150,7 +184,7 @@ impl DenseHopper {
             }
             Some(steps)
         };
-        Ok(Some(DenseHopper { kernels, steps, on: !off(crate::tune!("GLYD_ENGINE_MANY_ROWS")), sms, blocks }))
+        Ok(Some(DenseHopper { kernels, steps, lossless, on, sms, blocks }))
     }
 
     /// The bytes of the workspace a product takes at most, where the blocks that share a tile add it up: two of a tile's sums a block, of the tile it ends and the one it begins (a step's tiles are smaller).
@@ -159,9 +193,15 @@ impl DenseHopper {
     }
 
     /// Whether the kernels read `w`: a layout of theirs, columns and rows in whole blocks of 64. A pass of more than 64 rows by such a matrix is this product's or, where there is too little work for
-    /// it, the library's packed one, never the dense product of the matrix unpacked first: that was the slower way at every count below some 384 rows where both were measured.
+    /// it, the library's packed one, never the dense product of the matrix unpacked first: that was the slower way at every count below some 384 rows where both were measured (the lossless layout, of which
+    /// it was not measured, keeps its ways there: `Dyn::decoded_way`).
     pub fn reads(&self, w: &Pack) -> bool {
-        self.on && DenseHopper::fits(w)
+        self.on && DenseHopper::fits(w) || self.reads_lossless(w)
+    }
+
+    /// `reads` of a matrix in the lossless layout.
+    fn reads_lossless(&self, w: &Pack) -> bool {
+        self.lossless.is_some() && exceptions(w).is_some() && (w.rows as usize).is_multiple_of(64) && (w.cols as usize).is_multiple_of(64)
     }
 
     /// Whether `w` is of a layout and in blocks the kernels read.
@@ -174,12 +214,12 @@ impl DenseHopper {
         if m <= STEP_ROWS {
             return STEP_ROWS;
         }
-        TILES[tile(w.rows as usize, w.cols as usize, m)].rows
+        TILES[tile(w.rows as usize, w.cols as usize, m, kinds(w.is_twelve()))].rows
     }
 
     /// Whether a product of `m` rows by `w` is this one.
     pub fn takes(&self, w: &Pack, m: usize) -> bool {
-        self.reads(w) && enough(w.rows as usize, w.cols as usize, m)
+        self.reads(w) && enough(w.rows as usize, w.cols as usize, m, w.is_twelve())
     }
 
     /// Whether a step's products are `run_step` here, where it takes the matrix.
@@ -220,9 +260,12 @@ impl DenseHopper {
         if ws.bytes < self.room() || done.bytes < COUNTS * 4 {
             return err("a product of many rows in a workspace too small for it");
         }
+        if w.is_twelve() {
+            return self.run_lossless(s, w, x, y, m, ws, done);
+        }
         let (Words::Tiered { blocks, .. }, Some((l, base))) = (&w.words, layout(w)) else { return err("a product of many rows of a layout it does not read") };
         let (rows, cols) = (w.rows as usize, w.cols as usize);
-        let i = tile(rows, cols, m);
+        let i = tile(rows, cols, m, TILES.len());
         let (t, k, shared) = (&TILES[i], &self.kernels[l][i], SHARED[l][i]);
         let map = CudaDevice::tensor_map(x, (cols as u64, m as u64, cols as u64 * 2), (64, t.rows as u32 / t.cluster))?;
         let grid = clusters(self.blocks[i], i, rows, cols, m) * t.cluster;
@@ -233,6 +276,26 @@ impl DenseHopper {
         let mut args = (map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, RUN);
         crate::dev::kernel_for(k, &args).launch_clusters(grid, THREADS, shared, t.cluster, s, &mut KernelArgs::ptrs(&mut args))
     }
+
+    /// `run` of a matrix in the lossless layout: the release's weights to the bit.
+    ///
+    /// # Safety
+    /// As `run`, which has looked at the workspace.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_lossless(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, ws: &Buf, done: &Buf) -> Result<()> {
+        let (Some(kernels), Some([exc, exc_base]), crate::fold::Unpacker::Twelve { hb4, .. }) = (&self.lossless, exceptions(w), crate::fold::unpacker(w)?)
+        else {
+            return err("a product of many rows of a layout it does not read");
+        };
+        let (rows, cols) = (w.rows as usize, w.cols as usize);
+        let i = tile(rows, cols, m, LOSSLESS_TILES);
+        if tiles_of(i, rows, m) > COUNTS {
+            return err("a product of many rows: more tiles than there are counts");
+        }
+        let map = CudaDevice::tensor_map(x, (cols as u64, m as u64, cols as u64 * 2), (64, TILES[i].rows as u32))?;
+        let grid = clusters(self.blocks[i], i, rows, cols, m);
+        launch!(kernels[i], [grid, 1, 1], [THREADS, 1, 1], smem LOSSLESS_SHARED[i], s; map, w.data, exc, exc_base, hb4, y, rows as i32, cols as i32, m as i32, ws.ptr, done.ptr, RUN)
+    }
 }
 
 #[cfg(test)]
@@ -242,18 +305,39 @@ mod tests {
     /// A pass takes the fewest tiles that hold its rows, by the smallest tile of those; a small matrix the smallest one.
     #[test]
     fn a_pass_takes_the_fewest_tiles() {
-        let of = |m| TILES[tile(30720, 3840, m)].rows;
+        let of = |m| TILES[tile(30720, 3840, m, TILES.len())].rows;
         assert_eq!(
             [65, 128, 129, 160, 161, 256, 257, 320, 321, 352, 448, 512, 1024, 1188, 2048].map(of),
             [128, 128, 160, 160, 176, 128, 160, 160, 176, 176, 160, 176, 176, 176, 176]
         );
-        assert_eq!(TILES[tile(3840, 4096, 1024)].rows, 128);
+        assert_eq!(TILES[tile(3840, 4096, 1024, TILES.len())].rows, 128);
+        // (the lossless layout has two of them)
+        let of = |m| TILES[tile(30720, 3840, m, LOSSLESS_TILES)].rows;
+        assert_eq!([129, 160, 161, 256, 257, 352, 448, 512, 1024, 2048].map(of), [160, 160, 128, 128, 160, 128, 160, 128, 160, 160]);
+        assert!(TILES[..LOSSLESS_TILES].iter().all(|t| t.cluster == 1));
+    }
+
+    /// A matrix in the lossless layout takes the product where its arrays may be copied from, and never the products of the other layouts.
+    #[test]
+    fn the_lossless_layout_is_read() {
+        let w = |exc: u64| Pack { data: 4096, words: Words::Twelve { exc, exc_base: 8192, sym: [58, 0, 0, 0] }, rows: 3840, cols: 4096 };
+        assert_eq!(exceptions(&w(1 << 20)), Some([1 << 20, 8192]));
+        assert_eq!(exceptions(&w(20)), None);
+        assert!(layout(&w(1 << 20)).is_none() && !DenseHopper::fits(&w(1 << 20)));
+        assert_eq!((1..=4096).find(|&m| enough(3840, 4096, m, true)), Some(129));
+        assert_eq!((1..=4096).find(|&m| enough(512, 4096, m, true)), Some(859));
+        // (what the kernels' source says of the blocks: a slot of the rows and four row blocks, the turned sums, the barriers and a warp's scratch)
+        for (t, shared) in TILES.iter().zip(LOSSLESS_SHARED) {
+            let slot = (t.rows * 128 + 4 * (4 * 1536 + 512 + 64)).next_multiple_of(1024);
+            assert_eq!(shared as usize, 1024 + 3 * slot + t.rows * 512 + 256 + 8 * 256);
+            assert!(shared <= 227 * 1024);
+        }
     }
 
     /// A small matrix takes this product from the row count on at which a launch's fixed cost is worth it, a large one from the first; up to 64 rows none does.
     #[test]
     fn a_product_of_little_work_stays_packed() {
-        let from = |rows, cols| (1..=4096).find(|&m| enough(rows, cols, m));
+        let from = |rows, cols| (1..=4096).find(|&m| enough(rows, cols, m, false));
         assert_eq!(
             [from(30720, 3840), from(8192, 3840), from(3840, 4096), from(2688, 4096), from(512, 4096)],
             [Some(65), Some(65), Some(115), Some(164), Some(859)]

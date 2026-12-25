@@ -140,7 +140,7 @@ mod tests {
                 Ask::Few => few(m),
                 Ask::Lags => skinny::lagging(rows, cols, m, sms),
                 Ask::Same => m <= if pass.experts || !(known || many) { EXACT_ROWS } else { skinny::TILE_ROWS },
-                Ask::Many => blocks && many && dense_hopper::enough(rows, cols, m),
+                Ask::Many => many && dense_hopper::enough(rows, cols, m, !blocks),
                 Ask::Decoded => !(blocks && many) && m > 64 && super::super::decodes_by(m, !blocks, super::super::unpacks_from(code, unpacker), &route)?,
             })
         })
@@ -165,6 +165,25 @@ mod tests {
             assert_eq!(row(*layout, (512, 4096), STEP), small(Sixteens));
             assert_eq!(row(*layout, (512, 4096), EXPERTS), small(Library));
             assert_eq!(row(*layout, (512, 4096), PROMPT), small(Library));
+        }
+        // (the 12-bit layout: Hopper's from 129 rows on and what it had below)
+        let twelve = |few, at: usize| -> Vec<Way> {
+            (0..M.len())
+                .map(|i| {
+                    if i >= at {
+                        Many
+                    } else if i == 2 || i == 3 {
+                        few
+                    } else {
+                        Library
+                    }
+                })
+                .collect()
+        };
+        for (shape, at) in [((30720, 3840), 6), ((3840, 4096), 6), ((512, 4096), 9)] {
+            for (pass, few) in [(STEP, Sixteens), (BEFORE, Sixteens), (EXPERTS, Library), (PROMPT, Library)] {
+                assert_eq!(row(None, shape, pass).to_vec(), twelve(few, at), "{shape:?}, {pass:?}");
+            }
         }
     }
 

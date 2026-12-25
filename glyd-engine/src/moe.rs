@@ -2213,7 +2213,7 @@ impl MoeLayer {
     #[cfg(feature = "dev")]
     pub(crate) unsafe fn first_product(&self, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize) -> Result<()> {
         lib.moe_way(sc.ids.ptr, (t * self.cfg.router.top_k) as i64, self.cfg.experts as i64, sc.plan.ptr, s)?;
-        match self.hopper(sc, t, None, 1)? {
+        match self.hopper(sc, t, None, 1, self.cfg.fused(), false)? {
             Some(call) => sc.hopper.up(s, &call, x),
             None => {
                 let (c, k) = (&self.cfg, self.cfg.router.top_k);
@@ -2222,21 +2222,35 @@ impl MoeLayer {
         }
     }
 
-    /// The call of `t` tokens where both its products are Hopper's own (`ExpertsHopper::choice`): a pass of many rows of a layer whose experts are all on this GPU, whole.
-    fn hopper<'a>(&'a self, sc: &'a MoeScratch, t: usize, way: Option<u64>, calls: usize) -> Result<Option<experts_hopper::Call<'a>>> {
-        use experts_hopper::Second;
+    /// The call of `t` tokens where both its products are Hopper's own (`ExpertsHopper::choice`), the first with the activation `act` in it: a pass of many rows of a layer whose experts are all on this GPU, whole.
+    /// Not where the pass is to give a row the bits it has alone (`MoeScratch::may_tile`: an embedding's), but where a check asks for these kernels.
+    /// `own`: the second product leaves the pairs' own rows (`ExpertsHopper::own`: experts whose outputs are normed), not their weighted sums.
+    fn hopper<'a>(&'a self, sc: &'a MoeScratch, t: usize, way: Option<u64>, calls: usize, act: i64, own: bool) -> Result<Option<experts_hopper::Call<'a>>> {
+        use experts_hopper::{First, Second};
         let (c, k, whole) = (&self.cfg, self.cfg.router.top_k, |st: &ExpertStack| st.tp_rows == 0 && st.placed == 0);
-        if way.is_some() || calls > 1 || self.cache.is_some() || self.hb.is_some() || self.f8.is_some() || !whole(&self.w.up) {
+        if way.is_some() || calls > 1 || self.cache.is_some() || self.hb.is_some() {
             return Ok(None);
         }
-        let down = match &self.w.down {
-            Down::Rows(d) => Second::Rows(d),
-            // (the sum of its pairs' own rows, `rows_sum`: experts that are the identity are not in it, and it takes the workspace's room)
-            Down::Block(d) if whole(d) && c.router.zero == 0 && c.hidden.is_multiple_of(4) && sc.ws.bytes >= t * k * c.hidden * 4 => Second::Block(&d.pack),
-            Down::Block(_) => return Ok(None),
+        // (the sum of its pairs' own rows, `pairs_sum`: experts that are the identity are not in it, and it takes the workspace's room)
+        let sums = c.router.zero == 0 && c.hidden.is_multiple_of(4) && (own || sc.ws.bytes >= t * k * c.hidden * 4);
+        let (up, down) = match (&self.f8, &self.w.down) {
+            (Some(f), _) if sums => (First::Fp8(&f.up), Second::Fp8(&f.down)),
+            (None, Down::Rows(d)) if whole(&self.w.up) && !own => (First::Block(&self.w.up.pack), Second::Rows(d)),
+            (None, Down::Block(d)) if whole(&self.w.up) && whole(d) && sums => (First::Block(&self.w.up.pack), Second::Block(&d.pack)),
+            _ => return Ok(None),
         };
-        let shape = sc.hopper.choice(&self.w.up.pack, down, c.experts, c.fused(), t, sc.tile.get())?;
-        Ok(shape.map(|shape| experts_hopper::Call { up: &self.w.up.pack, down, shape, t, k, plan: sc.plan.ptr, tiles: &sc.tiles, a: &sc.a }))
+        let shape = sc.hopper.choice(up, down, c.experts, act, t, sc.tile.get())?;
+        Ok(shape.map(|shape| experts_hopper::Call { up, down, shape, t, k, plan: sc.plan.ptr, tiles: &sc.tiles, a: &sc.a }))
+    }
+
+    /// The second product of a call on Hopper by a matrix that leaves each pair's weighted row (every layout but the one by rows), and their sum: `rows` the activation's, `wts` the pairs' weights by their places,
+    /// y [t, hidden].
+    ///
+    /// # Safety
+    /// As `experts_via`.
+    unsafe fn hopper_sums(&self, sc: &MoeScratch, s: Stream, call: &experts_hopper::Call, rows: &Buf, wts: u64, y: u64) -> Result<()> {
+        sc.hopper.down(s, call, rows, wts, &sc.ws)?;
+        self.pairs_sum(sc, s, call.t, y, sc.ids.ptr)
     }
 
     /// `experts_via` up to the second product: the plan, the first product, the activation, and the second (a block layout's, which writes y, its weighted sum; a row layout's parts, which `experts_sum` adds up). A
@@ -2270,7 +2284,9 @@ impl MoeLayer {
             let rows = self.hb_act(sc, s, pairs)?;
             return self.hb_down(hb, sc, s, rows, t, sc.ids.ptr);
         }
-        if let Some(f) = &self.f8 {
+        self.check_room(sc, t)?;
+        let hopper = self.hopper(sc, t, way, calls, c.fused(), false)?;
+        if let (Some(f), None) = (&self.f8, &hopper) {
             // (in parts of up to 64 tokens: the plan, the first product of each pair's token, the activation, the second product of each pair's own row into `a`, free after the activation, the weighted sum)
             let (kk, ee) = (c.router.top_k, c.experts);
             for t0 in (0..t).step_by(crate::f8::MOE_TOKENS) {
@@ -2283,8 +2299,6 @@ impl MoeLayer {
             }
             return Ok(());
         }
-        self.check_room(sc, t)?;
-        let hopper = self.hopper(sc, t, way, calls)?;
         // (the experts in one launch where that was measured to be the faster: `ExpertsCore::choice`. The same bits, but for a round of many users where the pass lets them be others: `MoeScratch::may_tile`)
         if let (None, None, true, Down::Block(down)) = (&hopper, way, calls <= 1 && self.cache.is_none() && c.router.zero == 0, &self.w.down) {
             let whole = [&self.w.up, down].iter().all(|st| st.tp_rows == 0 && st.placed == 0);
@@ -2329,11 +2343,8 @@ impl MoeLayer {
         if let Some(call) = &hopper {
             let from = self.rows(sc);
             return match call.down {
-                experts_hopper::Second::Rows(_) => sc.hopper.down(s, call, from, &sc.wts, &sc.part),
-                experts_hopper::Second::Block(_) => {
-                    sc.hopper.down(s, call, from, &sc.wts, &sc.ws)?;
-                    self.rows_sum(sc, s, t, y, 0)
-                }
+                experts_hopper::Second::Rows(_) => sc.hopper.down(s, call, from, sc.wts.ptr, &sc.part),
+                _ => self.hopper_sums(sc, s, call, from, sc.wts.ptr, y),
             };
         }
         match &self.w.down {
@@ -2415,11 +2426,16 @@ impl MoeLayer {
     /// As `experts_via`; the workspace holds the rows of every pair `ids` names.
     pub unsafe fn rows_sum(&self, sc: &MoeScratch, s: Stream, t: usize, y: u64, ids: u64) -> Result<()> {
         self.check_tokens(sc, t)?;
-        let (o, k) = self.rows_shape(sc, t)?;
+        self.rows_shape(sc, t)?;
+        self.pairs_sum(sc, s, t, y, if ids == 0 { sc.ids.ptr } else { ids })
+    }
+
+    /// `rows_sum`'s launch, the pairs' rows in the workspace whoever put them there.
+    unsafe fn pairs_sum(&self, sc: &MoeScratch, s: Stream, t: usize, y: u64, ids: u64) -> Result<()> {
+        let (o, k) = (self.cfg.hidden, self.cfg.router.top_k);
         if t == 0 {
             return Ok(());
         }
-        let ids = if ids == 0 { sc.ids.ptr } else { ids };
         launch!(sc.k.sum_host, [((t * o / 4) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.ws.ptr, ids, self.cfg.experts as i32, t as i64, k as i64, o as i64, 0u64, 0u64, 0u64, y)
     }
 
@@ -2666,10 +2682,17 @@ impl MoeLayer {
             launch!(sc.k.inv, [(pairs as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.plan.ptr, inv, pairs as i32, e as i32)?;
             return launch!(sc.k.norm_sum, [t as u32, 1, 1], [256, 1, 1], s; sc.hb_rows.ptr, inv, sc.ids.ptr, sc.wts.ptr, post_w, y, k as i32, c.hidden as i32, eps);
         }
-        moe_tp(lib, &self.w.up, ei, x, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?;
+        let hopper = self.hopper(sc, t, None, 1, 0, true)?;
+        match &hopper {
+            Some(call) => sc.hopper.up(s, call, x)?,
+            None => moe_tp(lib, &self.w.up, ei, x, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?,
+        }
         sc.k.act_rounded(s, sc.a.ptr, sc.h.ptr, sc.plan.ptr, e, pairs, c.inter)?;
         // (the second product unweighted, the pairs' rows in the plan's order: into `a`, free after the activation)
-        moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?;
+        match &hopper {
+            Some(call) => sc.hopper.own(s, call, &sc.h, &sc.a)?,
+            None => moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?,
+        }
         launch!(sc.k.inv, [(pairs as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.plan.ptr, inv, pairs as i32, e as i32)?;
         launch!(sc.k.norm_sum, [t as u32, 1, 1], [256, 1, 1], s; sc.a.ptr, inv, sc.ids.ptr, sc.wts.ptr, post_w, y, k as i32, c.hidden as i32, eps)
     }
@@ -2710,10 +2733,17 @@ impl MoeLayer {
         sc.k.select(s, sc.logits.ptr, self.w.bias.as_ref().map_or(0, |b| b.ptr), 0, sc.ids.ptr, sc.wts.ptr, t, e, k, &c.router)?;
         let (ei, tt, ki, pairs) = (e as i64, t as i64, k as i64, t * k);
         lib.moe_way(sc.ids.ptr, pairs as i64, ei, sc.plan.ptr, s)?;
-        moe_tp(lib, &self.w.up, ei, x, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?;
+        let hopper = self.hopper(sc, t, None, 1, 0, true)?;
+        match &hopper {
+            Some(call) => sc.hopper.up(s, call, x)?,
+            None => moe_tp(lib, &self.w.up, ei, x, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?,
+        }
         sc.k.act_of(s, sc.a.ptr, sc.h.ptr, sc.plan.ptr, e, pairs, c.inter, &c.act)?;
         // (the second product unweighted, the pairs' rows in the plan's order: into `a`, free after the activation)
-        moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?;
+        match &hopper {
+            Some(call) => sc.hopper.own(s, call, &sc.h, &sc.a)?,
+            None => moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?,
+        }
         launch!(sc.k.inv, [(pairs as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.plan.ptr, inv, pairs as i32, e as i32)?;
         launch!(sc.k.out_norm_sum, [t as u32, 1, 1], [256, 1, 1], s; sc.a.ptr, inv, sc.ids.ptr, sc.wts.ptr, norm_w, y, k as i32, c.hidden as i32, e as i32, eps)
     }
@@ -2789,20 +2819,24 @@ impl MoeLayer {
             let (ei, tt, ki, pairs) = (e as i64, t as i64, k as i64, t * k);
             lib.moe_way(sc.ids.ptr, pairs as i64, ei, sc.plan.ptr, s)?;
             crate::tmark!(s, "moe: plan");
-            match &self.hb {
-                Some(hb) => self.hb_up(hb, sc, s, hq, t, sc.ids.ptr)?,
-                None => moe_tp(lib, &self.w.up, ei, hq, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?,
+            // (a pass of many rows on Hopper: the first product with no activation in it, for the weights go into the activation)
+            let hopper = if c.fused() == 0 { self.hopper(sc, t, None, 1, 0, false)? } else { None };
+            match (&self.hb, &hopper) {
+                (Some(hb), _) => self.hb_up(hb, sc, s, hq, t, sc.ids.ptr)?,
+                (_, Some(call)) => sc.hopper.up(s, call, hq)?,
+                _ => moe_tp(lib, &self.w.up, ei, hq, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?,
             }
             crate::tmark!(s, "moe: up");
             launch!(sc.k.act_w, [pairs as u32, (c.inter as u32 / 128).div_ceil(4), 1], [128, 1, 1], s; sc.a.ptr, sc.h.ptr, sc.plan.ptr, sc.wts.ptr, e as i32, c.inter as i32, lim, fp8 as i32)?;
             crate::tmark!(s, "moe: act");
-            match &self.hb {
+            match (&self.hb, &hopper) {
                 // (the weights are in the activation: the sum of a token's parts is with weights of one, R^T once)
-                Some(hb) => {
+                (Some(hb), _) => {
                     self.hb_down(hb, sc, s, sc.h.ptr, t, sc.ids.ptr)?;
                     self.hb_sum(hb, sc, s, t, y, sc.ids.ptr, ones, 0)?;
                 }
-                None => moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, ones, sc.ids.ptr, y, t, sc, &sc.ws, s)?,
+                (_, Some(call)) => self.hopper_sums(sc, s, call, &sc.h, ones, y)?,
+                _ => moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, ones, sc.ids.ptr, y, t, sc, &sc.ws, s)?,
             }
         }
         crate::tmark!(s, "moe: down");
@@ -3220,7 +3254,7 @@ impl Sizes {
             if sh.sparse {
                 z.part = z.part.max(RowsKern::part_bytes(pairs, c.hidden));
             }
-            if !hb && !sh.f8 && !sh.out_norm && sh.slice <= 1 {
+            if !hb && sh.slice <= 1 {
                 z.tiles = z.tiles.max(experts_hopper::tile_bytes(c.experts, pairs));
             }
             if hb {
