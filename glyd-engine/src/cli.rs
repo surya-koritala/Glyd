@@ -2676,7 +2676,7 @@ pub(crate) fn own_draft_kind(d: &Path) -> bool {
 
 /// The draft model in `d`, beside the model in `dir`, by its name: `--draft`'s directory or the named folder's, else the repo published beside the release that `dir` was packed from,
 /// which its glyd.json names (a pre-packed repo's own name is a shorter one, and beside it no draft model is published); never a folder of the cache.
-fn drafter_said(a: &Args, d: &Path, dir: &Path) -> String {
+fn drafter_said(d: &Path, dir: &Path) -> String {
     if !d.starts_with(dir) {
         return dir_said(d);
     }
@@ -2690,7 +2690,7 @@ pub(crate) fn draft_left(a: &Args, dir: &Path) -> Option<String> {
     use crate::plan::sizing::{own_draft_for, users_asked};
     let users = users_asked(a).ok().filter(|&n| !own_draft_for(n))?;
     let d = draft_dir(a, Some(dir)).filter(|d| own_draft_kind(d))?;
-    let drafter = drafter_said(a, &d, dir);
+    let drafter = drafter_said(&d, dir);
     Some(format!(
         "Not loaded for {users} users: {drafter}, which guesses for {most} at once and no more. With --users {most} it is loaded, and further requests wait in order.",
         most = crate::plan::DRAFT_USERS
@@ -3513,7 +3513,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
             .line(&format!("No draft model lies beside {name}, though the plan has room for one: --draft DIR names it, --no-draft plans without one."));
     }
     // (the draft model by its name; what a server's guesses for all its users is said below, once the engine is there)
-    let drafter = draft.as_ref().map(|(d, _)| drafter_said(a, d, dir));
+    let drafter = draft.as_ref().map(|(d, _)| drafter_said(d, dir));
     if let (Some(by), Some((_, k)), None) = (&drafter, &draft, beside) {
         ui.borrow_mut().line(&format!("Drafting with {by} ({k} tokens a round; --no-draft runs without it)."));
     } else if let Some(left) = draft_left(a, dir).filter(|_| one.drafts) {
