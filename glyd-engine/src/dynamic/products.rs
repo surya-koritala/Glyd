@@ -23,20 +23,30 @@ pub(crate) struct Held {
     pub name: String,
     pub rows: usize,
     pub cols: usize,
-    /// The rows of the pass, x [m, cols] and y [m, rows] (bf16).
+    /// The rows of the pass, x [m, cols] and y [m, rows] (bf16); of the LM head's product, whose sums are not rounded to 16 bits, `floats` [m, rows] in y's place.
     pub m: usize,
     pub x: Vec<u16>,
     pub y: Vec<u16>,
+    pub floats: Vec<f32>,
     /// The kernels that ran, by name, and each one's blocks.
     pub kernels: Vec<(String, usize)>,
     /// How many of a hundred of the pass's own inputs were laid to zero (`ZEROS`).
     pub zeros: usize,
 }
 
+impl Held {
+    /// Whether it is the LM head's, whose values are floats.
+    pub fn head(&self) -> bool {
+        !self.floats.is_empty()
+    }
+}
+
 /// What is asked of the passes, and what they gave.
 #[derive(Default)]
 struct Asked {
     layers: Vec<usize>,
+    /// The model's own LM head too.
+    head: bool,
     /// The inputs to lay in, in the order the products come (none: each product reads its own).
     given: Vec<Held>,
     /// Whether the products are held on all of `ZEROS`, and not on the rows as they came alone.
@@ -91,9 +101,9 @@ impl Products {
         self.with(|a| a.is_some())
     }
 
-    /// The products of `layers` in the passes from here on, on the inputs `given` where there are any.
-    pub fn begin(&self, layers: &[usize], given: Vec<Held>) {
-        self.with(|a| *a = Some(Asked { layers: layers.to_vec(), given, ..Asked::default() }));
+    /// The products of `layers`, and with `head` those of the LM head, in the passes from here on, on the inputs `given` where there are any.
+    pub fn begin(&self, layers: &[usize], head: bool, given: Vec<Held>) {
+        self.with(|a| *a = Some(Asked { layers: layers.to_vec(), head, given, ..Asked::default() }));
     }
 
     /// Whether the products of the passes from here on are held with a part of their inputs laid to zero too.
@@ -126,6 +136,33 @@ impl Dyn {
         if !self.products.with(|a| a.as_ref().is_some_and(|a| a.layers.iter().any(|&l| Some(l) == layer))) {
             return self.lin_as(w, x, m, y);
         }
+        // SAFETY: as the caller's.
+        self.hold(w, (mat, name), (x, m, y), false, &|| unsafe { self.lin_as(w, x, m, y) })
+    }
+
+    /// `lin_wide_as`, held where `products` asks for the LM head and `w` is the model's own.
+    ///
+    /// # Safety
+    /// As `lin_wide`.
+    pub(super) unsafe fn head_held(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
+        let lm = self.big.d.lm;
+        if !std::ptr::eq(&self.big.mats[lm], w) || !self.products.with(|a| a.as_ref().is_some_and(|a| a.head)) {
+            return self.lin_wide_as(w, x, m, y);
+        }
+        // SAFETY: as the caller's.
+        self.hold(w, (lm, self.head_name()), (x, m, y), true, &|| unsafe { self.lin_wide_as(w, x, m, y) })
+    }
+
+    /// The name of the LM head's matrix, its first tensor's.
+    pub(crate) fn head_name(&self) -> String {
+        self.big.d.mats[self.big.d.lm].members.first().cloned().unwrap_or_default()
+    }
+
+    /// The product `run` of `m` rows at `x` by `w`, matrix `mat` of the model, into `y`: on each kind of inputs asked for, and what it gave each time kept. `head`: y is of floats.
+    ///
+    /// # Safety
+    /// As `lin`: x [m, cols] and y [m, rows] are live device memory, and `run` reads the one and writes the other.
+    unsafe fn hold(&self, w: &Mat, (mat, name): (usize, String), (x, m, y): (u64, usize, u64), head: bool, run: &dyn Fn() -> Result<()>) -> Result<()> {
         let whole = match w {
             Mat::Packed(p) => p.tp_rows == 0,
             Mat::Dense(..) => true,
@@ -133,7 +170,7 @@ impl Dyn {
         };
         if !whole {
             self.products.with(|a| a.as_mut().expect("on").left.push(name));
-            return self.lin_as(w, x, m, y);
+            return run();
         }
         let (rows, cols) = w.whole_shape();
         self.dev.sync()?;
@@ -141,7 +178,8 @@ impl Dyn {
         let mut own = vec![0; m * cols];
         crate::dev::read_dev(x, &mut own)?;
         for &zeros in zeros {
-            let mut h = Held { mat, name: name.clone(), rows, cols, m, x: own.clone(), y: vec![0; m * rows], kernels: Vec::new(), zeros };
+            let (y16, y32) = if head { (0, m * rows) } else { (m * rows, 0) };
+            let mut h = Held { mat, name: name.clone(), rows, cols, m, x: own.clone(), y: vec![0; y16], floats: vec![0.0; y32], kernels: Vec::new(), zeros };
             h.x.iter_mut().enumerate().filter(|(i, _)| laid_to_zero(*i, zeros)).for_each(|(_, v)| *v = 0);
             let given = self.products.with(|a| {
                 let a = a.as_ref().expect("on");
@@ -155,12 +193,16 @@ impl Dyn {
             crate::dev::copy_h2d_async(x, h.x.as_ptr() as *const _, h.x.len() * 2, self.dev.stream)?;
             self.dev.sync()?;
             crate::dev::kprof_start();
-            let ran = self.lin_as(w, x, m, y).and_then(|_| self.dev.sync());
+            let ran = run().and_then(|_| self.dev.sync());
             crate::dev::kprof_stop();
             h.kernels = crate::dev::kprof_blocks().into_iter().map(|(k, blocks)| (k, blocks as usize)).collect();
             h.kernels.sort();
             ran?;
-            crate::dev::read_dev(y, &mut h.y)?;
+            if head {
+                crate::dev::read_dev(y, &mut h.floats)?;
+            } else {
+                crate::dev::read_dev(y, &mut h.y)?;
+            }
             self.products.with(|a| a.as_mut().expect("on").held.push(h));
         }
         Ok(())

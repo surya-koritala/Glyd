@@ -269,9 +269,10 @@ macro_rules! tiles {
 impl SkinnyKern {
     pub fn load(dev: &Dev) -> Result<SkinnyKern> {
         let known = measured(dev.cc, dev.sms);
-        // (development builds: GLYD_ENGINE_TILES=0 and any GLYD_SKINNY leave the first rows to the products they name)
+        // (development builds: GLYD_ENGINE_FIRST_ROWS=0 keeps the products from before the tile of the first rows; GLYD_ENGINE_TILES=0 and any GLYD_SKINNY leave the first rows to the products they name)
         let (tiles, engine) = (crate::tune!("GLYD_ENGINE_TILES"), crate::tune!("GLYD_SKINNY"));
-        let first = first_measured(dev.cc, dev.sms) && tiles.as_deref() != Some("0") && engine.is_none();
+        let kept = crate::tune!("GLYD_ENGINE_FIRST_ROWS").as_deref() == Some("0");
+        let first = first_measured(dev.cc, dev.sms) && !kept && tiles.as_deref() != Some("0") && engine.is_none();
         let kern = SkinnyKern {
             x: [
                 [dev.by_args::<crate::kt::skinnyx4>()?, dev.by_args::<crate::kt::skinnyx5>()?, dev.by_args::<crate::kt::skinnyx6>()?],
@@ -301,7 +302,7 @@ impl SkinnyKern {
             done: crate::dev::Buf::zeroed(split_blocks(dev.sms).max(if known || first { 2 * TILE_GROUPS } else { 0 }) * 4)?,
             sms: dev.sms,
             known,
-            hopper: dev.cc == (9, 0),
+            hopper: dev.cc == (9, 0) && !kept,
             pick: crate::tune!("GLYD_SKINNY_FORM").map(|v| match v.as_str() {
                 "0" => Form::Loads,
                 "1" => Form::Asks,

@@ -108,6 +108,11 @@ fn few(code: i64, experts: usize, t: usize, k: usize) -> bool {
     t <= ROWS || (generation(code) == HOPPER && t <= ROWS_HOPPER && t * k <= PAIRS_AN_EXPERT_FOUR * experts)
 }
 
+/// `few` on the current GPU. A development build's GLYD_ENGINE_EXPERTS_FOUR=0 leaves the steps of more than `ROWS` rows to the step products, as they were.
+fn few_here(experts: usize, t: usize, k: usize) -> Result<bool> {
+    Ok(few(crate::fold::this_gpu()?, experts, t, k) && (t <= ROWS || crate::tune!("GLYD_ENGINE_EXPERTS_FOUR").as_deref() != Some("0")))
+}
+
 /// Whether the current GPU is of a class the kernels of this file, and the router's for many tokens, were measured on (or a check asks for them: `force`).
 pub(crate) fn measured() -> Result<bool> {
     Ok(match forced() {
@@ -194,7 +199,7 @@ impl ExpertsCore {
     /// parts' sum has another order). None: the step products alone.
     pub fn form(up: &Pack, down: &Pack, experts: usize, act: i64, t: usize, k: usize) -> Result<Option<Form>> {
         let Some((h, i)) = shape(up, down, experts) else { return Ok(None) };
-        let form = if few(crate::fold::this_gpu()?, experts, t, k) { Form::Few } else { Form::Many };
+        let form = if few_here(experts, t, k)? { Form::Few } else { Form::Many };
         let fits = match form {
             Form::Few => t * k <= PAIRS && plan_shared(experts, t * k) <= PLAIN_SHARED,
             Form::Many => h.is_multiple_of(MANY_ROWS) && t * k <= i32::MAX as usize / (h / 64 + i / 64),
@@ -209,7 +214,8 @@ impl ExpertsCore {
             Some(f) => f,
             None => {
                 let code = crate::fold::this_gpu()?;
-                pairs_an_expert(code).is_some_and(|pairs| few(code, experts, t, k) || (pairs.start * experts..pairs.end * experts).contains(&(t * k)))
+                let few = few_here(experts, t, k)?;
+                pairs_an_expert(code).is_some_and(|pairs| few || (pairs.start * experts..pairs.end * experts).contains(&(t * k)))
             }
         };
         if wanted {

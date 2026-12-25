@@ -49,6 +49,8 @@ pub struct DenseHopper {
     kernels: [[ByArgs<ArgsOf<crate::kt::manyrows128l4>>; 3]; 4],
     // [as `SHARED`]: a step's rows (None: a development build keeps the older products)
     steps: Option<[ByArgs<ArgsOf<crate::kt::steprowsl4>>; 4]>,
+    /// Whether a prompt's pass takes these kernels (false: a development build keeps the older products).
+    on: bool,
     sms: u32,
     /// The blocks of each tile's kernel that the GPU runs at once.
     blocks: [u32; 3],
@@ -115,9 +117,10 @@ macro_rules! kernels {
 }
 
 impl DenseHopper {
-    /// The kernels where the GPU's class was measured; None elsewhere, and where a development build's GLYD_ENGINE_MANY_ROWS=0 keeps the older products.
+    /// The kernels where the GPU's class was measured; None elsewhere. In a development build GLYD_ENGINE_MANY_ROWS=0 keeps the older products for a pass of many rows, and GLYD_ENGINE_STEP_ROWS=0 for a step's.
     pub fn load(dev: &Dev) -> Result<Option<DenseHopper>> {
-        if !measured(dev.cc, dev.sms) || crate::tune!("GLYD_ENGINE_MANY_ROWS").is_some_and(|v| v == "0") {
+        let off = |v: Option<String>| v.as_deref() == Some("0");
+        if !measured(dev.cc, dev.sms) {
             return Ok(None);
         }
         let kernels = [
@@ -137,8 +140,8 @@ impl DenseHopper {
                 }
             }
         }
-        // (development builds: GLYD_ENGINE_TILES=0 and any GLYD_SKINNY leave a step's rows to the products they name)
-        let steps = if crate::tune!("GLYD_ENGINE_TILES").is_some_and(|v| v == "0") || crate::tune!("GLYD_SKINNY").is_some() {
+        // (GLYD_ENGINE_TILES=0 and any GLYD_SKINNY leave a step's rows to the products they name as well)
+        let steps = if off(crate::tune!("GLYD_ENGINE_STEP_ROWS")) || off(crate::tune!("GLYD_ENGINE_TILES")) || crate::tune!("GLYD_SKINNY").is_some() {
             None
         } else {
             let steps = kernels!(dev, steprowsl4, steprowsl5, steprowsl6, steprowsl4h);
@@ -147,7 +150,7 @@ impl DenseHopper {
             }
             Some(steps)
         };
-        Ok(Some(DenseHopper { kernels, steps, sms, blocks }))
+        Ok(Some(DenseHopper { kernels, steps, on: !off(crate::tune!("GLYD_ENGINE_MANY_ROWS")), sms, blocks }))
     }
 
     /// The bytes of the workspace a product takes at most, where the blocks that share a tile add it up: two of a tile's sums a block, of the tile it ends and the one it begins (a step's tiles are smaller).
@@ -158,6 +161,11 @@ impl DenseHopper {
     /// Whether the kernels read `w`: a layout of theirs, columns and rows in whole blocks of 64. A pass of more than 64 rows by such a matrix is this product's or, where there is too little work for
     /// it, the library's packed one, never the dense product of the matrix unpacked first: that was the slower way at every count below some 384 rows where both were measured.
     pub fn reads(&self, w: &Pack) -> bool {
+        self.on && DenseHopper::fits(w)
+    }
+
+    /// Whether `w` is of a layout and in blocks the kernels read.
+    fn fits(w: &Pack) -> bool {
         layout(w).is_some() && (w.rows as usize).is_multiple_of(64) && (w.cols as usize).is_multiple_of(64)
     }
 
@@ -181,7 +189,7 @@ impl DenseHopper {
 
     /// Whether a product of `m` rows by `w`, all of them rows that decode, is `run_step`.
     pub fn takes_step(&self, w: &Pack, m: usize) -> bool {
-        self.steps() && (17..=STEP_ROWS).contains(&m) && self.reads(w) && step_shape(w.rows as usize, w.cols as usize)
+        self.steps() && (17..=STEP_ROWS).contains(&m) && DenseHopper::fits(w) && step_shape(w.rows as usize, w.cols as usize)
     }
 
     /// `run` for a step's rows, which `takes_step` said yes to. A row's bits are its own at any number of them: the blocks' shares are a matter of the matrix and the GPU's processors.

@@ -4387,6 +4387,14 @@ impl Dyn {
         if crate::hb_dense::recording() {
             self.record_input(w, x, m)?;
         }
+        #[cfg(feature = "dev")]
+        if self.products.on() {
+            return self.head_held(w, x, m, y);
+        }
+        self.lin_wide_as(w, x, m, y)
+    }
+
+    unsafe fn lin_wide_as(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
         const MOST: usize = crate::fold::WIDE_ROWS as usize;
         let (rows, cols) = w.whole_shape();
         for at in (0..m).step_by(MOST) {

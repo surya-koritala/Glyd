@@ -1,11 +1,14 @@
 //! `sumcheck`: a model's own matrices, on the rows a running pass gives them, by the products that ran it, against sums in 64 bits. The first check of a product's kernel, before any words are read: words
 //! say how far a model's replies are from its release's, which moves with every order of adding, and this says whether a product errs by more than the one it replaces, or in one direction.
 //!
-//! `sumcheck CASE [--dir MODEL --level L --ctx N] [--layers 0,9,23] [--rows 1,4,16,48 | --prompt N] [--against SWITCHES] [--ways 'SWITCHES;SWITCHES'] [--plant cut|gain|turned]`: the model (or the case's random
-//! one) runs steps of so many rows that decode, 48 rows of each number in all, or a pass of N tokens of a prompt, and the products of the layers named are held: what they read, what they gave, and the kernels that
+//! `sumcheck CASE [--dir MODEL --level L --ctx N] [--layers 0,9,23] [--rows 1,4,16,48] [--prompt N,N] [--against SWITCHES] [--ways 'SWITCHES;SWITCHES'] [--plant cut|gain|turned]`: the model (or the case's random
+//! one) runs steps of so many rows that decode, 48 rows of each number in all, or passes of N tokens of a prompt, or both, and the products of the layers named are held: what they read, what they gave, and the kernels that
 //! ran (`dynamic::products`). SWITCHES are development switches, `GLYD_A=1,GLYD_B=0`, or `-` for the engine as it comes. The product that is replaced is `--against`'s; each of `--ways` is a process of its own (a
 //! switch is read once) that runs the same passes with the first one's rows laid in, so that all of them are held to the same sums. What each did is pooled by its kernels and the matrix's inputs, with how many of
 //! those a kernel adds one after another: the tensor cores cut a sum toward zero each time they add to it. One step of each number of rows is held on the same rows with most of their inputs zero as well.
+//!
+//! The LM head's product is held in every such run too, whatever the layers (`--layers none`: it alone). Its kernels write their sums as floats, which are what the best token is read from, and so its error is held to a small
+//! part of a rounding to 16 bits (`HEAD`), and what it adds in one direction to the bound of every other product.
 //!
 //! A pass that is held runs an operation at a time: a product that only a captured step joins with another is not looked at, nor are the experts' own products, which have checks of their own (`moecheck`). The
 //! weights are the pack's as it stands for them, code times scale rounded once to bf16, which is what every product's kernel multiplies by. Against code times scale not rounded every kernel looks too large, by a
@@ -34,9 +37,15 @@ const SURE: f64 = 3.0;
 const LEAST: f64 = 1e-6;
 const LEAN: f64 = 5e-5;
 
+/// The size of the error of the LM head's floats over that of their sums rounded once to 16 bits, at most (or the replaced product's, as `SIZE` says, where that is more). Such a rounding is what a head's kernels write
+/// floats for: it changes the best token of one or two rows in fifty (`Dyn::lin_wide`), so a fiftieth of it that of one in some thousands.
+const HEAD: f64 = 0.02;
+
 /// What products gave beside the sums of their rows, added up over the products of one kernel and width.
 #[derive(Clone, Default, Debug)]
 struct Tally {
+    /// The LM head's products, whose values are floats.
+    head: bool,
     products: usize,
     rows: std::collections::BTreeSet<usize>,
     /// The inputs that the kernels of the product and of the replaced one add one after another (`in_a_row`).
@@ -58,12 +67,14 @@ struct Tally {
 
 impl Tally {
     /// The values `y` of a product, `was` of the one it replaces (the sums rounded once where none is named), beside `sums`.
-    fn add(&mut self, y: &[u16], was: Option<&[u16]>, sums: &[f64]) {
+    fn add(&mut self, y: &[f64], was: Option<&[f64]>, sums: &[f64]) {
         self.products += 1;
         self.values += sums.len();
-        for (i, (&y, &s)) in y.iter().zip(sums).enumerate() {
-            let once = wide(round(s));
-            let (v, w) = (wide(y), was.map_or(once, |w| wide(w[i])));
+        for (i, (&v, &s)) in y.iter().zip(sums).enumerate() {
+            // (the sum rounded once to 16 bits, and to what the product's values are)
+            let sixteen = wide(round(s));
+            let once = if self.head { s as f32 as f64 } else { sixteen };
+            let w = was.map_or(once, |w| w[i]);
             if !(v.is_finite() && w.is_finite() && once.is_finite()) {
                 self.broken += (once.is_finite() && !v.is_finite()) as usize;
                 continue;
@@ -73,7 +84,7 @@ impl Tally {
             self.changed += (v != w) as usize;
             self.square += s * s;
             self.size += s.abs();
-            for (e, v) in self.error.iter_mut().zip([v, w, once]) {
+            for (e, v) in self.error.iter_mut().zip([v, w, sixteen]) {
                 *e += (v - s) * (v - s);
             }
             for (k, v) in [v, w].into_iter().enumerate() {
@@ -85,7 +96,7 @@ impl Tally {
         }
     }
 
-    /// The errors' sizes over the sums', the product's, the replaced one's and the sums' own rounded once.
+    /// The errors' sizes over the sums', the product's, the replaced one's and the sums' own rounded once to 16 bits.
     fn sizes(&self) -> [f64; 3] {
         self.error.map(|e| (e / self.square.max(f64::MIN_POSITIVE)).sqrt())
     }
@@ -108,7 +119,11 @@ impl Tally {
         if self.broken > 0 {
             v.push(format!("{} values are no numbers where the sum is one", self.broken));
         }
-        if size > SIZE * if named { was } else { once } {
+        if self.head {
+            if size > (HEAD * once).max(if named { SIZE * was } else { 0.0 }) {
+                v.push(format!("its error is over {HEAD} of a rounding to 16 bits"));
+            }
+        } else if size > SIZE * if named { was } else { once } {
             v.push(format!("its error is over {SIZE} times the other's"));
         }
         for ((mine, was, err), what) in self.leans().into_iter().zip(["leans one way", "gains or loses along the sums"]) {
@@ -134,7 +149,9 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize))
     }
     // (kernels/tile.cu: two warps along a stage's columns; the tile of the first 16 rows begins its sums anew, as those below do)
     if kernel.starts_with("rowtile1w") {
-        return Some((32 * run(256, 16, blocks)).min(ANEW));
+        // (16 rows a launch at most: a head's rows past them may be several)
+        let stages = (rows.div_ceil(256) * (cols / 64)).div_ceil(blocks).min(cols / 64);
+        return Some((32 * stages).min(ANEW));
     }
     if let Some(tiles) = kernel.strip_prefix("rowtile").and_then(number) {
         return Some(32 * run(128, 16 * tiles, blocks));
@@ -230,11 +247,24 @@ fn sums_of(e: &Dyn, held: &[Held]) -> Result<Vec<Vec<f64>>> {
     Ok(out)
 }
 
-/// A fault laid into the values a product gave, which the check has to see: `cut` cuts each sum toward zero in place of rounding it, `gain` makes each larger by one in 2,048, `turned` gives each row the next one's.
-fn plant(how: &str, rows: usize, y: &mut [u16], sums: &[f64]) -> Result<()> {
+/// The values of the rows `at` of a product held.
+fn values(h: &Held, at: &[usize]) -> Vec<f64> {
+    let of = |r: usize| r * h.rows..(r + 1) * h.rows;
+    match h.head() {
+        true => at.iter().flat_map(|&r| h.floats[of(r)].iter().map(|&v| v as f64)).collect(),
+        false => at.iter().flat_map(|&r| h.y[of(r)].iter().map(|&v| wide(v))).collect(),
+    }
+}
+
+/// A fault laid into the values a product gave, which the check has to see: `cut` cuts each sum toward zero to 16 bits in place of rounding it, `gain` makes each larger by one in 2,048 (`head`: a float, else rounded to
+/// 16 bits), `turned` gives each row the next one's.
+fn plant(how: &str, rows: usize, head: bool, y: &mut [f64], sums: &[f64]) -> Result<()> {
     match how {
-        "cut" => y.iter_mut().zip(sums).for_each(|(y, &s)| *y = ((s as f32).to_bits() >> 16) as u16),
-        "gain" => y.iter_mut().zip(sums).for_each(|(y, &s)| *y = round(s * (1.0 + 1.0 / 2048.0))),
+        "cut" => y.iter_mut().zip(sums).for_each(|(y, &s)| *y = wide(((s as f32).to_bits() >> 16) as u16)),
+        "gain" => y.iter_mut().zip(sums).for_each(|(y, &s)| {
+            let more = s * (1.0 + 1.0 / 2048.0);
+            *y = if head { more as f32 as f64 } else { wide(round(more)) }
+        }),
         "turned" => y.rotate_left(rows % y.len().max(1)),
         other => return err(format!("--plant {other}: cut, gain or turned")),
     }
@@ -247,11 +277,12 @@ fn write_held(f: &Path, held: &[Held], sums: &[Vec<f64>]) -> Result<()> {
     for (i, h) in held.iter().enumerate() {
         let kernels: Vec<String> = h.kernels.iter().map(|(k, blocks)| format!("{k}@{blocks}")).collect();
         let (words, sums) = ([h.name.as_str(), &kernels.join(" ")], sums.get(i).map_or(&[][..], |s| s));
-        for n in [h.mat, h.rows, h.cols, h.m, words[0].len(), words[1].len(), sums.len(), h.zeros] {
+        for n in [h.mat, h.rows, h.cols, h.m, words[0].len(), words[1].len(), sums.len(), h.zeros, h.floats.len()] {
             b.extend((n as u64).to_le_bytes());
         }
         words.iter().for_each(|w| b.extend(w.as_bytes()));
         b.extend(h.x.iter().chain(&h.y).flat_map(|v| v.to_le_bytes()));
+        b.extend(h.floats.iter().flat_map(|v| v.to_le_bytes()));
         b.extend(sums.iter().flat_map(|v| v.to_le_bytes()));
     }
     std::fs::write(f, &b).map_err(|e| Error(format!("{}: {e}", f.display())))
@@ -265,14 +296,15 @@ fn read_held(f: &Path) -> Result<Vec<(Held, Vec<f64>)>> {
         b.get(from..from + n).ok_or_else(|| Error(format!("{}: cut short", f.display())))
     };
     while at.get() < b.len() {
-        let n: Vec<usize> = take(64)?.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")) as usize).collect();
+        let n: Vec<usize> = take(72)?.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")) as usize).collect();
         let text = |k: usize| -> Result<String> { Ok(String::from_utf8_lossy(take(k)?).into_owned()) };
         let words = |k: usize| -> Result<Vec<u16>> { Ok(take(2 * k)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()) };
         let (name, kernels) = (text(n[4])?, text(n[5])?);
-        let (x, y) = (words(n[3] * n[2])?, words(n[3] * n[1])?);
+        let (x, y) = (words(n[3] * n[2])?, words(if n[8] > 0 { 0 } else { n[3] * n[1] })?);
+        let floats = take(4 * n[8])?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().expect("4 bytes"))).collect();
         let sums = take(8 * n[6])?.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().expect("8 bytes"))).collect();
         let kernels = kernels.split(' ').filter_map(|k| k.split_once('@')).map(|(k, blocks)| (k.to_string(), blocks.parse().unwrap_or(0))).collect();
-        out.push((Held { mat: n[0], rows: n[1], cols: n[2], m: n[3], name, x, y, kernels, zeros: n[7] }, sums));
+        out.push((Held { mat: n[0], rows: n[1], cols: n[2], m: n[3], name, x, y, floats, kernels, zeros: n[7] }, sums));
     }
     Ok(out)
 }
@@ -332,31 +364,31 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         }
         for (n, way) in ways.iter().enumerate() {
             let held = if against.is_none() && n == 0 { first.clone() } else { ran(n + 1, way, Some(&file(0)))? };
-            let of = |h: &[(Held, Vec<f64>)]| -> Vec<_> { h.iter().map(|h| (h.0.mat, h.0.m, h.0.zeros)).collect() };
+            let of = |h: &[(Held, Vec<f64>)]| -> Vec<_> { h.iter().map(|h| (h.0.mat, h.0.head(), h.0.m, h.0.zeros)).collect() };
             if of(&held) != of(&first) {
                 println!("FAIL {way}: it held {} products, and not the {} of the first", held.len(), first.len());
                 fails += 1;
                 continue;
             }
-            let mut by: std::collections::BTreeMap<(String, usize, usize), Tally> = Default::default();
+            let mut by: std::collections::BTreeMap<(bool, String, usize, usize), Tally> = Default::default();
             for ((h, _), (f, sums)) in held.iter().zip(&first) {
-                let (at, mut y) = (judged(h.m), Vec::new());
-                let of = |y: &[u16]| -> Vec<u16> { at.iter().flat_map(|&r| y[r * h.rows..(r + 1) * h.rows].iter().copied()).collect() };
-                y.extend(of(&h.y));
+                let at = judged(h.m);
+                let mut y = values(h, &at);
                 if let Some(how) = a.flag("plant") {
-                    plant(how, h.rows, &mut y, sums)?;
+                    plant(how, h.rows, h.head(), &mut y, sums)?;
                 }
                 let names = |h: &Held| h.kernels.iter().map(|k| k.0.as_str()).collect::<Vec<_>>().join("+");
                 let kernels = if against.is_some() { format!("{} for {}", names(h), names(f)) } else { names(h) };
-                let t = by.entry((kernels, h.cols, h.zeros)).or_default();
+                let t = by.entry((h.head(), kernels, h.cols, h.zeros)).or_default();
+                t.head = h.head();
                 t.rows.insert(h.m);
                 for (n, h) in t.in_a_row.iter_mut().zip([h, f]) {
                     n.extend(h.kernels.iter().map(|(k, blocks)| in_a_row(k, *blocks, (h.rows, h.cols, h.m))));
                 }
-                t.add(&y, against.map(|_| of(&f.y)).as_deref(), sums);
+                t.add(&y, against.map(|_| values(f, &at)).as_deref(), sums);
             }
             let mut other = 0;
-            for ((kernels, cols, zeros), t) in &by {
+            for ((head, kernels, cols, zeros), t) in &by {
                 let why = t.past(against.is_some());
                 let same = against.is_some() && t.changed == 0;
                 other += !same as usize;
@@ -364,8 +396,9 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
                 judged_ += !same as usize;
                 let ([size, was, once], [mean, along], share) = (t.sizes(), t.leans(), |n: usize| 100.0 * n as f64 / t.values.max(1) as f64);
                 println!(
-                    "{} {case} {way}: {cols} inputs{}, {kernels}, {} added in a row (replaced {}), steps of {:?} rows, {} products, {} values: error {:.5} of the sums rounded once (replaced {:.5}); lean {:+.2e} (replaced {:+.2e}, one standard error {:.1e}), along the sums {:+.2e} ({:+.2e}, {:.1e}); not the sum rounded once {:.3}% ({:.3}%){}{}",
+                    "{} {case} {way}: {}{cols} inputs{}, {kernels}, {} added in a row (replaced {}), steps of {:?} rows, {} products, {} values: error {:.5} of the sums rounded once (replaced {:.5}); lean {:+.2e} (replaced {:+.2e}, one standard error {:.1e}), along the sums {:+.2e} ({:+.2e}, {:.1e}); not the sum rounded once {:.3}% ({:.3}%){}{}",
                     if why.is_some() { "FAIL" } else { "ok  " },
+                    if *head { "the LM head's floats, " } else { "" },
                     if *zeros > 0 { format!(", {zeros} in 100 of them zero") } else { String::new() },
                     longest(&t.in_a_row[0]),
                     if against.is_some() { longest(&t.in_a_row[1]) } else { "none".into() },
@@ -409,14 +442,15 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
     use crate::sched::Row;
     let case = a.need(1, "CASE")?;
     let level = a.flag("level").unwrap_or("penguin");
-    let prompt: usize = a.num("prompt", 0usize)?;
-    let counts = numbers(a, "rows")?.unwrap_or_else(|| vec![1, 4, 16, 48]);
-    if counts.iter().any(|&m| m == 0) {
-        return err("--rows: from 1");
+    let prompts = numbers(a, "prompt")?.unwrap_or_default();
+    let counts = numbers(a, "rows")?.unwrap_or_else(|| if prompts.is_empty() { vec![1, 4, 16, 48] } else { Vec::new() });
+    if counts.iter().chain(&prompts).any(|&m| m == 0) {
+        return err("--rows, --prompt: from 1");
     }
+    let prompt = prompts.iter().copied().max().unwrap_or(0);
     let given: Option<Vec<Held>> = a.flag("given").map(|f| read_held(Path::new(f))).transpose()?.map(|h| h.into_iter().map(|h| h.0).collect());
     let (begun, mut parts) = (std::time::Instant::now(), Vec::new());
-    let users = if prompt > 0 { 1 } else { ROWS.max(counts.iter().copied().max().unwrap_or(1)) };
+    let users = counts.iter().copied().max().map_or(1, |m| m.max(ROWS));
     let mut e = match a.flag("dir") {
         Some(dir) => {
             let ctx = a.num("ctx", 2048usize.max(prompt.next_multiple_of(1024) + 1024))?;
@@ -426,11 +460,15 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
         None => random_dyn_routed(case, level, level_layout(level)?, "sumcheck", None)?.0,
     };
     let (n, vocab) = (e.desc().layers.len(), e.desc().vocab as u32);
-    let layers = numbers(a, "layers")?.unwrap_or_else(|| {
-        let mut l: Vec<usize> = (0..5).map(|i| i * (n - 1) / 4).collect();
-        l.dedup();
-        l
-    });
+    let layers = if a.flag("layers") == Some("none") {
+        Vec::new()
+    } else {
+        numbers(a, "layers")?.unwrap_or_else(|| {
+            let mut l: Vec<usize> = (0..5).map(|i| i * (n - 1) / 4).collect();
+            l.dedup();
+            l
+        })
+    };
     if let Some(l) = layers.iter().find(|&&l| l >= n) {
         return err(format!("--layers: {l}, and the model has {n}"));
     }
@@ -448,33 +486,39 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
             return err(format!("{case}: room for {k} sequences, {users} asked"));
         }
         let given = given.clone().unwrap_or_default();
-        if prompt > 0 {
-            if prompt > s.chunk() {
-                return err(format!("--prompt {prompt}: a pass takes {} tokens at most", s.chunk()));
-            }
-            let t: Vec<u32> = (0..prompt).map(|i| token(0, i)).collect();
-            room(s, 0, prompt + 1)?;
-            products.begin(&layers, given);
-            products.zeros(true);
-            s.prefill(&[0], 0, &t, true)?;
-        } else {
-            // each sequence reads a start of its own, then takes one row in a step of each number of rows
-            const HEAD: usize = 24;
+        if prompt > s.chunk() {
+            return err(format!("--prompt {prompt}: a pass takes {} tokens at most", s.chunk()));
+        }
+        // each sequence reads a start of its own, then takes one row in a step of each number of rows
+        const HEAD: usize = 24;
+        if !counts.is_empty() {
             for q in 0..users {
                 let t: Vec<u32> = (0..HEAD).map(|i| token(q, i)).collect();
                 room(s, q as i32, HEAD + counts.len() + 1)?;
                 s.prefill(&[q as i32], 0, &t, false)?;
             }
-            let slots: Vec<[i32; 1]> = (0..users).map(|q| [q as i32]).collect();
-            products.begin(&layers, given);
-            for (i, &m) in counts.iter().enumerate() {
-                for (n, part) in slots.chunks(m).enumerate() {
-                    products.zeros(n == 0);
-                    let row = |p: &'_ [i32; 1]| (token(p[0] as usize, HEAD + i), HEAD + i);
-                    let step: Vec<Row> = part.iter().map(|p| Row::new(row(p).0, row(p).1, p)).collect();
-                    s.decode(&step)?;
-                }
+        }
+        let slots: Vec<[i32; 1]> = (0..users).map(|q| [q as i32]).collect();
+        products.begin(&layers, true, given);
+        for (i, &m) in counts.iter().enumerate() {
+            for (n, part) in slots.chunks(m).enumerate() {
+                products.zeros(n == 0);
+                let row = |p: &'_ [i32; 1]| (token(p[0] as usize, HEAD + i), HEAD + i);
+                let step: Vec<Row> = part.iter().map(|p| Row::new(row(p).0, row(p).1, p)).collect();
+                s.decode(&step)?;
             }
+        }
+        // (a prompt starts where its sequence holds nothing: the steps' sequences are given up first, and each prompt's before the next)
+        if !counts.is_empty() {
+            s.release(&slots.concat())?;
+        }
+        // (the first sequence, from its start: a prompt of each length in one pass)
+        for &n in &prompts {
+            let t: Vec<u32> = (0..n).map(|i| token(0, i)).collect();
+            room(s, 0, n + 1)?;
+            products.zeros(true);
+            s.prefill(&[0], 0, &t, true)?;
+            s.release(&[0])?;
         }
     }
     let (held, left) = products.end();
@@ -482,6 +526,12 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
     // (every layer asked for has to give one on each kind of inputs, or it was not looked at)
     if let Some(l) = layers.iter().find(|l| !ZEROS.iter().all(|&z| held.iter().any(|h| h.zeros == z && h.name.contains(&format!("layers.{l}."))))) {
         return err(format!("{case}, layer {l}: no product of it was held"));
+    }
+    // (and the head one at every number of rows, or be named among those whose rows are not unpacked here)
+    let at = |m: usize| ZEROS.iter().all(|&z| held.iter().any(|h| h.head() && h.m == m && h.zeros == z));
+    let of_a_prompt = (!prompts.is_empty()).then_some(1);
+    if let Some(m) = counts.iter().copied().chain(of_a_prompt).find(|&m| !at(m)).filter(|_| !left.contains(&e.head_name())) {
+        return err(format!("{case}: no product of the LM head on {m} rows was held"));
     }
     if given.is_none() {
         println!("{case} at {level}, layers {layers:?}: {} products held, up to {JUDGED} rows of each beside sums in 64 bits", held.len());
@@ -538,9 +588,13 @@ mod tests {
             .collect()
     }
 
+    fn up(y: &[u16]) -> Vec<f64> {
+        y.iter().map(|&y| wide(y)).collect()
+    }
+
     fn tally(y: &[u16], was: Option<&[u16]>, sums: &[f64]) -> Tally {
         let mut t = Tally::default();
-        t.add(y, was, sums);
+        t.add(&up(y), was.map(up).as_deref(), sums);
         t
     }
 
@@ -565,15 +619,49 @@ mod tests {
         broken[7] = 0x7fc0;
         let mut faults = vec![("broken", broken)];
         for how in ["cut", "gain", "turned"] {
-            let mut v = y.clone();
-            plant(how, 100, &mut v, &sums).unwrap();
-            faults.push((how, v));
+            let mut v = up(&y);
+            plant(how, 100, false, &mut v, &sums).unwrap();
+            faults.push((how, v.iter().map(|&v| round(v)).collect()));
         }
         for (how, v) in &faults {
             assert!(tally(v, None, &sums).past(false).is_some() && tally(v, Some(&a), &sums).past(true).is_some(), "{how}");
         }
-        assert!(plant("other", 1, &mut [0; 4], &sums).is_err());
+        assert!(plant("other", 1, false, &mut [0.0; 4], &sums).is_err());
         assert!(tally(&[], None, &[]).past(false).is_some());
+    }
+
+    /// The LM head's floats: sums in fp32 hold, beside another order of adding too, and each planted fault is seen, a rounding to 16 bits among them.
+    #[test]
+    fn a_heads_floats_are_held_to_a_part_of_a_rounding_to_sixteen_bits() {
+        let sums = some();
+        // (off by some units of the last bit of a float, up as often as down)
+        let near = |units: i32| -> Vec<f64> {
+            let off = |i: usize| (i as i32 % (2 * units + 1) - units) as f64 * 2f64.powi(-24);
+            sums.iter().enumerate().map(|(i, &s)| (s * (1.0 + off(i))) as f32 as f64).collect()
+        };
+        let of = |y: &[f64], was: Option<&[f64]>| {
+            let mut t = Tally { head: true, ..Tally::default() };
+            t.add(y, was, &sums);
+            t
+        };
+        let (a, b) = (near(3), near(7));
+        for (y, was) in [(&a, None), (&b, None), (&a, Some(&b[..])), (&b, Some(&a[..]))] {
+            assert!(of(y, was).past(was.is_some()).is_none(), "{:?}", of(y, was));
+        }
+        let rounded: Vec<f64> = sums.iter().map(|&s| wide(round(s))).collect();
+        let mut faults = vec![("rounded", rounded), ("broken", a.clone())];
+        faults[1].1[7] = f64::NAN;
+        for how in ["cut", "gain", "turned"] {
+            let mut v = a.clone();
+            plant(how, 100, true, &mut v, &sums).unwrap();
+            faults.push((how, v));
+        }
+        for (how, v) in &faults {
+            assert!(of(v, None).past(false).is_some() && of(v, Some(&a)).past(true).is_some(), "{how}");
+        }
+        // (one that leans by a hundred thousandth of the sums is past the bound of the other products' too)
+        let less: Vec<f64> = sums.iter().map(|&s| (s * (1.0 - 1e-5)) as f32 as f64).collect();
+        assert!(of(&less, Some(&a)).past(true).is_some_and(|w| w.contains("along the sums")), "{:?}", of(&less, Some(&a)).past(true));
     }
 
     #[test]
@@ -600,6 +688,7 @@ mod tests {
         assert_eq!((in_a_row("fold_gemm_int4h_1", 228, up), in_a_row("fold_gemm_int4_4", 228, down)), (Some(480), Some(512)));
         assert_eq!((in_a_row("skinnyx4h", 480, up), in_a_row("skinnyt6o4", 60, down)), (Some(480), Some(1920)));
         assert_eq!((in_a_row("rowtile1wl4h", 114, up), in_a_row("rowtile3l4", 114, down)), (Some(1920), Some(32 * 64)));
+        assert_eq!(in_a_row("rowtile1wl4h", 114, (30_720, 3840, 48)), Some(1920));
         assert_eq!((in_a_row("steprowsl4h", 114, up), in_a_row("steprowsl4", 114, down)), (Some(2048), Some(64 * 32)));
         assert_eq!((in_a_row("rowtile1wl4", 114, (26_624, 6656, 16)), in_a_row("skinnyx4", 416, (26_624, 6656, 16))), (Some(2048), Some(832)));
         assert_eq!((in_a_row("manyrows176l4", 114, (3840, 15_360, 176)), in_a_row("another", 1, up)), (Some(2048), None));
@@ -617,12 +706,16 @@ mod tests {
             m: 2,
             x: vec![i as u16; 6],
             y: vec![7; 4],
+            floats: Vec::new(),
             kernels: vec![("one".into(), 114), ("two".into(), i)],
             zeros: 90,
         };
+        // (and the head's, of floats)
+        let head = Held { name: "lm_head.weight".into(), y: Vec::new(), floats: vec![0.25, -1.5e-9, 3.0, 4.0], ..h(3) };
+        assert_eq!((h(1).head(), head.head(), values(&head, &[1]), values(&h(1), &[0])), (false, true, vec![3.0, 4.0], vec![wide(7); 2]));
         let f = std::env::temp_dir().join(format!("glyd-sums-test-{}", std::process::id()));
-        write_held(&f, &[h(1), h(2)], &[vec![0.5; 4]]).unwrap();
-        assert_eq!(read_held(&f).unwrap(), [(h(1), vec![0.5; 4]), (h(2), vec![])]);
+        write_held(&f, &[h(1), h(2), head.clone()], &[vec![0.5; 4]]).unwrap();
+        assert_eq!(read_held(&f).unwrap(), [(h(1), vec![0.5; 4]), (h(2), vec![]), (head, vec![])]);
         let all = std::fs::read(&f).unwrap();
         std::fs::write(&f, &all[..all.len() - 1]).unwrap();
         assert!(read_held(&f).is_err());
