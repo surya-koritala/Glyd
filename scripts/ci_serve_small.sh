@@ -87,8 +87,9 @@ for c in "$@"; do
         # (the second start of a model with a head runs without it)
         plain=()
         [ "${#head[@]}" = 0 ] || [ "$start" = 1 ] || plain=(--no-draft)
-        # (a server weighs a copy back from the computer's memory against running the prompt again; the conversations below are there for the copies, so every one is taken)
-        GLYD_ENGINE_KV_HOST_BACK=1 "$E" serve "$tmp/$c:$level" --port "$PORT" --ctx "$ctx" --users "$users" ${plain[@]+"${plain[@]}"} > "$log" 2>&1 &
+        # (a server weighs a copy back from the computer's memory against running the prompt again; the conversations below are there for the copies, so every one is taken;
+        # and it says how many came back only where its callers are one user)
+        GLYD_ENGINE_KV_HOST_BACK=1 GLYD_ENGINE_CACHED_USAGE=1 "$E" serve "$tmp/$c:$level" --port "$PORT" --ctx "$ctx" --users "$users" ${plain[@]+"${plain[@]}"} > "$log" 2>&1 &
         server=$!
         up=0
         for _ in $(seq 1 150); do
