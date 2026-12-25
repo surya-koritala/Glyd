@@ -459,7 +459,7 @@ pub struct HeadPace {
     seen: [(f32, f32); DEPTHS + 1],
     /// The host's part of a round whose rows the head reads: the steps it stands for, and its mean time.
     host: (f32, f32),
-    /// All of a sequence's guesses come of one pass (`HeadPace::of_blocks`).
+    /// All of a sequence's guesses come of one pass (`HeadPace::by_passes`).
     one: bool,
     /// A check's own times, which no step changes.
     #[cfg(any(test, feature = "dev"))]

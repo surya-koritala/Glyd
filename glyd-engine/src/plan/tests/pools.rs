@@ -833,6 +833,39 @@ fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
     assert!(said.contains(" google/gemma-4-12B-it-qat-assistant,"), "{said}");
 }
 
+/// A block draft model of its own checkpoint is planned as a draft head is where it guesses for every user of a server (`dynamic::follows_in`): its keys and values in the pools of each, and places
+/// for a whole block of guesses of as many users as a step has rows for. `run`, and a server of exact replies for one user, hold it for their one sequence; such a server of more leaves it out and says so.
+#[cfg(feature = "dev")]
+#[test]
+fn a_block_draft_model_is_planned_for_every_user() {
+    let dir = std::env::temp_dir().join(format!("glyd-plan-blocks-{}", std::process::id()));
+    crate::logits::muse_glimmer_random(&dir).unwrap();
+    crate::logits::plain_block_drafter_random(&dir, &dir.join("drafter")).unwrap();
+    let (m, own) = (format!("{}:wren", dir.display()), dir.join("drafter").display().to_string());
+    let of = |words: &[&str]| {
+        let a = args(&[words, &["--draft", &own, "--machine", "h100", "--context", "256"][..]].concat());
+        let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+        let left = crate::cli::draft_left(&a, &dir, &p.head);
+        (p, left)
+    };
+    for (users, n) in [("1", 1), ("4", 4), ("16", 16)] {
+        let (p, left) = of(&["serve", &m, "--users", users]);
+        let h = *p.head.held().unwrap_or_else(|| panic!("{users} users: {p:?}"));
+        assert_eq!((h.block, h.guesses, h.places, h.place, p.draft, left), (true, 15, head_places(n, 64, 15), 0, 0, None), "{users} users");
+        let few = *of(&["serve", &m, "--users", users, "--draft-tokens", "2"]).0.head.held().unwrap();
+        assert_eq!((few.guesses, few.places), (2, head_places(n, 64, 2)), "{users} users, two guesses");
+        let plain = of(&["serve", &m, "--users", users, "--no-draft"]).0;
+        assert!(plain.head == Head::None && plain.kv < p.kv, "{users} users: {} bytes of keys and values with it, {} without", p.kv, plain.kv);
+    }
+    let alone = of(&["run", &m]);
+    assert!(alone.0.draft > 0 && alone.0.head == Head::None && alone.1.is_none(), "{alone:?}");
+    let exact = |users: &str| of(&["serve", &m, "--users", users, "--exact-replies"]);
+    let (one, four) = (exact("1"), exact("4"));
+    assert!(one.0.draft > 0 && one.1.is_none(), "{one:?}");
+    assert!(four.0.draft == 0 && four.0.head.held().is_none() && four.1.is_some_and(|s| s.contains("for 4 users")), "{:?}", four.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The room of a round of guesses (`dynamic::guess_room`), which a model with recurrent states needs once for the whole engine: in the plan's work, the same whatever the users, and none where
 /// guessing is turned off or the model's own draft head follows the sequences, whose guesses need places and no round. It takes little of what a reply needs more (`guessed_or_plain`): on a card that the plan fills, the level and the context stay what they are without it, and the
 /// room comes out of what the plan keeps free.
