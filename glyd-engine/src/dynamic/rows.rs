@@ -3235,10 +3235,8 @@ impl Dyn {
         let guesses = match &self.lookup {
             // (guesses checked in one sequence's verify pass)
             _ if follows && !super::rides(&self.big.d) => Some(Guesses::Alone),
-            // (where such a step's rows are each their own pass's, or no step's are)
-            _ if follows => {
-                Some(Guesses::ByHead { beside: self.head_beside(users), most: if self.rows_exact() { self.exact_rows_most() } else { usize::MAX } })
-            }
+            // (as many as `draft_rows` lets a step have, by the one rule: a head with fewer rows than places is served and guesses nothing with many users)
+            _ if follows => Some(Guesses::ByHead { beside: self.head_beside(users), most: guessed_rows(true, self.has_experts(), self.exact_rows_most()) }),
             d => d.as_ref().map(|d| if d.looks_up().is_some() { Guesses::of(&self.big.d, self.exact_rows_most()) } else { Guesses::Alone }),
         };
         let head = step_rows(users, guesses).min(self.chunk.min(64));
@@ -3465,15 +3463,25 @@ fn drafted_rows(most: usize) -> usize {
     N.get_or_init(|| crate::tune!("GLYD_ENGINE_DRAFT_ROWS").and_then(|v| v.parse().ok())).unwrap_or(most)
 }
 
+/// The most rows of a step in which guesses ride, by who guesses (`followed`: the model's own draft head) and whether the description has experts: `exact`, those that keep their bits
+/// (`Dyn::exact_rows_most`); all there is room for with a head beside experts, whether such a model's steps of `exact` rows keep their bits or not. The rows a server makes room for and those a step
+/// takes go by this both. (Where every reply is held to the bits of the reply alone no head follows the steps: `Dyn::head_follows`.)
+fn guessed_rows(followed: bool, experts: bool, exact: usize) -> usize {
+    if followed && experts {
+        usize::MAX
+    } else {
+        exact
+    }
+}
+
 /// The most rows a step of `rows` sequences that decode has with their guesses, where the head has room for `head`; `prompt`: it reads a prompt's chunk too. `followed`: the model's own draft head makes the
 /// guesses; `experts`, `rewinds`: the description has experts, or states that a round of `draft` goes back in; `exact`: `Dyn::exact_rows_most`.
 /// One sequence alone drafts by itself where it can (`draft`), but no head that follows the steps does: its guesses have only the step's rows to run in, one sequence's too. And beside experts such a head
 /// has all the room there is: past `exact` rows a reply may part from the one with no guesses where two tokens are nearly as likely, as it may beside as many other requests.
 fn rows_with_guesses((rows, prompt): (usize, bool), head: usize, followed: bool, experts: bool, rewinds: bool, exact: usize) -> usize {
     match (prompt, rows) {
-        _ if followed && experts => head,
         (false, 1) if !followed && (experts || rewinds) => 0,
-        (false, n) if n <= exact => head.min(drafted_rows(exact)),
+        (false, n) if n <= exact => head.min(drafted_rows(guessed_rows(followed, experts, exact))),
         _ => head,
     }
 }
@@ -5654,6 +5662,12 @@ mod step_room_tests {
         let head = |users: usize, most| step_rows(users, Some(Guesses::ByHead { most, beside: crate::plan::head_places(users) }));
         assert_eq!([1, 4, 8, 16, 32].map(|u| head(u, usize::MAX)), [4, 16, 24, 32, 64]);
         assert_eq!([1, 8, 32].map(|u| head(u, 16)), [4, 16, 32]);
+        // (as a server makes them, and what a step of all its users has of them for guesses: beside experts a row for every place the plan keeps, at any number of users)
+        let guesses = |users: usize, experts| {
+            rows_with_guesses((users, false), head(users, guessed_rows(true, experts, EXACT_ROWS)), true, experts, true, EXACT_ROWS) - users
+        };
+        assert_eq!([1, 4, 8, 16, 32].map(|u| guesses(u, true)), [1, 4, 8, 16, 32].map(crate::plan::head_places));
+        assert_eq!([1, 4, 8, 16].map(|u| guesses(u, false)), [3, 12, 8, 0]);
     }
 }
 

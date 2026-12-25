@@ -892,7 +892,17 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         }
     }
     let bits = e.exact_rows_most();
+    let (places, experts) = (if headed { e.head_beside(users) } else { 0 }, e.has_experts());
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+    if headed && !step.head_alone() {
+        // (a head beside experts has a row for every guess the plan keeps a place for, in a step of all the users too; else within the rows that keep their bits)
+        let (rows, due) = (step.draft_rows(users, false).saturating_sub(users), if experts { places } else { places.min(bits.saturating_sub(users)) });
+        fails += (rows != due) as usize;
+        println!(
+            "{} {case}: a step of all {users} users has rows for {rows} guesses, where {due} are due and places are kept for {places}",
+            if rows == due { "PASS" } else { "FAIL" }
+        );
+    }
     let rides = headed || crate::sched::ModelStep::rides(&step).is_some();
     // (the replies at once are held where every row of their steps has the bits of its own pass, those of the guesses among them: a draft head beside experts may have more rows than that,
     // `draft_rows`. One reply alone never has: a row and its guesses are few)
@@ -980,7 +990,12 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
             fails += compare(g, &format!("alone, {by}, against no guess"), &own[0], &bare[g][0], if own_bits { usize::MAX } else { 1 });
             fails += compare(g, &format!("at once, {by}, against no guess"), &own[1], &bare[g][1], held);
             let before = s.stats.drafts;
-            s.knowing(asks[g].iter().zip(&bare[g][1]).map(|(a, r)| a.0.iter().chain(r).copied().collect()).collect());
+            // (from the replies one at a time too: at once in more rows than keep their bits a random model's draws may part at their first token, and no guess of such a reply is then kept)
+            let texts = |from: &[Vec<u32>]| asks[g].iter().zip(from).map(|(a, r)| a.0.iter().chain(r).copied().collect()).collect();
+            s.knowing(texts(&bare[g][0]));
+            let told = asks[g].iter().map(|a| Ok(replies_of(&mut s, std::slice::from_ref(a), 0, 0)?.remove(0))).collect::<Result<Vec<_>>>()?;
+            fails += compare(g, &format!("alone, {by}, most guesses kept, against no guess"), &told, &bare[g][0], if own_bits { usize::MAX } else { 1 });
+            s.knowing(texts(&bare[g][1]));
             let told = replies_of(&mut s, &asks[g], 0, 0)?;
             s.knowing(Vec::new());
             fails += compare(g, &format!("at once, {by}, most guesses kept, against no guess"), &told, &bare[g][1], held);
@@ -1077,6 +1092,8 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let mut kept = Vec::new();
         let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
         let mut s = Sched::new(step, slots).keeping(true);
+        // (every guess run, whatever the steps took: replies with none can have a draft head found slower than plain steps, which are then launched ahead with no guesses in them)
+        s.heads_most(Some(usize::MAX));
         for (salt, reply) in [(1u64, &undrafted), (2, &greedy)] {
             let got = ask(&mut s, &few, &Reply { max_new: 2 * BOUNDARY, ..reply.clone() }, 0, salt)?;
             // (the second run guesses from the first's replies, so that states are kept after drafts that were the model's own and gone back to after those that were not)

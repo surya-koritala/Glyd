@@ -2974,7 +2974,7 @@ impl LoadPlan {
             Head::Held(h) => {
                 s += &format!("; its draft head ({})", gb(h.bytes));
                 if h.place > 0 {
-                    s += &format!(", with room for {} guesses a step ({} of the cache)", h.places, gb(h.places as u64 * h.place));
+                    s += &format!(", with places for up to {} guesses a step ({} of the cache)", h.places, gb(h.places as u64 * h.place));
                 }
                 if let Some(ctx) = h.instead_of {
                     s += &format!(
@@ -6905,7 +6905,7 @@ pub mod sizing {
         /// Its keys' and values' block 0 in the pools (`block_zero`), taken once: a row of a ring of compressed entries stands for several tokens.
         pub zero: u64,
         /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
-        /// they save (measured on an L40S for 16 users: 0.87 times the tokens a second of plain steps with places for 8 guesses, 1.17 times with 16, where a dense model makes 1.21 and 1.39 times).
+        /// they save, where a dense model gains by them too.
         pub experts: bool,
     }
 
