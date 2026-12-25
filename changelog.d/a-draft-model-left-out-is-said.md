@@ -1,2 +1,2 @@
-- A server of several users says at its start that it does not load the draft model that comes with the model (Gemma 4's), and that `--users 1` loads it. The guide said that such a server runs one request at a time: it leaves the draft model out, as it did before.
+- A server of more than 16 users says at its start that it does not load the draft model that comes with the model (Gemma 4's), and how many users have it. The guide said that a server with such a draft model runs one request at a time: it does not.
 - The line that names the draft model a reply is drafted with names its repo: it was made from the pack's own shorter name, and no such repo is there.
