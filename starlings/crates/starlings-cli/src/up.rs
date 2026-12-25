@@ -5294,7 +5294,12 @@ impl Joined {
         println!("Loading layers {start}..{end}...");
         let turned = || self.turned(saved.revision);
         let mut failed = None;
+        let (mut unanswered, mut look) = (Unanswered::default(), Instant::now() + HEALTH_EVERY);
         wait(stop, Duration::from_secs(900), "loading", || {
+            if Instant::now() >= look {
+                unanswered.look(&cli(worker, &["cluster", "status"]), self.at(saved));
+                look = Instant::now() + HEALTH_EVERY;
+            }
             turned()
                 || stage_ready(worker).unwrap_or_else(|e| {
                     failed = Some(e);
@@ -5313,6 +5318,35 @@ impl Joined {
         }
         self.wait(saved, saved.revision, daemons, stop)
     }
+    /// Where the coordinator is asked.
+    fn at(&self, saved: &SavedJoin) -> IpAddr {
+        saved.coordinator(self.first).ip()
+    }
+}
+
+/// Says once that the coordinator is there and closes every connection without a word. The one
+/// that does so in earnest runs another release, and an older one cannot say it.
+#[derive(Default)]
+struct Unanswered(bool);
+impl Unanswered {
+    fn look(&mut self, status: &Result<String>, at: IpAddr) {
+        if let Some(words) = self.words(status, at) {
+            println!("{words}");
+        }
+    }
+    fn words(&mut self, status: &Result<String>, at: IpAddr) -> Option<String> {
+        let status = status.as_ref().ok()?;
+        let before = std::mem::replace(&mut self.0, status.contains(" unanswered=yes"));
+        (self.0 && !before).then(|| {
+            format!(
+                "NOT ANSWERED: the machine that coordinates the cluster, at {at}, closes each \
+                 connection without a word. It probably runs another release of Glyd than this \
+                 machine's {}, an older one if its own screen does not say so: install the same on \
+                 both. This machine goes on asking.",
+                crate::app::release()
+            )
+        })
+    }
 }
 
 /// How a machine goes on whose address has changed, or its coordinator's: looked at between the
@@ -5323,6 +5357,7 @@ struct Seeks {
     away: u32,
     /// Since when the coordinator is not heard.
     silent: Option<Instant>,
+    unanswered: Unanswered,
     networks: Option<nearby::Look>,
     tries: Tries,
 }
@@ -5366,7 +5401,9 @@ impl Seeks {
         {
             return Some(Went::Moved(host));
         }
-        if hears(&cli(&joined.worker, &["cluster", "status"])) {
+        let status = cli(&joined.worker, &["cluster", "status"]);
+        self.unanswered.look(&status, joined.at(saved));
+        if hears(&status) {
             (self.silent, self.networks) = (None, None);
             return None;
         }
@@ -5428,6 +5465,30 @@ mod tests {
         let elsewhere = "10.0.0.9:9741".parse().unwrap();
         saved.found(elsewhere);
         assert_eq!(saved.asked(first), [elsewhere]);
+    }
+    /// The screen names the coordinator that gives no answer once, and again after it gave one.
+    #[test]
+    fn a_coordinator_that_gives_no_word_is_named_once() {
+        let mut unanswered = super::Unanswered::default();
+        let at = "10.0.0.4".parse().unwrap();
+        let mut says = |end: &str| {
+            let status =
+                format!("STATUS: role=worker registry=offline epoch=3{end} admission=open");
+            unanswered.words(&Ok(status), at)
+        };
+        assert_eq!(says(""), None);
+        let said = says(" unanswered=yes").unwrap();
+        for part in [
+            "10.0.0.4",
+            crate::app::release(),
+            "install the same on both",
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+        assert_eq!(says(" unanswered=yes"), None);
+        assert_eq!(says(""), None);
+        assert!(says(" unanswered=yes").is_some());
+        assert_eq!(unanswered.words(&Err("no answer".into()), at), None);
     }
     /// Whoever announces what they like has one address asked in a look, and each once a minute;
     /// where the coordinator is asked for anyway is not one of them.

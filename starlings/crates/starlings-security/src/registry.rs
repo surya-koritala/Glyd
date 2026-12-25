@@ -145,6 +145,59 @@ struct Heartbeat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release: Option<String>,
 }
+/// All that is read of a removed machine's heartbeat: which one its answer is for. Its numbers, its
+/// word, its sample and where it says it is are not looked at.
+#[derive(Deserialize)]
+struct FromRemoved {
+    boot_id: Uuid,
+    sequence: Decimal,
+}
+impl From<FromRemoved> for Heartbeat {
+    /// (at boot 0, which no registry takes)
+    fn from(said: FromRemoved) -> Self {
+        Self {
+            version: Version,
+            boot: Decimal(0),
+            boot_id: said.boot_id,
+            sequence: said.sequence,
+            epoch: AuthorityEpoch {
+                number: Decimal(0),
+                incarnation: Uuid::nil(),
+            },
+            proof: None,
+            draining: false,
+            again: false,
+            sample: None,
+            keep_alive: false,
+            notice: None,
+            silent_ms: None,
+            copy: None,
+            vote: None,
+            at: None,
+            release: None,
+        }
+    }
+}
+fn removed(database: &Connection, node: NodeId) -> Result<bool> {
+    Ok(database.query_row(
+        "SELECT EXISTS(SELECT 1 FROM revoked WHERE node=?1)",
+        [node.to_string()],
+        |r| r.get(0),
+    )?)
+}
+/// The next heartbeat of `node` on `stream`. Whether it was removed is known before a byte of it
+/// is read.
+fn heard_of(
+    access: &crate::authorization::Access,
+    node: NodeId,
+    stream: &mut transport::Wire,
+) -> Result<Heartbeat> {
+    let removed = removed(&access.lock()?.database, node)?;
+    match removed {
+        true => receive::<FromRemoved>(stream).map(Heartbeat::from),
+        false => receive(stream),
+    }
+}
 /// A copy of the coordinator that follows its answer, as `bytes` bytes (#582).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -936,8 +989,8 @@ impl EnrollmentReader {
             return Err(Error::Denied);
         }
         // A revoked current certificate may receive only its own revocation tombstone.
-        let request =
-            receive(&mut stream).inspect_err(|e| crate::registry_failure("server_frame", e))?;
+        let request = heard_of(&self.access, member.node, &mut stream)
+            .inspect_err(|e| crate::registry_failure("server_frame", e))?;
         asked_by_the_system(&stream.socket()?)?;
         Ok(RegistryRequest::Heartbeat(Box::new(PendingHeartbeat {
             permit: None,
@@ -1019,7 +1072,7 @@ impl PendingHeartbeat {
             }
         }
         self.stream.set_deadline(Instant::now() + EXCHANGE_TIME);
-        self.request = receive(&mut self.stream)?;
+        self.request = heard_of(&self.access, self.member.node, &mut self.stream)?;
         self.received = Instant::now();
         Ok(Some(self))
     }
@@ -1069,11 +1122,7 @@ impl PendingHeartbeat {
         let reply = {
             let mut state = reply_step(trace, "policy_lock", || self.access.lock())?;
             let (revoked, epoch) = reply_step(trace, "policy_read", || {
-                let revoked: bool = state.database.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM revoked WHERE node=?1)",
-                    [self.member.node.to_string()],
-                    |r| r.get(0),
-                )?;
+                let revoked = removed(&state.database, self.member.node)?;
                 let epoch = state.registry.as_ref().ok_or(Error::Denied)?.epoch;
                 Ok((revoked, epoch))
             })?;
@@ -1215,7 +1264,12 @@ pub(crate) struct FenceState {
     draining: bool,
     again: bool,
     routes: Vec<(RouteSummary, Option<Observed>)>,
+    /// So many heartbeats in a row a coordinator that proved its key closed the connection on
+    /// without an answer.
+    unanswered: u32,
 }
+/// So many are no accident (a coordinator that starts again ends one).
+const TURNED_AWAY: u32 = 3;
 impl FenceState {
     pub(crate) fn status(&self) -> (AuthorityEpoch, NodeStatus) {
         (
@@ -1287,6 +1341,11 @@ impl RegistryFence {
     pub fn coordinators(&self) -> Result<Vec<std::net::IpAddr>> {
         let state = self.lock()?;
         Ok(state.routes.iter().map(|r| r.0.destination.ip()).collect())
+    }
+    /// Whether the coordinator is there and gives this machine no answer, however often it is
+    /// asked. One of another release does so: it cannot read what this one says, or refuses it.
+    pub fn turned_away(&self) -> Result<bool> {
+        Ok(self.lock()?.unanswered >= TURNED_AWAY)
     }
     pub fn topology(&self) -> Result<Vec<RouteSummary>> {
         self.topology_using(crate::network::selected_interface)
@@ -1415,6 +1474,7 @@ impl RegistryClient {
             draining: false,
             again: false,
             routes: Vec::new(),
+            unanswered: 0,
         })));
         Ok(Self {
             directory,
@@ -1610,7 +1670,17 @@ impl RegistryClient {
         *local = Some(stream.local_addr()?);
         send(&mut stream, &request)
             .inspect_err(|e| crate::registry_failure("client_frame_send", e))?;
-        let reply: HeartbeatReply = receive(&mut stream)
+        let reply: Option<HeartbeatReply> = crate::receive_any(&mut stream)
+            .inspect_err(|e| crate::registry_failure("client_frame_receive", e))?;
+        {
+            let mut fence = self.fence.lock()?;
+            fence.unanswered = match reply {
+                Some(_) => 0,
+                None => fence.unanswered.saturating_add(1),
+            };
+        }
+        let reply = reply
+            .ok_or(Error::Transport)
             .inspect_err(|e| crate::registry_failure("client_frame_receive", e))?;
         if let Some(offer) = reply.offer {
             if reply.boot_id != self.boot_id || reply.sequence.0 != self.sequence {
@@ -1801,6 +1871,7 @@ impl RegistryFence {
             draining: false,
             again: false,
             routes: Vec::new(),
+            unanswered: 0,
         })))
     }
     pub(crate) fn test_transition(&self, reason: &str) {
@@ -1990,6 +2061,155 @@ mod tests {
         }
         assert_eq!(says(&worker, later, ran, false), Err(Error::Denied));
         assert_eq!(authority.standing().unwrap().0, crate::Standing::Superseded);
+    }
+    /// A machine that was taken out may still know the key of the numbers. At the coordinator and
+    /// at a standby, the two that are told a number, it hears that it was taken out, and nothing
+    /// that it says is looked at: no number, with its proof or not, nor whether it is one at all.
+    #[test]
+    fn nothing_that_a_removed_machine_says_is_read() {
+        let (_temp, path, mut authority, files) = setup();
+        let [here, second, gone, later] = ["here", "second", "gone", "later"]
+            .map(|name| enrolled(&mut authority, &files, Role::Worker, name));
+        authority.start_registry().unwrap();
+        // (it was a standby: it holds a copy and the key in it)
+        authority
+            .name_standbys(here.node(), &[second.node(), gone.node()])
+            .unwrap();
+        let own = authority.registry_epoch().unwrap();
+        let key = crate::standby::key(&authority.directory).unwrap();
+        authority.revoke(gone.node()).unwrap();
+        let copy = authority.access.lock().unwrap().copy(second.node());
+        let copy = crate::standby::Copy::read(&copy.unwrap()).unwrap();
+        let root = path.parent().unwrap().join("standby");
+        let standby = Authority::create_from(&root, &copy).unwrap();
+        standby.stand_by().unwrap();
+
+        // (above what the standby offers by itself)
+        let number = own.number.0 + (5 << 32);
+        let proved = {
+            let mut said = request(AuthorityEpoch {
+                number: Decimal(number),
+                incarnation: Uuid::new_v4(),
+            });
+            (said.boot, said.proof) = (Decimal(9), Some(key.proof(As::Epoch, number)));
+            serde_json::to_value(said).unwrap()
+        };
+        let none = {
+            let mut said = proved.clone();
+            said["epoch"]["number"] = "no number".into();
+            said
+        };
+        let mut plain = request(own);
+        plain.boot = Decimal(9);
+        let plain = serde_json::to_value(plain).unwrap();
+        let connect = |to: &Authority, from: &Identity, listener: &PeerListener| {
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (trust, member) = (to.trust().unwrap(), &to.identity.member);
+            transport::client(socket, &trust, member, Some(from), ALPN).unwrap()
+        };
+        let bind = || {
+            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap()
+        };
+        let heard = |listener: &PeerListener, reader| match listener.accept()?.registry(reader)? {
+            RegistryRequest::Heartbeat(pending) => Ok(pending),
+            _ => panic!("wrong ALPN"),
+        };
+        let says = |to: &Authority, from: &Identity, said: &serde_json::Value| {
+            let (listener, reader) = (bind(), to.enrollment_reader().unwrap());
+            thread::scope(|s| {
+                let server = s.spawn(|| heard(&listener, reader).and_then(|p| p.respond()));
+                let mut wire = connect(to, from, &listener);
+                send(&mut wire, said).unwrap();
+                let reply = receive::<HeartbeatReply>(&mut wire).ok();
+                assert_eq!(server.join().unwrap().is_ok(), reply.is_some());
+                reply
+            })
+        };
+        let offered = |said| says(&standby, &here, said)?.offer.map(|o| o.next.number.0);
+        let before = offered(&plain).unwrap();
+        assert!(before < number);
+        for to in [&authority, &standby] {
+            for said in [&proved, &none] {
+                let reply = says(to, &gone, said).expect("it is told");
+                assert_eq!(reply.status, NodeStatus::Revoked, "{said}");
+                assert!(reply.offer.is_none() && reply.proof.is_none(), "{said}");
+            }
+            assert!(says(to, &here, &none).is_none(), "a member's is read whole");
+        }
+        assert_eq!(offered(&plain), Some(before));
+        assert_eq!(authority.registry_epoch().unwrap(), own);
+        assert_eq!(authority.standing().unwrap().0, crate::Standing::Acting);
+
+        // The same on a connection that was open when the machine was taken out.
+        let (listener, reader) = (bind(), authority.enrollment_reader().unwrap());
+        thread::scope(|s| {
+            let server = s.spawn(|| {
+                let next = heard(&listener, reader)?.respond_next()?;
+                next.expect("it stays connected").respond_next()
+            });
+            let mut wire = connect(&authority, &later, &listener);
+            let mut said = plain.clone();
+            said["keep_alive"] = true.into();
+            send(&mut wire, &said).unwrap();
+            let reply: HeartbeatReply = receive(&mut wire).unwrap();
+            assert_ne!(reply.status, NodeStatus::Revoked);
+            authority.revoke(later.node()).unwrap();
+            send(&mut wire, &none).unwrap();
+            let reply: HeartbeatReply = receive(&mut wire).unwrap();
+            assert_eq!(reply.status, NodeStatus::Revoked);
+            assert!(server.join().unwrap().unwrap().is_none());
+        });
+
+        // (what the others say with the same words does count)
+        assert!(offered(&proved).unwrap() > number);
+        assert!(says(&authority, &here, &proved).is_none());
+        assert_eq!(authority.standing().unwrap().0, crate::Standing::Superseded);
+    }
+    /// A coordinator that is there and gives no answer is told from one that is not there; one
+    /// answer is enough to forget it.
+    #[test]
+    fn a_coordinator_that_never_answers_is_known_to_be_there() {
+        let (_temp, path, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, Role::Worker, "member");
+        let listener =
+            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
+        let at = listener.local_addr().unwrap();
+        authority
+            .invite(&files, "pin.json", at, Role::Worker)
+            .unwrap();
+        let invite = Invitation::load(&files, "pin.json").unwrap();
+        let device = path.parent().unwrap().join("device");
+        let mut client = RegistryClient::open(&device, worker, invite).unwrap();
+        authority.start_registry().unwrap();
+        authority.runs("0.44.0").unwrap();
+        let asks = |client: &mut RegistryClient| {
+            let reader = authority.enrollment_reader().unwrap();
+            thread::scope(|s| {
+                let server = s.spawn(|| match listener.accept().unwrap().registry(reader) {
+                    Ok(RegistryRequest::Heartbeat(pending)) => pending.respond(),
+                    _ => panic!("no heartbeat"),
+                });
+                let said = client.heartbeat(None);
+                assert_eq!(server.join().unwrap().is_ok(), said.is_ok());
+            });
+            client.fence().turned_away().unwrap()
+        };
+        assert_eq!([(); 3].map(|()| asks(&mut client)), [false, false, true]);
+        client.runs("0.44.0");
+        assert!(!asks(&mut client), "one answer");
+        client.runs("0.43.0");
+        assert_eq!([(); 2].map(|()| asks(&mut client)), [false; 2]);
+        // (nobody there says nothing of it, however often it is asked)
+        let nobody = TcpListener::bind("127.0.0.1:0").unwrap();
+        let nowhere = nobody.local_addr().unwrap();
+        drop(nobody);
+        client.configure_routes(vec![nowhere], None).unwrap();
+        for _ in 0..4 {
+            assert!(client.heartbeat(None).is_err());
+            assert!(!client.fence().turned_away().unwrap());
+        }
+        client.configure_routes(vec![at], None).unwrap();
+        assert!(asks(&mut client));
     }
     #[test]
     fn reply_phase_output_is_opt_in_bounded_redacted_and_preserves_results() {

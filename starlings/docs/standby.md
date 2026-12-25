@@ -73,6 +73,10 @@ The coordinator numbers what it gives its standbys, and tells every machine the 
 has confirmed. A standby with an older copy is given no word by a machine that knows of a newer one. A
 machine that was revoked therefore does not come back with a takeover.
 
+A machine that was revoked is told so when it asks a coordinator or a standby, and nothing else that it
+says is read. A standby knows of it from the copy that has it: until that has arrived, the machine is
+heard there as before.
+
 The standby then plans the cluster again over the machines that answer it, as
 [a lost machine](daemon-pipeline.md#a-machine-lost-and-one-that-is-back) is planned without, and serves
 the API on its own `127.0.0.1:9750` with the same tokens. The web UI has a new link. The machines need

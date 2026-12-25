@@ -481,8 +481,15 @@ impl Runtime {
                     )
                 } else if let Some(fence) = &self.fence {
                     let (epoch, status) = fence.status().map_err(security)?;
+                    let turned_away = fence.turned_away().map_err(security)?;
                     (
-                        format!("{:?} epoch={}", status, epoch.number.0).to_lowercase(),
+                        format!(
+                            "{:?} epoch={}{}",
+                            status,
+                            epoch.number.0,
+                            if turned_away { " unanswered=yes" } else { "" }
+                        )
+                        .to_lowercase(),
                         match status {
                             starlings_security::NodeStatus::Online => "open",
                             starlings_security::NodeStatus::Draining
