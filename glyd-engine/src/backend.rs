@@ -301,10 +301,11 @@ fn untar(tar: &[u8]) -> std::result::Result<Vec<(String, &[u8])>, String> {
     Ok(v)
 }
 
-/// A package as the release's file: the manifest, the kernels and the licence.
+/// A package as the release's file: the manifest, the kernels, the licence, and NOTICE with the credits of the kernels that are written after others', which
+/// their licences ask to go along.
 fn packed(m: &Made, kernels: &[u8]) -> Vec<u8> {
     let about = format!("{}\n", serde_json::to_string_pretty(&manifest(m)).unwrap_or_default());
-    let t = tar(&[(MANIFEST, about.as_bytes()), (KERNELS, kernels), ("LICENSE", include_bytes!("../LICENSE"))]);
+    let t = tar(&[(MANIFEST, about.as_bytes()), (KERNELS, kernels), ("LICENSE", include_bytes!("../LICENSE")), ("NOTICE", include_bytes!("../../NOTICE"))]);
     let mut z = flate2::GzBuilder::new().mtime(0).write(Vec::new(), flate2::Compression::best());
     z.write_all(&t).and_then(|_| z.finish()).unwrap_or_default()
 }
@@ -1427,6 +1428,12 @@ mod tests {
         let (from, to) = (at("from"), at("to"));
         let file = packed(&table[0], b"the kernels of ada, some of them");
         assert_eq!(file, packed(&table[0], b"the kernels of ada, some of them"), "the same file for the same kernels");
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(&file[..]).read_to_end(&mut plain).unwrap();
+        let held = untar(&plain).unwrap();
+        assert_eq!(held.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), [MANIFEST, KERNELS, "LICENSE", "NOTICE"]);
+        let credits = String::from_utf8_lossy(held[3].1);
+        assert!(credits.starts_with("Glyd\n") && credits.contains("glyd-engine/kernels/"), "{credits}");
         let named = from.join(asset(&table[0]));
         std::fs::write(&named, &file).unwrap();
         assert_eq!(place_in(&table[0], std::slice::from_ref(&to)), Place::Absent);

@@ -9,7 +9,7 @@
 #   $env:GLYD_HOME         the folder to install into (default %LOCALAPPDATA%\Glyd)
 #   $env:GLYD_NO_PATH      1: leave the PATH alone
 #   -Uninstall             (or $env:GLYD_UNINSTALL = '1': a piped `irm ... | iex` takes no option) take out what this installer put in: the program, glyd-engine.exe, the engine's
-#                          licence and GPU libraries in the install folder, and the folder's entry on your user PATH. Models, the cache and the config file stay (it says where they are):
+#                          licence, credits (NOTICE-engine) and GPU libraries in the install folder, and the folder's entry on your user PATH. Models, the cache and the config file stay (it says where they are):
 #                          & ([scriptblock]::Create((irm https://getglyd.com/install.ps1))) -Uninstall
 #   $env:HTTPS_PROXY       curl.exe's own: a proxy (a company's certificate authority is the Windows certificate store's). With no network: GLYD_RELEASE_URL, a folder
 #                          (docs/guide/src/corporate-networks.md)
@@ -29,7 +29,7 @@ $Base = if ($env:GLYD_RELEASE_URL) { $env:GLYD_RELEASE_URL.TrimEnd('\', '/') } e
 # -Recurse: GLYD_HOME may be a folder that holds other programs), its entry on the user PATH, and the folder where it is then empty. What the models need stays: the Hub's
 # downloads, Glyd's cache and the config file.
 function Uninstall-Glyd {
-    $ours = 'glyd.exe', 'glyd-engine.exe', 'glyd-tray.exe', 'LICENSE-engine', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll'
+    $ours = 'glyd.exe', 'glyd-engine.exe', 'glyd-tray.exe', 'LICENSE-engine', 'NOTICE-engine', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll'
     $gone = @()
     $stuck = @()
     # (the background service first, where it is this folder's program that the task or the logon's Run key starts: left, it held glyd.exe, and the logon went on
@@ -126,6 +126,9 @@ else {
         }
         foreach ($f in 'glyd-tray.exe', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll') { if ($files -notcontains $f) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Home_ $f) } }
         Copy-Item -Force -LiteralPath (Join-Path $src 'LICENSE') (Join-Path $Home_ 'LICENSE-engine')
+        # (the credits of others' work in the program: an earlier release's zip has none, and then the one a later release left here goes)
+        if (Test-Path -LiteralPath (Join-Path $src 'NOTICE')) { Copy-Item -Force -LiteralPath (Join-Path $src 'NOTICE') (Join-Path $Home_ 'NOTICE-engine') }
+        else { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Home_ 'NOTICE-engine') }
         # glyd-engine.exe: the engine's old command line, which glyd takes the name it is started by for
         Copy-Item -Force -LiteralPath (Join-Path $Home_ 'glyd.exe') (Join-Path $Home_ 'glyd-engine.exe')
         Say "glyd $GlydVersion is installed in $Home_"
