@@ -252,6 +252,12 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
             }
             Ok(())
         }
+        "hoppercheck" => {
+            if !glyd_engine::kcheck_hopper::run(a)? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         "hbcheck" => {
             if !glyd_engine::kcheck_hb::run(a)? {
                 std::process::exit(1);

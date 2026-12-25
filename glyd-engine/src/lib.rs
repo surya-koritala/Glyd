@@ -96,6 +96,7 @@ pub mod embed;
 pub mod engine_api;
 pub mod entry;
 pub mod experts_core;
+pub mod experts_hopper;
 pub mod f8;
 #[cfg(test)]
 mod families;
@@ -136,6 +137,8 @@ pub mod kcheck35;
 #[cfg(feature = "dev")]
 pub mod kcheck_block;
 pub mod kcheck_hb;
+#[cfg(feature = "dev")]
+pub mod kcheck_hopper;
 #[cfg(feature = "dev")]
 pub mod kcheck_moe;
 #[cfg(feature = "dev")]

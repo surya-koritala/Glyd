@@ -15,6 +15,7 @@
 
 use crate::dev::{Buf, Dev};
 use crate::experts_core::{self, ExpertsCore};
+use crate::experts_hopper::{self, ExpertsHopper};
 use crate::ffi::{err, Lib, Pack, Result, Stream, Words};
 use crate::gpu_ops::GpuOps;
 use crate::kern::steps::{lists, RowKern, Rows, StepList, OUT};
@@ -951,6 +952,8 @@ pub struct MoeKern {
     logits: crate::kt::moe_logits,
     // the same bits for a pass of many tokens (`LOGITS_MANY`)
     logits_many: crate::kt::moe_logits_many,
+    // in an order of sums of its own, where a pass takes Hopper's products of many rows (`experts_hopper::many`)
+    logits_tiles: crate::kt::moe_logits_tiles,
     select: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_select8>>; 4],
     // the activations between the experts' products, and the sums added a value at a time
     rows: RowKern,
@@ -1008,6 +1011,7 @@ impl MoeKern {
         Ok(MoeKern {
             logits: dev.typed()?,
             logits_many: dev.typed()?,
+            logits_tiles: dev.typed()?,
             select: [
                 dev.by_args::<crate::kt::moe_select8>()?,
                 dev.by_args::<crate::kt::moe_select16>()?,
@@ -1046,6 +1050,9 @@ impl MoeKern {
         aligned(w, "the router's weights")?;
         if t == 0 || e == 0 {
             return Ok(());
+        }
+        if e >= 8 && h.is_multiple_of(16) && experts_hopper::many(t)? {
+            return launch!(self.logits_tiles, [(e as u32).div_ceil(32), (t as u32).div_ceil(64), 1], [128, 1, 1], smem 4 * 64 * 32 * 4, s; x, xs as i32, w, logits, t as i32, e as i32, h as i32);
         }
         if t >= LOGITS_MANY && e >= 8 && crate::experts_core::measured()? {
             return launch!(self.logits_many, [(e as u32).div_ceil(4), (t as u32).div_ceil(8), 1], [128, 1, 1], s; x, xs as i32, w, logits, t as i32, e as i32, h as i32);
@@ -2196,6 +2203,39 @@ impl MoeLayer {
         Ok(())
     }
 
+    /// (a check's) The plan of the scratch's choices and the first product alone, as `experts_products` queues them: its rows in the scratch's `a`, no activation applied but a fused one.
+    ///
+    /// # Safety
+    /// As `experts_via`.
+    #[cfg(feature = "dev")]
+    pub(crate) unsafe fn first_product(&self, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize) -> Result<()> {
+        lib.moe_way(sc.ids.ptr, (t * self.cfg.router.top_k) as i64, self.cfg.experts as i64, sc.plan.ptr, s)?;
+        match self.hopper(sc, t, None, 1)? {
+            Some(call) => sc.hopper.up(s, &call, x),
+            None => {
+                let (c, k) = (&self.cfg, self.cfg.router.top_k);
+                moe_tp(lib, &self.w.up, c.experts as i64, x, t as i64, k as i64, true, sc.plan.ptr, c.fused(), 0, 0, sc.a.ptr, t * k, sc, sc.up_ws(), s)
+            }
+        }
+    }
+
+    /// The call of `t` tokens where both its products are Hopper's own (`ExpertsHopper::choice`): a pass of many rows of a layer whose experts are all on this GPU, whole.
+    fn hopper<'a>(&'a self, sc: &'a MoeScratch, t: usize, way: Option<u64>, calls: usize) -> Result<Option<experts_hopper::Call<'a>>> {
+        use experts_hopper::Second;
+        let (c, k, whole) = (&self.cfg, self.cfg.router.top_k, |st: &ExpertStack| st.tp_rows == 0 && st.placed == 0);
+        if way.is_some() || calls > 1 || self.cache.is_some() || self.hb.is_some() || self.f8.is_some() || !whole(&self.w.up) {
+            return Ok(None);
+        }
+        let down = match &self.w.down {
+            Down::Rows(d) => Second::Rows(d),
+            // (the sum of its pairs' own rows, `rows_sum`: experts that are the identity are not in it, and it takes the workspace's room)
+            Down::Block(d) if whole(d) && c.router.zero == 0 && c.hidden.is_multiple_of(4) && sc.ws.bytes >= t * k * c.hidden * 4 => Second::Block(&d.pack),
+            Down::Block(_) => return Ok(None),
+        };
+        let shape = sc.hopper.choice(&self.w.up.pack, down, c.experts, c.fused(), t)?;
+        Ok(shape.map(|shape| experts_hopper::Call { up: &self.w.up.pack, down, shape, t, k, plan: sc.plan.ptr, tiles: &sc.tiles, a: &sc.a }))
+    }
+
     /// `experts_via` up to the second product: the plan, the first product, the activation, and the second (a block layout's, which writes y, its weighted sum; a row layout's parts, which `experts_sum` adds up). A
     /// pair whose place in `way` is -1 is in no part of this call: the experts the host computes are, for the cache, pairs with no place.
     ///
@@ -2209,6 +2249,14 @@ impl MoeLayer {
         }
         let (c, e, k, tt) = (&self.cfg, self.cfg.experts as i64, self.cfg.router.top_k as i64, t as i64);
         let pairs = t * c.router.top_k;
+        if experts_hopper::recording() {
+            let (mut xs, mut ids, mut wts) = (vec![0u16; t * c.hidden], vec![0i64; pairs], vec![0f32; pairs]);
+            crate::dev::sync_stream(s)?;
+            crate::dev::read_dev(x, &mut xs)?;
+            sc.ids.read(0, &mut ids)?;
+            sc.wts.read(0, &mut wts)?;
+            experts_hopper::keep(experts_hopper::Given { t, x: xs, ids, wts });
+        }
         if let Some(hb) = &self.hb {
             // (the experts all on the GPU: no cache's places, no waves; the parts of every pair are `experts_sum`'s, as a row layout's; a layer in the expert cache is `hb_cached`, its products and sum one call)
             if way.is_some() || calls > 1 || self.hb_cache.is_some() {
@@ -2233,8 +2281,9 @@ impl MoeLayer {
             return Ok(());
         }
         self.check_room(sc, t)?;
+        let hopper = self.hopper(sc, t, way, calls)?;
         // (the experts in one launch, the same bits, where that was measured to be the faster: `ExpertsCore::choice`)
-        if let (None, true, Down::Block(down)) = (way, calls <= 1 && self.cache.is_none() && c.router.zero == 0, &self.w.down) {
+        if let (None, None, true, Down::Block(down)) = (&hopper, way, calls <= 1 && self.cache.is_none() && c.router.zero == 0, &self.w.down) {
             let whole = [&self.w.up, down].iter().all(|st| st.tp_rows == 0 && st.placed == 0);
             let (kk, act) = (c.router.top_k, c.fused());
             let room = sc.ws.bytes >= pairs * c.hidden * 4 && sc.board.bytes >= experts_core::board_ints(t, kk, c.hidden) * 4;
@@ -2260,7 +2309,10 @@ impl MoeLayer {
         }
         self.waves_keep(lib, sc, t, calls, c.fused())?;
         lib.moe_way(way.unwrap_or(sc.ids.ptr), pairs as i64, e, sc.plan.ptr, s)?;
-        moe_tp(lib, &self.w.up, e, x, tt, k, true, sc.plan.ptr, c.fused(), 0, 0, sc.a.ptr, pairs, sc, sc.up_ws(), s)?;
+        match &hopper {
+            Some(call) => sc.hopper.up(s, call, x)?,
+            None => moe_tp(lib, &self.w.up, e, x, tt, k, true, sc.plan.ptr, c.fused(), 0, 0, sc.a.ptr, pairs, sc, sc.up_ws(), s)?,
+        }
         let rows = if c.fused() != 0 {
             sc.a.ptr
         } else if self.separate_h() {
@@ -2270,6 +2322,16 @@ impl MoeLayer {
             sc.k.act_of(s, sc.a.ptr, sc.a.ptr, sc.plan.ptr, e as usize, pairs, c.inter, &c.act)?;
             sc.a.ptr
         };
+        if let Some(call) = &hopper {
+            let from = self.rows(sc);
+            return match call.down {
+                experts_hopper::Second::Rows(_) => sc.hopper.down(s, call, from, &sc.wts, &sc.part),
+                experts_hopper::Second::Block(_) => {
+                    sc.hopper.down(s, call, from, &sc.wts, &sc.ws)?;
+                    self.rows_sum(sc, s, t, y, 0)
+                }
+            };
+        }
         match &self.w.down {
             // (the sum's pairs by their places where the store gives them in one call: a pair the host computes or leaves out, -1, is left out of it; over
             // several calls, the waves, by the router's choices: each call sums the rows of the earlier ones too)
@@ -3015,6 +3077,9 @@ pub struct MoeScratch {
     /// The experts in one launch, and the board it takes its work from (`experts_core::board_ints`)
     core: ExpertsCore,
     board: Buf,
+    /// The experts of a pass of many rows on Hopper, and the tiles they take a plan's pairs in (`experts_hopper::tile_bytes`)
+    hopper: ExpertsHopper,
+    tiles: Buf,
     /// The first products' workspace where a layer's experts are in the expert cache (`MoeLayer::cache`, a second matrix in a block layout): a call computed in waves keeps the sums of its earlier waves in `ws` (the
     /// weighted second product's rows, fp32), where a first product whose K is split over blocks (a call of few pairs: a decode step's) would write its parts.
     ws1: Option<Buf>,
@@ -3094,6 +3159,8 @@ pub struct Sizes {
     pub units: usize,
     /// the board of the experts in one launch (`experts_core::board_ints`)
     pub board: usize,
+    /// the tiles of the experts on Hopper (`experts_hopper::tile_bytes`)
+    pub tiles: usize,
     /// (twelve, experts, rows, cols, k, act, weighted) of the grouped products; (twelve, rows, cols) of the dense ones
     pub grouped: Vec<[i64; 7]>,
     pub dense: Vec<[i64; 3]>,
@@ -3147,6 +3214,9 @@ impl Sizes {
             if sh.sparse {
                 z.part = z.part.max(RowsKern::part_bytes(pairs, c.hidden));
             }
+            if !hb && !sh.f8 && !sh.out_norm && sh.slice <= 1 {
+                z.tiles = z.tiles.max(experts_hopper::tile_bytes(c.experts, pairs));
+            }
             if hb {
                 z.hb_xr = z.hb_xr.max(crate::moe_hbg::xr_bytes(max_tokens, sh.hb));
                 z.hb_part = z.hb_part.max(crate::moe_hbg::part_bytes(pairs, sh.hb));
@@ -3189,6 +3259,12 @@ impl Sizes {
 }
 
 impl MoeScratch {
+    /// Where a second product in a block layout leaves the pairs' weighted sums, a pair at its place among the rows' choices (`MoeLayer::rows_sum` adds them up).
+    #[cfg(feature = "dev")]
+    pub(crate) fn weighted(&self) -> &Buf {
+        &self.ws
+    }
+
     /// The workspace a first product takes: its own where the scratch has one (`ws1`: a layer in the expert cache), else the scratch's.
     fn up_ws(&self) -> &Buf {
         self.ws1.as_ref().unwrap_or(&self.ws)
@@ -3310,6 +3386,8 @@ impl MoeScratch {
             done: Buf::zeroed(z.units * 4)?,
             core: ExpertsCore::load()?,
             board: Buf::new(z.board.max(16))?,
+            hopper: ExpertsHopper::load(dev)?,
+            tiles: Buf::new(z.tiles.max(16))?,
             rk: RowsKern::load(dev)?,
             part: Buf::new(z.part.max(16))?,
             cpu: Buf::new(z.cpu.max(16))?,
@@ -3348,6 +3426,8 @@ impl MoeScratch {
             done: Buf::zeroed(16)?,
             core: ExpertsCore::load()?,
             board: Buf::new(16)?,
+            hopper: ExpertsHopper::load(dev)?,
+            tiles: Buf::new(16)?,
             rk: RowsKern::load(dev)?,
             part: Buf::new(16)?,
             cpu: Buf::new(max_tokens.min(CPU_TOKENS) * hidden * 4)?,
@@ -3377,6 +3457,7 @@ impl MoeScratch {
             &self.ws,
             &self.done,
             &self.board,
+            &self.tiles,
             &self.part,
             &self.cpu,
             &self.hb_xr,

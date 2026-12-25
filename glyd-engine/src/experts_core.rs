@@ -442,8 +442,11 @@ mod bench {
                 let by = |many: bool| -> Result<Vec<u32>> {
                     out.fill_async(0xFF, dev.stream)?;
                     force(Some(many));
+                    // (Hopper's own for many tokens has bits of its own: `hoppercheck` holds it)
+                    crate::experts_hopper::force(Some(false));
                     // SAFETY: live device buffers of the sizes the kernel reads and writes.
                     let ran = unsafe { kern.logits(dev.stream, x.ptr, h, w.ptr, out.ptr, t, e, h) };
+                    crate::experts_hopper::force(None);
                     force(None);
                     ran?;
                     dev.sync()?;

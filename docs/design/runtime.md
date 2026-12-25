@@ -479,7 +479,9 @@ Two details the records found that the policy keeps:
   where the engine's few-row products are the faster ones for nearly all its matrices, steps of 17 to 64 rows that all decode have one set of bits of their own, whatever their count, since
   2026-12-25: `Dyn::same_rows_most`; with exact replies those rows keep the bits of a pass of their own); in a larger one they differ by the rounding of
   bf16 values (gemma-4-12B at wren, a text's tokens: a KL of 0.002 to 0.005 from the row alone on average, at most 0.04), whether the
-  other rows are a prompt's chunk or other sequences that decode. What the other sequences hold never changes a row's bits, except where
+  other rows are a prompt's chunk or other sequences that decode. On a Hopper GPU a pass of 256 rows or more, a prompt's with the rows of the
+  replies beside it, computes a layer's experts and its router's logits by products of its own (`kernels/experts_hopper.cu`, `moe_logits_tiles`): one other set of bits, the same whatever rows share such a pass (`glyd-engine hoppercheck`); with exact
+  replies every row keeps the step products. What the other sequences hold never changes a row's bits, except where
   the host computes some experts' pairs (the expert cache's cpu, split and auto modes, the codebook cache): the host sums a pair in another
   order than the GPU, and which pairs it takes turns on the call and on the places' state, so the checks (`usercheck`, `keepcheck`,
   `roundcheck`) hold such a row to the row alone at the kind's lossless bound unless the first discrete choice the two runs made apart in its

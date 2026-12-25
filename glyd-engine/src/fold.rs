@@ -1491,7 +1491,7 @@ unsafe fn mid12_linear(u: Unpacker, w: &Pack, x: u64, m: i64, (y, wide): (u64, b
 }
 
 /// Whether this GPU takes Hopper's kernels (compute capability 9.0: the fatbin's sm_90a code; wg_device).
-fn hopper_gpu() -> Result<bool> {
+pub(crate) fn hopper_gpu() -> Result<bool> {
     Ok(current_cc()?.1 == (9, 0))
 }
 
