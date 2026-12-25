@@ -1009,6 +1009,8 @@ pub fn stats_json_of(rt: &Context) -> String {
     let experts = format!("{experts}{}", steps_field(&rt.figures));
     // a development build's figures are all of them; a release build's are the counts a user reads
     if cfg!(feature = "dev") {
+        // (what a comparison of the experts' two ways through a server reads, to know that the one launch ran: a graph's calls count once, as it is captured)
+        let experts = format!("{experts},\"experts_in_one_launch\":{}", crate::experts_core::taken());
         format!(
             "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"prefix_window_lost\":{lost},\"prefix_window_lost_tokens\":{lost_tokens},\"preemptions\":{},\"swapped\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{},\"decode_ms\":{},\"prefill_ms\":{},\"rounds_ms\":{},\"release_ms\":{},\"admit_ms\":{},\"after_ms\":{},\"before_ms\":{},\"lost_blocks\":{},\"heavy_blocks\":{},\"taken_back\":{},\"ended_for_loss\":{},\"steps_by_rows\":[{}],\"prefill_rounds\":{}{experts}}}",
             v[0], v[2], v[29], v[3], v[4], v[5], v[6], v[34], v[7] / 1_000_000, v[8] / 1_000_000, v[9] / 1_000_000, v[10] / 1_000_000, v[11] / 1_000_000, v[12] / 1_000_000, v[13] / 1_000_000, v[14], v[15], v[16], v[17], v[18..27].iter().map(u64::to_string).collect::<Vec<_>>().join(","), v[27]

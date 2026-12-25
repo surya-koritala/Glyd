@@ -20,6 +20,9 @@ const PAIRS_AN_EXPERT: usize = 172;
 /// The same on an L4: where the step products' first goes to their prompt kernel, which unpacks a weight once for 128 pairs. Up to there one launch was the faster at every count
 /// measured; past it the slower at 107 pairs an expert spread evenly, and the faster at 107 uneven ones, 128 and 171 (whole layers, 48 experts of 1280 by 512).
 const PAIRS_AN_EXPERT_L4: usize = crate::fold::MOE_PROMPT_FROM[0] as usize;
+/// The same on Hopper, as far as it was measured there (an H100 PCIe, 2026-12-25, up to 85 pairs an expert on 48 experts of 1280 by 512 and 64 on 256 of 2048 by 512), and the pairs an expert from
+/// which it is so. Below them, from 17 rows on, the step products are the faster there: a processor holds more of the small blocks they are cut into (`fold::moe_groups`) than of these.
+const PAIRS_AN_EXPERT_HOPPER: std::ops::Range<usize> = 12..crate::fold::MOE_PROMPT_FROM[0] as usize;
 /// The shared memory of a block of `Form::Many`'s launch beside its own arrays: its sums (kernels/experts.cu: `part`, 8 of 64 rows by 24 pairs, fp32).
 const MANY_SHARED: u32 = 8 * 64 * 24 * 4;
 /// The matrix rows of a unit of `Form::Many`'s second product: a layer's width is a multiple of it.
@@ -63,6 +66,12 @@ pub fn taken() -> u64 {
     TAKEN.load(Ordering::Relaxed)
 }
 
+/// What a check says where a development build was asked for one launch at every call that can take it (GLYD_ENGINE_EXPERTS_ONE=1) and no call did: a comparison of the two ways, or a list of words by the one,
+/// would have judged nothing.
+pub fn asked_and_never_ran() -> Option<&'static str> {
+    (taken() == 0 && forced() == Some(true)).then_some("GLYD_ENGINE_EXPERTS_ONE=1 asks for a layer's experts in one launch, and no call took it")
+}
+
 /// `force`'s choice, or a development build's GLYD_ENGINE_EXPERTS_ONE (0: never, 1: wherever it can run).
 fn forced() -> Option<bool> {
     match FORCE.load(Ordering::Relaxed) {
@@ -71,12 +80,14 @@ fn forced() -> Option<bool> {
     }
 }
 
-/// The pairs an expert below which a GPU of this code (`fold::gpu_code`) takes a pass of many rows in one launch; None: a class it was not measured on, which keeps the step products for
-/// few rows and many. Measured: GeForce Ada (an RTX 4080 SUPER), an L4 and an L40S.
-fn pairs_an_expert(code: i64) -> Option<usize> {
-    match code - 89 {
-        crate::fold::GEFORCE | crate::fold::L40S => Some(PAIRS_AN_EXPERT),
-        crate::fold::L4 => Some(PAIRS_AN_EXPERT_L4),
+/// The pairs an expert with which a GPU of this code (`fold::gpu_code`) takes a pass of many rows in one launch; None: a class it was not measured on, which keeps the step products for
+/// few rows and many. Measured: GeForce Ada (an RTX 4080 SUPER), an L4, an L40S and Hopper (an H100 PCIe).
+fn pairs_an_expert(code: i64) -> Option<std::ops::Range<usize>> {
+    use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4, L40S};
+    match code {
+        _ if generation(code) == HOPPER => Some(PAIRS_AN_EXPERT_HOPPER),
+        _ if [GEFORCE + ADA, L40S + ADA].contains(&code) => Some(0..PAIRS_AN_EXPERT),
+        _ if code == L4 + ADA => Some(0..PAIRS_AN_EXPERT_L4),
         _ => None,
     }
 }
@@ -171,7 +182,7 @@ impl ExpertsCore {
     pub fn choice(up: &Pack, down: &Pack, experts: usize, act: i64, t: usize, k: usize) -> Result<Option<Form>> {
         let wanted = match forced() {
             Some(f) => f,
-            None => pairs_an_expert(crate::fold::this_gpu()?).is_some_and(|most| t <= ROWS || t * k < most * experts),
+            None => pairs_an_expert(crate::fold::this_gpu()?).is_some_and(|pairs| t <= ROWS || (pairs.start * experts..pairs.end * experts).contains(&(t * k))),
         };
         if wanted {
             ExpertsCore::form(up, down, experts, act, t, k)
@@ -368,11 +379,13 @@ mod bench {
         lib.moe(c.down, e, c.a, t, k, false, c.plan, 0, c.wts, c.ids, c.y, c.slots, c.t * c.k * h * 4, 0, s, (0, 0))
     }
 
-    /// Both forms' bits against the step products' on random layers, and one input of each `reps` times (`Form::Many`'s a tenth as often).
+    /// Both forms' bits against the step products' on random layers, and one input of each `reps` times (`Form::Many`'s a tenth as often). A layer whose K the step products split on this GPU is
+    /// named as open, and never counted as held.
     fn check(dev: &Dev, lib: &Lib, core: &ExpertsCore, reps: usize) -> Result<()> {
         let mut r = Rng(0x2026_1223_0F2A_0001);
-        let mut seen = 0usize;
+        let (mut seen, mut layers) = (0usize, 0usize);
         for (experts, h, i, k, act) in CHECKS {
+            let before = seen;
             let (up, down) = (stack(dev, experts, 2 * i, h, Some(&mut r))?, stack(dev, experts, h, i, Some(&mut r))?);
             let many = h % MANY_ROWS == 0;
             let rows: &[usize] = if many { &[1, 2, 3, 4, 8, 9, 16, 17, 100, 700, 2048] } else { &[1, 2, 3, 4, 8, 9, 16] };
@@ -390,7 +403,16 @@ mod bench {
                     seen += held(dev, lib, core, &mut r, (&up.pack, &down.pack), (experts, h, i, k, act), choices_of(how), t, n)?;
                 }
             }
-            println!("ok   {experts} experts of {h} by {i}, {k} a token, activation {act}: 1 to {} rows, the step products' bits", rows[rows.len() - 1]);
+            let layer = format!("{experts} experts of {h} by {i}, {k} a token, activation {act}");
+            if seen == before {
+                println!("open {layer}: the step products split this layer's K over blocks on this GPU, so the launch leaves it to them and nothing was held");
+            } else {
+                layers += 1;
+                println!("ok   {layer}: 1 to {} rows, the step products' bits", rows[rows.len() - 1]);
+            }
+        }
+        if 2 * layers <= CHECKS.len() {
+            return err(format!("{layers} of the {} layers were held: too few to say that the launch gives the step products' bits on this GPU", CHECKS.len()));
         }
         // (the layers timed, at the most rows a pass has, their choices uneven)
         for (name, experts, h, i, k) in SHAPES {
@@ -481,6 +503,10 @@ mod bench {
         };
         let what = format!("{experts} experts of {h} by {i}, {k} a token, activation {act}, {t} rows");
         let Some(form) = ExpertsCore::form(up, down, experts, act, t, k)? else {
+            // (few experts of few rows: with as many blocks at once as an HBM part holds, the step products split K there, and the launch leaves such a layer to them)
+            if !(crate::fold::moe_whole_k(experts, i / 64, h)? && crate::fold::moe_whole_k(experts, h / 64, i)?) {
+                return Ok(0);
+            }
             return err(format!("{what}: a call the launch does not take, so nothing was held"));
         };
         old.blank(dev.stream)?;
@@ -806,16 +832,19 @@ mod tests {
     fn a_class_that_was_not_measured_keeps_the_step_products() {
         use crate::fold::{gpu_code, A10, GEFORCE, H100, L4, L40S};
         for (name, most) in [
-            ("NVIDIA GeForce RTX 4080 SUPER", Some(172)),
-            ("NVIDIA L40S", Some(172)),
-            ("NVIDIA L4", Some(96)),
+            ("NVIDIA GeForce RTX 4080 SUPER", Some(0..172)),
+            ("NVIDIA L40S", Some(0..172)),
+            ("NVIDIA L4", Some(0..96)),
             ("NVIDIA L40", None),
             ("NVIDIA RTX 6000 Ada Generation", None),
         ] {
             assert_eq!(pairs_an_expert(gpu_code((8, 9), name)), most, "{name}");
         }
-        for (cc, name) in [((8, 6), "NVIDIA GeForce RTX 3090"), ((8, 6), "NVIDIA A10G"), ((9, 0), "NVIDIA H100"), ((12, 0), "NVIDIA GeForce RTX 5090")] {
+        for (cc, name) in [((8, 6), "NVIDIA GeForce RTX 3090"), ((8, 6), "NVIDIA A10G"), ((10, 0), "NVIDIA B200"), ((12, 0), "NVIDIA GeForce RTX 5090")] {
             assert_eq!(pairs_an_expert(gpu_code(cc, name)), None, "{name}");
+        }
+        for name in ["NVIDIA H100 PCIe", "NVIDIA H100 80GB HBM3", "NVIDIA H200"] {
+            assert_eq!(pairs_an_expert(gpu_code((9, 0), name)), Some(12..96), "{name}");
         }
         assert!([GEFORCE, L4, L40S, A10, H100].iter().all(|c| c % 1000 == 0), "a class and a generation are told apart by their digits");
     }
