@@ -102,6 +102,9 @@ always bit for bit one card's `glyd serve` answer. `glyd cluster` reads a prompt
 model, which is the one `serve` reads it in (the plan prints it); where the context is too short for that chunk it reads 32
 tokens a pass, and then a greedy answer can part at a near tie (seen once in 128 tokens on two L4s against one).
 
+`glyd.exe` has the same commands as `glyd cluster`, but no cluster has been run on Windows with a GPU yet: use Linux, or a Mac
+(below), for each machine.
+
 Build it (from the repository root; the binary is `target/release/starlings`):
 
 ```bash
@@ -159,6 +162,12 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
   that stage does not start. Its engine reads no other file's tensors. The files the engine names are in its `describe`
   (`files`). A model in a plain folder, or on macOS or Windows, is read whole on every machine before the codes, as
   before; `--verify-files` reads every file at every check.
+- `up` and `join` fetch the [GPU kernels](backends.md) this computer's GPU takes where they are not here yet, with your proxy,
+  certificates or mirror, before anything starts. A stage itself downloads nothing and does not see your environment: no token,
+  no proxy and no library path reaches it, only Glyd's cache folder and the package of kernels you chose (`GLYD_BACKEND`). With
+  `HF_HUB_OFFLINE=1` nothing is fetched, and `glyd backend install FILE` takes the kernels from a file. A driver that only
+  `LD_LIBRARY_PATH` finds is not found by a stage: add its folder to the system's own list (a file in `/etc/ld.so.conf.d`, then
+  `ldconfig`).
 - Each GPU needs about half the model free (the 27B: about 10 GB) plus 1 GiB.
 - Measurements are in [starlings/benchmarks](https://github.com/surya-koritala/Glyd/tree/main/starlings/benchmarks).
 - One GPU for both halves works and is slower than the whole model: it proves the setup.

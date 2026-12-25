@@ -283,6 +283,8 @@ pub fn run(host: Host, args: Vec<OsString>) -> ExitCode {
         #[cfg(feature = "test-backend")]
         [arg, ..] if arg == "fit" => starlings_adapters::partial::fixture::fit(),
         #[cfg(feature = "test-backend")]
+        [arg, ..] if arg == "backend" => starlings_adapters::partial::fixture::backend(),
+        #[cfg(feature = "test-backend")]
         [arg, ..] if arg == "fixture-service" => {
             starlings_adapters::service::fixture::run();
         }
