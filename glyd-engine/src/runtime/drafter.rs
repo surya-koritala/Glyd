@@ -378,7 +378,9 @@ mod tests {
         let mut c = of.clone();
         for (k, v) in with.as_object().unwrap() {
             match (k.as_str(), v.as_object()) {
-                ("dflash_config", Some(o)) => c["dflash_config"].as_object_mut().unwrap().extend(o.clone()),
+                ("dflash_config", Some(o)) => {
+                    c.as_object_mut().unwrap().entry("dflash_config").or_insert_with(|| json!({})).as_object_mut().unwrap().extend(o.clone())
+                }
                 _ => c[k] = v.clone(),
             }
         }
