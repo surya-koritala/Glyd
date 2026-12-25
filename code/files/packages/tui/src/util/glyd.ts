@@ -1,0 +1,107 @@
+// What Glyd says of the model a conversation runs on: its level, and the memory it holds.
+
+/** Where a Glyd server is asked, and for which model. */
+export type Where = { readonly base: string; readonly model: string; readonly key?: string }
+
+export type Said =
+  /** the server does not answer, or not as a Glyd server does */
+  | { readonly state: "silent" }
+  /** the model is downloaded and not in memory: the next message loads it */
+  | { readonly state: "unloaded" }
+  | { readonly state: "loading" }
+  | {
+      readonly state: "ready" | "failed"
+      readonly level?: string
+      /** bytes the model holds, its context included */
+      readonly held?: number
+      /** the graphics cards it is on; 0: the computer's own memory */
+      readonly cards: number
+      /** the card's whole memory, where it is on one card */
+      readonly card?: number
+    }
+
+type Ask = (url: string, init: { headers: Record<string, string>; signal: AbortSignal }) => Promise<Response>
+
+const number = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined)
+
+/** The server's address out of a provider's settings (`http://127.0.0.1:8000/v1`), with the key where there is one. */
+export function where(settings: Record<string, any> | undefined, model: string): Where | undefined {
+  const url = settings?.baseURL
+  if (typeof url !== "string" || !URL.canParse(url)) return
+  const key = settings?.apiKey
+  return {
+    base: url.replace(/\/+$/, "").replace(/\/v1$/, ""),
+    model,
+    ...(typeof key === "string" && key ? { key } : {}),
+  }
+}
+
+/** Whether the server is on the computer this screen runs on. */
+export function here(at: Where) {
+  const host = new URL(at.base).hostname
+  return host === "localhost" || host === "[::1]" || /^127(\.\d{1,3}){3}$/.test(host)
+}
+
+const asked = (at: Where) => ({ headers: at.key ? { authorization: `Bearer ${at.key}` } : ({} as Record<string, string>) })
+const about = (at: Where) => `${at.base}/v1/glyd/info?model=${encodeURIComponent(at.model)}`
+
+/** The server's models by name, each with where it is: "loaded", "loading", "sleeping" or "unloaded". A server of one model has it loaded. */
+export async function models(at: Where, get: Ask = fetch): Promise<Map<string, string> | undefined> {
+  const answer = await get(`${at.base}/v1/models`, { ...asked(at), signal: AbortSignal.timeout(5_000) })
+  const list = answer.ok ? ((await answer.json()) as any)?.data : undefined
+  if (!Array.isArray(list)) return
+  return new Map(list.flatMap((item) => (typeof item?.id === "string" ? [[item.id, item.status ?? "loaded"] as const] : [])))
+}
+
+/** Asks the server. A model that is not in memory is not asked about: the background service would load it for the question. */
+export async function ask(at: Where, get: Ask = fetch): Promise<Said> {
+  try {
+    const status = (await models(at, get))?.get(at.model)
+    if (status === undefined) return { state: "silent" }
+    if (status === "loading") return { state: "loading" }
+    if (status !== "loaded") return { state: "unloaded" }
+    const answer = await get(about(at), { ...asked(at), signal: AbortSignal.timeout(5_000) })
+    const info = answer.ok ? ((await answer.json()) as any) : undefined
+    if (info?.object !== "glyd.info") return { state: "silent" }
+    const memory = info.memory ?? {}
+    const cards = typeof memory.gpu === "number" ? Math.max(1, memory.devices?.length ?? 1) : 0
+    return {
+      state: info.state === "failed" ? "failed" : "ready",
+      level: typeof info.level?.effective === "string" ? info.level.effective : undefined,
+      held: number(memory.engine_bytes) || undefined,
+      cards,
+      card: cards === 1 ? number(memory.device_total_bytes) : undefined,
+    }
+  } catch {
+    return { state: "silent" }
+  }
+}
+
+/** Has the server load the model, which it does to answer for it. What stands in the way, in the server's own words; nothing where it is loaded. */
+export async function load(at: Where, signal: AbortSignal, get: Ask = fetch): Promise<string | undefined> {
+  try {
+    // (a large model takes longer than the five minutes Bun gives an answer)
+    const answer = await get(about(at), { ...asked(at), signal, timeout: false } as Parameters<Ask>[1])
+    const said = (await answer.json().catch(() => undefined)) as any
+    if (!answer.ok) return said?.error?.message ?? `Glyd answered ${answer.status}`
+    if (Array.isArray(said?.capabilities) && !said.capabilities.includes("tools"))
+      return "This model calls no tools, and a coding agent does all of its work through them."
+  } catch (error) {
+    return `Glyd does not answer: ${error instanceof Error ? error.message : error}`
+  }
+}
+
+/** The model's name without its level, which stands beside it. */
+export function short(name: string, level?: string) {
+  return level && name.endsWith(`:${level}`) ? name.slice(0, -level.length - 1) : name
+}
+
+const gib = (bytes: number) => (bytes / 2 ** 30).toFixed(1)
+
+/** "9.4 of 16.0 GiB on the graphics card"; nothing where the server does not say. */
+export function memory(said: Said): string | undefined {
+  if ((said.state !== "ready" && said.state !== "failed") || said.held === undefined) return
+  if (said.cards === 0) return `${gib(said.held)} GiB of memory`
+  if (said.cards > 1) return `${gib(said.held)} GiB on ${said.cards} graphics cards`
+  return said.card ? `${gib(said.held)} of ${gib(said.card)} GiB on the graphics card` : `${gib(said.held)} GiB on the graphics card`
+}

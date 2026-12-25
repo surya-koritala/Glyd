@@ -15,7 +15,7 @@ index c6c99999..4f2ccaeb 100644
    const exhaustive: never = error
    return exhaustive
 diff --git a/packages/cli/src/acp/service.ts b/packages/cli/src/acp/service.ts
-index c439d72e..b500e192 100644
+index c439d72e..d1d06be0 100644
 --- a/packages/cli/src/acp/service.ts
 +++ b/packages/cli/src/acp/service.ts
 @@ -130,14 +130,14 @@ export function make(input: {
@@ -23,8 +23,9 @@ index c439d72e..b500e192 100644
        yield* Ref.set(input.capabilities, ACPCapabilities.parse(params.clientCapabilities))
        const authMethod: AuthMethod = {
 -        description: "Run `opencode auth login` in the terminal",
+-        name: "Login with opencode",
 +        description: "Run `glyd code -- auth login` in the terminal",
-         name: "Login with opencode",
++        name: "Log in with Glyd Code",
          id: AuthMethodID,
          ...(params.clientCapabilities?.auth?.terminal ? { type: "terminal" as const, args: ["--login"] } : {}),
        }
@@ -272,6 +273,32 @@ index 9540c755..f950a8f9 100755
    Effect.provide(NodeServices.layer),
    Effect.scoped,
    // runMain's default reporter logs the fatal cause to stdout. Write it to stderr instead: the
+diff --git a/packages/cli/src/mini-host.ts b/packages/cli/src/mini-host.ts
+index 3e734ac5..3e272dc4 100644
+--- a/packages/cli/src/mini-host.ts
++++ b/packages/cli/src/mini-host.ts
+@@ -6,7 +6,7 @@ import path from "node:path"
+ import { ReadStream } from "node:tty"
+ import { OPENCODE_VERSION } from "./version"
+ 
+-export const INTERACTIVE_INPUT_ERROR = "opencode mini requires a controlling terminal for input"
++export const INTERACTIVE_INPUT_ERROR = "glyd code -- mini requires a controlling terminal for input"
+ 
+ export type InteractiveStdin = {
+   stdin: NodeJS.ReadStream
+diff --git a/packages/cli/src/mini.ts b/packages/cli/src/mini.ts
+index dede9229..c15c647a 100644
+--- a/packages/cli/src/mini.ts
++++ b/packages/cli/src/mini.ts
+@@ -183,7 +183,7 @@ export async function resolveMiniTarget<A>(input: {
+ }
+ 
+ export function validateMiniTerminal() {
+-  if (!process.stdout.isTTY) fail("opencode mini requires a TTY stdout")
++  if (!process.stdout.isTTY) fail("glyd code -- mini requires a TTY stdout")
+ }
+ 
+ /** @internal Exported for testing. */
 diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
 index 5ff0465a..8a66044d 100644
 --- a/packages/cli/src/server-process.ts
@@ -468,6 +495,28 @@ index 36b05844..a34a8f8d 100644
    })
  
  /** A saved run this build can resume. */
+diff --git a/packages/core/src/generate.ts b/packages/core/src/generate.ts
+index afdf74db..3f609a85 100644
+--- a/packages/core/src/generate.ts
++++ b/packages/core/src/generate.ts
+@@ -378,7 +378,7 @@ export const layer = Layer.effect(
+           providerID: input.model.providerID,
+           modelID: input.model.id,
+           capability: "transcription",
+-          message: `${input.model.providerID}/${input.model.id} has no transcription API opencode can call (package ${selected.package ?? "unknown"})`,
++          message: `${input.model.providerID}/${input.model.id} has no transcription API Glyd Code can call (package ${selected.package ?? "unknown"})`,
+         })
+       const language = input.language?.trim()
+       const context = input.prompt?.trim()
+@@ -651,7 +651,7 @@ function resolutionError(ref: Model.Ref | undefined, type: Model.Type, error: Mo
+         providerID: ref.providerID,
+         modelID: ref.id,
+         capability: type,
+-        message: `${ref.providerID}/${ref.id} has no ${type} API opencode can call (package ${error.package})`,
++        message: `${ref.providerID}/${ref.id} has no ${type} API Glyd Code can call (package ${error.package})`,
+       })
+     case "SessionRunnerModel.ModelConfigurationError":
+     case "SessionRunnerModel.ModelInitializationError":
 diff --git a/packages/core/src/machine/driver.ts b/packages/core/src/machine/driver.ts
 index 26377101..cd4305e7 100644
 --- a/packages/core/src/machine/driver.ts
@@ -1121,6 +1170,16 @@ index ab83db3b..beb2c46f 100644
  
  # Harness
  - Responses are rendered as GitHub-flavored Markdown.
+diff --git a/packages/core/src/plugin/system-prompt/trinity.txt b/packages/core/src/plugin/system-prompt/trinity.txt
+index 6cd602c8..d2016ebe 100644
+--- a/packages/core/src/plugin/system-prompt/trinity.txt
++++ b/packages/core/src/plugin/system-prompt/trinity.txt
+@@ -1,4 +1,4 @@
+-You are opencode, an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.
++You are Glyd Code, an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.
+ 
+ # Tone and style
+ You should be concise, direct, and to the point. When you run a non-trivial shell command, you should explain what the command does and why you are running it, to make sure the user understands what you are doing (this is especially important when you are running a command that will make changes to the user's system).
 diff --git a/packages/core/src/plugin/websearch/tinyfish.ts b/packages/core/src/plugin/websearch/tinyfish.ts
 index c7193430..1481e4b1 100644
 --- a/packages/core/src/plugin/websearch/tinyfish.ts
@@ -1240,6 +1299,19 @@ index f240fa06..517b2eec 100644
    compaction_jobs:
      "List a session's subagents, with their session IDs, and its running background jobs in its compaction checkpoints, so the agent can still continue or account for them after compacting.",
    sqlite_fts:
+diff --git a/packages/schema/src/config/identity.ts b/packages/schema/src/config/identity.ts
+index 418e7aba..0294c7f1 100644
+--- a/packages/schema/src/config/identity.ts
++++ b/packages/schema/src/config/identity.ts
+@@ -42,7 +42,7 @@ export class Command extends Schema.Class<Command>("Config.Identity.Command")({
+   name: Schema.String.annotate({ description: "Name shown in messages, such as Acme SSO." }),
+   command: Schema.String.pipe(Schema.Array).annotate({
+     description:
+-      'Program and arguments that print a token: either the bare token, or JSON with "token" and an optional "expires_at" (ISO 8601 or Unix seconds). Runs on the machine running the opencode server.',
++      'Program and arguments that print a token: either the bare token, or JSON with "token" and an optional "expires_at" (ISO 8601 or Unix seconds). Runs on the machine running the Glyd Code server.',
+   }),
+ }) {}
+ 
 diff --git a/packages/server/src/process.ts b/packages/server/src/process.ts
 index 0a436911..8f1e95c8 100644
 --- a/packages/server/src/process.ts
@@ -1601,24 +1673,25 @@ index 359b4fcc..a0fa1ffb 100644
  const encoder = new TextEncoder()
  const decoder = new TextDecoder()
 diff --git a/packages/tui/src/feature-plugins/home/footer.tsx b/packages/tui/src/feature-plugins/home/footer.tsx
-index 31a39556..defdce4b 100644
+index 31a39556..ec287cde 100644
 --- a/packages/tui/src/feature-plugins/home/footer.tsx
 +++ b/packages/tui/src/feature-plugins/home/footer.tsx
-@@ -4,6 +4,8 @@ import { useTerminalDimensions } from "../../util/terminal-dimensions"
+@@ -4,6 +4,9 @@ import { useTerminalDimensions } from "../../util/terminal-dimensions"
  import { usePlugin } from "../../plugin/context"
  import { Slot } from "../../plugin/render"
  
 +declare const GLYD_CODE_VERSION: string
++const version = typeof GLYD_CODE_VERSION === "string" ? GLYD_CODE_VERSION : "local"
 +
  export function homeFooterVisibility(width: number) {
    return {
      mcpCommand: width >= 64,
-@@ -96,7 +98,7 @@ function View(props: { context: Plugin.Context }) {
+@@ -96,7 +99,7 @@ function View(props: { context: Plugin.Context }) {
          <box flexGrow={1} />
          <Show when={visibility().version}>
            <box flexShrink={0}>
 -            <text fg={props.context.theme.text.muted}>{props.context.app.version}</text>
-+            <text fg={props.context.theme.text.muted}>{GLYD_CODE_VERSION}</text>
++            <text fg={props.context.theme.text.muted}>{version}</text>
            </box>
          </Show>
        </box>
@@ -1705,10 +1778,16 @@ index d07d66f0..f38667ed 100644
    }
    setTitle(input.sessionTitle)
 diff --git a/packages/tui/src/mini/splash.ts b/packages/tui/src/mini/splash.ts
-index 123b224f..7b39a7ec 100644
+index 123b224f..6d2f103e 100644
 --- a/packages/tui/src/mini/splash.ts
 +++ b/packages/tui/src/mini/splash.ts
-@@ -181,7 +181,7 @@ function buildExit(input: SplashWriterInput, ctx: ScrollbackRenderContext): Scro
+@@ -176,12 +176,12 @@ function buildExit(input: SplashWriterInput, ctx: ScrollbackRenderContext): Scro
+   const left = input.theme.left
+   const right = input.theme.right
+   const leftShadow = input.theme.leftShadow
+-  const mark = input.mono ? ["[O]"] : go.right.slice(1)
++  const mark = input.mono ? ["[G]"] : go.right.slice(1)
+   const top = 1
    const body_left = (mark[0]?.length ?? 0) + 2
    const session = "Session  "
    const label = "Continue "
@@ -1717,6 +1796,18 @@ index 123b224f..7b39a7ec 100644
    const wide = body_left + stringWidth(label + command) <= width
    const commandHeight = wide ? 1 : Math.ceil(stringWidth(command) / width)
  
+@@ -285,9 +285,9 @@ export function entrySplashLayout(input: { width: number; version: string; detai
+     .map((_, index) => ellipsis + slash + segments.slice(index + 1).join(slash))
+     .reverse()
+     .filter((path) => stringWidth(path) < stringWidth(detail))
+-  let layout = { label: Locale.takeWidth("oc mini", input.width), version: "", path: "", metadata: "" }
++  let layout = { label: Locale.takeWidth("glyd code", input.width), version: "", path: "", metadata: "" }
+   const stages = [
+-    { label: `${input.mono ? "[O]" : "▪"} oc mini` },
++    { label: `${input.mono ? "[G]" : "▪"} glyd code` },
+     ...(leaf ? [{ path: leaf }] : []),
+     ...(input.version ? [{ version: input.version }] : []),
+     ...paths.concat(detail ? [detail] : []).map((path) => ({ path })),
 diff --git a/packages/tui/src/routes/home.tsx b/packages/tui/src/routes/home.tsx
 index ddba5555..4bd50f6c 100644
 --- a/packages/tui/src/routes/home.tsx

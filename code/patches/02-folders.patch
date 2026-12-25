@@ -42,6 +42,31 @@ index 302a3a77..59538a1c 100644
      (item) => fs.resolve(item),
      { concurrency: "unbounded" },
    )
+diff --git a/packages/core/src/persistent-pty/daemon.ts b/packages/core/src/persistent-pty/daemon.ts
+index 9ef2662a..6e80788e 100644
+--- a/packages/core/src/persistent-pty/daemon.ts
++++ b/packages/core/src/persistent-pty/daemon.ts
+@@ -5,6 +5,12 @@ import path from "node:path"
+ import { Cause, Data, Duration, Effect, Schema, Semaphore } from "effect"
+ import type { Handoff } from "@opencode/schema/persistent-pty"
+ 
++// Its sockets go into the folder of Glyd Code, not into the one that every OpenCode of this person shares. (/tmp and no other: a socket path is short.)
++const socketDirectory = () =>
++  process.platform === "win32" || process.env.OPENCODE_PTY_SOCKET_DIR
++    ? {}
++    : { OPENCODE_PTY_SOCKET_DIR: `/tmp/glyd-code-${process.getuid?.() ?? 0}` }
++
+ const ProtocolVersion = 9
+ const MaxFrameBytes = 8 * 1024 * 1024
+ 
+@@ -276,6 +282,7 @@ export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport"
+             detached: true,
+             windowsHide: true,
+             stdio: "ignore",
++            env: { ...process.env, ...socketDirectory() },
+           })
+           child.once("spawn", () => {
+             child.unref()
 diff --git a/packages/core/src/plugin/plan.ts b/packages/core/src/plugin/plan.ts
 index da0559ee..8eae2e15 100644
 --- a/packages/core/src/plugin/plan.ts
