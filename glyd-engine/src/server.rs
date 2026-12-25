@@ -6134,6 +6134,9 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("sleep", rt.rest.json()),
         ]),
     ));
+    // (the host tier of KV pages: what it may hold, and where callers are told what was found in the cache, the rates its copies are priced at and how many copies back were declined for their
+    // price: src/kv_host.rs)
+    o.push(("kv_host", json::parse(&rt.figures.kv_host.info(rt.tell_cached.load(Ordering::Relaxed)).to_string()).unwrap_or(Value::Null)));
     // (how the weights were read and held: the load mode and what it did, the computer's side of the memory; src/load_mode.rs)
     o.push(("load", json::parse(&crate::load_mode::report().to_string()).unwrap_or(Value::Null)));
     json::to_compact(&obj(o))

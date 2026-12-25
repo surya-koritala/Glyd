@@ -11,7 +11,8 @@ of it. The replies without one are those a draft head guesses in. OUT gets the t
 script to hold to those of another server. The third turns are asked at once and held to their length alone: how their rows share
 passes is cut by when each came. Fails where a reply is short, where the server went away, or where no block came back. A server
 weighs a copy back against running the prompt again and may well leave it; the one checked here is told to take every copy
-(GLYD_ENGINE_KV_HOST_BACK=1).
+(GLYD_ENGINE_KV_HOST_BACK=1), and that its callers are one user, so that it says how many came back
+(GLYD_ENGINE_CACHED_USAGE=1).
 """
 import json
 import random
@@ -54,7 +55,9 @@ def back(turn, before):
     """The blocks that have come back from the computer's memory since the start: more than `before`."""
     with urllib.request.urlopen(url + "/stats", timeout=60) as r:
         host = json.load(r)["kv_host"]
-    if host.get("returned", 0) <= before:
+    if host["returned"] is None:
+        sys.exit("  the server does not say how many blocks came back: it is to be started with GLYD_ENGINE_CACHED_USAGE=1")
+    if host["returned"] <= before:
         sys.exit(f"  no block came back from the computer's memory for the {turn} turns, which so say nothing of one that does: {host}")
     print(f"  the {turn} turns: {host['returned'] - before} blocks came back from the computer's memory")
     return host["returned"]

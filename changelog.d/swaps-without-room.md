@@ -1,0 +1,1 @@
+- `/stats` has `swap_no_room`, and `/metrics` `glyd_sequences_swap_no_room_total`: the requests sent back to wait for room whose tokens are run again only because the computer's memory for swapped requests had no room for them, though copying their cache out and back would have been quicker.

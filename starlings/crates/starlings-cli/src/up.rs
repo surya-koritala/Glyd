@@ -497,7 +497,7 @@ fn model_dir(model: &Path, engine: &Path, yes: bool) -> Result<PathBuf> {
             .canonicalize()
             .map_err(|e| format!("{}: {e}", model.display()));
     };
-    let hub = hub_cache().ok_or("no Hugging Face cache directory")?;
+    let hub = crate::surroundings::hub_cache().ok_or("no Hugging Face cache directory")?;
     let repo = hub.join(format!("models--{}", name.replace('/', "--")));
     if !repo.join("refs/main").exists() {
         let digest = program_sum(engine)?;
@@ -527,13 +527,6 @@ fn model_dir(model: &Path, engine: &Path, yes: bool) -> Result<PathBuf> {
         .join(revision)
         .canonicalize()
         .map_err(|e| e.to_string())
-}
-
-fn hub_cache() -> Option<PathBuf> {
-    std::env::var_os("HF_HUB_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub")))
-        .or_else(|| dirs::home_dir().map(|h| h.join(".cache/huggingface/hub")))
 }
 
 /// From the first machine to another: its one-time invitation, its place (`index`, the stage it
@@ -1406,10 +1399,8 @@ fn stage_route(
     (bytes, kept): (u64, Option<cluster_plan::Kept>),
     (control, host, place, gpu): (IpAddr, IpAddr, usize, usize),
 ) -> Result<StageRoute> {
-    let mut environment = BTreeMap::from([("CUDA_VISIBLE_DEVICES".to_owned(), gpu.to_string())]);
-    if let Some(lib) = &o.gpu_lib {
-        environment.insert("GLYD_GPU_LIB".into(), lib.to_string_lossy().into_owned());
-    }
+    let mut environment = engine_environment(o);
+    environment.insert("CUDA_VISIBLE_DEVICES".into(), gpu.to_string());
     // (#1316: `--verify-files` reads every file at every check, and the stage's engine may open
     // every weight file, not only its layers')
     if o.verify_files {
@@ -1481,7 +1472,10 @@ fn describe(stage: &StageRoute, describe_dir: &Path) -> Result<serde_json::Value
     .map_err(|e| format!("engine launch: {e:?}"))?;
     let described = glyd::describe(&mut stdout, &mut stdin);
     process.stop();
-    described.map_err(|e| format!("engine describe: {e:?}"))
+    described.map_err(|e| match process.last_words().join(" / ") {
+        said if said.is_empty() => format!("engine describe: {e:?}"),
+        said => format!("the engine does not describe the model: {said}"),
+    })
 }
 
 /// The model as this machine's engine describes it: its layers, the boundary its stages hand on
@@ -1969,6 +1963,24 @@ fn wait(
     }
     Ok(())
 }
+/// Why the stage whose daemon wrote `log` did not load, from its last start: the engine's words
+/// where it refused, the file that is not the approved one, else what the engine last wrote before
+/// it ended.
+fn why_not_loaded(log: &str) -> Option<String> {
+    let last = log.rfind("DAEMON_READY").map_or(log, |at| &log[at..]);
+    let refused = last.lines().rev().find_map(|l| {
+        l.strip_prefix("STAGE_ENGINE_REFUSED ")
+            .or_else(|| l.strip_prefix("STAGE_MODEL_FILES: "))
+    });
+    let said = || {
+        let said: Vec<&str> = last
+            .lines()
+            .filter_map(|l| l.strip_prefix("STAGE_ENGINE_SAID "))
+            .collect();
+        (!said.is_empty()).then(|| format!("the engine ended: {}", said.join(" / ")))
+    };
+    refused.map(str::to_owned).or_else(said)
+}
 fn stage_ready(dir: &Path) -> Result<bool> {
     let service = cli(dir, &["cluster", "service"]).unwrap_or_default();
     let service = service
@@ -1979,15 +1991,8 @@ fn stage_ready(dir: &Path) -> Result<bool> {
     if state == "failed" {
         // (the engine's own words, where it refused, are the log's STAGE_ENGINE_REFUSED line;
         // the model files' check's, where a file is not the approved one, STAGE_MODEL_FILES's)
-        let why = std::fs::read_to_string(dir.join("daemon.log"))
-            .unwrap_or_default()
-            .lines()
-            .rev()
-            .find_map(|l| {
-                l.strip_prefix("STAGE_ENGINE_REFUSED ")
-                    .or_else(|| l.strip_prefix("STAGE_MODEL_FILES: "))
-            })
-            .map(str::to_owned)
+        let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default();
+        let why = why_not_loaded(&log)
             .or_else(|| service["error"].as_str().map(str::to_owned))
             .unwrap_or_default();
         // (the line is this machine's own, its engine's words escaped there; control characters
@@ -2507,14 +2512,8 @@ fn reads_at(o: &Options, gpu: usize) -> u32 {
         .env("CUDA_VISIBLE_DEVICES", gpu.to_string())
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // (where the engine keeps what it measured, and whether it may measure)
-    for name in [
-        "PATH",
-        "HOME",
-        "XDG_CACHE_HOME",
-        "GLYD_CACHE",
-        "GLYD_NO_PROBE",
-    ] {
+    // (whether it may measure; where it keeps what it measured is in `engine_environment`)
+    for name in ["PATH", "HOME", "GLYD_NO_PROBE"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
@@ -2564,7 +2563,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
     }
     let describe_dir = state.join("describe");
     let (layers, boundary, device) = model_of(&o, &describe_dir)?;
-    let gpus = gpus(&device)?;
+    let gpus = gpus_ready(&o, Some(&device))?;
     for g in &gpus {
         same_kind(g, &boundary, "this machine")?;
     }
@@ -4536,10 +4535,8 @@ impl Ready {
             ));
         }
         let host = o.host.map_or_else(|| address_toward(endpoint), Ok)?;
-        let me = match &described {
-            Some((_, _, device)) => gpus(device)?.swap_remove(0),
-            None => nvidia_gpus()?.swap_remove(0),
-        };
+        let device = described.as_ref().map(|(_, _, device)| device);
+        let me = gpus_ready(&o, device)?.swap_remove(0);
         let me = Member {
             reads: reads_at(&o, 0),
             ..me
@@ -4701,6 +4698,7 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
         saved.host = host;
         write(state, "join.json", &saved)?;
     }
+    let gpus = gpus_ready(&o, Some(&device))?.len().min(2);
     let config: serde_json::Value = crate::cluster::read(&private(worker)?, "config.json")?;
     let joined = Joined {
         node: config["node"]
@@ -4717,7 +4715,7 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
         o,
         layers,
         boundary,
-        gpus: gpus(&device)?.len().min(2),
+        gpus,
     };
     let stop = stop_flag()?;
     turns(
@@ -4730,10 +4728,19 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
     )
 }
 fn engine_environment(o: &Options) -> BTreeMap<String, String> {
-    o.gpu_lib
+    crate::surroundings::of_engine(&o.engine, o.gpu_lib.as_deref())
+}
+/// This machine's GPUs (`gpus`; an NVIDIA machine's where the engine has not described its device
+/// yet), with the kernels an NVIDIA one takes made ready for its stages.
+fn gpus_ready(o: &Options, device: Option<&serde_json::Value>) -> Result<Vec<Member>> {
+    let found = device.map_or_else(nvidia_gpus, gpus)?;
+    if found
         .iter()
-        .map(|l| ("GLYD_GPU_LIB".to_owned(), l.to_string_lossy().into_owned()))
-        .collect()
+        .any(|g| g.vendor == cluster_plan::Vendor::Nvidia)
+    {
+        crate::surroundings::kernels(&o.engine, o.gpu_lib.as_deref());
+    }
+    Ok(found)
 }
 
 /// Another machine of a cluster, as it knows itself and the first one: what a plan is checked
@@ -6238,6 +6245,23 @@ mod tests {
         assert!(!super::node_name(""));
         assert!(!super::node_name(&"a".repeat(129)));
         assert!(super::node_name("5f0e-11:ab"));
+    }
+
+    /// The latest start's reason, and the engine's refusal before the lines it wrote around it.
+    #[test]
+    fn why_a_stage_did_not_load_is_its_last_starts() {
+        let old = "DAEMON_READY: a\nSTAGE_ENGINE_REFUSED step=prepare error=\"old\"\n";
+        assert_eq!(why_not_loaded(old).unwrap(), "step=prepare error=\"old\"");
+        let died = format!("{old}DAEMON_READY: a\nSTAGE_ENGINE_SAID one\nSTAGE_ENGINE_SAID two\n");
+        assert_eq!(
+            why_not_loaded(&died).unwrap(),
+            "the engine ended: one / two"
+        );
+        let both = format!(
+            "{old}DAEMON_READY: a\nSTAGE_MODEL_FILES: b.safetensors\nSTAGE_ENGINE_SAID two\n"
+        );
+        assert_eq!(why_not_loaded(&both).unwrap(), "b.safetensors");
+        assert_eq!(why_not_loaded(&format!("{old}DAEMON_READY: a\n")), None);
     }
 
     /// #1297: the plan's digest covers its level and form, every stage's layers, every machine's

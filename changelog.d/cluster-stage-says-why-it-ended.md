@@ -1,0 +1,1 @@
+- Where a cluster's stage ends before it has loaded (no CUDA driver found, a crash), `glyd cluster up` says the last lines the engine wrote, and they are in that stage's `daemon.log`. Until now they were thrown away and the screen said "did not load (Transport)".

@@ -10,6 +10,10 @@ use glyd_engine::dynamic::range::{read_frame, write_frame, Frame, MAX_BODY};
 use glyd_gpu::json::{self, Value};
 use std::process::{Command, Stdio};
 
+/// The most sessions a worker holds (range.rs `MAX_SESSIONS`): the most rows of one step too, which its describe says.
+#[cfg(not(target_os = "macos"))]
+const MAX_SESSIONS: usize = 16;
+
 // (not on a Mac: there a worker takes only the models the Metal backend runs, which this one is not; the Mac's worker is checked below)
 #[cfg(not(target_os = "macos"))]
 #[test]
@@ -58,35 +62,33 @@ fn the_worker_answers_without_a_gpu() {
     assert!(s(&r, &["ok"]) == "false" && s(&r, &["error"]).contains("incarnation"), "{}", json::to_compact(&r));
     assert_eq!(s(&call(r#"{"op":"exit","id":"e1"}"#), &["bye"]), "true");
     assert!(child.wait().unwrap().success());
-    // --sessions 2: describe says it; past 2 the worker does not start
-    let mut two = Command::new(&exe)
-        .arg("rangeworker")
-        .arg("--model")
-        .arg(&dir)
-        .args(["--layers", "0..32", "--sessions", "2"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut inp = two.stdin.take().unwrap();
-    let mut out = std::io::BufReader::new(two.stdout.take().unwrap());
-    write_frame(&mut inp, &Frame { head: json::parse(r#"{"op":"describe","id":"d2"}"#).unwrap(), body: Vec::new() }).unwrap();
-    let d = read_frame(&mut out, MAX_BODY).unwrap().expect("a reply").head;
-    assert_eq!(s(&d, &["limits", "sessions"]), "2", "{}", json::to_compact(&d));
-    drop(inp);
-    assert!(two.wait().unwrap().success());
-    let three = Command::new(&exe)
-        .arg("rangeworker")
-        .arg("--model")
-        .arg(&dir)
-        .args(["--sessions", "3"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(!three.success());
+    // --sessions: describe says how many the worker holds, up to the most; none, and one past the most, and the worker does not start
+    let most = MAX_SESSIONS.to_string();
+    for n in ["2", &most] {
+        let mut some = Command::new(&exe)
+            .arg("rangeworker")
+            .arg("--model")
+            .arg(&dir)
+            .args(["--layers", "0..32", "--sessions", n])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut inp = some.stdin.take().unwrap();
+        let mut out = std::io::BufReader::new(some.stdout.take().unwrap());
+        write_frame(&mut inp, &Frame { head: json::parse(r#"{"op":"describe","id":"d2"}"#).unwrap(), body: Vec::new() }).unwrap();
+        let d = read_frame(&mut out, MAX_BODY).unwrap().expect("a reply").head;
+        assert_eq!((s(&d, &["limits", "sessions"]), s(&d, &["limits", "step_rows"])), (n.into(), most.clone()), "{}", json::to_compact(&d));
+        drop(inp);
+        assert!(some.wait().unwrap().success());
+    }
+    for n in [0, MAX_SESSIONS + 1] {
+        let refused =
+            Command::new(&exe).arg("rangeworker").arg("--model").arg(&dir).args(["--sessions", &n.to_string()]).stdin(Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(!refused.status.success() && said.contains(&format!("--sessions {n}: 1 to {MAX_SESSIONS}")), "{n} sessions: {said}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
