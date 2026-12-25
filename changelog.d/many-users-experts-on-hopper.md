@@ -1,0 +1,1 @@
+- Models whose layers choose among gated experts write faster for many users at once on an H100: a step of 17 to 128 tokens runs a layer's experts in one launch where few tokens share an expert. From 33 tokens a step on a reply may be worded differently from one made in a smaller step; `--exact-replies` keeps the sums as they were.

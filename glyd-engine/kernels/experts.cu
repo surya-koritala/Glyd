@@ -470,10 +470,18 @@ extern "C" __global__ void experts_plan(const int64_t* ids, int T, int k, int E,
     }
 }
 
-// The four-bit block layout's: its two matrices' steps and scales.
-extern "C" __global__ void __launch_bounds__(256, 2) experts_core_int4(const uint8_t* up, const uint8_t* up_scales, const uint8_t* down, const uint8_t* down_scales, int E, int H, int I, int T, int k,
-                                                                      int act, const int64_t* ids, const int* plan, int* units, const __nv_bfloat16* x, const float* w, __nv_bfloat16* a,
-                                                                      float* slots, __nv_bfloat16* y) {
+// The four-bit block layout's: its two matrices' steps and scales. A processor holds two blocks of this launch at once. While one of them waits for its weights the other multiplies, but the more there
+// are the fewer registers a thread has.
+extern "C" __global__ void __launch_bounds__(256, 2)
+    experts_core_int4(const uint8_t* up, const uint8_t* up_scales, const uint8_t* down, const uint8_t* down_scales, int E, int H, int I, int T, int k, int act, const int64_t* ids, const int* plan,
+                      int* units, const __nv_bfloat16* x, const float* w, __nv_bfloat16* a, float* slots, __nv_bfloat16* y) {
+    xc::core<glib::Int4, 2>(glib::Int4{up, up_scales}, glib::Int4{down, down_scales}, xc::Args{E, H, I, T, k, act, ids, plan, units, x, w, a, slots, y});
+}
+
+// The same with four blocks a processor: on Hopper the faster for the steps of many users, where the units are many, and the slower for a few rows (src/experts_core.rs: ROWS_HOPPER).
+extern "C" __global__ void __launch_bounds__(256, 4)
+    experts_core4_int4(const uint8_t* up, const uint8_t* up_scales, const uint8_t* down, const uint8_t* down_scales, int E, int H, int I, int T, int k, int act, const int64_t* ids, const int* plan,
+                       int* units, const __nv_bfloat16* x, const float* w, __nv_bfloat16* a, float* slots, __nv_bfloat16* y) {
     xc::core<glib::Int4, 2>(glib::Int4{up, up_scales}, glib::Int4{down, down_scales}, xc::Args{E, H, I, T, k, act, ids, plan, units, x, w, a, slots, y});
 }
 
