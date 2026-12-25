@@ -588,7 +588,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             let (files, name) = private_parent(Path::new(file))?;
             Command::Standby {
                 here: node(here)?,
-                nodes: standbys.iter().map(|n| node(n)).collect::<Result<_>>()?,
+                nodes: standbys.iter().map(node).collect::<Result<_>>()?,
                 text: read(&files, &name)?,
             }
         }

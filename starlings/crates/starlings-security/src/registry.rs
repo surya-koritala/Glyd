@@ -74,7 +74,7 @@ impl AuthorityEpoch {
     fn valid(self) -> bool {
         (self.number.0 == 0) == self.incarnation.is_nil()
     }
-    fn initial() -> Self {
+    pub(crate) fn initial() -> Self {
         Self {
             number: Decimal(0),
             incarnation: Uuid::nil(),
@@ -132,7 +132,8 @@ struct Heartbeat {
     /// absent where it asks for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copy: Option<String>,
-    /// With `silent_ms`, where several can coordinate: which of them this machine follows next.
+    /// With `silent_ms`, where several can coordinate: which of them has this machine's word. To
+    /// a coordinator: the number it promised, where that is above the coordinator's epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vote: Option<Vote>,
     /// This machine's address for the others, which may be another one than when it joined.
@@ -378,6 +379,21 @@ impl Registry {
                     self.machines,
                 ))
     }
+    /// Coordinates at the epoch `number` from now on. Its editions are above all before it.
+    pub(crate) fn go_on(&mut self, database: &Connection, number: u64) -> Result<AuthorityEpoch> {
+        let epoch = AuthorityEpoch {
+            number: Decimal(number),
+            incarnation: Uuid::new_v4(),
+        };
+        for observation in self.nodes.values_mut() {
+            observation.epoch = AuthorityEpoch::initial();
+        }
+        self.edition = crate::standby::go_on(database, epoch)?;
+        self.epoch = epoch;
+        self.confirmed = Edition::default();
+        self.waiting = None;
+        Ok(epoch)
+    }
     fn heartbeat(
         &mut self,
         database: &Connection,
@@ -423,6 +439,16 @@ impl Registry {
                     .by(member.node, (self.machines, self.holders.len()), now))
         {
             return Err(Error::Denied);
+        }
+        // (a standby that was given this machine's word may have gone on, without most of the
+        // machines, which are here: this coordinator goes above it)
+        if let Some(vote) = &request.vote
+            && self.shared()
+            && vote.promised.0 > self.epoch.number.0
+            && self.places(now)
+        {
+            let seat = crate::standby::seat(database)?.0 as u64;
+            self.go_on(database, crate::votes::above(vote.promised.0, seat)?)?;
         }
         let saved: Option<(String, String)> = database
             .query_row(
@@ -748,11 +774,12 @@ impl Authority {
                 } else {
                     0
                 },
-                duty: Some(match Some(member.node) == here {
-                    true => crate::standby::Duty::Coordinator,
-                    false => crate::standby::Duty::Standby,
-                })
-                .filter(|_| registry.shared() && registry.holders.contains(&member.node)),
+                duty: (registry.shared() && registry.holders.contains(&member.node)).then(|| {
+                    match Some(member.node) == here {
+                        true => crate::standby::Duty::Coordinator,
+                        false => crate::standby::Duty::Standby,
+                    }
+                }),
                 presence: registry.presences.of(member.node).filter(|_| !revoked),
                 at: registry
                     .places
@@ -1586,7 +1613,8 @@ impl RegistryClient {
     /// What this machine says beside its silence, where several can coordinate. A number it gives
     /// its word to is on its disk before it is said.
     fn vote(&mut self, now: Instant) -> Result<Option<Vote>> {
-        if self.routes.len() < 2 || self.silence < REGISTRY_TTL {
+        let above = self.saved.promised > Some(self.saved.epoch.number);
+        if !above && (self.routes.len() < 2 || self.silence < REGISTRY_TTL) {
             return Ok(None);
         }
         let given = self
@@ -3013,9 +3041,7 @@ mod tests {
     fn a_machine_says_where_it_is_and_only_a_private_address_counts() {
         let (_temp, path, mut authority, files) = setup();
         let worker = enrolled(&mut authority, &files, Role::Worker, "moving-worker");
-        let listener =
-            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
-        let at = listener.local_addr().unwrap();
+        let at = "127.0.0.1:9741".parse().unwrap();
         authority
             .invite(&files, "moving", at, Role::Worker)
             .unwrap();
@@ -3023,7 +3049,13 @@ mod tests {
         let device = path.parent().unwrap().join("device");
         let mut client = RegistryClient::open(&device, worker, invite).unwrap();
         authority.start_registry().unwrap();
+        // (one address is admitted so often a second at a listener, so each time has its own)
         let mut says = |ip: Option<&str>| {
+            let listener =
+                PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default())
+                    .unwrap();
+            let route = listener.local_addr().unwrap();
+            client.configure_routes(vec![route], None).unwrap();
             client.stands_at(ip.map(|ip| ip.parse().unwrap()));
             thread::scope(|s| {
                 let reader = authority.enrollment_reader().unwrap();
@@ -3193,6 +3225,8 @@ mod tests {
             sample_sequence_floor: None,
             notice: None,
             copy: None,
+            newest: None,
+            offer: None,
         };
         let boot_id = client.boot_id;
         let first = reply(epoch, false, 1);
@@ -3209,6 +3243,8 @@ mod tests {
             sample_sequence_floor: None,
             notice: None,
             copy: None,
+            newest: None,
+            offer: None,
         };
         assert!(
             client

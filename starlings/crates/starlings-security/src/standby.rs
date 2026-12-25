@@ -16,11 +16,7 @@ use rcgen::KeyPair;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use starlings_protocol::{Decimal, NodeId, Version};
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, path::Path, time::Instant};
 use uuid::Uuid;
 
 /// The largest copy: 64 members' certificates, twice each while they are renewed, are under it.
@@ -249,11 +245,31 @@ fn set(database: &Connection, name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 /// This profile's own place among those that hold a copy, and how many do.
-fn seat(database: &Connection) -> Result<(usize, usize)> {
+pub(crate) fn seat(database: &Connection) -> Result<(usize, usize)> {
     let (here, holders) = (here(database)?, holders(database)?);
     let seat = holders.iter().position(|n| Some(*n) == here);
     // (a standby of 0.43's knows neither, until it holds its next copy: it was the only one)
     Ok(seat.map_or((1, 2), |seat| (seat, holders.len())))
+}
+/// `epoch` is this coordinator's from now on: its edition then.
+pub(crate) fn go_on(database: &Connection, epoch: AuthorityEpoch) -> Result<Edition> {
+    let edition = Edition {
+        epoch: epoch.number,
+        change: Decimal(0),
+    };
+    let transaction = database.unchecked_transaction()?;
+    set(
+        &transaction,
+        "registry_epoch",
+        &serde_json::to_string(&epoch)?,
+    )?;
+    set(
+        &transaction,
+        "edition",
+        &serde_json::to_string(&(edition, ""))?,
+    )?;
+    transaction.commit()?;
+    Ok(edition)
 }
 pub(crate) fn waiting(database: &Connection) -> Result<Waiting> {
     let (seat, holders) = seat(database)?;
@@ -580,31 +596,7 @@ impl Authority {
         else {
             return Ok(None);
         };
-        let epoch = AuthorityEpoch {
-            number: Decimal(number),
-            incarnation: Uuid::new_v4(),
-        };
-        // (its editions are above all of the coordinator before it)
-        let edition = Edition {
-            epoch: epoch.number,
-            change: Decimal(0),
-        };
-        let transaction = database.unchecked_transaction()?;
-        set(
-            &transaction,
-            "registry_epoch",
-            &serde_json::to_string(&epoch)?,
-        )?;
-        set(
-            &transaction,
-            "edition",
-            &serde_json::to_string(&(edition, ""))?,
-        )?;
-        transaction.commit()?;
-        (registry.epoch, registry.edition) = (epoch, edition);
-        registry.confirmed = Edition::default();
-        registry.waiting = None;
-        Ok(Some(epoch))
+        registry.go_on(database, number).map(Some)
     }
     /// What this coordinator is now, its standbys where it has any, and whether it may place work.
     pub fn standing(&self) -> Result<(Standing, Vec<NodeId>, bool)> {
@@ -634,7 +626,7 @@ mod tests {
         Action, Invitation, ListenerBudget, NodeStatus, PeerListener, RegistryClient,
         RegistryRequest,
     };
-    use std::thread;
+    use std::{thread, time::Duration};
 
     /// One heartbeat of `client` to `authority`, over loopback TLS.
     fn ask(client: &mut RegistryClient, authority: &Authority) -> Result<()> {
@@ -846,17 +838,14 @@ mod tests {
             }
         }
         assert_eq!(standby.take_over().unwrap(), None);
-        // it learns the number to give its word to, and gives it with the next: one of three, the
-        // standby is the one cut off
-        word(&mut c.machines[1], SILENT);
         assert_eq!(c.machines[1].test_saved().0, None);
+        // it gives its word to the number it learned so: one of three, the standby is the one cut
+        // off
         word(&mut c.machines[1], SILENT);
         let promised = c.machines[1].test_saved().0;
         assert!(promised.is_some());
         assert_eq!(standby.take_over().unwrap(), None);
         // two of three, and their words last only so long
-        word(&mut c.machines[2], SILENT);
-        assert_eq!(standby.take_over().unwrap(), None);
         word(&mut c.machines[2], SILENT);
         assert_eq!(standby.take_over_at(Instant::now() + counts(2)), Ok(None));
         let epoch = standby.take_over().unwrap().unwrap();
@@ -895,6 +884,65 @@ mod tests {
         }
         assert!(online(&c.machines[0]));
         assert!(places(&standby) && !places(&old));
+    }
+
+    /// Two standbys, one of which has not heard what changed: a machine that was told so gives it no
+    /// word, and it does not go on; with the later copy it does. What a machine promised and what
+    /// it was told outlive its program.
+    #[test]
+    fn a_standby_with_an_older_copy_than_another_does_not_go_on() {
+        let mut c = cluster();
+        c.authority
+            .name_standbys(c.nodes[0], &c.nodes[1..])
+            .unwrap();
+        let mut held = [String::new(), String::new()];
+        let mut give = |c: &mut Cluster, k: usize| {
+            c.machines[k].ask_copy(held[k - 1].clone());
+            ask(&mut c.machines[k], &c.authority).unwrap();
+            let bytes = c.machines[k].take_copy().unwrap();
+            held[k - 1] = crate::hash(&bytes);
+            Copy::read(&bytes).unwrap()
+        };
+        let first = give(&mut c, 2);
+        let mut third = Authority::create_from(&c.root.join("third"), &first).unwrap();
+        third.stand_by().unwrap();
+        // the operator's change, which machine 2 alone has when the coordinator is lost
+        c.authority.revoke(c.client).unwrap();
+        give(&mut c, 1);
+        ask(&mut c.machines[1], &c.authority).unwrap();
+        ask(&mut c.machines[0], &c.authority).unwrap();
+        let told = c.machines[0].test_saved().1;
+        assert_eq!(told, c.machines[1].test_saved().1);
+        assert!(told > Some(first.edition), "{told:?}");
+
+        let sites = [bind(), bind(), bind()];
+        let routes: Vec<_> = sites.iter().map(|s| s.local_addr().unwrap()).collect();
+        for machine in &mut c.machines[..2] {
+            machine.configure_routes(routes.clone(), None).unwrap();
+        }
+        let word = |c: &mut Cluster, third: &Authority| {
+            for machine in &mut c.machines[..2] {
+                machine.test_silent(SILENT);
+                machine.test_next(2);
+                assert!(ask_at(machine, &sites[2], third).is_err());
+            }
+            third.take_over().unwrap()
+        };
+        for _ in 0..2 {
+            assert_eq!(word(&mut c, &third), None, "its copy is an older one");
+        }
+        let later = give(&mut c, 2);
+        third.hold(&later).unwrap();
+        assert_eq!(third.hold(&first), Err(Error::Replay), "not back to it");
+        assert_eq!(
+            word(&mut c, &third),
+            None,
+            "they learn that it is a later one"
+        );
+        let epoch = word(&mut c, &third).unwrap();
+        assert_eq!(c.machines[0].test_saved(), (Some(epoch.number), told));
+        let text = std::fs::read_to_string(c.root.join("worker0/registry-fence.json")).unwrap();
+        assert!(text.contains(&epoch.number.0.to_string()), "{text}");
     }
 
     /// A coordinator that most machines do not ask any more sends the others to its standby, and
