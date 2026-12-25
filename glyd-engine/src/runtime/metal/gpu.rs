@@ -130,10 +130,17 @@ pub const KERNELS: &[&str] = &[
     "many_16_1",
     "many_16_2",
     "many_16_4",
+    "turns_6_64",
+    "turns_6_32",
+    "turns_5_64",
+    "turns_5_32",
+    "turns_4_64",
+    "turns_4_32",
 ];
 
 /// Those of them that only the form with registers has (`Gpu::registers`).
-const REGISTERS_ONLY: [&str; 3] = ["places", "attention_heads_8", "attention_heads_16"];
+const REGISTERS_ONLY: [&str; 9] =
+    ["places", "attention_heads_8", "attention_heads_16", "turns_6_64", "turns_6_32", "turns_5_64", "turns_5_32", "turns_4_64", "turns_4_32"];
 
 /// The kernels of `source`, their arithmetic compiled as it is written: the one place that compiles any. Metal by itself compiles for its fast mode, in which
 /// the compiler may order a sum anew and take out a step that algebra says does nothing, as the rounding of a weight is (`gq_weights`). What it makes of that
@@ -300,6 +307,8 @@ struct Fast<'a> {
     rows: usize,
     cols: usize,
     stride: usize,
+    /// `PackRef::halves`.
+    halves: bool,
 }
 
 /// How a head makes a logit of its product, as `largest` applies it: the product rounded to bf16 (`rounds` 1 and 2), times `scale`, rounded again (2); the
@@ -311,7 +320,8 @@ pub struct HeadRule {
     pub masked: (u32, u32),
 }
 
-/// The most SIMD groups of a group of `many` (products.metal's TILES), and the most parts a matrix's columns are cut in (a SIMD group each).
+/// The most SIMD groups of a group of `many` (products.metal's TILES), which are those of one of `turns`, and the most parts a matrix's columns are cut in (a
+/// SIMD group each).
 const TILES: usize = 4;
 const PARTS: usize = 8;
 
@@ -325,6 +335,12 @@ pub const ONE_ORDER: usize = 48;
 /// 2,560 in four, of 4,096 to 32,768 in two or no slower in them than a hundredth part of a step.)
 fn parts_of(rows: usize) -> usize {
     (128 * 64usize).div_ceil(rows.max(1)).next_power_of_two().clamp(2, PARTS)
+}
+
+/// The SIMD groups that share a row of `dim` values in its norm (kernels.metal): 256 values each, eight at most (NORM_PARTS). Part of the order of adding, as
+/// `parts_of` is: by the row's width alone.
+fn norm_parts(dim: usize) -> usize {
+    (dim / 256).clamp(1, 8)
 }
 
 /// The pairs of one expert at most that a group of `experts` (products.metal) takes together, and those that a group of its kernel of few takes.
@@ -400,23 +416,25 @@ struct Cut {
 }
 
 /// How the `tokens` of a product by a matrix of `rows` rows (whole blocks of 64) in `bits` (16: dense) are cut among the kernels. Of a prompt, past `ONE_ORDER`
-/// tokens, groups of 128, 64 and 32 go by the kernel of many. What is left, and every token of a shorter pass, goes by the kernels of one order: which of
-/// them is a matter of time alone. Sixteen at a time by `own`, which reads a weight once for them all; what is left over them by `few`, four, two or one at a
-/// time, up to `FEW_MOST`, else by one more group of `own`, of eight or of sixteen. The first `written` tokens of a longer pass are rows of replies: cut apart
+/// tokens, groups of 128, 64 and 32 go by the kernel of many, or groups of 64 and 32 by the faster one of the same bits where `turns` says that this GPU and
+/// this matrix take it. What is left, and every token of a shorter pass, goes by the kernels of one order: which of them is a matter of time alone. Sixteen
+/// at a time by `own`, which reads a weight once for them all; what is left over them by `few`, four, two or one at a time, up to `FEW_MOST`, else by one more
+/// group of `own`, of eight or of sixteen. The first `written` tokens of a longer pass are rows of replies: cut apart
 /// from the prompt's after them, they go by the kernels of one order as well. Without `registers` (`Gpu::registers`) `own` decodes into a tile, which a dense
 /// weight pays for from thirteen tokens on; and its group of eight reads eight rows, which the input's buffer has to hold (it holds `held`).
-fn cut(registers: bool, bits: u32, rows: usize, tokens: usize, written: usize, held: usize) -> Vec<Cut> {
+fn cut(registers: bool, turns: bool, bits: u32, rows: usize, tokens: usize, written: usize, held: usize) -> Vec<Cut> {
+    let many = Some(turns);
     if tokens <= ONE_ORDER || written == 0 {
-        return cut_alike(registers, bits, rows, tokens, held, tokens > ONE_ORDER);
+        return cut_alike(registers, bits, rows, tokens, held, many.filter(|_| tokens > ONE_ORDER));
     }
     let written = written.min(tokens);
-    let mut out = cut_alike(registers, bits, rows, written, held, false);
-    out.extend(cut_alike(registers, bits, rows, tokens - written, held - written, true).into_iter().map(|c| Cut { at: written + c.at, ..c }));
+    let mut out = cut_alike(registers, bits, rows, written, held, None);
+    out.extend(cut_alike(registers, bits, rows, tokens - written, held - written, many).into_iter().map(|c| Cut { at: written + c.at, ..c }));
     out
 }
 
-/// `cut` of tokens that are all rows of replies or all a prompt's: whole groups by the kernel of many where `many` says so.
-fn cut_alike(registers: bool, bits: u32, rows: usize, tokens: usize, held: usize, many: bool) -> Vec<Cut> {
+/// `cut` of tokens that are all rows of replies or all a prompt's: whole groups by a kernel of many where `many` is one (true: `turns`).
+fn cut_alike(registers: bool, bits: u32, rows: usize, tokens: usize, held: usize, many: Option<bool>) -> Vec<Cut> {
     let (parts, dense, mut at, mut out) = (parts_of(rows), bits == 16, 0, Vec::new());
     // (`n` tokens by `kernel` in groups of `each`, a group's rows `high`)
     let mut launch = |kernel: String, n: usize, each: usize, high: usize, wide: usize, room: usize| {
@@ -426,12 +444,15 @@ fn cut_alike(registers: bool, bits: u32, rows: usize, tokens: usize, held: usize
         }
     };
     let mut left = tokens;
-    if many {
-        for eights in [4, 2, 1] {
-            let each = 8 * eights * TILES;
-            launch(format!("many_{bits}_{eights}"), left / each * each, each, 64, TILES, 0);
-            left %= each;
-        }
+    // (a kernel and the tokens of its group)
+    let groups = match many {
+        None => vec![],
+        Some(true) => vec![(format!("turns_{bits}_64"), 64), (format!("turns_{bits}_32"), 32)],
+        Some(false) => [4, 2, 1].map(|eights| (format!("many_{bits}_{eights}"), 8 * eights * TILES)).to_vec(),
+    };
+    for (kernel, each) in groups {
+        launch(kernel, left / each * each, each, 64, TILES, 0);
+        left %= each;
     }
     // (a part's sums, 64 rows of a group's tokens; a tile of 64 rows and 16 columns, whose place the sums take after it, is as large as those of sixteen)
     let sums = |tokens: usize| parts * 4 * 64 * if registers { tokens } else { 16 };
@@ -527,6 +548,8 @@ pub struct PackRef<'a> {
     pub words: [u32; 3],
     pub rows: usize,
     pub cols: usize,
+    /// Whether a 16-bit float holds each weight as products.metal's `turns` puts it by (`quant::in_halves`).
+    pub halves: bool,
 }
 
 /// A row-layout pack P [r, c] of `bits` (6, 5, 4) as its kernels read it.
@@ -759,7 +782,7 @@ impl Pass<'_> {
     /// `cut` says, together. The caller has held every buffer to these numbers.
     fn fast_product(&mut self, x: &Buf, m: &Fast, y: &Buf, tokens: usize) -> Result<()> {
         let written = if self.exact { tokens } else { self.written };
-        let launches = cut(self.gpu.registers, m.bits, m.rows, tokens, written, x.bytes / (4 * m.cols));
+        let launches = cut(self.gpu.registers, self.gpu.registers && m.halves, m.bits, m.rows, tokens, written, x.bytes / (4 * m.cols));
         self.beside(|p| {
             launches.iter().try_for_each(|&Cut { ref kernel, at, n, groups, wide, room }| {
                 let a = [
@@ -783,7 +806,7 @@ impl Pass<'_> {
         // (the rows in whole blocks of 64 by the products made for speed, where the columns are theirs: the rows left, every row otherwise, by the plain one)
         let fast = if bf16 && cols % 16 == 0 { rows / 64 * 64 } else { 0 };
         if fast > 0 {
-            self.fast_product(x, &Fast { bits: 16, data: w, data_at: 0, scales: w, scales_at: 0, rows: fast, cols, stride: rows }, y, tokens)?;
+            self.fast_product(x, &Fast { bits: 16, data: w, data_at: 0, scales: w, scales_at: 0, rows: fast, cols, stride: rows, halves: false }, y, tokens)?;
         }
         if fast == rows {
             return Ok(());
@@ -828,7 +851,7 @@ impl Pass<'_> {
         w.reach("gather")?;
         need("gather", &[(x, 0, sz(&[4, n / each, w.cols]), "input"), (ids, 0, sz(&[4, n]), "experts"), (y, 0, sz(&[4, n, o]), "output")])?;
         if w.bf16 && w.cols % 16 == 0 && o % 64 == 0 {
-            let m = Fast { bits: 16, data: w.buf, data_at: 0, scales: w.buf, scales_at: 0, rows: w.rows, cols: w.cols, stride: o };
+            let m = Fast { bits: 16, data: w.buf, data_at: 0, scales: w.buf, scales_at: 0, rows: w.rows, cols: w.cols, stride: o, halves: false };
             return self.fast_gather(x, &m, o, y, of);
         }
         let a = [Arg::B(x), Arg::B(w.buf), Arg::B(y), Arg::B(ids), Arg::U32(u(w.cols)?), Arg::U32(u(o)?), Arg::U32(u(experts)?), Arg::U32(u(each)?)];
@@ -847,7 +870,8 @@ impl Pass<'_> {
     #[allow(clippy::too_many_arguments)]
     pub fn rms_norm(&mut self, x: &Buf, at: usize, w: &Buf, y: &Buf, to: usize, dim: usize, rows: usize, eps: f32, mode: u32) -> Result<()> {
         need("rms_norm", &[(x, at, sz(&[4, dim, rows]), "input"), (w, 0, sz(&[4, dim]), "weight"), (y, to, sz(&[4, dim, rows]), "output")])?;
-        self.run("rms_norm", &[Arg::At(x, at), Arg::B(w), Arg::At(y, to), Arg::U32(u(dim)?), Arg::F32(eps), Arg::U32(mode)], (rows, 1, 1))
+        let a = [Arg::At(x, at), Arg::B(w), Arg::At(y, to), Arg::U32(u(dim)?), Arg::F32(eps), Arg::U32(mode)];
+        self.run_wide("rms_norm", &a, (rows, 1, 1), norm_parts(dim).min(self.gpu.widest("rms_norm")?))
     }
 
     /// out = silu(g) u, n values.
@@ -1024,7 +1048,8 @@ impl Pass<'_> {
         if matches!(p.fmt, 4..=6) {
             // (a step's bytes and a pair of steps' scales, by which a part's first row is found)
             let (step, first) = (128 * p.fmt as usize, row0 / 64 * (p.cols / 16));
-            let m = Fast { bits: p.fmt, data: p.data, data_at: first * step, scales: p.aux, scales_at: first / 2 * 128, rows: n, cols: p.cols, stride: n };
+            let (data_at, scales_at) = (first * step, first / 2 * 128);
+            let m = Fast { bits: p.fmt, data: p.data, data_at, scales: p.aux, scales_at, rows: n, cols: p.cols, stride: n, halves: p.halves };
             return self.fast_product(x, &m, y, tokens);
         }
         let a = [
@@ -1109,7 +1134,7 @@ impl Pass<'_> {
         }
         need("gq_gather", &[(x, 0, sz(&[4, n / each, p.cols]), "input"), (ids, 0, sz(&[4, n]), "experts"), (y, 0, sz(&[4, n, o]), "output")])?;
         if matches!(p.fmt, 4..=6) {
-            let m = Fast { bits: p.fmt, data: p.data, data_at: 0, scales: p.aux, scales_at: 0, rows: p.rows, cols: p.cols, stride: o };
+            let m = Fast { bits: p.fmt, data: p.data, data_at: 0, scales: p.aux, scales_at: 0, rows: p.rows, cols: p.cols, stride: o, halves: p.halves };
             return self.fast_gather(x, &m, o, y, of);
         }
         let a = [
@@ -1367,7 +1392,7 @@ mod tests {
                 PARTS
             } else if ours(&["experts_"]) {
                 EXPERT_PARTS
-            } else if ours(&["many_"]) {
+            } else if ours(&["many_", "turns_"]) {
                 TILES
             } else {
                 1
@@ -1389,24 +1414,31 @@ mod tests {
     #[test]
     fn a_products_tokens_are_each_cut_into_one_launch() {
         for (bits, rows) in [(6, 64), (5, 512), (4, 576), (4, 1088), (16, 1024), (16, 8192), (6, 12288), (6, 32768)] {
-            let fewer = |registers| (1..=48).all(|w| cut(registers, bits, rows, w + 128, w, 512).len() <= cut(registers, bits, rows, w + 128, 0, 512).len());
-            assert!(fewer(true) && fewer(false), "{bits} bits, {rows} rows");
+            let forms: &[(bool, bool)] = if bits == 16 { &[(true, false), (false, false)] } else { &[(true, true), (true, false), (false, false)] };
+            for &(registers, turns) in forms {
+                let launches = |tokens: usize, written: usize| cut(registers, turns, bits, rows, tokens, written, 512).len();
+                assert!((1..=48).all(|w| launches(w + 128, w) <= launches(w + 128, 0)), "{bits} bits, {rows} rows");
+            }
             let written = |t: usize| [0, 1, 3, 6, 16, 50, t].into_iter().filter(move |&w| w <= t);
             let counts = (1..=300).flat_map(|t| written(t).flat_map(move |w| [(t, w, t), (t, w, t + 2), (t, w, 512)]));
-            for ((tokens, written, held), registers) in counts.flat_map(|c| [(c, true), (c, false)]) {
-                let (mut at, what) = (0, format!("{bits} bits, {rows} rows, {tokens} tokens of {held}, {written} of them written, registers {registers}"));
-                for c in cut(registers, bits, rows, tokens, written, held) {
+            for ((tokens, written, held), (registers, turns)) in counts.flat_map(|c| forms.iter().map(move |&f| (c, f))) {
+                let (mut at, what) =
+                    (0, format!("{bits} bits, {rows} rows, {tokens} tokens of {held}, {written} of them written, registers {registers}, turns {turns}"));
+                for c in cut(registers, turns, bits, rows, tokens, written, held) {
                     let (name, size) = c.kernel.rsplit_once('_').map(|(k, n)| (k, n.parse::<usize>().unwrap())).unwrap();
                     let (kind, of) = name.split_once('_').unwrap();
                     let (each, high, wide) = match kind {
                         "many" => (8 * size * TILES, 64, TILES),
+                        "turns" => (size, 64, TILES),
                         "own" => (8 * size, 64, parts_of(rows)),
                         _ => (size, if bits == 16 { 32 } else { 64 }, parts_of(rows)),
                     };
                     assert!(c.at == at && c.n > 0 && c.groups == (rows / high, c.n.div_ceil(each)) && c.wide == wide, "{what}: {c:?}");
                     assert!(of == bits.to_string() && super::KERNELS.contains(&c.kernel.as_str()), "{what}: {c:?}");
                     assert!(kind == "few" || c.n >= 8 || kind == "own" && (registers || size == 1 && c.at + 8 <= held), "{what}: {c:?}");
-                    assert!(kind != "many" || tokens > ONE_ORDER && c.at >= written, "{what}: {c:?}");
+                    assert!(!matches!(kind, "many" | "turns") || tokens > ONE_ORDER && c.at >= written && turns == (kind == "turns"), "{what}: {c:?}");
+                    // (`turns` writes a group's tokens whole)
+                    assert!(kind != "turns" || c.n % each == 0, "{what}: {c:?}");
                     assert!(c.at >= written || c.at + c.n <= written || tokens <= ONE_ORDER, "{what}: {c:?}");
                     at += c.n;
                 }
@@ -1749,6 +1781,54 @@ mod tests {
     fn a_product_of_any_count_of_tokens_is_each_tokens_own() {
         // (in both forms of the kernels: `Gpu::registers`)
         [Gpu::open().unwrap(), Gpu::built(false).unwrap()].iter().for_each(of_any_count);
+    }
+
+    /// A prompt's products by a matrix of a block layout are to the bit the CPU's sums, column after column in one chain, whichever kernel makes them: weights
+    /// from 2^-26 to 6, which a 16-bit float holds as `turns` puts them by, and weights a part of which it does not (too large, too small), which go by `many`.
+    #[test]
+    fn a_prompts_product_is_one_chain_to_the_bit() {
+        for g in [Gpu::open().unwrap(), Gpu::built(false).unwrap()] {
+            for (rows, cols) in [(64usize, 32usize), (192, 160), (1088, 416)] {
+                let x = fill("a prompt's x", 224 * cols, -3.0, 3.0);
+                let xb = g.upload(&x).unwrap();
+                // (the rows' sizes apart: each run of 32 weights has a scale of its own)
+                for (least, most, held) in [(-17, 6, true), (-17, 10, false), (-30, 6, false)] {
+                    let sized = |i: usize, v: f32| v * 2f32.powi(least + (i / cols * 11 + i % cols / 32) as i32 % (most - least + 1));
+                    let w: Vec<u16> =
+                        fill("a prompt's w", rows * cols, -0.1, 0.1).iter().enumerate().map(|(i, &v)| (sized(i, v).to_bits() >> 16) as u16).collect();
+                    for bits in [6, 5, 4] {
+                        let (p, mut back) = (
+                            match bits {
+                                6 => pack::pack_int6_checked(&w, rows, cols),
+                                5 => pack::pack_int5_checked(&w, rows, cols),
+                                _ => pack::pack_int4_checked(&w, rows, cols),
+                            }
+                            .unwrap(),
+                            w.clone(),
+                        );
+                        assert!(match bits {
+                            6 => pack::unpack_int6(&p, &mut back),
+                            5 => pack::unpack_int5(&p, &mut back),
+                            _ => pack::unpack_int4(&p, &mut back),
+                        });
+                        let m = QMat::of_tiered(&g, &p).unwrap();
+                        assert_eq!(m.halves(), held, "{bits} bits, {rows} x {cols}, 2^{least} to 2^{most}");
+                        let back: Vec<f32> = back.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+                        let want: Vec<f32> = x.chunks(cols).flat_map(|r| back.chunks(cols).map(|w| in_order(w, r, 1)).collect::<Vec<_>>()).collect();
+                        for tokens in [64, 96, 128, 224] {
+                            let y = g.upload(&vec![12345.0f32; (tokens + 8) * rows]).unwrap();
+                            let mut p = g.pass().unwrap();
+                            m.product(&mut p, &xb, &y, tokens).unwrap();
+                            p.wait().unwrap();
+                            let (got, past) = y.read::<f32>().split_at(tokens * rows);
+                            let apart = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                            let what = format!("{bits} bits, {rows} x {cols}, 2^{least} to 2^{most}, {tokens} tokens, registers {}", g.registers);
+                            assert!(apart == 0 && past.iter().all(|&v| v == 12345.0), "{what}: {apart} values apart, or some past the last");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn of_any_count(g: &Gpu) {
