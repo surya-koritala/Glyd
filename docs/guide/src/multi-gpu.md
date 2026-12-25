@@ -123,14 +123,16 @@ How another machine joins:
   machine's own name). A cluster of another release is listed with what to do, and not joined: a cluster runs one release.
 - Both screens then show the same four check words, and both operators are asked. Say yes only where the words are the same:
   other words mean that another machine stands between the two. Without the yes on the first machine nothing joins, and being
-  seen on the network gives a machine nothing. The first machine asks about one machine at a time; a machine it said no to is
-  heard again after 30 seconds, then a minute, and so on, and many that ask at once are turned away for a while.
+  seen on the network gives a machine nothing. The first machine asks about one machine at a time. A machine it said no to is
+  heard again after 30 seconds, then a minute, then two, up to ten: one that keeps asking and is always told no is on the
+  screen five times in the first ten minutes, and after that once in ten minutes at most. No address is heard more than six
+  times in ten minutes, and all of them together not more than forty.
 - The machine uses its own copy of the model where its Hugging Face cache has the same files, else it asks whether to take them
   from the first machine. `--model DIR|NAME` names a copy; a Mac needs one of its own.
 - While the first machine waits for others, and only then, it is announced by multicast DNS on its private networks and listens
-  on TCP 9743. What is announced is the cluster's name, its Glyd release and its address, to everyone on those networks: where
-  the machine's own name is not for them, give `--cluster NAME`, or start `up` with `--no-announce`. Once all are there both end.
-  `glyd cluster status` says whether it is open; `glyd cluster ls` has it as `joining` in each entry.
+  on TCP 9743. What is announced is the cluster's name, its Glyd release and its address, to everyone on those networks, so
+  anyone there sees which release waits. Where the machine's own name is not for them, give `--cluster NAME`, or start `up`
+  with `--no-announce`. Once all are there both end. `glyd cluster status` says whether it is open; `glyd cluster ls` has it as `joining` in each entry.
 - Where nothing is found, the likely reasons are a Mac that has not let the program onto the local network (System Settings >
   Privacy & Security > Local Network), a firewall or a network that stops multicast (guest Wi-Fi, most VPNs), and an `up` that does
   not wait for machines. `join --at ADDRESS`, the address the first machine shows, needs no multicast.

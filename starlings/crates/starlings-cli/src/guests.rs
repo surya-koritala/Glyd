@@ -336,6 +336,24 @@ mod tests {
         guests.arrive(ip(1), "one", now).unwrap();
         assert!(guests.refused.is_empty());
     }
+    /// A machine that asks again as soon as it is heard, and an operator who always says no: five
+    /// questions in the first ten minutes, then one in ten minutes.
+    #[test]
+    fn a_machine_always_told_no_is_seldom_on_the_screen() {
+        let t = Instant::now();
+        let mut guests = Guests::default();
+        let mut asked = Vec::new();
+        for second in 0..7200 {
+            let now = at(t, second);
+            if guests.arrive(ip(1), "one", now).is_ok() {
+                guests.put(now - READ);
+                assert_eq!(guests.typed("n", now), Answer::No("one"));
+                asked.push(second);
+            }
+        }
+        assert_eq!(asked.iter().filter(|s| **s < 600).count(), 5);
+        assert!(asked[5..].windows(2).all(|w| w[1] - w[0] >= 600));
+    }
     #[test]
     fn an_address_has_one_place_in_a_line_of_eight() {
         let t = Instant::now();
