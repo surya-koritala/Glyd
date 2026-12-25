@@ -99,7 +99,8 @@ No release of Glyd has Glyd Code yet. Until one has, `glyd code` opens the OpenC
 
 - **The program.** It is not part of Glyd's own download. The first `glyd code` says how large it is and asks once; it then downloads the one that belongs to
   this version of Glyd, and checks it as `glyd update` checks a release. `glyd update --glyd-code` does the same with no question. `glyd code --remove` takes it
-  away, and leaves your settings and conversations. Its licences are beside it (`LICENSES.txt`).
+  away, and leaves your settings and conversations. Its licences are beside it (`LICENSES.txt`). It has no certificate from Apple or Microsoft yet, so a copy that you
+  download by hand in a browser may be stopped at its first start: [Unsigned downloads](install.md#unsigned-downloads) says how to go on.
 - **The model.** Where a `glyd serve` or the background service runs here already, its model is used, and `glyd code` alone is enough. Else the model you
   name is loaded (and downloaded first, where it is not here), and let go when Glyd Code ends, or is killed. The first line says which model answers, at which
   level, and with how much context; the panel beside the conversation says it too, with the memory the model holds. Where `glyd code` itself is killed, Glyd Code

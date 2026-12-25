@@ -1299,7 +1299,10 @@ fn processes() -> Vec<(u32, u32)> {
 /// `c` with this process's own terminal, waited for to its end: its exit code. This process asked to end asks it to. `held`: the port of the model that it knows (`Guard`), where it has one.
 fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListener>) -> Result<i32, String> {
     let mut guard = held.map(Guard::stand).transpose()?;
-    let child = held.map_or_else(|| c.spawn(), |l| crate::os::spawn_holding(&mut c, l));
+    let child = match held {
+        Some(l) => crate::os::spawn_holding(&mut c, l),
+        None => c.spawn(),
+    };
     let mut child = child.map_err(|e| format!("{name} did not start: {e}"))?;
     if let Some(g) = &mut guard {
         g.watch(&child);
