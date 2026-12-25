@@ -674,7 +674,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
         }
         _ => return Err(USAGE.into()),
     };
-    let reply: Reply = match admin_call(&paths.state, &command) {
+    let asked = match command {
+        Command::Status | Command::Nodes => answers(&paths.state),
+        _ => paths.state.clone(),
+    };
+    let reply: Reply = match admin_call(&asked, &command) {
         Ok(reply) => reply,
         Err(starlings_security::Error::AdminOutcomeUnknown) => {
             return Err("REFUSED: CONTROL_UNAVAILABLE: outcome unknown; check status".into());
@@ -696,10 +700,38 @@ pub fn run(args: &[OsString]) -> Result<()> {
     if !reply.ok {
         return Err(format!("{}: {}", reply.code, reply.message));
     }
+    let joining = crate::up::joining(&asked);
+    let message = match (&command, &joining) {
+        (Command::Nodes, Some(joining)) => listed(reply.message, joining.open),
+        _ => reply.message,
+    };
     acknowledgement(
         std::io::stdout().lock(),
-        format_args!("{}: {}", reply.code, reply.message),
-    )
+        format_args!("{}: {message}", reply.code),
+    )?;
+    match (command, joining) {
+        (Command::Status, Some(joining)) => {
+            acknowledgement(std::io::stdout().lock(), format_args!("{}", joining.words))
+        }
+        _ => Ok(()),
+    }
+}
+/// `cluster nodes`' list with whether machines may ask to join now (`joining`), the same in every
+/// entry. Programs read this list, `up` among them: what is new in it is a field, never a line
+/// beside it nor another shape.
+fn listed(nodes: String, open: bool) -> String {
+    #[derive(Serialize)]
+    struct Listed {
+        #[serde(flatten)]
+        node: starlings_security::NodeSummary,
+        joining: &'static str,
+    }
+    let joining = if open { "open" } else { "closed" };
+    serde_json::from_str::<Vec<_>>(&nodes)
+        .ok()
+        .map(|nodes| nodes.into_iter().map(|node| Listed { node, joining }))
+        .and_then(|listed| serde_json::to_string(&listed.collect::<Vec<_>>()).ok())
+        .unwrap_or(nodes)
 }
 fn init(paths: Paths, addresses: Vec<SocketAddr>) -> Result<()> {
     if addresses.is_empty()
@@ -781,9 +813,8 @@ fn init(paths: Paths, addresses: Vec<SocketAddr>) -> Result<()> {
     }
     output
 }
-fn prepare(paths: Paths, invite: &Path) -> Result<()> {
-    let (input, name) = private_parent(invite)?;
-    let invitation = Invitation::load(&input, &name).map_err(security)?;
+/// The key this machine asks to join `cluster` with, made where it has none yet.
+fn pending(paths: &Paths, cluster: starlings_protocol::ClusterId) -> Result<Identity> {
     let lock = paths.lock_new()?;
     if paths.state.join("config.json").exists() || paths.state.join("left.json").exists() {
         return Err("ALREADY_INITIALIZED: use a separate state directory".into());
@@ -791,14 +822,45 @@ fn prepare(paths: Paths, invite: &Path) -> Result<()> {
     let identity = if paths.state.join("pending.json").exists() {
         Identity::load(lock.directory(), "pending.json").map_err(security)?
     } else {
-        let id = Identity::generate(invitation.cluster()).map_err(security)?;
+        let id = Identity::generate(cluster).map_err(security)?;
         id.save(lock.directory(), "pending.json")
             .map_err(security)?;
         id
     };
-    if identity.cluster() != invitation.cluster() {
+    if identity.cluster() != cluster {
         return Err("CLUSTER_MISMATCH: pending identity belongs to another cluster".into());
     }
+    Ok(identity)
+}
+/// The node and the fingerprint of the key that the state directory `worker` asks to join
+/// `cluster` with.
+pub(crate) fn asks_as(
+    worker: &Path,
+    cluster: starlings_protocol::ClusterId,
+) -> Result<(NodeId, String)> {
+    let paths = Paths {
+        state: worker.into(),
+        cache: worker.join("cache"),
+    };
+    let identity = pending(&paths, cluster)?;
+    Ok((identity.node(), identity.request_fingerprint().to_string()))
+}
+/// The state directory whose daemon answers what is asked of `state`: its own, or, where `up` or
+/// `join` made it, that of this machine's part in the cluster.
+fn answers(state: &Path) -> PathBuf {
+    let parts = ["coordinator", "stage", "stage0"].map(|part| state.join(part));
+    match state.join("config.json").exists() {
+        true => state.into(),
+        false => parts
+            .into_iter()
+            .find(|part| part.join("config.json").exists())
+            .unwrap_or_else(|| state.into()),
+    }
+}
+fn prepare(paths: Paths, invite: &Path) -> Result<()> {
+    let (input, name) = private_parent(invite)?;
+    let invitation = Invitation::load(&input, &name).map_err(security)?;
+    let identity = pending(&paths, invitation.cluster())?;
     acknowledgement(
         std::io::stdout().lock(),
         format_args!(
@@ -1042,6 +1104,31 @@ pub fn mark_left(directory: &PrivateDir, config: &Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Scripts read `cluster nodes` as v0.43.0 printed it: the answer of today still reads so,
+    /// one JSON list on one line, and what is new is a field of its entries.
+    #[test]
+    fn a_reader_of_the_older_list_of_nodes_reads_todays() {
+        #[derive(serde::Deserialize, PartialEq, Debug)]
+        struct Older {
+            node: String,
+            role: String,
+            status: String,
+            schedulable: bool,
+            fresh_links: usize,
+        }
+        let older = r#"[{"node":"00000000-0000-4000-8000-000000000001","role":"worker","status":"online","schedulable":true,"fresh_links":1},{"node":"00000000-0000-4000-8000-000000000002","role":"controller","status":"offline","schedulable":false,"fresh_links":0}]"#;
+        let read = |text: &str| serde_json::from_str::<Vec<Older>>(text).unwrap();
+        for (open, word) in [(true, "open"), (false, "closed")] {
+            let newer = super::listed(older.into(), open);
+            assert_eq!(read(&newer), read(older));
+            assert_eq!(newer.lines().count(), 1);
+            // (nothing else is new, nor in another order)
+            assert_eq!(newer.replace(&format!(r#","joining":"{word}""#), ""), older);
+            assert_eq!(newer.matches(word).count(), 2);
+        }
+        assert_eq!(super::listed("[]".into(), true), "[]");
+        assert_eq!(super::listed("not a list".into(), true), "not a list");
+    }
     #[test]
     fn completed_acknowledgement_preserves_text_and_reports_write_or_flush_failure() {
         use std::io::{self, Write};

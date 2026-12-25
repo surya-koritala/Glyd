@@ -20,10 +20,13 @@ pub mod ui;
 // The commands' own modules (the `starlings` program's before they were this library's, so that `glyd cluster` runs them too).
 mod cluster;
 mod cluster_plan;
+mod console;
 mod daemon;
 mod discovery;
+mod guests;
 mod links;
 mod models;
+mod nearby;
 mod service;
 mod service_template;
 #[cfg(feature = "test-backend")]

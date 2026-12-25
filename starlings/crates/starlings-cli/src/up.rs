@@ -14,6 +14,7 @@
 //! confirms.
 use crate::{
     cluster_plan::{self, Member},
+    console,
     routes::{PipelineRoute, PipelineStage, StageRoute},
 };
 use base64::Engine as _;
@@ -24,7 +25,6 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
-    io::{BufRead, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -36,12 +36,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod meet;
+pub(crate) use meet::joining;
+
 type Result<T> = std::result::Result<T, String>;
 
 const USAGE: &str = "usage: starlings up --model DIR|HUB_NAME[:LEVEL] [--engine FILE] [--gpu-lib FILE] \
-                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1|2] [--drafts N] [--standby 2-8] [--verify-files] [--yes]\n\
-                     \x20      starlings join --model DIR|HUB_NAME[:LEVEL] [--engine FILE] [--gpu-lib FILE] \
-                     [--host IP] [--verify-files] [--yes]\n\
+                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1|2] [--drafts N] [--standby 2-8] \
+                     [--cluster NAME] [--no-announce] [--verify-files] [--yes]\n\
+                     \x20      starlings join [--model DIR|HUB_NAME[:LEVEL] | --from-first] [--cluster NAME] \
+                     [--at IP[:PORT]] [--engine FILE] [--gpu-lib FILE] [--host IP] [--verify-files] [--yes]\n\
                      LEVEL: penguin, kestrel, linnet or wren (none: the best the machines hold together)";
 // ponytail: fixed ports; flags when two of these run on one machine.
 const BASE: u16 = 9741;
@@ -183,6 +187,12 @@ struct Options {
     gpu_lib: Option<PathBuf>,
     machines: u32,
     host: Option<IpAddr>,
+    /// `--cluster`: the name `up` is announced under, or the one `join` looks for.
+    cluster: Option<String>,
+    /// `join --at`: where the first machine hears those that ask, not looked for.
+    at: Option<SocketAddr>,
+    /// Not with `up --no-announce`.
+    announce: bool,
     /// `--standby`: the place of the machine that goes on as the coordinator where the first is
     /// lost (#582).
     standby: Option<u32>,
@@ -210,6 +220,11 @@ impl Options {
     /// The options of `args`; a model file whose stamp is the one in the seal of `state` (the
     /// state directory of an earlier `up` or `join`) is not read again (#1316).
     fn parse_in(args: &[OsString], state: Option<&Path>) -> Result<Self> {
+        Self::parse_for(args, state, false)
+    }
+    /// The options of `up`, or of a machine that `joins`: it may name no model, which the first
+    /// machine then names (`model` is empty until it has).
+    fn parse_for(args: &[OsString], state: Option<&Path>, joins: bool) -> Result<Self> {
         let mut options = Self {
             model: PathBuf::new(),
             from_first: false,
@@ -217,6 +232,9 @@ impl Options {
             gpu_lib: None,
             machines: 1,
             host: None,
+            cluster: None,
+            at: None,
+            announce: true,
             standby: None,
             context: 4096,
             sessions: 1,
@@ -244,6 +262,10 @@ impl Options {
                 options.from_first = true;
                 continue;
             }
+            if flag == "--no-announce" && !joins {
+                options.announce = false;
+                continue;
+            }
             let value = args.next().ok_or(USAGE)?;
             let number = || value.to_str().and_then(|v| v.parse().ok()).ok_or(USAGE);
             let path = || fs::canonicalize(value).map_err(|e| format!("{}: {e}", value.display()));
@@ -261,6 +283,26 @@ impl Options {
                 "--host" => {
                     options.host = Some(value.to_str().and_then(|v| v.parse().ok()).ok_or(USAGE)?)
                 }
+                "--cluster" => {
+                    let name = value.to_str().ok_or(USAGE)?;
+                    if !starlings_security::pairing::name_ok(name) {
+                        return Err(
+                            "--cluster NAME is 1 to 63 letters, digits, '.', '-' and '_'".into(),
+                        );
+                    }
+                    options.cluster = Some(name.into());
+                }
+                "--at" if joins => {
+                    let text = value.to_str().ok_or(USAGE)?;
+                    let at = text
+                        .parse()
+                        .or_else(|_| {
+                            text.parse()
+                                .map(|ip| SocketAddr::new(ip, meet::door_port()))
+                        })
+                        .map_err(|_| USAGE)?;
+                    options.at = Some(at);
+                }
                 "--standby" => {
                     let machine: u32 = number()?;
                     options.standby = Some(machine.checked_sub(1).ok_or(USAGE)?);
@@ -271,7 +313,9 @@ impl Options {
                 _ => return Err(USAGE.into()),
             }
         }
-        if options.model.as_os_str().is_empty() != options.from_first
+        let named = !options.model.as_os_str().is_empty();
+        if (named && options.from_first)
+            || (!named && !options.from_first && !joins)
             || !(1..=cluster_plan::MAX_MEMBERS as u32).contains(&options.machines)
         {
             return Err(USAGE.into());
@@ -310,7 +354,7 @@ impl Options {
         if options.gpu_lib.is_none() {
             options.gpu_lib = beside("libglyd_gpu_cuda13.so");
         }
-        if options.from_first {
+        if !named {
             // (a machine that took them before, its cluster saved here)
             let saved = |name: &str| {
                 let state = state?;
@@ -319,8 +363,15 @@ impl Options {
                     .to_owned();
                 crate::model_take::taken(state, &manifest.try_into().ok()?)
             };
-            match saved("up.json").or_else(|| saved("join.json")) {
-                Some(taken) => options.model = taken,
+            // (one that joined with files of its own: where they are is noted beside its stage)
+            let own = || {
+                let state = state.filter(|s| s.join("join.json").exists())?;
+                read_json(&state.join("model.json"))["model"]
+                    .as_str()
+                    .map(PathBuf::from)
+            };
+            match saved("up.json").or_else(|| saved("join.json")).or_else(own) {
+                Some(model) => options.model = model,
                 None => return Ok(options),
             }
         }
@@ -399,11 +450,7 @@ fn model_dir(model: &Path, engine: &Path, yes: bool) -> Result<PathBuf> {
             .canonicalize()
             .map_err(|e| format!("{}: {e}", model.display()));
     };
-    let hub = std::env::var_os("HF_HUB_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub")))
-        .or_else(|| dirs::home_dir().map(|h| h.join(".cache/huggingface/hub")))
-        .ok_or("no Hugging Face cache directory")?;
+    let hub = hub_cache().ok_or("no Hugging Face cache directory")?;
     let repo = hub.join(format!("models--{}", name.replace('/', "--")));
     if !repo.join("refs/main").exists() {
         let digest =
@@ -436,6 +483,13 @@ fn model_dir(model: &Path, engine: &Path, yes: bool) -> Result<PathBuf> {
         .map_err(|e| e.to_string())
 }
 
+fn hub_cache() -> Option<PathBuf> {
+    std::env::var_os("HF_HUB_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub")))
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cache/huggingface/hub")))
+}
+
 /// From the first machine to another: its one-time invitation, its place (`index`, the stage it
 /// serves, of `machines`) and the workload.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -461,6 +515,10 @@ struct JoinCode {
     /// files that differ.
     #[serde(default)]
     listing: String,
+    /// The model's name and revision on the Hub, where the first machine has it from there
+    /// (`meet::hub_name`): another machine finds a copy of its own by it.
+    #[serde(default)]
+    hub: Option<[String; 2]>,
 }
 /// From another machine back: what the first approves and plans with. Its numbers are its own
 /// word: bounded (`Member::validate`) before they are planned with.
@@ -801,16 +859,6 @@ fn summary(o: &Options, layers: Option<u32>) -> Result<()> {
     );
     Ok(())
 }
-fn read_line(prompt: &str) -> Result<String> {
-    print!("{prompt}");
-    std::io::stdout().flush().map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    Ok(line.trim().to_owned())
-}
 fn encode(value: &impl serde::Serialize) -> Result<String> {
     let json = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
@@ -875,17 +923,10 @@ fn confirm(question: &str, yes: bool) -> Result<()> {
     if yes {
         return Ok(());
     }
-    print!("{question} [y/N] ");
-    std::io::stdout().flush().map_err(|e| e.to_string())?;
-    let mut answer = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut answer)
-        .map_err(|e| e.to_string())?;
-    if matches!(answer.trim(), "y" | "Y" | "yes") {
-        Ok(())
-    } else {
-        Err("not started".into())
+    console::prompt(&format!("{question} [y/N] "))?;
+    match console::yes(&console::line()) {
+        true => Ok(()),
+        false => Err("not started".into()),
     }
 }
 pub(crate) fn gib(bytes: u64) -> String {
@@ -914,6 +955,27 @@ fn address_toward(peer: SocketAddr) -> Result<IpAddr> {
         ));
     }
     Ok(ip)
+}
+
+/// This machine's address on its LAN: the one its default route leaves from; without such a route
+/// (a network of its own, or one of IPv6 alone), the one address there is.
+fn own_address() -> Result<IpAddr> {
+    let why = match address_toward((Ipv4Addr::new(192, 0, 2, 1), 9).into()) {
+        Ok(ip) => return Ok(ip),
+        Err(why) => why,
+    };
+    let own = starlings_security::network::interfaces().map_err(|e| format!("{why}; {e:?}"))?;
+    let mut own = own.iter().map(|i| i.address).filter(|ip| {
+        !ip.is_loopback()
+            && starlings_security::network::local_address((*ip, 1).into(), false)
+            && !matches!(ip, IpAddr::V4(ip) if ip.is_link_local())
+    });
+    match (own.next(), own.next()) {
+        (Some(ip), None) => Ok(ip),
+        _ => Err(format!(
+            "{why}. Pass --host with this machine's LAN address"
+        )),
+    }
 }
 
 /// Daemons started here, each with its launch arguments; any still running are stopped when
@@ -2294,7 +2356,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
     let host = match (many, o.host) {
         (false, _) => IpAddr::V4(Ipv4Addr::LOCALHOST),
         (true, Some(host)) => host,
-        (true, None) => address_toward((Ipv4Addr::new(192, 0, 2, 1), 9).into())?,
+        (true, None) => own_address()?,
     };
     let saved = read_json(&state.join("up.json"));
     if coordinator.exists() && saved["machines"] != o.machines {
@@ -2437,12 +2499,12 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             0,
         )
     } else {
-        // Several machines: this one first; then each other one's join code, its approval, and
-        // the plan of all of them.
+        // Several machines: this one first; then the others as they come (`meet`), and the plan of
+        // all of them.
         println!("Starlings on this machine, the first of {}:", o.machines);
         summary(&o, Some(layers))?;
         println!(
-            "  cluster  on {host}:{} (this LAN); each other machine answers a join code",
+            "  cluster  on {host}:{} (this LAN); a machine joins it by a yes typed here",
             registry_port()
         );
         (me, standby, level) = (0, o.standby, o.level.clone());
@@ -2483,127 +2545,13 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             permit(coordinator, &node, &manifest, "infer")?;
             nodes.push(node);
         }
-        let release = engine_release(&o.engine)?;
-        let mut invitations = Vec::new();
-        let mut cluster = String::new();
-        println!(
-            "\nOn each other machine, run\n  glyd cluster join --model {}\nor, where it has none \
-             of the model's files, to take them from this machine:\n  glyd cluster join \
-             --from-first",
-            o.model.display()
-        );
-        // (#1316: a join code is good for five minutes from when it is made, and a machine reads
-        // all of its model files, minutes for a large release, before it asks for one: the codes
-        // are made once the operator says every machine is asking, so their five minutes are
-        // the machines' own; with --yes, at once, as before)
-        if !o.yes {
-            read_line(
-                "Each reads its model files first, then asks for its join code. When every one \
-                 asks, press Enter here for the codes (each is good for five minutes): ",
-            )?;
-        }
-        println!(
-            "Paste each machine's own join code when it asks (each is also in {}):",
-            state.display()
-        );
-        for k in 1..stages {
-            let invitation = invite(coordinator, "worker", &stage_dir(k))?;
-            cluster = cluster_check(&read_json(&invitation));
-            let code = encode(&JoinCode {
-                invitation: pack(read_json(&invitation)),
-                index: k as u32,
-                machines: o.machines,
-                context: o.context,
-                sessions: o.sessions,
-                drafts: o.drafts,
-                manifest: manifest.clone(),
-                release: release.clone(),
-                files: o.files.clone(),
-                listing: crate::model_files::listing(&o.assets),
-            })?;
-            write(state, &format!("join-code-{k}.json"), &code)?;
-            invitations.push(invitation);
-            println!("\nmachine {} of {}:\n{code}", k + 1, o.machines);
-        }
-        println!("\nEach shows this cluster check; it must read the same there: {cluster}\n");
-        // Each other machine's approval code, in any order: its place is in it.
         let me = Member {
             reads: reads_at(&o, 0),
             ..gpus[0].clone()
         };
-        let mut peers: Vec<Option<ApprovalCode>> = vec![None; stages - 1];
-        while peers.iter().any(Option::is_none) {
-            let left = peers.iter().filter(|p| p.is_none()).count();
-            let peer: ApprovalCode = decode(&read_line(&format!(
-                "Paste the code another machine shows ({left} to come): "
-            ))?)?;
-            let k = peer.index as usize;
-            let name = format!("machine {} ({})", k + 1, peer.host);
-            if !(1..stages).contains(&k) || peers[k - 1].is_some() {
-                return Err(format!("{name}: no machine of that place is still to come"));
-            }
-            same_release(&release, &peer.release)?;
-            if peer.manifest != manifest {
-                let here = format!("this machine ({host})");
-                return Err(different_files(
-                    (&here, &o.files, &manifest),
-                    (&name, &peer.files, &peer.manifest),
-                    crate::model_files::which_differ(&o.assets, &peer.listing, &here, &name),
-                ));
-            }
-            peer.member.validate().map_err(|e| format!("{name}: {e}"))?;
-            if peer.takes {
-                // (its engine describes its stages once it has them, and it is held to its kind
-                // there, before it takes the plan: an NVIDIA machine may take them from a Mac)
-                println!("{name} has none of the model's files: it takes them from this machine.");
-            } else {
-                same_boundary(
-                    &boundary,
-                    &peer.boundary,
-                    on_metal(&boundary) != on_metal(&peer.boundary),
-                    (&format!("this machine ({host})"), &name),
-                )?;
-                same_kind(&peer.member, &peer.boundary, &name)?;
-            }
-            if !node_name(&peer.node) || !node_name(&peer.fingerprint) {
-                return Err(format!("{name}: not a code from the other machine"));
-            }
-            println!(
-                "{name}: node {}, {} with {} of {} free",
-                peer.node,
-                peer.member.gpu,
-                gib(peer.member.free),
-                gib(peer.member.total)
-            );
-            // Another machine is approved by hand, even with --yes: its operator's screen shows
-            // the check of its node and key, and a code swapped on the way gives another
-            // (GLY-366).
-            let typed = read_line(&format!("To approve {name}, type the check it shows: "))?;
-            let norm = |c: &str| c.to_ascii_lowercase().replace(['-', ' '], "");
-            if norm(&typed) != norm(&check(&format!("{} {}", peer.node, peer.fingerprint))) {
-                return Err(format!("the check does not match: {name} is not approved"));
-            }
-            cli(
-                coordinator,
-                &["cluster", "approve", &peer.node, &peer.fingerprint],
-            )?;
-            // #1316: the path to the port its stage will take this machine's requests on, tried
-            // as soon as it is approved, before any stage reads its files: nothing listens
-            // there yet, so a machine that answers refuses at once; one that does not answer at
-            // all is behind a firewall that drops it (or one that drops every port nothing
-            // listens on: it is tried again once that stage has started, and named then).
-            let port = std::net::SocketAddr::new(peer.host, stage_port(k));
-            if probe(port) == Probe::Silent && probe(port) == Probe::Silent {
-                println!(
-                    "{name} does not answer on TCP {} (where stage {k} will take this machine's \
-                     requests) from this machine: a firewall may drop it. Let it through, or the \
-                     start stops once that stage has started.",
-                    port.port()
-                );
-            }
-            peers[k - 1] = Some(peer);
-        }
-        let peers: Vec<ApprovalCode> = peers.into_iter().flatten().collect();
+        let release = engine_release(&o.engine)?;
+        let forming = meet::Forming::new(&o, (state, coordinator), host, release, &boundary, &stop);
+        let peers = forming.all()?;
         let members: Vec<Member> = std::iter::once(me)
             .chain(peers.iter().map(|p| p.member.clone()))
             .collect();
@@ -2680,10 +2628,8 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         }
         // The invitations are spent.
         for k in 1..stages {
-            let _ = fs::remove_file(state.join(format!("join-code-{k}.json")));
-        }
-        for invitation in &invitations {
-            let _ = fs::remove_file(invitation);
+            let _ = fs::remove_file(state.join(meet::code_file(k)));
+            let _ = fs::remove_file(coordinator.join(format!("stage{k}.json")));
         }
         let client_node = nodes.pop().ok_or("no client")?;
         nodes.extend(peers.iter().map(|p| p.node.clone()));
@@ -3681,9 +3627,13 @@ struct Standing {
     schedulable: bool,
 }
 fn standing(coordinator: &Path) -> Option<BTreeMap<String, Standing>> {
-    let said = cli(coordinator, &["cluster", "nodes"]).ok()?;
-    let view: serde_json::Value =
-        serde_json::from_str(said.strip_prefix("NODES: ")?.trim()).ok()?;
+    standing_in(&cli(coordinator, &["cluster", "nodes"]).ok()?)
+}
+/// The list's own line and no other: `cli` gives both of a command's outputs, and a word on the
+/// second is no part of the list.
+fn standing_in(said: &str) -> Option<BTreeMap<String, Standing>> {
+    let list = said.strip_prefix("NODES: ")?.lines().next()?;
+    let view: serde_json::Value = serde_json::from_str(list).ok()?;
     view.as_array()?
         .iter()
         .map(|n| {
@@ -3843,14 +3793,14 @@ impl Health {
     }
 }
 
-/// `starlings join ...`: another machine's stage of a cluster `up` started. The join code is
-/// pasted at a prompt, never given on the command line (it carries a one-time invitation); the
-/// plan comes over the cluster's own channel once every machine is approved (#582).
+/// `starlings join ...`: another machine's stage of a cluster `up` started. It finds the first
+/// machine and asks to be let in (`meet`), or takes a join code pasted at a prompt, never given on
+/// the command line (it carries a one-time invitation); the plan comes over the cluster's own
+/// channel once every machine is approved (#582).
 pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
-    let mut o = Options::parse_in(args, Some(state))?;
+    let mut o = Options::parse_for(args, Some(state), true)?;
     state_root(state)?;
     let worker = state.join("stage");
-    let describe_dir = state.join("describe");
     // (#582: this machine went on as the coordinator, and does again)
     if worker.join("config.json").exists() && state.join("up.json").exists() {
         let saved: SavedUp = serde_json::from_value(read_json(&state.join("up.json")))
@@ -3865,120 +3815,98 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     if worker.join("config.json").exists() && state.join("join.json").exists() {
         return follow_again(state, &worker, o);
     }
-    // (#450: the first machine's code says which model, and it has the files)
-    let takes = o.model.as_os_str().is_empty();
-    if takes && cfg!(target_os = "macos") {
+    if o.from_first && cfg!(target_os = "macos") {
         return Err(
             "--from-first is not for a Mac yet: its GPU is asked for through the model. \
                     Give --model"
                 .into(),
         );
     }
-    // (#1316: the model files were read above, before the code is asked for: its five minutes go
-    // to joining, not to reading)
-    let paste = "Paste the join code from the first machine (it is good for five minutes from \
-                 when the first machine made it): ";
-    let code: JoinCode = decode(&read_line(&match takes {
-        true => paste.to_owned(),
-        false => format!("This machine's model files are read. {paste}"),
-    })?)?;
-    let release = engine_release(&o.engine)?;
-    same_release(&release, &code.release)?;
-    (o.context, o.sessions, o.drafts, o.machines) =
-        (code.context, code.sessions, code.drafts, code.machines);
-    o.validate_workload()?;
-    let stages = stages_of(o.machines);
-    let index = code.index as usize;
-    if o.machines < 2 || !(1..stages).contains(&index) {
-        return Err("not a code from the other machine".into());
-    }
-    if takes {
-        o.model_files = code.manifest.clone();
-        o.files = cluster_plan::shown(&code.files, 200);
-    }
-    if code.manifest != o.model_files {
-        return Err(different_files(
-            ("the first machine", &code.files, &code.manifest),
-            ("this machine", &o.files, &o.model_files),
-            crate::model_files::which_differ(
-                &o.assets,
-                &code.listing,
-                "this machine",
-                "the first machine",
-            ),
-        ));
-    }
-    let invitation_value = unpack(code.invitation)?;
-    let cluster = cluster_check(&invitation_value);
-    let invitation = write(state, "invitation.json", &invitation_value)?;
-    let endpoint = Invitation::load(&private(state)?, "invitation.json")
-        .map_err(|e| format!("invitation: {e:?}"))?
-        .endpoint();
-    let host = o.host.map_or_else(|| address_toward(endpoint), Ok)?;
-    let described = match takes {
-        true => None,
-        false => Some(model_of(&o, &describe_dir)?),
-    };
-    let me = match &described {
-        Some((_, _, device)) => gpus(device)?.swap_remove(0),
-        None => nvidia_gpus()?.swap_remove(0),
-    };
-    let me = Member {
-        reads: reads_at(&o, 0),
-        ..me
-    };
-    println!(
-        "Starlings: this machine joins the cluster at {endpoint} as machine {} of {}",
-        index + 1,
-        o.machines
-    );
-    println!("  cluster check {cluster} (the first machine shows it; it must be the same)");
-    summary(&o, described.as_ref().map(|d| d.0))?;
-    println!(
-        "  GPU 0    {}, {} of {} free; context {}, {} session(s), {} drafts",
-        me.gpu,
-        gib(me.free),
-        gib(me.total),
-        o.context,
-        o.sessions,
-        o.drafts
-    );
-    confirm("Join this cluster?", o.yes)?;
     // An earlier attempt that never joined left only its unapproved key.
     if worker.exists() {
         fs::remove_dir_all(&worker).map_err(|e| e.to_string())?;
     }
-    let prepared = cli(
-        &worker,
-        &["cluster", "prepare", &invitation.to_string_lossy()],
-    )?;
-    let (node, fingerprint) = (
-        field(&prepared, "node=")?,
-        field(&prepared, "fingerprint=")?,
-    );
-    let engine =
-        starlings_adapters::service::executable_digest(&o.engine).map_err(|e| format!("{e:?}"))?;
-    let approval = encode(&ApprovalCode {
-        node: node.clone(),
-        fingerprint: fingerprint.clone(),
+    // (#1316: the model files were read above, and the engine is asked of them, before a code is
+    // asked for: its five minutes go to joining, not to reading)
+    let described = match o.model.as_os_str().is_empty() {
+        true => None,
+        false => {
+            println!("This machine's model files are read.");
+            Some(model_of(&o, &state.join("describe"))?)
+        }
+    };
+    let gpu = match &described {
+        Some((_, _, device)) => Some(gpus(device)?.swap_remove(0)),
+        None => nvidia_gpus().ok().map(|mut g| g.swap_remove(0)),
+    };
+    let asker = meet::Asker {
+        o: &o,
+        worker: &worker,
+        gpu,
+    };
+    let came = asker.come()?;
+    let (ready, invitation) = match came {
+        meet::Came::Code(code) => {
+            let invitation = unpack(code.invitation.clone())?;
+            println!(
+                "  cluster check {} (the first machine shows it; it must be the same)",
+                cluster_check(&invitation)
+            );
+            let file = write(state, "invitation.json", &invitation)?;
+            let endpoint = invited_at(state)?;
+            let mut ready = Ready::of(state, o, &code, endpoint, described)?;
+            confirm("Join this cluster?", ready.o.yes)?;
+            let prepared = cli(&worker, &["cluster", "prepare", &file.to_string_lossy()])?;
+            ready.node = field(&prepared, "node=")?;
+            let fingerprint = field(&prepared, "fingerprint=")?;
+            let approval = encode(&ready.approval(&fingerprint)?)?;
+            println!("\nPaste this on the first machine:\n\n{approval}\n");
+            println!(
+                "It then asks for this check; type it there: {}\n",
+                check(&format!("{} {fingerprint}", ready.node))
+            );
+            // (#1192: said with its time: this machine asks again by itself, a busy first machine
+            // included)
+            println!(
+                "Waiting for its approval: this machine asks again by itself for up to 5 minutes..."
+            );
+            (ready, file)
+        }
+        meet::Came::Asked(let_in) => {
+            println!("{} lets this machine in.", let_in.name);
+            let ready = Ready::of(state, o, &let_in.code, let_in.registry, described).and_then(
+                |mut ready| {
+                    ready.node = let_in.node.clone();
+                    let approval = encode(&ready.approval(&let_in.fingerprint)?)?;
+                    Ok((ready, approval))
+                },
+            );
+            let (ready, approval) = match ready {
+                Ok(ready) => ready,
+                Err(why) => {
+                    let_in.cannot(&why);
+                    return Err(why);
+                }
+            };
+            let invitation = let_in.ready(approval)?;
+            let file = write(state, "invitation.json", &invitation)?;
+            // (its key and its cluster are held to this machine's as it joins)
+            if invited_at(state)? != ready.endpoint {
+                return Err("the invitation is to another machine than the one asked".into());
+            }
+            (ready, file)
+        }
+    };
+    let Ready {
+        mut o,
+        node,
         host,
-        engine,
-        manifest: o.model_files.clone(),
-        index: index as u32,
-        member: me.clone(),
-        boundary: described.as_ref().map(|d| d.1.clone()).unwrap_or_default(),
-        release,
-        files: o.files.clone(),
-        listing: crate::model_files::listing(&o.assets),
-        takes,
-    })?;
-    println!("\nPaste this on the first machine:\n\n{approval}\n");
-    println!(
-        "It then asks for this check; type it there: {}\n",
-        check(&format!("{node} {fingerprint}"))
-    );
-    // (#1192: said with its time: this machine asks again by itself, a busy first machine included)
-    println!("Waiting for its approval: this machine asks again by itself for up to 5 minutes...");
+        endpoint,
+        index,
+        me,
+        described,
+        manifest,
+    } = ready;
     let stop = stop_flag()?;
     let mut said = false;
     wait(&stop, Duration::from_secs(300), "approval", || {
@@ -4005,22 +3933,22 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         None => {
             println!("Approved. Taking the model's files from the first machine:");
             let (from, free) = (members_at(endpoint), free_at(state));
-            o.model = crate::model_take::take(state, &worker, from, &code.manifest, free, &stop)?;
+            o.model = crate::model_take::take(state, &worker, from, &manifest, free, &stop)?;
             o.read_model(None)?;
-            if o.model_files != code.manifest {
+            if o.model_files != manifest {
                 return Err("the files taken are not the first machine's model".into());
             }
             println!(
                 "  all here, each held to its SHA-256: {}",
                 o.model.display()
             );
-            model_of(&o, &describe_dir)?
+            model_of(&o, &state.join("describe"))?
         }
     };
     crate::model_take::tell_links(
         &worker,
         members_at(endpoint),
-        &code.manifest,
+        &manifest,
         crate::model_take::own_links(&device["topology"]),
     );
     // Every machine's numbers, from the first machine once all are approved; this machine asks
@@ -4033,7 +3961,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         node,
         host,
         first: endpoint.ip(),
-        index: index as u32,
+        index,
         member: Some(me),
         environment: engine_environment(&o),
         state: state.into(),
@@ -4062,6 +3990,12 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         ),
         joined.o.yes,
     )?;
+    // (where its files are: `join` alone serves this stage again)
+    write(
+        state,
+        "model.json",
+        &serde_json::json!({"model": joined.o.model}),
+    )?;
     write(state, "join.json", &saved)?;
     turns(
         Turn::Follows {
@@ -4071,6 +4005,162 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         &mut Daemons::default(),
         &stop,
     )
+}
+/// Where the invitation written in `state` is to.
+fn invited_at(state: &Path) -> Result<SocketAddr> {
+    Ok(Invitation::load(&private(state)?, "invitation.json")
+        .map_err(|e| format!("invitation: {e:?}"))?
+        .endpoint())
+}
+/// What a model's engine says of it and of this machine: its layers, its boundary, its device.
+type Described = (u32, serde_json::Value, serde_json::Value);
+/// A machine that joins, held to what the first one said of its cluster (`JoinCode`), before that
+/// one takes it.
+struct Ready {
+    o: Options,
+    node: String,
+    host: IpAddr,
+    /// The first machine's registry.
+    endpoint: SocketAddr,
+    index: u32,
+    me: Member,
+    /// None where this machine has yet to take the model's files (#450).
+    described: Option<Described>,
+    manifest: Digest,
+}
+impl Ready {
+    fn of(
+        state: &Path,
+        mut o: Options,
+        code: &JoinCode,
+        endpoint: SocketAddr,
+        mut described: Option<Described>,
+    ) -> Result<Self> {
+        same_release(&engine_release(&o.engine)?, &code.release)?;
+        (o.context, o.sessions, o.drafts, o.machines) =
+            (code.context, code.sessions, code.drafts, code.machines);
+        o.validate_workload()?;
+        if o.machines < 2 || !(1..o.machines).contains(&code.index) {
+            return Err("not a code from the other machine".into());
+        }
+        let files = cluster_plan::shown(&code.files, 200);
+        if o.model.as_os_str().is_empty() && !o.from_first {
+            o.find_model(state, code, &files)?;
+            if !o.from_first {
+                described = Some(model_of(&o, &state.join("describe"))?);
+            }
+        }
+        if o.model.as_os_str().is_empty() {
+            (o.model_files, o.files) = (code.manifest.clone(), files);
+        }
+        if code.manifest != o.model_files {
+            return Err(different_files(
+                ("the first machine", &code.files, &code.manifest),
+                ("this machine", &o.files, &o.model_files),
+                crate::model_files::which_differ(
+                    &o.assets,
+                    &code.listing,
+                    "this machine",
+                    "the first machine",
+                ),
+            ));
+        }
+        let host = o.host.map_or_else(|| address_toward(endpoint), Ok)?;
+        let me = match &described {
+            Some((_, _, device)) => gpus(device)?.swap_remove(0),
+            None => nvidia_gpus()?.swap_remove(0),
+        };
+        let me = Member {
+            reads: reads_at(&o, 0),
+            ..me
+        };
+        println!(
+            "Starlings: this machine joins the cluster at {endpoint} as machine {} of {}",
+            code.index + 1,
+            o.machines
+        );
+        summary(&o, described.as_ref().map(|d| d.0))?;
+        println!(
+            "  GPU 0    {}, {} of {} free; context {}, {} session(s), {} drafts",
+            me.gpu,
+            gib(me.free),
+            gib(me.total),
+            o.context,
+            o.sessions,
+            o.drafts
+        );
+        Ok(Self {
+            node: String::new(),
+            host,
+            endpoint,
+            index: code.index,
+            me,
+            described,
+            manifest: code.manifest.clone(),
+            o,
+        })
+    }
+    fn approval(&self, fingerprint: &str) -> Result<ApprovalCode> {
+        let o = &self.o;
+        Ok(ApprovalCode {
+            node: self.node.clone(),
+            fingerprint: fingerprint.into(),
+            host: self.host,
+            engine: starlings_adapters::service::executable_digest(&o.engine)
+                .map_err(|e| format!("{e:?}"))?,
+            manifest: o.model_files.clone(),
+            index: self.index,
+            member: self.me.clone(),
+            boundary: self
+                .described
+                .as_ref()
+                .map(|d| d.1.clone())
+                .unwrap_or_default(),
+            release: engine_release(&o.engine)?,
+            files: o.files.clone(),
+            listing: crate::model_files::listing(&o.assets),
+            takes: self.described.is_none(),
+        })
+    }
+}
+impl Options {
+    /// The model where this machine's operator named none: its own copy of the first machine's,
+    /// or, from here on, `from_first`.
+    fn find_model(&mut self, state: &Path, code: &JoinCode, files: &str) -> Result<()> {
+        let name = code
+            .hub
+            .as_ref()
+            .map_or("the first machine's model".into(), |h| {
+                cluster_plan::shown(&h[0], 200)
+            });
+        if let Some(copy) = code.hub.as_ref().and_then(meet::own_copy) {
+            let mut own = self.clone();
+            own.model = copy;
+            own.read_model(Some(state))?;
+            if own.model_files == code.manifest {
+                *self = own;
+                return Ok(());
+            }
+            println!(
+                "This machine's copy of {name}, {}, is not the same files.",
+                own.model.display()
+            );
+        }
+        if cfg!(target_os = "macos") {
+            return Err(format!(
+                "this machine has no copy of {name}, and a Mac takes none from the first machine \
+                 yet: fetch it here, then join with --model"
+            ));
+        }
+        confirm(
+            &format!(
+                "This machine has no copy of {name}. Take its files ({files}) from the first machine?"
+            ),
+            self.yes,
+        )?;
+        self.from_first = true;
+        Ok(())
+    }
 }
 /// The saved stage of a machine that another coordinates, served again: a `join`'s, or that of an
 /// `up` whose standby went on in its place (#582).
@@ -4581,6 +4671,20 @@ impl Joined {
 
 #[cfg(test)]
 mod tests {
+    /// `up` waits for READY, and finds a machine lost, by the list of `cluster nodes`: a line that
+    /// comes beside it is no part of that list.
+    #[test]
+    fn the_nodes_are_read_with_other_lines_beside_them() {
+        let list = r#"NODES: [{"node":"a","status":"online","schedulable":true},{"node":"b","status":"offline","schedulable":false}]"#;
+        for beside in ["", "\n", "\na warning of the program\n"] {
+            let view = super::standing_in(&format!("{list}{beside}")).expect(beside);
+            assert!(view["a"].online && view["a"].schedulable && !view["b"].online);
+            assert_eq!(view.len(), 2);
+        }
+        for no_list in ["", "STATUS: none\n", "NODES: \n", "NODES: [{}]\n"] {
+            assert!(super::standing_in(no_list).is_none(), "{no_list}");
+        }
+    }
     /// #1310: the ports each machine accepts, and from which, as `up` and `join` print them: the
     /// first machine the cluster's port from every other and stage 0's data ports from the last
     /// (the path the first run over two machines found closed); every other machine its stage's
@@ -4865,6 +4969,9 @@ mod tests {
             gpu_lib: None,
             machines: 1,
             host: None,
+            cluster: None,
+            at: None,
+            announce: true,
             standby: None,
             context: 4096,
             sessions: 1,

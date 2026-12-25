@@ -110,11 +110,14 @@ pub fn glyd_words(args: &[OsString]) -> Vec<OsString> {
     let Some(command) = args.get(at).map(|a| a.to_string_lossy().into_owned()) else {
         return out;
     };
-    let model = args.iter().any(|a| a == "--model" || a == "--from-first");
+    // (`join`, alone or with its options, finds the first machine; `join FILE` takes an invitation)
+    let finds = args
+        .get(at + 1)
+        .is_none_or(|a| a.to_string_lossy().starts_with("--"));
     // (`cluster ...` is already the Starlings shape: this program's own calls of itself, `glyd cluster cluster status`)
     let top = TOP.contains(&command.as_str())
         || command == "cluster"
-        || (command == "join" && model)
+        || (command == "join" && finds)
         || matches!(command.as_str(), "--help" | "-h" | "--version" | "-V");
     if command == "ls" {
         out[at] = "nodes".into();
@@ -367,12 +370,17 @@ pub(crate) fn help() {
     println!("Run a model across two GPUs (docs/beta.md):");
     println!("  starlings up --model glyd/Qwen3.8-27B-linnet              one machine");
     println!("  starlings up --model glyd/Qwen3.8-27B-linnet --machines 2  first of two machines");
-    println!("  starlings join --model glyd/Qwen3.8-27B-linnet            second machine");
     println!(
-        "  starlings join --from-first                               or: it takes the model's files from the first"
+        "  starlings join                                            second machine: it finds the first, and both show the same words"
     );
     println!(
-        "  (options: --ctx N --sessions 1|2 --drafts N --host IP --engine FILE --gpu-lib FILE --yes)"
+        "  starlings join --at 192.168.1.10                          or: the first machine's address, where it is not found"
+    );
+    println!(
+        "  starlings join --model glyd/Qwen3.8-27B-linnet            or: with this copy of the model (none: its own, or the first machine's files)"
+    );
+    println!(
+        "  (options: --cluster NAME --no-announce --ctx N --sessions 1|2 --drafts N --host IP --engine FILE --gpu-lib FILE --yes)"
     );
     println!();
     println!("Usage: starlings [--help | --version | doctor | probe CACHE_DIRECTORY]");
@@ -477,6 +485,9 @@ mod tests {
             "up --model glyd/M --machines 2",
             "join --model glyd/M",
             "join --from-first --yes",
+            "join",
+            "join --cluster den --at 192.168.1.10",
+            "--state-dir /s join",
             "daemon --mdns 10.0.0.2",
             "probe /tmp/cache",
             "plan preview in.json",

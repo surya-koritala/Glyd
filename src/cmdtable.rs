@@ -860,7 +860,7 @@ pub const CMDS: &[Cmd] = &[
         name: "cluster",
         args: "COMMAND",
         summary: "one model across computers: up, join, ls, leave and the rest of the cluster tool (glyd cluster --help)",
-        detail: "A machine joins with a one-time invitation and only after the operator approves its key's fingerprint on the coordinator; machines then speak TLS 1.3, each checking the other's certificate. glyd cluster up --model M --machines 2 on the first machine, glyd cluster join --model M on the second (or --from-first, which takes the model's files from the first machine); glyd cluster ls lists the members, glyd cluster leave leaves. These were the starlings program's commands (same words, same state directory).",
+        detail: "A machine joins only after the operator's yes on the first one; machines then speak TLS 1.3, each checking the other's certificate. glyd cluster up --model M --machines 2 on the first machine, glyd cluster join on the second: it finds the first on the local network (announced only while it waits, on TCP 9743; --no-announce to not), both screens show the same check words, and a yes on both lets it in (join --at ADDRESS where nothing is found, or the codes carried by hand). It uses its own copy of the model (--model M names one) or takes the first machine's files; glyd cluster ls lists the members, glyd cluster leave leaves. These were the starlings program's commands (same words, same state directory).",
         flags: &[],
         own: &[],
     },

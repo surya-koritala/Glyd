@@ -179,7 +179,9 @@ A network peer cannot fake that completion. Replay tombstones survive the handof
 no KV state or ambiguous invocation is resumed.
 
 `cluster nodes` returns enrolled remote nodes, roles, online/offline/draining/revoked
-status, schedulability and fresh-link counts. Disconnected nodes become offline;
+status, schedulability and fresh-link counts, and, where `up` of several machines made the
+cluster, whether others may ask to join now (`joining`: `open` or `closed`, the same in every
+entry). Disconnected nodes become offline;
 revocation remains a durable tombstone. Local drain is immediate; coordinator
 revocation reaches a connected device on its next heartbeat and otherwise its
 old authority expires locally. Coordinator drain refuses enrollment and work but

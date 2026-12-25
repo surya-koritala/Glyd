@@ -46,12 +46,29 @@ On the first machine:
 
 It says to start `join` on the second machine:
 
-    starlings join --model glyd/Qwen3.8-27B-linnet
+    starlings join
 
-The second machine reads its model files first (minutes for a large release) and then asks for
-its join code. When it asks, press Enter on the first machine: it prints the **join code** and a
-**cluster check**. A join code is good for five minutes from then. A machine started again with
-the same files and state directory reads only the files that changed.
+1. The second machine looks for the first one on its networks and lists what it finds: press Enter
+   to ask it (or type the number of one of several). Where the network passes no multicast, start
+   it with `--at` and the address the first machine shows.
+2. Both screens show the same four **check words**. Compare them, then answer y on both. Other
+   words mean that something stands between the two machines: answer n.
+3. The second machine uses its own copy of the model where the Hugging Face cache has the same
+   files, else it asks whether to take them from the first machine (`--model` names a copy). It
+   shows which layers it will take; answer y.
+4. Both machines load their halves and print READY. Open the link the first machine printed.
+
+The first machine is announced only while it waits for others, with the cluster's name (its own
+name, or `--cluster NAME`), its release and its address; `--no-announce` announces nothing. It
+hears those that ask on TCP 9743, and closes that once all are there.
+
+## Two machines, with codes carried by hand
+
+On a network that lets the two machines reach each other on the ports below but not find each
+other, or where nothing is to be announced, press Enter on the first machine: it prints a **join
+code** and a **cluster check**. A join code is good for five minutes from then. A machine given
+`--model` reads its files first (minutes for a large release): make the code once it asks. A
+machine started again with the same files and state directory reads only the files that changed.
 
 How a file is known unchanged without reading it: each machine keeps, in its private state
 directory, every file's digest with its device, inode, length and modification and change times
@@ -76,15 +93,15 @@ a file mapped for writing while the cluster starts did not change it unseen (suc
 change the engine itself too, so it is outside what this check is for). `--verify-files` on `up` or `join` reads every
 file in full at every check.
 
-1. Paste the join code on the second machine. That machine shows the cluster
+1. Paste the join code on the second machine, where `join` asks. That machine shows the cluster
    check; it must be the same as the first machine's. It shows which layers it will take; answer
    y.
 2. It prints an **approval code** and an **approval check**. Paste the code on the first
    machine, then type the check there when it asks.
 3. Both machines load their halves and print READY. Open the link the first machine printed.
 
-The checks are how you know the two machines are talking to each other and not to something in
-between. Don't approve a check you didn't read off the other machine's screen.
+The check words and the checks are how you know the two machines are talking to each other and not
+to something in between. Don't approve one you didn't read off the other machine's screen.
 
 If either machine has more than one network address, add `--host LAN_ADDRESS`. To start again
 later with the same setup, run the same command; it verifies the checkpoint files, asks once
@@ -127,7 +144,7 @@ still needs to be measured.
 - **Context:** 4096 tokens by default (`--ctx`), and at most 1024 tokens in an answer.
 - **Concurrency:** one request at a time, unless the first machine starts with `--sessions 2`
   (the second takes it from the join code).
-- **Network:** fixed ports (9741-9742, 9750-9751, 9760-9762, 9770-9772), and private addresses only. Machines on
+- **Network:** fixed ports (9741-9743, 9750-9751, 9760-9762, 9770-9772), and private addresses only. Machines on
   public addresses need a private network (a VPN) first.
 - **Failures:** if a stage's engine dies, `up` and `join` restart that stage; a request in
   flight then fails. If a machine goes away, its requests fail within a minute.
