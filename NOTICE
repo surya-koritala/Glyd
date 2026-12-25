@@ -19,3 +19,6 @@ Copyright (C) Marlin.2024 Elias Frantar, modified by Neural Magic; from https://
 shares of a matrix that run on over its tiles, and to sums added in a fixed order; the file says what was taken and what was changed. Datasets excerpted under benchmarks/ and research/
 (evaluation questions and prompts from public benchmarks) keep their own licenses; model weights are not in this repository, and
 packed models on the Hugging Face Hub carry their base model's license.
+
+The scan of a prompt in one launch in glyd-engine/kernels/scan.cu follows state-spaces/mamba's kernels (Apache License 2.0, Copyright (c) 2024, Tri Dao, Albert Gu) as
+vLLM carries them (Apache License 2.0), changed as the file says.

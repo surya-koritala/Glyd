@@ -1771,12 +1771,12 @@ pub const HEAD_GUESSES: usize = 3;
 /// The most users a draft model of the row's own kind guesses for (`sizing::own_draft_for`): as many as have a guess each in the rows a step has for them (`head_places`).
 pub const DRAFT_USERS: usize = 16;
 
-/// The most places a server of `users` users has for the states after a guess: `HEAD_GUESSES` a user, but past `HEAD_ROWS` in all no more than one a user, for a step of many rows pays more for a
-/// sequence's second guess than that one is worth (measured on an L40S: for 16 users one guess each makes more tokens a second than two, for 8 users two at least as many as three).
-pub fn head_places(users: usize) -> usize {
-    users.max(HEAD_ROWS.min(users * HEAD_GUESSES))
+/// The most guesses of a draft head that ride in a step of a server of `users` sequences, whose steps have at most `rows` rows: `HEAD_GUESSES` for each of as many sequences as leave their guesses the rows.
+/// More are of no use, and how many of them pay is chosen while the server runs (src/draft.rs). Where each takes a place of its own for the states after it, a plan gives them only a share of the
+/// GPU's room (`sizing::with_head`).
+pub fn head_places(users: usize, rows: usize) -> usize {
+    (1..=users.min(rows)).map(|n| (n * HEAD_GUESSES).min(rows - n)).max().unwrap_or(0)
 }
-const HEAD_ROWS: usize = 16;
 
 /// The guesses a user whose places come before a context that nobody named grows (`sizing::places_first`), on a model with no experts. Between 1 and `HEAD_GUESSES`: each one more makes several users'
 /// replies faster and every user's context shorter, on a GPU the model just fits. One, for the first guess brings the most (measured on an L40S), and the further ones come of what the contexts leave.
@@ -1818,7 +1818,8 @@ pub const DYNAMIC_WORK: u64 = 3 << 29;
 
 /// An engine's work on a GPU for `users` sequences of `ctx` tokens: `floor`, the figure its path was measured at, or, where that is more, what the buffers of its steps come to by the model's
 /// description (`StepRoom`, by which the engine makes them): they grow with the users, with the tokens guessed for their replies (`lookup`) and with the context, which a fixed figure does not.
-/// `pages`: its keys and values are in 12-bit pages.
+/// `pages`: its keys and values are in 12-bit pages. The memory a server's blocks go to the computer's through is in the steps' count; the measured figures have none of their own for it, as they
+/// leave room enough: servers of 48 users on a GPU with 7.6 GiB free, by three small models planned at those figures, never had less than 924 MiB free, more than the 768 a plan keeps.
 pub(crate) fn work_with(floor: u64, steps: &crate::dynamic::StepRoom, users: usize, lookup: bool, ctx: usize, pages: bool) -> u64 {
     floor.max(steps.bytes(users, lookup, ctx, pages))
 }
@@ -2725,8 +2726,8 @@ pub struct HeadPlan {
     pub bytes: u64,
     /// The most guesses a sequence takes in a step.
     pub guesses: usize,
-    /// The guesses a step has room for beside the sequences' recurrent states (0: a model with no such states), and the bytes of the place that each has for the states after it, among the plan's
-    /// `kv`; 0 bytes: none, their rows are held beside the states (`LoadPlan::notes`).
+    /// The guesses a step has room for beside the sequences' recurrent states, and the bytes of the place that each has for the states after it, among the plan's `kv`; 0 bytes: none, for their rows
+    /// are held beside the states (`LoadPlan::notes`), or the model has no such states.
     pub places: usize,
     pub place: u64,
     /// The context each user has without the head, where nobody named one and the head took its room first (`sizing::head_first`). None: the context is what it is without a head.
@@ -2990,9 +2991,13 @@ impl LoadPlan {
             Head::Held(h) => {
                 s += &format!("; its {} ({})", self.drafter(), gb(h.bytes));
                 if h.places > 0 {
-                    let (what, room) =
-                        if h.place > 0 { ("places", format!("{} of the cache", gb(h.places as u64 * h.place))) } else { ("room", "in the notes".to_string()) };
-                    s += &format!(", with {what} for up to {} guesses a step ({room})", h.places);
+                    // (a model without recurrent states takes nothing for them: neither places nor notes)
+                    let (what, room) = match (h.place, self.notes) {
+                        (0, 0) => ("room", String::new()),
+                        (0, _) => ("room", " (in the notes)".to_string()),
+                        (place, _) => ("places", format!(" ({} of the cache)", gb(h.places as u64 * place))),
+                    };
+                    s += &format!(", with {what} for up to {} guesses a step{room}", h.places);
                 }
                 if let Some(ctx) = h.instead_of {
                     s += &format!(
@@ -6165,58 +6170,68 @@ pub mod sizing {
     /// The plan `p` of the needs `n` with the model's own draft head `h` beside it, for a server's sequences (its states `state` bytes a sequence): the head's weights, its passes' work, its keys and
     /// values of every token the pools hold, and places for the states after its guesses. It is loaded only where the pools then hold as many whole contexts as they did, so no user and no token of
     /// context is given up for it; else it is left out, and the plan says why. The places come from what those contexts leave: one a user first, then, where every user's whole context is held, as many
-    /// as `head_places` says. Fewer places are fewer guesses a step, never a refusal; a model with experts has one a user at least, or no head (`HeadOf::experts`). A plan of a context that
-    /// nobody named gives it its room first: `head_first`. States whose rows can be held beside them (`HeadOf::held`) take that room, for every user and as many guesses as `head_places` says,
-    /// where there is so much; else places as the others.
+    /// as can ride in a step (`head_places`) and take no more than one part in `GUESS_SHARE` of the room the GPU has for conversations: a model of small states has places for every guess, one of large
+    /// states for some. Fewer places are fewer guesses a step, never a refusal; a model with experts has one a user at least, or no head (`HeadOf::experts`). A plan of a context that
+    /// nobody named gives it its room first: `head_first`. States whose rows can be held beside them (`HeadOf::held`) take that room, for every user and as many guesses as can ride, for a
+    /// sequence's held rows take the same room whatever it guesses; where there is not so much, places as the others.
     pub(crate) fn with_head(p: LoadPlan, n: &Needs, h: &HeadOf, state: u64) -> LoadPlan {
         let (users, ctx) = (n.users.max(1) as u64, p.context as u64);
-        let bytes = h.bytes(users as usize, p.context);
+        let most = h.places(users as usize) as u64;
+        let bytes = |places: u64| h.bytes(users as usize, p.context, places as usize);
         // (the bytes of the pools with `held` whole contexts in them beside every user's states, and with the head's keys and values of as many)
-        let one = n.per_seq.saturating_sub(n.per_user) + ctx * n.per_token.max(1);
-        let plain = |held: u64| n.kv_shared(users, p.context) + (held - 1) * one;
+        let whole = n.per_seq.saturating_sub(n.per_user) + ctx * n.per_token.max(1);
+        let plain = |held: u64| n.kv_shared(users, p.context) + (held - 1) * whole;
         let headed = |held: u64| plain(held) + held * ctx * h.per_token + h.zero;
         let held = (1..=users).rev().find(|&c| plain(c) <= p.kv).unwrap_or(1);
-        let room = p.free.saturating_sub(p.weights + p.draft + p.work + p.reserve + bytes);
-        let notes = if users > 1 { users * h.held } else { 0 };
-        if notes > 0 && headed(held) + notes <= room {
-            let kv = if held == users { headed(users) + notes } else { room };
-            let head = HeadPlan { bytes, guesses: HEAD_GUESSES, places: super::head_places(users as usize), place: 0, instead_of: None };
+        let room = |places: u64| p.free.saturating_sub(p.weights + p.draft + p.work + p.reserve + bytes(places));
+        let notes = if users > 1 || h.held_alone { users * h.held } else { 0 };
+        // (past one a user the guesses take what no conversation uses: where the pools hold fewer whole contexts than users, all the GPU has left is the pools')
+        let one = users.min(most);
+        let top = if held == users { most } else { one };
+        if let Some(places) = (one..=top).rev().find(|&x| notes > 0 && headed(held) + notes <= room(x)) {
+            let kv = if held == users { headed(users) + notes } else { room(places) };
+            let head = HeadPlan { bytes: bytes(places), guesses: HEAD_GUESSES, places: places as usize, place: 0, instead_of: None };
             return LoadPlan { kv, notes, head: Head::Held(head), ..p };
         }
-        let least = headed(held) + if h.experts { users * state } else { state };
-        if least > room {
+        // (the rows its sequences hold beside their states, or a place for the states after a guess of each, or of one)
+        let fewest = if h.held_alone || h.experts || state == 0 { one } else { 1 };
+        let least = headed(held) + if h.held_alone { notes } else { fewest * state };
+        if least > room(fewest) {
             let whole = if held < users { format!("the {held} whole contexts its {users} users share") } else { "every user's whole context".to_string() };
-            let why = format!("it takes {} more than the GPU has beside {whole}", gib(least - room));
+            let why = format!("it takes {} more than the GPU has beside {whole}", gib(least - room(fewest)));
             return LoadPlan { head: Head::Left(why), ..p };
         }
-        let places = match state {
-            0 => 0,
-            _ => ((room - headed(held)) / state).min(if held == users { super::head_places(users as usize) as u64 } else { users }),
-        };
-        let kv = if held == users { headed(users) + places * state } else { room };
-        LoadPlan { kv, head: Head::Held(HeadPlan { bytes, guesses: HEAD_GUESSES, places: places as usize, place: state, instead_of: None }), ..p }
+        // (past those that come first, no more than their share of the room)
+        let (first, share) = (places_first(users as usize, h) as u64, crate::dynamic::GUESS_SHARE as u64);
+        let fits = |x: u64| headed(held) + x * state <= room(x) && (x <= first || x * state <= room(x) / share);
+        let places = (fewest..=top).rev().find(|&x| fits(x)).unwrap_or(fewest);
+        let kv = if held == users { headed(users) + places * state } else { room(places) };
+        let head = HeadPlan { bytes: bytes(places), guesses: HEAD_GUESSES, places: places as usize, place: state, instead_of: None };
+        LoadPlan { kv, head: Head::Held(head), ..p }
     }
 
     /// The places a head has before a context that nobody named grows (`head_first`), of those `head_places` says: `HEAD_FIRST` a user, and never too few for one user alone to have all its guesses; with
     /// experts one a user, for they take as much time a row whatever the step's rows, and how much a second guess brings there is the text's. More come of what the contexts leave.
     fn places_first(users: usize, h: &HeadOf) -> usize {
-        if h.experts {
-            users
-        } else {
-            super::head_places(users).min((users * super::HEAD_FIRST).max(HEAD_GUESSES))
-        }
+        h.places(users).min(if h.experts { users } else { (users * super::HEAD_FIRST).max(HEAD_GUESSES) })
     }
 
-    /// The plan `p` (`with_head`'s others are its) at the most context at which the head has its places (`places_first`), or as many of them as leave every user the context a level is chosen by
-    /// (`PREFERRED_CTX`), one a user at the least. None: no such context below the plan's own.
+    /// Whether the head `x` has `places` guesses a step, and none of them at the cost of a context that nobody named: past `places_first` only guesses beside held rows are such, for one of them takes
+    /// no states, only its part of a step.
+    fn has_places(x: &HeadPlan, places: usize, users: usize, h: &HeadOf) -> bool {
+        x.places >= places && (x.place == 0 || places <= places_first(users, h))
+    }
+
+    /// The plan `p` (`with_head`'s others are its) at the most context at which the head has its places (`places_first`; where its guesses ride beside held rows, as many as can ride), or as many of
+    /// them as leave every user the context a level is chosen by (`PREFERRED_CTX`), one a user at the least. None: no such context below the plan's own.
     fn head_room(p: &LoadPlan, n: &Needs, h: &HeadOf, state: u64) -> Option<LoadPlan> {
         let (users, least) = (n.users.max(1), super::PREFERRED_CTX);
         let at = |ctx: usize| with_head(n.pooled_at(ctx, (p.chunk, p.work), p.free, &p.gpu), n, h, state);
-        let has = |ctx: usize, places: usize| at(ctx).head.held().is_some_and(|x| state == 0 || x.places >= places);
+        let has = |ctx: usize, places: usize| at(ctx).head.held().is_some_and(|x| state == 0 || has_places(x, places, users, h));
         if least >= p.context {
             return None;
         }
-        let places = (users..=places_first(users, h)).rev().find(|&x| has(least, x))?;
+        let places = (users..=h.places(users).max(places_first(users, h))).rev().find(|&x| has(least, x))?;
         // (the most context that keeps them, by halves: a longer one never has more places)
         let (mut lo, mut hi) = (least / n.grain, p.context / n.grain);
         while lo < hi {
@@ -6235,7 +6250,9 @@ pub mod sizing {
     /// places come before the context grows over the GPU (`head_room`): with a context that fills the card first, a card a model just fits would never guess, and nobody asked for the last tokens.
     pub(crate) fn head_first(p: LoadPlan, n: &Needs, h: &HeadOf, state: u64, asked: bool) -> LoadPlan {
         let kept = with_head(p.clone(), n, h, state);
-        if kept.head.held().is_some_and(|x| asked || state == 0 || x.places >= places_first(n.users.max(1), h)) {
+        let users = n.users.max(1);
+        let first = |x: &HeadPlan| if x.place == 0 { h.places(users) } else { places_first(users, h) };
+        if kept.head.held().is_some_and(|x| asked || state == 0 || x.places >= first(x)) {
             return kept;
         }
         match (head_room(&p, n, h, state), kept.head) {
@@ -6426,7 +6443,14 @@ pub mod sizing {
         let first = if cublas { 4096 } else { 2048 };
         let of = |c: usize| {
             let floor = work(cfg, c, cublas);
-            super::work_with(floor, &crate::dynamic::StepRoom::dense(cfg, floor - QWEN3_WORK), users, steps.1, steps.0.min(cfg.max_pos), twelve)
+            super::work_with(
+                floor,
+                &crate::dynamic::StepRoom::dense(cfg, floor - QWEN3_WORK).of_server(served),
+                users,
+                steps.1,
+                steps.0.min(cfg.max_pos),
+                twelve,
+            )
         };
         Needs {
             kind: Kind::Qwen3,
@@ -6929,6 +6953,8 @@ pub mod sizing {
         pub weights: u64,
         /// What its passes take, by the server's users and context. None: a draft model still to come, whose `weights` stand for all of it.
         pub room: Option<crate::dynamic::HeadRoom>,
+        /// The most rows of a step with its guesses (`dynamic::guess_rows`), which go by the model it guesses for.
+        pub rows: usize,
         pub per_token: u64,
         /// The rings of its keys and values, which are in the pools of the model's.
         pub rings: Vec<crate::dynamic::Ring>,
@@ -6936,20 +6962,23 @@ pub mod sizing {
         pub zero: u64,
         /// The bytes of the rows a sequence holds beside its recurrent states, its own and its guesses' (`dynamic::notes_planned`); 0: its model has none, or an operation on them that takes no such rows.
         pub held: u64,
+        /// Its guesses ride only where those rows are held, and take no places for the states after them (`dynamic::held_alone`).
+        pub held_alone: bool,
         /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
         /// they save, where a dense model gains by them too.
         pub experts: bool,
     }
 
     impl HeadOf {
-        /// What it takes of the GPU beside its keys and values, for a server of `users` sequences of `ctx` tokens.
-        pub(crate) fn bytes(&self, users: usize, ctx: usize) -> u64 {
-            self.weights + self.room.as_ref().map_or(0, |r| r.bytes(users, ctx))
+        /// What it takes of the GPU beside its keys and values, for a server of `users` sequences of `ctx` tokens
+        /// whose steps take up to `beside` guesses.
+        pub(crate) fn bytes(&self, users: usize, ctx: usize, beside: usize) -> u64 {
+            self.weights + self.room.as_ref().map_or(0, |r| r.bytes(users, ctx, beside))
         }
 
-        /// Whether its guesses take places for the states after them (`HeadRoom::places`).
-        pub(crate) fn places(&self) -> bool {
-            self.room.as_ref().is_none_or(|r| r.places())
+        /// The most guesses that ride in a step of a server of `users` sequences (`HeadRoom::places`): of a draft model still to come as many as with it.
+        pub(crate) fn places(&self, users: usize) -> usize {
+            self.room.as_ref().map_or_else(|| super::head_places(users, self.rows), |r| r.places(users))
         }
 
         /// The draft model in `dir` (None: one that comes with the download, of `flat` bytes at the most) beside `model` (its description and its config), lowered as `low`: what it takes as the drafter that follows every
@@ -6974,7 +7003,8 @@ pub mod sizing {
                     ((values as f64 * bits(Layout::Int6) / 8.0) as u64, Some(crate::dynamic::HeadRoom::of(&h, low, chunk)))
                 }
             };
-            Some(Ok(HeadOf { weights, room, per_token: 0, rings: Vec::new(), zero: 0, held: 0, experts: false }))
+            let rows = crate::dynamic::guess_rows(low);
+            Some(Ok(HeadOf { weights, room, rows, per_token: 0, rings: Vec::new(), zero: 0, held: 0, held_alone: false, experts: false }))
         }
     }
 
@@ -7311,12 +7341,12 @@ pub mod sizing {
                 Some(Ok(HeadOf {
                     weights: items.iter().map(|x| x.1).sum(),
                     per_token: h.rings.iter().map(|r| r.token_bytes() as u64).sum(),
-                    // (one that follows the sequence that runs alone goes back in its states, and holds nothing beside them for its guesses)
-                    held: if room.places() { crate::dynamic::notes_planned(&low, 2, true).map_or(0, |n| n / 2) } else { 0 },
+                    held: crate::dynamic::notes_planned(&low, 2, true).map_or(0, |n| n / 2),
+                    held_alone: crate::dynamic::held_alone(&low),
                     zero: block_zero(&h.rings.iter().map(|r| ((1 + r.values as usize) * r.nk * r.d * 2) as u64).collect::<Vec<_>>()),
-                    // (one that follows the sequence that runs alone takes no row beside others')
-                    experts: moe.is_some() && room.places(),
+                    experts: moe.is_some(),
                     room: Some(room),
+                    rows: crate::dynamic::guess_rows(&low),
                     rings: h.rings,
                 }))
             }
@@ -7362,7 +7392,7 @@ pub mod sizing {
             head,
             smaller,
             experts,
-            steps: (crate::dynamic::StepRoom::of(&low, lossy.chunk), asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX), !a.has("no-draft")),
+            steps: (crate::dynamic::StepRoom::of(&low, lossy.chunk).of_server(served(a)), asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX), !a.has("no-draft")),
             layers: Some(LayerBytes { whole, dense, ram, ram_refused, low }),
             tables,
             tower: tower_gpu,
@@ -7576,10 +7606,10 @@ pub mod sizing {
         let guessing = (room > 0).then(|| n.guessing(room));
         let with_room = |p: LoadPlan| guessed_or_plain(guessing.as_ref().and_then(|g| one_gpu_pages(g, pages.as_ref(), free, asked, gpu).ok()), p, room);
         // (the model's own draft head beside a server's plan of the whole model on this GPU, where no other draft model is, and its keys and values are bf16: `Dyn::head_follows`. Its guesses ride
-        // in the steps, and one that is not kept leaves its sequence the states of the place before it: such a plan has the head's places, a row's each, and no room for a round (the
-        // guesses of a head that follows one sequence are checked in a round: the head's own bytes hold that room, `HeadRoom`); a plan without the head has the room and none of its places)
+        // in the steps, and one that is not kept leaves its sequence the states of the place before it: such a plan has the head's places, a row's each, and no room for a round; a plan without
+        // the head has the room and none of its places)
         let fitted = one_gpu_pages(&n, pages.as_ref(), free, asked, gpu).map(|p| match head {
-            Some(Ok(h)) if served(a) && draft == 0 && !p.kv12 => match head_first(p.clone(), &n, h, if h.places() { lv.state } else { 0 }, asked.is_some()) {
+            Some(Ok(h)) if served(a) && draft == 0 && !p.kv12 => match head_first(p.clone(), &n, h, lv.state, asked.is_some()) {
                 w if w.head.held().is_some() => w,
                 w => LoadPlan { head: w.head, ..with_room(p) },
             },
@@ -9701,7 +9731,7 @@ pub mod sizing {
         let nl = c.layers().unwrap_or(0);
         // (the executor's work on each GPU for the sequences a server holds, each its share at the context; a run's one: `dynamic_work_for`)
         let work_users = if served(a) && seq.is_some() { users } else { 1 };
-        let steps = crate::dynamic::StepRoom::of(low, DYN_CHUNK);
+        let steps = crate::dynamic::StepRoom::of(low, DYN_CHUNK).of_server(served(a));
         let lookup = served(a) && !a.has("no-draft");
         let work_for = |k: usize| crate::plan::work_with(crate::plan::dynamic_work_for(k, ctx), &steps, k, lookup, ctx, pages);
         let room_on = |free: u64| crate::plan::room_of(free).saturating_sub(work_for(work_users));
@@ -10882,7 +10912,7 @@ mod tests {
     /// and 2026-12-11 for granite-swash-3b-a600m's hummingbird plans alone (#429: its experts' level, refused before as the dense level's); and
     /// (2026-12-11) Qwen4-35B-A3B on the L4 at its block levels, served to 4 and to 8 at 4,096 tokens (#1076: the case `serve` refused after its load);
     /// and 2026-12-22 for the field that says NCCL gathers the slices (`Spread::nccl`, #193), false in every plan of the file;
-    /// and 2026-12-25 for gemma-4-12B's plans of 4 users, which have its draft model beside them (`LevelOf::beside`).
+    /// and 2026-12-25 for gemma-4-12B's plans of 4 users, and on an H100 of 16, which have its draft model beside them (`LevelOf::beside`).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {
@@ -10951,10 +10981,13 @@ mod tests {
             let variants: Vec<Vec<&str>> =
                 if qwen4 { vec![vec!["--users", "4", "--context", "4096"], vec!["--users", "8", "--context", "4096"]] } else { variants };
             let presets = Machine::PRESETS.into_iter().filter(|p| if qwen4 { *p == "l4" } else { !big || ["rtx4080s", "l4", "h100", "8xh100"].contains(p) });
+            // (Gemma 4's draft model comes with the download: on one card for more users too than have all their guesses in a step's rows)
+            let many = vec!["--users", "16"];
             for preset in presets {
                 let nvidia = Machine::preset(preset).unwrap().devices.iter().all(|d| d.vendor == Vendor::Nvidia);
+                let more = (*name == "gemma-4-12B" && preset == "h100").then_some(&many);
                 for level in crate::levels::names_now().into_iter().filter(|l| !qwen4 || ["kestrel", "linnet", "wren"].contains(l)) {
-                    for v in variants.iter().filter(|v| v.is_empty() || nvidia) {
+                    for v in variants.iter().filter(|v| v.is_empty() || nvidia).chain(more) {
                         let tag = format!("{model}:{level}");
                         let mut words = vec!["fit", tag.as_str(), "--machine", preset];
                         words.extend(v.iter().copied());

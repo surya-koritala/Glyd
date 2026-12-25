@@ -157,6 +157,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/moe_hb.cu");
     println!("cargo:rerun-if-changed=kernels/moe_hbg.cu");
     println!("cargo:rerun-if-changed=kernels/nemotron.cu");
+    println!("cargo:rerun-if-changed=kernels/scan.cu");
     println!("cargo:rerun-if-changed=kernels/short_conv.cu");
     println!("cargo:rerun-if-changed=kernels/delta.cu");
     println!("cargo:rerun-if-changed=kernels/held.cu");

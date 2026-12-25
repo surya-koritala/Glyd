@@ -1,0 +1,87 @@
+//! A part of `usercheck CASE --draft K`: the guesses a draft head makes for several sequences after one step are, at every place, those it makes for each of them followed alone.
+
+use super::{load_drafting_dyn, DynOpts};
+use crate::ffi::{err, Result};
+use crate::sched::{Followed, ModelStep, PrefillJob, Row};
+use std::path::Path;
+
+/// The sequences of a step, and the steps.
+const SEQS: usize = 4;
+const STEPS: usize = 12;
+
+/// The head follows four sequences through steps whose rows carry from none to all of the guesses it makes, each kept, so that a sequence's last row lies at another place of the pass at every step. After
+/// each step it is asked for the guesses of all four at once, then for each sequence's by itself, and for all four again. A pass here has at most the rows that each have the bits they have alone, so the
+/// guesses are to be the same, token for token, at the first place and at the later ones, which go on from the state the pass before left. Then once more with that state taken from a wrong
+/// row (`Dyn::head_astray`): the first guesses are to be the same all the same, and some of the later ones others, or the check could not see such a fault. How many failed.
+pub(super) fn guesses_as_alone(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
+    let k = crate::plan::HEAD_GUESSES;
+    let mut e = load_drafting_dyn(case, dir, &DynOpts { ctx: 256, chunk: 64, ..*o }, k)?;
+    if e.serve_rows(SEQS)?.is_none_or(|n| n < SEQS) {
+        return err(format!("{case}: no scheduler's step for {SEQS} sequences"));
+    }
+    let vocab = e.desc().vocab;
+    let token = |a: usize, b: usize, c: usize| ((a * 7919 + b * 104_729 + c * 1_299_709) % (vocab - 3) + 3) as u32;
+    let slots: Vec<[i32; 1]> = (0..SEQS as i32).map(|s| [s]).collect();
+    let mut texts: Vec<Vec<u32>> = (0..SEQS).map(|u| (0..29 + 9 * u).map(|i| token(i, u, 0)).collect()).collect();
+    for (text, slot) in texts.iter_mut().zip(&slots) {
+        let n = text.len();
+        e.grow(slot[0], n)?;
+        let chosen = e.prefill_many(&[PrefillJob { pages: slot, start: 0, tokens: text, last: true }])?;
+        text.extend(chosen.iter().flatten().map(|s| s.token));
+        e.follow(&[Followed { slot: slot[0], pos: 0, next: &text[1..], guesses: 0 }])?;
+    }
+    // (by the place of a guess: how many there were, how many were not those of the sequence alone, how many another when all were asked again, and how many another with the planted fault)
+    let mut at = vec![[0usize; 4]; k];
+    for step in 0..STEPS {
+        // (every third step has all the guesses there are for every sequence)
+        let ahead: Vec<Vec<u32>> =
+            (0..SEQS).map(|u| (0..if step % 3 == 2 { k } else { (u + step) % (k + 1) }).map(|i| token(i, u, step + 1)).collect()).collect();
+        let from: Vec<usize> = texts.iter().map(|t| t.len() - 1).collect();
+        for (u, a) in ahead.iter().enumerate() {
+            e.grow(slots[u][0], from[u] + 1 + a.len())?;
+        }
+        let rows: Vec<Row> = (0..SEQS).map(|u| Row { drafts: &ahead[u], ..Row::new(texts[u][from[u]], from[u], &slots[u]) }).collect();
+        let out = ModelStep::decode(&mut e, &rows)?;
+        let mut row = 0;
+        for (text, a) in texts.iter_mut().zip(&ahead) {
+            // (each guess is the text's next token, whatever the model would have kept)
+            text.extend(a.iter().copied().chain([out[row + a.len()].token]));
+            row += 1 + a.len();
+        }
+        // (in every second step one sequence asks for one guess alone, so that the passes after the first leave it out)
+        let asks: Vec<Followed> = (0..SEQS)
+            .map(|u| Followed {
+                slot: slots[u][0],
+                pos: from[u],
+                next: &texts[u][from[u] + 1..],
+                guesses: if step % 2 == 1 && u == step % SEQS { 1 } else { k },
+            })
+            .collect();
+        let all = e.follow(&asks)?;
+        let alone = asks.iter().map(|q| Ok(e.follow(std::slice::from_ref(q))?.remove(0))).collect::<Result<Vec<_>>>()?;
+        e.head_astray(true);
+        let astray = e.follow(&asks);
+        e.head_astray(false);
+        let (astray, again) = (astray?, e.follow(&asks)?);
+        for (u, q) in asks.iter().enumerate() {
+            for (d, n) in at.iter_mut().enumerate().take(q.guesses) {
+                n[0] += 1;
+                for (i, (a, b)) in [(&all, &alone), (&all, &again), (&all, &astray)].into_iter().enumerate() {
+                    // (a guess that is missing is another one)
+                    n[i + 1] += (a[u].get(d).is_none() || a[u].get(d) != b[u].get(d)) as usize;
+                }
+            }
+        }
+    }
+    let good = at.iter().all(|n| n[0] > 0 && n[1] == 0 && n[2] == 0) && at[0][3] == 0 && at[1..].iter().any(|n| n[3] > 0);
+    let of = |i: usize| at.iter().map(|n| format!("{} of {}", n[i], n[0])).collect::<Vec<_>>().join(", ");
+    println!(
+        "{} {case}: the draft head's guesses for {SEQS} sequences at once over {STEPS} steps, at the first place and at each later one: {} others than for each alone, {} when asked again; {} with the state \
+         of another row planted, which has to show at a later place and at no first one",
+        if good { "PASS" } else { "FAIL" },
+        of(1),
+        of(2),
+        of(3)
+    );
+    Ok(!good as usize)
+}
