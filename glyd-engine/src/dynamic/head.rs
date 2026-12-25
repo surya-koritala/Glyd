@@ -51,12 +51,35 @@ fn block_of(h: &ModelDesc) -> Option<(usize, u32, (usize, usize), usize)> {
 }
 
 /// The slot of the state a draft head's row continues, the model's and the head's own alike: the residual streams (a head of the model's streams), or the
-/// final normed hidden state (a joined head: its final norm's output, which the LM head reads).
+/// final normed hidden state (a joined head: its final norm's output, which the LM head reads). Of a draft model that reads the model's rings (`reads_rings`) the model's: the normed state.
 pub(super) fn state(h: &ModelDesc) -> Slot {
     match h.first {
+        Op::DraftIn { .. } => Slot::H,
         _ if joined(h) => Slot::H,
         _ => Slot::S,
     }
+}
+
+/// Where a pass of the draft head or draft model `h` over `rows` rows leaves the state its next guesses go on from: the slot, and in it the row of each row `ask` that was asked for a guess, in order.
+/// `brief`: the pass moved those rows to its first, with all that is left at them.
+pub(super) fn left(h: &ModelDesc, rows: usize, ask: &[usize], brief: bool) -> (Slot, Vec<usize>) {
+    let k = ask.len();
+    match h.post {
+        // (a state projected back to the model's width is written for the rows asked for alone, from the first row on, where the next pass reads it)
+        Some(_) => (Slot::Hid, (0..k).collect()),
+        None if brief => (state(h), (0..k).collect()),
+        // (the final normed state is what the logits are made from, and moves with it to the pass's last rows)
+        None if joined(h) => (state(h), (rows - k..rows).collect()),
+        // (the residual streams stay at the rows they were made at)
+        None => (state(h), ask.to_vec()),
+    }
+}
+
+/// Whether `h` is a draft model with no keys of its own: its rows each go on from the model's state at a token (`Op::DraftIn`), and each of its attentions reads a ring of the model's, which holds the
+/// rows up to that token, and writes none. So all its guesses after a token are asked at one position and read the same keys, and a row no guess is asked at is nothing to it.
+pub(crate) fn reads_rings(h: &ModelDesc) -> bool {
+    let reads = |op: &Op| super::op_rides(op) && op.states().is_empty() && if let Op::Attn(a) = op { !a.writes && !a.two_sided } else { true };
+    matches!(h.first, Op::DraftIn { .. }) && h.rings.is_empty() && h.layers.iter().flatten().all(reads)
 }
 
 /// Whether a draft head's description is of the joined form (`MtpFront::Joined`).
@@ -476,6 +499,7 @@ impl Dyn {
         // (each draft's check made of its row of the pass's head rows on the GPU: `verify_rows` marked them)
         let (out, kept) = super::accept(&seq, &big, &mut crate::sched::Step(self), sampler)?;
         self.rewind(kept + 1)?;
+        self.count_round(n - 1, kept);
         if block_of(&dr.p.d).is_some() {
             // (a block head: its context of the kept rows, the round's last token and the kept drafts)
             // SAFETY: the model's Blk holds the verify pass's rows (`rewind` writes other buffers).
@@ -877,10 +901,14 @@ fn load_joined(dir: &std::path::Path, o: &super::Opts, k: usize) -> Result<Dyn> 
     load_of(dir, o, Some(k))
 }
 
-/// The model in `dir`, which has a joined draft head, with it drafting `k` tokens a round or without it (None: a dense decoder with no head too).
+/// The model in `dir`, which has a joined draft head or a draft model of its own kind in its `draft` directory, with it drafting `k` tokens a round or without it (None: a dense decoder with no head too).
 #[cfg(feature = "dev")]
 pub(super) fn load_of(dir: &std::path::Path, o: &super::Opts, k: Option<usize>) -> Result<Dyn> {
     let level = o.layout.unwrap_or(super::Layout::Tiered);
+    let beside = dir.join("draft");
+    if beside.join("config.json").exists() && crate::cli::own_draft_kind(&beside) {
+        return super::gemma4::load_of(dir, &crate::runtime::config::ModelConfig::load(dir)?, k.map(|k| (beside.as_path(), k)), o);
+    }
     if k.is_none() && !crate::runtime::describe::describe_dir(dir)?.0.joined_head() {
         return super::dense::load(dir, o);
     }
@@ -1578,7 +1606,40 @@ fn split_sequences(rows: &[crate::logits::HeadRow], last_of: &[usize]) -> Vec<Se
 
 #[cfg(all(test, feature = "dev"))]
 mod tests {
-    use super::Kept;
+    use super::{left, reads_rings, state, Kept};
+    use crate::dynamic::{gemma4, MtpFront, NormW, Op, Slot};
+
+    /// Which draft model follows several sequences with no keys of its own: Gemma 4's, each of whose attentions reads a ring of the model's. Not one of which a layer writes keys, as every layer of the
+    /// model itself does.
+    #[test]
+    fn a_draft_model_follows_where_it_only_reads_the_models_keys() {
+        let c = crate::gemma4::ConfigG4::parse(crate::logits::GEMMA4_RANDOM_CONFIG, None, false).unwrap();
+        let mut d = gemma4::describe_draft(&c, &c);
+        assert!(reads_rings(&d) && !reads_rings(&gemma4::describe(&c)));
+        // (it goes on from the model's normed state, and leaves the next guess's where its own input is)
+        assert!(state(&d) == Slot::H && left(&d, 9, &[2, 5, 8], false) == (Slot::Hid, vec![0, 1, 2]));
+        let writes = d.layers.iter_mut().flatten().find_map(|op| if let Op::Attn(a) = op { Some(&mut a.writes) } else { None });
+        *writes.expect("an attention") = true;
+        assert!(!reads_rings(&d));
+    }
+
+    /// Where the next guesses go on from, by what a head goes on from: the residual streams stay at the rows they were made at, the final normed state moves with the logits' input to the pass's last
+    /// rows, and a brief pass moves the rows asked for to its first with all that is left at them.
+    #[test]
+    fn a_next_guess_goes_on_from_its_own_row() {
+        let c = crate::gemma4::ConfigG4::parse(crate::logits::GEMMA4_RANDOM_CONFIG, None, false).unwrap();
+        let with = |front: MtpFront| {
+            let mut d = gemma4::describe_draft(&c, &c);
+            d.post = None;
+            d.first = Op::MtpIn { norm_embed: 0, norm_hidden: 1, front };
+            d
+        };
+        let (streams, joined) = (MtpFront::Streams { embed: 0, hidden: 1 }, MtpFront::Joined { eh: 0, norm: NormW::Plain });
+        let ask = [2, 5, 8];
+        for (d, slot, whole) in [(with(streams), Slot::S, vec![2, 5, 8]), (with(joined), Slot::H, vec![9, 10, 11])] {
+            assert!(left(&d, 12, &ask, false) == (slot, whole) && left(&d, 12, &ask, true) == (slot, vec![0, 1, 2]) && state(&d) == slot);
+        }
+    }
 
     /// The counts of a reply of seven tokens and the guesses made before each: a guess counts where it and those before it are the tokens written, the places without
     /// all their tokens after them left out, and a round goes on from the token after its kept guesses.

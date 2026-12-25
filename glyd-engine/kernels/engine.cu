@@ -1593,6 +1593,7 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "moe_hbg.cu"   // the Hummingbird experts' for every mixture of experts (any width, gated or not, a block of 32 to 1,024; after moe_hb.cu: its helpers)
 #include "dense_hb.cu"   // Hummingbird for dense models: a matrix of codebook rows of any width, its input rotated (after moe_hbg.cu: its helpers)
 #include "nemotron.cu"  // Nemotron 3 Super's kernels (after qwen35.cu: they use its helpers)
+#include "scan.cu"  // the Mamba-2 scan of a prompt in one launch, every family's (after delta.cu and nemotron.cu: their helpers and sizes)
 #include "short_conv.cu"  // the gated short convolution's (LFM's conv layers)
 #include "lora.cu"  // LoRA adapters added at a product's output, a row's adapter each (after the helpers: block_sum)
 #include "gemma4.cu"   // Gemma 4's kernels (after qwen35.cu: they use its helpers)
@@ -1613,4 +1614,5 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "skinny.cu"  // the four-, five- and six-bit block layouts' products for a few rows (a decode step's and a verification's)
 #include "tp.cu"  // a model's layers across the GPUs of one machine: the gather of the slices of a product's rows
 #include "fold.cu"  // R17: the GPU library's kernels the engine runs from its own fatbin (gpu/glyd_gpu_kernels.h, the library's own source)
+#include "tile.cu"  // the same layouts' products for 17 to 64 rows, cut over all processors (after fold.cu: the library's layouts and its tensor-core instructions)
 #include "experts.cu"  // a layer's experts in one launch (after fold.cu: the library's steps, tensor-core instruction and activations)

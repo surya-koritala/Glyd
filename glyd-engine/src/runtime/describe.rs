@@ -97,6 +97,9 @@ pub struct Described {
     /// Looped depth (`kinds::Looped`): the run of `desc.blocks` (and of `blocks`, their roles) that runs more than once over the same tensors, where the
     /// model has one. The blocks and the weight map name each block once; `order` is what runs.
     pub looped: Option<crate::runtime::kinds::Looped>,
+    /// Why the model reads no images although its config says a vision part: the keys of `vision_config` this engine does not know (`text_alone`). None where
+    /// the vision part is described, or the config says none.
+    pub blind: Option<String>,
 }
 
 /// A vision tower's roles (`kinds::VisionDesc`): its own (`names::part::VISION`: the patch product, the position table, the merger), then each block's
@@ -982,11 +985,31 @@ pub fn describe_stacked(c: &ModelConfig) -> Result<Described> {
 /// Qwen3.8-2.4T-A95B is released in). With no `have`, the form the config alone gives. A draft head that the config counts and the
 /// checkpoint does not hold (a release's text model saved without it) is left out: the model is described all the same.
 pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
-    let mut d = described_as(c, have)?;
+    let mut d = described_as(c, have).or_else(|refusal| text_alone(c, have, refusal))?;
     if have.is_some_and(|h| d.own_head() && !d.holds_head(h)) {
         d.leave_heads();
     }
     Ok(d)
+}
+
+/// The text model of a config refused (`refusal`) for keys of its `vision_config` that no builder knows: a new release of a family says something new of its
+/// vision part, and no key there says anything of the text model. It is described as a config without a vision part is, with those keys as why it reads no
+/// images (`Described::blind`): an image read without them could be read wrongly. Any other refusal stands, as does this one where the family has no
+/// description without its vision part.
+fn text_alone(c: &ModelConfig, have: Option<&BTreeSet<String>>, refusal: Error) -> Result<Described> {
+    let keys = keys_named(&refusal.msg);
+    if !refusal.msg.starts_with("vision_config") || keys.is_empty() || !c.top.contains_key("vision_config") {
+        return Err(refusal);
+    }
+    let mut text = c.clone();
+    text.top.remove("vision_config");
+    match described_as(&text, have) {
+        Ok(mut d) if d.vision.is_none() && d.tower.is_none() => {
+            d.blind = Some(format!("its config.json says {} of its vision part, which this engine does not know", keys.join(" and ")));
+            Ok(d)
+        }
+        _ => Err(refusal),
+    }
 }
 
 /// `describe_config_in`, by the config's type, its draft head as the config counts it.
@@ -1193,6 +1216,7 @@ fn finish(k: &Keys, desc: ModelDesc, cv: &Convention, prefix: &str, blocks: Vec<
         tower: None,
         audio: None,
         looped: None,
+        blind: None,
     })
 }
 

@@ -18,6 +18,8 @@ mod follow;
 pub(crate) use follow::never_follows;
 #[cfg(feature = "dev")]
 pub use follow::speed as follow_speed;
+/// Whether a draft model can follow every sequence of a server's steps, as one with no keys of its own can.
+pub(crate) use head::reads_rings as follows_rings;
 pub mod fuse;
 pub mod gemma4;
 pub mod glm;
@@ -216,7 +218,7 @@ pub enum Op {
         w: usize,
         y: Slot,
     },
-    /// A draft model's input: In = [the big model's raw embedding row (its X) times `scale`, Hid].
+    /// A draft model's input, a row each: In = [the big model's raw embedding row (its X) times `scale`, Hid].
     DraftIn {
         scale: f32,
     },
@@ -2289,9 +2291,10 @@ pub struct Dyn {
     big: Part,
     draft: Option<Draft>,
     /// The drafter of the scheduler's lone sequence (src/draft.rs: prompt lookup, a draft model of any family), where `set_lookup` or `set_drafter` turned
-    /// one on; its rounds, tokens drafted and kept.
+    /// one on.
     lookup: Option<Box<dyn crate::draft::Drafter>>,
-    lookup_n: [u64; 3],
+    /// The drafting rounds the engine ran itself (`lookup`'s, a draft model's or a head's: not the guesses that rode in a scheduler's step), the tokens they drafted and those kept.
+    rounds_n: [u64; 3],
     /// The drafter as the start names it, and the most tokens it guesses a round (`say_drafter`).
     drafter_said: Option<(String, usize)>,
     pub layout: Layout,
@@ -2313,7 +2316,7 @@ pub struct Dyn {
     pub host_sampling: bool,
     /// A decode row's attention parts (attn::SPLITS a row and query head).
     part: Buf,
-    /// Nemotron-H's chunked scan's buffers (its loader's), and the mixture-of-experts layers' scratch.
+    /// The Mamba-2 chunked scan's buffers where it runs in five launches (None: in one, which has none, or no such layer), and the mixture-of-experts layers' scratch.
     pub(crate) ssd: Option<SsdWs>,
     /// The gated delta rule's scratch for a prompt's rows.
     gdn: Option<GdnWs>,
@@ -2440,6 +2443,8 @@ pub struct Dyn {
     /// head or was not made ready for a scheduler. `guess_rows`: the rows of its pass whose guesses are asked for, as `head_rows` are the model's (empty: the pass's last ones).
     follows: Option<follow::Follows>,
     guess_rows: Vec<usize>,
+    /// Whether the scheduler this engine was made ready for has more than one sequence (`serve_rows`): what has a draft model with no keys of its own follow them (`head_follows`).
+    drafts_beside: bool,
     /// Every pass of that head runs its rows whole (`follow::Brief`'s other rows too), for a check of what a brief one leaves. Set before the engine is made ready for a scheduler.
     head_whole: bool,
     /// A pass over the rows of several sequences (src/dynamic/rows.rs): each sequence's rows (first row, rows, its caches), the operation running on one of them now (its index), and the rows
@@ -2483,7 +2488,7 @@ pub struct Dyn {
     /// where the engine's own is smaller and the mode is off (`exact_ws`).
     pub(crate) exact_pass: std::cell::Cell<bool>,
     exact_ws: std::cell::OnceCell<Option<Buf>>,
-    /// The most rows that decode whose pass gives each its own bits (`Dyn::exact_rows_most`), found at the first ask.
+    /// The most rows that decode of a pass that is one of few rows (`Dyn::few_rows_most`), found at the first ask.
     exact_most: std::cell::OnceCell<usize>,
     /// A check's own most tokens of a pass that prompts share (`Dyn::ask_prompts_together`); 0: `sched::PROMPTS_TOGETHER`.
     together: usize,
@@ -3378,7 +3383,7 @@ impl Dyn {
             // served for text, exactly; a request with an image or a clip is refused 400 in words, `rows::media_off_note`)
             Ok(Some(v)) if rows::exact() => {
                 drop(v);
-                rows::set_media_off();
+                rows::set_media_off(rows::MEDIA_OFF_EXACT.to_string());
                 eprintln!("images: off with --exact-replies (a prompt's image and audio rows are not held to the bit): text is served, a request with an image or a clip is refused");
             }
             Ok(Some(v)) => {
@@ -3776,10 +3781,11 @@ impl Dyn {
             }
             _ => None,
         };
-        // (the Mamba-2 scan's chunked workspace, for its most heads and groups)
+        // (the Mamba-2 scan's chunked workspace, for its most heads and groups, where it runs in five launches)
         let ssd = ops()
             .filter_map(|op| if let Op::MambaScan { nh, ng, .. } = *op { Some((nh, ng)) } else { None })
             .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+            .filter(|_| !crate::kern::mamba2::one_launch(&dev))
             .map(|(nh, ng)| SsdWs::sized(nh, ng, ch))
             .transpose()?;
         // (the gated delta rule's two passes over a prompt, where this GPU takes them: their scratch, likewise)
@@ -3808,7 +3814,7 @@ impl Dyn {
             draft,
             lookup: None,
             drafter_said: None,
-            lookup_n: [0; 3],
+            rounds_n: [0; 3],
             layout,
             ropes,
             ring_off,
@@ -3904,6 +3910,7 @@ impl Dyn {
             held: held_rows::Held::default(),
             follows: None,
             guess_rows: Vec::new(),
+            drafts_beside: false,
             head_whole: false,
             snap_n: Vec::new(),
             parts: Vec::new(),
@@ -4146,6 +4153,11 @@ impl Dyn {
         (1..=self.skinny.most()).contains(&m) && self.skinny.chosen(&p.pack, p.whole_rows(), self.big.d.few_rows_as_before)
     }
 
+    /// Whether the products of `m` rows by `p`, all of them rows that decode, are by the tile that all processors share (src/skinny.rs `tile`): of the matrices whose few-row products are the engine's.
+    fn tile_takes(&self, p: &PackBuf, m: usize) -> bool {
+        self.dec.get() >= m && self.tiles() && self.skinny.tiled(&p.pack, p.whole_rows(), m) && self.skinny_takes(p, 1)
+    }
+
     unsafe fn lin(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
         // (a dense model's corpus pass: each product's input summed by column, src/hb_dense.rs)
         if crate::hb_dense::recording() {
@@ -4241,8 +4253,11 @@ impl Dyn {
             }
             return Ok(true);
         }
+        if self.tile_takes(p, m) {
+            return self.skinny.tile(s, &p.pack, x, (y, true), m).map(|_| true);
+        }
         let few = m <= rows::EXACT_ROWS || self.dec.get() >= m;
-        let own = few && m <= self.exact_rows_most();
+        let own = few && m <= self.same_rows_most();
         if few && self.skinny_takes(p, m) && (own || !self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m)) {
             return self.skinny.gemv_wide(s, &p.pack, x, y, m).map(|_| true);
         }
@@ -4338,10 +4353,13 @@ impl Dyn {
     /// `lin` of a packed matrix as it is (a slice of one: its rows alone).
     unsafe fn lin_whole(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
         let s = self.dev.stream;
-        // (over 16 rows, where every one decodes: the few-row product where the matrix has it, and where the engine holds such rows to their own bits (`exact_rows_most`) every other matrix's product in launches of
-        // 16; where it does not, the few-row product where it is the faster one. A prompt's rows over 16 take the library's product, alone or beside rows that decode)
+        if self.tile_takes(p, m) {
+            return self.skinny.tile(s, &p.pack, x, (y, false), m);
+        }
+        // (over 16 rows, where every one decodes and the shared tile does not take the matrix: the few-row product where the matrix has it, and where a row's bits are not to turn on how many such rows there are
+        // (`same_rows_most`) every other matrix's product in launches of 16; where it does not, the few-row product where it is the faster one. A prompt's rows over 16 take the library's product, alone or beside rows that decode)
         let few = m <= rows::EXACT_ROWS || self.dec.get() >= m;
-        let own = few && m <= self.exact_rows_most();
+        let own = few && m <= self.same_rows_most();
         if few && self.skinny_takes(p, m) && (own || !self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m)) {
             return self.skinny.gemv(s, &p.pack, x, y, m);
         }
@@ -4590,7 +4608,7 @@ impl Dyn {
             }
             Op::DraftIn { scale } => {
                 let bh = self.big.d.hidden as i32;
-                launch!(self.kg.draft_in, [((2 * bh) as u32).div_ceil(256).min(64), 1, 1], [256, 1, 1], s; self.big.slot(Slot::X), scale, p.slot(Slot::Hid), p.slot(Slot::In), bh)
+                launch!(self.kg.draft_in, [((2 * bh) as u32 * nu).div_ceil(256).min(64), 1, 1], [256, 1, 1], s; self.big.slot(Slot::X), scale, p.slot(Slot::Hid), p.slot(Slot::In), bh, n as i32)
             }
             Op::MtpIn { norm_embed, norm_hidden, front: MtpFront::Streams { embed, hidden } } => {
                 let (k, d, hc) = (self.kqx()?, p.d.hidden, p.d.streams());
@@ -4736,6 +4754,9 @@ impl Dyn {
                 let (dtb, al, dd) = (p.small[dt_bias].ptr, p.small[a_log].ptr, p.small[d].ptr);
                 let (core, xc) = (p.slot(Slot::Core) + self.rows_before(nh * crate::kern::MAMBA2_HEAD), p.slot(Slot::Xc) + self.rows_before(cd));
                 match &self.ssd {
+                    None if self.chunked && n > 1 => {
+                        self.kmamba.scan(s, xc, cd as i32, dtr, row as i32, dtb, al, dd, st, core, n as i32, nh as i32, ng as i32, 0.0)?
+                    }
                     Some(ws) if self.chunked && n > 1 => {
                         self.kmamba.ssd(s, ws, xc, cd as i32, dtr, row as i32, dtb, al, dd, st, core, n as i32, nh as i32, ng as i32, 0.0)?
                     }
@@ -6392,9 +6413,16 @@ impl Dyn {
         self.lookup.is_some()
     }
 
-    /// Prompt lookup's rounds so far, the tokens they drafted, and those the model kept.
+    /// The engine's own drafting rounds so far, the tokens they drafted, and those the model kept: prompt lookup's where it drafts.
     pub fn lookup_stats(&self) -> (u64, u64, u64) {
-        (self.lookup_n[0], self.lookup_n[1], self.lookup_n[2])
+        (self.rounds_n[0], self.rounds_n[1], self.rounds_n[2])
+    }
+
+    /// A drafting round of the engine's own drafted `guessed` tokens, `kept` of them the model's.
+    fn count_round(&mut self, guessed: usize, kept: usize) {
+        for (c, v) in self.rounds_n.iter_mut().zip([1, guessed as u64, kept as u64]) {
+            *c += v;
+        }
     }
 
     /// Whether a sequence that decodes alone is drafted a round at a time (`ModelStep::draft`), where a drafter is set: its operations are checked in a verify pass and gone back in.
@@ -6495,9 +6523,7 @@ impl Dyn {
         let big: Vec<u32> = big.into_iter().map(|t| t as u32).collect();
         let (out, kept) = accept(&seq, &big, &mut crate::sched::Step(self), sampler)?;
         self.rewind(kept + 1)?;
-        for (c, v) in self.lookup_n.iter_mut().zip([1, n as u64 - 1, kept as u64]) {
-            *c += v;
-        }
+        self.count_round(n - 1, kept);
         Ok(Some(out))
     }
 
@@ -6511,7 +6537,96 @@ impl Dyn {
         r
     }
 
+    /// What the draft model proposes after `last` in a round of its own, and nothing more of the round; of each guess the lead of its logit over the next largest; and the state the first one goes on
+    /// from.
+    #[cfg(feature = "dev")]
+    pub(crate) fn round_guesses(&mut self, last: u32) -> Result<(Vec<u32>, Vec<f32>, Vec<u16>)> {
+        let Some(dr) = self.draft.take() else { return err("no draft model") };
+        // (each guess goes on from the state the one before left: the model's is put back for the round itself)
+        let (state, w) = (dr.p.slot(Slot::Hid), dr.p.d.width(Slot::Hid) * 2);
+        let r = Buf::new(w).and_then(|kept| {
+            // SAFETY: both hold a state's bytes, and the last copy ends before `kept` goes.
+            unsafe { copy_d2d_async(kept.ptr, state, w, self.dev.stream)? };
+            let mut from = vec![0u16; w / 2];
+            self.dev.sync()?;
+            unsafe { copy_d2h_async(from.as_mut_ptr() as *mut _, state, w, self.dev.stream)? };
+            self.dev.sync()?;
+            let mut leads = Vec::new();
+            let seq = self.round_drafts(&dr, last, &mut |p| {
+                let mut row = vec![0.0; p.d.vocab];
+                p.logits.read(0, &mut row)?;
+                let (a, b) = row.iter().fold((f32::MIN, f32::MIN), |(a, b), &x| if x > a { (x, a) } else { (a, b.max(x)) });
+                leads.push(a - b);
+                Ok(())
+            })?;
+            unsafe { copy_d2d_async(state, kept.ptr, w, self.dev.stream)? };
+            self.dev.sync()?;
+            Ok((seq[1..].to_vec(), leads, from))
+        });
+        self.draft = Some(dr);
+        r
+    }
+
+    /// `round_guesses`' guesses for the sequence in `slot`, one of several that this engine runs, whose cache holds `n` tokens: from `state`, over the keys and values its passes left.
+    #[cfg(feature = "dev")]
+    pub(crate) fn round_guesses_in(&mut self, slot: usize, n: usize, state: &[u16], last: u32) -> Result<Vec<u32>> {
+        self.select(slot)?;
+        self.set_seq_n(slot, n);
+        let Some(dr) = self.draft.as_ref() else { return err("no draft model") };
+        self.dev.sync()?;
+        // SAFETY: a state of the draft model's own width into its slot's first row, on a stream with nothing left to run, and waited for.
+        unsafe { copy_h2d_async(dr.p.slot(Slot::Hid), state.as_ptr() as *const _, state.len() * 2, self.dev.stream)? };
+        self.dev.sync()?;
+        Ok(self.round_guesses(last)?.0)
+    }
+
+    /// A round of the draft model whose guesses after `last` are `given`: the tokens it keeps, and the model's own behind them.
+    #[cfg(feature = "dev")]
+    pub(crate) fn round_given(&mut self, last: u32, given: &[u32]) -> Result<Vec<u32>> {
+        let Some(dr) = self.draft.take() else { return err("no draft model") };
+        let seq: Vec<u32> = std::iter::once(last).chain(given.iter().copied()).collect();
+        let r = if given.len() > dr.k { err(format!("{} guesses, where a round has {}", given.len(), dr.k)) } else { self.round_checked(&dr, &seq, None) };
+        self.draft = Some(dr);
+        r
+    }
+
     fn spec_round_with(&mut self, dr: &Draft, last: u32, sampler: Option<&mut crate::sampler::Sampler>) -> Result<Vec<u32>> {
+        let seq = self.round_drafts(dr, last, &mut |_| Ok(()))?;
+        self.round_checked(dr, &seq, sampler)
+    }
+
+    /// The model's pass of a round over `seq`, the last token and the guesses after it: those it keeps and its own token behind them. The draft model goes on from the state after the last one kept.
+    fn round_checked(&mut self, dr: &Draft, seq: &[u32], sampler: Option<&mut crate::sampler::Sampler>) -> Result<Vec<u32>> {
+        let n0 = self.n;
+        let n = seq.len();
+        let pos: Vec<i32> = (0..n).map(|i| (n0 + i) as i32).collect();
+        self.pos.write(0, &pos)?;
+        self.pages_told(self.seq, n0, seq)?;
+        self.rope_write(&pos.iter().map(|&p| (self.seq, p as i64)).collect::<Vec<_>>())?;
+        let pp = self.pos.ptr;
+        // SAFETY: live buffers sized for k + 1 rows; the tokens are read after the synchronize.
+        unsafe {
+            self.embed(seq)?;
+            self.forward(&self.big, n, (pp, pp), n)?;
+            copy_d2h_async(self.host.ptr, self.big.tok.ptr, 4 * n, self.dev.stream)?;
+        }
+        self.dev.sync()?;
+        // SAFETY: the pinned buffer holds n ints, just written.
+        let big: Vec<u32> = unsafe { std::slice::from_raw_parts(self.host.ptr as *const i32, n) }.iter().map(|&t| t as u32).collect();
+        // (the pass's n head rows: each draft's check made of its row on the GPU)
+        self.cands.fresh(n);
+        let (out, kept) = accept(seq, &big, &mut crate::sched::Step(self), sampler)?;
+        // SAFETY: h holds the n rows' final hidden states.
+        unsafe { self.kern.copy_row(self.dev.stream, self.big.slot(Slot::H), kept as i32, self.big.d.hidden as i32, dr.p.slot(Slot::Hid))? };
+        self.n = n0 + kept + 1;
+        self.count_round(n - 1, kept);
+        // (GLYD_PROF=1: a drafting round as a pass of its rows, the draft model's passes in it)
+        self.prof_pass(n, 0)?;
+        Ok(out)
+    }
+
+    /// `last` and the tokens the draft model `dr` proposes after it, as many as a round has: a pass of one row each, all at the place of `last` and over the keys before it. `made`: called after each pass.
+    fn round_drafts(&mut self, dr: &Draft, last: u32, made: &mut dyn FnMut(&Part) -> Result<()>) -> Result<Vec<u32>> {
         let n0 = self.n;
         let k = dr.k.min(self.ctx.saturating_sub(n0 + 1));
         if n0 == 0 {
@@ -6531,31 +6646,9 @@ impl Dyn {
             self.dev.sync()?;
             // SAFETY: the pinned bytes were just written.
             seq.push(unsafe { *(self.host.ptr as *const i32) } as u32);
+            made(&dr.p)?;
         }
-        let n = seq.len();
-        let pos: Vec<i32> = (0..n).map(|i| (n0 + i) as i32).collect();
-        self.pos.write(0, &pos)?;
-        self.pages_told(self.seq, n0, &seq)?;
-        self.rope_write(&pos.iter().map(|&p| (self.seq, p as i64)).collect::<Vec<_>>())?;
-        let pp = self.pos.ptr;
-        // SAFETY: live buffers sized for k + 1 rows; the tokens are read after the synchronize.
-        unsafe {
-            self.embed(&seq)?;
-            self.forward(&self.big, n, (pp, pp), n)?;
-            copy_d2h_async(self.host.ptr, self.big.tok.ptr, 4 * n, self.dev.stream)?;
-        }
-        self.dev.sync()?;
-        // SAFETY: the pinned buffer holds n ints, just written.
-        let big: Vec<u32> = unsafe { std::slice::from_raw_parts(self.host.ptr as *const i32, n) }.iter().map(|&t| t as u32).collect();
-        // (the pass's n head rows: each draft's check made of its row on the GPU)
-        self.cands.fresh(n);
-        let (out, kept) = accept(&seq, &big, &mut crate::sched::Step(self), sampler)?;
-        // SAFETY: h holds the n rows' final hidden states.
-        unsafe { self.kern.copy_row(self.dev.stream, self.big.slot(Slot::H), kept as i32, self.big.d.hidden as i32, dr.p.slot(Slot::Hid))? };
-        self.n = n0 + kept + 1;
-        // (GLYD_PROF=1: a drafting round as a pass of its rows, the draft model's passes in it)
-        self.prof_pass(n, 0)?;
-        Ok(out)
+        Ok(seq)
     }
 }
 
