@@ -1,16 +1,16 @@
-// The product of a step's 17 to 64 rows by a whole matrix on Hopper (sm_90a), by wgmma, on the four-, five- and six-bit block layouts (glyd-gpu/src/pack.rs): y [M, N] = x [M, K] W^T. Included by engine.cu after fold.cu, whose
+// The product of a pass of many rows by a whole matrix on Hopper (sm_90a), by wgmma, on the four-, five- and six-bit block layouts (glyd-gpu/src/pack.rs): y [M, N] = x [M, K] W^T. Included by engine.cu after fold.cu, whose
 // library it takes its barriers and copies from; src/dense_hopper.rs launches it.
 //
 // After the dense product of humming (humming-kernels 0.1.21, https://github.com/vllm-project/humming, Apache License 2.0: include/humming/kernel/humming_ws.cuh, and what its tuner picks for this GPU,
 // humming/tune/sm90.py). Taken from it: one block a processor for the whole launch, with a thread that only feeds beside warpgroups that decode the codes of 16 columns from shared memory straight into the
-// registers wgmma reads the weights from; the next columns' codes read while the present ones multiply (here decoded too); tiles of 256 outputs, a whole step's rows in each; blocks in clusters that read their
-// rows of x from memory once for all (none of the forms below does yet); and the registers shared out between the feeding threads and the multiplying ones. Changed here: the weights in our packs' own steps, no second order of them stored; two
+// registers wgmma reads the weights from; the next columns' codes read while the present ones multiply (here decoded too); tiles of up to 176 rows of x by 256 outputs, as few of them as the rows need; blocks in clusters that read
+// their rows of x from memory once for all; and the registers shared out between the feeding threads and the multiplying ones. Changed here: the weights in our packs' own steps, no second order of them stored; two
 // forms of scale by one source; every tile's stages shared out in one run of equal parts, where humming cuts whole waves and a rest by rules of their own; and a tile that several blocks share added up from places
 // of their own in the blocks' order, where humming adds as they come: the same sum in every run.
 //
 // A stage of the ring is 64 columns: the rows' values as wgmma wants them (128 bytes a row, rows of eight swizzled, by a tensor map) and the codes and scales as the pack holds them. The feeding thread waits until
 // every warpgroup that reads a stage has let it go, orders its copies and leaves; they count themselves in on the stage's barrier. The sums are not the bits of the older products: wgmma adds a row's terms in an
-// order of its own, and a tile's columns are cut where the blocks' shares end. One launch gives the same bits every time.
+// order of its own, and a tile's columns are cut where the blocks' shares end, which the number of rows moves. One launch gives the same bits every time.
 //
 // The registers are shared out with setmaxnreg: a block's threads begin with an equal share, the feeding warps give most of theirs back and the others take them. The shares must add up to no more than what the block
 // began with, or the others wait for ever: `Form` counts them.
@@ -36,12 +36,22 @@ template <bool EXACT_, int BITS_, int ROWS_, int CL_, int MOST_> struct Form {
 // d [64, ROWS] += (or = where `acc` is 0) the products of 64 outputs by ROWS rows over 16 columns: the weights in registers, the rows in shared memory at the descriptor `at`.
 #define DH_RA "%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31"
 #define DH_DA "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+#define DH_RB "%32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63"
+#define DH_DB "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+#define DH_RC "%64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79"
+#define DH_DC "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71]), "+f"(d[72]), "+f"(d[73]), "+f"(d[74]), "+f"(d[75]), "+f"(d[76]), "+f"(d[77]), "+f"(d[78]), "+f"(d[79])
+#define DH_RD "%80, %81, %82, %83, %84, %85, %86, %87"
+#define DH_DD "+f"(d[80]), "+f"(d[81]), "+f"(d[82]), "+f"(d[83]), "+f"(d[84]), "+f"(d[85]), "+f"(d[86]), "+f"(d[87])
 #define DH_WGMMA(ROWS, REGS, OUTS, A0, A1, A2, A3, AT, ACC) \
     __device__ __forceinline__ void wgmma(float (&d)[ROWS / 2], const uint32_t (&a)[4], uint64_t at, int acc) { \
         asm volatile("{\n.reg .pred p;\nsetp.ne.b32 p, " ACC ", 0;\nwgmma.mma_async.sync.aligned.m64n" #ROWS "k16.f32.bf16.bf16 {" REGS "}, {" A0 ", " A1 ", " A2 ", " A3 "}, " AT ", p, 1, 1, 0;\n}\n" \
                      : OUTS : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(at), "r"(acc)); \
     }
+#define DH_COMMA ,
 DH_WGMMA(64, DH_RA, DH_DA, "%32", "%33", "%34", "%35", "%36", "%37")
+DH_WGMMA(128, DH_RA ", " DH_RB, DH_DA DH_COMMA DH_DB, "%64", "%65", "%66", "%67", "%68", "%69")
+DH_WGMMA(160, DH_RA ", " DH_RB ", " DH_RC, DH_DA DH_COMMA DH_DB DH_COMMA DH_DC, "%80", "%81", "%82", "%83", "%84", "%85")
+DH_WGMMA(176, DH_RA ", " DH_RB ", " DH_RC ", " DH_RD, DH_DA DH_COMMA DH_DB DH_COMMA DH_DC DH_COMMA DH_DD, "%88", "%89", "%90", "%91", "%92", "%93")
 
 typedef __nv_bfloat162 bf2;
 __device__ __forceinline__ bf2 as_bf2(uint32_t v) { return *reinterpret_cast<const bf2*>(&v); }
@@ -87,7 +97,8 @@ template <class C> __device__ __forceinline__ void weights(uint32_t lo, uint32_t
 // Sums of many inputs. The tensor cores round towards zero each time they add products to a sum in fp32, so that a sum of many inputs in a row leans towards zero, in step with their number (over a real prompt's inputs on an
 // H100 by 3 parts in a million at 3,840 of them and 15 at 15,360, 2026-12-25). So the warps start their sums anew every so many columns: a sum is cut in two without a loss, itself rounded to bf16, which is set aside, and
 // the rest, exact and at most a 256th of it, which stays in the register. When the two are joined again they are added to nearest.
-// The part set aside is in bf16 because it lies in the shared memory the finished tile goes out by, which is empty until then and has two bytes a sum. So it costs no memory of its own.
+// The part set aside is in bf16 because it lies in the shared memory the finished tile goes out by, which is empty until then and has two bytes a sum. A second set of registers would not fit: the sums take up to 176 of the
+// 232 a thread can have.
 template <class C> __device__ __forceinline__ void set_aside(float (&d)[2][C::ROWS / 2], int4* kept, bool some, bool more) {  // `some`: a part is there, to be joined first; `more`: columns follow, so set aside
     constexpr int E = C::ROWS / 16;  // (eight sums a piece)
 #pragma unroll
@@ -291,6 +302,25 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
 #endif
 }
 }  // namespace dh
+
+#define MANY_ROWS(NAME, EXACT, BITS, ROWS, CL, MOST, SHARED_BYTES) \
+    extern "C" __global__ void __launch_bounds__((dh::Form<EXACT, BITS, ROWS, CL, MOST>::THREADS), 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { \
+        static_assert(dh::Form<EXACT, BITS, ROWS, CL, MOST>::SHARED == SHARED_BYTES && dh::Form<EXACT, BITS, ROWS, CL, MOST>::THREADS == 384, "src/dense_hopper.rs `SHARED`"); \
+        dh::many<dh::Form<EXACT, BITS, ROWS, CL, MOST>>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run); \
+    }
+MANY_ROWS(128l4, false, 4, 128, 1, 5, 194816)
+MANY_ROWS(160l4, false, 4, 160, 1, 4, 201984)
+MANY_ROWS(176l4, false, 4, 176, 2, 4, 218368)
+MANY_ROWS(128l5, false, 5, 128, 1, 5, 205056)
+MANY_ROWS(160l5, false, 5, 160, 1, 4, 210176)
+MANY_ROWS(176l5, false, 5, 176, 2, 4, 226560)
+MANY_ROWS(128l6, false, 6, 128, 1, 5, 215296)
+MANY_ROWS(160l6, false, 6, 160, 1, 4, 218368)
+MANY_ROWS(176l6, false, 6, 176, 2, 4, 198912)
+MANY_ROWS(128l4h, true, 4, 128, 1, 5, 194816)
+MANY_ROWS(160l4h, true, 4, 160, 1, 4, 201984)
+MANY_ROWS(176l4h, true, 4, 176, 2, 4, 218368)
 
 // A step's 17 to 64 rows, all of them rows that decode: tiles of 64 rows by 256 outputs and six stages, whatever the rows, so that a row's bits are its own at any number of them. Measured on an H100 PCIe beside tiles of 128 outputs, two blocks a
 // processor, and of twice the stages. (One thread that orders copies of one kilobyte does not keep that GPU's memory busy; of two kilobytes and more, as here, it does.)

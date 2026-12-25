@@ -1157,11 +1157,10 @@ mod bench {
         }
         if let Some(spec) = a.flag("prefill") {
             // --prefill M,M,...: the library's product for a prompt chunk of M rows on each shape (TFLOPS against the card's 104 of bf16 with fp32 sums), and on a whole Hopper GPU the engine's own
-            // for a step's 17 to 64 rows (src/dense_hopper.rs) and the tile of up to 16 (`first`) beside it: its values held to the library's and to the exact product, then its time
+            // for such a chunk (src/dense_hopper.rs `run`), for a step's 17 to 64 rows (`run_step`) and the tile of up to 16 (`first`) beside it: its values held to the library's and to the exact product, then its time
             let many = crate::dense_hopper::DenseHopper::load(&dev)?;
-            let ours =
-                |w: &Pack, m: usize| (1..=FIRST_ROWS).contains(&m) && kern.first_takes(w, w.rows as usize) || many.as_ref().is_some_and(|k| k.takes_step(w, m));
-            let (mut held, mut shorter, mut bad, mut border) = (0, 0, 0, (0, 0));
+            let (mut held, mut shorter, mut bad) = (0, 0, 0);
+            let mut borders = std::collections::BTreeMap::<usize, (usize, usize)>::new();
             // (two roundings to bf16 of nearly the same sum: a tenth of this)
             const APART: f64 = 0.01;
             let mlist: Vec<usize> =
@@ -1206,18 +1205,27 @@ mod bench {
                             theirs as f64 / 1048576.0,
                             100.0 * tf / 104.0
                         );
-                        if !ours(&d.pack, m) {
+                        // (which of the engine's three products takes so many rows: the tile of 16, a step's, a prompt's; and the rows of a tile of it)
+                        let kind = |m: usize| match &many {
+                            _ if (1..=FIRST_ROWS).contains(&m) && kern.first_takes(&d.pack, rows) => Some((0, FIRST_ROWS)),
+                            Some(k) if k.takes_step(&d.pack, m) => Some((1, k.tile_rows(&d.pack, m))),
+                            Some(k) if k.takes(&d.pack, m) => Some((2, k.tile_rows(&d.pack, m))),
+                            _ => None,
+                        };
+                        let Some((_, tile)) = kind(m) else {
                             println!();
                             continue;
-                        }
+                        };
                         let theirs = vals(&dev, &y, m * rows)?;
                         y.fill_async(0x7F, dev.stream)?;
-                        let by = |w: &Pack, x: u64, m: usize| match &many {
+                        let by = |w: &Pack, x: u64, m: usize| match (&many, kind(m)) {
                             // SAFETY: as above.
-                            _ if m <= FIRST_ROWS => unsafe { kern.first(dev.stream, w, x, (y.ptr, false), m) },
+                            (_, Some((0, _))) => unsafe { kern.first(dev.stream, w, x, (y.ptr, false), m) },
                             // SAFETY: as above.
-                            Some(k) => unsafe { k.run_step(dev.stream, w, x, y.ptr, m, &ws, &done) },
-                            None => err("no product of the engine's of so many rows"),
+                            (Some(k), Some((1, _))) => unsafe { k.run_step(dev.stream, w, x, y.ptr, m, &ws, &done) },
+                            // SAFETY: as above.
+                            (Some(k), Some(_)) => unsafe { k.run(dev.stream, w, x, y.ptr, m, &ws, &done) },
+                            _ => err("no product of the engine's of so many rows"),
                         };
                         let run = |x: u64, m: usize| by(&d.pack, x, m);
                         let once = || run(x.ptr, m);
@@ -1231,20 +1239,25 @@ mod bench {
                         }
                         let own = t.stop(dev.stream)? as f64 * 1e3 / reps as f64;
                         let again = vals(&dev, &y, m * rows)? == mine;
-                        // (a row's bits are its own at any number of rows and at every place among them: the same pass without its last row gives every other row the same bits, and without its first, each row one
-                        // place earlier. But at 17 rows: 16 are by the other of the two products, whose bits are its own. That is the one border there is, and it is said at the end; bits that change anywhere else are a fault)
+                        // (what a row's bits may turn on: the same pass without its last row gives every other row the same bits, and without its first, each row one place earlier, all but those that come to lie in
+                        // the tile before; both where the shorter pass is as many of the same tiles. Where it is by another of the three products, whose bits are its own, there is a border: each is said at the end, and
+                        // bits that change anywhere else are a fault)
                         let less = m - 1;
-                        let mut placed = 0;
-                        if ours(&d.pack, less) {
+                        let (mut placed, mut moved) = (0, 0);
+                        let over = kind(less).filter(|l| Some(*l) != kind(m));
+                        if over.is_some() || kind(less).is_some() && less.div_ceil(tile) == m.div_ceil(tile) {
                             for from in [0, 1] {
                                 // (a row fewer of the same buffers)
                                 run(x.ptr + (from * cols * 2) as u64, less)?;
                                 let part = vals(&dev, &y, less * rows)?;
-                                placed += (0..less).filter(|i| part[i * rows..][..rows] != mine[(i + from) * rows..][..rows]).count();
+                                let other = (0..less).filter(|i| part[i * rows..][..rows] != mine[(i + from) * rows..][..rows]);
+                                let (edge, wrong): (Vec<usize>, Vec<usize>) = other.partition(|i| from == 1 && (i + 1) % tile == 0);
+                                (placed, moved) = (placed + wrong.len(), moved + edge.len());
                             }
-                            if less == FIRST_ROWS {
-                                border = (border.0 + placed, border.1 + 2 * less);
-                                placed = 0;
+                            if over.is_some() {
+                                let b = borders.entry(less).or_default();
+                                *b = (b.0 + placed + moved, b.1 + 2 * less);
+                                (placed, moved) = (0, 0);
                             } else {
                                 shorter += 1;
                             }
@@ -1320,7 +1333,7 @@ mod bench {
                         let ok = again && placed == 0 && beside == 0 && strange == 0 && lost == 0 && seen && far.0 <= far.1 * 1.02 && off <= APART;
                         bad += usize::from(!ok);
                         println!(
-                            " | {own:>9.1} us, x {:.2} {} errors {:.4e} and the library's {:.4e}, apart by {:.1e} at most, {} again, {placed} rows of other bits at other places, {beside} beside other rows, {strange} strange values wrong, {lost} of {m} swinging sums changed, a planted fault {}",
+                            " | {own:>9.1} us, x {:.2} {} errors {:.4e} and the library's {:.4e}, apart by {:.1e} at most, {} again, {moved} rows of other bits past a tile's edge and {placed} elsewhere, {beside} beside other rows, {strange} strange values wrong, {lost} of {m} swinging sums changed, a planted fault {}",
                             us / own,
                             if ok { "ok  " } else { "FAIL" },
                             far.0,
@@ -1338,13 +1351,8 @@ mod bench {
                     "{} the product of many rows: {held} compared, {shorter} of them with two passes a row shorter, {bad} wrong",
                     if ok { "ok  " } else { "FAIL" }
                 );
-                if border.1 > 0 {
-                    println!(
-                        "the bits of a row change with the number of rows at one place, {FIRST_ROWS} to {}: {} of {} rows there",
-                        FIRST_ROWS + 1,
-                        border.0,
-                        border.1
-                    );
+                for (less, (other, of)) in &borders {
+                    println!("the bits of a row change with the number of rows from {less} to {}, where another of the engine's products begins: {other} of {of} rows there", less + 1);
                 }
                 if !ok {
                     return err("the product of many rows is wrong, or none was compared");

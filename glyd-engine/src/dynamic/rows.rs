@@ -2299,7 +2299,7 @@ impl Dyn {
 
     /// Whether the products of 17 rows and more that all decode are Hopper's own here, where the matrix's shape has them (`Dyn::step_takes`): in all else as the tile's are (`tiles`).
     fn hopper_steps(&self) -> bool {
-        self.many.is_some()
+        self.many.as_ref().is_some_and(crate::dense_hopper::DenseHopper::steps)
     }
 
     /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `few_rows_most`, but for the tile's passes (`tiles`), which end that at `EXACT_ROWS`.
@@ -2322,7 +2322,7 @@ impl Dyn {
     pub(crate) fn few_rows_most(&self) -> usize {
         *self.exact_most.get_or_init(|| {
             let (mut ours, mut theirs) = (0, 0);
-            let steps = self.many.as_ref().filter(|_| self.tiles());
+            let steps = self.many.as_ref().filter(|k| k.steps() && self.tiles());
             let most = if steps.is_some() { crate::skinny::MOST_ROWS } else { self.skinny.most() };
             for p in self.big.mats.iter().filter_map(Mat::packed_opt) {
                 let area = p.whole_rows() * p.pack.cols as usize;
