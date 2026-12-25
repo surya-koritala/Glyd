@@ -98,10 +98,15 @@ pub struct DashRoute {
     pub windowed: bool,
 }
 
-/// The picks' room for a chunk's rows: the pools' scores [rows, emax] fp32, each row's picked tokens [rows, sk] and their count, and a head weight of one for each
-/// of the indexer's heads (the unweighted scores read the same row for every query).
+/// The rows whose scores the picks' room holds at a time: enough that a launch of them fills a GPU (a block of 1,024 threads a row chooses among a row's scores), and
+/// an eighth of a chunk's, whose scores over a context of 262,144 tokens in blocks of four are 512 MiB.
+const SCORED: usize = 256;
+
+/// The picks' room for a chunk's rows: the pools' scores [`scored`, emax] fp32 of the rows picked for at a time, each row's picked tokens [rows, sk] and their count, and a
+/// head weight of one for each of the indexer's heads (the unweighted scores read the same row for every query).
 pub(super) struct PickRun {
     pub scores: Buf,
+    pub scored: usize,
     pub emax: usize,
     pub sel: Buf,
     pub sk: usize,
@@ -130,8 +135,10 @@ impl PickRun {
         let (emax, sk) = (d.max_pos / first.ratio + 1, first.top_k * first.ratio + first.ratio - 1);
         let ones = Buf::new(first.heads * 2)?;
         ones.write(0, &vec![0x3f80u16; first.heads])?;
+        let scored = ch.min(SCORED);
         Ok(Some(PickRun {
-            scores: Buf::new(ch * emax * 4)?,
+            scores: Buf::new(scored * emax * 4)?,
+            scored,
             emax,
             sel: Buf::new(ch * sk * 4)?,
             sk,
@@ -780,8 +787,28 @@ impl Dyn {
             cnt: r.cnt.ptr + (row0 * 4) as u64,
             cand: super::mla::CandAt::default(),
         };
-        self.idx_pick(x, &at)?;
-        self.trace_row_picked(p, l, x, &at, (n, 0), (true, 0))?;
+        self.pick_in_runs(p, l, x, at, r.scored)
+    }
+
+    /// The picks of `at`'s rows, `scored` rows at a time: each run's scores in the same room, for a row's are read by its own pick alone.
+    unsafe fn pick_in_runs(&self, p: &Part, l: usize, x: &IdxPick, at: super::mla::PickAt, scored: usize) -> Result<()> {
+        let rows = at.rows;
+        for first in (0..rows).step_by(scored.max(1)) {
+            let by = |bytes: usize| (first * bytes) as u64;
+            let run = super::mla::PickAt {
+                q: at.q + by(x.heads * x.dim() * 2),
+                w: at.w + if x.weighted { by(x.heads * 2) } else { 0 },
+                tab: if at.ts > 0 { at.tab + by(at.ts * 4) } else { at.tab },
+                pos: at.pos + by(4),
+                rows: scored.min(rows - first),
+                sel: at.sel + by(at.sk * 4),
+                cnt: at.cnt + by(4),
+                cand: super::mla::CandAt::default(),
+                ..at
+            };
+            self.idx_pick(x, &run)?;
+            self.trace_row_picked(p, l, x, &run, (rows, first), (true, 0))?;
+        }
         self.mark("indexer: picks")
     }
 
@@ -809,9 +836,7 @@ impl Dyn {
             cnt: r.cnt.ptr,
             cand: super::mla::CandAt::default(),
         };
-        self.idx_pick(x, &at)?;
-        self.trace_row_picked(p, l, x, &at, (rows, 0), (true, 0))?;
-        self.mark("indexer: picks")
+        self.pick_in_runs(p, l, x, at, r.scored)
     }
 
     /// Whether n rows of one sequence are taken as rows that decode, their picks read in parts (`attn_picked`), and not as a prompt's.
