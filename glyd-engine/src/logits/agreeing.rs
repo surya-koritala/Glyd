@@ -11,7 +11,7 @@ use std::path::Path;
 const LOUD: f32 = 4.0;
 
 /// A tensor of a safetensors file: its name, its type, its shape and its bytes.
-type Tensor = (String, String, Vec<u64>, Vec<u8>);
+pub(super) type Tensor = (String, String, Vec<u64>, Vec<u8>);
 
 /// The model in `dir`, its weights those of a random draw, made one whose first draft head often agrees with it.
 pub(super) fn agreeing(dir: &Path) -> Result<()> {

@@ -2,7 +2,7 @@
 //! those with no guesses, whole, to their context's last places and where a request draws; the buffers made for the guesses are within the plan's count; and a draft head's passes leave the keys and
 //! values that whole ones do.
 
-use super::{draft_model, dyn_opts, level_layout, load_drafting_dyn, load_dyn, random_dyn_with, served_at_once, DynOpts, Hist, CLEAR_LEAD};
+use super::{assistant, draft_model, dyn_opts, level_layout, load_drafting_dyn, load_dyn, random_dyn_with, served_at_once, DynOpts, Hist, CLEAR_LEAD};
 use crate::dynamic::Dyn;
 use crate::ffi::{err, Error, Result};
 use std::path::Path;
@@ -278,8 +278,10 @@ pub(super) fn users_looked_up(case: &str, level: &str, users: usize, tokens: usi
     users_guessed(case, level, users, tokens, by, dir, dir.is_some())
 }
 
-/// The random models whose draft head follows every sequence of the steps.
-pub(super) const HEAD_CASES: &[&str] = &["qwen35", "nemotron-h", "qwen4x"];
+/// The random models whose draft head, or draft model, follows every sequence of the steps.
+pub(super) const HEAD_CASES: &[&str] = &["qwen35", "nemotron-h", "qwen4x", "gemma4"];
+/// Those of them that are drafted by a draft model with no keys and values of its own, which one sequence alone has in rounds of its own.
+pub(super) const KEYLESS: &[&str] = &["gemma4"];
 
 /// What guesses the tokens of `users_looked_up`'s replies.
 #[derive(Clone, Copy, PartialEq)]
@@ -771,7 +773,8 @@ pub(super) fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Optio
 pub(super) fn head_is_counted(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     use crate::conv::Gen;
     let mut fails = 0;
-    for (chunk, users) in [(crate::plan::LOSSY_CHUNK, 1), (crate::plan::LOSSY_CHUNK, 4), (crate::plan::LOSSY_CHUNK, 64), (64, 64)] {
+    let sizes = [(crate::plan::LOSSY_CHUNK, 1), (crate::plan::LOSSY_CHUNK, 4), (crate::plan::LOSSY_CHUNK, 64), (64, 64)];
+    for (chunk, users) in sizes.into_iter().skip(KEYLESS.contains(&case) as usize) {
         let mut e = load_drafting_dyn(case, dir, &DynOpts { chunk, ctx: 2 * crate::plan::LOSSY_CHUNK, ..*o }, crate::plan::HEAD_GUESSES)?;
         let Some(users) = e.as_step(users)?.map(|x| x.0) else { return err(format!("{case}: no scheduler's step")) };
         let Some((made, counted)) = e.head_made(users) else { return err(format!("{case}: no draft head that follows {users} sequences")) };
@@ -1082,9 +1085,6 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let chunk = crate::sched::ModelStep::chunk(&e);
         drop(e);
         e = load_drafting_dyn(case, dir, &DynOpts { chunk, ..o }, k)?;
-        if !e.head_follows() {
-            return err(format!("{case} at {level}: its draft head does not follow the scheduler's steps"));
-        }
     } else if who == By::Model {
         let d = match random_dyn_with(case, "wren", "draftcheck", &DynOpts { ctx: 1024, ..dyn_opts(level_layout("wren")?) }) {
             Ok((d, _)) => d,
@@ -1106,8 +1106,14 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         if e.serve_rows(users)?.unwrap_or(0) < users {
             return err(format!("{case} at {level}: not {users} sequences at once beside its draft head"));
         }
+        if !e.head_follows() {
+            return err(format!("{case} at {level}: its draft head does not follow the scheduler's steps"));
+        }
     }
     let bits = e.exact_rows_most();
+    // (the guesses a step of all of them has room for in the plan: `plan::head_places`, which counts the steps of fewer users too)
+    let most = crate::dynamic::guess_rows(e.desc());
+    let planned = crate::plan::head_places(users, most).min(most.saturating_sub(users));
     let (places, experts) = (if headed { e.head_beside(users) } else { 0 }, e.has_experts());
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     if headed {
@@ -1126,6 +1132,18 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     // `draft_rows`. One reply alone never has: a row and its guesses are few)
     let within = !headed || step.draft_rows(users, false) <= bits;
     let exact = own_bits && one_pass && within;
+    if let By::Head(k) = who {
+        // (as many rows as the plan makes room for: a step that has fewer leaves room nobody uses, and guesses less than the plan says. How many keep their own bits is a matter of a model's own shapes, so a
+        // random one's are counted)
+        let (rows, places) = (step.draft_rows(users, false).saturating_sub(users), planned.min(users * k));
+        let word = match rows >= places {
+            true => "PASS",
+            false if worded => "FAIL",
+            false => "COUNTED",
+        };
+        fails += (word == "FAIL") as usize;
+        println!("{word} {case}: a step of {users} sequences has rows for {rows} guesses beside them, of {places} the plan makes room for");
+    }
     let mut s = Sched::new(step, slots).keeping(false).recording(headed);
     if let By::Head(k) = who {
         // (as many as asked, whatever they are worth: a random model's are worth little)
@@ -1377,10 +1395,15 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         fails += guessed_to_the_end(case, &mut e, users, k, [own_bits, exact])?;
         drop(e);
         if let (By::Head(k), Some(dir)) = (who, dir) {
-            fails +=
-                head_is_counted(case, dir, &o)? + head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)? + head_past_its_room(case, dir, &o)?;
-            fails += super::head_parts::head_parts(case, level, dir, &o, k, own_bits)?;
-            fails += super::follow_alone::guesses_as_alone(case, dir, &o)?;
+            fails += head_is_counted(case, dir, &o)? + head_past_its_room(case, dir, &o)? + super::busy::left_by_many_and_back_for_few(case, dir, &o)?;
+            fails += if KEYLESS.contains(&case) {
+                assistant::as_in_its_rounds(case, &dir.join("plain"), &o)?
+            } else {
+                head_keys_are_whole(case, dir, &o)?
+                    + head_comes_back(case, dir, &o)?
+                    + super::head_parts::head_parts(case, level, dir, &o, k, own_bits)?
+                    + super::follow_alone::guesses_as_alone(case, dir, &o)?
+            };
         }
     }
     let (rounds, drafted, kept) = (own.0 + rode[0], own.1 + rode[1], own.2 + rode[2]);

@@ -574,9 +574,12 @@ fn split_of(a: &crate::args::Args, dir: &Path, desc: crate::dynamic::ModelDesc, 
 fn load_dyn(dir: &Path, ctx: usize, chunk: usize, graph: bool, layout: Option<Layout>, draft: Option<(&Path, usize)>) -> Result<crate::dynamic::Dyn> {
     let c = ConfigG4::load(dir)?;
     let spec = match draft {
-        Some((d, k)) => {
-            Some(crate::dynamic::DraftSpec { dir: d, desc: crate::dynamic::gemma4::describe_draft(&ConfigG4::load_for(d, true)?, &c), k, experts: None })
-        }
+        Some((d, k)) => Some(crate::dynamic::DraftSpec {
+            dir: d,
+            desc: crate::dynamic::gemma4::describe_draft(&crate::dynamic::gemma4::draft_config(d, &c)?, &c),
+            k,
+            experts: None,
+        }),
         None => None,
     };
     crate::dynamic::Dyn::new(

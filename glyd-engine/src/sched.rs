@@ -2120,8 +2120,8 @@ pub struct Sched<B: ModelStep> {
     passed: u64,
     /// For checks: no guess while a prompt waits or is read (`Sched::heads_wait`).
     heads_wait: bool,
-    /// For checks: the draft head costs nothing (`Sched::heads_cost_nothing`).
-    heads_free: bool,
+    /// For checks: what a round with the draft head takes beside its step, by its sequences, as a share of their plain step, whose time is `pace`'s own (`Sched::heads_priced`).
+    heads_price: Option<fn(usize) -> f32>,
     /// The times of the steps of rows that decode, by their rows: what a draft's row costs.
     pace: crate::draft::Pace,
     /// The host's part of a step and the time of the passes that hold prompts, by which the next step is planned while one runs (`spare`, `guessable`); when the last step
@@ -2351,7 +2351,7 @@ impl<B: ModelStep> Sched<B> {
             round_from: None,
             passed: 0,
             heads_wait: false,
-            heads_free: false,
+            heads_price: None,
             pace: if heads > 0 { crate::draft::Pace::of_heads() } else { Default::default() },
             ahead: Default::default(),
             landed: None,
@@ -2494,8 +2494,22 @@ impl<B: ModelStep> Sched<B> {
     /// guesses ride and whether the head is left. Plain steps are still timed beside it, after as many rounds as ever.
     #[cfg(feature = "dev")]
     pub fn heads_cost_nothing(&mut self) {
-        self.heads_free = true;
-        (self.pace, self.heads_pace) = (crate::draft::Pace::still(|_| 1e6), crate::draft::HeadPace::still(0.0));
+        self.heads_priced(|_| 1e6, |_| 0.0);
+    }
+
+    /// For checks: the choice of a draft head's guesses by given times in place of the machine's: a step's by its rows (`step`), in ns, and what a round with
+    /// the head takes beside its step, by its sequences (`beside`), as a share of the time of a step of theirs without a guess.
+    /// Plain steps are still run beside it, after as many rounds as ever, and take their step's time alone.
+    #[cfg(feature = "dev")]
+    pub fn heads_priced(&mut self, step: impl Fn(usize) -> f32, beside: fn(usize) -> f32) {
+        (self.pace, self.heads_pace) = (crate::draft::Pace::still(step), crate::draft::HeadPace::still(0.0));
+        self.heads_price = Some(beside);
+    }
+
+    /// For checks: whether a request that comes while `users` run with it has the draft head (`HeadWorth::on`).
+    #[cfg(feature = "dev")]
+    pub fn heads_on(&self, users: usize) -> bool {
+        self.worth.on(users)
     }
 
     /// The sequences that go on as one of `texts` does (a prompt and its reply) guessed from that text (`draft::known`), and as ever again where `texts` is empty: for checks,
@@ -6084,6 +6098,8 @@ impl<B: ModelStep> Sched<B> {
         }
         // (a step no sequence had a guess in says what a plain one takes at the most, whether it is a trial's first or came so by itself)
         if self.heads > 0 && waited && n_rows > 0 && f.used == 0 && heads(&f.rows) == n_rows {
+            // (a check's step takes the time `heads_priced` says, or the machine's own would stand beside given ones)
+            let took = self.heads_price.map_or(took, |_| self.pace.of(n_rows) as u64);
             self.worth.saw_waited(n_rows, took, &self.pace);
         }
         // (a round's whole time, the host's part and the head's passes in it: from the landing before, of a step of the same kind)
@@ -6185,8 +6201,9 @@ impl<B: ModelStep> Sched<B> {
         }
         if self.heads > 0 {
             if let Some(ns) = round.filter(|_| n_rows > 0 && !self.heads_all) {
-                // (a check's round takes the time `heads_cost_nothing` says)
-                self.weigh(&f.rows, if self.heads_free { 1_000_000 } else { ns }, plain, made);
+                // (a check's round takes the time `heads_priced` says)
+                let priced = self.heads_price.map(|beside| self.pace.of(heads(&f.rows)) + if plain { 0.0 } else { beside(n_rows) * self.pace.of(n_rows) });
+                self.weigh(&f.rows, priced.map_or(ns, |t| t as u64), plain, made);
             }
             match f.how {
                 Following::Not => {}

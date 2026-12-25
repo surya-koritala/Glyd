@@ -647,7 +647,7 @@ fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
     let places = |p: &LoadPlan| p.head.held().map_or(0, |h| h.places);
     for experts in [false, true] {
         let h = sizing::HeadOf { experts, ..h.clone() };
-        let most = h.room.places(users);
+        let most = h.places(users);
         let own = if experts { users } else { most.min(users * HEAD_FIRST) };
         // (a guess beside held rows takes no states)
         let beside = |p: &LoadPlan| p.head.held().is_some_and(|x| x.place == 0);
@@ -717,7 +717,7 @@ fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
         assert!(fewer <= with.work - without.work + n.grain.max(n.page) as u64 * token, "{machine}: {}, and {}", with.text(), without.text());
         assert!(head.instead_of.is_some() || fewer == 0, "{machine}: {}", with.text());
         // (its guesses ride beside held rows, and a card the model just fits gives up tokens of context that nobody asked for, not guesses)
-        assert_eq!((head.place, head.places), (0, h.room.places(users)), "{machine}: {}", with.text());
+        assert_eq!((head.place, head.places), (0, h.places(users)), "{machine}: {}", with.text());
     }
 }
 
@@ -730,7 +730,7 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     let (level, users, ctx) = (crate::weights::Layout::Int4H, 6usize, 8192usize);
     let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", level, &mc(&text), None, None, Some(ctx)).unwrap();
     let h = lv.head.clone().expect("a model with a head").expect("its bytes");
-    let most = h.room.places(users);
+    let most = h.places(users);
     // (one layer of the model's 64, and the product of its front)
     assert!((lv.weights / 80..lv.weights / 50).contains(&h.weights), "{h:?} beside {}", lv.weights);
     let n = lv.needs(level, users, false, true, 0);
@@ -796,29 +796,104 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     assert_eq!(LoadPlan { head: Head::None, ..exact }, six("--no-draft"));
 }
 
-/// A server says that it leaves out the draft model of the model's own kind exactly where its plan holds none (`sizing::own_draft_for`), and names how it is loaded; a plan that
+/// The config of the 12B Gemma 4's draft model: 1,024 wide, four layers, the model's heads, window and vocabulary.
+fn assistant_config() -> String {
+    let mut small: serde_json::Value = serde_json::from_str(&fixture("gemma4_12b_config.json")).unwrap();
+    let text = small["text_config"].as_object_mut().unwrap();
+    let kinds = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"];
+    text.extend([
+        ("hidden_size".into(), 1024.into()),
+        ("intermediate_size".into(), 8192.into()),
+        ("num_hidden_layers".into(), 4.into()),
+        ("layer_types".into(), kinds.as_slice().into()),
+    ]);
+    small["model_type"] = "gemma4_unified_assistant".into();
+    small.to_string()
+}
+
+/// A draft model that reads the model's keys, for more users than one: planned as a draft head that follows them is, its weights at 6.5 bits a value and the room of its few rows, with no keys, no places and no
+/// notes of its own, so every user keeps its context. For one user the plan is what it was, the drafting in rounds of its own; and where the replies are not guessed it says why.
+#[test]
+fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
+    let dir = model_dir("assistant-planned", "gemma-4-12B-it", &fixture("gemma4_12b_config.json"));
+    let own = dir.join("draft");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("config.json"), assistant_config()).unwrap();
+    let m = format!("{}:wren", dir.to_str().unwrap());
+    let plan =
+        |words: &[&str]| planned(&args(&[&["serve", &m, "--machine", "h100"], words].concat())).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+    for users in ["2", "4", "16"] {
+        let named = plan(&["--users", users, "--context", "8192", "--draft", own.to_str().unwrap()]);
+        let (with, without) = (named, plan(&["--users", users, "--context", "8192", "--no-draft"]));
+        let h = with.head.held().unwrap_or_else(|| panic!("{with:?}"));
+        assert_eq!((h.guesses, h.place, with.draft, with.notes), (HEAD_GUESSES, 0, 0, 0), "{with:?}");
+        assert!(h.bytes > 300 << 20 && h.bytes < 640 << 20, "{} bytes", h.bytes);
+        assert_eq!((with.context, with.kv, with.users), (without.context, without.kv, without.users), "{with:?} against {without:?}");
+        assert!(with.text().contains("its draft model (") && !with.text().contains("draft head"), "{}", with.text());
+        assert!(with.json(&m).contains("\"draft_model\"") && !with.json(&m).contains("draft_head"), "{}", with.json(&m));
+    }
+    let one = plan(&["--users", "1", "--context", "8192"]);
+    assert_eq!((one.draft, &one.head), (GEMMA_DRAFT_BYTES, &Head::None), "{one:?}");
+    // (one in the named folder is found there, though a level runs from a packed copy elsewhere; without it, the release comes as its saved level with one: planned at the most that can be)
+    let named = plan(&["--users", "4", "--context", "8192", "--draft", own.to_str().unwrap()]);
+    assert_eq!(plan(&["--users", "4", "--context", "8192"]), named);
+    std::fs::rename(&own, dir.join("elsewhere")).unwrap();
+    let comes = plan(&["--users", "4", "--context", "8192"]);
+    assert_eq!(comes.head.held().map(|h| (h.bytes, h.place)), Some((GEMMA_DRAFT_BYTES, 0)), "{comes:?}");
+    std::fs::rename(dir.join("elsewhere"), &own).unwrap();
+    let exact = plan(&["--users", "4", "--context", "8192", "--exact-replies"]);
+    assert!(matches!(&exact.head, Head::Left(why) if why.contains("--exact-replies")) && exact.text().contains("without its draft model"), "{exact:?}");
+    // (one that is still to come with the download is planned at the most it can be)
+    let c = mc(&fixture("gemma4_12b_config.json"));
+    let lv = sizing::level_of(
+        &args(&["serve", "google/gemma-4-12B-it"]),
+        "google/gemma-4-12B-it",
+        "google/gemma-4-12B-it",
+        crate::weights::Layout::Int4,
+        &c,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let h = lv.beside.expect("a draft model").expect("its bytes");
+    assert_eq!((h.weights, h.bytes(16, 8192, 16), h.per_token), (GEMMA_DRAFT_BYTES, GEMMA_DRAFT_BYTES, 0));
+    assert!(h.places(16) >= 16);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// A server says that it leaves out the draft model of the model's own kind exactly where its plan holds none for as many users (`sizing::own_draft_for`), and names how it is loaded; a plan that
 /// holds it, `run` and `--no-draft` say nothing.
 #[test]
 fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
     let dir = model_dir("draftleft", "gemma-4-12B", &fixture("gemma4_12b_config.json"));
     let m = format!("{}:wren", dir.display());
-    let own = model_dir("draftleft", "assistant", r#"{"model_type": "gemma4_unified_assistant"}"#);
+    let own = model_dir("draftleft", "assistant", &assistant_config());
     let own = own.to_str().unwrap();
     let of = |words: &[&str]| {
         let a = args(&[words, &["--machine", "h100", "--context", "2048"][..]].concat());
         let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
-        (p.users, p.draft > 0, crate::cli::draft_left(&a, &dir))
+        (p.users, p.draft > 0 || p.head.held().is_some(), crate::cli::draft_left(&a, &dir))
     };
     // (with no number of users a server takes four)
-    for (users, n) in [(None, 4), (Some("1"), 1), (Some("2"), 2), (Some("4"), 4), (Some("16"), 16)] {
+    for (users, n) in [(None, 4), (Some("1"), 1), (Some("2"), 2), (Some("16"), 16), (Some("17"), 17), (Some("64"), 64)] {
         let mut words = vec!["serve", &m, "--draft", own];
         words.extend(users.iter().flat_map(|u| ["--users", u]));
         let (planned, held, said) = of(&words);
-        assert_eq!((planned, held), (n, n == 1));
+        assert_eq!((planned, held), (n, n <= DRAFT_USERS));
         assert_eq!(held, said.is_none(), "{n} users: {said:?}");
-        assert!(said.is_none_or(|s| s.contains(&format!("for {n} users")) && s.contains("--users 1 ")));
+        assert!(said.is_none_or(|s| s.contains(&format!("for {n} users")) && s.contains(&format!("--users {DRAFT_USERS} "))));
     }
-    assert_eq!(of(&["serve", &m, "--users", "4", "--no-draft"]), (4, false, None));
+    assert_eq!(of(&["serve", &m, "--users", "32", "--no-draft"]), (32, false, None));
+    // (one whose config describes no draft model, or that of a model of another width, is left out of a server's plan, and the plan says why)
+    let mut other: serde_json::Value = serde_json::from_str(&assistant_config()).unwrap();
+    other["backbone_hidden_size"] = 2560.into();
+    for (config, why) in [(r#"{"model_type": "gemma4_unified_assistant"}"#.to_string(), "config.json"), (other.to_string(), "made for a model 2560 wide")] {
+        let bad = model_dir("draftleft", "another", &config);
+        let a = args(&["serve", &m, "--machine", "h100", "--context", "2048", "--users", "4", "--draft", bad.to_str().unwrap()]);
+        let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+        assert!(matches!(&p.head, Head::Left(said) if said.starts_with("the one found does not fit this model") && said.contains(why)), "{p:?}");
+    }
     let (_, held, said) = of(&["run", &m, "--draft", own]);
     assert!(held && said.is_none(), "{said:?}");
     // (the one packed with the model, by the repo beside the release the pack was made from, not by the pack's own name)
@@ -827,7 +902,7 @@ fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
         .unwrap();
     std::fs::create_dir_all(packed.join("draft")).unwrap();
     std::fs::write(packed.join("draft/config.json"), r#"{"model_type": "gemma4_unified_assistant"}"#).unwrap();
-    let said = crate::cli::draft_left(&args(&["serve", packed.to_str().unwrap()]), &packed).unwrap();
+    let said = crate::cli::draft_left(&args(&["serve", packed.to_str().unwrap(), "--users", "32"]), &packed).unwrap();
     assert!(said.contains(" google/gemma-4-12B-it-qat-assistant,"), "{said}");
 }
 
@@ -959,7 +1034,7 @@ fn guesses_past_one_a_user_take_nothing_from_the_conversations() {
             let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", level, &mc(text), None, None, asked).unwrap_or_else(|r| panic!("{name}: {}", r.what));
             let h = lv.head.clone().expect("a model with a head").expect("its bytes");
             let rows = (1..=64).find(|&r| head_places(users, r) == users).expect("the rows of a step with one guess a user");
-            let one = sizing::HeadOf { room: h.room.of_rows(rows), ..h.clone() };
+            let one = sizing::HeadOf { room: h.room.as_ref().map(|r| r.of_rows(rows)), ..h.clone() };
             let n = lv.needs(level, users, false, true, 0);
             for (gpu, free) in [(0, 56..=64u64), (1, 84..=96), (2, 168..=184)].into_iter().flat_map(|(g, r)| r.map(move |q| (g, q << 28))) {
                 let Ok(p) = sizing::one_gpu(&n, free, asked, "g") else { continue };
@@ -981,7 +1056,7 @@ fn guesses_past_one_a_user_take_nothing_from_the_conversations() {
                 }
                 assert!(w.gpu_total() <= free, "{name}: {w:?}");
                 if let (Some(x), Some(x1)) = (w.head.held(), w1.head.held()) {
-                    assert!(x.places >= x1.places && x1.places <= users && x.places <= h.room.places(users), "{name}: {x:?} and {x1:?}");
+                    assert!(x.places >= x1.places && x1.places <= users && x.places <= h.places(users), "{name}: {x:?} and {x1:?}");
                     let fewer = pools(&w) < n.kv_shared(users as u64, w.context) + (users as u64 - 1) * w.context as u64 * n.per_token;
                     seen[gpu].iter_mut().zip([true, x.places > users, fewer]).for_each(|(n, x)| *n += x as usize);
                     assert!(!fewer || x.places <= users, "{name}: {x:?} where the users share the pools");
