@@ -70,7 +70,8 @@ impl ClientToken {
         read_record(directory, name)
     }
 }
-// ponytail: one policy lock for at most 64 members; shard only after measured contention.
+// ponytail: one policy lock for at most 64 members. Measured at 16 requests on 8 stages (#200): of the
+// 43 us a check holds it, 20 are the file check, which could come before it, and 18 the clock's row.
 #[derive(Clone)]
 pub(crate) struct Access(Arc<Mutex<State>>);
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS revoked (node TEXT PRIMARY KEY);
@@ -98,14 +99,17 @@ pub(crate) struct State {
 /// connection moves `PRAGMA data_version`, a write on this one moves `total_changes`. Every
 /// decision (roles, scopes, certificate and token times) is still made from the rows on each check.
 /// Under one `StateGuard` the other connections' version is read once, when the first check (or
-/// `Access::lock`) looks; this connection's own writes are seen at once.
+/// `Access::lock`) looks; this connection's own writes are seen at once. The rows are kept decoded,
+/// and a certificate's dates read once: every record of every request is checked under the one
+/// lock, twice, and 16 requests on 8 stages send thousands a second (#200).
 #[derive(Default)]
 struct Memo {
     key: Option<(i64, u64)>,
     fresh: bool,
-    members: BTreeMap<NodeId, Option<Member>>,
-    previous: BTreeMap<NodeId, Option<(Member, i64)>>,
-    grants: BTreeMap<NodeId, Option<Vec<u8>>>,
+    members: BTreeMap<NodeId, Option<Arc<Member>>>,
+    previous: BTreeMap<NodeId, Option<Arc<(Member, i64)>>>,
+    grants: BTreeMap<NodeId, Option<Arc<[Scope]>>>,
+    dates: BTreeMap<Vec<u8>, x509_parser::certificate::Validity>,
     tokens: BTreeMap<String, Option<(String, Vec<u8>, i64)>>,
 }
 pub(crate) struct LiveConnection {
@@ -205,6 +209,9 @@ impl RuntimeWorker {
             .map_err(|_| Error::Denied)
     }
 }
+/// The connections one process holds at once: a coordinator's to each stage for each request (16
+/// requests on 8 stages, #200), and 64 for all else.
+const CONNECTIONS: usize = 16 * 8 + 64;
 impl Access {
     pub fn open(path: &Path, cluster: starlings_protocol::ClusterId) -> Result<Self> {
         let directory = PrivateDir::open(path)?;
@@ -256,11 +263,12 @@ impl Access {
             private_fs::verify(&state._lock.0)?;
             let current = now()?;
             // (one read for the clock floor and the other connections' version)
-            let (persisted, version): (i64, i64) = state.database.query_row(
-                "SELECT observed, (SELECT data_version FROM pragma_data_version) FROM clock WHERE id=1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+            let (persisted, version): (i64, i64) = state
+                .database
+                .prepare_cached(
+                    "SELECT observed, (SELECT data_version FROM pragma_data_version) FROM clock WHERE id=1",
+                )?
+                .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             if current < state.clock.max(persisted) {
                 return Err(Error::Expired);
             }
@@ -317,8 +325,8 @@ impl Access {
         state.credential(&local)?;
         state.credential(&peer)?;
         state.connections.retain(|c| c.strong_count() > 0);
-        // ponytail: bounded linear scan; use indexed connection sets if the 128-stream ceiling changes.
-        if state.connections.len() >= 128 {
+        // ponytail: bounded linear scan; use indexed connection sets if this ceiling grows much.
+        if state.connections.len() >= CONNECTIONS {
             return Err(Error::Capacity);
         }
         let live = Arc::new(LiveConnection {
@@ -408,7 +416,11 @@ impl State {
     fn remember(&self, version: i64) {
         let key = Some((version, self.database.total_changes()));
         let mut memo = self.memo.borrow_mut();
-        let rows = memo.members.len() + memo.previous.len() + memo.grants.len() + memo.tokens.len();
+        let rows = memo.members.len()
+            + memo.previous.len()
+            + memo.grants.len()
+            + memo.dates.len()
+            + memo.tokens.len();
         // ponytail: one reset for any change, bounded at 1,024 rows; per-table invalidation if churn matters.
         if memo.key != key || rows > 1024 {
             *memo = Memo {
@@ -418,16 +430,35 @@ impl State {
         }
         memo.fresh = true;
     }
-    fn member_row(&self, node: NodeId) -> Result<Option<Member>> {
+    /// The dates of a certificate; whether it is valid is asked of them at each check.
+    fn dates(&self, certificate: &[u8]) -> Result<x509_parser::certificate::Validity> {
+        if let Some(found) = self.memo.borrow().dates.get(certificate) {
+            return Ok(found.clone());
+        }
+        let (rest, parsed) =
+            x509_parser::parse_x509_certificate(certificate).map_err(|_| Error::Invalid)?;
+        if !rest.is_empty() {
+            return Err(Error::Expired);
+        }
+        let dates = parsed.validity().clone();
+        (self.memo.borrow_mut().dates).insert(certificate.to_vec(), dates.clone());
+        Ok(dates)
+    }
+    /// The certificates whose dates are kept.
+    #[cfg(test)]
+    pub(crate) fn kept_dates(&self) -> usize {
+        self.memo.borrow().dates.len()
+    }
+    fn member_row(&self, node: NodeId) -> Result<Option<Arc<Member>>> {
         if let Some(found) = self.memo.borrow().members.get(&node) {
             return Ok(found.clone());
         }
         let record: Option<Vec<u8>> = self.database.query_row("SELECT record FROM members WHERE node=?1 AND NOT EXISTS(SELECT 1 FROM revoked WHERE node=?1)", [node.to_string()], |r| r.get(0)).optional()?;
-        let member: Option<Member> = record.map(|r| decode(&r)).transpose()?;
+        let member: Option<Arc<Member>> = record.map(|r| decode(&r).map(Arc::new)).transpose()?;
         self.memo.borrow_mut().members.insert(node, member.clone());
         Ok(member)
     }
-    fn previous_row(&self, node: NodeId) -> Result<Option<(Member, i64)>> {
+    fn previous_row(&self, node: NodeId) -> Result<Option<Arc<(Member, i64)>>> {
         if let Some(found) = self.memo.borrow().previous.get(&node) {
             return Ok(found.clone());
         }
@@ -440,7 +471,7 @@ impl State {
             )
             .optional()?;
         let previous = row
-            .map(|(record, expires)| Ok::<_, Error>((decode(&record)?, expires)))
+            .map(|(record, expires)| Ok::<_, Error>(Arc::new((decode(&record)?, expires))))
             .transpose()?;
         self.memo
             .borrow_mut()
@@ -448,7 +479,7 @@ impl State {
             .insert(node, previous.clone());
         Ok(previous)
     }
-    fn grants_row(&self, node: NodeId) -> Result<Option<Vec<u8>>> {
+    fn grants_row(&self, node: NodeId) -> Result<Option<Arc<[Scope]>>> {
         if let Some(found) = self.memo.borrow().grants.get(&node) {
             return Ok(found.clone());
         }
@@ -460,8 +491,11 @@ impl State {
                 |r| r.get(0),
             )
             .optional()?;
-        self.memo.borrow_mut().grants.insert(node, bytes.clone());
-        Ok(bytes)
+        let scopes = bytes
+            .map(|bytes| decode::<Vec<Scope>>(&bytes).map(Arc::from))
+            .transpose()?;
+        self.memo.borrow_mut().grants.insert(node, scopes.clone());
+        Ok(scopes)
     }
     fn token_row(&self, token_hash: &str) -> Result<Option<(String, Vec<u8>, i64)>> {
         if let Some(found) = self.memo.borrow().tokens.get(token_hash) {
@@ -483,9 +517,9 @@ impl State {
     }
     pub fn member(&self, node: NodeId) -> Result<Member> {
         self.refresh()?;
-        self.member_memo(node)
+        self.member_memo(node).map(Arc::unwrap_or_clone)
     }
-    fn member_memo(&self, node: NodeId) -> Result<Member> {
+    fn member_memo(&self, node: NodeId) -> Result<Arc<Member>> {
         let member = self.member_row(node)?.ok_or(Error::Denied)?;
         if member.cluster != self.cluster {
             return Err(Error::Denied);
@@ -502,14 +536,13 @@ impl State {
             return Err(Error::Denied);
         }
         if member.certificate != current.certificate {
-            let (previous, expires) = self.previous_row(member.node)?.ok_or(Error::Denied)?;
-            if expires <= now()? || previous.certificate != member.certificate {
+            let row = self.previous_row(member.node)?.ok_or(Error::Denied)?;
+            let (previous, expires) = &*row;
+            if *expires <= now()? || previous.certificate != member.certificate {
                 return Err(Error::Expired);
             }
         }
-        let (rest, cert) =
-            x509_parser::parse_x509_certificate(&member.certificate).map_err(|_| Error::Invalid)?;
-        if !rest.is_empty() || !cert.validity().is_valid() {
+        if !self.dates(&member.certificate)?.is_valid() {
             return Err(Error::Expired);
         }
         Ok(())
@@ -525,12 +558,11 @@ impl State {
         if action == Action::Control && member.role != Role::Coordinator {
             return Err(Error::Denied);
         }
-        let bytes = self.grants_row(node)?;
-        let scopes: Vec<Scope> = decode(&bytes.ok_or(Error::Denied)?)?;
-        if scopes.contains(&Scope {
-            model: model.clone(),
-            action,
-        }) {
+        let scopes = self.grants_row(node)?.ok_or(Error::Denied)?;
+        if scopes
+            .iter()
+            .any(|s| s.action == action && s.model == *model)
+        {
             Ok(())
         } else {
             Err(Error::Denied)
@@ -564,12 +596,8 @@ impl State {
             model: model.clone(),
             action,
         }) {
-            let (_, certificate) = x509_parser::parse_x509_certificate(&member.certificate)
-                .map_err(|_| Error::Invalid)?;
-            Ok((
-                node,
-                expires.min(certificate.validity().not_after.timestamp()),
-            ))
+            let dates = self.dates(&member.certificate)?;
+            Ok((node, expires.min(dates.not_after.timestamp())))
         } else {
             Err(Error::Denied)
         }

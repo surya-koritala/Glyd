@@ -374,7 +374,7 @@ pub(crate) fn help() {
         "  starlings join --from-first                               or: it takes the model's files from the first"
     );
     println!(
-        "  (options: --ctx N --sessions 1|2 --drafts N --host IP --engine FILE --gpu-lib FILE --yes)"
+        "  (options: --ctx N --sessions 1-16 --drafts N --host IP --engine FILE --gpu-lib FILE --yes)"
     );
     println!();
     println!("Usage: starlings [--help | --version | doctor | probe CACHE_DIRECTORY]");
