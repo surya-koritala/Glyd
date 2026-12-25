@@ -34,9 +34,10 @@ with your changed copy, and take the program apart to find faults in that. Glyd 
 
 THE SOURCES BESIDE A RELEASE
 
-Planned, before the first release of Glyd Code: these sources are files of each release of ours, with their sums in its SHA256SUMS, and not only addresses
-of others. Measured on 2026-12-25: WebKit's folders JavaScriptCore, WTF, bmalloc and cmake with its top files, 10.0 MB packed; Bun without its tests,
-benchmarks and documents, 25.7 MB; TinyCC 1.0 MB; FFmpeg's own archive 12.0 MB. Together 48.8 MB.
+The release of Glyd that this program came with (https://github.com/surya-koritala/Glyd/releases) has these sources as a file of its own,
+glyd-code-vVERSION-sources.tar.gz, with its sum in that release's SHA256SUMS, so that they do not hang on the addresses of others: of WebKit the folders
+JavaScriptCore, WTF, bmalloc and cmake with its top files, Bun without its tests, benchmarks and documents, TinyCC whole, and FFmpeg's own archive.
+code/sources.sh in Glyd's repository makes it: from the commits above, which git checks, and the sha256 above. Together 48.6 MB.
 
 WHAT WAS CHECKED, AND WHAT NOT
 

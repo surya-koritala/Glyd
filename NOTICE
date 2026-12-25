@@ -11,6 +11,10 @@ Starlings, the multi-machine runner (starlings/). All of it is under the Apache 
 Releases v0.29.0 to v0.32.1 were published under the Business Source License 1.1, and earlier releases under the licenses named in
 their tags; the code as it is in this repository is under the Apache License 2.0.
 
+Glyd Code, the program that `glyd code` opens, is built from OpenCode (https://github.com/anomalyco/opencode; MIT License, Copyright (c) 2025 opencode)
+at a fixed version with the patches and files in code/. It is not made by or affiliated with the OpenCode team. OpenCode's source is not in this
+repository; the patches in code/patches/ quote lines of it. Each archive of Glyd Code has OpenCode's license and those of all its other parts beside the program (LICENSES.txt).
+
 Third-party code in third_party/ keeps its own license (third_party/README.md). The table of byte-level BPE pre-tokenizer regular expressions in glyd-engine/src/gguf_pre.rs is
 llama.cpp's (MIT License, Copyright (c) 2023-2026 The ggml authors). Datasets excerpted under benchmarks/ and research/
 (evaluation questions and prompts from public benchmarks) keep their own licenses; model weights are not in this repository, and

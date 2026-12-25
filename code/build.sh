@@ -5,15 +5,23 @@
 #
 # Fetches the source and checks its sum, applies patches/ in their order (one purpose each, said in its first lines), copies files/ in, builds the
 # colouring files in (colours.ts), builds the program, looks at the names it says (names.ts) and at the licences of all that went in (licences.ts), and
-# packs it: target/glyd-code/glyd-code-TARGET.tar.gz with its .sha256. Any step that fails stops it. Needs git, curl, tar and the Bun named in pin.
-# BUN_PROGRAM and OPENTUI_LIBRARY name copies of your own (LGPL.txt).
+# packs it under the name and with the layout that `glyd update --glyd-code` expects (src/bin/glyd/update.rs: code_asset): target/glyd-code/
+# glyd-code-vVERSION-SYSTEM.tar.gz (.zip for Windows), with its .sha256. Any step that fails stops it. Needs git, curl, tar and the Bun named in pin.
+# BUN_PROGRAM and OPENTUI_LIBRARY name copies of your own (LGPL.txt). GLYD_CODE_RELEASE names another version of Glyd than Cargo.toml's (release.yml).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
 . "$here/pin"
 work=${GLYD_CODE_WORK:-$root/target/glyd-code}
 target=${1:-linux-x64}
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
+version=${GLYD_CODE_RELEASE:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)}
+case $target in
+  linux-x64) system=linux-x86_64 ;;
+  linux-arm64) system=linux-aarch64 ;;
+  darwin-arm64) system=macos-arm64 ;;
+  windows-x64) system=windows-x86_64 ;;
+  *) echo "glyd code: no target $target" >&2; exit 2 ;;
+esac
 bun=${BUN_PROGRAM:-bun}
 
 say() { echo "glyd code: $*"; }
@@ -64,15 +72,30 @@ dist=$src/packages/cli/dist
 program=$(find "$dist" -path '*/bin/glyd-code*' -type f)
 [ -f "$program" ] || stop "no program in $dist"
 "$bun" "$here/names.ts" "$program"
-out=$work/glyd-code-$target
+name=glyd-code-v$version-$system
+out=$work/$name
 rm -rf "$out"
 mkdir -p "$out"
 cp "$program" "$out/"
+cp "$root/LICENSE" "$out/LICENSE" # (Glyd's: the patches and files of this folder)
 cp "$src/LICENSE" "$out/LICENSE-OpenCode"
 licence=$work/bun-licence-$BUN.md
 [ -f "$licence" ] || { curl -fsSL --retry 3 -o "$licence.part" "https://raw.githubusercontent.com/oven-sh/bun/bun-v$BUN/LICENSE.md" && mv "$licence.part" "$licence"; }
 [ "$(sum < "$licence")" = "$BUN_LICENCE_SUM" ] || { rm -f "$licence"; stop "the licence of Bun $BUN is another than the one read"; }
 BUN_LICENCE=$licence "$bun" "$here/licences.ts" "$src" "$dist/inputs.json" "$work/colours/licences.json" "$out/LICENSES.txt"
-tar -czf "$out.tar.gz" -C "$out" .
-sum < "$out.tar.gz" > "$out.tar.gz.sha256"
-say "$out.tar.gz, $(wc -c < "$out.tar.gz" | tr -d ' ') bytes, Glyd $version on OpenCode $TAG"
+if [ "$target" = windows-x64 ]; then
+  packed=$out.zip
+  rm -f "$packed"
+  # (Windows' own tar writes a .zip; the one of Git's shell, which comes first there, does not)
+  (cd "$work" && "${SYSTEMROOT:-/c/Windows}/System32/tar.exe" -a -cf "$name.zip" "$name")
+else
+  packed=$out.tar.gz
+  tar -czf "$packed" -C "$work" "$name"
+fi
+(cd "$work" && echo "$(sum < "$packed")  $(basename "$packed")" > "$packed.sha256")
+size=$(wc -c < "$packed" | tr -d ' ')
+# (glyd code says this size before it asks: glyd-engine/src/code.rs, SIZE)
+said=$(sed -n 's/^const SIZE: &str = "about \([0-9]*\) MB";$/\1/p' "$root/glyd-engine/src/code.rs")
+[ -n "$said" ] || stop "glyd-engine/src/code.rs names no size"
+if [ $((size / 1000000)) -lt $((said * 4 / 5)) ] || [ $((size / 1000000)) -gt $((said * 6 / 5)) ]; then stop "$packed is $size bytes, and glyd code says about $said MB"; fi
+say "$packed, $size bytes, Glyd $version on OpenCode $TAG"
