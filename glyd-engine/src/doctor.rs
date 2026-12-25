@@ -1276,20 +1276,19 @@ mod tests {
         (f.cublas, f.hub_token) = (None, false);
         f.memlock = crate::os::LockLimit { bytes: Some(8 << 20), what: "RLIMIT_MEMLOCK (ulimit -l)".into() };
         f.listeners[0].held_by = Some("glyd".into());
+        // (the folder as the system writes it: Windows puts its own separator after the `~`, src/os.rs `tilde_in`)
+        let hub = format!("~{}.cache/huggingface/hub", std::path::MAIN_SEPARATOR);
         let (words, code) = short(&f, &checks(&f), "/home/u");
-        assert_eq!(
-            (words.as_str(), code),
-            (
-                "  GPU           NVIDIA GeForce RTX 4080 SUPER, 15.0 GiB free of 16.0 GiB\n  RAM           56.0 GiB free of 64.0 GiB\n  \
-                 disk          536.9 GB free for models (~/.cache/huggingface/hub)\nEverything glyd run needs is here.\n",
-                0
-            )
+        let want = format!(
+            "  GPU           NVIDIA GeForce RTX 4080 SUPER, 15.0 GiB free of 16.0 GiB\n  RAM           56.0 GiB free of 64.0 GiB\n  \
+             disk          536.9 GB free for models ({hub})\nEverything glyd run needs is here.\n"
         );
+        assert_eq!((words, code), (want, 0));
         f.gpus = Ok(vec![gpu("NVIDIA H100 80GB HBM3", (9, 0), 80, 79, 13000), gpu("NVIDIA H100 80GB HBM3", (9, 0), 80, 12, 13000)]);
         f.cache = Dir { path: "/fast/glyd".into(), free: Some(90 << 30) };
         let (words, code) = short(&f, &checks(&f), "/home/u");
         assert!(words.starts_with("  GPU           NVIDIA H100 80GB HBM3, 79.0 GiB free of 80.0 GiB (one of 2 GPUs)\n"), "{words}");
-        assert!(words.contains("536.9 GB free for downloads (~/.cache/huggingface/hub)\n") && words.contains("96.6 GB free for packed models (/fast/glyd)\n"));
+        assert!(words.contains(&format!("536.9 GB free for downloads ({hub})\n")) && words.contains("96.6 GB free for packed models (/fast/glyd)\n"));
         assert!(code == 0 && words.lines().count() == 5 && words.lines().all(|l| l.chars().count() <= 80), "{words}");
     }
 

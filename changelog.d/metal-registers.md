@@ -1,0 +1,1 @@
+- A Mac's GPU writes replies to five or more users at once in less time: the weights' matrices are made where they are multiplied and no longer pass through the group's memory. No reply changes for it. Timed on an M2 only; a GPU on which these kernels do not build keeps those of the version before.
