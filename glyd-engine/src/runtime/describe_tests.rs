@@ -326,6 +326,8 @@ fn released_gemma4_config() {
     assert_eq!((s.head_dim, s.kv_heads, s.window, s.k_eq_v), (256, 8, Some(1024), false));
     assert_eq!((g.head_dim, g.kv_heads, g.window, g.k_eq_v), (512, 1, None, true));
     assert_eq!(g.rope.unwrap(), Rope::proportional(1e6, 512, 0.25));
+    // (the scores in f32, as the attention the release's class takes by itself has them, and the rope's products in bf16)
+    assert_eq!([(s.rounding, s.scale), (g.rounding, g.scale)], [(AttnRounding::Sdpa, 1.0); 2]);
     // (the release's logits are bf16 from the head's product on, through the soft-cap's three operations)
     assert_eq!((d.desc.head.tied, d.desc.head.softcap, d.desc.head.rounding), (true, Some(30.0), Rounding::Twice));
     assert!(d.head.is_none());
@@ -11882,6 +11884,7 @@ fn embeddinggemma_2_is_gemma_4_read_both_ways() {
     };
     let (s, g) = (attn(0), attn(5));
     assert_eq!((s.window, s.two_sided, s.heads, s.kv_heads, s.head_dim, s.scale), (Some(513), true, 4, 2, 256, 1.0));
+    assert_eq!((s.rounding, g.rounding), (super::kinds::AttnRounding::Sdpa, super::kinds::AttnRounding::Sdpa));
     assert_eq!((g.window, g.two_sided, g.kv_heads, g.head_dim, g.k_eq_v), (None, false, 1, 512, false));
     assert!(matches!(d.desc.blocks[2].body, Body::PerLayer(p) if p.layer == 0) && matches!(d.desc.blocks[71].body, Body::PerLayer(p) if p.layer == 23));
     let pl = d.desc.embed.per_layer.unwrap();
