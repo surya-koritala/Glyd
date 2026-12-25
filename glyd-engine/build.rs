@@ -164,6 +164,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/glm.cu");
     println!("cargo:rerun-if-changed=kernels/glm_cb.cu");
     println!("cargo:rerun-if-changed=kernels/mla.cu");
+    println!("cargo:rerun-if-changed=kernels/picks.cu");
     println!("cargo:rerun-if-changed=kernels/kimi.cu");
     println!("cargo:rerun-if-changed=kernels/dsv4.cu");
     println!("cargo:rerun-if-changed=kernels/muse.cu");
