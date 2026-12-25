@@ -707,11 +707,75 @@ impl Rates {
         }
     }
 
+    /// Of two readings of the same copies the one to go by: each way's faster. What makes a reading slower than the link is what else the GPU and the bus did meanwhile, and a rate that is too
+    /// low is not found out by itself, since the copies it prices out are not made; one that is too high is: the copies are made, and measured.
+    pub fn faster(self, other: Rates) -> Rates {
+        let way = |a: (f64, f64), b: (f64, f64)| if b.1 > 0.0 && (a.1 <= 0.0 || b.0 * a.1 > a.0 * b.1) { b } else { a };
+        Rates { out: way(self.out, other.out), back: way(self.back, other.back) }
+    }
+
+    /// Whether both ways were measured and neither is far under what the GPU's `bus` carries, bytes a second (`FAR_UNDER`; None: nobody says, and `BUS_UNSAID` is taken).
+    pub fn believed(&self, bus: Option<f64>) -> bool {
+        let least = bus.unwrap_or(BUS_UNSAID) / FAR_UNDER;
+        [self.out, self.back].iter().all(|&(bytes, secs)| secs > 0.0 && bytes >= least * secs)
+    }
+
     /// The seconds a copy back of `back` bytes takes, with the copy to the host of the `out` bytes its blocks take the place of, which comes first: None
     /// before any copy was measured.
     pub fn secs(&self, back: usize, out: usize) -> Option<f64> {
         let b = back as f64 / self.back_rate()?.max(1.0);
         Some(if out == 0 { b } else { b + out as f64 / self.out_rate().or(self.back_rate())?.max(1.0) })
+    }
+}
+
+/// `5.4 GB/s`, `7.0 MB/s`, `7.0 kB/s`.
+pub fn rate_text(bytes_per_s: f64) -> String {
+    match bytes_per_s {
+        r if r >= 1e9 => format!("{:.1} GB/s", r / 1e9),
+        r if r >= 1e5 => format!("{:.1} MB/s", r / 1e6),
+        r => format!("{:.1} kB/s", r / 1e3),
+    }
+}
+
+/// How far under the bus a reading of the copies' rates is asked again before it is used: under a thirty-second of it. Chosen: whole copies on the GPUs measured went at a twentieth of the bus and
+/// more, those of small blocks down to a twenty-eighth, and a reading taken while another program held the GPU or the bus at a thousandth and less. A reading asked again for nothing costs a start a
+/// fraction of a second.
+pub const FAR_UNDER: f64 = 32.0;
+
+/// The bus taken for a GPU whose link the system does not say: eight lanes of the third generation, the least a card of the kind this engine runs on is made with.
+pub const BUS_UNSAID: f64 = 8.0 * 0.985e9;
+
+/// When the rates are measured again because copies back are declined for their price (`Sched::price_again`): the copies declined that were counted when they were measured last, when that was,
+/// and how long after it the next is made. A rate that prices every copy out is never measured by a copy again, so without this one poor reading, at a start beside another program's work, would
+/// turn the tier off for as long as the server runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Again {
+    declined: u64,
+    at: std::time::Instant,
+    pub wait: std::time::Duration,
+}
+
+impl Again {
+    /// The first wait and the longest: chosen, a block copied there and back each is nothing beside the steps between them. A wait doubles each time the rates turn out as they were.
+    pub const FIRST: std::time::Duration = std::time::Duration::from_secs(5);
+    pub const LONGEST: std::time::Duration = std::time::Duration::from_secs(600);
+
+    pub fn new(now: std::time::Instant) -> Again {
+        Again { declined: 0, at: now, wait: Again::FIRST }
+    }
+
+    /// Whether the rates are to be measured now, with `declined` copies declined in all: where one was since the last time, once the wait is over at the first round where no prompt waits or is read
+    /// (`quiet`), and at any round once twice the wait is.
+    pub fn due(&self, declined: u64, quiet: bool, now: std::time::Instant) -> bool {
+        let since = now.saturating_duration_since(self.at);
+        declined > self.declined && since >= if quiet { self.wait } else { 2 * self.wait }
+    }
+
+    /// They were measured: a copy back goes at `is` bytes a second where it was priced at `was`.
+    pub fn measured(&mut self, declined: u64, now: std::time::Instant, was: f64, is: f64) {
+        let better = is > 2.0 * was;
+        (self.declined, self.at) = (declined, now);
+        self.wait = if better { Again::FIRST } else { (2 * self.wait).min(Again::LONGEST) };
     }
 }
 
@@ -751,6 +815,8 @@ pub struct Gauges {
     pub uncopied: AtomicU64,
     pub out_rate: AtomicU64,
     pub back_rate: AtomicU64,
+    /// The times the rates were measured again because copies back were declined (`Again`).
+    pub measured_again: AtomicU64,
     /// The sequences sent back for room whose images the store holds, and the bytes of memory it holds for them.
     pub images: AtomicU64,
     pub image_bytes: AtomicU64,
@@ -781,6 +847,7 @@ impl Gauges {
             uncopied: AtomicU64::new(0),
             out_rate: AtomicU64::new(0),
             back_rate: AtomicU64::new(0),
+            measured_again: AtomicU64::new(0),
             images: AtomicU64::new(0),
             image_bytes: AtomicU64::new(0),
             off: std::sync::OnceLock::new(),
@@ -812,8 +879,35 @@ impl Gauges {
         self.back_rate.store(if c.rates.back.1 > 0.0 { c.rates.back.0 / c.rates.back.1 } else { 0.0 } as u64, Relaxed);
     }
 
-    /// /stats' `kv_host` field (with its leading comma), where the tier is on or says why it is off; nothing where it was not asked for.
-    pub fn stats_field(&self) -> String {
+    /// The start's line where the tier is on: what it may hold, and the rate its copies back were found to go at, which says whether they will pay.
+    pub fn line(&self) -> String {
+        let (limit, back) = (self.limit.load(Relaxed) as f64 / (1u64 << 30) as f64, self.back_rate.load(Relaxed) as f64);
+        let rate = if back > 0.0 { format!(", and copied back at {} where that is faster than reading them again", rate_text(back)) } else { String::new() };
+        format!("Conversations that leave the GPU are kept in the computer's memory, up to {limit:.1} GiB of it{rate}.")
+    }
+
+    /// /v1/glyd/info's `kv_host`: whether the tier is on, or why not where it was asked for, its size, the rates its copies go at (null before any), the copies back declined for their price and
+    /// how often the rates were measured again for them. `tell`: whether callers are told what was found in the cache (`Context::tell_cached`): a rate moves, and a copy is declined, only where a prompt
+    /// was found here, so without it they are null.
+    pub fn info(&self, tell: bool) -> serde_json::Value {
+        let limit = self.limit.load(Relaxed);
+        let rate = |r: &AtomicU64| Some(r.load(Relaxed)).filter(|r| tell && *r > 0);
+        let count = |c: &AtomicU64| tell.then(|| c.load(Relaxed));
+        serde_json::json!({
+            "state": if limit > 0 && self.off.get().is_none() { "on" } else { "off" },
+            "why": self.off.get(),
+            "limit_bytes": limit,
+            "out_bytes_per_s": rate(&self.out_rate),
+            "back_bytes_per_s": rate(&self.back_rate),
+            "declined": count(&self.declined),
+            "measured_again": count(&self.measured_again),
+        })
+    }
+
+    /// /stats' `kv_host` field (with its leading comma), where the tier is on or says why it is off; nothing where it was not asked for. `tell`, as `info` has
+    /// it: null without it, the counts of what was found here (`returned`, `unread`, which is the rest of `evicted`, `declined` and `measured_again`) and the rates.
+    pub fn stats_field(&self, tell: bool) -> String {
+        let told = |c: &AtomicU64| if tell { c.load(Relaxed).to_string() } else { "null".into() };
         let limit = self.limit.load(Relaxed);
         if let Some(why) = self.off.get() {
             return format!(",\"kv_host\":{{\"state\":\"off\",\"why\":{}}}", serde_json::Value::from(why.as_str()));
@@ -822,21 +916,22 @@ impl Gauges {
             return String::new();
         }
         format!(
-            ",\"kv_host\":{{\"state\":\"on\",\"limit_bytes\":{limit},\"held_bytes\":{},\"blocks\":{},\"stored\":{},\"returned\":{},\"evicted\":{},\"refused\":{},\"declined\":{},\"stored_bytes\":{},\"unread\":{},\"owed\":{},\"waited\":{},\"uncopied\":{},\"out_bytes_per_s\":{},\"back_bytes_per_s\":{},\"images\":{},\"image_bytes\":{}}}",
+            ",\"kv_host\":{{\"state\":\"on\",\"limit_bytes\":{limit},\"held_bytes\":{},\"blocks\":{},\"stored\":{},\"returned\":{},\"evicted\":{},\"refused\":{},\"declined\":{},\"stored_bytes\":{},\"unread\":{},\"owed\":{},\"waited\":{},\"uncopied\":{},\"out_bytes_per_s\":{},\"back_bytes_per_s\":{},\"measured_again\":{},\"images\":{},\"image_bytes\":{}}}",
             self.held.load(Relaxed),
             self.blocks.load(Relaxed),
             self.stored.load(Relaxed),
-            self.returned.load(Relaxed),
+            told(&self.returned),
             self.evicted.load(Relaxed),
             self.refused.load(Relaxed),
-            self.declined.load(Relaxed),
+            told(&self.declined),
             self.stored_bytes.load(Relaxed),
-            self.unread.load(Relaxed),
+            told(&self.unread),
             self.owed.load(Relaxed),
             self.waited.load(Relaxed),
             self.uncopied.load(Relaxed),
-            self.out_rate.load(Relaxed),
-            self.back_rate.load(Relaxed),
+            told(&self.out_rate),
+            told(&self.back_rate),
+            told(&self.measured_again),
             self.images.load(Relaxed),
             self.image_bytes.load(Relaxed)
         )
@@ -846,6 +941,42 @@ impl Gauges {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    /// The rates are measured again only where a copy was declined since the last time: after the wait where the server is quiet, after twice the wait whatever it does. The wait doubles while the
+    /// rate turns out no better, up to the longest, and is the first one again once it is.
+    #[test]
+    fn declined_copies_have_the_rates_measured_again() {
+        let t = Instant::now();
+        let mut a = Again::new(t);
+        let (first, later) = (Again::FIRST, |d: Duration| t + d);
+        assert!(!a.due(0, true, later(100 * first)), "none declined");
+        assert!(!a.due(1, true, later(first / 2)) && a.due(1, true, later(first)));
+        assert!(!a.due(1, false, later(first)) && a.due(1, false, later(2 * first)));
+        a.measured(1, later(first), 7e6, 8e6);
+        assert_eq!(a.wait, 2 * first);
+        assert!(!a.due(1, true, later(100 * first)), "none since");
+        assert!(!a.due(2, true, later(2 * first)) && a.due(2, true, later(3 * first)));
+        for _ in 0..20 {
+            a.measured(2, later(first), 7e6, 7e6);
+        }
+        assert_eq!(a.wait, Again::LONGEST);
+        a.measured(3, later(first), 7e6, 5e9);
+        assert_eq!(a.wait, first);
+    }
+
+    /// Of several readings each way's fastest is gone by, and one far under the bus is not believed; a bus nobody names is taken for the least a card is made with.
+    #[test]
+    fn a_reading_far_under_the_bus_is_not_believed() {
+        let of = |out: f64, back: f64| Rates { out: (out * 0.5, 0.5), back: (back * 0.25, 0.25) };
+        let both = of(7e6, 5e9).faster(of(3e9, 6e6));
+        assert_eq!((both.out_rate(), both.back_rate()), (Some(3e9), Some(5e9)));
+        assert_eq!(Rates::default().faster(of(1.0, 2.0)), of(1.0, 2.0));
+        assert_eq!(of(1.0, 2.0).faster(Rates::default()), of(1.0, 2.0));
+        let bus = Some(crate::topology::link_rate((4, 16)));
+        assert!(both.believed(bus) && of(1.4e9, 1.4e9).believed(bus) && both.believed(None));
+        assert!(!of(3e9, 7e6).believed(bus) && !of(7e6, 3e9).believed(bus) && !of(3e9, 7e6).believed(None) && !Rates::default().believed(bus));
+    }
 
     fn block(n: usize) -> HostBlock {
         HostBlock { form: Form::Bf16, bytes: vec![n as u8; n], states: None }

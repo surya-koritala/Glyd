@@ -1169,7 +1169,7 @@ pub(super) fn own_copy(hub: &[String; 2]) -> Option<PathBuf> {
     if !hub_ok(hub) {
         return None;
     }
-    let copy = super::hub_cache()?
+    let copy = crate::surroundings::hub_cache()?
         .join(format!("models--{}", hub[0].replace('/', "--")))
         .join("snapshots")
         .join(&hub[1]);

@@ -93,6 +93,24 @@ pub fn generation(rate: &str) -> Option<u8> {
     [(2.5, 1), (5.0, 2), (8.0, 3), (16.0, 4), (32.0, 5), (64.0, 6)].iter().find(|(r, _)| (gts - r).abs() < 0.01).map(|&(_, g)| g)
 }
 
+/// The bytes a second a link of `lanes` lanes of PCIe `generation` carries, its coding taken off.
+pub fn link_rate((generation, lanes): (u8, u8)) -> f64 {
+    let lane = match generation {
+        0 | 1 => 0.25e9,
+        2 => 0.5e9,
+        3 => 0.985e9,
+        4 => 1.969e9,
+        5 => 3.938e9,
+        _ => 7.563e9,
+    };
+    lane * lanes as f64
+}
+
+/// The bytes a second the link of the GPU at the PCI address `gpu` carries at the most (`link_rate`); None where the system does not say.
+pub fn bus_rate(gpu: &str) -> Option<f64> {
+    probe().gpus.iter().find(|g| g.address == gpu)?.most.map(link_rate)
+}
+
 fn text(p: &Path) -> Option<String> {
     std::fs::read_to_string(p).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
@@ -352,6 +370,14 @@ impl Topology {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link's rate by its generation and lanes, as PCI-SIG gives them after the coding.
+    #[test]
+    fn a_links_rate_is_its_lanes_times_its_generations() {
+        for ((link, gb), tol) in [((3, 8), 7.88), ((4, 16), 31.5), ((5, 16), 63.0), ((1, 16), 4.0)].into_iter().zip([0.01; 4]) {
+            assert!((link_rate(link) / 1e9 / gb - 1.0).abs() < tol, "{link:?}: {}", link_rate(link));
+        }
+    }
 
     fn put(root: &Path, file: &str, text: &str) {
         let p = root.join(file);
