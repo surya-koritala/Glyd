@@ -15,13 +15,13 @@ const GDN_SCAN_SMEM: u32 = (2 * 64 * 128 + 3 * 64 * 64 + 2 * 128 * 32 + 4 * 64 *
 /// Tokens a chunk of the delta rule's chunked forms.
 const GDN_CHUNK: usize = 64;
 
-/// Whether a prompt's delta rule runs in two passes on a GPU of this code (`fold::gpu_code`): the classes both ways were measured on, where two passes took a
-/// third to a tenth of the time from 65 to 2,048 tokens and at every count of heads tried (`kcheck35` prints both). The other classes keep the one pass until
-/// they are measured: an L40, Ampere, Hopper, Blackwell. The two ways differ in the last bits, so this is a table: two GPUs of one class answer alike.
+/// Whether a prompt's delta rule runs in two passes on a GPU of this code (`fold::gpu_code`): the classes both ways were measured on, where two passes were the
+/// faster at every length from 65 to 2,048 tokens and at every count of heads tried (`kcheck35` prints both): an L4, an L40S and a GeForce card of the Ada
+/// generation, and Hopper by an H100 PCIe (every card of that generation has its processors). The other classes keep the one pass until they are measured: an
+/// L40, Ampere, Blackwell. The two ways differ in the last bits, so this is a table: two GPUs of one class answer alike.
 pub fn two_passes(code: i64) -> bool {
-    use crate::fold::{GEFORCE, L4, L40S};
-    const ADA: i64 = 89;
-    [L4 + ADA, L40S + ADA, GEFORCE + ADA].contains(&code)
+    use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4, L40S};
+    generation(code) == HOPPER || [L4 + ADA, L40S + ADA, GEFORCE + ADA].contains(&code)
 }
 
 /// The two-pass delta rule's scratch, for a prompt's rows: a chunk and value head's T' (two bf16 parts) and M [64, 64] and its decays [64] fp32, then a chunk
@@ -329,13 +329,16 @@ mod tests {
         for name in ["NVIDIA L4", "NVIDIA L40S", "NVIDIA GeForce RTX 4080 SUPER", "NVIDIA GeForce RTX 4090"] {
             assert!(of((8, 9), name), "{name}");
         }
+        for name in ["NVIDIA H100 PCIe", "NVIDIA H100 80GB HBM3", "NVIDIA H200", "NVIDIA GH200 480GB"] {
+            assert!(of((9, 0), name), "{name}");
+        }
         for (cc, name) in [
             ((8, 9), "NVIDIA L40"),
             ((8, 9), "NVIDIA RTX 6000 Ada Generation"),
             ((8, 0), "NVIDIA A100-SXM4-80GB"),
             ((8, 6), "NVIDIA A10G"),
             ((8, 6), "NVIDIA GeForce RTX 3090"),
-            ((9, 0), "NVIDIA H100 80GB HBM3"),
+            ((10, 0), "NVIDIA B200"),
             ((12, 0), "NVIDIA GeForce RTX 5090"),
         ] {
             assert!(!of(cc, name), "{name}");
