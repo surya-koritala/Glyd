@@ -194,7 +194,7 @@ impl Dyn {
 
     /// The head on the last `head` of the pass's n rows (`logits_pass`, `forward`'s): their logits, then each row's best token.
     pub(crate) fn entry_head(&self, n: usize, head: usize) -> Result<()> {
-        let room = self.big.logits.bytes / (2 * self.big.d.vocab).max(1);
+        let room = self.big.logits.rows();
         if head == 0 || head > n || n > self.chunk || head > room {
             return err(format!("the head on {head} rows of {n}: a chunk holds {}, the logits {room}", self.chunk));
         }
