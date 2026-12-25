@@ -12,7 +12,12 @@ Share one network `ListenerBudget` across peer/bootstrap/client listeners. Give
 local admin a separate budget. The coordinator uses `try_accept_registry(&authority)`
 before scheduling work. It verifies a fresh device-key proof before reserving one
 of 63 node-specific handshake/registry slots. Bootstrap keeps the ordinary budget.
-Control/data listeners use `accept` or nonblocking `try_accept`. The
+Control/data listeners use `accept` or nonblocking `try_accept`, which takes in
+everything that has connected, keeps it until its first byte is here and a handshake has a place
+free, and gives a known machine's connection the next place. An address is known for ten minutes after an
+approved peer's handshake from it (a coordinator's ports share what its registry port knows).
+`try_accept_of` drops what comes from an address that has nothing to ask at the port, and
+`turn_away` closes everything that is there. The
 returned object owns its admission; dropping it releases the connection. Do not
 queue accepted connections or pending enrollment objects outside this budget.
 The daemon uses admission-bounded threads; no thread pool or asynchronous runtime is added.
@@ -25,7 +30,11 @@ The daemon uses admission-bounded threads; no thread pool or asynchronous runtim
 | Admission probe lifetime | 1 second, no extension for partial bytes |
 | Local admin | Separate 32-connection budget, 4 per loopback IP |
 | Active connections from one client | 4 |
-| Concurrent unproved TLS handshakes (not enrolments) | 8 |
+| Concurrent unproved TLS handshakes (not enrolments) | 8: at most 4 from an address that is not known, 6 from all such addresses |
+| Connections that wait for a place or for their first byte, at one port | 32: at most 24 from a known address, 4 from another; a known one takes the place of another's |
+| A connection's first byte | 2 seconds |
+| Known addresses | 64, each for 10 minutes after its last approved handshake |
+| Approved peers' connections | 64 a second for each of them and each sequence the port serves; past it the port waits for the next second |
 | Concurrent enrolment handshakes (an invitation's TLS on the registry port) | 16, 2 per client |
 | An enrolment's TLS handshake | 1 second; one that stalls is cut and its place freed |
 | Unproved admissions per fixed one-second window | 32 total, 8 per client |
