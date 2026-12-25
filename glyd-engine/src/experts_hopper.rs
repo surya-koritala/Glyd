@@ -84,26 +84,40 @@ pub(crate) fn keep(given: Given) {
     });
 }
 
-/// The rows of a pass from which a GPU of this code (`fold::gpu_code`) takes these kernels; None: never. Hopper: measured on a whole H100 PCIe (114 processors), at 4, 5 and 6 bits; not measured on a slice, an H200
-/// or a GH200, which take the same kernels, for two GPUs of one class answer alike. 128 experts of 2688 by 1856 without a gate, 6 a row, are the faster by them from 256 rows on, about even at 128 and the slower
-/// below; experts with a gate, 256 of 2048 by 512, 8 a row, are the faster than the step products from 64 rows and than their one launch (`experts_core`) from about 256. One count for both shapes and a constant,
-/// not worked out from a GPU's processors, of which one number was measured; a step of replies alone keeps the bits it has.
-fn rows_of(code: i64) -> Option<usize> {
-    (crate::fold::generation(code) == crate::fold::HOPPER).then_some(256)
+/// The processors of a whole Hopper GPU: an H100 PCIe's, the smallest one.
+const WHOLE: i64 = 114;
+
+/// The rows of a pass from which a GPU of this code (`fold::gpu_code`) and so many processors takes these kernels; None: never. A whole Hopper GPU: measured on an H100 PCIe, at 4, 5 and 6 bits; not measured on an
+/// H200 or a GH200, which take the same kernels; a slice of one, not measured either, keeps the products it had. 128 experts of 2688 by 1856 without a gate, 6 a row, are the faster by them from 256 rows on, about
+/// even at 128 and the slower below; experts with a gate, 256 of 2048 by 512, 8 a row, are the faster than the step products from 64 rows and than their one launch (`experts_core`) from about 256. One count for
+/// both shapes and a constant, not worked out from a GPU's processors, of which one number was measured; a step of replies alone keeps the bits it has.
+fn rows_of(code: i64, sms: i64) -> Option<usize> {
+    (crate::fold::generation(code) == crate::fold::HOPPER && sms >= WHOLE).then_some(256)
 }
 
-/// Whether a pass of `t` rows takes the products made for many rows on Hopper: on that GPU, from the rows where it is the faster by them, and never where replies are to be exact.
-pub(crate) fn many(t: usize) -> Result<bool> {
+/// Whether a check asks for these kernels, whatever the pass is for: `force`, or a development build's GLYD_ENGINE_EXPERTS_HOPPER with a count of rows.
+fn asked() -> bool {
+    FORCE.load(Ordering::Relaxed) == 2 || crate::tune!("GLYD_ENGINE_EXPERTS_HOPPER").is_some_and(|v| v != "0")
+}
+
+/// Whether a pass of `t` rows takes the products made for many rows on Hopper, by the rows from which its GPU does (`rows_of`): `may`, whether the pass may give a row other bits by how many rows come beside it
+/// (`MoeScratch::may_tile`; an embedding's may not, whatever the setting for replies), or a check asks for them (`asked`); and never where replies are to be exact.
+fn takes(from: Option<usize>, t: usize, may: bool, asked: bool, exact: bool) -> bool {
+    from.is_some_and(|from| t >= from) && (may || asked) && !exact
+}
+
+/// `takes` of a pass of `t` rows on this GPU.
+pub(crate) fn many(t: usize, may: bool) -> Result<bool> {
     let from = match FORCE.load(Ordering::Relaxed) {
         1 => None,
         2 => Some(1),
         // (a development build's GLYD_ENGINE_EXPERTS_HOPPER: from so many rows on, 0 never)
         _ => match crate::tune!("GLYD_ENGINE_EXPERTS_HOPPER").and_then(|v| v.parse::<usize>().ok()) {
             Some(n) => Some(n).filter(|&n| n > 0),
-            None => rows_of(crate::fold::this_gpu()?),
+            None => rows_of(crate::fold::this_gpu()?, crate::fold::sm_count()?),
         },
     };
-    Ok(from.is_some_and(|from| t >= from) && !crate::dynamic::exact() && crate::fold::hopper_gpu()?)
+    Ok(takes(from, t, may, asked(), crate::dynamic::exact()) && crate::fold::hopper_gpu()?)
 }
 
 /// A layer's second matrix: by rows, or in a block layout.
@@ -216,9 +230,9 @@ impl ExpertsHopper {
         Ok(k)
     }
 
-    /// The shape of a call of `t` rows that these kernels take (`many`), where the layer's stacks have one.
-    pub fn choice(&self, up: &Pack, down: Second, experts: usize, act: i64, t: usize) -> Result<Option<Shape>> {
-        Ok(if many(t)? { shape(up, down, experts, act) } else { None })
+    /// The shape of a call of `t` rows that these kernels take (`many`; `may`: its pass's word), where the layer's stacks have one.
+    pub fn choice(&self, up: &Pack, down: Second, experts: usize, act: i64, t: usize, may: bool) -> Result<Option<Shape>> {
+        Ok(if many(t, may)? { shape(up, down, experts, act) } else { None })
     }
 
     /// Refuses a call whose buffers do not hold what the kernels read and write.
@@ -344,25 +358,45 @@ mod tests {
         assert!(UP.1.iter().chain(&GATED.1).chain(&DOWN.1).chain(&SUMS.1).all(|&b| b <= 232_448));
     }
 
-    /// Only the generation that was timed: every other GPU keeps the products it had.
+    /// Only a whole GPU of the generation that was timed: a slice of one and every other GPU keep the products they had.
     #[test]
-    fn only_hopper_takes_them() {
+    fn only_a_whole_hopper_takes_them() {
         use crate::fold::gpu_code;
-        for name in ["NVIDIA H100 PCIe", "NVIDIA H100 80GB HBM3", "NVIDIA H200", "NVIDIA GH200 480GB"] {
-            assert_eq!(rows_of(gpu_code((9, 0), name)), Some(256), "{name}");
+        for (name, sms) in [("NVIDIA H100 PCIe", 114), ("NVIDIA H100 80GB HBM3", 132), ("NVIDIA H200", 132), ("NVIDIA GH200 480GB", 132)] {
+            assert_eq!(rows_of(gpu_code((9, 0), name), sms), Some(256), "{name}");
+        }
+        for sms in [16, 32, 60, 113] {
+            assert_eq!(rows_of(gpu_code((9, 0), "NVIDIA H100 PCIe"), sms), None, "{sms} processors");
         }
         let others = [
-            ((8, 0), "NVIDIA A100-SXM4-40GB"),
-            ((8, 6), "NVIDIA A10G"),
-            ((8, 9), "NVIDIA L4"),
-            ((8, 9), "NVIDIA L40S"),
-            ((8, 9), "NVIDIA GeForce RTX 4080 SUPER"),
-            ((10, 0), "NVIDIA B200"),
-            ((12, 0), "NVIDIA GeForce RTX 5090"),
+            ((8, 0), "NVIDIA A100-SXM4-40GB", 108),
+            ((8, 6), "NVIDIA A10G", 80),
+            ((8, 9), "NVIDIA L4", 60),
+            ((8, 9), "NVIDIA L40S", 142),
+            ((8, 9), "NVIDIA GeForce RTX 4080 SUPER", 80),
+            ((10, 0), "NVIDIA B200", 148),
+            ((12, 0), "NVIDIA GeForce RTX 5090", 170),
         ];
-        for (cc, name) in others {
-            assert_eq!(rows_of(gpu_code(cc, name)), None, "{name}");
+        for (cc, name, sms) in others {
+            assert_eq!(rows_of(gpu_code(cc, name), sms), None, "{name}");
         }
+    }
+
+    /// An embedding pass gives each of its rows the bits it has alone, so it never takes these kernels, however many rows it has; a prompt's of as many does. Nor does any pass where replies are exact.
+    #[test]
+    fn an_embedding_pass_keeps_its_own_bits() {
+        use crate::dynamic::even_sums;
+        let hopper = rows_of(crate::fold::gpu_code((9, 0), "NVIDIA H100 PCIe"), 114);
+        // (as `Dyn` tells the scratch before a layer's experts: `may_tile(!even_sums(exact replies, an embedding's pass))`)
+        let pass = |t: usize, exact: bool, embedding: bool| takes(hopper, t, !even_sums(exact, embedding), false, exact);
+        for t in [256, 1024, 8192] {
+            assert!(pass(t, false, false), "a prompt's {t} rows");
+            assert!(!pass(t, false, true), "an embedding's {t} rows");
+            assert!(!pass(t, true, false) && !pass(t, true, true), "{t} rows where replies are exact");
+        }
+        assert!(!pass(255, false, false));
+        // (a check asks for them itself, whatever pass it is; not against exact replies)
+        assert!(takes(Some(1), 3, false, true, false) && !takes(Some(1), 3, false, true, true));
     }
 
     /// The tiles' room holds every plan of so many pairs: each expert's pairs in tiles of 64, the last one short.

@@ -949,6 +949,8 @@ pub(crate) struct JoinDiff {
 
 /// The layer's kernels (kernels/moe.cu) with typed launches. Device addresses are `u64`.
 pub struct MoeKern {
+    /// Whether a router's logits may have the bits of a pass of many rows (`MoeScratch::may_tile`)
+    many: std::cell::Cell<bool>,
     logits: crate::kt::moe_logits,
     // the same bits for a pass of many tokens (`LOGITS_MANY`)
     logits_many: crate::kt::moe_logits_many,
@@ -1009,6 +1011,7 @@ fn aligned(p: u64, what: &str) -> Result<()> {
 impl MoeKern {
     pub fn load(dev: &Dev) -> Result<MoeKern> {
         Ok(MoeKern {
+            many: Default::default(),
             logits: dev.typed()?,
             logits_many: dev.typed()?,
             logits_tiles: dev.typed()?,
@@ -1051,7 +1054,7 @@ impl MoeKern {
         if t == 0 || e == 0 {
             return Ok(());
         }
-        if e >= 8 && h.is_multiple_of(16) && experts_hopper::many(t)? {
+        if e >= 8 && h.is_multiple_of(16) && experts_hopper::many(t, self.many.get())? {
             return launch!(self.logits_tiles, [(e as u32).div_ceil(32), (t as u32).div_ceil(64), 1], [128, 1, 1], smem 4 * 64 * 32 * 4, s; x, xs as i32, w, logits, t as i32, e as i32, h as i32);
         }
         if t >= LOGITS_MANY && e >= 8 && crate::experts_core::measured()? {
@@ -2232,7 +2235,7 @@ impl MoeLayer {
             Down::Block(d) if whole(d) && c.router.zero == 0 && c.hidden.is_multiple_of(4) && sc.ws.bytes >= t * k * c.hidden * 4 => Second::Block(&d.pack),
             Down::Block(_) => return Ok(None),
         };
-        let shape = sc.hopper.choice(&self.w.up.pack, down, c.experts, c.fused(), t)?;
+        let shape = sc.hopper.choice(&self.w.up.pack, down, c.experts, c.fused(), t, sc.tile.get())?;
         Ok(shape.map(|shape| experts_hopper::Call { up: &self.w.up.pack, down, shape, t, k, plan: sc.plan.ptr, tiles: &sc.tiles, a: &sc.a }))
     }
 
@@ -3262,10 +3265,11 @@ impl Sizes {
 }
 
 impl MoeScratch {
-    /// Whether the calls from now on may take the wider tile of a round of many users (`experts_core::Form::Tile`): a row then has other bits in a pass of more than 32 rows than in one of fewer. Not until this is
-    /// said, and never where every row is to have the bits it has alone.
+    /// Whether the calls from now on may give a row other bits by how many rows come beside it: the wider tile of a round of many users (`experts_core::Form::Tile`) and the products of a pass of many rows on Hopper
+    /// (`experts_hopper::many`), the router's logits too. Not until this is said, and never where every row is to have the bits it has alone.
     pub fn may_tile(&self, on: bool) {
         self.tile.set(on);
+        self.k.many.set(on);
     }
 
     /// Where a second product in a block layout leaves the pairs' weighted sums, a pair at its place among the rows' choices (`MoeLayer::rows_sum` adds them up).

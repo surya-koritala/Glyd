@@ -1803,7 +1803,7 @@ pub(crate) fn decode_floor(b: usize, h: usize) -> Result<i64> {
 }
 
 /// The GPU's SMs (the library's sm_count).
-fn sm_count() -> Result<i64> {
+pub(crate) fn sm_count() -> Result<i64> {
     Ok((D::attribute(D::current_device()?, Attr::Sms)? as i64).max(1))
 }
 

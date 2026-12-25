@@ -4545,7 +4545,7 @@ impl Dyn {
     /// Whether this engine's dense products add a row's sum as the whole matrix's row blocks all do (`lin_exact`): where replies are exact, held either way, and in an
     /// embedding's pass.
     fn even_sums(&self) -> bool {
-        rows::exact() || self.exact_pass.get()
+        even_sums(rows::exact(), self.exact_pass.get())
     }
 
     /// `lin` where replies are exact (`rows::exact`), of a packed matrix as it is (a slice of one: its rows alone): each row by the kernel of what it is, in launches
@@ -5495,6 +5495,10 @@ impl Dyn {
         if (plain && m.logit_scale != 1.0) || (m.hash.is_some() && !m.weigh_act) {
             return err(format!("{m:?}: a router's logit scale and hash routing are the normed or the weighed experts'"));
         }
+        // (before the scratch is made none of its calls ran, and it starts with every row's own bits)
+        if let Some(sc) = self.moe_sc.get() {
+            sc.may_tile(!self.even_sums());
+        }
         let Some((layer, fc)) = b.resident() else {
             if !plain {
                 return err(format!("{m:?}: normed or weighed experts are all on the GPU"));
@@ -5504,7 +5508,6 @@ impl Dyn {
             return self.mark("mixture of experts");
         };
         let sc = self.moe_sc.get().ok_or_else(|| Error("no mixture-of-experts scratch".into()))?;
-        sc.may_tile(!self.even_sums());
         if let Some((post_w, pe)) = m.expert_norm {
             layer.forward_normed(&self.lib, sc, s, h, x, n, y, layer.w.router.ptr, m.logit_scale, p.small[post_w].ptr, pe, self.moe_inv.ptr)?;
         } else if let Some((norm_w, eps)) = m.out_norm {
@@ -5570,6 +5573,7 @@ impl Dyn {
             ));
         }
         let sc = self.moe_sc.get().ok_or_else(|| Error("no mixture-of-experts scratch".into()))?;
+        sc.may_tile(!self.even_sums());
         let (x, y) = (p.slot(m.x), p.slot(m.y));
         layer.route(sc, s, x, c.hidden, n)?;
         layer.experts(&self.lib, sc, s, x, n, y)?;
@@ -7204,6 +7208,11 @@ pub fn prodbench(a: &crate::args::Args) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whether a pass gives every row the bits it has alone: where replies are exact, and in a pass that asks for it whatever that setting (`Dyn::exact_pass`: an embedding's).
+pub(crate) fn even_sums(exact: bool, exact_pass: bool) -> bool {
+    exact || exact_pass
 }
 
 #[cfg(test)]
