@@ -4,6 +4,8 @@
 
 pub mod adapters;
 pub mod alice;
+#[cfg(feature = "dev")]
+mod apart;
 pub mod attn;
 mod behind;
 #[cfg(feature = "dev")]

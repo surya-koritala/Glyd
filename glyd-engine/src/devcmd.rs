@@ -52,6 +52,7 @@
 //!                                                             row runs to the end, on small random models (src/logits/read_rows.rs)
 //!   glyd-engine turnscheck MODEL [--plant word|space]   conversations of the tokenizer in MODEL, a turn longer each time, made into ids with the pieces of the turns before and whole: the same ids (src/tok/turns.rs)
 //!   glyd-engine headkeep MODEL PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7]   how many of its draft head's first, second and third guesses the model in MODEL keeps, by kind of prompt
+//!                                                             (--draft DIR: a block draft model's in the head's place; --against RELEASE: its rows held to the CPU reference on its own weights, and other readings)
 //!   glyd-engine headcost MODEL PROMPTS.json [--users 1,4,8,16] [--steps 64] [--model]   the time of one pass of its draft head for several users, and (--model) of the model's own step
 //!   glyd-engine textways MODEL PROMPTS.json [--loads a:16] [--tokens 128] [--worst 12]   replies read again whole, in passes and a token a step: which way stands apart, and where
 //!   glyd-engine headusers MODEL PROMPTS.json [--loads chat:1,4,8,16] [--k 1,2,auto] [--rounds 2] [--prompts-first] [--score]   several users at once through the scheduler, by plain steps and with the draft head following them all, in turn

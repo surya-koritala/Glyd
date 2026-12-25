@@ -768,9 +768,10 @@ impl Markov {
     }
 }
 
-/// `glyd-engine headkeep DIR PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7] [--ctx N] [--draft DIR [--places N] [--every-token N]]` (development): how many of its draft head's guesses the
+/// `glyd-engine headkeep DIR PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7] [--ctx N] [--draft DIR [--places N] [--every-token N] [--against RELEASE]]` (development): how many of its draft head's guesses the
 /// model in DIR keeps. `--draft`: a block draft model's in the head's place, beside experts in an expert cache of `--places` a layer too; and of the first `--every-token` places of each reply, how often a
-/// Markov head's choice among the row's largest logits is the one among the whole vocabulary. PROMPTS.json: a list of {"kind", "text"}, or of texts alone (a user's message each, through the model's chat template; "thinking": the template's own way
+/// Markov head's choice among the row's largest logits is the one among the whole vocabulary. `--against`: the first greedy replies' blocks held to the CPU reference on the draft model's own weights, with the
+/// embedding and the head of the model's release in RELEASE, and the guesses of other readings of its config (`apart`). PROMPTS.json: a list of {"kind", "text"}, or of texts alone (a user's message each, through the model's chat template; "thinking": the template's own way
 /// where it is absent). For each prompt and temperature the model writes a reply by its plain steps, and before each step its head guesses the next k tokens from the
 /// state a drafting round would give it (`head_guesses`): a guess is kept where it and every guess before it is the token the model then writes, greedy or drawn, which is
 /// a drafting round's own rule (`accept`). The counts by prompt as each reply ends, then by kind and temperature.
@@ -803,6 +804,11 @@ pub fn keep(a: &crate::args::Args) -> Result<()> {
         None => load_joined(dir, &o, k)?,
     };
     println!("{}: loaded in {:.1} s", dir.display(), t0.elapsed().as_secs_f64());
+    let mut against = match (beside, a.flag("against")) {
+        (Some(at), Some(release)) => Some(super::apart::Against::of(dir, at, std::path::Path::new(release))?),
+        (None, Some(_)) => return err("--against: of a block draft model beside the model (--draft DIR)"),
+        _ => None,
+    };
     let eos = e.big.d.eos.clone();
     let mut by: std::collections::BTreeMap<(String, String), Kept> = std::collections::BTreeMap::new();
     for (i, p) in asked.iter().enumerate() {
@@ -813,6 +819,8 @@ pub fn keep(a: &crate::args::Args) -> Result<()> {
             let mut sampler = Sampler::new(Params { temperature: t, seed: 1 + i as u64, ..Params::default() }, &ids);
             let draw = |e: &mut Dyn, s: &mut Sampler| crate::sched::draw_row(&mut crate::sched::Step(e), 0, s).map(|x| x.0);
             e.row_procs = vec![sampler.proc()];
+            let mut read = against.as_mut().filter(|x| t == 0.0 && x.reads(0));
+            e.trace_head(read.is_some());
             let mut s = e.prefill(&ids)?;
             let (mut out, mut guesses) = (Vec::new(), Vec::new());
             while out.len() < tokens && e.n + k + 1 < e.ctx {
@@ -821,19 +829,35 @@ pub fn keep(a: &crate::args::Args) -> Result<()> {
                 if eos.contains(&(next as i64)) {
                     break;
                 }
-                e.trace_head(markov.is_some() && guesses.len() < whole);
+                // (the contexts of the prompt and of the step before)
+                let reads = read.as_ref().is_some_and(|x| x.reads(out.len()));
+                if let Some(x) = read.as_mut().filter(|_| reads) {
+                    x.add(e.trace_block(), out.len())?;
+                }
+                let marks = markov.is_some() && guesses.len() < whole;
+                e.trace_head(reads || marks);
                 guesses.push(e.head_guesses(next, k)?);
-                for b in e.trace_block() {
-                    if let (Some(m), BlockTrace::Block { anchor, drafts, logits, .. }) = (markov.as_mut(), b) {
-                        m.add(anchor, &drafts, &logits);
+                let blocks = e.trace_block();
+                if let (Some(m), true) = (markov.as_mut(), marks) {
+                    for b in &blocks {
+                        if let BlockTrace::Block { anchor, drafts, logits, .. } = b {
+                            m.add(*anchor, drafts, logits);
+                        }
                     }
                 }
-                e.trace_head(false);
+                if let Some(x) = read.as_mut().filter(|_| reads) {
+                    x.add(blocks, out.len())?;
+                }
+                e.trace_head(reads);
                 e.row_procs = vec![sampler.proc()];
                 s = e.step_followed(next)?;
             }
             let c = Kept::of(&out, &guesses, k);
             println!("{kind} [{i}] of {} tokens at temperature {t}, {} written: {}", ids.len(), out.len(), c.line());
+            if let Some(x) = read {
+                e.trace_head(false);
+                x.end(&out)?;
+            }
             by.entry((kind.clone(), format!("{t}"))).or_default().add(&c);
         }
     }
@@ -843,8 +867,12 @@ pub fn keep(a: &crate::args::Args) -> Result<()> {
     if let Some(m) = markov {
         println!("WHOLE the Markov head's choice among a row's largest logits is the one among the vocabulary in {} of {} rows", m.same, m.of);
     }
+    let held = against.is_none_or(|x| x.say());
     println!("done in {:.1} s", t0.elapsed().as_secs_f64());
-    Ok(())
+    match held {
+        true => Ok(()),
+        false => err("the draft model's rows are not the reference's"),
+    }
 }
 
 /// A sequence as the draft head read it: each row's token and the model's state there, and the head's guess after the rows a pass ended at.

@@ -2866,6 +2866,16 @@ fn spark_block(mut c: Value, layers: &[usize]) -> Value {
     c
 }
 
+/// `spark_block`'s drafter in the shapes a release has and the small ones have not: queries wider than the model, sixteen query heads to a key-value head, the taps of every layer of the model (six at
+/// most) side by side, and a scaled rotary, whose tables turn and scale otherwise than the plain one's.
+fn wide_block(c: Value, layers: &[usize]) -> Value {
+    let mut c = spark_block(c, layers);
+    (c["num_attention_heads"], c["num_key_value_heads"]) = (json!(32), json!(2));
+    c["rope_parameters"] = json!({"rope_type": "yarn", "rope_theta": 10000.0, "factor": 128.0, "original_max_position_embeddings": 8192});
+    c["dflash_config"]["target_layer_ids"] = json!((0..c["num_target_layers"].as_u64().unwrap_or(1).min(6)).collect::<Vec<u64>>());
+    c
+}
+
 /// The drafter of `block_drafter_random`, its config through `edit` (given the model's layers it reads).
 fn block_drafter(of: &Path, out: &Path, edit: BlockForm) -> Result<()> {
     use crate::runtime::{config::ModelConfig, drafter};
@@ -4270,7 +4280,7 @@ pub fn block_beside(case: &str) -> Option<&str> {
 type BlockForm = fn(Value, &[usize]) -> Value;
 
 /// What ends the name of such a case, and its drafter's form.
-const BLOCK_FORMS: [(&str, BlockForm); 3] = [("+block", plain_block), ("+block-mean", mean_block), ("+spark", spark_block)];
+const BLOCK_FORMS: [(&str, BlockForm); 4] = [("+block", plain_block), ("+block-mean", mean_block), ("+spark", spark_block), ("+wide", wide_block)];
 
 /// The model of a case `CASE+block` in `dir` with the block draft model beside it guessing `k` tokens a round, by the loader that a user's start takes (`split::one_gpu`).
 fn load_beside(dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
@@ -11545,7 +11555,7 @@ pub(crate) fn draft_model(case: &str, dir: &Path) -> Result<()> {
 
 /// The cases of `draft_model`, in words.
 const DRAFT_CASES: &str =
-    "qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4, and with a block draft model dense, muse-glimmer, CASE+block and CASE+spark (the model of the case CASE)";
+    "qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4, and with a block draft model dense, muse-glimmer, CASE+block, CASE+spark and CASE+wide (the model of the case CASE)";
 
 /// The model of a draft head's case in `dir` drafting with its head `k` tokens a round, by its family's loader.
 pub(crate) fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
