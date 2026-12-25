@@ -67,6 +67,9 @@ fn a_steps_buffers_are_counted_as_they_were_measured() {
         assert!((held..held + (512 << 20)).contains(&all), "{name}, {users} users of {ctx} tokens, guesses {lookup}: {all} counted, {held} held");
         // (the plan holds the larger of its path's figure and the count, so a small model's plan stays what it was)
         assert_eq!(work_with(LOSSY_WORK, steps, users, lookup, ctx, false), counted.max(LOSSY_WORK), "{name}");
+        // (a server's blocks go to the computer's memory through 176 MiB of the GPU's at most, which none of these runs had)
+        assert_eq!(steps.clone().of_server(true).bytes(users, lookup, ctx, false), counted + (176 << 20), "{name}");
+        assert_eq!(steps.clone().of_server(false).bytes(users, lookup, ctx, false), counted, "{name}");
     }
 }
 
@@ -631,8 +634,8 @@ fn a_tower_is_planned_and_an_image_keys_its_prompts_blocks() {
 }
 
 /// Where nobody named a context, the head and its places take their room before the context grows over the GPU: every user keeps 8,192 tokens at the least, and where that leaves the head no place
-/// for each user the plan is the one without it. With experts one place a user comes first, and more only of what the contexts leave. A context that was named is held first, and the plan says
-/// which one makes room for the head.
+/// for each user the plan is the one without it. With experts one place a user comes first, and more only of what the contexts leave; guesses that ride beside held rows come first all of them. A
+/// context that was named is held first, and the plan says which one makes room for the head.
 #[test]
 fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
     let all: serde_json::Value = serde_json::from_str(&fixture("qwen35_configs.json")).unwrap();
@@ -644,13 +647,18 @@ fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
     let places = |p: &LoadPlan| p.head.held().map_or(0, |h| h.places);
     for experts in [false, true] {
         let h = sizing::HeadOf { experts, ..h.clone() };
-        let first = if experts { users } else { head_places(users).min(users * HEAD_FIRST) };
+        let most = h.room.places(users);
+        let own = if experts { users } else { most.min(users * HEAD_FIRST) };
+        // (a guess beside held rows takes no states)
+        let beside = |p: &LoadPlan| p.head.held().is_some_and(|x| x.place == 0);
         let named = |free: u64, ctx: usize| sizing::one_gpu(&n, free, Some(ctx), "g").map(|p| sizing::head_first(p, &n, &h, lv.state, true)).ok();
-        let mut seen = [0; 4];
+        let (mut seen, mut rows) = ([0; 4], 0);
         for free in (60..=200u64).map(|x| x << 28) {
             let Ok(p) = sizing::one_gpu(&n, free, None, "g") else { continue };
             let w = sizing::head_first(p.clone(), &n, &h, lv.state, false);
             assert!(w.gpu_total() <= free && w.context <= p.context && w.users == users, "{free}: {w:?}");
+            let first = if beside(&w) { most } else { own };
+            rows += (beside(&w) && places(&w) == most) as usize;
             match w.head.held().map(|x| x.instead_of) {
                 // (left out: no context of 8,192 tokens has a place for each user beside it)
                 None => {
@@ -664,7 +672,7 @@ fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
                     assert!(places(&w) >= first || places(&named(free, PREFERRED_CTX).unwrap()) == places(&w), "{free}: {w:?}");
                     assert!(places(&named(free, w.context + n.grain.max(n.page)).unwrap()) < places(&w).min(first), "{free}: {w:?}");
                     assert!(w.text().contains(&format!("each user has {} tokens and not {without}", w.context)), "{}", w.text());
-                    seen[1] += (places(&w) < first) as usize;
+                    seen[1] += (!beside(&w) && places(&w) < first) as usize;
                     // (the context without the head, named: held first, and the head is left out or has what is left; the plan says which one makes room for it)
                     let held = named(free, without).unwrap();
                     assert!(held.context == without && places(&held) < places(&w), "{free}: {held:?}");
@@ -675,13 +683,21 @@ fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
                     }
                 }
                 Some(None) => {
-                    assert!(w.context == p.context && (first..=head_places(users)).contains(&places(&w)), "{free}: {w:?}");
+                    assert!(w.context == p.context && (first..=most).contains(&places(&w)), "{free}: {w:?}");
                     seen[3] += 1;
                 }
             }
         }
+        // (by finer steps, from the last GPU whose context gives way: where every user's context fits with some of the guesses beside held rows, the context gives way to the others too)
+        let gives = |free: u64| {
+            let p = sizing::one_gpu(&n, free, None, "g").unwrap();
+            (sizing::head_first(p.clone(), &n, &h, lv.state, false), named(free, p.context).unwrap())
+        };
+        let last = (60..=200u64).map(|x| x << 28).rfind(|&free| gives(free).0.head.held().is_some_and(|x| x.instead_of.is_some())).unwrap();
+        let some = (0..=64u64).map(|x| gives(last + (x << 22))).inspect(|(w, _)| assert!(!beside(w) || places(w) == most, "{w:?}"));
+        assert!(some.filter(|(_, held)| beside(held) && (own..most).contains(&places(held))).count() > 0, "experts {experts}, from {last} bytes");
         // (one place a user is the fewest a head is loaded with: where no more come first there is no plan between)
-        assert!(seen[0] > 0 && (seen[1] > 0) == (first > users) && seen[2] > 0 && seen[3] > 0, "experts {experts}: {seen:?}");
+        assert!(seen[0] > 0 && (seen[1] > 0) == (own > users) && seen[2] > 0 && seen[3] > 0 && rows > 0, "experts {experts}: {seen:?}, {rows}");
     }
     // (the whole way, of a machine: the level is the one chosen without the head, and `--no-draft` keeps the context)
     let dir = model_dir("headfirst", "Qwen3.8-27B", &text);
@@ -694,23 +710,27 @@ fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
         let (with, without) =
             [vec![], vec!["--no-draft"]].map(|x| plan(&[&["serve", &format!("{m}:wren"), "--machine", machine, "--users", "4"][..], &x].concat())).into();
         let head = with.head.held().unwrap_or_else(|| panic!("{machine}: {}", with.text()));
-        assert!(
-            head.places >= users && with.context >= PREFERRED_CTX && head.instead_of.unwrap_or(with.context) == without.context,
-            "{machine}: {}",
-            with.text()
-        );
+        assert!(head.places >= users && with.context >= PREFERRED_CTX, "{machine}: {}", with.text());
+        // (the context it says every user has without the head is that of a server that guesses by prompt lookup, whose steps take more room than those of one that guesses nothing)
+        let (other, token) = (head.instead_of.unwrap_or(with.context), users as u64 * n.per_token);
+        let fewer = without.context.checked_sub(other).unwrap_or_else(|| panic!("{machine}: {}", with.text())) as u64 * token;
+        assert!(fewer <= with.work - without.work + n.grain.max(n.page) as u64 * token, "{machine}: {}, and {}", with.text(), without.text());
+        assert!(head.instead_of.is_some() || fewer == 0, "{machine}: {}", with.text());
+        // (its guesses ride beside held rows, and a card the model just fits gives up tokens of context that nobody asked for, not guesses)
+        assert_eq!((head.place, head.places), (0, h.room.places(users)), "{machine}: {}", with.text());
     }
 }
 
 /// A server's plan of a model with a draft head of its own loads the head only where nothing is given up for it: the pools hold as many whole contexts as without it, for as many users. The places for
-/// the states after a guess are of what those contexts leave, more on a larger GPU, up to `head_places`; a GPU with no room for one keeps the plan it had, and the plan says why.
+/// the states after a guess are of what those contexts leave, more on a larger GPU, up to as many as can ride in a step, and past one a user no more than an eighth of the room for conversations; a GPU with no room for one keeps the plan it had, and the plan says why.
 #[test]
 fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     let all: serde_json::Value = serde_json::from_str(&fixture("qwen35_configs.json")).unwrap();
     let text = all["Qwen/Qwen3.8-27B"].to_string();
-    let (level, users, ctx, most) = (crate::weights::Layout::Int4H, 6usize, 8192usize, head_places(6));
+    let (level, users, ctx) = (crate::weights::Layout::Int4H, 6usize, 8192usize);
     let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", level, &mc(&text), None, None, Some(ctx)).unwrap();
     let h = lv.head.clone().expect("a model with a head").expect("its bytes");
+    let most = h.room.places(users);
     // (one layer of the model's 64, and the product of its front)
     assert!((lv.weights / 80..lv.weights / 50).contains(&h.weights), "{h:?} beside {}", lv.weights);
     let n = lv.needs(level, users, false, true, 0);
@@ -719,37 +739,46 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
         let places = p.head.held().map_or(0, |h| h.places as u64 * h.place) + p.notes;
         ((p.kv - places - users as u64 * n.per_user - n.once.at(ctx)) / (ctx as u64 * per)).min(users as u64)
     };
-    let (mut seen, mut before) = ([0; 2], 0);
-    for free in (30..=160u64).map(|x| x << 29) {
-        let Ok(p) = sizing::one_gpu(&n, free, Some(ctx), "g") else { continue };
-        let w = sizing::with_head(p.clone(), &n, &h, lv.state);
-        // (experts take as much time a row whatever the step's rows: a place for every user, or no head)
-        let all = sizing::with_head(p.clone(), &n, &sizing::HeadOf { experts: true, ..h.clone() }, lv.state);
-        assert!(
-            all.head.held().is_none_or(|x| x.places >= users) && (all.head.held().is_some() || w.head.held().is_none_or(|x| x.places < users)),
-            "{free}: {:?} and {:?}",
-            all.head,
-            w.head
-        );
-        assert_eq!((w.context, w.users, w.weights), (p.context, p.users, p.weights));
-        match &w.head {
-            Head::Held(x) => {
-                assert!(w.gpu_total() <= free, "{free}: {w:?}");
-                assert!(whole(&w, n.per_token + h.per_token) >= whole(&p, n.per_token), "{free}: {p:?} and with its head {w:?}");
-                assert!((1..=most).contains(&x.places) && x.places >= before, "{free}: {x:?} after {before} places");
-                (before, seen[0]) = (x.places, seen[0] + 1);
+    // (its states held in rings beside its sequences', which take the same room whatever is guessed; and as a model whose places are copies of its states)
+    for (h, rings) in [(h.clone(), true), (sizing::HeadOf { held: 0, ..h.clone() }, false)] {
+        let (mut seen, mut before) = ([0; 3], 0);
+        for free in (30..=160u64).map(|x| x << 29) {
+            let Ok(p) = sizing::one_gpu(&n, free, Some(ctx), "g") else { continue };
+            let w = sizing::with_head(p.clone(), &n, &h, lv.state);
+            // (experts take as much time a row whatever the step's rows: a place for every user, or no head)
+            let all = sizing::with_head(p.clone(), &n, &sizing::HeadOf { experts: true, ..h.clone() }, lv.state);
+            assert!(
+                all.head.held().is_none_or(|x| x.places >= users) && (all.head.held().is_some() || w.head.held().is_none_or(|x| x.places < users)),
+                "{free}: {:?} and {:?}",
+                all.head,
+                w.head
+            );
+            assert_eq!((w.context, w.users, w.weights), (p.context, p.users, p.weights));
+            match &w.head {
+                Head::Held(x) => {
+                    assert!(w.gpu_total() <= free, "{free}: {w:?}");
+                    assert!(whole(&w, n.per_token + h.per_token) >= whole(&p, n.per_token), "{free}: {p:?} and with its head {w:?}");
+                    assert!((1..=most).contains(&x.places) && x.places >= before, "{free}: {x:?} after {before} places");
+                    // (past one a user the places take an eighth of the GPU's room for conversations at most, whatever the contexts leave)
+                    let room = free - (w.weights + w.draft + w.work + w.reserve + x.bytes);
+                    assert!(x.places <= users || x.places as u64 * x.place <= room / 8, "{free}: {x:?} of {room} bytes");
+                    seen[2] += (x.places < most && lv.state <= free - w.gpu_total()) as usize;
+                    (before, seen[0]) = (x.places, seen[0] + 1);
+                }
+                Head::Left(why) => {
+                    assert!(LoadPlan { head: Head::None, ..w.clone() } == p && why.contains("more than the GPU has"), "{free}: {w:?}");
+                    assert_eq!(before, 0, "{free}: left out where a smaller GPU loads it");
+                    seen[1] += 1;
+                }
+                Head::None => panic!("{free}: nothing said of the head"),
             }
-            Head::Left(why) => {
-                assert!(LoadPlan { head: Head::None, ..w.clone() } == p && why.contains("more than the GPU has"), "{free}: {w:?}");
-                assert_eq!(before, 0, "{free}: left out where a smaller GPU loads it");
-                seen[1] += 1;
-            }
-            Head::None => panic!("{free}: nothing said of the head"),
         }
+        assert!(seen[0] > 0 && seen[1] > 0 && (seen[2] > 0) == !rings && before == most, "{seen:?}, {before} places on the largest, rings {rings}");
     }
-    assert!(seen[0] > 0 && seen[1] > 0 && before == most, "{seen:?}, {before} places on the largest");
-    // (many users have one place each, few of them several)
-    assert_eq!([1, 4, 8, 12, 16, 48].map(head_places), [HEAD_GUESSES, 4 * HEAD_GUESSES, 16, 16, 16, 48]);
+    // (every guess of as many sequences as a step has rows for: all of them of few users, some of many)
+    assert_eq!([1, 4, 8, 12, 16, 48, 64].map(|u| head_places(u, 64)), [3, 12, 24, 36, 48, 48, 48]);
+    assert_eq!([1, 4, 8, 12, 16, 48].map(|u| head_places(u, 48)), [3, 12, 24, 36, 36, 36]);
+    assert_eq!([1, 4, 8, 48].map(|u| head_places(u, 16)), [3, 12, 12, 12]);
     // (`--no-draft` leaves it out, and `run`, whose one reply the scheduler does not hold, is planned as it was)
     let off = sizing::level_of(&args(&["serve", "q", "--no-draft"]), "q", "q", level, &mc(&text), None, None, Some(ctx)).unwrap();
     assert!(off.head.is_none());
@@ -822,9 +851,15 @@ fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
         let f = planned(&args(&[&["fit", model, "--machine", machine], more].concat())).unwrap_or_else(|e| panic!("{model} on {machine}: {e:?}"));
         f.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{model} on {machine}: no plan"))
     };
-    let room = crate::dynamic::guess_room(&sizing::lowered("Qwen3.8-27B", &mc(&text), 32_768).unwrap());
+    let low = sizing::lowered("Qwen3.8-27B", &mc(&text), 32_768).unwrap();
+    let (room, steps) = (crate::dynamic::guess_room(&low), crate::dynamic::StepRoom::of(&low, LOSSY_CHUNK).of_server(true));
     // (its states' copy, 153,944,064 bytes, and the rows they are run again from)
     assert!(room > 153_944_064 && room < 180 << 20, "{room}");
+    // (the steps' count with guesses, the memory a server's blocks leave through among it, may come to more than the measured work, which the plan without guesses has: that much more is the steps')
+    let more = |users: usize, ctx: usize| {
+        let work = |guessed: bool| work_with(LOSSY_WORK, &steps, users, guessed, ctx, false);
+        work(true) - work(false)
+    };
     let wren = format!("{q27}:wren");
     // (the same model released without its draft head: the replies are guessed from their own text)
     let headless = model_dir("guess-room-headless", "Qwen3.8-27B", &text.replace("\"mtp_num_hidden_layers\":1", "\"mtp_num_hidden_layers\":0"));
@@ -835,17 +870,19 @@ fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
     let mut with = Vec::new();
     for users in ["1", "4", "16"] {
         let (g, p) = (load(&alone, "h100", &["--users", users]), load(&alone, "h100", &["--users", users, "--no-draft"]));
-        assert_eq!((&g.head, g.guesses, p.guesses, g.work - p.work), (&Head::None, room, 0, room), "{users} users");
+        let n = users.parse::<usize>().unwrap();
+        assert_eq!((&g.head, g.guesses, p.guesses, g.work - p.work), (&Head::None, room, 0, room + more(n, g.context)), "{users} users");
         // (several users have notes beside their states, which take room of their own: with guesses in the steps those of the guessed rows too, 16 rows a user in place of 9)
         assert_eq!((g.users, g.context, g.kv - g.notes), (p.users, p.context, p.kv - p.notes), "{users} users: the card has the room beside them");
         assert_eq!((g.notes * 9, p.notes > 0), (p.notes * 16, users != "1"), "{users} users");
-        with.push(g.work);
+        with.push(g.work - more(n, g.context));
         // (its own draft head follows the sequences: a guess not kept is left with the place its states are in, or, where several sequences' rows are held beside their states, with the
         // sequence's length, so the plan has places or the rows' room and no room for a round. Never both)
         let (h, p) = (load(&wren, "h100", &["--users", users]), load(&wren, "h100", &["--users", users, "--no-draft"]));
         let head = h.head.held().unwrap_or_else(|| panic!("{users} users: {}", h.text()));
-        let (n, state) = (users.parse::<u64>().unwrap(), 153_944_064);
-        assert_eq!((h.guesses, h.work, p.guesses, head.place), (0, p.work, 0, if n == 1 { state } else { 0 }), "{users} users");
+        assert_eq!((h.guesses, h.work, p.guesses), (0, p.work + more(n, h.context), 0), "{users} users");
+        let (n, state) = (n as u64, 153_944_064);
+        assert_eq!(head.place, if n == 1 { state } else { 0 }, "{users} users");
         assert_eq!(h.notes, g.notes, "{users} users: the same rows held, whoever guesses: {head:?}");
         assert!(h.notes < head.places as u64 * state / 2, "{users} users: the held rows take less than the places: {head:?}");
         assert!(head.places > 0 && h.gpu_total() <= h.free, "{users} users: {h:?}");
@@ -863,7 +900,9 @@ fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
     for (g, p) in left {
         match &g.head {
             Head::Held(_) => assert_eq!(g.guesses, 0),
-            Head::Left(_) => assert!(g.guesses == room && g.work - p.work == room && g.context == p.context && g.gpu_total() <= g.free, "{g:?}"),
+            Head::Left(_) => {
+                assert!(g.guesses == room && g.work - p.work == room + more(1, g.context) && g.context == p.context && g.gpu_total() <= g.free, "{g:?}")
+            }
             Head::None => panic!("nothing said of the head: {g:?}"),
         }
         seen[g.head.held().is_some() as usize] += 1;
@@ -896,4 +935,60 @@ fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
     let short = load(m35, "rtx4090", &["--context", "8192"]);
     assert_eq!((short.guesses, short.reserve), (g.guesses, p.reserve));
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// The guesses a step has room for past one a user take only memory that no conversation uses: with them a plan has the context, the users, the prompt chunk and the pools' bytes for keys and values (in
+/// which finished conversations stay too) that it has with one a user, and the head where that has it. A context that nobody named is alone in giving way, to guesses that ride beside held rows, and by
+/// no more than their part of a step's buffers. For models with places for the states after a guess and with rows held beside them, on GPUs of 16, 24 and 48 GB, with a context that was named and with
+/// none.
+#[test]
+fn guesses_past_one_a_user_take_nothing_from_the_conversations() {
+    use crate::weights::Layout::{Int4, Int5, Int6};
+    let all: serde_json::Value = serde_json::from_str(&fixture("qwen35_configs.json")).unwrap();
+    let models = [
+        ("Nemotron-3.5-Lightning", recorded_release("NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16").0),
+        ("Qwen3.8-27B", all["Qwen/Qwen3.8-27B"].to_string()),
+        ("Qwen4-35B-A3B", recorded_release("Qwen4-35B-A3B").0),
+    ];
+    for (name, text) in &models {
+        // (by the GPU: plans with a head, those with more than one guess a user, and those whose pools hold fewer whole contexts than users)
+        let (mut seen, mut shorter) = ([[0; 3]; 3], 0);
+        for (level, asked, users) in
+            [Int4, Int5, Int6].into_iter().flat_map(|l| [None, Some(8192), Some(65536)].into_iter().flat_map(move |c| [4usize, 8, 16].map(|u| (l, c, u))))
+        {
+            let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", level, &mc(text), None, None, asked).unwrap_or_else(|r| panic!("{name}: {}", r.what));
+            let h = lv.head.clone().expect("a model with a head").expect("its bytes");
+            let rows = (1..=64).find(|&r| head_places(users, r) == users).expect("the rows of a step with one guess a user");
+            let one = sizing::HeadOf { room: h.room.of_rows(rows), ..h.clone() };
+            let n = lv.needs(level, users, false, true, 0);
+            for (gpu, free) in [(0, 56..=64u64), (1, 84..=96), (2, 168..=184)].into_iter().flat_map(|(g, r)| r.map(move |q| (g, q << 28))) {
+                let Ok(p) = sizing::one_gpu(&n, free, asked, "g") else { continue };
+                let of = |h: &sizing::HeadOf| sizing::head_first(p.clone(), &n, h, lv.state, asked.is_some());
+                let (w, w1) = (of(&h), of(&one));
+                let pools = |p: &LoadPlan| p.kv - p.notes - p.head.held().map_or(0, |x| x.places as u64 * x.place);
+                let says = |p: &LoadPlan| (p.context, p.users, p.chunk, pools(p), p.notes, p.head.held().map(|x| (x.place, x.instead_of)));
+                let said = format!("{name} at {level:?}, {users} users, a context of {asked:?}, {free} bytes free: {w:?} and {w1:?}");
+                let beside = |p: &LoadPlan| p.head.held().is_some_and(|x| x.place == 0);
+                if asked.is_none() && beside(&w) && beside(&w1) && w.context < w1.context {
+                    // (all of them come first where they ride beside held rows, for they take no states: the context nobody named is shorter by their part of a step's buffers, and by no more)
+                    let part = w.head.held().zip(w1.head.held()).map_or(0, |(x, x1)| x.bytes - x1.bytes);
+                    let token = users as u64 * (n.per_token + h.per_token);
+                    assert!(w.context >= PREFERRED_CTX && (w1.context - w.context) as u64 * token <= part + n.grain.max(n.page) as u64 * token, "{said}");
+                    assert_eq!((w.users, w.chunk, w.notes), (w1.users, w1.chunk, w1.notes), "{said}");
+                    shorter += 1;
+                } else {
+                    assert_eq!(says(&w), says(&w1), "{said}");
+                }
+                assert!(w.gpu_total() <= free, "{name}: {w:?}");
+                if let (Some(x), Some(x1)) = (w.head.held(), w1.head.held()) {
+                    assert!(x.places >= x1.places && x1.places <= users && x.places <= h.room.places(users), "{name}: {x:?} and {x1:?}");
+                    let fewer = pools(&w) < n.kv_shared(users as u64, w.context) + (users as u64 - 1) * w.context as u64 * n.per_token;
+                    seen[gpu].iter_mut().zip([true, x.places > users, fewer]).for_each(|(n, x)| *n += x as usize);
+                    assert!(!fewer || x.places <= users, "{name}: {x:?} where the users share the pools");
+                }
+            }
+        }
+        println!("{name}: on 16, 24 and 48 GB, plans with a head, with more than one guess a user, with fewer whole contexts than users: {seen:?}; {shorter} of a shorter context");
+        assert!(seen[2][0] > 0 && seen[2][1] > 0, "{name}: {seen:?}");
+    }
 }

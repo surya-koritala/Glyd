@@ -712,12 +712,6 @@ impl HeadWorth {
     pub fn known(ns: f32) -> HeadWorth {
         HeadWorth { plain: [Plain { time: ns, trials: 9, ..Plain::default() }; LADDER.len()], ..HeadWorth::default() }
     }
-
-    /// A trial is asked for at the next round of any size, with nothing measured before.
-    #[cfg(test)]
-    pub fn due(&mut self) {
-        *self = HeadWorth { asked: 1, ..HeadWorth::default() };
-    }
 }
 
 /// How many guesses each sequence of a step has a draft head make and run in the next one, by what each is expected to add (`Kept::gains`): those that make the most tokens in the time of the step
@@ -1009,35 +1003,45 @@ mod tests {
 
     /// Two models' recorded runs: the time in ms of a step by its rows (the head's first pass queued behind it), of a step without the head, of a pass of the head after its first, and how often a guess was
     /// kept of the steps that kept those before it; `read`: a round whose rows the head reads and guesses nothing from, in the time of one without the head.
+    /// Steps of 64 rows were not recorded: they are given as much more than 48 as those take more than 32.
     struct Recorded {
-        guessed: [(usize, f32); 7],
+        guessed: [(usize, f32); 8],
         plain: [(usize, f32); 4],
         read: f32,
         second: f32,
         kept: [f32; 3],
+        /// The most rows of a step with guesses.
+        rows: usize,
     }
 
     const RECORDED: [Recorded; 2] = [
         // (a dense model of 27B at four bits)
         Recorded {
-            guessed: [(2, 24.35), (4, 24.8), (8, 26.3), (16, 29.0), (24, 33.2), (32, 38.5), (48, 44.6)],
+            guessed: [(2, 24.35), (4, 24.8), (8, 26.3), (16, 29.0), (24, 33.2), (32, 38.5), (48, 44.6), (64, 50.7)],
             plain: [(1, 22.1), (4, 24.0), (8, 25.7), (16, 30.0)],
             read: 1.02,
             second: 1.5,
             kept: [0.791, 0.712, 0.72],
+            rows: 48,
         },
         // (a mixture of experts of 30B at four bits)
         Recorded {
-            guessed: [(2, 5.61), (4, 6.89), (8, 9.24), (16, 11.8), (24, 14.2), (32, 15.2), (48, 20.2)],
+            guessed: [(2, 5.61), (4, 6.89), (8, 9.24), (16, 11.8), (24, 14.2), (32, 15.2), (48, 20.2), (64, 25.2)],
             plain: [(1, 4.25), (4, 6.54), (8, 8.24), (16, 10.19)],
             read: 1.18,
             second: 0.8,
             kept: [0.753, 0.716, 0.70],
+            rows: 64,
         },
     ];
 
+    /// The guesses a step of `users` sequences takes: `head_places`, in steps of up to the model's `rows`.
+    fn places(m: &Recorded, users: usize) -> usize {
+        head_places(users, m.rows)
+    }
+
     /// The tokens a ms of `rounds` rounds of `users` users as `m` was recorded, the first guess of a sequence kept `kept` as often as recorded: with `fixed` guesses each or, with none, as the scheduler
-    /// runs a draft head (at most `HEAD_GUESSES` guesses, no more in all than `head_places`), from what it has seen so far as `Sched::heads_ask` and `Sched::weigh` do. A user's reply is of 256 tokens and the next one's follows it; the first ones end
+    /// runs a draft head (at most `HEAD_GUESSES` guesses, no more in all than `places`), from what it has seen so far as `Sched::heads_ask` and `Sched::weigh` do. A user's reply is of 256 tokens and the next one's follows it; the first ones end
     /// at different times.
     /// `host`: the ms the host takes between a step's landing and the next one's launch, which a plain step launched ahead hides where that pays (`Ahead::pays`) and a round of the head's does not.
     /// `clock`: the GPU's clock falls under load as recorded of the second model: every 3 seconds a pause, after which a step takes two thirds of its time, and all of it 0.3 seconds later.
@@ -1082,7 +1086,7 @@ mod tests {
                     Some(k) => vec![k; users],
                     None => {
                         let gains: Vec<Vec<f32>> = of.iter().map(|u| u.own.gains(&all, if u.followed { HEAD_GUESSES } else { 0 })).collect();
-                        ahead(&gains, head_places(users), |rows, depth| heads.host() + pace.of(rows) + heads.of(depth, pace.of(users)))
+                        ahead(&gains, places(m, users), |rows, depth| heads.host() + pace.of(rows) + heads.of(depth, pace.of(users)))
                     }
                 };
                 let (rows, depth) = (users + asks.iter().sum::<usize>(), asks.iter().copied().max().unwrap_or(0));
@@ -1126,7 +1130,7 @@ mod tests {
         (0..runs).map(|s| rate(m, users, fixed, kept, tokens, meets, 1 + 977 * s)).sum::<f32>() / runs as f32
     }
 
-    /// As many guesses as pay are never more than two parts in a hundred behind the best number of guesses for every sequence that the places hold (`head_places`), chosen beforehand: on the recorded
+    /// As many guesses as pay are never more than two parts in a hundred behind the best number of guesses for every sequence that the places hold (`places`), chosen beforehand: on the recorded
     /// keep rates and times of two models at 1, 4, 8 and 16 sequences, the steps in which the choice is learnt, and those that time a plain step, among them, with the GPU's clock steady and with one that falls under load.
     #[test]
     fn as_many_guesses_as_pay_are_as_good_as_the_best_number_known_beforehand() {
@@ -1134,7 +1138,7 @@ mod tests {
         for (i, m) in RECORDED.iter().enumerate() {
             for (users, clock) in [1, 4, 8, 16].into_iter().flat_map(|u| [(u, false), (u, true)]) {
                 let mean = |fixed: Option<usize>| mean_rate(m, users, fixed, m.kept[0], (1200, 192 / users as u64), (clock, 0.0));
-                let known: Vec<f32> = (0..=HEAD_GUESSES).filter(|k| k * users <= head_places(users)).map(|k| mean(Some(k))).collect();
+                let known: Vec<f32> = (0..=HEAD_GUESSES).filter(|k| k * users <= places(m, users)).map(|k| mean(Some(k))).collect();
                 let (best, own) = (known.iter().copied().fold(0.0, f32::max), mean(None));
                 println!("model {i}, {users} users, a falling clock {clock}: {:.3} of the best of {known:?}", own / best);
                 if own < 0.98 * best {
@@ -1153,7 +1157,7 @@ mod tests {
         for (i, m) in RECORDED.iter().enumerate() {
             for (users, (tokens, least)) in [1, 4, 8, 16].into_iter().flat_map(|u| [(u, (128, 0.95)), (u, (512, 0.98))]) {
                 let mean = |fixed: Option<usize>| mean_rate(m, users, fixed, m.kept[0], (tokens, 400), (false, 0.0));
-                let best = (0..=HEAD_GUESSES).filter(|k| k * users <= head_places(users)).map(|k| mean(Some(k))).fold(0.0, f32::max);
+                let best = (0..=HEAD_GUESSES).filter(|k| k * users <= places(m, users)).map(|k| mean(Some(k))).fold(0.0, f32::max);
                 let own = mean(None) / best;
                 println!("model {i}, {users} users, the first {tokens} tokens: {own:.3} of the best");
                 if own < least {
@@ -1197,6 +1201,25 @@ mod tests {
         assert!(w.plain(16, &p).is_some_and(|t| (t / w.plain(8, &p).unwrap() - 1.0).abs() < 0.02), "{:?} against {:?}", w.plain(16, &p), w.plain(8, &p));
     }
 
+    /// Room for more guesses than pay costs next to nothing: 16 users of the model with experts make the most tokens with one guess each, and with rows for three each, whose numbers have to be tried to
+    /// know it, the tokens a ms are within one part in two hundred of those with rows for one each.
+    #[test]
+    fn room_for_more_guesses_than_pay_costs_next_to_nothing() {
+        let (all, users) = (&RECORDED[1], 16);
+        // (the rows of a step that give so many users one guess each)
+        let rows = (1..=64).find(|&r| head_places(users, r) == users).unwrap();
+        let one = &Recorded { rows, ..RECORDED[1] };
+        assert_eq!((places(all, users), places(one, users)), (3 * users, users));
+        for (clock, host) in [(false, 0.0), (true, 0.0), (false, 1.0)] {
+            let mean = |m: &Recorded, fixed: Option<usize>| mean_rate(m, users, fixed, m.kept[0], (3000, 48), (clock, host));
+            let known: Vec<f32> = (0..=HEAD_GUESSES).map(|k| mean(all, Some(k))).collect();
+            let (more, few) = (mean(all, None), mean(one, None));
+            println!("a falling clock {clock}, {host} ms of the host: {known:?} with none to three each; as many as pay: {more} with rows for three each, {few} for one: {:.4}", more / few);
+            assert!(known.iter().all(|&x| x <= known[1]), "one guess each is the best number: {known:?}");
+            assert!(more >= 0.995 * few, "{more} with rows for three guesses each, {few} for one");
+        }
+    }
+
     /// A draft head costs next to nothing where its guesses are of no use: with a first guess kept 0, 20, 40 or 60 times in a hundred, replies of 10,000 tokens in all come no more than one part in a
     /// hundred slower, and the first 2,400 of them, in which the head is tried twice, no more than one and a half, than with plain steps launched ahead of each other, as recorded of the same two models with no head, for 1, 4, 8 and 16 users, with the GPU's clock steady and with one that falls under load.
     #[test]
@@ -1228,8 +1251,9 @@ mod tests {
         let cases = RECORDED.iter().enumerate().flat_map(|(i, m)| [1, 4, 8, 16].map(|u| (i, u, m.kept[0]))).chain([(0, 1, 0.25)]);
         for (i, users, kept) in cases {
             for host in [0.0, 0.3, 1.0] {
-                let mean = |fixed: Option<usize>| mean_rate(&RECORDED[i], users, fixed, kept, (1200, 480 / users as u64), (false, host));
-                let best = (0..=HEAD_GUESSES).filter(|k| k * users <= head_places(users)).map(|k| mean(Some(k))).fold(0.0, f32::max);
+                let m = &RECORDED[i];
+                let mean = |fixed: Option<usize>| mean_rate(m, users, fixed, kept, (1200, 480 / users as u64), (false, host));
+                let best = (0..=HEAD_GUESSES).filter(|k| k * users <= places(m, users)).map(|k| mean(Some(k))).fold(0.0, f32::max);
                 let own = mean(None) / best;
                 println!("model {i}, {users} users, {kept} kept, the host {host} ms: {own:.3} of the best");
                 if own < 0.98 {
