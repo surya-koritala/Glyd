@@ -35,7 +35,7 @@ pub(crate) const ROWS_MOST: usize = ROWS[2];
 const CLASSES: &[((i32, i32), i32, usize)] = &[((9, 0), 114, ROWS_MOST)];
 
 /// The most rows of a pass whose mixes run by parts on a GPU of the class `cc` with `sms` processors (`CLASSES`); 0: none do.
-fn rows_of(cc: (i32, i32), sms: i32) -> usize {
+pub(crate) fn rows_of(cc: (i32, i32), sms: i32) -> usize {
     CLASSES.iter().find(|&&(class, fewest, _)| class == cc && sms >= fewest).map_or(0, |c| c.2)
 }
 

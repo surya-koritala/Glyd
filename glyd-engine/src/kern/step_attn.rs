@@ -22,7 +22,7 @@ const FEWEST_HEADS: i32 = 4;
 const CLASSES: &[((i32, i32), i32)] = &[((9, 0), 114)];
 
 /// Whether a GPU of the class `cc` with `sms` processors takes it (`CLASSES`).
-fn class_takes(cc: (i32, i32), sms: i32) -> bool {
+pub(crate) fn class_takes(cc: (i32, i32), sms: i32) -> bool {
     CLASSES.iter().any(|&(class, fewest)| class == cc && sms >= fewest)
 }
 

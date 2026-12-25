@@ -107,6 +107,8 @@ mod swap;
 pub mod tables;
 pub mod tp;
 pub mod tp_cache;
+#[cfg(test)]
+mod whole_hopper;
 
 use self::choice::{Ask, Way};
 use self::logit_rows::LogitRows;

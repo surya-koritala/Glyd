@@ -1487,7 +1487,7 @@ pub(crate) fn longer_pass(d: &super::ModelDesc, moe: &[ExpertRow], chunk: usize,
 
 /// Whether prompts share a pass by what it costs (`ModelStep::pass_fixed`) on a GPU of this compute capability and so many processors: a whole Hopper GPU. The other classes were not measured, and
 /// their recorded replies are of passes shared by `prefill_shared`.
-fn shares_by_cost(cc: (i32, i32), sms: i32) -> bool {
+pub(super) fn shares_by_cost(cc: (i32, i32), sms: i32) -> bool {
     cc == (9, 0) && sms >= 114
 }
 

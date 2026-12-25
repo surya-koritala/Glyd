@@ -91,7 +91,7 @@ const WHOLE: i64 = 114;
 /// H200 or a GH200, which take the same kernels; a slice of one, not measured either, keeps the products it had. 128 experts of 2688 by 1856 without a gate, 6 a row, are the faster by them from 256 rows on, about
 /// even at 128 and the slower below; experts with a gate, 256 of 2048 by 512, 8 a row, are the faster than the step products from 64 rows and than their one launch (`experts_core`) from about 256. One count for
 /// both shapes and a constant, not worked out from a GPU's processors, of which one number was measured; a step of replies alone keeps the bits it has.
-fn rows_of(code: i64, sms: i64) -> Option<usize> {
+pub(crate) fn rows_of(code: i64, sms: i64) -> Option<usize> {
     (crate::fold::generation(code) == crate::fold::HOPPER && sms >= WHOLE).then_some(256)
 }
 
@@ -102,7 +102,7 @@ fn asked() -> bool {
 
 /// Whether a pass of `t` rows takes the products made for many rows on Hopper, by the rows from which its GPU does (`rows_of`): `may`, whether the pass may give a row other bits by how many rows come beside it
 /// (`MoeScratch::may_tile`; an embedding's may not, whatever the setting for replies), or a check asks for them (`asked`); and never where replies are to be exact.
-fn takes(from: Option<usize>, t: usize, may: bool, asked: bool, exact: bool) -> bool {
+pub(crate) fn takes(from: Option<usize>, t: usize, may: bool, asked: bool, exact: bool) -> bool {
     from.is_some_and(|from| t >= from) && (may || asked) && !exact
 }
 

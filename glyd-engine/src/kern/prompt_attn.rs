@@ -51,7 +51,7 @@ pub(crate) struct PromptTiles {
 /// rounded to bf16. They are kept in 32 bits since, and single rows are as often far from the exact sums in the kernels before as in this one. A generation where no reading was made keeps the kernels before.
 /// And the time, which is a class's own: the L4 and GeForce, whose processors and memory are other than those it was timed on, keep them until it is timed there, and so does a Hopper GPU of fewer than
 /// `HOPPER_SMS` processors.
-fn tiles_on(code: i64, sms: i32) -> bool {
+pub(crate) fn tiles_on(code: i64, sms: i32) -> bool {
     use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4};
     match generation(code) {
         ADA => ![ADA + L4, ADA + GEFORCE].contains(&code),
@@ -62,7 +62,7 @@ fn tiles_on(code: i64, sms: i32) -> bool {
 
 /// Whether an exact reply keeps the kernels before on a GPU of this code that takes the tiles: on Hopper, so that its bits stay what they were. On Ada those held exact by a pass a prompt have had the tiles
 /// since the tiles are there.
-fn exact_keeps(code: i64) -> bool {
+pub(crate) fn exact_keeps(code: i64) -> bool {
     crate::fold::generation(code) != crate::fold::ADA
 }
 
