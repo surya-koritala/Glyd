@@ -3377,7 +3377,7 @@ impl Dyn {
             // served for text, exactly; a request with an image or a clip is refused 400 in words, `rows::media_off_note`)
             Ok(Some(v)) if rows::exact() => {
                 drop(v);
-                rows::set_media_off();
+                rows::set_media_off(rows::MEDIA_OFF_EXACT.to_string());
                 eprintln!("images: off with --exact-replies (a prompt's image and audio rows are not held to the bit): text is served, a request with an image or a clip is refused");
             }
             Ok(Some(v)) => {

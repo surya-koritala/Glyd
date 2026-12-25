@@ -1,0 +1,1 @@
+- Building the engine with `GLYD_ENGINE_ARCHS` naming `90` stops and says to write `90a`. Such a build succeeded until now, and on an H100 or an H200 a model at the lossless level ended in a launch failure, since the matrix products made for these GPUs are compiled only for `90a`. The released programs and the default build have `90a` and were never affected.
