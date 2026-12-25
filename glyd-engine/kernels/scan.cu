@@ -90,6 +90,9 @@ extern "C" __global__ void __launch_bounds__(256, 1) nh_scan(const bf16* xc, int
         }
         cp_commit();
     };
+    // The place of a chunk's last token, whose sum of A dt is the whole chunk's. Where the prompt ends inside the chunk that is not the 32nd place: the places behind the last token add nothing, but the 32nd's sum is made of
+    // other pairs than the last token's, which in 32 bits is another number, and in a head with sums in the tens of thousands tenths of a percent off as a factor.
+    auto last_token = [&](int c) { return min(SC_T, n - c * SC_T) - 1; };
     // a chunk's running sums, by the first warp: a token past the end has a dt of 0
     auto sums = [&](int c) {
         if (warp != 0) return;
@@ -102,7 +105,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) nh_scan(const bf16* xc, int
             const float u = __shfl_up_sync(0xffffffffu, a, o);
             if (lane >= o) a += u;
         }
-        as[lane] = a, as[SC_T + lane] = dt, as[2 * SC_T + lane] = expf(__shfl_sync(0xffffffffu, a, 31) - a) * dt;
+        as[lane] = a, as[SC_T + lane] = dt, as[2 * SC_T + lane] = expf(__shfl_sync(0xffffffffu, a, last_token(c)) - a) * dt;
     };
     fetch_dt(0);
     if (chunks > 1) fetch_dt(1);
@@ -132,7 +135,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) nh_scan(const bf16* xc, int
             ldsm4(b, s_addr(in + SC_B + (8 * tc + r8) * SC_NS + (2 * k + mj) * 16));
             mma16816(cb, a, b[0], b[1]);
         }
-        const float at[2] = {as[t16 + r], as[t16 + r + 8]}, last = as[SC_T - 1];
+        const float at[2] = {as[t16 + r], as[t16 + r + 8]}, last = as[last_token(c)];
         {
             const int s0 = 8 * tc + q;
             const float a0 = as[s0], a1 = as[s0 + 1], d0 = as[SC_T + s0], d1 = as[SC_T + s0 + 1];
