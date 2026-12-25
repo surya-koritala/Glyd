@@ -980,7 +980,7 @@ fn a_macs_gpu_plans_every_level_it_runs() {
 }
 
 /// The Metal backend's plan counts what it holds: a bf16 release's weights at two bytes, an f16 release's at four (held as f32), an f32 release's at four;
-/// its keys and values as the CPU backend's.
+/// its keys and values in bf16, half the CPU backend's f32.
 #[test]
 fn the_metal_plan_counts_an_f16_release_at_four_bytes_a_weight() {
     let cfg = |dtype: &str| {
@@ -996,9 +996,9 @@ fn the_metal_plan_counts_an_f16_release_at_four_bytes_a_weight() {
         (cpu_bytes(&sh, 1024), cpu_bytes(&metal_shape(&sh, &c, None), 1024))
     };
     let ((cb, kb), (mb, mkv)) = at("bfloat16");
-    assert_eq!((mb, mkv), (cb, kb), "bf16: as the CPU backend counts it");
+    assert_eq!((mb, 2 * mkv), (cb, kb), "bf16: the weights as the CPU backend counts them, the keys and values at half");
     let ((cf, _), (mf, mfkv)) = at("float16");
-    assert_eq!((cf, mf, mfkv), (cb, 2 * cb, kb), "f16: twice its two bytes a weight on Metal");
+    assert_eq!((cf, mf, mfkv), (cb, 2 * cb, mkv), "f16: twice its two bytes a weight on Metal");
     let ((_, _), (m32, _)) = at("float32");
     assert_eq!(m32, 2 * cb);
 }

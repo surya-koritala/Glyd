@@ -32,6 +32,49 @@ pub fn rel(got: &[f32], want: &[f32]) -> f32 {
     got.iter().zip(want).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / scale
 }
 
+/// How far apart the f32 values of two engines may lie that sum the same products in another order: a sum of `terms` terms is off by about the root of
+/// their number of roundings, each 2^-24 of its size, once for each of the `products` a value has gone through; of a row whose largest is `largest`.
+pub fn f32_sums_apart(products: usize, terms: usize, largest: f32) -> f32 {
+    products as f32 * (terms as f32).sqrt() * 2f32.powi(-24) * largest
+}
+
+/// Whether `kept`, a bf16 value another engine keeps, is a right rounding of `made`, the reference's own f32 value, where the two engines' f32 values lie
+/// within `near` of each other: the rounding, to nearest and ties to even, of an f32 no further than `near` from `made`. So it is the rounding of `made`,
+/// or, where `made` lies within `near` of the middle of two bf16, the other of the two; and nothing else, but close to 0, where bf16's own steps are
+/// smaller than `near`. (Rounding keeps the order, so the two ends say it.)
+pub fn rounds_to(kept: f32, made: f32, near: f32) -> bool {
+    super::bf16(made - near) <= kept && kept <= super::bf16(made + near)
+}
+
+#[test]
+fn a_kept_value_is_a_right_rounding_or_it_is_refused() {
+    let step = 2f32.powi(-7);
+    let near = 1e-5;
+    // (1.0 and its neighbours: the value itself; not one a step off, where the f32 value is no middle)
+    assert!(rounds_to(1.0, 1.0, near) && !rounds_to(1.0 + step, 1.0, near) && !rounds_to(1.0 - step / 2.0, 1.0, near));
+    // (within `near` of the middle of 1 and its neighbour above, on either side: both, and none further; outside it: the nearest alone)
+    for (made, up) in [(1.0 + step / 2.0 - 0.9 * near, true), (1.0 + step / 2.0 + 0.9 * near, true), (1.0 + step / 2.0 - 1.2 * near, false)] {
+        assert!(rounds_to(1.0, made, near), "{made}");
+        assert_eq!(rounds_to(1.0 + step, made, near), up, "{made}");
+        assert!(!rounds_to(1.0 + 2.0 * step, made, near) && !rounds_to(1.0 - step / 2.0, made, near), "{made}");
+        assert_eq!(rounds_to(-1.0 - step, -made, near), up, "-{made}");
+    }
+    // (close to 0, where bf16's steps are smaller than `near`: what lies within it)
+    assert!(rounds_to(super::bf16(-3e-6), 1e-7, near) && !rounds_to(super::bf16(2e-5), 1e-7, near));
+    assert!(!rounds_to(f32::NAN, 1.0, near) && !rounds_to(1.0, f32::NAN, near) && !rounds_to(f32::INFINITY, 1.0, near));
+    // (keys turned by their positions' angles: rounded once, after the turn, every one is right; rounded before it too, many are not)
+    let (n, near) = (4096, f32_sums_apart(16, 256, 1.0));
+    let (a, b, angle) = (fill("a", n, -1.0, 1.0), fill("b", n, -1.0, 1.0), fill("angle", n, 0.0, 6.0));
+    let turned = |x: f32, y: f32, t: f32| x * t.cos() - y * t.sin();
+    let (mut once, mut twice) = (0, 0);
+    for ((&x, &y), &t) in a.iter().zip(&b).zip(&angle) {
+        let made = turned(x, y, t);
+        once += rounds_to(super::bf16(made), made, near) as usize;
+        twice += rounds_to(super::bf16(turned(super::bf16(x), super::bf16(y), t)), made, near) as usize;
+    }
+    assert!(once == n && twice < n * 9 / 10, "{once} and {twice} of {n}");
+}
+
 pub fn assert_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
     let r = rel(got, want);
     assert!(r <= tol, "{what}: off by {r:.3e} of the scale (tolerance {tol:.0e})");

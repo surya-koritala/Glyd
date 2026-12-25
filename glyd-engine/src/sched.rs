@@ -428,6 +428,11 @@ pub trait ModelStep {
             _ => Ok(()),
         }
     }
+    /// Whether a layer group reads through a sliding window: a request goes on from a conversation by the last window of it, whole or not at all, and the host tier keeps whole conversations then
+    /// (`HostTier::whole`).
+    fn slides(&self) -> bool {
+        false
+    }
     /// What the step's host blocks are, said so that a file of them is restored only by a step whose blocks are the same: its fingerprint of their form (its
     /// description, its rings' groups and forms, its 12-bit tables, its states' sizes) where it makes one, else their size. None: it makes none.
     fn host_form(&self) -> Option<String> {
@@ -1149,6 +1154,9 @@ impl ModelStep for &mut dyn ModelStep {
     fn host_save(&mut self, keys: &[u128]) -> Result<()> {
         (**self).host_save(keys)
     }
+    fn slides(&self) -> bool {
+        (**self).slides()
+    }
     fn host_form(&self) -> Option<String> {
         (**self).host_form()
     }
@@ -1541,6 +1549,8 @@ struct Seq {
     starts: crate::ahead::Starts,
     /// The tokens from its first whose blocks may be named and whose start a request may share: all of them, or with exact replies its prompt's (`prompt`).
     nameable: usize,
+    /// When it was let in, by the host store's clock: the use its blocks have (`Named::used`). 0 where the store has no place for them (`Sched::host_used`).
+    used: u64,
     /// When a step first found no GPU memory while it ran (`Sched::squeeze`): it waits for memory until MEMORY_PATIENCE after it.
     short: Option<std::time::Instant>,
     /// When it was last sent back for room (`Sched::preempt`), until its next token is sent (`Stats::paused`).
@@ -2247,6 +2257,9 @@ struct HostTier {
     /// longer finds the name (`ModelStep::take_removed`), or, where the step still owes the block's copy then (`ModelStep::host_owes`), when it comes (`late`).
     named: std::collections::HashMap<u128, Named>,
     late: std::collections::HashMap<u128, Named>,
+    /// The store is ordered by whole conversations, the one asked for longest ago first (`Sched::host_used`): on a model a layer group of which slides (`ModelStep::slides`), where a conversation
+    /// without its last blocks is found no more. On the others every part of a conversation's start is found, and the store takes the deepest blocks of all that was kept between two copies back.
+    whole: bool,
 }
 
 /// A slot step's named block, as the host tier keeps it (`HostTier::named`).
@@ -2254,6 +2267,9 @@ struct Named {
     parent: Option<u128>,
     reply: bool,
     toks: [u32; PAGE],
+    /// How many blocks come before it, and when a request last asked for a conversation that goes over it (`HostPages::clock`): what the store orders it by, however long after that its copy comes.
+    depth: u32,
+    used: u64,
 }
 
 /// A scheduler that goes (a check's between its runs, a server's at its end) has the copies of its sequences off the GPU finished and their images let go
@@ -2449,7 +2465,8 @@ impl<B: ModelStep> Sched<B> {
                     self.be.host_spill(limit);
                 }
                 self.store.set_named_limit(limit);
-                self.host = Some(HostTier { bytes, rates: Default::default(), named: Default::default(), late: Default::default() });
+                let whole = slots && self.be.slides();
+                self.host = Some(HostTier { bytes, rates: Default::default(), named: Default::default(), late: Default::default(), whole });
                 g.limit.store(limit, Relaxed);
                 return self;
             }
@@ -3098,6 +3115,7 @@ impl<B: ModelStep> Sched<B> {
             silent: if self.worth.on((self.active.len() + self.loading.len() + self.waiting.len() + 1).min(self.users)) { 0 } else { SILENT },
             starts: Default::default(),
             nameable: if self.exact { prompt_len } else { usize::MAX },
+            used: 0,
             id: self.next_id,
             out: s.out,
             abort: s.abort,
@@ -4469,15 +4487,24 @@ impl<B: ModelStep> Sched<B> {
         let Some(h) = self.host.as_mut().filter(|_| self.free.is_some()) else { return };
         for (key, block) in self.be.host_spilled() {
             let late = h.late.remove(&key);
+            // (one it knows no name of any more: as a prompt's first, used now)
+            let (parent, reply, depth, used, tokens) = match h.named.get(&key).or(late.as_ref()) {
+                Some(m) => (m.parent, m.reply, m.depth, m.used, m.toks.to_vec()),
+                None => (None, false, 0, self.store.clock(), Vec::new()),
+            };
             if self.store.contains(key) && !self.store.lacks_states(key, &block) {
-                self.store.touch(key);
+                match h.whole {
+                    true => self.store.used(&[key], used),
+                    false => self.store.touch(key),
+                }
                 continue;
             }
-            let meta = h.named.get(&key).or(late.as_ref());
-            let (parent, part) = meta
-                .map_or((None, crate::kv_host::Part::Prompt), |m| (m.parent, if m.reply { crate::kv_host::Part::Reply } else { crate::kv_host::Part::Prompt }));
-            let tokens = meta.map_or_else(Vec::new, |m| m.toks.to_vec());
-            if self.store.put(key, parent, part, block).unwrap_or(false) && self.rt.kv_events.is_some() {
+            let part = if reply { crate::kv_host::Part::Reply } else { crate::kv_host::Part::Prompt };
+            let kept = match h.whole {
+                true => self.store.put_used(key, parent, part, block, used, depth),
+                false => self.store.put(key, parent, part, block),
+            };
+            if kept.unwrap_or(false) && self.rt.kv_events.is_some() {
                 self.kv_out.push(crate::kv_events::Event::Stored { blocks: vec![key], parent, tokens, medium: crate::kv_events::Medium::Cpu });
             }
         }
@@ -4485,6 +4512,30 @@ impl<B: ModelStep> Sched<B> {
         if h.late.len() > self.be.host_copies().map_or(0, |c| c.owed) {
             h.late.retain(|k, _| self.be.host_owes(*k));
         }
+    }
+
+    /// A request for the conversation whose start is named `keys` was let in, and goes on from the first `held` of them: the last use, on the store's clock, of every block of that start, those the
+    /// store holds and those the step does (their copies come later), whether the request goes on from the GPU's blocks, from the store's or from none. Eviction then takes the conversation asked
+    /// for longest ago, and all of it before any of the next. That use, which the blocks named for the request have. 0, before every use, where the full store has no place for the conversation
+    /// (`HostPages::let_in`): nothing it adds takes the place of what the store holds. Nothing where the store is not ordered so (`HostTier::whole`).
+    fn host_used(&mut self, keys: &[u128], held: usize) -> u64 {
+        let Some(h) = self.host.as_mut().filter(|h| h.whole) else { return 0 };
+        if !self.store.let_in(keys, held, self.be.snap_every() / PAGE) {
+            return 0;
+        }
+        let now = self.store.clock();
+        self.store.used(keys, now);
+        for k in keys {
+            if let Some(n) = h.named.get_mut(k) {
+                n.used = now;
+            }
+        }
+        // (what it goes on from on the GPU and the store has no copy of, refused when it came or let go since: copied again as the step lets it go)
+        let gone: Vec<u128> = keys[..held.min(keys.len())].iter().copied().filter(|&k| !self.store.contains(k) && !self.be.host_owes(k)).collect();
+        if !gone.is_empty() {
+            self.be.host_dropped(&gone);
+        }
+        now
     }
 
     /// With the host tier on a slot step that finds blocks by name: the tokens of the start named `keys` the step would hold with the blocks the store holds copied
@@ -4532,8 +4583,8 @@ impl<B: ModelStep> Sched<B> {
 
     /// The empty slot `slot` given the longest start of `tokens` (whose full blocks are named `keys`) the step finds by name (`adopt`), with the host tier's blocks of
     /// it copied back first where that pays (`host_weigh`, `ModelStep::adopt_host`): the tokens it holds. The blocks copied back are counted as returned, and kept
-    /// named for when the step lets them go again; a copy priced out is counted as declined, and costs the request nothing: the store's blocks are not touched,
-    /// and its prompt runs as with the tier off. Where the step has no room for the copies beside what the kept sequences hold, those give theirs up, the oldest
+    /// named for when the step lets them go again; a copy priced out is counted as declined, and costs the request nothing: its prompt runs as
+    /// with the tier off. Where the step has no room for the copies beside what the kept sequences hold, those give theirs up, the oldest
     /// first, as they do for a prompt's room (`admit_slot`: the prompt's tokens take those blocks whether they are copied back or run again); with none left to
     /// give, the start the step holds by name alone.
     fn adopt_named(&mut self, slot: i32, keys: &[u128], tokens: &[u32]) -> Result<usize> {
@@ -4545,7 +4596,9 @@ impl<B: ModelStep> Sched<B> {
             }
             None => return self.be.adopt(slot, keys),
         };
-        self.store.tick();
+        if self.host.as_ref().is_some_and(|h| !h.whole) {
+            self.store.tick();
+        }
         let names: Vec<u128> = want.iter().map(|&i| keys[i]).collect();
         let got = self.store.take(&names);
         if got.len() != names.len() {
@@ -4578,7 +4631,13 @@ impl<B: ModelStep> Sched<B> {
         let h = self.host.as_mut().expect("on");
         for &i in &want {
             if let Ok(toks) = tokens[i * PAGE..(i + 1) * PAGE].try_into() {
-                h.named.entry(keys[i]).or_insert(Named { parent: i.checked_sub(1).map(|p| keys[p]), reply: false, toks });
+                h.named.entry(keys[i]).or_insert(Named {
+                    parent: i.checked_sub(1).map(|p| keys[p]),
+                    reply: false,
+                    toks,
+                    depth: i as u32,
+                    used: self.store.clock(),
+                });
             }
         }
         Ok(held)
@@ -4650,10 +4709,16 @@ impl<B: ModelStep> Sched<B> {
             self.waiting[k].head_names = Some(v);
         }
         let keys = self.waiting[k].head_names.clone().unwrap_or_default();
-        if self.host.is_some() && !keys.is_empty() {
+        if let Some(whole) = self.host.as_ref().map(|h| h.whole) {
             // (the blocks of this start the step let go and has not copied to the host yet: copied now, so that the store is asked for what it will hold)
-            self.be.host_settle(&keys)?;
-            self.host_keep();
+            if !keys.is_empty() {
+                self.be.host_settle(&keys)?;
+                self.host_keep();
+            }
+            // (a use of the store of its own, whatever comes of it)
+            if whole {
+                self.store.tick();
+            }
         }
         let held_by = if self.waiting[k].scored.is_some() { Vec::new() } else { self.waiting[k].tokens.clone() };
         let Some((slot, held)) = self.take_slot(&held_by, self.waiting[k].salt, &keys)? else { return Ok(false) };
@@ -4715,6 +4780,8 @@ impl<B: ModelStep> Sched<B> {
         self.stats.window_lost += (lost > 0) as u64;
         self.stats.window_lost_tokens += lost as u64;
         if first {
+            // (one sent back for room asks for nothing new)
+            s.used = self.host_used(&keys, held / PAGE);
             self.let_in(&s, s.tokens.len().saturating_sub(held));
         }
         if switch {
@@ -5153,7 +5220,14 @@ impl<B: ModelStep> Sched<B> {
                         let b = first + j;
                         let toks: [u32; PAGE] = s.tokens[b * PAGE..(b + 1) * PAGE].try_into().expect("a block's tokens");
                         let parent = if j == 0 { parent } else { Some(keys[j - 1]) };
-                        h.named.entry(k).or_insert(Named { parent, reply: (b + 1) * PAGE > s.prompt, toks });
+                        let used = s.used;
+                        h.named.entry(k).and_modify(|n| n.used = n.used.max(used)).or_insert(Named {
+                            parent,
+                            reply: (b + 1) * PAGE > s.prompt,
+                            toks,
+                            depth: b as u32,
+                            used,
+                        });
                     }
                 }
                 be.name(slot, first, &keys)?;
@@ -11044,6 +11118,8 @@ pub(crate) mod tests {
         pub rates: Option<crate::kv_host::Rates>,
         pub price: Option<(usize, usize)>,
         pub host_gone: Vec<u128>,
+        /// A model with a sliding group (`slides`), as the host tier orders it: this step finds any part of a start all the same.
+        pub sliding: bool,
         /// The decode steps (counted from 1) that find no GPU memory, failing before they write anything.
         pub no_memory: std::ops::Range<usize>,
         /// A test's work as a step of rows with drafts begins, given its first row's place.
@@ -11233,6 +11309,7 @@ pub(crate) mod tests {
                 rates: None,
                 price: None,
                 host_gone: Vec::new(),
+                sliding: false,
                 no_memory: 0..0,
                 drafting: None,
                 no_room: 0,
@@ -12002,6 +12079,9 @@ pub(crate) mod tests {
         }
         fn host_dropped(&mut self, keys: &[u128]) {
             self.host_gone.extend_from_slice(keys);
+        }
+        fn slides(&self) -> bool {
+            self.sliding
         }
         fn host_price(&self, _keys: &[u128], _tokens: usize) -> Option<(usize, usize)> {
             self.price
@@ -13350,6 +13430,186 @@ pub(crate) mod tests {
         let st = s.store.stats;
         assert!(st.evicted > 0 && s.be.host_gone.len() as u64 == st.evicted, "{} evicted, {} told", st.evicted, s.be.host_gone.len());
         assert!(s.be.host_gone.iter().all(|k| !s.store.contains(*k)));
+    }
+
+    /// #569: on a model with a sliding group a full host tier lets the conversation asked for longest ago go first, all of it before any of the next, though nothing was copied back from it.
+    #[test]
+    fn a_full_host_tier_lets_the_conversation_asked_for_longest_ago_go_first() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.sliding, f.name_cap) = (true, true, Some(4));
+        // (room for sixteen blocks: the last two conversations, of eight and seven, and the first block of one more)
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(16 * 4 * PAGE as u64);
+        let texts: Vec<Vec<u32>> = [4, 5, 6, 7, 8].iter().enumerate().map(|(k, n)| prompt(k as u32 + 1, n * PAGE + 1)).collect();
+        texts.iter().for_each(|p| assert_eq!(ask_in(&mut s, p, 2, 0).0, reference(p, 2)));
+        ask_in(&mut s, &prompt(9, 5 * PAGE + 1), 2, 0);
+        assert!(s.store.stats.evicted > 0 && s.store.stats.returned == 0, "{:?}", s.store.stats);
+        assert_eq!(texts.iter().map(|p| in_store(&s, p)).collect::<Vec<_>>(), [0, 0, 0, 7, 8]);
+    }
+
+    /// #569: a model without a sliding group has the host tier's order it had before whole conversations were kept on the others: a full store takes the deepest blocks of all that came between two copies
+    /// back, so the beginning of each conversation stays, which its next request finds. After every request the blocks found, and what the store holds of each of the seven; the numbers are those
+    /// that the scheduler gave for these same calls before that change.
+    #[test]
+    fn a_full_host_tier_keeps_the_beginnings_of_all_where_no_group_slides() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.name_cap) = (true, Some(6));
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(16 * 4 * PAGE as u64);
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        let mut talks: Vec<Vec<u32>> = (0..7).map(|k| prompt(k + 1, (2 + k as usize % 4) * PAGE + 1)).collect();
+        let was = "0:0000000 0:0000000 0:2100000 0:2330000 0:2341000 0:2344000 0:2344210 2:2344210 4:2114134 1:2114134 4:2114134 1:2315014 1:2315014 0:0335014 2:0344014 3:0344014 0:0341134 3:1330423 3:3330421 0:3450400 0:3454000 0:3333030 3:3212043";
+        let mut now = Vec::new();
+        for t in [0, 1, 2, 3, 4, 5, 6, 0, 3, 1, 6, 2, 5, 4, 4, 4, 0, 1, 2, 3, 5, 6, 0] {
+            let (r, found) = ask_in(&mut s, &talks[t], 2, 0);
+            assert_eq!(r, reference(&talks[t], 2));
+            let held: String = talks.iter().map(|p| in_store(&s, p).to_string()).collect();
+            now.push(format!("{}:{held}", found as usize / PAGE));
+            // (each goes on: its reply and a new question)
+            talks[t].extend(r.into_iter().chain(prompt(50 + t as u32, 10)));
+        }
+        assert_eq!(now.join(" "), was);
+        let st = &s.store.stats;
+        assert!(st.evicted > 0 && st.returned > 0 && st.refused == 0, "{st:?}");
+    }
+
+    /// #569: a conversation gone on with on the GPU is in use in the host tier too: another that was asked for before it goes first, though the blocks of both leave the GPU together.
+    #[test]
+    fn a_conversation_gone_on_with_on_the_gpu_is_in_use_in_the_host_tier() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.sliding, f.name_cap) = (true, true, Some(8));
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(12 * 4 * PAGE as u64);
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        let talks: Vec<Vec<u32>> = [3, 3, 8, 8, 8].iter().enumerate().map(|(k, n)| prompt(k as u32 + 1, n * PAGE + 1)).collect();
+        for t in [0, 1, 2] {
+            ask_in(&mut s, &talks[t], 2, 0);
+        }
+        // (both come back from the store, then the first is asked for again and found on the GPU)
+        for (t, back) in [(0, 3), (1, 6), (0, 6)] {
+            assert_eq!((ask_in(&mut s, &talks[t], 2, 0).1, s.store.stats.returned), (3 * PAGE as u32, back));
+        }
+        for t in [3, 4] {
+            ask_in(&mut s, &talks[t], 2, 0);
+        }
+        assert_eq!(talks[..4].iter().map(|p| in_store(&s, p)).collect::<Vec<_>>(), [3, 1, 0, 8]);
+    }
+
+    /// #569: a start that many conversations share (a system prompt) is used with each of them: it stays in a full host tier while the oldest of them go, one after the other and each whole. The first
+    /// one asked again then has it back, and nothing of its own.
+    #[test]
+    fn a_start_many_share_stays_in_the_host_tier_while_the_oldest_of_them_go() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.sliding, f.name_cap) = (true, true, Some(8));
+        // (room for the start's three blocks and those of six conversations, two each)
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier((3 + 6 * 2) * 4 * PAGE as u64);
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        let system = prompt(1, 3 * PAGE);
+        let talks: Vec<Vec<u32>> = (0..24).map(|k| [&system[..], &prompt(k + 2, 2 * PAGE + 1)[..]].concat()).collect();
+        for (k, p) in talks.iter().enumerate() {
+            assert_eq!(ask_in(&mut s, p, 2, 0), (reference(p, 2), if k == 0 { 0 } else { 3 * PAGE as u32 }), "conversation {k}");
+        }
+        let held: Vec<usize> = talks.iter().map(|p| in_store(&s, p)).collect();
+        // (the last four's own blocks are on the GPU still)
+        assert_eq!(held, [vec![3; 14], vec![5; 6], vec![3; 4]].concat());
+        assert_eq!(ask_in(&mut s, &talks[0], 2, 0), (reference(&talks[0], 2), 3 * PAGE as u32));
+    }
+
+    /// #569: a full host tier does not stay with what it holds: conversations asked for once each push the older ones out as they come, and one longer than the whole tier does too, of which the
+    /// beginning stays, until others come.
+    #[test]
+    fn a_full_host_tier_takes_what_is_new() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.sliding, f.name_cap) = (true, true, Some(4));
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(9 * 4 * PAGE as u64);
+        let talks: Vec<Vec<u32>> = (1..13).map(|k| prompt(k, 3 * PAGE + 1)).collect();
+        for p in &talks {
+            ask_in(&mut s, p, 2, 0);
+        }
+        let held: Vec<usize> = talks.iter().map(|p| in_store(&s, p)).collect();
+        assert!(held[..7].iter().all(|&n| n == 0) && held[8..11].iter().all(|&n| n > 0) && s.store.stats.refused == 0, "{held:?}");
+        let long = prompt(20, 24 * PAGE + 1);
+        ask_in(&mut s, &long, 2, 0);
+        ask_in(&mut s, &prompt(21, 4 * PAGE + 1), 2, 0);
+        assert!(in_store(&s, &long) == 9 && talks.iter().all(|p| in_store(&s, p) == 0), "{} of the long one", in_store(&s, &long));
+        ask_in(&mut s, &prompt(22, 4 * PAGE + 1), 2, 0);
+        assert_eq!((in_store(&s, &long), in_store(&s, &prompt(21, 4 * PAGE + 1))), (5, 4));
+    }
+
+    /// #569: conversations that take turns, more than the host tier has room for: those it holds are found at every turn, the others have no place there (`kv_host::HostPages::let_in`), and
+    /// every reply is the one it would have been.
+    #[test]
+    fn a_full_host_tier_is_found_when_conversations_take_turns() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.sliding, f.name_cap) = (true, true, Some(8));
+        // (room for some three of the six)
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(24 * 4 * PAGE as u64);
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        let mut talks: Vec<Vec<u32>> = (1..7).map(|k| prompt(k, 96)).collect();
+        let mut turns = Vec::new();
+        for _ in 0..4 {
+            let mut found = 0;
+            for t in talks.iter_mut() {
+                let (r, n) = ask_in(&mut s, t, 4, 0);
+                assert_eq!(r, reference(t, 4));
+                found += n;
+                t.extend(r);
+            }
+            turns.push(found);
+        }
+        assert_eq!(turns[0], 0);
+        assert!(turns[1..].iter().all(|n| *n >= 2 * 96), "{turns:?}");
+        assert!(turns[3] >= turns[1], "{turns:?}");
+        // (one without a place that is asked again at once has one, and the step copies again what the store did not take of it)
+        let t = talks.iter().position(|t| in_store(&s, t) == 0).expect("one without a place");
+        s.be.host_gone.clear();
+        for _ in 0..2 {
+            let (r, _) = ask_in(&mut s, &talks[t], 4, 0);
+            talks[t].extend(r);
+        }
+        assert!(s.be.host_gone.len() >= 5, "{} told again", s.be.host_gone.len());
+    }
+
+    /// #569: conversations that come back after a long break to a host tier full of others nobody asks for any more. The first is found at its second question and at its third, also where the GPU
+    /// has let it go in between. One that comes right after it has no place at its first question, is found on the GPU at the next one, and in the tier from then on.
+    #[test]
+    fn a_conversation_that_comes_back_after_a_long_break_is_found_from_its_second_question_on() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.sliding, f.name_cap) = (true, true, Some(12));
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(40 * 4 * PAGE as u64);
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        let mut back: Vec<Vec<u32>> = (1..3).map(|k| prompt(k, 64)).collect();
+        let mut ask = |s: &mut Sched<SlotFake>, t: usize| {
+            let (r, n) = ask_in(s, &back[t], 8, 0);
+            assert_eq!(r, reference(&back[t], 8));
+            // (what it could find: the full blocks of its last question's prompt)
+            let all = n as usize >= back[t].len() / PAGE * PAGE - PAGE;
+            back[t].extend(r.iter().copied().chain(prompt(90 + t as u32, 8)));
+            all
+        };
+        let mut new = 100;
+        let mut others = |s: &mut Sched<SlotFake>, n: u32| {
+            (0..n).for_each(|_| {
+                new += 1;
+                ask_in(s, &prompt(new, 64), 8, 0);
+            });
+        };
+        assert!(!ask(&mut s, 0) && !ask(&mut s, 1));
+        others(&mut s, 40);
+        assert!(s.store.stats.evicted > 0 && s.store.stats.returned == 0);
+        // (three others between two questions: the GPU keeps the names of twelve blocks, two of theirs)
+        assert!(!ask(&mut s, 0));
+        assert!(!ask(&mut s, 1) && ask(&mut s, 1), "the second one: found on the GPU at its next question");
+        others(&mut s, 3);
+        let gpu = s.store.stats.returned;
+        assert!(ask(&mut s, 0));
+        others(&mut s, 3);
+        assert!(ask(&mut s, 1));
+        others(&mut s, 3);
+        assert!(ask(&mut s, 0));
+        assert!(s.store.stats.returned >= gpu + 3 * 4, "from the tier: {:?}", s.store.stats);
+    }
+
+    /// The blocks of `p`'s start the host store of `s` holds one after the other from its first.
+    fn in_store<B: ModelStep>(s: &Sched<B>, p: &[u32]) -> usize {
+        s.store.run(&block_names(block_root(0), &p[..p.len() - 1]))
     }
 
     /// #569: the host tier holds no more than its limit: the conversation's blocks come to it from the end of its chain back, and where three fit, the three that begin it

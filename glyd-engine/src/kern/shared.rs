@@ -14,7 +14,7 @@ const FAMILY_KERNELS: [(&str, usize); 9] = [
     ("muse.cu", 2),
     ("nemotron.cu", 10),
     ("qwen35.cu", 8),
-    ("qwen4x.cu", 65),
+    ("qwen4x.cu", 62),
 ];
 
 /// The families that have no row of their own in the support table (src/support.rs), whose rows' names are looked for too.

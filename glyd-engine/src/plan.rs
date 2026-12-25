@@ -517,6 +517,8 @@ pub struct Shape {
     /// The bytes its weights are held in where they are no whole number of bytes a parameter: an MLX checkpoint's, which a Mac's GPU multiplies as its files
     /// store them (`quantized::native_held`, set by `metal_shape`); None: `cpu_bytes`' rule.
     pub held: Option<u64>,
+    /// Whether a backend in the computer's memory keeps its keys and values bf16, as this shape counts them (a Mac's GPU's, `metal_shape`), not f32.
+    pub kv_bf16: bool,
     pub experts: usize,
     pub topk: usize,
     pub moe_layers: usize,
@@ -1966,11 +1968,12 @@ pub const METAL_UNMODELLED: &str = "a Mac's GPU's speed is not predicted";
 
 /// What the CPU backend holds of the computer's memory for the model `sh` at `ctx` tokens: its weights as the reference holds them (two bytes a
 /// parameter, bf16 as most releases store them and as an FP8 or FP4 matrix decodes to; four for a release stored in f32; or `Shape::held`), and its sequence's keys,
-/// values and recurrent states, which it keeps in f32 (twice the bytes the shape counts, its bf16's), every position of a window's layers too.
+/// values and recurrent states, which it keeps in f32 (twice the bytes the shape counts, its bf16's; `Shape::kv_bf16`: the keys and values as counted),
+/// every position of a window's layers too.
 pub fn cpu_bytes(sh: &Shape, ctx: usize) -> (u64, u64) {
     let per = if sh.release_bits > 16.0 { 4.0 } else { 2.0 };
     let weights = sh.held.map_or((sh.embed + sh.head + sh.dense + sh.routed) * per, |h| h as f64);
-    let kv = 2.0 * ((sh.kv_full + sh.kv_sliding) * ctx as f64 + sh.state);
+    let kv = if sh.kv_bf16 { 1.0 } else { 2.0 } * (sh.kv_full + sh.kv_sliding) * ctx as f64 + 2.0 * sh.state;
     (weights as u64, kv as u64)
 }
 
@@ -2208,7 +2211,7 @@ fn metal_runs(c: &crate::runtime::config::ModelConfig, held: HostWeights) -> Res
 }
 
 /// `sh` as the Metal backend holds it: a 16-bit release's matrices as bf16 where they are bf16 (two bytes a weight), else as f32 (four: an f16 release, whose
-/// values are not bf16's; `runtime::metal::seam::Mat`). Its keys and values are f32 as the CPU backend's are (`cpu_bytes`). The release's tensors say
+/// values are not bf16's; `runtime::metal::seam::Mat`). Its keys and values are bf16, half the CPU backend's (`cpu_bytes`). The release's tensors say
 /// which where its files are at `dir` (any matrix stored F16 or F32), else its config's `torch_dtype`. An MLX checkpoint held as stored takes what its
 /// codes, scales and biases do (`Shape::held`).
 pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Option<&std::path::Path>) -> Shape {
@@ -2222,7 +2225,7 @@ pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Opt
     let tied = [&c.text, &c.top].iter().any(|m| m.get("tie_word_embeddings").and_then(|v| v.as_bool()) == Some(true));
     let head = if tied && (sh.head - sh.embed).abs() < 1.0 { 0.0 } else { sh.head };
     let release_bits = if bf16 || sh.release_bits > 16.0 { sh.release_bits } else { 32.0 };
-    Shape { release_bits, head, own: Some(METAL_OWN), held: dir.and_then(crate::quantized::native_held), ..sh.clone() }
+    Shape { release_bits, head, own: Some(METAL_OWN), held: dir.and_then(crate::quantized::native_held), kv_bf16: true, ..sh.clone() }
 }
 
 /// What a server on the Metal backend holds of the unified memory besides its weights and its sequences' keys and values: 256 MiB. Measured on an
