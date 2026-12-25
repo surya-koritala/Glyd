@@ -330,6 +330,20 @@ def many_at_once_have_each_their_own_reply():
 
 
 @check
+def short_requests_that_follow_one_another_are_all_answered():
+    """Every run makes connections of its own between the machines, and a port counts those of a second: a request past that count waits or is taken, and never fails. (One
+    that is lost and asked for again is answered too: cluster_up.py looks for those in the machines' logs.)"""
+    want = right("Short", 1)
+    for url in args.urls:
+        for k in range(120):
+            try:
+                said, _, _ = replies(url, APIS[0], "Short", 1, False)
+            except AssertionError as e:
+                raise AssertionError(f"{url}, short request {k + 1} of 120: {e}") from None
+            same(said, want, f"{url}, short request {k + 1} of 120")
+
+
+@check
 def a_client_that_leaves_makes_room():
     for url in args.urls:
         for _ in range(3):

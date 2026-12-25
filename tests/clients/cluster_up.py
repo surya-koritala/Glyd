@@ -9,7 +9,8 @@ little of the GPU free that the planner puts a part of the model on each.
         python3 tests/clients/cluster_check.py --key-file {key} --letters {letters} {urls}
 
 `{key}`, `{urls}`, `{url1}` (the first machine's), `{url2}`..., `{letters}` in the command are filled in. `--fault forget` plants one: each run that goes on with a reply has
-lost the reply's last token; `--fault key-ends` another: the API's key, good for half a minute at a time here, is not renewed. The command's exit status is this program's.
+lost the reply's last token; `--fault key-ends` another: the API's key, good for half a minute at a time here, is not renewed. The command's exit status is this program's; 97
+where that is 0 and a run was lost although every machine was there.
 """
 import argparse
 import json
@@ -30,6 +31,7 @@ p.add_argument("--model", required=True, help="a directory `logitsmodel ... --se
 p.add_argument("--machines", type=int, default=2)
 p.add_argument("--ctx", type=int, default=4096)
 p.add_argument("--drafts", type=int, default=0)
+p.add_argument("--sessions", type=int, help="the requests the cluster runs at once; its own choice where it is left out")
 p.add_argument("--fault", choices=["forget", "key-ends"])
 p.add_argument("--wait", type=int, default=180, help="the seconds until the cluster must serve")
 p.add_argument("command", nargs="+")
@@ -160,6 +162,12 @@ def until(what, look, seconds=args.wait):
     raise RuntimeError(f"{what}: not within {seconds} s, or a machine ended")
 
 
+def lost():
+    """The runs whose machines did not get a connection to each other. A machine's API asks again for a run that was lost, so its client sees no more than a pause."""
+    found = [os.path.join(where, f) for where, _, files in os.walk(root) for f in files if f.endswith(".log")]
+    return sum(read(path).count("PIPELINE_STEP_FAILED step=connect") for path in found)
+
+
 def logs():
     for where, _, files in sorted(os.walk(root)):
         for f in sorted(files):
@@ -169,8 +177,9 @@ def logs():
 
 
 status = 99
+sessions = ["--sessions", str(args.sessions)] if args.sessions else []
 try:
-    first, first_log = start(1, ["up", "--model", NAMED, "--machines", str(args.machines), "--ctx", str(args.ctx), "--drafts", str(args.drafts)])
+    first, first_log = start(1, ["up", "--model", NAMED, "--machines", str(args.machines), "--ctx", str(args.ctx), "--drafts", str(args.drafts), *sessions])
     urls = [f"http://127.0.0.1:{base + 9}"]
     for k in range(1, args.machines):
         code = os.path.join(root, "machine1", f"join-code-{k}.json")
@@ -195,6 +204,9 @@ try:
     if dead:
         print("a machine of the cluster ended under the check", file=sys.stderr)
         status = status or 98
+    elif lost():
+        print(f"FAIL no_run_is_lost_while_every_machine_is_there: {lost()} runs got no connection from one machine to the next, and were asked for again")
+        status = status or 97
 except Exception as e:
     print(e, file=sys.stderr)
 finally:
