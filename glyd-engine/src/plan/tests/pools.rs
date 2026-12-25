@@ -73,6 +73,30 @@ fn a_steps_buffers_are_counted_as_they_were_measured() {
     }
 }
 
+/// What a prompt's Mamba-2 scan keeps between its launches where a GPU scans the chunks beside one another (`kern::ScanParts`: a head's state before each 128 tokens, 32 KiB, and its sum) is in the plan of
+/// such a GPU, on top of the figure its path was measured at: Nemotron 3 Super's 128 heads and a prompt's chunk of 2,048 tokens. None of it on another GPU, where replies are exact, or for a model with no such layers.
+#[test]
+fn a_prompts_scan_by_chunks_is_in_the_plan() {
+    let scan = 16 * 128 * ((32 << 10) + 4);
+    let of = |text: &str| crate::dynamic::StepRoom::of(&sizing::lowered("m", &mc(text), 32_768).unwrap_or_else(|r| panic!("{}", r.what)), LOSSY_CHUNK);
+    let work = |text: &str, cc: (i32, i32), exact: bool| work_with(LOSSY_WORK, &of(text).scan_on([cc].into_iter(), exact), 1, false, 4096, false);
+    let nemotron = fixture("nemotron_h_config.json");
+    let least = work_with(LOSSY_WORK, &of(&nemotron), 1, false, 4096, false);
+    assert_eq!(work(&nemotron, (9, 0), false), least + scan);
+    for (cc, exact) in [((9, 0), true), ((8, 0), false), ((8, 9), false), ((10, 0), false), ((12, 0), false)] {
+        assert_eq!(work(&nemotron, cc, exact), least, "{cc:?} {exact}");
+    }
+    assert_eq!(of(&fixture("gemma4_12b_config.json")).scan_on([(9, 0)].into_iter(), false).scan_bytes(), 0);
+    let dir = model_dir("scan-parts", "Nemotron-H", &nemotron);
+    let planned = |machine: &str, more: &[&str]| {
+        let model = format!("{}:wren", dir.display());
+        let words = [&["fit", &model, "--machine", machine, "--context", "4096"], more].concat();
+        fit_report(&args(&words)).unwrap_or_else(|r| panic!("{}", r.what)).json["work_bytes"].as_u64().unwrap()
+    };
+    assert_eq!(planned("h100", &[]), planned("h100", &["--exact-replies"]) + scan);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
 /// The planner's keys and values a token (`Shape::kv_full`, `kv_sliding`) against what the executor's pools take a token (each ring's `token_bytes`, bf16), for a random case of each
 /// attention kind: plain and sliding attention (Gemma 4's), the gated attention beside recurrent layers (Qwen3.5's layout), latent attention with its indexer's sparse keys
 /// (GLM-5.3-Flash's toy case, as glmrandom makes it), compressed entries beside a window and an indexer (DeepSeek-V4's small random case). The same bytes, exactly.

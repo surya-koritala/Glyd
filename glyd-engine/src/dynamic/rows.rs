@@ -1282,6 +1282,9 @@ pub(crate) struct StepRoom {
     score: u64,
     /// The memory a server's blocks are gathered in on their way to the computer's (`kvhost::GATHER`, the most it takes); 0 of an engine alone, which has no such tier.
     tier: u64,
+    /// The states before a prompt's chunks that a Mamba-2 scan keeps between its launches where it scans the chunks beside one another (`kern::ScanParts`), of a chunk's rows, and whether the GPU does so
+    /// (`scan_on`).
+    scan: (u64, bool),
     guesses: Guesses,
 }
 
@@ -1320,6 +1323,7 @@ const MOST_AT_ONCE: i64 = 2 * 192;
 impl StepRoom {
     pub(crate) fn of(d: &super::ModelDesc, chunk: usize) -> StepRoom {
         let attns = || d.layers.iter().flatten().filter_map(|op| if let super::Op::Attn(a) = op { Some(a) } else { None });
+        let scans = d.layers.iter().flatten().filter_map(|op| if let super::Op::MambaScan { nh, .. } = *op { Some(nh) } else { None }).max();
         let widest = d.mats.iter().enumerate().filter(|&(i, _)| d.decoded && i != d.lm && i != d.embed).map(|(_, m)| m.rows * m.cols * 2).max().unwrap_or(0);
         StepRoom {
             vocab: d.vocab,
@@ -1330,6 +1334,7 @@ impl StepRoom {
             round: StepRoom::parts(d.heads(), super::VERIFY_ROWS) as u64,
             score: super::score::most_bytes(d.vocab, d.hidden, chunk) as u64,
             tier: 0,
+            scan: (scans.map_or(0, |heads| super::ScanParts::room(heads, chunk).iter().sum::<usize>()) as u64, false),
             guesses: Guesses::of(d, if may_hold_more(d) { crate::skinny::MOST_ROWS } else { EXACT_ROWS }),
         }
     }
@@ -1345,6 +1350,7 @@ impl StepRoom {
             round: StepRoom::parts((c.heads, c.head_dim), super::VERIFY_ROWS) as u64,
             score: super::score::most_bytes(c.vocab, c.hidden, crate::plan::LOSSY_CHUNK) as u64,
             tier: 0,
+            scan: (0, false),
             guesses: Guesses::InSteps { most: crate::skinny::MOST_ROWS, beside: usize::MAX },
         }
     }
@@ -1352,6 +1358,22 @@ impl StepRoom {
     /// The same of a server's engine (`served`), whose blocks go to the computer's memory through some of the GPU's. Also counted where the server is told to keep none there.
     pub(crate) fn of_server(self, served: bool) -> StepRoom {
         StepRoom { tier: if served { super::kvhost::GATHER as u64 } else { 0 }, ..self }
+    }
+
+    /// The same on GPUs of the compute capabilities `ccs`, one of which may scan a long prompt's chunks beside one another (`mamba2::beside_on`; `exact`: not where replies are exact). A plan has a GPU's compute
+    /// capability and not its processors: a slice of such a GPU keeps room that it does not use.
+    pub(crate) fn scan_on(self, mut ccs: impl Iterator<Item = (i32, i32)>, exact: bool) -> StepRoom {
+        StepRoom { scan: (self.scan.0, !exact && ccs.any(|cc| crate::kern::mamba2::beside_on(cc, i32::MAX))), ..self }
+    }
+
+    /// What such a scan keeps between its launches; 0 on another GPU, or of a model without one. None of the figures a plan holds at the least has any of it (`plan::work_with`): the engines they were measured
+    /// on had no such buffers.
+    pub(crate) fn scan_bytes(&self) -> u64 {
+        if self.scan.1 {
+            self.scan.0
+        } else {
+            0
+        }
     }
 
     /// The logits of `rows` rows, floats.

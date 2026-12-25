@@ -12,7 +12,7 @@
 use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Error, Result, Words};
 use crate::kcheck::top_vs_row;
-use crate::kern::{KernMamba2, SsdWs, MAMBA2_HEAD, MAMBA2_STATE};
+use crate::kern::{KernMamba2, ScanParts, SsdWs, MAMBA2_CHUNK, MAMBA2_HEAD, MAMBA2_STATE};
 use crate::nemotron::{pack_layout, ConfigNemotronH, NhKind};
 use crate::offload::{CachePlan, HostMemory, Mode, Offload};
 use crate::qwen35::Pack35;
@@ -112,7 +112,7 @@ pub fn kernels(ind: &Path, outd: &Path) -> Result<()> {
             // SAFETY: buffers made here of the sizes the files give; the stream orders the calls and is synchronized before they are read.
             unsafe {
                 k.conv(s, x, w as i32, cw.ptr, cb.ptr, cst.ptr, cv, len as i32, cd as i32)?;
-                how.launch(&k, s, &ws, [cv, dtr], [cd, w], [dtb.ptr, alog.ptr, dd.ptr, state.ptr, yy], [len, nh, ng], dt_min)?;
+                how.launch(&k, s, (&ws, None), [cv, dtr], [cd, w], [dtb.ptr, alog.ptr, dd.ptr, state.ptr, yy], [len, nh, ng], dt_min)?;
             }
         }
         dev.sync()?;
@@ -166,12 +166,13 @@ pub fn kernels(ind: &Path, outd: &Path) -> Result<()> {
 
 // ---- scancheck --------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-/// How a call's scan runs: token by token, in chunks by five launches, or in one launch.
+/// How a call's scan runs: token by token, in chunks by five launches, in one launch, or in three with the chunks beside one another.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Scan {
     Tokens,
     Chunks,
     One,
+    Three,
 }
 
 impl Scan {
@@ -184,7 +185,7 @@ impl Scan {
         self,
         k: &KernMamba2,
         s: crate::ffi::Stream,
-        ws: &SsdWs,
+        (ws, parts): (&SsdWs, Option<&ScanParts>),
         [x, dtr]: [u64; 2],
         [cs, dts]: [usize; 2],
         [dtb, alog, d, state, y]: [u64; 5],
@@ -198,6 +199,10 @@ impl Scan {
                 Scan::Tokens => k.ssm(s, x, cs, dtr, dts, dtb, alog, d, state, y, n, nh, ng, dt_min),
                 Scan::Chunks => k.ssd(s, ws, x, cs, dtr, dts, dtb, alog, d, state, y, n, nh, ng, dt_min),
                 Scan::One => k.scan(s, x, cs, dtr, dts, dtb, alog, d, state, y, n, nh, ng, dt_min),
+                Scan::Three => match parts {
+                    Some(p) => p.scan(s, x, cs, dtr, dts, dtb, alog, d, state, y, n, nh, ng, dt_min),
+                    None => err("this GPU keeps a prompt's scan in one launch or in five"),
+                },
             }
         }
     }
@@ -207,6 +212,7 @@ impl Scan {
             Scan::Tokens => "token by token",
             Scan::Chunks => "five launches",
             Scan::One => "one launch",
+            Scan::Three => "three launches",
         }
     }
 }
@@ -217,6 +223,11 @@ const SCAN_DT_MIN: f32 = 1e-3;
 /// than the 64-bit value rounds to: about two and a half times the most that any head was from it, any of the three ways, in `scan_check`'s cases on an L40S and an H100.
 const SCAN_STATE_OFF: f64 = 1e-5;
 const SCAN_OUT_OFF: f64 = 0.01;
+/// The mistake the steep heads' case is for: a chunk's running sum of A dt that stands still behind so many units of ln 2. The three launches had it (a release's steepest heads pass it within a chunk), and
+/// heads that lose less a token, as `ScanIn::random`'s, never came near.
+const SCAN_LIMIT: f64 = 1e6;
+/// The tokens of a chunk of the one launch (kernels/scan.cu, `SC_T`).
+const ONE_CHUNK: usize = 32;
 
 /// A scan's inputs as a model's are: x, B and C of width one, every head's dt between 0.001 and 0.1 where its column is zero, A between -16 and -1.
 struct ScanIn {
@@ -263,8 +274,23 @@ impl ScanIn {
         i
     }
 
-    /// The recurrence in 64 bits, a token after another: the state after the last of them and every output [n, nh 64].
-    fn recurrence(&self) -> (Vec<f64>, Vec<f64>) {
+    /// The same with a release's steep heads among them, every other one: they lose all they hold from one token to the next. Their A goes from e^8 to e^11, their dt from 0.2 to 1.2 where its column is
+    /// zero; the first of them is as the steepest head of a release is (A of e^10, a dt of 0.27 by its bias), which passes `SCAN_LIMIT` within a chunk by its bias alone.
+    fn steep(nh: usize, ng: usize, n: usize) -> ScanIn {
+        let mut i = ScanIn::random(nh, ng, n);
+        let word = |x: f32| (crate::cpu_experts::bf16_round(x).to_bits() >> 16) as u16;
+        let most = (nh / 2).max(2) as f32 - 1.0;
+        for (k, h) in (1..nh).step_by(2).enumerate() {
+            let along = k as f32 / most;
+            let (a_log, dt) = if k == 0 { (10.0, 0.268f32) } else { (8.0 + 3.0 * along, 0.2 + ((5 * k) % 8) as f32 / 7.0) };
+            i.a_log[h] = word(a_log);
+            i.dt_bias[h] = word(dt + (-(-dt).exp_m1()).ln());
+        }
+        i
+    }
+
+    /// The recurrence in 64 bits, a token after another: the state after the last of them and every output [n, nh 64]. `limit`: with the mistake of a chunk's sum that stands still behind so many units.
+    fn recurrence(&self, limit: Option<f64>) -> (Vec<f64>, Vec<f64>) {
         let f = |w: u16| crate::cpu_experts::bf16_to_f32(w) as f64;
         let (di, w, each) = (self.nh * MAMBA2_HEAD, self.width(), MAMBA2_HEAD * MAMBA2_STATE);
         let mut state: Vec<f64> = self.state.iter().map(|&x| x as f64).collect();
@@ -272,10 +298,18 @@ impl ScanIn {
             let (a, bias, d) = (-f(self.a_log[h]).exp(), f(self.dt_bias[h]), f(self.d[h]));
             let group = di + h / (self.nh / self.ng) * MAMBA2_STATE;
             let mut y = Vec::with_capacity(self.n * MAMBA2_HEAD);
+            let mut sum = 0f64;
             for t in 0..self.n {
                 let row = &self.x[t * w..(t + 1) * w];
                 let dt = (f(self.dt[t * self.nh + h]) + bias).exp().ln_1p().max(SCAN_DT_MIN as f64);
-                let keep = (a * dt).exp();
+                let keep = match limit {
+                    None => (a * dt).exp(),
+                    Some(most) => {
+                        let (before, most) = (if t % MAMBA2_CHUNK == 0 { 0.0 } else { sum }, -most * std::f64::consts::LN_2);
+                        sum = before + a * dt;
+                        (sum.max(most) - before.max(most)).exp()
+                    }
+                };
                 let of = |at: usize| -> Vec<f64> { row[at..at + MAMBA2_STATE].iter().map(|&w| f(w)).collect() };
                 let (b, c) = (of(group), of(group + self.ng * MAMBA2_STATE));
                 for (p, st) in st.chunks_exact_mut(MAMBA2_STATE).enumerate() {
@@ -311,12 +345,23 @@ impl ScanIn {
         let state = up(crate::weights::as_bytes(&self.state))?;
         let (di, w) = (self.nh * MAMBA2_HEAD, self.width());
         let y = Buf::zeroed(self.n * di * 2)?;
-        let ws = SsdWs::sized(self.nh, self.ng, self.n)?;
+        let (ws, parts) = (SsdWs::sized(self.nh, self.ng, self.n)?, if how == Scan::Three { ScanParts::sized(dev, self.nh, self.n)? } else { None });
         let mut at = 0;
         for &n in pieces {
             let (x, dt, y) = (x.ptr + (at * w * 2) as u64, dt.ptr + (at * self.nh * 2) as u64, y.ptr + (at * di * 2) as u64);
             // SAFETY: buffers made here for all of the pieces' tokens; the stream orders the calls and is synchronized before they are read.
-            unsafe { how.launch(k, dev.stream, &ws, [x, dt], [w, self.nh], [dtb.ptr, alog.ptr, d.ptr, state.ptr, y], [n, self.nh, self.ng], SCAN_DT_MIN)? };
+            unsafe {
+                how.launch(
+                    k,
+                    dev.stream,
+                    (&ws, parts.as_ref()),
+                    [x, dt],
+                    [w, self.nh],
+                    [dtb.ptr, alog.ptr, d.ptr, state.ptr, y],
+                    [n, self.nh, self.ng],
+                    SCAN_DT_MIN,
+                )?
+            };
             at += n;
         }
         dev.sync()?;
@@ -352,39 +397,64 @@ fn scan_off(nh: usize, (state, y): &(Vec<f64>, Vec<f64>), got: &(Vec<f32>, Vec<u
 }
 
 /// `glyd-engine scancheck`: a prompt's Mamba-2 scan on random inputs, each way the kernels have (token by token, in five launches, in one: src/kern/mamba2.rs `one_launch`
-/// says which a GPU takes by itself, and this runs them all on any), against the recurrence in 64 bits on the host: prompts shorter and longer than a chunk, and one in two calls, whose state
-/// goes from the first to the second. Then the last way with one head's dt a bf16 step off at one token, a planted mistake that the same bounds have to see.
+/// says which a GPU takes by itself, and this runs them all on any; on a whole Hopper GPU also in three with the chunks beside one another, `ScanParts`), against the recurrence in 64 bits on the host: prompts shorter and longer than a chunk, and one in two calls, whose state
+/// goes from the first to the second; the same with a release's steep heads among the others (`ScanIn::steep`). Then two planted mistakes that the same bounds have to see: the last way with one head's dt a
+/// bf16 step off at one token, and against a recurrence whose sums have a limit (`SCAN_LIMIT`).
 pub fn scan_check() -> Result<()> {
     let dev = Dev::new(0)?;
     let k = KernMamba2::load(&dev)?;
     // (an AMD build's and Turing's blocks have no room for the one launch's shared memory)
-    let ways: &[Scan] = if crate::dev::smem64() { &[Scan::Tokens, Scan::Chunks] } else { &[Scan::Tokens, Scan::Chunks, Scan::One] };
+    let mut ways = vec![Scan::Tokens, Scan::Chunks];
+    if !crate::dev::smem64() {
+        ways.push(Scan::One);
+    }
+    let three = ScanParts::sized(&dev, 1, 1)?.is_some();
+    if three {
+        ways.push(Scan::Three);
+    }
     println!(
         "{}: a prompt's scan, {} ways, by itself in {}",
         dev.name,
         ways.len(),
-        if crate::kern::mamba2::one_launch(&dev) { "one launch" } else { "five launches" }
+        match (three, crate::kern::mamba2::one_launch(&dev)) {
+            (true, _) => "three launches (one for up to a chunk)",
+            (_, true) => "one launch",
+            _ => "five launches",
+        }
     );
-    let cases: [(usize, usize, &[usize]); 9] = [
-        (64, 8, &[2]),
-        (64, 8, &[31]),
-        (64, 8, &[32]),
-        (64, 8, &[33]),
-        (64, 8, &[300]),
-        (64, 8, &[1082]),
-        (64, 8, &[500, 582]),
-        (128, 8, &[300]),
-        (8, 1, &[65]),
+    let cases: [(usize, usize, bool, &[usize]); 17] = [
+        (64, 8, false, &[2]),
+        (64, 8, false, &[31]),
+        (64, 8, false, &[32]),
+        (64, 8, false, &[33]),
+        (64, 8, false, &[129]),
+        (64, 8, false, &[256]),
+        (64, 8, false, &[300]),
+        (64, 8, false, &[1082]),
+        (64, 8, false, &[500, 582]),
+        (128, 8, false, &[300]),
+        (8, 1, false, &[65]),
+        (64, 8, true, &[129]),
+        (64, 8, true, &[151]),
+        (64, 8, true, &[160]),
+        (64, 8, true, &[1088]),
+        (64, 8, true, &[160, 352]),
+        (64, 8, true, &[151, 330, 1, 600]),
     ];
     let mut bad = 0;
-    for (nh, ng, pieces) in cases {
-        let i = ScanIn::random(nh, ng, pieces.iter().sum());
-        let want = i.recurrence();
-        for &how in ways {
+    for (nh, ng, steep, pieces) in cases {
+        let i = if steep { ScanIn::steep(nh, ng, pieces.iter().sum()) } else { ScanIn::random(nh, ng, pieces.iter().sum()) };
+        let want = i.recurrence(None);
+        let heads = if steep { ", half of them steep" } else { "" };
+        for &how in &ways {
+            // (the one launch's state behind a last chunk that is not full is less exact at heads as steep as these; a change of its own holds it to these bounds)
+            if steep && how == Scan::One && pieces.iter().any(|n| n % ONE_CHUNK != 0) {
+                continue;
+            }
             let (state, other, holds) = scan_off(nh, &want, &i.on_gpu(&dev, &k, how, pieces)?);
             bad += !holds as usize;
             println!(
-                "  {nh} heads in {ng} groups, {pieces:?} tokens, {}: the worst head's state {state:.2e} off, {:.3}% of its outputs another number{}",
+                "  {nh} heads in {ng} groups{heads}, {pieces:?} tokens, {}: the worst head's state {state:.2e} off, {:.3}% of its outputs another number{}",
                 how.name(),
                 100.0 * other,
                 if holds { "" } else { "   FAIL" }
@@ -392,12 +462,21 @@ pub fn scan_check() -> Result<()> {
         }
     }
     let mut i = ScanIn::random(64, 8, 300);
-    let want = i.recurrence();
+    let want = i.recurrence(None);
     i.dt[150 * i.nh + 7] ^= 1;
     let how = ways[ways.len() - 1];
     let (state, other, holds) = scan_off(i.nh, &want, &i.on_gpu(&dev, &k, how, &[300])?);
     println!(
         "  300 tokens with one head's dt a bf16 step off at one of them, a planted mistake, {}: the worst head's state {state:.2e} off, {:.3}% of its outputs another number: {}",
+        how.name(),
+        100.0 * other,
+        if holds { "not seen   FAIL" } else { "seen" }
+    );
+    bad += holds as usize;
+    let i = ScanIn::steep(64, 8, 160);
+    let (state, other, holds) = scan_off(i.nh, &i.recurrence(Some(SCAN_LIMIT)), &i.on_gpu(&dev, &k, how, &[160])?);
+    println!(
+        "  160 tokens of steep heads against sums that stand still behind a limit, a planted mistake, {}: the worst head's state {state:.2e} off, {:.3}% of its outputs another number: {}",
         how.name(),
         100.0 * other,
         if holds { "not seen   FAIL" } else { "seen" }
@@ -1193,6 +1272,24 @@ pub fn decode(dir: &Path, out: &Path, layers: &[usize], tokens: usize) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// scancheck's steep heads (`ScanIn::steep`) see the mistake they are for: the first of them passes the limit within a chunk of a prompt just longer than one, by its bias alone, and a scan whose sums stand still behind
+    /// it is outside the check's bounds, where one that is right is inside them.
+    #[test]
+    fn steep_heads_tell_a_scan_whose_sums_have_a_limit() {
+        let f = |w: u16| crate::cpu_experts::bf16_to_f32(w) as f64;
+        let i = ScanIn::steep(8, 1, 151);
+        let dt = f(i.dt_bias[1]).exp().ln_1p();
+        assert!(f(i.a_log[1]).exp() * dt * MAMBA2_CHUNK as f64 > SCAN_LIMIT * std::f64::consts::LN_2, "a dt of {dt}");
+        let rounded = |(state, y): &(Vec<f64>, Vec<f64>)| -> (Vec<f32>, Vec<u16>) {
+            let word = |x: &f64| (crate::cpu_experts::bf16_round(*x as f32).to_bits() >> 16) as u16;
+            (state.iter().map(|&x| x as f32).collect(), y.iter().map(word).collect())
+        };
+        let want = i.recurrence(None);
+        assert!(scan_off(8, &want, &rounded(&want)).2);
+        let (_, other, holds) = scan_off(8, &want, &rounded(&i.recurrence(Some(SCAN_LIMIT))));
+        assert!(!holds && other > 0.05, "{other}");
+    }
 
     /// Some layers of a tiny glyd-v7 directory decoded to a mini checkpoint, at linnet and at wren (the experts four-bit codes and the dense matrices six-bit ones, each decoded by its own tag): every tensor the reference reads of
     /// a Mamba-2, a mixture-of-experts (its experts too) and an attention layer is there, each the very weights glyd.json hashes (the packer's own decode of its pack, or the tensor as saved), and x.bin holds the decoded

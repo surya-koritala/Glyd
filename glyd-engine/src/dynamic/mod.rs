@@ -111,7 +111,7 @@ use crate::gemma4::rotary;
 use crate::gpu_ops::{Gemm, GpuOps};
 use crate::kern::KernG4;
 use crate::kern::{lists, norm_threads, Kern, Rows};
-use crate::kern::{GdnWs, KernMamba2, KernShortConv, SsdWs};
+use crate::kern::{GdnWs, KernMamba2, KernShortConv, ScanParts, SsdWs};
 use crate::kern35::{Kern35, Mat};
 use crate::launch;
 use crate::runtime::config::ModelConfig;
@@ -2377,6 +2377,8 @@ pub struct Dyn {
     part: Buf,
     /// The Mamba-2 chunked scan's buffers where it runs in five launches (None: in one, which has none, or no such layer), and the mixture-of-experts layers' scratch.
     pub(crate) ssd: Option<SsdWs>,
+    /// A longer prompt's Mamba-2 scan with its chunks beside one another, on whole Hopper GPUs.
+    scan_parts: Option<ScanParts>,
     /// The gated delta rule's scratch for a prompt's rows.
     gdn: Option<GdnWs>,
     moe_sc: std::cell::OnceCell<crate::moe::MoeScratch>,
@@ -3936,12 +3938,10 @@ impl Dyn {
             _ => None,
         };
         // (the Mamba-2 scan's chunked workspace, for its most heads and groups, where it runs in five launches)
-        let ssd = ops()
-            .filter_map(|op| if let Op::MambaScan { nh, ng, .. } = *op { Some((nh, ng)) } else { None })
-            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
-            .filter(|_| !crate::kern::mamba2::one_launch(&dev))
-            .map(|(nh, ng)| SsdWs::sized(nh, ng, ch))
-            .transpose()?;
+        let scans =
+            ops().filter_map(|op| if let Op::MambaScan { nh, ng, .. } = *op { Some((nh, ng)) } else { None }).reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
+        let scan_parts = scans.map_or(Ok(None), |(nh, _)| ScanParts::sized(&dev, nh, ch))?;
+        let ssd = scans.filter(|_| !crate::kern::mamba2::one_launch(&dev)).map(|(nh, ng)| SsdWs::sized(nh, ng, ch)).transpose()?;
         // (the gated delta rule's two passes over a prompt, where this GPU takes them: their scratch, likewise)
         let gdn = ops()
             .filter_map(|op| if let Op::GdnDelta { nk, nv, .. } = *op { Some((nk, nv)) } else { None })
@@ -3984,6 +3984,7 @@ impl Dyn {
             host_sampling: crate::tune!("GLYD_ENGINE_HOST_SAMPLING").is_some(),
             part,
             ssd,
+            scan_parts,
             gdn,
             moe_sc,
             start: std::cell::Cell::new(0),
@@ -5014,6 +5015,10 @@ impl Dyn {
                 let (dtr, st) = (p.slot(Slot::Mix) + self.rows_before(row) + (dt_off * 2) as u64, self.state(state));
                 let (dtb, al, dd) = (p.small[dt_bias].ptr, p.small[a_log].ptr, p.small[d].ptr);
                 let (core, xc) = (p.slot(Slot::Core) + self.rows_before(nh * crate::kern::MAMBA2_HEAD), p.slot(Slot::Xc) + self.rows_before(cd));
+                if let Some(parts) = self.scan_parts.as_ref().filter(|p| self.chunked && p.takes(n)) {
+                    parts.scan(s, xc, cd as i32, dtr, row as i32, dtb, al, dd, st, core, n as i32, nh as i32, ng as i32, 0.0)?;
+                    return self.mark("Mamba-2: scan");
+                }
                 match &self.ssd {
                     None if self.chunked && n > 1 => {
                         self.kmamba.scan(s, xc, cd as i32, dtr, row as i32, dtb, al, dd, st, core, n as i32, nh as i32, ng as i32, 0.0)?

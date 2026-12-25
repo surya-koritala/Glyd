@@ -1828,9 +1828,10 @@ pub const DYNAMIC_WORK: u64 = 3 << 29;
 /// An engine's work on a GPU for `users` sequences of `ctx` tokens: `floor`, the figure its path was measured at, or, where that is more, what the buffers of its steps come to by the model's
 /// description (`StepRoom`, by which the engine makes them): they grow with the users, with the tokens guessed for their replies (`lookup`) and with the context, which a fixed figure does not.
 /// `pages`: its keys and values are in 12-bit pages. The memory a server's blocks go to the computer's through is in the steps' count; the measured figures have none of their own for it, as they
-/// leave room enough: servers of 48 users on a GPU with 7.6 GiB free, by three small models planned at those figures, never had less than 924 MiB free, more than the 768 a plan keeps.
+/// leave room enough: servers of 48 users on a GPU with 7.6 GiB free, by three small models planned at those figures, never had less than 924 MiB free, more than the 768 a plan keeps. What a prompt's
+/// Mamba-2 scan keeps between its launches (`StepRoom::scan_bytes`) comes on top of either.
 pub(crate) fn work_with(floor: u64, steps: &crate::dynamic::StepRoom, users: usize, lookup: bool, ctx: usize, pages: bool) -> u64 {
-    floor.max(steps.bytes(users, lookup, ctx, pages))
+    floor.max(steps.bytes(users, lookup, ctx, pages)) + steps.scan_bytes()
 }
 
 /// A user's share of the executor's work, and a token of its context's (`dynamic_work_for`): MiniCPM-V-4.7-1B at penguin on an L4 (prompts in chunks of
@@ -7684,6 +7685,7 @@ pub mod sizing {
         let asked = if a.has("context") || a.has("ctx") { Some(a.either("context", "ctx", 0usize)?) } else { None };
         let mut lv = level_of(a, model, &name, layout, c, gen, packed, asked)?;
         lv.draft_model = draft_model_bytes(a, packed, layout, asked)?;
+        lv.steps.0 = lv.steps.0.scan_on(devs.iter().map(|t| t.cc), a.has("exact-replies"));
         // (the GPU's rule sizes the weights the GPUs hold; the tables read by rows on the host are the plan's too, #970)
         let plan = |lv: &LevelOf| lossy_plan_of(a, &name, layout, c, free, gpu, host, devs, asked, lv);
         let p = plan(&lv)?;
@@ -9965,7 +9967,7 @@ pub mod sizing {
         let nl = c.layers().unwrap_or(0);
         // (the executor's work on each GPU for the sequences a server holds, each its share at the context; a run's one: `dynamic_work_for`)
         let work_users = if served(a) && seq.is_some() { users } else { 1 };
-        let steps = crate::dynamic::StepRoom::of(low, DYN_CHUNK).of_server(served(a));
+        let steps = crate::dynamic::StepRoom::of(low, DYN_CHUNK).of_server(served(a)).scan_on(devs.iter().map(|t| t.cc), a.has("exact-replies"));
         let lookup = served(a) && !a.has("no-draft");
         let work_for = |k: usize| crate::plan::work_with(crate::plan::dynamic_work_for(k, ctx), &steps, k, lookup, ctx, pages);
         let room_on = |free: u64| crate::plan::room_of(free).saturating_sub(work_for(work_users));

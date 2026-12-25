@@ -29,6 +29,11 @@ packed models on the Hugging Face Hub carry their base model's license.
 The scan of a prompt in one launch in glyd-engine/kernels/scan.cu follows state-spaces/mamba's kernels (Apache License 2.0, Copyright (c) 2024, Tri Dao, Albert Gu) as
 vLLM carries them (Apache License 2.0), changed as the file says.
 
+The scan of a prompt with its chunks beside one another on Hopper GPUs, glyd-engine/kernels/scan_hopper.cu, follows vLLM's (Apache License 2.0, Copyright contributors to the vLLM project;
+vllm/model_executor/layers/mamba/ops/ssd_combined.py, ssd_chunk_state.py, ssd_state_passing.py, ssd_bmm.py and ssd_chunk_scan.py), adapted there from state-spaces/mamba's kernels
+(https://github.com/state-spaces/mamba; Apache License 2.0, Copyright (c) 2024, Tri Dao, Albert Gu). It is written anew for wgmma in three launches; the head of the file says what was
+taken and what was changed.
+
 The Hopper kernels in glyd-engine/kernels/dense_hopper.cu (the products of a prompt's many rows and of a step's few by a whole matrix) are written after the dense product of humming (humming-kernels
 0.1.21, https://github.com/vllm-project/humming; Apache License 2.0; the Humming contributors), changed to our packs' own layouts and to a sum that is the same in every run; the head
 of that file says what was taken and what was changed.
