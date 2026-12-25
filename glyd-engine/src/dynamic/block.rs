@@ -371,6 +371,18 @@ pub(super) struct BlockRun {
     cand: Buf,
     val: Buf,
     scores: Buf,
+    /// A check's planted fault in the choice among pairs (`Astray`).
+    pub astray: std::cell::Cell<Option<Astray>>,
+}
+
+/// A fault planted in a block's choice among pairs, which its check is to name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(feature = "dev"), allow(dead_code))]
+pub(super) enum Astray {
+    /// Each row's best token is left out of its candidates, and the one after its last is in.
+    Candidates,
+    /// Each candidate is scored after the token before it by the wrong table of the two.
+    Scores,
 }
 
 impl BlockRun {
@@ -379,8 +391,13 @@ impl BlockRun {
         let Some((block, _, first, pairs)) = front(h) else { return Ok(None) };
         let (rows, top) = (block - first, pairs.map_or(0, |p| p.pick.top));
         let room = |n: usize| Buf::zeroed(4 * (if pairs.is_some() { rows * n } else { 0 }).max(1));
-        Ok(Some(BlockRun { kern: KernBlockDraft::load(dev)?, cand: room(TOPK)?, val: room(TOPK)?, scores: room(top)? }))
+        Ok(Some(BlockRun { kern: KernBlockDraft::load(dev)?, cand: room(TOPK)?, val: room(TOPK)?, scores: room(top)?, astray: Default::default() }))
     }
+}
+
+/// How many of a row's best tokens are left out of its candidates: none, but by the planted fault.
+fn left_out(kb: &BlockRun) -> usize {
+    (kb.astray.get() == Some(Astray::Candidates)) as usize
 }
 
 /// What a check reads of a block's guesses: each row's logits, and the candidates and scores of each choice among pairs (none where the largest logit is it).
@@ -420,7 +437,9 @@ impl Dyn {
                 };
                 self.kern.topk_rows(s, dr.p.logits.at(0, rows)?, vocab as i32, rows as u32, kb.cand.ptr, kb.val.ptr)?;
                 self.lin(&dr.p.mats[p.hidden], dr.p.slot(Slot::H) + (first * dr.p.d.hidden * 2) as u64, rows, dr.p.slot(Slot::In))?;
-                let (cand, tables) = ((kb.cand.ptr, kb.val.ptr), (before.ptr, after.ptr, p.vocab));
+                let (skip, wrong) = (left_out(kb), kb.astray.get() == Some(Astray::Scores));
+                let cand = (kb.cand.ptr + 4 * skip as u64, kb.val.ptr + 4 * skip as u64);
+                let tables = if wrong { (after.ptr, before.ptr, p.vocab) } else { (before.ptr, after.ptr, p.vocab) };
                 kb.kern.pairs(s, &p.pick, cand, dr.p.slot(Slot::In), tables, last, rows, (dr.p.tok.ptr, kb.scores.ptr))?;
             }
             copy_d2h_async(self.host.ptr, dr.p.tok.ptr, 4 * rows, s)?;
@@ -443,7 +462,8 @@ impl Dyn {
                 let (mut cand, mut scores) = (vec![0i32; rows * TOPK], vec![0f32; rows * p.pick.top]);
                 kb.cand.read(0, &mut cand)?;
                 kb.scores.read(0, &mut scores)?;
-                let row = |j: usize| cand[j * TOPK..].iter().map(|&c| c as u32).zip(scores[j * p.pick.top..][..p.pick.top].iter().copied()).collect();
+                let skip = left_out(kb);
+                let row = |j: usize| cand[j * TOPK + skip..].iter().map(|&c| c as u32).zip(scores[j * p.pick.top..][..p.pick.top].iter().copied()).collect();
                 seen.scores = (0..rows).map(row).collect();
             }
         }

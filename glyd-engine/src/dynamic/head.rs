@@ -971,6 +971,16 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     let chunk: usize = a.num("chunk", 64usize)?;
     let split = super::split::split_args(a)?;
     let sim = a.has("sim");
+    let plant = match a.flag("plant") {
+        None => None,
+        Some("candidates") => Some(super::block::Astray::Candidates),
+        Some("scores") => Some(super::block::Astray::Scores),
+        Some(x) => {
+            return err(format!(
+                "draftcheck --plant {x}: candidates (each row's best token left out of them) or scores (the two tables of pairs changed about)"
+            ))
+        }
+    };
     if sim && !["deepseek-v4", "deepseek-v41"].contains(&case) {
         return err(format!("draftcheck {case} --sim: the release's simulated quantizations are the compressed attention's (deepseek-v4, deepseek-v41)"));
     }
@@ -979,7 +989,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     if q4 {
         crate::logits::tables_at_4_bits(&dir, &|_| true)?;
     }
-    let r = check_on(case, &dir, level, (k, tokens, chunk), &split, sim);
+    let r = check_on(case, &dir, level, (k, tokens, chunk), &split, sim, plant);
     std::fs::remove_dir_all(&dir).ok();
     let (bits_ok, held_ok) = r?;
     if !(bits_ok && held_ok) {
@@ -1147,6 +1157,7 @@ fn check_on(
     (k, tokens, chunk): (usize, usize, usize),
     split: &(Vec<usize>, Vec<i32>),
     sim: bool,
+    plant: Option<super::block::Astray>,
 ) -> Result<(bool, bool)> {
     use crate::logits::{compare, level_layout, Bound, Fixture, HeadRef, HeadRow, Row};
     let layout = level_layout(level)?;
@@ -1159,6 +1170,12 @@ fn check_on(
         Some(h) => block_of(h).map(|b| b.0).or(super::block::front(h).map(|(b, _, first, _)| b - first)).map_or(k, |b| k.min(b)),
         None => k,
     };
+    if plant.is_some() {
+        match &drafted.kblock {
+            Some(b) if drafted.draft.as_ref().and_then(|x| super::block::front(&x.p.d)).is_some_and(|f| f.3.is_some()) => b.astray.set(plant),
+            _ => return err(format!("draftcheck {case} --plant: its drafter chooses among no pairs (the dense case's does)")),
+        }
+    }
     let vocab = plain.big.d.vocab;
     let mut staged = match split {
         (cuts, _) if cuts.is_empty() => None,
@@ -1528,8 +1545,8 @@ fn blocks_held(
         chosen: usize,
         candidates: usize,
         others: usize,
-        /// How far the farthest of `others` lies below the reference's last candidate, by the reference's logits.
-        below: f32,
+        /// The largest difference of the reference's logits between a candidate only it has and one only the head has.
+        apart: f32,
         most: f32,
     }
     let mut pairs = PairsSeen::default();
@@ -1557,13 +1574,15 @@ fn blocks_held(
             let best = s.iter().fold(None, |b: Option<&(u32, f32)>, x| if b.is_none_or(|b| x.1 > b.1) { Some(x) } else { b });
             pairs.rows += 1;
             pairs.chosen += (best.map(|b| b.0) == Some(drafts[j])) as usize;
-            let last = r.logits[j].iter().zip(&r.base[j]).filter(|x| x.0.is_finite()).map(|x| *x.1).fold(f32::INFINITY, f32::min);
+            let own: std::collections::BTreeSet<usize> = s.iter().map(|x| x.0 as usize).collect();
+            let only =
+                r.logits[j].iter().enumerate().filter(|x| x.1.is_finite() && !own.contains(&x.0)).map(|x| r.base[j][x.0]).fold(f32::NEG_INFINITY, f32::max);
             for &(c, z) in s {
                 match r.logits[j].get(c as usize) {
                     Some(w) if w.is_finite() => pairs.most = pairs.most.max((z - w).abs()),
                     _ => {
-                        (pairs.others, pairs.below) =
-                            (pairs.others + 1, pairs.below.max(last - r.base[j].get(c as usize).copied().unwrap_or(f32::NEG_INFINITY)))
+                        pairs.others += 1;
+                        pairs.apart = pairs.apart.max(only - r.base[j].get(c as usize).copied().unwrap_or(f32::NEG_INFINITY));
                     }
                 }
             }
@@ -1649,20 +1668,21 @@ fn blocks_held(
         taps.top1.0,
         taps.top1.1
     );
-    // (a score is a logit and a product of rank values: its difference is held to the logits' own largest, a product's beside it. A candidate the reference does
-    // not have is one whose logit the two engines' difference can lift past the reference's last: twice it, the one's and the other's)
-    let pairs_ok = pairs.chosen == pairs.rows && pairs.below <= 2.0 * v.max_dlogit && pairs.most <= 4.0 * v.max_dlogit.max(0.01);
+    // (a score is a logit and a product of rank values: its difference is held to the logits' own largest, a product's beside it. Of two
+    // tokens that the head and the reference rank the other way about, the logits lie no farther apart than both differ from the reference's together: twice it)
+    let pairs_ok = pairs.chosen == pairs.rows && pairs.apart <= 2.0 * v.max_dlogit && pairs.most <= 4.0 * v.max_dlogit.max(0.01);
     if form.flash.as_ref().is_some_and(|f| f.pairs.is_some()) {
         println!(
-            "{} the choice among pairs on its own choices: {} rows, the token its best candidate's in {}; {} of {} candidates not the reference's, the farthest {:.4} below its last one (at most {:.4}), the largest difference of a score {:.4}",
+            "{} the choice among pairs on its own choices: {} rows, the token its best candidate's in {}; {} of {} candidates not the reference's, the farthest {:.4} apart from one it has in its place (at most {:.4}), the largest difference of a score {:.4} (at most {:.4})",
             if pairs_ok && pairs.rows > 0 { "PASS" } else { "FAIL" },
             pairs.rows,
             pairs.chosen,
             pairs.others,
             pairs.candidates,
-            pairs.below,
+            pairs.apart,
             2.0 * v.max_dlogit,
-            pairs.most
+            pairs.most,
+            4.0 * v.max_dlogit.max(0.01)
         );
         return Ok(v.ok && pairs_ok && pairs.rows > 0);
     }
