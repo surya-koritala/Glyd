@@ -337,7 +337,7 @@ pub fn describe_draft(dc: &ConfigG4, c: &ConfigG4) -> ModelDesc {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dev"))]
 mod tests {
     use super::*;
 
