@@ -3461,10 +3461,12 @@ __device__ __forceinline__ void attn_body(const AttnParams P) {
         for (int i = 0; i < 8; i++) o[m][i][0] = o[m][i][1] = o[m][i][2] = o[m][i][3] = 0.f;
     }
 
-    __shared__ __align__(16) float s_o[NW][8 * NB][D];  // (the partials' outputs, after the page loop)
-    __shared__ __align__(16) __nv_bfloat16 s_kv[BF16 && NB == 1 ? NW : 1][16][TROW];
-    __nv_bfloat16* tile = NB == 1 ? &s_kv[BF16 && NB == 1 ? warp : 0][0][0] : reinterpret_cast<__nv_bfloat16*>(&s_o[warp][0][0]);  // (16 columns: a warp's own part of s_o holds a tile and is free until the loop has ended)
-    static_assert(NB == 1 || sizeof(float) * 8 * NB * D >= sizeof(__nv_bfloat16) * 16 * TROW);
+    // (the partials' outputs, after the page loop. Until then a warp's own part of them holds its tile of a bf16 page: with a tile beside them a block takes twice the shared memory, and fewer blocks run at
+    // once. 8 columns of D floats are as wide as a tile without the room between its rows, so there they have it too)
+    constexpr int OROW = BF16 && NB == 1 ? TROW : D;
+    __shared__ __align__(16) float s_o[NW][8 * NB][OROW];
+    __nv_bfloat16* tile = reinterpret_cast<__nv_bfloat16*>(&s_o[warp][0][0]);
+    static_assert(!BF16 || sizeof(float) * 8 * NB * OROW >= sizeof(__nv_bfloat16) * 16 * TROW);
     Buf cur, nxt;  // the page in hand, and (PIPE) the next one
     int pg = p0 + pw;
     [[maybe_unused]] int par = 0;  // (HALVES 2: the scores' buffer of this page, one of two in turn)
