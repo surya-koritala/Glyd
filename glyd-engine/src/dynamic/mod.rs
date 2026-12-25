@@ -3673,9 +3673,18 @@ impl Dyn {
         shapes.sort_unstable();
         shapes.dedup();
         let mut need = 0usize;
-        for m_ in 1..=ch as i64 {
-            for &(oo, kk, twelve) in &shapes {
-                need = need.max(lib.linear_workspace(twelve, oo, kk, m_)?);
+        // (a shape whose every matrix the product of many rows takes, by one of them: at such counts the library's product and its room, whole sums a split of the columns on Hopper, are not used)
+        let by_many = |s: &(i64, i64, bool)| -> Option<&PackBuf> {
+            let k = many.as_ref().filter(|_| !rows::exact() && !block_shapes.contains(s))?;
+            let mut of = packed.iter().copied().filter(|p| (p.pack.rows, p.pack.cols, p.pack.is_twelve()) == *s);
+            of.clone().all(|p| k.takes(&p.pack, crate::dense_hopper::FROM)).then(|| of.next()).flatten()
+        };
+        for s in &shapes {
+            let taken = by_many(s);
+            for m_ in 1..=ch {
+                if !taken.is_some_and(|p| many.as_ref().is_some_and(|k| k.takes(&p.pack, m_))) {
+                    need = need.max(lib.linear_workspace(s.2, s.0, s.1, m_ as i64)?);
+                }
             }
         }
         if let Some(lm) = big.mats[d.lm].packed_opt() {
@@ -3726,6 +3735,10 @@ impl Dyn {
             for p in packed.iter().copied().chain(big.mats[d.lm].packed_opt()) {
                 need = need.max(crate::fold::even_room(p.whole_rows(), p.pack.cols as usize));
             }
+        }
+        // (the product of many rows adds up the tiles that its blocks share in the same place, whichever matrix comes to it: a layer's, the head's, a draft model's)
+        if let Some(k) = &many {
+            need = need.max(k.room());
         }
         let ws = Buf::zeroed(need)?;
         let done = Buf::zeroed(4 << 18)?;
@@ -4385,7 +4398,7 @@ impl Dyn {
             return (0..m).step_by(rows::EXACT_ROWS).try_for_each(|at| self.lin_whole(p, x + at as u64 * xs, rows::EXACT_ROWS.min(m - at), y + at as u64 * ys));
         }
         if let Some(many) = self.many.as_ref().filter(|k| k.takes(&p.pack, m)) {
-            return many.run(s, &p.pack, x, y, m);
+            return many.run(s, &p.pack, x, y, m, &self.ws, &self.done);
         }
         if self.decoded_way(p, m)? {
             self.lib.unpack(&p.pack, 0, p.pack.rows, self.scratch_w.ptr, s)?;

@@ -1032,7 +1032,7 @@ mod bench {
             let want: Vec<&str> = a.flag("shapes").filter(|s| *s != "all").map(|s| s.split(',').collect()).unwrap_or_default();
             let mut r = Rng(0xFEED_0000_0000_0002);
             let t = Timer::new()?;
-            println!("{:<15} {:>7} {:>7} {:>3} {:>6} | {:>9} {:>8} {:>6}", "matrix", "rows", "cols", "bits", "M", "lib us", "TFLOPS", "of 104");
+            println!("{:<15} {:>7} {:>7} {:>3} {:>6} | {:>7} {:>9} {:>8} {:>6}", "matrix", "rows", "cols", "bits", "M", "ws MiB", "lib us", "TFLOPS", "of 104");
             for &(name, rows, cols) in SHAPES.iter().filter(|s| want.is_empty() || want.iter().any(|w| s.0.starts_with(w))) {
                 for &b in &bits {
                     let d = upload(&random_pack(b, rows, cols, &mut r))?;
@@ -1041,7 +1041,8 @@ mod bench {
                         let x = Buf::new(xs.len() * 2)?;
                         x.write(0, &xs)?;
                         let y = Buf::zeroed(m * rows * 2)?;
-                        let ws = Buf::zeroed(lib.linear_workspace(false, rows as i64, cols as i64, m as i64)?.max(16))?;
+                        let theirs = lib.linear_workspace(false, rows as i64, cols as i64, m as i64)?;
+                        let ws = Buf::zeroed(theirs.max(many.as_ref().map_or(16, |k| k.room())))?;
                         let done = Buf::zeroed(1 << 20)?;
                         // SAFETY: live device buffers of the sizes the product reads and writes.
                         let once = || unsafe { lib.linear(&d.pack, x.ptr, m as i64, y.ptr, ws.ptr, ws.bytes, done.ptr, dev.stream) };
@@ -1056,7 +1057,11 @@ mod bench {
                         }
                         let us = t.stop(dev.stream)? as f64 * 1e3 / reps as f64;
                         let tf = 2.0 * m as f64 * rows as f64 * cols as f64 / us / 1e6;
-                        print!("{name:<15} {rows:>7} {cols:>7} {b:>3} {m:>6} | {us:>9.1} {tf:>8.1} {:>5.0}%", 100.0 * tf / 104.0);
+                        print!(
+                            "{name:<15} {rows:>7} {cols:>7} {b:>3} {m:>6} | {:>7.1} {us:>9.1} {tf:>8.1} {:>5.0}%",
+                            theirs as f64 / 1048576.0,
+                            100.0 * tf / 104.0
+                        );
                         let Some(many) = many.as_ref().filter(|k| k.takes(&d.pack, m)) else {
                             println!();
                             continue;
@@ -1064,7 +1069,7 @@ mod bench {
                         let theirs = vals(&dev, &y, m * rows)?;
                         y.fill_async(0x7F, dev.stream)?;
                         // SAFETY: as above.
-                        let once = || unsafe { many.run(dev.stream, &d.pack, x.ptr, y.ptr, m) };
+                        let once = || unsafe { many.run(dev.stream, &d.pack, x.ptr, y.ptr, m, &ws, &done) };
                         once()?;
                         let mut mine = vals(&dev, &y, m * rows)?;
                         let far = far_off(&dev, &lib, &d.pack, &xs, (&mine, &theirs), m)?;

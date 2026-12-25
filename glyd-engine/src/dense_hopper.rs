@@ -27,17 +27,15 @@ const TILES: [Tile; 3] = [Tile { rows: 128, cluster: 1 }, Tile { rows: 160, clus
 /// A block's shared memory by layout (four, five and six bits, the exact four) and tile (the kernels' assertions hold them to these).
 const SHARED: [[u32; 3]; 4] = [[194_816, 201_984, 218_368], [205_056, 210_176, 226_560], [215_296, 218_368, 198_912], [194_816, 201_984, 218_368]];
 
-/// The counts of `done`: one for each tile of a product (a cluster's blocks, a group of outputs, a tile of rows).
+/// The most counts a product takes of `done`: one for each of its tiles (a cluster's blocks, a group of outputs, a tile of rows).
 const COUNTS: usize = 1 << 16;
 
-/// The kernels, and the room the blocks that share a tile add it up in.
+/// The kernels.
 pub struct DenseHopper {
     // [as `SHARED`][`TILES`]
     kernels: [[ByArgs<ArgsOf<crate::kt::manyrows128l4>>; 3]; 4],
     /// The blocks of each tile's kernel that the GPU runs at once.
     blocks: [u32; 3],
-    parts: Buf,
-    done: Buf,
 }
 
 /// Whether this product was measured on a GPU's class: a whole Hopper GPU. Measured 2026-12-25 on an H100 PCIe (114 processors) against the library's product.
@@ -105,9 +103,12 @@ impl DenseHopper {
                 }
             }
         }
-        // (two of a tile's sums a block: the tile it ends and the one it begins)
-        let room = TILES.iter().zip(blocks).map(|(t, b)| b as usize * 2 * t.rows * OUTPUTS * 4).max().unwrap_or(0);
-        Ok(Some(DenseHopper { kernels, blocks, parts: Buf::new(room)?, done: Buf::zeroed(COUNTS * 4)? }))
+        Ok(Some(DenseHopper { kernels, blocks }))
+    }
+
+    /// The bytes of the workspace a product takes at most, where the blocks that share a tile add it up: two of a tile's sums a block, of the tile it ends and the one it begins.
+    pub fn room(&self) -> usize {
+        TILES.iter().zip(self.blocks).map(|(t, b)| b as usize * 2 * t.rows * OUTPUTS * 4).max().unwrap_or(0)
     }
 
     /// Whether a product of `m` rows by `w` is this one: a layout it reads, columns and rows in whole blocks of 64.
@@ -119,11 +120,14 @@ impl DenseHopper {
         }
     }
 
-    /// y [m, rows] bf16 = x [m, cols] bf16 by `w`, which `takes` said yes to.
+    /// y [m, rows] bf16 = x [m, cols] bf16 by `w`, which `takes` said yes to, in the library products' own workspace `ws` and counts `done`.
     ///
     /// # Safety
-    /// The pack is live, `x` holds [m, cols] and `y` [m, rows]; one stream runs a DenseHopper's products in turn.
-    pub unsafe fn run(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize) -> Result<()> {
+    /// The pack is live, `x` holds [m, cols] and `y` [m, rows]; `ws` has `room` bytes, `done` is `COUNTS` counts that are zero and are left so, and one stream runs the products that share them in turn.
+    pub unsafe fn run(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, ws: &Buf, done: &Buf) -> Result<()> {
+        if ws.bytes < self.room() || done.bytes < COUNTS * 4 {
+            return err("a product of many rows in a workspace too small for it");
+        }
         let (Words::Tiered { blocks, .. }, Some((l, base))) = (&w.words, layout(w)) else { return err("a product of many rows of a layout it does not read") };
         let (rows, cols) = (w.rows as usize, w.cols as usize);
         let i = tile(rows, cols, m);
@@ -132,9 +136,9 @@ impl DenseHopper {
         let grid = clusters(self.blocks[i], i, rows, cols, m) * t.cluster;
         let (n, c, m) = (rows as i32, cols as i32, m as i32);
         if t.cluster == 1 {
-            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem shared, s; map, w.data, *blocks, base, y, n, c, m, self.parts.ptr, self.done.ptr);
+            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem shared, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr);
         }
-        let mut args = (map, w.data, *blocks, base, y, n, c, m, self.parts.ptr, self.done.ptr);
+        let mut args = (map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr);
         crate::dev::kernel_for(k, &args).launch_clusters(grid, THREADS, shared, t.cluster, s, &mut KernelArgs::ptrs(&mut args))
     }
 }
