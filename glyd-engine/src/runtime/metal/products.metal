@@ -41,8 +41,10 @@ template <uint BITS> struct GqLane {
 // w (65537 s) = 65536 w s + w s is rounded once, at the last bit a bf16 keeps of w s (a tie goes to the even one: 65536 w s has no bit there), and taking
 // 65536 w s off again is exact. So for every scale from 2^-97 to 2^103.
 template <typename V> inline V gq_rounded(V w, V s) { return fma(w, s * -65536.0f, w * (s * 65537.0f)); }
-template <uint BITS> inline float2 gq_weights(float2 codes, float2 s) { return gq_rounded(codes - float(1u << (BITS - 1)), s); }
 // Of codes as they are read: one is made a number by its bits, a half of 1024 + code less 1024 and the offset (exact), in less time than a conversion takes.
+template <uint BITS> inline float2 gq_weights(ushort2 codes, float2 s) {
+    return gq_rounded(float2(as_type<half2>(ushort2(codes | 0x6400)) - half(1024 + (1u << (BITS - 1)))), s);
+}
 template <uint BITS> inline float4 gq_weights(ushort4 codes, float4 s) {
     return gq_rounded(float4(as_type<half4>(ushort4(codes | 0x6400)) - half(1024 + (1u << (BITS - 1)))), s);
 }
@@ -111,7 +113,7 @@ inline void few_block(Rows<TOKENS> rows, uint n, device const uchar* data, devic
                 uint2 u = uint2(extract_bits(low[t], 16 * jl + 4 * jh, 4), extract_bits(low[t], 16 * jl + 8 + 4 * jh, 4));
                 if (BITS == 6) u |= uint2(extract_bits(high[t], 16 * jl + 2 * jh, 2), extract_bits(high[t], 16 * jl + 4 + 2 * jh, 2)) << 4;
                 if (BITS == 5) u |= uint2(extract_bits(high[t], 16 * jl + jh, 1), extract_bits(high[t], 16 * jl + 2 + jh, 1)) << 4;
-                float2 w = gq_weights<BITS>(float2(u), s);
+                float2 w = gq_weights<BITS>(ushort2(u), s);
 #pragma clang loop unroll(full)
                 for (uint i = 0; i < TOKENS; i++) sum[i] = fma(w, TOKENS == 1 ? fours[c / 4][c % 4] : simd_broadcast(own[i], ushort(16 * h + c)), sum[i]);
             }
