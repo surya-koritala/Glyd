@@ -11,7 +11,7 @@ what each tool needs, with the real port and model. It changes nothing and never
 | `ollama` libraries, LangChain `ChatOllama` | `OLLAMA_HOST=http://127.0.0.1:8000` (`--ollama-port 11434` for programs that look at Ollama's port) | `ollama` |
 | Open WebUI (container) | its Ollama and OpenAI connections set to the server | `open-webui` |
 | Continue | `~/.continue/config.yaml`: a chat model through the OpenAI API | `continue` |
-| OpenCode | a provider of its own through the OpenAI API (`glyd code` opens it with nothing to set up, [below](#opencode-glyd-code)) | `opencode` |
+| OpenCode | a provider of its own through the OpenAI API (`glyd code` opens a build of it with nothing to set up, [below](#a-coding-agent-glyd-code)) | `opencode` |
 
 The model name can be anything: the server answers with the one it runs. `GET /v1/models` shows it. Without a key set, any
 key works; with `GLYD_API_KEY` set on the server, use that key.
@@ -82,37 +82,58 @@ arguments are of the schema's types, enums and bounds, and every key the schema'
 tool says `"strict": true` (both in the [API reference](api.md), Calls held to their schemas). An agent sends every tool's schema with each request, and a long
 task grows the chat: start the server with a context to fit it (`--context N`, above).
 
-## OpenCode: glyd code
+## A coding agent: glyd code
 
 ```sh
 cd my-project
 glyd code qwen3.8:27b
 ```
 
-opens [OpenCode](https://opencode.ai), a coding agent for the terminal, in this folder and already working on that model, on this computer. OpenCode is a
-project of its own, with its own licence and its own releases: Glyd ships none of it, and where it is not installed `glyd code` prints its install line and ends.
+opens **Glyd Code**, a coding agent for the terminal, in this folder and already working on that model, on this computer.
 
+Glyd Code is based on [OpenCode](https://opencode.ai) (MIT). It is not made by or affiliated with the OpenCode team. It is their program at a fixed version
+with a few changes of ours, all of them in the folder [`code/`](https://github.com/surya-koritala/Glyd/tree/main/code): our name and colours, what Glyd says of the
+model, folders of its own, and no call to a server that you did not set up.
+
+No release of Glyd has Glyd Code yet. Until one has, `glyd code` opens the OpenCode that is installed, and what is below comes with that release.
+
+- **The program.** It is not part of Glyd's own download. The first `glyd code` says how large it is and asks once; it then downloads the one that belongs to
+  this version of Glyd, and checks it as `glyd update` checks a release. `glyd update --glyd-code` does the same with no question. `glyd code --remove` takes it
+  away, and leaves your settings and conversations. Its licences are beside it (`LICENSES.txt`). It has no certificate from Apple or Microsoft yet, so a copy that you
+  download by hand in a browser may be stopped at its first start: [Unsigned downloads](install.md#unsigned-downloads) says how to go on.
 - **The model.** Where a `glyd serve` or the background service runs here already, its model is used, and `glyd code` alone is enough. Else the model you
-  name is loaded, and let go when OpenCode ends. The first line says which model answers, at which level, and with how much context. OpenCode
-  ends with `glyd code` too: where that is killed, OpenCode and what it started are ended, and the model it loaded is let go.
+  name is loaded (and downloaded first, where it is not here), and let go when Glyd Code ends, or is killed. The first line says which model answers, at which
+  level, and with how much context; the panel beside the conversation says it too, with the memory the model holds. Where `glyd code` itself is killed, Glyd Code
+  and what it started end with it.
+- **Another model.** `ctrl+p`, then *Switch model*, lists every model of this computer that calls tools. Choosing one loads it, which the screen says while it lasts.
+  Where a `glyd serve` of yours answers, its one model is the list.
 - **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
-  them at the same level, and says so where fewer than 32,768 are left. `--context N` sets it. OpenCode is told the server's window, and shortens its
-  history before that is full.
-- **Your own settings stay yours.** Glyd's settings are given to that one start of OpenCode, in its environment. No file of yours is changed, and your other providers
-  stay in its list of models. Its free cloud models are hidden for that start.
-- **What can leave this computer.** OpenCode's own two agents, `build` and `plan`, work on Glyd's model whatever a project's `opencode.json` says. An agent
-  that a project adds and gives another model keeps that model, so work handed to it goes to that model's provider.
+  them at the same level, and says so where fewer than 32,768 are left. `--context N` sets it. The history is shortened before the window is full.
+- **What can leave this computer.** By itself, nothing: there is no check for updates, no report of use, no hosted model, no sharing of conversations. A provider,
+  a tool server or a plugin that you add is asked when you use it, and so is a page your model fetches or a search you have allowed. An agent that a project adds and
+  gives another model keeps that model, so work handed to it goes to that model's provider; the two agents Glyd Code starts with, `build` and `plan`, work on
+  Glyd's model whatever a project's settings say.
 - **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it
-  was started by your own account. Where the server has ended, OpenCode says so and nothing is sent. Another server you trust can be put in OpenCode's own
-  settings: `glyd connect opencode` prints them.
-- **OpenCode's own words** follow `--`: `glyd code MODEL -- --auto`, `glyd code MODEL -- run "TASK"` for one task with no screen. Words that would replace the
-  model, the server, the folder or the page's address are refused before anything is loaded.
-- **Going on with a conversation.** When OpenCode ends, `glyd code` prints the command that opens the conversation again on Glyd's model, such as
-  `glyd code MODEL -- --session ID`. (OpenCode's own line for it, `opencode -s ID`, opens it with your own settings.) A conversation begun on another
-  provider's model goes on with Glyd's from there.
+  was started by your own account. Where the server has ended, Glyd Code says so and nothing is sent.
+- **Its settings** are in `~/.config/glyd/code`, its conversations in `~/.local/share/glyd/code`. An OpenCode that you have installed is not touched, and touches
+  nothing of it. A project's own `opencode.json` and `.opencode` folder are read, as OpenCode reads them.
+- **Its own words** follow `--`: `glyd code MODEL -- --auto`, `glyd code MODEL -- run "TASK"` for one task with no screen, `glyd code -- mcp list`. Words that would
+  replace the model, the server or the folder are refused before anything is loaded.
+- **Going on with a conversation.** When Glyd Code ends, it prints the command that opens the conversation again, such as `glyd code MODEL -- --session ID`.
+- **Not in it.** OpenCode can also drive Claude Code through Anthropic's Claude Agent SDK. The licence of that SDK does not let us pass it on, so this part is
+  left out. The page in the browser is not there yet.
 
-`--dir FOLDER` works in another folder. `--web` opens OpenCode's page in the browser in place of its screen in the terminal: it listens on this computer alone,
-behind a password made for that start, and the link that opens it signs you in once, within five minutes; Ctrl-C in the terminal ends it. `glyd code` needs OpenCode 2 or later.
+`--dir FOLDER` works in another folder.
+
+### With an OpenCode of your own
+
+Where you say no to the download and [OpenCode](https://opencode.ai) 2 or later is installed here, `glyd code` opens that instead, now and from then on. It does the same
+where nobody is there to ask, and for `--web`, which opens OpenCode's page in the browser: on this computer alone, behind a password made for that start,
+by a link that signs you in once, within five minutes; Ctrl-C in the terminal ends it.
+
+Glyd's settings are given to that one start of OpenCode, in its environment. No file of yours is changed, and your other providers stay in its list of models. Its
+free cloud models are hidden for that start. When it ends, `glyd code` prints the command that goes on with the conversation on Glyd's model. (OpenCode's own line
+for it, `opencode -s ID`, opens it with your own settings.) Another server that you trust can be put in OpenCode's own settings: `glyd connect opencode` prints them.
 
 ## Coding agents
 

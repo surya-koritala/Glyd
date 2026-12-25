@@ -1,0 +1,217 @@
+# OpenCode's own tests that fail in Glyd Code, by what each holds that Glyd Code does otherwise (code/tests.sh). PACKAGE, a tab, the test's name. All were read
+# with OpenCode 2.6.7; a new version's fresh ones are read before they are added.
+
+# their Claude Agent, whose SDK is not under a licence we may pass on, is left out
+core	Claude accounts > a failure that is not a limit is shown without trying another account or moving the chat
+core	Claude accounts > a limit after output is shown as an error, and the next turn moves
+core	Claude accounts > a logged-out account fails with the command to log in to its folder, without moving on
+core	Claude accounts > a model with one configDir is pinned to it, even when it is refused
+core	Claude accounts > a new chat starts on the account that last worked
+core	Claude accounts > a new fork starts on its parent's account and forks the parent's transcript
+core	Claude accounts > a refused chat retries unseen on the next account and stays there
+core	Claude accounts > a side call starts on its chat's account and can rotate without moving the chat
+core	Claude accounts > an API key in settings skips rotation
+core	Claude accounts > when every account refuses, the chat shows one error and keeps its account for the next request
+core	Claude history branches > a branch is forked and deleted in the chat's own Claude config folder
+core	Claude history branches > a failed compaction deletes its temporary branch and keeps the unmodified primary history resumable
+core	Claude history branches > a fork finds its source after reload and rebuilds safely if that transcript has disappeared
+core	Claude history branches > an edited earlier reply forks before it and sends the edited history
+core	Claude history branches > cancelling one generate branch leaves another and the primary session usable, and deletes both temporary branches
+core	Claude history branches > compaction leaves a parked tool turn running and the next primary request starts from the summary
+core	Claude history branches > undo resends an unchanged question, then branches again using remapped checkpoints
+core	Claude session > exit code 0 before a result reports failure and allows cleanup
+core	Claude session > exit code 1 before a result reports failure and allows cleanup
+core	Claude sessions > a logged-out model folder fails with the command to log in to it, and leaves the provider's status
+core	Claude sessions > a missing Claude transcript is rebuilt from history
+core	Claude sessions > a turn arriving during idle shutdown waits for the old process, then resumes its session
+core	Claude sessions > cancellation drains past the interrupt receipt before accepting another turn
+core	Claude sessions > cancelled history resumes after a registry restart without replaying the partial reply
+core	Claude sessions > cancelling during startup closes it and does not save a nonexistent session
+core	Claude sessions > changes model and effort live, and resumes when the output limit changes or is cleared
+core	Claude sessions > chat checks compatibility before sending a prompt
+core	Claude sessions > chat keeps the Claude Code preset when OpenCode's built-in prompt changes
+core	Claude sessions > closing the registry interrupts and drains a running side call
+core	Claude sessions > conversation branches send the chat's tools and system prompt, and a tool call ends the branch
+core	Claude sessions > each Claude config folder keeps its own Claude session, and switching back catches up
+core	Claude sessions > standalone generation uses only the caller's prompt and optional output tool
+core	Claude sessions > streams consecutive turns once, on one process, with per-turn usage
+core	Claude sessions > titles use their own task prompt in a throwaway session that leaves the chat alone
+core	Claude tool steps > a bare tool name and its MCP name both reach OpenCode once
+core	Claude tool steps > a last step without tools stops the parked turn and resumes with the saved result
+core	Claude tool steps > a process exit while OpenCode runs tools resumes with their saved results
+core	Claude tool steps > a tool list change lets the parked turn finish and answers calls to removed tools
+core	Claude tool steps > a turn left waiting for tool results stops IDLE_MS after OpenCode stops running the session
+core	Claude tool steps > active-turn steering delivers tool feedback and new input through the SDK queue
+core	Claude tool steps > an aborted tool drains the old turn before sending a fresh user message on the same process
+core	Claude tool steps > an unavailable OpenCode server fails closed
+core	Claude tool steps > closing the registry waits for a running tool call to drain, without answering it
+core	Claude tool steps > plugin reload hands over the process with its pending handlers; without a reload it shuts down
+core	Claude tool steps > results that do not answer every waiting call stop the turn and rebuild from the full history
+core	Claude tool steps > tool images and PDFs reach Claude as image and document content
+core	Claude tool steps > two tool steps keep one turn alive past the idle timeout and match every result to its call
+core	ClaudeAgentPlugin connection > connecting while logged out of claude asks the user to sign in
+core	ClaudeAgentPlugin connection > connecting with an old claude still lists its models
+core	ClaudeAgentPlugin deleted sessions > deleting a session stops its process and removes what was saved for it
+core	ClaudeAgentPlugin idle subagents > a subagent's process stops once it goes idle with no background work left
+core	ClaudeAgentPlugin models > binds chats to plugin storage, and checks context sizes for models a chat reports without one
+core	ClaudeAgentPlugin models > ignores a malformed saved list and checks claude when already connected
+core	ClaudeAgentPlugin models > keeps every saved model ID usable when Claude Code lists a model under another name
+core	ClaudeAgentPlugin models > keeps the IDs another project folder saved after this one loaded
+core	ClaudeAgentPlugin models > refreshes stale context windows on chat start and model switch without another process
+core	ClaudeAgentPlugin models > shows Anthropic's prices for an API key login
+core	ClaudeAgentPlugin models > shows a cloud account its cloud's prices
+core	ClaudeAgentPlugin models > shows no cost for a subscription
+core	ClaudeAgentPlugin models > shows no cost through a custom base URL, which bills in its own way
+core	ClaudeAgentPlugin models > starts without models or a claude run, and connecting fills and saves the list
+core	ClaudeAgentPlugin provider config > leaves the user's environment alone when nothing is configured
+core	ClaudeAgentPlugin provider config > passes the configured connection to Claude Code, for the login check and for chats
+core	ClaudeAgentPlugin provider config > runs the default folder without naming it, so Claude Code keeps its usual state file
+core	login check > closes stuck context discovery without turning it into a login failure
+core	login check > discovers each model's capacity without sending a prompt
+core	login check > keeps the login and other limits when one model reports an invalid capacity
+core	login check > times out a stuck startup and closes the process
+core	login status > a reconnect waits for the startup check, then publishes the new login
+core	login status > finds claude when it is installed after the plugin starts
+core	login status > reports a failed startup and recovers on the next check
+core	recorded history sync > catches up once, saves transcript boundaries, then continues without replaying history
+
+# the folders, and the names of the files in the common ones, are Glyd Code's own
+core	Core test environment > isolates global home and XDG roots
+core	Core test environment > preload isolates Global.Path when bun test runs without script/test.ts
+core	Shell unified lifecycle and remote output capture > falls back to C:\ for Windows remote storage paths when home is absent and cwd has no drive root
+core	Shell unified lifecycle and remote output capture > formats Windows remote output paths using Windows path rules and home directory
+core	Shell unified lifecycle and remote output capture > keeps remote output files across Location teardown and sweeps expired files on the first command
+core	Shell unified lifecycle and remote output capture > keeps workspace-location output paths unprefixed and readable via FileAccess
+core	Shell unified lifecycle and remote output capture > runs a remote command through spawnToFile and truncates large output from the target file
+core	Shell worker-owned remote output files > falls back to project-scoped /tmp when remote POSIX home is /
+core	Shell worker-owned remote output files > reads 0-byte and small worker-owned output files with zero output frames and minimal fs.read RPCs
+core	plan plugin instructions > gives the plan agent its own enter and leave texts without replacing its prompt
+core	plan plugin mutations > allows edits only inside the Plan directory
+core	plan plugin mutations > rewrites blocked mutation failures with the Plan directory
+client	an absolute XDG_STATE_HOME is used as the state directory
+client	an empty XDG_STATE_HOME resolves like an unset one
+client	an unset XDG_STATE_HOME resolves under the home state directory
+server	serves the HttpApi and enforces Basic auth like the Node server
+util	global > building a layer with default tmp creates and canonicalizes it
+util	global roots > empty XDG overrides use home directory defaults
+util	global roots > uses XDG overrides
+
+# a key that lies in the environment connects nothing by itself
+core	BifrostPlugin > connects from Bifrost's environment variables
+core	GithubCopilotPlugin > loads the account's model list for a COPILOT_GITHUB_TOKEN connection
+core	Integration > projects credential and env connections
+core	KongPlugin > connects from the environment from the first request
+core	LMStudioPlugin > keeps sending the integration's env key after models load
+core	LiteLLMPlugin > discovers with LiteLLM's environment variables from the first request
+core	LiteLLMPlugin > only uses the default LiteLLM environment for the built-in gateway
+core	OpenRouterPlugin > filters OpenRouter models via /models/user while keeping catalog metadata
+core	OpenRouterPlugin > loads user models from OPENROUTER_API_KEY
+core	OpencodePlugin > uses OPENCODE_API_KEY as credentials
+core	OpencodePlugin > uses configured provider env vars as credentials
+core	PortkeyPlugin > connects from Portkey's environment variables
+core	Provider and Model > reads environment connections again without a catalog reload
+core	Provider and Model > validates live status on inactive connections during provider reads
+core	built-in web search providers > lists Perplexity web search when PERPLEXITY_API_KEY is set in the environment
+core	requires a token separately from the account and supports environment PATs
+core	uses environment tokens rather than the account identifier and bypasses expired stored OAuth
+
+# OpenCode's own hosted models, their limits and their console are not there
+tui	opens the free models list without a connection or a configured provider
+core	Go activation in a location > reloads the Console config when usage limits report Go the cached config predates
+core	ModelsDevPlugin > converts reasoning options into settings variants
+core	OpencodePlugin > persists rotated credentials for null
+core	OpencodePlugin > persists rotated credentials for org-a with discovery unavailable
+core	OpencodePlugin > persists rotated credentials for org-missing
+core	OpencodePlugin > persists rotated credentials for org-z
+core	OpencodePlugin > persists rotated credentials for org-z with discovery unavailable
+core	OpencodePlugin > persists rotated credentials for undefined
+core	PluginSupervisor > keeps policy enforcement and the Console connection through plugin removals: *
+core	PluginSupervisor > keeps policy enforcement and the Console connection through plugin removals: opencode.config.policy,opencode.provider.opencode,opencode.config.agent
+core	disabled free models with an API key
+server	discovers private realtime models from Console config with empty user overrides and from project config via directory header
+server	integration policy filters /connect and blocks denied integrations and providers
+server	sends Console config and remote MCP requests through the embedder's fetch
+
+# it says its own name: to a person, to a server it asks, and to a provider's statistics
+core	CerebrasPlugin > applies the integration header to custom native Cerebras providers
+core	CerebrasPlugin > applies the legacy integration header
+core	KiloPlugin > applies legacy referer headers only to Kilo endpoints
+core	KiloPlugin > uses endpoint package matching instead of a provider ID guard
+core	LLMGatewayPlugin > applies legacy referer headers only to enabled llmgateway
+core	MCP OAuth sign-in > registers dynamically with a server that takes no public clients, redeeming with the redirect the browser used
+core	MCP OAuth sign-in > uses the client metadata document with a server that takes public CIMD clients
+core	MCP protocol quirks > a legacy tool call whose primed reply stream closes early and whose resume is refused ends with a lost reply
+core	MCP protocol quirks > a legacy tool call whose unprimed reply stream closes early ends with a lost reply
+core	MCP protocol quirks > a modern tool call whose unprimed reply stream closes early ends with a lost reply
+core	MCP reconnect > fails a tool call a reconnect cut off instead of sending it again
+core	ModelsDev Service > refresh(true) fetches via HttpClient and updates the cache
+core	NvidiaPlugin > adds billing origin for custom NVIDIA endpoints
+core	NvidiaPlugin > applies NVIDIA tracking headers only to nvidia
+core	NvidiaPlugin > preserves an explicit NVIDIA billing origin header
+core	OauthCallbackPage > renders a neutral page when sign-in is cancelled
+core	OpenRouterPlugin > applies legacy referer headers only to openrouter
+core	SessionRunnerLLM > adds session correlation headers to model requests
+core	SessionRunnerLLM recorded > executes one recorded prompt through the recorded HTTP transport
+core	SkillPlugin.Plugin > registers built-in skills
+core	WebFetchTool registration > does not retry ordinary 403 responses
+core	WebFetchTool registration > follows redirects, checking each target against the rules without asking
+core	WebFetchTool registration > registers and fetches an ordinary hostname HTTP URL without rewriting it
+core	WebFetchTool registration > retries Cloudflare challenges with an honest user agent
+core	WebSearchTool registration > asks once and uses the default provider when web search is first enabled
+core	ZenmuxPlugin > applies the exact legacy Zenmux headers
+core	ZenmuxPlugin > merges legacy Zenmux headers with existing headers
+core	formats app metadata as a user agent
+core	generates a title from the sole user message and renames the session
+core	llm() > keeps provider routing and usage without running session prompt hooks
+core	manual compaction summarizes short context instead of no-op
+core	refuses protocol 5 and logs an update instruction
+core	toSessionError > explains the stale trust store on a certificate failure
+core	toSessionError > points a certificate failure at the background service trust store
+server	enables media_blob by default on dev builds
+server	keeps media_blob off by default on latest builds
+
+# these fail without our patches too on the computer where they were tried (Linux x86-64)
+core	DatabaseMigration > declared schema has no ungenerated migrations
+core	Ripgrep > POSIX filenames > preserves leading and embedded backslashes in search results
+core	Ripgrep > cuts oversized line previews on whole characters
+core	Ripgrep > excludes protected directory trees from catch-all find results
+core	Ripgrep > glob honors hidden=false before limit=1
+core	Ripgrep > glob honors hidden=true before limit=10
+core	Ripgrep > glob honors hidden=undefined before limit=1
+core	Ripgrep > greps files with include filtering
+core	Ripgrep > greps lines that are not valid UTF-8
+core	Ripgrep > keeps ignored files out of catch-all find results
+core	Ripgrep > never includes git metadata
+core	Ripgrep > partial results > keeps matching files when an ignore glob is malformed and a symlink is broken
+core	Ripgrep > returns a bounded preview for matches on oversized lines
+core	cross-spawn spawner > basic spawning > returns non-zero exit code
+core	cross-spawn spawner > combined output (all) > captures stderr via .all when no stdout
+core	cross-spawn spawner > delayed output consumption > retains combined output after process completion
+core	cross-spawn spawner > delayed output consumption > retains separate output after process completion
+core	cross-spawn spawner > env option > passes environment variables with extendEnv
+core	cross-spawn spawner > pipeline > pipes combined output with { from: 'all' }
+core	cross-spawn spawner > pipeline > pipes stderr with { from: 'stderr' }
+core	cross-spawn spawner > pipeline > three-stage pipeline
+core	cross-spawn spawner > process control > finishes capture after SIGKILL while a grandchild holds stdio
+core	cross-spawn spawner > process control > finishes capture after exit while a grandchild holds stdio
+core	cross-spawn spawner > process control > stops tracking a released child while a grandchild holds stdio
+core	cross-spawn spawner > process control > uses the configured kill signal when scope exits
+core	cross-spawn spawner > stderr > captures both stdout and stderr
+core	cross-spawn spawner > stderr > captures both streams across backpressure
+core	cross-spawn spawner > stdin > allows providing standard input to a command
+core	kills the descendants of a server that exits on close
+core	search tools > bounds omitted glob and grep limits
+core	search tools > glob distinguishes a malformed filename glob from an empty search
+core	search tools > glob honors hidden=false before limit=1
+core	search tools > glob honors hidden=true before limit=10
+core	search tools > glob honors hidden=undefined before limit=1
+core	search tools > glob treats null and undefined as literal directory names
+core	search tools > globs through an in-location external symlink without external approval
+core	search tools > grep distinguishes a malformed filename glob from an empty search
+core	search tools > handles explicit grep file and directory paths
+core	search tools > reports invalid grep regex details
+core	search tools > reports no grep matches
+core	search tools > requires external_directory approval for an explicit external glob path
+core	search tools > requires external_directory approval for external grep files and directories
+tui	Node reloads the local ESM graph without relocating source files: ?mode=plugin#section
+tui	TUI plugins importing @opencode/plugin/tui and solid-js alongside effect resolve effect and effect/* to the host copy without rewriting host Effect or hijacking plugin dependencies

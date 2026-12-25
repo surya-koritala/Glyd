@@ -1126,6 +1126,8 @@ pub fn worker_flags(a: &Args) -> Vec<(String, Option<String>)> {
 /// on its own (it drains on SIGTERM) before it is killed (`--stop-timeout`, llama.cpp's router's; zero: killed at once).
 pub struct Processes {
     pub stop: Duration,
+    /// Whether each of them ends with this service in whatever way that ends (`code::when_starter_ends`): `glyd code`'s own.
+    pub held: bool,
 }
 
 impl Processes {
@@ -1161,7 +1163,8 @@ impl Processes {
 const PLAN_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl Processes {
-    fn run_fit(spec: &Spec, room: u64) -> Option<String> {
+    /// What `glyd fit --json` says of `spec` with `room` bytes of the GPU's memory free (none: what is).
+    pub(crate) fn run_fit(spec: &Spec, room: Option<u64>) -> Option<String> {
         let exe = std::env::current_exe().ok()?;
         let mut cmd = crate::ops::beside(&exe);
         cmd.args(Processes::fit_words(spec));
@@ -1169,7 +1172,7 @@ impl Processes {
             cmd.env_remove(f.env());
         }
         // (no rates measured on the GPU for it: the memory is what is asked; and nothing downloaded)
-        cmd.env("GLYD_SERVICE", "0").env("GLYD_NO_PROBE", "1").env("HF_HUB_OFFLINE", "1").env(PLAN_ROOM, room.to_string());
+        cmd.env("GLYD_SERVICE", "0").env("GLYD_NO_PROBE", "1").env("HF_HUB_OFFLINE", "1").envs(room.map(|r| (PLAN_ROOM, r.to_string())));
         let mut child = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
         let mut out = child.stdout.take()?;
         let reader = std::thread::spawn(move || {
@@ -1327,7 +1330,7 @@ impl Launcher for Processes {
     }
 
     fn plan(&self, spec: &Spec, room: u64) -> Option<Need> {
-        need_of_fit(Processes::run_fit(spec, room)?.lines().rev().find(|l| l.trim_start().starts_with('{'))?)
+        need_of_fit(Processes::run_fit(spec, Some(room))?.lines().rev().find(|l| l.trim_start().starts_with('{'))?)
     }
 }
 
@@ -1367,6 +1370,10 @@ impl Processes {
             .stdin(std::process::Stdio::null())
             .stdout(out.try_clone().map_err(|e| e.to_string())?)
             .stderr(out);
+        // (a pipe that nothing is written to: it closes when this process ends, and the worker ends then)
+        if self.held {
+            cmd.env(crate::code::LIFELINE, "1").stdin(std::process::Stdio::piped());
+        }
         let mut child = Child { child: cmd.spawn().map_err(|e| format!("{}: {e}", exe.display()))?, port: 0, grace: self.stop };
         let t0 = Instant::now();
         loop {
@@ -4602,6 +4609,8 @@ pub fn run(a: &Args) -> i32 {
         }
         None => {}
     }
+    // (`glyd code`'s own service, which ends when that does)
+    let for_agent = crate::code::has_starter();
     // started by the scheduled task of Windows: no console window of its own to keep
     #[cfg(windows)]
     if a.has("background") {
@@ -4664,7 +4673,11 @@ pub fn run(a: &Args) -> i32 {
         return 1;
     }
     // (and each model's section of the config file, for the same)
-    let models = Models::of(crate::config::current(), a);
+    let mut models = Models::of(crate::config::current(), a);
+    if for_agent {
+        // (it is started for one model, not for those a service of every day begins with)
+        models.file.models.iter_mut().for_each(|m| m.load_on_startup = None);
+    }
     if let Err(why) = models.check(&crate::config::ident) {
         eprintln!("glyd service: {why}");
         return 1;
@@ -4700,12 +4713,12 @@ pub fn run(a: &Args) -> i32 {
             return 1;
         }
     };
-    let pool = Pool::new(
-        Box::new(Processes { stop: stop_grace }),
-        Box::new(NvidiaSmi),
-        Config { keep_alive, max_loaded, margin, wait_for_room, autoload, max_queue, busy_timeout },
-    )
-    .with_sleep(sleep_memory);
+    let launcher: Box<dyn Launcher> = match for_agent {
+        true => Box::new(crate::code::ForAgent::new(stop_grace)),
+        false => Box::new(Processes { stop: stop_grace, held: false }),
+    };
+    let pool = Pool::new(launcher, Box::new(NvidiaSmi), Config { keep_alive, max_loaded, margin, wait_for_room, autoload, max_queue, busy_timeout })
+        .with_sleep(sleep_memory);
     let secret = match ensure_secret() {
         Ok(s) => s,
         Err(e) => {
@@ -4800,6 +4813,10 @@ pub fn run(a: &Args) -> i32 {
         eprintln!(
             "glyd service: Ollama's clients on this computer may pull, delete, create and copy models without the account's secret (--allow-unsigned-local): any program or user of this computer that reaches the port can; from another computer the secret is still needed"
         );
+    }
+    if for_agent {
+        let ended = stop.clone();
+        crate::code::when_starter_ends(move || ended.store(true, std::sync::atomic::Ordering::SeqCst));
     }
     // SIGTERM: no new requests, the ones in flight finish (up to --drain-timeout seconds), the models are unloaded, the process ends
     let drain_bound = match a.num("drain-timeout", crate::ops::DRAIN_SECONDS) {

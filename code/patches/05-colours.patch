@@ -1,0 +1,203 @@
+Colours: Glyd's own theme ("glyd", in files/) is the default, on dark and light grounds and with 256 colours. OpenCode's themes stay in the list, and the
+one a person has chosen is kept.
+
+diff --git a/packages/tui/src/context/theme.tsx b/packages/tui/src/context/theme.tsx
+index ab12caba..1419a16e 100644
+--- a/packages/tui/src/context/theme.tsx
++++ b/packages/tui/src/context/theme.tsx
+@@ -8,6 +8,7 @@ import {
+   type SurfaceName,
+ } from "@opencode/theme/tui"
+ import {
++  setFewColours,
+   allThemes,
+   hasTheme,
+   parseTheme,
+@@ -121,7 +122,7 @@ type ThemeContextValue = {
+ const [store, setStore] = createStore<State>({
+   mode: "dark",
+   lock: undefined,
+-  active: "opencode",
++  active: "glyd",
+   ready: false,
+ })
+ const [themeSources, setThemeSources] = createSignal(allThemes())
+@@ -136,6 +137,9 @@ const themeContext = createSimpleContext({
+     const newDesigns = useNewDesigns()
+     const config = configState.data
+     const themes = props.source
++    // (a terminal may say only after the first picture that it has 24-bit colour)
++    const learnColours = () => setFewColours(renderer.capabilities?.rgb !== true)
++    learnColours()
+     const cache = useStorageOptional()?.store<{ colors?: TerminalColors }>("system-theme", { initial: {} })
+ 
+     setStore(
+@@ -144,7 +148,7 @@ const themeContext = createSimpleContext({
+         const mode = lock ?? renderer.themeMode ?? props.mode
+         draft.mode = mode
+         draft.lock = lock
+-        draft.active = config.theme?.name || "opencode"
++        draft.active = config.theme?.name || "glyd"
+         draft.ready = false
+       }),
+     )
+@@ -153,7 +157,7 @@ const themeContext = createSimpleContext({
+       on(
+         () => config.theme?.name,
+         (name) => {
+-          const theme = name || "opencode"
++          const theme = name || "glyd"
+           if (store.active === theme) return
+           setStore("active", theme)
+           if (theme === "system") refreshPalette()
+@@ -177,7 +181,7 @@ const themeContext = createSimpleContext({
+         .then((themes) => {
+           setCustomThemes(themes)
+         })
+-        .catch(() => setStore("active", "opencode"))
++        .catch(() => setStore("active", "glyd"))
+     }
+ 
+     onMount(() => {
+@@ -276,6 +280,7 @@ const themeContext = createSimpleContext({
+       apply(mode)
+     }
+     renderer.on(CliRenderEvents.THEME_MODE, handleMode)
++    renderer.on(CliRenderEvents.CAPABILITIES, learnColours)
+ 
+     const handleThemeNotification = (sequence: string) => {
+       if (sequence !== "\x1b[?997;1n" && sequence !== "\x1b[?997;2n") return false
+@@ -299,6 +304,7 @@ const themeContext = createSimpleContext({
+     onCleanup(() => {
+       disposed = true
+       renderer.off(CliRenderEvents.THEME_MODE, handleMode)
++      renderer.off(CliRenderEvents.CAPABILITIES, learnColours)
+       renderer.off(CliRenderEvents.PALETTE, handlePalette)
+       renderer.removeInputHandler(handleThemeNotification)
+       unsubscribeRefresh?.()
+@@ -315,14 +321,14 @@ const themeContext = createSimpleContext({
+     const selected = createMemo(() => {
+       const sources = available()
+       const active = alias(store.active)
+-      const name = sources[active] ? active : "opencode"
++      const name = sources[active] ? active : "glyd"
+       try {
+         return loadTheme(sources[name], name, store.mode, newDesigns())
+       } catch (error) {
+-        if (name === "opencode") throw error
++        if (name === "glyd") throw error
+         themeErrors.emit(name, error)
+-        setStore("active", "opencode")
+-        return loadTheme(sources.opencode, "opencode", store.mode, newDesigns())
++        setStore("active", "glyd")
++        return loadTheme(sources.glyd, "glyd", store.mode, newDesigns())
+       }
+     })
+     const modes = () => selected().modes
+diff --git a/packages/tui/src/mini/theme.ts b/packages/tui/src/mini/theme.ts
+index bec598f6..c4d8aa45 100644
+--- a/packages/tui/src/mini/theme.ts
++++ b/packages/tui/src/mini/theme.ts
+@@ -1,6 +1,7 @@
+ import { RGBA, SyntaxStyle, type CliRenderer, type ColorInput, type TerminalColors } from "@opentui/core"
+ import { generateSyntax, resolveThemeDocument, themeModes, type ResolvedTheme } from "@opencode/theme/tui"
+-import { allThemes, getOpenCodeTheme, isThemeSource, parseTheme, type ThemeDocumentSource } from "../theme"
++import { allThemes, isThemeSource, parseTheme, setFewColours, type ThemeDocumentSource } from "../theme"
++import { getGlydTheme } from "../theme/glyd"
+ import { ansiToRgba } from "../theme/color"
+ import { discoverThemes } from "../theme/discovery"
+ import { generateSystem, terminalMode } from "../theme/system"
+@@ -196,11 +197,11 @@ function map(
+ }
+ 
+ export const RUN_THEME_FALLBACK = map(
+-  resolveThemeDocument(parseTheme(getOpenCodeTheme()), "dark"),
++  resolveThemeDocument(parseTheme(getGlydTheme(false)), "dark"),
+   ansiPalette,
+ )
+ export const RUN_THEME_FALLBACK_LIGHT = map(
+-  resolveThemeDocument(parseTheme(getOpenCodeTheme()), "light"),
++  resolveThemeDocument(parseTheme(getGlydTheme(false)), "light"),
+   ansiPalette,
+ )
+ 
+@@ -273,6 +274,7 @@ export async function resolveRunTheme(
+     return mode === "light" ? RUN_THEME_MONO_LIGHT : RUN_THEME_MONO
+   }
+ 
++  setFewColours(renderer.capabilities?.rgb !== true)
+   const detected = await renderer.getPalette({ size: 256 }).catch(() => undefined)
+   // A transient OSC timeout must not remap immutable scrollback against an unrelated ANSI palette.
+   const colors =
+@@ -286,7 +288,7 @@ export async function resolveRunTheme(
+     renderer.themeMode ??
+     (colors && terminalMode(colors)) ??
+     (config?.mode === "light" ? "light" : "dark")
+-  const name = config?.name ?? "opencode"
++  const name = config?.name ?? "glyd"
+   if (name === "system" && !colors) {
+     return mode === "light" ? RUN_THEME_FALLBACK_LIGHT : RUN_THEME_FALLBACK
+   }
+@@ -298,7 +300,7 @@ export async function resolveRunTheme(
+       if (themeModes(document).includes(mode)) return resolveThemeDocument(document, mode)
+     })
+     .catch(() => undefined)
+-  const theme = resolved ?? resolveThemeDocument(parseTheme(getOpenCodeTheme()), mode)
++  const theme = resolved ?? resolveThemeDocument(parseTheme(getGlydTheme()), mode)
+   const indexed = colors
+     ? ansiPalette.map((color, index) => (colors.palette[index] ? RGBA.fromIndex(index, colors.palette[index]!) : color))
+     : ansiPalette
+@@ -323,6 +325,6 @@ async function themeSource(
+   const custom = await discoverThemes(
+     configDirectories(process.env.OPENCODE_CONFIG_DIR ?? Global.Path.config, process.cwd()),
+   )
+-  const source = custom[name] ?? allThemes()[name] ?? getOpenCodeTheme()
+-  return isThemeSource(source) ? source : getOpenCodeTheme()
++  const source = custom[name] ?? allThemes()[name] ?? getGlydTheme()
++  return isThemeSource(source) ? source : getGlydTheme()
+ }
+diff --git a/packages/tui/src/theme/index.ts b/packages/tui/src/theme/index.ts
+index 3c0e2490..13cd9fac 100644
+--- a/packages/tui/src/theme/index.ts
++++ b/packages/tui/src/theme/index.ts
+@@ -9,6 +9,7 @@ import { resolveThemeColors } from "./resolve"
+ import { DEFAULT_THEMES, type Theme, type ThemeV1Json } from "./v1"
+ import opencodeClassic from "./assets/v2/opencode-classic.json" with { type: "json" }
+ import opencode from "./assets/v2/opencode.json" with { type: "json" }
++import { getGlydTheme, setFewColours as setFew } from "./glyd"
+ 
+ export { DEFAULT_THEMES, type Theme, type ThemeV1Json } from "./v1"
+ 
+@@ -25,7 +26,7 @@ type BothModes = ThemeDocument & {
+ let opencodeTheme: BothModes | undefined
+ let opencodeClassicTheme: BothModes | undefined
+ 
+-/** The default "opencode" theme. */
++/** The "opencode" theme. */
+ export function getOpenCodeTheme() {
+   opencodeTheme ??= parseThemeDocument(opencode, "opencode") as BothModes
+   return opencodeTheme
+@@ -41,16 +42,22 @@ function listThemes(): Record<string, ThemeDocumentSource> {
+   // Priority: defaults < custom files < generated system.
+   const themes: Record<string, ThemeDocumentSource> = {
+     ...DEFAULT_THEMES,
++    glyd: getGlydTheme(),
+     opencode: getOpenCodeTheme(),
+     "opencode-classic": getOpenCodeClassicTheme(),
+     ...customThemes,
+   }
+   return {
+     ...themes,
+-    system: systemTheme ?? themes.system ?? themes.opencode,
++    system: systemTheme ?? themes.system ?? themes.glyd,
+   }
+ }
+ 
++/** Has the default theme in colours a terminal of 256 colours has. */
++export function setFewColours(value: boolean) {
++  if (setFew(value)) syncThemes()
++}
++
+ function syncThemes() {
+   const themes = listThemes()
+   for (const listener of listeners) listener(themes)

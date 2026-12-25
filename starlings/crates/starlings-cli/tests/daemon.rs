@@ -7105,6 +7105,71 @@ enum Tamper {
     Unreached,
     /// #450: machine 2 has none of the model's files, and takes them from the first.
     Takes,
+    /// #200: the others find the first machine by themselves, name no model, and are let in by a
+    /// yes on both screens.
+    Finds,
+    /// #200: a machine that stands between the two, and others that do not fit this cluster.
+    Between,
+}
+
+/// The check words a program shows last, and how many times it showed any.
+#[cfg(all(feature = "test-backend", unix))]
+fn check_words(log: &Path) -> (String, usize) {
+    let text = log_text(log);
+    let words: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("check words: "))
+        .collect();
+    let last = words.last().map_or(String::new(), |w| (*w).to_owned());
+    (last, words.len())
+}
+/// Both screens show the same check words.
+#[cfg(all(feature = "test-backend", unix))]
+fn same_words(up: &Path, join: &Path) -> Result<(), String> {
+    let (first, other) = (check_words(up).0, check_words(join).0);
+    match !first.is_empty() && first == other {
+        true => Ok(()),
+        false => Err(format!(
+            "FAIL check-words: the first machine shows \"{first}\", the other one \"{other}\""
+        )),
+    }
+}
+/// A machine with a key of its own at a free port of this one's: it says that it is the cluster at
+/// `first`, and passes on all that the machine that asks says.
+#[cfg(all(feature = "test-backend", unix))]
+fn between(first: std::net::SocketAddr) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+    use starlings_security::pairing::{Asked, Door, Say};
+    let offer = Asked::reach(first, Duration::from_secs(5))
+        .unwrap()
+        .offer()
+        .clone();
+    let here = "127.0.0.1:0".parse().unwrap();
+    let door = Door::open(here, &offer.name, &offer.release, offer.cluster).unwrap();
+    let at = door.local_addr().unwrap();
+    let relay = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut guest = loop {
+            match door.try_accept().unwrap() {
+                Some(arrival) => break arrival.hear().unwrap(),
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+            assert!(Instant::now() < deadline, "none asked the machine between");
+        };
+        let mut asked = Asked::reach(first, Duration::from_secs(5)).unwrap();
+        asked.knock(guest.machine().clone()).unwrap();
+        loop {
+            match asked.hear(Duration::from_secs(1)).unwrap() {
+                Some(Say::Number(_)) => break,
+                None => assert!(Instant::now() < deadline, "the first machine asked nothing"),
+                other => panic!("{other:?}"),
+            }
+        }
+        guest.words().unwrap();
+        while !guest.gone() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+    (at, relay)
 }
 
 /// #1297: a client that asks every 0.2 s while it runs, through the coordinator's web UI (once
@@ -7335,6 +7400,110 @@ fn none_served(answers: &[(&str, String)]) {
     }
 }
 
+/// The first machine at `door`, asked by machines that do not fit it and through one that stands
+/// between: `join` is the command of the other machine, without where it asks.
+#[cfg(all(feature = "test-backend", unix))]
+fn between_the_two(
+    up: &mut Option<impl std::ops::DerefMut<Target = Child>>,
+    up_log: &Path,
+    door: std::net::SocketAddr,
+    cluster: &str,
+    join: &mut dyn FnMut() -> Command,
+) {
+    use std::io::Write;
+    let up = up.as_mut().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while TcpStream::connect(door).is_err() {
+        assert!(Instant::now() < deadline, "{}", log_text(up_log));
+        thread::sleep(Duration::from_millis(100));
+    }
+    let at = door.to_string();
+    let refused = |mut cmd: Command| {
+        let out = cmd.stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let mut other = join();
+    other
+        .env("STARLINGS_TEST_RELEASE", "9.9.9")
+        .args(["--at", &at]);
+    let said = refused(other);
+    assert!(
+        said.contains(cluster) && said.contains("this machine 9.9.9: a cluster runs one release"),
+        "{said}"
+    );
+    let mut other = join();
+    other.args(["--at", &at, "--cluster", "lab"]);
+    let said = refused(other);
+    assert!(said.contains("another cluster than lab"), "{said}");
+    // (neither was a question here)
+    assert_eq!(check_words(up_log).1, 0);
+
+    // The same check, first with nothing between the two, then with a machine there: only then
+    // does it fail, by its name.
+    let log = up_log.with_file_name("between.log");
+    let mut words = |at: &str, asked: usize| {
+        let file = fs::File::create(&log).unwrap();
+        let mut asks = join()
+            .args(["--at", at])
+            .stdin(std::process::Stdio::piped())
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .spawn()
+            .unwrap();
+        let mut seen = false;
+        while check_words(up_log).1 < asked || check_words(&log).1 < 1 {
+            // (the machine asked about before went: the next question is put once a line is typed)
+            // (`log_text` is of whole lines, and a question's own has no end)
+            let screen = String::from_utf8_lossy(&fs::read(up_log).unwrap()).into_owned();
+            if !seen && screen.contains("Another machine asks to join: press Enter") {
+                seen = true;
+                assert_eq!(check_words(up_log).1, asked - 1);
+                writeln!(up.stdin.as_mut().unwrap()).unwrap();
+            }
+            let logs = format!("{}\n== {}", log_text(up_log), log_text(&log));
+            assert!(Instant::now() < deadline, "no words: {logs}");
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(seen, asked > 1);
+        let same = same_words(up_log, &log);
+        thread::sleep(Duration::from_millis(1200));
+        writeln!(asks.stdin.as_mut().unwrap(), "n").unwrap();
+        assert!(!asks.wait().unwrap().success());
+        let said = log_text(&log);
+        assert!(
+            said.contains("another machine stands between them"),
+            "{said}"
+        );
+        same
+    };
+    assert_eq!(words(&at, 1), Ok(()));
+    let (relay_at, relay) = between(door);
+    let failed = words(&relay_at.to_string(), 2).unwrap_err();
+    assert!(failed.starts_with("FAIL check-words: "), "{failed}");
+    println!("{failed}");
+    relay.join().unwrap();
+    // (and the first machine waits on, with none let in)
+    assert!(up.try_wait().unwrap().is_none(), "{}", log_text(up_log));
+}
+
+/// #200: `join` with no model, no address and no code: the machines find the first one, all show
+/// the same words, one yes on each screen lets each in, and the cluster answers; then it is no
+/// longer asked, and `join` alone serves each one's stage again.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+fn pipeline_fake_engine_machines_find_the_first_and_are_let_in() {
+    onboarding_with(3, Tamper::Finds);
+}
+
+/// #200: with a machine between the two that has a key of its own, the screens show other words;
+/// a machine of another release or with another cluster's name is told so in words.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+fn pipeline_fake_engine_a_machine_between_the_two_shows_other_words() {
+    onboarding_with(2, Tamper::Between);
+}
+
 #[cfg(all(feature = "test-backend", unix))]
 fn onboarding(machines: u32) {
     onboarding_with(machines, Tamper::None);
@@ -7345,15 +7514,22 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     use std::io::Write;
     static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
-    // ... at offsets (up to 32) from a base a test build moves: this binary's own ports, so that
+    // ... at offsets (`UP_PORTS`) from a base a test build moves: this binary's own ports, so that
     // jobs running side by side on one machine do not meet on 9741
     let base = test_ports(UP_PORTS).to_string();
     // (`Tamper::Standby`: the API's port on the last machine, which shares this one's loopback)
     // (the API of machines 2 and 3, on one test machine)
     let (second, third) = (test_ports(2), test_ports(2));
     // Nested state paths must still fit the Unix socket path bound on macOS.
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    // A new cluster makes about a hundred synced writes before it asks for others, and a disk that
+    // others keep busy takes most of a second for each: no wait below is for the disk, so the
+    // state is in memory where this machine has it.
+    let temp = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir_in("/tmp"))
+        .unwrap();
     let root = temp.path().canonicalize().unwrap();
+    // (a container's /dev/shm runs no program)
+    let programs = tempfile::tempdir_in("/tmp").unwrap();
     let cache = root.join("hub");
     let repo = cache.join("models--fixture--model");
     let revision = "a".repeat(40);
@@ -7383,7 +7559,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     weights.extend(header);
     weights.extend([0; 4]);
     fs::write(model.join("model.safetensors"), weights).unwrap();
-    let driver = root.join("nvidia-smi");
+    let driver = programs.path().join("nvidia-smi");
     // Written by a child shell, not here: a file this process holds open for writing can be
     // inherited by a child another test thread forks at that moment, and executing the file
     // while that child lives fails with "Text file busy" (ETXTBSY).
@@ -7400,7 +7576,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         "#!/bin/sh\nprintf \"Fake GPU, 8.9, 16384, 16384, 580.0\\n\"\n"
     );
     let path = std::env::join_paths(
-        std::iter::once(root.clone())
+        std::iter::once(programs.path().to_path_buf())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
@@ -7425,9 +7601,15 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     } else {
         "level penguin"
     };
+    // (no other test's cluster has this name, and no other computer hears of it)
+    let finds = tamper == Tamper::Finds;
+    let cluster = format!("den-{base}");
+    let announce = if finds { "127.0.0.1" } else { "none" };
+    let door = std::net::SocketAddr::from(([127, 0, 0, 1], base.parse::<u16>().unwrap() + 2));
     let command = || {
         let mut cmd = Command::new(BIN);
         cmd.env("PATH", &path)
+            .env("STARLINGS_TEST_ANNOUNCE_ON", announce)
             .env("HF_HUB_CACHE", &cache)
             .env("STARLINGS_TEST_PORT_BASE", &base)
             .args(["--state-dir"])
@@ -7435,7 +7617,8 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             // The stand-in has no fetch command: this succeeds only by reusing the cached pin.
             .args(["up", "--model", named])
             .args(["--machines", &machines.to_string(), "--host", "127.0.0.1"])
-            .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"]);
+            .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"])
+            .args(["--cluster", &cluster]);
         if matches!(tamper, Tamper::Lost | Tamper::Standby) {
             cmd.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
         }
@@ -7445,6 +7628,17 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         cmd
     };
     struct Up(Child);
+    impl std::ops::Deref for Up {
+        type Target = Child;
+        fn deref(&self) -> &Child {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for Up {
+        fn deref_mut(&mut self) -> &mut Child {
+            &mut self.0
+        }
+    }
     impl Drop for Up {
         fn drop(&mut self) {
             let _ = Command::new("kill")
@@ -7488,7 +7682,11 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                         "{}",
                         log_text(&log_path)
                     );
-                    assert!(Instant::now() < deadline, "join code not published");
+                    assert!(
+                        Instant::now() < deadline,
+                        "join code not published: {}",
+                        log_text(&log_path)
+                    );
                     thread::sleep(Duration::from_millis(100));
                 }
             }
@@ -7501,6 +7699,8 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 | Tamper::LoneRestart
                 | Tamper::Lost
                 | Tamper::Standby
+                | Tamper::Finds
+                | Tamper::Between
                 | Tamper::Takes => None,
                 Tamper::Level => {
                     Some(serde_json::json!({"/form": {"level": "kestrel", "layout": "i6"}}))
@@ -7523,10 +7723,26 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             let takes = tamper == Tamper::Takes && k == 1;
             let (hub, model): (_, &[&str]) = match takes {
                 true => (root.join("no-hub"), &["join", "--from-first"]),
+                false if finds && fresh => (cache.clone(), &["join", "--cluster", &cluster]),
+                false if finds => (cache.clone(), &["join"]),
                 false => (cache.clone(), &["join", "--model", joined[k as usize - 1]]),
             };
+            if tamper == Tamper::Between {
+                between_the_two(&mut up, &log_path, door, &cluster, &mut || {
+                    let mut join = Command::new(BIN);
+                    join.env("PATH", &path)
+                        .env("STARLINGS_TEST_ANNOUNCE_ON", "none")
+                        .env("HF_HUB_CACHE", &cache)
+                        .arg("--state-dir")
+                        .arg(peer_state(k))
+                        .args(["join", "--engine", BIN, "--host", "127.0.0.1", "--yes"]);
+                    join
+                });
+                return;
+            }
             let mut peer = Up(joining
                 .env("PATH", &path)
+                .env("STARLINGS_TEST_ANNOUNCE_ON", announce)
                 .env("STARLINGS_TEST_PORT_BASE", &base)
                 .env("HF_HUB_CACHE", &hub)
                 .arg("--state-dir")
@@ -7538,7 +7754,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 .stderr(peer_log)
                 .spawn()
                 .unwrap());
-            if fresh {
+            if fresh && !finds {
                 let code: String = serde_json::from_slice(&fs::read(&code_file).unwrap()).unwrap();
                 writeln!(peer.0.stdin.as_mut().unwrap(), "{code}").unwrap();
             }
@@ -7560,7 +7776,55 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             up = Some(spawn_up());
         }
         let mut up = up.unwrap();
-        if fresh {
+        let said = |command: &str| {
+            let out = Command::new(BIN)
+                .arg("--state-dir")
+                .arg(&state)
+                .args(["cluster", command])
+                .output()
+                .unwrap();
+            [out.stdout, out.stderr].map(|o| String::from_utf8(o).unwrap())
+        };
+        // (whether machines may ask to join: a sentence in the plain form, a field of each entry
+        // in the list that programs read, both of whose outputs are that list and nothing else)
+        let joining = |word: &str| {
+            let [status, _] = said("status");
+            assert!(status.contains(&format!("\nJOINING: {word}: ")), "{status}");
+            let list = said("nodes").concat();
+            let nodes: Vec<serde_json::Value> =
+                serde_json::from_str(list.strip_prefix("NODES: ").unwrap().trim()).expect(&list);
+            assert!(!nodes.is_empty(), "{list}");
+            assert!(nodes.iter().all(|n| n["joining"] == word), "{list}");
+        };
+        if fresh && finds {
+            // (both ask from one address: the second waits for the first to be answered, and asks
+            // again by itself)
+            for n in 1..machines as usize {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let logs = || {
+                    let all = peers.iter().map(|p| log_text(&p.1)).collect::<Vec<_>>();
+                    format!("{}\n== {}", log_text(&log_path), all.join("\n== "))
+                };
+                while check_words(&log_path).1 < n {
+                    assert!(Instant::now() < deadline, "none asks: {}", logs());
+                    thread::sleep(Duration::from_millis(100));
+                }
+                joining("open");
+                // (the one that shows them, within a moment)
+                let asks = loop {
+                    let shows = |p: &(Up, PathBuf)| same_words(&log_path, &p.1).is_ok();
+                    if let Some(k) = peers.iter().position(shows) {
+                        break k;
+                    }
+                    assert!(Instant::now() < deadline, "FAIL check-words: {}", logs());
+                    thread::sleep(Duration::from_millis(100));
+                };
+                // (a line typed as the question comes is no answer to it)
+                thread::sleep(Duration::from_millis(1200));
+                writeln!(peers[asks].0.0.stdin.as_mut().unwrap(), "y").unwrap();
+                writeln!(up.0.stdin.as_mut().unwrap(), "y").unwrap();
+            }
+        } else if fresh {
             // (the approval codes in reverse order: each says its own place)
             for (peer, peer_log_path) in peers.iter_mut().rev() {
                 let deadline = Instant::now() + Duration::from_secs(30);
@@ -7646,6 +7910,11 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         loop {
             let text = log_text(&log_path);
             if text.contains("READY: open ") {
+                if finds {
+                    // (all are here: no other is heard)
+                    joining("closed");
+                    assert!(TcpStream::connect(door).is_err());
+                }
                 // (every machine says the level it loads)
                 assert!(text.contains(level), "{text}");
                 for (_, peer_log) in &peers {
@@ -7779,6 +8048,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                     Up(Command::new(BIN)
                         .env("PATH", &path)
                         .env("STARLINGS_TEST_PORT_BASE", &base)
+                        .env("STARLINGS_TEST_ANNOUNCE_ON", "none")
                         .env("HF_HUB_CACHE", &cache)
                         .arg("--state-dir")
                         .arg(peer_state(1))
@@ -7813,6 +8083,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                             .env("STARLINGS_TEST_FRONT_PORT", second.to_string())
                             .env("PATH", &path)
                             .env("STARLINGS_TEST_PORT_BASE", &base)
+                            .env("STARLINGS_TEST_ANNOUNCE_ON", "none")
                             .env("STARLINGS_TEST_REPLAN_SECONDS", "8")
                             .env("HF_HUB_CACHE", &cache)
                             .arg("--state-dir")
@@ -7843,6 +8114,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                     Up(Command::new(BIN)
                         .env("PATH", &path)
                         .env("STARLINGS_TEST_PORT_BASE", &base)
+                        .env("STARLINGS_TEST_ANNOUNCE_ON", "none")
                         .env("HF_HUB_CACHE", &cache)
                         .arg("--state-dir")
                         .arg(peer_state(1))
@@ -8387,6 +8659,7 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
         let mut cmd = Command::new(BIN);
         cmd.env("PATH", &paths[k])
             .env("STARLINGS_TEST_PORT_BASE", &base)
+            .env("STARLINGS_TEST_ANNOUNCE_ON", "none")
             .arg("--state-dir")
             .arg(dir)
             .args(words)
