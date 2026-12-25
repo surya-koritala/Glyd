@@ -55,14 +55,6 @@ extern "C" __global__ void copy_row(const bf16* src, int row, int K, bf16* dst) 
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < K; i += gridDim.x * blockDim.x) dst[i] = src[(size_t)row * K + i];
 }
 
-// dst rows <- src rows named by `pairs` ((dst row, src row) a pair; K a multiple of 8): block i copies pair i's row.
-extern "C" __global__ void copy_rows(const bf16* src, const int2* pairs, int K, bf16* dst) {
-    const int2 p = pairs[blockIdx.x];
-    const uint4* s = reinterpret_cast<const uint4*>(src + (size_t)p.y * K);
-    uint4* d = reinterpret_cast<uint4*>(dst + (size_t)p.x * K);
-    for (int i = threadIdx.x; i < K / 8; i += blockDim.x) d[i] = s[i];
-}
-
 // dst [n, w] (rows ds apart) = n rows of w values of src (rows ss apart), a value a thread: a prompt's part of a fused product's rows copied out (Op::Parts; one token's are read in place).
 extern "C" __global__ void parts_rows(const bf16* src, long long ss, bf16* dst, long long ds, int w, int n) {
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
