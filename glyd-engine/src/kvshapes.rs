@@ -336,10 +336,10 @@ fn decode_batch(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize, round: bool)
     let w = h * d;
     // (`near`: every token has a part of the softmax, so that one left out shows)
     let mut kv: Vec<(Vec<u16>, Vec<u16>)> = BATCH.iter().map(|s| (near(&mut r, s.0, h, d, 15), near(&mut r, s.0, h, d, 15))).collect();
-    // (a channel's values have one sign: with signs of their own, a mean over a few such tokens is far smaller than its terms, and the rounding of the probabilities is then most of its difference
-    // from the host's)
+    // (every second channel's values have one sign, so that its outputs are as large as their terms. A mean over a few such tokens with signs of their own is far smaller than its terms, and the
+    // rounding of the probabilities is then most of its difference from the host's. The other channels keep their signs: there a token left out shows)
     for (_, v) in kv.iter_mut() {
-        v.iter_mut().enumerate().for_each(|(i, x)| *x = (*x & 0x7FFF) | (((i % d) % 2) as u16) << 15);
+        v.iter_mut().enumerate().filter(|(i, _)| i % 2 == 0).for_each(|(i, x)| *x = (*x & 0x7FFF) | (((i % d) / 2 % 2) as u16) << 15);
     }
     let (mut kc, mut vc) = (vec![0u16; blocks * 16 * w], vec![0u16; blocks * 16 * w]);
     for (i, x) in kc.iter_mut().chain(vc.iter_mut()).enumerate() {
