@@ -505,7 +505,7 @@ impl AttnOp {
         };
         use kinds::AttnRounding::*;
         let (round, sbf16, prescale) = match a.rounding {
-            F32 | Flash | FlashTable => (false, false, false),
+            F32 | Kept | Flash | FlashTable => (false, false, false),
             Eager => (true, true, false),
             Sdpa => (true, false, true),
         };
