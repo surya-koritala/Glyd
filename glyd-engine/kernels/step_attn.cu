@@ -21,14 +21,15 @@ __device__ __forceinline__ int sa_run(bool yes) {
 // Grid (the step's rows, the key heads, the places of parts). A block takes the rows from row blockIdx.x on where that is the first of its run or a whole number of blocks after it, and else nothing; a
 // run is rows side by side of one sequence whose parts are equally long. slots: each row's sequence, whose block table is at tab + slot tstride (negative: no row, a graph's padding); null: the rows
 // are one sequence's, tab its table. A block takes the part of the keys that has the place blockIdx.z where the parts are counted round, so that the few parts of a window have places of their own
-// wherever it lies.
+// wherever it lies. Rows at the position `below` or past it are another launch's (`attn_picks`, picks.cu: rows for which an indexer picks among their keys, where a row before that position reads every one), and
+// this one leaves them; a row's position alone says whose it is, so that a graph holds both launches and a row has the same sums whatever rows are beside it.
 template <int D, int HV, int RG, int KT, bool QS>
-__device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots, int unit) {
+__device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots, int unit, int below) {
     const int t = blockIdx.x, places = gridDim.z, most = 16 * RG / (a.nq / a.nk), lane = threadIdx.x & 31;
     const int slot = slots ? slots[t] : 0, p = a.kpos[t];
-    if (slot < 0 || p < 0) return;
+    if (slot < 0 || p < 0 || p >= below) return;
     const int u = sa_unit(p, unit);
-    const auto ours = [&](int i) { return i >= 0 && i < a.n && (!slots || slots[i] == slot) && a.kpos[i] >= 0 && sa_unit(a.kpos[i], unit) == u; };
+    const auto ours = [&](int i) { return i >= 0 && i < a.n && (!slots || slots[i] == slot) && a.kpos[i] >= 0 && a.kpos[i] < below && sa_unit(a.kpos[i], unit) == u; };
     int before = 0, n = 1;
     for (int m = 32; m == 32; before += m) m = sa_run(ours(t - 1 - before - lane));
     if (before % most) return;
@@ -41,7 +42,7 @@ __device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots,
 
 // (each launched as its form in src/kern/step_attn.rs says)
 #define ATTN_STEP(NAME, D, HV, RG, KT, QS) \
-    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit) { attn_step_t<D, HV, RG, KT, QS>(a, slots, unit); }
+    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below) { attn_step_t<D, HV, RG, KT, QS>(a, slots, unit, below); }
 ATTN_STEP(64, 64, 1, 4, 64, false)
 ATTN_STEP(128, 128, 1, 4, 32, false)
 ATTN_STEP(192, 192, 1, 4, 32, false)
@@ -50,20 +51,21 @@ ATTN_STEP(512, 512, 4, 2, 32, false)
 
 // The parts of each row added in the order of their keys, each times 2^(its largest score less the largest of all), over the probabilities' sums added likewise, with a sink's share; then the gate
 // where there is one. Block (row, query head), a thread a channel; values narrower than the head (`dv`; the cache holds zeros past them) are its first ones, which no gate follows. A row of no keys (a graph's
-// padding) is zeros, as attn_merge gives it.
-extern "C" __global__ void attn_step_merge(const __grid_constant__ AttnArgs a, int unit, int places) {
+// padding) is zeros, as attn_merge gives it. A row at `below` or past it has `others` parts from first to last, whatever its position (the launch that left them: `attn_step_t`).
+extern "C" __global__ void attn_step_merge(const __grid_constant__ AttnArgs a, int unit, int places, int below, int others) {
     constexpr int MOST = 16;  // (src/kern/step_attn.rs `PLACES`)
     const int D = a.d, DV = at_dv(a), t = blockIdx.x, h = blockIdx.y, d = threadIdx.x, p = a.kpos[t], u = sa_unit(p, unit);
     if (d >= DV) return;
     const float* parts = a.part + ((size_t)t * a.nq + h) * a.S * (D + 2);
-    const int s0 = p >= 0 && a.window > 0 ? max(0, p - a.window + 1) / u : 0, n = p < 0 ? 0 : p / u - s0 + 1;
+    const bool whole = p < below;
+    const int s0 = p >= 0 && whole && a.window > 0 ? max(0, p - a.window + 1) / u : 0, n = p < 0 ? 0 : whole ? p / u - s0 + 1 : others;
     float v[MOST];
     float2 ms[MOST];
     // (every part's numbers asked for before the first is used)
 #pragma unroll
     for (int i = 0; i < MOST; i++)
         if (i < n) {
-            const float* q = parts + (size_t)((s0 + i) % places) * (D + 2);
+            const float* q = parts + (size_t)(whole ? (s0 + i) % places : i) * (D + 2);
             v[i] = q[d];
             ms[i] = *reinterpret_cast<const float2*>(q + D);
         }

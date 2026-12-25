@@ -1150,11 +1150,16 @@ impl KernAttn {
     /// As `decode` and `StepTiles::launch`.
     unsafe fn step(&self, s: Stream, a: &AttnArgs, of: Option<crate::kern::step_attn::Slots>, exact: bool) -> Result<()> {
         if let Some(k) = self.steps.as_ref().filter(|_| !exact) {
-            if k.launch(s, a, of)? {
+            if k.launch(s, a, of, None)? {
                 return Ok(());
             }
         }
         self.decode(s, a)
+    }
+
+    /// The tiles of a step's rows (`steps`) for those rows of the attention `a` over an indexer's picks that read every key. None where the GPU or the shape does not take them.
+    pub(super) fn picked_steps(&self, a: &AttnArgs) -> Option<&crate::kern::step_attn::StepTiles> {
+        self.steps.as_ref().filter(|k| k.picked && k.takes(a))
     }
 
     /// Whether a prompt chunk of heads of `d` takes the kind's own prompt kernel (attn_pf_t), else the GPU library's.

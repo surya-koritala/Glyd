@@ -4,12 +4,14 @@
 use crate::dev::Dev;
 use crate::dynamic::attn::SPLITS;
 use crate::ffi::{err, Result, Stream};
+use crate::kern::step_attn::{class_takes, Others};
 use crate::launch;
 
 /// A head's values: the kernels' one width.
 const D: usize = 256;
-/// The most query heads to a key-value head of the form on the tensor cores (kernels/picks.cu `attn_picks`).
+/// The most query heads to a key-value head of the form on the tensor cores (kernels/picks.cu `attn_picks`), and of its kernel of one tile of them (`attn_picks_8`).
 const MOST: usize = 16;
+const FEW: usize = 8;
 /// The picks of a part of a row that decodes, in rounds of the tensor cores' form, which takes 64 at once. (Few parts leave a step of one row waiting for its longest, many write more than they
 /// read: 1 to 32 rows were timed in 2 to 7 rounds a part, on two classes of GPU.)
 const ROUNDS: usize = 3;
@@ -71,6 +73,8 @@ pub(crate) struct Ask {
 
 pub(crate) struct Picks {
     tiles: crate::kt::attn_picks,
+    /// (the same sums for no more than `FEW` heads to a key-value head, without the products of heads that are not there: on the GPUs whose steps' rows are read together, where it was timed)
+    few: Option<crate::kt::attn_picks_8>,
     warps: crate::kt::qx_attn_sel,
     /// (the gated merge of an attention's parts: the attention kind's, src/dynamic/attn.rs)
     merge: crate::kt::attn_merge,
@@ -79,7 +83,8 @@ pub(crate) struct Picks {
 
 impl Picks {
     pub(crate) fn load(dev: &Dev) -> Result<Picks> {
-        Ok(Picks { tiles: dev.typed()?, warps: dev.typed()?, merge: dev.typed()?, cores: !crate::vendor::amd() && dev.cc.0 >= 8 })
+        let few = if class_takes(dev.cc, dev.sms) { Some(dev.typed()?) } else { None };
+        Ok(Picks { tiles: dev.typed()?, few, warps: dev.typed()?, merge: dev.typed()?, cores: !crate::vendor::amd() && dev.cc.0 >= 8 })
     }
 
     /// The form this GPU's calls of a shape take.
@@ -95,6 +100,37 @@ impl Picks {
         self.run_as(s, a, self.form(a.nq, a.nk))
     }
 
+    /// The tensor cores' launch of `a`'s rows in `splits` parts each. left: the parts are for another launch's merge, `SPLITS` places a row and query head, of the rows at the position `left.1` and past it alone
+    /// (`left.0`: each row's position); None: every row, one part each written as its outputs, or the parts side by side.
+    unsafe fn tiles(&self, s: Stream, a: &Ask, splits: usize, left: Option<(u64, usize)>) -> Result<()> {
+        let per = a.nq / a.nk;
+        let (part, room, (pos, from)) = match left {
+            Some(x) => (a.part, SPLITS, x),
+            None => (if splits > 1 { a.part } else { 0 }, splits, (0, 0)),
+        };
+        let kernel = match &self.few {
+            Some(k) if per <= FEW => k.sig(),
+            _ => self.tiles.sig(),
+        };
+        launch!(kernel, [(a.rows * a.nk * splits) as u32, 1, 1], [128, 1, 1], smem per as u32 * 2 * D as u32, s; a.q, a.qs as i32, a.gate, a.gs as i32, a.kc, a.vc, a.tab, a.ts as i64,
+            a.sel, a.cnt, a.tmax as i32, a.out, a.os as i32, a.rows as i32, a.nq as i32, a.nk as i32, scale_log2(), part, splits as i32, room as i32, pos, from as i32)
+    }
+
+    /// The parts of those of `a`'s rows that are at the position `from` or past it (`pos`: each row's), for the merge of a step's rows to add (`StepTiles::launch`), which has the rows before that position from
+    /// a launch of its own. None, and nothing done, for a shape the tensor cores' form does not take.
+    ///
+    /// # Safety
+    /// As `run`; `a.part` has `SPLITS` places a row and query head.
+    pub(crate) unsafe fn leave(&self, s: Stream, a: &Ask, pos: u64, from: usize) -> Result<Option<Others>> {
+        let form = self.form(a.nq, a.nk);
+        if form != Form::Tiles {
+            return Ok(None);
+        }
+        let parts = form.parts(a.tmax);
+        self.tiles(s, a, parts, Some((pos, from)))?;
+        Ok(Some(Others { from, parts }))
+    }
+
     /// `run` in the form given.
     ///
     /// # Safety
@@ -104,16 +140,12 @@ impl Picks {
             return err(format!("an attention over an indexer's picks of {} heads over {}", a.nq, a.nk));
         }
         let (per, splits) = (a.nq / a.nk, if a.part == 0 { 1 } else { form.parts(a.tmax) });
-        let sl2 = (1.0f64 / (D as f64).sqrt() * std::f64::consts::LOG2_E) as f32;
         match form {
-            Form::Tiles => {
-                launch!(self.tiles, [(a.rows * a.nk * splits) as u32, 1, 1], [128, 1, 1], smem per as u32 * 2 * D as u32, s; a.q, a.qs as i32, a.gate, a.gs as i32, a.kc, a.vc, a.tab, a.ts as i64,
-                    a.sel, a.cnt, a.tmax as i32, a.out, a.os as i32, a.rows as i32, a.nq as i32, a.nk as i32, sl2, a.part, splits as i32)?;
-            }
+            Form::Tiles => self.tiles(s, a, splits, None)?,
             Form::Warps(_) => {
                 let smem = (QX_KB * (QX_KS + D / 2) + D / 2 * per) * 4;
                 launch!(self.warps, [a.rows as u32, a.nk as u32, splits as u32], [32 * per as u32, 1, 1], smem smem as u32, s; a.q, a.qs as i32, a.gate, a.gs as i32, a.kc, a.vc, a.tab,
-                    a.ts as i64, a.sel, a.cnt, a.tmax as i32, a.out, a.os as i32, a.nq as i32, a.nk as i32, sl2, a.part, splits as i32)?;
+                    a.ts as i64, a.sel, a.cnt, a.tmax as i32, a.out, a.os as i32, a.nq as i32, a.nk as i32, scale_log2(), a.part, splits as i32)?;
             }
         }
         // (one part has written its row's outputs itself)
@@ -134,6 +166,11 @@ impl Picks {
         }
         Ok(())
     }
+}
+
+/// What a dot product is multiplied by to be a score in log2 units.
+fn scale_log2() -> f32 {
+    (1.0f64 / (D as f64).sqrt() * std::f64::consts::LOG2_E) as f32
 }
 
 #[cfg(test)]

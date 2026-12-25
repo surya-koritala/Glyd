@@ -26,7 +26,7 @@
 //! CPU reference of the kind. A block's summary is the rows of its last positions in a ring of the
 //! pages, so it is made once, by the row that closes it, whatever a sequence's prompt; the block a prompt ends in is summarised by the pick itself.
 
-use super::attn::AttnOp;
+use super::attn::{AttnArgs, AttnOp};
 use super::{Dyn, IdxKeys, IdxPick, ModelDesc, Op, Part, Slot};
 use crate::dev::Buf;
 use crate::ffi::{err, Error, Result};
@@ -925,7 +925,10 @@ impl Dyn {
         };
         let w = a.nq * a.d;
         let ask = Ask { q, qs: w, gate: src, gs: a.stride, kc, vc, tab, ts: 0, sel, cnt, tmax: r.sk, out, os: w, nq: a.nq, nk: a.nk, part, rows: n };
-        k.picks.run(s, &ask)?;
+        // (rows that decode: `past` is 0, and the arguments are theirs)
+        if part == 0 || !self.picked_step(a, &AttnArgs { kpos: pos, out, part, ..x }, &ask, None)? {
+            k.picks.run(s, &ask)?;
+        }
         self.mark("attention (the indexer's picks)")
     }
 
@@ -933,7 +936,8 @@ impl Dyn {
     /// one launch (the keys and values into the ring through each row's own block table, `rows::RowTabs`, as `attn_lead` prepares an attention layer's rows), then the
     /// attention of each row over its picks, each row's positions through its own table: every row's picks in parts that run beside each other (`picks::Form::parts`), then their
     /// merge. (One block a key-value head walks a row's picks 32 at a time: for a row or a few that leaves nearly all of the GPU idle, and a step of one row took as
-    /// long as one of 16.) As many parts whatever the rows, so that a row's sums do not depend on the rows beside it.
+    /// long as one of 16.) As many parts whatever the rows, so that a row's sums do not depend on the rows beside it. The rows that read every token are read a sequence's together where the GPU has that
+    /// (`picked_step`).
     pub(super) unsafe fn attn_picked_lead(&self, p: &Part, a: &AttnOp, (rows, _): (usize, usize), pos: u64) -> Result<()> {
         let k = self.kqx.as_ref().ok_or_else(|| Error("a sparse attention in a model loaded without its kernels".into()))?;
         let r = self.picks.as_ref().ok_or_else(|| Error("a sparse attention in a model loaded without its picks' room".into()))?;
@@ -954,8 +958,36 @@ impl Dyn {
         let (out, w, gate) = (p.slot(Slot::Att), a.nq * a.d, p.slot(a.src));
         let (sel, cnt, part) = (r.sel.ptr, r.cnt.ptr, self.part.ptr);
         let ask = Ask { q: x.qo, qs: w, gate, gs: a.stride, kc, vc, tab, ts: dup * t, sel, cnt, tmax: r.sk, out, os: w, nq: a.nq, nk: a.nk, part, rows };
-        k.picks.run(s, &ask)?;
+        let of = self.row_slots(a.ring, rows);
+        if of.is_none() || !self.picked_step(a, &AttnArgs { kpos: pos, out, part, ..x }, &ask, of)? {
+            k.picks.run(s, &ask)?;
+        }
         self.mark("attention (the indexer's picks)")
+    }
+
+    /// The attention of a step's rows `x` over an indexer's picks (`ask`: the same rows), by each row's position: one that reads every token up to its own (`PickRun::whole`) is plain attention, which reads the
+    /// keys once for a sequence's own token and the guesses after it (`StepTiles`, `of`: the rows' sequences), and the others read their picks, each its own. The kernels tell the rows apart, so a captured
+    /// graph, which runs again at other positions, holds the launches of both; a model that holds no more tokens than that has no rows of the second kind. False, and nothing done, where the GPU or the shape does
+    /// not take it, and where replies are exact.
+    unsafe fn picked_step(&self, a: &AttnOp, x: &AttnArgs, ask: &Ask, of: Option<crate::kern::step_attn::Slots>) -> Result<bool> {
+        let whole = self.picks.as_ref().map_or(0, |r| r.whole.get());
+        let (Some(k), Some(steps)) = (self.kqx.as_ref(), self.ka.picked_steps(x)) else { return Ok(false) };
+        if whole <= 1 || super::rows::exact() || self.exact_rows() {
+            return Ok(false);
+        }
+        let s = self.dev.stream;
+        let x = AttnArgs { gate: a.gate.map_or(0, |g| x.src + (g.off * 2) as u64), ..*x };
+        let mut took = false;
+        self.read_named(
+            || format!("attention of {} heads of {} over {} and an indexer's picks", a.nq, a.d, a.nk),
+            x.n as usize,
+            || {
+                let others = if self.ctx > whole { k.picks.leave(s, ask, x.kpos, whole)? } else { None };
+                took = (others.is_some() || self.ctx <= whole) && steps.launch(s, &x, of, others)?;
+                Ok(())
+            },
+        )?;
+        Ok(took)
     }
 }
 
