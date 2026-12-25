@@ -10,6 +10,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// A flow's longest: a lease's. A step's data may wait for other requests' passes on the stage it
+/// comes from; a peer that is gone ends the wait at once, and a grant no longer renewed (each
+/// lasts two seconds) ends it then.
+const LONGEST: std::time::Duration = std::time::Duration::from_secs(60);
+
 type Key = (NodeId, SessionId, GenerationId, InvocationId);
 struct BudgetState {
     total: u64,
@@ -180,7 +185,7 @@ impl Contract {
         if admissions.is_empty() || admissions.len() > 8 {
             return Err(Error::Invalid);
         }
-        let deadline = deadline.min(Instant::now() + transport::TIMEOUT);
+        let deadline = deadline.min(Instant::now() + LONGEST);
         // Refuse a poisoned stream before reserving or allocating any payloads.
         stream.peer.admitted_frame(&admissions[0], deadline, |io| {
             admissions[0].check(io, None, receiving, || ())

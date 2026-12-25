@@ -125,9 +125,10 @@ still needs to be measured.
 
 - **Hardware:** two GPUs, two machines at most, NVIDIA only, Linux only, the Qwen3.5 family only.
 - **Context:** 4096 tokens by default (`--ctx`), and at most 1024 tokens in an answer.
-- **Concurrency:** one request at a time, unless the first machine starts with `--sessions 2`
-  (the second takes it from the join code).
-- **Network:** fixed ports (9741-9742, 9750-9751, 9760-9762, 9770-9772), and private addresses only. Machines on
+- **Concurrency:** as many requests at once as fit on the GPUs, up to 8, or as `--sessions` says
+  (1 to 16). The first machine decides; the second takes the number from the plan.
+- **Network:** fixed ports (9741-9742, 9750-9751, 9760, 9770, and one a session from 9841 and from
+  9857), and private addresses only. Machines on
   public addresses need a private network (a VPN) first.
 - **Failures:** if a stage's engine dies, `up` and `join` restart that stage; a request in
   flight then fails. If a machine goes away, its requests fail within a minute.
