@@ -3462,11 +3462,22 @@ impl Cluster {
             let endpoint = stage.endpoint;
             // (its daemon first: it runs, and takes its ports, once its join has the plan and its
             // operator's yes; then REACH_WAIT for the path)
-            until(
-                LOAD,
-                &format!("{}'s stage to start", self.place_of(k)),
-                &mut || !sample_of(coordinator, &nodes[k]).is_null(),
-            )?;
+            let place = self.place_of(k);
+            let mut awaited = Awaited::default();
+            let mut look = Instant::now() + AWAITED_AFTER;
+            until(LOAD, &format!("{place}'s stage to start"), &mut || {
+                if !sample_of(coordinator, &nodes[k]).is_null() {
+                    return true;
+                }
+                if Instant::now() >= look {
+                    let seen = standing(coordinator).and_then(|v| v.get(&nodes[k])?.presence);
+                    if let Some(words) = awaited.words(&place, seen.as_ref()) {
+                        println!("{words}");
+                    }
+                    look = Instant::now() + AWAITED_AFTER;
+                }
+                false
+            })?;
             // (its ports are taken as its daemon starts: a place that refuses is tried again, one
             // that does not answer at all is named at once)
             reach(stop, REACH_WAIT, || probe(endpoint)).map_err(|_| {
@@ -4152,6 +4163,23 @@ fn away_words(p: &Presence) -> String {
             crate::app::release()
         ),
         (_, None) => "it is there".into(),
+    }
+}
+/// Which machine a start waits for: said once, and again where another reason is known.
+#[derive(Default)]
+struct Awaited(Option<String>);
+const AWAITED_AFTER: Duration = Duration::from_secs(3);
+impl Awaited {
+    fn words(&mut self, place: &str, seen: Option<&Presence>) -> Option<String> {
+        let why = match seen.filter(|p| p.why == Some(Why::Release)) {
+            Some(p) => away_words(p),
+            None => "its `glyd cluster join` has not started its stage yet".into(),
+        };
+        let words = format!("Waiting for {place}: {why}.");
+        (self.0.as_ref() != Some(&words)).then(|| {
+            self.0 = Some(words.clone());
+            words
+        })
     }
 }
 
@@ -5339,10 +5367,9 @@ impl Unanswered {
         let before = std::mem::replace(&mut self.0, status.contains(" unanswered=yes"));
         (self.0 && !before).then(|| {
             format!(
-                "NOT ANSWERED: the machine that coordinates the cluster, at {at}, closes each \
-                 connection without a word. It probably runs another release of Glyd than this \
-                 machine's {}, an older one if its own screen does not say so: install the same on \
-                 both. This machine goes on asking.",
+                "NOT ANSWERED: the machine that coordinates the cluster, at {at}, gives this one no \
+                 answer. It probably runs another release of Glyd than this machine's {}: install \
+                 the same on both.",
                 crate::app::release()
             )
         })
@@ -5465,6 +5492,36 @@ mod tests {
         let elsewhere = "10.0.0.9:9741".parse().unwrap();
         saved.found(elsewhere);
         assert_eq!(saved.asked(first), [elsewhere]);
+    }
+    /// A start over several machines does not wait in silence: it names the one it waits for, and
+    /// its release where that is the reason, each once.
+    #[test]
+    fn a_start_names_the_machine_it_waits_for() {
+        let seen = |why| super::Presence {
+            state: super::PresenceState::Quiet,
+            why: Some(why),
+            away_ms: starlings_protocol::Decimal(4_000),
+            steady_ms: starlings_protocol::Decimal(0),
+            split: false,
+        };
+        let mut awaited = super::Awaited::default();
+        let mut says = |seen: Option<super::Presence>| {
+            awaited
+                .words("machine 2 (10.0.0.5)", seen.as_ref())
+                .unwrap_or_default()
+        };
+        let first = says(None);
+        assert!(first.starts_with("Waiting for machine 2 (10.0.0.5): its `glyd cluster join`"));
+        assert_eq!(says(Some(seen(super::Why::Unheard))), "");
+        let release = says(Some(seen(super::Why::Release)));
+        for part in [
+            "machine 2 (10.0.0.5)",
+            "another release",
+            crate::app::release(),
+        ] {
+            assert!(release.contains(part), "{release}");
+        }
+        assert_eq!(says(Some(seen(super::Why::Release))), "");
     }
     /// The screen names the coordinator that gives no answer once, and again after it gave one.
     #[test]
