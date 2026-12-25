@@ -62,7 +62,7 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
     let mut e = load_drafting_dyn(case, dir, &DynOpts { ctx: 256, chunk: 64, ..*o }, k)?;
     let held = if passes == Passes::More { e.hold_rows() } else { e.exact_rows_most() };
     if blocks && passes != Passes::Wide {
-        e.hold_blocks(held);
+        e.hold_block_passes(held);
     }
     if e.serve_rows(SEQS)?.is_none_or(|n| n < SEQS) {
         return err(format!("{case}: no scheduler's step for {SEQS} sequences"));

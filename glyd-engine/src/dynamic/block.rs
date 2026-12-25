@@ -459,7 +459,7 @@ impl Dyn {
 
     /// No pass of a block draft model has more than `rows` rows from now on: a check's, which holds its guesses to those of each sequence alone where a pass's rows have the bits of their own.
     #[cfg(feature = "dev")]
-    pub(crate) fn hold_blocks(&mut self, rows: usize) {
+    pub(crate) fn hold_block_passes(&mut self, rows: usize) {
         self.blocks_held = Some(rows);
     }
 

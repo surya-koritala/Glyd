@@ -2529,7 +2529,7 @@ pub struct Dyn {
     exact_ws: std::cell::OnceCell<Option<Buf>>,
     /// The most rows that decode of a pass that is one of few rows (`Dyn::few_rows_most`), found at the first ask.
     exact_most: std::cell::OnceCell<usize>,
-    /// A check's: the most rows of a pass of a block draft model from now on (`Dyn::hold_blocks`).
+    /// A check's: the most rows of a pass of a block draft model from now on (`Dyn::hold_block_passes`).
     #[cfg(feature = "dev")]
     blocks_held: Option<usize>,
     /// A check's own most tokens of a pass that prompts share (`Dyn::ask_prompts_together`); 0: `sched::PROMPTS_TOGETHER`.
