@@ -7346,15 +7346,22 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     use std::io::Write;
     static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
-    // ... at offsets (up to 32) from a base a test build moves: this binary's own ports, so that
+    // ... at offsets (`UP_PORTS`) from a base a test build moves: this binary's own ports, so that
     // jobs running side by side on one machine do not meet on 9741
     let base = test_ports(UP_PORTS).to_string();
     // (`Tamper::Standby`: the API's port on the last machine, which shares this one's loopback)
     // (the API of machines 2 and 3, on one test machine)
     let (second, third) = (test_ports(2), test_ports(2));
     // Nested state paths must still fit the Unix socket path bound on macOS.
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    // A new cluster makes about a hundred synced writes before it asks for others, and a disk that
+    // others keep busy takes most of a second for each: no wait below is for the disk, so the
+    // state is in memory where this machine has it.
+    let temp = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir_in("/tmp"))
+        .unwrap();
     let root = temp.path().canonicalize().unwrap();
+    // (a container's /dev/shm runs no program)
+    let programs = tempfile::tempdir_in("/tmp").unwrap();
     let cache = root.join("hub");
     let repo = cache.join("models--fixture--model");
     let revision = "a".repeat(40);
@@ -7384,7 +7391,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     weights.extend(header);
     weights.extend([0; 4]);
     fs::write(model.join("model.safetensors"), weights).unwrap();
-    let driver = root.join("nvidia-smi");
+    let driver = programs.path().join("nvidia-smi");
     // Written by a child shell, not here: a file this process holds open for writing can be
     // inherited by a child another test thread forks at that moment, and executing the file
     // while that child lives fails with "Text file busy" (ETXTBSY).
@@ -7401,7 +7408,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         "#!/bin/sh\nprintf \"Fake GPU, 8.9, 16384, 16384, 580.0\\n\"\n"
     );
     let path = std::env::join_paths(
-        std::iter::once(root.clone())
+        std::iter::once(programs.path().to_path_buf())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
@@ -7507,7 +7514,11 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                         "{}",
                         log_text(&log_path)
                     );
-                    assert!(Instant::now() < deadline, "join code not published");
+                    assert!(
+                        Instant::now() < deadline,
+                        "join code not published: {}",
+                        log_text(&log_path)
+                    );
                     thread::sleep(Duration::from_millis(100));
                 }
             }

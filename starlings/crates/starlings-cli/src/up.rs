@@ -22,14 +22,14 @@ use starlings_adapters::partial::glyd;
 use starlings_protocol::{Digest, Version};
 use starlings_security::{Invitation, PrivateDir};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::OsString,
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -500,8 +500,7 @@ fn model_dir(model: &Path, engine: &Path, yes: bool) -> Result<PathBuf> {
     let hub = hub_cache().ok_or("no Hugging Face cache directory")?;
     let repo = hub.join(format!("models--{}", name.replace('/', "--")));
     if !repo.join("refs/main").exists() {
-        let digest =
-            starlings_adapters::service::executable_digest(engine).map_err(|e| format!("{e:?}"))?;
+        let digest = program_sum(engine)?;
         confirm(
             &format!(
                 "Download {name} with {} (sha256 {}...)?",
@@ -878,14 +877,45 @@ fn cluster_check(invitation: &serde_json::Value) -> String {
         .collect::<Vec<_>>()
         .join("-")
 }
+/// The SHA-256 of a program or library here, read once for as long as its file is the same one
+/// unchanged. Whatever starts it reads it again itself, and refuses another sum.
+fn program_sum(path: &Path) -> Result<Digest> {
+    let read =
+        || starlings_adapters::service::executable_digest(path).map_err(|e| format!("{e:?}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        type Stamp = [i64; 7];
+        static KNOWN: Mutex<BTreeMap<PathBuf, (Stamp, Digest)>> = Mutex::new(BTreeMap::new());
+        let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(m) = fs::metadata(path) else {
+            return read();
+        };
+        let stamp = [
+            m.dev() as i64,
+            m.ino() as i64,
+            m.size() as i64,
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        ];
+        if let Some((of, sum)) = known().get(path)
+            && *of == stamp
+        {
+            return Ok(sum.clone());
+        }
+        let sum = read()?;
+        known().insert(path.into(), (stamp, sum.clone()));
+        Ok(sum)
+    }
+    #[cfg(not(unix))]
+    read()
+}
 /// What runs here: the engine and the GPU library (path and digest), and the model.
 /// `layers`: the model's; None where this machine has yet to take its files (#450).
 fn summary(o: &Options, layers: Option<u32>) -> Result<()> {
-    let digest = |p: &Path| {
-        starlings_adapters::service::executable_digest(p)
-            .map(|d| d.as_str()[..12].to_owned())
-            .map_err(|e| format!("{e:?}"))
-    };
+    let digest = |p: &Path| program_sum(p).map(|d| d.as_str()[..12].to_owned());
     println!(
         "  engine   {} (sha256 {}...)",
         o.engine.display(),
@@ -928,16 +958,37 @@ fn decode<T: serde::de::DeserializeOwned>(code: &str) -> Result<T> {
     serde_json::from_slice(&json).map_err(|_| "not a code from the other machine".into())
 }
 
+/// A daemon takes eight admin requests a second. `up` and `join` make at most this many of one
+/// daemon in any second; the others are the operator's own.
+const ASKS_A_SECOND: usize = 5;
+/// How long the next command for one daemon waits, by when its last ones ended (oldest first).
+fn ask_wait(ended: &mut VecDeque<Instant>, now: Instant) -> Duration {
+    while ended.len() > ASKS_A_SECOND {
+        ended.pop_front();
+    }
+    match ended.front() {
+        Some(first) if ended.len() == ASKS_A_SECOND => {
+            (*first + Duration::from_secs(1)).saturating_duration_since(now)
+        }
+        _ => Duration::ZERO,
+    }
+}
 /// This binary's own command, as the operator would type it; its output, or why it failed.
 fn cli(state: &Path, args: &[&str]) -> Result<String> {
-    // Below the daemon's eight admin requests a second.
-    thread::sleep(Duration::from_millis(220));
+    static ENDED: Mutex<BTreeMap<PathBuf, VecDeque<Instant>>> = Mutex::new(BTreeMap::new());
+    let ended = || ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let pause = ask_wait(ended().entry(state.into()).or_default(), Instant::now());
+    thread::sleep(pause);
     let out = crate::app::this_program()?
         .args(args)
         .arg("--state-dir")
         .arg(state)
-        .output()
-        .map_err(|e| e.to_string())?;
+        .output();
+    ended()
+        .entry(state.into())
+        .or_default()
+        .push_back(Instant::now());
+    let out = out.map_err(|e| e.to_string())?;
     let text =
         String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     if out.status.success() {
@@ -1367,9 +1418,7 @@ fn stage_route(
     if let Ok(gate) = std::env::var("STARLINGS_TEST_PHASE_GATE") {
         environment.insert("STARLINGS_TEST_PHASE_GATE".into(), gate);
     }
-    let digest = |path: &Path| {
-        starlings_adapters::service::executable_digest(path).map_err(|e| format!("{e:?}"))
-    };
+    let digest = |path: &Path| program_sum(path);
     let data = data_port(place, o.most);
     let at = |s: u16| SocketAddr::from((host, data + s));
     // (`describe`, before any plan, is of one)
@@ -2619,6 +2668,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         }
         confirm("Start the cluster?", o.yes)?;
         stop = stop_flag()?;
+        println!("Making the cluster's keys and starting this machine's part...");
         cli(
             coordinator,
             &[
@@ -2986,8 +3036,7 @@ impl Cluster {
         // (as another machine sees this one)
         saved.roster[me].remote = Some(Remote {
             host: saved.host,
-            engine: starlings_adapters::service::executable_digest(&self.o.engine)
-                .map_err(|e| format!("{e:?}"))?,
+            engine: program_sum(&self.o.engine)?,
         });
         let coordinator = &self.coordinator();
         let file = write(coordinator, "standby-words.json", &encode(&saved)?)?;
@@ -4231,8 +4280,7 @@ impl Ready {
             node: self.node.clone(),
             fingerprint: fingerprint.into(),
             host: self.host,
-            engine: starlings_adapters::service::executable_digest(&o.engine)
-                .map_err(|e| format!("{e:?}"))?,
+            engine: program_sum(&o.engine)?,
             manifest: o.model_files.clone(),
             index: self.index,
             member: self.me.clone(),
@@ -5310,6 +5358,96 @@ mod tests {
         assert!(super::same_boundary(&b, &alone(8, false), false, names).is_err());
         assert!(super::same_boundary(&b, &alone(16, false), true, names).is_err());
         assert!(super::same_boundary(&b, &alone(8, true), true, names).is_err());
+    }
+
+    /// The sum a file had is told of no other file, nor of the same one written again.
+    #[test]
+    fn a_programs_sum_is_of_the_file_that_is_there_now() {
+        let dir = crate::private_tempdir().unwrap();
+        let at = dir.path().join("engine");
+        let of = |bytes: &[u8]| starlings_protocol::byte_digest(bytes);
+        fs::write(&at, b"one").unwrap();
+        assert_eq!(program_sum(&at).unwrap(), of(b"one"));
+        assert_eq!(program_sum(&at).unwrap(), of(b"one"));
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&at, b"two").unwrap();
+        assert_eq!(program_sum(&at).unwrap(), of(b"two"));
+        let new = dir.path().join("new");
+        fs::write(&new, b"six").unwrap();
+        fs::rename(&new, &at).unwrap();
+        assert_eq!(program_sum(&at).unwrap(), of(b"six"));
+        fs::remove_file(&at).unwrap();
+        assert!(program_sum(&at).is_err());
+    }
+    /// The daemon's own listener, asked by commands that take no time at all: as `cli` spaces them
+    /// none is turned away, whenever its second begins; without that the ninth is.
+    #[test]
+    fn a_daemon_turns_none_of_our_commands_away_on_a_fast_machine() {
+        use starlings_security::{AdminListener, ListenerBudget, admin_call};
+        let ask = |paced: bool, after: u64| {
+            let dir = crate::private_tempdir().unwrap();
+            let state = dir.path().join("d");
+            PrivateDir::ensure(&state).unwrap();
+            let listener = AdminListener::bind(&state, ListenerBudget::default()).unwrap();
+            let done = AtomicBool::new(false);
+            thread::scope(|threads| {
+                threads.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        match listener.try_accept() {
+                            Ok(Some(request)) => {
+                                let _ = request.respond(|n: u32| n);
+                            }
+                            _ => thread::sleep(Duration::from_millis(1)),
+                        }
+                    }
+                });
+                thread::sleep(Duration::from_millis(after));
+                let mut ended = VecDeque::new();
+                let answered = (0..12u32)
+                    .filter(|n| {
+                        if paced {
+                            thread::sleep(ask_wait(&mut ended, Instant::now()));
+                        }
+                        let said = admin_call::<_, u32>(&state, n);
+                        ended.push_back(Instant::now());
+                        said == Ok(*n)
+                    })
+                    .count();
+                done.store(true, Ordering::Relaxed);
+                answered
+            })
+        };
+        for after in [0, 400, 900] {
+            assert_eq!(ask(true, after), 12);
+        }
+        // (a machine too slow to ask twelve times in a second shows nothing here)
+        let began = Instant::now();
+        assert!(ask(false, 0) < 12 || began.elapsed() >= Duration::from_secs(1));
+    }
+    /// A command waits only where its daemon was asked five times in the last second.
+    #[test]
+    fn a_daemon_is_asked_five_times_in_any_second_and_no_command_waits_for_less() {
+        let start = Instant::now();
+        let took = Duration::from_millis(50);
+        let (mut now, mut ended, mut asked) = (start, VecDeque::new(), Vec::new());
+        for k in 0..40 {
+            let wait = ask_wait(&mut ended, now);
+            assert!(k >= ASKS_A_SECOND || wait.is_zero());
+            now += wait;
+            asked.push(now);
+            now += took;
+            ended.push_back(now);
+        }
+        for five in asked.windows(ASKS_A_SECOND + 1) {
+            assert!(five[ASKS_A_SECOND] - five[0] >= Duration::from_secs(1));
+        }
+        // after a second without any, five go at once again
+        now += Duration::from_secs(1);
+        for _ in 0..ASKS_A_SECOND {
+            assert!(ask_wait(&mut ended, now).is_zero());
+            ended.push_back(now);
+        }
+        assert!(!ask_wait(&mut ended, now).is_zero());
     }
 
     #[test]
