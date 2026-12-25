@@ -6476,19 +6476,32 @@ impl Dyn {
         r
     }
 
-    /// What the draft model proposes after `last` in a round of its own, and nothing more of the round.
+    /// What the draft model proposes after `last` in a round of its own, and nothing more of the round; of each guess the lead of its logit over the next largest; and the state the first one goes on
+    /// from.
     #[cfg(feature = "dev")]
-    pub(crate) fn round_guesses(&mut self, last: u32) -> Result<Vec<u32>> {
+    pub(crate) fn round_guesses(&mut self, last: u32) -> Result<(Vec<u32>, Vec<f32>, Vec<u16>)> {
         let Some(dr) = self.draft.take() else { return err("no draft model") };
         // (each guess goes on from the state the one before left: the model's is put back for the round itself)
         let (state, w) = (dr.p.slot(Slot::Hid), dr.p.d.width(Slot::Hid) * 2);
         let r = Buf::new(w).and_then(|kept| {
             // SAFETY: both hold a state's bytes, and the last copy ends before `kept` goes.
             unsafe { copy_d2d_async(kept.ptr, state, w, self.dev.stream)? };
-            let seq = self.round_drafts(&dr, last)?;
+            let mut from = vec![0u16; w / 2];
+            self.dev.sync()?;
+            unsafe { copy_d2h_async(from.as_mut_ptr() as *mut _, state, w, self.dev.stream)? };
+            self.dev.sync()?;
+            let mut leads = Vec::new();
+            let seq = self.round_drafts(&dr, last, &mut |p| {
+                let mut row = vec![0u16; p.d.vocab];
+                p.logits.read(0, &mut row)?;
+                let of = |b: &u16| f32::from_bits((*b as u32) << 16);
+                let (a, b) = row.iter().map(of).fold((f32::MIN, f32::MIN), |(a, b), x| if x > a { (x, a) } else { (a, b.max(x)) });
+                leads.push(a - b);
+                Ok(())
+            })?;
             unsafe { copy_d2d_async(state, kept.ptr, w, self.dev.stream)? };
             self.dev.sync()?;
-            Ok(seq[1..].to_vec())
+            Ok((seq[1..].to_vec(), leads, from))
         });
         self.draft = Some(dr);
         r
@@ -6505,7 +6518,7 @@ impl Dyn {
     }
 
     fn spec_round_with(&mut self, dr: &Draft, last: u32, sampler: Option<&mut crate::sampler::Sampler>) -> Result<Vec<u32>> {
-        let seq = self.round_drafts(dr, last)?;
+        let seq = self.round_drafts(dr, last, &mut |_| Ok(()))?;
         self.round_checked(dr, &seq, sampler)
     }
 
@@ -6538,8 +6551,8 @@ impl Dyn {
         Ok(out)
     }
 
-    /// `last` and the tokens the draft model `dr` proposes after it, as many as a round has: a pass of one row each, all at the place of `last` and over the keys before it.
-    fn round_drafts(&mut self, dr: &Draft, last: u32) -> Result<Vec<u32>> {
+    /// `last` and the tokens the draft model `dr` proposes after it, as many as a round has: a pass of one row each, all at the place of `last` and over the keys before it. `made`: called after each pass.
+    fn round_drafts(&mut self, dr: &Draft, last: u32, made: &mut dyn FnMut(&Part) -> Result<()>) -> Result<Vec<u32>> {
         let n0 = self.n;
         let k = dr.k.min(self.ctx.saturating_sub(n0 + 1));
         if n0 == 0 {
@@ -6559,6 +6572,7 @@ impl Dyn {
             self.dev.sync()?;
             // SAFETY: the pinned bytes were just written.
             seq.push(unsafe { *(self.host.ptr as *const i32) } as u32);
+            made(&dr.p)?;
         }
         Ok(seq)
     }

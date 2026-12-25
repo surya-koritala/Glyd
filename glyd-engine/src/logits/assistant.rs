@@ -109,9 +109,8 @@ pub(super) fn load(dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
 
 /// What the draft model guesses when it follows several sequences against what it guesses for each alone in the rounds of its own (`Dyn::spec_round`), on a plain random pair made in `dir`, whose guesses
 /// go by everything the draft model reads: after the same prompts, some of them longer than the window its sliding layers read, read one a pass and several in one; and once more after steps whose rows
-/// carried guesses, for every other sequence the model's own next tokens with a wrong one behind them, so that some rounds keep several. Of the guesses made after the same ones before, nine in ten
-/// are to be the same at least (a prompt read beside others can leave its last state another last bit, and the guesses of a random model are nearly ties now and then; the guess after another one is
-/// an answer to another question, and is not counted); and the same again when the sequences are read again. Then with a fault planted, which the same counts are to show. How many failed (1 or none).
+/// carried guesses, for every other sequence the model's own next tokens with a wrong one behind them, so that some rounds keep several. Nine in ten are to be the
+/// same at least (a prompt read beside others can leave its last state another last bit, and the guesses of a random model are nearly ties now and then); and the same again when the sequences are read again. Then with a fault planted, which the same counts are to show. How many failed (1 or none).
 pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     use crate::sched::{Followed, ModelStep, PrefillJob, Row};
     let k = crate::plan::HEAD_GUESSES;
@@ -124,11 +123,11 @@ pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<us
     let vocab = one.desc().vocab;
     let texts: Vec<Vec<u32>> = lens.iter().enumerate().map(|(u, &n)| (0..n).map(|i| ((i * 7919 + u * 104_729) % (vocab - 3) + 3) as u32).collect()).collect();
     // (of each prompt: the token after it, the guesses there; then a round of the guesses given, and the guesses after the tokens it kept)
-    let mut alone = Vec::new();
+    let (mut alone, mut leads_of, mut froms) = (Vec::new(), Vec::new(), Vec::new());
     for (u, t) in texts.iter().enumerate() {
         one.reset()?;
         let first = one.prefill(t)?.token;
-        let guesses = one.round_guesses(first)?;
+        let (guesses, leads, from) = one.round_guesses(first)?;
         let mut given = guesses.clone();
         if u % 2 == 0 {
             let mut own = vec![first];
@@ -142,15 +141,19 @@ pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<us
             one.prefill(t)?;
         }
         let kept = one.round_given(first, &given)?;
-        let after = one.round_guesses(kept[kept.len() - 1])?;
+        let (after, leads_after, from_after) = one.round_guesses(kept[kept.len() - 1])?;
         alone.push((first, guesses, given, kept, after));
+        leads_of.push((leads, leads_after));
+        froms.push([from, from_after]);
     }
     drop(one);
+    let mut leads: Vec<f32> = leads_of.iter().flat_map(|(a, b)| a.iter().chain(b)).copied().collect();
+    leads.sort_by(f32::total_cmp);
     let several = alone.iter().filter(|a| a.3.len() > 1).count();
     // (as many sequences a step as have their rows and guesses in one of the most rows the engine makes logits for)
     let together_in_a_step = crate::dynamic::EXACT_ROWS / (1 + k);
     // (`fault`: a planted one, which guesses go on from another sequence's state, or are asked a place early)
-    let run = |together: bool, fault: Option<fn(&Dyn, bool)>| -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
+    let run = |together: bool, fault: Option<fn(&Dyn, bool)>| -> Result<(Vec<(Vec<u32>, Vec<u32>)>, Vec<[f32; 2]>)> {
         let mut e = load(dir, &o, k)?;
         if e.serve_rows(lens.len())?.is_none_or(|n| n < lens.len()) || !e.head_follows() {
             return err(format!("{case}: the draft model does not follow {} sequences", lens.len()));
@@ -162,6 +165,16 @@ pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<us
         let a_pass = if together { LENS.len() } else { 1 };
         let passes: Vec<Vec<usize>> = (0..lens.len()).collect::<Vec<_>>().chunks(a_pass).map(<[usize]>::to_vec).collect();
         let mut out = vec![(Vec::new(), Vec::new()); lens.len()];
+        // (how far the state each first guess goes on from is from the one of its own round, as a share of that one's length)
+        let mut far = vec![[f32::NAN; 2]; lens.len()];
+        let mut apart = |e: &Dyn, seqs: &[usize], i: usize| {
+            for (&u, state) in seqs.iter().zip(e.head_saw()) {
+                let of = |b: &u16| f32::from_bits((*b as u32) << 16);
+                let sums = state.iter().zip(&froms[u][i]).fold((0.0f32, 0.0f32), |(d, l), (a, b)| (d + (of(a) - of(b)).powi(2), l + of(b).powi(2)));
+                far[u][i] = (sums.0 / sums.1).sqrt();
+            }
+        };
+        e.head_saw();
         for pass in passes {
             for &u in &pass {
                 e.grow(slots[u][0], lens[u])?;
@@ -174,6 +187,7 @@ pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<us
             for (&u, g) in pass.iter().zip(e.follow(&seqs)?) {
                 out[u].0 = g;
             }
+            apart(&e, &pass, 0);
         }
         // (steps of all of them, each row's guesses those the round was given, and the draft model asked after the tokens the round kept)
         for (u, a) in alone.iter().enumerate() {
@@ -187,38 +201,50 @@ pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<us
             for (&u, g) in step.iter().zip(e.follow(&seqs)?) {
                 out[u].1 = g;
             }
+            apart(&e, step, 1);
         }
-        Ok(out)
+        Ok((out, far))
     };
     let mut fails = 0;
     for together in [false, true] {
-        let (got, again) = (run(together, None)?, run(together, None)?);
-        // (of each sequence the guesses up to its first other one, and how many of them are the same)
-        let count = |f: &dyn Fn(usize) -> (Vec<u32>, Vec<u32>)| -> (usize, usize) {
-            (0..lens.len()).map(f).fold((0, 0), |(same, of), (a, b)| {
-                let n = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-                (same + n, of + (n + 1).min(b.len()))
-            })
+        let ((got, far), (again, _)) = (run(together, None)?, run(together, None)?);
+        let count = |f: &dyn Fn(usize) -> (Vec<u32>, Vec<u32>)| {
+            let pairs: Vec<(Vec<u32>, Vec<u32>)> = (0..lens.len()).map(f).collect();
+            (
+                pairs.iter().map(|(a, b)| a.iter().zip(b).filter(|(x, y)| x == y).count()).sum::<usize>(),
+                pairs.iter().map(|(a, b)| a.len().max(b.len())).sum::<usize>(),
+            )
         };
-        let whole = got.iter().all(|(a, b)| a.len() == k && b.len() == k) && alone.iter().all(|a| a.1.len() == k && a.4.len() == k);
         let (prompts, of) = count(&|u| (got[u].0.clone(), alone[u].1.clone()));
         let (steps, steps_of) = count(&|u| (got[u].1.clone(), alone[u].4.clone()));
-        let good = several > 1 && whole && got == again && 10 * prompts >= 9 * of && 10 * steps >= 9 * steps_of;
+        let good = several > 1 && got == again && of == lens.len() * k && steps_of == lens.len() * k && 10 * prompts >= 9 * of && 10 * steps >= 9 * steps_of;
         fails += !good as usize;
+        // (of each sequence whose guesses are others here: how sure its own round was of the first of them, and how far its state is from the round's)
+        let others: Vec<String> = (0..lens.len())
+            .flat_map(|u| [(u, &got[u].0, &alone[u].1, &leads_of[u].0, far[u][0]), (u, &got[u].1, &alone[u].4, &leads_of[u].1, far[u][1])])
+            .filter_map(|(u, a, b, l, far)| {
+                (0..k).find(|&i| a.get(i) != b.get(i)).map(|i| format!("guess {} after {} tokens, lead {:.3}, state {far:.4} away", i + 1, lens[u], l[i]))
+            })
+            .collect();
+        let most = |i: usize| far.iter().map(|f| f[i]).fold(0.0f32, |a, b| if b.is_nan() { b } else { a.max(b) });
         println!(
-            "{} {case}: the draft model's guesses for {} sequences after prompts of {LENS:?} tokens read {}: {prompts} of {of} those of its own rounds after the same guesses before, and after steps that \
-             carried guesses, of which {several} sequences kept some, {steps} of {steps_of}; read again {}",
+            "{} {case}: the draft model's guesses for {} sequences after prompts of {LENS:?} tokens read {}: {prompts} of {of} those of its own rounds, and after steps that carried guesses, of which \
+             {several} sequences kept some, {steps} of {steps_of}; read again {}; the states they go on from at most {:.4} and {:.4} of their length from its rounds'; others: {}; the median lead {:.3}",
             if good { "PASS" } else { "FAIL" },
             lens.len(),
             if together { "seven in one pass" } else { "one a pass" },
-            if got == again { "the same" } else { "OTHERS" }
+            if got == again { "the same" } else { "OTHERS" },
+            most(0),
+            most(1),
+            if others.is_empty() { "none".to_string() } else { others.join("; ") },
+            leads[leads.len() / 2]
         );
     }
     // (the check sees a fault: with one planted the guesses are others, the first ones too where they are asked a place early, and the first ones alone the same where the later go on from another's state)
     let faults: [(&str, fn(&Dyn, bool), bool); 2] =
         [("the later guesses going on from another sequence's state", Dyn::head_astray, true), ("the guesses asked a place early", Dyn::head_early, false)];
     for (said, fault, first_alike) in faults {
-        let got = run(true, Some(fault))?;
+        let (got, _) = run(true, Some(fault))?;
         let at = |places: std::ops::Range<usize>| -> (usize, usize) {
             let pairs = (0..lens.len()).flat_map(|u| [(&got[u].0, &alone[u].1), (&got[u].1, &alone[u].4)]);
             pairs.flat_map(|(a, b)| places.clone().map(move |i| a.get(i) == b.get(i))).fold((0, 0), |(same, of), x| (same + x as usize, of + 1))

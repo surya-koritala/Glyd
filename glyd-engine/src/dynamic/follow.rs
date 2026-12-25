@@ -109,6 +109,8 @@ pub(super) struct Follows {
     astray: std::cell::Cell<bool>,
     /// Whether a draft model that reads the model's rings asks a place early: a check's planted fault (`Dyn::head_early`).
     early: std::cell::Cell<bool>,
+    /// The states the first guesses go on from, a sequence's after the other, where a check asked for them (`Dyn::head_saw`).
+    saw: std::cell::RefCell<Option<Vec<Vec<u16>>>>,
     /// The slots, then the positions, of the rows a brief pass is asked a guess at.
     asked: Buf,
     /// The GPU's waits for the host around the head's passes, for measures: from a step's samples read to the head's first pass queued, and from its last guesses read to the next step queued. Each
@@ -297,6 +299,7 @@ impl Dyn {
             now: Default::default(),
             astray: Default::default(),
             early: Default::default(),
+            saw: Default::default(),
             asked: Buf::zeroed(8 * rows)?,
             waits: Default::default(),
         });
@@ -354,6 +357,12 @@ impl Dyn {
         if let Some(f) = &self.follows {
             f.astray.set(on);
         }
+    }
+
+    /// The states the first guesses of the sequences went on from since this was called last, in the order they were read; nothing the first time, from which on they are kept.
+    #[cfg(feature = "dev")]
+    pub(crate) fn head_saw(&self) -> Vec<Vec<u16>> {
+        self.follows.as_ref().and_then(|f| f.saw.replace(Some(Vec::new()))).unwrap_or_default()
     }
 
     /// A draft model that reads the model's rings is asked for the token a place before the one it is to guess from now on, or for its own again: a planted fault of the same check.
@@ -661,6 +670,15 @@ impl Dyn {
                     let n = (i..rows.len()).take_while(|&j| rows[j].0 == rows[i].0 + j - i).count();
                     copy_d2d_async(at(dr.p.slot(Slot::Hid), i), at(from, rows[i].0), n * w, s)?;
                     i += n;
+                }
+                if let Some(saw) = f.saw.borrow_mut().as_mut() {
+                    self.dev.sync()?;
+                    for &(_, row) in &last {
+                        let mut state = vec![0u16; w / 2];
+                        crate::dev::copy_d2h_async(state.as_mut_ptr() as *mut _, at(dr.p.slot(Slot::Hid), row), w, s)?;
+                        self.dev.sync()?;
+                        saw.push(state);
+                    }
                 }
                 let runs = runs_of(&rows, |row| !later && ran.iter().any(|r| r.1 == row && r.3 == 1));
                 // (a pass all of whose rows are asked for a guess has none to end early)
