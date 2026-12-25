@@ -115,7 +115,6 @@ pub use attn::AttnOp;
 use glyd_gpu::safetensors::Checkpoint;
 pub use mla::{Cand, IdxKeys, IdxPick, IdxScore, KeyNorm, MlaIn, MlaIndexer, MlaOp, PickTrace};
 pub(crate) use places::SHARE as GUESS_SHARE;
-#[cfg(feature = "dev")]
 pub(crate) use rows::EXACT_ROWS;
 use std::path::Path;
 

@@ -3,9 +3,11 @@
 //! tokens made text), a prompt's chunk, or the next rows of the requests that decode, all those
 //! that wait in one pass. One of the waiting threads runs that pass for all of them.
 //!
-//! The order: a short call goes first. A prompt's chunk and a pass of rows take turns, so a long
-//! prompt holds up no answer by more than one chunk, and the prompts' chunks go in the order they
-//! came, one of each prompt in turn.
+//! The order: a short call goes first, but where rows or a chunk wait, the calls between two
+//! passes take no longer than a pass of rows does (and the call that reaches that): requests that
+//! come and go quickly slow the others' answers to half at the most. A prompt's chunk and a pass of
+//! rows take turns, so a long prompt holds up no answer by more than one chunk, and the prompts'
+//! chunks go in the order they came, one of each prompt in turn.
 //!
 //! A pass is held a moment for rows that are about to come, a part of the last pass's time at most
 //! (`GATHER`), and never while a prompt's chunk waits. Two kinds are. Rows that ran together here
@@ -61,6 +63,8 @@ struct Line<R, D> {
     /// When the engine last came free.
     freed: Option<Instant>,
     after_chunk: bool,
+    /// How long the short calls since the last pass or chunk took.
+    called: Duration,
     /// The passes of rows so far, their rows, and the last one's time.
     passes: u64,
     ran: u64,
@@ -86,6 +90,7 @@ impl<R, D> Line<R, D> {
             last: BTreeMap::new(),
             freed: None,
             after_chunk: false,
+            called: Duration::ZERO,
             passes: 0,
             ran: 0,
             took: Duration::ZERO,
@@ -93,16 +98,20 @@ impl<R, D> Line<R, D> {
     }
     /// What the engine does next, from what waits now. Every waiting thread works it out alike.
     fn next(&self) -> Next {
-        if let Some(&ticket) = self.calls.front() {
+        let first = self.rows.values().map(|(_, came)| *came).min();
+        let others = first.is_some() || !self.chunks.is_empty();
+        let call = self.calls.front();
+        if let Some(&ticket) = call.filter(|_| !others || self.called <= self.took) {
             return Next::Call(ticket);
         }
-        let first = self.rows.values().map(|(_, came)| *came).min();
         match (self.chunks.front(), first) {
             (None, None) => Next::Nothing,
             (Some(&ticket), None) => Next::Chunk(ticket),
             (Some(&ticket), Some(_)) if !self.after_chunk => Next::Chunk(ticket),
             // (a chunk waits: its time was theirs to come in)
             (Some(_), Some(_)) => Next::Rows,
+            // (nor does the engine stand still for them while a call waits)
+            (None, Some(_)) if call.is_some() => Next::Rows,
             (None, Some(first)) => match self.held(first) {
                 Some(until) => Next::Until(until),
                 None => Next::Rows,
@@ -145,6 +154,15 @@ impl<R, D> Line<R, D> {
         self.busy = false;
         self.freed = Some(now);
     }
+    /// A call of `took`, or a chunk, ended.
+    fn turned(&mut self, chunk: bool, took: Duration, now: Instant) {
+        self.free(now);
+        self.after_chunk |= chunk;
+        self.called = match chunk {
+            true => Duration::ZERO,
+            false => self.called + took,
+        };
+    }
     /// The rows that wait, for the pass that begins.
     fn begin(&mut self) -> Vec<(u64, R)> {
         self.busy = true;
@@ -155,6 +173,7 @@ impl<R, D> Line<R, D> {
     fn ended(&mut self, requests: &[u64], took: Duration, now: Instant) {
         self.free(now);
         self.after_chunk = false;
+        self.called = Duration::ZERO;
         self.took = took;
         self.passes += 1;
         self.ran += requests.len() as u64;
@@ -246,6 +265,7 @@ impl<W, R, D> Turns<W, R, D> {
             turns: self,
             engine: None,
             chunk: chunk.is_some(),
+            began: Instant::now(),
         };
         turn.engine = Some(self.engine.lock().map_err(|_| NoTurn::Lost)?);
         Ok(turn)
@@ -313,6 +333,7 @@ pub(super) struct Turn<'a, W, R, D> {
     turns: &'a Turns<W, R, D>,
     engine: Option<MutexGuard<'a, W>>,
     chunk: bool,
+    began: Instant,
 }
 impl<W, R, D> std::ops::Deref for Turn<'_, W, R, D> {
     type Target = W;
@@ -329,8 +350,7 @@ impl<W, R, D> Drop for Turn<'_, W, R, D> {
     fn drop(&mut self) {
         self.engine = None;
         let mut line = self.turns.line();
-        line.free(Instant::now());
-        line.after_chunk |= self.chunk;
+        line.turned(self.chunk, self.began.elapsed(), Instant::now());
         drop(line);
         self.turns.changed.notify_all();
     }
@@ -392,6 +412,52 @@ mod tests {
         line.rows.clear();
         line.after_chunk = true;
         assert_eq!(line.next(), Next::Chunk(5));
+    }
+
+    /// Calls without end (a client that opens and ends requests as fast as it can) beside rows and
+    /// a prompt that always wait: the others have half of the engine's time, and neither waits
+    /// longer than a pass of the other kind, a pass's time of calls and the call that passed it.
+    #[test]
+    fn calls_without_end_leave_half_of_the_time_to_the_rows_and_the_chunks() {
+        let ms = Duration::from_millis;
+        for (call, prompt) in [(1, false), (3, false), (3, true), (25, true)] {
+            let start = Instant::now();
+            let (mut line, mut now) = (Plain::new(), start);
+            line.took = ms(10);
+            let (mut passes, mut last, mut longest) = (0, start, ms(0));
+            while now < start + ms(10_000) {
+                line.calls = [1].into();
+                line.chunks
+                    .extend((prompt && line.chunks.is_empty()).then_some(2));
+                if line.rows.is_empty() {
+                    waits(&mut line, &[7], now);
+                }
+                match line.next() {
+                    Next::Call(_) => {
+                        now += ms(call);
+                        line.turned(false, ms(call), now);
+                    }
+                    Next::Chunk(_) => {
+                        line.chunks.clear();
+                        now += ms(10);
+                        line.turned(true, ms(10), now);
+                    }
+                    Next::Rows => {
+                        line.begin();
+                        now += ms(10);
+                        line.ended(&[7], ms(10), now);
+                        longest = longest.max(now - last);
+                        (passes, last) = (passes + 1, now);
+                    }
+                    other => panic!("the engine stands still: {other:?}"),
+                }
+            }
+            let between = ms(10 + call) * if prompt { 2 } else { 1 };
+            assert!(
+                passes > 0 && longest <= between + ms(if prompt { 20 } else { 10 }),
+                "{call} ms a call, a prompt {prompt}: {passes} passes, {longest:?} between two"
+            );
+        }
     }
 
     #[test]
