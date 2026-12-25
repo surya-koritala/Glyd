@@ -3435,6 +3435,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An n-gram block's products of its rows, its keys and its values, saved as the engine's level plans merge them (one pack under the keys' name), are the save's own to verify, under the
+    /// names a release gives them; the two the other way about, or a member of another name, are refused.
+    #[test]
+    fn an_n_gram_blocks_merged_keys_and_values_verify() {
+        let dir = std::env::temp_dir().join(format!("glyd-gpu-kv-pair-{}", std::process::id()));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("config.json"), r#"{"architectures": ["Tiny"]}"#).unwrap();
+        let m = "model.language_model.layers.1.ple";
+        let t = |name: &str, rows: u64, cols: u64| {
+            let w: Vec<u16> = (0..rows * cols).map(|i| ((i as u16).wrapping_mul(40503) & 0x807F) | (120 << 7)).collect();
+            Saved { name: format!("{m}.{name}"), dtype: "BF16", shape: vec![rows, cols], bytes: u16_bytes(&w), sha256: None }
+        };
+        let mut ts = vec![t("key_proj.weight", 64, 128), t("value_proj.weight", 128, 128), t("out_proj.weight", 64, 128)];
+        write_safetensors(&src.join("model.safetensors"), &mut ts).unwrap();
+        let source = Source::find(src.to_str().unwrap()).unwrap();
+        let plan = format!(r#"{{"puts": [{{"linear": ["{m}.key_proj", "{m}.value_proj"]}}, {{"linear": ["{m}.out_proj"]}}]}}"#);
+        for layout in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let out = dir.join(layout.name());
+            save_planned(&source, &out, 2, 1 << 30, layout, &plan).unwrap();
+            let v = verify(&out, 2, &Decoder::Cpu).unwrap();
+            assert_eq!((v.packed, v.hashed, v.unchecked), (3, 0, 0), "{}", layout.name());
+            let said = std::fs::read_to_string(out.join("glyd.json")).unwrap();
+            let (key, value) = (format!("\"{m}.key_proj.weight\""), format!("\"{m}.value_proj.weight\""));
+            assert!(said.contains(&key) && said.contains(&value), "{}: glyd.json names both", layout.name());
+            let turned = said.replace(&key, "\"?\"").replace(&value, &key).replace("\"?\"", &value);
+            for (what, text) in [("the values first", turned), ("another name", said.replace(&value, &format!("\"{m}.gate_proj.weight\"")))] {
+                std::fs::write(out.join("glyd.json"), text).unwrap();
+                let e = verify(&out, 2, &Decoder::Cpu).err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(e.contains("ple.key_proj's tensors are not its own"), "{}, {what}: {e:?}", layout.name());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A feed-forward whose gate and up projections are named w1 and w3 (LFM3's), saved as the engine's level plans merge them (one pack under w1's name), is the
     /// save's own to verify; a member renamed in glyd.json (w3 as w4) is refused.
     #[test]

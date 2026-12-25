@@ -677,6 +677,10 @@ pub fn pack(model: &str, out: &Path, threads: usize, level: Layout, how: &Opts, 
     }
     let texts = texts(&source.dir, &m, how.texts.as_deref())?;
     let tokens: usize = texts.iter().map(Vec::len).sum();
+    say(&match &how.texts {
+        Some(f) => format!("the texts it is calibrated on: {}'s, {tokens} tokens", f.display()),
+        None => format!("the texts it is calibrated on: {}, {tokens} tokens; --texts FILE gives others", crate::calib::ORIGIN),
+    });
     let ready = Ready { due: all.iter().map(|t| t.name.clone()).collect(), made: Mutex::default(), changed: Condvar::new(), record: Mutex::new(Value::Null) };
     std::thread::scope(|s| {
         let saver = s.spawn(|| {
@@ -708,10 +712,10 @@ pub fn pack(model: &str, out: &Path, threads: usize, level: Layout, how: &Opts, 
         let sum = made?;
         saved?;
         say(&format!(
-            "{}: {} matrices rounded by the inputs {tokens} tokens gave them, {} as they are; the products' squared error on those inputs {:.3} of the plain rounding's ({:.0} s)",
+            "{}: {} matrices rounded by the inputs {tokens} tokens gave them, {} with the nearest codes; the products' squared error on those inputs {:.3} of the plain rounding's ({:.0} s)",
             out.display(),
             sum.rounded,
-            sum.plain.len(),
+            sum.idle + sum.plain.len(),
             sum.share(),
             t0.elapsed().as_secs_f64()
         ));
@@ -726,10 +730,14 @@ fn calibration_of(out: &Path) -> Result<Option<bool>> {
     Ok(Some(v.get("calibration").is_some()))
 }
 
-/// What the rounding did: the matrices rounded by their inputs, those left to the plain fit, and the two errors summed over the matrices both were made of.
+/// What the rounding did: the matrices rounded by their inputs, those left with the nearest codes, and the two errors summed over the matrices both were made of.
 #[derive(Default)]
 struct Sum {
     rounded: usize,
+    /// The experts (their block, their number) that no token of the texts chose, and how many matrices they have: nothing went through them, so nothing says how to round them.
+    unchosen: BTreeSet<(usize, usize)>,
+    idle: usize,
+    /// The matrices whose inputs the pass did not hand over in whole, or whose sums have no factor: a fault, and none is expected.
     plain: Vec<String>,
     loss: (f64, f64),
 }
@@ -741,6 +749,29 @@ impl Sum {
         } else {
             1.0
         }
+    }
+
+    /// What the rounding left with the nearest codes, of a model of `experts` routed experts, a line for each cause.
+    fn left(&self, experts: usize) -> Vec<String> {
+        let mut said = Vec::new();
+        if self.idle > 0 {
+            let (n, were, their) = match self.unchosen.len() {
+                1 => (1, "was", "its"),
+                n => (n, "were", "their"),
+            };
+            said.push(format!(
+                "{n} of the {experts} experts {were} chosen by no token of the texts, so {their} {} matrices keep the nearest codes, as in a pack without --calibrate",
+                self.idle
+            ));
+        }
+        if !self.plain.is_empty() {
+            said.push(format!(
+                "{} matrices that were to be calibrated keep the nearest codes, for the pass did not see their inputs in whole or could not solve them: {}",
+                self.plain.len(),
+                some_of(&self.plain)
+            ));
+        }
+        said
     }
 }
 
@@ -808,9 +839,8 @@ fn round_all(
             t0.elapsed().as_secs_f64()
         ));
     }
-    if !sum.plain.is_empty() {
-        say(&format!("packed as they are, for the pass did not see their inputs: {}", some_of(&sum.plain)));
-    }
+    let experts = all.iter().filter_map(|t| t.expert).filter(|e| !e.2 && e.1 != SHARED).count();
+    sum.left(experts).iter().for_each(|l| say(l));
     Ok(sum)
 }
 
@@ -948,7 +978,7 @@ fn round_window(
             let w = Buf::new(2 * w16.len())?;
             w.write(0, &w16)?;
             drop(w16);
-            let mut own = None;
+            let (mut own, mut unchosen) = (None, None);
             let seen = match t.expert {
                 None => {
                     own = place.get(&t.name).and_then(|mat| got.sums.remove(mat));
@@ -966,6 +996,7 @@ fn round_window(
                         at = Some((moe, x, rows));
                     }
                     let (_, x, rows) = at.as_ref().expect("set");
+                    unchosen = rows.get(e).filter(|v| v.is_empty()).map(|_| (moe, e));
                     let rows = match e {
                         SHARED if !rows.is_empty() => &every[..],
                         e => rows.get(e).map_or(&[][..], |v| &v[..]),
@@ -1010,7 +1041,13 @@ fn round_window(
                 sum.rounded += 1;
                 Some((r.codes, r.scales))
             } else {
-                sum.plain.push(t.name.clone());
+                match unchosen {
+                    Some(expert) => {
+                        sum.unchosen.insert(expert);
+                        sum.idle += 1;
+                    }
+                    None => sum.plain.push(t.name.clone()),
+                }
                 None
             };
             ready.put(&t.name, codes)?;
@@ -1266,6 +1303,26 @@ mod tests {
         let got = with_shared(all, &kinds, &|n| n.starts_with("2."));
         let as_shared: Vec<_> = got.iter().filter_map(|t| t.expert.filter(|e| e.1 == SHARED).map(|e| (t.name.as_str(), e.0, e.2))).collect();
         assert_eq!(as_shared, [("1.up", 0, false), ("1.down", 0, true)]);
+    }
+
+    /// What keeps the nearest codes is said with its cause: an expert that no token chose is no fault, and a matrix whose inputs the pass lost is named.
+    #[test]
+    fn what_keeps_the_nearest_codes_is_said_with_its_cause() {
+        assert!(Sum { rounded: 8, ..Sum::default() }.left(8).is_empty());
+        let one = Sum { unchosen: BTreeSet::from([(1, 7)]), idle: 2, ..Sum::default() }.left(256);
+        assert_eq!(
+            one,
+            ["1 of the 256 experts was chosen by no token of the texts, so its 2 matrices keep the nearest codes, as in a pack without --calibrate"]
+        );
+        let names: Vec<String> = (0..6).map(|i| format!("layers.{i}.q_proj")).collect();
+        let both = Sum { unchosen: BTreeSet::from([(1, 2), (9, 131)]), idle: 4, plain: names, ..Sum::default() }.left(10240);
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(both[0].starts_with("2 of the 10240 experts were chosen by no token of the texts, so their 4 matrices keep"), "{}", both[0]);
+        assert!(
+            both[1].starts_with("6 matrices that were to be calibrated keep the nearest codes") && both[1].ends_with("layers.3.q_proj and 2 more"),
+            "{}",
+            both[1]
+        );
     }
 
     #[test]

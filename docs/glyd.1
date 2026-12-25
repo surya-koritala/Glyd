@@ -1206,7 +1206,7 @@ Flags:
 .B glyd pack MODEL OUT \-\-level LEVEL
 A model saved in the folder OUT at a lossy level, by \-\-calibrate with codes chosen for the model's own inputs.
 .br
-OUT is a folder that glyd run, serve and verify take as MODEL. With \-\-calibrate the model first reads some texts on the GPU, and each matrix's codes are chosen so that its products of what it was given change least; the pack has the size of a plain one. The embedding, the output layer, a draft head and the experts of a model that narrows their input (Nemotron 3 Super) keep the nearest codes, and the command says which. Without \-\-level the command is the glyd\-gpu program's, which the release's install does not include (cargo install \-\-git https://github.com/surya\-koritala/Glyd glyd\-gpu). glyd run packs a model for this computer's GPU by itself.
+OUT is a folder that glyd run, serve and verify take as MODEL. With \-\-calibrate the model first reads some texts on the GPU, and each matrix's codes are chosen so that its products of what it was given change least; the pack has the size of a plain one. The embedding, the output layer, a draft head, the experts of a model that narrows their input (Nemotron 3 Super) and any expert that no token of the texts chose keep the nearest codes, and the command says which. Without \-\-level the command is the glyd\-gpu program's, which the release's install does not include (cargo install \-\-git https://github.com/surya\-koritala/Glyd glyd\-gpu). glyd run packs a model for this computer's GPU by itself.
 .br
 Flags:
 .br

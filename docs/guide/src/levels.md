@@ -80,9 +80,12 @@ how much each weight does.
 - The command says before it begins what the pack takes on the disk, and refuses where there is no room for it. `glyd fit MODEL:LEVEL` says
   it beforehand for a release on this computer (`pack` in its JSON), with or without a calibration the same.
 - It needs a GPU. A model larger than the GPU keeps its experts in the computer's memory while it reads the texts, as `run` does.
-- Some matrices keep the nearest codes: the embedding, the output layer, a draft head, and the experts of a model that narrows their input
-  (Nemotron 3 Super). The command prints which.
-- The texts are Glyd's own. `--texts FILE` gives others: a JSON list of lists of the model's token ids.
+- Some matrices keep the nearest codes: the embedding, the output layer, a draft head, the experts of a model that narrows their input
+  (Nemotron 3 Super), and any expert that no token of the texts chose, for nothing went through it to round it by. The command prints
+  which, and how many experts were not chosen.
+- The texts come with Glyd, about 45,000 tokens: pages of *A Tale of Two Cities*, *The Adventures of Sherlock Holmes*, *On the Origin of
+  Species* and *Pride and Prejudice*, which are in the public domain, parts of Glyd's documents, and code, tables and conversations
+  written for this. `--texts FILE` gives others: a JSON list of lists of the model's token ids. More text reaches more of a model's experts.
 - `glyd.json` in the pack records the calibration: the texts' tokens, the matrices rounded so, and their error beside the nearest codes'.
 
 How close such a pack is to the release is measured as any level's is ([below](#what-each-costs)): make its card before you rely on it.

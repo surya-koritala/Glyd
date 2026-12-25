@@ -480,10 +480,12 @@ fn check_calibrated(scratch: &Path) -> Result<Vec<String>> {
         let far = |dir: &Path| -> Result<f64> { Ok(logits::compare(&want, &Bound::Bits, &rows(dir, level)?).mean_kl) };
         let (a, b) = (far(&plain)?, far(&out)?);
         let said = said.into_inner().expect("the lines");
-        let whole = !said.iter().any(|s| s.contains("did not see"));
+        // (these models are so small that every expert is chosen: one that is not would leave its rounding untried)
+        let left = |s: &String| s.contains("did not see") || s.contains("no token of the texts");
+        let whole = !said.iter().any(left);
         let ok = whole && b.is_finite() && b <= 1.25 * a;
         println!("{} {case}-{layout} by its inputs at {level}: KL from the lossless rows {b:.2e}, the plain pack's {a:.2e}", if ok { "PASS" } else { "FAIL" });
-        for s in said.iter().filter(|s| !ok || s.contains("of the plain rounding's") || s.contains("did not see")) {
+        for s in said.iter().filter(|s| !ok || s.contains("of the plain rounding's") || left(s)) {
             println!("       {s}");
         }
         if !ok {
