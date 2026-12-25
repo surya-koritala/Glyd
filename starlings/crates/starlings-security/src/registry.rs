@@ -3,7 +3,7 @@ use crate::{
     Authority, EnrollmentReader, Error, Identity, Invitation, PendingEnrollment, PrivateDir,
     Result, Role, Trust, decode,
     enrollment::{Member, read_record},
-    presence::{End, Presences},
+    presence::{End, Presences, Word},
     receive, send,
     transport::{self, Turn},
 };
@@ -113,6 +113,9 @@ struct Heartbeat {
     sequence: Decimal,
     epoch: AuthorityEpoch,
     draining: bool,
+    /// With `draining`: it starts again by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    again: bool,
     sample: Option<ResourceSample>,
     #[serde(default)]
     keep_alive: bool,
@@ -1029,9 +1032,13 @@ impl PendingHeartbeat {
                     let registry = registry.as_mut().ok_or(Error::Denied)?;
                     let reply =
                         registry.heartbeat(database, &self.member, &self.request, self.received)?;
-                    let leaving = self.request.draining;
+                    let word = match (self.request.draining, self.request.again) {
+                        (false, _) => Word::Stays,
+                        (true, false) => Word::Stops,
+                        (true, true) => Word::Restarts,
+                    };
                     let node = self.member.node;
-                    registry.presences.heard(node, self.connection, leaving);
+                    registry.presences.heard(node, self.connection, word);
                     // (a worker's own word: `up` plans with it, and what connects there holds
                     // the other end to this machine's key. One no cluster can be at is passed over)
                     let at = self.request.at.filter(|ip| {
@@ -1112,6 +1119,7 @@ pub(crate) struct FenceState {
     observed: Option<Observed>,
     status: NodeStatus,
     draining: bool,
+    again: bool,
     routes: Vec<(RouteSummary, Option<Observed>)>,
 }
 impl FenceState {
@@ -1217,6 +1225,13 @@ impl RegistryFence {
         self.0.lock().map_err(|_| Error::Denied)?.draining = true;
         Ok(())
     }
+    /// `drain`, for a daemon that is started again at once: its coordinator waits for it longer
+    /// than for one that was stopped.
+    pub fn restart(&self) -> Result<()> {
+        let mut state = self.0.lock().map_err(|_| Error::Denied)?;
+        (state.draining, state.again) = (true, true);
+        Ok(())
+    }
 }
 /// One polling worker owns its protected fence file and independent process lock.
 /// No credentials, invitation secrets or resource contents are included in status output.
@@ -1298,6 +1313,7 @@ impl RegistryClient {
             observed: None,
             status: NodeStatus::Offline,
             draining: false,
+            again: false,
             routes: Vec::new(),
         })));
         Ok(Self {
@@ -1429,13 +1445,18 @@ impl RegistryClient {
             .monotonic
             .saturating_duration_since(since)
             .min(REGISTRY_TTL);
+        let (draining, again) = {
+            let fence = self.fence.0.lock().map_err(|_| Error::Denied)?;
+            (fence.draining, fence.again)
+        };
         let request = Heartbeat {
             version: Version,
             boot: self.saved.boot,
             boot_id: self.boot_id,
             sequence: Decimal(self.sequence),
             epoch: self.saved.epoch,
-            draining: self.fence.0.lock().map_err(|_| Error::Denied)?.draining,
+            draining,
+            again,
             sample,
             keep_alive: self.persistent,
             notice: self.held,
@@ -1622,6 +1643,7 @@ impl RegistryFence {
             observed: Some(Observed::at(Instant::now())),
             status: NodeStatus::Online,
             draining: false,
+            again: false,
             routes: Vec::new(),
         })))
     }
@@ -1659,6 +1681,7 @@ mod tests {
             sequence: Decimal(1),
             epoch,
             draining: false,
+            again: false,
             sample: None,
             keep_alive: false,
             notice: None,

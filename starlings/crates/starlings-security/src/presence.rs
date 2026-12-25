@@ -22,9 +22,9 @@ const STEP: Duration = Duration::from_secs(1);
 pub struct Patience {
     /// Nothing heard for this long: it is quiet, and is given no work.
     pub quiet: Duration,
-    /// Not heard for this long, and it is gone: where it said that it stops (it does for each new
-    /// plan, and comes again) or its connection ended, and where that is still open. Absences
-    /// short of that add up, each by its share.
+    /// Not heard for this long, and it is gone: where it said that it stops or its connection
+    /// ended, and where that is still open or it said that it starts again. Absences short of that
+    /// add up, each by its share.
     pub ended: Duration,
     pub busy: Duration,
     /// And where the network reaches no more than half of the machines: then it is rather the
@@ -64,6 +64,8 @@ pub enum State {
 pub enum Why {
     /// It said that it stops.
     Left,
+    /// It said that it starts again by itself: it does for each new plan.
+    Restarts,
     /// Its connection is open: the machine is there, and does not get to it.
     Busy,
     /// Its own system closed the connection: the program ended or was started again.
@@ -90,6 +92,15 @@ pub struct Presence {
     pub split: bool,
 }
 
+/// What a machine says of itself with each word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Word {
+    #[default]
+    Stays,
+    Stops,
+    /// It stops, and starts again by itself.
+    Restarts,
+}
 /// How a connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum End {
@@ -108,7 +119,7 @@ struct Machine {
     steady: Duration,
     here: bool,
     gone: bool,
-    left: bool,
+    word: Word,
     /// Its connection, by number, and how it ended.
     connection: Option<(u64, Option<End>)>,
 }
@@ -121,17 +132,18 @@ impl Machine {
             steady: Duration::ZERO,
             here: false,
             gone: false,
-            left: false,
+            word: Word::Stays,
             connection: None,
         }
     }
     fn why(&self) -> Why {
-        match self.connection {
-            _ if self.left => Why::Left,
-            None => Why::Unheard,
-            Some((_, None)) => Why::Busy,
-            Some((_, Some(End::Closed))) => Why::Ended,
-            Some((_, Some(End::Lost))) => Why::Unreachable,
+        match (self.word, self.connection) {
+            (Word::Stops, _) => Why::Left,
+            (Word::Restarts, _) => Why::Restarts,
+            (Word::Stays, None) => Why::Unheard,
+            (Word::Stays, Some((_, None))) => Why::Busy,
+            (Word::Stays, Some((_, Some(End::Closed)))) => Why::Ended,
+            (Word::Stays, Some((_, Some(End::Lost)))) => Why::Unreachable,
         }
     }
     fn unreachable(&self) -> bool {
@@ -139,7 +151,7 @@ impl Machine {
     }
     fn pass(&mut self, step: Duration, patience: &Patience, split: bool) {
         self.silence = self.silence.saturating_add(step);
-        if !self.left && self.silence < patience.quiet && self.connection.is_some() {
+        if self.word == Word::Stays && self.silence < patience.quiet && self.connection.is_some() {
             if !std::mem::replace(&mut self.here, true) {
                 self.steady = Duration::ZERO;
             }
@@ -158,7 +170,7 @@ impl Machine {
         self.steady = Duration::ZERO;
         self.away = self.away.saturating_add(more);
         let most = match self.why() {
-            Why::Busy => patience.busy,
+            Why::Busy | Why::Restarts => patience.busy,
             Why::Unreachable if split => patience.split,
             Why::Left | Why::Ended | Why::Unreachable | Why::Unheard => patience.ended,
         };
@@ -204,12 +216,12 @@ impl Presences {
             self.machines.insert(node, machine);
         }
     }
-    /// An authenticated word of `node` over the connection of this number; `leaving`: that it
-    /// stops. Words of a machine that is none of `only`'s say nothing.
-    pub(crate) fn heard(&mut self, node: NodeId, connection: u64, leaving: bool) {
+    /// An authenticated `word` of `node` over the connection of this number. Words of a machine
+    /// that is none of `only`'s say nothing.
+    pub(crate) fn heard(&mut self, node: NodeId, connection: u64, word: Word) {
         if let Some(machine) = self.machines.get_mut(&node) {
             machine.silence = Duration::ZERO;
-            machine.left = leaving;
+            machine.word = word;
             // (an older connection's last word may be read after a newer one's first)
             if machine.connection.is_none_or(|(n, _)| n <= connection) {
                 machine.connection = Some((connection, None));
@@ -267,7 +279,7 @@ mod tests {
         fn pass(&mut self, seconds: u64) {
             for _ in 0..seconds {
                 for other in [2, 3] {
-                    self.all.heard(node(other), 1, false);
+                    self.all.heard(node(other), 1, Word::Stays);
                 }
                 for _ in 0..4 {
                     self.all.pass(Duration::from_millis(250));
@@ -277,7 +289,7 @@ mod tests {
         /// `seconds` with a word every two.
         fn talks(&mut self, seconds: u64) {
             for _ in 0..seconds / 2 {
-                self.all.heard(node(1), self.connection, false);
+                self.all.heard(node(1), self.connection, Word::Stays);
                 self.pass(2);
             }
         }
@@ -301,7 +313,7 @@ mod tests {
             let mut r = Rig::new();
             r.talks(20);
             assert_eq!(r.is(), (State::Here, None));
-            r.all.heard(node(1), 1, false);
+            r.all.heard(node(1), 1, Word::Stays);
             if let Some(end) = end {
                 r.end(end);
             }
@@ -335,7 +347,7 @@ mod tests {
     fn a_machine_that_says_it_stops_is_given_no_work_from_then_on() {
         let mut r = Rig::new();
         r.talks(20);
-        r.all.heard(node(1), 1, true);
+        r.all.heard(node(1), 1, Word::Stops);
         r.end(End::Closed);
         r.pass(1);
         assert_eq!(r.is(), (State::Quiet, Some(Why::Left)));
@@ -350,6 +362,22 @@ mod tests {
         r.talks(2);
         assert_eq!(r.is(), (State::Here, None));
         assert_eq!(r.all.of(node(1)).unwrap().away_ms.0, 0);
+    }
+
+    /// Each new plan starts a machine's daemon again, on a slow one for longer than one that was
+    /// stopped is waited for: were it lost then, the plan without it would do the same to the next.
+    #[test]
+    fn a_machine_that_starts_again_by_itself_is_waited_for_as_a_busy_one() {
+        let mut r = Rig::new();
+        r.talks(20);
+        r.all.heard(node(1), 1, Word::Restarts);
+        r.end(End::Closed);
+        r.pass(1);
+        assert_eq!(r.is(), (State::Quiet, Some(Why::Restarts)));
+        r.pass(88);
+        assert_eq!(r.is(), (State::Quiet, Some(Why::Restarts)));
+        r.pass(1);
+        assert_eq!(r.is(), (State::Gone, Some(Why::Restarts)));
     }
 
     /// One that comes and goes is never away for long, and nothing can be served with it.
@@ -419,7 +447,7 @@ mod tests {
         r.all.ended(node(1), 2, End::Closed);
         r.all.ended(node(1), 2, End::Lost);
         assert_eq!(r.is().1, Some(Why::Ended));
-        r.all.heard(node(9), 7, false);
+        r.all.heard(node(9), 7, Word::Stays);
         assert_eq!(r.all.of(node(9)), None);
         r.all.only([]);
         assert_eq!(r.all.of(node(1)), None);
@@ -447,7 +475,7 @@ mod tests {
         let pass = |all: &mut Presences, heard: &[u8], seconds: u64| {
             for _ in 0..seconds {
                 for &n in heard {
-                    all.heard(node(n), 1, false);
+                    all.heard(node(n), 1, Word::Stays);
                 }
                 for _ in 0..4 {
                     all.pass(Duration::from_millis(250));
@@ -466,7 +494,7 @@ mod tests {
         let waits = (State::Quiet, Some(Why::Unreachable), true);
         assert_eq!([is(&all, 2), is(&all, 3)], [waits; 2]);
         assert_eq!(is(&all, 1), (State::Here, None, false));
-        all.heard(node(2), 2, false);
+        all.heard(node(2), 2, Word::Stays);
         pass(&mut all, &[1], 1);
         assert_eq!(is(&all, 2), (State::Here, None, false));
         pass(&mut all, &[1], 1);

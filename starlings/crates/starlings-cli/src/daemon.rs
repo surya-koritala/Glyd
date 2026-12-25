@@ -509,17 +509,22 @@ impl Runtime {
                     ),
                 )
             }
-            Command::Drain | Command::Stop => {
+            Command::Drain | Command::Stop | Command::Restart => {
                 if let Some(service) = &self.service {
                     service.drain();
                 }
                 if let Some(stage) = &self.stage {
                     stage.drain();
                 }
-                self.stopping |= matches!(cmd, Command::Stop);
+                let again = matches!(cmd, Command::Restart);
+                self.stopping |= again || matches!(cmd, Command::Stop);
                 self.draining = true;
                 if let Some(fence) = &self.fence {
-                    fence.drain().map_err(security)?;
+                    if again {
+                        fence.restart().map_err(security)?;
+                    } else {
+                        fence.drain().map_err(security)?;
+                    }
                 }
                 self.approvals.clear();
                 let reserved = self
