@@ -10709,7 +10709,8 @@ fn gemma4_as(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
             scale: 1.0,
             k_eq_v: kev,
             indexer: None,
-            rounding: AttnRounding::Eager,
+            // (the release's class takes torch's scaled-dot-product attention where nothing else is asked for: its scores stay f32)
+            rounding: AttnRounding::Sdpa,
             kv_from,
             v_scale: 1.0,
             q_pos_scale: None,
