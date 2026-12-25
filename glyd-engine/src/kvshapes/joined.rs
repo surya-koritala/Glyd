@@ -1,7 +1,7 @@
 //! `kvshapes`' check of the decode attention's rows read together (`fold::Joined`): in a step's rows of several conversations, some with several rows (a token and the guesses after it) and one a padding
 //! row, the rows of one conversation share a block's reading of its keys and values, and each has the bits it has in a block of its own.
 
-use super::{bases, bf16_of, values, Rng};
+use super::{bases, bf16_of, near, Rng};
 use crate::dev::{Buf, Dev};
 use crate::ffi::{KvGeom, Lib, Result};
 use crate::fold::Joined;
@@ -77,7 +77,8 @@ pub(super) fn check(lib: &Lib, dev: &Dev, (h, d, g): (usize, usize, usize), part
     let (mut rows, mut table) = (Vec::new(), Vec::new());
     for (c, &(held, n)) in talks.iter().enumerate() {
         let mine: Vec<i32> = (0..stride).map(|p| if p < pages_of[c] { next.next().expect("a block a page") as i32 } else { 0 }).collect();
-        let (k, v) = (values(&mut r, held + n, h, d, 15, 0), values(&mut r, held + n, h, d, 15, 0));
+        // (keys that leave every token a part of the softmax: a token the kernel had not read would show)
+        let (k, v) = (near(&mut r, held + n, h, d, 15), near(&mut r, held + n, h, d, 15));
         for t in 0..held + n {
             let place = mine[t / 16] as usize * 16 + t % 16;
             kc[place * w..(place + 1) * w].copy_from_slice(&k[t * w..(t + 1) * w]);
@@ -263,6 +264,25 @@ mod tests {
         assert_eq!(expected(&[(0, 175), (0, 176), (0, 200)], 1, 0, plan, 4), [2, 0, 1]);
         assert_eq!(expected(&[(0, 2047), (0, 2048)], 1, 0, plan, 4), [1, 1]);
         assert_eq!(expected(&[(0, 255), (0, 256)], 1, 0, (32, 1), 4), [1, 1]);
+    }
+
+    /// The check's keys leave every token of a conversation a part of the softmax: for queries as the check's, the largest probability of 300 tokens is a small one. (`values`' far keys give one token
+    /// all of it, and a token the kernel had left out would not show.)
+    #[test]
+    fn the_keys_of_the_check_give_every_token_a_part() {
+        let (n, d) = (300, 256);
+        let largest = |k: &[u16], r: &mut Rng| {
+            let q: Vec<f64> = (0..d).map(|_| (r.below(2000) as f64 - 1000.0) / 5000.0).collect();
+            let s: Vec<f64> = (0..n).map(|t| (0..d).map(|c| q[c] * super::super::f32_of(k[t * d + c]) as f64).sum::<f64>() / (d as f64).sqrt()).collect();
+            let top = s.iter().cloned().fold(f64::MIN, f64::max);
+            1.0 / s.iter().map(|x| (x - top).exp()).sum::<f64>()
+        };
+        let mut r = Rng(7);
+        let (even, far) = (near(&mut r, n, 1, d, 15), super::super::values(&mut r, n, 1, d, 15, 0));
+        for _ in 0..20 {
+            let (a, b) = (largest(&even, &mut r), largest(&far, &mut r));
+            assert!(a < 0.2 && b > 0.99, "{a} {b}");
+        }
     }
 
     /// Of rows read together the first one's share of any split begins first, a page before the others' at most, and the shares of all of them hold no page between them that is none's: what the
