@@ -13,12 +13,13 @@
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
 mod agreeing;
-mod alone;
 mod assistant;
 mod busy;
 mod exact;
+mod follow_alone;
 mod guess_room;
 mod guesses;
+mod head_parts;
 mod judge;
 mod parted;
 mod promptlp;
@@ -28,7 +29,6 @@ use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
 use crate::ffi::{err, Error, Result};
 use crate::weights::Layout;
-use alone::{head_alone, ALONE_CASES};
 use guesses::{users_looked_up, By, HEAD_CASES};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -12727,7 +12727,8 @@ fn fill_last(s: &mut dyn crate::sched::ModelStep, slot: i32, start: usize, t: &[
 ///   - prompts of different lengths in one pass (`prefill_many`, prompts that come in together): each prompt's logits after its last token and after the step that follows it, against
 ///     the prompt alone (every bit where the pass is 16 rows or fewer); and the first prompt beside other prompts of the same lengths: where a step's rows are held to the bit not one may differ.
 ///
-/// Required: in a step of 16 rows or fewer, or of as many rows that decode as the engine says (`Dyn::exact_rows_most`: 48 where its few-row products are measured), every logit is the reference's, bit for bit;
+/// Required: in a step of 16 rows or fewer, or of as many rows that decode as the engine says (`Dyn::exact_rows_most`), every logit is the reference's, bit for bit; in steps of 17 rows that decode and more, to as many as the engine says
+/// (`Dyn::same_rows_most`: 64 where its few-row products are measured), every logit is that of the step of 17, bit for bit;
 /// in a larger one every row within the kind's bound (`BESIDE_KL`; --kl in place of its largest KL where one is given), or past it only where a router or an indexer took a near tie the other way: such rows are run
 /// again with their choices kept, and the first choice made apart is printed, its layer, what each run chose and by how little (the cases of `OPEN_PAST_16` part further, each held to a bound of its own, and their
 /// lines say OPEN); the other sequence's content changes nothing where a step's rows are held to the bit. With
@@ -12755,6 +12756,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         None => random_dyn_routed(case, level, level_layout(level)?, "roundcheck", None)?,
     };
     let (vocab, exact, experts, host, most) = (e.desc().vocab as u32, e.rows_exact(), e.has_experts(), host_experts(&e), e.exact_rows_most());
+    let same = e.same_rows_most();
     // (a real model's sequence is a text's tokens, the tokens given after the prompt the text's own next ones: what a reply looks like; the bench's passage, begun again where it ends)
     let text: Option<Vec<u32>> = match a.flag("dir").filter(|_| !a.has("random-tokens")) {
         Some(dir) => {
@@ -12912,6 +12914,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         s.release(&slots.concat())?;
         Ok((got, ch))
     };
+    let mut past: Option<(usize, Vec<Vec<f32>>)> = None;
     // (24, 32 and 48: the few-row products' tiles; 17, 20, 25 and 40 a graph's padded rows)
     for n in [2usize, 4, 8, 16, 17, 20, 24, 25, 32, 40, 48, 63, 64].into_iter().filter(|&n| n <= k) {
         let (got, got_ch) = among(s, n)?;
@@ -12919,6 +12922,22 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         let what = format!("{n} rows a step, the row with {} other sequences' rows, against alone", n - 1);
         let hold = if n <= most { Hold::Bits } else { held(n) };
         report(s, &what, hold, &pairs, &paired(&ref_ch, &got_ch), &|s| Ok(traced(alone(s)?, among(s, n)?)))?;
+        // (past the rows that keep their own passes' bits: one set of bits, whatever the count)
+        if n > most && n <= same {
+            if let Some((_, first)) = &past {
+                let pairs: Vec<(&[f32], &[f32])> = first.iter().zip(&got).map(|(w, g): (&Vec<f32>, &Vec<f32>)| (&w[..], &g[..])).collect();
+                report(
+                    s,
+                    &format!("{n} rows a step, the row with {} other sequences' rows, against the step of {}", n - 1, past.as_ref().map_or(0, |p| p.0)),
+                    Hold::Bits,
+                    &pairs,
+                    &[],
+                    &never,
+                )?;
+            } else {
+                past = Some((n, got));
+            }
+        }
     }
     if strict {
         s.trace_choices(false);
@@ -14567,10 +14586,6 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         // (a joined head follows every sequence of the steps; the others draft one sequence alone)
         if case == "all" || HEAD_CASES.contains(&case) {
             return users_looked_up(case, level, users, a.num("tokens", 48usize)?, By::Head(k), a.flag("dir").map(Path::new));
-        }
-        // (one that follows the sequence that runs alone)
-        if ALONE_CASES.contains(&case) {
-            return head_alone(case, level, a.num("tokens", 48usize)?, k, a.flag("dir").map(Path::new));
         }
         return users_drafted(case, level, users, tokens, k);
     }
