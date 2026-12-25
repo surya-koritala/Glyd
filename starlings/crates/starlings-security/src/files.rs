@@ -260,7 +260,7 @@ impl FilesFrom {
     /// model asked for.
     pub fn connect(state: &PrivateDir, address: SocketAddr, model: Digest) -> Result<Self> {
         Ok(Self {
-            wire: passed::coordinator(state, address, Channel::Files)?,
+            wire: passed::coordinator(state, address, Channel::Files.alpn())?,
             model,
         })
     }

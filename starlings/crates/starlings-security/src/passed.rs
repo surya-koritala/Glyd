@@ -429,18 +429,18 @@ fn connect(
     request: &Passed,
     body: &[u8],
 ) -> Result<transport::Wire> {
-    let mut wire = coordinator(state, address, Channel::Api)?;
+    let mut wire = coordinator(state, address, Channel::Api.alpn())?;
     send(&mut wire, request)?;
     wire.write_all(body)?;
     wire.flush()?;
     Ok(wire)
 }
-/// The coordinator at `address`, on a channel of its own, as the machine whose identity is in
-/// `state`.
+/// The coordinator at `address`, on a channel of its own (`alpn`), as the machine whose identity
+/// is in `state`.
 pub(crate) fn coordinator(
     state: &PrivateDir,
     address: SocketAddr,
-    channel: Channel,
+    alpn: &'static [u8],
 ) -> Result<transport::Wire> {
     // (read each time: this machine's certificate is renewed while it serves)
     let identity = Identity::load(state, "identity.json")?;
@@ -459,7 +459,7 @@ pub(crate) fn coordinator(
         &trust,
         &coordinator.coordinator,
         Some(&identity),
-        channel.alpn(),
+        alpn,
         Instant::now() + CONNECT,
     )?;
     wire.reset_deadline();

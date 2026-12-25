@@ -15,7 +15,7 @@ use starlings_protocol::{
 };
 use std::{
     collections::BTreeMap,
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -59,6 +59,9 @@ pub struct NodeSummary {
     /// Whether the machine is heard, how long it was away and why (`presence`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence: Option<crate::Presence>,
+    /// Where the machine says its stage listens now (`RegistryClient::stands_at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<IpAddr>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +128,9 @@ struct Heartbeat {
     /// absent where it asks for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copy: Option<String>,
+    /// This machine's address for the others, which may be another one than when it joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<IpAddr>,
 }
 /// A copy of the coordinator that follows its answer, as `bytes` bytes (#582).
 #[derive(Serialize, Deserialize)]
@@ -237,6 +243,8 @@ pub(crate) struct Registry {
     pub waiting: Option<crate::standby::Waiting>,
     pub superseded: bool,
     pub asked: crate::standby::Asked,
+    /// Where each says that it is.
+    pub places: BTreeMap<NodeId, IpAddr>,
     /// Which machines are there, and when the time was last counted for them.
     pub presences: Presences,
     pub passed: Instant,
@@ -279,6 +287,7 @@ impl Registry {
             waiting: None,
             superseded: false,
             asked: Default::default(),
+            places: BTreeMap::new(),
             presences: Presences::default(),
             passed: Instant::now(),
         })
@@ -305,6 +314,7 @@ impl Registry {
             waiting: Some(Default::default()),
             superseded: false,
             asked: Default::default(),
+            places: BTreeMap::new(),
             presences: Presences::default(),
             passed: Instant::now(),
         })
@@ -708,6 +718,11 @@ impl Authority {
                     }
                 }),
                 presence: registry.presences.of(member.node).filter(|_| !revoked),
+                at: registry
+                    .places
+                    .get(&member.node)
+                    .copied()
+                    .filter(|_| !revoked),
             });
         }
         Ok(nodes)
@@ -1017,6 +1032,16 @@ impl PendingHeartbeat {
                     let leaving = self.request.draining;
                     let node = self.member.node;
                     registry.presences.heard(node, self.connection, leaving);
+                    // (a worker's own word: `up` plans with it, and what connects there holds
+                    // the other end to this machine's key. One no cluster can be at is passed over)
+                    let at = self.request.at.filter(|ip| {
+                        self.member.role == Role::Worker
+                            && crate::network::local_address((*ip, 1).into(), false)
+                    });
+                    match at {
+                        Some(at) => registry.places.insert(node, at),
+                        None => registry.places.remove(&node),
+                    };
                     Ok(reply)
                 })?;
                 reply_step(trace, "policy_reconcile", || state.reconcile())?;
@@ -1195,6 +1220,12 @@ impl RegistryFence {
 }
 /// One polling worker owns its protected fence file and independent process lock.
 /// No credentials, invitation secrets or resource contents are included in status output.
+/// Whether the coordinator that the machine of `state` enrolled with is at `address` now, where it
+/// takes heartbeats: it proves its key there, before this machine shows its own. Nothing is asked.
+pub fn coordinator_answers(state: &PrivateDir, address: SocketAddr) -> bool {
+    crate::network::local_address(address, false)
+        && crate::passed::coordinator(state, address, ALPN).is_ok()
+}
 pub struct RegistryClient {
     directory: PrivateDir,
     identity: Identity,
@@ -1217,6 +1248,7 @@ pub struct RegistryClient {
     /// computer slept, or did not get to asking, is no silence of the coordinator's.
     holds: Option<String>,
     copy: Option<Vec<u8>>,
+    at: Option<IpAddr>,
     silence: Duration,
     asked: Instant,
     stream: Option<transport::Wire>,
@@ -1280,6 +1312,7 @@ impl RegistryClient {
             notice: None,
             holds: None,
             copy: None,
+            at: None,
             silence: Duration::ZERO,
             asked: Instant::now(),
             stream: None,
@@ -1350,6 +1383,10 @@ impl RegistryClient {
         self.next_route = 0;
         Ok(())
     }
+    /// Tells the coordinator with each heartbeat where this machine is for the others.
+    pub fn stands_at(&mut self, at: Option<IpAddr>) {
+        self.at = at;
+    }
     /// No sample means no schedulable inference capacity. Call at most once every two seconds.
     pub fn heartbeat(&mut self, sample: Option<ResourceSample>) -> Result<()> {
         if self.fence.lock()?.routes.is_empty() {
@@ -1406,6 +1443,7 @@ impl RegistryClient {
                 .filter(|silent| *silent >= REGISTRY_TTL)
                 .map(|silent| silent.as_millis().try_into().unwrap_or(u32::MAX)),
             copy: self.holds.clone(),
+            at: self.at,
         };
         self.sent_sample = request
             .sample
@@ -1626,6 +1664,7 @@ mod tests {
             notice: None,
             silent_ms: None,
             copy: None,
+            at: None,
         }
     }
     /// #582: a worker that asks gets the coordinator's notice once, a later one when there is one,
