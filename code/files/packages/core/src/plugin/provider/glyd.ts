@@ -20,7 +20,7 @@ const Info = Schema.Struct({
 export const replyRoom = (window: number) => (window < 32_768 ? Math.floor(window / 8) : window < 131_072 ? 8_192 : 16_384)
 
 /**
- * What Glyd says of its models: the context window of each one in memory, and whether it calls tools and reads images. The settings name the models; how large
+ * What Glyd says of its models: the context window of each one in memory, and whether it calls tools, reads images and thinks. The settings name the models; how large
  * a window one gets is planned when it is loaded. A model that is not in memory is not asked about, since the question would load it.
  *
  * It comes after the settings' own plugin, so that a model loaded again with another window is not kept to the one the settings began with.
@@ -46,6 +46,8 @@ export const make = (interval: Duration.Input = "5 seconds") =>
               input: info.modalities?.input.includes("image") ? ["text", "image"] : ["text"],
               output: ["text"],
             }
+            // (how much a model thinks is asked after it is chosen: not of one that does not think)
+            if (info.capabilities && !info.capabilities.includes("thinking")) model.variants = []
           })
       })
 

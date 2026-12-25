@@ -42,7 +42,7 @@ test("a name without its level", () => {
 })
 
 test("a loaded model's level and memory", async () => {
-  const s = server(one, info({ gpu: 0, engine_bytes: 9.4 * GIB, device_total_bytes: 16 * GIB, devices: [{}] }), "k")
+  const s = server(one, info({ gpu: 0, engine_bytes: 9.4 * GIB, device_total_bytes: 16 * GIB, devices: [{ gpu: 0 }, { gpu: 0 }, { gpu: null }, { gpu: 1, engine_bytes: 0 }] }), "k")
   const said = await ask({ ...at, key: "k" }, s.get)
   expect(said).toEqual({ state: "ready", level: "wren", held: 9.4 * GIB, cards: 1, card: 16 * GIB })
   expect(s.asked).toEqual(["/v1/models", INFO])
@@ -61,7 +61,7 @@ test("a model that is not in memory is not asked about, since the question would
 
 test("two cards, no card, and a server that does not say", async () => {
   const words = async (held: object) => memory(await ask(at, server(one, info(held)).get))
-  expect(await words({ gpu: 0, engine_bytes: 40 * GIB, device_total_bytes: 24 * GIB, devices: [{}, {}] })).toBe("40.0 GiB on 2 graphics cards")
+  expect(await words({ gpu: 0, engine_bytes: 40 * GIB, device_total_bytes: 24 * GIB, devices: [{ gpu: 0 }, { gpu: 1 }] })).toBe("40.0 GiB on 2 graphics cards")
   expect(await words({ gpu: null, engine_bytes: 9 * GIB })).toBe("9.0 GiB of memory")
   expect(await words({ gpu: 0, engine_bytes: 0 })).toBeUndefined()
 })
@@ -76,10 +76,11 @@ test("an engine that stopped, another program on the port, a model that is gone,
 test("a model is loaded by asking about it, and what stands in the way is said", async () => {
   const go = (s: { get: Parameters<typeof load>[2] }) => load(at, new AbortController().signal, s.get)
   const s = server([{ ...one[0], status: "unloaded" }], info({}))
-  expect(await go(s)).toBeUndefined()
+  expect(await go(s)).toEqual({})
   expect(s.asked).toEqual([INFO])
-  expect(await go(server(one, { error: { message: "it needs 20 GiB and 9 are free" } }, undefined, 507))).toBe("it needs 20 GiB and 9 are free")
-  expect(await go(server(one, "x", undefined, 503))).toBe("Glyd answered 503")
-  expect(await go(server(one, info({}, { capabilities: ["chat"] })))).toContain("calls no tools")
-  expect(await go({ get: async () => { throw new Error("refused") } })).toBe("Glyd does not answer: refused")
+  expect(await go(server(one, info({}, { limits: { context_tokens: 40_960 } })))).toEqual({ window: 40_960 })
+  expect(await go(server(one, { error: { message: "it needs 20 GiB and 9 are free" } }, undefined, 507))).toEqual({ trouble: "it needs 20 GiB and 9 are free" })
+  expect(await go(server(one, "x", undefined, 503))).toEqual({ trouble: "Glyd answered 503" })
+  expect(await go(server(one, info({}, { capabilities: ["chat"] })))).toEqual({ trouble: expect.stringContaining("calls no tools") })
+  expect(await go({ get: async () => { throw new Error("refused") } })).toEqual({ trouble: "Glyd does not answer: refused" })
 })

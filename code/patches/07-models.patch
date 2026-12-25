@@ -23,19 +23,26 @@ index a1463dfa..ac2354fa 100644
    DynamicProviderPlugin,
    ConfigObservers.websearch,
 diff --git a/packages/tui/src/component/dialog-model.tsx b/packages/tui/src/component/dialog-model.tsx
-index 2d862c7c..aacd36d6 100644
+index 2d862c7c..67369813 100644
 --- a/packages/tui/src/component/dialog-model.tsx
 +++ b/packages/tui/src/component/dialog-model.tsx
-@@ -1,6 +1,6 @@
+@@ -1,10 +1,9 @@
  import type { ModelInfo } from "@opencode/client"
  import { useRenderer } from "@opentui/solid"
 -import { createMemo, createSignal, onCleanup, Show } from "solid-js"
-+import { createMemo, createResource, createSignal, onCleanup, Show } from "solid-js"
++import { createMemo, createResource, createSignal, onCleanup } from "solid-js"
  import { useLocal } from "../context/local"
  import { DialogSelect } from "../ui/dialog-select"
  import { DIALOG_LIST_INSET, useDialog } from "../ui/dialog"
-@@ -15,6 +15,8 @@ import { useNewDesigns } from "../config"
- import { DialogFreeModels } from "./dialog-model-free"
+-import { DialogIntegration } from "./dialog-integration"
+ import { DialogVariant } from "./dialog-variant"
+ import * as fuzzysort from "fuzzysort"
+ import { useConnected } from "./use-connected"
+@@ -12,9 +11,10 @@ import { useData } from "../context/data"
+ import { modelPreferenceKey } from "../model-preference"
+ import { useLocation } from "../context/location"
+ import { useNewDesigns } from "../config"
+-import { DialogFreeModels } from "./dialog-model-free"
  import { FavoriteMarker, isFreeModel, prioritizeFavorites, sortModelOptions } from "./model-options"
  import { Spinner } from "./spinner"
 +import { DialogGlydLoad } from "./dialog-glyd-load"
@@ -43,10 +50,12 @@ index 2d862c7c..aacd36d6 100644
  
  const signInDefaults = new Map([["google-ai-plan", { modelID: "gemini-helium", variant: "high" }]])
  
-@@ -40,8 +42,27 @@ export function DialogModel(props: { integrationID?: string }) {
+@@ -38,10 +38,28 @@ export function openAfterSignIn(
+ export function DialogModel(props: { integrationID?: string }) {
+   const local = useLocal()
    const dialog = useDialog()
-   const newDesigns = useNewDesigns()
-   const connected = useConnected()
+-  const newDesigns = useNewDesigns()
+-  const connected = useConnected()
 +  const data = useData()
 +  const location = useLocation()
  
@@ -62,9 +71,10 @@ index 2d862c7c..aacd36d6 100644
 +            model()?.modelID ?? modelID,
 +          )
 +        : undefined
-+    if (!at || ((await ask(at)).state === "ready" && model()?.limit.context)) return take(providerID, modelID)
++    const said = at && (await ask(at))
++    if (!at || (said?.state === "ready" && said.window === model()?.limit.context)) return take(providerID, modelID)
 +    dialog.replace(() => (
-+      <DialogGlydLoad at={at} known={Boolean(model()?.limit.context)} onReady={() => take(providerID, modelID)} />
++      <DialogGlydLoad at={at} window={model()?.limit.context} onReady={() => take(providerID, modelID)} />
 +    ))
 +  }
 +
@@ -72,7 +82,36 @@ index 2d862c7c..aacd36d6 100644
      local.model.set({ providerID, modelID }, { recent: true })
      const list = local.model.variant.list()
      const cur = local.model.variant.current()
-@@ -90,7 +111,14 @@ function DialogConnectedModels(props: {
+@@ -56,27 +74,13 @@ export function DialogModel(props: { integrationID?: string }) {
+     dialog.clear()
+   }
+ 
+-  function connect() {
+-    dialog.replace(() => (
+-      <DialogIntegration onConnected={(integrationID) => openAfterSignIn(local, dialog, integrationID)} />
+-    ))
+-  }
+-
+-  return (
+-    <Show
+-      when={newDesigns() && !connected() && !props.integrationID}
+-      fallback={<DialogConnectedModels integrationID={props.integrationID} onSelect={select} onConnect={connect} />}
+-    >
+-      <DialogFreeModels onSelect={select} onConnect={connect} />
+-    </Show>
+-  )
++  return <DialogConnectedModels integrationID={props.integrationID} onSelect={select} />
+ }
+ 
+ function DialogConnectedModels(props: {
+   // Lists only the models of this integration's providers, such as OpenCode's workspace and OpenCode Go.
+   integrationID?: string
+   onSelect: (providerID: string, modelID: string) => void
+-  onConnect: () => void
+ }) {
+   const local = useLocal()
+   const newDesigns = useNewDesigns()
+@@ -90,7 +94,14 @@ function DialogConnectedModels(props: {
      value !== undefined &&
      local.model.favorite().some((item) => item.providerID === value.providerID && item.modelID === value.modelID)
    // Under new designs the detail row shows the price, so the trailing slot only marks favorites.
@@ -87,3 +126,22 @@ index 2d862c7c..aacd36d6 100644
      if (newDesigns()) return favorite ? <FavoriteMarker /> : undefined
      return isFreeModel(model) ? "Free" : undefined
    }
+@@ -242,18 +253,6 @@ function DialogConnectedModels(props: {
+       titlePlaceholder="Search models"
+       options={options()}
+       actions={[
+-        {
+-          command: "model.dialog.provider",
+-          title: newDesigns()
+-            ? connected()
+-              ? "connect integration"
+-              : "view all integrations"
+-            : connected()
+-              ? "Connect an integration"
+-              : "View all integrations",
+-          selection: "none",
+-          onTrigger: props.onConnect,
+-        },
+         {
+           command: "model.dialog.favorite",
+           title: newDesigns() ? (option) => (isFavorite(option?.value) ? "unfavorite" : "favorite") : "Favorite",

@@ -12,6 +12,8 @@ export type Said =
   | {
       readonly state: "ready" | "failed"
       readonly level?: string
+      /** the tokens of its context */
+      readonly window?: number
       /** bytes the model holds, its context included */
       readonly held?: number
       /** the graphics cards it is on; 0: the computer's own memory */
@@ -64,10 +66,14 @@ export async function ask(at: Where, get: Ask = fetch): Promise<Said> {
     const info = answer.ok ? ((await answer.json()) as any) : undefined
     if (info?.object !== "glyd.info") return { state: "silent" }
     const memory = info.memory ?? {}
-    const cards = typeof memory.gpu === "number" ? Math.max(1, memory.devices?.length ?? 1) : 0
+    // (the list has a line for each context the engine holds, the ones of no card too)
+    const held = new Set<number>()
+    for (const one of memory.devices ?? []) if (typeof one.gpu === "number" && one.engine_bytes !== 0) held.add(one.gpu)
+    const cards = typeof memory.gpu === "number" ? Math.max(1, held.size) : 0
     return {
       state: info.state === "failed" ? "failed" : "ready",
       level: typeof info.level?.effective === "string" ? info.level.effective : undefined,
+      window: number(info.limits?.context_tokens) || undefined,
       held: number(memory.engine_bytes) || undefined,
       cards,
       card: cards === 1 ? number(memory.device_total_bytes) : undefined,
@@ -77,17 +83,21 @@ export async function ask(at: Where, get: Ask = fetch): Promise<Said> {
   }
 }
 
-/** Has the server load the model, which it does to answer for it. What stands in the way, in the server's own words; nothing where it is loaded. */
-export async function load(at: Where, signal: AbortSignal, get: Ask = fetch): Promise<string | undefined> {
+/**
+ * Has the server load the model, which it does to answer for it: the context window the model got (undefined where the server does not say), or what stands in the
+ * way, in the server's own words.
+ */
+export async function load(at: Where, signal: AbortSignal, get: Ask = fetch): Promise<{ window?: number } | { trouble: string }> {
   try {
     // (a large model takes longer than the five minutes Bun gives an answer)
     const answer = await get(about(at), { ...asked(at), signal, timeout: false } as Parameters<Ask>[1])
     const said = (await answer.json().catch(() => undefined)) as any
-    if (!answer.ok) return said?.error?.message ?? `Glyd answered ${answer.status}`
+    if (!answer.ok) return { trouble: said?.error?.message ?? `Glyd answered ${answer.status}` }
     if (Array.isArray(said?.capabilities) && !said.capabilities.includes("tools"))
-      return "This model calls no tools, and a coding agent does all of its work through them."
+      return { trouble: "This model calls no tools, and a coding agent does all of its work through them." }
+    return { window: number(said?.limits?.context_tokens) || undefined }
   } catch (error) {
-    return `Glyd does not answer: ${error instanceof Error ? error.message : error}`
+    return { trouble: `Glyd does not answer: ${error instanceof Error ? error.message : error}` }
   }
 }
 

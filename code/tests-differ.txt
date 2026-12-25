@@ -116,6 +116,7 @@ core	requires a token separately from the account and supports environment PATs
 core	uses environment tokens rather than the account identifier and bypasses expired stored OAuth
 
 # OpenCode's own hosted models, their limits and their console are not there
+tui	opens the free models list without a connection or a configured provider
 core	Go activation in a location > reloads the Console config when usage limits report Go the cached config predates
 core	ModelsDevPlugin > converts reasoning options into settings variants
 core	OpencodePlugin > persists rotated credentials for null

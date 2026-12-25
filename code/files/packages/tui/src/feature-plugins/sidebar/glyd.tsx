@@ -38,6 +38,12 @@ function createGlyd(context: Plugin.Context, chosen: Accessor<{ providerID: stri
   return { at, said }
 }
 
+/** The model the next message goes to. */
+function current(context: Plugin.Context) {
+  const model = context.ui.model.current()
+  return model && { providerID: model.providerID, id: model.modelID }
+}
+
 const level = (said: Said | undefined) => (said && "level" in said ? said.level : undefined)
 
 export function SidebarGlyd(props: { context: Plugin.Context; sessionID: string }) {
@@ -45,7 +51,7 @@ export function SidebarGlyd(props: { context: Plugin.Context; sessionID: string 
   const session = createMemo(() => props.context.data.session.get(props.sessionID))
   const { at, said } = createGlyd(
     props.context,
-    () => session()?.model,
+    () => current(props.context) ?? session()?.model,
     () => props.context.data.session.status(props.sessionID),
   )
 
@@ -83,10 +89,7 @@ function HomeGlyd(props: { context: Plugin.Context }) {
   const dimensions = useTerminalDimensions()
   const { at, said } = createGlyd(
     props.context,
-    () => {
-      const model = props.context.ui.model.current()
-      return model && { providerID: model.providerID, id: model.modelID }
-    },
+    () => current(props.context),
     () => undefined,
   )
   const line = createMemo(() => {

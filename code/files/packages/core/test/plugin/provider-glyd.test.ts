@@ -38,7 +38,7 @@ const settings = (origin: string) =>
     }),
   })
 
-type Kept = { status?: string; window: number; images?: boolean }
+type Kept = { status?: string; window: number; images?: boolean; thinks?: boolean }
 const server = Effect.acquireRelease(
   Effect.sync(() => {
     const state = { down: false, asked: [] as string[], models: {} as Record<string, Kept> }
@@ -56,7 +56,7 @@ const server = Effect.acquireRelease(
         return Response.json({
           object: "glyd.info",
           limits: { context_tokens: kept.window, max_model_len: kept.window },
-          capabilities: ["chat", "tools"],
+          capabilities: ["chat", "tools", ...(kept.thinks ? ["thinking"] : [])],
           modalities: { input: kept.images ? ["text", "image"] : ["text"], output: ["text"] },
         })
       },
@@ -111,6 +111,16 @@ describe("GlydPlugin", () => {
       state.models["two:wren"] = { status: "loaded", window: 131_072 }
       yield* eventually(model("two:wren"), (item) => item?.limit.context === 131_072)
       expect((yield* model("one:wren"))?.limit.context).toBe(49_152)
+    }).pipe(Effect.scoped),
+  )
+
+  it.live("how much it thinks is only asked of a model that does", () =>
+    Effect.gen(function* () {
+      const { state, http } = yield* server
+      state.models = { "one:wren": { window: 49_152, thinks: true }, "two:wren": { window: 49_152 } }
+      const model = yield* start(http.url.origin)
+      expect((yield* model("one:wren"))?.variants.map((item) => String(item.id))).toEqual(["low", "medium", "high"])
+      expect((yield* model("two:wren"))?.variants).toEqual([])
     }).pipe(Effect.scoped),
   )
 
