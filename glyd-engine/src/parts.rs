@@ -58,13 +58,15 @@ impl Part {
 
 /// What a matrix of the tensors `members` is a part of, by `of` (`Described::parts`): the first of them it names, where each is read as stored, turned, from two halves or as rows of a stack.
 pub fn of_members<'a>(of: &BTreeMap<String, Part>, members: impl IntoIterator<Item = &'a String>) -> Part {
+    members.into_iter().find_map(|m| of.get(tensor_of(m)).copied()).unwrap_or(Part::Other)
+}
+
+/// The release's tensor that the member `m` of a matrix is read from: an expert's rows of a stack of them all are of the stack.
+fn tensor_of(m: &str) -> &str {
     use crate::weights::{member_halves, member_rows, member_turned};
-    let tensor = |m: &'a String| {
-        let m = member_halves(m).unwrap_or(m);
-        let m = member_turned(m).unwrap_or(m);
-        member_rows(m).map_or(m, |(t, _, _)| t)
-    };
-    members.into_iter().find_map(|m| of.get(tensor(m)).copied()).unwrap_or(Part::Other)
+    let m = member_halves(m).unwrap_or(m);
+    let m = member_turned(m).unwrap_or(m);
+    member_rows(m).map_or(m, |(t, _, _)| t)
 }
 
 /// Whether the level `level` of a model of `family` holds the routed experts and the feed-forwards alone at its bits and everything else at six: the one line that says which levels are split
@@ -126,7 +128,7 @@ impl Parts {
                     _ => l,
                 })?,
             };
-            let part = saved.get(key.as_str()).copied().unwrap_or(Part::Other);
+            let part = saved.get(key.as_str()).or_else(|| saved.get(tensor_of(key))).copied().unwrap_or(Part::Other);
             let place = NAMED.iter().position(|x| x.0 == part).map_or(&mut rest, |i| &mut own[i]);
             if *place.get_or_insert(layout) != layout {
                 return None;
@@ -305,6 +307,34 @@ mod tests {
             let e = Parts::parse(text, Layout::Int4).unwrap_err().msg;
             assert!(e.contains(why), "{text}: {e}");
         }
+    }
+
+    /// A saved directory's table is read from its packs: experts saved one by one from a stack of them all are the stack's part, the model's and its draft head's, so a save with its experts in
+    /// four bits and the rest in six says so; one whose experts are in two layouts has no table.
+    #[test]
+    fn a_saves_table_is_read_from_its_packs() {
+        let of: BTreeMap<String, Part> = [
+            ("m.layers.1.mlp.experts.gate_up_proj", Part::Experts),
+            ("m.layers.1.mlp.experts.down_proj", Part::Experts),
+            ("m.layers.1.mlp.shared_expert.gate_proj.weight", Part::Shared),
+            ("m.layers.1.ple.key_proj.weight", Part::Other),
+            ("mtp.layers.0.mlp.experts.gate_up_proj", Part::Experts),
+            ("lm_head.weight", Part::Head),
+        ]
+        .map(|(n, p)| (n.to_string(), p))
+        .into();
+        let table = |down: &str, shared: &str| {
+            let packs = format!(
+                r#"{{"packs": {{"m.layers.1.mlp.experts.gate_up_proj[0..1024]": {{"layout": "i4"}}, "m.layers.1.mlp.experts.gate_up_proj[1024..2048]": {{"layout": "i4"}},
+                    "m.layers.1.mlp.experts.down_proj[0..2048]": {{"layout": "{down}"}}, "m.layers.1.mlp.shared_expert.gate_proj": {{"layout": "{shared}"}},
+                    "m.layers.1.ple.key_proj": {{"layout": "i6"}}, "mtp.layers.0.mlp.experts.gate_up_proj[0..1024]": {{"layout": "i4"}}, "lm_head": {{"layout": "i6"}}}}}}"#
+            );
+            Parts::held(&glyd_gpu::json::parse(&packs).unwrap(), Layout::Int4, &of)
+        };
+        let split = table("i4", "i6").expect("a table");
+        assert_eq!(split.words(true).unwrap(), "the routed experts in four bits, everything else in six bits");
+        assert_eq!([Part::Experts, Part::Shared, Part::Head, Part::Other].map(|p| split.at(p)), [Layout::Int4, Layout::Int6, Layout::Int6, Layout::Int6]);
+        assert!(table("i6", "i6").is_none(), "the experts' two matrices in two layouts");
     }
 
     /// The packer, the planner and the loader read one table by the same parts: over every fixture config whose layers are described and lowered, what the packer takes a matrix for (its
