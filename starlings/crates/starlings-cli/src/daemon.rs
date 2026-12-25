@@ -901,8 +901,7 @@ fn serve(
         if let Some(all) = crate::up::test_pace() {
             authority
                 .be_patient(starlings_security::Patience {
-                    left: all,
-                    ended: all,
+                    ended: all + starlings_security::REGISTRY_TTL,
                     busy: all * 3,
                     split: all * 2,
                     steady: all,

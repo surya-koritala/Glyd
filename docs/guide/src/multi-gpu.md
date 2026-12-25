@@ -167,7 +167,7 @@ How another machine joins:
   had begun waits and goes on where it was. The machine is planned with again once it has been back for a minute, at most
   every ten minutes.
 - When a machine counts as lost depends on what became of its connection, and `up` says which it was. One that was stopped
-  with Ctrl-C is lost after 10 seconds, one whose program ended or that the network does not reach after 30. One whose
+  there, whose program ended or that the network does not reach is lost after 30 seconds. One whose
   connection is open while it says nothing is there and busy (it loads a model, its disk holds it up): it has 90 seconds.
   Where the network reaches no more than half of the machines, it is rather the network than so many machines at once:
   `up` says `HOLDING` and moves no layers for three minutes. The time for which the first machine itself slept or stood

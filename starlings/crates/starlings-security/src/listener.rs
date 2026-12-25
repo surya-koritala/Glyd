@@ -985,6 +985,47 @@ mod tests {
         }
     }
 
+    /// A machine that lost its power leaves a connection that looks open here. Started again, it
+    /// proves its key on another one: the old one is closed at once, and no other machine's is.
+    #[test]
+    fn a_machine_that_connects_anew_ends_its_earlier_connection_and_no_other() {
+        use std::io::Read as _;
+        let budget = ListenerBudget::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let [one, other] = [1, 2].map(|n| {
+            format!("00000000-0000-4000-8000-{n:012x}")
+                .parse::<starlings_protocol::NodeId>()
+                .unwrap()
+        });
+        let connect = || {
+            let theirs = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            theirs.set_nonblocking(true).unwrap();
+            (theirs, listener.accept().unwrap().0)
+        };
+        let (mut earlier, ours) = connect();
+        let place = budget.reconnect(ip, one, Some(&ours)).unwrap();
+        let (mut beside, others) = connect();
+        let _beside = budget.reconnect(ip, other, Some(&others)).unwrap();
+        let open = |theirs: &mut TcpStream| {
+            let read = theirs.read(&mut [0]);
+            matches!(read, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        };
+        assert!(open(&mut earlier) && open(&mut beside));
+        let (mut anew, ours_anew) = connect();
+        assert!(budget.reconnect(ip, one, Some(&ours_anew)).is_err());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while open(&mut earlier) {
+            assert!(Instant::now() < deadline, "the earlier one stays open");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(open(&mut anew) && open(&mut beside));
+        // (the place is free as the thread that served the earlier one ends)
+        drop((place, ours));
+        let _place = budget.reconnect(ip, one, Some(&ours_anew)).unwrap();
+        assert_eq!(budget.usage().unwrap().connections, 2);
+    }
+
     /// #1192: a few addresses cannot use the whole second's admissions and leave a newcomer none.
     #[test]
     fn a_seconds_admissions_are_shared_among_the_addresses_and_a_newcomer_has_one() {

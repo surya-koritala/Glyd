@@ -3616,12 +3616,29 @@ impl Cluster {
                 return Some(other);
             }
             let view = standing(&self.coordinator())?;
-            let seen = presences(&view, &self.saved.roster);
+            let seen = self.seen(&view);
             let gone = |m: &usize| matches!(seen.get(*m), Some(p) if lost(p));
             let one = self.serving().into_iter().find(gone)?;
             let why = seen[one].as_ref().map(away_words).unwrap_or_default();
             Some(format!("machine {} stopped answering: {why}", one + 1))
         })
+    }
+    /// The machines of the roster as `view` has them. This one is here, whatever its own worker's
+    /// daemon does (it is not, while `up` itself starts it again).
+    fn seen(&self, view: &BTreeMap<String, Standing>) -> Vec<Option<Presence>> {
+        let me = self.saved.me as usize;
+        let here = Presence {
+            state: PresenceState::Here,
+            why: None,
+            away_ms: starlings_protocol::Decimal(0),
+            steady_ms: starlings_protocol::Decimal(u64::MAX),
+            split: false,
+        };
+        let one = |(m, machine): (usize, &Machine)| match m == me {
+            true => Some(here),
+            false => view.get(&machine.node)?.presence,
+        };
+        self.saved.roster.iter().enumerate().map(one).collect()
     }
     /// The machines of `set` as they are named to the operator.
     fn words(&self, set: &[usize]) -> String {
@@ -3714,7 +3731,7 @@ impl Cluster {
                 .iter()
                 .map(|n| view.get(n).is_some_and(|s| s.schedulable))
                 .collect();
-            let seen = presences(&view, &self.saved.roster);
+            let seen = self.seen(&view);
             let serving = self.serving();
             let places: Vec<String> = (0..self.stages())
                 .map(|k| {
@@ -3842,10 +3859,6 @@ fn standing_in(said: &str) -> Option<BTreeMap<String, Standing>> {
             ))
         })
         .collect()
-}
-/// The machines of the roster as `view` has them.
-fn presences(view: &BTreeMap<String, Standing>, roster: &[Machine]) -> Vec<Option<Presence>> {
-    roster.iter().map(|m| view.get(&m.node)?.presence).collect()
 }
 /// Whether a machine is lost to the plan it is in: it is gone, or was and is not back for long.
 fn lost(seen: &Option<Presence>) -> bool {
@@ -4790,6 +4803,10 @@ impl Joined {
                 daemons.end(&self.worker);
                 let plan;
                 (revision, plan) = kept_plan(&self.worker)?;
+                // (its worker goes on answering while the plan is worked out here: a machine that
+                // is not heard for so long is counted as lost)
+                set_routes(&self.worker, &plan.coordinators)?;
+                daemons.start(&self.worker, &[])?;
                 match self.placed(revision, &plan)? {
                     Some(next) => {
                         saved = next;

@@ -3023,7 +3023,7 @@ fn a_busy_a_killed_and_a_stopped_machine_are_told_apart_and_a_standstill_blames_
         &["cluster", "init", "--listen", "127.0.0.1:0"],
     );
     let mut command = Command::new(BIN);
-    // (8 s for a machine that is away, three times as long for a busy one)
+    // (14 s for a machine that is away, 24 for a busy one)
     command.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
     let daemon = Daemon::launch(&coordinator, command);
     let invite = coordinator.join("worker.json");
@@ -3066,7 +3066,7 @@ fn a_busy_a_killed_and_a_stopped_machine_are_told_apart_and_a_standstill_blames_
     signal("-STOP", &worker.child);
     becomes("quiet busy", 12);
     // (another program that is not heard is gone by now)
-    thread::sleep(Duration::from_secs(8));
+    thread::sleep(Duration::from_secs(9));
     becomes("quiet busy", 1);
     signal("-CONT", &worker.child);
     becomes("here", 10);
@@ -3076,7 +3076,7 @@ fn a_busy_a_killed_and_a_stopped_machine_are_told_apart_and_a_standstill_blames_
     signal("-KILL", &worker.child);
     drop(worker);
     becomes("quiet ended", 12);
-    becomes("gone ended", 12);
+    becomes("gone ended", 15);
     let mut worker = Daemon::start(&device);
     becomes("returning", 10);
     becomes("here", 20);
@@ -3094,7 +3094,7 @@ fn a_busy_a_killed_and_a_stopped_machine_are_told_apart_and_a_standstill_blames_
     signal("-TERM", &worker.child);
     worker.wait();
     becomes("quiet left", 5);
-    becomes("gone left", 12);
+    becomes("gone left", 20);
 }
 #[test]
 fn registry_process_restart_partition_drain_and_revocation() {
@@ -6879,6 +6879,10 @@ fn pipeline_fake_engine_a_standby_coordinates_where_the_first_machine_is_lost() 
 /// Kills, at once, every process whose command line names `dir` as its state directory.
 #[cfg(all(feature = "test-backend", unix))]
 fn kill_all_of(dir: &Path) {
+    signal_all_of(dir, "-KILL");
+}
+#[cfg(all(feature = "test-backend", unix))]
+fn signal_all_of(dir: &Path, signal: &str) {
     let listed = Command::new("ps")
         .args(["-eo", "pid=,args="])
         .output()
@@ -6886,7 +6890,7 @@ fn kill_all_of(dir: &Path) {
     for line in String::from_utf8_lossy(&listed.stdout).lines() {
         let (pid, words) = line.trim().split_once(' ').unwrap_or_default();
         if words.split(' ').any(|w| Path::new(w).starts_with(dir)) {
-            let _ = Command::new("kill").args(["-KILL", pid]).output();
+            let _ = Command::new("kill").args([signal, pid]).output();
         }
     }
 }
@@ -6938,6 +6942,18 @@ fn lose_a_machine<P>(
             serde_json::from_slice(&fs::read(state.join("up.json")).unwrap()).unwrap();
         saved["places"].clone()
     };
+    // Machine 2's worker says nothing for longer than any lost machine is waited for, over a
+    // connection that is open: it is busy, and nothing is planned again.
+    signal_all_of(&lost.join("stage"), "-STOP");
+    thread::sleep(Duration::from_secs(17));
+    signal_all_of(&lost.join("stage"), "-CONT");
+    let log = log_text(up_log);
+    assert!(
+        !log.contains("PLANNING AGAIN") && log.contains("the machine is there, and busy or stuck"),
+        "FAIL a-busy-machine-keeps-its-layers: {log}"
+    );
+    said(up_log, "BACK: machine 2 ", 1);
+    assert_eq!(sse_text(&ask()), "ffffffff", "a busy one is back");
     // A request that streams as the machine is lost: the machine's engine stops at the answer's
     // eighth token, and is killed there. Its client gets the rest from the two left, the whole
     // answer the same as without the loss (each token of the stand-in's "REPEAT" answer follows
@@ -6982,7 +6998,8 @@ fn lose_a_machine<P>(
     said(&log, "This machine is not in the cluster's plan now", 1);
     said(up_log, "PLANNING AGAIN with this machine, machine 2 ", 1);
     said(up_log, "READY again.", 2);
-    assert_eq!(places(), serde_json::json!([0, 1, 2]));
+    let log = log_text(up_log);
+    assert_eq!(places(), serde_json::json!([0, 1, 2]), "{log}");
     assert_eq!(sse_text(&ask()), "ffffffff", "three again");
     kill_all_of(&state.join("coordinator"));
     said(up_log, "The coordinator in ", 1);

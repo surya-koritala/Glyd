@@ -22,9 +22,9 @@ const STEP: Duration = Duration::from_secs(1);
 pub struct Patience {
     /// Nothing heard for this long: it is quiet, and is given no work.
     pub quiet: Duration,
-    /// Not heard for this long, and it is gone: where it said that it stops, where its connection
-    /// ended, and where that is still open. Absences short of that add up, each by its share.
-    pub left: Duration,
+    /// Not heard for this long, and it is gone: where it said that it stops (it does for each new
+    /// plan, and comes again) or its connection ended, and where that is still open. Absences
+    /// short of that add up, each by its share.
     pub ended: Duration,
     pub busy: Duration,
     /// And where the network reaches no more than half of the machines: then it is rather the
@@ -38,7 +38,6 @@ impl Default for Patience {
     fn default() -> Self {
         Self {
             quiet: REGISTRY_TTL,
-            left: Duration::from_secs(10),
             ended: Duration::from_secs(30),
             busy: Duration::from_secs(90),
             split: Duration::from_secs(180),
@@ -159,10 +158,9 @@ impl Machine {
         self.steady = Duration::ZERO;
         self.away = self.away.saturating_add(more);
         let most = match self.why() {
-            Why::Left => patience.left,
             Why::Busy => patience.busy,
             Why::Unreachable if split => patience.split,
-            Why::Ended | Why::Unreachable | Why::Unheard => patience.ended,
+            Why::Left | Why::Ended | Why::Unreachable | Why::Unheard => patience.ended,
         };
         self.worn += more.as_secs_f64() / most.as_secs_f64();
         self.gone |= self.silence >= most || self.worn >= 1.0;
@@ -334,14 +332,16 @@ mod tests {
     }
 
     #[test]
-    fn a_machine_that_says_it_stops_is_waited_for_shortly() {
+    fn a_machine_that_says_it_stops_is_given_no_work_from_then_on() {
         let mut r = Rig::new();
         r.talks(20);
         r.all.heard(node(1), 1, true);
         r.end(End::Closed);
         r.pass(1);
         assert_eq!(r.is(), (State::Quiet, Some(Why::Left)));
-        r.pass(9);
+        r.pass(28);
+        assert_eq!(r.is(), (State::Quiet, Some(Why::Left)));
+        r.pass(1);
         assert_eq!(r.is(), (State::Gone, Some(Why::Left)));
         // (started again: it is back once it has stayed)
         r.connection = 2;
