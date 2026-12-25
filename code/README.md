@@ -14,6 +14,7 @@ This folder is no copy of their source. It says which version of it is taken, wh
 | `names.ts`, `names.txt` | the build stops where the program would say a name of theirs that has not been read and agreed to |
 | `licences.ts`, `allowed.txt`, `exceptions.tsv`, `LGPL.txt`, `licences/` | the licence of every part that went in; the build stops at one that is not allowed |
 | `sources.sh` | the sources of the parts under the LGPL, as a file of a release |
+| `released.txt` | whether Glyd's releases have the program: no, until the licences of its parts are decided |
 | `test.sh`, `offline.ts`, `packets.ts`, `calls.ts` | a whole task with every call out refused and seen: one call, or one file outside its own folders, fails it |
 | `tests.sh`, `tests-differ.txt` | OpenCode's own tests and ours on the patched source, and those of theirs that hold what Glyd Code does otherwise |
 
@@ -27,5 +28,6 @@ GLYD_CODE_PROGRAM=/path/to/glyd-code glyd code MODEL        # your own build, in
 **A new version of OpenCode.** Change `pin` and run `build.sh`. A patch that no longer applies stops it and names itself. Read each new name, licence and
 failing test before it goes into its list, and what the version calls by itself: `test.sh` sees only the calls that its own task leads to.
 
-**A release** builds, tries and signs the program for each system and keeps it beside Glyd's own files (`.github/workflows/release.yml`);
+**A release** builds, tries and signs the program for each system and keeps it beside Glyd's own files (`.github/workflows/release.yml`), once `released.txt` says
+yes. While it says no, a release has none of it, and `glyd code` opens the OpenCode that is installed.
 `gh workflow run release.yml --ref BRANCH -f task=glyd-code` does the builds and the trials alone.

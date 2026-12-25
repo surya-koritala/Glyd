@@ -256,6 +256,11 @@ pub fn code_asset(v: &Version, os: &str, arch: &str) -> Result<Asset, String> {
     Ok(Asset { name: format!("glyd-code-v{}-{plat}.{ext}", v.text), sums: "SHA256SUMS", workflow: "release.yml" })
 }
 
+/// Whether the releases have Glyd Code's files: the first word of `code/released.txt`, which the release's own job reads too.
+pub fn code_released() -> bool {
+    include_str!("../../../code/released.txt").lines().find(|l| !l.starts_with('#')).and_then(|l| l.split_whitespace().next()) == Some("yes")
+}
+
 /// Where Glyd Code's programs are kept, one folder for each version: `programs` in Glyd's cache (the engine's `store::cache_root`, by the same rule).
 pub fn programs_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
     let cache = env("GLYD_CACHE").map(PathBuf::from).or_else(|| env("XDG_CACHE_HOME").map(|c| PathBuf::from(c).join("glyd")));
@@ -1026,10 +1031,15 @@ mod online {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
         }
-        match code_version(&program) {
-            Some(said) if said == *v => {}
-            Some(said) => return Err(format!("the release's Glyd Code says it is {}, not {}: nothing was changed", said.text, v.text)),
-            None => return Err(format!("the Glyd Code of release {} does not start on this computer ({exe} --version): nothing was changed", v.text)),
+        let wrong = match code_version(&program) {
+            Some(said) if said == *v => None,
+            Some(said) => Some(format!("the release's Glyd Code says it is {}, not {}: nothing was changed", said.text, v.text)),
+            None => Some(format!("the Glyd Code of release {} does not start on this computer ({exe} --version): nothing was changed", v.text)),
+        };
+        if let Some(why) = wrong {
+            // (the next run asks the release again, and does not take this file for the one it wants)
+            remove_any(&at);
+            return Err(why);
         }
         remove_any(&to);
         std::fs::rename(&top, &to).map_err(|e| format!("{}: {e}", to.display()))?;
@@ -1470,6 +1480,10 @@ mod online {
         let src = Source { repo: REPO.to_string(), mirror: set.mirror.clone() };
         let sys = (std::env::consts::OS, std::env::consts::ARCH);
         if mode == Mode::GlydCode {
+            if !code_released() {
+                eprintln!("glyd update --glyd-code: Glyd Code is in none of Glyd's releases yet; glyd code opens the OpenCode that is installed");
+                return 1;
+            }
             let own = Version::parse(env!("CARGO_PKG_VERSION")).expect("this program's version");
             return match glyd_code(&own, &programs_dir(&|k| std::env::var_os(k)), &set, &Web::new(false), &src, sys) {
                 Ok(()) => 0,
@@ -2430,6 +2444,8 @@ mod tests {
             assert!(get(&set, &src).unwrap_err().contains("is not the file the release lists"));
             let src = release(sums(&[(&file, &good)]), &good);
             assert!(get(&Settings::default(), &src).unwrap_err().contains("has no signature for"));
+            // (the list of a release is kept for the next run, which goes on from it: this release is another one)
+            remove_any(&programs.join(".glyd-code.update").join("v0.44.0"));
             let other = code_archive(&w.join("other"), name, "0.43.0");
             let e = get(&set, &release(sums(&[(&file, &other)]), &other)).unwrap_err();
             assert!(e.contains("says it is 0.43.0, not 0.44.0"), "{e}");
@@ -2438,7 +2454,8 @@ mod tests {
             assert_eq!(held(), [".glyd-code.update", "another", "glyd-code-0.43.0", "glyd-code-0.44.0"]);
             assert!(!programs.join("glyd-code-0.44.0").join("glyd-code").exists());
 
-            // the release's own: in place whole, the version before it removed, nothing else touched
+            // the release's own, right after the one that said it was another (nothing of that is taken again): in place whole, the version before it removed,
+            // nothing else touched
             assert_eq!(get(&set, &src), Ok(()));
             assert_eq!(held(), ["another", "glyd-code-0.44.0"]);
             assert!(programs.join("glyd-code-0.44.0").join("LICENSES.txt").is_file());

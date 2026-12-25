@@ -173,6 +173,13 @@ impl Agent {
 const PROGRAM: &str = if cfg!(windows) { "glyd-code.exe" } else { "glyd-code" };
 /// What the question says of the download (`code/build.sh` stops where an archive is far from it).
 const SIZE: &str = "about 110 MB";
+/// Whether Glyd's releases have Glyd Code's files, as the release's own job reads it.
+const RELEASED: &str = include_str!("../../code/released.txt");
+
+fn released(said: &str) -> bool {
+    said.lines().find(|l| !l.starts_with('#')).and_then(|l| l.split_whitespace().next()) == Some("yes")
+}
+
 /// Whether there is a Glyd Code for this system (`update.rs`: `code_asset`).
 const MADE: bool = cfg!(any(
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -210,7 +217,7 @@ fn says_yes(line: Option<&str>) -> bool {
 
 /// The agent for this command: the one of GLYD_CODE_PROGRAM; the Glyd Code kept here, one of another version replaced by this Glyd's own first; else, once the
 /// person has said yes, the one that is downloaded now. An OpenCode that is installed is opened where the person said no (which is remembered), where nobody is
-/// there to ask, on a system that Glyd Code is not made for, and for its page (`web`).
+/// there to ask, on a system that Glyd Code is not made for, while no release has it (`released`), and for its page (`web`).
 fn agent_here(web: bool, note: &mut dyn FnMut(String)) -> Result<Agent, Stop> {
     if let Some(p) = std::env::var_os("GLYD_CODE_PROGRAM").filter(|p| !p.is_empty()).map(PathBuf::from) {
         let mut c = Command::new(&p);
@@ -221,7 +228,10 @@ fn agent_here(web: bool, note: &mut dyn FnMut(String)) -> Result<Agent, Stop> {
             None => Err(Stop::Why(format!("GLYD_CODE_PROGRAM names {}, which does not say that it is Glyd Code (--version)", p.display()))),
         };
     }
-    let theirs = || opencode_of(programs(std::env::var_os("PATH"), Path::new(&crate::os::home()), cfg!(windows)));
+    let at = programs(std::env::var_os("PATH"), Path::new(&crate::os::home()), cfg!(windows));
+    // (an OpenCode is started, even for its version, only where it is what is opened: it writes into folders of its own as it does)
+    let here = !at.is_empty();
+    let theirs = || opencode_of(at.clone());
     let found = |x: Result<(PathBuf, String), Stop>| x.map(|(program, version)| Agent { program, version, ours: false });
     if web {
         return found(theirs()).map_err(|e| match e {
@@ -234,21 +244,20 @@ fn agent_here(web: bool, note: &mut dyn FnMut(String)) -> Result<Agent, Stop> {
     if let Some(own) = own {
         return Ok(own);
     }
-    if !MADE {
+    if !MADE || !released(RELEASED) {
         return found(theirs());
     }
     let (no, get) = (kept.join("glyd-code.no"), "glyd update --glyd-code");
     if other.is_none() {
-        let theirs = theirs();
-        if theirs.is_err() && sig::asked() {
-            return Err(Stop::CtrlC);
-        }
-        if theirs.is_ok() && no.is_file() {
-            return found(theirs);
+        if here && no.is_file() {
+            match found(theirs()) {
+                Err(Stop::Why(_)) => {}
+                x => return x,
+            }
         }
         let how = format!("Glyd's own build of it, Glyd Code, is downloaded ({SIZE}) with\n\n    {get}");
         if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
-            return found(theirs).map_err(|e| match e {
+            return found(theirs()).map_err(|e| match e {
                 Stop::Why(why) => Stop::Why(format!("{why}\n\n{how}")),
                 e => e,
             });
@@ -258,15 +267,17 @@ fn agent_here(web: bool, note: &mut dyn FnMut(String)) -> Result<Agent, Stop> {
              It is not on this computer yet: a download of {SIZE}, checked as Glyd's other files are, into {}. glyd code --remove takes it away again.",
             crate::os::tilde(&kept)
         );
-        let instead = if theirs.is_ok() { " (n opens the OpenCode that is installed here)" } else { "" };
+        let instead = if here { " (n opens the OpenCode that is installed here)" } else { "" };
         eprint!("Download it now?{instead} [Y/n] ");
         let line = unless_stopped(|| {
             let mut l = String::new();
             std::io::stdin().read_line(&mut l).ok().filter(|n| *n > 0).map(|_| l)
         })?;
         if !says_yes(line.as_deref()) {
-            let theirs = found(theirs)
-                .map_err(|_| Stop::Why(format!("without an agent there is nothing to open. {how}\n\nor install OpenCode itself with\n\n    {INSTALL}")))?;
+            let theirs = found(theirs()).map_err(|e| match e {
+                Stop::Why(why) => Stop::Why(format!("{why}\n\n{how}")),
+                e => e,
+            })?;
             let _ = std::fs::create_dir_all(&kept).and_then(|_| std::fs::write(&no, "glyd code opens the OpenCode that is installed here\n"));
             note(format!("the OpenCode here is opened, now and from now on; {get} gets Glyd Code later"));
             return Ok(theirs);
@@ -1558,6 +1569,10 @@ mod tests {
         assert_eq!((own, other.map(|a| (a.version, a.ours))), (None, Some(("0.10.0".into(), true))));
         put(env!("CARGO_PKG_VERSION"), true);
         assert_eq!(kept_here(&kept).0.map(|a| a.version).as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        // (whether a release has it at all: the first word past the file's comments)
+        assert!(released("# yes?\nyes 2027-01-02 a name\n") && ["# yes\nno\n", "", "# yes\n", "yesterday\n"].iter().all(|s| !released(s)));
+        let said = RELEASED.lines().find(|l| !l.starts_with('#')).unwrap();
+        assert!(said == "no" || said.split_whitespace().count() > 2 && released(RELEASED), "{said:?}: no, or yes with a day and a name");
         // (another program that is kept there is not Glyd Code's to take away)
         std::fs::write(kept.join("glyd-code.no"), "").unwrap();
         std::fs::create_dir_all(kept.join("another")).unwrap();

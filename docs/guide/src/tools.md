@@ -95,6 +95,8 @@ Glyd Code is based on [OpenCode](https://opencode.ai) (MIT). It is not made by o
 with a few changes of ours, all of them in the folder [`code/`](https://github.com/surya-koritala/Glyd/tree/main/code): our name and colours, what Glyd says of the
 model, folders of its own, and no call to a server that you did not set up.
 
+No release of Glyd has Glyd Code yet. Until one has, `glyd code` opens the OpenCode that is installed, and what is below comes with that release.
+
 - **The program.** It is not part of Glyd's own download. The first `glyd code` says how large it is and asks once; it then downloads the one that belongs to
   this version of Glyd, and checks it as `glyd update` checks a release. `glyd update --glyd-code` does the same with no question. `glyd code --remove` takes it
   away, and leaves your settings and conversations. Its licences are beside it (`LICENSES.txt`).
