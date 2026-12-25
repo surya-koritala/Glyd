@@ -9,11 +9,11 @@ use crate::launch;
 const X_ROWS: u32 = 8;
 const W_ROWS: u32 = 32;
 
-/// Whether a pass's rows run eight a block on a GPU of this code (`fold::gpu_code`): the classes both kernels were timed on. The other classes keep a row a block until they are
+/// Whether a pass's rows run eight a block on a GPU of this code (`fold::gpu_code`) and so many processors: the classes both kernels were timed on, of Hopper the whole GPUs (`fold::whole_hopper`). The other classes keep a row a block until they are
 /// timed: an L40, Ampere, Blackwell (`kcheck35` prints both times on any GPU). The bits are the same both ways, so a class may join this table without a reply changing.
-fn many_rows(code: i64) -> bool {
-    use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4, L40S};
-    generation(code) == HOPPER || [L4 + ADA, L40S + ADA, GEFORCE + ADA].contains(&code)
+pub(crate) fn many_rows(code: i64, sms: i64) -> bool {
+    use crate::fold::{whole_hopper, ADA, GEFORCE, L4, L40S};
+    whole_hopper(code, sms) || [L4 + ADA, L40S + ADA, GEFORCE + ADA].contains(&code)
 }
 
 /// Whether a product of `m` rows and a matrix of `rows` rows and `cols` columns is one for `small_linear_rows` on a GPU of `sms` multiprocessors: its 16-byte loads hold, and its
@@ -32,7 +32,7 @@ pub(crate) struct SmallLinear {
 
 impl SmallLinear {
     pub fn load(dev: &Dev) -> Result<SmallLinear> {
-        let sms = crate::fold::this_gpu().is_ok_and(many_rows).then_some(dev.sms.max(1) as u32);
+        let sms = crate::fold::here_is(many_rows).then_some(dev.sms.max(1) as u32);
         Ok(SmallLinear { one: dev.typed()?, many: dev.typed()?, sms })
     }
 
@@ -91,10 +91,11 @@ mod tests {
     fn only_the_classes_timed_take_many_rows_a_block() {
         use crate::fold::gpu_code;
         for name in ["NVIDIA GeForce RTX 4080 SUPER", "NVIDIA L4", "NVIDIA L40S"] {
-            assert!(many_rows(gpu_code((8, 9), name)), "{name}");
+            assert!(many_rows(gpu_code((8, 9), name), 58), "{name}");
         }
         for name in ["NVIDIA H100 PCIe", "NVIDIA H100 80GB HBM3"] {
-            assert!(many_rows(gpu_code((9, 0), name)), "{name}");
+            assert!(many_rows(gpu_code((9, 0), name), 114), "{name}");
+            assert!(!many_rows(gpu_code((9, 0), name), 60), "a slice of {name}");
         }
         let others = [
             ((8, 9), "NVIDIA L40"),
@@ -105,7 +106,7 @@ mod tests {
             ((7, 5), "Tesla T4"),
         ];
         for (cc, name) in others {
-            assert!(!many_rows(gpu_code(cc, name)), "{name}");
+            assert!(!many_rows(gpu_code(cc, name), 148), "{name}");
         }
     }
 }

@@ -134,6 +134,16 @@ pub(crate) fn generation(code: i64) -> i64 {
     code % 1000
 }
 
+/// Whether a GPU of this code and so many processors is a whole Hopper GPU: an H100 PCIe, the one of them that was measured, has 114, and a slice of a GPU has fewer.
+pub(crate) fn whole_hopper(code: i64, sms: i64) -> bool {
+    generation(code) == HOPPER && sms >= 114
+}
+
+/// Whether the current context's GPU is one that `class` says yes to, by its code and its processors.
+pub(crate) fn here_is(class: impl Fn(i64, i64) -> bool) -> bool {
+    this_gpu().and_then(|code| Ok(class(code, sm_count()?))).unwrap_or(false)
+}
+
 /// The current context's GPU, and the compute capability whose kernels and launches it takes: its own on NVIDIA's, on AMD's the generation they are built like
 /// (`vendor::Side::like`; HIP's own numbers, 9.x to 12.x, are other NVIDIA GPUs'). Every choice in this file reads the GPU's number here alone.
 fn current_cc() -> Result<(i32, (i32, i32))> {
@@ -2822,10 +2832,15 @@ pub fn moe_prompt_force(prompt: Option<bool>) {
     MOE_PROMPT_FORCE.store(prompt.map_or(0, |p| 1 + p as i32), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether a GPU of this code (`gpu_code`) and so many processors takes the experts' prompt kernel by itself: every Ada one, and a whole Hopper GPU.
+pub(crate) fn prompt_kernel_on(code: i64, sms: i64) -> bool {
+    generation(code) == ADA || whole_hopper(code, sms)
+}
+
 /// Whether the experts' products of a call of `p` pairs over `experts` experts take the prompt kernel (mma_moe_prompt_body: 128 pairs of an expert a block, a
 /// weight decoded once for them), and its grid's tiles of pairs an expert; None: the step products. Either kernel gives a pair the same bits (the prompt kernel
 /// adds each sum's terms in the step products' order), so the choice follows what is faster alone: from `MOE_PROMPT_FROM` pairs an expert on average, on
-/// the generations where it was measured: Ada, and Hopper by an H100 PCIe (the first product of 128 experts of 1856 by 2688: the step products at 48 pairs
+/// the GPUs where it was measured (`prompt_kernel_on`): Ada's, and whole Hopper ones by an H100 PCIe (the first product of 128 experts of 1856 by 2688: the step products at 48 pairs
 /// an expert, this one at 96). A layer whose step products split K over blocks (few experts of few rows) keeps them, as do AMD's build, the 64 KiB mode and
 /// an expert cache's places (the caller's).
 fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bool) -> Result<Option<i64>> {
@@ -2839,7 +2854,7 @@ fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bo
     if force == 1 || (force == 0 && (from < 0 || p < from * experts)) {
         return Ok(None);
     }
-    if force == 0 && !matches!(current_cc()?.1, (8, 9) | (9, 0)) {
+    if force == 0 && !here_is(prompt_kernel_on) {
         return Ok(None);
     }
     // (a tile a block along x, and every tiles-th on by the same block while the expert has pairs: twice the average expert's tiles, so that few blocks find

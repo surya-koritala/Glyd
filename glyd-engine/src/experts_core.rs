@@ -142,14 +142,21 @@ fn few_here(experts: usize, (t, k): (usize, usize), wide: bool) -> Result<Option
     if crate::tune!("GLYD_ENGINE_EXPERTS_FOUR").as_deref() == Some("0") {
         return Ok(None);
     }
-    let (code, sms) = (crate::fold::this_gpu()?, crate::fold::sm_count()?);
     let wide = wide && crate::tune!("GLYD_ENGINE_EXPERTS_TILE").as_deref() != Some("0");
-    Ok(if wide && few(code, sms, experts, (t, k), TILE_ROWS) { Some(Form::Tile) } else { few(code, sms, experts, (t, k), ROWS_HOPPER).then_some(Form::Few) })
+    Ok(few_form(crate::fold::this_gpu()?, crate::fold::sm_count()?, experts, (t, k), wide))
+}
+
+/// `few_here` on a GPU of this code (`fold::gpu_code`) and so many processors.
+pub(crate) fn few_form(code: i64, sms: i64, experts: usize, (t, k): (usize, usize), wide: bool) -> Option<Form> {
+    if t > ROWS && wide && few(code, sms, experts, (t, k), TILE_ROWS) {
+        return Some(Form::Tile);
+    }
+    few(code, sms, experts, (t, k), ROWS_HOPPER).then_some(Form::Few)
 }
 
 /// Whether a call of few rows (`few`) that may have the wider tile's bits takes it: its rows, its choices a row and the layer's two widths. The tile's units are 128 outputs of the first product and 256 of the second,
 /// its groups 8 pairs, and each unit has the four stages of 128 columns it keeps in flight.
-fn tiled(t: usize, k: usize, h: usize, i: usize) -> bool {
+pub(crate) fn tiled(t: usize, k: usize, h: usize, i: usize) -> bool {
     (TILE_PAST + 1..=TILE_ROWS).contains(&t) && k <= 8 && h >= 512 && h.is_multiple_of(256) && i >= 512 && i.is_multiple_of(128)
 }
 

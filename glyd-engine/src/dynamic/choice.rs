@@ -79,7 +79,8 @@ pub(super) fn head_at_once(m: usize, same: bool, steps: bool, sliced: bool) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{dense_hopper, fold, skinny};
+    use crate::experts_core::{self, Form};
+    use crate::{dense_hopper, experts_hopper, fold, skinny};
     use glyd_gpu::pack::{INT4H_TAG, INT4_TAG, INT5_TAG, INT6_TAG};
 
     /// A GPU: its compute capability, processors and name.
@@ -139,7 +140,8 @@ mod tests {
                 Ask::Step => pass.step && blocks && many && (EXACT_ROWS + 1..=dense_hopper::STEP_ROWS).contains(&m) && dense_hopper::step_shape(rows, cols),
                 Ask::Few => few(m),
                 Ask::Lags => skinny::lagging(rows, cols, m, sms),
-                Ask::Same => m <= if pass.experts || !(known || many) { EXACT_ROWS } else { skinny::TILE_ROWS },
+                // (a model in the 12-bit layout has no product of its own at 17 to 64 rows: `Dyn::few_rows_most`)
+                Ask::Same => m <= if pass.experts || !blocks || !(known || many) { EXACT_ROWS } else { skinny::TILE_ROWS },
                 Ask::Many => many && dense_hopper::enough(rows, cols, m, !blocks),
                 Ask::Decoded => !(blocks && many) && m > 64 && super::super::decodes_by(m, !blocks, super::super::unpacks_from(code, unpacker), &route)?,
             })
@@ -166,23 +168,11 @@ mod tests {
             assert_eq!(row(*layout, (512, 4096), EXPERTS), small(Library));
             assert_eq!(row(*layout, (512, 4096), PROMPT), small(Library));
         }
-        // (the 12-bit layout: Hopper's from 129 rows on and what it had below)
-        let twelve = |few, at: usize| -> Vec<Way> {
-            (0..M.len())
-                .map(|i| {
-                    if i >= at {
-                        Many
-                    } else if i == 2 || i == 3 {
-                        few
-                    } else {
-                        Library
-                    }
-                })
-                .collect()
-        };
+        // (the 12-bit layout: Hopper's from 129 rows on, or as many as have the work, and the library's below)
         for (shape, at) in [((30720, 3840), 6), ((3840, 4096), 6), ((512, 4096), 9)] {
-            for (pass, few) in [(STEP, Sixteens), (BEFORE, Sixteens), (EXPERTS, Library), (PROMPT, Library)] {
-                assert_eq!(row(None, shape, pass).to_vec(), twelve(few, at), "{shape:?}, {pass:?}");
+            for pass in [STEP, BEFORE, EXPERTS, PROMPT] {
+                let want: Vec<Way> = (0..M.len()).map(|i| if i >= at { Many } else { Library }).collect();
+                assert_eq!(row(None, shape, pass).to_vec(), want, "{shape:?}, {pass:?}");
             }
         }
     }
@@ -214,6 +204,72 @@ mod tests {
         for m in 1..=80 {
             assert_eq!(head_at_once(m, true, true, false), (17..=64).contains(&m), "{m}");
             assert!(!head_at_once(m, true, true, true) && !head_at_once(m, true, false, false) && !head_at_once(m, false, true, false), "{m}");
+        }
+    }
+
+    /// A layer of experts: how many, the choices of a row, the experts' outer and inner widths, and whether they have a gate and are packed at four bits.
+    #[derive(Clone, Copy, Debug)]
+    struct Layer {
+        experts: usize,
+        k: usize,
+        h: usize,
+        i: usize,
+        core: bool,
+    }
+
+    /// What computes the experts of a pass.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Experts {
+        /// Hopper's own of many rows (src/experts_hopper.rs).
+        Hopper,
+        /// One launch, two blocks a processor, or four (src/experts_core.rs `Form::Few`).
+        Two,
+        Four,
+        /// One launch by the wider tile (`Form::Tile`).
+        Tile,
+        /// One launch for many rows (`Form::Many`).
+        Many,
+        /// The two step products (`fold::moe`).
+        Steps,
+    }
+
+    /// The experts of a pass of `t` rows, as `moe::MoeLayer::experts_products` asks for them; `may`: the pass may give a row other bits by how many come beside it; `exact`: replies are exact.
+    fn experts((cc, sms, name): Gpu, l: Layer, t: usize, may: bool, exact: bool) -> Experts {
+        let (code, sms, may) = (fold::gpu_code(cc, name), sms as i64, may && !exact);
+        if experts_hopper::takes(experts_hopper::rows_of(code, sms), t, may, false, exact) {
+            return Experts::Hopper;
+        }
+        let Some(pairs) = experts_core::pairs_an_expert(code, sms).filter(|_| l.core) else { return Experts::Steps };
+        match experts_core::few_form(code, sms, l.experts, (t, l.k), may && experts_core::tiled(t, l.k, l.h, l.i)) {
+            Some(Form::Tile) => Experts::Tile,
+            Some(_) if t <= experts_core::ROWS => Experts::Two,
+            Some(_) => Experts::Four,
+            None if (pairs.start * l.experts..pairs.end * l.experts).contains(&(t * l.k)) => Experts::Many,
+            None => Experts::Steps,
+        }
+    }
+
+    /// The experts of any number of rows on a whole Hopper GPU; where replies are exact and in an embedding's pass only launches whose bits are the step products'; and none of Hopper's on another GPU.
+    #[test]
+    fn the_experts_of_any_number_of_rows_have_their_products() {
+        use Experts::*;
+        const T: [usize; 13] = [1, 16, 17, 32, 33, 64, 65, 128, 129, 255, 256, 2048, 8192];
+        let gated = Layer { experts: 256, k: 8, h: 2048, i: 512, core: true };
+        let few = Layer { experts: 48, k: 4, h: 1280, i: 512, core: true };
+        let plain = Layer { experts: 128, k: 6, h: 2688, i: 1856, core: false };
+        let row = |l, may, exact| T.map(|t| experts(H100, l, t, may, exact));
+        // (129 to 255 rows of the first have no launch of their own yet: the step products, in groups of 16 pairs of an expert)
+        assert_eq!(row(gated, true, false), [Two, Two, Four, Four, Tile, Tile, Tile, Tile, Steps, Steps, Hopper, Hopper, Hopper]);
+        assert_eq!(row(few, true, false), [Two, Two, Four, Four, Tile, Tile, Tile, Steps, Steps, Many, Hopper, Hopper, Hopper]);
+        assert_eq!(row(plain, true, false), [Steps, Steps, Steps, Steps, Steps, Steps, Steps, Steps, Steps, Steps, Hopper, Hopper, Hopper]);
+        for l in [gated, few, plain] {
+            for (may, exact) in [(true, true), (false, false), (false, true)] {
+                assert!((1..=8192).all(|t| !matches!(experts(H100, l, t, may, exact), Hopper | Tile)), "{l:?}");
+            }
+            for gpu in OTHERS {
+                assert!((1..=8192).all(|t| !matches!(experts(gpu, l, t, true, false), Hopper | Four | Tile)), "{gpu:?}, {l:?}");
+            }
+            assert!((1..=8192).all(|t| experts(SLICE, l, t, true, false) == Steps), "{l:?}");
         }
     }
 }

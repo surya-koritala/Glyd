@@ -9,12 +9,12 @@
 /// of 16 were far the faster in passes of 1,025 to 2,048 rows of a Mamba-2 model.
 const CONV_RUN: i32 = 16;
 
-/// Whether a pass is cut into runs on a GPU of this code (`fold::gpu_code`): the classes both ways were timed on. The other classes walk a pass's rows in one run, as every
+/// Whether a pass is cut into runs on a GPU of this code (`fold::gpu_code`) and so many processors: the classes both ways were timed on, of Hopper the whole GPUs (`fold::whole_hopper`). The other classes walk a pass's rows in one run, as every
 /// GPU did, until they are timed: an L40, Ampere, Blackwell (`kcheck35` prints a pass's time on any GPU, and with GLYD_ENGINE_CONV_RUN either way's). The bits are the
 /// same both ways, so a class may join this table without a reply changing.
-fn across_rows(code: i64) -> bool {
-    use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4, L40S};
-    generation(code) == HOPPER || [L4 + ADA, L40S + ADA, GEFORCE + ADA].contains(&code)
+pub(crate) fn across_rows(code: i64, sms: i64) -> bool {
+    use crate::fold::{whole_hopper, ADA, GEFORCE, L4, L40S};
+    whole_hopper(code, sms) || [L4 + ADA, L40S + ADA, GEFORCE + ADA].contains(&code)
 }
 
 /// The runs a pass of `n` rows is cut into on this GPU and the rows of each, for convolutions of `taps` taps. A run after the first finds its history, the `taps` - 1 inputs
@@ -24,7 +24,7 @@ pub(crate) fn conv_runs(n: i32, taps: i32) -> (u32, i32) {
     // (development: GLYD_ENGINE_CONV_RUN=N, N rows a run on any GPU; 0: a pass's rows in one run)
     let asked = *RUN.get_or_init(|| crate::tune!("GLYD_ENGINE_CONV_RUN").and_then(|v| v.parse().ok()));
     // (a pass no longer than a run is one run on every GPU: a decode step does not ask which GPU it is on)
-    let run = asked.unwrap_or_else(|| if n > CONV_RUN && crate::fold::this_gpu().is_ok_and(across_rows) { CONV_RUN } else { 0 });
+    let run = asked.unwrap_or_else(|| if n > CONV_RUN && crate::fold::here_is(across_rows) { CONV_RUN } else { 0 });
     cut(n, taps, if run > 0 { run } else { n })
 }
 
@@ -63,10 +63,11 @@ mod tests {
     fn only_the_classes_timed_cut_a_pass_into_runs() {
         use crate::fold::gpu_code;
         for name in ["NVIDIA GeForce RTX 4080 SUPER", "NVIDIA L4", "NVIDIA L40S"] {
-            assert!(across_rows(gpu_code((8, 9), name)), "{name}");
+            assert!(across_rows(gpu_code((8, 9), name), 58), "{name}");
         }
         for name in ["NVIDIA H100 PCIe", "NVIDIA H100 80GB HBM3", "NVIDIA GH200 480GB"] {
-            assert!(across_rows(gpu_code((9, 0), name)), "{name}");
+            assert!(across_rows(gpu_code((9, 0), name), 114), "{name}");
+            assert!(!across_rows(gpu_code((9, 0), name), 60), "a slice of {name}");
         }
         let others = [
             ((8, 9), "NVIDIA L40"),
@@ -77,7 +78,7 @@ mod tests {
         ];
         let newer = [((10, 0), "NVIDIA B200"), ((12, 0), "NVIDIA GeForce RTX 5090"), ((7, 5), "Tesla T4")];
         for (cc, name) in others.into_iter().chain(newer) {
-            assert!(!across_rows(gpu_code(cc, name)), "{name}");
+            assert!(!across_rows(gpu_code(cc, name), 148), "{name}");
         }
     }
 }
