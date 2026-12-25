@@ -22,7 +22,9 @@ mod guesses;
 mod head_parts;
 mod judge;
 mod parted;
+mod priced;
 mod promptlp;
+mod remade;
 mod written;
 
 use crate::cpu_cb::Fmt;
@@ -11515,6 +11517,7 @@ const USERCHECK_FLAGS: &[&str] = &[
     "ref-dir",
     "ref-from",
     "refuse",
+    "remade",
     "stagger",
     "temperature",
     "tokens",
@@ -11712,7 +11715,7 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
         let (mut turns, mut new) = (vec![Asked::new(); users], Asked::new());
         // (a context of its own: its figures are this check's alone)
         let mut sched = Sched::new(&mut *s, k)
-            .in_context(crate::runtime::context::Context::new())
+            .in_context(crate::runtime::context::Context::telling())
             .host_tier(if tier { limit } else { 0 })
             .recording(true)
             .overlapping(true);
@@ -11747,7 +11750,8 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
                 // (and every block of a sliding group's pool, which holds a window for each of the step's sequences: a prompt longer than the window in every slot at once)
                 let wide: Vec<(u64, Vec<u32>, usize)> = (0..k).map(|j| (scope + 97, text(64, (50 + t * k + j) as u32), 4)).collect();
                 ask(&mut sched, &wide, 0, plain)?;
-                (sched.stats.pass_tokens, sched.stats.pass_ns) = (1000, 1_000_000_000);
+                // (prompts priced at a token an hour: every copy back pays, however busy the computer is; what is priced how is `priced`'s check)
+                (sched.stats.pass_tokens, sched.stats.pass_ns) = (1, 3_600_000_000_000);
                 match how {
                     Tier::WrongKeys(g) if t + 1 == TURNS => crate::dynamic::spoil_copy_back(g),
                     Tier::WrongStates if t == 2 => crate::dynamic::fail_copy_back(crate::dynamic::Fault::SpoiledStates),
@@ -13132,6 +13136,9 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
     if a.has("kv-host") {
         return keep_host_check(a);
     }
+    if a.has("poor-rate") {
+        return priced::poor_rate_mends(a);
+    }
     let case = a.need(1, "CASE")?;
     let level = a.flag("level").unwrap_or("penguin");
     let (mut e, routers): (Dyn, Option<Routers>) = match a.flag("dir") {
@@ -13950,7 +13957,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
     }
     let (r1, r2, p2, found, stored, returned) = {
         let lent: &mut dyn ModelStep = &mut *s;
-        let mut sched = Sched::new(lent, 2).host_tier(1 << 30);
+        let mut sched = Sched::new(lent, 2).in_context(crate::runtime::context::Context::telling()).host_tier(1 << 30);
         if let (false, why) = sched.host_tier_state() {
             return err(format!("keepcheck {case} --kv-host: the host tier is off: {}", why.unwrap_or("not asked for")));
         }
@@ -13968,8 +13975,8 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             fails += 1;
             println!("FAIL {stored} blocks stored on the host, where the conversations asked for twice have {twice}: none was copied beside the steps");
         }
-        // (prompts priced at 1,000 tokens a second, as the scheduler's own test prices them: the copy back pays, whatever this GPU's rates)
-        (sched.stats.pass_tokens, sched.stats.pass_ns) = (1000, 1_000_000_000);
+        // (prompts priced at a token an hour: the copy back pays, whatever this GPU's rates and however busy the computer is)
+        (sched.stats.pass_tokens, sched.stats.pass_ns) = (1, 3_600_000_000_000);
         let p2: Vec<u32> = [&p[..], &r1[..], &toks(12, 9)[..]].concat();
         // (first asked twice with the copy back made to fail, before the bytes are copied and after: the request ends with the error, as a server ends it, and no
         // block the copy took is found by the name it was for, or the turn asked again would go on from another conversation's keys and values)
@@ -14591,6 +14598,9 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     if let Some(limit) = crate::kv_host::asked(a).map_err(|r| Error(r.what))? {
         return users_from_host(case, level, users, a.num("tokens", 20usize)?, a.has("kv12"), a.has("lookup"), limit);
+    }
+    if a.has("remade") {
+        return remade::graph_remade(case, level, a.num("tokens", 12usize)?);
     }
     if a.has("cut-back") {
         return written::users_cut_back(case, level, users);

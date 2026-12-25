@@ -917,11 +917,22 @@ pub struct Held {
     pub state_type: &'static str,
 }
 
+#[cfg(feature = "dev")]
+thread_local! {
+    /// A check's (`usercheck --remade`): this thread's next buffer of this many bytes or more is refused, once, as a GPU without the memory refuses it.
+    pub(crate) static REFUSE_NEXT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 impl Buf {
     /// `bytes` bytes of device memory in the context current on this thread.
     pub fn new(bytes: usize) -> Result<Buf> {
         // (a load a program watches is told, and stops here where it says so: src/load_watch.rs)
         crate::load_watch::gpu_alloc(bytes as u64)?;
+        #[cfg(feature = "dev")]
+        if REFUSE_NEXT.get().is_some_and(|least| bytes >= least) {
+            REFUSE_NEXT.set(None);
+            return Err(crate::ffi::Error::of(crate::ffi::Kind::OutOfMemory, format!("{bytes} bytes refused on purpose, as a full GPU refuses them")));
+        }
         let ctx = current_ctx()?;
         // (at least one byte is taken)
         let p = D::alloc(bytes)?;

@@ -8451,6 +8451,165 @@ fn up_says_in_the_engines_words_why_a_stage_did_not_load() {
     assert!(log.contains("STAGE_LAUNCH: Transport"), "{log}");
 }
 
+/// The release's program has no GPU kernels inside: the installer, or the first model, fetches the
+/// ones this computer's GPU takes into the user's cache. A stage starts without the user's
+/// environment, so it looked for them in the folder its daemon ran in, fetched them there again
+/// unseen, and did not load without a network. Now it is told where they are, and `up` fetches
+/// the ones that are not here yet, with the user's network settings and on the screen; no stage is
+/// given a token, a proxy or anything else of the user's (the names it has are all here).
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+fn a_stage_finds_the_kernels_a_default_installation_fetched() {
+    // (no wait below is for the disk: the state is in memory where this machine has it, and the
+    // program that stands for nvidia-smi is not, since a container's /dev/shm runs none)
+    let temp = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir_in("/tmp"))
+        .unwrap();
+    let programs = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let model = root.join("model");
+    fs::create_dir(&model).unwrap();
+    fs::write(model.join("config.json"), br#"{"num_hidden_layers":4}"#).unwrap();
+    fs::write(model.join("tokenizer.json"), b"{}").unwrap();
+    let header =
+        br#"{"model.embed_tokens.weight":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+    let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+    weights.extend(header);
+    weights.push(0);
+    fs::write(model.join("model.safetensors"), weights).unwrap();
+    fs::write(model.join("fixture-kernels"), "fixture-ada.fatbin").unwrap();
+    fs::write(root.join("lines"), "Fake GPU, 8.9, 16384, 8000, 580.0\n").unwrap();
+    let wrote = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"printf '#!/bin/sh\ncat "%s"\n' "$2" > "$1" && chmod 755 "$1""#)
+        .arg("sh")
+        .arg(programs.path().join("nvidia-smi"))
+        .arg(root.join("lines"))
+        .status()
+        .unwrap();
+    assert!(wrote.success());
+    let path = std::env::join_paths(
+        std::iter::once(programs.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    // `up` in an empty folder, by a user with a home of its own, until it is ready or ends: what
+    // it said. The folder is empty afterwards too.
+    let up = |home: &Path, more: &[(&str, &str)]| {
+        let (folder, log) = (home.join("folder"), home.join("up.log"));
+        fs::create_dir_all(&folder).unwrap();
+        let out = fs::File::create(&log).unwrap();
+        let mut command = Command::new(BIN);
+        for name in [
+            "GLYD_CACHE",
+            "XDG_CACHE_HOME",
+            "GLYD_BACKENDS",
+            "HF_HUB_OFFLINE",
+        ] {
+            command.env_remove(name);
+        }
+        let mut up = command
+            .current_dir(&folder)
+            .env("PATH", &path)
+            .env("HOME", home)
+            .env("HF_TOKEN", "hf_a_secret")
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .envs(more.iter().copied())
+            .env("STARLINGS_TEST_PORT_BASE", test_ports(40).to_string())
+            .arg("--state-dir")
+            .arg(home.join("s/state"))
+            .args(["up", "--model"])
+            .arg(&model)
+            .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"])
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !log_text(&log).contains("READY: open ")
+            && up.try_wait().unwrap().is_none()
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = Command::new("kill")
+            .args(["-INT", &up.id().to_string()])
+            .output();
+        let end = Instant::now() + Duration::from_secs(30);
+        while up.try_wait().unwrap().is_none() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = up.kill();
+        let _ = up.wait();
+        let left: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let said = log_text(&log);
+        assert!(left.is_empty(), "{left:?}: {said}");
+        said
+    };
+    let names = |file: PathBuf| -> Vec<String> {
+        let text = fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        let mut names: Vec<String> = text.lines().map(str::to_owned).collect();
+        // (macOS adds one of its own to some processes)
+        names.retain(|n| !n.starts_with("__CF"));
+        names.sort();
+        names
+    };
+    let kernels = |home: &Path| home.join(".cache/glyd/backends");
+
+    // The kernels are here, and nothing may be downloaded.
+    let home = root.join("installed");
+    fs::create_dir_all(kernels(&home)).unwrap();
+    fs::write(kernels(&home).join("fixture-ada.fatbin"), b"").unwrap();
+    let said = up(&home, &[("HF_HUB_OFFLINE", "1")]);
+    assert!(said.contains("READY: open "), "{said}");
+    assert_eq!(
+        names(kernels(&home).join("fixture-ada.given")),
+        [
+            "CUDA_DEVICE_ORDER",
+            "CUDA_VISIBLE_DEVICES",
+            "GLYD_CACHE",
+            "GLYD_OFFLINE"
+        ]
+    );
+    // (a Mac's kernels are in the program)
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    // They are not: `up` fetches them, with the user's proxy and without the token.
+    let needs = ("COMPUTE_FIXTURE_KERNELS", "fixture-ada.fatbin");
+    let home = root.join("fetches");
+    let said = up(&home, &[needs]);
+    assert!(said.contains("READY: open "), "{said}");
+    assert!(
+        said.contains("Fetching this GPU's kernels: fixture-ada.fatbin"),
+        "{said}"
+    );
+    let fetched_with = names(kernels(&home).join("fixture-ada.fatbin"));
+    assert!(
+        fetched_with.iter().any(|n| n == "HTTPS_PROXY"),
+        "{fetched_with:?}"
+    );
+    assert!(
+        !fetched_with.iter().any(|n| n == "HF_TOKEN"),
+        "{fetched_with:?}"
+    );
+    // They are not, and may not be downloaded: both the reason and the stage's words are said.
+    let said = up(&root.join("offline"), &[needs, ("HF_HUB_OFFLINE", "1")]);
+    assert!(!said.contains("READY: open "), "{said}");
+    assert!(
+        said.contains("could not be fetched: nothing is downloaded offline"),
+        "{said}"
+    );
+    assert!(
+        said.contains("did not load (step=prepare error=\"the kernels "),
+        "{said}"
+    );
+}
+
 /// #200: `up --machines 3` and two `join`s with the real engine, as three processes on loopback
 /// (one GPU stands for three machines: each process's nvidia-smi gives the sizes at which the
 /// engine's planner cuts the model in three, found here with `fit --machine`). The plan's stages
