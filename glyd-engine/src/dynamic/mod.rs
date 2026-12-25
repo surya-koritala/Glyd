@@ -64,7 +64,7 @@ pub use rows::size_by_free_memory;
 pub(crate) use rows::Hold;
 #[cfg(test)]
 pub(crate) use rows::BATCH_PREFILL_ASKED;
-#[cfg(test)]
+#[cfg(all(test, feature = "dev"))]
 pub(crate) use rows::BLOCK_ROWS;
 pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{
