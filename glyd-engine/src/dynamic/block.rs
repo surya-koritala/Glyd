@@ -263,7 +263,8 @@ pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
 }
 
 /// The model `d`'s taps for a block drafter of its own checkpoint: the residual after each of the layers `targets`, the k-th in its place of Blk
-/// (`Op::Tap`). A layer whose last operation leaves its output to be added by the next layer's first, or a model whose passes use Blk, is refused.
+/// (`Op::Tap`). Where a layer leaves its output for the next layer's first operation to add, the tap comes after that add. A layer whose output is added in
+/// neither place, or a model whose passes use Blk, is refused.
 pub fn taps(d: &mut ModelDesc, targets: &[usize]) -> Result<()> {
     let (family, of, layers) = (d.family, targets.len(), d.layers.len());
     if d.width(Slot::Blk) > 0 || d.width(Slot::S) > 0 {
@@ -274,18 +275,20 @@ pub fn taps(d: &mut ModelDesc, targets: &[usize]) -> Result<()> {
         super::head::norm_rows(d);
     }
     for (at, &l) in targets.iter().enumerate() {
-        let ops = d.layers.get_mut(l).ok_or_else(|| Error(format!("{family}: {WHAT} reads its layer {l}, and it has {layers}")))?;
+        let ops = d.layers.get(l).ok_or_else(|| Error(format!("{family}: {WHAT} reads its layer {l}, and it has {layers}")))?;
         let adds = |op: &Op| matches!(op, Op::NormAdd { .. } | Op::AddNorm { .. } | Op::Add { .. } | Op::GatedResidual { .. });
         let whole = match &ops[..] {
             [.., Op::Tap { .. }] => true,
-            [.., a, Op::RmsNorm { x: Slot::X, y: Slot::H, .. }] => adds(a),
-            [.., a] => adds(a),
+            [.., a, Op::RmsNorm { x: Slot::X, y: Slot::H, .. }] | [.., a] => adds(a),
             [] => false,
         };
-        if !whole {
-            return err(format!("{family}: layer {l}'s last operation leaves its output off the residual, which {WHAT} reads after it"));
-        }
-        ops.push(Op::Tap { at, of });
+        // (the layer whose list takes the tap, and its place there)
+        let (list, place) = match d.layers.get(l + 1).and_then(|next| next.first()) {
+            _ if whole => (l, ops.len()),
+            Some(Op::NormAdd { .. } | Op::Add { .. }) => (l + 1, 1),
+            _ => return err(format!("{family}: layer {l}'s output is not on the residual where {WHAT} reads it, after the layer or the next one's first add")),
+        };
+        d.layers[list].insert(place, Op::Tap { at, of });
     }
     d.widths[Slot::Blk as usize] = of * d.hidden;
     Ok(())
@@ -391,5 +394,45 @@ impl Dyn {
             }
         }
         Ok(out[..k].to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Op;
+
+    /// Every release's config the dense lowering takes, a tap after each of its layers: the residual there holds what the layer's two blocks and all before
+    /// them wrote, whether the layer adds its last output itself or leaves it to the next one's first operation, and nothing of a later block.
+    #[test]
+    fn a_tap_reads_the_residual_after_its_layer() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers");
+        let mut seen = Vec::new();
+        for f in std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "json")) {
+            let name = f.file_stem().unwrap().to_string_lossy().into_owned();
+            let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            let Some(c) = h["config"].as_str().and_then(|c| serde_json::from_str(c).ok()) else { continue };
+            let Ok(kinds) = crate::runtime::describe::describe(&c) else { continue };
+            let Ok(mut d) = super::super::lower::dense(&kinds, Vec::new(), 4096) else { continue };
+            let layers = d.layers.len();
+            if kinds.desc.blocks.len() != 2 * layers || super::taps(&mut d, &(0..layers).collect::<Vec<_>>()).is_err() {
+                continue;
+            }
+            let (mut added, mut taps) = (0, 0);
+            for op in d.layers.iter().flatten() {
+                match op {
+                    Op::NormAdd { .. } | Op::AddNorm { .. } | Op::Add { .. } | Op::GatedResidual { .. } => added += 1,
+                    Op::Tap { at, of } => {
+                        assert_eq!((*at, *of, added), (taps, layers, 2 * (taps + 1)), "{name}");
+                        taps += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(taps, layers, "{name}");
+            seen.push(name);
+        }
+        for want in ["Muse-Glimmer-30B", "Nanbeige4.3-3B"] {
+            assert!(seen.iter().any(|s| s == want), "{want} is not among {seen:?}");
+        }
     }
 }
