@@ -714,9 +714,9 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     // (one layer of the model's 64, and the product of its front)
     assert!((lv.weights / 80..lv.weights / 50).contains(&h.weights), "{h:?} beside {}", lv.weights);
     let n = lv.needs(level, users, false, true, 0);
-    // (the whole contexts a plan's pools hold beside every user's states and the places)
+    // (the whole contexts a plan's pools hold beside every user's states and the places or the notes)
     let whole = |p: &LoadPlan, per: u64| {
-        let places = p.head.held().map_or(0, |h| h.places as u64 * h.place);
+        let places = p.head.held().map_or(0, |h| h.places as u64 * h.place) + p.notes;
         ((p.kv - places - users as u64 * n.per_user - n.once.at(ctx)) / (ctx as u64 * per)).min(users as u64)
     };
     let (mut seen, mut before) = ([0; 2], 0);
@@ -836,14 +836,18 @@ fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
     for users in ["1", "4", "16"] {
         let (g, p) = (load(&alone, "h100", &["--users", users]), load(&alone, "h100", &["--users", users, "--no-draft"]));
         assert_eq!((&g.head, g.guesses, p.guesses, g.work - p.work), (&Head::None, room, 0, room), "{users} users");
-        // (without guesses in the steps several users have notes beside their states, which take room of their own)
-        assert_eq!((g.users, g.context, g.kv), (p.users, p.context, p.kv - p.notes), "{users} users: the card has the room beside them");
-        assert_eq!((g.notes, p.notes > 0), (0, users != "1"), "{users} users");
+        // (several users have notes beside their states, which take room of their own: with guesses in the steps those of the guessed rows too, 16 rows a user in place of 9)
+        assert_eq!((g.users, g.context, g.kv - g.notes), (p.users, p.context, p.kv - p.notes), "{users} users: the card has the room beside them");
+        assert_eq!((g.notes * 9, p.notes > 0), (p.notes * 16, users != "1"), "{users} users");
         with.push(g.work);
-        // (its own draft head follows the sequences: a guess not kept is left with the place its states are in, so the plan has places and no room for a round. Never both)
+        // (its own draft head follows the sequences: a guess not kept is left with the place its states are in, or, where several sequences' rows are held beside their states, with the
+        // sequence's length, so the plan has places or the rows' room and no room for a round. Never both)
         let (h, p) = (load(&wren, "h100", &["--users", users]), load(&wren, "h100", &["--users", users, "--no-draft"]));
         let head = h.head.held().unwrap_or_else(|| panic!("{users} users: {}", h.text()));
-        assert_eq!((h.guesses, h.work, p.guesses, head.place), (0, p.work, 0, 153_944_064), "{users} users");
+        let (n, state) = (users.parse::<u64>().unwrap(), 153_944_064);
+        assert_eq!((h.guesses, h.work, p.guesses, head.place), (0, p.work, 0, if n == 1 { state } else { 0 }), "{users} users");
+        assert_eq!(h.notes, g.notes, "{users} users: the same rows held, whoever guesses: {head:?}");
+        assert!(h.notes < head.places as u64 * state / 2, "{users} users: the held rows take less than the places: {head:?}");
         assert!(head.places > 0 && h.gpu_total() <= h.free, "{users} users: {h:?}");
     }
     assert!(with.windows(2).all(|w| w[0] == w[1]), "one room, whatever the users: {with:?}");

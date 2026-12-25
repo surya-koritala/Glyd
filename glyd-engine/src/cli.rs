@@ -3590,7 +3590,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         e.make_guess_room().map_err(oom)?;
     }
     if let Some(h) = head {
-        e.take_places(h.places);
+        e.take_guesses(h.places, plan.notes > 0);
         e.say_drafter("with the model's own draft head".to_string(), h.guesses);
     } else if draft.is_none() {
         if let Head::Left(why) = &plan.head {
