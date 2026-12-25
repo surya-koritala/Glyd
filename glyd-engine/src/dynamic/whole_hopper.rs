@@ -18,10 +18,16 @@ fn code((cc, _, name): Gpu) -> i64 {
     gpu_code(cc, name)
 }
 
-const PARTS: [Part; 10] = [
+const PARTS: [Part; 12] = [
     Part { name: "the products of 1 to 16 rows by a shared tile", takes: |(cc, sms, _)| crate::skinny::first_measured(cc, sms), also: &[] },
     Part { name: "the products of a step's 17 to 64 rows, and of a prompt's many", takes: |(cc, sms, _)| crate::dense_hopper::measured(cc, sms), also: &[] },
     Part { name: "the experts' products of many rows", takes: |g| crate::experts_hopper::rows_of(code(g), g.1.into()).is_some(), also: &[] },
+    Part {
+        name: "a layer's gated experts in one launch",
+        takes: |g| crate::experts_core::pairs_an_expert(code(g), g.1.into()).is_some(),
+        also: &["NVIDIA L4", "NVIDIA GeForce RTX 4080 SUPER", "NVIDIA L40S"],
+    },
+    Part { name: "a draft head's passes behind the step", takes: |g| super::follow::behind_on(code(g), g.1.into()), also: &[] },
     Part { name: "the mix by parts", takes: |(cc, sms, _)| crate::mix_parts::rows_of(cc, sms) > 0, also: &[] },
     Part { name: "a prompt's scan by chunks", takes: |(cc, sms, _)| mamba2::beside_on(cc, sms), also: &[] },
     Part {
