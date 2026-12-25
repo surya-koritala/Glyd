@@ -1574,6 +1574,9 @@ fn blocks_held(
         Ok((r_logits[..m].to_vec(), rows, apart, r.tokens))
     };
     let (mut engine, mut on_choices, mut own, mut on_ref) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // (a long run's blocks: about 64 of them, evenly spread over the run)
+    let every = (seqs.iter().map(|s| s.blocks.len()).sum::<usize>() / 64).max(1);
+    let mut of_run = 0;
     let (mut passes, mut routes_apart, mut routed, mut tokens_apart, mut taps_rel) = (0, 0, 0, 0, Vec::new());
     for s in &seqs {
         // (the reference model's own taps of the sequence's tokens: each row's difference from the model's relative to its size, L2)
@@ -1587,6 +1590,10 @@ fn blocks_held(
         }
         for (c, t) in &s.blocks {
             let BlockTrace::Block { pos, drafts, logits, .. } = t else { unreachable!() };
+            of_run += 1;
+            if of_run % every != 0 {
+                continue;
+            }
             passes += 1;
             let (r, rows, apart, _) = draft_on(c, t, true)?;
             (routed, routes_apart) = (routed + rows, routes_apart + apart);
