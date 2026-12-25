@@ -3279,42 +3279,48 @@ __device__ __forceinline__ Share share_of(const AttnParams& P, int b, int split)
 }
 constexpr float NONE = -3.4028234663852886e38f;  // the running maximum before a first token (a page with no token of a sequence's leaves its state as it is: -infinity less itself is no number)
 
-// The partials of a (sequence, kv head) merged for query head `head`, 128 of its DO channels at a time: a lane 4 channels (a sequence of no tokens gives zeros). The partials' reads are L2's (another
-// CTA's, or another kernel's), so they are made in as few waits as there are: the partials' maxima and sums a lane a partial (32 at a time) and the max by shuffles (a max does not depend on its order),
-// then the weights and the sums in the partials' order, with the vectors of 16 partials in flight.
+// The partials of a (sequence, kv head) merged for 128 channels (`part`) of query head `head`, a lane 4 of them (a sequence of no tokens gives zeros). The partials' reads are L2's (another
+// CTA's, or another kernel's), so they are made in as few waits as there are: the first 32 partials' maxima and sums, a lane a partial, and the vectors of the first 16 at once, then 16 at a
+// time; the max by shuffles (a max does not depend on its order), the sums in the partials' order.
 template <int DO>
-__device__ __forceinline__ void merge_head(const float* __restrict__ mlp, const float* __restrict__ wop, __nv_bfloat16* __restrict__ op, int G, int head, int nparts, int lane) {
-#pragma unroll 1
-    for (int part = 0; part < DO / D; part++) {
-        float M = -INFINITY;
-        for (int c = 0; c < nparts; c += 32)
-            if (c + lane < nparts) M = fmaxf(M, __ldcg(mlp + ((c + lane) * G + head) * 2));
+__device__ __forceinline__ void merge_part(const float* __restrict__ mlp, const float* __restrict__ wop, __nv_bfloat16* __restrict__ op, int G, int head, int part, int nparts, int lane) {
+    const float2* mls = reinterpret_cast<const float2*>(mlp) + head;
+    const float4* vs = reinterpret_cast<const float4*>(wop + (size_t)head * DO + part * D + lane * 4);
+    const auto state = [&](int c) { return c < nparts ? __ldcg(mls + c * G) : make_float2(-INFINITY, 0.f); };
+    float4 v[16];
+    const auto vectors = [&](int c) {
 #pragma unroll
-        for (int o = 16; o; o >>= 1) M = fmaxf(M, __shfl_xor_sync(FULLM, M, o));
-        float L = 0.f, a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-        if (M != -INFINITY) {
-            for (int c = 0; c < nparts; c += 32) {
-                const int n = min(32, nparts - c);
-                float2 ml = make_float2(-INFINITY, 0.f);
-                if (lane < n) ml = __ldcg(reinterpret_cast<const float2*>(mlp + ((c + lane) * G + head) * 2));
-                const float wl = ex2(ml.x - M), ll = ml.y;  // (lane j: partial c + j's weight and sum)
-#pragma unroll 16
-                for (int j = 0; j < n; j++) {
-                    const float w = __shfl_sync(FULLM, wl, j);
-                    L += w * __shfl_sync(FULLM, ll, j);
-                    const float4 v = __ldcg(reinterpret_cast<const float4*>(wop + ((size_t)(c + j) * G + head) * DO + part * D + lane * 4));
-                    a0 += w * v.x;
-                    a1 += w * v.y;
-                    a2 += w * v.z;
-                    a3 += w * v.w;
-                }
+        for (int j = 0; j < 16; j++)
+            if (c + j < nparts) v[j] = __ldcg(vs + (size_t)(c + j) * (G * (DO / 4)));
+    };
+    float2 ml = state(lane);
+    vectors(0);
+    float M = ml.x;
+    for (int c = 32; c < nparts; c += 32) M = fmaxf(M, state(c + lane).x);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) M = fmaxf(M, __shfl_xor_sync(FULLM, M, o));
+    float L = 0.f, a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    if (M != -INFINITY) {
+        for (int c = 0; c < nparts; c += 16) {
+            if (c) vectors(c);
+            if (c && c % 32 == 0) ml = state(c + lane);
+            const float wl = ex2(ml.x - M);  // (lane j: partial c / 32 * 32 + j's weight and sum)
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                if (c + j >= nparts) break;
+                const float w = __shfl_sync(FULLM, wl, c % 32 + j);
+                L += w * __shfl_sync(FULLM, ml.y, c % 32 + j);
+                a0 += w * v[j].x;
+                a1 += w * v[j].y;
+                a2 += w * v[j].z;
+                a3 += w * v[j].w;
             }
         }
-        const float inv = L > 0.f ? 1.f / L : 0.f;
-        __nv_bfloat16* p = op + (int64_t)head * DO + part * D + lane * 4;
-        *reinterpret_cast<__nv_bfloat162*>(p) = __floats2bfloat162_rn(a0 * inv, a1 * inv);
-        *reinterpret_cast<__nv_bfloat162*>(p + 2) = __floats2bfloat162_rn(a2 * inv, a3 * inv);
     }
+    const float inv = L > 0.f ? 1.f / L : 0.f;
+    __nv_bfloat16* p = op + (int64_t)head * DO + part * D + lane * 4;
+    *reinterpret_cast<__nv_bfloat162*>(p) = __floats2bfloat162_rn(a0 * inv, a1 * inv);
+    *reinterpret_cast<__nv_bfloat162*>(p + 2) = __floats2bfloat162_rn(a2 * inv, a3 * inv);
 }
 
 struct Buf {  // a page's raw reads
@@ -3331,29 +3337,53 @@ __device__ __forceinline__ void load_buf(Buf& c, const AttnParams& P, int64_t ta
     c.pg = reinterpret_cast<const uint32_t*>(page + 16 * P.HP);
 }
 
-// A page of a bf16 cache (AttnParams kc, vc; `blk` the page's block where there is a table): the words of the page's tokens g and g + 8, of the warp's head h and half hf, that a lane's
-// fragments take, keys and values alike (words 8 i + q and 8 i + 4 + q of the half's 128 channels). kw is the scores' A fragments as decode_tile<0> gives them; vw holds the values'
-// words in the same places, each an 8 x 8 block of tokens by channels that one transpose makes V^T's fragment (decode_tile<1>'s). Every word is read at once, the tokens outside
-// the ones attended to as well (their places are in the page's block, or the ring, all the same): their scores are masked and their values zeroed after, as the pages' are.
+__device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) { ldmatrix_x4(r, (uint32_t)__cvta_generic_to_shared(p)); }
+__device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    glyd_ldsm4t(r, (uint32_t)__cvta_generic_to_shared(p));
+#else
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((uint32_t)__cvta_generic_to_shared(p)));
+#endif
+}
+
+// A page of a bf16 cache (AttnParams kc, vc; `blk` the page's block where there is a table), of the warp's head h and half hf: a lane 8 channels of token 2 j + lane / 16, 16 bytes a load, so
+// that a warp's load is two tokens' 256 bytes. Keys and values go through the warp's tile of shared memory one after the other (`tile_put`), from which ldmatrix gives the fragments
+// (`tile_frag`): K's as they are (the scores' A fragments as decode_tile<0> gives them), V's transposed (decode_tile<1>'s). Every row is read, the tokens outside the ones attended to as well
+// (their places are in the page's block, or the ring, all the same): their scores are masked and their values zeroed after, as the pages' are.
+constexpr int TROW = D + 8;  // a tile's row, bf16s: rows 16 bytes apart in the banks
 template <int DO>
-__device__ __forceinline__ void bf16_words(const AttnParams& P, int64_t blk, int pg, int h, int hf, int g, int q, uint4 (&kw)[8], uint4 (&vw)[8]) {
-    const int64_t t0 = 16 * (int64_t)pg + g;
-    const int64_t p0 = P.bt ? blk * 16 + g : t0 % P.cap, p1 = P.bt ? blk * 16 + g + 8 : (t0 + 8) % P.cap;
-    const int64_t at = (int64_t)h * DO + hf * D;
-    const uint32_t* k0 = reinterpret_cast<const uint32_t*>(P.kc + p0 * P.H * DO + at);
-    const uint32_t* k1 = reinterpret_cast<const uint32_t*>(P.kc + p1 * P.H * DO + at);
-    const uint32_t* v0 = reinterpret_cast<const uint32_t*>(P.vc + p0 * P.H * DO + at);
-    const uint32_t* v1 = reinterpret_cast<const uint32_t*>(P.vc + p1 * P.H * DO + at);
+__device__ __forceinline__ void bf16_rows(const AttnParams& P, int64_t blk, int pg, int h, int hf, int lane, uint4 (&kr)[8], uint4 (&vr)[8]) {
+    const int64_t at = (int64_t)h * DO + hf * D + 8 * (lane & 15);
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const int t = 2 * j + (lane >> 4);
+        const int64_t p = P.bt ? blk * 16 + t : (16 * (int64_t)pg + t) % P.cap;
+        kr[j] = __ldg(reinterpret_cast<const uint4*>(P.kc + p * P.H * DO + at));
+        vr[j] = __ldg(reinterpret_cast<const uint4*>(P.vc + p * P.H * DO + at));
+    }
+}
+__device__ __forceinline__ void tile_put(__nv_bfloat16* tile, const uint4 (&x)[8], int lane) {
+#pragma unroll
+    for (int j = 0; j < 8; j++) *reinterpret_cast<uint4*>(tile + (2 * j + (lane >> 4)) * TROW + 8 * (lane & 15)) = x[j];
+    __syncwarp();
+}
+template <bool TRANS>
+__device__ __forceinline__ void tile_frag(const __nv_bfloat16* tile, int lane, uint4 (&f)[8]) {
+    const __nv_bfloat16* row = tile + (lane & 15) * TROW + 8 * (lane >> 4);  // (matrices 0 and 1: tokens 0-7 and 8-15 of channels 16 i on; 2 and 3 of channels 16 i + 8 on)
 #pragma unroll
     for (int i = 0; i < 8; i++) {
-        kw[i] = make_uint4(__ldg(k0 + 8 * i + q), __ldg(k1 + 8 * i + q), __ldg(k0 + 8 * i + 4 + q), __ldg(k1 + 8 * i + 4 + q));
-        vw[i] = make_uint4(__ldg(v0 + 8 * i + q), __ldg(v0 + 8 * i + 4 + q), __ldg(v1 + 8 * i + q), __ldg(v1 + 8 * i + 4 + q));
+        uint32_t x[4];
+        if constexpr (TRANS)
+            ldsm4t(x, row + 16 * i);
+        else
+            ldsm4(x, row + 16 * i);
+        f[i] = TRANS ? make_uint4(x[0], x[2], x[1], x[3]) : make_uint4(x[0], x[1], x[2], x[3]);  // (V^T's fragments hold tokens 0-7 in .x and .y, K's in .x and .z)
     }
 }
 
 // PIPE: the next page's loads are issued before the page in hand is computed (two pages of raw data a warp in registers). FUSE: the last CTA of a (sequence, kv head) to write its partial merges
 // them all (the arithmetic of combine_kernel, which a launch of its own does otherwise). HALVES 2 and 4: a head of 256 or 512 channels, a page two or four warps' (AttnParams).
-// BF16: the keys and values in a bf16 cache (kc, vc) in place of the pages: an instance of its own, with no page decode in it, that reads a page's words at once (bf16_words) and its next
+// BF16: the keys and values in a bf16 cache (kc, vc) in place of the pages: an instance of its own, with no page decode in it, that reads a page's rows at once (bf16_rows) and its next
 // page's block a page ahead; the same fragments, so the same arithmetic and bits as the pages'.
 // The grid is (H, B, splits): a call's CTAs are dispatched split by split, so those of the first splits (the ones that have pages, where a sequence is short) start before the ones past
 // their sequence's plan, which return at once.
@@ -3368,9 +3398,15 @@ __device__ __forceinline__ void attn_body(const AttnParams P) {
     const int R = P.led ? P.led[b] : 1;                // the sequences this CTA takes: b and those after it
     if (R == 0) return;
     const Share own = share_of(P, b, split);
+    __shared__ Share s_sh[8 * NB];  // (several sequences: each one's share, a thread one)
+    if (R > 1) {
+        if (threadIdx.x < R) s_sh[threadIdx.x] = share_of(P, b + threadIdx.x, split);
+        __syncthreads();
+    }
+    const auto share = [&](int r) { return R > 1 ? s_sh[r] : own; };
     int sb = own.sb, p0 = own.p0, p1 = own.p1, len_all = own.len, fst_all = own.fst;  // of all the CTA's sequences together
     for (int r = 1; r < R; r++) {
-        const Share x = share_of(P, b + r, split);
+        const Share x = share(r);
         sb = max(sb, x.sb);
         if (x.p0 < x.p1) {  // (a share of no pages begins and ends nowhere)
             const bool some = p0 < p1;
@@ -3390,7 +3426,7 @@ __device__ __forceinline__ void attn_body(const AttnParams P) {
 #pragma unroll
         for (int j = 0; j < 2; j++) {
             const int c = 8 * m + 2 * q + j;
-            const Share x = R > 1 && c < C ? share_of(P, b + c / G, split) : own;
+            const Share x = c < C ? share(c / G) : own;
             lens[m][j] = min(x.len, 16 * x.p1);
             fsts[m][j] = max(x.fst, 16 * x.p0);
         }
@@ -3425,6 +3461,10 @@ __device__ __forceinline__ void attn_body(const AttnParams P) {
         for (int i = 0; i < 8; i++) o[m][i][0] = o[m][i][1] = o[m][i][2] = o[m][i][3] = 0.f;
     }
 
+    __shared__ __align__(16) float s_o[NW][8 * NB][D];  // (the partials' outputs, after the page loop)
+    __shared__ __align__(16) __nv_bfloat16 s_kv[BF16 && NB == 1 ? NW : 1][16][TROW];
+    __nv_bfloat16* tile = NB == 1 ? &s_kv[BF16 && NB == 1 ? warp : 0][0][0] : reinterpret_cast<__nv_bfloat16*>(&s_o[warp][0][0]);  // (16 columns: a warp's own part of s_o holds a tile and is free until the loop has ended)
+    static_assert(NB == 1 || sizeof(float) * 8 * NB * D >= sizeof(__nv_bfloat16) * 16 * TROW);
     Buf cur, nxt;  // the page in hand, and (PIPE) the next one
     int pg = p0 + pw;
     [[maybe_unused]] int par = 0;  // (HALVES 2: the scores' buffer of this page, one of two in turn)
@@ -3441,7 +3481,9 @@ __device__ __forceinline__ void attn_body(const AttnParams P) {
         if constexpr (BF16) {
             // (the next page's block read first, for the next turn: the page's words then wait on no table read)
             const int64_t nblk = P.bt && pg + NP < p1 ? (int64_t)__ldg(P.bt + tab(pg + NP) + pg + NP) : 0;
-            bf16_words<DO>(P, blk, pg, h, hf, g, q, f, vw);
+            bf16_rows<DO>(P, blk, pg, h, hf, lane, f, vw);
+            tile_put(tile, f, lane);
+            tile_frag<false>(tile, lane, f);
             blk = nblk;
         } else {
             if constexpr (PIPE) {
@@ -3530,8 +3572,9 @@ __device__ __forceinline__ void attn_body(const AttnParams P) {
         if constexpr (BF16) {
             // V^T's fragments: f[i].x channel 16 i + g of tokens 2 q, 2 q + 1 (the first in the low half), the transpose of the block of tokens 0-7 by channels 16 i .. 16 i + 7
             // whose row g, channels 2 q and 2 q + 1, the lane holds; .y channels 8 on; .z, .w tokens 8 on
-#pragma unroll
-            for (int i = 0; i < 8; i++) f[i] = make_uint4(transpose8x8(vw[i].x), transpose8x8(vw[i].y), transpose8x8(vw[i].z), transpose8x8(vw[i].w));
+            __syncwarp();
+            tile_put(tile, vw, lane);
+            tile_frag<true>(tile, lane, f);
         } else {
             decode_tile<1>(cur.vr, vb, cur.hd, cur.pg, P.ent, P.nc, P.A, P.raw, hp, lane, f);
         }
@@ -3557,7 +3600,7 @@ __device__ __forceinline__ void attn_body(const AttnParams P) {
     // the sums over the lanes of the same q (the other tokens)
     // the warps' states into shared memory (a warp's lanes of the same q hold the same max and sum: columns 2q and 2q + 1; the output's channels 16 i + g, 16 i + 8 + g of those columns, of its half)
     __shared__ float s_ml[NW][8 * NB][2];
-    __shared__ float s_o[NW][8 * NB][D];
+    __syncwarp();
 #pragma unroll
     for (int m = 0; m < NB; m++)
 #pragma unroll
@@ -3572,37 +3615,34 @@ __device__ __forceinline__ void attn_body(const AttnParams P) {
             for (int i = 0; i < 8; i++) s_o[warp][c][16 * i + g] = o[m][i][j], s_o[warp][c][16 * i + 8 + g] = o[m][i][2 + j];
         }
     __syncthreads();
-    // the CTA's partial: a thread a channel (DO / D of them, D the CTA's threads), a head at a time, over its pages' places in order (a pair's two warps hold the same max and sum); a CTA of no pages
-    // has the max -infinity, the sum 0 and the output 0
-    for (int head = 0; head < C; head++) {
+    // the CTA's partial, 128 channels of a column a warp at a time, a lane 4 of them (one wide store: a thread a channel took four times as many), over its pages' places in order (a pair's two
+    // warps hold the same max and sum); a CTA of no pages has the max -infinity, the sum 0 and the output 0
+    for (int it = warp; it < C * HALVES; it += NW) {
+        const int head = it / HALVES, half = it % HALVES;
         const size_t pidx = ((size_t)((b + head / G) * P.H + h) * P.splits + split) * G + head % G;
-        const Share x = R > 1 ? share_of(P, b + head / G, split) : own;
+        const Share x = share(head / G);
         if (split >= x.sb) continue;
         const int turn = x.p0 < x.p1 ? (x.p0 - p0) % NP : 0;  // (a sequence's pages begin at its own first one: its place w among them is the CTA's w + turn; p0 is the least of them)
-        const auto at = [&](int w) { return (w + turn) % NP * HALVES; };
         float M = s_ml[0][head][0];
 #pragma unroll
         for (int w = 1; w < NP; w++) M = fmaxf(M, s_ml[w * HALVES][head][0]);
         if (M == NONE) M = -INFINITY;
+        float L = 0.f, a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        if (M != -INFINITY) {
 #pragma unroll
-        for (int c = threadIdx.x; c < DO; c += NW * 32) {
-            const int half = c / D, ch = c % D;
-            float L = 0.f, O = 0.f;
-            if (M != -INFINITY) {
-#pragma unroll
-                for (int w = 0; w < NP; w++) {
-                    const int k = at(w);
-                    const float sc = ex2(s_ml[k][head][0] - M);
-                    L += sc * s_ml[k][head][1];
-                    O += sc * s_o[k + half][head][ch];
-                }
-            }
-            P.ws_o[pidx * DO + c] = O;
-            if (c == 0) {
-                P.ws_ml[pidx * 2] = M;
-                P.ws_ml[pidx * 2 + 1] = L;
+            for (int w = 0; w < NP; w++) {
+                const int k = (w + turn) % NP * HALVES;
+                const float sc = ex2(s_ml[k][head][0] - M);
+                const float4 v = *reinterpret_cast<const float4*>(&s_o[k + half][head][4 * lane]);
+                L += sc * s_ml[k][head][1];
+                a0 += sc * v.x;
+                a1 += sc * v.y;
+                a2 += sc * v.z;
+                a3 += sc * v.w;
             }
         }
+        *reinterpret_cast<float4*>(P.ws_o + pidx * DO + half * D + 4 * lane) = make_float4(a0, a1, a2, a3);
+        if (half == 0 && lane == 0) *reinterpret_cast<float2*>(P.ws_ml + pidx * 2) = make_float2(M, L);
     }
     if constexpr (FUSE) {
         __shared__ unsigned s_last;
@@ -3613,10 +3653,10 @@ __device__ __forceinline__ void attn_body(const AttnParams P) {
         if (!s_last) return;
         __threadfence();
         const size_t bh = (size_t)b * P.H + h;
-        for (int c = warp; c < C; c += NW) {
+        for (int it = warp; it < C * HALVES; it += NW) {
+            const int c = it / HALVES;
             const size_t rh = bh + (size_t)(c / G) * P.H;
-            const int parts = R > 1 ? share_of(P, b + c / G, split).sb : sb;
-            merge_head<DO>(P.ws_ml + rh * P.splits * G * 2, P.ws_o + rh * P.splits * G * DO, P.out + (int64_t)(b + c / G) * P.out_stride + (int64_t)h * G * DO, G, c % G, parts, lane);
+            merge_part<DO>(P.ws_ml + rh * P.splits * G * 2, P.ws_o + rh * P.splits * G * DO, P.out + (int64_t)(b + c / G) * P.out_stride + (int64_t)h * G * DO, G, c % G, it % HALVES, share(c / G).sb, lane);
         }
         if (threadIdx.x == 0) P.cnt[bh] = 0;  // (zero for the next call)
     }
@@ -3627,16 +3667,22 @@ __global__ void __launch_bounds__(NW * 32, 1) attn_kernel(const AttnParams P) {
     attn_body<PIPE, FUSE, HALVES, BF16>(P);
 }
 
-// the partials of a (sequence, kv head) merged: one warp a query head, a lane DO / 32 channels; a sequence of no tokens gives zeros
+// the partials of a (sequence, kv head) merged: 128 channels of a query head a warp at a time; a sequence of no tokens gives zeros
 template <int DO>
-__global__ void __launch_bounds__(256) combine_kernel(const float* __restrict__ ml, const float* __restrict__ wo, __nv_bfloat16* __restrict__ out, int64_t out_stride, int H, int G, int splits, int ppc_min,
-                                                      int pfloor, const int32_t* __restrict__ slen, const int32_t* __restrict__ first) {
-    const int bh = blockIdx.x, head = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (head >= G) return;
+__device__ __forceinline__ void combine_body(const float* __restrict__ ml, const float* __restrict__ wo, __nv_bfloat16* __restrict__ out, int64_t out_stride, int H, int G, int splits, int ppc_min,
+                                             int pfloor, const int32_t* __restrict__ slen, const int32_t* __restrict__ first) {
+    const int bh = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (warp >= G * (DO / D)) return;
     const int b = bh / H, h = bh % H;
     const int len = slen[b], fst = first_of(first, b, len);
     const int nparts = plan_splits(fst < len ? ((len + 15) >> 4) - (fst >> 4) : 0, splits, ppc_min, pfloor);  // (the partials the sequence's CTAs wrote: the attention kernel's plan)
-    merge_head<DO>(ml + (size_t)bh * splits * G * 2, wo + (size_t)bh * splits * G * DO, out + (int64_t)b * out_stride + (int64_t)h * G * DO, G, head, nparts, lane);
+    for (int it = warp; it < G * (DO / D); it += 8)
+        merge_part<DO>(ml + (size_t)bh * splits * G * 2, wo + (size_t)bh * splits * G * DO, out + (int64_t)b * out_stride + (int64_t)h * G * DO, G, it / (DO / D), it % (DO / D), nparts, lane);
+}
+template <int DO>
+__global__ void __launch_bounds__(256) combine_kernel(const float* __restrict__ ml, const float* __restrict__ wo, __nv_bfloat16* __restrict__ out, int64_t out_stride, int H, int G, int splits, int ppc_min,
+                                                      int pfloor, const int32_t* __restrict__ slen, const int32_t* __restrict__ first) {
+    combine_body<DO>(ml, wo, out, out_stride, H, G, splits, ppc_min, pfloor, slen, first);
 }
 
 // ---- prompt attention over the pages ----------------------------------------------------------------------------------------------
@@ -3687,15 +3733,6 @@ struct PrefillParams {
     float icap;   // scale / cap (cap 0: none)
     float capl2;  // cap * log2(e)
 };
-
-__device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) { ldmatrix_x4(r, (uint32_t)__cvta_generic_to_shared(p)); }
-__device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
-#if defined(__HIP_PLATFORM_AMD__)
-    glyd_ldsm4t(r, (uint32_t)__cvta_generic_to_shared(p));
-#else
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((uint32_t)__cvta_generic_to_shared(p)));
-#endif
-}
 
 // A score of a tile: its dot product (bf16 where asked), scaled and capped, in log2 units; -infinity where the key is not the row's.
 __device__ __forceinline__ float pf_score(const PrefillParams& P, float x, bool in) {

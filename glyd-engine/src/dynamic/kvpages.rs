@@ -457,7 +457,7 @@ impl Dyn {
         self.dcalls.set(self.dcalls.get() + 1);
         let splits = self.ldec.as_ref().map_or(lx.splits, |d| d.splits_of(rp.shape.window));
         if lead && super::attn::joins_rows() {
-            let joined = crate::fold::Joined { led: lx.led[rp.kind].ptr + at, tiles: crate::fold::joined_room(rp.g).0 };
+            let joined = crate::fold::Joined { led: lx.led[rp.kind].ptr + at, tiles: self.joined_tiles(rp.parts, rp.g) };
             let tables = (tab.0, tab.1 as i64, lx.lens[rp.kind].ptr + at, lx.first[rp.kind].ptr + at, rp.shape.round);
             let (pages, ws) = ((rp.pool.ptr, rp.kbase.ptr, rp.vbase.ptr), (lx.ws.ptr, lx.ws.bytes));
             if crate::fold::kv_decode(

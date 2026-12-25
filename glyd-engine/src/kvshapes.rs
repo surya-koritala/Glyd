@@ -1484,29 +1484,35 @@ mod tests {
         assert_eq!((rounding_allowed(50), rounding_allowed(100), rounding_allowed(4096)), (1, 1, 40));
     }
 
-    /// An index proof on paper, which runs no kernel (the kernel's own values are what `kvshapes` holds on a GPU): the two closures below are this test's, so a
-    /// change to the kernel cannot fail it. The bf16 decode's values (gpu/glyd_gpu_kernels.h `bf16_words`, then `transpose8x8` in attn_kernel): a lane reads words 8 i + q and 8 i + 4 + q of the page's tokens g and g + 8, as
-    /// it reads the keys, and one 8 x 8 transpose (movmatrix .trans: lane l holds row l / 4, columns 2 (l % 4) and the next, the first in the low half, before and after) makes each
-    /// of V^T's fragments, which the kernel read a value at a time before: f[i].x channel 16 i + g of tokens 2 q and 2 q + 1, .y the channel 8 on, .z and .w the tokens 8 on.
+    /// An index proof on paper, which runs no kernel (the kernel's own values are what `kvshapes` holds on a GPU): the closures below are this test's, so a change to the kernel cannot fail it. The
+    /// bf16 decode's page (gpu/glyd_gpu_kernels.h `bf16_rows`, `tile_put`, `tile_frag`): a lane reads channels 8 (l % 16) on of tokens 2 j + l / 16, puts them in a row of the tile a token, and
+    /// takes the products' fragments from it with ldmatrix (lane l names a row; the four matrices' rows are lanes 0-7, 8-15, 16-23 and 24-31's; lane l then holds row l / 4, columns 2 (l % 4)
+    /// and the next, the first in the low half; .trans the same of each matrix turned): the keys' .x, .z of tokens l / 4 and .y, .w 8 on, channels 16 i + 2 q (.x, .y) and 8 on; the values' .x, .y
+    /// of tokens 2 q and the next and .z, .w 8 on, channels 16 i + g (.x, .z) and 8 on.
     #[test]
-    fn the_values_words_transposed_are_the_gathered_fragments() {
+    fn a_page_put_down_in_rows_gives_the_keys_and_the_turned_values() {
         let v = |t: usize, c: usize| (t * 128 + c) as u32; // (a page's values [16 tokens][128 channels], each its own)
-        let word = |t: usize, w: usize| v(t, 2 * w) | v(t, 2 * w + 1) << 16;
-        let trans = |w: [u32; 32]| -> [u32; 32] {
-            let m = |r: usize, c: usize| (w[4 * r + c / 2] >> (16 * (c % 2))) & 0xFFFF;
-            std::array::from_fn(|l| m(2 * (l % 4), l / 4) | m(2 * (l % 4) + 1, l / 4) << 16)
-        };
+        let mut tile = [[u32::MAX; 128]; 16];
+        for (j, l, c) in (0..8).flat_map(|j| (0..32).flat_map(move |l| (0..8).map(move |c| (j, l, c)))) {
+            tile[2 * j + l / 16][8 * (l % 16) + c] = v(2 * j + l / 16, 8 * (l % 16) + c);
+        }
         for i in 0..8 {
-            // (the words bf16_words gives a lane (g, q) = (l / 4, l % 4): .x row g word 8 i + q, .y word 8 i + 4 + q, .z and .w row g + 8)
-            let read = |row8: usize, w4: usize| trans(std::array::from_fn(|l| word(l / 4 + row8, 8 * i + w4 + l % 4)));
-            let (x, y, z, w) = (read(0, 0), read(0, 4), read(8, 0), read(8, 4));
+            // (matrix m's row r, column c: from the address lane 8 m + r names)
+            let at = |m: usize, r: usize, c: usize| tile[(8 * m + r) % 16][16 * i + 8 * ((8 * m + r) / 16) + c];
             for l in 0..32 {
                 let (g, q) = (l / 4, l % 4);
-                let gathered = |t: usize, c: usize| v(t, c) | v(t + 1, c) << 16;
-                assert_eq!(x[l], gathered(2 * q, 16 * i + g), "x, step {i}, lane {l}");
-                assert_eq!(y[l], gathered(2 * q, 16 * i + 8 + g), "y, step {i}, lane {l}");
-                assert_eq!(z[l], gathered(8 + 2 * q, 16 * i + g), "z, step {i}, lane {l}");
-                assert_eq!(w[l], gathered(8 + 2 * q, 16 * i + 8 + g), "w, step {i}, lane {l}");
+                let plain = |m: usize| at(m, g, 2 * q) | at(m, g, 2 * q + 1) << 16;
+                let turned = |m: usize| at(m, 2 * q, g) | at(m, 2 * q + 1, g) << 16;
+                let key = |t: usize, c: usize| v(t, c) | v(t, c + 1) << 16;
+                let value = |t: usize, c: usize| v(t, c) | v(t + 1, c) << 16;
+                let c = 16 * i + 2 * q;
+                assert_eq!([0, 1, 2, 3].map(plain), [key(g, c), key(g + 8, c), key(g, c + 8), key(g + 8, c + 8)], "keys, step {i}, lane {l}");
+                let c = 16 * i + g;
+                assert_eq!(
+                    [0, 2, 1, 3].map(turned),
+                    [value(2 * q, c), value(2 * q, c + 8), value(8 + 2 * q, c), value(8 + 2 * q, c + 8)],
+                    "values, step {i}, lane {l}"
+                );
             }
         }
     }

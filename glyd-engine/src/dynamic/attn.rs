@@ -1248,10 +1248,16 @@ impl Dyn {
         let lead = if self.parts.is_empty() { 0 } else { self.lead.get() };
         match self.paged.as_ref().and_then(|pg| pg.rows.as_ref()) {
             Some(rt) if lead > 0 && joins_rows() => {
-                crate::fold::kv_joined(rt.slot_at(), (lead, sp), seqs, splits, crate::fold::joined_room(g).1, led, self.dev.stream)
+                crate::fold::kv_joined(rt.slot_at(), (lead, sp), seqs, splits, crate::fold::joined_most(g, self.joined_tiles(sp, g)), led, self.dev.stream)
             }
             _ => Ok(()),
         }
+    }
+
+    /// The tiles of the blocks that read a pass's leading rows together (`fold::joined_tiles`), for calls of `sp` sequences a row and `g` query heads a kv head: of the pass's rows, not a call's, so
+    /// that every call takes the sequences `led` was made for.
+    pub(super) fn joined_tiles(&self, sp: usize, g: usize) -> usize {
+        crate::fold::joined_tiles(g, self.lead.get() * sp)
     }
 
     /// A decode call of the library over the bf16 cache `x` names (its table, or its ring of `x.cap` places): the n rows of the part an operation runs on now, each
@@ -1273,7 +1279,7 @@ impl Dyn {
         let seqs = (ld.lens[k].ptr + at, ld.first[k].ptr + at, (n * sp) as i64, ld.splits_of(a.window));
         let (heads, scores, ws) = ((a.nk as i64, g as i64, a.d as i64), (a.scale as f64, a.sbf16), (ld.ws.ptr, ld.ws.bytes));
         if lead && joins_rows() {
-            let joined = crate::fold::Joined { led: ld.led[k].ptr + at, tiles: crate::fold::joined_room(g).0 };
+            let joined = crate::fold::Joined { led: ld.led[k].ptr + at, tiles: self.joined_tiles(sp, g) };
             if crate::fold::kv_decode_bf16((x.qo, stride), cache, seqs, heads, scores, (x.out, stride), ws, joined, self.dev.stream)? {
                 return Ok(());
             }

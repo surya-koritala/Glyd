@@ -1952,8 +1952,8 @@ pub unsafe fn kv_decode_bf16(
         || out_stride < w
         || q_stride % 2 != 0
         || q % 4 != 0
-        || kc % 4 != 0
-        || vc % 4 != 0
+        || kc % 16 != 0
+        || vc % 16 != 0
     {
         return Ok(false);
     }
@@ -1989,17 +1989,28 @@ pub unsafe fn kv_decode_bf16(
 }
 
 /// The sequences of a decode attention call that one CTA takes together, their keys and values read once for all of them (AttnParams `led`, made by `kv_joined`; 0: each sequence by itself),
-/// and the tiles of 8 query heads a CTA scores against each page (1 or 2).
+/// and the tiles of 8 query heads a CTA scores against each page (1 or 2), which `kv_joined` made `led` for.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Joined {
     pub led: u64,
     pub tiles: usize,
 }
 
-/// The tiles of 8 columns a call's CTAs take where `group` query heads stand to a kv head, and the sequences that fill them.
-pub fn joined_room(group: usize) -> (usize, usize) {
-    let tiles = if group > 2 { 2 } else { 1 };
-    (tiles, (8 * tiles / group.max(1)).max(1))
+/// The tiles of 8 columns the CTAs of a call of `seqs` sequences take, `group` query heads of each to a kv head: two where the rows of a conversation can fill them.
+pub fn joined_tiles(group: usize, seqs: usize) -> usize {
+    let columns = group * seqs;
+    1 + (columns >= 256 || (group > 4 && columns >= 64)) as usize
+}
+
+/// The sequences of `group` query heads a kv head that a CTA of `tiles` tiles can take.
+pub fn joined_most(group: usize, tiles: usize) -> usize {
+    (8 * tiles / group.max(1)).max(1)
+}
+
+/// Whether a call's partials are merged by a launch of its own, not by the last CTA of a (sequence, kv head) to write its own: that CTA holds its place for as long as the
+/// merge takes, alone, which more than 4 query heads of a kv head or a second tile make longer than a launch.
+fn merged_apart(group: usize, tiles: usize) -> bool {
+    group > 4 || tiles > 1
 }
 
 /// The sequences the CTAs of a decode attention call take together (`Joined::led`, int32 [n parts]), by the fold_kv_joined kernel: of `n` rows of the conversations `slot`
@@ -2018,29 +2029,54 @@ pub unsafe fn kv_joined(slot: u64, (n, parts): (usize, usize), (lens, first): (u
     launch!(here::<kt::fold_kv_joined>()?, g, [256, 1, 1], cs; slot, n as i32, parts as i32, lens, first, splits as i32, kv_ppc_min(), floor, most as i32, led)
 }
 
-/// kv_attn_launch's default kernel (the merge in it, no page ahead): grid (H, B, splits), 4 warps, by the head's width, the cache's kind and the tiles a CTA scores (`Joined`).
+/// The decode attention's kernels of one call (no page loaded ahead): grid (H, B, splits), 4 warps, by the head's width, the cache's kind, the tiles a CTA scores (`Joined`) and where the partials are
+/// merged (`merged_apart`: then the merge's launch after it, a block a (sequence, kv head)).
 unsafe fn kv_attn(p: KvAttnParams, b: i64, d: i64, splits: i64, tiles: usize, cs: Stream) -> Result<()> {
     use crate::dev::here;
     use crate::kt;
     use crate::launch;
     let (g, blk) = ([p.h as u32, b as u32, splits as u32], [32 * KV_NW as u32, 1, 1]);
+    let (kind, group) = ((p.kc != 0, d / KV_D), p.g as usize);
+    if !merged_apart(group, tiles) {
+        return match kind {
+            (false, 1) => launch!(here::<kt::fold_kv_attn_1>()?, g, blk, cs; p),
+            (false, 2) => launch!(here::<kt::fold_kv_attn_2>()?, g, blk, cs; p),
+            (false, _) => launch!(here::<kt::fold_kv_attn_4>()?, g, blk, cs; p),
+            (true, 1) => launch!(here::<kt::fold_kv_attn_bf16_1>()?, g, blk, cs; p),
+            (true, 2) => launch!(here::<kt::fold_kv_attn_bf16_2>()?, g, blk, cs; p),
+            (true, _) => launch!(here::<kt::fold_kv_attn_bf16_4>()?, g, blk, cs; p),
+        };
+    }
     if tiles > 1 {
-        return match (p.kc != 0, d / KV_D) {
+        match kind {
             (false, 1) => launch!(here::<kt::fold_kv_attn_two_1>()?, g, blk, cs; p),
             (false, 2) => launch!(here::<kt::fold_kv_attn_two_2>()?, g, blk, cs; p),
             (false, _) => launch!(here::<kt::fold_kv_attn_two_4>()?, g, blk, cs; p),
             (true, 1) => launch!(here::<kt::fold_kv_attn_bf16_two_1>()?, g, blk, cs; p),
             (true, 2) => launch!(here::<kt::fold_kv_attn_bf16_two_2>()?, g, blk, cs; p),
             (true, _) => launch!(here::<kt::fold_kv_attn_bf16_two_4>()?, g, blk, cs; p),
-        };
+        }?;
+    } else {
+        match kind {
+            (false, 1) => launch!(here::<kt::fold_kv_attn_own_1>()?, g, blk, cs; p),
+            (false, 2) => launch!(here::<kt::fold_kv_attn_own_2>()?, g, blk, cs; p),
+            (false, _) => launch!(here::<kt::fold_kv_attn_own_4>()?, g, blk, cs; p),
+            (true, 1) => launch!(here::<kt::fold_kv_attn_bf16_own_1>()?, g, blk, cs; p),
+            (true, 2) => launch!(here::<kt::fold_kv_attn_bf16_own_2>()?, g, blk, cs; p),
+            (true, _) => launch!(here::<kt::fold_kv_attn_bf16_own_4>()?, g, blk, cs; p),
+        }?;
     }
-    match (p.kc != 0, d / KV_D) {
-        (false, 1) => launch!(here::<kt::fold_kv_attn_1>()?, g, blk, cs; p),
-        (false, 2) => launch!(here::<kt::fold_kv_attn_2>()?, g, blk, cs; p),
-        (false, _) => launch!(here::<kt::fold_kv_attn_4>()?, g, blk, cs; p),
-        (true, 1) => launch!(here::<kt::fold_kv_attn_bf16_1>()?, g, blk, cs; p),
-        (true, 2) => launch!(here::<kt::fold_kv_attn_bf16_2>()?, g, blk, cs; p),
-        (true, _) => launch!(here::<kt::fold_kv_attn_bf16_4>()?, g, blk, cs; p),
+    let g = [(b * p.h as i64) as u32, 1, 1];
+    match d / KV_D {
+        1 => {
+            launch!(here::<kt::fold_kv_merge_1>()?, g, [256, 1, 1], cs; p.ws_ml, p.ws_o, p.out, p.out_stride, p.h, p.g, p.splits, p.ppc_min, p.pfloor, p.slen, p.first)
+        }
+        2 => {
+            launch!(here::<kt::fold_kv_merge_2>()?, g, [256, 1, 1], cs; p.ws_ml, p.ws_o, p.out, p.out_stride, p.h, p.g, p.splits, p.ppc_min, p.pfloor, p.slen, p.first)
+        }
+        _ => {
+            launch!(here::<kt::fold_kv_merge_4>()?, g, [256, 1, 1], cs; p.ws_ml, p.ws_o, p.out, p.out_stride, p.h, p.g, p.splits, p.ppc_min, p.pfloor, p.slen, p.first)
+        }
     }
 }
 
@@ -5314,6 +5350,18 @@ mod tests {
         for (o, k, m) in [(0, 64, 1), (64, 0, 1), (64, 64, -1)] {
             assert_eq!(route(89, false, o, k, m).unwrap_err().kind, Kind::of_status(1));
         }
+    }
+
+    /// The decode attention's blocks take a second tile where a step's rows fill it, and never more columns than their tiles have.
+    #[test]
+    fn a_blocks_tiles_follow_the_calls_shape_and_sequences() {
+        assert_eq!([1, 16, 64, 127, 128].map(|seqs| joined_tiles(2, seqs)), [1, 1, 1, 1, 2]);
+        assert_eq!([1, 7, 8, 128].map(|seqs| joined_tiles(8, seqs)), [1, 1, 2, 2]);
+        for (group, tiles) in (1..=8).flat_map(|g| [(g, 1), (g, 2)]) {
+            let most = joined_most(group, tiles);
+            assert!(most >= 1 && most * group <= 8 * tiles && (most + 1) * group > 8 * tiles, "{group} {tiles}: {most}");
+        }
+        assert!(!merged_apart(4, 1) && merged_apart(8, 1) && merged_apart(2, 2));
     }
 
     /// The KV cache's sizes by glyd_gpu.cu's formulas: a page is its header (16 bytes a head-page, the used word, 16 chunk words and the arena,

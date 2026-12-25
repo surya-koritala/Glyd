@@ -48,7 +48,7 @@ fn expected(rows: &[(i32, i32)], parts: usize, window: usize, (splits, floor): (
 }
 
 /// `h` kv heads of `d` channels, `g` query heads to each in a sequence, a row's query heads in `parts` sequences, a window of `window` tokens (0: none): over 12-bit pages and over a bf16 cache, each
-/// row together with its conversation's others against the call that gives each a block of its own, the plan's floor `floor`. A row's table holds the blocks of the pages it reads and no others, as
+/// row together with its conversation's others, in blocks of one tile of 8 columns and of two, against the call that gives each a block of its own, the plan's floor `floor`. A row's table holds the blocks of the pages it reads and no others, as
 /// a step's do: any other page of it is one of no numbers. The controls: with one row's length a token less, or a window's start at the first one's page where it begins in the next, that row's
 /// outputs change and no other's do.
 pub(super) fn check(lib: &Lib, dev: &Dev, (h, d, g): (usize, usize, usize), parts: usize, (window, floor): (usize, i64), round: bool) -> Result<bool> {
@@ -142,28 +142,8 @@ pub(super) fn check(lib: &Lib, dev: &Dev, (h, d, g): (usize, usize, usize), part
     let lens: Vec<i32> = (0..b).map(|i| pos[i / parts] + 1).collect();
     let firsts: Vec<i32> = lens.iter().map(|&l| if window > 0 { (l - window as i32).max(0) } else { 0 }).collect();
     let (qb, tb, sb, lb, fb) = (up16(&q)?, up32(&table)?, up32(&slot_of)?, up32(&lens)?, up32(&firsts)?);
-    let (tiles, most) = crate::fold::joined_room(g);
-    let led = Buf::zeroed(4 * b)?;
     lib.kv_floor_set(floor as i32)?;
     let splits = lib.kv_decode_splits(1, h as i64, 32768 / 16)?;
-    // SAFETY: as above.
-    unsafe { crate::fold::kv_joined(sb.ptr, (n, parts), (lb.ptr, fb.ptr), splits, most, led.ptr, dev.stream)? };
-    dev.sync()?;
-    let mut got = vec![0i32; b];
-    led.read(0, &mut got)?;
-    let together = got.iter().filter(|&&x| x == 0).count();
-    // (of those, the ones whose window begins a page after the first one's of their block, and the ones that end a page after it)
-    let head = |i: usize| (0..=i).rev().find(|&j| got[j] > 0).unwrap_or(0);
-    let begins: Vec<usize> = (0..b).filter(|&i| got[i] == 0 && firsts[i] / 16 != firsts[head(i)] / 16).collect();
-    let ends = (0..b).filter(|&i| got[i] == 0 && (lens[i] - 1) / 16 != (lens[head(i)] - 1) / 16).count();
-    // (a plan of one share a head's 256 tokens has shares of other sizes at a page's end: such rows stay apart, and few are left together over one)
-    let over = floor == 1 || (ends > 0 && (window == 0 || !begins.is_empty()) || most == parts);
-    let mut ok = got == expected(&rows, parts, window, (splits, floor), most) && together > 0 && over;
-    println!(
-        "{} {what}: {together} of {b} sequences read with one before them, at most {most} together, {} of them from the page after its first and {ends} to the page after its last",
-        if ok { "ok  " } else { "FAIL" },
-        begins.len()
-    );
     let ws = Buf::zeroed(lib.kv_decode_workspace(b as i64, h as i64, g as i64, d as i64, splits)?)?;
     let scale = 1.0 / (d as f64).sqrt();
     // (one call: over the bf16 cache or the pages, the lengths at `lens`, together as `joined` says)
@@ -189,39 +169,74 @@ pub(super) fn check(lib: &Lib, dev: &Dev, (h, d, g): (usize, usize, usize), part
         out.read(0, &mut x)?;
         Ok(x)
     };
-    // (the control: the last sequence that a block before it takes, a token shorter where that leaves it the same pages)
-    let short = (0..b).rev().find(|&i| got[i] == 0 && lens[i] % 16 > 1);
-    let mut fewer = lens.clone();
-    if let Some(i) = short {
-        fewer[i] -= 1;
-    }
-    let fewer = up32(&fewer)?;
-    // (the control of a window's edge: a row that begins a page after its block's first one, from the last token of the page before)
-    let edge = begins.last().copied();
-    let mut early = firsts.clone();
-    if let Some(i) = edge {
-        early[i] = firsts[i] / 16 * 16 - 1;
-    }
-    let early = up32(&early)?;
-    for bf16 in [true, false] {
-        let over = if bf16 { "a bf16 cache" } else { "12-bit pages" };
-        let (alone, joined) = (call(bf16, (lb.ptr, fb.ptr), Joined::default())?, call(bf16, (lb.ptr, fb.ptr), Joined { led: led.ptr, tiles })?);
-        let differ = alone.iter().zip(&joined).filter(|(x, y)| x != y).count();
-        let moved = |seqs: (u64, u64)| -> Result<Vec<usize>> {
-            let other = call(bf16, seqs, Joined { led: led.ptr, tiles })?;
-            Ok((0..b).filter(|&i| other[i * width..(i + 1) * width] != joined[i * width..(i + 1) * width]).collect())
-        };
-        let (shorter, earlier) = (moved((fewer.ptr, fb.ptr))?, moved((lb.ptr, early.ptr))?);
-        let pass = differ == 0 && short.is_some() && shorter == Vec::from_iter(short) && earlier == Vec::from_iter(edge);
-        ok &= pass;
+    // (every row in blocks of its own: the pages' values, which are the cache's, give the cache's bits)
+    let (cached, paged) = (call(true, (lb.ptr, fb.ptr), Joined::default())?, call(false, (lb.ptr, fb.ptr), Joined::default())?);
+    let differ = cached.iter().zip(&paged).filter(|(x, y)| x != y).count();
+    let mut ok = differ == 0;
+    println!("{} {what}: {differ} of {} values over the pages not a bf16 cache's bits, each row by itself", if ok { "ok  " } else { "FAIL" }, paged.len());
+    // (blocks of one tile of 8 columns and of two, whichever a step of so many rows takes, where they have room for a second sequence)
+    let mut forms = 0;
+    for tiles in [1, 2] {
+        let most = crate::fold::joined_most(g, tiles);
+        if most == 1 {
+            continue;
+        }
+        forms += 1;
+        let led = Buf::zeroed(4 * b)?;
+        // SAFETY: as above.
+        unsafe { crate::fold::kv_joined(sb.ptr, (n, parts), (lb.ptr, fb.ptr), splits, most, led.ptr, dev.stream)? };
+        dev.sync()?;
+        let mut got = vec![0i32; b];
+        led.read(0, &mut got)?;
+        let together = got.iter().filter(|&&x| x == 0).count();
+        // (of those, the ones whose window begins a page after the first one's of their block, and the ones that end a page after it)
+        let head = |i: usize| (0..=i).rev().find(|&j| got[j] > 0).unwrap_or(0);
+        let begins: Vec<usize> = (0..b).filter(|&i| got[i] == 0 && firsts[i] / 16 != firsts[head(i)] / 16).collect();
+        let ends = (0..b).filter(|&i| got[i] == 0 && (lens[i] - 1) / 16 != (lens[head(i)] - 1) / 16).count();
+        // (a plan of one share a head's 256 tokens has shares of other sizes at a page's end: such rows stay apart, and few are left together over one)
+        let over = floor == 1 || (ends > 0 && (window == 0 || !begins.is_empty()) || most == parts);
+        let led_ok = got == expected(&rows, parts, window, (splits, floor), most) && together > 0 && over;
         println!(
-            "{} {what}, over {over}: {differ} of {} values not the bits of a block a row; with sequence {} a token shorter, sequences {shorter:?} change; with {} from a token of the page before, {earlier:?}",
-            if pass { "ok  " } else { "FAIL" },
-            alone.len(),
-            short.map_or("none".into(), |i| i.to_string()),
-            edge.map_or("none".into(), |i| i.to_string())
+            "{} {what}, {tiles} tiles a block: {together} of {b} sequences read with one before them, at most {most} together, {} of them from the page after its first and {ends} to the page after its last",
+            if led_ok { "ok  " } else { "FAIL" },
+            begins.len()
         );
+        ok &= led_ok;
+        // (the control: the last sequence that a block before it takes, a token shorter where that leaves it the same pages)
+        let short = (0..b).rev().find(|&i| got[i] == 0 && lens[i] % 16 > 1);
+        let mut fewer = lens.clone();
+        if let Some(i) = short {
+            fewer[i] -= 1;
+        }
+        let fewer = up32(&fewer)?;
+        // (the control of a window's edge: a row that begins a page after its block's first one, from the last token of the page before)
+        let edge = begins.last().copied();
+        let mut early = firsts.clone();
+        if let Some(i) = edge {
+            early[i] = firsts[i] / 16 * 16 - 1;
+        }
+        let early = up32(&early)?;
+        for bf16 in [true, false] {
+            let over = if bf16 { "a bf16 cache" } else { "12-bit pages" };
+            let (alone, joined) = (if bf16 { &cached } else { &paged }, call(bf16, (lb.ptr, fb.ptr), Joined { led: led.ptr, tiles })?);
+            let differ = alone.iter().zip(&joined).filter(|(x, y)| x != y).count();
+            let moved = |seqs: (u64, u64)| -> Result<Vec<usize>> {
+                let other = call(bf16, seqs, Joined { led: led.ptr, tiles })?;
+                Ok((0..b).filter(|&i| other[i * width..(i + 1) * width] != joined[i * width..(i + 1) * width]).collect())
+            };
+            let (shorter, earlier) = (moved((fewer.ptr, fb.ptr))?, moved((lb.ptr, early.ptr))?);
+            let pass = differ == 0 && short.is_some() && shorter == Vec::from_iter(short) && earlier == Vec::from_iter(edge);
+            ok &= pass;
+            println!(
+                "{} {what}, {tiles} tiles a block, over {over}: {differ} of {} values not the bits of a block a row; with sequence {} a token shorter, sequences {shorter:?} change; with {} from a token of the page before, {earlier:?}",
+                if pass { "ok  " } else { "FAIL" },
+                alone.len(),
+                short.map_or("none".into(), |i| i.to_string()),
+                edge.map_or("none".into(), |i| i.to_string())
+            );
+        }
     }
+    ok &= forms > 0;
     lib.kv_floor_set(0)?;
     Ok(ok)
 }
