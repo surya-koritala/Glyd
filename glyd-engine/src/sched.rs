@@ -11176,6 +11176,8 @@ pub(crate) mod tests {
         /// [slot]: whether the tier has no place for what its sequence adds (`host_spare`), and the names given since, whose blocks are not copied.
         pub spare: Vec<bool>,
         pub not_copied: std::collections::HashSet<u128>,
+        /// [slot]: the names its sequence's blocks were given or found by, from its first on (`name`, `adopt`).
+        pub names_of: Vec<Vec<u128>>,
         /// A model with a sliding group (`slides`), as the host tier orders it: this step finds any part of a start all the same.
         pub sliding: bool,
         /// The decode steps (counted from 1) that find no GPU memory, failing before they write anything.
@@ -11371,6 +11373,7 @@ pub(crate) mod tests {
                 host_gone: Vec::new(),
                 spare: vec![false; slots],
                 not_copied: Default::default(),
+                names_of: vec![Vec::new(); slots],
                 sliding: false,
                 no_memory: 0..0,
                 drafting: None,
@@ -12089,6 +12092,8 @@ pub(crate) mod tests {
                     }
                 }
             }
+            self.names_of[slot as usize].truncate(first);
+            self.names_of[slot as usize].extend_from_slice(keys);
             // (the state at a boundary the last block named ends on, where the slot ends there too)
             let end = (first + keys.len()) * PAGE;
             if let Some(&k) = keys.last().filter(|_| self.whole_only && self.snap_every > 0 && end == room.len() && end % self.snap_every == 0) {
@@ -12216,6 +12221,7 @@ pub(crate) mod tests {
             let found: Vec<u32> = keys.iter().map_while(|k| self.named.get(k)).flatten().copied().collect();
             // (asked for again: copied as they go)
             keys[..found.len() / PAGE].iter().for_each(|k| drop(self.not_copied.remove(k)));
+            self.names_of[slot as usize] = keys[..found.len() / PAGE].to_vec();
             self.adopted.push((slot, found.len()));
             self.rooms[slot as usize] = found;
             Ok(self.rooms[slot as usize].len())
@@ -12259,6 +12265,9 @@ pub(crate) mod tests {
             let kept = self.paged.as_mut().map_or(kept, |p| p.shrink(slot as usize, kept, self.chunk));
             if kept > 0 {
                 room.truncate(kept);
+                // (asked for again, as `Pages::goes_on`: copied as they go)
+                self.names_of[slot as usize].truncate(kept / PAGE);
+                self.names_of[slot as usize].iter().for_each(|k| drop(self.not_copied.remove(k)));
             }
             self.resumed.push((slot, upto, kept));
             Ok(kept)
@@ -13708,7 +13717,7 @@ pub(crate) mod tests {
         let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(24 * 4 * PAGE as u64);
         (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
         let mut talks: Vec<Vec<u32>> = (1..7).map(|k| prompt(k, 96)).collect();
-        let mut turns = Vec::new();
+        let (mut turns, mut refused) = (Vec::new(), Vec::new());
         for _ in 0..4 {
             let mut found = 0;
             for t in talks.iter_mut() {
@@ -13718,17 +13727,21 @@ pub(crate) mod tests {
                 t.extend(r);
             }
             turns.push(found);
+            refused.push(s.store.stats.refused);
         }
         assert_eq!(turns[0], 0);
         assert!(turns[1..].iter().all(|n| *n >= 2 * 96), "{turns:?}");
         assert!(turns[3] >= turns[1], "{turns:?}");
-        // (one without a place, of which nothing was copied: asked again at once it has one, and its blocks are copied as the others take theirs)
+        // (nothing is copied for the conversations without a place. The third had one, with four of its blocks there; its last two left the GPU a round later, when the store was full of blocks asked
+        // for since and of the four before them: refused then, once, and not copied again. With the step not told, `host_spare`, 32 were refused in these rounds)
+        assert_eq!((refused, s.store.blocks()), (vec![0, 0, 2, 2], 24), "{:?}", s.store.stats);
+        // (one without a place: asked again at once it has one, and its blocks are copied as the others take theirs)
         let t = talks.iter().position(|t| in_store(&s, t) == 0).expect("one without a place");
         for t in [t, t, (t + 1) % 6, (t + 2) % 6] {
             let (r, _) = ask_in(&mut s, &talks[t], 4, 0);
             talks[t].extend(r);
         }
-        assert!(in_store(&s, &talks[t]) >= 5 && s.store.stats.refused == 0, "{} of its blocks, {:?}", in_store(&s, &talks[t]), s.store.stats);
+        assert!(in_store(&s, &talks[t]) >= 5, "{} of its blocks, {:?}", in_store(&s, &talks[t]), s.store.stats);
     }
 
     /// #569: conversations that come back after a long break to a host tier full of others nobody asks for any more. The first is found at its second question and at its third, also where the GPU
