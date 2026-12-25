@@ -108,16 +108,18 @@ pub(super) fn load(dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
 }
 
 /// What the draft model guesses when it follows several sequences against what it guesses for each alone in the rounds of its own (`Dyn::spec_round`), on a plain random pair made in `dir`, whose guesses
-/// go by everything the draft model reads: after the same prompts, some of them longer than the window its sliding layers read, read one a pass and all in one; and once more after steps whose rows
-/// carried guesses, for every other sequence the model's own next tokens with a wrong one behind them, so that some rounds keep several. Nine in ten are to be the same at least (a prompt read beside
-/// others can leave its last state another last bit, and the guesses of a random model are nearly ties now and then); and the same again when the sequences are read again. How many failed (1 or none).
+/// go by everything the draft model reads: after the same prompts, some of them longer than the window its sliding layers read, read one a pass and several in one; and once more after steps whose rows
+/// carried guesses, for every other sequence the model's own next tokens with a wrong one behind them, so that some rounds keep several. Of the guesses made after the same ones before, nine in ten
+/// are to be the same at least (a prompt read beside others can leave its last state another last bit, and the guesses of a random model are nearly ties now and then; the guess after another one is
+/// an answer to another question, and is not counted); and the same again when the sequences are read again. Then with a fault planted, which the same counts are to show. How many failed (1 or none).
 pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     use crate::sched::{Followed, ModelStep, PrefillJob, Row};
     let k = crate::plan::HEAD_GUESSES;
     let o = DynOpts { chunk: 512, ctx: 1024, ..*o };
     std::fs::create_dir_all(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
     random(dir, false)?;
-    let lens = [5usize, 31, 32, 33, 64, 97, 130];
+    const LENS: [usize; 7] = [5, 31, 32, 33, 64, 97, 130];
+    let lens: Vec<usize> = [LENS; 3].concat();
     let mut one = load(dir, &o, k)?;
     let vocab = one.desc().vocab;
     let texts: Vec<Vec<u32>> = lens.iter().enumerate().map(|(u, &n)| (0..n).map(|i| ((i * 7919 + u * 104_729) % (vocab - 3) + 3) as u32).collect()).collect();
@@ -157,7 +159,8 @@ pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<us
             f(&e, true);
         }
         let slots: Vec<[i32; 1]> = (0..lens.len() as i32).map(|s| [s]).collect();
-        let passes: Vec<Vec<usize>> = if together { vec![(0..lens.len()).collect()] } else { (0..lens.len()).map(|u| vec![u]).collect() };
+        let a_pass = if together { LENS.len() } else { 1 };
+        let passes: Vec<Vec<usize>> = (0..lens.len()).collect::<Vec<_>>().chunks(a_pass).map(<[usize]>::to_vec).collect();
         let mut out = vec![(Vec::new(), Vec::new()); lens.len()];
         for pass in passes {
             for &u in &pass {
@@ -190,23 +193,24 @@ pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<us
     let mut fails = 0;
     for together in [false, true] {
         let (got, again) = (run(together, None)?, run(together, None)?);
-        let count = |f: &dyn Fn(usize) -> (Vec<u32>, Vec<u32>)| {
-            let pairs: Vec<(Vec<u32>, Vec<u32>)> = (0..lens.len()).map(f).collect();
-            (
-                pairs.iter().map(|(a, b)| a.iter().zip(b).filter(|(x, y)| x == y).count()).sum::<usize>(),
-                pairs.iter().map(|(a, b)| a.len().max(b.len())).sum::<usize>(),
-            )
+        // (of each sequence the guesses up to its first other one, and how many of them are the same)
+        let count = |f: &dyn Fn(usize) -> (Vec<u32>, Vec<u32>)| -> (usize, usize) {
+            (0..lens.len()).map(f).fold((0, 0), |(same, of), (a, b)| {
+                let n = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+                (same + n, of + (n + 1).min(b.len()))
+            })
         };
+        let whole = got.iter().all(|(a, b)| a.len() == k && b.len() == k) && alone.iter().all(|a| a.1.len() == k && a.4.len() == k);
         let (prompts, of) = count(&|u| (got[u].0.clone(), alone[u].1.clone()));
         let (steps, steps_of) = count(&|u| (got[u].1.clone(), alone[u].4.clone()));
-        let good = several > 1 && got == again && of == lens.len() * k && steps_of == lens.len() * k && 10 * prompts >= 9 * of && 10 * steps >= 9 * steps_of;
+        let good = several > 1 && whole && got == again && 10 * prompts >= 9 * of && 10 * steps >= 9 * steps_of;
         fails += !good as usize;
         println!(
-            "{} {case}: the draft model's guesses for {} sequences after prompts of {lens:?} tokens read {}: {prompts} of {of} those of its own rounds, and after steps that carried guesses, of which \
-             {several} sequences kept some, {steps} of {steps_of}; read again {}",
+            "{} {case}: the draft model's guesses for {} sequences after prompts of {LENS:?} tokens read {}: {prompts} of {of} those of its own rounds after the same guesses before, and after steps that \
+             carried guesses, of which {several} sequences kept some, {steps} of {steps_of}; read again {}",
             if good { "PASS" } else { "FAIL" },
             lens.len(),
-            if together { "in one pass" } else { "one a pass" },
+            if together { "seven in one pass" } else { "one a pass" },
             if got == again { "the same" } else { "OTHERS" }
         );
     }
