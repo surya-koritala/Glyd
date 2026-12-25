@@ -1,7 +1,7 @@
 //! Admission limits shared within a listener class; admin and client budgets are separate.
 use crate::{Authority, Channel, Error, Identity, PeerStream, PendingEnrollment, Result, Trust};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -84,7 +84,9 @@ struct State {
     next_enrolment: u64,
     /// places closed for a client and not yet free, each reserved for that client until it takes it or the reservation lapses
     pending: Vec<(IpAddr, Instant)>,
-    registry: BTreeSet<starlings_protocol::NodeId>,
+    /// the machines' own connections, one each: a handle of its socket, to close it where the
+    /// same machine connects anew
+    registry: BTreeMap<starlings_protocol::NodeId, Option<TcpStream>>,
     peers: BTreeMap<IpAddr, (usize, usize)>, // active, admissions in this window
     /// one client's share of the connections (`MAX_PER_IP`, or a listener's own: `with_share`)
     per_ip: usize,
@@ -120,7 +122,7 @@ impl ListenerBudget {
                 next_enrolment: 0,
                 pending: Vec::new(),
                 peers: BTreeMap::new(),
-                registry: BTreeSet::new(),
+                registry: BTreeMap::new(),
                 per_ip: per_ip.clamp(1, MAX_CONNECTIONS),
             })),
             Arc::new(Mutex::new(VecDeque::new())),
@@ -128,12 +130,31 @@ impl ListenerBudget {
     }
 }
 impl ListenerBudget {
-    fn reconnect(&self, ip: IpAddr, node: starlings_protocol::NodeId) -> Result<Permit> {
+    /// The place of the machine `node`, which has proved its key on `socket`. Where an earlier
+    /// connection of its own holds it, that one is closed, and this one takes the place on a later
+    /// try: a machine that lost its power leaves a connection that looks open for a while.
+    fn reconnect(
+        &self,
+        ip: IpAddr,
+        node: starlings_protocol::NodeId,
+        socket: Option<&TcpStream>,
+    ) -> Result<Permit> {
         let ip = client_key(ip);
+        let handle = socket
+            .map(TcpStream::try_clone)
+            .transpose()
+            .map_err(|_| Error::Capacity)?;
         let mut state = self.0.lock().map_err(|_| Error::Denied)?;
-        if state.registry.len() >= 63 || !state.registry.insert(node) {
+        if let Some(earlier) = state.registry.get(&node) {
+            if let Some(earlier) = earlier {
+                let _ = earlier.shutdown(std::net::Shutdown::Both);
+            }
             return Err(Error::Capacity);
         }
+        if state.registry.len() >= 63 {
+            return Err(Error::Capacity);
+        }
+        state.registry.insert(node, handle);
         Ok(Permit {
             budget: self.clone(),
             ip,
@@ -311,9 +332,10 @@ impl Permit {
             };
         }
         let mut state = self.budget.0.lock().map_err(|_| Error::Denied)?;
-        if state.registry.len() >= 63 || !state.registry.insert(node) {
+        if state.registry.len() >= 63 || state.registry.contains_key(&node) {
             return Err(Error::Capacity);
         }
+        state.registry.insert(node, None);
         state.active -= 1;
         state.handshakes -= usize::from(self.handshake);
         if let Some(n) = self.enrolment.take() {
@@ -385,7 +407,7 @@ impl PeerListener {
                         Err(_) => continue,
                     };
                     let permit = match node {
-                        Some(node) => self.budget.reconnect(ip, node),
+                        Some(node) => self.budget.reconnect(ip, node, Some(&probe.socket)),
                         None => self.budget.acquire_enrolment(ip, &probe.socket),
                     };
                     let permit = match permit {
@@ -918,7 +940,7 @@ mod tests {
         let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
         for expires in [false, true] {
             let held = budget
-                .reconnect("127.0.0.1".parse().unwrap(), worker.node())
+                .reconnect("127.0.0.1".parse().unwrap(), worker.node(), None)
                 .unwrap();
             std::thread::scope(|threads| {
                 let client = threads.spawn(|| {

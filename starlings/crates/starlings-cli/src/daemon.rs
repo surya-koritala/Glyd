@@ -897,6 +897,19 @@ fn serve(
         } else {
             authority.start_registry().map_err(security)?;
         }
+        #[cfg(any(debug_assertions, feature = "test-backend"))]
+        if let Some(all) = crate::up::test_pace() {
+            authority
+                .be_patient(starlings_security::Patience {
+                    left: all,
+                    ended: all,
+                    busy: all * 3,
+                    split: all * 2,
+                    steady: all,
+                    ..Default::default()
+                })
+                .map_err(security)?;
+        }
         authority.maintain(0).map_err(security)?;
     }
     let _ = writeln!(

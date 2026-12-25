@@ -3,7 +3,9 @@ use crate::{
     Authority, EnrollmentReader, Error, Identity, Invitation, PendingEnrollment, PrivateDir,
     Result, Role, Trust, decode,
     enrollment::{Member, read_record},
-    receive, send, transport,
+    presence::{End, Presences},
+    receive, send,
+    transport::{self, Turn},
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,10 @@ use std::{
     collections::BTreeMap,
     net::{SocketAddr, TcpStream},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
@@ -51,6 +56,9 @@ pub struct NodeSummary {
     /// by to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duty: Option<crate::standby::Duty>,
+    /// Whether the machine is heard, how long it was away and why (`presence`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<crate::Presence>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -229,6 +237,9 @@ pub(crate) struct Registry {
     pub waiting: Option<crate::standby::Waiting>,
     pub superseded: bool,
     pub asked: crate::standby::Asked,
+    /// Which machines are there, and when the time was last counted for them.
+    pub presences: Presences,
+    pub passed: Instant,
 }
 fn advance_epoch(database: &Connection) -> Result<AuthorityEpoch> {
     let previous: Option<String> = database
@@ -268,6 +279,8 @@ impl Registry {
             waiting: None,
             superseded: false,
             asked: Default::default(),
+            presences: Presences::default(),
+            passed: Instant::now(),
         })
     }
     /// The registry of a standby (#582): the epoch it was given, and no authority yet.
@@ -292,6 +305,8 @@ impl Registry {
             waiting: Some(Default::default()),
             superseded: false,
             asked: Default::default(),
+            presences: Presences::default(),
+            passed: Instant::now(),
         })
     }
     /// Whether this coordinator may place work now: always where it has no standby; where it has
@@ -596,6 +611,13 @@ impl Authority {
         state.reconcile()?;
         Ok(epoch)
     }
+    /// How long this coordinator waits for a machine that is not heard, from now on.
+    pub fn be_patient(&self, patience: crate::Patience) -> Result<()> {
+        let mut state = self.access.lock()?;
+        let registry = state.registry.as_mut().ok_or(Error::Denied)?;
+        registry.presences = Presences::new(patience);
+        Ok(())
+    }
     /// Gives every worker that asks `notice` with its next heartbeat's answer, from now on and
     /// after a restart of this coordinator. An earlier revision than the one given, or other words
     /// at the same one, is refused.
@@ -624,9 +646,10 @@ impl Authority {
         ))
     }
     pub fn registry_nodes(&self) -> Result<Vec<NodeSummary>> {
-        let state = self.access.lock()?;
-        let registry = state.registry.as_ref().ok_or(Error::Denied)?;
+        let mut state = self.access.lock()?;
         let now = Instant::now();
+        state.pass(now)?;
+        let registry = state.registry.as_ref().ok_or(Error::Denied)?;
         let here = crate::standby::here(&state.database)?;
         let mut query = state.database.prepare("SELECT record,EXISTS(SELECT 1 FROM revoked WHERE revoked.node=members.node) FROM members ORDER BY node")?;
         let mut nodes = Vec::new();
@@ -684,6 +707,7 @@ impl Authority {
                         None
                     }
                 }),
+                presence: registry.presences.of(member.node).filter(|_| !revoked),
             });
         }
         Ok(nodes)
@@ -738,6 +762,38 @@ pub struct PendingHeartbeat {
     request: Heartbeat,
     received: Instant,
     certificate: Option<Member>,
+    /// This connection among all of this process, and how it ended if it ends now.
+    connection: u64,
+    end: End,
+}
+static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
+/// The system asks a machine that says nothing whether it is still there, and gives the connection
+/// up after 17 s without an answer; on Linux as well where an answer of ours is on its way to it.
+fn asked_by_the_system(socket: &TcpStream) -> Result<()> {
+    let (first, then, times) = (Duration::from_secs(5), Duration::from_secs(3), 4);
+    let socket = socket2::SockRef::from(socket);
+    socket.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(first)
+            .with_interval(then)
+            .with_retries(times),
+    )?;
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(first + then * times))?;
+    Ok(())
+}
+impl Drop for PendingHeartbeat {
+    /// The connection ends with this: how is kept for the machine it is of (`presence`), before
+    /// its place at the listener is free.
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.access.lock()
+            && let Some(registry) = &mut state.registry
+        {
+            registry
+                .presences
+                .ended(self.member.node, self.connection, self.end);
+        }
+    }
 }
 impl EnrollmentReader {
     pub(crate) fn registry(self, socket: TcpStream, deadline: Instant) -> Result<RegistryRequest> {
@@ -792,6 +848,7 @@ impl EnrollmentReader {
         // A revoked current certificate may receive only its own revocation tombstone.
         let request =
             receive(&mut stream).inspect_err(|e| crate::registry_failure("server_frame", e))?;
+        asked_by_the_system(&stream.socket()?)?;
         Ok(RegistryRequest::Heartbeat(Box::new(PendingHeartbeat {
             permit: None,
             stream,
@@ -800,6 +857,8 @@ impl EnrollmentReader {
             request,
             received: Instant::now(),
             certificate: None,
+            connection: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
+            end: End::Closed,
         })))
     }
 }
@@ -841,13 +900,36 @@ impl PendingHeartbeat {
     }
     /// One connection owns at most one authenticated registry slot. Waiting for the next
     /// complete frame is bounded independently from the completed exchange.
+    ///
+    /// A machine whose connection stays open is there, however long it says nothing (its disk or
+    /// its load holds it up): it is waited for, and the system asks it meanwhile. A client is not.
     pub fn respond_next(mut self) -> Result<Option<Self>> {
         let keep = self.request.keep_alive;
         self.reply()?;
         if !keep {
             return Ok(None);
         }
-        self.stream.set_deadline(Instant::now() + REGISTRY_TTL);
+        let began = Instant::now();
+        let most = match self.member.role {
+            Role::Worker => crate::Patience::default().busy,
+            _ => REGISTRY_TTL,
+        };
+        loop {
+            match self.stream.turn(Duration::from_secs(1)) {
+                Turn::Taken => break,
+                Turn::Over(end) => {
+                    self.end = end;
+                    return Ok(None);
+                }
+                Turn::Waits if began.elapsed() < REGISTRY_TTL => (),
+                Turn::Waits if began.elapsed() >= most || self.access.lock()?.draining => {
+                    self.end = End::Lost;
+                    return Ok(None);
+                }
+                Turn::Waits => (),
+            }
+        }
+        self.stream.set_deadline(Instant::now() + EXCHANGE_TIME);
         self.request = receive(&mut self.stream)?;
         self.received = Instant::now();
         Ok(Some(self))
@@ -929,12 +1011,13 @@ impl PendingHeartbeat {
                     database, registry, ..
                 } = &mut *state;
                 let reply = reply_step(trace, "registry_update", || {
-                    registry.as_mut().ok_or(Error::Denied)?.heartbeat(
-                        database,
-                        &self.member,
-                        &self.request,
-                        self.received,
-                    )
+                    let registry = registry.as_mut().ok_or(Error::Denied)?;
+                    let reply =
+                        registry.heartbeat(database, &self.member, &self.request, self.received)?;
+                    let leaving = self.request.draining;
+                    let node = self.member.node;
+                    registry.presences.heard(node, self.connection, leaving);
+                    Ok(reply)
                 })?;
                 reply_step(trace, "policy_reconcile", || state.reconcile())?;
                 state.count_machines()?;
@@ -1130,10 +1213,12 @@ pub struct RegistryClient {
     held: Option<Decimal>,
     notice: Option<Notice>,
     /// #582: the digest of the coordinator's copy held here (None: none is asked for), one
-    /// received since, and when the coordinator was last heard.
+    /// received since, and for how long the coordinator was asked in vain: a time in which this
+    /// computer slept, or did not get to asking, is no silence of the coordinator's.
     holds: Option<String>,
     copy: Option<Vec<u8>>,
-    heard: Instant,
+    silence: Duration,
+    asked: Instant,
     stream: Option<transport::Wire>,
     _lock: crate::authorization::FileLock,
 }
@@ -1195,7 +1280,8 @@ impl RegistryClient {
             notice: None,
             holds: None,
             copy: None,
-            heard: Instant::now(),
+            silence: Duration::ZERO,
+            asked: Instant::now(),
             stream: None,
             invitation,
             saved,
@@ -1301,6 +1387,11 @@ impl RegistryClient {
     ) -> Result<()> {
         self.sequence = self.sequence.checked_add(1).ok_or(Error::Capacity)?;
         let deadline = started.monotonic + EXCHANGE_TIME;
+        let since = std::mem::replace(&mut self.asked, started.monotonic);
+        self.silence += started
+            .monotonic
+            .saturating_duration_since(since)
+            .min(REGISTRY_TTL);
         let request = Heartbeat {
             version: Version,
             boot: self.saved.boot,
@@ -1311,7 +1402,7 @@ impl RegistryClient {
             sample,
             keep_alive: self.persistent,
             notice: self.held,
-            silent_ms: Some(self.heard.elapsed())
+            silent_ms: Some(self.silence)
                 .filter(|silent| *silent >= REGISTRY_TTL)
                 .map(|silent| silent.as_millis().try_into().unwrap_or(u32::MAX)),
             copy: self.holds.clone(),
@@ -1363,7 +1454,7 @@ impl RegistryClient {
             self.stream = Some(stream);
         }
         self.accept(reply, started)?;
-        self.heard = started.monotonic;
+        self.silence = Duration::ZERO;
         if let Some((sha256, bytes)) = copy {
             (self.holds, self.copy) = (Some(sha256), Some(bytes));
         }
@@ -1465,7 +1556,7 @@ fn sample_floor(
 #[cfg(test)]
 impl RegistryClient {
     pub(crate) fn test_silent(&mut self, silent: Duration) {
-        self.heard = Instant::now().checked_sub(silent).unwrap();
+        self.silence = silent;
     }
 }
 #[cfg(test)]

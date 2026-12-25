@@ -161,10 +161,17 @@ How another machine joins:
 - A client that closes its connection ends only its own request: the stage finishes the step it is on (a prompt's chunk) and
   gives the session back. A stage whose engine stops (it died, or stayed silent past 75 s in one call) starts a new one by
   itself and serves the next request; after four stops in ten minutes it ends, and its machine's `join` is started again.
-- With three machines or more, one that stops answering for 30 seconds is planned without: the machines left load its layers
+- With three machines or more, one that is lost is planned without: the machines left load its layers
   between them, where they hold the model, and requests are served again (503 with `Retry-After` meanwhile). They may hold
   fewer sessions than before; the requests past those wait their turn. An answer that
-  had begun waits and goes on where it was. The machine is planned with again once it is back.
+  had begun waits and goes on where it was. The machine is planned with again once it has been back for a minute, at most
+  every ten minutes.
+- When a machine counts as lost depends on what became of its connection, and `up` says which it was. One that was stopped
+  with Ctrl-C is lost after 10 seconds, one whose program ended or that the network does not reach after 30. One whose
+  connection is open while it says nothing is there and busy (it loads a model, its disk holds it up): it has 90 seconds.
+  Where the network reaches no more than half of the machines, it is rather the network than so many machines at once:
+  `up` says `HOLDING` and moves no layers for three minutes. The time for which the first machine itself slept or stood
+  still is held against no other. `glyd cluster nodes` gives the same for each machine in its field `presence`.
 - `up --standby 2` names machine 2 to coordinate where the first machine itself is lost: once more than half of the machines
   no longer hear the first one, machine 2 plans the cluster again over those left and serves the same API with the same
   token on its own 127.0.0.1:9750. The first machine, started again, follows it and stands by. The standby holds a copy of the
