@@ -140,7 +140,7 @@ mod tests {
             Some(_) => fold::Unpacker::Int4H(16),
         };
         // (`Dyn::first_takes` at a row, and a step's rows past 16)
-        let shaped = blocks && first && skinny::first_shape(rows, cols);
+        let shaped = first && skinny::first_shape(rows, cols);
         let steps = if many { pass.steps } else { Steps::Library };
         // (`Dyn::as_a_step`: where Hopper's are asked for, a prompt's pass of so few rows too)
         let past = (pass.step || steps != Steps::Library) && (EXACT_ROWS + 1..=dense_hopper::STEP_ROWS).contains(&m);
@@ -149,11 +149,11 @@ mod tests {
             Ok(match ask {
                 Ask::First => m <= skinny::FIRST_ROWS && shaped,
                 Ask::Tile => past && (known && few(1) || steps == Steps::Shared && shaped),
-                Ask::Step => past && blocks && steps == Steps::Own && dense_hopper::step_shape(rows, cols),
+                Ask::Step => past && steps == Steps::Own && dense_hopper::step_shape(rows, cols),
                 Ask::Few => few(m),
                 Ask::Lags => skinny::lagging(rows, cols, m, sms),
-                // (a model in the 12-bit layout has no product of its own at 17 to 64 rows: `Dyn::few_rows_most`)
-                Ask::Same => m <= if pass.experts || !blocks || !(known || steps != Steps::Library) { EXACT_ROWS } else { skinny::TILE_ROWS } || slices,
+                // (a model in the 12-bit layout has a product of its own at 17 to 64 rows where Hopper's steps have one alone: `Dyn::few_rows_most`)
+                Ask::Same => m <= if pass.experts || !(known && blocks || steps != Steps::Library) { EXACT_ROWS } else { skinny::TILE_ROWS } || slices,
                 Ask::Many => many && dense_hopper::enough(rows, cols, m, !blocks),
                 Ask::Decoded => !(blocks && many) && m > 64 && super::super::decodes_by(m, !blocks, super::super::unpacks_from(code, unpacker), &route)?,
             })
@@ -170,7 +170,7 @@ mod tests {
         let row = |layout, shape, pass| M.map(|m| of(H100, layout, shape, m, pass));
         // (17 to 64 rows of a step or of a prompt: the library's, and what each of the others is where it is asked for)
         let ways = [(Steps::Library, Library), (Steps::Own, Step), (Steps::Shared, Tile), (Steps::First, Sixteens)];
-        for layout in &LAYOUTS[..4] {
+        for layout in &LAYOUTS {
             for (steps, by) in ways {
                 for pass in [STEP, EXPERTS, BEFORE, PROMPT].map(|p| Pass { steps, ..p }) {
                     assert_eq!(row(*layout, (30720, 3840), pass), [First, First, by, by, Many, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
@@ -186,13 +186,6 @@ mod tests {
             // (a prompt's rows by a matrix that none of them takes: the library's, all at once)
             for (steps, _) in ways {
                 assert_eq!(row(*layout, (512, 4096), Pass { steps, ..PROMPT }), small(Library));
-            }
-        }
-        // (the 12-bit layout: Hopper's from 129 rows on, or as many as have the work, and the library's below)
-        for (shape, at) in [((30720, 3840), 6), ((3840, 4096), 6), ((512, 4096), 9)] {
-            for pass in [STEP, BEFORE, EXPERTS, PROMPT] {
-                let want: Vec<Way> = (0..M.len()).map(|i| if i >= at { Many } else { Library }).collect();
-                assert_eq!(row(None, shape, pass).to_vec(), want, "{shape:?}, {pass:?}");
             }
         }
     }

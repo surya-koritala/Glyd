@@ -22,9 +22,10 @@ const LEAST: usize = 1_800_000_000;
 const THREADS: u32 = 384;
 const OUTPUTS: usize = 256;
 
-/// The same for the lossless 12-bit layout, by the first `LOSSLESS_TILES` tiles: the fewest rows that take it, the least work, and a block's shared memory. Neither border was measured yet: the rows are those past which the older
-/// product, which decodes into registers too, needs a second tile and was behind a dense product of bf16 weights on every shape; the work is the other layouts'.
-const LOSSLESS_FROM: usize = 129;
+/// The same for the lossless 12-bit layout, by the first `LOSSLESS_TILES` tiles: the fewest rows that take it, the least work, and a block's shared memory. Neither border was measured yet: they are the other layouts'. (A development
+/// build's GLYD_ENGINE_FEW_LOSSLESS=0 leaves up to `LOSSLESS_BEFORE` rows to the older product, which decodes into registers too and needs a second tile past those.)
+const LOSSLESS_FROM: usize = FROM;
+const LOSSLESS_BEFORE: usize = 128;
 const LOSSLESS_LEAST: usize = 1_800_000_000;
 const LOSSLESS_TILES: usize = 2;
 const LOSSLESS_SHARED: [u32; LOSSLESS_TILES] = [200_960, 229_632];
@@ -42,6 +43,7 @@ const SHARED: [[u32; 3]; 4] = [[194_816, 201_984, 218_368], [205_056, 210_176, 2
 /// The product of a step's 17 to `STEP_ROWS` rows (kernels/dense_hopper.cu, `STEP_ROWS`): its rows, and a block's shared memory as `SHARED`'s layouts. Its blocks have `THREADS` threads and `OUTPUTS` outputs, one a processor.
 pub const STEP_ROWS: usize = 64;
 const STEP_SHARED: [u32; 4] = [138_496, 150_784, 163_072, 138_496];
+const LOSSLESS_STEP_SHARED: u32 = 215_296;
 
 /// Which kernels make the products of 17 to `STEP_ROWS` rows on a whole Hopper GPU, a step's and those of a prompt's pass of so few. The library's, until a model's replies by one of the others have been read
 /// against the release's and held: with `Own` those of one model did not, though the sums of its matrices did.
@@ -89,6 +91,10 @@ pub struct DenseHopper {
     kernels: [[ByArgs<ArgsOf<crate::kt::manyrows128l4>>; 3]; 4],
     // [as `SHARED`]: a step's rows (None: they are not by these, `Steps`)
     steps: Option<[ByArgs<ArgsOf<crate::kt::steprowsl4>>; 4]>,
+    // (the lossless layout's step, where the others' are these)
+    lossless_step: Option<ByArgs<ArgsOf<crate::kt::steprowsl12>>>,
+    /// Whether the lossless layout's products of up to `LOSSLESS_BEFORE` rows are the engine's own (`skinny::few_lossless`).
+    few_lossless: bool,
     /// Which kernels a step's rows have.
     step_way: Steps,
     // [as `TILES`]: the lossless layout's (None: a development build keeps the older products)
@@ -136,7 +142,7 @@ fn kinds(exact: bool) -> usize {
 }
 
 /// The arrays of a matrix in the lossless layout beside its codes: its exceptions and their steps' bounds, where copies of 16 bytes may start from them.
-fn exceptions(w: &Pack) -> Option<[u64; 2]> {
+pub(crate) fn exceptions(w: &Pack) -> Option<[u64; 2]> {
     let Words::Twelve { exc, exc_base, .. } = w.words else { return None };
     [w.data, exc, exc_base].iter().all(|a| a.is_multiple_of(16)).then_some([exc, exc_base])
 }
@@ -221,7 +227,15 @@ impl DenseHopper {
             }
             Some(steps)
         };
-        Ok(Some(DenseHopper { kernels, steps, step_way, lossless, on, sms, blocks }))
+        let few_lossless = crate::skinny::few_lossless();
+        let lossless_step = if steps.is_some() && few_lossless {
+            let k = dev.by_args::<crate::kt::steprowsl12>()?;
+            k.allow_smem(LOSSLESS_STEP_SHARED)?;
+            Some(k)
+        } else {
+            None
+        };
+        Ok(Some(DenseHopper { kernels, steps, lossless_step, few_lossless, step_way, lossless, on, sms, blocks }))
     }
 
     /// The bytes of the workspace a product takes at most, where the blocks that share a tile add it up: two of a tile's sums a block, of the tile it ends and the one it begins (a step's tiles are smaller).
@@ -256,7 +270,7 @@ impl DenseHopper {
 
     /// Whether a product of `m` rows by `w` is this one.
     pub fn takes(&self, w: &Pack, m: usize) -> bool {
-        self.reads(w) && enough(w.rows as usize, w.cols as usize, m, w.is_twelve())
+        self.reads(w) && enough(w.rows as usize, w.cols as usize, m, w.is_twelve()) && (m > LOSSLESS_BEFORE || self.few_lossless || !w.is_twelve())
     }
 
     /// Which kernels a step's products of 17 rows and more have here, where they take the matrix.
@@ -266,7 +280,8 @@ impl DenseHopper {
 
     /// Whether a product of `m` rows by `w` is `run_step`.
     pub fn takes_step(&self, w: &Pack, m: usize) -> bool {
-        self.steps.is_some() && (17..=STEP_ROWS).contains(&m) && DenseHopper::fits(w) && step_shape(w.rows as usize, w.cols as usize)
+        let fits = DenseHopper::fits(w) || self.lossless_step.is_some() && exceptions(w).is_some() && w.rows % 64 == 0 && w.cols % 64 == 0;
+        self.steps.is_some() && (17..=STEP_ROWS).contains(&m) && fits && step_shape(w.rows as usize, w.cols as usize)
     }
 
     /// `run` for a step's rows, which `takes_step` said yes to. A row's bits are its own at any number of them: the blocks' shares are a matter of the matrix and the GPU's processors.
@@ -276,9 +291,6 @@ impl DenseHopper {
     /// # Safety
     /// As `run`.
     pub unsafe fn run_step(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, ws: &Buf, done: &Buf) -> Result<()> {
-        let (Words::Tiered { blocks, .. }, Some((l, base)), Some(steps)) = (&w.words, layout(w), &self.steps) else {
-            return err("a product of a step's rows of a layout it does not read");
-        };
         let (rows, cols) = (w.rows as usize, w.cols as usize);
         let grid = step_blocks(self.sms, rows, cols);
         if !(1..=STEP_ROWS).contains(&m) || rows.div_ceil(OUTPUTS) > COUNTS || ws.bytes < grid as usize * 2 * STEP_ROWS * OUTPUTS * 4 || done.bytes < COUNTS * 4
@@ -286,6 +298,15 @@ impl DenseHopper {
             return err("a product of a step's rows: too many of them, or a workspace too small");
         }
         let map = CudaDevice::tensor_map(x, (cols as u64, m as u64, cols as u64 * 2), (64, STEP_ROWS as u32))?;
+        if let (Some(k), Some([exc, exc_base])) = (&self.lossless_step, exceptions(w)) {
+            let crate::fold::Unpacker::Twelve { hb4, .. } = crate::fold::unpacker(w)? else {
+                return err("a product of a step's rows of a layout it does not read");
+            };
+            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem LOSSLESS_STEP_SHARED, s; map, w.data, exc, exc_base, hb4, y, rows as i32, cols as i32, m as i32, ws.ptr, done.ptr, RUN);
+        }
+        let (Words::Tiered { blocks, .. }, Some((l, base)), Some(steps)) = (&w.words, layout(w), &self.steps) else {
+            return err("a product of a step's rows of a layout it does not read");
+        };
         launch!(steps[l], [grid, 1, 1], [THREADS, 1, 1], smem STEP_SHARED[l], s; map, w.data, *blocks, base, y, rows as i32, cols as i32, m as i32, ws.ptr, done.ptr, RUN)
     }
 
@@ -361,7 +382,7 @@ mod tests {
         assert_eq!(exceptions(&w(1 << 20)), Some([1 << 20, 8192]));
         assert_eq!(exceptions(&w(20)), None);
         assert!(layout(&w(1 << 20)).is_none() && !DenseHopper::fits(&w(1 << 20)));
-        assert_eq!((1..=4096).find(|&m| enough(3840, 4096, m, true)), Some(129));
+        assert_eq!([(30720, 3840), (3840, 4096)].map(|(rows, cols)| (1..=4096).find(|&m| enough(rows, cols, m, true))), [Some(65), Some(115)]);
         assert_eq!((1..=4096).find(|&m| enough(512, 4096, m, true)), Some(859));
         // (what the kernels' source says of the blocks: a slot of the rows and four row blocks, the turned sums, the barriers and a warp's scratch)
         for (t, shared) in TILES.iter().zip(LOSSLESS_SHARED) {
@@ -369,6 +390,8 @@ mod tests {
             assert_eq!(shared as usize, 1024 + 3 * slot + t.rows * 512 + 256 + 8 * 256);
             assert!(shared <= 227 * 1024);
         }
+        let slot = (STEP_ROWS * 128 + 4 * (4 * 1536 + 512 + 64)).next_multiple_of(1024);
+        assert_eq!(LOSSLESS_STEP_SHARED as usize, 1024 + 5 * slot + STEP_ROWS * 512 + 256 + 8 * 256);
     }
 
     /// A small matrix takes this product from the row count on at which a launch's fixed cost is worth it, a large one from the first; up to 64 rows none does.

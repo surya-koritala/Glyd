@@ -502,3 +502,12 @@ STEP_ROWS(l4, false, 4, 138496)
 STEP_ROWS(l5, false, 5, 150784)
 STEP_ROWS(l6, false, 6, 163072)
 STEP_ROWS(l4h, true, 4, 138496)
+
+// The lossless layout's, of five stages.
+#define STEP_ROWS_LOSSLESS(NAME, SHARED_BYTES) \
+    extern "C" __global__ void __launch_bounds__(384, 1) steprows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned int* exc, const int* exc_base, unsigned hb4, \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { \
+        static_assert(dh::Form<false, 12, 64, 1, 6, true>::SHARED == SHARED_BYTES && dh::Form<false, 12, 64, 1, 6, true>::THREADS == 384, "src/dense_hopper.rs `LOSSLESS_STEP_SHARED`"); \
+        dh::many<dh::Form<false, 12, 64, 1, 6, true>>(xmap, data, nullptr, hb4, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run, dh::Exceptions{exc, exc_base}); \
+    }
+STEP_ROWS_LOSSLESS(l12, 215296)

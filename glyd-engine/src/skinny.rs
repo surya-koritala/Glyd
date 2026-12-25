@@ -88,6 +88,8 @@ pub struct SkinnyKern {
     shared: [[By<crate::kt::rowtile2l4>; 4]; 4],
     /// [Int4, Int5, Int6, Int4H]: the tile of 1 to 16 rows, on the GPU class it was measured on (`first_measured`; kernels/tile.cu, `FIRST_ROWS`).
     first: Option<[By<crate::kt::rowtile1wl4>; 4]>,
+    /// The lossless layout's tile of 1 to 16 rows there, and its tiles of 32, 48 and 64 (kernels/tile.cu, `LOSSLESS_TILE`). GLYD_ENGINE_FEW_LOSSLESS=0 (a development build's) keeps the library's.
+    first_lossless: Option<(By<crate::kt::rowtile1wl12>, [By<crate::kt::rowtile2l12>; 3])>,
     /// GLYD_ENGINE_TILES=all (a development build's, for checks on small models): that tile takes every matrix it can, whatever its size (`first_shape`).
     first_all: bool,
     /// The rows from which a product of up to `TILE_ROWS` is the tile's, where it takes the matrix: 17 on a GPU class it was measured on, and none on another. GLYD_ENGINE_TILES=N (a development
@@ -129,6 +131,11 @@ fn tile_shared(layout: u32, m: usize) -> u32 {
 /// Its bytes for the tile of the first 16 rows: twice the outputs.
 fn first_shared(layout: u32) -> u32 {
     (4 * (FIRST_ROWS * 128 + FIRST_BLOCKS * (4 * step_bytes(layout) + 256)) + 16 * 256 * FIRST_BLOCKS) as u32
+}
+
+/// The same of the lossless layout's kernels: for `tiles` tiles of 16 rows by `blocks` row blocks, with the exceptions of a stage, 512 bytes a warp, in the scales' place, and a warp's kilobyte by which its lanes hand them out.
+fn lossless_shared(tiles: usize, blocks: usize) -> u32 {
+    (4 * (tiles * 16 * 128 + blocks * (4 * 1536 + 2 * 512)) + 16 * 256 * blocks + 2 * blocks * 1024) as u32
 }
 
 /// The tiles of 16 rows a product of `m` rows (1 to `TILE_ROWS`) takes by the tile.
@@ -268,6 +275,11 @@ pub(crate) fn lagging(rows: usize, cols: usize, m: usize, sms: i32) -> bool {
     m > 24 && lone_wave(rows / 64, sms) || m > 16 && few_blocks(rows / 64, cols, sms)
 }
 
+/// Whether the lossless layout's products of up to 128 rows are the engine's own on a whole Hopper GPU: always, but where a development build keeps the library's (GLYD_ENGINE_FEW_LOSSLESS=0).
+pub(crate) fn few_lossless() -> bool {
+    crate::tune!("GLYD_ENGINE_FEW_LOSSLESS").is_none_or(|v| v != "0")
+}
+
 /// The kernels of a layout's products of 17 rows and more, one a number of tiles (`Tiles`' order).
 macro_rules! tiles {
     ($dev:ident, $($k:ident),+) => { [$($dev.by_args::<crate::kt::$k>()?),+] };
@@ -304,6 +316,11 @@ impl SkinnyKern {
             #[cfg(feature = "dev")]
             tiles_all: Default::default(),
             first: if first { Some(tiles!(dev, rowtile1wl4, rowtile1wl5, rowtile1wl6, rowtile1wl4h)) } else { None },
+            first_lossless: if first && few_lossless() {
+                Some((dev.by_args::<crate::kt::rowtile1wl12>()?, tiles!(dev, rowtile2l12, rowtile3l12, rowtile4l12)))
+            } else {
+                None
+            },
             first_all: tiles.as_deref() == Some("all"),
             tiles_from: if shared { tiles.and_then(|v| v.parse().ok()).map_or(17, |n: usize| if n == 0 { usize::MAX } else { n.max(17) }) } else { usize::MAX },
             // (fp32 sums of 8 warps, 16 rows of x and 64 of W a row block)
@@ -331,13 +348,28 @@ impl SkinnyKern {
         for (k, layout) in kern.first.iter().flatten().zip([INT4, INT5, INT6, INT4H]) {
             k.allow_smem(first_shared(layout))?;
         }
+        if let Some((one, more)) = &kern.first_lossless {
+            one.allow_smem(lossless_shared(1, FIRST_BLOCKS))?;
+            for (k, tiles) in more.iter().zip(2..) {
+                k.allow_smem(lossless_shared(tiles, TILE_BLOCKS))?;
+            }
+        }
         Ok(kern)
+    }
+
+    /// Whether the tiles of the lossless layout read `w`: one of that layout, its arrays where copies of 16 bytes may start, its rows in whole blocks.
+    fn reads_lossless(&self, w: &Pack) -> bool {
+        self.first_lossless.is_some() && crate::dense_hopper::exceptions(w).is_some() && w.rows > 0 && w.rows % 64 == 0 && w.cols > 0
     }
 
     /// Whether the tile that all processors share takes `w`, a matrix of `whole` rows: the whole matrix here (a slice's share of the processors would be another, and so its sums), columns a multiple
     /// of the tile's 64, and a GPU class it was measured on.
     fn tile_fits(&self, w: &Pack, whole: usize) -> bool {
-        self.shared_here && SkinnyKern::takes(w) && w.rows as usize == whole && w.cols % 64 == 0 && whole.div_ceil(64 * TILE_BLOCKS) <= TILE_GROUPS
+        self.shared_here
+            && (SkinnyKern::takes(w) || self.reads_lossless(w))
+            && w.rows as usize == whole
+            && w.cols % 64 == 0
+            && whole.div_ceil(64 * TILE_BLOCKS) <= TILE_GROUPS
     }
 
     /// Whether the engine's products of `m` rows, all of them rows that decode, are the tile's for `w`, which has the few-row products (`chosen`).
@@ -365,7 +397,7 @@ impl SkinnyKern {
     /// what they are: a row's bits are its own in every pass of up to 16.
     pub fn first_takes(&self, w: &Pack, whole: usize) -> bool {
         self.first.is_some()
-            && SkinnyKern::takes(w)
+            && (SkinnyKern::takes(w) || self.reads_lossless(w))
             && w.rows as usize == whole
             && w.cols % 64 == 0
             && whole.div_ceil(64 * FIRST_BLOCKS) <= TILE_GROUPS
@@ -377,17 +409,20 @@ impl SkinnyKern {
     /// # Safety
     /// As `gemv` (`gemv_wide`), x aligned to 16 bytes.
     pub unsafe fn first(&self, s: Stream, w: &Pack, x: u64, (y, wide): (u64, bool), m: usize) -> Result<()> {
-        let (Words::Tiered { blocks, tiers, .. }, Some(kernels)) = (w.words, &self.first) else {
-            return err("the tile of 1 to 16 rows has no kernel here, or not this layout's words");
-        };
         if !self.first_takes(w, w.rows as usize) || !(1..=FIRST_ROWS).contains(&m) || x % 16 != 0 {
             return err(format!("a tile of {m} rows by {} x {}: a matrix it takes, 1 to {FIRST_ROWS} rows aligned to 16 bytes", w.rows, w.cols));
         }
-        let layout = tiers[0] >> 24;
-        let b = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
         let (rows, cols) = (w.rows as usize, w.cols as usize);
         // (a block a processor, and no more than there are stages)
         let grid = (rows.div_ceil(64 * FIRST_BLOCKS) * (cols / 64)).min(self.sms.max(1) as usize) as u32;
+        if let (Words::Twelve { exc, exc_base, sym }, Some((k, _))) = (w.words, &self.first_lossless) {
+            return launch!(k, [grid, 1, 1], [256, 1, 1], smem lossless_shared(1, FIRST_BLOCKS), s; w.data, exc, exc_base, x, y, w.rows as i32, w.cols as i32, m as i32, sym[0], wide as i32, self.parts.ptr, self.done.ptr);
+        }
+        let (Words::Tiered { blocks, tiers, .. }, Some(kernels)) = (w.words, &self.first) else {
+            return err("the tile of 1 to 16 rows has no kernel here, or not this layout's words");
+        };
+        let layout = tiers[0] >> 24;
+        let b = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
         let base = if layout == INT4H { tiers[1] } else { 0 };
         launch!(kernels[b], [grid, 1, 1], [256, 1, 1], smem first_shared(layout), s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, self.parts.ptr, self.done.ptr)
     }
@@ -403,18 +438,23 @@ impl SkinnyKern {
     /// # Safety
     /// As `gemv` (`gemv_wide`), x aligned to 16 bytes.
     pub unsafe fn tile(&self, s: Stream, w: &Pack, x: u64, (y, wide): (u64, bool), m: usize) -> Result<()> {
-        let Words::Tiered { blocks, tiers, .. } = w.words else { return err("the shared tile takes the block words of the Int4, Int5 and Int6 layouts") };
         if !self.tile_fits(w, w.rows as usize) || !(1..=TILE_ROWS).contains(&m) || x % 16 != 0 {
             return err(format!(
                 "a shared tile of {m} rows by {} x {}: columns in 64s, 1 to {TILE_ROWS} rows aligned to 16 bytes, on a GPU class it was measured on",
                 w.rows, w.cols
             ));
         }
-        let layout = tiers[0] >> 24;
-        let b = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
         let (rows, cols) = (w.rows as usize, w.cols as usize);
         // (a block a processor, and no more than there are stages)
         let grid = (rows.div_ceil(64 * TILE_BLOCKS) * (cols / 64)).min(self.sms.max(1) as usize) as u32;
+        if let (Words::Twelve { exc, exc_base, sym }, Some((_, k))) = (w.words, &self.first_lossless) {
+            // (no tile of 16 rows alone: fewer take the next one)
+            let tiles = tile_tiles(m).max(2);
+            return launch!(k[tiles - 2], [grid, 1, 1], [128, 1, 1], smem lossless_shared(tiles, TILE_BLOCKS), s; w.data, exc, exc_base, x, y, w.rows as i32, w.cols as i32, m as i32, sym[0], wide as i32, self.parts.ptr, self.done.ptr);
+        }
+        let Words::Tiered { blocks, tiers, .. } = w.words else { return err("the shared tile takes the block words of the Int4, Int5 and Int6 layouts") };
+        let layout = tiers[0] >> 24;
+        let b = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
         let base = if layout == INT4H { tiers[1] } else { 0 };
         launch!(self.shared[b][tile_tiles(m) - 1], [grid, 1, 1], [128, 1, 1], smem tile_shared(layout, m), s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, self.parts.ptr, self.done.ptr)
     }
@@ -563,6 +603,10 @@ mod tests {
     /// The shared tile's sizes: what kernels/tile.cu asserts of its own, the sums' room, and the kernel each number of rows takes.
     #[test]
     fn the_shared_tile_has_the_sizes_its_kernels_have() {
+        assert_eq!(
+            [(1, FIRST_BLOCKS), (2, TILE_BLOCKS), (3, TILE_BLOCKS), (4, TILE_BLOCKS)].map(|(t, b)| lossless_shared(t, b)),
+            [147_456, 86_016, 94_208, 102_400]
+        );
         assert_eq!([32, 48, 64].map(|m| tile_shared(INT4, m)), [43008, 51200, 59392]);
         assert_eq!([32, 48, 64].map(|m| tile_shared(INT5, m)), [47104, 55296, 63488]);
         assert_eq!([32, 48, 64].map(|m| tile_shared(INT6, m)), [51200, 59392, 67584]);
@@ -1240,10 +1284,14 @@ mod bench {
                             theirs as f64 / 1048576.0,
                             100.0 * tf / 104.0
                         );
-                        // (which of the engine's three products takes so many rows: the tile of 16, a step's, a prompt's; and the rows of a tile of it)
+                        // (which of the engine's products takes so many rows: the tile of 16, a step's, a prompt's, or for a step's by GLYD_ENGINE_STEP_ROWS the shared tile or the tile of 16 in several launches; and the
+                        // rows of a tile of it)
+                        use crate::dense_hopper::Steps;
                         let kind = |m: usize| match &many {
                             _ if (1..=FIRST_ROWS).contains(&m) && kern.first_takes(&d.pack, rows) => Some((0, FIRST_ROWS)),
                             Some(k) if k.takes_step(&d.pack, m) => Some((1, k.tile_rows(&d.pack, m))),
+                            Some(k) if k.step_way() == Steps::Shared && kern.first_takes(&d.pack, rows) && kern.tiled(&d.pack, rows, m) => Some((3, TILE_ROWS)),
+                            Some(k) if k.step_way() == Steps::First && (17..=TILE_ROWS).contains(&m) && kern.first_takes(&d.pack, rows) => Some((4, TILE_ROWS)),
                             Some(k) if k.takes(&d.pack, m) => Some((2, k.tile_rows(&d.pack, m))),
                             _ => None,
                         };
@@ -1256,6 +1304,13 @@ mod bench {
                         let by = |w: &Pack, x: u64, m: usize| match (&many, kind(m)) {
                             // SAFETY: as above.
                             (_, Some((0, _))) => unsafe { kern.first(dev.stream, w, x, (y.ptr, false), m) },
+                            // SAFETY: as above.
+                            (_, Some((3, _))) => unsafe { kern.tile(dev.stream, w, x, (y.ptr, false), m) },
+                            (_, Some((4, _))) => (0..m).step_by(FIRST_ROWS).try_for_each(|at| {
+                                let (xa, ya) = (x + (at * cols * 2) as u64, y.ptr + (at * rows * 2) as u64);
+                                // SAFETY: as above, rows `at` on.
+                                unsafe { kern.first(dev.stream, w, xa, (ya, false), FIRST_ROWS.min(m - at)) }
+                            }),
                             // SAFETY: as above.
                             (Some(k), Some((1, _))) => unsafe { k.run_step(dev.stream, w, x, y.ptr, m, &ws, &done) },
                             // SAFETY: as above.

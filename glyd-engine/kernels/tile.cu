@@ -1,4 +1,4 @@
-// The products of 17 to 64 rows, and on Hopper of 1 to 16, on the four-, five- and six-bit block layouts (glyd-gpu/src/pack.rs): y [M, N] = x [M, K] W^T, the matrix cut in equal shares over all of the GPU's processors.
+// The products of 17 to 64 rows, and on Hopper of 1 to 16, on the four-, five- and six-bit block layouts and on Hopper the lossless 12-bit one (glyd-gpu/src/pack.rs): y [M, N] = x [M, K] W^T, the matrix cut in equal shares over all of the GPU's processors.
 //
 // After Marlin, vLLM's kernel for such products: csrc/quantization/marlin/marlin_template.h and marlin.cu of https://github.com/vllm-project/vllm, Apache License 2.0, Copyright (C) Marlin.2024 Elias Frantar,
 // modified by Neural Magic, adapted from https://github.com/IST-DASLab/marlin. Taken from it: a block a processor; rows of x and weights both staged in shared memory a few stages ahead by asynchronous
@@ -22,6 +22,20 @@ template <> struct Step<Int4H2> { static constexpr int BYTES = 512; };
 template <> struct Step<glib::Int5> { static constexpr int BYTES = 640; };
 template <> struct Step<glib::Int6> { static constexpr int BYTES = 768; };
 
+// The lossless 12-bit layout (glib::Nib), whose weights are the release's to the bit: a step's codes of the weights' high bytes, then their low bytes as they are. The few weights whose high byte has no code are exceptions, a
+// step's run of them from exc_base[step] on, which a warp has in shared memory with its stage: up to EXC bytes for its two steps, and where there are more it reads them from global memory.
+struct Lossless {
+    const unsigned char* data;
+    const uint32_t* exc;
+    const int32_t* exc_base;
+    uint32_t hb4;  // (the high bytes' base, in each byte)
+    static constexpr int EXC = 512;
+    struct St {
+        uint32_t low[8], high[8];
+    };
+};
+template <> struct Step<Lossless> { static constexpr int BYTES = 1536; };
+
 // A lane's words of a step whose codes are at p.
 __device__ __forceinline__ void load_codes(glib::Int4::St& st, const uint8_t* p, int lane) {
     const uint2 *l = (const uint2*)p + lane, a = l[0], b = l[32];
@@ -36,6 +50,28 @@ __device__ __forceinline__ void load_codes(glib::Int6::St& st, const uint8_t* p,
     const uint2 *l = (const uint2*)(p + 256) + lane, a = l[0], b = l[32];
     st.hi[0] = ((const uint32_t*)p)[lane], st.hi[1] = ((const uint32_t*)p)[lane + 32];
     st.lo[0] = a.x, st.lo[1] = a.y, st.lo[2] = b.x, st.lo[3] = b.y;
+}
+
+// A lane's words of a step of the lossless layout whose codes are at p: its low bytes and its high ones, four a word, with the step's exceptions, entries `from` to `to` of the matrix's (`copy`: shared memory from entry `at` on;
+// at < 0: read from global memory). `scratch`: the warp's 256 words, zero before and after, by which the lanes hand each other the exceptions, 32 of them at a time.
+__device__ __forceinline__ void load_lossless(Lossless::St& st, const Lossless& f, const uint8_t* p, int from, int to, const uint32_t* copy, int at, int lane, uint32_t* scratch) {
+    const uint4 *l = (const uint4*)p + lane, c = l[0], a = l[32], b = l[64];
+    const uint32_t codes[4] = {c.x, c.y, c.z, c.w};
+    st.low[0] = a.x, st.low[1] = a.y, st.low[2] = a.z, st.low[3] = a.w, st.low[4] = b.x, st.low[5] = b.y, st.low[6] = b.z, st.low[7] = b.w;
+#pragma unroll
+    for (int i = 0; i < 8; i++) st.high[i] = glib::Nib::high1(codes[i >> 1], f.hb4, i & 1);
+    if (to > from) {
+        for (int k = from + lane; k < to; k += 32) {
+            const uint32_t x = at >= 0 ? copy[k - at] : __ldg(f.exc + k), i = x & 31;
+            ((uint8_t*)scratch)[(((x >> 5) & 31) * 8 + (i >> 2)) * 4 + (i & 3)] = (uint8_t)(x >> 16);
+        }
+        __syncwarp();
+        uint4* const mine = (uint4*)(scratch + 8 * lane);
+        const uint4 u = mine[0], v = mine[1];
+        st.high[0] ^= u.x, st.high[1] ^= u.y, st.high[2] ^= u.z, st.high[3] ^= u.w, st.high[4] ^= v.x, st.high[5] ^= v.y, st.high[6] ^= v.z, st.high[7] ^= v.w;
+        mine[0] = mine[1] = make_uint4(0u, 0u, 0u, 0u);
+        __syncwarp();
+    }
 }
 
 // (v & mask) | top in one instruction: with the two constants in registers, as the compiler would take two instructions to save the registers.
@@ -83,6 +119,11 @@ __device__ __forceinline__ void weights(const glib::Int4H& f, const glib::Int4::
     }
 }
 
+__device__ __forceinline__ void weights(const Lossless&, const Lossless::St& st, int q, uint32_t (&R)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; i++) R[i] = __byte_perm(st.low[2 * q + (i >> 1)], st.high[2 * q + (i >> 1)], i & 1 ? 0x7362 : 0x5140);
+}
+
 // The exact four-bit layout's weights by bf16x2 products alone: a scale of twelve bits is the sum of two bf16s, its first eight bits and its last four, a code (four bits) by the last four is exact, and one rounding of
 // the sum of both products is the rounded product of the code and the whole scale. Five instructions a pair beside nine, and the bits of the form above.
 __device__ __forceinline__ void weights(const Int4H2& f, const glib::Int4::St& st, int q, uint32_t (&R)[4]) {
@@ -123,15 +164,21 @@ __device__ __forceinline__ void set_aside(float (&acc)[8][4], int4* kept, int wa
     }
 }
 
+template <class Fmt> constexpr bool LOSSLESS = false;
+template <> constexpr bool LOSSLESS<Lossless> = true;
+template <class Fmt> __device__ __forceinline__ const unsigned char* scales_of(const Fmt& f) { return f.scales; }
+__device__ __forceinline__ const unsigned char* scales_of(const Lossless&) { return nullptr; }
+
 // The sizes of a tile of MT times 16 rows by RBB row blocks, KW warps along the columns and NB stages in shared memory; in pieces of 16 bytes.
 template <class Fmt, int MT, int RBB, int KW, int NB> struct Tile {
     static constexpr int THREADS = 32 * RBB * KW, TM = 16 * MT;
     static constexpr int XR = 4 * KW, X = TM * XR, XN = (X + THREADS - 1) / THREADS;                                     // a row of x's columns of a stage, all of them, copies a thread
     static constexpr int SB = Step<Fmt>::BYTES / 16, WR = 2 * KW * SB, W = RBB * WR, WN = (W + THREADS - 1) / THREADS;  // a step's codes, a row block's, all of them, copies a thread
-    static constexpr int SR = 8 * KW, S = RBB * SR, STAGE = X + W + S;                                                  // a row block's scales, all of them
+    static constexpr int SR = LOSSLESS<Fmt> ? 32 * KW : 8 * KW, S = RBB * SR, STAGE = X + W + S;                         // a row block's scales, or its exceptions, a piece a thread; all of them
     static constexpr int SUMS = 8 * 32 * RBB, PART = MT * SUMS;                                                         // a warp a row block's sums of 16 rows, and of the tile
-    static constexpr int SHARED = 16 * (NB * STAGE + SUMS);
-    static_assert(S <= THREADS && KW == 2);
+    static constexpr int SCRATCH = LOSSLESS<Fmt> ? 2 * THREADS : 0;                                                     // (`load_lossless`)
+    static constexpr int SHARED = 16 * (NB * STAGE + SUMS + SCRATCH);
+    static_assert(S <= THREADS && KW == 2 && (!LOSSLESS<Fmt> || 16 * 32 == Lossless::EXC));
 };
 
 // K a multiple of 32 KW, N of 64, M at most the tile's rows. parts: two of the tile's sums a block of the grid; done: two counts for each group of RBB row blocks, 0 before and after. wide: y of floats, the sums as they are.
@@ -152,7 +199,7 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
     const uint32_t base = (uint32_t)__cvta_generic_to_shared(sh);
     const int xr = tid / C::XR, xc = tid % C::XR, x_way = K / 8, w_way = K / 16 * C::SB, s_way = K / 32 * 8;
     const uint32_t x_to = base + 16 * (xr * C::XR + (xc ^ (xr & 7 & (C::XR - 1)))), w_to = base + 16 * (C::X + tid), s_to = base + 16 * (C::X + C::W + tid);
-    const int4 *const x4 = (const int4*)x, *const w4 = (const int4*)f.data, *const s4 = (const int4*)f.scales;
+    const int4 *const x4 = (const int4*)x, *const w4 = (const int4*)f.data, *const s4 = (const int4*)scales_of(f);
     int fu = u0, fs = s, fg = g, x_at = xr * x_way + xc + s * C::XR, w_at = g * RBB * w_way + s * C::WR, s_at = (g * RBB + tid / C::SR) * s_way + s * C::SR + tid % C::SR, x_d[C::XN], w_d[C::WN];
     bool x_has[C::XN], w_has[C::WN], s_has;
 #pragma unroll
@@ -162,10 +209,31 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
     const auto group = [&]() {
 #pragma unroll
         for (int i = 0; i < C::WN; i++) w_has[i] = tid + C::THREADS * i < C::W && fg * RBB + (tid + C::THREADS * i) / C::WR < RB;
-        s_has = tid < C::S && fg * RBB + tid / C::SR < RB;
+        s_has = !LOSSLESS<Fmt> && tid < C::S && fg * RBB + tid / C::SR < RB;
     };
     group();
-    const auto fetch = [&](uint32_t to) {
+    // The lossless layout: where the runs of exceptions of this warp's two steps begin and end, for the stages in shared memory, the one that is read first (`runs`), and for the next one to be fetched (`soon`): asked for a stage
+    // ahead, since how much is copied goes by them. The stages past the block's last one and the row blocks past the matrix have none.
+    constexpr bool LL = LOSSLESS<Fmt>;
+    [[maybe_unused]] int runs[NB][3], soon[3];
+    const auto ask = [&]() {
+        if constexpr (LL) {
+            soon[0] = soon[1] = soon[2] = 0;
+            if (fu < u1 && fg * RBB + rb < RB) {
+                const int32_t* const e = f.exc_base + ((int64_t)(fg * RBB + rb) * (K / 16) + 4 * fs + 2 * kw);
+#pragma unroll
+                for (int i = 0; i < 3; i++) soon[i] = __ldg(e + i);
+            }
+        }
+    };
+    const auto fetch = [&](uint32_t to, int stage) {
+        if constexpr (LL) {
+#pragma unroll
+            for (int i = 0; i < 3; i++) runs[stage][i] = soon[i];
+            int at, some;
+            glib::exc_copy(soon[0], soon[2], Lossless::EXC, at, some);
+            if (4 * lane < some) glib::cp_async16(s_to + to, f.exc + at + 4 * lane, 16);
+        }
         if (fu < u1) {
 #pragma unroll
             for (int i = 0; i < C::XN; i++)
@@ -177,6 +245,7 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
             fu++, x_at += C::XR, w_at += C::WR, s_at += C::SR;
             if (++fs == S) fs = 0, fg++, x_at -= x_way, w_at += (RBB - 1) * w_way, s_at += (RBB - 1) * s_way, group();
         }
+        ask();
         glib::cp_commit();
     };
     const auto wait = [&]() {
@@ -194,15 +263,26 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
     const int r8 = lane & 7 & (C::XR - 1), c0 = 4 * kw + (lane >> 4);
     const uint32_t x_rd = base + 16 * ((lane & 15) * C::XR + (c0 ^ r8)), x_rd1 = base + 16 * ((lane & 15) * C::XR + ((c0 + 2) ^ r8));
     const uint8_t *const w_rd = (uint8_t*)sh + 16 * (C::X + rb * C::WR + 2 * kw * C::SB), *const s_rd = (uint8_t*)sh + 16 * (C::X + C::W + rb * C::SR + 8 * kw + (lane >> 2));
-    const auto load = [&](int k, uint32_t at) {
+    [[maybe_unused]] uint32_t* const scratch = (uint32_t*)(sh + NB * C::STAGE + C::SUMS) + 256 * warp;
+    if constexpr (LL) {
+        ((uint4*)scratch)[2 * lane] = ((uint4*)scratch)[2 * lane + 1] = make_uint4(0u, 0u, 0u, 0u);
+        __syncwarp();  // (before a lane hands another one an exception)
+    }
+    const auto load = [&](int k, uint32_t at, int stage) {
 #pragma unroll
         for (int j = 0; j < MT; j++) glib::ldmatrix_x4(a[k][j], (k ? x_rd1 : x_rd) + at + 16 * 16 * C::XR * j);
-        load_codes(st[k], w_rd + at + 16 * C::SB * k, lane);
-        if (k == 0) {
-            const int4 c = *(const int4*)(s_rd + at);
-            st[0].sc[0] = c.x, st[0].sc[1] = c.y, st[0].sc[2] = c.z, st[0].sc[3] = c.w;
+        if constexpr (LL) {
+            int first, some;
+            glib::exc_copy(runs[stage][0], runs[stage][2], Lossless::EXC, first, some);
+            load_lossless(st[k], f, w_rd + at + 16 * C::SB * k, runs[stage][k], runs[stage][k + 1], (const uint32_t*)((const uint8_t*)sh + 16 * (C::X + C::W + 32 * warp) + at), some < 0 ? -1 : first, lane, scratch);
         } else {
-            st[1].sc[0] = st[0].sc[0], st[1].sc[1] = st[0].sc[1], st[1].sc[2] = st[0].sc[2], st[1].sc[3] = st[0].sc[3];
+            load_codes(st[k], w_rd + at + 16 * C::SB * k, lane);
+            if (k == 0) {
+                const int4 c = *(const int4*)(s_rd + at);
+                st[0].sc[0] = c.x, st[0].sc[1] = c.y, st[0].sc[2] = c.z, st[0].sc[3] = c.w;
+            } else {
+                st[1].sc[0] = st[0].sc[0], st[1].sc[1] = st[0].sc[1], st[1].sc[2] = st[0].sc[2], st[1].sc[3] = st[0].sc[3];
+            }
         }
     };
     const auto products = [&](int k) {
@@ -221,10 +301,11 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
     float4* const met = (float4*)(sh + NB * C::STAGE);
 
     zero();
+    ask();
 #pragma unroll
-    for (int i = 0; i < NB - 1; i++) fetch(16 * C::STAGE * i);
+    for (int i = 0; i < NB - 1; i++) fetch(16 * C::STAGE * i, i);
     wait();
-    load(0, 0);
+    load(0, 0, 0);
     uint32_t p = 0, before = 16 * C::STAGE * (NB - 1);  // the stage that is read, and the one before it, which is free for the copies: their places
     [[maybe_unused]] int from = u0;       // (the stage the sums were begun at, and whether a part of them is set aside: in the places of `met` that this thread writes its half to when the tile is done)
     [[maybe_unused]] bool kept = false;
@@ -232,13 +313,16 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
     static_assert(RUN == 0 || MT == 1, "the places of `met` hold the part set aside of 16 rows' sums");
     for (int u = u0; u < u1;) {
         const uint32_t next = p == 16 * C::STAGE * (NB - 1) ? 0 : p + 16 * C::STAGE;
-        load(1, p);
-        fetch(before);
+        load(1, p, 0);
+        fetch(before, NB - 1);
         wait();
         products(0);
-        load(0, next);
+        load(0, next, 1);
         products(1);
         before = p, p = next, u++;
+        if constexpr (LL)
+#pragma unroll
+            for (int i = 0; i < 3 * (NB - 1); i++) runs[i / 3][i % 3] = runs[i / 3 + 1][i % 3];
         if (++s < S && u < u1) {
             if constexpr (RUN > 0)
                 if ((u - from) % RUN == 0) set_aside(acc[0], aside, 32 * RBB, kept, true), kept = true;
@@ -379,6 +463,24 @@ ROW_TILE(2l4h, Int4H, 2, 43008)
 ROW_TILE(3l4h, Int4H, 3, 51200)
 ROW_TILE(4l4h, Int4H, 4, 59392)
 #undef ROW_TILE
+// The lossless layout's, on Hopper alone.
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#define LOSSLESS_BODY(MT, RBB, RUN, SHARED_) \
+    static_assert(rowtile::Tile<rowtile::Lossless, MT, RBB, 2, 4>::SHARED == SHARED_, "lossless_shared"); \
+    rowtile::tile_body<rowtile::Lossless, MT, RBB, 2, 4, RUN>(rowtile::Lossless{data, exc, exc_base, hb4}, x, y, N, K, M, wide != 0, (float4*)parts, done);
+#else
+#define LOSSLESS_BODY(MT, RBB, RUN, SHARED_)
+#endif
+#define LOSSLESS_TILE(NAME, THREADS, MT, RBB, RUN, SHARED_) \
+    extern "C" __global__ void __launch_bounds__(THREADS, 1) NAME(const unsigned char* data, const unsigned int* exc, const int* exc_base, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned hb4, int wide, float* parts, int* done) { \
+        LOSSLESS_BODY(MT, RBB, RUN, SHARED_) \
+    }
+LOSSLESS_TILE(rowtile2l12, 128, 2, 2, 0, 86016)
+LOSSLESS_TILE(rowtile3l12, 128, 3, 2, 0, 94208)
+LOSSLESS_TILE(rowtile4l12, 128, 4, 2, 0, 102400)
+LOSSLESS_TILE(rowtile1wl12, 256, 1, 4, 64, 147456)
+#undef LOSSLESS_TILE
+#undef LOSSLESS_BODY
 // 16 rows by 256 outputs, for the products of 1 to 16 rows on Hopper. Measured there on an H100 PCIe beside the 128 outputs above and at up to ten stages: a processor of that class needs more bytes on their way, and more warps to
 // unpack them, than a tile half as wide has. Their sums are begun anew every 64 stages, 2,048 inputs of a warp's.
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
