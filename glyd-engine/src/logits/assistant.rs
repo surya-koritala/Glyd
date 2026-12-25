@@ -281,3 +281,35 @@ pub(super) fn as_in_its_rounds(case: &str, dir: &Path, o: &DynOpts) -> Result<us
     }
     Ok((fails > 0) as usize)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dynamic::gemma4::made_for;
+    use crate::gemma4::ConfigG4;
+
+    /// A draft model reads the keys and values of the model it was made for. One made for another width, with other tokens, or whose heads are not those that wrote the keys is named as another
+    /// model's before anything of it is loaded; one that is the model's own is taken, whether its config names the width or not.
+    #[test]
+    fn a_draft_model_of_another_model_is_named_as_one() {
+        let c = ConfigG4::parse(super::super::GEMMA4_RANDOM_CONFIG, None, false).unwrap();
+        let of = |from: &str, to: &str, width: Option<u64>| {
+            assert!(from.is_empty() || CONFIG.contains(from), "{from}");
+            let text = if from.is_empty() { CONFIG.to_string() } else { CONFIG.replacen(from, to, 1) };
+            made_for(&ConfigG4::parse(&text, None, true).unwrap(), width, &c).map_err(|e| e.msg)
+        };
+        assert_eq!((of("", "", Some(512)), of("", "", None)), (Ok(()), Ok(())));
+        let said = |r: std::result::Result<(), String>, why: &str| {
+            assert!(r.as_ref().is_err_and(|e| e.contains(why) && e.contains("the draft model of another one")), "{r:?}")
+        };
+        said(of("", "", Some(384)), "made for a model 384 wide, and this one is 512");
+        said(of(r#""vocab_size": 4096"#, r#""vocab_size": 8192"#, Some(512)), "8192 tokens, and this model 4096");
+        for (from, to) in [
+            (r#""num_attention_heads": 4"#, r#""num_attention_heads": 2"#),
+            (r#""num_key_value_heads": 2"#, r#""num_key_value_heads": 1"#),
+            (r#""num_global_key_value_heads": 1"#, r#""num_global_key_value_heads": 2"#),
+        ] {
+            said(of(from, to, Some(512)), "attention heads are not those that write");
+        }
+    }
+}

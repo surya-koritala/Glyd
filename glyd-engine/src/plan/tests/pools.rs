@@ -855,11 +855,15 @@ fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
         assert!(said.is_none_or(|s| s.contains(&format!("for {n} users")) && s.contains(&format!("--users {DRAFT_USERS} "))));
     }
     assert_eq!(of(&["serve", &m, "--users", "32", "--no-draft"]), (32, false, None));
-    // (one whose config describes no draft model of this one is left out of a server's plan, and the plan says so)
-    let bad = model_dir("draftleft", "another", r#"{"model_type": "gemma4_unified_assistant"}"#);
-    let a = args(&["serve", &m, "--machine", "h100", "--context", "2048", "--users", "4", "--draft", bad.to_str().unwrap()]);
-    let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
-    assert!(matches!(&p.head, Head::Left(why) if why.starts_with("its config describes no draft model")), "{p:?}");
+    // (one whose config describes no draft model, or that of a model of another width, is left out of a server's plan, and the plan says why)
+    let mut other: serde_json::Value = serde_json::from_str(&assistant_config()).unwrap();
+    other["backbone_hidden_size"] = 2560.into();
+    for (config, why) in [(r#"{"model_type": "gemma4_unified_assistant"}"#.to_string(), "config.json"), (other.to_string(), "made for a model 2560 wide")] {
+        let bad = model_dir("draftleft", "another", &config);
+        let a = args(&["serve", &m, "--machine", "h100", "--context", "2048", "--users", "4", "--draft", bad.to_str().unwrap()]);
+        let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+        assert!(matches!(&p.head, Head::Left(said) if said.starts_with("the one found does not fit this model") && said.contains(why)), "{p:?}");
+    }
     let (_, held, said) = of(&["run", &m, "--draft", own]);
     assert!(held && said.is_none(), "{said:?}");
     // (the one packed with the model, by the repo beside the release the pack was made from, not by the pack's own name)

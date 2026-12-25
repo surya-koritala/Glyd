@@ -6965,7 +6965,7 @@ pub mod sizing {
                     let h = match crate::cli::own_draft_kind(dir).then(|| crate::dynamic::split::described_draft(model.0, dir, model.1)).flatten()? {
                         Ok(h) if crate::dynamic::follows_rings(&h) => h,
                         Ok(_) => return Some(Err("it does not guess for several requests at once".to_string())),
-                        Err(e) => return Some(Err(format!("its config describes no draft model for this model ({})", e.msg))),
+                        Err(e) => return Some(Err(format!("the one found does not fit this model ({})", e.msg))),
                     };
                     let values: usize = h.mats.iter().map(|m| m.rows * m.cols).sum();
                     ((values as f64 * bits(Layout::Int6) / 8.0) as u64, Some(crate::dynamic::HeadRoom::of(&h, low, chunk)))

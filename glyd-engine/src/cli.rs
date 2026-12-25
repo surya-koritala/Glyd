@@ -3505,10 +3505,16 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     let draft = draft_dir(a, Some(dir))
         .filter(|d| one.drafts && (plan.draft > 0 || beside.is_some()) && own_draft_kind(d))
         .map(|d| (d, a.num("draft-tokens", most).unwrap_or(most).clamp(1, if beside.is_some() { most } else { plan.chunk - 1 })));
+    // (one made for another model would read this one's keys and values wrongly: it is left, and the start says why. Several users' plan has left it already, and says so itself)
+    let misfit = draft.as_ref().and_then(|(at, _)| crate::dynamic::split::described_draft(&d, at, m)?.err());
+    if let (Some((at, _)), Some(e)) = (&draft, &misfit) {
+        ui.borrow_mut().line(&format!("Not loaded: {}, which does not fit this model ({}).", drafter_said(at, dir), e.msg));
+    }
+    let draft = draft.filter(|_| misfit.is_none());
     // (a draft model of any family, where one is named or found beside the model and is not the row's own kind: the plan kept its memory)
     let other = draft_dir(a, Some(dir)).filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
     // (a release's folder without the draft model its download would bring: planned for, and not there)
-    if draft.is_none() && other.is_none() && (plan.draft > 0 || beside.is_some()) {
+    if draft.is_none() && misfit.is_none() && other.is_none() && (plan.draft > 0 || beside.is_some()) {
         ui.borrow_mut()
             .line(&format!("No draft model lies beside {name}, though the plan has room for one: --draft DIR names it, --no-draft plans without one."));
     }

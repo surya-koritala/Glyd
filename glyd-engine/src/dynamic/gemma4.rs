@@ -87,7 +87,7 @@ pub fn load_of(
     }
     let c = ConfigG4::load_for_of(dir, m, false)?;
     let spec = match draft {
-        Some((d, k)) => Some(super::DraftSpec { dir: d, desc: describe_draft(&ConfigG4::load_for(d, true)?, &c), k, experts: None }),
+        Some((d, k)) => Some(super::DraftSpec { dir: d, desc: describe_draft(&draft_config(d, &c)?, &c), k, experts: None }),
         None => None,
     };
     super::Dyn::new(dir, m, lowered_of(dir, m, &c)?, spec, o)
@@ -95,7 +95,32 @@ pub fn load_of(
 
 /// The draft model in `dir` ("-assistant") beside the model whose config is `m`, described without loading either: what a plan counts of it.
 pub fn draft_of(dir: &std::path::Path, m: &crate::runtime::config::ModelConfig) -> crate::ffi::Result<ModelDesc> {
-    Ok(describe_draft(&ConfigG4::load_for(dir, true)?, &ConfigG4::of(m, None, false)?))
+    let c = ConfigG4::of(m, None, false)?;
+    Ok(describe_draft(&draft_config(dir, &c)?, &c))
+}
+
+/// The config of the draft model in `dir`, which has to be one made for the model `c` (`made_for`).
+pub(crate) fn draft_config(dir: &std::path::Path, c: &ConfigG4) -> crate::ffi::Result<ConfigG4> {
+    let m = crate::runtime::config::ModelConfig::load(dir)?;
+    let dc = ConfigG4::load_for_of(dir, &m, true)?;
+    made_for(&dc, m.top.get("backbone_hidden_size").and_then(serde_json::Value::as_u64), c)?;
+    Ok(dc)
+}
+
+/// Whether the draft model `dc` was made for the model `c`. Its queries read that model's keys and values, so the heads that wrote them have to be of the number and width its own are; its tokens are that
+/// model's; and the state it goes on from is as wide as that model's (`width`: what its config says of it).
+pub(crate) fn made_for(dc: &ConfigG4, width: Option<u64>, c: &ConfigG4) -> crate::ffi::Result<()> {
+    let heads = |c: &ConfigG4| [c.heads, c.kv_heads, c.global_kv_heads, c.head_dim, c.global_head_dim, c.k_eq_v as usize];
+    let why = if width.is_some_and(|w| w != c.hidden as u64) {
+        format!("it was made for a model {} wide, and this one is {}", width.unwrap_or(0), c.hidden)
+    } else if dc.vocab != c.vocab {
+        format!("it has {} tokens, and this model {}", dc.vocab, c.vocab)
+    } else if heads(dc) != heads(c) || !dc.kinds.iter().all(|k| c.kinds.contains(k)) {
+        "its attention heads are not those that write this model's keys and values".to_string()
+    } else {
+        return Ok(());
+    };
+    crate::ffi::err(format!("{why}: it is the draft model of another one"))
 }
 
 /// Whether the config is EmbeddingGemma 2's (its text model's type: `embed::ENCODERS`'s), which `load_of` lowers from its description alone.
