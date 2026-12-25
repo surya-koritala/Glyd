@@ -68,6 +68,8 @@ pub const KERNELS: &[&str] = &[
     "attention_few_4",
     "attention_few_5",
     "attention_few_8",
+    "attention_heads_8",
+    "attention_heads_16",
     "attention_many_8_1",
     "attention_many_8_2",
     "attention_many_16_1",
@@ -130,6 +132,9 @@ pub const KERNELS: &[&str] = &[
     "many_16_4",
 ];
 
+/// Those of them that only the form with registers has (`Gpu::registers`).
+const REGISTERS_ONLY: [&str; 3] = ["places", "attention_heads_8", "attention_heads_16"];
+
 /// The kernels of `source`, their arithmetic compiled as it is written: the one place that compiles any. Metal by itself compiles for its fast mode, in which
 /// the compiler may order a sum anew and take out a step that algebra says does nothing, as the rounding of a weight is (`gq_weights`). What it makes of that
 /// is each compiler's own: another chip or macOS could give other values, with no error. In the safe mode it may do neither; a product and a sum in one
@@ -160,12 +165,12 @@ impl Gpu {
     }
 
     /// The GPU with its kernels in one of their two forms.
-    fn built(registers: bool) -> Result<Gpu> {
+    pub(super) fn built(registers: bool) -> Result<Gpu> {
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| Error("Metal names no GPU on this computer".into()))?;
         let queue = device.newCommandQueue().ok_or_else(|| Error("Metal: no command queue".into()))?;
         let lib = library(&device, &format!("#define GLYD_REGISTERS {}\n{SOURCE}", registers as u8))?;
         let mut pipes = HashMap::new();
-        for &k in KERNELS.iter().filter(|&&k| registers || k != "places") {
+        for &k in KERNELS.iter().filter(|k| registers || !REGISTERS_ONLY.contains(k)) {
             let f = lib.newFunctionWithName(&NSString::from_str(k)).ok_or_else(|| Error(format!("Metal: no kernel {k}")))?;
             let p = device.newComputePipelineStateWithFunction_error(&f).map_err(|e| Error(format!("Metal: kernel {k}: {}", e.localizedDescription())))?;
             if p.maxTotalThreadsPerThreadgroup() < LANES {
@@ -899,10 +904,10 @@ impl Pass<'_> {
     }
 
     /// Rows of `width` values of src (one a token, the tokens `run` of the batch) into their sequence's cache of `ctx` rows at the tokens' positions (`pos`,
-    /// each held below `ctx`).
+    /// each held below `ctx`), two bytes a value there (bf16).
     pub fn kv_store(&mut self, src: &Buf, cache: &Buf, pos: &Buf, width: usize, run: Range<usize>, ctx: usize) -> Result<()> {
         let (n, sa, pa) = (run.len(), sz(&[4, run.start, width]), sz(&[4, run.start]));
-        need("kv_store", &[(src, sa, sz(&[4, n, width]), "rows"), (cache, 0, sz(&[4, ctx, width]), "cache"), (pos, pa, sz(&[4, n]), "positions")])?;
+        need("kv_store", &[(src, sa, sz(&[4, n, width]), "rows"), (cache, 0, sz(&[2, ctx, width]), "cache"), (pos, pa, sz(&[4, n]), "positions")])?;
         below(pos, run, ctx, "kv_store")?;
         self.run("kv_store", &[Arg::At(src, sa), Arg::B(cache), Arg::At(pos, pa), Arg::U32(u(width)?), Arg::U32(u(ctx)?)], (n, 1, 1))
     }
@@ -938,8 +943,8 @@ impl Pass<'_> {
             "attention",
             &[
                 (q, qa, sz(&[4, n, heads, hd]), "queries"),
-                (kc, 0, sz(&[4, rows, kv, hd]), "keys"),
-                (vc, 0, sz(&[4, rows, kv, vd]), "values"),
+                (kc, 0, sz(&[2, rows, kv, hd]), "keys"),
+                (vc, 0, sz(&[2, rows, kv, vd]), "values"),
                 (out, oa, sz(&[4, n, heads, vd]), "output"),
                 (pos, pa, sz(&[4, n]), "positions"),
                 (sinks.unwrap_or(pos), 0, if sinks.is_some() { sz(&[4, heads]) } else { 0 }, "sinks"),
@@ -955,14 +960,21 @@ impl Pass<'_> {
         // (each launch: its kernel, the tokens before it, its groups, their SIMD groups and memory, the query heads of each key head before its own)
         let pairs = eights / 16 * 16;
         let mut launches = vec![
-            (format!("attention_many_{width}_2"), 0, (pairs / 16, heads), 1, 0, 0),
-            (format!("attention_many_{width}_1"), pairs, ((eights - pairs) / 8, heads), 1, 0, 0),
+            (format!("attention_many_{width}_2"), 0, (pairs / 16, heads), 1, 0, 0, 0),
+            (format!("attention_many_{width}_1"), pairs, ((eights - pairs) / 8, heads), 1, 0, 0, 0),
         ];
         let (places, a_key) = (&pos.read::<u32>()[at..at + n], heads / kv);
-        let mut skip = 0;
+        let (least, mut skip) = (super::heads_by_matrices(&self.gpu.name, hd.max(vd)), 0);
         while skip < a_key {
-            let some = super::HEADS_AT_ONCE.into_iter().find(|&h| h <= a_key - skip).unwrap_or(1);
-            let name = format!("attention_few_{some}");
+            // (heads whose widths are whole eights are the rows of a matrix, where they are enough of them to pay for its eight)
+            let left = (a_key - skip).min(super::HEADS_AT_ONCE[0]);
+            let (name, some) = match self.gpu.registers && super::in_eights(hd, vd) && left >= least {
+                true => (format!("attention_heads_{width}"), left),
+                false => {
+                    let some = super::HEADS_AT_ONCE.into_iter().find(|&h| h <= left).unwrap_or(1);
+                    (format!("attention_few_{some}"), some)
+                }
+            };
             let widest = self.gpu.widest(&name)?;
             // (the parts of a token whose last position is `p`; those of the run's last token for all of it, or each token's own where replies are exact)
             let parts = |p: u32| super::attention_parts(kv, some, vd, if window == 0 { p as usize + 1 } else { window.min(p as usize + 1) }).min(widest);
@@ -970,13 +982,13 @@ impl Pass<'_> {
             while from < n {
                 let wide = parts(if self.exact { places[from] } else { places[n - 1] });
                 let to = if self.exact { from + places[from..].iter().take_while(|&&p| parts(p) == wide).count() } else { n };
-                launches.push((name.clone(), from, (kv, to - from), wide, 4 * wide * some * vd, skip));
+                launches.push((name.clone(), from, (kv, to - from), wide, 4 * wide * some * vd, skip, some));
                 from = to;
             }
             skip += some;
         }
         self.beside(|p| {
-            launches.iter().filter(|l| l.2 .0 > 0 && l.2 .1 > 0).try_for_each(|&(ref kernel, from, groups, wide, shared, skip)| {
+            launches.iter().filter(|l| l.2 .0 > 0 && l.2 .1 > 0).try_for_each(|&(ref kernel, from, groups, wide, shared, skip, some)| {
                 let a = [
                     Arg::At(q, qa + sz(&[4, from, heads, hd])),
                     Arg::B(kc),
@@ -993,6 +1005,7 @@ impl Pass<'_> {
                     Arg::B(sinks.unwrap_or(pos)),
                     Arg::U32(sinks.is_some() as u32),
                     Arg::U32(u(skip)?),
+                    Arg::U32(u(some)?),
                 ];
                 p.run_with(kernel, &a, (groups.0, groups.1, 1), wide, shared)
             })
@@ -1319,7 +1332,7 @@ impl Pass<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cut, parts_of, plan_runs, Arg, DenseRef, Gpu, Pairs, Plan, EXPERT_PARTS, ONE_ORDER, PARTS, RUN, TILES};
+    use super::{cut, parts_of, plan_runs, Arg, DenseRef, Gpu, Pairs, Plan, EXPERT_PARTS, ONE_ORDER, PARTS, RUN, SOURCE, TILES};
     use crate::runtime::metal::quant::QMat;
     use crate::runtime::reference::matvec;
     use crate::runtime::reference::testing::{fill, rel};
@@ -1367,6 +1380,7 @@ mod tests {
             );
         }
         assert!(super::super::HEADS_AT_ONCE.iter().all(|h| g.widest(&format!("attention_few_{h}")).unwrap() >= 1));
+        assert!(!g.registers || [8, 16].iter().all(|w| g.widest(&format!("attention_heads_{w}")).unwrap() >= 1));
     }
 
     /// The launches a product's tokens are cut in take each token once and in order, from 1 to 300 tokens, in groups that hold them all; `many`, and `own`
@@ -1445,6 +1459,55 @@ mod tests {
         p.wait().unwrap();
         assert_eq!(y.read::<f32>()[..2], [(a + b) - b, a.mul_add(c, a) - a * c]);
         assert!(y.read::<f32>().iter().all(|&v| v != a), "rounding leaves another value than algebra's");
+    }
+
+    /// A code made a number by its bits is the one a conversion gives: every code of every width, by itself and as a weight under 2,048 scales over all bf16's
+    /// normal values of both signs, to the bit, for the two values a lane of `few` takes at once and for the four of the matrices made in the registers.
+    #[test]
+    fn a_code_made_a_number_by_its_bits_is_the_code() {
+        let kernel = "
+            template <uint BITS> void coded(device float* out, uint2 at, ushort2 codes, float s) {
+                float2 exact = float2(codes) - float(1u << (BITS - 1)), was = gq_rounded(exact, float2(s));
+                float2 two = gq_weights<BITS>(codes, float2(s));
+                float4 four = gq_weights<BITS>(ushort4(codes, codes.yx), float4(s));
+                for (uint i = 0; i < 2; i++) {
+                    device float* o = out + 5 * (at.x + i * at.y);
+                    o[0] = exact[i]; o[1] = was[i]; o[2] = two[i]; o[3] = four[i]; o[4] = four[3 - i];
+                }
+            }
+            kernel void coded_all(device const float* scales [[buffer(0)]], device float* out [[buffer(1)]], uint3 g [[threadgroup_position_in_grid]],
+                                  uint l [[thread_index_in_simdgroup]]) {
+                ushort code = ushort(l);
+                float s = scales[g.x];
+                device float* mine = out + (ulong)g.x * 5 * 112;
+                coded<6>(mine, uint2(l, 32), ushort2(code, code + 32), s);
+                if (l < 16) coded<5>(mine + 5 * 64, uint2(l, 16), ushort2(code, code + 16), s);
+                if (l < 8) coded<4>(mine + 5 * 96, uint2(l, 8), ushort2(code, code + 8), s);
+            }";
+        let mut g = Gpu::open().unwrap();
+        let source = format!("#define GLYD_REGISTERS {}\n{SOURCE}{kernel}", g.registers as u8);
+        let f = super::library(&g.device, &source).unwrap().newFunctionWithName(&NSString::from_str("coded_all")).unwrap();
+        g.pipes.insert("coded_all", g.device.newComputePipelineStateWithFunction_error(&f).unwrap());
+        // (a scale times 65,537 times a code stays below the largest f32: the exponents from 1 to 230)
+        let mut scales: Vec<f32> = (0..1024u32).map(|i| f32::from_bits(((1 + i * 229 / 1023) << 23) | ((i * 37 % 128) << 16))).collect();
+        scales.extend(scales.clone().iter().map(|s| -s));
+        let (sb, out) = (g.upload(&scales).unwrap(), g.buffer(4 * 5 * 112 * scales.len()).unwrap());
+        let mut p = g.pass().unwrap();
+        p.run("coded_all", &[Arg::B(&sb), Arg::B(&out)], (scales.len(), 1, 1)).unwrap();
+        p.wait().unwrap();
+        for (rows, &s) in out.read::<f32>().chunks(5 * 112).zip(&scales) {
+            for (i, o) in rows.chunks(5).enumerate() {
+                let (bits, code) = if i < 64 {
+                    (6, i)
+                } else if i < 96 {
+                    (5, i - 64)
+                } else {
+                    (4, i - 96)
+                };
+                assert_eq!(o[0], code as f32 - (1 << (bits - 1)) as f32, "{bits} bits, code {code}");
+                assert!(o[1].is_finite() && o[2..].iter().all(|v| v.to_bits() == o[1].to_bits()), "{bits} bits, code {code}, scale {s:e}: {o:?}");
+            }
+        }
     }
 
     /// The kernels' weights are the pack's to the bit, for scales from 2^-24 to 2^16 times the usual ones: a token that is one at column k and zero elsewhere

@@ -655,6 +655,9 @@ pub enum AttnRounding {
     /// Everything in f32 (transformers in float32: the fixtures of `tests/runtime`, `ModelDesc::f32_arithmetic`). No builder names it: no family's
     /// release is served in f32.
     F32,
+    /// `F32`, but the keys and values kept bf16, each rounded once as the cache takes it (the normed and rotated key, the value): the Metal backend's
+    /// (`ModelDesc::f32_over_bf16_keys`). No builder names it either.
+    Kept,
     /// FlashAttention's: each product's output, the normed and rotated queries and keys and the values bf16 (as a bf16 cache holds them),
     /// the scores and their softmax f32, the probabilities rounded to bf16 before they weigh the values, the output rounded, and again after
     /// its norm and its gate; a rotary's cos and sin f32. The families with no rotary name it (Inkling, Inkling 2, the Nemotron-H layout): with
@@ -3776,6 +3779,16 @@ pub struct ModelDesc {
 }
 
 impl ModelDesc {
+    /// `f32_arithmetic`, with every attention's keys and values kept bf16 (`AttnRounding::Kept`): the description as the Metal backend runs it.
+    pub fn f32_over_bf16_keys(&mut self) {
+        self.f32_arithmetic();
+        for b in self.blocks.iter_mut().chain(self.mtp.iter_mut().flat_map(|m| m.blocks.iter_mut())) {
+            if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
+                a.rounding = AttnRounding::Kept;
+            }
+        }
+    }
+
     /// Every rounding point a description names in f32: the attentions' (`AttnRounding::F32`), the residual streams', the norms' (the blocks', the final
     /// one, the latent attentions' q and key-value latents', a latent block of experts'), the head's (`Head::rounding`): the description as transformers
     /// runs it in float32, which the fixtures of `tests/runtime` were recorded in.

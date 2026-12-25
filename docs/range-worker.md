@@ -327,13 +327,13 @@ nothing on the command line changes. What differs from a stage on an NVIDIA GPU:
   the same way (its residual rounded to bf16 where a stage begins), the random models' logits agree within 5e-6 of the
   largest but where a value lies within the two sides' last-bit difference of half a bf16 step and rounds the other way
   (2.2e-4 seen once).
-- Keys and values are f32 (the backend's), every session's made at `prepare`; chunks of at most 512 tokens (`--chunk`).
+- Keys and values are bf16 (the backend's), every session's made at `prepare`; chunks of at most 512 tokens (`--chunk`).
   A pass of the stage's layers is sized under the GPU's deadline at the context's end; a chunk longer than that runs as
   several passes (the last of at least the head's rows), with the same boundary and logits as one pass. The head on at
   most 8 rows (`--head-rows`).
 - Sampling: a chunk's `sampling` is drawn as on an NVIDIA GPU, by glyd serve's sampler on the last row, from the row's
   f32 logits read on the host (the token a GPU's view of the row gives, seed for seed). Two sessions a stage
-  (`--sessions 2`), each its own f32 keys and values.
+  (`--sessions 2`), each its own keys and values.
 - Not on Metal yet, refused in words before a chunk runs: `verify` chunks and `keep_previous`. `describe` says
   `verify_rows` 0.
 - A release given with penguin's layout (`--layout mma` or `mma12`, as `glyd cluster` names penguin) runs as stored: the
