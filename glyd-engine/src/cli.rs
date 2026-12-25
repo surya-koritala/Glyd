@@ -2231,8 +2231,10 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                 // (the step watchdog's bound: the operator's, else sized where the engine runs from the longest pass a round may hold)
                 crate::runtime::context::Context::current().watch.set_operator(watchdog_of(a).unwrap_or(None));
                 let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
-                if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
-                    ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));
+                match (sched.host_tier_state(), a.has("kv-host-memory")) {
+                    ((false, Some(why)), true) => ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}.")),
+                    ((true, _), _) => ui.borrow_mut().line(&crate::runtime::context::Context::current().figures.kv_host.line()),
+                    _ => {}
                 }
                 if let Some(k) = kept.take() {
                     sched.take_in(k);
@@ -3599,8 +3601,8 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
     if e.drafts_with_head() && !(head.is_some() && e.head_follows()) {
-        // (the head's rounds are checked and gone back in in the same room. One that follows a server's sequences needs none, as its guesses ride in the steps and one that is not kept is left with the
-        // place its states are in; or it has made its own, where it guesses for a request that runs alone)
+        // (the head's rounds are checked and gone back in in the same room. One that follows a server's sequences needs none: its guesses ride in the steps, and one that is not kept is left with the
+        // row or the place its states are in)
         e.make_guess_room().map_err(oom)?;
     }
     if let Some(h) = head {
