@@ -1,0 +1,1 @@
+- A server that gives its cache back to the GPU and finds no memory for it when it wants it again no longer runs one of its conversations slower from then on: the step recorded for the conversation in the first place is made again with the cache at the next try. The replies were the same.

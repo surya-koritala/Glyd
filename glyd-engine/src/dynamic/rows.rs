@@ -1788,7 +1788,7 @@ impl Dyn {
         let most: Vec<usize> = keep.iter().zip(&covers).map(|(&k, &c)| users * seq_blocks(k, self.ctx, c)).collect();
         // the old rooms given back first
         self.dev.sync()?;
-        let graphed = self.graph.take().is_some();
+        self.regraph |= self.graph.take().is_some();
         (self.kc, self.vc) = (Buf::zeroed(4)?, Buf::zeroed(4)?);
         // (the places of guessed rows and the rings of held rows too, where they are made anew below. A server makes its engine ready twice, and one of a single sequence comes here both times: with the old
         // ones still counted, a plan of one whole context had no room for new ones, and the draft head guessed nothing)
@@ -1937,9 +1937,10 @@ impl Dyn {
         });
         self.rgraphs.clear();
         self.pieces.clear();
-        // (sequence 0's graph again, on the pools and its tables)
-        if graphed {
+        // (sequence 0's graph again, on the pools and its tables: owed until it is captured, where the GPU had no memory for the pools the first time)
+        if self.regraph {
             self.capture_graph()?;
+            self.regraph = false;
         }
         Ok(())
     }
@@ -2667,6 +2668,7 @@ impl Dyn {
         let n: usize = inputs.iter().map(Vec::len).sum();
         let writes: Vec<(usize, usize, usize)> = inputs.iter().enumerate().map(|(s, t)| (s, 0, t.len())).collect();
         self.host_before(&writes)?;
+        self.host_aside();
         let (mut parts, mut pos, mut last, mut ropes, mut tokens) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (slot, t) in inputs.iter().enumerate() {
             parts.push(self.part_of(slot, tokens.len(), t.len(), 0)?);
@@ -2752,6 +2754,7 @@ impl Dyn {
         self.select(slot)?;
         let (total, ch) = (tokens.len(), self.chunk.max(1));
         self.host_before(&[(slot, 0, total)])?;
+        self.host_aside();
         let bound = self.boundary();
         let keep: Vec<(super::Slot, usize, Buf)> = bound.iter().map(|&(s, w)| Ok((s, w, Buf::new(total * w * 2)?))).collect::<Result<_>>()?;
         let pos = Buf::new(4 * total)?;
@@ -2874,6 +2877,7 @@ impl Dyn {
                 return err(format!("the cache has no room for an input of {total} tokens"));
             }
             self.host_before(&[(slot, self.n, n)])?;
+            self.host_aside();
             let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
             self.dev.sync()?;
             self.pos.write(0, &pos)?;
@@ -2987,6 +2991,9 @@ impl Dyn {
         }
         let timed = super::prof::begin();
         self.host_before(&[(slot, start, tokens.len())])?;
+        if score.is_some() {
+            self.host_aside();
+        }
         let r = self.chunk_alone(slot, tokens, last, score)?;
         self.host_window()?;
         self.kv12_stepped();
@@ -5460,11 +5467,19 @@ impl ModelStep for Dyn {
     fn host_ahead(&mut self, slots: &[i32]) {
         self.host_ahead_of(slots)
     }
+    fn host_spare(&mut self, slot: i32, on: bool) {
+        if let (Ok(slot), Some(pg)) = (usize::try_from(slot), self.paged.as_mut()) {
+            pg.pages.spare(slot, on);
+        }
+    }
     fn host_price(&self, keys: &[u128], tokens: usize) -> Option<(usize, usize)> {
         self.host_price_of(keys, tokens)
     }
     fn host_copies(&self) -> Option<crate::kv_host::Copies> {
         self.host_figures()
+    }
+    fn host_measure(&mut self) -> Result<Option<(f64, f64)>> {
+        self.host_measure_again()
     }
     fn host_save(&mut self, keys: &[u128]) -> Result<()> {
         self.host_save_of(keys)
