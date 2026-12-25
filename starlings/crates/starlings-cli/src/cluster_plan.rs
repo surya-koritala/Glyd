@@ -159,7 +159,22 @@ pub struct Plan {
     pub bytes: Vec<u64>,
     /// The form every stage loads the weights in.
     pub form: Form,
+    /// The sessions every stage holds at once.
+    pub sessions: u32,
 }
+
+/// How many sessions a plan is to hold at once, each with its own keys and values on every stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sessions {
+    /// This many, or the plan is refused with the number that does fit.
+    Exactly(u32),
+    /// As many as fit, this many at most: at the level and the context one session is planned at,
+    /// which are not lowered for more of them (#200).
+    UpTo(u32),
+}
+
+/// The sessions a cluster holds where none are named, if they fit.
+pub const DEFAULT_SESSIONS: u32 = 8;
 
 /// Why `:hummingbird` is not planned: its experts come from a calibration a stage does not load.
 const NO_HUMMINGBIRD: &str =
@@ -412,8 +427,8 @@ pub fn level_tag(model: &str) -> Result<(&str, Option<&str>)> {
 }
 
 /// Asks the engine for the plan of `model` (of `layers` layers) at `level` (None: the best that
-/// fits) over `members` (`context` tokens, `sessions` at once), writing the machine description
-/// in `dir` (private).
+/// fits) over `members` (`context` tokens, as many `sessions` at once), writing the machine
+/// description in `dir` (private).
 #[allow(clippy::too_many_arguments)]
 pub fn plan(
     engine: &Path,
@@ -422,7 +437,7 @@ pub fn plan(
     level: Option<&str>,
     members: &[Member],
     context: u32,
-    sessions: u32,
+    sessions: Sessions,
     layers: u32,
     dir: &Path,
 ) -> Result<Plan> {
@@ -439,85 +454,149 @@ pub fn plan(
         }
         tagged
     };
-    let ask = |level: Option<&str>, context: u32| -> Result<(serde_json::Value, String)> {
-        let mut command = Command::new(engine);
-        command
-            .arg("fit")
-            .arg(tagged(level))
-            .arg("--machine")
-            .arg(&file)
-            .args(["--json", "--context", &context.to_string()])
-            .args(["--users", &sessions.to_string()])
-            .env_clear()
-            .envs(environment)
-            .env("GLYD_NO_PROBE", "1")
-            .stdin(Stdio::null());
-        if let Some(path) = std::env::var_os("PATH") {
-            command.env("PATH", path);
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            command.env("HOME", home);
-        }
-        let out = command
-            .output()
-            .map_err(|e| format!("{} fit: {e}", engine.display()))?;
-        if out.stdout.len() > MAX_ANSWER {
-            return Err("the engine's plan is too long to read".into());
-        }
-        let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-        // (a refusal's words are on its standard error: its first lines)
-        let said = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]).into_owned();
-        Ok((answer, said))
-    };
+    let ask =
+        |level: Option<&str>, context: u32, users: u32| -> Result<(serde_json::Value, String)> {
+            let mut command = Command::new(engine);
+            command
+                .arg("fit")
+                .arg(tagged(level))
+                .arg("--machine")
+                .arg(&file)
+                .args(["--json", "--context", &context.to_string()])
+                .args(["--users", &users.to_string()])
+                .env_clear()
+                .envs(environment)
+                .env("GLYD_NO_PROBE", "1")
+                .stdin(Stdio::null());
+            if let Some(path) = std::env::var_os("PATH") {
+                command.env("PATH", path);
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                command.env("HOME", home);
+            }
+            let out = command
+                .output()
+                .map_err(|e| format!("{} fit: {e}", engine.display()))?;
+            if out.stdout.len() > MAX_ANSWER {
+                return Err("the engine's plan is too long to read".into());
+            }
+            let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+            // (a refusal's words are on its standard error: its first lines)
+            let said =
+                String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]).into_owned();
+            Ok((answer, said))
+        };
     plan_with(ask, level, members, context, sessions, layers)
 }
 
-/// `plan`'s reading of the engine's answers (`ask`: its `fit` at a level and a context).
+/// `plan`'s reading of the engine's answers (`ask`: its `fit` at a level, a context and a number
+/// of sessions).
 fn plan_with(
-    ask: impl Fn(Option<&str>, u32) -> Result<(serde_json::Value, String)>,
+    ask: impl Fn(Option<&str>, u32, u32) -> Result<(serde_json::Value, String)>,
     level: Option<&str>,
     members: &[Member],
     context: u32,
-    sessions: u32,
+    sessions: Sessions,
     layers: u32,
 ) -> Result<Plan> {
-    let (answer, said) = ask(level, context)?;
-    let mut plan = read(&answer, &said, members, layers)?;
-    // (#1440: the prompt chunk of the engine's own plan, which one card's `glyd serve` uses)
-    plan.form = plan
-        .form
-        .with_chunk(answer["chunk"].as_u64().unwrap_or(0), context);
-    if let Err(words) = sessions_held(&answer, sessions) {
-        // #1316: and the longest context at which the same level holds every session, where
-        // there is one (the engine's own plan, asked again at shorter contexts). Only whether the
-        // sessions are held is searched: at a short context the engine may plan the model whole
-        // on one GPU, which is no cluster's plan but holds them (the third run: 8B at kestrel,
-        // 128k, two sessions, was refused with no context named for that). The context found is
-        // then planned as `up` will plan it, and named only where that plan is taken.
-        let level = plan.form.level.clone();
-        let holds = |context: u32| {
-            ask(Some(&level), context).is_ok_and(|(answer, _)| {
-                (answer["spread"].is_object() || answer["placement_gpus"].is_object())
-                    && sessions_held(&answer, sessions).is_ok()
-            })
-        };
-        return Err(match longest(context, holds) {
-            Some(fits) => match ask(Some(&level), fits)
-                .and_then(|(answer, said)| read(&answer, &said, members, layers))
-            {
-                Ok(_) => format!(
-                    "{words}; at {} the longest context that holds all {sessions} is {fits} \
-                     tokens (--ctx {fits})",
-                    plan.form.words()
-                ),
-                Err(why) => format!(
-                    "{words}; at {} all {sessions} are held at {fits} tokens of context or \
-                     fewer, where the engine's plan is not one this cluster runs: {why}",
-                    plan.form.words()
-                ),
-            },
-            None => words,
-        });
+    let planned = |level: Option<&str>, users: u32| {
+        let (answer, said) = ask(level, context, users)?;
+        let mut plan = read(&answer, &said, members, layers)?;
+        // (#1440: the prompt chunk of the engine's own plan, which one card's `glyd serve` uses)
+        plan.form = plan
+            .form
+            .with_chunk(answer["chunk"].as_u64().unwrap_or(0), context);
+        plan.sessions = users;
+        Ok::<_, String>((plan, answer))
+    };
+    let first = match sessions {
+        Sessions::Exactly(sessions) => sessions,
+        Sessions::UpTo(_) => 1,
+    };
+    // The plan of `users` sessions at a level, where every stage holds them and their inputs
+    // (`up::stage_total`).
+    let holding = |level: &str, users: u32| {
+        let (plan, answer) = planned(Some(level), users).ok()?;
+        let room =
+            |(bytes, member): (&u64, &Member)| crate::up::stage_total(*bytes, users) <= member.free;
+        (sessions_held(&answer, users).is_ok()
+            && plan.form.level == level
+            && plan.bytes.iter().zip(members).all(room))
+        .then_some(plan)
+    };
+    let fit = |level: &str| {
+        the_most(first.saturating_sub(1), |users| holding(level, users))
+            .map_or(1, |plan| plan.sessions)
+    };
+    let (mut plan, answer) = match planned(level, first) {
+        Ok(planned) => planned,
+        // (the engine refuses so many sessions: the number that does fit is named)
+        Err(words) if first > 1 => {
+            let Ok((one, _)) = planned(level, 1) else {
+                return Err(words);
+            };
+            let fit = fit(&one.form.level);
+            return Err(format!(
+                "{words}; {fit} of the {first} sessions asked fit these machines at {} \
+                 (--sessions {fit})",
+                one.form.words()
+            ));
+        }
+        Err(words) => return Err(words),
+    };
+    let held = sessions_held(&answer, first);
+    let named = plan.form.level.clone();
+    match (held, sessions) {
+        (Ok(()), Sessions::Exactly(_)) => {}
+        (Ok(()), Sessions::UpTo(most)) => {
+            if let Some(more) = the_most(most, |users| holding(&named, users)) {
+                plan = more;
+            }
+        }
+        (Err(None), _) => {
+            return Err("the engine's plan does not say how many sessions it holds at once".into());
+        }
+        (Err(Some(_)), _) => {
+            // (the engine's plan of too many sessions is one session's: the most that fit are
+            // asked for)
+            let fit = fit(&named);
+            let words = format!(
+                "the engine's plan holds {fit} session(s) at once at {} tokens of context, not \
+                 the {first} asked: every session's keys and values do not fit beside the layers \
+                 on these GPUs; start with --sessions {fit}, a shorter --ctx, or another machine",
+                answer["context"].as_u64().unwrap_or(0)
+            );
+            // #1316: and the longest context at which the same level holds every session, where
+            // there is one (the engine's own plan, asked again at shorter contexts). Only whether
+            // the sessions are held is searched: at a short context the engine may plan the model
+            // whole on one GPU, which is no cluster's plan but holds them (the third run: 8B at
+            // kestrel, 128k, two sessions, was refused with no context named for that). The
+            // context found is then planned as `up` will plan it, and named only where that plan
+            // is taken.
+            let holds = |context: u32| {
+                ask(Some(&named), context, first).is_ok_and(|(answer, _)| {
+                    (answer["spread"].is_object() || answer["placement_gpus"].is_object())
+                        && sessions_held(&answer, first).is_ok()
+                })
+            };
+            return Err(match longest(context, holds) {
+                Some(fits) => match ask(Some(&named), fits, first)
+                    .and_then(|(answer, said)| read(&answer, &said, members, layers))
+                {
+                    Ok(_) => format!(
+                        "{words}; at {} the longest context that holds all {first} is {fits} \
+                         tokens (--ctx {fits})",
+                        plan.form.words()
+                    ),
+                    Err(why) => format!(
+                        "{words}; at {} all {first} are held at {fits} tokens of context or \
+                         fewer, where the engine's plan is not one this cluster runs: {why}",
+                        plan.form.words()
+                    ),
+                },
+                None => words,
+            });
+        }
     }
     match level {
         Some(named) if named != plan.form.level => Err(format!(
@@ -553,26 +632,42 @@ pub fn longest(context: u32, holds: impl Fn(u32) -> bool) -> Option<u32> {
 /// The step of `longest`'s contexts.
 const CONTEXT_STEP: u32 = 1024;
 
-/// That the engine's plan holds every session asked at once (its `users`). Each stage is started
-/// with all of them (`--sessions`), each its own keys and values beside the stage's layers; where
-/// they do not all fit there, the planner plans fewer (a lossy level's stages one sequence) and
-/// says so, and a stage started with more would run out of GPU memory while it loads (#1316: the
-/// 8B at kestrel, 128k tokens, 2 sessions on two 24 GB cards was planned at one session's 14.0
-/// GiB and its first stage failed allocating the second's). Refused in words instead.
-pub fn sessions_held(answer: &serde_json::Value, sessions: u32) -> Result<()> {
-    let held = answer["users"].as_u64().unwrap_or(0);
-    if held >= u64::from(sessions) {
-        return Ok(());
+/// The plan of the most sessions, 2 to `most`, that `holding` gives one for (it is taken to give
+/// one for every number below one it does): `most` is asked for first, then at most four more.
+fn the_most(most: u32, holding: impl Fn(u32) -> Option<Plan>) -> Option<Plan> {
+    if most < 2 {
+        return None;
     }
-    if held == 0 {
-        return Err("the engine's plan does not say how many sessions it holds at once".into());
+    if let Some(all) = holding(most) {
+        return Some(all);
     }
-    Err(format!(
-        "the engine's plan holds {held} session(s) at once at {} tokens of context, not the \
-         {sessions} asked: every session's keys and values do not fit beside the layers on \
-         these GPUs; start with --sessions {held}, a shorter --ctx, or another machine",
-        answer["context"].as_u64().unwrap_or(0)
-    ))
+    let (mut best, mut low, mut high) = (None, 1, most);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        match holding(mid) {
+            Some(plan) => (best, low) = (Some(plan), mid),
+            None => high = mid,
+        }
+    }
+    best
+}
+
+/// That the engine's plan holds every session asked at once (its `users`): else how many it does,
+/// where it says so. Each stage is started with all of them (`--sessions`), each its own keys and
+/// values beside the stage's layers; where they do not all fit there, the planner plans fewer (a
+/// lossy level's stages one sequence) and says so, and a stage started with more would run out of
+/// GPU memory while it loads (#1316: the 8B at kestrel, 128k tokens, 2 sessions on two 24 GB
+/// cards was planned at one session's 14.0 GiB and its first stage failed allocating the
+/// second's). `plan_with` refuses it in words instead.
+fn sessions_held(
+    answer: &serde_json::Value,
+    sessions: u32,
+) -> std::result::Result<(), Option<u64>> {
+    match answer["users"].as_u64() {
+        Some(held) if held >= u64::from(sessions) => Ok(()),
+        Some(held) if held > 0 => Err(Some(held)),
+        _ => Err(None),
+    }
 }
 
 /// The engine's words for a plan it does not give (`said`: its standard error, else its JSON's
@@ -711,6 +806,7 @@ pub fn read(
         ranges,
         bytes,
         form,
+        sessions: 1,
     })
 }
 
@@ -1037,7 +1133,7 @@ mod tests {
         let two = [member(20), member(20)];
         // (whole on one GPU up to 16k; two stages holding both sessions up to 96k; above, one)
         let engine = |whole: u32, both: u32| {
-            move |_: Option<&str>, context: u32| {
+            move |_: Option<&str>, context: u32, _: u32| {
                 let mut a = if context <= whole {
                     answer(stages(&[]))
                 } else {
@@ -1053,7 +1149,7 @@ mod tests {
             Some("penguin"),
             &two,
             131_072,
-            2,
+            Sessions::Exactly(2),
             12,
         )
         .unwrap_err();
@@ -1064,11 +1160,27 @@ mod tests {
         );
         // (the one named loads: the plan at it is the cluster's two stages, both sessions held)
         for level in [Some("penguin"), None] {
-            let plan = plan_with(engine(16_384, 98_304), level, &two, 98_304, 2, 12).unwrap();
+            let plan = plan_with(
+                engine(16_384, 98_304),
+                level,
+                &two,
+                98_304,
+                Sessions::Exactly(2),
+                12,
+            )
+            .unwrap();
             assert_eq!(plan.ranges, [[0, 6], [6, 12]]);
         }
         // (where every context that holds both is one the engine plans on one GPU, that is said)
-        let e = plan_with(engine(16_384, 8_192), None, &two, 131_072, 2, 12).unwrap_err();
+        let e = plan_with(
+            engine(16_384, 8_192),
+            None,
+            &two,
+            131_072,
+            Sessions::Exactly(2),
+            12,
+        )
+        .unwrap_err();
         assert!(
             e.contains("all 2 are held at 8192 tokens of context or fewer")
                 && e.contains("fits one of these GPUs"),
@@ -1084,17 +1196,70 @@ mod tests {
             a["context"] = 131_072.into();
             a
         };
-        assert!(sessions_held(&held(2), 2).is_ok());
-        assert!(sessions_held(&held(2), 1).is_ok());
-        assert!(sessions_held(&held(1), 1).is_ok());
-        let e = sessions_held(&held(1), 2).unwrap_err();
-        assert!(
-            e.contains("holds 1 session(s) at once at 131072 tokens of context, not the 2 asked")
-                && e.contains("--sessions 1"),
-            "{e}"
-        );
-        let e = sessions_held(&answer(stages(&[6])), 1).unwrap_err();
+        assert_eq!(sessions_held(&held(2), 2), Ok(()));
+        assert_eq!(sessions_held(&held(2), 1), Ok(()));
+        assert_eq!(sessions_held(&held(1), 2), Err(Some(1)));
+        assert_eq!(sessions_held(&answer(stages(&[6])), 1), Err(None));
+        let none = |_: Option<&str>, _: u32, _: u32| Ok((answer(stages(&[6])), String::new()));
+        let two = [member(20), member(20)];
+        let e = plan_with(none, None, &two, 4096, Sessions::Exactly(1), 12).unwrap_err();
         assert!(e.contains("does not say how many sessions"), "{e}");
+    }
+
+    /// #200: as many sessions as fit where none are named, at the level and the context of one
+    /// session's plan, which more sessions never lower; a number named that does not fit is
+    /// refused with the one that does.
+    #[test]
+    fn as_many_sessions_as_fit_at_the_level_of_one() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        // (penguin for up to `lossless` sessions: more get a lower level where none is named, are
+        // answered with one session's plan, or refused)
+        let engine = |lossless: u32, refuses: bool| {
+            let asked = &asked;
+            move |level: Option<&str>, context: u32, users: u32| {
+                asked.borrow_mut().push(users);
+                let mut a = answer(stages(&[6]));
+                (a["context"], a["users"]) = (context.into(), users.into());
+                if users > lossless {
+                    match level {
+                        None => a["level"] = "kestrel".into(),
+                        Some(_) if refuses => {
+                            return Ok((serde_json::Value::Null, "glyd: no room".into()));
+                        }
+                        Some(_) => a["users"] = 1.into(),
+                    }
+                }
+                Ok((a, String::new()))
+            }
+        };
+        let two = [member(20), member(20)];
+        let up_to = |lossless: u32, refuses: bool, most: u32| {
+            let sessions = Sessions::UpTo(most);
+            plan_with(engine(lossless, refuses), None, &two, 4096, sessions, 12).unwrap()
+        };
+        for refuses in [false, true] {
+            for (lossless, most, holds) in [(16, 8, 8), (5, 8, 5), (7, 8, 7), (1, 8, 1), (3, 2, 2)]
+            {
+                asked.borrow_mut().clear();
+                let plan = up_to(lossless, refuses, most);
+                assert_eq!(
+                    (plan.sessions, plan.form.level.as_str()),
+                    (holds, "penguin")
+                );
+                assert!(asked.borrow().len() <= 5, "{:?}", asked.borrow());
+            }
+            let exactly = |level, sessions| {
+                let sessions = Sessions::Exactly(sessions);
+                plan_with(engine(5, refuses), level, &two, 4096, sessions, 12)
+            };
+            assert_eq!(exactly(Some("penguin"), 5).unwrap().sessions, 5);
+            let e = exactly(Some("penguin"), 8).unwrap_err();
+            assert!(e.contains("--sessions 5"), "{e}");
+        }
+        // (each session's own inputs count, beside the bytes the engine plans)
+        let full = [member(6), member(6)];
+        let plan = plan_with(engine(16, false), None, &full, 4096, Sessions::UpTo(8), 12).unwrap();
+        assert_eq!(plan.sessions, 4);
     }
 
     /// #194: a mixture's experts in each machine's own memory: every stage's places and bytes are

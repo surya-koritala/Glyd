@@ -3633,6 +3633,10 @@ fn catalog_service_survives_failure_and_retains_pins_on_drain_and_restart() {
     authority.wait();
 }
 
+/// The ports `up` and `join` of up to four machines use from their base: every machine's own, and
+/// its data ports, one a session (`up::data_port`).
+#[cfg(feature = "test-backend")]
+const UP_PORTS: u32 = 100 + 4 * 16;
 /// Loopback ports for daemons to listen on, chosen now and bound many seconds later. Nothing
 /// holds a port in between, so it must come from where no one else allocates: the range sits
 /// below every OS default for ephemeral ports (Linux 32768, macOS and Windows 49152), and each
@@ -3646,10 +3650,10 @@ fn test_ports(count: u32) -> u16 {
         OnceLock,
         atomic::{AtomicU32, Ordering},
     };
-    const FIRST: u32 = 20_000;
-    const BLOCK: u32 = 1_000;
-    const BLOCKS: u32 = 12; // 20000..32000
-    const MOST: u32 = 48;
+    const FIRST: u32 = 12_000;
+    const BLOCK: u32 = 2_000;
+    const BLOCKS: u32 = 10; // 12000..32000
+    const MOST: u32 = UP_PORTS;
     assert!((1..=MOST).contains(&count));
     static CLAIM: OnceLock<(u32, TcpListener)> = OnceLock::new();
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -4807,6 +4811,191 @@ fn pipeline_fake_engine_serves_two_requests_at_once() {
     cluster.stop();
 }
 
+/// #200 with the stand-in engine, whose pass takes one time for however many rows: eight requests at
+/// once share their passes on both stages, and each answer is the one it gets alone, where every
+/// pass has its one row; two clients that leave in the middle take no one else's answer with them,
+/// their places are taken by two that waited, and eight more are answered at once after.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_eight_requests_share_their_passes() {
+    use std::io::Write;
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let pass = model.join("pass-ms");
+    let environment = [(
+        "COMPUTE_FIXTURE_PASS".to_owned(),
+        pass.to_str().unwrap().to_owned(),
+    )]
+    .into();
+    let (stages, manifest, layers) = pipeline_stages_with(
+        &engine,
+        &model,
+        &environment,
+        &[[0, 1], [1, 2]],
+        (128, 4, 40, 80),
+        8,
+    );
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 0);
+    let prompts: Vec<String> = (0..8u8)
+        .map(|i| format!("REPEAT {}b", (b'c' + i) as char))
+        .collect();
+    let whole = |sse: &str| {
+        assert!(
+            sse.trim_end().ends_with("data: [DONE]"),
+            "{sse}\n{}",
+            cluster.logs()
+        );
+        sse_text(sse)
+    };
+    let greedy = (0.0, 1.0, 1);
+    let one_by_one = |tokens: u32| -> Vec<String> {
+        let ask = |p: &String| whole(&cluster.chat(p, tokens, greedy, true).0);
+        prompts.iter().map(ask).collect()
+    };
+    // (the long answers for the rows a pass has, of which few are then the first's and the last's)
+    let started = Instant::now();
+    let long = one_by_one(80);
+    // A token's way from a stage to the next, where no pass takes any time.
+    let hop = started.elapsed() / (8 * 80 * 2);
+    let alone = one_by_one(30);
+    let distinct: std::collections::BTreeSet<_> = alone.iter().collect();
+    assert_eq!(distinct.len(), 8, "{alone:?}");
+    assert_eq!(rows_a_pass(&cluster.reports()), [1.0, 1.0]);
+    let at_once = |cluster: &PipelineCluster, tokens: u32| -> Vec<String> {
+        thread::scope(|threads| {
+            let ask = |p| threads.spawn(move || cluster.chat(p, tokens, greedy, true).0);
+            let runs: Vec<_> = prompts.iter().map(String::as_str).map(ask).collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        })
+    };
+    // A pass is ten hops, as between machines a GPU's pass is many (a hop is slow in this build).
+    let time = (10 * hop.as_millis()).clamp(20, 120).to_string();
+    fs::write(&pass, &time).unwrap();
+    let together = at_once(&cluster, 80);
+    for (sse, long) in together.iter().zip(&long) {
+        assert_eq!(whole(sse), *long);
+    }
+    // (four rows at best over two stages. How near a run comes hangs on the machine's load; that
+    // the passes fill is held in `pipeline/turns.rs`, in a time of its own)
+    let rows = rows_a_pass(&reports_for(&cluster, &together));
+    println!(
+        "ROWS_A_PASS {rows:.2?} pass_ms={time} hop_ms={:.1}",
+        hop.as_secs_f64() * 1e3
+    );
+    assert!(rows.iter().all(|&rows| rows > 1.0), "{rows:?}");
+    fs::write(&pass, "10").unwrap();
+    // Two clients that leave, six that stay and two that wait for the places of the two.
+    let leaving: Vec<TcpStream> = prompts[..2]
+        .iter()
+        .map(|text| {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "model": cluster.manifest, "messages": [{"role": "user", "content": text}],
+                "max_tokens": 40, "temperature": 0.0, "top_p": 1.0, "seed": 1, "stream": true,
+            }))
+            .unwrap();
+            let address = &cluster.address;
+            let mut socket = TcpStream::connect(address).unwrap();
+            write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", cluster.token.bearer(), body.len()).unwrap();
+            socket.write_all(&body).unwrap();
+            socket
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(100));
+    let answers: Vec<String> = thread::scope(|threads| {
+        let cluster = &cluster;
+        let ask = |p| threads.spawn(move || cluster.chat(p, 30, greedy, true).0);
+        let runs: Vec<_> = prompts.iter().map(String::as_str).map(ask).collect();
+        thread::sleep(Duration::from_millis(300));
+        drop(leaving);
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    for (sse, alone) in answers.iter().zip(&alone) {
+        assert_eq!(whole(sse), *alone);
+    }
+    // Both places come back: the session free the longest is given next, so eight requests at once
+    // have all eight, but for one still on its way back; one that is lost is in no round.
+    let mut sessions = std::collections::BTreeSet::new();
+    for _ in 0..5 {
+        let after = at_once(&cluster, 30);
+        for (sse, alone) in after.iter().zip(&alone) {
+            assert_eq!(whole(sse), *alone);
+        }
+        let reports = reports_for(&cluster, &after);
+        sessions.extend(reports.iter().map(|r| r["session"].as_u64().unwrap()));
+        if sessions.len() == 8 {
+            break;
+        }
+    }
+    assert_eq!(sessions, (0..8).collect());
+    cluster.stop();
+}
+
+/// #200 with the stand-in engine: an answer that takes longer than its request's lease (8 s, of
+/// which the last 2 are kept) pauses at a token and goes on in another run after the tokens it
+/// has: the client gets the one answer, whole, as with a lease that is long enough.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_an_answer_longer_than_its_lease_goes_on_in_another() {
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    // (three stages: the middle one hears the pause as the last does)
+    let pass = model.join("pass-ms");
+    fs::write(&pass, "80").unwrap();
+    let environment = [
+        (
+            "COMPUTE_FIXTURE_PASS".to_owned(),
+            pass.to_str().unwrap().to_owned(),
+        ),
+        ("COMPUTE_FIXTURE_LAYERS".to_owned(), "4".to_owned()),
+    ]
+    .into();
+    let answer = |lifetime: u32| {
+        let (stages, manifest, layers) = pipeline_stages_with(
+            &engine,
+            &model,
+            &environment,
+            &[[0, 1], [1, 3], [3, 4]],
+            (128, 4, 32, 40),
+            2,
+        );
+        let cluster = pipeline_cluster(&stages, &manifest, layers, lifetime, vec![], None, 0);
+        let (sse, _) = cluster.chat("REPEAT abc abd", 40, (0.0, 1.0, 1), true);
+        assert!(
+            sse.trim_end().ends_with("data: [DONE]"),
+            "{sse}\n{}",
+            cluster.logs()
+        );
+        let ends: Vec<(String, u64)> = reports_for(&cluster, std::slice::from_ref(&sse))
+            .iter()
+            .map(|r| {
+                let finish = r["finish"].as_str().unwrap().to_owned();
+                (finish, r["tokens_before"].as_u64().unwrap())
+            })
+            .collect();
+        for worker in &cluster.workers {
+            let state = stage_state(worker);
+            assert_eq!(state["failed_requests"], 0, "{state}");
+        }
+        cluster.stop();
+        (sse_text(&sse), ends)
+    };
+    let (whole, once) = answer(60_000);
+    assert_eq!(once, [("length".to_owned(), 0)]);
+    assert_eq!(whole.len(), 40);
+    let (parts, runs) = answer(8_000);
+    assert_eq!(parts, whole);
+    assert!(runs.len() >= 2, "{runs:?}");
+    let (last, paused) = runs.split_last().unwrap();
+    assert_eq!(last.0, "length");
+    assert!(
+        paused.iter().all(|(finish, _)| finish == "paused"),
+        "{runs:?}"
+    );
+    assert!(runs.windows(2).all(|w| w[0].1 < w[1].1), "{runs:?}");
+}
+
 /// #1308 with the stand-in engine: stages of two sessions on machines that each have 10 GiB for
 /// them, where the plan has each stage hold 6.75 GiB for both sessions (more than half), serve two
 /// requests at once: the stage's memory is held once, each request holds only its own. Before,
@@ -5294,7 +5483,7 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     let total: u32 = std::env::var("STARLINGS_RANGE_LAYERS").map_or(32, |v| v.parse().unwrap());
     let bounds: Vec<u32> = std::iter::once(0).chain(cuts).chain([total]).collect();
     let ranges: Vec<[u32; 2]> = bounds.windows(2).map(|w| [w[0], w[1]]).collect();
-    // STARLINGS_RANGE_SESSIONS=2: each stage serves two requests at once (GLY-190).
+    // STARLINGS_RANGE_SESSIONS=N: each stage serves N requests at once (GLY-190, #200).
     let sessions: u32 = std::env::var("STARLINGS_RANGE_SESSIONS").map_or(1, |v| v.parse().unwrap());
     let (stages, manifest, layers) = pipeline_stages_with(
         &engine,
@@ -5433,32 +5622,25 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
         assert_eq!(state["requests"], 2, "{state}");
         assert_eq!(state["failed_requests"], 0, "{state}");
     }
-    // Two requests at once: each answer equals the same prompt run alone afterwards.
+    // Several requests at once: each answer is the same prompt's alone afterwards (and the whole
+    // model's, below).
     let mut together = serde_json::Value::Null;
-    if sessions == 2 {
-        let prompts = [
-            text.as_str(),
-            "Name three rivers in Europe and one fact about each.",
-        ];
+    let texts = texts_of(&text, sessions);
+    if sessions > 1 {
         let started = Instant::now();
-        let both: Vec<String> = thread::scope(|threads| {
-            let cluster = &cluster;
-            let runs: Vec<_> = prompts
-                .iter()
-                .map(|p| {
-                    threads.spawn(move || cluster.chat(p, new, (temperature, top_p, seed), true).0)
-                })
-                .collect();
-            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        let at_once = all_at_once(&texts, |p| {
+            cluster.chat(p, new, (temperature, top_p, seed), true).0
         });
-        let at_once = started.elapsed();
+        let at_once_ms = started.elapsed().as_secs_f64() * 1e3;
+        let reports = reports_of(&cluster, 2 + texts.len());
+        let rows = rows_a_pass(&reports[2..]);
         let started = Instant::now();
-        let alone: Vec<String> = prompts
+        let alone: Vec<String> = texts
             .iter()
             .map(|p| cluster.chat(p, new, (temperature, top_p, seed), true).0)
             .collect();
-        let one_by_one = started.elapsed();
-        for (b, a) in both.iter().zip(&alone) {
+        let one_by_one_ms = started.elapsed().as_secs_f64() * 1e3;
+        for (b, a) in at_once.iter().zip(&alone) {
             assert!(
                 b.trim_end().ends_with("data: [DONE]"),
                 "{b}\n{}",
@@ -5467,13 +5649,13 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
             assert_eq!(sse_text(b), sse_text(a));
         }
         eprintln!(
-            "TWO_AT_ONCE ms={:.0} one_by_one_ms={:.0}",
-            at_once.as_secs_f64() * 1e3,
-            one_by_one.as_secs_f64() * 1e3
+            "AT_ONCE users={sessions} ms={at_once_ms:.0} one_by_one_ms={one_by_one_ms:.0} \
+             rows_a_pass={rows:?}"
         );
-        together = serde_json::json!({"two_at_once_ms": at_once.as_secs_f64() * 1e3,
-            "one_by_one_ms": one_by_one.as_secs_f64() * 1e3, "answers_equal": true});
+        together = serde_json::json!({"users": sessions, "at_once_ms": at_once_ms,
+            "one_by_one_ms": one_by_one_ms, "rows_a_pass": rows, "answers_equal": true});
     }
+    let every = reports_of(&cluster, 2 + if sessions > 1 { 2 * texts.len() } else { 0 });
     // Free the GPU before the whole-model reference.
     cluster.stop();
 
@@ -5490,6 +5672,23 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     assert_eq!(head["prompt_sha256"], serde_json::json!(digest(&prompt)));
     let equal = head["tokens_sha256"] == serde_json::json!(digest(&reference))
         && tokens as usize == reference.len();
+    // Each of the several prompts: its answer among the others, and the one alone, are the whole
+    // model's tokens.
+    let mut whole_equal = 0;
+    for text in texts.iter().filter(|_| sessions > 1) {
+        let (prompt, reference, _) = whole_model_reference(
+            &reference_stage,
+            layers,
+            text,
+            new,
+            (temperature, top_p, seed),
+            &stop_tokens,
+        );
+        let runs = tokens_of(&every, &digest(&prompt).to_string());
+        assert!(runs.len() >= 2, "{} runs of {text}", runs.len());
+        whole_equal += u32::from(runs.iter().all(|t| *t == digest(&reference).to_string()));
+    }
+    let equal = equal && (sessions == 1 || whole_equal == sessions);
     let record = serde_json::json!({
         "test": "real_pipeline_daemons_generate_through_two_stages_like_the_whole_model",
         "engine_sha256": build,
@@ -5516,7 +5715,8 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
         "client_stream_ms": elapsed.as_secs_f64() * 1e3,
         "whole_model_ms": whole_ms,
         "pipeline_reports": reports,
-        "two_at_once": together,
+        "at_once": together,
+        "at_once_equal_to_whole": whole_equal,
         "sharded": sharded,
     });
     println!("{record}");
@@ -5669,6 +5869,90 @@ fn sharded_stages(
         serde_json::json!({"test": "sharded_stages", "withholding": withholding})
     );
     (stages, manifest)
+}
+
+/// The prompts of `n` requests that run at once: `text`, and the same with more after it, each of
+/// a length of its own.
+#[cfg(all(feature = "test-backend", unix))]
+fn texts_of(text: &str, n: u32) -> Vec<String> {
+    (0..n as usize)
+        .map(|i| {
+            let more = " Then name a river and a fact about it.".repeat(i);
+            format!("{text}{more}")
+        })
+        .collect()
+}
+
+/// Every one of `texts` asked at once: the replies, in their order.
+#[cfg(all(feature = "test-backend", unix))]
+fn all_at_once(texts: &[String], ask: impl Fn(&str) -> String + Sync) -> Vec<String> {
+    thread::scope(|threads| {
+        let ask = &ask;
+        let runs: Vec<_> = texts
+            .iter()
+            .map(|text| threads.spawn(move || ask(text)))
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    })
+}
+
+/// The coordinator's reports once there are `n` (each is logged after its answer has gone out).
+#[cfg(all(feature = "test-backend", unix))]
+fn reports_of(cluster: &PipelineCluster, n: usize) -> Vec<serde_json::Value> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cluster.reports().len() < n && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let reports = cluster.reports();
+    assert_eq!(reports.len(), n, "{reports:?}");
+    reports
+}
+
+/// The reports of `answers` (streams as the clients got them), once the last of each is there: it
+/// is logged after its answer has gone out.
+#[cfg(feature = "test-backend")]
+fn reports_for(cluster: &PipelineCluster, answers: &[String]) -> Vec<serde_json::Value> {
+    let id = |sse: &String| -> serde_json::Value {
+        let first = sse.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+        serde_json::from_str::<serde_json::Value>(first).unwrap()["id"].clone()
+    };
+    let ids: Vec<_> = answers.iter().map(id).collect();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut reports = cluster.reports();
+        reports.retain(|report| ids.contains(&report["id"]));
+        let ended = reports.iter().filter(|r| r["finish"] != "paused").count();
+        if ended == ids.len() {
+            return reports;
+        }
+        assert!(Instant::now() < deadline, "{ended} of {ids:?}: {reports:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The mean rows of a pass of next tokens on each stage while the requests of `reports` ran.
+#[cfg(feature = "test-backend")]
+fn rows_a_pass(reports: &[serde_json::Value]) -> Vec<f64> {
+    let stages = reports[0]["stages"].as_array().unwrap().len();
+    (0..stages)
+        .map(|stage| {
+            let sum = |key: &str| -> f64 {
+                let each = reports.iter().map(|r| r["stages"][stage][key].as_f64());
+                each.map(Option::unwrap).sum()
+            };
+            sum("pass_rows") / sum("passes")
+        })
+        .collect()
+}
+
+/// The digest of the answer's tokens of every request in `reports` with this prompt.
+#[cfg(all(feature = "test-backend", unix))]
+fn tokens_of(reports: &[serde_json::Value], prompt_sha256: &str) -> Vec<String> {
+    let heads = reports.iter().map(|r| &r["stages"][0]);
+    heads
+        .filter(|head| head["prompt_sha256"] == prompt_sha256)
+        .map(|head| head["tokens_sha256"].as_str().unwrap().to_owned())
+        .collect()
 }
 
 /// The whole model's tokens for `text` in one process: one session of `stage`'s engine over all
@@ -7086,7 +7370,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
     // ... at offsets (up to 32) from a base a test build moves: this binary's own ports, so that
     // jobs running side by side on one machine do not meet on 9741
-    let base = test_ports(48).to_string();
+    let base = test_ports(UP_PORTS).to_string();
     // (`Tamper::Standby`: the API's port on the last machine, which shares this one's loopback)
     // (the API of machines 2 and 3, on one test machine)
     let (second, third) = (test_ports(2), test_ports(2));
@@ -7785,7 +8069,7 @@ fn up_says_in_the_engines_words_why_a_stage_did_not_load() {
     let state = root.join("s/state");
     let mut up = Command::new(BIN);
     up.env("PATH", path)
-        .env("STARLINGS_TEST_PORT_BASE", test_ports(40).to_string())
+        .env("STARLINGS_TEST_PORT_BASE", test_ports(UP_PORTS).to_string())
         .arg("--state-dir")
         .arg(&state)
         .args(["up", "--model"])
@@ -7815,6 +8099,8 @@ fn up_says_in_the_engines_words_why_a_stage_did_not_load() {
 /// STARLINGS_UP_MODEL are set (CI's GPU job), and prints its record: `"tokens_equal":true`.
 /// STARLINGS_UP_MACHINES: 2 or 3 (3); STARLINGS_UP_LEVEL: the level `--model DIR:LEVEL` names
 /// (penguin), or `auto`: none named, the planner's choice, which every machine prints and loads.
+/// STARLINGS_UP_SESSIONS=N (1): `--sessions N`, and N requests at once besides, each answer the
+/// whole model's tokens.
 #[cfg(all(feature = "test-backend", unix))]
 #[test]
 fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
@@ -7831,6 +8117,8 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
     let machines: usize = std::env::var("STARLINGS_UP_MACHINES").map_or(3, |v| v.parse().unwrap());
     assert!((2..=3).contains(&machines));
     let level = std::env::var("STARLINGS_UP_LEVEL").unwrap_or_else(|_| "penguin".into());
+    let sessions: u32 = std::env::var("STARLINGS_UP_SESSIONS").map_or(1, |v| v.parse().unwrap());
+    let users = sessions.to_string();
     // (the model as `up`, `join` and `fit` are given it: tagged with the level, or not at all)
     let tagged = if level == "auto" {
         model.display().to_string()
@@ -7858,7 +8146,13 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
             .arg(&tagged)
             .arg("--machine")
             .arg(machine)
-            .args(["--json", "--context", &context.to_string(), "--users", "1"])
+            .args([
+                "--json",
+                "--context",
+                &context.to_string(),
+                "--users",
+                &users,
+            ])
             .env("GLYD_NO_PROBE", "1")
             .stderr(std::process::Stdio::null())
             .output()
@@ -7948,7 +8242,7 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
         .collect();
     static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _ports = PORTS.lock().unwrap();
-    let base = test_ports(40).to_string();
+    let base = test_ports(UP_PORTS).to_string();
     let state = root.join("up/state");
     let lib: Vec<String> = std::env::var("GLYD_GPU_LIB")
         .map(|l| vec!["--gpu-lib".to_owned(), l])
@@ -8001,6 +8295,8 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
                 &machines.to_string(),
                 "--ctx",
                 &context.to_string(),
+                "--sessions",
+                &users,
             ],
             &state,
         ),
@@ -8072,36 +8368,49 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
     }
     let layers = ranges.last().unwrap()[1];
 
-    // One answer through the three processes.
+    // One answer through the three processes, then `sessions` at once.
     let coordinator = state.join("coordinator");
     let token = starlings_security::ClientToken::load(
         &starlings_security::PrivateDir::open(&coordinator).unwrap(),
         "token.json",
     )
     .unwrap();
-    let body = serde_json::to_vec(&serde_json::json!({"model": saved["manifest"],
-        "messages": [{"role": "user", "content": text}], "max_tokens": new,
-        "temperature": 0.0, "top_p": 1.0, "seed": 7, "stream": true}))
-    .unwrap();
-    let chat = format!("127.0.0.1:{}", base.parse::<u16>().unwrap() + 9);
-    let mut socket = TcpStream::connect(&chat).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(120)))
+    let ask = |text: &str| -> String {
+        let body = serde_json::to_vec(&serde_json::json!({"model": saved["manifest"],
+            "messages": [{"role": "user", "content": text}], "max_tokens": new,
+            "temperature": 0.0, "top_p": 1.0, "seed": 7, "stream": true}))
         .unwrap();
-    write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: {chat}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", token.bearer(), body.len()).unwrap();
-    socket.write_all(&body).unwrap();
-    let mut reply = String::new();
-    socket.read_to_string(&mut reply).unwrap();
-    assert!(
-        reply.trim_end().ends_with("data: [DONE]"),
-        "{reply}\n{}",
-        log_text(coordinator.join("daemon.log"))
-    );
-    let report: serde_json::Value = log_records(coordinator.join("daemon.log"), "PIPELINE_REPORT ")
-        .into_iter()
-        .next()
-        .expect("a pipeline report");
-    let head = report["stages"][0].clone();
+        let chat = format!("127.0.0.1:{}", base.parse::<u16>().unwrap() + 9);
+        let mut socket = TcpStream::connect(&chat).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: {chat}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", token.bearer(), body.len()).unwrap();
+        socket.write_all(&body).unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(
+            reply.trim_end().ends_with("data: [DONE]"),
+            "{reply}\n{}",
+            log_text(coordinator.join("daemon.log"))
+        );
+        reply
+    };
+    let reply = ask(text);
+    let texts = texts_of(text, if sessions > 1 { sessions } else { 0 });
+    let started = Instant::now();
+    all_at_once(&texts, ask);
+    let at_once_ms = started.elapsed().as_secs_f64() * 1e3;
+    // (each report is logged after its answer has gone out)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reports = log_records(coordinator.join("daemon.log"), "PIPELINE_REPORT ");
+    while reports.len() < 1 + texts.len() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        reports = log_records(coordinator.join("daemon.log"), "PIPELINE_REPORT ");
+    }
+    assert_eq!(reports.len(), 1 + texts.len(), "{reports:?}");
+    let head = reports[0]["stages"][0].clone();
+    let rows = (sessions > 1).then(|| rows_a_pass(&reports[1..]));
     let stage: starlings_cli::routes::StageRoute =
         serde_json::from_slice(&fs::read(state.join("stage0/launch.json")).unwrap()).unwrap();
     let pipeline: serde_json::Value =
@@ -8120,13 +8429,23 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
     let equal = head["prompt_sha256"] == serde_json::json!(digest(&prompt))
         && head["tokens_sha256"] == serde_json::json!(digest(&reference))
         && head["tokens"].as_u64() == Some(reference.len() as u64);
+    let mut whole_equal = 0;
+    for text in &texts {
+        let (prompt, reference, _) =
+            whole_model_reference(&stage, layers, text, new, (0.0, 1.0, 7), &stop_tokens);
+        let runs = tokens_of(&reports[1..], &digest(&prompt).to_string());
+        assert_eq!(runs.len(), 1, "{text}");
+        whole_equal += usize::from(runs[0] == digest(&reference).to_string());
+    }
+    let equal = equal && whole_equal == texts.len();
     let record = serde_json::json!({
         "test": "real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model",
         "model": model, "frees_mib": frees, "whole_mib": whole, "ranges": ranges,
         "level_named": level, "form": saved["form"], "stage_layout": stage.layout,
         "fit_cuts": fitted["spread"]["cuts"], "answer": sse_text(&reply),
         "pipeline_tokens": head["tokens"], "whole_tokens": reference.len(),
-        "tokens_equal": equal,
+        "sessions": sessions, "at_once_ms": at_once_ms, "rows_a_pass": rows,
+        "at_once_equal_to_whole": whole_equal, "tokens_equal": equal,
     });
     println!("{record}");
     assert!(

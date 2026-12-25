@@ -9,7 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use starlings_adapters::partial::{
     self, BoundaryContract, RunChunk, StepIdentity,
-    glyd::{self, Event, Output},
+    glyd::{self, Event, Output, StepRow},
 };
 use starlings_protocol::{
     BoundedU32, ChatMessageRole, ControlRequest, DATA_PAYLOAD_LIMIT, DataControl, DataScope,
@@ -29,7 +29,8 @@ use std::{
     process::{ChildStdin, ChildStdout},
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -37,14 +38,35 @@ use std::{
 };
 
 mod draft;
+mod turns;
 
 type Result<T> = std::result::Result<T, Error>;
 /// A stage answers a poll within this; the coordinator's record wait is two seconds.
 const POLL_WAIT: Duration = Duration::from_millis(150);
 /// Grants last two seconds from the request that renewed them.
 const RENEW: Duration = Duration::from_millis(900);
-/// The longest a stage waits for its next step's data (a silent neighbour fails the request).
-const DATA_WAIT: Duration = Duration::from_secs(10);
+/// The longest a stage waits for its next step's data: a lease's time. The stage before it may
+/// have other requests' passes to run first; one that is gone, or whose grant is no longer
+/// renewed, ends the wait long before.
+const DATA_WAIT: Duration = Duration::from_secs(60);
+/// The longest a stage waits for the stage before it to connect: that one may have to wait for a
+/// pass of the engine first.
+const CONNECT_WAIT: Duration = Duration::from_secs(20);
+/// #200: a request that has a lease's time and is not done pauses this long before its lease
+/// ends (a quarter of a shorter lease's time), at a token, and goes on in another run after the
+/// tokens it has.
+const PAUSE_BEFORE: Duration = Duration::from_secs(5);
+fn pause_before(lifetime: Duration) -> Duration {
+    PAUSE_BEFORE.min(lifetime / 4)
+}
+/// How long the coordinator waits for the first stage to count a prompt (it says it is at it).
+const COUNT_WAIT: Duration = Duration::from_secs(60);
+/// How long a stage waits for the request that had a slot before to unwind there: a call of the
+/// engine that is running is let end. The coordinator hears that it waits.
+const CLAIM_WAIT: Duration = Duration::from_secs(30);
+/// The longest a stage that is claimed waits for the first command of the request: the other
+/// stages are claimed and the prompt is counted meanwhile.
+const SETUP_WAIT: Duration = Duration::from_secs(100);
 /// Stages in one pipeline: the route grants number stages 0 to 7.
 pub const MAX_STAGES: usize = 8;
 const PAYLOAD: u64 = 128 << 20;
@@ -54,16 +76,22 @@ const TEXT_TOKENS: usize = 1024;
 /// Load bound for the engine; past it, or on stop, the watchdog kills the engine.
 // ponytail: a fixed bound; a 27B load from a cold disk may need a route field.
 const LOAD_LIMIT: Duration = Duration::from_secs(600);
-/// One request ends inside its lease (at most 60 s); this bounds every engine call in it.
+/// One run of a request ends inside its lease (at most 60 s); this bounds each engine call in it.
 const REQUEST_LIMIT: Duration = Duration::from_secs(75);
-/// The coordinator gives up on a request this long after its stages' leases end.
+/// The coordinator gives up on a run this long after its stages' leases end.
 const GRACE: Duration = Duration::from_secs(3);
-/// After a failed request, the coordinator's slot waits this long for the stages to unwind.
+/// A request that goes on after a stage was lost waits this long first: the others unwind it, and
+/// the registry learns of the loss.
 const TEARDOWN: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    /// GLY-190: the session slot (its data listener) this request uses on this stage, before
+    /// anything else of it: `Claimed` once the request that had it before has unwound there.
+    Claim {
+        slot: u32,
+    },
     Count {
         request: Asked,
         /// Return the prompt's token IDs too: only for a drafted request (GLY-360).
@@ -72,6 +100,8 @@ enum Command {
         /// they follow the chat's own, and the answer goes on after them.
         made: TokenIds,
     },
+    /// To every stage but the first: the prompt is counted, and the request's records follow.
+    Counted,
     Apply {
         request: Box<ControlRequest>,
     },
@@ -84,8 +114,6 @@ enum Command {
         /// both stages draft from.
         drafts: u32,
         prompt: TokenIds,
-        /// GLY-190: the session slot (data listener) this request uses on every stage.
-        slot: u32,
         /// #200: how many of the prompt's tokens, at its end, are the answer's so far.
         made: u32,
     },
@@ -94,6 +122,7 @@ enum Command {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Reply {
+    Claimed,
     Counted {
         request: Digest,
         tokens: u32,
@@ -116,6 +145,29 @@ enum Reply {
     Finished {
         report: Box<Report>,
     },
+}
+
+/// A slot a request holds on a stage, given back when dropped.
+struct Slotted<'a>(&'a AtomicBool);
+impl Drop for Slotted<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+/// The slot `held`, once the request that had it before has unwound on this stage.
+fn claim<'a>(channel: &mut GenerationStream, held: &'a AtomicBool) -> Result<Slotted<'a>> {
+    let (from, mut said) = (Instant::now(), Instant::now());
+    while held.swap(true, Ordering::AcqRel) {
+        if from.elapsed() >= CLAIM_WAIT {
+            return Err(Error::Busy);
+        }
+        if said.elapsed() >= RENEW {
+            channel.send_record(&Reply::Pending)?;
+            said = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(Slotted(held))
 }
 
 /// What one stage executed for one request, and the engine's own account of the session it
@@ -144,6 +196,10 @@ pub struct Report {
     /// GLY-360: drafts sent with decode steps, and how many of them held.
     pub drafted: u32,
     pub accepted: u32,
+    /// #200: the passes this stage ran for the requests that decode while this one was in
+    /// flight, and the rows they had: `pass_rows / passes` requests shared a pass.
+    pub passes: u64,
+    pub pass_rows: u64,
 }
 
 /// The step plan every stage derives from the session: the prompt in chunks, then one token
@@ -348,21 +404,22 @@ impl Calls {
         )
     }
 }
-/// Run `work`; past `deadline` (while this request is in an engine call, with `calls`) or on a
-/// stop, stop the engine.
+/// Run `work`; once it has run for `limit` (with `calls`: once a call of this request's has, the
+/// engine being other requests' too), or on a stop, stop the engine.
 fn watched<T>(
     process: &glyd::RangeProcess,
-    deadline: Instant,
+    limit: Duration,
     stop: &AtomicBool,
     calls: Option<&Calls>,
     work: impl FnOnce() -> T,
 ) -> (T, bool) {
     let done = AtomicBool::new(false);
     thread::scope(|threads| {
-        let watchdog = threads.spawn(|| {
+        let (began, done) = (Instant::now(), &done);
+        let watchdog = threads.spawn(move || {
             while !done.load(Ordering::Acquire) {
-                let calling = calls.is_none_or(|c| c.running_for().is_some());
-                if Instant::now() >= deadline && calling || stop.load(Ordering::Relaxed) {
+                let ran = calls.map_or_else(|| Some(began.elapsed()), Calls::running_for);
+                if ran.is_some_and(|ran| ran >= limit) || stop.load(Ordering::Relaxed) {
                     process.stop();
                     return true;
                 }
@@ -414,17 +471,25 @@ pub struct Stage<'a> {
     pub stop: &'a AtomicBool,
 }
 type EngineWorker = glyd::Worker<ChildStdout, ChildStdin>;
-/// The stage's one engine; requests take turns, one call and its reply at a time.
-fn lock(
-    worker: &std::sync::Mutex<EngineWorker>,
-) -> Result<std::sync::MutexGuard<'_, EngineWorker>> {
-    worker.lock().map_err(|_| Error::Invalid)
+/// The stage's one engine, and whose turn it is on it.
+type Turns = turns::Turns<EngineWorker, Row, Result<StepRan>>;
+type Turn<'a> = turns::Turn<'a, EngineWorker, Row, Result<StepRan>>;
+fn turn(taken: std::result::Result<Turn<'_>, turns::NoTurn>) -> Result<Turn<'_>> {
+    taken.map_err(no_turn)
+}
+fn no_turn(why: turns::NoTurn) -> Error {
+    match why {
+        turns::NoTurn::TornDown => Error::Expired,
+        turns::NoTurn::Lost => Error::Invalid,
+    }
 }
 
 /// A loaded, committed stage kept across requests; each request opens and ends one session.
 /// Any ambiguous engine reply ends this owner: nothing is retried or reattached.
 pub struct Warm {
-    worker: std::sync::Mutex<EngineWorker>,
+    turns: Turns,
+    /// The requests served so far: each one's number among those that wait for the engine.
+    requests: AtomicU64,
     process: glyd::RangeProcess,
     contract: BoundaryContract,
     first: bool,
@@ -493,7 +558,7 @@ impl Warm {
             private,
         )
         .map_err(engine_error)?;
-        let (loaded, killed) = watched(&process, Instant::now() + LOAD_LIMIT, stop, None, || {
+        let (loaded, killed) = watched(&process, LOAD_LIMIT, stop, None, || {
             Self::load(route, process.clone(), stdout, stdin, verify)
         });
         if killed {
@@ -610,7 +675,8 @@ impl Warm {
         }
         Ok(Self {
             manifest: contract.key.manifest_digest.clone(),
-            worker: std::sync::Mutex::new(worker),
+            turns: Turns::new(worker),
+            requests: AtomicU64::new(0),
             process,
             contract,
             first,
@@ -649,13 +715,9 @@ impl Warm {
     pub fn serve(&self, stage: &Stage<'_>, mut channel: GenerationStream) -> Result<Report> {
         let process = self.process.clone();
         let calls = Calls::new();
-        let (result, killed) = watched(
-            &process,
-            Instant::now() + REQUEST_LIMIT,
-            stage.stop,
-            Some(&calls),
-            || self.request(stage, &mut channel, &calls),
-        );
+        let (result, killed) = watched(&process, REQUEST_LIMIT, stage.stop, Some(&calls), || {
+            self.request(stage, &mut channel, &calls)
+        });
         if result.is_err() {
             channel.watch().cancel();
         }
@@ -663,7 +725,7 @@ impl Warm {
         if killed {
             eprintln!("PIPELINE_STEP_FAILED step=engine_killed reason=Expired");
         }
-        if killed || lock(&self.worker).map_or(true, |w| w.is_ambiguous()) {
+        if killed || self.unknown() {
             self.broken.store(true, Ordering::Release);
             self.process.stop();
         }
@@ -715,7 +777,7 @@ impl Warm {
                 (role, m.content.as_str())
             })
             .collect();
-        let mut worker = lock(&self.worker)?;
+        let mut worker = turn(self.turns.call())?;
         let _call = calls.begin();
         worker.tokenize_chat(&turns).map_err(engine_error)?;
         let Event::Tokens(mut ids) = worker.receive().map_err(engine_error)? else {
@@ -741,17 +803,46 @@ impl Warm {
         if binding.model != self.manifest || binding.profile != route.execution_profile {
             return Err(Error::Denied);
         }
+        // This request's slot: its data listener, held until everything else of the request has
+        // ended here (it is dropped last), so that the next one's reservation and connections
+        // come after it.
+        let Command::Claim { slot } = channel.receive_record()? else {
+            return Err(Error::Invalid);
+        };
+        let (_, listener, held) = stage.data.get(slot as usize).ok_or(Error::Invalid)?;
+        let _release = claim(channel, held)?;
+        channel.send_record(&Reply::Claimed)?;
+        let next = channel.receive_record_within(SETUP_WAIT)?;
+        // (every stage is claimed by now: the request before has unwound everywhere, and none
+        // connects here for this one before its `Start`. What that one left here goes)
+        while let Ok(Some(stale)) = listener.try_accept() {
+            drop(stale);
+        }
         // Count is read-only: the first stage tokenizes with the model's chat template.
         let (prompt, raw) = if self.first {
             let Command::Count {
                 request,
                 ids: send,
                 made,
-            } = channel.receive_record()?
+            } = next
             else {
                 return Err(Error::Invalid);
             };
-            match self.count(route, &request, &made, &binding.model, calls) {
+            // (the engine may have a pass to end first: the coordinator hears that it is waited for)
+            let counted = thread::scope(|threads| {
+                let count = || self.count(route, &request, &made, &binding.model, calls);
+                let count = threads.spawn(count);
+                let mut said = Instant::now();
+                while !count.is_finished() {
+                    if said.elapsed() >= RENEW {
+                        channel.send_record(&Reply::Pending)?;
+                        said = Instant::now();
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                count.join().map_err(|_| Error::Transport)?
+            });
+            match counted {
                 Ok(ids) => {
                     channel.send_record(&Reply::Counted {
                         request: starlings_protocol::content_hash(&request)?,
@@ -766,6 +857,9 @@ impl Warm {
                 }
             }
         } else {
+            let Command::Counted = next else {
+                return Err(Error::Invalid);
+            };
             (Vec::new(), false)
         };
         let node = stage.identity.node();
@@ -798,7 +892,7 @@ impl Warm {
         {
             return Err(Error::Denied);
         }
-        let (mut lease, mut session, mut lease_end) = (None, None, None);
+        let (mut lease, mut session, mut ends) = (None, None, None);
         let hold = Hold::default();
         for phase in 0..3 {
             let Command::Apply { request } = channel.receive_record()? else {
@@ -807,8 +901,9 @@ impl Warm {
             match (phase, &request.operation) {
                 (0, Operation::Prepare { lease: l, .. }) => {
                     lease = Some(l.lease_id);
-                    lease_end =
-                        Some(Instant::now() + Duration::from_millis(l.lifetime_ms.get().into()));
+                    let lifetime = Duration::from_millis(l.lifetime_ms.get().into());
+                    let end = Instant::now() + lifetime;
+                    ends = Some((end, end - pause_before(lifetime)));
                 }
                 (1, Operation::Commit { lease_id }) if Some(*lease_id) == lease => {}
                 (2, Operation::Begin { session: s }) => {
@@ -838,11 +933,11 @@ impl Warm {
                 request: request.request_id,
             })?;
         }
-        let (lease, backend, session, lease_end) = (
+        let (lease, backend, session, (lease_end, pause)) = (
             lease.ok_or(Error::Invalid)?,
             hold.backend.get().ok_or(Error::Invalid)?,
             session.ok_or(Error::Invalid)?,
-            lease_end.ok_or(Error::Invalid)?,
+            ends.ok_or(Error::Invalid)?,
         );
         let Command::Start {
             leases,
@@ -851,7 +946,6 @@ impl Warm {
             stop,
             drafts,
             prompt: ids,
-            slot,
             made,
         } = channel.receive_record()?
         else {
@@ -912,24 +1006,9 @@ impl Warm {
         };
         let output = session.max_output_tokens.get();
         let (from, to) = (data[before as usize], data[after as usize]);
-        // This request's slot: its data listener, held until the request ends.
-        let (_, listener, held) = stage.data.get(slot as usize).ok_or(Error::Invalid)?;
-        if held.swap(true, Ordering::AcqRel) {
-            return Err(Error::Busy);
-        }
-        /// Frees the slot; a peer's connection left over from this request is dropped first.
-        struct Release<'a>(&'a AtomicBool, &'a PeerListener);
-        impl Drop for Release<'_> {
-            fn drop(&mut self) {
-                while let Ok(Some(stale)) = self.1.try_accept() {
-                    drop(stale);
-                }
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _release = Release(held, listener);
         // From here an engine session may be open.
         hold.live.set(true);
+        let passes = self.turns.passes();
         let (ran, engine_session) = self.generate(
             stage,
             listener,
@@ -956,6 +1035,7 @@ impl Warm {
                 drafts,
                 made,
                 raw,
+                pause,
             },
             calls,
         );
@@ -967,8 +1047,7 @@ impl Warm {
         // A session that may still be open on the engine stays held (an ambiguous engine may
         // hold one it never confirmed): such an engine is stopped rather than kept with a
         // reservation no request will release. Otherwise the hold is released.
-        let unknown = lock(&self.worker).map_or(true, |w| w.is_ambiguous());
-        let open = engine_session.is_some() && ended.is_err() || unknown;
+        let open = engine_session.is_some() && ended.is_err() || self.unknown();
         hold.live.set(open);
         if open {
             self.broken.store(true, Ordering::Release);
@@ -976,6 +1055,7 @@ impl Warm {
         }
         let ran = ran?;
         let ended_tokens = ended?;
+        let now = self.turns.passes();
         let report = Report {
             layers: route.layers,
             first: self.first,
@@ -994,16 +1074,23 @@ impl Warm {
             refused_connections: ran.refused,
             drafted: ran.drafted,
             accepted: ran.accepted,
+            passes: now.0 - passes.0,
+            pass_rows: now.1 - passes.1,
         };
         channel.send_record(&Reply::Finished {
             report: Box::new(report.clone()),
         })?;
         Ok(report)
     }
+    /// Whether the engine's state is unknown (a call that ended in the middle, or a thread that
+    /// was lost with it).
+    fn unknown(&self) -> bool {
+        self.turns.call().map_or(true, |w| w.is_ambiguous())
+    }
     /// End the engine session; a following `status` must no longer list it (the adapter
     /// checks the engine's report against the sessions still open).
     fn end(&self, session: &str, calls: &Calls) -> Result<u64> {
-        let mut worker = lock(&self.worker)?;
+        let mut worker = turn(self.turns.call())?;
         let _call = calls.begin();
         worker.end_session(session).map_err(engine_error)?;
         let Event::Ended { tokens } = worker.receive().map_err(engine_error)? else {
@@ -1026,15 +1113,16 @@ impl Warm {
         calls: &Calls,
     ) -> (Result<Ran>, Option<String>) {
         let (text, texts) = mpsc::sync_channel::<(String, Vec<u32>)>(1024);
-        let abort = AtomicBool::new(false);
+        let abort = Arc::new(AtomicBool::new(false));
         let mut engine = Engine {
-            worker: &self.worker,
+            turns: &self.turns,
+            request: self.requests.fetch_add(1, Ordering::Relaxed),
             session: None,
             contract: &self.contract,
             first: self.first,
             ms: 0.0,
             rows: 0,
-            abort: &abort,
+            abort: abort.clone(),
             calls,
         };
         let (first, last) = (self.first, self.last);
@@ -1078,7 +1166,7 @@ impl Warm {
                     ran
                 });
                 drop(text);
-                (ran, engine.session)
+                (ran, engine.session.take())
             });
             let control = (|| -> Result<()> {
                 let links = links.map(|(a, b)| Ok::<_, Error>((bounded(a)?, bounded(b)?)));
@@ -1127,6 +1215,7 @@ impl Warm {
                 // watchdog), and then the stage starts it again (#1316).
                 channel.watch().cancel();
                 abort.store(true, Ordering::Release);
+                self.turns.torn_down();
             }
             match steps.join() {
                 Ok((ran, session)) => (control.and(ran), session),
@@ -1165,6 +1254,8 @@ struct Plan<'a> {
     made: u32,
     /// The first stage sends the tokens alone, which its asker reads itself.
     raw: bool,
+    /// When the run ends at its next token, the answer done or not (`pause_before`).
+    pause: Instant,
 }
 #[derive(Default)]
 struct Ran {
@@ -1178,8 +1269,11 @@ struct Ran {
     drafted: u32,
     accepted: u32,
 }
+/// One request's use of the stage's engine.
 struct Engine<'a> {
-    worker: &'a std::sync::Mutex<EngineWorker>,
+    turns: &'a Turns,
+    /// The request's number among those that wait for the engine.
+    request: u64,
     /// The engine's handle for this request's session, once begun.
     session: Option<String>,
     contract: &'a BoundaryContract,
@@ -1187,105 +1281,76 @@ struct Engine<'a> {
     ms: f64,
     rows: u32,
     /// Set when the request is torn down: a running chunk is cancelled, not waited out.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    abort: &'a AtomicBool,
+    abort: Arc<AtomicBool>,
     /// This request's engine call in progress, for the watchdogs.
     calls: &'a Calls,
 }
-impl Engine<'_> {
-    /// Open this request's engine session; on the steps thread, so polls and renewals go on.
-    fn begin(&mut self, plan: &Plan<'_>) -> Result<()> {
-        let mut worker = lock(self.worker)?;
-        if self.abort.load(Ordering::Acquire) {
-            return Err(Error::Expired);
+/// A request's step on its way to the engine: what a thread of another request needs to run it.
+struct Row {
+    session: String,
+    call: RunChunk,
+    chunk: Queued,
+    first: bool,
+    /// The step's rows give tokens (the last stage's head).
+    head: bool,
+    abort: Arc<AtomicBool>,
+}
+/// What a step gave: its queued step, for what is sent on, its output and its pass's time.
+struct StepRan {
+    chunk: Queued,
+    output: Option<Output>,
+    took: Duration,
+}
+impl Row {
+    /// The step's inputs: the token ids, or the boundary's tensors one after the other, each as
+    /// long as its layout says.
+    fn inputs(&self) -> Result<Vec<&[u8]>> {
+        let bytes: &[u8] = &self.chunk.input().tensors()[0];
+        if self.first {
+            return Ok(vec![bytes]);
         }
-        let _call = self.calls.begin();
-        worker
-            .begin_session_after(
-                DataScope::from(&plan.steps.header(0, plan.index)?),
-                plan.steps.prompt,
-                plan.output,
-                plan.sampling.clone(),
-                plan.made,
-            )
-            .map_err(engine_error)?;
-        let Event::Begun(session) = worker.receive().map_err(engine_error)? else {
-            return Err(Error::Invalid);
-        };
-        self.session = Some(session);
-        Ok(())
-    }
-    fn detokenize(&self, tokens: &[u32]) -> Result<String> {
-        let mut worker = lock(self.worker)?;
-        let _call = self.calls.begin();
-        worker.detokenize(tokens).map_err(engine_error)?;
-        let Event::Text(all) = worker.receive().map_err(engine_error)? else {
-            return Err(Error::Invalid);
-        };
-        Ok(all)
-    }
-    fn run(&mut self, chunk: &StageChunk, head: bool) -> Result<Option<Output>> {
-        let h = &chunk.input().headers()[0];
-        let rows = h.token_count.get();
-        let call = RunChunk {
-            version: Version,
-            inputs: self
-                .contract
-                .layouts(rows, PAYLOAD)
-                .map_err(engine_error)?
-                .0,
-            step: StepIdentity {
-                scope: DataScope::from(h),
-                phase: h.phase,
-                position_start: h.position_start,
-                token_count: h.token_count,
-            },
-        };
-        let bytes: &[u8] = &chunk.input().tensors()[0];
-        let inputs: Vec<&[u8]> = if self.first {
-            vec![bytes]
-        } else {
-            // the boundary's tensors one after the other, each as long as its layout says
-            let mut rest = bytes;
-            let mut views = Vec::with_capacity(call.inputs.len());
-            for layout in &call.inputs {
-                let n = usize::try_from(layout.bytes.0).map_err(|_| Error::Invalid)?;
-                if n > rest.len() {
-                    return Err(Error::Invalid);
-                }
-                let (view, after) = rest.split_at(n);
-                views.push(view);
-                rest = after;
-            }
-            if !rest.is_empty() {
+        let mut rest = bytes;
+        let mut views = Vec::with_capacity(self.call.inputs.len());
+        for layout in &self.call.inputs {
+            let n = usize::try_from(layout.bytes.0).map_err(|_| Error::Invalid)?;
+            if n > rest.len() {
                 return Err(Error::Invalid);
             }
-            views
-        };
-        let session = self.session.clone().ok_or(Error::Invalid)?;
-        // One pass at a time on the stage's engine; another request's waits for this one. The
-        // step's dispatch check runs once the engine is this request's, and a request torn
-        // down meanwhile does not start it.
-        let mut worker = lock(self.worker)?;
+            let (view, after) = rest.split_at(n);
+            views.push(view);
+            rest = after;
+        }
+        if !rest.is_empty() {
+            return Err(Error::Invalid);
+        }
+        Ok(views)
+    }
+    /// Whether the step may still start, looked at once the engine is this thread's: its request
+    /// is not torn down, and its grant stands.
+    fn may_start(&self) -> Result<()> {
         if self.abort.load(Ordering::Acquire) {
             return Err(Error::Expired);
         }
-        chunk.check_dispatch()?;
-        let _call = self.calls.begin();
+        self.chunk.check_dispatch()
+    }
+    /// The step in a pass of its own.
+    fn alone(self, worker: &mut EngineWorker) -> Result<StepRan> {
+        self.may_start()?;
         let started = Instant::now();
+        let (session, call) = (&self.session, &self.call);
         worker
-            .run_chunk(&session, &call, &call.step, &inputs, head, false)
+            .run_chunk(session, call, &call.step, &self.inputs()?, self.head, false)
             .map_err(engine_error)?;
-        let event = Self::reply(&mut worker, &session, self.abort)?;
-        drop(worker);
-        let elapsed = started.elapsed();
-        self.ms += elapsed.as_secs_f64() * 1e3;
-        self.rows += rows;
-        match event {
-            Event::Chunk { output, .. } => Ok(output),
-            Event::Withdrawn(_) => Err(Error::Expired),
-            _ => Err(Error::Invalid),
-        }
+        let output = match Self::reply(worker, session, &self.abort)? {
+            Event::Chunk { output, .. } => output,
+            Event::Withdrawn(_) => return Err(Error::Expired),
+            _ => return Err(Error::Invalid),
+        };
+        Ok(StepRan {
+            chunk: self.chunk,
+            output,
+            took: started.elapsed(),
+        })
     }
     /// The chunk's reply. If the request is torn down meanwhile, cancel the session: the engine
     /// finishes the chunk and withdraws it, and the warm stage stays usable. Both replies are
@@ -1317,6 +1382,173 @@ impl Engine<'_> {
                 event => outcome = Some(event),
             }
         }
+    }
+    /// #200: the next rows of several requests, in one pass of the engine: what each gave, or
+    /// why it did not run (the others did). A request torn down before the pass is not in it; one
+    /// torn down during it has its row's result dropped by its own thread, so a pass is never
+    /// cancelled for one of its requests. A row that cannot go with the others (it goes back over
+    /// drafts that failed) has a pass of its own after theirs, as does one that is by itself.
+    fn together(worker: &mut EngineWorker, rows: Vec<(u64, Self)>) -> Vec<(u64, Result<StepRan>)> {
+        let mut out = Vec::with_capacity(rows.len());
+        let mut ready = Vec::with_capacity(rows.len());
+        for (request, row) in rows {
+            match row.may_start() {
+                Ok(()) => ready.push((request, row)),
+                Err(error) => out.push((request, Err(error))),
+            }
+        }
+        let mut went = vec![false; ready.len()];
+        if ready.len() > 1 {
+            let started = Instant::now();
+            let step = Self::step(worker, &ready);
+            let took = started.elapsed();
+            let mut results = match step {
+                Ok((sent, results)) => {
+                    went = sent;
+                    results.into_iter()
+                }
+                Err(error) => {
+                    let lost = ready.into_iter().map(|(request, _)| (request, Err(error)));
+                    out.extend(lost);
+                    return out;
+                }
+            };
+            let mut left = Vec::new();
+            for ((request, row), went) in ready.into_iter().zip(&went) {
+                if !went {
+                    left.push((request, row));
+                    continue;
+                }
+                let ran = results.next().unwrap_or(Err(Error::Invalid));
+                let ran = ran.map(|output| StepRan {
+                    chunk: row.chunk,
+                    output: Some(output),
+                    took,
+                });
+                out.push((request, ran));
+            }
+            ready = left;
+        }
+        for (request, row) in ready {
+            out.push((request, row.alone(worker)));
+        }
+        out
+    }
+    /// The pass of `together`: whether each row went, and the results of those that did.
+    #[allow(clippy::type_complexity)]
+    fn step(
+        worker: &mut EngineWorker,
+        rows: &[(u64, Self)],
+    ) -> Result<(Vec<bool>, Vec<Result<Output>>)> {
+        let entries = rows
+            .iter()
+            .map(|(_, row)| {
+                Ok(StepRow {
+                    session: &row.session,
+                    call: &row.call,
+                    inputs: row.inputs()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let went = worker.run_step(&entries).map_err(engine_error)?;
+        if !went.contains(&true) {
+            return Ok((went, Vec::new()));
+        }
+        let Event::Step(results) = refused(worker.receive(), worker, "run_step")? else {
+            return Err(Error::Invalid);
+        };
+        let results = results
+            .into_iter()
+            .map(|result| match result {
+                Ok((_, output)) => Ok(output),
+                Err(words) => {
+                    eprintln!("STAGE_ENGINE_REFUSED step=run_step error=\"{words}\"");
+                    Err(Error::Invalid)
+                }
+            })
+            .collect();
+        Ok((went, results))
+    }
+}
+impl Drop for Engine<'_> {
+    fn drop(&mut self) {
+        self.turns.leave(self.request);
+    }
+}
+impl Engine<'_> {
+    /// Open this request's engine session; on the steps thread, so polls and renewals go on.
+    fn begin(&mut self, plan: &Plan<'_>) -> Result<()> {
+        let mut worker = turn(self.turns.call())?;
+        if self.abort.load(Ordering::Acquire) {
+            return Err(Error::Expired);
+        }
+        let _call = self.calls.begin();
+        worker
+            .begin_session_after(
+                DataScope::from(&plan.steps.header(0, plan.index)?),
+                plan.steps.prompt,
+                plan.output,
+                plan.sampling.clone(),
+                plan.made,
+            )
+            .map_err(engine_error)?;
+        let Event::Begun(session) = worker.receive().map_err(engine_error)? else {
+            return Err(Error::Invalid);
+        };
+        self.session = Some(session);
+        Ok(())
+    }
+    fn detokenize(&self, tokens: &[u32]) -> Result<String> {
+        let mut worker = turn(self.turns.call())?;
+        let _call = self.calls.begin();
+        worker.detokenize(tokens).map_err(engine_error)?;
+        let Event::Text(all) = worker.receive().map_err(engine_error)? else {
+            return Err(Error::Invalid);
+        };
+        Ok(all)
+    }
+    /// Run a queued step: a decode step's one row in a pass with the other requests' that wait
+    /// (`Turns::row`), anything else in a pass of its own.
+    fn run(&mut self, chunk: Queued, head: bool) -> Result<(Queued, Option<Output>)> {
+        let h = &chunk.input().headers()[0];
+        let (rows, decode) = (h.token_count.get(), h.phase == TensorHeaderPhase::Decode);
+        let call = RunChunk {
+            version: Version,
+            inputs: self
+                .contract
+                .layouts(rows, PAYLOAD)
+                .map_err(engine_error)?
+                .0,
+            step: StepIdentity {
+                scope: DataScope::from(h),
+                phase: h.phase,
+                position_start: h.position_start,
+                token_count: h.token_count,
+            },
+        };
+        let row = Row {
+            session: self.session.clone().ok_or(Error::Invalid)?,
+            call,
+            chunk,
+            first: self.first,
+            head,
+            abort: self.abort.clone(),
+        };
+        let ran = if decode && rows == 1 {
+            let pass = |worker: &mut EngineWorker, rows| {
+                let _call = self.calls.begin();
+                Row::together(worker, rows)
+            };
+            let ran = self.turns.row(self.request, row, &self.abort, pass);
+            ran.map_err(no_turn)??
+        } else {
+            let mut worker = turn(self.turns.chunk(self.request, &self.abort))?;
+            let _call = self.calls.begin();
+            row.alone(&mut worker)?
+        };
+        self.ms += ran.took.as_secs_f64() * 1e3;
+        self.rows += rows;
+        Ok((ran.chunk, ran.output))
     }
 }
 /// A request's backend hold on the stage's shared runtime (GLY-190). Unless an engine session
@@ -1383,7 +1615,7 @@ impl<'a> Data<'a> {
             self.stage.pin,
             grant,
             peer.ip(),
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + CONNECT_WAIT,
         )?;
         self.refused.set(self.refused.get() + refused);
         Ok(stream)
@@ -1534,7 +1766,8 @@ impl<'a> Data<'a> {
         next: Option<(&'s mut DataStream, &'s mut Option<DataAdmission<'a>>)>,
     ) -> Result<Option<FlowReceiver<'s, 'a>>> {
         let chunk = Queued::take(queued)?;
-        let Some(Output::Boundary { bytes, .. }) = at("run", engine.run(&chunk, false))? else {
+        let (chunk, Some(Output::Boundary { bytes, .. })) = at("run", engine.run(chunk, false))?
+        else {
             return Err(Error::Invalid);
         };
         let receive = (&self.routes[0], receive, budget);
@@ -1650,7 +1883,9 @@ impl<'a> Data<'a> {
                 .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
                 .collect();
             let kept = at("accept", decoder.accept(&tokens))?;
-            if decoder.done() {
+            // (#200: a run whose lease is near its end pauses here: the later stages see their
+            // connection close at a step's start, as at an answer's end)
+            if decoder.done() || Instant::now() >= plan.pause {
                 show(engine, &decoder.tokens)?;
                 break;
             }
@@ -1720,7 +1955,14 @@ impl<'a> Data<'a> {
             let k = header.sequence.0;
             let (start, rows) = (header.position_start.get(), header.token_count.get());
             let head = header.phase == decode || start + rows == steps.prompt;
-            let received = Self::drain(flow, header.total_tensor_bytes.0)?;
+            // (a decode step that never begins because the stage before closed: the first stage
+            // paused the run, #200)
+            let ended = header.phase == decode;
+            let received = match Self::drain_or_end(flow, header.total_tensor_bytes.0)? {
+                Some(received) => received,
+                None if ended => break,
+                None => return at("receive_chunk", Err(Error::Transport)),
+            };
             self.owner
                 .enqueue_chunk(&self.routes[0], self.backend, received, &queue)?;
             let chunk = Queued::take(&queued)?;
@@ -1728,7 +1970,7 @@ impl<'a> Data<'a> {
                 // The next prompt chunk opens once this one has run and drained: its receive
                 // deadline then leaves out this chunk's compute, and two prompt chunks never
                 // share the scratch budget.
-                engine.run(&chunk, false)?;
+                let (chunk, _) = engine.run(chunk, false)?;
                 ran.prefill += 1;
                 chunk.drained()?;
                 header = steps.header(k + 1, plan.index)?;
@@ -1739,7 +1981,7 @@ impl<'a> Data<'a> {
                 )?;
                 continue;
             }
-            let Some(Output::Token { tokens, .. }) = engine.run(&chunk, true)? else {
+            let (chunk, Some(Output::Token { tokens, .. })) = engine.run(chunk, true)? else {
                 return Err(Error::Invalid);
             };
             if header.phase == decode {
@@ -1797,11 +2039,17 @@ impl<'a> Data<'a> {
                 break;
             };
             header = next;
-            flow = self.open(
+            let opened = self.open(
                 &mut input,
                 &mut slot,
                 (&self.routes[0], header.clone(), &budget),
-            )?;
+            );
+            flow = match opened {
+                Ok(flow) => flow,
+                // (the run paused: see above)
+                Err(Error::Transport) => break,
+                Err(error) => return Err(error),
+            };
         }
         decoder.finish(&mut ran);
         Ok(ran)
@@ -1854,7 +2102,9 @@ impl<'a> Data<'a> {
             self.owner
                 .enqueue_chunk(&self.routes[0], self.backend, received, &queue)?;
             let chunk = Queued::take(&queued)?;
-            let Some(Output::Boundary { bytes, .. }) = at("run", engine.run(&chunk, false))? else {
+            let (chunk, Some(Output::Boundary { bytes, .. })) =
+                at("run", engine.run(chunk, false))?
+            else {
                 return Err(Error::Invalid);
             };
             if k < prefill {
@@ -1963,7 +2213,7 @@ impl<'p> Decoder<'p> {
 /// #1308: the most requests that wait for a session at once, and of one verified client.
 pub const MAX_WAITING: usize = 16;
 pub const MAX_WAITING_PER_CLIENT: usize = 8;
-/// The longest a request waits for a session (a request ends within one lease, 60 s at most).
+/// The longest a request waits for a session.
 pub const WAIT_LIMIT: Duration = Duration::from_secs(60);
 /// What a request refused for want of a session is told to wait before it is sent again.
 pub const RETRY_AFTER_SECONDS: u32 = 1;
@@ -1974,9 +2224,15 @@ const WAIT_LOOK: Duration = Duration::from_millis(100);
 /// only at its next engine call, as the run's first request after a kill found).
 const STOP_HEARD: Duration = Duration::from_secs(2);
 
+/// The most sessions a pipeline holds: as many rows as one pass of a stage takes together
+/// (`glyd::MAX_SESSIONS`).
+pub const MAX_SESSIONS: usize = glyd::MAX_SESSIONS as usize;
+/// The connections the chat API takes of one address: on loopback every local caller is one.
+pub const CALLERS: usize = MAX_WAITING + MAX_SESSIONS;
 /// #1308: the pipeline's sessions, the count the plan gave (the same on every stage). A request
 /// takes one for its whole life and gives it back on every end, whatever ended it (done, failed,
-/// its client gone, a stage lost: `Taken`'s drop). With all taken, a request waits its turn,
+/// its client gone, a stage lost: `Taken`'s drop); the stages say when they have unwound the
+/// request that had it (`Command::Claim`). With all taken, a request waits its turn,
 /// first come first served, while its client is there, at most `MAX_WAITING` requests
 /// (`MAX_WAITING_PER_CLIENT` of one client, as its token verified it) and at most the wait
 /// given; past either it is refused, and answered 503 with Retry-After.
@@ -1985,10 +2241,28 @@ pub struct Sessions {
     turn: std::sync::Condvar,
 }
 struct Queue {
-    taken: Vec<bool>,
+    slots: Vec<Slot>,
+    /// How many of them the plan has: a later plan may have fewer or more (`set`).
+    count: usize,
     /// Each waiting request's ticket and client, in order of arrival.
     waiting: std::collections::VecDeque<(u64, starlings_protocol::NodeId)>,
     next: u64,
+}
+#[derive(Clone, Default)]
+struct Slot {
+    taken: bool,
+    /// When it was given back.
+    back: Option<Instant>,
+}
+impl Queue {
+    /// The one given back the longest ago (its stages have had the most time to unwind it).
+    fn free(&self) -> Option<usize> {
+        let slots = self.slots.iter().take(self.count).enumerate();
+        let (slot, _) = slots
+            .filter(|(_, s)| !s.taken)
+            .min_by_key(|(_, s)| s.back)?;
+        Some(slot)
+    }
 }
 /// One session of `Sessions`, given back when dropped.
 pub struct Taken<'a> {
@@ -1998,7 +2272,10 @@ pub struct Taken<'a> {
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
         let mut queue = self.sessions.lock();
-        queue.taken[self.slot] = false;
+        queue.slots[self.slot] = Slot {
+            taken: false,
+            back: Some(Instant::now()),
+        };
         drop(queue);
         self.sessions.turn.notify_all();
     }
@@ -2017,7 +2294,8 @@ impl Sessions {
     pub fn new(count: usize) -> Self {
         Self {
             queue: std::sync::Mutex::new(Queue {
-                taken: vec![false; count],
+                slots: vec![Slot::default(); count],
+                count,
                 waiting: Default::default(),
                 next: 0,
             }),
@@ -2027,11 +2305,25 @@ impl Sessions {
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
+    /// #200: another plan's sessions, from the next one given on. A request that holds one past
+    /// them keeps it as long as its run lasts, and takes another to go on.
+    pub fn set(&self, count: usize) {
+        let mut queue = self.lock();
+        let most = queue.slots.len().max(count);
+        queue.slots.resize_with(most, Slot::default);
+        queue.count = count;
+        drop(queue);
+        self.turn.notify_all();
+    }
+    /// The sessions of the plan now.
+    pub fn count(&self) -> usize {
+        self.lock().count
+    }
     /// The sessions taken and the requests waiting, now.
     pub fn usage(&self) -> (usize, usize) {
         let queue = self.lock();
         (
-            queue.taken.iter().filter(|&&t| t).count(),
+            queue.slots.iter().filter(|s| s.taken).count(),
             queue.waiting.len(),
         )
     }
@@ -2043,12 +2335,11 @@ impl Sessions {
         wait: Duration,
         gone: impl Fn() -> bool,
     ) -> std::result::Result<Taken<'_>, NoSession> {
-        let free = |queue: &Queue| queue.taken.iter().position(|t| !t);
         let mut queue = self.lock();
         if queue.waiting.is_empty()
-            && let Some(slot) = free(&queue)
+            && let Some(slot) = queue.free()
         {
-            queue.taken[slot] = true;
+            queue.slots[slot].taken = true;
             return Ok(Taken {
                 sessions: self,
                 slot,
@@ -2065,9 +2356,9 @@ impl Sessions {
         let until = Instant::now() + wait;
         let outcome = loop {
             if queue.waiting.front().is_some_and(|(t, _)| *t == ticket)
-                && let Some(slot) = free(&queue)
+                && let Some(slot) = queue.free()
             {
-                queue.taken[slot] = true;
+                queue.slots[slot].taken = true;
                 break Ok(slot);
             }
             let now = Instant::now();
@@ -2433,7 +2724,7 @@ pub fn dispatch(
     // A session on every stage (GLY-190, #1308): its data listeners carry this request. Held
     // until this function returns, on every path.
     let (client, watch) = (answer.client()?.client(), answer.client()?.watch()?);
-    let taken = match sessions.take(client, WAIT_LIMIT, || watch.check().is_err()) {
+    let mut taken = match sessions.take(client, WAIT_LIMIT, || watch.check().is_err()) {
         Ok(taken) => taken,
         // (no one to answer)
         Err(NoSession::Gone) => return Err(Error::Transport),
@@ -2465,31 +2756,37 @@ pub fn dispatch(
     }
     let mut until = None;
     loop {
-        let (mut started, begun) = (false, Instant::now());
+        let (mut started, begun, had) = (false, Instant::now(), answer.made.len());
+        // (a step's drafts are a pass of their own on every stage: only for a request by itself)
+        let alone = sessions.usage().0 == 1;
         let result = relay_pipeline(
             reader,
             &serving,
-            taken.slot,
+            (taken.slot, alone),
             epoch,
             &mut answer,
             &mut started,
         );
-        let Err(error) = result else {
-            return Ok(());
+        let error = match result {
+            Ok(Run::Done) => return Ok(()),
+            // (#200: its lease ended before its answer: another run goes on after its tokens, for
+            // as long as each run makes some)
+            Ok(Run::Paused) if answer.made.len() > had => {
+                log_line(&format!("PIPELINE_GOES_ON tokens={}", answer.made.len()));
+                continue;
+            }
+            Ok(Run::Paused) => Error::Expired,
+            Err(error) => error,
         };
         let goes_on = answer.goes_on(error, begun.elapsed(), started, &serving.route);
         if !goes_on {
             answer.fail(error);
         }
-        if started {
-            // ponytail: the stages do not say when a failed request has unwound (grants expire,
-            // then a stuck engine is cancelled or killed); the slot stays taken for that bound.
-            thread::sleep(TEARDOWN);
-        }
         if !goes_on {
             return Err(error);
         }
         if started {
+            thread::sleep(TEARDOWN);
             answer.resumed += 1;
             log_line(&format!(
                 "PIPELINE_WAITS reason={error:?} tokens={}",
@@ -2510,6 +2807,18 @@ pub fn dispatch(
             return Err(error);
         };
         (serving, epoch) = next;
+        // (a plan of fewer sessions, made where a machine was lost: this one's is not among them)
+        if taken.slot >= sessions.count() {
+            drop(taken);
+            let gone = || answer.client().and_then(|c| c.watch()?.check()).is_err();
+            taken = match sessions.take(client, WAIT_LIMIT, gone) {
+                Ok(taken) => taken,
+                Err(_) => {
+                    answer.fail(error);
+                    return Err(error);
+                }
+            };
+        }
     }
 }
 /// What this coordinator serves now, and why nothing where it does not; None: it was started
@@ -2540,6 +2849,13 @@ fn waits(reader: &EnrollmentReader, route: &PipelineRoute, epoch: Decimal) -> Fa
 }
 fn loads(words: &str) -> Fault {
     Fault::new(Why::NotReady, words).after(5)
+}
+/// How a run of a request over the stages ended.
+enum Run {
+    /// The whole answer is with the client.
+    Done,
+    /// Its lease's time ended first: the answer goes on in another run (`pause_before`).
+    Paused,
 }
 fn binding(route: &PipelineRoute, epoch: AuthorityEpoch) -> GenerationBinding {
     GenerationBinding {
@@ -2630,32 +2946,45 @@ impl Drop for Watches {
     }
 }
 
+/// A stage's reply that it may take up to `wait` for, saying `Pending` meanwhile, for as long as
+/// the client is there.
+fn awaited(
+    stream: &mut GenerationStream,
+    client: &starlings_security::ClientStream,
+    wait: Duration,
+) -> Result<Reply> {
+    let (asked, watch) = (Instant::now(), client.watch()?);
+    loop {
+        match stream.receive_record()? {
+            Reply::Pending if asked.elapsed() < wait => watch.check()?,
+            Reply::Pending => return Err(Error::Expired),
+            reply => return Ok(reply),
+        }
+    }
+}
+
 /// One run of a request over the stages: its whole answer, or what is left of it after the tokens
 /// made before a stage was lost (#200). A first run that ends before any text has answered the
 /// client; any other error is the caller's to answer.
 fn relay_pipeline(
     reader: &EnrollmentReader,
     serving: &Serving,
-    slot: usize,
+    (slot, alone): (usize, bool),
     epoch: AuthorityEpoch,
     answer: &mut Answer,
     started: &mut bool,
-) -> Result<()> {
+) -> Result<Run> {
     let route = &serving.route;
     let binding = binding(route, epoch);
     let before = answer.made.len() as u32;
     let left = answer.output - before;
-    // The stages end the request with their leases; this side gives up a little later.
     let begun = Instant::now();
-    let deadline = begun + Duration::from_millis(route.lifetime_ms.into()) + GRACE;
     let mut watches = Watches(Vec::new());
     // (#1316: whether every stage took its connection, and whether the registry held a stage
     // out when its grants were to be made)
     let (mut connected, mut held_out) = (false, false);
     let setup = (|| -> Result<_> {
         let (asked, client) = (&answer.asked, answer.client()?);
-        // Each stage waits at most one record time for its next step: connect the last stage
-        // only after the first has counted.
         let mut connect = |i: usize| -> Result<GenerationStream> {
             let socket = at(
                 "connect",
@@ -2669,20 +2998,29 @@ fn relay_pipeline(
             watches.0.push(stream.watch());
             Ok(stream)
         };
-        let mut first = connect(0)?;
+        // Every stage first: one that has not unwound the request that had this slot before says
+        // when it has.
+        let mut streams = Vec::new();
+        for i in 0..route.stages.len() {
+            let mut stream = connect(i)?;
+            stream.send_record(&Command::Claim { slot: slot as u32 })?;
+            streams.push(stream);
+        }
+        connected = true;
+        for stream in &mut streams {
+            let claimed = awaited(stream, client, CLAIM_WAIT + GRACE)?;
+            if !matches!(claimed, Reply::Claimed) {
+                return Err(Error::Invalid);
+            }
+        }
         // Drafts are for greedy requests; only they send the prompt's IDs on (GLY-360).
-        let drafting = route.draft_tokens > 0 && asked.temperature() == 0.0;
-        first.send_record(&Command::Count {
+        let drafting = route.draft_tokens > 0 && asked.temperature() == 0.0 && alone;
+        streams[0].send_record(&Command::Count {
             request: asked.clone(),
             ids: drafting,
             made: answer.made.clone().into(),
         })?;
-        let counted = first.receive_record()?;
-        let mut streams = vec![first];
-        for i in 1..route.stages.len() {
-            streams.push(connect(i)?);
-        }
-        connected = true;
+        let counted = awaited(&mut streams[0], client, COUNT_WAIT)?;
         let (prompt, ids) = match counted {
             Reply::Counted {
                 request,
@@ -2697,6 +3035,9 @@ fn relay_pipeline(
             Reply::Rejected => return Err(Error::Capacity),
             _ => return Err(Error::Invalid),
         };
+        for stream in &mut streams[1..] {
+            stream.send_record(&Command::Counted)?;
+        }
         let (plan, leases, sessions) = records(route, epoch, client, asked, (prompt, left))?;
         let mut issuers = Vec::new();
         for (((stream, lease), session), counter) in streams
@@ -2764,7 +3105,6 @@ fn relay_pipeline(
             stop: asked.ends(route).to_vec(),
             drafts: if drafting { route.draft_tokens } else { 0 },
             prompt: ids,
-            slot: slot as u32,
             made: before,
         };
         *started = true;
@@ -2802,6 +3142,8 @@ fn relay_pipeline(
         }
         Err(error) => return Err(error),
     };
+    // The stages end the request with their leases; this side gives up a little later.
+    let deadline = Instant::now() + Duration::from_millis(route.lifetime_ms.into()) + GRACE;
     let setup_ms = begun.elapsed().as_secs_f64() * 1e3;
     let watch = answer.client()?.watch()?;
     let mut tail_watches = Vec::new();
@@ -2886,7 +3228,12 @@ fn relay_pipeline(
         }
         Err(error) => return Err(error),
     };
-    let finish = if head.stopped { "stop" } else { "length" };
+    let paused = !head.stopped && head.tokens < left;
+    let finish = match (paused, head.stopped) {
+        (true, _) => "paused",
+        (_, true) => "stop",
+        _ => "length",
+    };
     let mut stages = serde_json::json!(
         std::iter::once(&head)
             .chain(&middles)
@@ -2907,9 +3254,12 @@ fn relay_pipeline(
         "at": (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
         "plan": plan.plan_digest, "ms": started.elapsed().as_secs_f64() * 1e3,
         "setup_ms": setup_ms, "first_text_ms": answer.first_text, "prompt_tokens": prompt,
-        "resumed": answer.resumed, "tokens_before": before, "finish": finish, "stages": stages});
+        "resumed": answer.resumed, "tokens_before": before, "finish": finish, "session": slot,
+        "stages": stages});
     remember(report.clone());
-    answer.finish(finish, before + head.tokens)?;
+    if !paused {
+        answer.finish(finish, before + head.tokens)?;
+    }
     log_line(&format!("PIPELINE_REPORT {report}"));
     // Both stages close their connections once their sessions have ended and their owners
     // are gone; hold the slot until then.
@@ -2920,7 +3270,7 @@ fn relay_pipeline(
         "PIPELINE_CLOSED {}",
         serde_json::json!({"plan": plan.plan_digest, "ms": begun.elapsed().as_secs_f64() * 1e3})
     ));
-    Ok(())
+    Ok(if paused { Run::Paused } else { Run::Done })
 }
 
 /// One line of the log (this process's standard output), whole, in one write: `writeln!` of a
@@ -2999,7 +3349,7 @@ fn records(
         .map_err(|_| Error::Invalid)?;
     plan.plan_digest =
         starlings_protocol::canonical_digest(&serde_json::to_value(&plan)?, "plan_digest")?;
-    // ponytail: a request must finish inside one 60 s lease; max_output_tokens is set for that.
+    // (a run ends with its lease, 60 s: an answer that takes longer goes on in another, #200)
     let (session_id, generation_id) = (id()?, id()?);
     let mut leases = Vec::new();
     let mut sessions = Vec::new();
@@ -3048,6 +3398,32 @@ mod tests {
     use super::*;
     fn client(n: u64) -> starlings_protocol::NodeId {
         format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap()
+    }
+    /// #200: a later plan of fewer sessions: a request that holds one past them keeps it, no other
+    /// is given it, and one of more sessions gives the new ones at once; the session given is the
+    /// one that has been free the longest.
+    #[test]
+    fn a_later_plan_has_its_own_number_of_sessions() {
+        let sessions = Sessions::new(3);
+        let take = || sessions.take(client(1), Duration::ZERO, || false);
+        let (a, b, c) = (take().unwrap(), take().unwrap(), take().unwrap());
+        assert_eq!((a.slot, b.slot, c.slot), (0, 1, 2));
+        sessions.set(1);
+        assert_eq!((sessions.count(), sessions.usage()), (1, (3, 0)));
+        drop(c);
+        drop(b);
+        assert_eq!(take().err(), Some(NoSession::TimedOut));
+        drop(a);
+        let a = take().unwrap();
+        assert_eq!(a.slot, 0);
+        assert_eq!(take().err(), Some(NoSession::TimedOut));
+        sessions.set(4);
+        // (never used, then in the order they were given back)
+        let slots: Vec<usize> = [take(), take(), take()]
+            .iter()
+            .map(|t| t.as_ref().unwrap().slot)
+            .collect();
+        assert_eq!(slots, [3, 2, 1]);
     }
     /// #1308: N+1 requests with N sessions: the last waits its turn and takes the first session
     /// given back; the waiting are served in order of arrival; one that leaves gives its place.
@@ -3359,6 +3735,7 @@ mod tests {
             drafts,
             made: 0,
             raw: false,
+            pause: Instant::now() + DATA_WAIT,
         };
         let plan_10 = plan(10, 4);
         let mut d = Decoder::new(&plan_10, &[1, 2, 3, 4, 1, 2]);

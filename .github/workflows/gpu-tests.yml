@@ -153,6 +153,9 @@ jobs:
           # holds no such row fails)
           "$E" draftcheck qwen4x --level penguin --k 1 --chunk 4
           for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l"; done
+          # (Qwen 4's head beside other requests: a reply that is not the one made alone is judged where it parts, by its rows' scores and the choices of experts and picks before them, and passes for a
+          # near tie alone; a wrong word planted in a reply must be seen)
+          for l in penguin wren; do "$E" usercheck qwen4 --draft 2 --level "$l"; done
           # (a random Gemma 4 in 12-bit KV pages: the prompt's tokens read back the plain bf16 cache's values bit for bit, the same first token)
           "$E" kv12check --case gemma4
           # (the scheduler on 12-bit pages, then with pools made too small for four at once: void pages taken back and run again, every reply the one alone)
@@ -369,16 +372,18 @@ jobs:
         if: matrix.part == 1 && inputs.scope == 'all'
         run: |
           "$E" levelcheck --fixtures glyd-engine/tests/logits
-      - name: A model's layers as worker processes over their protocol, two and three stages (#200; random models of the Qwen3.5 layout, the plain dense kind, the described layers without and with experts, Kimi-K3's and GLM-5.3-Flash's; range.rs rangecheck --workers) every token and logit the whole model's in one process, bit for bit
+      - name: A model's layers as worker processes over their protocol, two and three stages (#200; random models of the Qwen3.5 layout, the plain dense kind, the described layers without and with experts, Kimi-K3's and GLM-5.3-Flash's; range.rs rangecheck --workers) every token and logit the whole model's in one process, bit for bit; and their steps of eight sessions (rangecheck --steps 8), every row its session's own pass
         if: matrix.part == 1 && inputs.scope == 'all'
         run: |
           # (each worker loads its layers by the stage loader serve --split cuts with; every case runs, the failed ones are named at the end)
           failed=""
+          # (a step's run fails too where the mistake it plants itself, two sessions' caches swapped, does not show)
           for c in qwen35 dense granite mellum kimi glm; do
             d="$RUNNER_TEMP/range-$c"
             "$E" logitsmodel "$c" "$d" --servable > /dev/null || { failed="$failed $c(model)"; continue; }
             for cuts in 2 1,2; do
               "$E" rangecheck "$d" --workers --cuts "$cuts" --prompt 96 --new 16 --chunk 32 > "$RUNNER_TEMP/range.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/range.log"; failed="$failed $c($cuts)"; }
+              "$E" rangecheck "$d" --steps 8 --cuts "$cuts" --prompt 96 --chunk 32 > "$RUNNER_TEMP/range.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/range.log"; failed="$failed $c($cuts, steps)"; }
             done
             rm -rf "$d" "$RUNNER_TEMP/range.log"
           done
@@ -402,7 +407,7 @@ jobs:
             rm -rf "$d" "$RUNNER_TEMP/cluster.log"
           done
           [ -z "$failed" ] || { echo "the cluster's stages differ from the whole model for:$failed"; exit 1; }
-      - name: glyd cluster up on three machines through real engine processes (#200; up --machines 3 and two joins on loopback, each process's GPU sized so that the engine's planner cuts the model in three; random models of the Qwen3.5 layout without and with experts, Kimi-K3's and GLM-5.3-Flash's; starlings-cli tests/daemon.rs real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model) the plan's cuts fit --machine's, the answer's tokens the whole model's in one process
+      - name: glyd cluster up on three machines through real engine processes (#200; up --machines 3 and two joins on loopback, each process's GPU sized so that the engine's planner cuts the model in three; random models of the Qwen3.5 layout without and with experts, Kimi-K3's and GLM-5.3-Flash's; starlings-cli tests/daemon.rs real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model) the plan's cuts fit --machine's for eight sessions, the answer's tokens and those of eight requests at once the whole model's in one process
         if: matrix.part == 1
         run: |
           # (the test runs where STARLINGS_UP_ENGINE and STARLINGS_UP_MODEL are set, and prints its record: a run whose record does not say the tokens are equal fails; every case runs, the failed ones are named at the end)
@@ -411,13 +416,13 @@ jobs:
           for c in qwen35 qwen35moe kimi glm; do
             d="$RUNNER_TEMP/up-$c"
             "$E" logitsmodel "$c" "$d" --servable > /dev/null || { failed="$failed $c(model)"; continue; }
-            STARLINGS_UP_ENGINE="$E" STARLINGS_UP_MODEL="$d" STARLINGS_UP_NEW=16 \
+            STARLINGS_UP_ENGINE="$E" STARLINGS_UP_MODEL="$d" STARLINGS_UP_NEW=16 STARLINGS_UP_SESSIONS=8 \
               cargo test --locked -p starlings-cli --features test-backend --test daemon real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model -- --nocapture \
               > "$RUNNER_TEMP/up.log" 2>&1 && grep -q '"tokens_equal":true' "$RUNNER_TEMP/up.log" || { tail -n 60 "$RUNNER_TEMP/up.log"; failed="$failed $c"; }
             rm -rf "$d" "$RUNNER_TEMP/up.log"
           done
           [ -z "$failed" ] || { echo "glyd cluster up on three machines differs from the whole model for:$failed"; exit 1; }
-      - name: glyd cluster at each level through real engine processes (#200; random models of the Qwen3.5 layout, the described layers without and with experts; the pipeline at kestrel, linnet, wren and penguin coded in two and three stages, linnet with two users at once; up and join on two machines at kestrel, linnet and wren, and at the level the planner chooses; starlings-cli tests/daemon.rs) the answer's tokens the same level's whole model's in one process
+      - name: glyd cluster at each level through real engine processes (#200; random models of the Qwen3.5 layout, the described layers without and with experts; the pipeline at kestrel, linnet, wren and penguin coded in two and three stages, linnet with eight users at once; up and join on two machines at kestrel, linnet and wren, and at the level the planner chooses; starlings-cli tests/daemon.rs) the answer's tokens the same level's whole model's in one process
         if: matrix.part == 2
         run: |
           # (every case runs, the failed ones are named at the end; a record that does not say the tokens are equal fails)
@@ -434,10 +439,10 @@ jobs:
                   > "$RUNNER_TEMP/levels.log" 2>&1 && grep -q '"tokens_equal":true' "$RUNNER_TEMP/levels.log" || { tail -n 40 "$RUNNER_TEMP/levels.log"; failed="$failed $c:$layout($cuts)"; }
               done
             done
-            # (two users at once at a lossy level: each answer the same prompt's alone)
-            STARLINGS_RANGE_ENGINE="$E" STARLINGS_RANGE_MODEL="$d" STARLINGS_RANGE_CUTS=2 STARLINGS_RANGE_LAYERS="$n" STARLINGS_RANGE_NEW=16 STARLINGS_RANGE_LAYOUT=i5 STARLINGS_RANGE_SESSIONS=2 \
+            # (eight users at once at a lossy level: each answer the same prompt's alone, and the whole model's)
+            STARLINGS_RANGE_ENGINE="$E" STARLINGS_RANGE_MODEL="$d" STARLINGS_RANGE_CUTS=2 STARLINGS_RANGE_LAYERS="$n" STARLINGS_RANGE_NEW=16 STARLINGS_RANGE_LAYOUT=i5 STARLINGS_RANGE_SESSIONS=8 \
               cargo test --locked -p starlings-cli --features test-backend --test daemon real_pipeline_daemons_generate_through_two_stages_like_the_whole_model -- --nocapture \
-              > "$RUNNER_TEMP/levels.log" 2>&1 && grep -q '"answers_equal":true' "$RUNNER_TEMP/levels.log" || { tail -n 40 "$RUNNER_TEMP/levels.log"; failed="$failed $c:i5(two users)"; }
+              > "$RUNNER_TEMP/levels.log" 2>&1 && grep -q '"at_once_equal_to_whole":8' "$RUNNER_TEMP/levels.log" || { tail -n 40 "$RUNNER_TEMP/levels.log"; failed="$failed $c:i5(eight users)"; }
             if [ "$c" = qwen35 ]; then
               for level in kestrel linnet wren auto; do
                 STARLINGS_UP_ENGINE="$E" STARLINGS_UP_MODEL="$d" STARLINGS_UP_NEW=16 STARLINGS_UP_MACHINES=2 STARLINGS_UP_LEVEL="$level" \

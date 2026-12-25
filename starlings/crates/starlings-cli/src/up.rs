@@ -39,10 +39,13 @@ use std::{
 type Result<T> = std::result::Result<T, String>;
 
 const USAGE: &str = "usage: starlings up --model DIR|HUB_NAME[:LEVEL] [--engine FILE] [--gpu-lib FILE] \
-                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1|2] [--drafts N] [--standby 2-8] [--responses-store N] [--verify-files] [--yes]\n\
+                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1-16] [--drafts N] [--standby 2-8] [--responses-store N] [--verify-files] [--yes]\n\
                      \x20      starlings join --model DIR|HUB_NAME[:LEVEL] [--engine FILE] [--gpu-lib FILE] \
                      [--host IP] [--responses-store N] [--verify-files] [--yes]\n\
                      LEVEL: penguin, kestrel, linnet or wren (none: the best the machines hold together)";
+/// `--sessions` of none, or of more than a stage takes together.
+const SESSIONS: &str = "glyd cluster holds 1 to 16 sessions at once (--sessions; none named: as \
+                        many as fit, up to 8)";
 // ponytail: fixed ports; flags when two of these run on one machine.
 const BASE: u16 = 9741;
 /// The ports `up` and `join` use: the registry, then the chat API, the web UI and each stage's
@@ -95,6 +98,16 @@ fn ui_address() -> String {
 fn stage_port(stage: usize) -> u16 {
     base() + 19 + 10 * stage as u16
 }
+/// The first of a machine's data ports, one a session in a row from there, by its place: beside
+/// its stage's port in a setup of one or two sessions, in a block of their own in one of more.
+/// `most`: the sessions of the setup's first plan (`Options::most`), so that a later plan of fewer
+/// needs no other port let through (#200).
+fn data_port(place: usize, most: u32) -> u16 {
+    match most {
+        0..=2 => stage_port(place) + 1,
+        _ => base() + 100 + (crate::pipeline::MAX_SESSIONS * place) as u16,
+    }
+}
 /// The port of a machine's coordinator, by its place (#582): the first machine's is the cluster's,
 /// a standby's is beside its stage's.
 fn coordinator_port(place: usize) -> u16 {
@@ -122,7 +135,7 @@ impl Door {
         let state = PrivateDir::open(worker).map_err(|e| format!("{}: {e:?}", worker.display()))?;
         let listener = starlings_security::ClientListener::bind(
             chat_address().parse().map_err(|_| "chat address")?,
-            starlings_security::ListenerBudget::with_share(crate::pipeline::MAX_WAITING + 2),
+            starlings_security::ListenerBudget::with_share(crate::pipeline::CALLERS),
         )
         .map_err(|e| format!("{}: {e:?}", chat_address()))?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -181,6 +194,10 @@ const SAFETY_RESERVE: u64 = 512 << 20;
 fn held(bytes: u64) -> u64 {
     bytes.saturating_add(STATE_BUDGET + SAFETY_RESERVE)
 }
+/// And with the inputs of each of its `sessions`, which it holds beside.
+pub(crate) fn stage_total(bytes: u64, sessions: u32) -> u64 {
+    held(bytes).saturating_add(u64::from(sessions).saturating_mul(SCRATCH_BUDGET))
+}
 
 #[derive(Clone)]
 struct Options {
@@ -196,7 +213,14 @@ struct Options {
     /// lost (#582).
     standby: Option<u32>,
     context: u32,
+    /// The sessions every stage holds at once: the plan's, 0 until there is one where
+    /// `--sessions` named none (then as many as fit, #200).
     sessions: u32,
+    /// The sessions of the setup's first plan: the most a later one holds, and what the data
+    /// ports go by (`data_port`).
+    most: u32,
+    /// `--sessions` named them: a plan of the machines `up` started with holds that many.
+    named: bool,
     drafts: u32,
     /// `--responses-store`: the replies this machine keeps for the Responses API's
     /// `previous_response_id`; none unless asked for.
@@ -231,7 +255,9 @@ impl Options {
             host: None,
             standby: None,
             context: 4096,
-            sessions: 1,
+            sessions: 0,
+            most: 0,
+            named: false,
             drafts: 7,
             responses: 0,
             yes: false,
@@ -279,7 +305,12 @@ impl Options {
                     options.standby = Some(machine.checked_sub(1).ok_or(USAGE)?);
                 }
                 "--ctx" => options.context = number()?,
-                "--sessions" => options.sessions = number()?,
+                "--sessions" => {
+                    (options.sessions, options.named) = (number()?, true);
+                    if options.sessions == 0 {
+                        return Err(SESSIONS.into());
+                    }
+                }
                 "--drafts" => options.drafts = number()?,
                 "--responses-store" => options.responses = number()?,
                 _ => return Err(USAGE.into()),
@@ -375,13 +406,29 @@ impl Options {
                 cluster_plan::MAX_MEMBERS
             ));
         }
-        if !(1..=2).contains(&self.sessions)
-            || self.context < self.form.chunk() + self.max_output()
+        if self.sessions as usize > crate::pipeline::MAX_SESSIONS {
+            return Err(SESSIONS.into());
+        }
+        if self.context < self.form.chunk() + self.max_output()
             || self.drafts >= starlings_protocol::MAX_DECODE_ROWS.min(self.form.chunk())
         {
-            return Err("invalid context, sessions or drafts for this pipeline".into());
+            return Err("invalid context or drafts for this pipeline".into());
         }
         Ok(())
+    }
+    /// The sessions a plan is asked for (#200).
+    fn wanted(&self) -> cluster_plan::Sessions {
+        match (self.sessions, self.most) {
+            (0, _) => cluster_plan::Sessions::UpTo(cluster_plan::DEFAULT_SESSIONS),
+            (_, 0) => cluster_plan::Sessions::Exactly(self.sessions),
+            (_, most) if self.named => cluster_plan::Sessions::Exactly(most),
+            (_, most) => cluster_plan::Sessions::UpTo(most),
+        }
+    }
+    /// Takes what a plan holds: its form and its sessions, the setup's most where it is the first.
+    fn take(&mut self, plan: &cluster_plan::Plan) {
+        (self.form, self.sessions) = (plan.form.clone(), plan.sessions);
+        self.most = self.most.max(plan.sessions);
     }
     /// The tokens a step guesses past its own: `--drafts` at linnet, the level whose verify pass
     /// the engine has checked bit for bit (its stages refuse to verify at another), else none.
@@ -533,6 +580,13 @@ struct PlanCode {
     /// standby's; empty where it has no standby.
     #[serde(default)]
     coordinators: Vec<SocketAddr>,
+    /// The sessions every stage holds (`Options::sessions`), and those the data ports go by
+    /// (`Options::most`); 0 in a plan kept from before them, whose machines were told as they
+    /// joined.
+    #[serde(default)]
+    sessions: u32,
+    #[serde(default)]
+    most: u32,
 }
 impl PlanCode {
     fn places(&self) -> Vec<u32> {
@@ -1249,7 +1303,7 @@ fn stage_route(
     total: Option<u32>,
     range: [u32; 2],
     (bytes, kept): (u64, Option<cluster_plan::Kept>),
-    (control, host, port, gpu): (IpAddr, IpAddr, u16, usize),
+    (control, host, place, gpu): (IpAddr, IpAddr, usize, usize),
 ) -> Result<StageRoute> {
     let mut environment = BTreeMap::from([("CUDA_VISIBLE_DEVICES".to_owned(), gpu.to_string())]);
     if let Some(lib) = &o.gpu_lib {
@@ -1268,12 +1322,15 @@ fn stage_route(
     let digest = |path: &Path| {
         starlings_adapters::service::executable_digest(path).map_err(|e| format!("{e:?}"))
     };
-    let at = |p: u16| SocketAddr::from((host, p));
+    let data = data_port(place, o.most);
+    let at = |s: u16| SocketAddr::from((host, data + s));
+    // (`describe`, before any plan, is of one)
+    let sessions = o.sessions.max(1);
     let last = total == Some(range[1]);
     Ok(StageRoute {
         version: Version,
-        listen: (control, port).into(),
-        data_listen: at(port + 1),
+        listen: (control, stage_port(place)).into(),
+        data_listen: at(0),
         executable: o.engine.clone(),
         executable_sha256: digest(&o.engine)?,
         model: o.model.clone(),
@@ -1300,8 +1357,8 @@ fn stage_route(
         } else {
             0
         },
-        sessions: o.sessions,
-        more_data_listen: (1..o.sessions as u16).map(|s| at(port + 1 + s)).collect(),
+        sessions,
+        more_data_listen: (1..sessions as u16).map(at).collect(),
         layout: o.form.layout.clone(),
         fp8_coded: o.form.fp8_coded,
         residual: o.form.residual,
@@ -1343,7 +1400,7 @@ fn model_of(
         (
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
-            stage_port(0),
+            0,
             0,
         ),
     )?;
@@ -1377,7 +1434,7 @@ fn check_form(o: &Options, describe_dir: &Path) -> Result<()> {
         (
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
-            stage_port(0),
+            0,
             0,
         ),
     )?;
@@ -1501,7 +1558,7 @@ fn local_stage(
     total: u32,
     range: [u32; 2],
     (limit, planned, kept): (u64, u64, Option<cluster_plan::Kept>),
-    addresses: (IpAddr, IpAddr, u16, usize),
+    addresses: (IpAddr, IpAddr, usize, usize),
     describe_dir: &Path,
     plan: Option<&Digest>,
 ) -> Result<(StageRoute, serde_json::Value)> {
@@ -1512,16 +1569,16 @@ fn local_stage(
     let mut stage = stage_route(o, Some(total), range, (limit, kept), addresses)?;
     // (#1308: the stage's memory once, for every session, and each session's own beside it)
     stage.stage_bytes = starlings_protocol::Decimal(held(planned));
-    let most = u64::from(o.sessions)
-        .saturating_mul(SCRATCH_BUDGET)
-        .saturating_add(stage.stage_bytes.0);
+    let most = stage_total(planned, stage.sessions);
     if most > limit {
         return Err(format!(
-            "layers {}..{} need about {} here with {} session(s) (the plan's {}, its margins and              each session's inputs), where this GPU had {} free: less context, fewer sessions,              or another machine",
+            "layers {}..{} need about {} here with {} session(s) (the plan's {}, its margins and \
+             each session's inputs), where this GPU had {} free: less context, fewer sessions, \
+             or another machine",
             range[0],
             range[1],
             gib(most),
-            o.sessions,
+            stage.sessions,
             gib(planned),
             gib(limit)
         ));
@@ -1633,14 +1690,14 @@ fn port_words(first: u16, count: u32) -> String {
 }
 
 /// #1310: the ports each machine of a cluster on `hosts` (machine 1's first) accepts, and from
-/// which machine, for `sessions` sessions: the first machine the cluster's port from every other
+/// which machine, in a setup of `most` sessions (`data_port`): the first machine the cluster's port from every other
 /// and its stage's data ports from the last machine; every other machine its stage's port from
 /// the first (each request) and its data ports from the machine before it. A line a machine.
-fn ports(hosts: &[IpAddr], places: &[u32], sessions: u32) -> Vec<String> {
+fn ports(hosts: &[IpAddr], places: &[u32], most: u32) -> Vec<String> {
     let n = hosts.len();
     let name = |k: usize| machine_words(places[k], hosts[k]);
     let port = |k: usize| stage_port(places[k] as usize);
-    let data = |k: usize| port_words(port(k) + 1, sessions);
+    let data = |k: usize| port_words(data_port(places[k] as usize, most), most);
     (0..n)
         .map(|k| match k {
             0 => format!(
@@ -1664,12 +1721,12 @@ fn ports(hosts: &[IpAddr], places: &[u32], sessions: u32) -> Vec<String> {
 
 /// Prints `ports`, for a cluster of more than one machine; `coordinators`: where its coordinator
 /// can be, where it has a standby (#582).
-fn print_ports(hosts: &[IpAddr], places: &[u32], sessions: u32, coordinators: &[SocketAddr]) {
+fn print_ports(hosts: &[IpAddr], places: &[u32], most: u32, coordinators: &[SocketAddr]) {
     if hosts.len() < 2 {
         return;
     }
     println!("  ports each machine accepts (a firewall between them must let these through):");
-    for line in ports(hosts, places, sessions) {
+    for line in ports(hosts, places, most) {
         println!("    {line}");
     }
     if hosts.len() > 2 {
@@ -2086,8 +2143,24 @@ struct SavedUp {
     /// The level the operator named, which every later plan is at too.
     #[serde(default)]
     level: Option<String>,
+    /// #200: `Options::most` and `Options::named` (absent in a record before them, whose sessions
+    /// were named and never fewer).
+    #[serde(default)]
+    most: u32,
+    #[serde(default)]
+    named: bool,
 }
 impl SavedUp {
+    /// `o` of the setup saved: its workload, and its sessions as its plans go by them.
+    fn workload(&self, o: &mut Options) {
+        (o.context, o.drafts, o.machines) = (self.context, self.drafts, self.machines);
+        self.held(o);
+    }
+    fn held(&self, o: &mut Options) {
+        o.sessions = self.sessions;
+        o.most = self.most.max(self.sessions);
+        o.named = self.named || self.most == 0;
+    }
     /// The machine of a stage, where it is not this one.
     fn remote(&self, stage: usize) -> Option<&Remote> {
         if self.roster.is_empty() {
@@ -2115,7 +2188,10 @@ impl SavedUp {
         if self.machines != o.machines
             || self.manifest != o.model_files
             || o.level.as_ref().is_some_and(|l| *l != self.form.level)
-            || (self.context, self.sessions, self.drafts) != (o.context, o.sessions, o.drafts)
+            || (self.context, self.drafts) != (o.context, o.drafts)
+            // (the sessions named are the setup's, or none are named)
+            || (o.sessions != 0 && o.most == 0 && o.sessions != self.most.max(self.sessions))
+            || !sessions_hold(self.sessions, self.most)
             || self.gpus != gpus
             || self.host != host
             || self.peers.len() != if o.machines == 1 { 0 } else { stages - 1 }
@@ -2148,6 +2224,9 @@ struct SavedJoin {
     host: IpAddr,
     context: u32,
     sessions: u32,
+    /// `Options::most` (0 in a record before it: `sessions`).
+    #[serde(default)]
+    most: u32,
     drafts: u32,
     manifest: Digest,
     /// The plan's level and form (absent in a record before levels: penguin as the engine chose).
@@ -2174,6 +2253,25 @@ struct SavedJoin {
     /// Where the cluster's coordinator can be (`PlanCode::coordinators`, #582).
     #[serde(default)]
     coordinators: Vec<SocketAddr>,
+}
+
+impl SavedJoin {
+    /// `o` with this stage's sessions and form.
+    fn held(&self, o: &Options) -> Options {
+        Options {
+            sessions: self.sessions,
+            most: self.most.max(self.sessions),
+            form: self.form.clone(),
+            ..o.clone()
+        }
+    }
+}
+
+/// Whether a plan of `sessions` is one a setup of at most `most` can have (0: a record of before
+/// `most`, whose sessions are both).
+fn sessions_hold(sessions: u32, most: u32) -> bool {
+    let limit = crate::pipeline::MAX_SESSIONS as u32;
+    (1..=limit).contains(&sessions) && (most == 0 || (sessions..=limit).contains(&most))
 }
 
 /// The stages of `--machines N`: two on one machine, else one a machine.
@@ -2224,6 +2322,7 @@ fn print_plan(plan: &cluster_plan::Plan, members: &[Member], places: &[String]) 
     if plan.form.layout.starts_with("mma") {
         println!("{}", lossless_words(&plan.form));
     }
+    println!("  {} session(s) at once", plan.sessions);
     for (k, range) in plan.ranges.iter().enumerate() {
         // (#200: what the plan gives a faster machine more layers by)
         let reads = match members[k].reads {
@@ -2351,6 +2450,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         if o.standby.is_some() && saved.standby.is_none() {
             return Err("the saved cluster has no standby; use a new --state-dir".into());
         }
+        saved.held(&mut o);
         (me, standby, level) = (saved.me, saved.standby, saved.level.clone());
         println!("Starlings, the saved setup:");
         summary(&o, Some(layers))?;
@@ -2368,6 +2468,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             );
         }
         println!("  level {} on every machine", saved.form.words());
+        println!("  {} session(s) at once", saved.sessions);
         confirm("Start the saved setup again?", o.yes)?;
         stop = stop_flag()?;
         (
@@ -2406,11 +2507,11 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             o.level.as_deref(),
             &members,
             o.context,
-            o.sessions,
+            o.wanted(),
             layers,
             &plan_dir("plan")?,
         )?;
-        o.form = plan.form.clone();
+        o.take(&plan);
         check_form(&o, &describe_dir)?;
         println!("Starlings on this machine:");
         summary(&o, Some(layers))?;
@@ -2629,11 +2730,11 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             o.level.as_deref(),
             &members,
             o.context,
-            o.sessions,
+            o.wanted(),
             layers,
             &plan_dir("plan")?,
         )?;
-        o.form = plan.form.clone();
+        o.take(&plan);
         check_form(&o, &describe_dir)?;
         let names: Vec<String> = std::iter::once(format!("this machine ({host})"))
             .chain(peers.iter().map(|p| p.host.to_string()))
@@ -2653,7 +2754,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
                 .map(|p| SocketAddr::from((hosts[p], coordinator_port(p))))
                 .into()
         });
-        print_ports(&hosts, &places, o.sessions, &coordinators);
+        print_ports(&hosts, &places, o.most, &coordinators);
         // (#582: over the cluster's own channel, with the answer to each machine's heartbeat; the
         // coordinator keeps it over its restart below)
         let plan_text = encode(&PlanCode {
@@ -2667,6 +2768,8 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             ranges: plan.ranges.clone(),
             places: places.clone(),
             coordinators,
+            sessions: o.sessions,
+            most: o.most,
         })?;
         publish(coordinator, 1, &plan_text)?;
         // Their permissions take once they have joined.
@@ -2744,6 +2847,8 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             peers: remotes,
             context: o.context,
             sessions: o.sessions,
+            most: o.most,
+            named: o.named,
             drafts: o.drafts,
             gpus: gpus.len().min(2),
             host,
@@ -2877,6 +2982,10 @@ impl Cluster {
     fn port(&self, stage: usize) -> u16 {
         stage_port(self.saved.places[stage] as usize)
     }
+    /// The first of its data ports, likewise.
+    fn data_port(&self, stage: usize) -> u16 {
+        data_port(self.saved.places[stage] as usize, self.o.most)
+    }
     fn place_of(&self, stage: usize) -> String {
         match self.remote(stage) {
             Some(r) => machine_words(self.saved.places[stage], r.host),
@@ -2930,6 +3039,8 @@ impl Cluster {
             ranges: self.saved.ranges.clone(),
             places: self.saved.places.clone(),
             coordinators: self.coordinators(),
+            sessions: self.saved.sessions,
+            most: self.saved.most,
         })
     }
     /// #582: names the standby, and gives it this setup, which it goes on with: each time the
@@ -2988,7 +3099,7 @@ impl Cluster {
                 layers,
                 ranges[k],
                 (saved.limits[k], bytes[k], saved.form.kept(k)),
-                (control, saved.host, self.port(k), *gpu),
+                (control, saved.host, saved.places[k] as usize, *gpu),
                 &self.state.join("describe"),
                 Some(&check),
             )?;
@@ -3006,9 +3117,9 @@ impl Cluster {
             .map(|k| match self.remote(k) {
                 Some(r) => PipelineStage {
                     endpoint: (r.host, self.port(k)).into(),
-                    data: (r.host, self.port(k) + 1).into(),
+                    data: (r.host, self.data_port(k)).into(),
                     more_data: (1..o.sessions as u16)
-                        .map(|s| (r.host, self.port(k) + 1 + s).into())
+                        .map(|s| (r.host, self.data_port(k) + s).into())
                         .collect(),
                 },
                 None => {
@@ -3155,7 +3266,7 @@ impl Cluster {
     }
     fn opened(&self, what: String) -> String {
         if self.o.machines > 1 {
-            let table: Vec<String> = ports(&self.hosts(), &self.saved.places, self.o.sessions)
+            let table: Vec<String> = ports(&self.hosts(), &self.saved.places, self.o.most)
                 .into_iter()
                 .map(|l| format!("\n  {l}"))
                 .collect();
@@ -3289,7 +3400,7 @@ impl Cluster {
                     self.place_of(k),
                     self.place_of(next),
                     places.join(", "),
-                    port_words(self.port(next) + 1, self.o.sessions)
+                    port_words(self.data_port(next), self.o.sessions)
                 ))
             })?;
         }
@@ -3402,18 +3513,28 @@ impl Cluster {
         let machines: Vec<Machine> = set.iter().map(|&m| self.saved.roster[m].clone()).collect();
         let members: Vec<Member> = machines.iter().map(|m| m.member.clone()).collect();
         let mut next = self.clone();
-        let plan = cluster_plan::plan(
-            &next.o.engine,
-            &next.environment,
-            &next.o.model,
-            next.o.level.as_deref(),
-            &members,
-            next.o.context,
-            next.o.sessions,
-            next.layers,
-            &next.state.join("plan"),
-        )?;
-        next.o.form = plan.form.clone();
+        let plan = |sessions| {
+            cluster_plan::plan(
+                &next.o.engine,
+                &next.environment,
+                &next.o.model,
+                next.o.level.as_deref(),
+                &members,
+                next.o.context,
+                sessions,
+                next.layers,
+                &next.state.join("plan"),
+            )
+        };
+        // (the machines left hold fewer sessions where they do not hold all: the requests past
+        // them wait their turn)
+        let plan = match next.o.wanted() {
+            named @ cluster_plan::Sessions::Exactly(most) => {
+                plan(named).or_else(|_| plan(cluster_plan::Sessions::UpTo(most)))?
+            }
+            most => plan(most)?,
+        };
+        next.o.take(&plan);
         check_form(&next.o, &next.state.join("describe"))?;
         let client = next.saved.nodes.pop().ok_or("no client")?;
         next.saved.nodes = machines
@@ -3426,6 +3547,7 @@ impl Cluster {
         next.saved.limits = members.iter().map(|m| m.free).collect();
         next.saved.ranges = plan.ranges.clone();
         next.saved.bytes = plan.bytes.clone();
+        next.saved.sessions = plan.sessions;
         next.saved.form = plan.form.clone();
         next.saved.revision += 1;
         let records = next.records()?;
@@ -3589,6 +3711,7 @@ impl Cluster {
             host: saved.host,
             context: saved.context,
             sessions: saved.sessions,
+            most: saved.most,
             drafts: saved.drafts,
             manifest: saved.manifest.clone(),
             form: saved.form.clone(),
@@ -3917,8 +4040,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     if worker.join("config.json").exists() && state.join("up.json").exists() {
         let saved: SavedUp = serde_json::from_value(read_json(&state.join("up.json")))
             .map_err(|e| format!("invalid or older up.json; use a new --state-dir: {e}"))?;
-        (o.context, o.sessions, o.drafts, o.machines) =
-            (saved.context, saved.sessions, saved.drafts, saved.machines);
+        saved.workload(&mut o);
         o.validate_workload()?;
         o.host = o.host.or(Some(saved.host));
         o.level = o.level.or(saved.level);
@@ -3997,12 +4119,15 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     println!("  cluster check {cluster} (the first machine shows it; it must be the same)");
     summary(&o, described.as_ref().map(|d| d.0))?;
     println!(
-        "  GPU 0    {}, {} of {} free; context {}, {} session(s), {} drafts",
+        "  GPU 0    {}, {} of {} free; context {}, {}, {} drafts",
         me.gpu,
         gib(me.free),
         gib(me.total),
         o.context,
-        o.sessions,
+        match o.sessions {
+            0 => "as many sessions as fit".to_owned(),
+            n => format!("{n} session(s)"),
+        },
         o.drafts
     );
     confirm("Join this cluster?", o.yes)?;
@@ -4148,8 +4273,8 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
             saved.form.words()
         ));
     }
-    (o.context, o.sessions, o.drafts, o.machines) =
-        (saved.context, saved.sessions, saved.drafts, saved.machines);
+    (o.context, o.drafts, o.machines) = (saved.context, saved.drafts, saved.machines);
+    o = saved.held(&o);
     o.validate_workload()?;
     let (layers, boundary, device) = model_of(&o, &state.join("describe"))?;
     o.form = saved.form.clone();
@@ -4289,6 +4414,13 @@ impl Joined {
                 plan.form.words()
             ));
         }
+        let (sessions, most) = match plan.sessions {
+            0 => (o.sessions, o.most.max(o.sessions)),
+            sessions => (sessions, plan.most),
+        };
+        if sessions == 0 || most < sessions || most as usize > crate::pipeline::MAX_SESSIONS {
+            return Err("the plan is not of this cluster or this machine".into());
+        }
         let plan_dir = self.state.join("plan");
         PrivateDir::ensure(&plan_dir).map_err(|e| format!("{}: {e:?}", plan_dir.display()))?;
         let planned = cluster_plan::plan(
@@ -4298,7 +4430,7 @@ impl Joined {
             Some(&plan.form.level),
             &plan.members,
             o.context,
-            o.sessions,
+            cluster_plan::Sessions::Exactly(sessions),
             self.layers,
             &plan_dir,
         )?;
@@ -4348,7 +4480,7 @@ impl Joined {
             "  plan check {} (the first machine shows it)",
             short(&check)
         );
-        print_ports(&plan.hosts, &places, o.sessions, &plan.coordinators);
+        print_ports(&plan.hosts, &places, most, &plan.coordinators);
         // (#1310: where this stage's requests connect: the next stage's data listeners, at the
         // ports its machine's place gives. The last stage's next is the first machine's, whose
         // address is the one this machine enrolled with; any other is refused before anything is
@@ -4361,7 +4493,7 @@ impl Joined {
                 plan.hosts[next], self.first
             ));
         }
-        let port = stage_port(places[next] as usize);
+        let port = data_port(places[next] as usize, most);
         Ok(Some(SavedJoin {
             range: planned.ranges[at],
             index: self.index,
@@ -4370,14 +4502,15 @@ impl Joined {
             limit: plan.members[at].free,
             host,
             context: o.context,
-            sessions: o.sessions,
+            sessions,
+            most,
             drafts: o.drafts,
             manifest: o.model_files.clone(),
             form: planned.form.clone(),
             kept: planned.form.kept(at),
             plan: Some(check),
-            reach: (0..o.sessions as u16)
-                .map(|s| SocketAddr::from((plan.hosts[next], port + 1 + s)))
+            reach: (0..sessions as u16)
+                .map(|s| SocketAddr::from((plan.hosts[next], port + s)))
                 .collect(),
             revision,
             member: self.member.clone(),
@@ -4532,11 +4665,12 @@ impl Joined {
             .max(held)
             .checked_add(1 << 32)
             .ok_or("the plan's revision")?;
-        let o = Options {
+        let mut o = Options {
             form: saved.form.clone(),
             level: saved.level.clone(),
             ..self.o.clone()
         };
+        saved.held(&mut o);
         write(&self.state, "up.json", &saved)?;
         let _ = fs::remove_file(self.coordinator().join(crate::cluster::TAKEN_FILE));
         let cluster = Cluster {
@@ -4616,17 +4750,14 @@ impl Joined {
         stop: &AtomicBool,
     ) -> Result<Went> {
         let worker = &self.worker;
-        let o = &Options {
-            form: saved.form.clone(),
-            ..self.o.clone()
-        };
+        let o = &saved.held(&self.o);
         let [start, end] = saved.range;
         let (mut stage, _) = local_stage(
             o,
             self.layers,
             saved.range,
             (saved.limit, saved.bytes, saved.kept),
-            (saved.host, saved.host, stage_port(saved.index as usize), 0),
+            (saved.host, saved.host, saved.index as usize, 0),
             &self.state.join("describe"),
             saved.plan.as_ref(),
         )?;
@@ -4955,6 +5086,8 @@ mod tests {
             standby: None,
             context: 4096,
             sessions: 1,
+            most: 1,
+            named: true,
             drafts: 7,
             responses: 0,
             yes: true,
@@ -4992,6 +5125,8 @@ mod tests {
             me: 0,
             standby: None,
             level: None,
+            most: 1,
+            named: true,
         };
         saved.validate(&o, 2, 2, host).unwrap();
         // (the saved level is the one named, or none is named)
@@ -5016,6 +5151,8 @@ mod tests {
             ("machines", serde_json::json!(2)),
             ("context", serde_json::json!(2048)),
             ("sessions", serde_json::json!(2)),
+            ("sessions", serde_json::json!(0)),
+            ("most", serde_json::json!(17)),
             ("drafts", serde_json::json!(0)),
             ("ranges", serde_json::json!([[0, 2]])),
             ("ranges", serde_json::json!([[0, 1], [2, 2]])),
@@ -5158,21 +5295,17 @@ mod tests {
 
     #[test]
     fn invalid_workloads_are_refused_before_fetch_or_engine_launch() {
-        for args in [
-            ["--sessions", "0"],
-            ["--sessions", "3"],
-            ["--ctx", "0"],
-            ["--ctx", "31"],
-            ["--drafts", "8"],
-            ["--drafts", "4294967295"],
+        for (flag, value, says) in [
+            ("--sessions", "0", "1 to 16 sessions"),
+            ("--sessions", "17", "1 to 16 sessions"),
+            ("--ctx", "0", "invalid context"),
+            ("--ctx", "31", "invalid context"),
+            ("--drafts", "8", "invalid context"),
+            ("--drafts", "4294967295", "invalid context"),
         ] {
-            let args = ["--model", "org/model", args[0], args[1]].map(OsString::from);
-            assert!(
-                Options::parse_in(&args, None)
-                    .err()
-                    .unwrap()
-                    .contains("invalid context")
-            );
+            let args = ["--model", "org/model", flag, value].map(OsString::from);
+            let refused = Options::parse_in(&args, None).err().unwrap();
+            assert!(refused.contains(says), "{flag} {value}: {refused}");
         }
         options().validate_workload().unwrap();
     }
