@@ -1,0 +1,92 @@
+Build: the program's name, the Glyd it belongs to, and a list of everything that went in (for licences.ts); without the Claude Agent SDK, whose licence does
+not let us pass it on (Anthropic's models with a person's own key keep working).
+
+diff --git a/packages/cli/script/build.ts b/packages/cli/script/build.ts
+index c2909eb8..23278484 100755
+--- a/packages/cli/script/build.ts
++++ b/packages/cli/script/build.ts
+@@ -18,7 +18,7 @@ import { NativeArch } from "../../../script/native-arch"
+ import { bundledModelsSnapshot, modelsSnapshotPlugin } from "../../core/script/models-snapshot"
+ 
+ const dir = path.resolve(import.meta.dirname, "..")
+-const binary = "opencode"
++const binary = "glyd-code"
+ const outdir = path.resolve(
+   dir,
+   process.argv.find((arg) => arg.startsWith("--outdir="))?.slice("--outdir=".length) ?? "dist",
+@@ -202,7 +202,7 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
+   const executablePath = await compileExecutable(item)
+   console.log(`building ${name}`)
+   const result = await Bun.build({
+-    entrypoints: ["./src/index.ts", "./src/photon-worker.ts", "./src/claude-folder-worker.ts"],
++    entrypoints: ["./src/index.ts", "./src/photon-worker.ts"],
+     tsconfig: "./tsconfig.json",
+     plugins: [
+       appAssetsPlugin,
+@@ -217,6 +217,7 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
+       modelsSnapshot,
+     ],
+     external: ["node-gyp"],
++    metafile: true,
+     format: "esm",
+     minify: true,
+     bytecode: true,
+@@ -232,7 +233,7 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
+       outfile: path.join(outdir, name, "bin", binary),
+       execArgv: [
+         "--smol",
+-        `--user-agent=opencode/${Script.channel}/${Script.version}/cli`,
++        `--user-agent=glyd-code/${Script.channel}/${Script.version}/cli`,
+         "--use-system-ca",
+         "--no-warnings",
+         "--",
+@@ -241,7 +242,8 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
+     },
+     define: {
+       OPENCODE_VERSION: `'${Script.version}'`,
+-      OPENCODE_CLI_NAME: "'opencode'",
++      OPENCODE_CLI_NAME: "'glyd code --'",
++      GLYD_CODE_VERSION: `'${process.env.GLYD_CODE_VERSION ?? "0.0.0"}'`,
+       OPENCODE_CHANNEL: `'${Script.channel}'`,
+       OPENCODE_ARTIFACT: `'cli'`,
+       ...(highlights ? { OPENCODE_RELEASE_HIGHLIGHTS: JSON.stringify(highlights) } : {}),
+@@ -257,6 +259,8 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
+     process.exit(1)
+   }
+   verifySimulationGraph(simulationInputs)
++  // what went in, for the list of licences
++  await Bun.write(path.join(outdir, "inputs.json"), JSON.stringify(Object.keys(result.metafile?.inputs ?? {})))
+   const executableName = item.os === "win32" ? `${binary}.exe` : binary
+   const binDir = path.join(outdir, name, "bin")
+   // Bun writes external chunk *.map files alongside the compiled binary when splitting + sourcemap are enabled on dev.
+diff --git a/packages/core/package.json b/packages/core/package.json
+index 84fc3d93..44f17bcd 100644
+--- a/packages/core/package.json
++++ b/packages/core/package.json
+@@ -48,7 +48,7 @@
+     },
+     "#claude-agent-sdk": {
+       "workerd": "./src/plugin/provider/claude-agent/claude/agent-sdk.workerd.ts",
+-      "default": "./src/plugin/provider/claude-agent/claude/agent-sdk.ts"
++      "default": "./src/plugin/provider/claude-agent/claude/agent-sdk.workerd.ts"
+     },
+     "#persistent-pty-binary": {
+       "workerd": "./src/persistent-pty/binary.workerd.ts",
+diff --git a/packages/core/src/plugin/provider.ts b/packages/core/src/plugin/provider.ts
+index 375fa073..7f7a70ef 100644
+--- a/packages/core/src/plugin/provider.ts
++++ b/packages/core/src/plugin/provider.ts
+@@ -9,7 +9,6 @@ import {
+ import { AzurePlugin } from "./provider/azure.js"
+ import { BifrostPlugin } from "./provider/bifrost.js"
+ import { ChatGPTPlugin } from "./provider/chatgpt.js"
+-import { ClaudeAgentPlugin } from "./provider/claude-agent/index.js"
+ import { ClaudeContextCapsPlugin } from "./provider/claude-context-caps.js"
+ import { CloudflareAIGatewayPlugin } from "./provider/cloudflare-ai-gateway.js"
+ import { CloudflareWorkersAIPlugin } from "./provider/cloudflare-workers-ai.js"
+@@ -76,5 +75,4 @@ export const ProviderPlugins: PluginInternal.InternalPlugin[] = [
+   XAIPlugin,
+   ZenmuxPlugin,
+   ClaudeContextCapsPlugin,
+-  ClaudeAgentPlugin,
+ ]

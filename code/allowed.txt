@@ -1,0 +1,12 @@
+# The licences that a part of Glyd Code may have: the list in deny.toml, and nothing more without a word here on why.
+MIT
+Apache-2.0
+BSD-2-Clause
+BSD-3-Clause
+ISC
+Unicode-3.0
+Zlib
+0BSD
+MIT-0
+Unlicense
+MPL-2.0

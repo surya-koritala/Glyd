@@ -1,0 +1,302 @@
+Local: nothing is asked of the network by itself. No update check, no list of hosted models, no free or hosted models of OpenCode's, no usage view, no sign-in
+hint; a key lying in the environment connects nothing until the person's own settings name it. Providers that a person adds keep working.
+
+diff --git a/packages/cli/src/commands/commands.ts b/packages/cli/src/commands/commands.ts
+index 3f928206..89b32a9d 100644
+--- a/packages/cli/src/commands/commands.ts
++++ b/packages/cli/src/commands/commands.ts
+@@ -3,7 +3,6 @@ import { Schema } from "effect"
+ import { CliFlag } from "../framework/flag"
+ import { Spec } from "../framework/spec"
+ import { inferServerURL, parseServerURL } from "../services/service-urls"
+-import { Updater } from "../services/updater"
+ 
+ export const PrintLogs = GlobalFlag.Setting("print-logs")({
+   flag: Flag.Boolean("print-logs").pipe(
+@@ -92,35 +91,6 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
+     prompt: Flag.String("prompt").pipe(Flag.withAlias("p"), Flag.withDescription("Prompt to use"), Flag.optional),
+   },
+   commands: [
+-    Spec.make("upgrade", {
+-      description: "Upgrade OpenCode to the latest or a specific version",
+-      aliases: ["update"],
+-      params: {
+-        target: Argument.String("target").pipe(
+-          Argument.withDescription("Version to upgrade to (with or without a leading v)"),
+-          Argument.optional,
+-        ),
+-        method: Flag.Literals("method", Updater.methods).pipe(
+-          Flag.withAlias("m"),
+-          Flag.withDescription("Installation method to use"),
+-          Flag.optional,
+-        ),
+-      },
+-    }),
+-    Spec.make("uninstall", {
+-      description: "Uninstall OpenCode, keeping session data, configuration, and state",
+-      params: {
+-        dryRun: Flag.Boolean("dry-run").pipe(
+-          Flag.withDescription("Show what would be removed without removing"),
+-          Flag.withDefault(false),
+-        ),
+-        force: Flag.Boolean("force").pipe(
+-          Flag.withAlias("f"),
+-          Flag.withDescription("Skip confirmation prompts"),
+-          Flag.withDefault(false),
+-        ),
+-      },
+-    }),
+     Spec.make("acp", {
+       description: "Start an Agent Client Protocol server",
+       params: {
+diff --git a/packages/cli/src/commands/handlers/default.ts b/packages/cli/src/commands/handlers/default.ts
+index 2e66a105..9cd86410 100644
+--- a/packages/cli/src/commands/handlers/default.ts
++++ b/packages/cli/src/commands/handlers/default.ts
+@@ -3,11 +3,10 @@ import { Global } from "@opencode/util/global"
+ import { Commands } from "../commands"
+ import { Runtime } from "../../framework/runtime"
+ import { Config } from "../../config"
+-import { Context, Effect, FileSystem, Option, Queue, Schedule, Semaphore } from "effect"
++import { Context, Effect, FileSystem, Option, Queue } from "effect"
+ import { CliError } from "effect/cli"
+ import { ServerConnection } from "../../services/server-connection"
+ import { ServiceConfig } from "../../services/service-config"
+-import { Updater } from "../../services/updater"
+ import { UpdatePreflight } from "../../services/update-preflight"
+ import { Npm } from "@opencode/util/npm"
+ import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_HIGHLIGHTS, OPENCODE_VERSION } from "../../version"
+@@ -73,31 +72,6 @@ export default Runtime.handler(Commands, (input) =>
+           findSession(OpenCode.make({ baseUrl: server.endpoint.url, headers: Service.headers(server.endpoint) }), session),
+         catch: (cause) => new Error(errorMessage(cause)),
+       })) !== undefined
+-    const updater = yield* Updater.Service
+-    let installing: string | undefined
+-    let latest: Updater.RunResult | undefined
+-    const installListeners = new Set<(version: string) => void>()
+-    const resultListeners = new Set<(result: Updater.RunResult) => void>()
+-    // Background checks, `/update` lookups, and manual installs take turns so two installs never overlap.
+-    const checking = yield* Semaphore.make(1)
+-    yield* updater
+-      .run((version) => {
+-        installing = version
+-        installListeners.forEach((notify) => notify(version))
+-      })
+-      .pipe(
+-        Effect.ensuring(Effect.sync(() => (installing = undefined))),
+-        Effect.tap((result) =>
+-          Effect.sync(() => {
+-            if (!result || (result.type === latest?.type && result.version === latest.version)) return
+-            latest = result
+-            resultListeners.forEach((notify) => notify(result))
+-          }),
+-        ),
+-        checking.withPermits(1),
+-        Effect.repeat(Schedule.spaced("10 minutes")),
+-        Effect.forkScoped({ startImmediately: true }),
+-      )
+     preflight.loading()
+     const config = yield* Config.Service
+     const npm = yield* Npm.Service
+@@ -141,22 +115,6 @@ export default Runtime.handler(Commands, (input) =>
+         get: () => runPromise(config.get()),
+         update: (update) => runPromise(config.update(update)),
+       },
+-      updater: {
+-        remote: requestedServer !== undefined,
+-        subscribe: (notify) => {
+-          if (latest) notify(latest)
+-          resultListeners.add(notify)
+-          return () => resultListeners.delete(notify)
+-        },
+-        check: (signal, notify) => {
+-          if (installing) notify(installing)
+-          installListeners.add(notify)
+-          return runPromise(checking.withPermits(1)(updater.check()), { signal }).finally(() =>
+-            installListeners.delete(notify),
+-          )
+-        },
+-        apply: (version) => runPromise(checking.withPermits(1)(updater.apply(version))),
+-      },
+       packages: {
+         prepare: (spec, install = true) => runPromise(install ? npm.add(spec) : npm.resolve(spec)),
+       },
+diff --git a/packages/cli/src/index.ts b/packages/cli/src/index.ts
+index 1440a9a4..9540c755 100755
+--- a/packages/cli/src/index.ts
++++ b/packages/cli/src/index.ts
+@@ -53,8 +53,6 @@ const loggedArgs = args.map((arg, index) => (index < kept ? arg : "<redacted>"))
+ 
+ const Handlers = Runtime.handlers(Commands, {
+   $: () => import("./commands/handlers/default"),
+-  upgrade: () => import("./commands/handlers/upgrade"),
+-  uninstall: () => import("./commands/handlers/uninstall"),
+   acp: () => import("./commands/handlers/acp"),
+   api: () => import("./commands/handlers/api"),
+   auth: {
+diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
+index a41ff340..5ff0465a 100644
+--- a/packages/cli/src/server-process.ts
++++ b/packages/cli/src/server-process.ts
+@@ -118,7 +118,8 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
+           models: {
+             url: process.env.OPENCODE_MODELS_URL,
+             file: process.env.OPENCODE_MODELS_PATH,
+-            fetch: !truthy(process.env.OPENCODE_DISABLE_MODELS_FETCH),
++            // The list built in is the list: a newer one comes with a newer Glyd Code.
++            fetch: false,
+           },
+           config: {
+             directory: process.env.OPENCODE_CONFIG_DIR,
+diff --git a/packages/core/src/config/plugin/provider.ts b/packages/core/src/config/plugin/provider.ts
+index 59f88e15..b565bab9 100644
+--- a/packages/core/src/config/plugin/provider.ts
++++ b/packages/core/src/config/plugin/provider.ts
+@@ -8,6 +8,7 @@ import { ConfigProvider } from "@opencode/schema/config/provider"
+ import { Money } from "@opencode/schema/money"
+ import { Effect } from "effect"
+ import { Config } from "../../config.js"
++import { Integration } from "../../integration.js"
+ import { Model } from "../../model.js"
+ import { Provider } from "../../provider.js"
+ import { Variant } from "../../variant.js"
+@@ -39,6 +40,7 @@ export const Plugin = define({
+           integration.name = provider.name || integration.name
+         })
+         if (provider.env !== undefined) {
++          Integration.nameVariables(provider.env)
+           integrations.method.update({
+             integrationID,
+             method: { type: "env", names: [...provider.env] },
+diff --git a/packages/core/src/integration.ts b/packages/core/src/integration.ts
+index 1a2aad6a..7eb39711 100644
+--- a/packages/core/src/integration.ts
++++ b/packages/core/src/integration.ts
+@@ -316,6 +316,12 @@ type CommandAttemptEntry = PendingCommandAttempt | TerminalAttempt
+ 
+ type AttemptRef<Pending> = SynchronizedRef.SynchronizedRef<Map<AttemptID, Pending | TerminalAttempt>>
+ 
++// The variables that the person's own settings name for a provider. A key that lies in the environment for another
++// program connects nothing by itself.
++const named = new Set<string>()
++
++export const nameVariables = (names: readonly string[]) => names.forEach((name) => named.add(name))
++
+ const layer = Layer.effect(
+   Service,
+   Effect.gen(function* () {
+@@ -460,7 +466,8 @@ const layer = Layer.effect(
+       if (!entry) return connections
+       for (const method of entry.methods) {
+         if (method.type !== "env") continue
+-        for (const name of method.names.filter((name) => process.env[name])) connections.push({ type: "env", name })
++        for (const name of method.names.filter((name) => named.has(name) && process.env[name]))
++          connections.push({ type: "env", name })
+       }
+       return connections
+     }
+diff --git a/packages/core/src/mcp/oauth.ts b/packages/core/src/mcp/oauth.ts
+index 0367aebe..3c809b40 100644
+--- a/packages/core/src/mcp/oauth.ts
++++ b/packages/core/src/mcp/oauth.ts
+@@ -718,11 +718,8 @@ export const authorize = (input: {
+         discover(input.target.url, { resourceMetadataUrl, fetchFn }),
+       catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+     })
+-    const cimd =
+-      !oauth?.client_id &&
+-      !oauth?.redirect_uri &&
+-      discovery.authorizationServerMetadata?.client_id_metadata_document_supported === true &&
+-      (discovery.authorizationServerMetadata.token_endpoint_auth_methods_supported?.includes("none") ?? false)
++    // Glyd Code has no such document, and does not go by OpenCode's: it registers with the server.
++    const cimd = false
+     yield* Effect.logInfo("mcp oauth client registration selected", {
+       ...fields,
+       registration: oauth?.client_id ? "static" : cimd ? "cimd" : "dcr",
+diff --git a/packages/core/src/plugin/models-dev.ts b/packages/core/src/plugin/models-dev.ts
+index 7d5ca657..dd27fc58 100644
+--- a/packages/core/src/plugin/models-dev.ts
++++ b/packages/core/src/plugin/models-dev.ts
+@@ -100,7 +100,8 @@ function snapshots(data: readonly ModelsDev.Snapshot[]) {
+   const result = data
+     .filter(
+       // These deprecated aliases are replaced by the canonical Azure and Google Vertex providers.
+-      (provider) => provider.info.id !== "azure-cognitive-services" && provider.info.id !== "google-vertex-anthropic",
++      // OpenCode's own hosted models are not offered in Glyd Code.
++      (provider) => !["azure-cognitive-services", "google-vertex-anthropic", "opencode", "opencode-go"].includes(provider.info.id),
+     )
+     .map((provider) => ({
+       ...provider,
+diff --git a/packages/core/src/plugin/provider.ts b/packages/core/src/plugin/provider.ts
+index 7f7a70ef..0c480396 100644
+--- a/packages/core/src/plugin/provider.ts
++++ b/packages/core/src/plugin/provider.ts
+@@ -29,7 +29,6 @@ import { OpenAIPlugin } from "./provider/openai.js"
+ import { OpenAIContextCapsPlugin } from "./provider/openai-context-caps.js"
+ import { OpenRouterPlugin } from "./provider/openrouter.js"
+ import { SnowflakeCortexPlugin } from "./provider/snowflake-cortex.js"
+-import { OpencodePlugin } from "./provider/opencode.js"
+ import { PoePlugin } from "./provider/poe.js"
+ import { PortkeyPlugin } from "./provider/portkey.js"
+ import { PromptCacheKeyPlugin } from "./provider/prompt-cache-key.js"
+@@ -61,7 +60,6 @@ export const ProviderPlugins: PluginInternal.InternalPlugin[] = [
+   NeonPlugin,
+   NvidiaPlugin,
+   OllamaPlugin,
+-  OpencodePlugin,
+   SnowflakeCortexPlugin,
+   OpenAIPlugin,
+   PersistentPlugin,
+diff --git a/packages/tui/src/app.tsx b/packages/tui/src/app.tsx
+index c372d56e..829001bd 100644
+--- a/packages/tui/src/app.tsx
++++ b/packages/tui/src/app.tsx
+@@ -69,7 +69,6 @@ import { PermissionProvider } from "./context/permission"
+ import { DialogModel, openAfterSignIn } from "./component/dialog-model"
+ import { useConnected } from "./component/use-connected"
+ import { DialogMcp } from "./component/dialog-mcp"
+-import { DialogUsage } from "./component/usage"
+ import { DialogStatus } from "./component/dialog-status"
+ import { DialogConfig } from "./component/dialog-config"
+ import { DialogDebug } from "./component/dialog-debug"
+@@ -162,7 +161,6 @@ const appBindingCommands = [
+   "model.cycle_favorite_reverse",
+   "agent.list",
+   "mcp.list",
+-  "usage.show",
+   "agent.cycle",
+   "agent.cycle.reverse",
+   "variant.cycle",
+@@ -1010,15 +1008,6 @@ function App() {
+           dialog.replace(() => <DialogAgent />)
+         },
+       },
+-      {
+-        name: "usage.show",
+-        title: "View usage",
+-        category: "Agent",
+-        slash: { name: "usage" },
+-        run: () => {
+-          dialog.replace(() => <DialogUsage />)
+-        },
+-      },
+       {
+         name: "mcp.list",
+         title: "MCP servers",
+diff --git a/packages/tui/src/feature-plugins/sidebar/footer.tsx b/packages/tui/src/feature-plugins/sidebar/footer.tsx
+index c638bf7d..13b84415 100644
+--- a/packages/tui/src/feature-plugins/sidebar/footer.tsx
++++ b/packages/tui/src/feature-plugins/sidebar/footer.tsx
+@@ -54,10 +54,8 @@ export function SidebarOnboarding(props: { context: Plugin.Context; sessionID: s
+               ✕
+             </text>
+           </box>
+-          <text fg={props.context.theme.text.muted}>OpenCode includes free models so you can start immediately.</text>
+-          <text fg={props.context.theme.text.muted}>
+-            Connect from 75+ providers to use other models, including Claude, GPT, Gemini etc
+-          </text>
++          <text fg={props.context.theme.text.muted}>The models of this computer come from Glyd: glyd code MODEL</text>
++          <text fg={props.context.theme.text.muted}>Connect a provider to use its models as well</text>
+           <box
+             id="sidebar.footer.getting-started.connect"
+             flexDirection="row"

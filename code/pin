@@ -1,0 +1,7 @@
+# What Glyd Code is built from. A new OpenCode: change these lines, run build.sh; a patch that no longer applies stops it and names itself.
+TAG=v2.6.7
+COMMIT=e78283a2217c8c7501c5b45a4687ab1781f8e8c2
+# the sha256 of the source archive as a tar (what GitHub sends is this tar, packed)
+SOURCE=cc2a41e08796e2cd626feba4edefa42d7b33cb6a235d1d61ecc98031a87d9c2b
+BUN=1.4.4
+BUN_LICENCE_SUM=362fe32c954ec829240bd7429c53d705eef08c6bfa45ffc2d02005f857cba4dd
