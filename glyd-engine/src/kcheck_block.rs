@@ -93,7 +93,8 @@ fn pairs(dev: &Dev, kern: &Kern, k: &KernBlockDraft, r: &mut Values, p: PairPick
     unsafe {
         kern.topk_rows(dev.stream, gl.ptr, vocab as i32, rows as u32, cand.ptr, val.ptr)?;
         let from = if plant { last + 1 } else { last };
-        k.pairs(dev.stream, &p, (cand.ptr, val.ptr), gh.ptr, (gb.ptr, ga.ptr, vocab), from, rows, (out.ptr, scores.ptr))?;
+        let state = if p.state { gh.ptr } else { 0 };
+        k.pairs(dev.stream, &p, (cand.ptr, val.ptr), state, (gb.ptr, ga.ptr, vocab), from, rows, (out.ptr, scores.ptr))?;
     }
     dev.sync()?;
     let (mut gt, mut gs, mut gc) = (vec![0i32; rows], vec![0f32; rows * p.top], vec![0i32; rows * TOPK]);
@@ -147,13 +148,15 @@ pub fn run(a: &crate::args::Args) -> Result<bool> {
             2 * n * d
         );
     }
-    for (rank, top, vocab, rows) in [(256, 16, 202_048, 15), (64, 16, 4096, 15), (40, 5, 4096, 7), (512, 64, 32_768, 4)] {
-        let (worst, same, moved) = pairs(&dev, &kern, &k, &mut r, PairPick { rank, top }, (vocab, rows), plant.1)?;
+    let forms = [(256, 16, 202_048, 15, true), (64, 16, 4096, 15, true), (40, 5, 4096, 7, true), (512, 64, 32_768, 4, true), (512, 64, 131_072, 7, false)];
+    for (rank, top, vocab, rows, state) in forms {
+        let (worst, same, moved) = pairs(&dev, &kern, &k, &mut r, PairPick { rank, top, state }, (vocab, rows), plant.1)?;
         let good = worst <= SCORE && same && moved > 0;
         ok &= good;
         println!(
-            "{} the choice among pairs, {top} candidates at rank {rank}, {rows} rows of {vocab}: {} the reference's, {moved} of them not their row's largest logit, the farthest score {worst:.1e} apart (at most {SCORE:.0e})",
+            "{} the choice among pairs{}, {top} candidates at rank {rank}, {rows} rows of {vocab}: {} the reference's, {moved} of them not their row's largest logit, the farthest score {worst:.1e} apart (at most {SCORE:.0e})",
             if good { "ok  " } else { "FAIL" },
+            if state { "" } else { " without the rows' states" },
             if same { "every token" } else { "NOT every token" }
         );
     }

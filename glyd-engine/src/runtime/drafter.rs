@@ -1,9 +1,12 @@
 //! A block draft model released as a checkpoint of its own (DFlash and DFlash2: vLLM's `models/qwen3_dflash.py` and `qwen3_dflash2.py`, SGLang's
-//! `models/dflash.py`), described for the model it drafts for.
+//! `models/dflash.py`; DSpark of the same plain layers: `qwen3_dspark.py` and `dspark.py`), described for the model it drafts for.
 //!
-//! It is a draft head like DSpark's (`kinds::DSpark`), with DFlash's parts (`kinds::DFlash`): it reads the hidden states that model leaves after some of its
-//! layers, drafts a block of tokens in one pass, and takes that model's embedding and head, of which it holds neither. So its description is an `MtpHead`
+//! It is a draft head like DeepSeek's DSpark (`kinds::DSpark`), with DFlash's parts (`kinds::DFlash`): it reads the hidden states that model leaves after some of its
+//! layers, drafts a block of tokens in one pass, and takes that model's embedding and head. So its description is an `MtpHead`
 //! and the names of its tensors, and it is only made beside the model's own: alone, such a checkpoint is refused (`describe::block_drafter_alone`).
+//!
+//! A DSpark drafter differs in the choice of its tokens alone: its Markov head, a table of the token before times one of the token after, added to the logits (`MARKOV_CANDIDATES`).
+//! What it estimates of each guess's fate (`confidence_head`) is not read: how many guesses are checked is chosen by what they were worth (`draft::HeadPace`).
 //!
 //! Its layers are Qwen3's (an attention with normed queries and keys, a gated MLP), read by the builder of that kind. Which layers have a window and in
 //! which a row of the block reads the rows after it is said by several keys in the releases, in the order `layer_attentions` gives.
@@ -17,7 +20,17 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The classes of the releases read here.
-pub const CLASSES: [&str; 3] = ["DFlashDraftModel", "DFlash2DraftModel", "MuseGlimmerAssistantModel"];
+pub const CLASSES: [&str; 5] = ["DFlashDraftModel", "DFlash2DraftModel", "MuseGlimmerAssistantModel", "DSparkDraftModel", "Qwen3DSparkModel"];
+
+/// Those of them whose layers are followed by a Markov head, vLLM's name of the class and SGLang's.
+const MARKOVS: [&str; 2] = ["DSparkDraftModel", "Qwen3DSparkModel"];
+
+/// The tokens of a row that a Markov head is asked of: those of the largest logits before it (vLLM's `dspark_draft_topk`), whose rows of its second table are read, where its product with the whole
+/// vocabulary would be made for one guess after another. As many as the engine's choice of a row's best tokens gives (`kern::TOPK`).
+const MARKOV_CANDIDATES: usize = 64;
+
+/// The rows of a block where the config does not say them. The one release that does not (NVIDIA's DFlash drafter of a Nemotron model) is measured by its maker at seven guesses.
+const BLOCK_UNSAID: usize = 8;
 
 /// The type of a DFlash drafter whose config says neither its vocabulary (it holds no table of one: the model's, as its readers take it) nor that a row of the
 /// block reads the rows after it, which every layer's does. Transformers has its class (`modeling_muse_glimmer_assistant.py`).
@@ -32,8 +45,11 @@ pub struct Target {
     pub layers: usize,
 }
 
-/// Whether the model described by `d` runs a layer more than once: two of its blocks are made of the same tensors.
+/// Whether the model described by `d` runs a layer more than once: a run of its blocks has several passes, or two of its blocks are made of the same tensors.
 pub(crate) fn runs_again(d: &Described) -> bool {
+    if d.looped.is_some_and(|l| l.passes > 1) {
+        return true;
+    }
     let blocks: Vec<_> = d.blocks.iter().filter(|b| !b.is_empty()).collect();
     (1..blocks.len()).any(|i| blocks[..i].contains(&blocks[i]))
 }
@@ -84,12 +100,12 @@ pub fn is_block_drafter(c: &ModelConfig) -> bool {
     CLASSES.contains(&c.arch.as_str())
 }
 
-/// The guesses a block of the drafter whose config is `c` makes, where the config says its block: every row's, or every row's after the first, which holds
-/// the last token chosen (`sample_from_anchor`). What a run asks a round for where none is asked; `describe_drafter` refuses what the config does not say.
+/// The guesses a block of the drafter whose config is `c` makes: every row's, or every row's after the first, which holds the last token chosen
+/// (`sample_from_anchor`). What a run asks a round for where none is asked.
 pub fn guesses_of(c: &ModelConfig) -> Option<usize> {
-    let said = |n: &str| c.text.get("dflash_config").and_then(|f| f.get(n)).or(c.text.get(n)).filter(|v| !v.is_null());
-    let block = said("block_size")?.as_u64()? as usize;
-    Some(block - (block > 0 && !said("sample_from_anchor").and_then(Value::as_bool).unwrap_or(false)) as usize)
+    let said = |n: &str| c.text.get("dflash_config").and_then(|f| f.get(n)).filter(|v| !v.is_null()).or(c.text.get(n)).filter(|v| !v.is_null());
+    let block = said("block_size").map_or(Some(BLOCK_UNSAID), |v| v.as_u64().map(|n| n as usize))?;
+    Some(block - (block > 0 && !said("sample_from_anchor").and_then(Value::as_bool).unwrap_or(MARKOVS.contains(&c.arch.as_str()))) as usize)
 }
 
 /// The description of the drafter in `dir`, for the model `target`, from its config and its checkpoint's headers: every tensor it reads is there, at the
@@ -136,7 +152,7 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
             said("quant_algo")
         ));
     }
-    let block = count("block_size")?.ok_or_else(|| Error(format!("{what}: no block_size")))?;
+    let block = count("block_size")?.unwrap_or(BLOCK_UNSAID);
     let noise = count("mask_token_id")?.ok_or_else(|| Error(format!("{what}: no mask_token_id, the token the block's open places are filled with")))?;
     // (the same token as a word, which the number says)
     f.raw("mask_token");
@@ -158,8 +174,19 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     if let Some(n) = count("num_target_layers")?.filter(|&n| n != target.layers) {
         return err(format!("{what}: it drafts for a model of {n} layers (num_target_layers), and this one has {}", target.layers));
     }
+    // (a logit a head that joins the softmax of its rows: said beside the block's settings, at the top, or both)
+    let (nested_sinks, sinks) = (f.bool("attention_sink_bias", false)?, k.bool("attention_sink_bias", false)?);
+    let sinks = nested_sinks | sinks | k.bool("add_swa_attention_sink_bias", false)?;
+    // (an embedding of its own, where it is the model's that the drafter was not trained to move: the model's is read, as for those that hold none)
+    let trained = k.bool("train_embed_tokens", true)?;
+    let holds = |n: &str| have.is_some_and(|h| h.contains(n));
+    if (k.bool("has_embed_tokens", false)? || holds("embed_tokens.weight")) && trained {
+        return err(format!("{what}: an embedding of its own that it was trained with (train_embed_tokens), where the model's is read"));
+    }
+    if k.bool("has_lm_head", false)? || holds("lm_head.weight") {
+        return err(format!("{what}: a head of its own (has_lm_head), where the model's is read"));
+    }
     // (parts of other releases that no layer here has, each refused by its key where it is on)
-    f.expect("attention_sink_bias", &Value::Bool(false))?;
     f.expect("attention_mode", &Value::from("gqa"))?;
     f.expect("is_mla", &Value::Bool(false))?;
     k.expect("is_neox_style", &Value::Bool(true))?;
@@ -168,15 +195,24 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     k.expect("has_own_lm_head", &Value::Bool(false))?;
     k.expect("use_aux_hidden_state", &Value::Bool(true))?;
     k.expect("logit_scale", &Value::from(1.0))?;
-    if let Some(p) = f.str("projector_type")?.filter(|p| !matches!(*p, "dflash" | "dflash2")) {
-        return err(format!("{what}: a projector_type of {p}, where a DFlash drafter's is read"));
+    let markov = MARKOVS.contains(&c.arch.as_str());
+    if let Some(p) = f.str("projector_type")?.filter(|&p| !matches!((p, markov), ("dflash" | "dflash2", false) | ("dspark", true))) {
+        return err(format!("{what}: a projector_type of {p}, where a {} drafter's is read", if markov { "DSpark" } else { "DFlash" }));
+    }
+    // (its rank said beside the block's settings or at the top)
+    let rank = count("markov_rank")?.unwrap_or(0);
+    if (rank > 0) != markov {
+        return err(format!("{what}: a Markov head of rank {rank} (markov_rank), which a DSpark drafter has and no other"));
+    }
+    if let Some(form) = f.str("markov_head_type")?.or(k.str("markov_head_type")?).filter(|&t| t != "vanilla") {
+        return err(format!("{what}: a Markov head of the type {form}, where the plain one (vanilla) is read"));
     }
     // (the draft layout: said twice in some releases, and then alike)
     let layout = (f.raw("sample_from_anchor").and_then(Value::as_bool), k.raw("sample_from_anchor").and_then(Value::as_bool));
     if matches!(layout, (Some(a), Some(b)) if a != b) {
         return err(format!("{what}: sample_from_anchor is {layout:?} in dflash_config and beside it"));
     }
-    let fill = !layout.0.or(layout.1).unwrap_or(false);
+    let fill = !layout.0.or(layout.1).unwrap_or(markov);
     if block < 2 {
         return err(format!("{what}: a block of {block} tokens, where the last token chosen and one open place at least are"));
     }
@@ -189,6 +225,9 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     let pairs = part_of(f.opt_usize("selector_rank")?, f.opt_usize("selector_top_k")?, "selector_rank and selector_top_k")?;
     if c.arch == "DFlash2DraftModel" && (conv.is_none() || pairs.is_none()) {
         return err(format!("{what}: a DFlash2 drafter without its convolutions (conv_kernel_size) or its choice among pairs (selector_rank)"));
+    }
+    if markov && pairs.is_some() {
+        return err(format!("{what}: a Markov head beside a choice among pairs (selector_rank)"));
     }
     let hidden = k.usize("hidden_size")?;
     if hidden != target.hidden {
@@ -207,6 +246,10 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     if let Some((_, top)) = pairs.filter(|&(_, top)| top > vocab) {
         return err(format!("{what}: {top} candidates of a vocabulary of {vocab}"));
     }
+    let pick = match (markov, pairs) {
+        (true, _) => Some(PairPick { rank, top: MARKOV_CANDIDATES.min(vocab), state: false }),
+        (false, p) => p.map(|(rank, top)| PairPick { rank, top, state: true }),
+    };
 
     let layers = k.usize("num_hidden_layers")?;
     let (windows, causal) = layer_attentions(&k, &f, layers, block, assistant.then_some(false), &what)?;
@@ -219,6 +262,11 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     let v_scale = f.opt_f64("attention_value_scale")?.unwrap_or(1.0) as f32;
     let (embed_scale, logit_scale) = (f.opt_f64("input_embedding_scale")?.unwrap_or(1.0) as f32, f.opt_f64("output_multiplier")?.unwrap_or(1.0) as f32);
     let logit_cap = f.opt_f64("final_logit_softcapping")?.filter(|&c| c > 0.0).map(|c| c as f32);
+    if markov && (logit_scale != 1.0 || logit_cap.is_some()) {
+        return err(format!(
+            "{what}: a scale or a cap of its logits (output_multiplier, final_logit_softcapping), which none was seen to have beside a Markov head"
+        ));
+    }
     f.finish()?;
 
     // the layers, by the builder of their kind: the config with what is said above taken out and the windows as they were read
@@ -255,6 +303,7 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     for (l, b) in d.desc.blocks.iter_mut().step_by(2).enumerate() {
         let Body::Mixer(Mixer::Attention(a)) = &mut b.body else { return err(format!("{what}: its layer {l} has no attention")) };
         a.v_scale = v_scale;
+        a.sinks = sinks;
         a.two_sided = a.window.is_some() && !causal.contains(&l);
         if assistant && a.two_sided {
             // (its class counts a key as far back as the window is wide as within it: transformers' `sliding_window_bidirectional_overlay`)
@@ -282,8 +331,16 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
             roles.extend(r);
         }
     }
-    if let Some((rank, _)) = pairs {
-        let r = names::roles(part::DFLASH_PAIRS, "", 0, all);
+    if sinks {
+        let heads = k.usize("num_attention_heads")?;
+        for (i, roles) in blocks.iter_mut().enumerate().step_by(2) {
+            let r = names::roles(part::DFLASH_SINKS, &names::HF.layer("", i / 2), 0, all);
+            shape_of(&r, &[("sinks", vec![heads])]);
+            roles.extend(r);
+        }
+    }
+    if let Some(PairPick { rank, state, .. }) = pick {
+        let r = names::roles(if state { part::DFLASH_PAIRS } else { part::DSPARK_MARKOV }, "", 0, all);
         shape_of(&r, &[("pair_hidden", vec![rank, hidden]), ("pair_before", vec![vocab, rank]), ("pair_after", vec![vocab, rank])]);
         mine.extend(r);
     }
@@ -299,16 +356,7 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
             }
         }
     }
-    let flash = DFlash {
-        fill,
-        causal,
-        conv: conv.map(|(taps, group)| BlockConv { taps, group }),
-        pairs: pairs.map(|(rank, top)| PairPick { rank, top }),
-        embed_scale,
-        logit_scale,
-        logit_cap,
-        mixed,
-    };
+    let flash = DFlash { fill, causal, conv: conv.map(|(taps, group)| BlockConv { taps, group }), pairs: pick, embed_scale, logit_scale, logit_cap, mixed };
     let dspark = DSpark { block, noise: noise as u32, targets, markov_rank: 0, confidence: false, after: true, flash: Some(flash) };
     let norm = Norm::rms(eps);
     let head = MtpHead { blocks: d.desc.blocks, norm_embed: norm, norm_hidden: norm, final_norm: norm, dspark: Some(dspark), input: MtpInput::Joined };
@@ -317,24 +365,44 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
 
 /// The top's keys `describe_drafter` reads, which the layers' builder is not shown.
 const DRAFTERS: &[&str] = &[
+    "add_swa_attention_sink_bias",
     "architectures",
+    "attention_sink_bias",
     "auto_map",
     "aux_hidden_state",
     "block_size",
     "dflash_config",
     "draft_vocab_size",
+    "has_embed_tokens",
+    "has_lm_head",
     "has_own_lm_head",
     "is_causal",
     "is_neox_style",
     "logit_scale",
+    "markov_head_type",
+    "markov_rank",
     "mask_token",
     "mask_token_id",
     "max_window_layers",
     "num_target_layers",
     "quantization_config",
+    "rope_is_neox_style",
     "sample_from_anchor",
+    "specforge_artifact",
     "target_layer_ids",
+    "train_embed_tokens",
     "use_aux_hidden_state",
+    "use_gemma_norm",
+    // (said again under other names, or of the training alone)
+    "confidence_head_with_markov",
+    "dflash_query_causal",
+    "dspark_bonus_anchor",
+    "dspark_fixup_head_type",
+    "dspark_markov_rank",
+    "eagle_aux_hidden_state_layer_ids",
+    "enable_confidence_head",
+    "num_aux_layers",
+    "pard_token",
 ];
 
 /// Each layer's window, and the layers in which a row of the block reads no row after it, as vLLM's `_resolve_layer_attention` and `_dflash_layer_causal`
@@ -494,6 +562,26 @@ mod tests {
         assert_close(&got.base.concat(), &f.f32s("output"), HF_TOL, "the logits");
     }
 
+    /// A DSpark drafter's block, every layer causal in a window with a sink a head: every guess's logits, their scores with the Markov head's part after the token chosen before
+    /// it, and the tokens, some of which are not their row's largest logit; and the sinks are read.
+    #[test]
+    fn a_dspark_block_is_the_recorded_one() {
+        let (f, mut r, context, embed, head) = recorded("dspark");
+        let anchor = f.usize("anchor") as u32;
+        let got = r.draft(&context, anchor, &embed, &head).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((got.tokens.clone(), got.tokens.len()), (tokens(&f), 5));
+        assert_close(&got.base.concat(), &f.f32s("output"), HF_TOL, "the logits");
+        assert_close(&got.logits.concat(), &f.f32s("scores"), 2.0 * HF_TOL, "the scores");
+        let largest = |z: &Vec<f32>| (0..z.len()).fold(0, |b, t| if z[t] > z[b] { t } else { b }) as u32;
+        assert_ne!(got.tokens, got.base.iter().map(largest).collect::<Vec<_>>());
+        let mut bare = recorded("dspark").1;
+        for b in bare.blocks.iter_mut().step_by(2) {
+            let Body::Mixer(Mixer::Attention(a)) = &mut b.block.body else { panic!("{:?}", b.block.body) };
+            a.sinks = false;
+        }
+        assert_ne!(bare.draft(&context, anchor, &embed, &head).unwrap_or_else(|e| panic!("{}", e.msg)).base, got.base);
+    }
+
     /// A drafter of a type of its own is what its release's class makes of the same weights, context and tokens, as its generator drives it: a block after 12
     /// positions, then one after 15, both past the window of 8, whose edge the test then finds.
     #[test]
@@ -577,7 +665,7 @@ mod tests {
         let s = d.form();
         assert_eq!((s.block, s.guesses(), s.noise, s.targets.clone(), s.after), (16, 15, 201818, vec![1, 13, 25, 37, 49], true));
         let f = s.flash.as_ref().unwrap();
-        assert_eq!((f.conv, f.pairs), (Some(BlockConv { taps: 2, group: 16 }), Some(PairPick { rank: 256, top: 16 })));
+        assert_eq!((f.conv, f.pairs), (Some(BlockConv { taps: 2, group: 16 }), Some(PairPick { rank: 256, top: 16, state: true })));
         assert_eq!((f.causal.len(), f.embed_scale, f.logit_scale, f.logit_cap), (0, 1.0, 1.0, None));
         assert_eq!((d.head.blocks.len(), d.names().len(), d.shapes.len()), (10, 81, 81));
         assert_eq!(d.names(), d.shapes.keys().cloned().collect());
@@ -597,7 +685,8 @@ mod tests {
         // (keys no reader of it takes, and parts that are not run)
         refused(&edited(&c, json!({"dflash_config": {"new_part": 1}})), t, "dflash_config: config key new_part is not understood");
         refused(&edited(&c, json!({"new_part": 1})), t, "config key new_part is not understood");
-        refused(&edited(&c, json!({"dflash_config": {"attention_sink_bias": true}})), t, "attention_sink_bias = true is not supported");
+        refused(&edited(&c, json!({"markov_rank": 8})), t, "a Markov head of rank 8 (markov_rank), which a DSpark drafter has and no other");
+        refused(&edited(&c, json!({"has_embed_tokens": true})), t, "an embedding of its own that it was trained with");
         refused(&edited(&c, json!({"dflash_config": {"selector_rank": 0}})), t, "selector_rank and selector_top_k of 0 and 16");
         refused(&edited(&c, json!({"dflash_config": {"conv_kernel_size": 0, "conv_group_size": 0}})), t, "a DFlash2 drafter without its convolutions");
         refused(&edited(&c, json!({"sliding_window": 8})), t, "a window of 8 positions over a block of 16 tokens");
@@ -627,6 +716,96 @@ mod tests {
         // (one of the plain type says its vocabulary)
         let e = described(&edited(&c, json!({"model_type": "qwen3"})), target(6656, 202048, 52)).map(|_| ()).unwrap_err().msg;
         assert!(e.contains("vocab_size"), "{e}");
+    }
+
+    /// A released DSpark drafter's config, NVIDIA's of a Nemotron model (its weights read into 16 bits: `quantized`), and the same maker's DFlash drafter's, which does not say its block: their forms, and
+    /// their tensors at the shapes of the releases' files.
+    #[test]
+    fn a_released_dspark_drafter_describes() {
+        let layers = ["sliding_attention"; 6];
+        let c = json!({
+            "architectures": ["Qwen3DSparkModel"], "attention_bias": false, "attention_sink_bias": true, "block_size": 8,
+            "dflash_config": {"attention_sink_bias": true, "causal": true, "mask_token_id": 990, "swa_window_size": 1024,
+                "target_layer_ids": [1, 5, 19, 29, 41, 51], "use_swa": true, "sample_from_anchor": false},
+            "dflash_query_causal": true, "draft_vocab_size": null, "dspark_bonus_anchor": true, "dspark_fixup_head_type": "markov", "dspark_markov_rank": 512,
+            "dtype": "bfloat16", "eagle_aux_hidden_state_layer_ids": [2, 6, 20, 30, 42, 52], "has_embed_tokens": true, "has_lm_head": false, "head_dim": 128,
+            "hidden_act": "silu", "hidden_size": 2688, "intermediate_size": 6144, "layer_types": layers, "markov_head_type": "vanilla", "markov_rank": 512,
+            "mask_token_id": 990, "max_position_embeddings": 1048576, "model_type": "qwen3", "num_attention_heads": 32, "num_aux_layers": 6,
+            "num_hidden_layers": 6, "num_key_value_heads": 2, "pard_token": 990, "rms_norm_eps": 1e-06, "rope_parameters": null, "rope_theta": 10000,
+            "sliding_window": 1024, "target_layer_ids": [1, 5, 19, 29, 41, 51], "train_embed_tokens": false, "transformers_version": "5.5.3",
+            "use_cache": false, "vocab_size": 131072, "sample_from_anchor": false,
+        });
+        let t = target(2688, 131_072, 52);
+        let d = described(&c, t).unwrap_or_else(|e| panic!("{}", e.msg));
+        let (s, f) = (d.form(), d.form().flash.as_ref().unwrap());
+        assert_eq!((s.block, s.guesses(), s.noise, s.targets.clone(), s.markov_rank, f.fill), (8, 7, 990, vec![1, 5, 19, 29, 41, 51], 0, true));
+        assert_eq!((f.pairs, f.causal.clone(), f.conv, f.mixed), (Some(PairPick { rank: 512, top: 64, state: false }), (0..6).collect(), None, true));
+        for b in d.head.blocks.iter().step_by(2) {
+            let Body::Mixer(Mixer::Attention(a)) = &b.body else { panic!("{:?}", b.body) };
+            assert_eq!((a.window, a.two_sided, a.sinks, a.heads, a.kv_heads), (Some(1024), false, true, 32, 2));
+        }
+        assert_eq!(d.shapes["layers.5.self_attn.attention_sink_bias"], [32]);
+        assert_eq!(
+            (d.shapes["markov_head.markov_w1.weight"].clone(), d.shapes["markov_head.markov_w2.weight"].clone()),
+            (vec![131_072, 512], vec![131_072, 512])
+        );
+        // (the context's product and two norms, twelve tensors a layer, and the Markov head's two)
+        assert_eq!((d.names().len(), d.shapes["fc.weight"].clone()), (3 + 6 * 12 + 2, vec![2688, 16128]));
+        assert_eq!(d.names(), d.shapes.keys().cloned().collect());
+        // (DSpark's own layout where the config does not say one: the first row guesses too)
+        let guesses = |c: &Value| guesses_of(&ModelConfig::from_value(c).unwrap());
+        let unsaid = edited(&c, json!({"sample_from_anchor": null, "dflash_config": {"sample_from_anchor": null}}));
+        assert_eq!((guesses(&c), guesses(&unsaid), described(&unsaid, t).unwrap().form().guesses()), (Some(7), Some(8), 8));
+        let refused = |c: &Value, words: &str| {
+            let e = described(c, t).map(|_| ()).unwrap_err().msg;
+            assert!(e.contains(words), "{e}");
+        };
+        refused(&edited(&c, json!({"train_embed_tokens": true})), "an embedding of its own that it was trained with");
+        refused(&edited(&c, json!({"has_lm_head": true})), "a head of its own");
+        refused(&edited(&c, json!({"markov_head_type": "gated"})), "a Markov head of the type gated");
+        refused(&edited(&c, json!({"markov_rank": 0})), "a Markov head of rank 0");
+        refused(&edited(&c, json!({"dflash_config": {"output_multiplier": 0.5}})), "a scale or a cap of its logits");
+        refused(&edited(&c, json!({"quantization_config": {"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4"}})), "its weights are stored quantized");
+
+        let full = ["full_attention"; 6];
+        let plain = edited(
+            &c,
+            json!({
+                "architectures": ["DFlashDraftModel"], "attention_sink_bias": false, "block_size": null, "dspark_fixup_head_type": null, "dspark_markov_rank": null,
+                "layer_types": full, "markov_rank": null, "markov_head_type": null, "sliding_window": null, "dflash_query_causal": false,
+                "rope_parameters": {"factor": 128.0, "original_max_position_embeddings": 8192, "rope_theta": 10000, "rope_type": "yarn"},
+                "dflash_config": {"attention_sink_bias": false, "causal": false, "swa_window_size": null, "use_swa": false},
+            }),
+        );
+        let d = described(&plain, t).unwrap_or_else(|e| panic!("{}", e.msg));
+        let (s, f) = (d.form(), d.form().flash.as_ref().unwrap());
+        assert_eq!((s.block, s.guesses(), guesses(&plain), f.pairs, f.causal.len()), (8, 7, Some(7), None, 0));
+        assert_eq!(d.names().len(), 3 + 6 * 11);
+        let Body::Mixer(Mixer::Attention(a)) = &d.head.blocks[0].body else { panic!("{:?}", d.head.blocks[0].body) };
+        assert!((a.window, a.sinks) == (None, false) && matches!(a.rope.as_ref().unwrap().scaling, crate::runtime::kinds::RopeScaling::Yarn { .. }), "{a:?}");
+    }
+
+    /// The whole configs of three releases (tests/runtime/drafters.json, without what says how their weights are stored) are described, each with every key it has.
+    #[test]
+    fn whole_configs_of_releases_describe() {
+        let all = Fixture::load("drafters").j;
+        let of = |name: &str, t: Target| described(&all[name], t).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        let shape = |d: &Drafter| (d.form().block, d.form().guesses(), d.form().targets.clone(), d.form().flash.as_ref().unwrap().pairs);
+        let nemo = target(2688, 131_072, 52);
+        let taps = vec![1, 5, 19, 29, 41, 51];
+        assert_eq!(shape(&of("a DSpark release", nemo)), (8, 7, taps.clone(), Some(PairPick { rank: 512, top: 64, state: false })));
+        assert_eq!(shape(&of("a DFlash release", nemo)), (8, 7, taps, None));
+        let two = of("a DFlash2 release", target(2048, 248_320, 40));
+        assert_eq!(shape(&two), (8, 7, vec![19, 23, 27, 31, 35], Some(PairPick { rank: 256, top: 16, state: true })));
+        assert_eq!((two.form().flash.as_ref().unwrap().causal.len(), two.form().flash.as_ref().unwrap().conv.is_some()), (5, true));
+        // (its layers are counted as they run)
+        let twice = "a DFlash2 release of a model that runs its layers twice";
+        assert_eq!(of(twice, target(3072, 166_144, 44)).form().targets, [1, 10, 22, 32, 40]);
+        let e = described(&all[twice], target(3072, 166_144, 22)).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("target layer 22 of 22"), "{e}");
+        let mut fope = all["a DFlash2 release"].clone();
+        fope["rope_parameters"]["use_fope"] = json!(true);
+        assert!(described(&fope, target(2048, 248_320, 40)).is_err());
     }
 
     /// The other names some releases give the context's product and norm and the first layer: read where the checkpoint has them, at the same shapes.

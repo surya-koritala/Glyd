@@ -49,7 +49,8 @@ impl KernBlockDraft {
     }
 
     /// The tokens of a block's `rows` rows after the token `last`, chosen one after another by `p`'s scores: each row's `TOPK` largest logits and their tokens
-    /// (`Kern::topk_rows`'s `cand` int32 and `val` f32, of which the first `p.top` are candidates), `h` bf16 [rows, rank] the rows' states projected, `before`
+    /// (`Kern::topk_rows`'s `cand` int32 and `val` f32, of which the first `p.top` are candidates), `h` bf16 [rows, rank] the rows' states projected (0 where they are no part
+    /// of a score: `PairPick::state`), `before`
     /// and `after` bf16 [vocab, rank]; `out` int32 [rows]; `scores` f32 [rows, top], or 0: not kept.
     ///
     /// # Safety
@@ -68,6 +69,9 @@ impl KernBlockDraft {
     ) -> Result<()> {
         if let Some(why) = pairs_refused(p) {
             return err(why);
+        }
+        if p.state != (h != 0) {
+            return err(format!("a choice among pairs whose scores {} the rows' states", if p.state { "lack" } else { "take none of" }));
         }
         let threads = p.rank.div_ceil(32) as u32 * 32;
         let (cs, rank, top) = (crate::kern::TOPK as i32, p.rank as i32, p.top as i32);

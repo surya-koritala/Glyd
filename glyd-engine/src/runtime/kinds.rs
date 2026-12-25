@@ -2399,10 +2399,15 @@ pub struct BlockConv {
 /// A DFlash2 drafter's choice of its tokens, left to right: each row's `top` tokens of the largest logits are its candidates, and candidate c after the
 /// token p chosen before it (the anchor at first) scores logit(c) + the sum over the rank of `pair_before`[p] (`pair_hidden` h) `pair_after`[c], h the
 /// row's final normed state; the largest is the token. Roles of the drafter: `pair_hidden` [rank, hidden], `pair_before` and `pair_after` [vocab, rank].
+///
+/// A DSpark drafter of plain layers has the same choice without the row's state (`state` false, no `pair_hidden`): its Markov head, whose `markov_w1` is `pair_before` and
+/// `markov_w2` is `pair_after`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PairPick {
     pub rank: usize,
     pub top: usize,
+    /// The row's state is a factor of the score.
+    pub state: bool,
 }
 
 impl DSpark {

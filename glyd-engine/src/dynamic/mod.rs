@@ -798,13 +798,13 @@ pub enum MtpFront {
     Flash { block: usize, noise: u32, fill: bool, pairs: Option<Pairs> },
 }
 
-/// A block draft model's choice among pairs (`kinds::PairPick`) as its description names it: the product of a row's state (`hidden`: [rank, hidden]), the tables
+/// A block draft model's choice among pairs (`kinds::PairPick`) as its description names it: the product of a row's state (`hidden`: [rank, hidden]; None where it has no part in it), the tables
 /// of the token before and of a candidate (`before`, `after`: [vocab, rank], read by row and held as saved), over the drafter's `vocab` tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pairs {
     pub pick: crate::runtime::kinds::PairPick,
     pub vocab: usize,
-    pub hidden: usize,
+    pub hidden: Option<usize>,
     pub before: usize,
     pub after: usize,
 }
@@ -1277,7 +1277,7 @@ impl Op {
             Op::MtpIn { front: MtpFront::Streams { embed, hidden }, .. } => vec![embed, hidden],
             Op::MtpIn { front: MtpFront::Joined { eh, .. }, .. } => vec![eh],
             Op::MtpIn { front: MtpFront::Block { markov: (e, h), .. }, .. } => vec![e, h],
-            Op::MtpIn { front: MtpFront::Flash { pairs: Some(p), .. }, .. } => vec![p.hidden, p.before, p.after],
+            Op::MtpIn { front: MtpFront::Flash { pairs: Some(p), .. }, .. } => p.hidden.into_iter().chain([p.before, p.after]).collect(),
             Op::StreamsPre { mix: StreamsMix::Gated { down, up, inject }, .. } => vec![down, up, inject],
             Op::StreamsHead { mix: HeadMix::Gated { down, up }, .. } => vec![down, up],
             Op::NgramRows(x) => vec![x.table],

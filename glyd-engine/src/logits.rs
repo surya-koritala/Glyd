@@ -2848,8 +2848,26 @@ fn plain_block(mut c: Value, layers: &[usize]) -> Value {
     c
 }
 
+/// The same drafter reading the mean of the model's residual streams (`kinds::DFlash::mixed` false).
+fn mean_block(c: Value, layers: &[usize]) -> Value {
+    let mut c = plain_block(c, layers);
+    c["aux_hidden_state"] = json!("hc_mean");
+    c
+}
+
+/// A drafter in DSpark's form, from `block_drafter_random`'s config: both its layers windowed and causal inside the block, a sink a head, a block of eight whose first row guesses nothing, and a
+/// Markov head of a rank so small that its part is large enough to change the choice often.
+fn spark_block(mut c: Value, layers: &[usize]) -> Value {
+    c["architectures"] = json!(["Qwen3DSparkModel"]);
+    c.as_object_mut().expect("a config").remove("is_causal");
+    (c["attention_sink_bias"], c["markov_rank"], c["markov_head_type"]) = (json!(true), json!(8), json!("vanilla"));
+    c["dflash_config"] = json!({"block_size": 8, "mask_token_id": c["vocab_size"].as_u64().unwrap_or(1) - 1, "target_layer_ids": layers, "sample_from_anchor": false,
+        "causal": true});
+    c
+}
+
 /// The drafter of `block_drafter_random`, its config through `edit` (given the model's layers it reads).
-fn block_drafter(of: &Path, out: &Path, edit: fn(Value, &[usize]) -> Value) -> Result<()> {
+fn block_drafter(of: &Path, out: &Path, edit: BlockForm) -> Result<()> {
     use crate::runtime::{config::ModelConfig, drafter};
     let (d, _) = crate::runtime::describe::describe_dir(of)?;
     let target = drafted_for(of, &d)?;
@@ -4242,14 +4260,17 @@ pub fn case_of_form(case: &str) -> &str {
     }
 }
 
-/// `CASE+block`: the case's model with a small random block draft model of a checkpoint of its own beside it (`plain_block_drafter_random`), CASE a model that has more than the dense kinds' layers:
-/// experts, recurrent states, a scalar after a layer's add, several residual streams. `CASE+block-mean`: one that reads the mean of those streams (`kinds::DFlash::mixed` false).
+/// The case of `CASE+block`: its model with a small random block draft model of a checkpoint of its own beside it, CASE a model that has more than the dense kinds' layers:
+/// experts, recurrent states, a scalar after a layer's add, several residual streams.
 pub fn block_beside(case: &str) -> Option<&str> {
-    case.strip_suffix("+block").or(case.strip_suffix(MEAN))
+    BLOCK_FORMS.iter().find_map(|(end, _)| case.strip_suffix(end))
 }
 
-/// What ends a case's name whose block draft model reads the mean of the model's residual streams.
-const MEAN: &str = "+block-mean";
+/// What makes a small drafter's config from `block_drafter_random`'s, given the model's layers it reads.
+type BlockForm = fn(Value, &[usize]) -> Value;
+
+/// What ends the name of such a case, and its drafter's form.
+const BLOCK_FORMS: [(&str, BlockForm); 3] = [("+block", plain_block), ("+block-mean", mean_block), ("+spark", spark_block)];
 
 /// The model of a case `CASE+block` in `dir` with the block draft model beside it guessing `k` tokens a round, by the loader that a user's start takes (`split::one_gpu`).
 fn load_beside(dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
@@ -11515,12 +11536,8 @@ pub(crate) fn draft_model(case: &str, dir: &Path) -> Result<()> {
         "muse-glimmer" => muse_glimmer_random(dir).and_then(|()| plain_block_drafter_random(dir, &dir.join("drafter"))),
         other if block_beside(other).is_some() => {
             random_model_of(case_of_form(other), dir)?;
-            let mean = |c: Value, layers: &[usize]| {
-                let mut c = plain_block(c, layers);
-                c["aux_hidden_state"] = json!("hc_mean");
-                c
-            };
-            block_drafter(dir, &dir.join("drafter"), if other.ends_with(MEAN) { mean } else { plain_block })
+            let form = BLOCK_FORMS.iter().find(|(end, _)| other.ends_with(end)).map_or(plain_block as BlockForm, |f| f.1);
+            block_drafter(dir, &dir.join("drafter"), form)
         }
         other => err(format!("{other}: the draft heads' cases are {}", DRAFT_CASES)),
     }
@@ -11528,7 +11545,7 @@ pub(crate) fn draft_model(case: &str, dir: &Path) -> Result<()> {
 
 /// The cases of `draft_model`, in words.
 const DRAFT_CASES: &str =
-    "qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4, and with a block draft model dense, muse-glimmer and CASE+block (the model of the case CASE)";
+    "qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4, and with a block draft model dense, muse-glimmer, CASE+block and CASE+spark (the model of the case CASE)";
 
 /// The model of a draft head's case in `dir` drafting with its head `k` tokens a round, by its family's loader.
 pub(crate) fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {

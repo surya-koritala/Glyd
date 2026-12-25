@@ -284,8 +284,19 @@ pub(super) const HEAD_CASES: &[&str] = &["qwen35", "nemotron-h", "qwen4x", "gemm
 pub(super) const KEYLESS: &[&str] = &["gemma4"];
 
 /// Those with a block draft model that does (`dynamic::block`), whose guesses for a sequence come of one pass.
-pub(super) const BLOCK_CASES: &[&str] =
-    &["muse-glimmer", "dense", "granite-moe+block", "qwen35+block", "qwen35moe+block", "nemotron-h+block", "gemma4+block", "qwen4x+block", "qwen4x+block-mean"];
+pub(super) const BLOCK_CASES: &[&str] = &[
+    "muse-glimmer",
+    "dense",
+    "granite-moe+block",
+    "granite-moe+spark",
+    "qwen35+block",
+    "qwen35moe+block",
+    "nemotron-h+block",
+    "nemotron-h+spark",
+    "gemma4+block",
+    "qwen4x+block",
+    "qwen4x+block-mean",
+];
 
 /// One whose head takes the embedding of the token after its row, and whose layers keep recurrent states beside the attention's keys: its rounds are run to the context's last place too
 /// (`block_end::to_the_last_place`).

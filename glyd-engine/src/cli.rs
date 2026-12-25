@@ -2685,6 +2685,10 @@ pub(crate) fn block_draft_kind(d: &Path) -> bool {
 /// The draft model in `d`, beside the model in `dir`, by its name: `--draft`'s directory or the named folder's, else the repo published beside the release that `dir` was packed from,
 /// which its glyd.json names (a pre-packed repo's own name is a shorter one, and beside it no draft model is published); never a folder of the cache.
 fn drafter_said(d: &Path, dir: &Path) -> String {
+    // (one stored quantized is loaded from the cache's 16-bit copy of it: by the name it was given)
+    if let Some(given) = crate::plan::given_for(&d.display().to_string()) {
+        return dir_said(Path::new(&given));
+    }
     if !d.starts_with(dir) {
         return dir_said(d);
     }

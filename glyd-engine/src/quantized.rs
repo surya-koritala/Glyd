@@ -2423,13 +2423,36 @@ fn pull_in(repo: &str, log: &dyn Fn(&str), cache: &Path, hub: &dyn Fn() -> Hub) 
 }
 
 /// `glyd-engine run|serve|prepare|verify|fit|supports|preflight|costs MODEL` with MODEL a quantized checkpoint (see `resolve`): MODEL replaced by its
-/// 16-bit directory (a planning command's has the config and the tensors' table alone). Some(exit status) where it is refused, the reason said.
+/// 16-bit directory (a planning command's has the config and the tensors' table alone), and `--draft DIR` too where the draft model's folder holds one. Some(exit status) where it
+/// is refused, the reason said.
 pub fn resolve_args(a: &mut Args) -> Option<i32> {
     let plan = match a.pos.first().map(String::as_str) {
         Some("run" | "serve" | "prepare" | "verify") => false,
         Some("fit" | "supports" | "preflight" | "costs") => true,
         _ => return None,
     };
+    resolve_model(a, plan).or_else(|| resolve_draft(a, plan))
+}
+
+/// `resolve_args` of the draft model's folder.
+fn resolve_draft(a: &mut Args, plan: bool) -> Option<i32> {
+    let named = a.flag("draft").filter(|d| Path::new(d).is_dir())?.to_string();
+    match resolve(&named, &|s: &str| eprintln!("{s}"), plan) {
+        Ok(Some(dir)) => {
+            crate::plan::note_folder(&dir, &named);
+            a.flags.iter_mut().filter(|(k, _)| k == "draft").for_each(|(_, v)| *v = Some(dir.clone()));
+            None
+        }
+        Ok(None) => None,
+        Err(r) => {
+            Ui::new().refuse(&r);
+            Some(r.code)
+        }
+    }
+}
+
+/// `resolve_args` of MODEL.
+fn resolve_model(a: &mut Args, plan: bool) -> Option<i32> {
     let model = a.pos.get(1)?.clone();
     // (`run`, `serve` and `fit`: the commands that load on a Mac's GPU, or plan for it)
     let on_gpu = matches!(a.pos[0].as_str(), "run" | "serve" | "fit");

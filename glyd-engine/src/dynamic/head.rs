@@ -732,8 +732,45 @@ fn load_unchecked(dir: &std::path::Path, at: &std::path::Path, o: &super::Opts, 
     e
 }
 
-/// `glyd-engine headkeep DIR PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7] [--ctx N] [--draft DIR [--places N]]` (development): how many of its draft head's guesses the
-/// model in DIR keeps. `--draft`: a block draft model's in the head's place, beside experts in an expert cache of `--places` a layer too. PROMPTS.json: a list of {"kind", "text"} (a user's message each, through the model's chat template; "thinking": the template's own way
+/// The Markov head of a block draft model of a checkpoint of its own, both tables (tokens x rank) read from it: its choice among the whole vocabulary, which the engine makes among the largest
+/// logits of a row (`runtime::drafter`).
+#[cfg(feature = "dev")]
+struct Markov {
+    before: Vec<f32>,
+    after: Vec<f32>,
+    rank: usize,
+    /// The rows looked at, and those whose choice among the whole vocabulary was the engine's.
+    of: usize,
+    same: usize,
+}
+
+#[cfg(feature = "dev")]
+impl Markov {
+    fn of(at: &std::path::Path) -> Result<Option<Markov>> {
+        let c = crate::runtime::config::ModelConfig::load(at)?;
+        let Some(rank) = c.num("markov_rank").filter(|&r| r > 0) else { return Ok(None) };
+        let ck = glyd_gpu::safetensors::Checkpoint::open(at).map_err(|e| Error(format!("{}: {e}", at.display())))?;
+        let read = |n: usize| crate::hb_pack::read_f32(&ck, &format!("markov_head.markov_w{n}.weight"), &Default::default()).map(|x| x.0);
+        Ok(Some(Markov { before: read(1)?, after: read(2)?, rank, of: 0, same: 0 }))
+    }
+
+    /// The rows of a block whose guesses after `anchor` were `drafts`, from their `logits`: each row's largest sum of its logit and the Markov head's part after the token before it.
+    fn add(&mut self, anchor: u32, drafts: &[u32], logits: &[Vec<f32>]) {
+        let r = self.rank;
+        for (j, (&chosen, z)) in drafts.iter().zip(logits).enumerate() {
+            let last = if j == 0 { anchor } else { drafts[j - 1] } as usize;
+            let p = &self.before[last * r..(last + 1) * r];
+            let score = |t: usize| z[t] + self.after[t * r..(t + 1) * r].iter().zip(p).map(|(a, b)| a * b).sum::<f32>();
+            let best = (0..z.len()).map(|t| (t, score(t))).fold((0, f32::NEG_INFINITY), |b, x| if x.1 > b.1 { x } else { b });
+            self.of += 1;
+            self.same += (best.0 == chosen as usize || best.1 == score(chosen as usize)) as usize;
+        }
+    }
+}
+
+/// `glyd-engine headkeep DIR PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7] [--ctx N] [--draft DIR [--places N] [--every-token N]]` (development): how many of its draft head's guesses the
+/// model in DIR keeps. `--draft`: a block draft model's in the head's place, beside experts in an expert cache of `--places` a layer too; and of the first `--every-token` places of each reply, how often a
+/// Markov head's choice among the row's largest logits is the one among the whole vocabulary. PROMPTS.json: a list of {"kind", "text"}, or of texts alone (a user's message each, through the model's chat template; "thinking": the template's own way
 /// where it is absent). For each prompt and temperature the model writes a reply by its plain steps, and before each step its head guesses the next k tokens from the
 /// state a drafting round would give it (`head_guesses`): a guess is kept where it and every guess before it is the token the model then writes, greedy or drawn, which is
 /// a drafting round's own rule (`accept`). The counts by prompt as each reply ends, then by kind and temperature.
@@ -759,6 +796,8 @@ pub fn keep(a: &crate::args::Args) -> Result<()> {
     let named = a.flag("draft").map(|d| crate::quantized::resolve(d, &|s: &str| println!("{s}"), false).map(|r| r.unwrap_or_else(|| d.to_string())));
     let named = named.transpose().map_err(|r| Error(r.what))?;
     let beside = named.as_deref().map(std::path::Path::new);
+    let whole: usize = a.num("every-token", 0usize)?;
+    let mut markov = beside.filter(|_| whole > 0).map(Markov::of).transpose()?.flatten();
     let mut e = match beside {
         Some(at) => load_unchecked(dir, at, &o, k, a.flag("places").map(|_| a.num("places", 0usize)).transpose()?)?,
         None => load_joined(dir, &o, k)?,
@@ -767,7 +806,7 @@ pub fn keep(a: &crate::args::Args) -> Result<()> {
     let eos = e.big.d.eos.clone();
     let mut by: std::collections::BTreeMap<(String, String), Kept> = std::collections::BTreeMap::new();
     for (i, p) in asked.iter().enumerate() {
-        let (kind, text) = (p["kind"].as_str().unwrap_or("text").to_string(), p["text"].as_str().unwrap_or_default());
+        let (kind, text) = (p["kind"].as_str().unwrap_or("text").to_string(), p["text"].as_str().or(p.as_str()).unwrap_or_default());
         let ids = tok.encode_with(&chat.render(&[crate::chat::Message::new("user", text)], true, p["thinking"].as_bool())?, false)?;
         for &t in &temperatures {
             e.reset()?;
@@ -782,7 +821,14 @@ pub fn keep(a: &crate::args::Args) -> Result<()> {
                 if eos.contains(&(next as i64)) {
                     break;
                 }
+                e.trace_head(markov.is_some() && guesses.len() < whole);
                 guesses.push(e.head_guesses(next, k)?);
+                for b in e.trace_block() {
+                    if let (Some(m), BlockTrace::Block { anchor, drafts, logits, .. }) = (markov.as_mut(), b) {
+                        m.add(anchor, &drafts, &logits);
+                    }
+                }
+                e.trace_head(false);
                 e.row_procs = vec![sampler.proc()];
                 s = e.step_followed(next)?;
             }
@@ -793,6 +839,9 @@ pub fn keep(a: &crate::args::Args) -> Result<()> {
     }
     for ((kind, t), c) in &by {
         println!("KEPT {kind}, temperature {t}: {}", c.line());
+    }
+    if let Some(m) = markov {
+        println!("WHOLE the Markov head's choice among a row's largest logits is the one among the vocabulary in {} of {} rows", m.same, m.of);
     }
     println!("done in {:.1} s", t0.elapsed().as_secs_f64());
     Ok(())

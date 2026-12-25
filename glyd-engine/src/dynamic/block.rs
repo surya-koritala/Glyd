@@ -4,7 +4,7 @@
 //! `lower` makes its description for the model it drafts for: the embedding rows, the head and their arithmetic are that model's, its rings go after that
 //! model's and its rotary tables after that model's tables (`head::shift_rings`, `shift_ropes`). `taps` has the model leave the residual its context reads.
 //! `Dyn::flash_drafts` is one pass of the block and the choice of its tokens: each row's largest logit, or the best pair of a candidate and the token chosen
-//! before it (`kinds::PairPick`, kernels/block_draft.cu).
+//! before it (`kinds::PairPick`, kernels/block_draft.cu), which a DSpark drafter's Markov head is too.
 
 use super::attn::AttnOp;
 use super::lower::{item, role, Shape};
@@ -141,7 +141,11 @@ pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
             (Some(x), Some(y)) if plain(x) && plain(y) => Some((name(one(ar, "q_norm")?), name(one(ar, "k_norm")?))),
             other => return err(format!("{WHAT}: layer {l}'s queries and keys are normed by {other:?}")),
         };
-        let mut attn = AttnOp::of(a, Slot::Proj, rings.len(), table, qk).map_err(|e| e.context(&format!("{WHAT}: layer {l}")))?;
+        let attn = match a.sinks {
+            true => AttnOp::of_sinks(a, Slot::Proj, rings.len(), table, qk, name(one(ar, "sinks")?)),
+            false => AttnOp::of(a, Slot::Proj, rings.len(), table, qk),
+        };
+        let mut attn = attn.map_err(|e| e.context(&format!("{WHAT}: layer {l}")))?;
         if (attn.k_off, attn.stride) != (q, q + kv) {
             return err(format!("{WHAT}: layer {l}'s attention reads its keys at {} of {}, where they follow {q} of queries", attn.k_off, attn.stride));
         }
@@ -181,7 +185,7 @@ pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
             Some(Pairs {
                 pick,
                 vocab: d.vocab,
-                hidden: mat(vec![one(&d.own, "pair_hidden")?], (pick.rank, hidden))?,
+                hidden: pick.state.then(|| mat(vec![one(&d.own, "pair_hidden")?], (pick.rank, hidden))).transpose()?,
                 before: mat(vec![one(&d.own, "pair_before")?], (d.vocab, pick.rank))?,
                 after: mat(vec![one(&d.own, "pair_after")?], (d.vocab, pick.rank))?,
             })
@@ -206,7 +210,7 @@ pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
         (Slot::M, inter_w),
         (Slot::D, hidden),
         (Slot::Hlast, hidden),
-        (Slot::In, pairs.map_or(0, |p| p.pick.rank)),
+        (Slot::In, pairs.filter(|p| p.pick.state).map_or(0, |p| p.pick.rank)),
     ] {
         widths[s as usize] = w;
     }
@@ -605,10 +609,17 @@ impl Dyn {
         let (Some(super::Mat::Dense(before, ..)), Some(super::Mat::Dense(after, ..))) = (dr.p.mats.get(p.before), dr.p.mats.get(p.after)) else {
             return err(format!("{WHAT}: its tables of pairs are not held as they are"));
         };
-        let (s, h) = (self.dev.stream, dr.p.slot(Slot::In) + (out * p.pick.rank * 2) as u64);
+        let s = self.dev.stream;
         let (cand, val) = (kb.cand.ptr + (4 * out * TOPK) as u64, kb.val.ptr + (4 * out * TOPK) as u64);
         self.kern.topk_rows(s, dr.p.logits.at(out, rows)?, dr.p.d.vocab as i32, rows as u32, cand, val)?;
-        self.lin(&dr.p.mats[p.hidden], dr.p.slot(Slot::H) + (at * dr.p.d.hidden * 2) as u64, rows, h)?;
+        let h = match p.hidden {
+            None => 0,
+            Some(w) => {
+                let h = dr.p.slot(Slot::In) + (out * p.pick.rank * 2) as u64;
+                self.lin(&dr.p.mats[w], dr.p.slot(Slot::H) + (at * dr.p.d.hidden * 2) as u64, rows, h)?;
+                h
+            }
+        };
         let (skip, wrong) = (4 * left_out(kb) as u64, kb.astray.get() == Some(Astray::Scores));
         let tables = if wrong { (after.ptr, before.ptr, p.vocab) } else { (before.ptr, after.ptr, p.vocab) };
         kb.kern.pairs(
@@ -930,8 +941,8 @@ mod tests {
                 continue;
             }
             let Ok(mut d) = super::super::split::lowered_described(&kinds, layers, 4096) else { continue };
-            // (a config that counts its layers otherwise than they run: a layer that runs again once, and Dory's an attention and its feed-forward as two)
-            assert_eq!(crate::runtime::drafter::runs_again(&kinds), d.layers.len() > layers, "{name}: {} layers run, of {layers}", d.layers.len());
+            // (more layers run than there are where some run again, and fewer than the config counts where it counts an attention and its feed-forward as two, as Dory's does, which runs some again too)
+            assert_eq!(crate::runtime::drafter::runs_again(&kinds), d.layers.len() != layers, "{name}: {} layers run, of {layers}", d.layers.len());
             if d.layers.len() != layers {
                 continue;
             }

@@ -1015,10 +1015,6 @@ fn text_alone(c: &ModelConfig, have: Option<&BTreeSet<String>>, refusal: Error) 
 /// `describe_config_in`, by the config's type, its draft head as the config counts it.
 fn described_as(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
     let (tc, prefix) = (&c.text, c.prefix());
-    // (a DSpark draft model released apart from the model it drafts for, whatever type its layers are (Ergo-dspark's `qwen3`): refused by name)
-    if c.arch == "DSparkDraftModel" {
-        return err(format!("{}: {DSPARK_DRAFTER_NOT_DESCRIBED}", c.model_type));
-    }
     // (a block draft model released apart from the model it drafts for, whatever type its config names: refused by its class)
     if super::drafter::is_block_drafter(c) {
         return err(block_drafter_alone(&c.model_type, &c.arch));
@@ -2113,24 +2109,13 @@ pub const NEOMME_ENCODER_NOT_DESCRIBED: &str = "NeoMME is an encoder, not a mode
      holds yet: a block's input mixed with the first layer's input by two learned weights (`lambdas`), each head's output less tanh(`alpha`) of its \
      projection on its own unit value, and an embedding table of `embedding_rank` values a token under a projection to the hidden width";
 
-/// The refusal of a DSpark draft model released as a checkpoint of its own (`DSparkDraftModel`: Amazon-FMR/Ergo-dspark, Ergo's, its config of the `qwen3`
-/// type): its layers are kinds the engine has (Qwen3's attention with its queries and keys normed a head, over a window, and a gated MLP) and its form is
-/// DSpark's (`kinds::DSpark`: blocks of tokens drafted from the layers of the model it drafts for, a Markov head, a confidence head), which a description
-/// holds as the draft head of the model it drafts for, inside that model's checkpoint (DeepSeek-V4-Flash-0731's). A checkpoint of the drafter alone holds
-/// no embedding and no head; no description takes it apart from the model it drafts for yet.
-pub const DSPARK_DRAFTER_NOT_DESCRIBED: &str = "a DSpark draft model released apart from the model it drafts for (DSparkDraftModel): its layers draft \
-     blocks of `block_size` tokens from that model's layers' outputs (`target_layer_ids`), with a Markov head and a confidence head, and it holds no \
-     embedding and no head of its own; a description holds a DSpark drafter as the draft head of the model it drafts for, inside that model's \
-     checkpoint (DeepSeek-V4's), and none apart from it yet";
-
-/// The refusal of a block draft model asked to run alone (`runtime::drafter::CLASSES`, `arch` its class, `model_type` its config's): it denoises a block of
-/// `block_size` positions at once with attention that is not causal, from its model's hidden states at the layers `dflash_config.target_layer_ids`, side by
-/// side, and reads that model's embedding and head.
+/// The refusal of a block draft model asked to run alone (`runtime::drafter::CLASSES`, `arch` its class, `model_type` its config's): it drafts a block of
+/// `block_size` positions at once from its model's hidden states at the layers `target_layer_ids`, side by side, and reads that model's embedding and head.
 pub fn block_drafter_alone(model_type: &str, arch: &str) -> String {
     format!(
         "{model_type}: a block draft model released apart from the model it drafts for ({arch}): it drafts a block of `block_size` tokens at once from that \
-         model's hidden states, with attention that is not causal, and reads that model's embedding and head; it runs only beside the model it drafts \
-         for, not alone: run the model it drafts for"
+         model's hidden states, and reads that model's embedding and head; it runs only beside the model it drafts for, not alone: run the model it drafts \
+         for, and name this one with --draft DIR"
     )
 }
 
