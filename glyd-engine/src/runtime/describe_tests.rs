@@ -1453,7 +1453,8 @@ fn kimi_k3s_image_tower_is_its_releases() {
     refused("merge_kernel_size", serde_json::json!([2, 1]), "merge_kernel_size");
     refused("text_hidden_size", 4096.into(), "text_hidden_size");
     refused("qkv_hidden_size", 1000.into(), "not a tower of this kind");
-    refused("use_deepstack", true.into(), "use_deepstack");
+    // (a key nobody knows leaves the text model, which reads no images)
+    text_alone_by(&cfg, "use_deepstack");
     let mut c = cfg.clone();
     c["media_placeholder_token_id"] = 163_840.into();
     assert!(describe(&c).unwrap_err().msg.contains("one of the vocabulary's 163840"));
@@ -3169,12 +3170,13 @@ fn dots3_note_describes_its_two_sorts_of_latent_attention() {
         ("use_bias", serde_json::json!(true)),
         ("temporal_patch_size", serde_json::json!(2)),
         ("pyramid_num_routed", serde_json::json!([4])),
-        ("another_key", serde_json::json!(1)),
     ] {
         let mut c = cfg.clone();
         c["vision_config"][key] = value;
         assert!(describe(&c).unwrap_err().msg.contains(key), "{key}");
     }
+    // (a key nobody knows leaves the text model, which reads no images)
+    text_alone_by(&cfg, "another_key");
     let mut c = cfg.clone();
     c["vision_config"] = serde_json::Value::Null;
     let text = describe(&c).unwrap();
@@ -6237,7 +6239,8 @@ fn minimax_tower_is(d: &super::describe::Described) {
     };
     refused("vision_config", "rope_mode", "2d".into(), "rope_mode");
     refused("vision_config", "num_channels", 1.into(), "patches of 14 pixels of 1 channels");
-    refused("vision_config", "use_cls", true.into(), "use_cls");
+    // (a key nobody knows leaves the text model, which reads no images)
+    text_alone_by(&cfg, "use_cls");
     refused("", "vision_feature_layer", (-2).into(), "vision_feature_layer");
     refused("", "projector_hidden_act", "silu".into(), "take GELUs");
     refused("", "image_token_index", 200_064.into(), "one of the vocabulary's 200064");
@@ -8486,7 +8489,8 @@ fn inkling2s_two_sizes_have_one_tower() {
     refused(with("hidden_act", "silu".into()), "takes a GELU");
     refused(with("text_hidden_size", 99.into()), "text_hidden_size");
     refused(with("patch_size", 16.into()), "two names of one value");
-    refused(with("zz", 1.into()), "zz");
+    // (a key nobody knows leaves the text model, which reads no images)
+    text_alone_by(&made, "zz");
     let mut far = made.clone();
     far["image_token_id"] = 9_999_999.into();
     refused(far, "one of the vocabulary's");
@@ -10478,7 +10482,8 @@ fn step5_describes_its_layers_and_its_tower() {
     refused("vision_config", "use_ln_post", true.into(), "use_ln_post");
     refused("vision_config", "hidden_act", "relu2".into(), "hidden_act");
     refused("vision_config", "image_size", 700.into(), "image_token_len 169");
-    refused("vision_config", "window_size", 14.into(), "window_size");
+    // (a key nobody knows leaves the text model, which reads no images)
+    text_alone_by(&cfg, "window_size");
     refused("", "patch_token_len", 80.into(), "patch_token_len 80");
     refused("", "projector_bias", true.into(), "projector_bias");
     refused("", "understand_projector_stride", 1.into(), "understand_projector_stride");
