@@ -1,0 +1,848 @@
+//! A block draft model of a checkpoint of its own (`runtime::drafter`, DFlash's and DFlash2's) on the executor: a draft head (src/dynamic/head.rs) whose blocks are
+//! plain attentions and gated MLPs on one residual, whose rows read each other, and whose context is the model's residual after some of its layers.
+//!
+//! `lower` makes its description for the model it drafts for: the embedding rows, the head and their arithmetic are that model's, its rings go after that
+//! model's and its rotary tables after that model's tables (`head::shift_rings`, `shift_ropes`). `taps` has the model leave the residual its context reads.
+//! `Dyn::flash_drafts` is one pass of the block and the choice of its tokens: each row's largest logit, or the best pair of a candidate and the token chosen
+//! before it (`kinds::PairPick`, kernels/block_draft.cu).
+
+use super::attn::AttnOp;
+use super::lower::{item, role, Shape};
+use super::{copy_d2h_async, Draft, Dyn, ModelDesc, MtpFront, NormW, Op, Pairs, Ring, Rope, Slot, SmallForm, EXACT_ROWS, SLOTS, VERIFY_ROWS};
+use crate::dev::{Buf, Dev};
+use crate::ffi::{err, Error, Result};
+use crate::kern::block_draft::{conv_refused, pairs_refused, KernBlockDraft};
+use crate::kern::TOPK;
+use crate::runtime::describe::Source;
+use crate::runtime::drafter::Drafter;
+use crate::runtime::kinds::{Act, Body, Ffn, Mixer, Norm, NormKind, NormWeight, Residual, RopeScaling};
+
+/// The family's name in what the engine says.
+const WHAT: &str = "a block draft model";
+
+/// The description of the drafter `d` for the model `big` it drafts for (`runtime::drafter::Target` is its width, vocabulary and layers).
+///
+/// A layer is an attention block and an MLP block. Each block's normed input goes through its first convolution, then the block's body, then its output
+/// through its second, where the drafter has them (`kinds::BlockConv`): both sides' weights are one product of the normed input. The queries' product is
+/// apart from the keys' and values', which the context runs alone (`ModelDesc::context`).
+pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
+    let (form, h) = (d.form(), &d.head);
+    let flash = form.flash.as_ref().ok_or_else(|| Error(format!("{WHAT}: a drafter with none of DFlash's parts")))?;
+    if d.hidden != big.hidden || d.vocab > big.vocab || big.streams() > 1 {
+        return err(format!(
+            "{WHAT}: {} wide over {} tokens, for a model {} wide of {} tokens and {} residual streams, where it takes the model's width and one residual",
+            d.hidden,
+            d.vocab,
+            big.hidden,
+            big.vocab,
+            big.streams().max(1)
+        ));
+    }
+    let eps = h.final_norm.eps;
+    let plain = |n: &Norm| n.kind == NormKind::Rms && n.weight == NormWeight::Plain && n.eps == eps;
+    let shape = |n: &str| d.shapes.get(n).cloned();
+    let shape: Shape = &shape;
+    let one = |roles: &[(String, Source)], r: &str| -> Result<String> {
+        match role(roles, r) {
+            Some(Source::Tensor(n)) => Ok(n.clone()),
+            other => err(format!("{WHAT}: the role {r} is {other:?}, where one tensor is")),
+        }
+    };
+    let hidden = d.hidden;
+    let (mut mats, mut small, mut forms) = (Vec::new(), Vec::<String>::new(), Vec::new());
+    let mut mat = |members: Vec<String>, want: (usize, usize)| -> Result<usize> {
+        let it = item(members, shape)?;
+        if (it.rows, it.cols) != want {
+            return err(format!("{WHAT}: {} of {}x{}, where its layer multiplies by {}x{}", it.members.join(" + "), it.rows, it.cols, want.0, want.1));
+        }
+        mats.push(it);
+        Ok(mats.len() - 1)
+    };
+    let mut name = |n: String| -> usize {
+        small.push(n);
+        small.len() - 1
+    };
+    if let Some(why) = flash.conv.as_ref().and_then(|c| conv_refused(c, hidden)) {
+        return err(format!("{WHAT}: {why}"));
+    }
+    let targets = form.targets.len();
+    let main = mat(vec![one(&d.own, "main_proj")?], (hidden, targets * hidden))?;
+    let main_norm = name(one(&d.own, "main_norm")?);
+    let mut context = vec![
+        Op::Linear { w: main, x: Slot::Hid, y: Slot::X, name: "draft head: context" },
+        Op::RmsNorm { x: Slot::X, w: main_norm, y: Slot::H, weight: NormW::Plain, eps: h.norm_hidden.eps },
+    ];
+    let (mut rings, mut ropes, mut layers) = (Vec::new(), Vec::<Rope>::new(), Vec::new());
+    let (mut qw, mut kvw, mut proj, mut att, mut inter_w, mut cw) = (0, 0, 0, 0, 0, 0);
+    let scale = flash.embed_scale;
+    for (l, (pair, roles)) in h.blocks.chunks(2).zip(d.blocks.chunks(2)).enumerate() {
+        let ([ab, fb], [ar, fr]) = (pair, roles) else { return err(format!("{WHAT}: layer {l} is not an attention block and an MLP block")) };
+        let (Body::Mixer(Mixer::Attention(a)), Body::Ffn(Ffn::Mlp(mlp))) = (&ab.body, &fb.body) else {
+            return err(format!("{WHAT}: layer {l} is {:?} and {:?}, where an attention and an MLP are", ab.body, fb.body));
+        };
+        for b in [ab, fb] {
+            if !plain(&b.norm_in) || b.norm_out.is_some() || b.residual != Residual::Add {
+                return err(format!("{WHAT}: layer {l}'s block has the norms {:?} and {:?} and a residual of {:?}", b.norm_in, b.norm_out, b.residual));
+            }
+        }
+        if mlp.act != Act::Silu || !mlp.gated || mlp.bias || mlp.clamp.is_some() || mlp.scales.is_some() || mlp.norm.is_some() || a.gate.is_some() || a.k_eq_v {
+            return err(format!("{WHAT}: layer {l}'s attention of {a:?} or its MLP of {mlp:?}: a gated SiLU MLP and an attention with no gate are lowered"));
+        }
+        // (a layer's operations begin with the block's normed input: in Hq for the convolution to read, else in H, which the body's products read)
+        let conv = |ops: &mut Vec<Op>,
+                    norm: usize,
+                    roles: &[(String, Source)],
+                    mat: &mut dyn FnMut(Vec<String>, (usize, usize)) -> Result<usize>,
+                    name: &mut dyn FnMut(String) -> usize|
+         -> Result<Option<usize>> {
+            let y = if flash.conv.is_some() { Slot::Hq } else { Slot::H };
+            ops.push(Op::RmsNorm { x: Slot::X, w: norm, y, weight: NormW::Plain, eps });
+            let Some(c) = flash.conv else { return Ok(None) };
+            let w = mat(vec![one(roles, "conv_proj")?], (2 * c.taps * hidden / c.group, hidden))?;
+            let base = name(one(roles, "conv_base")?);
+            ops.push(Op::Linear { w, x: Slot::Hq, y: Slot::Cp, name: "draft head: the convolutions' weights" });
+            ops.push(Op::BlockConv { conv: c, side: 0, base, block: form.block, x: Slot::Hq, y: Slot::H });
+            Ok(Some(base))
+        };
+        // (the block's output through the second convolution, then onto the residual)
+        let add = |ops: &mut Vec<Op>, base: Option<usize>, y: Slot| match (flash.conv, base) {
+            (Some(c), Some(base)) => {
+                ops.push(Op::BlockConv { conv: c, side: 1, base, block: form.block, x: y, y: Slot::Xc });
+                ops.push(Op::Add { x: Slot::Xc });
+            }
+            _ => ops.push(Op::Add { x: y }),
+        };
+        cw = flash.conv.map_or(0, |c| 2 * c.taps * hidden / c.group);
+        let mut ops = Vec::with_capacity(20);
+        if l == 0 && scale != 1.0 {
+            // (the residual, the model's embedding row, times the factor: half of it added to itself, one rounding of the same fp32 value)
+            let factors = name(String::new());
+            forms.push((factors, SmallForm::Const(scale / 2.0, 2 * hidden)));
+            ops.push(Op::Blend { x: Slot::X, y: Slot::X, factors, width: hidden });
+        }
+        let n_in = name(one(ar, "norm_in")?);
+        let base = conv(&mut ops, n_in, ar, &mut mat, &mut name)?;
+        let (q, kv) = (a.heads * a.head_dim, a.kv_heads * (a.head_dim + a.v_head_dim));
+        let wq = mat(vec![one(ar, "q")?], (q, hidden))?;
+        let wkv = mat(vec![one(ar, "k")?, one(ar, "v")?], (kv, hidden))?;
+        let o = mat(vec![one(ar, "o")?], (hidden, a.heads * a.v_head_dim))?;
+        let table = match &a.rope {
+            None => None,
+            Some(r) if r.mrope.is_some() || r.freq_dim != r.dim || matches!(r.scaling, RopeScaling::DynamicNtk { .. } | RopeScaling::LongRope { .. }) => {
+                return err(format!("{WHAT}: layer {l}'s rope is {r:?}, where the tables are the plain rotary's or one scaled alike at every length"));
+            }
+            Some(r) => {
+                let scaled = (r.scaling != RopeScaling::None).then(|| crate::runtime::reference::rope::inv_freq(r));
+                let t = Rope { theta: r.theta, dim: r.dim, pairs: r.freqs, trig64: false, scaled, learned: None };
+                Some(ropes.iter().position(|x| (x.theta, x.dim, x.pairs) == (t.theta, t.dim, t.pairs) && x.scaled == t.scaled).unwrap_or_else(|| {
+                    ropes.push(t);
+                    ropes.len() - 1
+                }))
+            }
+        };
+        let qk = match (&a.q_norm, &a.k_norm) {
+            (None, None) => None,
+            (Some(x), Some(y)) if plain(x) && plain(y) => Some((name(one(ar, "q_norm")?), name(one(ar, "k_norm")?))),
+            other => return err(format!("{WHAT}: layer {l}'s queries and keys are normed by {other:?}")),
+        };
+        let mut attn = AttnOp::of(a, Slot::Proj, rings.len(), table, qk).map_err(|e| e.context(&format!("{WHAT}: layer {l}")))?;
+        if (attn.k_off, attn.stride) != (q, q + kv) {
+            return err(format!("{WHAT}: layer {l}'s attention reads its keys at {} of {}, where they follow {q} of queries", attn.k_off, attn.stride));
+        }
+        attn.in_order = flash.causal.contains(&l);
+        rings.push(Ring::kv(a.head_dim, a.kv_heads, a.window.unwrap_or(0)));
+        let keys = [
+            Op::Linear { w: wkv, x: Slot::H, y: Slot::Kv, name: "attention: k and v product" },
+            Op::Rows { x: Slot::Kv, from: kv, y: Slot::Proj, to: q + kv, at: q, width: kv },
+        ];
+        context.extend(keys.clone());
+        context.push(Op::Attn(AttnOp { keys_alone: true, ..attn.clone() }));
+        ops.push(Op::Linear { w: wq, x: Slot::H, y: Slot::Qr, name: "attention: q product" });
+        ops.push(Op::Rows { x: Slot::Qr, from: q, y: Slot::Proj, to: q + kv, at: 0, width: q });
+        ops.extend(keys);
+        ops.push(Op::Attn(attn));
+        ops.push(Op::Linear { w: o, x: Slot::Att, y: Slot::O, name: "attention: o product" });
+        add(&mut ops, base, Slot::O);
+        let n_post = name(one(fr, "norm_in")?);
+        let base = conv(&mut ops, n_post, fr, &mut mat, &mut name)?;
+        let up = shape(&one(fr, "up")?).map_or(0, |s| s[0]);
+        let gate_up = mat(vec![one(fr, "gate")?, one(fr, "up")?], (2 * up, hidden))?;
+        let down = mat(vec![one(fr, "down")?], (hidden, up))?;
+        ops.extend([Op::GateUpSilu { w: gate_up, inter: up }, Op::Linear { w: down, x: Slot::M, y: Slot::D, name: "MLP: down product" }]);
+        add(&mut ops, base, Slot::D);
+        layers.push(ops);
+        (qw, kvw, proj, att, inter_w) = (qw.max(q), kvw.max(kv), proj.max(q + kv), att.max(a.heads * a.v_head_dim), inter_w.max(up));
+    }
+    let final_norm = name(one(&d.own, "final_norm")?);
+    let last = layers.last_mut().ok_or_else(|| Error(format!("{WHAT}: no layers")))?;
+    last.push(Op::RmsNorm { x: Slot::X, w: final_norm, y: Slot::H, weight: NormW::Plain, eps });
+    let pairs = match flash.pairs {
+        None => None,
+        Some(pick) => {
+            if let Some(why) = pairs_refused(&pick) {
+                return err(format!("{WHAT}: {why}"));
+            }
+            Some(Pairs {
+                pick,
+                vocab: d.vocab,
+                hidden: mat(vec![one(&d.own, "pair_hidden")?], (pick.rank, hidden))?,
+                before: mat(vec![one(&d.own, "pair_before")?], (d.vocab, pick.rank))?,
+                after: mat(vec![one(&d.own, "pair_after")?], (d.vocab, pick.rank))?,
+            })
+        }
+    };
+    let conv_w = if flash.conv.is_some() { hidden } else { 0 };
+    let mut widths = [0usize; SLOTS];
+    for (s, w) in [
+        (Slot::Hid, targets * hidden),
+        (Slot::X, hidden),
+        (Slot::H, hidden),
+        (Slot::Hq, conv_w),
+        (Slot::Cp, cw),
+        (Slot::Xc, conv_w),
+        (Slot::Qr, qw),
+        (Slot::Kv, kvw),
+        (Slot::Proj, proj),
+        (Slot::Qo, qw),
+        (Slot::Att, att),
+        (Slot::O, hidden),
+        (Slot::Gu, 2 * inter_w),
+        (Slot::M, inter_w),
+        (Slot::D, hidden),
+        (Slot::Hlast, hidden),
+        (Slot::In, pairs.map_or(0, |p| p.pick.rank)),
+    ] {
+        widths[s as usize] = w;
+    }
+    // (the model's embedding and head are named past the drafter's own matrices: it holds neither, and its passes read the model's)
+    let ends = mats.len();
+    // (the entries no guess may be: the model's own, or those past a drafter's smaller vocabulary, which hold them)
+    let masked = match (big.masked, d.vocab < big.vocab) {
+        (m, false) => m,
+        (None, true) => Some((d.vocab as u32, big.vocab as u32)),
+        (Some((from, to)), true) if from as usize >= d.vocab && to as usize == big.vocab => Some((d.vocab as u32, to)),
+        (Some(m), true) => return err(format!("{WHAT}: a vocabulary of {} beside entries {m:?} the model never writes: two ranges of them", d.vocab)),
+    };
+    Ok(ModelDesc {
+        family: WHAT,
+        hidden,
+        vocab: big.vocab,
+        eps,
+        max_pos: big.max_pos,
+        widths,
+        mats,
+        small,
+        forms,
+        ropes,
+        rings,
+        first: Op::MtpIn {
+            norm_embed: main_norm,
+            norm_hidden: main_norm,
+            front: MtpFront::Flash { block: form.block, noise: form.noise, fill: flash.fill, pairs },
+        },
+        layers,
+        states: Vec::new(),
+        final_norm: None,
+        decoded: false,
+        few_rows_as_before: false,
+        embed: ends,
+        lm: ends,
+        softcap: flash.logit_cap.unwrap_or(0.0),
+        eos: Vec::new(),
+        post: None,
+        v4: None,
+        hc: (0.0, 0),
+        logit_mult: if flash.logit_scale == 1.0 { 0.0 } else { flash.logit_scale },
+        host: Vec::new(),
+        context,
+        stored: Default::default(),
+        correction: None,
+        logit_chan: None,
+        masked,
+    })
+}
+
+/// The model `d`'s taps for a block drafter of its own checkpoint: the residual after each of the layers `targets`, the k-th in its place of Blk
+/// (`Op::Tap`). Where a layer leaves its output for the next layer's first operation to add, the tap comes after that add. A layer whose output is added in
+/// neither place, or a model whose passes use Blk, is refused.
+pub fn taps(d: &mut ModelDesc, targets: &[usize]) -> Result<()> {
+    let (family, of, layers) = (d.family, targets.len(), d.layers.len());
+    if d.width(Slot::Blk) > 0 || d.width(Slot::S) > 0 {
+        return err(format!("{family}: its layers keep other rows where {WHAT}'s context is read from"));
+    }
+    if targets.contains(&(layers.wrapping_sub(1))) {
+        // (the last layer's output is on the residual once the final norm is an operation of the layer's rows)
+        super::head::norm_rows(d);
+    }
+    for (at, &l) in targets.iter().enumerate() {
+        let ops = d.layers.get(l).ok_or_else(|| Error(format!("{family}: {WHAT} reads its layer {l}, and it has {layers}")))?;
+        let adds = |op: &Op| matches!(op, Op::NormAdd { .. } | Op::AddNorm { .. } | Op::Add { .. } | Op::GatedResidual { .. });
+        let whole = match &ops[..] {
+            [.., Op::Tap { .. }] => true,
+            [.., a, Op::RmsNorm { x: Slot::X, y: Slot::H, .. }] | [.., a] => adds(a),
+            [] => false,
+        };
+        // (the layer whose list takes the tap, and its place there)
+        let (list, place) = match d.layers.get(l + 1).and_then(|next| next.first()) {
+            _ if whole => (l, ops.len()),
+            Some(Op::NormAdd { .. } | Op::Add { .. }) => (l + 1, 1),
+            _ => return err(format!("{family}: layer {l}'s output is not on the residual where {WHAT} reads it, after the layer or the next one's first add")),
+        };
+        d.layers[list].insert(place, Op::Tap { at, of });
+    }
+    d.widths[Slot::Blk as usize] = of * d.hidden;
+    Ok(())
+}
+
+/// The rotary tables `d`'s operations name moved `by` places: a drafter's tables after the model's.
+pub(super) fn shift_ropes(d: &mut ModelDesc, by: usize) {
+    for op in d.layers.iter_mut().flatten().chain(d.context.iter_mut()) {
+        if let Op::Attn(AttnOp { rope: Some(r), .. }) = op {
+            r.table += by;
+        }
+    }
+}
+
+/// The front of a block drafter's description (`lower`), or None: its block, the token its open places hold, the first row that guesses, its pairs.
+pub(super) fn front(h: &ModelDesc) -> Option<(usize, u32, usize, Option<Pairs>)> {
+    match h.first {
+        Op::MtpIn { front: MtpFront::Flash { block, noise, fill, pairs }, .. } => Some((block, noise, fill as usize, pairs)),
+        _ => None,
+    }
+}
+
+/// The most rows of a pass that checks the guesses of the draft head `h` on the model `d`, each row the bits of its own step: `VERIFY_ROWS`, or as many as a
+/// block drafter's block has, up to `EXACT_ROWS`. More than `VERIFY_ROWS` only where every operation of `d`'s layers has them so: its experts' few-row kernels and
+/// the residual streams' take eight rows, and the picks of a compressed attention are made for as many.
+pub(super) fn checked_rows(d: &ModelDesc, h: &ModelDesc) -> usize {
+    let eight =
+        |op: &Op| matches!(op, Op::Moe(_) | Op::Compress { .. } | Op::IdxPick(_) | Op::NgramAdd(_) | Op::NgramRows(_) | Op::DepthMix(_)) || d.streams() > 1;
+    match front(h) {
+        Some((block, ..)) if !d.layers.iter().flatten().any(eight) => block.clamp(VERIFY_ROWS, EXACT_ROWS),
+        _ => VERIFY_ROWS,
+    }
+}
+
+/// The GPU bytes the block drafter `h` (`lower`) takes beside a model, for one sequence of `ctx` tokens and passes of `chunk` rows, its matrices at `bits` a
+/// weight: those, its keys and values, its passes' rows, the rows the model's taps keep for its context (`taps`), and the logits of its block and of the pass
+/// that checks it. A bound: `SMALL` for its norms, its rotary tables and a check pass's partial sums.
+pub(crate) fn planned(h: &ModelDesc, ctx: usize, chunk: usize, bits: f64) -> u64 {
+    let Some((block, ..)) = front(h) else { return 0 };
+    let kv: usize = h.rings.iter().map(|r| r.rows(ctx, chunk) * r.token_bytes()).sum();
+    let rows = (h.widths.iter().sum::<usize>() + h.width(Slot::Hid)) * chunk * 2;
+    held(h, bits) + (kv + rows + super::LogitRows::bytes_of(h.vocab, block) + super::LogitRows::bytes_of(h.vocab, EXACT_ROWS)) as u64
+}
+
+/// The GPU bytes of the block drafter `h`'s weights with its matrices at `bits` a weight, and `SMALL` for its norms, its rotary tables and a check pass's partial sums.
+pub(crate) fn held(h: &ModelDesc, bits: f64) -> u64 {
+    const SMALL: u64 = 48 << 20;
+    // (the tables of pairs are held as they are: `Dyn::flash_drafts`)
+    let whole = |i: usize| front(h).and_then(|f| f.3).is_some_and(|p| i == p.before || i == p.after);
+    let weights: f64 = h.mats.iter().enumerate().map(|(i, m)| (m.rows * m.cols) as f64 * if whole(i) { 16.0 } else { bits } / 8.0).sum();
+    weights as u64 + SMALL
+}
+
+/// The most guesses of a block of the drafter `h`.
+pub(crate) fn guesses(h: &ModelDesc) -> usize {
+    front(h).map_or(0, |(block, _, first, _)| block - first)
+}
+
+/// The bytes a guessing row of the drafter `h` takes beside its logits: its choice among pairs (`BlockRun::room`).
+pub(super) fn row_bytes(h: &ModelDesc) -> usize {
+    front(h).and_then(|f| f.3).map_or(0, |p| 4 * (2 * TOPK + p.pick.top))
+}
+
+/// The drafter in `dir` lowered for the model described by `kinds` and lowered to `low`. Refused in words where the engine does not draft with it there.
+pub(crate) fn lowered_in(dir: &std::path::Path, kinds: &crate::runtime::describe::Described, low: &ModelDesc) -> Result<ModelDesc> {
+    let target = crate::runtime::drafter::Target { hidden: low.hidden, vocab: kinds.desc.vocab, layers: low.layers.len() };
+    lower(&crate::runtime::drafter::drafter_in(dir, target)?, low)
+}
+
+/// Each matrix of the drafter `x` in `dir` that a load packs at the lossy `level`, by its tensor's name (`load_part`): all its products' but those held as saved.
+#[cfg(feature = "dev")]
+pub(crate) fn packed_at(
+    dir: &std::path::Path,
+    x: &Drafter,
+    model: &crate::runtime::describe::Described,
+    level: super::Layout,
+) -> Result<std::collections::BTreeMap<String, super::Layout>> {
+    let h = lower(x, &super::lower::dense(model, Vec::new(), usize::MAX)?)?;
+    let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+    let rows_of = |n: &str| ck.get(n).map(|(_, t)| t.shape[0] as usize);
+    let packed = (0..h.mats.len()).filter(|&k| !super::held_as_saved(&h, k, &rows_of));
+    Ok(packed.flat_map(|k| h.mats[k].members.iter().map(|n| (n.clone(), level))).collect())
+}
+
+/// A block drafter's kernels, and the room its choice among pairs takes: each guessing row's `TOPK` largest logits and their tokens, and its candidates' scores.
+pub(super) struct BlockRun {
+    pub kern: KernBlockDraft,
+    cand: Buf,
+    val: Buf,
+    scores: Buf,
+    /// A check's planted fault in the choice among pairs (`Astray`).
+    pub astray: std::cell::Cell<Option<Astray>>,
+}
+
+/// A fault planted in a block's choice among pairs, which its check is to name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(feature = "dev"), allow(dead_code))]
+pub(super) enum Astray {
+    /// Each row's best token is left out of its candidates, and the one after its last is in.
+    Candidates,
+    /// Each candidate is scored after the token before it by the wrong table of the two.
+    Scores,
+}
+
+impl BlockRun {
+    /// For the drafter `h`; None for a head of another form.
+    pub(super) fn new(dev: &Dev, h: &ModelDesc) -> Result<Option<BlockRun>> {
+        let Some((block, _, first, _)) = front(h) else { return Ok(None) };
+        let [cand, val, scores] = Self::room(h, block - first)?;
+        Ok(Some(BlockRun { kern: KernBlockDraft::load(dev)?, cand, val, scores, astray: Default::default() }))
+    }
+
+    /// The room of a choice among pairs for `rows` guessing rows of the drafter `h`: their candidates, those's logits, and their scores. None for a drafter that makes no such choice.
+    fn room(h: &ModelDesc, rows: usize) -> Result<[Buf; 3]> {
+        let Some(pairs) = front(h).and_then(|f| f.3) else { return Ok([(); 3].map(|()| Buf::none())) };
+        let of = |n: usize| Buf::zeroed(4 * (rows * n).max(1));
+        Ok([of(TOPK)?, of(TOPK)?, of(pairs.pick.top)?])
+    }
+
+    /// The bytes of that room.
+    #[cfg(feature = "dev")]
+    pub(super) fn bytes(&self) -> usize {
+        self.cand.bytes + self.val.bytes + self.scores.bytes
+    }
+
+    /// The same, for a pass's blocks of several sequences, `rows` guessing rows in all.
+    pub(super) fn grow(&mut self, h: &ModelDesc, rows: usize) -> Result<()> {
+        [self.cand, self.val, self.scores] = Self::room(h, rows)?;
+        Ok(())
+    }
+}
+
+/// How many of a row's best tokens are left out of its candidates: none, but by the planted fault.
+fn left_out(kb: &BlockRun) -> usize {
+    (kb.astray.get() == Some(Astray::Candidates)) as usize
+}
+
+/// What a check reads of a block's guesses: each row's logits, and the candidates and scores of each choice among pairs (none where the largest logit is it).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Seen {
+    pub logits: Vec<Vec<f32>>,
+    pub scores: Vec<Vec<(u32, f32)>>,
+}
+
+/// Whether the block drafter `h` guesses for every sequence of the scheduler's steps in one pass (`Dyn::follow_blocks`): each of its operations takes the rows of
+/// several blocks, a row's keys through its own sequence's table.
+pub(super) fn rides(h: &ModelDesc) -> bool {
+    front(h).is_some() && h.layers.iter().chain([&h.context]).flatten().all(|op| super::op_rides(op) || matches!(op, Op::BlockConv { .. }))
+}
+
+/// The rows of a pass of whole blocks of the drafter `h` where a step has `rows` rows: as many blocks as those hold, and one at least. 0 for a head of another form.
+///
+/// A block is never cut. Its rows read each other in both directions, so that a shorter one is an input the drafter was not trained on: a step that has rows for fewer guesses checks the
+/// first of them.
+pub(crate) fn pass_rows(h: &ModelDesc, rows: usize) -> usize {
+    front(h).map_or(0, |f| (rows / f.0.max(1)).max(1) * f.0)
+}
+
+impl Dyn {
+    /// The end of the places a block's rows may stand at: the context's, which the windows and the sequences' tables of blocks are made for, or before it the longest context the model takes, where
+    /// the rotary tables end.
+    fn blocks_end(&self) -> usize {
+        self.ctx.min(self.big.d.max_pos)
+    }
+
+    /// Whether a block of `each` rows may run after the first `n` tokens of the sequence in `slot`: all of it lies before `blocks_end`, and its places are taken where the keys are in pools. A block
+    /// is never cut, so that a sequence with no room for a whole one has no guess: the last tokens of a full context are the model's alone.
+    pub(super) fn block_fits(&mut self, slot: usize, n: usize, each: usize) -> Result<bool> {
+        let end = self.blocks_end();
+        let fits = n + each <= end;
+        #[cfg(feature = "dev")]
+        let fits = fits || self.blocks_past.get().1;
+        Ok(fits && crate::sched::ModelStep::grow(self, slot as i32, (n + each).min(end))?)
+    }
+
+    /// A block of `each` rows after `n` tokens is refused where it would pass `blocks_end`: whoever asked for it did not ask `block_fits`.
+    pub(super) fn block_within(&self, n: usize, each: usize) -> Result<()> {
+        if n + each > self.blocks_end() {
+            return err(format!("a block of {each} guesses' rows after {n} tokens, where the context ends at {}", self.blocks_end()));
+        }
+        #[cfg(feature = "dev")]
+        self.blocks_past.set((self.blocks_past.get().0.max(n + each), self.blocks_past.get().1));
+        Ok(())
+    }
+
+    /// The end of the furthest block that ran since this was asked last, and from now on whether blocks are asked for past their end too (`past`): the planted fault of the check that none is.
+    #[cfg(feature = "dev")]
+    pub(crate) fn furthest_block(&self, past: bool) -> usize {
+        self.blocks_past.replace((0, past)).0
+    }
+
+    /// The end of the furthest pass that checked a round's guesses (`Dyn::verify_rows`) since this was asked last.
+    #[cfg(feature = "dev")]
+    pub(crate) fn furthest_round(&self) -> usize {
+        self.rounds_to.replace(0)
+    }
+
+    /// Whether the engine's draft head guesses in blocks (`head::by_blocks`).
+    #[cfg(feature = "dev")]
+    pub(crate) fn guesses_by_blocks(&self) -> bool {
+        self.draft.as_ref().is_some_and(|dr| super::head::by_blocks(&dr.p.d))
+    }
+
+    /// The blocks of `each` rows in a pass of the drafter that follows several sequences: as many as its rows' slots and positions have room for, and their tables.
+    fn blocks_of_pass(&self, each: usize) -> usize {
+        let tables = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
+        let rows = self.follows.as_ref().map_or(0, |f| f.asked.bytes / 12).min(tables).min(self.chunk);
+        #[cfg(feature = "dev")]
+        let rows = self.blocks_held.map_or(rows, |most| rows.min(most));
+        rows / each.max(1)
+    }
+
+    /// No pass of a block draft model has more than `rows` rows from now on: a check's, which holds its guesses to those of each sequence alone where a pass's rows have the bits of their own.
+    #[cfg(feature = "dev")]
+    pub(crate) fn hold_block_passes(&mut self, rows: usize) {
+        self.blocks_held = Some(rows);
+    }
+
+    /// The same of this engine's drafter, for a check to say; None beside a head of another form.
+    #[cfg(feature = "dev")]
+    pub(crate) fn blocks_a_pass(&self) -> Option<usize> {
+        front(&self.draft.as_ref()?.p.d).map(|f| self.blocks_of_pass(f.0))
+    }
+
+    /// The tokens of the `rows` guessing rows of a pass of the drafter `dr` from its row `at` on, whose logits are its rows' from `out` on: each its candidate of the best score
+    /// after the token chosen before it, `last` before the first (`Pairs`), into `Part::tok`.
+    ///
+    /// # Safety
+    /// The pass's rows are in the drafter's slots, their logits in its room, and their work is queued on the engine's stream.
+    unsafe fn block_pairs(&self, dr: &Draft, p: &Pairs, last: u32, (at, out, rows): (usize, usize, usize)) -> Result<()> {
+        let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
+        let (Some(super::Mat::Dense(before, ..)), Some(super::Mat::Dense(after, ..))) = (dr.p.mats.get(p.before), dr.p.mats.get(p.after)) else {
+            return err(format!("{WHAT}: its tables of pairs are not held as they are"));
+        };
+        let (s, h) = (self.dev.stream, dr.p.slot(Slot::In) + (out * p.pick.rank * 2) as u64);
+        let (cand, val) = (kb.cand.ptr + (4 * out * TOPK) as u64, kb.val.ptr + (4 * out * TOPK) as u64);
+        self.kern.topk_rows(s, dr.p.logits.at(out, rows)?, dr.p.d.vocab as i32, rows as u32, cand, val)?;
+        self.lin(&dr.p.mats[p.hidden], dr.p.slot(Slot::H) + (at * dr.p.d.hidden * 2) as u64, rows, h)?;
+        let (skip, wrong) = (4 * left_out(kb) as u64, kb.astray.get() == Some(Astray::Scores));
+        let tables = if wrong { (after.ptr, before.ptr, p.vocab) } else { (before.ptr, after.ptr, p.vocab) };
+        kb.kern.pairs(
+            s,
+            &p.pick,
+            (cand + skip, val + skip),
+            h,
+            tables,
+            last,
+            rows,
+            (dr.p.tok.ptr + 4 * out as u64, kb.scores.ptr + (4 * out * p.pick.top) as u64),
+        )
+    }
+
+    /// A block drafter's work after a step (`Dyn::follow_rows`): the context of the rows the model kept, `rows` (each its row at `from`, its slot and its position, a sequence's in
+    /// order), then a whole block for each sequence of `asks` (its place in `seqs` and its guesses), as many in a pass as it holds (`pass_rows`). The guesses of each of `seqs`.
+    ///
+    /// Each block's rows read their sequence's context and each other, every one through its own table, as rows that decode do: a sequence's guesses are the same whatever
+    /// blocks are beside its own.
+    ///
+    /// # Safety
+    /// `from` holds the rows' states, [the drafter's width of `Slot::Hid`] a row, on the GPU; every sequence that asks has blocks for its block's positions (`ModelStep::grow`).
+    pub(super) unsafe fn follow_blocks(
+        &mut self,
+        dr: &Draft,
+        seqs: &[crate::sched::Followed],
+        asks: &[(usize, usize)],
+        rows: &[(usize, usize, usize)],
+        from: u64,
+    ) -> Result<Vec<Vec<u32>>> {
+        let (each, noise, first, pairs) = front(&dr.p.d).ok_or_else(|| Error("a block's guesses of a head of another form".into()))?;
+        let (n, s, w) = (rows.len(), self.dev.stream, dr.p.d.width(Slot::Hid) * 2);
+        if n > self.chunk {
+            return err(format!("{WHAT}: a context of {n} rows, where a pass holds {}", self.chunk));
+        }
+        let runs = super::follow::runs_of(rows, |_| false);
+        let parts_of =
+            |e: &Dyn, runs: &[super::follow::Run]| runs.iter().map(|&(slot, row0, start, rows)| e.part_of(slot, row0, rows, start)).collect::<Result<Vec<_>>>();
+        let context = parts_of(self, &runs)?;
+        self.dev.sync()?;
+        let no_tables = || Error(format!("{WHAT} that follows several sequences, whose keys are not in pools"));
+        let rt = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).ok_or_else(no_tables)?;
+        // (as many whole runs of the first as there are tables for their rows: their keys in one launch)
+        let mut tabled = (0, 0);
+        for r in runs.iter().take_while(|r| r.3 <= rt.rows) {
+            if tabled.0 + r.3 > rt.rows {
+                break;
+            }
+            tabled = (tabled.0 + r.3, tabled.1 + 1);
+        }
+        let slots: Vec<i32> = rows[..tabled.0].iter().map(|r| r.1 as i32).collect();
+        rt.write(&rows.iter().map(|r| r.2 as i32).collect::<Vec<i32>>(), &slots, &[])?;
+        let (pp, ps) = (rt.pos_at(), rt.slot_at());
+        #[cfg(feature = "dev")]
+        let astray = self.follows.as_ref().is_some_and(|f| f.astray.get());
+        #[cfg(not(feature = "dev"))]
+        let astray = false;
+        let f = self.follows.as_ref().ok_or_else(|| Error("a step followed by a head with no room for it".into()))?;
+        let per = self.blocks_of_pass(each);
+        if per == 0 {
+            return err(format!("{WHAT}: a pass without room for a block of {each} rows"));
+        }
+        f.waited(0);
+        // (the rows not kept leave gaps: the runs between them copied one after another)
+        let mut i = 0;
+        while i < n {
+            let k = (i..n).take_while(|&j| rows[j].0 == rows[i].0 + j - i).count();
+            super::copy_d2d_async(dr.p.slot(Slot::Hid) + (i * w) as u64, from + (rows[i].0 * w) as u64, k * w, s)?;
+            i += k;
+        }
+        self.parts = context;
+        // (a check that holds the blocks' passes to rows with their own bits: so are the context's, all in this one pass)
+        #[cfg(feature = "dev")]
+        let own = self.exact_pass.replace(self.exact_pass.get() || self.blocks_held.is_some());
+        let r = self.context_pass(dr, n, tabled, (ps, pp));
+        #[cfg(feature = "dev")]
+        self.exact_pass.set(own);
+        self.parts.clear();
+        r?;
+        let mut out = vec![Vec::new(); seqs.len()];
+        if asks.is_empty() {
+            self.gap_end()?;
+            self.dev.sync()?;
+            return Ok(out);
+        }
+        for (pass, some) in asks.chunks(per).enumerate() {
+            // the blocks: each row's slot, its position, and its last key, the block's end
+            let (mut toks, mut meta, mut guessing) = (Vec::new(), vec![Vec::new(); 3], Vec::new());
+            let mut blocks: Vec<super::follow::Run> = Vec::new();
+            for (j, &(i, k)) in some.iter().enumerate() {
+                let q = &seqs[i];
+                // (a check's planted fault: behind the context of the sequence of the block after it, where that one's own block lies, so that no key of a context is written over)
+                let of = if astray { &seqs[asks[(pass * per + j + 1) % asks.len()].0] } else { q };
+                let (slot, at) = (of.slot as usize, of.pos + of.next.len());
+                let last = *q.next.last().ok_or_else(|| Error(format!("{WHAT}: a block after no token")))?;
+                if k == 0 || first + k > each {
+                    return err(format!("{WHAT}: {k} guesses asked of a block of {each} rows"));
+                }
+                self.block_within(at, each)?;
+                toks.extend(std::iter::once(last).chain(std::iter::repeat_n(noise, each - 1)));
+                for r in 0..each {
+                    blocks.push((slot, j * each + r, at + r, 1));
+                    [slot, at + r, at + each - 1].iter().zip(&mut meta).for_each(|(&x, m)| m.push(x as i32));
+                }
+                guessing.extend((0..k).map(|g| j * each + first + g));
+            }
+            let (nb, asked) = (toks.len(), guessing.len());
+            if 4 * asked > dr.p.tok.bytes {
+                return err(format!("{WHAT}: {asked} guesses of a pass, where there is room for {}", dr.p.tok.bytes / 4));
+            }
+            if pass > 0 {
+                // (the tokens and the rows' tables are written where the pass before read its own)
+                self.dev.sync()?;
+            }
+            let f = self.follows.as_ref().ok_or_else(|| Error("a step followed by a head with no room for it".into()))?;
+            f.asked.write(0, &meta.concat())?;
+            let (bs, bp, bl) = (f.asked.ptr, f.asked.ptr + 4 * nb as u64, f.asked.ptr + 8 * nb as u64);
+            (self.parts, self.guess_rows) = (parts_of(self, &blocks)?, guessing);
+            self.lead.set(nb);
+            self.both.set(true);
+            // (a row in order reads keys from a window before its own position on, up to a block before the last key's)
+            let r = self.embed(&toks).and_then(|()| self.row_tables_of(bs, bl, nb, each)).and_then(|()| self.forward(&dr.p, nb, (bp, bl), asked));
+            self.both.set(false);
+            self.lead.set(0);
+            self.parts.clear();
+            self.guess_rows.clear();
+            r?;
+            if let Some(p) = pairs {
+                // (the guessing rows are the pass's last now, each sequence's after those of the one before it: `logits_pass`)
+                let mut at = 0;
+                for &(i, k) in some {
+                    self.block_pairs(dr, &p, seqs[i].next[seqs[i].next.len() - 1], (nb - asked + at, at, k))?;
+                    at += k;
+                }
+            }
+            self.mark("draft head: the blocks' tokens")?;
+            self.dev.sync()?;
+            let mut tok = vec![0i32; asked];
+            dr.p.tok.read(0, &mut tok)?;
+            let mut tok = tok.into_iter().map(|t| t as u32);
+            for &(i, k) in some {
+                out[i] = tok.by_ref().take(k).collect();
+            }
+        }
+        if let Some(f) = &self.follows {
+            f.wait(1);
+        }
+        match out.iter().flatten().find(|&&t| t as usize >= dr.p.d.vocab) {
+            Some(t) => err(format!("{WHAT}: a guess of token {t}, past the vocabulary of {}", dr.p.d.vocab)),
+            None => Ok(out),
+        }
+    }
+
+    /// The operations of the drafter `dr` on the context's `n` rows in its Hid, the pass's parts: every row's keys and values into each of its layers' windows.
+    ///
+    /// # Safety
+    /// As `follow_blocks`; `slots` and `pos` are the rows' on the GPU.
+    unsafe fn context_pass(&self, dr: &Draft, n: usize, tabled: (usize, usize), (slots, pos): (u64, u64)) -> Result<()> {
+        if tabled.0 > 0 {
+            self.row_tables_of(slots, pos, tabled.0, 0)?;
+        }
+        for (i, op) in dr.p.d.context.iter().enumerate() {
+            match op {
+                Op::Attn(a) => self.attn_keys(&dr.p, a, tabled, pos)?,
+                _ => self.op(&dr.p, 0, i, op, n, (pos, pos))?,
+            }
+        }
+        self.mark("draft head: the context's keys")
+    }
+
+    /// The candidates of each of the last pass's first `rows` guessing rows with their scores; of a drafter that takes its largest logit, every token with its own.
+    fn block_scores(&self, dr: &Draft, rows: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+        let Some(p) = front(&dr.p.d).and_then(|f| f.3) else {
+            return (0..rows)
+                .map(|j| {
+                    let mut w = vec![0f32; dr.p.d.vocab];
+                    dr.p.logits.read(j, &mut w)?;
+                    Ok(w.into_iter().enumerate().map(|(t, x)| (t as u32, x)).collect())
+                })
+                .collect();
+        };
+        let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
+        let (mut cand, mut scores) = (vec![0i32; rows * TOPK], vec![0f32; rows * p.pick.top]);
+        kb.cand.read(0, &mut cand)?;
+        kb.scores.read(0, &mut scores)?;
+        let skip = left_out(kb);
+        let row = |j: usize| cand[j * TOPK + skip..].iter().map(|&c| c as u32).zip(scores[j * p.pick.top..][..p.pick.top].iter().copied()).collect();
+        Ok((0..rows).map(row).collect())
+    }
+
+    /// `block_scores` of the first `rows` guesses of the last pass that followed a step, for a check.
+    #[cfg(feature = "dev")]
+    pub(crate) fn guess_scores(&self, rows: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+        let dr = self.draft.as_ref().ok_or_else(|| Error("the scores of no draft head".into()))?;
+        self.block_scores(dr, rows)
+    }
+
+    /// The first `k` guesses of the block drafter `dr` after `last`, the token after the cache's `self.n`: one pass of the block, its rows reading the context
+    /// before them and each other (`Dyn::both`; a causal layer's in order), then its tokens' choice. With `seen`, what a check reads of them.
+    pub(super) fn flash_drafts(&self, dr: &Draft, last: u32, k: usize, seen: Option<&mut Seen>) -> Result<Vec<u32>> {
+        let (block, noise, first, pairs) = front(&dr.p.d).ok_or_else(|| Error("a block's guesses of a head of another form".into()))?;
+        let (n0, s, vocab, rows) = (self.n, self.dev.stream, dr.p.d.vocab, block - first);
+        let k = k.min(rows);
+        if 2 * block > self.chunk {
+            return err(format!("{WHAT}: a block of {block} tokens, where a pass holds {} rows: twice the block at least", self.chunk));
+        }
+        let toks: Vec<u32> = std::iter::once(last).chain(std::iter::repeat_n(noise, block - 1)).collect();
+        // (each row's position, then each row's last key: the block's end)
+        let at: Vec<i32> = (n0..n0 + block).chain(std::iter::repeat_n(n0 + block - 1, block)).map(|x| x as i32).collect();
+        self.dev.sync()?;
+        self.pos.write(0, &at)?;
+        self.start.set(n0);
+        // SAFETY: live buffers of the engine, sized for a chunk, which holds the block twice; the drafter's slots are its own; the stream is synchronized below.
+        unsafe {
+            self.embed(&toks)?;
+            self.both.set(true);
+            let r = self.forward(&dr.p, block, (self.pos.ptr, self.pos.ptr + 4 * block as u64), rows);
+            self.both.set(false);
+            r?;
+            if let Some(p) = pairs {
+                self.block_pairs(dr, &p, last, (first, 0, rows))?;
+            }
+            copy_d2h_async(self.host.ptr, dr.p.tok.ptr, 4 * rows, s)?;
+        }
+        self.mark("draft head: the block's tokens")?;
+        self.gap_end()?;
+        self.dev.sync()?;
+        // SAFETY: the pinned host buffer holds the block's tokens just copied (synchronized).
+        let out: Vec<u32> = unsafe { std::slice::from_raw_parts(self.host.ptr as *const i32, rows) }.iter().map(|&t| t as u32).collect();
+        if let Some(t) = out.iter().find(|&&t| t as usize >= vocab) {
+            return err(format!("{WHAT}: a guess of token {t}, past the vocabulary of {vocab}"));
+        }
+        if let Some(seen) = seen {
+            for j in 0..rows {
+                let mut w = vec![0f32; vocab];
+                dr.p.logits.read(j, &mut w)?;
+                seen.logits.push(w);
+            }
+            if pairs.is_some() {
+                seen.scores = self.block_scores(dr, rows)?;
+            }
+        }
+        Ok(out[..k].to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Op, EXACT_ROWS, VERIFY_ROWS};
+
+    /// A release's model by the dense lowering, from its config and nothing else.
+    fn lowered(name: &str) -> (crate::runtime::describe::Described, super::ModelDesc) {
+        let at = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/headers/{name}.json"));
+        let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(at).unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
+        let d = super::super::lower::dense(&kinds, Vec::new(), 1 << 17).unwrap();
+        (kinds, d)
+    }
+
+    /// A drafter's block of 16 is checked in one pass of 16 rows beside attentions and plain feed-forwards; beside experts, whose kernels for few rows take
+    /// eight, in passes of 8. What a plan keeps for it holds its matrices at the level, and more for longer passes.
+    #[test]
+    fn a_block_is_checked_in_one_pass_and_planned_for() {
+        let (kinds, big) = lowered("Muse-Glimmer-30B");
+        let c = crate::runtime::config::ModelConfig::from_value(&crate::runtime::drafter::assistant_config()).unwrap();
+        let target = crate::runtime::drafter::Target { hidden: big.hidden, vocab: kinds.desc.vocab, layers: big.layers.len() };
+        let h = super::lower(&crate::runtime::drafter::describe_drafter(&c, target, None).unwrap(), &big).unwrap();
+        assert_eq!((super::checked_rows(&big, &h), EXACT_ROWS), (16, 16));
+        let experts = lowered("Mellum2.1-12B-A2.5B-Instruct").1;
+        assert!(experts.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_))));
+        assert_eq!((super::checked_rows(&experts, &h), VERIFY_ROWS), (8, 8));
+        // (a head of another form)
+        assert_eq!(super::checked_rows(&big, &big), 8);
+        // (the release's file: 5,111,970,304 bytes of 16-bit weights)
+        let at = |chunk: usize, bits: f64| super::planned(&h, 32_768, chunk, bits);
+        let (four, sixteen) = (5_111_970_304 * 453 / 1600, 5_111_970_304);
+        assert!((four..four + (1 << 30)).contains(&at(2048, 4.53)), "{}", at(2048, 4.53));
+        assert!(at(2048, 16.0) - at(2048, 4.53) > (sixteen - four) * 99 / 100);
+        assert!(at(2048, 4.53) > at(512, 4.53));
+        assert_eq!(super::planned(&big, 32_768, 2048, 4.53), 0);
+    }
+
+    /// Every release's config the dense lowering takes, a tap after each of its layers: the residual there holds what the layer's two blocks and all before
+    /// them wrote, whether the layer adds its last output itself or leaves it to the next one's first operation, and nothing of a later block.
+    #[test]
+    fn a_tap_reads_the_residual_after_its_layer() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers");
+        // (the releases whose layers add their last output themselves, and those whose next layer does)
+        let (mut themselves, mut the_next) = (Vec::new(), Vec::new());
+        for f in std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "json")) {
+            let name = f.file_stem().unwrap().to_string_lossy().into_owned();
+            let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            let Some(c) = h["config"].as_str().and_then(|c| serde_json::from_str(c).ok()) else { continue };
+            let Ok(kinds) = crate::runtime::describe::describe(&c) else { continue };
+            let Ok(mut d) = super::super::lower::dense(&kinds, Vec::new(), 4096) else { continue };
+            let layers = d.layers.len();
+            if kinds.desc.blocks.len() != 2 * layers || super::taps(&mut d, &(0..layers).collect::<Vec<_>>()).is_err() {
+                continue;
+            }
+            let (mut added, mut taps) = (0, 0);
+            for (l, op) in d.layers.iter().enumerate().flat_map(|(l, ops)| ops.iter().map(move |op| (l, op))) {
+                match op {
+                    Op::NormAdd { .. } | Op::AddNorm { .. } | Op::Add { .. } | Op::GatedResidual { .. } => added += 1,
+                    Op::Tap { at, of } => {
+                        assert_eq!((*at, *of, added), (taps, layers, 2 * (taps + 1)), "{name}");
+                        if *at == 0 {
+                            [&mut themselves, &mut the_next][l.min(1)].push(name.clone());
+                        }
+                        taps += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(taps, layers, "{name}");
+        }
+        assert!(!themselves.is_empty(), "no release's layer adds its last output itself: {the_next:?}");
+        assert!(the_next.iter().any(|s| s == "Muse-Glimmer-30B"), "{the_next:?}, and by themselves {themselves:?}");
+    }
+}

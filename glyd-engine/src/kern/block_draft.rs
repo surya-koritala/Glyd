@@ -1,0 +1,76 @@
+//! A block draft model's own kernels (kernels/block_draft.cu) with typed launches: the convolutions over a drafted block's rows and the choice of its tokens
+//! among pairs (`kinds::DFlash`).
+
+use crate::dev::Dev;
+use crate::ffi::{err, Result, Stream};
+use crate::launch;
+use crate::runtime::kinds::{BlockConv, PairPick};
+
+/// The kernels of a block draft model with typed launches.
+pub struct KernBlockDraft {
+    conv: crate::kt::bd_conv,
+    pairs: crate::kt::bd_pairs,
+}
+
+/// Why the kernels do not run a convolution of the form `c` over rows `d` wide, where they do not.
+pub fn conv_refused(c: &BlockConv, d: usize) -> Option<String> {
+    let fits = c.taps > 0 && c.group > 0 && c.group.is_multiple_of(8) && d.is_multiple_of(c.group);
+    (!fits).then(|| {
+        format!("a convolution of {} taps in groups of {} over rows {d} wide: groups of a multiple of 8 channels that divide the row", c.taps, c.group)
+    })
+}
+
+/// Why the kernels do not choose among pairs of the form `p`, where they do not.
+pub fn pairs_refused(p: &PairPick) -> Option<String> {
+    let fits = (1..=crate::kern::TOPK).contains(&p.top) && (1..=1024).contains(&p.rank);
+    (!fits).then(|| format!("a choice among {} candidates at rank {}: 1 to {} candidates and a rank of 1 to 1,024", p.top, p.rank, crate::kern::TOPK))
+}
+
+impl KernBlockDraft {
+    pub fn load(dev: &Dev) -> Result<KernBlockDraft> {
+        Ok(KernBlockDraft { conv: dev.typed()?, pairs: dev.typed()? })
+    }
+
+    /// Side `side` (0 before the body, 1 after it) of the convolutions `c` over the `n` rows x [n, d], blocks of `block` rows, into y (another buffer): `base` bf16
+    /// [2, taps, d], `w` bf16 [n, 2 taps d / group] the rows' own weights.
+    ///
+    /// # Safety
+    /// Live device buffers of the sizes said, x, `base` and y at multiples of 16 bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn conv(&self, s: Stream, c: &BlockConv, side: usize, (x, w, base): (u64, u64, u64), y: u64, n: usize, d: usize, block: usize) -> Result<()> {
+        if let Some(why) = conv_refused(c, d) {
+            return err(why);
+        }
+        if n == 0 || block == 0 || side > 1 || x == y {
+            return err(format!("side {side} of a block's convolutions over {n} rows of blocks of {block}, not in place"));
+        }
+        let grid = [d.div_ceil(2048) as u32, n as u32, 1];
+        launch!(self.conv, grid, [256, 1, 1], s; x, w, base, y, d as i32, c.taps as i32, c.group as i32, side as i32, block as i32)
+    }
+
+    /// The tokens of a block's `rows` rows after the token `last`, chosen one after another by `p`'s scores: each row's `TOPK` largest logits and their tokens
+    /// (`Kern::topk_rows`'s `cand` int32 and `val` f32, of which the first `p.top` are candidates), `h` bf16 [rows, rank] the rows' states projected, `before`
+    /// and `after` bf16 [vocab, rank]; `out` int32 [rows]; `scores` f32 [rows, top], or 0: not kept.
+    ///
+    /// # Safety
+    /// Live device buffers of the sizes said; every candidate below `vocab`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn pairs(
+        &self,
+        s: Stream,
+        p: &PairPick,
+        (cand, val): (u64, u64),
+        h: u64,
+        (before, after, vocab): (u64, u64, usize),
+        last: u32,
+        rows: usize,
+        (out, scores): (u64, u64),
+    ) -> Result<()> {
+        if let Some(why) = pairs_refused(p) {
+            return err(why);
+        }
+        let threads = p.rank.div_ceil(32) as u32 * 32;
+        let (cs, rank, top) = (crate::kern::TOPK as i32, p.rank as i32, p.top as i32);
+        launch!(self.pairs, [1, 1, 1], [threads.max(p.top.div_ceil(32) as u32 * 32), 1, 1], s; cand, val, cs, h, before, after, vocab as i32, rank, top, last as i32, rows as i32, out, scores)
+    }
+}

@@ -35,7 +35,8 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   (4 if not given) is how many requests run at once: 1 to 64 for a model on one GPU, as many as the GPU's memory holds (the server says how many); a model
   over several GPUs (in stages, or every layer across them) as many as every GPU holds beside its part of the model; a model with an operation that takes
   one sequence runs one request at a time (the others wait in order). A model's own draft model (Gemma 4's) guesses for up to
-  16 users at once: a server of more does not load it and says so at its start.
+  16 users at once: a server of more does not load it and says so at its start. A block draft model (DFlash and DFlash 2, `--draft DIR`), which guesses a whole
+  block in one pass, guesses for every user of a server on one GPU whose model has no recurrent states; beside any other it guesses for one user at a time.
 - The keys and values are in bf16 pages, or in the lossless 12-bit pages where `GLYD_KV=lossless` asks for them (where the model's attention has heads of 128, 256 or 512 channels or is a latent attention, and no draft model runs beside it) and the plan finds that
   they reserve no more than bf16 pages for the context and users asked: both formats are lossless, so the plan never takes a lower level for the 12-bit pages. The plan chooses and the loader
   follows it. The start's `Plan:` line says which (`keys and values in bf16` / `in 12-bit pages`) and `fit --json` has it as `kv_format` (`bf16` or `12-bit`); `/v1/glyd/info`'s `precision.kv` says what was loaded.

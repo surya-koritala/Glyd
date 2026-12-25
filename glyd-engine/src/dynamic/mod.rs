@@ -5,6 +5,7 @@
 pub mod adapters;
 pub mod alice;
 pub mod attn;
+pub mod block;
 mod comp;
 pub mod deepseek_v4;
 mod draft_model;
@@ -15,9 +16,9 @@ pub(crate) mod entry;
 pub mod ernie;
 pub mod experts;
 mod follow;
-pub(crate) use follow::never_follows;
 #[cfg(feature = "dev")]
 pub use follow::speed as follow_speed;
+pub(crate) use follow::{follows_in, never_follows};
 /// Whether a draft model can follow every sequence of a server's steps, as one with no keys of its own can.
 pub(crate) use head::reads_rings as follows_rings;
 pub mod fuse;
@@ -63,6 +64,8 @@ pub use rows::size_by_free_memory;
 pub(crate) use rows::Hold;
 #[cfg(test)]
 pub(crate) use rows::BATCH_PREFILL_ASKED;
+#[cfg(all(test, feature = "dev"))]
+pub(crate) use rows::BLOCK_ROWS;
 pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{
     free_sized, guess_rows, layer_rooms, marks_kept, one_sequence_op, stage_holds, twelve_bit_rings, unplanned, HeadRoom, SeqRoom, StepRoom,
@@ -235,6 +238,16 @@ pub enum Op {
     Tap {
         at: usize,
         of: usize,
+    },
+    /// One side of a block draft model's convolutions (`kinds::BlockConv`; kernels/block_draft.cu): y = the sum over the taps of x's rows, this one and those before
+    /// it in the block of `block` rows, each times the small tensor `base` plus the row's own weights (Cp, one product for both sides); y another slot.
+    BlockConv {
+        conv: crate::runtime::kinds::BlockConv,
+        side: usize,
+        base: usize,
+        block: usize,
+        x: Slot,
+        y: Slot,
     },
     /// The RMS norm kind (`Norm` with `NormKind::Rms`): y = bf16(rmsnorm(x) w) with its `eps`, the weight `w` where `weight` says (`NormW`; a weightless norm's is ones).
     RmsNorm {
@@ -763,6 +776,21 @@ pub enum MtpFront {
     /// `Op::Tap`); after the head's LM head, each draft's logits plus the Markov head's (`markov`: matrices [vocab, rank], the embedding of the token before it
     /// looked up in the first, its product by the second), one draft after another.
     Block { block: usize, noise: u32, markov: (usize, usize), rank: usize },
+    /// `kinds::DFlash`'s block of `block` tokens (the last token the model chose, then `noise` tokens) of a draft model of its own checkpoint (src/dynamic/block.rs):
+    /// each token's embedding row is the residual, and the rows read each other. `fill`: each noise token's row guesses the token of its own place, the last token's
+    /// row none; else each row guesses the token after its own. `pairs`: the guesses chosen among pairs of candidates; None: each row's largest logit.
+    Flash { block: usize, noise: u32, fill: bool, pairs: Option<Pairs> },
+}
+
+/// A block draft model's choice among pairs (`kinds::PairPick`) as its description names it: the product of a row's state (`hidden`: [rank, hidden]), the tables
+/// of the token before and of a candidate (`before`, `after`: [vocab, rank], read by row and held as saved), over the drafter's `vocab` tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pairs {
+    pub pick: crate::runtime::kinds::PairPick,
+    pub vocab: usize,
+    pub hidden: usize,
+    pub before: usize,
+    pub after: usize,
 }
 
 /// A mixture of experts (the part's block `block`): the router reads H, the experts and the shared expert `x` (H; the release's FP8-rounded H, Hq; a latent
@@ -1219,6 +1247,7 @@ impl Op {
             Op::MtpIn { front: MtpFront::Streams { embed, hidden }, .. } => vec![embed, hidden],
             Op::MtpIn { front: MtpFront::Joined { eh, .. }, .. } => vec![eh],
             Op::MtpIn { front: MtpFront::Block { markov: (e, h), .. }, .. } => vec![e, h],
+            Op::MtpIn { front: MtpFront::Flash { pairs: Some(p), .. }, .. } => vec![p.hidden, p.before, p.after],
             Op::StreamsPre { mix: StreamsMix::Gated { down, up, inject }, .. } => vec![down, up, inject],
             Op::StreamsHead { mix: HeadMix::Gated { down, up }, .. } => vec![down, up],
             Op::NgramRows(x) => vec![x.table],
@@ -1486,6 +1515,8 @@ pub(crate) fn held_as_saved(d: &ModelDesc, k: usize, rows_of: &dyn Fn(&str) -> O
     !it.cols.is_multiple_of(16)
         || if padded { !it.rows.is_multiple_of(64) } else { it.members.iter().any(|m| rows_of(m).is_some_and(|r| r == 0 || !r.is_multiple_of(64))) }
         || d.layers.iter().flatten().any(|op| matches!(op, Op::NgramRows(x) if x.table == k))
+        // (a block draft model's tables of pairs, read by row)
+        || matches!(d.first, Op::MtpIn { front: MtpFront::Flash { pairs: Some(p), .. }, .. } if [p.before, p.after].contains(&k))
 }
 
 /// The small tensors whose operations take them released in FP8 with fp32 block scales (`Part::scales`): a latent attention's kv_b_proj and its indexer's
@@ -1574,6 +1605,8 @@ fn read_at_least(d: &ModelDesc) -> Vec<(usize, usize)> {
                 Op::ShortConv { w, d, taps, .. } => v.push((w, d * taps)),
                 Op::ConvRes { w, d, taps, .. } | Op::ConvDyn { w, d, taps, .. } => v.push((w, d * taps)),
                 Op::HeadClip { w: Some(w), heads, dim, .. } => v.push((w, heads * dim)),
+                // (a block draft model's convolutions: a weight a tap and a value of the state, both sides' in one tensor)
+                Op::BlockConv { conv, base, .. } => v.push((base, 2 * conv.taps * d.hidden)),
                 // (a latent attention's queries' scale by position, a value a head; its indexer's, a value an index head, and the weight and bias of the
                 // norm its queries read the layer's input through, as wide as the model)
                 Op::Mla(ref a) => {
@@ -2380,6 +2413,8 @@ pub struct Dyn {
     kmoe: crate::moe::MoeKern,
     /// The residual rules' kernels, a block's mixing weights of the streams (fp32 [chunk, 24]) and the split mixing projection's partial sums (`residual::part_words`).
     kres: residual::KernRes,
+    /// A block draft model's kernels and its choices' room (src/dynamic/block.rs), where the engine drafts with one.
+    kblock: Option<block::BlockRun>,
     hcp: Buf,
     hc_part: Buf,
     /// The mixture-of-experts kind's: the pairs' rows of experts whose outputs are normed (int32 [chunk, 32]); where a block is hash-routed, the pass's tokens
@@ -2415,6 +2450,8 @@ pub struct Dyn {
     /// A verify pass's room (made at the first one), whether a pass is one, and the last chunk's (start, rows) where it was one (`rewind` goes back in it).
     verify: Option<Verify>,
     verifying: std::cell::Cell<bool>,
+    /// The most rows a verify pass of this engine takes: `VERIFY_ROWS`, or a block draft model's guesses and the token before them (`block::checked_rows`).
+    checked: usize,
     /// A block draft head's pass (`MtpFront::Block`, DSpark's): its rows see each other's keys (the compressed attention's window to the pass's last row).
     ahead: std::cell::Cell<bool>,
     /// Where Some: a draft head's experts of each of its blocks of experts in the pass being made (its layer, [rows, k]), as `trace_block` keeps them.
@@ -2486,9 +2523,21 @@ pub struct Dyn {
     /// tile at every row count), so that an input's rows are the same bits alone or in a pass beside others; the tile's workspace, made the first time
     /// where the engine's own is smaller and the mode is off (`exact_ws`).
     pub(crate) exact_pass: std::cell::Cell<bool>,
+    /// The products of packed matrices are made in another order of their sums (`Dyn::round_otherwise`): a check's.
+    #[cfg(feature = "dev")]
+    other_order: std::cell::Cell<bool>,
     exact_ws: std::cell::OnceCell<Option<Buf>>,
     /// The most rows that decode of a pass that is one of few rows (`Dyn::few_rows_most`), found at the first ask.
     exact_most: std::cell::OnceCell<usize>,
+    /// A check's: the most rows of a pass of a block draft model from now on (`Dyn::hold_block_passes`).
+    #[cfg(feature = "dev")]
+    blocks_held: Option<usize>,
+    /// A check's: the end of the furthest block of guesses that ran, and whether blocks are asked for past the end of their places too (`Dyn::furthest_block`).
+    #[cfg(feature = "dev")]
+    blocks_past: std::cell::Cell<(usize, bool)>,
+    /// A check's: the end of the furthest pass of a round of guesses (`Dyn::furthest_round`).
+    #[cfg(feature = "dev")]
+    rounds_to: std::cell::Cell<usize>,
     /// A check's own most tokens of a pass that prompts share (`Dyn::ask_prompts_together`); 0: `sched::PROMPTS_TOGETHER`.
     together: usize,
     pmode: std::cell::Cell<pieces::Mode>,
@@ -2826,7 +2875,7 @@ fn handed_over(d: &ModelDesc) -> Vec<(Slot, usize)> {
     slots.into_iter().map(|s| (s, d.widths[s as usize])).filter(|&(_, w)| w > 0).collect()
 }
 
-/// The most rows a verify pass takes (`Dyn::verify_rows`): a product of up to 8 rows runs the kernel a one-row step's does (the library's one m-tile product; the
+/// The most rows a verify pass takes (`Dyn::verify_rows`) but one of a block draft model's guesses (`block::checked_rows`): a product of up to 8 rows runs the kernel a one-row step's does (the library's one m-tile product; the
 /// tiered layout's step kernel to 8 rows), so each row's sums are a step's. Checked bit for bit on linnet only; the range worker refuses verify on other levels.
 pub const VERIFY_ROWS: usize = 8;
 
@@ -2923,10 +2972,12 @@ fn layer_kind(ops: &[Op]) -> prof::Kind {
 }
 
 /// What `Dyn::rewind` needs of a verify pass: the per-sequence states as they were before it (`states`' sizes), each linear-attention layer's b, a rows then its
-/// convolution's input rows (Mix's whole rows) of the pass (VERIFY_ROWS rows of each; None for another kind of layer or another stage's); each n-gram layer's
+/// convolution's input rows (Mix's whole rows) of the pass (`rows` rows of each; None for another kind of layer or another stage's); each n-gram layer's
 /// convolution's input rows (its gated value normed, `ngram`); each compressor's two products of the pass's rows (fp32 [rows, 2 W]: its pooling's input, Cp's;
 /// by its first state, `comp`); the pass's tokens (the n-gram embedding's last tokens are of them).
 struct Verify {
+    /// The most rows of a pass it has room for (`Dyn::checked`).
+    rows: usize,
     snap: Vec<Buf>,
     keep: Vec<Option<Buf>>,
     /// Each Kimi delta attention layer's inputs of a verify pass's rows, for `rewind` (`kda_room`): the convolution's input rows, then the forget gate's
@@ -2945,21 +2996,21 @@ struct VerifySizes {
     comp: Vec<Option<usize>>,
 }
 
-/// Those of a stage of `d` that holds the layers `mine`.
-fn verify_sizes(d: &ModelDesc, mine: std::ops::Range<usize>) -> VerifySizes {
+/// Those of a stage of `d` that holds the layers `mine`, for passes of up to `rows` rows.
+fn verify_sizes(d: &ModelDesc, mine: std::ops::Range<usize>, rows: usize) -> VerifySizes {
     let of = |f: &dyn Fn(&[Op]) -> Option<usize>| d.layers.iter().enumerate().map(|(l, ops)| f(ops).filter(|_| mine.contains(&l))).collect::<Vec<_>>();
     let ba = d.width(Slot::Ba);
-    // (each of this stage's compressors: VERIFY_ROWS rows of its two products, fp32 [2 W] a row, W its windows' width)
+    // (each of this stage's compressors: `rows` rows of its two products, fp32 [2 W] a row, W its windows' width)
     let mut comp = vec![None; d.states.len()];
     for op in d.layers[mine.clone()].iter().flatten() {
         if let Op::Compress { d: w, overlap, state, .. } = *op {
-            comp[state] = Some(VERIFY_ROWS * 2 * (1 + overlap as usize) * w * 4);
+            comp[state] = Some(rows * 2 * (1 + overlap as usize) * w * 4);
         }
     }
     VerifySizes {
-        keep: of(&|ops| ops.iter().find_map(|op| if let Op::GdnConv { row, .. } = op { Some(VERIFY_ROWS * (ba + *row) * 2) } else { None })),
-        kda: of(&|ops| kda_room(ops).map(|(row, heads)| VERIFY_ROWS * (row + heads * 128 + heads) * 2)),
-        ngram: of(&|ops| ops.iter().any(|op| matches!(op, Op::NgramAdd(x) if x.conv.is_some())).then(|| VERIFY_ROWS * d.width(Slot::M) * 2)),
+        keep: of(&|ops| ops.iter().find_map(|op| if let Op::GdnConv { row, .. } = op { Some(rows * (ba + *row) * 2) } else { None })),
+        kda: of(&|ops| kda_room(ops).map(|(row, heads)| rows * (row + heads * 128 + heads) * 2)),
+        ngram: of(&|ops| ops.iter().any(|op| matches!(op, Op::NgramAdd(x) if x.conv.is_some())).then(|| rows * d.width(Slot::M) * 2)),
         comp,
     }
 }
@@ -2979,7 +3030,7 @@ pub(crate) fn guess_room(d: &ModelDesc) -> u64 {
     if d.states.is_empty() || unverifiable_op(d).is_some() {
         return 0;
     }
-    verify_sizes(d, 0..d.layers.len()).bytes(d) as u64
+    verify_sizes(d, 0..d.layers.len(), VERIFY_ROWS).bytes(d) as u64
 }
 
 /// The slots `Dyn::trace_ops` records after each operation: the blocks' input and output, the residual's streams and the mixers' and gated residuals' own.
@@ -3323,17 +3374,26 @@ impl Dyn {
             (None, None) => choose_layout(o.layout, dev.cc_pair(), dev.total_mem as u64, matrix_bytes, other).0,
         };
         let ch = o.chunk.max(1);
+        // (a draft head's guesses, no more than one pass checks)
+        let draft = draft.map(|x| match x.desc.first {
+            Op::MtpIn { .. } => DraftSpec { k: x.k.min(block::checked_rows(&d, &x.desc) - 1), ..x },
+            _ => x,
+        });
         let rows_out = draft.as_ref().map_or(1, |x| x.k + 1);
         if rows_out > ch {
             return err(format!("{} draft tokens a round: the chunk ({ch}) must hold them and the last token", rows_out - 1));
         }
         let mp = (o.ctx + o.chunk + 16).min(d.max_pos);
+        // (a block draft model's rotary tables after the model's: `block::shift_ropes`)
+        let flash = draft.as_ref().and_then(|x| block::front(&x.desc));
+        let drafters: &[Rope] = draft.as_ref().filter(|_| flash.is_some()).map_or(&[], |x| &x.desc.ropes);
         let ropes: Vec<(Buf, Buf)> = d
             .ropes
             .iter()
+            .chain(drafters)
             .enumerate()
             .map(|(k, r)| {
-                if let Some(own) = table(k, mp)? {
+                if let Some(own) = if k < d.ropes.len() { table(k, mp)? } else { None } {
                     return Ok(own);
                 }
                 let (c, s) = match (&r.scaled, &r.learned) {
@@ -3371,11 +3431,16 @@ impl Dyn {
                 head::norm_rows(&mut hd);
                 head::fits(&big.d, &hd)?;
                 head::shift_rings(&mut hd, big.d.rings.len())?;
+                if flash.is_some() {
+                    block::shift_ropes(&mut hd, big.d.ropes.len());
+                }
                 let mut want = hd.wanted(&Stage::whole(hd.layers.len()));
                 (want[hd.embed], want[hd.lm]) = (false, false);
                 let none: &Experts = &|_, _| Ok(Vec::new());
-                let p = load_part(x.dir, hd, layout, threads, ch, 1, Some(&want), x.experts.unwrap_or(none), &Placing::default(), &[], &dev)?;
-                Some(Draft { p, k: x.k.min(VERIFY_ROWS - 1), pos: Buf::zeroed(8)?, head: Some(HeadState::default()) })
+                // (a block draft model's logits: a row each of its guesses)
+                let out = flash.map_or(1, |(block, _, first, _)| block - first);
+                let p = load_part(x.dir, hd, layout, threads, ch, out, Some(&want), x.experts.unwrap_or(none), &Placing::default(), &[], &dev)?;
+                Some(Draft { p, k: x.k, pos: Buf::zeroed(8)?, head: Some(HeadState::default()) })
             }
             Some(x) => Some(Draft {
                 p: load_part(x.dir, x.desc, Layout::Int6, threads, 1, 1, None, x.experts.unwrap_or(&|_, _| Ok(Vec::new())), &Placing::default(), &[], &dev)?,
@@ -3591,6 +3656,7 @@ impl Dyn {
         let skinny = crate::skinny::SkinnyKern::load(&dev)?;
         let ch = o.chunk.max(1);
         let rows_out = draft.as_ref().map_or(1, |x| x.k + 1);
+        let checked = draft.as_ref().filter(|x| x.head.is_some()).map_or(VERIFY_ROWS, |x| VERIFY_ROWS.max(x.k + 1));
         let ctx = o.ctx.div_ceil(16) * 16;
         let d = &big.d;
         let ops = || d.layers[stage.layers.0..stage.layers.1].iter().flatten();
@@ -3615,7 +3681,9 @@ impl Dyn {
         let (heads, dmax) = heads_beside(&d, draft.as_ref().map(|x| &x.p.d));
         let embed_ids = Buf::new(8 * ch)?;
         let (pos, st, lse) = (Buf::zeroed(4 * ch)?, Buf::zeroed(16)?, Buf::zeroed(4)?);
-        let part = Buf::zeroed(rows_out * heads.max(1) * attn::SPLITS * (dmax + 2) * 4)?;
+        // (and for a pass of a block draft model's whole blocks, which a round of fewer guesses has too)
+        let part_rows = draft.as_ref().map_or(rows_out, |x| rows_out.max(block::pass_rows(&x.p.d, rows_out)));
+        let part = Buf::zeroed(rows::StepRoom::parts((heads, dmax), part_rows))?;
         let attns = || ops().filter_map(|op| if let Op::Attn(a) = op { Some(a) } else { None });
         let every = d.layers.iter().flatten().filter_map(|op| if let Op::Attn(a) = op { Some(a) } else { None });
         let ldec = attn::LibDecode::new(&lib, attns(), every, ch, rows_out.max(VERIFY_ROWS), ctx)?;
@@ -3733,6 +3801,7 @@ impl Dyn {
         let round = d.layers.iter().flatten().find_map(|op| if let Op::StreamsPre { round, .. } = *op { Some(round) } else { None });
         let hc_part = Buf::zeroed(round.map_or(Ok(1), |r| residual::part_words(r, ch, d.hidden))? * 4)?;
         let kres = residual::KernRes::load(&dev)?;
+        let kblock = draft.as_ref().map(|x| block::BlockRun::new(&dev, &x.p.d)).transpose()?.flatten();
         let moe_inv = Buf::zeroed(ch * 32 * 4)?;
         let moes = || d.layers.iter().flatten().filter_map(|op| if let Op::Moe(m) = op { Some(m) } else { None });
         let ngram = d.layers.iter().flatten().any(|op| matches!(op, Op::NgramRows(_)));
@@ -3893,6 +3962,7 @@ impl Dyn {
             kglm,
             kmoe,
             kres,
+            kblock,
             hcp,
             hc_part,
             moe_inv,
@@ -3911,6 +3981,7 @@ impl Dyn {
             mla,
             verify: None,
             verifying: std::cell::Cell::new(false),
+            checked,
             ahead: std::cell::Cell::new(false),
             head_routes: std::cell::RefCell::new(None),
             pending: None,
@@ -3944,8 +4015,16 @@ impl Dyn {
             pieces: Default::default(),
             both: std::cell::Cell::new(false),
             exact_pass: std::cell::Cell::new(false),
+            #[cfg(feature = "dev")]
+            other_order: Default::default(),
             exact_ws: std::cell::OnceCell::new(),
             exact_most: std::cell::OnceCell::new(),
+            #[cfg(feature = "dev")]
+            blocks_held: None,
+            #[cfg(feature = "dev")]
+            blocks_past: Default::default(),
+            #[cfg(feature = "dev")]
+            rounds_to: Default::default(),
             together: 0,
             pmode: std::cell::Cell::new(pieces::Mode::Eager),
             pcap: Default::default(),
@@ -4190,7 +4269,21 @@ impl Dyn {
             Mat::F8(f) => return f.linear(&self.lib, x, m, y, self.ws.ptr, self.ws.bytes, self.done.ptr, s),
             Mat::Hb(h) => return self.hb_lin(h, x, m, y),
         };
-        let own = |y: u64| if self.even_sums() { self.lin_exact(p, x, m, y) } else { self.lin_whole(p, x, m, y) };
+        let own = |y: u64| {
+            #[cfg(feature = "dev")]
+            if self.other_order.get() && !self.tile_takes(p, m) {
+                // (as rows of a prompt, whatever they are)
+                let dec = self.dec.replace(0);
+                let r = self.lin_exact(p, x, m, y);
+                self.dec.set(dec);
+                return r;
+            }
+            if self.even_sums() {
+                self.lin_exact(p, x, m, y)
+            } else {
+                self.lin_whole(p, x, m, y)
+            }
+        };
         // (this GPU's slice of the rows: its product, then every GPU's slices gathered into y: src/dynamic/tp.rs)
         if p.tp_rows > 0 {
             let c = tp::comm().ok_or_else(|| Error("a matrix sliced across GPUs, on a thread of no group of them".into()))?;
@@ -4641,6 +4734,16 @@ impl Dyn {
                 self.kres.streams(s, self.big.slot(Slot::X), p.slot(Slot::S), nu, hid, p.d.streams())?;
                 self.mark("draft head: input")
             }
+            Op::MtpIn { front: MtpFront::Flash { .. }, .. } => {
+                // (each token's embedding row, the model's X, as the drafter's residual)
+                copy_d2d_async(p.slot(Slot::X), self.big.slot(Slot::X), n * p.d.hidden * 2, s)?;
+                self.mark("draft head: input")
+            }
+            Op::BlockConv { conv, side, base, block, x, y } => {
+                let k = self.kblock.as_ref().ok_or_else(|| Error("a block draft model's convolution in an engine without its kernels".into()))?;
+                k.kern.conv(s, &conv, side, (p.slot(x), p.slot(Slot::Cp), p.small[base].ptr), p.slot(y), n, p.d.hidden, block)?;
+                self.mark("draft head: a convolution over the block")
+            }
             Op::Tap { at, of } => {
                 let (x, ns) = if p.d.width(Slot::S) > 0 { (p.slot(Slot::S), p.d.streams()) } else { (p.slot(Slot::X), 1) };
                 self.kres.tap(s, x, p.slot(Slot::Blk), nu, hid, ns, at, of)?;
@@ -4677,7 +4780,7 @@ impl Dyn {
                     let k = self.verify.as_ref().and_then(|v| v.keep[l].as_ref()).ok_or_else(|| Error(format!("layer {l}: no room kept for a verify pass")))?;
                     let ba = p.d.width(Slot::Ba);
                     copy_d2d_async(k.ptr, p.slot(Slot::Ba), n * ba * 2, s)?;
-                    copy_d2d_async(k.ptr + (VERIFY_ROWS * ba * 2) as u64, p.slot(Slot::Mix), n * row * 2, s)?;
+                    copy_d2d_async(k.ptr + (self.checked * ba * 2) as u64, p.slot(Slot::Mix), n * row * 2, s)?;
                 }
                 let (x, y) = (p.slot(Slot::Mix) + self.rows_before(row), p.slot(Slot::Xc) + self.rows_before(cd));
                 self.k35.conv(s, x, row as i32, p.small[w].ptr, self.state(state), y, n as i32, cd as i32)?;
@@ -4903,8 +5006,8 @@ impl Dyn {
                     // (a verify pass: the gates' product rows kept for `rewind`, after the convolution's input)
                     let k = self.verify.as_ref().and_then(|v| v.kda[l].as_ref()).ok_or_else(|| Error(format!("layer {l}: no room kept for a verify pass")))?;
                     let row = kda_room(&p.d.layers[l]).map_or(0, |r| r.0);
-                    copy_d2d_async(k.ptr + (VERIFY_ROWS * row * 2) as u64, p.slot(Slot::Qo), n * heads * 128 * 2, s)?;
-                    copy_d2d_async(k.ptr + (VERIFY_ROWS * (row + heads * 128) * 2) as u64, bb, n * heads * 2, s)?;
+                    copy_d2d_async(k.ptr + (self.checked * row * 2) as u64, p.slot(Slot::Qo), n * heads * 128 * 2, s)?;
+                    copy_d2d_async(k.ptr + (self.checked * (row + heads * 128) * 2) as u64, bb, n * heads * 2, s)?;
                 }
                 // (a verify pass's rows one after another, as steps)
                 self.kglm.delta(
@@ -5433,7 +5536,8 @@ impl Dyn {
                 }
                 // (a preparation whose keys and values go to 12-bit pages writes staging rows and no sequence's ring: the pass's rows at once, and one
                 // write of them; the slots of each sequence's rows the pass made)
-                if !self.parts.is_empty() && !rows::row_wise(op) {
+                // (a block draft model's convolutions take a pass's blocks one after another, each of a sequence: `Dyn::follow_blocks`)
+                if !self.parts.is_empty() && !rows::row_wise(op) && !matches!(op, Op::BlockConv { .. }) {
                     // (the pass's first rows that decode, a token of a sequence each: an attention layer's, or a recurrent layer's operation that takes them (`rows::rows_state`),
                     // for all of them at once, each through its own table or state, which is what each row's own pass computes, bit for bit (the decode's plan is a sequence's
                     // own; the recurrent kernels the one-sequence ones' on a token))
@@ -5712,7 +5816,8 @@ impl Dyn {
     /// from `io`; this stage's slots into `io` where it is not the last; the head on the last `head` rows where it is the last (`head_out` reads them).
     pub fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
         let n = tokens.len();
-        if n == 0 || n > self.chunk || at + n + 1 > self.ctx {
+        // (the last row may stand at the context's last place, as a step's may: the token after it needs none)
+        if n == 0 || n > self.chunk || at + n > self.ctx {
             return err(format!("{n} rows at {at}: a chunk holds {} and the cache {}", self.chunk, self.ctx));
         }
         if self.stage.last && (head > n || head > self.head_room()) {
@@ -5787,8 +5892,8 @@ impl Dyn {
         self.prof_pass((n == 1) as usize, if n == 1 { 0 } else { n })
     }
 
-    /// A verify pass (drafted tokens checked, docs/range-worker.md): `stage_rows` on 1 to VERIFY_ROWS rows, each row as a decode step runs it (the delta rule one row
-    /// after another, the decode step's attention, products of at most 8 rows), so each row's outputs are the step's at its position, bit for bit; and what `rewind`
+    /// A verify pass (drafted tokens checked, docs/range-worker.md): `stage_rows` on 1 to `checked` rows, each row as a decode step runs it (the delta rule one row
+    /// after another, the decode step's attention, products of few rows), so each row's outputs are the step's at its position, bit for bit; and what `rewind`
     /// needs kept (the states before the pass, each linear-attention layer's inputs). One row is a plain step (the graph): `rewind` keeps it. A description
     /// with no operation `unverifiable_op` names.
     pub fn verify_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
@@ -5800,8 +5905,8 @@ impl Dyn {
                 rows::op_name(op)
             ));
         }
-        if n == 0 || n > VERIFY_ROWS {
-            return err(format!("a verify pass of {n} rows: 1 to {VERIFY_ROWS}"));
+        if n == 0 || n > self.checked {
+            return err(format!("a verify pass of {n} rows: 1 to {}", self.checked));
         }
         // (experts whose block holds every expert on the GPU run each row as a step; the expert cache's misses are the host's, whose sums are not a step's)
         if let Some(b) = self.big.moe.iter().position(|b| b.resident().is_none()) {
@@ -5831,6 +5936,8 @@ impl Dyn {
         let r = self.stage_rows(tokens, at, io, head);
         self.verifying.set(false);
         r?;
+        #[cfg(feature = "dev")]
+        self.rounds_to.set(self.rounds_to.get().max(at + n));
         self.pending = Some((at, n));
         Ok(())
     }
@@ -5858,7 +5965,7 @@ impl Dyn {
             let (p, s) = (&self.big, self.dev.stream);
             let v = self.verify.as_ref().ok_or_else(|| Error("no room for a verify pass".into()))?;
             let ba = p.d.width(Slot::Ba);
-            // SAFETY: live buffers of the engine (the kept rows: VERIFY_ROWS of each, `keep` of them read); the stream orders the copies and the kernels.
+            // SAFETY: live buffers of the engine (the kept rows: `v.rows` of each, `keep` of them read); the stream orders the copies and the kernels.
             unsafe {
                 for (b, o) in self.states.iter().zip(&v.snap) {
                     copy_d2d_async(b.ptr, o.ptr, b.bytes, s)?;
@@ -5869,7 +5976,7 @@ impl Dyn {
                         match *op {
                             Op::GdnConv { w, state, cd, row } => self.k35.conv(
                                 s,
-                                k.ptr + (VERIFY_ROWS * ba * 2) as u64,
+                                k.ptr + (v.rows * ba * 2) as u64,
                                 row as i32,
                                 p.small[w].ptr,
                                 self.states[state].ptr,
@@ -5909,10 +6016,10 @@ impl Dyn {
                                 s,
                                 false,
                                 p.slot(Slot::Xc),
-                                k.ptr + (VERIFY_ROWS * row * 2) as u64,
+                                k.ptr + (v.rows * row * 2) as u64,
                                 p.small[dt_bias].ptr,
                                 p.small[a_log].ptr,
-                                k.ptr + (VERIFY_ROWS * (row + heads * 128) * 2) as u64,
+                                k.ptr + (v.rows * (row + heads * 128) * 2) as u64,
                                 self.states[state].ptr,
                                 p.slot(Slot::Core),
                                 keep as i32,
@@ -5992,15 +6099,15 @@ impl Dyn {
     }
 
     fn verify_room(&self) -> Result<Verify> {
-        let z = verify_sizes(&self.big.d, self.stage.layers.0..self.stage.layers.1);
+        let z = verify_sizes(&self.big.d, self.stage.layers.0..self.stage.layers.1, self.checked);
         let made = |v: Vec<Option<usize>>| v.into_iter().map(|b| b.map(Buf::new).transpose()).collect::<Result<Vec<_>>>();
         let snap = Buf::zeroed_parts(&self.states.iter().map(|b| b.bytes).collect::<Vec<_>>())?;
-        Ok(Verify { snap, keep: made(z.keep)?, kda: made(z.kda)?, ngram: made(z.ngram)?, comp: made(z.comp)?, tokens: Vec::new() })
+        Ok(Verify { rows: self.checked, snap, keep: made(z.keep)?, kda: made(z.kda)?, ngram: made(z.ngram)?, comp: made(z.comp)?, tokens: Vec::new() })
     }
 
     /// The decode attention parts of a verify pass's rows.
     fn verify_part(&self) -> Result<Buf> {
-        Buf::new(rows::StepRoom::parts(self.big.d.heads(), VERIFY_ROWS))
+        Buf::new(rows::StepRoom::parts(self.big.d.heads(), self.checked))
     }
 
     /// The bytes of `make_guess_room`'s room that the plan counts (`guess_room`).
@@ -6154,8 +6261,9 @@ impl Dyn {
     }
 
     /// Room for the head on the last `rows` rows of a chunk (a last stage that checks drafted tokens: a greedy token a row): the logits, tokens and values
-    /// that many rows, the LM head's workspace for them, and the graph captured again on the new buffers. At most 64 rows: past that a product decodes
-    /// its matrix first, and `build` makes no room to decode the head's. Before a session: the states are zeroed.
+    /// that many rows, the LM head's workspace for them, and the graph captured again on the new buffers. At most `rows::head_rows`, of
+    /// which the head's product takes `fold::WIDE_ROWS` at a time (`lin_wide`): past those a product decodes its matrix first, and `build` makes no room to decode the head's. Before a session: the
+    /// states are zeroed.
     pub fn set_head_rows(&mut self, rows: usize) -> Result<()> {
         if rows <= self.head_room() {
             return Ok(());
@@ -6163,8 +6271,9 @@ impl Dyn {
         if self.seqs.len() > 1 {
             return err("set_head_rows before add_seqs (each sequence's graph is captured on the head's buffers)");
         }
-        if rows > self.chunk.min(64) {
-            return err(format!("the head on {rows} rows: at most {} (the chunk, and 64)", self.chunk.min(64)));
+        let most = self.chunk.min(rows::head_rows(self.head_in_blocks()));
+        if rows > most {
+            return err(format!("the head on {rows} rows: at most {most} (the chunk's rows, and those of a step whose logits are read)"));
         }
         self.dev.sync()?;
         self.big.logits = LogitRows::new(self.big.d.vocab, rows)?;
@@ -6177,7 +6286,8 @@ impl Dyn {
         }
         // (a step's rows that decode take their attention at once (`attn_lead`): the parts kernel's room and the library decode's workspace for that many)
         let heads = heads_beside(&self.big.d, self.draft.as_ref().map(|x| &x.p.d));
-        self.part = Buf::zeroed(rows::StepRoom::parts(heads, rows.max(self.split_rows)))?;
+        let blocks = self.draft.as_ref().map_or(0, |x| block::pass_rows(&x.p.d, rows));
+        self.part = Buf::zeroed(rows::StepRoom::parts(heads, rows.max(self.split_rows).max(blocks)))?;
         if let Some(ld) = &mut self.ldec {
             ld.grow(&self.lib, rows)?;
         }

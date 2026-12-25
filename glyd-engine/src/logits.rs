@@ -14,6 +14,7 @@
 
 mod agreeing;
 mod assistant;
+mod block_end;
 mod busy;
 mod exact;
 mod follow_alone;
@@ -31,7 +32,7 @@ use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
 use crate::ffi::{err, Error, Result};
 use crate::weights::Layout;
-use guesses::{users_looked_up, By, HEAD_CASES};
+use guesses::{users_looked_up, By, BLOCK_CASES, HEAD_CASES};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -918,7 +919,7 @@ fn dsv4_drive_with(dir: &Path, fx: &Fixture, take: Option<&Choices>, picks: Opti
 }
 
 /// A model directory's description (`runtime::describe`) on the CPU reference of the layer kinds: its weights read as they are stored (bf16 or f32).
-fn ref_model(d: &Path) -> Result<crate::runtime::reference::model::RefModel> {
+pub(crate) fn ref_model(d: &Path) -> Result<crate::runtime::reference::model::RefModel> {
     ref_model_with(d, |_| {})
 }
 
@@ -2705,21 +2706,56 @@ pub fn ref_dspark(dir: &Path) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::ref
     Ok((embed, head, RefDSpark::load(&desc, &src)?))
 }
 
+/// The block draft model of a checkpoint of its own in `drafter` on the CPU reference of the kinds (`RefDSpark::apart`), and the embedding and LM head of the model
+/// in `dir` it drafts for, as `ref_dspark` gives a head's: each matrix of the two as the lossy level `layout` holds it where one is given (`ref_head_at`).
+#[cfg(feature = "dev")]
+pub fn ref_drafter(dir: &Path, drafter: &Path, layout: Option<Layout>) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::reference::mtp::RefDSpark)> {
+    use crate::runtime::reference::{model::described_source, mtp::RefDSpark};
+    let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
+    let desc = described_from(&cfg, dir)?;
+    let target = crate::runtime::drafter::Target { hidden: desc.desc.hidden, vocab: desc.desc.vocab, layers: desc.desc.blocks.len() / 2 };
+    let d = crate::runtime::drafter::drafter_in(drafter, target)?;
+    let (ck, own) = (io(glyd_gpu::safetensors::Checkpoint::open(dir))?, io(glyd_gpu::safetensors::Checkpoint::open(drafter))?);
+    let src = described_source(&ck, &desc);
+    let (of, own_of) = match layout {
+        None => Default::default(),
+        Some(l) => (crate::pack::packed_layouts(dir, l)?, crate::dynamic::block::packed_at(drafter, &d, &desc, l)?),
+    };
+    let held = |n: &str, (shape, v): (Vec<usize>, Vec<f32>), at: &std::collections::BTreeMap<String, Layout>| match at.get(n) {
+        Some(&l) => as_held(&v, shape[0], *shape.get(1)?, l).map(|v| (shape, v)),
+        None => Some((shape, v)),
+    };
+    let t = |n: &str| src(n).and_then(|x| held(n, x, &of)).map(|x| x.1).ok_or_else(|| Error(format!("the checkpoint has no tensor {n}")));
+    let (embed, head) = (t(&desc.embed)?, t(desc.head.as_deref().unwrap_or(&desc.embed))?);
+    // (the drafter's tensors are the bf16 its file holds)
+    let read = |n: &str| {
+        let shape: Vec<usize> = own.get(n)?.1.shape.iter().map(|&x| x as usize).collect();
+        let mut v = vec![0u16; shape.iter().product()];
+        own.read_bf16(n, &mut v).ok()?;
+        held(n, (shape, v.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect::<Vec<f32>>()), &own_of)
+    };
+    Ok((embed, head, RefDSpark::apart(&d, &read)?))
+}
+
 /// The CPU reference of the kinds on the model in `dir` over `tokens` (one sequence from position 0): each position's taps for its DSpark drafter
 /// (`kinds::DSpark::targets`), the mean of the streams each target layer's attention reads (after an n-gram block before it), or of the streams the
 /// layer leaves where the drafter reads its targets after them (`DSpark::after`: the next layer's input, the model's last streams after the last
 /// layer), the targets' side by side.
 pub fn ref_taps(dir: &Path, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
-    let mut m = ref_model(dir)?;
+    let m = ref_model(dir)?;
     let ds = m.desc.mtp.first().and_then(|h| h.dspark.clone()).ok_or_else(|| Error("the description has no DSpark drafter".into()))?;
+    ref_taps_of(m, tokens, &ds.targets, ds.after)
+}
+
+/// `ref_taps` of the model `m` at the layers `targets`, what they leave (`after`) or what their attention reads.
+pub fn ref_taps_of(mut m: crate::runtime::reference::model::RefModel, tokens: &[u32], targets: &[usize], after: bool) -> Result<Vec<Vec<f32>>> {
     // (the block of each target layer's attention: a layer's mixer the l-th of the blocks')
     let mixers: Vec<usize> =
         m.desc.blocks.iter().enumerate().filter(|(_, b)| matches!(b.body, crate::runtime::kinds::Body::Mixer(_))).map(|(i, _)| i).collect();
     let blocks = m.desc.blocks.len();
-    let at: Vec<usize> = ds
-        .targets
+    let at: Vec<usize> = targets
         .iter()
-        .map(|&t| match (mixers.get(t), ds.after) {
+        .map(|&t| match (mixers.get(t), after) {
             (Some(&a), false) => Ok(a),
             (Some(_), true) => Ok(mixers.get(t + 1).copied().unwrap_or(blocks)),
             (None, _) => err(format!("target layer {t} of {}", mixers.len())),
@@ -2750,6 +2786,51 @@ pub fn deepseek_v4_dspark_random(out: &Path) -> Result<()> {
 /// queries and keys, a vocabulary of 4096): the kind's case, no release's.
 pub fn dense_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/dense_tiny_manifest.json"), out, 0x2026_1120_0000_0006, true, "plain dense model")
+}
+
+/// A small DFlash2 drafter for the model in `of` (any whose config is described), written to `out`: a block of 16 tokens over three of the model's layers,
+/// its first, a middle one and its last; two layers of 8 query and 4 key-value heads of 128 windowed to 40 positions, each row of the block reading the rows
+/// after it; convolutions of two taps in groups of 16; the choice among pairs of 16 candidates at rank 64. Its tensors are those its description names. No
+/// release's.
+pub fn block_drafter_random(of: &Path, out: &Path) -> Result<()> {
+    block_drafter(of, out, |c, _| c)
+}
+
+/// `block_drafter_random`'s drafter in DFlash's first form: without the convolutions and the choice among pairs, every row guessing the token after its own, its
+/// first layer windowed and causal inside the block and its second neither, the embedding and the logits times factors of its own and the logits capped.
+pub fn plain_block_drafter_random(of: &Path, out: &Path) -> Result<()> {
+    block_drafter(of, out, |mut c, layers| {
+        c["architectures"] = json!(["DFlashDraftModel"]);
+        c["layer_types"] = json!(["sliding_attention", "full_attention"]);
+        c.as_object_mut().expect("a config").remove("is_causal");
+        c["dflash_config"] = json!({"block_size": 16, "mask_token_id": c["vocab_size"].as_u64().unwrap_or(1) - 1, "target_layer_ids": layers,
+            "sample_from_anchor": true, "input_embedding_scale": 1.5, "output_multiplier": 0.5, "final_logit_softcapping": 20.0});
+        c
+    })
+}
+
+/// The drafter of `block_drafter_random`, its config through `edit` (given the model's layers it reads).
+fn block_drafter(of: &Path, out: &Path, edit: fn(Value, &[usize]) -> Value) -> Result<()> {
+    use crate::runtime::{config::ModelConfig, drafter};
+    let (d, _) = crate::runtime::describe::describe_dir(of)?;
+    // (a layer is a mixer's block and its feed-forward's)
+    let target = drafter::Target { hidden: d.desc.hidden, vocab: d.desc.vocab, layers: d.desc.blocks.len() / 2 };
+    let mut layers = vec![0, target.layers / 2, target.layers.saturating_sub(1)];
+    layers.dedup();
+    let config = json!({
+        "architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": target.hidden, "intermediate_size": 2 * target.hidden,
+        "num_hidden_layers": 2, "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 128, "rms_norm_eps": 1e-6, "hidden_act": "silu",
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}, "vocab_size": target.vocab, "max_position_embeddings": 40960,
+        "attention_bias": false, "tie_word_embeddings": false, "is_causal": false, "num_target_layers": target.layers,
+        "sliding_window": 40, "use_sliding_window": true, "max_window_layers": 2, "layer_types": ["sliding_attention", "sliding_attention"],
+        "dflash_config": {"block_size": 16, "mask_token_id": target.vocab - 1, "target_layer_ids": layers, "conv_kernel_size": 2, "conv_group_size": 16,
+            "selector_rank": 64, "selector_top_k": 16},
+    });
+    let config = edit(config, &layers);
+    let shapes = drafter::describe_drafter(&ModelConfig::from_value(&config)?, target, None)?.shapes;
+    let tensors: Vec<Value> = shapes.iter().map(|(n, s)| json!([n, "BF16", s])).collect();
+    let manifest = json!({"config": serde_json::to_string_pretty(&config).unwrap_or_default(), "tensors": tensors});
+    manifest_random(&manifest.to_string(), out, 0x2026_1225_0000_0016, true, "block draft model")
 }
 
 /// Domyn Edge's small model (the plain dense kind with a norm after each block as well as before it, queries normed with no weight and keys with one: four
@@ -4869,6 +4950,14 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             (0..n).map(|_| (u01() * 15.0 + 1.0).ln() as f32).collect()
         } else if name.ends_with("dt_bias") {
             (0..n).map(|_| (gauss(&mut u01) + dt_bias) as f32).collect()
+        } else if name.ends_with("_conv.base_kernel") {
+            // (a block drafter's convolutions, [their two sides, taps, channels]: a row's own tap about 1, so that its values lead, and the rows' before it a
+            // quarter)
+            let taps = shape[1] as usize;
+            (0..n).map(|i| (gauss(&mut u01) * 0.25 + if (i / cols) % taps == 0 { 1.0 } else { 0.0 }) as f32).collect()
+        } else if name.ends_with("_conv.kernel_projection.weight") {
+            // (and what a row's own input adds to its taps, a quarter too)
+            (0..n).map(|_| (gauss(&mut u01) * 0.25 / (cols as f64).sqrt()) as f32).collect()
         } else if name.contains("conv1d") || name.ends_with(".conv.conv.weight") || name.ends_with(".conv.spatial_conv.weight") {
             // (a convolution's taps a channel: a linear attention's, Mamba-2's, the gated short convolution's, a vision tower's over its grid)
             (0..n).map(|_| (gauss(&mut u01) * 0.4) as f32).collect()
@@ -7129,6 +7218,10 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
     // (`--sidecar`: a codes pack's case with a sidecar `pack/hot/` over its pack, `codes_sidecar`)
     if a.has("sidecar") {
         codes_sidecar(dir)?;
+    }
+    // (`--drafter`: a small random block draft model for it, a checkpoint of its own in DIR/drafter: what `--draft DIR/drafter` reads)
+    if a.has("drafter") {
+        plain_block_drafter_random(dir, &dir.join("drafter"))?;
     }
     // (`--servable`: the files a server needs besides the weights, for a client to talk to it: a tokenizer, the chat template and the end token; the
     // family's chat template where one is made: Qwen's for the Qwen3.5 layout's and Qwen3.8-Flash-Next's cases (Qwen3.8-2.4T-A95B's own for its
@@ -11350,11 +11443,16 @@ fn draft_model(case: &str, dir: &Path) -> Result<()> {
         "qwen35" => qwen35_mtp_random(dir),
         "nemotron-h" => crate::kcheck_nh::random_mtp(dir),
         "gemma4" => assistant::random(dir, true),
-        other => {
-            err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4"))
-        }
+        // (a block draft model of a checkpoint of its own beside the model: DFlash2's, with convolutions and a choice among pairs, and DFlash's, plain)
+        "dense" => dense_random(dir).and_then(|()| block_drafter_random(dir, &dir.join("drafter"))),
+        "muse-glimmer" => muse_glimmer_random(dir).and_then(|()| plain_block_drafter_random(dir, &dir.join("drafter"))),
+        other => err(format!("{other}: the draft heads' cases are {}", DRAFT_CASES)),
     }
 }
+
+/// The cases of `draft_model`, in words.
+const DRAFT_CASES: &str =
+    "qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4, and with a block draft model dense and muse-glimmer";
 
 /// The model of a draft head's case in `dir` drafting with its head `k` tokens a round, by its family's loader.
 fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
@@ -11365,9 +11463,11 @@ fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dy
         "qwen35" => crate::dynamic::qwen35::load_drafting(dir, o, k),
         "nemotron-h" => crate::dynamic::nemotron::load_drafting(dir, o, o.layout.unwrap_or(Layout::Tiered), k),
         "gemma4" => assistant::load(dir, o, k),
-        other => {
-            err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4"))
+        "dense" | "muse-glimmer" => {
+            let m = crate::runtime::config::ModelConfig::load(dir)?;
+            crate::dynamic::dense::load_drafting(dir, &m, o, &dir.join("drafter"), k)
         }
+        other => err(format!("{other}: the draft heads' cases are {}", DRAFT_CASES)),
     }
 }
 
@@ -11381,8 +11481,10 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("glyd-usercheck-draft-{case}-{}", std::process::id()));
     let o = DynOpts { ctx: 1024, ..dyn_opts(level_layout(level)?) };
-    let r: Result<(Vec<Vec<u32>>, Dyn, Option<Routers>, Vec<Vec<u32>>)> = (|| {
+    let r: Result<(usize, (Vec<Vec<u32>>, Dyn, Option<Routers>, Vec<Vec<u32>>))> = (|| {
         draft_model(case, &dir)?;
+        // (a head that guesses in blocks, to the end of the longest context of its model)
+        let ends = if case.starts_with("deepseek-v4") { block_end::to_the_last_place(case, level, &dir, &o, (1, k), [true; 2])? } else { 0 };
         let vocab = crate::runtime::describe::describe_dir(&dir)?.0.desc.vocab as u32;
         let prompts: Vec<Vec<u32>> = (0..users).map(|u| (0..5 + 29 * u as u32).map(|i| 3 + (i * 7919 + u as u32 * 104_729) % (vocab - 3)).collect()).collect();
         let reply = Reply {
@@ -11400,10 +11502,10 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
         drop(plain);
         let e = load_drafting_dyn(case, &dir, &o, k)?;
         let routers = routers_of(&dir, &e)?;
-        Ok((want, e, routers, prompts))
+        Ok((ends, (want, e, routers, prompts)))
     })();
     let _ = std::fs::remove_dir_all(&dir);
-    let (want, mut e, routers, prompts) = r?;
+    let (ends, (want, mut e, routers, prompts)) = r?;
     let reply = Reply {
         params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
         max_new: tokens,
@@ -11417,7 +11519,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
         "{case} at {level}: drafting {k} tokens a round with its draft head, {users} prompts of {:?} tokens, {tokens} tokens each",
         prompts.iter().map(Vec::len).collect::<Vec<_>>()
     );
-    let mut fails = 0usize;
+    let mut fails = ends;
     for (i, p) in prompts.iter().enumerate() {
         let got = e.reply(p, &reply, &mut |_| true)?.0;
         let ok = got == want[i];
@@ -14596,8 +14698,8 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     if let Some(k) = a.flag("draft") {
         let k = k.parse().map_err(|_| Error(format!("--draft {k}: not a number")))?;
-        // (a joined head follows every sequence of the steps; the others draft one sequence alone)
-        if case == "all" || HEAD_CASES.contains(&case) {
+        // (a joined head and a block draft model follow every sequence of the steps; the others draft one sequence alone)
+        if case == "all" || HEAD_CASES.contains(&case) || BLOCK_CASES.contains(&case) {
             return users_looked_up(case, level, users, a.num("tokens", 48usize)?, By::Head(k), a.flag("dir").map(Path::new));
         }
         return users_drafted(case, level, users, tokens, k);

@@ -478,6 +478,19 @@ pub mod part {
     pub const MLP: Roles =
         &[("norm_in", "post_attention_layernorm.weight"), ("gate", "mlp.gate_proj.weight"), ("up", "mlp.up_proj.weight"), ("down", "mlp.down_proj.weight")];
 
+    // ---- DFlash: a block draft model's own tensors, its layers' being Qwen3's (`ATTN`, `MLP`) with no prefix
+    /// The context's product and its norm, and the final norm.
+    pub const DFLASH: Roles = &[("main_proj", "fc.weight"), ("main_norm", "hidden_norm.weight"), ("final_norm", "norm.weight")];
+    /// DFlash2's choice among pairs of candidates (`kinds::PairPick`).
+    pub const DFLASH_PAIRS: Roles = &[
+        ("pair_hidden", "candidate_selector.hidden_projection.weight"),
+        ("pair_before", "candidate_selector.predecessor_codebook"),
+        ("pair_after", "candidate_selector.successor_codebook"),
+    ];
+    /// DFlash2's convolutions (`kinds::BlockConv`), a layer's attention's and its MLP's.
+    pub const DFLASH_ATTN_CONV: Roles = &[("conv_base", "attention_conv.base_kernel"), ("conv_proj", "attention_conv.kernel_projection.weight")];
+    pub const DFLASH_MLP_CONV: Roles = &[("conv_base", "mlp_conv.base_kernel"), ("conv_proj", "mlp_conv.kernel_projection.weight")];
+
     // ---- Cosmos3-Edge: a layer's attention under diffusers' names, its MLP of two products and no gate, with no prefix (`COSMOS`)
     /// Attention: its input norm and the q, k, v and output products (`to_q`, `to_k`, `to_v`, `to_out`).
     pub const COSMOS_ATTN: Roles = &[

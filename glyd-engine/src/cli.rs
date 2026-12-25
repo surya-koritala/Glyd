@@ -2672,7 +2672,14 @@ pub(crate) fn draft_dir(a: &Args, dir: Option<&Path>) -> Option<PathBuf> {
 /// Whether the draft model in `d` is a row's own draft kind, which its family's loader loads beside the model (Gemma 4's "-assistant": src/dynamic/split.rs
 /// `OneGpu::drafts`); else it is a model of any family the executor loads, drafting from a cache of its own (`dynamic::DraftModel`, `draft_model`).
 pub(crate) fn own_draft_kind(d: &Path) -> bool {
-    ModelConfig::load(d).is_ok_and(|c| c.model_type.ends_with("_assistant") || c.text_type.ends_with("_assistant"))
+    ModelConfig::load(d)
+        .is_ok_and(|c| c.model_type.ends_with("_assistant") || c.text_type.ends_with("_assistant") || crate::runtime::drafter::is_block_drafter(&c))
+}
+
+/// Whether the draft model in `d` guesses a block of tokens in one pass from what the served model leaves after some of its layers (`runtime::drafter`):
+/// loaded beside the model, as a row's own draft kind is, by the loaders that take one (`split::OneGpu::blocks`).
+pub(crate) fn block_draft_kind(d: &Path) -> bool {
+    ModelConfig::load(d).is_ok_and(|c| crate::runtime::drafter::is_block_drafter(&c))
 }
 
 /// The draft model in `d`, beside the model in `dir`, by its name: `--draft`'s directory or the named folder's, else the repo published beside the release that `dir` was packed from,
@@ -2686,11 +2693,11 @@ fn drafter_said(d: &Path, dir: &Path) -> String {
 }
 
 /// What a server of several users says of a draft model of the row's own kind that lies in `dir`, or that `--draft` names, and that its plan leaves out
-/// (`sizing::own_draft_for`: the one rule), and how it is loaded. None where the plan holds it, or there is none.
+/// (`sizing::own_draft_for`: the one rule), and how it is loaded. None where the plan holds it, or there is none, or it is a block draft model, whose plan says itself why it is left out.
 pub(crate) fn draft_left(a: &Args, dir: &Path) -> Option<String> {
     use crate::plan::sizing::{own_draft_for, users_asked};
     let users = users_asked(a).ok().filter(|&n| !own_draft_for(n))?;
-    let d = draft_dir(a, Some(dir)).filter(|d| own_draft_kind(d))?;
+    let d = draft_dir(a, Some(dir)).filter(|d| own_draft_kind(d) && !block_draft_kind(d))?;
     let drafter = drafter_said(&d, dir);
     Some(format!(
         "Not loaded for {users} users: {drafter}, which guesses for {most} at once and no more. With --users {most} it is loaded, and further requests wait in order.",
@@ -3501,15 +3508,26 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     }
     // (drafted where its loader takes a draft model and one is found: the big model checks every draft token, so the tokens are its own; greedy replies draft,
     // sampled ones step)
-    // (beside several users it follows them all, and guesses what rides in their steps: `Dyn::head_follows`)
-    let beside = plan.head.held().filter(|_| one.drafts);
-    let most = beside.map_or(8, |h| h.guesses);
-    let draft = draft_dir(a, Some(dir))
-        .filter(|d| one.drafts && (plan.draft > 0 || beside.is_some()) && own_draft_kind(d))
+    let named = draft_dir(a, Some(dir));
+    let block = named.as_deref().filter(|d| block_draft_kind(d));
+    if let Some(d) = block.filter(|_| !one.blocks) {
+        return Err(Refusal::unsupported(
+            format!("{} guesses a block of tokens at once, and {name} has layers that are not run with such a draft model yet", drafter_said(d, dir)),
+            "Run without it: --no-draft",
+        ));
+    }
+    // (beside several users it follows them all, and guesses what rides in their steps: `Dyn::head_follows`; a block draft model beside one user too)
+    let beside = plan.head.held().filter(|h| one.drafts || h.block);
+    // (a block draft model's guesses a round: its whole block's, where no number is asked)
+    let whole = || block.and_then(|d| ModelConfig::load(d).ok()).and_then(|c| crate::runtime::drafter::guesses_of(&c)).unwrap_or(8);
+    let most = beside.map_or_else(whole, |h| h.guesses);
+    let draft = named
+        .clone()
+        .filter(|d| (one.drafts || block.is_some()) && (plan.draft > 0 || beside.is_some()) && own_draft_kind(d))
         .map(|d| (d, a.num("draft-tokens", most).unwrap_or(most).clamp(1, if beside.is_some() { most } else { plan.chunk - 1 })));
     // (one made for another model is named before anything is loaded: where --draft asks for it the start ends here, and one that lies beside the model is left out. Several users' plan has left that one
     // out already, and says so itself)
-    let found = draft_dir(a, Some(dir)).filter(|d| one.drafts && own_draft_kind(d));
+    let found = named.clone().filter(|d| one.drafts && block.is_none() && own_draft_kind(d));
     let misfit = found.and_then(|at| Some((drafter_said(&at, dir), crate::dynamic::split::described_draft(&d, &at, m)?.err()?.msg)));
     if let Some((by, why)) = &misfit {
         let what = format!("{by} is not a draft model of {name}: {why}");
@@ -3522,7 +3540,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     }
     let draft = draft.filter(|_| misfit.is_none());
     // (a draft model of any family, where one is named or found beside the model and is not the row's own kind: the plan kept its memory)
-    let other = draft_dir(a, Some(dir)).filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
+    let other = named.clone().filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
     // (a release's folder without the draft model its download would bring: planned for, and not there)
     if draft.is_none() && misfit.is_none() && other.is_none() && (plan.draft > 0 || beside.is_some()) {
         ui.borrow_mut()
@@ -3532,6 +3550,12 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     let drafter = draft.as_ref().map(|(d, _)| drafter_said(d, dir));
     if let (Some(by), Some((_, k)), None) = (&drafter, &draft, beside) {
         ui.borrow_mut().line(&format!("Drafting with {by} ({k} tokens a round; --no-draft runs without it)."));
+    } else if let Some(d) = block.filter(|_| draft.is_none() && plan.head.held().is_some()) {
+        let by = drafter_said(d, dir);
+        ui.borrow_mut().line(&format!(
+            "Not loaded for {} users: {by}, which guesses for one at a time beside {name}. The model's own draft head guesses for them all.",
+            plan.users
+        ));
     } else if let Some(left) = draft_left(a, dir).filter(|_| one.drafts) {
         ui.borrow_mut().line(&left);
     }
@@ -3587,10 +3611,9 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         None => None,
     };
     // (the model's own draft head, which the plan kept room for, where this directory holds it: a plan made before a download could not ask; and not for an embedding model, which writes no reply)
-    let head = plan
-        .head
-        .held()
-        .filter(|_| one.heads && crate::runtime::describe::holds_head_in(dir, &d) && crate::runtime::context::Context::current().embedding.get().is_none());
+    let head = plan.head.held().filter(|h| {
+        !h.block && one.heads && crate::runtime::describe::holds_head_in(dir, &d) && crate::runtime::context::Context::current().embedding.get().is_none()
+    });
     let load = OneGpuLoad {
         o: o.clone(),
         level: plan.layout,
@@ -3600,10 +3623,13 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         saved: saved.as_ref(),
     };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
-    if e.drafts_with_head() && !(head.is_some() && e.head_follows()) {
+    if e.drafts_with_head() && !((head.is_some() || beside.is_some()) && e.head_follows()) {
         // (the head's rounds are checked and gone back in in the same room. One that follows a server's sequences needs none: its guesses ride in the steps, and one that is not kept is left with the
         // row or the place its states are in)
         e.make_guess_room().map_err(oom)?;
+    }
+    if let Some(h) = beside.filter(|h| h.block && draft.is_some()) {
+        e.take_guesses(h.places, plan.notes > 0);
     }
     if let Some(h) = head {
         e.take_guesses(h.places, plan.notes > 0);
@@ -3613,7 +3639,8 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         e.say_drafter(format!("with {by}"), *k);
     } else if draft.is_none() {
         if let Head::Left(why) = &plan.head {
-            ui.borrow_mut().line(&format!("The model's own {} is not loaded: {why}.", plan.drafter()));
+            let what = block.map_or_else(|| format!("The model's own {}", plan.drafter()), |d| drafter_said(d, dir));
+            ui.borrow_mut().line(&format!("{what} is not loaded: {why}."));
         }
         twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
         // (no draft model: prompt lookup drafts the replies, or one that runs alone, where the model's state can be gone back in; --no-draft runs without it)

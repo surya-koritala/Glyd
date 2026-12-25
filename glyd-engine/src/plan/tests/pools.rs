@@ -776,9 +776,11 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
         assert!(seen[0] > 0 && seen[1] > 0 && (seen[2] > 0) == !rings && before == most, "{seen:?}, {before} places on the largest, rings {rings}");
     }
     // (every guess of as many sequences as a step has rows for: all of them of few users, some of many)
-    assert_eq!([1, 4, 8, 12, 16, 48, 64].map(|u| head_places(u, 64)), [3, 12, 24, 36, 48, 48, 48]);
-    assert_eq!([1, 4, 8, 12, 16, 48].map(|u| head_places(u, 48)), [3, 12, 24, 36, 36, 36]);
-    assert_eq!([1, 4, 8, 48].map(|u| head_places(u, 16)), [3, 12, 12, 12]);
+    assert_eq!([1, 4, 8, 12, 16, 48, 64].map(|u| head_places(u, 64, 3)), [3, 12, 24, 36, 48, 48, 48]);
+    assert_eq!([1, 4, 8, 12, 16, 48].map(|u| head_places(u, 48, 3)), [3, 12, 24, 36, 36, 36]);
+    assert_eq!([1, 4, 8, 48].map(|u| head_places(u, 16, 3)), [3, 12, 12, 12]);
+    // (a block drafter's fifteen: one user's whole block, then the step's rows shared)
+    assert_eq!([1, 2, 4, 8, 16, 64].map(|u| head_places(u, 64, 15)), [15, 30, 60, 60, 60, 60]);
     // (`--no-draft` leaves it out, and `run`, whose one reply the scheduler does not hold, is planned as it was)
     let off = sizing::level_of(&args(&["serve", "q", "--no-draft"]), "q", "q", level, &mc(&text), None, None, Some(ctx)).unwrap();
     assert!(off.head.is_none());
@@ -831,7 +833,7 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
         assert_eq!((with.context, with.kv, with.users), (without.context, without.kv, without.users), "{with:?} against {without:?}");
         assert!(with.text().contains("its draft model (") && !with.text().contains("draft head"), "{}", with.text());
         // (the guesses take no copies of states and no notes: the plan counts the ones its steps have rows for, as many as a model without experts takes, and names no memory for them)
-        assert_eq!(h.places, head_places(with.users, crate::skinny::MOST_ROWS), "{with:?}");
+        assert_eq!(h.places, head_places(with.users, crate::skinny::MOST_ROWS, HEAD_GUESSES), "{with:?}");
         assert!(
             with.text().contains(&format!(", with room for up to {} guesses a step", h.places)) && !with.text().contains("in the notes"),
             "{}",
@@ -869,7 +871,7 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     .unwrap();
     let h = lv.beside.expect("a draft model").expect("its bytes");
     assert_eq!((h.weights, h.bytes(16, 8192, 16), h.per_token), (GEMMA_DRAFT_BYTES, GEMMA_DRAFT_BYTES, 0));
-    assert_eq!(h.places(16), head_places(16, crate::skinny::MOST_ROWS));
+    assert_eq!(h.places(16), head_places(16, crate::skinny::MOST_ROWS, HEAD_GUESSES));
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
@@ -915,6 +917,41 @@ fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
     std::fs::write(packed.join("draft/config.json"), r#"{"model_type": "gemma4_unified_assistant"}"#).unwrap();
     let said = crate::cli::draft_left(&args(&["serve", packed.to_str().unwrap(), "--users", "32"]), &packed).unwrap();
     assert!(said.contains(" google/gemma-4-12B-it-qat-assistant,"), "{said}");
+}
+
+/// A block draft model of its own checkpoint is planned as a draft head is where it guesses for every user of a server (`dynamic::follows_in`): its keys and values in the pools of each, and places
+/// for a whole block of guesses of as many users as a step has rows for. `run`, and a server of exact replies for one user, hold it for their one sequence; such a server of more leaves it out and says so.
+#[cfg(feature = "dev")]
+#[test]
+fn a_block_draft_model_is_planned_for_every_user() {
+    let dir = std::env::temp_dir().join(format!("glyd-plan-blocks-{}", std::process::id()));
+    crate::logits::muse_glimmer_random(&dir).unwrap();
+    crate::logits::plain_block_drafter_random(&dir, &dir.join("drafter")).unwrap();
+    let (m, own) = (format!("{}:wren", dir.display()), dir.join("drafter").display().to_string());
+    let of = |words: &[&str]| {
+        let a = args(&[words, &["--draft", &own, "--machine", "h100", "--context", "256"][..]].concat());
+        let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+        let left = crate::cli::draft_left(&a, &dir);
+        (p, left)
+    };
+    // (this one's blocks guess from the token chosen last too, 16 of 16; and a step has rows for all of a block's guesses for each of 15 sequences, whatever a pass takes as few)
+    let rows = crate::dynamic::BLOCK_ROWS;
+    for (users, n) in [("1", 1), ("4", 4), ("16", 16)] {
+        let (p, left) = of(&["serve", &m, "--users", users]);
+        let h = *p.head.held().unwrap_or_else(|| panic!("{users} users: {p:?}"));
+        assert_eq!((h.block, h.guesses, h.places, h.place, p.draft, left), (true, 16, head_places(n, rows, 16), 0, 0, None), "{users} users");
+        let few = *of(&["serve", &m, "--users", users, "--draft-tokens", "2"]).0.head.held().unwrap();
+        assert_eq!((few.guesses, few.places), (2, head_places(n, rows, 2)), "{users} users, two guesses");
+        let plain = of(&["serve", &m, "--users", users, "--no-draft"]).0;
+        assert!(plain.head == Head::None && plain.kv < p.kv, "{users} users: {} bytes of keys and values with it, {} without", p.kv, plain.kv);
+    }
+    let alone = of(&["run", &m]);
+    assert!(alone.0.draft > 0 && alone.0.head == Head::None && alone.1.is_none(), "{alone:?}");
+    let exact = |users: &str| of(&["serve", &m, "--users", users, "--exact-replies"]);
+    let (one, four) = (exact("1"), exact("4"));
+    assert!(one.0.draft > 0 && one.1.is_none(), "{one:?}");
+    assert!(four.0.draft == 0 && four.1.is_none() && matches!(&four.0.head, Head::Left(why) if why.contains("--exact-replies")), "{:?}", four.0);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The room of a round of guesses (`dynamic::guess_room`), which a model with recurrent states needs once for the whole engine: in the plan's work, the same whatever the users, and none where
@@ -1044,7 +1081,7 @@ fn guesses_past_one_a_user_take_nothing_from_the_conversations() {
         {
             let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", level, &mc(text), None, None, asked).unwrap_or_else(|r| panic!("{name}: {}", r.what));
             let h = lv.head.clone().expect("a model with a head").expect("its bytes");
-            let rows = (1..=64).find(|&r| head_places(users, r) == users).expect("the rows of a step with one guess a user");
+            let rows = (1..=64).find(|&r| head_places(users, r, HEAD_GUESSES) == users).expect("the rows of a step with one guess a user");
             let one = sizing::HeadOf { room: h.room.as_ref().map(|r| r.of_rows(rows)), ..h.clone() };
             let n = lv.needs(level, users, false, true, 0);
             for (gpu, free) in [(0, 56..=64u64), (1, 84..=96), (2, 168..=184)].into_iter().flat_map(|(g, r)| r.map(move |q| (g, q << 28))) {

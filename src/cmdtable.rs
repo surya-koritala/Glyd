@@ -954,6 +954,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("dirs"),
     DevFlag::switch("draft-head"),
     DevFlag::switch("draft-model"),
+    DevFlag::switch("drafter"),
     DevFlag::value("dump"),
     DevFlag::value("eff"),
     DevFlag::switch("encode"),

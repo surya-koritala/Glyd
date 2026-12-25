@@ -17,7 +17,9 @@ pub(super) fn head_parts(case: &str, level: &str, dir: &Path, o: &DynOpts, k: us
     drop(sched(&mut e, 2)?);
     let later = read_later(case, &mut e, &prompt, k)?;
     drop(e);
-    Ok(later + head_is_named(case, level, dir, o, k)? + agreed(case, level, k, one_exact)?)
+    // (`agreeing` makes a head of the model's own directory agree with it: a block drafter is a model beside it, whose kept guesses are given it, `Sched::knowing`)
+    let agreed = if super::BLOCK_CASES.contains(&case) { 0 } else { agreed(case, level, k, one_exact)? };
+    Ok(later + head_is_named(case, level, dir, o, k)? + agreed)
 }
 
 /// The different tokens a reply holds more than, for its guesses to be some kept and some not.
@@ -59,7 +61,7 @@ fn read_later(case: &str, e: &mut Dyn, prompt: &[u32], k: usize) -> Result<usize
                 guesses = e.follow(&[Followed { slot: 0, pos: from, next: &text[from + 1..], guesses: if i + 1 == steps { k } else { 1 } }])?.remove(0);
             }
         }
-        let keys = e.head_kv(0, prompt.len() + steps)?;
+        let keys = e.head_kv(0, prompt.len() + steps, false)?;
         e.following(Following::Not);
         e.release(&pages)?;
         Ok((keys, guesses, text))
