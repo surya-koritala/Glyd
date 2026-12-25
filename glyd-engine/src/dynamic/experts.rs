@@ -2884,6 +2884,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The draft head's experts of a model whose release stacks a layer's in one tensor (Qwen4's small model with its head) are read from a save at each block
+    /// level byte for byte as the loader packs them from the release's whole tensors, the shared expert's two matrices with them (`host_mats`): the save holds
+    /// the head's experts a pack an expert, as it does the model's own, and is described so (`Described::as_saved`), every name of them a pack the save has. The
+    /// release's whole tensors are not in it, so a description that names those is refused. A plan counts the head of either alike.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_saved_draft_heads_stacked_experts_are_the_packs_of_the_release() {
+        use super::{host_mats, of_head, Source};
+        use crate::weights::{member_rows, Layout};
+        use glyd_gpu::safetensors::Checkpoint;
+        let dir = std::env::temp_dir().join(format!("glyd-experts-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        crate::logits::qwen4_mtp_random(&src).unwrap();
+        let (release, _) = crate::runtime::describe::describe_dir(&src).unwrap();
+        let a = Checkpoint::open(&src).unwrap();
+        for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let out = dir.join(level.name());
+            crate::pack::run_with(src.to_str().unwrap(), &out, 4, level, true).unwrap();
+            let (save, _) = crate::runtime::describe::describe_dir(&out).unwrap();
+            let b = Checkpoint::open(&out).unwrap();
+            assert!(save.own_head() && crate::pack::described_head(&save).unwrap() == crate::pack::described_head(&release).unwrap(), "{level:?}: the head");
+            let (mut blocks, mut stacks) = (0, 0);
+            for ((_, m, whole), (_, _, parts)) in of_head(&release, 0).zip(of_head(&save, 0)) {
+                for ((r, x), (_, y)) in whole.iter().zip(parts).filter(|((r, _), _)| r.starts_with("experts_")) {
+                    let (Source::Tensor(n), Source::Experts(each)) = (x, y) else { panic!("{level:?}: {r}: {x:?} in the release, {y:?} in the save") };
+                    assert!(a.get(n).is_some() && b.get(n).is_none() && each.len() == m.experts, "{level:?}: {n}");
+                    for part in each.iter().flatten() {
+                        assert!(member_rows(part).is_some_and(|(of, _, _)| of == n), "{level:?}: {part}");
+                        assert!(b.get(&format!("{part}.glyd_data")).is_some(), "{level:?}: {part}: a pack of the save");
+                    }
+                    stacks += 1;
+                }
+                let read = |roles: &[(String, Source)], ck: &Checkpoint| host_mats(m, roles, ck, level, &release.stored());
+                assert!(read(parts, &b).unwrap() == read(whole, &a).unwrap(), "{level:?}: the save's packs are not the release's");
+                assert!(read(whole, &b).is_err_and(|e| e.msg.contains("no tensor")), "{level:?}: the release's names, read from the save");
+                blocks += 1;
+            }
+            assert_eq!((blocks, stacks), (1, 2), "{level:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Ergo's random model: each layer's experts stacked with every matrix stored [in, out] (`describe::Source::Transposed` of the stack) are read turned
     /// (`Stacked::Turned`), each expert's matrix the description's [out, in], the words the CPU reference loads (and `logits::experts_apart` compares an
     /// engine's stacks with), by its rows alone; the lossless level's pack of the stack is the one of those words. Its router (stored [hidden, experts]) and
