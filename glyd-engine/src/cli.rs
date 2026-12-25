@@ -3572,8 +3572,8 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
     if e.drafts_with_head() && !(head.is_some() && e.head_follows()) {
-        // (the head's rounds are checked and gone back in in the same room. One that follows a server's sequences needs none, as its guesses ride in the steps and one that is not kept is left with the
-        // place its states are in; or it has made its own, where it guesses for a request that runs alone)
+        // (the head's rounds are checked and gone back in in the same room. One that follows a server's sequences needs none: its guesses ride in the steps, and one that is not kept is left with the
+        // row or the place its states are in)
         e.make_guess_room().map_err(oom)?;
     }
     if let Some(h) = head {

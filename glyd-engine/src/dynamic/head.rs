@@ -59,6 +59,21 @@ pub(super) fn state(h: &ModelDesc) -> Slot {
     }
 }
 
+/// Where a pass of the draft head or draft model `h` over `rows` rows leaves the state its next guesses go on from: the slot, and in it the row of each row `ask` that was asked for a guess, in order.
+/// `brief`: the pass moved those rows to its first, with all that is left at them.
+pub(super) fn left(h: &ModelDesc, rows: usize, ask: &[usize], brief: bool) -> (Slot, Vec<usize>) {
+    let k = ask.len();
+    match h.post {
+        // (a state projected back to the model's width is written for the rows asked for alone, from the first row on, where the next pass reads it)
+        Some(_) => (Slot::Hid, (0..k).collect()),
+        None if brief => (state(h), (0..k).collect()),
+        // (the final normed state is what the logits are made from, and moves with it to the pass's last rows)
+        None if joined(h) => (state(h), (rows - k..rows).collect()),
+        // (the residual streams stay at the rows they were made at)
+        None => (state(h), ask.to_vec()),
+    }
+}
+
 /// Whether a draft head's description is of the joined form (`MtpFront::Joined`).
 pub(super) fn joined(h: &ModelDesc) -> bool {
     matches!(h.first, Op::MtpIn { front: MtpFront::Joined { .. }, .. })
