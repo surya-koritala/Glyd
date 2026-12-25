@@ -10,11 +10,13 @@
 //!   - a request that begins as a running one does, from the states kept at a boundary that the running one's reply reached by a step;
 //!   - replies whose tokens are guessed ahead in their steps, one guess in five another token, so that a step's guesses are kept, refused and refused in part, and a sequence goes from steps with
 //!     guesses to steps without and back while it holds rows: against an engine that has a place for the states after each guess, by the same steps; with the sequences sent back in the middle too,
-//!     run again and swapped to the host; and, where a row's bits do not turn on the rows beside it, against the replies without guesses, launched ahead between the steps with some. An engine that
-//!     guesses for a reply alone runs no guess in its steps and holds rows, and one of exact replies takes no guesses at all.
+//!     run again and swapped to the host; and, where a row's bits do not turn on the rows beside it, against the replies without guesses, launched ahead between the steps with some. Where guesses ride
+//!     only beside held rows (`dynamic::held_alone`) there are no such places, and the replies without guesses are the reference of all of these. An engine that guesses for a reply alone runs no guess
+//!     in its steps and holds rows, and one of exact replies takes no guesses at all.
 //!
 //! The first two are run once more on an engine that leaves out the oldest held row (GLYD_ENGINE_HELD=drop), and those with guesses on one that leaves the row of a refused guess among the held ones
-//! (GLYD_ENGINE_HELD=refused): planted mistakes, which have to differ. Every line says what it tried (rows run again, states written, sequences swapped, prompt tokens found, guesses refused), and
+//! (GLYD_ENGINE_HELD=refused), and on one for each kind of state that is a sequence's last inputs, which leaves the refused guess's input there in the place of the last kept one's
+//! (GLYD_ENGINE_HELD=input:STATE): planted mistakes, which have to differ. Every line says what it tried (rows run again, states written, sequences swapped, prompt tokens found, guesses refused), and
 //! fails where that is nothing. `--plant drop`: every line on that engine; `--plant refused`: those with guesses on that one; `--plant wide`: the last without guesses with two prompts in one pass of
 //! more rows than have the bits of their own. All of them are to fail. `--exact`: with exact replies on, which are not launched ahead nor guessed, and go on from a prompt's end (not a model
 //! whose steps are then a pass a sequence: they hold no rows).
@@ -243,8 +245,10 @@ fn replies_of(e: &mut Dyn, users: usize, once: bool, ahead: bool, back: Back, fr
     let lens = [9usize, 70, 23, 130, 41, 17, 33, 64, 65, 12, 100];
     let pass = step(e)?.chunk();
     let len = |i: usize| if once { pass / users - i % 3 } else { lens[i % lens.len()] + i / lens.len() };
+    // (prompts that fit one step together are so short that the small pools run out only under longer replies)
+    let more = if once && matches!(back, Back::Swapped(_)) { 48 } else { 0 };
     let asks: Vec<Ask> = (0..if once { users } else { 2 * users + 1 })
-        .map(|i| Ask::new(user_prompt(i, len(i), vocab), 24 + 5 * (i % 7), At::Round(if once { 0 } else { i })))
+        .map(|i| Ask::new(user_prompt(i, len(i), vocab), 24 + more + 5 * (i % 7), At::Round(if once { 0 } else { i })))
         .collect();
     let mut s = Sched::new(step(e)?, users).keeping(false).recording(true).overlapping(ahead);
     if let Guessed::From(known) = from {
@@ -629,6 +633,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     let was = held.held_done();
     let ((_, want), (text, got)) = (shared(&mut today, TURNS, Some(known), false)?, shared(&mut held, TURNS, Some(known), false)?);
     let (again, _) = since(&held, &was);
+    let unguessed = want.clone();
     let widest = got.iter().map(|g| g.widest).max().unwrap_or(0);
     let hand = if alone { Some(by_hand(step(&mut today)?, &text, &got[0], &got[1])?) } else { None };
     let parts =
@@ -694,45 +699,75 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     // (guessed tokens beside each reply's own: where one is not kept, its sequence's length is set back and that is all. Each step to its end: launched ahead, which steps have guesses turns on how
     // long they take, and with other rows beside it a row may have other bits)
     let now = if plant.is_empty() || plant == "wide" { "1" } else { plant };
-    let lines = [(2usize, Back::No), (4, Back::No), (8, Back::No), (16, Back::No), (8, Back::Again), (8, Back::Swapped(true))];
-    for (how, planted) in if rides { vec![(now, false), ("refused", true)] } else { vec![] } {
-        for small in [false, true] {
-            let mut places = engine("0", small, true)?;
+    // (no engine has places for the states after the guesses of such a description: its replies without guesses are the reference, so every prompt is read in the first step, which no guess has
+    // changed, and the steps after it have so few rows that each has the bits of its own pass. A sequence run again from its tokens would be read beside others in a wider one)
+    let desc = today.desc().clone();
+    let only_held = crate::dynamic::held_alone(&desc);
+    let lines = match only_held {
+        true => vec![(2usize, Back::No), (4, Back::No), (8, Back::No), (8, Back::Swapped(true))],
+        false => vec![(2usize, Back::No), (4, Back::No), (8, Back::No), (16, Back::No), (8, Back::Again), (8, Back::Swapped(true))],
+    };
+    let inputs = crate::dynamic::held_inputs(&desc);
+    // (the tokens one entry of a ring of compressed keys stands for: a guess at the last of them wrote the entry, and is refused there too)
+    let ratio = desc.rings.iter().map(|r| r.ratio.clamp(1, 16)).max().unwrap_or(1);
+    let at_ends = |d: &HeldDone| d.refused_at.iter().skip(ratio - 1).step_by(ratio).sum::<u64>();
+    let mistakes = ["refused".to_string()].into_iter().chain(inputs.iter().map(|(_, state)| format!("input:{state}")));
+    for (how, planted) in if rides { std::iter::once((now.to_string(), false)).chain(mistakes.map(|m| (m, true))).collect() } else { vec![] } {
+        let how = how.as_str();
+        let what = match how.strip_prefix("input:").and_then(|s| inputs.iter().find(|i| i.1.to_string() == s)) {
+            Some((op, _)) => format!("a planted mistake, in the last inputs of {op} a refused guess's in the place of the last kept one's: "),
+            None if planted => "a planted mistake, a refused guess's row left among the held ones: ".to_string(),
+            None => String::new(),
+        };
+        // (one state's mistake is seen on whole pools as on small ones)
+        for small in if how.starts_with("input:") { vec![false] } else { vec![false, true] } {
+            let mut places = if only_held { None } else { Some(engine("0", small, true)?) };
             let mut guess = engine(how, small, true)?;
             let plain = if small { &mut today_small } else { &mut today };
             for &(users, back) in lines.iter().filter(|l| matches!(l.1, Back::Swapped(_)) == small && (!planted || l.0 == 8)) {
-                let known = replies(plain, users, false, back)?.0;
-                let (want, _, _, theirs) = replies_of(&mut places, users, false, false, back, Guessed::From(&known))?;
+                let known = replies_of(plain, users, only_held, false, back, Guessed::No)?.0;
+                let (want, theirs) = match &mut places {
+                    Some(places) => {
+                        let (want, _, _, theirs) = replies_of(places, users, false, false, back, Guessed::From(&known))?;
+                        (want, Some(theirs))
+                    }
+                    None => (known.clone(), None),
+                };
                 let was = guess.held_done();
-                let (got, sent, [rounds, guessed, kept], ours) = replies_of(&mut guess, users, false, false, back, Guessed::From(&known))?;
+                let (got, sent, [rounds, guessed, kept], ours) = replies_of(&mut guess, users, only_held, false, back, Guessed::From(&known))?;
                 let ((again, wrote), n) = (since(&guess, &was), differ(&want, &got));
                 let is = guess.held_done();
-                let (refused, turned) = (is.refused - was.refused, is.turned - was.turned);
-                let tried = kept > 0 && refused > 0 && turned > 0 && again > 0 && wrote > 0 && (back == Back::No || sent > 0);
+                let (refused, turned, ends) = (is.refused - was.refused, is.turned - was.turned, at_ends(&is) - at_ends(&was));
+                let tried = kept > 0 && refused > 0 && ends > 0 && turned > 0 && again > 0 && wrote > 0 && (back == Back::No || sent > 0);
                 say(
                     tried && (n > 0) == planted,
                     format!(
-                        "{}{} replies at {users} users, guessed ahead{}: {n} differ{}; {rounds} rows carried {guessed} guesses, {kept} of them kept, {refused} refused; {turned} times from a step with guesses to one without or back with rows held at both, {again} rows run again, states written {wrote} times",
-                        if planted { "a planted mistake, a refused guess's row left among the held ones: " } else { "" },
+                        "{what}{} replies at {users} users, guessed ahead{}: {n} differ{}; {rounds} rows carried {guessed} guesses, {kept} of them kept, {refused} refused{}; {turned} times from a step with guesses to one without or back with rows held at both, {again} rows run again, states written {wrote} times",
                         want.len(),
                         match back {
                             Back::No => String::new(),
                             Back::Again => format!(", {sent} sent back in the middle and run again"),
                             Back::Swapped(_) => format!(", {sent} sent back in the middle and swapped to the host"),
                         },
-                        alike(&theirs, &ours, &got),
+                        theirs.map_or(String::new(), |t| alike(&t, &ours, &got)),
+                        if ratio > 1 { format!(", {ends} of them the last of the {ratio} tokens of a compressed key") } else { String::new() },
                     ),
                 );
             }
             if !small && !planted {
-                let (want, was) = (shared(&mut places, TURNS, Some(&begins), true)?.1, guess.held_done());
+                let want = match &mut places {
+                    Some(places) => shared(places, TURNS, Some(&begins), true)?.1,
+                    None => unguessed.clone(),
+                };
+                let was = guess.held_done();
                 let got = shared(&mut guess, TURNS, Some(&begins), true)?.1;
                 let ((again, _), refused) = (since(&guess, &was), guess.held_done().refused - was.refused);
                 say(
                     want == got && got[1].found == bound && again > 0 && refused > 0,
                     format!(
-                        "a request that begins as a running one does, whose tokens are guessed ahead: {} of its prompt tokens found, at a boundary the other's reply passed ({bound}); both replies those of the engine with places: {}; {refused} guesses refused, {again} rows run again",
+                        "a request that begins as a running one does, whose tokens are guessed ahead: {} of its prompt tokens found, at a boundary the other's reply passed ({bound}); both replies those of the engine {}: {}; {refused} guesses refused, {again} rows run again",
                         got[1].found,
+                        if only_held { "without guesses" } else { "with places" },
                         want == got
                     ),
                 );
