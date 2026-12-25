@@ -1496,6 +1496,13 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         "Of the sequences sent back for room, those whose cache was swapped to the host and copied back.",
         &one(v[29]),
     );
+    family(
+        &mut o,
+        "glyd_sequences_swap_no_room_total",
+        "counter",
+        "Of the sequences sent back for room, those whose swap would have been quicker than running their tokens again, and for which the computer's memory for swaps had no room.",
+        &one(v[37]),
+    );
     let why: Vec<_> = SENT_BACK.iter().zip(&f.sent_back).map(|(r, c)| (format!("{{reason=\"{r}\"}}"), c.load(Relaxed).to_string())).collect();
     family(
         &mut o,
@@ -1880,6 +1887,7 @@ mod tests {
             "glyd_batch_tokens",
             "glyd_sequences_preempted_total",
             "glyd_sequences_swapped_total",
+            "glyd_sequences_swap_no_room_total",
             "glyd_kv_cache_pages_used",
             "glyd_kv_cache_usage_ratio",
             "glyd_request_queue_time_seconds",
