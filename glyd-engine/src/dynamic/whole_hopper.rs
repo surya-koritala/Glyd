@@ -2,7 +2,7 @@
 //! do exact replies. Each rule is said and tested where it is made; here is that none of them is missing one of the two.
 
 use crate::fold::gpu_code;
-use crate::kern::{causal_conv, mamba2, mla_tiles, prompt_attn, qwen35, small_linear, step_attn};
+use crate::kern::{causal_conv, glm, mamba2, mla_tiles, prompt_attn, qwen35, small_linear, step_attn};
 
 /// A GPU: its compute capability, processors and name.
 type Gpu = ((i32, i32), i32, &'static str);
@@ -21,7 +21,7 @@ fn code((cc, _, name): Gpu) -> i64 {
 /// A layer of experts such as that launch takes.
 const ROUND: crate::experts_tile::Layer = crate::experts_tile::Layer { layout: 0, experts: 128, hidden: 2688, inter: 1856, gated: false, second: true };
 
-const PARTS: [Part; 17] = [
+const PARTS: [Part; 18] = [
     Part { name: "the products of 1 to 16 rows by a shared tile", takes: |(cc, sms, _)| crate::skinny::first_measured(cc, sms), also: &[] },
     Part { name: "the products of a prompt's many rows", takes: |(cc, sms, _)| crate::dense_hopper::measured(cc, sms), also: &[] },
     Part { name: "the experts' products of many rows", takes: |g| crate::experts_hopper::rows_of(code(g), g.1.into()).is_some(), also: &[] },
@@ -43,6 +43,7 @@ const PARTS: [Part; 17] = [
         takes: |g| qwen35::two_passes(code(g), g.1, false),
         also: &["NVIDIA L4", "NVIDIA GeForce RTX 4080 SUPER", "NVIDIA L40S"],
     },
+    Part { name: "a prompt's delta rule with a decay a channel in two passes", takes: |(cc, sms, _)| glm::two_passes(cc, sms, false), also: &[] },
     Part { name: "the attention of a step's rows", takes: |(cc, sms, _)| step_attn::class_takes(cc, sms), also: &[] },
     Part { name: "an attention over latents in tiles", takes: |(cc, sms, _)| mla_tiles::class_takes(cc, sms), also: &[] },
     Part { name: "a prompt's attention in tiles", takes: |g| prompt_attn::tiles_on(code(g), g.1), also: &["NVIDIA L40S"] },
@@ -97,7 +98,7 @@ fn a_part_for_a_whole_hopper_gpu_is_taken_by_no_other() {
 fn exact_replies_take_no_part_of_other_bits() {
     for sms in [114, 132] {
         let h100 = gpu_code((9, 0), "NVIDIA H100 PCIe");
-        assert!(!qwen35::two_passes(h100, sms, true));
+        assert!(!qwen35::two_passes(h100, sms, true) && !glm::two_passes((9, 0), sms, true));
         assert!(prompt_attn::exact_keeps(h100));
         let from = crate::experts_hopper::rows_of(h100, sms.into());
         for rows in [1, 16, 64, 256, 4096, 8192] {

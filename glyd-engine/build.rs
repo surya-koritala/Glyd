@@ -162,6 +162,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/short_conv.cu");
     println!("cargo:rerun-if-changed=kernels/block_draft.cu");
     println!("cargo:rerun-if-changed=kernels/delta.cu");
+    println!("cargo:rerun-if-changed=kernels/delta_channels.cu");
     println!("cargo:rerun-if-changed=kernels/held.cu");
     println!("cargo:rerun-if-changed=kernels/lora.cu");
     println!("cargo:rerun-if-changed=kernels/glm.cu");

@@ -1617,6 +1617,7 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "prompt_attn.cu"  // the attention of a prompt's rows in tiles of keys copied ahead, every family's (after attn.cu: its arguments, scores and sinks)
 #include "step_attn.cu"    // the attention of a step's rows, a sequence's together and its keys cut into parts, every family's (after prompt_attn.cu: its tiles)
 #include "glm.cu"  // GLM-5.3-Flash's kernels (after qwen35.cu and moe.cu: they use their helpers)
+#include "delta_channels.cu"  // the delta rule with a decay a key channel of a prompt in two passes, every family's with the kind (after delta.cu and glm.cu: their helpers)
 #include "mla.cu"  // the latent attention layer kind's and the indexer's (after glm.cu and qwen35.cu: they use their helpers)
 #include "row_steps.cu"  // the small steps of a row and the kernels that run a list of them, every family's (after moe.cu and mla.cu: they use their helpers)
 #include "glm_cb.cu"  // GLM-5.3-Flash's routed experts as codebook rows (after glm.cu)

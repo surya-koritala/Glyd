@@ -53,3 +53,7 @@ sums do not depend on the other rows of its step. The head of the file says what
 
 The attention over latents in glyd-engine/kernels/mla_tiles.cu follows the plan of FlashInfer's kernel for the absorbed form (https://github.com/flashinfer-ai/flashinfer; Apache License 2.0; the FlashInfer
 contributors) as vLLM and SGLang run it. The head of the file says what was taken and what was changed.
+
+The delta rule with a decay for each key channel of a prompt in two passes, glyd-engine/kernels/delta_channels.cu, follows vLLM's chunk_kda (vllm/models/glm5next/nvidia/ops/third_party/kda/kernels.py; Apache
+License 2.0; Copyright contributors to the vLLM project), whose code is taken from flash-linear-attention (MIT License; Copyright (c) 2023-2025, Songlin Yang, Yu Zhang). The head of the file says what was taken
+and what was changed.

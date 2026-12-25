@@ -125,7 +125,7 @@ use crate::gemma4::rotary;
 use crate::gpu_ops::{Gemm, GpuOps};
 use crate::kern::KernG4;
 use crate::kern::{lists, norm_threads, Kern, Rows};
-use crate::kern::{GdnWs, KernMamba2, KernShortConv, ScanParts, SsdWs};
+use crate::kern::{GdnWs, KdaWs, KernMamba2, KernShortConv, ScanParts, SsdWs};
 use crate::kern35::{Kern35, Mat};
 use crate::launch;
 use crate::runtime::config::ModelConfig;
@@ -2396,6 +2396,8 @@ pub struct Dyn {
     scan_parts: Option<ScanParts>,
     /// The gated delta rule's scratch for a prompt's rows.
     gdn: Option<GdnWs>,
+    /// The same of a delta rule with a decay for each key channel.
+    kda: Option<KdaWs>,
     moe_sc: std::cell::OnceCell<crate::moe::MoeScratch>,
     /// The tokens before a prompt chunk's rows (a prompt attention's `start`).
     start: std::cell::Cell<usize>,
@@ -3984,6 +3986,16 @@ impl Dyn {
             })
             .map(|(nk, nv)| GdnWs::sized(nk, nv, ch))
             .transpose()?;
+        // (the rule with a decay for each key channel, likewise; a development build's GLYD_ENGINE_KDA: two-pass, or one-pass)
+        let kda = ops()
+            .filter_map(|op| if let Op::KdaDelta { heads, .. } = *op { Some(heads) } else { None })
+            .max()
+            .filter(|_| match crate::tune!("GLYD_ENGINE_KDA").as_deref() {
+                Some(way) => way == "two-pass",
+                None => crate::kern::glm::two_passes(dev.cc, dev.sms, rows::exact()),
+            })
+            .map(KdaWs::sized)
+            .transpose()?;
         let mut e = Dyn {
             dev,
             lib,
@@ -4017,6 +4029,7 @@ impl Dyn {
             part,
             ssd,
             scan_parts,
+            kda,
             gdn,
             moe_sc,
             start: std::cell::Cell::new(0),
@@ -5276,20 +5289,13 @@ impl Dyn {
                     copy_d2d_async(k.ptr + (self.checked * (row + heads * 128) * 2) as u64, bb, n * heads * 2, s)?;
                 }
                 // (a verify pass's rows one after another, as steps)
-                self.kglm.delta(
-                    s,
-                    self.chunked && n > 1 && !verifying,
-                    p.slot(Slot::Xc) + self.rows_before(3 * heads * 128),
-                    p.slot(Slot::Qo) + self.rows_before(heads * 128),
-                    p.small[dt_bias].ptr,
-                    p.small[a_log].ptr,
-                    bb,
-                    self.state(state),
-                    p.slot(Slot::Core) + self.rows_before(heads * 128),
-                    n as i32,
-                    heads as i32,
-                    bound,
-                )?;
+                let (xc, fg) = (p.slot(Slot::Xc) + self.rows_before(3 * heads * 128), p.slot(Slot::Qo) + self.rows_before(heads * 128));
+                let (dtb, al, st, core) = (p.small[dt_bias].ptr, p.small[a_log].ptr, self.state(state), p.slot(Slot::Core) + self.rows_before(heads * 128));
+                if self.chunked && n > 1 && !verifying {
+                    self.kglm.delta_prompt(s, self.kda.as_ref(), xc, fg, dtb, al, bb, st, core, n as i32, heads as i32, bound)?;
+                } else {
+                    self.kglm.delta(s, false, xc, fg, dtb, al, bb, st, core, n as i32, heads as i32, bound)?;
+                }
                 self.mark("linear attention: delta rule")
             }
             Op::KdaOut { w, heads, w32, iq } => {

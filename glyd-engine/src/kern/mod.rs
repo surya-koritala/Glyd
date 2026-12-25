@@ -21,7 +21,7 @@ pub mod steps;
 
 pub use block_draft::KernBlockDraft;
 pub(crate) use gemma4::KernG4;
-pub use glm::{mla_positions, mla_smem, Hc, KernGlm, GM_CHUNK_SMEM, GM_D, GM_HC, GM_L, GM_NP};
+pub use glm::{mla_positions, mla_smem, Hc, KdaWs, KernGlm, GM_CHUNK_SMEM, GM_D, GM_HC, GM_L, GM_NP};
 pub use lora::KernLora;
 pub(crate) use mamba2::scan_noted_bytes;
 pub use mamba2::{KernMamba2, ScanParts, SsdWs, MAMBA2_CHUNK, MAMBA2_HEAD, MAMBA2_STATE};
