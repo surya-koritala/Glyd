@@ -692,10 +692,10 @@ mod tests {
         socket.read_to_string(&mut reply).unwrap();
         reply
     }
-    /// An address nothing listens at.
+    /// An address nothing listens at. The system gives this port to nobody; one that a listener has
+    /// just let go may be another test's a moment later, which then gets this test's request.
     fn closed() -> SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
+        ([127, 0, 0, 1], 1).into()
     }
 
     /// A request asked at a machine is answered as at the coordinator's own API, at whichever of
@@ -725,7 +725,7 @@ mod tests {
     /// ask again.
     #[test]
     fn a_client_is_told_where_nothing_coordinates() {
-        let mut cluster = Cluster::new();
+        let cluster = Cluster::new();
         let (reply, machine, _) = cluster.ask(&cluster.token, &[closed(), closed()], |_| (), whole);
         assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
         assert!(reply.contains("\r\nRetry-After: 5\r\n"), "{reply}");
@@ -733,12 +733,7 @@ mod tests {
         let said: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(said["error"]["retryable"], true);
         assert_eq!(machine, Err(Error::Transport));
-        // (the API's listener is gone)
-        let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        let gone = ClientListener::bind(any, ListenerBudget::default()).unwrap();
-        let api = std::mem::replace(&mut cluster.api, gone);
-        let address = api.local_addr().unwrap();
-        drop(api);
+        // (nothing listens where the coordinator's API should be)
         std::thread::scope(|threads| {
             let machine = threads.spawn(|| {
                 let asked = cluster.door.accept().unwrap();
@@ -750,7 +745,7 @@ mod tests {
                     .peers
                     .accept()
                     .unwrap()
-                    .passed(&reader, address, || None)
+                    .passed(&reader, closed(), || None)
             });
             let door = cluster.door.local_addr().unwrap();
             let mut socket = TcpStream::connect(door).unwrap();
