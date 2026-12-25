@@ -41,6 +41,8 @@ pub(crate) struct PromptTiles {
     /// The blocks of `d256_few` this GPU runs at once: its processors, times those a processor has room for. Up to that many the smaller blocks took less time on an L40S (one a processor) and an
     /// H100 (two), past it more.
     few_most: u32,
+    /// Whether exact replies keep the kernels before (`exact_keeps`).
+    exact_keeps: bool,
 }
 
 /// Whether a prompt's attention takes this kernel on a GPU of this code (`fold::gpu_code`). Two things decide it. A model's words, which follow from the kernel's bits: a generation's GPUs compute
@@ -56,6 +58,12 @@ fn tiles_on(code: i64, sms: i32) -> bool {
         HOPPER => sms >= HOPPER_SMS,
         _ => false,
     }
+}
+
+/// Whether an exact reply keeps the kernels before on a GPU of this code that takes the tiles: on Hopper, so that its bits stay what they were. On Ada those held exact by a pass a prompt have had the tiles
+/// since the tiles are there.
+fn exact_keeps(code: i64) -> bool {
+    crate::fold::generation(code) != crate::fold::ADA
 }
 
 /// The processors of the smallest whole Hopper GPU, the H100 PCIe, which the kernel was timed on; a part of a GPU has fewer.
@@ -86,7 +94,13 @@ impl PromptTiles {
                 form::<crate::kt::attn_tile_512>(dev, (2, 2, smem(512, 2, 2, 16, true)))?
             },
             few_most,
+            exact_keeps: exact_keeps(crate::fold::gpu_code(dev.cc_pair(), &dev.name)),
         }))
+    }
+
+    /// Whether a prompt's rows take the tiles, `exact`: every reply is to be the reply alone.
+    pub fn takes(&self, exact: bool) -> bool {
+        !(exact && self.exact_keeps)
     }
 
     /// The attention of `a.n` rows of one sequence at rising positions (`a.kpos`) over a bf16 cache, a ring or pages, into `a.out`. Its tiles of keys begin at multiples of their size
@@ -402,6 +416,9 @@ mod tests {
             assert!(on((9, 0), name, sms), "{name}");
         }
         assert!(!on((9, 0), "NVIDIA H100 PCIe", 60));
+        // (exact replies keep each generation's own bits)
+        let keeps = |cc, name| exact_keeps(crate::fold::gpu_code(cc, name));
+        assert!(keeps((9, 0), "NVIDIA H100 PCIe") && keeps((9, 0), "NVIDIA H200") && !keeps((8, 9), "NVIDIA L40S"));
     }
 
     /// Every form but the wide one of heads of 512 fits an Ada block's shared memory, and that one a Hopper block's.
