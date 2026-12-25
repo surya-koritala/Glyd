@@ -4500,7 +4500,11 @@ impl Dyn {
         // (no prompt's kernel writes floats: the tile's or its own)
         #[cfg(feature = "dev")]
         self.as_a_prompts(p, m);
-        if self.first_takes(p, m) {
+        // (the tile of 1 to 16 rows is the layers': by `sumcheck` the longest head's sums lean by it more than they may, so a head's keep the few-row product. A development build's
+        // GLYD_ENGINE_HEAD_SLICES=1 makes every launch of a head's up to 64 rows by the tile, to compare)
+        let sliced = crate::tune!("GLYD_ENGINE_HEAD_SLICES").as_deref() == Some("1");
+        let first = |n: usize| choice::head_by_tile(self.first_takes(p, n), sliced);
+        if first(m) {
             return self.skinny.first(s, &p.pack, x, (y, true), m).map(|_| true);
         }
         if self.tile_takes(p, m) {
@@ -4508,7 +4512,6 @@ impl Dyn {
         }
         let few = m <= rows::EXACT_ROWS || self.dec.get() >= m;
         let own = few && m <= self.same_rows_most();
-        let sliced = crate::tune!("GLYD_ENGINE_HEAD_SLICES").as_deref() == Some("1");
         if choice::head_at_once(m, own, self.hopper_steps(), sliced)
             && crate::fold::linear_wide_alike(&p.pack, x, m as i64, y, (self.ws.ptr, self.ws.bytes, self.done.ptr), s)?
         {
@@ -4521,7 +4524,7 @@ impl Dyn {
         for at in (0..m).step_by(most) {
             let n = most.min(m - at);
             // (sixteen rows and fewer of a head whose rows together the few-row product does not take: the products of so many rows, as `lin_whole` has them)
-            if own && m > n && self.first_takes(p, n) {
+            if own && m > n && first(n) {
                 self.skinny.first(s, &p.pack, x + at as u64 * xs, (y + at as u64 * ys, true), n)?;
             } else if own && m > n && self.skinny_takes(p, n) {
                 self.skinny.gemv_wide(s, &p.pack, x + at as u64 * xs, y + at as u64 * ys, n)?;

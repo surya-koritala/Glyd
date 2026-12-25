@@ -70,6 +70,11 @@ pub(super) fn way(m: usize, dec: usize, takes: impl Fn(Ask) -> Result<bool>) -> 
     })
 }
 
+/// Whether a head's rows of a launch are by the tile of 1 to 16 rows where it takes the matrix (`first`): only where a development build asks for it (`sliced`, `head_at_once`).
+pub(super) fn head_by_tile(first: bool, sliced: bool) -> bool {
+    first && sliced
+}
+
 /// Whether a head's `m` rows are the library's product all at once, by one of its kernels at every number of them (`fold::linear_wide_alike`): where Hopper's own product makes the rows of a step past 16
 /// (`steps`), which writes no floats, and a row's bits are not to turn on how many such rows there are (`same`). `sliced`: in launches of 16 rows by their own tile (GLYD_ENGINE_HEAD_SLICES=1, a development build's).
 pub(super) fn head_at_once(m: usize, same: bool, steps: bool, sliced: bool) -> bool {
@@ -213,11 +218,12 @@ mod tests {
         }
     }
 
-    /// A head's rows past 16 are the library's at once on a GPU whose step has Hopper's own product, and nowhere else; 16 rows and fewer keep their tile.
+    /// A head's rows past 16 are the library's at once on a GPU whose step has Hopper's own product, and nowhere else; none are by the tile that the layers' 1 to 16 rows have, unless it is asked for.
     #[test]
     fn a_heads_rows_past_sixteen_are_at_once_where_a_steps_are_hoppers() {
         for m in 1..=80 {
             assert_eq!(head_at_once(m, true, true, false), (17..=64).contains(&m), "{m}");
+            assert!(!head_by_tile(true, false) && head_by_tile(true, true) && !head_by_tile(false, true));
             assert!(!head_at_once(m, true, true, true) && !head_at_once(m, true, false, false) && !head_at_once(m, false, true, false), "{m}");
         }
     }
