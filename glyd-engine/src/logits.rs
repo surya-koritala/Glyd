@@ -9675,7 +9675,8 @@ mod tests {
         }
         assert_eq!(by_key[&rtx], ["dense@penguin", "nemotron-h@kestrel", "nemotron-h@penguin", "qwen35@penguin"]);
         assert_eq!(by_key[&l4], ["dense@penguin", "nemotron-h@kestrel", "nemotron-h@penguin"]);
-        assert_eq!(by_key[&a10], ["gemma4@penguin"]);
+        // (none of an A10: the one recorded there held Gemma 4 with its attention's scores in bf16, and no other is until that class is visited again)
+        assert!(!by_key.contains_key(&a10), "{:?}", by_key.get(&a10));
         assert_eq!(fixture_name("nemotron-h", Some(&l4), "kestrel"), "nemotron-h.sm89-l4-58sm.kestrel.json.gz");
         assert_eq!(fixture_name("qwen35", None, "penguin"), "qwen35.json.gz");
         for key in [&rtx, &l4] {
@@ -10277,8 +10278,8 @@ mod tests {
             // 2026-12-05: so does the reference of its Gated DeltaNet, and its case's draw is that day's, `QWEN35_HEAD` 0.6)
             ("dense", 0xe762_52be_e332_9938),
             ("qwen35", 0xda16_52d0_d72e_17d7),
-            // (Gemma 4's since 2026-12-03: the reference takes the embedding's factor in bf16, as the model does)
-            ("gemma4", 0xcfee_5ba0_5909_0f81),
+            // (Gemma 4's since 2026-12-25: its attention's scores stay f32, as the release's class has them by itself)
+            ("gemma4", 0x8064_74e1_4fc2_4c53),
         ];
         assert_eq!(got, want.iter().map(|(n, h)| (n.to_string(), *h)).collect::<Vec<_>>());
     }
