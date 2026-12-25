@@ -315,10 +315,10 @@ impl GenerationStream {
         self.remaining_records -= 1;
         Ok(())
     }
-    fn start(&mut self) -> Result<()> {
+    fn start(&mut self, wait: Duration) -> Result<()> {
         self.guard.check()?;
         self.wire
-            .set_deadline(self.guard.deadline.min(Instant::now() + RECORD_TIME));
+            .set_deadline(self.guard.deadline.min(Instant::now() + wait));
         Ok(())
     }
     pub fn send_record(&mut self, record: &impl Serialize) -> Result<()> {
@@ -330,7 +330,7 @@ impl GenerationStream {
         limit: usize,
     ) -> Result<()> {
         let result = (|| {
-            self.start()?;
+            self.start(RECORD_TIME)?;
             let bytes = serde_json::to_vec(record)?;
             if bytes.len() > limit {
                 return Err(Error::Capacity);
@@ -347,11 +347,19 @@ impl GenerationStream {
         result
     }
     pub fn receive_record<T: DeserializeOwned>(&mut self) -> Result<T> {
-        self.receive_record_limit(starlings_protocol::MAX_JSON_BYTES)
+        self.receive_record_within(RECORD_TIME)
+    }
+    /// `receive_record`, of a record that may take up to `wait` to come (its sender has other
+    /// requests' work to end first). A peer that is gone ends the wait at once.
+    pub fn receive_record_within<T: DeserializeOwned>(&mut self, wait: Duration) -> Result<T> {
+        self.receive(starlings_protocol::MAX_JSON_BYTES, wait)
     }
     pub(crate) fn receive_record_limit<T: DeserializeOwned>(&mut self, limit: usize) -> Result<T> {
+        self.receive(limit, RECORD_TIME)
+    }
+    fn receive<T: DeserializeOwned>(&mut self, limit: usize, wait: Duration) -> Result<T> {
         let result = (|| {
-            self.start()?;
+            self.start(wait)?;
             let mut prefix = [0; 4];
             self.wire.read_exact(&mut prefix)?;
             let length = u32::from_be_bytes(prefix) as usize;

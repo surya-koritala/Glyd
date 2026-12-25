@@ -145,7 +145,10 @@ fn supervise(
     // #1316: the stage's ports are taken before its engine loads (minutes for a release), so a
     // port another program holds is said at once, and the first machine can try its path to this
     // one meanwhile. Nothing connected is served before the engine is ready.
-    let control = PeerListener::bind(route.listen, ListenerBudget::default())
+    // (every request comes from the coordinator, one address: its share is every session's, and
+    // those of requests that have just ended)
+    let share = 2 * pipeline::MAX_SESSIONS;
+    let control = PeerListener::bind(route.listen, ListenerBudget::with_share(share))
         .map_err(security)
         .inspect_err(|e| eprintln!("STAGE_PORT: {} ({e})", route.listen))?;
     // One data listener for each session slot (GLY-190).

@@ -380,7 +380,7 @@ pub(crate) fn help() {
         "  starlings join --model glyd/Qwen3.8-27B-linnet            or: with this copy of the model (none: its own, or the first machine's files)"
     );
     println!(
-        "  (options: --cluster NAME --no-announce --ctx N --sessions 1|2 --drafts N --host IP --engine FILE --gpu-lib FILE --yes)"
+        "  (options: --cluster NAME --no-announce --ctx N --sessions 1-16 --drafts N --host IP --engine FILE --gpu-lib FILE --yes)"
     );
     println!();
     println!("Usage: starlings [--help | --version | doctor | probe CACHE_DIRECTORY]");

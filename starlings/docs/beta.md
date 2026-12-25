@@ -12,8 +12,9 @@ NVIDIA GPUs under Linux.
 - Linux x86_64 with glibc 2.28 or newer (Ubuntu 20.04 or newer, Debian 11, RHEL 8) and an NVIDIA
   driver for CUDA 13 (driver 580 or newer; `nvidia-smi` must work).
 - For two machines: both on one LAN with private addresses (10.x, 172.16-31.x, 192.168.x), and room
-  for the model on both disks. The first machine takes TCP 9741-9742 and 9761-9762 from the second; the
-  second takes 9770-9772 from the first.
+  for the model on both disks. The first machine takes TCP 9741-9743 and one port a session from
+  9841 from the second; the second takes 9770 and one a session from 9857 from the first (`up` prints
+  them; with `--sessions 1` or `2` they are 9761-9762 and 9771-9772).
 - About half the model's size free on each GPU (the 27B: about 10 GB each), plus 1 GiB.
 
 ## Install
@@ -142,9 +143,10 @@ still needs to be measured.
 
 - **Hardware:** two GPUs, two machines at most, NVIDIA only, Linux only, the Qwen3.5 family only.
 - **Context:** 4096 tokens by default (`--ctx`), and at most 1024 tokens in an answer.
-- **Concurrency:** one request at a time, unless the first machine starts with `--sessions 2`
-  (the second takes it from the join code).
-- **Network:** fixed ports (9741-9743, 9750-9751, 9760-9762, 9770-9772), and private addresses only. Machines on
+- **Concurrency:** as many requests at once as fit on the GPUs, up to 8, or as `--sessions` says
+  (1 to 16). The first machine decides; the second takes the number from the plan.
+- **Network:** fixed ports (9741-9743, 9750-9751, 9760, 9770, and one a session from 9841 and from
+  9857), and private addresses only. Machines on
   public addresses need a private network (a VPN) first.
 - **Failures:** if a stage's engine dies, `up` and `join` restart that stage; a request in
   flight then fails. If a machine goes away, its requests fail within a minute.

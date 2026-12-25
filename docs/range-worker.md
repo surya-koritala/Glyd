@@ -75,7 +75,7 @@ instead, below).
 State ownership and reset: the KV of a stage's full-attention layers lives in the stage (bf16, `context_tokens` positions,
 written by position); the convolution state (bf16) and the delta-rule state (fp32) of its linear-attention layers live in
 the stage. `begin_session` zeroes the states and sets the position to 0; the KV is overwritten as positions are used.
-One session at a time per stage by default; `--sessions 2` gives each of two sessions its own KV, states and graph (below). The first stage also holds the embedding
+One session at a time per stage by default; `--sessions N` gives each of up to 16 sessions its own KV and states (below). The first stage also holds the embedding
 (packed), the last the final norm and the LM head.
 
 In the engine the same thing in one process is `Dyn::stage_rows(tokens, at, io, head)` (the first stage embeds `tokens`,
@@ -97,8 +97,8 @@ MODEL is a directory (a glyd/NAME-LEVEL snapshot, a lossless glyd-v4 save, or a 
 id in the cache; `ORG/NAME:level` takes glyd/NAME-level from the cache. `--head-rows N` (1 to 64 and the chunk; 1 by
 default): the most rows the last stage's head runs on in one chunk; each row more costs the last stage `vocab x 2 + 8`
 bytes and the LM head's workspace for that many rows where it needs more (Qwen3.5-9B linnet, `--head-rows 8`: 3,476,536
-bytes more scratch, the workspace unchanged). `--sessions N` (1 or 2; 1 by default): the sessions open at once, each with
-its own KV, states and graph, made at `prepare` ([two sessions a stage](#two-sessions-a-stage---sessions-2)). `--layout L` packs a checkpoint
+bytes more scratch, the workspace unchanged). `--sessions N` (1 to 16; 1 by default): the sessions open at once, each with
+its own KV and states, made at `prepare` ([several sessions a stage](#several-sessions-a-stage---sessions-n)). `--layout L` packs a checkpoint
 at load in that layout (`i6` kestrel, `i5` linnet, `i4` wren, `mma` or `mma12` penguin; a saved directory keeps its own);
 `--fp8-coded` holds an FP8 release's matrices coded (the same values in about 7 bits of 8) where a plan says only that fits, as `serve` does. `--places N
 --host-bytes B` keeps a mixture's experts in this computer's memory, as `serve` does where the GPUs do not hold them: N of a layer's have a place on the
@@ -119,12 +119,13 @@ before anything is allocated, and the worker ends (the stream is not trusted pas
 
 | op | request | reply |
 | :--- | :--- | :--- |
-| `describe` | | `protocol`, `build`, `incarnation`, `pid`, `model` (dir, family, layers, hidden, vocab, level, weights: the level, the layout asked or `own`, and `fp8` `coded` or `gpu`, which every stage of one cluster must share), `stage` (layers, first, last, embedding, final_norm, lm_head, sampling), `boundary` (dtype, byte_layout, bytes_per_row, tensors, tokens, in, out, positions), `state` (kv, recurrent, reset, verify), `limits` (context_tokens, chunk_tokens, max_head_bytes, max_body_bytes, sessions: `--sessions`, 1 by default, kept_replies, kept_reply_bytes, head_rows: the last stage's `--head-rows`, 0 on the others, verify_rows: 8), `ops`, `device` |
+| `describe` | | `protocol`, `build`, `incarnation`, `pid`, `model` (dir, family, layers, hidden, vocab, level, weights: the level, the layout asked or `own`, and `fp8` `coded` or `gpu`, which every stage of one cluster must share), `stage` (layers, first, last, embedding, final_norm, lm_head, sampling), `boundary` (dtype, byte_layout, bytes_per_row, tensors, tokens, in, out, positions), `state` (kv, recurrent, reset, verify), `limits` (context_tokens, chunk_tokens, max_head_bytes, max_body_bytes, sessions: `--sessions`, 1 by default, step_rows: the most rows of one `run_step`, 16, kept_replies, kept_reply_bytes, head_rows: the last stage's `--head-rows`, 0 on the others, verify_rows: 8), `ops`, `device` |
 | `inspect` | | `available` false before `prepare`; after it: `layers` [{layer, kind, weights_bytes, kv_bytes_per_token, state_bytes}], `embedding_bytes`, `lm_head_bytes`, `small_tensors_bytes`, `kv_bytes_per_token`, `state_bytes`, `boundary_bytes_per_token`, and the allocation (below) |
 | `prepare` | | loads the stage: `instance` (a handle), `load_s`, `describe`, `weights_bytes`, `kv_bytes`, `state_bytes`, `scratch_bytes`, `engine_bytes`, `peak_bytes`, `device` {name, compute_capability, free_bytes, total_bytes}. A second `prepare` is refused until `unload` |
 | `commit` | `instance` | `committed`, `ready`. Nothing runs before it |
 | `begin_session` | `instance` | `session` (a handle), `context_tokens`, `kv_bytes`, `state_bytes` (the session's own), `tokens` 0. The states zeroed. While fewer than `limits.sessions` are open |
 | `run_chunk` | `session`, `phase` (prefill, decode), `position_start`, `head` (true: the last stage runs the head on the last row), the first stage: `tokens` [ids]; a later stage: `rows` and the body (the boundary of the stage before); the last stage: `logits` true for the body in bf16, `"f32"` for it in floats (`body` {dtype} says which), `head_rows` k (1 by default: the head on the last k rows, at most the chunk and `--head-rows`), `sampling` {temperature, top_p, top_k, min_p, seed, step} (below; with head_rows 1); any stage: `verify` true (a verify chunk: phase decode, 1 to `verify_rows` rows), `keep_previous` K (below: drafted tokens) | `rows`, `position_end`; a stage that is not the last: the body (the boundary) and `body` {what, rows, bytes}; the last, with `head`: `token`, `logit` (the last row's: the greedy token, or the drawn one and its logit), `tokens` [the greedy token of each of the k rows] where `head_rows` was given, and the logits' body where asked (`body` {what, dtype, rows k, width, bytes}) |
+| `run_step` | `rows` [{`session`, `position_start`, `token` where the stage reads the ids (the first; a later one whose layers do), `sampling` on the last stage where the token is to be drawn}]: a decode step of 1 to `step_rows` sessions, a token each, each session once; a later stage's body is the rows' boundary, one row after another (each its tensors in the declared order) | `rows` [{`ok`, `position_end`, and on the last stage `token` and `logit`; or `ok` false, `error` and `cancelled` (whether the session takes no more chunks; false: it is as it was)}], in the request's order; `passes` (how many the rows took); a stage that is not the last: the body (the boundary rows of the entries that ran, in order) and `body` {what, rows, bytes} ([below](#a-step-of-several-sessions-run_step)) |
 | `status` | `session` (optional) | `state` (empty, idle, running, cancelling, cancelled), `incarnation`, `instance`, `session`, `session_cancelled`, `tokens` (the named session's, else the earliest begun open one's), `running` {id, op, ms, session} or null, `sessions` [{session, tokens, cancelled}] (every open one, in the order begun), `draws` {from_gpu, read_row} (the sampled tokens this process drew from what its GPU made of the row, and by reading the whole row: none is to be of the second). Answered by the control thread at once, whatever runs |
 | `cancel` | `session` | the status (that session's). The session takes no more chunks; a chunk under way runs to its end, its output is withdrawn (its reply is an error), the state has it. Another session is not touched. `end_session` closes it |
 | `end_session` | `session` | `ended`, `tokens`, `cancelled`. Waits its turn behind a chunk under way |
@@ -206,15 +207,16 @@ the decode attention's parts for 8 rows (a 16-layer stage of Qwen3.5-9B: 25,755,
 In the engine: `Dyn::verify_rows(tokens, at, io, head)` (`stage_rows` as a verify pass), `Dyn::rewind(keep)`,
 `Dyn::verified()` (the last chunk's start and rows where it was one), `Dyn::keep_states()` (the copy alone).
 
-## Two sessions a stage: --sessions 2
+## Several sessions a stage: --sessions N
 
-For a pipeline of two requests: stage 0 runs request B's chunk while stage 1 runs request A's. `--sessions 2` makes room at
-`prepare` for two sessions. Each has its own keys and values (the whole context's), its own linear-attention states, its
-own copy of them for a verify chunk (made at its first one) and its own one-row graph, captured on its buffers at
-`prepare`. The activations, the workspaces, the head's outputs and a verify pass's attention parts are the stage's,
-shared: one pass at a time on a stage, the requests run in the order they came, as before. In the engine:
-`Dyn::add_seqs(k)`, `Dyn::select(i)` (swaps the sequence's buffers, position, verify state and graph in; nothing is
-copied).
+For a pipeline of several requests: stage 0 runs some requests' rows while stage 1 runs the others'. `--sessions N` (at most
+16) makes room at `prepare` for N sessions. Each has its own keys and values (the whole context's) and its own
+linear-attention states; the activations, the workspaces, the head's outputs and a verify pass's attention parts are the
+stage's, shared: one pass at a time on a stage, the requests run in the order they came. A prompt's chunk and a verify chunk
+are one session's pass (`run_chunk`); the next token of several sessions is one pass for them all (`run_step`, below). In the
+engine: `Dyn::stage_seqs(n, head_rows)`. Where the model's rows may share a pass the sessions' keys and values are the
+scheduler's pages, each session's whole context reserved for it; elsewhere each session is a sequence of its own
+(`Dyn::add_seqs(k)`, `Dyn::select(i)`: the sequence's buffers, position, verify state and graph swapped in, nothing copied).
 
 - `describe`: `limits.sessions` is N. With `--sessions 1` (the default) describe is what it was, byte for byte.
 - `prepare`: `kv_bytes`, `state_bytes` and `engine_bytes` count every session's. `begin_session`'s `kv_bytes` and
@@ -225,20 +227,34 @@ copied).
 - `run_chunk`, `end_session` and `cancel` name their session; the chunk runs on that session's buffers only.
   `position_start`, `verify` and `keep_previous` are each session's own: a verify chunk of A, then chunks of B, then A's
   `keep_previous` is right.
-- `cancel` marks the named session only. The other session goes on as if nothing happened: its chunks run, its state is
+- `cancel` marks the named session only. The others go on as if nothing happened: their chunks run, their state is
   not touched, before and after the cancelled one's `end_session`. A chunk of the cancelled session under way runs to
   its end and its reply is an error, as before.
-- `end_session` ends that session; the other goes on. `unload` is refused while any is open.
+- `end_session` ends that session; the others go on. `unload` is refused while any is open.
 - `status` takes an optional `session`. Its `session`, `session_cancelled` and `tokens` are that session's, or the
   earliest begun open session's where none is named (with one session: that one, as before). `state` is `running` while
-  any request runs on the stage (either session's), `cancelling` while a request of this session runs after its cancel,
+  any request runs on the stage (any session's), `cancelling` while a request of this session runs after its cancel,
   `cancelled` where this session is cancelled, else `idle` (`empty` before `prepare`). `running` carries `session` (the
-  session the request names, or null). `sessions` lists every open session, {session, tokens, cancelled}, in the order
+  session the request names, or null, as for a `run_step`). `sessions` lists every open session, {session, tokens, cancelled}, in the order
   begun. A `status` naming a session that is not open is refused, as `cancel` is.
 - One change for one session too: `session_cancelled` is true and `state` `cancelled` as soon as a cancel is asked. Before,
   a cancel with no chunk under way left `session_cancelled` false and `state` `idle` until the next request ran.
 
-Cost on the RTX 4080 SUPER, Qwen3.5-9B linnet ([the record](../benchmarks/gpu/rtx4080s-range-sessions-2026-10-22/README.md)).
+### A step of several sessions: run_step
+
+One pass takes the next row of each session named, whatever their positions; every row is bit for bit the one that session's
+own `run_chunk` of it gives (the token, the logit, the boundary handed on), so which sessions share a step changes no answer.
+Models whose rows do not share a pass to the bit take the same request in a pass a row (`passes` says how many). Every entry
+is checked by itself before anything runs (its session open and not cancelled, its position the session's next, its token in
+the vocabulary, its boundary's numbers finite, its `sampling` readable): one that fails is refused alone, with `cancelled`
+false, and leaves its session as it was, and the others run. A session cancelled while the step runs gets no output of it. A
+pass that fails ends every session that had a row in it (`cancelled` true): its rows may have run. A step takes no `verify`,
+no `keep_previous` (a session that drops rows of a verify chunk goes on with `run_chunk`), no `head_rows` and no `logits`.
+The whole request is refused where it has no rows, more than `step_rows`, a session twice, or a body of another size.
+
+`rangecheck MODEL --steps N` checks it (below).
+
+Cost of a session on the RTX 4080 SUPER, Qwen3.5-9B linnet ([the record](../benchmarks/gpu/rtx4080s-range-sessions-2026-10-22/README.md)).
 A session more on a stage of 16 layers: its keys and values (16,384 bytes a token: 134,217,728 at ctx 8,192) and its
 states (25,755,648 bytes); prepare's `engine_bytes` 3,677,122,908 with `--sessions 1`, 3,837,096,284 with 2; the
 device's free bytes 5.7 MB lower still (the graph, the driver's rounding). Its room and graph are made at `prepare` in
@@ -252,6 +268,7 @@ linear-attention) a session is 64 KiB a token and 147 MiB of states for the whol
 
 ```
 glyd-engine rangecheck MODEL[:level] [--prompt 1024] [--new 256] [--cut L | --cuts A,B] [--ctx N] [--chunk N] [--device D] [--no-graph] [--workers [--worker-exe PATH] [--sessions 2]]
+glyd-engine rangecheck MODEL[:level] --steps N [--plant swapped] [--prompt 1024] [--new 256] [--cut L | --cuts A,B] [--ctx N] [--chunk N] [--device D]
 ```
 
 A development build's command (it loads the model three times and is a proof, not a tool). `--worker-exe`: the workers
@@ -288,6 +305,14 @@ difference and exits 1.
 Each run's SHA-256 of (tokens, logits) is printed. On a random model: `glyd-engine logitsmodel qwen35 DIR --servable` (the
 tokenizer and chat template `--workers` needs; `qwen35-wide` is the other dense shape), then `glyd-engine rangecheck DIR:linnet
 --workers [--sessions 2]` (the verify chunks are checked at linnet only).
+
+With `--steps N` it checks the steps of N sessions instead, on worker processes that hold N: N prompts of different lengths,
+each answered by itself first (`run_chunk` alone), then all at once: every session past its prompt one row of a step, the
+prompts' chunks between the steps, sessions that join late or sit steps out, one drawn by a request's sampler, one cancelled
+on its way. What every stage hands on for every row, and every token with its logit, must be what the session's own passes
+gave, to the bit. In the same run one session's passes are run twice (the control), and workers with a planted mistake (two
+sessions' caches swapped in a step) must differ; `--plant swapped` puts the mistake in the workers that are checked, and the check
+then fails.
 
 ## Macs and NVIDIA GPUs in one pipeline: `--boundary residual`
 
@@ -332,8 +357,9 @@ nothing on the command line changes. What differs from a stage on an NVIDIA GPU:
   several passes (the last of at least the head's rows), with the same boundary and logits as one pass. The head on at
   most 8 rows (`--head-rows`).
 - Sampling: a chunk's `sampling` is drawn as on an NVIDIA GPU, by glyd serve's sampler on the last row, from the row's
-  f32 logits read on the host (the token a GPU's view of the row gives, seed for seed). Two sessions a stage
-  (`--sessions 2`), each its own keys and values.
+  f32 logits read on the host (the token a GPU's view of the row gives, seed for seed). Up to 16 sessions a
+  stage (`--sessions N`), each its own keys and values; a `run_step` takes the rows in one pass, each with the bits
+  of its own.
 - Not on Metal yet, refused in words before a chunk runs: `verify` chunks and `keep_previous`. `describe` says
   `verify_rows` 0.
 - A release given with penguin's layout (`--layout mma` or `mma12`, as `glyd cluster` names penguin) runs as stored: the
@@ -354,7 +380,7 @@ nothing on the command line changes. What differs from a stage on an NVIDIA GPU:
 | Describe: version/capability, incarnation, model, level, boundary profile, device, pools, ops, limits | `describe`: all of it but the pool inventory (the allocation is `prepare`'s and `inspect`'s, the engine's own counters) and a `content_hash` of the boundary contract (the boundary is the `boundary` object; hash it on your side) |
 | InspectModel: a complete cost profile before loading | `inspect` answers from the loaded stage's actual allocations; before `prepare` it says `available: false`. Costs from the config alone are not given |
 | Prepare / Commit | `prepare` loads and allocates (the KV for `--ctx`, the states, the scratch); `commit` is a state transition (nothing runs before it). Readiness is `prepare`'s success; there is no partial allocation to roll back |
-| BeginSession with client-owned session/generation, sampling settings | `begin_session` gives the worker's session handle; `--sessions` (1 or 2) sessions a stage at a time; the context is the worker's `--ctx`; sampling is per chunk on the last stage: greedy, or `sampling` with a seed and a step (serve's sampler; the logits as a body where asked). Client-named sessions and generations are the caller's mapping onto the handle |
+| BeginSession with client-owned session/generation, sampling settings | `begin_session` gives the worker's session handle; `--sessions` (1 to 16) sessions a stage at a time; the context is the worker's `--ctx`; sampling is per chunk on the last stage: greedy, or `sampling` with a seed and a step (serve's sampler; the logits as a body where asked). Client-named sessions and generations are the caller's mapping onto the handle |
 | RunChunk with DataScope/StepIdentity, ordered TensorLayouts | `run_chunk` with `position_start`, `phase`, `head`, the tokens (first stage) or `rows` and one body in the declared order (residual, mlp_out). The layouts are fixed per model (describe) and not sent with each chunk; the worker checks the body's length against `rows` |
 | Status / completion, independently responsive | `status` from the control thread while a chunk runs (`running` {id, op, ms}); completion is the chunk's own reply |
 | Cancel: withdraw output, report drain after the device is done | `cancel` marks the session; a chunk under way completes (one GPU pass, not interrupted), its reply is an error and its output is withdrawn; `status` says cancelling until then, then cancelled; `end_session` after it |
@@ -386,7 +412,7 @@ nothing on the command line changes. What differs from a stage on an NVIDIA GPU:
 
 ## Known limits
 
-- At most 2 sessions a stage (`--sessions`), fixed at start; their room is made at `prepare` whether used or not. One
+- At most 16 sessions a stage (`--sessions`: as many rows as one pass takes with each row's bits those of its own pass), fixed at start; their room is made at `prepare` whether used or not. One
   sequence a session. Passes on a stage are one at a time (the sessions share the activations). Sampling on the last stage draws the last row only (head_rows 1), with
   no penalties and no logit_bias; the logits come back for anything else on the caller's side.
 - The head on at most 64 rows of a chunk (`--head-rows`, fixed at start): past 64 rows a product decodes its matrix
