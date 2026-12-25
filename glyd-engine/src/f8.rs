@@ -239,6 +239,27 @@ impl F8Mat {
             _ => Ok(()),
         }
     }
+
+    /// `linear` with its sums not rounded: y [m, n] of floats (a head's logits), by the engine's own kernels; false where they do not take the matrix, y then not made.
+    ///
+    /// # Safety
+    /// As `linear`.
+    pub unsafe fn linear_wide(&self, x: u64, m: usize, y: u64, ws: (u64, usize, u64), s: crate::ffi::Stream) -> Result<bool> {
+        let (n, k) = (self.n as i64, self.k as i64);
+        let (c, out) = self.tp(s, 2 * m * self.n)?;
+        let (yy, w) = (out.unwrap_or(y), (self.core.ptr, self.heads.ptr, self.var.ptr));
+        for r0 in (0..m).step_by(ROWS) {
+            let (mm, xa, ya) = ((m - r0).min(ROWS) as i64, x + (r0 as i64 * k * 2) as u64, yy + (r0 as i64 * n * 4) as u64);
+            if !crate::fold::on() || !crate::fold::f8_linear(self.h, w, (n, k, 0, self.scale.ptr, (k + 127) / 128), (xa, mm, (ya, true)), ws, s)? {
+                return Ok(false);
+            }
+        }
+        // (a float is two of the 16-bit values a gather moves)
+        if let (Some(c), Some(o)) = (c, out) {
+            c.gather(s, o, m, 2 * self.n, y, 2 * self.tp_rows)?;
+        }
+        Ok(true)
+    }
 }
 
 /// The matrix of `members` stacked by rows as a checkpoint releases it in FP8, each member E4M3 with its fp32 scales of 128 x 128 blocks beside it

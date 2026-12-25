@@ -1447,8 +1447,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token past the 64
   likeliest of its place is ranked 65, the least its rank can be, where the GPU gives those alone) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
   own `prompt_logprobs`. A plain completion's `echo` with `logprobs` takes the same path: its `logprobs` list the prompt's tokens first, the first with `null`.
-  Such a prompt is read whole, since a block found in the cache holds no logits, in its own prompt passes with the model's head on every row, its logits
-  kept in fp32 where a step's are rounded to bf16 (a head kept as FP8 or at the ibis level gives bf16 logits here too): the figures are those passes', the
+  Such a prompt is read whole, since a block found in the cache holds no logits, in its own prompt passes with the model's head on every row: the figures are those passes', the
   reply after them is the one the request has without the option, and the first choice reads the prompt for all of its choices. The passes hold that prompt
   alone, and shorter pieces of it while other requests' replies are written, so those go on between them: such a reply waits about as long for one as for a
   plain prompt's pass, and longer where more than 64 likeliest tokens a place are asked for. A piece of another size may give a figure other last bits: the

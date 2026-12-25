@@ -425,7 +425,8 @@ mod tests {
             // (the server a batch run starts is given the TLS flags empty: plain HTTP on 127.0.0.1, whatever the config file sets for serve)
             ("batch.rs", "", &["batch"], &["tls-cert", "tls-client-auth", "tls-client-ca", "tls-key"]),
             ("bench.rs", "", &["bench"], &[]),
-            ("plan.rs", "", &["fit"], &[]),
+            // (`--with` is `serve`'s: the plan of the first of two models that share the GPU is made there)
+            ("plan.rs", "", &["fit"], &["with"]),
             ("load_mode.rs", "", &["run", "serve", "service", "fit"], &[]),
             ("kv_host.rs", "", &["serve", "service", "fit"], &[]),
             ("offload.rs", "offload_args", &["run", "serve"], &[]),

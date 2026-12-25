@@ -2762,6 +2762,9 @@ pub struct LoadPlan {
     /// The keys and values in the executor's 12-bit lossless pages (GLYD_KV=lossless asked for them, and they reserve no more than bf16 for this plan:
     /// `sizing::one_gpu_pages`), else bf16. The loader takes the plan's word (src/cli.rs `twelve_bit_pages`).
     pub kv12: bool,
+    /// Of `kv`, what a server's sequences keep beside their recurrent states so that a step writes those once in several tokens (`sizing::with_notes`; src/dynamic/held_rows.rs). 0: the
+    /// states are written at every step, or the model has none that it costs a step to move.
+    pub notes: u64,
     /// Activations and workspaces of the engine, and a draft model's memory.
     pub work: u64,
     pub draft: u64,
@@ -2884,6 +2887,10 @@ impl LoadPlan {
         if self.tables > 0 {
             plan["tables_bytes"] = self.tables.into();
         }
+        // (the notes kept beside recurrent states, where the plan has room for them: the other plans read as they did before the field)
+        if self.notes > 0 {
+            plan["state_notes_bytes"] = self.notes.into();
+        }
         // (the draft head of a model that has one: the other plans read as they did before the field)
         match &self.head {
             Head::None => {}
@@ -2917,13 +2924,18 @@ impl LoadPlan {
     /// The plan in words, for the line `run` says before it loads and `fit` prints.
     pub fn text(&self) -> String {
         let mut s = format!(
-            "{} level, {} tokens of context{}: {} of weights on the GPU, {} of cache ({}), {} for the engine's work{}, {} kept free; {} of the {}'s {} free",
+            "{} level, {} tokens of context{}: {} of weights on the GPU, {} of cache ({}{}), {} for the engine's work{}, {} kept free; {} of the {}'s {} free",
             self.level,
             self.context,
             if self.users > 1 { format!(" for each of {} users", self.users) } else { String::new() },
             gb(self.weights_on_gpu()),
             gb(self.kv),
             if self.kv12 { "keys and values in 12-bit pages" } else { "keys and values in bf16" },
+            if self.notes > 0 {
+                format!(", {} MiB of it for notes that save writing the recurrent states at every step", self.notes >> 20)
+            } else {
+                String::new()
+            },
             gb(self.work),
             if self.draft > 0 { format!(", {} for the draft model", gb(self.draft)) } else { String::new() },
             gb(self.reserve),
@@ -6212,14 +6224,41 @@ pub mod sizing {
         }
     }
 
-    /// The room of a round of guesses that the plan of `a` has for the model `low` (`dynamic::guess_room`): none where no reply is guessed ahead, by what is asked (`--no-draft`,
-    /// `--exact-replies`) or for a model that writes none (an embedding model, a reranker).
+    /// The plan `p` of a server of the model `low` (`head`: the rings of its own draft head's keys and values) with the notes its sequences keep beside their recurrent states, where they have room
+    /// (`SeqRoom::noted`, the engine's own rule). They come last: of what the GPU has left after all the plan counts, every user's whole context and the reserve among it, so that no context, user or
+    /// level is given up for them. Where the GPU is full they are of the conversations' room, a small part of it at most, and the plan's bytes are what they were. Not for two models that share the GPU
+    /// (`--with`), of which the first is to leave the second its part; not beside 12-bit pages.
+    pub(crate) fn with_notes(a: &Args, p: LoadPlan, low: &crate::dynamic::ModelDesc, head: &[crate::dynamic::Ring]) -> LoadPlan {
+        let whole = p.spread.as_ref().is_none_or(|s| s.devices.len() <= 1 && s.cuts.is_empty() && !s.across);
+        // (exact replies of experts that are in the expert cache or in the hummingbird level's block are a pass a sequence: `Dyn::rows_apart`)
+        let apart = a.has("exact-replies") && (p.experts.is_some() || p.level == "hummingbird");
+        if !served(a) || !whole || apart || p.draft > 0 || p.kv12 || a.has("with") {
+            return p;
+        }
+        // (a loader of the dynamic route turns no guessing on: `cli::open_dynamic`)
+        let guessed = p.head.held().is_some() || p.kind != Kind::Dynamic && guesses_asked(a);
+        let head = if p.head.held().is_some() { head } else { &[] };
+        let spare = p.free.saturating_sub(p.gpu_total());
+        let more = crate::dynamic::notes_planned(low, p.users, guessed)
+            .and_then(|notes| Some((notes, crate::dynamic::SeqRoom::beside(low, head, p.context, p.chunk).noted(p.users, p.kv, notes, spare)?)));
+        let Some((notes, more)) = more else { return p };
+        let mut noted = LoadPlan { kv: p.kv + more, notes, ..p };
+        // (the bytes of its one GPU, where the plan says them a GPU)
+        noted.spread.iter_mut().flat_map(|s| s.stage_bytes.first_mut()).for_each(|b| *b += more);
+        noted
+    }
+
+    /// Whether replies are guessed ahead, by what is asked (`--no-draft`, `--exact-replies`) and for a model that writes any (not an embedding model or a reranker).
+    fn guesses_asked(a: &Args) -> bool {
+        !(a.has("no-draft") || a.has("exact-replies") || crate::runtime::context::Context::current().embedding.get().is_some())
+    }
+
+    /// The room of a round of guesses that the plan of `a` has for the model `low` (`dynamic::guess_room`): none where no reply is guessed ahead (`guesses_asked`).
     pub(crate) fn guess_room(a: &Args, low: &crate::dynamic::ModelDesc) -> u64 {
-        let none = a.has("no-draft") || a.has("exact-replies") || crate::runtime::context::Context::current().embedding.get().is_some();
-        if none {
-            0
-        } else {
+        if guesses_asked(a) {
             crate::dynamic::guess_room(low)
+        } else {
+            0
         }
     }
 
@@ -6296,6 +6335,7 @@ pub mod sizing {
                 bf16: self.bf16,
                 kv: self.kv(users, ctx),
                 kv12: self.twelve(),
+                notes: 0,
                 work: chunk.1,
                 draft: self.draft,
                 head: Head::None,
@@ -6860,6 +6900,8 @@ pub mod sizing {
         /// What its passes take, by the server's users and context.
         pub room: crate::dynamic::HeadRoom,
         pub per_token: u64,
+        /// The rings of its keys and values, which are in the pools of the model's.
+        pub rings: Vec<crate::dynamic::Ring>,
         /// Its keys' and values' block 0 in the pools (`block_zero`), taken once: a row of a ring of compressed entries stands for several tokens.
         pub zero: u64,
         /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
@@ -7203,6 +7245,7 @@ pub mod sizing {
                     // (one that follows the sequence that runs alone takes no row beside others')
                     experts: moe.is_some() && room.places(),
                     room,
+                    rings: h.rings,
                 }))
             }
         };
@@ -7367,7 +7410,9 @@ pub mod sizing {
         let mut lv = level_of(a, model, &name, layout, c, gen, packed, asked)?;
         lv.draft_model = draft_model_bytes(a, packed, layout, asked)?;
         // (the GPU's rule sizes the weights the GPUs hold; the tables read by rows on the host are the plan's too, #970)
-        let p = lossy_plan_of(a, &name, layout, c, free, gpu, host, devs, asked, &lv)?.with_tables(lv.tables);
+        let p = lossy_plan_of(a, &name, layout, c, free, gpu, host, devs, asked, &lv)?;
+        let rings = lv.head.as_ref().and_then(|h| h.as_ref().ok()).map_or(&[][..], |h| &h.rings);
+        let p = lv.layers.iter().fold(p, |p, l| with_notes(a, p, &l.low, rings)).with_tables(lv.tables);
         tables_locked(a, &name, &p, host)?;
         Ok(p)
     }
@@ -7407,7 +7452,7 @@ pub mod sizing {
 
     /// `lossy_plan_inner` of the level `lv` of the model `name`, at the context `asked` (None: the most that fits).
     #[allow(clippy::too_many_arguments)]
-    fn lossy_plan_of(
+    pub(crate) fn lossy_plan_of(
         a: &Args,
         name: &str,
         layout: Layout,
@@ -7890,6 +7935,7 @@ pub mod sizing {
             bf16: lv.bf16,
             kv: seq,
             kv12: false,
+            notes: 0,
             // (each stage its engine's work: a GPU named twice works for two; the first stage's the vision tower's room too, `LevelOf::tower`)
             work: devices.len() as u64 * lv.staged_work(seqs) + lv.tower,
             draft: 0,
@@ -8948,6 +8994,7 @@ pub mod sizing {
             bf16: 0,
             kv,
             kv12: false,
+            notes: 0,
             work: work * cache.devices.len() as u64 + tower,
             draft: 0,
             head: Head::None,
@@ -9300,7 +9347,7 @@ pub mod sizing {
         let held =
             |seq: Option<crate::dynamic::SeqRoom>, pages: bool| size_dynamic_held(a, name, table, dir, c, row, devs, host, reach, ctx, users, &low, seq, pages);
         let Some(t) = (if twelve_pages(a) { crate::dynamic::SeqRoom::pages(&low, ctx, DYN_CHUNK) } else { None }) else {
-            return held(bf16, false);
+            return held(bf16, false).map(|p| with_notes(a, p, &low, &[]));
         };
         let fewer = bf16.as_ref().is_some_and(|b| t.most_bytes(users) <= b.most_bytes(users));
         match (held(bf16, false), held(Some(t), true)) {
@@ -9308,6 +9355,7 @@ pub mod sizing {
             (Err(_), Ok(p)) => Ok(p),
             (b, _) => b,
         }
+        .map(|p| with_notes(a, p, &low, &[]))
     }
 
     /// The description of the model `c` lowered as the dynamic route's loaders lower it, for `max_pos` positions (`split::lowered_of`), or the refusal of the
@@ -10000,6 +10048,7 @@ pub mod sizing {
             bf16: 0,
             kv,
             kv12: pages,
+            notes: 0,
             work,
             draft: 0,
             head: Head::None,
@@ -10497,6 +10546,7 @@ mod tests {
             bf16: 0,
             kv: 0,
             kv12: false,
+            notes: 0,
             work: 0,
             draft: 0,
             head: Head::None,

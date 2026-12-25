@@ -93,19 +93,37 @@ extern "C" __global__ void qk_norm_rope(const bf16* qkv, int stride, const bf16*
     o[i + 64] = f2b(o2);
 }
 
-// The first largest of V bf16 logits, V a multiple of 8 (torch.argmax's choice among ties): its index into *token, its value into *value.
-// One block of 1024 threads a row of logits [rows, V]: row r's into token[r] and value[r].
-extern "C" __global__ void argmax_bf16(const bf16* logits, int V, int* token, float* value) {
-    logits += (size_t)blockIdx.x * V;
+// A head's logits are floats, the product's sums as they are, and every reader of them below takes floats (the few layouts whose product only rounds have it widened first, `widen_bf16`).
+
+// A float's bits as an unsigned number that grows with the value (-0 and +0 the same).
+__device__ __forceinline__ unsigned f32_key(unsigned b) {
+    if (b == 0x80000000u) b = 0;
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// The value of such a number.
+__device__ __forceinline__ float f32_of_key(unsigned key) { return __uint_as_float((key & 0x80000000u) ? key & 0x7FFFFFFFu : ~key); }
+
+// A token t and its logit x as one number, the larger the earlier in a draw's order: the larger logit first, of equal ones the smaller token.
+__device__ __forceinline__ unsigned long long draw_key(float x, int t) {
+    return ((unsigned long long)f32_key(__float_as_uint(x)) << 32) | (unsigned long long)(0xFFFFFFFFu - (unsigned)t);
+}
+
+// The first largest of each row of logits [rows, V], V a multiple of 8 (torch.argmax's choice among ties): row r's index into token[r], its value into value[r].
+// Grid [rows, parts], 1024 threads: a row is read by `parts` blocks, 16 KiB each in turn, since one multiprocessor alone takes as long for a long row as the whole GPU for many. Each
+// leaves its largest in most[r], and the last of them writes the row's and leaves most[r] and ended[r] zero, as the next launch needs them (one part: neither is touched).
+extern "C" __global__ void argmax_f32(const float* logits, int V, int* token, float* value, unsigned long long* most, int* ended) {
+    const int row = blockIdx.x, parts = gridDim.y;
+    logits += (size_t)row * V;
     float best = -INFINITY;
     int bi = 0x7fffffff;
-    for (int c = threadIdx.x; c * 8 < V; c += blockDim.x) {  // (V a multiple of 8: 16-byte loads)
-        uint4 q = *reinterpret_cast<const uint4*>(logits + (size_t)c * 8);
-        const bf16* p = reinterpret_cast<const bf16*>(&q);
+    for (int c = blockIdx.y * blockDim.x + threadIdx.x; c * 4 < V; c += parts * blockDim.x) {  // (V a multiple of 8: 16-byte loads)
+        const float4 q = *reinterpret_cast<const float4*>(logits + (size_t)c * 4);
+        const float p[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
-        for (int k = 0; k < 8; k++) {
-            float v = b2f(p[k]);
-            int i = c * 8 + k;
+        for (int k = 0; k < 4; k++) {
+            const float v = p[k];
+            const int i = c * 4 + k;
             if (v > best || (v == best && i < bi)) {
                 best = v;
                 bi = i;
@@ -139,193 +157,42 @@ extern "C" __global__ void argmax_bf16(const bf16* logits, int V, int* token, fl
                 bi = oi;
             }
         }
-        if (threadIdx.x == 0) {
-            token[blockIdx.x] = bi;
-            value[blockIdx.x] = best;
+        if (threadIdx.x != 0) return;
+        if (parts > 1) {
+            if (bi != 0x7fffffff) atomicMax(&most[row], draw_key(best, bi));
+            __threadfence();
+            if (atomicAdd(&ended[row], 1) != parts - 1) return;
+            __threadfence();
+            const unsigned long long key = atomicExch(&most[row], 0ull);
+            ended[row] = 0;
+            best = key ? f32_of_key((unsigned)(key >> 32)) : -INFINITY;
+            bi = key ? (int)(0xFFFFFFFFu - (unsigned)key) : 0x7fffffff;
         }
+        token[row] = bi;
+        value[row] = best;
     }
 }
 
-// The TOPK largest of V bf16 logits per row, largest first, equal values by the smaller index first (the order the host's sampler takes its candidates in): their indices into tok[row * TOPK + j] and their values into
-// val[row * TOPK + j] (as float). V a multiple of 8, at least TOPK. One block of 1024 threads a row (a step's rows side by side).
-// A value's 16 bits are made an unsigned number that grows with the value (-0 and +0 the same), and the TOPK-th largest is found by two histograms of 8 bits each (the high byte over the row, the low byte over the high byte's bin); then
-// one pass in index order takes every number above it and the first of those equal to it, by block-wide counts, so that which of several equal values is taken does not depend on the order the threads run in; a last step ranks the TOPK.
+// The largest logits a row gives its reader, the host's candidates (`topk64_f32`).
 #define TOPK 64
 
-__device__ __forceinline__ unsigned bf16_key(unsigned short b) {
-    if (b == 0x8000u) b = 0;
-    return (b & 0x8000u) ? (~b & 0xFFFFu) : (b | 0x8000u);
-}
-
-// Eight logits of row at chunk c (16 bytes).
-__device__ __forceinline__ uint4 load_chunk(const unsigned short* row, int c) {
-    return *reinterpret_cast<const uint4*>(row + (size_t)c * 8);
-}
-
-__device__ __forceinline__ void topk64_impl(const bf16* logits, int V, int* tok, float* val) {
-    __shared__ unsigned hist[256];
-    __shared__ unsigned hist32[256 * 32];  // a lane's counters apart from the other lanes' (the values of a row crowd into a few bins: counters shared by a warp's lanes would be updated one lane at a time)
-    __shared__ unsigned sel[5];  // the high byte, the numbers above its bin, then the low byte, how many equal ones to take, the numbers above the threshold
-    __shared__ int s_idx[TOPK];
-    __shared__ unsigned short s_bits[TOPK];
-    __shared__ unsigned wg[32], we[32];
-    __shared__ unsigned run[2];
-    const unsigned short* row = reinterpret_cast<const unsigned short*>(logits) + (size_t)blockIdx.x * V;
-    const int nch = V / 8;  // 16-byte loads
-    // pass 1: the high bytes
-    const int lane0 = threadIdx.x & 31;
-    for (int i = threadIdx.x; i < 256 * 32; i += blockDim.x) hist32[i] = 0;
-    __syncthreads();
-    for (int c = threadIdx.x; c < nch; c += blockDim.x) {
-        const uint4 q = load_chunk(row, c);
-        const unsigned short* p = reinterpret_cast<const unsigned short*>(&q);
-#pragma unroll
-        for (int k = 0; k < 8; k++) atomicAdd(&hist32[(bf16_key(p[k]) >> 8) * 32 + lane0], 1u);
-    }
-    __syncthreads();
-    for (int b = threadIdx.x; b < 256; b += blockDim.x) {
-        unsigned t = 0;
-        for (int l = 0; l < 32; l++) t += hist32[b * 32 + l];
-        hist[b] = t;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        unsigned acc = 0;
-        int b = 255;
-        for (; b > 0; b--) {
-            if (acc + hist[b] >= TOPK) break;
-            acc += hist[b];
-        }
-        sel[0] = b;
-        sel[1] = acc;
-    }
-    __syncthreads();
-    // pass 2: the low bytes of the elements in that bin
-    const unsigned hi = sel[0];
-    for (int i = threadIdx.x; i < 256 * 32; i += blockDim.x) hist32[i] = 0;
-    __syncthreads();
-    for (int c = threadIdx.x; c < nch; c += blockDim.x) {
-        const uint4 q = load_chunk(row, c);
-        const unsigned short* p = reinterpret_cast<const unsigned short*>(&q);
-#pragma unroll
-        for (int k = 0; k < 8; k++) {
-            const unsigned key = bf16_key(p[k]);
-            if ((key >> 8) == hi) atomicAdd(&hist32[(key & 0xFFu) * 32 + lane0], 1u);
-        }
-    }
-    __syncthreads();
-    for (int b = threadIdx.x; b < 256; b += blockDim.x) {
-        unsigned t = 0;
-        for (int l = 0; l < 32; l++) t += hist32[b * 32 + l];
-        hist[b] = t;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const unsigned want = TOPK - sel[1];
-        unsigned acc = 0;
-        int b = 255;
-        for (; b > 0; b--) {
-            if (acc + hist[b] >= want) break;
-            acc += hist[b];
-        }
-        sel[2] = b;
-        sel[3] = want - acc;
-        sel[4] = sel[1] + acc;
-        run[0] = 0;
-        run[1] = 0;
-    }
-    __syncthreads();
-    const unsigned thr = (hi << 8) | sel[2], need_eq = sel[3], n_above = sel[4];
-    // pass 3: the numbers above the threshold, and the first `need_eq` equal to it, in index order
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarps = blockDim.x >> 5;
-    for (int base = 0; base < nch; base += blockDim.x) {
-        const int c = base + threadIdx.x;
-        unsigned short bits[8];
-        unsigned gm = 0, em = 0;  // bit k: element k is above the threshold, equal to it
-        if (c < nch) {
-            const uint4 q = load_chunk(row, c);
-            const unsigned short* p = reinterpret_cast<const unsigned short*>(&q);
-#pragma unroll
-            for (int k = 0; k < 8; k++) {
-                bits[k] = p[k];
-                const unsigned key = bf16_key(p[k]);
-                gm |= (key > thr ? 1u : 0u) << k;
-                em |= (key == thr ? 1u : 0u) << k;
-            }
-        }
-        const unsigned g = __popc(gm), e = __popc(em);
-        // inclusive scans over the warp, then over the warps' totals
-        unsigned ig = g, ie = e;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const unsigned tg = __shfl_up_sync(0xffffffffu, ig, o), te = __shfl_up_sync(0xffffffffu, ie, o);
-            if (lane >= o) {
-                ig += tg;
-                ie += te;
-            }
-        }
-        if (lane == 31) {
-            wg[warp] = ig;
-            we[warp] = ie;
-        }
-        __syncthreads();
-        unsigned wog = 0, woe = 0;
-        for (int w = 0; w < warp; w++) {
-            wog += wg[w];
-            woe += we[w];
-        }
-        unsigned tot_g = 0, tot_e = 0;
-        for (int w = 0; w < nwarps; w++) {
-            tot_g += wg[w];
-            tot_e += we[w];
-        }
-        unsigned og = run[0] + wog + ig - g, oe = run[1] + woe + ie - e;
-#pragma unroll
-        for (int k = 0; k < 8; k++) {
-            if ((gm >> k) & 1u) {
-                s_idx[og] = c * 8 + k;
-                s_bits[og] = bits[k];
-                og++;
-            }
-            if ((em >> k) & 1u) {
-                if (oe < need_eq) {
-                    s_idx[n_above + oe] = c * 8 + k;
-                    s_bits[n_above + oe] = bits[k];
-                }
-                oe++;
-            }
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            run[0] += tot_g;
-            run[1] += tot_e;
-        }
-        __syncthreads();
-    }
-    // the ranks: by key, largest first, the smaller index first among equal keys
-    if (threadIdx.x < TOPK) {
-        const int j = threadIdx.x;
-        const unsigned kj = bf16_key(s_bits[j]);
-        const int ij = s_idx[j];
-        int rank = 0;
-        for (int m = 0; m < TOPK; m++) {
-            const unsigned km = bf16_key(s_bits[m]);
-            rank += (km > kj || (km == kj && s_idx[m] < ij)) ? 1 : 0;
-        }
-        tok[blockIdx.x * TOPK + rank] = ij;
-        val[blockIdx.x * TOPK + rank] = __uint_as_float((unsigned)s_bits[j] << 16);
+// The product y [n] (bf16) of a head whose kernels only round it (an old layout's), widened into the logits' floats x [n]. Grid-stride, 256 threads, eight values a thread
+// at a time (n a multiple of 8, both on 16 bytes).
+extern "C" __global__ void __launch_bounds__(256) widen_bf16(const bf16* y, long long n, float* x) {
+    for (long long c = blockIdx.x * 256ll + threadIdx.x; c * 8 < n; c += gridDim.x * 256ll) {
+        const uint4 q = *reinterpret_cast<const uint4*>(y + c * 8);
+        const bf16* p = reinterpret_cast<const bf16*>(&q);
+        float4* d = reinterpret_cast<float4*>(x + c * 8);
+        d[0] = make_float4(b2f(p[0]), b2f(p[1]), b2f(p[2]), b2f(p[3]));
+        d[1] = make_float4(b2f(p[4]), b2f(p[5]), b2f(p[6]), b2f(p[7]));
     }
 }
 
-extern "C" __global__ void __launch_bounds__(1024) topk64_bf16(const bf16* logits, int V, int* tok, float* val) {
-    topk64_impl(logits, V, tok, val);
-}
-
-// A row's logits at n tokens, as f32 (exact: a bf16 widened): out[i] = row[idx[i]], each idx below the row's length (the host checks). A log-probability's token
+// A row's logits at n tokens: out[i] = row[idx[i]], each idx below the row's length (the host checks). A log-probability's token
 // where it is not among the row's largest (src/sched.rs `pick`): that token's own logit, not the row.
-extern "C" __global__ void __launch_bounds__(256) gather_bf16(const bf16* row, const int* idx, int n, float* out) {
+extern "C" __global__ void __launch_bounds__(256) gather_f32(const float* row, const int* idx, int n, float* out) {
     const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) out[i] = __bfloat162float(row[idx[i]]);
+    if (i < n) out[i] = row[idx[i]];
 }
 
 // The 12-bit KV pages' arguments of n rows from their positions (src/dynamic/kvpages.rs): row r's slot, its block's page (tab[p / 16], or p / 16 where there is no table) times 16 plus p % 16;
@@ -387,19 +254,19 @@ extern "C" __global__ void __launch_bounds__(256) step_ids(const int* src, const
     if (ids32) ids32[i] = t;
 }
 
-// The sum over each row of V bf16 logits [rows, V] of exp((x - max) / temp): the normalizer of the host's top-p cut over a row's largest logits (src/sampler.rs). The difference and the quotient in fp32 as the host forms them (the same
-// exponents), each exponential by expf (within 2 ulp), eight of them added in fp32 and the eights in fp64: out[row] (topkcheck holds it within 2e-6 of the sum in fp64). maxv[row]: the row's largest (argmax_bf16's value). V a multiple of 8.
+// The sum over each row of V logits [rows, V] of exp((x - max) / temp): the normalizer of the host's top-p cut over a row's largest logits (src/sampler.rs). The difference and the quotient in fp32 as the host forms them (the same
+// exponents), each exponential by expf (within 2 ulp), eight of them added in fp32 and the eights in fp64: out[row] (topkcheck holds it within 2e-6 of the sum in fp64). maxv[row]: the row's largest (argmax_f32's value). V a multiple of 8.
 // One block of 1024 threads a row.
-extern "C" __global__ void expsum_bf16(const bf16* logits, int V, const float* maxv, float temp, double* out) {
+extern "C" __global__ void expsum_f32(const float* logits, int V, const float* maxv, float temp, double* out) {
     logits += (size_t)blockIdx.x * V;
     const float mx = maxv[blockIdx.x];
     double acc = 0.0;
     for (int c = threadIdx.x; c * 8 < V; c += blockDim.x) {  // (V a multiple of 8: 16-byte loads)
-        const uint4 q = *reinterpret_cast<const uint4*>(logits + (size_t)c * 8);
-        const bf16* p = reinterpret_cast<const bf16*>(&q);
+        const float4 a = *reinterpret_cast<const float4*>(logits + (size_t)c * 8), b = *reinterpret_cast<const float4*>(logits + (size_t)c * 8 + 4);
+        const float p[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
         float s = 0.f;
 #pragma unroll
-        for (int k = 0; k < 8; k++) s += expf(__fdiv_rn(b2f(p[k]) - mx, temp));
+        for (int k = 0; k < 8; k++) s += expf(__fdiv_rn(p[k] - mx, temp));
         acc += (double)s;
     }
     __shared__ double sh[32];
@@ -413,12 +280,12 @@ extern "C" __global__ void expsum_bf16(const bf16* logits, int V, const float* m
     }
 }
 
-// ---- A prompt's log-probabilities (src/dynamic/score.rs): the head on every row of a prompt's pass, its logits fp32 and made a block of B vocabulary entries at a time (`gemm3o`), what a
-// log-probability takes of a row carried from block to block, so that no row's whole logits are ever held.
+// ---- What a head does after its product, and a prompt's log-probabilities (src/dynamic/score.rs): the head on every row of a prompt's pass, its logits made a block of B vocabulary entries
+// at a time (`gemm3o`), what a log-probability takes of a row carried from block to block, so that no row's whole logits are ever held.
 
-// The head's steps after its product on such a block x [n, B] of the entries from v0 on, in the order the head has them and with no rounding between them: an entry's factor (chan [V], null: none),
-// the multiplier (0: none), the soft-cap (0: none), the four-part correction (fix: r0 .. r3, then t0 .. t3, as `logit_fix`'s; null: none), and the entries m0 to m1, which the head never writes
-// (`kinds::Head::MASKED`).
+// The head's steps after its product on x [n, B], the entries from v0 on (a step's whole rows: v0 0, B the vocabulary), in the order the head has them and with no rounding between them: an
+// entry's factor (chan [V], null: none), the multiplier (0: none), the soft-cap (0: none), the four-part correction (fix, null: none: with r0 .. r3 its first four numbers and t0 .. t3 the
+// others, x + t0 relu(r0 - x) + t1 relu(x - r1) + t2 relu(r2 - x)^2 + t3 relu(x - r3)^2), and the entries m0 to m1, which the head never writes (`kinds::Head::MASKED`).
 extern "C" __global__ void __launch_bounds__(256) logits_steps_f32(float* x, int n, int B, int v0, const float* chan, float mult, float cap, const float* fix, int m0, int m1) {
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n * B; i += gridDim.x * 256) {
         const int t = v0 + i % B;
@@ -434,8 +301,13 @@ extern "C" __global__ void __launch_bounds__(256) logits_steps_f32(float* x, int
     }
 }
 
+// x [n] += y [n], floats: a drafting head's second matrix's output on its first's logits.
+extern "C" __global__ void __launch_bounds__(256) logits_add_f32(float* x, const float* y, int n) {
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) x[i] += y[i];
+}
+
 // A block's part of each row's figures, x [n, B] the entries from v0 on (B a multiple of 8) and tok, val [n, TOPK] its largest (`topk64_f32`), into what the blocks before left (v0 0: nothing yet):
-// the TOPK largest of both, largest first, equal values by the smaller entry (ctok, cval); the sum of exp(x - the largest of both), eight terms added in fp32 and the eights in fp64 as `expsum_bf16`'s,
+// the TOPK largest of both, largest first, equal values by the smaller entry (ctok, cval); the sum of exp(x - the largest of both), eight terms added in fp32 and the eights in fp64 as `expsum_f32`'s,
 // the sum before brought to the new largest; and the logit of the row's token next[row], where it is one of the block's. One block of 1024 threads a row.
 extern "C" __global__ void __launch_bounds__(1024) logits_fold_f32(const float* x, int B, int v0, const int* next, const int* tok, const float* val, int* ctok, float* cval, double* sum, float* own) {
     __shared__ float a[TOPK], b[TOPK];
@@ -491,24 +363,24 @@ extern "C" __global__ void __launch_bounds__(1024) logits_fold_f32(const float* 
 
 // ---- The row a request's draw sees, made on the GPU (src/sampler.rs `Proc`, `Resolved`; src/kern/mod.rs `ProcGpu`): the penalties, a bias and the tokens taken out (an allowed list,
 // a grammar's mask, a least length) put on the model's row before its candidates, sums and buckets are made, so that the host draws from those of the row it would have made and
-// never reads the row. Row r of W (floats, V a row) is made from row src[r] of the step's bf16 logits; mask: `words` words a row (1 + (V + 31) / 32), the first nonzero where the row
+// never reads the row. Row r of W (floats, V a row) is made from row src[r] of the step's logits; mask: `words` words a row (1 + (V + 31) / 32), the first nonzero where the row
 // has a mask, then token t's bit in word 1 + t / 32, bit t % 32.
 
 // Each token's logit where the row's mask allows it, -inf where it does not (as the host's sampler takes a token out). V a multiple of 8; grid (x, rows), 256 threads, eight tokens a thread
 // at a time.
-extern "C" __global__ void __launch_bounds__(256) proc_fill(const bf16* logits, int V, const int* src, const unsigned* mask, int words, float* W) {
+extern "C" __global__ void __launch_bounds__(256) proc_fill(const float* logits, int V, const int* src, const unsigned* mask, int words, float* W) {
     const int r = blockIdx.y;
-    const bf16* row = logits + (size_t)src[r] * V;
+    const float* row = logits + (size_t)src[r] * V;
     const unsigned* m = mask + (size_t)r * words;
     const bool held = m[0] != 0u;
     float* out = W + (size_t)r * V;
     for (int c = blockIdx.x * 256 + threadIdx.x; c * 8 < V; c += gridDim.x * 256) {
-        const uint4 q = *reinterpret_cast<const uint4*>(row + (size_t)c * 8);
-        const bf16* p = reinterpret_cast<const bf16*>(&q);
+        const float4 a = *reinterpret_cast<const float4*>(row + (size_t)c * 8), b = *reinterpret_cast<const float4*>(row + (size_t)c * 8 + 4);
+        const float p[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
         const unsigned mb = held ? (m[1 + (c >> 2)] >> ((c & 3) * 8)) & 0xFFu : 0xFFu;
         float o[8];
 #pragma unroll
-        for (int k = 0; k < 8; k++) o[k] = ((mb >> k) & 1u) ? b2f(p[k]) : -INFINITY;
+        for (int k = 0; k < 8; k++) o[k] = ((mb >> k) & 1u) ? p[k] : -INFINITY;
         float4* d = reinterpret_cast<float4*>(out + (size_t)c * 8);
         d[0] = make_float4(o[0], o[1], o[2], o[3]);
         d[1] = make_float4(o[4], o[5], o[6], o[7]);
@@ -520,7 +392,7 @@ extern "C" __global__ void __launch_bounds__(256) proc_fill(const bf16* logits, 
 // from the model's logit as the host's sampler makes it, in its order and each operation rounded alone (no fused multiply-add): the bias added, -inf where the mask does not allow the
 // token, 0 where it is put back, divided by the repetition penalty where above 0 (else multiplied by it), the presence penalty plus the frequency penalty times said taken off. A token
 // is in a row's entries once.
-extern "C" __global__ void __launch_bounds__(256) proc_entries(const bf16* logits, int V, const int* src, const unsigned* mask, int words, const int4* ent, const float* bias, int n, const float4* scal, float* W) {
+extern "C" __global__ void __launch_bounds__(256) proc_entries(const float* logits, int V, const int* src, const unsigned* mask, int words, const int4* ent, const float* bias, int n, const float4* scal, float* W) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n) return;
     const int4 e = ent[i];
@@ -529,7 +401,7 @@ extern "C" __global__ void __launch_bounds__(256) proc_entries(const bf16* logit
     const unsigned* m = mask + (size_t)r * words;
     const bool ok = m[0] == 0u || ((m[1 + (t >> 5)] >> (t & 31)) & 1u) != 0u;
     const float4 s = scal[r];
-    float x = b2f(logits[(size_t)src[r] * V + t]);
+    float x = logits[(size_t)src[r] * V + t];
     if (flags & 1) x = __fadd_rn(x, bias[i]);
     if (!ok) x = -INFINITY;
     if (flags & 4) x = 0.f;
@@ -538,18 +410,12 @@ extern "C" __global__ void __launch_bounds__(256) proc_entries(const bf16* logit
     W[(size_t)r * V + t] = x;
 }
 
-// A float's bits as an unsigned number that grows with the value (-0 and +0 the same).
-__device__ __forceinline__ unsigned f32_key(unsigned b) {
-    if (b == 0x80000000u) b = 0;
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-}
-
-// `topk64_bf16` of rows of floats (W, V a row, a multiple of 8 and at least TOPK): row r's TOPK largest, largest first, equal values by the smaller index (-0 and +0 equal), into tok
+// A row's TOPK largest, of rows of V floats (a step's logits or W; V a multiple of 8 and at least TOPK): row r's, largest first, equal values by the smaller index (-0 and +0 equal), into tok
 // and val at row dst[r] (null: r). Four histograms of 8 bits each find the TOPK-th largest key (the high byte over the row, each next byte over the values whose higher bytes are those
 // found); one pass in index order takes every value above it and the first of those equal to it, by block-wide counts; a last step ranks the TOPK. One block of 1024 threads a row.
 extern "C" __global__ void __launch_bounds__(1024) topk64_f32(const float* W, int V, const int* dst, int* tok, float* val) {
     __shared__ unsigned hist[256];
-    __shared__ unsigned hist32[256 * 32];  // a lane's counters apart from the other lanes' (as topk64_impl's)
+    __shared__ unsigned hist32[256 * 32];  // a lane's counters apart from the other lanes' (the values of a row crowd into a few bins: counters shared by a warp's lanes would be updated one lane at a time)
     __shared__ unsigned sel[3];            // the key's bytes found so far, the values above them, how many equal ones to take
     __shared__ int s_idx[TOPK];
     __shared__ unsigned s_bits[TOPK];
@@ -692,7 +558,7 @@ extern "C" __global__ void __launch_bounds__(1024) topk64_f32(const float* W, in
 
 // ---- A draw's weights (src/sampler.rs `weight`, `key`, `Query`, `View`): a token's weight is exp(q) for q = (x - max) / temp as a whole number of 2^-40, made by the host's float
 // operations in the host's order, each rounded alone, so that every sum of weights a draw takes is the host's to the bit, in any order (whole numbers); a token's key falls along the
-// draw's order (the larger logit first, the smaller token of equal ones). Rows of bf16 logits (the model's) or of floats (W, the rows the draws see); a token of -inf is in no sum.
+// draw's order (the larger logit first, the smaller token of equal ones). Rows of floats, the model's logits or W; a token of -inf is in no sum.
 
 __device__ __forceinline__ unsigned long long draw_weight(float q) {
     if (!(q > -32.f)) return 0ull;
@@ -711,22 +577,14 @@ __device__ __forceinline__ unsigned long long draw_weight(float q) {
     return sh >= 0 ? (m << sh) : (sh > -64 ? (m >> -sh) : 0ull);
 }
 
-__device__ __forceinline__ unsigned long long draw_key(float x, int t) {
-    return ((unsigned long long)f32_key(__float_as_uint(x)) << 32) | (unsigned long long)(0xFFFFFFFFu - (unsigned)t);
-}
-
-__device__ __forceinline__ float draw_x(const bf16* row, int i) { return b2f(row[i]); }
-__device__ __forceinline__ float draw_x(const float* row, int i) { return row[i]; }
-
 // The sum over row blockIdx.x of the weights of its tokens (not -inf) about maxv[row] (its largest) at temp, into out[row]: a draw's total (src/sampler.rs `View::total`), made with a
 // step's candidates. One block of 1024 threads a row.
-template <typename T>
-__device__ void draw_total_impl(const T* rows, int V, const float* maxv, float temp, unsigned long long* out) {
-    const T* row = rows + (size_t)blockIdx.x * V;
+extern "C" __global__ void __launch_bounds__(1024) draw_total(const float* rows, int V, const float* maxv, float temp, unsigned long long* out) {
+    const float* row = rows + (size_t)blockIdx.x * V;
     const float mx = maxv[blockIdx.x];
     unsigned long long acc = 0;
     for (int i = threadIdx.x; i < V; i += blockDim.x) {
-        const float x = draw_x(row, i);
+        const float x = row[i];
         if (x > -INFINITY) acc += draw_weight(__fdiv_rn(__fsub_rn(x, mx), temp));
     }
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
@@ -740,18 +598,10 @@ __device__ void draw_total_impl(const T* rows, int V, const float* maxv, float t
     }
 }
 
-extern "C" __global__ void __launch_bounds__(1024) draw_total_bf16(const bf16* rows, int V, const float* maxv, float temp, unsigned long long* out) {
-    draw_total_impl(rows, V, maxv, temp, out);
-}
-extern "C" __global__ void __launch_bounds__(1024) draw_total_f32(const float* rows, int V, const float* maxv, float temp, unsigned long long* out) {
-    draw_total_impl(rows, V, maxv, temp, out);
-}
-
 // A query of a row (src/sampler.rs `Query`): its tokens (not -inf) whose keys lie in [lo, hi] and whose quotients (x - mx) / temp are qmin or more, in 256 bins by bits shift ..
 // shift + 8 of their keys: each bin's count, weight, least and greatest key, into out (count: 256 u32, then weight, least, most: 256 u64 each). A thread takes a run of the row and
 // adds to the bins once a run of tokens of one bin ends (a flat row's tokens are mostly of a few bins). One block of 1024 threads.
-template <typename T>
-__device__ void draw_bins_impl(const T* row, int V, float mx, float temp, unsigned long long lo, unsigned long long hi, float qmin, int shift, unsigned* out) {
+extern "C" __global__ void __launch_bounds__(1024) draw_bins(const float* row, int V, float mx, float temp, unsigned long long lo, unsigned long long hi, float qmin, int shift, unsigned* out) {
     __shared__ unsigned cnt[256];
     __shared__ unsigned long long wsum[256], least[256], most[256];
     for (int i = threadIdx.x; i < 256; i += blockDim.x) {
@@ -766,7 +616,7 @@ __device__ void draw_bins_impl(const T* row, int V, float mx, float temp, unsign
     unsigned c = 0;
     unsigned long long w = 0, kl = ~0ull, kh = 0;
     for (int i = a; i < e; i++) {
-        const float x = draw_x(row, i);
+        const float x = row[i];
         if (!(x > -INFINITY)) continue;
         const unsigned long long k = draw_key(x, i);
         const float q = __fdiv_rn(__fsub_rn(x, mx), temp);
@@ -806,18 +656,10 @@ __device__ void draw_bins_impl(const T* row, int V, float mx, float temp, unsign
     }
 }
 
-extern "C" __global__ void __launch_bounds__(1024) draw_bins_bf16(const bf16* row, int V, float mx, float temp, unsigned long long lo, unsigned long long hi, float qmin, int shift, unsigned* out) {
-    draw_bins_impl(row, V, mx, temp, lo, hi, qmin, shift, out);
-}
-extern "C" __global__ void __launch_bounds__(1024) draw_bins_f32(const float* row, int V, float mx, float temp, unsigned long long lo, unsigned long long hi, float qmin, int shift, unsigned* out) {
-    draw_bins_impl(row, V, mx, temp, lo, hi, qmin, shift, out);
-}
-
 // The tokens of a query (as `draw_bins`', without the bins): token and logit into tok and val, cap at most, how many there are into n[0] (zeroed before; more than cap: some left out).
-template <typename T>
-__device__ void draw_tokens_impl(const T* row, int V, float mx, float temp, unsigned long long lo, unsigned long long hi, float qmin, int cap, unsigned* n, int* tok, float* val) {
+extern "C" __global__ void __launch_bounds__(256) draw_tokens(const float* row, int V, float mx, float temp, unsigned long long lo, unsigned long long hi, float qmin, int cap, unsigned* n, int* tok, float* val) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x) {
-        const float x = draw_x(row, i);
+        const float x = row[i];
         if (!(x > -INFINITY)) continue;
         const unsigned long long k = draw_key(x, i);
         if (k < lo || k > hi || !(__fdiv_rn(__fsub_rn(x, mx), temp) >= qmin)) continue;
@@ -829,17 +671,10 @@ __device__ void draw_tokens_impl(const T* row, int V, float mx, float temp, unsi
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256) draw_tokens_bf16(const bf16* row, int V, float mx, float temp, unsigned long long lo, unsigned long long hi, float qmin, int cap, unsigned* n, int* tok, float* val) {
-    draw_tokens_impl(row, V, mx, temp, lo, hi, qmin, cap, n, tok, val);
-}
-extern "C" __global__ void __launch_bounds__(256) draw_tokens_f32(const float* row, int V, float mx, float temp, unsigned long long lo, unsigned long long hi, float qmin, int cap, unsigned* n, int* tok, float* val) {
-    draw_tokens_impl(row, V, mx, temp, lo, hi, qmin, cap, n, tok, val);
-}
-
 // ---- A draw made with the step (src/sampler.rs `Draw`, whose layout RowDraw is): the token of a head row drawn on the GPU, seed for seed the host's, so that the step after this
-// one can read it here. A row's values are 16 bits: all tokens of one value weigh the same and stand in the draw's order by their index, so the row is counted by value (its high
-// byte over the row once, the low bytes of a high byte where the draw comes to it), and a place in the order is a value and how many of its tokens come before. The top-k, the
-// min-p's floor and the top-p's share each keep a first part of the order: what all three keep weighs what the lightest does, and the draw's point falls in that weight.
+// one can read it here. The top-k, the min-p's floor and the top-p's share each keep a first part of the draw's order: what all three keep weighs what the lightest does, and the
+// draw's point falls in that weight. So up to three places are looked for in the order, the first by a count of tokens, the others by a sum of weights. The top of the order goes into
+// a list of DRAW_LIST tokens at most, sorted, each with the weight of all up to it, and a place in it is read off; a place past it is narrowed down to a list of its own.
 struct RowDraw {
     float temp, qmin;          // the temperature; the least quotient (logit - largest) / temp kept (-inf: any)
     int k;                     // the top-k (0: none)
@@ -849,10 +684,12 @@ struct RowDraw {
     unsigned long long point;  // the generator's number, 53 bits
 };
 
-#define DRAW_KEPT 6        // the high bytes whose low bytes' counts are kept: a draw comes to the same few up to three times
-#define KEY_NO_TOKEN 0x7Fu  // -inf's key: it and what is below it (not numbers) are no tokens of a draw
+#define DRAW_LIST 1024    // the tokens of a sorted list: one a thread
+#define DRAW_STEPS 8.f    // the first count's bins: eighths of the temperature below the largest logit
+#define DRAW_WEIGHS 224   // the bins whose tokens can weigh: at 28 temperatures below the largest a weight, 2^40 exp(-28), is under one and so none
 
-__device__ __forceinline__ float bf16_of_key(unsigned key) { return __uint_as_float(((key & 0x8000u) ? key & 0x7FFFu : ~key & 0xFFFFu) << 16); }
+// The first count's bin of a logit x: how far it is under the row's largest, in steps.
+__device__ __forceinline__ int draw_gap(float x, float mx, float steps) { return min((int)__fmul_rn(__fsub_rn(mx, x), steps), 255); }
 
 // floor(x 2^-s) of the 128-bit x = (hi, lo), one more where bits are lost; s from 0 to 149.
 __device__ __forceinline__ unsigned long long shift_up(unsigned long long hi, unsigned long long lo, int s) {
@@ -866,37 +703,77 @@ __device__ __forceinline__ unsigned long long shift_up(unsigned long long hi, un
     return ((hi << (64 - s)) | (lo >> s)) + ((lo & ((1ull << s) - 1)) ? 1ull : 0ull);
 }
 
-// One block of 1024 threads a draw. maxv: each head row's largest (f32), tok: its token, the largest logit's (the head's own), which the draw's takes the place of.
-extern "C" __global__ void __launch_bounds__(1024) draw_rows_bf16(const bf16* logits, int V, const RowDraw* draws, const float* maxv, int* tok) {
-    __shared__ unsigned lanes[256 * 32];  // a lane's counters apart from the other lanes' (as topk64_impl's); the last step's counts by thread
-    __shared__ unsigned high[256], low[DRAW_KEPT][256];
-    __shared__ int held[DRAW_KEPT];                // the high byte whose low bytes low[i] counts (-1: none)
-    __shared__ unsigned long long cw[256];         // the weight of a token of each value of a high byte
+// A sorted list of a draw: thread t's token is the t-th of it in the draw's order (key 0: none), w its weight and upto the weight of the list's tokens up to it, it included.
+struct DrawList {
+    unsigned long long key, w, upto;
+};
+
+// The list of the n tokens (1 to DRAW_LIST) whose keys are in sh[0 .. n), the rest of sh[DRAW_LIST] zeros: a bitonic network, whose partners within a warp trade by shuffles, then a
+// prefix sum. sh is overwritten.
+__device__ __forceinline__ DrawList draw_list(unsigned long long* sh, int n, float mx, float temp) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    unsigned long long k = sh[t];
+    __syncthreads();
+    for (int size = 2; size < 2 * n; size <<= 1) {
+        // (the first turn of a size pairs its two sorted halves end to end, the others halves of halves: the larger key always goes to the smaller place)
+        for (int m = size - 1, half = size >> 1; half > 0; half >>= 1, m = half) {
+            unsigned long long o;
+            if (m < 32) {
+                o = __shfl_xor_sync(0xffffffffu, k, m);
+            } else {
+                sh[t] = k;
+                __syncthreads();
+                o = sh[t ^ m];
+                __syncthreads();
+            }
+            k = t < (t ^ m) ? max(k, o) : min(k, o);
+        }
+    }
+    DrawList l;
+    l.key = k;
+    l.w = k ? draw_weight(__fdiv_rn(__fsub_rn(f32_of_key((unsigned)(k >> 32)), mx), temp)) : 0ull;
+    l.upto = l.w;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned long long v = __shfl_up_sync(0xffffffffu, l.upto, o);
+        if (lane >= o) l.upto += v;
+    }
+    if (lane == 31) sh[warp] = l.upto;
+    __syncthreads();
+    for (int i = 0; i < warp; i++) l.upto += sh[i];
+    __syncthreads();
+    return l;
+}
+
+// One block of 1024 threads a draw. maxv: each head row's largest, tok: its token, the largest logit's (the head's own), which the draw's takes the place of.
+extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits, int V, const RowDraw* draws, const float* maxv, int* tok) {
+    __shared__ unsigned long long room[256 * 16];  // the first count, a lane's counters apart from the other lanes' (as topk64_f32's); then a list's keys, or a narrowing's bins
     __shared__ unsigned long long part[32][2];     // a warp's sums: the weight of the whole row, and of the tokens at the floor or above
-    __shared__ unsigned long long want, n, w, kept, list;
-    __shared__ int task, hit;  // what is looked for next (0: nothing left, 1: the top-k's last token, 2: the top-p's, 3: the draw's), and the value it is of
-    __shared__ unsigned place;
+    __shared__ unsigned long long want, kept, list, lo, hi, before, upto, hit;
+    __shared__ unsigned n, held, tokens;           // tokens: of the order before lo's range
+    __shared__ int task;                           // what is looked for next (0: nothing left, 1: the top-k's last token, 2: the top-p's, 3: the draw's)
+    __shared__ float edge;
     const RowDraw d = draws[blockIdx.x];
-    const unsigned short* row = reinterpret_cast<const unsigned short*>(logits) + (size_t)d.row * V;
-    const float mx = maxv[d.row];
-    const int nch = V / 8, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    // the row once: its tokens by their high byte, and the weights' sums
-    for (int i = threadIdx.x; i < 256 * 32; i += blockDim.x) lanes[i] = 0;
-    if (threadIdx.x < DRAW_KEPT) held[threadIdx.x] = -1;
+    const float4* row = reinterpret_cast<const float4*>(logits + (size_t)d.row * V);
+    const float mx = maxv[d.row], steps = __fdiv_rn(DRAW_STEPS, d.temp);
+    const int nch = V / 4, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    unsigned* lanes = reinterpret_cast<unsigned*>(room);
+    // the row once: its tokens by how far under the largest they are (a count that grows as the draw's order goes), and the weights' sums
+    for (int i = tid; i < 256 * 16; i += blockDim.x) room[i] = 0;
     __syncthreads();
     unsigned long long all = 0, floored = 0;
-    for (int c = threadIdx.x; c < nch; c += blockDim.x) {
-        const uint4 q4 = load_chunk(row, c);
-        const unsigned short* p = reinterpret_cast<const unsigned short*>(&q4);
+    for (int c = tid; c < nch; c += blockDim.x) {
+        const float4 v4 = row[c];
+        const float x4[4] = {v4.x, v4.y, v4.z, v4.w};
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            const unsigned key = bf16_key(p[j]);
-            if (key <= KEY_NO_TOKEN) continue;
-            atomicAdd(&lanes[(key >> 8) * 32 + lane], 1u);
-            const float q = __fdiv_rn(__fsub_rn(bf16_of_key(key), mx), d.temp);
-            const unsigned long long x = draw_weight(q);
-            all += x;
-            if (q >= d.qmin) floored += x;
+        for (int j = 0; j < 4; j++) {
+            const float x = x4[j];
+            if (!(x > -INFINITY)) continue;
+            atomicAdd(&lanes[draw_gap(x, mx, steps) * 32 + lane], 1u);
+            const float q = __fdiv_rn(__fsub_rn(x, mx), d.temp);
+            const unsigned long long w = draw_weight(q);
+            all += w;
+            if (q >= d.qmin) floored += w;
         }
     }
     for (int o = 16; o > 0; o >>= 1) {
@@ -908,22 +785,30 @@ extern "C" __global__ void __launch_bounds__(1024) draw_rows_bf16(const bf16* lo
         part[warp][1] = floored;
     }
     __syncthreads();
-    for (int b = threadIdx.x; b < 256; b += blockDim.x) {
+    for (int b = tid; b < 256; b += blockDim.x) {
         unsigned t = 0;
         for (int l = 0; l < 32; l++) t += lanes[b * 32 + l];
-        high[b] = t;
+        lanes[b * 32] = t;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        unsigned long long a = 0, f = 0, tokens = 0;
+    if (tid == 0) {
+        unsigned long long a = 0, f = 0;
         for (int i = 0; i < (int)(blockDim.x >> 5); i++) {
             a += part[i][0];
             f += part[i][1];
         }
-        for (int b = 0; b < 256; b++) tokens += high[b];
+        // (the list: as many whole bins from the top as it holds)
+        unsigned in = 0, weigh = 0;
+        int b = 0;
+        for (; b < DRAW_WEIGHS && in + lanes[b * 32] <= DRAW_LIST; b++) in += lanes[b * 32];
+        for (int i = 0; i < DRAW_WEIGHS; i++) weigh += lanes[i * 32];
+        edge = (float)b;
+        n = in;
+        held = 0;
         list = a;
         kept = min(a, f);
-        if (d.k > 0 && (unsigned long long)d.k < tokens) {
+        // (a top-k that takes every token that weighs takes no weight away)
+        if (d.k > 0 && (unsigned)d.k < weigh) {
             task = 1;
             want = (unsigned long long)d.k;
         } else {
@@ -931,9 +816,26 @@ extern "C" __global__ void __launch_bounds__(1024) draw_rows_bf16(const bf16* lo
         }
     }
     __syncthreads();
-    // each place looked for in turn: the value of the draw's order at which the tokens hold `want` of the count (the top-k) or of the weight
+    for (int i = tid; i < DRAW_LIST; i += blockDim.x) room[i] = 0;
+    __syncthreads();
+    const int top = (int)n;
+    DrawList first = {0ull, 0ull, 0ull};
+    if (top > 0) {
+        for (int c = tid; c < nch; c += blockDim.x) {
+            const float4 v4 = row[c];
+            const float x4[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                // (as the count's bins: a gap that is not a number, 0 times an infinite step, is the largest's own)
+                if (x4[j] > -INFINITY && !(__fmul_rn(__fsub_rn(mx, x4[j]), steps) >= edge)) room[atomicAdd(&held, 1u)] = draw_key(x4[j], c * 4 + j);
+            }
+        }
+        __syncthreads();
+        first = draw_list(room, top, mx, d.temp);
+    }
+    // each place looked for in turn: the token of the draw's order at which the tokens hold `want` of the count (the top-k) or of the weight
     for (int step = 0; step < 3; step++) {
-        if (threadIdx.x == 0) {
+        if (tid == 0) {
             if (task == 2) {
                 if (list == 0) {
                     task = 0;
@@ -948,105 +850,139 @@ extern "C" __global__ void __launch_bounds__(1024) draw_rows_bf16(const bf16* lo
                     want = ((__umul64hi(d.point, kept) << 11) | ((d.point * kept) >> 53)) + 1;
                 }
             }
-            n = 0;
-            w = 0;
-            hit = -1;
+            hit = 0;
         }
         __syncthreads();
         const int doing = task;
+        const unsigned long long w = want;
         if (doing == 0) return;  // (nothing weighs: the largest logit's token stands)
-        for (int h = 255; h >= 0; h--) {
-            if (high[h] == 0) continue;
-            // (the counts of the values of this high byte)
-            int at = -1, room = DRAW_KEPT - 1;
-            for (int i = DRAW_KEPT - 1; i >= 0; i--) {
-                if (held[i] == h) at = i;
-                if (held[i] < 0) room = i;
+        if (first.key && (doing == 1 ? (unsigned long long)tid + 1 == w : first.upto >= w && first.upto - first.w < w)) {
+            hit = first.key;
+            upto = first.upto;
+        }
+        __syncthreads();
+        if (hit == 0) {
+            // past the list: the tokens left in 64 bins, each bin's count and weight, until the place's bin is a list: first by how far under the largest they are, in sixty-fourths
+            // of what the first count spans, then by the first six bits in which the keys left differ
+            unsigned long long* wsum = room;
+            unsigned* cnt = reinterpret_cast<unsigned*>(room + 64 * 32);
+            __syncthreads();
+            if (top > 0 && tid == top - 1) {
+                lo = 0;
+                hi = first.key - 1;
+                before = first.upto;
+                tokens = (unsigned)top;
+            } else if (top == 0 && tid == 0) {
+                lo = 0;
+                hi = ~0ull;
+                before = 0;
+                tokens = 0;
             }
             __syncthreads();
-            if (at < 0) {
-                at = room;
-                for (int i = threadIdx.x; i < 256 * 32; i += blockDim.x) lanes[i] = 0;
+            int in = DRAW_LIST + 1;
+            for (bool gaps = true; in > DRAW_LIST; gaps = false) {
+                // (a lane's counters apart from the other lanes', as the first count's: most tokens are of a few bins)
+                for (int i = tid; i < 64 * 32; i += blockDim.x) {
+                    wsum[i] = 0;
+                    cnt[i] = 0;
+                }
                 __syncthreads();
-                for (int c = threadIdx.x; c < nch; c += blockDim.x) {
-                    const uint4 q4 = load_chunk(row, c);
-                    const unsigned short* p = reinterpret_cast<const unsigned short*>(&q4);
-#pragma unroll
-                    for (int j = 0; j < 8; j++) {
-                        const unsigned key = bf16_key(p[j]);
-                        if ((int)(key >> 8) == h && key > KEY_NO_TOKEN) atomicAdd(&lanes[(key & 0xFFu) * 32 + lane], 1u);
+                const unsigned long long kl = lo, kh = hi;
+                const int shift = max(58 - __clzll(kl ^ kh), 0);
+                for (int c = tid; c < nch; c += blockDim.x) {
+                    const float4 v4 = row[c];
+                    const float x4[4] = {v4.x, v4.y, v4.z, v4.w};
+                    for (int j = 0; j < 4; j++) {
+                        const float x = x4[j];
+                        if (!(x > -INFINITY)) continue;
+                        const unsigned long long k = draw_key(x, c * 4 + j);
+                        if (k < kl || k > kh) continue;
+                        const int b = (gaps ? draw_gap(x, mx, steps) >> 2 : 63 - (int)((k >> shift) & 63ull)) * 32 + lane;
+                        atomicAdd(&cnt[b], 1u);
+                        const unsigned long long v = draw_weight(__fdiv_rn(__fsub_rn(x, mx), d.temp));
+                        if (v) atomicAdd(&wsum[b], v);
                     }
                 }
                 __syncthreads();
-                for (int b = threadIdx.x; b < 256; b += blockDim.x) {
+                for (int b = tid; b < 64; b += blockDim.x) {
+                    unsigned long long a = 0;
                     unsigned t = 0;
-                    for (int l = 0; l < 32; l++) t += lanes[b * 32 + l];
-                    low[at][b] = t;
-                }
-                if (threadIdx.x == 0) held[at] = h;
-            }
-            if (threadIdx.x < 256) cw[threadIdx.x] = draw_weight(__fdiv_rn(__fsub_rn(bf16_of_key(((unsigned)h << 8) | threadIdx.x), mx), d.temp));
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                for (int b = 255; b >= 0; b--) {
-                    const unsigned long long c = low[at][b], x = c * cw[b];
-                    if (c && (doing == 1 ? n + c : w + x) >= want) {
-                        hit = (h << 8) | b;
-                        // (how many of the value's tokens the place takes, the last of them the one looked for)
-                        const unsigned long long j = doing == 1 ? want - n : (want - w + cw[b] - 1) / cw[b];
-                        place = (unsigned)(j - 1);
-                        const unsigned long long upto = w + j * cw[b];
-                        if (doing == 1) list = upto;
-                        if (doing != 3) kept = min(kept, upto);
-                        break;
+                    for (int l = 0; l < 32; l++) {
+                        a += wsum[b * 32 + l];
+                        t += cnt[b * 32 + l];
                     }
-                    n += c;
-                    w += x;
+                    wsum[b * 32] = a;
+                    cnt[b * 32] = t;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    n = 0;
+                    held = 0;
+                    int b = 0;
+                    for (; b < 64; b++) {
+                        const unsigned t = cnt[b * 32];
+                        if (t && (doing == 1 ? (unsigned long long)tokens + t : before + wsum[b * 32]) >= w) {
+                            n = t;
+                            break;
+                        }
+                        tokens += t;
+                        before += wsum[b * 32];
+                    }
+                    if (n && gaps) {
+                        // (the bin's ends as keys: a gap grows as the key falls, from the least number's on)
+                        unsigned a = 0x007FFFFFu, c = (unsigned)(kh >> 32);
+                        while (a < c) {
+                            const unsigned m = a + (c - a) / 2;
+                            if ((draw_gap(f32_of_key(m), mx, steps) >> 2) <= b) c = m; else a = m + 1;
+                        }
+                        const unsigned long long least = (unsigned long long)c << 32;
+                        a = 0x007FFFFFu, c = (unsigned)(kh >> 32);
+                        while (a < c) {
+                            const unsigned m = c - (c - a) / 2;
+                            if ((draw_gap(f32_of_key(m), mx, steps) >> 2) >= b) a = m; else c = m - 1;
+                        }
+                        lo = max(kl, least);
+                        hi = min(kh, ((unsigned long long)a << 32) | 0xFFFFFFFFull);
+                    } else if (n) {
+                        const unsigned long long same = shift >= 58 ? 0ull : (kh >> (shift + 6)) << (shift + 6), least = same | ((unsigned long long)(63 - b) << shift);
+                        lo = max(kl, least);
+                        hi = min(kh, least | ((1ull << shift) - 1));
+                    }
+                    // (one value: its keys end in the tokens' numbers, none of them V or more)
+                    if (((lo ^ hi) >> 32) == 0) lo = max(lo, (hi & 0xFFFFFFFF00000000ull) | (0xFFFFFFFFu - (unsigned)(V - 1)));
+                }
+                __syncthreads();
+                in = (int)n;
+            }
+            if (in == 0) return;  // (never: the weights' sum and the count are the row's own)
+            for (int i = tid; i < DRAW_LIST; i += blockDim.x) room[i] = 0;
+            __syncthreads();
+            for (int c = tid; c < nch; c += blockDim.x) {
+                const float4 v4 = row[c];
+                const float x4[4] = {v4.x, v4.y, v4.z, v4.w};
+                for (int j = 0; j < 4; j++) {
+                    const unsigned long long k = draw_key(x4[j], c * 4 + j);
+                    if (x4[j] > -INFINITY && k >= lo && k <= hi) room[atomicAdd(&held, 1u)] = k;
                 }
             }
             __syncthreads();
-            if (hit >= 0) break;
-        }
-        __syncthreads();
-        if (doing == 3) break;
-        if (threadIdx.x == 0) task = doing == 1 && d.ps >= 0 ? 2 : 3;
-        __syncthreads();
-    }
-    if (hit < 0) return;
-    // the value's token `place` in the row's order: each thread a run of the row, its count, the runs before it, and the run that holds the token read again
-    const unsigned key = (unsigned)hit;
-    const int per = (nch + blockDim.x - 1) / blockDim.x, a = min(nch, (int)threadIdx.x * per), e = min(nch, a + per);
-    unsigned mine = 0;
-    for (int c = a; c < e; c++) {
-        const uint4 q4 = load_chunk(row, c);
-        const unsigned short* p = reinterpret_cast<const unsigned short*>(&q4);
-#pragma unroll
-        for (int j = 0; j < 8; j++) mine += bf16_key(p[j]) == key ? 1u : 0u;
-    }
-    unsigned upto = mine;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        const unsigned t = __shfl_up_sync(0xffffffffu, upto, o);
-        if (lane >= o) upto += t;
-    }
-    if (lane == 31) lanes[warp] = upto;
-    __syncthreads();
-    unsigned before = upto - mine;
-    for (int i = 0; i < warp; i++) before += lanes[i];
-    if (place < before || place >= before + mine) return;
-    unsigned left = place - before;
-    for (int c = a; c < e; c++) {
-        const uint4 q4 = load_chunk(row, c);
-        const unsigned short* p = reinterpret_cast<const unsigned short*>(&q4);
-        for (int j = 0; j < 8; j++) {
-            if (bf16_key(p[j]) != key) continue;
-            if (left == 0) {
-                tok[d.row] = c * 8 + j;
-                return;
+            const DrawList l = draw_list(room, in, mx, d.temp);
+            const unsigned long long b4 = before, u = b4 + l.upto;
+            if (l.key && (doing == 1 ? (unsigned long long)tokens + tid + 1 == w : u >= w && u - l.w < w)) {
+                hit = l.key;
+                upto = u;
             }
-            left--;
+            __syncthreads();
         }
+        if (doing == 3) break;
+        if (tid == 0) {
+            if (doing == 1) list = upto;
+            kept = min(kept, upto);
+            task = doing == 1 && d.ps >= 0 ? 2 : 3;
+        }
+        __syncthreads();
     }
+    if (tid == 0 && hit) tok[d.row] = (int)(0xFFFFFFFFu - (unsigned)hit);
 }
 
 // Every float q from -0 down to -32 (bits 0x80000001 .. 0xC2000000) weighed (`draw_weight`): the sum of the weights and the sum of each weight times its q's bits, mod 2^64, into
@@ -1078,72 +1014,13 @@ extern "C" __global__ void count_diff_u16(const unsigned short* a, const unsigne
     if (threadIdx.x < 17 && sc[threadIdx.x]) atomicAdd(&count[threadIdx.x], sc[threadIdx.x]);
 }
 
-// For the proofs: the log-sum-exp of V bf16 logits (fp32, one block of 1024 threads), so the chosen token's logprob is
+// For the proofs: the log-sum-exp of V logits (fp32, one block of 1024 threads), so the chosen token's logprob is
 // value - lse without moving the logits.
-extern "C" __global__ void logsumexp_bf16(const bf16* logits, int V, float maxv, float* lse) {
+extern "C" __global__ void logsumexp_f32(const float* logits, int V, float maxv, float* lse) {
     float acc = 0.f;
-    for (int i = threadIdx.x; i < V; i += blockDim.x) acc += expf(b2f(logits[i]) - maxv);
+    for (int i = threadIdx.x; i < V; i += blockDim.x) acc += expf(logits[i] - maxv);
     acc = block_sum(acc);
     if (threadIdx.x == 0) *lse = maxv + logf(acc);
-}
-
-// For the proofs, per row of logits [R, V]: the first largest (torch.argmax's choice), the log-sum-exp (fp32), and the logit of the
-// row's target token (target < 0: none, 0 is written). One block of 1024 threads a row.
-extern "C" __global__ void row_stats(const bf16* logits, int V, const int* target, int* top1, float* lse, float* tlogit) {
-    const bf16* l = logits + (size_t)blockIdx.x * V;
-    float best = -INFINITY;
-    int bi = 0x7fffffff;
-    for (int i = threadIdx.x; i < V; i += blockDim.x) {
-        float v = b2f(l[i]);
-        if (v > best || (v == best && i < bi)) {
-            best = v;
-            bi = i;
-        }
-    }
-    __shared__ float sv[32];
-    __shared__ int si[32];
-    for (int o = 16; o > 0; o >>= 1) {
-        float ov = __shfl_xor_sync(0xffffffffu, best, o);
-        int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (ov > best || (ov == best && oi < bi)) {
-            best = ov;
-            bi = oi;
-        }
-    }
-    if ((threadIdx.x & 31) == 0) {
-        sv[threadIdx.x >> 5] = best;
-        si[threadIdx.x >> 5] = bi;
-    }
-    __syncthreads();
-    __shared__ float mx;
-    __shared__ int mi;
-    if (threadIdx.x < 32) {
-        int nw = blockDim.x >> 5;
-        best = threadIdx.x < nw ? sv[threadIdx.x] : -INFINITY;
-        bi = threadIdx.x < nw ? si[threadIdx.x] : 0x7fffffff;
-        for (int o = 16; o > 0; o >>= 1) {
-            float ov = __shfl_xor_sync(0xffffffffu, best, o);
-            int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            if (ov > best || (ov == best && oi < bi)) {
-                best = ov;
-                bi = oi;
-            }
-        }
-        if (threadIdx.x == 0) {
-            mx = best;
-            mi = bi;
-        }
-    }
-    __syncthreads();
-    float acc = 0.f;
-    for (int i = threadIdx.x; i < V; i += blockDim.x) acc += expf(b2f(l[i]) - mx);
-    acc = block_sum(acc);
-    if (threadIdx.x == 0) {
-        top1[blockIdx.x] = mi;
-        lse[blockIdx.x] = mx + logf(acc);
-        int t = target[blockIdx.x];
-        tlogit[blockIdx.x] = t >= 0 ? b2f(l[t]) : 0.f;
-    }
 }
 
 // For the proofs: a streaming read of n 16-byte words, the memory bandwidth a kernel that only reads can get (each thread folds what it loads
