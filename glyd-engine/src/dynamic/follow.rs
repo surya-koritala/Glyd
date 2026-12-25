@@ -231,7 +231,7 @@ impl Dyn {
 
     /// The most guesses that ride in a step of `users` sequences: as many as a plan has places for (`plan::head_places`; a development build's GLYD_ENGINE_GUESS_PLACES says how many), or all the head
     /// makes where they are fewer.
-    pub(super) fn head_beside(&self, users: usize) -> usize {
+    pub(crate) fn head_beside(&self, users: usize) -> usize {
         let places = crate::tune!("GLYD_ENGINE_GUESS_PLACES").and_then(|v| v.parse().ok()).unwrap_or(crate::plan::head_places(users));
         places.min(users * self.head_guesses_most())
     }
@@ -709,7 +709,12 @@ impl Dyn {
         let head = self.follows.as_ref().and(self.draft.as_ref()).map(|dr| {
             let (users, k) = (self.seqs.len(), self.head_guesses_most());
             let whom = if self.follows_one() { "the sequence that runs alone".to_string() } else { format!("{users} sequences") };
-            format!("the model's draft head follows {whom}, at most {k} guesses each, {:.2} GiB of weights", gib(dr.p.bytes()))
+            // (what a step has, not what it was planned to: past the rows that keep their own bits a model without experts guesses nothing)
+            let rows = (users > 1 && !self.follows_one()).then(|| match ModelStep::draft_rows(self, users, false).saturating_sub(users) {
+                0 => format!(", none in a step of all {users}"),
+                n => format!(", {n} in all in a step of all {users}"),
+            });
+            format!("the model's draft head follows {whom}, at most {k} guesses each{}, {:.2} GiB of weights", rows.unwrap_or_default(), gib(dr.p.bytes()))
         });
         match (head, places) {
             (Some(h), Some(p)) => Some(format!("{h}; {p}")),
