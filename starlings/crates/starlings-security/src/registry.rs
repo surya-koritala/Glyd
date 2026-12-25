@@ -2921,9 +2921,7 @@ mod tests {
     fn a_machine_says_where_it_is_and_only_a_private_address_counts() {
         let (_temp, path, mut authority, files) = setup();
         let worker = enrolled(&mut authority, &files, Role::Worker, "moving-worker");
-        let listener =
-            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
-        let at = listener.local_addr().unwrap();
+        let at = "127.0.0.1:9741".parse().unwrap();
         authority
             .invite(&files, "moving", at, Role::Worker)
             .unwrap();
@@ -2931,7 +2929,13 @@ mod tests {
         let device = path.parent().unwrap().join("device");
         let mut client = RegistryClient::open(&device, worker, invite).unwrap();
         authority.start_registry().unwrap();
+        // (one address is admitted so often a second at a listener, so each time has its own)
         let mut says = |ip: Option<&str>| {
+            let listener =
+                PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default())
+                    .unwrap();
+            let route = listener.local_addr().unwrap();
+            client.configure_routes(vec![route], None).unwrap();
             client.stands_at(ip.map(|ip| ip.parse().unwrap()));
             thread::scope(|s| {
                 let reader = authority.enrollment_reader().unwrap();
