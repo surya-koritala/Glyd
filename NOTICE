@@ -13,6 +13,9 @@ their tags; the code as it is in this repository is under the Apache License 2.0
 
 Third-party code in third_party/ keeps its own license (third_party/README.md). The table of byte-level BPE pre-tokenizer regular expressions in glyd-engine/src/gguf_pre.rs is
 llama.cpp's (MIT License, Copyright (c) 2023-2026 The ggml authors), and the arrangement of the Metal kernel `turns` in
-glyd-engine/src/runtime/metal/products.metal follows its `kernel_mul_mm` (the same license and copyright). Datasets excerpted under benchmarks/ and research/
+glyd-engine/src/runtime/metal/products.metal follows its `kernel_mul_mm` (the same license and copyright). The products of 17 to 64 rows in
+glyd-engine/kernels/tile.cu are written after vLLM's Marlin kernel (csrc/quantization/marlin/marlin_template.h and marlin.cu; Apache License 2.0;
+Copyright (C) Marlin.2024 Elias Frantar, modified by Neural Magic; from https://github.com/IST-DASLab/marlin), changed to our packs' own layouts, to
+shares of a matrix that run on over its tiles, and to sums added in a fixed order; the file says what was taken and what was changed. Datasets excerpted under benchmarks/ and research/
 (evaluation questions and prompts from public benchmarks) keep their own licenses; model weights are not in this repository, and
 packed models on the Hugging Face Hub carry their base model's license.

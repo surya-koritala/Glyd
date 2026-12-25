@@ -2488,7 +2488,7 @@ pub struct Dyn {
     /// where the engine's own is smaller and the mode is off (`exact_ws`).
     pub(crate) exact_pass: std::cell::Cell<bool>,
     exact_ws: std::cell::OnceCell<Option<Buf>>,
-    /// The most rows that decode whose pass gives each its own bits (`Dyn::exact_rows_most`), found at the first ask.
+    /// The most rows that decode of a pass that is one of few rows (`Dyn::few_rows_most`), found at the first ask.
     exact_most: std::cell::OnceCell<usize>,
     /// A check's own most tokens of a pass that prompts share (`Dyn::ask_prompts_together`); 0: `sched::PROMPTS_TOGETHER`.
     together: usize,
@@ -4152,6 +4152,11 @@ impl Dyn {
         (1..=self.skinny.most()).contains(&m) && self.skinny.chosen(&p.pack, p.whole_rows(), self.big.d.few_rows_as_before)
     }
 
+    /// Whether the products of `m` rows by `p`, all of them rows that decode, are by the tile that all processors share (src/skinny.rs `tile`): of the matrices whose few-row products are the engine's.
+    fn tile_takes(&self, p: &PackBuf, m: usize) -> bool {
+        self.dec.get() >= m && self.tiles() && self.skinny.tiled(&p.pack, p.whole_rows(), m) && self.skinny_takes(p, 1)
+    }
+
     unsafe fn lin(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
         // (a dense model's corpus pass: each product's input summed by column, src/hb_dense.rs)
         if crate::hb_dense::recording() {
@@ -4247,8 +4252,11 @@ impl Dyn {
             }
             return Ok(true);
         }
+        if self.tile_takes(p, m) {
+            return self.skinny.tile(s, &p.pack, x, (y, true), m).map(|_| true);
+        }
         let few = m <= rows::EXACT_ROWS || self.dec.get() >= m;
-        let own = few && m <= self.exact_rows_most();
+        let own = few && m <= self.same_rows_most();
         if few && self.skinny_takes(p, m) && (own || !self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m)) {
             return self.skinny.gemv_wide(s, &p.pack, x, y, m).map(|_| true);
         }
@@ -4344,10 +4352,13 @@ impl Dyn {
     /// `lin` of a packed matrix as it is (a slice of one: its rows alone).
     unsafe fn lin_whole(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
         let s = self.dev.stream;
-        // (over 16 rows, where every one decodes: the few-row product where the matrix has it, and where the engine holds such rows to their own bits (`exact_rows_most`) every other matrix's product in launches of
-        // 16; where it does not, the few-row product where it is the faster one. A prompt's rows over 16 take the library's product, alone or beside rows that decode)
+        if self.tile_takes(p, m) {
+            return self.skinny.tile(s, &p.pack, x, (y, false), m);
+        }
+        // (over 16 rows, where every one decodes and the shared tile does not take the matrix: the few-row product where the matrix has it, and where a row's bits are not to turn on how many such rows there are
+        // (`same_rows_most`) every other matrix's product in launches of 16; where it does not, the few-row product where it is the faster one. A prompt's rows over 16 take the library's product, alone or beside rows that decode)
         let few = m <= rows::EXACT_ROWS || self.dec.get() >= m;
-        let own = few && m <= self.exact_rows_most();
+        let own = few && m <= self.same_rows_most();
         if few && self.skinny_takes(p, m) && (own || !self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m)) {
             return self.skinny.gemv(s, &p.pack, x, y, m);
         }

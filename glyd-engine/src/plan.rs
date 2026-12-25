@@ -4884,7 +4884,7 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
 
 /// A model's name or path as a word of a command: in quotes only where a shell would read it otherwise. A Windows path's separators are a path's own, not a
 /// shell's, and so is the ~ inside a short name (`RUNNER~1`), which means the home folder only as a word's first character.
-fn shell_word(word: &str) -> String {
+pub(crate) fn shell_word(word: &str) -> String {
     match !word.starts_with('~') && word.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-:@+\\~".contains(ch)) {
         true => word.to_string(),
         false => format!("'{}'", word.replace('\'', "'\\''")),
