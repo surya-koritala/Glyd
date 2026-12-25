@@ -1,0 +1,1 @@
+- Replies for 1 to 16 users on an H100 have the small matrices of a layer, those with 256 to 1,535 outputs, from the engine's own products too. A greedy reply can be worded differently there, because the last bits of its scores differ from before; with `--exact-replies` nothing changes.

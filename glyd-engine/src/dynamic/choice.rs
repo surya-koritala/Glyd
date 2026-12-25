@@ -144,7 +144,7 @@ mod tests {
         let steps = if many { pass.steps } else { Steps::Library };
         // (`Dyn::as_a_step`: where Hopper's are asked for, a prompt's pass of so few rows too)
         let past = (pass.step || steps != Steps::Library) && (EXACT_ROWS + 1..=dense_hopper::STEP_ROWS).contains(&m);
-        let slices = past && shaped && steps == Steps::First;
+        let slices = past && shaped && rows >= skinny::LARGE && steps == Steps::First;
         way(m, if pass.step || slices { m } else { 0 }, |ask| {
             Ok(match ask {
                 Ask::First => m <= skinny::FIRST_ROWS && shaped,
@@ -161,8 +161,8 @@ mod tests {
         .expect("a rule")
     }
 
-    /// Every number of rows of a pass has one kernel on a whole Hopper GPU, and which: for the largest matrices of a layer, for those whose work is worth a launch of many rows from 128 rows on, and for one too small for
-    /// Hopper's own at a few rows.
+    /// Every number of rows of a pass has one kernel on a whole Hopper GPU, and which: for the largest matrices of a layer, for those whose work is worth a launch of many rows from 128 rows on, for a small one
+    /// (`skinny::LARGE`), and for one too small for any of Hopper's own at a few rows.
     #[test]
     fn a_product_of_any_number_of_rows_has_its_kernel_on_hopper() {
         use Way::*;
@@ -177,16 +177,16 @@ mod tests {
                     assert_eq!(row(*layout, (3840, 4096), pass), [First, First, by, by, Library, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
                 }
             }
-            let small = |few| [Library, Library, few, few, Library, Library, Library, Library, Library, Many, Many, Many, Many];
-            assert_eq!(row(*layout, (512, 4096), STEP), small(Library));
-            for (steps, _) in &ways[1..] {
-                assert_eq!(row(*layout, (512, 4096), Pass { steps: *steps, ..STEP }), small(Sixteens));
+            let small = |first, few| [first, first, few, few, Library, Library, Library, Library, Library, Many, Many, Many, Many];
+            for (steps, of_replies, of_a_prompt) in
+                [(Steps::Library, Library, Library), (Steps::Own, Sixteens, Library), (Steps::Shared, Tile, Tile), (Steps::First, Sixteens, Library)]
+            {
+                assert_eq!(row(*layout, (512, 4096), Pass { steps, ..STEP }), small(First, of_replies), "{steps:?}");
+                // (a prompt's rows by a matrix that the form asked for does not take: the library's, all at once)
+                assert_eq!(row(*layout, (512, 4096), Pass { steps, ..PROMPT }), small(First, of_a_prompt), "{steps:?}");
             }
-            assert_eq!(row(*layout, (512, 4096), EXPERTS), small(Library));
-            // (a prompt's rows by a matrix that none of them takes: the library's, all at once)
-            for (steps, _) in ways {
-                assert_eq!(row(*layout, (512, 4096), Pass { steps, ..PROMPT }), small(Library));
-            }
+            assert_eq!(row(*layout, (512, 4096), EXPERTS), small(First, Library));
+            assert_eq!(row(*layout, (192, 8192), STEP)[..4], [Library; 4]);
         }
     }
 
@@ -204,7 +204,7 @@ mod tests {
             assert_eq!(row(shape, PROMPT), [First, First, Library, Library, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
         }
         assert_eq!(row((2048, 512), own), [First, First, Step, Step, Library, Library, Library, Library, Library, Many, Many]);
-        assert_eq!(row((1024, 2048), own), [Library, Library, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
+        assert_eq!(row((1024, 2048), own), [First, First, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
     }
 
     /// No other class of GPU takes a kernel of Hopper's, at any shape, layout or number of rows, and a slice of a Hopper GPU keeps the few-row products of a model that has them.

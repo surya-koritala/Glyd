@@ -35,6 +35,12 @@ const TILE_GROUPS: usize = 8192;
 pub const FIRST_ROWS: usize = 16;
 const FIRST_BLOCKS: usize = 4;
 
+/// The rows of a matrix from which every processor takes a share of its products by the shared tiles. A smaller one, down to `SMALL_FROM` rows, is shared out over fewer blocks (`grid`).
+pub(crate) const LARGE: usize = 1536;
+const SMALL_FROM: usize = 256;
+/// The stages of 64 columns that a block has of such a matrix at least. With a stage or two each, over a hundred blocks would write a tile's parts and one of them read them all back, which takes longer than the product.
+const SMALL_STAGES: usize = 8;
+
 type By<T> = crate::dev::ByArgs<crate::dev::ArgsOf<T>>;
 
 /// How a product runs (kernels/skinny.cu): the same bits in every form.
@@ -90,6 +96,8 @@ pub struct SkinnyKern {
     first: Option<[By<crate::kt::rowtile1wl4>; 4]>,
     /// The lossless layout's tile of 1 to 16 rows there, and its tiles of 32, 48 and 64 (kernels/tile.cu, `LOSSLESS_TILE`). GLYD_ENGINE_FEW_LOSSLESS=0 (a development build's) keeps the library's.
     first_lossless: Option<(By<crate::kt::rowtile1wl12>, [By<crate::kt::rowtile2l12>; 3])>,
+    /// Whether matrices under `LARGE` rows have these tiles too, over fewer blocks: always, but where a development build leaves them to the library's products (GLYD_ENGINE_SMALL_TILE=0).
+    small: bool,
     /// GLYD_ENGINE_TILES=all (a development build's, for checks on small models): that tile takes every matrix it can, whatever its size (`first_shape`).
     first_all: bool,
     /// The rows from which a product of up to `TILE_ROWS` is the tile's, where it takes the matrix: 17 on a GPU class it was measured on, and none on another. GLYD_ENGINE_TILES=N (a development
@@ -231,11 +239,17 @@ pub(crate) fn first_measured(cc: (i32, i32), sms: i32) -> bool {
     cc == (9, 0) && sms >= 114
 }
 
+/// `SkinnyKern::grid` on a GPU of `sms` processors.
+fn blocks_of(outputs: usize, rows: usize, cols: usize, small: bool, sms: i32) -> u32 {
+    let stages = rows.div_ceil(outputs) * (cols / 64);
+    (if small && rows < LARGE { stages.div_ceil(SMALL_STAGES) } else { stages }).min(sms.max(1) as usize) as u32
+}
+
 /// Whether a matrix of `rows` rows and `cols` columns takes that tile. Measured with `skinnybench --shared-tile` at 1 and 16 rows on 17 shapes of 2,048 to 30,720 rows in the four-bit layout, five of them in the other layouts too: it
 /// was faster than the library's product on every one, and than `Form`'s at 16 rows on every one. At one row `Form`'s were faster on some matrices much taller than they are wide, but a row's bits are its own at any number of rows, so
-/// that one product takes them all. A matrix of 512 rows was slower than the library's at a few rows.
+/// that one product takes them all. A matrix of 512 rows was slower than the library's at a few rows while all processors shared it: those under `LARGE` rows have fewer blocks.
 pub(crate) fn first_shape(rows: usize, cols: usize) -> bool {
-    rows >= 1536 && cols >= 512
+    rows >= SMALL_FROM && cols >= 512
 }
 
 /// Whether the products of a few rows by such a matrix are these: by `faster` on a GPU class that was measured (`known`), else as they were (`before`: these from 2,048 rows, or the library's).
@@ -321,6 +335,7 @@ impl SkinnyKern {
             } else {
                 None
             },
+            small: crate::tune!("GLYD_ENGINE_SMALL_TILE").as_deref() != Some("0"),
             first_all: tiles.as_deref() == Some("all"),
             tiles_from: if shared { tiles.and_then(|v| v.parse().ok()).map_or(17, |n: usize| if n == 0 { usize::MAX } else { n.max(17) }) } else { usize::MAX },
             // (fp32 sums of 8 warps, 16 rows of x and 64 of W a row block)
@@ -401,7 +416,12 @@ impl SkinnyKern {
             && w.rows as usize == whole
             && w.cols % 64 == 0
             && whole.div_ceil(64 * FIRST_BLOCKS) <= TILE_GROUPS
-            && (self.first_all || first_shape(whole, w.cols as usize))
+            && (self.first_all || first_shape(whole, w.cols as usize) && (self.small || whole >= LARGE))
+    }
+
+    /// The blocks of a product by a tile of `outputs` rows of a matrix of `rows` by `cols`: one a processor, no more than there are stages, and of a small matrix no more than leave each `SMALL_STAGES`.
+    fn grid(&self, outputs: usize, rows: usize, cols: usize) -> u32 {
+        blocks_of(outputs, rows, cols, self.small, self.sms)
     }
 
     /// `gemv` of 1 to `FIRST_ROWS` rows by the tile that all processors share (`wide`: y of floats, the sums as they are), of a matrix it takes (`first_takes`). A row's bits are its own at any number of rows.
@@ -413,8 +433,7 @@ impl SkinnyKern {
             return err(format!("a tile of {m} rows by {} x {}: a matrix it takes, 1 to {FIRST_ROWS} rows aligned to 16 bytes", w.rows, w.cols));
         }
         let (rows, cols) = (w.rows as usize, w.cols as usize);
-        // (a block a processor, and no more than there are stages)
-        let grid = (rows.div_ceil(64 * FIRST_BLOCKS) * (cols / 64)).min(self.sms.max(1) as usize) as u32;
+        let grid = self.grid(64 * FIRST_BLOCKS, rows, cols);
         if let (Words::Twelve { exc, exc_base, sym }, Some((k, _))) = (w.words, &self.first_lossless) {
             return launch!(k, [grid, 1, 1], [256, 1, 1], smem lossless_shared(1, FIRST_BLOCKS), s; w.data, exc, exc_base, x, y, w.rows as i32, w.cols as i32, m as i32, sym[0], wide as i32, self.parts.ptr, self.done.ptr);
         }
@@ -445,8 +464,8 @@ impl SkinnyKern {
             ));
         }
         let (rows, cols) = (w.rows as usize, w.cols as usize);
-        // (a block a processor, and no more than there are stages)
-        let grid = (rows.div_ceil(64 * TILE_BLOCKS) * (cols / 64)).min(self.sms.max(1) as usize) as u32;
+        // (the matrices that only Hopper's tiles take, no others, are small ones: `first_takes`)
+        let grid = self.grid(64 * TILE_BLOCKS, rows, cols);
         if let (Words::Twelve { exc, exc_base, sym }, Some((_, k))) = (w.words, &self.first_lossless) {
             // (no tile of 16 rows alone: fewer take the next one)
             let tiles = tile_tiles(m).max(2);
@@ -675,10 +694,13 @@ mod tests {
         assert!(first_measured((9, 0), 114) && first_measured((9, 0), 132));
         assert!([((9, 0), 60), ((8, 9), 142), ((8, 0), 108), ((10, 0), 148), ((12, 0), 188)].iter().all(|&(cc, sms)| !first_measured(cc, sms)));
         assert!(
-            [(1536, 512), (3840, 15360), (30720, 3840), (2048, 2048)].iter().all(|&(r, c)| first_shape(r, c))
-                && !first_shape(512, 4096)
+            [(256, 512), (512, 4096), (1536, 512), (3840, 15360), (30720, 3840), (2048, 2048)].iter().all(|&(r, c)| first_shape(r, c))
+                && !first_shape(192, 4096)
                 && !first_shape(4096, 256)
         );
+        // (a small matrix's blocks have eight stages each at least; one from 1,536 rows, and with the switch off any, is shared by every processor)
+        assert_eq!([(512, 4096), (1024, 2048), (256, 512), (1536, 4096)].map(|(r, c)| blocks_of(256, r, c, true, 114)), [16, 16, 1, 114]);
+        assert_eq!([(512, 4096), (256, 512)].map(|(r, c)| blocks_of(256, r, c, false, 114)), [114, 8]);
         assert_eq!([INT4, INT5, INT6, INT4H].map(first_shared), [61440, 69632, 77824, 61440]);
     }
 }
@@ -725,6 +747,9 @@ mod bench {
         ("mla q_a", 1536, 4096),
         ("mla q_b", 16384, 1536),
         ("mla kv_a", 512, 4096),
+        ("small 1024", 1024, 2048),
+        ("small 512", 512, 2048),
+        ("small 256", 256, 2048),
         ("mla kv_b", 32768, 512),
         ("mla o", 4096, 16384),
         ("dense gate/up", 12288, 4096),

@@ -4377,7 +4377,9 @@ impl Dyn {
 
     /// Whether the products of `m` rows by `p`, over 16, are by the tile of 1 to 16 rows in launches of so many (`dense_hopper::Steps::First`).
     fn first_slices(&self, p: &PackBuf, m: usize) -> bool {
-        self.step_way() == Steps::First && self.tiles() && (rows::EXACT_ROWS + 1..=crate::dense_hopper::STEP_ROWS).contains(&m) && self.first_takes(p, 1)
+        // (not a small matrix's, of which four launches take longer than the library's one)
+        let (steps, large) = ((rows::EXACT_ROWS + 1..=crate::dense_hopper::STEP_ROWS).contains(&m), p.whole_rows() >= crate::skinny::LARGE);
+        self.step_way() == Steps::First && self.tiles() && steps && large && self.first_takes(p, 1)
     }
 
     /// Hopper's own product of a step's rows (src/dense_hopper.rs `run_step`), where the products of `m` rows by `p` are by it.
