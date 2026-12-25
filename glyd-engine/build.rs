@@ -159,6 +159,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/nemotron.cu");
     println!("cargo:rerun-if-changed=kernels/scan.cu");
     println!("cargo:rerun-if-changed=kernels/short_conv.cu");
+    println!("cargo:rerun-if-changed=kernels/block_draft.cu");
     println!("cargo:rerun-if-changed=kernels/delta.cu");
     println!("cargo:rerun-if-changed=kernels/held.cu");
     println!("cargo:rerun-if-changed=kernels/lora.cu");
@@ -178,6 +179,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/tower.cu");
     println!("cargo:rerun-if-changed=kernels/gemma4.cu");
     println!("cargo:rerun-if-changed=kernels/attn.cu");
+    println!("cargo:rerun-if-changed=kernels/prompt_attn.cu");
     println!("cargo:rerun-if-changed=kernels/row_steps.cu");
     println!("cargo:rerun-if-changed=kernels/steps.h");
     println!("cargo:rerun-if-changed=kernels/tp.cu");

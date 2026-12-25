@@ -2,6 +2,7 @@
 //! What a family's layer is, is the operation's parameters (`AttnOp`): its heads and their width, where its q, k, v and gate are in the projection's rows, its norms,
 //! rotary, window, scale, soft-cap and gate, and its ring of keys and values; its rounding points the kind's (`kinds::AttnRounding`). One set of kernels runs them all
 //! (kernels/attn.cu): the preparation, then a decode row's attention (the keys in parts, combined) or a prompt chunk's, and the gate. A prompt chunk of heads of
+//! any width takes the kernel of tiles copied ahead on the GPUs whose class has it (`KernAttn::tiles`, src/kern/prompt_attn.rs). On the others one of heads of
 //! 64 and 128 takes the kind's own FlashAttention-2 kernel (attn_pf64, attn_pf128: a token's query heads in one block, tiles of 64 keys), over 12-bit pages
 //! (src/dynamic/kvpages.rs) on the pages unpacked to a bf16 ring, so the same bits as over a bf16 cache; heads of 256 and 512 the GPU library's prompt kernel,
 //! one for both caches: over bf16 rings or pages `glyd_gpu_kv_prefill_bf16`, over 12-bit pages `glyd_gpu_kv_prefill`, the same tiles and sums, so the same
@@ -35,15 +36,16 @@ pub const MAX_DG: usize = 8;
 
 /// The GPU library's decode for the attention layers whose shapes it takes (`AttnOp::lib_decode`), over a bf16 cache (glyd_gpu_kv_decode_bf16) as over 12-bit pages
 /// (kv_decode_from): one kernel, plan and merge, so the two caches give a decode row the same bits. Its splits (the 12-bit pages' too), its workspace, and each kind of
-/// call's (window, calls a row) rows' lengths and first tokens, made once a pass (`prepare`).
+/// call's (window, calls a row, query heads a kv head in a call, kv heads) rows' lengths and first tokens, made once a pass (`prepare`), and which of its rows are read together (`fold::Joined`).
 pub(super) struct LibDecode {
     pub splits: i64,
     ws: crate::dev::Buf,
-    kinds: Vec<(usize, usize)>,
+    kinds: Vec<(usize, usize, usize, usize)>,
     /// Each kind's splits: what a row of its window can use at most (`splits_of`).
     grid: Vec<i64>,
     lens: Vec<crate::dev::Buf>,
     first: Vec<crate::dev::Buf>,
+    led: Vec<crate::dev::Buf>,
     /// The shapes its calls have (the workspace's: `calls_room`).
     calls: Vec<Call>,
 }
@@ -93,7 +95,7 @@ impl LibDecode {
         let calls = calls_of(ops.iter().copied());
         let mut kinds = Vec::new();
         for a in &ops {
-            let k = (a.window, a.dparts());
+            let k = (a.window, a.dparts(), a.nq / a.nk / a.dparts(), a.nk);
             if !kinds.contains(&k) {
                 kinds.push(k);
             }
@@ -110,7 +112,8 @@ impl LibDecode {
         let ws = crate::dev::Buf::zeroed(calls_room(&calls, drows, splits, |b, h, g, d, s| lib.kv_decode_workspace(b, h, g, d, s))?)?;
         let lens = kinds.iter().map(|k| crate::dev::Buf::new(4 * rows * k.1)).collect::<Result<_>>()?;
         let first = kinds.iter().map(|k| crate::dev::Buf::new(4 * rows * k.1)).collect::<Result<_>>()?;
-        Ok(Some(LibDecode { splits, ws, kinds, grid, lens, first, calls }))
+        let led = kinds.iter().map(|k| crate::dev::Buf::new(4 * rows * k.1)).collect::<Result<_>>()?;
+        Ok(Some(LibDecode { splits, ws, kinds, grid, lens, first, led, calls }))
     }
 
     /// The splits of a call's grid for attention of window `window` (0: every token). A sequence's own length says how many of them it uses (`plan_splits`), and those
@@ -134,6 +137,12 @@ impl LibDecode {
         }
         Ok(())
     }
+}
+
+/// Whether a step's rows of one sequence are read together by the decode attention: by the engine's own kernels (`fold::on`), unless a development build's GLYD_ENGINE_ATTN_JOINED=0 asks for each by
+/// itself, for the checks and timings that compare the two.
+pub(super) fn joins_rows() -> bool {
+    crate::fold::on() && crate::tune!("GLYD_ENGINE_ATTN_JOINED").is_none_or(|v| v != "0")
 }
 
 /// The most pages of 16 tokens a row reads in a context of `ctx` tokens: its window's (0: none, the whole context), which starts anywhere in a page.
@@ -301,6 +310,12 @@ pub struct AttnOp {
     /// warp kernels' window centred on the row's position (kernels/attn.cu `AttnArgs::two`); a pass that reads in order has no key after a row, and the
     /// window is the plain one. False elsewhere.
     pub two_sided: bool,
+    /// In a pass that reads both ways (`Dyn::both`) a row reads no key after its own all the same (`kinds::DFlash::causal`, a block draft model's layers).
+    /// False elsewhere.
+    pub in_order: bool,
+    /// The keys and values of the rows alone, written to the ring: no queries and no output (a block draft model's context, `ModelDesc::context`). False
+    /// elsewhere.
+    pub keys_alone: bool,
     /// The GPUs the attention's heads are shared out among, `nq` and `nk` those of one of them (`heads::by_heads`); 1: every head is here.
     pub spread: usize,
 }
@@ -371,6 +386,12 @@ impl std::fmt::Debug for AttnOp {
         }
         if self.two_sided {
             s.field("two_sided", &self.two_sided);
+        }
+        if self.in_order {
+            s.field("in_order", &self.in_order);
+        }
+        if self.keys_alone {
+            s.field("keys_alone", &self.keys_alone);
         }
         if self.spread != 1 {
             s.field("spread", &self.spread);
@@ -547,6 +568,8 @@ impl AttnOp {
             prompt_kept: None,
             dash: None,
             two_sided: a.two_sided,
+            in_order: false,
+            keys_alone: false,
             spread: 1,
         })
     }
@@ -1005,6 +1028,8 @@ pub(crate) struct KernAttn {
     pf64: crate::kt::attn_pf64,
     pf128: crate::kt::attn_pf128,
     prompt_mask: crate::kt::attn_prompt_mask,
+    /// The kernel of a prompt's rows on the GPUs that take it (src/kern/prompt_attn.rs), in place of `pf64`, `pf128` and the library's.
+    pub(crate) tiles: Option<crate::kern::prompt_attn::PromptTiles>,
     block64: bool,
     /// Whether prompt chunks take the tensor-core kernels (the kind's own for heads of 64 and 128, the library's for 256 and 512; a development build's GLYD_ATTN_FA=0:
     /// the warp kernels).
@@ -1041,6 +1066,7 @@ impl KernAttn {
             pf64: dev.typed()?,
             pf128: dev.typed()?,
             prompt_mask: dev.typed()?,
+            tiles: crate::kern::prompt_attn::PromptTiles::load(dev)?,
             block64: dev.block64(),
             // (on. The figures that chose it are the kernels' before these, research/gemma4-kld/results-fa-2026-10-15: against transformers bf16 on gemma-4-31B QAT,
             // wikitext 32 x 512, KLD 0.0192 for g4_fa256 + g4_fa512b where g4_attn_t's was 0.0225. The kernel that runs now is not measured this way)
@@ -1128,6 +1154,9 @@ impl KernAttn {
     /// one at a multiple of PROMPT_KEYS: the piece's rows up to the next such position in room of their own (`first`), behind rows no one reads, then the others where
     /// they are. For an attention that reads every key: a window's first key lies where its row is.
     ///
+    /// Where the GPU's class takes the tiles that are copied ahead (`tiles`: src/kern/prompt_attn.rs), they are the attention of every width, but for rows that are to be `alone` and for
+    /// scores that are rounded to bf16: those keep the kernels above, and an exact reply the bits it had.
+    ///
     /// # Safety
     /// As `prep`; the rows are at positions `start` .. `start + a.n` (`a.kpos` holds them).
     pub(crate) unsafe fn prompt(&self, lib: &crate::ffi::Lib, s: Stream, a: &AttnArgs, start: usize, alone: bool) -> Result<()> {
@@ -1138,7 +1167,9 @@ impl KernAttn {
         if !self.fa || (a.sink != 0 && !KernAttn::own_prompt(d)) || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 || a.rel != 0 {
             return self.rows(s, a);
         }
-        if KernAttn::own_prompt(d) {
+        if let Some(tiles) = self.tiles.as_ref().filter(|_| !alone && a.sbf16 == 0) {
+            tiles.launch(s, a)?;
+        } else if KernAttn::own_prompt(d) {
             let grid = [(n * g).div_ceil(PF_ROWS) as u32, nk as u32, 1];
             let pf = if d == 64 { self.pf64.sig() } else { self.pf128.sig() };
             launch!(pf, grid, [(32 * PF_ROWS / 16) as u32, 1, 1], smem pf_smem(d), s; *a)?;
@@ -1226,44 +1257,67 @@ impl Dyn {
     /// rows, whatever sequences they are (a row's entries depend on its position alone, and a part's rows are at its row0 in them as in `pos`).
     pub(super) unsafe fn lib_decode_prepare(&self, n: usize, pos: (u64, u64)) -> Result<()> {
         let Some(ld) = &self.ldec else { return Ok(()) };
-        for (i, &(window, sp)) in ld.kinds.iter().enumerate() {
+        for (i, &(window, sp, g, h)) in ld.kinds.iter().enumerate() {
             self.kern.kv12_rows(self.dev.stream, pos.1, n, (0, 0), window, sp, 0, ld.lens[i].ptr, ld.first[i].ptr)?;
+            self.joined_prepare((sp, g, h), (ld.lens[i].ptr, ld.first[i].ptr), ld.grid[i], ld.led[i].ptr)?;
         }
         Ok(())
+    }
+
+    /// Which of a pass's leading rows (`Dyn::lead`) the decode attention reads together (`fold::Joined`), for a kind of calls of `sp` sequences a row and `g` query heads to each of `h` kv heads, whose lengths and
+    /// first tokens are made (their calls' grids of `splits` splits): a sequence's own token and the guesses after it, whose keys and values are then read once, and the sequences one row's query
+    /// heads are in. To `led`.
+    pub(super) unsafe fn joined_prepare(&self, (sp, g, h): (usize, usize, usize), seqs: (u64, u64), splits: i64, led: u64) -> Result<()> {
+        let lead = if self.parts.is_empty() { 0 } else { self.lead.get() };
+        match self.paged.as_ref().and_then(|pg| pg.rows.as_ref()) {
+            Some(rt) if lead > 0 && joins_rows() => {
+                crate::fold::kv_joined(rt.slot_at(), (lead, sp, h), seqs, splits, crate::fold::joined_most(g, self.joined_tiles(sp, g)), led, self.dev.stream)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The tiles of the blocks that read a pass's leading rows together (`fold::joined_tiles`), for calls of `sp` sequences a row and `g` query heads a kv head: of the pass's rows, not a call's, so
+    /// that every call takes the sequences `led` was made for.
+    pub(super) fn joined_tiles(&self, sp: usize, g: usize) -> usize {
+        crate::fold::joined_tiles(g, self.lead.get() * sp)
     }
 
     /// A decode call of the library over the bf16 cache `x` names (its table, or its ring of `x.cap` places): the n rows of the part an operation runs on now, each
     /// row's query heads in `a.dparts()` calls' sequences.
     unsafe fn lib_decode(&self, a: &AttnOp, n: usize, x: &AttnArgs) -> Result<()> {
-        self.lib_decode_at(a, n, x, (x.tab, 0), self.row0())
+        self.lib_decode_at(a, n, x, (x.tab, 0), self.row0(), false)
     }
 
     /// `lib_decode` of the n rows from row `row0` of the pass, the call's sequence b (row b / sp's query heads' part b % sp) through table `tab.0` + b `tab.1` (0: every
-    /// sequence the one table).
-    unsafe fn lib_decode_at(&self, a: &AttnOp, n: usize, x: &AttnArgs, tab: (u64, usize), row0: usize) -> Result<()> {
+    /// sequence the one table). `lead`: the pass's leading rows, those of one sequence read together (`joined_prepare`), which gives each the bits it has alone.
+    unsafe fn lib_decode_at(&self, a: &AttnOp, n: usize, x: &AttnArgs, tab: (u64, usize), row0: usize, lead: bool) -> Result<()> {
         let ld = self.ldec.as_ref().expect("a library decode");
-        let sp = a.dparts();
-        let k = ld.kinds.iter().position(|&k| k == (a.window, sp)).expect("a kind of the description's");
+        let (sp, g) = (a.dparts(), a.nq / a.nk / a.dparts());
+        let k = ld.kinds.iter().position(|&k| k == (a.window, sp, g, a.nk)).expect("a kind of the description's");
         let at = 4 * (row0 * sp) as u64;
         self.dcalls.set(self.dcalls.get() + 1);
         let stride = (a.nq * a.d / sp) as i64;
-        self.lib.kv_decode_bf16(
-            x.qo,
-            stride,
-            (x.kc, x.vc, tab.0, tab.1 as i64, x.cap as i64),
-            (ld.lens[k].ptr + at, ld.first[k].ptr + at, (n * sp) as i64, ld.splits_of(a.window)),
-            (a.nk as i64, (a.nq / a.nk / sp) as i64, a.d as i64),
-            (a.scale as f64, a.sbf16),
-            x.out,
-            stride,
-            (ld.ws.ptr, ld.ws.bytes),
-            self.dev.stream,
-        )
+        let cache = (x.kc, x.vc, tab.0, tab.1 as i64, x.cap as i64);
+        let seqs = (ld.lens[k].ptr + at, ld.first[k].ptr + at, (n * sp) as i64, ld.splits_of(a.window));
+        let (heads, scores, ws) = ((a.nk as i64, g as i64, a.d as i64), (a.scale as f64, a.sbf16), (ld.ws.ptr, ld.ws.bytes));
+        if lead && joins_rows() {
+            let joined = crate::fold::Joined { led: ld.led[k].ptr + at, tiles: self.joined_tiles(sp, g) };
+            if crate::fold::kv_decode_bf16((x.qo, stride), cache, seqs, heads, scores, (x.out, stride), ws, joined, self.dev.stream)? {
+                return Ok(());
+            }
+        }
+        self.lib.kv_decode_bf16(x.qo, stride, cache, seqs, heads, scores, x.out, stride, ws, self.dev.stream)
     }
 
     /// `Op::Attn` of part `p` on n rows at positions `pos`: the preparation (unless the pass made it for every row already: `prepped`), then
     /// the attention.
     pub(super) unsafe fn attn(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64)) -> Result<()> {
+        if a.keys_alone {
+            return self.attn_prep_of(p, a, n, pos, (false, true));
+        }
+        // (a layer whose rows read none after them, in a pass that reads both ways: each row's last key is its own)
+        let pos = if a.in_order { (pos.0, pos.0) } else { pos };
         if !self.prepped.get() {
             self.attn_prep(p, a, n, pos)?;
         }
@@ -1285,6 +1339,8 @@ impl Dyn {
     /// the 12-bit pages' decode is the bf16 cache's).
     pub(super) unsafe fn attn_lead(&self, p: &Part, a: &AttnOp, rows: (usize, usize), pos: (u64, u64)) -> Result<()> {
         let (s, k) = (self.dev.stream, rows.0);
+        // (as `attn`: a layer whose rows read none after them)
+        let pos = if a.in_order { (pos.0, pos.0) } else { pos };
         let (tab, t, dup) = self.row_tab(a.ring);
         let (kc, vc) = self.cache(a.ring);
         if !self.prepped.get() {
@@ -1321,13 +1377,13 @@ impl Dyn {
         }
         if let Some(rp) = self.pages12(p, a.ring) {
             self.kept_alone(a)?;
-            self.kv12_decode_at(a.ring, k, a.nq, x.qo, x.out, (tab, dup / rp.parts * t), 0)?;
+            self.kv12_decode_at(a.ring, k, a.nq, x.qo, x.out, (tab, dup / rp.parts * t), 0, true)?;
             self.ka.gate(s, &x)?;
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });
         }
         (x.kc, x.vc, x.cap) = (kc, vc, self.ring_cap[a.ring] as i32);
         if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() {
-            self.lib_decode_at(a, k, &x, (tab, dup / a.dparts() * t), 0)?;
+            self.lib_decode_at(a, k, &x, (tab, dup / a.dparts() * t), 0, true)?;
             self.ka.gate(s, &x)?;
         } else {
             // (the parts kernel, a block a row, each row's keys through its own table; its merge gates)
@@ -1365,17 +1421,7 @@ impl Dyn {
     /// sequence's; then the rows asked for a guess are moved to the pass's first and attend, each a row of its own sequence. The rows stand where a whole pass has them until their keys are made: a
     /// product of many rows sums a row by its place among them.
     pub(super) unsafe fn attn_brief(&self, p: &Part, a: &AttnOp, brief: &super::follow::Brief, pos: u64) -> Result<()> {
-        let (rows, parts) = brief.tabled;
-        if rows > 0 {
-            self.attn_prep_lead(p, a, rows, pos, (false, true))?;
-        }
-        for (k, part) in self.parts.iter().enumerate().skip(parts) {
-            self.at.set(Some(k));
-            let at = pos + 4 * part.row0 as u64;
-            let r = self.attn_prep_of(p, a, part.rows, (at, at), (false, true));
-            self.at.set(None);
-            r?;
-        }
+        self.attn_keys(p, a, brief.tabled, pos)?;
         let n = self.guess_rows.len();
         if n == 0 {
             return Ok(());
@@ -1389,12 +1435,28 @@ impl Dyn {
                 super::copy_d2d_async(at + (to * w) as u64, at + (from * w) as u64, w, self.dev.stream)?;
             }
         }
-        self.row_tables_of(brief.asked.0, brief.asked.1, n)?;
+        self.row_tables_of(brief.asked.0, brief.asked.1, n, 0)?;
         self.attn_prep_lead(p, a, n, brief.asked.1, (true, false))?;
         self.prepped.set(true);
         let r = self.attn_lead(p, a, (n, n), (brief.asked.1, brief.asked.1));
         self.prepped.set(false);
         r
+    }
+
+    /// The keys and values of a pass's every row, at the positions `pos`: those of the leading `rows`, which are the first `parts` parts, in one launch, each row's through its own table; then each
+    /// other part's.
+    pub(super) unsafe fn attn_keys(&self, p: &Part, a: &AttnOp, (rows, parts): (usize, usize), pos: u64) -> Result<()> {
+        if rows > 0 {
+            self.attn_prep_lead(p, a, rows, pos, (false, true))?;
+        }
+        for (k, part) in self.parts.iter().enumerate().skip(parts) {
+            self.at.set(Some(k));
+            let at = pos + 4 * part.row0 as u64;
+            let r = self.attn_prep_of(p, a, part.rows, (at, at), (false, true));
+            self.at.set(None);
+            r?;
+        }
+        Ok(())
     }
 
     /// The preparation: the queries into Qo, the keys and values into the ring (or a 12-bit ring's staging rows, then its pages).
@@ -1582,7 +1644,8 @@ impl Dyn {
         }
         if twelve && !decode && !both && self.ka.fa && !KernAttn::own_prompt(a.d) {
             // (a prompt chunk of heads of 256 or 512 over 12-bit pages: the library's prompt attention reads them where they are, and the chunk's own keys and values
-            // from the staging rows the preparation wrote; the same kernel and sums as over a bf16 cache, so the same bits)
+            // from the staging rows the preparation wrote; the same kernel and sums as over a bf16 cache, so the same bits, but where a bf16 cache's takes `KernAttn::tiles`: those
+            // differ from it in their last bits)
             self.kv12_prefill(a, n, x.qo, x.out)?;
             self.ka.gate(s, &x)?;
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });
@@ -1940,6 +2003,7 @@ pub fn check() -> Result<bool> {
             }
         }
     }
+    ok &= crate::kern::prompt_attn::check(&dev, &mut k, &lib, &mut rnd)?;
     println!("{}", if ok { "all of the attention kind's kernels within their bounds" } else { "an attention kernel past its bound" });
     Ok(ok)
 }

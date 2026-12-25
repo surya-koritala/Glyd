@@ -233,17 +233,70 @@ FOLD_STEP(x, false)
 
 // glyd_gpu_kv_decode, _decode_from and _decode_bf16 (kv_attn_launch with the merge in the attention kernel, no page loaded ahead: the defaults) and the occupancy
 // glyd_gpu_kv_decode_shares plans by (the kernel that loads a page ahead, heads of 128): kvc::attn_body, its AttnParams built in Rust (fold::KvAttnParams).
-#define FOLD_KV_ATTN(NAME, PIPE, HV, BF16) \
+// The _two ones score 16 columns against each page (8 query heads of two sequences, or 4 of four: AttnParams led), the others 8. The _two and the _own ones leave their partials
+// to fold_kv_merge_*, a launch of its own (fold::merged_apart says where each is taken).
+#define FOLD_KV_ATTN(NAME, PIPE, FUSE, HV, BF16, NB) \
     extern "C" __global__ void __launch_bounds__(glib::kvc::NW * 32, 1) fold_kv_attn_##NAME(const glib::kvc::AttnParams P) { \
-        glib::kvc::attn_body<PIPE, true, HV, BF16>(P); \
+        glib::kvc::attn_body<PIPE, FUSE, HV, BF16, NB>(P); \
     }
-FOLD_KV_ATTN(1, false, 1, false)
-FOLD_KV_ATTN(2, false, 2, false)
-FOLD_KV_ATTN(4, false, 4, false)
-FOLD_KV_ATTN(bf16_1, false, 1, true)
-FOLD_KV_ATTN(bf16_2, false, 2, true)
-FOLD_KV_ATTN(bf16_4, false, 4, true)
-FOLD_KV_ATTN(pipe_1, true, 1, false)
+FOLD_KV_ATTN(1, false, true, 1, false, 1)
+FOLD_KV_ATTN(2, false, true, 2, false, 1)
+FOLD_KV_ATTN(4, false, true, 4, false, 1)
+FOLD_KV_ATTN(bf16_1, false, true, 1, true, 1)
+FOLD_KV_ATTN(bf16_2, false, true, 2, true, 1)
+FOLD_KV_ATTN(bf16_4, false, true, 4, true, 1)
+FOLD_KV_ATTN(own_1, false, false, 1, false, 1)
+FOLD_KV_ATTN(own_2, false, false, 2, false, 1)
+FOLD_KV_ATTN(own_4, false, false, 4, false, 1)
+FOLD_KV_ATTN(bf16_own_1, false, false, 1, true, 1)
+FOLD_KV_ATTN(bf16_own_2, false, false, 2, true, 1)
+FOLD_KV_ATTN(bf16_own_4, false, false, 4, true, 1)
+FOLD_KV_ATTN(two_1, false, false, 1, false, 2)
+FOLD_KV_ATTN(two_2, false, false, 2, false, 2)
+FOLD_KV_ATTN(two_4, false, false, 4, false, 2)
+FOLD_KV_ATTN(bf16_two_1, false, false, 1, true, 2)
+FOLD_KV_ATTN(bf16_two_2, false, false, 2, true, 2)
+FOLD_KV_ATTN(bf16_two_4, false, false, 4, true, 2)
+FOLD_KV_ATTN(pipe_1, true, true, 1, false, 1)
+
+#define FOLD_KV_MERGE(HV) \
+    extern "C" __global__ void __launch_bounds__(256) fold_kv_merge_##HV(const float* ml, const float* wo, __nv_bfloat16* out, int64_t out_stride, int H, int G, int splits, int ppc_min, int pfloor, \
+                                                                         const int32_t* slen, const int32_t* first) { \
+        glib::kvc::combine_body<HV * glib::kvc::D>(ml, wo, out, out_stride, H, G, splits, ppc_min, pfloor, slen, first); \
+    }
+FOLD_KV_MERGE(1)
+FOLD_KV_MERGE(2)
+FOLD_KV_MERGE(4)
+
+// The sequences the decode attention's CTAs take (AttnParams led) in a step of n rows, some of them one conversation's (a token and the guesses after it, or a row's query heads in S calls'
+// sequences): sequence b, part b % S of row b / S, and those after it, `most` at most, while they are the same conversation's (`slot`: its table; negative for a padding row) and their pages (by
+// `lens` and `first`, the engine's kv12_rows) begin and end with those of the one before it or later, a page after the first one's at most, in shares of as many pages (the plan's, by `splits`, `ppc_min`
+// and `pfloor`): each share then begins with the first one's or a page after, and rows whose tokens go over a page's end read that page and the others once. 0: the CTAs of a sequence before it take
+// it. Grid (x): 256 sequences a block.
+extern "C" __global__ void __launch_bounds__(256) fold_kv_joined(const int* slot, int n, int S, const int* lens, const int* first, int splits, int ppc_min, int pfloor, int most, int* led) {
+    const int b = blockIdx.x * 256 + threadIdx.x;
+    if (b >= n * S) return;
+    const auto follows = [&](int r) { return r > 0 && r < n && slot[r] >= 0 && slot[r] == slot[r - 1]; };
+    const auto pages = [&](int c) {  // the first page, the one after the last and a share's
+        const int len = lens[c], fst = glib::kvc::first_of(first, c, len), ps = fst >> 4, np = fst < len ? ((len + 15) >> 4) - ps : 0;
+        const int sb = glib::kvc::plan_splits(np, splits, ppc_min, pfloor);
+        return make_int3(ps, ps + np, (np + sb - 1) / sb);
+    };
+    int r = b / S;
+    while (follows(r)) r--;
+    for (int at = r * S, take; at <= b; at += take) {
+        const int3 p = pages(at);
+        int3 last = p;
+        for (take = 1; take < most; take++) {
+            const int c = at + take;
+            if (c >= n * S || (c % S == 0 && !follows(c / S))) break;
+            const int3 o = pages(c);
+            if (o.z != p.z || o.x < last.x || o.y < last.y || o.x > p.x + 1 || o.y > p.y + 1) break;
+            last = o;
+        }
+        if (b < at + take) led[b] = b == at ? take : 0;
+    }
+}
 
 // glyd_gpu_kv_prefill and _prefill_bf16: kvc::prefill_body for heads of 128 and 256 (4 groups of 16 rows a CTA) and 512 (2), as the library launches it.
 #define FOLD_KV_PREFILL(HV, RG) \

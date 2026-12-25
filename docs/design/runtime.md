@@ -382,8 +382,9 @@ family's pipeline (`glyd-engine/src/runtime/reference`).
   CUDA this is `glyd-engine kindcheck` (`dynamic/kindcheck.rs`): every layer of each recent family's random model, its bodies on
   the GPU's own inputs and the residual's operations between them, against `Ref`; the bounds and the worst errors an RTX 4080 SUPER
   measured are the table in `runtime/reference/mod.rs`. The attention's rounding points are a parameter of the kind
-  (`AttnRounding`: f32, FlashAttention's bf16 probabilities, transformers' eager bf16 scores), so the reference rounds where the
-  family's engine does.
+  (`AttnRounding`: f32, FlashAttention's bf16 probabilities, transformers' scaled-dot-product attention with its rope in bf16 arithmetic, its
+  eager one's bf16 scores), so the reference rounds where the family's engine does. A description names the path the release's class takes
+  when nothing is asked for, not the eager function because it is the one written out in the class.
 - Per model: tiny random models built from each family's real `config.json` with reduced widths (the `hubslice` approach), whole
   logits against `Ref` (R7).
 - Per checkpoint: the R7 digest of a real model's logits on fixed prompts, against the previous release and the old pipeline.

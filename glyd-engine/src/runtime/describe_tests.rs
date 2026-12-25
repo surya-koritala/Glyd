@@ -326,6 +326,8 @@ fn released_gemma4_config() {
     assert_eq!((s.head_dim, s.kv_heads, s.window, s.k_eq_v), (256, 8, Some(1024), false));
     assert_eq!((g.head_dim, g.kv_heads, g.window, g.k_eq_v), (512, 1, None, true));
     assert_eq!(g.rope.unwrap(), Rope::proportional(1e6, 512, 0.25));
+    // (the scores in f32, as the attention the release's class takes by itself has them, and the rope's products in bf16)
+    assert_eq!([(s.rounding, s.scale), (g.rounding, g.scale)], [(AttnRounding::Sdpa, 1.0); 2]);
     // (the release's logits are bf16 from the head's product on, through the soft-cap's three operations)
     assert_eq!((d.desc.head.tied, d.desc.head.softcap, d.desc.head.rounding), (true, Some(30.0), Rounding::Twice));
     assert!(d.head.is_none());
@@ -11085,9 +11087,13 @@ fn nanbeige43_releases_describe() {
         "num_target_layers": 4, "layer_types": ["full_attention", "full_attention"],
         "dflash_config": {"attention_mode": "gqa", "mask_token_id": 60, "target_layer_ids": [1, 2]},
     });
-    assert_eq!(describe(&drafter).unwrap_err().msg, format!("qwen3: {}", super::describe::DFLASH_DRAFTER_NOT_DESCRIBED));
-    let run = crate::cli::supported("Nanbeige4.3-3B-Dflash2", &drafter.to_string()).map(|_| ()).unwrap_err().what;
-    assert_eq!(run, format!("Nanbeige4.3-3B-Dflash2: qwen3: {}", super::describe::DFLASH_DRAFTER_NOT_DESCRIBED));
+    for class in super::drafter::CLASSES {
+        let one = config_with(&drafter, serde_json::json!({"architectures": [class]}));
+        let said = super::describe::block_drafter_alone("qwen3", class);
+        assert!(said.contains(class), "{said}");
+        assert_eq!(describe(&one).unwrap_err().msg, said);
+        assert_eq!(crate::cli::supported("Nanbeige4.3-3B-Dflash2", &one.to_string()).map(|_| ()).unwrap_err().what, format!("Nanbeige4.3-3B-Dflash2: {said}"));
+    }
 }
 
 /// Nanbeige4.2's first-party FP8 release (Nanbeige4.2-3B-FP8 at e0c88bc0): its config is the bf16 release's and the 4.2 class's every part, each off
@@ -11932,6 +11938,7 @@ fn embeddinggemma_2_is_gemma_4_read_both_ways() {
     };
     let (s, g) = (attn(0), attn(5));
     assert_eq!((s.window, s.two_sided, s.heads, s.kv_heads, s.head_dim, s.scale), (Some(513), true, 4, 2, 256, 1.0));
+    assert_eq!((s.rounding, g.rounding), (super::kinds::AttnRounding::Sdpa, super::kinds::AttnRounding::Sdpa));
     assert_eq!((g.window, g.two_sided, g.kv_heads, g.head_dim, g.k_eq_v), (None, false, 1, 512, false));
     assert!(matches!(d.desc.blocks[2].body, Body::PerLayer(p) if p.layer == 0) && matches!(d.desc.blocks[71].body, Body::PerLayer(p) if p.layer == 23));
     let pl = d.desc.embed.per_layer.unwrap();

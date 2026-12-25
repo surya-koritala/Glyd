@@ -1,11 +1,13 @@
 //! The engine's own kernels (kernels/engine.cu) with typed launches. Device addresses are `u64`.
 
+pub mod block_draft;
 pub(crate) mod causal_conv;
 pub mod gemma4;
 pub mod glm;
 pub mod lora;
 pub mod mamba2;
 pub(crate) mod picks;
+pub(crate) mod prompt_attn;
 pub mod qwen35;
 pub mod qwen4x;
 pub(crate) mod scores;
@@ -15,6 +17,7 @@ pub mod short_conv;
 pub(crate) mod small_linear;
 pub mod steps;
 
+pub use block_draft::KernBlockDraft;
 pub(crate) use gemma4::KernG4;
 pub use glm::{mla_positions, mla_smem, Hc, KernGlm, GM_CHUNK_SMEM, GM_D, GM_HC, GM_L, GM_NP};
 pub use lora::KernLora;

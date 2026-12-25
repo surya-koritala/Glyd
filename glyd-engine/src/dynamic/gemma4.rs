@@ -9,7 +9,7 @@ use crate::gemma4::{ConfigG4, KindG4};
 
 /// Gemma 4's attention of a layer of head `d`, `nk` key-value heads (the values the keys' projection where !`has_v`): q and k normed with weights `q_norm`, `k_norm`
 /// and each rounding of transformers' bf16 arithmetic, the values normed without one, the rotary of table 0 (sliding) or 1 (global) on `pairs` of the head's
-/// half pairs, scale 1, scores the bf16 of their dot products. `writes`: a draft model's layers read the big model's ring `ring` and write none.
+/// half pairs, scale 1, the scores f32 as the attention its class takes by itself has them. `writes`: a draft model's layers read the big model's ring `ring` and write none.
 pub(crate) fn attention(c: &ConfigG4, kind: KindG4, nq: usize, q_norm: usize, k_norm: usize, ring: usize, writes: bool) -> Op {
     let (d, nk, has_v) = c.attn_of(kind);
     let sliding = kind == KindG4::Sliding;
@@ -34,12 +34,14 @@ pub(crate) fn attention(c: &ConfigG4, kind: KindG4, nq: usize, q_norm: usize, k_
         softcap: 0.0,
         gate: None,
         round: true,
-        sbf16: true,
+        sbf16: false,
         picked: false,
         kept: None,
         prompt_kept: None,
         dash: None,
         two_sided: false,
+        in_order: false,
+        keys_alone: false,
         spread: 1,
         sinks: None,
         v_scale: 1.0,

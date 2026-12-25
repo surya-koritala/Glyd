@@ -641,7 +641,7 @@ impl<'a> Keys<'a> {
         self.raw(k).map(|v| v.as_str().ok_or_else(|| Error(format!("{}: {k} is not a string", self.what)))).transpose()
     }
     /// The key must be absent, null, or `want` (a setting the builder does not support otherwise).
-    fn expect(&self, k: &str, want: &Value) -> Result<()> {
+    pub(crate) fn expect(&self, k: &str, want: &Value) -> Result<()> {
         match self.raw(k) {
             Some(v) if v != want => err(format!("{}: {k} = {v} is not supported (only {want})", self.what)),
             _ => Ok(()),
@@ -1019,9 +1019,9 @@ fn described_as(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Desc
     if c.arch == "DSparkDraftModel" {
         return err(format!("{}: {DSPARK_DRAFTER_NOT_DESCRIBED}", c.model_type));
     }
-    // (a DFlash draft model released apart from the model it drafts for (Nanbeige4.3-3B-Dflash2's, its config of the `qwen3` type): refused by name)
-    if c.arch == "DFlash2DraftModel" {
-        return err(format!("{}: {DFLASH_DRAFTER_NOT_DESCRIBED}", c.model_type));
+    // (a block draft model released apart from the model it drafts for, whatever type its config names: refused by its class)
+    if super::drafter::is_block_drafter(c) {
+        return err(block_drafter_alone(&c.model_type, &c.arch));
     }
     // (the Kimi-K3 layout by its text model's, not the wrapper's release name: Kimi-K3's wrapper is `kimi_k3`, Kimi-K3.1's `kimi_k31`)
     if c.nested && c.text_type == "kimi_linear" {
@@ -1234,7 +1234,7 @@ fn own_class(tc: &Map<String, Value>) -> Option<&str> {
     mapped.then_some(class)
 }
 
-fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+pub(crate) fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     llama_in(tc, prefix, mt, tied_top, &names::HF)
 }
 
@@ -2123,14 +2123,16 @@ pub const DSPARK_DRAFTER_NOT_DESCRIBED: &str = "a DSpark draft model released ap
      embedding and no head of its own; a description holds a DSpark drafter as the draft head of the model it drafts for, inside that model's \
      checkpoint (DeepSeek-V4's), and none apart from it yet";
 
-/// The refusal of a DFlash draft model released as a checkpoint of its own (`DFlash2DraftModel`: Nanbeige4.3-3B-Dflash2, its config of the `qwen3` type):
-/// llama.cpp runs one only beside the model it drafts for (`draft-dflash`, `draft-dflash2`), denoising a block of `block_size` positions at once with
-/// attention that is not causal, from that model's hidden states at the layers `dflash_config.target_layer_ids` (its `fc` reads them side by side) and
-/// that model's embedding and head, of which it holds neither.
-pub const DFLASH_DRAFTER_NOT_DESCRIBED: &str = "a DFlash draft model released apart from the model it drafts for (DFlash2DraftModel): it drafts a block \
-     of `block_size` tokens at once from that model's hidden states at the layers `dflash_config.target_layer_ids`, with attention that is not causal, \
-     and holds no embedding and no head of its own; it runs only beside the model it drafts for, as speculative decoding, which no description \
-     holds yet: run the model it drafts for";
+/// The refusal of a block draft model asked to run alone (`runtime::drafter::CLASSES`, `arch` its class, `model_type` its config's): it denoises a block of
+/// `block_size` positions at once with attention that is not causal, from its model's hidden states at the layers `dflash_config.target_layer_ids`, side by
+/// side, and reads that model's embedding and head.
+pub fn block_drafter_alone(model_type: &str, arch: &str) -> String {
+    format!(
+        "{model_type}: a block draft model released apart from the model it drafts for ({arch}): it drafts a block of `block_size` tokens at once from that \
+         model's hidden states, with attention that is not causal, and reads that model's embedding and head; it runs only beside the model it drafts \
+         for, not alone: run the model it drafts for"
+    )
+}
 
 /// DASH sparse attention's settings (`sparse_attention_config` of Unlimited OCR's second release) for a model of `layers` layers of heads of `hd`: the
 /// attention's rotary, each layer's router (`kinds::Dash`) and the local window in positions. Read as the family's two readers read them (vLLM's
@@ -10709,7 +10711,8 @@ fn gemma4_as(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
             scale: 1.0,
             k_eq_v: kev,
             indexer: None,
-            rounding: AttnRounding::Eager,
+            // (the release's class takes torch's scaled-dot-product attention where nothing else is asked for: its scores stay f32)
+            rounding: AttnRounding::Sdpa,
             kv_from,
             v_scale: 1.0,
             q_pos_scale: None,
@@ -14827,8 +14830,15 @@ fn dspark_head(k: &Keys, layers: usize, window: Comp, moe: Moe, residual: Residu
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect())
         .ok_or_else(|| Error("dspark_target_layer_ids: a list of layers".into()))?;
-    let dspark =
-        DSpark { block, noise: k.usize("dspark_noise_token_id")? as u32, targets, markov_rank: k.usize("dspark_markov_rank")?, confidence: true, after: false };
+    let dspark = DSpark {
+        block,
+        noise: k.usize("dspark_noise_token_id")? as u32,
+        targets,
+        markov_rank: k.usize("dspark_markov_rank")?,
+        confidence: true,
+        after: false,
+        flash: None,
+    };
     let b = |body: Body| Block { norm_in: norm, body, norm_out: None, residual: residual.clone() };
     let blocks = (0..layers).flat_map(|_| [b(Body::Mixer(Mixer::Compressed(window.clone()))), b(Body::Ffn(Ffn::Moe(moe.clone())))]).collect();
     Ok(Some(MtpHead { blocks, norm_embed: norm, norm_hidden: norm, final_norm: norm, dspark: Some(dspark), input: MtpInput::Joined }))
