@@ -64,6 +64,8 @@ pub use rows::size_by_free_memory;
 pub(crate) use rows::Hold;
 #[cfg(test)]
 pub(crate) use rows::BATCH_PREFILL_ASKED;
+#[cfg(test)]
+pub(crate) use rows::BLOCK_ROWS;
 pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{
     free_sized, guess_rows, layer_rooms, marks_kept, one_sequence_op, stage_holds, twelve_bit_rings, unplanned, HeadRoom, SeqRoom, StepRoom,
@@ -6240,8 +6242,9 @@ impl Dyn {
     }
 
     /// Room for the head on the last `rows` rows of a chunk (a last stage that checks drafted tokens: a greedy token a row): the logits, tokens and values
-    /// that many rows, the LM head's workspace for them, and the graph captured again on the new buffers. At most 64 rows: past that a product decodes
-    /// its matrix first, and `build` makes no room to decode the head's. Before a session: the states are zeroed.
+    /// that many rows, the LM head's workspace for them, and the graph captured again on the new buffers. At most `rows::head_rows`, of
+    /// which the head's product takes `fold::WIDE_ROWS` at a time (`lin_wide`): past those a product decodes its matrix first, and `build` makes no room to decode the head's. Before a session: the
+    /// states are zeroed.
     pub fn set_head_rows(&mut self, rows: usize) -> Result<()> {
         if rows <= self.head_room() {
             return Ok(());
@@ -6249,8 +6252,9 @@ impl Dyn {
         if self.seqs.len() > 1 {
             return err("set_head_rows before add_seqs (each sequence's graph is captured on the head's buffers)");
         }
-        if rows > self.chunk.min(64) {
-            return err(format!("the head on {rows} rows: at most {} (the chunk, and 64)", self.chunk.min(64)));
+        let most = self.chunk.min(rows::head_rows(self.head_in_blocks()));
+        if rows > most {
+            return err(format!("the head on {rows} rows: at most {most} (the chunk's rows, and those of a step whose logits are read)"));
         }
         self.dev.sync()?;
         self.big.logits = LogitRows::new(self.big.d.vocab, rows)?;

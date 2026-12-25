@@ -7022,7 +7022,7 @@ pub mod sizing {
                     ((values as f64 * bits(Layout::Int6) / 8.0) as u64, Some(crate::dynamic::HeadRoom::of(&h, low, chunk)))
                 }
             };
-            let rows = crate::dynamic::guess_rows(low);
+            let rows = crate::dynamic::guess_rows(low, false);
             Some(Ok(HeadOf {
                 weights,
                 room,
@@ -7404,7 +7404,7 @@ pub mod sizing {
                         zero,
                         experts: moe.is_some(),
                         room: Some(room),
-                        rows: crate::dynamic::guess_rows(&low),
+                        rows: crate::dynamic::guess_rows(&low, true),
                         rings: h.rings,
                     }))
                 })
@@ -7431,7 +7431,7 @@ pub mod sizing {
                     zero,
                     experts: moe.is_some(),
                     room: Some(room),
-                    rows: crate::dynamic::guess_rows(&low),
+                    rows: crate::dynamic::guess_rows(&low, false),
                     rings: h.rings,
                 }))
             }

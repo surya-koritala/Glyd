@@ -279,8 +279,8 @@ impl Trust {
 }
 
 /// The rows of a step whose times are kept apart: a step of rows that decode is padded to the next of them, as the executor's graphs of such steps are (`rows::bucket`), so those between two take one
-/// time. Past the last, one time for all.
-const LADDER: [usize; 10] = [1, 2, 4, 8, 16, 24, 32, 48, 64, 128];
+/// time. Past 64 the library's products run in tiles of 128 rows, so that 65 take about as long as 128, and 129 as 256. Past the last, one time for all.
+const LADDER: [usize; 11] = [1, 2, 4, 8, 16, 24, 32, 48, 64, 128, 256];
 
 /// The time of a step by its rows that decode, as the last steps took: by the sizes of `LADDER`.
 #[derive(Clone, Debug)]

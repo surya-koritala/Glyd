@@ -934,8 +934,8 @@ fn a_block_draft_model_is_planned_for_every_user() {
         let left = crate::cli::draft_left(&a, &dir);
         (p, left)
     };
-    // (this one's blocks guess from the token chosen last too, 16 of 16; and a dense model's step has no more rows than keep the bits of their own passes)
-    let rows = crate::skinny::MOST_ROWS;
+    // (this one's blocks guess from the token chosen last too, 16 of 16; and a step has rows for all of a block's guesses for each of 15 sequences, whatever a pass takes as few)
+    let rows = crate::dynamic::BLOCK_ROWS;
     for (users, n) in [("1", 1), ("4", 4), ("16", 16)] {
         let (p, left) = of(&["serve", &m, "--users", users]);
         let h = *p.head.held().unwrap_or_else(|| panic!("{users} users: {p:?}"));

@@ -1401,8 +1401,9 @@ pub(crate) struct HeadRoom {
     parts: (usize, usize),
     /// The rows of a block of a block draft model, whose passes are of whole blocks (`block::pass_rows`); 0 for a head of another form.
     block: usize,
-    /// The most rows of a step with guesses (`guess_rows`).
+    /// The most rows of a step with guesses (`guess_rows`), and of one whose logits are read.
     most: usize,
+    heads: usize,
     /// The bytes of a guessing row besides those, and the most guesses for a sequence that places are planned for.
     row: usize,
     each: usize,
@@ -1427,7 +1428,8 @@ impl HeadRoom {
             steps: StepRoom::of(model, chunk),
             parts: super::heads_beside(model, Some(head)),
             block: super::block::pass_rows(head, 0),
-            most: guess_rows(model),
+            most: guess_rows(model, blocks).min(chunk),
+            heads: head_rows(blocks),
             // (the slot and the position: `follow::Follows`)
             row: if blocks { super::block::row_bytes(head) } else { 8 },
             each: if blocks { super::block::guesses(head) } else { crate::plan::HEAD_GUESSES },
@@ -1458,7 +1460,7 @@ impl HeadRoom {
     /// For a server of `users` sequences of `ctx` tokens whose steps take up to `beside` guesses.
     pub(crate) fn bytes(&self, users: usize, ctx: usize, beside: usize) -> u64 {
         let guesses = Guesses::ByHead { most: usize::MAX, beside };
-        let (rows, counted) = (step_rows(users, Some(guesses)).min(HEAD_ROWS), step_rows(users, Some(self.steps.guesses)));
+        let (rows, counted) = (step_rows(users, Some(guesses)).min(self.heads), step_rows(users, Some(self.steps.guesses)));
         let of = |rows: usize| self.steps.rows_bytes(rows, self.steps.splits(ctx), false);
         // (a pass of whole blocks: each row's slot, position and last key)
         let pass = if self.block > 0 { (rows / self.block).max(1) * self.block } else { 0 };
@@ -1919,7 +1921,7 @@ impl Dyn {
         let tabs = (0..windows.len()).map(|_| Buf::zeroed(users * tlen * 4)).collect::<Result<Vec<_>>>()?;
         // (a row a sample of the head: with drafts, more than a sequence each)
         // (and for a pass of a block draft model's whole blocks)
-        let head = self.head_room().min(64);
+        let head = self.head_room().min(head_rows(self.head_in_blocks()));
         let whole = self.draft.as_ref().map_or(0, |x| super::block::pass_rows(&x.p.d, head));
         let rows = self.row_tabs_for(&group, windows.len(), users.max(head).max(whole), tlen)?;
         let counts: Vec<u32> = blocks.iter().map(|&b| (b + 1) as u32).collect();
@@ -2335,9 +2337,9 @@ impl Dyn {
         self.exact_rows_most()
     }
 
-    /// The most rows of a step with guesses of the draft head (`guess_rows`): of a dense model as many as this GPU takes as few.
+    /// The most rows of a step with guesses of the draft head (`guess_rows`): of a dense model as many as this GPU takes as few, with a block draft model a block for each sequence.
     pub(super) fn guess_rows_most(&self) -> usize {
-        self.few_rows().guessed(self.has_experts())
+        self.few_rows().guessed(self.has_experts(), self.head_in_blocks()).min(self.chunk)
     }
 
     /// Why a decode step of several sequences is a pass a sequence on this engine, in words; None where one pass takes all their rows (`decode_rows`; a group of
@@ -3341,7 +3343,7 @@ impl Dyn {
             _ if follows => Some(Guesses::ByHead { beside: self.head_beside(users), most: self.guess_rows_most() }),
             d => d.as_ref().map(|d| if d.looks_up().is_some() { Guesses::of(&self.big.d, self.few_rows_most()) } else { Guesses::Alone }),
         };
-        let head = step_rows(users, guesses).min(self.chunk.min(HEAD_ROWS));
+        let head = step_rows(users, guesses).min(self.chunk.min(head_rows(follows && self.head_in_blocks())));
         if head > 1 {
             self.set_head_rows(head)?;
         }
@@ -3544,8 +3546,22 @@ pub(super) fn prompt_budget(chunk: usize, rows: usize) -> usize {
 /// family). A pass of rows that all decode is one of few rows up to more of them where the engine's own few-row products are measured: `Dyn::few_rows_most`.
 pub(crate) const EXACT_ROWS: usize = 16;
 
-/// The most rows of a step whose logits are read (`Dyn::set_head_rows`).
+/// The most rows of a step whose logits are read (`Dyn::set_head_rows`), and those with a block draft model that follows the steps (`BLOCK_ROWS`).
 pub(crate) const HEAD_ROWS: usize = 64;
+
+/// The most rows of a step in which a block draft model's guesses ride: a whole block of 16 for each of 16 sequences. The guesses of a block are there whether a step checks them or not, so that one
+/// more costs its row in the step alone, and how many of them pay is chosen by the steps' times (`draft::ahead`). Past the rows a pass takes as few a row has the bits of a larger pass, as it has beside
+/// as many other sequences.
+pub(crate) const BLOCK_ROWS: usize = 256;
+
+/// The most rows of a step whose logits are read, `blocks`: a block draft model follows the steps.
+pub(crate) fn head_rows(blocks: bool) -> usize {
+    if blocks {
+        BLOCK_ROWS
+    } else {
+        HEAD_ROWS
+    }
+}
 
 /// What a pass gives rows that all decode, by the most of them the engine takes as few (`Dyn::few_rows_most`) and by whether the shared tile makes the products of more than `EXACT_ROWS` (`Dyn::tiles`).
 #[derive(Clone, Copy)]
@@ -3573,11 +3589,11 @@ impl FewRows {
         }
     }
 
-    /// The most rows of a step with guesses of the draft head: how many pay is a matter of time, so all that are taken as few, whether each keeps its own pass's bits or not; beside experts as many as have
-    /// their logits read.
-    fn guessed(self, experts: bool) -> usize {
-        if experts {
-            HEAD_ROWS
+    /// The most rows of a step with guesses of the draft head: how many pay is a matter of time, so all that are taken as few, whether each keeps its own pass's bits or not; beside experts, or of a block
+    /// draft model (`blocks`), as many as have their logits read.
+    fn guessed(self, experts: bool, blocks: bool) -> usize {
+        if experts || blocks {
+            head_rows(blocks)
         } else {
             self.most
         }
@@ -3585,9 +3601,11 @@ impl FewRows {
 }
 
 /// The most rows of a step of a model `d` that has guesses of its draft head in it, for its plan: a model with experts takes them in steps of any size, a dense one in passes of few rows, on the GPUs that
-/// take the most rows as few (`Dyn::guess_rows_most` is the engine's own).
-pub(crate) fn guess_rows(d: &super::ModelDesc) -> usize {
-    if may_hold_more(d) {
+/// take the most rows as few (`Dyn::guess_rows_most` is the engine's own). `blocks`: they are a block draft model's.
+pub(crate) fn guess_rows(d: &super::ModelDesc, blocks: bool) -> usize {
+    if blocks {
+        BLOCK_ROWS
+    } else if may_hold_more(d) {
         crate::skinny::MOST_ROWS
     } else {
         HEAD_ROWS
@@ -3616,11 +3634,11 @@ fn drafted_rows(most: usize) -> usize {
     N.get_or_init(|| crate::tune!("GLYD_ENGINE_DRAFT_ROWS").and_then(|v| v.parse().ok())).unwrap_or(most)
 }
 
-/// The most rows of a step in which guesses ride, by who guesses (`followed`: the model's own draft head) and whether the description has experts: `few`, those of a pass of few rows
-/// (`Dyn::few_rows_most`); all there is room for with a head beside experts, whether such a model's steps of `few` rows keep their bits or not. The rows a server makes room for and those a step
-/// takes go by this both. (Where every reply is held to the bits of the reply alone no head follows the steps: `Dyn::head_follows`.)
-fn guessed_rows(followed: bool, experts: bool, few: usize) -> usize {
-    if followed && experts {
+/// The most rows of a step in which guesses ride, by who guesses (`followed`: the model's own draft head, or a draft model in its place) and whether the description has experts or the guesses are a
+/// block's (`wide`): `few`, those of a pass of few rows (`Dyn::few_rows_most`); all there is room for with a head beside experts or a block draft model, whether such a model's steps of `few` rows keep
+/// their bits or not. The rows a server makes room for and those a step takes go by this both. (Where every reply is held to the bits of the reply alone no head follows the steps: `Dyn::head_follows`.)
+fn guessed_rows(followed: bool, wide: bool, few: usize) -> usize {
+    if followed && wide {
         usize::MAX
     } else {
         few
@@ -3628,13 +3646,15 @@ fn guessed_rows(followed: bool, experts: bool, few: usize) -> usize {
 }
 
 /// The most rows a step of `rows` sequences that decode has with their guesses, where the head has room for `head`; `prompt`: it reads a prompt's chunk too. `followed`: the model's own draft head makes the
-/// guesses; `experts`, `rewinds`: the description has experts, or states that a round of `draft` goes back in; `few`: `Dyn::few_rows_most`.
-/// One sequence alone drafts by itself where it can (`draft`), but no head that follows the steps does: its guesses have only the step's rows to run in, one sequence's too. And beside experts such a head
-/// has all the room there is: past `few` rows a reply may part from the one with no guesses where two tokens are nearly as likely, as it may beside as many other requests.
-fn rows_with_guesses((rows, prompt): (usize, bool), head: usize, followed: bool, experts: bool, rewinds: bool, few: usize) -> usize {
+/// guesses, or a draft model in its place; `wide`, `rewinds`: the description has experts or a block draft model follows the steps, or it has states that a round of `draft` goes back in; `few`:
+/// `Dyn::few_rows_most`.
+/// One sequence alone drafts by itself where it can (`draft`), but no head that follows the steps does: its guesses have only the step's rows to run in, one sequence's too. And beside experts such a
+/// head, and a block draft model beside any, has all the room there is: past `few` rows a reply may part from the one with no guesses where two tokens are nearly as likely, as it may beside as many other
+/// requests.
+fn rows_with_guesses((rows, prompt): (usize, bool), head: usize, followed: bool, wide: bool, rewinds: bool, few: usize) -> usize {
     match (prompt, rows) {
-        (false, 1) if !followed && (experts || rewinds) => 0,
-        (false, n) if n <= few => head.min(drafted_rows(guessed_rows(followed, experts, few))),
+        (false, 1) if !followed && (wide || rewinds) => 0,
+        (false, n) if n <= few => head.min(drafted_rows(guessed_rows(followed, wide, few))),
         _ => head,
     }
 }
@@ -4756,7 +4776,8 @@ impl ModelStep for Dyn {
         let head = self.head_room().min(self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows));
         let head = if states { head.min(rows + self.guessed_most()) } else { head };
         let rewinds = states && super::unverifiable_op(&self.big.d).is_none();
-        rows_with_guesses((rows, prompt), head, self.follows.is_some(), self.has_experts(), rewinds, self.few_rows_most())
+        let followed = self.follows.is_some();
+        rows_with_guesses((rows, prompt), head, followed, self.has_experts() || followed && self.head_in_blocks(), rewinds, self.few_rows_most())
     }
     /// The rows past the first `n` tokens are written over by the sequence's next before any row reads them: every attention's keys end at its row's position. The states
     /// are those after the last row kept, in its place (`Places::keep`), or those its rows are held beside, fewer of them now (src/dynamic/held_rows.rs).
@@ -5829,16 +5850,18 @@ mod step_room_tests {
     fn a_step_with_guesses_holds_the_rows_that_are_taken_as_few_not_those_that_keep_their_own_bits() {
         let rows = |most, tiles| FewRows { most, tiles };
         let shared = rows(crate::skinny::MOST_ROWS, true);
-        assert_eq!((shared.guessed(false), shared.own_bits(), shared.same_bits()), (48, 16, 64));
-        assert_eq!([4, 8, 16].map(|users| crate::plan::head_places(users, shared.guessed(false))), [12, 24, 36]);
+        assert_eq!((shared.guessed(false, false), shared.own_bits(), shared.same_bits()), (48, 16, 64));
+        assert_eq!([4, 8, 16].map(|users| crate::plan::head_places(users, shared.guessed(false, false), 3)), [12, 24, 36]);
         // (where every reply is to be the reply alone the tile makes no product, and as many rows keep their own bits)
         let alone = rows(crate::skinny::MOST_ROWS, false);
-        assert_eq!((alone.guessed(false), alone.own_bits(), alone.same_bits()), (48, 48, 48));
+        assert_eq!((alone.guessed(false, false), alone.own_bits(), alone.same_bits()), (48, 48, 48));
         // (a GPU, or a model's shapes, whose products take no more than 16 rows as few)
         for tiles in [false, true] {
             let r = rows(EXACT_ROWS, tiles);
-            assert_eq!((r.guessed(false), r.own_bits(), r.same_bits()), (16, 16, 16));
-            assert_eq!([r, shared].map(|r| r.guessed(true)), [HEAD_ROWS; 2]);
+            assert_eq!((r.guessed(false, false), r.own_bits(), r.same_bits()), (16, 16, 16));
+            assert_eq!([r, shared].map(|r| r.guessed(true, false)), [HEAD_ROWS; 2]);
+            // (a block draft model's guesses are made whether a step checks them or not: a block for every sequence, beside experts or none)
+            assert_eq!([false, true].map(|experts| r.guessed(experts, true)), [BLOCK_ROWS; 2]);
         }
     }
 }
