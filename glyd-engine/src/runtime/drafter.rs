@@ -1,0 +1,636 @@
+//! A block draft model released as a checkpoint of its own (DFlash and DFlash2: vLLM's `models/qwen3_dflash.py` and `qwen3_dflash2.py`, SGLang's
+//! `models/dflash.py`), described for the model it drafts for.
+//!
+//! It is a draft head like DSpark's (`kinds::DSpark`), with DFlash's parts (`kinds::DFlash`): it reads the hidden states that model leaves after some of its
+//! layers, drafts a block of tokens in one pass, and takes that model's embedding and head, of which it holds neither. So its description is an `MtpHead`
+//! and the names of its tensors, and it is only made beside the model's own: alone, such a checkpoint is refused (`describe::block_drafter_alone`).
+//!
+//! Its layers are Qwen3's (an attention with normed queries and keys, a gated MLP), read by the builder of that kind. Which layers have a window and in
+//! which a row of the block reads the rows after it is said by several keys in the releases, in the order `layer_attentions` gives.
+
+use super::config::ModelConfig;
+use super::describe::{llama, Keys, Source};
+use super::kinds::{BlockConv, Body, DFlash, DSpark, Mixer, MtpHead, MtpInput, Norm, PairPick};
+use super::names::{self, all, part};
+use crate::ffi::{err, Error, Result};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The classes of the releases read here.
+pub const CLASSES: [&str; 3] = ["DFlashDraftModel", "DFlash2DraftModel", "MuseGlimmerAssistantModel"];
+
+/// The type of a DFlash drafter whose config says neither its vocabulary (it holds no table of one: the model's, as its readers take it) nor that a row of the
+/// block reads the rows after it, which every layer's does. Transformers has its class (`modeling_muse_glimmer_assistant.py`).
+const ASSISTANT: &str = "muse_glimmer_assistant";
+
+/// The model a drafter drafts for, as far as its description turns on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Target {
+    pub hidden: usize,
+    pub vocab: usize,
+    pub layers: usize,
+}
+
+/// A drafter's description and its weight map.
+#[derive(Clone, Debug)]
+pub struct Drafter {
+    /// Its blocks, its context's norm (`norm_hidden`) and its final norm; `dspark` holds its form.
+    pub head: MtpHead,
+    pub hidden: usize,
+    /// Its vocabulary, whose tokens its candidates are: the model's or its first entries.
+    pub vocab: usize,
+    /// Each block's roles, then the drafter's own (`names::part::DFLASH`, `DFLASH_PAIRS`).
+    pub blocks: Vec<Vec<(String, Source)>>,
+    pub own: Vec<(String, Source)>,
+    /// Each tensor's shape as the config makes it.
+    pub shapes: BTreeMap<String, Vec<usize>>,
+}
+
+impl Drafter {
+    /// The drafter's form (`kinds::DSpark`, with DFlash's parts).
+    pub fn form(&self) -> &DSpark {
+        self.head.dspark.as_ref().expect("a block drafter's head has its form")
+    }
+
+    /// Every tensor of the checkpoint the description reads.
+    pub fn names(&self) -> BTreeSet<String> {
+        self.blocks.iter().flatten().chain(&self.own).flat_map(|(_, s)| s.names()).collect()
+    }
+}
+
+/// Whether the config is a block draft model's released apart from the model it drafts for, of a class read here.
+pub fn is_block_drafter(c: &ModelConfig) -> bool {
+    CLASSES.contains(&c.arch.as_str())
+}
+
+/// The guesses a block of the drafter whose config is `c` makes, where the config says its block: every row's, or every row's after the first, which holds
+/// the last token chosen (`sample_from_anchor`). What a run asks a round for where none is asked; `describe_drafter` refuses what the config does not say.
+pub fn guesses_of(c: &ModelConfig) -> Option<usize> {
+    let said = |n: &str| c.text.get("dflash_config").and_then(|f| f.get(n)).or(c.text.get(n)).filter(|v| !v.is_null());
+    let block = said("block_size")?.as_u64()? as usize;
+    Some(block - (block > 0 && !said("sample_from_anchor").and_then(Value::as_bool).unwrap_or(false)) as usize)
+}
+
+/// The description of the drafter in `dir`, for the model `target`, from its config and its checkpoint's headers: every tensor it reads is there, at the
+/// shape the config makes.
+pub fn drafter_in(dir: &std::path::Path, target: Target) -> Result<Drafter> {
+    let label = dir.join("config.json").display().to_string();
+    let have = names::index_names(dir)?;
+    let d = describe_drafter(&ModelConfig::load(dir)?, target, Some(&have)).map_err(|e| e.context(&label))?;
+    let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+    for (name, shape) in &d.shapes {
+        let held = ck.get(name).map(|(_, t)| t.shape.iter().map(|&n| n as usize).collect::<Vec<_>>());
+        if held.as_ref() != Some(shape) {
+            return err(format!("{label}: the draft model's tensor {name} is {held:?} in its files, where its config makes it {shape:?}"));
+        }
+    }
+    Ok(d)
+}
+
+/// The description of the drafter whose config is `c`, for the model `target`. `have`: the checkpoint's tensor names, where they are known: a release may
+/// name the context's product and norm as an encoder's (`encoder.fc`, `encoder.output_norm_enc`) and its first layer `midlayer`.
+pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<String>>) -> Result<Drafter> {
+    let what = format!("the draft model ({})", c.arch);
+    if !is_block_drafter(c) {
+        return err(format!("{what}: a block draft model's class is one of {}", CLASSES.join(", ")));
+    }
+    let assistant = c.model_type == ASSISTANT;
+    if c.model_type != "qwen3" && !assistant {
+        return err(format!("{what}: its layers are of the type {}, where Qwen3's (qwen3) are read", c.model_type));
+    }
+    let empty = Map::new();
+    let nested = match c.text.get("dflash_config") {
+        Some(Value::Object(o)) => o,
+        Some(Value::Null) | None => &empty,
+        Some(v) => return err(format!("{what}: dflash_config {v}: its settings")),
+    };
+    let (k, f) = (Keys::new(&c.text, &what), Keys::new(nested, &format!("{what}: dflash_config")));
+    // (a setting some releases write beside the block's others and some at the top)
+    let count = |name: &str| -> Result<Option<usize>> { Ok(f.opt_usize(name)?.or(k.opt_usize(name)?)) };
+    if let Some(q) = k.raw("quantization_config") {
+        let said = |n: &str| q.get(n).and_then(Value::as_str).unwrap_or("");
+        return err(format!(
+            "{what}: its weights are stored quantized ({} {}), a form the engine does not read a draft model in: take the release in 16 bits",
+            said("quant_method"),
+            said("quant_algo")
+        ));
+    }
+    let block = count("block_size")?.ok_or_else(|| Error(format!("{what}: no block_size")))?;
+    let noise = count("mask_token_id")?.ok_or_else(|| Error(format!("{what}: no mask_token_id, the token the block's open places are filled with")))?;
+    // (the same token as a word, which the number says)
+    f.raw("mask_token");
+    k.raw("mask_token");
+    if noise >= target.vocab {
+        return err(format!("{what}: mask_token_id {noise} past the vocabulary of the model it drafts for ({})", target.vocab));
+    }
+    let targets = match f.raw("target_layer_ids").or(k.raw("target_layer_ids")) {
+        Some(Value::Array(a)) if !a.is_empty() => a
+            .iter()
+            .map(|x| {
+                x.as_u64().map(|n| n as usize).filter(|&n| n < target.layers).ok_or_else(|| Error(format!("{what}: target layer {x} of {}", target.layers)))
+            })
+            .collect::<Result<Vec<usize>>>()?,
+        other => return err(format!("{what}: target_layer_ids {other:?}: the layers whose outputs it reads")),
+    };
+    if let Some(n) = count("num_target_layers")?.filter(|&n| n != target.layers) {
+        return err(format!("{what}: it drafts for a model of {n} layers (num_target_layers), and this one has {}", target.layers));
+    }
+    // (parts of other releases that no layer here has, each refused by its key where it is on)
+    f.expect("attention_sink_bias", &Value::Bool(false))?;
+    f.expect("attention_mode", &Value::from("gqa"))?;
+    f.expect("is_mla", &Value::Bool(false))?;
+    k.expect("is_neox_style", &Value::Bool(true))?;
+    k.expect("has_own_lm_head", &Value::Bool(false))?;
+    k.expect("use_aux_hidden_state", &Value::Bool(true))?;
+    k.expect("logit_scale", &Value::from(1.0))?;
+    if let Some(p) = f.str("projector_type")?.filter(|p| !matches!(*p, "dflash" | "dflash2")) {
+        return err(format!("{what}: a projector_type of {p}, where a DFlash drafter's is read"));
+    }
+    // (the draft layout: said twice in some releases, and then alike)
+    let layout = (f.raw("sample_from_anchor").and_then(Value::as_bool), k.raw("sample_from_anchor").and_then(Value::as_bool));
+    if matches!(layout, (Some(a), Some(b)) if a != b) {
+        return err(format!("{what}: sample_from_anchor is {layout:?} in dflash_config and beside it"));
+    }
+    let fill = !layout.0.or(layout.1).unwrap_or(false);
+    if block < 2 {
+        return err(format!("{what}: a block of {block} tokens, where the last token chosen and one open place at least are"));
+    }
+    let part_of = |a: Option<usize>, b: Option<usize>, names: &str| match (a.unwrap_or(0), b.unwrap_or(0)) {
+        (0, 0) => Ok(None),
+        (a, b) if a > 0 && b > 0 => Ok(Some((a, b))),
+        (a, b) => err(format!("{what}: {names} of {a} and {b}: both or neither")),
+    };
+    let conv = part_of(f.opt_usize("conv_kernel_size")?, f.opt_usize("conv_group_size")?, "conv_kernel_size and conv_group_size")?;
+    let pairs = part_of(f.opt_usize("selector_rank")?, f.opt_usize("selector_top_k")?, "selector_rank and selector_top_k")?;
+    if c.arch == "DFlash2DraftModel" && (conv.is_none() || pairs.is_none()) {
+        return err(format!("{what}: a DFlash2 drafter without its convolutions (conv_kernel_size) or its choice among pairs (selector_rank)"));
+    }
+    let hidden = k.usize("hidden_size")?;
+    if hidden != target.hidden {
+        return err(format!("{what}: {hidden} wide, where the model it drafts for, whose embedding and head it reads, is {}", target.hidden));
+    }
+    let vocab = if assistant { k.opt_usize("vocab_size")?.unwrap_or(target.vocab) } else { k.usize("vocab_size")? };
+    if let Some(n) = k.opt_usize("draft_vocab_size")?.filter(|&n| n != vocab) {
+        return err(format!("{what}: a vocabulary of its own of {n} tokens (draft_vocab_size), mapped to the model's {vocab}"));
+    }
+    if vocab > target.vocab {
+        return err(format!("{what}: a vocabulary of {vocab} tokens, where the model it drafts for has {}", target.vocab));
+    }
+    if let Some((taps, group)) = conv.filter(|&(taps, group)| hidden % group != 0 || taps > block) {
+        return err(format!("{what}: convolutions of {taps} taps in groups of {group}, over a block of {block} rows {hidden} wide"));
+    }
+    if let Some((_, top)) = pairs.filter(|&(_, top)| top > vocab) {
+        return err(format!("{what}: {top} candidates of a vocabulary of {vocab}"));
+    }
+
+    let layers = k.usize("num_hidden_layers")?;
+    let (windows, causal) = layer_attentions(&k, &f, layers, block, assistant.then_some(false), &what)?;
+    let v_scale = f.opt_f64("attention_value_scale")?.unwrap_or(1.0) as f32;
+    let (embed_scale, logit_scale) = (f.opt_f64("input_embedding_scale")?.unwrap_or(1.0) as f32, f.opt_f64("output_multiplier")?.unwrap_or(1.0) as f32);
+    let logit_cap = f.opt_f64("final_logit_softcapping")?.filter(|&c| c > 0.0).map(|c| c as f32);
+    f.finish()?;
+
+    // the layers, by the builder of their kind: the config with what is said above taken out and the windows as they were read
+    let mut own = c.text.clone();
+    own.retain(|name, _| !DRAFTERS.contains(&name.as_str()));
+    let window = windows.iter().flatten().max().copied();
+    let types: Vec<&str> = windows.iter().map(|w| if w.is_some() { "sliding_attention" } else { "full_attention" }).collect();
+    own.insert("layer_types".into(), Value::from(types));
+    own.insert("sliding_window".into(), window.map_or(Value::Null, Value::from));
+    own.insert("use_sliding_window".into(), Value::from(window.is_some()));
+    own.insert("tie_word_embeddings".into(), Value::from(true));
+    own.insert("vocab_size".into(), Value::from(vocab));
+    if !["rope_parameters", "rope_theta"].iter().any(|n| own.get(*n).is_some_and(|v| !v.is_null())) {
+        return err(format!("{what}: no rope_parameters and no rope_theta, whose default its readers differ on"));
+    }
+    let mut d = llama(&own, "", "qwen3", None).map_err(|e| e.context(&what))?;
+    for (l, b) in d.desc.blocks.iter_mut().step_by(2).enumerate() {
+        let Body::Mixer(Mixer::Attention(a)) = &mut b.body else { return err(format!("{what}: its layer {l} has no attention")) };
+        a.v_scale = v_scale;
+        a.two_sided = a.window.is_some() && !causal.contains(&l);
+        if assistant && a.two_sided {
+            // (its class counts a key as far back as the window is wide as within it: transformers' `sliding_window_bidirectional_overlay`)
+            a.window = a.window.map(|w| w + 1);
+        }
+    }
+    let eps = d.desc.final_norm.eps;
+    let mut shapes = std::mem::take(&mut d.shapes);
+    shapes.retain(|n, _| n.starts_with("layers."));
+    let mut blocks = std::mem::take(&mut d.blocks);
+    let mut mine = names::roles(part::DFLASH, "", 0, all);
+    let mut shape_of = |roles: &[(String, Source)], want: &[(&str, Vec<usize>)]| {
+        for (role, shape) in want {
+            if let Some((_, Source::Tensor(n))) = roles.iter().find(|(r, _)| r == role) {
+                shapes.insert(n.clone(), shape.clone());
+            }
+        }
+    };
+    shape_of(&mine, &[("main_proj", vec![hidden, targets.len() * hidden]), ("main_norm", vec![hidden]), ("final_norm", vec![hidden])]);
+    if let Some((taps, group)) = conv {
+        for (i, roles) in blocks.iter_mut().enumerate() {
+            let table = if i % 2 == 0 { part::DFLASH_ATTN_CONV } else { part::DFLASH_MLP_CONV };
+            let r = names::roles(table, &names::HF.layer("", i / 2), 0, all);
+            shape_of(&r, &[("conv_base", vec![2, taps, hidden]), ("conv_proj", vec![2 * taps * hidden / group, hidden])]);
+            roles.extend(r);
+        }
+    }
+    if let Some((rank, _)) = pairs {
+        let r = names::roles(part::DFLASH_PAIRS, "", 0, all);
+        shape_of(&r, &[("pair_hidden", vec![rank, hidden]), ("pair_before", vec![vocab, rank]), ("pair_after", vec![vocab, rank])]);
+        mine.extend(r);
+    }
+    if let Some(have) = have {
+        for (_, s) in blocks.iter_mut().flatten().chain(&mut mine) {
+            let Source::Tensor(n) = s else { continue };
+            let other = other_name(n);
+            if let Some(o) = other.filter(|o| !have.contains(n.as_str()) && have.contains(o)) {
+                if let Some(shape) = shapes.remove(n.as_str()) {
+                    shapes.insert(o.clone(), shape);
+                }
+                *n = o;
+            }
+        }
+    }
+    let flash = DFlash {
+        fill,
+        causal,
+        conv: conv.map(|(taps, group)| BlockConv { taps, group }),
+        pairs: pairs.map(|(rank, top)| PairPick { rank, top }),
+        embed_scale,
+        logit_scale,
+        logit_cap,
+    };
+    let dspark = DSpark { block, noise: noise as u32, targets, markov_rank: 0, confidence: false, after: true, flash: Some(flash) };
+    let norm = Norm::rms(eps);
+    let head = MtpHead { blocks: d.desc.blocks, norm_embed: norm, norm_hidden: norm, final_norm: norm, dspark: Some(dspark), input: MtpInput::Joined };
+    Ok(Drafter { head, hidden, vocab, blocks, own: mine, shapes })
+}
+
+/// The top's keys `describe_drafter` reads, which the layers' builder is not shown.
+const DRAFTERS: &[&str] = &[
+    "architectures",
+    "auto_map",
+    "block_size",
+    "dflash_config",
+    "draft_vocab_size",
+    "has_own_lm_head",
+    "is_causal",
+    "is_neox_style",
+    "logit_scale",
+    "mask_token",
+    "mask_token_id",
+    "max_window_layers",
+    "num_target_layers",
+    "quantization_config",
+    "sample_from_anchor",
+    "target_layer_ids",
+    "use_aux_hidden_state",
+];
+
+/// Each layer's window, and the layers in which a row of the block reads no row after it, as vLLM's `_resolve_layer_attention` and `_dflash_layer_causal`
+/// take them from a config:
+///  - a layer has a window where `layer_types` says so; with no `layer_types`, from layer `max_window_layers` on where `use_sliding_window` is set, which is
+///    how the layers' config class fills the list in; and every layer has one where `dflash_config.use_swa` is set and no layer was given one;
+///  - the window is `dflash_config.swa_window_size`, else `sliding_window`;
+///  - a layer is causal as `is_causal` says, else as `dflash_config.causal` says, else as the config's type does (`unsaid`), else where its type
+///    gives it a window (not where `use_swa` alone does).
+fn layer_attentions(k: &Keys, f: &Keys, layers: usize, block: usize, unsaid: Option<bool>, what: &str) -> Result<(Vec<Option<usize>>, Vec<usize>)> {
+    let (top, sliding_on, from) = (k.opt_usize("sliding_window")?, k.bool("use_sliding_window", false)?, k.opt_usize("max_window_layers")?);
+    let mut sliding: Vec<bool> = match k.raw("layer_types") {
+        Some(Value::Array(a)) if a.len() == layers => a
+            .iter()
+            .map(|t| match t.as_str() {
+                Some("sliding_attention") => Ok(true),
+                Some("full_attention") => Ok(false),
+                _ => err(format!("{what}: a layer of type {t}, where its layers' attention is full_attention or sliding_attention")),
+            })
+            .collect::<Result<_>>()?,
+        Some(v) => return err(format!("{what}: layer_types {v}, where it has {layers} layers")),
+        None if sliding_on && top.is_some() => {
+            let from = from.ok_or_else(|| Error(format!("{what}: use_sliding_window with no max_window_layers and no layer_types")))?;
+            (0..layers).map(|l| l >= from).collect()
+        }
+        None => vec![false; layers],
+    };
+    // (causal where nothing is said: a layer its type gives a window, not one `use_swa` alone does)
+    let typed = sliding.clone();
+    if f.bool("use_swa", false)? && !sliding.contains(&true) {
+        sliding.fill(true);
+    }
+    let window = f.opt_usize("swa_window_size")?.or(top);
+    let said = match (k.raw("is_causal"), f.raw("causal")) {
+        (Some(v), _) | (None, Some(v)) => Some(v.as_bool().ok_or_else(|| Error(format!("{what}: is_causal or causal {v}: true or false")))?),
+        (None, None) => unsaid,
+    };
+    let causal: Vec<usize> = (0..layers).filter(|&l| said.unwrap_or(typed[l])).collect();
+    if !sliding.contains(&true) {
+        return Ok((vec![None; layers], causal));
+    }
+    let w = window.ok_or_else(|| Error(format!("{what}: a layer with a window, and no swa_window_size and no sliding_window")))?;
+    // (every row of a block lies in every other's window: a block wider than the window is no release's)
+    if w < block {
+        return err(format!("{what}: a window of {w} positions over a block of {block} tokens"));
+    }
+    Ok((sliding.iter().map(|&s| s.then_some(w)).collect(), causal))
+}
+
+/// The other name some releases give the tensor `n`, where they do.
+fn other_name(n: &str) -> Option<String> {
+    n.strip_prefix("fc.")
+        .map(|r| format!("encoder.fc.{r}"))
+        .or_else(|| n.strip_prefix("hidden_norm.").map(|r| format!("encoder.output_norm_enc.{r}")))
+        .or_else(|| n.strip_prefix("layers.0.").map(|r| format!("midlayer.{r}")))
+}
+
+/// The config of a released DFlash drafter of a type of its own.
+#[cfg(test)]
+pub(crate) fn assistant_config() -> Value {
+    let sliding = vec!["sliding_attention"; 5];
+    serde_json::json!({
+        "architectures": ["MuseGlimmerAssistantModel"], "attention_dropout": 0, "block_size": 16, "bos_token_id": 200000, "dtype": "bfloat16",
+        "eos_token_id": 200001, "head_dim": 128, "hidden_act": "silu", "hidden_size": 6656, "intermediate_size": 19968, "layer_types": sliding,
+        "mask_token_id": 201818, "max_position_embeddings": 131072, "model_type": "muse_glimmer_assistant", "num_attention_heads": 32,
+        "num_hidden_layers": 5, "num_key_value_heads": 8, "pad_token_id": 200018, "rms_norm_eps": 1e-05,
+        "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "sliding_window": 2048, "target_layer_ids": [1, 13, 25, 37, 49],
+        "transformers_version": "5.15.0.dev0",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::kinds::AttnRounding;
+    use crate::runtime::reference::mtp::RefDSpark;
+    use crate::runtime::reference::testing::{assert_close, fill, Fixture};
+    use crate::runtime::reference::HF_TOL;
+    use serde_json::json;
+
+    fn target(hidden: usize, vocab: usize, layers: usize) -> Target {
+        Target { hidden, vocab, layers }
+    }
+
+    fn described(cfg: &Value, t: Target) -> Result<Drafter> {
+        describe_drafter(&ModelConfig::from_value(cfg)?, t, None)
+    }
+
+    /// The config `of` with the keys of `with` set, those of `dflash_config` within it.
+    fn edited(of: &Value, with: Value) -> Value {
+        let mut c = of.clone();
+        for (k, v) in with.as_object().unwrap() {
+            match (k.as_str(), v.as_object()) {
+                ("dflash_config", Some(o)) => {
+                    c.as_object_mut().unwrap().entry("dflash_config").or_insert_with(|| json!({})).as_object_mut().unwrap().extend(o.clone())
+                }
+                _ => c[k] = v.clone(),
+            }
+        }
+        c
+    }
+
+    /// The recorded drafter `case` in fp32 with its drawn weights, the context it was recorded on, and its embedding and head.
+    fn recorded(case: &str) -> (Fixture, RefDSpark, Vec<Vec<f32>>, Vec<f32>, Vec<f32>) {
+        let f = Fixture::load(case);
+        let drawn: BTreeSet<String> = f.j["tensors"].as_object().unwrap().keys().filter(|n| *n != "embed" && *n != "head").cloned().collect();
+        let c = ModelConfig::from_value(&f.j["config"]).unwrap();
+        let mut d = describe_drafter(&c, target(32, 61, 6), Some(&drawn)).unwrap_or_else(|e| panic!("{}", e.msg));
+        for b in &mut d.head.blocks {
+            if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
+                a.rounding = AttnRounding::F32;
+            }
+        }
+        // (every tensor the description names is one of the recorded drafter's at its shape, and the other way about, the model's two aside)
+        assert_eq!(d.names(), drawn, "{case}");
+        assert_eq!(d.shapes, drawn.iter().map(|n| (n.clone(), f.tensor(n).0)).collect(), "{case}");
+        let (n, width) = (f.usize("context"), d.form().targets.len() * 32);
+        let context = fill("context", n * width, -1.0, 1.0).chunks(width).map(<[f32]>::to_vec).collect();
+        let r = RefDSpark::apart(&d, &|n: &str| Some(f.tensor(n))).unwrap_or_else(|e| panic!("{}", e.msg));
+        let (embed, head) = (f.tensor("embed").1, f.tensor("head").1);
+        (f, r, context, embed, head)
+    }
+
+    fn tokens(f: &Fixture) -> Vec<u32> {
+        f.j["tokens_drafted"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect()
+    }
+
+    /// A DFlash2 drafter's block on the reference is vLLM's, on the same drawn weights and context: every guess's logits, the scores its candidates have
+    /// after the token chosen before it, and the tokens; and not the largest logits', so that the choice among pairs is what the test holds.
+    #[test]
+    fn a_dflash2_block_is_the_recorded_one() {
+        let (f, mut r, context, embed, head) = recorded("dflash2");
+        let got = r.draft(&context, f.usize("anchor") as u32, &embed, &head).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((got.tokens.clone(), got.tokens.len()), (tokens(&f), 5));
+        assert_close(&got.base.concat(), &f.f32s("output"), HF_TOL, "the logits");
+        let (scores, top) = (f.f32s("scores"), 5);
+        let cand: Vec<Vec<usize>> =
+            f.j["candidates"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|c| c.as_u64().unwrap() as usize).collect()).collect();
+        let mut before = 0;
+        for (j, row) in cand.iter().enumerate() {
+            let want = &scores[(j * top + before) * top..][..top];
+            assert_close(&row.iter().map(|&c| got.logits[j][c]).collect::<Vec<_>>(), want, 2.0 * HF_TOL, &format!("guess {j}'s scores"));
+            assert_eq!(got.logits[j].iter().filter(|z| z.is_finite()).count(), top);
+            before = row.iter().position(|&c| c == got.tokens[j] as usize).unwrap();
+        }
+        let plain: Vec<u32> = cand.iter().map(|r| r[0] as u32).collect();
+        assert_ne!(got.tokens, plain);
+    }
+
+    /// A DFlash drafter's block whose every row guesses the token after its own: one layer causal inside the block and windowed, one not; the embedding
+    /// and the logits scaled and the logits capped, by the drafter's own config.
+    #[test]
+    fn a_dflash_block_is_the_recorded_one() {
+        let (f, mut r, context, embed, head) = recorded("dflash");
+        let got = r.draft(&context, f.usize("anchor") as u32, &embed, &head).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((got.tokens.clone(), got.tokens.len()), (tokens(&f), 4));
+        assert_close(&got.base.concat(), &f.f32s("output"), HF_TOL, "the logits");
+    }
+
+    /// A drafter of a type of its own is what its release's class makes of the same weights, context and tokens, as its generator drives it: a block after 12
+    /// positions, then one after 15, both past the window of 8, whose edge the test then finds.
+    #[test]
+    fn a_block_of_its_own_type_is_its_classes() {
+        let (f, mut r, context, embed, head) = recorded("muse_glimmer_assistant");
+        let mut run = |c: &[Vec<f32>], last: u32| r.draft(c, last, &embed, &head).unwrap_or_else(|e| panic!("{}", e.msg));
+        let first = run(&context[..f.usize("first_context")], f.usize("first_anchor") as u32);
+        assert_close(&first.base.concat(), &f.f32s("first_output"), HF_TOL, "the first block's logits");
+        let got = run(&context, f.usize("anchor") as u32);
+        assert_eq!((got.tokens.clone(), got.tokens.len()), (tokens(&f), 5));
+        assert_close(&got.base.concat(), &f.f32s("output"), HF_TOL, "the second block's logits");
+        // (the block's first row, at position 15, reads the context from position 7 on, and no row from position 6)
+        let mut moved = |at: usize| {
+            let mut c = context.clone();
+            c[at] = vec![0.5; 96];
+            run(&c, f.usize("anchor") as u32).base != got.base
+        };
+        assert_eq!((moved(6), moved(7)), (false, true));
+    }
+
+    /// What the recorded blocks turn on, each taken away: the test above would see it.
+    #[test]
+    fn each_part_of_a_block_moves_its_logits() {
+        let (f, _, context, embed, head) = recorded("dflash2");
+        let run = |edit: &dyn Fn(&mut RefDSpark)| {
+            let (_, mut r, ..) = recorded("dflash2");
+            edit(&mut r);
+            r.draft(&context, 7, &embed, &head).unwrap_or_else(|e| panic!("{}", e.msg)).base
+        };
+        let as_is = run(&|_| {});
+        let flash = |r: &mut RefDSpark, g: &dyn Fn(&mut DFlash)| g(r.head.dspark.as_mut().unwrap().flash.as_mut().unwrap());
+        assert_ne!(run(&|r| flash(r, &|f| f.causal = vec![0, 1])), as_is, "the rows after a row");
+        assert_ne!(run(&|r| flash(r, &|f| f.conv = None)), as_is, "the convolutions");
+        assert_ne!(run(&|r| flash(r, &|f| f.embed_scale = 2.0)), as_is, "the embedding's factor");
+        // (the window of 8: the last row, at position 14, reads the context from position 7 on, and the first, at 9, from position 2)
+        let (from, mut far, mut near) = (f.usize("context"), context.clone(), context.clone());
+        far[1] = vec![0.5; 96];
+        near[from - 1] = vec![0.5; 96];
+        let with = |c: &[Vec<f32>]| recorded("dflash2").1.draft(c, 7, &embed, &head).unwrap_or_else(|e| panic!("{}", e.msg)).base;
+        assert_eq!(with(&far), as_is);
+        assert_ne!(with(&near), as_is);
+    }
+
+    /// Each layer's window and causality, from every form a release's config says them in, as vLLM's rule reads them.
+    #[test]
+    fn a_drafters_layers_are_read_as_the_reference_reads_them() {
+        let base = &Fixture::load("dflash").j["config"];
+        for form in Fixture::load("dflash_layers").j["forms"].as_array().unwrap() {
+            let mut c = base.clone();
+            for k in ["layer_types", "sliding_window", "use_sliding_window", "max_window_layers"] {
+                c.as_object_mut().unwrap().remove(k);
+            }
+            c["num_hidden_layers"] = json!(3);
+            c = edited(&edited(&c, form["config"].clone()), json!({"dflash_config": form["dflash_config"]}));
+            let d = described(&c, target(32, 61, 6)).unwrap_or_else(|e| panic!("{form}: {}", e.msg));
+            let causal = &d.form().flash.as_ref().unwrap().causal;
+            for (l, want) in form["layers"].as_array().unwrap().iter().enumerate() {
+                let Body::Mixer(Mixer::Attention(a)) = &d.head.blocks[2 * l].body else { panic!("layer {l}") };
+                assert_eq!(json!([a.window, causal.contains(&l)]), *want, "{form}: layer {l}");
+                assert_eq!(a.two_sided, a.window.is_some() && !causal.contains(&l), "{form}: layer {l}");
+            }
+        }
+    }
+
+    /// A released DFlash2 drafter's config: its form, and its tensors, which take the bytes of the release's file but its header's.
+    #[test]
+    fn a_released_drafter_describes() {
+        let c = json!({
+            "architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": 6656, "intermediate_size": 19968, "num_hidden_layers": 5,
+            "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-05,
+            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "vocab_size": 202048, "max_position_embeddings": 1048576,
+            "hidden_act": "silu", "attention_bias": false, "tie_word_embeddings": false, "is_causal": false, "num_target_layers": 52,
+            "bos_token_id": 200000, "eos_token_id": [200001, 200008], "pad_token_id": 200018,
+            "dflash_config": {"block_size": 16, "mask_token_id": 201818, "target_layer_ids": [1, 13, 25, 37, 49], "conv_kernel_size": 2,
+                "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16},
+            "dtype": "bfloat16", "sliding_window": 2048, "use_sliding_window": true, "max_window_layers": 5, "layer_types": ["sliding_attention",
+                "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"], "use_cache": false,
+        });
+        let t = target(6656, 202048, 52);
+        let d = described(&c, t).unwrap_or_else(|e| panic!("{}", e.msg));
+        let s = d.form();
+        assert_eq!((s.block, s.guesses(), s.noise, s.targets.clone(), s.after), (16, 15, 201818, vec![1, 13, 25, 37, 49], true));
+        let f = s.flash.as_ref().unwrap();
+        assert_eq!((f.conv, f.pairs), (Some(BlockConv { taps: 2, group: 16 }), Some(PairPick { rank: 256, top: 16 })));
+        assert_eq!((f.causal.len(), f.embed_scale, f.logit_scale, f.logit_cap), (0, 1.0, 1.0, None));
+        assert_eq!((d.head.blocks.len(), d.names().len(), d.shapes.len()), (10, 81, 81));
+        assert_eq!(d.names(), d.shapes.keys().cloned().collect());
+        // (the release's file in bf16: 5,544,328,424 bytes, 8,936 of them its header)
+        assert_eq!(2 * d.shapes.values().map(|s| s.iter().product::<usize>()).sum::<usize>(), 5_544_328_424 - 8_936);
+        // (a quantized release of it, in its own words; and the same drafter beside a model it was not made for)
+        let nvfp4 = json!({"quantization_config": {"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4", "group_size": 16}});
+        let refused = |c: &Value, t: Target, words: &str| {
+            let e = described(c, t).map(|_| ()).unwrap_err().msg;
+            assert!(e.contains(words), "{e}");
+        };
+        refused(&edited(&c, nvfp4), t, "its weights are stored quantized (modelopt W4A16_NVFP4)");
+        refused(&c, target(6656, 202048, 48), "target layer 49 of 48");
+        refused(&c, target(6656, 202048, 60), "a model of 52 layers (num_target_layers), and this one has 60");
+        refused(&c, target(4096, 202048, 52), "6656 wide, where the model it drafts for");
+        refused(&c, target(6656, 200000, 52), "mask_token_id 201818 past the vocabulary");
+        // (keys no reader of it takes, and parts that are not run)
+        refused(&edited(&c, json!({"dflash_config": {"new_part": 1}})), t, "dflash_config: config key new_part is not understood");
+        refused(&edited(&c, json!({"new_part": 1})), t, "config key new_part is not understood");
+        refused(&edited(&c, json!({"dflash_config": {"attention_sink_bias": true}})), t, "attention_sink_bias = true is not supported");
+        refused(&edited(&c, json!({"dflash_config": {"selector_rank": 0}})), t, "selector_rank and selector_top_k of 0 and 16");
+        refused(&edited(&c, json!({"dflash_config": {"conv_kernel_size": 0, "conv_group_size": 0}})), t, "a DFlash2 drafter without its convolutions");
+        refused(&edited(&c, json!({"sliding_window": 8})), t, "a window of 8 positions over a block of 16 tokens");
+        refused(&edited(&c, json!({"model_type": "llama"})), t, "layers are of the type llama");
+        refused(&edited(&c, json!({"sample_from_anchor": true, "dflash_config": {"sample_from_anchor": false}})), t, "sample_from_anchor is");
+    }
+
+    /// A released DFlash drafter of a type of its own, whose config says neither its vocabulary nor that its rows read each other both ways: the same layers as the
+    /// DFlash2 drafter's above, without the convolutions and the choice among pairs.
+    #[test]
+    fn a_released_drafter_of_its_own_type_describes() {
+        let c = super::assistant_config();
+        let d = described(&c, target(6656, 202048, 52)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let (s, f) = (d.form(), d.form().flash.as_ref().unwrap());
+        assert_eq!((s.block, s.guesses(), s.noise, s.targets.clone(), s.after, d.vocab), (16, 15, 201818, vec![1, 13, 25, 37, 49], true, 202048));
+        // (what a run asks a round for: the block's guesses, one more where its first row guesses too)
+        let guesses = |c: &Value| guesses_of(&ModelConfig::from_value(c).unwrap());
+        assert_eq!((guesses(&c), guesses(&edited(&c, json!({"sample_from_anchor": true})))), (Some(15), Some(16)));
+        assert_eq!(guesses(&edited(&c, json!({"block_size": null, "dflash_config": {"block_size": 8}}))), Some(7));
+        assert_eq!((f.conv, f.pairs, f.causal.len(), f.fill), (None, None, 0, true));
+        for b in d.head.blocks.iter().step_by(2) {
+            let Body::Mixer(Mixer::Attention(a)) = &b.body else { panic!("{:?}", b.body) };
+            assert_eq!((a.window, a.two_sided), (Some(2049), true));
+        }
+        // (the release's file in bf16, but its header)
+        assert_eq!(2 * d.shapes.values().map(|s| s.iter().product::<usize>()).sum::<usize>(), 5_111_976_608 - 6_304);
+        // (one of the plain type says its vocabulary)
+        let e = described(&edited(&c, json!({"model_type": "qwen3"})), target(6656, 202048, 52)).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("vocab_size"), "{e}");
+    }
+
+    /// The other names some releases give the context's product and norm and the first layer: read where the checkpoint has them, at the same shapes.
+    #[test]
+    fn the_context_under_an_encoders_names() {
+        let c = ModelConfig::from_value(&Fixture::load("dflash2").j["config"]).unwrap();
+        let plain = describe_drafter(&c, target(32, 61, 6), None).unwrap();
+        let have: BTreeSet<String> = plain
+            .names()
+            .iter()
+            .map(|n| n.replace("hidden_norm.", "encoder.output_norm_enc.").replace("layers.0.", "midlayer."))
+            .map(|n| if n == "fc.weight" { "encoder.fc.weight".to_string() } else { n })
+            .collect();
+        let d = describe_drafter(&c, target(32, 61, 6), Some(&have)).unwrap();
+        assert_eq!((d.names(), d.shapes["encoder.fc.weight"].clone()), (have.clone(), vec![32, 96]));
+        assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), have);
+        assert_eq!(describe_drafter(&c, target(32, 61, 6), Some(&plain.names())).unwrap().names(), plain.names());
+    }
+
+    /// The checks' small random drafter opens from its files beside the model it was drawn for, and drafts on the reference: not one token over and over, and
+    /// other ones after another context. Files of another shape than its config makes are refused by the tensor's name.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_small_random_drafter_opens_and_drafts() {
+        let dir = std::env::temp_dir().join(format!("glyd-block-drafter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (model, own) = (dir.join("model"), dir.join("drafter"));
+        crate::logits::dense_random(&model).unwrap_or_else(|e| panic!("{}", e.msg));
+        crate::logits::block_drafter_random(&model, &own).unwrap_or_else(|e| panic!("{}", e.msg));
+        let t = target(1024, 4096, 4);
+        let d = drafter_in(&own, t).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((d.form().block, d.form().guesses(), d.form().targets.clone()), (16, 15, vec![0, 2, 3]));
+        let (of, ck) = (glyd_gpu::safetensors::Checkpoint::open(&model).unwrap(), glyd_gpu::safetensors::Checkpoint::open(&own).unwrap());
+        let read = |ck: &glyd_gpu::safetensors::Checkpoint, n: &str| {
+            let shape: Vec<usize> = ck.get(n)?.1.shape.iter().map(|&x| x as usize).collect();
+            let mut v = vec![0u16; shape.iter().product()];
+            ck.read_bf16(n, &mut v).ok()?;
+            Some((shape, v.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect::<Vec<f32>>()))
+        };
+        let table = |n: &str| read(&of, n).unwrap_or_else(|| panic!("no {n}")).1;
+        let (embed, head) = (table("model.embed_tokens.weight"), table("lm_head.weight"));
+        let draft = |seed: &str| {
+            let context: Vec<Vec<f32>> = fill(seed, 5 * 3 * 1024, -1.0, 1.0).chunks(3 * 1024).map(<[f32]>::to_vec).collect();
+            let mut r = RefDSpark::apart(&d, &|n: &str| read(&ck, n)).unwrap_or_else(|e| panic!("{}", e.msg));
+            r.draft(&context, 17, &embed, &head).unwrap_or_else(|e| panic!("{}", e.msg)).tokens
+        };
+        let (a, b) = (draft("one"), draft("another"));
+        assert_eq!((a.len(), b.len()), (15, 15));
+        assert!(a.iter().collect::<BTreeSet<_>>().len() > 4, "{a:?}");
+        assert_ne!(a, b);
+        let config = std::fs::read_to_string(own.join("config.json")).unwrap();
+        std::fs::write(own.join("config.json"), config.replace("\"selector_rank\": 64", "\"selector_rank\": 32")).unwrap();
+        let e = drafter_in(&own, t).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("candidate_selector.") && e.contains("where its config makes it"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

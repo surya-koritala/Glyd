@@ -2356,14 +2356,63 @@ pub struct DSpark {
     /// Where a target layer's features are read, the mean over the streams either way: false, the streams the layer's attention reads (before the
     /// layer: DeepSeek's); true, the streams the layer leaves (after its feed-forward: ERNIE's).
     pub after: bool,
+    /// The parts of a DFlash drafter (`DFlash`), whose block is laid out and chosen from in its own way. None: DSpark's.
+    pub flash: Option<DFlash>,
+}
+
+/// What a DFlash or DFlash2 drafter's block has that DSpark's has not. Its context is DSpark's (main_x = `main_norm`(`main_proj` [the hidden states of the
+/// target's layers `DSpark::targets`, side by side])), its blocks plain attentions and gated MLPs on one residual stream: each attention's keys and values
+/// of the context are its own `k` and `v` products of main_x, normed and rotated at the context's position, and its rows read every key of the block, those
+/// after them too (`Attn::two_sided` under a window, which counts from each row's own position), but in the layers `causal` names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DFlash {
+    /// Each noise row predicts the token at its own position, the anchor's row none: a block of n rows drafts n - 1 tokens. False: every row predicts the
+    /// token after its own, the anchor's the first (DSpark's layout): n tokens.
+    pub fill: bool,
+    /// The drafter's layers in which a row of the block reads no row after it. The context comes before every row and is read by all.
+    pub causal: Vec<usize>,
+    /// The convolutions over the block's rows around each block's body. None: none.
+    pub conv: Option<BlockConv>,
+    /// The choice among pairs of candidates. None: each row's largest logit, whatever the other rows choose.
+    pub pairs: Option<PairPick>,
+    /// The factor on the embedding rows of the anchor and the noise.
+    pub embed_scale: f32,
+    /// The drafter's own arithmetic on the model's head's product: the factor, then cap tanh(z / cap) where it has a cap. The model's own (its scale, its
+    /// cap) is not applied.
+    pub logit_scale: f32,
+    pub logit_cap: Option<f32>,
+}
+
+/// The convolution a DFlash2 block has on either side of its body, over the rows of the drafted block: y[row][c] = the sum over the taps t of
+/// (`conv_base`[side][t][c] + w[side][t][c / group]) x[row - t][c], no tap before the block's first row, in f32. Side 0 is of the body's
+/// normed input, side 1 of its output. w = `conv_proj` [2 taps hidden/group, hidden] of the normed input before side 0, a row's own, serves both sides.
+/// Roles of each block: `conv_base` [2, taps, hidden], `conv_proj`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockConv {
+    pub taps: usize,
+    pub group: usize,
+}
+
+/// A DFlash2 drafter's choice of its tokens, left to right: each row's `top` tokens of the largest logits are its candidates, and candidate c after the
+/// token p chosen before it (the anchor at first) scores logit(c) + the sum over the rank of `pair_before`[p] (`pair_hidden` h) `pair_after`[c], h the
+/// row's final normed state; the largest is the token. Roles of the drafter: `pair_hidden` [rank, hidden], `pair_before` and `pair_after` [vocab, rank].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairPick {
+    pub rank: usize,
+    pub top: usize,
 }
 
 impl DSpark {
     /// The refusal of a drafter whose targets are read after their layers: the CPU reference's taps read them there, the executor's at a layer's input.
     pub const AFTER_NOT_RUN: &'static str = "a drafter whose targets are read after their layers, which the executor does not run yet";
+
+    /// The tokens one pass drafts.
+    pub fn guesses(&self) -> usize {
+        self.block - self.flash.as_ref().is_some_and(|f| f.fill) as usize
+    }
 }
 
-/// The derived form, with `after` said only where it is set: the other drafters' descriptions read as they did before the field (the digests of
+/// The derived form, with `after` and `flash` said only where they are set: the other drafters' descriptions read as they did before the field (the digests of
 /// tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for DSpark {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2372,6 +2421,9 @@ impl std::fmt::Debug for DSpark {
         s.field("confidence", &self.confidence);
         if self.after {
             s.field("after", &self.after);
+        }
+        if let Some(f) = &self.flash {
+            s.field("flash", f);
         }
         s.finish()
     }

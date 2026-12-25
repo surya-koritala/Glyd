@@ -133,6 +133,8 @@ pub mod intake;
 pub mod kcheck;
 #[cfg(feature = "dev")]
 pub mod kcheck35;
+#[cfg(feature = "dev")]
+pub mod kcheck_block;
 pub mod kcheck_hb;
 #[cfg(feature = "dev")]
 pub mod kcheck_moe;

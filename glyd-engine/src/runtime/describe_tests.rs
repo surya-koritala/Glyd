@@ -11087,9 +11087,13 @@ fn nanbeige43_releases_describe() {
         "num_target_layers": 4, "layer_types": ["full_attention", "full_attention"],
         "dflash_config": {"attention_mode": "gqa", "mask_token_id": 60, "target_layer_ids": [1, 2]},
     });
-    assert_eq!(describe(&drafter).unwrap_err().msg, format!("qwen3: {}", super::describe::DFLASH_DRAFTER_NOT_DESCRIBED));
-    let run = crate::cli::supported("Nanbeige4.3-3B-Dflash2", &drafter.to_string()).map(|_| ()).unwrap_err().what;
-    assert_eq!(run, format!("Nanbeige4.3-3B-Dflash2: qwen3: {}", super::describe::DFLASH_DRAFTER_NOT_DESCRIBED));
+    for class in super::drafter::CLASSES {
+        let one = config_with(&drafter, serde_json::json!({"architectures": [class]}));
+        let said = super::describe::block_drafter_alone("qwen3", class);
+        assert!(said.contains(class), "{said}");
+        assert_eq!(describe(&one).unwrap_err().msg, said);
+        assert_eq!(crate::cli::supported("Nanbeige4.3-3B-Dflash2", &one.to_string()).map(|_| ()).unwrap_err().what, format!("Nanbeige4.3-3B-Dflash2: {said}"));
+    }
 }
 
 /// Nanbeige4.2's first-party FP8 release (Nanbeige4.2-3B-FP8 at e0c88bc0): its config is the bf16 release's and the 4.2 class's every part, each off
