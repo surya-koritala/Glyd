@@ -664,7 +664,7 @@ pub(crate) struct Wire {
     socket: DeadlineSocket,
 }
 impl Wire {
-    fn handshake_until(
+    pub(crate) fn handshake_until(
         connection: Connection,
         socket: TcpStream,
         alpn: &[u8],
@@ -730,6 +730,35 @@ impl Wire {
     }
     pub fn reset_deadline(&mut self) {
         self.socket.deadline = Instant::now() + TIMEOUT;
+    }
+    /// Whether something is to be read, the peer's end included: at once where it is here, else as
+    /// it comes within `wait`.
+    pub(crate) fn waits(&mut self, wait: Duration) -> Result<bool> {
+        if self
+            .connection
+            .process_new_packets()?
+            .plaintext_bytes_to_read()
+            > 0
+        {
+            return Ok(true);
+        }
+        let socket = &self.socket.socket;
+        // (a timeout of none at all would be no timeout)
+        socket.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        match socket.peek(&mut [0]) {
+            Ok(_) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
     /// Says that nothing more comes, so that the peer's read ends (Ok(0)) and is not cut.
     pub(crate) fn finish(&mut self) -> Result<()> {

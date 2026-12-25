@@ -54,6 +54,38 @@ zero is permitted for tests; normal deployments need a stable chosen port. A LAN
 using globally assigned IPv6 is outside this initial policy. No firewall, router,
 NAT mapping or Internet publication is configured.
 
+## How `up` and `join` find each other
+
+`up` of several machines announces its cluster while it waits for them, and `join` looks for it.
+The service is `_glyd-cluster._tcp.local.`, on every interface with a private address (IPv4 and
+IPv6), those that come later included. A record holds four words: `v` (the record's version, 1),
+`name` (the cluster's), `r` (its release) and `at` (the address and port it is asked at). Its own
+instance and host names are random, so the computer's name is told only as the cluster's, and only
+where `--cluster` gives no other. `--no-announce` announces nothing.
+
+A record is anyone's word: an address to ask at, and no trust. Each word is held to its form (a
+name is 1 to 63 letters, digits, `.`, `-` and `_`; an address is of a local network) or the record
+is passed over; 16 clusters are listed at once and 1024 changes read in one look. A number on the
+screen stands for the record it was shown with: one that changes is listed again under another.
+
+The machine asks at that address, TCP 9743, over TLS 1.3 with a key made for this one door. The
+first machine sends its offer with a commitment to a random number; the other one says who it is
+(name, release, node, key fingerprint, GPU) with a number of its own; the first tells its number
+only as the question is put on its screen. Both derive the four check words (32 bits) from the
+door's certificate, the offer, what was asked and both numbers. A machine in between has another
+certificate, so its words differ, and it can try once for each question an operator sees: it
+learns the other's number only after its own is fixed. After a yes on both screens the first
+machine sends the workload, holds the answer to the release, model files, boundary, GPU and the key
+the words were shown for, approves that key and sends the invitation last. Everything after that
+is the enrollment of [daemon.md](daemon.md).
+
+Limits: 32 connections (4 an address, an IPv6 /64 counting as one), 5 seconds from a connection to
+all that a machine says of itself, 12 KiB a message, 8 machines in line with one an address, 6
+tries an address and 40 in all in ten minutes, one question on the screen at a time, for ten
+minutes at most and two where others wait. After a no an address waits 30 seconds, doubling to ten
+minutes. An answer typed within a second of the question, or for a machine that has gone, lets no
+one in.
+
 ## Optional mDNS hints
 
 mDNS is disabled unless explicitly invoked. Initial hints use one selected local
