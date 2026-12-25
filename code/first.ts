@@ -147,7 +147,14 @@ async function code(words: string[], answer: string | null, then?: (type: (keys:
       await until("question", 60, () => seen().includes("[Y/n]") || over, seen)
       child.terminal!.write(`${answer}\r`)
     }
-    await then?.((keys) => void child.terminal!.write(keys), seen)
+    // (a program that has ended reads no more keys, and Windows says so: how it ended is judged below)
+    await then?.((keys) => {
+      try {
+        child.terminal!.write(keys)
+      } catch (e) {
+        if ((e as { code?: string }).code !== "EPIPE") throw e
+      }
+    }, seen)
     await until("end", 180, () => over, seen)
   } finally {
     child.kill()
