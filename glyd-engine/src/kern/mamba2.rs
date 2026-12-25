@@ -104,9 +104,9 @@ impl ScanParts {
         Ok(Some(ScanParts { rows, heads, ahead, states: dev.typed()?, outs, st: Buf::new(st)?, last: Buf::new(last)? }))
     }
 
-    /// Whether a run of `n` tokens is scanned so: from the second chunk on there is something to do beside the first.
+    /// Whether a run of `n` tokens is scanned so: from the second chunk on there is something to do beside the first, and no more tokens than the buffers were made for.
     pub fn takes(&self, n: usize) -> bool {
-        n > MAMBA2_CHUNK
+        n > MAMBA2_CHUNK && n <= self.rows
     }
 
     /// `KernMamba2::scan` in three launches: every chunk's own change of the state, the state from chunk to chunk, every chunk's outputs.

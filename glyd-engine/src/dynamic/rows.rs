@@ -2408,7 +2408,7 @@ impl Dyn {
     }
 
     /// Whether the products of 17 rows and more that all decode are Hopper's own here, where the matrix's shape has them (`Dyn::step_takes`): in all else as the tile's are (`tiles`).
-    fn hopper_steps(&self) -> bool {
+    pub(super) fn hopper_steps(&self) -> bool {
         self.many.as_ref().is_some_and(crate::dense_hopper::DenseHopper::steps)
     }
 

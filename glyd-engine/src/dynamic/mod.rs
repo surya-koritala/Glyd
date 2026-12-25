@@ -9,6 +9,7 @@ mod behind;
 #[cfg(feature = "dev")]
 pub(crate) use behind::Plant;
 pub mod block;
+mod choice;
 mod comp;
 pub mod deepseek_v4;
 mod draft_model;
@@ -107,6 +108,7 @@ pub mod tables;
 pub mod tp;
 pub mod tp_cache;
 
+use self::choice::{Ask, Way};
 use self::logit_rows::LogitRows;
 use crate::dev::{copy_d2d_async, copy_d2h_async, copy_h2d_async, Buf, Dev, Ev, Graph, Pinned};
 use crate::dynamic::experts::MoeBlock;
@@ -3946,10 +3948,11 @@ impl Dyn {
             }
             _ => None,
         };
-        // (the Mamba-2 scan's chunked workspace, for its most heads and groups, where it runs in five launches)
+        // (the Mamba-2 scan's chunked workspace, for its most heads and groups, where it runs in five launches; and what its chunks beside one another take, for the most rows a pass has of one sequence:
+        // not where replies are exact, which keep the scan in one launch)
         let scans =
             ops().filter_map(|op| if let Op::MambaScan { nh, ng, .. } = *op { Some((nh, ng)) } else { None }).reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
-        let scan_parts = scans.map_or(Ok(None), |(nh, _)| ScanParts::sized(&dev, nh, ch))?;
+        let scan_parts = scans.filter(|_| !rows::exact()).map_or(Ok(None), |(nh, _)| ScanParts::sized(&dev, nh, one))?;
         let ssd = scans.filter(|_| !crate::kern::mamba2::one_launch(&dev)).map(|(nh, ng)| SsdWs::sized(nh, ng, ch)).transpose()?;
         // (the gated delta rule's two passes over a prompt, where this GPU takes them: their scratch, likewise)
         let gdn = ops()
@@ -3957,7 +3960,7 @@ impl Dyn {
             .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
             .filter(|_| match crate::tune!("GLYD_ENGINE_GDN").as_deref() {
                 Some(way) => way == "two-pass",
-                None => crate::kern::qwen35::two_passes(crate::fold::gpu_code(dev.cc_pair(), &dev.name)),
+                None => crate::kern::qwen35::two_passes(crate::fold::gpu_code(dev.cc_pair(), &dev.name), dev.sms, rows::exact()),
             })
             .map(|(nk, nv)| GdnWs::sized(nk, nv, ch))
             .transpose()?;
@@ -4499,6 +4502,12 @@ impl Dyn {
         }
         let few = m <= rows::EXACT_ROWS || self.dec.get() >= m;
         let own = few && m <= self.same_rows_most();
+        let sliced = crate::tune!("GLYD_ENGINE_HEAD_SLICES").as_deref() == Some("1");
+        if choice::head_at_once(m, own, self.hopper_steps(), sliced)
+            && crate::fold::linear_wide_alike(&p.pack, x, m as i64, y, (self.ws.ptr, self.ws.bytes, self.done.ptr), s)?
+        {
+            return Ok(true);
+        }
         if few && self.skinny_takes(p, m) && (own || !self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m)) {
             return self.skinny.gemv_wide(s, &p.pack, x, y, m).map(|_| true);
         }
@@ -4596,37 +4605,41 @@ impl Dyn {
     /// `lin` of a packed matrix as it is (a slice of one: its rows alone).
     unsafe fn lin_whole(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
         let s = self.dev.stream;
-        if self.first_takes(p, m) {
-            return self.skinny.first(s, &p.pack, x, (y, false), m);
-        }
-        if self.tile_takes(p, m) {
-            return self.skinny.tile(s, &p.pack, x, (y, false), m);
-        }
-        if let Some(many) = self.step_takes(p, m) {
-            return many.run_step(s, &p.pack, x, y, m, &self.ws, &self.done);
-        }
-        // (over 16 rows, where every one decodes and the shared tile does not take the matrix: the few-row product where the matrix has it, and where a row's bits are not to turn on how many such rows there are
-        // (`same_rows_most`) every other matrix's product in launches of 16; where it does not, the few-row product where it is the faster one. A prompt's rows over 16 take the library's product, alone or beside rows that decode)
-        let few = m <= rows::EXACT_ROWS || self.dec.get() >= m;
-        let own = few && m <= self.same_rows_most();
-        if few && self.skinny_takes(p, m) && (own || !self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m)) {
-            return self.skinny.gemv(s, &p.pack, x, y, m);
-        }
-        if own && m > rows::EXACT_ROWS {
-            let (xs, ys) = ((p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
-            return (0..m).step_by(rows::EXACT_ROWS).try_for_each(|at| self.lin_whole(p, x + at as u64 * xs, rows::EXACT_ROWS.min(m - at), y + at as u64 * ys));
-        }
-        if let Some(many) = self.many.as_ref().filter(|k| k.takes(&p.pack, m)) {
-            return many.run(s, &p.pack, x, y, m, &self.ws, &self.done);
-        }
-        if self.decoded_way(p, m)? {
-            self.lib.unpack(&p.pack, 0, p.pack.rows, self.scratch_w.ptr, s)?;
-            self.mark(DECODED)?;
-            if let Some(b) = &self.blas {
-                return b.gemm_nt(s, self.scratch_w.ptr, x, y, p.pack.rows as i32, p.pack.cols as i32, m as i32);
+        // (src/dynamic/choice.rs: the order the kernels are asked in, and why)
+        let way = choice::way(m, self.dec.get(), |ask| {
+            Ok(match ask {
+                Ask::First => self.first_takes(p, m),
+                Ask::Tile => self.tile_takes(p, m),
+                Ask::Step => self.step_takes(p, m).is_some(),
+                Ask::Same => m <= self.same_rows_most(),
+                Ask::Few => self.skinny_takes(p, m),
+                Ask::Lags => self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m),
+                Ask::Many => self.many.as_ref().is_some_and(|k| k.takes(&p.pack, m)),
+                Ask::Decoded => self.decoded_way(p, m)?,
+            })
+        })?;
+        match (way, &self.many) {
+            (Way::First, _) => return self.skinny.first(s, &p.pack, x, (y, false), m),
+            (Way::Tile, _) => return self.skinny.tile(s, &p.pack, x, (y, false), m),
+            (Way::Step, Some(k)) => return k.run_step(s, &p.pack, x, y, m, &self.ws, &self.done),
+            (Way::Few, _) => return self.skinny.gemv(s, &p.pack, x, y, m),
+            (Way::Sixteens, _) => {
+                let (xs, ys) = ((p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
+                return (0..m)
+                    .step_by(rows::EXACT_ROWS)
+                    .try_for_each(|at| self.lin_whole(p, x + at as u64 * xs, rows::EXACT_ROWS.min(m - at), y + at as u64 * ys));
             }
-            let tile = self.kern.pick_tile(m, p.pack.rows as usize, p.pack.cols as usize);
-            return self.kern.gemm(s, tile, x, self.scratch_w.ptr, y, m as i32, p.pack.rows as i32, p.pack.cols as i32);
+            (Way::Many, Some(k)) => return k.run(s, &p.pack, x, y, m, &self.ws, &self.done),
+            (Way::Decoded, _) => {
+                self.lib.unpack(&p.pack, 0, p.pack.rows, self.scratch_w.ptr, s)?;
+                self.mark(DECODED)?;
+                if let Some(b) = &self.blas {
+                    return b.gemm_nt(s, self.scratch_w.ptr, x, y, p.pack.rows as i32, p.pack.cols as i32, m as i32);
+                }
+                let tile = self.kern.pick_tile(m, p.pack.rows as usize, p.pack.cols as usize);
+                return self.kern.gemm(s, tile, x, self.scratch_w.ptr, y, m as i32, p.pack.rows as i32, p.pack.cols as i32);
+            }
+            (Way::Library | Way::Step | Way::Many, _) => {}
         }
         self.lib.linear(&p.pack, x, m as i64, y, self.ws.ptr, self.ws.bytes, self.done.ptr, s)
     }

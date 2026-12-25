@@ -102,7 +102,7 @@ pub struct SkinnyKern {
     sms: i32,
     /// Whether the GPU's class was measured (`measured`): its products are chosen a form.
     known: bool,
-    /// Whether the GPU is of the Hopper generation.
+    /// Whether the GPU is of the class whose first rows have a tile (`first_measured`).
     hopper: bool,
     /// GLYD_SKINNY_FORM=0, 1 or 2 (a development build's): every product by its own loads, asking ahead, or split where the GPU splits at all, whatever `form` says.
     pick: Option<Form>,
@@ -176,7 +176,7 @@ fn limits(layout: u32, wide: bool) -> Limits {
 /// Whether these products were measured on a GPU's class: the Ada generation from 58 processors, by two data-centre cards (an L4 of 58 at 300 GB/s, an L40S of 142 at 864 GB/s) and a GeForce one (a 4080 SUPER of 80 at 736 GB/s). Not measured:
 /// Turing, Ampere, Hopper, Blackwell and the smaller Ada GPUs, each one minute of `glyd-engine skinnybench --shapes few,many,mla,dense,qx --bits 4,5,6,13 --m 1,4,8,16 --mb 2048` (a development build's; no model needed). Their products run
 /// by their own loads.
-fn measured(cc: (i32, i32), sms: i32) -> bool {
+pub(crate) fn measured(cc: (i32, i32), sms: i32) -> bool {
     cc == (8, 9) && sms >= 58
 }
 
@@ -218,19 +218,19 @@ fn faster(layout: u32, rows: usize, cols: usize, sms: i32) -> bool {
 
 /// Whether the products of 1 to 16 rows by the shared tile were measured on a GPU's class: a whole Hopper GPU (2026-12-25, an H100 PCIe of 114 processors). There they are the engine's for every model, by the matrix's shape alone
 /// (`first_shape`); the slices of such a GPU have the library's.
-fn first_measured(cc: (i32, i32), sms: i32) -> bool {
+pub(crate) fn first_measured(cc: (i32, i32), sms: i32) -> bool {
     cc == (9, 0) && sms >= 114
 }
 
 /// Whether a matrix of `rows` rows and `cols` columns takes that tile. Measured with `skinnybench --shared-tile` at 1 and 16 rows on 17 shapes of 2,048 to 30,720 rows in the four-bit layout, five of them in the other layouts too: it
 /// was faster than the library's product on every one, and than `Form`'s at 16 rows on every one. At one row `Form`'s were faster on some matrices much taller than they are wide, but a row's bits are its own at any number of rows, so
 /// that one product takes them all. A matrix of 512 rows was slower than the library's at a few rows.
-fn first_shape(rows: usize, cols: usize) -> bool {
+pub(crate) fn first_shape(rows: usize, cols: usize) -> bool {
     rows >= 1536 && cols >= 512
 }
 
 /// Whether the products of a few rows by such a matrix are these: by `faster` on a GPU class that was measured (`known`), else as they were (`before`: these from 2,048 rows, or the library's).
-fn ours(layout: u32, (rows, cols): (usize, usize), known: bool, sms: i32, before: bool) -> bool {
+pub(crate) fn ours(layout: u32, (rows, cols): (usize, usize), known: bool, sms: i32, before: bool) -> bool {
     if known {
         faster(layout, rows, cols, sms)
     } else {
@@ -259,6 +259,11 @@ fn lone_wave(blocks: usize, sms: i32) -> bool {
 /// layer's products together were still the faster on both, and on an L4, whose memory is slower for its processors, these shapes were no slower at all.
 fn few_blocks(blocks: usize, cols: usize, sms: i32) -> bool {
     sms >= 60 && blocks < 48 && cols >= 6144
+}
+
+/// `SkinnyKern::lags` on a GPU of `sms` processors.
+pub(crate) fn lagging(rows: usize, cols: usize, m: usize, sms: i32) -> bool {
+    m > 24 && lone_wave(rows / 64, sms) || m > 16 && few_blocks(rows / 64, cols, sms)
 }
 
 /// The kernels of a layout's products of 17 rows and more, one a number of tiles (`Tiles`' order).
@@ -302,7 +307,7 @@ impl SkinnyKern {
             done: crate::dev::Buf::zeroed(split_blocks(dev.sms).max(if known || first { 2 * TILE_GROUPS } else { 0 }) * 4)?,
             sms: dev.sms,
             known,
-            hopper: dev.cc == (9, 0) && !kept,
+            hopper: first_measured(dev.cc, dev.sms) && !kept,
             pick: crate::tune!("GLYD_SKINNY_FORM").map(|v| match v.as_str() {
                 "0" => Form::Loads,
                 "1" => Form::Asks,
@@ -429,10 +434,10 @@ impl SkinnyKern {
 
     /// Whether the products of `m` rows by a matrix of `rows` rows and `cols` columns take longer than the library's though they are the engine's at 1 to 16 rows (`lone_wave`, `few_blocks`).
     pub fn lags(&self, rows: usize, cols: usize, m: usize) -> bool {
-        m > 24 && lone_wave(rows / 64, self.sms) || m > 16 && few_blocks(rows / 64, cols, self.sms)
+        lagging(rows, cols, m, self.sms)
     }
 
-    /// Whether this is a Hopper GPU, where a model's description chooses no product but for exact replies (`Dyn::skinny_takes`).
+    /// Whether this is a whole Hopper GPU, where a model's description chooses no product but for exact replies (`Dyn::skinny_takes`).
     pub fn hopper(&self) -> bool {
         self.hopper
     }

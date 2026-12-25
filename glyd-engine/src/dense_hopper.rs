@@ -57,7 +57,7 @@ pub struct DenseHopper {
 }
 
 /// Whether this product was measured on a GPU's class: a whole Hopper GPU. Measured 2026-12-25 on an H100 PCIe (114 processors) against the library's product.
-fn measured(cc: (i32, i32), sms: i32) -> bool {
+pub(crate) fn measured(cc: (i32, i32), sms: i32) -> bool {
     cc == (9, 0) && sms >= 114
 }
 
@@ -76,7 +76,7 @@ fn tiles_of(i: usize, rows: usize, m: usize) -> usize {
 }
 
 /// Whether a product of `m` rows has the rows and the work for this one, and no more tiles than there are counts.
-fn enough(rows: usize, cols: usize, m: usize) -> bool {
+pub(crate) fn enough(rows: usize, cols: usize, m: usize) -> bool {
     let i = tile(rows, cols, m);
     m >= FROM && rows * cols * m >= LEAST && tiles_of(i, rows, m) * TILES[i].cluster as usize <= COUNTS
 }
@@ -88,7 +88,7 @@ fn clusters(blocks: u32, i: usize, rows: usize, cols: usize, m: usize) -> u32 {
 
 /// Whether a step's rows by a matrix of `rows` rows and `cols` columns take `run_step`: the shapes measured the faster, five of 3,840 to 30,720 rows in the four-bit layouts, each beside the older products at 17 to 64 rows. A matrix
 /// of 512 rows was the slower one.
-fn step_shape(rows: usize, cols: usize) -> bool {
+pub(crate) fn step_shape(rows: usize, cols: usize) -> bool {
     rows >= 1536 && cols >= 512 && rows.div_ceil(OUTPUTS) <= COUNTS
 }
 

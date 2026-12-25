@@ -1,0 +1,200 @@
+//! Which kernel makes a product of a packed matrix: the order in which `Dyn::lin_whole` asks for one, apart from the GPU, so that a test holds it for every number of rows and every GPU class.
+//!
+//! What each kernel takes is said where it is made: src/skinny.rs (the few-row products, and the tiles that all processors share), src/dense_hopper.rs (Hopper's of a step's rows and of many), `Dyn::decodes`
+//! (the matrix decoded, then a dense product), and src/fold.rs (the library's, which take the rest).
+
+use super::rows::EXACT_ROWS;
+use crate::ffi::Result;
+
+/// The kernel of a product.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Way {
+    /// The tile of 1 to 16 rows on Hopper (`SkinnyKern::first`).
+    First,
+    /// The tile of 17 to 64 rows that decode, on Ada (`SkinnyKern::tile`).
+    Tile,
+    /// Hopper's of 17 to 64 rows that decode (`DenseHopper::run_step`).
+    Step,
+    /// The few-row products (`SkinnyKern::gemv`).
+    Few,
+    /// Launches of 16 rows, each by the kernel of so many.
+    Sixteens,
+    /// Hopper's of many rows (`DenseHopper::run`).
+    Many,
+    /// The matrix decoded into memory, then a dense product.
+    Decoded,
+    /// The library's packed product.
+    Library,
+}
+
+/// What a kernel's own rule is asked of the matrix, the rows and the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ask {
+    First,
+    Tile,
+    Step,
+    /// Whether the few-row products take so many rows.
+    Few,
+    /// Whether they take longer than the library's at so many (`SkinnyKern::lags`).
+    Lags,
+    /// Whether a row's bits are not to turn on how many such rows there are (`Dyn::same_rows_most`).
+    Same,
+    Many,
+    Decoded,
+}
+
+/// The kernel of a product of `m` rows, the first `dec` of its pass rows that decode, by what `takes` says of the matrix.
+///
+/// Over 16 rows, where every one decodes and no tile takes the matrix: the few-row product where the matrix has it, and where a row's bits are not to turn on how many such rows there are every other
+/// matrix's product in launches of 16; where they may, the few-row product where it is the faster one. A prompt's rows over 16 take the product of many rows or the library's, alone or beside rows that decode.
+pub(super) fn way(m: usize, dec: usize, takes: impl Fn(Ask) -> Result<bool>) -> Result<Way> {
+    for (ask, way) in [(Ask::First, Way::First), (Ask::Tile, Way::Tile), (Ask::Step, Way::Step)] {
+        if takes(ask)? {
+            return Ok(way);
+        }
+    }
+    let few = m <= EXACT_ROWS || dec >= m;
+    let same = few && takes(Ask::Same)?;
+    if few && takes(Ask::Few)? && (same || !takes(Ask::Lags)?) {
+        return Ok(Way::Few);
+    }
+    if same && m > EXACT_ROWS {
+        return Ok(Way::Sixteens);
+    }
+    Ok(if takes(Ask::Many)? {
+        Way::Many
+    } else if takes(Ask::Decoded)? {
+        Way::Decoded
+    } else {
+        Way::Library
+    })
+}
+
+/// Whether a head's `m` rows are the library's product all at once, by one of its kernels at every number of them (`fold::linear_wide_alike`): where Hopper's own product makes the rows of a step past 16
+/// (`steps`), which writes no floats, and a row's bits are not to turn on how many such rows there are (`same`). `sliced`: in launches of 16 rows by their own tile (GLYD_ENGINE_HEAD_SLICES=1, a development build's).
+pub(super) fn head_at_once(m: usize, same: bool, steps: bool, sliced: bool) -> bool {
+    same && steps && !sliced && (EXACT_ROWS + 1..=crate::fold::WIDE_ROWS as usize).contains(&m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{dense_hopper, fold, skinny};
+    use glyd_gpu::pack::{INT4H_TAG, INT4_TAG, INT5_TAG, INT6_TAG};
+
+    /// A GPU: its compute capability, processors and name.
+    type Gpu = ((i32, i32), i32, &'static str);
+    const H100: Gpu = ((9, 0), 114, "NVIDIA H100 PCIe");
+    /// (a slice of a Hopper GPU is a class of its own: nothing was measured on one)
+    const SLICE: Gpu = ((9, 0), 60, "NVIDIA H100 PCIe MIG 3g.40gb");
+    const OTHERS: [Gpu; 10] = [
+        ((8, 9), 58, "NVIDIA L4"),
+        ((8, 9), 80, "NVIDIA GeForce RTX 4080 SUPER"),
+        ((8, 9), 128, "NVIDIA GeForce RTX 4090"),
+        ((8, 9), 142, "NVIDIA L40S"),
+        ((8, 0), 108, "NVIDIA A100-SXM4-40GB"),
+        ((8, 6), 72, "NVIDIA A10G"),
+        ((8, 6), 82, "NVIDIA GeForce RTX 3090"),
+        SLICE,
+        ((10, 0), 148, "NVIDIA B200"),
+        ((12, 0), 168, "NVIDIA GeForce RTX 5090"),
+    ];
+    /// The block layouts; None: the 12-bit one.
+    const LAYOUTS: [Option<u32>; 5] = [Some(INT4_TAG), Some(INT5_TAG), Some(INT6_TAG), Some(INT4H_TAG), None];
+
+    /// What a pass is of (rows that decode, or a prompt's), and what the model says: whether it has experts, and whether its products of a few rows are the engine's on a GPU nobody measured
+    /// (`ModelDesc::few_rows_as_before`).
+    #[derive(Clone, Copy, Debug)]
+    struct Pass {
+        step: bool,
+        experts: bool,
+        before: bool,
+    }
+    const STEP: Pass = Pass { step: true, experts: false, before: false };
+    const PROMPT: Pass = Pass { step: false, ..STEP };
+    const EXPERTS: Pass = Pass { experts: true, ..STEP };
+    const BEFORE: Pass = Pass { before: true, ..STEP };
+
+    /// `way` by the rules alone, for a matrix of (rows, cols) in `layout`.
+    fn of((cc, sms, name): Gpu, layout: Option<u32>, (rows, cols): (usize, usize), m: usize, pass: Pass) -> Way {
+        let code = fold::gpu_code(cc, name);
+        let (known, blocks) = (skinny::measured(cc, sms), layout.is_some());
+        let (first, many) = (skinny::first_measured(cc, sms), dense_hopper::measured(cc, sms));
+        let few = |m: usize| {
+            let most = if known { skinny::MOST_ROWS } else { EXACT_ROWS };
+            m <= most && layout.is_some_and(|l| skinny::ours(l, (rows, cols), known, sms, pass.before && !first))
+        };
+        let route = |m: i64| fold::route(code, !blocks, rows as i64, cols as i64, m);
+        let unpacker = match layout {
+            None => fold::Unpacker::Twelve { hb4: 0, xmax: 4 },
+            Some(INT4_TAG) => fold::Unpacker::Int4,
+            Some(INT5_TAG) => fold::Unpacker::Int5,
+            Some(INT6_TAG) => fold::Unpacker::Int6,
+            Some(_) => fold::Unpacker::Int4H(16),
+        };
+        way(m, if pass.step { m } else { 0 }, |ask| {
+            Ok(match ask {
+                Ask::First => m <= skinny::FIRST_ROWS && blocks && first && skinny::first_shape(rows, cols),
+                Ask::Tile => pass.step && known && (EXACT_ROWS + 1..=skinny::TILE_ROWS).contains(&m) && few(1),
+                Ask::Step => pass.step && blocks && many && (EXACT_ROWS + 1..=dense_hopper::STEP_ROWS).contains(&m) && dense_hopper::step_shape(rows, cols),
+                Ask::Few => few(m),
+                Ask::Lags => skinny::lagging(rows, cols, m, sms),
+                Ask::Same => m <= if pass.experts || !(known || many) { EXACT_ROWS } else { skinny::TILE_ROWS },
+                Ask::Many => blocks && many && dense_hopper::enough(rows, cols, m),
+                Ask::Decoded => !(blocks && many) && m > 64 && super::super::decodes_by(m, !blocks, super::super::unpacks_from(code, unpacker), &route)?,
+            })
+        })
+        .expect("a rule")
+    }
+
+    /// Every number of rows of a pass has one kernel on a whole Hopper GPU, and which: for the largest matrices of a layer, for those whose work is worth a launch of many rows from 128 rows on, and for one too small for
+    /// Hopper's own at a few rows.
+    #[test]
+    fn a_product_of_any_number_of_rows_has_its_kernel_on_hopper() {
+        use Way::*;
+        const M: [usize; 13] = [1, 16, 17, 64, 65, 128, 255, 256, 512, 1024, 2048, 4096, 8192];
+        let row = |layout, shape, pass| M.map(|m| of(H100, layout, shape, m, pass));
+        for layout in &LAYOUTS[..4] {
+            for pass in [STEP, EXPERTS, BEFORE] {
+                assert_eq!(row(*layout, (30720, 3840), pass), [First, First, Step, Step, Many, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
+                assert_eq!(row(*layout, (3840, 4096), pass), [First, First, Step, Step, Library, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
+            }
+            // (a prompt's 17 to 64 rows have no kernel of their own there: the library's)
+            assert_eq!(row(*layout, (30720, 3840), PROMPT), [First, First, Library, Library, Many, Many, Many, Many, Many, Many, Many, Many, Many]);
+            let small = |few| [Library, Library, few, few, Library, Library, Library, Library, Library, Many, Many, Many, Many];
+            assert_eq!(row(*layout, (512, 4096), STEP), small(Sixteens));
+            assert_eq!(row(*layout, (512, 4096), EXPERTS), small(Library));
+            assert_eq!(row(*layout, (512, 4096), PROMPT), small(Library));
+        }
+    }
+
+    /// No other class of GPU takes a kernel of Hopper's, at any shape, layout or number of rows, and a slice of a Hopper GPU keeps the few-row products of a model that has them.
+    #[test]
+    fn no_other_gpu_takes_hoppers_products() {
+        for gpu in OTHERS {
+            for layout in LAYOUTS {
+                for shape in [(30720, 3840), (3840, 15360), (3840, 4096), (2048, 512), (512, 4096), (262_144, 2688)] {
+                    for m in (1..=70).chain([128, 255, 256, 512, 1024, 2048, 4096, 8192]) {
+                        for pass in [STEP, PROMPT, EXPERTS, BEFORE] {
+                            let w = of(gpu, layout, shape, m, pass);
+                            assert!(!matches!(w, Way::First | Way::Step | Way::Many), "{gpu:?}, {layout:?}, {shape:?}, {m} rows, {pass:?}: {w:?}");
+                        }
+                    }
+                }
+            }
+        }
+        for m in 1..=EXACT_ROWS {
+            assert_eq!(of(SLICE, Some(INT4_TAG), (30720, 3840), m, BEFORE), Way::Few, "{m}");
+            assert_eq!(of(H100, Some(INT4_TAG), (30720, 3840), m, BEFORE), Way::First, "{m}");
+        }
+    }
+
+    /// A head's rows past 16 are the library's at once on a GPU whose step has Hopper's own product, and nowhere else; 16 rows and fewer keep their tile.
+    #[test]
+    fn a_heads_rows_past_sixteen_are_at_once_where_a_steps_are_hoppers() {
+        for m in 1..=80 {
+            assert_eq!(head_at_once(m, true, true, false), (17..=64).contains(&m), "{m}");
+            assert!(!head_at_once(m, true, true, true) && !head_at_once(m, true, false, false) && !head_at_once(m, false, true, false), "{m}");
+        }
+    }
+}
