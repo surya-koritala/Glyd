@@ -429,9 +429,20 @@ mod tests {
         v.iter().map(|b| b & 1 == 1).collect()
     }
 
+    /// Whether `dir` is on a file system held in memory (tmpfs).
+    #[cfg(target_os = "linux")]
+    fn in_ram(dir: &Path) -> bool {
+        let name = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        // SAFETY: zeros are a value of this plain struct, and the call fills it for a name that ends in a zero byte.
+        let mut at: libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::statfs(name.as_ptr(), &mut at) }, 0);
+        at.f_type as i64 == libc::TMPFS_MAGIC as i64
+    }
+
     /// A load that read past the page cache ends: of a file in the cache the part a mapping serves from is still there, though nothing has touched it through the
     /// mapping, and the rest is let go; once the mapping is gone the next load's end lets go of all of it. (Beside the test's own program and not in the
-    /// system's folder for temporary files, which may be held in memory: such a file has no pages to let go, and the test would say nothing.)
+    /// system's folder for temporary files, which may be held in memory: such a file has no pages to let go, and the test would say nothing. Where the program itself
+    /// lies in memory, a build folder in /dev/shm, the test says so and ends.)
     #[cfg(target_os = "linux")]
     #[test]
     fn a_loads_end_leaves_the_pages_that_are_read_while_serving() {
@@ -440,6 +451,10 @@ mod tests {
         const PART: usize = 16 << 20;
         let d = std::env::current_exe().unwrap().with_file_name(format!("glyd-load-end-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
+        if in_ram(&d) {
+            println!("skipped: {} lies in memory (tmpfs), whose files have no pages to let go", d.display());
+            return std::fs::remove_dir_all(&d).unwrap();
+        }
         let path = d.join("w.safetensors");
         std::fs::write(&path, vec![7u8; 3 * PART]).unwrap();
         // (only pages the disk has are let go)

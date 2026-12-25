@@ -1590,6 +1590,7 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "lora.cu"  // LoRA adapters added at a product's output, a row's adapter each (after the helpers: block_sum)
 #include "gemma4.cu"   // Gemma 4's kernels (after qwen35.cu: they use its helpers)
 #include "attn.cu"     // the attention layer kind's, every family's (after gemma4.cu and qwen35.cu: they use their helpers)
+#include "prompt_attn.cu"  // the attention of a prompt's rows in tiles of keys copied ahead, every family's (after attn.cu: its arguments, scores and sinks)
 #include "glm.cu"  // GLM-5.3-Flash's kernels (after qwen35.cu and moe.cu: they use their helpers)
 #include "mla.cu"  // the latent attention layer kind's and the indexer's (after glm.cu and qwen35.cu: they use their helpers)
 #include "row_steps.cu"  // the small steps of a row and the kernels that run a list of them, every family's (after moe.cu and mla.cu: they use their helpers)
