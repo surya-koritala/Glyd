@@ -1,0 +1,1 @@
+- Prompts are read faster on a whole Hopper GPU (H100, H200) by models packed at four, five or six bits: the large matrix products of a prompt decode the weights as they multiply them. The last bits of a sum can differ from before, so a reply may be worded differently at a near tie; with `--exact-replies` nothing changes.

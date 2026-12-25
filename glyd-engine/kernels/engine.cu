@@ -1607,4 +1607,5 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "tp.cu"  // a model's layers across the GPUs of one machine: the gather of the slices of a product's rows
 #include "fold.cu"  // R17: the GPU library's kernels the engine runs from its own fatbin (gpu/glyd_gpu_kernels.h, the library's own source)
 #include "tile.cu"  // the same layouts' products for 17 to 64 rows, cut over all processors (after fold.cu: the library's layouts and its tensor-core instructions)
+#include "dense_hopper.cu"  // the product of a prompt's many rows on Hopper (after fold.cu: the library's wgmma, barriers and copies)
 #include "experts.cu"  // a layer's experts in one launch (after fold.cu: the library's steps, tensor-core instruction and activations)
