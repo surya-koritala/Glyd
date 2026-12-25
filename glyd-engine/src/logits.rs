@@ -2701,8 +2701,9 @@ pub fn ref_dspark(dir: &Path) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::ref
 }
 
 /// The block draft model of a checkpoint of its own in `drafter` on the CPU reference of the kinds (`RefDSpark::apart`), and the embedding and LM head of the model
-/// in `dir` it drafts for, as `ref_dspark` gives a head's.
-pub fn ref_drafter(dir: &Path, drafter: &Path) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::reference::mtp::RefDSpark)> {
+/// in `dir` it drafts for, as `ref_dspark` gives a head's: each matrix of the two as the lossy level `layout` holds it where one is given (`ref_head_at`).
+#[cfg(feature = "dev")]
+pub fn ref_drafter(dir: &Path, drafter: &Path, layout: Option<Layout>) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::reference::mtp::RefDSpark)> {
     use crate::runtime::reference::{model::described_source, mtp::RefDSpark};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
     let desc = described_from(&cfg, dir)?;
@@ -2710,14 +2711,22 @@ pub fn ref_drafter(dir: &Path, drafter: &Path) -> Result<(Vec<f32>, Vec<f32>, cr
     let d = crate::runtime::drafter::drafter_in(drafter, target)?;
     let (ck, own) = (io(glyd_gpu::safetensors::Checkpoint::open(dir))?, io(glyd_gpu::safetensors::Checkpoint::open(drafter))?);
     let src = described_source(&ck, &desc);
-    let t = |n: &str| src(n).map(|x| x.1).ok_or_else(|| Error(format!("the checkpoint has no tensor {n}")));
+    let (of, own_of) = match layout {
+        None => Default::default(),
+        Some(l) => (crate::pack::packed_layouts(dir, l)?, crate::dynamic::block::packed_at(drafter, &d, &desc, l)?),
+    };
+    let held = |n: &str, (shape, v): (Vec<usize>, Vec<f32>), at: &std::collections::BTreeMap<String, Layout>| match at.get(n) {
+        Some(&l) => as_held(&v, shape[0], *shape.get(1)?, l).map(|v| (shape, v)),
+        None => Some((shape, v)),
+    };
+    let t = |n: &str| src(n).and_then(|x| held(n, x, &of)).map(|x| x.1).ok_or_else(|| Error(format!("the checkpoint has no tensor {n}")));
     let (embed, head) = (t(&desc.embed)?, t(desc.head.as_deref().unwrap_or(&desc.embed))?);
     // (the drafter's tensors are the bf16 its file holds)
     let read = |n: &str| {
         let shape: Vec<usize> = own.get(n)?.1.shape.iter().map(|&x| x as usize).collect();
         let mut v = vec![0u16; shape.iter().product()];
         own.read_bf16(n, &mut v).ok()?;
-        Some((shape, v.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect::<Vec<f32>>()))
+        held(n, (shape, v.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect::<Vec<f32>>()), &own_of)
     };
     Ok((embed, head, RefDSpark::apart(&d, &read)?))
 }

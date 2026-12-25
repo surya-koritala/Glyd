@@ -1305,7 +1305,8 @@ fn check_on(
         bits_ok &= sampled_drafts(&mut drafted, staged.as_mut(), &[&short, &long], tokens)?;
     }
     if !blocks.is_empty() {
-        held_ok &= blocks_held(dir, &blocks, &fx, &bound, sim)?;
+        held_ok &=
+            blocks_held(dir, &blocks, &fx, &bound, sim, layout.filter(|l| matches!(l, super::Layout::Int6 | super::Layout::Int5 | super::Layout::Int4)))?;
         return Ok((bits_ok, held_ok));
     }
     let w = passes.first().map_or(0, |p| p.streams.len() / p.tokens.len().max(1));
@@ -1468,13 +1469,21 @@ fn first_apart(plain: &mut Dyn, drafted: &mut Dyn, prompt: &[u32]) -> Result<Opt
 /// are not simulated: `sim` says the figures alone, as logitscheck's third part); the figures on the reference's own choices said beside them, and the model's
 /// taps against the reference model's own of each sequence's tokens (`logits::ref_taps`: where the taps are) with the head on those.
 #[cfg(feature = "dev")]
-fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits::Fixture, bound: &crate::logits::Bound, sim: bool) -> Result<bool> {
+fn blocks_held(
+    dir: &std::path::Path,
+    blocks: &[BlockTrace],
+    fx: &crate::logits::Fixture,
+    bound: &crate::logits::Bound,
+    sim: bool,
+    lossy: Option<super::Layout>,
+) -> Result<bool> {
     use crate::logits::{compare, Bound, Fixture, Row};
     use crate::runtime::kinds::{Body, Ffn};
     // (a block draft model of its own checkpoint, `draftcheck`'s: the logits held are those of the model's head alone, `Drafted::base`)
     let own_dir = Some(dir.join(DRAFTER)).filter(|d| d.is_dir());
     let (embed, head, mut ds) = match &own_dir {
-        Some(x) => crate::logits::ref_drafter(dir, x)?,
+        // (at a lossy level its matrices are the ones the engine holds, decoded, as `check_on` has a head's)
+        Some(x) => crate::logits::ref_drafter(dir, x, lossy)?,
         None => crate::logits::ref_dspark(dir)?,
     };
     let form = ds.head.dspark.clone().ok_or_else(|| Error("a block head without its form".into()))?;
@@ -1519,6 +1528,8 @@ fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits:
         chosen: usize,
         candidates: usize,
         others: usize,
+        /// How far the farthest of `others` lies below the reference's last candidate, by the reference's logits.
+        below: f32,
         most: f32,
     }
     let mut pairs = PairsSeen::default();
@@ -1546,10 +1557,14 @@ fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits:
             let best = s.iter().fold(None, |b: Option<&(u32, f32)>, x| if b.is_none_or(|b| x.1 > b.1) { Some(x) } else { b });
             pairs.rows += 1;
             pairs.chosen += (best.map(|b| b.0) == Some(drafts[j])) as usize;
+            let last = r.logits[j].iter().zip(&r.base[j]).filter(|x| x.0.is_finite()).map(|x| *x.1).fold(f32::INFINITY, f32::min);
             for &(c, z) in s {
                 match r.logits[j].get(c as usize) {
                     Some(w) if w.is_finite() => pairs.most = pairs.most.max((z - w).abs()),
-                    _ => pairs.others += 1,
+                    _ => {
+                        (pairs.others, pairs.below) =
+                            (pairs.others + 1, pairs.below.max(last - r.base[j].get(c as usize).copied().unwrap_or(f32::NEG_INFINITY)))
+                    }
                 }
             }
             pairs.candidates += s.len();
@@ -1627,16 +1642,19 @@ fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits:
         taps.top1.0,
         taps.top1.1
     );
-    // (a score is a logit and a product of rank values: its difference is held to the logits' own largest, a product's beside it)
-    let pairs_ok = pairs.chosen == pairs.rows && pairs.others * 100 <= pairs.candidates && pairs.most <= 4.0 * v.max_dlogit.max(0.01);
+    // (a score is a logit and a product of rank values: its difference is held to the logits' own largest, a product's beside it. A candidate the reference does
+    // not have is one whose logit the two engines' difference can lift past the reference's last: twice it, the one's and the other's)
+    let pairs_ok = pairs.chosen == pairs.rows && pairs.below <= 2.0 * v.max_dlogit && pairs.most <= 4.0 * v.max_dlogit.max(0.01);
     if form.flash.as_ref().is_some_and(|f| f.pairs.is_some()) {
         println!(
-            "{} the choice among pairs on its own choices: {} rows, the token its best candidate's in {}; {} of {} candidates not the reference's, the largest difference of a score {:.4}",
+            "{} the choice among pairs on its own choices: {} rows, the token its best candidate's in {}; {} of {} candidates not the reference's, the farthest {:.4} below its last one (at most {:.4}), the largest difference of a score {:.4}",
             if pairs_ok && pairs.rows > 0 { "PASS" } else { "FAIL" },
             pairs.rows,
             pairs.chosen,
             pairs.others,
             pairs.candidates,
+            pairs.below,
+            2.0 * v.max_dlogit,
             pairs.most
         );
         return Ok(v.ok && pairs_ok && pairs.rows > 0);

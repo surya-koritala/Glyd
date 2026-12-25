@@ -350,6 +350,21 @@ pub(crate) fn planned_in(
     Ok(planned(&lower(&crate::runtime::drafter::drafter_in(dir, target)?, low)?, ctx, chunk, bits))
 }
 
+/// Each matrix of the drafter `x` in `dir` that a load packs at the lossy `level`, by its tensor's name (`load_part`): all its products' but those held as saved.
+#[cfg(feature = "dev")]
+pub(crate) fn packed_at(
+    dir: &std::path::Path,
+    x: &Drafter,
+    model: &crate::runtime::describe::Described,
+    level: super::Layout,
+) -> Result<std::collections::BTreeMap<String, super::Layout>> {
+    let h = lower(x, &super::lower::dense(model, Vec::new(), usize::MAX)?)?;
+    let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+    let rows_of = |n: &str| ck.get(n).map(|(_, t)| t.shape[0] as usize);
+    let packed = (0..h.mats.len()).filter(|&k| !super::held_as_saved(&h, k, &rows_of));
+    Ok(packed.flat_map(|k| h.mats[k].members.iter().map(|n| (n.clone(), level))).collect())
+}
+
 /// A block drafter's kernels, and the room its choice among pairs takes: each guessing row's `TOPK` largest logits and their tokens, and its candidates' scores.
 pub(super) struct BlockRun {
     pub kern: KernBlockDraft,
