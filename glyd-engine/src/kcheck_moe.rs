@@ -24,6 +24,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod odd;
+mod reading;
 
 struct Rng(u64);
 
@@ -1297,6 +1298,7 @@ pub fn run(a: &Args) -> Result<bool> {
         }
         odd::sums(&dev, &lib, &mut tally)?;
         odd::picks(&dev, &mut tally)?;
+        reading::check(&dev, &mut tally)?;
         for c in cases().iter().filter(|c| want.is_empty() || want.contains(&c.name)) {
             // (each block layout, then the experts held lossless; not in the row layout; the FP4 layouts of an MX FP4 checkpoint for the situ case, Kimi-K3's)
             for f in FMTS.iter().chain((!c.rows).then_some(&LOSSLESS)).chain(if c.name.starts_with("situ") { vec![&FP4, &FP4R] } else { Vec::new() }) {

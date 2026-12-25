@@ -1,0 +1,1 @@
+- In the layers whose indexer picks the tokens each row reads (Qwen 4 and Qwen3.8-Flash-Next), a prompt's rows and the rows that decode read those tokens on the GPU's tensor cores, for any model of that kind with up to 16 query heads to a key-value head. The scores and sums are added in another order, so a reply may differ from the last release's in its last bits.
