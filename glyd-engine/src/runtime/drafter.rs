@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const CLASSES: [&str; 3] = ["DFlashDraftModel", "DFlash2DraftModel", "MuseGlimmerAssistantModel"];
 
 /// The type of a DFlash drafter whose config says neither its vocabulary (it holds no table of one: the model's, as its readers take it) nor that a row of the
-/// block reads the rows after it, which every layer's does.
+/// block reads the rows after it, which every layer's does. Transformers has its class (`modeling_muse_glimmer_assistant.py`).
 const ASSISTANT: &str = "muse_glimmer_assistant";
 
 /// The model a drafter drafts for, as far as its description turns on it.
@@ -200,6 +200,10 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
         let Body::Mixer(Mixer::Attention(a)) = &mut b.body else { return err(format!("{what}: its layer {l} has no attention")) };
         a.v_scale = v_scale;
         a.two_sided = a.window.is_some() && !causal.contains(&l);
+        if assistant && a.two_sided {
+            // (its class counts a key as far back as the window is wide as within it: transformers' `sliding_window_bidirectional_overlay`)
+            a.window = a.window.map(|w| w + 1);
+        }
     }
     let eps = d.desc.final_norm.eps;
     let mut shapes = std::mem::take(&mut d.shapes);
@@ -415,6 +419,26 @@ mod tests {
         assert_close(&got.base.concat(), &f.f32s("output"), HF_TOL, "the logits");
     }
 
+    /// A drafter of a type of its own is what its release's class makes of the same weights, context and tokens, as its generator drives it: a block after 12
+    /// positions, then one after 15, both past the window of 8, whose edge the test then finds.
+    #[test]
+    fn a_block_of_its_own_type_is_its_classes() {
+        let (f, mut r, context, embed, head) = recorded("muse_glimmer_assistant");
+        let mut run = |c: &[Vec<f32>], last: u32| r.draft(c, last, &embed, &head).unwrap_or_else(|e| panic!("{}", e.msg));
+        let first = run(&context[..f.usize("first_context")], f.usize("first_anchor") as u32);
+        assert_close(&first.base.concat(), &f.f32s("first_output"), HF_TOL, "the first block's logits");
+        let got = run(&context, f.usize("anchor") as u32);
+        assert_eq!((got.tokens.clone(), got.tokens.len()), (tokens(&f), 5));
+        assert_close(&got.base.concat(), &f.f32s("output"), HF_TOL, "the second block's logits");
+        // (the block's first row, at position 15, reads the context from position 7 on, and no row from position 6)
+        let mut moved = |at: usize| {
+            let mut c = context.clone();
+            c[at] = vec![0.5; 96];
+            run(&c, f.usize("anchor") as u32).base != got.base
+        };
+        assert_eq!((moved(6), moved(7)), (false, true));
+    }
+
     /// What the recorded blocks turn on, each taken away: the test above would see it.
     #[test]
     fn each_part_of_a_block_moves_its_logits() {
@@ -525,7 +549,7 @@ mod tests {
         assert_eq!((f.conv, f.pairs, f.causal.len(), f.fill), (None, None, 0, true));
         for b in d.head.blocks.iter().step_by(2) {
             let Body::Mixer(Mixer::Attention(a)) = &b.body else { panic!("{:?}", b.body) };
-            assert_eq!((a.window, a.two_sided), (Some(2048), true));
+            assert_eq!((a.window, a.two_sided), (Some(2049), true));
         }
         // (the release's file in bf16, but its header)
         assert_eq!(2 * d.shapes.values().map(|s| s.iter().product::<usize>()).sum::<usize>(), 5_111_976_608 - 6_304);

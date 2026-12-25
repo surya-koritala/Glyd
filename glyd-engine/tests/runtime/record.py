@@ -664,6 +664,48 @@ def dflash(case, what, dflash_config, **keys):
     write(case, what, "Qwen3's layers with vLLM's qwen3_dflash.py and qwen3_dflash2.py", d, specs, logits, extra | {"tokens_drafted": tokens})
 
 
+def muse_glimmer_assistant():
+    """A block drafter by the class its release is made for (transformers' MuseGlimmerAssistantModel), its cache driven as its candidate generator drives it: a first
+    block on a context longer than the window, then a second one after 3 more positions, whose logits are the ones written."""
+    from transformers.cache_utils import DFlashCache
+    from transformers.models.muse_glimmer_assistant import modeling_muse_glimmer_assistant as M
+    from transformers.models.muse_glimmer_assistant.configuration_muse_glimmer_assistant import MuseGlimmerAssistantConfig
+
+    config = dict(architectures=["MuseGlimmerAssistantModel"], model_type="muse_glimmer_assistant", hidden_size=32, intermediate_size=48, num_hidden_layers=2,
+                  num_attention_heads=4, num_key_value_heads=2, head_dim=8, rms_norm_eps=1e-5, hidden_act="silu", max_position_embeddings=4096,
+                  rope_parameters={"rope_type": "default", "rope_theta": 500000.0}, sliding_window=8, layer_types=["sliding_attention"] * 2, block_size=6,
+                  mask_token_id=60, target_layer_ids=[0, 2, 5])
+    c = MuseGlimmerAssistantConfig(**{k: v for k, v in config.items() if k not in ("architectures", "model_type")})
+    c._attn_implementation = "eager"
+    m = M.MuseGlimmerAssistantModel(c).float().eval()
+    specs = fill_module(m)
+    d, block, vocab, first, ctx_len, targets, anchor = c.hidden_size, c.block_size, 61, 12, 15, len(c.target_layer_ids), 7
+
+    def tensor(name, *shape, lo=None, hi=None):
+        a, b = ranges(name, list(shape)) if lo is None else (lo, hi)
+        specs[name] = {"shape": list(shape), "lo": a, "hi": b}
+        return torch.from_numpy(fill(name, math.prod(shape), a, b)).view(*shape)
+
+    embed, head = tensor("embed", vocab, d), tensor("head", vocab, d, lo=-1.0, hi=1.0)
+    states = torch.from_numpy(fill("context", ctx_len * targets * d, -1.0, 1.0)).view(1, ctx_len, targets * d)
+    cache = DFlashCache(config=c)
+    cache.activate_past_recording()
+
+    def run(at, to, last):
+        cache.set_previous_accepted_tokens(to - at)
+        x = embed[torch.tensor([last] + [c.mask_token_id] * (block - 1))][None]
+        h = m(noise_embeds=x, context_hidden_states=states[:, at:to], position_ids=torch.arange(at, to + block)[None], attention_mask=torch.ones(1, to + block), past_key_values=cache)
+        return (h.last_hidden_state[0, 1:] @ head.T)
+
+    alone = run(0, first, 5)
+    cache.crop(-block)
+    logits = run(first, ctx_len, anchor)
+    write("muse_glimmer_assistant", "a DFlash drafter by its release's own class at reduced widths: a block of 6, a window of 8 on either side, 15 positions of context in two passes",
+          "transformers' modeling_muse_glimmer_assistant.py", d, specs, logits,
+          {"config": config, "context": ctx_len, "anchor": anchor, "tokens_drafted": logits.argmax(-1).tolist(), "first_context": first, "first_anchor": 5,
+           "first_output": [float(v) for v in alone.reshape(-1)]})
+
+
 def dflash_layers():
     """Each layer's window and causality as vLLM's rule reads them from the forms the releases' configs have: no tensors, the configs and the answers."""
     from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
@@ -692,6 +734,7 @@ def dflash_layers():
 
 CASES = {
     "dflash_layers": dflash_layers,
+    "muse_glimmer_assistant": muse_glimmer_assistant,
     "dflash2": lambda: dflash(
         "dflash2", "a DFlash2 drafter at reduced widths: a block of 6 filled in, no layer causal, a window of 8, convolutions of 2 taps, 5 candidates of rank 4",
         dict(block_size=6, mask_token_id=60, target_layer_ids=[0, 2, 5], conv_kernel_size=2, conv_group_size=8, selector_rank=4, selector_top_k=5),
