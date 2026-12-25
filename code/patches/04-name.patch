@@ -238,6 +238,40 @@ index a52e3368..e52d24a9 100644
          ]
  
    if (options.cost) lines.push(...(lines.length > 0 ? [""] : []), ...renderCost(stats))
+diff --git a/packages/cli/src/index.ts b/packages/cli/src/index.ts
+index 9540c755..f950a8f9 100755
+--- a/packages/cli/src/index.ts
++++ b/packages/cli/src/index.ts
+@@ -3,6 +3,7 @@
+ import { ensurePluginRuntime } from "@opencode/plugin/runtime"
+ import { NodeRuntime, NodeServices } from "@effect/platform-node"
+ import { Cause, Effect } from "effect"
++import { CliOutput } from "effect/cli"
+ import { defaultTeardown, getErrorReported } from "effect/Runtime"
+ import { Commands } from "./commands/commands"
+ import { Runtime } from "./framework/runtime"
+@@ -19,6 +20,8 @@ import { Heap } from "./heap"
+ import { CpuProfile } from "./cpu-profile"
+ import { ShutdownDeadline } from "./shutdown-deadline"
+ 
++declare const GLYD_CODE_VERSION: string
++
+ // Keep requests to the local service off any proxy. Bun reads lowercase `no_proxy` alone whenever it is set, so both
+ // spellings get the same merged list.
+ const noProxy = [
+@@ -171,6 +174,12 @@ Effect.gen(function* () {
+       channel: OPENCODE_CHANNEL,
+     }),
+   ),
++  Effect.provide(
++    CliOutput.layer({
++      ...CliOutput.defaultFormatter(),
++      formatVersion: (_name, version) => `Glyd Code ${GLYD_CODE_VERSION}\nBased on OpenCode ${version} (MIT), not affiliated`,
++    }),
++  ),
+   Effect.provide(NodeServices.layer),
+   Effect.scoped,
+   // runMain's default reporter logs the fatal cause to stdout. Write it to stderr instead: the
 diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
 index 5ff0465a..8a66044d 100644
 --- a/packages/cli/src/server-process.ts
@@ -1365,10 +1399,10 @@ index 0bf3bf4a..aa1cecda 100644
    setBody(stack)
    if (url.toString().length <= MAX_URL_LENGTH) return url
 diff --git a/packages/tui/src/component/logo.tsx b/packages/tui/src/component/logo.tsx
-index db9df11f..d7e20b17 100644
+index db9df11f..e6fabf55 100644
 --- a/packages/tui/src/component/logo.tsx
 +++ b/packages/tui/src/component/logo.tsx
-@@ -1,79 +1,71 @@
+@@ -1,79 +1,75 @@
 -import { RGBA, TextAttributes } from "@opentui/core"
 -import { For, type JSX } from "solid-js"
 +import { CliRenderEvents, RGBA, TextAttributes } from "@opentui/core"
@@ -1380,6 +1414,26 @@ index db9df11f..d7e20b17 100644
 -import { go, logo } from "../logo"
 +import { useTheme, useThemes } from "../context/theme"
 +import { code, few, glyd, icon, lines, paints, small, whole, type Art, type Paint } from "../glyd-logo"
++
++function Drawn(props: { art: Art; paint: Paint; ground: RGBA; soft: boolean }) {
++  return (
++    <box flexDirection="column" flexShrink={0}>
++      <For each={lines(props.art, props.paint, props.ground, props.soft)}>
++        {(runs) => (
++          <box flexDirection="row">
++            <For each={runs}>
++              {(run) => (
++                <text fg={run.fg} bg={run.bg} selectable={false}>
++                  {run.text}
++                </text>
++              )}
++            </For>
++          </box>
++        )}
++      </For>
++    </box>
++  )
++}
  
  export function Logo() {
    const theme = useTheme()
@@ -1442,24 +1496,7 @@ index db9df11f..d7e20b17 100644
 +    if (height >= 24 && width >= 78) return { art: small, paint: paint().mark }
 +    return undefined
    }
-+  const draw = (art: Art, paint: Paint) => (
-+    <box flexDirection="column" flexShrink={0}>
-+      <For each={lines(art, paint, ground(), soft())}>
-+        {(runs) => (
-+          <box flexDirection="row">
-+            <For each={runs}>
-+              {(run) => (
-+                <text fg={run.fg} bg={run.bg} selectable={false}>
-+                  {run.text}
-+                </text>
-+              )}
-+            </For>
-+          </box>
-+        )}
-+      </For>
-+    </box>
-+  )
- 
+-
    return (
 -    <box>
 -      {dimensions().height < 12 ? null : dimensions().width < 22 ? (
@@ -1501,9 +1538,11 @@ index db9df11f..d7e20b17 100644
 +        }
 +      >
 +        <box flexDirection="row" alignItems="center" gap={4}>
-+          <Show when={mark()}>{(one) => draw(one().art, one().paint)}</Show>
-+          {draw(glyd, { ink: paint().glyd, fill: paint().glyd })}
-+          {draw(code, { ink: paint().code, fill: paint().code })}
++          <Show when={mark()}>
++            {(one) => <Drawn art={one().art} paint={one().paint} ground={ground()} soft={soft()} />}
++          </Show>
++          <Drawn art={glyd} paint={{ ink: paint().glyd, fill: paint().glyd }} ground={ground()} soft={soft()} />
++          <Drawn art={code} paint={{ ink: paint().code, fill: paint().code }} ground={ground()} soft={soft()} />
 +        </box>
 +      </Show>
 +    </Show>
@@ -1679,7 +1718,7 @@ index 123b224f..7b39a7ec 100644
    const commandHeight = wide ? 1 : Math.ceil(stringWidth(command) / width)
  
 diff --git a/packages/tui/src/routes/home.tsx b/packages/tui/src/routes/home.tsx
-index ddba5555..d4491562 100644
+index ddba5555..4bd50f6c 100644
 --- a/packages/tui/src/routes/home.tsx
 +++ b/packages/tui/src/routes/home.tsx
 @@ -32,6 +32,7 @@ export function Home() {
@@ -1690,13 +1729,17 @@ index ddba5555..d4491562 100644
    const [logoWidth, setLogoWidth] = createSignal(0)
    // Global MCP elicitations can arrive without a session route, so keep them reachable from Home.
    const currentLocation = () => route.location ?? data.location.default()
-@@ -106,6 +107,11 @@ export function Home() {
+@@ -106,6 +107,15 @@ export function Home() {
          </box>
          <box flexGrow={1} minHeight={0} />
        </box>
-+      <Show when={dimensions().height >= 16}>
-+        <box width="100%" flexShrink={0} alignItems="center" paddingLeft={2} paddingRight={2}>
-+          <text fg={theme.text.muted}>Based on OpenCode (MIT). Not made by or affiliated with the OpenCode team.</text>
++      <Show when={dimensions().height >= 13 && dimensions().width >= 41}>
++        <box width="100%" flexShrink={0} alignItems="center">
++          <text fg={theme.text.muted}>
++            {dimensions().width >= 77
++              ? "Based on OpenCode (MIT). Not made by or affiliated with the OpenCode team."
++              : "Based on OpenCode (MIT), not affiliated"}
++          </text>
 +        </box>
 +      </Show>
        <box width="100%" flexShrink={0}>

@@ -3,12 +3,13 @@
 //   code/test.sh PROGRAM runs this in a container that has no network, whose name server is this script.
 //
 // The stand-in has the program read a Python, a Rust and a Go file, change one, run a command and show code of all three; then the program is left alone
-// for a while. It fails when a name is asked for or a web address is called, when the task is not done, when one of the three languages comes without
+// for a while. It fails when a name is asked for, when a packet leaves for any other computer (a call to a bare address too), when the task is not done, when one of the three languages comes without
 // colour (their grammars were once fetched), and when a file lies outside Glyd Code's own folders.
 import { createSocket } from "node:dgram"
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises"
-import { createServer } from "node:net"
+import { connect, createServer } from "node:net"
 import path from "node:path"
+import { watch } from "./packets"
 
 const [program, wait = "40"] = process.argv.slice(2)
 if (!program) throw new Error("usage: bun offline.ts PROGRAM [SECONDS]")
@@ -42,6 +43,24 @@ for (const port of [80, 443])
       socket.destroy()
     })
   }).listen(port, "0.0.0.0")
+
+// calls to bare addresses, which ask for no name; first three of our own, to know that they are seen
+const packets = new Set<string>()
+watch((packet) => packets.add(packet))
+const planted = ["tcp 203.0.113.9:8443", "udp 203.0.113.9:4433", "tcp [2001:db8:0:0:0:0:0:9]:8443"]
+const call4 = connect(8443, "203.0.113.9").on("error", () => {})
+const call6 = connect(8443, "2001:db8::9").on("error", () => {})
+const datagram = createSocket("udp4")
+datagram.send("x", 4433, "203.0.113.9")
+await Bun.sleep(1000)
+call4.destroy()
+call6.destroy()
+datagram.close()
+for (const one of planted)
+  if (!packets.delete(one)) {
+    console.error(`offline: this test does not see a call to ${one}, so it can say nothing about calls out`)
+    process.exit(2)
+  }
 
 const home = "/tmp/home"
 const project = "/tmp/project"
@@ -141,6 +160,7 @@ for (const [language, keyword] of [["Python", "def"], ["Rust", "fn"], ["Go", "fu
 
 const files = (await readdir(home, { recursive: true, withFileTypes: true })).filter((one) => one.isFile()).map((one) => path.relative(home, path.join(one.parentPath, one.name)))
 for (const file of files) if (!/^\.(cache|config|local\/share|local\/state)\/glyd\/code\//.test(file)) faults.push(`a file outside its own folders: ${file}`)
+for (const one of packets) if (!planted.includes(one)) faults.push(`it called ${one}`)
 for (const one of new Set(calls)) faults.push(`it asked for ${one}`)
 await writeFile("/tmp/out/screen.raw", screen).catch(() => {})
 await writeFile("/tmp/out/tools.json", JSON.stringify(tools, null, 1)).catch(() => {})

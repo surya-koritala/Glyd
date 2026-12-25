@@ -7,6 +7,9 @@ ${} updates arrived on something this session watches through OpenCode Console.
 . On macOS restore the OpenCode window if it is minimized or hidden. Th
 Artifacts are off for this OpenCode Console workspace
 Ask OpenCode to use
+Based on OpenCode
+Based on OpenCode ${} (MIT), not affiliated
+Based on OpenCode (MIT), not affiliated
 Based on OpenCode (MIT). Not made by or affiliated with the OpenCode team.
 Client[OpenCode client]
 Could not check for OpenCode updates
