@@ -1398,6 +1398,8 @@ pub(crate) struct HeadRoom {
     few: usize,
     vocab: usize,
     steps: StepRoom,
+    /// The query heads and their width that the parts kernel's sums are made for: the head's where they are more than the model's, whose rows' attention takes the same room (`heads_beside`).
+    parts: (usize, usize),
     /// The most rows of a step with guesses (`guess_rows`).
     most: usize,
     /// The bytes of a guessing row besides those, and the most guesses for a sequence that places are planned for.
@@ -1417,6 +1419,7 @@ impl HeadRoom {
             few: width(false),
             vocab: head.vocab,
             steps: StepRoom::of(model, chunk),
+            parts: super::heads_beside(model, Some(head)),
             most: guess_rows(model),
             // (the slot and the position: `follow::Follows`)
             row: if blocks { super::block::row_bytes(head) } else { 8 },
@@ -1450,7 +1453,8 @@ impl HeadRoom {
         let guesses = Guesses::ByHead { most: usize::MAX, beside };
         let (rows, counted) = (step_rows(users, Some(guesses)).min(HEAD_ROWS), step_rows(users, Some(self.steps.guesses)));
         let of = |rows: usize| self.steps.rows_bytes(rows, self.steps.splits(ctx), false);
-        self.chunk + ((self.few * 2 + self.row) * rows) as u64 + StepRoom::logits(self.vocab, rows) as u64 + of(rows).saturating_sub(of(counted))
+        let wider = StepRoom::parts(self.parts, rows).saturating_sub(StepRoom::parts(self.steps.heads, rows));
+        self.chunk + ((self.few * 2 + self.row) * rows + wider) as u64 + StepRoom::logits(self.vocab, rows) as u64 + of(rows).saturating_sub(of(counted))
     }
 }
 
@@ -2001,7 +2005,9 @@ impl Dyn {
     /// prompt lookup guesses: the checks hold the one to the other. (Not of a model with recurrent states, whose copies are among them: they are of the sequences' bytes.)
     #[cfg(feature = "dev")]
     pub(crate) fn step_room(&self, users: usize) -> [(u64, u64); 2] {
-        let (d, pages) = (StepRoom::of(&self.big.d, self.chunk), self.lossless.is_some());
+        let (own, pages) = (StepRoom::of(&self.big.d, self.chunk), self.lossless.is_some());
+        // (the partial sums hold a draft head's rows too: `HeadRoom` counts what its heads take more)
+        let d = StepRoom { heads: super::heads_beside(&self.big.d, self.draft.as_ref().map(|x| &x.p.d)), ..own };
         let decode = self.ldec.as_ref().map_or(0, |l| l.bytes()) + self.lossless.as_ref().map_or(0, |l| l.decode_bytes());
         let rows = self.big.logits.bytes() + self.part.bytes + decode + self.procg.as_ref().map_or(0, crate::kern::ProcGpu::bytes);
         let held = crate::conv::Gen::held(self).map_or(0, |h| h.weights + h.kv + h.state);

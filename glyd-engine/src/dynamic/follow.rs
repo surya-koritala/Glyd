@@ -103,6 +103,9 @@ pub(super) struct Follows {
     now: std::cell::Cell<Option<Brief>>,
     /// Whether the guesses after the first go on from the wrong rows: a check's planted fault (`Dyn::head_astray`).
     pub(super) astray: std::cell::Cell<bool>,
+    /// The sequences whose blocks a block drafter's pass is cut for, however many ask: a check's, which holds blocks of one length to each other (`Dyn::head_blocks_for`). 0: those that ask.
+    #[cfg(feature = "dev")]
+    pub(super) blocks_for: std::cell::Cell<usize>,
     /// The slots, then the positions, of the rows a brief pass is asked a guess at; of a block drafter's rows, their last keys' positions too.
     pub(super) asked: Buf,
     /// The GPU's waits for the host around the head's passes, for measures: from a step's samples read to the head's first pass queued, and from its last guesses read to the next step queued. Each
@@ -290,6 +293,8 @@ impl Dyn {
             last_keys: keys,
             now: Default::default(),
             astray: Default::default(),
+            #[cfg(feature = "dev")]
+            blocks_for: Default::default(),
             asked: Buf::zeroed(12 * rows)?,
             waits: Default::default(),
         });
@@ -332,9 +337,19 @@ impl Dyn {
         }
     }
 
-    /// The draft head's keys and values of the first `n` positions of the sequence in `slot`, a position after the other: the bytes its later passes read.
+    /// A block drafter's blocks as long as in a pass of `seqs` sequences, whoever asks: how many guesses each then has. A block's rows read each other, so that one of fewer rows may guess otherwise.
     #[cfg(feature = "dev")]
-    pub(crate) fn head_kv(&self, slot: usize, n: usize) -> Result<Vec<Vec<u8>>> {
+    pub(crate) fn head_blocks_for(&self, seqs: usize) -> usize {
+        let tables = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
+        let (Some(f), Some(dr)) = (&self.follows, &self.draft) else { return 0 };
+        f.blocks_for.set(seqs);
+        super::block::rows_each(&dr.p.d, seqs, tables).saturating_sub(super::block::front(&dr.p.d).map_or(0, |b| b.2))
+    }
+
+    /// The draft head's keys and values of the first `n` positions of the sequence in `slot`, a position after the other. `later`: only what a pass after them can still read, so of a layer with a
+    /// window its last positions alone; the blocks of those before may be another sequence's by then.
+    #[cfg(feature = "dev")]
+    pub(crate) fn head_kv(&self, slot: usize, n: usize, later: bool) -> Result<Vec<Vec<u8>>> {
         use super::pages::BLOCK;
         let Some(dr) = &self.draft else { return err("the keys of a draft head of an engine without one") };
         self.dev.sync()?;
@@ -344,7 +359,8 @@ impl Dyn {
             let ratio = ring.ratio.max(1);
             let blocks = self.block_table(slot, first + r, (n / ratio).div_ceil(BLOCK))?;
             let (at, row) = (self.ring_off[first + r], ring.nk * ring.d * 2);
-            for (p, out) in out.iter_mut().skip(ratio - 1).step_by(ratio).enumerate() {
+            let gone = |p: usize| later && ![0, usize::MAX].contains(&ring.window) && (p + 1) * ratio + ring.window <= n;
+            for (p, out) in out.iter_mut().skip(ratio - 1).step_by(ratio).enumerate().filter(|x| !gone(x.0)) {
                 let place = blocks[p / BLOCK] as usize * BLOCK + p % BLOCK;
                 self.kc.read_onto(at.0 as usize + place * row, row, out)?;
                 if ring.values {
@@ -519,6 +535,8 @@ impl Dyn {
         let mut want = Vec::with_capacity(seqs.len());
         let tables = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
         let asking = seqs.iter().filter(|q| q.guesses > 0 && !q.next.is_empty()).count();
+        #[cfg(feature = "dev")]
+        let asking = asking.max(self.follows.as_ref().map_or(0, |f| f.blocks_for.get()));
         // (a block drafter: the rows of each block of the pass, and how many of them guess)
         let block = self.draft.as_ref().and_then(|dr| Some((super::block::rows_each(&dr.p.d, asking, tables), super::block::front(&dr.p.d)?.2)));
         for q in seqs {

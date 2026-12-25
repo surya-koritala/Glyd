@@ -14,14 +14,15 @@ const STEPS: usize = 12;
 /// guesses are to be the same, token for token, at the first place and at the later ones, which go on from the state the pass before left. Then once more with that state taken from a wrong
 /// row (`Dyn::head_astray`): the first guesses are to be the same all the same, and some of the later ones others, or the check could not see such a fault. How many failed.
 ///
-/// A block draft model makes `most` guesses, all in one pass of the sequences' blocks: the planted fault has each block read the context of another sequence, which is to show at any place.
+/// A block draft model makes as many guesses as a block has where a pass holds one for each of the sequences, `most` at most, all in that one pass: the planted fault has each block read the context of another sequence, which is to show at any place.
 pub(super) fn guesses_as_alone(case: &str, dir: &Path, o: &DynOpts, most: usize) -> Result<usize> {
     let blocks = super::BLOCK_CASES.contains(&case);
-    let k = if blocks { most } else { crate::plan::HEAD_GUESSES };
-    let mut e = load_drafting_dyn(case, dir, &DynOpts { ctx: 256, chunk: 64, ..*o }, k)?;
+    let mut e = load_drafting_dyn(case, dir, &DynOpts { ctx: 256, chunk: 64, ..*o }, if blocks { most } else { crate::plan::HEAD_GUESSES })?;
     if e.serve_rows(SEQS)?.is_none_or(|n| n < SEQS) {
         return err(format!("{case}: no scheduler's step for {SEQS} sequences"));
     }
+    // (each sequence's block by itself as long as beside the others: its rows read each other)
+    let k = if blocks { most.min(e.head_blocks_for(SEQS)) } else { crate::plan::HEAD_GUESSES };
     let vocab = e.desc().vocab;
     let token = |a: usize, b: usize, c: usize| ((a * 7919 + b * 104_729 + c * 1_299_709) % (vocab - 3) + 3) as u32;
     let slots: Vec<[i32; 1]> = (0..SEQS as i32).map(|s| [s]).collect();
