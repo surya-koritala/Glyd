@@ -62,6 +62,30 @@ opened by Glyd's own reconstruction (`src/reflate/`), and this copy is
 here to read what v0.12.0 to v0.13.3 wrote (`GLYDGZIP`, `GLYDDEFL`,
 `GLYDDEF2`) and to open the bases their deltas were made against.
 
+## private-fs
+
+`private-fs/` is [orielhaim/private-fs](https://github.com/orielhaim/private-fs) 0.1.0 (MIT OR Apache-2.0, see
+`private-fs/LICENSE-MIT`, "Copyright (c) 2026 private-fs contributors", and `private-fs/LICENSE-APACHE`), the library Starlings
+keeps its keys, invitations and state with: files and directories that only their owner can open, replaced whole. It is
+built as the package `starlings-private-fs`, used under the name `private_fs`.
+
+The licence files, `README.md`, `SECURITY.md` and the sources are upstream's as crates.io ships them (commit
+`3c9a9811c6f1b133ed34e094d1a401fb22f888f0`); its benchmarks are left out. Upstream has no NOTICE file in that package. 0.2.2, the
+newest version when this copy was made (2026-12-25), names a new file the same way and needs the same change.
+
+The change from upstream, on Linux alone:
+
+- `unix.rs`, `link_temp`: a file is written unnamed and named once it is whole. Upstream names it with `linkat` and
+  `AT_EMPTY_PATH`, which some kernels (6.8 is one) let only a process with `CAP_DAC_READ_SEARCH` do: an ordinary user could save
+  nothing there. Where the kernel refuses it, the same file is named through `/proc/self/fd`, as linkat(2) says. Upstream's checks
+  of the name and of what it holds run after either way. Where `/proc` is not mounted, or is not procfs, saving is refused
+  with an error that says so (`LINK_THROUGH_PROC`, `error.rs`): no file with a name stands in for the unnamed one.
+- `atomic/tests.rs`: the module `old_kernel`, tests of the above that need no such kernel; and one upstream test makes its own
+  second link through `/proc`, so that it runs as an ordinary user on such a kernel too.
+
+A new version of the library is taken by comparing it with this copy, and this copy goes when upstream saves an ordinary user's files on
+such a kernel by itself.
+
 ## silesia/
 
 Test data, not code, read by the tests of `src/rezstd/` alone. `silesia/moz35k.raw` is 34,972 bytes at offset 156,114 of

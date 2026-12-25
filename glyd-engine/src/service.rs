@@ -191,7 +191,7 @@ pub(crate) fn random_hex(bytes: usize) -> String {
 }
 
 /// The account's secret, made (mode 0600) where there is none yet.
-fn ensure_secret() -> Result<String, String> {
+pub(crate) fn ensure_secret() -> Result<String, String> {
     let path = secret_path();
     if let Some(s) = read_secret() {
         return Ok(s);
@@ -420,7 +420,7 @@ fn challenge_of(query: &str) -> Option<&str> {
 /// address the connection reached and the port, so that a server's proof never passes for the service's (`proof`) nor the other way round, and a proof
 /// the real server gave on another address or port (to a program that holds the dialled one and passed the challenge on) is not the one asked for.
 #[cfg(test)]
-fn serve_proof_of(secret: &str, local: std::net::IpAddr, port: u16, challenge: &str) -> String {
+pub(crate) fn serve_proof_of(secret: &str, local: std::net::IpAddr, port: u16, challenge: &str) -> String {
     proof_of(Role::Serve, secret, local, port, challenge)
 }
 
@@ -465,7 +465,7 @@ pub const ANSWER_MOST: usize = 64 << 20;
 /// An answer read from `s` before `until` (the whole answer, not each read: a listener that sends one byte at a time is cut at the deadline), of at most
 /// `most` bytes in all: (status, body, whether the connection may carry another request: the answer said `Connection: keep-alive` and a length, and the
 /// body of that length is read, nothing past it). Err in words.
-fn read_answer(s: &mut TcpStream, until: Instant, most: usize) -> Result<(u16, String, bool), String> {
+pub(crate) fn read_answer(s: &mut TcpStream, until: Instant, most: usize) -> Result<(u16, String, bool), String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     // (where the head ends, the body's length, and whether the connection is kept)
@@ -1185,7 +1185,7 @@ struct Child {
 }
 
 /// Asks a child to end (SIGTERM: a model's server drains and exits); false where it cannot be asked (Windows: it is killed).
-fn ask_to_end(child: &std::process::Child) -> bool {
+pub(crate) fn ask_to_end(child: &std::process::Child) -> bool {
     #[cfg(unix)]
     {
         extern "C" {
@@ -2945,7 +2945,7 @@ fn client_left(s: &mut Stream) -> bool {
 }
 
 /// The name a downloaded model is listed by (`/v1/models`, `/api/tags`): its manifest name, with its level where it is not penguin, else its repo.
-fn local_id(l: &models::Local) -> String {
+pub(crate) fn local_id(l: &models::Local) -> String {
     l.name.clone().map(|n| if l.level == "penguin" { n } else { format!("{n}:{}", l.level) }).unwrap_or_else(|| l.repo.clone())
 }
 
@@ -4466,7 +4466,7 @@ fn serve_with(
 // ---- the commands ----------------------------------------------------------------------------------------------------------------------------------------------
 
 /// The port the service commands look at: --port, else GLYD_SERVICE_PORT, else the config file's (`[global]`'s `port`, which the service starts on), else the default.
-fn port_of(a: &Args) -> Result<u16, String> {
+pub(crate) fn port_of(a: &Args) -> Result<u16, String> {
     let env = |k: &str| std::env::var(k).ok();
     match a.flag("port") {
         Some(p) => p.parse().map_err(|_| format!("--port {p}: not a port")),

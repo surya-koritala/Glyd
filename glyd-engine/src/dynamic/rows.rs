@@ -7,7 +7,7 @@
 //! the mean-pooled indexer, the n-gram embedding), each row through its own tables and states (`RowTabs::states`). A step of nothing but such rows replays a CUDA graph of its rows
 //! padded to a ladder of sizes (`rows_bucket`), every operation of the description being capturable (`capturable`): its padding rows read and write no key and no state. What a row computes never turns
 //! on what the other sequences hold. It can turn on how many rows the step has, because a product's kernel is picked by them: in a step of 16 rows or fewer every row's logits are, bit for bit,
-//! those of its own pass; in a larger one (17 to 64 rows another kernel, past 64 `decoded_way`'s) they differ by the rounding of the engine's bf16 values, as the engine differs from an f32
+//! those of its own pass; in a larger one (17 to 64 rows another kernel, whose bits are one row's own at any of those counts where all of them decode, `Dyn::same_rows_most`; past 64 `decoded_way`'s) they differ by the rounding of the engine's bf16 values, as the engine differs from an f32
 //! reference. Measured by `glyd-engine roundcheck` (src/logits.rs) on every family and on gemma-4-12B at wren with a text's tokens: a KL of 0.002 to 0.005 from the row alone on average, the
 //! largest logit another token's in 1 or 2 steps of 32 (where the two largest are tied or nearly); benchmarks/gpu/rtx4080-one-step-round-2026-11-22 has the figures. GLYD_ENGINE_BATCH_PREFILL=0 runs prompts one
 //! a pass, the round as two passes and the rows that decode in passes of at most 16 (a mixture of experts' one by one): every reply is then the reply alone, bit for bit.
@@ -2246,10 +2246,33 @@ impl Dyn {
         !self.has_experts() || super::tp::comm().is_none() && self.big.moe.iter().all(|b| b.resident().is_some_and(|(l, _)| l.store().is_none()))
     }
 
-    /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `EXACT_ROWS`; or as many as the engine's few-row products take on a GPU class they were
-    /// measured on, where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with experts keeps `EXACT_ROWS`
-    /// (`may_hold_more`).
+    /// Whether passes of 17 to `TILE_ROWS` rows that all decode have their products made by the tile that all of the GPU's processors share, where it takes the matrix (`Dyn::tile_takes`). A row's bits are
+    /// then the same at any of those counts, and others than in a pass of 16 rows or fewer. So not where every reply is to be the reply alone, whose rows keep the few-row products at every count.
+    pub(super) fn tiles(&self) -> bool {
+        self.skinny.tile_on() && !exact() && self.prompts_together()
+    }
+
+    /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `few_rows_most`, but for the tile's passes (`tiles`), which end that at `EXACT_ROWS`.
     pub(crate) fn exact_rows_most(&self) -> usize {
+        if self.tiles() {
+            EXACT_ROWS
+        } else {
+            self.few_rows_most()
+        }
+    }
+
+    /// The most rows of a pass, all of them rows that decode, in which a row's bits do not turn on how many there are, but for the one change past `EXACT_ROWS` that `tiles` says.
+    pub(crate) fn same_rows_most(&self) -> usize {
+        match self.few_rows_most() {
+            n if n > EXACT_ROWS && self.tiles() => crate::skinny::TILE_ROWS,
+            n => n,
+        }
+    }
+
+    /// The most rows of a pass, all of them rows that decode, that the engine takes as few rows, and so the most of a step with its guesses: `EXACT_ROWS`; or as many as the engine's few-row products take on
+    /// a GPU class they were measured on, where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with
+    /// experts keeps `EXACT_ROWS` (`may_hold_more`).
+    pub(crate) fn few_rows_most(&self) -> usize {
         *self.exact_most.get_or_init(|| {
             let (mut ours, mut theirs) = (0, 0);
             for p in self.big.mats.iter().filter_map(Mat::packed_opt) {
@@ -2265,12 +2288,12 @@ impl Dyn {
         })
     }
 
-    /// The most rows of a step with guesses of the draft head (`guess_rows`): of a dense model as many as keep the bits of their own pass on this GPU.
+    /// The most rows of a step with guesses of the draft head (`guess_rows`): of a dense model as many as this GPU takes as few.
     pub(super) fn guess_rows_most(&self) -> usize {
         if self.has_experts() {
             HEAD_ROWS
         } else {
-            self.exact_rows_most()
+            self.few_rows_most()
         }
     }
 
@@ -3271,9 +3294,9 @@ impl Dyn {
         // (prompt lookup's verify pass reads a head row for each of its rows: room for VERIFY_ROWS, `lookup_round`; where the drafts of several sequences ride in a
         // step, the rows a step gives the bits of their own passes, `ModelStep::draft_rows`)
         let guesses = match &self.lookup {
-            // (where such a step's rows are each their own pass's, or no step's are)
+            // (where such a step's rows are those of a pass of few, or no step's are)
             _ if follows => Some(Guesses::ByHead { beside: self.head_beside(users), most: self.guess_rows_most() }),
-            d => d.as_ref().map(|d| if d.looks_up().is_some() { Guesses::of(&self.big.d, self.exact_rows_most()) } else { Guesses::Alone }),
+            d => d.as_ref().map(|d| if d.looks_up().is_some() { Guesses::of(&self.big.d, self.few_rows_most()) } else { Guesses::Alone }),
         };
         let head = step_rows(users, guesses).min(self.chunk.min(HEAD_ROWS));
         if head > 1 {
@@ -3475,14 +3498,14 @@ pub(super) fn prompt_budget(chunk: usize, rows: usize) -> usize {
 }
 
 /// The most rows of a pass whose products give every row the bits of its own pass on every GPU and family (the library's kernels change past it: `glyd-engine roundcheck` measures it on every
-/// family). A pass of rows that all decode has more where the engine's own few-row products are measured: `Dyn::exact_rows_most`.
+/// family). A pass of rows that all decode is one of few rows up to more of them where the engine's own few-row products are measured: `Dyn::few_rows_most`.
 pub(crate) const EXACT_ROWS: usize = 16;
 
 /// The most rows of a step whose logits are read (`Dyn::set_head_rows`).
 pub(crate) const HEAD_ROWS: usize = 64;
 
-/// The most rows of a step of a model `d` that has guesses of its draft head in it, for its plan: a model with experts takes them in steps of any size, a dense one while each row keeps the bits of its own
-/// pass, on the GPUs that hold the most such rows (`Dyn::guess_rows_most` is the engine's own).
+/// The most rows of a step of a model `d` that has guesses of its draft head in it, for its plan: a model with experts takes them in steps of any size, a dense one in passes of few rows, on the GPUs that
+/// take the most rows as few (`Dyn::guess_rows_most` is the engine's own).
 pub(crate) fn guess_rows(d: &super::ModelDesc) -> usize {
     if may_hold_more(d) {
         crate::skinny::MOST_ROWS
@@ -3491,9 +3514,9 @@ pub(crate) fn guess_rows(d: &super::ModelDesc) -> usize {
     }
 }
 
-/// Whether a step of a description's may have more than `EXACT_ROWS` rows that keep their own passes' bits (`Dyn::exact_rows_most`, and the rows a plan makes room for, `StepRoom`): the one place that
-/// says which kinds of model do. Not one with experts: no check has held steps of 17 rows and more of such a
-/// model to each row's own bits, and one whose experts are in the cache or across GPUs is not held to them at two (`Dyn::rows_exact`).
+/// Whether a pass of a description's is one of few rows past `EXACT_ROWS` of them too (`Dyn::few_rows_most`, and the rows a plan makes room for, `StepRoom`): the one place that
+/// says which kinds of model do. Not one with experts: no check has held a row's bits in steps of 17 rows and more of such a
+/// model, and one whose experts are in the cache or across GPUs is not held to them at two (`Dyn::rows_exact`).
 fn may_hold_more(d: &super::ModelDesc) -> bool {
     !d.layers.iter().flatten().any(|op| matches!(op, super::Op::Moe(_)))
 }
@@ -3505,32 +3528,33 @@ fn holds_more_rows(ours: usize, theirs: usize) -> bool {
     ours > 0 && 6 * theirs <= ours + theirs
 }
 
-/// The most rows a step has with its sequences' drafts: `most`, those that leave each row the bits of its own pass (`Dyn::exact_rows_most`), so a reply is the same with drafts as without. Each row
-/// takes memory too (`StepRoom`). A development build takes GLYD_ENGINE_DRAFT_ROWS (to 64) to measure what larger steps would give; past `most`, some replies part from those without drafts.
+/// The most rows a step has with its sequences' drafts: `most`, those a pass takes as few rows (`Dyn::few_rows_most`). A reply is the same with drafts as without where the steps are of 16 rows or fewer; past
+/// them a step's rows may have the bits of a larger one (`Dyn::exact_rows_most`), as they have beside so many other sequences. Each row takes memory too (`StepRoom`). A development build takes
+/// GLYD_ENGINE_DRAFT_ROWS (to 64) to measure what larger steps would give.
 fn drafted_rows(most: usize) -> usize {
     static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     N.get_or_init(|| crate::tune!("GLYD_ENGINE_DRAFT_ROWS").and_then(|v| v.parse().ok())).unwrap_or(most)
 }
 
-/// The most rows of a step in which guesses ride, by who guesses (`followed`: the model's own draft head) and whether the description has experts: `exact`, those that keep their bits
-/// (`Dyn::exact_rows_most`); all there is room for with a head beside experts, whether such a model's steps of `exact` rows keep their bits or not. The rows a server makes room for and those a step
+/// The most rows of a step in which guesses ride, by who guesses (`followed`: the model's own draft head) and whether the description has experts: `few`, those of a pass of few rows
+/// (`Dyn::few_rows_most`); all there is room for with a head beside experts, whether such a model's steps of `few` rows keep their bits or not. The rows a server makes room for and those a step
 /// takes go by this both. (Where every reply is held to the bits of the reply alone no head follows the steps: `Dyn::head_follows`.)
-fn guessed_rows(followed: bool, experts: bool, exact: usize) -> usize {
+fn guessed_rows(followed: bool, experts: bool, few: usize) -> usize {
     if followed && experts {
         usize::MAX
     } else {
-        exact
+        few
     }
 }
 
 /// The most rows a step of `rows` sequences that decode has with their guesses, where the head has room for `head`; `prompt`: it reads a prompt's chunk too. `followed`: the model's own draft head makes the
-/// guesses; `experts`, `rewinds`: the description has experts, or states that a round of `draft` goes back in; `exact`: `Dyn::exact_rows_most`.
+/// guesses; `experts`, `rewinds`: the description has experts, or states that a round of `draft` goes back in; `few`: `Dyn::few_rows_most`.
 /// One sequence alone drafts by itself where it can (`draft`), but no head that follows the steps does: its guesses have only the step's rows to run in, one sequence's too. And beside experts such a head
-/// has all the room there is: past `exact` rows a reply may part from the one with no guesses where two tokens are nearly as likely, as it may beside as many other requests.
-fn rows_with_guesses((rows, prompt): (usize, bool), head: usize, followed: bool, experts: bool, rewinds: bool, exact: usize) -> usize {
+/// has all the room there is: past `few` rows a reply may part from the one with no guesses where two tokens are nearly as likely, as it may beside as many other requests.
+fn rows_with_guesses((rows, prompt): (usize, bool), head: usize, followed: bool, experts: bool, rewinds: bool, few: usize) -> usize {
     match (prompt, rows) {
         (false, 1) if !followed && (experts || rewinds) => 0,
-        (false, n) if n <= exact => head.min(drafted_rows(guessed_rows(followed, experts, exact))),
+        (false, n) if n <= few => head.min(drafted_rows(guessed_rows(followed, experts, few))),
         _ => head,
     }
 }
@@ -4642,8 +4666,8 @@ impl ModelStep for Dyn {
         let tables = self.paged.as_ref().is_some_and(|pg| pg.rows.is_some());
         self.lookup.as_ref()?.looks_up().filter(|_| tables && self.drafts_several())
     }
-    /// A step of `Dyn::exact_rows_most` rows gives each the bits of its own pass and one of more does not (the module's note), so a step that would be of that many or fewer is
-    /// kept to them, and its replies are those with no drafts, bit for bit. A step of more, or one with a prompt's chunk beside, has the head's rows: its rows are not
+    /// A step that would be of `Dyn::few_rows_most` rows or fewer is kept to them: up to there a row more costs little beside the weights' one read. Its replies are those with no drafts, bit for bit, where it
+    /// has no more rows than give each the bits of its own pass (`Dyn::exact_rows_most`; the module's note). A step of more, or one with a prompt's chunk beside, has the head's rows: its rows are not
     /// their own passes' to the last bit with drafts or without. One row alone of a description with experts carries none: `draft` runs its drafts a row
     /// at a time; nor one of a description with states that `draft` can go back in (`rewind`), which guesses
     /// more there than there are places. A model with states: as many guessed rows as they are held for (`guessed_most`).
@@ -4652,7 +4676,7 @@ impl ModelStep for Dyn {
         let head = self.head_room().min(self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows));
         let head = if states { head.min(rows + self.guessed_most()) } else { head };
         let rewinds = states && super::unverifiable_op(&self.big.d).is_none();
-        rows_with_guesses((rows, prompt), head, self.follows.is_some(), self.has_experts(), rewinds, self.exact_rows_most())
+        rows_with_guesses((rows, prompt), head, self.follows.is_some(), self.has_experts(), rewinds, self.few_rows_most())
     }
     /// The rows past the first `n` tokens are written over by the sequence's next before any row reads them: every attention's keys end at its row's position. The states
     /// are those after the last row kept, in its place (`Places::keep`), or those its rows are held beside, fewer of them now (src/dynamic/held_rows.rs).
