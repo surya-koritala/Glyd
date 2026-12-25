@@ -132,7 +132,6 @@ pub struct Kern {
     sms: u32,
     fused: Vec<Tile>,
     copy_row: crate::kt::copy_row,
-    copy_rows: crate::kt::copy_rows,
     parts_rows: crate::kt::parts_rows,
     pub(crate) rows: RowKern,
     qk_norm_rope: crate::kt::qk_norm_rope,
@@ -175,7 +174,6 @@ impl Kern {
             sms: dev.sms.max(1) as u32,
             fused: tiles(dev, &FUSED)?,
             copy_row: dev.typed()?,
-            copy_rows: dev.typed()?,
             parts_rows: dev.typed()?,
             rows: RowKern::load(dev)?,
             qk_norm_rope: dev.typed()?,
@@ -337,20 +335,6 @@ impl Kern {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn parts_rows(&self, s: Stream, src: u64, ss: usize, dst: u64, ds: usize, w: usize, n: usize) -> Result<()> {
         launch!(self.parts_rows, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; src, ss as i64, dst, ds as i64, w as i32, n as i32)
-    }
-
-    /// For each of the `n` pairs (dst row, src row) at `pairs` (int32 x 2): row `dst` of dst [., k] = row `src` of src [., k]. k a multiple of 8.
-    ///
-    /// # Safety
-    /// As `copy_row`.
-    pub unsafe fn copy_rows(&self, s: Stream, src: u64, pairs: u64, n: i32, k: i32, dst: u64) -> Result<()> {
-        if k % 8 != 0 {
-            return crate::ffi::err(format!("rows of {k} elements: not supported"));
-        }
-        if n == 0 {
-            return Ok(());
-        }
-        launch!(self.copy_rows, [n as u32, 1, 1], [256, 1, 1], s; src, pairs, k, dst)
     }
 
     /// dst [k] = row `row` of src [., k].
@@ -818,21 +802,6 @@ impl ProcGpu {
     }
 }
 
-/// The 64-row groups of the embedding that `tokens` fall in, each once and in order, and for each batch of `per` groups the pair (destination row, row among the batch's decoded groups) of every token
-/// whose group is in it.
-pub fn embed_plan(tokens: &[u32], per: usize) -> (Vec<i64>, Vec<Vec<(i32, i32)>>) {
-    let mut groups: Vec<i64> = tokens.iter().map(|&t| t as i64 / 64).collect();
-    groups.sort_unstable();
-    groups.dedup();
-    let at: std::collections::HashMap<i64, usize> = groups.iter().enumerate().map(|(i, &g)| (g, i)).collect();
-    let mut by_batch: Vec<Vec<(i32, i32)>> = vec![Vec::new(); groups.len().div_ceil(per)];
-    for (i, &t) in tokens.iter().enumerate() {
-        let g = at[&(t as i64 / 64)];
-        by_batch[g / per].push((i as i32, (g % per * 64) as i32 + (t % 64) as i32));
-    }
-    (groups, by_batch)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,16 +816,6 @@ mod tests {
             assert!(SRC.contains(&format!(" {n}(const bf16* X, const bf16* W, bf16* Y,")), "{n} is not a product kernel of kernels/engine.cu");
         }
         assert_eq!(tiles.iter().collect::<std::collections::HashSet<_>>().len(), tiles.len());
-    }
-
-    #[test]
-    fn embedding_groups_once_and_rows_gathered() {
-        // tokens 70 and 71 share group 1; 5 and 130 are groups 0 and 2; with two groups a batch: batch 0 holds groups 0 and 1, batch 1 group 2
-        let (groups, batches) = embed_plan(&[70, 5, 71, 130, 70], 2);
-        assert_eq!(groups, vec![0, 1, 2]);
-        assert_eq!(batches[0], vec![(0, 64 + 6), (1, 5), (2, 64 + 7), (4, 64 + 6)]);
-        assert_eq!(batches[1], vec![(3, 2)]);
-        assert_eq!(embed_plan(&[], 4).1.len(), 0);
     }
 
     /// A row's candidates are read from where the copies put them: several rows, a step's TOPK of each one after the other from two places, and one row, its tokens and

@@ -3,7 +3,7 @@
 
 use crate::args::Args;
 use crate::chat::{Chat, Message};
-use crate::conv::{Gen, Part, Request, Splitter, Talk};
+use crate::conv::{Gen, Part, Request, Talk};
 use crate::dev::{Dev, Gpu};
 use crate::dynamic::split::{Kept, KeptIn, OneGpuLoad};
 use crate::gpu_ops::GpuOps;
@@ -2447,22 +2447,23 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
     let messages = vec![Message::new("user", &content)];
     let mut request = Request { params: defaults.clone(), thinking, max_new: bounds.max_new, ..Request::default() };
     request.params.seed = sampler::fresh_seed();
-    let mut split = Splitter::new(talk.opens_thinking(&messages, &request));
-    let (mut thought, mut answered, mut ended) = (false, false, true);
+    let mut split = talk.splitter(&messages, &request);
+    // (the part shown last, and whether its line has ended)
+    let (mut thought, mut answered, mut last) = (false, false, None::<(Part, bool)>);
     let tty_err = crate::term::styled(std::io::stderr().is_terminal());
     let mut show = |parts: Vec<(Part, String)>| {
         for (part, t) in parts {
+            // (the thinking and the answer have lines of their own: the thinking ran into the answer's first words where it did not end in one)
+            if last.is_some_and(|(p, ended)| p != part && !ended) {
+                eprintln!();
+            }
+            last = Some((part, t.ends_with('\n')));
             match part {
                 Part::Reasoning => {
                     thought = true;
-                    ended = t.ends_with('\n');
                     eprint!("{}", dim(&crate::ui::clean(&t), tty_err));
                 }
                 Part::Content => {
-                    // (the thinking ends its line before the answer: it ran into the answer's first words where it did not end in one)
-                    if thought && !answered && !ended {
-                        eprintln!();
-                    }
                     answered = true;
                     out(&crate::ui::clean(&t));
                 }
@@ -2509,7 +2510,7 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
         Ok(o) => {
             out("\n");
             // (a thinking that never reached an answer ends its line before what is said of it)
-            if thought && !answered && !ended {
+            if thought && !answered && last.is_some_and(|(_, ended)| !ended) {
                 eprintln!();
             }
             // (the thinking was closed for the model, at its budget: said, with what sets the budget)
@@ -2599,7 +2600,6 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
             break;
         }
         let t0 = Instant::now();
-        let mut split = Splitter::new(false);
         let mut show = term::Show::new(std::io::stdout(), styled);
         let mut ended = None;
         loop {
@@ -2607,7 +2607,7 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
                 abort.store(true, Ordering::Relaxed);
             }
             match orx.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(Piece::Text(t)) => split.feed(&t).into_iter().for_each(|(part, t)| show.part(part, &t)),
+                Ok(Piece::Text(part, t)) => show.part(part, &t),
                 Ok(Piece::End(r)) => {
                     ended = Some(r);
                     break;
@@ -2617,7 +2617,6 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
             }
         }
         sig::BUSY.store(false, Ordering::Relaxed);
-        split.finish().into_iter().for_each(|(part, t)| show.part(part, &t));
         show.end();
         let said = std::mem::take(&mut show.answer);
         match ended {
@@ -2736,7 +2735,8 @@ fn work_lossy(e: &mut dyn Gen, tok: &Tok, chat: Option<&Chat>, rx: &mpsc::Receiv
             Job::Term { messages, request, out, abort } => {
                 let mut talk = Talk { e: &mut *e, tok, chat };
                 let sink = out.clone();
-                let r = talk.reply_marked(&messages, &request, &mut |t| sink.send(Piece::Text(t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
+                let r =
+                    talk.reply_parts(&messages, &request, &mut |part, t| sink.send(Piece::Text(part, t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
                 let _ = out.send(Piece::End(r.map_err(|e| e.to_string())));
             }
             Job::Stop => return,
@@ -6320,8 +6320,15 @@ mod tests {
         tx.send(Job::Term { messages: messages.to_vec(), request, out: otx, abort: Arc::new(AtomicBool::new(false)) }).unwrap();
         tx.send(Job::Stop).unwrap();
         work_lossy(&mut Thinks { own: Some(7), ..model() }, &tok, Some(&chat), &rx);
-        let text: String = orx.iter().filter_map(|p| if let Piece::Text(t) = p { Some(t) } else { None }).collect();
-        assert_eq!(Splitter::split(&text, false), ("aaaaaaa".to_string(), "ok".to_string()), "{text}");
+        let (mut thought, mut answer) = (String::new(), String::new());
+        for p in orx.iter() {
+            match p {
+                Piece::Text(Part::Reasoning, t) => thought.push_str(&t),
+                Piece::Text(Part::Content, t) => answer.push_str(&t),
+                Piece::End(r) => assert!(r.is_ok()),
+            }
+        }
+        assert_eq!((thought.as_str(), answer.as_str()), ("aaaaaaa", "ok"));
         // a model that closes its thinking itself is left alone, and so is one told not to think
         let mut m = Thinks { own: Some(7), ..model() };
         assert_eq!(run(&mut m, None, Once { max_new: 64, thinking: Thought::Half }), 0);
