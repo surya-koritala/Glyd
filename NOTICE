@@ -13,8 +13,9 @@ their tags; the code as it is in this repository is under the Apache License 2.0
 
 Third-party code in third_party/ keeps its own license (third_party/README.md). The table of byte-level BPE pre-tokenizer regular expressions in glyd-engine/src/gguf_pre.rs is
 llama.cpp's (MIT License, Copyright (c) 2023-2026 The ggml authors), and the arrangement of the Metal kernel `turns` in
-glyd-engine/src/runtime/metal/products.metal follows its `kernel_mul_mm` (the same license and copyright). The chunked scan of a prompt in
-glyd-engine/kernels/scan.cu follows state-spaces/mamba's kernels (Apache License 2.0, Copyright (c) 2024, Tri Dao, Albert Gu) as vLLM carries
-them (Apache License 2.0), changed as the file says. Datasets excerpted under benchmarks/ and research/
+glyd-engine/src/runtime/metal/products.metal follows its `kernel_mul_mm` (the same license and copyright). Datasets excerpted under benchmarks/ and research/
 (evaluation questions and prompts from public benchmarks) keep their own licenses; model weights are not in this repository, and
 packed models on the Hugging Face Hub carry their base model's license.
+
+The scan of a prompt in one launch in glyd-engine/kernels/scan.cu follows state-spaces/mamba's kernels (Apache License 2.0, Copyright (c) 2024, Tri Dao, Albert Gu) as
+vLLM carries them (Apache License 2.0), changed as the file says.
