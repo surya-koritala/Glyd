@@ -107,20 +107,29 @@ pub(crate) fn draft_config(dir: &std::path::Path, c: &ConfigG4) -> crate::ffi::R
     Ok(dc)
 }
 
-/// Whether the draft model `dc` was made for the model `c`. Its queries read that model's keys and values, so the heads that wrote them have to be of the number and width its own are; its tokens are that
-/// model's; and the state it goes on from is as wide as that model's (`width`: what its config says of it).
+/// What keeps the draft model `dc` from being one of the model `c`, if anything does: the state it goes on from is as wide as that model's (`width`: what its config says of it), its tokens are that
+/// model's, and its queries read the keys and values of that model's last layer of each of its own layers' kinds, whose heads share its query heads evenly.
 pub(crate) fn made_for(dc: &ConfigG4, width: Option<u64>, c: &ConfigG4) -> crate::ffi::Result<()> {
-    let heads = |c: &ConfigG4| [c.heads, c.kv_heads, c.global_kv_heads, c.head_dim, c.global_head_dim, c.k_eq_v as usize];
-    let why = if width.is_some_and(|w| w != c.hidden as u64) {
-        format!("it was made for a model {} wide, and this one is {}", width.unwrap_or(0), c.hidden)
-    } else if dc.vocab != c.vocab {
-        format!("it has {} tokens, and this model {}", dc.vocab, c.vocab)
-    } else if heads(dc) != heads(c) || !dc.kinds.iter().all(|k| c.kinds.contains(k)) {
-        "its attention heads are not those that write this model's keys and values".to_string()
-    } else {
-        return Ok(());
-    };
-    crate::ffi::err(format!("{why}: it is the draft model of another one"))
+    if let Some(w) = width.filter(|&w| w != c.hidden as u64) {
+        return crate::ffi::err(format!("it was made for a model {w} wide, and this one is {} wide", c.hidden));
+    }
+    if dc.vocab != c.vocab {
+        return crate::ffi::err(format!("it writes {} tokens, and this model has {}", dc.vocab, c.vocab));
+    }
+    for &kind in &dc.kinds {
+        let name = if kind == KindG4::Sliding { "sliding" } else { "global" };
+        if !c.kinds.contains(&kind) {
+            return crate::ffi::err(format!("it reads the keys of a {name} attention layer, and this model has none"));
+        }
+        let shared = c.attn_of(kind).1;
+        if dc.heads < shared || dc.heads % shared != 0 {
+            return crate::ffi::err(format!(
+                "its number of query heads ({}) is not a multiple of the {shared} key-value heads of this model's {name} attention",
+                dc.heads
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether the config is EmbeddingGemma 2's (its text model's type: `embed::ENCODERS`'s), which `load_of` lowers from its description alone.
