@@ -8278,7 +8278,8 @@ fn up_refuses_absurd_gpus_and_plans_the_cluster_does_not_run() {
 
 /// A stage whose engine refuses to load (on real machines: an allocation the GPU did not have) is
 /// named with the engine's own words, escaped, in `up`'s refusal and in the stage's log, where
-/// before `up` said only "did not load; see its daemon.log" and the log said nothing.
+/// before `up` said only "did not load; see its daemon.log" and the log said nothing. One that ends
+/// without a reply is named with the last lines it wrote.
 #[cfg(all(feature = "test-backend", unix))]
 #[test]
 fn up_says_in_the_engines_words_why_a_stage_did_not_load() {
@@ -8295,11 +8296,6 @@ fn up_says_in_the_engines_words_why_a_stage_did_not_load() {
     weights.push(0);
     fs::write(model.join("model.safetensors"), weights).unwrap();
     let words = "cuMemAlloc of 5376 MiB (2528 MiB of the GPU's 22614 MiB free): out of memory (2)";
-    fs::write(
-        model.join("fixture-prepare-error"),
-        format!("{words}\u{1b}[2J"),
-    )
-    .unwrap();
     fs::write(root.join("lines"), "Fake GPU, 8.9, 16384, 8000, 580.0\n").unwrap();
     let wrote = Command::new("/bin/sh")
         .arg("-c")
@@ -8315,17 +8311,40 @@ fn up_says_in_the_engines_words_why_a_stage_did_not_load() {
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    let state = root.join("s/state");
-    let mut up = Command::new(BIN);
-    up.env("PATH", path)
-        .env("STARLINGS_TEST_PORT_BASE", test_ports(UP_PORTS).to_string())
-        .arg("--state-dir")
-        .arg(&state)
-        .args(["up", "--model"])
-        .arg(&model)
-        .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"])
-        .stdin(std::process::Stdio::null());
-    let out = up.output().unwrap();
+    // `up` with the engine that a file of the model makes fail in `words`: its state and what it said.
+    let up = |file: &str, words: &str| {
+        fs::write(model.join(file), format!("{words}\u{1b}[2J")).unwrap();
+        let state = root.join(file).join("state");
+        let out = Command::new(BIN)
+            .env("PATH", &path)
+            .env("STARLINGS_TEST_PORT_BASE", test_ports(UP_PORTS).to_string())
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["up", "--model"])
+            .arg(&model)
+            .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        fs::remove_file(model.join(file)).unwrap();
+        (state, out)
+    };
+    // An engine that is gone has no reply to refuse in: what it wrote last is said, before
+    // anything is started where it goes already as it is asked for its description.
+    let gone = "glyd: no CUDA driver (libcuda.so.1: cannot open shared object file)";
+    let (state, out) = up("fixture-dies-describe", gone);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    let want = format!("the engine does not describe the model: {gone}\\u{{1b}}[2J");
+    assert!(said.contains(&want), "{said}");
+    assert!(!state.join("coordinator").exists());
+    let (_, out) = up("fixture-dies-prepare", gone);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    let want = format!("did not load (the engine ended: {gone}\\u{{1b}}[2J)");
+    assert!(said.contains(&want), "{said}");
+
+    let (state, out) = up("fixture-prepare-error", words);
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{said}");
     assert!(said.contains("did not load (step=prepare error="), "{said}");

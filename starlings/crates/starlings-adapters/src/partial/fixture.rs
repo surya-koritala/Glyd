@@ -422,6 +422,15 @@ pub fn run() {
             assert_eq!(value("--places"), (experts / 2).to_string());
             assert_eq!(value("--host-bytes"), ((mine * experts) << 20).to_string());
         }
+        // A model directory with a file `fixture-dies-OP` ends this engine at that op with the
+        // file's words on its standard error, as one that cannot run on this computer ends.
+        if let Some(words) = request["op"].as_str().and_then(|op| {
+            let model = std::path::PathBuf::from(value("--model"));
+            std::fs::read_to_string(model.join(format!("fixture-dies-{op}"))).ok()
+        }) {
+            eprintln!("{words}");
+            std::process::exit(9);
+        }
         // A model directory with a file `fixture-prepare-ms` (a number) takes that long to
         // prepare, as the engine takes to load a release's layers.
         if request["op"] == "prepare"
