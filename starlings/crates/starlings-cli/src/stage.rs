@@ -148,8 +148,7 @@ fn supervise(
     // (every request comes from the coordinator, one address: its share is every session's, and
     // those of requests that have just ended)
     let share = 2 * pipeline::MAX_SESSIONS;
-    let budget = ListenerBudget::with_share(share).for_approved(1, route.sessions as usize);
-    let control = PeerListener::bind(route.listen, budget)
+    let control = PeerListener::bind(route.listen, ListenerBudget::with_share(share))
         .map_err(security)
         .inspect_err(|e| eprintln!("STAGE_PORT: {} ({e})", route.listen))?;
     // One data listener for each session slot (GLY-190).
