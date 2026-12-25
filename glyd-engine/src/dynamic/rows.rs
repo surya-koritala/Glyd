@@ -637,17 +637,17 @@ pub(crate) fn seq_blocks(keep: Option<usize>, ctx: usize, covers: usize) -> usiz
 /// always fits, as long as the plan's context, which is sized for one where the users share the pools), then every group as many tokens' blocks again (a block of group g
 /// is `covers[g]` tokens of each of its rings, `per[g]` bytes a token), none more than `most[g]`; what the groups capped there leave goes to the full groups (`keep[g]`
 /// None), as many tokens' again. (As many tokens' blocks alone gave a sliding group, whose bytes a token are most of a model's, as many tokens as the full group
-/// where the budget was short of every user's: one sequence then held less than the context the plan gave it.)
-pub(crate) fn pool_blocks(budget: usize, per: &[usize], covers: &[usize], keep: &[Option<usize>], most: &[usize], least: &[usize]) -> Vec<usize> {
-    let bytes = |b: &[usize]| (0..per.len()).map(|g| b[g] * covers[g] * per[g]).sum::<usize>();
+/// where the budget was short of every user's: one sequence then held less than the context the plan gave it.) The bytes are counted in 64 bits: the planner runs in a browser's 32 too.
+pub(crate) fn pool_blocks(budget: u64, per: &[usize], covers: &[usize], keep: &[Option<usize>], most: &[usize], least: &[usize]) -> Vec<usize> {
+    let bytes = |b: &[usize]| (0..per.len()).map(|g| b[g] as u64 * (covers[g] * per[g]) as u64).sum::<u64>();
     let one: Vec<usize> = (0..per.len()).map(|g| least[g].min(most[g])).collect();
     let base = if bytes(&one) <= budget { one } else { vec![0; per.len()] };
-    let even = (budget - bytes(&base)) / per.iter().sum::<usize>().max(1);
+    let even = ((budget - bytes(&base)) / per.iter().sum::<usize>().max(1) as u64) as usize;
     let mut blocks: Vec<usize> = (0..per.len()).map(|g| (base[g] + even / covers[g]).min(most[g])).collect();
     let left = budget - bytes(&blocks);
     let full: usize = (0..per.len()).filter(|&g| keep[g].is_none()).map(|g| per[g]).sum();
     if full > 0 {
-        let more = left / full;
+        let more = (left / full as u64) as usize;
         for g in (0..per.len()).filter(|&g| keep[g].is_none()) {
             blocks[g] = (blocks[g] + more / covers[g]).min(most[g]);
         }
@@ -697,6 +697,9 @@ pub(crate) struct SeqRoom {
     pub covers: Vec<usize>,
     pub least: Vec<usize>,
     pub block: Vec<u64>,
+    /// A sliding group's window and a chunk (None: a full group), and the context.
+    keep: Vec<Option<usize>>,
+    ctx: usize,
     /// What the pools spend once whatever the sequences where their keys and values are in 12-bit pages (`kv12::once_bytes` of the rings the pages take:
     /// `SeqRoom::pages`); none in bf16.
     pub once: u64,
@@ -1149,7 +1152,7 @@ impl SeqRoom {
         let covers: Vec<usize> = windows.iter().map(|w| BLOCK * w.1).collect();
         let keep: Vec<Option<usize>> = windows.iter().map(|&(w, _)| (w > 0 && w != usize::MAX).then_some(w + chunk)).collect();
         let least = keep.iter().zip(&covers).map(|(&k, &c)| seq_blocks(k, ctx, c)).collect();
-        SeqRoom { hold, state, marks: !d.states.is_empty() && marks_kept(), rings, per, covers, least, block, once: 0 }
+        SeqRoom { hold, state, marks: !d.states.is_empty() && marks_kept(), rings, per, covers, least, block, keep, ctx, once: 0 }
     }
 
     /// The rule for `d` with its keys and values in the executor's 12-bit lossless pages, as `Dyn::page` makes the pools of a loader that set the model's tables
@@ -1182,7 +1185,7 @@ impl SeqRoom {
     }
 
     /// The pools' budget (`pool_blocks`'s) of `k` sequences' blocks in every group, each one's at most (`least`): what one sequence's context takes, and every user's.
-    fn budget_of(&self, k: usize) -> u64 {
+    pub(crate) fn budget_of(&self, k: usize) -> u64 {
         (0..self.per.len()).map(|g| k as u64 * self.least[g] as u64 * self.covers[g] as u64 * self.per[g] as u64).sum()
     }
 
@@ -1229,8 +1232,27 @@ impl SeqRoom {
 
     /// The pools' budget (`pool_blocks`') a plan gives `users` sequences in `kv` bytes, of which `once` the 12-bit pages spend once (`kv12::once_bytes`): what their
     /// states, marks and each group's block 0 leave. (The bf16 rule's, `of`: the loader's own `once`, which `pages` counts in `fixed`.)
-    pub(crate) fn pool_budget(&self, users: usize, kv: u64, once: u64) -> usize {
-        kv.saturating_sub(self.fixed(users) + once) as usize
+    pub(crate) fn pool_budget(&self, users: usize, kv: u64, once: u64) -> u64 {
+        kv.saturating_sub(self.fixed(users) + once)
+    }
+
+    /// Whether `users` sequences keep `notes` bytes of notes beside their recurrent states in a plan's `kv` bytes, by the engine's own rule (`Dyn::page`): there is room for them
+    /// (`held_rows::has_room`), and the pools of what is left hold one sequence's whole context in every group.
+    pub(crate) fn holds_notes(&self, users: usize, kv: u64, notes: u64) -> bool {
+        let budget = self.pool_budget(users, kv, 0);
+        let need = |g: usize| if self.keep[g].is_some() { self.least[g] } else { self.ctx.div_ceil(self.covers[g]) };
+        let most: Vec<usize> = self.least.iter().map(|l| users * l).collect();
+        matches!(self.hold, Hold::Pooled)
+            && super::held_rows::has_room(notes, budget, self.budget_of(users))
+            && pool_blocks(budget.saturating_sub(notes), &self.per, &self.covers, &self.keep, &most, &self.least).iter().enumerate().all(|(g, &b)| b >= need(g))
+    }
+
+    /// What a plan of `kv` bytes for `users` sequences takes more of the GPU for their `notes`, of the `spare` bytes it leaves there: as much as the conversations' own room does not already have beside
+    /// every sequence's whole context. None: the notes have no room (`holds_notes`), and the plan takes nothing for them.
+    pub(crate) fn noted(&self, users: usize, kv: u64, notes: u64, spare: u64) -> Option<u64> {
+        let beside = self.pool_budget(users, kv, 0).saturating_sub(self.budget_of(users));
+        let more = notes.saturating_sub(beside).min(spare);
+        self.holds_notes(users, kv + more, notes).then_some(more)
     }
 
     /// The sequences a plan of `kv` bytes holds where each has rings of its own: as many as it has the bytes of, at most `users`, at least one.
@@ -1739,7 +1761,7 @@ impl Dyn {
                 let kv = resize.map_or(kv, |share| (kv as f64 * share) as u64);
                 let sr = SeqRoom::beside(&self.big.d, &rings[own..], self.ctx, self.chunk);
                 // (made again while it serves: the guessed rows' places and the rings of held rows are of the plan's bytes and stay as they are)
-                let b = sr.pool_budget(users, kv, once as u64).saturating_sub(self.places.len() * state + self.held.room());
+                let b = (sr.pool_budget(users, kv, once as u64) as usize).saturating_sub(self.places.len() * state + self.held.room());
                 // (made again while it serves: the later sequences' states are made already, and what is free now holds them out)
                 let later = if resize.is_some() { 0 } else { (users - 1) * self.states.iter().map(|s| s.bytes).sum::<usize>() };
                 let zero: usize = sr.block.iter().sum::<u64>() as usize;
@@ -1758,7 +1780,7 @@ impl Dyn {
         };
         // as many tokens' blocks in every group (a block of a group is its `covers` tokens of every layer in it), the sliding groups capped and what they leave to the full ones
         let least: Vec<usize> = keep.iter().zip(&covers).map(|(&k, &c)| seq_blocks(k, self.ctx, c)).collect();
-        let blocks_of = |budget: usize| pool_blocks(budget, &per, &covers, &keep, &most, &least);
+        let blocks_of = |budget: usize| pool_blocks(budget as u64, &per, &covers, &keep, &most, &least);
         // (a plan's pools hold one sequence's context in every group: a sliding group's window and a chunk and the block it straddles, a full group's every token. A
         // plan that gives less promised more than its pools hold)
         let need = |g: usize| if keep[g].is_some() { least[g] } else { self.ctx.div_ceil(covers[g]) };
@@ -1767,10 +1789,12 @@ impl Dyn {
             if resize.is_none() { self.guesses_states(users).map_or(0, |most| super::places::count(state, budget, most, self.planned_places)) } else { 0 };
         let fits = |bytes: usize| blocks_of(budget.saturating_sub(bytes)).iter().enumerate().all(|(g, &b)| b >= need(g));
         let guesses = (0..=guesses).rev().find(|&n| n == 0 || fits(n * state)).unwrap_or(0);
-        // (or the rings of the rows its sequences hold beside their states, of the same bytes and with the same limits: where they do not fit, the states are written at every step)
+        // (or the rings of the rows its sequences hold beside their states, of what every sequence's whole context leaves of the same bytes, else with the same limits, as the plan counted them
+        // (`SeqRoom::noted`): where they do not fit, the states are written at every step)
         let held = self.holds_rows(users).and_then(|n| {
             let bytes = super::held_rows::Held::bytes(&n, super::held_rows::Held::ring(1)) * users;
-            match bytes <= budget / super::places::SHARE && fits(bytes) {
+            let whole: usize = (0..per.len()).map(|g| most[g] * covers[g] * per[g]).sum();
+            match super::held_rows::has_room(bytes as u64, budget as u64, whole as u64) && fits(bytes) {
                 _ if users < 2 => Err("its steps are of one sequence".to_string()),
                 true => Ok((bytes, n)),
                 false => Err(format!("the notes of {users} sequences take {bytes} bytes, more than the pools of {budget} leave them")),
@@ -1890,6 +1914,18 @@ impl Dyn {
             return Err("GLYD_ENGINE_HELD=0".into());
         }
         Ok(notes)
+    }
+
+    /// The bytes of the rings of the rows its sequences hold (`LoadPlan::notes`).
+    #[cfg(feature = "dev")]
+    pub(crate) fn notes_held(&self) -> u64 {
+        self.held.room() as u64
+    }
+
+    /// What a plan of `users` sequences' whole contexts gives them beside the weights, and what their notes take (`sizing::with_notes`).
+    #[cfg(feature = "dev")]
+    pub(crate) fn whole_contexts(&self, users: usize) -> (u64, u64) {
+        (SeqRoom::of(&self.big.d, self.ctx, self.chunk).most_bytes(users), super::held_rows::planned(&self.big.d, users, false).unwrap_or(0))
     }
 
     /// Whether this engine's sequences hold rows beside their states, and that in words, with why not.
@@ -2714,6 +2750,11 @@ impl Dyn {
         while at < total {
             let n = self.chunk.min(total - at);
             let chunk = &tokens[at..at + n];
+            // (this pass's room: a sliding window's blocks are the window behind the newest token, so the room asked for the whole input is the first passes' alone, and the
+            // passes after it need theirs as the window moves on)
+            if !ModelStep::grow(self, slot as i32, self.n + n)? {
+                return err(format!("the cache has no room for an input of {total} tokens"));
+            }
             self.host_before(&[(slot, self.n, n)])?;
             let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
             self.dev.sync()?;
@@ -3194,10 +3235,8 @@ impl Dyn {
         let guesses = match &self.lookup {
             // (guesses checked in one sequence's verify pass)
             _ if follows && !super::rides(&self.big.d) => Some(Guesses::Alone),
-            // (where such a step's rows are each their own pass's, or no step's are)
-            _ if follows => {
-                Some(Guesses::ByHead { beside: self.head_beside(users), most: if self.rows_exact() { self.exact_rows_most() } else { usize::MAX } })
-            }
+            // (as many as `draft_rows` lets a step have, by the one rule: a head with fewer rows than places is served and guesses nothing with many users)
+            _ if follows => Some(Guesses::ByHead { beside: self.head_beside(users), most: guessed_rows(true, self.has_experts(), self.exact_rows_most()) }),
             d => d.as_ref().map(|d| if d.looks_up().is_some() { Guesses::of(&self.big.d, self.exact_rows_most()) } else { Guesses::Alone }),
         };
         let head = step_rows(users, guesses).min(self.chunk.min(64));
@@ -3424,15 +3463,25 @@ fn drafted_rows(most: usize) -> usize {
     N.get_or_init(|| crate::tune!("GLYD_ENGINE_DRAFT_ROWS").and_then(|v| v.parse().ok())).unwrap_or(most)
 }
 
+/// The most rows of a step in which guesses ride, by who guesses (`followed`: the model's own draft head) and whether the description has experts: `exact`, those that keep their bits
+/// (`Dyn::exact_rows_most`); all there is room for with a head beside experts, whether such a model's steps of `exact` rows keep their bits or not. The rows a server makes room for and those a step
+/// takes go by this both. (Where every reply is held to the bits of the reply alone no head follows the steps: `Dyn::head_follows`.)
+fn guessed_rows(followed: bool, experts: bool, exact: usize) -> usize {
+    if followed && experts {
+        usize::MAX
+    } else {
+        exact
+    }
+}
+
 /// The most rows a step of `rows` sequences that decode has with their guesses, where the head has room for `head`; `prompt`: it reads a prompt's chunk too. `followed`: the model's own draft head makes the
 /// guesses; `experts`, `rewinds`: the description has experts, or states that a round of `draft` goes back in; `exact`: `Dyn::exact_rows_most`.
 /// One sequence alone drafts by itself where it can (`draft`), but no head that follows the steps does: its guesses have only the step's rows to run in, one sequence's too. And beside experts such a head
 /// has all the room there is: past `exact` rows a reply may part from the one with no guesses where two tokens are nearly as likely, as it may beside as many other requests.
 fn rows_with_guesses((rows, prompt): (usize, bool), head: usize, followed: bool, experts: bool, rewinds: bool, exact: usize) -> usize {
     match (prompt, rows) {
-        _ if followed && experts => head,
         (false, 1) if !followed && (experts || rewinds) => 0,
-        (false, n) if n <= exact => head.min(drafted_rows(exact)),
+        (false, n) if n <= exact => head.min(drafted_rows(guessed_rows(followed, experts, exact))),
         _ => head,
     }
 }
@@ -5365,27 +5414,30 @@ mod tests {
     #[test]
     fn every_group_holds_as_many_tokens() {
         // (bytes a token: a full group 2,048, a sliding one 1,024; 60 MiB)
-        let budget = 60 << 20;
+        let budget = 60u64 << 20;
         let (per, keep) = ([2048, 1024], [None, Some(1024 + 256)]);
         let b = pool_blocks(budget, &per, &[BLOCK, BLOCK], &keep, &[usize::MAX, 4 * 81], &[0, 0]);
         // (as many blocks a group: 60 MiB / (3,072 B x 16) = 1,280, the sliding group capped at 324 and its rest to the full group)
         assert_eq!(b, vec![1280 + (1280 - 324) * 1024 / 2048, 324]);
-        assert!(b[0] * BLOCK * 2048 + b[1] * BLOCK * 1024 <= budget);
+        assert!((b[0] * BLOCK * 2048 + b[1] * BLOCK * 1024) as u64 <= budget);
+        // (a pool of 12 GiB, more bytes than 32 bits count: a planner in a browser has no wider `usize`)
+        let most = [1 << 20; 2];
+        assert_eq!(pool_blocks(12 << 30, &per, &[BLOCK, BLOCK], &[None, None], &most, &[0, 0]), vec![(12usize << 30 >> 4) / 3072; 2]);
         // a compressed group of 4 tokens an entry (256 bytes a token) beside them: its blocks hold 64 tokens, so a fourth as many hold as many tokens
         let b =
             pool_blocks(budget, &[2048, 1024, 256], &[BLOCK, BLOCK, 4 * BLOCK], &[None, Some(1024 + 256), None], &[usize::MAX, 4 * 81, usize::MAX], &[0, 0, 0]);
         // (18,904 tokens each: 1,181 blocks, 324, 295; the 6,108 tokens' bytes the sliding group leaves to the two full ones: 381 blocks and 95)
         assert_eq!(b, vec![1181 + 381, 324, 295 + 95]);
         assert!(b[0] * BLOCK - b[2] * 4 * BLOCK < 4 * BLOCK, "the full groups hold as many tokens, to a block");
-        assert!(b[0] * BLOCK * 2048 + b[1] * BLOCK * 1024 + b[2] * 4 * BLOCK * 256 <= budget);
+        assert!((b[0] * BLOCK * 2048 + b[1] * BLOCK * 1024 + b[2] * 4 * BLOCK * 256) as u64 <= budget);
         // one sequence's blocks first: a sliding group of 64 times the full group's bytes a token, eight users, a budget short of every user's window: as many tokens'
         // blocks alone gave the full group 147 (2,352 tokens), less than one sequence's context of 4,096; with the sequence's 257 and 97 first, it holds the context
         let (per, keep, most, one) = ([2048, 64 * 2048], [None, Some(1024 + 512)], [8 * 257, 8 * 97], [257, 97]);
-        let budget = 300 << 20;
+        let budget = 300u64 << 20;
         let b = pool_blocks(budget, &per, &[BLOCK, BLOCK], &keep, &most, &[0, 0]);
         assert!(b[0] * BLOCK < 4096, "{b:?}");
         let b = pool_blocks(budget, &per, &[BLOCK, BLOCK], &keep, &most, &one);
-        assert!(b[0] >= 257 && b[1] >= 97 && b[0] * BLOCK * per[0] + b[1] * BLOCK * per[1] <= budget, "{b:?}");
+        assert!(b[0] >= 257 && b[1] >= 97 && (b[0] * BLOCK * per[0] + b[1] * BLOCK * per[1]) as u64 <= budget, "{b:?}");
         // (a budget that holds no sequence: as many tokens' blocks, as before)
         assert_eq!(pool_blocks(1 << 20, &per, &[BLOCK, BLOCK], &keep, &most, &one), pool_blocks(1 << 20, &per, &[BLOCK, BLOCK], &keep, &most, &[0, 0]));
     }
@@ -5610,6 +5662,12 @@ mod step_room_tests {
         let head = |users: usize, most| step_rows(users, Some(Guesses::ByHead { most, beside: crate::plan::head_places(users) }));
         assert_eq!([1, 4, 8, 16, 32].map(|u| head(u, usize::MAX)), [4, 16, 24, 32, 64]);
         assert_eq!([1, 8, 32].map(|u| head(u, 16)), [4, 16, 32]);
+        // (as a server makes them, and what a step of all its users has of them for guesses: beside experts a row for every place the plan keeps, at any number of users)
+        let guesses = |users: usize, experts| {
+            rows_with_guesses((users, false), head(users, guessed_rows(true, experts, EXACT_ROWS)), true, experts, true, EXACT_ROWS) - users
+        };
+        assert_eq!([1, 4, 8, 16, 32].map(|u| guesses(u, true)), [1, 4, 8, 16, 32].map(crate::plan::head_places));
+        assert_eq!([1, 4, 8, 16].map(|u| guesses(u, false)), [3, 12, 8, 0]);
     }
 }
 

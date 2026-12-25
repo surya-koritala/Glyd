@@ -1,0 +1,2 @@
+- Embeddings of inputs longer than the window plus one pass were computed without part of the input. This took a model whose layers have a sliding window and read their tokens in order, on a server with a larger context than the default. The cache is now given room before each pass.
+- A release in the layout of Llama, Mistral, Qwen2 or Qwen3 whose own code reads its input both ways or ranks in a way of its own, by the name of its class, is refused by that name instead of being run as the plain model.
