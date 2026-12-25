@@ -11,6 +11,11 @@
 //! - A machine's word is with one standby at a time: another gets it once the first can no longer
 //!   count it. So at one moment at most one of them has most of the words.
 //!
+//! No machine makes a number up. Each that a standby offers or a coordinator runs at has a proof
+//! under a key that only those have who hold the coordinator's keys. The machines keep it and show
+//! it with the number, and what would raise a standby's own number, or stop a coordinator, without
+//! one counts for nothing.
+//!
 //! A coordinator that was silent for a moment may be heard again by most of the machines while the
 //! standby they gave their word to goes on without them. That one gives nobody a plan before most
 //! of the machines follow it, and stands by again where they do not in `follow`.
@@ -21,6 +26,7 @@
 //!
 //! No clock is read here: each call is told the time.
 use crate::{Error, Result};
+use ring::{hkdf, hmac};
 use serde::{Deserialize, Serialize};
 use starlings_protocol::{Decimal, NodeId};
 use std::{
@@ -50,20 +56,14 @@ pub(crate) fn follow(routes: usize) -> Duration {
 const TERM: u32 = 32;
 /// The epochs of a term that are one standby's.
 const SEAT: u32 = 26;
-/// How many terms a number may be above what is known here, and how many one machine may raise a
-/// standby's by in all. One that reaches two standbys and nobody else gives its word to one after
-/// the other, a term higher each `PATIENCE`: this is a year of that. The 64 machines of a cluster
-/// together, each saying what is not so, use up 2^26 of the 2^32 terms.
-///
-/// Nothing that a machine says here is kept on disk: a standby keeps a number once it went on at
-/// it, with the words of most of the machines, and a machine the one it gave its own word to.
-const FAR: u64 = 1 << 20;
-/// Whether a machine can have heard the epoch `number` where `known` is the highest known here.
-pub(crate) fn possible(number: u64, known: u64) -> bool {
-    number >> TERM <= (known >> TERM) + FAR
-}
+/// How often one machine may raise a standby's number, a term each time: one that carries numbers
+/// to and fro between standbys leaves the others the time to give their words, and has used up the
+/// 2^32 terms after 60 years, at as many standbys as there can be. No machine has a share that is
+/// used up: a standby cannot tell what a machine began from what it only carries.
+const RAISES: Duration = PATIENCE;
 /// The most machines that hold a copy.
 pub const MOST_HOLDERS: usize = 1 << (TERM - SEAT);
+const _: () = assert!((RAISES.as_secs() << (64 - TERM)) / MOST_HOLDERS as u64 > 60 * 365 * 86400);
 
 /// Which copy of the coordinator: a later one is greater, also after it was started again or
 /// another went on.
@@ -74,12 +74,60 @@ pub struct Edition {
     pub change: Decimal,
 }
 
+/// What a number was given out as: what is only offered stops no coordinator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum As {
+    Offer = 1,
+    Epoch = 2,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Proof([u8; 32]);
+/// A number as a standby offered it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Offered {
+    pub number: Decimal,
+    pub proof: Proof,
+}
+/// The key of the proofs, the same at all that hold the coordinator's keys. It is made of the key
+/// that the cluster's authority has for this cluster alone, and a number has its standby's place in
+/// it: a proof is good for one number of one holder in one cluster, and for one use of it.
+///
+/// It lasts as long as the authority's key does. A machine that held a copy and was taken out of
+/// the cluster knows both, as it did before there were proofs; it is refused by its certificate,
+/// and only a cluster that is set up anew is rid of what it knows (docs/standby.md).
+#[derive(Clone, Debug)]
+pub(crate) struct Key(hmac::Key);
+impl Key {
+    /// `secret`: the private key of the cluster's authority.
+    pub(crate) fn of(secret: &[u8]) -> Result<Self> {
+        let made = hkdf::Salt::new(hkdf::HKDF_SHA256, b"glyd cluster epochs").extract(secret);
+        let info = [b"proof".as_slice()];
+        let key = made.expand(&info, hmac::HMAC_SHA256);
+        Ok(Self(key.map_err(|_| Error::Invalid)?.into()))
+    }
+    fn message(of: As, number: u64) -> [u8; 9] {
+        let mut message = [of as u8; 9];
+        message[1..].copy_from_slice(&number.to_be_bytes());
+        message
+    }
+    pub(crate) fn proof(&self, of: As, number: u64) -> Proof {
+        let tag = hmac::sign(&self.0, &Self::message(of, number));
+        let mut proof = [0; 32];
+        proof.copy_from_slice(tag.as_ref());
+        Proof(proof)
+    }
+    pub(crate) fn proves(&self, of: As, number: u64, proof: Option<Proof>) -> bool {
+        proof.is_some_and(|p| hmac::verify(&self.0, &Self::message(of, number), &p.0).is_ok())
+    }
+}
+
 /// What a machine that does not hear the coordinator says with its heartbeat.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Vote {
     /// The highest number it gave its word to, and whether that word is still given.
-    pub promised: Decimal,
+    pub promised: Option<Offered>,
     pub given: bool,
     /// The newest edition it knows a standby to hold.
     pub newest: Edition,
@@ -89,7 +137,7 @@ pub(crate) struct Vote {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Offer {
     /// The epoch it would go on at.
-    pub next: Decimal,
+    pub next: Offered,
     /// Whether its copy is as new as the machine asked for.
     pub fit: bool,
 }
@@ -105,18 +153,20 @@ pub(crate) struct Waiting {
     above: u64,
     next: u64,
     words: BTreeMap<NodeId, (Instant, u64)>,
-    /// By how many terms each machine raised `above`.
-    raised: BTreeMap<NodeId, u64>,
+    key: Key,
+    /// When each machine last raised the number.
+    raised: BTreeMap<NodeId, Instant>,
 }
 impl Waiting {
     /// `holders`: how many hold a copy, this one at place `seat` among them.
-    pub(crate) fn new(seat: usize, holders: usize) -> Result<Self> {
+    pub(crate) fn new(seat: usize, holders: usize, key: Key) -> Result<Self> {
         let mut waiting = Self {
             seat: seat as u64,
             counts: counts(holders),
             above: 0,
             next: 0,
             words: BTreeMap::new(),
+            key,
             raised: BTreeMap::new(),
         };
         waiting.among(seat, holders)?;
@@ -149,38 +199,49 @@ impl Waiting {
         Ok(self.next)
     }
     /// `node` asks here at `now`, `silent` after it last heard the coordinator, at `epoch`, the
-    /// highest it has heard. `own`: this standby's epoch and the edition of its copy.
+    /// highest it has heard, with its proof. `own`: this standby's epoch and its copy's edition.
     pub(crate) fn heard(
         &mut self,
         node: NodeId,
-        (epoch, silent, word): (u64, Duration, Vote),
+        ((epoch, proof), silent, word): ((u64, Option<Proof>), Duration, Vote),
         own: (u64, Edition),
         now: Instant,
     ) -> Result<Offer> {
-        // (what it says is looked at whole before anything of it counts. A number that was given
-        // a word is a standby's own, which starts no epoch before it goes on; that standby may be
-        // one this copy does not name yet, or this one before it was started again)
-        let known = self.above.max(self.next).max(own.0);
-        let highest = epoch.max(word.promised.0);
-        let raises = (highest >> TERM).saturating_sub(known >> TERM);
-        let raised = self.raised.get(&node).map_or(raises, |r| r + raises);
-        if raised > FAR || word.promised.0 & ((1 << SEAT) - 1) != 0 {
+        // (what it says is looked at whole before anything of it counts. Nothing of it is kept on
+        // disk here: a standby keeps the number that it went on at)
+        let next = self.number(own.0)?;
+        let promised = word.promised.map_or(0, |p| p.number.0);
+        let proved = [
+            (As::Epoch, epoch, proof),
+            (As::Offer, promised, word.promised.map(|p| p.proof)),
+        ];
+        let raises = |number: u64| number > next;
+        if proved
+            .iter()
+            .any(|(of, number, proof)| raises(*number) && !self.key.proves(*of, *number, *proof))
+        {
             return Err(Error::Denied);
         }
-        if raises > 0 {
-            self.raised.insert(node, raised);
+        if raises(epoch.max(promised)) {
+            let last = self.raised.get(&node);
+            if last.is_some_and(|at| now.saturating_duration_since(*at) < RAISES) {
+                return Err(Error::Capacity);
+            }
+            self.raised.insert(node, now);
         }
         self.number(epoch)?;
-        self.number(word.promised.0)?;
-        let next = self.number(own.0)?;
+        let next = self.number(promised)?;
         let fit = own.1 >= word.newest;
-        if silent >= SILENT && fit && word.given && word.promised.0 == next {
+        if silent >= SILENT && fit && word.given && promised == next {
             self.words.insert(node, (now, next));
         } else {
             self.words.remove(&node);
         }
         Ok(Offer {
-            next: Decimal(next),
+            next: Offered {
+                number: Decimal(next),
+                proof: self.key.proof(As::Offer, next),
+            },
             fit,
         })
     }
@@ -244,7 +305,7 @@ impl Choice {
         routes: usize,
         silent: Duration,
         now: Instant,
-    ) -> Option<Decimal> {
+    ) -> Option<Offered> {
         if silent < SILENT {
             return None;
         }
@@ -302,6 +363,15 @@ mod tests {
             change: Decimal(change),
         }
     }
+    fn key() -> Key {
+        Key::of(b"a test's").unwrap()
+    }
+    fn offered(number: u64) -> Offered {
+        Offered {
+            number: Decimal(number),
+            proof: key().proof(As::Offer, number),
+        }
+    }
     /// A small, seeded sequence (xorshift): each run of a test is the same.
     struct Dice(u64);
     impl Dice {
@@ -317,7 +387,7 @@ mod tests {
     /// until a higher one is heard of.
     #[test]
     fn a_standbys_number_is_its_own_and_above_all_it_has_heard_of() {
-        let mut seats: Vec<Waiting> = (0..4).map(|s| Waiting::new(s, 4).unwrap()).collect();
+        let mut seats: Vec<Waiting> = (0..4).map(|s| Waiting::new(s, 4, key()).unwrap()).collect();
         let first: Vec<u64> = seats.iter_mut().map(|w| w.number(7).unwrap()).collect();
         assert_eq!(first.iter().collect::<BTreeSet<_>>().len(), 4);
         assert!(first.iter().all(|n| *n > 7 + u64::from(u32::MAX) / 2));
@@ -327,51 +397,106 @@ mod tests {
         let raised = seats[2].number(first[3]).unwrap();
         assert!(raised > first[3] && raised != first[3]);
         assert_eq!(seats[2].number(u64::MAX), Err(Error::Capacity));
-        assert!(Waiting::new(2, 2).is_err() && Waiting::new(0, MOST_HOLDERS + 1).is_err());
+        for (seat, holders) in [(2, 2), (0, MOST_HOLDERS + 1)] {
+            assert!(Waiting::new(seat, holders, key()).is_err());
+        }
     }
 
-    /// What no machine can have heard is refused and changes nothing, and one machine raises the
-    /// number only so far in all, however often it asks: it does not use up the terms.
+    /// A number that no standby offered and no coordinator ran at is refused and changes nothing,
+    /// whatever is shown with it; one with its proof raises the standby's own above it.
     #[test]
-    fn a_number_that_nobody_can_have_heard_changes_nothing() {
-        let from = Instant::now();
-        let mut w = Waiting::new(1, 3).unwrap();
-        let ask = |w: &mut Waiting, epoch: u64, promised: u64, n: usize| {
+    fn a_number_that_nobody_gave_out_changes_nothing() {
+        let (from, key) = (Instant::now(), key());
+        let mut w = Waiting::new(1, 3, key.clone()).unwrap();
+        let mut ask = |epoch: (u64, Option<Proof>), promised: Option<Offered>| {
             let word = Vote {
-                promised: Decimal(promised),
+                promised,
                 ..Vote::default()
             };
             let own = (5, Edition::default());
-            w.heard(node(n), (epoch, SILENT, word), own, from)
-                .map(|offer| offer.next.0)
+            w.heard(node(1), (epoch, SILENT, word), own, from)
+                .map(|offer| offer.next.number.0)
         };
-        let first = ask(&mut w, 5, 0, 1).unwrap();
-        for (epoch, promised) in [
-            (u64::MAX, 0),
-            (5, u64::MAX),
-            (5, u64::MAX << TERM),
-            ((2 + FAR) << TERM, 0),
-            (5, (2 + FAR) << TERM),
-            (5, first + 1),
+        let first = ask((5, None), None).unwrap();
+        let far = first + (1 << TERM);
+        let other = Key::of(b"another cluster's").unwrap();
+        let says = |number, proof| {
+            let number = Decimal(number);
+            Some(Offered { number, proof })
+        };
+        for (what, epoch, promised) in [
+            ("none", (far, None), None),
+            ("none", (u64::MAX, None), None),
+            ("offered", (far, Some(key.proof(As::Offer, far))), None),
+            ("another's", (far, Some(key.proof(As::Epoch, first))), None),
+            ("a key's", (far, Some(other.proof(As::Epoch, far))), None),
+            ("ran", (5, None), says(far, key.proof(As::Epoch, far))),
+            (
+                "near",
+                (5, None),
+                says(first + 1, key.proof(As::Offer, first)),
+            ),
+            ("a key's", (5, None), says(far, other.proof(As::Offer, far))),
         ] {
-            let said = ask(&mut w, epoch, promised, 1);
-            assert_eq!(said, Err(Error::Denied), "{epoch:x} {promised:x}");
-            assert_eq!(ask(&mut w, 5, 0, 1), Ok(first), "{epoch:x} {promised:x}");
+            assert_eq!(ask(epoch, promised), Err(Error::Denied), "{what}");
+            assert_eq!(ask((5, None), None), Ok(first), "{what}");
         }
-        // the next standby's own is a term ahead; and so on until its share is used up
-        let mut next = ask(&mut w, 5, first + (1 << SEAT), 1).unwrap();
-        assert_eq!(next >> TERM, (first >> TERM) + 1);
-        let start = next >> TERM;
-        for step in [1 << 6, 1 << 12, 1 << 19, 1 << 19] {
-            let told = ((next >> TERM) + step) << TERM;
-            next = ask(&mut w, 5, told, 1).unwrap_or(next);
+        // (one below its own needs none: it raises nothing)
+        assert_eq!(ask((first - 1, None), None), Ok(first));
+        let raised = ask((far, Some(key.proof(As::Epoch, far))), None).unwrap();
+        assert!(raised > far);
+    }
+
+    /// One machine that carries numbers to and fro between two standbys, and makes some up, keeps
+    /// no other from doing its part: the words of two others are most of the three in almost every
+    /// half minute, and what the first standby offered at the end is taken at the second, from a
+    /// machine that carried nothing before, and so is what comes after it.
+    #[test]
+    fn a_wrong_machine_keeps_no_other_from_carrying_a_number() {
+        let (from, key) = (Instant::now(), key());
+        let at = |s: u64| from + Duration::from_secs(s);
+        let mut standbys = [1, 2].map(|s| Waiting::new(s, 3, key.clone()).unwrap());
+        let mut ask = |s: usize, n: usize, promised: Option<Offered>, given: bool, t: u64| {
+            let word = Vote {
+                promised,
+                given,
+                ..Vote::default()
+            };
+            let own = (5, Edition::default());
+            let offer = standbys[s].heard(node(n), ((5, None), SILENT, word), own, at(t));
+            (offer.map(|o| o.next), standbys[s].goes_on(3, at(t)))
+        };
+        let start = ask(0, 1, None, false, 0).0.unwrap().number.0 >> TERM;
+        let (mut seen, mut has): ([Option<Offered>; 2], [Option<Offered>; 4]) = Default::default();
+        let mut chosen = BTreeSet::new();
+        for t in 1..=3600 {
+            for s in [0, 1] {
+                let made_up = seen[s].map(|o| Offered {
+                    number: Decimal(o.number.0 + (1 << TERM)),
+                    ..o
+                });
+                for says in [made_up, seen[1 - s]] {
+                    seen[s] = ask(s, 1, says, true, t).0.ok().or(seen[s]);
+                }
+            }
+            // (each of the others asks the second standby every two seconds)
+            let n = 2 + t as usize % 2;
+            let (offer, goes_on) = ask(1, n, has[n], has[n].is_some(), t);
+            has[n] = offer.ok().or(has[n]);
+            chosen.extend(goes_on.map(|_| t / RAISES.as_secs()));
         }
-        assert!((next >> TERM) - start < FAR, "{next:x}");
-        let more = ((next >> TERM) + FAR - 1) << TERM;
-        assert_eq!(ask(&mut w, 5, more, 1), Err(Error::Denied));
-        assert_eq!(ask(&mut w, 5, next, 1), Ok(next), "its word counts still");
-        let raised = ask(&mut w, 5, more, 2).unwrap();
-        assert!(raised > more, "another machine has a share of its own");
+        assert!(chosen.len() > 110, "{} of 120", chosen.len());
+        let used = (seen[0].unwrap().number.0 >> TERM) - start;
+        assert!(
+            (100..=2 * 3600 / RAISES.as_secs() + 4).contains(&used),
+            "{used}"
+        );
+        let mut last = ask(0, 4, None, false, 3601).0.unwrap();
+        for (s, t) in [(1, 3601), (0, 3601), (1, 3640), (0, 3640), (1, 3680)] {
+            let next = ask(s, 4, Some(last), false, t).0.unwrap();
+            assert!(next.number > last.number, "{t}");
+            last = next;
+        }
     }
 
     /// A word counts for the number it was given to, from a machine that does not hear the
@@ -380,24 +505,24 @@ mod tests {
     fn a_word_counts_only_for_what_it_was_given_to() {
         let from = Instant::now();
         let at = |s: u64| from + Duration::from_secs(s);
-        let mut w = Waiting::new(1, 2).unwrap();
+        let mut w = Waiting::new(1, 2, key()).unwrap();
         let own = (5, edition(3));
         let ask = |w: &mut Waiting, n: usize, silent: u64, word: Vote, s: u64| {
-            let said = (5, Duration::from_secs(silent), word);
+            let said = ((5, None), Duration::from_secs(silent), word);
             w.heard(node(n), said, own, at(s)).unwrap()
         };
         let offer = ask(&mut w, 1, 20, Vote::default(), 0);
         assert!(offer.fit);
         assert_eq!(w.goes_on(1, at(0)), None, "nothing was given");
         let word = Vote {
-            promised: offer.next,
+            promised: Some(offer.next),
             given: true,
             newest: edition(3),
         };
         assert_eq!(ask(&mut w, 1, 9, word, 1), offer);
         assert_eq!(w.goes_on(1, at(1)), None, "it heard the coordinator");
         ask(&mut w, 1, 10, word, 2);
-        assert_eq!(w.goes_on(1, at(2)), Some(offer.next.0));
+        assert_eq!(w.goes_on(1, at(2)), Some(offer.next.number.0));
         assert_eq!(w.goes_on(2, at(2)), None, "one of two is not most");
         assert_eq!(w.goes_on(1, at(12)), None, "it counts for ten seconds");
         // a standby with an older copy than another is known to hold
@@ -411,13 +536,14 @@ mod tests {
         // to be given anew
         ask(&mut w, 1, 10, word, 14);
         assert!(w.goes_on(1, at(14)).is_some());
+        let promised = offered(offer.next.number.0 + (1 << TERM));
         let elsewhere = Vote {
-            promised: Decimal(offer.next.0 + (1 << TERM)),
+            promised: Some(promised),
             given: false,
             newest: edition(3),
         };
         let raised = ask(&mut w, 2, 10, elsewhere, 14).next;
-        assert!(raised.0 > elsewhere.promised.0);
+        assert!(raised.number > promised.number);
         assert_eq!(w.goes_on(1, at(14)), None);
     }
 
@@ -429,7 +555,7 @@ mod tests {
         let at = |s: u64| from + Duration::from_secs(s);
         let offer = |next, fit| {
             Some(Offer {
-                next: Decimal(next),
+                next: offered(next),
                 fit,
             })
         };
@@ -440,17 +566,17 @@ mod tests {
         assert_eq!(c.word(1, 3, SILENT / 2, at(0)), None, "it was just heard");
         assert_eq!(c.word(2, 3, long, at(0)), None);
         assert_eq!(c.wants(), Some(1), "the first of them is asked next");
-        assert_eq!(c.word(1, 3, long, at(1)), Some(Decimal(11)));
+        assert_eq!(c.word(1, 3, long, at(1)), Some(offered(11)));
         assert_eq!(c.wants(), None);
         for s in [5, 10, 15, 20, 25] {
             assert_eq!(c.word(2, 3, long, at(s)), None);
-            assert_eq!(c.word(1, 3, long, at(s + 1)), Some(Decimal(11)));
+            assert_eq!(c.word(1, 3, long, at(s + 1)), Some(offered(11)));
         }
         // it did not go on in 30 s: it is told no more, and the next waits until its word is over
         assert_eq!(c.word(1, 3, long, at(30)), None);
         let over = 26 + (counts(3) + EXCHANGE).as_secs();
         assert_eq!(c.word(2, 3, long, at(over - 1)), None);
-        assert_eq!(c.word(2, 3, long, at(over)), Some(Decimal(12)));
+        assert_eq!(c.word(2, 3, long, at(over)), Some(offered(12)));
         // one whose copy is too old, or that is gone, gets none; the coordinator heard, nobody
         c.offered(2, offer(12, false), at(over + 1));
         assert_eq!(c.word(2, 3, long, at(over + 1)), None);
@@ -462,7 +588,7 @@ mod tests {
         c.offered(1, offer(21, true), at(again));
         let over = over + (counts(3) + EXCHANGE).as_secs();
         assert_eq!(c.word(1, 3, long, at(over - 1)), None);
-        assert_eq!(c.word(1, 3, long, at(over)), Some(Decimal(21)));
+        assert_eq!(c.word(1, 3, long, at(over)), Some(offered(21)));
     }
 
     /// Machines, standbys and links that come and go, in random orders. No number is ever gone on
@@ -474,7 +600,7 @@ mod tests {
     fn whatever_the_links_do_one_coordinates_and_no_number_is_used_twice() {
         struct Machine {
             choice: Choice,
-            promised: u64,
+            promised: Option<Offered>,
             heard: u64,
             newest: Edition,
             /// The last word it gave: the number, what it had heard and what it knew of then.
@@ -497,7 +623,7 @@ mod tests {
         }
         impl Holder {
             fn waits(&mut self, seat: usize, holders: usize) {
-                let mut waiting = Waiting::new(seat, holders).unwrap();
+                let mut waiting = Waiting::new(seat, holders, key()).unwrap();
                 waiting.number(self.went_on).unwrap();
                 (self.acts, self.alone, self.waiting) = (None, None, Some(waiting));
             }
@@ -510,7 +636,7 @@ mod tests {
             let mut m: Vec<Machine> = (0..machines)
                 .map(|k| Machine {
                     choice: Choice::default(),
-                    promised: 0,
+                    promised: None,
                     heard: 1,
                     newest: Edition::default(),
                     gave: Default::default(),
@@ -522,7 +648,7 @@ mod tests {
             let mut h: Vec<Holder> = (0..holders)
                 .map(|s| Holder {
                     acts: (s == 0).then_some(1),
-                    waiting: (s > 0).then(|| Waiting::new(s, holders).unwrap()),
+                    waiting: (s > 0).then(|| Waiting::new(s, holders, key()).unwrap()),
                     epoch: 1,
                     edition: Edition::default(),
                     asked: BTreeMap::new(),
@@ -617,22 +743,27 @@ mod tests {
                     }
                     let silent = Duration::from_secs(m[k].silent);
                     let number = m[k].choice.word(r, holders, silent, now);
-                    let given = number.is_some_and(|n| n.0 >= m[k].promised);
-                    m[k].promised = m[k].promised.max(number.map_or(0, |n| n.0));
-                    if given {
-                        m[k].gave = (m[k].promised, m[k].heard, m[k].newest);
+                    let promised = m[k].promised.map(|p| p.number);
+                    let given = number.filter(|n| Some(n.number) >= promised);
+                    if let Some(given) = given {
+                        m[k].promised = Some(given);
+                        m[k].gave = (given.number.0, m[k].heard, m[k].newest);
                     }
+                    let given = given.is_some();
                     let word = Vote {
-                        promised: Decimal(m[k].promised),
+                        promised: m[k].promised,
                         given,
                         newest: m[k].newest,
                     };
                     let own = (h[r].epoch, h[r].edition);
-                    let said = (m[k].heard, silent, word);
+                    let proof = key().proof(As::Epoch, m[k].heard);
+                    let said = ((m[k].heard, Some(proof)), silent, word);
                     let held = h[r].edition;
                     let waiting = h[r].waiting.as_mut().unwrap();
-                    let offer = waiting.heard(node(k), said, own, now).unwrap();
-                    m[k].choice.offered(r, Some(offer), now);
+                    let offer = waiting.heard(node(k), said, own, now);
+                    let waits = offer.is_err_and(|e| e == Error::Capacity);
+                    assert!(waits || offer.is_ok(), "seed {seed}: {offer:?}");
+                    m[k].choice.offered(r, offer.ok(), now);
                     m[k].route = m[k].choice.wants().unwrap_or((r + 1) % holders);
                     if let Some(number) = waiting.goes_on(machines, now) {
                         assert!(used.insert(number), "seed {seed}: {number} twice");

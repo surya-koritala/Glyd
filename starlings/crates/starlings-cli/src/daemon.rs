@@ -800,6 +800,7 @@ pub fn run(
         let mut client =
             RegistryClient::open(&paths.state, identity, bootstrap).map_err(security)?;
         client.enable_persistent();
+        client.runs(crate::app::release());
         client
             .configure_routes(
                 if config.routes.is_empty() {
@@ -928,6 +929,7 @@ fn serve(
         } else {
             authority.start_registry().map_err(security)?;
         }
+        authority.runs(crate::app::release()).map_err(security)?;
         #[cfg(any(debug_assertions, feature = "test-backend"))]
         if let Some(all) = crate::up::test_pace() {
             authority

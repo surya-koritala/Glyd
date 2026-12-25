@@ -1004,6 +1004,7 @@ fn await_plan(paths: Paths, held: u64) -> Result<()> {
     let bootstrap = Invitation::load(lock.directory(), "bootstrap.json").map_err(security)?;
     let mut client = starlings_security::RegistryClient::open(&paths.state, identity, bootstrap)
         .map_err(security)?;
+    client.runs(crate::app::release());
     if !config.routes.is_empty() {
         client
             .configure_routes(config.routes, config.source)

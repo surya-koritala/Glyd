@@ -39,7 +39,8 @@ as much as the first one, and `any` only where that is true of all of them. The 
 its account can read, in the state directory of its `join`.
 
 More standbys may be named later: start `up` again with all of them. None can be left out again, since it
-has the keys: a cluster without it is set up again with a new `--state-dir`.
+has the keys, and keeps them where the operator revokes it: a cluster without it is set up again with a
+new `--state-dir`.
 
 ## When it goes on
 
@@ -59,6 +60,10 @@ It goes on under an epoch that no other standby ever uses, far above any the coo
 reach by starting again. A machine keeps the number it gave its word to on its disk and tells it to the
 next standby, which has to go above it. A machine that has heard the new coordinator refuses every lower
 epoch from then on, so nothing the old one sends is taken.
+
+A number comes with a proof that a machine with the cluster's keys gave it out, and counts for nothing
+without one. So no other machine can raise the numbers, or stop a coordinator by naming a later one;
+and it may carry a real one to a standby once in 30 seconds.
 
 The machines may be back at the old coordinator by the time a standby goes on. It therefore plans nothing
 before most of them follow it. Where they do not (within 30 seconds with one standby, 15 more for each

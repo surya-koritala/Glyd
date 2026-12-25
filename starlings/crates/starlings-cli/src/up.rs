@@ -4147,6 +4147,11 @@ fn away_words(p: &Presence) -> String {
         (_, Some(Why::Ended)) => format!("its program ended, {s} s ago"),
         (_, Some(Why::Unreachable)) => format!("the network does not reach it, for {s} s"),
         (_, Some(Why::Unheard)) => format!("it has not been heard yet, for {s} s"),
+        (_, Some(Why::Release)) => format!(
+            "it runs another release of Glyd than this machine's {}, and a cluster runs one: \
+             install the same on both",
+            crate::app::release()
+        ),
         (_, None) => "it is there".into(),
     }
 }

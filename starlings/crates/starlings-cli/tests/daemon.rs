@@ -3721,10 +3721,10 @@ fn catalog_service_survives_failure_and_retains_pins_on_drain_and_restart() {
     authority.wait();
 }
 
-/// The ports `up` and `join` of up to four machines use from their base: every machine's own, and
+/// The ports `up` and `join` of up to five machines use from their base: every machine's own, and
 /// its data ports, one a session (`up::data_port`).
 #[cfg(feature = "test-backend")]
-const UP_PORTS: u32 = 100 + 4 * 16;
+const UP_PORTS: u32 = 100 + 5 * 16;
 /// Loopback ports for daemons to listen on, chosen now and bound many seconds later. Nothing
 /// holds a port in between, so it must come from where no one else allocates: the range sits
 /// below every OS default for ephemeral ports (Linux 32768, macOS and Windows 49152), and each

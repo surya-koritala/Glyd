@@ -10,7 +10,7 @@ use crate::enrollment::{
     Identity, Member, SavedAuthority, SavedIdentity, create_record, open_database, read_record,
 };
 use crate::registry::{AuthorityEpoch, Notice, REGISTRY_TTL};
-use crate::votes::{Edition, MOST_HOLDERS, SILENT, Waiting, counts, follow, most};
+use crate::votes::{Edition, Key, MOST_HOLDERS, SILENT, Waiting, counts, follow, most};
 use crate::{Authority, Error, PrivateDir, Result, Role, transport};
 use rcgen::KeyPair;
 use rusqlite::{Connection, OptionalExtension};
@@ -251,9 +251,14 @@ pub(crate) fn seat(database: &Connection) -> Result<(usize, usize)> {
     // (a standby of 0.43's knows neither, until it holds its next copy: it was the only one)
     Ok(seat.map_or((1, 2), |seat| (seat, holders.len())))
 }
-pub(crate) fn waiting(database: &Connection) -> Result<Waiting> {
+/// The key of the numbers' proofs (`votes`): whoever holds a copy has the same.
+pub(crate) fn key(directory: &PrivateDir) -> Result<Key> {
+    let authority: SavedAuthority = read_record(directory, "authority.json")?;
+    Key::of(&authority.key)
+}
+pub(crate) fn waiting(database: &Connection, key: &Key) -> Result<Waiting> {
     let (seat, holders) = seat(database)?;
-    let mut waiting = Waiting::new(seat, holders)?;
+    let mut waiting = Waiting::new(seat, holders, key.clone())?;
     // (a number it went on at is used, whoever followed it)
     if let Some(number) = setting(database, "went_on")? {
         waiting.number(number.parse().map_err(|_| Error::Storage)?)?;
@@ -515,7 +520,8 @@ impl Authority {
         if state.registry.is_some() {
             return Err(Error::Denied);
         }
-        let registry = crate::registry::Registry::waiting(&state.database, &state.directory)?;
+        let key = key(&state.directory)?;
+        let registry = crate::registry::Registry::waiting(&state.database, &state.directory, key)?;
         state.registry = Some(registry);
         state.count_machines()
     }
@@ -629,7 +635,7 @@ impl Authority {
             return Ok(None);
         }
         set(database, "registry_epoch", &serde_json::to_string(&before)?)?;
-        registry.waiting = Some(waiting(database)?);
+        registry.waiting = Some(waiting(database, &registry.key)?);
         (registry.epoch, registry.alone, registry.superseded) = (before, None, false);
         Ok(Some(false))
     }

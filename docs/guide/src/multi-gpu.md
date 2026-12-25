@@ -121,6 +121,7 @@ How another machine joins:
 - `join` lists the clusters that wait for machines on its networks, with each one's name, address and release; Enter asks the
   only one, a number one of several. `--cluster NAME` picks one by its name (`up --cluster NAME` gives it, else it is the first
   machine's own name). A cluster of another release is listed with what to do, and not joined: a cluster runs one release.
+  Update Glyd on all its machines together: one that is left on another release is refused, and the first machine's screen says so.
 - Both screens then show the same four check words, and both operators are asked. Say yes only where the words are the same:
   other words mean that another machine stands between the two. Without the yes on the first machine nothing joins, and being
   seen on the network gives a machine nothing. The first machine asks about one machine at a time. A machine it said no to is
