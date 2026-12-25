@@ -8,12 +8,20 @@
 // matrix's alone (`parts_of`, gpu.rs). A product of 8 x 8 matrices added to a sum is that chain too.
 //
 // `few` and `own`: a weight is read once, decoded in registers and multiplied there, for up to 4 tokens a value at a time, for 8 or 16 in 8 x 8 matrices.
-// `many` (a prompt's chunk): SIMD groups that decode into tiles for one another, so that a tile serves up to 128 tokens, in one chain.
+// `many` (a prompt's chunk): SIMD groups that decode into tiles for one another, so that a tile serves up to 128 tokens, in one chain. `turns`: the same chain
+// in less time, for the matrices whose weights a 16-bit float holds.
 #include <metal_stdlib>
 using namespace metal;
 
 // The words of one step that lane l holds, of a block layout of `BITS` (six, five or four): the low four bits of its 32 codes in two pairs of words (rows
 // 8n + g for n 0-3, then 4-7), the high bits, where the layout has them, before those. In half-words: the first of a word is the weights of jl = 0.
+template <uint BITS> inline ushort4 gq_codes(ushort4 low, ushort2 high, uint half_, uint jh, uint jl) {
+    ushort4 word = ushort4(low[jl], low[jl], low[2 + jl], low[2 + jl]);
+    ushort4 u = (word >> (ushort4(0, 8, 0, 8) + ushort(4 * jh))) & 15;
+    if (BITS == 6) u |= ((ushort4(high[jl]) >> (ushort4(0, 4, 8, 12) + ushort(2 * jh))) & 3) << 4;
+    if (BITS == 5) u |= ((ushort4(high[jl]) >> (ushort4(0, 2, 4, 6) + ushort(8 * half_ + jh))) & 1) << 4;
+    return u;
+}
 template <uint BITS> struct GqLane {
     ushort4 low[2];
     ushort2 high[2];
@@ -27,13 +35,19 @@ template <uint BITS> struct GqLane {
     }
 
     // The codes of column 8 jh + 2t + jl at the lane's rows n = 4 `half_` to 4 `half_` + 3.
-    ushort4 codes(uint half_, uint jh, uint jl) const {
-        ushort4 word = ushort4(low[half_][jl], low[half_][jl], low[half_][2 + jl], low[half_][2 + jl]);
-        ushort4 u = (word >> (ushort4(0, 8, 0, 8) + ushort(4 * jh))) & 15;
-        if (BITS == 6) u |= ((ushort4(high[half_][jl]) >> (ushort4(0, 4, 8, 12) + ushort(2 * jh))) & 3) << 4;
-        if (BITS == 5) u |= ((ushort4(high[0][jl]) >> (ushort4(0, 2, 4, 6) + ushort(8 * half_ + jh))) & 1) << 4;
-        return u;
+    ushort4 codes(uint half_, uint jh, uint jl) const { return gq_codes<BITS>(low[half_], high[half_], half_, jh, jl); }
+};
+
+// The half `odd` of those words by itself.
+template <uint BITS> struct GqHalf {
+    ushort4 low;
+    ushort2 high;
+
+    GqHalf(device const uchar* step, uint odd, uint l) {
+        low = ((device const ushort4*)(step + 128 * (BITS - 4)))[32 * odd + l];
+        high = BITS > 4 ? ((device const ushort2*)step)[(BITS > 5 ? 32 * odd : 0) + l] : 0;
     }
+    ushort4 at(uint odd, uint jh, uint jl) const { return gq_codes<BITS>(low, high, odd, jh, jl); }
 };
 
 // The weights of `codes` whose scales are s: the bf16 nearest to (code - 2^(BITS - 1)) s, ties to even, as formats.metal's `gq_round`. By a product and a
@@ -554,6 +568,85 @@ kernel void many(device const float* x [[buffer(0)]], device const uchar* data [
     template [[host_name("many_" #BITS "_" #EIGHTS)]] kernel void many<BITS, EIGHTS>( \
         device const float*, device const uchar*, device const bfloat*, device float*, constant uint&, constant uint&, constant uint&, uint3, uint, uint, uint);
 MANY(6, 1) MANY(6, 2) MANY(6, 4) MANY(5, 1) MANY(5, 2) MANY(5, 4) MANY(4, 1) MANY(4, 2) MANY(4, 4) MANY(16, 1) MANY(16, 2) MANY(16, 4)
+
+#if GLYD_REGISTERS
+
+// How many times its value a weight is in a tile of `turns`: with it a bf16 from 2^-26 to 16 is a normal 16-bit float, exactly. (A sum of such products is that
+// many times the sum of the plain ones, to the bit, unless one on the way lies below 2^-126 or above 2^115.)
+constant float HELD = 4096;
+
+// `many` for a block layout whose weights `in_halves` (quant.rs) has held to those bounds: the same bits. Groups (O / 64, T / N) of 4 SIMD groups, for N = 64 / H
+// tokens (H 1 or 2), T a multiple of N, K of 32: a SIMD group multiplies an H-th of the 64 rows by 16 tokens.
+//
+// The arrangement is that of kernel_mul_mm of llama.cpp (ggml/src/ggml-metal/kernels/mul_mm.metal; MIT License, Copyright (c) 2023-2026 The ggml authors): the
+// SIMD groups unpack a tile of 64 rows and 32 columns for one another, each lane 16 weights, which it reads before the turn's first barrier and puts by in
+// blocks of 8 x 8 values side by side. Changed here: the layout of the codes, the weights put by as 16-bit floats of `HELD` times their value, the activations
+// read into the registers (`place`) instead of put by as well, 64 or 32 tokens a group.
+template <uint BITS, uint H>
+kernel void turns(device const float* x [[buffer(0)]], device const uchar* data [[buffer(1)]], device const bfloat* scales [[buffer(2)]],
+                  device float* y [[buffer(3)]], constant uint& K [[buffer(4)]], constant uint& O [[buffer(5)]], constant uint& T [[buffer(6)]],
+                  uint3 at [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]], uint me [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint R = 8 / H, N = 64 / H;
+    threadgroup half tile[64 * 32];
+    // (the SIMD group's first eight rows of the 64, its first token)
+    uint high = R * (me % H), first = at.y * N + 16 * (me / H);
+    if (first + 16 > T) return;
+    simdgroup_float8x8 sum[2][R];
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < 2; e++)
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < R; r++) sum[e][r] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint2 p = place(l);
+    for (uint k = 0; k < K; k += 32) {
+        // (the lane's words: of the turn's first or second 16 columns, half of the 64 rows)
+        ulong step = (ulong)at.x * (K / 16) + k / 16 + me / 2;
+        uint odd = me % 2, g = l / 4, t = l % 4;
+        GqHalf<BITS> codes(data + step * (128 * BITS), odd, l);
+        float4 s = float4(bfloat4(((device const packed_bfloat4*)(scales + (step / 2) * 64 + 8 * g))[odd])) * HELD, w[4];
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < 4; c++) w[c] = gq_weights<BITS>(codes.at(odd, c / 2, c % 2), s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // (a block a column after another: rows 32 `odd` + 8n + g of columns 16 (me / 2) + 8 (c / 2) + 2t + c % 2)
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < 4; c++) {
+            threadgroup half* to = tile + 64 * (8 * (2 * (me / 2) + c / 2) + 4 * odd) + 8 * (2 * t + c % 2) + g;
+#pragma clang loop unroll(full)
+            for (uint n = 0; n < 4; n++) to[64 * n] = half(w[c][n]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < 4; c++) {
+            simdgroup_half8x8 b[R];
+            simdgroup_float8x8 a[2];
+#pragma clang loop unroll(full)
+            for (uint r = 0; r < R; r++) simdgroup_load(b[r], tile + 64 * (8 * c + high + r), 8);
+#pragma clang loop unroll(full)
+            for (uint e = 0; e < 2; e++) {
+                float2 own = float2(*(device const packed_float2*)(x + (ulong)(first + 8 * e + p.x) * K + k + 8 * c + p.y));
+                a[e].thread_elements()[0] = own.x;
+                a[e].thread_elements()[1] = own.y;
+            }
+#pragma clang loop unroll(full)
+            for (uint r = 0; r < R; r++)
+#pragma clang loop unroll(full)
+                for (uint e = 0; e < 2; e++) simdgroup_multiply_accumulate(sum[e][r], a[e], b[r], sum[e][r]);
+        }
+    }
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < 2; e++)
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < R; r++) {
+            sum[e][r].thread_elements()[0] *= 1 / HELD;
+            sum[e][r].thread_elements()[1] *= 1 / HELD;
+            simdgroup_store(sum[e][r], y + (ulong)(first + 8 * e) * O + 64 * at.x + 8 * (high + r), O);
+        }
+}
+#define TURNS(BITS, H, TOKENS) \
+    template [[host_name("turns_" #BITS "_" #TOKENS)]] kernel void turns<BITS, H>( \
+        device const float*, device const uchar*, device const bfloat*, device float*, constant uint&, constant uint&, constant uint&, uint3, uint, uint);
+TURNS(6, 1, 64) TURNS(6, 2, 32) TURNS(5, 1, 64) TURNS(5, 2, 32) TURNS(4, 1, 64) TURNS(4, 2, 32)
+
+#endif
 
 #define FEW(BITS, TOKENS) \
     template [[host_name("few_" #BITS "_" #TOKENS)]] kernel void few<BITS, TOKENS>( \
