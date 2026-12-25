@@ -227,12 +227,15 @@ impl super::Dyn {
         for b in &self.big.slots {
             b.fill_async(0, self.dev.stream)?;
         }
+        // (as a pass that holds a prompt's rows says them (`Dyn::dec`): one of 17 rows and more that all decode is eager where its products are others (`pieces_pass`), and up to 16 rows the products
+        // are the same ones either way. With no word here a set of 17 to 64 rows held the products of rows that decode, and a prompt's chunk replayed them)
+        self.dec.set(0);
         self.pmode.set(Mode::Warm);
         let r = self.forward(&self.big, n, (pp, pp), 1);
         self.pmode.set(Mode::Eager);
-        r?;
-        self.dev.sync()?;
-        self.pieces_capture(n, (pp, pp), 1)
+        let r = r.and_then(|_| self.dev.sync()).and_then(|_| self.pieces_capture(n, (pp, pp), 1));
+        self.dec.set(usize::MAX);
+        r
     }
 
     /// A pass of the big model on its `n` rows (the embedding queued), which no whole graph takes: its pieces' replay where its size's set was captured (`Pieces::meet`;
