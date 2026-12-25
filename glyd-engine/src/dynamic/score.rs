@@ -5,16 +5,15 @@
 //! block's weights are decoded once for the chunk and its logits are one product; what a log-probability takes of a row (its largest logits, its sum of
 //! exponentials, the logit of the token that follows) goes from block to block, so a row's whole logits are never held.
 //!
-//! The logits are fp32: the product's sums as they are. A step's are bf16, 8 bits of significand: between 16 and 32 they are 0.125 apart, past 32 0.25, and a
-//! difference of two of them no finer. A figure that a text is judged by is not rounded so, though the reply's own (`logprobs`) are of the logits its token was
-//! chosen from.
+//! The logits are floats, as a step's: the product's sums as they are.
 //!
-//! A head whose matrix is not decoded a block at a time (`Dyn::head_source`) runs as a step's does, on `WHOLE` rows at a time, and its logits are a step's: bf16.
+//! A head whose matrix is not decoded a block at a time (`Dyn::head_source`) runs as a step's does, on `WHOLE` rows at a time.
 //!
 //! The figures are the prompt pass's: a row's last bits are those of the pass that ran it, as in every engine that reads a prompt's log-probabilities from its
 //! pass. Where replies are exact the prompt is read a token a step instead (`Dyn::score_refusal`).
 
-use super::{Dyn, HeadAfter};
+use super::Dyn;
+use super::LogitRows;
 use crate::dev::{copy_d2h_async, Buf, Pinned};
 use crate::ffi::Result;
 use crate::gpu_ops::GpuOps;
@@ -34,10 +33,10 @@ const COLS: usize = 4096;
 const WEIGHTS: usize = 32 << 20;
 
 /// The rows a head that is not decoded by blocks takes at a time, at most: fewer where its product has a workspace for fewer. Each group reads the head's weights
-/// once, so more rows read them fewer times. Whole scored prompts of 1,000 and 4,000 tokens were timed: on an L4 each step from 16 to 32 to 64 rows was faster,
-/// and on an RTX 4080 SUPER, where the workspace held 24 rows of that model's head, 24 were faster than 16. Past 64 a product decodes its matrix first, and there
-/// is no room for the head's. 64 rows of 262,144 logits are 32 MiB.
-const WHOLE: usize = 64;
+/// once, so more rows read them fewer times: whole scored prompts of 1,000 and 4,000 tokens were timed, on an L4, where each step from 16 to 32 to 64 rows was faster,
+/// and on an RTX 4080 SUPER, where the workspace held 24 rows of that model's head and 24 were faster than 16. Not 64: the logits of 32 rows of a vocabulary of
+/// 262,144 are 32 MiB, and the room is made beside a model that was planned to fill the card.
+const WHOLE: usize = 32;
 
 /// The entries a block has of a head of `vocab` entries, `hidden` wide: `COLS`, or as many as `WEIGHTS` holds, a multiple of 64.
 fn cols_of(vocab: usize, hidden: usize) -> usize {
@@ -47,13 +46,13 @@ fn cols_of(vocab: usize, hidden: usize) -> usize {
 /// The bytes of a room for `rows` rows and blocks of `cols` entries of a head `hidden` wide: the blocks' weights, their logits, their largest, and the rows' figures
 /// (`Room`).
 fn room_bytes(hidden: usize, rows: usize, cols: usize) -> usize {
-    2 * cols * hidden + 4 * rows * cols + rows * (4 * 4 * TOPK + 16)
+    2 * cols * hidden + LogitRows::bytes_of(cols, rows) + rows * (4 * 4 * TOPK + 16)
 }
 
 /// The most memory a model's room takes on the GPU for prompts in chunks of `chunk`: by blocks, or whole rows where that is more. The planner counts it
 /// (`super::rows::StepRoom`), which does not know how the head's matrix is held.
 pub(super) fn most_bytes(vocab: usize, hidden: usize, chunk: usize) -> usize {
-    let whole = 2 * vocab * WHOLE.min(chunk) + WHOLE.min(chunk) * (4 * 2 * TOPK + 16) + 4 * chunk;
+    let whole = LogitRows::bytes_of(vocab, WHOLE.min(chunk)) + WHOLE.min(chunk) * (4 * 2 * TOPK + 16) + 4 * chunk;
     room_bytes(hidden, ROWS.min(chunk), cols_of(vocab, hidden)).max(whole)
 }
 
@@ -66,9 +65,9 @@ fn cols_asked(vocab: usize, hidden: usize) -> usize {
 enum Logits {
     /// A block of `cols` entries at a time: its weights (bf16; none where the matrix is held so), its logits (fp32), and its largest logits (the token's place
     /// in it, its value), `TOPK` a row.
-    Blocks { cols: usize, weights: Option<Buf>, logits: Buf, top: [Buf; 2] },
-    /// The step's own head on whole rows: their logits (bf16; none where the step's own room holds as many rows), each row's best token and its logit.
-    Whole { logits: Option<Buf>, best: [Buf; 2] },
+    Blocks { cols: usize, weights: Option<Buf>, logits: LogitRows, top: [Buf; 2] },
+    /// The step's own head on whole rows: their logits (none where the step's own room holds as many rows), each row's best token and its logit.
+    Whole { logits: Option<LogitRows>, best: [Buf; 2] },
 }
 
 /// What a chunk's rows are read through.
@@ -174,7 +173,7 @@ impl Dyn {
             Some(from) => {
                 let (rows, cols) = (ROWS.min(self.chunk), cols.min(v));
                 let weights = matches!(from, Source::Decoded(_)).then(|| b(2 * cols * self.big.d.hidden)).transpose()?;
-                (rows, Logits::Blocks { cols, weights, logits: b(4 * cols * rows)?, top: [b(4 * TOPK * rows)?, b(4 * TOPK * rows)?] })
+                (rows, Logits::Blocks { cols, weights, logits: LogitRows::new(cols, rows)?, top: [b(4 * TOPK * rows)?, b(4 * TOPK * rows)?] })
             }
             None => {
                 let mut rows = WHOLE.min(self.chunk);
@@ -192,14 +191,14 @@ impl Dyn {
                 if rows == 0 {
                     return Ok(());
                 }
-                let logits = (self.head_room() < rows).then(|| b(2 * v * rows)).transpose()?;
+                let logits = (self.head_room() < rows).then(|| LogitRows::new(v, rows)).transpose()?;
                 (rows, Logits::Whole { logits, best: [b(4 * rows)?, b(4 * rows)?] })
             }
         };
         if crate::tune!("GLYD_ENGINE_SCORE_COLS").is_some() {
             match &logits {
-                Logits::Blocks { cols, .. } => eprintln!("glyd: a scored prompt's head on {cols} entries of {v} at a time, {rows} rows, fp32 logits"),
-                Logits::Whole { .. } => eprintln!("glyd: a scored prompt's head on {rows} whole rows at a time, bf16 logits"),
+                Logits::Blocks { cols, .. } => eprintln!("glyd: a scored prompt's head on {cols} entries of {v} at a time, {rows} rows"),
+                Logits::Whole { .. } => eprintln!("glyd: a scored prompt's head on {rows} whole rows at a time"),
             }
         }
         self.score = Some(Room {
@@ -245,14 +244,10 @@ impl Dyn {
         self.score.is_none().then_some("this model's head has no room for more rows than a step's")
     }
 
-    /// What the big model's head does after its product.
-    fn head_steps(&self) -> HeadSteps {
-        let (d, small) = (&self.big.d, &self.big.small);
-        let (mult, cap) = match super::head_after(d.softcap, d.logit_mult) {
-            HeadAfter::Scaled { mult, cap } => (mult, cap),
-            HeadAfter::Capped(cap) => (0.0, cap),
-            HeadAfter::Nothing => (0.0, 0.0),
-        };
+    /// What the head of part `p` does after its product.
+    pub(super) fn head_steps(&self, p: &super::Part) -> HeadSteps {
+        let (d, small) = (&p.d, &p.small);
+        let (mult, cap) = (d.logit_mult.max(0.0), d.softcap.max(0.0));
         let at = |k: Option<usize>| k.map_or(0, |k| small[k].ptr);
         let masked = d.masked.map_or((0, 0), |(a, b)| (a as i32, (b as usize).min(d.vocab) as i32));
         HeadSteps { chan: at(d.logit_chan), mult, cap, fix: at(d.correction), masked }
@@ -269,7 +264,7 @@ impl Dyn {
         let (Logits::Blocks { cols, weights, logits, top }, Some(from)) = (&r.logits, self.head_source()) else {
             return crate::ffi::err("a head that is not made by blocks");
         };
-        let (hl, steps) = (self.head_rows_in(&self.big, a, k)?, self.head_steps());
+        let (hl, steps) = (self.head_rows_in(&self.big, a, k)?, self.head_steps(&self.big));
         for v0 in (0..v).step_by(*cols) {
             let b = (*cols).min(v - v0);
             let w = match (&from, weights) {
@@ -280,13 +275,14 @@ impl Dyn {
                 (Source::Held(at), _) => at + (2 * v0 * hid) as u64,
                 (Source::Decoded(_), None) => return crate::ffi::err("no room for a block of the head's weights"),
             };
-            self.kern.gemm_f32_wide(s, hl, w, logits.ptr, k as i32, b as i32, hid as i32)?;
+            let logits = logits.at(0, k)?;
+            self.kern.gemm_f32_wide(s, hl, w, logits, k as i32, b as i32, hid as i32)?;
             if !steps.none() {
-                self.kern.logits_steps(s, logits.ptr, k, b, v0, &steps)?;
+                self.kern.logits_steps(s, logits, k, b, v0, &steps)?;
             }
-            self.kern.topk_f32(s, logits.ptr, b, k, 0, top[0].ptr, top[1].ptr)?;
-            self.kern.logits_fold(s, logits.ptr, k, b, v0, next, [top[0].ptr, top[1].ptr], [r.tok.ptr, r.val.ptr, r.sums.ptr, r.own.ptr])?;
-            each(v0, b, logits.ptr)?;
+            self.kern.topk_into(s, logits, b, k, 0, top[0].ptr, top[1].ptr)?;
+            self.kern.logits_fold(s, logits, k, b, v0, next, [top[0].ptr, top[1].ptr], [r.tok.ptr, r.val.ptr, r.sums.ptr, r.own.ptr])?;
+            each(v0, b, logits)?;
         }
         Ok(())
     }
@@ -345,20 +341,16 @@ impl Dyn {
                     })?;
                 }
                 Logits::Whole { logits, best } => {
-                    let logits = logits.as_ref().map_or(self.big.logits.ptr, |b| b.ptr);
+                    let logits = logits.as_ref().unwrap_or(&self.big.logits).at(0, k)?;
                     self.head_at(&self.big, a, k, [logits, best[0].ptr, best[1].ptr])?;
                     self.kern.topk_rows(s, logits, v as i32, k as u32, r.tok.ptr, r.val.ptr)?;
                     self.kern.exp_sum_rows(s, logits, v as i32, k as u32, best[1].ptr, 1.0, r.sums.ptr)?;
-                    self.kern.gather_row(s, logits, v, 0, r.next.ptr + (4 * a) as u64, k, r.own.ptr)?;
+                    self.kern.gather_row(s, logits, r.next.ptr + (4 * a) as u64, k, r.own.ptr)?;
                     if wanted {
                         self.dev.sync()?;
-                        let mut w = vec![0u16; k * v];
+                        let mut w = vec![0f32; k * v];
                         crate::dev::read_dev(logits, &mut w)?;
-                        let mut row = vec![0f32; v];
-                        for (j, x) in w.chunks(v).enumerate() {
-                            row.iter_mut().zip(x).for_each(|(y, &x)| *y = f32::from_bits((x as u32) << 16));
-                            read(j, 0, v, &row);
-                        }
+                        read(0, 0, v, &w);
                     }
                 }
             }

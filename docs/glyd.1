@@ -723,7 +723,7 @@ Flags:
 .br
 \-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
 .TP
-.B glyd doctor [\-\-bundle [FILE]] [\-\-no\-logs] [\-\-report [MODEL ...]]
+.B glyd doctor [\-\-short] [\-\-bundle [FILE]] [\-\-no\-logs] [\-\-report [MODEL ...]]
 What this computer has for running models, each check with the line that fixes it.
 .br
 \-\-bundle writes the same as one file to attach to an issue. \-\-report prints a short report to share in public: the computer's lines, the models named and the latest crash record (glyd run, serve or service ended by a panic or an engine error: written in the state folder, the last 5 kept, GLYD_NO_CRASH_RECORD=1 turns it off), with no folder, token, prompt or other model's name; it is sent nowhere.
@@ -741,6 +741,8 @@ Flags:
 \-\-no\-logs: the bundle without the service's logs
 .br
 \-\-report: a short report to share in public: the computer's lines, the MODELs named after it and the latest crash record
+.br
+\-\-short: a few lines: the GPU, the memory and the disk, and in full only what there is to fix
 .TP
 .B glyd backend [list | fetch [NAME ...] | install FILE | remove NAME | export DIR | retry]
 The packages of GPU kernels: what each is worth on this GPU, one fetched, installed from a file or removed.

@@ -501,6 +501,10 @@ pub trait Run {
     fn held_experts(&mut self) -> Result<Option<Vec<(Vec<u16>, Vec<u16>)>>> {
         Ok(None)
     }
+    /// How many prompt rows read every token their indexer had by plain attention; None: no such indexer, or no view of it.
+    fn whole_rows(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// One row of an engine's indexer in a traced pass (`dynamic::PickTrace`): its position, its picks (the positions its query attends to, in order), and the
@@ -672,6 +676,9 @@ fn widen(v: Vec<Vec<u16>>) -> Vec<Vec<f32>> {
 impl Run for Dyn {
     fn describe(&self) -> String {
         Dyn::describe(self)
+    }
+    fn whole_rows(&self) -> Option<usize> {
+        self.whole_took()
     }
     fn reset(&mut self) -> Result<()> {
         Dyn::reset(self)
@@ -6377,7 +6384,8 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
                     (Some(f), false, None) => f(&dir, &fx, lb)?,
                     _ => true,
                 };
-                let ok = chosen.unwrap_or(v.ok) && experts.as_ref().is_none_or(|e| e.0) && also;
+                let whole = run.whole_rows();
+                let ok = chosen.unwrap_or(v.ok) && experts.as_ref().is_none_or(|e| e.0) && also && whole != Some(0);
                 let bound = format!("{}; {}", bound_words(&lb.bound), held.tag());
                 let name = path.file_name().unwrap_or_default().to_string_lossy().replace(".json.gz", "");
                 println!(
@@ -6407,6 +6415,9 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
                 }
                 if let Some((good, line)) = &experts {
                     println!("       {}{line}", if *good { "" } else { "FAIL " });
+                }
+                if let Some(rows) = whole {
+                    println!("       {}{rows} rows of prompts under their indexer's budget by plain attention", if rows > 0 { "" } else { "FAIL " });
                 }
                 if !ok {
                     failed.push(format!("{name} at {}", lb.level));
@@ -6803,7 +6814,7 @@ pub const KIND_BOUND: Bound = Bound::Kl { mean: BESIDE_KL.0, max: BESIDE_KL.1, t
 
 /// How many of their grid's floor (`grid_floor`, the rows' mean) the rows of a lossless level may be from the reference's, where that is wider than the
 /// kind's bound (`grid_bound`): the KL's mean, and its largest. The kind's bound was set on the random models, whose heads are drawn small (logits of an
-/// RMS about 0.5). A release's largest logits are 8 to 32; the engine writes its logits in bf16, as the release's readers in bf16 do, and a bf16 there is
+/// RMS about 0.5). A release's largest logits are 8 to 32; a release's readers in bf16 write them in bf16 (the engine's are floats), and a bf16 there is
 /// 1/16 or 1/8 from the next: a row of f32 logits rounded to bf16 and nothing else is KL 8e-5 to 3.3e-4 from itself in the mean (1.1e-3 at a row), past
 /// the kind's bound with no engine in it. What bf16 activations between the layers add grows with the logits' size as the floor does. Measured on
 /// granite-4.2-3b at penguin, 128 rows of tokens by a rule and 256 of a text (benchmarks/gpu/rtx4080s-lossless-bound-2026-12-06), in floors: the engine
@@ -6813,7 +6824,7 @@ pub const KIND_BOUND: Bound = Bound::Kl { mean: BESIDE_KL.0, max: BESIDE_KL.1, t
 /// 2.1e-6). LFM3-1.7B is past both (6.4 to 30 and about 200) and no reader of it in bf16 was run: it fails this bound too, and that is open.
 pub const GRID_TIMES: (f64, f64) = (8.0, 100.0);
 
-/// A reference's row against itself written as an engine writes logits, each the nearest bf16: `kl_of`'s KL (its largest logits, the rest as one bin whose
+/// A reference's row against itself written as a reader in bf16 writes logits, each the nearest bf16: `kl_of`'s KL (its largest logits, the rest as one bin whose
 /// sum is left as it is). The floor of any row of bf16 logits against this one, whatever computed it: it grows with the square of the logits' size.
 pub fn grid_floor(want: &Row) -> f64 {
     let lq: Vec<f64> = want.logits.iter().map(|&l| crate::runtime::reference::bf16(l) as f64 - want.lse).collect();
@@ -9625,6 +9636,7 @@ mod tests {
     /// The RTX 4080 SUPER's qwen35 pin recorded again on 2026-12-05 on that case's new draw (`QWEN35_HEAD`); the L4's pin of the case was of the draw
     /// before it and is gone until an L4 records the new one (`logitsrecord qwen35 --from engine --bound bits --out tests/logits` there): an L4 holds
     /// qwen35 to its reference alone till then.
+    /// Both cards' pins and digests recorded again on 2026-12-24, when a step's logits became floats: a row's hash is now of its floats, where it was of the same sums rounded to 16 bits.
     #[test]
     fn a_pin_is_found_by_its_kernel_set() {
         use crate::fold::kernel_set;
@@ -9642,10 +9654,10 @@ mod tests {
             by_key.entry(key.clone()).or_default().push(format!("{}@{level}", fx.case));
             if *key == rtx {
                 let want = match (fx.case.as_str(), level.as_str()) {
-                    ("dense", "penguin") => ("c10bf3a7802bd57f", "26899fdc2b62608f"),
-                    ("nemotron-h", "penguin") => ("6d103e0f42360970", "12d93c41a0347be4"),
-                    ("nemotron-h", "kestrel") => ("34d5145cc7cbcafa", "948a3e63162b8853"),
-                    ("qwen35", "penguin") => ("1dc07bb64d5a584a", "b3e49a58f57f4984"),
+                    ("dense", "penguin") => ("4fc9d113d587c40e", "36a15a22ac826b3f"),
+                    ("nemotron-h", "penguin") => ("2ee103c9b16c0ab7", "c574995612427b50"),
+                    ("nemotron-h", "kestrel") => ("1c92be33a8c2e0b0", "a1d3cf4a4f1e6fb8"),
+                    ("qwen35", "penguin") => ("3d7cbe910dd7da6f", "f9950fb14d00bb6a"),
                     other => panic!("{other:?}: a pin of the RTX 4080 SUPER not named here"),
                 };
                 let hash = |r: &Row| format!("{:016x}", r.hash);
@@ -14338,8 +14350,8 @@ fn time_rows(e: &Dyn, rows: usize, v: usize) -> Result<(f64, f64)> {
         x ^= x << 17;
         x
     };
-    let bits: Vec<u16> = (0..rows * v).map(|_| ((((rnd() % 2000) as f32 / 100.0) - 10.0).to_bits() >> 16) as u16).collect();
-    let logits = Buf::new(2 * rows * v)?;
+    let bits: Vec<f32> = (0..rows * v).map(|_| (rnd() % 2000) as f32 / 100.0 - 10.0).collect();
+    let logits = Buf::new(4 * rows * v)?;
     logits.write(0, &bits)?;
     let samplers = || -> Vec<Sampler> {
         (0..rows)
@@ -14369,9 +14381,8 @@ fn time_rows(e: &Dyn, rows: usize, v: usize) -> Result<(f64, f64)> {
         dev.sync()?;
         let mut toks = Vec::new();
         for (r, s) in host_s.iter_mut().enumerate() {
-            let mut w = vec![0u16; v];
-            logits.read(2 * r * v, &mut w)?;
-            let row: Vec<f32> = w.into_iter().map(|b| f32::from_bits((b as u32) << 16)).collect();
+            let mut row = vec![0f32; v];
+            logits.read(4 * r * v, &mut row)?;
             toks.push(s.sample(&row));
         }
         if step >= warm {
@@ -14389,7 +14400,7 @@ fn time_rows(e: &Dyn, rows: usize, v: usize) -> Result<(f64, f64)> {
         let res: Vec<crate::sampler::Resolved> =
             gpu_s.iter_mut().map(|s| s.proc().map(|p| p.resolve(v))).collect::<Option<_>>().ok_or_else(|| Error("a request with no changes".into()))?;
         let list: Vec<(usize, &crate::sampler::Resolved)> = res.iter().enumerate().collect();
-        // SAFETY: `rows` rows of v bf16 logits and TOPK candidates' room for each; the stream is synchronized before the candidates are read and before the next step's queue
+        // SAFETY: `rows` rows of v logits and TOPK candidates' room for each; the stream is synchronized before the candidates are read and before the next step's queue
         unsafe {
             kern.topk_rows(dev.stream, logits.ptr, v as i32, rows as u32, tok.ptr, val.ptr)?;
             g.queue(kern, dev, &list, logits.ptr, tok.ptr, val.ptr)?;

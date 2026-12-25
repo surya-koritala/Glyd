@@ -107,9 +107,12 @@ pub struct PassCost {
 /// Seconds a prompt token's product takes per parameter by the kernels made for speed (products.metal): 512 tokens x [8192, 2560] in 6.6 to 6.9 ms.
 pub const PRODUCT_S: f64 = 6.5e-13;
 /// How many times that a parameter costs by the plain kernels: a dense matrix of f32 values, or of columns not in sixteens (4.7 s for 512 tokens x 1e9);
-/// a pack of a layout with no kernel of its own, or experts gathered (0.85 s for 8 tokens x 3.7e9).
+/// a pack of a layout with no kernel of its own (0.85 s for 8 tokens x 3.7e9).
 pub const PLAIN: f64 = 14.0;
 pub const PLAIN_PACK: f64 = 45.0;
+/// How many times that a chosen expert's parameter costs by the experts' kernels (products.metal: six, five and four bits), whose pairs of one expert in a
+/// prompt's chunk are fewer than its tokens: the middle of what an Apple M2 took over chunks of 32 to 512 tokens, for 32 to 128 experts of 512 to 896 rows.
+pub const EXPERTS: f64 = 6.0;
 /// Seconds a prompt token's attention takes per position per query width (110.5 ms for 512 tokens x 32,768 positions x 2,560), and how many times that
 /// where the heads are not of the prompt's kernel (90.8 ms for 512 tokens x 3,728 positions x 2,560).
 pub const ATTN_S: f64 = 2.6e-12;

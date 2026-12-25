@@ -767,6 +767,41 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     assert_eq!(LoadPlan { head: Head::None, ..exact }, six("--no-draft"));
 }
 
+/// A server says that it leaves out the draft model of the model's own kind exactly where its plan holds none (`sizing::own_draft_for`), and names how it is loaded; a plan that
+/// holds it, `run` and `--no-draft` say nothing.
+#[test]
+fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
+    let dir = model_dir("draftleft", "gemma-4-12B", &fixture("gemma4_12b_config.json"));
+    let m = format!("{}:wren", dir.display());
+    let own = model_dir("draftleft", "assistant", r#"{"model_type": "gemma4_unified_assistant"}"#);
+    let own = own.to_str().unwrap();
+    let of = |words: &[&str]| {
+        let a = args(&[words, &["--machine", "h100", "--context", "2048"][..]].concat());
+        let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+        (p.users, p.draft > 0, crate::cli::draft_left(&a, &dir))
+    };
+    // (with no number of users a server takes four)
+    for (users, n) in [(None, 4), (Some("1"), 1), (Some("2"), 2), (Some("4"), 4), (Some("16"), 16)] {
+        let mut words = vec!["serve", &m, "--draft", own];
+        words.extend(users.iter().flat_map(|u| ["--users", u]));
+        let (planned, held, said) = of(&words);
+        assert_eq!((planned, held), (n, n == 1));
+        assert_eq!(held, said.is_none(), "{n} users: {said:?}");
+        assert!(said.is_none_or(|s| s.contains(&format!("for {n} users")) && s.contains("--users 1 ")));
+    }
+    assert_eq!(of(&["serve", &m, "--users", "4", "--no-draft"]), (4, false, None));
+    let (_, held, said) = of(&["run", &m, "--draft", own]);
+    assert!(held && said.is_none(), "{said:?}");
+    // (the one packed with the model, by the repo beside the release the pack was made from, not by the pack's own name)
+    let packed = model_dir("draftnamed", "gemma-4-12B-wren", &fixture("gemma4_12b_config.json"));
+    std::fs::write(packed.join("glyd.json"), r#"{"format": "glyd-v7", "layout": "i4x", "source": {"repo": "google/gemma-4-12B-it-qat"}, "packs": {}}"#)
+        .unwrap();
+    std::fs::create_dir_all(packed.join("draft")).unwrap();
+    std::fs::write(packed.join("draft/config.json"), r#"{"model_type": "gemma4_unified_assistant"}"#).unwrap();
+    let said = crate::cli::draft_left(&args(&["serve", packed.to_str().unwrap()]), &packed).unwrap();
+    assert!(said.contains(" google/gemma-4-12B-it-qat-assistant,"), "{said}");
+}
+
 /// The room of a round of guesses (`dynamic::guess_room`), which a model with recurrent states needs once for the whole engine: in the plan's work, the same whatever the users, and none where
 /// guessing is turned off or the model's own draft head follows the sequences, whose guesses need places and no round. It takes little of what a reply needs more (`guessed_or_plain`): on a card that the plan fills, the level and the context stay what they are without it, and the
 /// room comes out of what the plan keeps free.

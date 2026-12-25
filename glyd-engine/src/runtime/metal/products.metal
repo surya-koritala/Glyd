@@ -45,27 +45,32 @@ template <uint BITS, typename V> inline V gq_weights(V codes, V s) {
     return fma(w, s * -65536.0f, w * (s * 65537.0f));
 }
 
-// The parts' sums of a group's rows (`HIGH` a token, TOKENS tokens a part) added in order and written: each lane of one SIMD group its rows.
-template <uint HIGH, uint TOKENS>
-inline void join(threadgroup const float* sums, device float* y, uint O, uint T, uint block, uint first, uint parts, uint l) {
-    for (uint i = 0; i < min(TOKENS, T - first); i++)
-        for (uint o = l; o < min(HIGH, O - HIGH * block); o += 32) {
+// The tokens of a group: where each one's input row begins, and where its products by the group's rows go. (A group of fewer tokens than it takes runs its
+// last again, and writes it once: `join`'s n.)
+template <uint TOKENS> struct Rows {
+    device const float* in[TOKENS];
+    device float* out[TOKENS];
+};
+
+// The parts' sums of a group's rows (`high` of the HIGH a token, the first n of TOKENS tokens a part) added in order and written: each lane of one SIMD
+// group its rows.
+template <uint HIGH, uint TOKENS> inline void join(threadgroup const float* sums, Rows<TOKENS> rows, uint n, uint high, uint parts, uint l) {
+    for (uint i = 0; i < min(TOKENS, n); i++)
+        for (uint o = l; o < high; o += 32) {
             float v = 0.0f;
             for (uint p = 0; p < parts; p++) v += sums[(p * TOKENS + i) * HIGH + o];
-            y[(ulong)(first + i) * O + HIGH * block + o] = v;
+            rows.out[i][o] = v;
         }
 }
 
-// Up to `TOKENS` tokens a group by a block layout of `BITS` [O, K]. Groups (O / 64, ceil(T / TOKENS)) of P SIMD groups, each a part of the columns of the
-// group's 64 rows; a lane has two rows and all their columns. sums: P TOKENS 64 floats.
+// The first n of up to `TOKENS` tokens by 64 rows (row block `block`) of a block layout of `BITS` and K columns, in a group of P SIMD groups, each a part
+// of the columns; a lane has two rows and all their columns. sums: P TOKENS 64 floats.
 template <uint BITS, uint TOKENS>
-kernel void few(device const float* x [[buffer(0)]], device const uchar* data [[buffer(1)]], device const bfloat* scales [[buffer(2)]],
-                device float* y [[buffer(3)]], constant uint& K [[buffer(4)]], constant uint& O [[buffer(5)]], constant uint& T [[buffer(6)]],
-                threadgroup float* sums [[threadgroup(0)]], uint3 at [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]],
-                uint part [[simdgroup_index_in_threadgroup]], uint parts [[simdgroups_per_threadgroup]]) {
+inline void few_block(Rows<TOKENS> rows, uint n, device const uchar* data, device const bfloat* scales, uint K, ulong block, threadgroup float* sums, uint l,
+                      uint part, uint parts) {
     // (the lane's rows: 8 n + g for the two n of its pair in its half of the block)
-    uint g = l / 4, q = l % 4, half_ = q / 2, pair = q % 2, runs = K / 32, first = at.y * TOKENS, from = part * runs / parts, to = (part + 1) * runs / parts;
-    ulong start = (ulong)at.x * runs + from;
+    uint g = l / 4, q = l % 4, half_ = q / 2, pair = q % 2, runs = K / 32, from = part * runs / parts, to = (part + 1) * runs / parts;
+    ulong start = block * runs + from;
     // A step: the low four bits of its codes in words of two rows and two columns each way, the bits above, where the layout has them, before those.
     device const uint* words = (device const uint*)(data + 2 * start * (128 * BITS));
     device const packed_bfloat2* scale = (device const packed_bfloat2*)(scales + start * 64) + 4 * g + q;
@@ -76,8 +81,7 @@ kernel void few(device const float* x [[buffer(0)]], device const uchar* data [[
 #pragma clang loop unroll(full)
     for (uint i = 0; i < TOKENS; i++) {
         sum[i] = 0.0f;
-        // (a group of fewer tokens than it takes runs its last again, and writes it once)
-        in[i] = x + (ulong)min(first + i, T - 1) * K + 32 * from + (TOKENS == 1 ? 4 * q : l);
+        in[i] = rows.in[i] + 32 * from + (TOKENS == 1 ? 4 * q : l);
     }
     for (uint r = 0; r < to - from; r++) {
         float2 s = float2(bfloat2(scale[32 * r]));
@@ -114,30 +118,44 @@ kernel void few(device const float* x [[buffer(0)]], device const uchar* data [[
 #pragma clang loop unroll(full)
     for (uint i = 0; i < TOKENS; i++)
 #pragma clang loop unroll(full)
-        for (uint n = 0; n < 2; n++) sums[(part * TOKENS + i) * 64 + 16 * q + 8 * n + g] = sum[i][n];
+        for (uint two = 0; two < 2; two++) sums[(part * TOKENS + i) * 64 + 16 * q + 8 * two + g] = sum[i][two];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (part == 0) join<64, TOKENS>(sums, y, O, T, at.x, first, parts, l);
+    if (part == 0) join<64, TOKENS>(sums, rows, n, 64, parts, l);
 }
 
-// The same by dense bf16 [O, K] of any O and K: groups (ceil(O / 32), ceil(T / TOKENS)), a lane one row. sums: P TOKENS 32 floats.
-template <uint TOKENS>
-kernel void few_dense(device const float* x [[buffer(0)]], device const bfloat* w [[buffer(1)]], device float* y [[buffer(3)]],
-                      constant uint& K [[buffer(4)]], constant uint& O [[buffer(5)]], constant uint& T [[buffer(6)]],
-                      threadgroup float* sums [[threadgroup(0)]], uint3 at [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]],
-                      uint part [[simdgroup_index_in_threadgroup]], uint parts [[simdgroups_per_threadgroup]]) {
-    uint runs = K / 32, first = at.y * TOKENS, from = part * runs / parts, to = (part + 1) * runs / parts;
-    device const bfloat* row = w + (ulong)min(32 * at.x + l, O - 1) * K;
-    device const float* in[TOKENS];
-    float sum[TOKENS];
+// The rows of the tokens `first` to `first + TOKENS` of T, one after another in x [T, K] and in y [T, O], the products from row `at` of each.
+template <uint TOKENS> inline Rows<TOKENS> close(device const float* x, device float* y, uint K, uint O, uint T, uint first, uint at) {
+    Rows<TOKENS> rows;
 #pragma clang loop unroll(full)
     for (uint i = 0; i < TOKENS; i++) {
-        in[i] = x + (ulong)min(first + i, T - 1) * K;
-        sum[i] = 0.0f;
+        ulong t = min(first + i, T - 1);
+        rows.in[i] = x + t * K;
+        rows.out[i] = y + t * O + at;
     }
+    return rows;
+}
+
+// Up to `TOKENS` tokens a group by a block layout of `BITS` [O, K]. Groups (O / 64, ceil(T / TOKENS)) as `few_block`'s.
+template <uint BITS, uint TOKENS>
+kernel void few(device const float* x [[buffer(0)]], device const uchar* data [[buffer(1)]], device const bfloat* scales [[buffer(2)]],
+                device float* y [[buffer(3)]], constant uint& K [[buffer(4)]], constant uint& O [[buffer(5)]], constant uint& T [[buffer(6)]],
+                threadgroup float* sums [[threadgroup(0)]], uint3 at [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]],
+                uint part [[simdgroup_index_in_threadgroup]], uint parts [[simdgroups_per_threadgroup]]) {
+    uint first = at.y * TOKENS;
+    few_block<BITS, TOKENS>(close<TOKENS>(x, y, K, O, T, first, 64 * at.x), T - first, data, scales, K, at.x, sums, l, part, parts);
+}
+
+// The same by dense bf16 of any K: `high` rows, 32 at most, a lane one (`row`, its K weights). sums: P TOKENS 32 floats.
+template <uint TOKENS>
+inline void few_dense_block(Rows<TOKENS> rows, uint n, device const bfloat* row, uint K, uint high, threadgroup float* sums, uint l, uint part, uint parts) {
+    uint runs = K / 32, from = part * runs / parts, to = (part + 1) * runs / parts;
+    float sum[TOKENS];
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < TOKENS; i++) sum[i] = 0.0f;
     for (uint r = from; r < to; r++) {
         float own[TOKENS];
 #pragma clang loop unroll(full)
-        for (uint i = 0; i < TOKENS; i++) own[i] = in[i][32 * r + l];
+        for (uint i = 0; i < TOKENS; i++) own[i] = rows.in[i][32 * r + l];
         uint4 held[4];
 #pragma clang loop unroll(full)
         for (uint c = 0; c < 4; c++) held[c] = uint4(((device const packed_uint4*)row)[4 * r + c]);
@@ -153,11 +171,22 @@ kernel void few_dense(device const float* x [[buffer(0)]], device const bfloat* 
     if (part + 1 == parts)
         for (uint k = 32 * runs; k < K; k++)
 #pragma clang loop unroll(full)
-            for (uint i = 0; i < TOKENS; i++) sum[i] = fma(float(row[k]), in[i][k], sum[i]);
+            for (uint i = 0; i < TOKENS; i++) sum[i] = fma(float(row[k]), rows.in[i][k], sum[i]);
 #pragma clang loop unroll(full)
     for (uint i = 0; i < TOKENS; i++) sums[(part * TOKENS + i) * 32 + l] = sum[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (part == 0) join<32, TOKENS>(sums, y, O, T, at.x, first, parts, l);
+    if (part == 0) join<32, TOKENS>(sums, rows, n, high, parts, l);
+}
+
+// Up to `TOKENS` tokens a group by dense bf16 [O, K] of any O and K: groups (ceil(O / 32), ceil(T / TOKENS)) as `few_dense_block`'s.
+template <uint TOKENS>
+kernel void few_dense(device const float* x [[buffer(0)]], device const bfloat* w [[buffer(1)]], device float* y [[buffer(3)]],
+                      constant uint& K [[buffer(4)]], constant uint& O [[buffer(5)]], constant uint& T [[buffer(6)]],
+                      threadgroup float* sums [[threadgroup(0)]], uint3 at [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]],
+                      uint part [[simdgroup_index_in_threadgroup]], uint parts [[simdgroups_per_threadgroup]]) {
+    uint first = at.y * TOKENS;
+    few_dense_block<TOKENS>(close<TOKENS>(x, y, K, O, T, first, 32 * at.x), T - first, w + (ulong)min(32 * at.x + l, O - 1) * K, K, min(32u, O - 32 * at.x),
+                            sums, l, part, parts);
 }
 
 // A tile: the weights of 64 rows and 16 columns, a column after another, as f32.
@@ -244,6 +273,121 @@ kernel void own(device const float* x [[buffer(0)]], device const uchar* data [[
     }
 }
 
+// `own` for the first n of 8 `EIGHTS` tokens whose rows are anywhere: a SIMD group brings the 16 columns of a step to its tile's side, a lane four values of
+// one row of each eight (`mine`, moved to the lane's columns). room: P times OWN_APART floats.
+constant uint OWN_APART = TILE + 256;
+// What the values brought from a buffer wait for before they are loaded: both kinds of memory. On an Apple M2 (macOS 26) the wait for threadgroup memory alone
+// let a SIMD group load places that the plain copy had not reached yet, in some runs and not in others.
+constant mem_flags COPIED = mem_flags::mem_device | mem_flags::mem_threadgroup;
+template <uint BITS, uint EIGHTS>
+inline void own_apart(Rows<8 * EIGHTS> rows, uint n, device const uchar* data, device const bfloat* scales, uint K, ulong block, threadgroup float* room,
+                      uint l, uint part, uint parts) {
+    threadgroup float* tile = room + OWN_APART * part;
+    threadgroup float* near = tile + TILE;
+    uint runs = K / 32;
+    simdgroup_float8x8 sum[EIGHTS][8];
+    device const float* mine[EIGHTS];
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < EIGHTS; e++) {
+        mine[e] = rows.in[8 * e + l / 4] + 4 * (l % 4);
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < 8; r++) sum[e][r] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    uint end = part + 1 == parts ? K / 16 : 2 * ((part + 1) * runs / parts);
+    for (uint step = 2 * (part * runs / parts); step < end; step++) {
+        fill<BITS>(tile, data, scales, K, block, step, l);
+#pragma clang loop unroll(full)
+        for (uint e = 0; e < EIGHTS; e++) ((threadgroup packed_float4*)(near + 128 * e))[l] = *(device const packed_float4*)(mine[e] + 16 * step);
+        simdgroup_barrier(COPIED);
+#pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; i++) {
+            simdgroup_float8x8 a[EIGHTS], w;
+#pragma clang loop unroll(full)
+            for (uint e = 0; e < EIGHTS; e++) simdgroup_load(a[e], near + 128 * e + 8 * i, 16);
+#pragma clang loop unroll(full)
+            for (uint r = 0; r < 8; r++) {
+                simdgroup_load(w, tile + 512 * i + 8 * r, 64);
+#pragma clang loop unroll(full)
+                for (uint e = 0; e < EIGHTS; e++) simdgroup_multiply_accumulate(sum[e][r], a[e], w, sum[e][r]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < EIGHTS; e++)
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < 8; r++) simdgroup_store(sum[e][r], tile + 512 * e + 8 * r, 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 32 * part + l; i < 64 * min(n, 8 * EIGHTS); i += 32 * parts) {
+        float v = 0.0f;
+        for (uint p = 0; p < parts; p++) v += room[OWN_APART * p + i];
+        rows.out[i / 64][i % 64] = v;
+    }
+}
+
+// The rows of the first n of up to `TOKENS` pairs of `list`: pair j reads row j / topk of x [., K] and writes row j of y [., O], from its row `at`.
+template <uint TOKENS>
+inline Rows<TOKENS> apart(device const float* x, device float* y, device const uint* list, uint K, uint O, uint topk, uint n, uint at) {
+    Rows<TOKENS> rows;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < TOKENS; i++) {
+        uint j = list[min(i, n - 1)];
+        rows.in[i] = x + (ulong)(j / topk) * K;
+        rows.out[i] = y + (ulong)j * O + at;
+    }
+    return rows;
+}
+
+// The first n of up to `TOKENS` pairs of `list` (`apart`) by 64 rows, from row `out`, of the matrix [O, K] at row `at` of a stack of them.
+template <uint BITS, uint TOKENS>
+inline void few_apart(device const float* x, device float* y, device const uint* list, uint n, device const uchar* data, device const bfloat* scales, uint K,
+                      uint O, uint topk, ulong at, uint out, threadgroup float* sums, uint l, uint part, uint parts) {
+    if (BITS != 16) {
+        few_block<BITS, TOKENS>(apart<TOKENS>(x, y, list, K, O, topk, n, out), n, data, scales, K, (at + out) / 64, sums, l, part, parts);
+        return;
+    }
+    // (a lane has one row of a dense stack: 32 of the 64, then the others)
+#pragma clang loop unroll(full)
+    for (uint o = out; o < out + 64; o += 32) {
+        few_dense_block<TOKENS>(apart<TOKENS>(x, y, list, K, O, topk, n, o), n, (device const bfloat*)data + (at + o + l) * K, K, 32, sums, l, part, parts);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// The experts' products: E matrices [O, K] end to end, in a block layout of `BITS` or (16) dense bf16, O a multiple of 64, K of 16; pair j the row j / topk
+// of x by its expert's, its products in row j of y, zeros where its expert is past the last. The pairs that chose one expert go together, by the plan that
+// `moe_plan` makes: groups (O / 64, runs), each a run's at most 16 pairs. runs [., 3]: a run's expert, its first place in `list` and its pairs (none: a run
+// left over); list: the pairs, those of one expert together. A run goes by the kernel its number of pairs takes, as `cut` (gpu.rs) has it for the products of
+// every token, in their order of adding, the parts by the launch's. `FEW_PAIRS`: the runs of up to four pairs, room P times 256 floats; else those of more, room P
+// times OWN_APART (one kernel for both would hold the memory and the registers of the larger for the smaller, and a core would run fewer groups at once).
+template <uint BITS, bool FEW_PAIRS>
+kernel void experts(device const float* x [[buffer(0)]], device const uchar* data [[buffer(1)]], device const bfloat* scales [[buffer(2)]],
+                    device float* y [[buffer(3)]], constant uint& K [[buffer(4)]], constant uint& O [[buffer(5)]], constant uint& topk [[buffer(6)]],
+                    constant uint& E [[buffer(7)]], device const uint* list [[buffer(8)]], device const packed_uint3* runs [[buffer(9)]],
+                    threadgroup float* room [[threadgroup(0)]], uint3 at [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]],
+                    uint part [[simdgroup_index_in_threadgroup]], uint parts [[simdgroups_per_threadgroup]]) {
+    uint3 run = uint3(runs[at.y]);
+    uint e = run.x, n = run.z, out = 64 * at.x;
+    device const uint* pairs = list + run.y;
+    if (n == 0 || (n <= 4) != FEW_PAIRS) return;
+    if (e >= E) {
+        for (uint i = 0; part == 0 && i < n; i++)
+            for (uint o = l; o < 64; o += 32) y[(ulong)pairs[i] * O + out + o] = 0.0f;
+        return;
+    }
+    ulong row = (ulong)e * O, block = (row + out) / 64;
+    if (!FEW_PAIRS && n > 8)
+        own_apart<BITS, 2>(apart<16>(x, y, pairs, K, O, topk, n, out), n, data, scales, K, block, room, l, part, parts);
+    else if (!FEW_PAIRS)
+        own_apart<BITS, 1>(apart<8>(x, y, pairs, K, O, topk, n, out), n, data, scales, K, block, room, l, part, parts);
+    else if (n > 2)
+        few_apart<BITS, 4>(x, y, pairs, n, data, scales, K, O, topk, row, out, room, l, part, parts);
+    else if (n == 2)
+        few_apart<BITS, 2>(x, y, pairs, n, data, scales, K, O, topk, row, out, room, l, part, parts);
+    else
+        few_apart<BITS, 1>(x, y, pairs, n, data, scales, K, O, topk, row, out, room, l, part, parts);
+}
+
 // The most SIMD groups of a group of the products of many tokens, each with a tile of its own.
 constant uint TILES = 4;
 
@@ -319,3 +463,10 @@ MANY(6, 1) MANY(6, 2) MANY(6, 4) MANY(5, 1) MANY(5, 2) MANY(5, 4) MANY(4, 1) MAN
         device const float*, device const uchar*, device const bfloat*, device float*, constant uint&, constant uint&, constant uint&, threadgroup float*, uint3, uint, uint, uint);
 FEW(6, 1) FEW(6, 2) FEW(6, 4) FEW(5, 1) FEW(5, 2) FEW(5, 4) FEW(4, 1) FEW(4, 2) FEW(4, 4) FEW_DENSE(1) FEW_DENSE(2) FEW_DENSE(4)
 OWN(6, 1) OWN(6, 2) OWN(5, 1) OWN(5, 2) OWN(4, 1) OWN(4, 2) OWN(16, 2)
+
+#define EXPERTS(BITS, NAME, FEW_PAIRS) \
+    template [[host_name("experts_" #BITS "_" NAME)]] kernel void experts<BITS, FEW_PAIRS>( \
+        device const float*, device const uchar*, device const bfloat*, device float*, constant uint&, constant uint&, constant uint&, constant uint&, \
+        device const uint*, device const packed_uint3*, threadgroup float*, uint3, uint, uint, uint);
+EXPERTS(16, "4", true) EXPERTS(6, "4", true) EXPERTS(5, "4", true) EXPERTS(4, "4", true)
+EXPERTS(16, "16", false) EXPERTS(6, "16", false) EXPERTS(5, "16", false) EXPERTS(4, "16", false)

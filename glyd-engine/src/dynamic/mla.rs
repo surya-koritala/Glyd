@@ -27,6 +27,7 @@
 use super::{Dyn, ModelDesc, Op, Part, Slot};
 use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Error, Result};
+use crate::kern::scores::{blocks, held_keys, Ask, Scores};
 use crate::kern::{lists, RowKern, Rows};
 use crate::kern35::Mat;
 use crate::launch;
@@ -139,6 +140,15 @@ impl IdxPick {
             IdxScore::F32 { dim, .. } => dim,
             IdxScore::Release => 128,
         }
+    }
+
+    /// The first position whose row may leave out a token it sees, by the pick's own description: the row of a position before it has no more complete entries than
+    /// the pick keeps, so it reads all of them, as their tokens, and the tokens of the open entry after them (kernels/mla.cu `idx_pick`). None where the description
+    /// does not say so: entries that are not read as their tokens, an open entry left out, candidates another pick made, a row's own entry kept beside the others,
+    /// the picks that are masks, whose heads keep each its own, and a latent attention's, whose operation takes its rows by itself (`Op::Mla`).
+    pub fn whole_below(&self) -> Option<usize> {
+        let tokens = matches!(self.keys, IdxKeys::Pools(_)) && self.expand && self.tail;
+        (tokens && self.cand.is_none() && !self.own).then(|| (self.top_k + 1) * self.ratio.max(1) - 1)
     }
 }
 
@@ -908,7 +918,7 @@ pub(crate) struct KernMla {
     small_f32: crate::kt::small_linear_f32,
     absorb: crate::kt::mla_absorb,
     pool: crate::kt::idx_pool,
-    score: crate::kt::idx_score,
+    score: Scores,
     score_bf16: crate::kt::idx_score_bf16,
     pick: crate::kt::idx_pick,
     blocks: crate::kt::idx_blocks,
@@ -945,7 +955,7 @@ impl KernMla {
             small_f32: dev.typed()?,
             absorb: dev.typed()?,
             pool: dev.typed()?,
-            score: dev.typed()?,
+            score: Scores::load(dev)?,
             score_bf16: dev.typed()?,
             pick: dev.typed()?,
             blocks: dev.typed()?,
@@ -1266,18 +1276,38 @@ impl Dyn {
         let (s, k, n) = (self.dev.stream, &self.km, at.rows as u32);
         match x.score {
             IdxScore::F32 { dim, scale } => {
-                let smem = ((x.heads * (dim + 1) + x.heads + 8 * dim) * 4) as u32;
                 // (a pool's key in its last token's row of a ring, or a row a pool; the head weights a row's, or the same ones for every row where unweighted)
-                let (pstep, poff) = if matches!(x.keys, IdxKeys::Pools(_)) { (1, 0) } else { (x.ratio as i32, x.ratio as i32 - 1) };
-                let wsr = if x.weighted { x.heads as i32 } else { 0 };
-                launch!(k.score, [(at.emax as u32).div_ceil(8), n, 1], [256, 1, 1], smem smem, s;
-                    at.q, (x.heads * dim) as i32, at.w, wsr, at.w32 as i32, at.keys, at.stride as i32, pstep, poff, at.tab, at.ts as i64, at.pos, at.scores, at.emax as i32,
-                    x.heads as i32, dim as i32, x.ratio as i32, x.top_k as i32, scale, x.wscale)?;
+                let (pstep, poff) = if matches!(x.keys, IdxKeys::Pools(_)) { (1, 0) } else { (x.ratio, x.ratio - 1) };
+                k.score.run(
+                    s,
+                    &Ask {
+                        q: at.q,
+                        w: at.w,
+                        wsr: if x.weighted { x.heads } else { 0 },
+                        w32: at.w32,
+                        keys: at.keys,
+                        stride: at.stride,
+                        pstep,
+                        poff,
+                        tab: at.tab,
+                        ts: at.ts,
+                        pos: at.pos,
+                        scores: at.scores,
+                        emax: at.emax,
+                        rows: at.rows,
+                        heads: x.heads,
+                        dim,
+                        ratio: x.ratio,
+                        top_k: x.top_k,
+                        scale,
+                        wscale: x.wscale,
+                    },
+                )?;
             }
             IdxScore::Release => {
                 // (the queries and weights, then idx_score_bf16's warps' terms: at most 64 heads)
                 let smem = (x.heads * 129 * 4 + 8 * 64 * 4) as u32;
-                launch!(k.score_bf16, [n, (at.emax as u32).div_ceil(8), 1], [256, 1, 1], smem smem, s;
+                launch!(k.score_bf16, [n, blocks(at.rows, at.emax.div_ceil(8)) as u32, 1], [256, 1, 1], smem smem, s;
                     at.q, at.w, x.wscale, at.keys, at.tab, at.ts as i64, at.pos, at.scores, x.heads as i32, x.ratio as i32, at.emax as i32)?;
             }
         }
@@ -1286,7 +1316,8 @@ impl Dyn {
         match x.cand {
             Some(Cand::Publish { block, top }) => {
                 launch!(k.blocks, [n, 1, 1], [256, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, block as i32, c.bsc, c.bmax as i32, c.nent)?;
-                launch!(k.pick, [n, 1, 1], [1024, 1, 1], s; c.bsc, c.bmax as i32, at.pos, 1i32, top as i32, 1i32, 0i32, c.blocks, top as i32, c.nblocks, c.nent, 0i32, 0i32, 0i32)?;
+                let (smem, room) = held_keys(c.bmax);
+                launch!(k.pick, [n, 1, 1], [1024, 1, 1], smem smem, s; c.bsc, c.bmax as i32, at.pos, 1i32, top as i32, 1i32, 0i32, c.blocks, top as i32, c.nblocks, c.nent, 0i32, 0i32, 0i32, room)?;
             }
             Some(Cand::Inside { block, top }) => {
                 launch!(k.inside, [n, 1, 1], [256, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, block as i32, c.blocks, top as i32, c.nblocks)?;
@@ -1295,7 +1326,8 @@ impl Dyn {
         }
         let masked = matches!(x.cand, Some(Cand::Inside { .. })) as i32;
         let expand = if x.expand { x.ratio } else { 1 } as i32;
-        launch!(k.pick, [n, 1, 1], [1024, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, x.top_k as i32, expand, x.tail as i32, at.sel, at.sk as i32, at.cnt, 0u64, masked, x.own as i32, win as i32)
+        let (smem, room) = held_keys(at.emax);
+        launch!(k.pick, [n, 1, 1], [1024, 1, 1], smem smem, s; at.scores, at.emax as i32, at.pos, x.ratio as i32, x.top_k as i32, expand, x.tail as i32, at.sel, at.sk as i32, at.cnt, 0u64, masked, x.own as i32, win as i32, room)
     }
 
     /// `Op::Mla` (of part `p`) on n rows at positions `pos`: the input products, the q latent's norm and q's product; each sequence's key-value latents normed into its
@@ -1765,6 +1797,42 @@ pub(super) fn windowed_rings(layers: &[Vec<Op>], rings: &mut [super::Ring]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first position whose row may leave a token out: with pools of 4 and 2 of them kept, position 10 sees two whole pools and the three tokens after them and reads all
+    /// eleven, position 11 completes a third pool and has to choose. Asked only of picks read as their tokens with the open pool's after them: candidates of another pick, a
+    /// row's own group kept, blocks read as entries, and the picks that are masks have no such position.
+    #[test]
+    fn a_row_reads_every_token_until_its_whole_pools_are_more_than_the_pick_keeps() {
+        let x = IdxPick {
+            heads: 4,
+            ratio: 4,
+            top_k: 2,
+            expand: true,
+            tail: true,
+            wscale: 1.0,
+            score: IdxScore::F32 { dim: 128, scale: 1.0 },
+            keys: IdxKeys::Pools(2),
+            weighted: false,
+            cand: None,
+            own: false,
+        };
+        assert_eq!(x.whole_below(), Some(11));
+        // (kernels/mla.cu `idx_pick`'s own count: a row at `pos` has (pos + 1) / ratio whole pools and keeps them all where they are at most top_k)
+        for (ratio, top_k) in [(1usize, 3usize), (2, 4), (4, 2), (4, 512), (8, 5)] {
+            let whole = IdxPick { ratio, top_k, ..x.clone() }.whole_below().unwrap();
+            assert!((0..whole).all(|pos| (pos + 1) / ratio <= top_k) && (whole + 1) / ratio > top_k, "pools of {ratio}, {top_k} kept: {whole}");
+        }
+        for y in [
+            IdxPick { expand: false, ..x.clone() },
+            IdxPick { tail: false, ..x.clone() },
+            IdxPick { own: true, ..x.clone() },
+            IdxPick { cand: Some(Cand::Inside { block: 4, top: 2 }), ..x.clone() },
+            IdxPick { keys: IdxKeys::Entries(2), ..x.clone() },
+            IdxPick { keys: IdxKeys::Ring(2), ..x.clone() },
+        ] {
+            assert_eq!(y.whole_below(), None, "{y:?}");
+        }
+    }
 
     /// dots3.note's indexed layers have an indexer and a gate a head: the gate's product, written after the picks, has a room of its own, and the indexer's
     /// head weights' room (which a pick trace reads after the operation) holds the indexer's heads alone. Its sliding layers' gate and its indexed layers'
