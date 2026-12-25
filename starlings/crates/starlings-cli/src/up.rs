@@ -2472,7 +2472,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
                 "cluster",
                 "init",
                 "--listen",
-                &format!("{host}:{}", registry_port()),
+                &SocketAddr::new(host, registry_port()).to_string(),
             ],
         )?;
         daemons.start(coordinator, &[])?;
@@ -2504,8 +2504,8 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         println!("Starlings on this machine, the first of {}:", o.machines);
         summary(&o, Some(layers))?;
         println!(
-            "  cluster  on {host}:{} (this LAN); a machine joins it by a yes typed here",
-            registry_port()
+            "  cluster  on {} (this LAN); a machine joins it by a yes typed here",
+            SocketAddr::new(host, registry_port())
         );
         (me, standby, level) = (0, o.standby, o.level.clone());
         if let Some(standby) = standby {
@@ -2524,7 +2524,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
                 "cluster",
                 "init",
                 "--listen",
-                &format!("{host}:{}", registry_port()),
+                &SocketAddr::new(host, registry_port()).to_string(),
             ],
         )?;
         // (until they have joined, a machine without the model's files takes them from here: #450)
