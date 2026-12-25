@@ -2878,6 +2878,44 @@ mod tests {
             assert!(task.join().unwrap().is_err());
         });
     }
+    /// A machine says where it is with its heartbeat, and may say it anew; a word that no machine
+    /// of a cluster can mean counts as none.
+    #[test]
+    fn a_machine_says_where_it_is_and_only_a_private_address_counts() {
+        let (_temp, path, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, Role::Worker, "moving-worker");
+        let listener =
+            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
+        let at = listener.local_addr().unwrap();
+        authority
+            .invite(&files, "moving", at, Role::Worker)
+            .unwrap();
+        let invite = Invitation::load(&files, "moving").unwrap();
+        let device = path.parent().unwrap().join("device");
+        let mut client = RegistryClient::open(&device, worker, invite).unwrap();
+        authority.start_registry().unwrap();
+        let mut says = |ip: Option<&str>| {
+            client.stands_at(ip.map(|ip| ip.parse().unwrap()));
+            thread::scope(|s| {
+                let reader = authority.enrollment_reader().unwrap();
+                s.spawn(|| match listener.accept().unwrap().registry(reader) {
+                    Ok(RegistryRequest::Heartbeat(pending)) => pending.respond().unwrap(),
+                    _ => panic!("no heartbeat"),
+                });
+                client.heartbeat(None).unwrap();
+            });
+            let at = authority.registry_nodes().unwrap()[0].at;
+            at.map(|ip| ip.to_string())
+        };
+        assert_eq!(says(None), None);
+        assert_eq!(says(Some("192.168.1.7")).as_deref(), Some("192.168.1.7"));
+        assert_eq!(says(Some("fd00::7")).as_deref(), Some("fd00::7"));
+        for no_place in ["8.8.8.8", "0.0.0.0", "224.0.0.1", "2001:db8::1", "fe80::1"] {
+            assert_eq!(says(Some(no_place)), None, "{no_place}");
+        }
+        assert_eq!(says(Some("10.0.0.7")).as_deref(), Some("10.0.0.7"));
+        assert_eq!(says(None), None);
+    }
     /// A machine that looks for its cluster at another address goes to the coordinator it enrolled
     /// with and to no other: not to another cluster's, nor to anything that says nothing.
     #[test]

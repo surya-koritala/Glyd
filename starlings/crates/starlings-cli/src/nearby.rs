@@ -392,7 +392,10 @@ mod tests {
         // what this program announces, it reads
         let own = cluster("den", "[fd00::1]:9743");
         let announced = own.record(Waits::New).unwrap().as_resolved_service();
-        assert_eq!(Cluster::read(&announced), Some(own));
+        assert_eq!(Cluster::read(&announced), Some(own.clone()));
+        // (one that waits for its own is another kind of record: no new machine lists it)
+        let back = own.record(Waits::Own).unwrap();
+        assert_ne!(back.get_type(), Waits::New.service());
         assert_eq!(announced.get_properties().len(), 4);
     }
     #[test]

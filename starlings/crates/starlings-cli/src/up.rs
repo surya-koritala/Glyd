@@ -4120,9 +4120,7 @@ impl Calls {
     }
     /// Announced from now on, or no longer, as `seen` has the machines.
     fn keep(&mut self, seen: &[Option<Presence>]) {
-        let after = if self.moved { 0 } else { CALLED_AFTER };
-        let missing = |p: &Presence| p.why.is_some() && p.away_ms.0 >= after;
-        if !seen.iter().flatten().any(missing) {
+        if !calls(seen, self.moved) {
             self.on = None;
         } else if self.on.is_none()
             && let Some(cluster) = self.cluster.take()
@@ -4143,6 +4141,14 @@ impl Calls {
 /// A machine is called once it has been away for this many milliseconds, and looks for its
 /// coordinator once it has not heard it for as long.
 const CALLED_AFTER: u64 = 10_000;
+/// Whether the cluster is announced to its own machines: only while one of them is missing, and
+/// at once where this machine has `moved`, since they ask at its old address.
+fn calls(seen: &[Option<Presence>], moved: bool) -> bool {
+    let after = if moved { 0 } else { CALLED_AFTER };
+    seen.iter()
+        .flatten()
+        .any(|p| p.why.is_some() && p.away_ms.0 >= after)
+}
 
 /// When the cluster is planned again, by what the registry says of its machines (#200).
 struct Roll {
@@ -5228,9 +5234,36 @@ struct Seeks {
     /// Since when the coordinator is not heard.
     silent: Option<Instant>,
     networks: Option<nearby::Look>,
-    /// Where it was asked for in vain, and since when these are kept.
+    tries: Tries,
+}
+/// Where the coordinator was asked for in vain, and since when these are kept.
+#[derive(Default)]
+struct Tries {
     tried: std::collections::BTreeSet<SocketAddr>,
     cleared: Option<Instant>,
+}
+impl Tries {
+    /// The next of the `announced` addresses to ask at: none it is `asked` for at already, and
+    /// each once in `TRIED_AGAIN`.
+    fn next(
+        &mut self,
+        announced: impl IntoIterator<Item = SocketAddr>,
+        asked: &[SocketAddr],
+        now: Instant,
+    ) -> Option<SocketAddr> {
+        if self.due(now) {
+            self.tried.clear();
+            self.cleared = Some(now);
+        }
+        let known = |at: &SocketAddr| asked.contains(at) || self.tried.contains(at);
+        let at = announced.into_iter().find(|at| !known(at))?;
+        self.tried.insert(at);
+        Some(at)
+    }
+    fn due(&self, now: Instant) -> bool {
+        self.cleared
+            .is_none_or(|t| now.saturating_duration_since(t) >= TRIED_AGAIN)
+    }
 }
 impl Seeks {
     fn look(&mut self, joined: &Joined, saved: &SavedJoin) -> Option<Went> {
@@ -5256,21 +5289,18 @@ impl Seeks {
         }
         let networks = self.networks.as_mut()?;
         networks.news();
-        // (anyone can announce anything: one address is tried in a look, each once a minute, and
-        // is taken only where the cluster's coordinator proves its key)
-        let asked = saved.asked(joined.first);
-        let known = |at: &SocketAddr| asked.contains(at) || self.tried.contains(at);
-        let new = networks.seen().all().map(|(_, c)| c.at).find(|a| !known(a));
-        let flooded = networks.flooded();
-        if self.cleared.is_none_or(|t| t.elapsed() >= TRIED_AGAIN) {
-            self.tried.clear();
-            self.cleared = Some(Instant::now());
-            if flooded {
-                self.networks = None;
-            }
+        // (anyone can announce anything: one address is tried in a look, and is taken only where
+        // the cluster's coordinator proves its key. Where more was announced than is kept, what is
+        // there is asked for anew each time the tries begin again)
+        let now = Instant::now();
+        let anew = self.tries.due(now) && networks.flooded();
+        let announced: Vec<SocketAddr> = networks.seen().all().map(|(_, c)| c.at).collect();
+        if anew {
+            self.networks = None;
         }
-        let at = new?;
-        self.tried.insert(at);
+        let at = self
+            .tries
+            .next(announced, &saved.asked(joined.first), now)?;
         let state = private(&joined.worker).ok()?;
         starlings_security::coordinator_answers(&state, at).then_some(Went::Found(at))
     }
@@ -5308,6 +5338,45 @@ mod tests {
         let elsewhere = "10.0.0.9:9741".parse().unwrap();
         saved.found(elsewhere);
         assert_eq!(saved.asked(first), [elsewhere]);
+    }
+    /// Whoever announces what they like has one address asked in a look, and each once a minute;
+    /// where the coordinator is asked for anyway is not one of them.
+    #[test]
+    fn announced_addresses_are_tried_one_at_a_time_and_each_once_a_minute() {
+        let at = |n: u8| std::net::SocketAddr::from(([10, 0, 0, n], 9741));
+        let mut tries = super::Tries::default();
+        let begun = std::time::Instant::now();
+        let after = |s: u64| begun + std::time::Duration::from_secs(s);
+        let announced = [at(1), at(2), at(3)];
+        assert_eq!(tries.next(announced, &[at(1)], after(0)), Some(at(2)));
+        assert_eq!(tries.next(announced, &[at(1)], after(2)), Some(at(3)));
+        assert_eq!(tries.next(announced, &[at(1)], after(4)), None);
+        assert_eq!(tries.next(announced, &[at(1)], after(59)), None);
+        assert_eq!(tries.next([at(4)], &[at(1)], after(59)), Some(at(4)));
+        assert_eq!(tries.next(announced, &[at(1)], after(60)), Some(at(2)));
+    }
+    /// The cluster is announced to its own machines only while one of them is missing.
+    #[test]
+    fn a_whole_cluster_is_not_announced() {
+        let there = super::Presence {
+            state: super::PresenceState::Here,
+            why: None,
+            away_ms: starlings_protocol::Decimal(0),
+            steady_ms: starlings_protocol::Decimal(60_000),
+            split: false,
+        };
+        let away = |ms| super::Presence {
+            state: super::PresenceState::Quiet,
+            why: Some(super::Why::Ended),
+            away_ms: starlings_protocol::Decimal(ms),
+            steady_ms: starlings_protocol::Decimal(0),
+            split: false,
+        };
+        assert!(!super::calls(&[Some(there), Some(there), None], false));
+        assert!(!super::calls(&[Some(there), Some(there)], true));
+        assert!(!super::calls(&[Some(there), Some(away(9_999))], false));
+        assert!(super::calls(&[Some(there), Some(away(10_000))], false));
+        assert!(super::calls(&[Some(there), Some(away(1))], true));
     }
     /// `up` waits for READY, and finds a machine lost, by the list of `cluster nodes`: a line that
     /// comes beside it is no part of that list.
