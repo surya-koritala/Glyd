@@ -108,10 +108,26 @@ pub fn guesses_of(c: &ModelConfig) -> Option<usize> {
     Some(block - (block > 0 && !said("sample_from_anchor").and_then(Value::as_bool).unwrap_or(MARKOVS.contains(&c.arch.as_str()))) as usize)
 }
 
+/// The file some releases keep an embedding of the block's open places in, trained apart from their checkpoint, which their mask token's row does not hold.
+const OWN_MASK: &str = "mask_embedding.pt";
+
+/// Refuses the drafter in `dir` where it keeps such an embedding (`OWN_MASK`): read without it, it would guess from another block than it was trained on. The folder asked is the one it was given
+/// by, for a 16-bit copy of a quantized one holds its tensors alone.
+pub(crate) fn mask_in_the_model(dir: &std::path::Path) -> Result<()> {
+    match dir.join(OWN_MASK).exists() {
+        true => err(format!(
+            "the draft model in {}: an embedding of its own for the block's open places ({OWN_MASK}), where the model's row of its mask token is read",
+            dir.display()
+        )),
+        false => Ok(()),
+    }
+}
+
 /// The description of the drafter in `dir`, for the model `target`, from its config and its checkpoint's headers: every tensor it reads is there, at the
 /// shape the config makes.
 pub fn drafter_in(dir: &std::path::Path, target: Target) -> Result<Drafter> {
     let label = dir.join("config.json").display().to_string();
+    mask_in_the_model(dir)?;
     let have = names::index_names(dir)?;
     let d = describe_drafter(&ModelConfig::load(dir)?, target, Some(&have)).map_err(|e| e.context(&label))?;
     let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
@@ -826,7 +842,8 @@ mod tests {
     }
 
     /// The checks' small random drafter opens from its files beside the model it was drawn for, and drafts on the reference: not one token over and over, and
-    /// other ones after another context. Files of another shape than its config makes are refused by the tensor's name.
+    /// other ones after another context. Files of another shape than its config makes are refused by the tensor's name, and an
+    /// embedding of its own for the block's open places by its file's.
     #[cfg(feature = "dev")]
     #[test]
     fn a_small_random_drafter_opens_and_drafts() {
@@ -856,6 +873,10 @@ mod tests {
         assert_eq!((a.len(), b.len()), (15, 15));
         assert!(a.iter().collect::<BTreeSet<_>>().len() > 4, "{a:?}");
         assert_ne!(a, b);
+        std::fs::write(own.join(OWN_MASK), b"").unwrap();
+        let e = drafter_in(&own, t).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("an embedding of its own for the block's open places"), "{e}");
+        std::fs::remove_file(own.join(OWN_MASK)).unwrap();
         let config = std::fs::read_to_string(own.join("config.json")).unwrap();
         std::fs::write(own.join("config.json"), config.replace("\"selector_rank\": 64", "\"selector_rank\": 32")).unwrap();
         let e = drafter_in(&own, t).map(|_| ()).unwrap_err().msg;

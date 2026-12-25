@@ -2437,6 +2437,11 @@ pub fn resolve_args(a: &mut Args) -> Option<i32> {
 /// `resolve_args` of the draft model's folder.
 fn resolve_draft(a: &mut Args, plan: bool) -> Option<i32> {
     let named = a.flag("draft").filter(|d| Path::new(d).is_dir())?.to_string();
+    if let Err(e) = crate::runtime::drafter::mask_in_the_model(Path::new(&named)) {
+        let r = Refusal::unsupported(e.msg, "Run without it: --no-draft");
+        Ui::new().refuse(&r);
+        return Some(r.code);
+    }
     match resolve(&named, &|s: &str| eprintln!("{s}"), plan) {
         Ok(Some(dir)) => {
             crate::plan::note_folder(&dir, &named);

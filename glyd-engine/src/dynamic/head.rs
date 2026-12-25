@@ -1090,7 +1090,9 @@ pub(super) fn load_of(dir: &std::path::Path, o: &super::Opts, k: Option<usize>) 
 /// whose passes begin at positions 0, 3 and 7. Those rows are held to the same rows read by their picks too, and such a run that holds none of them fails. With `--split` (the `qwen4x` case), (1) again with the model's
 /// layers in stages (src/dynamic/split.rs; GPU 0 for each where `--devices` is not given), its head on the last: the tokens and rows the model's alone, and
 /// each round's tokens the one-GPU drafted engine's (the head drafts there as on one GPU). `CASE+q4`: the case's model with its tables on the host stored
-/// at 4 bits (the reference reads the values they decode to). An error where any fails.
+/// at 4 bits (the reference reads the values they decode to). `CASE+block`, `+block-mean`, `+spark` and `+wide` (`logits::block_beside`): a small random block draft model beside the case's model in
+/// the head's place, plain, reading the mean of several residual streams, causal with a Markov head and sinks, and that one in a release's shapes. `--plant` (`block::Astray`): a mistake in what such a
+/// draft model reads or chooses among, which has to be seen. An error where any fails.
 #[cfg(feature = "dev")]
 pub fn check(a: &crate::args::Args) -> Result<()> {
     // (CASE+q4: its tables on the host stored at 4 bits, `logits::tables_at_4_bits`)

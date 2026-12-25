@@ -977,7 +977,8 @@ impl Dyn {
         };
         let head = self.follows.as_ref().and(self.draft.as_ref()).map(|dr| {
             let (users, k) = (self.seqs.len(), self.head_guesses_most());
-            let what = if dr.head.is_some() { "the model's draft head" } else { "the draft model" };
+            // (a block draft model of its own checkpoint runs as a head does, and is none of the model's)
+            let what = if dr.head.is_some() && super::block::front(&dr.p.d).is_none() { "the model's draft head" } else { "the draft model" };
             // (what a step has, not what it was planned to: past the rows that keep their own bits a model without experts guesses nothing)
             let rows = (users > 1).then(|| match ModelStep::draft_rows(self, users, false).saturating_sub(users) {
                 0 => format!(", none in a step of all {users}"),
