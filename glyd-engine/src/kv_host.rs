@@ -599,7 +599,11 @@ impl Rates {
 /// Whether a copy back from the host priced at `copy` seconds (`Rates::secs`; None: no copy was measured yet, which no block on the host of a served model
 /// leaves so) is taken rather than its `tokens` tokens run again, at the rate this run's prompt passes have gone at (`pass_tokens` in `pass_ns`): where it takes
 /// less than `MARGIN` of the recompute. With no prompt pass or no copy measured there is nothing to weigh, and the copy is taken.
+/// (a development build's GLYD_ENGINE_KV_HOST_BACK=1: every copy is taken, so that a check of the blocks that come back has some on a GPU that would sooner run the tokens again)
 pub fn pays(copy: Option<f64>, tokens: usize, pass_tokens: u64, pass_ns: u64) -> bool {
+    if crate::tune!("GLYD_ENGINE_KV_HOST_BACK").is_some_and(|v| v != "0") {
+        return true;
+    }
     let Some(copy) = copy else { return true };
     if pass_tokens == 0 {
         return true;
