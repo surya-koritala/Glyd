@@ -34,8 +34,8 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   without it, what fits, up to 32,768 at a level (served to several users, what fits each of them, at least 4,096). `--users N`
   (4 if not given) is how many requests run at once: 1 to 64 for a model on one GPU, as many as the GPU's memory holds (the server says how many); a model
   over several GPUs (in stages, or every layer across them) as many as every GPU holds beside its part of the model; a model with an operation that takes
-  one sequence runs one request at a time (the others wait in order). A model's own draft model (Gemma 4's) guesses for one user at a time: a server of
-  several does not load it and says so at its start, and one of `--users 1` loads it.
+  one sequence runs one request at a time (the others wait in order). A model's own draft model (Gemma 4's) guesses for up to
+  16 users at once: a server of more does not load it and says so at its start.
 - The keys and values are in bf16 pages, or in the lossless 12-bit pages where `GLYD_KV=lossless` asks for them (where the model's attention has heads of 128, 256 or 512 channels or is a latent attention, and no draft model runs beside it) and the plan finds that
   they reserve no more than bf16 pages for the context and users asked: both formats are lossless, so the plan never takes a lower level for the 12-bit pages. The plan chooses and the loader
   follows it. The start's `Plan:` line says which (`keys and values in bf16` / `in 12-bit pages`) and `fit --json` has it as `kv_format` (`bf16` or `12-bit`); `/v1/glyd/info`'s `precision.kv` says what was loaded.
@@ -1413,7 +1413,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   inside the thinking is held there, as vLLM holds it (its thinking is then not followed: no budget, no count of it). They do nothing to a regular
   expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
-  (`limits.concurrency`), a model over several GPUs to as many as every GPU holds; a model with a draft model, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets,
+  (`limits.concurrency`), a model over several GPUs to as many as every GPU holds; a model with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets,
   bit for bit, whatever else runs, on one GPU or several, for every model it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts in the expert cache, across GPUs or at the hummingbird level, and Kimi-K3 and ERNIE 5.5 (their experts work in a latent space), decode one sequence a step (their
   replies are not held to the bit at several rows there), and a request sent back to wait (for room, or for the KV cache made smaller while another
   program wants the GPU's memory) runs again as it first ran, its prompt as a prompt and each token it wrote a step. There is one exception: a model whose expert cache has the host compute
@@ -1482,14 +1482,14 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 - `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. A draft is
   kept only where it is the model's own token at that place, or the request's own draw there, so a reply is the same tokens drafted or not, a sampled one for
   the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. On a model with no experts, or with
-  all of them in one GPU's memory, a step of up to 16 rows, drafts among them, gives each the bits of its own (with no experts, of up to 48 where the engine's own
-  few-row products suit the model's matrices: Ada GPUs of 58 processors and more); a step of more rows, one that reads a prompt beside them, and on a model with
-  experts in the expert cache, across GPUs or at the hummingbird level any step of several rows may part a reply
+  all of them in one GPU's memory, a step of up to 16 rows, drafts among them, gives each the bits of its own. From 17 to 64 rows
+  that all decode it is one other set of bits, the same at any of those counts (with no experts, where the engine's own few-row products suit the model's matrices: Ada GPUs of 58 processors and
+  more). So a step of more than 16 rows, one that reads a prompt beside them, and on a model with experts in the expert cache, across GPUs or at the hummingbird level any step of several rows may part a reply
   where two tokens are nearly as likely, or a draw falls next to the edge between two. `--exact-replies` holds every reply to the reply alone and drafts
   nothing: prompt lookup is off, the model's own draft head is left out, and a model that has a draft model needs `--no-draft` beside it. A server whose model
   it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
   `--no-draft` turns drafting off for every request.
-  The drafts are a draft model's where there is one; else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
+  The drafts are a draft model's where there is one (Gemma 4's own, which reads the model's keys and values, guesses for every user at once as a draft head does, and has its room as one has); else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
   server loads at every level but penguin (where it does not yet, and says so). Where `--context` says how long a conversation is, that is held first and the
   head loaded where there is room beside it; where it does not, the head has its room before the context grows over the GPU, down to 8,192 tokens a user, and
   the plan says what the context would be without it. The head takes memory: on a GPU the model and its conversations fill, each conversation is shorter with

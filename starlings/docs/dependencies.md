@@ -35,7 +35,7 @@ not a legal opinion or a project license selection.
 | [rcgen](https://github.com/rustls/rcgen) | 0.14.10 | MIT OR Apache-2.0 | Key, CSR and certificate generation; CSR signature verification |
 | [ring](https://github.com/briansmith/ring) | 0.17.14 | Apache-2.0 AND ISC | Shared crypto provider and OS randomness |
 | [x509-parser](https://github.com/rusticata/x509-parser) | 0.18.1 | MIT OR Apache-2.0 | Complete DER consumption and certificate/public-key inspection |
-| [private-fs](https://github.com/orielhaim/private-fs) | 0.1.0 (0.1.x range; lockfile pinned) | MIT OR Apache-2.0 | Native protected file creation, validation and durable publication |
+| [private-fs](https://github.com/orielhaim/private-fs) | 0.1.0, a copy with one change in `third_party/private-fs` | MIT OR Apache-2.0 | Native protected file creation, validation and durable publication |
 | [rusqlite](https://github.com/rusqlite/rusqlite) | 0.40.2 | MIT | Atomic invitation/member transactions |
 | libsqlite3-sys | 0.38.2 | MIT wrapper; bundled SQLite public domain | Reproducible SQLite build on four CI platforms |
 | [tempfile](https://github.com/Stebalien/tempfile) | 3.27.0, test only | MIT OR Apache-2.0 | Isolated temporary test directories |
@@ -49,7 +49,9 @@ parser or certificate-chain verifier is implemented.
 security contract and Unix/Windows source were inspected; four-platform tests
 exercise creation, enrollment persistence and refusal of broadened file access.
 Its retained-handle approach avoids application-owned Unix ACL and Windows DACL
-code. A future upgrade requires the same platform/security review. No independent
+code. The copy's one change (an ordinary user's files on kernels that refuse
+`AT_EMPTY_PATH`) is described in `third_party/README.md`. A future upgrade requires the same
+platform/security review. No independent
 audit, power-cut test, network-filesystem guarantee or secure-enclave storage is
 claimed. GLY-205 must include the complete transitive notices before distribution.
 

@@ -172,7 +172,7 @@ fn the_releases_draft_head_is_planned_beside_a_server() {
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     assert!((0.45..0.60).contains(&gib(h.weights)), "{:.3} GiB", gib(h.weights));
     assert!((1024..4096).contains(&h.per_token), "{} bytes a token", h.per_token);
-    assert!(!h.room.places() && !h.experts);
+    assert!(h.room.as_ref().is_some_and(|r| !r.places()) && !h.experts);
     for users in [1usize, 4] {
         let n = lv.needs(layout, users, false, true, 0);
         let least = (60..400u64).map(|x| x << 27).find(|&free| sizing::one_gpu(&n, free, Some(ctx), "g").is_ok()).expect("a GPU that holds the model");
