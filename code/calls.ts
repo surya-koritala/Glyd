@@ -21,19 +21,23 @@ const must = async (command: string[]) => {
 }
 
 async function mac(program: string): Promise<Closed> {
+  // (each refusal of this sandbox has its mark: macOS's own services run in sandboxes too, and what those refuse is in the same log)
+  const mark = `glyd-code-offline-${process.pid}-${Date.now()}`
   const rules = `(version 1)
 (allow default)
-(deny network-outbound)
+(deny network-outbound (with message "${mark}"))
 (allow network-outbound (remote ip "localhost:*"))
 (allow network-outbound (remote unix-socket))
-(deny network-outbound (literal "/private/var/run/mDNSResponder"))`
+(deny network-outbound (literal "/private/var/run/mDNSResponder") (with message "${mark}"))`
   const inside = (command: string[]) => ["/usr/bin/sandbox-exec", "-p", rules, ...command]
   const since = new Date(Date.now() - 1000)
   const start = `${since.getFullYear()}-${[since.getMonth() + 1, since.getDate()].map((one) => String(one).padStart(2, "0")).join("-")} ${since.toTimeString().slice(0, 8)}`
   const refused = async () =>
-    [...(await must(["/usr/bin/log", "show", "--style", "compact", "--start", start, "--predicate", 'eventMessage CONTAINS "network-outbound" AND eventMessage CONTAINS "deny"'])).matchAll(/(\S+)\(\d+\) deny\(\d+\) network-outbound(?: (.*))?/g)].map(
-      (one) => ({ who: one[1]!, what: one[2]?.trim() ?? "" }),
-    )
+    (await must(["/usr/bin/log", "show", "--style", "ndjson", "--start", start, "--predicate", `eventMessage CONTAINS "${mark}"`]))
+      .split("\n")
+      .filter((line) => line.startsWith("{") && line.includes("eventMessage"))
+      .map((line) => String((JSON.parse(line) as { eventMessage: string }).eventMessage).match(/(\S+)\(\d+\) deny\(\d+\) network-outbound(?: (.*))?/))
+      .flatMap((one) => (one ? [{ who: one[1]!, what: one[2]?.trim() ?? "" }] : []))
   await run(inside(["/usr/bin/nc", "-w", "2", "203.0.113.9", "8443"]))
   await run(inside(["/usr/bin/nc", "-w", "2", "example.invalid", "8443"]))
   await Bun.sleep(3000)

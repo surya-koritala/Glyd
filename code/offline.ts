@@ -166,7 +166,8 @@ const drawn = (word: string) => {
   let colour = ""
   for (const piece of screen.matchAll(/\x1b\[([0-9;]*)m|\x1b\[[0-9;?]*[ -/]*[@-~]|([^\x1b]+)/g)) {
     if (piece[1] !== undefined) colour = piece[1].match(/38;2;\d+;\d+;\d+/)?.[0] ?? (/^0?$|(^|;)39(;|$)/.test(piece[1]) ? "" : colour)
-    else if (piece[2]?.trim() === word) found.add(colour)
+    // (two words of one colour may come in one piece)
+    else if (piece[2]?.split(/\s+/).includes(word)) found.add(colour)
   }
   return found
 }
