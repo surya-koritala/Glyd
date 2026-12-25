@@ -480,6 +480,18 @@ impl Dyn {
         self.blocks_past.replace((0, past)).0
     }
 
+    /// The end of the furthest pass that checked a round's guesses (`Dyn::verify_rows`) since this was asked last.
+    #[cfg(feature = "dev")]
+    pub(crate) fn furthest_round(&self) -> usize {
+        self.rounds_to.replace(0)
+    }
+
+    /// Whether the engine's draft head guesses in blocks (`head::by_blocks`).
+    #[cfg(feature = "dev")]
+    pub(crate) fn guesses_by_blocks(&self) -> bool {
+        self.draft.as_ref().is_some_and(|dr| super::head::by_blocks(&dr.p.d))
+    }
+
     /// The blocks of `each` rows in a pass of the drafter that follows several sequences: as many as its rows' slots and positions have room for, and their tables.
     fn blocks_of_pass(&self, each: usize) -> usize {
         let tables = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);

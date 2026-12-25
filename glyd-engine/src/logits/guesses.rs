@@ -286,6 +286,10 @@ pub(super) const KEYLESS: &[&str] = &["gemma4"];
 /// Those with a block draft model that does (`dynamic::block`), whose guesses for a sequence come of one pass.
 pub(super) const BLOCK_CASES: &[&str] = &["muse-glimmer", "dense"];
 
+/// One whose head takes the embedding of the token after its row, and whose layers keep recurrent states beside the attention's keys: its rounds are run to the context's last place too
+/// (`block_end::to_the_last_place`).
+const LAST_PLACE: &str = "qwen35";
+
 /// What guesses the tokens of `users_looked_up`'s replies.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum By {
@@ -1462,8 +1466,9 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let exact = own_bits && 64 * users <= crate::sched::PROMPTS_TOGETHER && within;
         fails += guessed_to_the_end(case, &mut e, users, k, [own_bits, exact])?;
         drop(e);
-        if let (By::Head(k), Some(dir), true) = (who, dir, super::BLOCK_CASES.contains(&case)) {
-            fails += super::block_end::blocks_to_the_end(case, level, dir, &short, (users, k), [own_bits, exact])?;
+        // (and of a head that takes the next token's embedding, on a model whose layers keep recurrent states too: `LAST_PLACE`)
+        if let (By::Head(k), Some(dir), true) = (who, dir, super::BLOCK_CASES.contains(&case) || case == LAST_PLACE) {
+            fails += super::block_end::to_the_last_place(case, level, dir, &short, (users, k), [own_bits, exact])?;
         }
         if let (By::Head(k), Some(dir)) = (who, dir) {
             fails += head_is_counted(case, dir, &o, k)? + head_past_its_room(case, dir, &o)? + super::busy::left_by_many_and_back_for_few(case, dir, &o)?;

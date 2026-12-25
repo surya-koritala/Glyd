@@ -11478,7 +11478,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
     let r: Result<(usize, (Vec<Vec<u32>>, Dyn, Option<Routers>, Vec<Vec<u32>>))> = (|| {
         draft_model(case, &dir)?;
         // (a head that guesses in blocks, to the end of the longest context of its model)
-        let ends = if case.starts_with("deepseek-v4") { block_end::blocks_to_the_end(case, level, &dir, &o, (1, k), [true; 2])? } else { 0 };
+        let ends = if case.starts_with("deepseek-v4") { block_end::to_the_last_place(case, level, &dir, &o, (1, k), [true; 2])? } else { 0 };
         let vocab = crate::runtime::describe::describe_dir(&dir)?.0.desc.vocab as u32;
         let prompts: Vec<Vec<u32>> = (0..users).map(|u| (0..5 + 29 * u as u32).map(|i| 3 + (i * 7919 + u as u32 * 104_729) % (vocab - 3)).collect()).collect();
         let reply = Reply {

@@ -2536,6 +2536,9 @@ pub struct Dyn {
     /// A check's: the end of the furthest block of guesses that ran, and whether blocks are asked for past the end of their places too (`Dyn::furthest_block`).
     #[cfg(feature = "dev")]
     blocks_past: std::cell::Cell<(usize, bool)>,
+    /// A check's: the end of the furthest pass of a round of guesses (`Dyn::furthest_round`).
+    #[cfg(feature = "dev")]
+    rounds_to: std::cell::Cell<usize>,
     /// A check's own most tokens of a pass that prompts share (`Dyn::ask_prompts_together`); 0: `sched::PROMPTS_TOGETHER`.
     together: usize,
     pmode: std::cell::Cell<pieces::Mode>,
@@ -4021,6 +4024,8 @@ impl Dyn {
             blocks_held: None,
             #[cfg(feature = "dev")]
             blocks_past: Default::default(),
+            #[cfg(feature = "dev")]
+            rounds_to: Default::default(),
             together: 0,
             pmode: std::cell::Cell::new(pieces::Mode::Eager),
             pcap: Default::default(),
@@ -5812,7 +5817,8 @@ impl Dyn {
     /// from `io`; this stage's slots into `io` where it is not the last; the head on the last `head` rows where it is the last (`head_out` reads them).
     pub fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
         let n = tokens.len();
-        if n == 0 || n > self.chunk || at + n + 1 > self.ctx {
+        // (the last row may stand at the context's last place, as a step's may: the token after it needs none)
+        if n == 0 || n > self.chunk || at + n > self.ctx {
             return err(format!("{n} rows at {at}: a chunk holds {} and the cache {}", self.chunk, self.ctx));
         }
         if self.stage.last && (head > n || head > self.head_room()) {
@@ -5931,6 +5937,8 @@ impl Dyn {
         let r = self.stage_rows(tokens, at, io, head);
         self.verifying.set(false);
         r?;
+        #[cfg(feature = "dev")]
+        self.rounds_to.set(self.rounds_to.get().max(at + n));
         self.pending = Some((at, n));
         Ok(())
     }

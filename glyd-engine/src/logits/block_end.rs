@@ -1,5 +1,6 @@
-//! `usercheck CASE --draft K` of a head that guesses in blocks, at the end of the longest context the model takes: a block's rows stand at places past the tokens a reply has, and there are none past
-//! the end of the context, of the tables of blocks and of the rotary tables (`Dyn::block_fits`).
+//! `usercheck CASE --draft K` at the end of the longest context the model takes: a reply made with guesses goes on to the last place, whose row a round of guesses runs too (`Dyn::stage_rows`). And of a
+//! head that guesses in blocks: a block's rows stand at places past the tokens a reply has, and there are none past the end of the context, of the tables of blocks and of the rotary tables
+//! (`Dyn::block_fits`).
 use super::guesses::replies_of;
 use super::{load_drafting_dyn, DynOpts};
 use crate::ffi::{err, Error, Result};
@@ -11,11 +12,14 @@ const LONGEST: usize = 96;
 /// The tokens each reply has room for: more than two blocks.
 const ROOM: usize = 40;
 
-/// The model in `dir`, its config made to say that it takes `LONGEST` tokens and no more, with its block drafter: one sequence alone in rounds of its own, then a server's scheduler of `users` (one
-/// where the drafter does not follow several), each of whose replies fills the context to its last place. The replies are those with no guesses, token for token where a row has the bits of its own
-/// pass (`exact`: of one alone, of all at once), and the furthest block of each run ends at the context's last place: none ran past it, and none was left out that fits. Then the same with blocks
-/// asked for past the end (`Dyn::furthest_block`), which has to end in the refusal's words: a run without the rule does not pass. How many failed.
-pub(super) fn blocks_to_the_end(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, usize), exact: [bool; 2]) -> Result<usize> {
+/// The model in `dir`, its config made to say that it takes `LONGEST` tokens and no more, with its draft head: one sequence alone in rounds of its own, whose replies fill the context to its last
+/// place. They are those with no guesses, token for token where a row has the bits of its own pass (`exact`: of one alone, of all at once), the furthest round's rows end at the context's last
+/// place, and rows asked for one place past it are refused.
+///
+/// Of a head that guesses in blocks also a server's scheduler of `users` (one where the drafter does not follow several; the other heads' is `guesses::guessed_to_the_end`), and the furthest block of
+/// each run ends at the context's last place: none ran past it, and none was left out that fits. Then the same with blocks asked for past the end (`Dyn::furthest_block`), which has to end in the
+/// refusal's words: a run without the rule does not pass. How many failed.
+pub(super) fn to_the_last_place(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, usize), exact: [bool; 2]) -> Result<usize> {
     let file = dir.join("config.json");
     let whole = std::fs::read(&file).map_err(|e| Error(format!("{}: {e}", file.display())))?;
     let longest = crate::runtime::config::ModelConfig::load(dir)?.shared.max_position_embeddings;
@@ -73,14 +77,18 @@ fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, us
         (0..users).map(|u| (prompt(u), like(LONGEST + 1 - prompt(u).len()))).collect()
     };
     let mut fails = 0;
-    let mut said = |how: &str, same: usize, of: usize, far: usize, exact: bool| {
-        let word = match (far == LONGEST, same == of) {
+    let mut said = |how: &str, same: usize, of: usize, ends: &[(&str, usize)], exact: bool| {
+        let word = match (ends.iter().all(|x| x.1 == LONGEST), same == of) {
             (true, true) => "PASS",
             (true, false) if !exact => "COUNTED",
             _ => "FAIL",
         };
         fails += (word == "FAIL") as usize;
-        println!("{word} {case}: {how} to the last place of a context of {LONGEST}, the longest the model takes: {same} of {of} replies those with no guesses, the furthest block ends at {far}");
+        let ends: Vec<String> = ends.iter().map(|(what, at)| format!("the furthest {what} ends at {at}")).collect();
+        println!(
+            "{word} {case}: {how} to the last place of a context of {LONGEST}, the longest the model takes: {same} of {of} replies those with no guesses, {}",
+            ends.join(", ")
+        );
     };
     // one sequence alone, in rounds of its own
     let alone = asks(3, true);
@@ -90,11 +98,21 @@ fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, us
         let mut p = super::load_dyn(case, dir, o, level)?;
         alone.iter().map(|(p1, r)| p.reply(p1, r, &mut |_| true).map(|x| x.0)).collect::<Result<Vec<_>>>()?
     };
+    let blocks = e.guesses_by_blocks();
     e.furthest_block(false);
+    e.furthest_round();
     for ((p, r), want) in asks(3, false).iter().zip(&plain) {
         same += (e.reply(p, r, &mut |_| true)?.0 == *want) as usize;
     }
-    said("one alone in rounds of its own,", same, 3, e.furthest_block(true), exact[0]);
+    let ends = [("round's row", e.furthest_round()), ("block", e.furthest_block(blocks))];
+    said("one alone in rounds of its own,", same, 3, &ends[..1 + blocks as usize], exact[0]);
+    // (the other side of the same rule: the sequence that holds the last reply)
+    let past = e.verify_rows(&[3, 4], LONGEST - 1, &mut Vec::new(), 1).map_or_else(|e| e.to_string(), |()| "no error".into());
+    let refused = past.contains("a chunk holds");
+    println!("{} {case}: two rows from the context's last place on are refused: {past}", if refused { "PASS" } else { "FAIL" });
+    if !blocks {
+        return Ok(fails + !refused as usize);
+    }
     let (p, r) = asks(1, false).remove(0);
     let alone_past = e.reply(&p, &r, &mut |_| true).map(|x| x.0.len());
     e.furthest_block(false);
@@ -107,7 +125,7 @@ fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, us
     let got = replies_of(&mut s, &asks(users, false), 0, 2)?;
     drop(s);
     let same = got.iter().zip(&want).filter(|(a, b)| a == b).count();
-    said(&format!("{users} at once in a server's steps,"), same, users, e.furthest_block(true), exact[(users > 1) as usize]);
+    said(&format!("{users} at once in a server's steps,"), same, users, &[("block", e.furthest_block(true))], exact[(users > 1) as usize]);
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let mut s = Sched::new(step, slots).keeping(false);
     s.heads_most(Some(k));
@@ -118,5 +136,5 @@ fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, us
         fails += !ok as usize;
         println!("{} {case}: {how}, blocks asked for past the context's end too, are refused: {words}", if ok { "PASS" } else { "FAIL" });
     }
-    Ok(fails)
+    Ok(fails + !refused as usize)
 }
