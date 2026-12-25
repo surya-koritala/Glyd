@@ -8,7 +8,8 @@
 //! follow from that count and the sequence's length: a sequence cut back to fewer tokens, no fewer than its states are after, holds fewer rows, and nothing is copied and nothing run again.
 //!
 //! The states are never written after a row that the sequence may turn out not to have. A step launched before the one before it lands may run a row past a reply's end (a stop token, a stop string,
-//! a client that went): it writes them after the rows that have landed. So a sequence can go on from wherever its tokens end.
+//! a client that went): it writes them after the rows that have landed. So a sequence can go on from wherever its tokens end. A token guessed to
+//! follow the sequence's own rides so too: where it is not kept, the sequence has fewer tokens, and that is all.
 //!
 //! Every operation of a description that goes on from a state takes its rows so, or none does (`notes`): the gated delta rule, and the states that are a sequence's last inputs (`inputs`).
 use super::{ModelDesc, Op};
@@ -47,11 +48,20 @@ pub(super) fn notes(d: &ModelDesc) -> std::result::Result<Vec<usize>, String> {
     }
 }
 
-/// The bytes of the notes a server of `users` sequences of `d` keeps, for its plan: none where an operation of `d` takes none (`notes`), where its steps are of one sequence, or where guessed tokens
-/// ride in them (`guessed`: it guesses ahead), whose rows have places for the states after each.
+/// The most rows a sequence has in a step: its own, and where guesses ride in the steps (`guesses`) up to seven of tokens guessed to follow it.
+pub(super) fn a_step(guesses: bool) -> usize {
+    if guesses {
+        super::VERIFY_ROWS
+    } else {
+        1
+    }
+}
+
+/// The bytes of the notes a server of `users` sequences of `d` keeps, for its plan, where it guesses ahead (`guessed`) and those tokens ride in its steps the notes of theirs among them: none where
+/// an operation of `d` takes none (`notes`), or where its steps are of one sequence.
 pub(crate) fn planned(d: &ModelDesc, users: usize, guessed: bool) -> Option<u64> {
-    let n = notes(d).ok().filter(|_| users > 1 && !(guessed && super::rides(d)))?;
-    Some(Held::bytes(&n, Held::ring(1)) as u64 * users as u64)
+    let n = notes(d).ok().filter(|_| users > 1)?;
+    Some(Held::bytes(&n, Held::ring(a_step(guessed && super::rides(d)))) as u64 * users as u64)
 }
 
 /// Whether `notes` bytes, every sequence's, have room in the `budget` of the pools they are taken from, of which every sequence's whole context takes `whole`. They take what the conversations can never
@@ -83,14 +93,31 @@ struct Seq {
     written: Option<usize>,
     /// How many rows sooner than need be its states are written the next time: sequences that began together then do not all write theirs in one step.
     sooner: usize,
+    /// Whether its last step ran guessed tokens, where it held rows then; None: it held none.
+    guessed: Option<bool>,
+    /// A guessed token of its last step was not kept.
+    refused: bool,
 }
 
-/// What was done, for the checks: the rows run again, the times a step wrote a sequence's states, and the times a sequence was set back within its held rows, by how many it held there.
+/// What was done, for the checks: the rows run again, the times a step wrote a sequence's states, the times a sequence was set back within its held rows, by how many it held there, the guessed
+/// tokens that were not kept, and the times a sequence that held rows went from a step with guesses to one without or back, holding rows there too.
 #[derive(Clone, Default)]
 pub(crate) struct Done {
     pub again: u64,
     pub wrote: u64,
     pub back: [u64; BACK + 1],
+    pub refused: u64,
+    pub turned: u64,
+}
+
+/// A development build's planted mistakes (GLYD_ENGINE_HELD=drop, refused), which the checks have to see: the oldest held row left out, or the row of a guessed token that was not kept left among
+/// the held ones.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Plant {
+    #[default]
+    None,
+    Drop,
+    Refused,
 }
 
 /// The rings of the sequences' held rows.
@@ -103,12 +130,13 @@ pub(super) struct Held {
     at: Vec<usize>,
     /// The rows of a ring; 0: this engine's states are written at every step.
     rows: usize,
+    /// The most tokens guessed to follow the sequences' own that ride in a step of theirs; 0: none.
+    guesses: usize,
     seqs: Vec<Seq>,
     /// Why there are none, where there are none.
     pub why: String,
     done: Done,
-    /// A development build's planted mistake (GLYD_ENGINE_HELD=drop): the oldest held row is left out. The checks have to see it.
-    drop: bool,
+    plant: Plant,
 }
 
 impl Held {
@@ -122,8 +150,9 @@ impl Held {
         notes.iter().map(|n| n * rows).sum::<usize>().next_multiple_of(256)
     }
 
-    /// Rings of `rows` rows for `slots` sequences.
-    pub fn new(notes: &[usize], rows: usize, slots: usize) -> Result<Held> {
+    /// Rings for `slots` sequences of at most `most` rows a step each, and of `guesses` guessed ones in all.
+    pub fn new(notes: &[usize], most: usize, guesses: usize, slots: usize) -> Result<Held> {
+        let rows = Held::ring(most);
         let at = notes.iter().scan(0, |a, n| Some(std::mem::replace(a, *a + n * rows))).collect();
         let each = Held::bytes(notes, rows);
         let rings = Some(Buf::new(each * slots)?);
@@ -132,10 +161,15 @@ impl Held {
             each,
             at,
             rows,
+            guesses,
             seqs: vec![Seq::default(); slots],
             why: String::new(),
             done: Done::default(),
-            drop: crate::tune!("GLYD_ENGINE_HELD").is_some_and(|v| v == "drop"),
+            plant: match crate::tune!("GLYD_ENGINE_HELD").as_deref() {
+                Some("drop") => Plant::Drop,
+                Some("refused") => Plant::Refused,
+                _ => Plant::None,
+            },
         })
     }
 
@@ -147,6 +181,11 @@ impl Held {
     /// Whether this engine's sequences hold rows.
     pub fn on(&self) -> bool {
         self.rows > 0
+    }
+
+    /// How many guessed tokens may ride in a step after their sequences' own: where one is not kept, its sequence's length alone is set back.
+    pub fn guesses(&self) -> usize {
+        self.guesses
     }
 
     /// That in words, for the profile and the checks.
@@ -171,13 +210,24 @@ impl Held {
     /// The states of the sequence in `slot` are after all its tokens: they were written, or zeroed, or copied there.
     pub fn whole(&mut self, slot: usize) {
         if let Some(s) = self.seqs.get_mut(slot) {
-            *s = Seq { written: None, sooner: slot % (BACK - 1) };
+            *s = Seq { sooner: slot % (BACK - 1), ..Seq::default() };
         }
     }
 
     /// Whether the sequence in `slot`, of `n` tokens, can be cut back to its first `to`: it holds the rows between its states and there.
     pub fn reaches(&self, slot: usize, n: usize, to: usize) -> bool {
         self.seqs.get(slot).is_some_and(|s| (s.written.unwrap_or(n)..=n).contains(&to))
+    }
+
+    /// Of the `n` tokens the sequence in `slot` has after a step with guesses, the first `to` are kept, where it `reaches` them: the rows of the others are held no more, and the sequence's next
+    /// tokens' are written over them.
+    pub fn keep(&mut self, slot: usize, n: usize, to: usize) -> bool {
+        let reached = self.reaches(slot, n, to);
+        if reached && to < n {
+            self.seqs[slot].refused = true;
+            self.done.refused += (n - to) as u64;
+        }
+        reached
     }
 
     /// The sequence in `slot` is cut back to its first `to` tokens, which it `reaches`.
@@ -215,14 +265,19 @@ impl Held {
         if held + rows - keep > BACK {
             return err(format!("sequence {slot}: {held} rows held and {rows} in the step, of which {keep} are sure"));
         }
+        let guessed = (held > 0).then_some(rows > 1);
+        self.done.turned += (guessed.is_some() && s.guessed.is_some() && guessed != s.guessed) as u64;
+        s.guessed = guessed;
+        let refused = std::mem::take(&mut s.refused) && self.plant == Plant::Refused && held < BACK && held + 1 + rows <= ring;
         s.written = Some(w + keep);
         if keep > 0 {
             s.sooner = 0;
         }
         self.done.again += held as u64;
         self.done.wrote += (keep > 0) as u64;
-        let lost = (self.drop && held > 0) as usize;
-        Ok(crate::kern::held_word((w + lost) % ring, held - lost, rows, keep.saturating_sub(lost), ring))
+        let (lost, more) = ((self.plant == Plant::Drop && held > 0) as usize, refused as usize);
+        let keep = if keep > 0 { keep + more - lost } else { 0 };
+        Ok(crate::kern::held_word((w + lost) % ring, held + more - lost, rows, keep, ring))
     }
 }
 
@@ -308,6 +363,23 @@ mod tests {
         assert!(h.up_to(0, 50).unwrap().is_none() && h.up_to(0, 49).is_err());
         h.whole(0);
         assert_eq!((h.up_to(0, 3).unwrap(), parts(h.step(0, 51, 1, 52).unwrap()).1), (None, 0));
+    }
+
+    /// A step's guessed tokens that are not kept leave no row among the held ones: the next step goes on from the kept ones' and writes its rows where the others were. The planted mistake
+    /// (`Plant::Refused`) runs one of them again.
+    #[test]
+    fn a_refused_guess_is_held_no_more() {
+        for plant in [Plant::None, Plant::Refused] {
+            let mut h = Held { plant, ..held(Held::ring(8), 1) };
+            h.step(0, 50, 5, 51).unwrap();
+            assert!(h.keep(0, 55, 52) && !h.keep(0, 52, 49), "two of the five rows are kept");
+            let (first, held, rows, keep) = parts(h.step(0, 52, 1, 52).unwrap());
+            assert_eq!((first, held, rows, keep), (50 % 16, 2 + (plant == Plant::Refused) as u64, 1, 0));
+            assert_eq!(parts(h.step(0, 53, 1, 53).unwrap()).1, 3, "the mistake is one step's");
+            assert_eq!((h.done.refused, h.done.turned), (3, 0), "the first step held no rows");
+            h.step(0, 54, 3, 55).unwrap();
+            assert_eq!(h.done.turned, 1);
+        }
     }
 
     /// Steps of a token and up to eight guesses, as many of them kept as may be: the rows held are never more than a step runs again.
