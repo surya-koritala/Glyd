@@ -2717,7 +2717,8 @@ pub fn ref_dspark(dir: &Path) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::ref
 }
 
 /// The block draft model of a checkpoint of its own in `drafter` on the CPU reference of the kinds (`RefDSpark::apart`), and the embedding and LM head of the model
-/// in `dir` it drafts for, as `ref_dspark` gives a head's: each matrix of the two as the lossy level `layout` holds it where one is given (`ref_head_at`).
+/// in `dir` it drafts for, as `ref_dspark` gives a head's: each matrix of the two as the lossy level `layout` holds it where one is given (`ref_head_at`). The embedding's rows that the drafter's own
+/// files hold otherwise than the model's are theirs, read from there.
 #[cfg(feature = "dev")]
 pub fn ref_drafter(dir: &Path, drafter: &Path, layout: Option<Layout>) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::reference::mtp::RefDSpark)> {
     use crate::runtime::reference::{model::described_source, mtp::RefDSpark};
@@ -2737,7 +2738,18 @@ pub fn ref_drafter(dir: &Path, drafter: &Path, layout: Option<Layout>) -> Result
         None => Some((shape, v)),
     };
     let t = |n: &str| src(n).and_then(|x| held(n, x, &of)).map(|x| x.1).ok_or_else(|| Error(format!("the checkpoint has no tensor {n}")));
-    let (embed, head) = (t(&desc.embed)?, t(desc.head.as_deref().unwrap_or(&desc.embed))?);
+    let (mut embed, head) = (t(&desc.embed)?, t(desc.head.as_deref().unwrap_or(&desc.embed))?);
+    if let Some((_, t)) = own.get("embed_tokens.weight") {
+        let (mut theirs, wide) = (vec![0u16; t.shape.iter().product::<u64>() as usize], desc.desc.hidden);
+        io(own.read_bf16("embed_tokens.weight", &mut theirs))?;
+        let (_, models) = src(&desc.embed).ok_or_else(|| Error(format!("the checkpoint has no tensor {}", desc.embed)))?;
+        for ((row, theirs), models) in embed.chunks_exact_mut(wide).zip(theirs.chunks_exact(wide)).zip(models.chunks_exact(wide)) {
+            let theirs: Vec<f32> = theirs.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect();
+            if theirs[..] != models[..] {
+                row.copy_from_slice(&theirs);
+            }
+        }
+    }
     // (the drafter's tensors are the bf16 its file holds)
     let read = |n: &str| {
         let shape: Vec<usize> = own.get(n)?.1.shape.iter().map(|&x| x as usize).collect();
@@ -2874,6 +2886,35 @@ fn wide_block(c: Value, layers: &[usize]) -> Value {
     c["rope_parameters"] = json!({"rope_type": "yarn", "rope_theta": 10000.0, "factor": 128.0, "original_max_position_embeddings": 8192});
     c["dflash_config"]["target_layer_ids"] = json!((0..c["num_target_layers"].as_u64().unwrap_or(1).min(6)).collect::<Vec<u64>>());
     c
+}
+
+/// Gives the small drafter in `drafter` an embedding of its own: the table of the model in `of`, but for the row of the mask token, which is another token's backwards. Its config says that it holds one
+/// and that it did not train it, as the releases' whose mask token's row is theirs do.
+fn own_mask_row(of: &Path, drafter: &Path) -> Result<()> {
+    use glyd_gpu::safetensors::Checkpoint;
+    let (d, _) = crate::runtime::describe::describe_dir(of)?;
+    let at = drafter.join("config.json");
+    let mut c: Value = serde_json::from_str(&io(std::fs::read_to_string(&at))?).map_err(|e| Error(e.to_string()))?;
+    let noise = c["dflash_config"]["mask_token_id"].as_u64().ok_or_else(|| Error("a small drafter with no mask token".into()))? as usize;
+    (c["has_embed_tokens"], c["train_embed_tokens"]) = (json!(true), json!(false));
+    io(std::fs::write(&at, serde_json::to_string_pretty(&c).unwrap_or_default()))?;
+    let (model, own) = (io(Checkpoint::open(of))?, io(Checkpoint::open(drafter))?);
+    let hidden = d.desc.hidden;
+    let mut table = vec![0u16; d.desc.vocab * hidden];
+    io(model.read_rows_bf16(&d.embed, 0, d.desc.vocab, &mut table))?;
+    let mut other = table[7 * hidden..8 * hidden].to_vec();
+    other.reverse();
+    table[noise * hidden..(noise + 1) * hidden].copy_from_slice(&other);
+    let table: Vec<u8> = table.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let names: Vec<&str> = own.names().collect();
+    let held = names.iter().map(|n| io(own.read(n))).collect::<Result<Vec<_>>>()?;
+    let mut all = Vec::with_capacity(names.len() + 1);
+    for (n, bytes) in names.iter().zip(&held) {
+        let t = own.get(n).ok_or_else(|| Error(format!("no tensor {n}")))?.1;
+        all.push((*n, t.dtype.as_str(), t.shape.clone(), &bytes[..]));
+    }
+    all.push(("embed_tokens.weight", "BF16", vec![d.desc.vocab as u64, hidden as u64], &table[..]));
+    crate::pack::write_safetensors(&drafter.join("model.safetensors"), &[], &all)
 }
 
 /// The drafter of `block_drafter_random`, its config through `edit` (given the model's layers it reads).
@@ -4280,7 +4321,11 @@ pub fn block_beside(case: &str) -> Option<&str> {
 type BlockForm = fn(Value, &[usize]) -> Value;
 
 /// What ends the name of such a case, and its drafter's form.
-const BLOCK_FORMS: [(&str, BlockForm); 4] = [("+block", plain_block), ("+block-mean", mean_block), ("+spark", spark_block), ("+wide", wide_block)];
+const BLOCK_FORMS: [(&str, BlockForm); 5] =
+    [("+block", plain_block), ("+block-mean", mean_block), ("+spark", spark_block), ("+wide", wide_block), (OWN_ROW, spark_block)];
+
+/// The one of them whose files hold an embedding too: the model's but for the row of its mask token (`own_mask_row`), as released ones are.
+const OWN_ROW: &str = "+own";
 
 /// The model of a case `CASE+block` in `dir` with the block draft model beside it guessing `k` tokens a round, by the loader that a user's start takes (`split::one_gpu`).
 fn load_beside(dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
@@ -11547,7 +11592,11 @@ pub(crate) fn draft_model(case: &str, dir: &Path) -> Result<()> {
         other if block_beside(other).is_some() => {
             random_model_of(case_of_form(other), dir)?;
             let form = BLOCK_FORMS.iter().find(|(end, _)| other.ends_with(end)).map_or(plain_block as BlockForm, |f| f.1);
-            block_drafter(dir, &dir.join("drafter"), form)
+            block_drafter(dir, &dir.join("drafter"), form)?;
+            match other.ends_with(OWN_ROW) {
+                true => own_mask_row(dir, &dir.join("drafter")),
+                false => Ok(()),
+            }
         }
         other => err(format!("{other}: the draft heads' cases are {}", DRAFT_CASES)),
     }
@@ -11555,7 +11604,7 @@ pub(crate) fn draft_model(case: &str, dir: &Path) -> Result<()> {
 
 /// The cases of `draft_model`, in words.
 const DRAFT_CASES: &str =
-    "qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4, and with a block draft model dense, muse-glimmer, CASE+block, CASE+spark and CASE+wide (the model of the case CASE)";
+    "qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4, and with a block draft model dense, muse-glimmer, CASE+block, CASE+spark, CASE+wide and CASE+own (the model of the case CASE)";
 
 /// The model of a draft head's case in `dir` drafting with its head `k` tokens a round, by its family's loader.
 pub(crate) fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {

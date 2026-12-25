@@ -464,9 +464,22 @@ pub(super) struct BlockRun {
     cand: Buf,
     val: Buf,
     scores: Buf,
-    /// A check's planted fault in the choice among pairs (`Astray`).
+    /// The rows of its embedding that are its own (`Dyn::own_rows`); none where every row is the model's.
+    own: Option<OwnRows>,
+    /// A check's planted fault in the choice among pairs, or in those rows (`Astray`).
     pub astray: std::cell::Cell<Option<Astray>>,
 }
+
+/// The rows of a drafter's embedding that the model's table does not hold: their tokens in order, the rows, and room for where a pass's go.
+struct OwnRows {
+    tokens: Vec<u32>,
+    rows: Buf,
+    pairs: Buf,
+}
+
+/// The most bytes of such rows kept beside the model's table, a part of what `held` counts for the small things (`SMALL`). A release has one, its mask token's: one with more than these has trained the
+/// table.
+const OWN_MOST: usize = 16 << 20;
 
 /// A fault planted in a block's choice among pairs, or in what its context reads, which its check is to name.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -478,6 +491,8 @@ pub(super) enum Astray {
     Scores,
     /// The model's taps are read before their layers' outputs are added (`taps_before_the_add`): planted in the model's description, not here.
     Taps,
+    /// The drafter's own rows of its embedding are left out, and the model's are read: its mask token's among them.
+    Mask,
 }
 
 impl BlockRun {
@@ -485,7 +500,13 @@ impl BlockRun {
     pub(super) fn new(dev: &Dev, h: &ModelDesc) -> Result<Option<BlockRun>> {
         let Some((block, _, first, _)) = front(h) else { return Ok(None) };
         let [cand, val, scores] = Self::room(h, block - first)?;
-        Ok(Some(BlockRun { kern: KernBlockDraft::load(dev)?, cand, val, scores, astray: Default::default() }))
+        Ok(Some(BlockRun { kern: KernBlockDraft::load(dev)?, cand, val, scores, own: None, astray: Default::default() }))
+    }
+
+    /// Whether the drafter has rows of its embedding of its own.
+    #[cfg(feature = "dev")]
+    pub(super) fn has_own_rows(&self) -> bool {
+        self.own.is_some()
     }
 
     /// The room of a choice among pairs for `rows` guessing rows of the drafter `h`: their candidates, those's logits, and their scores. None for a drafter that makes no such choice.
@@ -535,6 +556,184 @@ pub(crate) fn pass_rows(h: &ModelDesc, rows: usize) -> usize {
 }
 
 impl Dyn {
+    /// The block drafter in `dir` held to the model it drafts for (`ck` its checkpoint) in the two tables they share: the rows of its own embedding that are not the model's are kept (`OwnRows`), its
+    /// own mask token's row among them where a file of its own holds it, and a head of its own is refused where it is not the model's. Says at the start what was found, and names what of its files
+    /// nothing reads.
+    pub(super) fn own_rows(&mut self, dir: &std::path::Path, ck: &glyd_gpu::safetensors::Checkpoint) -> Result<()> {
+        let Some(h) = self.draft.as_ref().map(|x| &x.p.d) else { return Ok(()) };
+        let Some((_, noise, ..)) = front(h) else { return Ok(()) };
+        let what = |why: String| Error(format!("the draft model in {}: {why}", dir.display()));
+        let hidden = h.hidden;
+        let read = h.mats.iter().flat_map(|m| m.members.iter().map(String::as_str)).chain(h.small.iter().flat_map(|n| n.split('|'))).filter(|n| !n.is_empty());
+        let t = crate::runtime::drafter::tables_in(dir, &read.map(str::to_string).collect(), noise, hidden)?;
+        let own = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| what(e.to_string()))?;
+        if let Some((name, rows)) = &t.head {
+            let (apart, _) = self.rows_not_the_models(&own, name, *rows, self.big.d.lm, ck)?;
+            if !apart.is_empty() {
+                return Err(what(format!("a head of its own ({name}), {} of whose {rows} rows are not the model's, where the model's is read", apart.len())));
+            }
+        }
+        let (mut tokens, far, held) = match &t.embed {
+            None => (Vec::new(), 0.0, None),
+            Some((name, rows)) => {
+                let (apart, far) = self.rows_not_the_models(&own, name, *rows, self.big.d.embed, ck)?;
+                (apart, far, Some((name, *rows)))
+            }
+        };
+        if t.mask.is_some() && !tokens.contains(&noise) {
+            tokens.push(noise);
+            tokens.sort_unstable();
+        }
+        if tokens.len() * hidden * 2 > OWN_MOST {
+            let of = held.map_or(0, |x| x.1);
+            return Err(what(format!(
+                "an embedding of its own, {} of whose {of} rows are not the model's, where a few rows of its own are kept beside the model's",
+                tokens.len()
+            )));
+        }
+        let mut words = Vec::new();
+        words.push(match (held, &t.mask) {
+            (None, None) => "its files hold no embedding, and the model's is read".to_string(),
+            (None, Some(_)) => "the model's embedding is read".to_string(),
+            (Some((_, rows)), _) if tokens.is_empty() => format!("each of its embedding's {rows} rows is the model's"),
+            (Some((_, rows)), _) => {
+                let some: Vec<String> = tokens.iter().take(4).map(u32::to_string).collect();
+                let more = if tokens.len() > some.len() { " and on" } else { "" };
+                format!("{} of its embedding's {rows} rows not the model's and kept as its own (token {}{more})", tokens.len(), some.join(", "))
+            }
+        });
+        if far > 0.0 {
+            words.push(format!("the model's are held in codes, the furthest of the others {far:.3} of its size from its own"));
+        }
+        if let Some((name, _)) = &t.mask {
+            words.push(format!("the row of its mask token ({noise}) read from {name}"));
+        }
+        if t.head.is_some() {
+            words.push("its head is the model's".to_string());
+        }
+        if !t.unread.is_empty() {
+            let some = t.unread.iter().take(6).map(String::as_str).collect::<Vec<_>>().join(", ");
+            let more = t.unread.len().saturating_sub(6);
+            words.push(format!("not read: {some}{}", if more > 0 { format!(" and {more} more") } else { String::new() }));
+        }
+        eprintln!("Draft model: {}", words.join("; "));
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let mut rows = vec![0u16; tokens.len() * hidden];
+        for (&tok, row) in tokens.iter().zip(rows.chunks_exact_mut(hidden)) {
+            match (&t.mask, held) {
+                (Some((_, v)), _) if tok == noise => row.copy_from_slice(v),
+                (_, Some((name, _))) => own.read_rows_bf16(name, tok as usize, tok as usize + 1, row).map_err(|e| what(e.to_string()))?,
+                _ => return Err(what(format!("no row of its own of token {tok}"))),
+            }
+        }
+        let kept = OwnRows { rows: Buf::zeroed(rows.len() * 2)?, pairs: Buf::zeroed(8 * self.chunk)?, tokens };
+        kept.rows.write(0, &rows)?;
+        let kb = self.kblock.as_mut().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
+        kb.own = Some(kept);
+        Ok(())
+    }
+
+    /// The rows of the table `name` of the drafter's checkpoint `own` (`rows` of them) that are not those of the model's matrix `k`, by their tokens, and how far the furthest of the others is
+    /// (`drafter::rows_apart`): by every bit where the model's checkpoint `ck` holds the matrix in 16 bits, else against the rows the engine decodes from its codes.
+    fn rows_not_the_models(
+        &self,
+        own: &glyd_gpu::safetensors::Checkpoint,
+        name: &str,
+        rows: usize,
+        k: usize,
+        ck: &glyd_gpu::safetensors::Checkpoint,
+    ) -> Result<(Vec<u32>, f64)> {
+        use crate::runtime::drafter::rows_apart;
+        let io = |e: std::io::Error| Error(e.to_string());
+        let (m, hidden) = (&self.big.d.mats[k], self.big.d.hidden);
+        // (a table of more rows than the model has tokens: no pass reads those)
+        let rows = rows.min(m.rows);
+        let as_released = match &m.members[..] {
+            [one] => ck.get(one).filter(|(_, t)| t.dtype == "BF16" && t.shape[..] == [m.rows as u64, hidden as u64]).map(|_| one),
+            _ => None,
+        };
+        let Some(of) = as_released else {
+            let (mut out, mut far) = (Vec::new(), 0f64);
+            for from in (0..rows).step_by(self.chunk.max(1)) {
+                let n = self.chunk.min(rows - from);
+                let (mut a, mut b) = (vec![0u16; n * hidden], vec![0u16; n * hidden]);
+                own.read_rows_bf16(name, from, from + n, &mut a).map_err(io)?;
+                self.rows_held(k, from, &mut b)?;
+                let (apart, off) = rows_apart(&a, &b, hidden, false);
+                out.extend(apart.into_iter().map(|i| (from + i) as u32));
+                far = far.max(off);
+            }
+            return Ok((out, far));
+        };
+        // (both tables of some hundreds of megabytes read from their files, a part a thread)
+        const PART: usize = 4096;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let part = || -> Result<Vec<u32>> {
+            let (mut a, mut b, mut out) = (vec![0u16; PART * hidden], vec![0u16; PART * hidden], Vec::new());
+            loop {
+                let from = next.fetch_add(PART, std::sync::atomic::Ordering::Relaxed);
+                if from >= rows {
+                    return Ok(out);
+                }
+                let n = PART.min(rows - from);
+                own.read_rows_bf16(name, from, from + n, &mut a[..n * hidden]).map_err(io)?;
+                ck.read_rows_bf16(of, from, from + n, &mut b[..n * hidden]).map_err(io)?;
+                out.extend(rows_apart(&a[..n * hidden], &b[..n * hidden], hidden, true).0.into_iter().map(|i| (from + i) as u32));
+            }
+        };
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
+        let found: Vec<Result<Vec<u32>>> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..threads).map(|_| s.spawn(part)).collect();
+            runs.into_iter().map(|r| r.join().unwrap_or_else(|_| err("a thread that read a draft model's table stopped"))).collect()
+        });
+        let mut out = found.into_iter().collect::<Result<Vec<_>>>()?.concat();
+        out.sort_unstable();
+        Ok((out, 0.0))
+    }
+
+    /// The rows of the model's matrix `k` from `from` on, as many as `out` holds and a chunk at most, in the 16 bits that the engine's own codes of them decode to.
+    fn rows_held(&self, k: usize, from: usize, out: &mut [u16]) -> Result<()> {
+        let (n, x, s) = (out.len() / self.big.d.hidden, self.big.slot(Slot::X), self.dev.stream);
+        let ids: Vec<u32> = (from as u32..(from + n) as u32).collect();
+        self.dev.sync()?;
+        // SAFETY: X holds a chunk's rows of the model's width, n at most, and nothing runs on the stream; what is queued is waited for before X is read.
+        unsafe {
+            if k != self.big.d.embed || !self.embed_host(&ids)? {
+                match &self.big.mats[k] {
+                    super::Mat::Dense(b, _, cols) => return b.read(from * cols * 2, out),
+                    m => {
+                        let p = m.packed_opt().ok_or_else(|| {
+                            Error(format!("{WHAT}: the model's {} is in a form whose rows are not read alone", self.big.d.mats[k].members.join(" + ")))
+                        })?;
+                        self.embed_ids.write(0, &ids.iter().map(|&t| t as i64).collect::<Vec<i64>>())?;
+                        self.lib.rows(&p.pack, self.embed_ids.ptr, n as i64, x, s)?;
+                    }
+                }
+            }
+            self.dev.sync()?;
+            crate::dev::read_dev(x, out)
+        }
+    }
+
+    /// The embedding rows of a block's tokens into the model's X, where the drafter's passes read them: the model's, and over them the drafter's own (`OwnRows`).
+    ///
+    /// # Safety
+    /// As `embed`.
+    unsafe fn embed_block(&self, tokens: &[u32]) -> Result<()> {
+        self.embed(tokens)?;
+        let Some(own) = self.kblock.as_ref().filter(|b| b.astray.get() != Some(Astray::Mask)).and_then(|b| b.own.as_ref()) else { return Ok(()) };
+        let at = |(i, t): (usize, &u32)| own.tokens.binary_search(t).ok().map(|r| [i as i32, r as i32]);
+        let pairs: Vec<i32> = tokens.iter().enumerate().filter_map(at).flatten().collect();
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        // (the pass before, which read the pairs of its own, was waited for, as `embed`'s ids are written)
+        own.pairs.write(0, &pairs)?;
+        self.kern.copy_rows(self.dev.stream, own.rows.ptr, own.pairs.ptr, (pairs.len() / 2) as i32, self.big.d.hidden as i32, self.big.slot(Slot::X))
+    }
+
     /// The end of the places a block's rows may stand at: the context's, which the windows and the sequences' tables of blocks are made for, or before it the longest context the model takes, where
     /// the rotary tables end.
     fn blocks_end(&self) -> usize {
@@ -742,7 +941,7 @@ impl Dyn {
             self.lead.set(nb);
             self.both.set(true);
             // (a row in order reads keys from a window before its own position on, up to a block before the last key's)
-            let r = self.embed(&toks).and_then(|()| self.row_tables_of(bs, bl, nb, each)).and_then(|()| self.forward(&dr.p, nb, (bp, bl), asked));
+            let r = self.embed_block(&toks).and_then(|()| self.row_tables_of(bs, bl, nb, each)).and_then(|()| self.forward(&dr.p, nb, (bp, bl), asked));
             self.both.set(false);
             self.lead.set(0);
             self.parts.clear();
@@ -833,7 +1032,7 @@ impl Dyn {
         self.start.set(n0);
         // SAFETY: live buffers of the engine, sized for a chunk, which holds the block twice; the drafter's slots are its own; the stream is synchronized below.
         unsafe {
-            self.embed(&toks)?;
+            self.embed_block(&toks)?;
             self.both.set(true);
             let r = self.forward(&dr.p, block, (self.pos.ptr, self.pos.ptr + 4 * block as u64), rows);
             self.both.set(false);

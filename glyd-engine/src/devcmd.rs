@@ -46,7 +46,7 @@
 //!   glyd-engine floortrace MODEL [--tokens 16 | --sequence T,T,...] [--ops L] [--chunk N]   where a draw amplifies a reordering of its sums: each layer's residual (and layer L's operations) against the
 //!                                                             same prompt with the experts' sums split over K, or (--chunk) in passes of N rows (src/tiering.rs)
 //!   glyd-engine draftcheck CASE [--level L] [--k K] [--tokens N] [--plant candidates|scores|taps]   the draft heads (src/dynamic/head.rs) on small random models: a head's passes against its CPU reference, and a
-//!                                                             run that drafts against plain steps (CASE+block, +block-mean, +spark, +wide: a block draft model beside the case's model, in four forms)
+//!                                                             run that drafts against plain steps (CASE+block, +block-mean, +spark, +wide, +own: a block draft model beside the case's model, in five forms)
 //!   glyd-engine passrowscheck [--plant slots]   the attention of a draft head's rows of several sequences, some of them asked for a guess, and of a block draft model's: each row read through its own
 //!                                                             sequence's slot, held to the kernel that reads it through its own table (src/logits/pass_rows.rs)
 //!   glyd-engine readrowscheck [CASE[:LEVEL] ...] [--plant row|keys]   a prompt's scores, and those of the steps after it, from passes that end for the rows that are read, held to the same engine's whose every

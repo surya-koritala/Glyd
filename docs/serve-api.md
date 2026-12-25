@@ -1499,7 +1499,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
   `--no-draft` turns drafting off for every request.
   The drafts are a draft model's where there is one (Gemma 4's own, which reads the model's keys and values, guesses for every user at once as a draft head does, and has its room as one has), or those of the block draft model that
-  `--draft DIR` names, which guesses for every user in the place of the model's own draft head and may be stored in any quantized form that Glyd reads a model in; else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
+  `--draft DIR` names, which guesses for every user in the place of the model's own draft head and may be stored in any quantized form that Glyd reads a model in (rows of the embedding that it holds otherwise than the model are read from its own files, and the start says how many); else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
   server loads at every level but penguin (where it does not yet, and says so). Where `--context` says how long a conversation is, that is held first and the
   head loaded where there is room beside it; where it does not, the head has its room before the context grows over the GPU, down to 8,192 tokens a user, and
   the plan says what the context would be without it. The head takes memory: on a GPU the model and its conversations fill, each conversation is shorter with

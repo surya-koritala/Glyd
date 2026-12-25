@@ -3509,6 +3509,8 @@ impl Dyn {
             None => Vec::new(),
         };
         let big = load_part(dir, d, layout, threads, ch, rows_out, Some(&want), experts, placing, &hi, &dev)?;
+        // (a block draft model reads the model's embedding and head: its own copies of them are held to those once the model is there)
+        let beside = draft.as_ref().filter(|_| flash.is_some()).map(|x| x.dir);
         // (a draft model is packed lossy here: the big model checks every draft token, so its precision moves only how many are kept; a draft head of the model
         // at the model's layout, a chunk's rows (it reads each prompt row's streams), its rings after the model's, its LM head and embedding the model's)
         let draft = match draft {
@@ -3537,6 +3539,9 @@ impl Dyn {
             }),
         };
         let mut e = Dyn::build(dev, big, draft, ropes, layout, st, o)?;
+        if let Some(at) = beside {
+            e.own_rows(at, &ck)?;
+        }
         e.see_with(dir, m)?;
         Ok(e)
     }

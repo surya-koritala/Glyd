@@ -4,6 +4,9 @@
 //! reference take the same description. Nor has a random one a release's shapes: a context's product six layers wide, queries wider than the model, sixteen of them to a key-value head, a context of a
 //! thousand tokens. So this reads one reply of a release twice. At a few places its block's rows are the engine's against the reference's, on the taps the engine itself read; and at more places the
 //! reference guesses under each of several readings, whose share of right guesses names the one that was meant.
+//!
+//! What the reference reads is read from the release's own files here, the embedding too, and not taken from what the engine found in them: a release whose mask token's row was not the model's was read
+//! wrong by the engine and by a reference that was given the model's table, and every row agreed.
 
 use super::head::BlockTrace;
 use crate::ffi::{err, Error, Result};
@@ -32,11 +35,24 @@ enum Reading {
     Late,
     Codes,
     Alone,
+    Mask,
+    Whole,
 }
 
 impl Reading {
-    const ALL: [Reading; 9] =
-        [Reading::AsRead, Reading::FirstRow, Reading::Causal, Reading::Sinks, Reading::Places, Reading::Order, Reading::Late, Reading::Codes, Reading::Alone];
+    const ALL: [Reading; 11] = [
+        Reading::AsRead,
+        Reading::FirstRow,
+        Reading::Causal,
+        Reading::Sinks,
+        Reading::Places,
+        Reading::Order,
+        Reading::Late,
+        Reading::Codes,
+        Reading::Alone,
+        Reading::Mask,
+        Reading::Whole,
+    ];
 
     fn said(self) -> &'static str {
         match self {
@@ -49,6 +65,8 @@ impl Reading {
             Reading::Late => "each context row with the taps of the token before it",
             Reading::Codes => "the two codes of a byte the other way about",
             Reading::Alone => "without a context but its last row",
+            Reading::Mask => "the open places from the model's row of the mask token, not from the draft model's own",
+            Reading::Whole => "a Markov head's or a selector's choice among the whole vocabulary, not among the largest logits",
         }
     }
 
@@ -102,6 +120,9 @@ struct At {
 pub(super) struct Against {
     embed: Vec<f32>,
     head: Vec<f32>,
+    /// The mask token, and the model's row of it where the draft model has its own (`Reading::Mask`).
+    noise: usize,
+    other: Option<Vec<f32>>,
     /// The model's final norm, which the last tap is read through where it is the last layer's.
     last: Option<(crate::runtime::kinds::Norm, Vec<f32>)>,
     ds: RefDSpark,
@@ -109,10 +130,12 @@ pub(super) struct Against {
     taps: Vec<Vec<f32>>,
     at: Vec<At>,
     texts: usize,
-    /// By reading: the places, those whose first guess is the token written, and those whose second is too.
-    kept: Vec<(Reading, [usize; 3])>,
+    /// By reading: the places, those whose first guess is the token written, those whose second is too, and all the guesses up to each place's first wrong one.
+    kept: Vec<(Reading, [usize; 4])>,
     /// The engine's own at the same places.
-    own: [usize; 3],
+    own: [usize; 4],
+    /// The reference's guesses, first ones and later ones, and those that are another token where it chooses among the whole vocabulary (`Reading::Whole`).
+    whole: [(usize, usize); 2],
     /// The rows held to the reference: how many, those with the same best token, and the furthest; and the nearest of the same rows to the reference on the taps in the other order.
     held: (usize, usize, f64, f64),
     /// The last tap's rows read by the model's own head, and those that give the token written.
@@ -161,17 +184,33 @@ impl Against {
             Some(&l) if l + 1 == layers && kinds.desc.embed.streams <= 1 => Some((kinds.desc.final_norm, read(&ck, &kinds.final_norm)?.1)),
             _ => None,
         };
+        // (the draft model's own table where its files hold one, whatever its config says of it; and over it the mask token's row where a file of its own holds that)
+        let (noise, wide) = (d.form().noise as usize, d.hidden);
+        let mut embed = read(&ck, &kinds.embed)?.1;
+        let models = embed.get(noise * wide..(noise + 1) * wide).ok_or_else(|| Error(format!("--against: token {noise} past the embedding")))?.to_vec();
+        if own.get("embed_tokens.weight").is_some() {
+            let theirs = read(&own, "embed_tokens.weight")?.1;
+            let n = theirs.len().min(embed.len());
+            embed[..n].copy_from_slice(&theirs[..n]);
+        }
+        if let Some((_, row)) = &d.tables.mask {
+            embed[noise * wide..(noise + 1) * wide].iter_mut().zip(row).for_each(|(e, &x)| *e = f32::from_bits((x as u32) << 16));
+        }
+        let other = (embed[noise * wide..(noise + 1) * wide] != models[..]).then_some(models);
         Ok(Against {
-            embed: read(&ck, &kinds.embed)?.1,
+            embed,
             head: read(&ck, kinds.head.as_deref().unwrap_or(&kinds.embed))?.1,
+            noise,
+            other,
             last,
             ds: RefDSpark::apart(&d, &|n: &str| read(&own, n).ok())?,
             targets: targets.len(),
             taps: Vec::new(),
             at: Vec::new(),
             texts: 0,
-            kept: Reading::ALL.iter().map(|&r| (r, [0; 3])).collect(),
-            own: [0; 3],
+            kept: Reading::ALL.iter().map(|&r| (r, [0; 4])).collect(),
+            own: [0; 4],
+            whole: Default::default(),
             held: (0, 0, 0.0, f64::INFINITY),
             read: (0, 0),
         })
@@ -224,9 +263,9 @@ impl Against {
             if next.len() < 2 || ctx.is_empty() {
                 continue;
             }
-            let count = |n: &mut [usize; 3], guesses: &[u32]| {
-                let first = guesses.first() == next.first();
-                *n = [n[0] + 1, n[1] + first as usize, n[2] + (first && guesses.get(1) == next.get(1)) as usize];
+            let count = |n: &mut [usize; 4], guesses: &[u32]| {
+                let right = guesses.iter().zip(next).take_while(|(g, t)| g == t).count();
+                *n = [n[0] + 1, n[1] + (right > 0) as usize, n[2] + (right > 1) as usize, n[3] + right];
             };
             count(&mut self.own, &a.drafts);
             if let (Some((n, w)), Some(row)) = (&self.last, ctx.last()) {
@@ -244,7 +283,13 @@ impl Against {
                     println!("ROW of the block after token {}: {:.4} off the reference's, best token {} and {}", a.pos, off(e, r), best(e), best(r));
                 }
             }
+            let mut as_read = Vec::new();
             for (reading, n) in &mut self.kept {
+                let pairs = self.ds.head.dspark.as_ref().and_then(|x| x.flash.as_ref()).and_then(|f| f.pairs);
+                // (a reading of what this release has not is none)
+                if *reading == Reading::Mask && self.other.is_none() || *reading == Reading::Whole && pairs.is_none() {
+                    continue;
+                }
                 let mut near: Vec<Vec<f32>> = ctx[ctx.len().saturating_sub(NEAR)..].to_vec();
                 match reading {
                     Reading::Places => near.extend(near.last().cloned()),
@@ -266,10 +311,38 @@ impl Against {
                 };
                 reading.turn(&mut self.ds, layers)?;
                 without(&mut self.ds, *reading != Reading::Sinks);
+                // (the model's row changed about with the draft model's own, and back)
+                let wide = self.ds.hidden;
+                let mut turn_row = |embed: &mut [f32]| {
+                    if let Some(o) = self.other.as_mut().filter(|_| *reading == Reading::Mask) {
+                        embed[self.noise * wide..(self.noise + 1) * wide].swap_with_slice(o);
+                    }
+                };
+                let choices = |ds: &mut RefDSpark, top: Option<usize>| {
+                    let of = ds.head.dspark.as_mut().and_then(|x| x.flash.as_mut()).and_then(|f| f.pairs.as_mut());
+                    if let (Some(p), Some(top), Reading::Whole) = (of, top, *reading) {
+                        p.top = top;
+                    }
+                };
+                turn_row(&mut self.embed);
+                choices(&mut self.ds, Some(usize::MAX));
                 let r = self.ds.draft(&near, a.anchor, &self.embed, &self.head);
+                choices(&mut self.ds, pairs.map(|p| p.top));
+                turn_row(&mut self.embed);
                 without(&mut self.ds, true);
                 reading.turn(&mut self.ds, layers)?;
-                count(n, &r?.tokens);
+                let tokens = r?.tokens;
+                count(n, &tokens);
+                match reading {
+                    Reading::AsRead => as_read = tokens,
+                    Reading::Whole => {
+                        for (j, (x, y)) in as_read.iter().zip(&tokens).enumerate() {
+                            let w = &mut self.whole[(j > 0) as usize];
+                            *w = (w.0 + 1, w.1 + (x != y) as usize);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(())
@@ -288,11 +361,24 @@ impl Against {
             println!("     the last tap through the model's own norm and head gives the token the model wrote at {} of {} places", self.read.1, self.read.0);
         }
         println!(
-            "     the engine's guesses at the places read: the first is the model's token at {} of {}, the second too at {}",
-            self.own[1], self.own[0], self.own[2]
+            "     the engine's guesses at the places read: the first is the model's token at {} of {}, the second too at {}, {:.2} kept a place",
+            self.own[1],
+            self.own[0],
+            self.own[2],
+            self.own[3] as f64 / self.own[0].max(1) as f64
         );
-        for (r, n) in &self.kept {
-            println!("READING {}: the first guess is the model's token at {} of {}, the second too at {}", r.said(), n[1], n[0], n[2]);
+        let table = match &self.other {
+            Some(_) => "its own row of the mask token, which is not the model's",
+            None => "the model's row of the mask token, and none of its own",
+        };
+        println!("     the reference reads {table}");
+        for (r, n) in self.kept.iter().filter(|x| x.1[0] > 0) {
+            let kept = n[3] as f64 / n[0] as f64;
+            println!("READING {}: the first guess is the model's token at {} of {}, the second too at {}, {kept:.2} kept a place", r.said(), n[1], n[0], n[2]);
+        }
+        if self.whole[0].0 > 0 {
+            let [(first, a), (later, b)] = self.whole;
+            println!("WHOLE the reference's choice among the whole vocabulary is another token for {a} of {first} first guesses and {b} of {later} later ones");
         }
         ok
     }

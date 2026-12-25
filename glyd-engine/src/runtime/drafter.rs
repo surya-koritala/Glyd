@@ -8,6 +8,10 @@
 //! A DSpark drafter differs in the choice of its tokens alone: its Markov head, a table of the token before times one of the token after, added to the logits (`MARKOV_CANDIDATES`).
 //! What it estimates of each guess's fate (`confidence_head`) is not read: how many guesses are checked is chosen by what they were worth (`draft::HeadPace`).
 //!
+//! The model's embedding and head are read, but not on the word of the config: a release may hold tables of its own (`Tables`), and one that says it did not train its embedding may have trained the row
+//! of its mask token, which all of a block's open places begin from. So a release's own tables are held to the model's row by row (`rows_apart`, `Dyn::own_rows`), as vLLM shares the model's table
+//! with a drafter only where the two are the same.
+//!
 //! Its layers are Qwen3's (an attention with normed queries and keys, a gated MLP), read by the builder of that kind. Which layers have a window and in
 //! which a row of the block reads the rows after it is said by several keys in the releases, in the order `layer_attentions` gives.
 
@@ -81,6 +85,94 @@ pub struct Drafter {
     pub own: Vec<(String, Source)>,
     /// Each tensor's shape as the config makes it.
     pub shapes: BTreeMap<String, Vec<usize>>,
+    /// What its files hold beside those tensors (`drafter_in`; nothing where the config alone was read).
+    pub tables: Tables,
+}
+
+/// What the files of a drafter hold of the two tables that the model it drafts for has too, and what of them nothing here reads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tables {
+    /// Its embedding and its head, by their tensors' names, and the rows of each.
+    pub embed: Option<(String, usize)>,
+    pub head: Option<(String, usize)>,
+    /// The row of its mask token where it is kept apart from the embedding, in 16 bits, and what holds it.
+    pub mask: Option<(String, Vec<u16>)>,
+    /// The other tensors, by name.
+    pub unread: Vec<String>,
+}
+
+/// The names of a drafter's own embedding and head.
+const OWN_EMBED: &str = "embed_tokens.weight";
+const OWN_HEAD: &str = "lm_head.weight";
+
+/// The file some releases keep the embedding of a block's open places in, trained apart from their checkpoint, which is not read.
+const MASK_FILE: &str = "mask_embedding.pt";
+
+/// Refuses the drafter in `dir` where it keeps such a file: read without it, it would guess from another block than it was trained on. The folder asked is the one it was given by, for a 16-bit copy of a
+/// quantized one holds its tensors alone.
+pub(crate) fn mask_in_the_model(dir: &std::path::Path) -> Result<()> {
+    match dir.join(MASK_FILE).exists() {
+        true => err(format!(
+            "the draft model in {}: the embedding of its block's open places in a file of its own ({MASK_FILE}), where it is read from the checkpoint",
+            dir.display()
+        )),
+        false => Ok(()),
+    }
+}
+
+/// The tensor a checkpoint may keep that row in, apart from the embedding.
+const MASK_TENSORS: [&str; 2] = ["mask_embedding", "mask_embedding.weight"];
+
+/// The `Tables` of the drafter in `dir`, `hidden` wide, whose open places hold the token `noise`, where the tensors `read` are read of it.
+pub fn tables_in(dir: &std::path::Path, read: &BTreeSet<String>, noise: u32, hidden: usize) -> Result<Tables> {
+    let what = |why: String| Error(format!("the draft model in {}: {why}", dir.display()));
+    let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| what(e.to_string()))?;
+    let table = |name: &str| -> Result<Option<(String, usize)>> {
+        match ck.get(name).map(|(_, t)| &t.shape[..]) {
+            None => Ok(None),
+            Some(&[rows, cols]) if cols as usize == hidden && rows > noise as u64 => Ok(Some((name.to_string(), rows as usize))),
+            Some(shape) => Err(what(format!("its {name} is {shape:?}, where a row {hidden} wide a token is"))),
+        }
+    };
+    let mask = match MASK_TENSORS.iter().find_map(|&n| Some((n, ck.get(n)?.1))) {
+        // (its size held first: a row is small, whatever a file's header says)
+        Some((name, t)) if t.shape.iter().filter(|&&n| n != 1).eq([&(hidden as u64)]) => {
+            let mut v = vec![0u16; hidden];
+            ck.read_bf16(name, &mut v).map_err(|e| what(e.to_string()))?;
+            Some((name.to_string(), v))
+        }
+        Some((name, t)) => return Err(what(format!("its {name} is {:?}, where a row of its embedding is {hidden}", t.shape))),
+        None => None,
+    };
+    let known = |n: &str| read.contains(n) || n == OWN_EMBED || n == OWN_HEAD || mask.as_ref().is_some_and(|m| m.0 == n);
+    let mut unread: Vec<String> = ck.names().filter(|&n| !known(n)).map(str::to_string).collect();
+    unread.sort();
+    Ok(Tables { embed: table(OWN_EMBED)?, head: table(OWN_HEAD)?, mask, unread })
+}
+
+/// How far a row of the model's table may be from a drafter's, relative to its size, and still be the same row, where the model's is held in codes: two tokens' rows are about as far apart as they are
+/// large, or farther, and the codes leave a row within a small part of its size. The start says how far the furthest row was that was taken for the same.
+const CODES_OFF: f64 = 0.25;
+
+/// The rows of `own` that are not those of `of` at the same places, both [rows, `hidden`] bf16, and how far the furthest of the others is from it, relative to its size. `exact`: a row is the same where
+/// each of its bits is; else `of` is decoded from codes, and a row is the same within `CODES_OFF`.
+pub fn rows_apart(own: &[u16], of: &[u16], hidden: usize, exact: bool) -> (Vec<usize>, f64) {
+    let (mut out, mut far) = (Vec::new(), 0f64);
+    for (i, (a, b)) in own.chunks_exact(hidden).zip(of.chunks_exact(hidden)).enumerate() {
+        if a == b {
+            continue;
+        }
+        let value = |x: u16| f32::from_bits((x as u32) << 16) as f64;
+        let (d, n) = a.iter().zip(b).fold((0f64, 0f64), |(d, n), (&x, &y)| (d + (value(x) - value(y)).powi(2), n + value(x).powi(2)));
+        let off = (d / n).sqrt();
+        // (a row that is no number, or of nothing beside one that is not, is not the same)
+        if exact || off.is_nan() || off > CODES_OFF {
+            out.push(i);
+        } else {
+            far = far.max(off);
+        }
+    }
+    (out, far)
 }
 
 impl Drafter {
@@ -108,28 +200,13 @@ pub fn guesses_of(c: &ModelConfig) -> Option<usize> {
     Some(block - (block > 0 && !said("sample_from_anchor").and_then(Value::as_bool).unwrap_or(MARKOVS.contains(&c.arch.as_str()))) as usize)
 }
 
-/// The file some releases keep an embedding of the block's open places in, trained apart from their checkpoint, which their mask token's row does not hold.
-const OWN_MASK: &str = "mask_embedding.pt";
-
-/// Refuses the drafter in `dir` where it keeps such an embedding (`OWN_MASK`): read without it, it would guess from another block than it was trained on. The folder asked is the one it was given
-/// by, for a 16-bit copy of a quantized one holds its tensors alone.
-pub(crate) fn mask_in_the_model(dir: &std::path::Path) -> Result<()> {
-    match dir.join(OWN_MASK).exists() {
-        true => err(format!(
-            "the draft model in {}: an embedding of its own for the block's open places ({OWN_MASK}), where the model's row of its mask token is read",
-            dir.display()
-        )),
-        false => Ok(()),
-    }
-}
-
 /// The description of the drafter in `dir`, for the model `target`, from its config and its checkpoint's headers: every tensor it reads is there, at the
-/// shape the config makes.
+/// shape the config makes, and what else is there is said (`Tables`).
 pub fn drafter_in(dir: &std::path::Path, target: Target) -> Result<Drafter> {
     let label = dir.join("config.json").display().to_string();
     mask_in_the_model(dir)?;
     let have = names::index_names(dir)?;
-    let d = describe_drafter(&ModelConfig::load(dir)?, target, Some(&have)).map_err(|e| e.context(&label))?;
+    let mut d = describe_drafter(&ModelConfig::load(dir)?, target, Some(&have)).map_err(|e| e.context(&label))?;
     let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
     for (name, shape) in &d.shapes {
         let held = ck.get(name).map(|(_, t)| t.shape.iter().map(|&n| n as usize).collect::<Vec<_>>());
@@ -137,6 +214,7 @@ pub fn drafter_in(dir: &std::path::Path, target: Target) -> Result<Drafter> {
             return err(format!("{label}: the draft model's tensor {name} is {held:?} in its files, where its config makes it {shape:?}"));
         }
     }
+    d.tables = tables_in(dir, &d.names(), d.form().noise, d.hidden)?;
     Ok(d)
 }
 
@@ -193,14 +271,11 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     // (a logit a head that joins the softmax of its rows: said beside the block's settings, at the top, or both)
     let (nested_sinks, sinks) = (f.bool("attention_sink_bias", false)?, k.bool("attention_sink_bias", false)?);
     let sinks = nested_sinks | sinks | k.bool("add_swa_attention_sink_bias", false)?;
-    // (an embedding of its own, where it is the model's that the drafter was not trained to move: the model's is read, as for those that hold none)
-    let trained = k.bool("train_embed_tokens", true)?;
-    let holds = |n: &str| have.is_some_and(|h| h.contains(n));
-    if (k.bool("has_embed_tokens", false)? || holds("embed_tokens.weight")) && trained {
-        return err(format!("{what}: an embedding of its own that it was trained with (train_embed_tokens), where the model's is read"));
-    }
-    if k.bool("has_lm_head", false)? || holds("lm_head.weight") {
-        return err(format!("{what}: a head of its own (has_lm_head), where the model's is read"));
+    // (tables of its own: which of their rows are the model's the rows say, and `train_embed_tokens` does not: `Tables`)
+    for (says, name) in [("has_embed_tokens", OWN_EMBED), ("has_lm_head", OWN_HEAD)] {
+        if k.bool(says, false)? && have.is_some_and(|h| !h.contains(name)) {
+            return err(format!("{what}: {says} is set, and its files hold no {name}"));
+        }
     }
     // (parts of other releases that no layer here has, each refused by its key where it is on)
     f.expect("attention_mode", &Value::from("gqa"))?;
@@ -376,7 +451,7 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     let dspark = DSpark { block, noise: noise as u32, targets, markov_rank: 0, confidence: false, after: true, flash: Some(flash) };
     let norm = Norm::rms(eps);
     let head = MtpHead { blocks: d.desc.blocks, norm_embed: norm, norm_hidden: norm, final_norm: norm, dspark: Some(dspark), input: MtpInput::Joined };
-    Ok(Drafter { head, hidden, vocab, blocks, own: mine, shapes })
+    Ok(Drafter { head, hidden, vocab, blocks, own: mine, shapes, tables: Tables::default() })
 }
 
 /// The top's keys `describe_drafter` reads, which the layers' builder is not shown.
@@ -702,7 +777,6 @@ mod tests {
         refused(&edited(&c, json!({"dflash_config": {"new_part": 1}})), t, "dflash_config: config key new_part is not understood");
         refused(&edited(&c, json!({"new_part": 1})), t, "config key new_part is not understood");
         refused(&edited(&c, json!({"markov_rank": 8})), t, "a Markov head of rank 8 (markov_rank), which a DSpark drafter has and no other");
-        refused(&edited(&c, json!({"has_embed_tokens": true})), t, "an embedding of its own that it was trained with");
         refused(&edited(&c, json!({"dflash_config": {"selector_rank": 0}})), t, "selector_rank and selector_top_k of 0 and 16");
         refused(&edited(&c, json!({"dflash_config": {"conv_kernel_size": 0, "conv_group_size": 0}})), t, "a DFlash2 drafter without its convolutions");
         refused(&edited(&c, json!({"sliding_window": 8})), t, "a window of 8 positions over a block of 16 tokens");
@@ -776,8 +850,13 @@ mod tests {
             let e = described(c, t).map(|_| ()).unwrap_err().msg;
             assert!(e.contains(words), "{e}");
         };
-        refused(&edited(&c, json!({"train_embed_tokens": true})), "an embedding of its own that it was trained with");
-        refused(&edited(&c, json!({"has_lm_head": true})), "a head of its own");
+        // (it holds a table of the model's: its files have to have what its config says, and what the rows are they say themselves, whatever `train_embed_tokens` is)
+        let have = |more: &[&str]| -> BTreeSet<String> { d.names().into_iter().chain(more.iter().map(|n| n.to_string())).collect() };
+        let held = |c: &Value, more: &[&str]| describe_drafter(&ModelConfig::from_value(c).unwrap(), t, Some(&have(more))).map(|_| ()).map_err(|e| e.msg);
+        assert_eq!(held(&c, &[OWN_EMBED]), Ok(()));
+        assert_eq!(held(&edited(&c, json!({"train_embed_tokens": true})), &[OWN_EMBED]), Ok(()));
+        assert!(held(&c, &[]).unwrap_err().contains("has_embed_tokens is set, and its files hold no embed_tokens.weight"));
+        assert!(held(&edited(&c, json!({"has_lm_head": true})), &[OWN_EMBED]).unwrap_err().contains("its files hold no lm_head.weight"));
         refused(&edited(&c, json!({"markov_head_type": "gated"})), "a Markov head of the type gated");
         refused(&edited(&c, json!({"markov_rank": 0})), "a Markov head of rank 0");
         refused(&edited(&c, json!({"dflash_config": {"output_multiplier": 0.5}})), "a scale or a cap of its logits");
@@ -841,9 +920,58 @@ mod tests {
         assert_eq!(describe_drafter(&c, target(32, 61, 6), Some(&plain.names())).unwrap().names(), plain.names());
     }
 
+    /// A release whose mask token's row alone is not the model's, whatever its config says of who trained it: that row is found, by its bits and beside a model held in codes; a row kept in
+    /// a tensor of its own is that token's; and a tensor that nothing reads is named.
+    #[test]
+    fn the_rows_that_are_a_drafters_own_are_found() {
+        const D: usize = 16;
+        let bits = |v: &[f32]| -> Vec<u16> { v.iter().map(|x| (x.to_bits() >> 16) as u16).collect() };
+        let model = bits(&fill("the model's embedding", 12 * D, -1.0, 1.0));
+        let mut own = model.clone();
+        own[9 * D..10 * D].copy_from_slice(&bits(&fill("a mask token's row", D, -1.5, 1.5)));
+        assert_eq!(rows_apart(&own, &model, D, true), (vec![9], 0.0));
+        assert_eq!(rows_apart(&model, &model, D, true), (vec![], 0.0));
+        // (codes: each value a little off, which bits would take for a table of its own)
+        let codes: Vec<u16> = model.iter().map(|&x| bits(&[f32::from_bits((x as u32) << 16) * 1.05])[0]).collect();
+        let (apart, far) = rows_apart(&own, &codes, D, false);
+        assert!(apart == [9] && far > 0.03 && far < 0.07, "{apart:?} {far}");
+        assert_eq!(rows_apart(&own, &codes, D, true).0.len(), 12);
+        // (a row that is no number, and one of nothing beside one that is not)
+        let mut odd = model.clone();
+        odd[0] = 0x7fc0;
+        odd[2 * D..3 * D].fill(0);
+        assert_eq!(rows_apart(&odd, &codes, D, false).0, [0, 2]);
+
+        let dir = std::env::temp_dir().join(format!("glyd-own-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let row = &own[9 * D..10 * D];
+        let write = |mask: &str| {
+            let (table, row, other) = (bytes(&own), bytes(row), bytes(&model[..D]));
+            let tensors = [
+                (OWN_EMBED, "BF16", vec![12u64, D as u64], &table[..]),
+                ("norm.weight", "BF16", vec![D as u64], &other[..]),
+                ("confidence_head.weight", "BF16", vec![1, D as u64], &other[..]),
+                (mask, "BF16", vec![D as u64], &row[..]),
+            ];
+            crate::pack::write_safetensors(&dir.join("model.safetensors"), &[], &tensors[..if mask.is_empty() { 3 } else { 4 }])
+                .unwrap_or_else(|e| panic!("{}", e.msg));
+        };
+        let read: BTreeSet<String> = ["norm.weight".to_string()].into();
+        let tables = |noise: u32, hidden: usize| tables_in(&dir, &read, noise, hidden).map_err(|e| e.msg);
+        let known = Tables { embed: Some((OWN_EMBED.into(), 12)), head: None, mask: None, unread: vec!["confidence_head.weight".into()] };
+        write("");
+        assert_eq!(tables(9, D), Ok(known.clone()));
+        assert!(tables(12, D).unwrap_err().contains("embed_tokens.weight is [12, 16]"));
+        write("mask_embedding");
+        assert_eq!(tables(9, D), Ok(Tables { mask: Some(("mask_embedding".into(), row.to_vec())), ..known }));
+        assert!(tables(9, D / 2).unwrap_err().contains("its mask_embedding is [16], where a row of its embedding is 8"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The checks' small random drafter opens from its files beside the model it was drawn for, and drafts on the reference: not one token over and over, and
     /// other ones after another context. Files of another shape than its config makes are refused by the tensor's name, and an
-    /// embedding of its own for the block's open places by its file's.
+    /// embedding of the block's open places in a file of its own by the file's.
     #[cfg(feature = "dev")]
     #[test]
     fn a_small_random_drafter_opens_and_drafts() {
@@ -873,10 +1001,11 @@ mod tests {
         assert_eq!((a.len(), b.len()), (15, 15));
         assert!(a.iter().collect::<BTreeSet<_>>().len() > 4, "{a:?}");
         assert_ne!(a, b);
-        std::fs::write(own.join(OWN_MASK), b"").unwrap();
+        assert_eq!(d.tables, Tables::default());
+        std::fs::write(own.join(MASK_FILE), b"").unwrap();
         let e = drafter_in(&own, t).map(|_| ()).unwrap_err().msg;
-        assert!(e.contains("an embedding of its own for the block's open places"), "{e}");
-        std::fs::remove_file(own.join(OWN_MASK)).unwrap();
+        assert!(e.contains("open places in a file of its own (mask_embedding.pt)"), "{e}");
+        std::fs::remove_file(own.join(MASK_FILE)).unwrap();
         let config = std::fs::read_to_string(own.join("config.json")).unwrap();
         std::fs::write(own.join("config.json"), config.replace("\"selector_rank\": 64", "\"selector_rank\": 32")).unwrap();
         let e = drafter_in(&own, t).map(|_| ()).unwrap_err().msg;

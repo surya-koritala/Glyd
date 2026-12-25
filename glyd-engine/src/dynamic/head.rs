@@ -770,8 +770,9 @@ impl Markov {
 
 /// `glyd-engine headkeep DIR PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7] [--ctx N] [--draft DIR [--places N] [--every-token N] [--against RELEASE]]` (development): how many of its draft head's guesses the
 /// model in DIR keeps. `--draft`: a block draft model's in the head's place, beside experts in an expert cache of `--places` a layer too; and of the first `--every-token` places of each reply, how often a
-/// Markov head's choice among the row's largest logits is the one among the whole vocabulary. `--against`: the first greedy replies' blocks held to the CPU reference on the draft model's own weights, with the
-/// embedding and the head of the model's release in RELEASE, and the guesses of other readings of its config (`apart`). PROMPTS.json: a list of {"kind", "text"}, or of texts alone (a user's message each, through the model's chat template; "thinking": the template's own way
+/// Markov head's choice among the row's largest logits is the one among the whole vocabulary. `--against`: the first greedy replies' blocks held to the CPU reference on the draft model's own weights, its own
+/// embedding among them where it holds one, with the head (and else the embedding) of the model's release in RELEASE, and the guesses of other readings of its config (`apart`); `--plant mask`: the engine
+/// reads the model's row of the mask token in the place of the draft model's own, which those blocks have to show. PROMPTS.json: a list of {"kind", "text"}, or of texts alone (a user's message each, through the model's chat template; "thinking": the template's own way
 /// where it is absent). For each prompt and temperature the model writes a reply by its plain steps, and before each step its head guesses the next k tokens from the
 /// state a drafting round would give it (`head_guesses`): a guess is kept where it and every guess before it is the token the model then writes, greedy or drawn, which is
 /// a drafting round's own rule (`accept`). The counts by prompt as each reply ends, then by kind and temperature.
@@ -809,6 +810,11 @@ pub fn keep(a: &crate::args::Args) -> Result<()> {
         (None, Some(_)) => return err("--against: of a block draft model beside the model (--draft DIR)"),
         _ => None,
     };
+    match (a.flag("plant"), &e.kblock) {
+        (None, _) => {}
+        (Some("mask"), Some(b)) if against.is_some() && b.has_own_rows() => b.astray.set(Some(super::block::Astray::Mask)),
+        (Some(x), _) => return err(format!("headkeep --plant {x}: mask, beside --against, of a draft model with a row of the embedding of its own")),
+    }
     let eos = e.big.d.eos.clone();
     let mut by: std::collections::BTreeMap<(String, String), Kept> = std::collections::BTreeMap::new();
     for (i, p) in asked.iter().enumerate() {
@@ -1091,8 +1097,8 @@ pub(super) fn load_of(dir: &std::path::Path, o: &super::Opts, k: Option<usize>) 
 /// layers in stages (src/dynamic/split.rs; GPU 0 for each where `--devices` is not given), its head on the last: the tokens and rows the model's alone, and
 /// each round's tokens the one-GPU drafted engine's (the head drafts there as on one GPU). `CASE+q4`: the case's model with its tables on the host stored
 /// at 4 bits (the reference reads the values they decode to). `CASE+block`, `+block-mean`, `+spark` and `+wide` (`logits::block_beside`): a small random block draft model beside the case's model in
-/// the head's place, plain, reading the mean of several residual streams, causal with a Markov head and sinks, and that one in a release's shapes. `--plant` (`block::Astray`): a mistake in what such a
-/// draft model reads or chooses among, which has to be seen. An error where any fails.
+/// the head's place, plain, reading the mean of several residual streams, causal with a Markov head and sinks, and that one in a release's shapes; `CASE+own`: the causal one with an embedding in its own
+/// files whose row of the mask token is not the model's. `--plant` (`block::Astray`): a mistake in what such a draft model reads or chooses among, which has to be seen. An error where any fails.
 #[cfg(feature = "dev")]
 pub fn check(a: &crate::args::Args) -> Result<()> {
     // (CASE+q4: its tables on the host stored at 4 bits, `logits::tables_at_4_bits`)
@@ -1126,9 +1132,11 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         Some("candidates") => Some(super::block::Astray::Candidates),
         Some("scores") => Some(super::block::Astray::Scores),
         Some("taps") => Some(super::block::Astray::Taps),
+        Some("mask") => Some(super::block::Astray::Mask),
         Some(x) => {
             return err(format!(
-                "draftcheck --plant {x}: candidates (each row's best token left out of them), scores (the two tables of pairs changed about) or taps (each read before its layer's output is added)"
+                "draftcheck --plant {x}: candidates (each row's best token left out of them), scores (the two tables of pairs changed about), taps (each read before its layer's output is added) or mask (the \
+                 model's row of the mask token in the place of the draft model's own)"
             ))
         }
     };
@@ -1347,6 +1355,11 @@ fn check_on(
             return err(format!("draftcheck {case} --plant taps: the taps of a block draft model of a checkpoint of its own"));
         }
         super::block::taps_before_the_add(&mut drafted.big.d);
+    } else if plant == Some(super::block::Astray::Mask) {
+        match &drafted.kblock {
+            Some(b) if b.has_own_rows() => b.astray.set(plant),
+            _ => return err(format!("draftcheck {case} --plant mask: its draft model has no row of the embedding of its own (CASE+own's has)")),
+        }
     } else if plant.is_some() {
         match &drafted.kblock {
             Some(b) if drafted.draft.as_ref().and_then(|x| super::block::front(&x.p.d)).is_some_and(|f| f.3.is_some()) => b.astray.set(plant),
