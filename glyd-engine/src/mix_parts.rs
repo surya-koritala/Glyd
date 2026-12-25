@@ -32,7 +32,7 @@ pub(crate) const ROWS_MOST: usize = ROWS[2];
 /// The GPU classes whose mixes run by parts: the class, the fewest processors of those measured, and the most rows of such a pass. A class belongs here once these took less time than the launches they replace at every
 /// number of rows up to that (`mixcheck`) and the whole model's replies, read against the release's own, are no further off with them. A GPU of a class with fewer processors gives each more of the blocks, which is
 /// another measurement: it keeps the launches it had, as every class that is not here does.
-const CLASSES: &[((i32, i32), i32, usize)] = &[((9, 0), 114, ROWS_MOST), ((8, 9), 142, ROWS_MOST)];
+const CLASSES: &[((i32, i32), i32, usize)] = &[((9, 0), 114, ROWS_MOST)];
 
 /// The most rows of a pass whose mixes run by parts on a GPU of the class `cc` with `sms` processors (`CLASSES`); 0: none do.
 fn rows_of(cc: (i32, i32), sms: i32) -> usize {
@@ -216,8 +216,7 @@ mod tests {
     #[test]
     fn a_mix_runs_by_parts_only_on_the_gpus_it_was_measured_on() {
         assert_eq!([114, 132].map(|sms| rows_of((9, 0), sms)), [64, 64]);
-        assert_eq!([142, 128, 58].map(|sms| rows_of((8, 9), sms)), [64, 0, 0]);
-        assert_eq!([(8, 0), (8, 6), (12, 0)].map(|cc| rows_of(cc, 192)), [0, 0, 0]);
+        assert_eq!([(8, 0), (8, 6), (8, 9), (12, 0)].map(|cc| rows_of(cc, 192)), [0, 0, 0, 0]);
     }
 
     /// As few rows a block as leave each block a processor, and never more blocks for want of processors than the most rows make.
