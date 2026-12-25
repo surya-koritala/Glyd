@@ -848,10 +848,11 @@ fn a_block_draft_model_is_planned_for_every_user() {
         let left = crate::cli::draft_left(&a, &dir, &p.head);
         (p, left)
     };
+    // (this one's blocks guess from the token chosen last too: 16 of 16)
     for (users, n) in [("1", 1), ("4", 4), ("16", 16)] {
         let (p, left) = of(&["serve", &m, "--users", users]);
         let h = *p.head.held().unwrap_or_else(|| panic!("{users} users: {p:?}"));
-        assert_eq!((h.block, h.guesses, h.places, h.place, p.draft, left), (true, 15, head_places(n, 64, 15), 0, 0, None), "{users} users");
+        assert_eq!((h.block, h.guesses, h.places, h.place, p.draft, left), (true, 16, head_places(n, 64, 16), 0, 0, None), "{users} users");
         let few = *of(&["serve", &m, "--users", users, "--draft-tokens", "2"]).0.head.held().unwrap();
         assert_eq!((few.guesses, few.places), (2, head_places(n, 64, 2)), "{users} users, two guesses");
         let plain = of(&["serve", &m, "--users", users, "--no-draft"]).0;
