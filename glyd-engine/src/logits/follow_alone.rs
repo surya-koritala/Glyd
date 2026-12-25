@@ -82,7 +82,7 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
     }
     // (by the place of a guess: how many there were, how many were not those of the sequence alone, how many another when all were asked again, and how many another with the planted fault)
     let mut at = vec![[0usize; 4]; k];
-    let (mut wide, mut rounded, mut other_order) = (Otherwise::default(), Otherwise::default(), false);
+    let (mut wide, mut rounded) = (Otherwise::default(), Otherwise::default());
     for step in 0..STEPS {
         // (every third step has all the guesses there are for every sequence)
         let ahead: Vec<Vec<u32>> =
@@ -114,7 +114,7 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
             for (q, a) in asks.iter().zip(&all) {
                 let alone = e.follow(std::slice::from_ref(q))?.remove(0);
                 let scores = e.guess_scores(q.guesses)?;
-                other_order = e.round_otherwise(true);
+                e.round_otherwise(true);
                 let other = e.follow(std::slice::from_ref(q));
                 e.round_otherwise(false);
                 wide.add(a, &alone, &scores);
@@ -159,12 +159,7 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
         println!(
             "{} {case}: the draft head's guesses for {SEQS} sequences at once by the engine's own products, whole blocks in a pass of the head: {} of {} others than for each alone, the first of a block at most {} behind \
              in the scores alone; the same sequences alone with their sums rounded in another order: {} of {}, at most {} behind (twice as many and twice as far are allowed)",
-            match near {
-                // (no other order of the sums to compare with on this GPU)
-                _ if !other_order => "COUNTED",
-                true => "PASS",
-                false => "FAIL",
-            },
+            if near { "PASS" } else { "FAIL" },
             wide.others,
             wide.guesses,
             wide.behind,
@@ -172,7 +167,7 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
             rounded.guesses,
             rounded.behind
         );
-        failed += (other_order && !near) as usize;
+        failed += !near as usize;
     }
     Ok(failed)
 }

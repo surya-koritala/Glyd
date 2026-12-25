@@ -2524,6 +2524,9 @@ pub struct Dyn {
     /// tile at every row count), so that an input's rows are the same bits alone or in a pass beside others; the tile's workspace, made the first time
     /// where the engine's own is smaller and the mode is off (`exact_ws`).
     pub(crate) exact_pass: std::cell::Cell<bool>,
+    /// The products of packed matrices are made in another order of their sums (`Dyn::round_otherwise`): a check's.
+    #[cfg(feature = "dev")]
+    other_order: std::cell::Cell<bool>,
     exact_ws: std::cell::OnceCell<Option<Buf>>,
     /// The most rows that decode of a pass that is one of few rows (`Dyn::few_rows_most`), found at the first ask.
     exact_most: std::cell::OnceCell<usize>,
@@ -4005,6 +4008,8 @@ impl Dyn {
             pieces: Default::default(),
             both: std::cell::Cell::new(false),
             exact_pass: std::cell::Cell::new(false),
+            #[cfg(feature = "dev")]
+            other_order: Default::default(),
             exact_ws: std::cell::OnceCell::new(),
             exact_most: std::cell::OnceCell::new(),
             #[cfg(feature = "dev")]
@@ -4252,7 +4257,21 @@ impl Dyn {
             Mat::F8(f) => return f.linear(&self.lib, x, m, y, self.ws.ptr, self.ws.bytes, self.done.ptr, s),
             Mat::Hb(h) => return self.hb_lin(h, x, m, y),
         };
-        let own = |y: u64| if self.even_sums() { self.lin_exact(p, x, m, y) } else { self.lin_whole(p, x, m, y) };
+        let own = |y: u64| {
+            #[cfg(feature = "dev")]
+            if self.other_order.get() && !self.tile_takes(p, m) {
+                // (as rows of a prompt, whatever they are)
+                let dec = self.dec.replace(0);
+                let r = self.lin_exact(p, x, m, y);
+                self.dec.set(dec);
+                return r;
+            }
+            if self.even_sums() {
+                self.lin_exact(p, x, m, y)
+            } else {
+                self.lin_whole(p, x, m, y)
+            }
+        };
         // (this GPU's slice of the rows: its product, then every GPU's slices gathered into y: src/dynamic/tp.rs)
         if p.tp_rows > 0 {
             let c = tp::comm().ok_or_else(|| Error("a matrix sliced across GPUs, on a thread of no group of them".into()))?;

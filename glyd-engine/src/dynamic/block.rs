@@ -554,7 +554,12 @@ impl Dyn {
             i += k;
         }
         self.parts = context;
+        // (a check that holds the blocks' passes to rows with their own bits: so are the context's, all in this one pass)
+        #[cfg(feature = "dev")]
+        let own = self.exact_pass.replace(self.exact_pass.get() || self.blocks_held.is_some());
         let r = self.context_pass(dr, n, tabled, (ps, pp));
+        #[cfg(feature = "dev")]
+        self.exact_pass.set(own);
         self.parts.clear();
         r?;
         let mut out = vec![Vec::new(); seqs.len()];
