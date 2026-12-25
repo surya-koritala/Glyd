@@ -3664,7 +3664,9 @@ impl Dyn {
         let embed_groups = Buf::new(EMBED_GROUPS * 64 * hid * 2)?;
         let embed_pairs = Buf::new(ch * 8)?;
         let (pos, st, lse) = (Buf::zeroed(4 * ch)?, Buf::zeroed(16)?, Buf::zeroed(4)?);
-        let part = Buf::zeroed(rows_out * heads.max(1) * attn::SPLITS * (dmax + 2) * 4)?;
+        // (and for a pass of a block draft model's whole blocks, which a round of fewer guesses has too)
+        let part_rows = draft.as_ref().map_or(rows_out, |x| rows_out.max(block::pass_rows(&x.p.d, rows_out)));
+        let part = Buf::zeroed(rows::StepRoom::parts((heads, dmax), part_rows))?;
         let attns = || ops().filter_map(|op| if let Op::Attn(a) = op { Some(a) } else { None });
         let every = d.layers.iter().flatten().filter_map(|op| if let Op::Attn(a) = op { Some(a) } else { None });
         let ldec = attn::LibDecode::new(&lib, attns(), every, ch, rows_out.max(VERIFY_ROWS), ctx)?;
@@ -4705,7 +4707,7 @@ impl Dyn {
             }
             Op::BlockConv { conv, side, base, block, x, y } => {
                 let k = self.kblock.as_ref().ok_or_else(|| Error("a block draft model's convolution in an engine without its kernels".into()))?;
-                k.kern.conv(s, &conv, side, (p.slot(x), p.slot(Slot::Cp), p.small[base].ptr), p.slot(y), n, p.d.hidden, k.rows.get().unwrap_or(block))?;
+                k.kern.conv(s, &conv, side, (p.slot(x), p.slot(Slot::Cp), p.small[base].ptr), p.slot(y), n, p.d.hidden, block)?;
                 self.mark("draft head: a convolution over the block")
             }
             Op::Tap { at, of } => {
@@ -6242,7 +6244,8 @@ impl Dyn {
         }
         // (a step's rows that decode take their attention at once (`attn_lead`): the parts kernel's room and the library decode's workspace for that many)
         let heads = heads_beside(&self.big.d, self.draft.as_ref().map(|x| &x.p.d));
-        self.part = Buf::zeroed(rows::StepRoom::parts(heads, rows.max(self.split_rows)))?;
+        let blocks = self.draft.as_ref().map_or(0, |x| block::pass_rows(&x.p.d, rows));
+        self.part = Buf::zeroed(rows::StepRoom::parts(heads, rows.max(self.split_rows).max(blocks)))?;
         if let Some(ld) = &mut self.ldec {
             ld.grow(&self.lib, rows)?;
         }

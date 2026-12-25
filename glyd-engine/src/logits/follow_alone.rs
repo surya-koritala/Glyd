@@ -14,15 +14,23 @@ const STEPS: usize = 12;
 /// guesses are to be the same, token for token, at the first place and at the later ones, which go on from the state the pass before left. Then once more with that state taken from a wrong
 /// row (`Dyn::head_astray`): the first guesses are to be the same all the same, and some of the later ones others, or the check could not see such a fault. How many failed.
 ///
-/// A block draft model makes as many guesses as a block has where a pass holds one for each of the sequences, `most` at most, all in that one pass: the planted fault has each block read the context of another sequence, which is to show at any place.
+/// A block draft model makes `most` guesses of a sequence's whole block, as many blocks in a pass as it holds: the planted fault has each block read the context of another sequence, which is to show at any
+/// place. It runs twice, once with the passes that the engine takes here and once with passes of more rows, each row's bits still its own (`Dyn::hold_rows`): a small model's hold one block, a release's
+/// several.
 pub(super) fn guesses_as_alone(case: &str, dir: &Path, o: &DynOpts, most: usize) -> Result<usize> {
     let blocks = super::BLOCK_CASES.contains(&case);
-    let mut e = load_drafting_dyn(case, dir, &DynOpts { ctx: 256, chunk: 64, ..*o }, if blocks { most } else { crate::plan::HEAD_GUESSES })?;
+    (0..1 + blocks as usize).map(|more| as_alone(case, dir, o, if blocks { most } else { crate::plan::HEAD_GUESSES }, blocks, more > 0)).sum()
+}
+
+/// `guesses_as_alone` of one engine, `more`: with passes of more rows.
+fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, more: bool) -> Result<usize> {
+    let mut e = load_drafting_dyn(case, dir, &DynOpts { ctx: 256, chunk: 64, ..*o }, k)?;
+    let held = if more { e.hold_rows() } else { e.exact_rows_most() };
     if e.serve_rows(SEQS)?.is_none_or(|n| n < SEQS) {
         return err(format!("{case}: no scheduler's step for {SEQS} sequences"));
     }
-    // (each sequence's block by itself as long as beside the others: its rows read each other)
-    let k = if blocks { most.min(e.head_blocks_for(SEQS)) } else { crate::plan::HEAD_GUESSES };
+    // (a step's rows hold fewer guesses than a block has)
+    let rides = k.min(e.head_beside(SEQS) / SEQS);
     let vocab = e.desc().vocab;
     let token = |a: usize, b: usize, c: usize| ((a * 7919 + b * 104_729 + c * 1_299_709) % (vocab - 3) + 3) as u32;
     let slots: Vec<[i32; 1]> = (0..SEQS as i32).map(|s| [s]).collect();
@@ -39,7 +47,7 @@ pub(super) fn guesses_as_alone(case: &str, dir: &Path, o: &DynOpts, most: usize)
     for step in 0..STEPS {
         // (every third step has all the guesses there are for every sequence)
         let ahead: Vec<Vec<u32>> =
-            (0..SEQS).map(|u| (0..if step % 3 == 2 { k } else { (u + step) % (k + 1) }).map(|i| token(i, u, step + 1)).collect()).collect();
+            (0..SEQS).map(|u| (0..if step % 3 == 2 { rides } else { (u + step) % (rides + 1) }).map(|i| token(i, u, step + 1)).collect()).collect();
         let from: Vec<usize> = texts.iter().map(|t| t.len() - 1).collect();
         for (u, a) in ahead.iter().enumerate() {
             e.grow(slots[u][0], from[u] + 1 + a.len())?;
@@ -81,7 +89,7 @@ pub(super) fn guesses_as_alone(case: &str, dir: &Path, o: &DynOpts, most: usize)
     let good = at.iter().all(|n| n[0] > 0 && n[1] == 0 && n[2] == 0) && shows;
     let of = |i: usize| at.iter().map(|n| format!("{} of {}", n[i], n[0])).collect::<Vec<_>>().join(", ");
     println!(
-        "{} {case}: the draft head's guesses for {SEQS} sequences at once over {STEPS} steps, at the first place and at each later one: {} others than for each alone, {} when asked again; {} with the {} \
+        "{} {case}: the draft head's guesses for {SEQS} sequences at once over {STEPS} steps of up to {held} rows, at the first place and at each later one: {} others than for each alone, {} when asked again; {} with the {} \
          planted, which has to show {}",
         if good { "PASS" } else { "FAIL" },
         of(1),

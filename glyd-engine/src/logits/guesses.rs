@@ -729,9 +729,10 @@ pub(super) fn head_comes_back(case: &str, dir: &Path, o: &DynOpts) -> Result<usi
     let back = e.adopt_host(1, &keys, &blocks)?.unwrap_or(0);
     let came = e.head_kv(1, back, true)?;
     let (all, same) = (went.iter().map(Vec::len).sum::<usize>(), went.iter().flatten().zip(came.iter().flatten()).filter(|(a, b)| a == b).count());
+    let kept = went.iter().filter(|p| !p.is_empty()).count();
     let good = back == n && all > 0 && went == came && went.iter().flatten().any(|&b| b != 0);
     println!(
-        "{} {case}: a conversation of {n} tokens sent to the computer's memory in {} blocks and brought back to {back}: {same} of the {all} bytes of the draft head's keys and values those that went",
+        "{} {case}: a conversation of {n} tokens sent to the computer's memory in {} blocks and brought back to {back}: {same} of the {all} bytes of the draft head's keys and values that a later pass reads, of {kept} positions, those that went",
         if good { "PASS" } else { "FAIL" },
         blocks.len()
     );
@@ -889,6 +890,10 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     let (own_bits, states) = (e.rows_exact(), e.can_mark());
     if states {
         e.ask_state_every(BOUNDARY);
+    }
+    // (first of all, with its planted fault: whatever fails later does not hide whether this check sees it)
+    if let (By::Head(k), Some(dir), false) = (who, dir, worded) {
+        fails += super::follow_alone::guesses_as_alone(case, dir, &o, k)?;
     }
     if headed {
         if e.serve_rows(users)?.unwrap_or(0) < users {
@@ -1062,10 +1067,10 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
                 }
             }
         }
-        // (a block's rows read each other, and one sequence's block is longer than each of several's: its guesses are counted here, and `guesses_as_alone` holds blocks of one length to each other)
+        // (of a block draft model a count: `guesses_as_alone` is the verdict, which asks for every guess)
         let word = match of > 0 && 10 * same >= 9 * of {
+            _ if of > 0 && BLOCK_CASES.contains(&case) => "COUNTED",
             true => "PASS",
-            false if of > 0 && BLOCK_CASES.contains(&case) => "COUNTED",
             false => "FAIL",
         };
         fails += (word == "FAIL") as usize;
@@ -1146,9 +1151,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let head = e.head_made(users).map(|x| ("its draft head's and a step's rows'", x));
         for (what, (made, planned)) in kinds.iter().copied().zip(e.step_room(users)).chain(head) {
             println!("{} {case}: {what} buffers, {:.1} MiB, of {:.1} the plan counts", if made <= planned { "PASS" } else { "FAIL" }, mib(made), mib(planned));
-            if made > planned {
-                return err(format!("usercheck {case} {}: {what} buffers take more than a plan counts for them", who.flag()));
-            }
+            fails += (made > planned) as usize;
         }
     }
     if rides && !worded {
@@ -1170,7 +1173,6 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
             fails += head_is_counted(case, dir, &o, k)?;
             fails += head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)? + head_past_its_room(case, dir, &o)?;
             fails += super::head_parts::head_parts(case, level, dir, &o, k, own_bits)?;
-            fails += super::follow_alone::guesses_as_alone(case, dir, &o, k)?;
         }
     }
     let (rounds, drafted, kept) = (own.0 + rode[0], own.1 + rode[1], own.2 + rode[2]);

@@ -1400,6 +1400,8 @@ pub(crate) struct HeadRoom {
     steps: StepRoom,
     /// The query heads and their width that the parts kernel's sums are made for: the head's where they are more than the model's, whose rows' attention takes the same room (`heads_beside`).
     parts: (usize, usize),
+    /// The rows of a block of a block draft model, whose passes are of whole blocks (`block::pass_rows`); 0 for a head of another form.
+    block: usize,
     /// The most rows of a step with guesses (`guess_rows`).
     most: usize,
     /// The bytes of a guessing row besides those, and the most guesses for a sequence that places are planned for.
@@ -1420,6 +1422,7 @@ impl HeadRoom {
             vocab: head.vocab,
             steps: StepRoom::of(model, chunk),
             parts: super::heads_beside(model, Some(head)),
+            block: super::block::pass_rows(head, 0),
             most: guess_rows(model),
             // (the slot and the position: `follow::Follows`)
             row: if blocks { super::block::row_bytes(head) } else { 8 },
@@ -1453,8 +1456,13 @@ impl HeadRoom {
         let guesses = Guesses::ByHead { most: usize::MAX, beside };
         let (rows, counted) = (step_rows(users, Some(guesses)).min(HEAD_ROWS), step_rows(users, Some(self.steps.guesses)));
         let of = |rows: usize| self.steps.rows_bytes(rows, self.steps.splits(ctx), false);
-        let wider = StepRoom::parts(self.parts, rows).saturating_sub(StepRoom::parts(self.steps.heads, rows));
-        self.chunk + ((self.few * 2 + self.row) * rows + wider) as u64 + StepRoom::logits(self.vocab, rows) as u64 + of(rows).saturating_sub(of(counted))
+        // (a pass of whole blocks: each row's slot, position and last key)
+        let pass = if self.block > 0 { (rows / self.block).max(1) * self.block } else { 0 };
+        let wider = StepRoom::parts(self.parts, rows.max(pass)).saturating_sub(StepRoom::parts(self.steps.heads, rows));
+        self.chunk
+            + ((self.few * 2 + self.row) * rows + 12 * pass + wider) as u64
+            + StepRoom::logits(self.vocab, rows) as u64
+            + of(rows).saturating_sub(of(counted))
     }
 }
 
@@ -1906,7 +1914,10 @@ impl Dyn {
         let tlen = self.ctx.div_ceil(BLOCK);
         let tabs = (0..windows.len()).map(|_| Buf::zeroed(users * tlen * 4)).collect::<Result<Vec<_>>>()?;
         // (a row a sample of the head: with drafts, more than a sequence each)
-        let rows = self.row_tabs_for(&group, windows.len(), users.max(self.head_room().min(64)), tlen)?;
+        // (and for a pass of a block draft model's whole blocks)
+        let head = self.head_room().min(64);
+        let whole = self.draft.as_ref().map_or(0, |x| super::block::pass_rows(&x.p.d, head));
+        let rows = self.row_tabs_for(&group, windows.len(), users.max(head).max(whole), tlen)?;
         let counts: Vec<u32> = blocks.iter().map(|&b| (b + 1) as u32).collect();
         self.paged = Some(Paged {
             pages: Pages::covering(&counts, &keep, &covers, users, self.ctx),
@@ -2005,9 +2016,7 @@ impl Dyn {
     /// prompt lookup guesses: the checks hold the one to the other. (Not of a model with recurrent states, whose copies are among them: they are of the sequences' bytes.)
     #[cfg(feature = "dev")]
     pub(crate) fn step_room(&self, users: usize) -> [(u64, u64); 2] {
-        let (own, pages) = (StepRoom::of(&self.big.d, self.chunk), self.lossless.is_some());
-        // (the partial sums hold a draft head's rows too: `HeadRoom` counts what its heads take more)
-        let d = StepRoom { heads: super::heads_beside(&self.big.d, self.draft.as_ref().map(|x| &x.p.d)), ..own };
+        let (d, pages) = (StepRoom::of(&self.big.d, self.chunk), self.lossless.is_some());
         let decode = self.ldec.as_ref().map_or(0, |l| l.bytes()) + self.lossless.as_ref().map_or(0, |l| l.decode_bytes());
         let rows = self.big.logits.bytes() + self.part.bytes + decode + self.procg.as_ref().map_or(0, crate::kern::ProcGpu::bytes);
         let held = crate::conv::Gen::held(self).map_or(0, |h| h.weights + h.kv + h.state);
@@ -2016,7 +2025,11 @@ impl Dyn {
         // (the decode's workspace is made for a round of one sequence's guesses at least, as a plan of them counts it, also under a head of fewer rows: one user's with a draft head)
         let head = self.head_room();
         let least = d.decode_bytes(head.max(super::VERIFY_ROWS), splits) - d.decode_bytes(head, splits);
-        [(rows as u64, d.rows_bytes(head, splits, pages) + least as u64), (live, d.bytes(users, true, self.ctx, pages))]
+        // (the partial sums hold a draft head's rows too: `HeadRoom` counts what those take more)
+        let heads = super::heads_beside(&self.big.d, self.draft.as_ref().map(|x| &x.p.d));
+        let blocks = self.draft.as_ref().map_or(0, |x| super::block::pass_rows(&x.p.d, head));
+        let wider = StepRoom::parts(heads, head.max(blocks)).saturating_sub(StepRoom::parts(d.heads, head));
+        [(rows as u64, d.rows_bytes(head, splits, pages) + (least + wider) as u64), (live, d.bytes(users, true, self.ctx, pages))]
     }
 
     /// What the draft head that follows `users` sequences made beside its weights, its keys and values and the places, and what a plan counts for it (`HeadRoom`): both with the model's own buffers of
@@ -2285,6 +2298,13 @@ impl Dyn {
                 EXACT_ROWS
             }
         })
+    }
+
+    /// Passes of as many rows as the engine's few-row products take hold each row's bits from now on, whichever products are the faster ones (`exact_rows_most`): a check's, whose small models have steps of
+    /// `EXACT_ROWS` rows. Before the engine is asked for a step; the rows it holds then.
+    #[cfg(feature = "dev")]
+    pub(crate) fn hold_rows(&self) -> usize {
+        *self.exact_most.get_or_init(|| self.skinny.most().max(EXACT_ROWS))
     }
 
     /// The most rows of a step with guesses of the draft head (`guess_rows`): of a dense model as many as keep the bits of their own pass on this GPU.
