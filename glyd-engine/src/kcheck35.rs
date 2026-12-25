@@ -168,6 +168,7 @@ fn conv_runs_cases(t: &mut Tally, k: &Kern35, dev: &Dev, r: &mut Rng) -> Result<
     let rows: usize = passes.iter().sum();
     let (short, glm, mamba, s) = (KernShortConv::load(dev)?, KernGlm::load(dev)?, KernMamba2::load(dev)?, dev.stream);
     let (x, bias, xs) = (up(&r.v(rows * (3 * C + 8), -3.0, 3.0))?, up(&r.v(C, -0.5, 0.5))?, (3 * C + 8) as i32);
+    let (norm, gated) = (up(&r.v(rows * C, -3.0, 3.0))?, up(&r.v(rows * C, -3.0, 3.0))?);
     let c = C as i32;
     let mut case = |name: &str, taps: usize, wide: bool, conv: &dyn Fn(u64, u64, u64, u64, i32) -> Result<()>| -> Result<()> {
         let w = r.v(C * taps, -0.6, 0.6);
@@ -210,7 +211,22 @@ fn conv_runs_cases(t: &mut Tally, k: &Kern35, dev: &Dev, r: &mut Rng) -> Result<
     }
     case("convolution and SiLU", 4, false, &|x, w, st, y, n| unsafe { k.conv(s, x, xs, w, st, y, n, c) })?;
     case("convolution and SiLU, fp32 weights", 4, true, &|x, w, st, y, n| unsafe { glm.conv(s, x, xs, w, true, st, y, n, c) })?;
-    case("Mamba-2's convolution", 4, false, &|x, w, st, y, n| unsafe { mamba.conv(s, x, xs, w, bias.ptr, st, y, n, c) })
+    case("Mamba-2's convolution", 4, false, &|x, w, st, y, n| unsafe { mamba.conv(s, x, xs, w, bias.ptr, st, y, n, c) })?;
+    // (the n-gram embedding's: 4 taps 3 rows apart, so 9 rows of history, its sum with a gated value added into the output. A row alone goes by the decode step's kernel, one of its own, whose
+    // table of states is a sequence's one address: what the passes are held to is not the kernel they run)
+    let (qx, taps, tables) = (crate::kern::qwen4x::KernQx::load(dev)?, (4usize, 3usize), std::cell::RefCell::new(std::collections::HashMap::<u64, Buf>::new()));
+    case("n-gram embedding's convolution, 4 taps 3 apart", (taps.0 - 1) * taps.1 + 1, false, &|at, w, st, y, n| {
+        let at = (at - x.ptr) / (xs as u64) * C as u64;
+        let (gvn, gv) = (norm.ptr + at, gated.ptr + at);
+        if n > 1 {
+            return unsafe { qx.ple_conv(s, gvn, gv, w, st, y, n as usize, C, taps) };
+        }
+        let mut tables = tables.borrow_mut();
+        if let std::collections::hash_map::Entry::Vacant(e) = tables.entry(st) {
+            e.insert(Buf::new(8)?).write(0, &[st])?;
+        }
+        unsafe { qx.ple_conv_rows(s, gvn, gv, w, (tables[&st].ptr, 1), y, 1, C, taps) }
+    })
 }
 
 /// The gated delta rule's inputs for `n` tokens of `nk` key heads and `nv` value heads (128 dims each): the convolution's outputs [n, C], b and a [n, 2 nv], A_log, dt_bias.

@@ -4,6 +4,7 @@
 
 use crate::dev::Dev;
 use crate::ffi::{err, Result, Stream};
+use crate::kern::causal_conv::conv_runs;
 use crate::kern::{lists, RowKern, Rows};
 use crate::launch;
 
@@ -145,7 +146,8 @@ impl KernQx {
         launch!(self.ngram_norm, [n as u32, 1, 1], [256, 1, 1], s; e, w, h as i32, row as i32)
     }
 
-    /// PLE's dilated convolution of `taps` taps `dilation` rows apart over the n rows (state st [(taps - 1) dilation, c]) and its sum into the streams x.
+    /// PLE's dilated convolution of `taps` taps `dilation` rows apart over the n rows (state st [(taps - 1) dilation, c]) and its sum into the streams x, the rows cut into runs
+    /// that go side by side (`conv_runs`, which asks for the taps of a convolution with none left out between them).
     ///
     /// # Safety
     /// As `hc_norm`.
@@ -165,7 +167,8 @@ impl KernQx {
         if taps == 0 || (taps - 1) * dilation > 32 {
             return err(format!("a convolution of {taps} taps {dilation} apart: the kernel keeps up to 32 rows before a row"));
         }
-        launch!(self.ple_conv, [(c as u32).div_ceil(256), 1, 1], [256, 1, 1], s; gvn, gv, w, st, x, n as i32, c as i32, taps as i32, dilation as i32)
+        let (runs, cut) = conv_runs(n as i32, ((taps - 1) * dilation + 1) as i32);
+        launch!(self.ple_conv, [(c as u32).div_ceil(256), runs, 1], [256, 1, 1], s; gvn, gv, w, st, x, n as i32, c as i32, taps as i32, dilation as i32, cut)
     }
 
     /// `ple_conv` of a step's `rows` rows that decode, a token of a sequence each: row r's state at the address `sts` holds at entry r ss (0: a padding row, which touches

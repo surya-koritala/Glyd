@@ -1474,12 +1474,14 @@ impl Part {
 /// Where a stage's packed matrices are held beyond its GPU's own memory. `across`: every layer across the thread's group of GPUs where it has one
 /// (src/dynamic/tp.rs), this GPU holding its slice of the rows of each matrix big enough to slice (a Hub-format directory's, packed here). `ram`: the layers
 /// whose packed matrices are in the computer's memory, copied into one slot on the GPU before each runs (src/dense_ram.rs). `hi`: the layout of the attention
-/// blocks' own matrices and the LM head (`Described::attention_and_head`), the others' the stage's (Ibis's server's `--hi`).
+/// blocks' own matrices and the LM head (`Described::attention_and_head`), the others' the stage's (Ibis's server's `--hi`). `embed`: the token embedding on the
+/// GPU, lossless at every level, where the description reads it by rows on the host (`ModelDesc::host`) and the plan has the room (`LoadPlan::embed`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Placing {
     pub across: bool,
     pub ram: crate::dense_ram::Placer,
     pub hi: Option<Layout>,
+    pub embed: bool,
 }
 
 /// Which of `d`'s matrices are at `Placing::hi`: those whose every tensor is in `hi` (`Described::attention_and_head`: the attention blocks' own, the LM head).
@@ -1970,7 +1972,13 @@ fn load_part(
     if placing.hi.is_some() && v7.is_some() {
         return err(format!("{}: a saved directory's matrices are at its saved layout, not a second one", dir.display()));
     }
-    let level = |k: usize| placing.hi.filter(|_| hi.get(k).copied().unwrap_or(false)).unwrap_or(layout);
+    // (nor the embedding where the plan has it on the GPU in the host's place: lossless there, for the host reads the release's own values; `new_placed_tables` asks for it only of a directory that
+    // holds them)
+    let whole = placing.embed.then_some(d.embed);
+    let level = |k: usize| match whole == Some(k) {
+        true => Layout::Tiered,
+        false => placing.hi.filter(|_| hi.get(k).copied().unwrap_or(false)).unwrap_or(layout),
+    };
     // (every layer across a group of GPUs: this GPU's slice of the rows of a matrix a product multiplies by, packed here; the embedding, read by row, whole)
     let sl = if placing.across && v7.is_none() { tp::slicer() } else { None };
     if sl.is_some() && placing.ram.count() > 0 {
@@ -3354,6 +3362,17 @@ impl Dyn {
         placing: &Placing,
         table: &dyn Fn(usize, usize) -> Result<Option<(Buf, Buf)>>,
     ) -> Result<Dyn> {
+        // (the token embedding on the GPU in the host's place, where the plan has room for it and `dir` holds the release's own values of it: else it stays where its description reads it)
+        let (mut d, mut placing) = (d, *placing);
+        placing.embed &= d.embed != d.lm && tables::on_host(&d, d.embed) && {
+            let ck = Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
+            tables::as_released(&ck, &d.mats[d.embed])
+        };
+        if placing.embed {
+            let embed = d.embed;
+            d.host.retain(|&k| k != embed);
+        }
+        let placing = &placing;
         // (across GPUs a draft head of the model drafts on the last stage, which holds the model's last state (`head::state`) and its LM head; a draft
         // model, or a head elsewhere, is not split)
         let head_drafts = draft.as_ref().is_some_and(|x| matches!(x.desc.first, Op::MtpIn { .. }));
@@ -3422,7 +3441,6 @@ impl Dyn {
             })
             .collect::<Result<_>>()?;
         // (a joined head's row reads the model's state of every row, the final normed one: the final norm an operation of the last layer, `head::norm_rows`)
-        let mut d = d;
         if draft.as_ref().is_some_and(|x| head::joined(&x.desc)) {
             head::norm_rows(&mut d);
         }

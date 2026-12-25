@@ -2797,6 +2797,9 @@ pub struct LoadPlan {
     /// (`host_load`); no GPU holds them. Among `weights` (#970: a lossy level's plan left them out, and `lock` locked 39.1 GiB of Qwen4's that it
     /// did not count).
     pub tables: u64,
+    /// The bytes of the token embedding on the GPU, lossless at every level, where its description reads it by rows on the host (`kinds::TableAt::Host`) and the plan has room left for it once
+    /// everything else has its own (`sizing::with_embedding`): among `weights`, no longer among `tables`. 0: it is on the host, or is no such table.
+    pub embed: u64,
 }
 
 impl LoadPlan {
@@ -2907,6 +2910,10 @@ impl LoadPlan {
         if self.tables > 0 {
             plan["tables_bytes"] = self.tables.into();
         }
+        // (the token embedding on the GPU in the host's place, where the plan has room for it: the other plans read as they did before the field)
+        if self.embed > 0 {
+            plan["embedding_on_gpu_bytes"] = self.embed.into();
+        }
         // (the notes kept beside recurrent states, where the plan has room for them: the other plans read as they did before the field)
         if self.notes > 0 {
             plan["state_notes_bytes"] = self.notes.into();
@@ -2989,6 +2996,9 @@ impl LoadPlan {
         }
         if self.tables > 0 {
             s += &format!("; its tables read by rows ({}) from the checkpoint's files", gb(self.tables));
+        }
+        if self.embed > 0 {
+            s += &format!("; its token embedding ({}, lossless) on the GPU, where there is room for it", gb(self.embed));
         }
         match &self.head {
             Head::None => {}
@@ -6297,6 +6307,17 @@ pub mod sizing {
         noted
     }
 
+    /// The plan `p` with the token embedding `e` on the GPU, where the room it leaves free besides what it keeps holds it: the last thing to be given room, so that no user, no context, no guess and
+    /// no level is given up for it. There a prompt's rows are read on the GPU and not gathered by the host. Not
+    /// where the experts or layers are in the computer's memory, whose places on the GPU are worth more, nor across GPUs; and not where the development switch keeps every table on the host.
+    pub(crate) fn with_embedding(p: LoadPlan, e: Option<Embedding>) -> LoadPlan {
+        let Some(e) = e.filter(|e| p.tables >= e.stored && p.free >= p.gpu_total() + e.held) else { return p };
+        if p.experts.is_some() || p.spread.is_some() || crate::dynamic::tables::forced() == Some(crate::runtime::kinds::TableAt::Host) {
+            return p;
+        }
+        LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, embed: e.held, ..p }
+    }
+
     /// Whether replies are guessed ahead, by what is asked (`--no-draft`, `--exact-replies`) and for a model that writes any (not an embedding model or a reranker).
     fn guesses_asked(a: &Args) -> bool {
         !(a.has("no-draft") || a.has("exact-replies") || crate::runtime::context::Context::current().embedding.get().is_some())
@@ -6395,6 +6416,7 @@ pub mod sizing {
                 experts: None,
                 spread: None,
                 tables: 0,
+                embed: 0,
             }
         }
     }
@@ -6949,6 +6971,16 @@ pub mod sizing {
         /// rule's), and the GPU memory its vision tower takes for an image of the most pixels (`tower_room`), which the executor keeps free beside its pools.
         pub tables: u64,
         pub tower: u64,
+        /// The token embedding, where it is one of those tables and its loader can hold it on the GPU instead (`split::OneGpu::embeds`): its bytes as stored, among `tables`, and what the GPU
+        /// takes for it (`with_embedding`).
+        pub embed: Option<Embedding>,
+    }
+
+    /// The token embedding a description reads by rows on the host: its bytes as stored there, and on the GPU, where it is lossless at every level, for the host reads the release's own values.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) struct Embedding {
+        pub stored: u64,
+        pub held: u64,
     }
 
     /// What a model's own draft head takes at a level: its weights (the embedding and the LM head it reads are the model's), and a token's keys and values in its attention.
@@ -7282,7 +7314,14 @@ pub mod sizing {
         let host: std::collections::HashSet<String> = crate::dynamic::tables::host_names(c).into_iter().collect();
         // (which the plan counts in the computer's memory at the bytes they are stored in, #970; and what an image takes of the GPU while the tower reads it,
         // which the executor keeps free beside its pools, #996)
-        let (tables, tower_gpu) = (host_tables(model, packed, &host, &d), tower_room(&d, c));
+        let (stored, tower_gpu) = (host_tables(model, packed, &host, &d), tower_room(&d, c));
+        let tables = stored.values().sum::<u64>();
+        // (its token embedding, where it is one of them and the level's loader can hold it on the GPU instead: `with_embedding`)
+        let embed =
+            stored.get(&d.embed).filter(|_| crate::dynamic::split::one_gpu(&d).is_ok_and(|g| g.embeds)).zip(d.shapes.get(&d.embed)).map(|(&stored, s)| {
+                let bf16 = 2 * s.iter().product::<usize>() as u64;
+                Embedding { stored, held: (bf16 as f64 * bits(Layout::Tiered) / 16.0) as u64 }
+            });
         let kept: Vec<_> = kept.into_iter().filter(|t| !tower.contains(&t.name) && !host.contains(&t.name)).collect();
         let packs: Vec<_> = packs.into_iter().filter(|p| !p.parts.iter().all(|(n, _)| host.contains(n))).collect();
         let typed = a.pos.get(1).map_or(name, |m| level(m, false).map_or(m.as_str(), |(m, _)| m));
@@ -7481,42 +7520,56 @@ pub mod sizing {
             layers: Some(LayerBytes { whole, dense, ram, ram_refused, low }),
             tables,
             tower: tower_gpu,
+            embed,
         })
     }
 
     /// The bytes the tables a description reads by rows on the host (`host`: `tables::host_names`, of the description `d`) are stored in, which a load maps
     /// and the load mode `lock` locks (src/dynamic/tables.rs): the glyd-v7 directory's own where `packed` is one that holds them, else the release's files'
     /// headers where they are had (`sizes::Table::find`: here, or the Hub's by ranges), else their shapes, a value in bf16 (a table stored in FP8 a byte, with
-    /// its scales' four).
-    fn host_tables(model: &str, packed: Option<&Path>, host: &std::collections::HashSet<String>, d: &crate::runtime::describe::Described) -> u64 {
+    /// its scales' four); each tensor's by its name.
+    fn host_tables(
+        model: &str,
+        packed: Option<&Path>,
+        host: &std::collections::HashSet<String>,
+        d: &crate::runtime::describe::Described,
+    ) -> std::collections::HashMap<String, u64> {
+        type Each = std::collections::HashMap<String, u64>;
         if host.is_empty() {
-            return 0;
+            return Each::new();
         }
         // (a table at 4 bits stands for its bf16 name: `formats::stands_for`)
-        let of =
-            |t: &crate::sizes::Table| -> u64 { t.rows.iter().filter(|r| host.contains(crate::formats::stands_for(&r.name).as_ref())).map(|r| r.bytes).sum() };
-        if let Some(b) = packed.and_then(|p| crate::sizes::Table::from_dir(p).ok()).map(|t| of(&t)).filter(|&b| b > 0) {
-            return b;
+        let of = |t: &crate::sizes::Table| -> Each {
+            let mut each = Each::new();
+            for r in &t.rows {
+                let name = crate::formats::stands_for(&r.name);
+                if host.contains(name.as_ref()) {
+                    *each.entry(name.into_owned()).or_default() += r.bytes;
+                }
+            }
+            each
+        };
+        let some = |e: &Each| e.values().sum::<u64>() > 0;
+        if let Some(e) = packed.and_then(|p| crate::sizes::Table::from_dir(p).ok()).map(|t| of(&t)).filter(some) {
+            return e;
         }
-        if let Some(b) = crate::sizes::Table::find(model).map(|t| of(&t)).filter(|&b| b > 0) {
-            return b;
+        if let Some(e) = crate::sizes::Table::find(model).map(|t| of(&t)).filter(some) {
+            return e;
         }
         let scales: std::collections::HashSet<&String> = d.scales.values().collect();
         host.iter()
             .filter_map(|n| {
                 let values = d.shapes.get(n)?.iter().product::<usize>() as u64;
-                Some(
-                    values
-                        * if d.scales.contains_key(n) {
-                            1
-                        } else if scales.contains(n) {
-                            4
-                        } else {
-                            2
-                        },
-                )
+                let each = if d.scales.contains_key(n) {
+                    1
+                } else if scales.contains(n) {
+                    4
+                } else {
+                    2
+                };
+                Some((n.clone(), values * each))
             })
-            .sum()
+            .collect()
     }
 
     /// The GPU memory the vision tower of the description `d` (of the config `m`) takes while it reads an image of the most pixels a run takes
@@ -7606,7 +7659,7 @@ pub mod sizing {
         // (the GPU's rule sizes the weights the GPUs hold; the tables read by rows on the host are the plan's too, #970)
         let p = lossy_plan_of(a, &name, layout, c, free, gpu, host, devs, asked, &lv)?;
         let rings = lv.head.as_ref().and_then(|h| h.as_ref().ok()).map_or(&[][..], |h| &h.rings);
-        let p = lv.layers.iter().fold(p, |p, l| with_notes(a, p, &l.low, rings)).with_tables(lv.tables);
+        let p = with_embedding(lv.layers.iter().fold(p, |p, l| with_notes(a, p, &l.low, rings)).with_tables(lv.tables), lv.embed);
         tables_locked(a, &name, &p, host)?;
         Ok(p)
     }
@@ -8157,6 +8210,7 @@ pub mod sizing {
                 stage_bytes,
             }),
             tables: 0,
+            embed: 0,
         }
     }
 
@@ -9224,6 +9278,7 @@ pub mod sizing {
                 stage_bytes: Vec::new(),
             }),
             tables,
+            embed: 0,
         })
     }
 
@@ -10270,6 +10325,7 @@ pub mod sizing {
                 stage_bytes,
             }),
             tables,
+            embed: 0,
         })
     }
 
@@ -10752,6 +10808,7 @@ mod tests {
             experts: None,
             spread: None,
             tables: 0,
+            embed: 0,
         }
     }
 

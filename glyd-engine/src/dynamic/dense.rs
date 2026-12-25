@@ -104,7 +104,7 @@ pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::
             None => Dyn::new_placed(dir, m, d, None, st, o, &|_, _| Ok(Vec::new()), &super::Placing { across: true, ..Default::default() }),
             // (a dense model larger than its GPU: its last layers' matrices in the computer's memory, the rest on the GPU)
             Some(c) if c.dense_only() => {
-                let placing = super::Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, c.dense), hi: None };
+                let placing = super::Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, c.dense), ..Default::default() };
                 Dyn::new_placed(dir, m, d, None, st, o, &|_, _| Ok(Vec::new()), &placing).map_err(|e| e.context(&label))
             }
             Some(_) => crate::ffi::err(format!("{label}: it has no experts to keep in the expert cache")),
@@ -154,6 +154,7 @@ pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::
             })
             .collect()
     };
-    let placing = super::Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
+    let placing =
+        super::Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), ..Default::default() };
     Dyn::new_placed(dir, m, d, None, st, o, &experts, &placing).map_err(|e| e.context(&label))
 }

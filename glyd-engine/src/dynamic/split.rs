@@ -2076,6 +2076,8 @@ pub struct OneGpuLoad<'a> {
     pub experts: Option<Kept<'a>>,
     /// The routed experts at the level saved once from the release (`experts::SavedExperts`), where its loader reads them (Qwen4's): None, packed as it loads.
     pub saved: Option<&'a super::experts::SavedExperts>,
+    /// The token embedding on the GPU, which the model's description reads by rows on the host (`LoadPlan::embed`): where the loader takes it (`OneGpu::embeds`).
+    pub embed: bool,
 }
 
 impl OneGpuLoad<'_> {
@@ -2105,6 +2107,8 @@ pub struct OneGpu {
     pub heads: bool,
     pub kept: KeptIn,
     pub need_words: bool,
+    /// Whether it can hold on the GPU the token embedding that its models' descriptions read by rows on the host (`OneGpuLoad::embed`).
+    pub embeds: bool,
 }
 
 /// The loader of the one-GPU route's lossy levels of the model whose description is `d`, by the layer kinds it holds, as the dynamic route's is (`loader`) and
@@ -2121,6 +2125,7 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
             heads: false,
             kept: KeptIn::Gpu,
             need_words: false,
+            embeds: false,
         },
         Some(OneGpuOwn::Dense) => OneGpu {
             load: |dir, m, l| match (l.draft, l.caching()) {
@@ -2133,6 +2138,7 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
             heads: false,
             kept: KeptIn::Cache,
             need_words: true,
+            embeds: false,
         },
         None => {
             match lowering(d)? {
@@ -2146,15 +2152,17 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                     heads: true,
                     kept: KeptIn::Store,
                     need_words: false,
+                    embeds: false,
                 },
                 // (the gated residuals' streams, Qwen4's: the whole model, its experts in the expert cache the plan gives where its GPU does not hold them)
                 Lowering::GatedStreams => OneGpu {
-                    load: |dir, m, l| super::qwen4x::stage_held(dir, m, &l.o, l.caching(), l.saved, l.head),
+                    load: |dir, m, l| super::qwen4x::stage_held(dir, m, &l.o, l.caching(), l.saved, l.head, l.embed),
                     drafts: false,
                     blocks: false,
                     heads: true,
                     kept: KeptIn::Cache,
                     need_words: false,
+                    embeds: true,
                 },
                 Lowering::GatedDelta => OneGpu {
                     load: |dir, m, l| match l.head {
@@ -2166,6 +2174,7 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                     heads: true,
                     kept: KeptIn::Cache,
                     need_words: false,
+                    embeds: false,
                 },
                 _ => return err(
                     "no loader of the one-GPU route's lossy levels lowers its layer kinds (attention whose layers end in a scalar after their add; the dense \

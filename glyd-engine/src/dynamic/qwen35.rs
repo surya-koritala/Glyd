@@ -126,7 +126,7 @@ pub fn load_stage(dir: &Path, o: &Opts, st: Stage) -> Result<Dyn> {
 /// round where given.
 fn load_dense(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, in_ram: usize, draft: Option<usize>) -> Result<Dyn> {
     let c = crate::qwen35::Config35::load_of(dir, m)?;
-    let placing = Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, in_ram), hi: None };
+    let placing = Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, in_ram), ..Default::default() };
     let spec = match draft {
         Some(k) => {
             let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
@@ -188,7 +188,7 @@ fn load_experts(
     let (layers, model_moe) = (kinds.desc.blocks.len() / 2, super::experts::of_layers(kinds, (0, kinds.desc.blocks.len() / 2), 2).count());
     let head_experts = |ck: &Checkpoint, level: Layout| super::experts::blocks_of_head(kinds, (layers, 2, model_moe), ck, level, &held);
     let spec = head.zip(draft).map(|(desc, k)| super::DraftSpec { dir, desc, k, experts: Some(&head_experts) });
-    let placing = Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
+    let placing = Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), ..Default::default() };
     Dyn::new_placed(dir, m, d, spec, st, o, &experts, &placing)
 }
 

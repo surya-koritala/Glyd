@@ -146,7 +146,7 @@ pub fn load_stage_hb(
 /// cache's layer a block's number among the model's blocks of experts), as the Qwen3.5 layout's loader holds its experts. A caching that asks for layers'
 /// matrices in the computer's memory is refused in words: the family's stay on the GPU. `saved`: the experts at the level saved once from the release
 /// (`experts::SavedExperts`, src/store.rs `save_experts`), read in place of packing them from it again. `draft`: with the model's draft head, that many guesses a
-/// sequence (src/dynamic/follow.rs).
+/// sequence (src/dynamic/follow.rs). `embed`: its token embedding on the GPU and not on the host (`Placing::embed`).
 pub fn stage_held(
     dir: &Path,
     m: &ModelConfig,
@@ -154,6 +154,7 @@ pub fn stage_held(
     caching: Option<&crate::hbg_store::HbCaching>,
     saved: Option<&super::experts::SavedExperts>,
     draft: Option<usize>,
+    embed: bool,
 ) -> Result<Dyn> {
     let c = m.read_with(dir, crate::qwen4x::ConfigQx::of)?;
     if draft.is_some() && caching.is_some() {
@@ -194,7 +195,7 @@ pub fn stage_held(
     let own = super::experts::Held { cache: None, saved: None, ..held };
     let head = |ck: &Checkpoint, _: Layout| head_blocks(&kinds, c.layers, ck, level, &own);
     let spec = draft.map(|k| head_spec(dir, m, o, k, &head)).transpose()?;
-    Dyn::new_placed(dir, m, d, spec, st, o, &blocks, &super::Placing { across: true, ..Default::default() })
+    Dyn::new_placed(dir, m, d, spec, st, o, &blocks, &super::Placing { across: true, embed, ..Default::default() })
 }
 
 /// The experts of the draft head's blocks of the model of `layers` layers described by `kinds`, read from `ck` and held at `level`: each block the expert cache's next layer after the model's.

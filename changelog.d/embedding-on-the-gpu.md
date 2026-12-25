@@ -1,0 +1,1 @@
+- Qwen models with an n-gram embedding have their token embedding on the GPU, and no longer in the computer's memory, where the context, the users and the guesses leave room for it; `glyd fit` shows the bytes it takes. It is held without loss at every level, so the replies are the same.
