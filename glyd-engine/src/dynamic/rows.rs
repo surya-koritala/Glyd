@@ -5299,6 +5299,11 @@ impl ModelStep for Dyn {
     fn host_ahead(&mut self, slots: &[i32]) {
         self.host_ahead_of(slots)
     }
+    fn host_spare(&mut self, slot: i32, on: bool) {
+        if let (Ok(slot), Some(pg)) = (usize::try_from(slot), self.paged.as_mut()) {
+            pg.pages.spare(slot, on);
+        }
+    }
     fn host_price(&self, keys: &[u128], tokens: usize) -> Option<(usize, usize)> {
         self.host_price_of(keys, tokens)
     }

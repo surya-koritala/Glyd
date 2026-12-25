@@ -400,6 +400,9 @@ pub trait ModelStep {
     /// The host tier let the blocks named `keys` go for room: a block of one of those names that the step holds, and held as on the host already (copied
     /// back from it, or copied ahead), is copied again once a request has asked for it since.
     fn host_dropped(&mut self, _keys: &[u128]) {}
+    /// Whether the host tier has no place for what the sequence in `slot` adds (`kv_host::HostPages::let_in`), told each time a sequence takes a slot: the step does not copy the blocks named for
+    /// it from now on, until a later request begins with them.
+    fn host_spare(&mut self, _slot: i32, _on: bool) {}
     /// The sequences that give their blocks up next, the first first (the scheduler's kept ones, the oldest first, then those writing their replies): a step
     /// that copies blocks to the host ahead of their going copies the ends of the first of these beside its steps, so that the prompt that takes their
     /// blocks finds them copied.
@@ -1151,6 +1154,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn host_dropped(&mut self, keys: &[u128]) {
         (**self).host_dropped(keys)
+    }
+    fn host_spare(&mut self, slot: i32, on: bool) {
+        (**self).host_spare(slot, on)
     }
     fn host_ahead(&mut self, slots: &[i32]) {
         (**self).host_ahead(slots)
@@ -4503,6 +4509,7 @@ impl<B: ModelStep> Sched<B> {
     /// block it holds is touched); one the store refuses is let go as before.
     fn host_keep(&mut self) {
         let Some(h) = self.host.as_mut().filter(|_| self.free.is_some()) else { return };
+        let mut refused = Vec::new();
         for (key, block) in self.be.host_spilled() {
             let late = h.late.remove(&key);
             // (one it knows no name of any more: as a prompt's first, used now)
@@ -4525,6 +4532,13 @@ impl<B: ModelStep> Sched<B> {
             if kept.unwrap_or(false) && self.rt.kv_events.is_some() {
                 self.kv_out.push(crate::kv_events::Event::Stored { blocks: vec![key], parent, tokens, medium: crate::kv_events::Medium::Cpu });
             }
+            if !self.store.contains(key) {
+                refused.push(key);
+            }
+        }
+        // (a block the store had no place for is as one it let go: copied again once a request has asked for it since)
+        if !refused.is_empty() {
+            self.be.host_dropped(&refused);
         }
         // (a block that was owed and left without a copy after all: what it was named with goes too)
         if h.late.len() > self.be.host_copies().map_or(0, |c| c.owed) {
@@ -4547,11 +4561,6 @@ impl<B: ModelStep> Sched<B> {
             if let Some(n) = h.named.get_mut(k) {
                 n.used = now;
             }
-        }
-        // (what it goes on from on the GPU and the store has no copy of, refused when it came or let go since: copied again as the step lets it go)
-        let gone: Vec<u128> = keys[..held.min(keys.len())].iter().copied().filter(|&k| !self.store.contains(k) && !self.be.host_owes(k)).collect();
-        if !gone.is_empty() {
-            self.be.host_dropped(&gone);
         }
         now
     }
@@ -4823,6 +4832,9 @@ impl<B: ModelStep> Sched<B> {
             // (one sent back for room asks for nothing new)
             s.used = self.host_used(&keys, held / PAGE);
             self.let_in(&s, s.tokens.len().saturating_sub(held));
+        }
+        if self.host.as_ref().is_some_and(|h| h.whole) {
+            self.be.host_spare(slot, s.used == 0);
         }
         if switch {
             self.charge_switch(&s);
@@ -11161,6 +11173,9 @@ pub(crate) mod tests {
         pub measured: usize,
         pub price: Option<(usize, usize)>,
         pub host_gone: Vec<u128>,
+        /// [slot]: whether the tier has no place for what its sequence adds (`host_spare`), and the names given since, whose blocks are not copied.
+        pub spare: Vec<bool>,
+        pub not_copied: std::collections::HashSet<u128>,
         /// A model with a sliding group (`slides`), as the host tier orders it: this step finds any part of a start all the same.
         pub sliding: bool,
         /// The decode steps (counted from 1) that find no GPU memory, failing before they write anything.
@@ -11354,6 +11369,8 @@ pub(crate) mod tests {
                 measured: 0,
                 price: None,
                 host_gone: Vec::new(),
+                spare: vec![false; slots],
+                not_copied: Default::default(),
                 sliding: false,
                 no_memory: 0..0,
                 drafting: None,
@@ -12067,6 +12084,9 @@ pub(crate) mod tests {
                 if let std::collections::hash_map::Entry::Vacant(v) = self.named.entry(k) {
                     v.insert(room[(first + i) * PAGE..(first + i + 1) * PAGE].to_vec());
                     self.name_order.push_back(k);
+                    if self.spare[slot as usize] {
+                        self.not_copied.insert(k);
+                    }
                 }
             }
             // (the state at a boundary the last block named ends on, where the slot ends there too)
@@ -12079,7 +12099,7 @@ pub(crate) mod tests {
             while self.name_cap.is_some_and(|c| self.named.len() > c) {
                 let k = self.name_order.pop_front().expect("a name kept");
                 let toks = self.named.remove(&k).expect("a name kept");
-                if self.hosting {
+                if !self.not_copied.remove(&k) && self.hosting {
                     let bytes = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
                     let block = (k, crate::kv_host::HostBlock { form: crate::kv_host::Form::Bf16, bytes, states: None });
                     if self.late {
@@ -12124,6 +12144,9 @@ pub(crate) mod tests {
         }
         fn host_dropped(&mut self, keys: &[u128]) {
             self.host_gone.extend_from_slice(keys);
+        }
+        fn host_spare(&mut self, slot: i32, on: bool) {
+            self.spare[slot as usize] = on;
         }
         fn slides(&self) -> bool {
             self.sliding
@@ -12191,6 +12214,8 @@ pub(crate) mod tests {
                 return Ok(n);
             }
             let found: Vec<u32> = keys.iter().map_while(|k| self.named.get(k)).flatten().copied().collect();
+            // (asked for again: copied as they go)
+            keys[..found.len() / PAGE].iter().for_each(|k| drop(self.not_copied.remove(k)));
             self.adopted.push((slot, found.len()));
             self.rooms[slot as usize] = found;
             Ok(self.rooms[slot as usize].len())
@@ -13697,14 +13722,13 @@ pub(crate) mod tests {
         assert_eq!(turns[0], 0);
         assert!(turns[1..].iter().all(|n| *n >= 2 * 96), "{turns:?}");
         assert!(turns[3] >= turns[1], "{turns:?}");
-        // (one without a place that is asked again at once has one, and the step copies again what the store did not take of it)
+        // (one without a place, of which nothing was copied: asked again at once it has one, and its blocks are copied as the others take theirs)
         let t = talks.iter().position(|t| in_store(&s, t) == 0).expect("one without a place");
-        s.be.host_gone.clear();
-        for _ in 0..2 {
+        for t in [t, t, (t + 1) % 6, (t + 2) % 6] {
             let (r, _) = ask_in(&mut s, &talks[t], 4, 0);
             talks[t].extend(r);
         }
-        assert!(s.be.host_gone.len() >= 5, "{} told again", s.be.host_gone.len());
+        assert!(in_store(&s, &talks[t]) >= 5 && s.store.stats.refused == 0, "{} of its blocks, {:?}", in_store(&s, &talks[t]), s.store.stats);
     }
 
     /// #569: conversations that come back after a long break to a host tier full of others nobody asks for any more. The first is found at its second question and at its third, also where the GPU

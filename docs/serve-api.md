@@ -2295,7 +2295,7 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   A server whose conversations take turns and hold more than the tier in all finds little of them there, and runs their tokens again: give it more.
 - On a model with sliding-window layers whole conversations go: the one asked for longest ago first, wherever its last request found it (on the GPU or in the
   tier). Where conversations take turns, more of them than the tier has room for, those it holds stay and are found at every turn: one that comes back after
-  longer than any of them was away gets a place only once in 32 requests.
+  longer than any of them was away gets a place only once in 32 requests, and nothing is copied for one without a place.
 - A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
 - `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...,
   "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"measured_again":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their

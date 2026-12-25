@@ -232,12 +232,13 @@ struct Pool {
 
 /// #569: whether a named block's bytes were copied to the host with its name while its pool kept it: a block copied so is not copied again as it goes. `LetGo`: the host tier let that copy
 /// go for room (`Pages::host_dropped`), and no request has asked for the block since. It is copied again as it goes, where its conversation came back (`Pool::goes_now`), and ahead of that once a request has asked for it
-/// (`Pool::again`).
+/// (`Pool::again`). `Spare`: the tier has no place for its conversation (`Pages::spare`), and it is not copied until a request has asked for it.
 #[derive(Clone, Copy, PartialEq)]
 enum Sent {
     No,
     Yes,
     LetGo,
+    Spare,
 }
 
 /// How often a named block was asked for: by the request that ran its tokens alone; by a second one that began with them; or by a conversation that had been gone on
@@ -333,7 +334,7 @@ impl Pool {
     /// A request begins with block `b`: whether it goes on with a conversation (the block was asked for once until now, or its conversation was gone on with before), and
     /// not with a start that many share. Where the host tier let the block's copy go, it is to be copied again from now on.
     fn again(&mut self, b: u32) -> bool {
-        if self.sent[b as usize] == Sent::LetGo {
+        if matches!(self.sent[b as usize], Sent::LetGo | Sent::Spare) {
             self.sent[b as usize] = Sent::No;
         }
         let a = &mut self.asked[b as usize];
@@ -458,6 +459,8 @@ pub struct Pages {
     /// [slot]: whether the sequence goes on with a conversation, by the last block of its start (`Pool::again`), a block of it that had left the pools, or the slot
     /// that was kept for it (`goes_on`): the blocks it adds are of a conversation that comes back, and go to the host as they leave.
     on: Vec<bool>,
+    /// [slot]: whether the host tier has no place for the blocks the sequence adds (`spare`).
+    spare: Vec<bool>,
     /// The most tokens a sequence holds, in blocks of BLOCK.
     most: usize,
 }
@@ -480,7 +483,17 @@ impl Pages {
         let tabs = (0..slots).map(|_| pools.iter().map(|p| vec![0u32; ctx.div_ceil(p.covers)]).collect()).collect();
         let dirty = (0..slots).map(|_| vec![None; pools.len()]).collect();
         let floor = vec![vec![0; pools.len()]; slots];
-        Pages { pools, tabs, dirty, floor, ends: vec![Default::default(); slots], places: vec![None; slots], on: vec![false; slots], most: ctx.div_ceil(BLOCK) }
+        Pages {
+            pools,
+            tabs,
+            dirty,
+            floor,
+            ends: vec![Default::default(); slots],
+            places: vec![None; slots],
+            on: vec![false; slots],
+            spare: vec![false; slots],
+            most: ctx.div_ceil(BLOCK),
+        }
     }
 
     /// Tokens a block of group `g` covers.
@@ -685,7 +698,7 @@ impl Pages {
                 }
             }
         }
-        (self.ends[slot], self.places[slot], self.on[slot]) = (Default::default(), None, false);
+        (self.ends[slot], self.places[slot], self.on[slot], self.spare[slot]) = (Default::default(), None, false, false);
     }
 
     /// Whether sequence `slot`, ended now, gives its entry `b` of group `g` up as one its window has passed: it is before `from`, the first that a request which goes on from the end of the
@@ -888,6 +901,12 @@ impl Pages {
         n
     }
 
+    /// #569: whether the host tier has no place for the blocks that sequence `slot` names from now on (`kv_host::HostPages::let_in`): they are not copied there, neither ahead of their going nor as
+    /// they go, until a later request begins with them.
+    pub fn spare(&mut self, slot: usize, on: bool) {
+        self.spare[slot] = on;
+    }
+
     /// Sequence `slot`'s block `b` is full, and `key` is its name (`kv::block_hash`): in every group that holds it, the block is found by that name from now on, unless
     /// another block of the group has the name already (two sequences that ran the same tokens side by side: the first stays the one that is found).
     pub fn name(&mut self, slot: usize, b: usize, key: u128) {
@@ -917,6 +936,7 @@ impl Pages {
                             false => Asked::Once,
                         };
                         self.on[slot] |= left;
+                        p.sent[blk] = if self.spare[slot] { Sent::Spare } else { Sent::No };
                     }
                 }
             }
@@ -1039,7 +1059,7 @@ impl Pages {
     pub fn tell(&mut self, key: u128, passing: &[(usize, u32)]) -> Option<Leaving> {
         let mut l = Leaving { key, blocks: Vec::new(), at: 0, back: false };
         for (g, p) in self.pools.iter_mut().enumerate() {
-            if let Some(&b) = p.index.get(&key).filter(|&&b| !p.passed(b) && !passing.contains(&(g, b))) {
+            if let Some(&b) = p.index.get(&key).filter(|&&b| p.sent[b as usize] != Sent::Spare && !p.passed(b) && !passing.contains(&(g, b))) {
                 p.sent[b as usize] = Sent::Yes;
                 l.back |= p.comes_back(b);
                 l.blocks.push((g, b));
@@ -1460,6 +1480,56 @@ mod tests {
         p.release(1);
         ended(&mut p, 2, &others(900));
         assert_eq!(told(&mut p), vec![800]);
+    }
+
+    /// Eight conversations gone on with in turn, beside a host tier with room for four of them: in the order of use alone each pushes out the one that comes back next, and none is found at any
+    /// turn. With `HostPages::let_in` asked and the pools told (`spare`), those the tier holds are found at every turn, and nothing is copied for the others, neither ahead of their going nor as
+    /// they go; one of them that comes back sooner than the oldest of those held has its blocks copied again.
+    #[test]
+    fn a_full_tier_keeps_conversations_that_come_back_in_turn() {
+        use crate::kv_host::{Form, HostBlock, HostPages, Part};
+        let talks: Vec<Vec<u128>> = (1..9).map(|t| names(t, t, 0, 640)).collect();
+        // (of the 320 blocks asked for at each of four turns those found, and the blocks copied; `asks`: whether the pools are told what the tier says)
+        let run = |asks: bool| {
+            let (mut p, mut tier) = (Pages::new(&[100], &[None], 2, 1024), HostPages::new(4 * 40));
+            p.host_keep(true);
+            let mut one = |t: usize| {
+                let keys = &talks[t];
+                let mut copied = 0;
+                let mut out = |p: &mut Pages, tier: &mut HostPages, ends: &[usize]| {
+                    for l in p.take_leaving().into_iter().chain(told_ahead(p, ends, 64, 64, &[0])) {
+                        let parent = talks.iter().find_map(|t| t.iter().position(|k| *k == l.key).filter(|&b| b > 0).map(|b| t[b - 1]));
+                        copied += tier.put(l.key, parent, Part::Prompt, HostBlock { form: Form::Bf16, bytes: vec![0], states: None }).unwrap() as usize;
+                    }
+                    p.host_dropped(&tier.take_removed());
+                };
+                tier.tick();
+                let n = p.fit_by(keys, 32, |_, i| p.named(0, keys[i]).is_some() || tier.contains(keys[i]));
+                let lacks = p.lacks(keys, n, 32);
+                assert!(p.hold_named(0, keys, n, 32));
+                let fresh = p.take_blank(0, keys, &lacks).unwrap();
+                p.landed(keys, &fresh);
+                tier.take(&keys[..n]);
+                let place = tier.let_in(keys, n, 0);
+                p.spare(0, asks && !place);
+                for at in (n * BLOCK..640).step_by(32) {
+                    read(&mut p, 0, keys, at, (at + 32).min(640), 32);
+                    out(&mut p, &mut tier, &[]);
+                }
+                out(&mut p, &mut tier, &[0]);
+                p.release(0);
+                out(&mut p, &mut tier, &[]);
+                (n, copied)
+            };
+            let turns: Vec<(usize, usize)> = (0..4).map(|_| (0..8).map(&mut one).fold((0, 0), |s, x| (s.0 + x.0, s.1 + x.1))).collect();
+            // (the last one again at once, then the first)
+            (turns, [one(7), one(0)])
+        };
+        let (turns, _) = run(false);
+        assert!(turns.iter().all(|t| t.0 == 0), "{turns:?}");
+        let (turns, back) = run(true);
+        assert!(turns[1..].iter().all(|t| t.0 >= 150) && turns[3].1 == 0, "{turns:?}");
+        assert!(back[1].1 > 0, "{back:?}");
     }
 
     /// A host tier smaller than what waits by name in the pools, whose conversations all came back, comes to rest: the blocks copied out are bounded by the blocks asked for, however many
