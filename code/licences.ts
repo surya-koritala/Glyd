@@ -3,7 +3,8 @@
 //   bun licences.ts SOURCE INPUTS COLOURS OUT
 //
 // INPUTS is the build's list of files, COLOURS the licences colours.ts wrote. OUT gets every text. A part whose licence is not in allowed.txt, or that says
-// none, stops the build. exceptions.tsv names the parts that go in all the same (name, licence, why): one by one, never a licence for all.
+// none, stops the build. LGPL.txt says where the source of the parts under that licence is; it stops the build when it is about other versions than those
+// that went in. exceptions.tsv names the parts that go in all the same (name, licence, why): one by one, never a licence for all.
 import { readdir, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 
@@ -69,7 +70,19 @@ if (bad.length > 0) {
   console.error(`licences: ${bad.length} not on our list:\n${bad.map((one) => `  ${one.name}: ${one.licence}`).join("\n")}`)
   process.exit(1)
 }
-await writeFile(out, entries.map((one) => `${one.name}\n${one.licence}\n\n${one.text}\n`).join(`\n${"-".repeat(100)}\n\n`))
+const lgpl = await readFile(path.join(import.meta.dirname, "LGPL.txt"), "utf8")
+const terminal = entries.find((one) => /^@opentui\/core-/.test(one.name))
+const sources = terminal?.text.match(/https:\/\/ffmpeg\.org\S+|(?<=^- SHA-256: `)[0-9a-f]{64}/gm) ?? []
+if (sources.length !== 2) throw new Error("licences: the terminal library does not say where its FFmpeg is from")
+const told = [`Bun ${process.versions.bun}`, `WebKit/tree/${process.versions.webkit}\n`, `tinycc/archive/${process.versions.tinycc}.`, `bun/tree/${Bun.revision}`, `@opentui/core ${terminal!.name.split(" ")[1]}`, ...sources]
+const untold = told.filter((one) => !lgpl.includes(one))
+if (untold.length > 0) {
+  console.error(`licences: LGPL.txt is about other versions; it does not have ${untold.join(", ")}`)
+  process.exit(1)
+}
+const texts = await Promise.all(["LGPL-2.0.txt", "LGPL-2.1.txt"].map((name) => readFile(path.join(import.meta.dirname, "licences", name), "utf8")))
+const line = `\n${"-".repeat(100)}\n\n`
+await writeFile(out, [lgpl, ...texts].join(line) + line + entries.map((one) => `${one.name}\n${one.licence}\n\n${one.text}\n`).join(line))
 const kinds = new Map<string, number>()
 for (const one of entries) kinds.set(one.licence, (kinds.get(one.licence) ?? 0) + 1)
 console.log(`licences: ${entries.length} parts: ${[...kinds].toSorted((a, b) => b[1] - a[1]).map(([kind, count]) => `${count} ${kind}`).join(", ")}`)

@@ -6,6 +6,7 @@
 # Fetches the source and checks its sum, applies patches/ in their order (one purpose each, said in its first lines), copies files/ in, builds the
 # colouring files in (colours.ts), builds the program, looks at the names it says (names.ts) and at the licences of all that went in (licences.ts), and
 # packs it: target/glyd-code/glyd-code-TARGET.tar.gz with its .sha256. Any step that fails stops it. Needs git, curl, tar and the Bun named in pin.
+# BUN_PROGRAM and OPENTUI_LIBRARY name copies of your own (LGPL.txt).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
@@ -49,6 +50,14 @@ fi
 
 export CI=1 HUSKY=0 OPENCODE_CHANNEL=latest OPENCODE_VERSION=${TAG#v} OPENCODE_TARGET=$target GLYD_CODE_VERSION=$version
 (cd "$src" && "$bun" install --frozen-lockfile --filter '@opencode/cli')
+if [ -n "${OPENTUI_LIBRARY:-}" ]; then
+  # (a person's own copy of the terminal library: LGPL.txt. The file is replaced, not written over: it is a link into Bun's store)
+  library=$(find "$src/node_modules" -path "*/@opentui/core-*/*opentui.*" -type f \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' \))
+  [ -f "$library" ] || stop "no terminal library, or more than one: $library"
+  rm "$library"
+  cp "$OPENTUI_LIBRARY" "$library"
+  say "the terminal library is $OPENTUI_LIBRARY"
+fi
 (cd "$src/packages/cli" && "$bun" run script/build.ts --skip-web-ui --skip-install)
 
 dist=$src/packages/cli/dist
