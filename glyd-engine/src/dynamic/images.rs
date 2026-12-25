@@ -215,6 +215,11 @@ impl Images {
             return Ok(None);
         }
         let (k, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
+        // (a vision part with keys the description does not know: the text model alone, its images refused with the keys named)
+        if let Some(why) = &k.blind {
+            eprintln!("images: off ({why}): text is served, a request with an image is refused");
+            super::rows::set_media_off(format!(" ({why})"));
+        }
         let Some(mut v) = Images::open_images(dir, &k, &label, d, rows, dev, tower)? else { return Ok(None) };
         // (an audio tower beside it, Muse Spark's: its clips read too; one this engine cannot run, or whose settings it does not read, leaves the model
         // reading images alone, the reason said)
