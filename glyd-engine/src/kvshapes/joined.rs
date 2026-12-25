@@ -47,6 +47,27 @@ fn expected(rows: &[(i32, i32)], parts: usize, window: usize, (splits, floor): (
     led
 }
 
+/// The keys and values of a conversation of `n` tokens, [n][h][d] each. The keys leave every token a part of the softmax (`near`): a token the kernel had not read would show. In every second page one
+/// token has, in a quarter of its channels, values 2^13 times the others', and the token a page after it the same key and the opposite values: the two leave an output what the other tokens give it, and
+/// the rounding of the sums that held the first and not yet the second. So a sum added in another order shows in an output of 8 bits, which without them rounds nearly every such difference away.
+fn talk(r: &mut Rng, n: usize, h: usize, d: usize) -> (Vec<u16>, Vec<u16>) {
+    let w = h * d;
+    let (mut k, mut v) = (near(r, n, h, d, 15), near(r, n, h, d, 0));
+    for first in (0..n).step_by(32) {
+        let (a, quarter) = (first + r.below(16), r.below(4));
+        let b = a + 16;
+        if b >= n {
+            break;
+        }
+        k.copy_within(a * w..(a + 1) * w, b * w);
+        for c in (quarter..w).step_by(4) {
+            let x = bf16_of(super::f32_of(v[a * w + c]) * 8192.0);
+            (v[a * w + c], v[b * w + c]) = (x, x ^ 0x8000);
+        }
+    }
+    (k, v)
+}
+
 /// `h` kv heads of `d` channels, `g` query heads to each in a sequence, a row's query heads in `parts` sequences, a window of `window` tokens (0: none): over 12-bit pages and over a bf16 cache, each
 /// row together with its conversation's others, in blocks of one tile of 8 columns and of two, against the call that gives each a block of its own, the plan's floor `floor`. A row's table holds the blocks of the pages it reads and no others, as
 /// a step's do: any other page of it is one of no numbers. The controls: with one row's length a token less, or a window's start at the first one's page where it begins in the next, that row's
@@ -77,8 +98,7 @@ pub(super) fn check(lib: &Lib, dev: &Dev, (h, d, g): (usize, usize, usize), part
     let (mut rows, mut table) = (Vec::new(), Vec::new());
     for (c, &(held, n)) in talks.iter().enumerate() {
         let mine: Vec<i32> = (0..stride).map(|p| if p < pages_of[c] { next.next().expect("a block a page") as i32 } else { 0 }).collect();
-        // (keys that leave every token a part of the softmax: a token the kernel had not read would show)
-        let (k, v) = (near(&mut r, held + n, h, d, 15), near(&mut r, held + n, h, d, 15));
+        let (k, v) = talk(&mut r, held + n, h, d);
         for t in 0..held + n {
             let place = mine[t / 16] as usize * 16 + t % 16;
             kc[place * w..(place + 1) * w].copy_from_slice(&k[t * w..(t + 1) * w]);
@@ -283,6 +303,33 @@ mod tests {
             let (a, b) = (largest(&even, &mut r), largest(&far, &mut r));
             assert!(a < 0.2 && b > 0.99, "{a} {b}");
         }
+    }
+
+    /// The check's values show the order a sum was added in: 300 tokens' pages added in turn and from the sixth on, in fp32 as a tensor core adds them, part in outputs rounded to 8 bits. With `near`'s
+    /// values alone next to none do, and a block that began at another page would have the bits of one that did not.
+    #[test]
+    fn the_values_of_the_check_show_the_order_of_a_sum() {
+        let (n, d) = (300, 256);
+        let parted = |(k, v): (Vec<u16>, Vec<u16>), r: &mut Rng| {
+            let q: Vec<f64> = (0..d).map(|_| (r.below(2000) as f64 - 1000.0) / 5000.0).collect();
+            let s: Vec<f64> = (0..n).map(|t| (0..d).map(|c| q[c] * super::super::f32_of(k[t * d + c]) as f64).sum::<f64>() / (d as f64).sqrt()).collect();
+            let p: Vec<f32> = s.iter().map(|x| x.exp() as f32).collect();
+            let pages = n / 16;
+            let sum = |c: usize, turn: usize| {
+                (0..pages)
+                    .map(|i| (i + turn) % pages * 16)
+                    .fold(0f32, |o, page| o + (page..page + 16).map(|t| p[t] * super::super::f32_of(v[t * d + c])).sum::<f32>())
+            };
+            (0..d).filter(|&c| bf16_of(sum(c, 0)) != bf16_of(sum(c, 5))).count()
+        };
+        let mut r = Rng(11);
+        let (mut with, mut without) = (0, 0);
+        for _ in 0..20 {
+            let (a, b) = (talk(&mut r, n, 1, d), (near(&mut r, n, 1, d, 15), near(&mut r, n, 1, d, 15)));
+            with += parted(a, &mut r);
+            without += parted(b, &mut r);
+        }
+        assert!(with > 50 && without < 5, "of 5,120 outputs {with} part with the pairs, {without} without them");
     }
 
     /// Of rows read together the first one's share of any split begins first, a page before the others' at most, and the shares of all of them hold no page between them that is none's: what the
