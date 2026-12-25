@@ -781,7 +781,7 @@ pub trait ModelStep {
         0
     }
     /// The draft head's passes after a step that landed: `seqs` the sequences whose rows ran in it, in the order of its rows, each with the tokens after them now that they are chosen. Called once a
-    /// step, before the next one and before a sequence that ended gives its room back. The tokens guessed for each, as many as it asks or fewer.
+    /// step, with none where no sequence is left for the head, before the next step and before a sequence that ended gives its room back. The tokens guessed for each, as many as it asks or fewer.
     fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
         Ok(vec![Vec::new(); seqs.len()])
     }
@@ -797,6 +797,10 @@ pub trait ModelStep {
     /// The sequences the passes of `follow` left out since this was asked last, because a row of theirs to read was kept nowhere: none, or a fault.
     fn follow_lost(&mut self) -> u64 {
         0
+    }
+    /// How many guesses deep the passes of the last `follow` ran, where they were queued before it was known how many are asked (`Following::Behind`); None: as deep as it asked.
+    fn follow_deep(&self) -> Option<usize> {
+        None
     }
     /// What the draft head does with the rows of the step launched next.
     fn following(&mut self, _how: Following) {}
@@ -1375,6 +1379,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn follow_lost(&mut self) -> u64 {
         (**self).follow_lost()
+    }
+    fn follow_deep(&self) -> Option<usize> {
+        (**self).follow_deep()
     }
     fn following(&mut self, how: Following) {
         (**self).following(how)
@@ -2162,6 +2169,8 @@ pub struct Sched<B: ModelStep> {
     flight: Option<Flight>,
     /// A check's texts, from which the sequences that begin one are guessed and not from their own tokens (`knowing`).
     known: Vec<Vec<u32>>,
+    /// Beside them, the bits turned over in every token guessed from them (`knowing_wrong`); 0: guessed as they are.
+    known_wrong: u32,
     /// A check's record of each step launched (`swapcheck`: the same steps run again where nothing is swapped); None: not kept.
     #[cfg(feature = "dev")]
     pub(crate) steps: Option<Vec<StepMade>>,
@@ -2428,6 +2437,7 @@ impl<B: ModelStep> Sched<B> {
             chosen_apart: Default::default(),
             guessed: None,
             known: Vec::new(),
+            known_wrong: 0,
             rows: None,
             // (GLYD_SCORE_STEPS=1, a development build's: a prompt's log-probabilities read a token a step, so that the products of a few rows are what is scored)
             score_by_steps: crate::tune!("GLYD_SCORE_STEPS").as_deref() == Some("1"),
@@ -2620,7 +2630,13 @@ impl<B: ModelStep> Sched<B> {
     /// whose random models seldom write what their prompts say. These guesses run as far as the step has room, whatever its steps have taken (`portion`): a check's count of them says what the
     /// engine did with them, not how fast the machine was.
     pub fn knowing(&mut self, texts: Vec<Vec<u32>>) {
-        self.known = texts;
+        (self.known, self.known_wrong) = (texts, 0);
+    }
+
+    /// `knowing` with every guess another token than the text's, by the bits `wrong` (not 0): none is kept while a reply is the text, so two runs with other bits have the same rows in every step, and only
+    /// what stands in the guessed ones is another.
+    pub fn knowing_wrong(&mut self, texts: Vec<Vec<u32>>, wrong: u32) {
+        (self.known, self.known_wrong) = (texts, wrong);
     }
 
     /// The scheduler recording the whole row of logits each token is chosen from, and the routers' choices of that row (`rows`, `ModelStep::trace_choices`), or not;
@@ -6061,7 +6077,8 @@ impl<B: ModelStep> Sched<B> {
             let mut rows: Vec<Riding> = ids.into_iter().map(|id| Riding { id, ..Default::default() }).collect();
             for r in rows.iter_mut() {
                 if let Some(s) = self.active.iter_mut().find(|s| s.id == r.id).filter(|s| rides(s)) {
-                    r.guess = crate::draft::known(&self.known, &s.tokens, DRAFT_MOST).unwrap_or_else(|| s.index.guess(&s.tokens, l, DRAFT_MOST));
+                    r.guess =
+                        crate::draft::known(&self.known, &s.tokens, DRAFT_MOST, self.known_wrong).unwrap_or_else(|| s.index.guess(&s.tokens, l, DRAFT_MOST));
                 }
             }
             let n = rows.len();
@@ -6091,7 +6108,7 @@ impl<B: ModelStep> Sched<B> {
         }
         for r in rows.iter_mut().filter(|r| r.after.is_none()) {
             if let Some(s) = self.active.iter_mut().find(|s| s.id == r.id).filter(|s| rides(s)) {
-                r.guess = match (crate::draft::known(&self.known, &s.tokens, if self.heads > 0 { self.heads } else { DRAFT_MOST }), l) {
+                r.guess = match (crate::draft::known(&self.known, &s.tokens, if self.heads > 0 { self.heads } else { DRAFT_MOST }, self.known_wrong), l) {
                     (Some(g), _) => g,
                     // (the draft head's, made as the step before landed)
                     (None, _) if self.heads > 0 => match s.ahead.0 == s.tokens.len() {
@@ -6567,11 +6584,12 @@ impl<B: ModelStep> Sched<B> {
             seqs.push(Followed { slot: s.pages[0], pos: from, next, guesses: asks.iter().find(|a| a.0 == id).map_or(0, |a| a.1) });
         }
         if seqs.is_empty() {
-            return Ok(());
+            // (what was queued behind the step for sequences that are gone runs to its end before their room is given back)
+            return self.be.follow(&seqs).map(drop);
         }
         let t = std::time::Instant::now();
-        let depth = seqs.iter().map(|q| q.guesses).max().unwrap_or(0);
         let guessed = self.be.follow(&seqs)?;
+        let depth = self.be.follow_deep().unwrap_or_else(|| seqs.iter().map(|q| q.guesses).max().unwrap_or(0));
         let lost = self.be.follow_lost();
         let ns = t.elapsed().as_nanos() as u64;
         self.stats.follow_ns += ns;
@@ -11833,6 +11851,9 @@ pub(crate) mod tests {
             }
         }
         fn follow(&mut self, seqs: &[Followed]) -> Result<Vec<Vec<u32>>> {
+            if seqs.is_empty() {
+                return Ok(Vec::new());
+            }
             self.follows.push(seqs.iter().map(|q| q.next.len()).sum());
             std::thread::sleep(self.follow_takes);
             let mut out = Vec::new();

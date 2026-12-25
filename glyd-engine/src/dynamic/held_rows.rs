@@ -186,6 +186,12 @@ impl Held {
         self.rings.as_ref().map_or(0, |b| b.bytes)
     }
 
+    /// The row of a guessed token that was not kept is left among the held ones from now on (`Plant::Refused`), or none is: for checks.
+    #[cfg(feature = "dev")]
+    pub fn plant_refused(&mut self, on: bool) {
+        self.plant = if on { Plant::Refused } else { Plant::None };
+    }
+
     /// Whether this engine's sequences hold rows.
     pub fn on(&self) -> bool {
         self.rows > 0

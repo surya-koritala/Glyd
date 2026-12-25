@@ -55,6 +55,14 @@ extern "C" __global__ void copy_row(const bf16* src, int row, int K, bf16* dst) 
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < K; i += gridDim.x * blockDim.x) dst[i] = src[(size_t)row * K + i];
 }
 
+// dst rows <- src rows named by `pairs` ((dst row, src row) a pair; K a multiple of 8): block i copies pair i's row.
+extern "C" __global__ void copy_rows(const bf16* src, const int2* pairs, int K, bf16* dst) {
+    const int2 p = pairs[blockIdx.x];
+    const uint4* s = reinterpret_cast<const uint4*>(src + (size_t)p.y * K);
+    uint4* d = reinterpret_cast<uint4*>(dst + (size_t)p.x * K);
+    for (int i = threadIdx.x; i < K / 8; i += blockDim.x) d[i] = s[i];
+}
+
 // dst [n, w] (rows ds apart) = n rows of w values of src (rows ss apart), a value a thread: a prompt's part of a fused product's rows copied out (Op::Parts; one token's are read in place).
 extern "C" __global__ void parts_rows(const bf16* src, long long ss, bf16* dst, long long ds, int w, int n) {
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -244,6 +252,21 @@ extern "C" __global__ void __launch_bounds__(256) step_ids(const int* src, const
     const int t = s >= 0 ? s : tok[-1 - s];
     ids[i] = (long long)t;
     if (ids32) ids32[i] = t;
+}
+
+// The row each of n sequences keeps last of a step whose rows carry guesses (src/dynamic/behind.rs `last_kept`): sequence i's rows are the `seqs[3 i + 1]` from row `seqs[3 i]` on, the first at position
+// `seqs[3 i + 2]`; row r was run with the token given[r], and tok[r] was chosen after it. A guess stays where it is the token chosen after the row before it and every guess before it stayed. Into `out`,
+// in lists of `cap` values: two of the pairs (i, its row) that `copy_rows` reads, one of -1 - its row as `step_ids` reads it, and `places` of the positions from its row's on.
+extern "C" __global__ void __launch_bounds__(256) kept_rows(const int* seqs, const int* given, const int* tok, int n, int cap, int places, int* out) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const int first = seqs[3 * i], rows = seqs[3 * i + 1], pos = seqs[3 * i + 2];
+    int k = 0;
+    while (k + 1 < rows && given[first + k + 1] == tok[first + k]) k++;
+    out[2 * i] = i;
+    out[2 * i + 1] = first + k;
+    out[2 * cap + i] = -1 - (first + k);
+    for (int d = 0; d < places; d++) out[(3 + d) * cap + i] = pos + k + d;
 }
 
 // The sum over each row of V logits [rows, V] of exp((x - max) / temp): the normalizer of the host's top-p cut over a row's largest logits (src/sampler.rs). The difference and the quotient in fp32 as the host forms them (the same

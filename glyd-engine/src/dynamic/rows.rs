@@ -3190,6 +3190,17 @@ impl Dyn {
         let room = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
         let exact = self.exact_rows();
         let lead = if exact { decoding.min(room) } else { jobs.iter().take_while(|j| j.1.len() == 1).count().min(room) };
+        if asked == n {
+            // (the keys of the guesses the draft head makes behind this step)
+            let mut rows: Vec<(usize, usize)> = Vec::new();
+            for j in jobs {
+                match rows.last_mut() {
+                    Some(r) if r.0 == j.0 => r.1 += 1,
+                    _ => rows.push((j.0, 1)),
+                }
+            }
+            self.behind_room(&rows)?;
+        }
         // (the sequence of the job before and where it ended: a row's drafts are jobs of a token each after it, at the positions that follow)
         let mut before: Option<(usize, usize)> = None;
         for (i, &(slot, t, last)) in jobs.iter().enumerate() {
@@ -3296,14 +3307,19 @@ impl Dyn {
         if self.row_draws.len() == asked {
             self.queue_draws(asked)?;
         }
-        let behind = asked == n && self.follow_behind(&spans)?;
-        self.pass_ran(spans, moved)?;
+        // (the head's first pass behind the step, or all of them: the engine has room for the one or the other, `Dyn::follow_room`)
+        let first = asked == n && self.first_behind(&spans)?;
+        self.pass_ran(spans.clone(), moved)?;
+        let behind = asked == n && self.follow_behind(&spans, &tokens[..n])?;
         for &(slot, t, _) in jobs {
             let to = self.seq_n(slot) + t.len();
             self.set_seq_n(slot, to);
         }
-        let (heads, _) = self.head_out(asked, false)?;
-        self.behind_read(behind, heads.iter().map(|h| h.0), asked)?;
+        // (the step's tokens as soon as it has run, not after the head's passes behind it)
+        let heads = if behind { self.step_landed(asked)? } else { self.head_out(asked, false)?.0 };
+        if !behind {
+            self.behind_read(first, heads.iter().map(|h| h.0), asked)?;
+        }
         // (GLYD_PROF=1: the rows that decode, a token each with its sample, and the prompts' tokens)
         let rows = jobs.iter().filter(|j| j.1.len() == 1 && j.2).count();
         self.prof_pass(rows, n - rows)?;
@@ -5008,6 +5024,9 @@ impl ModelStep for Dyn {
     fn follow_lost(&mut self) -> u64 {
         self.rows_lost()
     }
+    fn follow_deep(&self) -> Option<usize> {
+        self.behind_deep()
+    }
     fn following(&mut self, how: crate::sched::Following) {
         self.set_following(how)
     }
@@ -5243,6 +5262,7 @@ impl ModelStep for Dyn {
         self.kv12_lost().unwrap_or(crate::kv::Lost { overflow: true, ..Default::default() })
     }
     fn release(&mut self, pages: &[i32]) -> Result<()> {
+        self.head_settle()?;
         for &p in pages {
             // (a slot being copied back from the host: the copy done first)
             self.swap_settle(p as usize)?;

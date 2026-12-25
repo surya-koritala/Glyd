@@ -137,10 +137,11 @@ pub struct Guess {
 }
 
 /// A check's guess at what follows `ctx`: the next `k` tokens of the text of `texts` that begins with it (a prompt and the reply known to follow), every fifth of them another
-/// token, so that rounds keep all of their drafts, some and none, whatever the model writes. None where no text goes on from it.
-pub fn known(texts: &[Vec<u32>], ctx: &[u32], k: usize) -> Option<Guess> {
+/// token, so that rounds keep all of their drafts, some and none, whatever the model writes. With `wrong` not 0 every one of them is another token, the text's with those bits turned over, so that none is
+/// kept while the text holds. None where no text goes on from it.
+pub fn known(texts: &[Vec<u32>], ctx: &[u32], k: usize, wrong: u32) -> Option<Guess> {
     let text = texts.iter().find(|t| t.len() > ctx.len() && t.starts_with(ctx))?;
-    let toks = text.iter().enumerate().skip(ctx.len()).take(k).map(|(at, &t)| if at % 5 == 4 { t ^ 1 } else { t }).collect();
+    let toks = text.iter().enumerate().skip(ctx.len()).take(k).map(|(at, &t)| if wrong == 0 { t ^ (at % 5 == 4) as u32 } else { t ^ wrong }).collect();
     Some(Guess { toks, len: 32, others: Others::Same })
 }
 
@@ -840,7 +841,8 @@ mod tests {
     #[test]
     fn a_known_text_is_guessed_with_every_fifth_token_another() {
         let texts = vec![vec![9, 9, 9], (10..22).collect::<Vec<u32>>()];
-        let guess = |ctx: &[u32], k| known(&texts, ctx, k).map(|g| g.toks);
+        let guess = |ctx: &[u32], k| known(&texts, ctx, k, 0).map(|g| g.toks);
+        assert_eq!(known(&texts, &[10, 11, 12], 4, 2).map(|g| g.toks), Some(vec![13 ^ 2, 14 ^ 2, 15 ^ 2, 16 ^ 2]), "each of them wrong, where asked");
         assert_eq!(guess(&[10, 11, 12], 4), Some(vec![13, 14 ^ 1, 15, 16]));
         assert_eq!(guess(&(10..20).collect::<Vec<_>>(), 7), Some(vec![20, 21]), "no more than the text has");
         assert_eq!((guess(&(10..22).collect::<Vec<_>>(), 7), guess(&[10, 12], 7)), (None, None), "past its end, and where the reply is another");

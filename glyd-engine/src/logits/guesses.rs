@@ -152,7 +152,7 @@ struct Told(Vec<Vec<u32>>);
 
 impl crate::draft::Drafter for Told {
     fn propose(&mut self, ctx: &[u32], k: usize) -> Result<Vec<u32>> {
-        Ok(crate::draft::known(&self.0, ctx, k).map_or(Vec::new(), |g| g.toks))
+        Ok(crate::draft::known(&self.0, ctx, k, 0).map_or(Vec::new(), |g| g.toks))
     }
 
     fn name(&self) -> &'static str {
@@ -1472,6 +1472,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         }
         if let (By::Head(k), Some(dir)) = (who, dir) {
             fails += head_is_counted(case, dir, &o, k)? + head_past_its_room(case, dir, &o)? + super::busy::left_by_many_and_back_for_few(case, dir, &o)?;
+            fails += super::follow_behind::guesses_as_landed(case, dir, &o)?;
             fails += if KEYLESS.contains(&case) {
                 assistant::as_in_its_rounds(case, &dir.join("plain"), &o)?
             } else {

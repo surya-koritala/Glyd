@@ -1508,6 +1508,10 @@ impl Dyn {
         let left = |k: &usize| ![Slot::Hid as usize, Slot::In as usize].contains(k);
         for k in super::follow::every_rows_slots(&p.d, brief.at).iter().enumerate().filter(|x| *x.1).map(|x| x.0).filter(left) {
             let (at, w) = (p.slots[k].ptr, p.d.widths[k] * 2);
+            if let Some(pairs) = brief.pairs {
+                self.gather_rows(at, at, pairs, n, w)?;
+                continue;
+            }
             // (in order, each to a place no later one is read from)
             for (to, &from) in self.guess_rows.iter().enumerate().filter(|(to, from)| to != *from) {
                 super::copy_d2d_async(at + (to * w) as u64, at + (from * w) as u64, w, self.dev.stream)?;

@@ -5,6 +5,9 @@
 pub mod adapters;
 pub mod alice;
 pub mod attn;
+mod behind;
+#[cfg(feature = "dev")]
+pub(crate) use behind::Plant;
 pub mod block;
 mod comp;
 pub mod deepseek_v4;
@@ -18,6 +21,8 @@ pub mod experts;
 mod follow;
 #[cfg(feature = "dev")]
 pub use follow::speed as follow_speed;
+#[cfg(feature = "dev")]
+pub(crate) use follow::BEHIND_ANYWHERE;
 pub(crate) use follow::{follows_in, never_follows};
 /// Whether a draft model can follow every sequence of a server's steps, as one with no keys of its own can.
 pub(crate) use head::reads_rings as follows_rings;
@@ -3387,6 +3392,8 @@ impl Dyn {
     ) -> Result<Dyn> {
         // (the token embedding on the GPU in the host's place, where the plan has room for it and `dir` holds the release's own values of it: else it stays where its description reads it)
         let (mut d, mut placing) = (d, *placing);
+        #[cfg(feature = "dev")]
+        (placing.embed |= tables::EMBED_HERE.with(std::cell::Cell::get));
         placing.embed &= d.embed != d.lm && tables::on_host(&d, d.embed) && {
             let ck = Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
             tables::as_released(&ck, &d.mats[d.embed])
@@ -4651,6 +4658,17 @@ impl Dyn {
 
     /// The tokens' raw embedding rows into the big model's X.
     unsafe fn embed(&self, tokens: &[u32]) -> Result<()> {
+        self.embed_for(tokens, true)
+    }
+
+    /// `embed` for a pass of a draft head (`h`) that follows a server's sequences: without the rows the host stages from the tokens for the model's own operations, where none of the head's reads them
+    /// (`head::reads_staged`) and all of its passes are queued behind the steps (`follow::queues_behind`).
+    unsafe fn embed_head(&self, h: &ModelDesc, tokens: &[u32]) -> Result<()> {
+        self.embed_for(tokens, head::reads_staged(h) || !self.follows.as_ref().is_some_and(|f| f.bare))
+    }
+
+    /// `embed`, with what the host stages for the pass from its tokens where `staged`. Without it nothing here waits for the stream: the pass before was waited for (`Dyn::launch_pass`).
+    unsafe fn embed_for(&self, tokens: &[u32], staged: bool) -> Result<()> {
         tp::pass_begun();
         // (the pass's rows' adapters, where the engine serves adapters: every adapted product of the pass reads them)
         self.lora_rows(tokens.len())?;
@@ -4667,9 +4685,15 @@ impl Dyn {
         }
         // (the pass's rows of the tables on the host: the n-gram blocks' staged, the embedding's copied into X; src/dynamic/tables.rs. The copies of blocks to the host's
         // cache are queued once nothing of that waits for the stream any more, and run while the rows are gathered)
-        self.ngram_last(tokens)?;
-        self.host_beside()?;
-        self.ngram_gather(tokens)?;
+        if staged {
+            self.ngram_last(tokens)?;
+            self.host_beside()?;
+            self.ngram_gather(tokens)?;
+        }
+        #[cfg(feature = "dev")]
+        if let Some(f) = self.follows.as_ref().filter(|_| !staged) {
+            f.spoil(self);
+        }
         if self.embed_host(tokens)? {
             return Ok(());
         }

@@ -90,6 +90,13 @@ pub(crate) fn reads_rings(h: &ModelDesc) -> bool {
     matches!(h.first, Op::DraftIn { .. }) && h.rings.is_empty() && h.layers.iter().flatten().all(reads)
 }
 
+/// Whether an operation of the head or draft model `h` reads rows the host stages for a pass from its tokens (an n-gram embedding's, `Dyn::ngram_last`, `Dyn::ngram_gather`). None of a head that
+/// follows a server's sequences does: such an operation keeps the last tokens of a sequence, and a head with a state of its own follows none (`Dyn::head_follows`). So a pass of one that does not is
+/// given its tokens' embeddings and nothing else (`Dyn::embed_head`).
+pub(super) fn reads_staged(h: &ModelDesc) -> bool {
+    h.layers.iter().flatten().chain([&h.first]).any(|op| matches!(op, Op::NgramRows(_)))
+}
+
 /// Whether a draft head's description is of the joined form (`MtpFront::Joined`).
 pub(super) fn joined(h: &ModelDesc) -> bool {
     matches!(h.first, Op::MtpIn { front: MtpFront::Joined { .. }, .. })

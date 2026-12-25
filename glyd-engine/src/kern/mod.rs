@@ -143,6 +143,7 @@ pub struct Kern {
     sms: u32,
     fused: Vec<Tile>,
     copy_row: crate::kt::copy_row,
+    copy_rows: crate::kt::copy_rows,
     parts_rows: crate::kt::parts_rows,
     pub(crate) rows: RowKern,
     qk_norm_rope: crate::kt::qk_norm_rope,
@@ -169,6 +170,7 @@ pub struct Kern {
     swap_copy: crate::kt::swap_copy,
     /// None in a table made without it (a step is then not launched before the one before it is read); `load` always has it.
     step_ids: Option<crate::kt::step_ids>,
+    kept_rows: crate::kt::kept_rows,
     expsum: crate::kt::expsum_f32,
     logsumexp: crate::kt::logsumexp_f32,
     read_stream: crate::kt::read_stream,
@@ -185,6 +187,7 @@ impl Kern {
             sms: dev.sms.max(1) as u32,
             fused: tiles(dev, &FUSED)?,
             copy_row: dev.typed()?,
+            copy_rows: dev.typed()?,
             parts_rows: dev.typed()?,
             rows: RowKern::load(dev)?,
             qk_norm_rope: dev.typed()?,
@@ -208,6 +211,7 @@ impl Kern {
             swap_copy: dev.typed()?,
             // (kernels of every build of kernels/engine.cu: one that does not load is this load's error, not a table without it)
             step_ids: Some(dev.typed()?),
+            kept_rows: dev.typed()?,
             expsum: dev.typed()?,
             logsumexp: dev.typed()?,
             read_stream: dev.typed()?,
@@ -346,6 +350,20 @@ impl Kern {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn parts_rows(&self, s: Stream, src: u64, ss: usize, dst: u64, ds: usize, w: usize, n: usize) -> Result<()> {
         launch!(self.parts_rows, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; src, ss as i64, dst, ds as i64, w as i32, n as i32)
+    }
+
+    /// For each of the `n` pairs (dst row, src row) at `pairs` (int32 x 2): row `dst` of dst [., k] = row `src` of src [., k]. k a multiple of 8. (The rows a draft head's passes go on from.)
+    ///
+    /// # Safety
+    /// As `copy_row`.
+    pub unsafe fn copy_rows(&self, s: Stream, src: u64, pairs: u64, n: i32, k: i32, dst: u64) -> Result<()> {
+        if k % 8 != 0 {
+            return crate::ffi::err(format!("rows of {k} elements: not supported"));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        launch!(self.copy_rows, [n as u32, 1, 1], [256, 1, 1], s; src, pairs, k, dst)
     }
 
     /// dst [k] = row `row` of src [., k].
@@ -497,6 +515,19 @@ impl Kern {
             return Ok(());
         }
         launch!(k, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; src, tok, ids, ids32, n as i32)
+    }
+
+    /// The row each of `n` sequences keeps last of a step whose rows carry guesses (the kept_rows kernel): `seqs` three int32 a sequence (its first row, its rows, the first one's position), `given` the token
+    /// each row was run with, `tok` the one chosen after it. Into `out`, in lists of `cap` int32: two of the pairs (its place, the row), one of the rows as `step_ids` reads them, `places` of positions.
+    ///
+    /// # Safety
+    /// `seqs` holds n sequences whose rows `given` and `tok` hold, `out` 3 + `places` lists of `cap`, n at most `cap`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn kept_rows(&self, s: Stream, seqs: u64, given: u64, tok: u64, n: usize, cap: usize, places: usize, out: u64) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        launch!(self.kept_rows, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; seqs, given, tok, n as i32, cap as i32, places as i32, out)
     }
 
     /// Whether the kernels have `step_ids`.

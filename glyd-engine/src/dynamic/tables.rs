@@ -37,6 +37,12 @@ pub fn force(at: Option<TableAt>) {
     FORCED.store(at.map_or(0, |a| if a == TableAt::Gpu { 1 } else { 2 }), Ordering::Relaxed);
 }
 
+#[cfg(feature = "dev")]
+thread_local! {
+    /// The token embedding of the engines this thread loads is on the GPU in the host's place, as where the plan has room for it (`plan::sizing::with_embedding`): for checks.
+    pub(crate) static EMBED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The placement a check (`force`) or GLYD_TABLES (gpu, host) asks of every table read by rows; None: the description's.
 pub fn forced() -> Option<TableAt> {
     match FORCED.load(Ordering::Relaxed) {
@@ -635,6 +641,26 @@ impl Dyn {
             true => Ok(()),
             false => self.dev.sync(),
         }
+    }
+
+    /// The rows and tokens staged for the last step written over with noise, once it has read them: of what a pass of the draft head that is given none of them must not change by a bit
+    /// (`Dyn::embed_head`). The bytes written.
+    #[cfg(feature = "dev")]
+    pub(super) fn spoil_staged(&self) -> usize {
+        let Some(h) = &self.hosted else { return 0 };
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut n = 0;
+        for b in h.ngram.iter().flat_map(|g| [&g.rows, &g.last]) {
+            // SAFETY: the pinned rooms of the step that has run: no copy queued reads or writes them until the next one stages its own.
+            for w in unsafe { std::slice::from_raw_parts_mut(b.ptr as *mut u8, b.bytes) } {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *w = x as u8;
+            }
+            n += b.bytes;
+        }
+        n
     }
 
     /// `stage_ngram`'s rows, after `ngram_last` on the same tokens: their ids and the rows gathered; nothing waits for the stream.
