@@ -68,6 +68,7 @@ fn generation_first_refusal_diagnostics_are_opt_in_and_do_not_revive_channels() 
             deadline: Instant::now() + LIFETIME,
             certificate_expires: crate::now().unwrap() + 3600,
             wall_high: Mutex::new(crate::now().unwrap()),
+            passed: Mutex::new(None),
         };
         guard.check().unwrap();
         match failure {
@@ -95,6 +96,30 @@ fn generation_first_refusal_diagnostics_are_opt_in_and_do_not_revive_channels() 
         .0 += 1;
     assert_eq!(coordinator.watch().check(), Err(Error::Expired));
     assert_eq!(coordinator.send_record(&true), Err(Error::Expired));
+}
+
+/// Two threads check one channel as a second ends: the one that waited for the other finds a later
+/// second noted than the one it came in, and that is no clock that went back.
+#[test]
+fn a_check_that_waited_across_a_second_is_no_rollback() {
+    let f = Fixture::new();
+    let (_coordinator, worker) = f.pair();
+    let guard = &worker.guard;
+    // (from early in a second, so that the thread has come to the lock before its end)
+    let second = crate::now().unwrap();
+    while crate::now().unwrap() == second {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut high = guard.wall_high.lock().unwrap();
+    std::thread::scope(|threads| {
+        let waits = threads.spawn(|| guard.check());
+        while crate::now().unwrap() < second + 3 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        *high = crate::now().unwrap();
+        drop(high);
+        assert_eq!(waits.join().unwrap(), Ok(()));
+    });
 }
 
 struct Fixture {
@@ -314,6 +339,27 @@ fn generation_fences_permissions_epochs_revocation_and_drain() {
         // A closed handle never revives, even after restoring model permission.
         assert!(coordinator.receive_record::<bool>().is_err());
     }
+}
+
+/// A record's start takes the answer of a check made under ten milliseconds ago (#200), its end
+/// never: once a permission is gone no record is sent well, and after that time none leaves at all.
+#[test]
+fn generation_reuses_a_check_for_ten_milliseconds_at_a_records_start_only() {
+    let f = Fixture::new();
+    let (mut coordinator, mut worker) = f.pair();
+    coordinator.send_record(&1).unwrap();
+    f.authority.set_permissions(f.worker.node(), &[]).unwrap();
+    assert!(coordinator.send_record(&2).is_err());
+    assert_eq!(worker.receive_record::<u32>(), Ok(1));
+
+    let f = Fixture::new();
+    let (mut coordinator, mut worker) = f.pair();
+    coordinator.send_record(&1).unwrap();
+    f.authority.set_permissions(f.worker.node(), &[]).unwrap();
+    std::thread::sleep(transport::RECHECK);
+    assert!(coordinator.send_record(&2).is_err());
+    assert_eq!(worker.receive_record::<u32>(), Ok(1));
+    assert!(worker.receive_record::<u32>().is_err());
 }
 
 #[test]
