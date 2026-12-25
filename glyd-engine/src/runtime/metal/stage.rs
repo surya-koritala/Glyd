@@ -6,7 +6,7 @@
 //! rewind.
 use super::gpu::Gpu;
 use super::model::{Cut, MetalModel, StageIn, StageOut, Weights, HEAD_ROWS};
-use crate::dynamic::range::StageEngine;
+use crate::dynamic::range::{StageEngine, StageRow};
 use crate::dynamic::Slot;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::config::ModelConfig;
@@ -207,6 +207,22 @@ impl StageEngine for MetalStage {
         Ok(())
     }
 
+    fn step_most(&self) -> usize {
+        self.m.users().min(self.m.chunk_tokens()).clamp(1, crate::dynamic::EXACT_ROWS)
+    }
+
+    fn stage_step(&mut self, rows: &[StageRow], io: &mut Vec<u16>) -> Result<()> {
+        let tokens: Vec<u32> = rows.iter().map(|r| r.token).collect();
+        let at: Vec<(usize, usize)> = rows.iter().map(|r| (r.seq, r.at)).collect();
+        self.head.clear();
+        let input = if self.m.cut.first { StageIn::Tokens(&tokens) } else { StageIn::Rows(io) };
+        match self.m.stage_step(&at, input)? {
+            StageOut::Rows(r) => *io = r,
+            StageOut::Logits(l) => self.head = l,
+        }
+        Ok(())
+    }
+
     fn head_out(&self, rows: usize, whole: bool) -> Result<crate::dynamic::HeadOut> {
         if rows == 0 || rows > self.head.len() {
             return err(format!("the head's {rows} rows, where the last chunk's head ran on {}", self.head.len()));
@@ -246,15 +262,12 @@ mod tests {
         assert_eq!(crate::dynamic::range::METAL_HEAD_ROWS, HEAD_ROWS);
     }
 
-    /// A random Granite saved as a release and cut in two worker stages (`MetalStage::load`): the first hands one bf16 boundary row a token of the
-    /// hidden width; the last gives its head's greedy token of each of its last rows and their logits as bf16 words; sampling, verify and rewind are
-    /// refused in words; a lossy level packed at load is refused.
-    #[test]
-    fn a_workers_stage_on_metal_hands_on_its_boundary_and_head() {
+    /// A random Granite of three layers saved as a release in a folder of `name`'s own.
+    fn release(name: &str) -> std::path::PathBuf {
         let cfg = config(false);
         let d = crate::runtime::describe::describe(&cfg).unwrap();
         let t = tensors(&d, 704);
-        let dir = std::env::temp_dir().join(format!("glyd-metal-worker-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("glyd-metal-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
         let mut names: Vec<&String> = t.keys().collect();
@@ -268,6 +281,15 @@ mod tests {
             .collect();
         let list: Vec<(&str, &str, Vec<u64>, &[u8])> = bytes.iter().map(|(n, s, b)| (n.as_str(), "BF16", s.clone(), &b[..])).collect();
         crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &list).unwrap();
+        dir
+    }
+
+    /// A random Granite saved as a release and cut in two worker stages (`MetalStage::load`): the first hands one bf16 boundary row a token of the
+    /// hidden width; the last gives its head's greedy token of each of its last rows and their logits as bf16 words; sampling, verify and rewind are
+    /// refused in words; a lossy level packed at load is refused.
+    #[test]
+    fn a_workers_stage_on_metal_hands_on_its_boundary_and_head() {
+        let dir = release("worker");
         let st = |a, b| crate::dynamic::Stage { layers: (a, b), first: a == 0, last: b == 3 };
         let mut s0 = MetalStage::load(&dir, None, st(0, 1), 256, 16, 1).unwrap();
         let mut s1 = MetalStage::load(&dir, None, st(1, 3), 256, 16, 1).unwrap();
@@ -359,5 +381,63 @@ mod tests {
         s0.reset().unwrap();
         s0.stage_rows(&[3], 0, &mut io, 0).unwrap();
         assert_eq!(io.len(), 256);
+    }
+
+    /// A step of three sessions' tokens on two worker stages (`stage_step`): each row's boundary and logits are, to the bit, those of its session's own pass
+    /// of the token (`stage_rows`), whatever the rows' order in the step and the sessions' lengths; a row at a position its session is not at is refused.
+    #[test]
+    fn a_step_of_several_sessions_on_metal_is_each_ones_own_pass() {
+        let dir = release("steps");
+        let st = |a, b| crate::dynamic::Stage { layers: (a, b), first: a == 0, last: b == 3 };
+        let load = |a, b| MetalStage::load(&dir, None, st(a, b), 256, 16, 3).unwrap();
+        let (mut s0, mut s1) = (load(0, 1), load(1, 3));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((s0.step_most(), s1.step_most()), (3, 3));
+        let prompts: Vec<Vec<u32>> = [5usize, 11, 2].iter().map(|&n| (0..n as u32).map(|i| (i * 37 + 5 * n as u32) % 512).collect()).collect();
+        // (each session's prompt, a chunk by itself)
+        let begin = |s0: &mut MetalStage, s1: &mut MetalStage| {
+            for (i, p) in prompts.iter().enumerate() {
+                let mut io = Vec::new();
+                for s in [&mut *s0, &mut *s1] {
+                    s.select(i).unwrap();
+                    s.reset().unwrap();
+                }
+                s0.stage_rows(p, 0, &mut io, 0).unwrap();
+                s1.stage_rows(&[], 0, &mut io, 1).unwrap();
+            }
+        };
+        let bits = |l: &[f32]| l.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+        let token = |i: usize, step: usize| ((i * 91 + step * 17 + 3) % 512) as u32;
+        let steps = 4;
+        begin(&mut s0, &mut s1);
+        let mut own = vec![Vec::new(); 3];
+        for (i, p) in prompts.iter().enumerate() {
+            s0.select(i).unwrap();
+            s1.select(i).unwrap();
+            for step in 0..steps {
+                let mut io = Vec::new();
+                s0.stage_rows(&[token(i, step)], p.len() + step, &mut io, 0).unwrap();
+                let handed = io.clone();
+                s1.stage_rows(&[], p.len() + step, &mut io, 1).unwrap();
+                own[i].push((handed, bits(&s1.head[0])));
+            }
+        }
+        begin(&mut s0, &mut s1);
+        for step in 0..steps {
+            let rows: Vec<StageRow> = (0..3).map(|j| (j + step) % 3).map(|i| StageRow { seq: i, token: token(i, step), at: prompts[i].len() + step }).collect();
+            let mut io = Vec::new();
+            s0.stage_step(&rows, &mut io).unwrap();
+            let handed = io.clone();
+            s1.stage_step(&rows, &mut io).unwrap();
+            for (j, r) in rows.iter().enumerate() {
+                let (want, logits) = &own[r.seq][step];
+                assert!(handed[j * 256..(j + 1) * 256] == want[..], "step {step}: session {}'s boundary", r.seq);
+                assert!(bits(&s1.head[j]) == *logits, "step {step}: session {}'s logits", r.seq);
+            }
+        }
+        // (the same step again: every session is past it, and stays where it is)
+        let rows: Vec<StageRow> = (0..3).map(|i| StageRow { seq: i, token: 1, at: prompts[i].len() + steps - 1 }).collect();
+        assert!(s0.stage_step(&rows, &mut Vec::new()).unwrap_err().msg.contains("position"));
+        assert_eq!((0..3).map(|i| s0.m.held_at(i)).collect::<Vec<_>>(), prompts.iter().map(|p| p.len() + steps).collect::<Vec<_>>());
     }
 }

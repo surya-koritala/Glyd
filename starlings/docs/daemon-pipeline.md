@@ -24,7 +24,7 @@ holds none.
 
 One machine, both stages (on GPU 0 and 1, or both on GPU 0):
 
-    starlings up --model glyd/Qwen3.8-27B-linnet [--ctx 4096] [--sessions 1|2] [--drafts 7]
+    starlings up --model glyd/Qwen3.8-27B-linnet [--ctx 4096] [--sessions 1-16] [--drafts 7]
 
 `--model` is a directory (absolute, or starting with `./` or `../`) or a Hub name. A name is fetched
 by the engine into the Hugging Face cache, after the operator agrees to the download.
@@ -161,7 +161,8 @@ silently reapproved. The ports are fixed:
 - registry 9741, on the first machine's LAN address, and 9742 there: the requests asked at the
   other machines, which pass them ([any machine takes a request](standby.md#any-machine-takes-a-request));
 - API 9750 and UI 9751, loopback; the API is on every machine, the UI on the one that coordinates;
-- stage k at 9760 + 10k (and the port after it), plus one port per extra session.
+- stage k at 9760 + 10k, and its data ports, one a session: from 9841 + 16k, or from 9761 + 10k in a
+  setup whose first plan had one or two sessions (a later plan of fewer keeps the ports).
 
 The machines of a saved cluster may be started in any order: a stage waits for the first
 machine's coordinator as long as it runs (it is refused only if the coordinator has revoked it).
@@ -284,7 +285,11 @@ that step's header: its sequence, phase, position and rows, and the plan's width
 boundary's words a row, below), type (bf16) and route (the stage before it to this one), all checked
 before anything is allocated. At most `prefill + max_output - 1` steps are taken, none past
 the context. The answer's end is the stage before closing its connection where a decode
-step would begin; a wait for data is at most 10 s, and anything else fails the request.
+step would begin. A wait for data is at most 60 s (the stage before may have other requests'
+passes to run), and data that has begun has 10 s in all. The wait ends at once where that stage
+closes its connection. Where it falls silent instead (its process stopped, a cable pulled), the
+coordinator gives up on it two seconds after its last record, and the wait ends with its grant, at
+most two seconds after that. Anything else fails the request.
 
 ## The boundary between stages
 
@@ -307,8 +312,13 @@ is refused by the engine itself, in its words.
 1. `admit` checks the bearer token, the model and the body, as for whole requests.
    Temperature 0 is greedy; above 0 the last stage draws with the engine's sampler
    from (seed, step, logits), so a request alone fixes its tokens.
-2. The first stage counts: it tokenizes the system/user/assistant conversation with the model's chat
-   template (the engine's `tokenize`, `chat: true`).
+2. The coordinator gives the request a slot (a session number, the same on every stage), connects to
+   every stage and claims the slot there; a stage answers once the request that had it before has
+   unwound, so a client that leaves gives its place back as soon as the step it was in has ended.
+   Then the first stage counts: it tokenizes the system/user/assistant conversation with the model's
+   chat template (the engine's `tokenize`, `chat: true`). A stage that is claimed hears `Wait` from
+   the coordinator at least every two seconds until its next command, for 100 s at most; one that
+   hears nothing for two seconds gives the place back.
 3. Per request the coordinator writes a plan (its epoch, a new ID and times), one
    lease and one session per stage, and a `StageIssuer` for the live client
    (`stage_issuer_for`: the same plan/token/permission checks as `stage_issuer`).
@@ -321,7 +331,7 @@ is refused by the engine itself, in its words.
 5. The stages connect 0→1, then 1→0. A stage takes its peer's data connection only
    from the peer's data address, only if it speaks within 250 ms, and only after the
    stage handshake for that route's grant; anything else is dropped and counted
-   (`refused_connections`) while it waits, up to 5 s. The engine session opens on the
+   (`refused_connections`) while it waits, up to 20 s. The engine session opens on the
    steps thread, so polls and renewals go on meanwhile. Step k has sequence k and
    invocation ID
    `step_invocation(generation, k)` on both stages. The prompt runs in chunks:
@@ -340,8 +350,40 @@ is refused by the engine itself, in its words.
    positions. The coordinator fails the request unless both reports agree (token count
    and digest, stop, prompt count, at most `max_tokens`). It logs `PIPELINE_REPORT`
    without token IDs; the prompt and answer digests are logged only by test-backend
-   builds. It takes the next request only after both stages have closed their
-   connections, or 5 s after a failure once the stages had started.
+   builds.
+7. A lease is 60 s at most and is never renewed. A request that is not done 5 s before its lease
+   ends (a quarter of the time of a lease under 20 s) pauses there: stage 0 stops at a token and
+   closes its data connection, which the stages after it take as an answer's end; the reports say
+   `paused`, and the coordinator starts another run at once, with a plan and leases of its own,
+   whose prompt ends in the answer's tokens so far. A run that made no token ends the request
+   instead.
+
+## Several requests at once (#200)
+
+A stage has one engine and one thread a request. What the engine runs next is worked out from what
+waits (`pipeline/turns.rs`): a short call first (a session begun or ended, tokens made text); then a
+prompt's chunk and a pass of rows in turn, the prompts' chunks one of each prompt in turn. A pass of
+rows takes every request that waits with its next token, in one `run_step` of the engine
+([range-worker.md](../../docs/range-worker.md)); the thread that finds the pass due runs it for all of
+them, and each then sends its own row on. A row's bits do not depend on the rows beside it.
+
+A pass is held a moment for rows that are about to come, a quarter of the last pass's time at most,
+and never while a prompt's chunk waits. Two kinds of row are waited for:
+
+- a request that shared its last pass with one that waits, from when the first of them came. Requests
+  that ran together come back together, but not at the same instant; without the wait the stage takes
+  the first row alone and the bunch falls apart;
+- a request that is due: it was away for some time between its last two passes, and that time is over
+  within the quarter, counted from when the pass could go. Without this wait three bunches over two
+  stages never meet: each comes to the busy stage just after a pass there has begun, every time.
+
+With as many bunches as stages every stage is busy all the time, and a pass has as many rows as there
+are requests a stage. Each report has the passes of rows its stage ran while the request was in flight
+and the rows they had (`passes`, `pass_rows`).
+
+Every record stays a request's own: a request has its own plan, leases, grants, data connections and
+engine session on every stage, so one that fails, or whose client leaves, ends alone. The number of
+sessions is the plan's, the same on every stage (`up` asks the engine's planner for as many as fit).
 
 ## Drafted decode (GLY-360)
 
@@ -372,7 +414,7 @@ at its lease end (or on a daemon stop) and cancels its grants; data waits end wi
 A chunk still running gets the engine's `cancel`: it finishes, its output is withdrawn,
 and the stage stays warm. Only a step still blocked after max(3 s, 4 x the longest chunk
 so far) is ended by killing the engine's process group, which closes its pipes. A
-watchdog also kills the engine 75 s into any request.
+watchdog also kills the engine 75 s into any one call.
 A killed or ambiguous engine leaves the stage `failed`: it stops advertising and takes
 no more requests until the daemon restarts; the daemon still stops on request.
 
@@ -405,12 +447,12 @@ machine reaches neither the listener nor the token, and the client listener stil
 
 ## Limits
 
-- Two to eight stages (`up` still sets up one or two machines), with one or two concurrent
-  sessions according to the approved route; only a pipeline of two stages drafts.
+- Two to eight stages, with 1 to 16 concurrent sessions according to the approved route; only a
+  pipeline of two stages drafts, and only for a request that is alone when its run starts.
 - A stage must connect from the IP of its own data listener; one handshake is tried at a
   time, so a connection from that IP that speaks and then stalls holds the wait for up
   to a second.
-- A request must finish inside one 60 s lease; the output maximum is set for that.
+- A prompt must be read within one 60 s lease (an answer goes on in another).
 - The engine's device bytes in the heartbeat are its report at prepare, not a live sample.
 - Text is detokenized from the whole answer at each token (quadratic in its length).
 - A bare stage daemon needs an operator restart after engine failure. `up` supervises local

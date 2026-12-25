@@ -41,7 +41,10 @@ application records must use strict typed schemas and lifecycle validation.
 An entire record has a two-second I/O deadline, not a new deadline per byte.
 
 Policy/fence and certificate checks bracket each record without holding policy
-locks across network I/O. Any error permanently closes the connection. Dropping
+locks across network I/O. The end of every record is checked in full; a record's start
+takes the policy's answer of a check made less than 10 ms before (the end of the last
+record, as a rule), as inside one frame of data, and asks again only whether the channel
+is closed and in date. Any error permanently closes the connection. Dropping
 it also closes the socket even if a supervisor retains a watch. A supervisor must
 check `GenerationWatch` while backend execution waits; `cancel` interrupts blocked
 I/O. A stalled connection cannot be resumed or joined to another attempt.

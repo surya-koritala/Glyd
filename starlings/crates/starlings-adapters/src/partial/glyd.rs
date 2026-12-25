@@ -396,6 +396,9 @@ pub enum Event {
         output: Option<Output>,
     },
     Withdrawn(StepIdentity),
+    /// What each row of a `run_step` gave, in the rows' order: its chunk, or why the engine
+    /// refused that row alone (the others ran).
+    Step(Vec<std::result::Result<(StepIdentity, Output), String>>),
     Status {
         cancelling: bool,
     },
@@ -431,6 +434,7 @@ enum Pending {
         head: bool,
         logits: bool,
     },
+    Step(Vec<(String, StepIdentity)>),
     Status(Option<String>),
     Cancel(String),
     End(String),
@@ -454,6 +458,13 @@ struct Session {
     invocations: BTreeSet<InvocationId>,
     last_request: Option<String>,
     cancelled: bool,
+}
+
+/// One session's row of a step of several (`Worker::run_step`): a decode step of one token.
+pub struct StepRow<'a> {
+    pub session: &'a str,
+    pub call: &'a RunChunk,
+    pub inputs: Vec<&'a [u8]>,
 }
 
 /// Takes exclusive ownership of the process's protocol pipe halves, not a borrowed shared stream.
@@ -483,6 +494,9 @@ pub struct Worker<R, W> {
     last_error: Option<String>,
 }
 
+/// The most sessions an engine holds at once, and the most rows of one step (`run_step`): as
+/// many as one pass takes with every row's bits those of its own pass (docs/range-worker.md).
+pub const MAX_SESSIONS: u32 = 16;
 /// At most this many characters of an engine's error are kept.
 pub const ENGINE_ERROR_CHARS: usize = 300;
 
@@ -511,7 +525,7 @@ impl<R: Read, W: Write> Worker<R, W> {
             || approval.payload_bytes_limit == 0
             || approval.payload_bytes_limit > 2 * BODY_LIMIT as u64
             || approval.vocabulary == 0
-            || approval.boundary.key.workload.sessions.get() > 2
+            || !(1..=MAX_SESSIONS).contains(&approval.boundary.key.workload.sessions.get())
         {
             return Err(Error::Invalid);
         }
@@ -575,8 +589,10 @@ impl<R: Read, W: Write> Worker<R, W> {
     }
 
     /// An I/O/protocol failure permanently closes this mapping. Never retransmit an ambiguous step.
+    /// Asked between calls, a reply that nobody read is one too: the call it answers ended in the
+    /// middle, and the next one must not take it for its own.
     pub fn is_ambiguous(&self) -> bool {
-        self.broken
+        self.broken || !self.pending.is_empty()
     }
 
     fn idle(&self) -> Result<()> {
@@ -785,6 +801,110 @@ impl<R: Read, W: Write> Worker<R, W> {
     ) -> Result<String> {
         self.idle()?;
         let handle = session;
+        // Metadata validation bounds this to eight views; resolve each view once before lengths/I/O.
+        let inputs: Vec<&[u8]> = inputs.iter().take(9).map(AsRef::as_ref).collect();
+        let (keep, tokens) = self.checked(handle, call, expected, &inputs, (head, logits))?;
+        let session = self.session(handle)?;
+        let (start, rows) = (expected.position_start.get(), expected.token_count.get());
+        let decode = expected.phase == TensorHeaderPhase::Decode;
+        let mut request = json!({"op":"run_chunk", "session":session.handle,
+            "phase": if decode {"decode"} else {"prefill"}, "position_start":start,
+            "head":head, "logits":logits});
+        if let Some(keep) = keep {
+            request["keep_previous"] = keep.into();
+        }
+        // A multi-row decode chunk checks drafts: every stage runs it as `verify` (each row as
+        // the plain step at its position, rewindable); the last returns each row's token.
+        if decode && rows > 1 {
+            request["verify"] = true.into();
+            if head {
+                request["head_rows"] = rows.into();
+            }
+        }
+        if let Some(sampling) = Self::sampling(session, start + rows).filter(|_| head) {
+            request["sampling"] = sampling;
+        }
+        if self.approval.first {
+            request["tokens"] = json!(tokens);
+        } else {
+            request["rows"] = expected.token_count.get().into();
+        }
+        let id = self.send(
+            request,
+            if self.approval.first { &[] } else { &inputs },
+            Pending::Run {
+                session: handle.to_owned(),
+                step: expected.clone(),
+                head,
+                logits,
+            },
+        )?;
+        self.ran(handle, call, &id)?;
+        Ok(id)
+    }
+    /// The next token of each of several sessions in one step: every row a decode step of one
+    /// token of a session of its own, checked as `run_chunk` checks it, before anything is sent.
+    /// Whether each row went: one that does not pass, or that goes back over a checked draft's
+    /// rows, is left out, for `run_chunk`. Where one went, the reply (`Event::Step`) has each
+    /// such row's result, or the engine's refusal of that row.
+    pub fn run_step(&mut self, rows: &[StepRow<'_>]) -> Result<Vec<bool>> {
+        self.idle()?;
+        if rows.len() > self.approval.boundary.key.workload.sessions.get() as usize
+            || (rows.iter().enumerate())
+                .any(|(i, r)| rows[..i].iter().any(|o| o.session == r.session))
+        {
+            return Err(Error::Invalid);
+        }
+        let mut went = vec![false; rows.len()];
+        let (mut entries, mut body, mut steps) = (Vec::new(), Vec::new(), Vec::new());
+        for (row, went) in rows.iter().zip(&mut went) {
+            let (expected, last) = (&row.call.step, self.approval.last);
+            if expected.phase != TensorHeaderPhase::Decode || expected.token_count.get() != 1 {
+                continue;
+            }
+            let Ok((None, tokens)) =
+                self.checked(row.session, row.call, expected, &row.inputs, (last, false))
+            else {
+                continue;
+            };
+            let start = expected.position_start.get();
+            let mut entry = json!({"session": row.session, "position_start": start});
+            if self.approval.first {
+                entry["token"] = json!(tokens.first());
+            } else {
+                body.extend_from_slice(&row.inputs);
+            }
+            let session = self.session(row.session)?;
+            if let Some(sampling) = Self::sampling(session, start + 1).filter(|_| last) {
+                entry["sampling"] = sampling;
+            }
+            entries.push(entry);
+            steps.push((row.session.to_owned(), expected.clone()));
+            *went = true;
+        }
+        if entries.is_empty() {
+            return Ok(went);
+        }
+        let id = self.send(
+            json!({"op":"run_step", "rows":entries}),
+            &body,
+            Pending::Step(steps),
+        )?;
+        for (row, _) in rows.iter().zip(&went).filter(|(_, went)| **went) {
+            self.ran(row.session, row.call, &id)?;
+        }
+        Ok(went)
+    }
+    /// A chunk checked against its session and the approved boundary before anything is sent:
+    /// how many rows of the last chunk it keeps, and the first stage's token ids.
+    fn checked(
+        &self,
+        handle: &str,
+        call: &RunChunk,
+        expected: &StepIdentity,
+        inputs: &[&[u8]],
+        (head, logits): (bool, bool),
+    ) -> Result<(Option<u32>, Vec<u32>)> {
         let session = self.session(handle)?;
         if session.cancelled
             || session.invocations.contains(&call.step.scope.invocation_id)
@@ -822,15 +942,11 @@ impl<R: Read, W: Write> Worker<R, W> {
             self.approval.payload_bytes_limit,
             self.mode,
         )?;
-        if inputs.len() != call.inputs.len() {
-            return Err(Error::Invalid);
-        }
-        // Metadata validation bounds this to eight views; resolve each view once before lengths/I/O.
-        let inputs: Vec<&[u8]> = inputs.iter().map(AsRef::as_ref).collect();
-        if inputs
-            .iter()
-            .zip(&call.inputs)
-            .any(|(b, l)| b.len() as u64 != l.bytes.0)
+        if inputs.len() != call.inputs.len()
+            || inputs
+                .iter()
+                .zip(&call.inputs)
+                .any(|(b, l)| b.len() as u64 != l.bytes.0)
         {
             return Err(Error::Invalid);
         }
@@ -856,51 +972,31 @@ impl<R: Read, W: Write> Worker<R, W> {
         {
             return Err(Error::Capacity);
         }
-        let mut request = json!({"op":"run_chunk", "session":session.handle,
-            "phase": if decode {"decode"} else {"prefill"}, "position_start":start,
-            "head":head, "logits":logits});
-        if let Some(keep) = keep {
-            request["keep_previous"] = keep.into();
-        }
-        // A multi-row decode chunk checks drafts: every stage runs it as `verify` (each row as
-        // the plain step at its position, rewindable); the last returns each row's token.
-        if decode && rows > 1 {
-            request["verify"] = true.into();
-            if head {
-                request["head_rows"] = rows.into();
-            }
-        }
-        if let Some(s) = session.sampling.as_ref().filter(|_| head) {
-            // `step` is the answer's tokens before this one: 0 right after the prompt.
-            request["sampling"] = json!({"temperature": s.temperature, "top_p": s.top_p,
-                "seed": s.seed.get(), "step": session.made + start + rows - session.prompt});
-        }
-        if self.approval.first {
-            let tokens: Vec<u32> = inputs[0]
+        let tokens: Vec<u32> = match (self.approval.first, inputs.first()) {
+            (true, Some(ids)) => ids
                 .chunks_exact(4)
                 .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
-                .collect();
-            if tokens.iter().any(|&t| t >= self.approval.vocabulary) {
-                return Err(Error::Invalid);
-            }
-            request["tokens"] = json!(tokens);
-        } else {
-            request["rows"] = expected.token_count.get().into();
+                .collect(),
+            _ => Vec::new(),
+        };
+        if tokens.iter().any(|&t| t >= self.approval.vocabulary) {
+            return Err(Error::Invalid);
         }
-        let id = self.send(
-            request,
-            if self.approval.first { &[] } else { &inputs },
-            Pending::Run {
-                session: handle.to_owned(),
-                step: expected.clone(),
-                head,
-                logits,
-            },
-        )?;
+        Ok((keep, tokens))
+    }
+    /// The `sampling` of the reply that gives the token at position `end` (none: greedy).
+    /// `step` is the answer's tokens before this one: 0 right after the prompt.
+    fn sampling(session: &Session, end: u32) -> Option<Value> {
+        let s = session.sampling.as_ref()?;
+        Some(json!({"temperature": s.temperature, "top_p": s.top_p,
+            "seed": s.seed.get(), "step": session.made + end - session.prompt}))
+    }
+    /// A chunk of the session was sent, as request `id`.
+    fn ran(&mut self, handle: &str, call: &RunChunk, id: &str) -> Result<()> {
         let session = self.session_mut(handle)?;
         session.invocations.insert(call.step.scope.invocation_id);
-        session.last_request = Some(id.clone());
-        Ok(id)
+        session.last_request = Some(id.to_owned());
+        Ok(())
     }
     /// The engine's state, or one open session's (`session`); with no session named the
     /// engine reports its earliest open one.
@@ -1008,6 +1104,15 @@ impl<R: Read, W: Write> Worker<R, W> {
                     0
                 }
             }
+            // (a row the engine refused hands nothing on)
+            Pending::Step(steps) if ok && !self.approval.last => {
+                let ran = value["rows"].as_array().ok_or(Error::Invalid)?;
+                let ran = ran.iter().filter(|r| r["ok"] == true).count();
+                if ran > steps.len() {
+                    return Err(Error::Conflict);
+                }
+                ran * self.row_bytes()?
+            }
             _ => 0,
         };
         if body_len != expected_body {
@@ -1030,6 +1135,14 @@ impl<R: Read, W: Write> Worker<R, W> {
             return Err(Error::State);
         }
         self.apply(pending, &value, body)
+    }
+    /// The bytes of one row this stage hands on.
+    fn row_bytes(&self) -> Result<usize> {
+        let (_, layouts) = self
+            .approval
+            .boundary
+            .layouts(1, self.approval.payload_bytes_limit)?;
+        Ok(layouts.iter().map(|l| l.bytes.0 as usize).sum())
     }
     fn descriptor(&self, value: &Value) -> Result<String> {
         for field in [
@@ -1269,6 +1382,65 @@ impl<R: Read, W: Write> Worker<R, W> {
                 };
                 Ok(Event::Chunk { step, output })
             }
+            Pending::Step(steps) => {
+                let rows = value["rows"].as_array().ok_or(Error::Invalid)?;
+                if rows.len() != steps.len() {
+                    return Err(Error::Conflict);
+                }
+                let each = if self.approval.last {
+                    0
+                } else {
+                    self.row_bytes()?
+                };
+                let mut handed = 0;
+                let mut out = Vec::with_capacity(rows.len());
+                for (row, (session, step)) in rows.iter().zip(steps) {
+                    let (last, vocabulary) = (self.approval.last, self.approval.vocabulary);
+                    let session = self.session_mut(&session)?;
+                    if row["ok"].as_bool().ok_or(Error::Invalid)? {
+                        let end = step.position_start.get() + 1;
+                        if number(row, "position_end")? != u64::from(end) {
+                            return Err(Error::Conflict);
+                        }
+                        session.position = end;
+                        session.rewind = None;
+                        session.sequence =
+                            session.sequence.checked_add(1).ok_or(Error::Capacity)?;
+                        let output = if last {
+                            let token =
+                                u32::try_from(number(row, "token")?).map_err(|_| Error::Invalid)?;
+                            if token >= vocabulary || row["logit"].as_f64().is_none() {
+                                return Err(Error::Invalid);
+                            }
+                            Output::Token {
+                                token,
+                                tokens: vec![token],
+                                logits: None,
+                            }
+                        } else {
+                            let (_, layouts) = self
+                                .approval
+                                .boundary
+                                .layouts(1, self.approval.payload_bytes_limit)?;
+                            let bytes = body
+                                .get(handed..handed + each)
+                                .ok_or(Error::Invalid)?
+                                .to_vec();
+                            handed += each;
+                            Output::Boundary { layouts, bytes }
+                        };
+                        out.push(Ok((step, output)));
+                    } else {
+                        // The engine's word on whether the session takes more chunks: a row
+                        // refused before the pass left it as it was.
+                        session.cancelled |= row["cancelled"].as_bool().ok_or(Error::Invalid)?;
+                        out.push(Err(engine_words(
+                            row["error"].as_str().ok_or(Error::Invalid)?,
+                        )));
+                    }
+                }
+                Ok(Event::Step(out))
+            }
             Pending::Status(_) | Pending::Cancel(_) => {
                 // The reply is about the named session, or the earliest open one.
                 let named = match &pending {
@@ -1326,7 +1498,7 @@ impl<R: Read, W: Write> Worker<R, W> {
                             Some(_) => optional_handle(running, "session")?.unwrap_or(named),
                             None => named,
                         };
-                        if running["op"] != "run_chunk"
+                        if !matches!(running["op"].as_str(), Some("run_chunk" | "run_step"))
                             || running["id"].as_str()
                                 != self.session(owner)?.last_request.as_deref()
                         {
@@ -1441,7 +1613,7 @@ mod tests {
             "stage":{"first":b.inputs[0].role == TensorHeaderTensorRole::TokenIds,"last":b.output_tokens == OutputTokens::SampledOne},"boundary":{"dtype":"bf16","bytes_per_row":8,
                 "tensors":[{"name":"residual","shape":["rows",2]},{"name":"mlp_out","shape":["rows",2]}],"tokens":false},
             "state":{"reset":"synthetic"},"ops":["describe","prepare","commit","begin_session","run_chunk","status","cancel","end_session","unload"],"device":0,
-            "limits":{"sessions":1,"context_tokens":b.key.workload.context_tokens.get(),
+            "limits":{"sessions":b.key.workload.sessions.get(),"context_tokens":b.key.workload.context_tokens.get(),
                 "chunk_tokens":b.key.workload.prefill_chunk_tokens.get(),"max_head_bytes":HEAD_LIMIT,"max_body_bytes":BODY_LIMIT}})
     }
     fn reply(id: &str, mut value: Value, body: Vec<u8>) -> (Value, Vec<u8>) {
@@ -1926,6 +2098,166 @@ mod tests {
             w.tokenize("x").unwrap();
             assert!(w.receive().is_err(), "a returned id outside the vocabulary");
             assert!(w.is_ambiguous());
+        }
+    }
+
+    /// #200: the rows of several sessions in one step: every row goes out as its session's next
+    /// token with the row's own sampling, its reply is its session's own, and a row the engine
+    /// refuses leaves the others theirs. A row that does not continue its session is left out.
+    #[test]
+    fn a_step_runs_a_row_of_each_session_and_a_refused_row_is_its_own() {
+        for last in [false, true] {
+            let mut b = boundary();
+            b.key.workload.sessions = BoundedU32::new(3).unwrap();
+            if last {
+                b.outputs = vec![TensorPattern {
+                    role: TensorHeaderTensorRole::TokenIds,
+                    dtype: TensorHeaderDtype::U32,
+                    shape: vec![Dimension::Tokens],
+                }];
+                b.output_tokens = OutputTokens::SampledOne;
+            }
+            let mut tail = vec![];
+            let mut said = |id: &str, value: Value, body: Vec<u8>| {
+                let (h, p) = reply(id, value, body);
+                tail.extend(frame(&h, &p));
+            };
+            said("c1", describe(&b), vec![]);
+            said(
+                "c2",
+                json!({"instance":"i","weights_bytes":100,"kv_bytes":21,"state_bytes":30,
+                    "scratch_bytes":40,"engine_bytes":191,"peak_bytes":200}),
+                vec![],
+            );
+            said("c3", json!({"committed":true,"ready":true}), vec![]);
+            let context = b.key.workload.context_tokens.get();
+            for (i, id) in ["c4", "c5", "c6"].into_iter().enumerate() {
+                said(
+                    id,
+                    json!({"session":format!("s{i}"),"context_tokens":context,"tokens":0,
+                        "kv_bytes":7,"state_bytes":10}),
+                    vec![],
+                );
+            }
+            // each session's prompt, 2 tokens
+            for id in ["c7", "c8", "c9"] {
+                let (value, body) = if last {
+                    (
+                        json!({"rows":2,"position_end":2,"token":5,"logit":0.5}),
+                        vec![],
+                    )
+                } else {
+                    let body = json!({"what":"boundary","rows":2,"bytes":16});
+                    (json!({"rows":2,"position_end":2,"body":body}), vec![0; 16])
+                };
+                said(id, value, body);
+            }
+            // the step: sessions 0 and 2 ran, 1 was refused as it was and may go on
+            let refused = json!({"ok":false,"error":"not now","cancelled":false});
+            let ran = |token: u32| match last {
+                true => json!({"ok":true,"position_end":3,"token":token,"logit":0.5}),
+                false => json!({"ok":true,"position_end":3}),
+            };
+            let mut step = json!({"rows":[ran(6), refused, ran(7)],"passes":1});
+            if !last {
+                step["body"] = json!({"what":"boundary","rows":2,"bytes":16});
+            }
+            let body = if last {
+                vec![]
+            } else {
+                [[1; 8], [2; 8]].concat()
+            };
+            said("c10", step, body);
+            let mut w = Worker::new(
+                Cursor::new(tail),
+                vec![],
+                Approval {
+                    descriptor: descriptor_digest(&describe(&b)).unwrap(),
+                    engine_bytes_limit: 1000,
+                    payload_bytes_limit: 1024,
+                    first: false,
+                    last,
+                    vocabulary: 16,
+                    boundary: b.clone(),
+                },
+                FixtureMode::Simulation,
+            )
+            .unwrap();
+            w.describe().unwrap();
+            assert!(matches!(w.receive(), Ok(Event::Described)));
+            w.prepare().unwrap();
+            assert!(matches!(w.receive(), Ok(Event::Prepared(_))));
+            w.commit().unwrap();
+            assert!(matches!(w.receive(), Ok(Event::Committed)));
+            let of = |i: u32, n: u32, tokens: u32| {
+                let mut c = call(&b, n, tokens);
+                let name = json!(format!("00000000-0000-4000-9000-{i:012x}"));
+                c.step.scope.session_id = serde_json::from_value(name.clone()).unwrap();
+                c.step.scope.generation_id = serde_json::from_value(name).unwrap();
+                if n > 0 {
+                    c.step.phase = TensorHeaderPhase::Decode;
+                    c.step.scope.sequence = Decimal(1);
+                }
+                c
+            };
+            for i in 0..3 {
+                let owner = of(i, 0, 2).step.scope;
+                w.begin_session(owner, 2, 2, None).unwrap();
+                assert!(matches!(w.receive(), Ok(Event::Begun(_))));
+            }
+            for i in 0..3 {
+                let c = of(i, 0, 2);
+                w.run_chunk(
+                    &format!("s{i}"),
+                    &c,
+                    &c.step,
+                    &[[0; 8], [0; 8]],
+                    last,
+                    false,
+                )
+                .unwrap();
+                assert!(matches!(w.receive(), Ok(Event::Chunk { .. })));
+            }
+            let calls = [of(0, 2, 1), of(1, 2, 1), of(2, 2, 1)];
+            let inputs = [[3u8; 4], [4; 4]];
+            let row = |session, call| StepRow {
+                session,
+                call,
+                inputs: inputs.iter().map(|b| &b[..]).collect(),
+            };
+            // (one session twice is no step, and nothing is sent)
+            let twice = [row("s0", &calls[0]), row("s0", &calls[0])];
+            assert_eq!(w.run_step(&twice), Err(Error::Invalid));
+            // (a row past its session's next position is left out)
+            let ahead = of(1, 3, 1);
+            assert_eq!(w.run_step(&[row("s1", &ahead)]), Ok(vec![false]));
+            let rows = [
+                row("s0", &calls[0]),
+                row("s1", &calls[1]),
+                row("s2", &calls[2]),
+            ];
+            assert!(!w.is_ambiguous());
+            assert_eq!(w.run_step(&rows), Ok(vec![true; 3]));
+            assert!(w.is_ambiguous(), "its reply is still to be read");
+            let sent = String::from_utf8_lossy(&w.writer).into_owned();
+            assert_eq!(sent.matches(r#""op":"run_step""#).count(), 1, "{sent}");
+            let Ok(Event::Step(out)) = w.receive() else {
+                panic!("a step's reply")
+            };
+            assert_eq!(out[1].as_ref().err().map(String::as_str), Some("not now"));
+            for (i, (token, byte)) in [(0, (6, 1)), (2, (7, 2))] {
+                let (step, output) = out[i].as_ref().unwrap();
+                assert_eq!(*step, calls[i].step);
+                match output {
+                    Output::Token { token: t, .. } => assert_eq!((last, *t), (true, token)),
+                    Output::Boundary { bytes, .. } => {
+                        assert_eq!((last, bytes), (false, &vec![byte; 8]));
+                    }
+                }
+            }
+            let at = |w: &Worker<_, _>, s: &str| w.session(s).unwrap().position;
+            assert_eq!([at(&w, "s0"), at(&w, "s1"), at(&w, "s2")], [3, 2, 3]);
+            assert!(!w.is_ambiguous());
         }
     }
 

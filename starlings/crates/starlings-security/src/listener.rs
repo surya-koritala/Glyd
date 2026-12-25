@@ -104,8 +104,9 @@ impl Default for ListenerBudget {
 }
 impl ListenerBudget {
     /// A budget whose one client (one address) may hold `per_ip` connections at once (1 to
-    /// `MAX_CONNECTIONS`), every other limit as the default's. For a loopback listener every local
-    /// caller is one address, so its share is every local caller's together (#1316).
+    /// `MAX_CONNECTIONS`), and make as many a second where that is more than the default's 8; every
+    /// other limit is the default's. For a loopback listener every local caller is one address, so
+    /// its share is every local caller's together (#1316).
     pub fn with_share(per_ip: usize) -> Self {
         Self(
             Arc::new(Mutex::new(State {
@@ -181,7 +182,7 @@ impl ListenerBudget {
         // more of them come would starve the enrolment's own second call, which is the same address taking the place held for it.)
         if s.active >= MAX_CONNECTIONS
             || active >= s.per_ip
-            || rate >= ADMISSIONS_PER_ADDRESS
+            || rate >= ADMISSIONS_PER_ADDRESS.max(s.per_ip)
             || (s.admitted >= ADMISSIONS_A_SECOND && rate > 0)
             || s.admitted >= ADMISSIONS_A_SECOND + NEWCOMER_ADMISSIONS
             || (handshake && s.handshakes >= MAX_HANDSHAKES)
@@ -667,6 +668,25 @@ mod tests {
         let permit = budget.acquire("10.0.2.1".parse().unwrap(), false).unwrap();
         assert_eq!(budget.usage().unwrap().tracked_addresses, 1);
         drop(permit);
+    }
+
+    /// One address is admitted 8 times a second, as before, and as often as it may hold
+    /// connections at once where a listener gives it a larger share.
+    #[test]
+    fn an_address_is_admitted_eight_times_a_second_or_its_larger_share() {
+        for (budget, most) in [
+            (ListenerBudget::default(), 8),
+            (ListenerBudget::with_share(2), 8),
+            (ListenerBudget::with_share(12), 12),
+        ] {
+            // (one second, however long the test takes; each connection closed at once)
+            budget.0.lock().unwrap().window = Instant::now() + Duration::from_secs(60);
+            let ip: IpAddr = "10.0.0.1".parse().unwrap();
+            let admitted = (0..40)
+                .filter(|_| budget.acquire(ip, false).is_ok())
+                .count();
+            assert_eq!(admitted, most);
+        }
     }
 
     #[test]
