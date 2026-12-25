@@ -7,6 +7,7 @@ pub mod lora;
 pub mod mamba2;
 pub mod qwen35;
 pub mod qwen4x;
+pub(crate) mod scores;
 #[cfg(test)]
 mod shared;
 pub mod short_conv;
