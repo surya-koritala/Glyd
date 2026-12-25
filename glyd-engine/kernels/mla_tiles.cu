@@ -1,4 +1,4 @@
-// The attention over latents on the tensor cores: 32 query heads of a row in one block, which reads each latent once for all of them (after mla.cu and dsv4.cu: the places of their
+// The attention over latents on the tensor cores: 32 query heads of a row in one block (16 for latents of 1,024), which reads each latent once for all of them (after mla.cu and dsv4.cu: the places of their
 // tokens). In place of mla_attn, a block a head, for the latents most releases have.
 //
 // A cached token is one latent that every head reads, its key and its value, so the attention is one of many query heads over one key head, and the plan is that of FlashInfer's kernel for it, which vLLM
@@ -7,26 +7,33 @@
 // their code is here: the loop is `attn_tile_t`'s, itself after FlashAttention-2. Changed: the queries and the probabilities are two bf16 numbers each, the nearest one and the nearest to what that left, so
 // that the sums are those of mla_attn's fp32 queries and probabilities, where theirs round both to one bf16; and the parts are mla_attn's, cut by the row's own number of tokens.
 
-// KR: the latent's channels, the value's; KS: the scores', the latent's and the shared key part's.
-constexpr int MT_KT = 32, MT_BM = 32, MT_HV = 4, MT_NW = 8, MT_PS = MT_KT + 8;
-// A block's shared memory (src/kern/mla_tiles.rs `smem`): two tiles of latents, the queries' two parts, the probabilities' two, the warps' largest scores and the places of three tiles' tokens.
-__host__ __device__ constexpr int mt_smem(int ks) { return (4 * MT_KT * (ks + 8) + 2 * MT_BM * MT_PS) * 2 + MT_NW * 16 * 4 + 3 * MT_KT * 8; }
+// KR: the latent's channels, the value's; KS: the scores', the latent's and the shared key part's. HV: the warps that share 16 heads, each a part of the values' channels: 4, or 8 for latents of 1,024, so that a
+// warp has registers for its part's sums; a block of 8 warps has 32 heads or 16.
+constexpr int MT_KT = 32, MT_NW = 8, MT_PS = MT_KT + 8;
+__host__ __device__ constexpr int mt_heads(int hv) { return MT_NW / hv * 16; }
+// A block's shared memory (src/kern/mla_tiles.rs `smem`): two tiles of latents, the queries' two parts, the probabilities' two, the warps' largest scores, the places of three tiles' tokens, and where two warps
+// have half of a score's channels each, their sums.
+__host__ __device__ constexpr int mt_smem(int ks, int hv) {
+    return (2 * (MT_KT + mt_heads(hv)) * (ks + 8) + 2 * mt_heads(hv) * MT_PS) * 2 + MT_NW * 16 * 4 + 3 * MT_KT * 8 + (hv > 4 ? MT_NW * 32 * 16 : 0);
+}
 
-// The attention of the 32 heads from h0 on (of NH) over the row's tokens first .. end: `query(r, j)` channels j and j + 1 of head h0 + r's query, `at(t)` where token t's latent is, and `out(h, m, z, c, one)` where head h's
+// The attention of a block's heads from h0 on (of NH) over the row's tokens first .. end: `query(r, j)` channels j and j + 1 of head h0 + r's query, `at(t)` where token t's latent is, and `out(h, m, z, c, one)` where head h's
 // sums go, KR values: from its largest score m in log2 units and its probabilities' sum z (m -infinity: no tokens), with what the sums are multiplied by in c, and `one` for a single thread a head. 256 threads.
-template <int KR, int KS, class Query, class At, class Out>
+template <int KR, int KS, int HV, class Query, class At, class Out>
 __device__ __forceinline__ void mla_tiles_t(int h0, int NH, int first, int end, float scale, const Query& query, const At& at, const Out& out) {
-    constexpr int KT = MT_KT, BM = MT_BM, HV = MT_HV, PS = MT_PS, RS = KS + 8, C8 = KS / 8, DV = KR / HV, NT = 32 * MT_NW;
-    static_assert(KS % 32 == 0 && DV % 16 == 0, "a warp's steps of channels");
-    static_assert(mt_smem(KS) <= 232448, "a block's shared memory");
+    constexpr int KT = MT_KT, BM = mt_heads(HV), CS = HV / 4, PS = MT_PS, RS = KS + 8, C8 = KS / 8, DV = KR / HV, NT = 32 * MT_NW;
+    static_assert(KS % (32 * CS) == 0 && DV % 16 == 0 && (CS == 1 || CS == 2), "a warp's steps of channels");
+    static_assert(mt_smem(KS, HV) <= 232448, "a block's shared memory");
     extern __shared__ __align__(16) unsigned char mt_sm[];
     bf16* const tiles = reinterpret_cast<bf16*>(mt_sm);  // [2][KT][RS]
     bf16* const Qs = tiles + 2 * KT * RS;                // [2][BM][RS]
     bf16* const Ps = Qs + 2 * BM * RS;                   // [2][BM][PS]
     const bf16** const Lt = reinterpret_cast<const bf16**>(Ps + 2 * BM * PS);  // [3][KT]
     float* const Mx = reinterpret_cast<float*>(Lt + 3 * KT);                   // [MT_NW][16]
+    [[maybe_unused]] float4* const Hs = reinterpret_cast<float4*>(Mx + MT_NW * 16);  // [MT_NW][32], where CS is 2
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3, m8 = lane >> 3;
-    const int rg = warp / HV, hf = warp % HV, nt = (end - first + KT - 1) / KT;
+    // (hk: the eight of a tile's tokens whose scores a warp has a hand in; hc: which part of their channels)
+    const int rg = warp / HV, hf = warp % HV, hk = hf % 4, hc = hf / 4, nt = (end - first + KT - 1) / KT;
     // where tile k's latents lie (null: past the last token), found a tile before the copy that uses them
     const auto look = [&](int k) {
         const int t = first + k * KT + tid;
@@ -61,7 +68,8 @@ __device__ __forceinline__ void mla_tiles_t(int h0, int NH, int first, int end, 
     float ma = -INFINITY, mb = -INFINITY, za = 0.f, zb = 0.f;
     const float sl = scale * 1.4426950408889634f;  // (scores in log2 units)
     const uint32_t qb = s_addr(Qs) + ((rg * 16 + (m8 & 1) * 8 + (lane & 7)) * RS + (m8 >> 1) * 8) * 2, qlo = BM * RS * 2;
-    const uint32_t kb = s_addr(tiles) + ((hf * 8 + (lane & 7)) * RS + m8 * 8) * 2;
+    const uint32_t kb = s_addr(tiles) + ((hk * 8 + (lane & 7)) * RS + m8 * 8) * 2;
+    const int c0 = hc * (KS / CS) * 2;  // (bytes to the warp's part of a row's channels)
     const uint32_t vb = s_addr(tiles) + (((m8 & 1) * 8 + (lane & 7)) * RS + hf * DV + (m8 >> 1) * 8) * 2;
     const uint32_t pb = s_addr(Ps) + ((rg * 16 + (m8 & 1) * 8 + (lane & 7)) * PS + (m8 >> 1) * 8) * 2, plo = BM * PS * 2;
     for (int k = 0; k < nt; k++) {
@@ -74,15 +82,22 @@ __device__ __forceinline__ void mla_tiles_t(int h0, int NH, int first, int end, 
         float s[4] = {0.f, 0.f, 0.f, 0.f};
         uint32_t b8[4];
 #pragma unroll
-        for (int ks = 0; ks < KS / 16; ks++) {
+        for (int ks = 0; ks < KS / CS / 16; ks++) {
             uint32_t q[4];
-            if ((ks & 1) == 0) ldsm4(b8, kb + so + ks * 32);  // (8 tokens' channels of two steps)
-            ldsm4(q, qb + ks * 32);
+            if ((ks & 1) == 0) ldsm4(b8, kb + so + c0 + ks * 32);  // (8 tokens' channels of two steps)
+            ldsm4(q, qb + c0 + ks * 32);
             mma16816(s, q, b8[2 * (ks & 1)], b8[2 * (ks & 1) + 1]);
-            ldsm4(q, qb + qlo + ks * 32);
+            ldsm4(q, qb + qlo + c0 + ks * 32);
             mma16816(s, q, b8[2 * (ks & 1)], b8[2 * (ks & 1) + 1]);
         }
-        const int t = first + k * KT + hf * 8 + 2 * t4;
+        if constexpr (CS == 2) {  // (both parts of the scores together, the first channels' first, in both warps)
+            Hs[warp * 32 + lane] = make_float4(s[0], s[1], s[2], s[3]);
+            __syncthreads();
+            const int w0 = rg * HV + hk;
+            const float4 a = Hs[w0 * 32 + lane], b = Hs[(w0 + 4) * 32 + lane];
+            s[0] = a.x + b.x, s[1] = a.y + b.y, s[2] = a.z + b.z, s[3] = a.w + b.w;
+        }
+        const int t = first + k * KT + hk * 8 + 2 * t4;
 #pragma unroll
         for (int e = 0; e < 2; e++)
             if (t + e >= end) s[e] = s[2 + e] = -INFINITY;
@@ -127,13 +142,15 @@ __device__ __forceinline__ void mla_tiles_t(int h0, int NH, int first, int end, 
             acc[j][2] *= cb;
             acc[j][3] *= cb;
         }
-        bf16* const pp = Ps + rg * 16 * PS + hf * 8 + 2 * t4;
-        const uint32_t pa = pack_bf16(s[0], s[1]), pc = pack_bf16(s[2], s[3]);
-        const float2 ha = bf2(pa), hb = bf2(pc);
-        *reinterpret_cast<uint32_t*>(pp + g * PS) = pa;
-        *reinterpret_cast<uint32_t*>(pp + (g + 8) * PS) = pc;
-        *reinterpret_cast<uint32_t*>(pp + (BM + g) * PS) = pack_bf16(s[0] - ha.x, s[1] - ha.y);
-        *reinterpret_cast<uint32_t*>(pp + (BM + g + 8) * PS) = pack_bf16(s[2] - hb.x, s[3] - hb.y);
+        if (hc == 0) {
+            bf16* const pp = Ps + rg * 16 * PS + hk * 8 + 2 * t4;
+            const uint32_t pa = pack_bf16(s[0], s[1]), pc = pack_bf16(s[2], s[3]);
+            const float2 ha = bf2(pa), hb = bf2(pc);
+            *reinterpret_cast<uint32_t*>(pp + g * PS) = pa;
+            *reinterpret_cast<uint32_t*>(pp + (g + 8) * PS) = pc;
+            *reinterpret_cast<uint32_t*>(pp + (BM + g) * PS) = pack_bf16(s[0] - ha.x, s[1] - ha.y);
+            *reinterpret_cast<uint32_t*>(pp + (BM + g + 8) * PS) = pack_bf16(s[2] - hb.x, s[3] - hb.y);
+        }
         __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < KT / 16; kk++) {
@@ -160,7 +177,7 @@ __device__ __forceinline__ void mla_tiles_t(int h0, int NH, int first, int end, 
     __syncthreads();
     za = zb = 0.f;
 #pragma unroll
-    for (int h = 0; h < HV; h++) {
+    for (int h = 0; h < 4; h++) {  // (the warps of the four parts of the tokens)
         za += Mx[(rg * HV + h) * 16 + g];
         zb += Mx[(rg * HV + h) * 16 + g + 8];
     }
@@ -175,18 +192,18 @@ __device__ __forceinline__ void mla_tiles_t(int h0, int NH, int first, int end, 
     }
 }
 
-// mla_attn's arguments and outputs. Grid (ceil(NH / 32), rows, splits), 256 threads.
-template <int KR, int KS>
+// mla_attn's arguments and outputs. Grid (ceil(NH / a block's heads), rows, splits), 256 threads.
+template <int KR, int KS, int HV>
 __device__ __forceinline__ void mla_tiles_rows(const float* qa, const bf16* lat, int ls, const int* tab, long long ts, const int* sel, const int* cnt, float* olat, float* part, int Tmax, int NH, float scale,
                                                int splits, const float* sinks, int window) {
-    const int i = blockIdx.y, sp = blockIdx.z, h0 = blockIdx.x * MT_BM;
+    const int i = blockIdx.y, sp = blockIdx.z, h0 = blockIdx.x * mt_heads(HV);
     tab = ml_row_tab(tab, ts, i);
     // (a window: the positions before it are no tokens of the row)
     const int skip = (!sel && window > 0) ? max(0, cnt[i] - window) : 0;
     const int T = cnt[i] - skip, per = (T + splits - 1) / splits, first = min(T, sp * per);
     const float* const q = qa + ((size_t)i * NH + h0) * KS;
     const int* const picks = sel ? sel + (size_t)i * Tmax : nullptr;
-    mla_tiles_t<KR, KS>(
+    mla_tiles_t<KR, KS, HV>(
         h0, NH, first, min(T, first + per), scale, [&](int r, int j) { return *reinterpret_cast<const float2*>(q + (size_t)r * KS + j); },
         [&](int t) { return lat + ml_place(tab, picks ? picks[t] : skip + t) * ls; },
         [&](int h, float m, float z, float& c, bool one) {
@@ -206,24 +223,25 @@ __device__ __forceinline__ void mla_tiles_rows(const float* qa, const bf16* lat,
         });
 }
 
-#define MLA_TILES(KR, KS) \
+#define MLA_TILES(KR, KS, HV) \
     extern "C" __global__ void __launch_bounds__(256, 1) mla_tiles_##KS(const float* qa, const bf16* lat, int ls, const int* tab, long long ts, const int* sel, const int* cnt, float* olat, float* part, int Tmax, int NH, \
                                                                         float scale, int splits, const float* sinks, int window) { \
-        mla_tiles_rows<KR, KS>(qa, lat, ls, tab, ts, sel, cnt, olat, part, Tmax, NH, scale, splits, sinks, window); \
+        mla_tiles_rows<KR, KS, HV>(qa, lat, ls, tab, ts, sel, cnt, olat, part, Tmax, NH, scale, splits, sinks, window); \
     }
-MLA_TILES(512, 512)
-MLA_TILES(512, 576)
+MLA_TILES(512, 512, 4)
+MLA_TILES(512, 576, 4)
+MLA_TILES(1024, 1088, 8)
 
 // DeepSeek-V4's attention over its window's keys and its compressed entries (dsv4.cu), a latent of 512 channels a head reads whole: v4_attn_scores' arguments and tokens, a row's tokens cut into `splits` parts, whose
 // sums go to part [(t H + h) splits + z][514]. Grid (ceil(H / 32), rows, splits), 256 threads.
 extern "C" __global__ void __launch_bounds__(256, 1) v4_tiles(const bf16* q, const bf16* ring, int cap, const int* ktab, long long kts, const bf16* cache, const int* ctab, long long cts, const int* sel, const int* cnt, int k,
                                                               const int* pos, float* part, int H, int splits, int window, int ratio, float scale, const int* last) {
-    const int t = blockIdx.y, sp = blockIdx.z, h0 = blockIdx.x * MT_BM, p = pos[t];
+    const int t = blockIdx.y, sp = blockIdx.z, h0 = blockIdx.x * mt_heads(4), p = pos[t];
     const int L = p < 0 ? 0 : v4_keys(p, window, ratio, cnt, t, last), per = (L + splits - 1) / splits, first = min(L, sp * per);
     ktab = v4_row_tab(ktab, kts, t);
     ctab = v4_row_tab(ctab, cts, t);
     const bf16* const qt = q + ((size_t)t * H + h0) * V4_HD;
-    mla_tiles_t<V4_HD, V4_HD>(
+    mla_tiles_t<V4_HD, V4_HD, 4>(
         h0, H, first, min(L, first + per), scale, [&](int r, int j) { return bf2(*reinterpret_cast<const uint32_t*>(qt + r * V4_HD + j)); },
         [&](int j) { return v4_key_row(j, p, window, last, ring, cap, ktab, cache, ctab, sel, k, t); },
         [&](int h, float m, float z, float&, bool one) {

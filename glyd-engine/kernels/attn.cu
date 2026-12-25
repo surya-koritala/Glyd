@@ -33,7 +33,7 @@ struct AttnArgs {
     long long tstride; // row t's table at tab + t tstride (a pass's decode rows of several sequences: src/dynamic/rows.rs `RowTabs`); 0: one table for every row
     unsigned long long rax; // the M-RoPE's interleaved sections (`mrope_ax`): the angles below its low 16 bits turn by h where k mod 3 is 1, below its next 16 by w where 2
     const unsigned* pick;   // the blocks of positions each row's key-value heads attend to, a bit a block (the block-max indexer's picks, qwen4x.cu qx_ix_max): row t's key-value
-                            // head j at pick + (t nk + j) pwords words, block b its word b >> 5's bit b & 31; null: every position the row sees. The warp kernels alone read it.
+                            // head j at pick + (t nk + j) pwords words, block b its word b >> 5's bit b & 31; null: every position the row sees. The warp kernels and the tiles (`attn_tile_t`) read it.
     int d, stride, q_step, k_off, v_off;
     int norm;          // the q and k norms: 0 none, 1 x w, 2 x (1 + w), 3 no weight
     int v_norm;        // the values normed without a weight

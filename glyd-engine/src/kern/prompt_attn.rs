@@ -3,8 +3,11 @@
 
 use crate::dev::{ArgsOf, ByArgs, Dev, Typed};
 use crate::dynamic::attn::AttnArgs;
-use crate::ffi::{err, Result, Stream};
+use crate::ffi::{err, Error, Result, Stream};
 use crate::launch;
+
+#[cfg(feature = "dev")]
+mod wider;
 
 /// The arguments every form takes.
 type Args = ArgsOf<crate::kt::attn_tile_64>;
@@ -24,6 +27,50 @@ pub(super) const fn smem(d: u32, warps: u32, groups: u32, keys: u32, queries: bo
     (2 * 2 * keys * (d + 8) + if queries { rows * (d + 8) } else { 0 } + if warps > 1 { rows * (keys + 8) } else { 0 }) * 2
 }
 
+/// How a form's scores come about beside their products (kernels/prompt_attn.cu `MASK` and `BIAS`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Scores {
+    Plain,
+    /// The rows read the blocks of positions their masks hold.
+    Mask,
+    /// A bias by a key's distance from the row.
+    Bias,
+}
+
+/// The words of a block's list of tiles, and the bank's distances and values that a block has room for (kernels/prompt_attn.cu `PT_MASK`, `PT_FAR`, `PT_MIX`).
+const MASK_WORDS: usize = 1024;
+const FAR: usize = 1024;
+const MIX: usize = 16;
+
+/// The bytes of shared memory that such scores take beside `smem`'s (kernels/prompt_attn.cu `pt_more`), of a form of one warp a group.
+pub(super) const fn more(groups: u32, keys: u32, by: Scores) -> u32 {
+    match by {
+        Scores::Plain => 0,
+        Scores::Mask => MASK_WORDS as u32 * 4,
+        Scores::Bias => (FAR * MIX) as u32 * 2 + groups * 16 * (keys + 32) * 4,
+    }
+}
+
+/// How the scores of an attention come about, for tiles of `keys` keys; None where no form has it: both of them at once, a mask of blocks that are no power of two or of more positions than a block has room to list,
+/// a bank of more distances or values, a bias a block of positions, a window on both sides, or scores rounded to bf16.
+pub(super) fn scores(a: &AttnArgs, keys: u32) -> Option<Scores> {
+    if a.pbias != 0 || a.two != 0 || a.sbf16 != 0 {
+        return None;
+    }
+    let listed = a.pwords.max(0) as usize * 32 * a.pblock.max(0) as usize <= MASK_WORDS * 32 * keys as usize;
+    match (a.pick != 0, a.rel != 0) {
+        (false, false) => Some(Scores::Plain),
+        (true, false) => (a.pblock > 0 && (a.pblock as u32).is_power_of_two() && listed).then_some(Scores::Mask),
+        (false, true) => (a.drel > 0 && a.drel as usize <= MIX && a.rext > 0 && a.rext as usize <= FAR).then_some(Scores::Bias),
+        (true, true) => None,
+    }
+}
+
+/// Whether the tiles of masks, of biases by distance and of heads of 192 are asked for: always, but where a development build's GLYD_ENGINE_TILE_FORMS=0 keeps those on the kernels before.
+pub(super) fn more_forms() -> bool {
+    crate::tune!("GLYD_ENGINE_TILE_FORMS").is_none_or(|v| v != "0")
+}
+
 fn form<T: Typed<Args = Args>>(dev: &Dev, (warps, groups, smem): (u32, u32, u32)) -> Result<Form> {
     let kern = dev.by_args::<T>()?;
     kern.allow_smem(smem)?;
@@ -41,6 +88,8 @@ pub(crate) struct PromptTiles {
     /// The blocks of `d256_few` this GPU runs at once: its processors, times those a processor has room for. Up to that many the smaller blocks took less time on an L40S (one a processor) and an
     /// H100 (two), past it more.
     few_most: u32,
+    /// The forms of masks, of biases by distance and of heads of 192, by the head's width: on whole Hopper GPUs alone (`step_attn::class_takes`).
+    more: Vec<(i32, Scores, Form)>,
     /// Whether exact replies keep the kernels before (`exact_keeps`).
     exact_keeps: bool,
 }
@@ -80,10 +129,25 @@ impl PromptTiles {
         if !on || crate::dev::smem64() {
             return Ok(None);
         }
+        PromptTiles::new(dev, more_forms() && super::step_attn::class_takes(dev.cc, dev.sms)).map(Some)
+    }
+
+    /// Every form, for a check on any GPU whose blocks have the shared memory. None where they have not.
+    #[cfg(feature = "dev")]
+    fn made(dev: &Dev) -> Result<Option<PromptTiles>> {
+        if crate::dev::smem64() || dev.smem_optin()? < 99 << 10 {
+            return Ok(None);
+        }
+        PromptTiles::new(dev, true).map(Some)
+    }
+
+    /// The forms, those of masks, of biases by distance and of heads of 192 (`more`) among them where asked for.
+    fn new(dev: &Dev, more: bool) -> Result<PromptTiles> {
         let wide = smem(512, 4, 2, 32, false);
+        let more = if more { PromptTiles::more(dev)? } else { Vec::new() };
         let few = form::<crate::kt::attn_tile_256_few>(dev, (2, 2, smem(256, 2, 2, 32, false)))?;
         let few_most = dev.sms.max(1) as u32 * few.kern.blocks_per_sm_allowed(32 * few.warps * few.groups, few.smem)? as u32;
-        Ok(Some(PromptTiles {
+        Ok(PromptTiles {
             d64: form::<crate::kt::attn_tile_64>(dev, (1, 4, smem(64, 1, 4, 64, false)))?,
             d128: form::<crate::kt::attn_tile_128>(dev, (1, 4, smem(128, 1, 4, 32, false)))?,
             d256: form::<crate::kt::attn_tile_256>(dev, (1, 4, smem(256, 1, 4, 32, true)))?,
@@ -94,8 +158,36 @@ impl PromptTiles {
                 form::<crate::kt::attn_tile_512>(dev, (2, 2, smem(512, 2, 2, 16, true)))?
             },
             few_most,
+            more,
             exact_keeps: exact_keeps(crate::fold::gpu_code(dev.cc_pair(), &dev.name)),
-        }))
+        })
+    }
+
+    /// The forms of masks, of biases by distance and of heads of 192.
+    fn more(dev: &Dev) -> Result<Vec<(i32, Scores, Form)>> {
+        let at = |d: u32, keys: u32, by: Scores| (1, 4, smem(d, 1, 4, keys, false) + more(4, keys, by));
+        Ok(vec![
+            (192, Scores::Plain, form::<crate::kt::attn_tile_192>(dev, at(192, 32, Scores::Plain))?),
+            (64, Scores::Mask, form::<crate::kt::attn_tile_mask_64>(dev, at(64, 64, Scores::Mask))?),
+            (128, Scores::Mask, form::<crate::kt::attn_tile_mask_128>(dev, at(128, 32, Scores::Mask))?),
+            (64, Scores::Bias, form::<crate::kt::attn_tile_bias_64>(dev, at(64, 64, Scores::Bias))?),
+            (128, Scores::Bias, form::<crate::kt::attn_tile_bias_128>(dev, at(128, 32, Scores::Bias))?),
+        ])
+    }
+
+    /// The form of an attention that only the warp kernels took before (`AttnOp::warp_only`): of masks, of biases by distance, of heads of 192, of values narrower than the head. None where there is none.
+    fn wider(&self, a: &AttnArgs) -> Option<&Form> {
+        let by = scores(a, if a.d == 64 { 64 } else { 32 })?;
+        let narrow = a.dv != 0 && a.dv != a.d;
+        if narrow && a.gate != 0 {
+            return None;
+        }
+        self.more.iter().find(|f| f.0 == a.d && f.1 == by).map(|f| &f.2)
+    }
+
+    /// Whether it takes an attention that only the warp kernels took before (`wider`).
+    pub fn takes_wider(&self, a: &AttnArgs) -> bool {
+        self.wider(a).is_some()
     }
 
     /// Whether a prompt's rows take the tiles, `exact`: every reply is to be the reply alone.
@@ -112,6 +204,9 @@ impl PromptTiles {
         let (rows, nk) = ((a.n * (a.nq / a.nk)) as u32, a.nk as u32);
         let blocks = |f: &Form| rows.div_ceil(16 * f.groups);
         let f = match a.d {
+            _ if a.pick != 0 || a.rel != 0 || a.d == 192 => {
+                self.wider(a).ok_or_else(|| Error(format!("no tiles for a prompt's attention of heads of {} with a mask or a bias", a.d)))?
+            }
             64 => &self.d64,
             128 => &self.d128,
             256 if blocks(&self.d256_few) * nk <= self.few_most => &self.d256_few,
@@ -269,6 +364,7 @@ pub(crate) fn check(
         }
         ok &= check_every_row(dev, k, lib, rnd, (what, d, nq, nk, window))?;
     }
+    ok &= wider::check(dev, k, lib, rnd)?;
     Ok(ok)
 }
 
@@ -426,6 +522,9 @@ mod tests {
     fn the_forms_fit_a_blocks_shared_memory() {
         for f in [smem(64, 1, 4, 64, false), smem(128, 1, 4, 32, false), smem(256, 1, 4, 32, true), smem(256, 2, 2, 32, false), smem(512, 2, 2, 16, true)] {
             assert!(f <= 101_376, "{f} bytes");
+        }
+        for (d, keys, by) in [(192, 32, Scores::Plain), (64, 64, Scores::Mask), (128, 32, Scores::Mask), (64, 64, Scores::Bias), (128, 32, Scores::Bias)] {
+            assert!(smem(d, 1, 4, keys, false) + more(4, keys, by) <= 101_376, "{d} {by:?}");
         }
         assert!((101_377..=232_448).contains(&smem(512, 4, 2, 32, false)));
     }

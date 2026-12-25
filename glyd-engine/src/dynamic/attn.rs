@@ -273,7 +273,7 @@ pub struct AttnOp {
     pub shards: usize,
     /// The attention over the blocks a block-max indexer's pick before it kept (`Op::IdxPick` with `IdxKeys::BlockMax`: `IndexForm::Max`, MiniMax's; or the
     /// regions a regions indexer's pick kept, `IdxKeys::Regions`: `IndexForm::Regions`, Step5's), blocks of this many positions: each key-value head's query heads score the keys of the blocks its index head's mask holds, and no other (`picked::KeptRun`; kernels/attn.cu
-    /// `at_kept`). The warp kernels alone read the mask (`warp_only`).
+    /// `at_kept`). The warp kernels read the mask (`warp_only`), and the tiles where the GPU has them for it (`PromptTiles::takes_wider`, `StepTiles`).
     pub kept: Option<usize>,
     /// The queries scaled a channel after the preparation (`kinds::Attn::q_chan`, Dory's): the small tensor, fp32 [2 nq d] as `Op::Blend` reads its
     /// factors (each channel's scale, then zeros: `SmallForm::Chan`), by which the prepared queries are multiplied in place, the product in fp32 rounded
@@ -283,7 +283,7 @@ pub struct AttnOp {
     /// Relative-position logits (`kinds::Attn::rel`, Inkling's): each query row's `dim` values a head at column `off` + h dim of the projection's row (its product
     /// stacked after q, k and v), and the bank of biases by distance, the small tensor `table` (bf16 [dim, extent]): the bias of a key at distance r below
     /// `extent` is sum_j s[h][j] table[j][r], in fp32, added to the scaled score (times the temperature where `log_scale` is set; kernels/attn.cu `at_rel`).
-    /// The warp kernels alone add it (`warp_only`). None: none.
+    /// The warp kernels add it (`warp_only`), and the tiles as they read a mask. None: none.
     pub rel: Option<RelAt>,
     /// The log-scaled temperature (`kinds::Attn::log_scale`: alpha and the floor): the preparation multiplies each query value by tau = 1 + alpha ln(max(1, (pos +
     /// 1) / floor)) after its norm, in fp32, rounded as the prepared queries are, and the relative bias of the row's scores is times tau. None: none.
@@ -296,7 +296,7 @@ pub struct AttnOp {
     /// over a ring that holds every key (`window` 0), each row scores the keys its mask holds, the positions of its sequence's prompt and its own last
     /// ones, the query's among them. The masks are a bit a position, the same for every key-value head, written before the attention's kernels by one of
     /// their own from each row's position and its sequence's prompt length (kernels/attn.cu `attn_prompt_mask`, `Dyn::prompt_masks`), in the room the
-    /// block-max indexer's masks have (`picked::KeptRun`), and read as those are (`at_kept`). The warp kernels alone read a mask (`warp_only`), and the
+    /// block-max indexer's masks have (`picked::KeptRun`), and read as those are (`at_kept`), by the kernels that read a mask (`warp_only`), and the
     /// host says each row's prompt length when it launches them, so a model with one captures no graph (`keeps_prompt`). None: none.
     pub prompt_kept: Option<usize>,
     /// The attention over DASH's pick before it (`Op::IdxPick` with `IdxKeys::Dash`: `kinds::IndexForm::Dash`, Unlimited OCR's second release's), blocks
@@ -853,7 +853,7 @@ impl AttnOp {
         decode_call(self.nq, self.nk, self.kv_heads(), self.d).is_some() && self.softcap == 0.0 && !self.warp_only()
     }
 
-    /// Whether this attention runs on the kind's warp kernel (a prompt chunk) and its parts kernel with their merge (a decode row) alone: one with sinks, which
+    /// Whether this attention runs on the kind's warp kernel (a prompt chunk) and its parts kernel with their merge (a decode row), or on the tiles where the GPU has them for it: one with sinks, which
     /// those add to a row's sum; heads of 192, which only those have an instance for; values narrower than the head, whose output those write `dv` apart;
     /// relative logits, whose bias those add to a score (`rel`); masks of the keys a row attends to, which those read (`kept`, `prompt_kept`). Not the prompt
     /// kernel on the tensor cores (but for sinks on heads of 64 and 128, which that kernel adds: `KernAttn::prompt`), not the GPU library's decode, and its ring
@@ -1157,6 +1157,12 @@ impl KernAttn {
         self.decode(s, a)
     }
 
+    /// Whether the tiles of a step's rows go before the library's decode where both take the attention `a`: only where a development build asks for it (GLYD_ENGINE_STEP_ATTN=first), to time one against the other. That decode
+    /// reads a sequence's rows together too (`fold::Joined`), so the tiles have the shapes it leaves (`AttnOp::lib_decode`).
+    fn steps_first(&self, a: &AttnArgs) -> bool {
+        crate::tune!("GLYD_ENGINE_STEP_ATTN").as_deref() == Some("first") && self.steps.as_ref().is_some_and(|k| k.takes(a))
+    }
+
     /// The tiles of a step's rows (`steps`) for those rows of the attention `a` over an indexer's picks that read every key. None where the GPU or the shape does not take them.
     pub(super) fn picked_steps(&self, a: &AttnArgs) -> Option<&crate::kern::step_attn::StepTiles> {
         self.steps.as_ref().filter(|k| k.picked && k.takes(a))
@@ -1183,13 +1189,18 @@ impl KernAttn {
     /// As `prep`; the rows are at positions `start` .. `start + a.n` (`a.kpos` holds them).
     pub(crate) unsafe fn prompt(&self, lib: &crate::ffi::Lib, s: Stream, a: &AttnArgs, start: usize, alone: bool) -> Result<()> {
         let (n, d, g, nk) = (a.n as usize, a.d as usize, (a.nq / a.nk) as usize, a.nk as i64);
-        // (heads of 192, values narrower than the head, a block-max indexer's masks and relative logits: the warp kernels alone, `AttnOp::warp_only`; an
+        // (heads of 192, values narrower than the head, a block-max indexer's masks and relative logits: the tiles where the GPU has them for it, else the warp kernels alone, `AttnOp::warp_only`; an
         // attention with sinks too where the heads are the GPU library's, which adds none: the kind's own prompt kernel adds the sink to each row's sum as
         // the warp kernels do, kernels/attn.cu `at_sink`)
+        let tiles = self.tiles.as_ref().filter(|t| self.fa && !alone && t.takes(super::rows::exact()) && a.sbf16 == 0);
+        if let Some(tiles) = tiles.filter(|t| t.takes_wider(a)) {
+            tiles.launch(s, a)?;
+            return self.gate(s, a);
+        }
         if !self.fa || (a.sink != 0 && !KernAttn::own_prompt(d)) || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 || a.rel != 0 {
             return self.rows(s, a);
         }
-        if let Some(tiles) = self.tiles.as_ref().filter(|t| !alone && t.takes(super::rows::exact()) && a.sbf16 == 0) {
+        if let Some(tiles) = tiles {
             tiles.launch(s, a)?;
         } else if KernAttn::own_prompt(d) {
             let grid = [(n * g).div_ceil(PF_ROWS) as u32, nk as u32, 1];
@@ -1413,7 +1424,7 @@ impl Dyn {
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });
         }
         (x.kc, x.vc, x.cap) = (kc, vc, self.ring_cap[a.ring] as i32);
-        if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() {
+        if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() && !self.ka.steps_first(&x) {
             self.lib_decode_at(a, k, &x, (tab, dup / a.dparts() * t), 0, true)?;
             self.ka.gate(s, &x)?;
         } else {
@@ -1754,7 +1765,7 @@ impl Dyn {
         };
         if decode {
             // (a verify pass's rows by the decode step's kernel, each row at its own position: a step's sums)
-            if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() {
+            if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() && !self.ka.steps_first(&x) {
                 // (the library's decode, the 12-bit pages' too: the same bits over either cache)
                 self.lib_decode(a, n, &x)?;
                 self.ka.gate(s, &x)?;

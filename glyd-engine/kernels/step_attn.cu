@@ -23,7 +23,7 @@ __device__ __forceinline__ int sa_run(bool yes) {
 // are one sequence's, tab its table. A block takes the part of the keys that has the place blockIdx.z where the parts are counted round, so that the few parts of a window have places of their own
 // wherever it lies. Rows at the position `below` or past it are another launch's (`attn_picks`, picks.cu: rows for which an indexer picks among their keys, where a row before that position reads every one), and
 // this one leaves them; a row's position alone says whose it is, so that a graph holds both launches and a row has the same sums whatever rows are beside it.
-template <int D, int HV, int RG, int KT, bool QS>
+template <int D, int HV, int RG, int KT, bool QS, bool MASK = false, bool BIAS = false>
 __device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots, int unit, int below) {
     const int t = blockIdx.x, places = gridDim.z, most = 16 * RG / (a.nq / a.nk), lane = threadIdx.x & 31;
     const int slot = slots ? slots[t] : 0, p = a.kpos[t];
@@ -37,7 +37,7 @@ __device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots,
     n = min(n, most);
     const int s0 = a.window > 0 ? max(0, p - a.window + 1) / u : 0, s = s0 + (blockIdx.z + places - s0 % places) % places;
     if (s > a.kpos[t + n - 1] / u) return;
-    attn_tile_t<D, HV, RG, KT, QS, true>(a, {n, t, 0, a.tab ? a.tab + (size_t)slot * a.tstride : nullptr, s * u, (s + 1) * u, (int)blockIdx.z});
+    attn_tile_t<D, HV, RG, KT, QS, true, MASK, BIAS>(a, {n, t, 0, a.tab ? a.tab + (size_t)slot * a.tstride : nullptr, s * u, (s + 1) * u, (int)blockIdx.z});
 }
 
 // (each launched as its form in src/kern/step_attn.rs says)
@@ -48,6 +48,15 @@ ATTN_STEP(128, 128, 1, 4, 32, false)
 ATTN_STEP(192, 192, 1, 4, 32, false)
 ATTN_STEP(256, 256, 2, 2, 32, false)
 ATTN_STEP(512, 512, 4, 2, 32, false)
+// (the same with a mask of the keys a row reads, and with a bias by distance: `attn_tile_t`)
+#define ATTN_STEP_MORE(NAME, D, HV, RG, KT, MASK, BIAS) \
+    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below) { \
+        attn_step_t<D, HV, RG, KT, false, MASK, BIAS>(a, slots, unit, below); \
+    }
+ATTN_STEP_MORE(mask_64, 64, 1, 4, 64, true, false)
+ATTN_STEP_MORE(mask_128, 128, 1, 4, 32, true, false)
+ATTN_STEP_MORE(bias_64, 64, 1, 4, 64, false, true)
+ATTN_STEP_MORE(bias_128, 128, 1, 4, 32, false, true)
 
 // The parts of each row added in the order of their keys, each times 2^(its largest score less the largest of all), over the probabilities' sums added likewise, with a sink's share; then the gate
 // where there is one. Block (row, query head), a thread a channel; values narrower than the head (`dv`; the cache holds zeros past them) are its first ones, which no gate follows. A row of no keys (a graph's

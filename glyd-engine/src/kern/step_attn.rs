@@ -5,7 +5,7 @@ use crate::dynamic::attn::{AttnArgs, SPLITS};
 use crate::ffi::{Result, Stream};
 use crate::launch;
 
-use super::prompt_attn::smem;
+use super::prompt_attn::{more, more_forms, scores, smem, Scores};
 
 /// The most parts of a row's keys, for each of which a step has room (`AttnArgs::part`).
 const PLACES: usize = SPLITS;
@@ -75,6 +75,8 @@ type Kern = ByArgs<ArgsOf<crate::kt::attn_step_64>>;
 /// A form of the kernel: its warps, the packed rows of a block and its shared memory.
 struct Form {
     d: i32,
+    by: Scores,
+    keys: u32,
     kern: Kern,
     warps: u32,
     rows: i32,
@@ -89,11 +91,14 @@ pub(crate) struct StepTiles {
     forms: Vec<Form>,
     /// Whether they take the rows of an attention over an indexer's picks that read every key (a development build's GLYD_ENGINE_STEP_PICKED=0: those stay the picks' kernel's).
     pub picked: bool,
+    /// The fewest query heads to a key head they take (`FEWEST_HEADS`; a development build's GLYD_ENGINE_STEP_HEADS: another number, to time them against the library's decode).
+    fewest: i32,
     merge: crate::kt::attn_step_merge,
 }
 
 impl StepTiles {
-    /// The forms for the GPU `dev`, None where its class keeps the kernels before (`CLASSES`); a development build's GLYD_ENGINE_STEP_ATTN=1 asks for them on any, =0 on none.
+    /// The forms for the GPU `dev`, None where its class keeps the kernels before (`CLASSES`); a development build's GLYD_ENGINE_STEP_ATTN=1 asks for them on any, =0 on none, =first on any and
+    /// before the library's decode (`KernAttn::steps_first`).
     pub fn load(dev: &Dev) -> Result<Option<StepTiles>> {
         let on = match crate::tune!("GLYD_ENGINE_STEP_ATTN").as_deref() {
             Some(way) => way != "0",
@@ -122,20 +127,33 @@ impl StepTiles {
             let smem = smem(d, warps, groups, keys, false);
             if smem <= room {
                 kern.allow_smem(smem)?;
-                forms.push(Form { d: d as i32, kern, warps: warps * groups, rows: 16 * groups as i32, smem });
+                forms.push(Form { d: d as i32, by: Scores::Plain, keys, kern, warps: warps * groups, rows: 16 * groups as i32, smem });
+            }
+        }
+        // (the same tiles for rows that read by a mask, and with a bias by distance)
+        let wider = [
+            (dev.by_args::<crate::kt::attn_step_mask_64>()?, 64, 64, Scores::Mask),
+            (dev.by_args::<crate::kt::attn_step_mask_128>()?, 128, 32, Scores::Mask),
+            (dev.by_args::<crate::kt::attn_step_bias_64>()?, 64, 64, Scores::Bias),
+            (dev.by_args::<crate::kt::attn_step_bias_128>()?, 128, 32, Scores::Bias),
+        ];
+        for (kern, d, keys, by) in wider.into_iter().filter(|_| more_forms()) {
+            let smem = smem(d, 1, 4, keys, false) + more(4, keys, by);
+            if smem <= room {
+                kern.allow_smem(smem)?;
+                forms.push(Form { d: d as i32, by, keys, kern, warps: 4, rows: 64, smem });
             }
         }
         let picked = crate::tune!("GLYD_ENGINE_STEP_PICKED").is_none_or(|v| v != "0");
-        Ok(StepTiles { forms, picked, merge: dev.typed()? })
+        let fewest = crate::tune!("GLYD_ENGINE_STEP_HEADS").and_then(|v| v.parse().ok()).unwrap_or(FEWEST_HEADS);
+        Ok(StepTiles { forms, picked, fewest, merge: dev.typed()? })
     }
 
-    /// The form of an attention: by its shape alone. None for one that reads its keys by a mask, a bias or a window on both sides or whose scores are rounded to
-    /// bf16, and for heads of other widths or numbers.
+    /// The form of an attention: by its shape alone. None for one whose scores no form has (`scores`), and for heads of other widths or numbers.
     fn form(&self, a: &AttnArgs) -> Option<&Form> {
-        let plain =
-            a.pick == 0 && a.rel == 0 && a.pbias == 0 && a.two == 0 && a.sbf16 == 0 && (a.dv == 0 || a.dv == a.d || a.gate == 0) && a.S as usize >= PLACES;
+        let whole = (a.dv == 0 || a.dv == a.d || a.gate == 0) && a.S as usize >= PLACES;
         let heads = a.nq / a.nk;
-        self.forms.iter().find(|f| f.d == a.d && plain && (FEWEST_HEADS..=f.rows).contains(&heads))
+        self.forms.iter().find(|f| f.d == a.d && whole && scores(a, f.keys) == Some(f.by) && (self.fewest..=f.rows).contains(&heads))
     }
 
     /// Whether it takes such an attention (`form`).
@@ -164,27 +182,46 @@ impl StepTiles {
     }
 }
 
-/// attncheck's shapes: what, a head's width, the query heads, the key heads, the window, the soft-cap, whether there is a sink a query head, whether there is a gate, and the position from which on an indexer picks among
-/// a row's keys (0: none does).
+/// Which keys attncheck's rows read, and how they score them.
 #[cfg(feature = "dev")]
-type Shape = (&'static str, usize, usize, usize, usize, f32, bool, bool, usize);
+#[derive(Clone, Copy, PartialEq)]
+enum Reads {
+    Every,
+    /// An indexer picks among the keys of a row from this position on.
+    Picks(usize),
+    /// The blocks of so many positions that a mask of the row and key head holds: about one in six, the row's own and the one that has position 102.
+    Blocks(usize),
+    /// Every key, each score with a bias by the key's distance from the row, over so many distances, with a temperature by the row's position.
+    Bias(usize),
+}
+
+/// attncheck's shapes: what, a head's width, the query heads, the key heads, the window, the soft-cap, whether there is a sink a query head, whether there is a gate, and which keys a row reads.
 #[cfg(feature = "dev")]
-const SHAPES: [Shape; 8] = [
-    ("32 query heads of 128 over 2", 128, 32, 2, 0, 0.0, false, false, 0),
-    ("20 query heads of 64 over 4, a sink each", 64, 20, 4, 0, 0.0, true, false, 0),
-    ("20 query heads of 64 over 4, a window of 1,024, a sink each", 64, 20, 4, 1_024, 0.0, true, false, 0),
-    ("32 query heads of 128 over 2, a window of 4,000, gated", 128, 32, 2, 4_000, 0.0, false, true, 0),
-    ("64 query heads of 192 over 4, a window of 128, a sink each", 192, 64, 4, 128, 0.0, true, false, 0),
-    ("8 query heads of 256 over 2, scores capped at 5", 256, 8, 2, 0, 5.0, false, false, 0),
-    ("16 query heads of 512 over 2", 512, 16, 2, 0, 0.0, false, false, 0),
-    ("16 query heads of 256 over 2, gated, an indexer's picks from position 4,094 on", 256, 16, 2, 0, 0.0, false, true, 4_094),
+type Shape = (&'static str, usize, usize, usize, usize, f32, bool, bool, Reads);
+#[cfg(feature = "dev")]
+const SHAPES: [Shape; 15] = [
+    ("32 query heads of 128 over 2", 128, 32, 2, 0, 0.0, false, false, Reads::Every),
+    ("20 query heads of 64 over 4, a sink each", 64, 20, 4, 0, 0.0, true, false, Reads::Every),
+    ("20 query heads of 64 over 4, a window of 1,024, a sink each", 64, 20, 4, 1_024, 0.0, true, false, Reads::Every),
+    ("32 query heads of 128 over 2, a window of 4,000, gated", 128, 32, 2, 4_000, 0.0, false, true, Reads::Every),
+    ("64 query heads of 192 over 4, a window of 128, a sink each", 192, 64, 4, 128, 0.0, true, false, Reads::Every),
+    ("8 query heads of 256 over 2, scores capped at 5", 256, 8, 2, 0, 5.0, false, false, Reads::Every),
+    ("16 query heads of 512 over 2", 512, 16, 2, 0, 0.0, false, false, Reads::Every),
+    ("16 query heads of 256 over 8, a window of 1,024", 256, 16, 8, 1_024, 0.0, false, false, Reads::Every),
+    ("16 query heads of 128 over 8", 128, 16, 8, 0, 0.0, false, false, Reads::Every),
+    ("16 query heads of 256 over 2, gated, an indexer's picks from position 4,094 on", 256, 16, 2, 0, 0.0, false, true, Reads::Picks(4_094)),
+    ("64 query heads of 128 over 4, blocks of 128 positions by a mask", 128, 64, 4, 0, 0.0, false, false, Reads::Blocks(128)),
+    ("32 query heads of 128 over 2, blocks of 8 positions by a mask", 128, 32, 2, 0, 0.0, true, false, Reads::Blocks(8)),
+    ("16 query heads of 64 over 2, positions by a mask", 64, 16, 2, 0, 0.0, false, true, Reads::Blocks(1)),
+    ("36 query heads of 128 over 4, a bias over 1,024 distances, a sink each", 128, 36, 4, 0, 0.0, true, false, Reads::Bias(1_024)),
+    ("16 query heads of 64 over 4, a window of 1,000, a bias over 40 distances", 64, 16, 4, 1_000, 0.0, false, false, Reads::Bias(40)),
 ];
 
 /// attncheck's steps of sequences of 1 to 5,000 tokens in pages, each with its own token and some guesses, one of them past the length at which the parts of its keys become longer (`unit_at`), with padding rows
 /// between and after them. Every row of every head is held to the sums in fp64 by itself; the rows alone, through the slots and through their own table, and the sequences in another order give the step's
 /// bits; a padding row is zeros; the blocks a row may not read hold no numbers; and one key read from the place beside its own has to be seen. Where an indexer picks among the keys of rows from a position on, a
 /// sequence has rows on both sides of it, those from it on are the picks' kernel's (`Picks::leave`, every key up to the row's own picked, so the sums are the same ones), and a row that neither launch takes has to be
-/// seen. False where one of these is not so, or where a GPU whose steps take the tiles has no room for one of them.
+/// seen; where a row reads by a mask, the mask of another row, and where its scores have a bias, the bias of the distance beside. False where one of these is not so, or where a GPU whose steps take the tiles has no room for one of them.
 #[cfg(feature = "dev")]
 pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>) -> Result<bool> {
     if crate::dev::smem64() {
@@ -196,7 +233,9 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
     const SEQS: [(usize, usize, usize); 6] = [(4, 0, 1), (1, 300, 4), (5, 1_290, 5), (0, 4_092, 7), (2, 4_990, 3), (3, 15, 9)];
     // The distance of one row's values from the exact ones, a share of their size: the probabilities' rounding to bf16 and the output's.
     const OFF: f64 = 0.006;
-    let (tiles, picks) = (StepTiles::new(dev)?, crate::kern::picks::Picks::load(dev)?);
+    let (mut tiles, picks) = (StepTiles::new(dev)?, crate::kern::picks::Picks::load(dev)?);
+    // (the shapes of fewer query heads a key head too, which a model's steps leave to the kernels before)
+    tiles.fewest = 1;
     let up = |v: &[f32]| -> Result<Buf> {
         let b = Buf::new(v.len() * 2)?;
         b.write(0, &v.iter().map(|x| (x.to_bits() >> 16) as u16).collect::<Vec<u16>>())?;
@@ -217,8 +256,15 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
         .chain([None, None])
         .collect();
     let (mut ok, room, takes) = (true, dev.smem_optin()?, class_takes(dev.cc, dev.sms));
-    for (what, d, nq, nk, window, softcap, sinks, gated, from) in SHAPES {
-        let needs = FORMS.iter().find(|f| f.0 as usize == d).map_or(0, |&(d, warps, groups, keys)| smem(d, warps, groups, keys, false));
+    for (what, d, nq, nk, window, softcap, sinks, gated, reads) in SHAPES {
+        let from = if let Reads::Picks(p) = reads { p } else { 0 };
+        let by = match reads {
+            Reads::Blocks(_) => Scores::Mask,
+            Reads::Bias(_) => Scores::Bias,
+            _ => Scores::Plain,
+        };
+        let needs =
+            FORMS.iter().find(|f| f.0 as usize == d).map_or(0, |&(d, warps, groups, keys)| smem(d, warps, groups, keys, false) + more(groups, keys, by));
         if let Some((held, line)) = super::no_room(needs, room, takes) {
             println!("{line} a step's rows of {what}");
             ok &= held;
@@ -238,11 +284,31 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
         }
         let place = |seq: usize, p: usize| tab[SEQS[seq].0 * tlen + p / 16] as usize * 16 + p % 16;
         let (q, gates, sink) = (rnd(rows.len() * row, -wide, wide), rnd(rows.len() * row, -4.0, 4.0), rnd(nq, 0.0, 4.0));
+        // (a mask's blocks of positions and its words, whether row t's key head j reads block b; the bias's mixes, a row's MIX values a head, the bank, and the temperature)
+        let (block, words) = if let Reads::Blocks(b) = reads { (b, (tlen * 16).div_ceil(32 * b)) } else { (1, 0) };
+        let kept = |t: usize, j: usize, b: usize| {
+            let own = rows[t].map_or(0, |r| r.1) / block;
+            b == own || b == 102 / block || (t * 7_919 + j * 104_729 + b * 1_299_709).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40 & 0xffff < 0x2aaa
+        };
+        const MIX: usize = 16;
+        const TAU: (f32, f32) = (0.1, 700.0);
+        let far = if let Reads::Bias(n) = reads { n } else { 0 };
+        let (mixes, bank) = (rnd(rows.len() * nq * MIX, -1.0, 1.0), rnd(MIX * far, -0.6, 0.6));
+        let bias = |t: usize, h: usize, p: usize, r: usize| -> f64 {
+            if r >= far {
+                return 0.0;
+            }
+            let tau = 1.0 + TAU.0 as f64 * ((p + 1) as f64 / TAU.1 as f64).max(1.0).ln();
+            mixes[(t * nq + h) * MIX..][..MIX].iter().enumerate().map(|(j, m)| *m as f64 * bank[j * far + r] as f64).sum::<f64>() * tau
+        };
         let exact = |t: usize, seq: usize, p: usize, h: usize| -> Vec<f64> {
             let (qr, at) = (&q[t * row + h * d..][..d], |j: usize| (place(seq, j) * nk + h / g) * d);
             let first = if window > 0 { (p + 1).saturating_sub(window) } else { 0 };
             let score = |j: usize| {
-                let s = qr.iter().zip(&kk[at(j)..][..d]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() * scale as f64;
+                if words > 0 && !kept(t, h / g, j / block) {
+                    return f64::NEG_INFINITY;
+                }
+                let s = qr.iter().zip(&kk[at(j)..][..d]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() * scale as f64 + bias(t, h, p, p - j);
                 if softcap > 0.0 {
                     softcap as f64 * (s / softcap as f64).tanh()
                 } else {
@@ -280,10 +346,13 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
         };
         let (kb, vb, kf, vf, sb, tb) = (up(&kk)?, up(&vv)?, up(&beside(&kk))?, up(&beside(&vv))?, up(&sink)?, ints(&tab)?);
         let part = Buf::zeroed(rows.len() * nq * SPLITS * (d + 2) * 4)?;
+        // (the bank, and the same with every distance's values in the place of the one before)
+        let turned = bank.chunks(far.max(1)).flat_map(|x| x.iter().skip(1).chain([&0.0]).copied()).collect::<Vec<f32>>();
+        let banks = if far > 0 { Some((up(&bank)?, up(&turned)?)) } else { None };
         // (the picks' kernel has a head's gate behind its query)
         let (g_step, g_at) = if from > 0 { (2 * d, d) } else { (d, 0) };
         // The outputs of the rows `of` (numbers of `rows`) in one launch, or none where the kernel does not take the attention. own: through the first row's own table and no slots. lost: the row at the position
-        // `from` is left out of the picks' launch.
+        // `from` is left out of the picks' launch, each row reads by the mask of the row after it, or a score takes the bias of the distance beside its own.
         let run = |of: &[usize], keys: (u64, u64), own: bool, lost: bool| -> Result<Vec<u16>> {
             let pick = |x: &[f32]| of.iter().flat_map(|&t| x[t * row..][..row].iter().copied()).collect::<Vec<f32>>();
             let behind = pick(&gates).chunks(d).flat_map(|g| vec![0f32; g_at].into_iter().chain(g.iter().copied()).collect::<Vec<f32>>()).collect::<Vec<f32>>();
@@ -292,7 +361,27 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
             part.fill_async(0xff, dev.stream)?;
             let pb = ints(&of.iter().map(|&t| rows[t].map_or(-1, |r| r.1 as i32)).collect::<Vec<i32>>())?;
             let slots = ints(&of.iter().map(|&t| rows[t].map_or(-1, |r| SEQS[r.0].0 as i32)).collect::<Vec<i32>>())?;
+            let mut mask = vec![0u32; (of.len() * nk * words).max(1)];
+            for (i, &t) in of.iter().enumerate() {
+                let t = if lost { (t + 1) % rows.len() } else { t };
+                for (j, b) in (0..nk).flat_map(|j| (0..words * 32).map(move |b| (j, b))).filter(|&(j, b)| kept(t, j, b)) {
+                    mask[(i * nk + j) * words + b / 32] |= 1 << (b % 32);
+                }
+            }
+            let mb = Buf::new(4 * mask.len())?;
+            mb.write(0, &mask)?;
+            let rel = up(&of.iter().flat_map(|&t| mixes[t * nq * MIX..][..nq * MIX].iter().copied()).collect::<Vec<f32>>())?;
             let a = AttnArgs {
+                pick: if words > 0 { mb.ptr } else { 0 },
+                pblock: block as i32,
+                pwords: words as i32,
+                rel: if far > 0 { rel.ptr } else { 0 },
+                rtab: banks.as_ref().map_or(0, |b| if lost { b.1.ptr } else { b.0.ptr }),
+                drel: MIX as i32,
+                rext: far as i32,
+                stride: (nq * MIX) as i32,
+                ls_alpha: if far > 0 { TAU.0 } else { 0.0 },
+                ls_floor: TAU.1,
                 d: d as i32,
                 n: of.len() as i32,
                 nq: nq as i32,
@@ -388,7 +477,7 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
             want.iter().enumerate().filter(|(_, w)| !w.is_empty()).map(off).fold(0f64, f64::max)
         };
         let (off, fault) = (furthest(&step), furthest(&run(&whole, (kf.ptr, vf.ptr), false, false)?));
-        let missed = if from > 0 { Some(furthest(&run(&whole, (kb.ptr, vb.ptr), false, true)?)) } else { None };
+        let missed = if reads != Reads::Every { Some(furthest(&run(&whole, (kb.ptr, vb.ptr), false, true)?)) } else { None };
         // (rows whose values are not the step's bits: each alone; each through its own table; and the step's sequences from the last to the first)
         let mut differ = [0usize; 3];
         for (t, _) in rows.iter().enumerate().filter(|(_, r)| r.is_some()) {
@@ -412,7 +501,14 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
             differ[0],
             differ[1],
             differ[2],
-            missed.map_or("", |x| if x > OFF { "; a row that neither launch takes: seen" } else { "; a row that neither launch takes: NOT SEEN" }),
+            missed.map_or(String::new(), |x| {
+                let what = match reads {
+                    Reads::Blocks(_) => "a row that reads by another's mask",
+                    Reads::Bias(_) => "a bias of the distance beside",
+                    _ => "a row that neither launch takes",
+                };
+                format!("; {what}: {}", if x > OFF { "seen" } else { "NOT SEEN" })
+            }),
         );
     }
     Ok(ok)
@@ -432,6 +528,9 @@ mod tests {
     #[test]
     fn every_form_fits_the_blocks_of_the_gpus_that_take_it() {
         // (227 KiB a block on Hopper, 99 on Ada and Ampere's smaller GPUs, whose blocks lack the room for heads of 512 alone)
+        for (d, keys, by) in [(64, 64, Scores::Mask), (128, 32, Scores::Mask), (64, 64, Scores::Bias), (128, 32, Scores::Bias)] {
+            assert!(smem(d, 1, 4, keys, false) + more(4, keys, by) <= 99 << 10, "{d} {by:?}");
+        }
         let over = |room: u32| FORMS.iter().filter(|&&(d, warps, groups, keys)| smem(d, warps, groups, keys, false) > room).map(|f| f.0).collect::<Vec<u32>>();
         assert_eq!((over(227 << 10), over(99 << 10)), (vec![], vec![512]));
     }

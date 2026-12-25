@@ -169,7 +169,7 @@ impl Picks {
 }
 
 /// What a dot product is multiplied by to be a score in log2 units.
-fn scale_log2() -> f32 {
+pub(crate) fn scale_log2() -> f32 {
     (1.0f64 / (D as f64).sqrt() * std::f64::consts::LOG2_E) as f32
 }
 

@@ -1,4 +1,4 @@
-//! The attention over latents in tiles, 32 query heads of a row a block (kernels/mla_tiles.cu): the latents and the GPUs that take it.
+//! The attention over latents in tiles, 32 query heads of a row a block, or 16 over the widest latents (kernels/mla_tiles.cu): the latents and the GPUs that take it.
 
 use crate::dev::{ArgsOf, ByArgs, Dev};
 use crate::ffi::{Result, Stream};
@@ -6,8 +6,17 @@ use crate::launch;
 
 type Kern = ByArgs<ArgsOf<crate::kt::mla_tiles_512>>;
 
-/// The query heads of a block (kernels/mla_tiles.cu `MT_BM`).
-const HEADS: i32 = 32;
+/// The query heads of a block over a latent of `kr` channels (kernels/mla_tiles.cu `mt_heads`): half as many over one of 1,024, whose sums take twice the warps a head and whose tiles twice the shared memory.
+const fn heads(kr: i32) -> u32 {
+    if kr > 512 {
+        16
+    } else {
+        32
+    }
+}
+
+/// The widths of the latents that have a form: the latent's channels and the scores'.
+const WIDTHS: [(i32, i32); 3] = [(512, 512), (512, 576), (1_024, 1_088)];
 
 /// The fewest query heads a row that take it: a block's rows are heads, and with half of them empty its products are half of them for nothing. (By the products a block does, not timed.)
 const FEWEST_HEADS: i32 = 16;
@@ -21,9 +30,10 @@ pub(crate) fn class_takes(cc: (i32, i32), sms: i32) -> bool {
     CLASSES.iter().any(|&(class, fewest)| class == cc && sms >= fewest)
 }
 
-/// Bytes of shared memory of a block over scores of `ks` channels (kernels/mla_tiles.cu `mt_smem`, the same).
-const fn smem(ks: u32) -> u32 {
-    (4 * 32 * (ks + 8) + 2 * 32 * 40) * 2 + 8 * 16 * 4 + 3 * 32 * 8
+/// Bytes of shared memory of a block over latents of these widths (kernels/mla_tiles.cu `mt_smem`, the same).
+const fn smem((kr, ks): (i32, i32)) -> u32 {
+    let heads = heads(kr);
+    (2 * (32 + heads) * (ks as u32 + 8) + 2 * heads * 40) * 2 + 8 * 16 * 4 + 3 * 32 * 8 + if heads < 32 { 8 * 32 * 16 } else { 0 }
 }
 
 /// A call, with the arguments and the outputs of `mla_attn` (kernels/mla.cu): the absorbed queries [rows, heads, scores' channels] fp32, the latents and the values between two of them, the block table and the
@@ -56,6 +66,7 @@ pub(crate) struct MlaTiles {
 
 /// The channels of DeepSeek-V4's latents, a head's.
 const V4_HEAD: usize = 512;
+const V4_SMEM: u32 = smem((V4_HEAD as i32, V4_HEAD as i32));
 
 /// The parts a row's tokens are cut into there: its window of 128 and the picks are a few hundred tokens, some tiles a part. (Not timed at other numbers.)
 const V4_PARTS: i32 = 4;
@@ -101,14 +112,14 @@ impl MlaTiles {
 
     fn new(dev: &Dev) -> Result<MlaTiles> {
         let room = dev.smem_optin()?;
-        let mut forms = vec![((512, 512), dev.by_args::<crate::kt::mla_tiles_512>()?), ((512, 576), dev.by_args::<crate::kt::mla_tiles_576>()?)];
-        forms.retain(|((_, ks), _)| smem(*ks as u32) <= room);
-        for ((_, ks), k) in &forms {
-            k.allow_smem(smem(*ks as u32))?;
+        let kernels = [dev.by_args::<crate::kt::mla_tiles_512>()?, dev.by_args::<crate::kt::mla_tiles_576>()?, dev.by_args::<crate::kt::mla_tiles_1088>()?];
+        let forms: Vec<((i32, i32), Kern)> = WIDTHS.into_iter().zip(kernels).filter(|f| smem(f.0) <= room).collect();
+        for (widths, k) in &forms {
+            k.allow_smem(smem(*widths))?;
         }
-        let v4 = if smem(V4_HEAD as u32) <= room { Some(dev.typed::<crate::kt::v4_tiles>()?) } else { None };
+        let v4 = if V4_SMEM <= room { Some(dev.typed::<crate::kt::v4_tiles>()?) } else { None };
         if let Some(k) = &v4 {
-            k.allow_smem(smem(V4_HEAD as u32))?;
+            k.allow_smem(V4_SMEM)?;
         }
         Ok(MlaTiles { forms, v4, v4_merge: dev.typed()? })
     }
@@ -123,7 +134,7 @@ impl MlaTiles {
         else {
             return Ok(false);
         };
-        launch!(k, [(a.heads as u32).div_ceil(HEADS as u32), a.rows as u32, a.splits as u32], [256, 1, 1], smem smem(a.widths.1 as u32), s;
+        launch!(k, [(a.heads as u32).div_ceil(heads(a.widths.0)), a.rows as u32, a.splits as u32], [256, 1, 1], smem smem(a.widths), s;
             a.qa, a.lat.0, a.lat.1 as i32, a.tab.0, a.tab.1 as i64, a.sel, a.cnt, a.olat, a.part, a.tmax, a.heads, a.scale, a.splits, a.sinks, a.window)?;
         Ok(true)
     }
@@ -146,7 +157,7 @@ impl MlaTiles {
         for r in (0..a.rows).step_by(most) {
             let (rows, heads) = (most.min(a.rows - r) as u32, a.heads as usize);
             let (pos, picks, counts) = (at(a.pos, r, 4), at(sel, r, k as usize * 4), at(cnt, r, 4));
-            launch!(v4, [(a.heads as u32).div_ceil(HEADS as u32), rows, V4_PARTS as u32], [256, 1, 1], smem smem(V4_HEAD as u32), s;
+            launch!(v4, [(a.heads as u32).div_ceil(32), rows, V4_PARTS as u32], [256, 1, 1], smem V4_SMEM, s;
                 at(a.q, r, heads * V4_HEAD * 2), ring, cap, at(kt, r, kts as usize * 4), kts, cache, at(ct, r, cts as usize * 4), cts, picks, counts, k, pos, a.part, a.heads, V4_PARTS, a.window, a.ratio, a.scale, a.last)?;
             launch!(self.v4_merge, [rows, a.heads as u32, 1], [256, 1, 1], s;
                 a.part, a.sink, pos, a.rotary.0, a.rotary.1, a.out, n, a.heads, hpg, V4_PARTS, first + r as i32)?;
@@ -184,20 +195,22 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
         Ok(b)
     };
     let (mut ok, room, takes) = (true, dev.smem_optin()?, class_takes(dev.cc, dev.sms));
-    // (what, the scores' channels, heads, whether the tokens are picked, the window, whether there are sinks)
-    let shapes: [(&str, usize, usize, bool, usize, bool); 4] = [
-        ("every position, 576 channels", 576, 64, false, 0, false),
-        ("picked tokens, 512 channels", 512, 64, true, 0, false),
-        ("a window of 500 with a sink a head, 576 channels", 576, 64, false, 500, true),
-        ("picked tokens, 576 channels, 40 heads", 576, 40, true, 0, false),
+    // (what, the latent's channels and the scores', heads, whether the tokens are picked, the window, whether there are sinks)
+    let shapes: [(&str, (usize, usize), usize, bool, usize, bool); 6] = [
+        ("every position, 576 channels", (512, 576), 64, false, 0, false),
+        ("picked tokens, 512 channels", (512, 512), 64, true, 0, false),
+        ("a window of 500 with a sink a head, 576 channels", (512, 576), 64, false, 500, true),
+        ("picked tokens, 576 channels, 40 heads", (512, 576), 40, true, 0, false),
+        ("a window of 500, 1,088 channels", (1_024, 1_088), 64, false, 500, false),
+        ("picked tokens with a sink a head, 1,088 channels, 40 heads", (1_024, 1_088), 40, true, 0, true),
     ];
-    for (what, ks, nh, picked, window, sinks) in shapes {
-        if let Some((held, line)) = super::no_room(smem(ks as u32), room, takes) {
+    for (what, (kr, ks), nh, picked, window, sinks) in shapes {
+        if let Some((held, line)) = super::no_room(smem((kr as i32, ks as i32)), room, takes) {
             println!("{line} latents, {what}");
             ok &= held;
             continue;
         }
-        let (kr, m, blocks) = (512usize, COUNTS.len(), TMAX / 16);
+        let (m, blocks) = (COUNTS.len(), TMAX / 16);
         // (queries so wide that the scores spread by about 1.3)
         let scale = 1.0 / (ks as f32).sqrt();
         let wide = 2.0 / (scale * (ks as f32).sqrt());
@@ -322,7 +335,79 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
             );
         }
     }
+    times(dev, &tiles, (&before, &merge), rnd)?;
     Ok(check_entries(dev, &tiles, rnd)? && ok)
+}
+
+/// The times of two released shapes' rows, those of a step (8 parts a row) and of a prompt's pass (one), by the tiles and by the kernel of a head a block.
+#[cfg(feature = "dev")]
+fn times(
+    dev: &Dev,
+    tiles: &MlaTiles,
+    (before, merge): (&crate::kt::mla_attn, &crate::kt::mla_merge),
+    rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>,
+) -> Result<()> {
+    use crate::dev::Buf;
+    // (the latent's channels and the scores', heads, the window (0: none) and a row's tokens)
+    const SHAPES: [((i32, i32), i32, i32, usize); 2] = [((1_024, 1_088), 64, 513, 2_048), ((512, 576), 128, 0, 2_048)];
+    for (widths, nh, window, tokens) in SHAPES {
+        let (kr, ks) = widths;
+        let latents = rnd(tokens * ks as usize, -1.0, 1.0);
+        let lat = Buf::new(latents.len() * 2)?;
+        lat.write(0, &latents.iter().map(|x| (x.to_bits() >> 16) as u16).collect::<Vec<u16>>())?;
+        for (rows, splits) in [(1usize, 8i32), (16, 8), (512, 1)] {
+            let cells = rows * nh as usize;
+            let (qa, cnt) = (Buf::new(cells * ks as usize * 4)?, Buf::new(rows * 4)?);
+            qa.write(0, &rnd(cells * ks as usize, -1.0, 1.0))?;
+            cnt.write(0, &vec![tokens as i32; rows])?;
+            let (out, part) = (Buf::zeroed(cells * kr as usize * 4)?, Buf::zeroed(cells * splits as usize * (kr as usize + 2) * 4)?);
+            let a = Ask {
+                qa: qa.ptr,
+                lat: (lat.ptr, ks as usize),
+                tab: (0, 0),
+                sel: 0,
+                cnt: cnt.ptr,
+                olat: out.ptr,
+                part: part.ptr,
+                tmax: tokens as i32,
+                rows: rows as i32,
+                heads: nh,
+                widths,
+                scale: 0.1,
+                splits,
+                sinks: 0,
+                window,
+            };
+            // (the median of five times eight launches)
+            let time = |tiled: bool| -> Result<f64> {
+                let mut us = Vec::new();
+                for _ in 0..5 {
+                    dev.sync()?;
+                    let at = std::time::Instant::now();
+                    for _ in 0..8 {
+                        // SAFETY: buffers made here of the sizes the kernels read and write, let go after a synchronize.
+                        unsafe {
+                            if !(tiled && tiles.launch(dev.stream, &a)?) {
+                                let tile = 256i32;
+                                launch!(before, [nh as u32, rows as u32, splits as u32], [256, 1, 1], smem ((ks + 2 * tile) * 4) as u32, dev.stream;
+                                    a.qa, a.lat.0, a.lat.1 as i32, 0u64, 0i64, 0u64, a.cnt, a.olat, a.part, a.tmax, nh, kr, ks, a.scale, splits, tile, 0u64, window)?;
+                            }
+                            if splits > 1 {
+                                launch!(merge, [nh as u32, rows as u32, 1], [256, 1, 1], dev.stream; a.part, a.olat, nh, kr, splits, 0u64)?;
+                            }
+                        }
+                    }
+                    dev.sync()?;
+                    us.push(at.elapsed().as_secs_f64() * 1e6 / 8.0);
+                }
+                us.sort_by(f64::total_cmp);
+                Ok(us[2])
+            };
+            let (now, then) = (time(true)?, time(false)?);
+            println!("time of latents of {kr}, {nh} heads, a window of {window}, {tokens} tokens: {rows} rows in {splits} parts: tiles {now:.0} us, a head a block {then:.0} us");
+        }
+    }
+    Ok(())
 }
 
 /// `check`'s rows over a window of 128 and picked entries (`MlaTiles::entries`): their outputs with the rotary on again, held to the sums in fp64 and beside the three kernels before, whose distance from them
@@ -340,7 +425,7 @@ fn check_entries(dev: &Dev, tiles: &MlaTiles, rnd: &mut dyn FnMut(usize, f32, f3
     const ROWS: [(i32, usize); 5] = [(0, 0), (90, 20), (-1, 0), (700, 150), (2_030, 256)];
     // The distance of a head's values from the exact ones, a share of their size: the rounding of the output to bf16, twice for the rotary's channels, and what the kernels before leave.
     const OFF: f64 = 0.006;
-    if let Some((held, line)) = super::no_room(smem(V4_HEAD as u32), dev.smem_optin()?, class_takes(dev.cc, dev.sms)) {
+    if let Some((held, line)) = super::no_room(V4_SMEM, dev.smem_optin()?, class_takes(dev.cc, dev.sms)) {
         println!("{line} a window and picked entries");
         return Ok(held);
     }
@@ -495,6 +580,7 @@ mod tests {
     #[test]
     fn a_block_over_latents_fits_the_shared_memory_of_the_gpus_that_take_it() {
         // (227 KiB a block on every NVIDIA GPU of 80 GB and more; the kernel asserts the same)
-        assert!(smem(512) < smem(576) && smem(576) <= 227 << 10);
+        assert!(WIDTHS.iter().all(|&w| smem(w) <= 227 << 10) && V4_SMEM == smem(WIDTHS[0]));
+        assert_eq!(WIDTHS.map(|w| heads(w.0)), [32, 32, 16]);
     }
 }
