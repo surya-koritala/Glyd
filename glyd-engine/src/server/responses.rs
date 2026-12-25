@@ -907,6 +907,12 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
             return;
         }
         if api.stream {
+            let mut early = super::afar::at_first(&sh.rt, &out_rx);
+            if let Some(Out::Failed(e, status)) = &early {
+                eprintln!("glyd: a request failed: {e}");
+                tracked.failed(e);
+                return fail(s, cors, *status, e);
+            }
             let more = super::stream_headers(req, prompt_tokens);
             let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{cors}{more}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
             let mut ev = Events { s, seq: 0, done: Vec::new(), cur: None };
@@ -915,7 +921,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
                 && ev.raw("response.in_progress", "response", &ctx.response("in_progress", None, &[], None, None));
             let mut ok = begun;
             while ok {
-                match out_rx.recv_timeout(WAIT_TICK) {
+                match early.take().map_or_else(|| out_rx.recv_timeout(WAIT_TICK), Ok) {
                     Err(RecvTimeoutError::Timeout) => ok = sse_comment(ev.s) && !client_gone(ev.s),
                     Ok(Out::Delta(_, d)) => ok = ev.delta(&d),
                     // (the Responses API has no event for how far the prompt is read: none is asked for here)

@@ -142,7 +142,7 @@ pub enum Left {
 pub fn refuse(job: Job, why: &str) {
     let busy = || Error::of(Kind::Busy, why);
     match job {
-        Job::Seq(sub) => drop(sub.out.send(crate::sched::Ev::End(Err(busy())))),
+        Job::Seq(sub) | Job::Afar(sub, _) => drop(sub.out.send(crate::sched::Ev::End(Err(busy())))),
         Job::Embed(e) => drop(e.out.send(Err(busy()))),
         Job::Look { out, .. } => drop(out.send(Err(busy()))),
         Job::Kv(super::kvfile::KvJob::Save { out, .. }) => drop(out.send(Err(busy()))),
