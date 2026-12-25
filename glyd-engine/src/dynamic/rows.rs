@@ -2301,10 +2301,13 @@ impl Dyn {
     }
 
     /// Passes of as many rows as the engine's few-row products take hold each row's bits from now on, whichever products are the faster ones (`exact_rows_most`): a check's, whose small models have steps of
-    /// `EXACT_ROWS` rows. Before the engine is asked for a step; the rows it holds then.
+    /// `EXACT_ROWS` rows. Before the engine is asked for a scheduler's step (`ModelStep::serve_rows`), which makes the room for them; the rows it holds then.
     #[cfg(feature = "dev")]
-    pub(crate) fn hold_rows(&self) -> usize {
-        *self.exact_most.get_or_init(|| self.skinny.most().max(EXACT_ROWS))
+    pub(crate) fn hold_rows(&mut self) -> usize {
+        // (the load has asked for the model's own number already)
+        let most = self.skinny.most().max(EXACT_ROWS);
+        self.exact_most = most.into();
+        most
     }
 
     /// The most rows of a step with guesses of the draft head (`guess_rows`): of a dense model as many as keep the bits of their own pass on this GPU.

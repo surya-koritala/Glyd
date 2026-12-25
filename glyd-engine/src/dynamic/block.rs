@@ -401,11 +401,11 @@ impl BlockRun {
         Ok(Some(BlockRun { kern: KernBlockDraft::load(dev)?, cand, val, scores, astray: Default::default() }))
     }
 
-    /// The room of a choice among pairs for `rows` guessing rows of the drafter `h`: their candidates, those's logits, and their scores.
+    /// The room of a choice among pairs for `rows` guessing rows of the drafter `h`: their candidates, those's logits, and their scores. None for a drafter that makes no such choice.
     fn room(h: &ModelDesc, rows: usize) -> Result<[Buf; 3]> {
-        let pairs = front(h).and_then(|f| f.3);
-        let of = |n: usize| Buf::zeroed(4 * (if pairs.is_some() { rows * n } else { 0 }).max(1));
-        Ok([of(TOPK)?, of(TOPK)?, of(pairs.map_or(0, |p| p.pick.top))?])
+        let Some(pairs) = front(h).and_then(|f| f.3) else { return Ok([(); 3].map(|()| Buf::none())) };
+        let of = |n: usize| Buf::zeroed(4 * (rows * n).max(1));
+        Ok([of(TOPK)?, of(TOPK)?, of(pairs.pick.top)?])
     }
 
     /// The bytes of that room.
@@ -448,6 +448,18 @@ pub(crate) fn pass_rows(h: &ModelDesc, rows: usize) -> usize {
 }
 
 impl Dyn {
+    /// The blocks of `each` rows in a pass of the drafter that follows several sequences: as many as its rows' slots and positions have room for, and their tables.
+    fn blocks_of_pass(&self, each: usize) -> usize {
+        let tables = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
+        self.follows.as_ref().map_or(0, |f| f.asked.bytes / 12).min(tables).min(self.chunk) / each.max(1)
+    }
+
+    /// The same of this engine's drafter, for a check to say; None beside a head of another form.
+    #[cfg(feature = "dev")]
+    pub(crate) fn blocks_a_pass(&self) -> Option<usize> {
+        front(&self.draft.as_ref()?.p.d).map(|f| self.blocks_of_pass(f.0))
+    }
+
     /// The tokens of the `rows` guessing rows of a pass of the drafter `dr` from its row `at` on, whose logits are its rows' from `out` on: each its candidate of the best score
     /// after the token chosen before it, `last` before the first (`Pairs`), into `Part::tok`.
     ///
@@ -520,10 +532,9 @@ impl Dyn {
         #[cfg(not(feature = "dev"))]
         let astray = false;
         let f = self.follows.as_ref().ok_or_else(|| Error("a step followed by a head with no room for it".into()))?;
-        // (the blocks of a pass: the rows its slots and positions have room for, and their tables)
-        let per = (f.asked.bytes / 12).min(rt.rows).min(self.chunk) / each;
+        let per = self.blocks_of_pass(each);
         if per == 0 {
-            return err(format!("{WHAT}: a block of {each} rows, where a pass holds {}", (f.asked.bytes / 12).min(rt.rows).min(self.chunk)));
+            return err(format!("{WHAT}: a pass without room for a block of {each} rows"));
         }
         f.waited(0);
         // (the rows not kept leave gaps: the runs between them copied one after another)
@@ -549,9 +560,9 @@ impl Dyn {
             let mut blocks: Vec<super::follow::Run> = Vec::new();
             for (j, &(i, k)) in some.iter().enumerate() {
                 let q = &seqs[i];
-                // (a check's planted fault: the context of the sequence of the block after it)
+                // (a check's planted fault: behind the context of the sequence of the block after it, where that one's own block lies, so that no key of a context is written over)
                 let of = if astray { &seqs[asks[(pass * per + j + 1) % asks.len()].0] } else { q };
-                let (slot, at) = (of.slot as usize, q.pos + q.next.len());
+                let (slot, at) = (of.slot as usize, of.pos + of.next.len());
                 let last = *q.next.last().ok_or_else(|| Error(format!("{WHAT}: a block after no token")))?;
                 if k == 0 || first + k > each {
                     return err(format!("{WHAT}: {k} guesses asked of a block of {each} rows"));

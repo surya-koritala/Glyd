@@ -14,7 +14,7 @@ const STEPS: usize = 12;
 /// guesses are to be the same, token for token, at the first place and at the later ones, which go on from the state the pass before left. Then once more with that state taken from a wrong
 /// row (`Dyn::head_astray`): the first guesses are to be the same all the same, and some of the later ones others, or the check could not see such a fault. How many failed.
 ///
-/// A block draft model makes `most` guesses of a sequence's whole block, as many blocks in a pass as it holds: the planted fault has each block read the context of another sequence, which is to show at any
+/// A block draft model makes `most` guesses of a sequence's whole block, as many blocks in a pass as it holds: the planted fault puts each block behind the context of another sequence, which is to show at any
 /// place. It runs twice, once with the passes that the engine takes here and once with passes of more rows, each row's bits still its own (`Dyn::hold_rows`): a small model's hold one block, a release's
 /// several.
 pub(super) fn guesses_as_alone(case: &str, dir: &Path, o: &DynOpts, most: usize) -> Result<usize> {
@@ -89,9 +89,10 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, more: b
     let good = at.iter().all(|n| n[0] > 0 && n[1] == 0 && n[2] == 0) && shows;
     let of = |i: usize| at.iter().map(|n| format!("{} of {}", n[i], n[0])).collect::<Vec<_>>().join(", ");
     println!(
-        "{} {case}: the draft head's guesses for {SEQS} sequences at once over {STEPS} steps of up to {held} rows, at the first place and at each later one: {} others than for each alone, {} when asked again; {} with the {} \
+        "{} {case}: the draft head's guesses for {SEQS} sequences at once over {STEPS} steps of up to {held} rows{}, at the first place and at each later one: {} others than for each alone, {} when asked again; {} with the {} \
          planted, which has to show {}",
         if good { "PASS" } else { "FAIL" },
+        e.blocks_a_pass().map_or(String::new(), |n| format!(", {n} whole blocks in a pass of the head")),
         of(1),
         of(2),
         of(3),
