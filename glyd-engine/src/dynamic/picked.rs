@@ -1,7 +1,7 @@
 //! The sparse attention whose indexer is mean-pooled (`runtime::kinds::IndexForm::Mean`, Qwen3.8-Flash-Next's QSA) on the executor: `Op::IdxMean`, the indexer's queries,
 //! its raw keys and its pools' keys (each pool of 4 tokens the mean of their raw keys, normed and rotated at its first position); `Op::IdxPick` with `IdxKeys::Pools`, every
 //! indexer's pick (kernels/mla.cu `idx_score`, `idx_pick`), unweighted: the best pools' tokens and the open pool's; then the attention kind's preparation (`Op::Attn` with
-//! `picked`) of the queries, and of the keys and values into its ring, and the attention over the picked tokens with the in-query gate (kernels/qwen4x.cu `qx_attn_sel`).
+//! `picked`) of the queries, and of the keys and values into its ring, and the attention over the picked tokens with the in-query gate (src/kern/picks.rs).
 //! The keys and values, the raw keys and the pools' keys are rings (the pools' `Ring::entries` of 4 tokens), paged as every attention's (R4b): each read and written
 //! through the sequence's block table where it has one.
 //!
@@ -30,6 +30,7 @@ use super::attn::{AttnOp, SPLITS};
 use super::{Dyn, IdxKeys, IdxPick, ModelDesc, Op, Part, Slot};
 use crate::dev::Buf;
 use crate::ffi::{err, Error, Result};
+use crate::kern::picks::Ask;
 
 /// The indexer over closed regions (`runtime::kinds::IndexForm::Regions`, Step5's) as `Op::IdxRegions` runs it on the index product's rows in Qr (`row` wide:
 /// `heads` query heads of `dim`, the token's key, its gate, a weight a head, then the zero rows the product is padded with): each query head by the RMS norm at
@@ -911,7 +912,9 @@ impl Dyn {
             _ if decode && n <= self.split_rows => (self.part.ptr, SPLITS),
             _ => (0, 1),
         };
-        k.attn_sel_at(s, q, a.nq * a.d, src, a.stride, (kc, vc, tab, 0), sel, cnt, r.sk, out, a.nq * a.d, a.nq, a.nk, part, splits, n)?;
+        let w = a.nq * a.d;
+        let ask = Ask { q, qs: w, gate: src, gs: a.stride, kc, vc, tab, ts: 0, sel, cnt, tmax: r.sk, out, os: w, nq: a.nq, nk: a.nk, part, splits, rows: n };
+        k.picks.run(s, &ask)?;
         self.mark("attention (the indexer's picks)")
     }
 
@@ -937,8 +940,29 @@ impl Dyn {
             (x.rpos, x.rax) = self.rope3(p);
         }
         self.ka.prep(s, &x, a.nq + a.nk)?;
-        let (out, w, kv) = (p.slot(Slot::Att), a.nq * a.d, (kc, vc, tab, dup * t));
-        k.attn_sel_at(s, x.qo, w, p.slot(a.src), a.stride, kv, r.sel.ptr, r.cnt.ptr, r.sk, out, w, a.nq, a.nk, self.part.ptr, SPLITS, rows)?;
+        let (out, w, gate) = (p.slot(Slot::Att), a.nq * a.d, p.slot(a.src));
+        let (sel, cnt, part) = (r.sel.ptr, r.cnt.ptr, self.part.ptr);
+        let ask = Ask {
+            q: x.qo,
+            qs: w,
+            gate,
+            gs: a.stride,
+            kc,
+            vc,
+            tab,
+            ts: dup * t,
+            sel,
+            cnt,
+            tmax: r.sk,
+            out,
+            os: w,
+            nq: a.nq,
+            nk: a.nk,
+            part,
+            splits: SPLITS,
+            rows,
+        };
+        k.picks.run(s, &ask)?;
         self.mark("attention (the indexer's picks)")
     }
 }
