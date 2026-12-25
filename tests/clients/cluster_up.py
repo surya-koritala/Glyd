@@ -39,11 +39,13 @@ NAMED = "tiny/model" if args.engine else "tiny/model:penguin"
 
 
 def ports():
-    """A base whose ports, from it to 60 past it, nobody listens on."""
-    for base in range(20011 + os.getpid() % 200 * 80, 60000, 80):
+    """A base whose ports nobody listens on, as far as a cluster of so many machines goes past it (a machine's 16 for the rows of its requests are from 100 on). It is
+    below those the system gives to connections that ask for none, which could take one of them at any time."""
+    span = 100 + 16 * args.machines
+    for base in range(20011 + os.getpid() % 40 * 240, 32000, 240):
         held = []
         try:
-            for n in range(60):
+            for n in range(span):
                 s = socket.socket()
                 held.append(s)
                 s.bind(("127.0.0.1", base + n))
