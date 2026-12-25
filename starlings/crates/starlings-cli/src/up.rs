@@ -2385,6 +2385,13 @@ impl SavedJoin {
         let enrolled = SocketAddr::from((first, registry_port()));
         self.coordinators.first().copied().unwrap_or(enrolled)
     }
+    /// Everywhere it is asked for: where the plan says, else where this machine enrolled.
+    fn asked(&self, first: IpAddr) -> Vec<SocketAddr> {
+        match self.coordinators.is_empty() {
+            true => vec![self.coordinator(first)],
+            false => self.coordinators.clone(),
+        }
+    }
     /// The coordinator was found at `at`: it is asked there first, until a plan says more.
     fn found(&mut self, at: SocketAddr) {
         self.coordinators.retain(|a| *a != at);
@@ -4921,10 +4928,7 @@ impl Joined {
     }
     /// The cluster's API on this machine, while it does not coordinate.
     fn door(&self, saved: &SavedJoin) -> Option<Door> {
-        let mut coordinators = saved.coordinators.clone();
-        if coordinators.is_empty() {
-            coordinators.push(saved.coordinator(self.first));
-        }
+        let coordinators = saved.asked(self.first);
         let mine = SocketAddr::from((self.host, coordinator_port(self.index as usize)));
         // (another machine of the cluster on this same host has the API's port)
         let shares = |a: &SocketAddr| a.ip() == self.host && *a != mine;
@@ -5239,8 +5243,7 @@ impl Seeks {
         {
             return Some(Went::Moved(host));
         }
-        let heard = cli(&joined.worker, &["cluster", "status"]);
-        if heard.is_ok_and(|s| s.contains("registry=online")) {
+        if hears(&cli(&joined.worker, &["cluster", "status"])) {
             (self.silent, self.networks) = (None, None);
             return None;
         }
@@ -5255,7 +5258,8 @@ impl Seeks {
         networks.news();
         // (anyone can announce anything: one address is tried in a look, each once a minute, and
         // is taken only where the cluster's coordinator proves its key)
-        let known = |at: &SocketAddr| saved.coordinators.contains(at) || self.tried.contains(at);
+        let asked = saved.asked(joined.first);
+        let known = |at: &SocketAddr| asked.contains(at) || self.tried.contains(at);
         let new = networks.seen().all().map(|(_, c)| c.at).find(|a| !known(a));
         let flooded = networks.flooded();
         if self.cleared.is_none_or(|t| t.elapsed() >= TRIED_AGAIN) {
@@ -5272,9 +5276,39 @@ impl Seeks {
     }
 }
 const TRIED_AGAIN: Duration = Duration::from_secs(60);
+/// Whether a worker whose `status` this is hears its coordinator. One that does not answer (it is
+/// busy, or was stopped for a while) says nothing of the coordinator: the machine is not looking
+/// for another then.
+fn hears(status: &Result<String>) -> bool {
+    !status
+        .as_ref()
+        .is_ok_and(|s| s.contains("registry=offline"))
+}
 
 #[cfg(test)]
 mod tests {
+    /// A worker that does not answer says nothing of the coordinator, and one that asks it where
+    /// it is already has not found it: a machine that was frozen for a while was taken for one
+    /// that lost its coordinator, and its stage started again.
+    #[test]
+    fn a_machine_looks_for_its_coordinator_only_where_it_is_silent_and_elsewhere() {
+        let status = |registry: &str| Ok(format!("STATUS: role=worker registry={registry} x=y"));
+        assert!(super::hears(&status("online")) && super::hears(&status("draining")));
+        assert!(!super::hears(&status("offline")));
+        assert!(super::hears(&Err("no answer".into())));
+        let first: std::net::IpAddr = "10.0.0.4".parse().unwrap();
+        let enrolled = std::net::SocketAddr::from((first, super::registry_port()));
+        let mut saved: super::SavedJoin = serde_json::from_value(serde_json::json!({
+            "range": [1, 2], "index": 1, "machines": 2, "bytes": 1, "limit": 1, "host": "10.0.0.5",
+            "context": 128, "sessions": 1, "drafts": 0,
+            "manifest": starlings_protocol::byte_digest(b"model"),
+        }))
+        .unwrap();
+        assert_eq!(saved.asked(first), [enrolled]);
+        let elsewhere = "10.0.0.9:9741".parse().unwrap();
+        saved.found(elsewhere);
+        assert_eq!(saved.asked(first), [elsewhere]);
+    }
     /// `up` waits for READY, and finds a machine lost, by the list of `cluster nodes`: a line that
     /// comes beside it is no part of that list.
     #[test]
