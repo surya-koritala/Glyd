@@ -2254,19 +2254,16 @@ impl Dyn {
 
     /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `few_rows_most`, but for the tile's passes (`tiles`), which end that at `EXACT_ROWS`.
     pub(crate) fn exact_rows_most(&self) -> usize {
-        if self.tiles() {
-            EXACT_ROWS
-        } else {
-            self.few_rows_most()
-        }
+        self.few_rows().own_bits()
     }
 
     /// The most rows of a pass, all of them rows that decode, in which a row's bits do not turn on how many there are, but for the one change past `EXACT_ROWS` that `tiles` says.
     pub(crate) fn same_rows_most(&self) -> usize {
-        match self.few_rows_most() {
-            n if n > EXACT_ROWS && self.tiles() => crate::skinny::TILE_ROWS,
-            n => n,
-        }
+        self.few_rows().same_bits()
+    }
+
+    fn few_rows(&self) -> FewRows {
+        FewRows { most: self.few_rows_most(), tiles: self.tiles() }
     }
 
     /// The most rows of a pass, all of them rows that decode, that the engine takes as few rows, and so the most of a step with its guesses: `EXACT_ROWS`; or as many as the engine's few-row products take on
@@ -2290,11 +2287,7 @@ impl Dyn {
 
     /// The most rows of a step with guesses of the draft head (`guess_rows`): of a dense model as many as this GPU takes as few.
     pub(super) fn guess_rows_most(&self) -> usize {
-        if self.has_experts() {
-            HEAD_ROWS
-        } else {
-            self.few_rows_most()
-        }
+        self.few_rows().guessed(self.has_experts())
     }
 
     /// Why a decode step of several sequences is a pass a sequence on this engine, in words; None where one pass takes all their rows (`decode_rows`; a group of
@@ -3503,6 +3496,43 @@ pub(crate) const EXACT_ROWS: usize = 16;
 
 /// The most rows of a step whose logits are read (`Dyn::set_head_rows`).
 pub(crate) const HEAD_ROWS: usize = 64;
+
+/// What a pass gives rows that all decode, by the most of them the engine takes as few (`Dyn::few_rows_most`) and by whether the shared tile makes the products of more than `EXACT_ROWS` (`Dyn::tiles`).
+#[derive(Clone, Copy)]
+struct FewRows {
+    most: usize,
+    tiles: bool,
+}
+
+impl FewRows {
+    /// The most rows that each have the bits of their own pass (`Dyn::exact_rows_most`).
+    fn own_bits(self) -> usize {
+        if self.tiles {
+            EXACT_ROWS
+        } else {
+            self.most
+        }
+    }
+
+    /// The most rows whose bits do not turn on how many there are, but for the tile's one change past `EXACT_ROWS` (`Dyn::same_rows_most`).
+    fn same_bits(self) -> usize {
+        if self.tiles && self.most > EXACT_ROWS {
+            crate::skinny::TILE_ROWS
+        } else {
+            self.most
+        }
+    }
+
+    /// The most rows of a step with guesses of the draft head: how many pay is a matter of time, so all that are taken as few, whether each keeps its own pass's bits or not; beside experts as many as have
+    /// their logits read.
+    fn guessed(self, experts: bool) -> usize {
+        if experts {
+            HEAD_ROWS
+        } else {
+            self.most
+        }
+    }
+}
 
 /// The most rows of a step of a model `d` that has guesses of its draft head in it, for its plan: a model with experts takes them in steps of any size, a dense one in passes of few rows, on the GPUs that
 /// take the most rows as few (`Dyn::guess_rows_most` is the engine's own).
@@ -5738,6 +5768,25 @@ mod step_room_tests {
         let places = |users: usize| crate::plan::head_places(users, HEAD_ROWS).min(HEAD_ROWS - users);
         assert_eq!([1, 4, 8, 16, 32].map(|u| guesses(u, true)), [1, 4, 8, 16, 32].map(places));
         assert_eq!([1, 4, 8, 16].map(|u| guesses(u, false)), [3, 12, 8, 0]);
+    }
+
+    /// A model without experts guesses in steps of as many rows as its products take as few: 48 on a GPU where these were measured. Not in steps of the rows that keep their own pass's bits, which are 16
+    /// where the shared tile makes the products of more: every reply would still be right, and most of the guesses of 8 users would never be made.
+    #[test]
+    fn a_step_with_guesses_holds_the_rows_that_are_taken_as_few_not_those_that_keep_their_own_bits() {
+        let rows = |most, tiles| FewRows { most, tiles };
+        let shared = rows(crate::skinny::MOST_ROWS, true);
+        assert_eq!((shared.guessed(false), shared.own_bits(), shared.same_bits()), (48, 16, 64));
+        assert_eq!([4, 8, 16].map(|users| crate::plan::head_places(users, shared.guessed(false))), [12, 24, 36]);
+        // (where every reply is to be the reply alone the tile makes no product, and as many rows keep their own bits)
+        let alone = rows(crate::skinny::MOST_ROWS, false);
+        assert_eq!((alone.guessed(false), alone.own_bits(), alone.same_bits()), (48, 48, 48));
+        // (a GPU, or a model's shapes, whose products take no more than 16 rows as few)
+        for tiles in [false, true] {
+            let r = rows(EXACT_ROWS, tiles);
+            assert_eq!((r.guessed(false), r.own_bits(), r.same_bits()), (16, 16, 16));
+            assert_eq!([r, shared].map(|r| r.guessed(true)), [HEAD_ROWS; 2]);
+        }
     }
 }
 
