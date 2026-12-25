@@ -261,7 +261,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
 }  // namespace dh
 
 #define MANY_ROWS(NAME, EXACT, BITS, ROWS, CL, MOST, SHARED_BYTES) \
-    extern "C" __global__ void __launch_bounds__(dh::Form<EXACT, BITS, ROWS, CL, MOST>::THREADS, 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
+    extern "C" __global__ void __launch_bounds__((dh::Form<EXACT, BITS, ROWS, CL, MOST>::THREADS), 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
         unsigned short* y, int N, int K, int M, float* parts, int* done) { \
         static_assert(dh::Form<EXACT, BITS, ROWS, CL, MOST>::SHARED == SHARED_BYTES && dh::Form<EXACT, BITS, ROWS, CL, MOST>::THREADS == 384, "src/dense_hopper.rs `SHARED`"); \
         dh::many<dh::Form<EXACT, BITS, ROWS, CL, MOST>>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done); \

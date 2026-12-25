@@ -3677,7 +3677,7 @@ impl Dyn {
         let by_many = |s: &(i64, i64, bool)| -> Option<&PackBuf> {
             let k = many.as_ref().filter(|_| !rows::exact() && !block_shapes.contains(s))?;
             let mut of = packed.iter().copied().filter(|p| (p.pack.rows, p.pack.cols, p.pack.is_twelve()) == *s);
-            of.clone().all(|p| k.takes(&p.pack, crate::dense_hopper::FROM)).then(|| of.next()).flatten()
+            of.clone().all(|p| k.reads(&p.pack)).then(|| of.next()).flatten()
         };
         for s in &shapes {
             let taken = by_many(s);
@@ -4413,10 +4413,10 @@ impl Dyn {
     }
 
     /// Whether a product of `m` rows decodes the matrix and multiplies dense (ModelDesc::decoded, where the model has that way: `decodes`), as Qwen3.5's engine;
-    /// not where the product of many rows takes it, which decodes into registers (src/dense_hopper.rs).
+    /// not a matrix that the product of many rows reads: that one decodes into registers, and with too little work for it the packed product is the faster one (src/dense_hopper.rs).
     fn decoded_way(&self, p: &PackBuf, m: usize) -> Result<bool> {
         // (exact replies: never, the dense product's tile is picked by the pass's rows)
-        if (self.blas.is_none() && !self.own) || self.even_sums() || self.many.as_ref().is_some_and(|k| k.takes(&p.pack, m)) {
+        if (self.blas.is_none() && !self.own) || self.even_sums() || self.many.as_ref().is_some_and(|k| k.reads(&p.pack)) {
             return Ok(false);
         }
         Dyn::decodes(&self.lib, self.gpu_code, self.decode_from, p, m)

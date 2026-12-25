@@ -1,8 +1,9 @@
 //! The product of a pass of many rows by a whole matrix on Hopper (kernels/dense_hopper.cu): y [M, N] = x [M, K] W^T for the four-, five- and six-bit block layouts from `FROM` rows on, a prompt's pieces. The library's products
 //! for such a pass decode the matrix into memory first and multiply it dense, or multiply by the tensor cores' older instruction; this one decodes into registers beside Hopper's own.
 //!
-//! The sums are not the older products' bits: each weight is the same bf16, but wgmma adds a row's terms in an order of its own, and where the matrix is cut between the GPU's processors goes by the number of
-//! rows. So a prompt read in other pieces can have other last bits, as with the products before it; `--exact-replies` takes neither (`Dyn::lin_exact`).
+//! The sums are not the older products' bits: each weight is the same bf16, but wgmma adds a row's terms in an order of its own. A row's last bits also depend on its place in the pass and on the
+//! pass's length, for the matrix is cut between the GPU's processors at other columns in one tile of rows than in the next. What the other rows hold changes nothing, and neither does another run.
+//! So a prompt read in other pieces, or behind other rows, can have other last bits; `--exact-replies` takes the products that rule this out (`Dyn::lin_exact`).
 
 use crate::dev::{ArgsOf, Buf, ByArgs, Dev, KernelArgs};
 use crate::device::{CudaDevice, Device};
@@ -12,6 +13,10 @@ use glyd_gpu::pack::{INT4H_TAG, INT4_TAG, INT5_TAG, INT6_TAG};
 
 /// The fewest rows of a pass that takes this product: up to 64 it is a step's.
 pub const FROM: usize = 65;
+
+/// The least work of a product that takes it, in weights by rows: below that the library's packed product is the faster one, since a launch of this one takes some 25 us whatever it multiplies.
+/// Of 304 products measured on an H100 PCIe (21 shapes of 2 to 118 million weights, 65 to 2,048 rows, four layouts) this border gave nine to the slower of the two by more than 5%.
+const LEAST: usize = 1_800_000_000;
 
 /// A block's threads, and the outputs it multiplies (kernels/dense_hopper.cu: `Form`).
 const THREADS: u32 = 384;
@@ -55,6 +60,12 @@ fn tile(rows: usize, cols: usize, m: usize) -> usize {
 /// The tiles of a product by tile `i`: of rows, by the outputs a cluster's blocks multiply.
 fn tiles_of(i: usize, rows: usize, m: usize) -> usize {
     m.div_ceil(TILES[i].rows) * rows.div_ceil(OUTPUTS * TILES[i].cluster as usize)
+}
+
+/// Whether a product of `m` rows has the rows and the work for this one, and no more tiles than there are counts.
+fn enough(rows: usize, cols: usize, m: usize) -> bool {
+    let i = tile(rows, cols, m);
+    m >= FROM && rows * cols * m >= LEAST && tiles_of(i, rows, m) * TILES[i].cluster as usize <= COUNTS
 }
 
 /// The clusters of a launch: as many as run at once, each with eight stages or more where the matrix has so many (a block with no stage at all would leave a tile's count open).
@@ -111,13 +122,15 @@ impl DenseHopper {
         TILES.iter().zip(self.blocks).map(|(t, b)| b as usize * 2 * t.rows * OUTPUTS * 4).max().unwrap_or(0)
     }
 
-    /// Whether a product of `m` rows by `w` is this one: a layout it reads, columns and rows in whole blocks of 64.
+    /// Whether the kernels read `w`: a layout of theirs, columns and rows in whole blocks of 64. A pass of more than 64 rows by such a matrix is this product's or, where there is too little work for
+    /// it, the library's packed one, never the dense product of the matrix unpacked first: that was the slower way at every count below some 384 rows where both were measured.
+    pub fn reads(&self, w: &Pack) -> bool {
+        layout(w).is_some() && (w.rows as usize).is_multiple_of(64) && (w.cols as usize).is_multiple_of(64)
+    }
+
+    /// Whether a product of `m` rows by `w` is this one.
     pub fn takes(&self, w: &Pack, m: usize) -> bool {
-        let (rows, cols) = (w.rows as usize, w.cols as usize);
-        m >= FROM && layout(w).is_some() && rows.is_multiple_of(64) && cols.is_multiple_of(64) && {
-            let i = tile(rows, cols, m);
-            tiles_of(i, rows, m) * TILES[i].cluster as usize <= COUNTS
-        }
+        self.reads(w) && enough(w.rows as usize, w.cols as usize, m)
     }
 
     /// y [m, rows] bf16 = x [m, cols] bf16 by `w`, which `takes` said yes to, in the library products' own workspace `ws` and counts `done`.
@@ -156,6 +169,16 @@ mod tests {
             [128, 128, 160, 160, 176, 128, 160, 160, 176, 176, 160, 176, 176, 176, 176]
         );
         assert_eq!(TILES[tile(3840, 4096, 1024)].rows, 128);
+    }
+
+    /// A small matrix takes this product from the row count on at which a launch's fixed cost is worth it, a large one from the first; up to 64 rows none does.
+    #[test]
+    fn a_product_of_little_work_stays_packed() {
+        let from = |rows, cols| (1..=4096).find(|&m| enough(rows, cols, m));
+        assert_eq!(
+            [from(30720, 3840), from(8192, 3840), from(3840, 4096), from(2688, 4096), from(512, 4096)],
+            [Some(65), Some(65), Some(115), Some(164), Some(859)]
+        );
     }
 
     /// Every cluster has a stage, and a tile's count its place, at any size the engine meets.
