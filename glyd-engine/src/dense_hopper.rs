@@ -128,6 +128,11 @@ impl DenseHopper {
         layout(w).is_some() && (w.rows as usize).is_multiple_of(64) && (w.cols as usize).is_multiple_of(64)
     }
 
+    /// The rows of the tile a product of `m` rows by `w` is made of: a row's bits are the same at every place of one tile, and may be others in the next.
+    pub fn tile_rows(&self, w: &Pack, m: usize) -> usize {
+        TILES[tile(w.rows as usize, w.cols as usize, m)].rows
+    }
+
     /// Whether a product of `m` rows by `w` is this one.
     pub fn takes(&self, w: &Pack, m: usize) -> bool {
         self.reads(w) && enough(w.rows as usize, w.cols as usize, m)

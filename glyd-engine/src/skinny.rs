@@ -1023,7 +1023,7 @@ mod bench {
             // --prefill M,M,...: the library's product for a prompt chunk of M rows on each shape (TFLOPS against the card's 104 of bf16 with fp32 sums), and on a whole Hopper GPU the engine's own
             // for such a chunk (src/dense_hopper.rs) beside it: its values held to the library's and to the exact product, then its time
             let many = crate::dense_hopper::DenseHopper::load(&dev)?;
-            let (mut held, mut bad) = (0, 0);
+            let (mut held, mut shorter, mut bad) = (0, 0, 0);
             // (two roundings to bf16 of nearly the same sum: a tenth of this)
             const APART: f64 = 0.01;
             let mlist: Vec<usize> =
@@ -1080,15 +1080,30 @@ mod bench {
                         }
                         let own = t.stop(dev.stream)? as f64 * 1e3 / reps as f64;
                         let again = vals(&dev, &y, m * rows)? == mine;
+                        // (what a row's bits may turn on: the same pass without its last row gives every other row the same bits, and without its first, each row one place earlier, all but those
+                        // that come to lie in the tile before; both where the shorter pass is as many of the same tiles)
+                        let (tile, less) = (many.tile_rows(&d.pack, m), m - 1);
+                        let (mut placed, mut moved) = (0, 0);
+                        if many.takes(&d.pack, less) && many.tile_rows(&d.pack, less) == tile && less.div_ceil(tile) == m.div_ceil(tile) {
+                            shorter += 1;
+                            for from in [0, 1] {
+                                // SAFETY: as above, a row fewer of the same buffers.
+                                unsafe { many.run(dev.stream, &d.pack, x.ptr + (from * cols * 2) as u64, y.ptr, less, &ws, &done)? };
+                                let part = vals(&dev, &y, less * rows)?;
+                                let other = (0..less).filter(|i| part[i * rows..][..rows] != mine[(i + from) * rows..][..rows]);
+                                let (edge, wrong): (Vec<usize>, Vec<usize>) = other.partition(|i| from == 1 && (i + 1) % tile == 0);
+                                (placed, moved) = (placed + wrong.len(), moved + edge.len());
+                            }
+                        }
                         held += 1;
                         // (a fault put in by hand, the last row's first eight outputs in place of its last eight: the check must see it)
                         let (last, end) = (mine[(m - 1) * rows..][..8].to_vec(), mine.len() - 8);
                         mine[end..].copy_from_slice(&last);
                         let seen = apart(&mine, &theirs, rows) > APART;
-                        let ok = again && seen && far.0 <= far.1 * 1.02 && off <= APART;
+                        let ok = again && placed == 0 && seen && far.0 <= far.1 * 1.02 && off <= APART;
                         bad += usize::from(!ok);
                         println!(
-                            " | {own:>9.1} us, x {:.2} {} errors {:.4e} and the library's {:.4e}, apart by {:.1e} at most, {} again, a planted fault {}",
+                            " | {own:>9.1} us, x {:.2} {} errors {:.4e} and the library's {:.4e}, apart by {:.1e} at most, {} again, {moved} rows of other bits past a tile's edge and {placed} elsewhere, a planted fault {}",
                             us / own,
                             if ok { "ok  " } else { "FAIL" },
                             far.0,
@@ -1101,8 +1116,12 @@ mod bench {
                 }
             }
             if many.is_some() {
-                println!("{} the product of many rows: {held} compared, {bad} wrong", if bad == 0 && held > 0 { "ok  " } else { "FAIL" });
-                if bad > 0 || held == 0 {
+                let ok = bad == 0 && held > 0 && shorter > 0;
+                println!(
+                    "{} the product of many rows: {held} compared, {shorter} of them with two passes a row shorter, {bad} wrong",
+                    if ok { "ok  " } else { "FAIL" }
+                );
+                if !ok {
                     return err("the product of many rows is wrong, or none was compared");
                 }
             }
