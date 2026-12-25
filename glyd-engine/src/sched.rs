@@ -6408,10 +6408,15 @@ impl<B: ModelStep> Sched<B> {
         // (and beside a draft head it makes them where a prompt is read in it too: a guess is checked by what it was drawn from where the draw is made)
         let own =
             self.forced.is_none() && self.rows.is_none() && self.be.draws_rows() && (self.heads > 0 || self.overlap && plan.rows.iter().all(|r| r.run == 0));
+        // (with none in flight a step beside a draft head chooses for every request whose next row is the model's own as it is, if not every row after it: `Sampler::chosen_by_the_step`. The next step
+        // then waits for its tokens)
+        let now = self.heads > 0 && self.flight.is_none();
         let on_device = sampled.iter().all(|&i| {
             let s = &self.active[i];
-            (s.greedy || (own && s.sampler.drawn_by_the_step() && s.replay.is_empty())) && !reads_lp(s)
+            let stands = s.sampler.drawn_by_the_step() || now && s.sampler.chosen_by_the_step();
+            (s.greedy || (own && stands && s.replay.is_empty())) && !reads_lp(s)
         });
+        let ahead_of = on_device && sampled.iter().all(|&i| self.active[i].greedy || self.active[i].sampler.drawn_by_the_step());
         let drawn = on_device && sampled.iter().any(|&i| !self.active[i].greedy);
         if drawn {
             // (its rows in the step stand one after another)
@@ -6419,7 +6424,8 @@ impl<B: ModelStep> Sched<B> {
             let draws = sampled.iter().map(|&i| {
                 before = (i, if before.0 == i { before.1 + 1 } else { 0 });
                 let s = &self.active[i];
-                (!s.greedy).then(|| s.sampler.step_draw(self.flight.as_ref().is_some_and(|f| f.of(s.id).1.is_some()) as usize + before.1))
+                (!s.greedy && s.reply.params.temperature > 0.0)
+                    .then(|| s.sampler.step_draw(self.flight.as_ref().is_some_and(|f| f.of(s.id).1.is_some()) as usize + before.1))
             });
             let draws = draws.collect();
             self.be.draw_rows(draws);
@@ -6505,7 +6511,7 @@ impl<B: ModelStep> Sched<B> {
         }
         let l = self.be.launch(&rows, &jobs)?;
         drop((rows, jobs));
-        Ok(Flight { l, rows: plan.rows, picks, used: plan.used, kv, t, t0, on_device, drawn, how })
+        Ok(Flight { l, rows: plan.rows, picks, used: plan.used, kv, t, t0, on_device: ahead_of, drawn, how })
     }
 
     /// A launched step's samples (`ModelStep::finish`) taken: each decode row's token chosen and sent, each prompt chunk's tokens counted (a prompt's first token at its last), and the sequences
@@ -6588,6 +6594,8 @@ impl<B: ModelStep> Sched<B> {
             // (the row's token, then its drafts up to the first the model would not have chosen: each row's sample is chosen as a step's is, seed for seed, and
             // the next row stands only where it is the token that row was run with. The tokens the cache holds are counted one more before each, as a step's are)
             let (base, mut kept) = (self.active[i].done, 0);
+            // (the guesses that a token of the model was held to: a round broken off with those before kept says nothing of the ones behind)
+            let mut asked = r.run;
             // (of the guess that ran and of the one that did not: whether the tokens so far are its own, how many of it a token of the model stands beside, and how many are that token)
             let guesses = [Some(&r.guess), r.other.as_ref()];
             let mut held = [(true, 0, 0); 2];
@@ -6612,11 +6620,16 @@ impl<B: ModelStep> Sched<B> {
                     ended.push((r.id, fin));
                     break;
                 }
+                // (nor do the step's own choices stand behind a token that changes the rows after it, as where it opens a call)
                 if !same {
                     break;
                 }
+                if f.drawn && !self.active[i].greedy && self.active[i].sampler.changes() {
+                    asked = kept;
+                    break;
+                }
             }
-            self.active[i].starts.saw(r.run, kept);
+            self.active[i].starts.saw(asked, kept);
             // (a reply that ended among its guesses says nothing of those after its end)
             let goes_on = ended.last().is_none_or(|e| e.0 != r.id);
             for (g, (_, seen, right)) in guesses.into_iter().zip(held).filter_map(|(g, h)| Some((g.filter(|g| goes_on && !g.sure.is_empty())?, h))) {
@@ -6638,8 +6651,8 @@ impl<B: ModelStep> Sched<B> {
                         *c += v as u64;
                     }
                 } else if self.heads > 0 && r.guess.sure.is_empty() && goes_on {
-                    self.active[i].kept.saw(r.run, kept, crate::draft::Kept::OWN);
-                    self.heads_kept.saw(r.run, kept, crate::draft::Kept::ALL);
+                    self.active[i].kept.saw(asked, kept, crate::draft::Kept::OWN);
+                    self.heads_kept.saw(asked, kept, crate::draft::Kept::ALL);
                 }
             }
         }
@@ -8575,6 +8588,35 @@ pub(crate) mod tests {
         assert_eq!((&plain.0, &plain.0), (&drawn.0, &off.0));
         assert!(drawn.2 > 300 && drawn.1 == 1.0, "{} guesses drawn, {} of those that ran kept", drawn.2, drawn.1);
         assert!(off.1 < 0.8, "{} of the guesses drawn with another token's number kept", off.1);
+    }
+
+    /// A request with words it may not say has its tokens from the steps beside a draft head, up to a token that begins one of them: what is behind that is chosen without the word's end, as with no guesses,
+    /// where the step's own choice may be that end.
+    #[test]
+    fn a_token_that_changes_the_rows_after_it_ends_a_steps_choices() {
+        let served = |head: usize, words: &[Vec<Vec<u32>>]| {
+            let mut f = riding(4, 1024, 64, 32);
+            (f.head, f.own_draws, f.head_knows) = (head, true, true);
+            let mut s = Sched::new(f, 4);
+            s.heads_most((head > 0).then_some(head));
+            let params = |k: usize| Params {
+                temperature: 5.0,
+                top_k: 2,
+                seed: 70 + k as u64,
+                bad_words: words.get(k).cloned().unwrap_or_default(),
+                ..Params::default()
+            };
+            let rx: Vec<_> = (0..4).map(|k| add_reply(&mut s, prompt(k as u32 + 3, 9 + 5 * k), Reply { params: params(k), ..reply(150) })).collect();
+            run(&mut s);
+            (rx.iter().map(collect).map(|r| r.0).collect::<Vec<_>>(), s.be.made_draws, s.stats.drafts[2])
+        };
+        // (each reply's own pairs of tokens are what it may not say)
+        let free = served(0, &[]).0;
+        let words: Vec<Vec<Vec<u32>>> = free.iter().map(|r| (9..140).step_by(17).map(|at| r[at..at + 2].to_vec()).collect()).collect();
+        let (plain, headed) = (served(0, &words), served(3, &words));
+        assert!(plain.0.iter().zip(&free).all(|(a, b)| a != b), "no word was in the way");
+        assert_eq!(plain.0, headed.0);
+        assert!(headed.1 > 150 && headed.2 > 60, "{} tokens drawn by the steps, {} guesses kept", headed.1, headed.2);
     }
 
     /// The guesses for a reply that no seed was named for are checked by what each was drawn from, wherever the step draws: of a head whose rows are the model's own every one of them is then kept, with

@@ -290,7 +290,7 @@ impl Dyn {
     }
 
     /// The tokens of a round of one sequence whose pass over `seq` (the last token, then the guesses) has run, for a reply whose guesses are checked by what they were drawn from (`Sampler::by_ratio`):
-    /// those of its rows up to the first one that is not the guess there, and how many guesses were kept. None: the reply is not one of those, or nothing was kept of its guesses.
+    /// those of its rows up to the first one that is not the guess there, and how many guesses stand before the last of them. None: the reply is not one of those, or nothing was kept of its guesses.
     pub(super) fn round_tokens(&mut self, seq: &[u32], sampler: Option<&mut Sampler>) -> Result<Option<(Vec<u32>, usize)>> {
         let (n, v) = (seq.len(), self.big.d.vocab);
         let Some(x) = &mut self.drawn else { return Ok(None) };
@@ -325,8 +325,17 @@ impl Dyn {
         self.big.tok.read(0, &mut tokens)?;
         let made: Vec<u32> = tokens.into_iter().map(|t| t as u32).collect();
         let kept = seq[1..].iter().zip(&made).take_while(|(d, t)| d == t).count();
-        made[..=kept].iter().for_each(|&t| sampler.took(t));
-        Ok(Some((made[..=kept].to_vec(), kept)))
+        // (a token after which the rows are others than the model's own, as where it opens a call, is the round's last: those behind it were chosen without that)
+        let mut out = Vec::with_capacity(kept + 1);
+        for &t in &made[..=kept] {
+            sampler.took(t);
+            out.push(t);
+            if sampler.changes() {
+                break;
+            }
+        }
+        let kept = out.len() - 1;
+        Ok(Some((out, kept)))
     }
 
     /// The asks of the guesses `at` of a pass copied to the GPU, behind what is queued. None where none of them is drawn.

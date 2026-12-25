@@ -1481,6 +1481,13 @@ impl Sampler {
         self.step_draws
     }
 
+    /// Whether a step can choose this request's next token itself as the request stands now: from the model's row as it is, and by that row alone. So can it for a request with tools while no call is open,
+    /// for one whose grammar holds from the end of the thinking on, or with words it may not say, until the tokens so far begin one. Each of its tokens may change that: who takes several of a step's looks
+    /// again behind each (`changes`), and a step is launched ahead of one only where none can (`drawn_by_the_step`).
+    pub fn chosen_by_the_step(&self) -> bool {
+        !self.host && !self.changes() && self.p.thinking.as_ref().is_none_or(|t| t.budget.is_none())
+    }
+
     /// The draw for a step to make, `ahead` draws after the next one (a step in flight has those): the generator is left where it is, and goes on as each token is taken
     /// (`took`), so that a draw whose token is not taken is made again as it was.
     pub fn step_draw(&self, ahead: usize) -> Draw {
@@ -1507,7 +1514,11 @@ impl Sampler {
     /// without. Where a step cannot check a guess so, it is kept where it is the token the row's own draw gives, which the guess was drawn to meet (`guess_draws`), for the one reply as for the other.
     /// GLYD_ENGINE_GUESS_RATIO=0 in a development build: that for every reply.
     pub fn by_ratio(&self) -> bool {
-        self.step_draws && self.p.any_seed && crate::dynamic::guesses_drawn() && crate::tune!("GLYD_ENGINE_GUESS_RATIO").as_deref() != Some("0")
+        self.p.any_seed
+            && self.p.temperature > 0.0
+            && self.chosen_by_the_step()
+            && crate::dynamic::guesses_drawn()
+            && crate::tune!("GLYD_ENGINE_GUESS_RATIO").as_deref() != Some("0")
     }
 
     /// A number (53 bits) that no draw of the reply takes, each time another: what decides over a guess, and draws the token in its place (`Checked`).
@@ -1516,12 +1527,17 @@ impl Sampler {
     }
 
     /// What a drafter's guesses at `n` of this request's next tokens are drawn with (`GuessDraws`), the first of them the token at `from`, which the draw `ahead` draws after the next one chooses. None
-    /// for a request whose tokens a step does not draw by itself (`Params::drawn_by_the_step`): its guesses are the drafter's likeliest tokens.
+    /// for a request whose next token no step draws by itself (`chosen_by_the_step`): its guesses are the drafter's likeliest tokens.
     pub fn guess_draws(&self, from: usize, ahead: usize, n: usize) -> Option<GuessDraws> {
         let draw = Draw { point: 0, ..self.step_draw(0) };
         let mut rng = Rng(self.rng.0);
         (0..ahead).for_each(|_| _ = rng.u64());
-        self.step_draws.then(|| GuessDraws { draw, ratio: self.by_ratio(), from, points: (0..n).map(|_| rng.u64() >> 11).collect() })
+        (self.p.temperature > 0.0 && self.chosen_by_the_step()).then(|| GuessDraws {
+            draw,
+            ratio: self.by_ratio(),
+            from,
+            points: (0..n).map(|_| rng.u64() >> 11).collect(),
+        })
     }
 
     /// The token a step drew for this request (`step_draw`), held by the answer as one drawn here is.
@@ -2363,6 +2379,24 @@ mod tests {
         assert!(coins.iter().enumerate().all(|(i, x)| !own.contains(x) && !coins[..i].contains(x)));
         assert_eq!(any.guess_draws(9, 0, 4).map(|g| (g.ratio, g.points)), Some((true, own)));
         assert_eq!(changed.guess_draws(9, 0, 4), None);
+    }
+
+    /// A step chooses the tokens of a request with words it may not say until its tokens begin one of them, and again after; its guesses are drawn for just as long. One whose rows are always changed has none
+    /// of that, nor has one drawn on the host.
+    #[test]
+    fn a_step_chooses_until_a_token_changes_the_rows_after_it() {
+        let of = |p: Params| Sampler::new(Params { temperature: 1.0, any_seed: true, ..p }, &[]);
+        let mut s = of(Params { bad_words: vec![vec![5, 6], vec![8, 9, 10]], ..Params::default() });
+        assert!(!s.drawn_by_the_step());
+        for (tok, stands) in [(1, true), (5, false), (5, false), (7, true), (8, true), (9, false), (6, true), (10, true)] {
+            s.took(tok);
+            assert_eq!((s.chosen_by_the_step(), s.by_ratio(), s.guess_draws(0, 0, 1).is_some()), (stands, stands, stands), "after {tok}");
+        }
+        for p in [Params { repetition_penalty: 1.1, ..Params::default() }, Params { typical_p: 0.5, ..Params::default() }] {
+            let s = of(p);
+            assert!(!s.chosen_by_the_step() && !s.by_ratio() && s.guess_draws(0, 0, 1).is_none());
+        }
+        assert!(of(Params::default()).chosen_by_the_step());
     }
 
     /// A weight is exp(q) to within its float's rounding (4e-7 of it) and a unit of 2^-40 of the largest's, at the floats from -32 to 0 (every 61st, each k's boundaries on the
