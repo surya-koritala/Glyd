@@ -438,7 +438,39 @@ impl Dyn {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Op;
+    use super::super::{Op, EXACT_ROWS, VERIFY_ROWS};
+
+    /// A release's model by the dense lowering, from its config and nothing else.
+    fn lowered(name: &str) -> (crate::runtime::describe::Described, super::ModelDesc) {
+        let at = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/headers/{name}.json"));
+        let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(at).unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
+        let d = super::super::lower::dense(&kinds, Vec::new(), 1 << 17).unwrap();
+        (kinds, d)
+    }
+
+    /// A drafter's block of 16 is checked in one pass of 16 rows beside attentions and plain feed-forwards; beside experts, whose kernels for few rows take
+    /// eight, in passes of 8. What a plan keeps for it holds its matrices at the level, and more for longer passes.
+    #[test]
+    fn a_block_is_checked_in_one_pass_and_planned_for() {
+        let (kinds, big) = lowered("Muse-Glimmer-30B");
+        let c = crate::runtime::config::ModelConfig::from_value(&crate::runtime::drafter::assistant_config()).unwrap();
+        let target = crate::runtime::drafter::Target { hidden: big.hidden, vocab: kinds.desc.vocab, layers: big.layers.len() };
+        let h = super::lower(&crate::runtime::drafter::describe_drafter(&c, target, None).unwrap(), &big).unwrap();
+        assert_eq!((super::checked_rows(&big, &h), EXACT_ROWS), (16, 16));
+        let experts = lowered("Mellum2.1-12B-A2.5B-Instruct").1;
+        assert!(experts.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_))));
+        assert_eq!((super::checked_rows(&experts, &h), VERIFY_ROWS), (8, 8));
+        // (a head of another form)
+        assert_eq!(super::checked_rows(&big, &big), 8);
+        // (the release's file: 5,111,970,304 bytes of 16-bit weights)
+        let at = |chunk: usize, bits: f64| super::planned(&h, 32_768, chunk, bits);
+        let (four, sixteen) = (5_111_970_304 * 453 / 1600, 5_111_970_304);
+        assert!((four..four + (1 << 30)).contains(&at(2048, 4.53)), "{}", at(2048, 4.53));
+        assert!(at(2048, 16.0) - at(2048, 4.53) > (sixteen - four) * 99 / 100);
+        assert!(at(2048, 4.53) > at(512, 4.53));
+        assert_eq!(super::planned(&big, 32_768, 2048, 4.53), 0);
+    }
 
     /// Every release's config the dense lowering takes, a tap after each of its layers: the residual there holds what the layer's two blocks and all before
     /// them wrote, whether the layer adds its last output itself or leaves it to the next one's first operation, and nothing of a later block.

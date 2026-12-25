@@ -342,6 +342,20 @@ fn other_name(n: &str) -> Option<String> {
         .or_else(|| n.strip_prefix("layers.0.").map(|r| format!("midlayer.{r}")))
 }
 
+/// The config of a released DFlash drafter of a type of its own.
+#[cfg(test)]
+pub(crate) fn assistant_config() -> Value {
+    let sliding = vec!["sliding_attention"; 5];
+    serde_json::json!({
+        "architectures": ["MuseGlimmerAssistantModel"], "attention_dropout": 0, "block_size": 16, "bos_token_id": 200000, "dtype": "bfloat16",
+        "eos_token_id": 200001, "head_dim": 128, "hidden_act": "silu", "hidden_size": 6656, "intermediate_size": 19968, "layer_types": sliding,
+        "mask_token_id": 201818, "max_position_embeddings": 131072, "model_type": "muse_glimmer_assistant", "num_attention_heads": 32,
+        "num_hidden_layers": 5, "num_key_value_heads": 8, "pad_token_id": 200018, "rms_norm_eps": 1e-05,
+        "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "sliding_window": 2048, "target_layer_ids": [1, 13, 25, 37, 49],
+        "transformers_version": "5.15.0.dev0",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,18 +556,14 @@ mod tests {
     /// DFlash2 drafter's above, without the convolutions and the choice among pairs.
     #[test]
     fn a_released_drafter_of_its_own_type_describes() {
-        let sliding = vec!["sliding_attention"; 5];
-        let c = json!({
-            "architectures": ["MuseGlimmerAssistantModel"], "attention_dropout": 0, "block_size": 16, "bos_token_id": 200000, "dtype": "bfloat16",
-            "eos_token_id": 200001, "head_dim": 128, "hidden_act": "silu", "hidden_size": 6656, "intermediate_size": 19968, "layer_types": sliding,
-            "mask_token_id": 201818, "max_position_embeddings": 131072, "model_type": "muse_glimmer_assistant", "num_attention_heads": 32,
-            "num_hidden_layers": 5, "num_key_value_heads": 8, "pad_token_id": 200018, "rms_norm_eps": 1e-05,
-            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "sliding_window": 2048, "target_layer_ids": [1, 13, 25, 37, 49],
-            "transformers_version": "5.15.0.dev0",
-        });
+        let c = super::assistant_config();
         let d = described(&c, target(6656, 202048, 52)).unwrap_or_else(|e| panic!("{}", e.msg));
         let (s, f) = (d.form(), d.form().flash.as_ref().unwrap());
         assert_eq!((s.block, s.guesses(), s.noise, s.targets.clone(), s.after, d.vocab), (16, 15, 201818, vec![1, 13, 25, 37, 49], true, 202048));
+        // (what a run asks a round for: the block's guesses, one more where its first row guesses too)
+        let guesses = |c: &Value| guesses_of(&ModelConfig::from_value(c).unwrap());
+        assert_eq!((guesses(&c), guesses(&edited(&c, json!({"sample_from_anchor": true})))), (Some(15), Some(16)));
+        assert_eq!(guesses(&edited(&c, json!({"block_size": null, "dflash_config": {"block_size": 8}}))), Some(7));
         assert_eq!((f.conv, f.pairs, f.causal.len(), f.fill), (None, None, 0, true));
         for b in d.head.blocks.iter().step_by(2) {
             let Body::Mixer(Mixer::Attention(a)) = &b.body else { panic!("{:?}", b.body) };
