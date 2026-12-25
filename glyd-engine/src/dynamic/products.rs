@@ -80,6 +80,16 @@ fn counts_of(m: usize) -> (usize, usize) {
 }
 
 impl Products {
+    /// Whether the products of `layer` are asked for.
+    pub(super) fn asks(&self, layer: usize) -> bool {
+        self.with(|a| a.as_ref().is_some_and(|a| a.layers.contains(&layer)))
+    }
+
+    /// A product of a layer asked for that is not looked at, by name.
+    pub(super) fn leave(&self, name: String) {
+        self.with(|a| a.iter_mut().for_each(|a| a.left.push(name.clone())));
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut Option<Asked>) -> R) -> R {
         f(&mut self.asked.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -133,11 +143,11 @@ impl Dyn {
         let name = mat.and_then(|k| self.big.d.mats[k].members.iter().find(|n| layer_of(n).is_some()).cloned());
         let (Some(mat), Some(name)) = (mat, name) else { return self.lin_as(w, x, m, y) };
         let layer = layer_of(&name);
-        if !self.products.with(|a| a.as_ref().is_some_and(|a| a.layers.iter().any(|&l| Some(l) == layer))) {
+        if !layer.is_some_and(|l| self.products.asks(l)) {
             return self.lin_as(w, x, m, y);
         }
         // SAFETY: as the caller's.
-        self.hold(w, (mat, name), (x, m, y), false, &|| unsafe { self.lin_as(w, x, m, y) })
+        self.hold_own(w, (mat, name), (x, m, y), false, &|| unsafe { self.lin_as(w, x, m, y) })
     }
 
     /// `lin_wide_as`, held where `products` asks for the LM head and `w` is the model's own.
@@ -150,7 +160,7 @@ impl Dyn {
             return self.lin_wide_as(w, x, m, y);
         }
         // SAFETY: as the caller's.
-        self.hold(w, (lm, self.head_name()), (x, m, y), true, &|| unsafe { self.lin_wide_as(w, x, m, y) })
+        self.hold_own(w, (lm, self.head_name()), (x, m, y), true, &|| unsafe { self.lin_wide_as(w, x, m, y) })
     }
 
     /// The name of the LM head's matrix, its first tensor's.
@@ -158,21 +168,35 @@ impl Dyn {
         self.big.d.mats[self.big.d.lm].members.first().cloned().unwrap_or_default()
     }
 
-    /// The product `run` of `m` rows at `x` by `w`, matrix `mat` of the model, into `y`: on each kind of inputs asked for, and what it gave each time kept. `head`: y is of floats.
+    /// `hold` of one of the model's own matrices, where it is whole on this GPU and its rows can be read back; else its name is kept among those not looked at.
     ///
     /// # Safety
-    /// As `lin`: x [m, cols] and y [m, rows] are live device memory, and `run` reads the one and writes the other.
-    unsafe fn hold(&self, w: &Mat, (mat, name): (usize, String), (x, m, y): (u64, usize, u64), head: bool, run: &dyn Fn() -> Result<()>) -> Result<()> {
+    /// As `lin`.
+    unsafe fn hold_own(&self, w: &Mat, at: (usize, String), xmy: (u64, usize, u64), head: bool, run: &dyn Fn() -> Result<()>) -> Result<()> {
         let whole = match w {
             Mat::Packed(p) => p.tp_rows == 0,
             Mat::Dense(..) => true,
             Mat::F8(_) | Mat::Hb(_) => false,
         };
         if !whole {
-            self.products.with(|a| a.as_mut().expect("on").left.push(name));
+            self.products.leave(at.1);
             return run();
         }
-        let (rows, cols) = w.whole_shape();
+        self.hold(at, w.whole_shape(), xmy, head, run)
+    }
+
+    /// The product `run` of `m` rows, y [m, rows] = x [m, cols] by matrix `mat`, made on every kind of inputs asked for, and what it gave each time held. `head`: y is of floats.
+    ///
+    /// # Safety
+    /// As `lin`: x and y are live device memory, and `run` reads the one and writes the other.
+    pub(super) unsafe fn hold(
+        &self,
+        (mat, name): (usize, String),
+        (rows, cols): (usize, usize),
+        (x, m, y): (u64, usize, u64),
+        head: bool,
+        run: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         self.dev.sync()?;
         let zeros = self.products.with(|a| if a.as_ref().is_some_and(|a| a.zeros) { &ZEROS[..] } else { &ZEROS[2..] });
         let mut own = vec![0; m * cols];
@@ -224,21 +248,25 @@ impl Dyn {
         ran
     }
 
-    /// Rows `at` to `at + n` of matrix `mat` of the model as they stand for its weights (bf16), read back by way of `room` (n rows of it).
+    /// Rows `at` to `at + n` of matrix `mat` of the model (past its own, a shared expert's: `Dyn::shared_mat`) as they stand for its weights (bf16), read back by way of `room` (n rows of it).
     pub(crate) fn weights_of(&self, mat: usize, at: usize, n: usize, room: &crate::dev::Buf) -> Result<Vec<u16>> {
-        let w = self.big.mats.get(mat).ok_or_else(|| Error(format!("no matrix {mat}")))?;
-        let cols = w.whole_shape().1;
+        let w = match self.big.mats.get(mat) {
+            Some(Mat::Packed(p)) => Ok(p),
+            Some(w) => Err(w),
+            None => Ok(self.shared_mat(mat).ok_or_else(|| Error(format!("no matrix {mat}")))?),
+        };
+        let cols = w.as_ref().map_or_else(|w| w.whole_shape().1, |p| p.pack.cols as usize);
         let mut out = vec![0u16; n * cols];
         // SAFETY: rows of the matrix, which the model holds; `room` takes them, and the stream is waited for before it is read.
         unsafe {
             match w {
-                Mat::Packed(p) => {
+                Ok(p) => {
                     self.lib.unpack(&p.pack, at as i64, n as i64, room.ptr, self.dev.stream)?;
                     self.dev.sync()?;
                     crate::dev::read_dev(room.ptr, &mut out)?;
                 }
-                Mat::Dense(b, ..) => crate::dev::read_dev(b.ptr + (at * cols * 2) as u64, &mut out)?,
-                Mat::F8(_) | Mat::Hb(_) => return err(format!("matrix {mat}: its rows are not unpacked")),
+                Err(Mat::Dense(b, ..)) => crate::dev::read_dev(b.ptr + (at * cols * 2) as u64, &mut out)?,
+                Err(_) => return err(format!("matrix {mat}: its rows are not unpacked")),
             }
         }
         Ok(out)

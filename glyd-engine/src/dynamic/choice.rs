@@ -177,6 +177,21 @@ mod tests {
         }
     }
 
+    /// A shared expert's two matrices, which the engine asks for as it does for its own (src/dynamic/shared.rs): a step's rows by Hopper's step products, a prompt's by its product of many rows from the work that
+    /// is worth a launch, and one too small for them by the library's as before.
+    #[test]
+    fn a_shared_experts_matrices_have_their_kernels_on_hopper() {
+        use Way::*;
+        const M: [usize; 11] = [1, 16, 17, 64, 65, 180, 181, 859, 1024, 2048, 8192];
+        let row = |shape, pass| M.map(|m| of(H100, Some(INT6_TAG), shape, m, pass));
+        for shape in [(3712, 2688), (2688, 3712)] {
+            assert_eq!(row(shape, EXPERTS), [First, First, Step, Step, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+            assert_eq!(row(shape, PROMPT), [First, First, Library, Library, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+        }
+        assert_eq!(row((2048, 512), EXPERTS), [First, First, Step, Step, Library, Library, Library, Library, Library, Many, Many]);
+        assert_eq!(row((1024, 2048), EXPERTS), [Library, Library, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
+    }
+
     /// No other class of GPU takes a kernel of Hopper's, at any shape, layout or number of rows, and a slice of a Hopper GPU keeps the few-row products of a model that has them.
     #[test]
     fn no_other_gpu_takes_hoppers_products() {

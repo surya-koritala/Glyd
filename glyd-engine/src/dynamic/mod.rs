@@ -101,6 +101,7 @@ pub mod range;
 pub mod residual;
 mod rows;
 mod score;
+mod shared;
 pub(crate) mod snaps;
 pub mod split;
 mod swap;
@@ -3094,6 +3095,9 @@ impl crate::dynamic::experts::NhHost for Dyn {
     fn lib(&self) -> &crate::ffi::Lib {
         &self.lib
     }
+    fn dense_by(&self) -> &dyn crate::moe::DenseBy {
+        self
+    }
     fn mix(&self) -> &Buf {
         &self.big.slots[Slot::Mix as usize]
     }
@@ -4606,6 +4610,12 @@ impl Dyn {
 
     /// `lin` of a packed matrix as it is (a slice of one: its rows alone).
     unsafe fn lin_whole(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
+        self.lin_by(p, x, m, y, None)
+    }
+
+    /// `lin_whole`, and of a matrix that a block of the model holds beside the model's own (a shared expert's: src/dynamic/shared.rs), where the block gives the library's workspace and counters for it
+    /// (`room`). Such a one is never decoded into memory first: the room for that is made for the model's own matrices.
+    unsafe fn lin_by(&self, p: &PackBuf, x: u64, m: usize, y: u64, room: Option<(&Buf, &Buf)>) -> Result<()> {
         let s = self.dev.stream;
         // (src/dynamic/choice.rs: the order the kernels are asked in, and why)
         let way = choice::way(m, self.dec.get(), |ask| {
@@ -4617,7 +4627,7 @@ impl Dyn {
                 Ask::Few => self.skinny_takes(p, m),
                 Ask::Lags => self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m),
                 Ask::Many => self.many.as_ref().is_some_and(|k| k.takes(&p.pack, m)),
-                Ask::Decoded => self.decoded_way(p, m)?,
+                Ask::Decoded => room.is_none() && self.decoded_way(p, m)?,
             })
         })?;
         match (way, &self.many) {
@@ -4629,7 +4639,7 @@ impl Dyn {
                 let (xs, ys) = ((p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
                 return (0..m)
                     .step_by(rows::EXACT_ROWS)
-                    .try_for_each(|at| self.lin_whole(p, x + at as u64 * xs, rows::EXACT_ROWS.min(m - at), y + at as u64 * ys));
+                    .try_for_each(|at| self.lin_by(p, x + at as u64 * xs, rows::EXACT_ROWS.min(m - at), y + at as u64 * ys, room));
             }
             (Way::Many, Some(k)) => return k.run(s, &p.pack, x, y, m, &self.ws, &self.done),
             (Way::Decoded, _) => {
@@ -4643,7 +4653,8 @@ impl Dyn {
             }
             (Way::Library | Way::Step | Way::Many, _) => {}
         }
-        self.lib.linear(&p.pack, x, m as i64, y, self.ws.ptr, self.ws.bytes, self.done.ptr, s)
+        let (ws, done) = room.unwrap_or((&self.ws, &self.done));
+        self.lib.linear(&p.pack, x, m as i64, y, ws.ptr, ws.bytes, done.ptr, s)
     }
 
     /// Whether a product of `m` rows decodes the matrix and multiplies dense (ModelDesc::decoded, where the model has that way: `decodes`), as Qwen3.5's engine;
@@ -5558,16 +5569,16 @@ impl Dyn {
                 None => None,
             };
             let ones = self.ones.as_ref().ok_or_else(|| Error("weighed experts without the weights of one".into()))?;
-            layer.forward_weighed(&self.lib, sc, s, h, x, n, y, hash, ones.ptr, m.fp8)?;
+            layer.forward_weighed(self, sc, s, h, x, n, y, hash, ones.ptr, m.fp8)?;
         } else {
             match fc {
-                None => layer.forward(&self.lib, sc, s, h, n, y)?,
+                None => layer.forward(self, sc, s, h, n, y)?,
                 Some((fc1, fc2)) => {
                     layer.route(sc, s, h, layer.cfg.router_hidden, n)?;
                     self.lin(fc1, h, n, p.slot(Slot::Mix))?;
                     layer.experts(&self.lib, sc, s, p.slot(Slot::Mix), n, p.slot(Slot::Xc))?;
                     self.lin(fc2, p.slot(Slot::Xc), n, y)?;
-                    layer.add_shared(&self.lib, sc, s, h, n, y)?;
+                    layer.add_shared(self, sc, s, h, n, y)?;
                 }
             }
         }
@@ -5616,7 +5627,7 @@ impl Dyn {
         let (x, y) = (p.slot(m.x), p.slot(m.y));
         layer.route(sc, s, x, c.hidden, n)?;
         layer.experts(&self.lib, sc, s, x, n, y)?;
-        crate::moe::add_shared_with(c, Some(sx), &self.lib, sc, s, x, n, y)?;
+        crate::moe::add_shared_with(c, Some(sx), self, sc, s, x, n, y)?;
         self.mark("mixture of experts")
     }
 

@@ -1438,17 +1438,17 @@ impl MoeLayer {
     /// # Safety
     /// As `route`.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn shared_lin(&self, lib: &Lib, sc: &MoeScratch, s: Stream, up: bool, x: u64, t: usize, y: u64) -> Result<()> {
-        self.shared_lin_in(lib, (&sc.ws, &sc.done), s, up, x, t, y)
+    unsafe fn shared_lin(&self, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, up: bool, x: u64, t: usize, y: u64) -> Result<()> {
+        self.shared_lin_in(by, (&sc.ws, &sc.done), s, up, x, t, y)
     }
 
     /// `shared_lin` with the library's workspace and counters `wd` (the scratch's, or `Beside`'s for the products on its stream).
     #[allow(clippy::too_many_arguments)]
-    unsafe fn shared_lin_in(&self, lib: &Lib, wd: (&Buf, &Buf), s: Stream, up: bool, x: u64, t: usize, y: u64) -> Result<()> {
+    unsafe fn shared_lin_in(&self, by: &dyn DenseBy, wd: (&Buf, &Buf), s: Stream, up: bool, x: u64, t: usize, y: u64) -> Result<()> {
         let (ws, done) = wd;
         match (&self.shared8, &self.shared) {
-            (Some((u, d)), _) => (if up { u } else { d }).linear(lib, x, t, y, ws.ptr, ws.bytes, done.ptr, s),
-            (None, Some(sx)) => linear_tp(lib, if up { &sx.up } else { &sx.down }, x, t, y, ws, done, s),
+            (Some((u, d)), _) => (if up { u } else { d }).linear(by.lib(), x, t, y, ws.ptr, ws.bytes, done.ptr, s),
+            (None, Some(sx)) => by.dense(if up { &sx.up } else { &sx.down }, x, t, y, wd, s),
             (None, None) => err("no shared expert"),
         }
     }
@@ -2600,8 +2600,8 @@ impl MoeLayer {
     ///
     /// # Safety
     /// As `route`.
-    pub unsafe fn add_shared(&self, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
-        self.shared_mlp(lib, sc, s, x, t)?;
+    pub unsafe fn add_shared(&self, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
+        self.shared_mlp(by, sc, s, x, t)?;
         self.shared_add(sc, s, t, y)
     }
 
@@ -2758,7 +2758,7 @@ impl MoeLayer {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_weighed(
         &self,
-        lib: &Lib,
+        by: &dyn DenseBy,
         sc: &MoeScratch,
         s: Stream,
         h: u64,
@@ -2769,6 +2769,7 @@ impl MoeLayer {
         ones: u64,
         fp8: usize,
     ) -> Result<()> {
+        let lib = by.lib();
         self.check_tokens(sc, t)?;
         if t == 0 {
             return Ok(());
@@ -2848,11 +2849,11 @@ impl MoeLayer {
             return Ok(());
         }
         let Some(sx) = &self.shared else { return Ok(()) };
-        self.shared_lin(lib, sc, s, true, hq, t, sc.sg.ptr)?;
+        self.shared_lin(by, sc, s, true, hq, t, sc.sg.ptr)?;
         crate::tmark!(s, "moe: shared up");
         launch!(sc.k.act_w, [t as u32, (sx.inter as u32 / 128).div_ceil(4), 1], [128, 1, 1], s; sc.sg.ptr, sc.sh.ptr, 0u64, 0u64, 0i32, sx.inter as i32, lim, fp8 as i32)?;
         crate::tmark!(s, "moe: shared act");
-        self.shared_lin(lib, sc, s, false, sc.sh.ptr, t, sc.so.ptr)?;
+        self.shared_lin(by, sc, s, false, sc.sh.ptr, t, sc.so.ptr)?;
         crate::tmark!(s, "moe: shared down");
         sc.k.add(s, y, sc.so.ptr, 0, sx.scale, t, c.hidden)?;
         crate::tmark!(s, "moe: add");
@@ -2865,29 +2866,29 @@ impl MoeLayer {
     ///
     /// # Safety
     /// As `route`; gu a live device buffer of that size.
-    pub unsafe fn shared_from(&self, lib: &Lib, sc: &MoeScratch, s: Stream, gu: u64, t: usize) -> Result<()> {
+    pub unsafe fn shared_from(&self, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, gu: u64, t: usize) -> Result<()> {
         self.check_tokens(sc, t)?;
         let Some(sx) = self.shared.as_ref().filter(|_| t > 0) else { return Ok(()) };
         if !self.cfg.act.gated() || sx.gate.is_some() || self.shared8.is_some() {
             return err("a shared expert's first product given apart: one of a gated activation, no gate of its own, packed");
         }
         sc.k.act(s, gu, sc.sh.ptr, t, sx.inter, &sx.act_of(self.cfg.act))?;
-        linear_tp(lib, &sx.down, sc.sh.ptr, t, sc.so.ptr, &sc.ws, &sc.done, s)
+        by.dense(&sx.down, sc.sh.ptr, t, sc.so.ptr, (&sc.ws, &sc.done), s)
     }
 
     /// The shared expert's output for x [t, in] into the scratch (`so`, and its gate's logits where it has one): `add_shared` up to the add, which does not depend on the routed experts and can be queued before them.
     ///
     /// # Safety
     /// As `route`.
-    pub unsafe fn shared_mlp(&self, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize) -> Result<()> {
-        let (Some(_), Some(sx)) = (&self.shared8, &self.shared) else { return shared_mlp_with(&self.cfg, self.shared.as_ref(), lib, sc, s, x, t) };
+    pub unsafe fn shared_mlp(&self, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, x: u64, t: usize) -> Result<()> {
+        let (Some(_), Some(sx)) = (&self.shared8, &self.shared) else { return shared_mlp_with(&self.cfg, self.shared.as_ref(), by, sc, s, x, t) };
         // (shared_mlp_with's steps, the products the FP8 format's)
         self.check_tokens(sc, t)?;
         if t == 0 {
             return Ok(());
         }
         let (c, act) = (&self.cfg, sx.act_of(self.cfg.act));
-        self.shared_lin(lib, sc, s, true, x, t, sc.sg.ptr)?;
+        self.shared_lin(by, sc, s, true, x, t, sc.sg.ptr)?;
         let h = if c.act.gated() {
             sc.k.act(s, sc.sg.ptr, sc.sh.ptr, t, sx.inter, &act)?;
             sc.sh.ptr
@@ -2895,7 +2896,7 @@ impl MoeLayer {
             sc.k.act(s, sc.sg.ptr, sc.sg.ptr, t, sx.inter, &act)?;
             sc.sg.ptr
         };
-        self.shared_lin(lib, sc, s, false, h, t, sc.so.ptr)?;
+        self.shared_lin(by, sc, s, false, h, t, sc.so.ptr)?;
         if let Some(g) = &sx.gate {
             let inp = sx.up.pack.cols as usize;
             sc.k.logits(s, x, inp, g.ptr, sc.gate.ptr, t, 1, inp)?;
@@ -2917,13 +2918,34 @@ impl MoeLayer {
     ///
     /// # Safety
     /// As `route`.
-    pub unsafe fn forward(&self, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
+    pub unsafe fn forward(&self, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
         if self.cfg.router_hidden != self.cfg.hidden {
             return err("a layer whose router and experts read different widths: its router, experts and shared expert are three calls");
         }
         self.route(sc, s, x, self.cfg.hidden, t)?;
-        self.experts(lib, sc, s, x, t, y)?;
-        self.add_shared(lib, sc, s, x, t, y)
+        self.experts(by.lib(), sc, s, x, t, y)?;
+        self.add_shared(by, sc, s, x, t, y)
+    }
+}
+
+/// Who makes a shared expert's two products: the library (`Lib`), or an engine by the kernels it takes for its own matrices of that shape (src/dynamic/shared.rs).
+pub trait DenseBy {
+    fn lib(&self) -> &Lib;
+
+    /// y [t, rows] = x [t, cols] by `p`, on `s`; `room`: the library's workspace and counters for it.
+    ///
+    /// # Safety
+    /// As `MoeLayer::route`.
+    unsafe fn dense(&self, p: &PackBuf, x: u64, t: usize, y: u64, room: (&Buf, &Buf), s: Stream) -> Result<()>;
+}
+
+impl DenseBy for Lib {
+    fn lib(&self) -> &Lib {
+        self
+    }
+
+    unsafe fn dense(&self, p: &PackBuf, x: u64, t: usize, y: u64, room: (&Buf, &Buf), s: Stream) -> Result<()> {
+        linear_tp(self, p, x, t, y, room.0, room.1, s)
     }
 }
 
@@ -3041,8 +3063,8 @@ pub unsafe fn select_with(c: &MoeCfg, bias: Option<&Buf>, sc: &MoeScratch, s: St
 /// # Safety
 /// As `MoeLayer::route`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn add_shared_with(c: &MoeCfg, shared: Option<&Shared>, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
-    shared_mlp_with(c, shared, lib, sc, s, x, t)?;
+pub unsafe fn add_shared_with(c: &MoeCfg, shared: Option<&Shared>, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
+    shared_mlp_with(c, shared, by, sc, s, x, t)?;
     shared_add_with(shared, sc, s, t, y)
 }
 
@@ -3051,7 +3073,7 @@ pub unsafe fn add_shared_with(c: &MoeCfg, shared: Option<&Shared>, lib: &Lib, sc
 /// # Safety
 /// As `MoeLayer::route`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn shared_mlp_with(c: &MoeCfg, shared: Option<&Shared>, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize) -> Result<()> {
+pub unsafe fn shared_mlp_with(c: &MoeCfg, shared: Option<&Shared>, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, x: u64, t: usize) -> Result<()> {
     if t > sc.max_tokens {
         return err(format!("{t} tokens, where the scratch is made for {}", sc.max_tokens));
     }
@@ -3060,7 +3082,7 @@ pub unsafe fn shared_mlp_with(c: &MoeCfg, shared: Option<&Shared>, lib: &Lib, sc
         return Ok(());
     }
     let (inp, act) = (sx.up.pack.cols as usize, sx.act_of(c.act));
-    linear_tp(lib, &sx.up, x, t, sc.sg.ptr, &sc.ws, &sc.done, s)?;
+    by.dense(&sx.up, x, t, sc.sg.ptr, (&sc.ws, &sc.done), s)?;
     let h = if c.act.gated() {
         sc.k.act(s, sc.sg.ptr, sc.sh.ptr, t, sx.inter, &act)?;
         sc.sh.ptr
@@ -3068,7 +3090,7 @@ pub unsafe fn shared_mlp_with(c: &MoeCfg, shared: Option<&Shared>, lib: &Lib, sc
         sc.k.act(s, sc.sg.ptr, sc.sg.ptr, t, sx.inter, &act)?;
         sc.sg.ptr
     };
-    linear_tp(lib, &sx.down, h, t, sc.so.ptr, &sc.ws, &sc.done, s)?;
+    by.dense(&sx.down, h, t, sc.so.ptr, (&sc.ws, &sc.done), s)?;
     if let Some(g) = &sx.gate {
         sc.k.logits(s, x, inp, g.ptr, sc.gate.ptr, t, 1, inp)?;
     }

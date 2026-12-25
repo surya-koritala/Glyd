@@ -92,6 +92,10 @@ pub trait MoeBlock {
     fn reads_bank(&self) -> Option<&Shared> {
         None
     }
+    /// Its shared expert, whichever block's experts it stands beside.
+    fn shared(&self) -> Option<&Shared> {
+        self.core().and_then(|l| l.shared.as_ref()).or_else(|| self.reads_bank())
+    }
     /// Its layer's places in the expert cache where they can be made another number (`MoeLayer::cache_places`, #247: `Dyn::resize_experts`). None: its
     /// experts are all on the GPU, or kept in places that are not made again.
     fn cache_places(&self) -> Option<crate::moe::Places> {
@@ -108,6 +112,10 @@ pub trait MoeBlock {
 pub trait NhHost {
     fn dev(&self) -> &Dev;
     fn lib(&self) -> &Lib;
+    /// Who makes a shared expert's products.
+    fn dense_by(&self) -> &dyn crate::moe::DenseBy {
+        self.lib()
+    }
     fn mix(&self) -> &Buf;
     fn xc(&self) -> &Buf;
     fn chunk(&self) -> usize;
@@ -2018,7 +2026,7 @@ impl MoeBlock for LatentMoe {
         e.mark("MoE: latent norm");
         e.lin(&self.up, z, n, out)?;
         e.mark("MoE: latent up product");
-        self.layer.shared_from(e.lib(), sc, s, gu, n)?;
+        self.layer.shared_from(e.dense_by(), sc, s, gu, n)?;
         self.layer.shared_add(sc, s, n, out)
     }
 
@@ -2125,7 +2133,7 @@ impl MoeBlock for LatentCached {
             z,
             n,
             y,
-            &mut || m.layer.shared_from(e.lib(), sc, s, gu, n),
+            &mut || m.layer.shared_from(e.dense_by(), sc, s, gu, n),
             &mut |waves| m.layer.experts_products(e.lib(), sc, s, z, n, y, Some(sc.way.ptr), waves),
         )?;
         m.k.rms2(s, y, m.latent, m.norm.ptr, z, m.latent, m.latent, m.eps, n as u32)?;
@@ -2217,7 +2225,7 @@ impl MoeBlock for LatentTp {
             let k = &m.k;
             crate::launch!(k.dc_plan, [1, 1, 1], [256, 1, 1], s; sc.ids.ptr, pairs as i32, po, eo, la, rf, me, t.experts as i32, t.slots as i32, sc.way.ptr, fills.ptr, nfill.ptr)?;
             crate::launch!(k.dc_fill, [16, pairs as u32, 1], [256, 1, 1], s; fills.ptr, nfill.ptr, t.reg.ptr)?;
-            m.layer.shared_from(e.lib(), sc, s, gu, n)?;
+            m.layer.shared_from(e.dense_by(), sc, s, gu, n)?;
             m.layer.experts_products(e.lib(), sc, s, z, n, y, Some(sc.way.ptr), 1)?;
             m.layer.experts_sum(sc, s, n, y, 0, 0)?;
             m.k.rms2(s, y, m.latent, m.norm.ptr, z, m.latent, m.latent, m.eps, n as u32)?;
@@ -2225,7 +2233,7 @@ impl MoeBlock for LatentTp {
             return m.layer.shared_add(sc, s, n, out);
         }
         let call = TpCall { ids: sc.ids.ptr, wts: sc.wts.ptr, z, way: sc.way.ptr, part: sc.cpu.ptr, tokens: n, pairs: n * c.router.top_k };
-        self.rank.run(self.index, &self.places, &call, s, &mut || m.layer.shared_from(e.lib(), sc, s, gu, n), &mut |stage| match stage {
+        self.rank.run(self.index, &self.places, &call, s, &mut || m.layer.shared_from(e.dense_by(), sc, s, gu, n), &mut |stage| match stage {
             TpStage::Products(_, waves, true) => m.layer.experts_products(e.lib(), sc, s, z, n, y, Some(sc.way.ptr), waves),
             TpStage::Products(..) => Rank::zero(y, n * c.hidden * 2, s),
             TpStage::Sum(extra) => m.layer.experts_sum(sc, s, n, y, 0, extra),

@@ -10,8 +10,8 @@
 //! The LM head's product is held in every such run too, whatever the layers (`--layers none`: it alone). Its kernels write their sums as floats, which are what the best token is read from, and so its error is held to a small
 //! part of a rounding to 16 bits (`HEAD`), and what it adds in one direction to the bound of every other product.
 //!
-//! A pass that is held runs an operation at a time: a product that only a captured step joins with another is not looked at, nor are the experts' own products, which have checks of their own (`moecheck`). The
-//! weights are the pack's as it stands for them, code times scale rounded once to bf16, which is what every product's kernel multiplies by. Against code times scale not rounded every kernel looks too large, by a
+//! A pass that is held runs an operation at a time: a product that only a captured step joins with another is not looked at, nor are the routed experts' own products, which have checks of their own (`moecheck`).
+//! A shared expert's two are held as the model's own matrices' are. The weights are the pack's as it stands for them, code times scale rounded once to bf16, which is what every product's kernel multiplies by. Against code times scale not rounded every kernel looks too large, by a
 //! thousandth, where the pack takes the lowest scale whose products round to the release's weights (`glyd_gpu::pack`'s exact four-bit runs).
 
 use super::{level_layout, load_dyn, random_dyn_routed, room, DynOpts};
