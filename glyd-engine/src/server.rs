@@ -262,7 +262,7 @@ pub enum Endpoint {
 }
 
 pub enum Piece {
-    Text(String),
+    Text(crate::conv::Part, String),
     End(std::result::Result<Outcome, String>),
 }
 
@@ -6134,6 +6134,9 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("sleep", rt.rest.json()),
         ]),
     ));
+    // (the host tier of KV pages: what it may hold, and where callers are told what was found in the cache, the rates its copies are priced at and how many copies back were declined for their
+    // price: src/kv_host.rs)
+    o.push(("kv_host", json::parse(&rt.figures.kv_host.info(rt.tell_cached.load(Ordering::Relaxed)).to_string()).unwrap_or(Value::Null)));
     // (how the weights were read and held: the load mode and what it did, the computer's side of the memory; src/load_mode.rs)
     o.push(("load", json::parse(&crate::load_mode::report().to_string()).unwrap_or(Value::Null)));
     json::to_compact(&obj(o))
@@ -6381,7 +6384,8 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 let mut remote = Remote { tx, window: sh.window };
                 let mut talk = Talk { e: &mut remote, tok: &sh.tok, chat: sh.chat.as_ref() };
                 let sink = out.clone();
-                let r = talk.reply_marked(&messages, &request, &mut |t| sink.send(Piece::Text(t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
+                let r =
+                    talk.reply_parts(&messages, &request, &mut |part, t| sink.send(Piece::Text(part, t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
                 let _ = out.send(Piece::End(r.map_err(|e| e.to_string())));
             });
         }

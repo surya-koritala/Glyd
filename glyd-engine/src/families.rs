@@ -118,7 +118,7 @@ fn cut<'a>(text: &'a str, from: &str, to: &str) -> &'a str {
 fn reasoning(text: &str, reader: Option<fn() -> Box<dyn Reader>>, in_thinking: bool) {
     for n in [1, 4, 1000] {
         let mut r = reader.map(|f| f());
-        let mut split = crate::conv::Splitter::new(in_thinking);
+        let mut split = if r.is_some() { crate::conv::Splitter::read() } else { crate::conv::Splitter::new(in_thinking) };
         let (mut think, mut answer) = (String::new(), String::new());
         let chars: Vec<char> = text.chars().collect();
         let mut feed = |piece: &str, split: &mut crate::conv::Splitter| {
@@ -313,6 +313,7 @@ fn muse() {
     let both = format!("{}{}", cut(&t, "<|start|>assistant to=self<|message|>", "<|eom|>"), msg);
     let mut m = Turned::new(Turns::muse(), false, false);
     let read = m.feed(both.trim_start_matches("<|start|>assistant")) + &m.finish();
+    let read = crate::reader::named(&read);
     assert!(read.starts_with("<think>") && read.contains(&format!("{THOUGHT}</think><atem:function_calls>")), "{read}");
     reasoning(cut(&t, "<|start|>assistant to=self<|message|>", "<|eom|>"), Some(|| Box::new(Turned::new(Turns::muse(), false, false))), false);
 }
@@ -332,7 +333,7 @@ fn inkling() {
         assert!(chat.is_inkling() && chat.tools_refused().is_none(), "{family}");
         assert_eq!((row.name.as_str(), &row.call, row.turn), ("inkling", &Row::hermes().call, Some(tools::Turn::Inkling)), "{family}");
         assert_eq!(row.reasoning, Some((INK_THINK.to_string(), INK_END.to_string())), "{family}");
-        assert_eq!((row.split_marks().0.as_str(), row.answer_opening()), ("<think>", "<|message_model|><|content_text|>"), "{family}");
+        assert_eq!((row.split_marks().0.as_str(), row.answer_opening()), (crate::reader::THINK, "<|message_model|><|content_text|>"), "{family}");
         // (its calls' markup as the model writes them, derived from its template: the name after the block's head, the call's mark, the compact object of the
         // name and `args`, the block's close; a forced call's opening is made from it)
         let raw = row.raw.as_deref().unwrap_or_else(|| panic!("{family}: no raw row"));
@@ -370,7 +371,7 @@ fn inkling() {
             // (whole: the reader's text through the reasoning split and the tool parser)
             let mut r = Turned::new(Turns::inkling(), false, false);
             let read = r.feed(reply) + &r.finish();
-            let (think, rest) = crate::conv::Splitter::split(&read, false);
+            let (think, rest) = crate::conv::Splitter::read().whole(&read);
             assert_eq!(think.trim(), THOUGHT, "{family}: {read}");
             round_trip(&rest, &row);
         }
@@ -430,7 +431,7 @@ fn inkling() {
 fn the_answer_after_the_reasoning() {
     let split = |reply: &str, mut r: Box<dyn Reader>| {
         let read = r.feed(reply) + &r.finish();
-        crate::conv::Splitter::split(&read, false)
+        crate::conv::Splitter::read().whole(&read)
     };
     let want = (THOUGHT.to_string(), "Three days in Zürich.".to_string());
     assert_eq!(
@@ -444,6 +445,156 @@ fn the_answer_after_the_reasoning() {
         ),
         want
     );
+}
+
+/// A tokenizer whose tokens are `pieces`, and their ids in the order given (a piece that comes again is the same token).
+fn tokens_of(pieces: &[&str]) -> (crate::tok::Tok, Vec<u32>) {
+    let mut words: Vec<&str> = Vec::new();
+    let ids = pieces
+        .iter()
+        .map(|p| {
+            let at = words.iter().position(|w| w == p).unwrap_or_else(|| {
+                words.push(p);
+                words.len() - 1
+            });
+            at as u32 + 1
+        })
+        .collect();
+    (crate::tok::tests::toy(&words), ids)
+}
+
+/// `pieces` of a reply, each a token of its own, through the choice the server makes: the thinking, the answer and the calls' names, streamed or whole.
+fn parted(row: &Row, pieces: &[&str], stream: bool) -> (String, String, Vec<String>) {
+    use crate::choice::{Cfg, Choice, ToolsCfg};
+    let (tok, ids) = tokens_of(pieces);
+    let tools = ToolsCfg { choice: tools::ToolChoice::Auto, parallel: true, row: row.clone(), list: tools(), prefix: String::new(), stream };
+    let reader = crate::reader::ReaderKind::of(row, "");
+    let mut c = Choice::new(Cfg { chat: true, tools: Some(tools), reader, marks: Some(row.split_marks()), ..Cfg::default() });
+    let (mut think, mut answer, mut calls) = (String::new(), String::new(), Vec::new());
+    let mut take = |d: crate::choice::Delta| {
+        think.push_str(&d.reasoning);
+        answer.push_str(&d.content);
+        calls.extend(d.calls.into_iter().filter_map(|e| if let ToolEv::Start { name, .. } = e { Some(name) } else { None }));
+    };
+    ids.into_iter().for_each(|id| take(c.token(&tok, id).unwrap()));
+    let (d, done) = c.end(&tok, crate::sched::Finish::Stop).unwrap();
+    take(d);
+    if stream {
+        (think, answer, calls)
+    } else {
+        (c.reasoning.clone(), done.content.unwrap_or_default(), done.calls.into_iter().map(|c| c.name).collect())
+    }
+}
+
+/// `reply` read as `want` (thinking, answer, calls), streamed and whole, a character at a time and cut in two at every place.
+fn parts_as(family: &str, row: &Row, reply: &str, want: (&str, &str, &[&str])) {
+    let want = (want.0.to_string(), want.1.to_string(), want.2.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    for stream in [true, false] {
+        let ends: Vec<usize> = reply.char_indices().map(|(i, _)| i).skip(1).chain([reply.len()]).collect();
+        for &at in &ends {
+            let pieces: Vec<&str> = [&reply[..at], &reply[at..]].into_iter().filter(|p| !p.is_empty()).collect();
+            assert_eq!(parted(row, &pieces, stream), want, "{family}, stream {stream}, cut at {at}: {reply:?}");
+        }
+        let one: Vec<&str> = std::iter::once(0).chain(ends.iter().copied()).zip(&ends).map(|(a, &b)| &reply[a..b]).collect();
+        assert_eq!(parted(row, &one, stream), want, "{family}, stream {stream}, a character at a time: {reply:?}");
+    }
+}
+
+/// Each family whose turns a reader reads: its row, and how it writes an answer's text, a thought, and the call of `plan_trip`.
+type Writes = (&'static str, Row, fn(&str) -> String, fn(&str) -> String, &'static str);
+fn turn_families() -> Vec<Writes> {
+    let file = |f: &str| std::fs::read_to_string(format!("{}/tests/fixtures/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let row = |src: &str| Chat::from_template(src).unwrap().row().clone();
+    vec![
+        ("Gemma 4", row(GEMMA4), |t| t.to_string(), |t| format!("<|channel>thought\n{t}<channel|>"), "<|tool_call>call:plan_trip{days:3}<tool_call|>"),
+        (
+            "Muse",
+            row(MUSE),
+            |t| format!("<|start|>assistant to=user<|message|>{t}<|eom|>"),
+            |t| format!("<|start|>assistant to=self<|message|>{t}<|eom|>"),
+            "<|start|>assistant to=plan_trip<|message|><atem:function_calls><atem:invoke name=\"plan_trip\"><atem:parameter name=\"days\">3</atem:parameter></atem:invoke></atem:function_calls><|eom|>",
+        ),
+        (
+            "Inkling",
+            row(INKLING),
+            |t| format!("<|message_model|><|content_text|>{t}<|end_message|>"),
+            |t| format!("<|message_model|><|content_thinking|>{t}<|end_message|>"),
+            "<|message_model|>plan_trip<|content_invoke_tool_json|>{\"name\":\"plan_trip\",\"args\":{\"days\":3}}<|end_message|>",
+        ),
+        (
+            "Beam",
+            row(&file("chat_beam.jinja")),
+            |t| format!("<|start|>assistant<|channel|>final<|message|>{t}<|end|>"),
+            |t| format!("<|start|>assistant<|channel|>analysis<|message|>{t}<|end|>"),
+            "<|start|>assistant to=plan_trip<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"days\">\n3\n</rfl:parameter><|call|>",
+        ),
+        ("AliceAI", row(&file("chat_aliceai.jinja")), |t| t.to_string(), |t| format!("[COT_START]{t}[COT_END]"), "[TOOL_CALL_START]plan_trip\n{\"days\":3}"),
+        (
+            "Kimi-K3",
+            row(crate::chat::KIMI_CHAT),
+            |t| format!("<|open|>response<|sep|>{t}<|close|>response<|sep|>"),
+            |t| format!("<|open|>think<|sep|>{t}<|close|>think<|sep|>"),
+            "<|open|>tools<|sep|><|open|>call tool=\"plan_trip\" index=\"1\"<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>3<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+        ),
+    ]
+}
+
+/// A model may think again after it has begun its answer (Gemma 4 opens an empty channel between two pieces of text): what stands between the family's own marks
+/// is thinking wherever it stands, the marks are in neither part, and thinking with nothing in it leaves nothing. The text around it stays as it was written.
+#[test]
+fn thinking_after_the_answer_began_is_thinking() {
+    for (family, row, text, thought, call) in turn_families() {
+        let (a, b) = (text("Let me look.\n"), text("\nIt is mended."));
+        for (inside, read) in [("", ""), ("Is m[3] a string?", "Is m[3] a string?")] {
+            let t = thought(inside);
+            parts_as(family, &row, &format!("{a}{t}{b}"), (read, "Let me look.\n\nIt is mended.", &[]));
+            // (and before a call, and where the reply ends with it)
+            parts_as(family, &row, &format!("{a}{t}{call}"), (read, "Let me look.\n", &["plan_trip"]));
+        }
+        // (thought before the answer and again within it: both, a line between them)
+        let twice = format!("{}{a}{}{b}", thought("One."), thought("Two."));
+        parts_as(family, &row, &twice, ("One.\nTwo.", "Let me look.\n\nIt is mended.", &[]));
+    }
+}
+
+/// The marks a reader puts about the thinking are its own: where a reply is not split (a plain completion) a client is sent their names, a client's stop string that
+/// names one is found at the mark, and the same characters in the model's text are none of them.
+#[test]
+fn a_readers_marks_are_named_or_found_and_never_written() {
+    use crate::choice::{Cfg, Choice};
+    let row = Chat::from_template(GEMMA4).unwrap().row().clone();
+    let reader = crate::reader::ReaderKind::of(&row, "");
+    let read = |cfg: Cfg, reply: &str| {
+        let pieces: Vec<String> = reply.chars().map(String::from).collect();
+        let (tok, ids) = tokens_of(&pieces.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut c = Choice::new(Cfg { reader, marks: Some(row.split_marks()), ..cfg });
+        for id in ids {
+            c.token(&tok, id).unwrap();
+            if c.stopped() {
+                break;
+            }
+        }
+        let (_, done) = c.end(&tok, crate::sched::Finish::Stop).unwrap();
+        (c.reasoning.clone(), done.content.unwrap_or_default(), done.stop)
+    };
+    let reply = "One.<|channel>thought\nHm.<channel|>Two.";
+    let (none, of) = (String::new(), |s: &str| s.to_string());
+    assert_eq!(read(Cfg::default(), reply), (none.clone(), of("One.<think>Hm.</think>Two."), None));
+    let stop = Cfg { chat: true, stops: vec![of("</think>")], ..Cfg::default() };
+    assert_eq!(read(stop, reply), (of("Hm."), of("One."), Some(of("</think>"))));
+    let written = format!("One{}Two{}.", crate::reader::THINK, crate::reader::THOUGHT);
+    assert_eq!(read(Cfg { chat: true, ..Cfg::default() }, &written), (none, of("One\u{FFFD}Two\u{FFFD}."), None));
+}
+
+/// `<think>` and `</think>` that a model of such a family writes as text are text, at the start of its answer and within it: its thinking has marks of its own.
+#[test]
+fn a_think_tag_written_as_text_is_text() {
+    for (family, row, text, thought, _) in turn_families() {
+        for said in ["<think>x</think> are marks.", "The marks <think> and </think> stand alone.", "```\n<think>\n```", "</think>"] {
+            parts_as(family, &row, &text(said), ("", said, &[]));
+            parts_as(family, &row, &format!("{}{}", thought("Hm: </think>?"), text(said)), ("Hm: </think>?", said, &[]));
+        }
+    }
 }
 
 /// The reader that the template names, and none for the formats the server reads as they are.
@@ -481,7 +632,7 @@ fn kimi_k3() {
         let chars: Vec<char> = reply.chars().collect();
         let mut read: String = chars.chunks(n).map(|c| Reader::feed(&mut x, &c.iter().collect::<String>())).collect();
         read.push_str(&Reader::finish(&mut x));
-        let (think, answer) = crate::conv::Splitter::split(&read, false);
+        let (think, answer) = crate::conv::Splitter::read().whole(&read);
         assert_eq!(think.trim(), THOUGHT, "pieces of {n}");
         for c in whole(&answer, chat.row()) {
             assert_eq!(c.name, "plan_trip");
@@ -1317,7 +1468,7 @@ fn the_releases_calls_and_thinking_read_back() {
             let chars: Vec<char> = reply.chars().collect();
             let mut read: String = chars.chunks(n).map(|c| r.feed(&c.iter().collect::<String>())).collect();
             read.push_str(&r.finish());
-            assert!(read.starts_with(&format!("<think>{THOUGHT}</think>")), "{family}, pieces of {n}: {read:?}");
+            assert!(crate::reader::named(&read).starts_with(&format!("<think>{THOUGHT}</think>")), "{family}, pieces of {n}: {read:?}");
             round_trip(&read, chat.row());
         }
         reasoning(cut(&t, o, c), Some(reader), false);

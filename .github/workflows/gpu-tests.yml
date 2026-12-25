@@ -145,14 +145,15 @@ jobs:
             GLYD_ENGINE_OVERLAP=0 "$E" usercheck "$c" --draft 3 --level wren --users 4
           done
           "$E" usercheck qwen35 --draft 3 --level wren --users 1
-          # (a head whose model keeps states that no guess can yet be taken back in beside other requests: it guesses for the request that runs alone, in a pass that is gone back in, and every reply is the one
-          # with no head, greedy and drawn, with guesses refused at the last place of a pool of keys and to the context's last places; and nothing is guessed while another request comes and goes)
+          # (a head that goes on from the model's streams, whose pools of keys are a mean of four, beside states that no place takes: a guessed row is held beside them until it is known whether it stays,
+          # for one request alone too)
           "$E" draftcheck qwen4x --level penguin
           # (that head has an indexed attention of its own, whose prompt rows under the indexer's budget read every token by plain attention, as the model's do. The check holds a pass's last row, which
           # at 64 tokens a pass lies past the budget. At 4 tokens a pass the head's first passes lie under it and begin past position 0: each is held to the same rows by their picks, and a run that
           # holds no such row fails)
           "$E" draftcheck qwen4x --level penguin --k 1 --chunk 4
-          for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l"; done
+          for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l" --users 8; done
+          "$E" usercheck qwen4x --draft 3 --level wren --users 1
           # (Qwen 4's head beside other requests: a reply that is not the one made alone is judged where it parts, by its rows' scores and the choices of experts and picks before them, and passes for a
           # near tie alone; a wrong word planted in a reply must be seen)
           for l in penguin wren; do "$E" usercheck qwen4 --draft 2 --level "$l"; done
@@ -163,11 +164,17 @@ jobs:
           # (values that do not compress, pools of one chunk and the least slabs: the newest sequence paused, no page void, no request failed)
           GLYD_KV12_SHIFT=60 GLYD_KV12_POOL=1,0 "$E" usercheck gemma4 --users 8 --kv12
           # (tokens guessed by prompt lookup in the steps of several users, through recurrent states too: every reply the one with no guesses; and the buffers the engine made for a step's rows within what a plan
-          # counts for them. 16 users leave room for guesses only where the model keeps its rows' bits past 16, which so small a one does with GLYD_SKINNY=all on Ada from 58 processors. The PASS line looked for is
+          # counts for them. 16 users leave room for guesses only where a pass of more than 16 rows is one of few rows, which so small a model's is with GLYD_SKINNY=all on Ada from 58 processors; and past 16 rows the replies are
+          # held token for token only without the tile all processors share (GLYD_ENGINE_TILES=0). The PASS line looked for is
           # printed only where guesses rode in the shared steps, some of them kept and some not: a check with none is no check)
           rode() { "$E" usercheck "$1" --lookup --users "$2" --level wren > "$RUNNER_TEMP/rode.log" 2>&1 || { cat "$RUNNER_TEMP/rode.log"; return 1; }
             cat "$RUNNER_TEMP/rode.log"; grep -q "^PASS $1: the same at once, guessed from those replies" "$RUNNER_TEMP/rode.log" || { echo "$1, $2 users: no guess rode in a shared step"; return 1; }; }
-          GLYD_SKINNY=all rode gemma4 16
+          GLYD_ENGINE_TILES=0 GLYD_SKINNY=all rode gemma4 16
+          # (the tile itself, on whole matrices of the sizes models have: a row's bits the same at every count from 1 to 64 and in a second run, and no further from the exact product than the library's)
+          "$E" skinnybench --shared-tile "--shapes=few 2560,many 3840" --bits 4,13,5,6 --m 17,32,48,64 --mb 512
+          # (and with the tile: a step's rows have one set of bits up to 16 of them and another from 17 to 64; the PASS line looked for is that of the step of 64)
+          GLYD_SKINNY=all "$E" roundcheck gemma4 --level wren > "$RUNNER_TEMP/tile.log" 2>&1 || { cat "$RUNNER_TEMP/tile.log"; exit 1; }
+          cat "$RUNNER_TEMP/tile.log"; grep -q "^PASS 64 rows a step, .* against the step of 17" "$RUNNER_TEMP/tile.log" || { echo "no step of 64 rows was held to the step of 17"; exit 1; }
           rode qwen35 4
       # (its layers are toy ones: tens of megabytes of weights and scratch a case. The GPU's memory is sampled while it runs, the peak printed, and a peak of more than 12,000 MiB of the card's 16,376 fails it:
       # the margin a 16 GB card needs for the driver and the next step)
@@ -506,10 +513,12 @@ jobs:
           # has it copied back: /stats kv_host stored and returned, the start a sequence that never lost a block finds, both replies the same passes' by hand. logits.rs keepcheck --kv-host)
           for c in gemma4 qwen35 dense kimi; do GLYD_ENGINE_PAGES=24 "$E" keepcheck "$c" --kv-host; done
           for c in gemma4 qwen35; do GLYD_ENGINE_PAGES=24 "$E" keepcheck "$c" --kv-host --kv12; done
+          # (one poor reading of the rate its copies go at, planted, does not turn the tier off: measured again in the middle of a reply, whose tokens and logits stay the same to the bit)
+          for c in gemma4 dense qwen35 lfm3 kimi qwen35moe; do GLYD_ENGINE_PAGES=24 "$E" keepcheck "$c" --poor-rate; done
           # (and with several users at once: 4 conversations whose blocks leave the GPU for two long prompts and come back beside each other and beside a new request, steps launched ahead: each finds
           # all its last turn left, and every reply is the reply with the tier off, to the bit; bf16 and 12-bit pages, and with drafts, with recurrent states too. A wrong value in a layer group's block,
           # and wrong states, on the way back from the host are to be found. logits.rs users_from_host)
-          for c in dense gemma4 qwen35 kimi qwen35moe; do
+          for c in dense gemma4 qwen35 kimi qwen35moe lfm3; do
             GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1
             GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1 --kv12
           done
@@ -519,6 +528,9 @@ jobs:
           for c in gemma4 qwen35; do GLYD_ENGINE_KV_HOST_BUSY=1 GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1 --lookup; done
           # (a sliding window's blocks are written before they are read, where drafted conversations are cut back near their ends)
           for c in domynedge granite-swa; do "$E" usercheck "$c" --cut-back --users 2; done
+          # (a server gave its cache back and the GPU had no memory for it at the first try to have it again: once it has, a sequence's steps launch what they launched before, one graph each and not
+          # its kernels one by one, and the replies are the same to the bit. logits/remade.rs)
+          for c in dense qwen35 lfm3; do "$E" usercheck "$c" --remade; done
           # (a model of the dynamic route with its layers cut into stages, as `run` cuts them over GPUs: both stages on this GPU, each its own thread, every pass's logits the
           # one-GPU run's bits, the long prompt's chunks queued through the stages; then 4 prompts at once through the scheduler on the stages, each sequence's rows its own
           # jobs, each reply the one-GPU reply alone, #614 #197. Held on one GPU; never run on several here)
@@ -626,6 +638,10 @@ jobs:
           "$E" nhrandom "$d/model"
           echo "4 12 6" > "$d/io/toy.txt"
           seq 1 12 > "$d/io/ids.txt"
+          # (a prompt's scan, every way the kernels have it, held to the recurrence in 64 bits; its last line is a planted mistake, which it has to see. This card takes
+          # the five launches by itself, so the one launch of other cards runs here alone, and in a whole model held to its reference's logits)
+          "$E" scancheck
+          GLYD_ENGINE_SCAN=one "$E" logitscheck nemotron-puzzle --fixtures glyd-engine/tests/logits
           "$E" nhtoy "$d/model" "$d/io"
           "$E" nhoffload "$d/model" "$d/io"
           # (the puzzle: layers of 16, 24 and 12 experts. 3 and 8 places are fewer than every layer's experts; 14 hold every expert of the layer of 12

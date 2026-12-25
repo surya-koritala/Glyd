@@ -4,13 +4,14 @@
 use crate::args::Args;
 use crate::ffi::{err, Result};
 
-pub const USAGE: &str = "usage: glyd-engine run MODEL[:LEVEL] [--prompt TEXT] [--host-memory GIB] | serve MODEL [--port N] [--host-memory GIB] | batch MODEL IN OUT [--errors FILE] | connect [TOOL] | doctor [--json | --bundle [FILE] | --report [MODEL ...]] [--no-logs] | login | supports MODEL | preflight [MODEL[:LEVEL]] | fetch MODEL | prepare MODEL | verify MODEL | costs MODEL[:LEVEL] [--predict] | rates [--dir DIR] | fit MODEL[:LEVEL] [--machine NAME|FILE] | rangeworker --model MODEL[:LEVEL] --layers A..B | --version\n  LEVEL: penguin (lossless; with no level named, the first that loads on this computer), kestrel (about 6.5 bits per weight; --lossy is the same), linnet (about 5.5), wren (about 4.5) or hummingbird (a mixture of experts' routed experts at about 3)";
+pub const USAGE: &str = "usage: glyd-engine run MODEL[:LEVEL] [--prompt TEXT] [--host-memory GIB] | serve MODEL [--port N] [--host-memory GIB] | batch MODEL IN OUT [--errors FILE] | connect [TOOL] | code [MODEL] [--dir FOLDER] [--web] [--context N] [-- WORDS] | doctor [--json | --bundle [FILE] | --report [MODEL ...]] [--no-logs] | login | supports MODEL | preflight [MODEL[:LEVEL]] | fetch MODEL | prepare MODEL | verify MODEL | costs MODEL[:LEVEL] [--predict] | rates [--dir DIR] | fit MODEL[:LEVEL] [--machine NAME|FILE] | rangeworker --model MODEL[:LEVEL] --layers A..B | --version\n  LEVEL: penguin (lossless; with no level named, the first that loads on this computer), kestrel (about 6.5 bits per weight; --lossy is the same), linnet (about 5.5), wren (about 4.5) or hummingbird (a mixture of experts' routed experts at about 3)";
 
 /// The commands of the engine that `glyd` takes as its own where the engine is linked (the same words as `glyd-engine`'s): what a model is run, served, fetched, packed-for-this-GPU, checked or costed with.
 pub const COMMANDS: &[&str] = &[
     "run",
     "serve",
     "connect",
+    "code",
     "doctor",
     "login",
     "supports",
@@ -99,7 +100,9 @@ pub(crate) fn model_from_env(a: &mut Args, env: &dyn Fn(&str) -> Option<String>)
 pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     model_from_env(&mut a, &|k| std::env::var(k).ok());
     // (the flags as given: what a variant, the environment, the config file and a model's name add below are the command's own)
-    let given: Vec<String> = a.flags.iter().map(|(k, _)| k.clone()).collect();
+    // (and without the words `glyd code` hands on to OpenCode, which are no flags of its own)
+    let hands_on = !a.handed_on().is_empty();
+    let given: Vec<String> = a.flags.iter().map(|(k, _)| k.clone()).filter(|k| !(hands_on && k.is_empty())).collect();
     // a flag that nothing reads (a slip of the hand, or a flag of a later release) is refused before anything is read or started: `serve MODEL --exact-reply` once
     // served as if the flag were not there. `qwenserve` refuses its own, with what took the place of each flag of its old engine (src/dynamic/qwen4x.rs)
     if let Some(c) = a.pos.first().filter(|c| *c != "qwenserve") {
@@ -109,6 +112,10 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     }
     // a panic or an engine error that ends `run`, `serve` or `service` is written down in the state folder, for `glyd doctor --report` (src/crash.rs; off with GLYD_NO_CRASH_RECORD=1)
     crate::crash::install(&a);
+    // (a server that `glyd code` started ends when that does: from the first, while its model is still looked for)
+    if a.pos.first().is_some_and(|c| c == "serve") {
+        crate::code::end_with_starter();
+    }
     // and output that cannot be written (a full disk, a file that refuses writes) is said in a line and ends the command with status 1, not a panic or a record
     crate::crash::on_lost_output(prog);
     // a variant (src/variant.rs): `glyd serve NAME` serves its base with its settings, and `glyd rm NAME` takes it out of the store, before a name is looked up
@@ -210,6 +217,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         Some("doctor") => std::process::exit(crate::cli::doctor(&a)),
         // what to give a program (Open WebUI, Continue, Claude Code, an SDK) so that it talks to the server that runs here
         Some("connect") => std::process::exit(crate::connect::connect(&a)),
+        // OpenCode, a coding agent of its own project, opened on the model that runs here (src/code.rs)
+        Some("code") => std::process::exit(crate::code::code(&a)),
         Some("login") => std::process::exit(crate::cli::login(&a)),
         Some("supports") => std::process::exit(crate::cli::supports(&a)),
         Some("preflight") => std::process::exit(crate::cli::preflight(&a)),

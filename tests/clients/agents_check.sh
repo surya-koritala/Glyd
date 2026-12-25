@@ -1,10 +1,10 @@
 #!/bin/bash
 # Agent clients against one running server, each in a throwaway environment and each through a task that takes tool calls: Claude Code (the
-# Anthropic API) and Continue's command line `cn` (the OpenAI API), each in a Node container, and Hermes Agent (the OpenAI API) in a virtual
-# environment. The task: a file holds a code word made for this run; read it, write the word alone into another file, and say it. Checked: the
+# Anthropic API), Continue's command line `cn` and OpenCode (the OpenAI API), each in a Node container, and Hermes Agent (the OpenAI API) in a
+# virtual environment. The task: a file holds a code word made for this run; read it, write the word alone into another file, and say it. Checked: the
 # file the agent wrote holds the word, its reply says it, and its own record of the session has the tool calls. Each client's newest release.
 #
-#   tests/clients/agents_check.sh http://127.0.0.1:8000 [--key KEY] [--out DIR] [--only claude|continue|hermes]
+#   tests/clients/agents_check.sh http://127.0.0.1:8000 [--key KEY] [--out DIR] [--only claude|continue|opencode|hermes]
 #
 # Needs docker (the image node:22-slim) and python3 with venv on Linux (the containers use the host's network to reach the server). Start the
 # server with room for an agent's tools and instructions: `glyd serve MODEL --context 65536`. The words are the model's: run it against a model
@@ -93,6 +93,33 @@ print(n)' "$W/continue-home/.continue/sessions")
   verdict continue "$(cat "$OUT/continue-reply.txt")" "$calls"
 }
 
+# (the settings `glyd connect opencode` prints and `glyd code` gives, in the environment; the window is the server's own)
+opencode() {
+  project opencode
+  local settings model window
+  read -r model window < <(curl -s -H "Authorization: Bearer $KEY" "$URL/v1/models" | python3 -c 'import json,sys
+m = json.load(sys.stdin)["data"][0]
+print(m["id"], m.get("max_model_len") or 32768)')
+  settings=$(python3 -c 'import json,sys
+url, model, window = sys.argv[1], sys.argv[2], int(sys.argv[3])
+to = {"baseURL": url + "/v1", "apiKey": "{env:GLYD_API_KEY}", "headerTimeout": False}
+takes = {"tools": True, "input": ["text"], "output": ["text"]}
+one = {"name": model, "capabilities": takes, "limit": {"context": window, "output": min(8192, window // 4)}}
+print(json.dumps({"model": "glyd/" + model, "providers": {"glyd": {"name": "Glyd", "package": "@opencode/ai/providers/openai-compatible", "settings": to, "models": {model: one}}}}))' "$URL" "$model" "$window")
+  "${NODE[@]}" -w /w/opencode -e HOME=/w/opencode-home -e GLYD_API_KEY="$KEY" -e OPENCODE_CONFIG_CONTENT="$settings" -e OPENCODE_DISABLE_FREE_MODELS=1 \
+    -e OPENCODE_DISABLE_MODELS_FETCH=1 node:22-slim bash -c 'npm install -g -q @opencode/cli > /w/npm-opencode.log 2>&1 || { cat /w/npm-opencode.log; exit 99; }
+      opencode --version >&2
+      opencode run --standalone --auto --format json "$0"' "$TASK" > "$OUT/opencode.jsonl" 2> "$OUT/opencode-stderr.txt"
+  local reply calls
+  reply=$(python3 -c 'import json,sys
+for l in open(sys.argv[1]):
+    try: e = json.loads(l)
+    except ValueError: continue
+    if e.get("type") == "text": print((e.get("part") or {}).get("text") or "")' "$OUT/opencode.jsonl")
+  calls=$(grep -c '"type":"tool_use"' "$OUT/opencode.jsonl")
+  verdict opencode "$reply" "$calls"
+}
+
 hermes() {
   project hermes
   python3 -m venv "$W/hermes-venv" && "$W/hermes-venv/bin/pip" install -q hermes-agent > "$W/pip-hermes.log" 2>&1 || { cat "$W/pip-hermes.log"; bad=$((bad + 1)); return; }
@@ -115,10 +142,10 @@ EOF
   verdict hermes "$(cat "$OUT/hermes-reply.txt")" "$calls"
 }
 
-for c in claude continue hermes; do
+for c in claude continue opencode hermes; do
   [ -z "$ONLY" ] || [ "$ONLY" = "$c" ] || continue
   echo "== $c"
-  case $c in claude) claude ;; continue) continue_cli ;; hermes) hermes ;; esac
+  case $c in claude) claude ;; continue) continue_cli ;; opencode) opencode ;; hermes) hermes ;; esac
 done
 echo "== $bad failed in all (records in $OUT)"
 exit $bad

@@ -724,6 +724,40 @@ mod tests {
         assert_eq!(at(&parse(&body), &["stop_reason"]).as_str(), Some("max_tokens"), "{body}");
     }
 
+    /// A thought that a family with a reader of its own (Gemma 4) writes after its answer has begun is a thinking block between two of text, and no text where no
+    /// thinking was asked for; a channel with nothing in it leaves no block and no mark.
+    #[test]
+    fn a_thought_within_the_answer_is_a_block_of_its_own() {
+        let ask_of = |reply: &str, extra: &str| {
+            let addr = crate::server::tests::serve_script_marked(reply, crate::server::tests::gemma_template(), "<turn|>");
+            let q = r#"{"max_tokens":200,"temperature":0,"stream":true,"messages":[{"role":"user","content":"hi"}]"#;
+            let (st, body) = ask(addr, &format!("{q}{extra}}}"));
+            assert!(st == 200 && !body.contains("think>") && !body.contains("channel"), "{body}");
+            let mut blocks: Vec<(String, String)> = Vec::new();
+            for e in events(&body) {
+                match at(&e, &["type"]).as_str() {
+                    Some("content_block_start") => blocks.push((sv(&e, &["content_block", "type"]).unwrap().to_string(), String::new())),
+                    Some("content_block_delta") => {
+                        let said = sv(&e, &["delta", "text"]).or_else(|| sv(&e, &["delta", "thinking"])).unwrap_or_default();
+                        blocks.last_mut().unwrap().1.push_str(said);
+                    }
+                    _ => {}
+                }
+            }
+            blocks
+        };
+        let block = |kind: &str, text: &str| (kind.to_string(), text.to_string());
+        let think = r#","thinking":{"type":"enabled","budget_tokens":1024}"#;
+        let reply = "Let me look.\n<|channel>thought\nIs it a string?<channel|>It is mended.<turn|>";
+        // (a reply to a request for thinking begins with a thinking block, empty where the model wrote none first)
+        let first = block("thinking", "");
+        let said = [first.clone(), block("text", "Let me look.\n"), block("thinking", "Is it a string?"), block("text", "It is mended.")];
+        assert_eq!(ask_of(reply, think), said);
+        assert_eq!(ask_of(reply, ""), [block("text", "Let me look.\nIt is mended.")]);
+        let empty = "Let me look.\n<|channel>thought\n<channel|>It is mended.<turn|>";
+        assert_eq!(ask_of(empty, think), [first, block("text", "Let me look.\nIt is mended.")]);
+    }
+
     /// The stream as the SDK reads it: `message_start`, a `ping`, each block started, its deltas, stopped, then `message_delta` with the stop reason and the usage, and `message_stop`; every event's name is its type.
     #[test]
     fn a_message_streamed() {

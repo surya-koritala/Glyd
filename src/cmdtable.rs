@@ -212,7 +212,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("cluster", "SPEC", "plan for the machines of a glyd cluster before they are joined: each machine's free GPU memory in GiB, with its free computer memory after a colon where known (16,16,24 or 16:32,24:64); each machine's layers and bytes are printed").on(&["fit"]),
     Flag::new("collectives", "WHICH", "for a model no one GPU holds: nccl puts every layer across the GPUs of this computer and gathers their slices with NVIDIA's NCCL (libnccl.so.2, found when asked for; glyd ships none); own leaves how the model is spread to the plan, and its gathers are glyd's own").global("own").on(&["run", "serve", "batch", "fit"]),
     Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file").on(&["serve", "ps", "stop", "service", "config"]),
-    Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "costs", "bench"]),
+    Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "costs", "bench", "code"]),
     Flag::new("device", "WHERE", "where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the dense models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
     Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").model("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
     Flag::new("drain-delay", "SECS", "on SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins").global("0").on(&["serve", "service"]),
@@ -831,12 +831,27 @@ pub const CMDS: &[Cmd] = &[
         name: "connect",
         args: "[TOOL]",
         summary: "what to give a program so that it talks to the server on this computer",
-        detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed. A server with \
+        detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, OpenCode and curl; nothing is changed. A server with \
                  --tls-cert is found over HTTPS with --tls-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines \
                  then say https and name the file to trust.",
         flags: &[],
         own: &[
             Flag::new("tls-ca", "FILE", "the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS"),
+        ],
+    },
+    Cmd {
+        name: "code",
+        args: "[MODEL] [-- WORDS]",
+        summary: "OpenCode, a coding agent, opened on a model that runs on this computer",
+        detail: "OpenCode (https://opencode.ai) is a project of its own and is installed from there; Glyd gives it the model and changes none of its files. A server or \
+                 the background service that runs here already is used, once it has proved that it is this account's; else MODEL is served for as long as OpenCode is \
+                 open. The other providers you have set up in OpenCode stay in its list of models. WORDS go to OpenCode as they are (--auto, --prompt TEXT, \
+                 run TASK), but for those that would replace the model, the server or the folder; -- --session ID goes on with a conversation, and the line to do \
+                 so is printed when OpenCode ends.",
+        flags: &[],
+        own: &[
+            Flag::new("dir", "FOLDER", "the folder to work in (this one)"),
+            Flag::new("web", "", "OpenCode's page in the browser in place of its screen in this terminal"),
         ],
     },
     Cmd {
@@ -1047,6 +1062,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("plain"),
     DevFlag::value("plan").but(&["storebench"]),
     DevFlag::value("plant"),
+    DevFlag::switch("poor-rate"),
     DevFlag::value("pos"),
     DevFlag::value("positions"),
     DevFlag::switch("precise"),
@@ -1074,6 +1090,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("ref-from"),
     DevFlag::switch("refuse"),
     DevFlag::value("refused"),
+    DevFlag::switch("remade"),
     DevFlag::value("repo"),
     DevFlag::value("report").but(&["tiercheck"]),
     DevFlag::value("resident"),
@@ -1095,6 +1112,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("sessions"),
     DevFlag::value("shapes"),
     DevFlag::value("share"),
+    DevFlag::switch("shared-tile"),
     DevFlag::value("side"),
     DevFlag::switch("sidecar"),
     DevFlag::switch("sim"),
@@ -1214,6 +1232,7 @@ const FIRST: &[(&str, &[(&str, &str, &str)])] = &[
         &[
             ("run", "MODEL", "chat with a model, in this terminal and in a browser"),
             ("serve", "MODEL", "the OpenAI-compatible API and the chat page"),
+            ("code", "[MODEL]", "a coding agent in this folder, on a local model"),
             ("connect", "[TOOL]", "what to give a program so that it uses that server"),
         ],
     ),
@@ -1774,7 +1793,7 @@ mod tests {
         for (command, f, takes) in [
             ("fit", "port", "run, serve, ps, stop, kv, service, broker, bench, connect"),
             ("run", "users", "serve, service, fit, bench, batch"),
-            ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, batch"),
+            ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, batch, code"),
             ("ls", "lora", "serve, batch"),
             ("serve", "prompt", "run, kv, preflight, costs"),
         ] {

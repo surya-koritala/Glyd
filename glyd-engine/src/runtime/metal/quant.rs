@@ -78,6 +78,8 @@ pub struct QMat {
     aux: Buf,
     base: Buf,
     words: [u32; 3],
+    /// `in_halves` of a block layout of the kernels made for speed; false of any other.
+    halves: bool,
 }
 
 /// The refusal of a pack, in words.
@@ -112,6 +114,13 @@ fn literals_bounded(data: &[u8], blocks: &[u8], base: &[i32]) -> bool {
         let list = b.len() - digits - r0;
         8 * list / 18 <= t1
     })
+}
+
+/// Whether every weight of a block layout of `bits` a code with these scales (bf16, little-endian) is, times 4,096, a normal 16-bit float exactly (products.metal's
+/// `turns`): each scale 0, or at least 2^-26 (a weight is no smaller than its scale) and below 2^(5 - bits) (none is larger than 2^(bits - 1) times it).
+fn in_halves(scales: &[u8], bits: u32) -> bool {
+    let within = 127 - 26..127 + 5 - bits as u16;
+    scales.chunks_exact(2).map(|s| u16::from_le_bytes([s[0], s[1]]) & 0x7fff).fold(true, |all, s| all & (s == 0 || within.contains(&(s >> 7))))
 }
 
 impl QMat {
@@ -168,7 +177,8 @@ impl QMat {
             Fmt::Tiered | Fmt::Compact => gpu.upload(&p.block_base)?,
             _ => gpu.buffer(4)?,
         };
-        Ok(QMat { fmt, rows: p.rows, cols: p.cols, data: gpu.upload(&p.data)?, aux: gpu.upload(&p.blocks)?, base, words })
+        let halves = matches!(fmt, Fmt::Int6 | Fmt::Int5 | Fmt::Int4) && in_halves(&p.blocks, fmt.code());
+        Ok(QMat { fmt, rows: p.rows, cols: p.cols, data: gpu.upload(&p.data)?, aux: gpu.upload(&p.blocks)?, base, words, halves })
     }
 
     /// A pack in a row layout of `bits` (pack::pack_rows: P [R, C], the linear [C, R] turned), held to its shape (columns of runs of 32, each row
@@ -183,7 +193,16 @@ impl QMat {
             return no(format!("in a row layout of [{r}, {c}] whose rows or scales are not its shape's"));
         }
         let fmt = Fmt::Rows(bits);
-        Ok(QMat { fmt, rows: c, cols: r, data: gpu.upload(&p.data)?, aux: gpu.upload(&p.blocks)?, base: gpu.buffer(4)?, words: [stride as u32, 0, 0] })
+        Ok(QMat {
+            fmt,
+            rows: c,
+            cols: r,
+            data: gpu.upload(&p.data)?,
+            aux: gpu.upload(&p.blocks)?,
+            base: gpu.buffer(4)?,
+            words: [stride as u32, 0, 0],
+            halves: false,
+        })
     }
 
     /// A pack in penguin's 12-bit layout, held to its shape (its base hb 0-120 and its words, its exception runs rising from 0 and inside its list)
@@ -201,7 +220,8 @@ impl QMat {
             return no("whose exceptions' runs do not rise from 0 inside its list");
         }
         let exc = if p.exc.is_empty() { gpu.buffer(4)? } else { gpu.upload(&p.exc)? };
-        Ok(QMat { fmt: Fmt::Twelve, rows: p.rows, cols: p.cols, data: gpu.upload(&p.data)?, aux: exc, base: gpu.upload(&p.exc_base)?, words: [p.sym[0], 0, 0] })
+        let (data, base) = (gpu.upload(&p.data)?, gpu.upload(&p.exc_base)?);
+        Ok(QMat { fmt: Fmt::Twelve, rows: p.rows, cols: p.cols, data, aux: exc, base, words: [p.sym[0], 0, 0], halves: false })
     }
 
     /// The bytes the pack holds on the GPU.
@@ -215,12 +235,19 @@ impl QMat {
 
     /// The pack as the format kernels' launchers take it (`Pass::gq_product` and its kin hold each of its buffers to its shape's reach).
     fn pack(&self) -> PackRef<'_> {
-        PackRef { data: &self.data, aux: &self.aux, base: &self.base, fmt: self.fmt.code(), words: self.words, rows: self.rows, cols: self.cols }
+        let QMat { fmt, rows, cols, ref data, ref aux, ref base, words, halves } = *self;
+        PackRef { data, aux, base, fmt: fmt.code(), words, rows, cols, halves }
     }
 
     /// A row layout's pack: P [inputs, outputs], the linear turned.
     fn rows_ref(&self, bits: u32) -> RowsRef<'_> {
         RowsRef { data: &self.data, blocks: &self.aux, bits, r: self.cols, c: self.rows }
+    }
+
+    /// `in_halves`, as it was found when the pack was made.
+    #[cfg(test)]
+    pub fn halves(&self) -> bool {
+        self.halves
     }
 
     /// y [tokens, rows] = x [tokens, cols] times this matrix turned, in `p`.
@@ -441,6 +468,21 @@ mod tests {
     /// bf16 words of `n` values drawn from `name` in [-a, a].
     fn bf16s(name: &str, n: usize, a: f32) -> Vec<u16> {
         fill(name, n, -a, a).into_iter().map(|v| (v.to_bits() >> 16) as u16).collect()
+    }
+
+    /// The scales whose weights a 16-bit float holds 4,096 times: every bf16, at each width of a code, against the weights it makes.
+    #[test]
+    fn a_scale_is_in_halves_where_all_its_weights_are() {
+        // (a normal 16-bit float: eleven bits of a power from 2^-14 to 2^15)
+        let normal = |v: f32| v == 0.0 || (2f32.powi(-14)..=65504.0).contains(&v.abs()) && v.to_bits() & 0x1fff == 0;
+        for bits in [6u32, 5, 4] {
+            for s in 0..=u16::MAX {
+                let v = f32::from_bits((s as u32) << 16);
+                let all = v.is_finite() && (1..=1 << (bits - 1)).all(|c| normal(crate::runtime::reference::bf16(v * c as f32) * 4096.0));
+                assert_eq!(in_halves(&s.to_le_bytes(), bits), all, "{bits} bits, a scale of {v:e}");
+            }
+        }
+        assert!(in_halves(&[], 6) && !in_halves(&[0, 0, 0x80, 0x7f], 6));
     }
 
     /// bf16 words whose exponents spread wide (some far from the rest): penguin's tiered layout then takes escapes of every tier, literals and steps

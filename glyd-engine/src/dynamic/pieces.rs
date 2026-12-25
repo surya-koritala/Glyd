@@ -227,19 +227,22 @@ impl super::Dyn {
         for b in &self.big.slots {
             b.fill_async(0, self.dev.stream)?;
         }
+        // (as a pass that holds a prompt's rows says them (`Dyn::dec`): one of 17 rows and more that all decode is eager where its products are others (`pieces_pass`), and up to 16 rows the products
+        // are the same ones either way. With no word here a set of 17 to 64 rows held the products of rows that decode, and a prompt's chunk replayed them)
+        self.dec.set(0);
         self.pmode.set(Mode::Warm);
         let r = self.forward(&self.big, n, (pp, pp), 1);
         self.pmode.set(Mode::Eager);
-        r?;
-        self.dev.sync()?;
-        self.pieces_capture(n, (pp, pp), 1)
+        let r = r.and_then(|_| self.dev.sync()).and_then(|_| self.pieces_capture(n, (pp, pp), 1));
+        self.dec.set(usize::MAX);
+        r
     }
 
     /// A pass of the big model on its `n` rows (the embedding queued), which no whole graph takes: its pieces' replay where its size's set was captured (`Pieces::meet`;
     /// in a check, captured first where none is); else eager.
     pub(super) unsafe fn pieces_pass(&mut self, n: usize, pos: (u64, u64), head: usize) -> crate::ffi::Result<()> {
         // (17 rows and more that all decode take other products than a prompt's as many rows (`Dyn::lin_whole`), and a set of pieces is found by its rows alone: such a pass eager)
-        let few = n > super::rows::EXACT_ROWS && self.dec.get() >= n && n <= self.skinny.most();
+        let few = n > super::rows::EXACT_ROWS && self.dec.get() >= n && n <= if self.tiles() { crate::skinny::TILE_ROWS } else { self.skinny.most() };
         if few || !self.pieces_on() || !self.pieces_take(n) {
             return self.forward(&self.big, n, pos, head);
         }

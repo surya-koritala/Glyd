@@ -26,6 +26,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("ollama", "programs that talk to Ollama: the ollama libraries, LangChain's ChatOllama"),
     ("open-webui", "Open WebUI in a container"),
     ("continue", "Continue (VS Code and JetBrains): chat and autocomplete"),
+    ("opencode", "OpenCode, a coding agent (glyd code opens it with nothing to set up)"),
     ("curl", "a request by hand"),
 ];
 
@@ -37,6 +38,8 @@ pub struct Found {
     /// Found over TLS (`--tls-ca`): the file of the authority that signed the server's certificate, which the lines name for the programs to trust.
     pub tls_ca: Option<String>,
     pub model: String,
+    /// The model's context window, where the server's list says it (the background service's does not).
+    pub window: Option<usize>,
 }
 
 /// A request's answer: (the status, the body).
@@ -73,6 +76,16 @@ fn get(addr: SocketAddr, host: &str, path: &str, key: Option<&str>, tls: Option<
     Some((head.split_whitespace().nth(1)?.parse().ok()?, body.to_string()))
 }
 
+/// Whether what answers on `port` of this computer says it is a Glyd: by its list of models, or, where it has a key, by its refusal. Any program can say either.
+pub(crate) fn says_it_is_glyd(port: u16) -> bool {
+    let owner = |body: &str| Some(glyd_gpu::json::parse(body).ok()?.get("data")?.as_array()?.first()?.get("owned_by")?.as_str()? == "glyd");
+    match get(SocketAddr::from(([127, 0, 0, 1], port)), &format!("127.0.0.1:{port}"), "/v1/models", None, None) {
+        Some((200, body)) => owner(&body) == Some(true),
+        Some((401, refusal)) => refusal.contains(KEY_REFUSAL),
+        _ => false,
+    }
+}
+
 /// The client side of TLS for `--tls-ca FILE`: the authorities in FILE (PEM) and no other, so a server is found over HTTPS only where its certificate is one
 /// of theirs for the name asked. Err: why the file does not do, in words.
 #[cfg(not(target_arch = "wasm32"))]
@@ -101,7 +114,7 @@ pub fn tls_client(file: &str) -> Result<TlsClient, String> {
 }
 
 /// What the server's refusal of a missing key says (`server::error_body`'s 401): the mark of a Glyd server among the programs on these ports.
-const KEY_REFUSAL: &str = "the server's key is needed as";
+pub(crate) const KEY_REFUSAL: &str = "the server's key is needed as";
 
 /// Whether `host` is this computer's own (the only place a key is sent).
 fn is_loopback(host: &str) -> bool {
@@ -155,7 +168,8 @@ pub fn find_with(host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(
         if let Some(m) = first.filter(|m| m.get("owned_by").and_then(|o| o.as_str()) == Some("glyd")) {
             // (a name that is not plain is the server's to say, not a shell's to read: the lines then say MODEL)
             let model = m.get("id").and_then(|i| i.as_str()).filter(|n| plain_name(n)).unwrap_or("").to_string();
-            return Some(Found { host: host.to_string(), port: p, tls_ca: tls.map(|t| t.0.to_string()), model });
+            let window = m.get("max_model_len").and_then(|n| n.as_u64()).map(|n| n as usize).filter(|n| *n > 0);
+            return Some(Found { host: host.to_string(), port: p, tls_ca: tls.map(|t| t.0.to_string()), model, window });
         }
     }
     None
@@ -203,6 +217,14 @@ pub fn settings(tool: &str, f: &Found, key: bool, linux: bool) -> Option<String>
             "# ~/.continue/config.yaml (add under models):\nmodels:\n  - name: Glyd\n    provider: openai\n    model: {model}\n    apiBase: {base}/v1\n    apiKey: {}\n    roles: [chat, edit, apply]\n  - name: Glyd autocomplete\n    provider: ollama\n    model: {model}\n    apiBase: {base}\n    roles: [autocomplete]\n",
             if key { "YOUR_GLYD_API_KEY" } else { "none" }
         ),
+        "opencode" => {
+            let given = crate::code::Given { name: model, base: &base, window: f.window.unwrap_or(32_768), images: false, key: key.then_some("GLYD_API_KEY") };
+            let text = serde_json::to_string_pretty(&crate::code::settings(&given)).unwrap_or_default();
+            format!(
+                "{trust}# OpenCode (https://opencode.ai): glyd code opens it on this model with nothing to set up. To have the model in every session of yours, put this in\n# ~/.config/opencode/opencode.json. \"context\" is the server's window{}\n{text}\n",
+                if f.window.is_some() { "" } else { ": set it to your model's" }
+            )
+        }
         "curl" => format!(
             "curl -s{} {base}/v1/chat/completions -H 'Content-Type: application/json'{} -d '{{\"model\":\"{name}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Say hi\"}}]}}'\n",
             ca.map_or(String::new(), |c| format!(" --cacert {c}")),
@@ -264,7 +286,7 @@ pub fn connect(a: &Args) -> i32 {
                     "glyd: a server with --tls-cert does not answer plain HTTP: give glyd connect --tls-ca FILE, the authority that signed its certificate"
                 );
             }
-            Found { host, port: port.unwrap_or(DEFAULT_PORT), tls_ca: tls.as_ref().map(|t| t.0.clone()), model: String::new() }
+            Found { host, port: port.unwrap_or(DEFAULT_PORT), tls_ca: tls.as_ref().map(|t| t.0.clone()), model: String::new(), window: None }
         }
     };
     if found.is_some() {
@@ -285,7 +307,7 @@ mod tests {
     use super::*;
 
     fn found() -> Found {
-        Found { host: "127.0.0.1".into(), port: 8001, tls_ca: None, model: "Qwen/Qwen3-8B".into() }
+        Found { host: "127.0.0.1".into(), port: 8001, tls_ca: None, model: "Qwen/Qwen3-8B".into(), window: Some(40_960) }
     }
 
     #[test]
@@ -311,6 +333,14 @@ mod tests {
         let c = s("continue", false, true);
         assert!(c.contains("apiBase: http://127.0.0.1:8001/v1") && c.contains("provider: ollama") && c.contains("roles: [autocomplete]"), "{c}");
         assert!(s("curl", true, true).contains("Authorization: Bearer $GLYD_API_KEY"));
+        // OpenCode: its settings as a file of its own reads them, the key by its variable's name, the window as the server says it
+        let o = s("opencode", true, true);
+        let v: serde_json::Value = serde_json::from_str(&o[o.find('{').unwrap()..]).unwrap();
+        assert_eq!(v["model"], "glyd/Qwen/Qwen3-8B");
+        assert_eq!(v["providers"]["glyd"]["settings"]["baseURL"], "http://127.0.0.1:8001/v1");
+        assert_eq!(v["providers"]["glyd"]["settings"]["apiKey"], "{env:GLYD_API_KEY}");
+        assert_eq!(v["providers"]["glyd"]["models"]["Qwen/Qwen3-8B"]["limit"]["context"], 40_960);
+        assert!(!s("opencode", false, true).contains("apiKey") && !o.contains("set it to your model's"), "{o}");
         // the key itself is in none of them
         for (t, _) in TOOLS {
             assert!(!settings(t, &f, true, true).unwrap().contains("sk-"), "{t}");
@@ -328,7 +358,7 @@ mod tests {
         let addr = crate::server::listen("127.0.0.1:0", "Qwen/Qwen3-8B", 4096, Some("k".to_string()), true, tx).unwrap();
         assert_eq!(
             find("127.0.0.1", Some(addr.port()), Some("k")),
-            Some(Found { host: "127.0.0.1".into(), port: addr.port(), tls_ca: None, model: "Qwen/Qwen3-8B".into() })
+            Some(Found { host: "127.0.0.1".into(), port: addr.port(), tls_ca: None, model: "Qwen/Qwen3-8B".into(), window: Some(4096) })
         );
         // wrong key, none given, or nothing there: none
         assert_eq!(find("127.0.0.1", Some(addr.port()), Some("wrong")), None);

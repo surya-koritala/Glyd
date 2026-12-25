@@ -157,6 +157,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/moe_hb.cu");
     println!("cargo:rerun-if-changed=kernels/moe_hbg.cu");
     println!("cargo:rerun-if-changed=kernels/nemotron.cu");
+    println!("cargo:rerun-if-changed=kernels/scan.cu");
     println!("cargo:rerun-if-changed=kernels/short_conv.cu");
     println!("cargo:rerun-if-changed=kernels/delta.cu");
     println!("cargo:rerun-if-changed=kernels/held.cu");
@@ -171,6 +172,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/cb2_prefill.cu");
     println!("cargo:rerun-if-changed=kernels/experts.cu");
     println!("cargo:rerun-if-changed=kernels/skinny.cu");
+    println!("cargo:rerun-if-changed=kernels/tile.cu");
     println!("cargo:rerun-if-changed=kernels/qwen4x.cu");
     println!("cargo:rerun-if-changed=kernels/vision.cu");
     println!("cargo:rerun-if-changed=kernels/tower.cu");
@@ -250,6 +252,10 @@ fn main() {
     let known = Command::new(&nvcc).arg("--list-gpu-arch").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let has = |a: &str| known.lines().any(|l| l.trim() == format!("compute_{a}"));
     let mut archs = env::var("GLYD_ENGINE_ARCHS").unwrap_or_else(|_| "80 86 89 90a".to_string());
+    // (compiled for plain 90, the products made of Hopper's own instructions are a trap each, and an H100 is given them all the same: a lossless model ends in a launch failure)
+    if archs.split_whitespace().any(|a| a == "90") {
+        panic!("GLYD_ENGINE_ARCHS=\"{archs}\": 90 lacks the instructions of the matrix products an H100 or an H200 runs, which are built as 90a: write 90a");
+    }
     if release && env::var_os("GLYD_ENGINE_ARCHS").is_none() {
         for a in ["75", "100", "120"] {
             if !has(a) {

@@ -3,7 +3,7 @@
 
 use crate::args::Args;
 use crate::chat::{Chat, Message};
-use crate::conv::{Gen, Part, Request, Splitter, Talk};
+use crate::conv::{Gen, Part, Request, Talk};
 use crate::dev::{Dev, Gpu};
 use crate::dynamic::split::{Kept, KeptIn, OneGpuLoad};
 use crate::gpu_ops::GpuOps;
@@ -2231,8 +2231,10 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                 // (the step watchdog's bound: the operator's, else sized where the engine runs from the longest pass a round may hold)
                 crate::runtime::context::Context::current().watch.set_operator(watchdog_of(a).unwrap_or(None));
                 let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
-                if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
-                    ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));
+                match (sched.host_tier_state(), a.has("kv-host-memory")) {
+                    ((false, Some(why)), true) => ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}.")),
+                    ((true, _), _) => ui.borrow_mut().line(&crate::runtime::context::Context::current().figures.kv_host.line()),
+                    _ => {}
                 }
                 if let Some(k) = kept.take() {
                     sched.take_in(k);
@@ -2447,22 +2449,23 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
     let messages = vec![Message::new("user", &content)];
     let mut request = Request { params: defaults.clone(), thinking, max_new: bounds.max_new, ..Request::default() };
     request.params.seed = sampler::fresh_seed();
-    let mut split = Splitter::new(talk.opens_thinking(&messages, &request));
-    let (mut thought, mut answered, mut ended) = (false, false, true);
+    let mut split = talk.splitter(&messages, &request);
+    // (the part shown last, and whether its line has ended)
+    let (mut thought, mut answered, mut last) = (false, false, None::<(Part, bool)>);
     let tty_err = crate::term::styled(std::io::stderr().is_terminal());
     let mut show = |parts: Vec<(Part, String)>| {
         for (part, t) in parts {
+            // (the thinking and the answer have lines of their own: the thinking ran into the answer's first words where it did not end in one)
+            if last.is_some_and(|(p, ended)| p != part && !ended) {
+                eprintln!();
+            }
+            last = Some((part, t.ends_with('\n')));
             match part {
                 Part::Reasoning => {
                     thought = true;
-                    ended = t.ends_with('\n');
                     eprint!("{}", dim(&crate::ui::clean(&t), tty_err));
                 }
                 Part::Content => {
-                    // (the thinking ends its line before the answer: it ran into the answer's first words where it did not end in one)
-                    if thought && !answered && !ended {
-                        eprintln!();
-                    }
                     answered = true;
                     out(&crate::ui::clean(&t));
                 }
@@ -2509,7 +2512,7 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
         Ok(o) => {
             out("\n");
             // (a thinking that never reached an answer ends its line before what is said of it)
-            if thought && !answered && !ended {
+            if thought && !answered && last.is_some_and(|(_, ended)| !ended) {
                 eprintln!();
             }
             // (the thinking was closed for the model, at its budget: said, with what sets the budget)
@@ -2599,7 +2602,6 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
             break;
         }
         let t0 = Instant::now();
-        let mut split = Splitter::new(false);
         let mut show = term::Show::new(std::io::stdout(), styled);
         let mut ended = None;
         loop {
@@ -2607,7 +2609,7 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
                 abort.store(true, Ordering::Relaxed);
             }
             match orx.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(Piece::Text(t)) => split.feed(&t).into_iter().for_each(|(part, t)| show.part(part, &t)),
+                Ok(Piece::Text(part, t)) => show.part(part, &t),
                 Ok(Piece::End(r)) => {
                     ended = Some(r);
                     break;
@@ -2617,7 +2619,6 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
             }
         }
         sig::BUSY.store(false, Ordering::Relaxed);
-        split.finish().into_iter().for_each(|(part, t)| show.part(part, &t));
         show.end();
         let said = std::mem::take(&mut show.answer);
         match ended {
@@ -2657,12 +2658,15 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
 // (the lossy paths' work, context bounds, host margin and Gemma's draft and chunk are src/plan.rs's constants, with the one reserve)
 
 /// The draft model to draft with (a row's own draft model, src/support.rs `Lossy::draft`: Gemma 4's "-assistant"): `--draft DIR`, else the model directory's `draft/`
-/// where it has a config.json; none with `--no-draft`.
+/// where it has a config.json, or that of the folder MODEL names (a release at a level runs from its packed copy in the cache, which has none); none with
+/// `--no-draft`.
 pub(crate) fn draft_dir(a: &Args, dir: Option<&Path>) -> Option<PathBuf> {
     if a.has("no-draft") {
         return None;
     }
-    a.flag("draft").map(PathBuf::from).or_else(|| dir.map(|d| d.join("draft")).filter(|d| d.join("config.json").exists()))
+    let named = || a.pos.get(1).map(|m| PathBuf::from(level(m, false).map_or(m.as_str(), |(m, _)| m)));
+    let beside = |d: PathBuf| Some(d.join("draft")).filter(|d| d.join("config.json").exists());
+    a.flag("draft").map(PathBuf::from).or_else(|| dir.map(Path::to_path_buf).and_then(beside)).or_else(|| named().and_then(beside))
 }
 
 /// Whether the draft model in `d` is a row's own draft kind, which its family's loader loads beside the model (Gemma 4's "-assistant": src/dynamic/split.rs
@@ -2671,10 +2675,10 @@ pub(crate) fn own_draft_kind(d: &Path) -> bool {
     ModelConfig::load(d).is_ok_and(|c| c.model_type.ends_with("_assistant") || c.text_type.ends_with("_assistant"))
 }
 
-/// The draft model in `d`, beside the model in `dir`, by its name: `--draft`'s directory, else the repo published beside the release that `dir` was packed from,
+/// The draft model in `d`, beside the model in `dir`, by its name: `--draft`'s directory or the named folder's, else the repo published beside the release that `dir` was packed from,
 /// which its glyd.json names (a pre-packed repo's own name is a shorter one, and beside it no draft model is published); never a folder of the cache.
-fn drafter_said(a: &Args, d: &Path, dir: &Path) -> String {
-    if a.flag("draft").is_some() {
+fn drafter_said(d: &Path, dir: &Path) -> String {
+    if !d.starts_with(dir) {
         return dir_said(d);
     }
     let from = v7_manifest(dir).ok().flatten().and_then(|(_, m)| Some(m.get("source")?.get("repo")?.as_str()?.to_string()));
@@ -2687,9 +2691,10 @@ pub(crate) fn draft_left(a: &Args, dir: &Path) -> Option<String> {
     use crate::plan::sizing::{own_draft_for, users_asked};
     let users = users_asked(a).ok().filter(|&n| !own_draft_for(n))?;
     let d = draft_dir(a, Some(dir)).filter(|d| own_draft_kind(d))?;
-    let drafter = drafter_said(a, &d, dir);
+    let drafter = drafter_said(&d, dir);
     Some(format!(
-        "Not loaded for {users} users: {drafter}, which guesses for one user at a time. With --users 1 it is loaded, and further requests wait in order."
+        "Not loaded for {users} users: {drafter}, which guesses for {most} at once and no more. With --users {most} it is loaded, and further requests wait in order.",
+        most = crate::plan::DRAFT_USERS
     ))
 }
 
@@ -2732,7 +2737,8 @@ fn work_lossy(e: &mut dyn Gen, tok: &Tok, chat: Option<&Chat>, rx: &mpsc::Receiv
             Job::Term { messages, request, out, abort } => {
                 let mut talk = Talk { e: &mut *e, tok, chat };
                 let sink = out.clone();
-                let r = talk.reply_marked(&messages, &request, &mut |t| sink.send(Piece::Text(t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
+                let r =
+                    talk.reply_parts(&messages, &request, &mut |part, t| sink.send(Piece::Text(part, t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
                 let _ = out.send(Piece::End(r.map_err(|e| e.to_string())));
             }
             Job::Stop => return,
@@ -3495,14 +3501,37 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     }
     // (drafted where its loader takes a draft model and one is found: the big model checks every draft token, so the tokens are its own; greedy replies draft,
     // sampled ones step)
+    // (beside several users it follows them all, and guesses what rides in their steps: `Dyn::head_follows`)
+    let beside = plan.head.held().filter(|_| one.drafts);
+    let most = beside.map_or(8, |h| h.guesses);
     let draft = draft_dir(a, Some(dir))
-        .filter(|d| one.drafts && plan.draft > 0 && own_draft_kind(d))
-        .map(|d| (d, a.num("draft-tokens", 8usize).unwrap_or(8).clamp(1, plan.chunk - 1)));
+        .filter(|d| one.drafts && (plan.draft > 0 || beside.is_some()) && own_draft_kind(d))
+        .map(|d| (d, a.num("draft-tokens", most).unwrap_or(most).clamp(1, if beside.is_some() { most } else { plan.chunk - 1 })));
+    // (one made for another model is named before anything is loaded: where --draft asks for it the start ends here, and one that lies beside the model is left out. Several users' plan has left that one
+    // out already, and says so itself)
+    let found = draft_dir(a, Some(dir)).filter(|d| one.drafts && own_draft_kind(d));
+    let misfit = found.and_then(|at| Some((drafter_said(&at, dir), crate::dynamic::split::described_draft(&d, &at, m)?.err()?.msg)));
+    if let Some((by, why)) = &misfit {
+        let what = format!("{by} is not a draft model of {name}: {why}");
+        if a.flag("draft").is_some() {
+            return Err(Refusal::new(what, "--draft takes the draft model that was made for this model; --no-draft starts without one"));
+        }
+        if draft.is_some() {
+            ui.borrow_mut().line(&format!("Not loaded: {what}. --draft DIR names the right one, and --no-draft leaves this one alone."));
+        }
+    }
+    let draft = draft.filter(|_| misfit.is_none());
     // (a draft model of any family, where one is named or found beside the model and is not the row's own kind: the plan kept its memory)
     let other = draft_dir(a, Some(dir)).filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
-    if let Some((d, k)) = &draft {
-        let drafter = drafter_said(a, d, dir);
-        ui.borrow_mut().line(&format!("Drafting with {drafter} ({k} tokens a round; --no-draft runs without it)."));
+    // (a release's folder without the draft model its download would bring: planned for, and not there)
+    if draft.is_none() && misfit.is_none() && other.is_none() && (plan.draft > 0 || beside.is_some()) {
+        ui.borrow_mut()
+            .line(&format!("No draft model lies beside {name}, though the plan has room for one: --draft DIR names it, --no-draft plans without one."));
+    }
+    // (the draft model by its name; what a server's guesses for all its users is said below, once the engine is there)
+    let drafter = draft.as_ref().map(|(d, _)| drafter_said(d, dir));
+    if let (Some(by), Some((_, k)), None) = (&drafter, &draft, beside) {
+        ui.borrow_mut().line(&format!("Drafting with {by} ({k} tokens a round; --no-draft runs without it)."));
     } else if let Some(left) = draft_left(a, dir).filter(|_| one.drafts) {
         ui.borrow_mut().line(&left);
     }
@@ -3572,16 +3601,19 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
     if e.drafts_with_head() && !(head.is_some() && e.head_follows()) {
-        // (the head's rounds are checked and gone back in in the same room. One that follows a server's sequences needs none, as its guesses ride in the steps and one that is not kept is left with the
-        // place its states are in; or it has made its own, where it guesses for a request that runs alone)
+        // (the head's rounds are checked and gone back in in the same room. One that follows a server's sequences needs none: its guesses ride in the steps, and one that is not kept is left with the
+        // row or the place its states are in)
         e.make_guess_room().map_err(oom)?;
     }
     if let Some(h) = head {
         e.take_guesses(h.places, plan.notes > 0);
         e.say_drafter("with the model's own draft head".to_string(), h.guesses);
+    } else if let (Some(by), Some((_, k)), Some(_)) = (&drafter, &draft, beside) {
+        // (which users it guesses for is said once the engine's room is made: `Gen::drafting`)
+        e.say_drafter(format!("with {by}"), *k);
     } else if draft.is_none() {
         if let Head::Left(why) = &plan.head {
-            ui.borrow_mut().line(&format!("The model's own draft head is not loaded: {why}."));
+            ui.borrow_mut().line(&format!("The model's own {} is not loaded: {why}.", plan.drafter()));
         }
         twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
         // (no draft model: prompt lookup drafts the replies, or one that runs alone, where the model's state can be gone back in; --no-draft runs without it)
@@ -6027,13 +6059,22 @@ mod tests {
         assert!(eight.weights + LOSSY_WORK + eight.reserve + eight.kv <= free, "8 users at {} tokens", eight.context);
         assert_eq!(at(&["serve", model, "--users", "1", "--no-draft"]).context, LOSSY_CTX);
         assert_eq!(at(&["serve", model, "--users", "8", "--no-draft", "--ctx", "8192"]).context, 8192);
-        // (a draft model to come with the download: one user drafted, the context of one; eight held as asked, with no draft model (a drafted engine runs one
-        // sequence at a time), the same plan as --no-draft's)
+        // (a draft model to come with the download: one user drafted in rounds of its own, the context of one; eight held as asked, the draft model following them all as a draft head does, whose room comes
+        // before a context nobody named and after one that was)
         let (one, eight_drafted) = (at(&["serve", model, "--users", "1"]), at(&["serve", model, "--users", "8"]));
         assert!(one.users == 1 && one.draft > 0, "{one:?}");
-        assert_eq!(eight_drafted, eight);
-        // (fit --users N plans that server: N users, no draft model where N > 1; fit alone run's one user, drafted)
-        assert_eq!(at(&["fit", model, "--users", "8"]), eight);
+        let follows = |p: &LoadPlan| p.head.held().map(|h| (h.bytes, h.instead_of));
+        assert_eq!(
+            (follows(&eight_drafted), eight_drafted.users, eight_drafted.draft),
+            (Some((crate::plan::GEMMA_DRAFT_BYTES, Some(eight.context))), 8, 0),
+            "{eight_drafted:?} against {eight:?}"
+        );
+        assert!(
+            eight_drafted.context >= crate::plan::PREFERRED_CTX && eight_drafted.context < eight.context && eight_drafted.gpu_total() <= free,
+            "{eight_drafted:?}"
+        );
+        // (fit --users N plans that server; fit alone run's one user, drafted)
+        assert_eq!(at(&["fit", model, "--users", "8"]), eight_drafted);
         assert!(at(&["fit", model]).users == 1 && at(&["fit", model]).draft > 0);
         // (run, serve and preflight alike: Gemma 4 without a tag is penguin, with one the level asked; so is a plain dense decoder, on the executor too)
         // (the config in a directory: by its Hub name this asked the Hub for the file where no cache held it, and one answer that did not come failed the test)
@@ -6281,8 +6322,15 @@ mod tests {
         tx.send(Job::Term { messages: messages.to_vec(), request, out: otx, abort: Arc::new(AtomicBool::new(false)) }).unwrap();
         tx.send(Job::Stop).unwrap();
         work_lossy(&mut Thinks { own: Some(7), ..model() }, &tok, Some(&chat), &rx);
-        let text: String = orx.iter().filter_map(|p| if let Piece::Text(t) = p { Some(t) } else { None }).collect();
-        assert_eq!(Splitter::split(&text, false), ("aaaaaaa".to_string(), "ok".to_string()), "{text}");
+        let (mut thought, mut answer) = (String::new(), String::new());
+        for p in orx.iter() {
+            match p {
+                Piece::Text(Part::Reasoning, t) => thought.push_str(&t),
+                Piece::Text(Part::Content, t) => answer.push_str(&t),
+                Piece::End(r) => assert!(r.is_ok()),
+            }
+        }
+        assert_eq!((thought.as_str(), answer.as_str()), ("aaaaaaa", "ok"));
         // a model that closes its thinking itself is left alone, and so is one told not to think
         let mut m = Thinks { own: Some(7), ..model() };
         assert_eq!(run(&mut m, None, Once { max_new: 64, thinking: Thought::Half }), 0);
