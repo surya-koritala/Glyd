@@ -1647,3 +1647,4 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "experts.cu"  // a layer's experts in one launch (after fold.cu: the library's steps, tensor-core instruction and activations)
 #include "experts_tile.cu"  // the same for a round of many users on Hopper, by a wider tile (after experts.cu: its board and waits)
 #include "experts_hopper.cu"  // the experts of a pass of many rows on Hopper (after fold.cu: the library's wgmma and barriers)
+#include "calibrate.cu"  // the calibrated rounding of a block layout's matrices (`pack --calibrate`)

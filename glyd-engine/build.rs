@@ -176,6 +176,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/experts.cu");
     println!("cargo:rerun-if-changed=kernels/experts_tile.cu");
     println!("cargo:rerun-if-changed=kernels/experts_hopper.cu");
+    println!("cargo:rerun-if-changed=kernels/calibrate.cu");
     println!("cargo:rerun-if-changed=kernels/skinny.cu");
     println!("cargo:rerun-if-changed=kernels/mix_parts.cu");
     println!("cargo:rerun-if-changed=kernels/tile.cu");

@@ -505,10 +505,10 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         ui.borrow_mut().line(&as_stored(&name));
         return Ok((dir, None, layout));
     }
-    // (a lossy level of a row the packer saves no level of and whose loader packs each matrix at the level as it loads (Qwen4's, whose n-gram table is
+    // (a lossy level of a row the packer saves only where it is asked to and whose loader packs each matrix at the level as it loads (Qwen4's, whose n-gram table is
     // read by rows from the release's files): the release's own files, read as stored; nothing is written to the cache)
     let row = crate::support::row(crate::support::family_in(&*model_config(model)?, &name)?);
-    if row.saves.is_none() && row.lossy.is_some() && layout != Layout::Hummingbird {
+    if row.saves.is_none_or(|s| s.asked) && row.lossy.is_some() && layout != Layout::Hummingbird {
         // (its routed experts at a block level saved once into the cache, which every later start reads in place of packing them again (`store::save_experts`):
         // the rest of it packed as it loads, from the release's files)
         if let (true, Ok(source)) = (saves_experts(&*model_config(model)?, layout), Source::find(model)) {
@@ -4550,6 +4550,58 @@ pub fn prepare_cmd(a: &Args) -> i32 {
             0
         }
         Err(r) => fail(&ui, &r),
+    }
+}
+
+/// `glyd pack MODEL OUT --level LEVEL [--calibrate [--texts FILE]] [--devices N] [--threads N]`: the release of MODEL (downloaded where it is not here) saved in OUT at a lossy level, its codes the
+/// nearest ones, or with `--calibrate` those the model's own inputs choose (src/calibrate.rs).
+pub fn pack_cmd(a: &Args) -> i32 {
+    use crate::ffi::err;
+    let packed = || -> crate::ffi::Result<()> {
+        let (model, out) = (a.need(1, "MODEL")?, Path::new(a.need(2, "OUT")?));
+        let asked = a.flag("level").unwrap_or_default();
+        let layout = match asked {
+            "kestrel" => Layout::Int6,
+            "linnet" => Layout::Int5,
+            "wren" => Layout::Int4,
+            _ => return err(format!("--level {asked}: kestrel, linnet or wren, the levels the release is packed at")),
+        };
+        // (`MODEL:wren` says the level a second time: the same one, or it is not this pack that is meant)
+        let name = match levels::split_tag(model) {
+            (name, Some(tag)) if !Path::new(model).exists() && tag == asked => name,
+            (_, Some(tag)) if !Path::new(model).exists() => return err(format!("{model}: the level {tag} in the model's name beside --level {asked}")),
+            _ => model,
+        };
+        let texts = a.flag("texts").map(PathBuf::from);
+        if texts.is_some() && !a.has("calibrate") {
+            return err("--texts: the texts of --calibrate, which is not asked for");
+        }
+        let device = match a.flag("devices").map(|d| (d, d.trim().parse::<i32>())) {
+            None => 0,
+            Some((_, Ok(n))) => n,
+            Some((d, Err(_))) => return err(format!("--devices {d}: a pack is made on one GPU, by its number")),
+        };
+        let threads = a.num("threads", 16usize)?;
+        let here = store::held(name).map_err(|r| crate::ffi::Error(r.what))?;
+        if here.is_none() && fetch(&Args::from(["fetch".to_string(), name.to_string()])) != 0 {
+            return err(format!("{name} is not on this computer"));
+        }
+        let say = |l: &str| eprintln!("glyd pack: {l}");
+        if a.has("calibrate") {
+            crate::calibrate::pack(name, out, threads, layout, &crate::calibrate::Opts { device, texts }, &say)?;
+        } else {
+            crate::pack::run(name, out, threads, layout)?;
+        }
+        crate::chunks::write(out, threads)?;
+        println!("{}", out.display());
+        Ok(())
+    };
+    match packed() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("glyd pack: {e}");
+            1
+        }
     }
 }
 

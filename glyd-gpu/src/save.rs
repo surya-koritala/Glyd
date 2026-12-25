@@ -49,6 +49,8 @@ const FILES: &[&str] = &[
     "preprocessor_config.json",
     "processor_config.json",
 ];
+/// The chat template of a release whose chat format is code (Qwen4's), which it keeps in a folder for other engines and which the engine reads: a pack without it would answer a chat as a model that has none.
+const COMPAT_TEMPLATE: &str = "tokenizer-compat/chat_template.jinja";
 
 fn bad(why: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.to_string())
@@ -355,6 +357,8 @@ const W1_W3: &[&str] = &["w1", "w3"];
 /// A gated delta rule layer's input projections the engine's level plans merge (the queries, keys and values with the output gate z; b with a): a
 /// save of those plans holds them as one pack under the first's name.
 const IN_PROJ: &[&[&str]] = &[&["in_proj_qkv", "in_proj_z"], &["in_proj_b", "in_proj_a"]];
+/// An n-gram block's products of its rows, which those plans merge too.
+const KEY_VALUE: &[&str] = &["key_proj", "value_proj"];
 const NORMS: &[Child] = &[Plain("input_layernorm.weight", ""), Plain("post_attention_layernorm.weight", "")];
 
 const FAMILIES: &[Family] = &[
@@ -678,7 +682,7 @@ impl Plan {
     /// "i4" | "i3" | "i6r" | "i5r" | "i4r"} | {"copy": name, "from": its name in the source}, ...]} in save_pretrained's order ("from" defaults to the
     /// names; a linear's "layout", in a save in a block layout, puts that pack in another layout than the save's: another block layout, or a row
     /// layout, which packs the one weight's transpose); each tensor in the checkpoint, a linear's weights bf16 or FP8 with their block scales
-    /// ([`Checkpoint::matrix`]), packable and of one width, a copy's BF16 or F32 (saved as it is, F32 too, unless it is cast). A linear's member may be
+    /// ([`Checkpoint::matrix`]), packable and of one width, a copy's BF16, F32 or whole numbers (`kept_as`: saved as it is, F32 too, unless it is cast). A linear's member may be
     /// read from rows of a bf16 tensor, `{"tensor": NAME, "rows": [a, b]}` in its "from" (an expert's matrix of experts stacked in one tensor,
     /// [`Place::Rows`]): its pack and glyd.json's entry are the member's as if the source held those rows as its weight. With `"turned": true`,
     /// `"halves": true` or `"scales": NAME`, or with no rows (the tensor whole, of any of the types [`Read`] reads: an fp32 one), it is read as [`Read`]
@@ -806,7 +810,7 @@ impl Plan {
                     if t.dtype != "F32" {
                         return Err(bad(format!("plan: {from}: {}, where a cast to BF16 takes F32", t.dtype)));
                     }
-                } else if found(from)?.dtype != "F32" {
+                } else if kept_as(&found(from)?.dtype).is_none() {
                     tensor(from)?;
                 }
                 puts.push(Put::Copy { name: name.into(), from: from.into(), cast });
@@ -816,6 +820,11 @@ impl Plan {
         }
         Ok(Plan { puts })
     }
+}
+
+/// The types a plan's copy keeps a tensor in: a weight's 16 or 32 bits, a table of whole numbers (the sizes and the multipliers of an n-gram embedding's hash); None for any other.
+fn kept_as(dtype: &str) -> Option<&'static str> {
+    ["BF16", "F32", "I64", "I32"].into_iter().find(|&d| d == dtype)
 }
 
 /// A tensor to save: its name, dtype, shape, bytes; the sha256 of a tensor saved as it is (not a pack's buffer).
@@ -828,7 +837,7 @@ pub(crate) struct Saved {
 }
 
 impl Saved {
-    /// A tensor saved as it is (BF16 or F32), its sha256 with it.
+    /// A tensor saved as it is (`kept_as`), its sha256 with it.
     fn plain(name: String, dtype: &'static str, shape: Vec<u64>, bytes: Vec<u8>) -> Saved {
         let sha256 = Some(hex(&Sha256::digest(&bytes)));
         Saved { name, dtype, shape, bytes, sha256 }
@@ -841,6 +850,22 @@ struct Done {
     entry: Option<(String, Value)>,
     checked: usize,
     coded: usize,
+}
+
+/// Codes made apart for the matrices a plan packs, as the save asks for them (`save_with`): a calibration that runs beside it.
+pub trait Codes: Sync {
+    /// The codes of the matrices `members` (the plan's names), `rows` of each stacked, of `cols` columns, in the layout `layout`, and their scales, a run of 32 one: `pack::code_ends`' range. None: the
+    /// pack is made of the weights. In a row layout they are the pack's own rows, a column of the matrix each. It may wait until they are made; an error ends the save.
+    fn of(&self, members: &[String], rows: &[usize], cols: usize, layout: Layout) -> io::Result<Option<(Vec<i8>, Vec<u16>)>>;
+    /// What glyd.json says of them (an object with a "method"), asked once every matrix is packed.
+    fn record(&self) -> Value;
+}
+
+/// Where a save's codes come from: a directory of them, or `Codes`.
+#[derive(Clone, Copy)]
+enum Given<'a> {
+    Dir(&'a Checkpoint),
+    By(&'a dyn Codes),
 }
 
 /// The calibrated codes (`NAME.codes`, I8, rows x cols) and bf16 scales (`NAME.scales`, BF16, rows x cols / 32) of the matrices `from` in `codes`, stacked by rows; None where none of them has any. An error where
@@ -1045,8 +1070,11 @@ fn packed(
             tiered(p)
         }
         Layout::Int4 => {
-            let p = pack::pack_int4_checked(w, rows, cols)
-                .ok_or_else(|| bad(format!("{what}: not a four-bit layout's matrix, or decoded to other bits than its codes")))?;
+            let p = match coded {
+                Some((c, s)) => pack::pack_int4_runs_checked(c, s, rows, cols),
+                None => pack::pack_int4_checked(w, rows, cols),
+            };
+            let p = p.ok_or_else(|| bad(format!("{what}: not a four-bit layout's matrix, or decoded to other bits than its codes")))?;
             pack::unpack_int4(&p, w);
             tiered(p)
         }
@@ -1063,7 +1091,11 @@ fn packed(
         // (`w` is the matrix to pack, already the transpose of the tensor's: `Put::run`)
         Layout::Int6Row | Layout::Int5Row | Layout::Int4Row => {
             let bits = layout.row_bits().expect("a row layout");
-            let p = pack::pack_rows_checked(bits, w, rows, cols).ok_or_else(|| {
+            let p = match coded {
+                Some((c, s)) => pack::pack_rows_runs_checked(bits, c, s, rows, cols),
+                None => pack::pack_rows_checked(bits, w, rows, cols),
+            };
+            let p = p.ok_or_else(|| {
                 bad(format!(
                     "{what}: not a {bits}-bit row layout's matrix (columns of 32 and whole thousands of weights), or decoded to other bits than its codes"
                 ))
@@ -1091,7 +1123,7 @@ impl Put {
         }
     }
 
-    fn run(&self, src: &Checkpoint, layout: Layout, codes: Option<&Checkpoint>, hb: Option<&HbExport>) -> io::Result<Done> {
+    fn run(&self, src: &Checkpoint, layout: Layout, codes: Option<Given>, hb: Option<&HbExport>) -> io::Result<Done> {
         match self {
             Put::Copy { name, from, cast } => {
                 let (f, t) = src.get(from).ok_or_else(|| bad(format!("no {from}")))?;
@@ -1103,7 +1135,7 @@ impl Put {
                         b.copy_from_slice(&r.to_le_bytes());
                     }
                 }
-                let dtype = if !*cast && t.dtype == "F32" { "F32" } else { "BF16" };
+                let dtype = if *cast { "BF16" } else { kept_as(&t.dtype).unwrap_or("BF16") };
                 Ok(Done { tensors: vec![Saved::plain(name.clone(), dtype, t.shape.clone(), bytes)], entry: None, checked: 0, coded: 0 })
             }
             Put::Linear { members, from, layout: own } => {
@@ -1114,7 +1146,11 @@ impl Put {
                 let mut w = vec![0u16; rows.iter().sum::<usize>() * cols];
                 // (calibrated: the codes and scales are packed as they are, the weights not read; codes are a module's)
                 let names: Vec<String> = from.iter().map(Place::name).collect();
-                let coded = codes.map(|c| read_codes(c, &names, &rows, cols)).transpose()?.flatten();
+                let coded = match codes {
+                    None => None,
+                    Some(Given::Dir(c)) => read_codes(c, &names, &rows, cols)?,
+                    Some(Given::By(c)) => c.of(members, &rows, cols, layout)?,
+                };
                 let mut at = 0;
                 for (m, &r) in from.iter().zip(&rows) {
                     if coded.is_none() {
@@ -1128,16 +1164,17 @@ impl Put {
                 let all = w.len() / cols;
                 // a row layout packs the transpose of the weight [out, in]: [in, out], each row one input's weights; the weight it decodes to goes back to [out, in] (what glyd.json hashes)
                 let rows_of = layout.row_bits().is_some();
-                if rows_of && (members.len() != 1 || coded.is_some()) {
-                    return Err(bad(format!("{}: a row layout holds one matrix, not codes made apart", members.join(" + "))));
+                if rows_of && (members.len() != 1 || coded.is_some() && matches!(codes, Some(Given::Dir(_)))) {
+                    return Err(bad(format!("{}: a row layout holds one matrix, not a directory's codes", members.join(" + "))));
                 }
+                let given = coded.as_ref().map(|(c, s)| (&c[..], &s[..]));
                 let (mut tensors, words, lay) = if rows_of {
                     let mut t = pack::transpose(&w, all, cols);
-                    let packed_rows = packed(layout, &mut t, cols, all, &format!("{}.glyd_", members[0]), &members.join(" + "), None)?;
+                    let packed_rows = packed(layout, &mut t, cols, all, &format!("{}.glyd_", members[0]), &members.join(" + "), given)?;
                     w = pack::transpose(&t, cols, all);
                     packed_rows
                 } else {
-                    packed(layout, &mut w, all, cols, &format!("{}.glyd_", members[0]), &members.join(" + "), coded.as_ref().map(|(c, s)| (&c[..], &s[..])))?
+                    packed(layout, &mut w, all, cols, &format!("{}.glyd_", members[0]), &members.join(" + "), given)?
                 };
                 let mut hashed = Vec::new();
                 let mut at = 0;
@@ -1379,7 +1416,7 @@ pub struct Saving {
 /// checkpoint is refused. Frozen: the architectures of `FAMILIES` alone, as the Python package of the releases before
 /// v0.36.0 saved them; glyd-engine's packer saves every family by a plan made from its description ([`save_planned`]).
 pub fn save(source: &Source, out: &Path, threads: usize, shard_bytes: u64, merge: bool, layout: Layout) -> io::Result<Saving> {
-    save_as::<false>(source, out, threads, shard_bytes, layout, None, None, false, |src, config| {
+    save_as::<false>(source, out, threads, shard_bytes, layout, None, None, (false, false), |src, config| {
         Plan::new(src, config, merge, matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4 | Layout::Int4H | Layout::Int3))
     })
 }
@@ -1387,13 +1424,28 @@ pub fn save(source: &Source, out: &Path, threads: usize, shard_bytes: u64, merge
 /// `save` with a plan made elsewhere (glyd-engine pack's, from the model's description; the releases before v0.36.0 made it in Python too: what save_pretrained writes for the model transformers
 /// builds, for a family `Plan::new` does not know), as JSON text: [`Plan::from_json`].
 pub fn save_planned(source: &Source, out: &Path, threads: usize, shard_bytes: u64, layout: Layout, plan: &str) -> io::Result<Saving> {
-    save_as::<false>(source, out, threads, shard_bytes, layout, None, None, false, |src, _| Plan::from_json(plan, src))
+    save_as::<false>(source, out, threads, shard_bytes, layout, None, None, (false, false), |src, _| Plan::from_json(plan, src))
+}
+
+/// `save_planned` in a block layout with codes made as it goes (`codes`: each linear's, where it has them, else the fit of its weights) and, `link`, with each file of the source's of which the save
+/// keeps every tensor as it is taken over whole: under another name of the same file where the two directories are on one file system, else a copy of it.
+pub fn save_with(
+    source: &Source,
+    out: &Path,
+    threads: usize,
+    shard_bytes: u64,
+    layout: Layout,
+    plan: &str,
+    codes: Option<&dyn Codes>,
+    link: bool,
+) -> io::Result<Saving> {
+    save_as::<true>(source, out, threads, shard_bytes, layout, codes.map(Made::By), None, (false, link), |src, _| Plan::from_json(plan, src))
 }
 
 /// `save_planned` in the lossless layout for Gemma 4's penguin: a glyd-v7 directory of level penguin, which its engine reads as saved.
 /// Every other lossless save stays glyd-v4, as the readers of those expect.
 pub fn save_penguin(source: &Source, out: &Path, threads: usize, shard_bytes: u64, plan: &str) -> io::Result<Saving> {
-    save_as::<false>(source, out, threads, shard_bytes, Layout::Tiered, None, None, true, |src, _| Plan::from_json(plan, src))
+    save_as::<false>(source, out, threads, shard_bytes, Layout::Tiered, None, None, (true, false), |src, _| Plan::from_json(plan, src))
 }
 
 /// `save_planned` in a block layout (Int6, Int5) with calibrated codes: `codes` a directory of safetensors in a checkpoint's form (model.safetensors, or shards named by its index) holding, for each source matrix
@@ -1401,7 +1453,7 @@ pub fn save_penguin(source: &Source, out: &Path, threads: usize, shard_bytes: u6
 /// (an object with a "method"), which glyd.json records as "calibration". A linear whose matrices have codes is packed from them, bit for bit; one that has none (the embedding, the output layer) is packed from its
 /// weights as `save_planned` does. Codes the plan does not use are refused.
 pub fn save_calibrated(source: &Source, out: &Path, threads: usize, shard_bytes: u64, layout: Layout, plan: &str, codes: &Path) -> io::Result<Saving> {
-    save_as::<true>(source, out, threads, shard_bytes, layout, Some(codes), None, false, |src, _| Plan::from_json(plan, src))
+    save_as::<true>(source, out, threads, shard_bytes, layout, Some(Made::In(codes)), None, (false, false), |src, _| Plan::from_json(plan, src))
 }
 
 /// `save_planned` at the Hummingbird level ([`Layout::Hummingbird`]) from a calibration export (`export`: a directory of hbexport's format): the plan's `{"codebook": MODULE, "layer": L, "expert": E, "matrix": "up" | "downT"}`
@@ -1410,11 +1462,112 @@ pub fn save_calibrated(source: &Source, out: &Path, threads: usize, shard_bytes:
 /// signs and the experts' bits) as its "calibration". The export is held to the plan before anything is packed.
 pub fn save_hummingbird(source: &Source, out: &Path, threads: usize, shard_bytes: u64, plan: &str, export: &Path) -> io::Result<Saving> {
     let ex = HbExport::open(export)?;
-    save_as::<true>(source, out, threads, shard_bytes, Layout::Hummingbird, None, Some(&ex), false, |src, _| Plan::from_json(plan, src))
+    save_as::<true>(source, out, threads, shard_bytes, Layout::Hummingbird, None, Some(&ex), (false, false), |src, _| Plan::from_json(plan, src))
 }
 
-/// `EXTRAS`: whether this save may have calibrated codes or an export (`save_calibrated`, `save_hummingbird`); `save_planned`'s is false, so the program of a
-/// build that only packs plainly (a release engine) holds none of their code.
+/// The matrices a plan packs, in its order, as the save reads them: what codes made apart are made of.
+pub struct Packs<'a> {
+    src: &'a Checkpoint,
+    all: Vec<PackOf>,
+    from: Vec<Vec<Place>>,
+}
+
+/// One of them: its members' names in the plan, its rows (all its members') and columns, and its layout where the plan gives it one of its own.
+pub struct PackOf {
+    pub members: Vec<String>,
+    pub rows: usize,
+    pub cols: usize,
+    pub layout: Option<Layout>,
+}
+
+impl<'a> Packs<'a> {
+    /// Of the plan `plan` (`save_planned`'s text) and its source.
+    pub fn of(plan: &str, src: &'a Checkpoint) -> io::Result<Packs<'a>> {
+        let mut out = Packs { src, all: Vec::new(), from: Vec::new() };
+        for put in Plan::from_json(plan, src)?.puts {
+            let Put::Linear { members, from, layout } = put else { continue };
+            let ts: Vec<TensorInfo> = from.iter().map(|m| m.info(src)).collect::<io::Result<_>>()?;
+            out.all.push(PackOf { members, rows: ts.iter().map(|t| dims(t).0).sum(), cols: dims(&ts[0]).1, layout });
+            out.from.push(from);
+        }
+        Ok(out)
+    }
+
+    pub fn all(&self) -> &[PackOf] {
+        &self.all
+    }
+
+    /// The weights of the matrix `at`, its members' rows one after another, in bf16.
+    pub fn read(&self, at: usize) -> io::Result<Vec<u16>> {
+        let cols = self.all[at].cols;
+        let mut w = vec![0u16; self.all[at].rows * cols];
+        let mut done = 0;
+        for m in &self.from[at] {
+            let n = dims(&m.info(self.src)?).0 * cols;
+            m.read(self.src, &mut w[done..done + n])?;
+            done += n;
+        }
+        Ok(w)
+    }
+}
+
+/// What `save_with` with `link` takes over whole of `src` by the plan `plan`: those files and their tensors' bytes, and the bytes of the other files' tensors that the plan keeps as they are.
+pub fn kept_bytes(plan: &str, src: &Checkpoint) -> io::Result<(Vec<PathBuf>, u64, u64)> {
+    let plan = Plan::from_json(plan, src)?;
+    let over = whole_files(src, &plan);
+    let whole: HashSet<&str> = over.iter().flat_map(|&i| src.files[i].tensors.iter().map(|(n, _)| n.as_str())).collect();
+    let files = over.iter().flat_map(|&i| src.files[i].tensors.iter().map(|(_, t)| t.bytes)).sum();
+    let copies = plan
+        .puts
+        .iter()
+        .filter_map(|p| {
+            if let Put::Copy { name, from, .. } = p {
+                (!whole.contains(name.as_str())).then(|| src.get(from).map_or(0, |(_, t)| t.bytes))
+            } else {
+                None
+            }
+        })
+        .sum();
+    Ok((over.iter().map(|&i| src.files[i].path.clone()).collect(), files, copies))
+}
+
+/// Codes given to a save: in a directory (`save_calibrated`), or as it goes (`save_with`).
+enum Made<'a> {
+    In(&'a Path),
+    By(&'a dyn Codes),
+}
+
+/// The files of the source of which the plan `plan` keeps every tensor, each under its own name and as it is: what `save_with` takes over whole, by their index in `src`.
+fn whole_files(src: &Checkpoint, plan: &Plan) -> Vec<usize> {
+    let kept: HashSet<&str> =
+        plan.puts.iter().filter_map(|p| if let Put::Copy { name, from, cast: false } = p { (name == from).then_some(name.as_str()) } else { None }).collect();
+    let whole = |f: &crate::safetensors::File| {
+        !f.tensors.is_empty() && f.tensors.iter().all(|(n, t)| kept.contains(n.as_str()) && src.get(n).is_some_and(|(_, own)| std::ptr::eq(own, t)))
+    };
+    src.files.iter().enumerate().filter(|(_, f)| whole(f)).map(|(i, _)| i).collect()
+}
+
+/// The sha256 of every tensor of `files`, by name in their order, on `threads` threads.
+fn hashes_of(files: &[&crate::safetensors::File], threads: usize) -> io::Result<Vec<(String, Value)>> {
+    let all: Vec<(&crate::safetensors::File, &str, &TensorInfo)> = files.iter().flat_map(|f| f.tensors.iter().map(|(n, t)| (*f, n.as_str(), t))).collect();
+    let mut out = Vec::with_capacity(all.len());
+    in_order(
+        &all,
+        &vec![1; all.len()],
+        &vec![false; all.len()],
+        threads,
+        2 * threads as u64,
+        |(f, n, t)| Ok((n.to_string(), Value::String(hex(&Sha256::digest(f.read(t)?))))),
+        |h| {
+            out.push(h);
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+/// `EXTRAS`: whether this save may have codes made apart or an export (`save_calibrated`, `save_with`, `save_hummingbird`); `save_planned`'s is false, so the program of a
+/// build that only packs plainly holds none of their code. `penguin`, `link`: `save_penguin`'s, `save_with`'s.
 #[allow(clippy::too_many_arguments)]
 fn save_as<const EXTRAS: bool>(
     source: &Source,
@@ -1422,9 +1575,9 @@ fn save_as<const EXTRAS: bool>(
     threads: usize,
     shard_bytes: u64,
     layout: Layout,
-    codes: Option<&Path>,
+    codes: Option<Made>,
     hb: Option<&HbExport>,
-    penguin: bool,
+    (penguin, link): (bool, bool),
     plan: impl FnOnce(&Checkpoint, &Value) -> io::Result<Plan>,
 ) -> io::Result<Saving> {
     let cfg = source.dir.join("config.json");
@@ -1436,7 +1589,12 @@ fn save_as<const EXTRAS: bool>(
             layout.name()
         )));
     }
-    let plan = plan(&src, &config)?;
+    let mut plan = plan(&src, &config)?;
+    // (the files taken over whole: their tensors are no work of the plan's any more)
+    let over: Vec<&crate::safetensors::File> = if EXTRAS && link { whole_files(&src, &plan).into_iter().map(|i| &src.files[i]).collect() } else { Vec::new() };
+    let whole: HashSet<&str> = over.iter().flat_map(|f| f.tensors.iter().map(|(n, _)| n.as_str())).collect();
+    plan.puts.retain(|p| !matches!(p, Put::Copy { name, .. } if whole.contains(name.as_str())));
+    let plan = plan;
     if !matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4 | Layout::Int4H | Layout::Int3 | Layout::Hummingbird)
         && plan.puts.iter().any(|p| matches!(p, Put::Linear { layout: Some(_), .. }))
     {
@@ -1463,6 +1621,14 @@ fn save_as<const EXTRAS: bool>(
                 _ => {}
             }
         }
+    }
+    let (codes, made) = match codes {
+        Some(Made::In(dir)) => (Some(dir), None),
+        Some(Made::By(c)) => (None, Some(c)),
+        None => (None, None),
+    };
+    if made.is_some() && !matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4) {
+        return Err(bad("codes made apart are for the block layouts (i6, i5, i4)"));
     }
     let codes = codes
         .map(|dir| -> io::Result<(Checkpoint, Value)> {
@@ -1520,8 +1686,10 @@ fn save_as<const EXTRAS: bool>(
     let (mut checked, mut calibrated) = (0, 0);
     let weights: Vec<u64> = plan.puts.iter().map(|p| p.weight(&src)).collect();
     let bytes: u64 = weights.iter().sum();
-    let big: Vec<bool> = weights.iter().map(|&w| w >= bytes / 16).collect(); // (a model's output layer, its embedding)
-                                                                             // a shard written by a thread of its own as the next is made (the host holds two at most)
+    let given = codes.as_ref().map(|c| Given::Dir(&c.0)).or(made.map(Given::By));
+    // (a model's output layer, its embedding; none is taken before its turn where codes are waited for: every thread would wait for codes made after those that nobody takes)
+    let big: Vec<bool> = weights.iter().map(|&w| made.is_none() && w >= bytes / 16).collect();
+    // a shard written by a thread of its own as the next is made (the host holds two at most)
     let (to_writer, shards_in) = std::sync::mpsc::sync_channel::<(PathBuf, Vec<Saved>)>(0);
     std::thread::scope(|s| {
         let writer = s.spawn(move || -> io::Result<()> {
@@ -1546,7 +1714,7 @@ fn save_as<const EXTRAS: bool>(
                 &big,
                 threads,
                 shard_bytes,
-                |p| p.run(&src, layout, codes.as_ref().map(|c| &c.0), hb),
+                |p| p.run(&src, layout, given, hb),
                 |d: Done| {
                     checked += d.checked;
                     calibrated += d.coded;
@@ -1572,6 +1740,16 @@ fn save_as<const EXTRAS: bool>(
         let written = writer.join().unwrap_or_else(|_| Err(bad("the shards' writer panicked")));
         written.and(made) // (the writer's error first: the save's own is then its channel closed)
     })?;
+
+    for f in &over {
+        let name = format!("glyd-part-{:05}.safetensors", shards.len() + 1);
+        let (from, to) = (std::fs::canonicalize(&f.path).map_err(at(&f.path))?, out.join(&name));
+        if std::fs::hard_link(&from, &to).is_err() {
+            std::fs::copy(&from, &to).map_err(at(&to))?;
+        }
+        shards.push((name, f.tensors.iter().map(|(n, _)| n.clone()).collect(), f.tensors.iter().map(|(_, t)| t.bytes).sum()));
+    }
+    hashes.extend(hashes_of(&over, threads)?);
 
     // glyd.json first out (a save cut short from here on has shards and no manifest, which a load refuses), the
     // earlier save's files, the shards renamed, the index
@@ -1646,6 +1824,9 @@ fn save_as<const EXTRAS: bool>(
     if let (true, Value::Object(o), Some((_, cal))) = (EXTRAS, &mut m, &codes) {
         o.push(("calibration".into(), cal.clone())); // (how the codes were made: calibration.json as it is)
     }
+    if let (true, Value::Object(o), Some(c)) = (EXTRAS, &mut m, made) {
+        o.push(("calibration".into(), c.record()));
+    }
     if let (true, Value::Object(o), Some(ex)) = (EXTRAS, &mut m, hb) {
         let (twos, threes) = ex.bit_counts();
         let cal = Value::Object(vec![
@@ -1670,6 +1851,11 @@ fn save_as<const EXTRAS: bool>(
             let to = out.join(f.file_name().unwrap());
             std::fs::write(&to, std::fs::read(&f).map_err(at(&f))?).map_err(at(&to))?;
             // (the Hub's cache keeps them read-only: not the mode)
+        }
+        if let Ok(text) = std::fs::read(source.dir.join(COMPAT_TEMPLATE)) {
+            let to = out.join(COMPAT_TEMPLATE);
+            std::fs::create_dir_all(to.parent().expect("its folder")).map_err(at(&to))?;
+            std::fs::write(&to, text).map_err(at(&to))?;
         }
     }
     Ok(Saving { checked, hashed, bytes, shards: shards.len(), calibrated })
@@ -2193,12 +2379,12 @@ pub fn verify(dir: &Path, threads: usize, decoder: &Decoder) -> io::Result<Verif
         let ts: Vec<&str> =
             e.get("tensors").and_then(Value::as_array).unwrap_or(&[]).iter().map(|t| t.get("name").and_then(Value::as_str).unwrap_or("")).collect();
         // its own: an experts' weight's name, its module's .weight, a merged group's (q, k, v; gate, up; a gated delta
-        // rule's qkv, z and b, a; w1, w3: every name the key's; q, k alone where a layer's values are its keys, Gemma 4's global layers)
+        // rule's qkv, z and b, a; w1, w3; an n-gram block's key, value: every name the key's; q, k alone where a layer's values are its keys, Gemma 4's global layers)
         let (parent, first) = name.rsplit_once('.').unwrap_or(("", name));
         let own: Vec<String> = match (e.get("experts"), ts.len()) {
             (Some(_), _) => vec![name.clone()],
             (None, 1) => vec![format!("{name}.weight")],
-            _ => [QKV, GATE_UP, W1_W3]
+            _ => [QKV, GATE_UP, W1_W3, KEY_VALUE]
                 .iter()
                 .chain(IN_PROJ)
                 .filter(|g| g[0] == first && g.len() >= ts.len())
@@ -2852,6 +3038,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `save_with`: codes as they are made, asked for in the plan's order with each matrix's shape, the weights' own fit where there are none; and a file of the source of which every tensor is
+    /// kept taken over whole, its tensors in the save as the others are. The fit's own codes given for a matrix are the plain save's pack of it, at four and six bits.
+    #[test]
+    fn codes_as_they_are_made_and_a_file_taken_over_whole() {
+        struct Fitted<'a>(Packs<'a>, u32, std::sync::Mutex<Vec<String>>);
+        impl Codes for Fitted<'_> {
+            fn of(&self, members: &[String], rows: &[usize], cols: usize, _: Layout) -> io::Result<Option<(Vec<i8>, Vec<u16>)>> {
+                self.2.lock().unwrap().push(members[0].clone());
+                if members[0].ends_with("down_proj") {
+                    return Ok(None);
+                }
+                let at = self.0.all().iter().position(|p| p.members == members).unwrap();
+                assert_eq!((self.0.all()[at].rows, self.0.all()[at].cols), (rows.iter().sum(), cols));
+                let fit = |r: &[u16]| pack::run_fit(&std::array::from_fn(|i| pack::bf16_f32(r[i])), self.1);
+                let runs: Vec<(u16, [i8; 32])> = self.0.read(at)?.chunks_exact(32).map(fit).collect();
+                Ok(Some((runs.iter().flat_map(|r| r.1).collect(), runs.iter().map(|r| r.0).collect())))
+            }
+            fn record(&self) -> Value {
+                Value::Object(vec![("method".into(), Value::from("fit"))])
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("glyd-gpu-made-{}", std::process::id()));
+        let src = dir.join("src");
+        tiny_qwen3(&src);
+        let held: Vec<String> = Checkpoint::open(&src).unwrap().files[0].tensors.iter().map(|(n, _)| n.clone()).collect();
+        let mut table = vec![Saved { name: "table.weight".into(), dtype: "BF16", shape: vec![64, 48], bytes: vec![7; 64 * 48 * 2], sha256: None }];
+        write_safetensors(&src.join("tables.safetensors"), &mut table).unwrap();
+        let map: Vec<String> =
+            held.iter().map(|n| format!("\"{n}\": \"model.safetensors\"")).chain(["\"table.weight\": \"tables.safetensors\"".to_string()]).collect();
+        std::fs::write(src.join("model.safetensors.index.json"), format!("{{\"metadata\": {{}}, \"weight_map\": {{{}}}}}", map.join(", "))).unwrap();
+        let source = Source::find(src.to_str().unwrap()).unwrap();
+        let ck = Checkpoint::open(&src).unwrap();
+        let config = json::parse(&std::fs::read_to_string(src.join("config.json")).unwrap()).unwrap();
+        let mut puts: Vec<String> = Plan::new(&ck, &config, true, true)
+            .unwrap()
+            .puts
+            .iter()
+            .map(|p| match p {
+                Put::Linear { members, .. } => format!("{{\"linear\": [{}]}}", members.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ")),
+                Put::Copy { name, from, .. } => format!("{{\"copy\": \"{name}\", \"from\": \"{from}\"}}"),
+                Put::Experts { .. } | Put::Codebook { .. } | Put::Signs { .. } => unreachable!(),
+            })
+            .filter(|p| !p.contains("table.weight"))
+            .collect();
+        puts.push("{\"copy\": \"table.weight\"}".into());
+        let plan = format!("{{\"puts\": [{}]}}", puts.join(", "));
+        let (files, whole, _) = kept_bytes(&plan, &ck).unwrap();
+        assert_eq!((files, whole), (vec![src.join("tables.safetensors")], 64 * 48 * 2));
+        for (layout, bits) in [(Layout::Int4, 4), (Layout::Int5, 5), (Layout::Int6, 6)] {
+            let (plain, made) = (dir.join(format!("plain{bits}")), dir.join(format!("made{bits}")));
+            save_planned(&source, &plain, 3, 64 << 10, layout, &plan).unwrap();
+            let codes = Fitted(Packs::of(&plan, &ck).unwrap(), bits, Default::default());
+            save_with(&source, &made, 1, 64 << 10, layout, &plan, Some(&codes), true).unwrap();
+            let names: Vec<String> = codes.0.all().iter().map(|p| p.members[0].clone()).collect();
+            assert_eq!(*codes.2.lock().unwrap(), names, "asked in the plan's order");
+            let (a, b) = (Checkpoint::open(&plain).unwrap(), Checkpoint::open(&made).unwrap());
+            let all = |c: &Checkpoint| c.files.iter().flat_map(|f| f.tensors.iter().map(|(n, _)| n.clone())).collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(all(&a), all(&b));
+            // (the packer's own five bits are of its first fit, `pack::first_fit_run`: the finer one's codes are another pack)
+            for n in all(&a).into_iter().filter(|n| bits != 5 || !n.contains("glyd_")) {
+                assert!(a.read(&n).unwrap() == b.read(&n).unwrap(), "{layout:?}: {n}");
+            }
+            let m = json::parse(&std::fs::read_to_string(made.join("glyd.json")).unwrap()).unwrap();
+            assert_eq!(m.get("calibration"), Some(&codes.record()));
+            assert!(m.get("tensors").unwrap().get("table.weight").is_some());
+            let (f, _) = b.get("table.weight").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(
+                    std::fs::metadata(&f.path).unwrap().ino(),
+                    std::fs::metadata(src.join("tables.safetensors")).unwrap().ino(),
+                    "one file by two names"
+                );
+            }
+            assert_eq!(f.tensors.len(), 1);
+            verify(&made, 2, &Decoder::Cpu).unwrap();
+        }
+        // (a calibration's codes are of the block layouts alone)
+        let codes = Fitted(Packs::of(&plan, &ck).unwrap(), 4, Default::default());
+        assert!(save_with(&source, &dir.join("refused"), 1, 1 << 30, Layout::Tiered, &plan, Some(&codes), true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A glyd-v5 save (an embedding's table packed as a Linear's matrix is, its entry marked "table", as format.py's
     /// save_pretrained(tables=True) writes it) verified on the CPU in either layout: its tensor against glyd.json's
     /// sha256; then refused: another sha256 for it.
@@ -3146,15 +3416,17 @@ mod tests {
         };
         let mut ts = vec![t("in_proj_qkv.weight", 128, 64), t("in_proj_z.weight", 64, 64), t("in_proj_b.weight", 64, 64), t("in_proj_a.weight", 64, 64)];
         ts.push(Saved { shape: vec![64], ..t("norm.weight", 1, 64) });
+        // (an n-gram block's two products of its rows, one pack too)
+        ts.extend([t("key_proj.weight", 64, 64), t("value_proj.weight", 128, 64)]);
         write_safetensors(&src.join("model.safetensors"), &mut ts).unwrap();
         let source = Source::find(src.to_str().unwrap()).unwrap();
         let plan = format!(
-            r#"{{"puts": [{{"linear": ["{m}.in_proj_qkv", "{m}.in_proj_z"]}}, {{"linear": ["{m}.in_proj_b", "{m}.in_proj_a"]}}, {{"copy": "{m}.norm.weight"}}]}}"#
+            r#"{{"puts": [{{"linear": ["{m}.in_proj_qkv", "{m}.in_proj_z"]}}, {{"linear": ["{m}.in_proj_b", "{m}.in_proj_a"]}}, {{"linear": ["{m}.key_proj", "{m}.value_proj"]}}, {{"copy": "{m}.norm.weight"}}]}}"#
         );
         let out = dir.join("i6");
         save_planned(&source, &out, 2, 1 << 30, Layout::Int6, &plan).unwrap();
         let v = verify(&out, 2, &Decoder::Cpu).unwrap();
-        assert_eq!((v.packed, v.hashed, v.unchecked), (4, 1, 0));
+        assert_eq!((v.packed, v.hashed, v.unchecked), (6, 1, 0));
         let text =
             std::fs::read_to_string(out.join("glyd.json")).unwrap().replacen(&format!("\"{m}.in_proj_z.weight\""), &format!("\"{m}.in_proj_y.weight\""), 1);
         std::fs::write(out.join("glyd.json"), text).unwrap();
@@ -3228,6 +3500,22 @@ mod tests {
             }
         }
         write_safetensors(&src.join("model.safetensors"), &mut ts).unwrap();
+    }
+
+    /// The chat template that a release keeps in a folder goes into its pack, to the same place, and nothing else of that folder.
+    #[test]
+    fn a_chat_template_in_a_folder_is_packed_too() {
+        let dir = std::env::temp_dir().join(format!("glyd-gpu-test-compat-{}", std::process::id()));
+        let (src, out) = (dir.join("src"), dir.join("out"));
+        tiny_qwen3(&src);
+        std::fs::create_dir_all(src.join("tokenizer-compat")).unwrap();
+        std::fs::write(src.join(COMPAT_TEMPLATE), "{{ messages }}").unwrap();
+        std::fs::write(src.join("tokenizer-compat/vocab.json"), "{}").unwrap();
+        save(&Source::find(src.to_str().unwrap()).unwrap(), &out, 2, 64 << 10, true, Layout::Tiered).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join(COMPAT_TEMPLATE)).unwrap(), "{{ messages }}");
+        assert_eq!(std::fs::read_dir(out.join("tokenizer-compat")).unwrap().count(), 1);
+        verify(&out, 2, &Decoder::Cpu).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A tiny Qwen3 checkpoint (random bf16 weights, two layers, the output layer tied), saved in shards of 64 KB

@@ -178,6 +178,14 @@ impl Act {
         !matches!(self, Act::Relu2)
     }
 
+    /// The call that makes out [rows, inter] the activation of gu [rows, 2 inter] (gate then up), or of gu [rows, inter] where there is no gate.
+    pub(crate) fn call(&self, gu: u64, out: u64, rows: usize, inter: usize) -> Rows {
+        let (list, first, second) = self.steps();
+        let (n, k) = (rows as u32, inter as i32);
+        let call = if self.gated() { Rows::gate(list, gu, out, n, k) } else { Rows::new(list, n, k).slot(0, gu, k).slot(OUT, out, k) };
+        call.num(0, first).num(1, second)
+    }
+
     /// The activation's list of steps and the list's two numbers (the limit; situ's two).
     fn steps(&self) -> (StepList, f32, f32) {
         match *self {
@@ -1168,10 +1176,7 @@ impl MoeKern {
         if rows == 0 {
             return Ok(());
         }
-        let (list, first, second) = a.steps();
-        let (n, k) = (rows as u32, inter as i32);
-        let call = if a.gated() { Rows::gate(list, gu, out, n, k) } else { Rows::new(list, n, k).slot(0, gu, k).slot(OUT, out, k) };
-        self.rows.run(s, &call.num(0, first).num(1, second).plan(plan, e))
+        self.rows.run(s, &a.call(gu, out, rows, inter).plan(plan, e))
     }
 
     /// out [rows, inter] = the xIELU of x [rows, inter] by its four numbers `p` (bf16 [4]: alpha_p, alpha_n, beta, eps, a small tensor of the model's: `kinds::Act::Xielu`).

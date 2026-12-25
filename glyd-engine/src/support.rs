@@ -91,8 +91,8 @@ pub enum Family {
     /// the same loader (src/dynamic/qwen4x.rs). Penguin on the dynamic route, every expert on the GPUs (one, or its layers cut over several); the lossy
     /// levels on one GPU, from the release, the experts in the computer's memory at the level's block layout and places of them on the GPU where the
     /// GPU does not hold them (src/dynamic/split.rs `one_gpu`, `dynamic::qwen4x::stage_held`), the experts packed once into the cache at the first start
-    /// at a level and read from there at every later one (src/store.rs `save_experts`: no save of the whole model is made, its n-gram table being read
-    /// by rows from the release's files). Hummingbird on the dynamic route from its hummingbird directory (src/hb_pack.rs), which the first run at that
+    /// at a level and read from there at every later one (src/store.rs `save_experts`: a run makes no save of the whole model, its n-gram table being read
+    /// by rows from the release's files; `glyd-engine pack` makes one where it is asked to, `Saves::asked`). Hummingbird on the dynamic route from its hummingbird directory (src/hb_pack.rs), which the first run at that
     /// level makes from the release (src/store.rs `hummingbird`: the corpus pass at a block level, then the pack; `Support::hummingbird_made_here`) or the
     /// two commands of a development build pack ahead (`calibrate-experts`, then `pack --layout hummingbird --usage`), its experts on the GPUs or in the
     /// expert cache of every family's hummingbird directory (src/hbg_store.rs, `dynamic::qwen4x::load_stage_hb`); no such directory is published.
@@ -305,10 +305,14 @@ pub struct Saves {
     /// compact layouts), made from the description, where its loader reads them as its source (the dense loader's: `pack::tests::
     /// a_dense_loaders_save_loads_as_its_source`); else they are refused.
     pub plain: bool,
+    /// Made by `pack` alone, where someone asks for it: the first run at a lossy level reads the release as stored, packs each matrix as it loads and keeps the routed experts it packed
+    /// (`store::save_experts`). A release that is mostly a table read by rows is not written a second time for a run (Qwen4's n-gram table); a save takes the table's files over as they
+    /// are (glyd-gpu's `save_with`).
+    pub asked: bool,
 }
 
 /// The plain form (`Saves`).
-const SAVED: Saves = Saves { penguin: false, by_layer: false, f32_kept: false, parts_last: false, heads: false, plain: false };
+const SAVED: Saves = Saves { penguin: false, by_layer: false, f32_kept: false, parts_last: false, heads: false, plain: false, asked: false };
 
 /// What a family's loader takes, as the planner reads it: every branch of `plan::sizing` that differs between families reads a field here, so a
 /// family of the same layer kinds is a row, not an edit there.
@@ -619,7 +623,8 @@ pub static TABLE: [Support; 18] = [
         experts_in_ram_levels: &["kestrel", "linnet", "wren", "hummingbird"],
         drafts: false,
         route: ONE_GPU,
-        saves: None,
+        // (its save takes the n-gram table's files over as they are; a run packs the matrices as they load)
+        saves: Some(Saves { heads: true, asked: true, ..SAVED }),
         lossy: Some(Lossy { kind: Kind::Qwen35, chunk: LOSSY_CHUNK, page: 1, draft: 0, reads: qwen4_reads, lossless_experts: false }),
     },
     Support {
@@ -1313,7 +1318,7 @@ mod tests {
         assert!(q.hummingbird_dynamic() && !q.hummingbird_one_gpu() && !row(Family::NemotronH).hummingbird_dynamic());
         // (its hummingbird directory made by the first run at that level; the dynamic route's own rows packed ahead, Qwen3.8-Flash-Next's codes pack downloaded)
         assert!(q.hummingbird_made_here() && !row(Family::Kimi).hummingbird_made_here() && !row(Family::FlashNext).hummingbird_made_here());
-        assert!(q.lossy.is_some_and(|l| l.kind == Kind::Qwen35 && !l.lossless_experts) && q.saves.is_none() && !q.drafts);
+        assert!(q.lossy.is_some_and(|l| l.kind == Kind::Qwen35 && !l.lossless_experts) && q.saves.is_some_and(|s| s.asked && s.heads) && !q.drafts);
         assert_eq!(crate::dynamic::split::family(q4), Some("Qwen4"), "its penguin opened by the dynamic route from its release's directory");
         let g = fixture("gemma4_12b_config.json");
         assert!(check(&g, "google/gemma-4-12B-it", "gemma-4-12B-it", "wren").is_ok(), "a QAT checkpoint's wren runs in every build");

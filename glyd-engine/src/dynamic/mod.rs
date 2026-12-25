@@ -4433,7 +4433,7 @@ impl Dyn {
 
     unsafe fn lin(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
         // (a dense model's corpus pass: each product's input summed by column, src/hb_dense.rs)
-        if crate::hb_dense::recording() {
+        if crate::calibrate::reading() {
             self.record_input(w, x, m)?;
         }
         #[cfg(feature = "dev")]
@@ -4482,7 +4482,7 @@ impl Dyn {
     /// `lin` of a head, y [m, rows] of floats: the same products with their sums as they are, not rounded to 16 bits, at which one or two in fifty rows' best token is not the exact
     /// product's. In launches of `fold::WIDE_ROWS` rows, the step products' most: their kernels alone write floats, and a head has no more rows but in a check.
     unsafe fn lin_wide(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
-        if crate::hb_dense::recording() {
+        if crate::calibrate::reading() {
             self.record_input(w, x, m)?;
         }
         #[cfg(feature = "dev")]
@@ -4614,6 +4614,10 @@ impl Dyn {
         let it = &self.big.d.mats[k];
         if it.cols == 0 || m == 0 {
             return Ok(());
+        }
+        // (a calibration's: the sums of the input's products, src/calibrate.rs)
+        if crate::calibrate::gathering() {
+            return crate::calibrate::product(&self.dev, k, x, m, it.cols);
         }
         let kern = match self.hbd_rec.get() {
             Some(x) => x,
@@ -4835,7 +4839,7 @@ impl Dyn {
     fn kept_input(&self, p: &Part, op: &Op, n: usize) -> Result<Option<Vec<u16>>> {
         let Op::Moe(m) = *op else { return Ok(None) };
         let plain = m.expert_norm.is_none() && !m.weigh_act && m.out_norm.is_none() && m.bank.is_none();
-        if !crate::hb_usage::keeping() || !plain || !std::ptr::eq(p, &self.big) || p.moe[m.block].top_k().is_none() {
+        if !(crate::hb_usage::keeping() || crate::calibrate::wants(m.block)) || !plain || !std::ptr::eq(p, &self.big) || p.moe[m.block].top_k().is_none() {
             return Ok(None);
         }
         // (every expert on the GPU and no latent: the experts read the router's slot and the router's choices and weights are the scratch's)
@@ -4858,6 +4862,9 @@ impl Dyn {
         let mut ids = vec![0i64; n * k];
         let mut wts = vec![0f32; n * k];
         sc.ids.read(0, &mut ids)?;
+        if crate::calibrate::gathering() {
+            return crate::calibrate::taken(m.block, p.d.width(m.router_input()), x, &ids);
+        }
         sc.wts.read(0, &mut wts)?;
         crate::hb_usage::keep(l, p.d.width(m.router_input()), x, &ids, &wts)
     }
@@ -4877,7 +4884,7 @@ impl Dyn {
         up: usize,
         inject: Option<usize>,
     ) -> Option<(&'a crate::mix_parts::MixParts, crate::mix_parts::Mats<'a>)> {
-        let k = self.mix.as_ref().filter(|k| n <= k.most && !self.even_sums() && !crate::hb_dense::recording())?;
+        let k = self.mix.as_ref().filter(|k| n <= k.most && !self.even_sums() && !crate::calibrate::reading())?;
         let whole = |w: usize| match &p.mats[w] {
             Mat::Packed(b) if b.tp_rows == 0 => Some(&b.pack),
             _ => None,
@@ -4910,7 +4917,7 @@ impl Dyn {
         let inject = match inject.map(|w| &p.mats[w]) {
             None => residual::Inject::None,
             Some(w @ Mat::Dense(b, ..)) => {
-                if crate::hb_dense::recording() {
+                if crate::calibrate::reading() {
                     self.record_input(w, sn, n)?;
                 }
                 residual::Inject::By(b.ptr)
@@ -5116,7 +5123,7 @@ impl Dyn {
                         && inter.is_multiple_of(128)
                     {
                         // (a dense model's corpus pass: this product's input too, which `lin` does not see here)
-                        if crate::hb_dense::recording() {
+                        if crate::calibrate::reading() {
                             self.record_input(&p.mats[w], p.slot(Slot::H), n)?;
                         }
                         self.lib.unpack(&pk.pack, 0, pk.pack.rows, self.scratch_w.ptr, s)?;
@@ -5850,7 +5857,9 @@ impl Dyn {
         // (a pass of which only the head's rows are read: the others end at the last operation that writes keys or a state)
         let end = self.end_of(p, n, head, mode);
         let mut n = n;
-        'layers: for (l, ops) in p.d.layers.iter().enumerate().take(st.layers.1).skip(st.layers.0) {
+        // (a calibration's pass ends at the last layer it reads: nothing is taken from its logits)
+        let through = if std::ptr::eq(p, &self.big) { crate::calibrate::layers().unwrap_or(st.layers.1).min(st.layers.1) } else { st.layers.1 };
+        'layers: for (l, ops) in p.d.layers.iter().enumerate().take(through).skip(st.layers.0) {
             if self.prof.is_some() {
                 self.layer.set(Some((l, layer_kind(ops))));
             }
@@ -6714,6 +6723,11 @@ impl Dyn {
     /// The prompt length of the sequence in `slot` as it was last told (`prompt_is`); `usize::MAX` where it was not: every token is the prompt's.
     pub(crate) fn prompt_of(&self, slot: usize) -> usize {
         self.prompts.get(slot).copied().unwrap_or(usize::MAX)
+    }
+
+    /// The model's matrices as its operations name them, in the order `calibrate::product` is told them by.
+    pub(crate) fn mats(&self) -> &[Item] {
+        &self.big.d.mats
     }
 
     /// The prompt after the tokens already in the cache, in chunks; the token that follows it.

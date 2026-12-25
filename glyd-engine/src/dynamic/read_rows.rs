@@ -209,7 +209,7 @@ impl Dyn {
             && self.lora.is_none()
             && self.dump.is_none()
             && !crate::hb_usage::recording()
-            && !crate::hb_dense::recording()
+            && !crate::calibrate::reading()
             && !self.tracing()
             && !self.products_held()
     }

@@ -760,7 +760,7 @@ pub const FP4R_TAG: u32 = 15;
 pub const INT3_TAG: u32 = 7;
 pub const INT3_STEP_BYTES: usize = 384;
 
-fn bf16_f32(w: u16) -> f32 {
+pub(crate) fn bf16_f32(w: u16) -> f32 {
     f32::from_bits((w as u32) << 16)
 }
 
@@ -830,13 +830,12 @@ fn run_codes(w: &[f32; 32], s: f32, lo: f32, hi: f32) -> [f32; 32] {
     c
 }
 
-/// The bf16 scale of one run of 32 weights whose codes c run from -(q + 1) to q (all of a width's codes): the scale, of either sign, that leaves the least
+/// The bf16 scale of one run of 32 weights whose codes c run from `lo` to q (-(q + 1), all of a width's codes, but in a calibration's five bits): the scale, of either sign, that leaves the least
 /// squared error of [`FIT_STARTS`] starts to each side of the two that put the run's largest weight on the last code of either end, each start fitted once
 /// more to the codes it gives (least squares: the sum of w c over the sum of c c) and rounded to bf16. The first of equals; 0 for a run of zeros, or where
 /// no scale is a number.
-fn fit_scale(w: &[f32; 32], q: f32) -> u16 {
+fn fit_scale(w: &[f32; 32], q: f32, lo: f32) -> u16 {
     let peak = w.iter().fold(0f32, |p, &x| if x.abs() > p.abs() { x } else { p });
-    let lo = -q - 1.0;
     let (mut s, mut least) = (0u16, f32::INFINITY);
     // (the scale over 0 first: weights that are such codes times a scale keep it, and not the same with both signs turned)
     for end in if peak < 0.0 { [lo, q] } else { [q, lo] } {
@@ -861,10 +860,30 @@ fn fit_scale(w: &[f32; 32], q: f32) -> u16 {
     s
 }
 
+/// The codes a calibrated rounding of `bits` gives (6, 5 or 4), from the least to the largest: all of a width's, but the least of five bits', which that layout leaves out.
+pub fn code_ends(bits: u32) -> (f32, f32) {
+    let q = ((1 << (bits - 1)) - 1) as f32;
+    (if bits == 5 { -q } else { -q - 1.0 }, q)
+}
+
+/// The scale (bf16) and the codes c of one run of 32 values at `bits` (6, 5 or 4), as the packer fits a run of weights ([`fit_scale`]), for codes between [`code_ends`]: what a calibration
+/// rounds a run by, whose values are the weights with what the runs before it left to make up for.
+pub fn run_fit(w: &[f32; 32], bits: u32) -> (u16, [i8; 32]) {
+    let (lo, q) = code_ends(bits);
+    let s = fit_scale(w, q, lo);
+    (s, if s == 0 { [0; 32] } else { run_codes(w, bf16_f32(s), lo, q).map(|c| c as i8) })
+}
+
+/// The weight a code c (signed) stands for under the bf16 scale s, at any width: c s, rounded to bf16 once.
+pub fn code_value(c: i8, s: u16) -> u16 {
+    f32_bf16(c as f32 * bf16_f32(s))
+}
+
 /// The scale ([`fit_scale`]) and the codes, stored as c + q + 1, of one run of 32 weights.
 fn fit_run(run: &[u16], q: f32) -> (u16, [u8; 32]) {
     let w: [f32; 32] = std::array::from_fn(|i| bf16_f32(run[i]));
-    let (s, lo) = (fit_scale(&w, q), -q - 1.0);
+    let lo = -q - 1.0;
+    let s = fit_scale(&w, q, lo);
     let mut codes = [(q + 1.0) as u8; 32];
     if s != 0 {
         for (u, c) in codes.iter_mut().zip(run_codes(&w, bf16_f32(s), lo, q)) {
@@ -1377,6 +1396,29 @@ fn int4_layout(code: &[u8], scale: &[u16], rows: usize, cols: usize, tiers: [u32
 pub fn pack_int4_checked(w: &[u16], rows: usize, cols: usize) -> Option<Tiered> {
     let p = pack_int4(w, rows, cols)?;
     int4_agrees(w, &p).then_some(p)
+}
+
+/// W [rows, cols] given as its runs' codes and scales, not made by [`pack_int4`]'s fit (a calibration's): `code` the four-bit codes -8 to 7 (rows x cols), `scale` the bf16 scales (rows x cols / 32), laid
+/// out as [`pack_int4`] lays out its own and kept bit for bit. Each weight becomes [`int4_value`] of its code and its run's scale, decoded back and compared with those. None where a code is not one of the
+/// layout's, a scale is not finite, the sizes are not a four-bit layout's, or the decode is not those.
+pub fn pack_int4_runs_checked(code: &[i8], scale: &[u16], rows: usize, cols: usize) -> Option<Tiered> {
+    if rows == 0
+        || rows % 64 != 0
+        || cols == 0
+        || cols % 32 != 0
+        || code.len() != rows * cols
+        || scale.len() != rows * cols / 32
+        || code.iter().any(|&c| !(-8..=7).contains(&c))
+        || scale.iter().any(|&s| s & 0x7F80 == 0x7F80)
+    {
+        return None;
+    }
+    let u: Vec<u8> = code.iter().map(|&c| (c + 8) as u8).collect();
+    let p = int4_layout(&u, scale, rows, cols, [INT4_TAG << 24, 0, 0]);
+    let mut back = vec![0u16; u.len()];
+    let held = unpack_int4(&p, &mut back)
+        && back.chunks(32).zip(u.chunks(32)).zip(scale).all(|((got, u), &s)| got.iter().zip(u).all(|(&g, &u)| g == int4_value(u, s)));
+    held.then_some(p)
 }
 
 /// An exact four-bit pack's scale word as the f32 it stands for: bit 15 the sign, bits 11-14 the exponent over `base` (the pack's tiers[1]: the
@@ -2039,6 +2081,44 @@ pub fn pack_rows_checked(bits: u32, w: &[u16], rows: usize, cols: usize) -> Opti
             got.iter().zip(&c).all(|(&g, &u)| g == value(u, s))
         });
     agrees.then_some(p)
+}
+
+/// W [rows, cols] in the row layout of `bits` given as its runs' codes and scales, not made by [`pack_rows`]' fit (a calibration's): `code` the codes between [`code_ends`] (rows x cols), `scale` the bf16
+/// scales (rows x cols / 32), placed as [`pack_rows`] places its own and kept bit for bit, decoded back and compared with each code's value ([`code_value`]). None where a code or a scale is not the layout's,
+/// the shape is not one, or the decode is not those.
+pub fn pack_rows_runs_checked(bits: u32, code: &[i8], scale: &[u16], rows: usize, cols: usize) -> Option<Tiered> {
+    let tag = match bits {
+        6 => INT6_ROW_TAG,
+        5 => INT5_ROW_TAG,
+        4 => INT4_ROW_TAG,
+        _ => return None,
+    };
+    let (lo, q) = code_ends(bits);
+    if rows == 0
+        || cols == 0
+        || !cols.is_multiple_of(32)
+        || !(rows * cols).is_multiple_of(STEP)
+        || code.len() != rows * cols
+        || scale.len() != rows * cols / 32
+        || code.iter().any(|&c| !(lo..=q).contains(&(c as f32)))
+        || scale.iter().any(|&s| s & 0x7F80 == 0x7F80)
+    {
+        return None;
+    }
+    let (runs, stride) = (cols / 32, rows_stride(bits, cols));
+    let zero = 1i16 << (bits - 1);
+    let mut data = vec![0u8; rows * stride];
+    for (r, row) in data.chunks_exact_mut(stride).enumerate() {
+        for k in 0..runs {
+            let c: [u8; 32] = std::array::from_fn(|i| (code[r * cols + 32 * k + i] as i16 + zero) as u8);
+            rows_place(bits, &c, k, runs, row);
+        }
+    }
+    let blocks = scale.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let p = Tiered { rows, cols, data, blocks, block_base: vec![0; rows * cols / STEP + 1], tiers: [tag << 24, 0, 0] };
+    let mut back = vec![0u16; code.len()];
+    let held = unpack_rows(&p, &mut back) && back.iter().enumerate().all(|(i, &g)| g == code_value(code[i], scale[i / 32]));
+    held.then_some(p)
 }
 
 /// W in either layout ([`pack_smallest`]).

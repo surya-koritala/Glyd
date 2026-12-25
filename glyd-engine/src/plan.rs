@@ -5114,6 +5114,16 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         v["parts"] = serde_json::json!(words);
         s += &format!("note: at this level {words}\n");
     }
+    // (a release on this computer, planned at a level `glyd pack` saves: what the save takes on the disk, said before one is asked for)
+    let release = std::path::Path::new(model);
+    if let Some((level, (own, shared))) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).filter(|_| f.packed.is_none() && release.is_dir()).and_then(|lp| {
+        let bytes = crate::pack::disk_bytes(release, &*crate::cli::model_config(model).ok()?, lp.layout)?;
+        Some((lp.level, bytes))
+    }) {
+        v["pack"] = serde_json::json!({"level": level, "disk_bytes": own, "shared_bytes": shared});
+        let more = if shared > 0 { format!(", and {} more on another disk than the release's", gb(shared)) } else { String::new() };
+        s += &format!("note: a pack of it at {level} (glyd pack {} OUT --level {level}) takes {} on the disk{more}\n", levels::split_tag(&given).0, gb(own));
+    }
     if let Some(n) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| users_note(a.num("users", 1usize).unwrap_or(1), lp)) {
         s += &format!("note: {n}\n");
     }

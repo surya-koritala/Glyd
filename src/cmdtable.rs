@@ -214,7 +214,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file").on(&["serve", "ps", "stop", "service", "config"]),
     Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "costs", "bench", "code"]),
     Flag::new("device", "WHERE", "where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the dense models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
-    Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").model("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
+    Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").model("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "pack"]),
     Flag::new("drain-delay", "SECS", "on SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins").global("0").on(&["serve", "service"]),
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30").on(&["serve", "service"]),
     Flag::new("embed-batch-wait", "MS", "the longest an embedding, rerank or score input waits for others to fill one pass with it, 0 to 1000 milliseconds; 0: what waits runs at once").model("0").on(&["serve", "service"]),
@@ -870,11 +870,20 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "pack",
-        args: "MODEL OUT",
-        summary: "a model's weights for Glyd's GPU layouts, packed on the CPU (glyd-gpu's)",
-        detail: "The glyd-gpu program's command, which the release's install does not include: cargo install --git https://github.com/surya-koritala/Glyd glyd-gpu. glyd itself packs a model for this computer's GPU (glyd prepare MODEL, or its first glyd run).",
+        args: "MODEL OUT --level LEVEL",
+        summary: "a model saved in the folder OUT at a lossy level, by --calibrate with codes chosen for the model's own inputs",
+        detail: "OUT is a folder that glyd run, serve and verify take as MODEL. With --calibrate the model first reads some texts on the GPU, and each matrix's \
+                 codes are chosen so that its products of what it was given change least; the pack has the size of a plain one. The \
+                 embedding, the output layer, a draft head and the experts of a model that narrows their input (Nemotron 3 Super) keep the nearest codes, and the \
+                 command says which. Without --level the command is the glyd-gpu program's, which the release's install does not include (cargo install --git \
+                 https://github.com/surya-koritala/Glyd glyd-gpu). glyd run packs a model for this computer's GPU by itself.",
         flags: &[],
-        own: &[],
+        own: &[
+            Flag::new("calibrate", "", "choose the codes by what the model's matrices are given as it reads some texts (on the GPU; off unless asked for)"),
+            Flag::new("level", "LEVEL", "the level of the save: kestrel (six bits a weight), linnet (five) or wren (four)"),
+            Flag::new("texts", "FILE", "the texts of --calibrate: a JSON list of lists of the model's token ids, in place of the ones glyd has"),
+            Flag::new("threads", "N", "the processor's threads that pack (16)"),
+        ],
     },
     Cmd {
         name: "cluster",
@@ -931,7 +940,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("buf"),
     DevFlag::value("busy"),
     DevFlag::switch("by-layers"),
-    DevFlag::value("calibrate"),
+    DevFlag::switch("calibrate").but(&["ceiling"]),
     DevFlag::switch("card"),
     DevFlag::value("case"),
     DevFlag::switch("cb2"),
@@ -1021,7 +1030,6 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("least"),
     DevFlag::value("lengths"),
     DevFlag::value("lens"),
-    DevFlag::value("level"),
     DevFlag::value("levels"),
     DevFlag::switch("list-cases"),
     DevFlag::switch("load").but(&["stackcheck"]),
@@ -1137,7 +1145,6 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("table"),
     DevFlag::switch("tables"),
     DevFlag::value("tasks"),
-    DevFlag::value("threads"),
     DevFlag::switch("ties"),
     DevFlag::value("tiles"),
     DevFlag::switch("time"),

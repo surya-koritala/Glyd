@@ -334,6 +334,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         let fixtures = a.flag("fixtures").map(PathBuf::from).unwrap_or_else(|| source_dir().join("tests/logits"));
         let (f, same, tally) = with_scratch(a, |scratch| {
             let (mut f, same, mut tally) = check_engine(scratch, &fixtures)?;
+            f.extend(check_calibrated(scratch)?);
             // (the Hummingbird level's digest is the engine's own bits: a pin where it is compared)
             match hummingbird(scratch, false)? {
                 Some(true) => tally.add(logits::Held::Pin),
@@ -421,7 +422,76 @@ pub const SAVED: &[(&str, &str, &str, &str)] = &[
     ("gemma4-kv", "penguin", "mma", "glyd-v7 at penguin: Gemma 4's KV-sharing layers, each sharing layer's queries alone as its description reads them"),
     ("gemma4-kv", "kestrel", "i6", "glyd-v7 i6: the same at kestrel"),
     ("nemotron-h", "kestrel", "i6", "glyd-v7 i6: the published glyd/nemotron-3-* repos' format at kestrel"),
+    ("qwen4", "kestrel", "i6", "glyd-v7 i6: Qwen4 packed where it is asked (its n-gram table's files taken over as they are)"),
+    ("qwen4", "wren", "i4", "glyd-v7 i4: the same at wren"),
 ];
+
+/// The random models packed with codes chosen by their inputs (`pack --calibrate`, src/calibrate.rs), at the level and layout beside each: one of each way a matrix's inputs come (a dense
+/// model's products; experts a tensor each, stacked, and beside a shared expert and an n-gram table).
+const CALIBRATED: &[(&str, &str, &str)] =
+    &[("dense", "wren", "i4"), ("qwen35moe", "wren", "i4"), ("qwen35moe-st", "linnet", "i5"), ("qwen4", "wren", "i4"), ("qwen4", "kestrel", "i6")];
+
+/// Each of `CALIBRATED` packed with its own inputs over made-up texts and loaded: every matrix the calibration rounds has codes made apart, and the model's rows are no further from the
+/// lossless ones than the plain pack's by more than a quarter (a few rows of a random model: the products' own error is `calcheck`'s to hold, and the pack's line says it). The names that failed.
+fn check_calibrated(scratch: &Path) -> Result<Vec<String>> {
+    let mut failed = Vec::new();
+    for &(case, level, layout) in CALIBRATED {
+        let c = logits::find_case(logits::case_of_form(case))?;
+        let (model, plain) = (scratch.join(case), scratch.join(format!("{case}-{layout}")));
+        if !model.join("config.json").exists() {
+            logits::random_model(case, &model)?;
+        }
+        let l = glyd_gpu::save::Layout::by_name(layout).ok_or_else(|| Error(format!("layout {layout}")))?;
+        if !plain.join("glyd.json").exists() {
+            crate::pack::run_with(&model.to_string_lossy(), &plain, threads(), l, true)?;
+        }
+        let out = scratch.join(format!("{case}-{layout}-by-inputs"));
+        let texts = scratch.join(format!("{case}-texts.json"));
+        // (the check's own prompt is another draw of the vocabulary: `token_list`)
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut token = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % (c.vocab as u64 - 2) + 1).to_string()
+        };
+        let lists: Vec<String> = (0..16).map(|_| format!("[{}]", (0..crate::calibrate::PIECE).map(|_| token()).collect::<Vec<_>>().join(","))).collect();
+        std::fs::write(&texts, format!("[{}]", lists.join(","))).map_err(|e| Error(e.to_string()))?;
+        let how = crate::calibrate::Opts { device: 0, texts: Some(texts) };
+        let said = std::sync::Mutex::new(Vec::new());
+        crate::calibrate::pack(&model.to_string_lossy(), &out, threads(), l, &how, &|s| said.lock().expect("the lines").push(s.to_string()))?;
+        let (prompt, decode, long) = logits::standard_tokens(c.vocab);
+        let rows = |dir: &Path, level: &str| -> Result<Vec<Vec<f32>>> {
+            let mut run = if dir == model { (c.engine)(dir, level)? } else { logits::engine_at(case, dir, level, l)? };
+            logits::drive(run.as_mut(), &prompt, &decode, &long)
+        };
+        let want = Fixture {
+            case: case.into(),
+            family: c.family.into(),
+            model: format!("random {case} model, lossless"),
+            provenance: BTreeMap::new(),
+            gpu: None,
+            bounds: Vec::new(),
+            prompt: prompt.clone(),
+            decode: decode.clone(),
+            long: long.clone(),
+            rows: rows(&model, "penguin")?.iter().map(|r| Row::from_logits(r)).collect::<Result<_>>()?,
+        };
+        let far = |dir: &Path| -> Result<f64> { Ok(logits::compare(&want, &Bound::Bits, &rows(dir, level)?).mean_kl) };
+        let (a, b) = (far(&plain)?, far(&out)?);
+        let said = said.into_inner().expect("the lines");
+        let whole = !said.iter().any(|s| s.contains("did not see"));
+        let ok = whole && b.is_finite() && b <= 1.25 * a;
+        println!("{} {case}-{layout} by its inputs at {level}: KL from the lossless rows {b:.2e}, the plain pack's {a:.2e}", if ok { "PASS" } else { "FAIL" });
+        for s in said.iter().filter(|s| !ok || s.contains("of the plain rounding's") || s.contains("did not see")) {
+            println!("       {s}");
+        }
+        if !ok {
+            failed.push(format!("{case}-{layout} by its inputs"));
+        }
+    }
+    Ok(failed)
+}
 
 /// The case's fixtures (`tests/logits`, or --fixtures DIR) that bound `level`, and the bound each gives it there.
 fn level_fixtures(dir: &Path, case: &str, level: &str) -> Result<Vec<(PathBuf, Fixture, Bound)>> {

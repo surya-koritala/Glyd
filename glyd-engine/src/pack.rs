@@ -124,8 +124,8 @@ impl Own {
 /// where its roles stack them); after the last layer the embedding and the head. Every other tensor a block's roles name is kept as saved: a layer's
 /// blocks' norms (`norm_in`, `norm_out`), then the residual streams' mixing tensors (`hc_*`), then each block's other tensors in its roles' order and the
 /// parts of its matrices the library does not pack (`Pack35::packable`), each after its own block's tensors or, `parts_last`, after all of them; the
-/// model's own: the final norm, its other roles, then the parts of the embedding and the head the library does not pack, then the tensors of a vision
-/// tower of stages (`Described::tower`), as saved. Refused in words: a block of a
+/// model's own: the final norm, its other roles, then the parts of the embedding and the head the library does not pack (and an embedding read by rows from
+/// the files), then the tensors of a vision tower of stages (`Described::tower`), as saved. Refused in words: a block of a
 /// kind with no products of this form, a product's bias, a routed expert's matrix the library does not pack (a block level's experts are read packed), a
 /// block of experts the kernels do not run (`dynamic::experts::cfg`). `shape`: each tensor's [rows, cols, ...]; `f32`: whether the loader holds a
 /// tensor (of a role) in fp32, the dtype a tensor kept is given (the sizer's).
@@ -262,8 +262,10 @@ pub(crate) fn walk(
     let finals = if d.final_norm.is_empty() { Vec::new() } else { vec![kept_of(&d.final_norm, "final_norm")?] };
     let (mut packs, mut kept, mut parts) = (Vec::new(), finals, Vec::new());
     for (key, n, part) in std::iter::once(("embed", &d.embed, Part::Embedding)).chain(d.head.as_ref().map(|h| ("lm_head", h, Part::Head))) {
+        // (an embedding whose rows the host reads from the files, `tables::held`, stays the table it is: Qwen4's)
+        let by_rows = part == Part::Embedding && d.head.is_some() && d.desc.embed.table == crate::runtime::kinds::TableAt::Host;
         match pack(std::slice::from_ref(n))? {
-            p if p.packable() => packs.push((Pack35 { key: key.into(), ..p }, Own::Rest(part))),
+            p if p.packable() && !by_rows => packs.push((Pack35 { key: key.into(), ..p }, Own::Rest(part))),
             p => parts.extend(parts_of(&p)),
         }
     }
@@ -424,6 +426,18 @@ pub(crate) fn hb_plan(c: &ModelConfig, form: &Saves, f32: &dyn Fn(&str) -> bool,
     planned(c, Layout::Hummingbird, form, None, f32, shape, &|_| true, true)
 }
 
+/// What each matrix a level's save of the model in `dir` packs is chosen by (`Own`) and the layer it is of, by its name in the plan (its first member's): the model's own, not its draft
+/// head's. What a calibration tells the products and the experts apart by (src/calibrate.rs).
+pub(crate) fn kinds_of(dir: &Path, c: &ModelConfig) -> Result<std::collections::BTreeMap<String, (usize, Own)>> {
+    let d = crate::runtime::describe::describe_config(c)?;
+    let layers = c.layers().ok_or_else(|| Error("config.json: no num_hidden_layers, and no list of its layers to count".into()))?;
+    let ck = io(Checkpoint::open(dir))?;
+    let dims = |n: &str| d.shapes.get(n).cloned().or_else(|| ck.get(n).map(|(_, t)| t.shape.iter().map(|&x| x as usize).collect()));
+    let groups = walk(&d, layers, &dims, false, &|_, role| kept_wide(role))?;
+    let of = |(l, g): (usize, &Group)| g.packs.iter().map(|(p, own)| (Pack35::saved(&p.parts[0].0).to_string(), (l, *own))).collect::<Vec<_>>();
+    Ok(groups.iter().enumerate().flat_map(of).collect())
+}
+
 /// `plan`, or (`export`) `hb_plan`. `quantized`: whether the checkpoint holds a matrix the description names scales for in its stored form (`formats::Stored::
 /// quantized`; a random model of a release's config may hold it in bf16): a stack of experts so held is read by its scales (`read_from`).
 #[allow(clippy::too_many_arguments)]
@@ -450,7 +464,7 @@ fn planned(
     let dims = |n: &str| d.shapes.get(n).cloned().or_else(|| shape(n));
     let mut groups = walk(&d, layers, &dims, form.parts_last, &|_, role| kept_wide(role))?;
     // (the draft head where the checkpoint holds one: `held` left it out where it does not. An export of calibrated experts has none of the head's)
-    if form.heads && !export && d.joined_head() && held.is_none_or(Described::joined_head) {
+    if form.heads && !export && d.own_head() && held.is_none_or(Described::own_head) {
         groups.extend(head_groups(&d, &dims)?);
     }
     // (the layout of each part of the model at the level, by the family's table)
@@ -921,7 +935,60 @@ pub fn run_with(model: &str, out: &Path, threads: usize, layout: Layout, quiet: 
 
 /// `run_with` of the model `source`, its config.json parsed once (`config`; `glm`: where its keys do not parse, a GLM-5.3-Flash release's error: `level_plan`).
 pub fn run_of(source: &Source, config: Option<&ModelConfig>, glm: Option<Error>, out: &Path, threads: usize, layout: Layout, quiet: bool) -> Result<()> {
-    run_by(source, config, glm, out, threads, layout, quiet, &|plan| plan)
+    run_by(source, config, glm, out, threads, layout, quiet, &|plan| plan, None)
+}
+
+/// The bytes a save of the release in `dir` at the block level `level` by its plan `plan` writes for its packs and the tensors it keeps, and the release's files it takes over whole with their bytes.
+fn disk_of(dir: &Path, plan: &str, level: Layout) -> Result<(f64, Vec<std::path::PathBuf>, u64)> {
+    let ck = io(Checkpoint::open(dir))?;
+    let bytes = |p: &save::PackOf| (p.rows * p.cols) as f64 * crate::plan::sizing::bits(p.layout.unwrap_or(level)) / 8.0;
+    let packs: f64 = io(save::Packs::of(plan, &ck))?.all().iter().map(bytes).sum();
+    let (files, whole, copies) = io(save::kept_bytes(plan, &ck))?;
+    Ok((packs + copies as f64, files, whole))
+}
+
+/// What a save of the release in `dir` (config.json `c`) at the block level `level` takes on a disk, before one is asked for (`fit`'s note): the bytes it writes, and those of the release's
+/// files that a save on the release's own disk shares with it and one on another disk copies. None where the packer makes no such save.
+pub fn disk_bytes(dir: &Path, c: &ModelConfig, level: Layout) -> Option<(u64, u64)> {
+    if !matches!(level, Layout::Int6 | Layout::Int5 | Layout::Int4) {
+        return None;
+    }
+    let plan = level_plan(dir, level, Some(c), None).ok()??;
+    let (own, files, whole) = disk_of(dir, &plan, level).ok()?;
+    // (only a row that is packed where it is asked takes files over: any other save writes all it keeps)
+    let link = saves_of(c).is_some_and(|s| s.asked) && !files.is_empty();
+    Some(if link { (own as u64, whole) } else { (own as u64 + whole, 0) })
+}
+
+/// What the save of `source` at the block level `level` by its plan `plan` takes on the disk of `out`, in words, or refused where the disk has no room for it: its packs and the tensors it
+/// keeps, and the release's files it takes over whole (`support::Saves::asked`), which take none where the two directories are on one file system. Makes `out`.
+pub(crate) fn disk_words(source: &Source, plan: &str, level: Layout, link: bool, out: &Path) -> Result<String> {
+    let (own, files, whole) = disk_of(&source.dir, plan, level)?;
+    io(std::fs::create_dir_all(out))?;
+    // (asked of the file system itself: a second name for one of the files, taken away again)
+    let probe = out.join("glyd-shares-a-file");
+    let shares = link && files.first().is_some_and(|f| std::fs::canonicalize(f).and_then(|f| std::fs::hard_link(f, &probe)).is_ok());
+    if shares {
+        io(std::fs::remove_file(&probe))?;
+    }
+    let gb = |b: f64| format!("{:.1} GB", b / 1e9);
+    let written = own + if shares { 0.0 } else { whole as f64 };
+    let label = out.display();
+    // (what the shards' headers and the few tensors a save adds take is under a hundredth)
+    if let Some(free) = crate::hub::disk_free(out).filter(|&f| (f as f64) < 1.01 * written) {
+        return err(format!("{label}: the save writes {}, and its disk has {} free", gb(written), gb(free as f64)));
+    }
+    // (a save that takes no file over writes all it keeps, whichever files that is of)
+    Ok(match (if link { files.len() } else { 0 }, shares) {
+        (0, _) => format!("{label}: the save writes {}", gb(written)),
+        (n, true) => format!("{label}: the save writes {}; {n} files of the release, {}, are shared with it, not copied", gb(written), gb(whole as f64)),
+        (n, false) => format!("{label}: the save writes {}, {} of it {n} files of the release copied (it is on another disk)", gb(written), gb(whole as f64)),
+    })
+}
+
+/// `run_of` at a block level with the codes `codes` makes as it goes (src/calibrate.rs).
+pub(crate) fn run_with_codes(source: &Source, config: &ModelConfig, out: &Path, threads: usize, layout: Layout, codes: &dyn save::Codes) -> Result<()> {
+    run_by(source, Some(config), None, out, threads, layout, true, &|plan| plan, Some(codes))
 }
 
 /// A save as an earlier glyd made it of a model whose vision tower it did not read: `run_of` by the plan without the tower's and the projector's tensors.
@@ -939,7 +1006,7 @@ pub(crate) fn run_as_an_earlier(source: &Source, config: &ModelConfig, out: &Pat
             plan.replace(&put, "")
         })
     };
-    run_by(source, Some(config), None, out, 2, layout, true, &text_alone)?;
+    run_by(source, Some(config), None, out, 2, layout, true, &text_alone, None)?;
     Ok(left.get())
 }
 
@@ -952,7 +1019,7 @@ pub(crate) fn run_as_rounding(source: &Source, config: &ModelConfig, out: &Path,
         cast.set(plan.matches(end).count());
         plan.replace(end, "e_score_correction_bias\", \"cast\": \"BF16\"}")
     };
-    run_by(source, Some(config), None, out, 2, layout, true, &rounding)?;
+    run_by(source, Some(config), None, out, 2, layout, true, &rounding, None)?;
     Ok(cast.get())
 }
 
@@ -967,6 +1034,7 @@ fn run_by(
     layout: Layout,
     quiet: bool,
     plan_as: &dyn Fn(String) -> String,
+    codes: Option<&dyn save::Codes>,
 ) -> Result<()> {
     // (a level the family's row does not run is refused in `run`'s words: a save of it no level reads)
     let row = config.and_then(ModelConfig::family).map(crate::support::row);
@@ -1012,7 +1080,27 @@ fn run_by(
         // (the other lossless layouts' saves, from the description too, in their own order: `plain_plan`)
         let s = match planned {
             Some(plan) if layout == Layout::Tiered => io(save::save_penguin(source, out, threads, 5 << 30, &plan_as(plan)))?,
-            Some(plan) => io(save::save_planned(source, out, threads, 5 << 30, layout, &plan_as(plan)))?,
+            // (a row packed only where it is asked holds tables many times its matrices' size, in files of their own: the save takes those over, not written again)
+            Some(plan) => match (codes, config.and_then(saves_of).is_some_and(|s| s.asked)) {
+                (None, false) => {
+                    let plan = plan_as(plan);
+                    if !quiet && matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4) {
+                        eprintln!("{}", disk_words(source, &plan, layout, false, out)?);
+                    }
+                    io(save::save_planned(source, out, threads, 5 << 30, layout, &plan))?
+                }
+                (codes, link) => {
+                    let plan = plan_as(plan);
+                    // (a calibration has said it before it loaded the model)
+                    if codes.is_none() {
+                        let words = disk_words(source, &plan, layout, link, out)?;
+                        if !quiet {
+                            eprintln!("{words}");
+                        }
+                    }
+                    io(save::save_with(source, out, threads, 5 << 30, layout, &plan, codes, link))?
+                }
+            },
             None => io(save::save_planned(source, out, threads, 5 << 30, layout, &plan_as(plain_level_plan(&source.dir, layout, config, glm)?)))?,
         };
         if !quiet {
@@ -2186,6 +2274,11 @@ mod tests {
                         if planned {
                             let text = level_plan(&model, layout, config.as_ref(), None).unwrap().expect("a planned save's plan");
                             e["plan"] = Value::String(plan_digest(&format!("{case}-{word}"), &text));
+                        }
+                        // (what `fit` says beforehand that the save takes: its tensors' bytes)
+                        if let Some((own, _)) = config.as_ref().and_then(|c| disk_bytes(&model, c, layout)) {
+                            let held: u64 = Checkpoint::open(&out).unwrap().files.iter().flat_map(|f| &f.tensors).map(|(_, t)| t.bytes).sum();
+                            assert!(own.abs_diff(held) * 50 <= held, "{name}: {own} bytes said, {held} saved");
                         }
                         e
                     }

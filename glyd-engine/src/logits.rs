@@ -1681,6 +1681,7 @@ pub(crate) fn engine_at(case: &str, dir: &Path, level: &str, layout: Layout) -> 
         "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen38moe" => boxed(crate::dynamic::qwen35::load(dir, &o)),
         "dense" => boxed(crate::dynamic::dense::load(dir, &o)),
         "nemotron-h" => nemotron_at(dir, Some(layout)),
+        "qwen4" => boxed(crate::dynamic::qwen4x::load(dir, &o)),
         other => err(format!("{other}: no saved format of this case is checked (packcheck::SAVED)")),
     }
 }

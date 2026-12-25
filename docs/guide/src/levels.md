@@ -61,6 +61,32 @@ GiB) in the computer's memory and answers; `fit` lists penguin, kestrel and linn
 3. If not, take the highest level that fits. Each step down changes more of the model's answers than the one above it.
 4. For code and long tool loops, stay at kestrel or above where you can.
 
+## A pack with codes chosen for the model's own inputs
+
+At kestrel, linnet and wren each weight is stored as the nearest code of its block. `glyd pack` can choose the codes another way:
+
+```bash
+glyd pack Qwen/Qwen4-35B-A3B OUT --level wren --calibrate
+glyd serve OUT
+```
+
+With `--calibrate` the model first reads some texts on the GPU, and Glyd adds up what each matrix is given there. It then rounds the
+matrix a few columns at a time, those with the largest inputs first, and makes up for each step's error in the columns still to come
+(the method is GPTQ's: Frantar and others, 2022). What counts is then how much the matrix's products of real inputs change, and not
+how much each weight does.
+
+- The pack has the size, the format and the speed of a plain one of the level, and `run`, `serve`, `fit` and `verify` take it as any other.
+- It is off unless asked for. Without `--calibrate` a pack is the same as before, byte for byte.
+- The command says before it begins what the pack takes on the disk, and refuses where there is no room for it. `glyd fit MODEL:LEVEL` says
+  it beforehand for a release on this computer (`pack` in its JSON), with or without a calibration the same.
+- It needs a GPU. A model larger than the GPU keeps its experts in the computer's memory while it reads the texts, as `run` does.
+- Some matrices keep the nearest codes: the embedding, the output layer, a draft head, and the experts of a model that narrows their input
+  (Nemotron 3 Super). The command prints which.
+- The texts are Glyd's own. `--texts FILE` gives others: a JSON list of lists of the model's token ids.
+- `glyd.json` in the pack records the calibration: the texts' tokens, the matrices rounded so, and their error beside the nearest codes'.
+
+How close such a pack is to the release is measured as any level's is ([below](#what-each-costs)): make its card before you rely on it.
+
 ## What lossless means
 
 At penguin every weight is the release's, bit for bit: `glyd verify` checks a pack tensor by tensor against the release's sha256.

@@ -57,6 +57,7 @@
 //!   glyd-engine headcost MODEL PROMPTS.json [--users 1,4,8,16] [--steps 64] [--model]   the time of one pass of its draft head for several users, and (--model) of the model's own step
 //!   glyd-engine textways MODEL PROMPTS.json [--loads a:16] [--tokens 128] [--worst 12]   replies read again whole, in passes and a token a step: which way stands apart, and where
 //!   glyd-engine headusers MODEL PROMPTS.json [--loads chat:1,4,8,16] [--k 1,2,auto] [--rounds 2] [--prompts-first] [--score]   several users at once through the scheduler, by plain steps and with the draft head following them all, in turn
+//!   glyd-engine pack MODEL OUT --layout i6|i5|i4 --calibrate [--texts FILE] [--device N] [--threads N]   the same directory, its matrices' and its experts' codes chosen by the inputs the model gives them over the built-in calibration corpus (or FILE's, a JSON list of lists of token ids), on one GPU (src/calibrate.rs)
 //!   glyd-engine pack MODEL OUT --layout hummingbird --usage FILE [--threads N]   a mixture of experts the description builder maps (Kimi-K3, DeepSeek-V4, GLM-5.3, Muse Spark, Qwen4, the described layers' Flint) at the
 //!                                                             hummingbird level (src/hb_pack.rs): each expert's bits from FILE's counts (calibrate-experts), its rows coded in Rust, the rest copied
 //!   glyd-engine pack MODEL OUT --layout hummingbird --codes DIR [--threads N]   Nemotron 3 Super at the Hummingbird level (src/hbpack.rs): its routed experts' neuron rows from the export in DIR (nemotron_hbr.py --export) in codebook rows of 3 and 2 bits,
@@ -129,6 +130,7 @@
 //!   glyd-engine cpuexperts [--bits 4|5|6] [--threads N] [--kernel auto|scalar|neon|avx2|avx512] [--experts N] [--pairs N] [--reps N] [--tokens N] [--misses M,M,...]   the CPU half of the sparse experts (src/cpu_experts.rs) timed on this computer: Nemotron 3 Super's experts made at random, pairs a second and GB/s read, a decode token's time for M missed experts
 //!   glyd-engine nhkernels IN_DIR OUT_DIR                      Nemotron's kernels on the inputs tools/nemotron_ref.py wrote (src/kcheck_nh.rs); nhlayers DIR IO_DIR: layers of the real model or of a random tiny one with mixture-of-experts layers; nhtoy DIR IO_DIR [--expert-cache GIB|auto|auto:GIB] [--offload-mode MODE] [--cpu-threads N]: a few of its layers as a model (or the whole model through the expert cache, one eager run); nhdecode DIR OUT_DIR --layers L,L [--tokens N]: some layers of a glyd-v7 directory decoded to bf16; nhrandom OUT [--latent N]: a random model at Nemotron 3.5 Lightning's widths
 //!   glyd-engine scancheck                                     a Mamba-2 prompt's scan on random inputs, token by token, in five launches and in one, against the recurrence in 64 bits on the host, and with a planted mistake; and a reply's rows with states written now and then (src/kcheck_nh.rs)
+//!   glyd-engine calcheck [--time]                            the calibrated rounding (`pack --calibrate`) on random matrices and inputs, against the same in 64 bits on the processor and the packer's own codes, and with a planted mistake; --time: its parts at models' shapes (src/calibrate.rs)
 //!   glyd-engine diskcheck DIR [--reads N] [--depth N]         the disk a Hummingbird directory is on, as the SSD tier reads it: random whole experts, page cache bypassed, one at a time and 16 at a time, MB/s (src/disk.rs); no GPU
 //!   glyd-engine nhoffload DIR IO_DIR [--slots N,N,...] [--offload-mode cpu|split|auto] [--cpu-threads N] [--host-memory GIB,GIB,...]   the random tiny model run with all its experts on the GPU and through the expert cache (src/offload.rs) with N places a layer: the
 //!                                                             logits equal bit for bit (the experts' second matrices in the row layout, the sparse product; GLYD_ENGINE_DENSE_DOWN=1: the block layout, the dense one); with a mode that computes the pairs of missed
@@ -303,6 +305,7 @@ fn command(cmd: &str, a: &Args) -> Result<()> {
         "cb2check" => glyd_engine::cpu_cb::check_pack(Path::new(a.need(1, "PACK_DIR")?), a.num("layer", 3usize)?, a.num("expert", 0usize)?),
         "nhkernels" => glyd_engine::kcheck_nh::kernels(Path::new(a.need(1, "IN_DIR")?), Path::new(a.need(2, "OUT_DIR")?)),
         "scancheck" => glyd_engine::kcheck_nh::scan_check(),
+        "calcheck" => glyd_engine::calibrate::check(a),
         "nhlayers" => glyd_engine::kcheck_nh::layers(Path::new(a.need(1, "DIR")?), Path::new(a.need(2, "IO_DIR")?)),
         "logitscheck" => glyd_engine::logits::check(a),
         "paritycheck" => glyd_engine::logits::parity(a),
@@ -573,6 +576,10 @@ fn cmd_pack(a: &Args) -> Result<()> {
         None if gemma => Layout::Tiered,
         None => layout_flag(a, Some(&glyd_engine::weights::Config::load(&src.dir)?))?.unwrap_or(Layout::Tiered),
     };
+    if a.has("calibrate") {
+        let how = glyd_engine::calibrate::Opts { device: a.num("device", 0i32)?, texts: a.flag("texts").map(Into::into) };
+        return glyd_engine::calibrate::pack(model, Path::new(a.need(2, "OUT")?), a.num("threads", 16usize)?, layout, &how, &|l| eprintln!("{l}"));
+    }
     pack::run(model, Path::new(a.need(2, "OUT")?), a.num("threads", 16usize)?, layout)
 }
 

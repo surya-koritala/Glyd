@@ -109,6 +109,11 @@ fn the_server_command_fit_prints_is_of_a_servers_plan() {
     assert_eq!((command(&run, "serve"), command(&run, "helm")), (command(&server, "serve"), command(&server, "helm")));
     assert!(command(&run, "serve").unwrap().contains(":wren --context "), "{}", run.text);
     assert!(run.text.contains("  on this computer: glyd run ") && run.text.contains("  as a server, which keeps more for each user"), "{}", run.text);
+    // (a release on this computer at a level `glyd pack` saves: what the save takes on the disk, its weights' bytes)
+    let (pack, weights) = (&run.json["pack"], run.json["weights_bytes"].as_u64().unwrap());
+    assert_eq!((pack["level"].as_str(), pack["shared_bytes"].as_u64()), (Some("linnet"), Some(0)), "{}", run.text);
+    assert!(pack["disk_bytes"].as_u64().unwrap().abs_diff(weights) * 50 <= weights, "{pack} where the weights are {weights} bytes");
+    assert!(run.text.contains("note: a pack of it at linnet (glyd pack "), "{}", run.text);
     // (a server's plan has the server's command alone, as before)
     assert!(command(&server, "run").is_none() && server.text.contains("  on this computer: glyd serve "), "{}", server.text);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());

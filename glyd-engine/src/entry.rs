@@ -31,6 +31,7 @@ pub const COMMANDS: &[&str] = &[
     "names",
     "verify",
     "prepare",
+    "pack",
     "costs",
     "rates",
     "fit",
@@ -256,6 +257,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         // the quality suite of a server, a lossy pack's card against the lossless level, the cards side by side (src/quality.rs, docs/quality.md)
         Some("quality") => std::process::exit(crate::quality::cmd(&a)),
         Some("prepare") => std::process::exit(crate::cli::prepare_cmd(&a)),
+        // a model saved at a lossy level, its codes by the model's own inputs where asked (src/calibrate.rs); a development build's `pack` takes a layout instead
+        Some("pack") if a.has("level") => std::process::exit(crate::cli::pack_cmd(&a)),
         // the cost profile of a model at a level, and this machine's memory tiers (docs/cost-profile.md)
         Some("costs") => crate::costs::costs_cmd(&a),
         Some("rates") => crate::costs::tiers_cmd(&a),
@@ -285,11 +288,11 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     }
 }
 
-/// The refusal of a flag the command `c` does not take (`cmdtable::refuse_flag`), where the engine holds the command to the table: not `pack`, whose row
-/// is glyd-gpu's command (the front door sends `glyd pack` there). The engine's own `pack` is its development command, which takes `--layout` and `--usage`
+/// The refusal of a flag the command `c` does not take (`cmdtable::refuse_flag`), where the engine holds the command to the table: not a `pack` with no
+/// `--level`, which the front door sends to glyd-gpu. The engine's own `pack` without one is its development command, which takes `--layout` and `--usage`
 /// (`glyd-engine pack MODEL DIR --layout hummingbird --usage usage.json`, which the hummingbird level's refusal names and the GPU job runs).
 fn refusal_of(prog: &str, c: &str, given: &[&str]) -> Option<String> {
-    (c != "pack").then(|| crate::cmdtable::refuse_flag(prog, c, given)).flatten()
+    (c != "pack" || given.contains(&"level")).then(|| crate::cmdtable::refuse_flag(prog, c, given)).flatten()
 }
 
 #[cfg(test)]
@@ -323,6 +326,8 @@ mod tests {
     #[test]
     fn the_engines_own_pack_takes_its_flags() {
         assert_eq!(refusal_of("glyd-engine", "pack", &["layout", "usage"]), None);
+        assert_eq!(refusal_of("glyd", "pack", &["level", "calibrate", "texts", "threads", "devices"]), None);
+        assert!(refusal_of("glyd", "pack", &["level", "layout"]).is_some_and(|e| e.contains("--layout is not a flag of this command")));
         assert!(refusal_of("glyd-engine", "fit", &["port"]).is_some_and(|e| e.contains("--port is not a flag of this command")));
     }
 
