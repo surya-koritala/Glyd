@@ -841,11 +841,13 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "code",
-        args: "[MODEL]",
+        args: "[MODEL] [-- WORDS]",
         summary: "OpenCode, a coding agent, opened on a model that runs on this computer",
         detail: "OpenCode (https://opencode.ai) is a project of its own and is installed from there; Glyd gives it the model and changes none of its files. A server or \
                  the background service that runs here already is used, once it has proved that it is this account's; else MODEL is served for as long as OpenCode is \
-                 open. The other providers you have set up in OpenCode stay in its list of models.",
+                 open. The other providers you have set up in OpenCode stay in its list of models. WORDS go to OpenCode as they are (--auto, --prompt TEXT, \
+                 run TASK), but for those that would replace the model, the server or the folder; -- --session ID goes on with a conversation, and the line to do \
+                 so is printed when OpenCode ends.",
         flags: &[],
         own: &[
             Flag::new("dir", "FOLDER", "the folder to work in (this one)"),

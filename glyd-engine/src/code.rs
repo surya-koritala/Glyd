@@ -1,6 +1,7 @@
 //! `glyd code [MODEL]`: OpenCode (https://opencode.ai), a coding agent and a project of its own, opened in a folder and already working on the model that
 //! Glyd runs on this computer. Glyd ships none of OpenCode and changes none of its files: the settings go in the environment of that one process
-//! (`OPENCODE_CONFIG_CONTENT`), and the person's own settings, providers and models stay as they are.
+//! (`OPENCODE_CONFIG_CONTENT`), and the person's own settings, providers and models stay as they are. `-- WORDS` go to OpenCode, but for those that would
+//! replace what Glyd gives it (`refused`).
 //!
 //! The model: a server of this account that runs here already (`server_here`, `service_here`), else a `glyd serve` started for it (`Own`), which ends when OpenCode does,
 //! and when this process does, however it ends (`end_with_starter`). An agent runs the commands its model asks for, so a server is used only once it has
@@ -226,6 +227,10 @@ mod sig {
     /// Whether Ctrl-C was pressed, or the process was asked to end.
     pub fn asked() -> bool {
         INT.load(Relaxed) || TERM.load(Relaxed)
+    }
+    /// A Ctrl-C that has been answered is forgotten: the next one is a new one.
+    pub fn answered() {
+        INT.store(false, Relaxed);
     }
     /// Whether the process was asked to end (not by Ctrl-C).
     pub fn ended() -> bool {
@@ -641,6 +646,81 @@ fn own_server(model: &str, given: Option<usize>, asker: &Asker, note: &mut dyn F
     Ok((own, up))
 }
 
+// ---- the person's own words for OpenCode, and the way back to a conversation -------------------------------------------------------------------------------------
+
+/// The commands of OpenCode's that may be started in place of its screen: they work in the same folder with the same settings.
+const SUBS: [&str; 2] = ["run", "mini"];
+
+/// Why `words` (what follows `--`) are not handed on to OpenCode, where one of them would replace what Glyd gives it: the model, the server, the folder, the
+/// page's address (`web`: the words are for the page's server). All others go on as they are, those OpenCode does not know too: it says so itself.
+fn refused(words: &[String], web: bool) -> Option<String> {
+    let sub = !web && words.first().is_some_and(|w| SUBS.contains(&w.as_str()));
+    // (whether this word may be the value of the one before it: every flag but these may have one)
+    let mut value = false;
+    for (i, w) in words.iter().enumerate().take_while(|(_, w)| *w != "--") {
+        let name = w.split('=').next().unwrap_or(w);
+        // (letters behind one dash are flags together: `-cm other/model` is `-c -m other/model`)
+        let short = name.strip_prefix('-').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphabetic())).unwrap_or("");
+        let why = match name {
+            "--model" => "the model is the one Glyd runs, named before the --: glyd code MODEL",
+            _ if short.contains('m') => "the model is the one Glyd runs, named before the --: glyd code MODEL",
+            "--server" | "--standalone" | "--no-standalone" => "OpenCode is opened with a server of its own, which alone has Glyd's settings",
+            "--port" | "--hostname" | "--service" | "--stdio" => "OpenCode's page stays on this computer's own address, on a free port and behind its password",
+            _ if name.starts_with('-') || value || sub => {
+                value = name.starts_with('-') && !w.contains('=') && !["--auto", "--continue", "-c", "--print-logs"].contains(&name);
+                continue;
+            }
+            _ if web => "the page's server takes no such word; the folder is --dir FOLDER, before the --",
+            _ if i == 0 => "of OpenCode's own commands only run and mini are started here; the folder is --dir FOLDER, before the --",
+            _ => "the folder is --dir FOLDER, before the --",
+        };
+        return Some(format!("{w} is not handed on to OpenCode: {why}"));
+    }
+    None
+}
+
+/// `word` as this system's shell reads it back.
+fn in_a_shell(word: &str) -> String {
+    if cfg!(windows) {
+        service::quoted(word)
+    } else {
+        crate::plan::shell_word(word)
+    }
+}
+
+/// The command that goes on with a conversation: `glyd code` with the model, the folder and the context of this one, and `last`, OpenCode's own words for it.
+fn again(a: &Args, last: &[&str]) -> String {
+    let mut words = vec!["glyd".to_string(), "code".into()];
+    words.extend(a.pos.get(1).map(|m| in_a_shell(m)));
+    for f in ["dir", "context", "ctx"] {
+        if let Some(v) = a.flag(f) {
+            words.extend([format!("--{f}"), in_a_shell(v)]);
+        }
+    }
+    words.push("--".into());
+    words.extend(last.iter().map(|w| in_a_shell(w)));
+    words.join(" ")
+}
+
+/// The command that goes on with the last conversation, by what `opencode session list` says of it (`said`: the newest one, as JSON); None where none was had
+/// since `since`, in milliseconds of the clock. OpenCode prints a line for it too, which opens it without Glyd's model.
+fn go_on(a: &Args, said: Option<&str>, since: u64) -> Option<String> {
+    match said.and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok()) {
+        Some(list) => {
+            let last = list.first().filter(|l| l["updated"].as_u64().is_none_or(|t| t >= since))?;
+            let id = last["id"].as_str().filter(|i| !i.is_empty() && !i.starts_with('-') && i.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)));
+            Some(id.map_or_else(|| again(a, &["--continue"]), |id| again(a, &["--session", id])))
+        }
+        // (a version that lists them another way: its last one, by its own word for it)
+        None => Some(again(a, &["--continue"])),
+    }
+}
+
+/// The clock, in milliseconds, as OpenCode dates its conversations.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 // ---- OpenCode's screen, or its page ------------------------------------------------------------------------------------------------------------------------
 
 /// A program's exit code, or 128 and the signal that ended it, as a shell has it.
@@ -694,8 +774,8 @@ struct Page {
 }
 
 impl Page {
-    fn start(mut c: Command, password: String) -> Result<Page, Stop> {
-        c.args(["serve", "--hostname", "127.0.0.1", "--port", "0"]).env("OPENCODE_PASSWORD", &password).stdin(Stdio::null()).stdout(Stdio::piped());
+    fn start(mut c: Command, words: &[String], password: String) -> Result<Page, Stop> {
+        c.args(["serve", "--hostname", "127.0.0.1", "--port", "0"]).args(words).env("OPENCODE_PASSWORD", &password).stdin(Stdio::null()).stdout(Stdio::piped());
         let mut child = c.spawn().map_err(|e| format!("OpenCode did not start: {e}"))?;
         let out = child.stdout.take().expect("the output is a pipe");
         let mut page = Page { child, port: 0, password };
@@ -859,9 +939,9 @@ fn is_mine(table: &str, from: std::net::SocketAddr, to: std::net::SocketAddr, ui
 }
 
 /// `--web`: OpenCode's page in the browser, for as long as this command runs.
-fn on_a_page(c: Command) -> Result<i32, Stop> {
+fn on_a_page(c: Command, words: &[String]) -> Result<i32, Stop> {
     let password = std::env::var("OPENCODE_PASSWORD").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| service::random_hex(16));
-    let mut page = Page::start(c, password)?;
+    let mut page = Page::start(c, words, password)?;
     let opened = open_browser(&page.link()?);
     let link = page.link()?;
     match opened {
@@ -936,7 +1016,13 @@ pub fn code(a: &Args) -> i32 {
 fn code_in(a: &Args) -> Result<i32, Stop> {
     let web = a.has("web");
     // (all that can be refused is, before a model is loaded)
-    if !web && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+    let words = a.handed_on();
+    if let Some(why) = refused(&words, web) {
+        return Err(Stop::Why(why));
+    }
+    // (`opencode run TASK` prints its answer, and needs no screen)
+    let screen = !web && words.first().is_none_or(|w| w != "run");
+    if screen && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         return Err(Stop::Why("OpenCode's screen needs a terminal, and this is not one: run it in a terminal, or use --web for its page in a browser".into()));
     }
     let folder = std::path::absolute(a.flag("dir").unwrap_or(".")).map_err(|e| e.to_string())?;
@@ -974,14 +1060,25 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         (None, None) => return Err(Stop::Why(name_one(&crate::hub::hub_cache()))),
     };
     note(start_line(&up));
-    let mut c = opened(&program, &folder, env_for(&up)?);
+    let env = env_for(&up)?;
+    let since = now_ms();
+    let mut c = opened(&program, &folder, env.clone());
     let code = match web {
-        true => on_a_page(c)?,
+        true => on_a_page(c, &words)?,
         false => {
-            c.arg("--standalone");
+            c.arg("--standalone").args(&words);
             on_this_terminal(c)?
         }
     };
+    if !sig::ended() {
+        sig::answered();
+        let mut list = opened(&program, &folder, env);
+        list.args(["session", "list", "--standalone", "--max-count", "1", "--format", "json"]);
+        let said = said_by(list, Duration::from_secs(5)).ok().flatten().filter(|(well, _)| *well).map(|(_, s)| s);
+        if let Some(line) = go_on(a, said.as_deref(), since) {
+            note(format!("to go on with this conversation on Glyd's model: {line}"));
+        }
+    }
     if let Some(o) = own.as_mut().filter(|_| !sig::ended()) {
         if !o.alive() {
             note(format!("the model's server ended while OpenCode was open; its log: {}", crate::os::tilde(&o.log)));
@@ -1101,6 +1198,76 @@ mod tests {
         assert_eq!(start_line(&up), "OpenCode works on org/model at the wren level, which runs on this computer, with a context of 65536 tokens");
         up.window = 16_384;
         assert!(start_line(&up).contains("16384 tokens. That is tight"), "{}", start_line(&up));
+    }
+
+    fn words(w: &[&str]) -> Vec<String> {
+        w.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn words_that_would_replace_what_glyd_sets_are_not_handed_on() {
+        // handed on as they are: OpenCode's flags with their values, its two commands that work on the same settings, and what it alone knows
+        for w in [
+            &[][..],
+            &["--session", "ses_1"],
+            &["-s", "ses_1", "--auto"],
+            &["--continue"],
+            &["--auto", "--prompt", "fix the --model flag"],
+            &["-p=run it", "--log-level", "debug"],
+            &["run", "--auto", "--format", "json", "fix it"],
+            &["run", "say", "it", "--", "--model"],
+            &["mini", "-c"],
+            &["--a-flag-of-tomorrow", "its value"],
+        ] {
+            assert_eq!(refused(&words(w), false), None, "{w:?}");
+        }
+        let why = |w: &[&str], web: bool| refused(&words(w), web).unwrap_or_else(|| panic!("{w:?} is handed on"));
+        // another model, in every way it can be written; another server
+        for w in [
+            &["--model", "other/m"][..],
+            &["--model=other/m"],
+            &["-m", "other/m"],
+            &["-m=other/m"],
+            &["run", "-cm", "other/m", "x"],
+            &["run", "x", "-m", "o/m"],
+        ] {
+            assert!(why(w, false).contains("the model is the one Glyd runs"), "{w:?}");
+        }
+        for w in [&["--server", "http://h"][..], &["--server=http://h"], &["--no-standalone"], &["run", "--standalone=false", "x"]] {
+            assert!(why(w, false).contains("which alone has Glyd's settings"), "{w:?}");
+        }
+        // another folder, and a command of OpenCode's that does something else
+        assert!(why(&["uninstall"], false).starts_with("uninstall is not handed on to OpenCode: of OpenCode's own commands only run and mini"));
+        for w in [&["--auto", "/elsewhere"][..], &["-s", "ses_1", "/elsewhere"]] {
+            assert!(why(w, false).starts_with("/elsewhere is not handed on") && why(w, false).contains("--dir FOLDER"), "{w:?}");
+        }
+        // the page: no other address or port, and none of its server's other ways to be reached
+        for w in [&["--port", "80"][..], &["--port=80"], &["--hostname", "0.0.0.0"], &["--hostname=0.0.0.0"], &["--service"], &["--stdio"]] {
+            assert!(why(w, true).contains("this computer's own address"), "{w:?}");
+        }
+        assert!(why(&["run", "x"], true).contains("takes no such word"));
+        assert_eq!(refused(&words(&["--log-level", "debug"]), true), None);
+    }
+
+    #[test]
+    fn the_line_after_opencode_goes_on_with_the_last_conversation() {
+        let of = |w: &[&str]| Args::from(words(w));
+        let list = |updated: u64| json!([{"id": "ses_d54A", "title": "x", "updated": updated, "created": 1, "directory": "/p"}]).to_string();
+        let a = of(&["code", "org/m:wren", "--dir", "my work", "--context=65536", "--web", "--", "--auto"]);
+        let line = go_on(&a, Some(&list(2_000)), 1_500).unwrap();
+        let folder = if cfg!(windows) { "\"my work\"" } else { "'my work'" };
+        assert_eq!(line, format!("glyd code org/m:wren --dir {folder} --context 65536 -- --session ses_d54A"));
+        // (it is a line this command takes)
+        assert_eq!(refused(&of(&["code", "org/m:wren", "--", "--session", "ses_d54A"]).handed_on(), false), None);
+        // with no model named: the server that is there
+        let bare = of(&["code"]);
+        assert_eq!(go_on(&bare, Some(&list(2_000)), 1_500).as_deref(), Some("glyd code -- --session ses_d54A"));
+        // none was had: OpenCode was opened and closed, in a folder with an earlier one or with none
+        assert_eq!((go_on(&bare, Some(&list(1_000)), 1_500), go_on(&bare, Some("[]"), 1_500)), (None, None));
+        // a list that is not to be read, and a name that is no plain word: OpenCode's own word for the last one
+        for odd in [None, Some("no such flag"), Some(r#"[{"id": "x; rm -rf ~", "updated": 2000}]"#), Some(r#"[{"id": "--model", "updated": 2000}]"#)] {
+            assert_eq!(go_on(&bare, odd, 1_500).as_deref(), Some("glyd code -- --continue"), "{odd:?}");
+        }
     }
 
     #[test]
@@ -1402,13 +1569,13 @@ mod tests {
                 "opencode",
                 &format!("echo \"$* $OPENCODE_PASSWORD\" > {}/args; echo 'server listening on http://127.0.0.1:4096'; exec sleep 60", f.0.display()),
             );
-            let page = Page::start(Command::new(&p), "pw".into()).map_err(why).unwrap();
-            assert_eq!((page.port, f.read("args").trim()), (4096, "serve --hostname 127.0.0.1 --port 0 pw"));
+            let page = Page::start(Command::new(&p), &words(&["--log-level", "debug"]), "pw".into()).map_err(why).unwrap();
+            assert_eq!((page.port, f.read("args").trim()), (4096, "serve --hostname 127.0.0.1 --port 0 --log-level debug pw"));
             let t0 = Instant::now();
             drop(page);
             assert!(t0.elapsed() < Duration::from_secs(4), "it ends when it is asked to");
             let mute = f.program("mute", "exit 1");
-            assert!(why(Page::start(Command::new(&mute), "pw".into()).err().unwrap()).contains("did not say where it listens"));
+            assert!(why(Page::start(Command::new(&mute), &[], "pw".into()).err().unwrap()).contains("did not say where it listens"));
         }
     }
 }

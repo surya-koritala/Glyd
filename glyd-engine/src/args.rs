@@ -70,7 +70,10 @@ impl Args {
         let (mut pos, mut flags) = (Vec::new(), Vec::new());
         let mut it = args.into_iter();
         while let Some(a) = it.next() {
-            if a == "-p" {
+            if a == "--" && pos.first().is_some_and(|c| c == "code") {
+                // (`glyd code MODEL -- WORDS`: the rest is another program's, kept under no name as it is: `handed_on`)
+                flags.extend(it.by_ref().map(|w| (String::new(), Some(w))));
+            } else if a == "-p" {
                 // (glyd run's short form of --prompt)
                 flags.push(("prompt".to_string(), it.next()));
             } else if let Some(f) = a.strip_prefix("--") {
@@ -90,6 +93,12 @@ impl Args {
             }
         }
         Args { pos, flags }
+    }
+
+    /// The words after `--` on the line of `glyd code`, which go to the program it opens; no other command has any.
+    pub fn handed_on(&self) -> Vec<String> {
+        let code = self.pos.first().is_some_and(|c| c == "code");
+        self.flags.iter().filter(|(k, _)| code && k.is_empty()).filter_map(|(_, w)| w.clone()).collect()
     }
 
     pub fn flag(&self, name: &str) -> Option<&str> {
@@ -528,6 +537,17 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "read and not in the table, so refused:\n{}", missing.join("\n"));
+    }
+
+    /// The words after `--` of `glyd code` are kept as they are, and none of them is a flag of Glyd's; every other command reads `--` as before.
+    #[test]
+    fn the_words_after_two_dashes_are_handed_on_by_code_alone() {
+        let of = |w: &[&str]| Args::from(w.iter().map(|x| x.to_string()));
+        let a = of(&["code", "m", "--dir", "x", "--", "--session", "s 1", "-p", "--web", "--", "--zzz"]);
+        assert_eq!(a.handed_on(), ["--session", "s 1", "-p", "--web", "--", "--zzz"]);
+        assert_eq!((a.pos.len(), a.flag("dir"), a.has("web"), a.has("prompt"), a.unknown()), (2, Some("x"), false, false, None));
+        assert!(of(&["code", "m"]).handed_on().is_empty() && of(&["code", "--"]).handed_on().is_empty());
+        assert!(of(&["run", "m", "--", "x", "--no-think"]).handed_on().is_empty() && of(&["run", "m", "--", "x", "--no-think"]).has("no-think"));
     }
 
     /// A flag nothing reads is found, with the nearest that something does: of the command's own first.

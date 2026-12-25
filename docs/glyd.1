@@ -1177,10 +1177,10 @@ Flags:
 .br
 \-\-tls\-ca FILE: the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS
 .TP
-.B glyd code [MODEL]
+.B glyd code [MODEL] [\-\- WORDS]
 OpenCode, a coding agent, opened on a model that runs on this computer.
 .br
-OpenCode (https://opencode.ai) is a project of its own and is installed from there; Glyd gives it the model and changes none of its files. A server or the background service that runs here already is used, once it has proved that it is this account's; else MODEL is served for as long as OpenCode is open. The other providers you have set up in OpenCode stay in its list of models.
+OpenCode (https://opencode.ai) is a project of its own and is installed from there; Glyd gives it the model and changes none of its files. A server or the background service that runs here already is used, once it has proved that it is this account's; else MODEL is served for as long as OpenCode is open. The other providers you have set up in OpenCode stay in its list of models. WORDS go to OpenCode as they are (\-\-auto, \-\-prompt TEXT, run TASK), but for those that would replace the model, the server or the folder; \-\- \-\-session ID goes on with a conversation, and the line to do so is printed when OpenCode ends.
 .br
 Flags:
 .br
