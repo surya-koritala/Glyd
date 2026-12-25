@@ -2945,9 +2945,9 @@ fn load_lossy(
         Some(sp) => gpus.iter().filter(|g| sp.devices.contains(&g.ordinal)).collect(),
         None => vec![&gpu],
     };
-    // (a row whose loader packs some matrices in another layout than the level's: the bits a weight are what its bytes come to)
-    let own = crate::support::row_named(plan.family).and_then(|r| r.lossy).is_some_and(|l| l.pack.is_some());
-    let bits = if own { plan.weights as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
+    // (a level that holds some parts of the model in another layout: the bits a weight are what its bytes come to, without the tables read by rows, which `bf16` leaves out too)
+    let split = crate::parts::said(Some(&dir), &c, layout).map(|s| format!("not lossless: {s}"));
+    let bits = if split.is_some() { (plan.weights - plan.tables) as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
     let on_gpu = plan.weights_on_gpu();
     // (a directory made of a quantized GGUF file or a quantized checkpoint: its weights are the file's, decoded, never the release's)
     let source = crate::quantized::lossy_source(&dir.to_string_lossy()).or_else(|| crate::quantized::lossy_source(&model));
@@ -2970,6 +2970,7 @@ fn load_lossy(
         Layout::Tiered if rounded.is_some() => rounded.as_deref().unwrap_or_default(),
         Layout::Tiered => "lossless: every weight is the original's",
         Layout::Int4H => "the QAT checkpoint's weights bit for bit",
+        _ if split.is_some() => split.as_deref().unwrap_or_default(),
         _ => "not lossless",
     };
     ui.borrow_mut().line(&format!(

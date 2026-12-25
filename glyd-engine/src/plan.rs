@@ -5107,6 +5107,13 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     if !shown.is_empty() {
         s += &quality_text;
     }
+    if let Some(words) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| {
+        let dir = std::path::Path::new(model);
+        crate::parts::said(dir.is_dir().then_some(dir), &*crate::cli::model_config(model).ok()?, lp.layout)
+    }) {
+        v["parts"] = serde_json::json!(words);
+        s += &format!("note: at this level {words}\n");
+    }
     if let Some(n) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| users_note(a.num("users", 1usize).unwrap_or(1), lp)) {
         s += &format!("note: {n}\n");
     }
@@ -5253,15 +5260,32 @@ pub mod sizing {
         }
     }
 
+    /// The bytes of a plain dense model's packs at the level `layout`, each part in its own layout (`parts::Parts`): of `bf16`, the bytes in bf16 of its feed-forwards, its
+    /// attention, its embedding and its LM head.
+    fn dense_packs(layout: Layout, bf16: [u64; 4]) -> u64 {
+        use crate::parts::{Part, Parts};
+        let parts = Parts::of(dense_row().family, false, layout);
+        // (one layout: the sum's bytes at once, rounded once)
+        if let Some(l) = parts.one() {
+            return (bf16.iter().sum::<u64>() as f64 * bits(l) / 16.0) as u64;
+        }
+        let kinds = [Part::Mlp, Part::Attention, Part::Embedding, Part::Head];
+        bf16.iter().zip(kinds).map(|(&b, part)| b as f64 * bits(parts.at(part)) / 16.0).sum::<f64>() as u64
+    }
+
     /// The weights on the GPU in `layout` (every matrix packed, the embedding too), with the norms and tables.
     pub fn weights(cfg: &Config, layout: Layout) -> u64 {
-        (cfg.matrix_bytes() as f64 * bits(layout) / 16.0) as u64 + (cfg.layers * cfg.hidden * 4 * 2) as u64 + (cfg.max_pos * cfg.head_dim * 4) as u64
+        let (n, mlp, table) = (cfg.layers as u64, cfg.mlp_bytes(), 2 * cfg.vocab as u64 * cfg.hidden as u64);
+        let head = cfg.matrix_bytes() - n * cfg.layer_matrix_bytes() - table;
+        dense_packs(layout, [n * mlp, n * (cfg.layer_matrix_bytes() - mlp), table, head])
+            + (cfg.layers * cfg.hidden * 4 * 2) as u64
+            + (cfg.max_pos * cfg.head_dim * 4) as u64
     }
 
     /// Each layer's packed matrices in `layout`, as `weights` counts them: what the dense loader keeps in the computer's memory of a layer there
     /// (src/dense_ram.rs; the norms stay on the GPU).
     pub fn dense_layer_ram(cfg: &Config, layout: Layout) -> Vec<u64> {
-        vec![(cfg.layer_matrix_bytes() as f64 * bits(layout) / 16.0) as u64; cfg.layers]
+        vec![dense_packs(layout, [cfg.mlp_bytes(), cfg.layer_matrix_bytes() - cfg.mlp_bytes(), 0, 0]); cfg.layers]
     }
 
     /// A token's keys and values in the executor's cache, all layers: bf16, or in its 12-bit lossless pages (`twelve`) where they take the layers' heads
@@ -6891,7 +6915,7 @@ pub mod sizing {
 
     /// The model's config as a lossy level reads it (the Qwen3.5 layout, dense or with experts, by its description: Qwen3.5, Qwen3.6 and Qwen3.8, their config says `qwen3_5`; the Nemotron-H layout: `nemotron_h`, at the
     /// kestrel, linnet and wren levels; Gemma 4 at penguin and its lossy levels), and what it takes in `layout` of `free` bytes of GPU memory at the context asked for (else up to LOSSY_CTX, as much as fits): refused where
-    /// it does not fit at LOSSY_MIN_CTX. A pack is sized in its own layout (`pack_layout`: Nemotron's experts alone are four-bit at wren). `c`: its config.json, parsed once; `packed`: the glyd-v7 directory the model is,
+    /// it does not fit at LOSSY_MIN_CTX. A pack is sized in its part's layout (`parts::Parts`: Nemotron's experts alone are four-bit at wren). `c`: its config.json, parsed once; `packed`: the glyd-v7 directory the model is,
     /// where its packs' bytes are the ones it holds.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -7189,14 +7213,14 @@ pub mod sizing {
         a / x.max(1) * b
     }
 
-    /// The weights of packs `packs` (each at the layout `own` gives its key) and tensors `kept` as they are, as a lossy level holds them, each with its bytes
+    /// The weights of packs `packs` (each at the layout `own` gives it) and tensors `kept` as they are, as a lossy level holds them, each with its bytes
     /// and its bf16 bytes (named by its first part): a glyd-v7 directory's own bytes where `packed` is one (a matrix it holds as bf16 is packed as it loads:
     /// sized as without one).
     fn packed_items(
         packs: Vec<Pack35>,
         kept: Vec<crate::qwen35::Tensor35>,
         packed: Option<&Path>,
-        own: &dyn Fn(&str) -> Layout,
+        own: &dyn Fn(&Pack35) -> Layout,
     ) -> Done<Vec<(String, u64, u64)>> {
         let ck = packed.map(|d| glyd_gpu::safetensors::Checkpoint::open(d).map_err(cannot)).transpose()?;
         let mut items = Vec::with_capacity(packs.len() + kept.len());
@@ -7206,7 +7230,7 @@ pub mod sizing {
             let w = if saved > 0 {
                 saved
             } else if p.packable() {
-                (b as f64 * bits(own(&p.key)) / 16.0) as u64
+                (b as f64 * bits(own(&p)) / 16.0) as u64
             } else {
                 b
             };
@@ -7257,7 +7281,7 @@ pub mod sizing {
 
     /// The level description (`LevelOf`) of the model `c` at `layout`: one reader for every row whose levels the one-GPU route's lossy levels take (`Support::lossy`),
     /// by the model's description (`describe_config`) lowered whole as its loader lowers it (`split::lowered_described`): what a level's save holds of it
-    /// (`pack::described`: every matrix in the layout its row's loader packs it in at the level, `Lossy::pack`, a glyd-v7 directory's own bytes where `packed` is
+    /// (`pack::described`: every matrix in the layout its part has at the level, `parts::Parts`, a glyd-v7 directory's own bytes where `packed` is
     /// one; the tensors kept as they are), a sequence's states, its rings' keys and values (a sliding window's fixed at the context asked, else LOSSY_CTX, not
     /// below LOSSY_MIN_CTX: `ring_bytes`), its longest context, its row's prompt chunk and page, its row's draft model where one is found or comes with the
     /// download, the smaller download a penguin refusal names (`qat_wren`), its experts where its feed-forwards are the Moe kind's (`experts_of`), and each
@@ -7379,7 +7403,7 @@ pub mod sizing {
         // (the smaller download a penguin refusal names, its weights at its layout)
         let smaller = match qat_wren(typed).filter(|_| layout == Layout::Tiered) {
             Some(repo) => {
-                let at = packed_items(packs.clone(), kept.clone(), None, &|k| lossy.pack.map_or(Layout::Int4H, |f| f(Layout::Int4H, k)))?;
+                let at = packed_items(packs.clone(), kept.clone(), None, &|_| Layout::Int4H)?;
                 let weights = at.iter().map(|x| x.1).sum();
                 Some(Smaller { repo, level: "wren", what: "Google's QAT checkpoint, bit for bit", weights, draft: lossy.draft })
             }
@@ -7411,7 +7435,10 @@ pub mod sizing {
         } else {
             layout
         };
-        let mut items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(at, |f| f(at, k)))?;
+        // (each matrix in the layout its part has at the level, as the loader packs it and a save holds it: src/parts.rs)
+        let (parts, of) = (crate::parts::Parts::of(row.family, moe.is_some(), at), d.parts());
+        let part_at = |p: &Pack35| parts.at(crate::parts::of_members(&of, p.parts.iter().map(|x| &x.0)));
+        let mut items = packed_items(packs, kept, packed, &part_at)?;
         // (each coded matrix at its bytes: the directory's where `packed` is one (src/hb_dense.rs `DenseDir`), else at the recipe's share)
         if hb_dense {
             let coded = crate::hb_dense::planned(&low);
@@ -7511,7 +7538,7 @@ pub mod sizing {
             }
             Some(h) => {
                 let (packs, kept) = crate::pack::described_head(&d).map_err(refuse)?;
-                let items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(at, |f| f(at, k)))?;
+                let items = packed_items(packs, kept, packed, &part_at)?;
                 let room = crate::dynamic::HeadRoom::of(&h, &low, lossy.chunk);
                 let (per_token, last, zero) = keys(&h);
                 Some(Ok(HeadOf {

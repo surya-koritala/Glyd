@@ -79,15 +79,15 @@ pub fn load_head(dir: &Path, o: &Opts, level: Layout) -> Result<Dyn> {
         cache: None,
         ordinal: o.device,
         f8: None,
-        dense: Some(crate::nemotron::dense_layout(level)),
+        family: Some(crate::support::Family::NemotronH),
         codebooks: Some(&codebooks),
         codes: None,
         stored: None,
         saved: None,
     };
     let experts = |ck: &Checkpoint, _: Layout| super::experts::blocks_of_head(&kinds, (0, 1, 0), ck, level, &held);
-    let (st, o) = (Stage::whole(d.layers.len()), Opts { layout: o.layout.map(crate::nemotron::dense_layout), ..o.clone() });
-    Dyn::new_placed(dir, &m, d, None, st, &o, &experts, &Placing::default())
+    let st = Stage::whole(d.layers.len());
+    Dyn::new_placed(dir, &m, d, None, st, o, &experts, &Placing::default())
 }
 
 /// Stage `st` of it (a model split across GPUs: its layers, the embedding where it is the first, the head where the last; a layer of another
@@ -133,7 +133,7 @@ fn loaded(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, cache: Option<(u
         cache: caching.as_ref().zip(cache.map(|x| x.1)),
         ordinal: o.device,
         f8: None,
-        dense: Some(crate::nemotron::dense_layout(level)),
+        family: Some(crate::support::Family::NemotronH),
         codebooks: Some(&codebooks),
         codes: None,
         stored: None,
@@ -155,8 +155,7 @@ fn loaded(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, cache: Option<(u
         (Some(Drafts::Block(at, k)), _) => Some(super::block::beside(at, k, &kinds, &mut d, o.chunk).map_err(|e| e.context(&label))?),
         _ => None,
     };
-    let o = Opts { layout: o.layout.map(crate::nemotron::dense_layout), ..o.clone() };
-    Dyn::new_placed(dir, m, d, spec, st, &o, &experts, &Placing { across: true, ..Default::default() })
+    Dyn::new_placed(dir, m, d, spec, st, o, &experts, &Placing { across: true, ..Default::default() })
 }
 
 /// A layer's matrices and small tensors as its operations index them: a Mamba-2 layer's in and out products, its norm, conv1d's weight and bias, A_log, D,

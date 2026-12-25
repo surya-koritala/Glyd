@@ -122,7 +122,7 @@ pub fn load_stage_hb(
         cache: caching.zip(store.as_ref()),
         ordinal: o.device,
         f8: None,
-        dense: None,
+        family: m.family(),
         codebooks: None,
         codes: None,
         stored: None,
@@ -176,7 +176,7 @@ pub fn stage_held(
         cache: caching.zip(store.as_ref()),
         ordinal: o.device,
         f8: None,
-        dense: None,
+        family: m.family(),
         codebooks: None,
         codes: None,
         stored: None,
@@ -292,8 +292,17 @@ pub fn load_stage(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, st: impl
     // (each layer's experts the Moe kind's block of its roles, every expert on the GPU at the level; the MTP layers' after the model's, each the expert cache's
     // next layer)
     let (kinds, _) = crate::runtime::describe::describe_dir_of(dir, m)?;
-    let held =
-        super::experts::Held { hb: None, cache: None, ordinal: o.device, f8: None, dense: None, codebooks: None, codes: None, stored: None, saved: None };
+    let held = super::experts::Held {
+        hb: None,
+        cache: None,
+        ordinal: o.device,
+        f8: None,
+        family: m.family(),
+        codebooks: None,
+        codes: None,
+        stored: None,
+        saved: None,
+    };
     let hidden = kinds.desc.hidden;
     let blocks = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
         super::experts::of_ffn_layers(&kinds, st.layers).map(|(ix, m, roles)| super::experts::block(m, roles, hidden, ck, level, (ix, &held))).collect()
@@ -506,8 +515,17 @@ pub fn load_cached_stage(dir: &Path, m: &ModelConfig, o: &Opts, k: &Caching, st:
         };
         // (each layer's experts the Moe kind's block at the codes pack's hummingbird level: its places in the stage's one store)
         let codes = Codes { pack: &pack, places, store: &store, common: &common };
-        let held =
-            super::experts::Held { hb: None, cache: None, ordinal: dev, f8: None, dense: None, codebooks: None, codes: Some(codes), stored: None, saved: None };
+        let held = super::experts::Held {
+            hb: None,
+            cache: None,
+            ordinal: dev,
+            f8: None,
+            family: m.family(),
+            codebooks: None,
+            codes: Some(codes),
+            stored: None,
+            saved: None,
+        };
         super::experts::of_ffn_layers(&kinds, st.layers)
             .map(|(ix, m, roles)| {
                 crate::status::STATUS.beat();
@@ -1299,14 +1317,16 @@ mod tests {
         assert!(e.contains("qwenserve --hi6: not a flag of the server") && e.contains("--hi, --side, --no-side"), "{e}");
     }
 
-    /// `--hi` takes the attention blocks' own matrices and the LM head (`Described::attention_and_head`, `at_hi`), as v0.34.2's engine did: in the tiny model, each
+    /// `--hi` takes the attention blocks' own matrices and the LM head (`Described::parts`, `layouts_of`), as v0.34.2's engine did: in the tiny model, each
     /// indexed attention layer's q, k and v product, its indexer's product and its o product, and the LM head; none of a Gated DeltaNet layer's, none of the gated
     /// residuals' bottlenecks or inject, not the embedding or the n-gram block's (the shared expert is the codes block's, as int8 rows at any level).
     #[test]
     fn the_second_layout_takes_the_attentions_own_matrices_and_the_head() {
         let d = describe(&tiny()).unwrap();
         let m = super::super::lower::qwen4x(&d, vec![2000], 1100).unwrap();
-        let hi = super::super::at_hi(&m, &d.attention_and_head());
+        use crate::weights::Layout;
+        let table = crate::parts::Parts::all(Layout::Int4).with(crate::parts::Part::Attention, Layout::Int5).with(crate::parts::Part::Head, Layout::Int5);
+        let hi: Vec<bool> = super::super::layouts_of(&m, &table, &d.parts()).iter().map(|&l| l == Layout::Int5).collect();
         let attn = d.desc.blocks.iter().filter(|b| matches!(b.body, crate::runtime::kinds::Body::Mixer(crate::runtime::kinds::Mixer::Attention(_)))).count();
         let picked: Vec<&str> = (0..m.mats.len()).filter(|&k| hi[k]).map(|k| m.mats[k].members[0].as_str()).collect();
         assert!(attn > 0 && picked.len() == 3 * attn + 1, "{attn} attention layers: {picked:?}");

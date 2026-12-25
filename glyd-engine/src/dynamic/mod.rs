@@ -128,6 +128,7 @@ use crate::kern::{lists, norm_threads, Kern, Rows};
 use crate::kern::{GdnWs, KdaWs, KernMamba2, KernShortConv, ScanParts, SsdWs};
 use crate::kern35::{Kern35, Mat};
 use crate::launch;
+use crate::parts::{Part as ModelPart, Parts};
 use crate::runtime::config::ModelConfig;
 use crate::runtime::kinds::Rounding;
 use crate::sched::Sample;
@@ -1504,7 +1505,7 @@ impl Part {
 /// Where a stage's packed matrices are held beyond its GPU's own memory. `across`: every layer across the thread's group of GPUs where it has one
 /// (src/dynamic/tp.rs), this GPU holding its slice of the rows of each matrix big enough to slice (a Hub-format directory's, packed here). `ram`: the layers
 /// whose packed matrices are in the computer's memory, copied into one slot on the GPU before each runs (src/dense_ram.rs). `hi`: the layout of the attention
-/// blocks' own matrices and the LM head (`Described::attention_and_head`), the others' the stage's (Ibis's server's `--hi`). `embed`: the token embedding on the
+/// blocks' own matrices and the LM head, the others' the stage's or their parts' (Ibis's server's `--hi`). `embed`: the token embedding on the
 /// GPU, lossless at every level, where the description reads it by rows on the host (`ModelDesc::host`) and the plan has the room (`LoadPlan::embed`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Placing {
@@ -1514,15 +1515,26 @@ pub struct Placing {
     pub embed: bool,
 }
 
-/// Which of `d`'s matrices are at `Placing::hi`: those whose every tensor is in `hi` (`Described::attention_and_head`: the attention blocks' own, the LM head).
-pub fn at_hi(d: &ModelDesc, hi: &std::collections::BTreeSet<String>) -> Vec<bool> {
-    d.mats
-        .iter()
-        .map(|it| {
-            let mut own = it.members.iter().filter(|m| !m.is_empty() && *m != crate::weights::ZERO_ROWS).peekable();
-            own.peek().is_some() && own.all(|m| hi.contains(m))
-        })
-        .collect()
+/// The layouts of the parts of the model in `dir` at `layout`, where they are not all that one, and what each of its tensors is a part of: the family's table (`Parts::of`) where the model has
+/// routed experts, whether or not a stage of it has any, with the attention and the LM head at `placing.hi` where it says one.
+fn apart(dir: &Path, m: &ModelConfig, layout: Layout, placing: &Placing) -> Result<Option<(Parts, std::collections::BTreeMap<String, ModelPart>)>> {
+    let of = |experts: bool| {
+        let p = m.family().map_or(Parts::all(layout), |f| Parts::of(f, experts, layout));
+        placing.hi.map_or(p, |hi| p.with(ModelPart::Attention, hi).with(ModelPart::Head, hi))
+    };
+    if of(true).one() == Some(layout) {
+        return Ok(None);
+    }
+    if placing.hi.is_some() && stored(dir)?.is_some() {
+        return err(format!("{}: a saved directory's matrices are at its saved layout, not a second one", dir.display()));
+    }
+    let d = crate::runtime::describe::describe_dir_of(dir, m)?.0;
+    Ok(Some((of(!d.routed_experts().is_empty()), d.parts())))
+}
+
+/// The layout of each of `d`'s matrices: its part's in `parts` (`of`: `Described::parts` of the same model).
+pub fn layouts_of(d: &ModelDesc, parts: &Parts, of: &std::collections::BTreeMap<String, ModelPart>) -> Vec<Layout> {
+    d.mats.iter().map(|it| parts.at(crate::parts::of_members(of, &it.members))).collect()
 }
 
 /// What reads a description's blocks of experts (`Op::Moe`'s, in its order) from its checkpoint, the matrices' layout given.
@@ -1977,7 +1989,7 @@ enum Read {
 }
 
 /// `d`'s weights from `dir`: a saved directory's packs as saved (under the first member's name where the save merged the members, else each member's), a matrix
-/// it holds as bf16 packed here, a Hub-format directory's packed here at `layout`, but at a lossless level a matrix released in FP8 with fp32 block scales
+/// it holds as bf16 packed here, a Hub-format directory's packed here at `layout` or its own (`own`, empty where every matrix is at `layout`), but at a lossless level a matrix released in FP8 with fp32 block scales
 /// (`f8::released_shape`), held as released (`Mat::F8`, packed on `dev`); the matrices `held_as_saved` names as saved; the small tensors in the type their
 /// operations read (`read_f32`, `read_f32_as_bf16`; int64 as saved, a hash's numbers; an FP8 one an operation takes so (`f8_small`) as its E4M3 values in
 /// bf16, exact, with its fp32 block scales, `Part::scales`); the experts by `experts`. `placing`: where the packed matrices are held beyond the GPU's own memory (this GPU's slice of a matrix's rows,
@@ -1993,21 +2005,17 @@ fn load_part(
     want: Option<&[bool]>,
     experts: &Experts,
     placing: &Placing,
-    hi: &[bool],
+    own: &[Layout],
     dev: &Dev,
 ) -> Result<Part> {
     let ck = Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
     let v7 = stored(dir)?;
-    // (the matrices `hi` marks (`at_hi`: the attention blocks' own, the LM head) at `placing.hi` where it is given, each other at `layout`: packed here, not a save's)
-    if placing.hi.is_some() && v7.is_some() {
-        return err(format!("{}: a saved directory's matrices are at its saved layout, not a second one", dir.display()));
-    }
-    // (nor the embedding where the plan has it on the GPU in the host's place: lossless there, for the host reads the release's own values; `new_placed_tables` asks for it only of a directory that
-    // holds them)
+    // (each matrix packed here at its part's layout (`own`: `layouts_of`), all at `layout` where the level is one; the embedding where the plan has it on the GPU in the host's place lossless, for the
+    // host reads the release's own values; `new_placed_tables` asks for it only of a directory that holds them)
     let whole = placing.embed.then_some(d.embed);
     let level = |k: usize| match whole == Some(k) {
         true => Layout::Tiered,
-        false => placing.hi.filter(|_| hi.get(k).copied().unwrap_or(false)).unwrap_or(layout),
+        false => own.get(k).copied().unwrap_or(layout),
     };
     // (every layer across a group of GPUs: this GPU's slice of the rows of a matrix a product multiplies by, packed here; the embedding, read by row, whole)
     let sl = if placing.across && v7.is_none() { tp::slicer() } else { None };
@@ -3503,12 +3511,11 @@ impl Dyn {
         if head_drafts {
             want[d.embed] = true;
         }
-        // (the matrices at `placing.hi`: the description's attention blocks' own and its LM head, by the config parsed once)
-        let hi = match placing.hi {
-            Some(_) => at_hi(&d, &crate::runtime::describe::describe_dir_of(dir, m)?.0.attention_and_head()),
-            None => Vec::new(),
-        };
-        let big = load_part(dir, d, layout, threads, ch, rows_out, Some(&want), experts, placing, &hi, &dev)?;
+        // (each matrix at its part's layout: `apart`)
+        let apart = apart(dir, m, layout, placing)?;
+        let own_of = |d: &ModelDesc| apart.as_ref().map_or(Vec::new(), |(parts, of)| layouts_of(d, parts, of));
+        let own = own_of(&d);
+        let big = load_part(dir, d, layout, threads, ch, rows_out, Some(&want), experts, placing, &own, &dev)?;
         // (a block draft model reads the model's embedding and head: its own copies of them are held to those once the model is there)
         let beside = draft.as_ref().filter(|_| flash.is_some()).map(|x| x.dir);
         // (a draft model is packed lossy here: the big model checks every draft token, so its precision moves only how many are kept; a draft head of the model
@@ -3526,9 +3533,15 @@ impl Dyn {
                 let mut want = hd.wanted(&Stage::whole(hd.layers.len()));
                 (want[hd.embed], want[hd.lm]) = (false, false);
                 let none: &Experts = &|_, _| Ok(Vec::new());
-                // (a block draft model's logits: a row each of its guesses)
+                // (a block draft model's logits: a row each of its guesses; its matrices are all in one layout, for it is another checkpoint, whose names say nothing of the model's parts: beside a
+                // model packed here that of the parts no table names, beside a saved one the save's)
                 let out = flash.map_or(1, |(block, _, first, _)| block - first);
-                let p = load_part(x.dir, hd, layout, threads, ch, out, Some(&want), x.experts.unwrap_or(none), &Placing::default(), &[], &dev)?;
+                let rest = match (&apart, stored(dir)?) {
+                    (Some((parts, _)), None) => parts.at(ModelPart::Other),
+                    _ => layout,
+                };
+                let own = if flash.is_some() { vec![rest; hd.mats.len()] } else { own_of(&hd) };
+                let p = load_part(x.dir, hd, layout, threads, ch, out, Some(&want), x.experts.unwrap_or(none), &Placing::default(), &own, &dev)?;
                 Some(Draft { p, k: x.k, pos: Buf::zeroed(8)?, head: Some(HeadState::default()) })
             }
             Some(x) => Some(Draft {

@@ -139,7 +139,7 @@ fn load_with(
         cache: caching.zip(store.as_ref()),
         ordinal: o.device,
         f8,
-        dense: None,
+        family: m.family(),
         codebooks: None,
         codes: None,
         stored: Some(&stored),

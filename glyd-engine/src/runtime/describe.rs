@@ -187,6 +187,23 @@ impl Described {
         s
     }
 
+    /// What each matrix it reads is a part of (`parts::Part`), by its tensor's name: a block's by its kind and the role, the draft heads' blocks' too; the embedding and the LM head.
+    pub fn parts(&self) -> BTreeMap<String, crate::parts::Part> {
+        use crate::parts::Part;
+        let heads = self.desc.mtp.iter().zip(&self.mtp).flat_map(|(h, (roles, _))| h.blocks.iter().zip(roles));
+        let mut parts: BTreeMap<String, Part> = self
+            .desc
+            .blocks
+            .iter()
+            .zip(&self.blocks)
+            .chain(heads)
+            .flat_map(|(b, roles)| roles.iter().flat_map(move |(r, src)| src.names().into_iter().map(move |n| (n, Part::of(b, r)))))
+            .collect();
+        parts.insert(self.embed.clone(), Part::Embedding);
+        parts.extend(self.head.iter().map(|h| (h.clone(), Part::Head)));
+        parts
+    }
+
     /// The routed experts' tensors it reads (the Moe kind's `experts_*` roles, the draft heads' too).
     pub fn routed_experts(&self) -> BTreeSet<String> {
         let heads = self.mtp.iter().flat_map(|(blocks, _)| blocks.iter());

@@ -180,7 +180,7 @@ fn load_experts(
         cache: caching.zip(store.as_ref()),
         ordinal: o.device,
         f8: None,
-        dense: None,
+        family: m.family(),
         codebooks: None,
         codes: None,
         stored: None,

@@ -112,7 +112,7 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
         cache: caching.zip(store.as_ref()),
         ordinal: o.device,
         f8: None,
-        dense: None,
+        family: m.family(),
         codebooks: None,
         codes: None,
         stored: Some(&stored),

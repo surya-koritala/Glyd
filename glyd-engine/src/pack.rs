@@ -6,6 +6,7 @@
 
 use crate::dynamic::ModelDesc;
 use crate::ffi::{err, Error, Result};
+use crate::parts::{Part, Parts};
 use crate::qwen35::{Pack35, Tensor35};
 use crate::runtime::config::ModelConfig;
 use crate::runtime::describe::{Described, Source as Of};
@@ -95,23 +96,23 @@ pub(crate) struct Group {
 
 /// What a pack's layout at a level is chosen by (`Own::layout`): a routed expert's matrix (`moe`: its block's number among the model's blocks of experts;
 /// `expert`: its number there; `down`: its second matrix; `rows`: the experts' activation is relu squared and their outputs are summed as they are, so
-/// that their second matrices are read by rows), or any other matrix.
+/// that their second matrices are read by rows), or any other matrix, by what it is a part of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Own {
     Expert { moe: usize, expert: usize, down: bool, rows: bool },
-    Rest,
+    Rest(Part),
 }
 
 impl Own {
     /// The pack's layout at `level` where it is not the level's own: a routed expert's second matrix whose activation is relu squared in the level's row
     /// layout (92% of its inputs are zero after relu squared: src/moe_rows.rs reads its rows for the ones that are not; as `dynamic::experts` packs it; a
     /// development build's GLYD_ENGINE_DENSE_DOWN keeps the block layout), but where each expert's output is normed by a weight of its own (`rows` false);
-    /// every other matrix but the routed experts' in `form.rest_at_wren` at wren and hummingbird where the family's row says one.
-    fn layout(self, level: Layout, form: &Saves) -> Option<Layout> {
+    /// every other matrix in its part's (`parts`: `Parts::of` at this level).
+    fn layout(self, level: Layout, parts: &Parts) -> Option<Layout> {
         let own = match self {
             Own::Expert { down: true, rows: true, .. } if crate::tune!("GLYD_ENGINE_DENSE_DOWN").is_none() => level.row_of().unwrap_or(level),
             Own::Expert { .. } => level,
-            Own::Rest => form.rest_at_wren.filter(|_| matches!(level, Layout::Int4 | Layout::Hummingbird)).unwrap_or(level),
+            Own::Rest(part) => parts.at(part),
         };
         (own != level).then_some(own)
     }
@@ -224,7 +225,7 @@ pub(crate) fn walk(
                         let mut members: Vec<String> = products[k].iter().filter_map(|x| names(x)).flatten().collect();
                         members.dedup();
                         match pack(&members)? {
-                            p if p.packable() => packs.push((p, Own::Rest)),
+                            p if p.packable() => packs.push((p, Own::Rest(Part::of(blk, r)))),
                             p => bp.extend(parts_of(&p)),
                         }
                     }
@@ -260,9 +261,9 @@ pub(crate) fn walk(
     // (a final norm with no weight names no tensor: Dory's)
     let finals = if d.final_norm.is_empty() { Vec::new() } else { vec![kept_of(&d.final_norm, "final_norm")?] };
     let (mut packs, mut kept, mut parts) = (Vec::new(), finals, Vec::new());
-    for (key, n) in std::iter::once(("embed", &d.embed)).chain(d.head.as_ref().map(|h| ("lm_head", h))) {
+    for (key, n, part) in std::iter::once(("embed", &d.embed, Part::Embedding)).chain(d.head.as_ref().map(|h| ("lm_head", h, Part::Head))) {
         match pack(std::slice::from_ref(n))? {
-            p if p.packable() => packs.push((Pack35 { key: key.into(), ..p }, Own::Rest)),
+            p if p.packable() => packs.push((Pack35 { key: key.into(), ..p }, Own::Rest(part))),
             p => parts.extend(parts_of(&p)),
         }
     }
@@ -299,7 +300,7 @@ fn head_groups(d: &Described, shape: &dyn Fn(&str) -> Option<Vec<usize>>) -> Res
                 [rows, cols] if matches!(r.as_str(), "eh_proj" | "fc_embedding" | "fc_hidden") => {
                     let p = Pack35 { key: Pack35::saved(&n).to_string(), parts: vec![(n.clone(), rows)], cols };
                     if p.packable() {
-                        last.packs.push((p, Own::Rest));
+                        last.packs.push((p, Own::Rest(Part::Other)));
                         continue;
                     }
                 }
@@ -452,6 +453,9 @@ fn planned(
     if form.heads && !export && d.joined_head() && held.is_none_or(Described::joined_head) {
         groups.extend(head_groups(&d, &dims)?);
     }
+    // (the layout of each part of the model at the level, by the family's table)
+    let experts = groups.iter().flat_map(|g| &g.packs).any(|(_, own)| matches!(own, Own::Expert { .. }));
+    let parts = c.family().map_or(Parts::all(level), |f| Parts::of(f, experts, level));
     let q = |n: &str| format!("\"{n}\"");
     let from = |n: &str| match rows.get(n) {
         Some((t, a, b)) => format!("{{\"tensor\": {}, \"rows\": [{a}, {b}]}}", q(t)),
@@ -460,14 +464,14 @@ fn planned(
     let linear = |(p, own): &(Pack35, Own)| {
         let names = p.parts.iter().map(|x| q(Pack35::saved(&x.0))).collect::<Vec<_>>().join(", ");
         let froms = p.parts.iter().map(|x| from(&x.0)).collect::<Vec<_>>().join(", ");
-        let layout = own.layout(level, form).map_or(String::new(), |l| format!(", \"layout\": {}", q(l.name())));
+        let layout = own.layout(level, &parts).map_or(String::new(), |l| format!(", \"layout\": {}", q(l.name())));
         format!("{{\"linear\": [{names}], \"from\": [{froms}]{layout}}}")
     };
     // (`walk` gives a tensor F32 where every save keeps it so: `kept_wide`)
     let cast = |t: &Tensor35| f32(&t.name) && !form.f32_kept && t.dtype != "F32";
     let copy = |t: &Tensor35| format!("{{\"copy\": {}{}}}", q(&t.name), if cast(t) { ", \"cast\": \"BF16\"" } else { "" });
     // (from an export, the routed experts are its: after everything else, each block's experts then its rotation's signs)
-    let packs = |g: &Group| g.packs.iter().filter(|(_, own)| !export || *own == Own::Rest).map(linear).collect::<Vec<_>>();
+    let packs = |g: &Group| g.packs.iter().filter(|(_, own)| !export || matches!(own, Own::Rest(_))).map(linear).collect::<Vec<_>>();
     let mut puts: Vec<String> = if form.by_layer {
         groups.iter().flat_map(|g| packs(g).into_iter().chain(g.kept.iter().map(copy))).collect()
     } else {
@@ -479,7 +483,7 @@ fn planned(
             .flat_map(|g| g.packs.iter())
             .filter_map(|(p, own)| match *own {
                 Own::Expert { moe, expert, down, .. } => Some((p, moe, expert, down)),
-                Own::Rest => None,
+                Own::Rest(_) => None,
             })
             .collect();
         for (i, &(p, k, e, down)) in experts.iter().enumerate() {

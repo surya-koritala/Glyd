@@ -205,6 +205,7 @@ pub mod otel;
 pub mod pack;
 #[cfg(feature = "dev")]
 pub mod packcheck;
+pub mod parts;
 pub mod pixels;
 pub mod plan;
 pub mod plancheck;

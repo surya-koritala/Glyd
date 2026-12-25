@@ -6,6 +6,7 @@
 
 use crate::ffi::{err, Error, Result};
 use crate::gpu_ops::GpuOps;
+use crate::parts::{Part, Parts};
 use crate::qwen35::{Pack35, Tensor35};
 use crate::tools::obj;
 use crate::weights::Layout;
@@ -135,7 +136,7 @@ impl LayerKind {
 /// dense kind's): its description (`describe_config`) lowered whole as that route's loader lowers it (`split::lowered_described`), and its support row.
 /// Each layer's kind, its keys and values a token and its state a sequence as the lowering holds them, the experts of its block of experts and the experts
 /// a token takes; each matrix of a level's save (`pack::described_groups`) and each tensor kept as it is, with its layer and what it is by its role in the
-/// description; the layout the row's loader packs a matrix in at a level (`Lossy::pack`).
+/// description, and what it is a part of, by which its layout at a level is chosen (`parts::Parts`).
 struct Model {
     family: &'static str,
     hidden: usize,
@@ -143,10 +144,12 @@ struct Model {
     max_pos: usize,
     tied: bool,
     layers: Vec<LayerCost>,
-    /// Each pack, its layer (None: the model's own), what it is, and for a routed expert's matrix its block's experts and whether it is the second matrix.
-    packs: Vec<(Pack35, Option<usize>, Comp, Option<(usize, bool)>)>,
+    /// Each pack, its layer (None: the model's own), what it is and which of the parts a level's table names (src/parts.rs), and for a routed expert's matrix its block's experts and whether
+    /// it is the second matrix.
+    packs: Vec<(Pack35, Option<usize>, Comp, Part, Option<(usize, bool)>)>,
     kept: Vec<(Tensor35, Option<usize>, Comp)>,
-    pack: Option<fn(Layout, &str) -> Layout>,
+    /// Its row of the support table, by which a level's table is chosen (`Parts::of`).
+    row: crate::support::Family,
     /// Parts of the checkpoint the description does not read (`Described::unread`).
     unread: Vec<String>,
     state_type: String,
@@ -250,7 +253,11 @@ impl Model {
                     ),
                     (_, Some(_)) => (comp(first).unwrap_or_else(|| classify(first).1), None),
                 };
-                packs.push((rename(pk), layer, c, hb));
+                let part = match *o {
+                    crate::pack::Own::Expert { .. } => Part::Experts,
+                    crate::pack::Own::Rest(part) => part,
+                };
+                packs.push((rename(pk), layer, c, part, hb));
             }
             for t in &g.kept {
                 let c = match layer {
@@ -312,21 +319,24 @@ impl Model {
             layers,
             packs,
             kept,
-            pack: lossy.and_then(|l| l.pack),
+            row: family,
             unread: d.unread.clone(),
             state_type: crate::dynamic::state_words(&low),
         })
     }
 
-    /// The bytes pack `p` takes at `level` where the files do not say (packed as the loader would pack it: plan.rs `sizing::bits` a weight in the layout its row's
-    /// loader packs it in); a routed expert's matrix at the hummingbird level its codebook rows' mean (`moe_hb::expert_bytes_mean`, half of an expert's two).
-    fn estimate(&self, level: Layout, p: &Pack35, expert: Option<(usize, bool)>) -> Result<u64> {
+    /// The bytes pack `p` takes at `level` where the files do not say (packed as the loader would pack it: plan.rs `sizing::bits` a weight in the layout its
+    /// part has at the level); a routed expert's matrix at the hummingbird level its codebook rows' mean (`moe_hb::expert_bytes_mean`, half of an expert's two).
+    fn estimate(&self, level: Layout, p: &Pack35, part: Part, expert: Option<(usize, bool)>) -> Result<u64> {
         match expert {
             Some((experts, down)) if level == Layout::Hummingbird => {
                 let (inter, latent) = if down { (p.cols, p.rows()) } else { (p.rows(), p.cols) };
                 Ok(crate::moe_hb::expert_bytes_mean(experts, inter, latent)? / 2)
             }
-            _ => Ok(((p.rows() * p.cols) as f64 * crate::plan::sizing::bits(self.pack.map_or(level, |f| f(level, &p.key))) / 8.0) as u64),
+            _ => {
+                let parts = Parts::of(self.row, self.packs.iter().any(|x| x.3 == Part::Experts), level);
+                Ok(((p.rows() * p.cols) as f64 * crate::plan::sizing::bits(parts.at(part)) / 8.0) as u64)
+            }
         }
     }
 
@@ -618,7 +628,7 @@ impl Profile {
             state_type: model.state_type.clone(),
         };
         let mut seen: HashSet<String> = HashSet::new();
-        for (pk, layer, comp, expert) in &model.packs {
+        for (pk, layer, comp, part, expert) in &model.packs {
             let saved: u64 = pk.parts.iter().map(|(n, _)| by_pack.get(Pack35::saved(n)).copied().unwrap_or(0)).sum();
             // (a packed directory that holds a matrix as it is, bf16: glyd-v4's embedding; the engine uploads it as it is)
             let dense: u64 = pk.parts.iter().map(|(n, _)| table.as_ref().and_then(|t| t.get(n)).copied().unwrap_or(0)).sum();
@@ -634,7 +644,7 @@ impl Profile {
             } else {
                 // (a model not packed yet: as the loader would pack it at load)
                 p.estimated += 1;
-                model.estimate(layout, pk, *expert)?
+                model.estimate(layout, pk, *part, *expert)?
             };
             p.weights_count += (pk.rows() * pk.cols) as u64;
             p.bf16_bytes += (pk.rows() * pk.cols * 2) as u64;
