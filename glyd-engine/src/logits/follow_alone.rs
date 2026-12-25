@@ -92,7 +92,7 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, more: b
         "{} {case}: the draft head's guesses for {SEQS} sequences at once over {STEPS} steps of up to {held} rows{}, at the first place and at each later one: {} others than for each alone, {} when asked again; {} with the {} \
          planted, which has to show {}",
         if good { "PASS" } else { "FAIL" },
-        e.blocks_a_pass().map_or(String::new(), |n| format!(", {n} whole blocks in a pass of the head")),
+        e.blocks_a_pass().map_or(String::new(), |n| format!(", {n} whole block{} in a pass of the head", if n == 1 { "" } else { "s" })),
         of(1),
         of(2),
         of(3),
