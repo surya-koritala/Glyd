@@ -1,8 +1,8 @@
 //! The executor's keys and values in 12-bit lossless pages (R4f #332, R4b #141). A ring whose layer has tables (src/dynamic/kv12.rs) holds its
 //! group's blocks as pages of the GPU library (glyd_gpu_kv_*), every bf16 value in 12 bits and read back bit for bit. A step's new keys and values
 //! go from a staging buffer of its rows into their pages; a decode row's attention reads the pages (`kv_decode_from`: a sliding layer's window
-//! from its first token); a prompt chunk's reads them where they are (`kv_prefill`, the kernel the bf16 cache's prompt attention is too). A verify pass's rows and
-//! the warp kernels read them unpacked into a bf16 ring (`kv12_stage`).
+//! from its first token); a prompt chunk's reads them where they are (`kv_prefill`, the kernel the bf16 cache's prompt attention is too). A verify pass's rows,
+//! the warp kernels and the tiles of a prompt's rows (`KernAttn::prompt_tiles`) read them unpacked into a bf16 ring (`kv12_stage`).
 //!
 //! A latent attention's latents (`Op::Mla`) are one stream: a row a token that is its key and, through kv_b_proj, its value, held in the keys'
 //! layout alone (`KV_ONE_STREAM`; Kimi-K3's 512 + 64 as 5 heads of 128, the last 64 channels zero; GLM-5.3's 512 as 4). Its attention reads the pages unpacked to bf16

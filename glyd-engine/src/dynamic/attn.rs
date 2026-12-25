@@ -1173,6 +1173,17 @@ impl KernAttn {
         d <= 128
     }
 
+    /// Whether no kernel of a prompt's rows but the warp kernels and the tiles made for it (`PromptTiles::takes_wider`) takes the attention `a`: sinks on heads that the GPU library's prompt attention reads, heads
+    /// of 192, values narrower than the head, a mask of the rows' keys, a bias by distance.
+    fn warps_alone(a: &AttnArgs) -> bool {
+        (a.sink != 0 && !KernAttn::own_prompt(a.d as usize)) || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 || a.rel != 0
+    }
+
+    /// The tiles copied ahead that a prompt's rows of the attention `a` take (`prompt`, which says what `alone` is); None: they keep the kernels before. Rows over 12-bit pages ask before the pages are unpacked.
+    fn prompt_tiles(&self, a: &AttnArgs, alone: bool) -> Option<&crate::kern::prompt_attn::PromptTiles> {
+        self.tiles.as_ref().filter(|t| self.fa && !alone && t.takes(super::rows::exact()) && a.sbf16 == 0 && (t.takes_wider(a) || !KernAttn::warps_alone(a)))
+    }
+
     /// A prompt chunk's attention of `a.n` rows into `a.out` over a bf16 cache, then the gate: the kind's own kernel for heads of 64 and 128 (a block of PF_ROWS
     /// rows of a key-value head's query heads), the GPU library's for heads of 256 and 512 (`lib`'s glyd_gpu_kv_prefill_bf16, the one its 12-bit pages' prompt
     /// attention is: `start` the rows' first position, as it takes them), the warp kernels where the tensor-core ones are off.
@@ -1192,16 +1203,10 @@ impl KernAttn {
         // (heads of 192, values narrower than the head, a block-max indexer's masks and relative logits: the tiles where the GPU has them for it, else the warp kernels alone, `AttnOp::warp_only`; an
         // attention with sinks too where the heads are the GPU library's, which adds none: the kind's own prompt kernel adds the sink to each row's sum as
         // the warp kernels do, kernels/attn.cu `at_sink`)
-        let tiles = self.tiles.as_ref().filter(|t| self.fa && !alone && t.takes(super::rows::exact()) && a.sbf16 == 0);
-        if let Some(tiles) = tiles.filter(|t| t.takes_wider(a)) {
+        if let Some(tiles) = self.prompt_tiles(a, alone) {
             tiles.launch(s, a)?;
-            return self.gate(s, a);
-        }
-        if !self.fa || (a.sink != 0 && !KernAttn::own_prompt(d)) || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 || a.rel != 0 {
+        } else if !self.fa || KernAttn::warps_alone(a) {
             return self.rows(s, a);
-        }
-        if let Some(tiles) = tiles {
-            tiles.launch(s, a)?;
         } else if KernAttn::own_prompt(d) {
             let grid = [(n * g).div_ceil(PF_ROWS) as u32, nk as u32, 1];
             let pf = if d == 64 { self.pf64.sig() } else { self.pf128.sig() };
@@ -1745,10 +1750,13 @@ impl Dyn {
             self.ka.gate(s, &x)?;
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });
         }
-        if twelve && !decode && !both && self.ka.fa && !KernAttn::own_prompt(a.d) {
+        // (on whole Hopper GPUs alone: another class whose bf16 caches take the tiles keeps the library's prompt attention over the pages. A development build's GLYD_ENGINE_PAGES_IN_TILES=0: that for every class)
+        let whole = crate::kern::step_attn::class_takes(self.dev.cc, self.dev.sms) && crate::tune!("GLYD_ENGINE_PAGES_IN_TILES").is_none_or(|v| v != "0");
+        let tiles = twelve && whole && self.ka.prompt_tiles(&x, self.exact_rows()).is_some();
+        if twelve && !decode && !both && self.ka.fa && !KernAttn::own_prompt(a.d) && !tiles {
             // (a prompt chunk of heads of 256 or 512 over 12-bit pages: the library's prompt attention reads them where they are, and the chunk's own keys and values
-            // from the staging rows the preparation wrote; the same kernel and sums as over a bf16 cache, so the same bits, but where a bf16 cache's takes `KernAttn::tiles`: those
-            // differ from it in their last bits)
+            // from the staging rows the preparation wrote; the same kernel and sums as over a bf16 cache, so the same bits. Where a bf16 cache's rows take the tiles (`KernAttn::prompt_tiles`) on a whole Hopper GPU, these do
+            // too, below, from the pages unpacked: the unpacking is a small part of the attention's own time)
             self.kv12_prefill(a, n, x.qo, x.out)?;
             self.ka.gate(s, &x)?;
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });

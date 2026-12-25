@@ -23,7 +23,7 @@ const KD_ROWS: usize = 512;
 const KD_BOUND: f32 = 5.0;
 
 /// Whether a prompt's delta rule with a decay for each key channel runs in two passes on a GPU of the capability `cc` and `sms` processors: a whole Hopper GPU, whose blocks have the shared memory the second
-/// takes and where it was timed. `exact`: every reply is to be the reply alone, whose bits stay as they were.
+/// takes. `exact`: every reply is to be the reply alone, whose bits stay as they were.
 pub(crate) fn two_passes(cc: (i32, i32), sms: i32, exact: bool) -> bool {
     cc == (9, 0) && sms >= 114 && !exact
 }

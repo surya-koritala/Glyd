@@ -73,7 +73,7 @@ pub(crate) struct Ask {
 
 pub(crate) struct Picks {
     tiles: crate::kt::attn_picks,
-    /// (the same sums for no more than `FEW` heads to a key-value head, without the products of heads that are not there: on the GPUs whose steps' rows are read together, where it was timed)
+    /// (the same sums for no more than `FEW` heads to a key-value head, without the products of heads that are not there: on the GPUs whose steps' rows are read together)
     few: Option<crate::kt::attn_picks_8>,
     warps: crate::kt::qx_attn_sel,
     /// (the gated merge of an attention's parts: the attention kind's, src/dynamic/attn.rs)

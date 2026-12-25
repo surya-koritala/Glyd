@@ -134,7 +134,7 @@ impl PromptTiles {
 
     /// Every form, for a check on any GPU whose blocks have the shared memory. None where they have not.
     #[cfg(feature = "dev")]
-    fn made(dev: &Dev) -> Result<Option<PromptTiles>> {
+    pub(crate) fn made(dev: &Dev) -> Result<Option<PromptTiles>> {
         if crate::dev::smem64() || dev.smem_optin()? < 99 << 10 {
             return Ok(None);
         }
