@@ -6992,12 +6992,12 @@ pub mod sizing {
 
         /// The most guesses for a sequence that places are planned for (`HeadRoom::each`).
         pub(crate) fn each(&self) -> usize {
-            self.room.as_ref().map_or(HEAD_GUESSES, |r| r.each())
+            self.room.as_ref().map_or(super::HEAD_GUESSES, |r| r.each())
         }
 
         /// The most guesses that ride in a step of a server of `users` sequences (`HeadRoom::places`): of a draft model still to come as many as with it.
         pub(crate) fn places(&self, users: usize) -> usize {
-            self.room.as_ref().map_or_else(|| super::head_places(users, self.rows, HEAD_GUESSES), |r| r.places(users))
+            self.room.as_ref().map_or_else(|| super::head_places(users, self.rows, super::HEAD_GUESSES), |r| r.places(users))
         }
 
         /// The draft model in `dir` (None: one that comes with the download, of `flat` bytes at the most) beside `model` (its description and its config), lowered as `low`: what it takes as the drafter that follows every
