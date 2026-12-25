@@ -6953,9 +6953,10 @@ pub mod sizing {
     }
 
     impl HeadOf {
-        /// The bytes of its keys and values of a sequence of `ctx` tokens.
+        /// The bytes of its keys and values of a sequence of `ctx` tokens: of those kept for the last tokens alone, whole blocks and one more, which a window ends inside of (`rows::seq_blocks`).
         pub(crate) fn sequence(&self, ctx: u64) -> u64 {
-            ctx * self.per_token + self.last.iter().map(|&(most, bytes)| ctx.min(most) * bytes).sum::<u64>()
+            let blocks = |tokens: u64| crate::dynamic::seq_blocks(Some(tokens as usize), ctx as usize, crate::dynamic::pages::BLOCK) as u64;
+            ctx * self.per_token + self.last.iter().map(|&(most, bytes)| blocks(most) * crate::dynamic::pages::BLOCK as u64 * bytes).sum::<u64>()
         }
     }
 
@@ -7298,7 +7299,7 @@ pub mod sizing {
         let keys = |h: &crate::dynamic::ModelDesc| {
             let bytes: Vec<u64> = h.rings.iter().map(|r| r.token_bytes() as u64).collect();
             let of = |window: bool| h.rings.iter().zip(&bytes).filter(move |x| (x.0.window > 0) == window);
-            let last = of(true).map(|(r, &b)| ((r.window + lossy.chunk + crate::dynamic::pages::BLOCK) as u64, b)).collect::<Vec<_>>();
+            let last = of(true).map(|(r, &b)| ((r.window + lossy.chunk) as u64, b)).collect::<Vec<_>>();
             (
                 of(false).map(|x| x.1).sum::<u64>(),
                 last,

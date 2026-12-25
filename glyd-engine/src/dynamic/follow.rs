@@ -194,12 +194,16 @@ pub(crate) fn never_follows(exact: bool) -> Option<&'static str> {
 }
 
 /// Whether a head of the description `h` follows the sequences of a server of the model `big`, by what the two are: what the plan has room for by and the loaded engine takes it by
-/// (`Dyn::head_follows`, which has the rest: how this engine was started). A block draft model follows a model with no recurrent states alone: more guesses than one of those holds the rows of.
+/// (`Dyn::head_follows`, which has the rest: how this engine was started). A block draft model follows a model with no recurrent states alone, more guesses than
+/// one of those holds the rows of; its windows are its own, whose pools are groups of their own.
 pub(crate) fn follows_in(big: &ModelDesc, h: &ModelDesc) -> bool {
     let kind = |r: &super::Ring| (r.window, r.ratio.max(1));
     let blocks = super::block::rides(h) && big.states.is_empty();
-    let by_rows = || head::by_rows(h) && h.layers.iter().flatten().all(|op| (op_rides(op) || pools_ride(op)) && op.states().is_empty());
-    (blocks || by_rows()) && rows::pages_all(big) && rides(big) && h.rings.iter().all(|r| big.rings.iter().any(|b| kind(b) == kind(r)))
+    let by_rows = || {
+        let one_pass = h.layers.iter().flatten().all(|op| (op_rides(op) || pools_ride(op)) && op.states().is_empty());
+        head::by_rows(h) && one_pass && h.rings.iter().all(|r| big.rings.iter().any(|b| kind(b) == kind(r)))
+    };
+    (blocks || by_rows()) && rows::pages_all(big) && rides(big)
 }
 
 impl Dyn {
