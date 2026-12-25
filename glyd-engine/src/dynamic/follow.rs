@@ -97,6 +97,7 @@ pub(super) struct Follows {
     how: Following,
     read: Option<Vec<(u32, u32)>>,
     queue: Option<Queue>,
+    draws: Draws,
     /// Where a brief pass's other rows end (`last_keys`; None: every pass runs its rows whole), and the brief pass that runs now.
     last_keys: Option<(usize, usize)>,
     now: std::cell::Cell<Option<Brief>>,
@@ -109,13 +110,19 @@ pub(super) struct Follows {
     waits: [std::cell::Cell<(Option<std::time::Instant>, u64, u64)>; 2],
 }
 
-/// The room of what is queued behind a step without a wait: the sources of its rows' tokens and the draws of its rows, written by the host before each step and read by copies that the step's end
-/// waits for, and the same with the tokens' ids on the GPU.
+/// The room of the head's first pass queued behind a step without a wait: the sources of its rows' tokens, written by the host before each step and read by a copy that the step's end waits for,
+/// and the same with the tokens' ids on the GPU.
 struct Queue {
     host: crate::dev::Pinned,
     src: Buf,
     ids: Buf,
-    draws: Buf,
+}
+
+/// The room of the draws a step makes of its own rows, written by the host before each step and read by a copy that the step's end waits for. Every head that follows has it, whether or not a pass
+/// is queued behind the step: rows that carry guesses run to their end, and their draws are made there.
+struct Draws {
+    host: crate::dev::Pinned,
+    at: Buf,
 }
 
 /// The bytes of a draw a step makes itself.
@@ -279,6 +286,7 @@ impl Dyn {
             how: Following::Not,
             read: None,
             queue,
+            draws: Draws { host: crate::dev::Pinned::new(DRAW * rows)?, at: Buf::zeroed(DRAW * rows)? },
             last_keys: keys,
             now: Default::default(),
             astray: Default::default(),
@@ -295,12 +303,7 @@ impl Dyn {
         if self.reads_host_tables() || !self.kern.has_step_ids() || self.lora.is_some() || self.tok.as_ref().is_some_and(|b| b.bytes < 4 * rows) {
             return Ok(None);
         }
-        let q = Queue {
-            host: crate::dev::Pinned::new((4 + DRAW) * rows)?,
-            src: Buf::zeroed(4 * rows)?,
-            ids: Buf::zeroed(8 * rows)?,
-            draws: Buf::zeroed(DRAW * rows)?,
-        };
+        let q = Queue { host: crate::dev::Pinned::new(4 * rows)?, src: Buf::zeroed(4 * rows)?, ids: Buf::zeroed(8 * rows)? };
         // SAFETY: the embedding's pack; ids holds one id (0, a row of it), the slot a chunk's rows of the hidden width.
         let ok = unsafe { self.lib.rows(&e, q.ids.ptr, 1, self.big.slot(Slot::X), self.dev.stream) }.is_ok() && self.dev.sync().is_ok();
         Ok(ok.then_some(q))
@@ -363,9 +366,9 @@ impl Dyn {
         self.vc.zero()
     }
 
-    /// Whether the head's first pass can be queued behind a step, and the draws of the step's rows made by it (`Queue`).
-    pub(super) fn follows_behind(&self) -> bool {
-        self.follows.as_ref().is_some_and(|f| f.queue.is_some())
+    /// Whether a head follows the scheduler's sequences: a step then makes the draws of its rows itself, those with guesses too (`Draws`).
+    pub(super) fn follows_any(&self) -> bool {
+        self.follows.is_some()
     }
 
     /// `ModelStep::follow_lost`.
@@ -426,26 +429,18 @@ impl Dyn {
         if draws.is_empty() {
             return Ok(false);
         }
-        let Some(q) = self.follows.as_ref().and_then(|f| f.queue.as_ref()) else { return err("draws asked of a step that makes none") };
+        let Some(q) = self.follows.as_ref().map(|f| &f.draws) else { return err("draws asked of a step that makes none") };
         let bytes = DRAW * draws.len();
-        if bytes > q.draws.bytes {
-            return err(format!("{} draws, where the head has {} rows", draws.len(), q.draws.bytes / DRAW));
+        if bytes > q.at.bytes {
+            return err(format!("{} draws, where the head has {} rows", draws.len(), q.at.bytes / DRAW));
         }
-        // SAFETY: the room's second part holds the draws of the head's rows, last read by a copy that the step before waited for; the head's logits, val and tok hold the rows (`rows` of them, the pass's
-        // head's, queued before this).
+        // SAFETY: the room holds the draws of the head's rows, last read by a copy that the step before waited for; the head's logits, val and tok hold the rows (`rows` of them, the pass's head's,
+        // queued before this).
         unsafe {
-            let host = (q.host.ptr as *mut u8).add(q.src.bytes);
+            let host = q.host.ptr as *mut u8;
             std::ptr::copy_nonoverlapping(draws.as_ptr() as *const u8, host, bytes);
-            crate::dev::copy_h2d_async(q.draws.ptr, host as *const _, bytes, self.dev.stream)?;
-            self.kern.draw_rows(
-                self.dev.stream,
-                self.big.logits.at(0, rows)?,
-                self.big.d.vocab,
-                q.draws.ptr,
-                draws.len(),
-                self.big.val.ptr,
-                self.big.tok.ptr,
-            )?;
+            crate::dev::copy_h2d_async(q.at.ptr, host as *const _, bytes, self.dev.stream)?;
+            self.kern.draw_rows(self.dev.stream, self.big.logits.at(0, rows)?, self.big.d.vocab, q.at.ptr, draws.len(), self.big.val.ptr, self.big.tok.ptr)?;
         }
         Ok(true)
     }

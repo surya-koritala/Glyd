@@ -4767,9 +4767,9 @@ impl ModelStep for Dyn {
     fn draws(&mut self, asks: &[Option<crate::sched::Sum>]) {
         self.draws = asks.to_vec();
     }
-    /// Where its steps are launched ahead (`Lanes`), or a draft head's pass is queued behind them (`Dyn::follow_behind`): a draw is a kernel after the head, which takes the vocabulary by eights.
+    /// Where its steps are launched ahead (`Lanes`), or a draft head follows their rows (`Dyn::follows_any`): a draw is a kernel after the head, which takes the vocabulary by eights.
     fn draws_rows(&self) -> bool {
-        (self.lanes.is_some() || self.follows_behind()) && !self.host_sampling && self.big.d.vocab.is_multiple_of(8)
+        (self.lanes.is_some() || self.follows_any()) && !self.host_sampling && self.big.d.vocab.is_multiple_of(8)
     }
     fn draw_rows(&mut self, draws: Vec<Option<crate::sampler::Draw>>) {
         self.row_draws = draws;
