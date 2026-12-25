@@ -146,6 +146,8 @@ does not call its maker's other services. `claude -p "TASK" --allowedTools Read 
 Before its system prompt Claude Code writes a line for its own provider, `x-anthropic-billing-header:` and a list of `cc_NAME=VALUE;`, which is another in each
 session. The server leaves out exactly this line, and only where it stands at the very start of the system prompt, so that a new session finds the instructions
 and tools of the last one already read. No other word of a prompt is changed for this: a line that is not of this form is read as it was sent.
+What Claude Code says of its surroundings (the folder, the shell, the date) comes as a system message behind your first words, and is read there; a model whose
+chat template takes a system message only at the start reads it at the end of your turn.
 
 **Continue** (its editor extension and its command line `cn`, `npm i -g @continuedev/cli`). Both read `~/.continue/config.yaml`, which `glyd connect continue`
 prints; `cn` called its tools with those settings as they are. `cn -p "TASK" --auto` runs one task with its tools allowed; each session is kept in

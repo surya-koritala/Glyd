@@ -1,1 +1,2 @@
 - A coding agent's new session starts from the instructions and tools the server has already read: the line that Claude Code writes before its system prompt, which is another in each session, is no longer read as part of the prompt.
+- `/v1/messages` takes a system message in the middle of a conversation, as Claude Code sends one at the start of each session; it was refused with 400, and the client asked again without it.
