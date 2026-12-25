@@ -767,14 +767,8 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     assert_eq!(LoadPlan { head: Head::None, ..exact }, six("--no-draft"));
 }
 
-/// A draft model that reads the model's keys, for more users than one: planned as a draft head that follows them is, its weights at 6.5 bits a value and the room of its few rows, with no keys, no places and no
-/// notes of its own, so every user keeps its context. For one user the plan is what it was, the drafting in rounds of its own; and where the replies are not guessed it says why.
-#[test]
-fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
-    let dir = model_dir("assistant-planned", "gemma-4-12B-it", &fixture("gemma4_12b_config.json"));
-    let own = dir.join("draft");
-    std::fs::create_dir_all(&own).unwrap();
-    // (the release's draft model: 1,024 wide, four layers, the model's heads, window and vocabulary)
+/// The config of the 12B Gemma 4's draft model: 1,024 wide, four layers, the model's heads, window and vocabulary.
+fn assistant_config() -> String {
     let mut small: serde_json::Value = serde_json::from_str(&fixture("gemma4_12b_config.json")).unwrap();
     let text = small["text_config"].as_object_mut().unwrap();
     let kinds = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"];
@@ -785,7 +779,17 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
         ("layer_types".into(), kinds.as_slice().into()),
     ]);
     small["model_type"] = "gemma4_unified_assistant".into();
-    std::fs::write(own.join("config.json"), small.to_string()).unwrap();
+    small.to_string()
+}
+
+/// A draft model that reads the model's keys, for more users than one: planned as a draft head that follows them is, its weights at 6.5 bits a value and the room of its few rows, with no keys, no places and no
+/// notes of its own, so every user keeps its context. For one user the plan is what it was, the drafting in rounds of its own; and where the replies are not guessed it says why.
+#[test]
+fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
+    let dir = model_dir("assistant-planned", "gemma-4-12B-it", &fixture("gemma4_12b_config.json"));
+    let own = dir.join("draft");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("config.json"), assistant_config()).unwrap();
     let m = format!("{}:wren", dir.to_str().unwrap());
     let plan =
         |words: &[&str]| planned(&args(&[&["serve", &m, "--machine", "h100"], words].concat())).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
@@ -801,9 +805,13 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     }
     let one = plan(&["--users", "1", "--context", "8192"]);
     assert_eq!((one.draft, &one.head), (GEMMA_DRAFT_BYTES, &Head::None), "{one:?}");
-    // (a release nobody named a draft model for, which comes as its saved level with one: planned at the most that can be)
+    // (one in the named folder is found there, though a level runs from a packed copy elsewhere; without it, the release comes as its saved level with one: planned at the most that can be)
+    let named = plan(&["--users", "4", "--context", "8192", "--draft", own.to_str().unwrap()]);
+    assert_eq!(plan(&["--users", "4", "--context", "8192"]), named);
+    std::fs::rename(&own, dir.join("elsewhere")).unwrap();
     let comes = plan(&["--users", "4", "--context", "8192"]);
     assert_eq!(comes.head.held().map(|h| (h.bytes, h.place)), Some((GEMMA_DRAFT_BYTES, 0)), "{comes:?}");
+    std::fs::rename(dir.join("elsewhere"), &own).unwrap();
     let exact = plan(&["--users", "4", "--context", "8192", "--exact-replies"]);
     assert!(matches!(&exact.head, Head::Left(why) if why.contains("--exact-replies")) && exact.text().contains("without its draft model"), "{exact:?}");
     // (one that is still to come with the download is planned at the most it can be)
@@ -830,7 +838,7 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
 fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
     let dir = model_dir("draftleft", "gemma-4-12B", &fixture("gemma4_12b_config.json"));
     let m = format!("{}:wren", dir.display());
-    let own = model_dir("draftleft", "assistant", r#"{"model_type": "gemma4_unified_assistant"}"#);
+    let own = model_dir("draftleft", "assistant", &assistant_config());
     let own = own.to_str().unwrap();
     let of = |words: &[&str]| {
         let a = args(&[words, &["--machine", "h100", "--context", "2048"][..]].concat());
@@ -847,6 +855,11 @@ fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
         assert!(said.is_none_or(|s| s.contains(&format!("for {n} users")) && s.contains(&format!("--users {DRAFT_USERS} "))));
     }
     assert_eq!(of(&["serve", &m, "--users", "32", "--no-draft"]), (32, false, None));
+    // (one whose config describes no draft model of this one is left out of a server's plan, and the plan says so)
+    let bad = model_dir("draftleft", "another", r#"{"model_type": "gemma4_unified_assistant"}"#);
+    let a = args(&["serve", &m, "--machine", "h100", "--context", "2048", "--users", "4", "--draft", bad.to_str().unwrap()]);
+    let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+    assert!(matches!(&p.head, Head::Left(why) if why.starts_with("its config describes no draft model")), "{p:?}");
     let (_, held, said) = of(&["run", &m, "--draft", own]);
     assert!(held && said.is_none(), "{said:?}");
     // (the one packed with the model, by the repo beside the release the pack was made from, not by the pack's own name)

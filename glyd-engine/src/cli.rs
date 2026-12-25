@@ -2657,12 +2657,15 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
 // (the lossy paths' work, context bounds, host margin and Gemma's draft and chunk are src/plan.rs's constants, with the one reserve)
 
 /// The draft model to draft with (a row's own draft model, src/support.rs `Lossy::draft`: Gemma 4's "-assistant"): `--draft DIR`, else the model directory's `draft/`
-/// where it has a config.json; none with `--no-draft`.
+/// where it has a config.json, or that of the folder MODEL names (a release at a level runs from its packed copy in the cache, which has none); none with
+/// `--no-draft`.
 pub(crate) fn draft_dir(a: &Args, dir: Option<&Path>) -> Option<PathBuf> {
     if a.has("no-draft") {
         return None;
     }
-    a.flag("draft").map(PathBuf::from).or_else(|| dir.map(|d| d.join("draft")).filter(|d| d.join("config.json").exists()))
+    let named = || a.pos.get(1).map(|m| PathBuf::from(level(m, false).map_or(m.as_str(), |(m, _)| m)));
+    let beside = |d: PathBuf| Some(d.join("draft")).filter(|d| d.join("config.json").exists());
+    a.flag("draft").map(PathBuf::from).or_else(|| dir.map(Path::to_path_buf).and_then(beside)).or_else(|| named().and_then(beside))
 }
 
 /// Whether the draft model in `d` is a row's own draft kind, which its family's loader loads beside the model (Gemma 4's "-assistant": src/dynamic/split.rs
@@ -2671,10 +2674,10 @@ pub(crate) fn own_draft_kind(d: &Path) -> bool {
     ModelConfig::load(d).is_ok_and(|c| c.model_type.ends_with("_assistant") || c.text_type.ends_with("_assistant"))
 }
 
-/// The draft model in `d`, beside the model in `dir`, by its name: `--draft`'s directory, else the repo published beside the release that `dir` was packed from,
+/// The draft model in `d`, beside the model in `dir`, by its name: `--draft`'s directory or the named folder's, else the repo published beside the release that `dir` was packed from,
 /// which its glyd.json names (a pre-packed repo's own name is a shorter one, and beside it no draft model is published); never a folder of the cache.
 fn drafter_said(a: &Args, d: &Path, dir: &Path) -> String {
-    if a.flag("draft").is_some() {
+    if !d.starts_with(dir) {
         return dir_said(d);
     }
     let from = v7_manifest(dir).ok().flatten().and_then(|(_, m)| Some(m.get("source")?.get("repo")?.as_str()?.to_string()));
@@ -3504,6 +3507,11 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         .map(|d| (d, a.num("draft-tokens", most).unwrap_or(most).clamp(1, if beside.is_some() { most } else { plan.chunk - 1 })));
     // (a draft model of any family, where one is named or found beside the model and is not the row's own kind: the plan kept its memory)
     let other = draft_dir(a, Some(dir)).filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
+    // (a release's folder without the draft model its download would bring: planned for, and not there)
+    if draft.is_none() && other.is_none() && (plan.draft > 0 || beside.is_some()) {
+        ui.borrow_mut()
+            .line(&format!("No draft model lies beside {name}, though the plan has room for one: --draft DIR names it, --no-draft plans without one."));
+    }
     // (the draft model by its name; what a server's guesses for all its users is said below, once the engine is there)
     let drafter = draft.as_ref().map(|(d, _)| drafter_said(a, d, dir));
     if let (Some(by), Some((_, k)), None) = (&drafter, &draft, beside) {

@@ -6949,25 +6949,28 @@ pub mod sizing {
         }
 
         /// The draft model in `dir` (None: one that comes with the download, of `flat` bytes at the most) beside `model` (its description and its config), lowered as `low`: what it takes as the drafter that follows every
-        /// sequence of a server (`Dyn::head_follows`). It is packed at 6.5 bits whatever the model's level, and has no keys or values: it reads the model's. None for one that does not follow them.
+        /// sequence of a server (`Dyn::head_follows`). It is packed at 6.5 bits whatever the model's level, and has no keys or values: it reads the model's. None for a draft model of another kind, and why where one of this kind does not follow them.
         fn beside(
             dir: Option<&Path>,
             model: (&crate::runtime::describe::Described, &ModelConfig),
             low: &crate::dynamic::ModelDesc,
             chunk: usize,
             flat: u64,
-        ) -> Option<HeadOf> {
+        ) -> Option<std::result::Result<HeadOf, String>> {
             let (weights, room) = match dir {
                 None => (flat, None),
                 Some(dir) => {
                     // (a draft model of another kind has keys and values of its own: `draft_model_bytes`)
-                    let own = crate::cli::own_draft_kind(dir).then(|| crate::dynamic::split::described_draft(model.0, dir, model.1)).flatten();
-                    let h = own.filter(crate::dynamic::follows_rings)?;
+                    let h = match crate::cli::own_draft_kind(dir).then(|| crate::dynamic::split::described_draft(model.0, dir, model.1)).flatten()? {
+                        Ok(h) if crate::dynamic::follows_rings(&h) => h,
+                        Ok(_) => return Some(Err("it does not guess for several requests at once".to_string())),
+                        Err(e) => return Some(Err(format!("its config describes no draft model for this model ({})", e.msg))),
+                    };
                     let values: usize = h.mats.iter().map(|m| m.rows * m.cols).sum();
                     ((values as f64 * bits(Layout::Int6) / 8.0) as u64, Some(crate::dynamic::HeadRoom::of(&h, low, chunk)))
                 }
             };
-            Some(HeadOf { weights, room, per_token: 0, rings: Vec::new(), zero: 0, held: 0, experts: false })
+            Some(Ok(HeadOf { weights, room, per_token: 0, rings: Vec::new(), zero: 0, held: 0, experts: false }))
         }
     }
 
@@ -7318,7 +7321,7 @@ pub mod sizing {
         let beside = draft.filter(|_| head.is_none()).and_then(|flat| {
             let dir = draft_dir(a, packed);
             let of = HeadOf::beside(dir.as_deref(), (&d, c), &low, lossy.chunk, flat)?;
-            Some(never.map_or(Ok(of), |why| Err(why.to_string())))
+            Some(of.and_then(|of| never.map_or(Ok(of), |why| Err(why.to_string()))))
         });
         // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them, `experts::held`)
         let sink = d.desc.blocks.iter().any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.sink > 0));
