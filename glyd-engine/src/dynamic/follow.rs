@@ -101,7 +101,7 @@ pub(super) struct Follows {
     last_keys: Option<(usize, usize)>,
     now: std::cell::Cell<Option<Brief>>,
     /// Whether the guesses after the first go on from the wrong rows: a check's planted fault (`Dyn::head_astray`).
-    astray: std::cell::Cell<bool>,
+    pub(super) astray: std::cell::Cell<bool>,
     /// The slots, then the positions, of the rows a brief pass is asked a guess at; of a block drafter's rows, their last keys' positions too.
     pub(super) asked: Buf,
     /// The GPU's waits for the host around the head's passes, for measures: from a step's samples read to the head's first pass queued, and from its last guesses read to the next step queued. Each
@@ -536,7 +536,7 @@ impl Dyn {
         }
         let Some(dr) = self.draft.take() else { return err("a step followed by no draft head") };
         // SAFETY: the last pass's rows are in the model's slots (no pass ran since: the scheduler calls this as the step lands), and the head's passes hold at most a pass's rows.
-        let r = unsafe { self.follow_passes(&dr, seqs, &want) };
+        let r = unsafe { self.follow_passes(&dr, seqs, &want, block.map_or(0, |b| b.0)) };
         self.draft = Some(dr);
         if let Some(f) = &mut self.follows {
             f.later.clear();
@@ -544,11 +544,12 @@ impl Dyn {
         r
     }
 
-    /// The head's passes after a step (`follow_rows`): the first over every row of `seqs`, then one a further guess, over the sequences that want it (`want`: the guesses of each).
+    /// The head's passes after a step (`follow_rows`): the first over every row of `seqs`, then one a further guess, over the sequences that want it (`want`: the guesses of each). `block`: the rows of
+    /// each block of a block drafter's one pass.
     ///
     /// # Safety
     /// The model's slots hold the last pass's rows.
-    unsafe fn follow_passes(&mut self, dr: &Draft, seqs: &[Followed], want: &[usize]) -> Result<Vec<Vec<u32>>> {
+    unsafe fn follow_passes(&mut self, dr: &Draft, seqs: &[Followed], want: &[usize], block: usize) -> Result<Vec<Vec<u32>>> {
         let (s, w) = (self.dev.stream, dr.p.d.width(Slot::Hid) * 2);
         let f = self.follows.as_ref().ok_or_else(|| Error("a step followed by a head with no room for it".into()))?;
         let at = |p: u64, row: usize| p + (row * w) as u64;
@@ -588,7 +589,7 @@ impl Dyn {
         };
         if super::block::front(&dr.p.d).is_some() {
             let asks: Vec<(usize, usize)> = last.iter().map(|&(i, _)| (i, want[i])).collect();
-            return self.follow_blocks(dr, seqs, &asks, &rows, from);
+            return self.follow_blocks(dr, seqs, (&asks, block), &rows, from);
         }
         let mut out = vec![Vec::new(); seqs.len()];
         // (the guesses of the pass that ran last, the sequences that asked for them, and the rows of that pass they were made at)

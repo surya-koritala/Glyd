@@ -281,6 +281,9 @@ pub(super) fn users_looked_up(case: &str, level: &str, users: usize, tokens: usi
 /// The random models whose draft head follows every sequence of the steps.
 pub(super) const HEAD_CASES: &[&str] = &["qwen35", "nemotron-h", "qwen4x"];
 
+/// Those with a block draft model that does (`dynamic::block`), whose guesses for a sequence come of one pass.
+pub(super) const BLOCK_CASES: &[&str] = &["muse-glimmer", "dense"];
+
 /// What guesses the tokens of `users_looked_up`'s replies.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum By {
@@ -552,11 +555,11 @@ pub(super) fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Optio
 
 /// What the engine makes for a draft head that follows a server's sequences, and what a plan counts for it (`Dyn::head_made`), at a server's own sizes: a prompt's piece of 2,048 tokens, whose activations
 /// are the most of it, and the most rows a step has, whose logits and decode are the most of it where the piece is short. A plan that counts less fills the GPU's reserve, so more made than counted fails.
-pub(super) fn head_is_counted(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
+pub(super) fn head_is_counted(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<usize> {
     use crate::conv::Gen;
     let mut fails = 0;
     for (chunk, users) in [(crate::plan::LOSSY_CHUNK, 1), (crate::plan::LOSSY_CHUNK, 4), (crate::plan::LOSSY_CHUNK, 64), (64, 64)] {
-        let mut e = load_drafting_dyn(case, dir, &DynOpts { chunk, ctx: 2 * crate::plan::LOSSY_CHUNK, ..*o }, crate::plan::HEAD_GUESSES)?;
+        let mut e = load_drafting_dyn(case, dir, &DynOpts { chunk, ctx: 2 * crate::plan::LOSSY_CHUNK, ..*o }, k.max(crate::plan::HEAD_GUESSES))?;
         let Some(users) = e.as_step(users)?.map(|x| x.0) else { return err(format!("{case}: no scheduler's step")) };
         let Some((made, counted)) = e.head_made(users) else { return err(format!("{case}: no draft head that follows {users} sequences")) };
         let kib = |b: u64| b as f64 / 1024.0;
@@ -1161,10 +1164,10 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         fails += guessed_to_the_end(case, &mut e, users, k, [own_bits, exact])?;
         drop(e);
         if let (By::Head(k), Some(dir)) = (who, dir) {
-            fails +=
-                head_is_counted(case, dir, &o)? + head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)? + head_past_its_room(case, dir, &o)?;
+            fails += head_is_counted(case, dir, &o, k)?;
+            fails += head_keys_are_whole(case, dir, &o)? + head_comes_back(case, dir, &o)? + head_past_its_room(case, dir, &o)?;
             fails += super::head_parts::head_parts(case, level, dir, &o, k, own_bits)?;
-            fails += super::follow_alone::guesses_as_alone(case, dir, &o)?;
+            fails += super::follow_alone::guesses_as_alone(case, dir, &o, k)?;
         }
     }
     let (rounds, drafted, kept) = (own.0 + rode[0], own.1 + rode[1], own.2 + rode[2]);

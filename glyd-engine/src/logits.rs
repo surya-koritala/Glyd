@@ -26,7 +26,7 @@ use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
 use crate::ffi::{err, Error, Result};
 use crate::weights::Layout;
-use guesses::{users_looked_up, By, HEAD_CASES};
+use guesses::{users_looked_up, By, BLOCK_CASES, HEAD_CASES};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -11427,9 +11427,16 @@ fn draft_model(case: &str, dir: &Path) -> Result<()> {
         "deepseek-v41" => deepseek_v41_random(dir),
         "qwen35" => qwen35_mtp_random(dir),
         "nemotron-h" => crate::kcheck_nh::random_mtp(dir),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
+        // (a block draft model of a checkpoint of its own beside the model: DFlash2's, with convolutions and a choice among pairs, and DFlash's, plain)
+        "dense" => dense_random(dir).and_then(|()| block_drafter_random(dir, &dir.join("drafter"))),
+        "muse-glimmer" => muse_glimmer_random(dir).and_then(|()| plain_block_drafter_random(dir, &dir.join("drafter"))),
+        other => err(format!("{other}: the draft heads' cases are {}", DRAFT_CASES)),
     }
 }
+
+/// The cases of `draft_model`, in words.
+const DRAFT_CASES: &str =
+    "qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h, and with a block draft model dense and muse-glimmer";
 
 /// The model of a draft head's case in `dir` drafting with its head `k` tokens a round, by its family's loader.
 fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
@@ -11439,7 +11446,11 @@ fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dy
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load_drafting(dir, o, k, None),
         "qwen35" => crate::dynamic::qwen35::load_drafting(dir, o, k),
         "nemotron-h" => crate::dynamic::nemotron::load_drafting(dir, o, o.layout.unwrap_or(Layout::Tiered), k),
-        other => err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h")),
+        "dense" | "muse-glimmer" => {
+            let m = crate::runtime::config::ModelConfig::load(dir)?;
+            crate::dynamic::dense::load_drafting(dir, &m, o, &dir.join("drafter"), k)
+        }
+        other => err(format!("{other}: the draft heads' cases are {}", DRAFT_CASES)),
     }
 }
 
@@ -14609,8 +14620,8 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     if let Some(k) = a.flag("draft") {
         let k = k.parse().map_err(|_| Error(format!("--draft {k}: not a number")))?;
-        // (a joined head follows every sequence of the steps; the others draft one sequence alone)
-        if case == "all" || HEAD_CASES.contains(&case) {
+        // (a joined head and a block draft model follow every sequence of the steps; the others draft one sequence alone)
+        if case == "all" || HEAD_CASES.contains(&case) || BLOCK_CASES.contains(&case) {
             return users_looked_up(case, level, users, a.num("tokens", 48usize)?, By::Head(k), a.flag("dir").map(Path::new));
         }
         return users_drafted(case, level, users, tokens, k);

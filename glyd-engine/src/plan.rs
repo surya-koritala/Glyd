@@ -5163,7 +5163,7 @@ fn index_total(model: &str) -> Option<f64> {
 pub mod metal_cluster;
 
 pub mod sizing {
-    use super::{reserve_of, Head, HeadPlan, Kind, LoadPlan, Target, HEAD_GUESSES, LOSSY_CTX, LOSSY_MIN_CTX, LOSSY_WORK, QWEN3_WORK};
+    use super::{reserve_of, Head, HeadPlan, Kind, LoadPlan, Target, LOSSY_CTX, LOSSY_MIN_CTX, LOSSY_WORK, QWEN3_WORK};
     use crate::args::Args;
     use crate::cli::{cannot, draft_dir, level, level_name, qat_wren, shape_checks, short_name, supported_in, unrun_fix, users_of};
     use crate::dev::Gpu;

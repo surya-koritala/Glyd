@@ -477,10 +477,10 @@ impl Dyn {
     }
 
     /// A block drafter's work after a step (`Dyn::follow_rows`): the context of the rows the model kept, `rows` (each its row at `from`, its slot and its position, a sequence's in
-    /// order), then one pass of a block for each sequence of `asks` (its place in `seqs` and its guesses), all queued together. The guesses of each of `seqs`.
+    /// order), then one pass of a block of `each` rows for each sequence of `asks` (its place in `seqs` and its guesses), all queued together. The guesses of each of `seqs`.
     ///
     /// Each block's rows read their sequence's context and each other, every one through its own table, as rows that decode do: a sequence's guesses are the same whatever
-    /// blocks are beside its own.
+    /// blocks of as many rows (`rows_each`) are beside its own.
     ///
     /// # Safety
     /// `from` holds the rows' states, [the drafter's width of `Slot::Hid`] a row, on the GPU; every sequence that asks has blocks for its block's positions (`ModelStep::grow`).
@@ -488,7 +488,7 @@ impl Dyn {
         &mut self,
         dr: &Draft,
         seqs: &[crate::sched::Followed],
-        asks: &[(usize, usize)],
+        (asks, each): (&[(usize, usize)], usize),
         rows: &[(usize, usize, usize)],
         from: u64,
     ) -> Result<Vec<Vec<u32>>> {
@@ -515,12 +515,17 @@ impl Dyn {
         rt.write(&rows.iter().map(|r| r.2 as i32).collect::<Vec<i32>>(), &slots, &[])?;
         let (pp, ps) = (rt.pos_at(), rt.slot_at());
         // the blocks: each row's slot, its position, and its last key, the block's end
-        let each = rows_each(&dr.p.d, asks.len(), rt.rows);
         let (mut toks, mut meta, mut guessing) = (Vec::new(), vec![Vec::new(); 3], Vec::new());
         let mut blocks: Vec<super::follow::Run> = Vec::new();
+        #[cfg(feature = "dev")]
+        let astray = self.follows.as_ref().is_some_and(|f| f.astray.get());
+        #[cfg(not(feature = "dev"))]
+        let astray = false;
         for (j, &(i, k)) in asks.iter().enumerate() {
             let q = &seqs[i];
-            let (slot, at) = (q.slot as usize, q.pos + q.next.len());
+            // (a check's planted fault: the context of the sequence of the block after it)
+            let of = if astray { &seqs[asks[(j + 1) % asks.len()].0] } else { q };
+            let (slot, at) = (of.slot as usize, q.pos + q.next.len());
             let last = *q.next.last().ok_or_else(|| Error(format!("{WHAT}: a block after no token")))?;
             if k == 0 || first + k > each {
                 return err(format!("{WHAT}: {k} guesses asked of a block of {each} rows"));

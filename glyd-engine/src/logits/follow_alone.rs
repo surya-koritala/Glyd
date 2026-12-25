@@ -13,8 +13,11 @@ const STEPS: usize = 12;
 /// each step it is asked for the guesses of all four at once, then for each sequence's by itself, and for all four again. A pass here has at most the rows that each have the bits they have alone, so the
 /// guesses are to be the same, token for token, at the first place and at the later ones, which go on from the state the pass before left. Then once more with that state taken from a wrong
 /// row (`Dyn::head_astray`): the first guesses are to be the same all the same, and some of the later ones others, or the check could not see such a fault. How many failed.
-pub(super) fn guesses_as_alone(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
-    let k = crate::plan::HEAD_GUESSES;
+///
+/// A block draft model makes `most` guesses, all in one pass of the sequences' blocks: the planted fault has each block read the context of another sequence, which is to show at any place.
+pub(super) fn guesses_as_alone(case: &str, dir: &Path, o: &DynOpts, most: usize) -> Result<usize> {
+    let blocks = super::BLOCK_CASES.contains(&case);
+    let k = if blocks { most } else { crate::plan::HEAD_GUESSES };
     let mut e = load_drafting_dyn(case, dir, &DynOpts { ctx: 256, chunk: 64, ..*o }, k)?;
     if e.serve_rows(SEQS)?.is_none_or(|n| n < SEQS) {
         return err(format!("{case}: no scheduler's step for {SEQS} sequences"));
@@ -73,15 +76,18 @@ pub(super) fn guesses_as_alone(case: &str, dir: &Path, o: &DynOpts) -> Result<us
             }
         }
     }
-    let good = at.iter().all(|n| n[0] > 0 && n[1] == 0 && n[2] == 0) && at[0][3] == 0 && at[1..].iter().any(|n| n[3] > 0);
+    let shows = if blocks { at.iter().any(|n| n[3] > 0) } else { at[0][3] == 0 && at[1..].iter().any(|n| n[3] > 0) };
+    let good = at.iter().all(|n| n[0] > 0 && n[1] == 0 && n[2] == 0) && shows;
     let of = |i: usize| at.iter().map(|n| format!("{} of {}", n[i], n[0])).collect::<Vec<_>>().join(", ");
     println!(
-        "{} {case}: the draft head's guesses for {SEQS} sequences at once over {STEPS} steps, at the first place and at each later one: {} others than for each alone, {} when asked again; {} with the state \
-         of another row planted, which has to show at a later place and at no first one",
+        "{} {case}: the draft head's guesses for {SEQS} sequences at once over {STEPS} steps, at the first place and at each later one: {} others than for each alone, {} when asked again; {} with the {} \
+         planted, which has to show {}",
         if good { "PASS" } else { "FAIL" },
         of(1),
         of(2),
-        of(3)
+        of(3),
+        if blocks { "context of another sequence" } else { "state of another row" },
+        if blocks { "at some place" } else { "at a later place and at no first one" }
     );
     Ok(!good as usize)
 }
