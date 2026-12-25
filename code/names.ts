@@ -27,8 +27,10 @@ const found = new Set<string>()
 for (const name of NAMES)
   for (const match of text.matchAll(new RegExp(`${IN}{0,70}(?:${name})${IN}{0,40}`, "g"))) {
     // (each text is in the program twice: in its source, and in the compiled code, where the first signs of the next thing stand right behind it and then a
-    // zero. The source is read: behind a text there comes a quote, a line's end, or more text, if need be in letters beyond ASCII)
-    if (/^(?![\t\r\n])[\x00-\x1f\x80-\xc1\xf5-\xff]/.test(text.substr(match.index + match[0].length, 1))) continue
+    // zero. The source is read: behind a text there comes a quote, a line's end, or more text, if need be in letters beyond ASCII, each of them whole)
+    const next = text.substr(match.index + match[0].length, 4)
+    const letter = /^(?:[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3})/.test(next)
+    if (/^(?![\t\r\n])[\x00-\x1f\x80-\xff]/.test(next) && !letter) continue
     // (what stands in ${...} is named anew by every build)
     found.add(match[0].replace(/\$\{[^}]*\}?/g, "${}").trim())
   }
