@@ -830,8 +830,8 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
         assert!(h.bytes > 300 << 20 && h.bytes < 640 << 20, "{} bytes", h.bytes);
         assert_eq!((with.context, with.kv, with.users), (without.context, without.kv, without.users), "{with:?} against {without:?}");
         assert!(with.text().contains("its draft model (") && !with.text().contains("draft head"), "{}", with.text());
-        // (the guesses take no copies of states and no notes: the plan counts the ones its steps have rows for, and names no memory for them)
-        assert_eq!(h.places, head_places(with.users, crate::dynamic::HEAD_ROWS), "{with:?}");
+        // (the guesses take no copies of states and no notes: the plan counts the ones its steps have rows for, as many as a model without experts takes, and names no memory for them)
+        assert_eq!(h.places, head_places(with.users, crate::skinny::MOST_ROWS), "{with:?}");
         assert!(
             with.text().contains(&format!(", with room for up to {} guesses a step", h.places)) && !with.text().contains("in the notes"),
             "{}",
@@ -847,7 +847,11 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     std::fs::rename(&own, dir.join("elsewhere")).unwrap();
     let comes = plan(&["--users", "4", "--context", "8192"]);
     assert_eq!(comes.head.held().map(|h| (h.bytes, h.place)), Some((GEMMA_DRAFT_BYTES, 0)), "{comes:?}");
+    // (as many guesses as once it is there)
+    let sixteen = |p: LoadPlan| p.head.held().map(|h| h.places);
+    let come = sixteen(plan(&["--users", "16", "--context", "8192"]));
     std::fs::rename(dir.join("elsewhere"), &own).unwrap();
+    assert_eq!((come, sixteen(plan(&["--users", "16", "--context", "8192"]))), (Some(36), Some(36)));
     let exact = plan(&["--users", "4", "--context", "8192", "--exact-replies"]);
     assert!(matches!(&exact.head, Head::Left(why) if why.contains("--exact-replies")) && exact.text().contains("without its draft model"), "{exact:?}");
     // (one that is still to come with the download is planned at the most it can be)
@@ -865,7 +869,7 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     .unwrap();
     let h = lv.beside.expect("a draft model").expect("its bytes");
     assert_eq!((h.weights, h.bytes(16, 8192, 16), h.per_token), (GEMMA_DRAFT_BYTES, GEMMA_DRAFT_BYTES, 0));
-    assert!(h.places(16) >= 16);
+    assert_eq!(h.places(16), head_places(16, crate::skinny::MOST_ROWS));
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 

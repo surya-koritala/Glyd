@@ -6953,6 +6953,8 @@ pub mod sizing {
         pub weights: u64,
         /// What its passes take, by the server's users and context. None: a draft model still to come, whose `weights` stand for all of it.
         pub room: Option<crate::dynamic::HeadRoom>,
+        /// The most rows of a step with its guesses (`dynamic::guess_rows`), which go by the model it guesses for.
+        pub rows: usize,
         pub per_token: u64,
         /// The rings of its keys and values, which are in the pools of the model's.
         pub rings: Vec<crate::dynamic::Ring>,
@@ -6974,10 +6976,9 @@ pub mod sizing {
             self.weights + self.room.as_ref().map_or(0, |r| r.bytes(users, ctx, beside))
         }
 
-        /// The most guesses that ride in a step of a server of `users` sequences (`HeadRoom::places`): of a draft model still to come those of the most rows any step has, of which an engine takes as
-        /// many as its own steps have.
+        /// The most guesses that ride in a step of a server of `users` sequences (`HeadRoom::places`): of a draft model still to come as many as with it.
         pub(crate) fn places(&self, users: usize) -> usize {
-            self.room.as_ref().map_or_else(|| super::head_places(users, crate::dynamic::HEAD_ROWS), |r| r.places(users))
+            self.room.as_ref().map_or_else(|| super::head_places(users, self.rows), |r| r.places(users))
         }
 
         /// The draft model in `dir` (None: one that comes with the download, of `flat` bytes at the most) beside `model` (its description and its config), lowered as `low`: what it takes as the drafter that follows every
@@ -7002,7 +7003,8 @@ pub mod sizing {
                     ((values as f64 * bits(Layout::Int6) / 8.0) as u64, Some(crate::dynamic::HeadRoom::of(&h, low, chunk)))
                 }
             };
-            Some(Ok(HeadOf { weights, room, per_token: 0, rings: Vec::new(), zero: 0, held: 0, held_alone: false, experts: false }))
+            let rows = crate::dynamic::guess_rows(low);
+            Some(Ok(HeadOf { weights, room, rows, per_token: 0, rings: Vec::new(), zero: 0, held: 0, held_alone: false, experts: false }))
         }
     }
 
@@ -7344,6 +7346,7 @@ pub mod sizing {
                     zero: block_zero(&h.rings.iter().map(|r| ((1 + r.values as usize) * r.nk * r.d * 2) as u64).collect::<Vec<_>>()),
                     experts: moe.is_some(),
                     room: Some(room),
+                    rows: crate::dynamic::guess_rows(&low),
                     rings: h.rings,
                 }))
             }
@@ -10909,7 +10912,7 @@ mod tests {
     /// and 2026-12-11 for granite-swash-3b-a600m's hummingbird plans alone (#429: its experts' level, refused before as the dense level's); and
     /// (2026-12-11) Qwen4-35B-A3B on the L4 at its block levels, served to 4 and to 8 at 4,096 tokens (#1076: the case `serve` refused after its load);
     /// and 2026-12-22 for the field that says NCCL gathers the slices (`Spread::nccl`, #193), false in every plan of the file;
-    /// and 2026-12-25 for gemma-4-12B's plans of 4 users, which have its draft model beside them (`LevelOf::beside`).
+    /// and 2026-12-25 for gemma-4-12B's plans of 4 users, and on an H100 of 16, which have its draft model beside them (`LevelOf::beside`).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {
@@ -10978,10 +10981,13 @@ mod tests {
             let variants: Vec<Vec<&str>> =
                 if qwen4 { vec![vec!["--users", "4", "--context", "4096"], vec!["--users", "8", "--context", "4096"]] } else { variants };
             let presets = Machine::PRESETS.into_iter().filter(|p| if qwen4 { *p == "l4" } else { !big || ["rtx4080s", "l4", "h100", "8xh100"].contains(p) });
+            // (Gemma 4's draft model comes with the download: on one card for more users too than have all their guesses in a step's rows)
+            let many = vec!["--users", "16"];
             for preset in presets {
                 let nvidia = Machine::preset(preset).unwrap().devices.iter().all(|d| d.vendor == Vendor::Nvidia);
+                let more = (*name == "gemma-4-12B" && preset == "h100").then_some(&many);
                 for level in crate::levels::names_now().into_iter().filter(|l| !qwen4 || ["kestrel", "linnet", "wren"].contains(l)) {
-                    for v in variants.iter().filter(|v| v.is_empty() || nvidia) {
+                    for v in variants.iter().filter(|v| v.is_empty() || nvidia).chain(more) {
                         let tag = format!("{model}:{level}");
                         let mut words = vec!["fit", tag.as_str(), "--machine", preset];
                         words.extend(v.iter().copied());
