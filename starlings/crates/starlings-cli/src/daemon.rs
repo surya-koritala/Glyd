@@ -46,11 +46,16 @@ struct StandingBy {
     file: PathBuf,
     /// When the file read last was written.
     held: Option<std::time::SystemTime>,
+    /// Most of the machines gave it their word, and it is not known yet whether they follow.
+    went_on: bool,
 }
 impl StandingBy {
     /// Holds a later copy, and goes on as the coordinator where most of the machines have lost
-    /// it: true once it does.
+    /// it: true once they follow this one.
     fn turn(&mut self, authority: &mut Authority, state: &PrivateDir) -> Result<bool> {
+        if self.went_on {
+            return self.followed(authority, state);
+        }
         let written = std::fs::metadata(&self.file)
             .and_then(|m| m.modified())
             .ok();
@@ -66,14 +71,28 @@ impl StandingBy {
         }
         match authority.take_over() {
             Ok(Some(epoch)) => {
+                println!("GOES_ON epoch={}", epoch.number.0);
+                self.went_on = true;
+                Ok(false)
+            }
+            Ok(None) | Err(starlings_security::Error::Busy) => Ok(false),
+            Err(error) => Err(security(error)),
+        }
+    }
+    fn followed(&mut self, authority: &Authority, state: &PrivateDir) -> Result<bool> {
+        match authority.followed() {
+            Ok(Some(true)) => {
+                let epoch = authority.registry_epoch().map_err(security)?.number.0;
                 state
-                    .write_atomic_durable(
-                        cluster::TAKEN_FILE,
-                        epoch.number.0.to_string().as_bytes(),
-                    )
+                    .write_atomic_durable(cluster::TAKEN_FILE, epoch.to_string().as_bytes())
                     .map_err(|_| "PRIVATE_STATE_REQUIRED")?;
-                println!("TOOK_OVER epoch={}", epoch.number.0);
+                println!("TOOK_OVER epoch={epoch}");
                 Ok(true)
+            }
+            Ok(Some(false)) => {
+                println!("STANDS_BY_AGAIN: most of the machines follow another");
+                self.went_on = false;
+                Ok(false)
             }
             Ok(None) | Err(starlings_security::Error::Busy) => Ok(false),
             Err(error) => Err(security(error)),
@@ -898,6 +917,7 @@ fn serve(
         Some(Launch::Standby(file)) => Some(StandingBy {
             file: file.clone(),
             held: None,
+            went_on: false,
         }),
         _ => None,
     };

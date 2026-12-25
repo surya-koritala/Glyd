@@ -132,8 +132,7 @@ struct Heartbeat {
     /// absent where it asks for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copy: Option<String>,
-    /// With `silent_ms`, where several can coordinate: which of them has this machine's word. To
-    /// a coordinator: the number it promised, where that is above the coordinator's epoch.
+    /// With `silent_ms`, where several can coordinate: which of them has this machine's word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vote: Option<Vote>,
     /// This machine's address for the others, which may be another one than when it joined.
@@ -279,6 +278,9 @@ pub(crate) struct Registry {
     pub edition: Edition,
     pub confirmed: Edition,
     pub superseded: bool,
+    /// Since when a standby goes on that most of the machines do not follow yet, and at which
+    /// epoch it was.
+    pub alone: Option<(Instant, AuthorityEpoch)>,
     pub asked: crate::standby::Asked,
     /// Where each says that it is.
     pub places: BTreeMap<NodeId, IpAddr>,
@@ -325,6 +327,7 @@ impl Registry {
             edition: crate::standby::edition(database)?.0,
             confirmed: Edition::default(),
             superseded: false,
+            alone: None,
             asked: Default::default(),
             places: BTreeMap::new(),
             presences: Presences::default(),
@@ -354,6 +357,7 @@ impl Registry {
             edition: crate::standby::edition(database)?.0,
             confirmed: Edition::default(),
             superseded: false,
+            alone: None,
             asked: Default::default(),
             places: BTreeMap::new(),
             presences: Presences::default(),
@@ -379,21 +383,6 @@ impl Registry {
                     self.machines,
                 ))
     }
-    /// Coordinates at the epoch `number` from now on. Its editions are above all before it.
-    pub(crate) fn go_on(&mut self, database: &Connection, number: u64) -> Result<AuthorityEpoch> {
-        let epoch = AuthorityEpoch {
-            number: Decimal(number),
-            incarnation: Uuid::new_v4(),
-        };
-        for observation in self.nodes.values_mut() {
-            observation.epoch = AuthorityEpoch::initial();
-        }
-        self.edition = crate::standby::go_on(database, epoch)?;
-        self.epoch = epoch;
-        self.confirmed = Edition::default();
-        self.waiting = None;
-        Ok(epoch)
-    }
     fn heartbeat(
         &mut self,
         database: &Connection,
@@ -407,12 +396,12 @@ impl Registry {
         if let Some(sample) = &request.sample {
             validate_sample(sample, member)?;
         }
+        if member.role != Role::Worker && (self.waiting.is_some() || request.vote.is_some()) {
+            return Err(Error::Denied);
+        }
         // (#582: a standby hears a machine's word and gives nothing but its own: the machine asks
         // the next address)
         if let Some(waiting) = &mut self.waiting {
-            if member.role != Role::Worker {
-                return Err(Error::Denied);
-            }
             let silent = Duration::from_millis(request.silent_ms.unwrap_or(0).into());
             let said = (
                 request.epoch.number.0,
@@ -426,7 +415,15 @@ impl Registry {
                 ..HeartbeatReply::new(request, self.epoch, NodeStatus::Offline)
             });
         }
+        // (one machine's word is enough here: it may be the only one yet that heard the later
+        // coordinator, and it takes work from no other from then on. What it promised is not
+        // enough: many give their word and are back before anybody goes on)
         if self.shared() && request.epoch.number.0 > self.epoch.number.0 {
+            if member.role != Role::Worker
+                || !crate::votes::possible(request.epoch.number.0, self.epoch.number.0)
+            {
+                return Err(Error::Denied);
+            }
             self.superseded = true;
         }
         // (where most machines have not asked this coordinator for a while, the ones that do are
@@ -439,16 +436,6 @@ impl Registry {
                     .by(member.node, (self.machines, self.holders.len()), now))
         {
             return Err(Error::Denied);
-        }
-        // (a standby that was given this machine's word may have gone on, without most of the
-        // machines, which are here: this coordinator goes above it)
-        if let Some(vote) = &request.vote
-            && self.shared()
-            && vote.promised.0 > self.epoch.number.0
-            && self.places(now)
-        {
-            let seat = crate::standby::seat(database)?.0 as u64;
-            self.go_on(database, crate::votes::above(vote.promised.0, seat)?)?;
         }
         let saved: Option<(String, String)> = database
             .query_row(
@@ -1613,8 +1600,7 @@ impl RegistryClient {
     /// What this machine says beside its silence, where several can coordinate. A number it gives
     /// its word to is on its disk before it is said.
     fn vote(&mut self, now: Instant) -> Result<Option<Vote>> {
-        let above = self.saved.promised > Some(self.saved.epoch.number);
-        if !above && (self.routes.len() < 2 || self.silence < REGISTRY_TTL) {
+        if self.routes.len() < 2 || self.silence < REGISTRY_TTL {
             return Ok(None);
         }
         let given = self
@@ -1897,6 +1883,51 @@ mod tests {
             .heartbeat(database, &as_client, &asked, Instant::now())
             .unwrap();
         assert!(answered.notice.is_none());
+    }
+    /// Only a machine that takes work is heard about another coordinator, and only of one that
+    /// there can be: a client, or a number out of all reach, stops nobody.
+    #[test]
+    fn what_no_machine_can_have_heard_stops_no_coordinator() {
+        let (_temp, _path, mut authority, files) = setup();
+        let mut one = |role, name: &str| {
+            let identity = enrolled(&mut authority, &files, role, name);
+            identity.member.clone()
+        };
+        let here = one(Role::Worker, "here");
+        let worker = one(Role::Worker, "worker");
+        let client = one(Role::Controller, "client");
+        authority.start_registry().unwrap();
+        authority.name_standbys(here.node, &[worker.node]).unwrap();
+        let own = authority.registry_epoch().unwrap();
+        let says = |member: &Member, number: u64, vote: bool| {
+            let mut state = authority.access.lock().unwrap();
+            let crate::authorization::State {
+                database, registry, ..
+            } = &mut *state;
+            let mut said = request(AuthorityEpoch {
+                number: Decimal(number),
+                incarnation: Uuid::new_v4(),
+            });
+            said.boot = Decimal(9);
+            said.vote = vote.then(Default::default);
+            let registry = registry.as_mut().unwrap();
+            registry
+                .heartbeat(database, member, &said, Instant::now())
+                .map(drop)
+        };
+        let later = own.number.0 + (1 << 32);
+        for (member, number, vote) in [
+            (&client, later, false),
+            (&client, own.number.0, true),
+            (&worker, u64::MAX, false),
+        ] {
+            let said = says(member, number, vote);
+            assert_eq!(said, Err(Error::Denied), "{number:x} {vote}");
+            assert_eq!(authority.standing().unwrap().0, crate::Standing::Acting);
+            assert_eq!(authority.registry_epoch().unwrap(), own);
+        }
+        assert_eq!(says(&worker, later, false), Err(Error::Denied));
+        assert_eq!(authority.standing().unwrap().0, crate::Standing::Superseded);
     }
     #[test]
     fn reply_phase_output_is_opt_in_bounded_redacted_and_preserves_results() {

@@ -5821,6 +5821,45 @@ mod tests {
         }
     }
 
+    /// Which machines hold the coordinator's part is kept for good: more may be named at a later
+    /// start, none is left out, and 0.43's one standby is one of them.
+    #[test]
+    fn more_standbys_may_be_named_later_and_none_is_left_out() {
+        let roster: Vec<serde_json::Value> = (0..4)
+            .map(|k| {
+                let remote = (k > 0)
+                    .then(|| serde_json::json!({"host": "10.0.0.2", "engine": "0".repeat(64)}));
+                serde_json::json!({"place": k, "node": "n", "member": Member::default(),
+                    "remote": remote})
+            })
+            .collect();
+        let record = serde_json::json!({"machines": 4, "ranges": [], "bytes": [], "limits": [],
+            "nodes": [], "manifest": starlings_protocol::byte_digest(b"model"), "peers": [],
+            "context": 4096, "sessions": 1, "drafts": 0, "gpus": 1, "host": "10.0.0.1",
+            "roster": roster, "standby": 2});
+        let mut saved = SavedUp::read(record.clone()).unwrap();
+        assert_eq!((&saved.holders[..], saved.standby), (&[0, 2][..], None));
+        let kept = serde_json::to_value(&saved).unwrap();
+        assert!(kept.get("standby").is_none(), "{kept}");
+        assert_eq!(SavedUp::read(kept).unwrap().holders, [0, 2]);
+
+        assert_eq!(saved.name(&[]), Ok(false), "as it was");
+        assert_eq!(saved.name(&[2]), Ok(false));
+        assert_eq!(saved.name(&[2, 3]), Ok(true));
+        assert_eq!(saved.holders, [0, 2, 3]);
+        let refused = saved.name(&[3]).unwrap_err();
+        assert!(refused.contains("machine 3 holds a copy"), "{refused}");
+        assert_eq!(saved.holders, [0, 2, 3]);
+        // (from another machine that coordinates now, itself one of them)
+        saved.me = 3;
+        assert_eq!(saved.name(&[1, 2]), Ok(true));
+        assert_eq!(saved.holders, [0, 1, 2, 3]);
+
+        let mut before = SavedUp::read(record).unwrap();
+        before.roster.clear();
+        assert!(before.name(&[1]).unwrap_err().contains("too old"));
+    }
+
     #[test]
     fn saved_setup_rejects_changed_model_workload_topology_and_invalid_splits() {
         let mut o = options();

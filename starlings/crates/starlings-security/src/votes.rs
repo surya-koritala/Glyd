@@ -12,9 +12,8 @@
 //!   count it. So at one moment at most one of them has most of the words.
 //!
 //! A coordinator that was silent for a moment may be heard again by most of the machines while the
-//! standby they gave their word to goes on without them. The machines tell it what they promised,
-//! and it goes above that number itself: the standby hears of the higher epoch, and stands by
-//! again.
+//! standby they gave their word to goes on without them. That one gives nobody a plan before most
+//! of the machines follow it, and stands by again where they do not in `follow`.
 //!
 //! And one keeps what the coordinator knew: it numbers its copies, tells every machine the newest
 //! that a standby has confirmed, and no machine's word counts for a standby with an older one. A
@@ -42,21 +41,26 @@ const EXCHANGE: Duration = Duration::from_secs(3);
 pub(crate) fn counts(routes: usize) -> Duration {
     Duration::from_secs(5) * routes.max(2) as u32
 }
+/// How long most of the machines may take to follow a standby that went on: each turns to it three
+/// times.
+pub(crate) fn follow(routes: usize) -> Duration {
+    counts(routes) * 3
+}
 /// The epochs in which one coordinator starts again: more than it ever does.
 const TERM: u32 = 32;
 /// The epochs of a term that are one standby's.
 const SEAT: u32 = 26;
+/// How many terms a number may be above what is known here. One machine that reaches two standbys
+/// and nobody else gives its word to one after the other, a term higher each `PATIENCE`: this is
+/// a year of that. One more than a few terms ahead is taken once in `PATIENCE`, so that a machine
+/// that says what is not so cannot use up the terms, which would leave none for a takeover.
+const FAR: u64 = 1 << 20;
+/// Whether a machine can have heard the epoch `number` where `known` is the highest known here.
+pub(crate) fn possible(number: u64, known: u64) -> bool {
+    number >> TERM <= (known >> TERM) + FAR
+}
 /// The most machines that hold a copy.
 pub const MOST_HOLDERS: usize = 1 << (TERM - SEAT);
-
-/// The first epoch of the holder at place `seat` above `epoch`: no other ever has it.
-pub(crate) fn above(epoch: u64, seat: u64) -> Result<u64> {
-    (epoch >> TERM)
-        .checked_add(1)
-        .filter(|term| *term < 1 << (64 - TERM))
-        .map(|term| (term << TERM) | (seat << SEAT))
-        .ok_or(Error::Capacity)
-}
 
 /// Which copy of the coordinator: a later one is greater, also after it was started again or
 /// another went on.
@@ -67,8 +71,7 @@ pub struct Edition {
     pub change: Decimal,
 }
 
-/// What a machine says with its heartbeat that does not hear the coordinator, or that hears one
-/// below a number it gave its word to.
+/// What a machine that does not hear the coordinator says with its heartbeat.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Vote {
@@ -99,6 +102,8 @@ pub(crate) struct Waiting {
     above: u64,
     next: u64,
     words: BTreeMap<NodeId, (Instant, u64)>,
+    /// When a number many terms ahead was last taken.
+    leapt: Option<Instant>,
 }
 impl Waiting {
     /// `holders`: how many hold a copy, this one at place `seat` among them.
@@ -109,6 +114,7 @@ impl Waiting {
             above: 0,
             next: 0,
             words: BTreeMap::new(),
+            leapt: None,
         };
         waiting.among(seat, holders)?;
         Ok(waiting)
@@ -126,12 +132,16 @@ impl Waiting {
     }
     /// The number it goes on at, above `epoch` and every other it has heard of; it stays the same
     /// until a higher one is heard of.
-    fn number(&mut self, epoch: u64) -> Result<u64> {
+    pub(crate) fn number(&mut self, epoch: u64) -> Result<u64> {
         if epoch != self.next {
             self.above = self.above.max(epoch);
         }
         if self.next <= self.above {
-            self.next = above(self.above, self.seat)?;
+            self.next = (self.above >> TERM)
+                .checked_add(1)
+                .filter(|term| *term < 1 << (64 - TERM))
+                .map(|term| (term << TERM) | (self.seat << SEAT))
+                .ok_or(Error::Capacity)?;
         }
         Ok(self.next)
     }
@@ -144,6 +154,21 @@ impl Waiting {
         own: (u64, Edition),
         now: Instant,
     ) -> Result<Offer> {
+        // (what it says is looked at whole before anything of it counts. A number that was given
+        // a word is a standby's own, which starts no epoch before it goes on; that standby may be
+        // one this copy does not name yet, or this one before it was started again)
+        let known = self.above.max(self.next).max(own.0);
+        let highest = epoch.max(word.promised.0);
+        if !possible(highest, known) || word.promised.0 & ((1 << SEAT) - 1) != 0 {
+            return Err(Error::Denied);
+        }
+        if highest >> TERM > (known >> TERM) + MOST_HOLDERS as u64 {
+            let since = |at| now.saturating_duration_since(at);
+            if self.leapt.is_some_and(|at| since(at) < PATIENCE) {
+                return Err(Error::Denied);
+            }
+            self.leapt = Some(now);
+        }
         self.number(epoch)?;
         self.number(word.promised.0)?;
         let next = self.number(own.0)?;
@@ -304,6 +329,46 @@ mod tests {
         assert!(Waiting::new(2, 2).is_err() && Waiting::new(0, MOST_HOLDERS + 1).is_err());
     }
 
+    /// What no machine can have heard is refused and changes nothing, and what is far ahead is
+    /// taken once in a while: one machine alone does not use up the numbers.
+    #[test]
+    fn a_number_that_nobody_can_have_heard_changes_nothing() {
+        let from = Instant::now();
+        let mut w = Waiting::new(1, 3).unwrap();
+        let ask = |w: &mut Waiting, epoch: u64, promised: u64, s: u64| {
+            let word = Vote {
+                promised: Decimal(promised),
+                ..Vote::default()
+            };
+            let now = from + Duration::from_secs(s);
+            let own = (5, Edition::default());
+            w.heard(node(1), (epoch, SILENT, word), own, now)
+                .map(|offer| offer.next.0)
+        };
+        let first = ask(&mut w, 5, 0, 0).unwrap();
+        for (epoch, promised) in [
+            (u64::MAX, 0),
+            (5, u64::MAX),
+            (5, u64::MAX << TERM),
+            ((2 + FAR) << TERM, 0),
+            (5, (2 + FAR) << TERM),
+            (5, first + 1),
+        ] {
+            let said = ask(&mut w, epoch, promised, 0);
+            assert_eq!(said, Err(Error::Denied), "{epoch:x} {promised:x}");
+            assert_eq!(ask(&mut w, 5, 0, 0), Ok(first), "{epoch:x} {promised:x}");
+        }
+        // the next standby's own is a term ahead, a year's a leap
+        let second = ask(&mut w, 5, first + (1 << SEAT), 0).unwrap();
+        assert_eq!(second >> TERM, (first >> TERM) + 1);
+        let far = |n: u64| ((n >> TERM) + FAR) << TERM;
+        let third = ask(&mut w, 5, far(second), 0).unwrap();
+        assert!(third > far(second));
+        assert_eq!(ask(&mut w, 5, far(third), 29), Err(Error::Denied));
+        assert_eq!(ask(&mut w, 5, 0, 29), Ok(third));
+        assert!(ask(&mut w, 5, far(third), 30).unwrap() > far(third));
+    }
+
     /// A word counts for the number it was given to, from a machine that does not hear the
     /// coordinator, at a standby whose copy is new enough, and for a while.
     #[test]
@@ -415,12 +480,24 @@ mod tests {
         }
         struct Holder {
             acts: Option<u64>,
-            waiting: Waiting,
+            /// None: it heard that another went on, and knows nothing more of that one yet.
+            waiting: Option<Waiting>,
             epoch: u64,
             edition: Edition,
             asked: BTreeMap<usize, u64>,
+            /// Since when it goes on without most of the machines, and at which epoch it was.
+            alone: Option<(u64, u64)>,
+            /// The highest number it ever went on at.
+            went_on: u64,
         }
-        let mut changes = 0;
+        impl Holder {
+            fn waits(&mut self, seat: usize, holders: usize) {
+                let mut waiting = Waiting::new(seat, holders).unwrap();
+                waiting.number(self.went_on).unwrap();
+                (self.acts, self.alone, self.waiting) = (None, None, Some(waiting));
+            }
+        }
+        let (mut changes, mut returned) = (0, 0);
         for seed in 1..=300u64 {
             let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let (machines, holders) = [(3, 2), (3, 3), (4, 4), (5, 3), (8, 8)][dice.below(5)];
@@ -440,14 +517,15 @@ mod tests {
             let mut h: Vec<Holder> = (0..holders)
                 .map(|s| Holder {
                     acts: (s == 0).then_some(1),
-                    waiting: Waiting::new(s, holders).unwrap(),
+                    waiting: (s > 0).then(|| Waiting::new(s, holders).unwrap()),
                     epoch: 1,
                     edition: Edition::default(),
                     asked: BTreeMap::new(),
+                    alone: None,
+                    went_on: 0,
                 })
                 .collect();
             let mut cut = vec![vec![false; holders]; machines];
-            let mut last = 1;
             let mut used = std::collections::BTreeSet::from([1]);
             for t in 0..900u64 {
                 let now = from + Duration::from_secs(t);
@@ -461,11 +539,26 @@ mod tests {
                 } else if t == 600 {
                     cut = vec![vec![false; holders]; machines];
                 }
-                // what the operator does: a change of what a later coordinator must know
-                if let Some(acting) = h.iter().position(|h| h.acts == Some(last))
-                    && dice.below(20) == 0
-                {
-                    h[acting].edition.change.0 += 1;
+                for (r, h) in h.iter_mut().enumerate() {
+                    let Some(acts) = h.acts else { continue };
+                    let follows = |k: &usize| m[*k].heard == acts && m[*k].silent < 6;
+                    let followed = most((0..machines).filter(follows).count(), machines);
+                    match h.alone {
+                        Some(_) if followed => {
+                            h.alone = None;
+                            h.edition = Edition {
+                                epoch: Decimal(acts),
+                                change: Decimal(0),
+                            };
+                        }
+                        Some((at, epoch)) if t - at >= follow(holders).as_secs() => {
+                            (h.epoch, returned) = (epoch, returned + 1);
+                            h.waits(r, holders);
+                        }
+                        // what the operator does: a change of what a later coordinator must know
+                        None if followed && dice.below(20) == 0 => h.edition.change.0 += 1,
+                        _ => (),
+                    }
                 }
                 for k in 0..machines {
                     m[k].silent += 1;
@@ -479,44 +572,42 @@ mod tests {
                         m[k].choice.offered(r, None, now);
                         continue;
                     }
-                    if let Some(mut acts) = h[r].acts {
+                    if let Some(acts) = h[r].acts {
                         // (it answers those that did not hear a later one, while most ask it)
                         h[r].asked.insert(k, t);
-                        let within = |s: u64| h[r].asked.values().filter(|a| t - **a < s).count();
-                        let (asks, places) = (within(20), most(within(6), machines));
+                        let asks = h[r].asked.values().filter(|a| t - **a < 20).count();
                         m[k].choice.offered(r, None, now);
                         if m[k].heard > acts || (!most(asks, machines) && t > 20) {
-                            if m[k].heard > acts {
-                                h[r].acts = None;
-                                h[r].waiting = Waiting::new(r, holders).unwrap();
+                            match h[r].alone {
+                                _ if m[k].heard <= acts => (),
+                                Some((_, epoch)) => {
+                                    h[r].epoch = epoch;
+                                    h[r].waits(r, holders);
+                                }
+                                None => h[r].acts = None,
                             }
                             m[k].route = (r + 1) % holders;
                             continue;
                         }
-                        // (it hears what the machine promised, and goes above it)
-                        if m[k].promised > acts && places {
-                            acts = above(m[k].promised, r as u64).unwrap();
-                            assert!(used.insert(acts), "seed {seed}: {acts} twice");
-                            last = last.max(acts);
-                            (h[r].acts, h[r].epoch) = (Some(acts), acts);
-                            h[r].edition = Edition {
-                                epoch: Decimal(acts),
-                                change: Decimal(0),
-                            };
-                        }
                         (m[k].heard, m[k].silent) = (acts, 0);
                         m[k].choice.heard(now);
-                        // (the machine of one that went on hears that another is above it)
-                        if k < holders && h[k].acts.is_some_and(|own| own < acts) {
-                            h[k].acts = None;
-                            h[k].waiting = Waiting::new(k, holders).unwrap();
+                        // (the machine of one that coordinated hears that another is above it)
+                        let below = |own: u64| own < acts;
+                        if k < holders && k != r && h[k].acts.map_or(h[k].waiting.is_none(), below)
+                        {
+                            h[k].waits(k, holders);
                         }
                         // (the machine of a standby takes the copy, and then the others know)
-                        if k < holders && h[k].acts.is_none() {
+                        if k < holders && h[k].acts.is_none() && h[r].alone.is_none() {
                             (h[k].edition, h[k].epoch) = (h[r].edition, acts);
                         }
                         let held = h.iter().filter(|h| h.acts.is_none()).map(|h| h.edition);
                         m[k].newest = m[k].newest.max(held.max().unwrap_or_default());
+                        continue;
+                    }
+                    if h[r].waiting.is_none() {
+                        m[k].choice.offered(r, None, now);
+                        m[k].route = (r + 1) % holders;
                         continue;
                     }
                     let silent = Duration::from_secs(m[k].silent);
@@ -533,37 +624,35 @@ mod tests {
                     };
                     let own = (h[r].epoch, h[r].edition);
                     let said = (m[k].heard, silent, word);
-                    let offer = h[r].waiting.heard(node(k), said, own, now).unwrap();
+                    let held = h[r].edition;
+                    let waiting = h[r].waiting.as_mut().unwrap();
+                    let offer = waiting.heard(node(k), said, own, now).unwrap();
                     m[k].choice.offered(r, Some(offer), now);
                     m[k].route = m[k].choice.wants().unwrap_or((r + 1) % holders);
-                    if let Some(number) = h[r].waiting.goes_on(machines, now) {
+                    if let Some(number) = waiting.goes_on(machines, now) {
                         assert!(used.insert(number), "seed {seed}: {number} twice");
                         for (k, m) in m.iter().enumerate() {
-                            let word = h[r].waiting.words.get(&node(k));
+                            let word = waiting.words.get(&node(k));
                             if word.is_some_and(|w| w.1 == number) {
                                 let (gave, heard, newest) = m.gave;
                                 assert!(gave >= number && heard < number, "seed {seed}");
-                                assert!(newest <= h[r].edition, "seed {seed}: an older copy");
+                                assert!(newest <= held, "seed {seed}: an older copy");
                             }
                         }
-                        (last, changes) = (last.max(number), changes + 1);
-                        (h[r].acts, h[r].epoch) = (Some(number), number);
-                        h[r].edition = Edition {
-                            epoch: Decimal(number),
-                            change: Decimal(0),
-                        };
+                        changes += 1;
+                        h[r].alone = Some((t, h[r].epoch));
+                        (h[r].acts, h[r].waiting) = (Some(number), None);
+                        (h[r].epoch, h[r].went_on) = (number, number);
                         h[r].asked = (0..machines).map(|k| (k, t)).collect();
                     }
                 }
             }
-            let hears = m.iter().all(|m| m.heard == last && m.silent < 10);
-            assert!(
-                hears,
-                "seed {seed}: a machine hears no coordinator, or another"
-            );
             let acts: Vec<u64> = h.iter().filter_map(|h| h.acts).collect();
-            assert_eq!(acts, [last], "seed {seed}: who coordinates");
+            assert_eq!(acts.len(), 1, "seed {seed}: who coordinates: {acts:?}");
+            let hears = m.iter().all(|m| m.heard == acts[0] && m.silent < 10);
+            assert!(hears, "seed {seed}: a machine hears none, or another");
         }
         assert!(changes > 300, "only {changes} took over");
+        assert!(returned > 10, "only {returned} stood by again");
     }
 }

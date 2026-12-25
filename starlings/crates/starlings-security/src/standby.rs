@@ -10,7 +10,7 @@ use crate::enrollment::{
     Identity, Member, SavedAuthority, SavedIdentity, create_record, open_database, read_record,
 };
 use crate::registry::{AuthorityEpoch, Notice, REGISTRY_TTL};
-use crate::votes::{Edition, MOST_HOLDERS, SILENT, Waiting, counts, most};
+use crate::votes::{Edition, MOST_HOLDERS, SILENT, Waiting, counts, follow, most};
 use crate::{Authority, Error, PrivateDir, Result, Role, transport};
 use rcgen::KeyPair;
 use rusqlite::{Connection, OptionalExtension};
@@ -251,29 +251,14 @@ pub(crate) fn seat(database: &Connection) -> Result<(usize, usize)> {
     // (a standby of 0.43's knows neither, until it holds its next copy: it was the only one)
     Ok(seat.map_or((1, 2), |seat| (seat, holders.len())))
 }
-/// `epoch` is this coordinator's from now on: its edition then.
-pub(crate) fn go_on(database: &Connection, epoch: AuthorityEpoch) -> Result<Edition> {
-    let edition = Edition {
-        epoch: epoch.number,
-        change: Decimal(0),
-    };
-    let transaction = database.unchecked_transaction()?;
-    set(
-        &transaction,
-        "registry_epoch",
-        &serde_json::to_string(&epoch)?,
-    )?;
-    set(
-        &transaction,
-        "edition",
-        &serde_json::to_string(&(edition, ""))?,
-    )?;
-    transaction.commit()?;
-    Ok(edition)
-}
 pub(crate) fn waiting(database: &Connection) -> Result<Waiting> {
     let (seat, holders) = seat(database)?;
-    Waiting::new(seat, holders)
+    let mut waiting = Waiting::new(seat, holders)?;
+    // (a number it went on at is used, whoever followed it)
+    if let Some(number) = setting(database, "went_on")? {
+        waiting.number(number.parse().map_err(|_| Error::Storage)?)?;
+    }
+    Ok(waiting)
 }
 /// The machines that take work: enrolled workers, none revoked.
 pub(crate) fn machines(database: &Connection) -> Result<Vec<NodeId>> {
@@ -295,6 +280,7 @@ impl State {
     pub(crate) fn gives(&self, node: NodeId) -> Result<bool> {
         let registry = self.registry.as_ref().ok_or(Error::Denied)?;
         Ok(registry.waiting.is_none()
+            && registry.alone.is_none()
             && registry.holders.contains(&node)
             && here(&self.database)? != Some(node))
     }
@@ -596,7 +582,56 @@ impl Authority {
         else {
             return Ok(None);
         };
-        registry.go_on(database, number).map(Some)
+        let epoch = AuthorityEpoch {
+            number: Decimal(number),
+            incarnation: Uuid::new_v4(),
+        };
+        let transaction = database.unchecked_transaction()?;
+        set(&transaction, "went_on", &number.to_string())?;
+        let now_at = serde_json::to_string(&epoch)?;
+        set(&transaction, "registry_epoch", &now_at)?;
+        transaction.commit()?;
+        registry.alone = Some((now, registry.epoch));
+        registry.epoch = epoch;
+        registry.waiting = None;
+        registry.asked = Asked::default();
+        Ok(Some(epoch))
+    }
+    /// Whether most of the machines follow this one, a standby that went on: Some(true) then,
+    /// and only then is it the cluster's to plan and to change. Some(false): they did not in
+    /// time, the one before it is heard again or another went on, and it stands by as before.
+    pub fn followed(&self) -> Result<Option<bool>> {
+        self.followed_at(Instant::now())
+    }
+    pub(crate) fn followed_at(&self, now: Instant) -> Result<Option<bool>> {
+        let mut state = self.access.lock()?;
+        let State {
+            database, registry, ..
+        } = &mut *state;
+        let registry = registry.as_mut().ok_or(Error::Denied)?;
+        let Some((since, before)) = registry.alone else {
+            return Ok(Some(registry.waiting.is_none()));
+        };
+        if registry.places(now) {
+            // (its editions are above all of the coordinators before it)
+            let edition = Edition {
+                epoch: registry.epoch.number,
+                change: Decimal(0),
+            };
+            set(database, "edition", &serde_json::to_string(&(edition, ""))?)?;
+            (registry.edition, registry.confirmed) = (edition, Edition::default());
+            registry.alone = None;
+            return Ok(Some(true));
+        }
+        if !registry.superseded
+            && now.saturating_duration_since(since) < follow(registry.holders.len())
+        {
+            return Ok(None);
+        }
+        set(database, "registry_epoch", &serde_json::to_string(&before)?)?;
+        registry.waiting = Some(waiting(database)?);
+        (registry.epoch, registry.alone, registry.superseded) = (before, None, false);
+        Ok(Some(false))
     }
     /// What this coordinator is now, its standbys where it has any, and whether it may place work.
     pub fn standing(&self) -> Result<(Standing, Vec<NodeId>, bool)> {
@@ -854,6 +889,7 @@ mod tests {
         assert_eq!(standby.standing().unwrap().0, Standing::Acting);
         assert_eq!(standby.take_over(), Err(Error::Denied), "once");
         assert!(!places(&standby), "no machine answers it yet");
+        assert_eq!(standby.followed(), Ok(None));
         for k in [1, 2] {
             ask(&mut c.machines[k], &standby).unwrap();
             assert!(!online(&c.machines[k]), "a new epoch is said back first");
@@ -861,6 +897,7 @@ mod tests {
             assert!(online(&c.machines[k]));
         }
         assert!(places(&standby));
+        assert_eq!(standby.followed(), Ok(Some(true)));
 
         // the coordinator before it, back again with the one machine that heard no other
         let path = c.root.join("authority");
@@ -884,6 +921,70 @@ mod tests {
         }
         assert!(online(&c.machines[0]));
         assert!(places(&standby) && !places(&old));
+    }
+
+    /// A standby that went on while the machines were already back at the coordinator: it gives
+    /// nobody its keys or a plan, stands by again, and never uses that number again. What the
+    /// machines promised meanwhile changes nothing at the coordinator.
+    #[test]
+    fn a_standby_that_nobody_follows_stands_by_again() {
+        let mut c = cluster();
+        c.authority
+            .name_standbys(c.nodes[0], &c.nodes[1..])
+            .unwrap();
+        c.machines[2].ask_copy(String::new());
+        let bytes = copy_of(&mut c, "").unwrap();
+        let path = c.root.join("standby");
+        let copy = Copy::read(&bytes).unwrap();
+        let mut standby = Authority::create_from(&path, &copy).unwrap();
+        standby.stand_by().unwrap();
+        let sites = [bind(), bind()];
+        let routes: Vec<_> = sites.iter().map(|s| s.local_addr().unwrap()).collect();
+        let words = |c: &mut Cluster, standby: &Authority| {
+            for machine in &mut c.machines[1..] {
+                machine.configure_routes(routes.clone(), None).unwrap();
+                for _ in 0..2 {
+                    machine.test_silent(SILENT);
+                    machine.test_next(1);
+                    assert!(ask_at(machine, &sites[1], standby).is_err());
+                }
+            }
+            standby.take_over().unwrap().unwrap()
+        };
+        let before = c.authority.registry_epoch().unwrap();
+        let went_on = words(&mut c, &standby);
+        for machine in &mut c.machines {
+            ask(machine, &c.authority).unwrap();
+            assert!(online(machine));
+        }
+        assert_eq!(c.authority.registry_epoch().unwrap(), before);
+        assert!(places(&c.authority), "two promised, and are here");
+
+        let from = Instant::now();
+        let long = follow(3);
+        assert_eq!(standby.followed_at(from), Ok(None));
+        assert!(!standby.access.lock().unwrap().gives(c.nodes[2]).unwrap());
+        assert_eq!(standby.hold(&copy).err(), Some(Error::Denied));
+        assert_eq!(standby.followed_at(from + long), Ok(Some(false)));
+        assert_eq!(standby.standing().unwrap().0, Standing::Waiting);
+        assert_eq!(standby.registry_epoch().unwrap(), copy.epoch);
+        standby.hold(&copy).unwrap();
+        // its program starts again, and it goes on for good
+        drop(standby);
+        let mut standby = Authority::open(&path).unwrap();
+        standby.stand_by().unwrap();
+        standby.hold(&copy).unwrap();
+        let again = words(&mut c, &standby);
+        assert!(again.number.0 > went_on.number.0, "{went_on:?} {again:?}");
+        for machine in &mut c.machines[1..] {
+            for _ in 0..2 {
+                ask(machine, &standby).unwrap();
+            }
+        }
+        assert_eq!(standby.followed(), Ok(Some(true)));
+        assert_eq!(standby.followed_at(from + long * 9), Ok(Some(true)));
+        assert!(standby.access.lock().unwrap().gives(c.nodes[2]).unwrap());
+        assert!(edition(&standby.access.lock().unwrap().database).unwrap().0 > copy.edition);
     }
 
     /// Two standbys, one of which has not heard what changed: a machine that was told so gives it no
