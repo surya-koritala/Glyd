@@ -27,6 +27,7 @@ mod parted;
 pub mod pass_rows;
 mod priced;
 mod promptlp;
+pub mod read_rows;
 mod remade;
 pub mod sums;
 mod written;
@@ -514,6 +515,9 @@ pub trait Run {
     fn whole_rows(&self) -> Option<usize> {
         None
     }
+    /// Every pass from here on runs all its rows to the last layer's end, as the engine did whose own bits a pin holds: a prompt's last layer runs for the rows that are read alone
+    /// (`dynamic::read_rows`), by the kernels of a few rows, whose last bits are others. `readrowscheck` holds that way to this one.
+    fn every_row(&mut self) {}
 }
 
 /// One row of an engine's indexer in a traced pass (`dynamic::PickTrace`): its position, its picks (the positions its query attends to, in order), and the
@@ -688,6 +692,9 @@ impl Run for Dyn {
     }
     fn whole_rows(&self) -> Option<usize> {
         self.whole_took()
+    }
+    fn every_row(&mut self) {
+        self.few.way.set(crate::dynamic::read_rows::Way::Whole);
     }
     fn reset(&mut self) -> Result<()> {
         Dyn::reset(self)
@@ -6459,6 +6466,9 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
                     }
                 };
                 let load = t0.elapsed().as_secs_f64();
+                if fx.gpu.is_some() {
+                    run.every_row();
+                }
                 let got = drive(run.as_mut(), &fx.prompt, &fx.decode, &fx.long)?;
                 let v = compare(&fx, &lb.bound, &got);
                 ran += 1;
@@ -7774,6 +7784,7 @@ pub fn record(a: &crate::args::Args) -> Result<()> {
         o => return err(format!("--from {o}: cpu or engine")),
     };
     let t0 = std::time::Instant::now();
+    run.every_row();
     let got = drive(run.as_mut(), &prompt, &decode, &long)?;
     let rows = got.iter().map(|l| Row::from_logits(l)).collect::<Result<Vec<_>>>()?;
     let level = if from == "cpu" { "penguin" } else { a.flag("level").unwrap_or("penguin") };

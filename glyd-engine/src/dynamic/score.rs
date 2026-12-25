@@ -215,7 +215,7 @@ impl Dyn {
     }
 
     /// Whether this engine holds the whole model alone: its layers from the first to the last, on one GPU.
-    fn whole_here(&self) -> bool {
+    pub(super) fn whole_here(&self) -> bool {
         self.stage.first && self.stage.last && super::tp::comm().is_none()
     }
 

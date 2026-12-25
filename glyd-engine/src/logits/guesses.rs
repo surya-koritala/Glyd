@@ -1078,6 +1078,11 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     // (the same model with no head: what requests that draw are held to, each alone and all at once. An engine that drops a step's draws gives the likeliest tokens to a request that turns drafting off
     // too, so its own replies would hold nothing)
     let headed = matches!(who, By::Head(_));
+    // (beside a head that goes on from every row's state a prompt's pass runs all its rows to the end, so here too: else its last row is made by the kernels of a few rows, whose last bits are others, and
+    // a draw near a border is another token)
+    if headed && !KEYLESS.contains(&case) {
+        e.few.way.set(crate::dynamic::read_rows::Way::Whole);
+    }
     // (requests whose draws a step can make itself, then those whose draws the host makes, each kind of them apart: one request of the host's among them has the host draw for all)
     let drawing: Vec<Vec<(&str, (Vec<u32>, Reply))>> = match headed {
         true => {

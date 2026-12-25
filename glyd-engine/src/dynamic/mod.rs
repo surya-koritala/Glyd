@@ -98,6 +98,7 @@ pub mod prof;
 pub mod qwen35;
 pub mod qwen4x;
 pub mod range;
+pub(crate) mod read_rows;
 pub mod residual;
 mod rows;
 mod score;
@@ -2541,6 +2542,8 @@ pub struct Dyn {
     /// prompt's. `usize::MAX`: every row decodes (a step, a draft's passes); 0: a prompt's chunk. Read by the products (`lin_whole`: a pass of 17 rows and more that all decode), and with exact
     /// replies (`rows::exact`) by them and the attention (`attn_read`), which take each row by what it is and not by the pass's rows.
     pub(super) dec: std::cell::Cell<usize>,
+    /// The end of a pass for the rows that are read alone (src/dynamic/read_rows.rs).
+    pub(crate) few: read_rows::Few,
     /// Exact replies: `exact_self_check` has passed on this engine.
     exact_checked: bool,
     /// Exact replies held one a pass on this engine (`rows::ExactWay::OneAPass`, said by `Dyn::take_exact_way`): its passes take the kernels they take without the
@@ -4097,6 +4100,7 @@ impl Dyn {
             head_rows: Vec::new(),
             lead: std::cell::Cell::new(0),
             dec: std::cell::Cell::new(usize::MAX),
+            few: read_rows::Few::default(),
             exact_checked: false,
             exact_one: false,
             rgraphs: Vec::new(),
@@ -5706,6 +5710,51 @@ impl Dyn {
         crate::tune!("GLYD_OP_DUMP_ROWS").is_none_or(|v| v.split(',').any(|r| r.trim().parse() == Ok(n)))
     }
 
+    /// Stage `stage` of layer `l`, its core the operation `op` on each sequence's cache or state, on the n rows of a pass over several sequences. `read`: the rows of the pass that are read after it; in a
+    /// sequence of which that is its last one or none an attention has no other row attend (`attn_last`).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn by_sequence(&self, p: &Part, l: usize, stage: &fuse::Stage, op: &Op, n: usize, pos: (u64, u64), read: Option<&[usize]>) -> Result<()> {
+        // (the pass's first rows that decode, a token of a sequence each: an attention layer's, or a recurrent layer's operation that takes them (`rows::rows_state`),
+        // for all of them at once, each through its own table or state, which is what each row's own pass computes, bit for bit (the decode's plan is a sequence's
+        // own; the recurrent kernels the one-sequence ones' on a token))
+        let lead = if rows::takes_lead(op) { self.lead.get() } else { 0 };
+        let mut r = Ok(());
+        if let Op::Attn(a) = op {
+            if a.writes && self.pages12(p, a.ring).is_some() {
+                self.attn_prep(p, a, n, pos)?;
+                self.prepped.set(true);
+            }
+            if lead > 0 {
+                r = match a.picked {
+                    true => self.attn_picked_lead(p, a, (lead, n), pos.0),
+                    false => self.attn_lead(p, a, (lead, n), pos),
+                };
+            }
+        } else if lead > 0 {
+            r = self.op_lead(p, l, op, (lead, n), pos.0);
+        }
+        // (an operation on a sequence's cache or state: each sequence's rows by themselves, as a pass of that sequence alone runs them)
+        for (k, part) in self.parts.iter().enumerate().skip(lead) {
+            if r.is_err() {
+                break;
+            }
+            self.at.set(Some(k));
+            self.start.set(part.start);
+            let off = 4 * part.row0 as u64;
+            let at = (pos.0 + off, pos.1 + off);
+            r = match (op, read.and_then(|read| read_rows::last_alone(read, part.row0, part.rows))) {
+                (Op::Attn(a), Some(last)) if Dyn::asks_few(a) => self.attn_last(p, a, part.rows, at, last),
+                _ => self.run_stage(p, l, stage, op, part.rows, at),
+            };
+            self.at.set(None);
+            if r.is_err() {
+                break;
+            }
+        }
+        self.prepped.set(false);
+        r
+    }
+
     /// Part `p`'s layers on the n rows (positions `pos`), then on the last `head` rows its post projection (a draft model's, into Hid), its LM head, the
     /// soft-cap and the argmax (its logits, tok, val a row each).
     unsafe fn forward(&self, p: &Part, n: usize, pos: (u64, u64), head: usize) -> Result<()> {
@@ -5717,6 +5766,9 @@ impl Dyn {
         let mut pc = pieces::Run { mode, k: 0, open: false };
         self.pcount.set(0);
         self.layer.set(None);
+        if std::ptr::eq(p, &self.big) {
+            self.few.ended.set(false);
+        }
         if !capture {
             self.dcalls.set(0);
             self.mark("embedding")?;
@@ -5743,6 +5795,8 @@ impl Dyn {
         let plan = p.plans.of(&p.d.layers, st.layers.0..st.layers.1, (&p.d.widths, p.d.eps), n, fuse::Gpu { cc: self.dev.cc, sms: self.dev.sms });
         // (a draft head's pass most of whose rows only later rows' attention reads: from its last attention on, the rows asked for a guess alone, which that attention leaves as the pass's first)
         let brief = self.follows.as_ref().and_then(follow::Follows::brief).filter(|_| !std::ptr::eq(p, &self.big));
+        // (a pass of which only the head's rows are read: the others end at the last operation that writes keys or a state)
+        let end = self.end_of(p, n, head, mode);
         let mut n = n;
         'layers: for (l, ops) in p.d.layers.iter().enumerate().take(st.layers.1).skip(st.layers.0) {
             if self.prof.is_some() {
@@ -5754,6 +5808,37 @@ impl Dyn {
             }
             for stage in &plan[l] {
                 let (i, op) = (stage.core, &ops[stage.core]);
+                if let Some(end) = end.as_ref().filter(|e| e.at == (l, i)) {
+                    // (the operations after it for other rows than a set of pieces holds: none of its graphs from here on)
+                    if self.in_piece(&mut pc, op, || Ok(()))? {
+                        return err(format!("layer {l}, operation {i}: a pass's rows end within a piece"));
+                    }
+                    if !stage.is_alone() {
+                        return err(format!(
+                            "layer {l}, operations {:?}: steps joined to the operation where a pass's rows end, which are not run for the rows that are read",
+                            stage.ops
+                        ));
+                    }
+                    pc.mode = pieces::Mode::Eager;
+                    let read = self.rows_read(n, head);
+                    if self.parts.is_empty() || rows::row_wise(op) {
+                        match (op, read_rows::last_alone(&read, 0, n)) {
+                            (Op::Attn(a), Some(last)) if Dyn::asks_few(a) => self.attn_last(p, a, n, pos, last)?,
+                            _ => self.run_stage(p, l, stage, op, n, pos)?,
+                        }
+                    } else {
+                        self.by_sequence(p, l, stage, op, n, pos, Some(&read))?;
+                    }
+                    self.few.end();
+                    n = read.len();
+                    if n == 0 {
+                        break 'layers;
+                    }
+                    self.keep_read(p, end, &read)?;
+                    // (rows of a step's kind from here on, whatever they were: a step's products)
+                    self.dec.set(usize::MAX);
+                    continue;
+                }
                 if self.in_piece(&mut pc, op, || self.run_stage(p, l, stage, op, n, pos))? {
                     continue;
                 }
@@ -5779,41 +5864,7 @@ impl Dyn {
                 // write of them; the slots of each sequence's rows the pass made)
                 // (a block draft model's convolutions take a pass's blocks one after another, each of a sequence: `Dyn::follow_blocks`)
                 if !self.parts.is_empty() && !rows::row_wise(op) && !matches!(op, Op::BlockConv { .. }) {
-                    // (the pass's first rows that decode, a token of a sequence each: an attention layer's, or a recurrent layer's operation that takes them (`rows::rows_state`),
-                    // for all of them at once, each through its own table or state, which is what each row's own pass computes, bit for bit (the decode's plan is a sequence's
-                    // own; the recurrent kernels the one-sequence ones' on a token))
-                    let lead = if rows::takes_lead(op) { self.lead.get() } else { 0 };
-                    let mut r = Ok(());
-                    if let Op::Attn(a) = op {
-                        if a.writes && self.pages12(p, a.ring).is_some() {
-                            self.attn_prep(p, a, n, pos)?;
-                            self.prepped.set(true);
-                        }
-                        if lead > 0 {
-                            r = match a.picked {
-                                true => self.attn_picked_lead(p, a, (lead, n), pos.0),
-                                false => self.attn_lead(p, a, (lead, n), pos),
-                            };
-                        }
-                    } else if lead > 0 {
-                        r = self.op_lead(p, l, op, (lead, n), pos.0);
-                    }
-                    // (an operation on a sequence's cache or state: each sequence's rows by themselves, as a pass of that sequence alone runs them)
-                    for (k, part) in self.parts.iter().enumerate().skip(lead) {
-                        if r.is_err() {
-                            break;
-                        }
-                        self.at.set(Some(k));
-                        self.start.set(part.start);
-                        let off = 4 * part.row0 as u64;
-                        r = self.run_stage(p, l, stage, op, part.rows, (pos.0 + off, pos.1 + off));
-                        self.at.set(None);
-                        if r.is_err() {
-                            break;
-                        }
-                    }
-                    self.prepped.set(false);
-                    r?;
+                    self.by_sequence(p, l, stage, op, n, pos, None)?;
                     self.trace_op(p, l, op, n)?;
                     if dump {
                         self.dump_op(p, l, i, op, n)?;
@@ -5886,7 +5937,12 @@ impl Dyn {
         // (a draft head's brief pass has them there already: `attn_brief`)
         let brief = self.follows.as_ref().is_some_and(|f| f.brief().is_some());
         let rows_moved: &[usize] = if std::ptr::eq(p, &self.big) {
-            &self.head_rows
+            // (a pass that ended for them alone has them at its first rows, in order, and no other)
+            if self.few.ended.get() {
+                &[]
+            } else {
+                &self.head_rows
+            }
         } else if brief {
             &[]
         } else {
@@ -6084,6 +6140,8 @@ impl Dyn {
         self.rope_write(&(0..n).map(|i| (self.seq, (at + i) as i64)).collect::<Vec<_>>())?;
         let pp = if one { self.st.ptr } else { self.pos.ptr };
         self.start.set(at);
+        // (a development build's GLYD_STAGE_DUMP: the last stage's boundary slots too, as they are before the head)
+        let dump = crate::tune!("GLYD_STAGE_DUMP").is_some();
         // SAFETY: live buffers of the engine, sized for a chunk; io holds the slots' rows (checked above); the stream orders the copies and launches, and is synchronized before io is read.
         unsafe {
             if self.stage.first {
@@ -6110,10 +6168,14 @@ impl Dyn {
                     self.dcalls.set(self.gcalls);
                     self.gap_end()?;
                 }
-                _ => self.forward(&self.big, n, (pp, pp), head)?,
+                // (the last stage's pass ends for the rows its head reads, as one GPU's does, and so has its bits)
+                _ => {
+                    self.ask_few(!dump);
+                    let r = self.forward(&self.big, n, (pp, pp), head);
+                    self.ask_few(false);
+                    r?
+                }
             }
-            // (a development build's GLYD_STAGE_DUMP: the last stage's boundary slots too, as they are before the head)
-            let dump = crate::tune!("GLYD_STAGE_DUMP").is_some();
             if !self.stage.last || dump {
                 io.resize(self.io_words(n) + if dump { n * self.big.d.hidden } else { 0 }, 0);
                 let mut off = 0usize;
@@ -6620,7 +6682,9 @@ impl Dyn {
             self.stage_images(&[(self.seq, 0, self.n, n)])?;
             // SAFETY: as above.
             self.dec.set(0);
+            self.ask_few(true);
             let r = unsafe { self.forward(&self.big, n, (pp, pp), last as usize).and_then(|_| self.draft_after_chunk(self.n, &tokens[at..at + n], last)) };
+            self.ask_few(false);
             self.dec.set(usize::MAX);
             r?;
             self.n += n;

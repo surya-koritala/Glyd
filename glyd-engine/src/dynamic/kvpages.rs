@@ -407,9 +407,9 @@ impl Dyn {
         Ok(())
     }
 
-    /// The first row of the part an operation runs on now (0 outside a pass over several sequences).
+    /// The first row of the part an operation runs on now (0 outside a pass over several sequences); of its last one alone that row (`Dyn::attn_last`).
     pub(super) fn row0(&self) -> usize {
-        self.at.get().map_or(0, |k| self.parts[k].row0)
+        self.at.get().map_or(0, |k| self.parts[k].row0) + self.few.past.get()
     }
 
     /// The step's n rows of ring `ring` (its staging rows, the preparation's output) into their pages, at the slots the pass made (`kv12_prepare`).

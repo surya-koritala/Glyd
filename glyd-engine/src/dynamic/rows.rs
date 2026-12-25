@@ -1682,9 +1682,9 @@ impl Paged {
 }
 
 impl Dyn {
-    /// Bytes before the rows of the sequence an operation runs on now, in a slot of `width` values a row (0 outside a pass over several sequences).
+    /// Bytes before the rows of the sequence an operation runs on now, in a slot of `width` values a row (`row0`).
     pub(super) fn rows_before(&self, width: usize) -> u64 {
-        self.at.get().map_or(0, |k| (self.parts[k].row0 * width * 2) as u64)
+        (self.row0() * width * 2) as u64
     }
 
     /// Ring `ring` of the engine as part `p`'s description holds it: the model's rings, then a draft head's after them (`head::shift_rings`).
@@ -3097,6 +3097,7 @@ impl Dyn {
         self.stage_images(&[(slot, 0, self.n, n)])?;
         // SAFETY: as above.
         self.dec.set(0);
+        self.ask_few(score.is_none());
         let r = unsafe {
             // (a draft's part of the chunk, as `prefill` hands it: a draft model's first input, a draft head's rows)
             // (a pass read for log-probabilities has its head after them, `score_rows`)
@@ -3108,8 +3109,10 @@ impl Dyn {
             )
         };
         self.dec.set(usize::MAX);
+        self.ask_few(false);
         r?;
-        self.pass_ran(vec![(slot, 0, self.n, n)], false)?;
+        let read: Vec<usize> = last.then_some(n - 1).into_iter().collect();
+        self.pass_ran(self.rows_left(&[(slot, 0, self.n, n)], &read), false)?;
         self.n += n;
         self.prof_pass(0, n)?;
         if last {
@@ -3292,6 +3295,7 @@ impl Dyn {
         // (a step of rows that decode and nothing else: the expert cache's plan on the GPU takes its calls of up to `devplan::DEV_STEP_ROWS` rows, eager as in its graph)
         self.step_rows(decode);
         self.dec.set(if graph.is_some() { usize::MAX } else { decoding });
+        self.ask_few(true);
         // SAFETY: live buffers of the engine and of each sequence, the pass's rows within a chunk's (a graph's padded rows within the head's).
         if let Some(f) = &self.follows {
             f.waited(1);
@@ -3305,9 +3309,11 @@ impl Dyn {
         });
         self.step_rows(false);
         self.dec.set(usize::MAX);
+        self.ask_few(false);
         self.parts.clear();
-        // (a graph's rows are the head's own, in order)
-        let moved = graph.is_none() && super::moves(&self.head_rows, n);
+        // (a graph's rows are the head's own, in order, and so are those of a pass that ended for them alone)
+        let moved = graph.is_none() && !self.few.ended.get() && super::moves(&self.head_rows, n);
+        let left = self.rows_left(&spans, &self.head_rows);
         self.head_rows.clear();
         self.lead.set(0);
         r?;
@@ -3317,7 +3323,7 @@ impl Dyn {
         }
         // (the head's first pass behind the step, or all of them: the engine has room for the one or the other, `Dyn::follow_room`)
         let first = asked == n && self.first_behind(&spans)?;
-        self.pass_ran(spans.clone(), moved)?;
+        self.pass_ran(left, moved)?;
         let behind = asked == n && self.follow_behind(&spans, &tokens[..n])?;
         for &(slot, t, _) in jobs {
             let to = self.seq_n(slot) + t.len();
@@ -4228,6 +4234,7 @@ impl Dyn {
             self.lead.set(if bucket.is_some() { wide } else { lead });
             self.step_rows(decode);
             self.dec.set(if bucket.is_some() { usize::MAX } else { rows.len() });
+            self.ask_few(true);
             // SAFETY: live buffers of the engine and of each sequence, the pass's rows within a chunk's (checked above), a graph's padded rows within the head's.
             let r = unsafe {
                 match bucket {
@@ -4238,6 +4245,7 @@ impl Dyn {
             };
             self.step_rows(false);
             self.dec.set(usize::MAX);
+            self.ask_few(false);
             self.lead.set(0);
             self.parts.clear();
             self.head_rows.clear();

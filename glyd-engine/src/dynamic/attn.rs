@@ -1557,7 +1557,7 @@ impl Dyn {
     }
 
     /// `attn_prep` of the queries, of the keys and values, or of both.
-    unsafe fn attn_prep_of(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64), (queries, keys): (bool, bool)) -> Result<()> {
+    pub(super) unsafe fn attn_prep_of(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64), (queries, keys): (bool, bool)) -> Result<()> {
         let mut x = a.args(n, p.d.eps);
         // (the kernel's heads are the query heads, then the key heads)
         x.nq = if queries { x.nq } else { 0 };
@@ -1683,7 +1683,7 @@ impl Dyn {
     }
 
     /// The attention of the prepared queries over the ring into Att: a decode row's (n up to the step's rows, or a verify pass's) in parts, a prompt chunk's whole.
-    unsafe fn attn_read(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64)) -> Result<()> {
+    pub(super) unsafe fn attn_read(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64)) -> Result<()> {
         let s = self.dev.stream;
         let mut x = a.args(n, p.d.eps);
         x.qo = p.slot(Slot::Qo) + self.rows_before(a.nq * a.d);

@@ -2456,7 +2456,10 @@ fn spelled<'a>(tok: &Tok, texts: &[&'a str]) -> Option<&'a str> {
 fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((Vec<u32>, Vec<Vec<f32>>), u64)> {
     use crate::sched::{Ev, Reply, Sched, Submit};
     let Some((k, step)) = r.as_step(1)? else { return err("the whole model is no scheduler's step") };
-    let mut s = Sched::new(step, k).keeping(false).recording_rows(true);
+    // (the routers' choices not traced: a traced pass runs a prompt's every row to the end, where a server's, and a worker's, end for the row that is read. A development build's
+    // GLYD_ENGINE_STAGE_FAULT=traced plants that difference, which the first sampled line has to see)
+    let traced = crate::tune!("GLYD_ENGINE_STAGE_FAULT").as_deref() == Some("traced");
+    let mut s = Sched::new(step, k).keeping(false).recording_rows(true).tracing_choices(traced);
     let (tx, rx) = mpsc::channel();
     let reply = Reply { params, max_new: new, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
     s.submit(Submit {
@@ -2488,7 +2491,7 @@ fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((V
         }
     }
     let rows: Vec<Vec<f32>> = s.rows.iter().flatten().map(|x| x.1.clone()).collect();
-    // (the routers' choices no longer traced: the next request's step is captured, where a trace reads them)
+    // (the rows no longer recorded: the next request's scheduler asks for its own)
     s.stop_rows();
     Ok(((toks, rows), s.stats.row_reads))
 }

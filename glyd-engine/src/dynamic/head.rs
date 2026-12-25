@@ -1202,6 +1202,10 @@ fn check_on(
     let fx = Fixture::read(&crate::packcheck::source_dir().join(format!("tests/logits/{case}.json.gz")))?;
     let bound = fx.bounds.first().map(|b| b.bound.clone()).ok_or_else(|| Error(format!("the {case} fixture has no bound")))?;
     let (mut plain, mut drafted) = engines(case, dir, &o, k, sim)?;
+    // (a head that goes on from every row's state has a prompt's pass run all its rows to the end: the model alone does too, else its last row is made by the kernels of a few rows, whose last bits are others)
+    if !drafted.reads_few() {
+        plain.few.way.set(super::read_rows::Way::Whole);
+    }
     // (a block head drafts at most its block a round)
     let own_k = match drafted.draft.as_ref().map(|x| &x.p.d) {
         Some(h) => block_of(h).map(|b| b.0).or(super::block::front(h).map(|(b, _, first, _)| b - first)).map_or(k, |b| k.min(b)),
