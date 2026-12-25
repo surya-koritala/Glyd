@@ -12237,7 +12237,9 @@ pub(crate) mod tests {
             }
             let found: Vec<u32> = keys.iter().map_while(|k| self.named.get(k)).flatten().copied().collect();
             // (asked for again: copied as they go)
-            keys[..found.len() / PAGE].iter().for_each(|k| drop(self.not_copied.remove(k)));
+            keys[..found.len() / PAGE].iter().for_each(|k| {
+                self.not_copied.remove(k);
+            });
             self.names_of[slot as usize] = keys[..found.len() / PAGE].to_vec();
             self.adopted.push((slot, found.len()));
             self.rooms[slot as usize] = found;
@@ -12284,7 +12286,9 @@ pub(crate) mod tests {
                 room.truncate(kept);
                 // (asked for again, as `Pages::goes_on`: copied as they go)
                 self.names_of[slot as usize].truncate(kept / PAGE);
-                self.names_of[slot as usize].iter().for_each(|k| drop(self.not_copied.remove(k)));
+                self.names_of[slot as usize].iter().for_each(|k| {
+                    self.not_copied.remove(k);
+                });
             }
             self.resumed.push((slot, upto, kept));
             Ok(kept)
