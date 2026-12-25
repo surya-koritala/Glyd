@@ -19,7 +19,9 @@ Could not read the OpenCode update information
 Event watches are off for this OpenCode Console workspace.
 Fix the issue above, then run opencode upgrade again.
 Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.
+Git Bash is required to update OpenCode
 Glyd Code command line interface. Based on OpenCode (MIT). Not made by or affiliated with t
+Install Git for Windows or set OPENCODE_GIT_BASH_PATH, then run opencode upgrade again.
 Installing OpenCode ${}
 Invalid OpenCode server URL: ${}
 Invalid opencode URI
@@ -69,6 +71,7 @@ Switch to an OpenCode Go model with
 T-Live needs an OpenAI API key (a stored key or OPENAI_API_KEY) or an OpenCode Console connection on the server. ChatG
 The OpenCode installer
 The OpenCode installer failed
+The OpenCode installer runs with Git Bash on Windows
 This build runs from a source checkout. Use an installed OpenCode release to check for updates.
 Update successful! Restart closes OpenCode, then run opencode to use the new versi
 Update successful! Restart closes OpenCode, then run opencode to use the new version.

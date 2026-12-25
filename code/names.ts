@@ -40,7 +40,9 @@ if (flag === "--write") {
   console.log(`${file}: ${lines.length} texts`)
 } else {
   const known = new Set((await readFile(file, "utf8")).split("\n"))
-  const fresh = lines.filter((line) => !known.has(line))
+  // (the compiled code has a text with ${...} in it in pieces, each on its own)
+  const pieces = new Set([...known].flatMap((line) => line.split("${}").map((piece) => piece.trim())))
+  const fresh = lines.filter((line) => !known.has(line) && !pieces.has(line))
   if (fresh.length > 0) {
     console.error(`names: the program says OpenCode's name in ${fresh.length} text(s) that code/names.txt does not have:\n${fresh.map((line) => `  ${line}`).join("\n")}`)
     process.exit(1)
