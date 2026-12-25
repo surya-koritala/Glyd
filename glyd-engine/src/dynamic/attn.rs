@@ -301,6 +301,12 @@ pub struct AttnOp {
     /// warp kernels' window centred on the row's position (kernels/attn.cu `AttnArgs::two`); a pass that reads in order has no key after a row, and the
     /// window is the plain one. False elsewhere.
     pub two_sided: bool,
+    /// In a pass that reads both ways (`Dyn::both`) a row reads no key after its own all the same (`kinds::DFlash::causal`, a block draft model's layers).
+    /// False elsewhere.
+    pub in_order: bool,
+    /// The keys and values of the rows alone, written to the ring: no queries and no output (a block draft model's context, `ModelDesc::context`). False
+    /// elsewhere.
+    pub keys_alone: bool,
     /// The GPUs the attention's heads are shared out among, `nq` and `nk` those of one of them (`heads::by_heads`); 1: every head is here.
     pub spread: usize,
 }
@@ -371,6 +377,12 @@ impl std::fmt::Debug for AttnOp {
         }
         if self.two_sided {
             s.field("two_sided", &self.two_sided);
+        }
+        if self.in_order {
+            s.field("in_order", &self.in_order);
+        }
+        if self.keys_alone {
+            s.field("keys_alone", &self.keys_alone);
         }
         if self.spread != 1 {
             s.field("spread", &self.spread);
@@ -547,6 +559,8 @@ impl AttnOp {
             prompt_kept: None,
             dash: None,
             two_sided: a.two_sided,
+            in_order: false,
+            keys_alone: false,
             spread: 1,
         })
     }
@@ -1264,6 +1278,11 @@ impl Dyn {
     /// `Op::Attn` of part `p` on n rows at positions `pos`: the preparation (unless the pass made it for every row already: `prepped`), then
     /// the attention.
     pub(super) unsafe fn attn(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64)) -> Result<()> {
+        if a.keys_alone {
+            return self.attn_prep_of(p, a, n, pos, (false, true));
+        }
+        // (a layer whose rows read none after them, in a pass that reads both ways: each row's last key is its own)
+        let pos = if a.in_order { (pos.0, pos.0) } else { pos };
         if !self.prepped.get() {
             self.attn_prep(p, a, n, pos)?;
         }

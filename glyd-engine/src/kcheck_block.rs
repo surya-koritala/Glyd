@@ -7,7 +7,7 @@ use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Result};
 use crate::kern::{Kern, KernBlockDraft, TOPK};
 use crate::runtime::kinds::{BlockConv, PairPick};
-use crate::runtime::reference::mtp::{block_conv, conv_weights, pair_scores};
+use crate::runtime::reference::mtp::{block_conv, pair_scores};
 use crate::runtime::reference::Params;
 
 /// The largest difference of a value from the reference's, in units of bf16's last place at it: a rounding of a sum that differs in its last fp32 places.

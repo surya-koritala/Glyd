@@ -913,7 +913,7 @@ fn dsv4_drive_with(dir: &Path, fx: &Fixture, take: Option<&Choices>, picks: Opti
 }
 
 /// A model directory's description (`runtime::describe`) on the CPU reference of the layer kinds: its weights read as they are stored (bf16 or f32).
-fn ref_model(d: &Path) -> Result<crate::runtime::reference::model::RefModel> {
+pub(crate) fn ref_model(d: &Path) -> Result<crate::runtime::reference::model::RefModel> {
     ref_model_with(d, |_| {})
 }
 
@@ -2700,21 +2700,47 @@ pub fn ref_dspark(dir: &Path) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::ref
     Ok((embed, head, RefDSpark::load(&desc, &src)?))
 }
 
+/// The block draft model of a checkpoint of its own in `drafter` on the CPU reference of the kinds (`RefDSpark::apart`), and the embedding and LM head of the model
+/// in `dir` it drafts for, as `ref_dspark` gives a head's.
+pub fn ref_drafter(dir: &Path, drafter: &Path) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::reference::mtp::RefDSpark)> {
+    use crate::runtime::reference::{model::described_source, mtp::RefDSpark};
+    let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
+    let desc = described_from(&cfg, dir)?;
+    let target = crate::runtime::drafter::Target { hidden: desc.desc.hidden, vocab: desc.desc.vocab, layers: desc.desc.blocks.len() / 2 };
+    let d = crate::runtime::drafter::drafter_in(drafter, target)?;
+    let (ck, own) = (io(glyd_gpu::safetensors::Checkpoint::open(dir))?, io(glyd_gpu::safetensors::Checkpoint::open(drafter))?);
+    let src = described_source(&ck, &desc);
+    let t = |n: &str| src(n).map(|x| x.1).ok_or_else(|| Error(format!("the checkpoint has no tensor {n}")));
+    let (embed, head) = (t(&desc.embed)?, t(desc.head.as_deref().unwrap_or(&desc.embed))?);
+    // (the drafter's tensors are the bf16 its file holds)
+    let read = |n: &str| {
+        let shape: Vec<usize> = own.get(n)?.1.shape.iter().map(|&x| x as usize).collect();
+        let mut v = vec![0u16; shape.iter().product()];
+        own.read_bf16(n, &mut v).ok()?;
+        Some((shape, v.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect::<Vec<f32>>()))
+    };
+    Ok((embed, head, RefDSpark::apart(&d, &read)?))
+}
+
 /// The CPU reference of the kinds on the model in `dir` over `tokens` (one sequence from position 0): each position's taps for its DSpark drafter
 /// (`kinds::DSpark::targets`), the mean of the streams each target layer's attention reads (after an n-gram block before it), or of the streams the
 /// layer leaves where the drafter reads its targets after them (`DSpark::after`: the next layer's input, the model's last streams after the last
 /// layer), the targets' side by side.
 pub fn ref_taps(dir: &Path, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
-    let mut m = ref_model(dir)?;
+    let m = ref_model(dir)?;
     let ds = m.desc.mtp.first().and_then(|h| h.dspark.clone()).ok_or_else(|| Error("the description has no DSpark drafter".into()))?;
+    ref_taps_of(m, tokens, &ds.targets, ds.after)
+}
+
+/// `ref_taps` of the model `m` at the layers `targets`, what they leave (`after`) or what their attention reads.
+pub fn ref_taps_of(mut m: crate::runtime::reference::model::RefModel, tokens: &[u32], targets: &[usize], after: bool) -> Result<Vec<Vec<f32>>> {
     // (the block of each target layer's attention: a layer's mixer the l-th of the blocks')
     let mixers: Vec<usize> =
         m.desc.blocks.iter().enumerate().filter(|(_, b)| matches!(b.body, crate::runtime::kinds::Body::Mixer(_))).map(|(i, _)| i).collect();
     let blocks = m.desc.blocks.len();
-    let at: Vec<usize> = ds
-        .targets
+    let at: Vec<usize> = targets
         .iter()
-        .map(|&t| match (mixers.get(t), ds.after) {
+        .map(|&t| match (mixers.get(t), after) {
             (Some(&a), false) => Ok(a),
             (Some(_), true) => Ok(mixers.get(t + 1).copied().unwrap_or(blocks)),
             (None, _) => err(format!("target layer {t} of {}", mixers.len())),
@@ -2752,6 +2778,24 @@ pub fn dense_random(out: &Path) -> Result<()> {
 /// after it; convolutions of two taps in groups of 16; the choice among pairs of 16 candidates at rank 64. Its tensors are those its description names. No
 /// release's.
 pub fn block_drafter_random(of: &Path, out: &Path) -> Result<()> {
+    block_drafter(of, out, |c, _| c)
+}
+
+/// `block_drafter_random`'s drafter in DFlash's first form: without the convolutions and the choice among pairs, every row guessing the token after its own, its
+/// first layer windowed and causal inside the block and its second neither, the embedding and the logits times factors of its own and the logits capped.
+pub fn plain_block_drafter_random(of: &Path, out: &Path) -> Result<()> {
+    block_drafter(of, out, |mut c, layers| {
+        c["architectures"] = json!(["DFlashDraftModel"]);
+        c["layer_types"] = json!(["sliding_attention", "full_attention"]);
+        c.as_object_mut().expect("a config").remove("is_causal");
+        c["dflash_config"] = json!({"block_size": 16, "mask_token_id": c["vocab_size"].as_u64().unwrap_or(1) - 1, "target_layer_ids": layers,
+            "sample_from_anchor": true, "input_embedding_scale": 1.5, "output_multiplier": 0.5, "final_logit_softcapping": 20.0});
+        c
+    })
+}
+
+/// The drafter of `block_drafter_random`, its config through `edit` (given the model's layers it reads).
+fn block_drafter(of: &Path, out: &Path, edit: fn(Value, &[usize]) -> Value) -> Result<()> {
     use crate::runtime::{config::ModelConfig, drafter};
     let (d, _) = crate::runtime::describe::describe_dir(of)?;
     // (a layer is a mixer's block and its feed-forward's)
@@ -2767,6 +2811,7 @@ pub fn block_drafter_random(of: &Path, out: &Path) -> Result<()> {
         "dflash_config": {"block_size": 16, "mask_token_id": target.vocab - 1, "target_layer_ids": layers, "conv_kernel_size": 2, "conv_group_size": 16,
             "selector_rank": 64, "selector_top_k": 16},
     });
+    let config = edit(config, &layers);
     let shapes = drafter::describe_drafter(&ModelConfig::from_value(&config)?, target, None)?.shapes;
     let tensors: Vec<Value> = shapes.iter().map(|(n, s)| json!([n, "BF16", s])).collect();
     let manifest = json!({"config": serde_json::to_string_pretty(&config).unwrap_or_default(), "tensors": tensors});

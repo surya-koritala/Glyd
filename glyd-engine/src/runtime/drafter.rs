@@ -17,7 +17,11 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The classes of the releases read here.
-pub const CLASSES: [&str; 2] = ["DFlashDraftModel", "DFlash2DraftModel"];
+pub const CLASSES: [&str; 3] = ["DFlashDraftModel", "DFlash2DraftModel", "MuseGlimmerAssistantModel"];
+
+/// The type of a DFlash drafter whose config says neither its vocabulary (it holds no table of one: the model's, as its readers take it) nor that a row of the
+/// block reads the rows after it, which every layer's does.
+const ASSISTANT: &str = "muse_glimmer_assistant";
 
 /// The model a drafter drafts for, as far as its description turns on it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,7 +86,8 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     if !is_block_drafter(c) {
         return err(format!("{what}: a block draft model's class is one of {}", CLASSES.join(", ")));
     }
-    if c.model_type != "qwen3" {
+    let assistant = c.model_type == ASSISTANT;
+    if c.model_type != "qwen3" && !assistant {
         return err(format!("{what}: its layers are of the type {}, where Qwen3's (qwen3) are read", c.model_type));
     }
     let empty = Map::new();
@@ -156,7 +161,7 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     if hidden != target.hidden {
         return err(format!("{what}: {hidden} wide, where the model it drafts for, whose embedding and head it reads, is {}", target.hidden));
     }
-    let vocab = k.usize("vocab_size")?;
+    let vocab = if assistant { k.opt_usize("vocab_size")?.unwrap_or(target.vocab) } else { k.usize("vocab_size")? };
     if let Some(n) = k.opt_usize("draft_vocab_size")?.filter(|&n| n != vocab) {
         return err(format!("{what}: a vocabulary of its own of {n} tokens (draft_vocab_size), mapped to the model's {vocab}"));
     }
@@ -171,7 +176,7 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     }
 
     let layers = k.usize("num_hidden_layers")?;
-    let (windows, causal) = layer_attentions(&k, &f, layers, block, &what)?;
+    let (windows, causal) = layer_attentions(&k, &f, layers, block, assistant.then_some(false), &what)?;
     let v_scale = f.opt_f64("attention_value_scale")?.unwrap_or(1.0) as f32;
     let (embed_scale, logit_scale) = (f.opt_f64("input_embedding_scale")?.unwrap_or(1.0) as f32, f.opt_f64("output_multiplier")?.unwrap_or(1.0) as f32);
     let logit_cap = f.opt_f64("final_logit_softcapping")?.filter(|&c| c > 0.0).map(|c| c as f32);
@@ -186,6 +191,7 @@ pub fn describe_drafter(c: &ModelConfig, target: Target, have: Option<&BTreeSet<
     own.insert("sliding_window".into(), window.map_or(Value::Null, Value::from));
     own.insert("use_sliding_window".into(), Value::from(window.is_some()));
     own.insert("tie_word_embeddings".into(), Value::from(true));
+    own.insert("vocab_size".into(), Value::from(vocab));
     if !["rope_parameters", "rope_theta"].iter().any(|n| own.get(*n).is_some_and(|v| !v.is_null())) {
         return err(format!("{what}: no rope_parameters and no rope_theta, whose default its readers differ on"));
     }
@@ -274,8 +280,8 @@ const DRAFTERS: &[&str] = &[
 ///  - a layer has a window where `layer_types` says so; with no `layer_types`, from layer `max_window_layers` on where `use_sliding_window` is set, which is
 ///    how the layers' config class fills the list in; and every layer has one where `dflash_config.use_swa` is set and no layer was given one;
 ///  - the window is `dflash_config.swa_window_size`, else `sliding_window`;
-///  - a layer is causal as `is_causal` says, else as `dflash_config.causal` says, else where it has a window.
-fn layer_attentions(k: &Keys, f: &Keys, layers: usize, block: usize, what: &str) -> Result<(Vec<Option<usize>>, Vec<usize>)> {
+///  - a layer is causal as `is_causal` says, else as `dflash_config.causal` says, else as the config's type does (`unsaid`), else where it has a window.
+fn layer_attentions(k: &Keys, f: &Keys, layers: usize, block: usize, unsaid: Option<bool>, what: &str) -> Result<(Vec<Option<usize>>, Vec<usize>)> {
     let (top, sliding_on, from) = (k.opt_usize("sliding_window")?, k.bool("use_sliding_window", false)?, k.opt_usize("max_window_layers")?);
     let mut sliding: Vec<bool> = match k.raw("layer_types") {
         Some(Value::Array(a)) if a.len() == layers => a
@@ -299,7 +305,7 @@ fn layer_attentions(k: &Keys, f: &Keys, layers: usize, block: usize, what: &str)
     let window = f.opt_usize("swa_window_size")?.or(top);
     let said = match (k.raw("is_causal"), f.raw("causal")) {
         (Some(v), _) | (None, Some(v)) => Some(v.as_bool().ok_or_else(|| Error(format!("{what}: is_causal or causal {v}: true or false")))?),
-        (None, None) => None,
+        (None, None) => unsaid,
     };
     let causal: Vec<usize> = (0..layers).filter(|&l| said.unwrap_or(sliding[l])).collect();
     if !sliding.contains(&true) {
@@ -495,6 +501,34 @@ mod tests {
         refused(&edited(&c, json!({"sliding_window": 8})), t, "a window of 8 positions over a block of 16 tokens");
         refused(&edited(&c, json!({"model_type": "llama"})), t, "layers are of the type llama");
         refused(&edited(&c, json!({"sample_from_anchor": true, "dflash_config": {"sample_from_anchor": false}})), t, "sample_from_anchor is");
+    }
+
+    /// A released DFlash drafter of a type of its own, whose config says neither its vocabulary nor that its rows read each other both ways: the same layers as the
+    /// DFlash2 drafter's above, without the convolutions and the choice among pairs.
+    #[test]
+    fn a_released_drafter_of_its_own_type_describes() {
+        let sliding = vec!["sliding_attention"; 5];
+        let c = json!({
+            "architectures": ["MuseGlimmerAssistantModel"], "attention_dropout": 0, "block_size": 16, "bos_token_id": 200000, "dtype": "bfloat16",
+            "eos_token_id": 200001, "head_dim": 128, "hidden_act": "silu", "hidden_size": 6656, "intermediate_size": 19968, "layer_types": sliding,
+            "mask_token_id": 201818, "max_position_embeddings": 131072, "model_type": "muse_glimmer_assistant", "num_attention_heads": 32,
+            "num_hidden_layers": 5, "num_key_value_heads": 8, "pad_token_id": 200018, "rms_norm_eps": 1e-05,
+            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "sliding_window": 2048, "target_layer_ids": [1, 13, 25, 37, 49],
+            "transformers_version": "5.15.0.dev0",
+        });
+        let d = described(&c, target(6656, 202048, 52)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let (s, f) = (d.form(), d.form().flash.as_ref().unwrap());
+        assert_eq!((s.block, s.guesses(), s.noise, s.targets.clone(), s.after, d.vocab), (16, 15, 201818, vec![1, 13, 25, 37, 49], true, 202048));
+        assert_eq!((f.conv, f.pairs, f.causal.len(), f.fill), (None, None, 0, true));
+        for b in d.head.blocks.iter().step_by(2) {
+            let Body::Mixer(Mixer::Attention(a)) = &b.body else { panic!("{:?}", b.body) };
+            assert_eq!((a.window, a.two_sided), (Some(2048), true));
+        }
+        // (the release's file in bf16, but its header)
+        assert_eq!(2 * d.shapes.values().map(|s| s.iter().product::<usize>()).sum::<usize>(), 5_111_976_608 - 6_304);
+        // (one of the plain type says its vocabulary)
+        let e = described(&edited(&c, json!({"model_type": "qwen3"})), target(6656, 202048, 52)).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("vocab_size"), "{e}");
     }
 
     /// The other names some releases give the context's product and norm and the first layer: read where the checkpoint has them, at the same shapes.

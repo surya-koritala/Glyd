@@ -5,6 +5,7 @@
 pub mod adapters;
 pub mod alice;
 pub mod attn;
+pub mod block;
 mod comp;
 pub mod deepseek_v4;
 mod draft_model;
@@ -233,6 +234,16 @@ pub enum Op {
     Tap {
         at: usize,
         of: usize,
+    },
+    /// One side of a block draft model's convolutions (`kinds::BlockConv`; kernels/block_draft.cu): y = the sum over the taps of x's rows, this one and those before
+    /// it in the block of `block` rows, each times the small tensor `base` plus the row's own weights (Cp, one product for both sides); y another slot.
+    BlockConv {
+        conv: crate::runtime::kinds::BlockConv,
+        side: usize,
+        base: usize,
+        block: usize,
+        x: Slot,
+        y: Slot,
     },
     /// The RMS norm kind (`Norm` with `NormKind::Rms`): y = bf16(rmsnorm(x) w) with its `eps`, the weight `w` where `weight` says (`NormW`; a weightless norm's is ones).
     RmsNorm {
@@ -761,6 +772,21 @@ pub enum MtpFront {
     /// `Op::Tap`); after the head's LM head, each draft's logits plus the Markov head's (`markov`: matrices [vocab, rank], the embedding of the token before it
     /// looked up in the first, its product by the second), one draft after another.
     Block { block: usize, noise: u32, markov: (usize, usize), rank: usize },
+    /// `kinds::DFlash`'s block of `block` tokens (the last token the model chose, then `noise` tokens) of a draft model of its own checkpoint (src/dynamic/block.rs):
+    /// each token's embedding row is the residual, and the rows read each other. `fill`: each noise token's row guesses the token of its own place, the last token's
+    /// row none; else each row guesses the token after its own. `pairs`: the guesses chosen among pairs of candidates; None: each row's largest logit.
+    Flash { block: usize, noise: u32, fill: bool, pairs: Option<Pairs> },
+}
+
+/// A block draft model's choice among pairs (`kinds::PairPick`) as its description names it: the product of a row's state (`hidden`: [rank, hidden]), the tables
+/// of the token before and of a candidate (`before`, `after`: [vocab, rank], read by row and held as saved), over the drafter's `vocab` tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pairs {
+    pub pick: crate::runtime::kinds::PairPick,
+    pub vocab: usize,
+    pub hidden: usize,
+    pub before: usize,
+    pub after: usize,
 }
 
 /// A mixture of experts (the part's block `block`): the router reads H, the experts and the shared expert `x` (H; the release's FP8-rounded H, Hq; a latent
@@ -1217,6 +1243,7 @@ impl Op {
             Op::MtpIn { front: MtpFront::Streams { embed, hidden }, .. } => vec![embed, hidden],
             Op::MtpIn { front: MtpFront::Joined { eh, .. }, .. } => vec![eh],
             Op::MtpIn { front: MtpFront::Block { markov: (e, h), .. }, .. } => vec![e, h],
+            Op::MtpIn { front: MtpFront::Flash { pairs: Some(p), .. }, .. } => vec![p.hidden, p.before, p.after],
             Op::StreamsPre { mix: StreamsMix::Gated { down, up, inject }, .. } => vec![down, up, inject],
             Op::StreamsHead { mix: HeadMix::Gated { down, up }, .. } => vec![down, up],
             Op::NgramRows(x) => vec![x.table],
@@ -1484,6 +1511,8 @@ pub(crate) fn held_as_saved(d: &ModelDesc, k: usize, rows_of: &dyn Fn(&str) -> O
     !it.cols.is_multiple_of(16)
         || if padded { !it.rows.is_multiple_of(64) } else { it.members.iter().any(|m| rows_of(m).is_some_and(|r| r == 0 || !r.is_multiple_of(64))) }
         || d.layers.iter().flatten().any(|op| matches!(op, Op::NgramRows(x) if x.table == k))
+        // (a block draft model's tables of pairs, read by row)
+        || matches!(d.first, Op::MtpIn { front: MtpFront::Flash { pairs: Some(p), .. }, .. } if [p.before, p.after].contains(&k))
 }
 
 /// The small tensors whose operations take them released in FP8 with fp32 block scales (`Part::scales`): a latent attention's kv_b_proj and its indexer's
@@ -2378,6 +2407,8 @@ pub struct Dyn {
     kmoe: crate::moe::MoeKern,
     /// The residual rules' kernels, a block's mixing weights of the streams (fp32 [chunk, 24]) and the split mixing projection's partial sums (`residual::part_words`).
     kres: residual::KernRes,
+    /// A block draft model's kernels and its choices' room (src/dynamic/block.rs), where the engine drafts with one.
+    kblock: Option<block::BlockRun>,
     hcp: Buf,
     hc_part: Buf,
     /// The mixture-of-experts kind's: the pairs' rows of experts whose outputs are normed (int32 [chunk, 32]); where a block is hash-routed, the pass's tokens
@@ -3304,12 +3335,16 @@ impl Dyn {
             return err(format!("{} draft tokens a round: the chunk ({ch}) must hold them and the last token", rows_out - 1));
         }
         let mp = (o.ctx + o.chunk + 16).min(d.max_pos);
+        // (a block draft model's rotary tables after the model's: `block::shift_ropes`)
+        let flash = draft.as_ref().and_then(|x| block::front(&x.desc));
+        let drafters: &[Rope] = draft.as_ref().filter(|_| flash.is_some()).map_or(&[], |x| &x.desc.ropes);
         let ropes: Vec<(Buf, Buf)> = d
             .ropes
             .iter()
+            .chain(drafters)
             .enumerate()
             .map(|(k, r)| {
-                if let Some(own) = table(k, mp)? {
+                if let Some(own) = if k < d.ropes.len() { table(k, mp)? } else { None } {
                     return Ok(own);
                 }
                 let (c, s) = match (&r.scaled, &r.learned) {
@@ -3347,10 +3382,15 @@ impl Dyn {
                 head::norm_rows(&mut hd);
                 head::fits(&big.d, &hd)?;
                 head::shift_rings(&mut hd, big.d.rings.len())?;
+                if flash.is_some() {
+                    block::shift_ropes(&mut hd, big.d.ropes.len());
+                }
                 let mut want = hd.wanted(&Stage::whole(hd.layers.len()));
                 (want[hd.embed], want[hd.lm]) = (false, false);
                 let none: &Experts = &|_, _| Ok(Vec::new());
-                let p = load_part(x.dir, hd, layout, threads, ch, 1, Some(&want), x.experts.unwrap_or(none), &Placing::default(), &[], &dev)?;
+                // (a block draft model's logits: a row each of its guesses)
+                let out = flash.map_or(1, |(block, _, first, _)| block - first);
+                let p = load_part(x.dir, hd, layout, threads, ch, out, Some(&want), x.experts.unwrap_or(none), &Placing::default(), &[], &dev)?;
                 Some(Draft { p, k: x.k.min(VERIFY_ROWS - 1), pos: Buf::zeroed(8)?, head: Some(HeadState::default()) })
             }
             Some(x) => Some(Draft {
@@ -3712,6 +3752,7 @@ impl Dyn {
         let round = d.layers.iter().flatten().find_map(|op| if let Op::StreamsPre { round, .. } = *op { Some(round) } else { None });
         let hc_part = Buf::zeroed(round.map_or(Ok(1), |r| residual::part_words(r, ch, d.hidden))? * 4)?;
         let kres = residual::KernRes::load(&dev)?;
+        let kblock = draft.as_ref().map(|x| block::BlockRun::new(&dev, &x.p.d)).transpose()?.flatten();
         let moe_inv = Buf::zeroed(ch * 32 * 4)?;
         let moes = || d.layers.iter().flatten().filter_map(|op| if let Op::Moe(m) = op { Some(m) } else { None });
         let ngram = d.layers.iter().flatten().any(|op| matches!(op, Op::NgramRows(_)));
@@ -3873,6 +3914,7 @@ impl Dyn {
             kglm,
             kmoe,
             kres,
+            kblock,
             hcp,
             hc_part,
             moe_inv,
@@ -4624,6 +4666,16 @@ impl Dyn {
                 // (each token's embedding row, the model's X, as the head's streams)
                 self.kres.streams(s, self.big.slot(Slot::X), p.slot(Slot::S), nu, hid, p.d.streams())?;
                 self.mark("draft head: input")
+            }
+            Op::MtpIn { front: MtpFront::Flash { .. }, .. } => {
+                // (each token's embedding row, the model's X, as the drafter's residual)
+                copy_d2d_async(p.slot(Slot::X), self.big.slot(Slot::X), n * p.d.hidden * 2, s)?;
+                self.mark("draft head: input")
+            }
+            Op::BlockConv { conv, side, base, block, x, y } => {
+                let k = self.kblock.as_ref().ok_or_else(|| Error("a block draft model's convolution in an engine without its kernels".into()))?;
+                k.kern.conv(s, &conv, side, (p.slot(x), p.slot(Slot::Cp), p.small[base].ptr), p.slot(y), n, p.d.hidden, block)?;
+                self.mark("draft head: a convolution over the block")
             }
             Op::Tap { at, of } => {
                 let (x, ns) = if p.d.width(Slot::S) > 0 { (p.slot(Slot::S), p.d.streams()) } else { (p.slot(Slot::X), 1) };

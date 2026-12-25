@@ -1,0 +1,395 @@
+//! A block draft model of a checkpoint of its own (`runtime::drafter`, DFlash's and DFlash2's) on the executor: a draft head (src/dynamic/head.rs) whose blocks are
+//! plain attentions and gated MLPs on one residual, whose rows read each other, and whose context is the model's residual after some of its layers.
+//!
+//! `lower` makes its description for the model it drafts for: the embedding rows, the head and their arithmetic are that model's, its rings go after that
+//! model's and its rotary tables after that model's tables (`head::shift_rings`, `shift_ropes`). `taps` has the model leave the residual its context reads.
+//! `Dyn::flash_drafts` is one pass of the block and the choice of its tokens: each row's largest logit, or the best pair of a candidate and the token chosen
+//! before it (`kinds::PairPick`, kernels/block_draft.cu).
+
+use super::attn::AttnOp;
+use super::lower::{item, role, Shape};
+use super::{copy_d2h_async, Draft, Dyn, ModelDesc, MtpFront, NormW, Op, Pairs, Ring, Rope, Slot, SmallForm, SLOTS};
+use crate::dev::{Buf, Dev};
+use crate::ffi::{err, Error, Result};
+use crate::kern::block_draft::{conv_refused, pairs_refused, KernBlockDraft};
+use crate::kern::TOPK;
+use crate::runtime::describe::Source;
+use crate::runtime::drafter::Drafter;
+use crate::runtime::kinds::{Act, Body, Ffn, Mixer, Norm, NormKind, NormWeight, Residual, RopeScaling};
+
+/// The family's name in what the engine says.
+const WHAT: &str = "a block draft model";
+
+/// The description of the drafter `d` for the model `big` it drafts for (`runtime::drafter::Target` is its width, vocabulary and layers).
+///
+/// A layer is an attention block and an MLP block. Each block's normed input goes through its first convolution, then the block's body, then its output
+/// through its second, where the drafter has them (`kinds::BlockConv`): both sides' weights are one product of the normed input. The queries' product is
+/// apart from the keys' and values', which the context runs alone (`ModelDesc::context`).
+pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
+    let (form, h) = (d.form(), &d.head);
+    let flash = form.flash.as_ref().ok_or_else(|| Error(format!("{WHAT}: a drafter with none of DFlash's parts")))?;
+    if d.hidden != big.hidden || d.vocab > big.vocab || big.streams() > 1 {
+        return err(format!(
+            "{WHAT}: {} wide over {} tokens, for a model {} wide of {} tokens and {} residual streams, where it takes the model's width and one residual",
+            d.hidden,
+            d.vocab,
+            big.hidden,
+            big.vocab,
+            big.streams().max(1)
+        ));
+    }
+    let eps = h.final_norm.eps;
+    let plain = |n: &Norm| n.kind == NormKind::Rms && n.weight == NormWeight::Plain && n.eps == eps;
+    let shape = |n: &str| d.shapes.get(n).cloned();
+    let shape: Shape = &shape;
+    let one = |roles: &[(String, Source)], r: &str| -> Result<String> {
+        match role(roles, r) {
+            Some(Source::Tensor(n)) => Ok(n.clone()),
+            other => err(format!("{WHAT}: the role {r} is {other:?}, where one tensor is")),
+        }
+    };
+    let hidden = d.hidden;
+    let (mut mats, mut small, mut forms) = (Vec::new(), Vec::<String>::new(), Vec::new());
+    let mut mat = |members: Vec<String>, want: (usize, usize)| -> Result<usize> {
+        let it = item(members, shape)?;
+        if (it.rows, it.cols) != want {
+            return err(format!("{WHAT}: {} of {}x{}, where its layer multiplies by {}x{}", it.members.join(" + "), it.rows, it.cols, want.0, want.1));
+        }
+        mats.push(it);
+        Ok(mats.len() - 1)
+    };
+    let mut name = |n: String| -> usize {
+        small.push(n);
+        small.len() - 1
+    };
+    if let Some(why) = flash.conv.as_ref().and_then(|c| conv_refused(c, hidden)) {
+        return err(format!("{WHAT}: {why}"));
+    }
+    let targets = form.targets.len();
+    let main = mat(vec![one(&d.own, "main_proj")?], (hidden, targets * hidden))?;
+    let main_norm = name(one(&d.own, "main_norm")?);
+    let mut context = vec![
+        Op::Linear { w: main, x: Slot::Hid, y: Slot::X, name: "draft head: context" },
+        Op::RmsNorm { x: Slot::X, w: main_norm, y: Slot::H, weight: NormW::Plain, eps: h.norm_hidden.eps },
+    ];
+    let (mut rings, mut ropes, mut layers) = (Vec::new(), Vec::<Rope>::new(), Vec::new());
+    let (mut qw, mut kvw, mut proj, mut att, mut inter_w, mut cw) = (0, 0, 0, 0, 0, 0);
+    let scale = flash.embed_scale;
+    for (l, (pair, roles)) in h.blocks.chunks(2).zip(d.blocks.chunks(2)).enumerate() {
+        let ([ab, fb], [ar, fr]) = (pair, roles) else { return err(format!("{WHAT}: layer {l} is not an attention block and an MLP block")) };
+        let (Body::Mixer(Mixer::Attention(a)), Body::Ffn(Ffn::Mlp(mlp))) = (&ab.body, &fb.body) else {
+            return err(format!("{WHAT}: layer {l} is {:?} and {:?}, where an attention and an MLP are", ab.body, fb.body));
+        };
+        for b in [ab, fb] {
+            if !plain(&b.norm_in) || b.norm_out.is_some() || b.residual != Residual::Add {
+                return err(format!("{WHAT}: layer {l}'s block has the norms {:?} and {:?} and a residual of {:?}", b.norm_in, b.norm_out, b.residual));
+            }
+        }
+        if mlp.act != Act::Silu || !mlp.gated || mlp.bias || mlp.clamp.is_some() || mlp.scales.is_some() || mlp.norm.is_some() || a.gate.is_some() || a.k_eq_v {
+            return err(format!("{WHAT}: layer {l}'s attention of {a:?} or its MLP of {mlp:?}: a gated SiLU MLP and an attention with no gate are lowered"));
+        }
+        // (a layer's operations begin with the block's normed input: in Hq for the convolution to read, else in H, which the body's products read)
+        let conv = |ops: &mut Vec<Op>,
+                    norm: usize,
+                    roles: &[(String, Source)],
+                    mat: &mut dyn FnMut(Vec<String>, (usize, usize)) -> Result<usize>,
+                    name: &mut dyn FnMut(String) -> usize|
+         -> Result<Option<usize>> {
+            let y = if flash.conv.is_some() { Slot::Hq } else { Slot::H };
+            ops.push(Op::RmsNorm { x: Slot::X, w: norm, y, weight: NormW::Plain, eps });
+            let Some(c) = flash.conv else { return Ok(None) };
+            let w = mat(vec![one(roles, "conv_proj")?], (2 * c.taps * hidden / c.group, hidden))?;
+            let base = name(one(roles, "conv_base")?);
+            ops.push(Op::Linear { w, x: Slot::Hq, y: Slot::Cp, name: "draft head: the convolutions' weights" });
+            ops.push(Op::BlockConv { conv: c, side: 0, base, block: form.block, x: Slot::Hq, y: Slot::H });
+            Ok(Some(base))
+        };
+        // (the block's output through the second convolution, then onto the residual)
+        let add = |ops: &mut Vec<Op>, base: Option<usize>, y: Slot| match (flash.conv, base) {
+            (Some(c), Some(base)) => {
+                ops.push(Op::BlockConv { conv: c, side: 1, base, block: form.block, x: y, y: Slot::Xc });
+                ops.push(Op::Add { x: Slot::Xc });
+            }
+            _ => ops.push(Op::Add { x: y }),
+        };
+        cw = flash.conv.map_or(0, |c| 2 * c.taps * hidden / c.group);
+        let mut ops = Vec::with_capacity(20);
+        if l == 0 && scale != 1.0 {
+            // (the residual, the model's embedding row, times the factor: half of it added to itself, one rounding of the same fp32 value)
+            let factors = name(String::new());
+            forms.push((factors, SmallForm::Const(scale / 2.0, 2 * hidden)));
+            ops.push(Op::Blend { x: Slot::X, y: Slot::X, factors, width: hidden });
+        }
+        let n_in = name(one(ar, "norm_in")?);
+        let base = conv(&mut ops, n_in, ar, &mut mat, &mut name)?;
+        let (q, kv) = (a.heads * a.head_dim, a.kv_heads * (a.head_dim + a.v_head_dim));
+        let wq = mat(vec![one(ar, "q")?], (q, hidden))?;
+        let wkv = mat(vec![one(ar, "k")?, one(ar, "v")?], (kv, hidden))?;
+        let o = mat(vec![one(ar, "o")?], (hidden, a.heads * a.v_head_dim))?;
+        let table = match &a.rope {
+            None => None,
+            Some(r) if r.mrope.is_some() || r.freq_dim != r.dim || matches!(r.scaling, RopeScaling::DynamicNtk { .. } | RopeScaling::LongRope { .. }) => {
+                return err(format!("{WHAT}: layer {l}'s rope is {r:?}, where the tables are the plain rotary's or one scaled alike at every length"));
+            }
+            Some(r) => {
+                let scaled = (r.scaling != RopeScaling::None).then(|| crate::runtime::reference::rope::inv_freq(r));
+                let t = Rope { theta: r.theta, dim: r.dim, pairs: r.freqs, trig64: false, scaled, learned: None };
+                Some(ropes.iter().position(|x| (x.theta, x.dim, x.pairs) == (t.theta, t.dim, t.pairs) && x.scaled == t.scaled).unwrap_or_else(|| {
+                    ropes.push(t);
+                    ropes.len() - 1
+                }))
+            }
+        };
+        let qk = match (&a.q_norm, &a.k_norm) {
+            (None, None) => None,
+            (Some(x), Some(y)) if plain(x) && plain(y) => Some((name(one(ar, "q_norm")?), name(one(ar, "k_norm")?))),
+            other => return err(format!("{WHAT}: layer {l}'s queries and keys are normed by {other:?}")),
+        };
+        let mut attn = AttnOp::of(a, Slot::Proj, rings.len(), table, qk).map_err(|e| e.context(&format!("{WHAT}: layer {l}")))?;
+        if (attn.k_off, attn.stride) != (q, q + kv) {
+            return err(format!("{WHAT}: layer {l}'s attention reads its keys at {} of {}, where they follow {q} of queries", attn.k_off, attn.stride));
+        }
+        attn.in_order = flash.causal.contains(&l);
+        rings.push(Ring::kv(a.head_dim, a.kv_heads, a.window.unwrap_or(0)));
+        let keys = [
+            Op::Linear { w: wkv, x: Slot::H, y: Slot::Kv, name: "attention: k and v product" },
+            Op::Rows { x: Slot::Kv, from: kv, y: Slot::Proj, to: q + kv, at: q, width: kv },
+        ];
+        context.extend(keys.clone());
+        context.push(Op::Attn(AttnOp { keys_alone: true, ..attn.clone() }));
+        ops.push(Op::Linear { w: wq, x: Slot::H, y: Slot::Qr, name: "attention: q product" });
+        ops.push(Op::Rows { x: Slot::Qr, from: q, y: Slot::Proj, to: q + kv, at: 0, width: q });
+        ops.extend(keys);
+        ops.push(Op::Attn(attn));
+        ops.push(Op::Linear { w: o, x: Slot::Att, y: Slot::O, name: "attention: o product" });
+        add(&mut ops, base, Slot::O);
+        let n_post = name(one(fr, "norm_in")?);
+        let base = conv(&mut ops, n_post, fr, &mut mat, &mut name)?;
+        let up = shape(&one(fr, "up")?).map_or(0, |s| s[0]);
+        let gate_up = mat(vec![one(fr, "gate")?, one(fr, "up")?], (2 * up, hidden))?;
+        let down = mat(vec![one(fr, "down")?], (hidden, up))?;
+        ops.extend([Op::GateUpSilu { w: gate_up, inter: up }, Op::Linear { w: down, x: Slot::M, y: Slot::D, name: "MLP: down product" }]);
+        add(&mut ops, base, Slot::D);
+        layers.push(ops);
+        (qw, kvw, proj, att, inter_w) = (qw.max(q), kvw.max(kv), proj.max(q + kv), att.max(a.heads * a.v_head_dim), inter_w.max(up));
+    }
+    let final_norm = name(one(&d.own, "final_norm")?);
+    let last = layers.last_mut().ok_or_else(|| Error(format!("{WHAT}: no layers")))?;
+    last.push(Op::RmsNorm { x: Slot::X, w: final_norm, y: Slot::H, weight: NormW::Plain, eps });
+    let pairs = match flash.pairs {
+        None => None,
+        Some(pick) => {
+            if let Some(why) = pairs_refused(&pick) {
+                return err(format!("{WHAT}: {why}"));
+            }
+            Some(Pairs {
+                pick,
+                vocab: d.vocab,
+                hidden: mat(vec![one(&d.own, "pair_hidden")?], (pick.rank, hidden))?,
+                before: mat(vec![one(&d.own, "pair_before")?], (d.vocab, pick.rank))?,
+                after: mat(vec![one(&d.own, "pair_after")?], (d.vocab, pick.rank))?,
+            })
+        }
+    };
+    let conv_w = if flash.conv.is_some() { hidden } else { 0 };
+    let mut widths = [0usize; SLOTS];
+    for (s, w) in [
+        (Slot::Hid, targets * hidden),
+        (Slot::X, hidden),
+        (Slot::H, hidden),
+        (Slot::Hq, conv_w),
+        (Slot::Cp, cw),
+        (Slot::Xc, conv_w),
+        (Slot::Qr, qw),
+        (Slot::Kv, kvw),
+        (Slot::Proj, proj),
+        (Slot::Qo, qw),
+        (Slot::Att, att),
+        (Slot::O, hidden),
+        (Slot::Gu, 2 * inter_w),
+        (Slot::M, inter_w),
+        (Slot::D, hidden),
+        (Slot::Hlast, hidden),
+        (Slot::In, pairs.map_or(0, |p| p.pick.rank)),
+    ] {
+        widths[s as usize] = w;
+    }
+    // (the model's embedding and head are named past the drafter's own matrices: it holds neither, and its passes read the model's)
+    let ends = mats.len();
+    // (the entries no guess may be: the model's own, or those past a drafter's smaller vocabulary, which hold them)
+    let masked = match (big.masked, d.vocab < big.vocab) {
+        (m, false) => m,
+        (None, true) => Some((d.vocab as u32, big.vocab as u32)),
+        (Some((from, to)), true) if from as usize >= d.vocab && to as usize == big.vocab => Some((d.vocab as u32, to)),
+        (Some(m), true) => return err(format!("{WHAT}: a vocabulary of {} beside entries {m:?} the model never writes: two ranges of them", d.vocab)),
+    };
+    Ok(ModelDesc {
+        family: WHAT,
+        hidden,
+        vocab: big.vocab,
+        eps,
+        max_pos: big.max_pos,
+        widths,
+        mats,
+        small,
+        forms,
+        ropes,
+        rings,
+        first: Op::MtpIn {
+            norm_embed: main_norm,
+            norm_hidden: main_norm,
+            front: MtpFront::Flash { block: form.block, noise: form.noise, fill: flash.fill, pairs },
+        },
+        layers,
+        states: Vec::new(),
+        final_norm: None,
+        decoded: false,
+        few_rows_as_before: false,
+        embed: ends,
+        lm: ends,
+        softcap: flash.logit_cap.unwrap_or(0.0),
+        eos: Vec::new(),
+        post: None,
+        v4: None,
+        hc: (0.0, 0),
+        logit_mult: if flash.logit_scale == 1.0 { 0.0 } else { flash.logit_scale },
+        host: Vec::new(),
+        context,
+        stored: Default::default(),
+        correction: None,
+        logit_chan: None,
+        masked,
+    })
+}
+
+/// The model `d`'s taps for a block drafter of its own checkpoint: the residual after each of the layers `targets`, the k-th in its place of Blk
+/// (`Op::Tap`). A layer whose last operation leaves its output to be added by the next layer's first, or a model whose passes use Blk, is refused.
+pub fn taps(d: &mut ModelDesc, targets: &[usize]) -> Result<()> {
+    let (family, of, layers) = (d.family, targets.len(), d.layers.len());
+    if d.width(Slot::Blk) > 0 || d.width(Slot::S) > 0 {
+        return err(format!("{family}: its layers keep other rows where {WHAT}'s context is read from"));
+    }
+    if targets.contains(&(layers.wrapping_sub(1))) {
+        // (the last layer's output is on the residual once the final norm is an operation of the layer's rows)
+        super::head::norm_rows(d);
+    }
+    for (at, &l) in targets.iter().enumerate() {
+        let ops = d.layers.get_mut(l).ok_or_else(|| Error(format!("{family}: {WHAT} reads its layer {l}, and it has {layers}")))?;
+        let adds = |op: &Op| matches!(op, Op::NormAdd { .. } | Op::AddNorm { .. } | Op::Add { .. } | Op::GatedResidual { .. });
+        let whole = match &ops[..] {
+            [.., Op::Tap { .. }] => true,
+            [.., a, Op::RmsNorm { x: Slot::X, y: Slot::H, .. }] => adds(a),
+            [.., a] => adds(a),
+            [] => false,
+        };
+        if !whole {
+            return err(format!("{family}: layer {l}'s last operation leaves its output off the residual, which {WHAT} reads after it"));
+        }
+        ops.push(Op::Tap { at, of });
+    }
+    d.widths[Slot::Blk as usize] = of * d.hidden;
+    Ok(())
+}
+
+/// The rotary tables `d`'s operations name moved `by` places: a drafter's tables after the model's.
+pub(super) fn shift_ropes(d: &mut ModelDesc, by: usize) {
+    for op in d.layers.iter_mut().flatten().chain(d.context.iter_mut()) {
+        if let Op::Attn(AttnOp { rope: Some(r), .. }) = op {
+            r.table += by;
+        }
+    }
+}
+
+/// The front of a block drafter's description (`lower`), or None: its block, the token its open places hold, the first row that guesses, its pairs.
+pub(super) fn front(h: &ModelDesc) -> Option<(usize, u32, usize, Option<Pairs>)> {
+    match h.first {
+        Op::MtpIn { front: MtpFront::Flash { block, noise, fill, pairs }, .. } => Some((block, noise, fill as usize, pairs)),
+        _ => None,
+    }
+}
+
+/// A block drafter's kernels, and the room its choice among pairs takes: each guessing row's `TOPK` largest logits and their tokens, and its candidates' scores.
+pub(super) struct BlockRun {
+    pub kern: KernBlockDraft,
+    cand: Buf,
+    val: Buf,
+    scores: Buf,
+}
+
+impl BlockRun {
+    /// For the drafter `h`; None for a head of another form.
+    pub(super) fn new(dev: &Dev, h: &ModelDesc) -> Result<Option<BlockRun>> {
+        let Some((block, _, first, pairs)) = front(h) else { return Ok(None) };
+        let (rows, top) = (block - first, pairs.map_or(0, |p| p.pick.top));
+        let room = |n: usize| Buf::zeroed(4 * (if pairs.is_some() { rows * n } else { 0 }).max(1));
+        Ok(Some(BlockRun { kern: KernBlockDraft::load(dev)?, cand: room(TOPK)?, val: room(TOPK)?, scores: room(top)? }))
+    }
+}
+
+/// What a check reads of a block's guesses: each row's logits, and the candidates and scores of each choice among pairs (none where the largest logit is it).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Seen {
+    pub logits: Vec<Vec<f32>>,
+    pub scores: Vec<Vec<(u32, f32)>>,
+}
+
+impl Dyn {
+    /// The first `k` guesses of the block drafter `dr` after `last`, the token after the cache's `self.n`: one pass of the block, its rows reading the context
+    /// before them and each other (`Dyn::both`; a causal layer's in order), then its tokens' choice. With `seen`, what a check reads of them.
+    pub(super) fn flash_drafts(&self, dr: &Draft, last: u32, k: usize, seen: Option<&mut Seen>) -> Result<Vec<u32>> {
+        let (block, noise, first, pairs) = front(&dr.p.d).ok_or_else(|| Error("a block's guesses of a head of another form".into()))?;
+        let (n0, s, vocab, rows) = (self.n, self.dev.stream, dr.p.d.vocab, block - first);
+        let k = k.min(rows);
+        if 2 * block > self.chunk {
+            return err(format!("{WHAT}: a block of {block} tokens, where a pass holds {} rows: twice the block at least", self.chunk));
+        }
+        let toks: Vec<u32> = std::iter::once(last).chain(std::iter::repeat_n(noise, block - 1)).collect();
+        // (each row's position, then each row's last key: the block's end)
+        let at: Vec<i32> = (n0..n0 + block).chain(std::iter::repeat_n(n0 + block - 1, block)).map(|x| x as i32).collect();
+        self.dev.sync()?;
+        self.pos.write(0, &at)?;
+        self.start.set(n0);
+        let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
+        // SAFETY: live buffers of the engine, sized for a chunk, which holds the block twice; the drafter's slots are its own; the stream is synchronized below.
+        unsafe {
+            self.embed(&toks)?;
+            self.both.set(true);
+            let r = self.forward(&dr.p, block, (self.pos.ptr, self.pos.ptr + 4 * block as u64), rows);
+            self.both.set(false);
+            r?;
+            if let Some(p) = pairs {
+                let (Some(super::Mat::Dense(before, ..)), Some(super::Mat::Dense(after, ..))) = (dr.p.mats.get(p.before), dr.p.mats.get(p.after)) else {
+                    return err(format!("{WHAT}: its tables of pairs are not held as they are"));
+                };
+                self.kern.topk_rows(s, dr.p.logits.at(0, rows)?, vocab as i32, rows as u32, kb.cand.ptr, kb.val.ptr)?;
+                self.lin(&dr.p.mats[p.hidden], dr.p.slot(Slot::H) + (first * dr.p.d.hidden * 2) as u64, rows, dr.p.slot(Slot::In))?;
+                let (cand, tables) = ((kb.cand.ptr, kb.val.ptr), (before.ptr, after.ptr, p.vocab));
+                kb.kern.pairs(s, &p.pick, cand, dr.p.slot(Slot::In), tables, last, rows, (dr.p.tok.ptr, kb.scores.ptr))?;
+            }
+            copy_d2h_async(self.host.ptr, dr.p.tok.ptr, 4 * rows, s)?;
+        }
+        self.mark("draft head: the block's tokens")?;
+        self.gap_end()?;
+        self.dev.sync()?;
+        // SAFETY: the pinned host buffer holds the block's tokens just copied (synchronized).
+        let out: Vec<u32> = unsafe { std::slice::from_raw_parts(self.host.ptr as *const i32, rows) }.iter().map(|&t| t as u32).collect();
+        if let Some(t) = out.iter().find(|&&t| t as usize >= vocab) {
+            return err(format!("{WHAT}: a guess of token {t}, past the vocabulary of {vocab}"));
+        }
+        if let Some(seen) = seen {
+            for j in 0..rows {
+                let mut w = vec![0f32; vocab];
+                dr.p.logits.read(j, &mut w)?;
+                seen.logits.push(w);
+            }
+            if let Some(p) = pairs {
+                let (mut cand, mut scores) = (vec![0i32; rows * TOPK], vec![0f32; rows * p.pick.top]);
+                kb.cand.read(0, &mut cand)?;
+                kb.scores.read(0, &mut scores)?;
+                let row = |j: usize| cand[j * TOPK..].iter().map(|&c| c as u32).zip(scores[j * p.pick.top..][..p.pick.top].iter().copied()).collect();
+                seen.scores = (0..rows).map(row).collect();
+            }
+        }
+        Ok(out[..k].to_vec())
+    }
+}
