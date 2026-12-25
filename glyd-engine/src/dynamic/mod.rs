@@ -2316,7 +2316,7 @@ pub struct Dyn {
     pub host_sampling: bool,
     /// A decode row's attention parts (attn::SPLITS a row and query head).
     part: Buf,
-    /// Nemotron-H's chunked scan's buffers (its loader's), and the mixture-of-experts layers' scratch.
+    /// The Mamba-2 chunked scan's buffers where it runs in five launches (None: in one, which has none, or no such layer), and the mixture-of-experts layers' scratch.
     pub(crate) ssd: Option<SsdWs>,
     /// The gated delta rule's scratch for a prompt's rows.
     gdn: Option<GdnWs>,
@@ -3781,10 +3781,11 @@ impl Dyn {
             }
             _ => None,
         };
-        // (the Mamba-2 scan's chunked workspace, for its most heads and groups)
+        // (the Mamba-2 scan's chunked workspace, for its most heads and groups, where it runs in five launches)
         let ssd = ops()
             .filter_map(|op| if let Op::MambaScan { nh, ng, .. } = *op { Some((nh, ng)) } else { None })
             .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+            .filter(|_| !crate::kern::mamba2::one_launch(&dev))
             .map(|(nh, ng)| SsdWs::sized(nh, ng, ch))
             .transpose()?;
         // (the gated delta rule's two passes over a prompt, where this GPU takes them: their scratch, likewise)
@@ -4753,6 +4754,9 @@ impl Dyn {
                 let (dtb, al, dd) = (p.small[dt_bias].ptr, p.small[a_log].ptr, p.small[d].ptr);
                 let (core, xc) = (p.slot(Slot::Core) + self.rows_before(nh * crate::kern::MAMBA2_HEAD), p.slot(Slot::Xc) + self.rows_before(cd));
                 match &self.ssd {
+                    None if self.chunked && n > 1 => {
+                        self.kmamba.scan(s, xc, cd as i32, dtr, row as i32, dtb, al, dd, st, core, n as i32, nh as i32, ng as i32, 0.0)?
+                    }
                     Some(ws) if self.chunked && n > 1 => {
                         self.kmamba.ssd(s, ws, xc, cd as i32, dtr, row as i32, dtb, al, dd, st, core, n as i32, nh as i32, ng as i32, 0.0)?
                     }
