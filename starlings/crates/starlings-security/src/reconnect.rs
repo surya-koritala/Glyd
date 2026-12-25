@@ -98,6 +98,7 @@ pub(crate) fn client(
         deadline,
         handshake_bytes: None,
         stage: None,
+        first: None,
     };
     socket.write_all(&[MARKER])?;
     let mut nonce = [0; 32];

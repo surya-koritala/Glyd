@@ -285,9 +285,11 @@ that step's header: its sequence, phase, position and rows, and the plan's width
 boundary's words a row, below), type (bf16) and route (the stage before it to this one), all checked
 before anything is allocated. At most `prefill + max_output - 1` steps are taken, none past
 the context. The answer's end is the stage before closing its connection where a decode
-step would begin; a wait for data is at most 60 s (the stage before may have other requests'
-passes to run), and ends at once where that stage is gone or its grant is no longer renewed.
-Anything else fails the request.
+step would begin. A wait for data is at most 60 s (the stage before may have other requests'
+passes to run), and data that has begun has 10 s in all. The wait ends at once where that stage
+closes its connection. Where it falls silent instead (its process stopped, a cable pulled), the
+coordinator gives up on it two seconds after its last record, and the wait ends with its grant, at
+most two seconds after that. Anything else fails the request.
 
 ## The boundary between stages
 
@@ -314,7 +316,9 @@ is refused by the engine itself, in its words.
    every stage and claims the slot there; a stage answers once the request that had it before has
    unwound, so a client that leaves gives its place back as soon as the step it was in has ended.
    Then the first stage counts: it tokenizes the system/user/assistant conversation with the model's
-   chat template (the engine's `tokenize`, `chat: true`).
+   chat template (the engine's `tokenize`, `chat: true`). A stage that is claimed hears `Wait` from
+   the coordinator at least every two seconds until its next command, for 100 s at most; one that
+   hears nothing for two seconds gives the place back.
 3. Per request the coordinator writes a plan (its epoch, a new ID and times), one
    lease and one session per stage, and a `StageIssuer` for the live client
    (`stage_issuer_for`: the same plan/token/permission checks as `stage_issuer`).
@@ -410,7 +414,7 @@ at its lease end (or on a daemon stop) and cancels its grants; data waits end wi
 A chunk still running gets the engine's `cancel`: it finishes, its output is withdrawn,
 and the stage stays warm. Only a step still blocked after max(3 s, 4 x the longest chunk
 so far) is ended by killing the engine's process group, which closes its pipes. A
-watchdog also kills the engine 75 s into any request.
+watchdog also kills the engine 75 s into any one call.
 A killed or ambiguous engine leaves the stage `failed`: it stops advertising and takes
 no more requests until the daemon restarts; the daemon still stops on request.
 

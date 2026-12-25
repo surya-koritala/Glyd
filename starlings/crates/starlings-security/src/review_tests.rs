@@ -97,6 +97,46 @@ fn expired_coordinator_recovers_locally_but_expired_peer_tls_is_refused() {
     assert_eq!(std::fs::read(path.join("authority.json")).unwrap(), ca);
 }
 
+/// The rows and a certificate's dates are kept decoded between checks (#200), and what they decide is
+/// decided at each: a kept certificate is refused once its time is over, though no row changed, and
+/// what another connection commits holds from the next check on.
+#[test]
+fn a_kept_certificate_ends_at_its_time_and_a_revocation_holds_at_once() {
+    let (_temp, path, mut authority, files) = setup();
+    let mut worker = enrolled(&mut authority, &files, Role::Worker, "worker").member;
+    let other = rusqlite::Connection::open(path.join("enrollment.sqlite")).unwrap();
+    let store = |member: &crate::enrollment::Member| {
+        let sql = "UPDATE members SET record=?2 WHERE node=?1";
+        let record = serde_json::to_vec(member).unwrap();
+        let changed = other.execute(sql, (member.node.to_string(), record));
+        assert_eq!(changed.unwrap(), 1);
+    };
+    let mut params = certificate_params(&worker).unwrap();
+    params.not_after = time::OffsetDateTime::now_utc() + time::Duration::seconds(3);
+    let key = rcgen::KeyPair::generate().unwrap();
+    worker.certificate = (params.signed_by(&key, &authority.issuer).unwrap().der()).to_vec();
+    store(&worker);
+    let kept = || {
+        let state = authority.access.lock().unwrap();
+        (state.credential(&worker), state.kept_dates())
+    };
+    assert_eq!(kept(), (Ok(()), 1));
+    let started = Instant::now();
+    while kept().0.is_ok() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(kept(), (Err(Error::Expired), 1));
+    assert!(started.elapsed() > std::time::Duration::from_secs(1));
+
+    let me = authority.identity.member.clone();
+    let check = || authority.access.lock().unwrap().credential(&me);
+    assert_eq!((check(), check()), (Ok(()), Ok(())));
+    let revoke = "INSERT INTO revoked VALUES (?1)";
+    other.execute(revoke, [me.node.to_string()]).unwrap();
+    assert_eq!(check(), Err(Error::Denied));
+}
+
 #[test]
 fn drain_refuses_library_enrollment_and_invites() {
     let (_temp, _, mut authority, files) = setup();

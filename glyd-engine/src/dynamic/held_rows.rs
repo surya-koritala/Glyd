@@ -58,10 +58,11 @@ pub(super) fn a_step(guesses: bool) -> usize {
 }
 
 /// The bytes of the notes a server of `users` sequences of `d` keeps, for its plan, where it guesses ahead (`guessed`) and those tokens ride in its steps the notes of theirs among them: none where
-/// an operation of `d` takes none (`notes`), or where its steps are of one sequence.
+/// an operation of `d` takes none (`notes`), or where its steps are of one sequence, unless guesses ride there beside held rows alone (`held_alone`).
 pub(crate) fn planned(d: &ModelDesc, users: usize, guessed: bool) -> Option<u64> {
-    let n = notes(d).ok().filter(|_| users > 1)?;
-    Some(Held::bytes(&n, Held::ring(a_step(guessed && super::rides(d)))) as u64 * users as u64)
+    let guesses = guessed && super::rides(d);
+    let n = notes(d).ok().filter(|_| users > 1 || guesses && super::held_alone(d))?;
+    Some(Held::bytes(&n, Held::ring(a_step(guesses))) as u64 * users as u64)
 }
 
 /// Whether `notes` bytes, every sequence's, have room in the `budget` of the pools they are taken from, of which every sequence's whole context takes `whole`. They take what the conversations can never
@@ -108,16 +109,19 @@ pub(crate) struct Done {
     pub back: [u64; BACK + 1],
     pub refused: u64,
     pub turned: u64,
+    /// The refused guesses by their places in 16 tokens: the last of a few that one compressed entry stands for wrote that entry, which the row that takes its place writes again.
+    pub refused_at: [u64; 16],
 }
 
-/// A development build's planted mistakes (GLYD_ENGINE_HELD=drop, refused), which the checks have to see: the oldest held row left out, or the row of a guessed token that was not kept left among
-/// the held ones.
+/// A development build's planted mistakes (GLYD_ENGINE_HELD=drop, refused, input:STATE), which the checks have to see: the oldest held row left out, the row of a guessed token that was not kept
+/// left among the held ones, or, in the one state named, a row's note of such a token left in the place of the last kept one's.
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Plant {
     #[default]
     None,
     Drop,
     Refused,
+    Input(usize),
 }
 
 /// The rings of the sequences' held rows.
@@ -128,6 +132,8 @@ pub(super) struct Held {
     rings: Option<Buf>,
     each: usize,
     at: Vec<usize>,
+    /// The bytes of a row's note for each state.
+    noted: Vec<usize>,
     /// The rows of a ring; 0: this engine's states are written at every step.
     rows: usize,
     /// The most tokens guessed to follow the sequences' own that ride in a step of theirs; 0: none.
@@ -160,6 +166,7 @@ impl Held {
             rings,
             each,
             at,
+            noted: notes.to_vec(),
             rows,
             guesses,
             seqs: vec![Seq::default(); slots],
@@ -168,7 +175,8 @@ impl Held {
             plant: match crate::tune!("GLYD_ENGINE_HELD").as_deref() {
                 Some("drop") => Plant::Drop,
                 Some("refused") => Plant::Refused,
-                _ => Plant::None,
+                Some(v) => v.strip_prefix("input:").and_then(|s| s.parse().ok()).filter(|&s| s < notes.len()).map_or(Plant::None, Plant::Input),
+                None => Plant::None,
             },
         })
     }
@@ -226,8 +234,19 @@ impl Held {
         if reached && to < n {
             self.seqs[slot].refused = true;
             self.done.refused += (n - to) as u64;
+            (to..n).for_each(|at| self.done.refused_at[at % 16] += 1);
         }
         reached
+    }
+
+    /// The planted mistake of one state (`Plant::Input`): of the sequence in `slot`, of whose `n` tokens the first `to` are kept, where the note of the first refused one is, where that of the last
+    /// kept one, if it is held yet, and their bytes.
+    pub fn misplaced(&self, slot: usize, n: usize, to: usize) -> Option<(u64, u64, usize)> {
+        let (Plant::Input(state), Some(rings), Some(seq)) = (self.plant, &self.rings, self.seqs.get(slot)) else { return None };
+        let held = to < n && to > seq.written.unwrap_or(n);
+        let (ring, bytes) = (rings.ptr + (slot * self.each + self.at[state]) as u64, self.noted[state]);
+        let note = |token: usize| ring + (token % self.rows * bytes) as u64;
+        held.then(|| (note(to), note(to - 1), bytes))
     }
 
     /// The sequence in `slot` is cut back to its first `to` tokens, which it `reaches`.

@@ -589,8 +589,10 @@ impl<R: Read, W: Write> Worker<R, W> {
     }
 
     /// An I/O/protocol failure permanently closes this mapping. Never retransmit an ambiguous step.
+    /// Asked between calls, a reply that nobody read is one too: the call it answers ended in the
+    /// middle, and the next one must not take it for its own.
     pub fn is_ambiguous(&self) -> bool {
-        self.broken
+        self.broken || !self.pending.is_empty()
     }
 
     fn idle(&self) -> Result<()> {
@@ -2234,7 +2236,9 @@ mod tests {
                 row("s1", &calls[1]),
                 row("s2", &calls[2]),
             ];
+            assert!(!w.is_ambiguous());
             assert_eq!(w.run_step(&rows), Ok(vec![true; 3]));
+            assert!(w.is_ambiguous(), "its reply is still to be read");
             let sent = String::from_utf8_lossy(&w.writer).into_owned();
             assert_eq!(sent.matches(r#""op":"run_step""#).count(), 1, "{sent}");
             let Ok(Event::Step(out)) = w.receive() else {
