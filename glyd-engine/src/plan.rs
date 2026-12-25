@@ -2991,9 +2991,13 @@ impl LoadPlan {
             Head::Held(h) => {
                 s += &format!("; its {} ({})", self.drafter(), gb(h.bytes));
                 if h.places > 0 {
-                    let (what, room) =
-                        if h.place > 0 { ("places", format!("{} of the cache", gb(h.places as u64 * h.place))) } else { ("room", "in the notes".to_string()) };
-                    s += &format!(", with {what} for up to {} guesses a step ({room})", h.places);
+                    // (a model without recurrent states takes nothing for them: neither places nor notes)
+                    let (what, room) = match (h.place, self.notes) {
+                        (0, 0) => ("room", String::new()),
+                        (0, _) => ("room", " (in the notes)".to_string()),
+                        (place, _) => ("places", format!(" ({} of the cache)", gb(h.places as u64 * place))),
+                    };
+                    s += &format!(", with {what} for up to {} guesses a step{room}", h.places);
                 }
                 if let Some(ctx) = h.instead_of {
                     s += &format!(
