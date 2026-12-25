@@ -245,7 +245,7 @@ fn a_plan_never_promises_more_tokens_than_its_pool_holds() {
         let covers = vec![16; groups.len()];
         let most: Vec<usize> = keep.iter().map(|&k| p.users * crate::dynamic::seq_blocks(k, p.context, 16)).collect();
         let tables = (p.users * groups.len() * p.context.div_ceil(16) * 4) as u64;
-        let budget = p.kv.saturating_sub(once) as usize;
+        let budget = p.kv.saturating_sub(once);
         let least: Vec<usize> = keep.iter().map(|&k| crate::dynamic::seq_blocks(k, p.context, 16)).collect();
         let blocks = crate::dynamic::pool_blocks(budget, &per, &covers, &keep, &most, &least);
         tables <= reserve_of(0) - (512 << 20)
@@ -836,7 +836,9 @@ fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
     for users in ["1", "4", "16"] {
         let (g, p) = (load(&alone, "h100", &["--users", users]), load(&alone, "h100", &["--users", users, "--no-draft"]));
         assert_eq!((&g.head, g.guesses, p.guesses, g.work - p.work), (&Head::None, room, 0, room), "{users} users");
-        assert_eq!((g.users, g.context, g.kv), (p.users, p.context, p.kv), "{users} users: the card has the room beside them");
+        // (without guesses in the steps several users have notes beside their states, which take room of their own)
+        assert_eq!((g.users, g.context, g.kv), (p.users, p.context, p.kv - p.notes), "{users} users: the card has the room beside them");
+        assert_eq!((g.notes, p.notes > 0), (0, users != "1"), "{users} users");
         with.push(g.work);
         // (its own draft head follows the sequences: a guess not kept is left with the place its states are in, so the plan has places and no room for a round. Never both)
         let (h, p) = (load(&wren, "h100", &["--users", users]), load(&wren, "h100", &["--users", users, "--no-draft"]));

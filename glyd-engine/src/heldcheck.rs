@@ -2,6 +2,7 @@
 //! model (qwen35, qwen35moe, qwen4x: its n-gram table on the GPU or the host by GLYD_TABLES). Against a second engine whose states are written at every step (a development build's GLYD_ENGINE_HELD=0), tokens and the logits they were chosen at, bit for bit:
 //!   - replies of mixed lengths at 1, 2, 4, 8 and 16 users, launched ahead and not, twice as many requests as users and one more (each slot is used again after a sequence that ended with rows
 //!     held);
+//!   - the same at 16 users in the bytes of a plan: every sequence's whole context alone, where the states are written at every step, and with the notes' room beside it, where they are not;
 //!   - the same with every sequence sent back in the middle and run again from its tokens, and on pools too small for all of them, those sent back swapped to the host;
 //!   - a conversation's next turn after a reply that a stop token ended, and after one whose client went (as at a stop string), each with a step on its way past the reply's end: the turn goes on
 //!     from the reply's end, however many rows are held there, and its reply is the one the same steps give on the second engine, with all that ran in them; where a row's bits do not turn on that (no experts, or
@@ -27,6 +28,8 @@ const USERS: usize = 16;
 const EVERY: usize = 32;
 /// The blocks of a group of pools too small for eight of the requests at once (a development build's GLYD_ENGINE_PAGES).
 const SMALL: &str = "24";
+/// The context of the engines in a plan's bytes: no more than the replies need, so that the notes would take more than their part of its room.
+const CONTEXT: usize = 256;
 /// The most conversations the next turns are asked of.
 const TURNS: usize = 42;
 
@@ -400,6 +403,32 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
             );
         }
     }
+    // (in a plan's bytes: every sequence's whole context and no more, of which the notes would take more than their part, so that the states are written at every step; and the notes' room beside those,
+    // as a plan has it on a GPU with more memory than the conversations can fill. The same replies, and the rings as many bytes as the plan counted)
+    let planned = |noted: bool| -> Result<(Dyn, u64)> {
+        std::env::set_var("GLYD_ENGINE_HELD", now);
+        let mut e = random_dyn_at(case, level, level_layout(level)?, "heldcheck", Some(CONTEXT))?;
+        e.ask_state_every(EVERY);
+        let (kv, notes) = e.whole_contexts(USERS);
+        e.take_plan(USERS, kv + if noted { notes } else { 0 });
+        step(&mut e)?;
+        Ok((e, notes))
+    };
+    let ((mut full, notes), (mut roomy, _)) = (planned(false)?, planned(true)?);
+    let want = replies(&mut full, USERS, ahead, Back::No)?.0;
+    let got = replies(&mut roomy, USERS, ahead, Back::No)?.0;
+    let ((again, _), n) = (since(&roomy, &HeldDone::default()), differ(&want, &got));
+    let (off, on) = (full.notes_held() == 0, roomy.notes_held() == notes && notes > 0);
+    say(
+        off && on && n == 0 && again > 0,
+        format!(
+            "{} replies at {USERS} users in a plan's bytes: with none for the notes {}, with {notes} for them {} held in rings; {n} differ; {again} rows run again",
+            want.len(),
+            full.holds().1,
+            roomy.notes_held()
+        ),
+    );
+    drop((full, roomy));
     let (mut today_small, mut held_small) = (engine("0", true)?, engine(now, true)?);
     for (back, how) in [(Back::Swapped(true), "swapped to the host"), (Back::Again, "run again from their tokens")] {
         let (today, held) = if back == Back::Again { (&mut today, &mut held) } else { (&mut today_small, &mut held_small) };
