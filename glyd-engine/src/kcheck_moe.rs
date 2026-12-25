@@ -667,38 +667,59 @@ fn beside_check(dev: &Dev, lib: &Lib, layer: &MoeLayer, sc: &MoeScratch, c: &Cas
     Ok(())
 }
 
-/// A row layout's second product with a pair shared by 1, 2, 4 and 8 blocks (`moe_rows::share_for`, which picks by the GPU and the pairs: no one GPU's calls reach every count): the same bits. A development
-/// build's check: another does not read the setting that asks for a count.
+/// What a setting of a development build picks among forms that have to give the same bits: a row layout's second product with a pair shared by 1, 2, 4 and 8 blocks (`moe_rows::share_for`), and the step
+/// products with 16, 32 and 64 pairs a group (`fold::moe`). The engine picks by the GPU and the call, and no one GPU's calls reach every form. Another build does not read the settings, and checks nothing here.
+/// The groups are held on two draws of the tokens: one that spreads them over the experts, and one that sends most of them to the same few, where an expert has several groups and the last of them is a part.
 #[allow(clippy::too_many_arguments)]
-fn share_check(dev: &Dev, lib: &Lib, layer: &MoeLayer, sc: &MoeScratch, c: &Case, f: &Fmt, t: usize, r: &mut Rng, tally: &mut Tally) -> Result<()> {
-    const VAR: &str = "GLYD_ENGINE_SPARSE_SHARE";
-    if std::env::var_os(VAR).is_some() || crate::tune!("GLYD_ENGINE_SPARSE_SHARE").is_some() {
-        return Ok(());
-    }
+fn forms_check(dev: &Dev, lib: &Lib, layer: &MoeLayer, sc: &MoeScratch, c: &Case, f: &Fmt, t: usize, r: &mut Rng, tally: &mut Tally) -> Result<()> {
+    const SHARE: &str = "GLYD_ENGINE_SPARSE_SHARE";
+    const TILES: &str = "GLYD_ENGINE_MOE_TILES";
     let (hr, hid, s) = (layer.cfg.router_hidden, layer.cfg.hidden, dev.stream);
-    let xr = r.uni(t * hr, -2.0, 2.0);
-    let xe = if hr == hid { xr.clone() } else { r.uni(t * hid, -2.0, 2.0) };
-    let (xr_b, xe_b, y) = (up_bf(&xr)?, up_bf(&xe)?, Buf::zeroed(t * hid * 2)?);
-    let mut outs: Vec<Vec<u16>> = Vec::new();
-    for n in ["1", "2", "4", "8"] {
-        std::env::set_var(VAR, n);
-        let asked = crate::tune!("GLYD_ENGINE_SPARSE_SHARE").is_some();
-        // SAFETY: the layer's buffers and these, of the sizes its calls read and write.
-        let done = unsafe { layer.route(sc, s, xr_b.ptr, hr, t).and_then(|()| layer.experts(lib, sc, s, xe_b.ptr, t, y.ptr)) }.and_then(|()| dev.sync());
-        std::env::remove_var(VAR);
-        done?;
-        if !asked {
-            return Ok(());
+    for (var, values, (low, high), what) in [
+        (SHARE, &["1", "2", "4", "8"][..], (-2.0, 2.0), "a pair shared by 2, 4 and 8 blocks against one block's"),
+        (TILES, &["1", "2", "4"][..], (-2.0, 2.0), "the experts' pairs in groups of 32 and 64 against groups of 16"),
+        (TILES, &["1", "2", "4"][..], (0.75, 1.25), "the same with most tokens at a few experts"),
+    ] {
+        let asked = || if var == SHARE { crate::tune!("GLYD_ENGINE_SPARSE_SHARE") } else { crate::tune!("GLYD_ENGINE_MOE_TILES") };
+        if (var == SHARE && !matches!(layer.w.down, Down::Rows(_))) || std::env::var_os(var).is_some() || asked().is_some() {
+            continue;
         }
-        outs.push(rd(&y, t * hid)?);
+        let xr = r.uni(t * hr, low, high);
+        let xe = if hr == hid { xr.clone() } else { r.uni(t * hid, -2.0, 2.0) };
+        let (xr_b, xe_b, y) = (up_bf(&xr)?, up_bf(&xe)?, Buf::zeroed(t * hid * 2)?);
+        let mut outs: Vec<Vec<u16>> = Vec::new();
+        let others = || (crate::fold::moe_prompt_launches(), crate::experts_core::taken());
+        let before = others();
+        for n in values {
+            std::env::set_var(var, n);
+            let read = asked().is_some();
+            // SAFETY: the layer's buffers and these, of the sizes its calls read and write.
+            let done = unsafe { layer.route(sc, s, xr_b.ptr, hr, t).and_then(|()| layer.experts(lib, sc, s, xe_b.ptr, t, y.ptr)) }.and_then(|()| dev.sync());
+            std::env::remove_var(var);
+            done?;
+            if !read {
+                return Ok(());
+            }
+            outs.push(rd(&y, t * hid)?);
+        }
+        // (a call whose products the prompt kernel or the one launch took has no groups to compare)
+        if var == TILES && others() != before {
+            continue;
+        }
+        // (the pairs of the expert with the most, by the call's own choices: what says that the second draw is the uneven one)
+        let mut pairs = vec![0usize; layer.cfg.experts];
+        for id in rd::<i64>(&sc.ids, t * layer.cfg.router.top_k)? {
+            pairs[id as usize] += 1;
+        }
+        let (most, hit) = (pairs.iter().max().copied().unwrap_or(0), pairs.iter().filter(|&&n| n > 0).count());
+        let name = format!("{} {} T={t}: {what} ({hit} experts chosen, at most {most} pairs)", c.name, f.name);
+        let off: Vec<usize> = outs[1..].iter().map(|o| o.iter().zip(&outs[0]).filter(|(a, b)| a != b).count()).collect();
+        let ok = off.iter().all(|&n| n == 0);
+        if !ok {
+            tally.failed.push(name.clone());
+        }
+        println!("{} {name}: {}", if ok { "ok  " } else { "FAIL" }, if ok { "the same bits".into() } else { format!("{off:?} of {} values apart", t * hid) });
     }
-    let name = format!("{} {} T={t}: a pair shared by 2, 4 and 8 blocks against one block's", c.name, f.name);
-    let off: Vec<usize> = outs[1..].iter().map(|o| o.iter().zip(&outs[0]).filter(|(a, b)| a != b).count()).collect();
-    let ok = off.iter().all(|&n| n == 0);
-    if !ok {
-        tally.failed.push(name.clone());
-    }
-    println!("{} {name}: {}", if ok { "ok  " } else { "FAIL" }, if ok { "the same bits".into() } else { format!("{off:?} of {} values apart", t * hid) });
     Ok(())
 }
 
@@ -862,8 +883,8 @@ fn run_case(dev: &Dev, lib: &Lib, c: &Case, f: &Fmt, tally: &mut Tally, dump: Op
     for &t in c.tokens {
         odd::tokens(dev, lib, &layer, &sc, c, f, t, &mut r, tally)?;
     }
-    for &t in c.tokens.iter().filter(|_| matches!(layer.w.down, Down::Rows(_))) {
-        share_check(dev, lib, &layer, &sc, c, f, t, &mut r, tally)?;
+    for &t in c.tokens {
+        forms_check(dev, lib, &layer, &sc, c, f, t, &mut r, tally)?;
     }
     // (a lossless stack's experts are not at fixed strides: no expert's own pack is taken of it)
     if !f.lossless {
@@ -997,7 +1018,7 @@ fn speed(dev: &Dev, lib: &Lib, want: &[&str]) -> Vec<String> {
 
 /// One model's layer in one layout at the counts of tokens: random routers and packs of arbitrary bytes at the real shapes, the layers of a step as a CUDA graph.
 fn speed_one(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Result<()> {
-    let counts = [1usize, 2, 4, 8, 16, 64, 512, 2048];
+    let counts = [1usize, 2, 4, 8, 16, 24, 32, 48, 64, 128, 256, 512, 1024, 2048];
     let c = &p.cfg;
     let (e, hr, h, i, u) = (c.experts, c.router_hidden, c.hidden, c.inter, c.up_rows());
     let router = r.bell(e * hr, 0.09);
@@ -1144,7 +1165,7 @@ fn mean_for(over: f64, n: usize) -> f32 {
 /// does not depend on them). The layer's time a call at the counts of tokens a step has, the layers of a step as a CUDA graph, the two in turn and the first of a round the other in the next (the first of a round reads
 /// faster), and the share of the neurons that are not zero, to be held against the model's.
 fn speed_sparse(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Result<()> {
-    let counts = [1usize, 2, 4, 8, 16, 64, 512, 2048];
+    let counts = [1usize, 2, 4, 8, 16, 24, 32, 48, 64, 128, 256, 512, 1024, 2048];
     let c = &p.cfg;
     let (e, hr, h, i, u) = (c.experts, c.router_hidden, c.hidden, c.inter, c.up_rows());
     let means = over_zero(p.name).map(|over| mean_for(over, h));
@@ -1161,7 +1182,15 @@ fn speed_sparse(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Resul
         scales: j.scales.repeat(e / distinct),
         from: Default::default(),
     };
-    let router = r.bell(e * hr, 0.09);
+    // (rows whose sum is zero: the inputs' mean, which the share of zeros needs, would send nearly every token to the same few experts)
+    let router = {
+        let mut w = floats(&r.bell(e * hr, 0.09));
+        for row in w.chunks_mut(hr) {
+            let mean = row.iter().sum::<f32>() / hr as f32;
+            row.iter_mut().for_each(|x| *x -= mean);
+        }
+        bits(&w)
+    };
     let make = |down: Down| -> Result<MoeLayer> {
         let w = MoeWeights {
             router: {
@@ -1201,7 +1230,7 @@ fn speed_sparse(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Resul
         let xe = up_bf(&r.uni(reps * t * h, 0.5, 1.5))?;
         let (y, ys) = (Buf::zeroed(t * h * 2)?, Buf::zeroed(t * hr * 2)?);
         let s = dev.stream;
-        let mut active = f64::NAN;
+        let (mut active, mut hit) = (f64::NAN, 0);
         let mut graphs = Vec::new();
         for (k, layer) in [&dense, &sparse].into_iter().enumerate() {
             let step = || -> Result<()> {
@@ -1224,7 +1253,27 @@ fn speed_sparse(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Resul
                 let rows: Vec<u16> = rd(layer.rows(&sc), pairs * i)?;
                 active = rows.iter().filter(|&&x| x & 0x7fff != 0).count() as f64 / rows.len() as f64;
             }
+            // (the plan's first word: the experts the last call's tokens chose)
+            hit = rd::<i32>(&sc.plan, 1)?[0];
             graphs.push(dev.capture(step)?);
+        }
+        // (the sparse layer's parts, each a graph of its own on the choices and rows the last call left: the router, the experts with their plan and sum, the shared expert)
+        let mut parts = Vec::new();
+        for part in 0..3 {
+            parts.push(dev.capture(|| -> Result<()> {
+                for q in 0..reps {
+                    let (xrp, xep) = (xr.ptr + (q * t * hr * 2) as u64, xe.ptr + (q * t * h * 2) as u64);
+                    // SAFETY: as above.
+                    unsafe {
+                        match part {
+                            0 => sparse.route(&sc, s, xrp, hr, t)?,
+                            1 => sparse.experts(lib, &sc, s, xep, t, y.ptr)?,
+                            _ => sparse.add_shared(lib, &sc, s, xrp, t, ys.ptr)?,
+                        }
+                    }
+                }
+                Ok(())
+            })?);
         }
         let tm = Timer::new()?;
         let mut ms: [Vec<f32>; 2] = Default::default();
@@ -1249,6 +1298,22 @@ fn speed_sparse(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Resul
             t as f64 * 1e6 / (us[0] * p.layers as f64),
             t as f64 * 1e6 / (us[1] * p.layers as f64),
             if active.is_nan() { String::new() } else { format!("; {:.1}% of the neurons not zero", active * 100.0) }
+        );
+        let mut each = [0f64; 3];
+        for (g, us) in parts.iter().zip(&mut each) {
+            let mut v = Vec::new();
+            for _ in 0..4 {
+                tm.start(s)?;
+                // SAFETY: as above.
+                unsafe { g.launch(s) }?;
+                v.push(tm.stop(s)?);
+            }
+            v.sort_by(f32::total_cmp);
+            *us = (v[1] + v[2]) as f64 / 2.0 * 1e3 / reps as f64;
+        }
+        println!(
+            "          of the sparse layer's: the router {:.1} us, the experts with their plan and sum {:.1}, the shared expert {:.1}; {hit} of {e} experts chosen",
+            each[0], each[1], each[2]
         );
     }
     Ok(())
@@ -1466,7 +1531,7 @@ fn kernels_time(e: &crate::dynamic::Dyn, rows: &[usize], reps: usize) -> Result<
         if let Down::Block(d) = &l.w.down { format!(", second [{} x {}]", d.rows, d.cols) } else { String::new() }
     );
     println!(
-        "  {:>6} {:>14} | {:>10} {:>10} {:>7} | {:>10} {:>10} {:>7}",
+        "  {:>6} {:>14} | {:>10} {:>10} {:>7} | {:>10} {:>10} {:>7} | first by 16, 32 and 64 pairs a group",
         "rows", "pairs/expert", "first:step", "prompt", "ratio", "second:step", "prompt", "ratio"
     );
     for &t in rows {
@@ -1481,7 +1546,16 @@ fn kernels_time(e: &crate::dynamic::Dyn, rows: &[usize], reps: usize) -> Result<
         };
         let cell =
             |x: (f64, f64, bool)| if x.2 { format!("{:>10.3} {:>10.3} {:>7.2}", x.0, x.1, x.1 / x.0) } else { format!("{:>10.3} {:>10} {:>7}", x.0, "-", "-") };
-        println!("  {t:>6} {:>14.1} | {} | {}", (t * k) as f64 / up.experts as f64, cell(a), cell(b));
+        // (the step product by each size of its groups of pairs: `GLYD_ENGINE_MOE_TILES`)
+        let mut groups = String::new();
+        for tiles in ["1", "2", "4"] {
+            std::env::set_var("GLYD_ENGINE_MOE_TILES", tiles);
+            // SAFETY: as above.
+            let one = unsafe { up.kernels_time(lib, e.dev.stream, up.experts, k, t, &ids, fused, true, false, reps) };
+            std::env::remove_var("GLYD_ENGINE_MOE_TILES");
+            groups += &format!(" {:>8.3}", one?.0);
+        }
+        println!("  {t:>6} {:>14.1} | {} | {} |{groups}", (t * k) as f64 / up.experts as f64, cell(a), cell(b));
     }
     Ok(())
 }

@@ -4,7 +4,7 @@
 //! does; the result is deterministic, and the same as the library's to the sums' rounding (both round each weight, (code - bias) times its scale, to bf16 once and sum in fp32: their errors against the exact product
 //! are equal to the digit).
 //!
-//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--m 1,2,4,8 (to 48)] [--shapes all|NAME,...] [--mb N (1024)]` (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
+//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--shared-tile] [--m 1,2,4,8 (to 48)] [--shapes all|NAME,...] [--mb N (1024)]` (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
 //! of the kernels against each other (the same bits), then the time of all of them at the always-on shapes of several hidden sizes with the weights cycled through MB megabytes, so that they come from memory and not from the cache (several times the
 //! card's L2: a card of 96 MB of it gives rates that are too high with 256 MB of weights), and the bytes a second as a share of the card's 736 GB/s.
 
@@ -23,6 +23,13 @@ const INT4H: u32 = 13;
 
 /// The most rows of a product here: six tiles of 8 (kernels/skinny.cu, `skinnyt6o4`), 16 users with two guessed tokens each.
 pub const MOST_ROWS: usize = 48;
+
+/// The most rows of a product by the tile that all of a GPU's processors share (kernels/tile.cu): four tiles of 16.
+pub const TILE_ROWS: usize = 64;
+
+/// The row blocks of a group of the tile's (kernels/tile.cu, `ROW_TILE`), whose stages several blocks may share and count (`TILE_GROUPS` of them at most in a matrix).
+const TILE_BLOCKS: usize = 2;
+const TILE_GROUPS: usize = 8192;
 
 type By<T> = crate::dev::ByArgs<crate::dev::ArgsOf<T>>;
 
@@ -73,6 +80,12 @@ pub struct SkinnyKern {
     split: [By<crate::kt::skinnys4>; 3],
     // [Int4, Int5, Int6, Int4H][`Tiles`]
     tiles: [[By<crate::kt::skinnyt3l4>; 5]; 4],
+    // [Int4, Int5, Int6, Int4H][16, 32, 48, 64 rows] (kernels/tile.cu)
+    shared: [[By<crate::kt::rowtile2l4>; 4]; 4],
+    /// The rows from which a product of up to `TILE_ROWS` is the tile's, where it takes the matrix: 17 on a GPU class it was measured on, and none on another. GLYD_ENGINE_TILES=N (a development
+    /// build's): from N rows, 0 for none.
+    tiles_from: usize,
+    // the split products' sums and counts, and the tile's (`tile_sums`, two for each of `TILE_GROUPS`): never at once, one stream runs them in turn, and each leaves its counts at 0
     parts: crate::dev::Buf,
     done: crate::dev::Buf,
     sms: i32,
@@ -91,6 +104,21 @@ fn step_bytes(layout: u32) -> usize {
         INT6 => 768,
         _ => 512,
     }
+}
+
+/// The shared memory of a block of the tile of `m` rows (kernels/tile.cu, whose assertions hold each kernel to it): four stages of the rows' values, the codes and the scales, and a warp's sums.
+fn tile_shared(layout: u32, m: usize) -> u32 {
+    (4 * (tile_tiles(m) * 16 * 128 + TILE_BLOCKS * (4 * step_bytes(layout) + 256)) + 16 * 256 * TILE_BLOCKS) as u32
+}
+
+/// The tiles of 16 rows a product of `m` rows (1 to `TILE_ROWS`) takes by the tile.
+fn tile_tiles(m: usize) -> usize {
+    m.div_ceil(16).clamp(1, TILE_ROWS / 16)
+}
+
+/// The bytes of the sums the blocks of a product by the tile hand each other on a GPU of `sms` processors: a block a processor, two places each of 64 rows by the tile's outputs, floats.
+fn tile_sums(sms: i32) -> usize {
+    sms.max(1) as usize * 2 * TILE_ROWS * 64 * TILE_BLOCKS * 4
 }
 
 /// The most row blocks a product can be split at on a GPU of `sms` processors (the room of `parts`): twice as many blocks are then a block a processor.
@@ -202,14 +230,15 @@ fn few_blocks(blocks: usize, cols: usize, sms: i32) -> bool {
     sms >= 60 && blocks < 48 && cols >= 6144
 }
 
-/// The five kernels of a layout's products of 17 to `MOST_ROWS` rows, in `Tiles`' order.
+/// The kernels of a layout's products of 17 rows and more, one a number of tiles (`Tiles`' order).
 macro_rules! tiles {
     ($dev:ident, $($k:ident),+) => { [$($dev.by_args::<crate::kt::$k>()?),+] };
 }
 
 impl SkinnyKern {
     pub fn load(dev: &Dev) -> Result<SkinnyKern> {
-        Ok(SkinnyKern {
+        let known = measured(dev.cc, dev.sms);
+        let kern = SkinnyKern {
             x: [
                 [dev.by_args::<crate::kt::skinnyx4>()?, dev.by_args::<crate::kt::skinnyx5>()?, dev.by_args::<crate::kt::skinnyx6>()?],
                 [dev.by_args::<crate::kt::skinnya4>()?, dev.by_args::<crate::kt::skinnya5>()?, dev.by_args::<crate::kt::skinnya6>()?],
@@ -222,18 +251,82 @@ impl SkinnyKern {
                 tiles!(dev, skinnyt3l6, skinnyt3a6, skinnyt4l6, skinnyt4o6, skinnyt6o6),
                 tiles!(dev, skinnyt3l4h, skinnyt3a4h, skinnyt4l4h, skinnyt4o4h, skinnyt6o4h),
             ],
+            shared: [
+                tiles!(dev, rowtile1l4, rowtile2l4, rowtile3l4, rowtile4l4),
+                tiles!(dev, rowtile1l5, rowtile2l5, rowtile3l5, rowtile4l5),
+                tiles!(dev, rowtile1l6, rowtile2l6, rowtile3l6, rowtile4l6),
+                tiles!(dev, rowtile1l4h, rowtile2l4h, rowtile3l4h, rowtile4l4h),
+            ],
+            tiles_from: if known {
+                crate::tune!("GLYD_ENGINE_TILES").and_then(|v| v.parse().ok()).map_or(17, |n: usize| if n == 0 { usize::MAX } else { n.max(17) })
+            } else {
+                usize::MAX
+            },
             // (fp32 sums of 8 warps, 16 rows of x and 64 of W a row block)
-            parts: crate::dev::Buf::new(split_blocks(dev.sms) * 8 * 16 * 64 * 4)?,
-            done: crate::dev::Buf::zeroed(split_blocks(dev.sms) * 4)?,
+            parts: crate::dev::Buf::new((split_blocks(dev.sms) * 8 * 16 * 64 * 4).max(if known { tile_sums(dev.sms) } else { 0 }))?,
+            done: crate::dev::Buf::zeroed(split_blocks(dev.sms).max(if known { 2 * TILE_GROUPS } else { 0 }) * 4)?,
             sms: dev.sms,
-            known: measured(dev.cc, dev.sms),
+            known,
             pick: crate::tune!("GLYD_SKINNY_FORM").map(|v| match v.as_str() {
                 "0" => Form::Loads,
                 "1" => Form::Asks,
                 _ => Form::Split,
             }),
             engine: crate::tune!("GLYD_SKINNY"),
-        })
+        };
+        // (the tile's stages are more than the 48 KiB a kernel may ask for unasked)
+        if known {
+            for (kernels, layout) in kern.shared.iter().zip([INT4, INT5, INT6, INT4H]) {
+                for (k, m) in kernels.iter().zip([16, 32, 48, 64]) {
+                    k.allow_smem(tile_shared(layout, m))?;
+                }
+            }
+        }
+        Ok(kern)
+    }
+
+    /// Whether the tile that all processors share takes `w`, a matrix of `whole` rows: the whole matrix here (a slice's share of the processors would be another, and so its sums), columns a multiple
+    /// of the tile's 64, and a GPU class it was measured on.
+    fn tile_fits(&self, w: &Pack, whole: usize) -> bool {
+        self.known && SkinnyKern::takes(w) && w.rows as usize == whole && w.cols % 64 == 0 && whole.div_ceil(64 * TILE_BLOCKS) <= TILE_GROUPS
+    }
+
+    /// Whether the engine's products of `m` rows, all of them rows that decode, are the tile's for `w`, which has the few-row products (`chosen`).
+    pub fn tiled(&self, w: &Pack, whole: usize, m: usize) -> bool {
+        (17..=TILE_ROWS).contains(&m) && m >= self.tiles_from && self.tile_fits(w, whole)
+    }
+
+    /// No product is the tile's from now on (`Dyn::hold_rows`).
+    #[cfg(feature = "dev")]
+    pub fn no_tile(&mut self) {
+        self.tiles_from = usize::MAX;
+    }
+
+    /// Whether products of 17 to `TILE_ROWS` rows are the tile's here, where it takes the matrix.
+    pub fn tile_on(&self) -> bool {
+        self.tiles_from <= TILE_ROWS
+    }
+
+    /// `gemv` of 1 to `TILE_ROWS` rows by the tile that all processors share (`wide`: y of floats, the sums as they are). A row's bits are its own at any number of rows here; they are not those of `gemv`,
+    /// which adds the columns up in another order.
+    ///
+    /// # Safety
+    /// As `gemv` (`gemv_wide`), x aligned to 16 bytes.
+    pub unsafe fn tile(&self, s: Stream, w: &Pack, x: u64, (y, wide): (u64, bool), m: usize) -> Result<()> {
+        let Words::Tiered { blocks, tiers, .. } = w.words else { return err("the shared tile takes the block words of the Int4, Int5 and Int6 layouts") };
+        if !self.tile_fits(w, w.rows as usize) || !(1..=TILE_ROWS).contains(&m) || x % 16 != 0 {
+            return err(format!(
+                "a shared tile of {m} rows by {} x {}: columns in 64s, 1 to {TILE_ROWS} rows aligned to 16 bytes, on a GPU class it was measured on",
+                w.rows, w.cols
+            ));
+        }
+        let layout = tiers[0] >> 24;
+        let b = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
+        let (rows, cols) = (w.rows as usize, w.cols as usize);
+        // (a block a processor, and no more than there are stages)
+        let grid = (rows.div_ceil(64 * TILE_BLOCKS) * (cols / 64)).min(self.sms.max(1) as usize) as u32;
+        let base = if layout == INT4H { tiers[1] } else { 0 };
+        launch!(self.shared[b][tile_tiles(m) - 1], [grid, 1, 1], [128, 1, 1], smem tile_shared(layout, m), s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, self.parts.ptr, self.done.ptr)
     }
 
     /// Whether `w` is a matrix these products take: the Int4, Int5 or Int6 layout (tiered words), rows a multiple of 64, columns of 32.
@@ -372,6 +465,17 @@ mod tests {
         assert!([(7, 5, 40), (8, 0, 108), (8, 6, 72), (8, 9, 24), (9, 0, 132), (12, 0, 188)].iter().all(|&(a, b, sms)| !measured((a, b), sms)));
     }
 
+    /// The shared tile's sizes: what kernels/tile.cu asserts of its own, the sums' room, and the kernel each number of rows takes.
+    #[test]
+    fn the_shared_tile_has_the_sizes_its_kernels_have() {
+        assert_eq!([32, 48, 64].map(|m| tile_shared(INT4, m)), [43008, 51200, 59392]);
+        assert_eq!([32, 48, 64].map(|m| tile_shared(INT5, m)), [47104, 55296, 63488]);
+        assert_eq!([32, 48, 64].map(|m| tile_shared(INT6, m)), [51200, 59392, 67584]);
+        assert!([32, 48, 64].iter().all(|&m| tile_shared(INT4H, m) == tile_shared(INT4, m)));
+        assert_eq!([1, 16, 17, 32, 33, 48, 49, 64].map(tile_tiles), [1, 1, 2, 2, 3, 3, 4, 4]);
+        assert_eq!([58, 80, 142].map(tile_sums), [3_801_088, 5_242_880, 9_306_112]);
+    }
+
     /// A product of 17 to 48 rows takes the fewest tiles of 8 that hold them: three as one of 9 to 16 rows reads its weights (asking ahead where that is split), four asking ahead where processors would be idle, six always.
     #[test]
     fn a_product_of_more_rows_takes_the_fewest_tiles() {
@@ -499,6 +603,8 @@ mod bench {
         ("many 3840 up", 30720, 3840),
         ("many 2688 in", 10304, 2688),
         ("many 2560 up", 16384, 2560),
+        ("h100 up", 10240, 2688),
+        ("h100 down", 2688, 4096),
     ];
 
     /// A pack on the device: the bytes of `t`, or of random codes under valid scales of the shape (rows, cols) at `bits` (13: the exact four-bit layout, `INT4H`).
@@ -690,6 +796,118 @@ mod bench {
         Ok(())
     }
 
+    /// `--shared-tile`: the products by the tile that all processors share against the engine's (to `MOST_ROWS`) and the library's, at `--m` rows. First its bits: every row the same at 1 to `TILE_ROWS` rows and in
+    /// a second run, a rounded sum the float's, and no further from the exact product than the library's; and how many of its values are not those of the engine's products of 16 rows.
+    fn tiles(dev: &Dev, lib: &Lib, kern: &SkinnyKern, a: &Args) -> Result<()> {
+        let list = |name: &str, default: &str| -> Result<Vec<usize>> {
+            a.flag(name).unwrap_or(default).split(',').map(|x| x.trim().parse().map_err(|_| Error(format!("--{name} {x}: not a number")))).collect()
+        };
+        let (bits, ms, cycle) = (list("bits", "4,13,5,6")?, list("m", "17,24,32,48,64")?, a.num("mb", 1024usize)? << 20);
+        let want: Vec<&str> = a.flag("shapes").filter(|s| *s != "all").map(|s| s.split(',').collect()).unwrap_or_default();
+        let mut r = Rng(0xFEED_0000_0000_0004);
+        let t = Timer::new()?;
+        let (mut compared, mut bad) = (0, 0);
+        println!("{:<15} {:>6} x {:<6} {:>4} {:>3} | {:>8} {:>8} {:>8} (us)", "matrix", "rows", "cols", "bits", "M", "library", "engine", "tile");
+        for &(name, rows, cols) in SHAPES.iter().filter(|s| want.is_empty() || want.iter().any(|w| s.0.starts_with(w))) {
+            for &b in &bits {
+                let tier = random_pack(b as u32, rows, cols, &mut r);
+                let bytes = tier.data.len() + tier.blocks.len();
+                let copies = (cycle / bytes).clamp(1, 1024);
+                let packs: Vec<Dev1> = (0..copies).map(|_| upload(&tier)).collect::<Result<_>>()?;
+                if !kern.tile_fits(&packs[0].pack, rows) {
+                    println!("{name:<15} {rows:>6} x {cols:<6} {b:>4}: not a matrix the tile takes here");
+                    continue;
+                }
+                let xs: Vec<u16> = (0..TILE_ROWS * cols).map(|_| bf16(r.f(-1.0, 1.0))).collect();
+                let x = Buf::new(xs.len() * 2)?;
+                x.write(0, &xs)?;
+                let y = Buf::zeroed(TILE_ROWS * rows * 4)?;
+                let ws = Buf::zeroed(lib.linear_workspace(false, rows as i64, cols as i64, TILE_ROWS as i64)?.max(16))?;
+                let done = Buf::zeroed(1 << 20)?;
+                let read = |n: usize| -> Result<Vec<u16>> {
+                    dev.sync()?;
+                    let mut v = vec![0u16; n];
+                    y.read(0, &mut v)?;
+                    Ok(v)
+                };
+                // SAFETY (all of these): live device buffers of the sizes the products read and write.
+                let tile = |p: &Pack, m: usize, wide: bool| unsafe { kern.tile(dev.stream, p, x.ptr, (y.ptr, wide), m) };
+                let engine = |p: &Pack, m: usize| unsafe { kern.gemv(dev.stream, p, x.ptr, y.ptr, m) };
+                let library = |p: &Pack, m: usize| unsafe { lib.linear(p, x.ptr, m as i64, y.ptr, ws.ptr, ws.bytes, done.ptr, dev.stream) };
+                let p = &packs[0].pack;
+                tile(p, TILE_ROWS, false)?;
+                let right = read(TILE_ROWS * rows)?;
+                for m in [1, 7, 16, 17, 24, 31, 32, 33, 48, 49, 63, TILE_ROWS] {
+                    y.write(0, &vec![0x7FC0u16; TILE_ROWS * rows])?;
+                    tile(p, m, false)?;
+                    let got = read(TILE_ROWS * rows)?;
+                    compared += 1;
+                    bad += usize::from(got[..m * rows] != right[..m * rows] || got[m * rows..].iter().any(|&v| v != 0x7FC0));
+                }
+                tile(p, TILE_ROWS, true)?;
+                let (mut floats, all) = (vec![0f32; TILE_ROWS * rows], TILE_ROWS * rows);
+                dev.sync()?;
+                y.read(0, &mut floats)?;
+                compared += 1;
+                bad += usize::from(floats.iter().zip(&right).any(|(&f, &v)| bf16(f) != v));
+                engine(p, 16)?;
+                let sixteen = read(16 * rows)?;
+                let others = sixteen.iter().zip(&right).filter(|(a, b)| a != b).count();
+                library(p, TILE_ROWS)?;
+                let (theirs, w) = (read(all)?, Buf::new(rows * cols * 2)?);
+                // SAFETY: live device buffers of the sizes the decode reads and writes.
+                unsafe { lib.unpack(p, 0, rows as i64, w.ptr, dev.stream)? };
+                dev.sync()?;
+                let mut hat = vec![0u16; rows * cols];
+                w.read(0, &mut hat)?;
+                // (the first, a middle and the last rows of W, by every row of x)
+                let (mut e_tile, mut e_lib, mut n2) = (0f64, 0f64, 0f64);
+                for o in (0..64).chain(rows / 2..rows / 2 + 64).chain(rows - 64..rows) {
+                    let of: Vec<f64> = hat[o * cols..(o + 1) * cols].iter().map(|&v| f32_of(v) as f64).collect();
+                    for i in 0..TILE_ROWS {
+                        let exact: f64 = of.iter().zip(&xs[i * cols..]).map(|(w, &x)| w * f32_of(x) as f64).sum();
+                        let (p, q) = (f32_of(right[i * rows + o]) as f64 - exact, f32_of(theirs[i * rows + o]) as f64 - exact);
+                        (e_tile, e_lib, n2) = (e_tile + p * p, e_lib + q * q, n2 + exact * exact);
+                    }
+                }
+                let (e_tile, e_lib) = ((e_tile / n2).sqrt(), (e_lib / n2).sqrt());
+                compared += 1;
+                bad += usize::from(!(e_tile <= e_lib * 1.02));
+                println!(
+                    "{name:<15} {rows:>6} x {cols:<6} {b:>4}     | {e_tile:.4e} off the exact product, the library's {e_lib:.4e}; {:.2}% of 16 rows' values not the engine's products'",
+                    100.0 * others as f64 / (16 * rows) as f64
+                );
+                let reps = (copies * 2).max(40);
+                for &m in ms.iter().filter(|&&m| (1..=TILE_ROWS).contains(&m)) {
+                    let mut us = [f64::MAX; 3];
+                    for _ in 0..3 {
+                        for (way, u) in us.iter_mut().enumerate().filter(|(way, _)| *way != 1 || m <= MOST_ROWS) {
+                            let go = |p: &Pack| match way {
+                                0 => library(p, m),
+                                1 => engine(p, m),
+                                _ => tile(p, m, false),
+                            };
+                            packs.iter().take(4).try_for_each(|p| go(&p.pack))?;
+                            dev.sync()?;
+                            t.start(dev.stream)?;
+                            for i in 0..reps {
+                                go(&packs[i % copies].pack)?;
+                            }
+                            *u = u.min(t.stop(dev.stream)? as f64 * 1e3 / reps as f64);
+                        }
+                    }
+                    let cell = |u: f64| if u == f64::MAX { "-".into() } else { format!("{u:.1}") };
+                    println!("{name:<15} {rows:>6} x {cols:<6} {b:>4} {m:>3} | {:>8} {:>8} {:>8}", cell(us[0]), cell(us[1]), cell(us[2]));
+                }
+            }
+        }
+        println!("{} the shared tile: {compared} compared, {bad} wrong", if bad == 0 && compared > 0 { "ok  " } else { "FAIL" });
+        if bad > 0 || compared == 0 {
+            return err("the shared tile has other bits at another number of rows, or is off, or none was tried");
+        }
+        Ok(())
+    }
+
     fn forms_agree(dev: &Dev, kern: &mut SkinnyKern) -> Result<()> {
         let mut r = Rng(0x0DDB_1A5E_5BAD_5EED);
         let (pick, mut n, mut bad) = (kern.pick, 0, 0);
@@ -754,6 +972,9 @@ mod bench {
         println!("{} (sm_{}{}), {}: the skinny products of the Int4 and Int5 layouts", dev.name, dev.cc.0, dev.cc.1, lib.path);
         check(&dev, &lib, &kern)?;
         forms_agree(&dev, &mut kern)?;
+        if a.has("shared-tile") {
+            return tiles(&dev, &lib, &kern, a);
+        }
         if a.has("no-speed") {
             return Ok(());
         }

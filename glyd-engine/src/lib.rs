@@ -53,6 +53,7 @@ pub mod cli;
 /// The commands and their flags as one table, the file of the root crate (src/cmdtable.rs): the help, the man page and the flags a command refuses are made from it.
 #[path = "../../src/cmdtable.rs"]
 pub mod cmdtable;
+pub mod code;
 pub mod config;
 pub mod conn;
 pub mod connect;
