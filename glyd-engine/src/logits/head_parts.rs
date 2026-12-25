@@ -15,7 +15,7 @@ pub(super) fn head_parts(case: &str, level: &str, dir: &Path, o: &DynOpts, k: us
     let prompt: Vec<u32> = (0..23).map(|i| 3 + (i * 7919 + 104_729) % (vocab - 3)).collect();
     // (the scheduler's room, with the head's)
     drop(sched(&mut e, 2)?);
-    let later = read_later(case, &mut e, &prompt, k)?;
+    let later = read_later(case, &mut e, &prompt, k)? + own_text(case, &mut e, one_exact)?;
     drop(e);
     // (`agreeing` makes a head of the model's own directory agree with it: a block drafter is a model beside it, whose kept guesses are given it, `Sched::knowing`)
     let agreed = if super::BLOCK_CASES.contains(&case) { 0 } else { agreed(case, level, k, one_exact)? };
@@ -79,6 +79,45 @@ fn read_later(case: &str, e: &mut Dyn, prompt: &[u32], k: usize) -> Result<usize
         each.0.len(),
         apart.first().map_or(String::new(), |p| format!(", the first at {p} (a prompt of {})", prompt.len())),
         if each.1 == after.1 { "the same" } else { "others (counted)" }
+    );
+    Ok(!good as usize)
+}
+
+/// Two sequences whose prompts say one line three times over, at once, with the draft head and with what a lookup in their own texts finds, whichever is worth more: some of both have to ride, and the
+/// replies are the model's own (`exact`; else they are counted). The first is offered its own reply as if its text held it, one token in five another (`Sched::offering`), for a random model's text need
+/// not offer a thing: of these some have to be kept and some not. The most rows of such a step are sixteen, which have the bits they have alone. How many failed.
+fn own_text(case: &str, e: &mut Dyn, exact: bool) -> Result<usize> {
+    let vocab = e.desc().vocab as u32;
+    let params = crate::sampler::Params { temperature: 0.0, ..Default::default() };
+    let like = Reply { params, max_new: 160, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
+    let line = |u: u32| (0..12 + 5 * u).map(move |i| 3 + (i * 7919 + u * 104_729) % (vocab - 3));
+    let asks: Vec<(Vec<u32>, Reply)> = (0..2).map(|u| ((0..3).flat_map(|_| line(u)).collect(), like.clone())).collect();
+    let mut run = |copies: bool, offered: Vec<Vec<u32>>| -> Result<(Vec<Vec<u32>>, [u64; 3], [u64; 3], u64)> {
+        let mut s = sched(e, 2)?;
+        s.offering(offered);
+        // (none: neither the head's nor the text's)
+        s.heads_most((!copies).then_some(0));
+        // (a random model's head is sure of nothing it says)
+        s.heads_by_place();
+        s.heads_cost_nothing();
+        let got = replies_of(&mut s, &asks, 0, 0)?;
+        Ok((got, s.stats.drafts, s.stats.copies, s.stats.follow_lost))
+    };
+    let (want, none, ..) = run(false, Vec::new())?;
+    let (got, all, own, lost) = run(true, vec![[&asks[0].0[..], &want[0]].concat()])?;
+    let same = got.iter().zip(&want).filter(|(a, b)| a == b).count();
+    let on = crate::tune!("GLYD_ENGINE_HEAD_COPIES").as_deref() != Some("0");
+    let rode = if on { own[2] > 0 && own[1] > own[2] } else { own[1] == 0 };
+    let good = (same == want.len() || !exact) && none[1] == 0 && lost == 0 && all[0] > own[0] && rode;
+    println!(
+        "{} {case}: two sequences at once with a draft head's guesses and what is looked up in their own texts: {same} of {} replies the model's own{}; of the head's {} guesses {} kept, of the texts' {} {} kept",
+        if good { "PASS" } else { "FAIL" },
+        want.len(),
+        if exact { "" } else { " (counted)" },
+        all[1] - own[1],
+        all[2] - own[2],
+        own[1],
+        own[2]
     );
     Ok(!good as usize)
 }

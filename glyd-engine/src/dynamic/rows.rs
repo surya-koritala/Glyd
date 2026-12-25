@@ -5011,6 +5011,10 @@ impl ModelStep for Dyn {
         let tables = self.paged.as_ref().is_some_and(|pg| pg.rows.is_some());
         self.lookup.as_ref()?.looks_up().filter(|_| tables && self.drafts_several())
     }
+    /// The conversation's own text beside a draft head's guesses: off with GLYD_ENGINE_HEAD_COPIES=0.
+    fn rides_beside(&self) -> Option<crate::draft::PromptLookup> {
+        self.follows.as_ref().filter(|_| crate::tune!("GLYD_ENGINE_HEAD_COPIES").as_deref() != Some("0")).map(|_| crate::draft::PromptLookup::default())
+    }
     /// A step that would be of `Dyn::few_rows_most` rows or fewer is kept to them: up to there a row more costs little beside the weights' one read. Its replies are those with no drafts, bit for bit, where it
     /// has no more rows than give each the bits of its own pass (`Dyn::exact_rows_most`; the module's note). A step of more, or one with a prompt's chunk beside, has the head's rows: its rows are not
     /// their own passes' to the last bit with drafts or without. One row alone of a description with experts carries none: `draft` runs its drafts a row

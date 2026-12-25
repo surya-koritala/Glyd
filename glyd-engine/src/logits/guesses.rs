@@ -349,9 +349,12 @@ pub(super) fn as_many_as_pay(case: &str, dir: &Path, e: &mut Dyn, prompts: &[Vec
     use crate::sched::{Reply, Sched};
     let (mut fails, all) = (0, prompts.len());
     let beside = if adapters > 0 { " with adapters" } else { "" };
+    // (the first trial comes after eight rounds with guesses (`HeadWorth`): the replies are of so many tokens that it comes where every round keeps the seven that a reply's own text gives too, as a random
+    // model's does once it says one thing over and over. Beside adapters some requests have no such guesses, and the rounds are as many as the tokens)
+    let max_new = if adapters > 0 { 48 } else { 160 };
     let ask = |u: usize, adapter: u32, no_draft: bool| {
         let params = crate::sampler::Params { temperature: 0.0, no_draft, ..Default::default() };
-        (prompts[u].clone(), Reply { params, max_new: 48, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter })
+        (prompts[u].clone(), Reply { params, max_new, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter })
     };
     // (the first of them by an adapter, so that one alone is; the model's own requests come after the adapters')
     let own = |u: usize| (u as u32 + 1) % (adapters + 1);
