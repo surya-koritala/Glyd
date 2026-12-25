@@ -8,6 +8,10 @@ use std::path::Path;
 /// The sequences of a step, and the steps.
 const SEQS: usize = 4;
 const STEPS: usize = 12;
+/// The other orders of the products' sums that a block draft model's guesses for a sequence alone are made in too (`Dyn::round_otherwise`), and the chance of a false alarm that the count of the
+/// engine's own passes is held to (`chance`).
+const ORDERS: usize = 16;
+const FALSE_ALARM: f64 = 1e-6;
 
 /// The head follows four sequences through steps whose rows carry from none to all of the guesses it makes, each kept, so that a sequence's last row lies at another place of the pass at every step. After
 /// each step it is asked for the guesses of all four at once, then for each sequence's by itself, and for all four again. A pass here has at most the rows that each have the bits they have alone, so the
@@ -34,27 +38,46 @@ enum Passes {
     Wide,
 }
 
-/// The guesses of a block draft model that are others than those of its sequence alone, where nothing but the last bits of the products' sums is another. A guess changes no reply by itself: the model checks each
-/// one, and a worse one is only kept less often.
+/// The blocks of a block draft model whose guesses are others than those of the sequence alone, where nothing but the last bits of the products' sums is another. A guess changes no reply by itself: the
+/// model checks each one, and a worse one is only kept less often. Blocks are counted and not guesses: the guesses after the first other one follow another token, so that one such block has as many
+/// others as come after it.
 #[derive(Default)]
 struct Otherwise {
-    guesses: usize,
-    others: usize,
-    /// How far the first other guess of a block lay behind the sequence's own in the scores of the sequence alone, at the most (infinite where it was no candidate). The guesses after it follow another token, so
-    /// their scores are not to be compared.
+    /// Of each block, whether it has another guess.
+    blocks: Vec<bool>,
+    /// How far the first other guess of a block lay behind the sequence's own in the scores of the sequence alone, at the most (infinite where it was no candidate). The scores after it are not to be compared.
     behind: f32,
 }
 
 impl Otherwise {
     /// The guesses `a` of a block against `alone`, those of its sequence alone, which had `scores`.
     fn add(&mut self, a: &[u32], alone: &[u32], scores: &[Vec<(u32, f32)>]) {
-        self.guesses += alone.len();
-        self.others += (0..alone.len()).filter(|&i| a.get(i) != alone.get(i)).count();
-        let Some(first) = (0..alone.len()).find(|&i| a.get(i) != alone.get(i)) else { return };
+        let first = (0..alone.len()).find(|&i| a.get(i) != alone.get(i));
+        self.blocks.push(first.is_some());
+        let Some(first) = first else { return };
         let of = |t: Option<&u32>| scores[first].iter().find(|s| Some(&s.0) == t).map(|s| s.1);
         let behind = of(alone.get(first)).zip(of(a.get(first))).map_or(f32::INFINITY, |(x, y)| x - y);
         self.behind = self.behind.max(behind);
     }
+
+    fn others(&self) -> usize {
+        self.blocks.iter().filter(|&&b| b).count()
+    }
+}
+
+/// The chance of as many other blocks as `a` has, or more, if its order of the sums were one more of `orders`. A block has another guess in some of all these orders, and which of them they are is then
+/// chance: `a`'s is one of them as often as they are of all. Blocks are taken to be independent, each made from the same keys as in the other orders.
+fn chance(a: &Otherwise, orders: &[Otherwise]) -> f64 {
+    // (by the count of other blocks so far, how likely it is)
+    let mut of = vec![1.0];
+    for (b, &own) in a.blocks.iter().enumerate() {
+        let p = (orders.iter().filter(|o| o.blocks[b]).count() + own as usize) as f64 / (orders.len() + 1) as f64;
+        of.push(0.0);
+        for n in (0..of.len()).rev() {
+            of[n] = of[n] * (1.0 - p) + if n > 0 { of[n - 1] * p } else { 0.0 };
+        }
+    }
+    of[a.others()..].iter().sum()
 }
 
 /// `guesses_as_alone` of one engine.
@@ -82,7 +105,9 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
     }
     // (by the place of a guess: how many there were, how many were not those of the sequence alone, how many another when all were asked again, and how many another with the planted fault)
     let mut at = vec![[0usize; 4]; k];
-    let (mut wide, mut rounded) = (Otherwise::default(), Otherwise::default());
+    // (the engine's own passes of all the blocks, the same with the fault planted, and each sequence alone in the other orders)
+    let (mut wide, mut planted) = (Otherwise::default(), Otherwise::default());
+    let mut orders: Vec<Otherwise> = (0..ORDERS).map(|_| Otherwise::default()).collect();
     for step in 0..STEPS {
         // (every third step has all the guesses there are for every sequence)
         let ahead: Vec<Vec<u32>> =
@@ -109,16 +134,22 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
             })
             .collect();
         if passes == Passes::Wide {
-            // (the engine's own pass of all the blocks, and each sequence alone with its sums rounded in another order, both against each sequence alone)
-            let all = e.follow(&asks)?;
-            for (q, a) in asks.iter().zip(&all) {
+            // (all against each sequence alone)
+            e.head_astray(true);
+            let astray = e.follow(&asks);
+            e.head_astray(false);
+            let (astray, all) = (astray?, e.follow(&asks)?);
+            for (u, q) in asks.iter().enumerate() {
                 let alone = e.follow(std::slice::from_ref(q))?.remove(0);
                 let scores = e.guess_scores(q.guesses)?;
-                e.round_otherwise(true);
-                let other = e.follow(std::slice::from_ref(q));
-                e.round_otherwise(false);
-                wide.add(a, &alone, &scores);
-                rounded.add(&other?.remove(0), &alone, &scores);
+                wide.add(&all[u], &alone, &scores);
+                planted.add(&astray[u], &alone, &scores);
+                for (n, o) in orders.iter_mut().enumerate() {
+                    e.round_otherwise(Some(n as u32));
+                    let other = e.follow(std::slice::from_ref(q));
+                    e.round_otherwise(None);
+                    o.add(&other?.remove(0), &alone, &scores);
+                }
             }
             e.rows_as_alone(true);
         }
@@ -155,19 +186,46 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
     );
     let mut failed = !good as usize;
     if passes == Passes::Wide {
-        let near = wide.others <= 2 * rounded.others && (wide.others == 0 || wide.behind <= 2.0 * rounded.behind);
+        let (by_chance, seen) = (chance(&wide, &orders), chance(&planted, &orders));
+        let far = 2.0 * orders.iter().map(|o| o.behind).fold(0.0, f32::max);
+        let near = by_chance >= FALSE_ALARM && wide.behind <= far && seen < FALSE_ALARM;
         println!(
-            "{} {case}: the draft head's guesses for {SEQS} sequences at once by the engine's own products, whole blocks in a pass of the head: {} of {} others than for each alone, the first of a block at most {} behind \
-             in the scores alone; the same sequences alone with their sums rounded in another order: {} of {}, at most {} behind (twice as many and twice as far are allowed)",
+            "{} {case}: the draft head's guesses for {SEQS} sequences at once by the engine's own products, whole blocks in a pass of the head: {} of {} blocks with others than for each alone, the first at most {} \
+             behind in the scores alone; the same sequences alone with their sums rounded in {ORDERS} other orders: {} blocks, at most {} behind; {} of the blocks are others in none of these. The chance of so many \
+             by the sums' order alone is {by_chance:.1e}, a fault from {FALSE_ALARM:.0e} down (and past twice as far); with the context of another sequence planted {} blocks, {seen:.1e}, which has to be a fault",
             if near { "PASS" } else { "FAIL" },
-            wide.others,
-            wide.guesses,
+            wide.others(),
+            wide.blocks.len(),
             wide.behind,
-            rounded.others,
-            rounded.guesses,
-            rounded.behind
+            orders.iter().map(|o| o.others().to_string()).collect::<Vec<_>>().join(", "),
+            far / 2.0,
+            (0..wide.blocks.len()).filter(|&b| wide.blocks[b] && !orders.iter().any(|o| o.blocks[b])).count(),
+            planted.others(),
         );
         failed += !near as usize;
     }
     Ok(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A count of the other blocks as the other orders have it is no alarm, whichever blocks they are; one of blocks that no other order changes is, from a few on.
+    #[test]
+    fn blocks_that_only_the_shared_pass_changes_are_an_alarm() {
+        let of = |blocks: &[usize]| Otherwise { blocks: (0..48).map(|b| blocks.contains(&b)).collect(), behind: 0.0 };
+        // (four near ties: every order changes two or three of them)
+        let orders: Vec<Otherwise> = (0..ORDERS).map(|n| of(&[3, 11, 20 + n % 2, 40][n % 2..])).collect();
+        assert!((chance(&of(&[]), &orders) - 1.0).abs() < 1e-12);
+        assert!(chance(&of(&[3, 11, 20, 40]), &orders) > 0.05, "{}", chance(&of(&[3, 11, 20, 40]), &orders));
+        // (two more that no other order changed)
+        assert!(chance(&of(&[3, 11, 20, 40, 5, 6]), &orders) > 1e-3);
+        // (one block of every four behind another context, and all of them)
+        let fault: Vec<usize> = (0..48).step_by(4).collect();
+        assert!(chance(&of(&fault), &orders) < FALSE_ALARM, "{}", chance(&of(&fault), &orders));
+        assert!(chance(&of(&(0..48).collect::<Vec<_>>()), &orders) < 1e-20);
+        // (one block that no other order changed: a chance of one in all the orders)
+        assert!((chance(&of(&[7]), &(0..ORDERS).map(|_| of(&[])).collect::<Vec<_>>()) - 1.0 / (ORDERS + 1) as f64).abs() < 1e-12);
+    }
 }

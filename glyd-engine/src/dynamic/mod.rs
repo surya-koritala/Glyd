@@ -2523,9 +2523,9 @@ pub struct Dyn {
     /// tile at every row count), so that an input's rows are the same bits alone or in a pass beside others; the tile's workspace, made the first time
     /// where the engine's own is smaller and the mode is off (`exact_ws`).
     pub(crate) exact_pass: std::cell::Cell<bool>,
-    /// The products of packed matrices are made in another order of their sums (`Dyn::round_otherwise`): a check's.
+    /// The products of packed matrices are made in another order of their sums (`Dyn::round_otherwise`), by its number, and how many have been: a check's.
     #[cfg(feature = "dev")]
-    other_order: std::cell::Cell<bool>,
+    other_order: std::cell::Cell<Option<(u32, u32)>>,
     exact_ws: std::cell::OnceCell<Option<Buf>>,
     /// The most rows that decode of a pass that is one of few rows (`Dyn::few_rows_most`), found at the first ask.
     exact_most: std::cell::OnceCell<usize>,
@@ -4252,6 +4252,19 @@ impl Dyn {
         self.dec.get() >= m && self.tiles() && self.skinny.tiled(&p.pack, p.whole_rows(), m) && self.skinny_takes(p, 1)
     }
 
+    /// Whether the next product of `m` rows by `p` is made as rows of a prompt's, whatever they are, in the order of sums that a check asked for (`Dyn::round_otherwise`); the tile is told whether it is its.
+    #[cfg(feature = "dev")]
+    fn as_a_prompts(&self, p: &PackBuf, m: usize) -> bool {
+        let Some((order, made)) = self.other_order.get() else { return false };
+        self.other_order.set(Some((order, made + 1)));
+        let x = (u64::from(order) << 32 | u64::from(made)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let first = order == 0 || (x ^ x >> 29).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 63 == 0;
+        self.skinny.all_tile(true);
+        let tile = self.tile_takes(p, m);
+        self.skinny.all_tile(first);
+        tile != first
+    }
+
     unsafe fn lin(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
         // (a dense model's corpus pass: each product's input summed by column, src/hb_dense.rs)
         if crate::hb_dense::recording() {
@@ -4271,8 +4284,7 @@ impl Dyn {
         };
         let own = |y: u64| {
             #[cfg(feature = "dev")]
-            if self.other_order.get() && !self.tile_takes(p, m) {
-                // (as rows of a prompt, whatever they are)
+            if self.as_a_prompts(p, m) {
                 let dec = self.dec.replace(0);
                 let r = self.lin_exact(p, x, m, y);
                 self.dec.set(dec);
@@ -4361,6 +4373,9 @@ impl Dyn {
             }
             return Ok(true);
         }
+        // (no prompt's kernel writes floats: the tile's or its own)
+        #[cfg(feature = "dev")]
+        self.as_a_prompts(p, m);
         if self.tile_takes(p, m) {
             return self.skinny.tile(s, &p.pack, x, (y, true), m).map(|_| true);
         }
