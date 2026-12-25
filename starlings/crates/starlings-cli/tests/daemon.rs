@@ -4816,6 +4816,59 @@ fn pipeline_fake_engine_serves_two_requests_at_once() {
     cluster.stop();
 }
 
+/// A data port takes eight connections a second from one address. Eight that come before a stage's
+/// own (they wait at the port, which is looked at when a request connects) use the second up at
+/// both stages: the request waits for the next one and is answered, and no stage is told as lost.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_a_connection_past_a_ports_count_waits_for_the_next_second() {
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (stages, manifest, layers) = pipeline_stages_with(
+        &engine,
+        &model,
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (128, 4, 32, 40),
+        1,
+    );
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 2);
+    let ask = || cluster.chat("REPEAT abc abd", 8, (0.0, 1.0, 1), true).0;
+    let first = ask();
+    assert!(first.trim_end().ends_with("data: [DONE]"), "{first}");
+    // (the first request's own connections are not in the second that is used up)
+    thread::sleep(Duration::from_millis(1100));
+    for stage in &stages {
+        for _ in 0..8 {
+            drop(std::net::TcpStream::connect(stage.data_listen).unwrap());
+        }
+    }
+    let begun = Instant::now();
+    let second = ask();
+    assert!(
+        second.trim_end().ends_with("data: [DONE]"),
+        "a request whose connection is the ninth of its second is not answered: {second}\n{}",
+        cluster.logs()
+    );
+    assert_eq!(sse_text(&first), sse_text(&second));
+    // (it did wait: else the eight were not counted, and this test shows nothing)
+    assert!(
+        begun.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        begun.elapsed()
+    );
+    for worker in &cluster.workers {
+        let state = stage_state(worker);
+        assert_eq!(
+            (&state["requests"], &state["failed_requests"]),
+            (&2.into(), &0.into()),
+            "{state}"
+        );
+    }
+    cluster.stop();
+}
+
 /// #200 with the stand-in engine, whose pass takes one time for however many rows: eight requests at
 /// once share their passes on both stages, and each answer is the one it gets alone, where every
 /// pass has its one row; two clients that leave in the middle take no one else's answer with them,

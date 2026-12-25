@@ -1,0 +1,1 @@
+- `glyd cluster`: the ninth short request within a second through one session no longer fails with "one of the machines that run the model stopped answering". A machine takes eight connections a second from another; the one past them now waits for the next second.

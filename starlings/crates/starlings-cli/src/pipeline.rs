@@ -54,6 +54,11 @@ const DATA_WAIT: Duration = Duration::from_secs(60);
 /// The longest a stage waits for the stage before it to connect: that one may have to wait for a
 /// pass of the engine first.
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
+/// A stage's data port takes `ADMISSIONS_PER_ADDRESS` connections a second from one address and
+/// ends the next before its handshake: a stage whose connection was taken and ended so tries again
+/// this often, for as long as a second's count and a little more.
+const AGAIN_EVERY: Duration = Duration::from_millis(100);
+const AGAIN_FOR: Duration = Duration::from_millis(1500);
 /// #200: a request that has a lease's time and is not done pauses this long before its lease
 /// ends (a quarter of a shorter lease's time), at a token, and goes on in another run after the
 /// tokens it has.
@@ -1655,13 +1660,24 @@ impl<'a> Data<'a> {
         self.refused.set(self.refused.get() + refused);
         Ok(stream)
     }
+    /// A connection to the adjacent stage's data address. Where none is taken there the stage is
+    /// lost, at once; one that is taken and ended before its handshake may be one more than that
+    /// port takes in a second (many short requests one after another in one slot), and is tried
+    /// again (`AGAIN_FOR`).
     fn outgoing(&self, address: SocketAddr, grant: &StageGrant) -> Result<PeerStream> {
-        PeerStream::connect_stage(
-            TcpStream::connect_timeout(&address, Duration::from_secs(2))?,
-            self.stage.identity,
-            self.stage.pin,
-            grant.clone(),
-        )
+        let until = Instant::now() + AGAIN_FOR;
+        loop {
+            let made = PeerStream::connect_stage(
+                TcpStream::connect_timeout(&address, Duration::from_secs(2))?,
+                self.stage.identity,
+                self.stage.pin,
+                grant.clone(),
+            );
+            if !matches!(made, Err(Error::Transport)) || Instant::now() + AGAIN_EVERY > until {
+                return made;
+            }
+            std::thread::sleep(AGAIN_EVERY);
+        }
     }
     /// This stage's data connections, [in, out]. The pipeline connects in route order: the
     /// first stage connects to the second, each middle stage takes its connection from the
