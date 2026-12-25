@@ -80,7 +80,7 @@ impl Asked {
 }
 
 /// A request the listener admitted.
-pub(crate) enum Came {
+pub(crate) enum Admitted {
     Chat(ChatRequest, Passed),
     Tokens(PassedTokens),
     /// What is served here?
@@ -93,7 +93,7 @@ pub(crate) fn admit(
     admission: &ClientAdmission,
     binding: &GenerationBinding,
     route: &PipelineRoute,
-) -> Result<(Came, ClientResponse)> {
+) -> Result<(Admitted, ClientResponse)> {
     let mut came = None;
     let scope = Scope {
         model: binding.model.clone(),
@@ -101,13 +101,13 @@ pub(crate) fn admit(
     };
     let (_, response) = incoming.prepare_with_reasons(admission, &scope, |request| {
         came = Some(match (request.method.as_str(), request.path.as_str()) {
-            ("GET", FRONT_PATH) => Ok(Came::Front),
+            ("GET", FRONT_PATH) => Ok(Admitted::Front),
             ("POST", TOKENS_PATH) => {
-                taken(&request.body, route, crate::app::release()).map(Came::Tokens)
+                taken(&request.body, route, crate::app::release()).map(Admitted::Tokens)
             }
             _ => {
                 let (chat, passed) = chat_of(request, binding, true)?;
-                Ok(Came::Chat(chat, passed))
+                Ok(Admitted::Chat(chat, passed))
             }
         });
         Ok(())

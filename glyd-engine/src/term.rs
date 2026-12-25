@@ -99,13 +99,19 @@ impl<W: Write> Show<W> {
         let mut t = clean(text);
         match part {
             Part::Reasoning => {
-                if !self.thought {
+                if !self.thinking {
                     t = t.trim_start_matches('\n').to_string();
                     if t.is_empty() {
                         return;
                     }
                     (self.thought, self.thinking) = (true, true);
-                    self.put(&format!("{}\n", dim("Thinking...", self.styled)));
+                    // (a model may think again after a part of its answer: below that part, as the thinking before the answer is above it)
+                    let apart = match self.answer.as_str() {
+                        "" => "",
+                        a if a.ends_with('\n') => "\n",
+                        _ => "\n\n",
+                    };
+                    self.put(&format!("{apart}{}\n", dim("Thinking...", self.styled)));
                 }
                 self.put(&dim(&t, self.styled));
             }
@@ -245,6 +251,12 @@ mod tests {
         let (text, answer, thought) = shown(&[(Part::Reasoning, "hm")], true);
         assert_eq!(text, "\x1b[2mThinking...\x1b[0m\n\x1b[2mhm\x1b[0m\n\x1b[2m...done thinking.\x1b[0m\n\n");
         assert!(answer.is_empty() && thought);
+        // (a thought after a part of the answer, twice: each apart from the answer, which keeps none of them)
+        let again = [(Part::Content, "One."), (Part::Reasoning, "hm"), (Part::Content, "\nTwo.\n"), (Part::Reasoning, "\nso"), (Part::Content, "Three.")];
+        let (text, answer, thought) = shown(&again, false);
+        let (think, done) = ("Thinking...\n", "\n...done thinking.\n\n");
+        assert_eq!(text, format!("One.\n\n{think}hm{done}\nTwo.\n\n{think}so{done}Three.\n"));
+        assert_eq!((answer.as_str(), thought), ("One.\nTwo.\nThree.", true));
     }
 
     #[test]

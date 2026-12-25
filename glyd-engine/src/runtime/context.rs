@@ -322,6 +322,14 @@ impl Context {
         })
     }
 
+    /// A context whose server tells its callers what was found in the cache (`tell_cached`), for the checks and tests that read those counts.
+    #[cfg(any(test, feature = "dev"))]
+    pub fn telling() -> Arc<Context> {
+        let rt = Context::new();
+        rt.tell_cached.store(true, std::sync::atomic::Ordering::Relaxed);
+        rt
+    }
+
     /// The rate the model's prompts run at here, in tokens a second: the server's own prompt passes' once they have read `RATE_FROM` tokens (the scheduler's
     /// figures: the tokens of its passes over their time), else the rate its plan's kept runs measured on this GPU (`recorded_prefill`); None: neither yet.
     pub fn prefill_rate(&self) -> Option<f64> {

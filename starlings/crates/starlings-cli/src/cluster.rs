@@ -1111,6 +1111,8 @@ mod tests {
         for name in ["authority.json", "enrollment.sqlite"] {
             directory.create(name).unwrap();
         }
+        // (the earlier try has ended: Windows lets nobody lock a folder whose creator still has it open)
+        drop(directory);
         let paths = super::Paths {
             state: state.clone(),
             cache: state.join("cache"),
@@ -1122,7 +1124,8 @@ mod tests {
             assert_eq!(std::fs::metadata(state.join(name)).unwrap().len(), 0);
         }
         assert!(!state.join("cache").exists());
-        directory
+        starlings_security::PrivateDir::open(&state)
+            .unwrap()
             .write_atomic_durable("authority.json", b"{}")
             .unwrap();
         super::finished(&state, "authority.json").unwrap();

@@ -269,15 +269,22 @@ fn gate(phase: Option<&str>, position: Option<u64>) {
     }
 }
 /// COMPUTE_FIXTURE_PASS: a file with how many milliseconds a pass of the answers' next tokens
-/// takes now, of however many rows (as a GPU's does, nearly); none where it is not there.
+/// takes now, of however many rows (as a GPU's does, nearly); none where it is not there. Of
+/// several numbers the next pass takes the first, and the file keeps the others for those after it.
 fn pass() {
-    if let Some(ms) = std::env::var("COMPUTE_FIXTURE_PASS")
-        .ok()
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .and_then(|ms| ms.trim().parse().ok())
-    {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
+    let Ok(file) = std::env::var("COMPUTE_FIXTURE_PASS") else {
+        return;
+    };
+    let times = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut times = times.split_whitespace();
+    let Some(ms) = times.next().and_then(|ms| ms.parse().ok()) else {
+        return;
+    };
+    let after: Vec<&str> = times.collect();
+    if !after.is_empty() {
+        let _ = std::fs::write(&file, after.join(" "));
     }
+    std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 /// The token the last stage makes after the tokens `held`.
 fn made(held: &[u32], letters: Option<(u32, u32)>) -> u32 {

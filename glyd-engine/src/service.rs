@@ -191,7 +191,7 @@ pub(crate) fn random_hex(bytes: usize) -> String {
 }
 
 /// The account's secret, made (mode 0600) where there is none yet.
-fn ensure_secret() -> Result<String, String> {
+pub(crate) fn ensure_secret() -> Result<String, String> {
     let path = secret_path();
     if let Some(s) = read_secret() {
         return Ok(s);
@@ -420,7 +420,7 @@ fn challenge_of(query: &str) -> Option<&str> {
 /// address the connection reached and the port, so that a server's proof never passes for the service's (`proof`) nor the other way round, and a proof
 /// the real server gave on another address or port (to a program that holds the dialled one and passed the challenge on) is not the one asked for.
 #[cfg(test)]
-fn serve_proof_of(secret: &str, local: std::net::IpAddr, port: u16, challenge: &str) -> String {
+pub(crate) fn serve_proof_of(secret: &str, local: std::net::IpAddr, port: u16, challenge: &str) -> String {
     proof_of(Role::Serve, secret, local, port, challenge)
 }
 
@@ -465,7 +465,7 @@ pub const ANSWER_MOST: usize = 64 << 20;
 /// An answer read from `s` before `until` (the whole answer, not each read: a listener that sends one byte at a time is cut at the deadline), of at most
 /// `most` bytes in all: (status, body, whether the connection may carry another request: the answer said `Connection: keep-alive` and a length, and the
 /// body of that length is read, nothing past it). Err in words.
-fn read_answer(s: &mut TcpStream, until: Instant, most: usize) -> Result<(u16, String, bool), String> {
+pub(crate) fn read_answer(s: &mut TcpStream, until: Instant, most: usize) -> Result<(u16, String, bool), String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     // (where the head ends, the body's length, and whether the connection is kept)
@@ -518,6 +518,21 @@ fn read_answer(s: &mut TcpStream, until: Instant, most: usize) -> Result<(u16, S
     Ok((code, String::from_utf8_lossy(&buf[h..]).into_owned(), whole && keep && len.is_some()))
 }
 
+/// What is written on `s` goes out as it is written. A socket else holds a small write back while an earlier one is not acknowledged, and the other side puts that
+/// off (40 ms on Linux, 200 on Windows) once the connection has carried an answer: each request that follows a proof would wait that long. Said where a
+/// connection is opened or taken, so that nothing that writes on it has to know.
+pub(crate) fn at_once(s: &TcpStream) {
+    s.set_nodelay(true).ok();
+}
+
+/// `head` and `body` on `s`: in one write where the body is short, so that they go out together. (A long one is not copied for it.)
+fn write_both(s: &mut impl Write, head: &str, body: &[u8]) -> std::io::Result<()> {
+    if body.len() > 64 << 10 {
+        return s.write_all(head.as_bytes()).and_then(|()| s.write_all(body));
+    }
+    s.write_all(&[head.as_bytes(), body].concat())
+}
+
 /// Asks what answers on `addr` (an IP address and a port) for the proof of `secret` in `role` for a challenge made now: nothing but `GET /health?...` is sent,
 /// on a connection asked to be kept for the request that follows it.
 fn challenge(addr: (&str, u16), secret: &str, role: Role) -> Answer {
@@ -534,6 +549,7 @@ fn challenge(addr: (&str, u16), secret: &str, role: Role) -> Answer {
         Ok(s) => s,
         Err(e) => return Answer::Silent(e.to_string()),
     };
+    at_once(&s);
     s.set_write_timeout(Some(CHALLENGE_TIME)).ok();
     if let Err(e) = s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {a}\r\nConnection: keep-alive\r\n\r\n").as_bytes()) {
         return Answer::Silent(e.to_string());
@@ -1185,7 +1201,7 @@ struct Child {
 }
 
 /// Asks a child to end (SIGTERM: a model's server drains and exits); false where it cannot be asked (Windows: it is killed).
-fn ask_to_end(child: &std::process::Child) -> bool {
+pub(crate) fn ask_to_end(child: &std::process::Child) -> bool {
     #[cfg(unix)]
     {
         extern "C" {
@@ -2412,10 +2428,6 @@ impl Stream {
         !matches!(self, Stream::Plain(_))
     }
 
-    fn set_nodelay(&self, on: bool) -> std::io::Result<()> {
-        self.tcp().set_nodelay(on)
-    }
-
     /// A read within `until`, the whole of it: one socket read given what is left (`server::read_until_deadline`), or over TLS each of the socket's reads the
     /// read makes given what is left then (`tls::Blocking::read_until`), so that a client that spaces its bytes cannot hold the connection past `until`.
     fn read_until(&mut self, until: Instant, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -2648,7 +2660,7 @@ fn respond_kept(s: &mut Stream, code: u16, ctype: &str, body: &str, kept: bool) 
         id_line(),
         if kept { "keep-alive" } else { "close" }
     );
-    let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.as_bytes()));
+    let _ = write_both(s, &head, body.as_bytes());
     let _ = s.flush();
 }
 
@@ -2686,6 +2698,7 @@ pub fn send_as(
 ) -> Result<(u16, String), String> {
     let a: SocketAddr = addr.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("no address")?;
     let mut s = TcpStream::connect_timeout(&a, timeout).map_err(|e| e.to_string())?;
+    at_once(&s);
     send_on(&mut s, a, method, path, body, key, auth, Instant::now() + timeout)
 }
 
@@ -2945,7 +2958,7 @@ fn client_left(s: &mut Stream) -> bool {
 }
 
 /// The name a downloaded model is listed by (`/v1/models`, `/api/tags`): its manifest name, with its level where it is not penguin, else its repo.
-fn local_id(l: &models::Local) -> String {
+pub(crate) fn local_id(l: &models::Local) -> String {
     l.name.clone().map(|n| if l.level == "penguin" { n } else { format!("{n}:{}", l.level) }).unwrap_or_else(|| l.repo.clone())
 }
 
@@ -3550,7 +3563,6 @@ impl Server {
         // (tries of a replica that did not take the request at all: its program has just ended and the pool has not seen it yet)
         let mut refused = 0;
         let mut asked = first.to_string().into_bytes();
-        s.set_nodelay(true).ok();
         loop {
             let key = self.key.as_ref().filter(|_| key_ok(&self.key, req.header("authorization"))).map(|k| crate::ops::key_id(k));
             let caller = s.peer_addr().ok().map(|a| caller_value(&self.secret, lease.port, a.ip(), key, &answer_id(None), now_secs()));
@@ -3731,9 +3743,7 @@ impl Server {
                     page.len(),
                     crate::server::PAGE_HEADERS
                 );
-                if s.write_all(head.as_bytes()).is_ok() && req.method == "GET" {
-                    let _ = s.write_all(page.as_bytes());
-                }
+                let _ = write_both(&mut s, &head, if req.method == "GET" { page.as_bytes() } else { b"" });
                 let _ = s.flush();
             }
             // (Ollama's clients ask HEAD / first, whether a server is up: `ollama pull` and `ollama rm` stop on anything but a 200)
@@ -4001,7 +4011,7 @@ fn send_up(req: &Request, port: u16, caller: Option<&str>) -> Result<TcpStream, 
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str(&format!("Content-Length: {}\r\n\r\n", req.body.len()));
-    if up.write_all(head.as_bytes()).and_then(|_| up.write_all(&req.body)).is_err() {
+    if write_both(&mut up, &head, &req.body).is_err() {
         return Err("the model's program is not answering");
     }
     Ok(up)
@@ -4012,7 +4022,6 @@ fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) 
         Ok(up) => up,
         Err(why) => return error(client, 503, why),
     };
-    client.set_nodelay(true).ok();
     let mut buf = [0u8; 16 << 10];
     loop {
         match up.read(&mut buf) {
@@ -4423,6 +4432,7 @@ fn serve_with(
                     continue;
                 }
             };
+            at_once(&s);
             // (a place among the service's connections and its address's share: past either, 503 at once and the connection let go)
             let slot = match accept.conns.admit(s.peer_addr().ok().map(|a| a.ip())) {
                 Ok(slot) => slot,
@@ -4466,7 +4476,7 @@ fn serve_with(
 // ---- the commands ----------------------------------------------------------------------------------------------------------------------------------------------
 
 /// The port the service commands look at: --port, else GLYD_SERVICE_PORT, else the config file's (`[global]`'s `port`, which the service starts on), else the default.
-fn port_of(a: &Args) -> Result<u16, String> {
+pub(crate) fn port_of(a: &Args) -> Result<u16, String> {
     let env = |k: &str| std::env::var(k).ok();
     match a.flag("port") {
         Some(p) => p.parse().map_err(|_| format!("--port {p}: not a port")),
@@ -8212,6 +8222,60 @@ pub(crate) mod tests {
             send_proved(("127.0.0.1", silent_port().unwrap()), SECRET, Role::Service, "GET", "/", None, None, None, Duration::from_secs(1)),
             Err(NotSent::Silent(_))
         ));
+    }
+
+    /// A request that follows a proof, and the answer to it, do not wait for the other side's acknowledgement of what was written before: on a connection
+    /// that has carried an answer the other side puts it off (40 ms on Linux, 200 on Windows). The least of five of each is held to 20 ms, so that a
+    /// computer with much else to do does not decide it.
+    #[test]
+    fn a_request_after_a_proof_does_not_wait_for_an_acknowledgement() {
+        const WAIT: Duration = Duration::from_millis(20);
+        // (what the service passes on to a model's server: from the first byte of the request to the last of its body)
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten().take(5) {
+                let mut s = Stream::Plain(s);
+                let challenged = read_request(&mut s, &crate::server::Times::default()).unwrap();
+                let c = challenge_of(challenged.path.split_once('?').unwrap().1).unwrap();
+                respond_kept(&mut s, 200, "application/json", &serde_json::json!({"proof": serve_proof_for_test(port, c)}).to_string(), true);
+                s.read_exact(&mut [0]).unwrap();
+                let first = Instant::now();
+                let mut got = Vec::new();
+                while !got.ends_with(b"the words") {
+                    let mut b = [0; 4096];
+                    let n = s.read(&mut b).unwrap();
+                    assert!(n > 0, "{}", String::from_utf8_lossy(&got));
+                    got.extend_from_slice(&b[..n]);
+                }
+                tell.send(first.elapsed()).unwrap();
+            }
+        });
+        let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        let req = Request { method: "POST".into(), path: "/v1/chat/completions".into(), headers, body: b"the words".to_vec() };
+        let passed: Vec<Duration> = (0..5)
+            .map(|_| {
+                let up = send_up(&req, port, None).unwrap();
+                let took = told.recv_timeout(Duration::from_secs(30)).unwrap();
+                drop(up);
+                took
+            })
+            .collect();
+        // (what a command asks the service: from the request to the end of the answer)
+        let f = Fakes::new();
+        let (addr, _sv) = live_service(&f, None, Some("sk-k"), true);
+        let asked: Vec<Duration> = (0..5)
+            .map(|_| {
+                let mut c = proved_service(addr.port(), SECRET).unwrap();
+                let t = Instant::now();
+                let (code, _) = send_on(&mut c, addr, "GET", "/v1/glyd/service", None, Some("sk-k"), None, t + Duration::from_secs(30)).unwrap();
+                assert_eq!(code, 200);
+                t.elapsed()
+            })
+            .collect();
+        let late = |t: &[Duration]| t.iter().min().unwrap() >= &WAIT;
+        assert!(!late(&passed) && !late(&asked), "a request's body after its head: {passed:?}; a command's whole answer: {asked:?}");
     }
 
     /// A command's answer from a program on this computer is bounded (#1295): one that sends a byte at a time is cut at the request's deadline, for the

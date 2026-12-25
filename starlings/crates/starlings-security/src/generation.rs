@@ -62,6 +62,8 @@ struct Guard {
     deadline: Instant,
     certificate_expires: i64,
     wall_high: Mutex<i64>,
+    /// When a check that the coordinator's policy passed began (`recheck`).
+    passed: Mutex<Option<Instant>>,
 }
 impl Guard {
     fn close(&self) -> bool {
@@ -70,11 +72,25 @@ impl Guard {
         first
     }
     fn check(&self) -> Result<()> {
+        self.checked(false)
+    }
+    /// `check` where one has just been made: at the start of a record that follows another. What
+    /// the coordinator's policy passed less than `RECHECK` ago is not asked again, as inside one
+    /// frame of data; the times are, and whether the channel was closed, as a revocation by this
+    /// process does at once. That policy has one lock, and the coordinator exchanges thousands of
+    /// records a second where 8 stages serve 16 requests (#200).
+    fn recheck(&self) -> Result<()> {
+        self.checked(true)
+    }
+    fn checked(&self, reuse: bool) -> Result<()> {
+        let began = Instant::now();
         let mut _phase = "clock";
         let result = (|| {
-            let wall = crate::now()?;
-            _phase = "clock_lock";
+            // (the clock is read with the lock held: a thread set aside between the two would find
+            // another's later second, and take that for a clock that went back)
             let mut high = self.wall_high.lock().map_err(|_| Error::Denied)?;
+            _phase = "clock_read";
+            let wall = crate::now()?;
             _phase = "closed";
             if self.closed.load(Ordering::Acquire) {
                 return Err(Error::Expired);
@@ -101,6 +117,11 @@ impl Guard {
                     }
                 }
                 Authorization::Coordinator { access, live } => {
+                    _phase = "passed";
+                    let passed = *self.passed.lock().map_err(|_| Error::Denied)?;
+                    if reuse && passed.is_some_and(|at| at.elapsed() < transport::RECHECK) {
+                        return Ok(());
+                    }
                     _phase = "coordinator_policy";
                     let state = access.lock()?;
                     _phase = "coordinator_draining";
@@ -123,6 +144,7 @@ impl Guard {
                     state.allows(live.local.node, &self.binding.model, Action::Control)?;
                     _phase = "infer_permission";
                     state.allows(live.peer.node, &self.binding.model, Action::Infer)?;
+                    *self.passed.lock().map_err(|_| Error::Denied)? = Some(began);
                 }
             }
             Ok(())
@@ -275,6 +297,7 @@ impl GenerationStream {
             closed: AtomicBool::new(false),
             certificate_expires,
             wall_high: Mutex::new(wall),
+            passed: Mutex::new(None),
             deadline: Instant::now() + LIFETIME.min(Duration::from_secs(lifetime)),
         });
         guard.check()?;
@@ -297,7 +320,7 @@ impl GenerationStream {
         &self.guard.binding
     }
     pub(crate) fn coordinator_context(&self) -> Result<(Access, NodeId)> {
-        self.guard.check()?;
+        self.guard.recheck()?;
         match &self.guard.authorization {
             Authorization::Coordinator { access, live } => Ok((access.clone(), live.peer.node)),
             _ => Err(Error::Denied),
@@ -315,10 +338,10 @@ impl GenerationStream {
         self.remaining_records -= 1;
         Ok(())
     }
-    fn start(&mut self, wait: Duration) -> Result<()> {
-        self.guard.check()?;
+    fn start(&mut self) -> Result<()> {
+        self.guard.recheck()?;
         self.wire
-            .set_deadline(self.guard.deadline.min(Instant::now() + wait));
+            .set_deadline(self.guard.deadline.min(Instant::now() + RECORD_TIME));
         Ok(())
     }
     pub fn send_record(&mut self, record: &impl Serialize) -> Result<()> {
@@ -330,7 +353,7 @@ impl GenerationStream {
         limit: usize,
     ) -> Result<()> {
         let result = (|| {
-            self.start(RECORD_TIME)?;
+            self.start()?;
             let bytes = serde_json::to_vec(record)?;
             if bytes.len() > limit {
                 return Err(Error::Capacity);
@@ -347,19 +370,11 @@ impl GenerationStream {
         result
     }
     pub fn receive_record<T: DeserializeOwned>(&mut self) -> Result<T> {
-        self.receive_record_within(RECORD_TIME)
-    }
-    /// `receive_record`, of a record that may take up to `wait` to come (its sender has other
-    /// requests' work to end first). A peer that is gone ends the wait at once.
-    pub fn receive_record_within<T: DeserializeOwned>(&mut self, wait: Duration) -> Result<T> {
-        self.receive(starlings_protocol::MAX_JSON_BYTES, wait)
+        self.receive_record_limit(starlings_protocol::MAX_JSON_BYTES)
     }
     pub(crate) fn receive_record_limit<T: DeserializeOwned>(&mut self, limit: usize) -> Result<T> {
-        self.receive(limit, RECORD_TIME)
-    }
-    fn receive<T: DeserializeOwned>(&mut self, limit: usize, wait: Duration) -> Result<T> {
         let result = (|| {
-            self.start(wait)?;
+            self.start()?;
             let mut prefix = [0; 4];
             self.wire.read_exact(&mut prefix)?;
             let length = u32::from_be_bytes(prefix) as usize;

@@ -739,6 +739,77 @@ fn flow_truncation_and_local_cancel_release_only_unexecuted_host_buffers() {
     }
 }
 
+/// A flow may be long in coming (its deadline here is a minute away), but once it has begun all of
+/// it comes in a frame's ten seconds: a peer that sends the first bytes and then holds back the
+/// rest does not keep the wait's time. The first bytes are a frame's, or a TLS record's own, of
+/// which nothing is a frame's yet. The control: a frame that begins late and is whole is taken.
+#[test]
+fn a_flow_that_has_begun_ends_in_a_frames_time() {
+    let run = |first: &str| {
+        let f = Fixture::new();
+        let h = f.header(&vectors()[0]);
+        let (mut sender, mut receiver) = f.connect(&h);
+        let admission = [f.admission(&receiver.peer, h.clone())];
+        let source = f.admission(&sender.peer, h.clone());
+        let budget = ReceiveBudget::new(8, 8, 8).unwrap();
+        let mut flow = receiver
+            .begin_receive(
+                &admission,
+                &budget,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        flow.grant_credit(8).unwrap();
+        sender.receive(&source, |_| ()).unwrap();
+        thread::scope(|threads| {
+            let (end, ended) = std::sync::mpsc::channel::<()>();
+            let sending = threads.spawn(move || {
+                thread::sleep(Duration::from_secs(1));
+                let begun = Instant::now();
+                if first == "a TLS record" {
+                    use std::io::Write;
+                    let mut socket = sender.peer.socket().unwrap();
+                    socket.write_all(&[0x17, 3, 3]).unwrap();
+                } else {
+                    sender
+                        .peer
+                        .frame_until(Instant::now() + Duration::from_secs(10), |io| {
+                            let (prefix, bytes) =
+                                DataHeader::Tensor(h.clone()).encode(FixtureMode::Reject)?;
+                            io.write_all(&prefix.bytes())?;
+                            if first == "whole" {
+                                io.write_all(&bytes)?;
+                                io.write_all(&[1; 8])?;
+                            }
+                            io.flush()?;
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                // (the connection stays open)
+                let _ = ended.recv();
+                begun
+            });
+            let got = flow.receive_chunk();
+            let at = Instant::now();
+            drop(end);
+            (got, at - sending.join().unwrap())
+        })
+    };
+    let cases = ["whole", "a frame", "a TLS record"];
+    let ran: Vec<_> = thread::scope(|threads| {
+        let runs = cases.map(|first| threads.spawn(move || run(first)));
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    println!("BEGUN {:?}", cases.iter().zip(&ran).collect::<Vec<_>>());
+    assert_eq!(ran[0].0, Ok(()));
+    for (got, took) in &ran[1..] {
+        assert!(got.is_err());
+        let ten = Duration::from_millis(9_500)..Duration::from_secs(13);
+        assert!(ten.contains(took), "{took:?}");
+    }
+}
+
 #[test]
 fn flow_expired_final_handoff_aborts_generation_after_releasing_host_buffers() {
     let f = Fixture::new();

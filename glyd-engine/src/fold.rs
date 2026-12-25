@@ -2719,6 +2719,26 @@ fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bo
     Ok(Some(tiles.clamp(1, most.max(1))))
 }
 
+/// The pairs an expert, on average over the layer's experts, up to which the step products take an expert's pairs 16 at a time however many tokens the call has. A group of 16 leaves room for two
+/// blocks at a time on a processor, where one of 32 or 64 has a processor to itself; an expert with more pairs than a group has its weights read once more for each further group, and somewhere past
+/// this count that costs more than the second block brings. (Measured on an L40S and an H100 PCIe at the shapes of three models, with a gate and without one, in the layouts of four to six bits.)
+const MOE_SMALL_GROUPS: i64 = 24;
+
+/// The tiles of 16 pairs an expert's group has in the step products (1, 2 or 4) for a call of `t` tokens with `p` pairs over `experts` experts; `first`: the layer's first product. A pair's sums are its
+/// own whatever its group holds, so this is a matter of time alone. (GLYD_ENGINE_MOE_SMALL: `MOE_SMALL_GROUPS`. GLYD_ENGINE_MOE_TILES, and _GU and _DN for the first and the second product alone: that
+/// many tiles whatever the call.)
+fn moe_groups(t: i64, p: i64, experts: i64, first: bool, smem64: bool) -> i64 {
+    let asked = tuned(crate::tune!("GLYD_ENGINE_MOE_TILES"), 0);
+    let asked = if first { tuned(crate::tune!("GLYD_ENGINE_MOE_TILES_GU"), asked) } else { tuned(crate::tune!("GLYD_ENGINE_MOE_TILES_DN"), asked) };
+    match asked {
+        n @ (1 | 2) => n,
+        4 if !smem64 => 4,
+        _ if t <= 16 || p <= tuned(crate::tune!("GLYD_ENGINE_MOE_SMALL"), MOE_SMALL_GROUPS) * experts => 1,
+        _ if t <= 32 || smem64 => 2,
+        _ => 4,
+    }
+}
+
 /// `GpuOps::moe` and `moe_placed` (y = the experts' products of the plan's pairs, act 0, 1 SiLU or 2 GELU, weighted sums by `weights` and `ids`) by the
 /// engine's kernels where the library's plan takes its step products (mma_moe_kernel) in their default variants, as it does for every call; false where
 /// the library takes it (the prompt kernel and the rows kernel, which a development build's GLYD_GPU_MOE_BIG and GLYD_GPU_MOE_ROWS ask for; another
@@ -2768,13 +2788,7 @@ pub unsafe fn moe(
         return Ok(false);
     }
     // the plan's choices as mma_moe_run makes them, the variables at their defaults (and at most 32 tokens a group where a block has 64 KiB of shared memory)
-    let mt = if t <= 16 {
-        1
-    } else if t <= 32 || crate::dev::smem64() {
-        2
-    } else {
-        4
-    };
+    let mt = moe_groups(t, p, experts, gather, crate::dev::smem64());
     // (the step products for every call, as mma_moe_run: the prompt kernel and the rows kernel where a development build asks for them alone)
     let big_set = tuned(crate::tune!("GLYD_GPU_MOE_BIG"), -1);
     let big = if act != 0 { tuned(crate::tune!("GLYD_GPU_MOE_BIG_GU"), big_set) } else { tuned(crate::tune!("GLYD_GPU_MOE_BIG_DN"), big_set) };
@@ -3487,7 +3501,7 @@ pub fn check(only: Option<&str>) -> Result<()> {
     }
     say("the KV cache's sizes, a page's image and the decode's workspace", n, bad);
     type Check = fn(&crate::dev::Dev, &crate::ffi::Lib) -> Result<(usize, Vec<String>)>;
-    let checks: [(&str, Check); 10] = [
+    let checks: [(&str, Check); 11] = [
         ("the experts' plan (moe_way), the engine's kernels against the library's (one warp and one block, ids out of range among them)", route_check),
         (
             "the 12-bit pages' write, unpack and gather, and the decode and prompt attention over them and over a bf16 cache: the engine's kernels against the library's",
@@ -3510,6 +3524,7 @@ pub fn check(only: Option<&str>) -> Result<()> {
             mid_check,
         ),
         ("the mma layouts' unpacking and rows by id, the engine's kernels against the library's (every bf16 of each layout, whole and a row block)", unpack_check),
+        ("an embedding's rows for a prompt's tokens, read by id, against the matrix unpacked in blocks (rows of each layout)", lookup_check),
     ];
     // (a census of the launches: which of kernels/fold.cu's kernels these checks ran on this GPU)
     crate::dev::kprof_start();
@@ -5095,6 +5110,56 @@ fn unpack_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, 
     Ok((n, bad))
 }
 
+/// `foldcheck`'s lookup of a prompt's tokens (`Dyn::embed`): random weights of each layout, their rows read by id in one launch against the same matrix unpacked in blocks of 64 rows: one token many
+/// times with the vocabulary's last among them, and every row once in a shuffled order. (rows compared, differences)
+#[cfg(feature = "dev")]
+fn lookup_check(dev: &crate::dev::Dev, _: &crate::ffi::Lib) -> Result<(usize, Vec<String>)> {
+    use crate::dev::Buf;
+    let mut seed = 0x1F83_D9AB_FB41_BD6Bu64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (mut n, mut bad) = (0, Vec::new());
+    let (rows, cols) = (256usize, 1024usize);
+    let mut every: Vec<i64> = (0..rows as i64).collect();
+    (1..rows).rev().for_each(|i| every.swap(i, (next() % (i as u64 + 1)) as usize));
+    let one: Vec<i64> = (0..rows).map(|i| if i % 10 == 3 { rows as i64 - 1 } else { 5 }).collect();
+    for (name, p) in test_packs(rows, cols, &mut next) {
+        let Some(p) = p else {
+            bad.push(format!("{name}: glyd-gpu's packer did not pack the random weights"));
+            continue;
+        };
+        let pb = crate::weights::upload_packed(p)?;
+        let (blocks, got) = (Buf::new(rows * cols * 2)?, Buf::new(rows * cols * 2)?);
+        for at in (0..rows).step_by(64) {
+            // SAFETY: the pack's buffers and room for the matrix, live.
+            unsafe { unpacker(&pb.pack).and_then(|u| unpack(u, &pb.pack, at as i64, 64, blocks.ptr + (at * cols * 2) as u64, dev.stream))? };
+        }
+        synced(dev, || format!("the blocks unpacked, {name}"))?;
+        let mut whole = vec![0u16; rows * cols];
+        blocks.read(0, &mut whole)?;
+        for (kind, ids) in [("one token many times, and the last", &one), ("every token once", &every)] {
+            let idb = Buf::new(8 * rows)?;
+            idb.write(0, ids)?;
+            got.fill_async(0x5A, dev.stream)?;
+            // SAFETY: the pack's buffers, the ids and an output of as many rows, live; the same stream.
+            let took = unsafe { self::rows(&pb.pack, idb.ptr, rows as i64, got.ptr, dev.stream) };
+            synced(dev, || format!("a prompt's rows by id, {name}"))?;
+            let mut v = vec![0u16; rows * cols];
+            got.read(0, &mut v)?;
+            let wrong = ids.iter().zip(v.chunks(cols)).filter(|(&id, row)| whole[id as usize * cols..(id as usize + 1) * cols] != **row).count();
+            n += rows;
+            if !matches!(took, Ok(true)) || wrong > 0 {
+                bad.push(format!("{name}, {kind}: {wrong} of {rows} rows are not the unpacked matrix's"));
+            }
+        }
+    }
+    Ok((n, bad))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5589,6 +5654,21 @@ mod tests {
             [((8, 9), "NVIDIA GeForce RTX 4080 SUPER"), ((8, 6), "NVIDIA A10G"), ((9, 0), "NVIDIA H100 80GB HBM3"), ((12, 0), "NVIDIA GeForce RTX 5090")]
         {
             assert!(!wide_class(gpu_code(cc, name), Unpacker::Tiered), "{name}");
+        }
+    }
+
+    /// The step products take an expert's pairs 16 at a time up to 16 tokens, and beyond them while the experts have few pairs each, which the count of experts decides and not the count of tokens. A
+    /// block with 64 KiB of shared memory never takes 64 at a time.
+    #[test]
+    fn the_experts_pairs_are_taken_in_small_groups_while_an_expert_has_few() {
+        let of = |t: i64, k: i64, experts: i64| moe_groups(t, t * k, experts, true, false);
+        // (256 experts, 8 a token: 24 pairs an expert are 768 tokens; 128 with 6 a token: 512)
+        assert_eq!([1, 16, 17, 64, 768, 769, 2048].map(|t| of(t, 8, 256)), [1, 1, 1, 1, 1, 4, 4]);
+        assert_eq!([16, 17, 64, 512, 513, 2048].map(|t| of(t, 6, 128)), [1, 1, 1, 1, 4, 4]);
+        // (few experts have many pairs each from the 25th token on, and there the groups go by the tokens)
+        assert_eq!([16, 24, 25, 32, 33].map(|t| of(t, 8, 8)), [1, 1, 2, 2, 4]);
+        for t in [1, 17, 64, 2048] {
+            assert!(moe_groups(t, t * 8, 8, false, true) <= 2, "{t}");
         }
     }
 

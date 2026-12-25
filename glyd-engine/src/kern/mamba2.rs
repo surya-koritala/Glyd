@@ -13,6 +13,30 @@ pub const MAMBA2_HEAD: usize = 64;
 pub const MAMBA2_STATE: usize = 128;
 pub const MAMBA2_CHUNK: usize = 128;
 
+/// Bytes of dynamic shared memory `nh_scan` takes (kernels/scan.cu, SC_SMEM): a chunk's inputs twice, its products' pairs and its sums.
+const SCAN_SMEM: u32 = {
+    let (t, state, part) = (32, 2 * MAMBA2_STATE + 16, MAMBA2_HEAD + 16);
+    (2 * (t * (2 * state + part) + 4 * t) + 2 * MAMBA2_STATE * part + 2 * t * (2 * t + 16) + 2 * t * part + 3 * 4 * t) as u32
+};
+
+/// Whether a prompt's scan runs in one launch (kernels/scan.cu), its products on the tensor cores, on a GPU of this code (`fold::gpu_code`): an L40S and an H100 of
+/// the PCIe card, where both ways were timed and one launch took less at every length from 2 to 2,048 tokens, and an H100 of the other form, which has more of the same
+/// processors. The other classes keep the five launches until they are timed. The two ways differ in the last bits, so this is a table: two GPUs of one class answer
+/// alike.
+fn one_launch_on(code: i64) -> bool {
+    use crate::fold::{H100, L40S, PCIE};
+    [L40S + 89, PCIE + 90, H100 + 90].contains(&code)
+}
+
+/// The same for the GPU `dev`, whose blocks must have the shared memory it takes; a development build's GLYD_ENGINE_SCAN=one and =five ask for one way.
+pub fn one_launch(dev: &Dev) -> bool {
+    !crate::dev::smem64()
+        && match crate::tune!("GLYD_ENGINE_SCAN").as_deref() {
+            Some(way) => way == "one",
+            None => one_launch_on(crate::fold::gpu_code(dev.cc_pair(), &dev.name)),
+        }
+}
+
 /// The Mamba-2 chunked scan's buffers for up to `rows` tokens a call: dt and its running sum, C B^T of every chunk and group, every chunk's own state.
 pub struct SsdWs {
     pub rows: usize,
@@ -51,11 +75,16 @@ pub struct KernMamba2 {
     states: crate::kt::nh_ssd_states,
     pass: crate::kt::nh_ssd_pass,
     scan_y: crate::kt::nh_ssd_y,
+    scan: crate::kt::nh_scan,
     gnorm: crate::kt::nh_gated_norm,
 }
 
 impl KernMamba2 {
     pub fn load(dev: &Dev) -> Result<KernMamba2> {
+        let scan: crate::kt::nh_scan = dev.typed()?;
+        if !crate::dev::smem64() {
+            scan.allow_smem(SCAN_SMEM)?;
+        }
         Ok(KernMamba2 {
             conv: dev.typed()?,
             conv_rows: dev.typed()?,
@@ -66,6 +95,7 @@ impl KernMamba2 {
             states: dev.typed()?,
             pass: dev.typed()?,
             scan_y: dev.typed()?,
+            scan,
             gnorm: dev.typed()?,
         })
     }
@@ -175,6 +205,31 @@ impl KernMamba2 {
         launch!(self.scan_y, [nch, nh as u32, 2], [256, 1, 1], s; xc, cs, ws.dtv.ptr, ws.acum.ptr, ws.g.ptr, ws.st.ptr, d, y, n, nh, ng)
     }
 
+    /// `ssd` in one launch, without buffers: a block a head's 32 channels, which keeps their state from the first token to the last.
+    ///
+    /// # Safety
+    /// As `conv`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scan(
+        &self,
+        s: Stream,
+        xc: u64,
+        cs: i32,
+        dtr: u64,
+        dts: i32,
+        dt_bias: u64,
+        a_log: u64,
+        d: u64,
+        state: u64,
+        y: u64,
+        n: i32,
+        nh: i32,
+        ng: i32,
+        dt_min: f32,
+    ) -> Result<()> {
+        launch!(self.scan, [nh as u32, (MAMBA2_HEAD / 32) as u32, 1], [256, 1, 1], smem SCAN_SMEM, s; xc, cs, dtr, dts, dt_bias, a_log, d, state, y, n, nh, ng, dt_min)
+    }
+
     /// The gated norm of n rows, in place on y [n, di]: z at z[t * zs ..], the weight bf16 [di], ng groups of di / ng channels (at most 1024).
     ///
     /// # Safety
@@ -185,5 +240,25 @@ impl KernMamba2 {
             return err(format!("a gated norm of {di} channels in {ng} groups: not supported"));
         }
         launch!(self.gnorm, [n, ng as u32, 1], [256, 1, 1], s; y, z, zs, w, di, ng, eps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The classes of the table take the one launch, an A100's PCIe card (a class by its name alone) and every other keep the five.
+    #[test]
+    fn a_prompts_scan_runs_in_one_launch_on_an_l40s_and_an_h100() {
+        let of = |cc, name| super::one_launch_on(crate::fold::gpu_code(cc, name));
+        assert!(of((8, 9), "NVIDIA L40S") && of((9, 0), "NVIDIA H100 PCIe") && of((9, 0), "NVIDIA H100 80GB HBM3"));
+        for (cc, name) in [
+            ((8, 9), "NVIDIA L4"),
+            ((8, 9), "NVIDIA GeForce RTX 4090"),
+            ((8, 9), "NVIDIA L40"),
+            ((8, 6), "NVIDIA A10"),
+            ((8, 0), "NVIDIA A100-PCIE-40GB"),
+            ((12, 0), "NVIDIA GeForce RTX 5090"),
+        ] {
+            assert!(!of(cc, name), "{name}");
+        }
     }
 }

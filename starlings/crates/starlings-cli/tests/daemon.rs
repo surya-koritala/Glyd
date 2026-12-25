@@ -4796,6 +4796,11 @@ fn pipeline_fake_engine_serves_two_requests_at_once() {
     for (prompt, sse) in prompts.iter().zip(&together) {
         thread::sleep(Duration::from_millis(200));
         let (alone, _) = cluster.chat(prompt, 30, (0.0, 1.0, 1), true);
+        assert!(
+            alone.trim_end().ends_with("data: [DONE]"),
+            "{alone}\n{}",
+            cluster.logs()
+        );
         assert_eq!(sse_text(sse), sse_text(&alone), "{prompt}");
         assert_eq!(sse_text(sse).len(), 30);
     }
@@ -4931,6 +4936,164 @@ fn pipeline_fake_engine_eight_requests_share_their_passes() {
     cluster.stop();
 }
 
+/// Sends a daemon's process a signal, as `kill` does.
+#[cfg(all(feature = "test-backend", unix))]
+fn signal(daemon: &Daemon, name: &str) {
+    let id = daemon.child.id().to_string();
+    let sent = Command::new("kill").args([name, &id]).status().unwrap();
+    assert!(sent.success(), "{name} {id}");
+}
+/// The log's lines that begin with `line`.
+#[cfg(all(feature = "test-backend", unix))]
+fn lines_of(daemon: &Daemon, line: &str) -> usize {
+    let log = log_text(&daemon.log);
+    log.lines().filter(|l| l.starts_with(line)).count()
+}
+/// How long until the daemon's log has another line that begins with `line`, while `stopped`, a
+/// process of the cluster, is stopped (`kill -STOP`): its connections stay open and nothing comes
+/// from them, as after a cable is pulled. It goes on afterwards.
+#[cfg(all(feature = "test-backend", unix))]
+fn until_said(stopped: &Daemon, daemon: &Daemon, line: &str) -> Option<Duration> {
+    let before = lines_of(daemon, line);
+    signal(stopped, "-STOP");
+    let from = Instant::now();
+    let mut said = None;
+    while said.is_none() && from.elapsed() < Duration::from_secs(40) {
+        thread::sleep(Duration::from_millis(20));
+        said = (lines_of(daemon, line) > before).then(|| from.elapsed());
+    }
+    signal(stopped, "-CONT");
+    said
+}
+
+/// #200 with the stand-in engine: what a stage waits for may take long, and a machine that falls
+/// silent without closing its connections ends the wait soon. The control first: one pass of twelve
+/// seconds on the first stage, for which the last waits, with one request's data and with the next
+/// command of another, whose prompt the first stage cannot count before; both answers are whole.
+/// Then the last stage's process is stopped in an answer: the first gives the request up. Then the
+/// coordinator's, while the last stage has a request's place and waits for its next command: it
+/// gives the place back. Both go on, and the cluster answers as before.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+fn pipeline_fake_engine_a_silent_machine_ends_the_waits_for_it() {
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let pass = model.join("pass-ms");
+    let environment = [(
+        "COMPUTE_FIXTURE_PASS".to_owned(),
+        pass.to_str().unwrap().to_owned(),
+    )]
+    .into();
+    let (stages, manifest, layers) = pipeline_stages_with(
+        &engine,
+        &model,
+        &environment,
+        &[[0, 1], [1, 2]],
+        (128, 4, 40, 40),
+        2,
+    );
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 60_000, vec![], None, 0);
+    let ask = |text: &str, tokens| cluster.chat(text, tokens, (0.0, 1.0, 1), true);
+    let whole = |sse: &str| {
+        assert!(
+            sse.trim_end().ends_with("data: [DONE]"),
+            "{sse}\n{}",
+            cluster.logs()
+        );
+        sse_text(sse)
+    };
+    let (one, two) = ("REPEAT abc abd", "REPEAT xyz xyw");
+    let alone = [whole(&ask(one, 8).0), whole(&ask(two, 8).0)];
+    let long = whole(&ask(one, 40).0);
+    // A request whose second token takes a pass of `ms`, and, once that pass runs, `then`.
+    let in_a_pass = |ms: u32, then: &(dyn Fn() -> String + Sync)| {
+        fs::write(&pass, format!("{ms} 10")).unwrap();
+        thread::scope(|threads| {
+            let first = threads.spawn(|| ask(one, 8));
+            let begun = Instant::now();
+            while fs::read_to_string(&pass).unwrap() != "10" {
+                assert!(begun.elapsed() < Duration::from_secs(60), "no pass");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let after = then();
+            (first.join().unwrap(), after)
+        })
+    };
+    let from = std::sync::Mutex::new(Duration::ZERO);
+    let ((first, took), second) = in_a_pass(12_000, &|| {
+        let (sse, took) = ask(two, 8);
+        *from.lock().unwrap() = took;
+        sse
+    });
+    assert_eq!([whole(&first), whole(&second)], alone);
+    let waited = [took, *from.lock().unwrap()];
+    assert!(
+        waited.iter().all(|w| *w > Duration::from_secs(11)),
+        "{waited:?}"
+    );
+
+    // (a machine that was stopped is out of the cluster until it has been heard again)
+    let until_answered = || {
+        fs::write(&pass, "10").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (sse, _) = ask(two, 8);
+            if sse.trim_end().ends_with("data: [DONE]") {
+                return sse_text(&sse);
+            }
+            assert!(Instant::now() < deadline, "{sse}\n{}", cluster.logs());
+            thread::sleep(Duration::from_millis(500));
+        }
+    };
+    let [head, tail] = [&cluster.workers[0], &cluster.workers[1]];
+    fs::write(&pass, "100").unwrap();
+    let (stage, answer) = thread::scope(|threads| {
+        let answer = threads.spawn(|| ask(one, 40).0);
+        let begun = Instant::now();
+        while stage_state(tail)["state"] != "serving" {
+            assert!(begun.elapsed() < Duration::from_secs(30), "not serving");
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(1_000));
+        let said = until_said(tail, head, "PIPELINE_STEP_FAILED step=steps");
+        (said, answer.join().unwrap())
+    });
+    assert_eq!(until_answered(), alone[1]);
+    let coordinator = std::sync::Mutex::new(None);
+    in_a_pass(15_000, &|| {
+        thread::scope(|threads| {
+            let second = threads.spawn(|| ask(two, 8).0);
+            thread::sleep(Duration::from_millis(1_500));
+            let said = until_said(&cluster.authority, tail, "PIPELINE_STEP_FAILED step=setup");
+            *coordinator.lock().unwrap() = said;
+            second.join().unwrap()
+        })
+    });
+    let coordinator = *coordinator.lock().unwrap();
+    println!(
+        "SILENT control={waited:.1?} stage={stage:.2?} coordinator={coordinator:.2?} \
+         the answer's end: {:?}",
+        answer.trim_end().lines().last()
+    );
+    // (two seconds each: until the coordinator gives up on the stage, and until the other's grant
+    // ends; and until the stage gives up on the coordinator, which had spoken within the last one.
+    // The rest is for a machine with more work than processors)
+    for (who, said) in [("stage", stage), ("coordinator", coordinator)] {
+        let said = said.unwrap_or_else(|| panic!("no end of the wait: {who}\n{}", cluster.logs()));
+        assert!(said > Duration::from_millis(900), "{who}: {said:?}");
+        assert!(said < Duration::from_secs(9), "{who}: {said:?}");
+    }
+    // The answer the stage stopped in goes on where it was (#200), or ends in an error; no other end.
+    if answer.trim_end().ends_with("data: [DONE]") {
+        assert_eq!(sse_text(&answer), long);
+    } else {
+        assert!(failed_before_or_after_text(&answer), "{answer}");
+    }
+    assert_eq!(until_answered(), alone[1]);
+    cluster.stop();
+}
+
 /// #200 with the stand-in engine: an answer that takes longer than its request's lease (8 s, of
 /// which the last 2 are kept) pauses at a token and goes on in another run after the tokens it
 /// has: the client gets the one answer, whole, as with a lease that is long enough.
@@ -5060,6 +5223,11 @@ fn pipeline_fake_engine_a_stage_of_more_than_half_its_memory_serves_two_at_once(
     );
     for (prompt, sse) in prompts.iter().zip(&together) {
         let (alone, _) = cluster.chat(prompt, 30, (0.0, 1.0, 1), true);
+        assert!(
+            alone.trim_end().ends_with("data: [DONE]"),
+            "{alone}\n{}",
+            cluster.logs()
+        );
         assert_eq!(sse_text(sse), sse_text(&alone), "{prompt}");
         assert_eq!(sse_text(sse).len(), 30);
     }
