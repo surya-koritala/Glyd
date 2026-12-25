@@ -1,207 +1,309 @@
-// The experts of a round of many users in one launch on Hopper (sm_90a), by a wider tile than experts.cu's. Included by engine.cu after experts.cu, whose board, waits and activations it uses; src/experts_core.rs
-// launches it (`Form::Tile`) after the same plan (experts_plan).
+// The experts of a round of replies in one launch on Hopper (sm_90a), by a wider tile than experts.cu's. Included by engine.cu after tile.cu, whose steps' decodes it takes, and after experts.cu, whose board and
+// waits it uses; src/experts_tile.rs launches it after the same plan (experts_plan).
 //
 // The tile is that of humming-kernels (0.1.21, Apache License 2.0, https://github.com/vllm-project/humming: what src/humming/tune/sm90_policies.py picks for experts chosen by few rows, select_moe_a16).
-// Taken from it: a unit of 8 pairs of one expert by 256 outputs by all of K, cut in stages of 128 columns; four stages in flight in shared memory; the weights brought there by
+// Taken from it: a unit of few pairs of one expert by 256 matrix rows by all of K, cut in stages of 128 columns; a few stages in flight in shared memory; the weights brought there by
 // bulk copies whose arrival an mbarrier counts; the tensor cores' ordinary products of 16 by 8 by 16 on 256 threads; two blocks a processor.
-// Ours, and different from it: the weights as our packs hold them (the four-bit block layout, decoded as every other product here decodes it); both products of an expert, the activation between them and the
-// tokens' weighted sums in the one launch, by experts.cu's board, so that nothing is taken twice and no launch ends with its memory running empty; the pairs' rows copied by the threads, with a barrier of
-// their own, since the second product's exist only once the first one's units are done; and the rows of a token added up in the order of its choices, so that a sum is the same in every run.
+// Ours, and different from it: the weights as our packs hold them (the four-, five- and six-bit block layouts, decoded as every other product here decodes them); up to 16 pairs a unit, by
+// one or two of the tensor cores' tiles of 8, so that an expert many rows choose is read half as often; the first product with a gate or without one, and the activation in the launch; the second product in the
+// same launch, or none (a second matrix by rows, moe_rows.cu, whose product reads the neurons that are not zero alone); the tokens' weighted sums, by experts.cu's board, so that nothing is taken twice and no
+// launch ends with its memory running empty; the pairs' rows copied by the threads, with a barrier of their own, since the second product's exist only once the first one's units are done; and the rows of a token
+// added up in the order of its choices, so that a sum is the same in every run.
 //
-// A unit is a group of the plan (up to 8 pairs of one expert) by 128 outputs of the first product (the gate's 128 rows and the up's) or by 256 of the second. A stage holds four runs of 64 matrix rows by 128
-// columns, their codes and their scales, and the pairs' 128 values. A warp takes a run and one half of its columns. While a block works on a unit it fetches the first stages of its next one.
+// A unit is a group of the plan (up to 16 pairs of one expert) by 256 rows of a matrix: 256 outputs of a first product without a gate, 128 of one with a gate (the gate's rows and the up's), 256 of the second. A
+// stage holds four runs of 64 matrix rows by 128 columns, their codes and their scales, and the pairs' 128 values. A warp takes a run and one half of its columns. A matrix whose rows or columns are no whole number
+// of units or stages leaves runs, or the last stage's second half, that nobody fetches or multiplies. While a block works on a unit it fetches the first stages of its next one, where there are units enough to
+// hold one ahead: where there are not, a block that held a second one would keep it from a block with none.
 //
-// The bits are not the step products': a warp adds up its half of every stage and the two halves are added at the end, where they add ranges of K. They are a row's own all the same: how many rows share the pass,
-// and a pair's place in its group, are in no sum. `--exact-replies` never takes this launch.
+// The tensor cores cut every sum toward zero as they add to it, so that one added up over a whole K falls short along itself, the more the longer K is. So a warp adds its sums to the unit's every ANEW stages, by
+// additions that round to the nearest, and begins anew: no more than 16 of the tensor cores' additions follow one another. (The two halves of a stage do it at stages of their own, two apart: neither waits.)
+//
+// The bits are not the step products': a warp adds up its half of the stages, ANEW at a time, where they add ranges of K. They are a row's own all the same: how many rows share the pass, and a pair's place in its
+// group, are in no sum. `--exact-replies` never takes this launch.
 
 namespace xt {
 using xc::Args;
 using xc::Board;
-using xc::GROUP;
-constexpr int STAGES = 4;                             // in flight
-constexpr int RUNS = 4;                               // of 64 matrix rows, a unit
-constexpr int CODES = 4096, SCALES = 512;             // a run's bytes a stage: 8 steps of 16 columns, their scales in pieces of 128
-constexpr int RUN = CODES + SCALES;
-constexpr int SLOT = RUNS * RUN + GROUP * 256;        // a stage: the runs, then the pairs' values
-constexpr int BARRIERS = 1024;                        // the barriers' room before the stages
-constexpr int SUMS = 2 * RUNS * 64 * GROUP * 4;       // each half's sums
-constexpr int A_PAIR = 4 + 4 + 2 + 2;                 // the call's tables: a group, a weight, a place and whether it has an expert a pair (src/experts_core.rs: tile_shared)
+constexpr int TILE = 8, GROUP = 16;         // pairs a tile of the tensor cores' product, and a group at the most
+constexpr int RUNS = 4;                     // of 64 matrix rows, a unit
+constexpr int SCALES = 512;                 // a run's bytes of scales a stage: 8 steps of 16 columns, in pieces of 128
+constexpr int ANEW = 4;                     // the stages after which a warp begins its sums anew
+constexpr int BARRIERS = 512;               // the room before the stages: their barriers, a unit's number, and the pairs of the unit and of the next
+constexpr int SUMS = RUNS * 64 * GROUP * 4; // a unit's
+
+template <class Fmt> struct Stage {
+    static constexpr int STEP = rowtile::Step<Fmt>::BYTES, CODES = 8 * STEP, RUN = CODES + SCALES, BYTES = RUNS * RUN + GROUP * 256;
+    static constexpr int IN_FLIGHT = STEP == 512 ? 4 : 3, SHARED = BARRIERS + IN_FLIGHT * BYTES + SUMS;
+};
+template <int N> struct Num { static constexpr int value = N; };
 
 struct Unit {
     int gr, u, e, p0, n;  // its group, the outputs' number, the group's expert, first pair in the plan's order and pairs
     bool first, none;     // a unit of the first product; past the last one
+    int row;              // this thread's pair's place among the choices (tid / 16: the pair), -1: none
 };
 
-__device__ __forceinline__ void core(const uint8_t* up, const uint8_t* up_scales, const uint8_t* down, const uint8_t* down_scales, const Args& A) {
+// The activation between the products, of a gate g and an up u, or of u alone (src/experts_tile.rs: `Activation`; steps.h has each by itself). lim: how far from zero the up goes, and the gate before its
+// activation or, 4, after it; situ's two numbers are lim and num, the sharp SiLU's slope num.
+__device__ __forceinline__ float activation(int act, float g, float u, float lim, float num) {
+    if (act == 3) return __fmul_rn(fmaxf(u, 0.f), fmaxf(u, 0.f));
+    if (act == 6) return moe_situ(g, u, lim, num);
+    const float up = fminf(fmaxf(u, -lim), lim);
+    if (act == 4) return fminf(glib::silu(g), lim) * up;
+    const float gate = fminf(g, lim);
+    if (act == 5) return gate / (1.f + expf(-num * gate)) * (up + 1.f);
+    return (act == 1 ? glib::silu(gate) : glib::gelu_tanh(gate)) * up;
+}
+
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+template <class Fmt>
+__device__ __forceinline__ void core(const Fmt& up, const Fmt& down, const Args& A, bool gated, bool second, float lim, float num) {
+    using S = Stage<Fmt>;
+    constexpr int NS = S::IN_FLIGHT;
     extern __shared__ __align__(128) uint8_t raw[];
-    __shared__ int ticket;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, run = warp & 3, half = warp >> 2;
-    const uint32_t base = (uint32_t)__cvta_generic_to_shared(raw), ring = base + BARRIERS, full = base, rows_in = base + 8 * STAGES;
-    const int P = A.T * A.k, U1 = A.I / 128, R2 = A.H / 64, U2 = A.H / 256;
+    const uint32_t base = (uint32_t)__cvta_generic_to_shared(raw), ring = base + BARRIERS, full = base, rows_in = base + 8 * NS;
+    int* const ticket = (int*)(raw + 64);
+    int(*order)[GROUP] = (int(*)[GROUP])(raw + 128);         // the pairs of the block's unit and of its next one, by turns: their places among the choices
+    float(*weight)[GROUP] = (float(*)[GROUP])(raw + 256);    // and their weights
+    float(*part)[64][GROUP] = (float(*)[64][GROUP])(raw + BARRIERS + NS * S::BYTES);
+    // (R1, R2: the runs of 64 outputs of an expert's products; U1, U2: their units)
+    const int P = A.T * A.k, R1 = A.I / 64, R2 = A.H / 64, OUTS = gated ? 2 : 4, U1 = (R1 + OUTS - 1) / OUTS, U2 = second ? (R2 + RUNS - 1) / RUNS : 0;
     const Board B(A.units, P, A.T);
-    float(*part)[RUNS][64][GROUP] = (float(*)[RUNS][64][GROUP])(raw + BARRIERS + STAGES * SLOT);
-    // (the call's tables, small enough that two blocks with the pairs of 128 rows fit a processor. A group is one word: its expert, its first place in 12 bits, its pairs in 4)
-    uint32_t* group = (uint32_t*)((uint8_t*)part + SUMS);
-    float* weight = (float*)(group + P);
-    uint16_t *order = (uint16_t*)(weight + P), *held = order + P;  // the pair at a place of the plan's order; whether a pair has an expert
+    const int* const places = A.plan + 2 + 2 * A.E;
     if (tid == 0) {
-        for (int i = 0; i < STAGES; i++) {
-            glib::mbar_init(full + 8 * i, 2 * RUNS);
-            glib::mbar_init(rows_in + 8 * i, 128);
-        }
+        for (int i = 0; i < NS; i++) glib::mbar_init(full + 8 * i, 2 * RUNS), glib::mbar_init(rows_in + 8 * i, 256);
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     }
     const int G = __ldg(B.count), all = G * (U1 + U2);
-    for (int i = tid; i < P; i += 256) {
-        const int4 gi = __ldg(B.group + i);
-        const int oi = __ldg(A.plan + 2 + 2 * A.E + i);
-        const int64_t ei = __ldg(A.ids + i);
-        weight[i] = __ldg(A.w + i);
-        group[i] = (uint32_t)gi.x << 16 | (uint32_t)(gi.y & 0xfff) << 4 | (uint32_t)(gi.z & 0xf), order[i] = (uint16_t)oi, held[i] = ei >= 0 && ei < A.E;
-    }
+    const bool ahead = all > 2 * (int)gridDim.x;
 
-    // The block's next unit, whose number was asked for a unit ago; the one after it is asked for now. (A block that waits, in a second unit, holds second ones alone: the numbers it is given grow. So the wait ends,
-    // as in experts.cu.)
-    int asked = tid == 0 ? atomicAdd(B.next, 1) : 0;
+    // The block's next unit; with one held ahead, whose number was asked for a unit ago, and the one after it is asked for now. (A block that waits, in a second unit, holds second ones alone: the numbers it is
+    // given grow. So the wait ends, as in experts.cu.)
+    int asked = ahead && tid == 0 ? atomicAdd(B.next, 1) : 0, turn = 0;
     auto take = [&] {
         __syncthreads();
         if (tid == 0) {
-            ticket = asked;
-            asked = atomicAdd(B.next, 1);
+            *ticket = ahead ? asked : atomicAdd(B.next, 1);
+            if (ahead) asked = atomicAdd(B.next, 1);
         }
         __syncthreads();
-        const int no = ticket;
-        Unit v{0, 0, 0, 0, 0, no < G * U1, no >= all};
+        const int no = *ticket;
+        Unit v{0, 0, 0, 0, 0, no < G * U1, no >= all, -1};
+        turn ^= 1;
         if (!v.none) {
             const int at = v.first ? no : no - G * U1, per = v.first ? U1 : U2;
             v.gr = at / per, v.u = at - v.gr * per;
-            const uint32_t q = group[v.gr];
-            v.e = (int)(q >> 16), v.p0 = (int)(q >> 4 & 0xfff), v.n = (int)(q & 0xf);
+            const int4 q = __ldg(B.group + v.gr);
+            v.e = q.x, v.p0 = q.y, v.n = q.z;
+            if ((tid >> 4) < v.n) v.row = __ldg(places + v.p0 + (tid >> 4));
+            if (tid < v.n) {
+                const int pair = __ldg(places + v.p0 + tid);
+                order[turn][tid] = pair;
+                weight[turn][tid] = __ldg(A.w + pair);
+            }
         }
         return v;
+    };
+    // Run r of a unit among the runs of its matrix, all experts' end to end; -1: the unit has none there. (The first product's runs with a gate: the gate's two, then the up's.)
+    auto run_of = [&](const Unit& v, int r) -> int64_t {
+        if (!v.first) return RUNS * v.u + r < R2 ? (int64_t)v.e * R2 + RUNS * v.u + r : -1;
+        const int o = OUTS * v.u + (gated ? r & 1 : r);
+        return o < R1 ? (int64_t)v.e * (gated ? 2 : 1) * R1 + o + (gated ? (r >> 1) * R1 : 0) : -1;
     };
     // Stage s of a unit's weights into place j of the ring: one lane a warp asks for a run's codes or for its scales.
     auto weights = [&](const Unit& v, int s, int j) {
         if (lane != 0) return;
-        const int r = warp >> 1, pieces = (v.first ? A.H : A.I) / 128;
+        const int r = warp >> 1, K = v.first ? A.H : A.I;
         const bool scales = warp & 1;
-        // (the first product's runs: the gate's two, then the up's)
-        const int64_t rb = v.first ? (int64_t)v.e * 4 * U1 + 2 * v.u + (r & 1) + (r >> 1) * 2 * U1 : (int64_t)v.e * R2 + RUNS * v.u + r;
-        const uint8_t* src = scales ? (v.first ? up_scales : down_scales) + (rb * pieces + s) * SCALES : (v.first ? up : down) + (rb * pieces + s) * CODES;
-        const uint32_t bar = full + 8 * (j % STAGES), bytes = scales ? SCALES : CODES;
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(bar), "r"(bytes) : "memory");
-        glib::bulk_g2s(ring + (j % STAGES) * SLOT + r * RUN + (scales ? CODES : 0), src, bytes, bar);
+        const int64_t rb = run_of(v, r);
+        const uint32_t bar = full + 8 * (j % NS);
+        if (rb < 0) {
+            asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(bar) : "memory");
+            return;
+        }
+        // (a run's steps of 16 columns, K / 16 of them, end to end; the last stage may have four and not eight)
+        const uint32_t each = scales ? SCALES / 8 : S::STEP, bytes = min(8, K / 16 - 8 * s) * each;
+        const uint8_t* src = (scales ? (v.first ? up.scales : down.scales) : (v.first ? up.data : down.data)) + (rb * (K / 16) + 8 * s) * each;
+        glib::mbar_expect_tx(bar, bytes);
+        glib::bulk_g2s(ring + (j % NS) * S::BYTES + r * S::RUN + (scales ? S::CODES : 0), src, bytes, bar);
     };
-    // Stage s of the values a unit's pairs multiply: a token's row for the first product, the activation's for the second.
+    // Stage s of the values a unit's pairs multiply: a token's row for the first product, the activation's for the second. (A pair's pieces of 8 values change places by its number, so that the eight rows a warp
+    // reads at once lie in memory banks of their own.)
     auto rows = [&](const Unit& v, int s, int j) {
-        if (tid >= 128) return;
-        const int m = tid >> 4, c = tid & 15;
-        const bool has = m < v.n;
-        const __nv_bfloat16* x = has ? (v.first ? A.x + (int64_t)(order[v.p0 + m] / A.k) * A.H : A.a + (int64_t)(v.p0 + m) * A.I) + s * 128 + c * 8 : A.x;
-        glib::cp_async16(ring + (j % STAGES) * SLOT + RUNS * RUN + tid * 16, x, has ? 16 : 0);
-        asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" ::"r"(rows_in + 8 * (j % STAGES)) : "memory");
+        const int m = tid >> 4, c = tid & 15, col = s * 128 + c * 8;
+        const bool has = m < v.n && col < (v.first ? A.H : A.I);
+        const __nv_bfloat16* x = has ? (v.first ? A.x + (int64_t)(v.row / A.k) * A.H : A.a + (int64_t)(v.p0 + m) * A.I) + col : A.x;
+        glib::cp_async16(ring + (j % NS) * S::BYTES + RUNS * S::RUN + m * 256 + ((c ^ (m & 7)) << 4), x, has ? 16 : 0);
+        asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" ::"r"(rows_in + 8 * (j % NS)) : "memory");
+    };
+    auto begin = [&](const Unit& v, int J) {
+#pragma unroll 1
+        for (int s = 0; s < NS; s++) {
+            weights(v, s, J + s);
+            if (v.first) rows(v, s, J + s);
+        }
     };
 
-    Unit cur = take(), nxt = take();
+    Unit cur = take(), nxt = cur;
     if (cur.none) return;
-    for (int s = 0; s < STAGES; s++) {
-        weights(cur, s, s);
-        if (cur.first) rows(cur, s, s);
-    }
+    int mine = turn;  // (the table of this unit's pairs)
+    if (ahead) nxt = take();
+    else nxt.none = true;
+    begin(cur, 0);
     for (int J = 0;;) {  // (the stages of the units before)
-        const int n = (cur.first ? A.H : A.I) / 128;
+        const int K = cur.first ? A.H : A.I, n = (K + 127) / 128;
         if (!cur.first) {
             xc::wait_for(B.ready + cur.gr, U1);
-            for (int s = 0; s < STAGES; s++) rows(cur, s, J + s);
+#pragma unroll 1
+            for (int s = 0; s < NS; s++) rows(cur, s, J + s);
         }
-        float c[4][4];
+        const bool live = run_of(cur, run) >= 0;
+        Fmt f = down;
+        if (cur.first) f = up;
+        // the unit's stages by NT tiles of 8 pairs, and the two halves of K added
+        auto stages = [&](auto tiles) {
+            constexpr int NT = decltype(tiles)::value;
+            float c[NT][4][4];
+            auto zero = [&] {
 #pragma unroll
-        for (int q = 0; q < 4; q++)
+                for (int i = 0; i < NT * 16; i++) c[i >> 4][(i >> 2) & 3][i & 3] = 0.f;
+            };
+            // (the warp's sums into the unit's, as the first of them there or added to those that are)
+            auto put = [&](bool add) {
 #pragma unroll
-            for (int i = 0; i < 4; i++) c[q][i] = 0.f;
-        for (int s = 0; s < n; s++) {
-            const int j = J + s;
-            const uint8_t *slot = raw + BARRIERS + (j % STAGES) * SLOT, *codes = slot + run * RUN, *scales = codes + CODES;
-            const uint32_t* xr = (const uint32_t*)(slot + RUNS * RUN + g * 256 + 4 * t);
-            glib::mbar_wait(full + 8 * (j % STAGES), (j / STAGES) & 1);
-            glib::mbar_wait(rows_in + 8 * (j % STAGES), (j / STAGES) & 1);
+                for (int m = 0; m < NT; m++)
 #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                const int at = 4 * half + i;
-                const uint2 *l = (const uint2*)(codes + at * 512) + lane, a = l[0], b = l[32];
-                const uint4 z = ((const uint4*)(scales + (at >> 1) * 128))[lane >> 2];
-                glib::Int4::St st;
-                st.lo[0] = a.x, st.lo[1] = a.y, st.lo[2] = b.x, st.lo[3] = b.y;
-                st.sc[0] = z.x, st.sc[1] = z.y, st.sc[2] = z.z, st.sc[3] = z.w;
-                uint32_t R[16];
-                glib::Int4{nullptr, nullptr}.decode(st, lane, nullptr, nullptr, R);
-                xc::multiply(R, xr[at * 8], xr[at * 8 + 4], c);
+                    for (int q = 0; q < 4; q++)
+#pragma unroll
+                        for (int h = 0; h < 2; h++) {
+                            float2* const p = (float2*)&part[run][16 * q + 8 * h + g][TILE * m + 2 * t];
+                            const float2 v = add ? *p : make_float2(0.f, 0.f);
+                            *p = make_float2(v.x + c[m][q][2 * h], v.y + c[m][q][2 * h + 1]);
+                        }
+            };
+            zero();
+            for (int s = 0; s < n; s++) {
+                const int j = J + s;
+                const uint8_t *slot = raw + BARRIERS + (j % NS) * S::BYTES, *codes = slot + run * S::RUN, *scales = codes + S::CODES;
+                glib::mbar_wait(full + 8 * (j % NS), (j / NS) & 1);
+                glib::mbar_wait(rows_in + 8 * (j % NS), (j / NS) & 1);
+                if (live && s * 128 + half * 64 < K) {
+#pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        const int at = 4 * half + i;
+                        typename Fmt::St st;
+                        rowtile::load_codes(st, codes + at * S::STEP, lane);
+                        const uint4 z = ((const uint4*)(scales + (at >> 1) * 128))[lane >> 2];
+                        st.sc[0] = z.x, st.sc[1] = z.y, st.sc[2] = z.z, st.sc[3] = z.w;
+                        uint32_t b[NT][2];
+#pragma unroll
+                        for (int m = 0; m < NT; m++) {
+                            const uint8_t* const x = slot + RUNS * S::RUN + (TILE * m + g) * 256 + 4 * t;
+                            b[m][0] = *(const uint32_t*)(x + (((2 * at) ^ g) << 4)), b[m][1] = *(const uint32_t*)(x + (((2 * at + 1) ^ g) << 4));
+                        }
+#pragma unroll
+                        for (int q = 0; q < 4; q++) {
+                            uint32_t R[4];
+                            rowtile::weights(f, st, q, R);
+                            const uint32_t a[4] = {R[0], R[2], R[1], R[3]};
+#pragma unroll
+                            for (int m = 0; m < NT; m++) glib::mma16816(c[m][q], a, b[m][0], b[m][1]);
+                        }
+                    }
+                }
+                // (the second halves at the 2nd stage, the 6th and so on, the first halves at the 4th, the 8th: a wait lies between any two)
+                if (s + 1 < n && s % ANEW == (half ? ANEW / 2 : ANEW) - 1) put(s >= ANEW / 2), zero();
+                __syncthreads();
+                // (this stage's place is free: the unit's stage after those in flight, or the next unit's)
+                const int in = s + NS;
+                if (in < n) {
+                    weights(cur, in, j + NS);
+                    rows(cur, in, j + NS);
+                } else if (!nxt.none) {
+                    weights(nxt, in - n, j + NS);
+                    if (nxt.first) rows(nxt, in - n, j + NS);
+                }
             }
+            if (half) put(n > ANEW / 2);
             __syncthreads();
-            // (this stage's place is free: the unit's stage after those in flight, or the next unit's)
-            const int in = s + STAGES;
-            if (in < n) {
-                weights(cur, in, j + STAGES);
-                rows(cur, in, j + STAGES);
-            } else if (!nxt.none) {
-                weights(nxt, in - n, j + STAGES);
-                if (nxt.first) rows(nxt, in - n, j + STAGES);
-            }
-        }
-#pragma unroll
-        for (int q = 0; q < 4; q++) {
-            *(float2*)&part[half][run][16 * q + g][2 * t] = make_float2(c[q][0], c[q][1]);
-            *(float2*)&part[half][run][16 * q + 8 + g][2 * t] = make_float2(c[q][2], c[q][3]);
-        }
+            if (!half) put(true);
+        };
+        if (cur.n > TILE) stages(Num<2>{});
+        else stages(Num<1>{});
         __syncthreads();
-        auto sum = [&](int r, int o, int pr) { return part[0][r][o][pr] + part[1][r][o][pr]; };
         if (cur.first) {
-            for (int i = tid; i < cur.n * 128; i += 256) {
-                const int o = i & 127, pr = i >> 7, r = o >> 6;
-                const float gate = sum(r, o & 63, pr), upv = sum(2 + r, o & 63, pr);
-                A.a[(int64_t)(cur.p0 + pr) * A.I + cur.u * 128 + o] = __float2bfloat16((A.act == 1 ? glib::silu(gate) : glib::gelu_tanh(gate)) * upv);
+            const int wide = 64 * OUTS, from = cur.u * wide;
+            for (int i = tid; i < cur.n * wide; i += 256) {
+                const int o = i & (wide - 1), pr = i / wide, r = o >> 6;
+                if (from + o >= A.I) continue;
+                const float a = part[r][o & 63][pr], b = gated ? part[2 + r][o & 63][pr] : a;
+                A.a[(int64_t)(cur.p0 + pr) * A.I + from + o] = __float2bfloat16(activation(A.act, a, b, lim, num));
             }
             __syncthreads();
             if (tid == 0) glib::atom_inc_acq_rel(B.ready + cur.gr);
         } else {
             for (int i = tid; i < cur.n * 256; i += 256) {
-                const int o = i & 255, pr = i >> 8, pair = order[cur.p0 + pr];
-                A.slots[(int64_t)pair * A.H + cur.u * 256 + o] = sum(o >> 6, o & 63, pr) * weight[pair];
+                const int o = i & 255, pr = i >> 8;
+                if (cur.u * 256 + o < A.H) A.slots[(int64_t)order[mine][pr] * A.H + cur.u * 256 + o] = part[o >> 6][o & 63][pr] * weight[mine][pr];
             }
             __syncthreads();
-            // (warp m the group's pair m: a token whose last rows these were is added up by it, its choices in their order)
-            int done = -1;
-            if (warp < cur.n) {
-                const int tok = order[cur.p0 + warp] / A.k;
-                if (lane == 0) done = glib::atom_inc_acq_rel(B.seen + tok * R2 + cur.u) + 1 == __ldg(B.need + tok) ? tok : -1;
+            // (warp m the group's pairs m and m + 8: a token whose last rows these were is added up by it, its choices in their order)
+            for (int m = warp; m < cur.n; m += 8) {
+                const int tok = order[mine][m] / A.k;
+                int done = lane == 0 ? glib::atom_inc_acq_rel(B.seen + tok * R2 + cur.u) + 1 == __ldg(B.need + tok) : 0;
                 done = __shfl_sync(0xffffffffu, done, 0);
-            }
-            for (int h = 0; done >= 0 && h < 4; h++) {
-                const int o = cur.u * 256 + 64 * h + 2 * lane;
-                float2 v[GROUP];
+                if (!done) continue;
+                const int64_t e = lane < A.k ? __ldg(A.ids + tok * A.k + lane) : -1;
+                const uint32_t held = __ballot_sync(0xffffffffu, e >= 0 && e < A.E);
+                for (int h = 0; h < RUNS && cur.u * RUNS + h < R2; h++) {
+                    const int o = cur.u * 256 + 64 * h + 2 * lane;
+                    float v0 = 0.f, v1 = 0.f;
+                    for (int i0 = 0; i0 < A.k; i0 += 8) {
+                        float2 v[8];
 #pragma unroll
-                for (int i = 0; i < GROUP; i++) {
-                    v[i] = make_float2(0.f, 0.f);
-                    if (i < A.k && held[done * A.k + i]) v[i] = __ldcg((const float2*)(A.slots + (int64_t)(done * A.k + i) * A.H + o));
+                        for (int i = 0; i < 8; i++) {
+                            v[i] = make_float2(0.f, 0.f);
+                            if (i0 + i < A.k && (held >> (i0 + i) & 1u)) v[i] = __ldcg((const float2*)(A.slots + (int64_t)(tok * A.k + i0 + i) * A.H + o));
+                        }
+#pragma unroll
+                        for (int i = 0; i < 8; i++) v0 += v[i].x, v1 += v[i].y;
+                    }
+                    *(__nv_bfloat162*)(A.y + (int64_t)tok * A.H + o) = __floats2bfloat162_rn(v0, v1);
                 }
-                float v0 = 0.f, v1 = 0.f;
-#pragma unroll
-                for (int i = 0; i < GROUP; i++) v0 += v[i].x, v1 += v[i].y;
-                *(__nv_bfloat162*)(A.y + (int64_t)done * A.H + o) = __floats2bfloat162_rn(v0, v1);
             }
         }
         J += n;
-        cur = nxt;
-        if (cur.none) return;
-        nxt = take();
+        if (ahead) {
+            cur = nxt, mine = turn;
+            if (cur.none) return;
+            nxt = take();
+        } else {
+            cur = take(), mine = turn;
+            if (cur.none) return;
+            begin(cur, J);
+        }
     }
-#endif
 }
+#endif
 }  // namespace xt
 
-extern "C" __global__ void __launch_bounds__(256, 2) experts_tile_int4(const uint8_t* up, const uint8_t* up_scales, const uint8_t* down, const uint8_t* down_scales, int E, int H, int I, int T, int k,
-                                                                      int act, const int64_t* ids, const int* plan, int* units, const __nv_bfloat16* x, const float* w, __nv_bfloat16* a,
-                                                                      float* slots, __nv_bfloat16* y) {
-    xt::core(up, up_scales, down, down_scales, xc::Args{E, H, I, T, k, act, ids, plan, units, x, w, a, slots, y});
-}
+// E experts whose first matrices are [(gated ? 2 : 1) I, H] and second [H, I] (second 0: none here, down is null); the rest as experts.cu's `Args`. A development build's bench and the engine hold SHARED_ to
+// src/experts_tile.rs `SHARED`.
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#define TILE_BODY(FMT, SHARED_) \
+    static_assert(xt::Stage<glib::FMT>::SHARED == SHARED_, "src/experts_tile.rs: SHARED"); \
+    const glib::FMT* const kind = nullptr; \
+    xt::core<glib::FMT>(rowtile::of(kind, up, up_scales, 0), rowtile::of(kind, down, down_scales, 0), xc::Args{E, H, I, T, k, act, ids, plan, units, x, w, a, slots, y}, gated != 0, second != 0, lim, num);
+#else
+#define TILE_BODY(FMT, SHARED_)
+#endif
+#define EXPERTS_TILE(NAME, FMT, SHARED_) \
+    extern "C" __global__ void __launch_bounds__(256, 2) NAME(const uint8_t* up, const uint8_t* up_scales, const uint8_t* down, const uint8_t* down_scales, int E, int H, int I, int T, int k, int gated, int second, int act, float lim, float num, const int64_t* ids, const int* plan, int* units, const __nv_bfloat16* x, const float* w, __nv_bfloat16* a, float* slots, __nv_bfloat16* y) { \
+        TILE_BODY(FMT, SHARED_) \
+    }
+EXPERTS_TILE(experts_tile_int4, Int4, 107008)
+EXPERTS_TILE(experts_tile_int5, Int5, 96768)
+EXPERTS_TILE(experts_tile_int6, Int6, 109056)
+#undef EXPERTS_TILE
+#undef TILE_BODY

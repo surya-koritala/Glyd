@@ -16,6 +16,7 @@
 use crate::dev::{Buf, Dev};
 use crate::experts_core::{self, ExpertsCore};
 use crate::experts_hopper::{self, ExpertsHopper};
+use crate::experts_tile::{self, ExpertsTile};
 use crate::ffi::{err, Lib, Pack, Result, Stream, Words};
 use crate::gpu_ops::GpuOps;
 use crate::kern::steps::{lists, RowKern, Rows, StepList, OUT};
@@ -2222,6 +2223,18 @@ impl MoeLayer {
         }
     }
 
+    /// (a check's) The second product of a block layout and the tokens' sums into y [t, hidden], as `experts_products` queues them where no launch has them beside the first: of the plan and the activation's rows that the
+    /// call before left in the scratch.
+    ///
+    /// # Safety
+    /// As `experts_via`.
+    #[cfg(feature = "dev")]
+    pub(crate) unsafe fn second_product(&self, lib: &Lib, sc: &MoeScratch, s: Stream, t: usize, y: u64) -> Result<()> {
+        let Down::Block(d) = &self.w.down else { return err("a second matrix by rows has no product with the sums in it") };
+        let (e, k) = (self.cfg.experts as i64, self.cfg.router.top_k as i64);
+        moe_tp(lib, d, e, self.rows(sc).ptr, t as i64, k, false, sc.plan.ptr, 0, sc.wts.ptr, sc.ids.ptr, y, t, sc, &sc.ws, s)
+    }
+
     /// The call of `t` tokens where both its products are Hopper's own (`ExpertsHopper::choice`), the first with the activation `act` in it: a pass of many rows of a layer whose experts are all on this GPU, whole.
     /// Not where the pass is to give a row the bits it has alone (`MoeScratch::may_tile`: an embedding's), but where a check asks for these kernels.
     /// `own`: the second product leaves the pairs' own rows (`ExpertsHopper::own`: experts whose outputs are normed), not their weighted sums.
@@ -2241,6 +2254,27 @@ impl MoeLayer {
         };
         let shape = sc.hopper.choice(up, down, c.experts, act, t, sc.tile.get())?;
         Ok(shape.map(|shape| experts_hopper::Call { up, down, shape, t, k, plan: sc.plan.ptr, tiles: &sc.tiles, a: &sc.a }))
+    }
+
+    /// The call of `t` tokens where a round of replies takes its experts in one launch on Hopper (`experts_tile`): both products and the tokens' sums into y, or the first product alone where the second matrix is by rows.
+    /// None: another way is the faster, or the pass is to give a row the bits it has alone (`MoeScratch::may_tile`).
+    fn tile<'a>(&'a self, sc: &MoeScratch, x: u64, t: usize, y: u64) -> Result<Option<experts_tile::Call<'a>>> {
+        let (c, k, whole) = (&self.cfg, self.cfg.router.top_k, |st: &ExpertStack| st.tp_rows == 0 && st.placed == 0);
+        let down = match &self.w.down {
+            Down::Block(d) if whole(d) && sc.ws.bytes >= t * k * c.hidden * 4 => Some(&d.pack),
+            Down::Rows(_) => None,
+            _ => return Ok(None),
+        };
+        let up = &self.w.up.pack;
+        if !whole(&self.w.up) || sc.board.bytes < experts_core::board_ints(t, k, c.hidden) * 4 {
+            return Ok(None);
+        }
+        let Some(layer) = experts_tile::layer(up, down, c.experts, c.inter, &c.act) else { return Ok(None) };
+        if !experts_tile::choice(&layer, (t, k), sc.tile.get())? {
+            return Ok(None);
+        }
+        let (ids, wts, plan, board, a, slots) = (sc.ids.ptr, sc.wts.ptr, sc.plan.ptr, sc.board.ptr, self.rows(sc).ptr, sc.ws.ptr);
+        Ok(Some(experts_tile::Call { up, down, layer, act: c.act, t, k, x, ids, wts, plan, board, a, slots, y }))
     }
 
     /// The second product of a call on Hopper by a matrix that leaves each pair's weighted row (every layout but the one by rows), and their sum: `rows` the activation's, `wts` the pairs' weights by their places,
@@ -2299,12 +2333,21 @@ impl MoeLayer {
             }
             return Ok(());
         }
-        // (the experts in one launch where that was measured to be the faster: `ExpertsCore::choice`. The same bits, but for a round of many users where the pass lets them be others: `MoeScratch::may_tile`)
+        if let (None, None, true) = (&hopper, way, calls <= 1 && self.cache.is_none() && c.router.zero == 0) {
+            if let Some(call) = self.tile(sc, x, t, y)? {
+                sc.tiled.run(s, &call)?;
+                return match &self.w.down {
+                    Down::Block(_) => Ok(()),
+                    Down::Rows(r) => sc.rk.down(s, c, r, call.a, sc.plan.ptr, sc.ids.ptr, sc.part.ptr, sc.part.bytes, t),
+                };
+            }
+        }
+        // (the experts in one launch where that was measured to be the faster: `ExpertsCore::choice`. The same bits)
         if let (None, None, true, Down::Block(down)) = (&hopper, way, calls <= 1 && self.cache.is_none() && c.router.zero == 0, &self.w.down) {
             let whole = [&self.w.up, down].iter().all(|st| st.tp_rows == 0 && st.placed == 0);
             let (kk, act) = (c.router.top_k, c.fused());
             let room = sc.ws.bytes >= pairs * c.hidden * 4 && sc.board.bytes >= experts_core::board_ints(t, kk, c.hidden) * 4;
-            if whole && room && ExpertsCore::choice(&self.w.up.pack, &down.pack, c.experts, act, (t, kk), sc.tile.get())?.is_some() {
+            if whole && room && ExpertsCore::choice(&self.w.up.pack, &down.pack, c.experts, act, (t, kk))?.is_some() {
                 let call = experts_core::Call {
                     up: &self.w.up.pack,
                     down: &down.pack,
@@ -2320,7 +2363,6 @@ impl MoeLayer {
                     a: sc.a.ptr,
                     slots: sc.ws.ptr,
                     y,
-                    tile: sc.tile.get(),
                 };
                 return sc.core.run(s, &call);
             }
@@ -3137,7 +3179,8 @@ pub struct MoeScratch {
     /// The experts in one launch, and the board it takes its work from (`experts_core::board_ints`)
     core: ExpertsCore,
     board: Buf,
-    /// Whether the calls from now on may have the bits of the launch's wider tile (`may_tile`)
+    /// The experts of a round of replies in one launch on Hopper (which takes its work from `board` too), and whether the calls from now on may have its bits (`may_tile`)
+    tiled: ExpertsTile,
     tile: std::cell::Cell<bool>,
     /// The experts of a pass of many rows on Hopper, and the tiles they take a plan's pairs in (`experts_hopper::tile_bytes`)
     hopper: ExpertsHopper,
@@ -3270,8 +3313,10 @@ impl Sizes {
             z.plan = z.plan.max((2 + 2 * c.experts + pairs) * 4);
             let (a, h) = pair_bytes(sh);
             (z.a, z.h) = (z.a.max(pairs * a), z.h.max(pairs * h));
-            if fused != 0 && !sh.sparse && sh.slice <= 1 {
-                z.board = z.board.max(experts_core::board_ints(max_tokens, c.router.top_k, c.hidden) * 4);
+            // (any count of tokens where the experts have a launch for it, else the counts a round of replies has: `experts_tile`)
+            if !hb && !sh.f8 && sh.slice <= 1 {
+                let most = if fused != 0 && !sh.sparse { max_tokens } else { max_tokens.min(experts_tile::MOST) };
+                z.board = z.board.max(experts_core::board_ints(most, c.router.top_k, c.hidden) * 4);
             }
             if sh.sparse {
                 z.part = z.part.max(RowsKern::part_bytes(pairs, c.hidden));
@@ -3321,7 +3366,7 @@ impl Sizes {
 }
 
 impl MoeScratch {
-    /// Whether the calls from now on may give a row other bits by how many rows come beside it: the wider tile of a round of many users (`experts_core::Form::Tile`) and the products of a pass of many rows on Hopper
+    /// Whether the calls from now on may give a row other bits by how many rows come beside it: the one launch of a round of replies on Hopper (`experts_tile`) and the products of a pass of many rows on Hopper
     /// (`experts_hopper::many`), the router's logits too. Not until this is said, and never where every row is to have the bits it has alone.
     pub fn may_tile(&self, on: bool) {
         self.tile.set(on);
@@ -3455,6 +3500,7 @@ impl MoeScratch {
             done: Buf::zeroed(z.units * 4)?,
             core: ExpertsCore::load()?,
             board: Buf::new(z.board.max(16))?,
+            tiled: ExpertsTile::load(dev)?,
             tile: Default::default(),
             hopper: ExpertsHopper::load(dev)?,
             tiles: Buf::new(z.tiles.max(16))?,
@@ -3496,6 +3542,7 @@ impl MoeScratch {
             done: Buf::zeroed(16)?,
             core: ExpertsCore::load()?,
             board: Buf::new(16)?,
+            tiled: ExpertsTile::load(dev)?,
             tile: Default::default(),
             hopper: ExpertsHopper::load(dev)?,
             tiles: Buf::new(16)?,

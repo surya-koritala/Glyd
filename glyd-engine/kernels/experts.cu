@@ -419,9 +419,9 @@ extern "C" __global__ void __launch_bounds__(256) experts_board(const int64_t* i
     }
 }
 
-// The plan of the pairs by expert (fold_moe_route's, bit for bit) and the board of the launch after it. One warp, which reads the ids once, all of them asked for together, and
+// The plan of the pairs by expert (fold_moe_route's, bit for bit) and the board of the launch after it, whose groups have up to `group` pairs. One warp, which reads the ids once, all of them asked for together, and
 // works in shared memory: `at` [E] int32 (moe_route_body's), the ids [T k] int64, the plan [2 + 2 E + T k] int32.
-extern "C" __global__ void experts_plan(const int64_t* ids, int T, int k, int E, int H, int* plan, int* units, __nv_bfloat16* y) {
+extern "C" __global__ void experts_plan(const int64_t* ids, int T, int k, int E, int H, int group, int* plan, int* units, __nv_bfloat16* y) {
     using namespace xc;
     extern __shared__ int64_t room[];
     const int lane = threadIdx.x, P = T * k, R = H / 64;
@@ -448,10 +448,10 @@ extern "C" __global__ void experts_plan(const int64_t* ids, int T, int k, int E,
     int groups = 0;
     for (int h0 = 0; h0 < hits; h0 += 32) {
         const int h = h0 + lane, p0 = h < hits ? start[h] : 0, p1 = h < hits ? start[h + 1] : 0, e = h < hits ? hit[h] : 0;
-        const uint32_t own = (p1 - p0 + GROUP - 1) / GROUP;
+        const uint32_t own = (p1 - p0 + group - 1) / group;
         uint32_t all;
         const int from = groups + (int)glib::scan(own, lane, all);
-        for (int i = 0; i < (int)own; i++) B.group[from + i] = make_int4(e, p0 + i * GROUP, min(GROUP, p1 - p0 - i * GROUP), 0);
+        for (int i = 0; i < (int)own; i++) B.group[from + i] = make_int4(e, p0 + i * group, min(group, p1 - p0 - i * group), 0);
         groups += (int)all;
     }
     if (lane == 0) plan[0] = hits, *B.next = 0, *B.count = groups;

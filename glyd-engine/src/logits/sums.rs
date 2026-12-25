@@ -32,7 +32,7 @@ const ROWS: usize = 48;
 /// more than what the replaced product adds, within so many standard errors of the difference; and a difference under `LEAST` fails nothing: a value rounded to bf16 is off by more than a thousand times that, and with
 /// enough of them any two orders of adding are told apart. `LEAN`: the most of either where no product is named: the tensor cores' fp32 additions lean toward zero by some
 /// millionths of the sums, more the more inputs a block adds one after another (measured on an L40S up to 15,360 of them: two in a hundred thousand).
-const SIZE: f64 = 1.01;
+pub(crate) const SIZE: f64 = 1.01;
 const SURE: f64 = 3.0;
 const LEAST: f64 = 1e-6;
 const LEAN: f64 = 5e-5;
@@ -43,14 +43,14 @@ const HEAD: f64 = 0.02;
 
 /// What products gave beside the sums of their rows, added up over the products of one kernel and width.
 #[derive(Clone, Default, Debug)]
-struct Tally {
+pub(crate) struct Tally {
     /// The LM head's products, whose values are floats.
     head: bool,
-    products: usize,
+    pub(crate) products: usize,
     rows: std::collections::BTreeSet<usize>,
     /// The inputs that the kernels of the product and of the replaced one add one after another (`in_a_row`).
     in_a_row: [std::collections::BTreeSet<Option<usize>>; 2],
-    values: usize,
+    pub(crate) values: usize,
     /// Values that are no numbers where the sum is one; those that are not the sum rounded once, the replaced product's too; those that are not the replaced product's.
     broken: usize,
     other: [usize; 2],
@@ -67,7 +67,7 @@ struct Tally {
 
 impl Tally {
     /// The values `y` of a product, `was` of the one it replaces (the sums rounded once where none is named), beside `sums`.
-    fn add(&mut self, y: &[f64], was: Option<&[f64]>, sums: &[f64]) {
+    pub(crate) fn add(&mut self, y: &[f64], was: Option<&[f64]>, sums: &[f64]) {
         self.products += 1;
         self.values += sums.len();
         for (i, (&v, &s)) in y.iter().zip(sums).enumerate() {
@@ -97,12 +97,12 @@ impl Tally {
     }
 
     /// The errors' sizes over the sums', the product's, the replaced one's and the sums' own rounded once to 16 bits.
-    fn sizes(&self) -> [f64; 3] {
+    pub(crate) fn sizes(&self) -> [f64; 3] {
         self.error.map(|e| (e / self.square.max(f64::MIN_POSITIVE)).sqrt())
     }
 
     /// The mean of what is added to the sums over their size, and the part of it along them: (the product's, the replaced one's, the standard error of the two's difference).
-    fn leans(&self) -> [(f64, f64, f64); 2] {
+    pub(crate) fn leans(&self) -> [(f64, f64, f64); 2] {
         let (size, square) = (self.size.max(f64::MIN_POSITIVE), self.square.max(f64::MIN_POSITIVE));
         [
             (self.mean[0] / size, self.mean[1] / size, self.apart[0].sqrt() / size),
@@ -111,7 +111,7 @@ impl Tally {
     }
 
     /// Why the product is past the bounds, where it is; `named`: a product that it replaces is.
-    fn past(&self, named: bool) -> Option<String> {
+    pub(crate) fn past(&self, named: bool) -> Option<String> {
         let ([size, was, once], mut v) = (self.sizes(), Vec::new());
         if self.values == 0 || self.square == 0.0 {
             v.push("no sum to hold it to".to_string());
@@ -171,7 +171,7 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize))
     None
 }
 
-fn wide(b: u16) -> f64 {
+pub(crate) fn wide(b: u16) -> f64 {
     f32::from_bits((b as u32) << 16) as f64
 }
 
@@ -190,7 +190,7 @@ fn round(s: f64) -> u16 {
 }
 
 /// The sums of rows `x` [m, cols] by the weights `w` [n, cols], [n, m].
-fn sums(w: &[u16], x: &[f64], cols: usize) -> Vec<f64> {
+pub(crate) fn sums(w: &[u16], x: &[f64], cols: usize) -> Vec<f64> {
     let mut row = vec![0f64; cols];
     let mut out = Vec::with_capacity(w.len() / cols * (x.len() / cols));
     for w in w.chunks_exact(cols) {

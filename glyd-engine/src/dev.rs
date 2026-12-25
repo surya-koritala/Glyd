@@ -240,6 +240,12 @@ impl Dev {
         Dev::open(ordinal, true, Some(m))
     }
 
+    /// (Tests) GPU `ordinal` as `new` opens it, in the context every `new` shares, with the kernels of package `m` whatever this program was built with.
+    #[cfg(test)]
+    pub(crate) fn new_of(ordinal: i32, m: &'static crate::backend::Made) -> Result<Dev> {
+        Dev::open(ordinal, false, Some(m))
+    }
+
     /// GPU `ordinal` as its package of kernels is chosen for it: what the driver says of it, with no context made on it.
     pub fn seen(ordinal: i32) -> Result<crate::backend::On> {
         let dev = D::device(ordinal)?;

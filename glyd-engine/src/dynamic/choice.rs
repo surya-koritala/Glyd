@@ -85,8 +85,7 @@ pub(super) fn head_at_once(m: usize, same: bool, steps: bool, sliced: bool) -> b
 mod tests {
     use super::*;
     use crate::dense_hopper::Steps;
-    use crate::experts_core::{self, Form};
-    use crate::{dense_hopper, experts_hopper, fold, skinny};
+    use crate::{dense_hopper, experts_core, experts_hopper, experts_tile, fold, skinny};
     use glyd_gpu::pack::{INT4H_TAG, INT4_TAG, INT5_TAG, INT6_TAG};
 
     /// A GPU: its compute capability, processors and name.
@@ -246,14 +245,11 @@ mod tests {
         }
     }
 
-    /// A layer of experts: how many, the choices of a row, the experts' outer and inner widths, and whether they have a gate and are packed at four bits.
+    /// A layer of experts as Hopper's one launch of a round takes it, and the choices of a row.
     #[derive(Clone, Copy, Debug)]
     struct Layer {
-        experts: usize,
+        tile: experts_tile::Layer,
         k: usize,
-        h: usize,
-        i: usize,
-        core: bool,
     }
 
     /// What computes the experts of a pass.
@@ -261,11 +257,11 @@ mod tests {
     enum Experts {
         /// Hopper's own of many rows (src/experts_hopper.rs).
         Hopper,
+        /// One launch of a round of replies on Hopper (src/experts_tile.rs).
+        Tile,
         /// One launch, two blocks a processor, or four (src/experts_core.rs `Form::Few`).
         Two,
         Four,
-        /// One launch by the wider tile (`Form::Tile`).
-        Tile,
         /// One launch for many rows (`Form::Many`).
         Many,
         /// The two step products (`fold::moe`).
@@ -278,13 +274,16 @@ mod tests {
         if experts_hopper::takes(experts_hopper::rows_of(code, sms), t, may, false, exact) {
             return Experts::Hopper;
         }
-        let Some(pairs) = experts_core::pairs_an_expert(code, sms).filter(|_| l.core) else { return Experts::Steps };
-        match experts_core::few_form(code, sms, l.experts, (t, l.k), may && experts_core::tiled(t, l.k, l.h, l.i)) {
-            Some(Form::Tile) => Experts::Tile,
+        if may && experts_tile::rows_of(code, sms, &l.tile, l.k).is_some_and(|rows| rows.contains(&t)) {
+            return Experts::Tile;
+        }
+        // (the other launches are for experts with a gate, at four bits, both of whose matrices are in blocks)
+        let (e, core) = (l.tile.experts, l.tile.gated && l.tile.layout == 0 && l.tile.second);
+        match experts_core::pairs_an_expert(code, sms).filter(|_| core) {
             Some(_) if t <= experts_core::ROWS => Experts::Two,
-            Some(_) => Experts::Four,
-            None if (pairs.start * l.experts..pairs.end * l.experts).contains(&(t * l.k)) => Experts::Many,
-            None => Experts::Steps,
+            Some(_) if experts_core::few(code, sms, e, (t, l.k)) => Experts::Four,
+            Some(pairs) if (pairs.start * e..pairs.end * e).contains(&(t * l.k)) => Experts::Many,
+            _ => Experts::Steps,
         }
     }
 
@@ -292,16 +291,17 @@ mod tests {
     #[test]
     fn the_experts_of_any_number_of_rows_have_their_products() {
         use Experts::*;
-        const T: [usize; 13] = [1, 16, 17, 32, 33, 64, 65, 128, 129, 255, 256, 2048, 8192];
-        let gated = Layer { experts: 256, k: 8, h: 2048, i: 512, core: true };
-        let few = Layer { experts: 48, k: 4, h: 1280, i: 512, core: true };
-        let plain = Layer { experts: 128, k: 6, h: 2688, i: 1856, core: false };
+        const T: [usize; 12] = [1, 2, 4, 16, 17, 64, 65, 128, 255, 256, 2048, 8192];
+        let gated = Layer { tile: experts_tile::Layer { layout: 0, experts: 256, hidden: 2048, inter: 512, gated: true, second: true }, k: 8 };
+        let few = Layer { tile: experts_tile::Layer { experts: 48, hidden: 1280, ..gated.tile }, k: 4 };
+        let six = Layer { tile: experts_tile::Layer { layout: 2, ..gated.tile }, k: 8 };
+        let plain = Layer { tile: experts_tile::Layer { layout: 0, experts: 128, hidden: 2688, inter: 1856, gated: false, second: false }, k: 6 };
         let row = |l, may, exact| T.map(|t| experts(H100, l, t, may, exact));
-        // (129 to 255 rows of the first have no launch of their own yet: the step products, in groups of 16 pairs of an expert)
-        assert_eq!(row(gated, true, false), [Two, Two, Four, Four, Tile, Tile, Tile, Tile, Steps, Steps, Hopper, Hopper, Hopper]);
-        assert_eq!(row(few, true, false), [Two, Two, Four, Four, Tile, Tile, Tile, Steps, Steps, Many, Hopper, Hopper, Hopper]);
-        assert_eq!(row(plain, true, false), [Steps, Steps, Steps, Steps, Steps, Steps, Steps, Steps, Steps, Steps, Hopper, Hopper, Hopper]);
-        for l in [gated, few, plain] {
+        assert_eq!(row(gated, true, false), [Two, Two, Two, Two, Four, Four, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
+        assert_eq!(row(few, true, false), [Two, Two, Two, Two, Four, Four, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
+        assert_eq!(row(six, true, false), [Steps, Steps, Tile, Tile, Tile, Tile, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
+        assert_eq!(row(plain, true, false), [Steps, Steps, Tile, Tile, Tile, Tile, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
+        for l in [gated, few, six, plain] {
             for (may, exact) in [(true, true), (false, false), (false, true)] {
                 assert!((1..=8192).all(|t| !matches!(experts(H100, l, t, may, exact), Hopper | Tile)), "{l:?}");
             }

@@ -18,10 +18,18 @@ fn code((cc, _, name): Gpu) -> i64 {
     gpu_code(cc, name)
 }
 
-const PARTS: [Part; 16] = [
+/// A layer of experts such as that launch takes.
+const ROUND: crate::experts_tile::Layer = crate::experts_tile::Layer { layout: 0, experts: 128, hidden: 2688, inter: 1856, gated: false, second: true };
+
+const PARTS: [Part; 17] = [
     Part { name: "the products of 1 to 16 rows by a shared tile", takes: |(cc, sms, _)| crate::skinny::first_measured(cc, sms), also: &[] },
     Part { name: "the products of a prompt's many rows", takes: |(cc, sms, _)| crate::dense_hopper::measured(cc, sms), also: &[] },
     Part { name: "the experts' products of many rows", takes: |g| crate::experts_hopper::rows_of(code(g), g.1.into()).is_some(), also: &[] },
+    Part {
+        name: "the experts of a round of replies in one launch",
+        takes: |g| crate::experts_tile::rows_of(code(g), g.1.into(), &ROUND, 6).is_some(),
+        also: &[],
+    },
     Part {
         name: "a layer's gated experts in one launch",
         takes: |g| crate::experts_core::pairs_an_expert(code(g), g.1.into()).is_some(),

@@ -148,6 +148,12 @@ fn first_row(l: &MoeLayer) -> usize {
 
 /// An expert's two matrices as their packs decode them: the first [outputs, hidden], the second's transpose [inter, hidden].
 fn weights(l: &MoeLayer, expert: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+    let floats = |m: Vec<u16>| m.into_iter().map(f).collect();
+    Ok((floats(words(l, expert, true)?), floats(words(l, expert, false)?)))
+}
+
+/// One of the two as bf16: the first, or the second's transpose.
+pub(crate) fn words(l: &MoeLayer, expert: usize, first: bool) -> Result<Vec<u16>> {
     let (inter, hid, up) = (l.cfg.inter, l.cfg.hidden, &l.w.up);
     let read = |[data, scales]: [u64; 2], ds: u64, ss: u64, tag: u32, rows: usize, cols: usize| -> Result<Tiered> {
         let (mut a, mut b) = (vec![0u8; ds as usize], vec![0u8; ss as usize]);
@@ -192,8 +198,10 @@ fn weights(l: &MoeLayer, expert: usize) -> Result<(Vec<f32>, Vec<f32>)> {
         }
         Ok(m)
     };
-    let u = blocks(up, hid)?;
-    let v = match &l.w.down {
+    if first {
+        return blocks(up, hid);
+    }
+    Ok(match &l.w.down {
         Down::Rows(d) => {
             let mut v = vec![0u16; inter * hid];
             if !unpack_rows(&read(d.buffers(), d.data_stride, d.scale_stride, d.tag, inter, hid)?, &mut v) {
@@ -205,12 +213,11 @@ fn weights(l: &MoeLayer, expert: usize) -> Result<(Vec<f32>, Vec<f32>)> {
             let m = blocks(d, inter)?;
             (0..inter * hid).map(|i| m[i % hid * inter + i / hid]).collect()
         }
-    };
-    Ok((u.into_iter().map(f).collect(), v.into_iter().map(f).collect()))
+    })
 }
 
 /// The gate's activation, as the first product applies it (1: SiLU, 2: GELU by tanh).
-fn gated(act: i64, x: f64) -> f64 {
+pub(crate) fn gated(act: i64, x: f64) -> f64 {
     if act == 1 {
         x / (1.0 + (-x).exp())
     } else {
@@ -307,6 +314,8 @@ pub fn run(a: &Args) -> Result<bool> {
     let most = rows.iter().map(|&(p, b)| p + b).max().unwrap_or(1);
     let o = Opts { ctx: most + 64 + LEAD, chunk: most.max(LEAD), part: 0, graph: false, device: 0, layout: crate::logits::level_layout(level)? };
     let mut e = crate::logits::load_dyn(case, Path::new(dir), &o, level)?;
+    // (every layer is held on every row of a pass, the last too, which runs for the row that is read alone otherwise)
+    e.few.way.set(crate::dynamic::read_rows::Way::Whole);
     let text: Vec<u32> = crate::tok::Tok::load(Path::new(dir))?.encode(crate::quality::PARAGRAPHS)?;
     if text.len() < 2 * most + LEAD {
         return err(format!("--rows {most}: the text has {} tokens", text.len()));

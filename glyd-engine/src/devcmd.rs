@@ -283,6 +283,7 @@ fn command(cmd: &str, a: &Args) -> Result<()> {
         "glmfmtcheck" => glyd_engine::cpu_cb::check_formats(Path::new(a.need(1, "FIXTURE_DIR")?)),
         "cb2prefill" => glyd_engine::cb2_prefill::run(a),
         "expertsbench" => glyd_engine::experts_core::run(a),
+        "tilebench" => glyd_engine::experts_tile::run(a),
         "mixcheck" => {
             if !glyd_engine::mix_parts::run(a)? {
                 std::process::exit(1);
