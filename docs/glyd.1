@@ -784,10 +784,10 @@ Flags:
 .br
 \-\-offline
 .TP
-.B glyd update [VERSION] [\-\-check | \-\-download]
+.B glyd update [VERSION] [\-\-check | \-\-download | \-\-glyd\-code]
 Move this glyd to the latest release, or to the one named (to go back).
 .br
-For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), and put in place in one step; the build it replaces is kept (going back to it downloads nothing), and the background service is restarted on the new build when it answers no request. Models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed, what is staged and what is newest, and changes nothing; \-\-download downloads and checks the release and stops there (glyd update then puts it in place with no download, offline too). Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless a release is staged or GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update \-\-download in the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged.
+For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), and put in place in one step; the build it replaces is kept (going back to it downloads nothing), and the background service is restarted on the new build when it answers no request. Models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed, what is staged and what is newest, and changes nothing; \-\-download downloads and checks the release and stops there (glyd update then puts it in place with no download, offline too). Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless a release is staged or GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update \-\-download in the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged. \-\-glyd\-code moves nothing of the install: it downloads Glyd Code, the coding agent that glyd code opens, of this glyd's own version, checked as the other files are.
 .br
 Flags:
 .br
@@ -796,6 +796,8 @@ Flags:
 \-\-check: say what is installed, what is staged and what is newest, and change nothing
 .br
 \-\-download: download and check the release into the staging folder, and change nothing of the install
+.br
+\-\-glyd\-code: download Glyd Code, the coding agent glyd code opens, of this version
 .TP
 .B glyd tray
 Glyd's icon in the menu bar or the system tray: the service, its models and its settings.
@@ -1177,10 +1179,10 @@ Flags:
 .br
 \-\-tls\-ca FILE: the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS
 .TP
-.B glyd code [MODEL] [\-\- WORDS]
-OpenCode, a coding agent, opened on a model that runs on this computer.
+.B glyd code [MODEL] [\-\- WORDS] | \-\-remove
+A coding agent in this folder, on a model that runs on this computer.
 .br
-OpenCode (https://opencode.ai) is a project of its own and is installed from there; Glyd gives it the model and changes none of its files. A server or the background service that runs here already is used, once it has proved that it is this account's; else MODEL is served for as long as OpenCode is open. The other providers you have set up in OpenCode stay in its list of models. WORDS go to OpenCode as they are (\-\-auto, \-\-prompt TEXT, run TASK), but for those that would replace the model, the server or the folder; \-\- \-\-session ID goes on with a conversation, and the line to do so is printed when OpenCode ends.
+The agent is Glyd Code: Glyd's own build of OpenCode (https://opencode.ai, MIT), a project of its own that neither makes it nor stands behind it. It is downloaded once, on a yes, and checked as Glyd's other files are; it asks nothing of the network by itself, and keeps its settings and conversations in folders of its own. An OpenCode that is installed here is opened where Glyd Code is not wanted (say no) or where nobody is there to ask, with the model given to it and none of its files changed. A server or the background service that runs here already is used, once it has proved that it is this account's; else MODEL is served for as long as the agent is open. Glyd Code lists every model of this computer that calls tools, and choosing one loads it. WORDS go to the agent as they are (\-\-auto, \-\-prompt TEXT, run TASK), but for those that would replace the model, the server or the folder; \-\- \-\-session ID goes on with a conversation, and the line to do so is printed when it ends.
 .br
 Flags:
 .br
@@ -1188,7 +1190,9 @@ Flags:
 .br
 \-\-dir FOLDER: the folder to work in (this one)
 .br
-\-\-web: OpenCode's page in the browser in place of its screen in this terminal
+\-\-remove: take Glyd Code's program away again; its settings and conversations stay
+.br
+\-\-web: the page in the browser of an OpenCode that is installed here, in place of the screen in this terminal
 .TP
 .B glyd verify MODEL | PATH
 Check a model's packed weights bit for bit.

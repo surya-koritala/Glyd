@@ -1,0 +1,218 @@
+Folders of its own: settings, sessions, logs, plans, colouring data and the background service's port are Glyd Code's (glyd/code in the person's folders),
+so that an OpenCode on the same computer is never touched, nor this one by it. A project's own opencode.json and .opencode keep working in both.
+
+diff --git a/packages/cli/src/services/service-config.ts b/packages/cli/src/services/service-config.ts
+index b55809dc..dd4b4084 100644
+--- a/packages/cli/src/services/service-config.ts
++++ b/packages/cli/src/services/service-config.ts
+@@ -77,7 +77,7 @@ export function defaultPort(channel = OPENCODE_CHANNEL, platform = process.platf
+ }
+ 
+ function channelPort(channel: string) {
+-  if (channel === "latest" || channel === "dev" || channel === "beta" || channel === "next") return 0xc0de
++  if (channel === "latest" || channel === "dev" || channel === "beta" || channel === "next") return 0xc0d1
+   if (channel === "local") return 0xc0df
+   return 10_000 + (Number.parseInt(Hash.fast(channel).slice(0, 8), 16) % 50_000)
+ }
+diff --git a/packages/client/src/service-probe.ts b/packages/client/src/service-probe.ts
+index dbc07d15..04e97255 100644
+--- a/packages/client/src/service-probe.ts
++++ b/packages/client/src/service-probe.ts
+@@ -41,7 +41,7 @@ function fail(message: string) {
+  * always resolve the same registration path.
+  */
+ export function fallback() {
+-  return join(process.env["XDG_STATE_HOME"] || join(homedir(), ".local", "state"), "opencode", "service.json")
++  return join(process.env["XDG_STATE_HOME"] || join(homedir(), ".local", "state"), "glyd", "code", "service.json")
+ }
+ 
+ /** Whether two registrations describe the same service instance. */
+diff --git a/packages/core/src/config/discovery.ts b/packages/core/src/config/discovery.ts
+index 302a3a77..59538a1c 100644
+--- a/packages/core/src/config/discovery.ts
++++ b/packages/core/src/config/discovery.ts
+@@ -91,8 +91,9 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
+   const globalAgentsDirectory = AbsolutePath.make(path.join(global.home, ".agents"))
+   const globalClaudeDirectory = AbsolutePath.make(path.join(global.home, ".claude"))
+   const configDirectories = [...(system ? [system] : []), globalDirectory]
++  // ~/.opencode belongs to an OpenCode of this person, not to the project below it.
+   const globalRoots = yield* Effect.forEach(
+-    [...configDirectories, globalClaudeDirectory, globalAgentsDirectory],
++    [...configDirectories, globalClaudeDirectory, globalAgentsDirectory, AbsolutePath.make(path.join(global.home, ".opencode"))],
+     (item) => fs.resolve(item),
+     { concurrency: "unbounded" },
+   )
+diff --git a/packages/core/src/persistent-pty/daemon.ts b/packages/core/src/persistent-pty/daemon.ts
+index 9ef2662a..6e80788e 100644
+--- a/packages/core/src/persistent-pty/daemon.ts
++++ b/packages/core/src/persistent-pty/daemon.ts
+@@ -5,6 +5,12 @@ import path from "node:path"
+ import { Cause, Data, Duration, Effect, Schema, Semaphore } from "effect"
+ import type { Handoff } from "@opencode/schema/persistent-pty"
+ 
++// Its sockets go into the folder of Glyd Code, not into the one that every OpenCode of this person shares. (/tmp and no other: a socket path is short.)
++const socketDirectory = () =>
++  process.platform === "win32" || process.env.OPENCODE_PTY_SOCKET_DIR
++    ? {}
++    : { OPENCODE_PTY_SOCKET_DIR: `/tmp/glyd-code-${process.getuid?.() ?? 0}` }
++
+ const ProtocolVersion = 9
+ const MaxFrameBytes = 8 * 1024 * 1024
+ 
+@@ -276,6 +282,7 @@ export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport"
+             detached: true,
+             windowsHide: true,
+             stdio: "ignore",
++            env: { ...process.env, ...socketDirectory() },
+           })
+           child.once("spawn", () => {
+             child.unref()
+diff --git a/packages/core/src/plugin/plan.ts b/packages/core/src/plugin/plan.ts
+index da0559ee..8eae2e15 100644
+--- a/packages/core/src/plugin/plan.ts
++++ b/packages/core/src/plugin/plan.ts
+@@ -23,7 +23,7 @@ export const Plugin = define({
+   id: "opencode.plan",
+   effect: Effect.fn(function* (ctx) {
+     const global = yield* Global.Service
+-    const directory = path.join(global.home, ".opencode", "plan")
++    const directory = path.join(global.data, "plan")
+     yield* ctx.agent.transform((editor) => {
+       editor.update(plan, (item) => {
+         item.name = Agent.Name.make("Plan")
+diff --git a/packages/core/src/shell/capture.ts b/packages/core/src/shell/capture.ts
+index cf8b3759..6dd15cf5 100644
+--- a/packages/core/src/shell/capture.ts
++++ b/packages/core/src/shell/capture.ts
+@@ -45,13 +45,13 @@ export const remoteStoragePath = Effect.fnUntraced(function* (
+ ) {
+   const home = target.home ? yield* target.home.pipe(Effect.orElseSucceed(() => undefined)) : undefined
+   if (target.path === path.win32) {
+-    if (home) return path.win32.join(home, "AppData", "Local", "Temp", "opencode-shell", `${id}.out`)
++    if (home) return path.win32.join(home, "AppData", "Local", "Temp", "glyd-code-shell", `${id}.out`)
+     const root = path.win32.parse(cwd).root
+-    return path.win32.join(root.length > 2 ? root : "C:\\", `opencode-shell-${projectID}`, `${id}.out`)
++    return path.win32.join(root.length > 2 ? root : "C:\\", `glyd-code-shell-${projectID}`, `${id}.out`)
+   }
+   return home && home !== "/"
+-    ? path.posix.join(home, ".cache", "opencode", "shell", `${id}.out`)
+-    : `/tmp/opencode-shell-${projectID}/${id}.out`
++    ? path.posix.join(home, ".cache", "glyd", "code", "shell", `${id}.out`)
++    : `/tmp/glyd-code-shell-${projectID}/${id}.out`
+ })
+ 
+ export const sweepRemoteOutputDir = (
+diff --git a/packages/tui/src/app.tsx b/packages/tui/src/app.tsx
+index 16b75740..c372d56e 100644
+--- a/packages/tui/src/app.tsx
++++ b/packages/tui/src/app.tsx
+@@ -14,6 +14,7 @@ import { ExitProvider, useExit } from "./context/exit"
+ import { EpilogueProvider } from "./context/epilogue"
+ import { epilogue, type SessionEpilogue } from "./util/presentation"
+ import { Selection } from "./util/selection"
++import { placeHighlightData } from "./util/highlight-data"
+ import {
+   CliRenderEvents,
+   createCliRenderer,
+@@ -254,6 +255,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
+     updatedVersion: undefined as string | undefined,
+     reason: undefined as unknown,
+   }
++  placeHighlightData()
+   const result = yield* Effect.scoped(
+     Effect.gen(function* () {
+       const options = {
+diff --git a/packages/tui/src/mini/runtime.lifecycle.ts b/packages/tui/src/mini/runtime.lifecycle.ts
+index dcbc46ed..d07d66f0 100644
+--- a/packages/tui/src/mini/runtime.lifecycle.ts
++++ b/packages/tui/src/mini/runtime.lifecycle.ts
+@@ -19,6 +19,7 @@ import {
+ import { isFallbackTitle } from "@opencode/util/session-title-fallback"
+ import { createSignal } from "solid-js"
+ import { setTerminalTitle } from "../util/renderer"
++import { placeHighlightData } from "../util/highlight-data"
+ import { monoSnapshot } from "./mono"
+ import { entrySplash, exitSplash } from "./splash"
+ import { resolveRunTheme } from "./theme"
+@@ -158,6 +159,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
+   const tuiConfig = await input.tuiConfig
+   const miniSettings = resolveMiniSettings(tuiConfig)
+   const mono = miniSettings.mono
++  placeHighlightData()
+   const renderer = await createCliRenderer({
+     stdin: input.host.terminal.stdin,
+     targetFps: 30,
+diff --git a/packages/tui/src/util/config-directories.ts b/packages/tui/src/util/config-directories.ts
+index da61a345..71a00e32 100644
+--- a/packages/tui/src/util/config-directories.ts
++++ b/packages/tui/src/util/config-directories.ts
+@@ -1,14 +1,16 @@
++import os from "node:os"
+ import path from "node:path"
+ import { stat } from "node:fs/promises"
+ 
+ export function configDirectories(config: string, cwd: string) {
+-  return [...new Set([config, ...ancestors(cwd).map((directory) => path.join(directory, ".opencode"))])]
++  return [...new Set([config, ...ancestors(cwd).filter(notHome).map((directory) => path.join(directory, ".opencode"))])]
+ }
+ 
+ export function projectConfigDirectories(project: string, cwd: string) {
+   const directories = ancestors(cwd)
+   return directories
+     .slice(directories.indexOf(path.resolve(project)))
++    .filter(notHome)
+     .map((directory) => path.join(directory, ".opencode"))
+ }
+ 
+@@ -29,6 +31,11 @@ export async function localProjectDirectory(cwd: string) {
+   return directories.findLast((_, index) => repositories[index]) ?? path.resolve(cwd)
+ }
+ 
++// ~/.opencode belongs to an OpenCode of this person, not to the project below it.
++function notHome(directory: string) {
++  return directory !== os.homedir()
++}
++
+ export function isMissingPath(error: unknown) {
+   if (!error || typeof error !== "object") return false
+   const code = "code" in error ? error.code : undefined
+diff --git a/packages/tui/src/util/highlight-data.ts b/packages/tui/src/util/highlight-data.ts
+new file mode 100644
+index 00000000..9b3b700e
+--- /dev/null
++++ b/packages/tui/src/util/highlight-data.ts
+@@ -0,0 +1,7 @@
++import { getDataPaths } from "@opentui/core"
++import { Global } from "@opencode/util/global"
++
++/** The colouring worker's files in Glyd Code's cache; the library's own choice is a folder it shares with every program that uses it. */
++export function placeHighlightData() {
++  Object.defineProperty(getDataPaths(), "globalDataPath", { value: Global.Path.cache, configurable: true })
++}
+diff --git a/packages/util/src/global-roots.ts b/packages/util/src/global-roots.ts
+index a9324e49..850a97e3 100644
+--- a/packages/util/src/global-roots.ts
++++ b/packages/util/src/global-roots.ts
+@@ -14,6 +14,7 @@ export function roots(app: string) {
+     cache: path.join(cache!, app),
+     config: path.join(config!, app),
+     state: path.join(state!, app),
+-    tmp: path.join(os.tmpdir(), app),
++    // One for each person: a shared /tmp has a folder of this name from whoever came first.
++    tmp: path.join(os.tmpdir(), ["glyd-code", process.getuid?.()].filter((part) => part !== undefined).join("-")),
+   }
+ }
+diff --git a/packages/util/src/global.ts b/packages/util/src/global.ts
+index 5fe51f82..766f1a76 100644
+--- a/packages/util/src/global.ts
++++ b/packages/util/src/global.ts
+@@ -9,7 +9,8 @@ import { roots } from "#global-roots"
+ import { Flock } from "./flock.js"
+ import { makeGlobalNode } from "./effect/app-node.js"
+ 
+-const app = "opencode"
++// Glyd Code's own folders, below Glyd's: an OpenCode on the same computer keeps its own.
++const app = path.join("glyd", "code")
+ const { data, cache, config, state, tmp } = roots(app)
+ 
+ const paths = {
