@@ -1,0 +1,1 @@
+- On a Mac's GPU a reply to one to four users takes a little less time a word: a weight's code is made a number by its bits, where it was converted. No reply changes for it. Timed on an M2 only.
