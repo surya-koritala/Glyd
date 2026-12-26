@@ -128,9 +128,9 @@ pub(super) fn drawing_requests(vocab: usize, ends: &[i64], like: &crate::sched::
     for &t in &ends {
         bytes[t as usize] = [&[toktrie::TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat();
     }
-    // (longer than any reply here, so that none ends)
+    // (longer than any reply here, so that none ends; behind a 7 there is an x and nothing else, so that a row's mask is another one than that of the row before it)
     let grammar = crate::constrain::Grammars::new(bytes, &ends, vocab)
-        .and_then(|g| g.compile(&crate::constrain::Spec::Regex("[a-z0-9 ]{2000}".into())))
+        .and_then(|g| g.compile(&crate::constrain::Spec::Regex("([a-z0-689 ]|7x){2000}".into())))
         .map_err(Error)?;
     let at = |seed: u64| Params { temperature: 1.0, seed, ..Params::default() };
     let kinds = [
@@ -245,7 +245,15 @@ fn drawn_as_with_no_drafts(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec
 /// check one the step's own draw stands. In the same run, as a fault: by the list beside its own hardly a guess is checked. And with top-k 1, where each row leaves its likeliest token alone, the replies are
 /// those at temperature 0 with no guess, whatever the numbers are: a guess checked by another row than its own, or a token drawn from one, would part them. To the last token where `held` (alone, at once),
 /// else counted. How many of these failed.
-fn checked_beside_a_head(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec<u32>], k: usize, like: &crate::sched::Reply, held: [bool; 2]) -> Result<usize> {
+pub(super) fn checked_beside_a_head(
+    case: &str,
+    e: &mut Dyn,
+    users: usize,
+    prompts: &[Vec<u32>],
+    k: usize,
+    like: &crate::sched::Reply,
+    held: [bool; 2],
+) -> Result<usize> {
     use crate::sampler::Params;
     use crate::sched::{Reply, Sched};
     let kinds = drawing_requests(e.desc().vocab, &e.desc().eos, like)?;
@@ -1293,7 +1301,8 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     if headed && !KEYLESS.contains(&case) {
         e.few.way.set(crate::dynamic::read_rows::Way::Whole);
     }
-    // (requests whose draws a step can make itself, then those whose draws the host makes, each kind of them apart: one request of the host's among them has the host draw for all)
+    // (requests whose draws a step can make itself, then those whose draws the host makes, each kind of them apart: one request of the host's among them has the host draw for all. The rows that a penalty or a
+    // grammar changes are a step's too, unless GLYD_ENGINE_LAY_ROWS=0)
     let drawing: Vec<Vec<(&str, (Vec<u32>, Reply))>> = match headed {
         true => {
             let kinds = drawing_requests(vocab as usize, &e.desc().eos, &greedy)?;
@@ -1508,23 +1517,41 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         // (the drafter's own guesses, few of them kept of draws of a random model; then guesses from the replies themselves, one token in five another, so that draws after kept ones are made too)
         let held = if exact { usize::MAX } else { 0 };
         let (mut drafted, mut kept) = (0, 0);
-        for (g, by) in ["the step draws", "the host draws"].into_iter().enumerate() {
+        // (the second kind of requests: penalties and a grammar, whose rows the step draws from too where it puts what they change on them)
+        let lays = s.lays();
+        for (g, by) in ["the step draws", if lays { "the step draws from changed rows" } else { "the host draws" }].into_iter().enumerate() {
             let (own, n) = drawn(&mut s, g)?;
             // (the first token of a request alone is its prompt's, read by the same passes with guesses to come and without: held where the rows of the steps after it are not)
             fails += compare(g, &format!("alone, {by}, against no guess"), &own[0], &bare[g][0], if own_bits { usize::MAX } else { 1 });
             fails += compare(g, &format!("at once, {by}, against no guess"), &own[1], &bare[g][1], held);
-            let before = s.stats.drafts;
+            let (before, ridden) = (s.stats.drafts, s.stats.laid[2]);
             // (from the replies one at a time too: at once in more rows than keep their bits a random model's draws may part at their first token, and no guess of such a reply is then kept)
             let texts = |from: &[Vec<u32>]| asks[g].iter().zip(from).map(|(a, r)| a.0.iter().chain(r).copied().collect()).collect();
             s.knowing(texts(&bare[g][0]));
             let told = asks[g].iter().map(|a| Ok(replies_of(&mut s, std::slice::from_ref(a), 0, 0)?.remove(0))).collect::<Result<Vec<_>>>()?;
             fails += compare(g, &format!("alone, {by}, most guesses kept, against no guess"), &told, &bare[g][0], if own_bits { usize::MAX } else { 1 });
+            if g == 1 && lays && steps_draw {
+                // (the requests in a grammar, with its masks a row late behind their guesses: the planted fault)
+                let ridden = s.stats.laid[2] - ridden;
+                s.lay_late(true);
+                let late = asks[g].iter().map(|a| Ok(replies_of(&mut s, std::slice::from_ref(a), 0, 0)?.remove(0))).collect::<Result<Vec<_>>>()?;
+                s.lay_late(false);
+                let of: Vec<usize> = (0..users).filter(|&u| asks[g][u].1.params.constraint.is_some()).collect();
+                let seen = of.iter().filter(|&&u| late[u] != told[u]).count();
+                let ok = of.is_empty() || ridden > 0 && seen > 0;
+                fails += !ok as usize;
+                println!(
+                    "{} {case}: {ridden} masks of a grammar behind guesses; a row late they change {seen} of {} replies",
+                    if ok { "PASS" } else { "FAIL" },
+                    of.len()
+                );
+            }
             s.knowing(texts(&bare[g][1]));
             let told = replies_of(&mut s, &asks[g], 0, 0)?;
             s.knowing(Vec::new());
             fails += compare(g, &format!("at once, {by}, most guesses kept, against no guess"), &told, &bare[g][1], held);
             (drafted, kept) = (drafted + s.stats.drafts[1] - before[1], kept + s.stats.drafts[2] - before[2]);
-            if (n > 0) != (g == 0 && steps_draw) {
+            if (n > 0) != ((g == 0 || lays) && steps_draw) {
                 fails += 1;
                 println!("FAIL {case}: requests that draw, {by}: {n} tokens drawn by the steps");
             }
@@ -1718,6 +1745,8 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     if who != By::Lookup && rounds == 0 {
         return err(format!("usercheck {case} {flag}: no round was drafted"));
     }
+    // (the last line of a whole run, which exits with 0: a log that ends before it is of a run that stopped on its way, whatever it says above. So many lines have whole runs with `--draft 15`, this one
+    // and each part's among them: dense 341 at linnet with 8 users and 296 at penguin with 4, muse-glimmer 418 at linnet with 8; more where a reply parts, a line each)
     println!("PASS usercheck {case} {flag}");
     Ok(())
 }

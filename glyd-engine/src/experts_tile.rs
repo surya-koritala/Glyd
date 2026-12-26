@@ -27,14 +27,20 @@ pub(crate) const MOST: usize = 255;
 const WHOLE: i64 = 114;
 /// The columns a matrix has at least: a unit has the four stages of 128 columns that are in flight at once.
 const COLUMNS: usize = 448;
+/// The rows up to which experts with a gate keep the step products at five and six bits: as many as the products of a step's first rows take by one kernel (src/skinny.rs), so that a row has the same bits in every step of up
+/// to so many rows: a step of four users has 4 rows, and 16 with three guesses each. (By `tilebench` the step products of such experts are ahead up to 48 rows; whole steps of 24, 32 and 48 rows were level.)
+const FEW: usize = crate::skinny::FIRST_ROWS;
 /// The choices a token has at most, a bit each in the kernel's word of those that have an expert.
 const CHOICES: usize = 32;
 /// The rows from which experts with a gate at four bits take it: fewer have a launch of their own whose bits are the step products' (`experts_core::Form::Few`), and which was as fast up to there on an H100 PCIe
 /// (2026-12-25, experts of 2048 by 512, 1280 by 512 and 2816 by 704).
 const PAST_FEW: usize = 65;
+/// The rows from which experts without a gate take it at four and five bits: all but a row alone, which the step products are ahead at. (128 experts of 2688 by 1856, 6 a row, of a release's own matrices, `tilebench` on an
+/// H100 PCIe, 2026-12-26: level with the step products at 2 to 8 rows and ahead from 16 on.) So a row alone has other bits than one beside others, and those are the same in every step of 2 rows and more.
+const PLAIN: usize = 2;
 /// The weights a call reads at the least, a pair of a row and one of its choices for as many as an expert has of them: under so many the products there were are as fast or faster, since a unit of this launch waits for
-/// the one before it and a small call has no other to go on with. (There too, at five and six bits: experts of 3 million weights and 8 a row gained from 4 rows, those of 2 million and 4 a row from 16.)
-const WORTH: usize = 96 << 20;
+/// the one before it and a small call has no other to go on with. Experts with a gate, and those without one, whose units have twice the rows of a matrix.
+const WORTH: [usize; 2] = [96 << 20, 48 << 20];
 /// The rows from which experts without a gate take it at six bits, where fewer were no faster. (The lossless layout has the six-bit one's borders where it is asked for.)
 const PLAIN_SIX: usize = 33;
 /// The block layouts in the kernels' order, and behind them the lossless 12-bit layout's number.
@@ -103,16 +109,17 @@ fn fits(l: &Layer) -> bool {
     l.hidden >= COLUMNS && l.hidden.is_multiple_of(64) && l.inter.is_multiple_of(64) && l.inter >= if l.second { COLUMNS } else { 64 }
 }
 
-/// The rows of a pass whose experts, `k` to a row, take it on a GPU of this code (`fold::gpu_code`) and so many processors; None: never. A whole Hopper GPU alone. Never one row, whose few units are done before a second
-/// block a processor has any.
+/// The rows of a pass whose experts, `k` to a row, take it on a GPU of this code (`fold::gpu_code`) and so many processors; None: never. A whole Hopper GPU alone. Fewer rows have the step
+/// products, or for experts with a gate at four bits the launches with their bits (`experts_core`).
 pub(crate) fn rows_of(code: i64, sms: i64, l: &Layer, k: usize) -> Option<std::ops::RangeInclusive<usize>> {
     let weights = l.hidden * l.inter * (1 + l.gated as usize + l.second as usize);
     let from = match (l.gated, l.layout) {
         (true, 0) => PAST_FEW,
+        (true, _) => FEW + 1,
         (false, 2 | LOSSLESS) => PLAIN_SIX,
-        _ => 2,
+        (false, _) => PLAIN,
     };
-    let from = from.max(WORTH.div_ceil((k * weights).max(1)));
+    let from = from.max(WORTH[!l.gated as usize].div_ceil((k * weights).max(1)));
     // (experts with a gate at four bits have an older launch for many rows, whose bits are the step products': from the pairs an expert at which that one begins it was as fast or faster, by `tilebench` on an H100 NVL and a PCIe one with
     // 48 experts of 1280 by 512, 4 to a row, at 192 and 255 rows; at 128 rows, and with 256 experts at every number of them, this one was)
     let older = if l.gated && l.layout == 0 && l.second { crate::experts_core::pairs_an_expert(code, sms) } else { None };
@@ -767,16 +774,18 @@ mod tests {
         let plain = Layer { layout: 0, experts: 128, hidden: 2688, inter: 1856, gated: false, second: false };
         let from = |l: Layer, k: usize| *rows_of(H100.0, H100.1, &l, k).unwrap().start();
         assert_eq!(rows_of(H100.0, H100.1, &gated, 8), Some(65..=255));
-        // (at five bits and at six the older launch is not there: from 4 rows of large experts, from 16 of small ones)
+        // (at five bits and at six the older launch is not there)
         let small = Layer { experts: 48, hidden: 1280, ..gated };
         // (four bits: up to where the older launch of many rows begins, at 12 pairs an expert)
         assert_eq!(rows_of(H100.0, H100.1, &small, 4), Some(65..=143));
         assert_eq!(rows_of(H100.0, H100.1, &Layer { second: false, ..small }, 4).map(|r| *r.end()), Some(255));
         assert_eq!(rows_of(H100.0, H100.1, &Layer { layout: 1, ..small }, 4).map(|r| *r.end()), Some(255));
-        assert_eq!([1, 2].map(|layout| [from(Layer { layout, ..gated }, 8), from(Layer { layout, ..small }, 4)]), [[4, 13]; 2]);
-        assert_eq!([0, 1, 2, LOSSLESS].map(|layout| from(Layer { layout, ..plain }, 6)), [4, 4, 33, 33]);
-        // (one row never, however much it reads)
-        assert_eq!(from(Layer { layout: 2, experts: 256, hidden: 7168, inter: 2048, ..gated }, 8), 2);
+        assert_eq!([1, 2].map(|layout| [from(Layer { layout, ..gated }, 8), from(Layer { layout, ..small }, 4)]), [[17, 17]; 2]);
+        assert_eq!([0, 1, 2, LOSSLESS].map(|layout| from(Layer { layout, ..plain }, 6)), [2, 2, 33, 33]);
+        assert_eq!(from(Layer { second: true, ..plain }, 6), 2);
+        // (never one row, however much it reads, and a small layer later)
+        assert_eq!([from(Layer { hidden: 7168, inter: 4096, ..plain }, 8), from(Layer { hidden: 1088, inter: 896, ..plain }, 4)], [2, 13]);
+        assert_eq!(from(Layer { layout: 1, experts: 48, hidden: 1280, inter: 512, ..gated }, 2), 26);
         assert_eq!(rows_of(H100.0, 113, &plain, 6), None, "a slice of one");
         for (cc, name) in [((8, 9), "NVIDIA L40S"), ((8, 9), "NVIDIA GeForce RTX 4080 SUPER"), ((10, 0), "NVIDIA B200"), ((12, 0), "NVIDIA GeForce RTX 5090")] {
             assert_eq!(rows_of(crate::fold::gpu_code(cc, name), 142, &plain, 6), None, "{name}");

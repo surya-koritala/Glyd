@@ -6,7 +6,7 @@ use super::{more, smem, Scores, FAR, MIX};
 use crate::dev::{Buf, Dev};
 use crate::dynamic::attn::{sl2, AttnArgs, KernAttn, PromptSums, SPLITS};
 use crate::ffi::{Lib, Result};
-use crate::kern::step_attn::{class_takes, Slots, StepTiles};
+use crate::kern::step_attn::{class_takes, places_of, Slots, StepTiles};
 
 /// Which keys the rows read, and how they score them.
 #[derive(Clone, Copy, PartialEq)]
@@ -303,7 +303,7 @@ fn picked(dev: &Dev, steps: &StepTiles, rnd: &mut dyn FnMut(usize, f32, f32) -> 
         let (pos, cnt, slots) = (all(&|r| vec![last(r)])?, all(&|r| vec![last(r) + 1])?, all(&|r| vec![(r / each) as i32])?);
         let (sel, own) = (all(&|_| (0..TOKENS as i32).collect())?, all(&|r| table(r / each))?);
         let tabs = ints(&(0..users).flat_map(table).collect::<Vec<i32>>())?;
-        let (part, out) = (Buf::zeroed(rows * nq * SPLITS * (D + 2) * 4)?, Buf::zeroed(rows * nq * D * 2)?);
+        let (part, out) = (Buf::zeroed(places_of(rows) * nq * (D + 2) * 4)?, Buf::zeroed(rows * nq * D * 2)?);
         let (gate, scale) = (q.ptr + 2 * D as u64, crate::kern::picks::scale_log2());
         let ask = crate::kern::picks::Ask {
             q: q.ptr,
@@ -344,7 +344,7 @@ fn picked(dev: &Dev, steps: &StepTiles, rnd: &mut dyn FnMut(usize, f32, f32) -> 
             gate,
             ..AttnArgs::default()
         };
-        let of = Slots { slots: slots.ptr, tab: tabs.ptr, stride: blocks };
+        let of = Slots { slots: slots.ptr, tab: tabs.ptr, stride: blocks, several: false };
         // SAFETY (each): live buffers of the sizes the kernels read and write; the stream orders the launches and is synchronized before they are let go.
         let tiled = median(dev, &|| unsafe { steps.launch(dev.stream, &a, Some(of), None).map(|took| assert!(took, "a step's rows of heads of 256")) })?;
         let before = median(dev, &|| unsafe { picks.run(dev.stream, &ask) })?;
@@ -413,11 +413,11 @@ fn times(dev: &Dev, k: &mut KernAttn, lib: &Lib, rnd: &mut dyn FnMut(usize, f32,
             let blocks = cap.div_ceil(16);
             let (slots, last) = (ints(&(0..USERS as i32).collect::<Vec<i32>>())?, ints(&[cap as i32 - 1; USERS])?);
             let tabs = ints(&(0..USERS).flat_map(|_| 0..blocks as i32).collect::<Vec<i32>>())?;
-            let part = Buf::zeroed(USERS * nq * SPLITS * (d + 2) * 4)?;
+            let part = Buf::zeroed(places_of(USERS) * nq * (d + 2) * 4)?;
             // (the masks of the prompt's last rows, whose blocks are of the whole text)
             let pick = if words > 0 { mask.ptr + (4 * (ROWS - USERS) * nk * words) as u64 } else { 0 };
             let a = AttnArgs { n: USERS as i32, kpos: last.ptr, part: part.ptr, tab: tabs.ptr, tstride: blocks as i64, pick, ..a };
-            let of = Slots { slots: slots.ptr, tab: tabs.ptr, stride: blocks };
+            let of = Slots { slots: slots.ptr, tab: tabs.ptr, stride: blocks, several: false };
             // SAFETY: as above.
             let tiled = median(dev, &|| unsafe { steps.launch(dev.stream, &a, Some(of), None).map(|took| assert!(took, "a step's rows of {what}")) })?;
             let before = median(dev, &|| unsafe { k.decode(dev.stream, &a) })?;

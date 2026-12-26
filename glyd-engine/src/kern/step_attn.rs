@@ -7,14 +7,36 @@ use crate::launch;
 
 use super::prompt_attn::{more, more_forms, scores, smem, Scores};
 
+#[cfg(feature = "dev")]
+pub(crate) mod bench;
+
 /// The most parts of a row's keys, for each of which a step has room (`AttnArgs::part`).
 const PLACES: usize = SPLITS;
 
-/// The keys of the shortest part. (A part costs a block's start beside its keys, a few tiles' time: not timed at other lengths.)
+/// The keys of the shortest part. (A part costs a block's start beside its keys, a few tiles' time.)
 const SHORTEST: usize = 256;
 
-/// The fewest query heads to a key head that take it. A block's 64 packed rows are a sequence's rows times these: with fewer, a step of a row a sequence leaves most of the block empty, and the kernel before
-/// it, a warp a query head, reads as fast by its instructions. (By the kernels' instructions, not timed.)
+/// The most rows of a step whose keys are cut into more parts, each shorter: a step of so few rows leaves most of the GPU's processors without a block, and lasts as long as its longest part. As many as the products of the first
+/// rows take as one tile (src/skinny.rs), so that a row has the same bits in every step of up to so many rows, whatever is beside it.
+const FEW_ROWS: usize = 16;
+
+/// The most parts of a row's keys in such a step, the keys of the shortest, and the places it has room for: one more than the parts, for a row that an indexer leaves 2,048 keys and the ones after its last pool (`Picks::leave`).
+const FEW_PLACES: usize = 32;
+const FEW_SHORTEST: usize = 64;
+const FEW_ROOM: usize = FEW_PLACES + 1;
+
+/// Whether steps of a few rows have their keys cut so. GLYD_ENGINE_STEP_PARTS=0 (a development build's): into the parts of a step of many.
+fn few_parts() -> bool {
+    crate::tune!("GLYD_ENGINE_STEP_PARTS").as_deref() != Some("0")
+}
+
+/// The places for the parts of one query head (`AttnArgs::part`, of the head's width and two numbers more each) that any step of up to `rows` rows writes.
+pub(crate) fn places_of(rows: usize) -> usize {
+    (rows * PLACES).max(if few_parts() { rows.min(FEW_ROWS) * FEW_ROOM } else { 0 })
+}
+
+/// The fewest query heads to a key head that take it, but for the attentions of `AHEAD`. A block's 64 packed rows are a sequence's rows times these: with two, a step of a row a sequence leaves most of the block
+/// empty. Timed on an H100 (`stepattnbench`) at 16 query heads over 8 key heads, a row a sequence, over 256 to 16,000 keys: a row alone and 32 rows took the tiles longer than the GPU library's decode.
 const FEWEST_HEADS: i32 = 4;
 
 /// The GPU classes whose steps take it: the class, and the fewest processors. Hopper's: there a step spent much of its time in the attention of layers of many query heads to several key heads.
@@ -26,31 +48,90 @@ pub(crate) fn class_takes(cc: (i32, i32), sms: i32) -> bool {
     CLASSES.iter().any(|&(class, fewest)| class == cc && sms >= fewest)
 }
 
-/// The keys of a part of an attention over a window of `window` keys: a power of two, the window at most eight of them. 0 where it reads every key: the parts' length then follows from the row (`unit_at`).
-fn window_unit(window: usize) -> usize {
-    if window == 0 {
-        0
-    } else {
-        (window.next_power_of_two() / 8).max(SHORTEST)
-    }
+/// Attentions that the GPU library's decode has a kernel for too, and whose rows take the tiles all the same.
+#[derive(Clone, Copy, Debug)]
+struct Ahead {
+    /// The GPU class, and the fewest processors.
+    class: ((i32, i32), i32),
+    /// A head's width, and the query heads to a key head.
+    d: i32,
+    heads: i32,
+    /// The windows (from, to); (0, 0) is an attention that reads every key.
+    window: (usize, usize),
+    /// Only where a sequence has several rows beside each other in a step, its own token and the guesses after it.
+    several: bool,
+    /// The rows of a launch (from, to): in a captured step those it was captured for, with its padding.
+    rows: (usize, usize),
 }
 
-/// The places of the parts of a row's keys: those of a window as long as its parts reach, with the rows of its block; else all.
-fn places(window: usize) -> usize {
-    if window == 0 {
-        PLACES
-    } else {
-        window.div_ceil(window_unit(window)) + 2
-    }
+const HOPPER: ((i32, i32), i32) = ((9, 0), 114);
+
+/// The ones where the tiles were the faster of the two on an H100, each kernel alone (`stepattnbench`), at 1 to 64 rows with one and four of them a sequence, over 256 to 16,000 keys, and 96 and 128 with four, over 700 to 2,000; everywhere else the decode's kernel stays, and with it
+/// every step of up to 16 rows: the two have other bits, and a row's are the same in every step of so many (`FEW_ROWS`), whether guesses are beside it or not. A step is captured once for its number of rows and replayed whatever its sequences' lengths are, so a line cannot ask for the keys: these win from 1,024 keys on, and lose at 256 by little.
+/// Each with where the tiles were the faster ones at 1,024 keys and more.
+const AHEAD: &[Ahead] = &[
+    // (from 16 rows on; with a row a sequence the decode's was the faster one from 32 rows on. To 128 rows, which a step of 32 sequences with three guesses each has: no slower at any length read there)
+    Ahead { class: HOPPER, d: 256, heads: 2, window: (513, 1_024), several: true, rows: (FEW_ROWS + 1, 128) },
+    // (with four rows a sequence and with one; at 16 rows of four a sequence from 4,000 keys on, and not at 1,024)
+    Ahead { class: HOPPER, d: 512, heads: 16, window: (0, 0), several: false, rows: (32, 64) },
+    // (and the faster at every length read of 96 and 128 rows, four of them a sequence)
+    Ahead { class: HOPPER, d: 512, heads: 16, window: (0, 0), several: true, rows: (65, 128) },
+    // (from 8 rows on, but for 8 rows of 1,024 keys; with a row a sequence the two cross between 1,024 and 4,000 keys, up to 48 rows)
+    Ahead { class: HOPPER, d: 128, heads: 4, window: (0, 0), several: true, rows: (FEW_ROWS + 1, 64) },
+    // (up to 4,000 keys, and not at 16,000)
+    Ahead { class: HOPPER, d: 128, heads: 4, window: (0, 0), several: false, rows: (64, 64) },
+    // (from 16 rows on)
+    Ahead { class: HOPPER, d: 256, heads: 4, window: (0, 0), several: true, rows: (FEW_ROWS + 1, 64) },
+    Ahead { class: HOPPER, d: 256, heads: 4, window: (0, 0), several: false, rows: (64, 64) },
+];
+
+/// Whether a line of `of` has `n` rows of an attention of `heads` query heads of `d` to a key head over a window of `window` keys, `several` of them a sequence's or not.
+fn ahead(of: &[Ahead], (d, heads, window): (i32, i32, usize), n: usize, several: bool) -> bool {
+    let within = |(from, to): (usize, usize), x: usize| (from..=to).contains(&x);
+    of.iter().any(|l| (l.d, l.heads) == (d, heads) && within(l.window, window) && within(l.rows, n) && (several || !l.several))
 }
 
-/// The keys of a part of a row whose last key is at `p` (kernels/step_attn.cu `sa_unit`, the same).
+/// What makes the attention of a step of `rows` rows on a GPU of the class `cc` with `sms` processors, for heads of `d` values, `heads` query heads to a key head and a window of `window` keys: whether the tiles come before the
+/// GPU library's decode, and the unit and the places of the keys' parts. For the test that holds a step's first rows to one kernel each (`dynamic::choice`).
 #[cfg(test)]
-fn unit_at(p: usize, unit: usize) -> usize {
-    if unit > 0 {
-        unit
-    } else {
-        ((p + 1).next_power_of_two() / PLACES).max(SHORTEST)
+pub(crate) fn of_a_step((cc, sms): ((i32, i32), i32), (d, heads, window): (i32, i32, usize), rows: usize, several: bool) -> (bool, i32, usize) {
+    let lines: Vec<Ahead> = AHEAD.iter().filter(|l| l.class.0 == cc && sms >= l.class.1).copied().collect();
+    let cut = Cut::of(window, rows <= FEW_ROWS);
+    (ahead(&lines, (d, heads, window), rows, several), cut.unit, cut.places)
+}
+
+/// How the keys of a step's rows are cut into parts, for each of which a block of its own reads them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cut {
+    /// The keys of a part of a window: a power of two. Where a row reads every key, the parts' length follows from the row's position (kernels/step_attn.cu `sa_unit`): 0, or -1 for a step of a few rows.
+    unit: i32,
+    /// The places of a launch's parts: those of a window as long as its parts reach, with the rows of its block; else all.
+    places: usize,
+    /// The places from one query head's to the next one's, at least as many.
+    room: usize,
+}
+
+impl Cut {
+    /// Of an attention over a window of `window` keys (0: over every key). few: of a step of a few rows (`FEW_ROWS`).
+    fn of(window: usize, few: bool) -> Cut {
+        let (most, shortest, room) = if few { (FEW_PLACES, FEW_SHORTEST, FEW_ROOM) } else { (PLACES, SHORTEST, PLACES) };
+        if window == 0 {
+            return Cut { unit: -(few as i32), places: most, room };
+        }
+        // (half as many parts as there is room for, and two for a window that begins and ends inside of one)
+        let unit = (window.next_power_of_two() / (most / 2)).max(shortest);
+        Cut { unit: unit as i32, places: window.div_ceil(unit) + 2, room }
+    }
+
+    /// The keys of a part of a row whose last key is at `p` (`sa_unit`, the same).
+    #[cfg(any(test, feature = "dev"))]
+    fn unit_at(self, p: usize) -> usize {
+        let next = (p + 1).next_power_of_two();
+        match self.unit {
+            0 => (next / PLACES).max(SHORTEST),
+            unit if unit < 0 => (next / FEW_PLACES).max(FEW_SHORTEST),
+            unit => unit as usize,
+        }
     }
 }
 
@@ -60,6 +141,13 @@ pub(crate) struct Slots {
     pub slots: u64,
     pub tab: u64,
     pub stride: usize,
+    /// Whether a sequence has several rows in such steps, its own token and the guesses after it: what a kernel is chosen by (`AHEAD`), where a captured step cannot ask the rows.
+    pub several: bool,
+}
+
+/// Whether the rows of the attention `a` are several of a sequence: as their list says, or all of them the one sequence's (None).
+fn several(a: &AttnArgs, of: Option<Slots>) -> bool {
+    of.map_or(a.n > 1, |x| x.several)
 }
 
 /// The rows of a step that the tiles leave to another launch: those at the position `from` and past it, each of `parts` parts that the launch has left in `AttnArgs::part` (`Picks::leave`: rows for which an indexer
@@ -93,12 +181,20 @@ pub(crate) struct StepTiles {
     pub picked: bool,
     /// The fewest query heads to a key head they take (`FEWEST_HEADS`; a development build's GLYD_ENGINE_STEP_HEADS: another number, to time them against the library's decode).
     fewest: i32,
+    /// The lines of `AHEAD` of this GPU's class; none where a development build's GLYD_ENGINE_STEP_ATTN=1 leaves those attentions to the library's decode.
+    ahead: Vec<Ahead>,
+    /// Whether they come before the GPU library's decode at every shape they take (a development build's GLYD_ENGINE_STEP_ATTN=first, to time one against the other).
+    first: bool,
+    /// The most rows of a step whose keys are cut into more and shorter parts (`Cut::of`), 0: no step's.
+    few: usize,
     merge: crate::kt::attn_step_merge,
+    /// (the same with registers for the parts of a step of a few rows)
+    merge_few: crate::kt::attn_step_merge_few,
 }
 
 impl StepTiles {
-    /// The forms for the GPU `dev`, None where its class keeps the kernels before (`CLASSES`); a development build's GLYD_ENGINE_STEP_ATTN=1 asks for them on any, =0 on none, =first on any and
-    /// before the library's decode (`KernAttn::steps_first`).
+    /// The forms for the GPU `dev`, None where its class keeps the kernels before (`CLASSES`). They come before the library's decode where they were the faster ones (`before_the_library`). A development build's GLYD_ENGINE_STEP_ATTN=0 asks for
+    /// them on none, =1 on any but nowhere before that decode, =rows on any and before it by the same lines, =64 by those lines to 64 rows, =first on any and before it at every shape they take.
     pub fn load(dev: &Dev) -> Result<Option<StepTiles>> {
         let on = match crate::tune!("GLYD_ENGINE_STEP_ATTN").as_deref() {
             Some(way) => way != "0",
@@ -146,19 +242,55 @@ impl StepTiles {
         }
         let picked = crate::tune!("GLYD_ENGINE_STEP_PICKED").is_none_or(|v| v != "0");
         let fewest = crate::tune!("GLYD_ENGINE_STEP_HEADS").and_then(|v| v.parse().ok()).unwrap_or(FEWEST_HEADS);
-        Ok(StepTiles { forms, picked, fewest, merge: dev.typed()? })
+        let asked = crate::tune!("GLYD_ENGINE_STEP_ATTN");
+        let of_class = |l: &Ahead| matches!(asked.as_deref(), None | Some("rows" | "64")) && l.class.0 == dev.cc && dev.sms >= l.class.1;
+        // (GLYD_ENGINE_STEP_ATTN=64: the lines as far as 64 rows, as they were before steps of more were timed)
+        let most = if asked.as_deref() == Some("64") { 64 } else { usize::MAX };
+        let up_to = |l: Ahead| Ahead { rows: (l.rows.0, l.rows.1.min(most)), ..l };
+        Ok(StepTiles {
+            forms,
+            picked,
+            fewest,
+            ahead: AHEAD.iter().copied().filter(of_class).map(up_to).collect(),
+            first: asked.as_deref() == Some("first"),
+            few: if few_parts() { FEW_ROWS } else { 0 },
+            merge: dev.typed()?,
+            merge_few: dev.typed()?,
+        })
     }
 
-    /// The form of an attention: by its shape alone. None for one whose scores no form has (`scores`), and for heads of other widths or numbers.
-    fn form(&self, a: &AttnArgs) -> Option<&Form> {
+    /// How the keys of a step of `rows` rows over a window of `window` keys are cut.
+    fn cut(&self, window: usize, rows: usize) -> Cut {
+        Cut::of(window, rows <= self.few)
+    }
+
+    /// The places from one query head's parts to the next one's in a step of `rows` rows: what another launch that leaves parts for the same merge has to keep to (`Picks::leave`).
+    pub(crate) fn room(&self, rows: usize) -> usize {
+        self.cut(0, rows).room
+    }
+
+    /// The form of an attention: by its shape alone, but that one of fewer query heads to a key head has one where a line of `AHEAD` names it, `several` rows a sequence or one. None for one whose scores no form
+    /// has (`scores`), and for heads of other widths or numbers.
+    fn form(&self, a: &AttnArgs, several: bool) -> Option<&Form> {
         let whole = (a.dv == 0 || a.dv == a.d || a.gate == 0) && a.S as usize >= PLACES;
         let heads = a.nq / a.nk;
-        self.forms.iter().find(|f| f.d == a.d && whole && scores(a, f.keys) == Some(f.by) && (self.fewest..=f.rows).contains(&heads))
+        let enough = heads >= self.fewest || self.listed(a, several);
+        self.forms.iter().find(|f| f.d == a.d && whole && scores(a, f.keys) == Some(f.by) && enough && heads <= f.rows)
+    }
+
+    /// Whether the attention's shape and rows are in `ahead`.
+    fn listed(&self, a: &AttnArgs, several: bool) -> bool {
+        ahead(&self.ahead, (a.d, a.nq / a.nk, a.window.max(0) as usize), a.n.max(0) as usize, several)
+    }
+
+    /// Whether they take the rows of an attention that the GPU library's decode has a kernel for too. of: the rows' sequences, as `launch` has them.
+    pub(crate) fn before_the_library(&self, a: &AttnArgs, of: Option<Slots>) -> bool {
+        (self.first || self.listed(a, several(a, of))) && self.takes(a, of)
     }
 
     /// Whether it takes such an attention (`form`).
-    pub(crate) fn takes(&self, a: &AttnArgs) -> bool {
-        self.form(a).is_some()
+    pub(crate) fn takes(&self, a: &AttnArgs, of: Option<Slots>) -> bool {
+        self.form(a, several(a, of)).is_some()
     }
 
     /// The attention of `a.n` rows, each at its own position (`a.kpos`; negative: no row), into `a.out`, with the gate where there is one. of: their sequences, those of one side by side at rising
@@ -166,18 +298,23 @@ impl StepTiles {
     /// (`form`).
     ///
     /// # Safety
-    /// As `KernAttn::decode`; the slots' tables hold the places of every key the rows read.
+    /// As `KernAttn::decode`, with `places_of` places a query head at `a.part`; the slots' tables hold the places of every key the rows read.
     pub unsafe fn launch(&self, s: Stream, a: &AttnArgs, of: Option<Slots>, others: Option<Others>) -> Result<bool> {
-        let Some(f) = self.form(a) else { return Ok(false) };
-        let (window, d) = (a.window.max(0) as usize, a.d as u32);
-        let (unit, places) = (window_unit(window) as i32, places(window));
+        self.launch_cut(s, a, of, others, self.cut(a.window.max(0) as usize, a.n as usize))
+    }
+
+    /// `launch` with the keys cut as `cut` says.
+    unsafe fn launch_cut(&self, s: Stream, a: &AttnArgs, of: Option<Slots>, others: Option<Others>, cut: Cut) -> Result<bool> {
+        let Some(f) = self.form(a, several(a, of)) else { return Ok(false) };
+        let Cut { unit, places, room } = cut;
         let (below, parts) = others.map_or((i32::MAX, 0), |o| (o.from as i32, o.parts as i32));
         let (slots, a) = match of {
-            Some(x) => (x.slots, AttnArgs { tab: x.tab, tstride: x.stride as i64, ..*a }),
-            None => (0, AttnArgs { tstride: 0, ..*a }),
+            Some(x) => (x.slots, AttnArgs { S: room as i32, tab: x.tab, tstride: x.stride as i64, ..*a }),
+            None => (0, AttnArgs { S: room as i32, tstride: 0, ..*a }),
         };
         launch!(f.kern, [a.n as u32, a.nk as u32, places as u32], [32 * f.warps, 1, 1], smem f.smem, s; a, slots, unit, below)?;
-        launch!(self.merge, [a.n as u32, a.nq as u32, 1], [d, 1, 1], s; a, unit, places as i32, below, parts)?;
+        let merge = if room > PLACES { self.merge_few.sig() } else { self.merge.sig() };
+        launch!(merge, [a.n as u32, a.nq as u32, 1], [a.d as u32, 1, 1], s; a, unit, places as i32, below, parts)?;
         Ok(true)
     }
 }
@@ -217,9 +354,10 @@ const SHAPES: [Shape; 15] = [
     ("16 query heads of 64 over 4, a window of 1,000, a bias over 40 distances", 64, 16, 4, 1_000, 0.0, false, false, Reads::Bias(40)),
 ];
 
-/// attncheck's steps of sequences of 1 to 5,000 tokens in pages, each with its own token and some guesses, one of them past the length at which the parts of its keys become longer (`unit_at`), with padding rows
+/// attncheck's steps of sequences of 1 to 5,000 tokens in pages, each with its own token and some guesses, one of them past the length at which the parts of its keys become longer (`Cut::unit_at`), with padding rows
 /// between and after them. Every row of every head is held to the sums in fp64 by itself; the rows alone, through the slots and through their own table, and the sequences in another order give the step's
-/// bits; a padding row is zeros; the blocks a row may not read hold no numbers; and one key read from the place beside its own has to be seen. Where an indexer picks among the keys of rows from a position on, a
+/// bits; a padding row is zeros; the blocks a row may not read hold no numbers; and one key read from the place beside its own has to be seen. Each shape with the keys cut as a step of many rows has them and as one of a few has
+/// (`Cut`). Where an indexer picks among the keys of rows from a position on, a
 /// sequence has rows on both sides of it, those from it on are the picks' kernel's (`Picks::leave`, every key up to the row's own picked, so the sums are the same ones), and a row that neither launch takes has to be
 /// seen; where a row reads by a mask, the mask of another row, and where its scores have a bias, the bias of the distance beside. False where one of these is not so, or where a GPU whose steps take the tiles has no room for one of them.
 #[cfg(feature = "dev")]
@@ -256,7 +394,10 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
         .chain([None, None])
         .collect();
     let (mut ok, room, takes) = (true, dev.smem_optin()?, class_takes(dev.cc, dev.sms));
-    for (what, d, nq, nk, window, softcap, sinks, gated, reads) in SHAPES {
+    // (the most rows of a step whose keys are cut as a few rows' are: none, then every step here)
+    for ((what, d, nq, nk, window, softcap, sinks, gated, reads), few) in SHAPES.into_iter().flat_map(|x| [(x, 0), (x, usize::MAX)]) {
+        tiles.few = few;
+        let what = format!("{what}, the keys in {} parts at most", tiles.cut(window, 1).places);
         let from = if let Reads::Picks(p) = reads { p } else { 0 };
         let by = match reads {
             Reads::Blocks(_) => Scores::Mask,
@@ -345,7 +486,7 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
             x
         };
         let (kb, vb, kf, vf, sb, tb) = (up(&kk)?, up(&vv)?, up(&beside(&kk))?, up(&beside(&vv))?, up(&sink)?, ints(&tab)?);
-        let part = Buf::zeroed(rows.len() * nq * SPLITS * (d + 2) * 4)?;
+        let part = Buf::zeroed(rows.len() * nq * FEW_ROOM * (d + 2) * 4)?;
         // (the bank, and the same with every distance's values in the place of the one before)
         let turned = bank.chunks(far.max(1)).flat_map(|x| x.iter().skip(1).chain([&0.0]).copied()).collect::<Vec<f32>>();
         let banks = if far > 0 { Some((up(&bank)?, up(&turned)?)) } else { None };
@@ -444,9 +585,13 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
             };
             // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
             let taken = unsafe {
-                let others = if from > 0 { picks.leave(dev.stream, &ask, pb.ptr, from + lost as usize)?.map(|o| Others { from, ..o }) } else { None };
+                let others = if from > 0 {
+                    picks.leave(dev.stream, &ask, pb.ptr, from + lost as usize, tiles.room(of.len()))?.map(|o| Others { from, ..o })
+                } else {
+                    None
+                };
                 (from == 0 || others.is_some())
-                    && tiles.launch(dev.stream, &a, (!own).then_some(Slots { slots: slots.ptr, tab: tb.ptr, stride: tlen }), others)?
+                    && tiles.launch(dev.stream, &a, (!own).then_some(Slots { slots: slots.ptr, tab: tb.ptr, stride: tlen, several: false }), others)?
             };
             dev.sync()?;
             let mut got = vec![0u16; if taken { of.len() * row } else { 0 }];
@@ -535,21 +680,58 @@ mod tests {
         assert_eq!((over(227 << 10), over(99 << 10)), (vec![], vec![512]));
     }
 
+    /// The kernel that adds the parts of a few rows' keys is held to the registers of a block with a thread for each value of the widest heads: without a bound it had too many for heads of 512, and the driver refused the launch.
+    #[test]
+    fn the_parts_of_the_widest_heads_have_room_for_their_registers() {
+        let widest = FORMS.iter().map(|f| f.0).max();
+        let bound = crate::kt::BOUNDS.iter().find(|b| b.0 == "attn_step_merge_few").map(|b| b.1.parse().expect("a number"));
+        assert_eq!((widest, bound), (Some(512), Some(512u32)));
+    }
+
+    /// An attention that the GPU library's decode has a kernel for takes the tiles at the shapes, the rows and the number of rows a sequence that a line names, and at no others.
+    #[test]
+    fn the_tiles_come_before_the_library_only_where_a_line_says_so() {
+        let takes = |shape: (i32, i32, usize), several: bool| (1..=128).filter(|&n| ahead(AHEAD, shape, n, several)).collect::<Vec<usize>>();
+        let (sliding, every) = ((256, 2, 1_024), (512, 16, 0));
+        assert_eq!(takes(sliding, true), (17..=128).collect::<Vec<_>>());
+        assert!(takes(sliding, false).is_empty(), "a row a sequence is the decode's");
+        assert_eq!((takes(every, true), takes(every, false)), ((32..=128).collect(), (32..=64).collect()));
+        assert_eq!((takes((128, 4, 0), true), takes((128, 4, 0), false)), ((17..=64).collect(), vec![64]));
+        assert_eq!((takes((256, 4, 0), true), takes((256, 4, 0), false)), ((17..=64).collect(), vec![64]));
+        // (another window, no window, and other heads are not a line's)
+        assert!([(256, 2, 4_096), (256, 2, 0), (512, 16, 1_024), (128, 2, 0), (512, 2, 0)].iter().all(|&s| takes(s, true).is_empty()));
+        for l in AHEAD {
+            assert!(class_takes(l.class.0, l.class.1) && FEW_ROWS < l.rows.0 && l.rows.0 <= l.rows.1 && l.window.0 <= l.window.1, "{l:?}");
+            assert!(FORMS.iter().any(|f| f.0 as i32 == l.d && l.heads >= 1 && l.heads <= 16 * f.2 as i32), "no form: {l:?}");
+        }
+    }
+
     #[test]
     fn a_rows_parts_have_places_of_their_own() {
-        // (every key read: 16 parts at most, of whole tiles, at any position)
-        for p in (0..20_000).chain([65_535, 65_536, 131_071, 262_143, 1_048_575]) {
-            let unit = unit_at(p, 0);
-            assert!(p / unit < PLACES && unit >= SHORTEST && unit.is_multiple_of(64), "{p}: {unit}");
-        }
-        // (a window's: from the first row's first key to the last key of the last row of a block of 64)
-        for window in [1, 32, 256, 1_000, 1_024, 4_000, 4_096, 32_768] {
-            let (unit, places) = (window_unit(window), places(window));
-            assert!(places <= PLACES && unit.is_multiple_of(64), "{window}: {places}");
-            for p in 0..3 * window.max(300) {
-                let first = (p + 1).saturating_sub(window) / unit;
-                assert!((p + 63) / unit - first < places, "a window of {window}, a block from {p} on");
+        // (most, shortest: of a step of many rows, and of one of a few; block: the most rows of one sequence in a block)
+        for (few, most, shortest, block) in [(false, PLACES, SHORTEST, 64), (true, FEW_PLACES, FEW_SHORTEST, FEW_ROWS)] {
+            // (every key read: so many parts at most, of whole tiles, at any position)
+            let every = Cut::of(0, few);
+            assert!(every.places == most && every.room >= most);
+            for p in (0..20_000).chain([65_535, 65_536, 131_071, 262_143, 1_048_575]) {
+                let unit = every.unit_at(p);
+                assert!(p / unit < most && unit >= shortest && unit.is_multiple_of(64), "{p}: {unit}");
+            }
+            // (a window's: from the first row's first key to the last key of the last row of a block)
+            for window in [1, 32, 256, 1_000, 1_024, 4_000, 4_096, 32_768] {
+                let cut = Cut::of(window, few);
+                let (unit, places) = (cut.unit_at(0), cut.places);
+                assert!(places <= most && unit.is_multiple_of(64), "{window}: {places}");
+                for p in 0..3 * window.max(300) {
+                    let first = (p + 1).saturating_sub(window) / unit;
+                    assert!((p + block - 1) / unit - first < places, "a window of {window}, a block from {p} on");
+                }
             }
         }
+        // (2,048 keys are a part for each 64 of them in a step of a few rows)
+        assert_eq!(
+            (Cut::of(0, true).unit_at(2_047), Cut::of(1_024, true).unit, Cut::of(0, false).unit_at(2_047), Cut::of(1_024, false).unit),
+            (64, 64, 256, 256)
+        );
     }
 }

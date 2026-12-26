@@ -1002,7 +1002,7 @@ impl HbMoe {
                 Stage::Products => {
                     // (after the wait, so that the shared expert runs on the GPU while the host computes its pairs)
                     if !std::mem::replace(&mut queued, true) {
-                        shared_mlp_with(c, Some(&self.shared), by, sc, s, h, t)?;
+                        shared_mlp_with(c, Some(&self.shared), by, sc, (s, sc.room()), h, t)?;
                     }
                     if hy.gpu {
                         self.products(lib, sc, hs, g, hs.ways[g].ptr, pairs, s)?;
@@ -1013,7 +1013,7 @@ impl HbMoe {
             })?;
             return Ok(queued);
         }
-        shared_mlp_with(c, Some(&self.shared), by, sc, s, h, t)?;
+        shared_mlp_with(c, Some(&self.shared), by, sc, (s, sc.room()), h, t)?;
         for (g, layer) in layers.iter().enumerate().filter_map(|(g, l)| l.map(|l| (g, l))) {
             hs.kern.group_ids(s, sc.ids.ptr, self.group_of.ptr, self.local_of.ptr, g, hs.gids.ptr, pairs, c.experts)?;
             let call = Call { ids: hs.gids.ptr, wts: sc.wts.ptr, z, way: sc.way.ptr, part: sc.cpu.ptr, rows: 0, tokens: t, pairs };

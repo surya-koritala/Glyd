@@ -1,0 +1,1 @@
+- Models with gated residual streams (Qwen) keep the small matrices of that mix unpacked beside the packed ones on an H100, a part of the GPU's memory that `glyd fit` counts. A greedy reply can be worded differently there, because the last bits of its scores differ from before; `--exact-replies` keeps none and changes nothing.

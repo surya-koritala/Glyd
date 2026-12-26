@@ -309,6 +309,12 @@ impl Params {
         self.temperature > 0.0 && self.plain() && self.host_reason().is_none()
     }
 
+    /// Whether a token of the reply may turn on more than its own row of the model (a check's: `plain`, and a temperature or none).
+    #[cfg(feature = "dev")]
+    pub(crate) fn changes_rows(&self) -> bool {
+        !self.plain()
+    }
+
     /// Whether the token chosen turns on the model's row alone, not on the tokens before it, and stands as it was chosen.
     fn plain(&self) -> bool {
         self.repetition_penalty == 1.0
@@ -417,6 +423,19 @@ pub struct Resolved {
 }
 
 impl Proc {
+    /// What leaves `tok` alone on a row, whatever the model gives it: a token that is put in the reply in the place of a choice (`Sampler::forced`).
+    pub fn only(tok: u32) -> Proc {
+        Proc {
+            gram: None,
+            allowed: Some(std::sync::Arc::new(vec![tok])),
+            suppress: Vec::new(),
+            entries: vec![Entry { token: tok, bias: None, seen: false, said: 0, rescue: true }],
+            repetition: 1.0,
+            presence: 0.0,
+            frequency: 0.0,
+        }
+    }
+
     /// The request's changes for a row of `v` logits, as `Sampler::processed` makes them: the allowed list, the grammar's mask (waited for; where its worker died, the end tokens alone,
     /// as the grammar then gives) and the tokens held back taken out together; where that leaves no token under a grammar, its end tokens put back.
     pub fn resolve(&self, v: usize) -> Resolved {
@@ -1489,6 +1508,61 @@ impl Sampler {
         !self.host && !self.changes() && self.p.thinking.as_ref().is_none_or(|t| t.budget.is_none() && t.after.is_empty())
     }
 
+    /// Whether a step can choose this request's tokens itself, whatever the tokens so far have changed on the row, where it puts that on the row first (`proc`, `sched::ModelStep::lay`). Each row's changes
+    /// are known once the token before it is read. Not where the draw reads the row on the host (`host_only`).
+    pub fn laid_by_the_step(&self) -> bool {
+        !self.host
+    }
+
+    /// Whether the request's next token is held to a grammar: its reply's, or that of a call that is open.
+    pub fn in_a_grammar(&self) -> bool {
+        self.gram.is_some()
+    }
+
+    /// Whether what the request changes on the rows of guesses follows from the guesses alone (`procs_ahead`): the masks of a grammar or of an open call, and a bias or an allowed list, which are the same
+    /// on every row. Not penalties, a least length or words it may not say, which count the tokens so far, nor a thinking that is closed for it or has tokens put behind it.
+    pub fn guided(&self) -> bool {
+        let p = &self.p;
+        !self.host
+            && p.repetition_penalty == 1.0
+            && p.presence_penalty == 0.0
+            && p.frequency_penalty == 0.0
+            && p.min_tokens == 0
+            && p.bad_words.is_empty()
+            && p.thinking.as_ref().is_none_or(|t| t.budget.is_none() && t.after.is_empty())
+    }
+
+    /// What the request changes on the rows of a step behind the guesses `toks` (`guided`), one for each: the row's request as it stands once those up to there are its reply, and whether a grammar holds that
+    /// row. Behind a guess that the grammar bars nothing is worth taking, and no row chooses that guess. Behind the one that ends a call the rows are without a grammar again; where another call opens among
+    /// the guesses `in_a_grammar` says otherwise than what is told here, and the row behind is not the request's. Fewer than `toks`, or none: the rows behind those are not to be had.
+    pub fn procs_ahead(&mut self, toks: &[u32]) -> Vec<(Option<Proc>, bool)> {
+        let Some(base) = self.proc().filter(|_| self.guided()) else { return Vec::new() };
+        // (the guesses that are within the call: up to the one that ends it, which the grammar does not take)
+        let within = match self.calls.as_ref().filter(|c| c.inside) {
+            Some(c) => {
+                let mut tail = c.tail.clone();
+                let ends = |&t: &u32| {
+                    tail.extend_from_slice(&c.calls.bytes(t));
+                    tail.ends_with(&c.calls.close)
+                };
+                toks.iter().position(ends).unwrap_or(toks.len())
+            }
+            None => toks.len(),
+        };
+        let mut out = Vec::with_capacity(toks.len());
+        if let Some(g) = self.gram.as_mut().filter(|_| within > 0) {
+            let (ends, width) = (g.ends().to_vec(), g.width());
+            out.extend(g.ahead(&toks[..within]).into_iter().map(|m| (Some(Proc { gram: Some((m, ends.clone(), width)), ..base.clone() }), true)));
+            if out.len() < within {
+                return Vec::new();
+            }
+        }
+        let free = Proc { gram: None, ..base };
+        let free = (free.allowed.is_some() || !free.entries.is_empty()).then_some(free);
+        out.resize(toks.len(), (free, false));
+        out
+    }
+
     /// The draw for a step to make, `ahead` draws after the next one (a step in flight has those): the generator is left where it is, and goes on as each token is taken
     /// (`took`), so that a draw whose token is not taken is made again as it was.
     pub fn step_draw(&self, ahead: usize) -> Draw {
@@ -1528,12 +1602,12 @@ impl Sampler {
     }
 
     /// What a drafter's guesses at `n` of this request's next tokens are drawn with (`GuessDraws`), the first of them the token at `from`, which the draw `ahead` draws after the next one chooses. None
-    /// for a request whose next token no step draws by itself (`chosen_by_the_step`): its guesses are the drafter's likeliest tokens.
+    /// for a request whose next token no step draws by itself (`chosen_by_the_step`, nor behind a grammar's mask, `guided`): its guesses are the drafter's likeliest tokens.
     pub fn guess_draws(&self, from: usize, ahead: usize, n: usize) -> Option<GuessDraws> {
         let draw = Draw { point: 0, ..self.step_draw(0) };
         let mut rng = Rng(self.rng.0);
         (0..ahead).for_each(|_| _ = rng.u64());
-        (self.p.temperature > 0.0 && self.chosen_by_the_step()).then(|| GuessDraws {
+        (self.p.temperature > 0.0 && (self.chosen_by_the_step() || self.guided())).then(|| GuessDraws {
             draw,
             ratio: self.by_ratio(),
             from,

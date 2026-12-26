@@ -30,11 +30,12 @@ __device__ __forceinline__ void nh_conv_of(const bf16* x, int xs, const bf16* w,
 }
 
 // (grid C / 256 by the pass's runs)
-extern "C" __global__ void nh_conv(const bf16* x, int xs, const bf16* w, const bf16* bias, bf16* st, bf16* y, int n, int C, int cut) { nh_conv_of(x, xs, w, bias, st, KeepLast<bf16>{st}, y, blockIdx.y, cut, n, C); }
+extern "C" __global__ void nh_conv(const bf16* x, int xs, const bf16* w, const bf16* bias, bf16* st, bf16* y, int n, int C, int cut) { waits_first(); nh_conv_of(x, xs, w, bias, st, KeepLast<bf16>{st}, y, blockIdx.y, cut, n, C); }
 
 // nh_conv of a step's rows that decode, a sequence's token and the tokens guessed to follow it (grid C / 256 by rows): the rows' states by the table sts (causal_conv.h `RowStates`; a
 // padding row's output is zeroed), row r's input row r of x, its output row r of y. A sequence's rows run in its first one's blocks, their arithmetic nh_conv's on those tokens.
 extern "C" __global__ void nh_conv_rows(const bf16* x, int xs, const bf16* w, const bf16* bias, const unsigned long long* sts, int ss, bf16* y, int C) {
+    waits_first();
     const int r = blockIdx.y;
     const RowStates s{sts, ss};
     if (!s.from(r)) {
@@ -83,6 +84,7 @@ __device__ __forceinline__ void nh_ssm_of(const bf16* xc, int cs, const bf16* dt
 
 extern "C" __global__ void __launch_bounds__(256) nh_ssm(const bf16* xc, int cs, const bf16* dtr, int dts, const bf16* dt_bias, const bf16* A_log, const bf16* Dp, float* state, bf16* y, int n, int nh,
                                                          int ng, float dt_min) {
+    waits_first();
     nh_ssm_of(xc, cs, dtr, dts, dt_bias, A_log, Dp, state, KeepLast<float>{state}, y, n, nh, ng, dt_min);
 }
 
@@ -90,6 +92,7 @@ extern "C" __global__ void __launch_bounds__(256) nh_ssm(const bf16* xc, int cs,
 // padding row's output is zeroed), row r's rows of xc, dtr and y at r cs, r dts and r nh 64. A sequence's rows run in its first one's blocks, their arithmetic nh_ssm's.
 extern "C" __global__ void __launch_bounds__(256) nh_ssm_rows(const bf16* xc, int cs, const bf16* dtr, int dts, const bf16* dt_bias, const bf16* A_log, const bf16* Dp,
                                                               const unsigned long long* sts, int ss, bf16* y, int nh, int ng, float dt_min) {
+    waits_first();
     const int r = blockIdx.z;
     const RowStates s{sts, ss};
     bf16* out = y + (size_t)r * nh * NH_P;
@@ -298,6 +301,7 @@ extern "C" __global__ void __launch_bounds__(256) nh_ssd_y(const bf16* xc, int c
 // In place on y [n, di] (the scan's bf16 output): y = bf16(w * bf16(norm(y silu(z)))) with the norm over each of ng groups of di / ng channels (fp32, eps inside the root), z at z[t * zs ..] (the in_proj's
 // gate columns): vLLM's Mixer2RMSNormGated rounds the normed value to bf16 before the weight. Block (row, group), 256 threads, di / ng at most 1024.
 extern "C" __global__ void nh_gated_norm(bf16* y, const bf16* z, int zs, const bf16* w, int di, int ng, float eps) {
+    waits_first();
     const int t = blockIdx.x, g = blockIdx.y, gs = di / ng;
     bf16* yr = y + (size_t)t * di + g * gs;
     const bf16* zr = z + (size_t)t * zs + g * gs;

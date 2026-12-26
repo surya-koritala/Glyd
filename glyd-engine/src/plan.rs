@@ -1836,9 +1836,9 @@ pub const DYNAMIC_WORK: u64 = 3 << 29;
 /// description (`StepRoom`, by which the engine makes them): they grow with the users, with the tokens guessed for their replies (`lookup`) and with the context, which a fixed figure does not.
 /// `pages`: its keys and values are in 12-bit pages. The memory a server's blocks go to the computer's through is in the steps' count; the measured figures have none of their own for it, as they
 /// leave room enough: servers of 48 users on a GPU with 7.6 GiB free, by three small models planned at those figures, never had less than 924 MiB free, more than the 768 a plan keeps. What a prompt's
-/// Mamba-2 scan keeps between its launches (`StepRoom::scan_bytes`) comes on top of either.
+/// Mamba-2 scan keeps between its launches and the gated mixes' matrices in plain bf16 (`StepRoom::kept_bytes`) come on top of either.
 pub(crate) fn work_with(floor: u64, steps: &crate::dynamic::StepRoom, users: usize, lookup: bool, ctx: usize, pages: bool) -> u64 {
-    floor.max(steps.bytes(users, lookup, ctx, pages)) + steps.scan_bytes()
+    floor.max(steps.bytes(users, lookup, ctx, pages)) + steps.kept_bytes()
 }
 
 /// A user's share of the executor's work, and a token of its context's (`dynamic_work_for`): MiniCPM-V-4.7-1B at penguin on an L4 (prompts in chunks of
@@ -2818,6 +2818,9 @@ pub struct LoadPlan {
     /// The bytes of the token embedding on the GPU, lossless at every level, where its description reads it by rows on the host (`kinds::TableAt::Host`) and the plan has room left for it once
     /// everything else has its own (`sizing::with_embedding`): among `weights`, no longer among `tables`. 0: it is on the host, or is no such table.
     pub embed: u64,
+    /// The bytes of the copies in bf16 that the products of a few rows by the smaller matrices read in the place of their codes (src/skinny/whole.rs), where they are asked for and the plan has room left for
+    /// them once everything else has its own (`sizing::with_copies`). They are on the GPU besides `weights`, made there from the packs. 0: there are none.
+    pub copies: u64,
 }
 
 impl LoadPlan {
@@ -2841,13 +2844,13 @@ impl LoadPlan {
     }
 
     /// The weights the GPU holds: all of them but the tables read on the host, or all but those and the experts the computer's memory holds, and the
-    /// expert cache.
+    /// expert cache; and the copies of some of them (`copies`).
     pub fn weights_on_gpu(&self) -> u64 {
         if let Some(s) = &self.spread {
             return s.gpu_bytes;
         }
         let own = self.weights.saturating_sub(self.tables);
-        self.experts.map_or(own, |c| own.saturating_sub(c.host_bytes()) + c.gpu_bytes())
+        self.experts.map_or(own, |c| own.saturating_sub(c.host_bytes()) + c.gpu_bytes()) + self.copies
     }
 
     /// The plan with `tables` bytes of tables read by rows on the host (`tables`) besides its weights: a lossy level's, whose GPU's rule sizes the
@@ -2935,6 +2938,10 @@ impl LoadPlan {
         if self.embed > 0 {
             plan["embedding_on_gpu_bytes"] = self.embed.into();
         }
+        // (the copies of the smaller matrices, where there are any: as above)
+        if self.copies > 0 {
+            plan["unpacked_copies_bytes"] = self.copies.into();
+        }
         // (the notes kept beside recurrent states, where the plan has room for them: the other plans read as they did before the field)
         if self.notes > 0 {
             plan["state_notes_bytes"] = self.notes.into();
@@ -3020,6 +3027,9 @@ impl LoadPlan {
         }
         if self.embed > 0 {
             s += &format!("; its token embedding ({}, lossless) on the GPU, where there is room for it", gb(self.embed));
+        }
+        if self.copies > 0 {
+            s += &format!("; its smaller matrices once more in 16 bits ({}), where there is room for them", gb(self.copies));
         }
         match &self.head {
             Head::None => {}
@@ -6373,6 +6383,27 @@ pub mod sizing {
         LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, embed: e.held, ..p }
     }
 
+    /// The plan `p` with `copies` bytes of its smaller matrices once more in bf16 (`LevelOf::copies`), where the room it leaves free besides what it keeps holds them: after the embedding, so that nothing else
+    /// that a plan has is given up for them. All of them or none, on one GPU that holds the whole model.
+    pub(crate) fn with_copies(p: LoadPlan, copies: u64) -> LoadPlan {
+        if copies == 0 || p.spread.is_some() || !whole_on_one(&p) || p.free < p.gpu_total() + copies {
+            return p;
+        }
+        LoadPlan { copies, ..p }
+    }
+
+    /// Whether a load on the GPU `t` is asked for those copies: by the switch of the products that read them, on the GPU class that has these products (the plan knows a GPU's compute capability and not its processors, so a
+    /// slice of a Hopper GPU goes by its memory), and not for exact replies, which keep the products they had, nor for two models that share the GPU.
+    fn copies_asked(a: &Args, t: Option<&Target>) -> bool {
+        use crate::skinny::whole::{here, Reads};
+        here().is_some_and(|w| w.reads == Reads::Copy) && t.is_some_and(whole_hopper) && !a.has("exact-replies") && !a.has("with")
+    }
+
+    /// Whether a GPU is a whole Hopper one, as far as a plan can tell.
+    fn whole_hopper(t: &Target) -> bool {
+        t.cc == (9, 0) && t.total >= 64 << 30
+    }
+
     /// Whether replies are guessed ahead, by what is asked (`--no-draft`, `--exact-replies`) and for a model that writes any (not an embedding model or a reranker).
     fn guesses_asked(a: &Args) -> bool {
         !(a.has("no-draft") || a.has("exact-replies") || crate::runtime::context::Context::current().embedding.get().is_some())
@@ -6473,6 +6504,7 @@ pub mod sizing {
                 spread: None,
                 tables: 0,
                 embed: 0,
+                copies: 0,
             }
         }
     }
@@ -7047,6 +7079,8 @@ pub mod sizing {
         /// The token embedding, where it is one of those tables and its loader can hold it on the GPU instead (`split::OneGpu::embeds`): its bytes as stored, among `tables`, and what the GPU
         /// takes for it (`with_embedding`).
         pub embed: Option<Embedding>,
+        /// The bytes that its smaller matrices take once more in bf16 (`with_copies`): those of its layers, without its routed experts, whose shape has the products that read such a copy (`skinny::whole::shape`).
+        pub copies: u64,
         /// What passes of each of `PASSES` rows take more of the GPU than those of a chunk: the model, and beside it a draft head whose guesses ride in a server's steps. None: its description has an operation whose
         /// prompts share no longer pass (`dynamic::longer_pass`).
         pub longer: Option<[(u64, u64); 2]>,
@@ -7455,6 +7489,11 @@ pub mod sizing {
         // (each matrix in the layout its part has at the level, as the loader packs it and a save holds it: src/parts.rs)
         let (parts, of) = (crate::parts::Parts::of(row.family, moe.is_some(), at), d.parts());
         let part_at = |p: &Pack35| parts.at(crate::parts::of_members(&of, p.parts.iter().map(|x| &x.0)));
+        // (as `Dyn::unpack_small` makes them: neither the embedding's nor the head's, which other kernels read, nor those of a level that codes whole matrices)
+        let of_a_layer = |p: &Pack35| p.parts.iter().all(|(n, _)| *n != d.embed && Some(n) != d.head.as_ref() && !n.contains(".experts."));
+        let in_blocks = |p: &Pack35| p.packable() && matches!(part_at(p), Layout::Int4 | Layout::Int4H | Layout::Int5 | Layout::Int6);
+        let small = packs.iter().filter(|p| !hb_dense && of_a_layer(p) && in_blocks(p) && crate::skinny::whole::shape(p.rows(), p.cols));
+        let copies = small.map(|p| crate::skinny::whole::copy_bytes(p.rows(), p.cols)).sum();
         let mut items = packed_items(packs, kept, packed, &part_at)?;
         // (each coded matrix at its bytes: the directory's where `packed` is one (src/hb_dense.rs `DenseDir`), else at the recipe's share)
         if hb_dense {
@@ -7625,6 +7664,7 @@ pub mod sizing {
             tables,
             tower: tower_gpu,
             embed,
+            copies,
         })
     }
 
@@ -7760,13 +7800,14 @@ pub mod sizing {
         let asked = if a.has("context") || a.has("ctx") { Some(a.either("context", "ctx", 0usize)?) } else { None };
         let mut lv = level_of(a, model, &name, layout, c, gen, packed, asked)?;
         lv.draft_model = draft_model_bytes(a, packed, layout, asked)?;
-        lv.steps.0 = lv.steps.0.scan_on(devs.iter().map(|t| t.cc), a.has("exact-replies"));
+        lv.steps.0 = lv.steps.0.on_gpus(devs.iter().map(|t| t.cc), a.has("exact-replies"));
         // (the GPU's rule sizes the weights the GPUs hold; the tables read by rows on the host are the plan's too, #970)
         let plan = |lv: &LevelOf| lossy_plan_of(a, &name, layout, c, free, gpu, host, devs, asked, lv);
         let p = plan(&lv)?;
         let (lv, p) = pass_for_several(a, lv, p, devs, plan);
         let rings = lv.head.as_ref().and_then(|h| h.as_ref().ok()).map_or(&[][..], |h| &h.rings);
         let p = with_embedding(lv.layers.iter().fold(p, |p, l| with_notes(a, p, &l.low, rings)).with_tables(lv.tables), lv.embed);
+        let p = if copies_asked(a, devs.iter().max_by_key(|t| t.free)) { with_copies(p, lv.copies) } else { p };
         tables_locked(a, &name, &p, host)?;
         Ok(p)
     }
@@ -7807,7 +7848,7 @@ pub mod sizing {
     /// Whether the passes of the plan `p` on the GPU `t` hold several whole prompts where they have the room (`ModelStep::pass_fixed`): a server's of more users than one, whose whole model is on a GPU of a
     /// class that was measured, a whole Hopper GPU. Not where every reply is to be the reply alone, nor for two models that share the GPU, nor in 12-bit pages, nor for an input read both ways.
     fn several_on(a: &Args, p: &LoadPlan, t: Option<&Target>) -> bool {
-        let hopper = crate::dynamic::by_cost_asked().unwrap_or_else(|| t.is_some_and(|t| t.cc == (9, 0) && t.total >= 64 << 30));
+        let hopper = crate::dynamic::by_cost_asked().unwrap_or_else(|| t.is_some_and(whole_hopper));
         let writes = crate::runtime::context::Context::current().embedding.get().is_none();
         hopper && whole_on_one(p) && writes && served(a) && p.users > 1 && p.draft == 0 && !p.kv12 && !a.has("exact-replies") && !a.has("with")
     }
@@ -8390,6 +8431,7 @@ pub mod sizing {
             }),
             tables: 0,
             embed: 0,
+            copies: 0,
         }
     }
 
@@ -9459,6 +9501,7 @@ pub mod sizing {
             }),
             tables,
             embed: 0,
+            copies: 0,
         })
     }
 
@@ -10072,7 +10115,7 @@ pub mod sizing {
         let nl = c.layers().unwrap_or(0);
         // (the executor's work on each GPU for the sequences a server holds, each its share at the context; a run's one: `dynamic_work_for`)
         let work_users = if served(a) && seq.is_some() { users } else { 1 };
-        let steps = crate::dynamic::StepRoom::of(low, DYN_CHUNK).of_server(served(a)).scan_on(devs.iter().map(|t| t.cc), a.has("exact-replies"));
+        let steps = crate::dynamic::StepRoom::of(low, DYN_CHUNK).of_server(served(a)).on_gpus(devs.iter().map(|t| t.cc), a.has("exact-replies"));
         let lookup = served(a) && !a.has("no-draft");
         let work_for = |k: usize| crate::plan::work_with(crate::plan::dynamic_work_for(k, ctx), &steps, k, lookup, ctx, pages) + wider;
         let room_on = |free: u64| crate::plan::room_of(free).saturating_sub(work_for(work_users));
@@ -10528,6 +10571,7 @@ pub mod sizing {
             }),
             tables,
             embed: 0,
+            copies: 0,
         })
     }
 
@@ -11012,6 +11056,7 @@ mod tests {
             spread: None,
             tables: 0,
             embed: 0,
+            copies: 0,
         }
     }
 
@@ -11259,7 +11304,9 @@ mod tests {
     /// and 2026-12-22 for the field that says NCCL gathers the slices (`Spread::nccl`, #193), false in every plan of the file;
     /// and 2026-12-25 for gemma-4-12B's plans of 4 users, and on an H100 of 16, which have its draft model beside them (`LevelOf::beside`),
     /// and for the served plans on an H100, whose passes hold several whole prompts (`LoadPlan::pass`) and whose steps have room
-    /// for every guess (`HeadOf::every_guess`), and for the room of the lists that a draft head's guesses for sampled replies are drawn from.
+    /// for every guess (`HeadOf::every_guess`), and for the room of the lists that a draft head's passes are queued with, and its guesses for sampled replies drawn from.
+    /// Written anew 2026-12-26 for the room of a row's parts, 33 places for each of up to 16 rows (`StepRoom::parts`), for the lists of all of a draft head's passes,
+    /// and for the mixes of gated residual streams that are held as plain matrices (`StepRoom::mixes`).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {

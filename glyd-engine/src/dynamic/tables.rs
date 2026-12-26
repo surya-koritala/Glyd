@@ -2,8 +2,8 @@
 //! block's tables): the checkpoint's files mapped (src/mapped.rs, one mapping a file), the table's bytes read at random, so that a row the system's page
 //! cache does not hold is read alone (with the read-ahead a long prompt's n-gram rows filled the page cache with about 128 KB of neighbours a row, tens of GB
 //! for a prompt of 32K tokens, and pushed the expert pack out of it). Each pass's rows are gathered by the host into pinned memory and copied up with the
-//! pass: the embedding's into X where the pass begins (`Dyn::embed`), an n-gram block's into its slot where its operation runs (`Op::NgramRows`: staged with
-//! the pass's tokens, the copy a node of a step's graph), their ids from the pass's tokens and each sequence's last two tokens as its state on the GPU holds
+//! pass: the embedding's into X where the pass begins (`Dyn::embed`), an n-gram block's into its slot where its operation runs (`Op::NgramRows`: gathered as that
+//! operation is queued, the GPU at work on the ones before it, or with the pass's tokens for a step's graph, which the copy is a node of: `Gather`), their ids from the pass's tokens and each sequence's last two tokens as its state on the GPU holds
 //! them (kernels/qwen4x.cu `qx_ngram_rows`'s hash, the same ids). Nothing of such a table is on the GPU, and the planner counts its bytes in the computer's
 //! memory (`off_gpu`), at the bytes it is stored in; but the token embedding goes to the GPU, lossless, where the plan has room left for it (`LoadPlan::embed`, `Placing::embed`). A table may be stored at 4 bits (`formats::q4_name`: NF4 codes and a bf16 scale a row, Glyd's slim
 //! checkpoints' n-gram table), or in FP8 with E8M0 block scales beside it (`X.scale`: DeepSeek-V4.1's Engram tables, E4M3 rows and a scale a run of 32), its
@@ -20,6 +20,7 @@ use crate::mapped::Mapping;
 use crate::runtime::kinds::{Body, TableAt};
 use crate::weights::{Item, ZERO_ROWS};
 use glyd_gpu::safetensors::Checkpoint;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -476,6 +477,25 @@ pub(super) fn mean_row_ids(g: &crate::runtime::kinds::NgramMean, tokens: &[u32],
 pub(super) struct Hosted {
     embed: Option<Pinned>,
     ngram: Vec<Staged>,
+    /// The tokens of the pass whose blocks' rows are gathered by their operations (`Staged::owed`).
+    tokens: RefCell<Vec<u32>>,
+    /// A check's: every pass's rows gathered before its first launch, and how often a block's were by its operation since the count was set to none.
+    #[cfg(feature = "dev")]
+    first: Cell<bool>,
+    #[cfg(feature = "dev")]
+    late: Cell<usize>,
+}
+
+/// When the rows the host stages for a pass from its tokens are gathered (`Dyn::embed_for`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Gather {
+    /// Before the pass's first launch: its operations are a graph launched whole, or the caller runs them by itself.
+    First,
+    /// By the operation that copies them up (`Dyn::ngram_rows_host`): the operations before it are queued by then and the GPU runs them meanwhile, where it stood still while a prompt's thousands
+    /// of rows were gathered. For a pass that `Dyn::forward` launches next.
+    AtItsOperation,
+    /// Not at all: a pass none of whose operations reads them.
+    Never,
 }
 
 /// An n-gram block's rows from its table on the host: its operation, the hash's numbers (the checkpoint's int64 tensors), its compressed vocabulary where it has
@@ -488,6 +508,8 @@ struct Staged {
     map: Option<Vec<i32>>,
     rows: Pinned,
     last: Pinned,
+    /// The pass's rows are still to be gathered, by the operation that copies them up.
+    owed: Cell<bool>,
 }
 
 impl Hosted {
@@ -513,7 +535,8 @@ impl Hosted {
                 }
                 let row = sizes.len() * t.row_bytes;
                 let last = Pinned::new(chunk * (x.order - 1) * 4)?;
-                ngram.push(Staged { op: *x, mult: Vec::new(), sizes, offsets, map: None, rows: Pinned::new(chunk * row)?, last });
+                let rows = Pinned::new(chunk * row)?;
+                ngram.push(Staged { op: *x, mult: Vec::new(), sizes, offsets, map: None, rows, last, owed: Cell::new(false) });
                 continue;
             }
             let read = |i: usize| -> Result<Vec<u64>> {
@@ -544,9 +567,18 @@ impl Hosted {
             };
             let (row, offsets) = (heads * t.row_bytes, offsets[..heads].to_vec());
             let last = Pinned::new(chunk * (x.order - 1) * 4)?;
-            ngram.push(Staged { op: *x, mult, sizes: sizes[..heads].to_vec(), offsets, map, rows: Pinned::new(chunk * row)?, last });
+            let rows = Pinned::new(chunk * row)?;
+            ngram.push(Staged { op: *x, mult, sizes: sizes[..heads].to_vec(), offsets, map, rows, last, owed: Cell::new(false) });
         }
-        Ok((embed.is_some() || !ngram.is_empty()).then_some(Hosted { embed, ngram }))
+        Ok((embed.is_some() || !ngram.is_empty()).then_some(Hosted {
+            embed,
+            ngram,
+            tokens: RefCell::default(),
+            #[cfg(feature = "dev")]
+            first: Cell::new(false),
+            #[cfg(feature = "dev")]
+            late: Cell::new(0),
+        }))
     }
 }
 
@@ -609,6 +641,8 @@ impl Dyn {
         self.dev.sync()?;
         let seqs = self.ngram_seqs(tokens.len());
         for g in &h.ngram {
+            // (what a pass that failed before its operation left)
+            g.owed.set(false);
             let t = self.big.host_table(g.op.table).ok_or_else(|| Error("an n-gram block's table is not on the host".into()))?;
             let (per, k) = (g.sizes.len(), g.op.order - 1);
             let rb = per * t.row_bytes;
@@ -666,33 +700,75 @@ impl Dyn {
     /// `stage_ngram`'s rows, after `ngram_last` on the same tokens: their ids and the rows gathered; nothing waits for the stream.
     pub(super) fn ngram_gather(&self, tokens: &[u32]) -> Result<()> {
         let Some(h) = &self.hosted else { return Ok(()) };
+        h.ngram.iter().try_for_each(|g| self.ngram_gather_of(g, tokens))
+    }
+
+    /// Those rows left to the operations that copy them up (`Gather::AtItsOperation`), after `ngram_last` on the same tokens. A development build's GLYD_ENGINE_GATHER_LATE=0 gathers them here, for the
+    /// times before and after.
+    pub(super) fn ngram_leave(&self, tokens: &[u32]) -> Result<()> {
+        let Some(h) = &self.hosted else { return Ok(()) };
+        #[cfg(feature = "dev")]
+        if h.first.get() {
+            return self.ngram_gather(tokens);
+        }
+        if crate::tune!("GLYD_ENGINE_GATHER_LATE").as_deref() == Some("0") {
+            return self.ngram_gather(tokens);
+        }
+        if !h.ngram.is_empty() {
+            let mut of = h.tokens.borrow_mut();
+            of.clear();
+            of.extend_from_slice(tokens);
+        }
+        h.ngram.iter().for_each(|g| g.owed.set(true));
+        Ok(())
+    }
+
+    /// The pass's rows of block `g`: their ids from its `tokens` and its sequences' last ones, and the rows of all of them gathered.
+    fn ngram_gather_of(&self, g: &Staged, tokens: &[u32]) -> Result<()> {
         let seqs = self.ngram_seqs(tokens.len());
-        for g in &h.ngram {
-            let t = self.big.host_table(g.op.table).ok_or_else(|| Error("an n-gram block's table is not on the host".into()))?;
-            let (per, k) = (g.sizes.len(), g.op.order - 1);
-            let rb = per * t.row_bytes;
-            // SAFETY: the ints `ngram_last` copied for these sequences and waited for, no copy writing them now.
-            let last = unsafe { std::slice::from_raw_parts(g.last.ptr as *const i32, seqs.len() * k) };
-            let ids = seqs.iter().zip(last.chunks(k)).map(|(&(row0, n, _), hist)| {
-                let tokens = &tokens[row0..row0 + n];
-                let ids = match &g.op.mean {
-                    Some(m) => mean_row_ids(m, tokens, hist),
-                    None => ngram_ids(&g.op, tokens, hist, &g.mult, &g.sizes, &g.offsets, g.map.as_deref()),
-                };
-                (row0, ids)
-            });
-            for (row0, ids) in joined(ids, per) {
-                // SAFETY: the pinned rows hold a chunk's (`ngram_last` checked); no copy reads them now (it waited for the passes before this one).
-                t.gather(&ids, unsafe { std::slice::from_raw_parts_mut((g.rows.ptr as *mut u8).add(row0 * rb), ids.len() * t.row_bytes) })?;
-            }
+        let t = self.big.host_table(g.op.table).ok_or_else(|| Error("an n-gram block's table is not on the host".into()))?;
+        let (per, k) = (g.sizes.len(), g.op.order - 1);
+        let rb = per * t.row_bytes;
+        // SAFETY: the ints `ngram_last` copied for these sequences and waited for, no copy writing them now.
+        let last = unsafe { std::slice::from_raw_parts(g.last.ptr as *const i32, seqs.len() * k) };
+        let ids = seqs.iter().zip(last.chunks(k)).map(|(&(row0, n, _), hist)| {
+            let tokens = &tokens[row0..row0 + n];
+            let ids = match &g.op.mean {
+                Some(m) => mean_row_ids(m, tokens, hist),
+                None => ngram_ids(&g.op, tokens, hist, &g.mult, &g.sizes, &g.offsets, g.map.as_deref()),
+            };
+            (row0, ids)
+        });
+        for (row0, ids) in joined(ids, per) {
+            // SAFETY: the pinned rows hold a chunk's (`ngram_last` checked); no copy reads them now: it waited for the passes before this one, and this one's are queued after its rows are here.
+            t.gather(&ids, unsafe { std::slice::from_raw_parts_mut((g.rows.ptr as *mut u8).add(row0 * rb), ids.len() * t.row_bytes) })?;
         }
         Ok(())
     }
 
+    /// How a check has the passes' rows gathered from here on: all before the pass's first launch, or as they are. How often a block's were gathered by its operation since the last asking; None
+    /// where no n-gram block's table is on the host.
+    #[cfg(feature = "dev")]
+    pub(crate) fn gather_first(&self, first: bool) -> Option<usize> {
+        let h = self.hosted.as_ref().filter(|h| !h.ngram.is_empty())?;
+        h.first.set(first);
+        Some(h.late.take())
+    }
+
     /// `Op::NgramRows` of a table on the host on n rows of one sequence, or on a step's first n rows that decode (`ngram_rows_lead`: outside a sequence's own
-    /// operation the rows from the pass's first): their staged rows (`stage_ngram`) copied into `e`; false where its table is the GPU's.
+    /// operation the rows from the pass's first): their staged rows (`stage_ngram`) copied into `e`; false where its table is the GPU's. Rows still to be gathered are
+    /// here, all of the pass's by the first of its launches of the block.
     pub(super) unsafe fn ngram_rows_host(&self, x: &NgramRows, e: u64, n: usize) -> Result<bool> {
-        let Some(g) = self.hosted.as_ref().and_then(|h| h.ngram.iter().find(|g| g.op.table == x.table)) else { return Ok(false) };
+        let Some(h) = &self.hosted else { return Ok(false) };
+        let Some(g) = h.ngram.iter().find(|g| g.op.table == x.table) else { return Ok(false) };
+        if g.owed.replace(false) {
+            #[cfg(feature = "dev")]
+            h.late.set(h.late.get() + 1);
+            // (development: GLYD_ENGINE_GATHER_LATE=unread, a planted mistake: the rows are those of the pass before)
+            if crate::tune!("GLYD_ENGINE_GATHER_LATE").as_deref() != Some("unread") {
+                self.ngram_gather_of(g, &h.tokens.borrow())?;
+            }
+        }
         let rb = g.sizes.len() * x.row * 2;
         copy_h2d_async(e, (g.rows.ptr as *const u8).add(self.rows_before(rb / 2) as usize) as *const _, n * rb, self.dev.stream)?;
         Ok(true)

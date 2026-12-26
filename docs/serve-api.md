@@ -1513,7 +1513,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   looked up as below, and of the two guesses the one worth more tokens rides. On a model with experts they can make a step more than 16 rows (above) from 5 users on, where without a head that begins at 17: from there a reply may
   part from the one with no guesses where two tokens are nearly as likely, and `--exact-replies`, which leaves the head out, holds the words. Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
-  are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone;
+  are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone
+  (beside a draft head one with a grammar, an open tool call, a bias or a list of allowed tokens is drafted beside the others too, each guess's row under the grammar's mask);
   a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted.
 - `bad_words` (vLLM's field, chat and completions): a list of words the reply may not write. Each is made tokens as vLLM makes them (its start's white
   space taken off, as it begins a text, and after a space where that is another first token of as many tokens), and a word's last token is taken out of
@@ -1650,8 +1651,8 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
   tokens say it: whether the last of the thinking's marks in them opens it). The budget and a grammar's wait then hold as in a chat.
 - A reply begun by a forced tool call has its thinking closed in the prompt (above), so there is none to bound. A reply held to a grammar that waits for the
   thinking (A grammar after the thinking, below) has its grammar start at the forced close as at any other: the budget bounds the wait.
-- A request with a budget has each step's token chosen on the host before its next step is launched, since the mark may take a sample's place: no step is launched
-  ahead of it, and a model with a draft model takes plain steps for it. A request with none runs as before, token for token.
+- A request with a budget has each token chosen once the one before it is known, since the mark may take a sample's place: its own row of the step waits for that,
+  the other requests' rows do not, and a model with a draft model guesses nothing for it. A request with none runs as before, token for token.
 - The usage of a chat on a model whose thinking the server follows has `completion_tokens_details.reasoning_tokens`: the reply's tokens of thinking, from the
   opening mark where the model wrote it to the closing mark, among `completion_tokens`. The Responses API has them as `output_tokens_details.reasoning_tokens`.
 - The tests: `a_thinking_past_its_budget_is_closed_and_the_answer_follows` and `the_thinking_is_followed_token_by_token` (the scheduler),

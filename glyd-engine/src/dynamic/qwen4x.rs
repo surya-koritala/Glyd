@@ -1393,6 +1393,16 @@ mod tests {
         let n = check(Layout::Int6, INT6_TAG);
         assert_eq!(kept_words(&out).unwrap().unwrap(), format!("{n} matrices it keeps in 16 bits are packed as the model loads: {n} at the kestrel level"));
         assert_eq!(manifest.get("parts").and_then(Value::as_str), Some("experts=wren,mlp=wren,rest=kestrel"), "the save says its table");
+        // (and the values of the mixes' matrices for the kernels that multiply by them in bf16, which are the release's, bit for bit, whatever level their packs have)
+        let (ck, release, d) = (Checkpoint::open(&out).unwrap(), Checkpoint::open(&src).unwrap(), super::lowered_of(&out, &config, 1100).unwrap());
+        let values = super::super::mix_values(&ck, &d, true, None).unwrap();
+        let mixes: Vec<_> = d.layers.iter().flatten().filter_map(super::super::Op::gated_mix).collect();
+        assert!(!mixes.is_empty() && values.len() == 2 * mixes.len(), "{} of {} mixes", values.len(), mixes.len());
+        for (k, v) in &values {
+            let it = &d.mats[*k];
+            assert!(it.members[0].contains("hyper_connection") && *v == crate::weights::item_words_as(&release, it, &d.stored).unwrap(), "{:?}", it.members);
+        }
+        assert!(super::super::mix_values(&ck, &d, true, Some(&vec![false; d.mats.len()])).unwrap().is_empty(), "matrices of layers another GPU has");
         // (the same save with another line in the place of its own, or none)
         let say = |parts: Option<&str>| {
             let Value::Object(mut top) = manifest.clone() else { panic!("glyd.json is an object") };
@@ -1647,6 +1657,15 @@ mod tests {
         super::super::head::shift_rings(&mut h, big.rings.len()).unwrap();
         let rings: Vec<usize> = h.layers[0].iter().flat_map(|op| op.rings()).collect();
         assert_eq!(rings, [7, 8, 8, 6]);
+        // (its later passes read the lists of its first one again: two pools of 4 tokens, the open pool's 3, and their count.)
+        let bytes = super::super::picked::KeptPicks::row_bytes;
+        assert_eq!(bytes(&h), 4 * (2 * 4 + 3) + 4);
+        // (one whose rows would share the room of the lists with another indexer's, or that moves its states, reads none again)
+        let (mut two, mut joined) = (h.clone(), h.clone());
+        two.layers.push(two.layers[0].clone());
+        joined.first =
+            super::super::Op::MtpIn { norm_embed, norm_hidden, front: super::super::MtpFront::Joined { eh: embed, norm: super::super::NormW::Plain } };
+        assert_eq!((bytes(&two), bytes(&joined)), (0, 0));
         // (a model without the MTP layer has no head)
         let mut plain = c.clone();
         plain["text_config"].as_object_mut().unwrap().remove("mtp_num_hidden_layers");

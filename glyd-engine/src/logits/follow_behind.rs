@@ -1,5 +1,5 @@
-//! A part of `usercheck CASE --draft K`: the guesses of a draft head whose passes are queued behind the step they follow (src/dynamic/behind.rs) are, at every place, those it makes once the step was
-//! read, whoever ends in the step and whoever has a place after another; and the check sees the faults this could have.
+//! A part of `usercheck CASE --draft K`: the guesses of a draft head, or of a block draft model, whose passes are queued behind the step they follow (src/dynamic/behind.rs) are, at every place, those it makes
+//! once the step was read, whoever ends in the step and whoever has a place after another; and the check sees the faults this could have.
 
 use super::judge::Hist;
 use super::{load_drafting_dyn, DynOpts, Judge, Judged, Routers, CLEAR_LEAD};
@@ -26,8 +26,8 @@ struct Said {
     keys: Vec<Vec<Vec<u8>>>,
     /// How many steps kept 0, 1, ... guesses of a sequence.
     kept: Vec<usize>,
-    /// Of the steps with the head's passes queued behind them (`Dyn::behind_counts`): all, those whose guesses were taken, those whose rows were read again.
-    counts: [u64; 3],
+    /// Of the steps with the head's passes queued behind them (`Dyn::behind_counts`): all, those whose guesses were taken, those whose rows were read again; and the slots given on while such passes ran.
+    counts: [u64; 4],
 }
 
 /// The texts of a run: prompts of other lengths, each with what the model says after it, one row a step.
@@ -156,8 +156,12 @@ fn apart(a: &Said, b: &Said, k: usize) -> (Vec<[usize; 2]>, usize, usize) {
 }
 
 /// The steps of `run` with the head's passes queued behind them, against the same steps read first. The guesses are to be the same at every place, the head's keys the same bytes, no step's rows read a
-/// second time; once more with what the host staged for the model's steps spoilt before the head's passes. Then each planted fault is to fail by the same measure: every guess taken for one that was kept,
-/// a state taken one row further on, and a slot's guesses of the step before. How many failed.
+/// second time, and no slot given on before the passes behind its sequence's last step have run; once more with what the host staged for the model's steps spoilt before the head's passes. The guesses for
+/// replies that draw are checked by what they were drawn from there too (`checked_beside_a_head`). Then each planted fault is to fail by the same measure: every guess taken for one that was kept, a state taken
+/// one row further on (of a block draft model: a block that begins with a wrong token), a slot's guesses of the step before, a slot given on without a wait, and of a block draft model the keys of rows
+/// that were not kept, not written over. How many failed.
+///
+/// The blocks of a draft model run in passes of so few rows that each row has the bits of its own (`Dyn::hold_block_passes`): behind a step its context has the rows that are not kept too.
 ///
 /// A model whose embedding is on the host queues none, for a pass's row is known there only once the step was read: its steps are each read first, as they are served, with the noise and without. Then it is
 /// loaded once more with the embedding on the GPU, its n-gram tables where they were, for all of the above.
@@ -177,6 +181,9 @@ fn on_this_gpu(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
         let e = load_drafting_dyn(case, dir, &DynOpts { ctx: 256, chunk: 64, ..*o }, k);
         crate::dynamic::tables::EMBED_HERE.set(false);
         let mut e = e?;
+        if e.blocks_a_pass().is_some() {
+            e.hold_block_passes(crate::dynamic::EXACT_ROWS);
+        }
         if e.serve_rows(SEQS)?.is_none_or(|n| n < SEQS) {
             return err(format!("{case}: no scheduler's step for {SEQS} sequences"));
         }
@@ -190,12 +197,7 @@ fn on_this_gpu(case: &str, dir: &Path, o: &DynOpts) -> Result<usize> {
     }
     // (a model that is meant to queue them and does not is a failure, whatever its guesses are)
     let why = e.behind_not();
-    let [on_host, blocks] = e.behind_never();
-    if blocks {
-        println!("COUNTED {case}: no passes of its draft model are queued behind its steps: {why}");
-        return Ok(0);
-    }
-    if !on_host {
+    if !e.behind_never() {
         println!("FAIL {case}: the draft head's passes are not queued behind its steps: {why}");
         return Ok(1);
     }
@@ -249,7 +251,7 @@ fn queued_as_landed(case: &str, e: &mut Dyn, k: usize, routers: Option<&Routers>
     let landed = run(e, &texts, k, false, None)?;
     let good = |s: &Said| {
         let (at, steps, keys) = apart(&landed, s, k);
-        let taken = s.counts == [STEPS as u64, STEPS as u64 - 1, 0];
+        let taken = s.counts == [STEPS as u64, STEPS as u64 - 1, 0, 0];
         (at.iter().all(|n| n[0] > 0 && n[1] == 0) && steps == 0 && keys == 0 && taken, at, steps, keys)
     };
     let line = |what: &str, s: &Said, seen: Option<()>| {
@@ -259,15 +261,16 @@ fn queued_as_landed(case: &str, e: &mut Dyn, k: usize, routers: Option<&Routers>
         let pass = ok == seen.is_none();
         println!(
             "{} {case}: {what}: {of} guesses others than after a step that was read, at the first place and at each later one; {steps} steps of other tokens, {keys} positions of other keys; behind {} steps, \
-             taken after {}, read again after {}",
+             taken after {}, read again after {}, {} slots given on before they had run",
             if pass { "PASS" } else { "FAIL" },
             s.counts[0],
             s.counts[1],
-            s.counts[2]
+            s.counts[2],
+            s.counts[3]
         );
         !pass as usize
     };
-    let every = landed.kept.iter().all(|&n| n > 0) && landed.counts == [0; 3];
+    let every = landed.kept.iter().all(|&n| n > 0) && landed.counts == [0; 4];
     println!(
         "{} {case}: steps that kept none, one and more of a sequence's guesses: {:?}, all of them read first",
         if every { "PASS" } else { "FAIL" },
@@ -277,15 +280,45 @@ fn queued_as_landed(case: &str, e: &mut Dyn, k: usize, routers: Option<&Routers>
     let behind = run(e, &texts, k, true, None)?;
     fails += line("a draft head's passes queued behind the step", &behind, None);
     fails += noise_changes_nothing(case, e, &texts, k, &landed, false)? + noise_changes_nothing(case, e, &texts, k, &landed, true)?;
-    fails += served_as_landed(case, e, k, routers)?;
-    for (what, plant) in [
+    fails += served_as_landed(case, e, k, routers)? + drawn_behind(case, e, k)?;
+    let blocks = e.blocks_a_pass().is_some();
+    let astray = if blocks { "planted: a block that begins with a wrong token" } else { "planted: a state taken one row further on" };
+    let faults = [
         ("planted: every guess taken for one that was kept", Plant::Kept),
-        ("planted: a state taken one row further on", Plant::Astray),
+        (astray, Plant::Astray),
         ("planted: a slot's guesses of the step before", Plant::Stale),
-    ] {
+        ("planted: slots given on while the passes run that write their blocks", Plant::Early),
+    ];
+    for (what, plant) in faults.into_iter().chain(blocks.then_some(("planted: the keys of the rows that were not kept read, not written over", Plant::Unkept)))
+    {
         fails += line(what, &run(e, &texts, k, true, Some(plant))?, Some(()));
     }
     Ok(fails)
+}
+
+/// `guesses::checked_beside_a_head` of the engine that queues the head's passes behind the steps, whose guesses the host sees only once the next step has their checks: each of them is checked by its own list there
+/// as well, and not by the one beside it. How many failed; one more where no pass was queued so.
+fn drawn_behind(case: &str, e: &mut Dyn, k: usize) -> Result<usize> {
+    let vocab = e.desc().vocab;
+    let like = crate::sched::Reply {
+        params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+        max_new: 40,
+        ignore_eos: true,
+        logprobs: None,
+        stop_ids: Vec::new(),
+        progress: false,
+        adapter: 0,
+    };
+    let prompts: Vec<Vec<u32>> = (0..SEQS).map(|u| prompt_of(u, vocab)).collect();
+    // (the room that counts them may be made anew on the way: they are other numbers after it, and none is no steps)
+    let from = e.behind_counts()[0];
+    let fails = super::guesses::checked_beside_a_head(&format!("{case}, queued behind the steps"), e, SEQS, &prompts, k, &like, [false; 2])?;
+    let queued = e.behind_counts()[0];
+    let ok = queued > 0 && queued != from;
+    if !ok {
+        println!("FAIL {case}: no pass was queued behind the steps of the requests that draw");
+    }
+    Ok(fails + !ok as usize)
 }
 
 /// The kernel that finds the last row each sequence keeps, against the host's rule, over steps of up to 64 sequences of one to nine rows whose tokens are of three, so that rows are kept often.
@@ -326,7 +359,7 @@ struct Served {
     guessed: Vec<(Vec<u32>, Vec<u32>)>,
     drafts: [u64; 3],
     lost: u64,
-    counts: [u64; 3],
+    counts: [u64; 4],
 }
 
 impl Served {
@@ -485,7 +518,7 @@ fn served(e: &mut Dyn, k: usize, ask: Ask) -> Result<Served> {
             guessed: s.guessed.take().unwrap_or_default(),
             drafts: s.stats.drafts,
             lost: s.stats.follow_lost,
-            counts: [0; 3],
+            counts: [0; 4],
         }
     };
     if ask.rows {
@@ -797,14 +830,14 @@ fn served_both_ways(case: &str, e: &mut Dyn, k: usize, known: &[Vec<u32>]) -> Re
         && replies == 0
         && landed.drafts == behind.drafts
         && (landed.lost, behind.lost) == (0, 0)
-        && landed.counts == [0; 3]
+        && landed.counts == [0; 4]
         && behind.counts[0] > 0
-        && behind.counts[1..] == [behind.counts[0], 0]
+        && behind.counts[1..] == [behind.counts[0], 0, 0]
         && landed.drafts[1] > 0
         && ends < landed.replies.len();
     println!(
         "{} {case}: {} requests for {SEQS} places, {} given up on: the head's guesses after {} texts, {others} of them others with its passes queued behind the steps, {replies} replies others; guesses made \
-         and kept {:?} and {:?}; behind {} steps, taken after {}, read again after {}",
+         and kept {:?} and {:?}; behind {} steps, taken after {}, read again after {}, {} slots given on before they had run",
         if good { "PASS" } else { "FAIL" },
         landed.replies.len(),
         landed.replies.len() - ends,
@@ -813,7 +846,8 @@ fn served_both_ways(case: &str, e: &mut Dyn, k: usize, known: &[Vec<u32>]) -> Re
         &behind.drafts[1..],
         behind.counts[0],
         behind.counts[1],
-        behind.counts[2]
+        behind.counts[2],
+        behind.counts[3]
     );
     Ok((landed, !good as usize))
 }

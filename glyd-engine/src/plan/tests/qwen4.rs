@@ -408,6 +408,50 @@ fn the_token_embedding_is_on_the_gpu_where_everything_else_leaves_room() {
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
+/// The copies in bf16 of a model's smaller matrices (`sizing::with_copies`): two bytes for each weight of the matrices of its layers and of its shared experts that the products of whole rows take, and none of the tile's, the
+/// embedding's, the head's or a routed expert's. A plan has all of them where what everything else leaves free holds them, and is then the plan without them in every other word; where they are a byte too many, for a model
+/// whose experts are in the computer's memory, or for one across GPUs, it has none.
+#[test]
+fn the_smaller_matrices_are_copied_where_everything_else_leaves_room() {
+    let (config, _) = recorded_release("Qwen4-35B-A3B");
+    let (c, name) = (mc(&config), "Qwen/Qwen4-35B-A3B");
+    let a = args(&["serve", name, "--users", "16", "--context", "8192"]);
+    let level = |layout| sizing::level_of(&a, name, "Qwen4-35B-A3B", layout, &c, None, None, Some(8192)).unwrap_or_else(|r| panic!("{}", r.what));
+    let lv = level(crate::weights::Layout::Int4);
+    // (the output of each layer's mixer, 2,048 x 4,096, and its shared expert's two, 1,024 x 2,048 and 2,048 x 512)
+    let layers = c.layers().unwrap() as u64;
+    let bytes = |rows: u64, cols: u64| 2 * rows * cols;
+    assert_eq!((layers, lv.copies), (40, layers * (bytes(2048, 4096) + bytes(1024, 2048) + bytes(2048, 512))));
+    // (whatever the block layout; the lossless one has none of these products)
+    assert_eq!(level(crate::weights::Layout::Int6).copies, lv.copies);
+    let plan = |free: u64| {
+        sizing::lossy_plan_of(&a, "Qwen4-35B-A3B", crate::weights::Layout::Int4, &c, free, "g", Some(0), &[], Some(8192), &lv)
+            .ok()
+            .filter(|p| p.experts.is_none())
+    };
+    let least = (60..800u64).map(|x| x << 26).find(|&free| plan(free).is_some()).expect("a GPU that holds the model");
+    let (mut with, mut without) = (0, 0);
+    for free in (0..=80u64).map(|x| least + (x << 25)).chain([80 << 30, 400 << 30]) {
+        let p = plan(free).expect("a larger GPU holds it too");
+        for (free, has) in [(p.gpu_total() + lv.copies, true), (p.gpu_total() + lv.copies - 1, false), (p.free, p.free >= p.gpu_total() + lv.copies)] {
+            let p = LoadPlan { free, ..p.clone() };
+            let w = sizing::with_copies(p.clone(), lv.copies);
+            let said = w.text();
+            assert_eq!(
+                (w.copies, w.weights_on_gpu(), w.gpu_total()),
+                if has { (lv.copies, p.weights_on_gpu() + lv.copies, p.gpu_total() + lv.copies) } else { (0, p.weights_on_gpu(), p.gpu_total()) },
+                "{said}"
+            );
+            assert_eq!(LoadPlan { copies: 0, ..w.clone() }, p, "{said}");
+            assert_eq!(said.contains("its smaller matrices once more in 16 bits ("), has, "{said}");
+            assert_eq!(w.json("m").contains(&format!("\"unpacked_copies_bytes\":{}", lv.copies)), has, "{said}");
+            *(if has { &mut with } else { &mut without }) += 1;
+        }
+        assert_eq!(sizing::with_copies(p.clone(), 0), p);
+    }
+    assert!(with > 80 && without > 80, "{with} with them, {without} without");
+}
+
 /// Where a plan counts no notes (`sizing::with_notes`): `run`, one user without guesses, two models on one GPU, and a model none of whose states a step moves; and the whole way, of a machine, `serve`
 /// at the context the graph of many short conversations has. With guesses, which ride in the steps beside held rows alone, for one user too, and with the rows of up to seven guesses.
 #[test]

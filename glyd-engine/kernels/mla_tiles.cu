@@ -226,6 +226,7 @@ __device__ __forceinline__ void mla_tiles_rows(const float* qa, const bf16* lat,
 #define MLA_TILES(KR, KS, HV) \
     extern "C" __global__ void __launch_bounds__(256, 1) mla_tiles_##KS(const float* qa, const bf16* lat, int ls, const int* tab, long long ts, const int* sel, const int* cnt, float* olat, float* part, int Tmax, int NH, \
                                                                         float scale, int splits, const float* sinks, int window) { \
+        waits_first(); \
         mla_tiles_rows<KR, KS, HV>(qa, lat, ls, tab, ts, sel, cnt, olat, part, Tmax, NH, scale, splits, sinks, window); \
     }
 MLA_TILES(512, 512, 4)
@@ -236,6 +237,7 @@ MLA_TILES(1024, 1088, 8)
 // sums go to part [(t H + h) splits + z][514]. Grid (ceil(H / 32), rows, splits), 256 threads.
 extern "C" __global__ void __launch_bounds__(256, 1) v4_tiles(const bf16* q, const bf16* ring, int cap, const int* ktab, long long kts, const bf16* cache, const int* ctab, long long cts, const int* sel, const int* cnt, int k,
                                                               const int* pos, float* part, int H, int splits, int window, int ratio, float scale, const int* last) {
+    waits_first();
     const int t = blockIdx.y, sp = blockIdx.z, h0 = blockIdx.x * mt_heads(4), p = pos[t];
     const int L = p < 0 ? 0 : v4_keys(p, window, ratio, cnt, t, last), per = (L + splits - 1) / splits, first = min(L, sp * per);
     ktab = v4_row_tab(ktab, kts, t);
@@ -254,6 +256,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) v4_tiles(const bf16* q, con
 // v4_tiles' parts of each (row, head) added in the order of their tokens with the sink's share, divided and rounded; then as v4_attn_out ends: the rotary taken off the last 64 channels at the row's position, into o in
 // the grouped low rank's order. Block (row, head), 256 threads, two channels each. A row at a negative position is zeros.
 extern "C" __global__ void __launch_bounds__(256) v4_tiles_merge(const float* part, const float* sink, const int* pos, const float* cs, const float* sn, bf16* o, int n, int H, int hpg, int splits, int t0) {
+    waits_first();
     const int t = blockIdx.x, h = blockIdx.y, c = 2 * threadIdx.x, p = pos[t];
     const float* const pp = part + ((size_t)t * H + h) * splits * (V4_HD + 2);
     float mx = sink[h] * 1.4426950408889634f;

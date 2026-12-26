@@ -210,6 +210,7 @@ __device__ __forceinline__ void mix_down(const unsigned char* __restrict__ data,
 
 // The parts mix_down left (`apart`), added in the columns' order: a block takes a row and 256 outputs. inj 0: no inject product.
 extern "C" __global__ void __launch_bounds__(256) mix_sums(const float* parts, bf16* mid, float* inj, int C, int R, int ns, int per) {
+    waits_first();
     const int t = blockIdx.x, z = t / per, r = t % per, i = blockIdx.y * 256 + threadIdx.x, rb = i >> 6, o = i & 63, RB = R >> 6;
     if (rb > RB || (rb == RB && (!inj || o >= ns))) return;
     const float* p = parts + (((size_t)(z * (RB + 1) + rb) * C * per + r) * 64 + o);
@@ -371,8 +372,8 @@ __device__ __forceinline__ void mix_up(const unsigned char* data, const unsigned
 }
 
 #define MIX_KERNELS(L, BITS, X) \
-    extern "C" __global__ void __launch_bounds__(320, 1) mix_down##L(const unsigned char* data, const unsigned char* blocks, const bf16* w, const bf16* x, bf16* mid, float* inj, float* parts, int* done, int K, int R, int ns, int M, unsigned base, int apart, int only, int per) { mix_down<BITS, X>(data, blocks, w, x, mid, inj, parts, done, K, R, ns, M, base, apart, only, per); } \
-    extern "C" __global__ void __launch_bounds__(256, 1) mix_up##L(const unsigned char* data, const unsigned char* blocks, const bf16* mid, const bf16* xn, bf16* h, int D, int R, int ns, int M, unsigned base, int per) { mix_up<BITS, X>(data, blocks, mid, xn, h, D, R, ns, M, base, per); }
+    extern "C" __global__ void __launch_bounds__(320, 1) mix_down##L(const unsigned char* data, const unsigned char* blocks, const bf16* w, const bf16* x, bf16* mid, float* inj, float* parts, int* done, int K, int R, int ns, int M, unsigned base, int apart, int only, int per) { waits_first(); mix_down<BITS, X>(data, blocks, w, x, mid, inj, parts, done, K, R, ns, M, base, apart, only, per); } \
+    extern "C" __global__ void __launch_bounds__(256, 1) mix_up##L(const unsigned char* data, const unsigned char* blocks, const bf16* mid, const bf16* xn, bf16* h, int D, int R, int ns, int M, unsigned base, int per) { waits_first(); mix_up<BITS, X>(data, blocks, mid, xn, h, D, R, ns, M, base, per); }
 MIX_KERNELS(l4, 4, false)
 MIX_KERNELS(l5, 5, false)
 MIX_KERNELS(l6, 6, false)

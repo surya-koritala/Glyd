@@ -9,6 +9,7 @@ pub mod mamba2;
 pub(crate) mod mla_tiles;
 pub(crate) mod picks;
 pub(crate) mod prompt_attn;
+pub(crate) mod prompts;
 pub mod qwen35;
 pub mod qwen4x;
 pub(crate) mod scores;
@@ -159,6 +160,7 @@ pub struct Kern {
     /// The row a draw sees (`ProcGpu`), and its candidates made of it; a draw's total, bins and tokens of a row (`sampler::View`).
     proc_fill: crate::kt::proc_fill,
     proc_entries: crate::kt::proc_entries,
+    lay_rows: crate::kt::lay_rows,
     topk: crate::kt::topk64_f32,
     /// The head's steps after its product, and a block of a prompt's logits' part of each row's figures (src/dynamic/score.rs).
     logits_steps: crate::kt::logits_steps_f32,
@@ -204,6 +206,7 @@ impl Kern {
             widen: dev.typed()?,
             proc_fill: dev.typed()?,
             proc_entries: dev.typed()?,
+            lay_rows: dev.typed()?,
             topk: dev.typed()?,
             logits_steps: dev.typed()?,
             logits_fold: dev.typed()?,
@@ -604,6 +607,18 @@ impl Kern {
         launch!(self.proc_entries, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; logits, v as i32, src, mask, words as i32, ent, bias, n as i32, scal, w)
     }
 
+    /// The changes of `n` rows put on the rows of `logits` they are for (`lay_rows`; `LaidRows` writes their lists), with each such row's largest value and its token at its place in `maxv` (f32) and
+    /// `tok` (int32).
+    ///
+    /// # Safety
+    /// As `proc_fill`; the lists hold `n` rows' changes as the kernel reads them, each entry's token below `v`; `logits`, `maxv` and `tok` hold every row `src` names, no two the same.
+    unsafe fn lay_rows(&self, s: Stream, (logits, v): (u64, usize), n: usize, at: &LaidAt, words: usize, (maxv, tok): (u64, u64)) -> Result<()> {
+        if !v.is_multiple_of(8) || n == 0 {
+            return crate::ffi::err(format!("the changes of {n} rows of {v} logits: not supported"));
+        }
+        launch!(self.lay_rows, [n as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, at.src, at.from, at.mask, words as i32, at.ent, at.bias, at.scal, maxv, tok)
+    }
+
     /// `topk_rows` of `rows` rows of `v` at `w` (the logits, or W): row r's TOPK into `tok` and `val` at row `dst`[r] (int32 on the device; 0: r).
     ///
     /// # Safety
@@ -914,9 +929,143 @@ impl ProcGpu {
     }
 }
 
+/// Where the lists of the changed rows are on the GPU, as `lay_rows` takes them: the head rows, where each one's entries begin (and the last one's end), the masks, the entries with their biases, and
+/// the penalties.
+struct LaidAt {
+    src: u64,
+    from: u64,
+    mask: u64,
+    ent: u64,
+    bias: u64,
+    scal: u64,
+}
+
+/// Where `LaidRows` writes them, in u32 words from the start, for `n` rows of `words` mask words and `ents` entries in all, the penalties and the entries on 16 bytes; and the words in all.
+fn laid_layout(n: usize, words: usize, ents: usize) -> ([usize; 6], usize) {
+    let from = n;
+    let scal = (from + n + 1).next_multiple_of(4);
+    let mask = scal + 4 * n;
+    let ent = (mask + words * n).next_multiple_of(4);
+    let bias = ent + 4 * ents;
+    ([0, from, mask, ent, bias, scal], bias + ents)
+}
+
+/// What requests change put on the head rows of a step on the GPU, for the tokens that the step chooses itself (`Kern::lay_rows`; `sched::ModelStep::lay`, `choose`). `ProcGpu` makes such rows beside the
+/// step's own, for a draw that the host makes and that may ask for the model's row too; here nobody asks for that one any more, so the row itself is changed and no room for a second is taken.
+pub struct LaidRows {
+    vocab: usize,
+    /// A row's mask words: its flag and its V / 32 words of bits.
+    words: usize,
+    /// The rows' lists (`laid_layout`), on the device and in pinned memory.
+    input: Buf,
+    stage: Option<Pinned>,
+}
+
+/// The entries a row that `LaidRows::reserve` makes room for: a reply's own tokens under a penalty, before the room has to grow.
+const LAID_ENTRIES: usize = 256;
+
+impl LaidRows {
+    pub fn new(vocab: usize) -> LaidRows {
+        LaidRows { vocab, words: 1 + vocab.div_ceil(32), input: Buf::none(), stage: None }
+    }
+
+    /// Room for the changes of `rows` rows, so that a request finds it made.
+    pub fn reserve(&mut self, rows: usize) -> Result<()> {
+        self.room(laid_layout(rows, self.words, LAID_ENTRIES * rows).1)
+    }
+
+    fn room(&mut self, words: usize) -> Result<()> {
+        if self.input.bytes < 4 * words || self.stage.is_none() {
+            (self.input, self.stage) = (Buf::none(), None);
+            self.input = Buf::new(4 * words)?;
+            self.stage = Some(Pinned::new(4 * words)?);
+        }
+        Ok(())
+    }
+
+    /// The changes `rows` (a head row of the step, and what is put on it) queued on the stream: each of those rows of `logits` is then the row its request's draw sees, and its largest and that one's
+    /// token are at its place in `maxv` and `tok`.
+    ///
+    /// # Safety
+    /// `logits` (the vocabulary's floats a row), `maxv` and `tok` hold the head rows named, each once, all live and on the engine's stream; the stream has run what the last call queued.
+    pub unsafe fn queue(&mut self, kern: &Kern, dev: &Dev, rows: &[(usize, &Resolved)], logits: u64, (maxv, tok): (u64, u64)) -> Result<()> {
+        let (n, words) = (rows.len(), self.words);
+        if n == 0 {
+            return Ok(());
+        }
+        let ents: usize = rows.iter().map(|r| r.1.entries.len()).sum();
+        let ([src, from, mask, ent, bias, scal], total) = laid_layout(n, words, ents);
+        self.room(total)?;
+        let stage = self.stage.as_mut().expect("made above");
+        let host = stage.ptr;
+        laid_words(&mut stage.as_slice_mut::<u32>()[..total], rows, words)?;
+        let (s, inp) = (dev.stream, self.input.ptr);
+        copy_h2d_async(inp, host as *const _, 4 * total, s)?;
+        let at = |o: usize| inp + 4 * o as u64;
+        let lists = LaidAt { src: at(src), from: at(from), mask: at(mask), ent: at(ent), bias: at(bias), scal: at(scal) };
+        kern.lay_rows(s, (logits, self.vocab), n, &lists, words, (maxv, tok))
+    }
+}
+
+/// `LaidRows`' lists of `rows` written into `st` as `laid_layout` places them.
+fn laid_words(st: &mut [u32], rows: &[(usize, &Resolved)], words: usize) -> Result<()> {
+    let ents: usize = rows.iter().map(|r| r.1.entries.len()).sum();
+    let ([src, from, mask, ent, bias, scal], _) = laid_layout(rows.len(), words, ents);
+    let mut k = 0;
+    for (i, &(head, r)) in rows.iter().enumerate() {
+        st[src + i] = head as u32;
+        st[from + i] = k as u32;
+        st[scal + 4 * i..scal + 4 * i + 4].copy_from_slice(&[r.repetition.to_bits(), r.presence.to_bits(), r.frequency.to_bits(), 0]);
+        let m = mask + i * words;
+        st[m] = r.words.is_some() as u32;
+        match &r.words {
+            Some(w) if w.len() == words - 1 => st[m + 1..m + words].copy_from_slice(w),
+            Some(_) => return err("a row's mask not of the vocabulary"),
+            None => {}
+        }
+        for e in &r.entries {
+            if e.rescue {
+                st[m + 1 + e.token as usize / 32] |= 1 << (e.token % 32);
+            }
+            let flags = e.bias.is_some() as u32 | (e.seen as u32) << 1 | (e.rescue as u32) << 2;
+            st[ent + 4 * k..ent + 4 * k + 4].copy_from_slice(&[e.token, i as u32, flags, e.said]);
+            st[bias + k] = e.bias.unwrap_or(0.0).to_bits();
+            k += 1;
+        }
+    }
+    st[from + rows.len()] = k as u32;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lists `lay_rows` reads are apart from one another, those of four words a value on 16 bytes, and hold each row's changes: its entries from its own place on, and in its mask the bit of a token
+    /// that is put back.
+    #[test]
+    fn the_changes_of_rows_are_where_the_kernel_reads_them() {
+        use crate::sampler::Entry;
+        let e = |token: u32, bias: Option<f32>, said: u32, rescue: bool| Entry { token, bias, seen: false, said, rescue };
+        let row = |words: Option<Vec<u32>>, entries: Vec<Entry>| Resolved { words, entries, repetition: 1.5, presence: 0.25, frequency: 0.0 };
+        let (a, b, c) =
+            (row(Some(vec![0b100, 0, 7]), vec![e(40, None, 0, true)]), row(None, vec![e(3, Some(2.0), 0, false), e(9, None, 4, false)]), row(None, vec![]));
+        let rows = [(5usize, &a), (0, &b), (2, &c)];
+        let words = 4;
+        let ([src, from, mask, ent, bias, scal], total) = laid_layout(3, words, 3);
+        let mut at = [(src, 3), (from, 4), (mask, 3 * words), (ent, 12), (bias, 3), (scal, 12), (total, 0)];
+        at.sort_unstable();
+        assert!(at.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0) && ent % 4 == 0 && scal % 4 == 0, "{at:?}");
+        let mut st = vec![u32::MAX; total];
+        laid_words(&mut st, &rows, words).unwrap();
+        assert_eq!((&st[src..src + 3], &st[from..from + 4]), (&[5, 0, 2][..], &[0, 1, 3, 3][..]));
+        assert_eq!(st[mask..mask + words], [1, 0b100, 1 << 8, 7]);
+        assert_eq!((st[mask + words], st[mask + 2 * words]), (0, 0));
+        assert_eq!(st[ent..ent + 12], [40, 0, 4, 0, 3, 1, 1, 0, 9, 1, 0, 4]);
+        assert_eq!(st[bias + 1], 2f32.to_bits());
+        assert_eq!(st[scal + 4..scal + 8], [1.5f32.to_bits(), 0.25f32.to_bits(), 0, 0]);
+        assert!(laid_words(&mut vec![0; laid_layout(1, 9, 1).1], &rows[..1], 9).is_err(), "a mask of another vocabulary");
+    }
 
     #[cfg(feature = "dev")]
     #[test]

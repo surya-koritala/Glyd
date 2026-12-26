@@ -233,6 +233,20 @@ fn as_alone(case: &str, dir: &Path, o: &DynOpts, k: usize, blocks: bool, passes:
         if given == 0 { "which says none" } else { "by which they ride" },
     );
     failed += !sure as usize;
+    // (a head's product of several rows a token: a token has the bits it has alone where no launch has more rows than have theirs. On a GPU whose larger products have the same bits the lines above cannot say
+    // that a launch had more, so the launches themselves are read.)
+    if let Some((streams, most)) = e.stream_launches() {
+        let past: Vec<usize> = most.iter().enumerate().filter(|&(n, &most)| n * streams > held && most > 0).map(|(_, &most)| most).collect();
+        let widest = past.iter().copied().max().unwrap_or(0);
+        let kept = widest > 0 && widest <= held;
+        println!(
+            "{} {case}: the draft head multiplies {streams} rows a token, and a row has its own bits in launches of up to {held}: the most rows of a launch were {widest}, in passes of {} numbers of tokens (at least \
+             one) that have more rows than those",
+            if kept { "PASS" } else { "FAIL" },
+            past.len()
+        );
+        failed += !kept as usize;
+    }
     if passes == Passes::Wide {
         let (by_chance, seen) = (chance(&wide, &orders), chance(&planted, &orders));
         // (no other order changes a guess of some models: then what they move the scores by says how far behind another one may lie)

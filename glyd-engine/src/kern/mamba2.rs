@@ -86,7 +86,7 @@ pub struct ScanParts {
 }
 
 impl ScanParts {
-    /// The bytes of its two buffers for `heads` heads and `rows` tokens a call, by which they are made and a plan counts them (`dynamic::StepRoom::scan_on`): a state a head before each chunk, and its sum.
+    /// The bytes of its two buffers for `heads` heads and `rows` tokens a call, by which they are made and a plan counts them (`dynamic::StepRoom::on_gpus`): a state a head before each chunk, and its sum.
     pub(crate) fn room(heads: usize, rows: usize) -> [usize; 2] {
         let nch = rows.div_ceil(MAMBA2_CHUNK).max(1);
         [nch * heads * MAMBA2_HEAD * MAMBA2_STATE * 4, nch * heads * 4]

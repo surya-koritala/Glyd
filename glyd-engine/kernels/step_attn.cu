@@ -6,11 +6,17 @@
 // sequence's keys; it leaves its sums undivided, its largest score and its probabilities' sum; a second kernel weighs the segments by their largest scores and divides. Changed: the block's loop is
 // the one of a prompt's rows (`attn_tile_t`: products on the tensor cores in a fixed order, the next tile copied while one is multiplied); a block finds its rows in the launch's own list of
 // sequences, so that a graph holds the launch and the host makes no table for it; and the segments' lengths follow from a row's position, where vLLM's follow the sequence's length and the number of
-// sequences in the launch. So a row's sums are the same bits whatever rows are beside it, of its own sequence or of others.
+// sequences in the launch. So a row's sums are the same bits whatever rows are beside it, of its own sequence or of others. The parts of 64 keys for a step of a few rows are the ones vLLM cuts such a
+// step's keys into.
 
 // The positions of a part of the keys of a row whose last key is at p: `unit` where that is above 0 (a window's), else a sixteenth of the power of two that holds p + 1 keys, and at least 256, so that
-// a row has 16 parts at most (src/kern/step_attn.rs `unit_at`, the same).
-__device__ __forceinline__ int sa_unit(int p, int unit) { return unit > 0 ? unit : p < 4096 ? 256 : (1 << (32 - __clz(p))) >> 4; }
+// a row has 16 parts at most. unit below 0: the same in 32 parts at most of 64 positions at least, for a step of a few rows, whose blocks are fewer than the GPU's processors (src/kern/step_attn.rs
+// `Cut::unit_at`, the same).
+__device__ __forceinline__ int sa_unit(int p, int unit) {
+    if (unit > 0) return unit;
+    const int next = 1 << (32 - __clz(p | 1));  // (the power of two that holds p + 1 keys)
+    return unit < 0 ? max(64, next >> 5) : max(256, next >> 4);
+}
 
 // How many of the 32 lanes from the first on say `yes`, without one between that does not.
 __device__ __forceinline__ int sa_run(bool yes) {
@@ -42,7 +48,7 @@ __device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots,
 
 // (each launched as its form in src/kern/step_attn.rs says)
 #define ATTN_STEP(NAME, D, HV, RG, KT, QS) \
-    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below) { attn_step_t<D, HV, RG, KT, QS>(a, slots, unit, below); }
+    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below) { waits_first(); attn_step_t<D, HV, RG, KT, QS>(a, slots, unit, below); }
 ATTN_STEP(64, 64, 1, 4, 64, false)
 ATTN_STEP(128, 128, 1, 4, 32, false)
 ATTN_STEP(192, 192, 1, 4, 32, false)
@@ -50,7 +56,7 @@ ATTN_STEP(256, 256, 2, 2, 32, false)
 ATTN_STEP(512, 512, 4, 2, 32, false)
 // (the same with a mask of the keys a row reads, and with a bias by distance: `attn_tile_t`)
 #define ATTN_STEP_MORE(NAME, D, HV, RG, KT, MASK, BIAS) \
-    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below) { \
+    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below) { waits_first(); \
         attn_step_t<D, HV, RG, KT, false, MASK, BIAS>(a, slots, unit, below); \
     }
 ATTN_STEP_MORE(mask_64, 64, 1, 4, 64, true, false)
@@ -61,8 +67,7 @@ ATTN_STEP_MORE(bias_128, 128, 1, 4, 32, false, true)
 // The parts of each row added in the order of their keys, each times 2^(its largest score less the largest of all), over the probabilities' sums added likewise, with a sink's share; then the gate
 // where there is one. Block (row, query head), a thread a channel; values narrower than the head (`dv`; the cache holds zeros past them) are its first ones, which no gate follows. A row of no keys (a graph's
 // padding) is zeros, as attn_merge gives it. A row at `below` or past it has `others` parts from first to last, whatever its position (the launch that left them: `attn_step_t`).
-extern "C" __global__ void attn_step_merge(const __grid_constant__ AttnArgs a, int unit, int places, int below, int others) {
-    constexpr int MOST = 16;  // (src/kern/step_attn.rs `PLACES`)
+template <int MOST> __device__ __forceinline__ void attn_step_merge_t(const AttnArgs& a, int unit, int places, int below, int others) {
     const int D = a.d, DV = at_dv(a), t = blockIdx.x, h = blockIdx.y, d = threadIdx.x, p = a.kpos[t], u = sa_unit(p, unit);
     if (d >= DV) return;
     const float* parts = a.part + ((size_t)t * a.nq + h) * a.S * (D + 2);
@@ -93,4 +98,13 @@ extern "C" __global__ void attn_step_merge(const __grid_constant__ AttnArgs a, i
     if (mx > -INFINITY) l += at_sink(a, t, h, mx);
     const float o = l > 0.f ? acc / l : 0.f;
     a.out[(size_t)t * a.os + h * DV + d] = a.gate ? f2b(at_gated(a, b2f(f2b(o)), t, h, d)) : f2b(o);
+}
+// The most parts of a row: src/kern/step_attn.rs `PLACES`, and `FEW_ROOM` for a step of a few rows, whose bound leaves room for a thread for each value of the widest heads, 512: so many parts would have more registers than such a block has.
+extern "C" __global__ void attn_step_merge(const __grid_constant__ AttnArgs a, int unit, int places, int below, int others) {
+    waits_first();
+    attn_step_merge_t<16>(a, unit, places, below, others);
+}
+extern "C" __global__ void __launch_bounds__(512) attn_step_merge_few(const __grid_constant__ AttnArgs a, int unit, int places, int below, int others) {
+    waits_first();
+    attn_step_merge_t<33>(a, unit, places, below, others);
 }

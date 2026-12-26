@@ -341,20 +341,20 @@ __device__ __forceinline__ void row_one(const RowArgs& a) {
 // ---- the kernels --------------------------------------------------------------------------------------------------------------------------------------------------------
 // Any list: a block a row and head (grid rows x heads), as every list with a norm runs and every one on rows of heads; or, without a norm, a row's values shared out over
 // blocks (grid rows x blocks of `per` x 256 values).
-extern "C" __global__ void __launch_bounds__(1024) row_steps(RowArgs a) { row_sums_t<ListRead, 8>(a); }
-extern "C" __global__ void __launch_bounds__(256) row_each(RowArgs a) { row_each_t<ListRead>(a); }
+extern "C" __global__ void __launch_bounds__(1024) row_steps(RowArgs a) { waits_first(); row_sums_t<ListRead, 8>(a); }
+extern "C" __global__ void __launch_bounds__(256) row_each(RowArgs a) { waits_first(); row_each_t<ListRead>(a); }
 
 // One list each, which is the kernel's name: lo and hi in hexadecimal (the first step in lo's last two digits). ROW_LONG: a list whose rows are summed by at most 512
 // threads, which then hold up to 16 values each.
 #define ROW_SUMS(LO, HI) \
-    extern "C" __global__ void __launch_bounds__(1024) row_sums_##LO##_##HI(RowArgs a) { row_sums_t<ListOf<0x##LO##ull, 0x##HI##ull>, 8>(a); }
+    extern "C" __global__ void __launch_bounds__(1024) row_sums_##LO##_##HI(RowArgs a) { waits_first(); row_sums_t<ListOf<0x##LO##ull, 0x##HI##ull>, 8>(a); }
 #define ROW_LONG(LO, HI) \
-    extern "C" __global__ void __launch_bounds__(512) row_long_##LO##_##HI(RowArgs a) { row_sums_t<ListOf<0x##LO##ull, 0x##HI##ull>, 16>(a); }
+    extern "C" __global__ void __launch_bounds__(512) row_long_##LO##_##HI(RowArgs a) { waits_first(); row_sums_t<ListOf<0x##LO##ull, 0x##HI##ull>, 16>(a); }
 #define ROW_EACH(LO, HI) \
-    extern "C" __global__ void __launch_bounds__(256) row_each_##LO##_##HI(RowArgs a) { row_each_t<ListOf<0x##LO##ull, 0x##HI##ull>>(a); }
+    extern "C" __global__ void __launch_bounds__(256) row_each_##LO##_##HI(RowArgs a) { waits_first(); row_each_t<ListOf<0x##LO##ull, 0x##HI##ull>>(a); }
 // ROW_ONE: a list of a decode step in the form of a call of few rows (`row_one`), with its fp32 slots.
 #define ROW_ONE(LO, HI, F32) \
-    extern "C" __global__ void row_one_##LO##_##HI##_##F32(RowArgs a) { row_one<ListOf<0x##LO##ull, 0x##HI##ull>, 0x##F32##u>(a); }
+    extern "C" __global__ void row_one_##LO##_##HI##_##F32(RowArgs a) { waits_first(); row_one<ListOf<0x##LO##ull, 0x##HI##ull>, 0x##F32##u>(a); }
 ROW_SUMS(e2241b, 0)                 // NORM
 ROW_SUMS(e2251b, 0)                 // NORM_PLUS_ONE
 ROW_SUMS(e2441b0223, 0)             // ADD_NORM

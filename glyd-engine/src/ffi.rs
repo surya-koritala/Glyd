@@ -329,6 +329,7 @@ table! {
         fn cuModuleGetFunction(*mut CuFunction, CuModule, *const c_char) -> c_int;
         fn cuModuleUnload(CuModule) -> c_int;
         fn cuFuncSetAttribute(CuFunction, c_int, c_int) -> c_int;
+        fn cuFuncGetAttribute(*mut c_int, c_int, CuFunction) -> c_int;
         fn cuOccupancyMaxActiveBlocksPerMultiprocessor(*mut c_int, CuFunction, c_int, usize) -> c_int;
         fn cuLaunchKernel(CuFunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Stream, *mut *mut c_void, *mut *mut c_void) -> c_int;
         fn cuGetErrorString(c_int, *mut *const c_char) -> c_int;
@@ -538,6 +539,7 @@ impl Blas {
 
 impl Gemm for Blas {
     unsafe fn gemm_nt(&self, s: Stream, w: u64, x: u64, y: u64, o: i32, k: i32, m: i32) -> Result<()> {
+        crate::device::queued_by_a_library();
         let (alpha, beta) = (1.0f32, 0.0f32);
         let r = (self.api.cublasSetStream_v2)(self.handle, s);
         if r != 0 {
@@ -638,7 +640,9 @@ impl Lib {
 
     /// The library's table; with none loaded, the library's refusal of the call (`call`, as `ck` names it: cudaErrorInvalidValue's words and
     /// status), which the engine's own kernels did not take: an argument they refuse, or a plan they do not have (a development build's variable's).
+    /// Every call that queues work of the library's goes through here, so that no launch of the engine's behind it begins before it has ended.
     fn api(&self, call: &str) -> Result<&Api> {
+        crate::device::queued_by_a_library();
         self.api.as_ref().ok_or_else(|| {
             let why = "the engine's own kernels do not take this call, and no GPU library is loaded (GLYD_GPU_LIB=PATH loads one)";
             Error::of(Kind::of_status(1), format!("{call}: invalid argument (1); {why}"))

@@ -2028,14 +2028,15 @@ impl MoeBlock for LatentMoe {
         e.mark("MoE: router");
         let (z, y, gu) = self.down(e, sc, h, n)?;
         e.mark("MoE: latent down and shared gate, up product");
-        self.layer.experts(e.lib(), sc, s, z, n, y)?;
-        e.mark("MoE: experts");
-        self.k.rms2(s, y, self.latent, self.norm.ptr, z, self.latent, self.latent, self.eps, n as u32)?;
-        e.mark("MoE: latent norm");
-        e.lin(&self.up, z, n, out)?;
-        e.mark("MoE: latent up product");
-        self.layer.shared_from(e.dense_by(), sc, s, gu, n)?;
-        self.layer.shared_add(sc, s, n, out)
+        self.layer.with_shared_from(e.dense_by(), sc, s, gu, n, out, &mut || {
+            self.layer.experts(e.lib(), sc, s, z, n, y)?;
+            e.mark("MoE: experts");
+            self.k.rms2(s, y, self.latent, self.norm.ptr, z, self.latent, self.latent, self.eps, n as u32)?;
+            e.mark("MoE: latent norm");
+            e.lin(&self.up, z, n, out)?;
+            e.mark("MoE: latent up product");
+            Ok(())
+        })
     }
 
     fn graphable(&self) -> bool {

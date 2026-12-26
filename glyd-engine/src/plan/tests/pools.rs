@@ -79,14 +79,14 @@ fn a_steps_buffers_are_counted_as_they_were_measured() {
 fn a_prompts_scan_by_chunks_is_in_the_plan() {
     let scan = 16 * 128 * ((32 << 10) + 4);
     let of = |text: &str| crate::dynamic::StepRoom::of(&sizing::lowered("m", &mc(text), 32_768).unwrap_or_else(|r| panic!("{}", r.what)), LOSSY_CHUNK);
-    let work = |text: &str, cc: (i32, i32), exact: bool| work_with(LOSSY_WORK, &of(text).scan_on([cc].into_iter(), exact), 1, false, 4096, false);
+    let work = |text: &str, cc: (i32, i32), exact: bool| work_with(LOSSY_WORK, &of(text).on_gpus([cc].into_iter(), exact), 1, false, 4096, false);
     let nemotron = fixture("nemotron_h_config.json");
     let least = work_with(LOSSY_WORK, &of(&nemotron), 1, false, 4096, false);
     assert_eq!(work(&nemotron, (9, 0), false), least + scan);
     for (cc, exact) in [((9, 0), true), ((8, 0), false), ((8, 9), false), ((10, 0), false), ((12, 0), false)] {
         assert_eq!(work(&nemotron, cc, exact), least, "{cc:?} {exact}");
     }
-    assert_eq!(of(&fixture("gemma4_12b_config.json")).scan_on([(9, 0)].into_iter(), false).scan_bytes(), 0);
+    assert_eq!(of(&fixture("gemma4_12b_config.json")).on_gpus([(9, 0)].into_iter(), false).kept_bytes(), 0);
     let dir = model_dir("scan-parts", "Nemotron-H", &nemotron);
     let planned = |machine: &str, more: &[&str]| {
         let model = format!("{}:wren", dir.display());
@@ -95,6 +95,15 @@ fn a_prompts_scan_by_chunks_is_in_the_plan() {
     };
     assert_eq!(planned("h100", &[]), planned("h100", &["--exact-replies"]) + scan);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// The gated mixes' matrices in plain bf16 as a plan counts them: of 48 layers of four streams of 2,560 values at a rank of 320, two mixes a layer, the last one, which weighs no block, and as many as its draft head has.
+/// None of a model without such mixes.
+#[test]
+fn a_models_mixes_in_bf16_are_counted() {
+    let of = |f: &str| crate::dynamic::StepRoom::mixes(&sizing::lowered("m", &mc(&fixture(f)), 32_768).unwrap_or_else(|r| panic!("{}", r.what)));
+    assert_eq!(of("qwen4x_config.json"), 99 * 13_189_120 + 13_107_200);
+    assert_eq!(of("gemma4_12b_config.json"), 0);
 }
 
 /// The planner's keys and values a token (`Shape::kv_full`, `kv_sliding`) against what the executor's pools take a token (each ring's `token_bytes`, bf16), for a random case of each

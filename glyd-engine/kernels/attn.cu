@@ -239,18 +239,23 @@ __device__ __forceinline__ void attn_prep_t(const AttnArgs& a) {
 }
 
 extern "C" __global__ void __launch_bounds__(32) attn_prep64(AttnArgs a) {
+    waits_first();
     attn_prep_t<64>(a);
 }
 extern "C" __global__ void __launch_bounds__(64) attn_prep128(AttnArgs a) {
+    waits_first();
     attn_prep_t<128>(a);
 }
 extern "C" __global__ void __launch_bounds__(96) attn_prep192(AttnArgs a) {
+    waits_first();
     attn_prep_t<192>(a);
 }
 extern "C" __global__ void __launch_bounds__(128) attn_prep256(AttnArgs a) {
+    waits_first();
     attn_prep_t<256>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) attn_prep512(AttnArgs a) {
+    waits_first();
     attn_prep_t<512>(a);
 }
 
@@ -396,16 +401,16 @@ __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
         if (lane * PER + e < DV) o[e] = f2b(acc[e] / den);
 }
 
-extern "C" __global__ void __launch_bounds__(512) attn_rows64(AttnArgs a, int R) { attn_rows_t<64, false>(a, R); }
-extern "C" __global__ void __launch_bounds__(512) attn_rows128(AttnArgs a, int R) { attn_rows_t<128, false>(a, R); }
-extern "C" __global__ void __launch_bounds__(512) attn_rows192(AttnArgs a, int R) { attn_rows_t<192, false>(a, R); }
-extern "C" __global__ void __launch_bounds__(512) attn_rows256(AttnArgs a, int R) { attn_rows_t<256, false>(a, R); }
-extern "C" __global__ void __launch_bounds__(512) attn_rows512(AttnArgs a, int R) { attn_rows_t<512, false>(a, R); }
-extern "C" __global__ void __launch_bounds__(512) attn_parts64(AttnArgs a) { attn_rows_t<64, true>(a, 1); }
-extern "C" __global__ void __launch_bounds__(512) attn_parts128(AttnArgs a) { attn_rows_t<128, true>(a, 1); }
-extern "C" __global__ void __launch_bounds__(512) attn_parts192(AttnArgs a) { attn_rows_t<192, true>(a, 1); }
-extern "C" __global__ void __launch_bounds__(512) attn_parts256(AttnArgs a) { attn_rows_t<256, true>(a, 1); }
-extern "C" __global__ void __launch_bounds__(512) attn_parts512(AttnArgs a) { attn_rows_t<512, true>(a, 1); }
+extern "C" __global__ void __launch_bounds__(512) attn_rows64(AttnArgs a, int R) { waits_first(); attn_rows_t<64, false>(a, R); }
+extern "C" __global__ void __launch_bounds__(512) attn_rows128(AttnArgs a, int R) { waits_first(); attn_rows_t<128, false>(a, R); }
+extern "C" __global__ void __launch_bounds__(512) attn_rows192(AttnArgs a, int R) { waits_first(); attn_rows_t<192, false>(a, R); }
+extern "C" __global__ void __launch_bounds__(512) attn_rows256(AttnArgs a, int R) { waits_first(); attn_rows_t<256, false>(a, R); }
+extern "C" __global__ void __launch_bounds__(512) attn_rows512(AttnArgs a, int R) { waits_first(); attn_rows_t<512, false>(a, R); }
+extern "C" __global__ void __launch_bounds__(512) attn_parts64(AttnArgs a) { waits_first(); attn_rows_t<64, true>(a, 1); }
+extern "C" __global__ void __launch_bounds__(512) attn_parts128(AttnArgs a) { waits_first(); attn_rows_t<128, true>(a, 1); }
+extern "C" __global__ void __launch_bounds__(512) attn_parts192(AttnArgs a) { waits_first(); attn_rows_t<192, true>(a, 1); }
+extern "C" __global__ void __launch_bounds__(512) attn_parts256(AttnArgs a) { waits_first(); attn_rows_t<256, true>(a, 1); }
+extern "C" __global__ void __launch_bounds__(512) attn_parts512(AttnArgs a) { waits_first(); attn_rows_t<512, true>(a, 1); }
 
 // ---- the output gate --------------------------------------------------------------------------------------------------------------------------------------------------
 // The gated value of dim d of row t's head h (o: the head's output as bf16 holds it; a block of d threads holds the head): its norm without a weight where `gnorm`
@@ -421,6 +426,7 @@ __device__ __forceinline__ float at_gated(const AttnArgs& a, float o, int t, int
 // there is one. Block (row, query head), d threads (a dim each; the parts are d wide, and of values of dv < d the output's head is the first dv, which no gate
 // follows). A row with no keys (a padding row) is zeros, as the library's decode gives it.
 extern "C" __global__ void attn_merge(AttnArgs a) {
+    waits_first();
     const int D = a.d, DV = at_dv(a), S = a.S, t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     if (d >= DV) return;
     const float* pp = a.part + (size_t)(t * a.nq + h) * S * (D + 2);
@@ -442,6 +448,7 @@ extern "C" __global__ void attn_merge(AttnArgs a) {
 
 // The gate of n rows' attention in place (a prompt chunk's, or a decode over 12-bit pages). Block (row, query head), d threads.
 extern "C" __global__ void attn_gate(AttnArgs a) {
+    waits_first();
     const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     bf16* o = a.out + (size_t)t * a.os + h * a.d + d;
     *o = f2b(at_gated(a, b2f(*o), t, h, d));

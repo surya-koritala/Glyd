@@ -99,7 +99,7 @@ jobs:
           # (a block draft model's kernels, its convolutions and its choice among pairs, against the CPU reference; then the same with a fault put in, which must fail)
           "$E" blockdraftcheck
           planted() { OUT=$("$E" blockdraftcheck --plant "$1" || true); echo "$OUT"; echo "$OUT" | grep -q "^FAIL $2" || { echo "the fault planted in $1 was not found"; exit 1; }; }
-          planted conv "the convolutions"; planted walk "the choice among pairs"
+          planted conv "the convolutions"; planted walk "the choice among pairs"; planted beside "the choice among pairs"
           "$E" kvshapes
           # (R17: what the engine folded from the GPU library's host side, the packed products' ways for every GPU code, the GPU's class and the KV cache's sizes, against the library's own)
           GLYD_GPU_LIB="$GLYD_GPU_LIB_BUILT" "$E" foldcheck
@@ -158,11 +158,21 @@ jobs:
           "$E" draftcheck qwen4x --level penguin --k 1 --chunk 4
           for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l" --users 8; done
           "$E" usercheck qwen4x --draft 3 --level wren --users 1
+          # (`red LINE NAME=VALUE COMMAND`: a fault that a development build is asked for, which the check has to see: it ends red, and by a line of its own that begins so)
+          red() { local line=$1; shift; env "$@" > "$RUNNER_TEMP/red.log" 2>&1 && { cat "$RUNNER_TEMP/red.log"; echo "a planted fault was not seen: $*"; exit 1; }
+            cat "$RUNNER_TEMP/red.log"; grep -q "^FAIL $line" "$RUNNER_TEMP/red.log" || { echo "red with no line of its own: $*"; exit 1; }; }
+          # (that head multiplies four rows a token, in launches of no more rows than have their own bits: here with all of a pass's rows in one)
+          red "qwen4x: the draft head multiplies 4 rows a token" GLYD_ENGINE_HEAD_STREAMS=0 "$E" usercheck qwen4x --draft 3 --level wren --users 4
+          # (the rows of that family's n-gram tables, gathered while the GPU runs what comes before them: the same scores as with rows gathered before the pass; then with rows no pass waited for)
+          "$E" promptscheck qwen4x
+          red "qwen4x at penguin" GLYD_ENGINE_GATHER_LATE=unread "$E" promptscheck qwen4x
           # (a block draft model of a checkpoint of its own, which guesses a whole block in one pass, on random models with one: every guess it makes for four sequences at once is the one it makes for that sequence
           # alone, with one block in a pass, with three and with all four, each row with the bits it has alone, and a planted fault has to show there; with the engine's own products only as many blocks'
           # guesses are others as another order of the sums changes by itself, and near ties alone; then the replies beside those with no guess, greedy and drawn, alone and at once, and its room against the plan's)
           for c in muse-glimmer dense; do "$E" usercheck "$c" --draft 15 --level linnet --users 8; done
           "$E" usercheck dense --draft 15 --level penguin --users 4
+          # (its passes queued behind a step whose tokens nobody has read yet: here before that step has run, then without the keys of the guesses that were kept)
+          for f in early unkept; do red "dense: a draft head's passes queued behind the step" GLYD_ENGINE_HEAD_BEHIND=$f "$E" usercheck dense --draft 15 --level penguin --users 4; done
           # (the draft heads that DeepSeek's models bring, which guess in blocks for one user at a time: their replies, and the last place of the longest context the model takes)
           for c in deepseek-v4 deepseek-v41; do "$E" usercheck "$c" --draft 4 --level penguin --users 2; done
           # (Qwen 4's head beside other requests: a reply that is not the one made alone is judged where it parts, by its rows' scores and the choices of experts and picks before them, and passes for a

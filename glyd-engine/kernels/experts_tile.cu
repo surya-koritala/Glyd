@@ -317,7 +317,7 @@ __device__ __forceinline__ void core(const Fmt& up, const Fmt& down, const Args&
 #define TILE_BODY(FMT, SHARED_)
 #endif
 #define EXPERTS_TILE(NAME, FMT, SHARED_) \
-    extern "C" __global__ void __launch_bounds__(256, 2) NAME(const uint8_t* up, const uint8_t* up_scales, const uint8_t* down, const uint8_t* down_scales, int E, int H, int I, int T, int k, int gated, int second, int act, float lim, float num, const int64_t* ids, const int* plan, int* units, const __nv_bfloat16* x, const float* w, __nv_bfloat16* a, float* slots, __nv_bfloat16* y) { \
+    extern "C" __global__ void __launch_bounds__(256, 2) NAME(const uint8_t* up, const uint8_t* up_scales, const uint8_t* down, const uint8_t* down_scales, int E, int H, int I, int T, int k, int gated, int second, int act, float lim, float num, const int64_t* ids, const int* plan, int* units, const __nv_bfloat16* x, const float* w, __nv_bfloat16* a, float* slots, __nv_bfloat16* y) { waits_first(); \
         TILE_BODY(FMT, SHARED_) \
     }
 EXPERTS_TILE(experts_tile_int4, Int4, 107008)
@@ -327,6 +327,7 @@ EXPERTS_TILE(experts_tile_int6, Int6, 109056)
 #undef TILE_BODY
 // The lossless layout's: beside each matrix's codes its exceptions, their bounds and its high bytes' base.
 extern "C" __global__ void __launch_bounds__(256, 2) experts_tile_lossless(const uint8_t* up, const uint32_t* up_exc, const int* up_bounds, unsigned up_hb4, const uint8_t* down, const uint32_t* down_exc, const int* down_bounds, unsigned down_hb4, int E, int H, int I, int T, int k, int gated, int second, int act, float lim, float num, const int64_t* ids, const int* plan, int* units, const __nv_bfloat16* x, const float* w, __nv_bfloat16* a, float* slots, __nv_bfloat16* y) {
+    waits_first();
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     static_assert(xt::Stage<rowtile::Lossless>::SHARED == 105728, "src/experts_tile.rs: SHARED");
     xt::core<rowtile::Lossless>(rowtile::Lossless{up, up_exc, up_bounds, up_hb4}, rowtile::Lossless{down, down_exc, down_bounds, down_hb4}, xc::Args{E, H, I, T, k, act, ids, plan, units, x, w, a, slots, y}, gated != 0, second != 0, lim, num);
