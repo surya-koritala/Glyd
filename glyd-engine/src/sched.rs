@@ -802,6 +802,10 @@ pub trait ModelStep {
     fn steps_between(&self) -> bool {
         false
     }
+    /// The rows of the graph that a step of `rows` rows that decode, and nothing else, runs in: at least as many. None: it has none, and runs launch by launch.
+    fn graph_of(&self, _rows: usize) -> Option<usize> {
+        None
+    }
     /// The most tokens the step guesses for a sequence by a draft head that follows them all (`follow`), which ride in the next step's rows (`Row::drafts`); 0: it has none.
     fn head_most(&self) -> usize {
         0
@@ -1440,6 +1444,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn steps_between(&self) -> bool {
         (**self).steps_between()
+    }
+    fn graph_of(&self, rows: usize) -> Option<usize> {
+        (**self).graph_of(rows)
     }
     fn head_most(&self) -> usize {
         (**self).head_most()
@@ -2266,7 +2273,7 @@ pub struct Sched<B: ModelStep> {
     /// Events for the requests, sent in batches by a thread of their own.
     pending: Vec<(Sender<Ev>, Ev)>,
     emit: Sender<Vec<(Sender<Ev>, Ev)>>,
-    /// GLYD_ENGINE_TRACE_SCHED: a line to stderr for every step taken back and every request ended for it (to see why), and for every prompt pass. It changes nothing but the
+    /// GLYD_ENGINE_TRACE_SCHED: a line to stderr for every step taken back and every request ended for it (to see why), for every prompt pass, and for every step, with the replies in it, the rows it ran and the size of their graph. It changes nothing but the
     /// host's time: a line's printing counts as the host's part of a step, so that steps of less than a millisecond are launched ahead of each other where they would not be without the lines.
     #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     trace: bool,
@@ -6792,8 +6799,12 @@ impl<B: ModelStep> Sched<B> {
         self.landed = Some(now);
         let n_rows = f.rows.len();
         if self.trace {
+            // (all rows it ran, the replies' guesses and the prompts' tokens too, and the graph they ran in, by the rule of its launch: rows that decode alone, or prompts whose last token is all that is left)
+            let ran = heads(&f.rows) + f.used;
+            // (one prompt's last token by itself has none: the graph of one row is a reply's)
+            let graph = if (ran > 1 || f.used == 0) && f.picks.iter().all(|&(_, n, last)| n == 1 && last) { self.be.graph_of(ran) } else { None };
             eprintln!(
-                "sched {:.4} step from {:.4}: {} rows, {} prompts {:?} of {} tokens, {:.1} ms; {} active, {} waiting; launched in {:.1} ms",
+                "sched {:.4} step from {:.4}: {} rows, {} prompts {:?} of {} tokens, {:.1} ms; {} active, {} waiting; launched in {:.1} ms; {ran} rows with the guesses and the prompts, {}",
                 crate::monitor::clock(),
                 f.t0,
                 n_rows,
@@ -6803,7 +6814,8 @@ impl<B: ModelStep> Sched<B> {
                 took.as_secs_f64() * 1e3,
                 self.active.len(),
                 self.waiting.len(),
-                f.launched.as_secs_f64() * 1e3
+                f.launched.as_secs_f64() * 1e3,
+                graph.map_or("no graph".to_string(), |k| format!("a graph of {k}"))
             );
         }
         let took = took.as_nanos() as u64;
